@@ -17,6 +17,14 @@
  *     exist once per process lives here, keyed on `Symbol.for(...)` on `globalThis`
  *     (the same pattern as `shared/observability/server/metrics.ts` and the
  *     resting-sweep slot in `bootstrap/jobs/poly-mirror-resting-sweep.job.ts`).
+ *   - CONTEXT_CARRIERS_ARE_PROCESS_WIDE: sharing the container across graphs means
+ *     its closures run in the graph that BUILT them, while the code that sets the
+ *     context (`runInScope`) runs in the graph that handles the request. A
+ *     module-level AsyncLocalStorage then has one store per graph: the container's
+ *     tool reads an empty store (`core__schedule_list`: "getExecutionScope() called
+ *     outside runInScope"). Every AsyncLocalStorage that container-built code reads
+ *     goes through `processSingleton(..., { persistent: true })`;
+ *     tests/meta/als-process-wide.test.ts fails on a bare module-level one.
  *   - FACTORY_RUNS_ONCE: `create` is synchronous, so two graphs can never both
  *     observe an empty slot.
  * Side-effects: global (one registry on globalThis)
@@ -26,8 +34,14 @@
 
 const REGISTRY_KEY = Symbol.for("cogni.poly.process-singletons");
 
-function registry(): Map<string, unknown> {
-  const g = globalThis as unknown as Record<symbol, Map<string, unknown> | undefined>;
+interface Entry {
+  readonly value: unknown;
+  /** Survives `resetProcessSingletons()`: stateless carriers such as AsyncLocalStorage. */
+  readonly persistent: boolean;
+}
+
+function registry(): Map<string, Entry> {
+  const g = globalThis as unknown as Record<symbol, Map<string, Entry> | undefined>;
   let map = g[REGISTRY_KEY];
   if (!map) {
     map = new Map();
@@ -36,12 +50,23 @@ function registry(): Map<string, unknown> {
   return map;
 }
 
-/** Return the process-wide instance for `key`, creating it with `create` on first use. */
-export function processSingleton<T>(key: string, create: () => T): T {
+/**
+ * Return the process-wide instance for `key`, creating it with `create` on first use.
+ *
+ * `persistent: true` is for stateless context carriers — an `AsyncLocalStorage` holds
+ * no resource, and its writer and reader may sit in DIFFERENT bundle graphs, so every
+ * copy of the module must keep sharing one store even across a test reset.
+ */
+export function processSingleton<T>(
+  key: string,
+  create: () => T,
+  options?: { persistent?: boolean },
+): T {
   const map = registry();
-  if (map.has(key)) return map.get(key) as T;
+  const existing = map.get(key);
+  if (existing) return existing.value as T;
   const value = create();
-  map.set(key, value);
+  map.set(key, { value, persistent: options?.persistent === true });
   return value;
 }
 
@@ -50,7 +75,8 @@ export function clearProcessSingleton(key: string): void {
   registry().delete(key);
 }
 
-/** Forget every instance. Tests only: `vi.resetModules()` does not reset `globalThis`. */
+/** Forget every non-persistent instance. Tests only: `vi.resetModules()` does not reset `globalThis`. */
 export function resetProcessSingletons(): void {
-  registry().clear();
+  const map = registry();
+  for (const [key, entry] of map) if (!entry.persistent) map.delete(key);
 }

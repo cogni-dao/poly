@@ -39,4 +39,15 @@ describe("processSingleton", () => {
 		expect(processSingleton("t.x", () => ({}))).not.toBe(x);
 		expect(processSingleton("t.y", () => ({}))).toBe(y);
 	});
+
+	it("resetProcessSingletons forgets resources but keeps persistent context carriers", async () => {
+		const { processSingleton, resetProcessSingletons } = await import(
+			"@/shared/util/process-singleton"
+		);
+		const pool = processSingleton("t.pool", () => ({}));
+		const als = processSingleton("t.als", () => ({}), { persistent: true });
+		resetProcessSingletons();
+		expect(processSingleton("t.pool", () => ({}))).not.toBe(pool);
+		expect(processSingleton("t.als", () => ({}), { persistent: true })).toBe(als);
+	});
 });
