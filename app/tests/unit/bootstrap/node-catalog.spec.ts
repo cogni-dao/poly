@@ -29,7 +29,6 @@ import { describe, expect, it } from "vitest";
 import {
   POLY_BRAIN_NODE_TOOL_IDS,
   POLY_NODE_LANGGRAPH_CATALOG,
-  POLY_RESEARCH_NODE_TOOL_IDS,
 } from "@/bootstrap/ai/node-catalog";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { PRINCIPAL_TOOL_BUNDLE } from "@/bootstrap/ai/principal-tool-source";
@@ -54,7 +53,7 @@ describe("this node's langgraph catalog", () => {
     expect(`langgraph:${POLY_BRAIN}`).toBe("langgraph:poly-brain");
   });
 
-  it("keeps every published graph except the one it omits, and adds exactly its own two", () => {
+  it("keeps every published graph except the one it omits, and adds exactly its own one", () => {
     // ONE_COMPOSED_CATALOG: `add`, `narrow` and `omit` are the only changes to the published catalog.
     const published = Object.keys(SHARED_LANGGRAPH_CATALOG).filter(
       (name) => name !== "work-closeout"
@@ -65,17 +64,15 @@ describe("this node's langgraph catalog", () => {
     expect(POLY_NODE_LANGGRAPH_CATALOG["work-closeout"]).toBeUndefined();
     expect(POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"]?.graphFactory).toBeTypeOf("function");
     expect(Object.keys(POLY_NODE_LANGGRAPH_CATALOG)).toHaveLength(
-      published.length + 2
+      published.length + 1
     );
   });
 
-  it("registers poly-research as a peer graph, with only the read-only tools this node binds", () => {
-    const entry = POLY_NODE_LANGGRAPH_CATALOG["poly-research"];
-    expect(entry?.graphFactory).toBeTypeOf("function");
-    expect(entry?.toolIds).toEqual(POLY_RESEARCH_NODE_TOOL_IDS);
-    expect(POLY_RESEARCH_NODE_TOOL_IDS).toEqual([WEB_SEARCH_NAME]);
-    // Neither of Poly's graphs names a principal: every tool they offer is read_only.
-    expect(entry?.principal).toBeUndefined();
+  it("does not register poly-research while its only tool cannot work (bug.5067)", () => {
+    // Its one bound tool, web search, has no TAVILY_API_KEY in Poly's secrets catalog. A graph with no working tool is not advertised.
+    expect(POLY_NODE_LANGGRAPH_CATALOG["poly-research"]).toBeUndefined();
+    // Neither is it a rename of the template's `research`.
+    expect(POLY_NODE_LANGGRAPH_CATALOG.research).toBeUndefined();
     expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.principal).toBeUndefined();
   });
 
@@ -153,11 +150,10 @@ describe("this node's langgraph catalog", () => {
     expect(prompt.indexOf("READ-ONLY ON THIS NODE")).toBeGreaterThan(0);
   });
 
-  it("publishes exactly the cogni coordinator, the read-only work-prioritizer, poly-brain and poly-research", () => {
+  it("publishes exactly the cogni coordinator, the read-only work-prioritizer and poly-brain", () => {
     expect(Object.keys(POLY_NODE_LANGGRAPH_CATALOG).sort()).toEqual([
       "cogni",
       "poly-brain",
-      "poly-research",
       "work-prioritizer",
     ]);
   });

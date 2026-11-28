@@ -186,11 +186,10 @@ describe("development namespace composition", () => {
       "cogni",
       "work-prioritizer",
       "poly-brain",
-      "poly-research",
       "nonexistent",
     ])
       router.runGraph({ graphId: `langgraph:${graph}` } as any);
-    // poly-brain and poly-research list only read-only, scope-free tools and name no principal: only they may use the dev server.
+    // poly-brain lists only read-only, scope-free tools and names no principal: only it may use the dev server.
     expect(inproc.runGraph.mock.calls.map((c) => c[0].graphId)).toEqual([
       "langgraph:cogni",
       "langgraph:work-prioritizer",
@@ -199,7 +198,6 @@ describe("development namespace composition", () => {
     router.runGraph({ graphId: "langgraph:read-only-plain" } as any);
     expect(dev.runGraph.mock.calls.map((c) => c[0].graphId)).toEqual([
       "langgraph:poly-brain",
-      "langgraph:poly-research",
       "langgraph:read-only-plain",
     ]);
   });

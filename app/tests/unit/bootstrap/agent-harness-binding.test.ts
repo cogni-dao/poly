@@ -52,8 +52,8 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     }
   });
 
-  it("gives poly-brain and poly-research only read_only tools, each resolvable in the node bundle (adoption audit)", () => {
-    for (const graph of ["poly-brain", "poly-research"]) {
+  it("gives poly-brain only read_only tools, each resolvable in the node bundle (adoption audit)", () => {
+    for (const graph of ["poly-brain"]) {
       const toolIds = POLY_NODE_LANGGRAPH_CATALOG[graph]?.toolIds ?? [];
       expect(toolIds.length, `${graph} tools`).toBeGreaterThan(0);
       for (const id of toolIds) {
@@ -75,7 +75,6 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
       cogni: "node-ai",
       "work-prioritizer": "prioritizer",
       "poly-brain": undefined,
-      "poly-research": undefined,
     });
   });
 
@@ -100,6 +99,6 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     expect(prompt).not.toContain("core__work_item_artifact_record");
     expect(prompt).toContain("langgraph:work-prioritizer");
     expect(prompt).toContain("langgraph:poly-brain");
-    expect(prompt).toContain("langgraph:poly-research");
+    expect(prompt).not.toContain("poly-research");
   });
 });
