@@ -23,8 +23,13 @@ import {
   WORK_ITEM_READ_NAME,
 } from "@cogni/ai-tools";
 import { LANGGRAPH_CATALOG, SHARED_NODE_CATALOG } from "@cogni/langgraph-graphs";
+import {
+  CogniCompletionAdapter,
+  runWithCogniExecContext,
+  toLangChainToolsCaptured,
+} from "@cogni/langgraph-graphs/runtime";
 import { POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME } from "@cogni/poly-graphs";
-import { WORK_ITEM_UPDATE_NAME } from "@cogni/shared-ai-tools";
+import { WORK_ITEM_UPDATE_NAME, workItemUpdateContract } from "@cogni/shared-ai-tools";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -106,6 +111,59 @@ describe("this node's langgraph catalog", () => {
     }
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__poly_place_trade");
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__poly_cancel_order");
+  });
+
+  it("preserves the native train update schema, CAS input and refusal through the installed runtime", async () => {
+    let received: unknown;
+    let offered: unknown;
+    const refusal = { success: false, code: "revision_conflict", currentRevision: 8 };
+    const [tool] = toLangChainToolsCaptured({
+      contracts: [workItemUpdateContract],
+      toolExecFn: async (_name, args) => {
+        received = args;
+        return { ok: true, value: refusal };
+      },
+    });
+    if (!tool) throw new Error("Work-item tool missing");
+    const adapter = new CogniCompletionAdapter().bindTools([tool]);
+    await runWithCogniExecContext({
+      completionFn: (params) => {
+        offered = params.tools;
+        return {
+          stream: (async function* () {})(),
+          final: Promise.resolve({ ok: true, content: "ok" }),
+        };
+      },
+      tokenSink: { push: () => {} },
+      toolExecFn: async () => ({ ok: true, value: {} }),
+    }, () => adapter.invoke([], { configurable: { model: "test-model" } }));
+
+    // Poly supplies native Zod contracts, not a raw ToolSpec adapter. Check
+    // what reaches the model through the node's actual installed runtime.
+    expect(offered).toMatchObject([{
+      function: { parameters: {
+        required: ["id", "reason", "set"],
+        properties: {
+          expectedRevision: { type: "number" },
+          cites: { type: "array", items: { properties: { id: { type: "string" } } } },
+          set: { type: "object", properties: {
+            status: { enum: expect.arrayContaining(["cancelled"]) },
+          } },
+        },
+      } },
+    }]);
+    const input = {
+      id: "task.0214",
+      expectedRevision: 7,
+      reason: "Cancel the superseded item while preserving its history",
+      cites: [{ id: "adopt-node-package-release" }],
+      set: { status: "cancelled", labels: ["goal:goal-ai-work-converges"] },
+    };
+    const result = await tool.invoke(input, {
+      configurable: { toolIds: [WORK_ITEM_UPDATE_NAME] },
+    });
+    expect(received).toEqual(input);
+    expect(JSON.parse(result)).toEqual(refusal);
   });
 
   // task.0086: the shared work-prioritizer writes only through core__work_item_update, guarded only
