@@ -7,7 +7,7 @@
  *   `GET ?view=refs&cursor=` returns one page of 20 refs and `nextCursor` (story.0058); without `view` the answer is unchanged.
  * Scope: Thin shells: session check, id, body parse, one `@cogni/work-items` handler call, one log event, response. PASS-grade and the insert live in the package.
  * Invariants:
- *   - AUTH: POST and GET need a session, the same bar as `PATCH /work/items/{id}` and the history read; this node has no same-door grant check.
+ *   - AUTH: GET needs a session; POST also checks the published same-door authority.
  *   - AUTHOR_IS_STAMPED: the author is `sessionUser.id`; a body never names one.
  *   - Errors, each with an `errorCode`: 400 `invalid_input` (an invalid JSON body too), 403 grant, 404 `not_found`, 409 `work_item_write_outcome_unknown` (inspect, never replay), 503 `artifacts_unavailable` (no store wired too). Nothing is written in the 400, 404 and 503 cases. The author is stamped for audit; no check compares it with the subject's author.
  *   - One terminal log event per call (codes and counts only): `work.items.artifact_recorded` on success, `work.items.artifact_refused` on every other write outcome, `work.items.artifacts_read` for the list. A failure carries its `errorName` on that same terminal line.
@@ -29,6 +29,7 @@ import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 
+import { workItemWriteRefusal } from "../_authority";
 import { respond } from "./_respond";
 
 export const dynamic = "force-dynamic";
@@ -46,6 +47,8 @@ export const POST = wrapRouteHandlerWithLogging<{
     if (!sessionUser) {
       return NextResponse.json({ error: "unauthorized" }, { status: 401 });
     }
+    const refusal = await workItemWriteRefusal(sessionUser.id, "core__work_item_artifact_record", "work.items.artifacts.create");
+    if (refusal) return refusal;
     const { id } = await context.params;
     const startedAt = Date.now();
 

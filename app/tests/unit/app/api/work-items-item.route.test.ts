@@ -36,6 +36,7 @@ vi.mock("@/app/_facades/work/items.server", async () => {
 });
 
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: vi.fn() }));
+vi.mock("@/app/api/v1/work/items/[id]/_authority", () => ({ workItemWriteRefusal: vi.fn().mockResolvedValue(null) }));
 
 vi.mock("@/bootstrap/http", () => ({
 	wrapRouteHandlerWithLogging:

@@ -34,6 +34,7 @@ import {
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
+import { workItemWriteRefusal } from "./_authority";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -70,6 +71,8 @@ export const PATCH = wrapRouteHandlerWithLogging<{
     if (!sessionUser) {
       return NextResponse.json({ error: "unauthorized" }, { status: 401 });
     }
+    const refusal = await workItemWriteRefusal(sessionUser.id, "core__work_item_update", "work.items.patch");
+    if (refusal) return refusal;
     const { id } = await context.params;
     const attribution = routeAttribution(sessionUser.id);
     // The package owns parse, refusals and the one terminal event (bug.0063); this route keeps auth, the actor and node errors.
