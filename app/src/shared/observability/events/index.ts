@@ -25,6 +25,9 @@ export const EVENT_NAMES = {
 	ADAPTER_SANDBOX_TICK: "adapter.sandbox.tick",
 	// Admin AI access (story.0090): one terminal event per permission operation, and the admin session's audit.
 	ADMIN_ACTION: "admin.action",
+	// The admin's own wallet binding repaired for the one admin check (created: true means it was missing), and an admin check that denied a session.
+	ADMIN_WALLET_BINDING: "admin.wallet_binding",
+	ADMIN_DENIED: "admin.denied",
 	AI_PERMISSION_COMPLETE: "ai_permission.complete",
 	// Agent authority host (`@cogni/agent-grants/host`, AGENT_HOST_EVENTS): the names repeat the package's values (parity test).
 	AGENT_TOOL_AUTHZ: "agent_tool.authz",

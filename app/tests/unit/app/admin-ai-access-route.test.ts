@@ -21,6 +21,7 @@ const io = vi.hoisted(() => ({
   off: vi.fn(),
   list: vi.fn(),
   info: vi.fn(),
+  warn: vi.fn(),
 }));
 
 vi.mock("@/app/_lib/auth/session", () => ({
@@ -36,7 +37,7 @@ vi.mock("@/bootstrap/container", () => ({
       dismissAiRequest: vi.fn(),
       previewAiRequest: vi.fn(),
     },
-    log: { info: io.info },
+    log: { info: io.info, warn: io.warn },
   }),
 }));
 // The wrapper owns logging and rate limits; the handler under test is the function it wraps.
