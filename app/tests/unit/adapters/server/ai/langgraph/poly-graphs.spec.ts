@@ -3,10 +3,10 @@
 
 /**
  * Module: `@tests/unit/adapters/server/ai/langgraph/poly-graphs`
- * Purpose: Poly's own graph keeps working on the shared in-process provider (story.0090 "custom graphs remain functional"): poly-brain runs, is offered exactly its read-only tools, and executes a tool through the package guard.
+ * Purpose: Poly's own graphs keep working on the shared in-process provider (story.0090 "custom graphs remain functional"): poly-brain and poly-research run, are offered exactly their read-only tools, and execute a tool through the package guard.
  * Scope: Real composed catalog, real tool contracts and bindings, real package provider and runner; the model, the search backend and the account read are fakes. Does NOT call an LLM or a network.
  * Invariants:
- *   - POLY_GRAPHS_RUN: poly-brain completes a run that calls its web-search tool, with no principal
+ *   - POLY_GRAPHS_RUN: each of the two graphs completes a run that calls its web-search tool, with no principal
  *   - OFFERED_TOOLS_ARE_THE_ALLOWLIST: the model is offered exactly the catalog's tool ids, none withheld by the guard and none added
  *   - UNKNOWN_GRAPH_IS_NOT_FOUND: a graph Poly does not run still answers `not_found`
  * Side-effects: none
@@ -159,11 +159,19 @@ async function run(
   });
 }
 
-describe("Poly's own graph on the shared provider", () => {
+describe("Poly's own graphs on the shared provider", () => {
   it("poly-brain runs, is offered web search and the account read, and executes a search through the guard", async () => {
     const result = await run("poly-brain", { callSearch: true });
     expect(result.final.ok).toBe(true);
     expect([...result.offered].sort()).toEqual([ACCOUNT, SEARCH].sort());
+    expect(result.searches).toEqual(["who leads the market"]);
+    expect(result.modelCalls).toBe(2);
+  });
+
+  it("poly-research runs, is offered exactly the tools this node binds, and executes a search through the guard", async () => {
+    const result = await run("poly-research", { callSearch: true });
+    expect(result.final.ok).toBe(true);
+    expect(result.offered).toEqual([SEARCH]);
     expect(result.searches).toEqual(["who leads the market"]);
     expect(result.modelCalls).toBe(2);
   });
@@ -190,13 +198,8 @@ describe("Poly's own graph on the shared provider", () => {
     expect(result.modelCalls).toBe(0);
   });
 
-  it("answers not_found for a graph Poly does not run: the omitted work-closeout and the unregistered poly-research (bug.5067)", async () => {
-    for (const graph of [
-      "work-closeout",
-      "red-solver",
-      "poly-research",
-      "nonexistent",
-    ]) {
+  it("answers not_found for a graph Poly does not run, including the omitted work-closeout", async () => {
+    for (const graph of ["work-closeout", "red-solver", "nonexistent"]) {
       const result = await run(graph, { callSearch: false });
       expect(result.final.ok).toBe(false);
       if (!result.final.ok) expect(result.final.error).toBe("not_found");

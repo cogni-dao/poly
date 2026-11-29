@@ -4,7 +4,7 @@
 /**
  * Module: `@bootstrap/ai/node-catalog`
  * Purpose: THIS node's ONE LangGraph catalog: the published catalog (`@cogni-dao/langgraph-graphs`) composed with
- *   `createNodeCatalog` for Poly's own graph (`poly-brain`), one narrowing (`work-prioritizer` read-only) and
+ *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`), one narrowing (`work-prioritizer` read-only) and
  *   one omission (`work-closeout`).
  * Scope: Catalog composition only. Declares no graph, holds no tool implementation, and performs no IO. It lives in `bootstrap`,
  *   the composition root, and feeds every consumer: the in-process provider, agent discovery, the dev providers, the access table
@@ -13,21 +13,20 @@
  *   - ONE_COMPOSED_CATALOG (https://node-template.cognidao.org/knowledge/inproc-provider-package-design) - `add`, `narrow` and
  *     `omit` are the only ways Poly changes the published catalog. No spread decides which entry wins, and `createNodeCatalog`
  *     rebuilds `cogni` so its prompt and workflow guidance list exactly the graphs below.
- *   - TOOL_ALLOWLIST_IS_APP_POLICY - `toolIds` of Poly's own graphs is declared HERE, not reused from `POLY_BRAIN_TOOL_IDS` in `@cogni/poly-graphs`. Those name tools that live in `POLY_TOOL_BUNDLE` (`@cogni/poly-ai-tools`),
+ *   - TOOL_ALLOWLIST_IS_APP_POLICY - `toolIds` of Poly's own graphs is declared HERE, not reused from `POLY_BRAIN_TOOL_IDS` /
+ *     `POLY_RESEARCH_TOOL_IDS` in `@cogni/poly-graphs`. Those name tools that live in `POLY_TOOL_BUNDLE` (`@cogni/poly-ai-tools`),
  *     which this node does not bind. A catalog entry naming a tool the source cannot resolve hands the model a tool it cannot
  *     use. Which tools a node has BOUND is app runtime policy; which tools a graph could use in principle is the package's business.
  *   - EVERY_OFFERED_TOOL_IS_READ_ONLY - neither Poly graph offers a tool that is not `read_only`, so neither needs a principal or a
  *     `requires` scope. A graph with a non-`read_only` tool needs a seeded principal and a declared scope first.
  *   - GRAPHS_POLY_DOES_NOT_RUN - the template carried `brain`, `poet`, `ponderer`, `research`, `browser`, `frontend-tester`, `autoresearch-*`,
  *     `pr-review`, `operating-review` and `git-reviewer`. `cc263599` (story.0090) dropped them and the PR-review dispatch
- *     (`features/review`, `dispatchPrReview` in the webhook route) with no replacement. They are NOT renamed: `poly-brain` is Poly's own
- *     graph, and the template's `brain` (repo-aware agent) and `research` (plan, search, rank) are different graphs. `poly-research` stays in
- *     `@cogni/poly-graphs` but is not registered here: its web search has no TAVILY_API_KEY in Poly's secrets catalog
- *     (https://poly.cognidao.org/work/items/bug.5067), and a graph with no working tool is not advertised. The dispatch only ran when
- *     `GH_REVIEW_APP_ID` and `GH_REVIEW_APP_PRIVATE_KEY_BASE64` were set, and neither is declared in Poly's `.cogni` secrets or workloads, so
- *     no review ever ran. A stored schedule that names a dropped graph (`langgraph:brain` on candidate-a: five disabled rows, never run)
- *     answers `not_found` at its tick. No migration re-points them; before a production promote, list enabled `schedules` rows whose
- *     `graph_id` is none of the three graphs below and let their owners decide.
+ *     (`features/review`, `dispatchPrReview` in the webhook route) with no replacement. They are NOT renamed: `poly-brain` and `poly-research`
+ *     are Poly's own graphs, and the template's `brain` (repo-aware agent) and `research` (plan, search, rank) are different graphs. The
+ *     dispatch only ran when `GH_REVIEW_APP_ID` and `GH_REVIEW_APP_PRIVATE_KEY_BASE64` were set, and neither is declared in Poly's
+ *     `.cogni` secrets or workloads, so no review ever ran. A stored schedule that names a dropped graph (`langgraph:brain` on candidate-a:
+ *     five disabled rows, never run) answers `not_found` at its tick. No migration re-points them; before a production promote, list enabled
+ *     `schedules` rows whose `graph_id` is none of the four graphs below and let their owners decide.
  *   - NO_LANGCHAIN_IN_SRC - graph FACTORIES are imported as opaque values from the graph packages. Nothing here imports `@langchain/*`.
  * Side-effects: none
  * Links: story.0090, task.1791070967, story.5006, https://node-template.cognidao.org/knowledge/inproc-provider-package-design,
@@ -46,8 +45,10 @@ import {
 } from "@cogni/langgraph-graphs";
 import {
   createPolyBrainGraph,
+  createPolyResearchGraph,
   POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
   POLY_BRAIN_GRAPH_NAME,
+  POLY_RESEARCH_GRAPH_NAME,
 } from "@cogni/poly-graphs";
 
 /**
@@ -68,9 +69,16 @@ export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
 ];
 
 /**
- * Poly's own graph. `poly-research` is not registered until https://poly.cognidao.org/work/items/bug.5067 lands (its web search has no key).
- * Factories are cast because their emitted declaration is a deep inferred `CompiledStateGraph`.
+ * Tool allowlist for `poly-research` on this node.
+ *
+ * Its Data-API tools (`core__poly_data_*`), `core__market_list` and `core__wallet_top_traders` live in `POLY_TOOL_BUNDLE`, which
+ * this node does not bind, and `core__poly_data_user_pnl_summary` is `state_change` with no `requires`, so the guard would deny
+ * it. Only web research is bound and read-only, so that is what the graph is offered; `POLY_RESEARCH_TOOL_IDS` stays the package's
+ * statement of what it could use in principle. Adding a Data-API tool is a separate change: bind it, then name it here.
  */
+export const POLY_RESEARCH_NODE_TOOL_IDS: readonly string[] = [WEB_SEARCH_NAME];
+
+/** Poly's own graphs. Factories are cast for the same reason as before: their emitted declaration is a deep inferred `CompiledStateGraph`. */
 const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   [POLY_BRAIN_GRAPH_NAME]: {
     displayName: "Poly Brain",
@@ -78,6 +86,13 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
       "Prediction-market analyst that can read this account's own saved copy-trade order ledger and research events on the web",
     toolIds: POLY_BRAIN_NODE_TOOL_IDS,
     graphFactory: createPolyBrainGraph as CreateGraphFn,
+  },
+  [POLY_RESEARCH_GRAPH_NAME]: {
+    displayName: "Poly Research",
+    description:
+      "Patient wallet-research analyst that profiles proxy-wallets and returns a structured research report; on this node it researches the web",
+    toolIds: POLY_RESEARCH_NODE_TOOL_IDS,
+    graphFactory: createPolyResearchGraph as CreateGraphFn,
   },
 };
 
@@ -91,7 +106,7 @@ const READ_ONLY_NOTE =
  * - `cogni`: the published entry; `createNodeCatalog` rebuilds its prompt and guidance over the composed set.
  * - `work-prioritizer`: the published entry (principal `prioritizer`, seeded by migration 0092), narrowed to read-only.
  * - `work-closeout`: omitted. It holds `core__work_item_update`, a writer Poly does not run.
- * - `poly-brain`: Poly's own graph.
+ * - `poly-brain`, `poly-research`: Poly's own graphs.
  */
 export const POLY_NODE_LANGGRAPH_CATALOG: LangGraphCatalog = createNodeCatalog(
   SHARED_LANGGRAPH_CATALOG,

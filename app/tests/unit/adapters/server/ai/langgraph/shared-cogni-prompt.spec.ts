@@ -92,7 +92,7 @@ describe("coordinator prompt handed to the model", () => {
     expect(prompt).toContain("Host-owned registered workflows:");
     expect(prompt).toContain("langgraph:work-prioritizer");
     expect(prompt).toContain("langgraph:poly-brain");
-    expect(prompt).not.toContain("poly-research");
+    expect(prompt).toContain("langgraph:poly-research");
     expect(prompt).not.toContain("work-closeout");
     expect(prompt).not.toContain("core__work_item_update");
     expect(prompt).not.toContain("core__work_item_artifact_record");
