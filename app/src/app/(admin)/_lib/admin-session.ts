@@ -22,7 +22,6 @@
 import { NextResponse } from "next/server";
 
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { ensureAdminWalletBinding } from "@/bootstrap/admin-wallet-binding";
 import { getContainer } from "@/bootstrap/container";
 import type { AdminSession } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability";
@@ -75,8 +74,6 @@ export async function requireAdminSession(
 
   // ONE_ADMIN_CHECK: the same `adminCheck` the tool guard and /api/v1/agent/me use: the caller is an admin when a wallet bound
   // to its user (SIWE writes the session's wallet binding at sign-in) is a node admin. Credential type never matters.
-  // A cookie session's own admin wallet is bound first (once per process), so the check reads the wallet the session already proved.
-  if (via === "session") await ensureAdminWalletBinding(user, container.log);
   const allowed = await container.agentAuthority
     .adminCheck(user.id)
     .catch(() => "unavailable" as const);
