@@ -21,6 +21,8 @@
  *   - GRANT_CONFORMANCE: `runGrantConformance` passes over `createPostgresAgentGrantsStore` on the service role.
  *   - POLY_314_PURGE: on a database holding the reverted poly#314 leftovers (the three real #314 migrations, applied on top of the real chain through 0091),
  *     0092 purges exactly those objects, creates the package tables and seed, deletes no other row and leaves `user_bindings` writable; a partial shape is not purged.
+ *   - COUNTER_FRESH_ONLY (0095): fresh counters enforce the service boundary; any preexisting counter object aborts before adoption,
+ *     preserving rows, defaults, constraints, indexes, policies, ownership, ACLs and the real migration ledger, including partial or exact-looking shapes.
  * Omissions, by design (recorded in the 0092 header too):
  *   - `runCredentialConformance`: Poly adds NO `agent_credentials` table, credential routes or trigger in this PR, so there is nothing for that suite to run
  *     against. Adopting credentials means the package tail `agent_credentials.sql` plus that suite, in the PR that adds the credential routes.
@@ -68,9 +70,11 @@ const password = "isolated_authority_fixture";
 let admin: postgres.Sql;
 let through91Template: string;
 let through92Template: string;
+let through94Template: string;
 let fullTemplate: string;
 let through91Folder: string;
 let through92Folder: string;
+let through94Folder: string;
 
 function urlFor(database: string, role?: string) {
   const adminUrl = process.env.TEST_POSTGRES_ADMIN_URL;
@@ -146,22 +150,26 @@ beforeAll(async () => {
   await admin.unsafe(`GRANT ${roles.app} TO ${roles.migration}`);
   through91Folder = await truncatedChain(92);
   through92Folder = await truncatedChain(93);
+  through94Folder = await truncatedChain(95);
   through91Template = `authority_t91_${suffix}`;
   through92Template = `authority_t92_${suffix}`;
+  through94Template = `authority_t94_${suffix}`;
   fullTemplate = `authority_full_${suffix}`;
   await createTemplate(through91Template, through91Folder);
   await createTemplate(through92Template, through92Folder);
+  await createTemplate(through94Template, through94Folder);
   await createTemplate(fullTemplate, migrations);
 }, 240_000);
 
 afterAll(async () => {
-  for (const database of [through91Template, through92Template, fullTemplate])
+  for (const database of [through91Template, through92Template, through94Template, fullTemplate])
     await admin.unsafe(`DROP DATABASE IF EXISTS ${database}`);
   for (const name of [roles.migration, roles.service, roles.app])
     await admin.unsafe(`DROP ROLE IF EXISTS ${name}`);
   await admin.end();
   await rm(through91Folder, { recursive: true, force: true });
   await rm(through92Folder, { recursive: true, force: true });
+  await rm(through94Folder, { recursive: true, force: true });
 }, 60_000);
 
 /** A fresh database cloned from a migrated template (no re-run of the chain per case). */
@@ -755,6 +763,274 @@ describe("migration 0092 on a database holding the reverted poly#314 leftovers (
       ).toHaveLength(1); // still #314's table, untouched
     });
   }, 60_000);
+});
+
+const counterTables = ["knowledge_cite_pairs", "knowledge_read_daily"] as const;
+const counterMigration = readFile(
+  path.join(migrations, "0095_knowledge_usage_counters.sql"),
+  "utf8",
+);
+
+/** Observe the real objects and ledger, without normalizing away security or row differences. */
+async function counterState({ service, migration }: Handles) {
+  const relations = await service`
+    SELECT c.oid, c.relname, c.relkind, c.relowner, c.relacl::text, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname LIKE 'knowledge\\_%' ORDER BY c.relname`;
+  const rows: Record<string, unknown> = {};
+  for (const table of counterTables) {
+    if (relations.some((r) => r.relname === table && r.relkind === "r"))
+      rows[table] = await service.unsafe(
+        `SELECT row_to_json(t)::text AS row FROM ${table} t ORDER BY 1`,
+      );
+  }
+  return {
+    relations,
+    rows,
+    types:
+      await service`SELECT t.oid, t.typname, t.typowner, t.typacl::text FROM pg_type t
+      JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE n.nspname = 'public' AND t.typname IN ('knowledge_cite_pairs','knowledge_read_daily') ORDER BY 2`,
+    columns:
+      await service`SELECT a.attrelid, a.attnum, a.attname, a.atttypid, a.atttypmod, a.attnotnull,
+      a.attidentity, a.attgenerated, pg_get_expr(d.adbin,d.adrelid) AS default_expr
+      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+      LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE c.oid IN (to_regclass('public.knowledge_cite_pairs'),to_regclass('public.knowledge_read_daily'))
+        AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attrelid,a.attnum`,
+    constraints:
+      await service`SELECT oid, conrelid, conname, convalidated, pg_get_constraintdef(oid) AS definition
+      FROM pg_constraint WHERE conrelid IN (to_regclass('public.knowledge_cite_pairs'),to_regclass('public.knowledge_read_daily'))
+      ORDER BY conrelid,conname`,
+    indexes:
+      await service`SELECT i.*, pg_get_indexdef(i.indexrelid) AS definition FROM pg_index i
+      WHERE indrelid IN (to_regclass('public.knowledge_cite_pairs'),to_regclass('public.knowledge_read_daily')) ORDER BY indexrelid`,
+    policies: await service`SELECT * FROM pg_policy
+      WHERE polrelid IN (to_regclass('public.knowledge_cite_pairs'),to_regclass('public.knowledge_read_daily')) ORDER BY oid`,
+    ledger:
+      await migration`SELECT id, hash, created_at::text FROM drizzle.__drizzle_migrations ORDER BY id`,
+  };
+}
+
+describe("migration 0095: counters require fresh objects", () => {
+  it.each(["app", "migration"] as const)(
+    "creates fresh counters as %s with defaults, checks and the service boundary",
+    async (owner) => {
+      await fixture(through94Template, async (h) => {
+        expect((await counterState(h)).relations).toEqual([]);
+        await migrate(drizzle(h[owner]), { migrationsFolder: migrations });
+        expect(
+          await h.service`SELECT c.relname, r.rolname AS owner, c.relrowsecurity, c.relforcerowsecurity
+        FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+        WHERE c.oid IN ('knowledge_cite_pairs'::regclass,'knowledge_read_daily'::regclass) ORDER BY 1`,
+        ).toEqual(
+          counterTables.map((relname) => ({
+            relname,
+            owner: roles[owner],
+            relrowsecurity: true,
+            relforcerowsecurity: true,
+          })),
+        );
+        expect(
+          await h.service`SELECT * FROM pg_policies WHERE schemaname = 'public'
+        AND tablename IN ('knowledge_cite_pairs','knowledge_read_daily')`,
+        ).toEqual([]);
+        expect(
+          await h.service`SELECT table_name, column_name, column_default FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name IN ('knowledge_cite_pairs','knowledge_read_daily')
+          AND column_default IS NOT NULL ORDER BY table_name,column_name`,
+        ).toEqual([
+          {
+            table_name: "knowledge_cite_pairs",
+            column_name: "first_at",
+            column_default: "now()",
+          },
+          {
+            table_name: "knowledge_read_daily",
+            column_name: "fail_count",
+            column_default: "0",
+          },
+          {
+            table_name: "knowledge_read_daily",
+            column_name: "ok_count",
+            column_default: "0",
+          },
+          {
+            table_name: "knowledge_read_daily",
+            column_name: "updated_at",
+            column_default: "now()",
+          },
+        ]);
+        await h.service`INSERT INTO knowledge_cite_pairs(atom_id,work_item_id,first_item_revision) VALUES ('atom','task.0214',13)`;
+        await h.service`INSERT INTO knowledge_read_daily(day,atom_id,principal_id,principal_class)
+        VALUES ('2026-11-30','atom','principal','internal_run')`;
+        expect(
+          await h.service`SELECT ok_count,fail_count,updated_at IS NOT NULL AS dated FROM knowledge_read_daily`,
+        ).toEqual([{ ok_count: 0, fail_count: 0, dated: true }]);
+        expect(
+          await h.service`SELECT first_at IS NOT NULL AS dated FROM knowledge_cite_pairs`,
+        ).toEqual([{ dated: true }]);
+        await expect(h.service`INSERT INTO knowledge_cite_pairs(atom_id,work_item_id,first_item_revision)
+        VALUES ('atom','task.0214',99)`).rejects.toMatchObject({
+          code: "23505",
+        });
+        await expect(h.service`INSERT INTO knowledge_read_daily(day,atom_id,principal_id,principal_class)
+        VALUES ('2026-11-30','atom','principal','invalid')`).rejects.toMatchObject(
+          { code: "23514" },
+        );
+        for (const table of counterTables) {
+          if (owner === "app") {
+            expect(await h.app.unsafe(`SELECT * FROM ${table}`)).toEqual([]);
+            expect(
+              await h.app.unsafe(`DELETE FROM ${table} RETURNING *`),
+            ).toEqual([]);
+          } else {
+            await expect(
+              h.app.unsafe(`SELECT * FROM ${table}`),
+            ).rejects.toMatchObject({ code: "42501" });
+            await expect(
+              h.app.unsafe(`DELETE FROM ${table}`),
+            ).rejects.toMatchObject({ code: "42501" });
+          }
+          expect(
+            await h.service`SELECT has_table_privilege(current_user,${table},'SELECT') AS sel,
+          has_table_privilege(current_user,${table},'INSERT') AS ins,
+          has_table_privilege(current_user,${table},'UPDATE') AS upd,
+          has_table_privilege(current_user,${table},'DELETE') AS del`,
+          ).toEqual([{ sel: true, ins: true, upd: true, del: true }]);
+        }
+        await expect(h.app`INSERT INTO knowledge_cite_pairs(atom_id,work_item_id,first_item_revision)
+        VALUES ('app-write','task.0214',13)`).rejects.toMatchObject({
+          code: "42501",
+        });
+        await expect(h.app`INSERT INTO knowledge_read_daily(day,atom_id,principal_id,principal_class)
+        VALUES ('2026-11-30','app-write','principal','external_agent')`).rejects.toMatchObject(
+          { code: "42501" },
+        );
+        expect(
+          await h.service`SELECT ok_count FROM knowledge_read_daily`,
+        ).toEqual([{ ok_count: 0 }]);
+        expect(
+          await h.service`SELECT count(*)::int AS n FROM knowledge_cite_pairs`,
+        ).toEqual([{ n: 1 }]);
+        await h.service`UPDATE knowledge_read_daily SET ok_count = ok_count + 1`;
+        await h.service`DELETE FROM knowledge_cite_pairs WHERE atom_id = 'atom'`;
+        const before = await counterState(h);
+        // The actual journal makes a legitimate repeat a no-op even with populated counters.
+        await migrate(drizzle(h[owner]), { migrationsFolder: migrations });
+        expect(await counterState(h)).toEqual(before);
+      });
+    },
+  );
+
+  const variants = [
+    { name: "exact-looking objects without qualified provenance", ddl: "" },
+    {
+      name: "wrong count default",
+      ddl: "ALTER TABLE knowledge_read_daily ALTER COLUMN ok_count SET DEFAULT -1",
+    },
+    {
+      name: "missing timestamp default",
+      ddl: "ALTER TABLE knowledge_cite_pairs ALTER COLUMN first_at DROP DEFAULT",
+    },
+    {
+      name: "wrong principal_class check",
+      ddl: `ALTER TABLE knowledge_read_daily DROP CONSTRAINT knowledge_read_daily_principal_class_check;
+      ALTER TABLE knowledge_read_daily ADD CONSTRAINT knowledge_read_daily_principal_class_check CHECK (principal_class <> 'invalid')`,
+    },
+    {
+      name: "extra constraint",
+      ddl: "ALTER TABLE knowledge_read_daily ADD CONSTRAINT unrelated_count_check CHECK (ok_count < 10)",
+    },
+    {
+      name: "extra unique index",
+      ddl: "CREATE UNIQUE INDEX unknown_counter_index ON knowledge_read_daily(atom_id)",
+    },
+    {
+      name: "permissive policy",
+      ddl: "CREATE POLICY unknown_counter_policy ON knowledge_read_daily FOR SELECT USING (true)",
+    },
+    {
+      name: "unknown ACL",
+      ddl: "GRANT SELECT ON knowledge_read_daily TO PUBLIC",
+    },
+    {
+      name: "unknown owner",
+      ddl: `ALTER TABLE knowledge_read_daily OWNER TO ${roles.app}`,
+    },
+    {
+      name: "disabled RLS",
+      ddl: "ALTER TABLE knowledge_read_daily NO FORCE ROW LEVEL SECURITY; ALTER TABLE knowledge_read_daily DISABLE ROW LEVEL SECURITY",
+    },
+  ];
+  it.each(variants)(
+    "refuses $name, preserving rows, catalog and journal",
+    async ({ ddl }) => {
+      await fixture(through94Template, async (h) => {
+        // Create the exact generated objects, but outside their journaled migration: shape is not provenance.
+        for (const statement of statements(await counterMigration).slice(1))
+          await h.migration.unsafe(statement);
+        await h.service`INSERT INTO knowledge_cite_pairs VALUES ('keep-atom','task.0214',13,'2026-11-29T19:47:00Z')`;
+        await h.service`INSERT INTO knowledge_read_daily VALUES ('2026-11-29','keep-atom','keep-principal','external_agent',7,3,'2026-11-29T19:47:00Z')`;
+        if (ddl) await h.migration.unsafe(ddl);
+        const before = await counterState(h);
+        await expect(
+          migrate(drizzle(h.migration), { migrationsFolder: migrations }),
+        ).rejects.toMatchObject({
+          cause: {
+            code: "P0001",
+            message:
+              "knowledge usage counter objects already exist; historical adoption is unqualified",
+          },
+        });
+        expect(await counterState(h)).toEqual(before);
+        expect(
+          await h.service`SELECT to_regclass('public.work_item_leases')::text AS lease`,
+        ).toEqual([{ lease: null }]);
+      });
+    },
+  );
+
+  it.each(counterTables)(
+    "refuses partial %s without creating its absent companion",
+    async (table) => {
+      await fixture(through94Template, async (h) => {
+        const create = statements(await counterMigration).find((s) =>
+          s.startsWith(`CREATE TABLE "${table}"`),
+        );
+        if (!create) throw new Error(`Missing generated DDL for ${table}`);
+        await h.migration.unsafe(create);
+        if (table === "knowledge_cite_pairs")
+          await h.service`INSERT INTO knowledge_cite_pairs VALUES ('keep','task.0214',13,'2026-11-29T19:47:00Z')`;
+        else
+          await h.service`INSERT INTO knowledge_read_daily VALUES ('2026-11-29','keep','principal','internal_run',1,0,'2026-11-29T19:47:00Z')`;
+        const before = await counterState(h);
+        await expect(
+          migrate(drizzle(h.migration), { migrationsFolder: migrations }),
+        ).rejects.toMatchObject({ cause: { code: "P0001" } });
+        expect(await counterState(h)).toEqual(before);
+      });
+    },
+  );
+
+  it.each([
+    "CREATE TYPE knowledge_cite_pairs AS (unrelated text)",
+    "CREATE VIEW knowledge_read_daily AS SELECT 'unrelated'::text AS value",
+    "CREATE TABLE unrelated_counter_owner(id integer); CREATE INDEX knowledge_cite_pairs_atom_id_work_item_id_pk ON unrelated_counter_owner(id)",
+    "CREATE TABLE unrelated_counter_owner(id integer); CREATE INDEX knowledge_read_daily_day_atom_id_principal_id_principal_class_pk ON unrelated_counter_owner(id)",
+  ])(
+    "refuses a reserved-name collision before creating either table: %s",
+    async (ddl) => {
+      await fixture(through94Template, async (h) => {
+        await h.migration.unsafe(ddl);
+        const before = await counterState(h);
+        await expect(
+          migrate(drizzle(h.migration), { migrationsFolder: migrations }),
+        ).rejects.toMatchObject({ cause: { code: "P0001" } });
+        expect(await counterState(h)).toEqual(before);
+      });
+    },
+  );
 });
 
 // The released behavioral contract over the adopted SQL store, each case in its own database cloned from the migrated template,

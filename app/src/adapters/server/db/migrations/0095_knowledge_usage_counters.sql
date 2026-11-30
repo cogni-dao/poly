@@ -1,31 +1,24 @@
--- Forward from main 0094. Candidate may already have PR334's counter tables;
--- preserve their rows and fail closed if that historical shape is incompatible.
+-- Forward from immutable main 0094; fresh creation only.
+-- PR334's 0092 hash occurs in the native candidate receipt, but applied DDL
+-- does not qualify the current defaults, constraints, indexes, RLS, policies,
+-- ownership or ACLs. No historical adoption path is qualified here.
+-- Refuse every existing/partial counter object BEFORE any DDL. An authorized
+-- runtime qualification is required before any future historical-state support;
+-- matching columns and primary keys alone never establish provenance or safety.
 DO $$
-DECLARE actual text[];
 BEGIN
-  IF to_regclass('public.knowledge_cite_pairs') IS NOT NULL THEN
-    SELECT array_agg(attname || ':' || format_type(atttypid, atttypmod) || ':' || attnotnull::text ORDER BY attnum)
-      INTO actual FROM pg_attribute WHERE attrelid = 'public.knowledge_cite_pairs'::regclass AND attnum > 0 AND NOT attisdropped;
-    IF actual IS DISTINCT FROM ARRAY['atom_id:text:true','work_item_id:text:true','first_item_revision:integer:true','first_at:timestamp with time zone:true'] THEN
-      RAISE EXCEPTION 'knowledge_cite_pairs historical shape is incompatible';
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.knowledge_cite_pairs'::regclass AND contype = 'p' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (atom_id, work_item_id)') THEN
-      RAISE EXCEPTION 'knowledge_cite_pairs historical primary key is incompatible';
-    END IF;
-  END IF;
-  IF to_regclass('public.knowledge_read_daily') IS NOT NULL THEN
-    SELECT array_agg(attname || ':' || format_type(atttypid, atttypmod) || ':' || attnotnull::text ORDER BY attnum)
-      INTO actual FROM pg_attribute WHERE attrelid = 'public.knowledge_read_daily'::regclass AND attnum > 0 AND NOT attisdropped;
-    IF actual IS DISTINCT FROM ARRAY['day:date:true','atom_id:text:true','principal_id:text:true','principal_class:text:true','ok_count:integer:true','fail_count:integer:true','updated_at:timestamp with time zone:true'] THEN
-      RAISE EXCEPTION 'knowledge_read_daily historical shape is incompatible';
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.knowledge_read_daily'::regclass AND contype = 'p' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (day, atom_id, principal_id, principal_class)') THEN
-      RAISE EXCEPTION 'knowledge_read_daily historical primary key is incompatible';
-    END IF;
+  IF to_regclass('public.knowledge_cite_pairs') IS NOT NULL
+    OR to_regclass('public.knowledge_read_daily') IS NOT NULL
+    OR to_regclass('public.knowledge_cite_pairs_atom_id_work_item_id_pk') IS NOT NULL
+    -- PostgreSQL truncates this generated 64-byte primary-key name to 63 bytes.
+    OR to_regclass('public.knowledge_read_daily_day_atom_id_principal_id_principal_class_p') IS NOT NULL
+    OR to_regtype('public.knowledge_cite_pairs') IS NOT NULL
+    OR to_regtype('public.knowledge_read_daily') IS NOT NULL THEN
+    RAISE EXCEPTION 'knowledge usage counter objects already exist; historical adoption is unqualified';
   END IF;
 END $$;
 --> statement-breakpoint
-CREATE TABLE IF NOT EXISTS "knowledge_cite_pairs" (
+CREATE TABLE "knowledge_cite_pairs" (
 	"atom_id" text NOT NULL,
 	"work_item_id" text NOT NULL,
 	"first_item_revision" integer NOT NULL,
@@ -34,7 +27,7 @@ CREATE TABLE IF NOT EXISTS "knowledge_cite_pairs" (
 );
 --> statement-breakpoint
 ALTER TABLE "knowledge_cite_pairs" ENABLE ROW LEVEL SECURITY;--> statement-breakpoint
-CREATE TABLE IF NOT EXISTS "knowledge_read_daily" (
+CREATE TABLE "knowledge_read_daily" (
 	"day" date NOT NULL,
 	"atom_id" text NOT NULL,
 	"principal_id" text NOT NULL,
