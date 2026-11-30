@@ -20,7 +20,7 @@ import {
   explodeToClaimants,
   parseEIP712DeploymentEnvironment,
   toReviewSubjectOverrides,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import { signDataV2Operation } from "@cogni/node-contracts";
 import { CHAIN_ID } from "@cogni/node-shared";
 import { NextResponse } from "next/server";

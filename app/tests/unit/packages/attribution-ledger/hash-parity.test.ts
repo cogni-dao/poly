@@ -22,7 +22,7 @@ import {
   explodeToClaimants,
   type ReceiptClaimantsRecord,
   type ReceiptForWeighting,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import { describe, expect, it } from "vitest";
 
 /**

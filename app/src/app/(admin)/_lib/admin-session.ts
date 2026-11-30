@@ -78,7 +78,13 @@ export async function requireAdminSession(
     .adminCheck(user.id)
     .catch(() => "unavailable" as const);
   if (allowed === "unavailable") return refuse("authz_unavailable", 503);
-  if (allowed !== "allow") return refuse("authz_denied", 403);
+  if (allowed !== "allow") {
+    container.log.warn(
+      { event: EVENT_NAMES.ADMIN_DENIED, action, userId: user.id, via },
+      EVENT_NAMES.ADMIN_DENIED
+    );
+    return refuse("authz_denied", 403);
+  }
 
   container.log.info(
     { event: EVENT_NAMES.ADMIN_ACTION, action, adminUserId: user.id, via },

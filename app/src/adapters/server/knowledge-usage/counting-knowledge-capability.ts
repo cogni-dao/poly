@@ -14,7 +14,7 @@
  * @internal
  */
 
-import type { KnowledgeCapability } from "@cogni/ai-tools";
+import type { KnowledgeCapability } from "@cogni/local-ai-tools";
 
 import type { KnowledgeReadCounter } from "@/ports";
 

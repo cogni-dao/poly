@@ -24,7 +24,7 @@ import {
   computeReceiptWeights,
   explodeToClaimants,
   type FinalClaimantAllocation,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import { withTenantScope } from "@cogni/db-client";
 import { type UserId, userActor } from "@cogni/ids";
 import type { OwnershipSummaryOutput } from "@cogni/node-contracts";

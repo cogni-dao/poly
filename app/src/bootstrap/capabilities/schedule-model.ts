@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import type { ModelRef } from "@cogni/ai-core";
-import type { ScheduleCapability } from "@cogni/ai-tools";
+import type { ScheduleCapability } from "@cogni/local-ai-tools";
 
 /** Bind each initiating run's server-selected model to new shared schedules. */
 export function bindScheduleModel(

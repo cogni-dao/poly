@@ -26,7 +26,7 @@ import {
   type AttributionIngestRunV1,
   runCollectPass,
 } from "@cogni/attribution-collect";
-import { createValidatedAttributionStore } from "@cogni/attribution-ledger";
+import { createValidatedAttributionStore } from "@cogni/local-attribution-ledger";
 import { CHAIN_ID, verifySchedulerBearer } from "@cogni/node-shared";
 import { NextResponse } from "next/server";
 import { z } from "zod";

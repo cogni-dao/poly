@@ -17,7 +17,7 @@ import {
   computeWeightConfigHash,
   deriveAllocationAlgoRef,
   validateWeightConfig,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import { reviewEpochOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";

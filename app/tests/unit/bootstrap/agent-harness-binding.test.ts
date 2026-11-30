@@ -4,11 +4,11 @@
 /**
  * Module: `@tests/unit/bootstrap/agent-harness-binding`
  * Purpose: Prove the binding invariants of the shared Cogni harness over Poly's REAL catalog and tool bundles (no fake entries).
- * Scope: Which graph can hold the shell, what the program-guarded prioritizer may hold, which contracts must declare a lock, and what the
+ * Scope: Which graph can hold the shell, what the read-only prioritizer may hold, which contracts must declare a lock, and what the
  *   coordinator prompt tells the model this node runs.
  * Invariants:
  *   - SHELL_ONLY_IN_COGNI: `core__sandbox_shell` is listed only by `cogni`.
- *   - PRIORITIZER_USES_PROGRAM: the released program restricts writes; every write has the standard permission requirement.
+ *   - PRIORITIZER_IS_READ_ONLY: every tool the prioritizer lists resolves to a `read_only` contract.
  *   - EVERY_WRITE_DECLARES_REQUIRES: a contract whose effect is not `read_only` declares `requires` (the guard denies it otherwise).
  *   - PROMPT_MATCHES_NODE: the coordinator prompt names no workflow or write tool this node does not run.
  * Side-effects: none
@@ -16,7 +16,7 @@
  * @internal
  */
 
-import { SANDBOX_SHELL_NAME } from "@cogni/ai-tools";
+import { SANDBOX_SHELL_NAME } from "@cogni/local-ai-tools";
 import { describe, expect, it } from "vitest";
 
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
@@ -34,7 +34,7 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     expect(holders).toEqual(["cogni"]);
   });
 
-  it("gives the work-prioritizer published guarded writes, each resolvable in the node bundle", () => {
+  it("gives the work-prioritizer only read_only tools, each resolvable in the node bundle", () => {
     const toolIds =
       POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"]?.toolIds ?? [];
     expect(toolIds.length).toBeGreaterThan(0);
@@ -48,14 +48,35 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
         ).toBe(true);
         continue;
       }
-      if (contract.effect !== "read_only") expect(contract.requires).toMatchObject({ scope: "work_item:transition" });
+      expect(contract.effect, `${id} effect`).toBe("read_only");
     }
   });
 
-  it("gives poly-brain only read_only tools", () => {
-    for (const id of POLY_NODE_LANGGRAPH_CATALOG["poly-brain"]?.toolIds ?? []) {
-      expect(byId.get(id)?.effect, `${id} effect`).toBe("read_only");
+  it("gives poly-brain and poly-research only read_only tools, each resolvable in the node bundle (adoption audit)", () => {
+    for (const graph of ["poly-brain", "poly-research"]) {
+      const toolIds = POLY_NODE_LANGGRAPH_CATALOG[graph]?.toolIds ?? [];
+      expect(toolIds.length, `${graph} tools`).toBeGreaterThan(0);
+      for (const id of toolIds) {
+        expect(byId.get(id)?.effect, `${graph}: ${id} effect`).toBe("read_only");
+        expect(byId.get(id)?.requires, `${graph}: ${id} requires`).toBeUndefined();
+      }
     }
+  });
+
+  it("names a seeded internal principal only where a graph needs one", () => {
+    const principals = Object.fromEntries(
+      Object.entries(POLY_NODE_LANGGRAPH_CATALOG).map(([name, entry]) => [
+        name,
+        entry.principal,
+      ])
+    );
+    // 0092 seeds node-ai and prioritizer. Poly's own graphs offer no scoped tool, so they name none.
+    expect(principals).toEqual({
+      cogni: "node-ai",
+      "work-prioritizer": "prioritizer",
+      "poly-brain": undefined,
+      "poly-research": undefined,
+    });
   });
 
   it("declares requires on every non-read_only contract in the node bundles", () => {
@@ -75,8 +96,10 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     const prompt = POLY_NODE_LANGGRAPH_CATALOG.cogni?.systemPrompt ?? "";
     expect(prompt).toContain("Host-owned registered workflows:");
     expect(prompt).not.toContain("work-closeout");
-    expect(prompt).toContain("core__work_item_update");
-    expect(prompt).toContain("core__work_item_artifact_record");
+    expect(prompt).not.toContain("core__work_item_update");
+    expect(prompt).not.toContain("core__work_item_artifact_record");
     expect(prompt).toContain("langgraph:work-prioritizer");
+    expect(prompt).toContain("langgraph:poly-brain");
+    expect(prompt).toContain("langgraph:poly-research");
   });
 });

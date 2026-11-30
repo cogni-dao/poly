@@ -16,7 +16,7 @@ import {
   EpochNotFoundError,
   EpochNotInReviewError,
   EpochNotOpenError,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import { DrizzleAttributionAdapter } from "@cogni/db-client";
 import {
   epochWindow,

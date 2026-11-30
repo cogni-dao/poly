@@ -19,7 +19,7 @@
  * @internal
  */
 
-import type { InsertReceiptParams } from "@cogni/attribution-ledger";
+import type { InsertReceiptParams } from "@cogni/local-attribution-ledger";
 import {
   type InternalDeliverReceiptsInput,
   internalDeliverReceiptsOperation,

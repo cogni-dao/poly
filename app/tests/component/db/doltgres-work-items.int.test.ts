@@ -97,14 +97,14 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
       .withEnvironment({ POSTGRES_PASSWORD: PASSWORD }).withExposedPorts(5432)
       .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2)).start();
     leaseSql = postgres(`postgres://postgres:${PASSWORD}@${leaseContainer.getHost()}:${leaseContainer.getMappedPort(5432)}/postgres`);
-    await leaseSql.unsafe(readFileSync(path.join(REPO_ROOT, "app/src/adapters/server/db/migrations/0094_little_famine.sql"), "utf8"));
+    await leaseSql.unsafe(readFileSync(path.join(REPO_ROOT, "app/src/adapters/server/db/migrations/0096_work_item_leases.sql"), "utf8"));
 	}, 180_000);
 
 	afterAll(async () => {
 		if (sql) await sql.end({ timeout: 5 });
-		await Promise.all(fixturePools.map((pool) => pool.end({ timeout: 0 }).catch(() => undefined)));
+		await Promise.all(fixturePools.map((pool) => pool.end({ timeout: 5 }).catch(() => undefined)));
     if (container) await container.stop();
-    if (leaseSql) await leaseSql.end({ timeout: 0 });
+    if (leaseSql) await leaseSql.end({ timeout: 5 });
     if (leaseContainer) await leaseContainer.stop();
 	});
 
@@ -215,7 +215,9 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
       await adapter.patch({ id, expectedRevision: cleared.revision, reason: "Finish fixture", set: { status: "cancelled" } }, { actor: owner });
       expect((await adapter.get(id))?.status).toBe("cancelled");
     } finally {
-      await Promise.all(pools.map((pool) => pool.end({ timeout: 0 }).catch(() => undefined)));
+      // A rejected operation may still be releasing its reserved writer lock.
+      // Graceful pool shutdown waits for that native release before closing the socket.
+      await Promise.all(pools.map((pool) => pool.end({ timeout: 5 })));
     }
   }, 60_000);
 
@@ -272,7 +274,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			await blocker
 				.unsafe("SELECT pg_advisory_unlock(5001001)")
 				.catch(() => undefined);
-			await blocker.end({ timeout: 0 });
+			await blocker.end({ timeout: 5 });
 		}
 
 		const maintenance = createWorkItemClient();
@@ -282,7 +284,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			);
 			await maintenance.unsafe("SELECT dolt_checkout('main')");
 		} finally {
-			await maintenance.end({ timeout: 0 });
+			await maintenance.end({ timeout: 5 });
 		}
 
 		const oldPool = sql;
@@ -315,7 +317,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			await lockHolder
 				.unsafe("SELECT pg_advisory_unlock(9501002)")
 				.catch(() => undefined);
-			await lockHolder.end({ timeout: 0 });
+			await lockHolder.end({ timeout: 5 });
 		}
 
 		// Reads kept serving throughout — including while the write pool was
@@ -336,7 +338,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 				),
 			).resolves.toHaveLength(0);
 		} finally {
-			await verifier.end({ timeout: 0 });
+			await verifier.end({ timeout: 5 });
 		}
 
 		const claimed = await adapter.claim({
@@ -365,7 +367,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 		expect(released.active).toBe(false);
 		await adapter.patch({ id, reason: "Finish fixture", set: { status: "cancelled" } }, { actor: principalId });
     await expect(adapter.get(id)).resolves.toMatchObject({ status: "cancelled" });
-		await readSql.end({ timeout: 0 });
+		await readSql.end({ timeout: 5 });
 	}, 60_000);
 
 	it("serves reads past an unprovable operation branch and quarantines it so writes recover", async () => {
@@ -471,7 +473,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 					`SELECT dolt_branch('-D', 'work-item-quarantine/${branch.slice("work-item-op/".length)}')`,
 				)
 				.catch(() => undefined);
-			await maintenance.end({ timeout: 0 });
+			await maintenance.end({ timeout: 5 });
 		}
 	}, 60_000);
 
@@ -561,7 +563,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 					.catch(() => undefined);
 				knowledgeSession.release();
 			}
-			await knowledgeSql.end({ timeout: 0 });
+			await knowledgeSql.end({ timeout: 5 });
 			await sql.unsafe("SELECT dolt_checkout('main')").catch(() => undefined);
 			if (before) {
 				await sql.unsafe(`SELECT dolt_reset('--hard', '${before}')`);

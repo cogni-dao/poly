@@ -10,8 +10,7 @@
  *   feature. This file is the regression test for that class of gap.
  * Scope: Catalog composition and allowlist/bundle agreement. Graph execution
  *   itself is proven on candidate.
- * Invariants: NODE_RUNTIME_CATALOG_BOUNDARY; BASE_IS_SPREAD_NEVER_EDITED;
- *   TOOL_ALLOWLIST_IS_APP_POLICY; NO_WRITE_SCOPE.
+ * Invariants: ONE_COMPOSED_CATALOG; TOOL_ALLOWLIST_IS_APP_POLICY; NO_WRITE_SCOPE.
  * Side-effects: none
  * Links: task.1791070967, story.5006, https://node-template.cognidao.org/knowledge/graph-execution-invariants
  * @internal
@@ -21,20 +20,16 @@ import {
   CORE_TOOL_BUNDLE,
   WEB_SEARCH_NAME,
   WORK_ITEM_READ_NAME,
-} from "@cogni/ai-tools";
-import { LANGGRAPH_CATALOG, SHARED_NODE_CATALOG } from "@cogni/langgraph-graphs";
-import {
-  CogniCompletionAdapter,
-  runWithCogniExecContext,
-  toLangChainToolsCaptured,
-} from "@cogni/langgraph-graphs/runtime";
+} from "@cogni/local-ai-tools";
+import { SHARED_LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
 import { POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME } from "@cogni/poly-graphs";
-import { WORK_ITEM_UPDATE_NAME, workItemUpdateContract } from "@cogni/shared-ai-tools";
+import { WORK_ITEM_UPDATE_NAME } from "@cogni/shared-ai-tools";
 import { describe, expect, it } from "vitest";
 
 import {
   POLY_BRAIN_NODE_TOOL_IDS,
   POLY_NODE_LANGGRAPH_CATALOG,
+  POLY_RESEARCH_NODE_TOOL_IDS,
 } from "@/bootstrap/ai/node-catalog";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { PRINCIPAL_TOOL_BUNDLE } from "@/bootstrap/ai/principal-tool-source";
@@ -59,16 +54,29 @@ describe("this node's langgraph catalog", () => {
     expect(`langgraph:${POLY_BRAIN}`).toBe("langgraph:poly-brain");
   });
 
-  it("preserves every shared graph rather than replacing the base catalog", () => {
-    // BASE_IS_SPREAD_NEVER_EDITED. Swapping the provider's catalog must not
-    // silently drop the published cogni coordinator or the program-guarded work-prioritizer.
-    for (const graphName of Object.keys(LANGGRAPH_CATALOG)) {
+  it("keeps every published graph except the one it omits, and adds exactly its own two", () => {
+    // ONE_COMPOSED_CATALOG: `add`, `narrow` and `omit` are the only changes to the published catalog.
+    const published = Object.keys(SHARED_LANGGRAPH_CATALOG).filter(
+      (name) => name !== "work-closeout"
+    );
+    for (const graphName of published) {
       expect(POLY_NODE_LANGGRAPH_CATALOG[graphName]).toBeDefined();
     }
+    expect(POLY_NODE_LANGGRAPH_CATALOG["work-closeout"]).toBeUndefined();
     expect(POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"]?.graphFactory).toBeTypeOf("function");
     expect(Object.keys(POLY_NODE_LANGGRAPH_CATALOG)).toHaveLength(
-      Object.keys(LANGGRAPH_CATALOG).length + 1
+      published.length + 2
     );
+  });
+
+  it("registers poly-research as a peer graph, with only the read-only tools this node binds", () => {
+    const entry = POLY_NODE_LANGGRAPH_CATALOG["poly-research"];
+    expect(entry?.graphFactory).toBeTypeOf("function");
+    expect(entry?.toolIds).toEqual(POLY_RESEARCH_NODE_TOOL_IDS);
+    expect(POLY_RESEARCH_NODE_TOOL_IDS).toEqual([WEB_SEARCH_NAME]);
+    // Neither of Poly's graphs names a principal: every tool they offer is read_only.
+    expect(entry?.principal).toBeUndefined();
+    expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.principal).toBeUndefined();
   });
 
   it("allowlists exactly web search and the one account-read capability", () => {
@@ -113,66 +121,13 @@ describe("this node's langgraph catalog", () => {
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__poly_cancel_order");
   });
 
-  it("preserves the native train update schema, CAS input and refusal through the installed runtime", async () => {
-    let received: unknown;
-    let offered: unknown;
-    const refusal = { success: false, code: "revision_conflict", currentRevision: 8 };
-    const [tool] = toLangChainToolsCaptured({
-      contracts: [workItemUpdateContract],
-      toolExecFn: async (_name, args) => {
-        received = args;
-        return { ok: true, value: refusal };
-      },
-    });
-    if (!tool) throw new Error("Work-item tool missing");
-    const adapter = new CogniCompletionAdapter().bindTools([tool]);
-    await runWithCogniExecContext({
-      completionFn: (params) => {
-        offered = params.tools;
-        return {
-          stream: (async function* () {})(),
-          final: Promise.resolve({ ok: true, content: "ok" }),
-        };
-      },
-      tokenSink: { push: () => {} },
-      toolExecFn: async () => ({ ok: true, value: {} }),
-    }, () => adapter.invoke([], { configurable: { model: "test-model" } }));
-
-    // Poly supplies native Zod contracts, not a raw ToolSpec adapter. Check
-    // what reaches the model through the node's actual installed runtime.
-    expect(offered).toMatchObject([{
-      function: { parameters: {
-        required: ["id", "reason", "set"],
-        properties: {
-          expectedRevision: { type: "number" },
-          cites: { type: "array", items: { properties: { id: { type: "string" } } } },
-          set: { type: "object", properties: {
-            status: { enum: expect.arrayContaining(["cancelled"]) },
-          } },
-        },
-      } },
-    }]);
-    const input = {
-      id: "task.0214",
-      expectedRevision: 7,
-      reason: "Cancel the superseded item while preserving its history",
-      cites: [{ id: "adopt-node-package-release" }],
-      set: { status: "cancelled", labels: ["goal:goal-ai-work-converges"] },
-    };
-    const result = await tool.invoke(input, {
-      configurable: { toolIds: [WORK_ITEM_UPDATE_NAME] },
-    });
-    expect(received).toEqual(input);
-    expect(JSON.parse(result)).toEqual(refusal);
-  });
-
   // task.0086: the shared work-prioritizer writes only through core__work_item_update, guarded only
-  // when the shared runner passes its published `program`, principal and hooks.
-  it("offers published work-prioritizer reads and guarded write tools", () => {
+  // when the runner passes `program`. This node's runner does not, so triage writes are off.
+  it("offers work-prioritizer core__work_item_read and no work-item write tool", () => {
     const toolIds = POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"]?.toolIds ?? [];
     expect(toolIds).toContain(WORK_ITEM_READ_NAME);
-    expect(toolIds).toContain(WORK_ITEM_UPDATE_NAME);
-    expect(toolIds).toContain("core__work_item_artifact_record");
+    expect(toolIds).not.toContain(WORK_ITEM_UPDATE_NAME);
+    expect(toolIds).not.toContain("core__work_item_artifact_record");
 
     const byId = new Map(
       POLY_CORE_TOOL_BUNDLE.map((bound) => [bound.contract.name, bound.contract])
@@ -186,26 +141,23 @@ describe("this node's langgraph catalog", () => {
       expect(byId.has(toolId), `${toolId} in the node tool bundle`).toBe(true);
       expect(bindings[toolId], `${toolId} bound`).toBeDefined();
     }
-    // Every offered state change keeps the shared permission door.
+    // Nothing offered may change state.
     for (const toolId of toolIds) {
-      if (byId.get(toolId)?.effect === "state_change")
-        expect(byId.get(toolId)?.requires).toMatchObject({ scope: "work_item:transition" });
+      expect(byId.get(toolId)?.effect, `${toolId} effect`).not.toBe("state_change");
     }
   });
 
-  it("keeps the published prioritizer program, principal, factory and prompt", () => {
-    const entry = POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"];
-    const shared = SHARED_NODE_CATALOG["work-prioritizer"];
-    expect(entry).toMatchObject({ sharedRuntime: true, principal: shared.principal, program: shared.program });
-    expect(entry?.graphFactory).toBe(shared.graphFactory);
-    expect(entry?.systemPrompt).toBe(shared.systemPrompt);
-    expect(entry?.systemPrompt).not.toContain("READ-ONLY ON THIS NODE");
+  it("tells work-prioritizer it is read-only, after the shared prompt", () => {
+    const prompt = POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"]?.systemPrompt ?? "";
+    expect(prompt).toContain("READ-ONLY ON THIS NODE: triage writes are off");
+    expect(prompt.indexOf("READ-ONLY ON THIS NODE")).toBeGreaterThan(0);
   });
 
-  it("publishes exactly the cogni coordinator, the program-guarded work-prioritizer and poly-brain", () => {
+  it("publishes exactly the cogni coordinator, the read-only work-prioritizer, poly-brain and poly-research", () => {
     expect(Object.keys(POLY_NODE_LANGGRAPH_CATALOG).sort()).toEqual([
       "cogni",
       "poly-brain",
+      "poly-research",
       "work-prioritizer",
     ]);
   });

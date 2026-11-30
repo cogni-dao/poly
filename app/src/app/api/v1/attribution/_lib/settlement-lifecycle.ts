@@ -15,7 +15,7 @@ import {
   type AttributionStore,
   deriveSettlementLifecycle,
   type SettlementRevisionRecord,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import type { SettlementLifecycleOutput } from "@cogni/node-contracts";
 
 const ZERO_ROOT =

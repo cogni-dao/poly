@@ -54,7 +54,7 @@ import {
   type CatalogBoundTool,
   type ToolContract,
   toToolSpec,
-} from "@cogni/ai-tools";
+} from "@cogni/local-ai-tools";
 import type { Database } from "@cogni/db-client";
 import {
   polyAccountCopyTradeOrdersBoundTool,

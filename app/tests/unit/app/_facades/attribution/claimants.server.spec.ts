@@ -11,7 +11,7 @@
  * @internal
  */
 
-import type { AttributionStore } from "@cogni/attribution-ledger";
+import type { AttributionStore } from "@cogni/local-attribution-ledger";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/bootstrap/container", () => ({

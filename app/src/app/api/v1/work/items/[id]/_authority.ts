@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { SAME_DOOR_ROUTES } from "@cogni/agent-grants";
+import { composeAgentRoutes } from "@cogni/agent-grants";
 import { NextResponse } from "next/server";
 import { resolveRequestActorKind } from "@/app/_lib/auth/request-identity";
 import { getContainer } from "@/bootstrap/container";
@@ -13,7 +13,7 @@ export async function workItemWriteRefusal(
   routeId: "work.items.patch" | "work.items.artifacts.create",
 ): Promise<NextResponse | null> {
   try {
-    const twin = SAME_DOOR_ROUTES[toolId];
+    const twin = composeAgentRoutes().sameDoorRoutes[toolId];
     if (!twin?.routes.includes(routeId)) {
       return NextResponse.json({ error: "authz_unavailable" }, { status: 503 });
     }

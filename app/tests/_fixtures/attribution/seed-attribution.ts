@@ -25,7 +25,7 @@ import type {
   InsertUserProjectionParams,
   UpsertEvaluationParams,
   UpsertSelectionParams,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import type { Database } from "@cogni/db-client";
 import { userBindings, users } from "@cogni/db-schema";
 

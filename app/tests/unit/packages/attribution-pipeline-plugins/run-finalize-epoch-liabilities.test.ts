@@ -15,7 +15,7 @@ import {
   type AttributionEpoch,
   type AttributionStore,
   computeApproverSetHash,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import { verifyTypedData } from "viem";
 import { describe, expect, it, vi } from "vitest";
 

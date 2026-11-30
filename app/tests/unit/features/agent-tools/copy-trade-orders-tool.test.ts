@@ -19,7 +19,7 @@
  * @internal
  */
 
-import { type ToolContract, toToolSpec } from "@cogni/ai-tools";
+import { type ToolContract, toToolSpec } from "@cogni/local-ai-tools";
 import {
   POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
   polyAccountCopyTradeOrdersBoundTool,

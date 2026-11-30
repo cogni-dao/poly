@@ -18,7 +18,7 @@
  * @internal
  */
 
-import type { SandboxShellCapability } from "@cogni/ai-tools";
+import type { SandboxShellCapability } from "@cogni/local-ai-tools";
 import {
   createSandboxPushTokenEnv,
   createSandboxShellCapability as composeSandboxShellCapability,

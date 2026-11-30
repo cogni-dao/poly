@@ -27,4 +27,4 @@ export type {
   InsertStatementParams,
   InsertUserProjectionParams,
   UpsertSelectionParams,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";

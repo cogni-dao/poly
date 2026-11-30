@@ -18,7 +18,7 @@ import type {
   ScheduleCreateParams,
   ScheduleInfo,
   ScheduleUpdateParams,
-} from "@cogni/ai-tools";
+} from "@cogni/local-ai-tools";
 import type { UserId } from "@cogni/ids";
 import { toUserId } from "@cogni/ids";
 import type { ScheduleUserPort } from "@cogni/scheduler-core";

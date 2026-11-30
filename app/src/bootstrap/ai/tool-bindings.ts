@@ -23,7 +23,7 @@ import type {
   ToolImplementation,
   VcsCapability,
   WebSearchCapability,
-} from "@cogni/ai-tools";
+} from "@cogni/local-ai-tools";
 import {
   createEdoHypothesizeImplementation,
   createEdoRecordOutcomeImplementation,
@@ -64,7 +64,7 @@ import {
   WEB_SEARCH_NAME,
   WORK_ITEM_QUERY_NAME,
   WORK_ITEM_READ_NAME,
-} from "@cogni/ai-tools";
+} from "@cogni/local-ai-tools";
 
 import {
   createEdoDecideImplementation,

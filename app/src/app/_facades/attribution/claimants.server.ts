@@ -22,7 +22,7 @@ import {
   computeAttributionStatementLines,
   computeReceiptWeights,
   explodeToClaimants,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import type {
   EpochClaimantLineItemDto,
   EpochClaimantsOutput,

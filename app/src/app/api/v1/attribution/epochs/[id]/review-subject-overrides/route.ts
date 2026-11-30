@@ -15,7 +15,7 @@ import {
   CLAIMANT_SHARE_DENOMINATOR_PPM,
   type ClaimantShare,
   claimantKey,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import {
   deleteReviewSubjectOverrideOperation,
   getReviewSubjectOverridesOperation,

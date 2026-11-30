@@ -16,7 +16,7 @@ import {
   type ClaimantLiabilityLifecycleRecord,
   deriveSettlementLifecycle,
   type SettlementRevisionRecord,
-} from "@cogni/attribution-ledger";
+} from "@cogni/local-attribution-ledger";
 import { describe, expect, it } from "vitest";
 
 const NODE_ID = "00000000-0000-4000-a000-000000000001";

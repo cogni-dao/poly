@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /** Published evaluation behavior composed with Poly's existing product policy. */
-import { type CatalogBoundTool, CORE_TOOL_BUNDLE } from "@cogni/ai-tools";
+import { type CatalogBoundTool, CORE_TOOL_BUNDLE } from "@cogni/local-ai-tools";
 import {
   METRIC_TOOL_BUNDLE,
   CORE_TOOL_BUNDLE as SHARED_TOOL_BUNDLE,
