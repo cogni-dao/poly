@@ -8,6 +8,10 @@
  * Invariants:
  *   - ALS_NOT_SHARED: ExecutionScope is app-local, never exported to @cogni/graph-execution-core
  *   - BILLING_SET_BY_LAUNCHER: runInScope is called by the launcher (chat, schedule, webhook)
+ *   - PROCESS_WIDE_STORE: the store lives in the process registry (`processSingleton`,
+ *     persistent), not in a module variable — see CONTEXT_CARRIERS_ARE_PROCESS_WIDE in
+ *     shared/util/process-singleton.ts. Writer (`runInScope`, request graph) and reader
+ *     (`getExecutionScope`, the container's tools) may be different module copies.
  *   - ABORT_CHAT_ONLY: abortSignal is temporary tech debt for browser disconnect, not durable cancellation
  * Side-effects: none (ALS is process-scoped, no I/O)
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/unified-graph-launch.md
@@ -18,6 +22,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 import type { SourceSystem } from "@cogni/ai-core";
 import type { BillingContext, LlmService } from "@/ports";
+import { processSingleton } from "@/shared/util/process-singleton";
 
 /**
  * Per-run execution scope set by the launcher, read by static inner providers.
@@ -37,7 +42,15 @@ export interface ExecutionScope {
   readonly usageSource: SourceSystem;
 }
 
-const executionScopeStorage = new AsyncLocalStorage<ExecutionScope>();
+// CONTEXT_CARRIERS_ARE_PROCESS_WIDE (bug.5066): the process-wide container's tools
+// (schedule, sandbox, ...) call getExecutionScope() from the bundle graph that built
+// the container, while runInScope() runs in the graph serving the request. A
+// module-level store would be two stores: the tool would read an empty one.
+const executionScopeStorage = processSingleton(
+  "ai.execution-scope.als",
+  () => new AsyncLocalStorage<ExecutionScope>(),
+  { persistent: true }
+);
 
 /**
  * Get the current execution scope. Throws if called outside runInScope.
