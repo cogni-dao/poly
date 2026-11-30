@@ -22,13 +22,16 @@ containers:
   app:
     image: .
     variables:
-      # Trusted coding audience (story.0090, hub `node-sandbox-design`): exact authenticated user UUIDs of the callers
-      # allowed to use shared Cogni coding. The union of two sets, none yet verified from correlated server evidence:
-      #   (a) the flock-leader identity the validator uses on poly-test: no Poly candidate key authenticates today
-      #       (every key in .env.cogni is an operator key or expired; Poly serves no /api/v1/agent/me), so its Poly user UUID is unproven;
-      #   (b) the CEO's Poly candidate account: no existing Poly admin approval is logged, so it is unproven.
-      # Empty denies everyone: no chat user can code, and the shell is not offered. Add each UUID in a reviewed change, with its evidence.
-      COGNI_CODING_ACTOR_IDS: ""
+      # Trusted coding audience (story.0090, hub `node-sandbox-design`): exact authenticated Poly user UUIDs of the callers
+      # allowed to use shared Cogni coding (union list; the node-ai `sandbox:exec` role still has to be On, and the
+      # sandbox, SANDBOX_EXECD_TOKEN, NODE_AI_OPERATOR_KEY and COGNI_OPERATOR_URL must exist on the lane).
+      #   edf43d78-c778-48a7-9630-7d1017c8da1a  flock-leader-conductor on poly-test: registered 2026-11-29 through POST /api/v1/agent/register
+      #                                          on poly-test.cognidao.org (201 userId; the key then authenticates there). Absent in production.
+      #   17e43aa4-c0fd-41f3-bbcb-4201febe844c  flock-leader-conductor on production: the sub of the key that authenticates on poly.cognidao.org
+      #                                          (GET /api/v1/cognition 200, 2026-11-29). Absent on candidate-a.
+      # Still to add, each in a reviewed change with its evidence: the CEO's Poly candidate account and the CEO's Poly production account
+      # (each user's own GET /api/v1/users/me on that host; the account that turns node-ai `sandbox:exec` On at /admin/ai-access).
+      COGNI_CODING_ACTOR_IDS: "edf43d78-c778-48a7-9630-7d1017c8da1a,17e43aa4-c0fd-41f3-bbcb-4201febe844c"
     resources:
       requests:
         cpu: "2"
