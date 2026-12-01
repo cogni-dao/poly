@@ -33,6 +33,7 @@ import { getSessionUser } from "@/app/_lib/auth/session";
 import { resolveServiceReadDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getTraderComparisonCached } from "@/features/wallet-analysis/server/research-read-cache";
+import { isDbCapacityError } from "@/features/wallet-analysis/server/slice-failure";
 import {
   EVENT_NAMES,
   logEvent,
@@ -85,16 +86,24 @@ export const GET = wrapRouteHandlerWithLogging(
         })),
         queryParse.data.interval
       );
-    } catch {
+    } catch (err) {
+      // bug.5070: DB connection capacity (53300) is transient — retryable 503, not a 500.
+      const capacity = isDbCapacityError(err);
       logTraderComparisonComplete(ctx, {
         startedAt,
-        status: 500,
+        status: capacity ? 503 : 500,
         outcome: "error",
-        errorCode: "service_failed",
+        errorCode: capacity ? "db_capacity_unavailable" : "service_failed",
         walletCount: queryParse.data.wallet.length,
         traderCount: 0,
         warningCount: 0,
       });
+      if (capacity) {
+        return NextResponse.json(
+          { error: "db_capacity_unavailable", retryable: true },
+          { status: 503, headers: { "Retry-After": "5" } }
+        );
+      }
       return NextResponse.json(
         { error: "Internal server error" },
         { status: 500 }

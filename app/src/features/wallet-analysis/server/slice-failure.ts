@@ -23,6 +23,20 @@ import { safeErrorDimensions } from "@/shared/observability/safe-error-dimension
 
 export { isDbCapacityError };
 
+/**
+ * True when Postgres cancelled the statement at its `statement_timeout` (SQLSTATE 57014).
+ * Cause-aware: Drizzle wraps the driver error as `cause`, so a bare `error.code` check
+ * misses it and the cancel surfaces as an opaque 500 (bug.5070).
+ */
+export function isStatementTimeoutError(err: unknown): boolean {
+  const dims = safeErrorDimensions(err);
+  const code = dims.cause_code ?? dims.err_code;
+  if (code === "57014") return true;
+  return /statement timeout/i.test(
+    `${dims.err ?? ""} ${dims.cause_message ?? ""}`
+  );
+}
+
 export interface SliceFailureLogger {
   warn: (fields: Record<string, unknown>, message: string) => void;
 }

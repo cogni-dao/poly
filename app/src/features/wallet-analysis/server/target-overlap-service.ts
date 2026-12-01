@@ -17,6 +17,10 @@
  *   - LIVE_POSITION_ONLY: aggregations include only positions that are
  *     `active=true AND shares>0 AND last_observed_at >= NOW() - 6h` —
  *     `liveCurrentPositionSql` from `current-position-staleness.ts`.
+ *   - BOUNDED_BY_LIVE_PAIRS (bug.5070): fill volume is read only for the live
+ *     (wallet, condition) pairs (rollup primary-key probe per pair + boundary/tail
+ *     fills joined to the pairs), in one statement on one connection. Cost scales
+ *     with open positions, never with a wallet's lifetime rollup rows.
  *   - NO_BUCKET_PNL: this slice intentionally does not emit per-bucket PnL.
  *     Unrealized P/L on currently-open positions misleads next to the P/L
  *     tab line chart's net (realized + unrealized) cumulative from
@@ -36,11 +40,14 @@ import type {
   PolyResearchTargetOverlapResponse,
   PolyWalletOverviewInterval,
 } from "@cogni/poly-node-contracts";
-import { eq, sql } from "drizzle-orm";
+import { inArray, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { liveCurrentPositionSql } from "./current-position-staleness";
-import { windowedFillFlowsSelect } from "./fill-rollup-service";
+import {
+  windowedFillVolumeForPairsSelect,
+  withResearchReadTimeout,
+} from "./fill-rollup-service";
 
 type Db =
   | NodePgDatabase<Record<string, unknown>>
@@ -73,20 +80,37 @@ type OverlapAggRow = {
   swisstony_fill_volume_usdc: string | number | null;
 };
 
+/**
+ * Statement ceiling for the overlap read (bug.5070). The statement is bounded by
+ * the live-position pair count, so it should finish well under this; the ceiling
+ * only exists so a regression frees its pool connection instead of holding it.
+ */
+export const TARGET_OVERLAP_READ_TIMEOUT_MS = 5_000;
+
 export async function getTargetOverlapSlice(
   db: Db,
   interval: PolyWalletOverviewInterval
 ): Promise<PolyResearchTargetOverlapResponse> {
-  const [rn1, swisstony] = await Promise.all([
-    readWalletId(db, RN1.address),
-    readWalletId(db, SWISSTONY.address),
-  ]);
   const windowStartIso = windowStartFor(interval).toISOString();
-  const rows = await readOverlapRows(
+  // ONE_CONNECTION (bug.5070): wallet resolution and the aggregate share one short
+  // transaction (one pooled connection). Resolving the two wallets with two parallel
+  // statements took two connections from the 4-slot service pool next to the other
+  // research panels' reads.
+  const { rn1, swisstony, rows } = await withResearchReadTimeout(
     db,
-    rn1?.id ?? null,
-    swisstony?.id ?? null,
-    windowStartIso
+    async (tx) => {
+      const wallets = await readWalletIds(tx, [RN1.address, SWISSTONY.address]);
+      const rn1Id = wallets.get(RN1.address) ?? null;
+      const swisstonyId = wallets.get(SWISSTONY.address) ?? null;
+      const aggRows = await readOverlapRows(
+        tx,
+        rn1Id,
+        swisstonyId,
+        windowStartIso
+      );
+      return { rn1: rn1Id, swisstony: swisstonyId, rows: aggRows };
+    },
+    TARGET_OVERLAP_READ_TIMEOUT_MS
   );
   const buckets = buildBuckets(rows);
   return {
@@ -100,27 +124,35 @@ export async function getTargetOverlapSlice(
   };
 }
 
-async function readWalletId(
+async function readWalletIds(
   db: Db,
-  walletAddress: string
-): Promise<{ id: string } | null> {
+  walletAddresses: readonly string[]
+): Promise<Map<string, string>> {
   const rows = await db
-    .select({ id: polyTraderWallets.id })
+    .select({
+      id: polyTraderWallets.id,
+      walletAddress: polyTraderWallets.walletAddress,
+    })
     .from(polyTraderWallets)
-    .where(eq(polyTraderWallets.walletAddress, walletAddress))
-    .limit(1);
-  return rows[0] ?? null;
+    .where(inArray(polyTraderWallets.walletAddress, [...walletAddresses]));
+  return new Map(rows.map((row) => [row.walletAddress, row.id]));
 }
 
 /**
- * Rollup-backed since task.research-rollup-read-models: the `volumes` CTE
- * joins per-(wallet, condition, token) windowed flows from
- * `poly_trader_fill_rollups_daily` (+ boundary/tail fills,
- * `windowedFillFlowsSelect`) instead of the raw `poly_trader_fills` join that
- * re-scanned both wallets' full histories on every request (25s on prod).
- * `buy_usdc + sell_usdc` per flow row reproduces the legacy side-agnostic
- * `SUM(size_usdc)` exactly; markets with no windowed fills produce no volumes
- * row, matching the legacy inner join.
+ * ONE bounded statement (bug.5070). The pair set is the live current positions of the
+ * two wallets (`wallet_markets`: one row per active (wallet, condition), bounded by the
+ * open-position count, not by fill history). Fill volume is then read FOR THOSE PAIRS ONLY
+ * (`windowedFillVolumeForPairsSelect`): rolled days are probed per pair through the
+ * `poly_trader_fill_rollups_daily` primary key, plus the boundary-day / not-yet-rolled-tail
+ * fills joined to the pairs. The previous shape aggregated every (condition, token, day)
+ * rollup row both wallets ever wrote and only then joined to the live markets, so the ALL
+ * interval walked the lifetime rollup (tens of seconds, then a 500 on prod).
+ *
+ * Output equivalence with the legacy side-agnostic `SUM(size_usdc)`: a wallet's volume counts
+ * toward a bucket only for markets where that wallet is active (rn1_only/shared for RN1,
+ * swisstony_only/shared for swisstony) — exactly the pairs in `wallet_markets`.
+ * Markets with no windowed fills produce no volume row (COALESCE to 0 below), matching the
+ * legacy inner join.
  *
  * @internal — exported for the rollup parity tests only.
  */
@@ -130,7 +162,8 @@ export async function readOverlapRows(
   swisstonyWalletId: string | null,
   windowStartIso: string
 ): Promise<OverlapAggRow[]> {
-  const flows = windowedFillFlowsSelect({
+  const volumeByPair = windowedFillVolumeForPairsSelect({
+    pairs: sql`wallet_markets`,
     walletIds: [rn1WalletId, swisstonyWalletId],
     windowStartIso,
   });
@@ -168,29 +201,27 @@ export async function readOverlapRows(
       WHERE wallet_key IS NOT NULL
       GROUP BY condition_id
     ),
-    flows AS (${flows}),
+    wallet_markets AS (
+      SELECT ${rn1WalletId}::uuid AS wallet_id, 'rn1' AS wallet_key, condition_id, bucket
+      FROM markets
+      WHERE rn1_active
+      UNION ALL
+      SELECT ${swisstonyWalletId}::uuid AS wallet_id, 'swisstony' AS wallet_key, condition_id, bucket
+      FROM markets
+      WHERE swisstony_active
+    ),
+    pair_volumes AS (${volumeByPair}),
     volumes AS (
       SELECT
-        m.bucket,
-        COALESCE(SUM(fl.buy_usdc + fl.sell_usdc) FILTER (
-          WHERE (m.bucket = 'rn1_only' OR m.bucket = 'shared')
-            AND fl.trader_wallet_id = ${rn1WalletId}::uuid
-        ), 0)
-        + COALESCE(SUM(fl.buy_usdc + fl.sell_usdc) FILTER (
-          WHERE (m.bucket = 'swisstony_only' OR m.bucket = 'shared')
-            AND fl.trader_wallet_id = ${swisstonyWalletId}::uuid
-        ), 0) AS fill_volume_usdc,
-        COALESCE(SUM(fl.buy_usdc + fl.sell_usdc) FILTER (
-          WHERE (m.bucket = 'rn1_only' OR m.bucket = 'shared')
-            AND fl.trader_wallet_id = ${rn1WalletId}::uuid
-        ), 0) AS rn1_fill_volume_usdc,
-        COALESCE(SUM(fl.buy_usdc + fl.sell_usdc) FILTER (
-          WHERE (m.bucket = 'swisstony_only' OR m.bucket = 'shared')
-            AND fl.trader_wallet_id = ${swisstonyWalletId}::uuid
-        ), 0) AS swisstony_fill_volume_usdc
-      FROM markets m
-      JOIN flows fl ON fl.condition_id = m.condition_id
-      GROUP BY m.bucket
+        wm.bucket,
+        COALESCE(SUM(pv.volume_usdc), 0) AS fill_volume_usdc,
+        COALESCE(SUM(pv.volume_usdc) FILTER (WHERE wm.wallet_key = 'rn1'), 0) AS rn1_fill_volume_usdc,
+        COALESCE(SUM(pv.volume_usdc) FILTER (WHERE wm.wallet_key = 'swisstony'), 0) AS swisstony_fill_volume_usdc
+      FROM wallet_markets wm
+      JOIN pair_volumes pv
+        ON pv.wallet_id = wm.wallet_id
+       AND pv.condition_id = wm.condition_id
+      GROUP BY wm.bucket
     )
     SELECT
       m.bucket,
