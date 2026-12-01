@@ -133,3 +133,23 @@ describe("knowledge merge and reject are one admin door (bug.5677)", () => {
     expect(port.merge).not.toHaveBeenCalled();
   });
 });
+
+describe("a refusal from another module instance still maps to 403 (bug.5677 prod)", () => {
+  it("matches NodeAdminRequiredError by name and status, not only by class", async () => {
+    const foreign = Object.assign(new Error("knowledge.contributions.merge requires node admin"), {
+      name: "NodeAdminRequiredError",
+      errorCode: "authz_denied",
+      status: 403,
+      action: "knowledge.contributions.merge",
+      reason: null,
+    });
+    (fake.container as { knowledgeContributionService: unknown }).knowledgeContributionService = {
+      merge: vi.fn(async () => {
+        throw foreign;
+      }),
+    };
+    const res = await call("merge", "other-user", "session");
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ errorCode: "authz_denied" });
+  });
+});
