@@ -1,5 +1,5 @@
 {
-  "id": "73c7bcc2-7ad4-4a0f-b907-88652e0ee67c",
+  "id": "87464c3d-0669-4576-97d9-b2c3ba646a85",
   "prevId": "0ee8c78c-884c-44d0-a614-4d9df44be446",
   "version": "7",
   "dialect": "postgresql",
@@ -285,6 +285,390 @@
         "agent_access_requests_lifecycle_consistent": {
           "name": "agent_access_requests_lifecycle_consistent",
           "value": "(\n        \"agent_access_requests\".\"status\" IN ('pending','expired')\n        AND \"agent_access_requests\".\"billing_account_id\" IS NULL\n        AND \"agent_access_requests\".\"approved_grant_id\" IS NULL\n        AND \"agent_access_requests\".\"decision_by_user_id\" IS NULL\n        AND \"agent_access_requests\".\"decided_at\" IS NULL\n        AND \"agent_access_requests\".\"token_consumed_at\" IS NULL\n      ) OR (\n        \"agent_access_requests\".\"status\" = 'denied'\n        AND \"agent_access_requests\".\"billing_account_id\" IS NOT NULL\n        AND \"agent_access_requests\".\"approved_grant_id\" IS NULL\n        AND \"agent_access_requests\".\"decision_by_user_id\" IS NOT NULL\n        AND \"agent_access_requests\".\"decided_at\" IS NOT NULL\n        AND \"agent_access_requests\".\"token_consumed_at\" IS NOT NULL\n      ) OR (\n        \"agent_access_requests\".\"status\" IN ('approved','revoked')\n        AND \"agent_access_requests\".\"billing_account_id\" IS NOT NULL\n        AND \"agent_access_requests\".\"approved_grant_id\" IS NOT NULL\n        AND \"agent_access_requests\".\"decision_by_user_id\" IS NOT NULL\n        AND \"agent_access_requests\".\"decided_at\" IS NOT NULL\n        AND \"agent_access_requests\".\"token_consumed_at\" IS NOT NULL\n      )"
+        }
+      },
+      "isRLSEnabled": true
+    },
+    "public.agent_principals": {
+      "name": "agent_principals",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "slug": {
+          "name": "slug",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "owner_source_kind": {
+          "name": "owner_source_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "owner_source_ref": {
+          "name": "owner_source_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "agent_principals_slug_unique": {
+          "name": "agent_principals_slug_unique",
+          "columns": [
+            {
+              "expression": "slug",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_principals_user_id_unique": {
+          "name": "agent_principals_user_id_unique",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_principals_org_source_unique": {
+          "name": "agent_principals_org_source_unique",
+          "columns": [
+            {
+              "expression": "owner_source_kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_source_ref",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"agent_principals\".\"kind\" = 'org'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "agent_principals_user_id_users_id_fk": {
+          "name": "agent_principals_user_id_users_id_fk",
+          "tableFrom": "agent_principals",
+          "tableTo": "users",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {
+        "agent_principals_read": {
+          "name": "agent_principals_read",
+          "as": "PERMISSIVE",
+          "for": "SELECT",
+          "to": [
+            "public"
+          ],
+          "using": "true"
+        }
+      },
+      "checkConstraints": {
+        "agent_principals_kind_canonical": {
+          "name": "agent_principals_kind_canonical",
+          "value": "\"agent_principals\".\"kind\" IN ('internal','external','org')"
+        },
+        "agent_principals_org_has_owner_source": {
+          "name": "agent_principals_org_has_owner_source",
+          "value": "\"agent_principals\".\"kind\" <> 'org' OR (\"agent_principals\".\"owner_source_kind\" IS NOT NULL AND \"agent_principals\".\"owner_source_ref\" IS NOT NULL)"
+        },
+        "agent_principals_internal_has_slug": {
+          "name": "agent_principals_internal_has_slug",
+          "value": "\"agent_principals\".\"kind\" <> 'internal' OR \"agent_principals\".\"slug\" IS NOT NULL"
+        }
+      },
+      "isRLSEnabled": true
+    },
+    "public.agent_roles": {
+      "name": "agent_roles",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "principal_user_id": {
+          "name": "principal_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "scope": {
+          "name": "scope",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "approved_by": {
+          "name": "approved_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "granted_at": {
+          "name": "granted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "requested_by": {
+          "name": "requested_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resource": {
+          "name": "resource",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'node'"
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "link_hash": {
+          "name": "link_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "link_expires_at": {
+          "name": "link_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "link_consumed_at": {
+          "name": "link_consumed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "agent_roles_live_unique": {
+          "name": "agent_roles_live_unique",
+          "columns": [
+            {
+              "expression": "principal_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "scope",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"agent_roles\".\"revoked_at\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_roles_link_hash_unique": {
+          "name": "agent_roles_link_hash_unique",
+          "columns": [
+            {
+              "expression": "link_hash",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_roles_principal_idx": {
+          "name": "agent_roles_principal_idx",
+          "columns": [
+            {
+              "expression": "principal_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "agent_roles_principal_user_id_users_id_fk": {
+          "name": "agent_roles_principal_user_id_users_id_fk",
+          "tableFrom": "agent_roles",
+          "tableTo": "users",
+          "columnsFrom": [
+            "principal_user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "agent_roles_approved_by_users_id_fk": {
+          "name": "agent_roles_approved_by_users_id_fk",
+          "tableFrom": "agent_roles",
+          "tableTo": "users",
+          "columnsFrom": [
+            "approved_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "agent_roles_requested_by_users_id_fk": {
+          "name": "agent_roles_requested_by_users_id_fk",
+          "tableFrom": "agent_roles",
+          "tableTo": "users",
+          "columnsFrom": [
+            "requested_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "agent_roles_account_id_billing_accounts_id_fk": {
+          "name": "agent_roles_account_id_billing_accounts_id_fk",
+          "tableFrom": "agent_roles",
+          "tableTo": "billing_accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {
+        "agent_roles_account_self_read": {
+          "name": "agent_roles_account_self_read",
+          "as": "PERMISSIVE",
+          "for": "SELECT",
+          "to": [
+            "public"
+          ],
+          "using": "\"agent_roles\".\"resource\" = 'account' AND \"agent_roles\".\"principal_user_id\" = current_setting('app.current_user_id', true)"
+        }
+      },
+      "checkConstraints": {
+        "agent_roles_resource_canonical": {
+          "name": "agent_roles_resource_canonical",
+          "value": "\"agent_roles\".\"resource\" IN ('node','account')"
+        },
+        "agent_roles_node_shape": {
+          "name": "agent_roles_node_shape",
+          "value": "\"agent_roles\".\"resource\" <> 'node' OR (\"agent_roles\".\"account_id\" IS NULL AND \"agent_roles\".\"expires_at\" IS NULL)"
+        },
+        "agent_roles_account_live_shape": {
+          "name": "agent_roles_account_live_shape",
+          "value": "\"agent_roles\".\"resource\" <> 'account' OR \"agent_roles\".\"approved_by\" IS NULL OR (\"agent_roles\".\"account_id\" IS NOT NULL AND \"agent_roles\".\"granted_at\" IS NOT NULL AND (\"agent_roles\".\"expires_at\" IS NULL OR \"agent_roles\".\"expires_at\" > \"agent_roles\".\"granted_at\"))"
+        },
+        "agent_roles_no_self_approval": {
+          "name": "agent_roles_no_self_approval",
+          "value": "\"agent_roles\".\"approved_by\" IS NULL OR \"agent_roles\".\"approved_by\" <> \"agent_roles\".\"principal_user_id\""
+        },
+        "agent_roles_link_consumed_has_no_hash": {
+          "name": "agent_roles_link_consumed_has_no_hash",
+          "value": "\"agent_roles\".\"link_consumed_at\" IS NULL OR \"agent_roles\".\"link_hash\" IS NULL"
         }
       },
       "isRLSEnabled": true
@@ -5681,12 +6065,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "min_entry_price": {
-          "name": "min_entry_price",
-          "type": "numeric(5, 4)",
-          "primaryKey": false,
-          "notNull": false
-        },
         "mirror_activated_at": {
           "name": "mirror_activated_at",
           "type": "timestamp with time zone",
@@ -5779,10 +6157,6 @@
         "poly_copy_trade_targets_capital_budget_positive": {
           "name": "poly_copy_trade_targets_capital_budget_positive",
           "value": "\"poly_copy_trade_targets\".\"mirror_capital_budget_usdc\" IS NULL OR \"poly_copy_trade_targets\".\"mirror_capital_budget_usdc\" > 0"
-        },
-        "poly_copy_trade_targets_min_entry_price_range": {
-          "name": "poly_copy_trade_targets_min_entry_price_range",
-          "value": "\"poly_copy_trade_targets\".\"min_entry_price\" IS NULL OR (\"poly_copy_trade_targets\".\"min_entry_price\" > 0 AND \"poly_copy_trade_targets\".\"min_entry_price\" < 1)"
         }
       },
       "isRLSEnabled": false
