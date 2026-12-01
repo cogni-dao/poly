@@ -19,17 +19,20 @@
  *     `poly_trader_fill_rollups_daily` (+ unrolled tail) via `fill-rollup-service` helpers.
  *     Only `windowed_buys` still touches raw fills — the rank bucketing is per-fill by
  *     definition and window-dependent, so it cannot be pre-bucketed.
- *   - CONDITION_PUSHDOWN (fix/comparison-flows-pushdown): per wallet, ONE repeatable-read
- *     transaction, two statements. S1 reads the DISTINCT windowed-buy condition ids (bounded
- *     by the window; dozens at 1W). S2 is the P/L statement with the flows fragment scoped to
- *     S1's set via the existing `windowedFillFlowsSelect({ conditionIds })` param, so Postgres
- *     prunes the rollup aggregation BEFORE materializing `all_flows` (which is referenced
- *     twice and was otherwise materialized over the wallet's lifetime rollup rows — prod
- *     2026-10-06 measured 25.7s cold for RN1 at 1M and 1D, burning the whole wallet budget).
- *     Results are identical to the legacy unscoped statement: it computed lifetime flows and
- *     then filtered to windowed-buy conditions/tokens — the restriction merely moves ahead of
- *     materialization (and the downstream CTE filters are kept). Same-snapshot S1+S2 keeps
- *     the derived set consistent with `windowed_buys`.
+ *   - CONDITION_PUSHDOWN (bug.5070, supersedes fix/comparison-flows-pushdown): per wallet, ONE
+ *     repeatable-read transaction on one connection: wallet lookup (once), windowed summary,
+ *     and ONE size/P-L statement. The windowed-buy condition set is derived inside that
+ *     statement from the materialised `windowed_buys` CTE (`buy_conditions`) — the old
+ *     separate DISTINCT scan of the same window's fills and the literal `IN (...)` id list
+ *     are gone — and `all_flows` probes the rollup primary key per condition
+ *     (`lifetimeFillFlowsForConditionsSelect`). ALL has nothing to prune and reads the
+ *     unscoped lifetime fragment. Results are identical to the legacy unscoped statement.
+ *   - ONE_CONNECTION_AT_A_TIME (bug.5070): the saved-P/L read runs BEFORE the bundle
+ *     transaction instead of racing it, so a wallet holds one pooled connection at a time
+ *     (3 for 3 wallets, not 6 on the 4-slot service pool).
+ *   - PARTIAL_FAILURE_NEVER_500 (bug.5070): a per-wallet failure that is neither a budget burn
+ *     nor DB capacity degrades to a `wallet_read_failed` warning (logged with its SQLSTATE);
+ *     the statement-timeout check is cause-aware (Drizzle wraps the driver error).
  *   - PER_WALLET_TIME_BUDGET (interim, 2026-09-28): each wallet's aggregate races a time budget
  *     (`opts.perWalletBudgetMs`, default 8s, env `POLY_RESEARCH_WALLET_BUDGET_MS`). A wallet
  *     that exceeds it is OMITTED from `traders` and surfaced as a `wallet_budget_exceeded`
@@ -62,8 +65,14 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import {
   EPOCH_ISO,
+  lifetimeFillFlowsForConditionsSelect,
   windowedFillFlowsSelect,
 } from "./fill-rollup-service";
+import {
+  isDbCapacityError,
+  isStatementTimeoutError,
+  logSliceFailure,
+} from "./slice-failure";
 import { getPnlSlice } from "./wallet-analysis-service";
 
 type Db =
@@ -127,16 +136,6 @@ const SIZE_BUCKET_STEP = 5;
 const SIZE_BUCKET_COUNT = 100 / SIZE_BUCKET_STEP;
 
 /**
- * CONDITION_PUSHDOWN bind-parameter guard: each pushed-down condition id is a
- * bound parameter at three places inside `windowedFillFlowsSelect`, and the
- * pg wire protocol caps a statement at 65535 binds. 5k ids ⇒ ≤15k binds with
- * ample headroom. Windows that exceed this are lifetime-scale, where the
- * pushdown saves nothing — the fragment then stays unscoped (legacy shape),
- * protected by the per-wallet budget / statement_timeout.
- */
-const MAX_PUSHDOWN_CONDITION_IDS = 5_000;
-
-/**
  * Default per-wallet aggregation budget. Prod (2026-09-28, build 08cedd2)
  * measured ~31s on the worst wallet. The original 25s JS-only budget let the
  * abandoned SQL run for minutes and starve readiness. Eight seconds returns a
@@ -148,20 +147,18 @@ export const DEFAULT_TRADER_COMPARISON_WALLET_BUDGET_MS = 8_000;
 /** Warning code emitted when a wallet's aggregate exceeds the time budget. */
 export const TRADER_COMPARISON_BUDGET_WARNING_CODE = "wallet_budget_exceeded";
 
+/**
+ * Warning code emitted when a wallet's read fails for a non-timeout, non-capacity reason
+ * (bug.5070: this used to escape as a bare 500 that dropped every wallet). The wallet is
+ * omitted, the failure is logged once with its SQLSTATE, and the response stays a 200.
+ */
+export const TRADER_COMPARISON_READ_FAILED_WARNING_CODE = "wallet_read_failed";
+
 class TraderComparisonBudgetExceededError extends Error {
   constructor(budgetMs: number) {
     super(`trader-comparison wallet aggregate exceeded ${budgetMs}ms budget`);
     this.name = "TraderComparisonBudgetExceededError";
   }
-}
-
-function isStatementTimeout(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    error.code === "57014" &&
-    error.message.includes("statement timeout")
-  );
 }
 
 export async function getTraderComparison(
@@ -212,12 +209,12 @@ export async function computeTraderComparisonWallet(
   } catch (err) {
     if (
       err instanceof TraderComparisonBudgetExceededError ||
-      isStatementTimeout(err)
+      isStatementTimeoutError(err)
     ) {
       // Observability: name which ceiling fired — the Postgres
       // statement_timeout (SQLSTATE 57014) or the JS budget race — so a
       // degraded wallet in logs/payloads is attributable without a repro.
-      const cause = isStatementTimeout(err)
+      const cause = isStatementTimeoutError(err)
         ? "sql_statement_timeout"
         : "js_budget_race";
       return {
@@ -233,7 +230,23 @@ export async function computeTraderComparisonWallet(
         ],
       };
     }
-    throw err;
+    // Capacity (53300) stays a throw so the route answers a retryable 503. Anything else is
+    // logged once with its SQLSTATE and degrades this wallet to a warning instead of a bare
+    // 500 that drops every wallet (bug.5070: 1M returned an opaque 500 at 5.9s).
+    if (isDbCapacityError(err)) throw err;
+    logSliceFailure("trader_comparison", err);
+    return {
+      address,
+      capturedAt,
+      trader: null,
+      warnings: [
+        {
+          wallet: address,
+          code: TRADER_COMPARISON_READ_FAILED_WARNING_CODE,
+          message: `Aggregation for ${address} failed and was omitted from this response. Retry later.`,
+        },
+      ],
+    };
   }
 }
 
@@ -280,10 +293,12 @@ async function computeTrader(
   warnings: PolyResearchTraderComparisonWarning[];
 }> {
   const warnings: PolyResearchTraderComparisonWarning[] = [];
-  const [bundle, pnlResult] = await Promise.all([
-    readTradeBundle(db, address, windowStartIso, budgetMs),
-    getPnlSlice(db, address, interval),
-  ]);
+  // ONE_CONNECTION_AT_A_TIME (bug.5070): the saved-P/L read and the trade bundle each take a
+  // pooled connection, so racing them put 2 connections per wallet (6 for 3 wallets) on the
+  // 4-slot service pool and starved every other research panel. The P/L read is a sub-100ms
+  // indexed series lookup; run it first and release before the bundle opens its transaction.
+  const pnlResult = await getPnlSlice(db, address, interval);
+  const bundle = await readTradeBundle(db, address, windowStartIso, budgetMs);
   const pnlHistory = pnlResult.kind === "ok" ? [...pnlResult.value.history] : [];
   if (pnlResult.kind === "warn") {
     warnings.push({
@@ -353,10 +368,16 @@ async function readTradeBundle(
           `SET LOCAL statement_timeout = ${Math.max(1, Math.trunc(statementTimeoutMs))}`
         )
       );
-      const summary = await readTradeSummary(txDb, address, windowStartIso);
-      const tradeSizePnl = await readTradeSizePnl(
+      // One wallet lookup for the whole bundle (the summary and the histogram
+      // used to resolve it independently).
+      const meta = await readWalletMeta(txDb, address);
+      if (!meta) {
+        return { summary: null, tradeSizePnl: buildTradeSizePnlFromBucketRows([]) };
+      }
+      const summary = await readTradeAggregate(txDb, meta, windowStartIso);
+      const tradeSizePnl = await readTradeSizePnlForWalletId(
         txDb,
-        address,
+        meta.id,
         windowStartIso
       );
       return { summary, tradeSizePnl };
@@ -399,75 +420,45 @@ export async function readTradeSizePnl(
   address: string,
   windowStartIso: string
 ): Promise<PolyResearchTraderSizePnl> {
-  // task.research-rollup-read-models: the full-history CTEs (`token_flows`,
-  // `condition_token_costs`) now read `poly_trader_fill_rollups_daily`
-  // (+ the not-yet-rolled tail) via `windowedFillFlowsSelect(EPOCH)` — the
-  // 100-1000x smaller derived table — instead of re-scanning the wallet's
-  // entire fill history. `windowed_buys` stays per-fill BY DESIGN: the
-  // bit-exact rank bucketing (floor((i/n)*20) over buys sorted by size)
-  // needs individual fill sizes and cannot be pre-bucketed (window-dependent
-  // ranks); see the work-item design doc.
-  const walletRows = (await db.execute(sql`
-    SELECT w.id FROM poly_trader_wallets w WHERE w.wallet_address = ${address} LIMIT 1
-  `)) as unknown as
-    | Array<Record<string, unknown>>
-    | { rows?: Array<Record<string, unknown>> };
-  const walletList = Array.isArray(walletRows)
-    ? walletRows
-    : (walletRows.rows ?? []);
-  const walletId = walletList[0]?.id;
-  if (typeof walletId !== "string") {
-    return buildTradeSizePnlFromBucketRows([]);
-  }
+  const meta = await readWalletMeta(db, address);
+  if (!meta) return buildTradeSizePnlFromBucketRows([]);
+  return readTradeSizePnlForWalletId(db, meta.id, windowStartIso);
+}
 
-  // CONDITION_PUSHDOWN S1 (fix/comparison-flows-pushdown): the windowed-buy
-  // condition set, bounded by the window (uses the (trader_wallet_id,
-  // observed_at) index; dozens of ids at 1W). Threading it into the flows
-  // fragment makes S2 read rollup rows for windowed conditions × tokens ×
-  // days-held (thousands) instead of the wallet's lifetime rollup
-  // (10^5–10^6 rows), which PG otherwise materializes in full because
-  // `all_flows` is referenced twice (token_flows + condition_token_costs) —
-  // the downstream `IN (SELECT ... FROM windowed_buys)` prunes came too late.
-  // Snapshot consistency: S1 and S2 run inside the caller's repeatable-read
-  // transaction (`readTradeBundle`), so the set matches `windowed_buys`.
-  // ALL-interval note: the pushdown is a no-op there (the windowed set
-  // converges on the lifetime set) AND `windowed_buys`' per-fill ranking is
-  // inherently O(lifetime buys) — ALL stays budget-protected. Phase 2
-  // (separate work item, not built here): a lifetime rollup level at
-  // (wallet, condition, token).
-  const conditionRows = (await db.execute(sql`
-    SELECT DISTINCT f.condition_id
-    FROM poly_trader_fills f
-    WHERE f.trader_wallet_id = ${walletId}::uuid
-      AND f.side = 'BUY'
-      AND f.observed_at >= ${windowStartIso}::timestamptz
-  `)) as unknown as
-    | Array<Record<string, unknown>>
-    | { rows?: Array<Record<string, unknown>> };
-  const conditionList = Array.isArray(conditionRows)
-    ? conditionRows
-    : (conditionRows.rows ?? []);
-  const conditionIds = conditionList
-    .map((row) => row.condition_id)
-    .filter((id): id is string => typeof id === "string" && id.length > 0);
-  if (conditionIds.length === 0) {
-    // No windowed buys ⇒ `windowed_buys` is empty ⇒ every downstream CTE is
-    // empty ⇒ the legacy statement returned zero bucket rows. Short-circuit
-    // to the identical empty shape without materializing any flows.
-    return buildTradeSizePnlFromBucketRows([]);
-  }
-  const flows = windowedFillFlowsSelect({
-    walletIds: [walletId],
-    windowStartIso: EPOCH_ISO,
-    // Bind-parameter guard: the condition list is inlined as parameters at
-    // three places inside the fragment. Above the cap (only wide windows on
-    // power wallets, where the pushdown is a no-op anyway) fall back to the
-    // legacy unscoped fragment — bit-identical output either way, since the
-    // downstream CTE filters below are unchanged.
-    ...(conditionIds.length <= MAX_PUSHDOWN_CONDITION_IDS
-      ? { conditionIds }
-      : {}),
-  });
+/**
+ * ONE statement per wallet (bug.5070). The windowed-buy condition set is derived INSIDE the
+ * statement from the already-materialised `windowed_buys` CTE (`buy_conditions`) instead of a
+ * separate DISTINCT scan of the same fills in a first statement, so the window's fills are read
+ * once and no condition-id list round-trips through JS or the 65535-bind limit.
+ *
+ * `all_flows` (full-history per-(condition, token) flows) is then probed per condition through
+ * the rollup primary key prefix (`lifetimeFillFlowsForConditionsSelect`) — cost scales with the
+ * windowed condition count. ALL has no window to prune with (the windowed set IS the lifetime
+ * set), so it reads the unscoped lifetime fragment: one sequential rollup read beats ~10^5
+ * index probes. When the wallet has no windowed buys `windowed_buys` is empty, every downstream
+ * CTE is empty and the statement returns zero bucket rows — the identical empty shape the
+ * legacy short-circuit returned.
+ *
+ * `windowed_buys` stays per-fill BY DESIGN: the bit-exact rank bucketing
+ * (floor((i/n)*20) over buys sorted by size) needs individual fill sizes and cannot be
+ * pre-bucketed (window-dependent ranks). It is the one remaining O(windowed buys) step and is
+ * the first place to look if ALL on the largest wallet is still slow after this fix.
+ */
+async function readTradeSizePnlForWalletId(
+  db: Db,
+  walletId: string,
+  windowStartIso: string
+): Promise<PolyResearchTraderSizePnl> {
+  const flows =
+    windowStartIso === EPOCH_ISO
+      ? windowedFillFlowsSelect({
+          walletIds: [walletId],
+          windowStartIso: EPOCH_ISO,
+        })
+      : lifetimeFillFlowsForConditionsSelect({
+          conditions: sql`buy_conditions`,
+          walletId,
+        });
   const rows = (await db.execute(sql`
     WITH windowed_buys AS (
       SELECT
@@ -480,6 +471,9 @@ export async function readTradeSizePnl(
       WHERE f.trader_wallet_id = ${walletId}::uuid
         AND f.side = 'BUY'
         AND f.observed_at >= ${windowStartIso}::timestamptz
+    ),
+    buy_conditions AS (
+      SELECT DISTINCT condition_id FROM windowed_buys
     ),
     all_flows AS (${flows}),
     token_flows AS (
@@ -615,6 +609,18 @@ export async function readTradeSummary(
   address: string,
   windowStartIso: string
 ): Promise<TradeSummaryRow | null> {
+  const meta = await readWalletMeta(db, address);
+  if (!meta) return null;
+  return readTradeAggregate(db, meta, windowStartIso);
+}
+
+type WalletMetaRow = Record<string, unknown> & { id: string };
+
+/** The wallet row + its trades-ingestion cursor, or null when the wallet is not observed. */
+async function readWalletMeta(
+  db: Db,
+  address: string
+): Promise<WalletMetaRow | null> {
   const metaRows = (await db.execute(sql`
     SELECT
       w.id,
@@ -635,7 +641,15 @@ export async function readTradeSummary(
   const metaList = Array.isArray(metaRows) ? metaRows : (metaRows.rows ?? []);
   const meta = metaList[0];
   if (!meta || typeof meta.id !== "string") return null;
+  return meta as WalletMetaRow;
+}
 
+/** Windowed trade counts/notional/market-count from the fill rollup (+ boundary/tail fills). */
+async function readTradeAggregate(
+  db: Db,
+  meta: WalletMetaRow,
+  windowStartIso: string
+): Promise<TradeSummaryRow> {
   const flows = windowedFillFlowsSelect({
     walletIds: [meta.id],
     windowStartIso,

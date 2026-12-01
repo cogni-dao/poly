@@ -167,6 +167,41 @@ describe("market-exposure latest_snapshots CTE (dashboard floor fix)", () => {
     });
   });
 
+  it("reads target history for every previewed condition, not only copy-order eligible ones (bug.5071)", async () => {
+    const captured: { sql: string; params: unknown[] }[] = [];
+    const db = {
+      execute: async (query: unknown) => {
+        const compiled = new PgDialect().sqlToQuery(query as never);
+        captured.push({ sql: compiled.sql, params: compiled.params });
+        return [];
+      },
+    };
+    await buildBoundedMarketExposureWithCoverage({
+      db,
+      billingAccountId: BILLING_ACCOUNT,
+      walletAddress: OUR_WALLET,
+      connectionKind: "privy_live",
+      livePositions: [],
+      closedPositions: [
+        { ...ourPosition, status: "closed", lifecycleState: "closed", closedAt: "2026-09-30T00:00:00.000Z" },
+      ],
+    });
+    const comparison = captured[0]!;
+    // Economics-closed positions whose copy-order lifecycle is winner /
+    // redeem_pending / resolving (or absent) are not in eligible_positions;
+    // the preview must still read their target snapshots and keep the line.
+    expect(comparison.sql).toMatch(
+      /lower\(s\.condition_id\) IN \(\s*SELECT condition_key FROM eligible_positions[\s\S]*UNION\s+SELECT condition_id FROM selected_conditions/
+    );
+    expect(comparison.sql).toContain("LEFT JOIN lines comparison_line");
+    expect(comparison.sql).toMatch(
+      /COALESCE\(l\.condition_status, comparison_line\.status\) = 'closed'/
+    );
+    expect(comparison.sql).toContain("poly_market_outcomes o");
+    expect(comparison.params).toContain(CONDITION);
+    expect(comparison.params).toContain("closed");
+  });
+
   it("never falls back from unverified Position-gap fills to intended closed cost", async () => {
     const captured: string[] = [];
     const db = {

@@ -24,6 +24,7 @@ import { describe, expect, it } from "vitest";
 import {
   getTraderComparison,
   TRADER_COMPARISON_BUDGET_WARNING_CODE,
+  TRADER_COMPARISON_READ_FAILED_WARNING_CODE,
 } from "@/features/wallet-analysis/server/trader-comparison-service";
 
 const RN1 = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
@@ -131,15 +132,19 @@ describe("getTraderComparison per-wallet time budget", () => {
 
   it("a slow wallet does not block a fast one — partial results survive", async () => {
     // One shared getTraderComparison call over two wallets: the fast wallet
-    // lands, the hanging wallet degrades to a warning. Each wallet now opens
-    // one bounded transaction for trade aggregates and one for saved P/L.
+    // lands, the hanging wallet degrades to a warning. Each wallet opens one
+    // transaction for saved P/L, then one bounded repeatable-read transaction
+    // (the only call that passes tx options) for trade aggregates.
     const fast = fastEmptyDb();
     const hang = hangingDb();
-    let calls = 0;
+    let bundleCalls = 0;
     const mixedDb = {
       transaction: (...args: unknown[]) => {
-        calls += 1;
-        const target = calls <= 2 ? fast : hang;
+        let target = fast;
+        if (args.length > 1) {
+          bundleCalls += 1;
+          if (bundleCalls > 1) target = hang;
+        }
         return (
           target as unknown as {
             transaction: (...a: unknown[]) => Promise<unknown>;
@@ -167,5 +172,113 @@ describe("getTraderComparison per-wallet time budget", () => {
         code: TRADER_COMPARISON_BUDGET_WARNING_CODE,
       })
     );
+  });
+});
+
+/** A Db whose aggregate (the second tx.execute: after SET LOCAL) fails with `error`. */
+function failingAggregateDb(error: Error): FakeDb {
+  const tx = {
+    execute: async (statement: unknown) => {
+      if (isSetLocal(statement)) return [];
+      throw error;
+    },
+  };
+  return {
+    transaction: async (fn: (value: typeof tx) => Promise<unknown>) => fn(tx),
+    execute: async () => [],
+  } as unknown as FakeDb;
+}
+
+/** `sql.raw("SET LOCAL ...")` keeps its text in the first query chunk's `value`. */
+function isSetLocal(statement: unknown): boolean {
+  const chunks = (statement as { queryChunks?: Array<{ value?: unknown }> })
+    .queryChunks;
+  return (chunks ?? []).some(
+    (chunk) =>
+      Array.isArray(chunk.value) &&
+      chunk.value.some(
+        (part) => typeof part === "string" && part.includes("SET LOCAL")
+      )
+  );
+}
+
+describe("getTraderComparison failure handling (bug.5070)", () => {
+  it("a Drizzle-wrapped statement timeout (code on `cause`) degrades to the budget warning, not a 500", async () => {
+    const wrapped = new Error("Failed query");
+    (wrapped as Error & { cause?: unknown }).cause = Object.assign(
+      new Error("canceling statement due to statement timeout"),
+      { code: "57014" }
+    );
+    const response = await getTraderComparison(
+      failingAggregateDb(wrapped),
+      [{ address: RN1, label: "RN1" }],
+      "1M",
+      { perWalletBudgetMs: 5_000 }
+    );
+    expect(response.traders).toHaveLength(0);
+    expect(response.warnings).toContainEqual(
+      expect.objectContaining({
+        wallet: RN1,
+        code: TRADER_COMPARISON_BUDGET_WARNING_CODE,
+      })
+    );
+  });
+
+  it("an unexpected read failure omits that wallet with wallet_read_failed instead of throwing", async () => {
+    const response = await getTraderComparison(
+      failingAggregateDb(new Error("boom")),
+      [{ address: RN1, label: "RN1" }],
+      "1M",
+      { perWalletBudgetMs: 5_000 }
+    );
+    expect(response.traders).toHaveLength(0);
+    expect(response.warnings).toContainEqual(
+      expect.objectContaining({
+        wallet: RN1,
+        code: TRADER_COMPARISON_READ_FAILED_WARNING_CODE,
+      })
+    );
+    expect(() =>
+      PolyResearchTraderComparisonResponseSchema.parse(response)
+    ).not.toThrow();
+  });
+
+  it("connection-capacity exhaustion (53300) still throws so the route can answer 503", async () => {
+    const capacity = Object.assign(new Error("too many connections for role"), {
+      code: "53300",
+    });
+    await expect(
+      getTraderComparison(
+        failingAggregateDb(capacity),
+        [{ address: RN1, label: "RN1" }],
+        "1M",
+        { perWalletBudgetMs: 5_000 }
+      )
+    ).rejects.toThrow(/too many connections/);
+  });
+
+  it("a wallet holds one pooled connection at a time (3 wallets -> at most 3 open transactions)", async () => {
+    let open = 0;
+    let maxOpen = 0;
+    const db = {
+      transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+        open += 1;
+        maxOpen = Math.max(maxOpen, open);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return await fn({ execute: async () => [] });
+        } finally {
+          open -= 1;
+        }
+      },
+      execute: async () => [],
+    } as unknown as FakeDb;
+    const wallets = [
+      RN1,
+      "0x204f72f35326db932158cba6adff0b9a1da95e14",
+      "0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296",
+    ].map((address) => ({ address }));
+    await getTraderComparison(db, wallets, "1W", { perWalletBudgetMs: 5_000 });
+    expect(maxOpen).toBeLessThanOrEqual(3);
   });
 });

@@ -643,3 +643,143 @@ export function windowedFillFlowsSelect(params: {
     GROUP BY parts.trader_wallet_id, parts.condition_id, parts.token_id
   `;
 }
+
+/**
+ * SQL fragment: windowed fill USDC volume (buy + sell, side-agnostic) for an
+ * explicit, bounded set of `(wallet, condition)` PAIRS (bug.5070 target-overlap).
+ * Emits columns: `wallet_id, condition_id, volume_usdc`. Pairs with no windowed
+ * fills emit no row.
+ *
+ * `pairs` is the name of a relation/CTE already in scope that has columns
+ * `wallet_id uuid, condition_id text`. The rolled-days branch is driven BY the
+ * pairs through a LATERAL probe of the rollup primary key
+ * `(trader_wallet_id, condition_id, token_id, day)` — one index range per pair —
+ * so cost scales with the number of pairs, never with the wallet's lifetime
+ * rollup rows. (The unscoped `windowedFillFlowsSelect` aggregates every
+ * condition a wallet ever traded before the caller can discard all but a few,
+ * which is what made the ALL interval 500 on prod.) The boundary-day and
+ * not-yet-rolled-tail branches keep the same three-part split as
+ * `windowedFillFlowsSelect` (READERS_ADD_THE_TAIL) and are joined to the pairs.
+ * Output per (wallet, condition) is exactly `SUM(buy_usdc + sell_usdc)` of the
+ * unscoped fragment, restricted to the requested pairs.
+ */
+export function windowedFillVolumeForPairsSelect(params: {
+  /** Trusted constant relation name (never user input), e.g. `sql\`wallet_markets\``. */
+  pairs: SQL;
+  walletIds: ReadonlyArray<string | null>;
+  windowStartIso: string;
+}): SQL {
+  const bounds = rollupWindowBounds(params.windowStartIso);
+  const ids = sql.join(
+    params.walletIds.map((id) => sql`${id}::uuid`),
+    sql`, `
+  );
+  return sql`
+    SELECT parts.wallet_id, parts.condition_id, SUM(parts.volume_usdc) AS volume_usdc
+    FROM (
+      SELECT pr.wallet_id, pr.condition_id, rolled.volume_usdc
+      FROM ${params.pairs} pr
+      CROSS JOIN LATERAL (
+        SELECT SUM(r.buy_usdc + r.sell_usdc) AS volume_usdc
+        FROM poly_trader_fill_rollups_daily r
+        WHERE r.trader_wallet_id = pr.wallet_id
+          AND r.condition_id = pr.condition_id
+          AND r.day >= ${bounds.rollupFromDay}::date
+      ) rolled
+      WHERE rolled.volume_usdc IS NOT NULL
+      UNION ALL
+      SELECT f.trader_wallet_id, f.condition_id, f.size_usdc
+      FROM poly_trader_fills f
+      JOIN ${params.pairs} pr
+        ON pr.wallet_id = f.trader_wallet_id
+       AND pr.condition_id = f.condition_id
+      WHERE f.trader_wallet_id IN (${ids})
+        AND f.observed_at >= ${params.windowStartIso}::timestamptz
+        AND f.observed_at < ${bounds.rollupFromIso}::timestamptz
+      UNION ALL
+      SELECT f.trader_wallet_id, f.condition_id, f.size_usdc
+      FROM poly_trader_fills f
+      LEFT JOIN poly_trader_fill_rollup_cursors c
+        ON c.trader_wallet_id = f.trader_wallet_id
+      JOIN ${params.pairs} pr
+        ON pr.wallet_id = f.trader_wallet_id
+       AND pr.condition_id = f.condition_id
+      WHERE f.trader_wallet_id IN (${ids})
+        AND f.observed_at >= ${bounds.rollupFromIso}::timestamptz
+        AND (f.created_at, f.id) > (
+          COALESCE(c.last_created_at, 'epoch'::timestamptz),
+          COALESCE(c.last_fill_id, ${ROLLUP_ZERO_UUID}::uuid)
+        )
+    ) parts
+    GROUP BY parts.wallet_id, parts.condition_id
+  `;
+}
+
+/**
+ * SQL fragment: FULL-HISTORY per-(condition, token) flows for ONE wallet,
+ * restricted to the conditions listed in a CTE already in scope (bug.5070
+ * trader-comparison). Emits `condition_id, token_id, buy_count, buy_usdc,
+ * sell_usdc, buy_shares, sell_shares, first_buy_observed_at` — the subset the
+ * size/P-L histogram reads from `windowedFillFlowsSelect({windowStart: EPOCH})`.
+ *
+ * `conditions` names a relation/CTE with a `condition_id text` column. Rolled
+ * rows are probed per condition through the rollup primary key prefix
+ * `(trader_wallet_id, condition_id)` (LATERAL pins a nested index loop), and
+ * the not-yet-rolled tail (fills above the wallet watermark) is added for the
+ * same conditions, so the result is exactly the unscoped lifetime fragment
+ * filtered to those conditions. This replaces the former two-statement
+ * pushdown (a DISTINCT scan of the window's BUY fills in a first statement,
+ * then a literal `IN (...)` list) with one statement whose condition set is
+ * derived from the already-materialised windowed buys: the window's fills are
+ * read once instead of twice and no id list round-trips through JS.
+ */
+export function lifetimeFillFlowsForConditionsSelect(params: {
+  /** Trusted constant relation name (never user input), e.g. `sql\`buy_conditions\``. */
+  conditions: SQL;
+  walletId: string;
+}): SQL {
+  return sql`
+    SELECT
+      parts.condition_id,
+      parts.token_id,
+      SUM(parts.buy_count)::bigint AS buy_count,
+      SUM(parts.buy_usdc) AS buy_usdc,
+      SUM(parts.sell_usdc) AS sell_usdc,
+      SUM(parts.buy_shares) AS buy_shares,
+      SUM(parts.sell_shares) AS sell_shares,
+      MIN(parts.first_buy_observed_at) AS first_buy_observed_at
+    FROM (
+      SELECT
+        r.condition_id, r.token_id, r.buy_count, r.buy_usdc, r.sell_usdc,
+        r.buy_shares, r.sell_shares, r.first_buy_observed_at
+      FROM ${params.conditions} bc
+      CROSS JOIN LATERAL (
+        SELECT
+          r.condition_id, r.token_id, r.buy_count, r.buy_usdc, r.sell_usdc,
+          r.buy_shares, r.sell_shares, r.first_buy_observed_at
+        FROM poly_trader_fill_rollups_daily r
+        WHERE r.trader_wallet_id = ${params.walletId}::uuid
+          AND r.condition_id = bc.condition_id
+      ) r
+      UNION ALL
+      SELECT
+        f.condition_id, f.token_id,
+        CASE WHEN f.side = 'BUY' THEN 1 ELSE 0 END,
+        CASE WHEN f.side = 'BUY' THEN f.size_usdc ELSE 0 END,
+        CASE WHEN f.side = 'SELL' THEN f.size_usdc ELSE 0 END,
+        CASE WHEN f.side = 'BUY' THEN f.shares ELSE 0 END,
+        CASE WHEN f.side = 'SELL' THEN f.shares ELSE 0 END,
+        CASE WHEN f.side = 'BUY' THEN f.observed_at END
+      FROM poly_trader_fills f
+      LEFT JOIN poly_trader_fill_rollup_cursors c
+        ON c.trader_wallet_id = f.trader_wallet_id
+      WHERE f.trader_wallet_id = ${params.walletId}::uuid
+        AND (f.created_at, f.id) > (
+          COALESCE(c.last_created_at, 'epoch'::timestamptz),
+          COALESCE(c.last_fill_id, ${ROLLUP_ZERO_UUID}::uuid)
+        )
+        AND f.condition_id IN (SELECT bc.condition_id FROM ${params.conditions} bc)
+    ) parts
+    GROUP BY parts.condition_id, parts.token_id
+  `;
+}

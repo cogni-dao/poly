@@ -93,6 +93,7 @@ import {
   assembleTraderComparison,
   computeTraderComparisonWallet,
   TRADER_COMPARISON_BUDGET_WARNING_CODE,
+  TRADER_COMPARISON_READ_FAILED_WARNING_CODE,
   type TraderComparisonInput,
   type TraderComparisonWalletResult,
 } from "./trader-comparison-service";
@@ -203,7 +204,9 @@ export function comparisonWalletIsCacheable(
   result: TraderComparisonWalletResult
 ): boolean {
   return result.warnings.every(
-    (warning) => warning.code !== TRADER_COMPARISON_BUDGET_WARNING_CODE
+    (warning) =>
+      warning.code !== TRADER_COMPARISON_BUDGET_WARNING_CODE &&
+      warning.code !== TRADER_COMPARISON_READ_FAILED_WARNING_CODE
   );
 }
 
