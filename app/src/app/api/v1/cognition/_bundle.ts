@@ -3,25 +3,34 @@
 
 /**
  * Module: `@app/api/v1/cognition/_bundle`
- * Purpose: Pure composition of the session-start kickstart bundle — the
- *   irreducible tooling invariants (code-owned) plus the markdown renderer
- *   that frames hub-delivered skills + domain pointers for a SessionStart hook.
- * Scope: Pure functions + the invariants constant. No I/O, no env, no container.
+ * Purpose: Thin adapter over the shared session-bundle composer
+ *   (`@cogni/knowledge-base/cognition-bundle`). Owns this node's legacy rule
+ *   text — the tooling invariants, the watch gate and the directive lines —
+ *   and the orientation lookup, and binds them into the composer as inputs.
+ * Scope: Pure functions + legacy rule-text constants. No I/O, no env, no container.
  * Invariants:
  *   - IRREDUCIBLE_INVARIANTS_ALWAYS_PRESENT: the constant is the one piece of
  *     cognition that must render even when the hub is empty/unreachable.
- *   - ORIENTATION_LOADED_IN_FULL: renders pointers (id + title + recall path)
- *     for skills/domains, but the current-node `<slug>-agent-orientation` entry
- *     is rendered IN FULL — the bootstrap IS the agent's operating map, so the
- *     git skeleton stays minimal and the Dolt orientation carries the substance.
+ *   - NO_COGNITION_IN_CODE: the rule text here is legacy. Move it into
+ *     `<slug>-agent-orientation`, then delete it; the shared composer needs no
+ *     release for that (task.0223, cognition-bundle-composer).
+ *   - ONE_INVARIANT_LIST: `SESSION_BOOTSTRAP_INVARIANTS` feeds both the rendered
+ *     invariants and the JSON `toolingInvariants` field. Old text the composer
+ *     has no slot for joins it; nothing is dropped except two justified lines
+ *     (stale status list, "Close with ... done"; see the task.0223 PR).
+ *   - ORIENTATION_LOADED_IN_FULL, GOALS_AFTER_ORIENTATION and
+ *     ROUTE_BY_DOMAIN_AND_ARCHITECT are owned by the shared composer.
  * Side-effects: none
  * @internal
  */
 
-import type {
-	CognitionDomainPointer,
-	CognitionSkillPointer,
-} from "@cogni/node-contracts";
+import {
+	type OrientationEntry,
+	type RenderBundleInput as SharedRenderBundleInput,
+	renderBundleMarkdown as renderSharedBundleMarkdown,
+} from "@cogni/knowledge-base/cognition-bundle";
+
+export type { OrientationEntry };
 
 /**
  * No producer-side byte ceiling (story.5070).
@@ -48,6 +57,12 @@ export const SESSION_BOOTSTRAP_INVARIANTS: readonly string[] = [
 	"FOCUS. ONE work item and ONE node per session. Work only a triaged item: scored, goal-linked, with `moves` or a recorded measurement gap. Pick from the top five by rank, or take the item the CEO named. Every Goal you propose serves one active node goal and names the KPI it moves. Its Done when includes that KPI's reading after release. If no KPI fits, record the gap and propose one through the operator's `metrics-expert` guide first. The item is your plan: claim it and keep its Done when checklist current. The item's status gates the allowed action. Triage new work before anything else.",
 	"PROVE. Ship the smallest change that moves the KPI, the same day. Done is a PASS /validate-candidate scorecard at the exact build SHA. Then read the moved KPI on production after one metric window, against its pinned baseline. Tests are CI hygiene, never proof.",
 	"Ship via PR: branch → CI green → flight to candidate → /validate-candidate → operator merge → promote. Watch each async gate with <watch-gate> below.",
+	// These three lines come from poly's old session-bundle composer. The shared
+	// composer has no slot for them, so they are kept here as tooling invariants
+	// until poly's orientation serves them. Then delete (task.0223).
+	"Your items live in THIS node's store — each node owns its own `knowledge_<slug>` database, so there is no central ledger to fall back to.",
+	"File a work item with `POST /api/v1/work/items`: the server allocates the id, never send one.",
+	'Cite an existing entry in your edit: `POST /api/v1/knowledge/contributions/{id}/commits` with `{op:"cite", citingId, citedId, citationType}` — cross-plane cites (target on main) resolve and stay valid post-merge.',
 ];
 
 /**
@@ -72,20 +87,6 @@ const COGNITION_ENTRY_TYPES: ReadonlySet<string> = new Set([
 /** True for hub entries that belong in an agent's actionable skills index. */
 export function isCognitionEntry(entryType: string | undefined): boolean {
 	return COGNITION_ENTRY_TYPES.has(entryType ?? "");
-}
-
-/** Make a string safe to drop into a GFM table cell (no `|`, no line breaks). */
-export function escapeCell(value: string | null | undefined): string {
-	return (value ?? "")
-		.replace(/\s*\r?\n\s*/g, " ")
-		.replace(/\|/g, "\\|")
-		.trim();
-}
-
-/** The current-node orientation entry — rendered in full as the session map. */
-export interface OrientationEntry {
-	id: string;
-	content: string;
 }
 
 /** Minimal read surface `resolveOrientation` needs from the knowledge store. */
@@ -125,19 +126,26 @@ export async function resolveOrientation(
 	return null;
 }
 
-export interface RenderBundleInput {
-	node: string;
-	name: string;
-	mission: string | null;
-	generatedAt: string;
-	origin: string;
-	buildSha: string;
-	toolingInvariants: readonly string[];
-	skillsIndex: readonly CognitionSkillPointer[];
-	domainPointers: readonly CognitionDomainPointer[];
-	/** The current node's `<slug>-agent-orientation` entry (full), or null if unseeded. */
-	orientation: OrientationEntry | null;
-}
+/**
+ * The directive sentences the old composer carried inside its frame lines. Each
+ * joins the end of its navigation line in the shared composer; the app deletes
+ * a slot once its orientation serves the text. `credentials` had no old text.
+ */
+const LEGACY_DIRECTIVES = {
+	orientationSeed:
+		"Recall the hub, then seed one — the current-node operating map for agents (what this node is, where authority lives, what's safe, what to recall next) — and refine it as the repo changes.",
+	domainRefine:
+		"Contribute durable knowledge: `/contribute-knowledge-to-cogni` (refine in place > write new).",
+	queueAdopt: "Adopt over create.",
+} as const;
+
+export type RenderBundleInput = Omit<
+	SharedRenderBundleInput,
+	"toolingInvariants" | "watchGate" | "legacyDirectives"
+> & {
+	/** Defaults to `SESSION_BOOTSTRAP_INVARIANTS`. */
+	toolingInvariants?: readonly string[];
+};
 
 /**
  * Render the kickstart bundle as GFM markdown. A SessionStart hook echoes this
@@ -145,118 +153,10 @@ export interface RenderBundleInput {
  * into the model's context.
  */
 export function renderBundleMarkdown(input: RenderBundleInput): string {
-	const {
-		node,
-		name,
-		mission,
-		generatedAt,
-		origin,
-		buildSha,
-		toolingInvariants,
-		orientation,
-	} = input;
-	const { skillsIndex, domainPointers } = input;
-	// "2026-06-16 14:20" — human date, not an ISO wall of digits.
-	const loadedAt = generatedAt.replace("T", " ").slice(0, 16);
-	const subtitle = [
-		mission,
-		`${skillsIndex.length} skills`,
-		`${domainPointers.length} domains`,
-		`loaded ${loadedAt}`,
-	]
-		.filter(Boolean)
-		.join(" · ");
-
-	const invariants = toolingInvariants
-		.map((line, i) => `${i + 1}. ${line}`)
-		.join("\n");
-
-	// The node's candidate (pre-merge flight slot) — where "validated on
-	// candidate" happens. operator is the primary test apex; every other node is
-	// a slugged test host. Concrete so agents stop guessing the hostname.
-	const candidateHost =
-		name === "operator" ? "test.cognidao.org" : `${name}-test.cognidao.org`;
-
-	const skillRows =
-		skillsIndex.length > 0
-			? skillsIndex
-					.map(
-						(s) => `| \`${s.id}\` | ${s.entryType} | ${escapeCell(s.title)} |`,
-					)
-					.join("\n")
-			: "| _(none merged yet)_ | | |";
-
-	const domainRows =
-		domainPointers.length > 0
-			? domainPointers
-					.map(
-						(d) =>
-							`| \`${d.domain}\` | ${d.entryCount} | ${escapeCell(d.description)} |`,
-					)
-					.join("\n")
-			: "| _(none)_ | | |";
-
-	// The map, not just the constitution: the current-node orientation entry
-	// rendered IN FULL — the bootstrap IS the orientation (no second recall).
-	// Falls back to a seed prompt when unset so the convention surfaces even
-	// before the entry exists.
-	const orientationLines = orientation
-		? ["## Orientation — recall this first", "", orientation.content]
-		: [
-				"## Orientation — recall this first",
-				"",
-				`_No \`${name}-agent-orientation\` entry yet. Recall the hub, then seed one — the current-node operating map for agents (what this node is, where authority lives, what's safe, what to recall next) — and refine it as the repo changes._`,
-			];
-
-	return [
-		`# ${name} — Cogni Session Cognition`,
-		"",
-		`> ${subtitle}`,
-		">",
-		`> Delivered at session start from ${origin}/api/v1/cognition — replaces git-synced AGENTS.md sprawl. (node \`${node}\` · build \`${buildSha}\`)`,
-		"",
-		...orientationLines,
-		"",
-		"## Tooling invariants",
-		"",
-		invariants,
-		"",
-		`_Your candidate (flight + validate target): \`https://${candidateHost}\` · Loki namespace \`cogni-candidate-a\`._`,
-		"",
-		"## Watch an async gate — CI · flight · deploy",
-		"",
-		SESSION_WATCH_GATE,
-		"",
-		"## Skills index (recall full content from the hub before acting)",
-		"",
-		"| entry | type | use when |",
-		"| --- | --- | --- |",
-		skillRows,
-		"",
-		"## Knowledge domains — RECALL_BEFORE_WRITE",
-		"",
-		"| domain | entries | about |",
-		"| --- | --- | --- |",
-		domainRows,
-		"",
-		"## Work items — this node's own ledger",
-		"",
-		`Your items live in THIS node's store (\`${origin}\`) — each node owns its own \`knowledge_<slug>\` database, so there is no central ledger to fall back to. ONE work item + ONE node per session.`,
-		"",
-		`- Find work: \`GET ${origin}/api/v1/work/items?statuses=needs_implement,needs_design\` — adopt over create.`,
-		`- File one: \`POST ${origin}/api/v1/work/items\` \`{type,title,summary,outcome}\` — \`type\` ∈ task|bug|story|spike|subtask; the server allocates the id, never send one.`,
-		`- Progress: \`PATCH ${origin}/api/v1/work/items/{id}\` \`{"reason":"<why, one line, at most 25 words>","set":{...}}\` — \`reason\` is required (400 without it) and lives in history, never in the item; the wrapper is \`set\`, NOT \`patch\`.`,
-		"- `status` ∈ needs_triage|needs_research|needs_design|needs_implement|needs_closeout|needs_merge|done|blocked|cancelled. There is no `in_progress`.",
-		'- Close with `{"reason":"PR merged","set":{"status":"done"}}` only after the PR merges.',
-		`- Machine schemas for the two writes: \`GET ${origin}/.well-known/agent.json\` → \`actions.createWorkItem\` / \`actions.updateWorkItem\`.`,
-		"",
-		"## Recall + contribute",
-		"",
-		`- Browse a domain: \`GET ${origin}/api/v1/knowledge?domain=<domain>\``,
-		`- Full entry body: \`GET ${origin}/api/v1/knowledge/{id}\``,
-		`- Discovery doc: \`GET ${origin}/.well-known/agent.json\``,
-		"- Contribute durable knowledge: `/contribute-knowledge-to-cogni` (refine in place > write new).",
-		`- Cite an existing entry in your edit: \`POST ${origin}/api/v1/knowledge/contributions/{id}/commits\` with \`{op:"cite", citingId, citedId, citationType}\` — cross-plane cites (target on main) resolve and stay valid post-merge.`,
-		"",
-	].join("\n");
+	return renderSharedBundleMarkdown({
+		...input,
+		toolingInvariants: input.toolingInvariants ?? SESSION_BOOTSTRAP_INVARIANTS,
+		watchGate: SESSION_WATCH_GATE,
+		legacyDirectives: LEGACY_DIRECTIVES,
+	});
 }
