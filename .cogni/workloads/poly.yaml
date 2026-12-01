@@ -29,9 +29,11 @@ containers:
       #                                          on poly-test.cognidao.org (201 userId; the key then authenticates there). Absent in production.
       #   17e43aa4-c0fd-41f3-bbcb-4201febe844c  flock-leader-conductor on production: the sub of the key that authenticates on poly.cognidao.org
       #                                          (GET /api/v1/cognition 200, 2026-11-29). Absent on candidate-a.
-      # Still to add, each in a reviewed change with its evidence: the CEO's Poly candidate account and the CEO's Poly production account
-      # (each user's own GET /api/v1/users/me on that host; the account that turns node-ai `sandbox:exec` On at /admin/ai-access).
-      COGNI_CODING_ACTOR_IDS: "edf43d78-c778-48a7-9630-7d1017c8da1a,17e43aa4-c0fd-41f3-bbcb-4201febe844c"
+      #   a4933db5-8b01-4a23-8200-4e1d4b46435d  the CEO's production account: the userId of the poly.cognidao.org ai.chat request whose run
+      #                                          logged agent_coding.shell_withheld reason=not_audience (runId 8dff7d96…, 2026-12-01T02:05Z).
+      # Still to add, in a reviewed change with its evidence: the CEO's Poly candidate account
+      # (that user's own GET /api/v1/users/me on poly-test; the account that turns node-ai `sandbox:exec` On at /admin/ai-access).
+      COGNI_CODING_ACTOR_IDS: "edf43d78-c778-48a7-9630-7d1017c8da1a,17e43aa4-c0fd-41f3-bbcb-4201febe844c,a4933db5-8b01-4a23-8200-4e1d4b46435d"
     resources:
       requests:
         cpu: "2"
