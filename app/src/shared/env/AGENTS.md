@@ -97,6 +97,7 @@ Constructed:
 
 Optional:
 
+- NODE_TAVILY_API_KEY — optional node-owned Tavily credential for web search.
 - LITELLM_MVP_API_KEY (MVP wallet link single key - TODO: remove when proper wallet→key registry exists)
 - OPENROUTER_API_KEY (for LiteLLM providers)
 - AUTH_SECRET (≥32 chars) - TODO: when session management added

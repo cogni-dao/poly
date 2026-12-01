@@ -75,7 +75,7 @@ export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
  * this node does not bind, and `core__poly_data_user_pnl_summary` is `state_change` with no `requires`, so the guard would deny
  * it. Only web research is bound and read-only, so that is what the graph is offered; `POLY_RESEARCH_TOOL_IDS` stays the package's
  * statement of what it could use in principle. Adding a Data-API tool is a separate change: bind it, then name it here. Web search needs
- * `TAVILY_API_KEY`, an operator-owned shared key (operator `infra/secrets-catalog.yaml`, `appliesTo: llm`, `inheritFrom: operator`); the bind-the-Data-API
+ * `NODE_TAVILY_API_KEY`, this node's own key (`.cogni/secrets-catalog.yaml`); the bind-the-Data-API
  * follow-up is https://poly.cognidao.org/work/items/bug.5067.
  */
 export const POLY_RESEARCH_NODE_TOOL_IDS: readonly string[] = [WEB_SEARCH_NAME];
