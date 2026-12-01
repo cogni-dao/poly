@@ -90,6 +90,15 @@
  *   - EDGE_GAP_NULL_WITHOUT_TARGETS: `edgeGapUsdc` and `edgeGapPct` are null
  *     on lines/groups with zero target legs that have positive buy notional.
  *     "Edge gap vs. nobody" is undefined, not `-ourPnl`.
+ *   - CLOSED_LINES_KEEP_TARGET_HISTORY (bug.5071): a closed line's target
+ *     leg is the target's last observed snapshot for the exact token, valued
+ *     by `poly_market_outcomes` when resolved (read with the leg, not only via
+ *     fill rollups). The set of conditions whose target history is read comes
+ *     from the caller's saved-economics inventory (`selected_conditions`),
+ *     never only from `poly_copy_trade_fills.position_lifecycle`, which lags
+ *     it (winner / redeem_pending / resolving / no order row). The Live/Closed
+ *     line status is the caller's, with SQL `lines.status` as fallback. Closed
+ *     groups are never evicted from the bounded group preview by live value.
  *   - SIGN_TARGET_AHEAD_POSITIVE: `edgeGapPct = targetReturnPct − ourReturnPct`
  *     (in fractional pp, internally `rateGapPct`); positive = target ahead =
  *     alpha leaking from us. `edgeGapUsdc = edgeGapPct × ourTotalBuyNotional`
@@ -190,6 +199,12 @@ type RawLeg = {
   returnWeightUsdc?: number;
   oppositeTokenId?: string | null;
   /**
+   * `copy_target` legs only: the saved `poly_market_outcomes` verdict for this
+   * exact token, read with the leg itself so a resolved market is valued by its
+   * outcome even when the target has no fill rollup row (bug.5071).
+   */
+  marketOutcome?: MarketOutcome;
+  /**
    * CTF redemption credit contributed by this leg ($1 × winning shares
    * already burned). 0 for losers, open winners, and any leg whose
    * `currentValueUsdc` still reflects on-chain shares.
@@ -221,6 +236,8 @@ type TargetPositionRow = {
   avg_price: string | number | null;
   last_observed_at: Date | string | null;
   lifecycle: string | null;
+  /** Saved `poly_market_outcomes` verdict for this exact token (bounded reads). */
+  market_outcome?: string | null;
 };
 
 type BoundedTargetParticipantRow = {
@@ -486,6 +503,10 @@ function selectBoundedOurExposure(params: {
   const selected = [...grouped.entries()]
     .sort(
       (left, right) =>
+        // bug.5071: closed legs carry ~0 current value, so a value sort alone
+        // evicts every closed group once live groups exceed the limit. Closed
+        // previews are bounded upstream (30), so they always keep their slot.
+        Number(groupHasClosed(right[1])) - Number(groupHasClosed(left[1])) ||
         Number(groupHasPriority(right[1], params.priorityPositionKeys)) -
           Number(groupHasPriority(left[1], params.priorityPositionKeys)) ||
         sumValue(right[1]) - sumValue(left[1]) ||
@@ -507,6 +528,10 @@ function selectBoundedOurExposure(params: {
     ).size,
     groupedCount: grouped.size,
   };
+}
+
+function groupHasClosed(legs: readonly RawLeg[]): boolean {
+  return legs.some((leg) => leg.ourPositionStatus === "closed");
 }
 
 function groupHasPriority(
@@ -578,6 +603,7 @@ export async function buildBoundedMarketExposureWithCoverage(params: {
       walletAddress: params.walletAddress,
       connectionKind: params.connectionKind,
       conditionGroup: selection.conditionGroup,
+      conditionStatus: selection.conditionStatus,
       participantLimit: targetBudget,
       selectedPositionKeys: [
         ...params.livePositions
@@ -782,6 +808,12 @@ async function readComparisonBundleRows(params: {
   walletAddress: string;
   connectionKind: DashboardConnectionKind;
   conditionGroup: ReadonlyMap<string, string>;
+  /**
+   * Caller-side line status per selected condition (the Live/Closed tab the
+   * position is shown under). Authoritative for the preview filter; the SQL
+   * `lines` status is only a fallback (bug.5071).
+   */
+  conditionStatus?: ReadonlyMap<string, WalletExecutionMarketLineStatus>;
   participantLimit: number;
   selectedPositionKeys: readonly {
     conditionId: string;
@@ -797,10 +829,14 @@ async function readComparisonBundleRows(params: {
   // eligible/position_eval/market_eval coverage chain remains full-population.
   const selectedConditions =
     params.conditionGroup.size === 0
-      ? sql`SELECT NULL::text AS condition_id, NULL::text AS group_key WHERE FALSE`
+      ? sql`SELECT NULL::text AS condition_id, NULL::text AS group_key,
+          NULL::text AS status WHERE FALSE`
       : sql`VALUES ${sql.join(
           [...params.conditionGroup.entries()].map(
-            ([conditionId, groupKey]) => sql`(${conditionId}, ${groupKey})`
+            ([conditionId, groupKey]) =>
+              sql`(${conditionId}, ${groupKey}, ${
+                params.conditionStatus?.get(conditionId) ?? null
+              }::text)`
           ),
           sql`, `
         )}`;
@@ -815,7 +851,7 @@ async function readComparisonBundleRows(params: {
           sql`, `
         )}`;
   return (await params.db.execute(sql`
-    WITH selected_conditions(condition_id, group_key) AS (
+    WITH selected_conditions(condition_id, group_key, status) AS (
       ${selectedConditions}
     ), selected_position_keys(condition_id, token_id, status) AS (
       ${selectedPositionKeys}
@@ -1132,7 +1168,14 @@ async function readComparisonBundleRows(params: {
       JOIN observable_targets a ON a.trader_wallet_id = s.trader_wallet_id
       WHERE (${params.capturedAt ?? null}::timestamptz IS NULL OR s.captured_at <= ${params.capturedAt ?? null}::timestamptz)
         AND lower(s.condition_id) IN (
-        SELECT DISTINCT condition_key FROM eligible_positions
+        SELECT condition_key FROM eligible_positions
+        -- bug.5071: the caller's saved-economics inventory is the authority
+        -- for which positions are shown; copy-order lifecycle (eligible_positions)
+        -- lags it (winner / redeem_pending / resolving / no order row). Target
+        -- history is also read for every previewed condition. Empty in the
+        -- coverage-only call, so counts are unchanged.
+        UNION
+        SELECT condition_id FROM selected_conditions
       )
         AND (
           a.execution_active
@@ -1259,6 +1302,7 @@ async function readComparisonBundleRows(params: {
       SELECT
         s.*,
         sc.group_key,
+        sc.status AS condition_status,
         row_number() OVER (
           PARTITION BY sc.group_key, s.wallet_key, s.condition_key, s.token_id
           ORDER BY s.captured_at DESC NULLS LAST, s.physical_condition,
@@ -1297,12 +1341,13 @@ async function readComparisonBundleRows(params: {
           WHEN cp.active IS FALSE THEN 'inactive'
           ELSE 'inactive'
         END AS lifecycle,
+        pmo_outcome.outcome AS market_outcome,
         row_number() OVER (
           PARTITION BY l.group_key, l.wallet_key, l.condition_key
           ORDER BY l.cost_basis_usdc DESC, l.token_id
         ) AS leg_rank
       FROM preview_latest l
-      JOIN lines comparison_line ON comparison_line.condition_key = l.condition_key
+      LEFT JOIN lines comparison_line ON comparison_line.condition_key = l.condition_key
       JOIN poly_trader_position_snapshots d ON d.id = l.snapshot_id
       LEFT JOIN LATERAL (
         SELECT (${liveCurrentPositionSql("candidate")}) AS active,
@@ -1321,7 +1366,18 @@ async function readComparisonBundleRows(params: {
         LIMIT 1
       ) cp ON TRUE
       LEFT JOIN metadata m ON m.condition_key = l.condition_key
-      WHERE comparison_line.status = 'closed' OR cp.active IS TRUE
+      LEFT JOIN LATERAL (
+        -- Resolved verdict for this exact token, independent of any target
+        -- fill rollup row (bug.5071).
+        SELECT o.outcome
+        FROM poly_market_outcomes o
+        WHERE lower(o.condition_id) = l.condition_key
+          AND o.token_id = l.token_id
+        ORDER BY o.updated_at DESC, o.condition_id
+        LIMIT 1
+      ) pmo_outcome ON TRUE
+      WHERE COALESCE(l.condition_status, comparison_line.status) = 'closed'
+        OR cp.active IS TRUE
     ), preview_participants AS (
       SELECT
         group_key,
@@ -1342,7 +1398,8 @@ async function readComparisonBundleRows(params: {
             'current_value_usdc', current_value_usdc,
             'avg_price', avg_price,
             'last_observed_at', last_observed_at,
-            'lifecycle', lifecycle
+            'lifecycle', lifecycle,
+            'market_outcome', market_outcome
           ) ORDER BY cost_basis_usdc DESC, token_id
         ) AS legs
       FROM preview_projected
@@ -1804,9 +1861,10 @@ function targetHeldReturn(
   if (leg.basisUnavailable || leg.valuationUnavailable) return null;
   if (!Number.isFinite(leg.costBasisUsdc) || leg.costBasisUsdc <= 0) return null;
   if (!Number.isFinite(leg.currentValueUsdc)) return null;
-  const outcome = rollups.get(
-    rollupKey(leg.walletAddress, leg.conditionId, leg.tokenId)
-  )?.marketOutcome;
+  const outcome =
+    leg.marketOutcome ??
+    rollups.get(rollupKey(leg.walletAddress, leg.conditionId, leg.tokenId))
+      ?.marketOutcome;
   const value =
     outcome === "winner"
       ? leg.shares
@@ -2151,6 +2209,7 @@ async function readBoundedTargetLegs(params: {
           WHEN cp.active IS FALSE THEN 'inactive'
           ELSE 'inactive'
         END AS lifecycle,
+        pmo_outcome.outcome AS market_outcome,
         ROW_NUMBER() OVER (
           PARTITION BY l.group_key, l.wallet_address, l.condition_id
           ORDER BY l.cost_basis_usdc DESC, l.token_id
@@ -2179,6 +2238,16 @@ async function readBoundedTargetLegs(params: {
         ORDER BY candidate.fetched_at DESC, candidate.condition_id
         LIMIT 1
       ) pmm ON TRUE
+      LEFT JOIN LATERAL (
+        -- Resolved verdict for this exact token, independent of any target
+        -- fill rollup row (bug.5071).
+        SELECT o.outcome
+        FROM poly_market_outcomes o
+        WHERE lower(o.condition_id) = l.condition_id
+          AND o.token_id = l.token_id
+        ORDER BY o.updated_at DESC, o.condition_id
+        LIMIT 1
+      ) pmo_outcome ON TRUE
     ), participants AS (
       SELECT
         group_key,
@@ -2199,7 +2268,8 @@ async function readBoundedTargetLegs(params: {
             'current_value_usdc', current_value_usdc,
             'avg_price', avg_price,
             'last_observed_at', last_observed_at,
-            'lifecycle', lifecycle
+            'lifecycle', lifecycle,
+            'market_outcome', market_outcome
           ) ORDER BY cost_basis_usdc DESC, token_id
         ) AS legs
       FROM projected
@@ -2286,6 +2356,7 @@ function boundedTargetReadFromRows(
         lifecycle: leg.lifecycle === "inactive" ? "inactive" : "active",
         lastObservedAt: isoOrNull(leg.last_observed_at),
         ourPositionStatus: null,
+        marketOutcome: normalizeOutcome(leg.market_outcome ?? null),
         pnlUsdc: roundMoney(currentValueUsdc - costBasisUsdc),
         redemptionProceedsUsdc: 0,
       });

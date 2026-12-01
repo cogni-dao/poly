@@ -334,6 +334,35 @@ describe("bounded market exposure", () => {
       expect(read.groups.map((g) => g.edgeGapPct)).toEqual([null, null, null]);
     });
 
+    it("values a resolved target leg by its saved outcome even without a fill rollup row (bug.5071)", async () => {
+      const c = `0x${"e1".repeat(32)}`;
+      // No rollup rows at all: before bug.5071 the target fell back to the
+      // stale 0.9 mark (+125%) instead of the resolved winner (+150%).
+      const db = fakeDb([
+        targetRow(c, [{ token_id: "111", shares: "10", cost_basis_usdc: "4", current_value_usdc: "9", lifecycle: "inactive", market_outcome: "winner" }]),
+      ]);
+      const read = await buildBoundedMarketExposureGroups({
+        db, billingAccountId: "tenant-a", walletAddress: OUR,
+        livePositions: [], closedPositions: [closedOwn(c, "111", 100)],
+      });
+      expect(read.groups[0]?.lines[0]?.edgeGapPct).toBe(0.5); // 1.5 - 1.0
+    });
+
+    it("keeps closed groups in the bounded preview when live groups exceed the group limit (bug.5071)", async () => {
+      const closedCondition = `0x${"f1".repeat(32)}`;
+      const live = Array.from({ length: 205 }, (_, index) => position(index));
+      const closed = { ...closedOwn(closedCondition, "111", 100), eventSlug: "zz-closed-event" };
+      const db = fakeDb([targetRow(closedCondition, [{ token_id: "111", shares: "10", cost_basis_usdc: "4", current_value_usdc: "9", lifecycle: "inactive", market_outcome: "winner" }])]);
+      const read = await buildBoundedMarketExposureGroups({
+        db, billingAccountId: "tenant-a", walletAddress: OUR,
+        livePositions: live, closedPositions: [closed],
+      });
+      const closedLine = read.groups.flatMap((g) => g.lines).find((l) => l.conditionId === closedCondition);
+      expect(read.groups).toHaveLength(200);
+      expect(closedLine?.status).toBe("closed");
+      expect(closedLine?.edgeGapPct).toBe(0.5);
+    });
+
     it("cost-weights several targets that hold the same exact token", async () => {
       const c = `0x${"d1".repeat(32)}`;
       const OTHER = `0x${"3".repeat(40)}`;

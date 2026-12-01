@@ -1275,6 +1275,63 @@ describe("wallet dashboard coherent snapshot", () => {
     }
   }, 60_000);
 
+  it("plots a closed local row whose copy-order lifecycle lags its saved economics (bug.5071)", async () => {
+    // Saved economics (full exit) call this position closed, but its latest copy
+    // order is still `winner` (redeem in flight) — outside the order-lifecycle
+    // closed set. The target's saved snapshot must still produce a finite gap.
+    // Exact comparison needs a real hex condition id and numeric token id.
+    const conditionId = `0x${"b7".repeat(32)}`;
+    const tokenId = "7001";
+    const contentHash = `closed-lag-${randomUUID()}`;
+    const economicHistoryHash = `complete-${contentHash}`;
+    const fillId = `closed-lag-fill-${randomUUID()}`;
+    const nativeIds = [`${fillId}-buy`, `${fillId}-sell`];
+    await db.insert(polyCopyTradeFills).values({
+      billingAccountId: TENANT_A, createdByUserId: USER_A, targetId: TARGET_ID, fillId, marketId: conditionId,
+      observedAt: new Date(), clientOrderId: `${fillId}-client`, status: "filled", positionLifecycle: "winner",
+      attributes: { condition_id: conditionId, token_id: tokenId, side: "BUY", limit_price: "0.5", size_usdc: "1", filled_size_usdc: "1" },
+    });
+    await db.insert(polyTraderFills).values([
+      { traderWalletId: walletA.id, source: "data-api" as const, nativeId: nativeIds[0] as string, conditionId, tokenId, side: "BUY" as const, price: "0.5", shares: "2", sizeUsdc: "1", observedAt: new Date(Date.now() - 500) },
+      { traderWalletId: walletA.id, source: "data-api" as const, nativeId: nativeIds[1] as string, conditionId, tokenId, side: "SELL" as const, price: "0.75", shares: "2", sizeUsdc: "1.5", observedAt: new Date(Date.now() - 400) },
+    ]);
+    await db.insert(polyTraderPositionSnapshots).values({
+      traderWalletId: tenantATargetId, conditionId, tokenId,
+      shares: "4", costBasisUsdc: "2", currentValueUsdc: "5", avgPrice: "0.5", contentHash, capturedAt: new Date(),
+      raw: { title: "Closed lag market", eventSlug: "closed-lag-event", outcome: "Yes" },
+    });
+    try {
+      await db.insert(polyTraderPositionSnapshots).values({
+        traderWalletId: walletA.id, conditionId, tokenId,
+        shares: "0", costBasisUsdc: "0", currentValueUsdc: "0", avgPrice: "0", contentHash: economicHistoryHash,
+        capturedAt: new Date(), raw: { economicObservationV1: {
+          version: 1, wallet: OUR_A, conditionId, tokenId,
+          fetchedAt: new Date().toISOString(), windowStart: new Date(Date.now()-86_400_000).toISOString(), windowEnd: new Date().toISOString(),
+          coverage: "complete", reasons: [], lifetimeBuyUsdc: 1, lifetimeBuyShares: 2,
+          lifetimeSellUsdc: 1.5, lifetimePnlUsdc: 0.5, redeemUsdc: 0, constituents: [], settlements: [],
+          closedPosition: { current_price: 0.75, last_event_at: Math.floor(Date.now()/1000), first_entry_at: Math.floor(Date.now()/1000)-1 },
+        } },
+      });
+      const dashboard = await readTenantWalletDashboard({
+        db, billingAccountId: TENANT_A, interval: "1W", adapterConfigured: true,
+      });
+      const group = dashboard.execution.market_groups
+        .find((candidate) => candidate.lines.some((line) => line.conditionId === conditionId));
+      const line = group?.lines.find((candidate) => candidate.conditionId === conditionId);
+      expect(dashboard.execution.closed_positions.some((position) => position.conditionId === conditionId)).toBe(true);
+      expect(line?.status).toBe("closed");
+      expect(line?.participants.some((participant) => participant.side === "copy_target")).toBe(true);
+      // target (5 - 2) / 2 = +150% vs ours 0.5 / 1 = +50%.
+      expect(line?.edgeGapPct).toBeCloseTo(1, 6);
+      expect(group?.edgeGapPct).toBeCloseTo(1, 6);
+    } finally {
+      await db.delete(polyCopyTradeFills).where(and(eq(polyCopyTradeFills.billingAccountId, TENANT_A), eq(polyCopyTradeFills.fillId, fillId)));
+      await db.delete(polyTraderFills).where(inArray(polyTraderFills.nativeId, nativeIds));
+      await db.delete(polyTraderPositionSnapshots)
+        .where(inArray(polyTraderPositionSnapshots.contentHash, [contentHash, economicHistoryHash]));
+    }
+  }, 60_000);
+
   it("withholds lifecycle-only history when canonical economics are missing", async () => {
     const fillId = `pg-history-pending-${randomUUID()}`;
     await db.insert(polyCopyTradeFills).values({
