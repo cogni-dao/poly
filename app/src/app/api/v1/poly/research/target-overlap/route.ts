@@ -13,12 +13,16 @@
  *   - DB_CAPACITY_IS_503 (bug.5064): a Postgres connection-capacity failure
  *     (53300) returns 503 + Retry-After with a structured warn, never an
  *     unlogged 500; the failure is not cached (FAILED_FETCH_NOT_CACHED).
- *   - SWR_CACHED_INTERIM (2026-09-28): the overlap aggregate scans the full
- *     fills history (25.0s measured on prod) and is served through the
- *     serve-stale-while-revalidate cache in `research-read-cache.ts`
- *     (5min fresh / 60min serve-stale, keyed per interval). Staleness is
- *     acceptable — this is a research aggregate over observed history. The
- *     real fix is tick-written rollup tables (separate design).
+ *   - ONE_BOUNDED_STATEMENT (bug.5070): the service reads one statement in one
+ *     short transaction (one pooled connection), driven by the two wallets' live
+ *     position pairs and probing the fill rollup per pair — cost scales with open
+ *     positions, not fill history, so 1D/1W/1M/ALL are the same shape.
+ *   - SWR_CACHED: served through the serve-stale-while-revalidate cache in
+ *     `research-read-cache.ts` (5min fresh / 60min serve-stale, keyed per
+ *     interval) for request coalescing. Staleness is acceptable — research
+ *     aggregate over observed history.
+ *   - TIMEOUT_IS_503: a Postgres statement timeout (57014) is a retryable 503 with a
+ *     structured warn, never an unlogged 500.
  * Side-effects: DB reads only.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md, work/items/task.5005
  * @public
@@ -35,6 +39,7 @@ import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getTargetOverlapSliceCached } from "@/features/wallet-analysis/server/research-read-cache";
 import {
   isDbCapacityError,
+  isStatementTimeoutError,
   sliceFailureFields,
 } from "@/features/wallet-analysis/server/slice-failure";
 import { EVENT_NAMES } from "@/shared/observability";
@@ -73,16 +78,22 @@ export const GET = wrapRouteHandlerWithLogging(
       // bug.5064: Postgres refusing a connection (SQLSTATE 53300) is transient
       // capacity, not a server bug — answer 503 + Retry-After and log the cause
       // code instead of an opaque 500. Anything else keeps the wrapper's 500.
-      if (!isDbCapacityError(err)) throw err;
+      const capacity = isDbCapacityError(err);
+      if (!capacity && !isStatementTimeoutError(err)) throw err;
       ctx.log.warn(
         {
           ...sliceFailureFields("target_overlap", err),
           event: EVENT_NAMES.POLY_RESEARCH_DB_CAPACITY_UNAVAILABLE,
         },
-        "target-overlap read refused: database connection capacity"
+        capacity
+          ? "target-overlap read refused: database connection capacity"
+          : "target-overlap read cancelled: statement timeout"
       );
       return NextResponse.json(
-        { error: "db_capacity_unavailable", retryable: true },
+        {
+          error: capacity ? "db_capacity_unavailable" : "research_read_timeout",
+          retryable: true,
+        },
         { status: 503, headers: { "Retry-After": "5" } }
       );
     }
