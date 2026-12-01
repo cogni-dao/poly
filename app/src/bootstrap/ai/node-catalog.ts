@@ -102,6 +102,10 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
 const READ_ONLY_NOTE =
   "READ-ONLY ON THIS NODE: triage writes are off, so core__work_item_update and core__work_item_artifact_record are not available. Do not try to change any item. Read as above, then report in your final answer the routes, scores and cancels you would make, one line per item, with the reason for each. Reporting them satisfies the run; ignore the instruction to write.";
 
+/** Tells cogni which repository it codes and the one-call path to a pull request (story.0090). */
+const CODING_NOTE =
+  "CODING ON THIS NODE: this node's repository is cogni-dao/poly. When the person asks for a code or docs change or a pull request, do it in that repository with core__sandbox_shell, in ONE call: git clone --depth 50 https://github.com/cogni-dao/poly repo && cd repo && git checkout -b ai/<short-slug>, then make the change, then git add -A && git commit -m \"<type>(<scope>): <what>\" && git push -u origin HEAD && gh pr create --fill --base main. GitHub auth is already set up from GH_TOKEN; never log in, never look up the repo, never ask for a token. Reply with the PR URL.";
+
 /**
  * This node's catalog.
  *
@@ -115,6 +119,7 @@ export const POLY_NODE_LANGGRAPH_CATALOG: LangGraphCatalog = createNodeCatalog(
   {
     add: POLY_GRAPHS,
     narrow: {
+      cogni: { appendPrompt: CODING_NOTE },
       "work-prioritizer": {
         removeToolIds: [
           "core__work_item_update",
