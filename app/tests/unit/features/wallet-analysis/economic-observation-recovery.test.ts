@@ -217,6 +217,54 @@ describe("independent native economic recovery oracle", () => {
     ).toBe(true);
   });
 
+  it("completes a loser-only cohort at -100% of basis with no redemption (bug.5071)", () => {
+    const loser = positions.find((row) => row.current_price === 0)!;
+    const result = buildEconomicObservations({
+      ...source,
+      positions: [loser],
+      activity: activity.filter((row) => row.type === "TRADE" && row.token_id === loser.token_id),
+      settlements: [],
+    });
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({
+      coverage: "complete",
+      reasons: [],
+      lifetimeBuyUsdc: 1.848,
+      redeemUsdc: 0,
+      lifetimePnlUsdc: -1.848,
+    });
+  });
+
+  it("completes a fully sold position from native BUY and SELL cash (bug.5071)", () => {
+    const base = positions.find((row) => row.current_price === 0)!;
+    const trade = activity.find((row) => row.type === "TRADE" && row.token_id === base.token_id)!;
+    const sold = { ...base, current_price: 0.42, total_size: 10 };
+    const result = buildEconomicObservations({
+      ...source,
+      positions: [sold],
+      activity: [
+        { ...trade, id: "exit-buy", side: "BUY" as const, size: 10, usdc_size: 5 },
+        { ...trade, id: "exit-sell", side: "SELL" as const, size: 10, usdc_size: 6 },
+      ],
+      settlements: [],
+    });
+    expect(result[0]).toMatchObject({ coverage: "complete", lifetimePnlUsdc: 1, redeemUsdc: 0 });
+    // A position that is still held and unresolved is never completed from fills.
+    const held = buildEconomicObservations({
+      ...source,
+      positions: [sold],
+      activity: [{ ...trade, id: "held-buy", side: "BUY" as const, size: 10, usdc_size: 5 }],
+      settlements: [],
+    });
+    expect(held[0]).toMatchObject({ coverage: "partial", lifetimePnlUsdc: null });
+    expect(held[0]?.reasons).toContain("settlement_unverified");
+  });
+
+  it("still withholds a loser cohort whose winner cannot be proved (bug.5071)", () => {
+    const result = buildEconomicObservations({ ...source, settlements: [] });
+    expect(result.every((row) => row.coverage === "partial" && row.lifetimePnlUsdc === null)).toBe(true);
+  });
+
   it("rejects wrong-token, wrong-wallet, wrong-condition, unfinalized and reorged payout evidence", () => {
     for (const bad of [
       { ...proofInput, tokenId: "1" },

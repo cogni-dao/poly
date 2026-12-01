@@ -395,11 +395,23 @@ export function buildEconomicObservations(input: {
       position?.first_entry_at != null &&
       position?.first_entry_at * 1000 >= input.windowStart.getTime();
     const quantityMatches = bought === atoms(position?.total_size ?? 0) && bought >= sold;
+    // bug.5071: only a redeemed winner needs a payout/settlement proof. A token
+    // that lost (CLOSED current_price 0, nothing to redeem) or that was fully
+    // sold (nothing left to settle) has an exactly known terminal value, so its
+    // lifetime P/L is sell - buy once the native quantity matches. Without this
+    // every loser stayed "partial" (no winner/REDEEM in a loser-only cohort) and
+    // its closed return was unavailable forever.
+    const fullyExited = bought > 0n && bought === sold;
+    const lostToZero = !isWinner && position?.current_price === 0;
     const terminalCorroborated =
-      winners.length === 1 &&
-      payout > 0n &&
-      input.settlements.length === 1 &&
-      (isWinner ? proved === payout && proved === bought - sold : position?.current_price === 0);
+      fullyExited ||
+      lostToZero ||
+      (winners.length === 1 &&
+        payout > 0n &&
+        input.settlements.length === 1 &&
+        isWinner &&
+        proved === payout &&
+        proved === bought - sold);
     const reasons = [
       ...(membershipConflict ? ["native_token_membership_incomplete"] : []),
       ...(unidentifiedTrade ? ["native_token_identity_missing"] : []),
