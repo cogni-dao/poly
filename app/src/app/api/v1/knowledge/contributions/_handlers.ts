@@ -27,6 +27,7 @@ import {
   EmptyKnowledgePatchError,
   KnowledgeBusyError,
   KnowledgeGateError,
+  NodeAdminRequiredError,
   type PrincipalAuthSource,
   sessionUserToPrincipal,
 } from "@cogni/knowledge-store";
@@ -63,6 +64,18 @@ function authSource(request: Request): PrincipalAuthSource {
   return authz.toLowerCase().startsWith("bearer ") ? "bearer" : "session";
 }
 
+/**
+ * A node-admin refusal, matched by shape as well as class. In the production bundle the error the service
+ * throws can come from a different module instance than this file's import, so `instanceof` alone missed
+ * it and every refusal became a 500 (bug.5677, prod 2026-12-01 reqId 137ef73b).
+ */
+function isNodeAdminRefusal(e: unknown): e is NodeAdminRequiredError {
+  if (e instanceof NodeAdminRequiredError) return true;
+  if (!(e instanceof Error) || e.name !== "NodeAdminRequiredError") return false;
+  const status = (e as { status?: unknown }).status;
+  return status === 403 || status === 503;
+}
+
 function mapError(e: unknown): NextResponse {
   // Admission control refused, reserved, or lock-contended: nothing was
   // applied, so this is retryable capacity pressure, never a client conflict.
@@ -86,6 +99,18 @@ function mapError(e: unknown): NextResponse {
     return NextResponse.json({ error: e.message }, { status: 400 });
   if (e instanceof EmptyKnowledgePatchError)
     return NextResponse.json({ error: e.message }, { status: 400 });
+  // MERGE_IS_NODE_ADMIN: the service refused a merge, or a close of another's
+  // inbox, before any side effect: 403 authz_denied, or 503 authz_unavailable.
+  if (isNodeAdminRefusal(e)) {
+    getContainer().log.warn(
+      { errorCode: e.errorCode, reason: e.reason, action: e.action },
+      "knowledge node-admin check refused"
+    );
+    return NextResponse.json(
+      { error: e.message, errorCode: e.errorCode, action: e.action },
+      { status: e.status }
+    );
+  }
   // A cite/EDO edit whose target resolves on neither the branch nor main, or
   // whose edge type doesn't match the cited entry_type, is a client error â
   // never a 500 (bug.5024). The cross-plane (main âª branch) resolution lives in
@@ -378,6 +403,8 @@ export async function handleMerge(
     const result = await svc.merge({
       principal,
       contributionId,
+      // ONE_ADMIN_CHECK: the gate decides on the acting user id alone, never the login wallet.
+      actor: { userId: sessionUser.id },
       ...(parsed.data.confidencePct != null
         ? { confidencePct: parsed.data.confidencePct }
         : {}),
@@ -421,6 +448,8 @@ export async function handleClose(
       principal,
       contributionId,
       reason: parsed.data.reason,
+      // ONE_ADMIN_CHECK: the gate decides on the acting user id alone, never the login wallet.
+      actor: { userId: sessionUser.id },
     });
     return NextResponse.json({ contributionId, closed: true });
   } catch (e) {
