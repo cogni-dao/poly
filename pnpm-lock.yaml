@@ -195,8 +195,8 @@ importers:
         specifier: workspace:*
         version: link:../packages/repo-spec
       '@cogni/sandbox':
-        specifier: https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.3.0/cogni-dao-sandbox-0.3.0.tgz
-        version: '@cogni-dao/sandbox@https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.3.0/cogni-dao-sandbox-0.3.0.tgz'
+        specifier: https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.4.0/cogni-dao-sandbox-0.4.0.tgz
+        version: '@cogni-dao/sandbox@https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.4.0/cogni-dao-sandbox-0.4.0.tgz'
       '@cogni/scheduler-core':
         specifier: workspace:*
         version: link:../packages/scheduler-core
@@ -1624,9 +1624,9 @@ packages:
     version: 0.1.0
     hasBin: true
 
-  '@cogni-dao/sandbox@https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.3.0/cogni-dao-sandbox-0.3.0.tgz':
-    resolution: {integrity: sha512-GPfuiVpvyI9gElWqimkuq0rBAfgF6AbJcR+11j80PqrYpcYEFfwct8EhkH7q6zyvYJCUxoOLqAHSw7lGw2tbRQ==, tarball: https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.3.0/cogni-dao-sandbox-0.3.0.tgz}
-    version: 0.3.0
+  '@cogni-dao/sandbox@https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.4.0/cogni-dao-sandbox-0.4.0.tgz':
+    resolution: {integrity: sha512-UjrM1bIR30G+owvCboYGV/74CZyVUvOlnRPxBCgxzQsBl5p9iQOePF5eTCOrvYDJzdIigBnwC6PinJBVDF3GoQ==, tarball: https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.4.0/cogni-dao-sandbox-0.4.0.tgz}
+    version: 0.4.0
 
   '@cogni-dao/scheduling@https://github.com/cogni-dao/node-template/releases/download/scheduling-v0.2.0/cogni-dao-scheduling-0.2.0.tgz':
     resolution: {integrity: sha512-KZHl+FkQ4NIFzsPERh5OOoFO8+kezLh/6oAi9ICtCO9FIh69fnkKv3fktKS6MveG2u9toWnuiHg7FuGsXWKOpw==, tarball: https://github.com/cogni-dao/node-template/releases/download/scheduling-v0.2.0/cogni-dao-scheduling-0.2.0.tgz}
@@ -10398,7 +10398,7 @@ snapshots:
       yaml: 2.9.0
       zod: 3.25.76
 
-  '@cogni-dao/sandbox@https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.3.0/cogni-dao-sandbox-0.3.0.tgz': {}
+  '@cogni-dao/sandbox@https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.4.0/cogni-dao-sandbox-0.4.0.tgz': {}
 
   '@cogni-dao/scheduling@https://github.com/cogni-dao/node-template/releases/download/scheduling-v0.2.0/cogni-dao-scheduling-0.2.0.tgz(postgres@3.4.9(patch_hash=fux5zxnjvcl5durhcguouaxpzi))':
     dependencies:

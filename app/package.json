@@ -55,7 +55,7 @@
     "@cogni/poly-node-contracts": "workspace:^",
     "@cogni/poly-wallet": "workspace:^",
     "@cogni/repo-spec": "workspace:*",
-    "@cogni/sandbox": "https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.3.0/cogni-dao-sandbox-0.3.0.tgz",
+    "@cogni/sandbox": "https://github.com/cogni-dao/node-template/releases/download/sandbox-v0.4.0/cogni-dao-sandbox-0.4.0.tgz",
     "@cogni/scheduler-core": "workspace:*",
     "@cogni/scheduling": "https://github.com/cogni-dao/node-template/releases/download/scheduling-v0.2.0/cogni-dao-scheduling-0.2.0.tgz",
     "@cogni/substrate-health": "https://github.com/cogni-dao/node-template/releases/download/substrate-health-v0.3.0/cogni-dao-substrate-health-0.3.0.tgz",
