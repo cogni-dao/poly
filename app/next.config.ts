@@ -32,6 +32,12 @@ const nextConfig: NextConfig = {
     "pino-pretty",
     "prom-client",
     "posthog-node",
+    // ONE_MODULE_INSTANCE (bug.5677): the container is a process singleton shared by every bundle graph (bug.5066),
+    // so a route must see the same knowledge-store module the container was built with. Bundled per graph, the route's
+    // `instanceof ContributionConflictError` etc. never matched the container's errors, and every typed refusal or
+    // conflict became a 500. Both names point at the same release tarball.
+    "@cogni/knowledge-store",
+    "@cogni-dao/knowledge-store",
   ],
   // WalletConnect pulls pino@7 → thread-stream@0.15 which ships test files
   // requiring 'tape'. outputFileTracingRoot broadens tracing to monorepo root,
