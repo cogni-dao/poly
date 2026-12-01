@@ -13,13 +13,14 @@
  * Scope: Wiring + sequencing only. Caller injects DB + logger; the cached
  *   wrappers own keys/freshness; the services own the SQL.
  * Invariants:
- *   - RECURRING_COMPARISON_PREWARM: the comparison targets are re-warmed every
- *     `COMPARISON_PREWARM_POLL_MS` (4min, deliberately < the cache's 5min
- *     freshMs so the per-wallet entries never age past the serve-stale horizon
- *     and the SWR background refresh fires promptly after freshness lapses —
- *     page loads never pay the RN1-class 5-8s cold aggregate). Exactly the two
- *     PREWARM_WALLETS at COMPARISON_DEFAULT_INTERVAL; per-user wallets and
- *     non-default intervals stay demand-driven.
+ *   - RECURRING_COMPARISON_SNAPSHOTS (bug.5070): every `COMPARISON_PREWARM_POLL_MS`
+ *     (4min) the tick lists the (research target | active Cogni wallet) x
+ *     (1D, 1W, 1M, ALL) comparison snapshots that are missing or older than
+ *     `COMPARISON_SNAPSHOT_REFRESH_MS` and recomputes + persists them
+ *     (`comparison-snapshot-service.ts`). The route reads the persisted rows, so
+ *     the RN1-class O(windowed buys) histogram never runs on a request. The
+ *     snapshots survive restarts and blue/green swaps (unlike the former
+ *     per-replica in-memory warm); per-user wallets stay demand-driven.
  *   - BACKGROUND_BUDGET (fix/prewarm-budget-split): comparison warms run on
  *     the background budget lane (`POLY_RESEARCH_PREWARM_BUDGET_MS`, 45s) —
  *     NOT the 8s request budget. Prod 4ceff2e1 proved the single-budget loop
@@ -51,8 +52,12 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pLimit from "p-limit";
 import {
+  listStaleComparisonSnapshotTargets,
+  refreshComparisonSnapshot,
+  type SnapshotRefreshTarget,
+} from "@/features/wallet-analysis/server/comparison-snapshot-service";
+import {
   getBenchmarkSliceCached,
-  getComparisonWalletCached,
   getSnapshotSliceCached,
   getTargetOverlapSliceCached,
 } from "@/features/wallet-analysis/server/research-read-cache";
@@ -138,22 +143,46 @@ export function startResearchPrewarm(
   }
 
   /**
-   * Warm exactly the two fixed comparison targets at the board default
-   * interval, on the BACKGROUND budget lane (fix/prewarm-budget-split):
-   * prewarm computes must COMPLETE un-degraded to populate the per-wallet
-   * cache — on the request-lane 8s budget a cold RN1-class aggregate burned
-   * every tick and (DEGRADED_NOT_PINNED) nothing was ever cached.
+   * Refresh the persisted comparison snapshots (bug.5070): every
+   * (fixed research target | active Cogni wallet) x board interval whose
+   * snapshot is missing or older than the refresh age, missing + cheap
+   * intervals first. Each compute runs on the BACKGROUND budget
+   * (`POLY_RESEARCH_PREWARM_BUDGET_MS`, fix/prewarm-budget-split) and is
+   * persisted only when complete; the shared pLimit(1) keeps it to one
+   * aggregate at a time. The route reads the snapshots, so the O(windowed
+   * buys) histogram never runs on a request for these wallets.
    */
   async function warmComparisonTargets(): Promise<boolean[]> {
+    let targets: SnapshotRefreshTarget[];
+    try {
+      targets = await listStaleComparisonSnapshotTargets(deps.db, {
+        fixedAddresses: PREWARM_WALLETS.map((w) => w.address),
+      });
+    } catch (err: unknown) {
+      log.error(
+        {
+          event: "poly.research-prewarm.snapshot_list_failed",
+          err: err instanceof Error ? err.message : String(err),
+        },
+        "comparison snapshot target listing failed — snapshots not refreshed this tick"
+      );
+      return [false];
+    }
     return Promise.all(
-      PREWARM_WALLETS.map((w) =>
-        runEntry(`comparison-wallet:${w.label}`, () =>
-          getComparisonWalletCached(
-            deps.db,
-            w.address,
-            COMPARISON_DEFAULT_INTERVAL,
-            { lane: "background" }
-          )
+      targets.map((target) =>
+        runEntry(
+          `comparison-snapshot:${target.address}:${target.interval}`,
+          async () => {
+            const result = await refreshComparisonSnapshot(
+              deps.db,
+              target.address,
+              target.interval
+            );
+            if (result.status !== "written") {
+              throw new Error(`snapshot not persisted: ${result.reason}`);
+            }
+            return result;
+          }
         )
       )
     );

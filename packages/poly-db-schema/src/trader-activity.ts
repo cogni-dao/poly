@@ -541,6 +541,45 @@ export const polyTraderUserPnlPoints = pgTable(
   ]
 );
 
+/**
+ * Persisted result of the research trader-comparison aggregate, one row per
+ * (research wallet, interval) (bug.5070). The comparison's per-fill size/P-L
+ * rank histogram is O(windowed buys) and cannot be bucketed in a rollup (the
+ * ranks are window-dependent), so the exact aggregate is computed OFF the
+ * request path by the research-prewarm job's recurring tick and saved here.
+ * Request reads then answer from one indexed lookup. Written ONLY by that job
+ * (service role); read by the research route.
+ *
+ * `payload` is `{ trader, warnings }` in the trader-comparison contract shape
+ * (`PolyResearchTraderComparisonTrader` + warnings), validated on read — an
+ * unparseable payload is treated as a miss, never served.
+ *
+ * No tenant FK → no RLS, matching the other `poly_trader_*` observation tables.
+ *
+ * @public
+ */
+export const polyResearchComparisonSnapshots = pgTable(
+  "poly_research_comparison_snapshots",
+  {
+    traderWalletId: uuid("trader_wallet_id")
+      .notNull()
+      .references(() => polyTraderWallets.id, { onDelete: "cascade" }),
+    interval: text("interval").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    computedAt: timestamp("computed_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    computeMs: integer("compute_ms").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.traderWalletId, table.interval] }),
+    check(
+      "poly_research_comparison_snapshots_interval_check",
+      sql`${table.interval} IN ('1D','1W','1M','1Y','YTD','ALL')`
+    ),
+  ]
+);
+
 export const polyMarketOutcomes = pgTable(
   "poly_market_outcomes",
   {
@@ -719,6 +758,10 @@ export type PolyTraderFillRollupCursor =
   typeof polyTraderFillRollupCursors.$inferSelect;
 export type NewPolyTraderFillRollupCursor =
   typeof polyTraderFillRollupCursors.$inferInsert;
+export type PolyResearchComparisonSnapshot =
+  typeof polyResearchComparisonSnapshots.$inferSelect;
+export type NewPolyResearchComparisonSnapshot =
+  typeof polyResearchComparisonSnapshots.$inferInsert;
 export type PolyTraderPositionSnapshot =
   typeof polyTraderPositionSnapshots.$inferSelect;
 export type NewPolyTraderPositionSnapshot =
