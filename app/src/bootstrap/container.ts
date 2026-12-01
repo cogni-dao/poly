@@ -298,7 +298,7 @@ export interface Container {
 	goalMetrics: MetricService | undefined;
 	/** The node's one goal-progress read; HTTP, SSR and core__goal_progress share it. */
 	goalProgress: () => Promise<GoalsProgress>;
-	/** Web search capability for AI tools - requires TAVILY_API_KEY to be configured */
+	/** Web search capability for AI tools - requires NODE_TAVILY_API_KEY to be configured */
 	webSearchCapability: WebSearchCapability;
 	/** Repo capability for AI tools - requires COGNI_REPO_PATH */
 	repoCapability: RepoCapability;
@@ -2449,7 +2449,7 @@ function createContainer(): Container {
 	// MetricsCapability for AI tools (requires PROMETHEUS_URL)
 	const metricsCapability = createMetricsCapability(env);
 
-	// WebSearchCapability for AI tools (requires TAVILY_API_KEY)
+	// WebSearchCapability for AI tools (requires NODE_TAVILY_API_KEY)
 	const webSearchCapability = createWebSearchCapability(env);
 
 	// RepoCapability for AI tools (requires COGNI_REPO_PATH)
