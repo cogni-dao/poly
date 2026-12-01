@@ -1275,6 +1275,50 @@ describe("wallet dashboard coherent snapshot", () => {
     }
   }, 60_000);
 
+  it("plots a closed local row whose copy-order lifecycle lags its saved economics (bug.5071)", async () => {
+    // Saved economics (full exit) call this position closed, but the latest copy
+    // order is still `winner` (redeem in flight) — outside the order-lifecycle
+    // closed set. The target's saved snapshot must still produce a finite gap.
+    const contentHash = `closed-lag-${randomUUID()}`;
+    const economicHistoryHash = `complete-${contentHash}`;
+    await db.update(polyCopyTradeFills).set({ positionLifecycle: "winner" })
+      .where(and(eq(polyCopyTradeFills.billingAccountId, TENANT_A), eq(polyCopyTradeFills.fillId, "closed-1")));
+    await db.insert(polyTraderPositionSnapshots).values({
+      traderWalletId: tenantATargetId, conditionId: "closed-condition-1", tokenId: "closed-token-1",
+      shares: "4", costBasisUsdc: "2", currentValueUsdc: "5", avgPrice: "0.5", contentHash, capturedAt: new Date(),
+      raw: { title: "Closed market 1", eventSlug: "closed-event-1", outcome: "Yes" },
+    });
+    try {
+      await db.insert(polyTraderPositionSnapshots).values({
+        traderWalletId: walletA.id, conditionId: "closed-condition-1", tokenId: "closed-token-1",
+        shares: "0", costBasisUsdc: "0", currentValueUsdc: "0", avgPrice: "0", contentHash: economicHistoryHash,
+        capturedAt: new Date(), raw: { economicObservationV1: {
+          version: 1, wallet: OUR_A, conditionId: "closed-condition-1", tokenId: "closed-token-1",
+          fetchedAt: new Date().toISOString(), windowStart: new Date(Date.now()-86_400_000).toISOString(), windowEnd: new Date().toISOString(),
+          coverage: "complete", reasons: [], lifetimeBuyUsdc: 1, lifetimeBuyShares: 2,
+          lifetimeSellUsdc: 1.5, lifetimePnlUsdc: 0.5, redeemUsdc: 0, constituents: [], settlements: [],
+          closedPosition: { current_price: 0.75, last_event_at: Math.floor(Date.now()/1000), first_entry_at: Math.floor(Date.now()/1000)-1 },
+        } },
+      });
+      const dashboard = await readTenantWalletDashboard({
+        db, billingAccountId: TENANT_A, interval: "1W", adapterConfigured: true,
+      });
+      const group = dashboard.execution.market_groups
+        .find((candidate) => candidate.lines.some((line) => line.conditionId === "closed-condition-1"));
+      const line = group?.lines.find((candidate) => candidate.conditionId === "closed-condition-1");
+      expect(line?.status).toBe("closed");
+      expect(line?.participants.some((participant) => participant.side === "copy_target")).toBe(true);
+      // target (5 - 2) / 2 = +150% vs ours 0.5 / 1 = +50%.
+      expect(line?.edgeGapPct).toBeCloseTo(1, 6);
+      expect(group?.edgeGapPct).toBeCloseTo(1, 6);
+    } finally {
+      await db.update(polyCopyTradeFills).set({ positionLifecycle: "closed" })
+        .where(and(eq(polyCopyTradeFills.billingAccountId, TENANT_A), eq(polyCopyTradeFills.fillId, "closed-1")));
+      await db.delete(polyTraderPositionSnapshots)
+        .where(inArray(polyTraderPositionSnapshots.contentHash, [contentHash, economicHistoryHash]));
+    }
+  }, 60_000);
+
   it("withholds lifecycle-only history when canonical economics are missing", async () => {
     const fillId = `pg-history-pending-${randomUUID()}`;
     await db.insert(polyCopyTradeFills).values({
