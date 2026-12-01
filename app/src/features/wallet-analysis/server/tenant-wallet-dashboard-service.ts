@@ -244,7 +244,7 @@ export async function readTenantWalletDashboardIn(
   const activityRead = await optionalRead(db, (savepoint) =>
     readTradeActivity(
       savepoint,
-      input.billingAccountId,
+      { address, connectionKind: connection.connectionKind },
       capturedAtDate,
       input.interval
     )
@@ -400,8 +400,8 @@ export async function readTenantWalletDashboardIn(
   }
 
   const activityFact = activityRead.ok
-    ? freshFact("local_ledger", capturedAt)
-    : unavailableFact("local_ledger");
+    ? freshFact("saved_wallet_economics", capturedAt)
+    : unavailableFact("saved_wallet_economics");
   if (!activityRead.ok) {
     warnings.push(
       readFailure(
@@ -987,16 +987,49 @@ export async function readOrderSummary(
 }
 
 /**
- * Interval-scoped executed-trade aggregate for the shared portfolio snapshot.
+ * Interval-scoped venue-trade aggregate for the shared portfolio snapshot.
+ *
+ * COUNT_IS_VENUE_TRADES (bug.5072): one count is one Polymarket Data API v2
+ * trade of the account's own wallet, read from the observer's saved
+ * `poly_trader_fills` rows (`taker_only=false`, native id
+ * `data-api:<tx>:<asset>:<side>:<ts>`; paper accounts: `paper-ledger`). Both
+ * sides count (BUY and SELL), and maker fills count — `/v2/trades` defaults
+ * to `taker_only=true`, so a raw default read is the taker subset and is NOT
+ * the comparison basis.
+ * It deliberately does NOT count `poly_copy_trade_fills`: that is the ORDER
+ * ledger (one row per order, cumulative fill). One order can settle as several
+ * venue trades, and a late fill can sit on a row still marked `canceled`, so
+ * order rows and trades disagree in both directions (prod 2026-12-01 1W:
+ * 405 filled orders vs 412 trades, +96 maker trades hidden from the default
+ * taker-only read).
+ * Unknown is unavailable: a wallet the observer has not enrolled yet throws, so
+ * the snapshot reports `daily_trade_counts_unavailable` instead of a false zero.
+ * History starts where observation started (forward watermark, no backfill).
  * Postgres returns at most one row per visual bucket; V8 only zero-fills that
  * bounded axis and never hydrates the underlying fill population.
  */
 export async function readTradeActivity(
   db: ExecuteDb,
-  billingAccountId: string,
+  wallet: {
+    address: string;
+    connectionKind: "privy_live" | "paper";
+  },
   capturedAt: Date,
   interval: PolyWalletOverviewInterval
 ): Promise<WalletExecutionTradeActivity> {
+  const walletKind =
+    wallet.connectionKind === "paper" ? "paper_wallet" : "cogni_wallet";
+  const identityRows = normalizeRows<{ id: string }>(await db.execute(sql`
+    SELECT w.id
+    FROM poly_trader_wallets w
+    WHERE lower(w.wallet_address) = lower(${wallet.address})
+      AND w.kind = ${walletKind}
+    LIMIT 1
+  `));
+  const traderWalletId = identityRows[0]?.id;
+  if (!traderWalletId) {
+    throw new Error("trade_activity_wallet_not_observed");
+  }
   if (interval === "1D" || interval === "1W" || interval === "1M") {
     const bucketUnit = interval === "1D" ? "hour" : "day";
     const bucketCount = interval === "1D" ? 24 : interval === "1W" ? 7 : 30;
@@ -1013,11 +1046,10 @@ export async function readTradeActivity(
           )) / ${bucketSeconds})
         )::int AS bucket_index,
         COUNT(*)::int AS n
-      FROM poly_copy_trade_fills f
-      WHERE f.billing_account_id = ${billingAccountId}
+      FROM poly_trader_fills f
+      WHERE f.trader_wallet_id = ${traderWalletId}::uuid
         AND f.observed_at >= ${windowStart.toISOString()}::timestamptz
         AND f.observed_at <= ${capturedAt.toISOString()}::timestamptz
-        AND ${countedTradePredicate()}
       GROUP BY 1
       ORDER BY 1
     `));
@@ -1046,15 +1078,14 @@ export async function readTradeActivity(
     SELECT
       to_char(${bucketExpression}, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket_start,
       COUNT(*)::int AS n
-    FROM poly_copy_trade_fills f
-    WHERE f.billing_account_id = ${billingAccountId}
+    FROM poly_trader_fills f
+    WHERE f.trader_wallet_id = ${traderWalletId}::uuid
       AND ${
         windowStart
           ? sql`f.observed_at >= ${windowStart.toISOString()}::timestamptz`
           : sql`TRUE`
       }
       AND f.observed_at <= ${capturedAt.toISOString()}::timestamptz
-      AND ${countedTradePredicate()}
     GROUP BY 1
     ORDER BY 1
   `));
@@ -1099,22 +1130,6 @@ export async function readTradeActivity(
     else cursor.setUTCFullYear(cursor.getUTCFullYear() + 1);
   }
   return { bucketUnit, buckets };
-}
-
-function countedTradePredicate(): SQL {
-  return sql`(
-    CASE WHEN (
-        COALESCE(f.attributes->>'position_gap_version', '') <> '3'
-        OR f.attributes->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position')
-      ) AND f.attributes->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-      THEN (f.attributes->>'filled_size_usdc')::numeric ELSE 0 END > 0
-    OR (
-      COALESCE(f.attributes->>'position_gap_version', '') <> '3'
-      AND f.status IN ('filled', 'partial')
-      AND CASE WHEN f.attributes->>'size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-        THEN (f.attributes->>'size_usdc')::numeric ELSE 0 END > 0
-    )
-  )`;
 }
 
 async function optionalRead<T>(
@@ -1226,7 +1241,7 @@ function emptyDashboard(input: { snapshotId: string; capturedAt: string; interva
       positions: { ...unavailableFact("saved_wallet_economics"), actionsAllowed: false, previewLimit: LIVE_PREVIEW_LIMIT },
       history: { ...unavailableFact("saved_wallet_economics"), authority: "saved_wallet_fills_and_outcomes", previewLimit: CLOSED_PREVIEW_LIMIT },
       pnl: unavailableFact("user_pnl_snapshot"),
-      activity: unavailableFact("local_ledger"),
+      activity: unavailableFact("saved_wallet_economics"),
       markets: unavailableFact("composite"),
       total: unavailableFact("composite"),
     },
