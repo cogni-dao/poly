@@ -43,6 +43,7 @@ const baseInput = {
 		},
 	],
 	orientation: null,
+	goals: { status: "ok", goals: [] },
 } as const;
 
 describe("renderBundleMarkdown", () => {
@@ -94,8 +95,49 @@ describe("renderBundleMarkdown", () => {
 			"PATCH https://poly.cognidao.org/api/v1/work/items/{id}",
 		);
 		expect(markdown).toContain(
-			'{"reason":"<why, one line, at most 25 words>","set":{...}}',
+			'{"reason":"<why, at most 25 words>","cites":[{"id":"<atom>"}],"set":{...}}',
 		);
+	});
+
+	it("serves the old work-queue rules through the one invariant list (task.0223)", () => {
+		// No `toolingInvariants` passed: the adapter defaults to the one list that
+		// also feeds the route's JSON field.
+		const { toolingInvariants: _own, ...withoutInvariants } = baseInput;
+		const markdown = renderBundleMarkdown({
+			...withoutInvariants,
+			origin: "https://poly.cognidao.org",
+		});
+
+		for (const line of SESSION_BOOTSTRAP_INVARIANTS) {
+			expect(markdown).toContain(line);
+		}
+		expect(markdown).toContain("there is no central ledger to fall back to");
+		expect(markdown).toContain("the server allocates the id, never send one");
+		expect(markdown).toContain(
+			'`{op:"cite", citingId, citedId, citationType}`',
+		);
+		// Carried lines are relative paths: no invariant bakes in an origin.
+		for (const line of SESSION_BOOTSTRAP_INVARIANTS) {
+			expect(line).not.toMatch(/https?:\/\//);
+		}
+		// The dropped lines stay dropped: the stale status list and the
+		// close-with-done line contradict the closeout gate.
+		expect(markdown).not.toContain("Close with");
+		expect(markdown).not.toContain(
+			"needs_design|needs_implement|needs_closeout|needs_merge|done|blocked|cancelled",
+		);
+		// The three directive slots render from the adapter.
+		expect(markdown).toContain("Recall the hub");
+		expect(markdown).toContain("refine in place > write new");
+		expect(markdown).toContain("Adopt over create.");
+	});
+
+	it("links the lean goals read and drops the flat skills table (task.0223)", () => {
+		const markdown = renderBundleMarkdown(baseInput);
+
+		expect(markdown).toContain("/api/v1/metrics/goals?history=none");
+		expect(markdown).not.toContain("## Skills index");
+		expect(markdown).toContain("## Operator guidance — explicit reads");
 	});
 
 	it("renders the current-node orientation entry IN FULL above the tooling invariants", () => {
@@ -190,38 +232,6 @@ describe("renderBundleMarkdown", () => {
 
 		expect(markdown).toContain("## Orientation — recall this first");
 		expect(markdown).toContain("No `operator-agent-orientation` entry yet");
-	});
-});
-
-describe("bundle growth — large indexes render whole, no serve-side ceiling (story.5070)", () => {
-	// The hub is designed to accumulate: every new skill/guide/playbook adds a row.
-	// Delivery is now uncapped on both runtimes (Codex raw stdout with spill off;
-	// Claude Code structured additionalContext), so the producer no longer enforces
-	// a byte ceiling. The former 16 KB cap (bug.5284) would have rejected this shape
-	// at the source and 500'd /api/v1/cognition; growth must now render whole.
-	function indexOf(rows: number, titleLen: number) {
-		return Array.from({ length: rows }, (_, i) => ({
-			id: `build-compute-entry-${i}`,
-			// A realistic worst-case row: the title carries the bulk of the bytes,
-			// the one field this node's render inlines per skill.
-			title: `Build/compute runtime knowledge entry ${i} — ${"detail ".repeat(titleLen)}`,
-			entryType: "guide",
-			domain: "infrastructure",
-		}));
-	}
-
-	it("renders a bundle well past the former 16 KB cap, whole and untruncated", () => {
-		const md = renderBundleMarkdown({
-			...baseInput,
-			skillsIndex: indexOf(80, 40),
-		});
-		const bytes = new TextEncoder().encode(
-			`${md.replace(/\n+$/, "")}\n`
-		).byteLength;
-		// Past the old ceiling — which would have thrown here.
-		expect(bytes).toBeGreaterThan(16 * 1024);
-		// The last row is present ⇒ nothing was dropped.
-		expect(md).toContain("build-compute-entry-79");
 	});
 });
 
