@@ -27,6 +27,7 @@ import {
   EmptyKnowledgePatchError,
   KnowledgeBusyError,
   KnowledgeGateError,
+  NodeAdminRequiredError,
   type PrincipalAuthSource,
   sessionUserToPrincipal,
 } from "@cogni/knowledge-store";
@@ -86,6 +87,18 @@ function mapError(e: unknown): NextResponse {
     return NextResponse.json({ error: e.message }, { status: 400 });
   if (e instanceof EmptyKnowledgePatchError)
     return NextResponse.json({ error: e.message }, { status: 400 });
+  // MERGE_IS_NODE_ADMIN: the service refused a merge, or a close of another's
+  // inbox, before any side effect: 403 authz_denied, or 503 authz_unavailable.
+  if (e instanceof NodeAdminRequiredError) {
+    getContainer().log.warn(
+      { errorCode: e.errorCode, reason: e.reason, action: e.action },
+      "knowledge node-admin check refused"
+    );
+    return NextResponse.json(
+      { error: e.message, errorCode: e.errorCode, action: e.action },
+      { status: e.status }
+    );
+  }
   // A cite/EDO edit whose target resolves on neither the branch nor main, or
   // whose edge type doesn't match the cited entry_type, is a client error â
   // never a 500 (bug.5024). The cross-plane (main âª branch) resolution lives in
@@ -378,6 +391,8 @@ export async function handleMerge(
     const result = await svc.merge({
       principal,
       contributionId,
+      // ONE_ADMIN_CHECK: the gate decides on the acting user id alone, never the login wallet.
+      actor: { userId: sessionUser.id },
       ...(parsed.data.confidencePct != null
         ? { confidencePct: parsed.data.confidencePct }
         : {}),
@@ -421,6 +436,8 @@ export async function handleClose(
       principal,
       contributionId,
       reason: parsed.data.reason,
+      // ONE_ADMIN_CHECK: the gate decides on the acting user id alone, never the login wallet.
+      actor: { userId: sessionUser.id },
     });
     return NextResponse.json({ contributionId, closed: true });
   } catch (e) {
