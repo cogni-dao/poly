@@ -47,6 +47,11 @@
  *     services are rollup-backed and fast; this layer is retained for
  *     request coalescing + burst absorption, not as the latency fix. Safe to
  *     shrink TTLs or delete once candidate timings confirm sub-second reads.
+ *   - SNAPSHOT_FIRST (bug.5070): `getTraderComparisonCached` first reads the persisted
+ *     per-(wallet, interval) snapshots written by the prewarm job
+ *     (`comparison-snapshot-service.ts`) in ONE statement, so the O(windowed buys)
+ *     histogram never runs on a request for a snapshotted wallet — cold or warm. Wallets
+ *     without a servable snapshot fall through to the per-wallet SWR compute below.
  *   - BUDGET_LANES (fix/prewarm-budget-split): the per-wallet comparison
  *     compute budget is CALLER-supplied via a lane. The request lane keeps the
  *     env default (`POLY_RESEARCH_WALLET_BUDGET_MS`, 8s — degrade+serve
@@ -87,7 +92,9 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { serverEnv } from "@/shared/env/server-env";
 import { coalesceSwr } from "./coalesce";
+import { readComparisonSnapshots } from "./comparison-snapshot-service";
 import { getBenchmarkSlice } from "./copy-target-benchmark-service";
+import { isDbCapacityError, logSliceFailure } from "./slice-failure";
 import { getTargetOverlapSlice } from "./target-overlap-service";
 import {
   assembleTraderComparison,
@@ -105,6 +112,9 @@ import {
 type Db =
   | NodePgDatabase<Record<string, unknown>>
   | PostgresJsDatabase<Record<string, unknown>>;
+
+/** Ceiling on the snapshot lookup before the request falls through to the live compute. */
+const SNAPSHOT_READ_TIMEOUT_MS = 1_000;
 
 /** Fresh window: a hit younger than this recomputes nothing. */
 export const RESEARCH_READ_FRESH_MS = 5 * 60 * 1000;
@@ -367,10 +377,58 @@ export async function getTraderComparisonCached(
   interval: PolyWalletOverviewInterval
 ): Promise<PolyResearchTraderComparisonResponse> {
   const inputs = wallets.slice(0, 3);
+  // SNAPSHOT_FIRST (bug.5070): the exact per-wallet aggregate is persisted by the prewarm job;
+  // ONE indexed statement answers every requested wallet that has one. Only wallets with no
+  // servable snapshot fall through to the live per-wallet compute below. A snapshot read
+  // failure degrades to the live path — it must never fail the request.
+  const snapshots = await readSnapshotsBestEffort(
+    db,
+    inputs.map((wallet) => wallet.address),
+    interval
+  );
   const results = await Promise.all(
-    inputs.map((wallet) =>
-      getComparisonWalletCached(db, wallet.address, interval)
+    inputs.map(
+      (wallet) =>
+        snapshots.get(wallet.address.toLowerCase()) ??
+        getComparisonWalletCached(db, wallet.address, interval)
     )
   );
   return assembleTraderComparison(interval, inputs, results);
+}
+
+async function readSnapshotsBestEffort(
+  db: Db,
+  addresses: readonly string[],
+  interval: PolyWalletOverviewInterval
+): Promise<Map<string, TraderComparisonWalletResult>> {
+  // A PK lookup answers in milliseconds; if the read pool is wedged, give up quickly (a miss
+  // falls through to the live path, which has its own request budget) instead of stacking
+  // another wait in front of it.
+  const timeoutMs = Math.min(
+    SNAPSHOT_READ_TIMEOUT_MS,
+    serverEnv().POLY_RESEARCH_WALLET_BUDGET_MS
+  );
+  try {
+    return await new Promise<Map<string, TraderComparisonWalletResult>>(
+      (resolve, reject) => {
+        const timer = setTimeout(() => resolve(new Map()), timeoutMs);
+        timer.unref?.();
+        readComparisonSnapshots(db, addresses, interval).then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (err: unknown) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      }
+    );
+  } catch (err) {
+    // A DB capacity failure would fail the live path too, so let it surface as the 503.
+    if (isDbCapacityError(err)) throw err;
+    logSliceFailure("comparison_snapshot_read", err);
+    return new Map();
+  }
 }
