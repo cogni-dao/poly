@@ -62,16 +62,15 @@ describe("summarizeMarketDelta", () => {
 });
 
 describe("summarizeMarketDelta lookback and fees", () => {
-	it("keeps an earlier-closed hedge leg in its market but drops markets that finished before the window", () => {
+	it("keeps an earlier-ended hedge leg in its market but drops markets that finished before the window", () => {
 		const start = new Date("2026-11-25T00:00:00.000Z");
-		const early = 1795000000; // before the window
-		const late = 1795900000; // inside the window
+		const before = "2026-11-20T00:00:00.000Z";
 		const s = summarizeMarketDelta({
-			ours: [{ ...row("m1", 0.5, 10, 5), last_event_at: late }, { ...row("m0", 0.5, 10, 5), last_event_at: early }],
+			ours: [row("m1", 0.5, 10, 5), { ...row("m0", 0.5, 10, 5), end_date: before }],
 			target: [
-				{ ...row("m1", 0.5, 100, 50, "0xc1"), last_event_at: late },
-				{ ...row("m1", 0.4, 100, -40, "0xc2"), last_event_at: early },
-				{ ...row("m0", 0.5, 10, 5), last_event_at: early },
+				row("m1", 0.5, 100, 50, "0xc1"),
+				{ ...row("m1", 0.4, 100, -40, "0xc2"), end_date: before },
+				{ ...row("m0", 0.5, 10, 5), end_date: before },
 			],
 			windowStart: start,
 			windowEnd: END,
@@ -113,11 +112,11 @@ describe("poly.market-delta@1", () => {
 	};
 	const n = MIN_COMPARABLE_MARKETS;
 	const books: Record<string, ClosedPositionRow[]> = {
-		[OURS]: Array.from({ length: n }, (_, i) => ({ ...row(`m${i}`, 0.5, 10, 1), last_event_at: 1795900000 })),
-		[TARGET]: Array.from({ length: n * 2 }, (_, i) => ({ ...row(`m${i}`, 0.5, 10, 1), last_event_at: 1795900000 })),
+		[OURS]: Array.from({ length: n }, (_, i) => (row(`m${i}`, 0.5, 10, 1))),
+		[TARGET]: Array.from({ length: n * 2 }, (_, i) => (row(`m${i}`, 0.5, 10, 1))),
 	};
 	const client = {
-		listUserPositionsV2InWindow: vi.fn(async (wallet: string, params: { status: "OPEN" | "CLOSED" }) => ({
+		listUserPositionsV2InWindow: vi.fn(async (wallet: string, params: { status: "REDEEMABLE" | "CLOSED" }) => ({
 			positions: (params.status === "CLOSED" ? books[wallet] : []) as never,
 			requestCount: 1,
 		})),
@@ -130,14 +129,17 @@ describe("poly.market-delta@1", () => {
 		expect(await calc.compute({ ...base, output: "follow_rate" }, ctx)).toMatchObject({ value: 0.5, complete: true });
 		expect(await calc.compute({ ...base, output: "comparable_markets" }, ctx)).toMatchObject({ value: n, unit: "markets" });
 		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ status: "CLOSED", start: 1795564800 - 2 * 86_400, end: 1796169600, maxRequests: 30 }));
-		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ status: "OPEN", maxRequests: 15 }));
+		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ status: "REDEEMABLE", start: 1795564800 - 30 * 86_400, maxRequests: 20 }));
+		// Four outputs, one read per wallet and lifecycle.
+		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledTimes(4);
 	});
 	it("maps a blown request budget to an invalid source and rethrows other failures", async () => {
+		const fresh = createMarketDeltaCalculator({ client });
 		client.listUserPositionsV2InWindow.mockRejectedValueOnce(Object.assign(new Error("budget"), { reason: "request_budget" }));
-		expect(await calc.compute({ wallet: OURS, target: TARGET, days: 7, output: "median_abs_gap_pp" }, ctx)).toMatchObject({ complete: false, reason: "incomplete_or_invalid_source" });
+		expect(await fresh.compute({ wallet: OURS, target: TARGET, days: 7, output: "median_abs_gap_pp" }, ctx)).toMatchObject({ complete: false, reason: "incomplete_or_invalid_source" });
 		client.listUserPositionsV2InWindow.mockImplementationOnce(async () => {
 			throw new Error("503");
 		});
-		await expect(calc.compute({ wallet: OURS, target: TARGET, days: 7, output: "median_abs_gap_pp" }, ctx)).rejects.toThrow("503");
+		await expect(fresh.compute({ wallet: OURS, target: TARGET, days: 7, output: "median_abs_gap_pp" }, ctx)).rejects.toThrow("503");
 	});
 });

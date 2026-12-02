@@ -635,13 +635,13 @@ export class PolymarketDataApiClient {
    * Cursor-complete rows of one lifecycle whose `last_event_at` falls in an
    * inclusive epoch-second window. The whole book of the wallet, never a
    * condition cohort, so a target-side read is not scoped to markets we hold.
-   * OPEN includes settled-but-unredeemed rows (`status: REDEEMABLE`), which the
-   * CLOSED book omits; a resolved-loser read needs both.
+   * REDEEMABLE is the settled-but-unredeemed cohort (winners and losers), which
+   * the CLOSED book omits; a resolved-loser read needs both.
    */
   async listUserPositionsV2InWindow(
     wallet: string,
     params: {
-      status: "OPEN" | "CLOSED";
+      status: "CLOSED" | "REDEEMABLE";
       start: number;
       end: number;
       maxRequests: number;
@@ -650,7 +650,7 @@ export class PolymarketDataApiClient {
   ): Promise<PolymarketPositionsV2Walk> {
     return this.walkUserPositionsV2(wallet, {
       status: params.status,
-      includeArchived: params.status === "OPEN",
+      includeArchived: params.status === "REDEEMABLE",
       filterType: "TOKENS",
       filterAmount: 0,
       maxRequests: params.maxRequests,
@@ -731,7 +731,7 @@ export class PolymarketDataApiClient {
     wallet: string,
     params: {
       conditions?: readonly string[];
-      status?: "OPEN" | "CLOSED";
+      status?: "OPEN" | "CLOSED" | "REDEEMABLE";
       filterType: "CASH" | "TOKENS";
       filterAmount: number;
       includeArchived: boolean;

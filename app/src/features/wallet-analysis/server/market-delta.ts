@@ -17,8 +17,8 @@
  *     status is REDEEMABLE at price 0 or 1 (`isResolvedRow`). The CLOSED book omits
  *     unredeemed losers, which would inflate a return. `total_cost_usdc` is not used: on
  *     CLOSED rows it carries only the fees of an emptied position.
- *   - LEGS_BY_LOOKBACK: callers read rows with a lookback before the window and pass
- *     `windowStart`; a market counts when its latest leg event is inside the window,
+ *   - FINISHED_IN_WINDOW: a market counts when its latest leg `end_date` is inside
+ *     [windowStart, windowEnd). Callers read rows with a lookback before the window,
  *     so a hedge leg that closed earlier still joins its market.
  *   - FINISHED_ONLY: a market counts only when every row of it on both sides has an
  *     `end_date` before the window end.
@@ -48,7 +48,6 @@ export interface ClosedPositionRow {
   status?: string | undefined;
   current_price?: number | undefined;
   entry_fees_usdc?: number | undefined;
-  last_event_at?: number | null | undefined;
 }
 
 export interface MarketDelta {
@@ -79,7 +78,7 @@ export function isResolvedRow(row: ClosedPositionRow): boolean {
   );
 }
 
-type Book = Map<string, { pnl: number; cost: number; finished: boolean; lastEventMs: number }>;
+type Book = Map<string, { pnl: number; cost: number; finished: boolean; endMs: number }>;
 
 function book(rows: readonly ClosedPositionRow[], windowEndMs: number): Book {
   const out: Book = new Map();
@@ -87,11 +86,11 @@ function book(rows: readonly ClosedPositionRow[], windowEndMs: number): Book {
     if (row.status !== undefined && !isResolvedRow(row)) continue;
     const market = row.event_slug || row.condition_id.toLowerCase();
     const endMs = row.end_date ? Date.parse(row.end_date) : Number.NaN;
-    const entry = out.get(market) ?? { pnl: 0, cost: 0, finished: true, lastEventMs: 0 };
+    const entry = out.get(market) ?? { pnl: 0, cost: 0, finished: true, endMs: 0 };
     entry.pnl += row.realized_pnl + (row.unrealized_pnl ?? 0);
     entry.cost += row.avg_price * row.total_size + (row.entry_fees_usdc ?? 0);
     entry.finished &&= Number.isFinite(endMs) && endMs < windowEndMs;
-    entry.lastEventMs = Math.max(entry.lastEventMs, (row.last_event_at ?? 0) * 1000);
+    entry.endMs = Math.max(entry.endMs, Number.isFinite(endMs) ? endMs : 0);
     out.set(market, entry);
   }
   return out;
@@ -101,7 +100,7 @@ export function summarizeMarketDelta(input: {
   ours: readonly ClosedPositionRow[];
   target: readonly ClosedPositionRow[];
   windowEnd: Date;
-  /** Markets whose latest leg event precedes this are lookback context only. */
+  /** Markets whose latest leg end precedes this are lookback context only. */
   windowStart?: Date;
   minComparable?: number;
 }): MarketDeltaSummary {
@@ -109,8 +108,8 @@ export function summarizeMarketDelta(input: {
   const start = input.windowStart?.getTime() ?? Number.NEGATIVE_INFINITY;
   const ours = book(input.ours, end);
   const target = book(input.target, end);
-  const inWindow = (m: { finished: boolean; cost: number; lastEventMs: number }) =>
-    m.finished && m.cost > 0 && m.lastEventMs >= start;
+  const inWindow = (m: { finished: boolean; cost: number; endMs: number }) =>
+    m.finished && m.cost > 0 && m.endMs >= start;
   const finishedTarget = [...target].filter(([, t]) => inWindow(t));
   const finishedOurs = [...ours].filter(([, o]) => inWindow(o));
   const markets: MarketDelta[] = [];
