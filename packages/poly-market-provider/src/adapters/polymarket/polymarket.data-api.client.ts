@@ -632,6 +632,34 @@ export class PolymarketDataApiClient {
   }
 
   /**
+   * Cursor-complete rows of one lifecycle whose `last_event_at` falls in an
+   * inclusive epoch-second window. The whole book of the wallet, never a
+   * condition cohort, so a target-side read is not scoped to markets we hold.
+   * REDEEMABLE is the settled-but-unredeemed cohort (winners and losers), which
+   * the CLOSED book omits; a resolved-loser read needs both.
+   */
+  async listUserPositionsV2InWindow(
+    wallet: string,
+    params: {
+      status: "CLOSED" | "REDEEMABLE";
+      start: number;
+      end: number;
+      maxRequests: number;
+      signal?: AbortSignal | undefined;
+    }
+  ): Promise<PolymarketPositionsV2Walk> {
+    return this.walkUserPositionsV2(wallet, {
+      status: params.status,
+      includeArchived: params.status === "REDEEMABLE",
+      filterType: "TOKENS",
+      filterAmount: 0,
+      maxRequests: params.maxRequests,
+      lastEventWindow: { start: params.start, end: params.end },
+      signal: params.signal,
+    });
+  }
+
+  /**
    * Cheap positive-value discovery for complete target-book hydration.
    * The returned cohort is structurally OPEN and never treats endDate as a
    * lifecycle signal.
@@ -703,11 +731,13 @@ export class PolymarketDataApiClient {
     wallet: string,
     params: {
       conditions?: readonly string[];
-      status?: "OPEN" | "CLOSED";
+      status?: "OPEN" | "CLOSED" | "REDEEMABLE";
       filterType: "CASH" | "TOKENS";
       filterAmount: number;
       includeArchived: boolean;
       maxRequests: number;
+      /** Inclusive epoch-second bounds on `last_event_at` (upstream `start`/`end`). */
+      lastEventWindow?: { start: number; end: number } | undefined;
       signal?: AbortSignal | undefined;
     }
   ): Promise<PolymarketPositionsV2Walk> {
@@ -778,6 +808,10 @@ export class PolymarketDataApiClient {
         );
         url.searchParams.set("filter_type", params.filterType);
         url.searchParams.set("filter_amount", String(params.filterAmount));
+        if (params.lastEventWindow) {
+          url.searchParams.set("start", String(params.lastEventWindow.start));
+          url.searchParams.set("end", String(params.lastEventWindow.end));
+        }
         if (cursor === null) {
           url.searchParams.set("limit", String(POSITIONS_V2_PAGE_SIZE));
         } else {
@@ -1226,7 +1260,8 @@ function normalizeV2Position(
     size: row.current_size,
     avgPrice: row.avg_price,
     initialValue: row.entry_cost_usdc,
-    // `total_cost_usdc` = entry cost + entry fees: the gross opening cash.
+    // `total_cost_usdc` = entry cost of HELD shares + entry fees. On a CLOSED row
+    // entry cost is 0, so it is fees only; lifetime cost is avg_price × total_size.
     grossInitialValue: row.total_cost_usdc,
     entryFeesUsdc: row.entry_fees_usdc,
     currentValue: row.current_value,

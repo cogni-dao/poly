@@ -241,12 +241,11 @@ describe("poly.wallet-pnl@1 contract", () => {
 			knowledgeSql: empty,
 			observationsSql: empty,
 			environment: "test",
-			appDb: () => ({}) as never,
 			log: () => undefined,
 		});
 		const calc = service.registry.get("poly.wallet-pnl@1");
-		expect(service.registry.get("poly.finished-divergence@1").id).toBe(
-			"poly.finished-divergence@1",
+		expect(service.registry.get("poly.market-delta@1").id).toBe(
+			"poly.market-delta@1",
 		);
 		expect(calc.unitFor?.(params(7))).toBe("usdc");
 		expect(calc.windowSeconds?.(params(7))).toBe(7 * 86_400);
