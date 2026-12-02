@@ -100,8 +100,8 @@ describe("poly.market-delta@1", () => {
 	};
 	const n = MIN_COMPARABLE_MARKETS;
 	const books: Record<string, ClosedPositionRow[]> = {
-		[OURS]: Array.from({ length: n }, (_, i) => row(`m${i}`, 0.5, 10, 1)),
-		[TARGET]: Array.from({ length: n * 2 }, (_, i) => row(`m${i}`, 0.5, 10, 1)),
+		[OURS]: Array.from({ length: n }, (_, i) => ({ ...row(`m${i}`, 0.5, 10, 1), last_event_at: 1795900000 })),
+		[TARGET]: Array.from({ length: n * 2 }, (_, i) => ({ ...row(`m${i}`, 0.5, 10, 1), last_event_at: 1795900000 })),
 	};
 	const client = {
 		listClosedUserPositionsV2InWindow: vi.fn(async (wallet: string) => ({
