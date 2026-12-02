@@ -65,6 +65,7 @@ export const MARKET_DELTA_BUDGET = {
 
 const OUTPUTS = {
 	within_10pp_share: { unit: "ratio", display: "progress" },
+	within_threshold_share: { unit: "ratio", display: "progress" },
 	median_abs_gap_pp: { unit: "pp", display: "volume" },
 	follow_rate: { unit: "ratio", display: "progress" },
 	comparable_markets: { unit: "markets", display: "volume" },
@@ -77,7 +78,16 @@ export const MarketDeltaParamsSchema = z.strictObject({
 	target: address,
 	days: z.number().int().min(1).max(30),
 	output: z.enum(Object.keys(OUTPUTS) as [Output, ...Output[]]),
+	/** Faithful-market bound for `within_threshold_share`, in percentage points. */
+	threshold_pp: z.number().min(0.1).max(10).optional(),
 });
+
+/** `within_10pp_share` stays fixed at 10pp; `within_threshold_share` uses `threshold_pp`. */
+function thresholdFor(p: z.infer<typeof MarketDeltaParamsSchema>): number {
+	return p.output === "within_threshold_share"
+		? (p.threshold_pp ?? MARKET_DELTA_THRESHOLD_PP)
+		: MARKET_DELTA_THRESHOLD_PP;
+}
 
 type BookClient = Pick<PolymarketDataApiClient, "listUserPositionsV2InWindow">;
 type Book = { positions: ClosedPositionRow[]; requestCount: number };
@@ -154,12 +164,13 @@ export function createMarketDeltaCalculator(deps?: {
 				target: books[1].positions,
 				windowStart: new Date(ctx.window.start),
 				windowEnd: new Date(ctx.window.end),
+				thresholdPp: thresholdFor(p),
 			});
 			const evidenceRefs = [
 				windowRef,
 				`rows=${books[0].positions.length}/${books[1].positions.length},requests=${books[0].requestCount + books[1].requestCount}`,
 				`markets:target=${s.targetMarkets},ours=${s.ourMarkets},comparable=${s.comparableMarkets}`,
-				`threshold_pp=${MARKET_DELTA_THRESHOLD_PP},min_comparable=${MIN_COMPARABLE_MARKETS},mean_abs_gap_pp=${s.meanAbsGapPp}`,
+				`threshold_pp=${thresholdFor(p)},min_comparable=${MIN_COMPARABLE_MARKETS},mean_abs_gap_pp=${s.meanAbsGapPp}`,
 			];
 			const value =
 				p.output === "comparable_markets"

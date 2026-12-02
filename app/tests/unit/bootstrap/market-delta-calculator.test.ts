@@ -59,6 +59,14 @@ describe("summarizeMarketDelta", () => {
 		expect(s.withinThresholdShare).toBe(0.5);
 		expect(s.medianAbsGapPp).toBeCloseTo(35);
 	});
+	it("a tighter threshold counts only markets within it", () => {
+		const n = MIN_COMPARABLE_MARKETS;
+		const ours = Array.from({ length: n }, (_, i) => row(`m${i}`, 0.5, 10, 1)); // +20%
+		// Half the markets sit 0.5pp from ours, half sit 5pp away.
+		const target = Array.from({ length: n }, (_, i) => row(`m${i}`, 0.5, 10, i < n / 2 ? 1.025 : 1.25));
+		expect(summarizeMarketDelta({ ours, target, windowEnd: END, thresholdPp: 1 }).withinThresholdShare).toBe(0.5);
+		expect(summarizeMarketDelta({ ours, target, windowEnd: END, thresholdPp: 10 }).withinThresholdShare).toBe(1);
+	});
 });
 
 describe("summarizeMarketDelta lookback and fees", () => {
@@ -126,11 +134,12 @@ describe("poly.market-delta@1", () => {
 	it("reads both whole books in the window and publishes each output", async () => {
 		const base = { wallet: OURS, target: TARGET, days: 7 };
 		expect(await calc.compute({ ...base, output: "within_10pp_share" }, ctx)).toMatchObject({ value: 1, unit: "ratio", complete: true });
+		expect(await calc.compute({ ...base, output: "within_threshold_share", threshold_pp: 1 }, ctx)).toMatchObject({ value: 1, unit: "ratio", complete: true });
 		expect(await calc.compute({ ...base, output: "follow_rate" }, ctx)).toMatchObject({ value: 0.5, complete: true });
 		expect(await calc.compute({ ...base, output: "comparable_markets" }, ctx)).toMatchObject({ value: n, unit: "markets" });
 		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ status: "CLOSED", start: 1795564800 - 2 * 86_400, end: 1796169600, maxRequests: 30 }));
 		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ status: "REDEEMABLE", start: 1795564800 - 30 * 86_400, maxRequests: 20 }));
-		// Four outputs, one read per wallet and lifecycle.
+		// Every output shares one read per wallet and lifecycle.
 		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledTimes(4);
 	});
 	it("maps a blown request budget to an invalid source and rethrows other failures", async () => {
