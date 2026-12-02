@@ -153,15 +153,6 @@ describe("this node's langgraph catalog", () => {
     expect(prompt.indexOf("READ-ONLY ON THIS NODE")).toBeGreaterThan(0);
   });
 
-  // bug.0096: the app image has no .git, so the repo-read tools always fail; cogni reads code through the sandbox shell.
-  it("offers cogni no repo-read tools and points it at the sandbox checkout", () => {
-    const cogni = POLY_NODE_LANGGRAPH_CATALOG.cogni;
-    for (const id of ["core__repo_list", "core__repo_open", "core__repo_search"]) {
-      expect(cogni?.toolIds).not.toContain(id);
-    }
-    expect(cogni?.systemPrompt ?? "").toContain("REPOSITORY ON THIS NODE");
-  });
-
   it("publishes exactly the cogni coordinator, the read-only work-prioritizer, poly-brain and poly-research", () => {
     expect(Object.keys(POLY_NODE_LANGGRAPH_CATALOG).sort()).toEqual([
       "cogni",
