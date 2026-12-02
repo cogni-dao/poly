@@ -19,3 +19,5 @@ Every supported harness receives this node's cognition automatically; contributo
 per-node prompt configuration.
 
 [PolyForm Shield license](https://polyformproject.org/licenses/shield/1.0.0)
+
+> *Trade transparently. Learn relentlessly. Steer together.*
