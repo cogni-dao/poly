@@ -632,6 +632,31 @@ export class PolymarketDataApiClient {
   }
 
   /**
+   * Cursor-complete CLOSED rows whose `last_event_at` falls in an inclusive
+   * epoch-second window. The whole book of the wallet, never a condition
+   * cohort, so a target-side read is not scoped to markets we hold.
+   */
+  async listClosedUserPositionsV2InWindow(
+    wallet: string,
+    params: {
+      start: number;
+      end: number;
+      maxRequests: number;
+      signal?: AbortSignal | undefined;
+    }
+  ): Promise<PolymarketPositionsV2Walk> {
+    return this.walkUserPositionsV2(wallet, {
+      status: "CLOSED",
+      includeArchived: false,
+      filterType: "TOKENS",
+      filterAmount: 0,
+      maxRequests: params.maxRequests,
+      lastEventWindow: { start: params.start, end: params.end },
+      signal: params.signal,
+    });
+  }
+
+  /**
    * Cheap positive-value discovery for complete target-book hydration.
    * The returned cohort is structurally OPEN and never treats endDate as a
    * lifecycle signal.
@@ -708,6 +733,8 @@ export class PolymarketDataApiClient {
       filterAmount: number;
       includeArchived: boolean;
       maxRequests: number;
+      /** Inclusive epoch-second bounds on `last_event_at` (upstream `start`/`end`). */
+      lastEventWindow?: { start: number; end: number } | undefined;
       signal?: AbortSignal | undefined;
     }
   ): Promise<PolymarketPositionsV2Walk> {
@@ -778,6 +805,10 @@ export class PolymarketDataApiClient {
         );
         url.searchParams.set("filter_type", params.filterType);
         url.searchParams.set("filter_amount", String(params.filterAmount));
+        if (params.lastEventWindow) {
+          url.searchParams.set("start", String(params.lastEventWindow.start));
+          url.searchParams.set("end", String(params.lastEventWindow.end));
+        }
         if (cursor === null) {
           url.searchParams.set("limit", String(POSITIONS_V2_PAGE_SIZE));
         } else {
