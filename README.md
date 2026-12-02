@@ -3,6 +3,8 @@
 Poly is a community-steered AI searching for consistent, ethical prediction-market strategies
 with explainable signals and ground-truth evidence.
 
+Built with TypeScript and orchestrated on LangGraph.
+
 - [Open Poly](https://poly.cognidao.org)
 - [Explore Cogni nodes](https://cognidao.org/explore/nodes)
 - [Launch a node](https://cognidao.org/nodes)
