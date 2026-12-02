@@ -18,4 +18,17 @@ Open this repository in Claude Code, Codex, or OpenCode and paste:
 Every supported harness receives this node's cognition automatically; contributors install no
 per-node prompt configuration.
 
+## Proof of Concept — Sandbox + GitHub Auth
+
+This line was added by Cogni's sandbox execution environment, which has authenticated
+GitHub push access. This demonstrates that the sandbox can:
+
+- Check out the repository
+- Create branches
+- Edit files
+- Commit and push changes
+- Open pull requests
+
+All via the node's `core__sandbox_shell` tool.
+
 [PolyForm Shield license](https://polyformproject.org/licenses/shield/1.0.0)
