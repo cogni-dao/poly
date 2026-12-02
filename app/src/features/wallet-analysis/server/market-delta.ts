@@ -11,8 +11,11 @@
  * Invariants:
  *   - MARKET_GRAIN: a market is the event (`event_slug`, else condition). Every
  *     token a side held in it, hedges included, counts toward that side's return.
- *   - ONE_RETURN_FORMULA: market return = Σ realized_pnl ÷ Σ (avg_price × total_size
- *     + entry_fees_usdc), the same for both sides. `total_cost_usdc` is not used: on
+ *   - ONE_RETURN_FORMULA: market return = Σ (realized_pnl + unrealized_pnl) ÷
+ *     Σ (avg_price × total_size + entry_fees_usdc), the same for both sides.
+ *   - RESOLVED_INCLUDES_UNREDEEMED: callers pass CLOSED rows plus OPEN rows whose
+ *     status is REDEEMABLE at price 0 or 1 (`isResolvedRow`). The CLOSED book omits
+ *     unredeemed losers, which would inflate a return. `total_cost_usdc` is not used: on
  *     CLOSED rows it carries only the fees of an emptied position.
  *   - LEGS_BY_LOOKBACK: callers read rows with a lookback before the window and pass
  *     `windowStart`; a market counts when its latest leg event is inside the window,
@@ -41,6 +44,9 @@ export interface ClosedPositionRow {
   avg_price: number;
   total_size: number;
   realized_pnl: number;
+  unrealized_pnl?: number | undefined;
+  status?: string | undefined;
+  current_price?: number | undefined;
   entry_fees_usdc?: number | undefined;
   last_event_at?: number | null | undefined;
 }
@@ -65,15 +71,24 @@ export interface MarketDeltaSummary {
   markets: MarketDelta[];
 }
 
+/** CLOSED, or settled at a terminal price but not yet redeemed. */
+export function isResolvedRow(row: ClosedPositionRow): boolean {
+  return (
+    row.status === "CLOSED" ||
+    (row.status === "REDEEMABLE" && (row.current_price === 0 || row.current_price === 1))
+  );
+}
+
 type Book = Map<string, { pnl: number; cost: number; finished: boolean; lastEventMs: number }>;
 
 function book(rows: readonly ClosedPositionRow[], windowEndMs: number): Book {
   const out: Book = new Map();
   for (const row of rows) {
+    if (row.status !== undefined && !isResolvedRow(row)) continue;
     const market = row.event_slug || row.condition_id.toLowerCase();
     const endMs = row.end_date ? Date.parse(row.end_date) : Number.NaN;
     const entry = out.get(market) ?? { pnl: 0, cost: 0, finished: true, lastEventMs: 0 };
-    entry.pnl += row.realized_pnl;
+    entry.pnl += row.realized_pnl + (row.unrealized_pnl ?? 0);
     entry.cost += row.avg_price * row.total_size + (row.entry_fees_usdc ?? 0);
     entry.finished &&= Number.isFinite(endMs) && endMs < windowEndMs;
     entry.lastEventMs = Math.max(entry.lastEventMs, (row.last_event_at ?? 0) * 1000);

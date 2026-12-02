@@ -20,7 +20,7 @@ const OURS = "0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296";
 const TARGET = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
 
 function row(market: string, avg: number, size: number, pnl: number, condition = `0x${market}`): ClosedPositionRow {
-	return { condition_id: condition, event_slug: market, end_date: ENDED, avg_price: avg, total_size: size, realized_pnl: pnl };
+	return { condition_id: condition, event_slug: market, end_date: ENDED, avg_price: avg, total_size: size, realized_pnl: pnl, status: "CLOSED" };
 }
 
 describe("summarizeMarketDelta", () => {
@@ -80,6 +80,19 @@ describe("summarizeMarketDelta lookback and fees", () => {
 		expect(s.targetMarkets).toBe(1);
 		expect(s.markets[0]?.targetReturnPct).toBeCloseTo(11.1111, 3);
 	});
+	it("counts an unredeemed resolved loser and ignores a still-open row", () => {
+		const loser = { ...row("m1", 0.5, 10, 0), status: "REDEEMABLE", current_price: 0, unrealized_pnl: -5 };
+		const open = { ...row("m1", 0.5, 10, 0), status: "OPEN", current_price: 0.4, unrealized_pnl: -1 };
+		const s = summarizeMarketDelta({
+			ours: [row("m1", 0.5, 10, 5), loser, open],
+			target: [row("m1", 0.5, 10, 5)],
+			windowEnd: END,
+			minComparable: 1,
+		});
+		// ours: (5 - 5) / (5 + 5) = 0%; the OPEN row is not resolved and is skipped.
+		expect(s.markets[0]?.ourReturnPct).toBeCloseTo(0);
+		expect(s.markets[0]?.targetReturnPct).toBeCloseTo(100);
+	});
 	it("adds entry fees to the cost basis", () => {
 		const s = summarizeMarketDelta({
 			ours: [{ ...row("m1", 0.5, 10, 5), entry_fees_usdc: 5 }],
@@ -104,8 +117,8 @@ describe("poly.market-delta@1", () => {
 		[TARGET]: Array.from({ length: n * 2 }, (_, i) => ({ ...row(`m${i}`, 0.5, 10, 1), last_event_at: 1795900000 })),
 	};
 	const client = {
-		listClosedUserPositionsV2InWindow: vi.fn(async (wallet: string) => ({
-			positions: books[wallet] as never,
+		listUserPositionsV2InWindow: vi.fn(async (wallet: string, params: { status: "OPEN" | "CLOSED" }) => ({
+			positions: (params.status === "CLOSED" ? books[wallet] : []) as never,
 			requestCount: 1,
 		})),
 	};
@@ -116,12 +129,13 @@ describe("poly.market-delta@1", () => {
 		expect(await calc.compute({ ...base, output: "within_10pp_share" }, ctx)).toMatchObject({ value: 1, unit: "ratio", complete: true });
 		expect(await calc.compute({ ...base, output: "follow_rate" }, ctx)).toMatchObject({ value: 0.5, complete: true });
 		expect(await calc.compute({ ...base, output: "comparable_markets" }, ctx)).toMatchObject({ value: n, unit: "markets" });
-		expect(client.listClosedUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ start: 1795564800 - 7 * 86_400, end: 1796169600, maxRequests: 5 }));
+		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ status: "CLOSED", start: 1795564800 - 2 * 86_400, end: 1796169600, maxRequests: 30 }));
+		expect(client.listUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ status: "OPEN", maxRequests: 15 }));
 	});
 	it("maps a blown request budget to an invalid source and rethrows other failures", async () => {
-		client.listClosedUserPositionsV2InWindow.mockRejectedValueOnce(Object.assign(new Error("budget"), { reason: "request_budget" }));
+		client.listUserPositionsV2InWindow.mockRejectedValueOnce(Object.assign(new Error("budget"), { reason: "request_budget" }));
 		expect(await calc.compute({ wallet: OURS, target: TARGET, days: 7, output: "median_abs_gap_pp" }, ctx)).toMatchObject({ complete: false, reason: "incomplete_or_invalid_source" });
-		client.listClosedUserPositionsV2InWindow.mockImplementationOnce(async () => {
+		client.listUserPositionsV2InWindow.mockImplementationOnce(async () => {
 			throw new Error("503");
 		});
 		await expect(calc.compute({ wallet: OURS, target: TARGET, days: 7, output: "median_abs_gap_pp" }, ctx)).rejects.toThrow("503");

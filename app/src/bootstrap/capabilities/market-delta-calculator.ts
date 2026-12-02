@@ -13,13 +13,15 @@
  *     positions of on-chain addresses declared in the metric definition. No private
  *     DB read, so no grant check (same basis as `poly.wallet-pnl@1`).
  *   - WHOLE_TARGET_BOOK: the target read is its whole CLOSED book with
- *     `last_event_at` in the window plus a 7-day leg lookback, never a cohort of
+ *     `last_event_at` in the window plus a 2-day leg lookback, never a cohort of
  *     markets we hold. Market grain is the event, as in the dashboard Markets view. Saved target
  *     facts are scoped to our markets, so a metric on them is circular.
  *   - UNKNOWN_IS_NOT_ZERO: fewer than MIN_COMPARABLE_MARKETS comparable markets is
  *     `insufficient_history`; zero target markets is `zero_denominator`; a blown
  *     request budget is `incomplete_or_invalid_source`; other failures throw.
- *   - BOUNDED: at most MAX_REQUESTS_PER_WALLET pages of 1000 rows per wallet.
+ *   - RESOLVED_INCLUDES_UNREDEEMED: each book is CLOSED rows plus OPEN rows settled at
+ *     price 0/1 (REDEEMABLE); CLOSED alone omits unredeemed losers.
+ *   - BOUNDED: at most MAX_CLOSED_PAGES + MAX_OPEN_PAGES pages of 1000 rows per wallet.
  * Side-effects: IO (HTTPS GETs to data-api.polymarket.com per compute)
  * Links: https://poly.cognidao.org/work/items/story.5027, https://data-api.polymarket.com/v2/docs
  * @public
@@ -29,21 +31,24 @@ import { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/po
 import type { MetricCalculator, MetricSample } from "@cogni-dao/metrics";
 import { z } from "zod";
 import {
+	isResolvedRow,
 	MARKET_DELTA_THRESHOLD_PP,
 	MIN_COMPARABLE_MARKETS,
 	summarizeMarketDelta,
 } from "@/features/wallet-analysis/server/market-delta";
 
 export const MARKET_DELTA_CALCULATOR_ID = "poly.market-delta@1";
-const MAX_REQUESTS_PER_WALLET = 5;
+/** Page ceilings per wallet; a whale target (RN1) closes ~9k positions a week. */
+const MAX_CLOSED_PAGES = 30;
+const MAX_OPEN_PAGES = 15;
 /** Rows are read this far before the window so earlier-closed hedge legs join their market. */
-const LEG_LOOKBACK_SECONDS = 7 * 86_400;
+const LEG_LOOKBACK_SECONDS = 2 * 86_400;
 
 export const MARKET_DELTA_BUDGET = {
-	timeoutMs: 20_000,
-	maxSourceCalls: MAX_REQUESTS_PER_WALLET * 2,
-	maxRows: MAX_REQUESTS_PER_WALLET * 1000 * 2,
-	maxResponseBytes: 16 * 1024 * 1024,
+	timeoutMs: 90_000,
+	maxSourceCalls: (MAX_CLOSED_PAGES + MAX_OPEN_PAGES) * 2,
+	maxRows: (MAX_CLOSED_PAGES + MAX_OPEN_PAGES) * 1000 * 2,
+	maxResponseBytes: 128 * 1024 * 1024,
 } as const;
 
 const OUTPUTS = {
@@ -62,13 +67,10 @@ export const MarketDeltaParamsSchema = z.strictObject({
 	output: z.enum(Object.keys(OUTPUTS) as [Output, ...Output[]]),
 });
 
-type ClosedBookClient = Pick<
-	PolymarketDataApiClient,
-	"listClosedUserPositionsV2InWindow"
->;
+type BookClient = Pick<PolymarketDataApiClient, "listUserPositionsV2InWindow">;
 
 export function createMarketDeltaCalculator(deps?: {
-	client?: ClosedBookClient;
+	client?: BookClient;
 }): MetricCalculator {
 	const client = deps?.client ?? new PolymarketDataApiClient();
 	const shape = (params: unknown) =>
@@ -89,18 +91,27 @@ export function createMarketDeltaCalculator(deps?: {
 			const windowRef = `polymarket:v2:positions:closed:${p.wallet}~${p.target}:${ctx.window.start}..${ctx.window.end}`;
 			const start = Math.floor(Date.parse(ctx.window.start) / 1000) - LEG_LOOKBACK_SECONDS;
 			const end = Math.floor(Date.parse(ctx.window.end) / 1000);
-			const read = (wallet: string) =>
+			const walk = (wallet: string, status: "OPEN" | "CLOSED") =>
 				ctx.read((signal) =>
-					client.listClosedUserPositionsV2InWindow(wallet, {
+					client.listUserPositionsV2InWindow(wallet, {
+						status,
 						start,
 						end,
-						maxRequests: MAX_REQUESTS_PER_WALLET,
+						maxRequests: status === "CLOSED" ? MAX_CLOSED_PAGES : MAX_OPEN_PAGES,
 						signal,
 					}),
 				);
-			let books: [Awaited<ReturnType<typeof read>>, Awaited<ReturnType<typeof read>>];
+			// Resolved = CLOSED plus settled-but-unredeemed OPEN rows (unredeemed losers).
+			const resolvedBook = async (wallet: string) => {
+				const [closed, open] = [await walk(wallet, "CLOSED"), await walk(wallet, "OPEN")];
+				return {
+					positions: [...closed.positions, ...open.positions].filter(isResolvedRow),
+					requestCount: closed.requestCount + open.requestCount,
+				};
+			};
+			let books: [Awaited<ReturnType<typeof resolvedBook>>, Awaited<ReturnType<typeof resolvedBook>>];
 			try {
-				books = [await read(p.wallet), await read(p.target)];
+				books = [await resolvedBook(p.wallet), await resolvedBook(p.target)];
 			} catch (error) {
 				if ((error as { reason?: unknown })?.reason !== "request_budget") throw error;
 				return {
