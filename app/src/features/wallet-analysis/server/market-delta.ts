@@ -103,6 +103,8 @@ export function summarizeMarketDelta(input: {
   /** Markets whose latest leg end precedes this are lookback context only. */
   windowStart?: Date;
   minComparable?: number;
+  /** |Δ| at or below this many percentage points counts as faithful; defaults to MARKET_DELTA_THRESHOLD_PP. */
+  thresholdPp?: number;
 }): MarketDeltaSummary {
   const end = input.windowEnd.getTime();
   const start = input.windowStart?.getTime() ?? Number.NEGATIVE_INFINITY;
@@ -136,7 +138,7 @@ export function summarizeMarketDelta(input: {
     followRate:
       finishedTarget.length > 0 ? round(markets.length / finishedTarget.length, 6) : null,
     withinThresholdShare: valid
-      ? round(abs.filter((v) => v <= MARKET_DELTA_THRESHOLD_PP).length / abs.length, 6)
+      ? round(abs.filter((v) => v <= (input.thresholdPp ?? MARKET_DELTA_THRESHOLD_PP)).length / abs.length, 6)
       : null,
     medianAbsGapPp: valid
       ? round(abs.length % 2 ? (abs[mid] ?? 0) : ((abs[mid - 1] ?? 0) + (abs[mid] ?? 0)) / 2)
