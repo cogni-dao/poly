@@ -13,7 +13,8 @@
  *     positions of on-chain addresses declared in the metric definition. No private
  *     DB read, so no grant check (same basis as `poly.wallet-pnl@1`).
  *   - WHOLE_TARGET_BOOK: the target read is its whole CLOSED book with
- *     `last_event_at` in the window, never a cohort of markets we hold. Saved target
+ *     `last_event_at` in the window plus a 7-day leg lookback, never a cohort of
+ *     markets we hold. Market grain is the event, as in the dashboard Markets view. Saved target
  *     facts are scoped to our markets, so a metric on them is circular.
  *   - UNKNOWN_IS_NOT_ZERO: fewer than MIN_COMPARABLE_MARKETS comparable markets is
  *     `insufficient_history`; zero target markets is `zero_denominator`; a blown
@@ -35,6 +36,8 @@ import {
 
 export const MARKET_DELTA_CALCULATOR_ID = "poly.market-delta@1";
 const MAX_REQUESTS_PER_WALLET = 5;
+/** Rows are read this far before the window so earlier-closed hedge legs join their market. */
+const LEG_LOOKBACK_SECONDS = 7 * 86_400;
 
 export const MARKET_DELTA_BUDGET = {
 	timeoutMs: 20_000,
@@ -84,7 +87,7 @@ export function createMarketDeltaCalculator(deps?: {
 			const unit = OUTPUTS[p.output].unit;
 			const watermark = [{ source: "polymarket.data-api.v2", asOf: ctx.window.end }];
 			const windowRef = `polymarket:v2:positions:closed:${p.wallet}~${p.target}:${ctx.window.start}..${ctx.window.end}`;
-			const start = Math.floor(Date.parse(ctx.window.start) / 1000);
+			const start = Math.floor(Date.parse(ctx.window.start) / 1000) - LEG_LOOKBACK_SECONDS;
 			const end = Math.floor(Date.parse(ctx.window.end) / 1000);
 			const read = (wallet: string) =>
 				ctx.read((signal) =>
@@ -112,6 +115,7 @@ export function createMarketDeltaCalculator(deps?: {
 			const s = summarizeMarketDelta({
 				ours: books[0].positions,
 				target: books[1].positions,
+				windowStart: new Date(ctx.window.start),
 				windowEnd: new Date(ctx.window.end),
 			});
 			const evidenceRefs = [

@@ -61,6 +61,36 @@ describe("summarizeMarketDelta", () => {
 	});
 });
 
+describe("summarizeMarketDelta lookback and fees", () => {
+	it("keeps an earlier-closed hedge leg in its market but drops markets that finished before the window", () => {
+		const start = new Date("2026-11-25T00:00:00.000Z");
+		const early = 1795000000; // before the window
+		const late = 1795900000; // inside the window
+		const s = summarizeMarketDelta({
+			ours: [{ ...row("m1", 0.5, 10, 5), last_event_at: late }, { ...row("m0", 0.5, 10, 5), last_event_at: early }],
+			target: [
+				{ ...row("m1", 0.5, 100, 50, "0xc1"), last_event_at: late },
+				{ ...row("m1", 0.4, 100, -40, "0xc2"), last_event_at: early },
+				{ ...row("m0", 0.5, 10, 5), last_event_at: early },
+			],
+			windowStart: start,
+			windowEnd: END,
+			minComparable: 1,
+		});
+		expect(s.targetMarkets).toBe(1);
+		expect(s.markets[0]?.targetReturnPct).toBeCloseTo(11.1111, 3);
+	});
+	it("adds entry fees to the cost basis", () => {
+		const s = summarizeMarketDelta({
+			ours: [{ ...row("m1", 0.5, 10, 5), entry_fees_usdc: 5 }],
+			target: [row("m1", 0.5, 10, 5)],
+			windowEnd: END,
+			minComparable: 1,
+		});
+		expect(s.markets[0]?.ourReturnPct).toBeCloseTo(50);
+	});
+});
+
 describe("poly.market-delta@1", () => {
 	const ctx: CalculatorContext = {
 		window: { start: "2026-11-25T00:00:00.000Z", end: END.toISOString() },
@@ -86,7 +116,7 @@ describe("poly.market-delta@1", () => {
 		expect(await calc.compute({ ...base, output: "within_10pp_share" }, ctx)).toMatchObject({ value: 1, unit: "ratio", complete: true });
 		expect(await calc.compute({ ...base, output: "follow_rate" }, ctx)).toMatchObject({ value: 0.5, complete: true });
 		expect(await calc.compute({ ...base, output: "comparable_markets" }, ctx)).toMatchObject({ value: n, unit: "markets" });
-		expect(client.listClosedUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ start: 1795564800, end: 1796169600, maxRequests: 5 }));
+		expect(client.listClosedUserPositionsV2InWindow).toHaveBeenCalledWith(TARGET, expect.objectContaining({ start: 1795564800 - 7 * 86_400, end: 1796169600, maxRequests: 5 }));
 	});
 	it("maps a blown request budget to an invalid source and rethrows other failures", async () => {
 		client.listClosedUserPositionsV2InWindow.mockRejectedValueOnce(Object.assign(new Error("budget"), { reason: "request_budget" }));
