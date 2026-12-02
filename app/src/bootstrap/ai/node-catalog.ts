@@ -4,8 +4,8 @@
 /**
  * Module: `@bootstrap/ai/node-catalog`
  * Purpose: THIS node's ONE LangGraph catalog: the published catalog (`@cogni-dao/langgraph-graphs`) composed with
- *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`), two narrowings (`cogni` without repo-read tools,
- *   `work-prioritizer` read-only) and one omission (`work-closeout`).
+ *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`), one narrowing (`work-prioritizer` read-only) and
+ *   one omission (`work-closeout`).
  * Scope: Catalog composition only. Declares no graph, holds no tool implementation, and performs no IO. It lives in `bootstrap`,
  *   the composition root, and feeds every consumer: the in-process provider, agent discovery, the dev providers, the access table
  *   (`agent-authority`) and the dev routing. A second catalog is a defect.
@@ -103,24 +103,9 @@ const READ_ONLY_NOTE =
   "READ-ONLY ON THIS NODE: triage writes are off, so core__work_item_update and core__work_item_artifact_record are not available. Do not try to change any item. Read as above, then report in your final answer the routes, scores and cancels you would make, one line per item, with the reason for each. Reporting them satisfies the run; ignore the instruction to write.";
 
 /**
- * `cogni`'s repo-read tools run `git -C <COGNI_REPO_ROOT>` against the app image, which ships no `.git`, so every call fails
- * (production run 08dbbb65, 2026-12-02: `fatal: not a git repository`). The model calls them first and then tells the caller there
- * is no repo. Short-term Poly fix; the shared fix is https://node-template.cognidao.org/work/items/bug.0096.
- */
-const COGNI_REPO_READ_TOOL_IDS = [
-  "core__repo_list",
-  "core__repo_open",
-  "core__repo_search",
-] as const;
-
-const NO_REPO_READ_NOTE =
-  "REPOSITORY ON THIS NODE: there are no repo-read tools. To read or change this node's code, use core__sandbox_shell: each run's first call checks out this node's repository into repo/ and every call starts there. Without core__sandbox_shell, say the code is not readable in this run.";
-
-/**
  * This node's catalog.
  *
- * - `cogni`: the published entry, minus its broken repo-read tools; `createNodeCatalog` rebuilds its prompt and guidance over the
- *   composed set.
+ * - `cogni`: the published entry; `createNodeCatalog` rebuilds its prompt and guidance over the composed set.
  * - `work-prioritizer`: the published entry (principal `prioritizer`, seeded by migration 0092), narrowed to read-only.
  * - `work-closeout`: omitted. It holds `core__work_item_update`, a writer Poly does not run.
  * - `poly-brain`, `poly-research`: Poly's own graphs.
@@ -130,10 +115,6 @@ export const POLY_NODE_LANGGRAPH_CATALOG: LangGraphCatalog = createNodeCatalog(
   {
     add: POLY_GRAPHS,
     narrow: {
-      cogni: {
-        removeToolIds: COGNI_REPO_READ_TOOL_IDS,
-        appendPrompt: NO_REPO_READ_NOTE,
-      },
       "work-prioritizer": {
         removeToolIds: [
           "core__work_item_update",
