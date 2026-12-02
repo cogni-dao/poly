@@ -22,6 +22,10 @@
  *   - ONE_RETURN_FORMULA: both sides use `terminalReturnPct` on lifetime flows from
  *     `lifetimeFillFlowsForConditionsSelect` (rollups + unrolled tail; no new scan):
  *     (sell + held × payout − buy) ÷ buy. Pre-fee: fills carry no fee facts.
+ *   - SPLIT_SHARED_EXPOSURE: when several targets share one of our tokens, our BUY
+ *     USDC weight is split evenly across that token's comparable pairs, so the
+ *     summary never counts our capital twice.
+ *   - LIVE_ONLY: only `mode = 'live'` lineage counts; paper tenants are excluded.
  *   - UNKNOWN_IS_UNAVAILABLE: incomplete observed history or a share conflict is an
  *     omitted pair with a reason, never a zero gap.
  *   - BOUNDED: two small lookups + one statement under an 8s statement timeout;
@@ -122,13 +126,19 @@ export function summarizeFinishedDivergence(
   let unweighted = 0;
   let within = 0;
   const comparable: FinishedDivergencePair[] = [];
+  const sharers = new Map<string, number>();
+  for (const pair of pairs) {
+    if (pair.omitReason !== null || pair.signedGapPp === null) continue;
+    const key = positionKey(pair);
+    sharers.set(key, (sharers.get(key) ?? 0) + 1);
+  }
   for (const pair of pairs) {
     if (pair.omitReason !== null || pair.signedGapPp === null) {
       if (pair.omitReason) omitted[pair.omitReason] += 1;
       continue;
     }
     const abs = Math.abs(pair.signedGapPp);
-    const w = pair.ourBuyUsdc ?? 0;
+    const w = (pair.ourBuyUsdc ?? 0) / (sharers.get(positionKey(pair)) ?? 1);
     comparable.push(pair);
     weight += w;
     weighted += w * abs;
@@ -151,6 +161,10 @@ export function summarizeFinishedDivergence(
       .filter((pair) => Math.abs(pair.signedGapPp ?? 0) > DIVERGENCE_THRESHOLD_PP)
       .sort((a, b) => Math.abs(b.signedGapPp ?? 0) - Math.abs(a.signedGapPp ?? 0)),
   };
+}
+
+function positionKey(pair: FinishedDivergencePair): string {
+  return `${pair.conditionId.toLowerCase()}:${pair.tokenId}`;
 }
 
 type WalletRow = {

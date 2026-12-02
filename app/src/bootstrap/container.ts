@@ -2535,7 +2535,8 @@ function createContainer(): Container {
 		goalMetrics = createGoalMetrics({
 			knowledgeSql: doltClient,
 			observationsSql: serviceDb.$client,
-			appDb: () => serviceDb,
+			// Read pool, never the job/sign-in service pool (task.5014).
+			appDb: () => resolveServiceReadDb(),
 			environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
 			// Compute receipts and skipped invalid definitions must reach Loki.
 			log: (event) => log.info(event, "metric.event"),

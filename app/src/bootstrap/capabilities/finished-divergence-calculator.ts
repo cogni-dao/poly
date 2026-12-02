@@ -9,6 +9,10 @@
  * Scope: Thin adapter. Pairs, returns and the summary come from the shared
  *   `finished-position-divergence` reader that the dashboard and research also read.
  * Invariants:
+ *   - DECLARED_FLAGSHIP_ONLY: the reading is account performance read from private
+ *     copy-trade lineage, so only a wallet in DECLARED_FLAGSHIP_WALLETS (the DAO
+ *     flagship, declared in reviewed code) is computed; any other wallet is refused
+ *     as `metric_authority_unavailable` before any read.
  *   - AGGREGATE_ONLY_PUBLICATION: a reading is one number. Evidence holds counts and
  *     the window; never a target address, token or per-position fact. The inputs are
  *     public on-chain fills and outcomes cached by the observer; account lineage only
@@ -33,6 +37,11 @@ import {
 } from "@/features/wallet-analysis/server/finished-position-divergence";
 
 export const FINISHED_DIVERGENCE_CALCULATOR_ID = "poly.finished-divergence@1";
+
+/** DAO flagship wallets whose aggregate |Δ| may be published node-wide. */
+export const DECLARED_FLAGSHIP_WALLETS: ReadonlySet<string> = new Set([
+	"0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296",
+]);
 
 export const FINISHED_DIVERGENCE_BUDGET = {
 	timeoutMs: 10_000,
@@ -82,6 +91,15 @@ export function createFinishedDivergenceCalculator(deps: {
 				{ source: "poly.saved-fills+outcomes", asOf: ctx.window.end },
 			];
 			const windowRef = `poly:finished-divergence:${p.wallet}:${ctx.window.start}..${ctx.window.end}`;
+			if (!DECLARED_FLAGSHIP_WALLETS.has(p.wallet))
+				return {
+					value: 0,
+					unit,
+					complete: false,
+					reason: "metric_authority_unavailable",
+					sourceWatermarks: watermark,
+					evidenceRefs: [windowRef, "wallet_not_declared_flagship"],
+				};
 			let pairs: Awaited<ReturnType<typeof readFinishedPositionDivergence>>;
 			try {
 				pairs = await ctx.read(() =>
