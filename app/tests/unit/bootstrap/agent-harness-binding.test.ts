@@ -70,10 +70,13 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
         entry.principal,
       ])
     );
-    // 0092 seeds node-ai and prioritizer. Poly's own graphs offer no scoped tool, so they name none.
+    // 0092 seeds node-ai and prioritizer. poly-brain and poly-research offer no scoped tool, so
+    // they name none; poly-algorithm-evaluation persists through core__edo_hypothesize (a
+    // non-read_only tool), so it runs as the seeded node-ai principal.
     expect(principals).toEqual({
       cogni: "node-ai",
       "work-prioritizer": "prioritizer",
+      "poly-algorithm-evaluation": "node-ai",
       "poly-brain": undefined,
       "poly-research": undefined,
     });
@@ -101,5 +104,7 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     expect(prompt).toContain("langgraph:work-prioritizer");
     expect(prompt).toContain("langgraph:poly-brain");
     expect(prompt).toContain("langgraph:poly-research");
+    // The declared duty makes the review a workflow the coordinator can keep as a job.
+    expect(prompt).toContain("langgraph:poly-algorithm-evaluation");
   });
 });
