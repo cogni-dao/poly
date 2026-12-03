@@ -97,7 +97,8 @@ const DEFAULT_CONCURRENCY = 4;
  * cannot succeed. bug.5283.
  */
 export function isUpstreamRateLimit(message: string): boolean {
-  return /\b429\b|too many requests/i.test(message);
+  // bug.5074: a client-side cooldown skip is a rate limit too; stop the run on it.
+  return /\b429\b|too many requests|rate-limit cooldown/i.test(message);
 }
 
 const WALLET_SHAPE = /^0x[a-fA-F0-9]{40}$/;

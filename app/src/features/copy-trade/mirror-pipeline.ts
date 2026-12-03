@@ -986,13 +986,31 @@ async function fetchTargetConditionPosition(args: {
   if (typeof fill.attributes?.asset !== "string") return undefined;
   const conditionId = targetConditionIdForFill(fill);
   if (!conditionId) return undefined;
-  try {
-    return await deps.getTargetConditionPosition({
-      targetWallet: deps.target.target_wallet,
-      conditionId,
-    });
-  } catch (err) {
-    log.warn(
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await deps.getTargetConditionPosition({
+        targetWallet: deps.target.target_wallet,
+        conditionId,
+      });
+    } catch (err) {
+      // bug.5074: the Data API gate is shared with background jobs, so a
+      // background 429 cooldown used to fail this read and skip ~25% of target
+      // fills. A short, bounded wait keeps the fill instead of failing closed.
+      const waitMs = targetReadRateLimitWaitMs(err);
+      if (waitMs !== null && attempt < TARGET_READ_RATE_LIMIT_RETRIES) {
+        log.info(
+          {
+            event: "poly.mirror.target_position.rate_limit_wait",
+            fill_id: fill.fill_id,
+            wait_ms: waitMs,
+            attempt: attempt + 1,
+          },
+          "mirror pipeline: Data API cooldown; waiting before re-reading the target position",
+        );
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        continue;
+      }
+      log.warn(
       {
         event: "poly.mirror.target_position.fetch_error",
         fill_id: fill.fill_id,
@@ -1000,9 +1018,27 @@ async function fetchTargetConditionPosition(args: {
         err: err instanceof Error ? err.message : String(err),
       },
 			"mirror pipeline: target position fetch failed; BUYs that need target facts skip as target_position_unavailable",
-    );
-    return undefined;
+      );
+      return undefined;
+    }
   }
+}
+
+/** Re-reads allowed after a Data API rate limit before the BUY fails closed (bug.5074). */
+export const TARGET_READ_RATE_LIMIT_RETRIES = 2;
+/** Longest single wait; a longer cooldown fails the read rather than stall the poll. */
+export const TARGET_READ_MAX_WAIT_MS = 10_000;
+
+/**
+ * Wait before re-reading a target position, or null when `err` is not a rate
+ * limit. Reads the client's cooldown `retryAfterMs`; a bare 429 waits 1s.
+ */
+export function targetReadRateLimitWaitMs(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as { status?: unknown; retryAfterMs?: unknown };
+  if (e.status !== 429) return null;
+  const wait = typeof e.retryAfterMs === "number" && e.retryAfterMs > 0 ? e.retryAfterMs : 1_000;
+  return wait > TARGET_READ_MAX_WAIT_MS ? null : wait;
 }
 
 /**
