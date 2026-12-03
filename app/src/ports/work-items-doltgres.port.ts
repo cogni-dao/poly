@@ -16,6 +16,7 @@ import type {
   HistoryEntry,
   WorkBoardColumnPages,
   WorkItem,
+  WorkItemArtifactStore,
   WorkItemCommandPort,
   WorkItemId,
   WorkItemSummary,
@@ -73,6 +74,8 @@ export interface WorkItemsDoltgresPort {
   delete(id: WorkItemId, principalId: string): Promise<boolean>;
   /** Versions of one item, newest first, with their change reasons (task.0052). */
   history?(id: WorkItemId): Promise<HistoryEntry[]>;
+  /** Insert-only review and validation artifacts (task.0028, bug.5077); the status-move gate reads the same store. */
+  readonly artifacts?: WorkItemArtifactStore;
   /** In-memory writer state for deep readiness; makes no database call (bug.0042). */
   writerHealth?(): WorkItemWriterHealth;
   claim(input: {

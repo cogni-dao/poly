@@ -19,6 +19,7 @@
  */
 import type {
   WorkItem,
+  WorkItemArtifactStore,
   WorkItemId,
   WorkQuery,
   WorkSummaryReadOptions,
@@ -66,6 +67,14 @@ export class DoltgresPolyWorkItemAdapter implements WorkItemsDoltgresPort {
       ...(options.recreateClient ? { recreateClient: options.recreateClient } : {}),
       ...(logger ? { logger } : {}),
     });
+  }
+
+  /**
+   * bug.5077: the insert-only `work_item_artifacts` store of the content adapter. The status-move gate inside the
+   * content adapter reads the same table, so the artifacts route and the gate share one store and one writer lock.
+   */
+  get artifacts(): WorkItemArtifactStore {
+    return this.content.artifacts;
   }
 
   async get(id: WorkItemId): Promise<WorkItem | null> {
