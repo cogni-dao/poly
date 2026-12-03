@@ -54,7 +54,7 @@ describe("this node's langgraph catalog", () => {
     expect(`langgraph:${POLY_BRAIN}`).toBe("langgraph:poly-brain");
   });
 
-  it("keeps every published graph except the one it omits, and adds exactly its own two", () => {
+  it("keeps every published graph except the one it omits, and adds exactly its own three", () => {
     // ONE_COMPOSED_CATALOG: `add`, `narrow` and `omit` are the only changes to the published catalog.
     const published = Object.keys(SHARED_LANGGRAPH_CATALOG).filter(
       (name) => name !== "work-closeout"
@@ -65,7 +65,7 @@ describe("this node's langgraph catalog", () => {
     expect(POLY_NODE_LANGGRAPH_CATALOG["work-closeout"]).toBeUndefined();
     expect(POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"]?.graphFactory).toBeTypeOf("function");
     expect(Object.keys(POLY_NODE_LANGGRAPH_CATALOG)).toHaveLength(
-      published.length + 2
+      published.length + 3
     );
   });
 

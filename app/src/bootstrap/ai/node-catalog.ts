@@ -44,25 +44,16 @@ import {
   SHARED_LANGGRAPH_CATALOG,
 } from "@cogni/langgraph-graphs";
 import {
+  createPolyAlgorithmEvaluationGraph,
   createPolyBrainGraph,
   createPolyResearchGraph,
   POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
+  POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
+  POLY_ALGORITHM_EVALUATION_TOOL_IDS,
   POLY_BRAIN_GRAPH_NAME,
   POLY_RESEARCH_GRAPH_NAME,
 } from "@cogni/poly-graphs";
 
-/**
- * Tool allowlist for `poly-brain` on this node.
- *
- * Scoped to exactly what this node can bind today: web research, and ONE
- * account-read capability answered with the signed-in user's principal. See
- * TOOL_ALLOWLIST_IS_APP_POLICY for why the market-data tools are absent and why
- * this list is not `POLY_BRAIN_TOOL_IDS`.
- *
- * Deliberately contains NO write-capable tool. `core__poly_place_trade` stays
- * unbound (removed from `POLY_TOOL_BUNDLE` post-bug.0319) and story.5006 adds no
- * write scope.
- */
 export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
   WEB_SEARCH_NAME,
   POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
@@ -70,18 +61,42 @@ export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
 
 /**
  * Tool allowlist for `poly-research` on this node.
- *
- * Its Data-API tools (`core__poly_data_*`), `core__market_list` and `core__wallet_top_traders` live in `POLY_TOOL_BUNDLE`, which
- * this node does not bind, and `core__poly_data_user_pnl_summary` is `state_change` with no `requires`, so the guard would deny
- * it. Only web research is bound and read-only, so that is what the graph is offered; `POLY_RESEARCH_TOOL_IDS` stays the package's
- * statement of what it could use in principle. Adding a Data-API tool is a separate change: bind it, then name it here. Web search needs
- * `NODE_TAVILY_API_KEY`, this node's own key (`.cogni/secrets-catalog.yaml`); the bind-the-Data-API
- * follow-up is https://poly.cognidao.org/work/items/bug.5067.
  */
 export const POLY_RESEARCH_NODE_TOOL_IDS: readonly string[] = [WEB_SEARCH_NAME];
 
+/**
+ * Node-scoped goal KPI reads (published `@cogni/shared-ai-tools` METRIC_TOOL_BUNDLE, bound
+ * in the container). They resolve from the node, not from a principal's account, so a
+ * scheduled delegate reads them without the billing-account ambiguity that keeps
+ * `core__poly_account_copy_trade_orders` out of this graph. `core__metric_compute` is a
+ * state change and stays unbound: the scheduler owns refreshes.
+ */
+export const POLY_GOAL_KPI_READ_TOOL_IDS: readonly string[] = [
+  "core__goal_progress",
+  "core__metric_read",
+  "core__metric_history",
+  "core__work_item_query",
+];
+
+/**
+ * Algorithm evaluation uses only tools already bound by this node: the graph's own
+ * knowledge/repo/time/EDO set plus the node-scoped goal KPI reads. Its only state
+ * change is the typed EDO learning write; it has no operational mutation.
+ */
+export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
+  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS,
+  ...POLY_GOAL_KPI_READ_TOOL_IDS,
+];
+
 /** Poly's own graphs. Factories are cast for the same reason as before: their emitted declaration is a deep inferred `CompiledStateGraph`. */
 const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
+  [POLY_ALGORITHM_EVALUATION_GRAPH_NAME]: {
+    displayName: "Poly Algorithm Evaluation",
+    description:
+      "Scheduled fidelity and algorithm review: reads the goal KPIs and durable knowledge, ranks the gap causes, persists one learning and proposes one bounded next experiment; never trades or assigns policy",
+    toolIds: POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS,
+    graphFactory: createPolyAlgorithmEvaluationGraph as CreateGraphFn,
+  },
   [POLY_BRAIN_GRAPH_NAME]: {
     displayName: "Poly Brain",
     description:
