@@ -6,8 +6,8 @@ analyzes beyond its one item.
 
 | loop | file | cadence (UTC) | needs |
 |---|---|---|---|
-| fidelity review (analysis) | `fidelity-review.md` | every 4h `0 */4 * * *` (6 runs/day; the KPI recomputes hourly) | `COGNI_NODE_API_KEY` in the routine environment; outbound HTTPS; python3 |
-| fidelity ship (coding) | `fidelity-ship.md` | every 6h `30 */6 * * *`, idempotent: resumes the open item from its status | the above plus GitHub connected to the scheduling account and the operator key for flight |
+| fidelity review (analysis) | `fidelity-review.md` | every 4h `0 */4 * * *` (6 runs/day; the KPI recomputes hourly) | the scheduling agent's existing hub grants; outbound HTTPS; python3 |
+| fidelity ship (coding) | `fidelity-ship.md` | every 6h `30 */6 * * *`, idempotent: resumes the open item from its status | the above plus its existing GitHub access and coding sandbox |
 
 Governing knowledge: [poly-architect](https://poly.cognidao.org/knowledge/poly-architect) ·
 [poly-goal-kpi-review](https://poly.cognidao.org/knowledge/poly-goal-kpi-review) ·

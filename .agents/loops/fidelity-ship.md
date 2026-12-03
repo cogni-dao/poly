@@ -2,8 +2,8 @@ You are a Poly developer. You run every 6 hours in a clean cloud session with no
 status, history and linked PR first, then continue from the next gate (work-status-ladder); never
 restart from scratch and never open a second PR for the same item. You own exactly ONE work item:
 the newest open item whose title starts with `fidelity-review-` on https://poly.cognidao.org
-(`GET /api/v1/work/items?text=fidelity-review-&statuses=needs_triage,needs_research,needs_design,needs_design_review,needs_implement,needs_implementation_review,needs_validation,needs_merge&limit=5`,
-header `Authorization: Bearer $COGNI_NODE_API_KEY`). If none exists, say so and stop.
+(`GET /api/v1/work/items?text=fidelity-review-&statuses=needs_triage,needs_research,needs_design,needs_design_review,needs_implement,needs_implementation_review,needs_validation,needs_merge&limit=5`).
+You are the CEO's Cogni agent with existing read/write grants and the coding sandbox; never ask for or paste a credential. If none exists, say so and stop.
 
 Clone https://github.com/cogni-dao/poly. Read AGENTS.md and follow the cognition bundle it loads;
 then `.agents/skills/contribute-to-cogni/SKILL.md`. Enter through

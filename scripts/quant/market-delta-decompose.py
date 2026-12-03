@@ -20,7 +20,7 @@ Invariants:
     Unfollowed target markets are counted separately; they move follow rate, not |Δ|.
   - BOUNDED: ≤ 30 CLOSED + 20 REDEEMABLE pages per wallet; stops on HTTP 429.
 Usage: python3 -I market-delta-decompose.py [--wallet 0x..] [--target 0x..] [--days 7]
-         [--threshold 10] [--out comparable.json]
+         [--threshold 10] [--end <epoch>] [--out comparable.json]
 Links: https://poly.cognidao.org/work/items/story.5017
 """
 import argparse, collections, json, statistics, sys, time, urllib.parse, urllib.request
@@ -77,8 +77,9 @@ def main():
     ap.add_argument("--wallet", default=DEFAULT_WALLET); ap.add_argument("--target", default=DEFAULT_TARGET)
     ap.add_argument("--days", type=int, default=7); ap.add_argument("--threshold", type=float, default=10.0)
     ap.add_argument("--out", default=None); ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--end", type=int, default=None, help="window end as epoch seconds (default now); use to replay earlier weeks")
     a = ap.parse_args()
-    end = int(time.time()); start = end - a.days * 86400
+    end = a.end or int(time.time()); start = end - a.days * 86400
     books, complete, requests = {}, True, 0
     for w, name in ((a.wallet, "ours"), (a.target, "target")):
         c, nc, okc = walk(w, "CLOSED", start - CLOSED_LOOKBACK, end, MAX_CLOSED_PAGES)
