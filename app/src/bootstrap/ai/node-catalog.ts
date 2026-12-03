@@ -88,12 +88,31 @@ export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
   ...POLY_GOAL_KPI_READ_TOOL_IDS,
 ];
 
+/** Stable recurring-job purpose; schedules carry it in `input._meta.purpose`. */
+export const POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE = "poly-algorithm-evaluation";
+/** The task each recurring run receives (the program owns it, not the coordinator). */
+export const POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION =
+  "Scheduled algorithm-evaluation run for the copy-trading goal. Follow your required sequence: quote the live KPIs from core__goal_progress, adopt open work-item evidence, rank the fidelity gap causes, and persist or reuse exactly one next experiment. No human will read this run live; finish with the typed report.";
+
 /** Poly's own graphs. Factories are cast for the same reason as before: their emitted declaration is a deep inferred `CompiledStateGraph`. */
 const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   [POLY_ALGORITHM_EVALUATION_GRAPH_NAME]: {
     displayName: "Poly Algorithm Evaluation",
     description:
       "Scheduled fidelity and algorithm review: reads the goal KPIs and durable knowledge, ranks the gap causes, persists one learning and proposes one bounded next experiment; never trades or assigns policy",
+    // The seeded internal principal (migration 0092): without one every scoped or
+    // non-read_only tool is denied, so the EDO learning write would never land.
+    principal: "node-ai",
+    // The duty the Cogni coordinator may keep as a recurring job; `purpose` is the
+    // stable schedule.input._meta.purpose it matches on.
+    duty: {
+      purpose: POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE,
+      serves:
+        "goal-algorithm-improvement: faithful, profitable copy trading measured by flagship-delta-within10-7d beside flagship-pnl-7d",
+      neededWhen:
+        "goal-algorithm-improvement is active and any of its bound fidelity or P&L KPIs reads behind",
+      instruction: POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION,
+    },
     toolIds: POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS,
     graphFactory: createPolyAlgorithmEvaluationGraph as CreateGraphFn,
   },
