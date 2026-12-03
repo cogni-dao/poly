@@ -153,9 +153,10 @@ describe("this node's langgraph catalog", () => {
     expect(prompt.indexOf("READ-ONLY ON THIS NODE")).toBeGreaterThan(0);
   });
 
-  it("publishes exactly the cogni coordinator, the read-only work-prioritizer, poly-brain and poly-research", () => {
+  it("publishes exactly the cogni coordinator, the read-only work-prioritizer, poly-algorithm-evaluation, poly-brain and poly-research", () => {
     expect(Object.keys(POLY_NODE_LANGGRAPH_CATALOG).sort()).toEqual([
       "cogni",
+      "poly-algorithm-evaluation",
       "poly-brain",
       "poly-research",
       "work-prioritizer",
