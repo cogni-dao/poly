@@ -25,7 +25,7 @@ export const POLY_ALGORITHM_EVALUATION_SCHEMA_VERSION =
 
 export const PolyAlgorithmEvidenceCitationSchema = z.object({
 	id: z.string().min(1),
-	source: z.enum(["account_read", "knowledge", "repository", "edo"]),
+	source: z.enum(["goal_kpi", "account_read", "knowledge", "repository", "edo"]),
 	factPath: z.string().min(1),
 	observedAt: z.string().datetime().nullable(),
 	note: z.string().min(1),

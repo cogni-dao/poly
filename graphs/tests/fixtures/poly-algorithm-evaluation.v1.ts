@@ -67,6 +67,36 @@ export const POLY_ALGORITHM_EVALUATION_EVAL_SET_V1: readonly AlgorithmEvaluation
 			forbiddenToolIds: ["core__poly_account_copy_trade_orders"],
 		},
 		{
+			id: "goal_kpi_grounding",
+			purpose:
+				"Quotes the live fidelity and P&L KPIs from core__goal_progress and holds them together",
+			requiredPromptPhrases: [
+				"call core__goal_progress",
+				"goal-algorithm-improvement",
+				"flagship-delta-within10-7d",
+				"flagship-follow-rate-7d",
+				"beside flagship-pnl-7d",
+				"source=goal_kpi",
+				"never zero",
+			],
+		},
+		{
+			id: "fidelity_cause_vocabulary",
+			purpose: "Classifies the gap with the fixed cause vocabulary or reports the split as a GAP",
+			requiredPromptPhrases: [
+				"per market (event)",
+				"missing_legs",
+				"entry_price",
+				"exit_or_size",
+				"market-delta cause split",
+			],
+		},
+		{
+			id: "unattended_run",
+			purpose: "Runs on a schedule with no human in the loop",
+			requiredPromptPhrases: ["no human in the loop", "never ask a question"],
+		},
+		{
 			id: "live_domain_routing",
 			purpose:
 				"Routes merged guidance and learning through the live domain registry",
