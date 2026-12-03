@@ -76,14 +76,42 @@ function isHarmlessDropMiss(stmt, err) {
 const ADD_COLUMN =
   /^ALTER TABLE\s+"?([A-Za-z0-9_]+)"?\s+ADD COLUMN\s+(?:IF NOT EXISTS\s+)?"?([A-Za-z0-9_]+)"?/i;
 
-async function isColumnPresent(sql, stmt) {
+const CREATE_TABLE =
+  /^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?"?([A-Za-z0-9_]+)"?\s*\(/i;
+const CREATE_INDEX =
+  /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF NOT EXISTS\s+)?"?([A-Za-z0-9_]+)"?\s+ON\b/i;
+
+/**
+ * True when `stmt` only recreates something the live schema already has: an ADD COLUMN whose column exists, a
+ * CREATE TABLE whose table exists, or a CREATE INDEX whose index exists. A failed statement inside the branch
+ * mutation marks the whole write outcome-unknown even when this loop tolerates it, so a replay (ledger rows
+ * deleted behind a schema that already landed) must never issue the colliding DDL at all (bug.5077).
+ */
+async function isAlreadyPresent(sql, stmt) {
   // A migration's leading `--` comment lines belong to its first statement chunk.
-  const match = ADD_COLUMN.exec(stmt.replace(/^(?:\s*--[^\n]*\n)+/, "").trimStart());
-  if (!match) return false;
-  const rows = await sql.unsafe(
-    `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${sqlEscape(match[1])} AND column_name = ${sqlEscape(match[2])}`
-  );
-  return rows.length > 0;
+  const body = stmt.replace(/^(?:\s*--[^\n]*\n)+/, "").trimStart();
+  const column = ADD_COLUMN.exec(body);
+  if (column) {
+    const rows = await sql.unsafe(
+      `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${sqlEscape(column[1])} AND column_name = ${sqlEscape(column[2])}`
+    );
+    return rows.length > 0;
+  }
+  const table = CREATE_TABLE.exec(body);
+  if (table) {
+    const rows = await sql.unsafe(
+      `SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ${sqlEscape(table[1])}`
+    );
+    return rows.length > 0;
+  }
+  const index = CREATE_INDEX.exec(body);
+  if (index) {
+    const rows = await sql.unsafe(
+      `SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = ${sqlEscape(index[1])}`
+    );
+    return rows.length > 0;
+  }
+  return false;
 }
 
 /**
@@ -115,7 +143,7 @@ async function applyPending(sql, folder) {
       const trimmed = stmt.trim();
       if (!trimmed) continue;
       try {
-        if (await isColumnPresent(sql, trimmed)) continue;
+        if (await isAlreadyPresent(sql, trimmed)) continue;
         await sql.unsafe(trimmed);
       } catch (err) {
         // Diagnostic only: the branch-mutation wrapper reports an unknown outcome and drops the cause.
