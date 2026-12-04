@@ -562,12 +562,15 @@ async function buildExecutor(
     parseAbi,
   } = await import("viem");
   const { polygon } = await import("viem/chains");
-  const [{ createSecureClient }, { signerFrom }, { SignatureTypeV2 }] =
-    await Promise.all([
-      import("@polymarket/client"),
-      import("@polymarket/client/viem"),
-      import("@polymarket/clob-client-v2"),
-    ]);
+  const [
+    { createSecureClient, forkEnvironmentConfig, production },
+    { signerFrom },
+    { SignatureTypeV2 },
+  ] = await Promise.all([
+    import("@polymarket/client"),
+    import("@polymarket/client/viem"),
+    import("@polymarket/clob-client-v2"),
+  ]);
 
   // biome-ignore lint/suspicious/noExplicitAny: cross-peerDep viem type drift
   const accountAny: any = resolved.account;
@@ -594,6 +597,16 @@ async function buildExecutor(
       secret: resolved.clobCreds.secret,
       passphrase: resolved.clobCreds.passphrase,
     } as never,
+    // Same reason as `polymarketEnvironment` in poly-trader-wallet.ts: the
+    // SDK default RPC rejects JSON-RPC batches above 10 calls.
+    ...(deps.polygonRpcUrl
+      ? {
+          environment: forkEnvironmentConfig(
+            { name: "production", rpc: deps.polygonRpcUrl },
+            production
+          ),
+        }
+      : {}),
   });
   const usesDepositWallet =
     resolved.funderAddress.toLowerCase() !==
