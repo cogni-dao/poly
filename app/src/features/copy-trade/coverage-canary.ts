@@ -14,7 +14,7 @@
  *   - ONE_WALK_PER_TARGET — one paginated `/v2/activity` walk per target wallet per hour, shared by every tenant that mirrors it, at most `COVERAGE_MAX_ACTIVITY_PAGES` pages, single-flight and paced through the shared Data API limiter (the caller's port owns the limiter).
  *   - RECEIPT_READS_ARE_CAPPED — at most `COVERAGE_MAX_RECEIPT_READS_PER_TARGET` receipt reads per target per hour, only for undecided txs, earliest first. The `OrderFilled` emitters found are compared with the injected exchange list; an emitter outside it logs `unknown_exchange`.
  *   - IDEMPOTENT_HOUR — both SQL reads end at hour end + `COVERAGE_CLOSE_LAG_MS`, never at `now()`, so the result is a pure function of (hour, Data API rows, decision rows); a new leader repeating an hour emits the same numbers under the same `hour_start`.
- *   - GAUGES_NEVER_STALE — every unavailable, empty or withheld path removes the labelled series; `unknown_exchange` is published only when receipts ran, read at least one, and covered every undecided tx.
+ *   - GAUGES_NEVER_STALE — every unavailable, empty or withheld path removes the labelled series; `unknown_exchange` is published only when receipts ran, read at least one, none failed, and the cap covered every undecided tx.
  *   - EMITTER_ATTRIBUTION — each `hour_closed` line carries `undecided_by_emitter` (known and unknown emitters, one count per tx per distinct emitter) and `trades_total = trades + excluded_pre_activation`.
  * Side-effects: none directly; calls injected ports and logger.
  * Links: https://poly.cognidao.org/work/items/task.1791071017, https://poly.cognidao.org/knowledge/poly-protocol-v2-adoption, work/items/bug.5074, work/items/bug.5079
@@ -78,6 +78,8 @@ export interface CoverageMetricsSink {
 	clearUnknownExchange(labels: { target: string }): void;
 	/** Start (unix seconds) of the latest hour the job finished; a dead job shows as a growing age. */
 	setLastHourStartSeconds(seconds: number): void;
+	/** Remove the last-hour series (job stopped): a demoted pod must not report a stale hour. */
+	clearLastHourStartSeconds(): void;
 }
 
 export interface CoveragePorts {
@@ -471,11 +473,15 @@ export async function runCoverageHour(
 				}
 			}
 		}
-		// A count is only honest when receipts ran, read something, and covered
-		// every undecided tx; otherwise withhold it rather than publish a partial.
+		// A stopped job must not publish: the caller aborts the signal on stop.
+		signal.throwIfAborted();
+		// A count is only honest when receipts ran, every undecided tx was read
+		// (none truncated by the cap, none failed); otherwise withhold it rather
+		// than publish a partial.
 		if (
 			ports.readOrderFilledEmitters &&
 			receiptsRead > 0 &&
+			receiptsFailed === 0 &&
 			!receiptsTruncated
 		) {
 			ports.metrics?.setUnknownExchange({ target: wallet }, unknownExchange);
@@ -483,8 +489,6 @@ export async function runCoverageHour(
 			ports.metrics?.clearUnknownExchange({ target: wallet });
 		}
 
-		// A stopped job must not publish: the caller aborts the signal on stop.
-		signal.throwIfAborted();
 		for (const e of evaluated) {
 			const base = {
 				event: EVENT_NAMES.POLY_MIRROR_COVERAGE_CANARY,

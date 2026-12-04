@@ -53,6 +53,8 @@ const sinkInto = (
 	clearUnknownExchange: (labels) =>
 		void gauges.push(["clear_unknown", labels, 0]),
 	setLastHourStartSeconds: (v) => void gauges.push(["last_hour", null, v]),
+	clearLastHourStartSeconds: () =>
+		void gauges.push(["clear_last_hour", null, 0]),
 });
 
 function makePorts(
@@ -413,6 +415,38 @@ describe("runCoverageHour", () => {
 		});
 	});
 
+	it("withholds unknown_exchange when some receipts fail, even if others were read", async () => {
+		const { ports, lines, gauges } = makePorts({
+			trades: [trade(1), trade(2), trade(3)],
+			readOrderFilledEmitters: async (hash) =>
+				hash === tx(2) ? null : ["0xe333000000000000000000000000000000000000"],
+		});
+		await runCoverageHour(ports, H, { signal });
+		expect(closed(lines)[0]).toMatchObject({
+			receipts_read: 2,
+			receipts_failed: 1,
+			unknown_exchange: 2,
+			undecided_receipts_unread: 1,
+		});
+		expect(gauges.filter((g) => g[0] === "unknown")).toHaveLength(0);
+		expect(gauges).toContainEqual(["clear_unknown", { target: WALLET }, 0]);
+	});
+
+	it("does not touch the unknown_exchange gauge once the pass is aborted", async () => {
+		const controller = new AbortController();
+		const { ports, gauges } = makePorts({
+			trades: [trade(1)],
+			readOrderFilledEmitters: async () => {
+				controller.abort(new Error("stopped"));
+				return ["0xe333000000000000000000000000000000000000"];
+			},
+		});
+		await expect(
+			runCoverageHour(ports, H, { signal: controller.signal }),
+		).rejects.toThrow("stopped");
+		expect(gauges.filter((g) => g[0].includes("unknown"))).toHaveLength(0);
+	});
+
 	it("bounds both reads at hour end plus the close lag, not at now()", async () => {
 		const readDecisionTxs = vi.fn(async (_args: { untilMs: number }) => ({
 			txHashes: new Set<string>(),
@@ -635,5 +669,6 @@ describe("startMirrorCoverageCanaryJob", () => {
 		expect(
 			gauges.filter((g) => g[0] === "ratio" || g[0] === "last_hour"),
 		).toHaveLength(0);
+		expect(gauges).toContainEqual(["clear_last_hour", null, 0]);
 	});
 });

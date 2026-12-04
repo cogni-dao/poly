@@ -10,8 +10,8 @@
  *   - IDEMPOTENT_TICK — a new leader may repeat the last hour: both SQL reads end at hour end + 15 minutes, so the result is a pure function of the hour, the Data API rows and the decision rows, and every line carries `hour_start`.
  *   - NO_BACKFILL — only the latest closable hour is judged at boot, so a restart never replays history.
  *   - SINGLE_FLIGHT_AND_PACED — one tick at a time, targets in sequence, one page every `PAGE_DELAY_MS`, all through the process-wide Data API cooldown and in-flight cap (bug.5284/5286). The limiter has no priority lanes: the canary is simply paced and single-flight, and a 429 cooldown fails the walk fast and waits for the next check instead of retrying in a loop.
- *   - TICK_TIMEOUT_IS_REAL_CANCELLATION — the timeout aborts the AbortSignal threaded through every port.
- *   - STOP_ABORTS_AND_SILENCES — `stop()` aborts the in-flight tick, drops every later log and metric write, and removes every series this process published, so a demoted pod never serves a stale gauge.
+ *   - TICK_TIMEOUT_IS_ABORT_SIGNAL — the timeout aborts the AbortSignal threaded through the pass. The Data API walk honours it and the pass checks it between steps. The SQL reads and receipt calls do not take the signal: each finishes on its own, bounded by its `statement_timeout` or RPC timeout, and the aborted pass then stops.
+ *   - STOP_ABORTS_AND_SILENCES — `stop()` aborts the in-flight pass's signal (an in-flight SQL read or receipt call still finishes, see above), drops every later log and metric write, and removes every series this process published, including the last-hour gauge, so a demoted pod never serves a stale gauge.
  *   - GAUGES_TRACK_THE_HOUR — series published for an earlier hour are removed when a new hour starts (a tenant or target that left must not keep its value); `poly_mirror_chain_last_hour_start_seconds` advances only when an hour finished, so a dead job shows as a growing age.
  *   - NOT_THE_OBSERVATION_WRITER — read-only (one DB SELECT per tenant per hour, at most 10 Data API pages per target, at most 20 receipts per target); not gated on `POLY_TRADER_OBSERVATION_WRITER_ENABLED`.
  *   - EXCHANGE_LIST_IS_THE_REGISTRY — `knownExchanges` is a dependency; the container passes `POLYMARKET_ORDER_FILLED_EMITTERS` from the protocol registry (task.1791071013), so `unknown_exchange` means not in the registry.
@@ -215,6 +215,7 @@ export function startMirrorCoverageCanaryJob(
 		setLastHourStartSeconds: (seconds) => {
 			if (!stopped) sink.setLastHourStartSeconds(seconds);
 		},
+		clearLastHourStartSeconds: () => sink.clearLastHourStartSeconds(),
 	};
 	const ports = buildCoveragePorts({ ...deps, logger: log, metrics });
 	/** Latest hour that finished (all wallets read) or was given up. */
@@ -330,5 +331,6 @@ export function startMirrorCoverageCanaryJob(
 		clearInterval(interval);
 		controller?.abort(new Error("coverage canary stopped"));
 		clearPublished();
+		sink?.clearLastHourStartSeconds();
 	};
 }

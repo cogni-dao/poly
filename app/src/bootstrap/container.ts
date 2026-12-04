@@ -2201,6 +2201,8 @@ function createContainer(): Container {
 						polyMirrorChainUnknownExchange.remove(labels),
 					setLastHourStartSeconds: (seconds) =>
 						polyMirrorChainLastHourStartSeconds.set(seconds),
+					clearLastHourStartSeconds: () =>
+						polyMirrorChainLastHourStartSeconds.remove({}),
 				},
 			});
 			// task.5016 — leadership was lost while this boot was in flight.
