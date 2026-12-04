@@ -281,15 +281,24 @@ export class PositionGapRuntimeStore {
 	constructor(private readonly db: Database) {}
 
 	/**
-	 * Every cohort for the target (resolved included: they still feed the
-	 * per-token allowance sum, held-share attribution and creation dedupe), in
-	 * the exact projection order (created_at, cohort_key). bug.5051: selects only
-	 * the mapped columns; the former `select *` also detoasted
-	 * `source_provenance` jsonb for ~40k rows and hit the 8s statement timeout.
+	 * Every cohort for the target on the given tokens (resolved included: they
+	 * still feed the per-token allowance sum, held-share attribution and creation
+	 * dedupe), in the exact projection order (created_at, cohort_key).
+	 *
+	 * story.5174: bounded by `tokenIds`, served by
+	 * `poly_position_gap_cohorts_token_idx`. The cohort table has no retention
+	 * (73k rows for one prod target and growing), and the unbounded read timed
+	 * out every ~30s. Creation dedupe keys, allowance sums and reductions only
+	 * matter for tokens in the target book, and the planner reads only those
+	 * tokens plus tokens with an owned open BUY. Callers pass that set
+	 * (`positionGapCohortTokenIds`). Retired-token cohorts stay durable and are
+	 * loaded again if their token re-enters the book.
 	 */
 	async loadCohorts(
 		scope: PositionGapRuntimeScope,
+		tokenIds: readonly string[],
 	): Promise<readonly PositionGapCohortState[]> {
+		if (tokenIds.length === 0) return [];
 		const rows = await this.db
 			.select({
 				id: polyPositionGapCohorts.id,
@@ -313,6 +322,7 @@ export class PositionGapRuntimeStore {
 				and(
 					eq(polyPositionGapCohorts.billingAccountId, scope.billingAccountId),
 					eq(polyPositionGapCohorts.targetId, scope.targetId),
+					inArray(polyPositionGapCohorts.tokenId, [...tokenIds]),
 				),
 			)
 			.orderBy(
@@ -339,7 +349,49 @@ export class PositionGapRuntimeStore {
 		}));
 	}
 
-	async loadPlannerState(scope: PositionGapRuntimeScope): Promise<{
+	/**
+	 * Non-resolved cohorts on `tokenIds` (acquired-share floor for held tokens).
+	 * story.5174: token-bounded, served by `poly_position_gap_cohorts_token_idx`.
+	 */
+	private async loadNonResolvedCohortRows(
+		scope: PositionGapRuntimeScope,
+		tokenIds: readonly string[],
+	) {
+		if (tokenIds.length === 0) return [];
+		return await this.db
+			.select({
+				cohortKey: polyPositionGapCohorts.cohortKey,
+				sourceKind: polyPositionGapCohorts.sourceKind,
+				conditionId: polyPositionGapCohorts.conditionId,
+				tokenId: polyPositionGapCohorts.tokenId,
+				allowedMirrorShares: polyPositionGapCohorts.allowedMirrorShares,
+				acquiredShares: polyPositionGapCohorts.acquiredShares,
+				remainingShares: polyPositionGapCohorts.remainingShares,
+				benchmarkTargetVwap: polyPositionGapCohorts.benchmarkTargetVwap,
+			})
+			.from(polyPositionGapCohorts)
+			.where(
+				and(
+					eq(polyPositionGapCohorts.billingAccountId, scope.billingAccountId),
+					eq(polyPositionGapCohorts.targetId, scope.targetId),
+					inArray(polyPositionGapCohorts.tokenId, [...tokenIds]),
+					sql`${polyPositionGapCohorts.status} <> 'resolved'`,
+				),
+			)
+			.orderBy(
+				polyPositionGapCohorts.createdAt,
+				polyPositionGapCohorts.cohortKey,
+			);
+	}
+
+	/**
+	 * Planner facts. `cohorts` is only the non-resolved cohorts on
+	 * `cohortTokenIds` (story.5174); omit it for callers that never read cohorts.
+	 */
+	async loadPlannerState(
+		scope: PositionGapRuntimeScope,
+		cohortTokenIds: readonly string[] = [],
+	): Promise<{
 		cohorts: readonly PositionGapPriceCohortV1[];
 		openBuyOrders: readonly PositionGapOpenBuyOrderV1[];
 		activeBuys: readonly PositionGapActiveBuy[];
@@ -351,29 +403,7 @@ export class PositionGapRuntimeStore {
 			terminalRepairRows,
 			provisionalHoldingRows,
 		] = await Promise.all([
-			this.db
-				.select({
-					cohortKey: polyPositionGapCohorts.cohortKey,
-					sourceKind: polyPositionGapCohorts.sourceKind,
-					conditionId: polyPositionGapCohorts.conditionId,
-					tokenId: polyPositionGapCohorts.tokenId,
-					allowedMirrorShares: polyPositionGapCohorts.allowedMirrorShares,
-					acquiredShares: polyPositionGapCohorts.acquiredShares,
-					remainingShares: polyPositionGapCohorts.remainingShares,
-					benchmarkTargetVwap: polyPositionGapCohorts.benchmarkTargetVwap,
-				})
-				.from(polyPositionGapCohorts)
-				.where(
-					and(
-						eq(polyPositionGapCohorts.billingAccountId, scope.billingAccountId),
-						eq(polyPositionGapCohorts.targetId, scope.targetId),
-						sql`${polyPositionGapCohorts.status} <> 'resolved'`,
-					),
-				)
-				.orderBy(
-					polyPositionGapCohorts.createdAt,
-					polyPositionGapCohorts.cohortKey,
-				),
+			this.loadNonResolvedCohortRows(scope, cohortTokenIds),
 			this.db
 				.select()
 				.from(polyPositionGapActions)

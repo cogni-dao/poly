@@ -646,7 +646,16 @@ export function startPositionGapActor(
 			}
 		}
 
-		const runtime = await deps.store.loadPlannerState(deps.scope);
+		// story.5174: cohort reads are bounded to the tokens a decision can observe.
+		const snapshotTokenIds = positionGapCohortTokenIds({
+			snapshot: freshSnapshot,
+			openBuyOrders: [],
+			activeBuys: [],
+		});
+		const runtime = await deps.store.loadPlannerState(
+			deps.scope,
+			snapshotTokenIds,
+		);
 		const activeCohortKeys = new Set(
 			runtime.activeBuys
 				.filter((action) =>
@@ -703,7 +712,14 @@ export function startPositionGapActor(
 		const scale =
 			targetTotalWealthUsdc > 0 ? budgetUsdc / targetTotalWealthUsdc : 0;
 		const loadCohortsStartedMs = performance.now();
-		const existingCohorts = await deps.store.loadCohorts(deps.scope);
+		const existingCohorts = await deps.store.loadCohorts(
+			deps.scope,
+			positionGapCohortTokenIds({
+				snapshot: freshSnapshot,
+				openBuyOrders: runtime.openBuyOrders,
+				activeBuys: runtime.activeBuys,
+			}),
+		);
 		const loadCohortsMs = performance.now() - loadCohortsStartedMs;
 		const previousBudget = await deps.store.previousBudgetUsdc(deps.scope);
 		const snapshotHash = hashJson(freshSnapshot);
@@ -2341,6 +2357,26 @@ function blockedSafetyPlan(
 		diagnostics: [],
 		minimumFeasibleSleeveUsdc: null,
 	};
+}
+
+/**
+ * Tokens whose cohort rows a reconcile must load (story.5174): the target book
+ * (creation dedupe, allowance sums, reductions, holdings floor) plus tokens with
+ * an owned open BUY or active action (planner-visible pairs). Everything else
+ * is retired history the planner cannot observe.
+ */
+export function positionGapCohortTokenIds(input: {
+	snapshot: TargetBookSnapshotV1;
+	openBuyOrders: readonly { tokenId: string }[];
+	activeBuys: readonly { tokenId: string }[];
+}): string[] {
+	const tokenIds = new Set<string>();
+	for (const condition of input.snapshot.conditions) {
+		for (const token of condition.tokens) tokenIds.add(token.tokenId);
+	}
+	for (const order of input.openBuyOrders) tokenIds.add(order.tokenId);
+	for (const buy of input.activeBuys) tokenIds.add(buy.tokenId);
+	return [...tokenIds].sort();
 }
 
 /**
