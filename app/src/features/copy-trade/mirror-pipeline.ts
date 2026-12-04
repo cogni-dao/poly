@@ -14,7 +14,6 @@
  *   - DECISION_LAG_OBSERVED_ONCE (task.5042) — every fill emits exactly one `poly_mirror_decision_lag_ms{source}` observation, measured as `decided_at - fill.observed_at`, clamped ≥0. The same `lag_ms_total` is attached as a logger-child field so every downstream decision log line (skip / placed / error / SELL-close) inherits it without per-site edits. Measurement-first lever for root-causing target-fill → mirror-decision lag before any fill-source rebuild.
  *   - DECISION_FACTS_POLICY_INDEPENDENT — every algorithm observes the same mirror NAV and exact fill-token shares before it decides. Policy selects behavior, never telemetry availability; target and mirror facts fail independently so a target API outage cannot erase an available account fact.
  *   - WRONG_SIDE_HOLDING_COUNTER (bug.5048) — `poly_mirror_wrong_side_holding_total{target_id, condition_id}` fires once per option-C decision (wallet held a non-dominant leg from cross-target activity AND current target's dominant fill arrived). Co-emitted WARN log carries `wrong_side_holding_detected: true`, `our_minority_token_id`, `target_dominant_token_id`, `target_side_fraction`. Bounded cardinality; alertable at any non-zero rate above documented residue.
- *   - TARGET_FACTS_CARRY_PROVENANCE (bug.5074) — `getTargetConditionPosition` receives the deciding fill and returns `{view, source: "book" | "fallback", ...}`; `getTargetPortfolioCurrentValue` returns the value plus its observed-at. Every downstream `poly.mirror.decision` log inherits `target_position_source`, `target_book_age_ms`, `target_book_rows_after_fill`, `target_book_unavailable_reason`, `target_token_size`, `target_value_observed_at` via logger-child bindings. The planner input is unchanged.
  *   - TENANT_INHERITED_FROM_TARGET — every `insertPending` and `recordDecision` writes `(billing_account_id, created_by_user_id)` taken from `deps.target` (`MirrorTargetConfig`). The pipeline never reads tenant from anywhere else.
  *   - CAPS_LIVE_IN_GRANT — daily / hourly caps are enforced by `authorizeIntent` inside the per-tenant `placeIntent` executor, not here.
  *   - ALREADY_RESTING_BEFORE_INSERT — BUY path runs `ledger.findOpenForMarket` BEFORE `insertPending`. When at least one row exists, the staleness check (`isRestingPriceStale`) decides between (a) skip as `already_resting` (current state) or (b) cancel-then-place (bug.5035: stale resting price chokes off layer-up signals). The DB partial unique index is the correctness backstop: a 23505 throws `AlreadyRestingError` which converts to the same `skip/already_resting` outcome. task.5001 / bug.5035.
@@ -54,7 +53,6 @@ import {
 	fillAlgorithmConfig,
 } from "./algorithm-registry";
 import { targetVwapForToken } from "./plan-mirror";
-import { TargetFallbackReadError } from "./target-book-reads";
 import {
   type EffectivePositionGapBudget,
   effectivePositionGapBudget,
@@ -66,8 +64,6 @@ import type {
   PositionBranch,
   SizingPolicy,
   TargetConditionPositionView,
-  TargetPortfolioValueRead,
-  TargetPositionRead,
 } from "./types";
 import { aggregatePositionRows } from "./types";
 
@@ -234,16 +230,11 @@ export interface MirrorPipelineDeps {
     | ((params: {
         targetWallet: string;
         conditionId: string;
-        /**
-         * The deciding fill. Its chain key (`block_number`, `log_index`) makes
-         * the view as-of that fill; a later fill never leaks into it (bug.5074).
-         */
-        fill: import("@cogni/poly-market-provider").Fill;
-      }) => Promise<TargetPositionRead>)
+      }) => Promise<TargetConditionPositionView | undefined>)
     | undefined;
   /** Whole target open-position value recorded as shared algorithm input. */
   getTargetPortfolioCurrentValue?:
-    | ((targetWallet: string) => Promise<TargetPortfolioValueRead>)
+    | ((targetWallet: string) => Promise<number>)
     | undefined;
   /** Account NAV + exact positions recorded as shared algorithm inputs. */
   getMirrorPortfolioSnapshot?:
@@ -532,10 +523,6 @@ async function processFill(
     log,
     planningMode,
   });
-  // bug.5074 — every downstream decision log carries when the target value was observed.
-  log = log.child({
-    target_value_observed_at: portfolioValues?.targetObservedAt ?? null,
-  });
 
   if (isMultiTargetPositionGapUnsupported(deps.target)) {
     const cancellationAllowed = await cancelOpenMirrorOrdersForMarket({
@@ -660,19 +647,10 @@ async function processFill(
 		snapshot.position_aggregates,
   );
   const position = positions_by_condition.get(fill.market_id);
-  const targetRead = await fetchTargetConditionPosition({
+  const targetPosition = await fetchTargetConditionPosition({
     deps,
     fill,
     log,
-  });
-  const targetPosition = targetRead?.view;
-  // bug.5074 — provenance of the target facts on every downstream decision log.
-  log = log.child({
-    target_position_source: targetRead?.source ?? null,
-    target_book_age_ms: targetRead?.book_age_ms ?? null,
-    target_book_rows_after_fill: targetRead?.book_rows_after_fill ?? null,
-    target_book_unavailable_reason: targetRead?.book_unavailable_reason ?? null,
-    target_token_size: targetTokenSize(targetPosition, fillTokenId),
   });
   const fillEndDate = fill.attributes?.end_date;
   if (typeof fillEndDate !== "string" || fillEndDate.length === 0) {
@@ -1001,7 +979,7 @@ async function fetchTargetConditionPosition(args: {
   deps: MirrorPipelineDeps;
   fill: import("@cogni/poly-market-provider").Fill;
   log: LoggerPort;
-}): Promise<TargetPositionRead | undefined> {
+}): Promise<TargetConditionPositionView | undefined> {
   const { deps, fill, log } = args;
   if (!needsTargetPosition(deps.target)) return undefined;
   if (!deps.getTargetConditionPosition) return undefined;
@@ -1012,7 +990,6 @@ async function fetchTargetConditionPosition(args: {
     return await deps.getTargetConditionPosition({
       targetWallet: deps.target.target_wallet,
       conditionId,
-      fill,
     });
   } catch (err) {
     log.warn(
@@ -1021,24 +998,10 @@ async function fetchTargetConditionPosition(args: {
         fill_id: fill.fill_id,
         market_id: fill.market_id,
         err: err instanceof Error ? err.message : String(err),
-        target_book_unavailable_reason:
-          err instanceof TargetFallbackReadError
-            ? err.book_unavailable_reason
-            : null,
       },
 			"mirror pipeline: target position fetch failed; BUYs that need target facts skip as target_position_unavailable",
     );
-    // A throw is always the Data API fallback: the book never throws.
-    return {
-      view: undefined,
-      source: "fallback",
-      book_age_ms: null,
-      book_rows_after_fill: null,
-      book_unavailable_reason:
-        err instanceof TargetFallbackReadError
-          ? err.book_unavailable_reason
-          : null,
-    };
+    return undefined;
   }
 }
 
@@ -1070,11 +1033,8 @@ async function fetchDecisionPortfolioValues(args: {
   ]);
 
   const values: DecisionPortfolioValues = {};
-  if (targetResult.status === "fulfilled" && targetResult.value.valueUsdc >= 0) {
-    values.target = targetResult.value.valueUsdc;
-    values.targetObservedAt = new Date(
-      targetResult.value.observedAtMs,
-    ).toISOString();
+  if (targetResult.status === "fulfilled" && targetResult.value >= 0) {
+    values.target = targetResult.value;
   } else {
     log.warn(
       {
@@ -1157,7 +1117,6 @@ async function fetchDecisionPortfolioValues(args: {
 
 interface DecisionPortfolioValues {
   target?: number;
-  targetObservedAt?: string;
   mirror?: number;
   mirrorTokenShares?: number;
   budget?: EffectivePositionGapBudget;
@@ -1320,18 +1279,6 @@ function isMultiTargetPositionGapUnsupported(
   return (
     target.sizing.kind === "position_gap" &&
     (target.sizing.account_position_gap_target_count ?? 1) > 1
-  );
-}
-
-/** bug.5074 — target shares on the fill's token, or null when no view or the token is not held. */
-function targetTokenSize(
-  targetPosition: TargetConditionPositionView | undefined,
-  tokenId: string | undefined,
-): number | null {
-  if (!targetPosition || !tokenId) return null;
-  return (
-    targetPosition.tokens.find((t) => t.token_id === tokenId)?.size_shares ??
-    null
   );
 }
 

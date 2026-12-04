@@ -1117,11 +1117,6 @@ function createContainer(): Container {
 				const { startCopyTradeReconciler } = await import(
 					"@/bootstrap/copy-trade-reconciler"
 				);
-				const { bookRowFromPosition, createTargetFillBook } = await import(
-					"@/features/copy-trade/target-fill-book"
-				);
-				const { applyBookOnFetch, createBookFirstTargetReads } =
-					await import("@/features/copy-trade/target-book-reads");
 				const dataApiClient = new PolymarketDataApiClient();
 				const targetBookProvider = createPolymarketTargetBookProviderV1({
 					dataSource: dataApiClient,
@@ -1276,47 +1271,12 @@ function createContainer(): Container {
 								? { minEntryPrice: enumeratedTarget.minEntryPrice }
 								: {}),
 						});
-						// bug.5074 — one chain-fed target position book per chain source,
-						// owned by this closure (no registry, no global). It is fed by the
-						// source's own 60s positions walk and by fills the mirror already
-						// drained: zero new Data API calls, zero new RPC. Position-gap runs
-						// its own actor and never reads it. The book dies with the poll;
-						// the source drops a walk that finishes after `stop()`, so nothing
-						// is written after disposal.
-						const targetBook =
-							enumeratedTarget.sizingPolicyKind === "position_gap"
-								? undefined
-								: createTargetFillBook();
 						const source = createPolymarketChainActivitySource({
 							publicClient: chainPublicClient,
 							client: dataApiClient,
 							wallet: targetWallet,
 							logger: mirrorLogger,
 							metrics: noopMetrics,
-							...(targetBook
-								? {
-										onPositionsRefreshed: ({ positions, captured_ms }) => {
-											const now = Date.now();
-											const reconcile = targetBook.adoptSnapshot({
-												rows: positions.map(bookRowFromPosition),
-												captured_ms,
-												now_ms: now,
-											});
-											if (!reconcile) return;
-											mirrorLogger.info(
-												{
-													event: EVENT_NAMES.POLY_MIRROR_TARGET_BOOK_RECONCILE,
-													target_id: target.target_id,
-													billing_account_id: enumeratedTarget.billingAccountId,
-													snapshot_rows: positions.length,
-													walk_ms: now - captured_ms,
-													...reconcile,
-												},
-												"mirror target book: snapshot adopted",
-											);
-										},
-									}
-								: {}),
 						});
 
 						// The factory resolves the account venue on every dispatch, then
@@ -1790,33 +1750,6 @@ function createContainer(): Container {
 							};
 						};
 
-						// Apply every drained fill to the book right after `fetchSince` and
-						// before the per-fill loop, so no early return inside `processFill`
-						// can skip it. `viewAsOf` cuts at each deciding fill's chain key, so
-						// a later fill applied by an interleaved tick never leaks backwards.
-						// Position-gap returned above with its own actor, so the book exists.
-						if (!targetBook) {
-							throw new Error("target book missing for a mirror-poll target");
-						}
-						const mirrorSource = applyBookOnFetch(source, targetBook, Date.now);
-						// The book decides when it can answer as-of the deciding fill; any
-						// unavailable answer runs the existing per-fill Data API read,
-						// unchanged (fail closed: a failed read throws, never zero).
-						const bookFirstReads = createBookFirstTargetReads({
-							book: targetBook,
-							now_ms: Date.now,
-							readConditionFallback: async (conditionId) =>
-								targetConditionPositionFromDataApiPositions(
-									conditionId,
-									await getTargetConditionPositions(conditionId),
-								),
-							readPortfolioFallback: async () =>
-								(await getTargetPositions()).reduce(
-									(sum, position) => sum + Math.max(0, position.currentValue),
-									0,
-								),
-						});
-
 						let stopPoll: (() => void) | null = null;
 						try {
 							stopPoll = startMirrorPoll({
@@ -1825,7 +1758,7 @@ function createContainer(): Container {
 								assignmentId: `${enumeratedTarget.targetRowId}:${enumeratedTarget.mirrorActivatedAt.toISOString()}`,
 								isAssignmentCurrent,
 								target,
-								source: mirrorSource,
+								source,
 								ledger: orderLedger,
 								// One venue binding governs private facts, ledger stamp,
 								// placement, and terminal decision attribution for this tick.
@@ -1843,10 +1776,21 @@ function createContainer(): Container {
 									const executor = await getExecutor();
 									return executor.getMarketConstraints(tokenId);
 								},
-								getTargetConditionPosition:
-									bookFirstReads.getTargetConditionPosition,
-								getTargetPortfolioCurrentValue:
-									bookFirstReads.getTargetPortfolioCurrentValue,
+								getTargetConditionPosition: async (params) => {
+									const positions = await getTargetConditionPositions(
+										params.conditionId,
+									);
+									return targetConditionPositionFromDataApiPositions(
+										params.conditionId,
+										positions,
+									);
+								},
+								getTargetPortfolioCurrentValue: async () =>
+									(await getTargetPositions()).reduce(
+										(sum, position) =>
+											sum + Math.max(0, position.currentValue),
+										0,
+									),
 								getMirrorPortfolioSnapshot,
 								closePosition: async (params, mode) => {
 									const executor = await getExecutor(mode);

@@ -17,7 +17,6 @@ export {
   decodeOrderFilledForTarget,
   type PolymarketChainActivitySource,
   type PolymarketChainActivitySourceDeps,
-  type PositionsRefreshedSnapshot,
   WALLET_WATCH_CHAIN_METRICS,
 } from "./polymarket-chain-source";
 export {

@@ -13,8 +13,6 @@
  *   - CHAIN_TRANSPORT_IS_PUSH — the caller-supplied `publicClient` MUST use viem's `webSocket()` transport so `watchContractEvent` issues `eth_subscribe` (push, server-side filter). HTTP transport falls back to `eth_newFilter` + `eth_getFilterChanges` polling, which Alchemy garbage-collects and viem 2.39 does not recreate (bug.5051 — observed ~98% event miss rate). Same WSS client multiplexes all per-target subscriptions + `getBlock` lookups onto one connection.
  *   - METADATA_FROM_POSITIONS — `(condition_id, outcome, end_date)` is normally enriched from periodic `listAllUserPositions(wallet)` snapshots (paginated to exhaustion — bug.5055). A fill never waits for that full-wallet walk.
  *   - EXACT_TOKEN_METADATA_BACKSTOP — when the wallet position snapshot does not yet contain a just-filled token (or `/positions` is stalled/rate-limited), resolve that exact CLOB token through Gamma first. Results and in-flight work are coalesced per `(target wallet, token)` across tenant sources. Missing or ambiguous mappings still fail closed. Empty-outcome skip prevents wrong-leg mirroring on NegRisk multi-outcome markets.
- *   - WALLCLOCK_FILL_IS_MARKED (bug.5074) — a fill whose block time fell back to wall clock carries `attributes.observed_at_source = "wallclock"`; time-merging consumers treat it as unavailable and never refetch.
- *   - POSITIONS_WALK_FEEDS_ONE_CALLBACK (bug.5074) — each successful metadata walk (`cold_start`, `interval` and `cache_miss`) hands its rows (walk start time) to the injected `onPositionsRefreshed`; there is no second walk, and nothing is delivered after `stop()`. wallet-watch never imports copy-trade.
  * Side-effects: opens 2 viem RPC subscriptions; HTTPS GETs to data-api.polymarket.com on each metadata refresh; logger + metrics; periodic heartbeat info log.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md, work/items/task.5043, work/items/task.5042
  * @public
@@ -78,13 +76,6 @@ const EXACT_METADATA_CACHE_MAX_ENTRIES = 4096;
 /** Default heartbeat info-log cadence (ms). Loki absence-alert key. */
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000;
 
-/** One completed value-bearing positions walk, handed to the injected consumer. */
-export interface PositionsRefreshedSnapshot {
-  positions: PolymarketUserPosition[];
-  /** Walk START time (epoch ms); the rows are no older than this. */
-  captured_ms: number;
-}
-
 export interface PolymarketChainActivitySourceDeps {
   publicClient: PublicClient;
   /** Per-wallet Data-API client — used only for the `listUserPositions` enrichment cache. */
@@ -97,13 +88,6 @@ export interface PolymarketChainActivitySourceDeps {
   refreshAssetsIntervalMs?: number;
   /** Heartbeat info-log cadence (ms); 0 disables. Default 5 min. */
   heartbeatIntervalMs?: number;
-  /**
-   * Called once after each SUCCESSFUL metadata walk with its rows (bug.5074).
-   * Bootstrap injects the consumer, so wallet-watch never imports copy-trade
-   * and no second walk exists. Never called after `stop()`; a throw is logged
-   * and swallowed.
-   */
-  onPositionsRefreshed?: (snapshot: PositionsRefreshedSnapshot) => void;
 }
 
 export interface PolymarketChainActivitySource extends WalletActivitySource {
@@ -399,8 +383,6 @@ export function createPolymarketChainActivitySource(
         // more resolves through the exact-token Gamma backstop instead.
         const positions: PolymarketUserPosition[] =
           await deps.client.listPositiveValueUserPositions(deps.wallet);
-        // A walk that finishes after stop() writes nothing (NO_WRITE_AFTER_DISPOSAL).
-        if (stopped) return;
         for (const p of positions) {
           if (!p.asset || !p.conditionId) continue;
           tokenMeta.set(p.asset, {
@@ -423,20 +405,6 @@ export function createPolymarketChainActivitySource(
           Date.now() - start,
           { trigger }
         );
-        if (deps.onPositionsRefreshed) {
-          try {
-            deps.onPositionsRefreshed({ positions, captured_ms: start });
-          } catch (err) {
-            log.warn(
-              {
-                event: EVENT_NAMES.POLY_WALLET_WATCH_NORMALIZE_ERROR,
-                phase: "positions_refreshed_callback_threw",
-                err: err instanceof Error ? err.message : String(err),
-              },
-              "polymarket-chain-source: positions-refreshed callback threw"
-            );
-          }
-        }
       } catch (err) {
         log.warn(
           {
@@ -560,11 +528,6 @@ export function createPolymarketChainActivitySource(
         transaction_hash: decoded.txHash,
         log_index: decoded.logIndex,
         block_number: rawLog.blockNumber?.toString() ?? null,
-        // Block time was unavailable: `observed_at` is arrival time, an upper
-        // bound only. Consumers that merge by time must not trust it (bug.5074).
-        ...(fetchedBlockTs === null
-          ? { observed_at_source: "wallclock" as const }
-          : {}),
         ...(meta.endDate !== null ? { end_date: meta.endDate } : {}),
         ...(meta.title !== null ? { title: meta.title } : {}),
         ...(meta.slug !== null ? { slug: meta.slug } : {}),

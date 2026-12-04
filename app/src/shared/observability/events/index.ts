@@ -119,8 +119,6 @@ export const EVENT_NAMES = {
 	// Push-on-wake mirror dispatch (task.5017)
 	POLY_MIRROR_ASSIGNMENT_RETIRED: "poly.mirror.assignment_retired",
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",
-	// Chain-fed target position book (bug.5074): one line per adopted snapshot.
-	POLY_MIRROR_TARGET_BOOK_RECONCILE: "poly.mirror.target_book.reconcile",
 	POLY_WALLET_WATCH_WS_WAKE_CALLBACK_THREW:
 		"poly.wallet_watch.ws.wake_callback_threw",
 

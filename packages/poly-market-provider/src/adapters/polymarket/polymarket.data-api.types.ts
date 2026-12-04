@@ -96,8 +96,6 @@ export const PolymarketUserPositionSchema = z
     realizedPnl: z.coerce.number(),
     percentRealizedPnl: z.coerce.number().optional().default(0),
     curPrice: z.coerce.number(),
-    /** Epoch seconds of the token's latest trade (`last_event_at`); null/absent when the wire row omits it. */
-    lastEventAt: z.number().finite().nonnegative().nullable().optional(),
     redeemable: z.boolean().default(false),
     mergeable: z.boolean().default(false),
     title: z.string().optional().default(""),

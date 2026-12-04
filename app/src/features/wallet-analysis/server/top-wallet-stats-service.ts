@@ -40,10 +40,9 @@ import type {
   WalletTopTradersOutput,
 } from "@cogni/poly-ai-tools";
 import type { LoggerPort, MetricsPort } from "@cogni/poly-market-provider";
-import {
-  PolyDataApiRateLimitedError,
-  type PolymarketDataApiClient,
-  type PolymarketLeaderboardEntry,
+import type {
+  PolymarketDataApiClient,
+  PolymarketLeaderboardEntry,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import { and, asc, eq, notInArray } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -90,20 +89,15 @@ const TRADES_ENRICHMENT_LIMIT = 500;
 const DEFAULT_CONCURRENCY = 4;
 
 /**
- * Is this upstream error a rate limit? Typed, not textual: the Data-API client
- * throws `PolyDataApiRateLimitedError` (status 429) both for a real upstream
- * 429 and for a call skipped by its process-wide cooldown, so one check stops
- * the run on either. A false positive costs one cycle of enrichment freshness,
- * a false negative keeps spending a third party's rate-limit budget on calls
- * that cannot succeed. bug.5283, bug.5074.
+ * Is this upstream error a rate limit? Matches on the message because the
+ * Data-API client surfaces status in text (`Polymarket Data API error: 429 Too
+ * Many Requests (/trades)`) rather than a typed status field. Deliberately
+ * narrow — a false positive costs one cycle of enrichment freshness, a false
+ * negative keeps spending a third party's rate-limit budget on calls that
+ * cannot succeed. bug.5283.
  */
-export function isUpstreamRateLimit(err: unknown): boolean {
-  return (
-    err instanceof PolyDataApiRateLimitedError ||
-    (typeof err === "object" &&
-      err !== null &&
-      (err as { status?: unknown }).status === 429)
-  );
+export function isUpstreamRateLimit(message: string): boolean {
+  return /\b429\b|too many requests/i.test(message);
 }
 
 const WALLET_SHAPE = /^0x[a-fA-F0-9]{40}$/;
@@ -312,13 +306,12 @@ export async function runTopWalletStatsTick(
           enrichmentErrors += 1;
           numTradesByWallet.set(wallet, 0);
           const message = err instanceof Error ? err.message : String(err);
-          const isRateLimit = isUpstreamRateLimit(err);
-          if (isRateLimit) rateLimited = true;
+          if (isUpstreamRateLimit(message)) rateLimited = true;
           log.warn(
             {
               event: "poly.top-wallet-stats.enrichment_failed",
               wallet,
-              rate_limited: isRateLimit,
+              rate_limited: isUpstreamRateLimit(message),
               err: message,
             },
             "top-wallet-stats: /trades enrichment failed; numTrades persisted as 0"
