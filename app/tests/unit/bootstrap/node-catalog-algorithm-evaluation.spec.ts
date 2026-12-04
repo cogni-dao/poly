@@ -31,7 +31,7 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 		).toBe(true);
 	});
 
-	it("permits only read tools while the edo:write lock is off", () => {
+	it("permits only read tools plus the one offered EDO learning write", () => {
 		const contracts = new Map(
 			POLY_CORE_TOOL_BUNDLE.map((tool) => [tool.contract.name, tool.contract]),
 		);
@@ -39,9 +39,8 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 			(toolId) => contracts.get(toolId)?.effect === "state_change",
 		);
 
-		// The EDO write stays off this node until the admin turns on the edo:write lock.
-		expect(stateChanges).toEqual([]);
-		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).not.toContain(EDO_HYPOTHESIZE_NAME);
+		// Offered on purpose: the admin lock row for edo:write exists only while a graph offers it.
+		expect(stateChanges).toEqual([EDO_HYPOTHESIZE_NAME]);
 		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).not.toContain(
 			"core__work_item_transition",
 		);

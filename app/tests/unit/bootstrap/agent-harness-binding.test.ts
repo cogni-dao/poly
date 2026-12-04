@@ -52,8 +52,8 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     }
   });
 
-  it("gives poly-brain and poly-research only read_only tools, each resolvable in the node bundle (adoption audit)", () => {
-    for (const graph of ["poly-brain", "poly-research"]) {
+  it("gives poly-research only read_only tools, each resolvable in the node bundle (adoption audit)", () => {
+    for (const graph of ["poly-research"]) {
       const toolIds = POLY_NODE_LANGGRAPH_CATALOG[graph]?.toolIds ?? [];
       expect(toolIds.length, `${graph} tools`).toBeGreaterThan(0);
       for (const id of toolIds) {
@@ -77,7 +77,7 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
       cogni: "node-ai",
       "work-prioritizer": "prioritizer",
       "poly-algorithm-evaluation": "node-ai",
-      "poly-brain": undefined,
+      "poly-brain": "node-ai",
       "poly-research": undefined,
     });
   });
