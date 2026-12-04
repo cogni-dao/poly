@@ -193,15 +193,19 @@ export const POST = wrapRouteHandlerWithLogging(
         steps: 0,
       });
       // Without the cause, an onboarding failure on a fresh lane is
-      // undiagnosable from logs (task.1791071011). Log the truncated message
-      // only, never the error object: SDK errors can carry request headers.
+      // undiagnosable from logs (task.1791071011). Log only the first line of
+      // the message with URLs redacted, never the error object: SDK and viem
+      // errors carry request headers and the RPC URL, which can embed a key.
       ctx.log.error(
         {
           billing_account_id: account.id,
           connection_id: connectionId,
           errorCode: "unknown_error",
           err_class: err instanceof Error ? err.constructor.name : typeof err,
-          err: (err instanceof Error ? err.message : String(err)).slice(0, 500),
+          err: (err instanceof Error ? err.message : String(err))
+            .split("\n", 1)[0]
+            ?.replace(/https?:\/\/\S+/g, "<url>")
+            .slice(0, 300),
         },
         "poly.wallet.enable_trading.error"
       );
