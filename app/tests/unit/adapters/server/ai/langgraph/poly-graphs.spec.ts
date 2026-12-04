@@ -160,10 +160,11 @@ async function run(
 }
 
 describe("Poly's own graphs on the shared provider", () => {
-  it("poly-brain runs, is offered web search and the account read, and executes a search through the guard", async () => {
+  it("poly-brain runs, is offered only the bound evidence tools (here web search; the account read is no longer allowlisted), and executes a search through the guard", async () => {
     const result = await run("poly-brain", { callSearch: true });
     expect(result.final.ok).toBe(true);
-    expect([...result.offered].sort()).toEqual([ACCOUNT, SEARCH].sort());
+    expect(result.offered).toEqual([SEARCH]);
+    expect(result.offered).not.toContain(ACCOUNT);
     expect(result.searches).toEqual(["who leads the market"]);
     expect(result.modelCalls).toBe(2);
   });

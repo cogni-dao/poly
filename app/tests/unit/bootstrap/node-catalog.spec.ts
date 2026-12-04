@@ -17,12 +17,14 @@
  */
 
 import {
-  CORE_TOOL_BUNDLE,
+  GET_CURRENT_TIME_NAME,
+  KNOWLEDGE_READ_NAME,
+  KNOWLEDGE_SEARCH_NAME,
   WEB_SEARCH_NAME,
+  WORK_ITEM_QUERY_NAME,
   WORK_ITEM_READ_NAME,
 } from "@cogni/ai-tools";
 import { SHARED_LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
-import { POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME } from "@cogni/poly-graphs";
 import { WORK_ITEM_UPDATE_NAME } from "@cogni/shared-ai-tools";
 import { describe, expect, it } from "vitest";
 
@@ -79,10 +81,14 @@ describe("this node's langgraph catalog", () => {
     expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.principal).toBeUndefined();
   });
 
-  it("allowlists exactly web search and the one account-read capability", () => {
+  it("allowlists evidence reads this node can resolve; EDO and repo tools stay off until their locks and pod checkout exist", () => {
     expect(POLY_BRAIN_NODE_TOOL_IDS).toEqual([
+      GET_CURRENT_TIME_NAME,
+      KNOWLEDGE_SEARCH_NAME,
+      KNOWLEDGE_READ_NAME,
+      WORK_ITEM_QUERY_NAME,
       WEB_SEARCH_NAME,
-      POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
+      "core__goal_progress",
     ]);
     expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.toolIds).toEqual(
       POLY_BRAIN_NODE_TOOL_IDS
@@ -92,11 +98,9 @@ describe("this node's langgraph catalog", () => {
   it("allowlists only tools the node bundle can actually resolve", () => {
     // The provider logs "Tool not found in toolSource; graph misconfigured" per
     // unresolvable id and then hands the model a tool list it cannot use. This
-    // is exactly why `POLY_BRAIN_TOOL_IDS` from @cogni/poly-graphs is NOT reused
-    // here: it names POLY_TOOL_BUNDLE tools that need a container-level
-    // dataApiClient binding (container.ts is port-frozen P0).
+    // is why runtime policy is verified against the actual node bundles.
     const resolvable = new Set(
-      [...CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map(
+      [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map(
         (bound) => bound.contract.name
       )
     );
@@ -105,20 +109,29 @@ describe("this node's langgraph catalog", () => {
     }
   });
 
-  it("grants poly-brain no write-capable tool", () => {
-    // NO_WRITE_SCOPE: story.5006 adds no write capability, and
-    // `core__poly_place_trade` has been unbound since bug.0319.
+  it("grants no write (the EDO lock is off) and no trade or policy capability", () => {
     const byId = new Map(
-      [...CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map((bound) => [
+      [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map((bound) => [
         bound.contract.name,
         bound.contract,
       ])
     );
-    for (const toolId of POLY_BRAIN_NODE_TOOL_IDS) {
-      expect(byId.get(toolId)?.effect).toBe("read_only");
-    }
+    const writeTools = POLY_BRAIN_NODE_TOOL_IDS.filter(
+      (toolId) => byId.get(toolId)?.effect === "state_change"
+    );
+    // core__edo_hypothesize returns once the node admin turns on the edo:write lock.
+    expect(writeTools).toEqual([]);
+    expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__edo_hypothesize");
+    expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__knowledge_write");
+    expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain(
+      "core__work_item_transition"
+    );
+    expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__schedule_manage");
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__poly_place_trade");
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__poly_cancel_order");
+    expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain(
+      "core__poly_account_copy_trade_orders"
+    );
   });
 
   // task.0086: the shared work-prioritizer writes only through core__work_item_update, guarded only
