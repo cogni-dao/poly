@@ -76,12 +76,12 @@ describe("this node's langgraph catalog", () => {
     expect(entry?.graphFactory).toBeTypeOf("function");
     expect(entry?.toolIds).toEqual(POLY_RESEARCH_NODE_TOOL_IDS);
     expect(POLY_RESEARCH_NODE_TOOL_IDS).toEqual([WEB_SEARCH_NAME]);
-    // Neither of Poly's graphs names a principal: every tool they offer is read_only.
+    // poly-research offers only read_only tools and names no principal; poly-brain offers the EDO write and runs as node-ai.
     expect(entry?.principal).toBeUndefined();
-    expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.principal).toBeUndefined();
+    expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.principal).toBe("node-ai");
   });
 
-  it("allowlists evidence reads this node can resolve; EDO and repo tools stay off until their locks and pod checkout exist", () => {
+  it("allowlists evidence reads, the KPI read and the offered EDO write; repo tools stay off (they fail in the pod)", () => {
     expect(POLY_BRAIN_NODE_TOOL_IDS).toEqual([
       GET_CURRENT_TIME_NAME,
       KNOWLEDGE_SEARCH_NAME,
@@ -89,6 +89,7 @@ describe("this node's langgraph catalog", () => {
       WORK_ITEM_QUERY_NAME,
       WEB_SEARCH_NAME,
       "core__goal_progress",
+      "core__edo_hypothesize",
     ]);
     expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.toolIds).toEqual(
       POLY_BRAIN_NODE_TOOL_IDS
@@ -109,7 +110,7 @@ describe("this node's langgraph catalog", () => {
     }
   });
 
-  it("grants no write (the EDO lock is off) and no trade or policy capability", () => {
+  it("grants exactly one bounded write and no trade or policy capability", () => {
     const byId = new Map(
       [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map((bound) => [
         bound.contract.name,
@@ -119,9 +120,7 @@ describe("this node's langgraph catalog", () => {
     const writeTools = POLY_BRAIN_NODE_TOOL_IDS.filter(
       (toolId) => byId.get(toolId)?.effect === "state_change"
     );
-    // core__edo_hypothesize returns once the node admin turns on the edo:write lock.
-    expect(writeTools).toEqual([]);
-    expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__edo_hypothesize");
+    expect(writeTools).toEqual(["core__edo_hypothesize"]);
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__knowledge_write");
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain(
       "core__work_item_transition"

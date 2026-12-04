@@ -61,9 +61,10 @@ import {
 } from "@cogni/poly-graphs";
 
 /**
- * poly-brain (strategy review) on this node: evidence reads only. core__edo_hypothesize
- * stays off until the admin turns on the edo:write lock; core__repo_* fail inside the pod
- * (see the algorithm-evaluation notes below); core__goal_progress is the node-scoped KPI read.
+ * poly-brain (strategy review) on this node: evidence reads, the node-scoped KPI read and
+ * the one EDO learning write. core__edo_hypothesize stays offered so its edo:write lock
+ * row appears in /admin AI access (see POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS);
+ * core__repo_* fail inside the pod.
  */
 export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
   GET_CURRENT_TIME_NAME,
@@ -72,6 +73,7 @@ export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
   WORK_ITEM_QUERY_NAME,
   WEB_SEARCH_NAME,
   "core__goal_progress",
+  "core__edo_hypothesize",
 ];
 
 /**
@@ -99,16 +101,13 @@ export const POLY_GOAL_KPI_READ_TOOL_IDS: readonly string[] = [
  * change is the typed EDO learning write; it has no operational mutation.
  */
 export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
-  // core__edo_hypothesize requires the node lock `edo:write` ("Log decisions and what
-  // happened"). Until a node admin turns it on for node-ai in /admin AI access, offering it
-  // denies the whole run before any model call (candidate run 6738a502:
-  // agent_tool.authz deny not_offered:no_role). The graph then reports persistence as a
-  // typed GAP; re-add the tool once the lock is on.
-  // core__repo_* fail inside the pod (candidate run 09f68006: `git -C /app ls-files`
-  // "not a git repository"), so the graph reports a repository_unavailable gap instead.
-  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter(
-    (id) => id !== "core__edo_hypothesize" && !id.startsWith("core__repo_")
-  ),
+  // core__edo_hypothesize requires the node lock `edo:write`. It stays OFFERED: the
+  // /admin AI-access page lists a lock row only for scopes a principal's graphs offer, so
+  // removing the tool hides the switch. Until the admin turns the row On, each run ends
+  // cleanly as agent_run.denied (designed; langgraph-graphs 0.14.0).
+  // core__repo_* fail inside the pod (`git -C /app ls-files`: not a git repository), so
+  // the graph reports a repository_unavailable gap instead.
+  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter((id) => !id.startsWith("core__repo_")),
   ...POLY_GOAL_KPI_READ_TOOL_IDS,
 ];
 
@@ -144,6 +143,8 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
     displayName: "Poly Brain",
     description:
       "Recurring DAO-objective reviewer that compares evidence-backed ethical-profit directions, persists one hypothesis, and proposes one next experiment",
+    // Seeded internal principal: the EDO write is not read_only (migration 0092).
+    principal: "node-ai",
     duty: {
       purpose: "poly-strategy-review",
       serves:
