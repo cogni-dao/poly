@@ -36,6 +36,9 @@ node_local:
   # story.5137: each node declares its own workloads (host, size); never fork-synced.
   - ".cogni/workloads/**"
   - ".cogni/persona/**"
+  # Poly validates against its own hub guide and live-money candidate flagship
+  # (task.1791071011); a template sync must not repoint this trigger.
+  - ".claude/skills/validate-candidate/**"
   # Spawned-node secret names, targets, and OpenBao paths are node identity.
   - "k8s/external-secrets/**"
   # The repo's front page — the same call as `tailwind.css` above, for the same reason.

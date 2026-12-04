@@ -7,7 +7,9 @@ description: Validate a flighted PR on candidate. Use after candidate-flight suc
 
 This file is only the trigger. The knowledge hub is the authoritative, refinable contract.
 
-Read these operator-owned entries with the separate `COGNI_OPERATOR_NODE_API_KEY`, then follow them:
-- `GET https://cognidao.org/api/v1/knowledge/validate-candidate`
+Read this poly-owned entry with `COGNI_NODE_API_KEY`, then follow it:
+- `GET https://poly.cognidao.org/api/v1/knowledge/validate-candidate`
+
+It cites the poly live-proof guide, `poly-candidate-validation`. Read that too.
 
 Do not reconstruct or preserve a fallback copy in this repository.
