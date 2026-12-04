@@ -237,6 +237,24 @@ export function setBuildInfo(version: string, commitSha: string) {
 }
 
 // =============================================================================
+// Poly mirror coverage canary (task.1791071017)
+// =============================================================================
+
+/** Share of a target's closed-hour Data API trades that produced a mirror decision, per (tenant, target, policy). Set once an hour; absent while the hour is unreadable. */
+export const polyMirrorChainCoverageRatio = getOrCreateGauge(
+  "poly_mirror_chain_coverage_ratio",
+  "Share of the target's last closed hour of Data API trades with a mirror decision (tenant = billing account prefix)",
+  ["tenant", "target", "policy"] as const
+);
+
+/** Undecided target txs (of at most 20 receipts read) whose OrderFilled emitter is outside the exchange registry. */
+export const polyMirrorChainUnknownExchange = getOrCreateGauge(
+  "poly_mirror_chain_unknown_exchange",
+  "Undecided target txs in the last closed hour emitted by an address outside the exchange registry",
+  ["target"] as const
+);
+
+// =============================================================================
 // BYO-AI Auth Metrics (alertable — critical auth path)
 // =============================================================================
 
