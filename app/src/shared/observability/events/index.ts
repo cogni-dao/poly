@@ -54,6 +54,12 @@ export const EVENT_NAMES = {
 	POLY_MARKET_PROTOCOL_LOOKUP_FAILED: "poly.market_protocol.lookup_failed",
 	// The market `v` and the trading token's id shape disagree; the placement fails closed.
 	POLY_MARKET_PROTOCOL_MISMATCH: "poly.market_protocol.protocol_mismatch",
+	// V2_PLACEMENT_SWITCH (bug.5080): `POLY_V2_PLACEMENT_ENABLED` value, logged once at boot.
+	POLY_V2_PLACEMENT_SWITCH: "poly.v2_placement.switch",
+	// SDK auto-approval (bug.5080): the `@polymarket/client` signer was asked to sign an approve / setApprovalForAll / other non-order operation. The SDK retries a rejected order after an UNLIMITED approval and has no option to disable it.
+	POLY_CLOB_SDK_APPROVAL_SIGNED: "poly.clob.sdk_approval_signed",
+	// REDEEM_PROTOCOL_GATE (bug.5080): a CTF redeem path skipped a Protocol V2 condition (`reason: protocol_v2_redeem_deferred`) until task.1791071016.
+	POLY_REDEEM_V2_DEFERRED: "poly.redeem.protocol_v2_deferred",
 	// Reconciler skipped an account with no buildable executor (bug.5050): one per account per tick.
 	POLY_MIRROR_RECONCILE_ACCOUNT_UNAVAILABLE:
 		"poly.mirror.reconcile.account_unavailable",

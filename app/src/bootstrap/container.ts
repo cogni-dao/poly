@@ -202,6 +202,7 @@ import {
 	getPaperVenue,
 	readPaperAuthoritativeHoldings,
 } from "@/bootstrap/poly-execution-venue";
+import { getPolyOrderRoutingConfig } from "@/bootstrap/poly-order-routing";
 import {
 	getPolyTraderWalletAdapter,
 	WalletAdapterUnconfiguredError,
@@ -969,6 +970,10 @@ function createContainer(): Container {
 	// executor construction sites read paper facts the same way.
 	const paperPortfolio = getPaperPortfolio();
 
+	// One order-routing config object for every executor factory and the mirror
+	// pipeline (bug.5080); the routes read the same object.
+	const orderRouting = getPolyOrderRoutingConfig();
+
 	// Per-tenant trade-executor factory. Lazily constructs a
 	// `PolyTradeExecutor` for a given `billingAccountId` and dispatches it to the
 	// venue that account's `poly_wallet_connections.kind` names
@@ -1000,12 +1005,21 @@ function createContainer(): Container {
 				throw err;
 			}
 		})();
+		// V2_PLACEMENT_SWITCH (bug.5080): the lane's value is visible in Loki at boot.
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_V2_PLACEMENT_SWITCH,
+				poly_v2_placement_enabled: orderRouting.v2PlacementEnabled,
+			},
+			`poly V2 placement ${orderRouting.v2PlacementEnabled ? "ENABLED" : "DISABLED for new opening orders (POLY_V2_PLACEMENT_ENABLED=false)"}`,
+		);
 		return createPolyTradeExecutorFactory({
 			...(walletPort ? { walletPort } : {}),
 			logger: log,
 			metrics: noopMetricsForExecutor,
 			polygonRpcUrl: env.POLYGON_RPC_URL,
 			paperSidecarUrl: env.PAPER_SIDECAR_URL,
+			orderRouting,
 			resolveExecutionVenue: executionVenueResolver,
 			paperVenue: getPaperVenue(),
 			// The paper venue's position reads, backed by the migration-0083 fact
@@ -1824,6 +1838,7 @@ function createContainer(): Container {
 								targetRowId: enumeratedTarget.targetRowId,
 								assignmentId: `${enumeratedTarget.targetRowId}:${enumeratedTarget.mirrorActivatedAt.toISOString()}`,
 								isAssignmentCurrent,
+								orderRouting,
 								target,
 								source: mirrorSource,
 								ledger: orderLedger,

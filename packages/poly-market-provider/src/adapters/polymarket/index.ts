@@ -28,6 +28,7 @@ export {
   classifyClientError,
   classifyClobFailure,
   coerceNegRiskApiValue,
+  conditionIdFromIntent,
   extractClobPlacedOrderId,
   installClobSdkDiagnosticSuppression,
   mapOpenOrderToReceipt,

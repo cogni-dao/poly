@@ -36,6 +36,9 @@ const buyFill: Fill = {
 		asset: "token-1",
 		condition_id: "condition",
 		end_date: "2027-10-07T00:00:00.000Z",
+		// A chain fill carries its emitter (bug.5079); the pipeline needs it (bug.5080).
+		exchange: "0xe111180000d2663c0091e4f400237545b87b996b",
+		protocol: "ctf",
 	},
 };
 
@@ -212,6 +215,7 @@ function commonDeps(
 			currentValueUsdc: 100,
 			positions: [],
 		}),
+		orderRouting: { v2PlacementEnabled: true },
 	};
 }
 

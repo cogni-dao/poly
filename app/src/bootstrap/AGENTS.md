@@ -79,7 +79,9 @@ operator dependency-cruiser rules do not run in this repository.
   - `RateLimitBypassConfig` - Test bypass config type (from `http/wrapPublicRoute`)
   - `TokenBucketRateLimiter`, `publicApiLimiter`, `extractClientIp` - Rate limiting utilities (from `http/`)
   - `createPolyWalletResetStateAdapter()` - RLS-scoped wallet-reset state adapter factory
-- **Env/Config keys:** none (uses `@/shared/env`)
+  - `getPolyOrderRoutingConfig()` (`poly-order-routing.ts`) - The ONE order-routing config object (`{ v2PlacementEnabled }`, from `POLY_V2_PLACEMENT_ENABLED`); the container, wallet-refresh route and manual-close route pass it as the required `orderRouting` dep of the executor factory, and the container passes it to the mirror pipeline (bug.5080)
+  - `auditSdkSigner(signer, log, context)` (`capabilities/poly-sdk-signer-audit.ts`) - Wraps the `Signer` handed to `@polymarket/client`; logs `poly.clob.sdk_approval_signed` for every approve / setApprovalForAll / Batch / non-order typed data the SDK's un-disableable auto-approval asks it to sign; POLY_1271 orders (`TypedDataSign` wrapping `Order`) stay quiet (bug.5080)
+- **Env/Config keys:** `POLY_V2_PLACEMENT_ENABLED` (plain flag in `.cogni/workloads/poly.yaml`, default true; gates NEW V2 BUYs only), otherwise none (uses `@/shared/env`)
 - **Files considered API:** `container.ts`, `graph-executor.factory.ts`, `agent-discovery.ts`, `identity.ts`, `http/index.ts`, `http/wrapPublicRoute.ts`, `http/rateLimiter.ts`
 
 **Subdirectories:**

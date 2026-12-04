@@ -62,6 +62,9 @@ function chainFill(over: {
 			transaction_hash: `0x${over.block}`,
 			log_index: 0,
 			block_number: String(over.block),
+			// A chain fill carries its emitter (bug.5079); the pipeline needs it (bug.5080).
+			exchange: "0xe111180000d2663c0091e4f400237545b87b996b",
+			protocol: "ctf",
 		},
 	};
 }
@@ -155,6 +158,7 @@ function harness(args: {
 				currentValueUsdc: 100,
 				positions: [],
 			}),
+			orderRouting: { v2PlacementEnabled: true },
 		});
 	const decisionLog = (fill_id: string) =>
 		logs.find(

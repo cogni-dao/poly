@@ -25,6 +25,9 @@ containers:
       # bug.5078: the repository whose pull requests are code deliverables for the work-item status gates. Pinned so prod
       # does not accept a PR of any github.com repo and the GitHub read stays bounded to one repository.
       WORK_ITEMS_PR_REPO: "cogni-dao/poly"
+      # bug.5080 V2_PLACEMENT_SWITCH: "false" stops NEW orders on Polymarket Protocol V2 markets (mirror BUYs, position-gap BUYs).
+      # Closes, exits and SELL-to-close on held V2 positions always run. A plain mode flag, not a secret. Empty reads as "true".
+      POLY_V2_PLACEMENT_ENABLED: "true"
       # Trusted coding audience (story.0090, hub `node-sandbox-design`): exact authenticated Poly user UUIDs of the callers
       # allowed to use shared Cogni coding (union list; the node-ai `sandbox:exec` role still has to be On, and the
       # sandbox, SANDBOX_EXECD_TOKEN, NODE_AI_OPERATOR_KEY and COGNI_OPERATOR_URL must exist on the lane).

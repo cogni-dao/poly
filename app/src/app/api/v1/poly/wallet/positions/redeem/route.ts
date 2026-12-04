@@ -15,6 +15,7 @@
 
 import { toUserId } from "@cogni/ids";
 import {
+  ledgerFromPositionId,
   normalizePolygonConditionId,
   PolymarketDataApiClient,
 } from "@cogni/poly-market-provider/adapters/polymarket";
@@ -34,6 +35,7 @@ import { resolveRedeemCandidatesForCondition } from "@/features/redeem";
 import { mirrorRedeemLifecycleToLedger } from "@/features/redeem/mirror-ledger-lifecycle";
 import { invalidateWalletAnalysisCaches } from "@/features/wallet-analysis/server/wallet-analysis-service";
 import { serverEnv } from "@/shared/env/server-env";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 export const dynamic = "force-dynamic";
 
@@ -77,6 +79,28 @@ export const POST = wrapRouteHandlerWithLogging(
       return NextResponse.json(
         { error: "invalid_condition_id" },
         { status: 400 }
+      );
+    }
+
+    // REDEEM_PROTOCOL_GATE (bug.5080): CTF redeem code never handles a Protocol V2
+    // condition. A V2 ConditionId is bytes31 right-padded with a zero byte and its
+    // position id is `(conditionId31 << 8) | outcomeIndex`, so the condition id
+    // read as a uint256 carries the same PositionManager layout as its position
+    // ids (zero calls). Skip before any pipeline read or CTF multicall; the
+    // lifecycle keeps no `unknown` outcome row. task.1791071016 replaces this.
+    if (ledgerFromPositionId(BigInt(conditionId)) === "pm_v2") {
+      ctx.log.info(
+        {
+          event: EVENT_NAMES.POLY_REDEEM_V2_DEFERRED,
+          reason: "protocol_v2_redeem_deferred",
+          condition_id: conditionId,
+          surface: "owner_redeem_route",
+        },
+        "manual redeem skipped: Protocol V2 condition (no CTF redeem path)"
+      );
+      return NextResponse.json(
+        { error: "not_redeemable", reason: "protocol_v2_redeem_deferred" },
+        { status: 409 }
       );
     }
 

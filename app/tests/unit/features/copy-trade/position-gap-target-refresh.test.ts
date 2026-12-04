@@ -345,6 +345,17 @@ describe("buildPositionGapBuyIntent", () => {
 				"invalid amount for a marketable BUY order ($0.22729), min size: $1 (https://clob.polymarket.com/order)",
 			),
 		).toBe("below_min_order_size");
+		// bug.5080 — adapter refusals raised before any venue call: no order exists.
+		expect(
+			recoverableHardClobRejectionCode(
+				'PolymarketClobAdapter.placeOrder: CLOB rejected order (error_code=protocol_v2_placement_disabled, response_keys=[], reason="protocol_v2_placement_disabled", clob_error="POLY_V2_PLACEMENT_ENABLED=false")',
+			),
+		).toBe("protocol_v2_placement_disabled");
+		expect(
+			recoverableHardClobRejectionCode(
+				'PolymarketClobAdapter.placeOrder: CLOB rejected order (error_code=protocol_unavailable, response_keys=[], reason="protocol_unavailable", clob_error="lookup_failed")',
+			),
+		).toBe("protocol_unavailable");
 		expect(
 			recoverableHardClobRejectionCode(
 				"PolymarketClobAdapter.placeOrder: CLOB rejected order (error_code=insufficient_allowance)",
