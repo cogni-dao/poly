@@ -673,6 +673,13 @@
       "when": 1796092652000,
       "tag": "0095_target_min_entry_price",
       "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "7",
+      "when": 1796422432687,
+      "tag": "0096_position_gap_cohorts_token_idx",
+      "breakpoints": true
     }
   ]
 }
