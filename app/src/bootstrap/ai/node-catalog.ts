@@ -84,7 +84,12 @@ export const POLY_GOAL_KPI_READ_TOOL_IDS: readonly string[] = [
  * change is the typed EDO learning write; it has no operational mutation.
  */
 export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
-  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS,
+  // core__edo_hypothesize requires the node lock `edo:write` ("Log decisions and what
+  // happened"). Until a node admin turns it on for node-ai in /admin AI access, offering it
+  // denies the whole run before any model call (candidate run 6738a502:
+  // agent_tool.authz deny not_offered:no_role). The graph then reports persistence as a
+  // typed GAP; re-add the tool once the lock is on.
+  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter((id) => id !== "core__edo_hypothesize"),
   ...POLY_GOAL_KPI_READ_TOOL_IDS,
 ];
 
