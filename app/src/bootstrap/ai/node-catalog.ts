@@ -36,13 +36,9 @@
  */
 
 import {
-  EDO_HYPOTHESIZE_NAME,
   GET_CURRENT_TIME_NAME,
   KNOWLEDGE_READ_NAME,
   KNOWLEDGE_SEARCH_NAME,
-  REPO_LIST_NAME,
-  REPO_OPEN_NAME,
-  REPO_SEARCH_NAME,
   WEB_SEARCH_NAME,
   WORK_ITEM_QUERY_NAME,
 } from "@cogni/ai-tools";
@@ -64,16 +60,18 @@ import {
   POLY_RESEARCH_GRAPH_NAME,
 } from "@cogni/poly-graphs";
 
+/**
+ * poly-brain (strategy review) on this node: evidence reads only. core__edo_hypothesize
+ * stays off until the admin turns on the edo:write lock; core__repo_* fail inside the pod
+ * (see the algorithm-evaluation notes below); core__goal_progress is the node-scoped KPI read.
+ */
 export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
   GET_CURRENT_TIME_NAME,
   KNOWLEDGE_SEARCH_NAME,
   KNOWLEDGE_READ_NAME,
   WORK_ITEM_QUERY_NAME,
-  REPO_LIST_NAME,
-  REPO_SEARCH_NAME,
-  REPO_OPEN_NAME,
   WEB_SEARCH_NAME,
-  EDO_HYPOTHESIZE_NAME,
+  "core__goal_progress",
 ];
 
 /**
@@ -146,6 +144,15 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
     displayName: "Poly Brain",
     description:
       "Recurring DAO-objective reviewer that compares evidence-backed ethical-profit directions, persists one hypothesis, and proposes one next experiment",
+    duty: {
+      purpose: "poly-strategy-review",
+      serves:
+        "goal-dao-profit: Poly learns which ethical profit strategy to test next",
+      neededWhen:
+        "a goal KPI reads behind or new strategy evidence (knowledge, work items, outcomes) has landed since the last review",
+      instruction:
+        "Scheduled strategy review for the Poly DAO objective. Follow your lean review: anchor time, quote the goal KPIs, recall mission and strategy knowledge, read the backlog, compare two to four directions, select one falsifiable experiment, persist or reuse one hypothesis. No human will read this run live; finish with the typed review.",
+    },
     toolIds: POLY_BRAIN_NODE_TOOL_IDS,
     graphFactory: createPolyBrainGraph as CreateGraphFn,
   },

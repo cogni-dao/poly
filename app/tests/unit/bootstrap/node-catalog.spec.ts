@@ -17,7 +17,6 @@
  */
 
 import {
-  CORE_TOOL_BUNDLE,
   GET_CURRENT_TIME_NAME,
   KNOWLEDGE_READ_NAME,
   KNOWLEDGE_SEARCH_NAME,
@@ -26,7 +25,6 @@ import {
   WORK_ITEM_READ_NAME,
 } from "@cogni/ai-tools";
 import { SHARED_LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
-import { POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME } from "@cogni/poly-graphs";
 import { WORK_ITEM_UPDATE_NAME } from "@cogni/shared-ai-tools";
 import { describe, expect, it } from "vitest";
 
@@ -89,11 +87,8 @@ describe("this node's langgraph catalog", () => {
       KNOWLEDGE_SEARCH_NAME,
       KNOWLEDGE_READ_NAME,
       WORK_ITEM_QUERY_NAME,
-      REPO_LIST_NAME,
-      REPO_SEARCH_NAME,
-      REPO_OPEN_NAME,
       WEB_SEARCH_NAME,
-      EDO_HYPOTHESIZE_NAME,
+      "core__goal_progress",
     ]);
     expect(POLY_NODE_LANGGRAPH_CATALOG[POLY_BRAIN]?.toolIds).toEqual(
       POLY_BRAIN_NODE_TOOL_IDS
@@ -105,7 +100,7 @@ describe("this node's langgraph catalog", () => {
     // unresolvable id and then hands the model a tool list it cannot use. This
     // is why runtime policy is verified against the actual node bundles.
     const resolvable = new Set(
-      [...CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map(
+      [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map(
         (bound) => bound.contract.name
       )
     );
@@ -116,7 +111,7 @@ describe("this node's langgraph catalog", () => {
 
   it("grants exactly one bounded write and no trade or policy capability", () => {
     const byId = new Map(
-      [...CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map((bound) => [
+      [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map((bound) => [
         bound.contract.name,
         bound.contract,
       ])
