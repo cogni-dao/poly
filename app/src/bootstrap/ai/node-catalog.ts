@@ -89,7 +89,11 @@ export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
   // denies the whole run before any model call (candidate run 6738a502:
   // agent_tool.authz deny not_offered:no_role). The graph then reports persistence as a
   // typed GAP; re-add the tool once the lock is on.
-  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter((id) => id !== "core__edo_hypothesize"),
+  // core__repo_* fail inside the pod (candidate run 09f68006: `git -C /app ls-files`
+  // "not a git repository"), so the graph reports a repository_unavailable gap instead.
+  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter(
+    (id) => id !== "core__edo_hypothesize" && !id.startsWith("core__repo_")
+  ),
   ...POLY_GOAL_KPI_READ_TOOL_IDS,
 ];
 

@@ -49,6 +49,7 @@ export const PolyAlgorithmGapSchema = z.object({
 		"edo_attribution_unstamped",
 		"edo_retry_idempotency_unproven",
 		"persistence_failed",
+		"repository_unavailable",
 	]),
 	requiredFact: z.string().min(1),
 	reason: z.string().min(1),
@@ -110,12 +111,17 @@ export const PolyAlgorithmEvaluationReportSchema = z
 		const repositoryEvidence = report.evidence.filter(
 			(item) => item.source === "repository",
 		);
-		if (repositoryEvidence.length === 0) {
+		// Deployed pods may bind no working repo tool (COGNI_REPO_PATH is not a git
+		// checkout there). Missing repository evidence is then a typed gap, never silence.
+		if (
+			repositoryEvidence.length === 0 &&
+			!report.gaps.some((gap) => gap.code === "repository_unavailable")
+		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["evidence"],
 				message:
-					"Algorithm evaluation requires SHA-stamped repository evidence",
+					"Algorithm evaluation requires SHA-stamped repository evidence or a repository_unavailable gap",
 			});
 		}
 		for (const [index, evidence] of report.evidence.entries()) {
