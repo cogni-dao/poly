@@ -78,7 +78,11 @@ import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
 import { noopMetrics as noopMetricsForExecutor } from "@cogni/poly-market-provider";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
-import type { WorkItemCommandPort, WorkItemQueryPort } from "@cogni/work-items";
+import type {
+	WorkItemArtifactDeps,
+	WorkItemCommandPort,
+	WorkItemQueryPort,
+} from "@cogni/work-items";
 import {
 	Client as TemporalClient,
 	Connection as TemporalConnection,
@@ -324,6 +328,8 @@ export interface Container {
 	workItemCommand: WorkItemCommandPort;
 	/** Extended CRUD surface used by the authenticated work-item HTTP API. */
 	doltgresWorkItems: WorkItemsDoltgresPort;
+	/** Review and validation artifacts of work items (task.0028, bug.5077): the item store and the insert-only artifact store. Undefined when DOLTGRES_URL is unset. */
+	workItemArtifacts: WorkItemArtifactDeps | undefined;
 	/** Run event streaming — publish/subscribe via Redis Streams */
 	runStream: RunStreamPort;
 	/** Node-level event streaming — undefined when REDIS_URL not set */
@@ -2488,6 +2494,7 @@ function createContainer(): Container {
 	let edoCapability: EdoCapability;
 	let knowledgeContributionService: ContributionService | undefined;
 	let knowledgeStorePort: KnowledgeStorePort | undefined;
+	let workItemArtifacts: WorkItemArtifactDeps | undefined;
 	// story.0033: the work-items `moves` ports over this node's metrics service.
 	// `goalMetrics` and `knowledgeStorePort` are assigned below and read only at call time.
 	const moveMetrics = createMoveMetricPorts(
@@ -2518,8 +2525,21 @@ function createContainer(): Container {
 				entryResolver: createDoltgresEntryResolver(doltClient),
 				// story.0033: a `moves` entry pins the metric's latest good observation as its baseline.
 				metricBaseline: moveMetrics.baselines,
+				// bug.5077: the story needs_validation gate accepts a build artifact only from this hub's own origin.
+				...(env.APP_BASE_URL
+					? { hubOrigin: new URL(env.APP_BASE_URL).origin }
+					: {}),
 			},
 		);
+		// bug.5077: the artifacts route and the status-move gate share the content adapter's insert-only store.
+		workItemArtifacts = workItemAdapter.artifacts
+			? {
+					items: workItemAdapter,
+					artifacts: workItemAdapter.artifacts,
+					// A build subject names its origin; only this hub's own is accepted.
+					ownOrigin: env.APP_BASE_URL,
+				}
+			: undefined;
 		const createKnowledgeBranchClient = () => buildDoltgresClient({
 			connectionString: doltgresUrl,
 			applicationName: `cogni_knowledge_branch_${env.SERVICE_NAME ?? "app"}`,
@@ -2853,6 +2873,7 @@ function createContainer(): Container {
 		workItemQuery: workItemAdapter,
 		workItemCommand,
 		doltgresWorkItems: workItemAdapter,
+		workItemArtifacts,
 		runStream,
 		nodeStream,
 		get webhookRegistrations() {

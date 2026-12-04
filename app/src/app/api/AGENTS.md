@@ -70,6 +70,7 @@ routes direct adapter, persistence or feature-policy ownership.
   - `/api/v1/work/board` [GET] - first page (≤20) of each visible status column in one composed read; auth + logging + the published `handleWorkBoardRequest`; column cursors continue through `/summaries` (task.0056)
   - `/api/v1/work/items` [GET, POST] - list/create Dolt-backed work items (SIWE or node-agent auth)
   - `/api/v1/work/items/[id]` [GET, PATCH, DELETE] - read/update/delete a Dolt-backed work item (SIWE or node-agent auth); GET returns each `moves` entry with its metric, KPI and goal, and `?include=links` adds the first page of citation links; create and PATCH accept `moves` (server pins the baseline)
+  - `/api/v1/work/items/[id]/artifacts` [POST, GET] - record / list immutable triage, review and validation artifacts (bug.5077; same door as the status PATCH); `/artifacts/[artifactId]` [GET] reads one in full
   - `/api/v1/work/items/[id]/expectations` [GET] - recorded EDO expectations and their metric assessments for one item
   - `/api/v1/work/items/[id]/{claims,heartbeat,coordination}` - Dolt-backed agent coordination state
   - `/api/v1/knowledge/domains/[domain]` [GET, PATCH, DELETE] - authenticated domain read/update/delete; baseline and nonempty deletion refused
