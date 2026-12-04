@@ -5,7 +5,6 @@
 import type { CreateReactAgentGraphOptions } from "@cogni/langgraph-graphs/graphs";
 import { createReactAgent } from "@langchain/langgraph/prebuilt";
 
-import { PolyAlgorithmEvaluationReportSchema } from "./output-schema";
 import {
 	POLY_ALGORITHM_EVALUATION_RESPONSE_PROMPT,
 	POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT,
@@ -22,13 +21,14 @@ export const POLY_ALGORITHM_EVALUATION_GRAPH_NAME =
 export function createPolyAlgorithmEvaluationGraph(
 	opts: CreateReactAgentGraphOptions,
 ) {
+	// The final report is the last assistant message, shaped by the response prompt and
+	// validated by readers with PolyAlgorithmEvaluationReportSchema. `responseFormat` is
+	// deliberately not used: CogniCompletionAdapter.withStructuredOutput never sends the
+	// schema to the model, and three candidate runs (8378f444, 09f68006, e7d46dca) failed
+	// there with every top-level key undefined while the thread kept no output to inspect.
 	return createReactAgent({
 		llm: opts.llm,
 		tools: [...opts.tools],
-		messageModifier: POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT,
-		responseFormat: {
-			prompt: POLY_ALGORITHM_EVALUATION_RESPONSE_PROMPT,
-			schema: PolyAlgorithmEvaluationReportSchema,
-		},
+		messageModifier: `${POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT}\n\nFinal answer contract:\n${POLY_ALGORITHM_EVALUATION_RESPONSE_PROMPT}`,
 	});
 }
