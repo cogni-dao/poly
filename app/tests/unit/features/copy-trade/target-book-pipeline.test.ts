@@ -158,6 +158,7 @@ function harness(args: {
 				currentValueUsdc: 100,
 				positions: [],
 			}),
+			orderRouting: { v2PlacementEnabled: true },
 		});
 	const decisionLog = (fill_id: string) =>
 		logs.find(

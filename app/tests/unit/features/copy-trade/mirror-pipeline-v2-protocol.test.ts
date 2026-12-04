@@ -137,11 +137,22 @@ function harness(args: {
 	const getTargetPortfolioCurrentValue = vi.fn(async () => {
 		throw new Error("the portfolio read must not run before the protocol gate");
 	});
+	const acceptedReceipt = (id: string): OrderReceipt => ({
+		order_id: "0xorder",
+		client_order_id: id as `0x${string}`,
+		status: "open",
+		filled_size_usdc: 0,
+		submitted_at: "2026-10-07T00:00:06.000Z",
+	});
 	const placeIntent = vi.fn(
 		args.placeIntent ??
-			(async () => {
-				throw new Error("stop after insert");
-			}),
+			(async (intent: OrderIntent) =>
+				acceptedReceipt(intent.client_order_id)),
+	);
+	// The SELL-to-close seam: a held position of 10 shares on the fill's token.
+	const closePosition = vi.fn(
+		async (params: { client_order_id: `0x${string}` }) =>
+			acceptedReceipt(params.client_order_id),
 	);
 	const run = () =>
 		runMirrorTick({
@@ -166,14 +177,17 @@ function harness(args: {
 				minUsdcNotional: 1,
 				tickSize: 0.001,
 			}),
+			closePosition,
+			getOperatorPositions: async () => [
+				{ asset: V2_ASSET, size: 10 },
+				{ asset: CTF_ASSET, size: 10 },
+			],
 			getTargetPortfolioCurrentValue,
 			getMirrorPortfolioSnapshot: async () => ({
 				currentValueUsdc: 100,
 				positions: [],
 			}),
-			...(args.v2PlacementEnabled !== undefined
-				? { orderRouting: { v2PlacementEnabled: args.v2PlacementEnabled } }
-				: {}),
+			orderRouting: { v2PlacementEnabled: args.v2PlacementEnabled ?? true },
 		});
 	return {
 		run,
@@ -181,6 +195,7 @@ function harness(args: {
 		inserted,
 		logs,
 		placeIntent,
+		closePosition,
 		getTargetPortfolioCurrentValue,
 	};
 }
@@ -224,15 +239,23 @@ describe("mirror pipeline — V2_PLACEMENT_SWITCH (bug.5080)", () => {
 		});
 	});
 
-	it("never gates a V2 SELL: a held V2 position is never trapped", async () => {
+	it("never gates a V2 SELL: the close is actually placed, carrying the fill's protocol and emitter", async () => {
 		const h = harness({
 			fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V3, "SELL"),
 			v2PlacementEnabled: false,
 		});
+
 		await h.run();
+
 		expect(
 			h.decisions.some((d) => d.reason === "protocol_v2_placement_disabled"),
 		).toBe(false);
+		expect(h.closePosition).toHaveBeenCalledOnce();
+		expect(h.closePosition.mock.calls[0]?.[0]).toMatchObject({
+			tokenId: V2_ASSET,
+			protocol: "pm_v2",
+			exchange: POLYGON_POLYMARKET_EXCHANGE_V3.toLowerCase(),
+		});
 	});
 
 	it("never blocks a CTF-emitter fill, or any fill while the switch is on or unset", async () => {
@@ -249,7 +272,24 @@ describe("mirror pipeline — V2_PLACEMENT_SWITCH (bug.5080)", () => {
 			expect(
 				h.decisions.some((d) => d.reason === "protocol_v2_placement_disabled"),
 			).toBe(false);
+			// Not merely "not skipped for this reason": the order is placed.
+			expect(h.placeIntent).toHaveBeenCalledOnce();
 		}
+	});
+
+	it("places a CTF SELL close with its protocol while the switch is off", async () => {
+		const h = harness({
+			fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V2, "SELL", CTF_ASSET),
+			v2PlacementEnabled: false,
+		});
+
+		await h.run();
+
+		expect(h.closePosition).toHaveBeenCalledOnce();
+		expect(h.closePosition.mock.calls[0]?.[0]).toMatchObject({
+			tokenId: CTF_ASSET,
+			protocol: "ctf",
+		});
 	});
 });
 

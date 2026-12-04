@@ -106,6 +106,101 @@ describe("auditSdkSigner", () => {
     });
   });
 
+  it("stays quiet for a real deposit-wallet (POLY_1271) order: TypedDataSign wrapping the Order", async () => {
+    const { inner, warn, signer } = setup();
+    // The shape `@polymarket/client` 0.11 signs for a POLY_1271 order (exchange `St`).
+    const poly1271Order = {
+      domain: {
+        name: "Polymarket CTF Exchange",
+        version: "3",
+        chainId: 137,
+        verifyingContract: `0x${SPENDER}`,
+      },
+      primaryType: "TypedDataSign",
+      types: {
+        EIP712Domain: [{ name: "name", type: "string" }],
+        Order: [
+          { name: "salt", type: "uint256" },
+          { name: "maker", type: "address" },
+          { name: "signer", type: "address" },
+          { name: "tokenId", type: "uint256" },
+          { name: "makerAmount", type: "uint256" },
+          { name: "takerAmount", type: "uint256" },
+          { name: "side", type: "uint8" },
+          { name: "signatureType", type: "uint8" },
+        ],
+        TypedDataSign: [
+          { name: "contents", type: "Order" },
+          { name: "name", type: "string" },
+          { name: "version", type: "string" },
+          { name: "chainId", type: "uint256" },
+          { name: "verifyingContract", type: "address" },
+          { name: "salt", type: "bytes32" },
+        ],
+      },
+      message: {
+        chainId: 137,
+        contents: { salt: 1n, tokenId: 2n, makerAmount: 3n, signatureType: 3 },
+        name: "DepositWallet",
+        salt: `0x${"00".repeat(32)}`,
+        verifyingContract: "0xwallet",
+        version: "1",
+      },
+    };
+
+    await expect(signer.signTypedData(poly1271Order as never)).resolves.toBe(
+      "0xsig"
+    );
+
+    expect(inner.signTypedData).toHaveBeenCalledOnce();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("still logs a TypedDataSign that does not wrap an Order", async () => {
+    const { warn, signer } = setup();
+
+    await signer.signTypedData({
+      primaryType: "TypedDataSign",
+      domain: { name: "DepositWallet" },
+      types: {
+        TypedDataSign: [{ name: "contents", type: "Batch" }],
+        Batch: [{ name: "calls", type: "Call[]" }],
+      },
+      message: { contents: { calls: [] } },
+    } as never);
+
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({
+      kind: "non_order_typed_data",
+      primary_type: "TypedDataSign",
+    });
+  });
+
+  it("logs a Batch with approve(max): spender and unlimited:true", async () => {
+    const { warn, signer } = setup();
+
+    await signer.signTypedData({
+      primaryType: "Batch",
+      domain: { name: "DepositWallet" },
+      types: { Batch: [{ name: "calls", type: "Call[]" }] },
+      message: { calls: [{ target: "0xpusd", data: approveData(MAX) }] },
+    } as never);
+
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({
+      event: "poly.clob.sdk_approval_signed",
+      kind: "non_order_typed_data",
+      primary_type: "Batch",
+      calls: [
+        {
+          target: "0xpusd",
+          kind: "erc20_approve",
+          spender: `0x${SPENDER}`,
+          unlimited: true,
+        },
+      ],
+    });
+  });
+
   it("never changes signing when logging throws", async () => {
     const inner = {
       signTypedData: vi.fn(),

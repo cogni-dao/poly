@@ -65,6 +65,7 @@ Event-driven CTF redeem pipeline (task.0388). Replaces the deleted polling sweep
 - **REDEEM_DEDUP_IS_PERSISTED** — unique `(funder_address, condition_id)` index on `poly_redeem_jobs`. No in-memory dedup.
 - **REDEEM_HAS_CIRCUIT_BREAKER** — three transient failures escalate to `abandoned/transient_exhausted`.
 - **FINALITY_IS_FIXED_N=5** — single hard-pinned constant for v0.2; no `finalized` block-tag opt-in.
+- **REDEEM_PROTOCOL_GATE** (bug.5080) — CTF redeem code never handles a Protocol V2 position id. `runRedeemDiffTick` skips positions whose id layout is PositionManager (`ledgerFromPositionId`), counted as known with logged reason `protocol_v2_redeem_deferred`; the owner Redeem route answers such a condition 409 `not_redeemable` / `protocol_v2_redeem_deferred` before any pipeline read. No CTF multicall, no `unknown` outcome row. task.1791071016 replaces the skip.
 - **SWEEP_IS_NOT_AN_ARCHITECTURE** — no Data-API enumerate-and-fire; the only sweep is the catch-up replay bounded by `last_processed_block`.
 
 ## Notes

@@ -1701,6 +1701,7 @@ it("does not invoke native fetch when authorization logging crosses the deadline
       logger: logger as unknown as import("pino").Logger,
       metrics: { incr: vi.fn(), observeDurationMs: vi.fn() },
       resolveExecutionVenue: async () => "paper",
+      orderRouting: { v2PlacementEnabled: true },
       paperVenue: {
         resolveAccount: async () => ({ connectionId: "fixture", funderAddress: "0x1111111111111111111111111111111111111111", seedUsdc: "100" }),
         authorizeIntent,

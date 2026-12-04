@@ -215,6 +215,7 @@ function commonDeps(
 			currentValueUsdc: 100,
 			positions: [],
 		}),
+		orderRouting: { v2PlacementEnabled: true },
 	};
 }
 

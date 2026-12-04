@@ -92,6 +92,7 @@ function harness(
 		metrics: { incr: () => {}, observe: () => {} } as never,
 		resolveExecutionVenue,
 		paperVenue,
+		orderRouting: { v2PlacementEnabled: true },
 	});
 
 	return {

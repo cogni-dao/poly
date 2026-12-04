@@ -15,8 +15,11 @@
  * Invariants:
  *   - AUDIT_NEVER_CHANGES_SIGNING — the wrapper returns exactly what the inner signer returns and
  *     re-throws exactly what it throws. A logging failure never affects a signature.
- *   - ORDER_AND_AUTH_SIGNATURES_ARE_QUIET — typed data with primaryType `Order` or `ClobAuth` is the
- *     normal order flow and is not logged. Any other typed data, and every `sendTransaction`, is.
+ *   - ORDER_AND_AUTH_SIGNATURES_ARE_QUIET — the normal order flow is not logged: typed data with
+ *     primaryType `Order` or `ClobAuth`, and a deposit-wallet (POLY_1271) order, which the SDK
+ *     signs as `TypedDataSign` whose `contents` field is the `Order` type (SDK exchange `St`).
+ *     Any other typed data (a `Batch`, an unknown type, a `TypedDataSign` wrapping anything but
+ *     an `Order`) and every `sendTransaction` is logged.
  * Side-effects: log lines only.
  * Links: work/items/bug.5080, app/src/shared/observability/events/index.ts
  * @internal
@@ -35,6 +38,27 @@ type AuditLog = {
 interface SignerLike {
   signTypedData: (payload: never) => Promise<unknown>;
   sendTransaction: (request: never) => Promise<unknown>;
+}
+
+/**
+ * A POLY_1271 order: `TypedDataSign` whose `contents` field is the `Order` type, and the
+ * payload's own types declare both. Anything else under that name is not an order.
+ */
+function isWrappedOrder(payload: {
+  primaryType?: unknown;
+  types?: Record<string, unknown>;
+}): boolean {
+  if (payload?.primaryType !== "TypedDataSign") return false;
+  const types = payload.types;
+  const wrapper = types?.TypedDataSign;
+  return (
+    Array.isArray(types?.Order) &&
+    Array.isArray(wrapper) &&
+    wrapper.some(
+      (field: { name?: unknown; type?: unknown }) =>
+        field?.name === "contents" && field?.type === "Order",
+    )
+  );
 }
 
 export type SdkApprovalKind =
@@ -103,9 +127,14 @@ export function auditSdkSigner<S extends SignerLike>(
       primaryType?: unknown;
       domain?: { name?: unknown };
       message?: { calls?: unknown };
+      types?: Record<string, unknown>;
     }) => {
       const primaryType = payload?.primaryType;
-      if (primaryType !== "Order" && primaryType !== "ClobAuth") {
+      if (
+        primaryType !== "Order" &&
+        primaryType !== "ClobAuth" &&
+        !isWrappedOrder(payload)
+      ) {
         const calls = Array.isArray(payload?.message?.calls)
           ? (payload.message.calls as { target?: unknown; data?: unknown }[])
           : [];

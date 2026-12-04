@@ -255,9 +255,10 @@ export interface MirrorPipelineDeps {
    * Order-routing config (bug.5080), one object for every routing switch.
    * `v2PlacementEnabled: false` records a NEW opening (BUY) fill on a Protocol V2
    * market as `skipped / protocol_v2_placement_disabled` before any portfolio or
-   * planning read. Closes are never gated. Default (undefined) is enabled.
+   * planning read. Closes are never gated. REQUIRED: every construction site
+   * must say what its routing is, so a switch cannot silently default.
    */
-  orderRouting?: { readonly v2PlacementEnabled: boolean } | undefined;
+  orderRouting: { readonly v2PlacementEnabled: boolean };
   /** Per-target config. */
   target: MirrorTargetConfig;
   /** Cursor accessor — bootstrap closures hold the in-memory state. */
@@ -543,7 +544,7 @@ async function processFill(
   const fillProtocol = protocolForFill(fill);
   const earlySkipReason = !fillProtocol.ok
     ? ("protocol_unavailable" as const)
-    : deps.orderRouting?.v2PlacementEnabled === false &&
+    : deps.orderRouting.v2PlacementEnabled === false &&
         fillProtocol.protocol === "pm_v2" &&
         fill.side === "BUY"
       ? ("protocol_v2_placement_disabled" as const)

@@ -347,9 +347,10 @@ export interface PolyTradeExecutorFactoryDeps {
   /**
    * Order-routing config (bug.5080), one object for every routing switch.
    * `v2PlacementEnabled: false` refuses NEW Protocol V2 opening orders before
-   * dispatch (`POLY_V2_PLACEMENT_ENABLED`); closes are never gated. Default enabled.
+   * dispatch (`POLY_V2_PLACEMENT_ENABLED`); closes are never gated. REQUIRED:
+   * every construction site passes `getPolyOrderRoutingConfig()`.
    */
-  orderRouting?: { readonly v2PlacementEnabled: boolean } | undefined;
+  orderRouting: { readonly v2PlacementEnabled: boolean };
   /** Optional request lifetime for an uncached bounded paper executor. */
   paperAbortSignal?: AbortSignal;
   /** Absolute action deadline forwarded only by the uncached qualification executor. */
@@ -700,9 +701,7 @@ async function buildExecutor(
         },
       });
     }),
-    ...(deps.orderRouting
-      ? { v2PlacementEnabled: deps.orderRouting.v2PlacementEnabled }
-      : {}),
+    v2PlacementEnabled: deps.orderRouting.v2PlacementEnabled,
     host: deps.host ?? DEFAULT_CLOB_HOST,
     logger: loggerPort,
     metrics: deps.metrics,

@@ -1150,6 +1150,102 @@ describe("PolymarketClobAdapter", () => {
     expect(placeMarketOrder).not.toHaveBeenCalled();
   });
 
+  describe("exits fall back to the token-id layout when the market lookup is unavailable (J1)", () => {
+    const CTF_TOKEN = "4242424242424242424242424242424242424242";
+    const V2_TOKEN = (
+      (1n << 248n) |
+      (0xabcdef0123456789n << 120n) |
+      (2n << 104n) |
+      1n
+    ).toString();
+    const sellIntent = (token: string) => ({
+      ...BASE_INTENT,
+      side: "SELL" as const,
+      attributes: { token_id: token, condition_id: CTF_CONDITION },
+    });
+
+    it("a fill-less SELL still places on a CTF token when the resolver errors (no new dependency)", async () => {
+      const resolver = resolverReturning("fail", "lookup_failed");
+      const placeMarketOrder = placedMarket();
+      const { logger, calls } = captureLogger();
+      const adapter = makeAdapter({}, { logger }, v2Client({ placeMarketOrder }), {
+        marketProtocolResolver: resolver,
+      });
+
+      await expect(adapter.placeOrder(sellIntent(CTF_TOKEN))).resolves.toMatchObject({
+        order_id: "0xplaced",
+      });
+
+      expect(resolver.resolve).toHaveBeenCalledOnce();
+      expect(placeMarketOrder).toHaveBeenCalledOnce();
+      expect(calls.find((c) => c.obj.phase === "ok")?.obj).toMatchObject({
+        protocol: "ctf",
+        protocol_source: "token_layout",
+      });
+    });
+
+    it("an owner exit does the same, for a CTF and a V2 token, even with the switch off", async () => {
+      for (const [token, protocol] of [
+        [CTF_TOKEN, "ctf"],
+        [V2_TOKEN, "pm_v2"],
+      ] as const) {
+        const placeMarketOrder = placedMarket();
+        const { logger, calls } = captureLogger();
+        const adapter = makeAdapter({}, { logger }, v2Client({ placeMarketOrder }), {
+          marketProtocolResolver: resolverReturning("fail", "lookup_failed"),
+          v2PlacementEnabled: false,
+        });
+        await adapter.sellPositionAtMarket({
+          tokenId: token,
+          shares: 5,
+          client_order_id: "0xclientid",
+        });
+        expect(placeMarketOrder).toHaveBeenCalledOnce();
+        expect(calls.find((c) => c.obj.phase === "ok")?.obj).toMatchObject({
+          protocol,
+          protocol_source: "token_layout",
+        });
+      }
+    });
+
+    it("a BUY gets no such fallback: it still fails closed", async () => {
+      const placeMarketOrder = placedMarket();
+      const adapter = makeAdapter({}, undefined, v2Client({ placeMarketOrder }), {
+        marketProtocolResolver: resolverReturning("fail", "lookup_failed"),
+      });
+      await expect(
+        adapter.placeOrder({
+          ...sellIntent(CTF_TOKEN),
+          side: "BUY",
+        })
+      ).rejects.toMatchObject({
+        details: { error_code: POLY_CLOB_ERROR_CODES.protocolUnavailable },
+      });
+      expect(placeMarketOrder).not.toHaveBeenCalled();
+    });
+
+    it.each(["protocol_mismatch", "unknown_version"])(
+      "an exit still fails closed on %s",
+      async (reason) => {
+        const placeMarketOrder = placedMarket();
+        const adapter = makeAdapter({}, undefined, v2Client({ placeMarketOrder }), {
+          marketProtocolResolver: resolverReturning("fail", reason),
+        });
+        await expect(
+          adapter.sellPositionAtMarket({
+            tokenId: CTF_TOKEN,
+            conditionId: CTF_CONDITION,
+            shares: 5,
+            client_order_id: "0xclientid",
+          })
+        ).rejects.toMatchObject({
+          details: { error_code: POLY_CLOB_ERROR_CODES.protocolUnavailable, reason },
+        });
+        expect(placeMarketOrder).not.toHaveBeenCalled();
+      }
+    );
+  });
+
   it("V2_PLACEMENT_SWITCH: a NEW pm_v2 opening order (BUY) is refused before dispatch when the switch is off", async () => {
     const placeMarketOrder = placedMarket();
     const placeLimitOrder = vi.fn();

@@ -10,7 +10,7 @@
  * Invariants:
  *   - PACKAGES_NO_ENV — all config via constructor.
  *   - ONE_ORDER_SIGNER (bug.5080) — there is no clob-client-v2 `tokenID` fallback signer (it signs EIP-712 domain "2" for a CTF exchange, wrong for Protocol V2). A placement without `v2OrderClient` throws; it is never re-routed.
- *   - EXCHANGE_FROM_FILL / EXCHANGE_FROM_MARKET — an order's protocol is `intent.attributes.protocol` (decided by the caller from the target fill, zero calls) or `protocolFromEmitter(intent.attributes.exchange)`; otherwise the injected `marketProtocolResolver` keyed by condition id (`intent.attributes.condition_id`, the `market_id` suffix, or the order book's `market`). An unresolvable protocol on a configured adapter fails closed with `protocol_unavailable`; an adapter without a resolver (paper read source, tests) leaves the protocol unlabelled.
+ *   - EXCHANGE_FROM_FILL / EXCHANGE_FROM_MARKET — an order's protocol is `intent.attributes.protocol` (decided by the caller from the target fill, zero calls) or `protocolFromEmitter(intent.attributes.exchange)`; otherwise the injected `marketProtocolResolver` keyed by condition id (`intent.attributes.condition_id`, the `market_id` suffix, or the order book's `market`). An unresolvable protocol on a configured adapter fails closed with `protocol_unavailable`, except an exit whose lookup is merely unavailable (it takes the token-id layout); an adapter without a resolver (paper read source, tests) leaves the protocol unlabelled.
  *   - V2_BUY_PREFLIGHT_FROM_CLOB — a `pm_v2` BUY reads its ExchangeV3 allowance from the `getBalanceAllowance(COLLATERAL)` response the adapter already fetches, and never adds a chain read. A missing ExchangeV3 key means "not reported" (`allowanceAtomic: null`, log phase `allowance_unreported` with the response keys), never zero; the CLOB rejection at POST is then the allowance check.
  *   - V2_PLACEMENT_SWITCH — `v2PlacementEnabled === false` refuses a NEW `pm_v2` opening order (BUY) before dispatch with `protocol_v2_placement_disabled`. A SELL (close, exit, SELL-to-close) is never gated, so a held V2 position is never trapped.
  *   - ORDER_EXCHANGE_LOGGED — `poly.clob.place` carries `protocol`, `protocol_source` and `exchange` (the contract the order is signed for).
@@ -69,6 +69,7 @@ import {
   buySpendersFor,
   type PolymarketMarketProtocolResolver,
   type PolymarketProtocol,
+  ledgerFromPositionId,
   protocolFromEmitter,
 } from "./polymarket.protocol.js";
 
@@ -78,7 +79,7 @@ const POLYMARKET_MARKET_ID_PREFIX = "prediction-market:polymarket:";
 /** Outcome of `resolveProtocol`; `protocol: null` only on an adapter without a resolver. */
 interface ResolvedProtocol {
   protocol: PolymarketProtocol | null;
-  source: "fill" | "market" | "unconfigured";
+  source: "fill" | "market" | "token_layout" | "unconfigured";
 }
 
 /** Metric names emitted by this adapter. Stable — dashboards reference these. */
@@ -537,6 +538,14 @@ export class PolymarketClobAdapter implements MarketProviderPort {
     conditionId: string | null;
     tokenId: string;
     method: string;
+    /**
+     * Exits only (SELL / `sellPositionAtMarket`): when the market lookup is
+     * UNAVAILABLE (CLOB error, no condition id), take the protocol from the token-id
+     * layout (`ledgerFromPositionId`, zero calls) so a held position can always be
+     * sold and a CTF exit gains no new dependency. A market that DISAGREES with the
+     * layout (`protocol_mismatch`) or reports an unknown version still fails closed.
+     */
+    layoutFallback?: boolean;
   }): Promise<ResolvedProtocol> {
     if (input.protocol === "ctf" || input.protocol === "pm_v2") {
       return { protocol: input.protocol, source: "fill" };
@@ -545,7 +554,14 @@ export class PolymarketClobAdapter implements MarketProviderPort {
     if (fromFill !== null) return { protocol: fromFill, source: "fill" };
     const resolver = this.marketProtocolResolver;
     if (!resolver) return { protocol: null, source: "unconfigured" };
+    const fromLayout = (): ResolvedProtocol | null => {
+      if (input.layoutFallback !== true) return null;
+      const layout = ledgerFromPositionId(input.tokenId);
+      return layout === null ? null : { protocol: layout, source: "token_layout" };
+    };
     if (input.conditionId === null) {
+      const fallback = fromLayout();
+      if (fallback) return fallback;
       throw this.makePreDispatchRejection(
         input.method,
         POLY_CLOB_ERROR_CODES.protocolUnavailable,
@@ -556,6 +572,10 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       tokenId: input.tokenId,
     });
     if (!resolution.ok) {
+      if (resolution.reason === "lookup_failed") {
+        const fallback = fromLayout();
+        if (fallback) return fallback;
+      }
       throw this.makePreDispatchRejection(
         input.method,
         POLY_CLOB_ERROR_CODES.protocolUnavailable,
@@ -881,6 +901,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
             : null),
         tokenId,
         method: "placeOrder",
+        layoutFallback: intent.side === "SELL",
       });
       this.assertV2PlacementAllowed(
         resolvedProtocol.protocol,
@@ -1098,6 +1119,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
               : null,
         tokenId: params.tokenId,
         method: "sellPositionAtMarket",
+        layoutFallback: true,
       });
       // V2_PLACEMENT_SWITCH gates NEW opening orders only: an exit is never
       // gated, so a held V2 position can always be sold.

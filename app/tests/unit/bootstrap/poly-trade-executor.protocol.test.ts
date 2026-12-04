@@ -113,7 +113,9 @@ function fakeLogger(): never {
 }
 
 function factory(
-	orderRouting?: { readonly v2PlacementEnabled: boolean },
+	orderRouting: { readonly v2PlacementEnabled: boolean } = {
+		v2PlacementEnabled: true,
+	},
 ) {
 	const walletPort = {
 		resolve: vi.fn(async () => ({
@@ -134,7 +136,7 @@ function factory(
 		logger: fakeLogger(),
 		metrics: noopMetrics,
 		resolveExecutionVenue: async () => "live" as const,
-		...(orderRouting ? { orderRouting } : {}),
+		orderRouting,
 	});
 }
 
@@ -234,15 +236,18 @@ describe("live executor — protocol routing (bug.5080)", () => {
 });
 
 describe("live executor — one routing config, one resolver, audited signer (bug.5080)", () => {
-	it("hands orderRouting to the adapter as v2PlacementEnabled, and omits it when unset", async () => {
+	it("hands orderRouting to the adapter as v2PlacementEnabled", async () => {
 		await factory({ v2PlacementEnabled: false }).getPolyTradeExecutorForVenue(
 			"a",
 			"live",
 		);
-		await factory().getPolyTradeExecutorForVenue("b", "live");
+		await factory({ v2PlacementEnabled: true }).getPolyTradeExecutorForVenue(
+			"b",
+			"live",
+		);
 
 		expect(h.adapters[0]?.config.v2PlacementEnabled).toBe(false);
-		expect("v2PlacementEnabled" in (h.adapters[1]?.config ?? {})).toBe(false);
+		expect(h.adapters[1]?.config.v2PlacementEnabled).toBe(true);
 	});
 
 	it("shares ONE market-protocol resolver across tenants (processSingleton)", async () => {
