@@ -47,6 +47,13 @@ export const EVENT_NAMES = {
 	// Research read refused because Postgres had no connection to give (bug.5064): 503, not 500.
 	POLY_RESEARCH_DB_CAPACITY_UNAVAILABLE:
 		"poly.research.db_capacity_unavailable",
+	// Market protocol resolver (task.1791071013, `@cogni/poly-market-provider` POLYMARKET_MARKET_PROTOCOL_EVENTS): the names repeat the package's values.
+	// A fill-less placement resolved its market's protocol from CLOB `/clob-markets` field `v` (once per condition; cache hits do not log).
+	POLY_MARKET_PROTOCOL_RESOLVED: "poly.market_protocol.resolved",
+	// The CLOB protocol lookup failed or returned an unknown `v` (unavailable, never a defaulted protocol).
+	POLY_MARKET_PROTOCOL_LOOKUP_FAILED: "poly.market_protocol.lookup_failed",
+	// The market `v` and the trading token's id shape disagree; the placement fails closed.
+	POLY_MARKET_PROTOCOL_MISMATCH: "poly.market_protocol.protocol_mismatch",
 	// Reconciler skipped an account with no buildable executor (bug.5050): one per account per tick.
 	POLY_MIRROR_RECONCILE_ACCOUNT_UNAVAILABLE:
 		"poly.mirror.reconcile.account_unavailable",
