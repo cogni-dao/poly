@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import type { Fill } from "@cogni/poly-market-provider";
 import { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -10,6 +11,7 @@ import {
 	BOOK_RETENTION_MS,
 	type BookFill,
 	type BookRow,
+	bookFillFromFill,
 	bookRowFromPosition,
 	createTargetFillBook,
 } from "@/features/copy-trade/target-fill-book";
@@ -321,25 +323,24 @@ describe("target-fill-book reducer", () => {
 			book.viewAsOf({ condition_id: CONDITION, fill: wall, now_ms: T0 }),
 		).toEqual({ status: "unavailable", reason: "wallclock_fill" });
 
+		// Captured and watermarked one second short of the cover margin.
+		const short = (1000 + BOOK_NULL_WATERMARK_MARGIN_S - 1) * 1000;
 		book.adoptSnapshot({
 			rows: [row({ last_event_at_s: 1000 + BOOK_NULL_WATERMARK_MARGIN_S - 1 })],
-			captured_ms: T0 + 60_000,
-			now_ms: T0 + 60_000,
+			captured_ms: short,
+			now_ms: short,
 		});
 		expect(
-			book.viewAsOf({
-				condition_id: CONDITION,
-				fill: wall,
-				now_ms: T0 + 60_000,
-			}),
+			book.viewAsOf({ condition_id: CONDITION, fill: wall, now_ms: short }),
 		).toMatchObject({ status: "unavailable", reason: "wallclock_fill" });
 
+		const enough = (1000 + BOOK_NULL_WATERMARK_MARGIN_S) * 1000;
 		book.adoptSnapshot({
 			rows: [row({ last_event_at_s: 1000 + BOOK_NULL_WATERMARK_MARGIN_S })],
-			captured_ms: T0 + 120_000,
-			now_ms: T0 + 120_000,
+			captured_ms: enough,
+			now_ms: enough,
 		});
-		expect(available(book, wall, T0 + 120_000)).toBeDefined();
+		expect(available(book, wall, enough)).toBeDefined();
 	});
 
 	it("reduces cost at average cost on a SELL and drops a fully sold token", () => {
@@ -486,5 +487,251 @@ describe("target-fill-book reducer", () => {
 		expect(reconcile?.rows_including_later_fills).toBe(1);
 		// Deciding on `seen`: the row already contains later fills.
 		expect(available(book, seen).rows_after_fill).toBe(1);
+	});
+});
+
+describe("target-fill-book fidelity comparison (falsifier 2)", () => {
+	it("counts a match when the folded old state equals the new row", () => {
+		const book = createTargetFillBook();
+		book.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+		book.applyFill(fill({ time_s: 600, size_usdc: 5, price: 0.5 }), T0);
+		const r = book.adoptSnapshot({
+			rows: [row({ size_shares: 20, cost_usdc: 9, last_event_at_s: 600 })],
+			captured_ms: T0 + 60_000,
+			now_ms: T0 + 60_000,
+		});
+		expect(r).toMatchObject({ comparisons: 1, mismatches: 0 });
+	});
+
+	it("tolerates 2% and flags a larger size or cost gap as a mismatch", () => {
+		const cases: Array<[number, number, number]> = [
+			[20.3, 9.1, 0],
+			[25, 9, 1],
+			[20, 12, 1],
+		];
+		for (const [size, cost, mismatches] of cases) {
+			const book = createTargetFillBook();
+			book.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+			book.applyFill(fill({ time_s: 600 }), T0);
+			expect(
+				book.adoptSnapshot({
+					rows: [
+						row({ size_shares: size, cost_usdc: cost, last_event_at_s: 600 }),
+					],
+					captured_ms: T0 + 60_000,
+					now_ms: T0 + 60_000,
+				}),
+			).toMatchObject({ comparisons: 1, mismatches });
+		}
+	});
+
+	it("folds only fills through the end of the new row's last_event_at second", () => {
+		const book = createTargetFillBook();
+		book.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+		book.applyFill(fill({ time_s: 600, size_usdc: 5 }), T0);
+		book.applyFill(fill({ time_s: 600, size_usdc: 5 }), T0); // same-second group
+		book.applyFill(fill({ time_s: 601, size_usdc: 50 }), T0); // after the row
+		const r = book.adoptSnapshot({
+			rows: [row({ size_shares: 30, cost_usdc: 14, last_event_at_s: 600 })],
+			captured_ms: T0 + 60_000,
+			now_ms: T0 + 60_000,
+		});
+		expect(r).toMatchObject({ comparisons: 1, mismatches: 0 });
+	});
+
+	it("skips a token with no prior row unless the book was warm before its first fill", () => {
+		// Cold: the fill arrived before any snapshot existed.
+		const cold = createTargetFillBook();
+		cold.applyFill(fill({ time_s: 600, size_usdc: 5, price: 0.5 }), T0);
+		expect(
+			cold.adoptSnapshot({
+				rows: [row({ size_shares: 10, cost_usdc: 5, last_event_at_s: 600 })],
+				captured_ms: T0,
+				now_ms: T0,
+			}),
+		).toMatchObject({ comparisons: 0, mismatches: 0 });
+
+		// Warm: a snapshot was held, then the token's first fill arrived.
+		const warm = createTargetFillBook();
+		warm.adoptSnapshot({ rows: [], captured_ms: T0, now_ms: T0 });
+		warm.applyFill(fill({ time_s: 600, size_usdc: 5, price: 0.5 }), T0);
+		expect(
+			warm.adoptSnapshot({
+				rows: [row({ size_shares: 10, cost_usdc: 5, last_event_at_s: 600 })],
+				captured_ms: T0 + 60_000,
+				now_ms: T0 + 60_000,
+			}),
+		).toMatchObject({ comparisons: 1, mismatches: 0 });
+
+		// A token first seen in a snapshot has no prior state at all.
+		const fresh = createTargetFillBook();
+		expect(
+			fresh.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 }),
+		).toMatchObject({ comparisons: 0 });
+	});
+
+	it("skips null watermarks and wall-clock fills", () => {
+		const nullWm = createTargetFillBook();
+		nullWm.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+		nullWm.applyFill(fill({ time_s: 600 }), T0);
+		expect(
+			nullWm.adoptSnapshot({
+				rows: [row({ last_event_at_s: null })],
+				captured_ms: T0 + 60_000,
+				now_ms: T0 + 60_000,
+			}),
+		).toMatchObject({ comparisons: 0, null_watermarks: 1 });
+
+		const wall = createTargetFillBook();
+		wall.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+		wall.applyFill(fill({ time_s: 1000, wallclock: true }), T0);
+		expect(
+			wall.adoptSnapshot({
+				rows: [row({ size_shares: 99, last_event_at_s: 1010 })],
+				captured_ms: T0 + 10_000,
+				now_ms: T0 + 10_000,
+			}),
+		).toMatchObject({ comparisons: 0, mismatches: 0 });
+	});
+});
+
+describe("target-fill-book watermark and retention hardening", () => {
+	it("treats a last_event_at more than 5s after capture as a null watermark", () => {
+		const book = createTargetFillBook();
+		const capturedS = Math.floor(T0 / 1000);
+		const covered = fill({ time_s: capturedS - BOOK_NULL_WATERMARK_MARGIN_S });
+		const retained = fill({ time_s: capturedS });
+		book.applyFill(covered, T0);
+		book.applyFill(retained, T0);
+		const r = book.adoptSnapshot({
+			rows: [row({ last_event_at_s: capturedS + 6 })],
+			captured_ms: T0,
+			now_ms: T0,
+		});
+		// Watermark falls back to capture - 15s: `covered` is dropped, `retained`
+		// kept (a trusted future watermark would have swallowed both).
+		expect(r).toMatchObject({ null_watermarks: 1, retained_fills: 1 });
+		// Exactly 5s ahead is tolerated as a real watermark.
+		const ok = createTargetFillBook();
+		expect(
+			ok.adoptSnapshot({
+				rows: [row({ last_event_at_s: capturedS + 5 })],
+				captured_ms: T0,
+				now_ms: T0,
+			}),
+		).toMatchObject({ null_watermarks: 0 });
+	});
+
+	it("bounds retained fills across every token when walks stop succeeding", () => {
+		const book = createTargetFillBook();
+		const t0 = 1_000_000;
+		book.applyFill(fill({ token_id: "a", time_s: 1000 }), t0);
+		book.applyFill(fill({ token_id: "b", time_s: 1001 }), t0);
+		expect(book.stats().retained_fills).toBe(2);
+		// No snapshot ever lands; an arrival for another token 16 min later
+		// prunes the old tokens too.
+		const later = t0 + BOOK_RETENTION_MS + 60_000;
+		book.applyFill(
+			fill({ token_id: "c", time_s: Math.floor(later / 1000) }),
+			later,
+		);
+		expect(book.stats().retained_fills).toBe(1);
+	});
+
+	it("covers a wall-clock fill once a snapshot captured a margin later holds the token, even if the token is quiet", () => {
+		const book = createTargetFillBook();
+		book.adoptSnapshot({
+			rows: [row({ last_event_at_s: 500 })],
+			captured_ms: T0,
+			now_ms: T0,
+		});
+		const wall = fill({ time_s: 1000, wallclock: true });
+		book.applyFill(wall, T0);
+		const tooEarly = (1000 + BOOK_NULL_WATERMARK_MARGIN_S - 1) * 1000;
+		book.adoptSnapshot({
+			rows: [row({ last_event_at_s: 500 })],
+			captured_ms: tooEarly,
+			now_ms: tooEarly,
+		});
+		expect(
+			book.viewAsOf({ condition_id: CONDITION, fill: wall, now_ms: tooEarly }),
+		).toEqual({ status: "unavailable", reason: "wallclock_fill" });
+
+		const enough = (1000 + BOOK_NULL_WATERMARK_MARGIN_S) * 1000;
+		book.adoptSnapshot({
+			rows: [row({ last_event_at_s: 500 })],
+			captured_ms: enough,
+			now_ms: enough,
+		});
+		expect(available(book, wall, enough)).toBeDefined();
+		expect(book.stats().retained_fills).toBe(0);
+	});
+});
+
+describe("bookFillFromFill", () => {
+	function chainFill(attrs: Record<string, unknown>): Fill {
+		return {
+			target_wallet: "0x2005d16a00000000000000000000000000000000",
+			fill_id: "chain:0x1:0:BUY",
+			source: "chain",
+			market_id: "prediction-market:polymarket:0xABC",
+			outcome: "YES",
+			side: "BUY",
+			price: 0.5,
+			size_usdc: 5,
+			observed_at: "2026-10-07T00:00:00.000Z",
+			attributes: {
+				asset: "t1",
+				condition_id: "0xABC",
+				block_number: "1234",
+				log_index: 3,
+				...attrs,
+			},
+		};
+	}
+
+	it("maps a chain fill and lowercases the condition", () => {
+		expect(bookFillFromFill(chainFill({}))).toMatchObject({
+			token_id: "t1",
+			condition_id: "0xabc",
+			block_number: 1234,
+			log_index: 3,
+			time_s: Date.parse("2026-10-07T00:00:00.000Z") / 1000,
+			wallclock: false,
+		});
+		expect(
+			bookFillFromFill(chainFill({ block_number: 77 }))?.block_number,
+		).toBe(77);
+	});
+
+	it("never turns a null, absent or malformed block into block 0", () => {
+		for (const block_number of [
+			null,
+			undefined,
+			"",
+			"12ab",
+			"-5",
+			Number.NaN,
+			1.5,
+		]) {
+			expect(bookFillFromFill(chainFill({ block_number }))).toBeNull();
+		}
+	});
+
+	it("rejects a fill missing its asset, condition or log index", () => {
+		expect(bookFillFromFill(chainFill({ asset: undefined }))).toBeNull();
+		expect(bookFillFromFill(chainFill({ asset: "" }))).toBeNull();
+		expect(bookFillFromFill(chainFill({ condition_id: undefined }))).toBeNull();
+		expect(bookFillFromFill(chainFill({ log_index: undefined }))).toBeNull();
+	});
+
+	it("carries the wall-clock attribute", () => {
+		expect(
+			bookFillFromFill(chainFill({ observed_at_source: "wallclock" }))
+				?.wallclock,
+		).toBe(true);
+		expect(
+			bookFillFromFill(chainFill({ observed_at_source: "block" }))?.wallclock,
+		).toBe(false);
 	});
 });

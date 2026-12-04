@@ -9,11 +9,11 @@ import {
 } from "@cogni/poly-market-provider";
 import { describe, expect, it, vi } from "vitest";
 import { buildMirrorTargetConfig } from "@/bootstrap/jobs/copy-trade-mirror.job";
-import {
-	runMirrorTick,
-	type TargetPositionRead,
-} from "@/features/copy-trade/mirror-pipeline";
-import type { TargetConditionPositionView } from "@/features/copy-trade/types";
+import { runMirrorTick } from "@/features/copy-trade/mirror-pipeline";
+import type {
+	TargetConditionPositionView,
+	TargetPositionRead,
+} from "@/features/copy-trade/types";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import type {
 	OpenOrderRow,
