@@ -4,7 +4,10 @@
 import { createHash } from "node:crypto";
 import type { TargetBookSnapshotV1 } from "@cogni/poly-market-provider";
 import { describe, expect, it } from "vitest";
-import { selectPlannerRelevantCohorts } from "@/features/copy-trade/position-gap-actor";
+import {
+	positionGapCohortTokenIds,
+	selectPlannerRelevantCohorts,
+} from "@/features/copy-trade/position-gap-actor";
 import { planPositionGapBook } from "@/features/copy-trade/position-gap-v3/batch-plan";
 import type {
 	PositionGapBookInputV1,
@@ -188,5 +191,71 @@ describe("bug.5051 position-gap input snapshot size", () => {
 		);
 		expect(fullBytes).toBeGreaterThan(10_000_000);
 		expect(prunedBytes).toBeLessThan(fullBytes / 3);
+	});
+});
+
+/**
+ * story.5174: the cohort table has no retention, so the reconcile's cohort
+ * reads are bounded to tokens a decision can observe. The token set must cover
+ * every pair the planner-visible pruning keeps (a superset by tokenId) and
+ * nothing from retired history.
+ */
+describe("positionGapCohortTokenIds", () => {
+	const book = buildBook(3);
+	const bookTokens = book.conditions
+		.flatMap((condition) => condition.tokens.map((token) => token.tokenId))
+		.sort();
+
+	it("is the target-book tokens when nothing is open", () => {
+		expect(
+			positionGapCohortTokenIds({
+				snapshot: book,
+				openBuyOrders: [],
+				activeBuys: [],
+			}),
+		).toEqual(bookTokens);
+	});
+
+	it("adds open-BUY and active-buy tokens outside the book, deduplicated", () => {
+		const ids = positionGapCohortTokenIds({
+			snapshot: book,
+			openBuyOrders: [
+				{ tokenId: "retired-open" },
+				{ tokenId: bookTokens[0] as string },
+			],
+			activeBuys: [{ tokenId: "retired-active" }, { tokenId: "retired-open" }],
+		});
+		expect(ids).toEqual(
+			[...bookTokens, "retired-active", "retired-open"].sort(),
+		);
+	});
+
+	it("covers every cohort the planner-visible pruning keeps", () => {
+		const cohorts = [
+			...bookTokens.map((tokenId) => ({
+				conditionId: tokenId.split("-")[0] as string,
+				tokenId,
+			})),
+			{ conditionId: "retired-condition", tokenId: "retired-open" },
+			{ conditionId: "retired-condition", tokenId: "retired-history" },
+		];
+		const openBuyOrders = [
+			{ conditionId: "retired-condition", tokenId: "retired-open" },
+		];
+		const ids = new Set(
+			positionGapCohortTokenIds({
+				snapshot: book,
+				openBuyOrders,
+				activeBuys: [],
+			}),
+		);
+		const kept = selectPlannerRelevantCohorts({
+			snapshot: book,
+			openBuyOrders,
+			cohorts,
+		});
+		expect(kept.length).toBe(bookTokens.length + 1);
+		for (const cohort of kept) expect(ids.has(cohort.tokenId)).toBe(true);
+		expect(ids.has("retired-history")).toBe(false);
 	});
 });

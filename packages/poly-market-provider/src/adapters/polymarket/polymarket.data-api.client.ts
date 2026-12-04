@@ -36,6 +36,7 @@ import {
   PolymarketLeaderboardV2ResponseSchema,
   PolymarketPagedRowsV2Schema,
   PolymarketPositionIdentityV2Schema,
+  PolymarketTokensV2ResponseSchema,
   PolymarketTradeIdentityV2Schema,
   type PolymarketTradeV2,
   PolymarketTradeV2Schema,
@@ -349,6 +350,9 @@ const DEFAULT_TIMEOUT_MS = 5000;
 const POSITIONS_V2_CONDITION_CHUNK_SIZE = 20;
 const POSITIONS_V2_MAX_CURSOR_PAGES = 100;
 const POSITIONS_V2_PAGE_SIZE = 1000;
+/** Data API `/v2/tokens` rejects more than 50 distinct `token_id` values (HTTP 400). */
+export const POLY_DATA_API_TOKENS_MAX_IDS = 50;
+
 const CONDITION_ID_PATTERN = /^0x[0-9a-fA-F]{64}$/;
 
 export interface ListTopTradersParams {
@@ -1006,6 +1010,47 @@ export class PolymarketDataApiClient {
         displayUsernamePublic: holder.display_username_public ?? false,
       }))
     );
+  }
+
+  /**
+   * `GET /v2/tokens?token_id=<id>,<id>,…` — the ledger `module` of up to
+   * {@link POLY_DATA_API_TOKENS_MAX_IDS} distinct tokens in ONE call. This is
+   * the sampled cross-check for `ledgerFromPositionId` (`findLedgerMismatches`),
+   * never the source of a ledger choice: the id layout decides with no call.
+   * Callers send at most one call per closure-proof run and never wait a chain
+   * read on it. Tokens the API does not return are simply absent.
+   */
+  async listTokenModulesV2(
+    tokenIds: readonly string[],
+    params?: { signal?: AbortSignal | undefined }
+  ): Promise<
+    Array<{ tokenId: string; conditionId: string; module: string }>
+  > {
+    const distinct = [...new Set(tokenIds)];
+    if (distinct.length === 0) return [];
+    if (distinct.length > POLY_DATA_API_TOKENS_MAX_IDS) {
+      throw new Error(
+        `listTokenModulesV2: at most ${POLY_DATA_API_TOKENS_MAX_IDS} distinct token ids per call, got ${distinct.length}`
+      );
+    }
+    for (const id of distinct) {
+      if (!/^\d+$/.test(id)) {
+        throw new Error("listTokenModulesV2: token ids must be decimal digits");
+      }
+    }
+    const url = v2Url(this.baseUrl, "/v2/tokens", {
+      token_id: distinct.join(","),
+    });
+    const response = parseResponse(
+      PolymarketTokensV2ResponseSchema,
+      await this.fetchJson(url, params?.signal),
+      "/v2/tokens"
+    );
+    return response.data.map((row) => ({
+      tokenId: row.token_id,
+      conditionId: row.condition_id.toLowerCase(),
+      module: row.module,
+    }));
   }
 
   /**

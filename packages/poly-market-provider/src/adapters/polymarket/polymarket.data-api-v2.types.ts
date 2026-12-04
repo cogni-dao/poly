@@ -253,3 +253,19 @@ export const PolymarketValueV2ResponseSchema = z.object({
     .passthrough()
     .nullable(),
 });
+
+/**
+ * `/v2/tokens`: one row per token. `module` is `v1_ctf` for Conditional Tokens
+ * and `binary` / `neg_risk` / another module for PositionManager tokens.
+ */
+export const PolymarketTokenModuleRowV2Schema = z
+  .object({
+    token_id: z.string().min(1),
+    condition_id: z.string().min(1),
+    module: z.string().min(1),
+  })
+  .passthrough();
+
+export const PolymarketTokensV2ResponseSchema = z.object({
+  data: z.array(PolymarketTokenModuleRowV2Schema),
+});

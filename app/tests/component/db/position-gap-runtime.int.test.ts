@@ -951,8 +951,15 @@ describe("position-gap runtime persistence", () => {
 		expect(Number(cohort?.remainingShares)).toBe(6);
 		expect(Number(cohort?.openOrderShares)).toBe(0);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(2);
-		const runtime = await store.loadPlannerState(scope);
+		const runtime = await store.loadPlannerState(scope, [
+			"token-canceled-receipt",
+		]);
 		expect(runtime.cohorts[0]?.acquiredMirrorShares).toBe(4);
+		// story.5174: cohort reads are token-bounded; other tokens are not read.
+		expect(
+			(await store.loadPlannerState(scope, ["token-unrelated"])).cohorts,
+		).toEqual([]);
+		expect((await store.loadPlannerState(scope)).cohorts).toEqual([]);
 		expect(runtime.activeBuys.map((entry) => entry.id)).toContain(buy.id);
 		await db.insert(polyCopyTradeFills).values({
 			billingAccountId: accountA,
@@ -1039,6 +1046,7 @@ describe("position-gap runtime persistence", () => {
 			netShares: 50,
 			activationPriceCap: 0.3,
 		};
+		const activationTokens = [firstPosition.tokenId, latePosition.tokenId];
 		const projection = (
 			existing: Awaited<ReturnType<typeof store.loadCohorts>>,
 			positions: readonly (typeof firstPosition)[],
@@ -1099,7 +1107,7 @@ describe("position-gap runtime persistence", () => {
 			);
 
 		const late = projection(
-			await store.loadCohorts(scope),
+			await store.loadCohorts(scope, activationTokens),
 			[firstPosition, latePosition],
 			2,
 		);
@@ -1136,7 +1144,7 @@ describe("position-gap runtime persistence", () => {
 		]);
 
 		const timerReplay = projection(
-			await store.loadCohorts(scope),
+			await store.loadCohorts(scope, activationTokens),
 			[firstPosition, latePosition],
 			3,
 		);
@@ -1145,7 +1153,7 @@ describe("position-gap runtime persistence", () => {
 
 		const restartedStore = new PositionGapRuntimeStore(db);
 		const restartReplay = projection(
-			await restartedStore.loadCohorts(scope),
+			await restartedStore.loadCohorts(scope, activationTokens),
 			[firstPosition, latePosition],
 			4,
 		);
@@ -1157,7 +1165,20 @@ describe("position-gap runtime persistence", () => {
 			.where(eq(polyPositionGapCohorts.cohortKey, lateCreation.cohortKey));
 		const afterResolve = await new PositionGapRuntimeStore(db).loadCohorts(
 			scope,
+			activationTokens,
 		);
+		// story.5174: only the requested tokens are read.
+		const firstTokenOnly = await new PositionGapRuntimeStore(db).loadCohorts(
+			scope,
+			[firstPosition.tokenId],
+		);
+		expect(firstTokenOnly.length).toBeGreaterThan(0);
+		expect(
+			firstTokenOnly.every((row) => row.tokenId === firstPosition.tokenId),
+		).toBe(true);
+		expect(
+			await new PositionGapRuntimeStore(db).loadCohorts(scope, []),
+		).toEqual([]);
 		// bug.5051: resolved rows are still loaded (they feed allowance sums,
 		// held-share attribution and creation dedupe); only the jsonb is skipped.
 		expect(afterResolve.map((row) => row.cohortKey)).toContain(

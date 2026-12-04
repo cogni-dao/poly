@@ -3,7 +3,7 @@
 
 /**
  * Module: `@cogni/poly-market-provider/adapters/polymarket/polymarket.clob-public.client`
- * Purpose: Read-only client for the public, unauthenticated Polymarket CLOB endpoints — market resolution (`/markets/{conditionId}`), price history (`/prices-history`), token midpoint (`/midpoint`), last trade (`/last-trade-price`), and authoritative open-or-settled marks.
+ * Purpose: Read-only client for the public, unauthenticated Polymarket CLOB endpoints — market resolution (`/markets/{conditionId}`), market protocol version (`/clob-markets/{conditionId}` field `v`), price history (`/prices-history`), token midpoint (`/midpoint`), last trade (`/last-trade-price`), and authoritative open-or-settled marks.
  * Scope: Public reads only. Does not place orders, does not require auth, does not load env. Distinct from `polymarket.clob.adapter.ts` (which signs orders) — this is a public-read sibling.
  * Invariants:
  *   - PACKAGES_NO_ENV, READ_ONLY.
@@ -18,6 +18,7 @@
  */
 
 import type { MarketResolutionInput } from "../../analysis/wallet-metrics.js";
+import type { ClobMarketVersionResult } from "./polymarket.protocol.js";
 
 const DEFAULT_CLOB_PUBLIC_BASE_URL = "https://clob.polymarket.com";
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -104,6 +105,48 @@ export class PolymarketClobPublicClient {
       };
     } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * Protocol version of one market: CLOB `/clob-markets/{conditionId}` field
+   * `v` (`"v1"` = Conditional Tokens, `"v2"` = Protocol V2). The key is the
+   * 66-character condition id (a V2 id is bytes31 right-padded with a zero
+   * byte). Never throws: a transport, HTTP, parse or unrecognised-`v` failure is
+   * a typed `{ ok: false }`, never a defaulted version
+   * (UNKNOWN_PROTOCOL_IS_UNAVAILABLE). Callers cache per condition — see
+   * `createPolymarketMarketProtocolResolver`.
+   */
+  async getMarketVersion(
+    conditionId: string,
+    signal?: AbortSignal
+  ): Promise<ClobMarketVersionResult> {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(conditionId)) {
+      return { ok: false, reason: "unparseable" };
+    }
+    const url = new URL(`/clob-markets/${conditionId}`, this.baseUrl);
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      if (signal?.aborted) return { ok: false, reason: "network" };
+      const response = await this.fetchImpl(url.toString(), {
+        signal: controller.signal,
+      });
+      if (!response.ok) return { ok: false, reason: "http_error" };
+      const json = (await response.json()) as Record<string, unknown> | null;
+      const version = json?.v;
+      if (version === "v1" || version === "v2") return { ok: true, version };
+      return {
+        ok: false,
+        reason: version === undefined ? "unparseable" : "unknown_version",
+      };
+    } catch {
+      return { ok: false, reason: "network" };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);

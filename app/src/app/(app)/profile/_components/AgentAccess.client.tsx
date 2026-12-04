@@ -24,5 +24,9 @@ export const PROFILE_AGENT_ACCESS_ENDPOINTS = {
 export function ProfileAgentAccess(): ReactElement {
   // An AI's one-time link (`/profile#agent-request=<token>`): read once, removed from the address bar at once, and used to highlight the ask.
   const token = useApprovalFragment();
-  return <AgentAccessSection endpoints={PROFILE_AGENT_ACCESS_ENDPOINTS} token={token} />;
+  // `mode="account"` is required: the shared section defaults to the admin table, which hides account asks and renders nothing for a
+  // non-admin. Without it an AI's approval link opens an empty section (bug.5084).
+  return (
+    <AgentAccessSection endpoints={PROFILE_AGENT_ACCESS_ENDPOINTS} mode="account" token={token} />
+  );
 }
