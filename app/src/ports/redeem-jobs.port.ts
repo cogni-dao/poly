@@ -112,11 +112,15 @@ export interface RedeemJobsPort {
   claimNextPending(funderAddress: `0x${string}`): Promise<RedeemJob | null>;
 
   /**
-   * Reaper — rows in `status='submitted'` whose `submitted_at_block + N <= head`
-   * and that have no observed `PayoutRedemption` yet. Caller branches on
-   * `receiptBurnObserved` per the transition state machine.
+   * Reaper — rows in `status='submitted'` for `funderAddress` whose
+   * `submitted_at_block + N <= head` and that have no observed
+   * `PayoutRedemption` yet. Caller branches on `receiptBurnObserved` per the
+   * transition state machine. Funder-scoped like `claimNextPending`: the
+   * reaper checks chain truth (getLogs redeemer, balanceOf) with its OWN
+   * funder, so it must never see another tenant's rows (bug.5085).
    */
   claimReaperCandidates(
+    funderAddress: `0x${string}`,
     headBlock: bigint,
     finalityBlocks: bigint
   ): Promise<RedeemJob[]>;

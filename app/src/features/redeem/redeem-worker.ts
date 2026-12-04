@@ -71,6 +71,7 @@ import {
   transition,
 } from "@/core";
 import type { RedeemJobsPort } from "@/ports";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 import { buildSubmitArgs } from "./build-submit-args";
 import {
@@ -536,8 +537,20 @@ export class RedeemWorker {
   private async reapStale(): Promise<void> {
     const headBlock = await this.deps.publicClient.getBlockNumber();
     const candidates = await this.deps.redeemJobs.claimReaperCandidates(
+      this.deps.funderAddress,
       headBlock,
       this.deps.finalityBlocks
+    );
+    // Per-tick proof signal (bug.5085): logged before the early return so a
+    // zero count is visible too. Prod validation compares it with a read-only
+    // count of this funder's submitted rows past finality.
+    this.deps.logger.info(
+      {
+        event: EVENT_NAMES.POLY_REDEEM_REAPER_CANDIDATES,
+        worker_funder: this.deps.funderAddress,
+        candidates: candidates.length,
+      },
+      "redeem-worker: reaper candidates"
     );
     if (candidates.length === 0) return;
 
@@ -612,6 +625,8 @@ export class RedeemWorker {
             {
               event: "poly.ctf.redeem.job_confirmed",
               source: "reaper",
+              funder: job.funderAddress,
+              worker_funder: this.deps.funderAddress,
               job_id: job.id,
               condition_id: job.conditionId,
               tx_hash: payoutTx,
@@ -628,6 +643,7 @@ export class RedeemWorker {
               job_id: job.id,
               condition_id: job.conditionId,
               funder: job.funderAddress,
+              worker_funder: this.deps.funderAddress,
               tx_hashes: job.txHashes,
               flavor: job.flavor,
             },
@@ -658,6 +674,7 @@ export class RedeemWorker {
             job_id: job.id,
             condition_id: job.conditionId,
             funder: job.funderAddress,
+            worker_funder: this.deps.funderAddress,
             tx_hashes: job.txHashes,
             flavor: job.flavor,
             balance: balance.toString(),

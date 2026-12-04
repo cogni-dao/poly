@@ -242,6 +242,7 @@ export class DrizzleRedeemJobsAdapter implements RedeemJobsPort {
   }
 
   async claimReaperCandidates(
+    funderAddress: `0x${string}`,
     headBlock: bigint,
     finalityBlocks: bigint
   ): Promise<RedeemJob[]> {
@@ -250,12 +251,17 @@ export class DrizzleRedeemJobsAdapter implements RedeemJobsPort {
     // (markAbandoned/markTransientFailure both transition `submitted` to
     // distinct terminal/intermediate states; a second pod's call lands as
     // a no-op overwrite or wrong_status_for_event in the transitions guard).
+    //
+    // Funder-scoped (bug.5085): exact `funder_address = $funder`, same as
+    // claimNextPending — no lower(), so the unique (funder, condition) index
+    // and the submitted partial index keep serving the read.
     const cutoff = headBlock - finalityBlocks;
     const rows = await this.db
       .select()
       .from(polyRedeemJobs)
       .where(
         sql`${polyRedeemJobs.status} = 'submitted'
+          AND ${polyRedeemJobs.funderAddress} = ${funderAddress}
           AND ${polyRedeemJobs.submittedAtBlock} IS NOT NULL
           AND ${polyRedeemJobs.submittedAtBlock} <= ${cutoff}`
       );

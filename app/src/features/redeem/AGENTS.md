@@ -59,6 +59,7 @@ Event-driven CTF redeem pipeline (task.0388). Replaces the deleted polling sweep
 
 ## Invariants
 
+- **REAPER_IS_FUNDER_SCOPED** — `claimReaperCandidates(funder, …)` returns only the worker's own funder's `submitted` rows (exact `funder_address` match); the reaper checks chain truth with its own funder, so it must never decide another tenant's job (bug.5085). Decision lines carry `worker_funder`; each tick logs `poly.ctf.redeem.reaper_candidates {worker_funder, candidates}`.
 - **REAPER_QUERIES_CHAIN_TRUTH** — at N=5 the reaper consults `getLogs` for `PayoutRedemption(redeemer=funder)` and `balanceOf(funder, positionId)`, then dispatches `reaper_chain_evidence`. The receipt-burn flag set at submission time is observational only and never decides confirm-vs-bleed (bug.0403 — flag was previously corrupted by no-op retries, producing false bleed alerts).
 - **REDEEM_REQUIRES_BURN_OBSERVATION** — bleed is detected when no `PayoutRedemption` was emitted for the funder AND `balanceOf > 0` at N=5. Bleed ⇒ `poly.ctf.redeem.bleed_detected@50` + abandoned/malformed. `balance==0` with no payout ⇒ confirmed defensively at warn-level (off-pipeline settlement).
 - **REDEEM_COMPLETION_IS_EVENT_OBSERVED** — both subscriber `payout_redemption_observed` and reaper `reaper_chain_evidence` (with `payoutObserved`) flip rows to `confirmed`. Reorg-removed logs revert `confirmed → submitted` via the subscriber.
