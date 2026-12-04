@@ -41,7 +41,7 @@ Generic Polymarket wallet observation primitive. Emits normalized `Fill[]` for a
 - **Exports (adapter):** `createPolymarketChainActivitySource({ publicClient, client, wallet, logger, metrics, refreshAssetsIntervalMs?, heartbeatIntervalMs? })` — Polygon `OrderFilled` chain logs on Polymarket CTF Exchange V2 + NegRisk Exchange V2 contracts, filtered at RPC by `maker = target_wallet`. Polymarket emits two `OrderFilled` events per match (one per party from `_emitTakerFilledEvents` + `_emitOrderFilledEvent`); the maker-side event puts the target in the `maker` topic slot and carries target's order side directly in the `side` field. Two subscriptions per target (V2 + NegRisk V2). Per-wallet `listAllUserPositions` (paginated, bug.5055) snapshot enriches `(condition_id, outcome, end_date)` metadata. Latency ~2s (one Polygon block) end-to-end.
 - **Exports (pure helpers):** `decodeOrderFilledForTarget(log, wallet)`, `chainFillId({ txHash, logIndex, side })`.
 - **Exports (metrics):** `WALLET_WATCH_METRICS` (cursor/drain duration) + `WALLET_WATCH_CHAIN_METRICS` (logs/fills/skips/metadata-refresh).
-- **Exports (types):** `NextFillsResult`, `PolymarketChainActivitySource`, `PolymarketChainActivitySourceDeps`.
+- **Exports (types):** `NextFillsResult`, `PolymarketChainActivitySource`, `PolymarketChainActivitySourceDeps`, `PositionsRefreshedSnapshot`.
 
 ## Invariants
 
@@ -53,6 +53,7 @@ Generic Polymarket wallet observation primitive. Emits normalized `Fill[]` for a
 - **CURSOR_IS_MAX_TIMESTAMP** — `newSince` = max `block.timestamp` (unix seconds) emitted this drain. Callers persist + feed back next tick.
 - **CHAIN_TRANSPORT_IS_PUSH** (bug.5051) — the caller-supplied `publicClient` MUST use viem's `webSocket()` transport. `watchContractEvent` over WSS issues `eth_subscribe` (push, server-side filter — no client filter to expire). HTTP transport falls back to filter polling, which Alchemy GCs and viem 2.39 does not recreate. Container wires `webSocket(POLYGON_RPC_WSS_URL)`; missing → mirror does not start. viem's built-in reconnect handles transient drops (`WSS_RECONNECT_OWNED_BY_VIEM`); do not add bespoke retry. The same WSS client multiplexes all per-target subscriptions plus `getBlock` requests onto one connection.
 - **WAKE_FANOUT_ISOLATED** — `subscribeWake` callbacks fire inside `onLog`. One bad subscriber MUST NOT prevent other subscribers from running, MUST NOT escape `onLog`, and MUST NOT block buffering. Implementations wrap each callback in try/catch + warn-log.
+- **POSITIONS_WALK_FEEDS_ONE_CALLBACK** (bug.5074) — each SUCCESSFUL 60s metadata walk hands its rows and walk-start time to the bootstrap-injected `onPositionsRefreshed`; there is no second walk, nothing is delivered after `stop()`, and a throwing callback is logged and swallowed. A fill whose block time fell back to wall clock carries `attributes.observed_at_source = "wallclock"` so time-merging consumers treat it as unavailable.
 
 ## Responsibilities
 

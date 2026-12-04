@@ -9,7 +9,11 @@ import {
 } from "@cogni/poly-market-provider";
 import { describe, expect, it, vi } from "vitest";
 import { buildMirrorTargetConfig } from "@/bootstrap/jobs/copy-trade-mirror.job";
-import { runMirrorTick } from "@/features/copy-trade/mirror-pipeline";
+import {
+	runMirrorTick,
+	type TargetPositionRead,
+} from "@/features/copy-trade/mirror-pipeline";
+import type { TargetConditionPositionView } from "@/features/copy-trade/types";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import type {
 	OpenOrderRow,
@@ -53,6 +57,16 @@ const expiredFill: Fill = {
 	...buyFill,
 	attributes: { ...buyFill.attributes, end_date: "2026-10-06T00:00:00.000Z" },
 };
+
+/** A Data API fallback read of a condition view (the legacy per-fill path). */
+function fallbackRead(view: TargetConditionPositionView): TargetPositionRead {
+	return {
+		view,
+		source: "fallback",
+		book_age_ms: null,
+		book_rows_after_fill: null,
+	};
+}
 
 function recordingLogger(entries: Record<string, unknown>[]) {
 	const build = (bindings: Record<string, unknown>): LoggerPort => ({
@@ -177,18 +191,22 @@ function commonDeps(
 			minUsdcNotional: 1,
 			tickSize: 0.001,
 		}),
-		getTargetConditionPosition: async () => ({
-			condition_id: "condition",
-			tokens: [
-				{
-					token_id: "token-1",
-					size_shares: 100,
-					cost_usdc: 50,
-					current_value_usdc: 50,
-				},
-			],
+		getTargetConditionPosition: async () =>
+			fallbackRead({
+				condition_id: "condition",
+				tokens: [
+					{
+						token_id: "token-1",
+						size_shares: 100,
+						cost_usdc: 50,
+						current_value_usdc: 50,
+					},
+				],
+			}),
+		getTargetPortfolioCurrentValue: async () => ({
+			valueUsdc: 100,
+			observedAtMs: 0,
 		}),
-		getTargetPortfolioCurrentValue: async () => 100,
 		getMirrorPortfolioSnapshot: async () => ({
 			currentValueUsdc: 100,
 			positions: [],
@@ -853,17 +871,18 @@ describe("position_gap legacy fill-pipeline boundary", () => {
 
 		await runMirrorTick({
 			...deps,
-			getTargetConditionPosition: async () => ({
-				condition_id: "condition",
-				tokens: [
-					{
-						token_id: "token-1",
-						size_shares: 2,
-						cost_usdc: 1,
-						current_value_usdc: 1,
-					},
-				],
-			}),
+			getTargetConditionPosition: async () =>
+				fallbackRead({
+					condition_id: "condition",
+					tokens: [
+						{
+							token_id: "token-1",
+							size_shares: 2,
+							cost_usdc: 1,
+							current_value_usdc: 1,
+						},
+					],
+				}),
 			getOperatorPositions: async () => [{ asset: "token-1", size: 10 }],
 			closePosition,
 		});

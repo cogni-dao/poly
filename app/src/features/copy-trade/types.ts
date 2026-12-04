@@ -327,6 +327,26 @@ export type TargetConditionPositionView = z.infer<
   typeof TargetConditionPositionViewSchema
 >;
 
+/**
+ * A target condition position plus where it came from (bug.5074). `book` is the
+ * chain-fed fill book (zero Data API calls); `fallback` is the per-fill Data API
+ * read. `view` is undefined when the source had nothing to say.
+ */
+export interface TargetPositionRead {
+  view: TargetConditionPositionView | undefined;
+  source: "book" | "fallback";
+  /** Age of the snapshot behind a `book` view; null for `fallback`. */
+  book_age_ms: number | null;
+  /** Tokens whose snapshot row already contains fills after the deciding fill; null for `fallback`. */
+  book_rows_after_fill: number | null;
+}
+
+/** Whole-book target value (USDC) and when it was observed (epoch ms). */
+export interface TargetPortfolioValueRead {
+  valueUsdc: number;
+  observedAtMs: number;
+}
+
 export const PositionBranchSchema = z.enum([
   "none",
   "new_entry",
