@@ -2874,8 +2874,17 @@ function createContainer(): Container {
 		nodeAdmin: createApproversNodeAdminAuthority(),
 		log,
 		toolBundle: [...POLY_CORE_TOOL_BUNDLE],
-		ensureBillingAccount: async (userId) =>
-			(await serviceAccountService.getOrCreateBillingAccountForUser({ userId })).id,
+		// NO_NESTED_SERVICE_CONNECTION (bug.5084): the authority calls this INSIDE its own service-role transaction, which holds the
+		// service pool's connection (pool max 1 on shared-tier lanes). A service-pool query here waits for itself until the
+		// connection closes (30 s, 503 on Approve). The person's own (app_user) pool is a separate connection and is the right plane.
+		ensureBillingAccount: async (userId) => {
+			const own = new UserDrizzleAccountService(
+				db,
+				toUserId(userId),
+				financialLedger,
+			);
+			return (await own.getOrCreateBillingAccountForUser({ userId })).id;
+		},
 	});
 	const nodeAdminPort = createNodeAdminPort(agentAuthority);
 
