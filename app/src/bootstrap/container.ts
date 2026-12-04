@@ -463,6 +463,8 @@ let _marketOutcomeStop: (() => void) | null = null;
 // Paper-account fact projection stop fn (migration 0083). Local SQL projection
 // over our own ledger + one CLOB midpoint per open position.
 let _paperProjectionStop: (() => void) | null = null;
+// Hourly mirror coverage canary stop fn (task.1791071017). Reads only.
+let _mirrorCoverageCanaryStop: (() => void) | null = null;
 // Per-asset price-history mirror job stop fn (task.5018). Public CLOB only.
 let _priceHistoryStop: (() => void) | null = null;
 // Top-wallets leaderboard mirror job stop fn (bug.5017). Public Data API only.
@@ -551,6 +553,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_paperProjectionStop = null;
+	}
+	if (_mirrorCoverageCanaryStop) {
+		try {
+			_mirrorCoverageCanaryStop();
+		} catch {
+			// Best-effort.
+		}
+		_mirrorCoverageCanaryStop = null;
 	}
 	if (_priceHistoryStop) {
 		try {
@@ -2147,6 +2157,68 @@ function createContainer(): Container {
 					err: err instanceof Error ? err.message : String(err),
 				},
 				"paper projection job boot failed — continuing without paper facts",
+			);
+		}
+	})();
+
+	// task.1791071017 — hourly mirror coverage canary. Compares each target's
+	// Data API TRADE hashes for the last closed hour with every mirroring
+	// tenant's decisions and logs `poly.mirror.coverage_canary` + the
+	// `poly_mirror_chain_coverage_ratio` gauge. Read-only; one single-flight
+	// walk per target per hour through the shared Data API limiter, so it is
+	// not gated on the observation writer lever. `unknown_exchange` means an
+	// OrderFilled emitter outside the protocol registry (task.1791071013).
+	void (async () => {
+		try {
+			const { startMirrorCoverageCanaryJob } = await import(
+				"@/bootstrap/jobs/mirror-coverage-canary.job"
+			);
+			const {
+				PolymarketDataApiClient: CanaryDataApiClient,
+				POLYMARKET_ORDER_FILLED_EMITTERS,
+			} = await import("@cogni/poly-market-provider/adapters/polymarket");
+			const {
+				polyMirrorChainCoverageRatio,
+				polyMirrorChainLastHourStartSeconds,
+				polyMirrorChainUnknownExchange,
+			} = await import("@/shared/observability/server/metrics");
+			const canaryStop = startMirrorCoverageCanaryJob({
+				db: serviceDb,
+				targetSource: copyTradeTargetSource,
+				dataApiClient: new CanaryDataApiClient(),
+				knownExchanges: POLYMARKET_ORDER_FILLED_EMITTERS,
+				polygonRpcUrl: env.POLYGON_RPC_URL,
+				logger:
+					log as unknown as import("@/bootstrap/jobs/mirror-coverage-canary.job").MirrorCoverageCanaryJobDeps["logger"],
+				metrics: {
+					setCoverageRatio: (labels, ratio) =>
+						polyMirrorChainCoverageRatio.labels(labels).set(ratio),
+					clearCoverageRatio: (labels) =>
+						polyMirrorChainCoverageRatio.remove(labels),
+					setUnknownExchange: (labels, count) =>
+						polyMirrorChainUnknownExchange.labels(labels).set(count),
+					clearUnknownExchange: (labels) =>
+						polyMirrorChainUnknownExchange.remove(labels),
+					setLastHourStartSeconds: (seconds) =>
+						polyMirrorChainLastHourStartSeconds.set(seconds),
+					clearLastHourStartSeconds: () =>
+						polyMirrorChainLastHourStartSeconds.remove({}),
+				},
+			});
+			// task.5016 — leadership was lost while this boot was in flight.
+			if (epoch !== _jobsEpoch) {
+				canaryStop();
+				return;
+			}
+			_mirrorCoverageCanaryStop = canaryStop;
+		} catch (err: unknown) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_MIRROR_COVERAGE_CANARY,
+					phase: "boot_failed",
+					err: err instanceof Error ? err.message : String(err),
+				},
+				"mirror coverage canary boot failed — continuing without the hourly coverage number",
 			);
 		}
 	})();
