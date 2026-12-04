@@ -18,7 +18,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-// @ts-expect-error -- plain .mjs script with no type declarations
 import { isAlreadyPresent } from "../../../../../../scripts/db/migrate-doltgres.mjs";
 
 const fakeSql = (present: boolean) => {

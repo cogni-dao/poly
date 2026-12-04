@@ -9,7 +9,7 @@
  *   - JOURNAL_CONTINUES: idx 7 follows 0006 with a strictly later `when` (a lower `when` silently no-ops on a deployed database).
  *   - SNAPSHOT_CHAIN: the 0007 snapshot chains from the 0006 one.
  *   - SCHEMA_MATCHES: the 0007 snapshot's `work_item_artifacts` and `work_items` equal the drizzle tables the released package reads and writes.
- *   - LEGACY_QUEUE_FOLLOWS_THE_LADDER: the migration backfills `status_revision` to `revision` and sends `needs_merge` rows to `needs_closeout`.
+ *   - LEGACY_QUEUE_FOLLOWS_THE_LADDER: the migration sends `needs_merge` rows to `needs_closeout`, then backfills `status_revision` to `revision`; both are replay-safe (`status_revision = 0` only).
  * Side-effects: none (filesystem reads)
  * Links: .claude/skills/schema-update/SKILL.md, bug.5077
  * @internal
@@ -82,14 +82,14 @@ describe("poly work-item artifacts migration 0007", () => {
     });
   });
 
-  it("backfills status_revision and rewrites needs_merge to needs_closeout", () => {
+  it("rewrites needs_merge before the backfill, and both only touch rows not yet backfilled", () => {
     const sql = read("0007_work_item_artifacts.sql");
-    expect(sql).toContain(
-      'UPDATE "work_items" SET "status_revision" = "revision" WHERE "status_revision" = 0'
-    );
-    expect(sql).toContain(
-      `UPDATE "work_items" SET "status" = 'needs_closeout' WHERE "status" = 'needs_merge'`
-    );
+    const rewrite = `UPDATE "work_items" SET "status" = 'needs_closeout' WHERE "status" = 'needs_merge' AND "status_revision" = 0`;
+    const backfill =
+      'UPDATE "work_items" SET "status_revision" = "revision" WHERE "status_revision" = 0';
+    expect(sql).toContain(rewrite);
+    expect(sql).toContain(backfill);
+    expect(sql.indexOf(rewrite)).toBeLessThan(sql.indexOf(backfill));
   });
 
   it("matches the drizzle tables the released package uses", () => {
