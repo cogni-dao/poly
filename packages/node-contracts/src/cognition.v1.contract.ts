@@ -59,7 +59,9 @@ export const CognitionBundleResponseSchema = z.object({
 	/** Recall + contribute pointers (paths, not bodies). */
 	recallProtocol: z.string(),
 	/**
-	 * Fully-rendered GFM bundle. A SessionStart hook echoes this verbatim to
+	 * Fully-rendered GFM bundle. `?audience=worker` omits the human-only
+	 * agent/status contracts and CTO identity; absent/unknown audience preserves
+	 * the default bundle. A SessionStart hook echoes this verbatim to
 	 * stdout (Claude Code + Codex both inject SessionStart stdout into context).
 	 */
 	markdown: z.string(),
