@@ -1798,7 +1798,12 @@ function createContainer(): Container {
 						if (!targetBook) {
 							throw new Error("target book missing for a mirror-poll target");
 						}
-						const mirrorSource = applyBookOnFetch(source, targetBook, Date.now);
+						const mirrorSource = applyBookOnFetch(
+							source,
+							targetBook,
+							Date.now,
+							mirrorLogger,
+						);
 						// The book decides when it can answer as-of the deciding fill; any
 						// unavailable answer runs the existing per-fill Data API read,
 						// unchanged (fail closed: a failed read throws, never zero).

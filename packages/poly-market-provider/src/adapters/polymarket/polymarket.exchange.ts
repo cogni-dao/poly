@@ -25,6 +25,32 @@ export const POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2 =
   "0xe2222d279d744050d28e00520010520000310F59" as const;
 
 /**
+ * Polymarket ExchangeV3 ("ExchangeV3 Poly v2" in the docs) — a proxy whose
+ * implementation is `0x641b40ec414a076b9e79E703Fc7BF4EBEC248Bb7`. Since
+ * ~2026-12-04 03:40Z the CLOB settles most trades here, including most of
+ * target RN1's (bug.5079). It emits the same `OrderFilled` event (same topic0,
+ * same indexed layout) as the V2 exchanges. Sources: docs.polymarket.com
+ * contract-addresses page; `@polymarket/clob-client-v2` >= 1.2.0 `config.ts`
+ * `exchangeV3` (orders routed here have EIP-712 domain version "3" and are
+ * never neg-risk routed — it is one exchange for both market kinds).
+ */
+export const POLYGON_POLYMARKET_EXCHANGE_V3 =
+  "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa" as const;
+
+/**
+ * Every Polymarket exchange contract whose `OrderFilled` events the chain
+ * wallet-watch source must subscribe to. A target's fills land on whichever
+ * exchange the CLOB routed the match to, so a missing entry silently drops
+ * that share of the target's trades (bug.5079). Add new exchanges HERE; the
+ * chain source subscribes to every entry (no hardcoded pair).
+ */
+export const POLYMARKET_ORDERFILLED_EXCHANGES = [
+  { address: POLYGON_POLYMARKET_EXCHANGE_V2, label: "exchange" },
+  { address: POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2, label: "neg_risk" },
+  { address: POLYGON_POLYMARKET_EXCHANGE_V3, label: "exchange_v3" },
+] as const;
+
+/**
  * Canonical `keccak256` of the deployed `OrderFilled` event signature on both
  * V2 exchange contracts. Observed on-chain (e.g. tx
  * `0x622ee0123a0dc9ca3f79c6d6638de7c1ffeebdae03f0a3f1a5fa091816e16c9f`) and

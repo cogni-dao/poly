@@ -3,8 +3,8 @@
 
 /**
  * Module: `@features/wallet-watch/polymarket-chain-source`
- * Purpose: `WalletActivitySource` implementation that listens to Polygon `OrderFilled` events on Polymarket's CTF Exchange V2 + NegRisk Exchange V2 contracts, filtered at the RPC layer by indexed target-wallet topics. Replaces the `polymarket-ws-source` Data-API drain — the wake-up path was sub-second already, but `WS_NO_WALLET_IDENTITY` forced a ~5min `/trades` poll to attach wallet identity. Chain logs carry maker/taker as indexed event fields, so identity arrives with the data and the drain is gone.
- * Scope: One source instance per (target wallet). Holds 2 viem `watchContractEvent` subscriptions — one per exchange contract (V2 + NegRisk V2), filtered at the RPC layer by `maker = target_wallet`. Polymarket emits one `OrderFilled` per party per match, so the maker-only filter catches every target trade and the event's `side` field is target's side directly. Decodes price/size/side from log fields alone; enriches `(condition_id, outcome, end_date)` from a fully-paginated `listAllUserPositions(wallet)` snapshot refreshed every `refreshAssetsIntervalMs`. Pushes via `subscribeWake` callbacks; `fetchSince` drains the in-memory ring buffer.
+ * Purpose: `WalletActivitySource` implementation that listens to Polygon `OrderFilled` events on Polymarket's exchange contracts (V2, NegRisk V2, ExchangeV3 via POLYMARKET_ORDERFILLED_EXCHANGES), filtered at the RPC layer by indexed target-wallet topics. Replaces the `polymarket-ws-source` Data-API drain — the wake-up path was sub-second already, but `WS_NO_WALLET_IDENTITY` forced a ~5min `/trades` poll to attach wallet identity. Chain logs carry maker/taker as indexed event fields, so identity arrives with the data and the drain is gone.
+ * Scope: One source instance per (target wallet). Holds one viem `watchContractEvent` subscription per exchange in POLYMARKET_ORDERFILLED_EXCHANGES, filtered at the RPC layer by `maker = target_wallet`. Polymarket emits one `OrderFilled` per party per match, so the maker-only filter catches every target trade and the event's `side` field is target's side directly. Decodes price/size/side from log fields alone; enriches `(condition_id, outcome, end_date)` from a fully-paginated `listAllUserPositions(wallet)` snapshot refreshed every `refreshAssetsIntervalMs`. Pushes via `subscribeWake` callbacks; `fetchSince` drains the in-memory ring buffer.
  * Invariants:
  *   - FILL_ID_SHAPE_CHAIN — `fill_id = "chain:" + txHash + ":" + logIndex + ":" + side`. `(txHash, logIndex)` is a globally unique log coordinate, so the id is deterministic from chain state alone: two readers of the same log produce the same `fill_id` and `(target_id, fill_id)` unique-index dedupes correctly across replays + multi-pod. Cross-source collision with `data-api:` is structurally impossible (different prefix).
  *   - OBSERVED_AT_IS_BLOCK_TIMESTAMP — `observed_at` is the Polygon `block.timestamp` (ISO-8601) — same semantic as the prior data-api source's `trade.timestamp`, so the task.5042 lag histogram measures actual target → mirror latency and remains comparable across sources. `block.timestamp` is fetched via memoized `getBlock` (one RPC per unique block; logs in the same block share the cached value). On `getBlock` failure we fall back to wall-clock with a warn log + `getBlockTimestampFallback` counter — fills are NEVER dropped for a transient RPC issue; lag histogram degrades to a ≤ ~2 s under-report rather than silently losing trades.
@@ -27,8 +27,7 @@ import {
   type MetricsPort,
 } from "@cogni/poly-market-provider";
 import {
-  POLYGON_POLYMARKET_EXCHANGE_V2,
-  POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
+  POLYMARKET_ORDERFILLED_EXCHANGES,
   type PolymarketDataApiClient,
   type PolymarketUserPosition,
   polymarketExchangeOrderFilledAbi,
@@ -615,21 +614,10 @@ export function createPolymarketChainActivitySource(
     // and carries target's order side directly in the `side` field — so a
     // single `maker = [target]` filter per contract catches every target
     // trade and we read `side` from the event payload. One subscription per
-    // exchange contract = 2 total per target (V2 + NegRisk V2).
-    const contracts: Array<{
-      address: `0x${string}`;
-      label: "exchange" | "neg_risk";
-    }> = [
-      {
-        address: POLYGON_POLYMARKET_EXCHANGE_V2,
-        label: "exchange",
-      },
-      {
-        address: POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
-        label: "neg_risk",
-      },
-    ];
-    for (const c of contracts) {
+    // exchange contract in `POLYMARKET_ORDERFILLED_EXCHANGES` (bug.5079: the
+    // CLOB routes matches across several exchanges; a missing one silently
+    // drops that share of the target's fills).
+    for (const c of POLYMARKET_ORDERFILLED_EXCHANGES) {
       const unwatch = deps.publicClient.watchContractEvent({
         address: c.address,
         abi: polymarketExchangeOrderFilledAbi,
@@ -691,8 +679,7 @@ export function createPolymarketChainActivitySource(
       subscriptions: unwatches.length,
       refresh_interval_ms: refreshIntervalMs,
       heartbeat_interval_ms: heartbeatIntervalMs,
-      exchange_v2: POLYGON_POLYMARKET_EXCHANGE_V2,
-      neg_risk_exchange_v2: POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
+      exchanges: POLYMARKET_ORDERFILLED_EXCHANGES.map((c) => c.address),
     },
     "polymarket-chain-source: started"
   );
