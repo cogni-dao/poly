@@ -192,10 +192,16 @@ export const POST = wrapRouteHandlerWithLogging(
         ready: false,
         steps: 0,
       });
+      // Without the cause, an onboarding failure on a fresh lane is
+      // undiagnosable from logs (task.1791071011). Log the truncated message
+      // only, never the error object: SDK errors can carry request headers.
       ctx.log.error(
         {
           billing_account_id: account.id,
+          connection_id: connectionId,
           errorCode: "unknown_error",
+          err_class: err instanceof Error ? err.constructor.name : typeof err,
+          err: (err instanceof Error ? err.message : String(err)).slice(0, 500),
         },
         "poly.wallet.enable_trading.error"
       );

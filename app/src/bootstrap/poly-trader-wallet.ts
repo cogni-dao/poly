@@ -18,6 +18,8 @@ import { polyWalletConnections } from "@cogni/poly-db-schema";
 import type { PolyClobApiKeyCreds } from "@cogni/poly-wallet";
 import {
   createSecureClient,
+  forkEnvironmentConfig,
+  production,
   type Signer,
   type TransactionHandle,
 } from "@polymarket/client";
@@ -221,6 +223,20 @@ async function completeGaslessWorkflow(
   return result.value;
 }
 
+/**
+ * The SDK's `production` environment reads chain state through a public
+ * free-plan RPC that rejects JSON-RPC batches of more than 10 calls.
+ * `setupTradingApprovals` batches more, so Enable Trading failed for every new
+ * Deposit Wallet (task.1791071011). Route SDK chain reads through the node's
+ * own Polygon RPC instead.
+ */
+function polymarketEnvironment(polygonRpcUrl: string) {
+  return forkEnvironmentConfig(
+    { name: "production", rpc: polygonRpcUrl },
+    production
+  );
+}
+
 export async function createOfficialDepositWalletClient({
   signer,
   clobCreds,
@@ -237,16 +253,19 @@ export async function createOfficialDepositWalletClient({
     transport: http(polygonRpcUrl),
   });
   const polySigner = polymarketSignerFrom(walletClient);
+  const environment = polymarketEnvironment(polygonRpcUrl);
   const eoaClient = await createSecureClient({
     signer: polySigner,
     wallet: signer.address,
     credentials: clobCreds as never,
+    environment,
   });
   const builderCredentials = await createBuilderApiKey(eoaClient);
   const depositClient = await createSecureClient({
     signer: polySigner,
     credentials: clobCreds as never,
     apiKey: builderApiKey(builderCredentials),
+    environment,
   });
   return { depositClient, eoaClient, polySigner };
 }

@@ -32,6 +32,8 @@ const {
 
 vi.mock("@polymarket/client", () => ({
 	createSecureClient: createSecureClientMock,
+	forkEnvironmentConfig: vi.fn((fork, base) => ({ ...base, ...fork })),
+	production: { name: "production", chainId: 137 },
 }));
 vi.mock("@polymarket/client/actions", () => ({
 	createBuilderApiKey: createBuilderApiKeyMock,
@@ -128,6 +130,14 @@ describe("official Deposit Wallet transfer factory", () => {
 		});
 		expect(waitMock).toHaveBeenCalledOnce();
 		expect(result).toBe(TX_HASH);
+		// The SDK default RPC rejects batches above 10 calls (task.1791071011).
+		for (const [options] of createSecureClientMock.mock.calls) {
+			expect(options.environment).toMatchObject({
+				rpc: "https://polygon.example.test",
+				chainId: 137,
+			});
+		}
+		expect(createSecureClientMock).toHaveBeenCalledTimes(2);
 	});
 
 	it("fails closed when the derived wallet differs from persisted state", async () => {
