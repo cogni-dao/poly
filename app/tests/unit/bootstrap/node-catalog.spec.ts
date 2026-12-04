@@ -109,7 +109,7 @@ describe("this node's langgraph catalog", () => {
     }
   });
 
-  it("grants exactly one bounded write and no trade or policy capability", () => {
+  it("grants no write (the EDO lock is off) and no trade or policy capability", () => {
     const byId = new Map(
       [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map((bound) => [
         bound.contract.name,
@@ -119,7 +119,9 @@ describe("this node's langgraph catalog", () => {
     const writeTools = POLY_BRAIN_NODE_TOOL_IDS.filter(
       (toolId) => byId.get(toolId)?.effect === "state_change"
     );
-    expect(writeTools).toEqual([EDO_HYPOTHESIZE_NAME]);
+    // core__edo_hypothesize returns once the node admin turns on the edo:write lock.
+    expect(writeTools).toEqual([]);
+    expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__edo_hypothesize");
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain("core__knowledge_write");
     expect(POLY_BRAIN_NODE_TOOL_IDS).not.toContain(
       "core__work_item_transition"
