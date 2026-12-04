@@ -36,6 +36,7 @@ import {
   getPaperPortfolio,
   getPaperVenue,
 } from "@/bootstrap/poly-execution-venue";
+import { getPolyOrderRoutingConfig } from "@/bootstrap/poly-order-routing";
 import {
   getPolyTraderWalletAdapter,
   WalletAdapterUnconfiguredError,
@@ -108,7 +109,7 @@ export const POST = wrapRouteHandlerWithLogging(
       metrics: noopMetrics,
       polygonRpcUrl: env.POLYGON_RPC_URL,
       paperSidecarUrl: env.PAPER_SIDECAR_URL,
-      v2PlacementEnabled: env.POLY_V2_PLACEMENT_ENABLED,
+      orderRouting: getPolyOrderRoutingConfig(),
       // VENUE_RESOLVED_FROM_ACCOUNT. A paper account reads its positions from the
       // paper fact projection, but the user-facing FULL exit is a market order
       // and the paper sidecar has no market-order seam, so this route answers a

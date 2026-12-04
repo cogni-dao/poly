@@ -60,15 +60,21 @@
  *     `intent.attributes.mode` shadows were removed (task.5003); any attribute
  *     placed on an intent is purely advisory and the executor never reads it.
  *   - PROTOCOL_PER_ORDER (bug.5080) — every live order's Polymarket protocol comes
- *     from its target fill's emitter (`intent.attributes.exchange`, set by the
- *     mirror pipeline, no call) or, for fill-less paths (owner close/exit,
- *     position-gap BUY, SELL-to-close), from ONE process-wide market-protocol
- *     resolver keyed by condition id (`closePosition` stamps `condition_id` from
- *     the Data API position; `exitPosition` passes it to the adapter). The BUY
- *     preflight reads the allowance from the CLOB response it already fetches;
- *     an unreported ExchangeV3 allowance (`null`) proceeds on balance. The V2
- *     kill switch (`deps.v2PlacementEnabled`, `POLY_V2_PLACEMENT_ENABLED`) is
- *     applied by the adapter before dispatch.
+ *     from its target fill (`intent.attributes.protocol` / `.exchange`, decided
+ *     by the mirror pipeline from the emitter and token-id layout, no call) or,
+ *     for fill-less paths (owner close/exit, position-gap BUY), from ONE
+ *     process-wide market-protocol resolver (`processSingleton`, bug.5066) keyed
+ *     by condition id (`closePosition` stamps `condition_id` from the Data API
+ *     position; `exitPosition` passes it to the adapter). The BUY preflight
+ *     reads the allowance from the CLOB response it already fetches; an
+ *     unreported ExchangeV3 allowance (`null`) proceeds on balance. The V2 kill
+ *     switch (`deps.orderRouting.v2PlacementEnabled`, `POLY_V2_PLACEMENT_ENABLED`)
+ *     gates only NEW opening BUYs, in the adapter, before dispatch; closes and
+ *     exits are never gated.
+ *   - SDK_APPROVALS_ARE_AUDITED (bug.5080) — `@polymarket/client` 0.11 retries a
+ *     rejected order after an UNLIMITED approve / setApprovalForAll and has no
+ *     option to disable it. The `Signer` handed to the SDK is wrapped by
+ *     `auditSdkSigner`, which logs `poly.clob.sdk_approval_signed` for each one.
  *   - NO_PAPER_BYPASSES — the paper venue runs the real authorization path
  *     against its own `poly_wallet_grants` row, reports its own synthetic
  *     funder address, and throws a typed unavailable for any position read it
@@ -89,10 +95,7 @@ import type {
   OrderIntent,
   OrderReceipt,
 } from "@cogni/poly-market-provider";
-import type {
-  PolymarketMarketProtocolResolver,
-  PolymarketUserPosition,
-} from "@cogni/poly-market-provider/adapters/polymarket";
+import type { PolymarketUserPosition } from "@cogni/poly-market-provider/adapters/polymarket";
 import type {
   OrderIntentSummary,
   PolyTraderWalletPort,
@@ -106,6 +109,10 @@ import {
   type ClobExecutor,
   createClobExecutor,
 } from "@/features/trading/clob-executor";
+import { makeLogger } from "@/shared/observability";
+import { processSingleton } from "@/shared/util/process-singleton";
+
+import { auditSdkSigner } from "./poly-sdk-signer-audit";
 
 export {
   classifyClobCredentialRotationError,
@@ -159,10 +166,12 @@ export interface ClosePositionParams {
   /** Caller-supplied idempotency key. */
   client_order_id: `0x${string}`;
   /**
-   * Emitter address of the target fill this close mirrors (`fill.attributes.exchange`).
-   * EXCHANGE_FROM_FILL: when present the order's protocol comes from it with no
-   * lookup; absent, the adapter resolves the position's condition id.
+   * EXCHANGE_FROM_FILL: the protocol and emitter of the target fill this close
+   * mirrors, decided by the mirror pipeline. When present the order takes its
+   * protocol from them with no lookup; absent, the adapter resolves the
+   * position's condition id.
    */
+  protocol?: "ctf" | "pm_v2";
   exchange?: string;
 }
 
@@ -336,10 +345,11 @@ export interface PaperPositionSource {
 
 export interface PolyTradeExecutorFactoryDeps {
   /**
-   * V2_PLACEMENT_SWITCH — `false` refuses every Protocol V2 order before
-   * dispatch (`POLY_V2_PLACEMENT_ENABLED`). Default enabled.
+   * Order-routing config (bug.5080), one object for every routing switch.
+   * `v2PlacementEnabled: false` refuses NEW Protocol V2 opening orders before
+   * dispatch (`POLY_V2_PLACEMENT_ENABLED`); closes are never gated. Default enabled.
    */
-  v2PlacementEnabled?: boolean | undefined;
+  orderRouting?: { readonly v2PlacementEnabled: boolean } | undefined;
   /** Optional request lifetime for an uncached bounded paper executor. */
   paperAbortSignal?: AbortSignal;
   /** Absolute action deadline forwarded only by the uncached qualification executor. */
@@ -452,17 +462,8 @@ type MarketExitAdapter = {
   }) => Promise<OrderReceipt>;
 };
 
-/**
- * One market-protocol resolver per process (its LRU is per condition, not per
- * tenant). The first live executor build creates it; later builds reuse it.
- */
-let marketProtocolResolverSingleton: PolymarketMarketProtocolResolver | undefined;
-function sharedMarketProtocolResolver(
-  create: () => PolymarketMarketProtocolResolver
-): PolymarketMarketProtocolResolver {
-  marketProtocolResolverSingleton ??= create();
-  return marketProtocolResolverSingleton;
-}
+/** `processSingleton` key of the market-protocol resolver (bug.5066: one per OS process, not per bundle graph). */
+const MARKET_PROTOCOL_RESOLVER_KEY = "cogni.poly.market-protocol-resolver";
 
 type CachedExecutor = {
   executor: PolyTradeExecutor;
@@ -636,7 +637,16 @@ async function buildExecutor(
   ]);
   // biome-ignore lint/suspicious/noExplicitAny: cross-peerDep viem type drift
   const signerAny: any = walletClient;
-  const officialSigner = signerFrom(walletClient);
+  const tenantLog = deps.logger.child({
+    subcomponent: "poly-trade-executor",
+    billing_account_id: billingAccountId,
+  });
+  // SDK_APPROVALS_ARE_AUDITED: the SDK's auto-approval cannot be disabled, so
+  // every approval it asks this signer to make is logged.
+  const officialSigner = auditSdkSigner(signerFrom(walletClient), tenantLog, {
+    billing_account_id: billingAccountId,
+    funder: resolved.funderAddress,
+  });
   const v2OrderClient = await createSecureClient({
     signer: officialSigner,
     wallet: resolved.funderAddress,
@@ -660,12 +670,7 @@ async function buildExecutor(
     resolved.funderAddress.toLowerCase() !==
     resolved.account.address.toLowerCase();
 
-  const loggerPort = adaptLogger(
-    deps.logger.child({
-      subcomponent: "poly-trade-executor",
-      billing_account_id: billingAccountId,
-    })
-  );
+  const loggerPort = adaptLogger(tenantLog);
 
   const adapter = new PolymarketClobAdapter({
     signer: signerAny,
@@ -681,19 +686,22 @@ async function buildExecutor(
     v2OrderClient: v2OrderClient as never,
     // EXCHANGE_FROM_MARKET: one process-wide resolver, so its per-condition
     // cache spans tenants (a market never changes protocol).
-    marketProtocolResolver: sharedMarketProtocolResolver(() =>
-      createPolymarketMarketProtocolResolver({
+    // The logger is process-level, never a request or tenant logger: the
+    // singleton outlives every request that first built it.
+    marketProtocolResolver: processSingleton(MARKET_PROTOCOL_RESOLVER_KEY, () => {
+      const resolverLog = makeLogger({ component: "poly-market-protocol" });
+      return createPolymarketMarketProtocolResolver({
         client: new PolymarketClobPublicClient(
           deps.host ? { baseUrl: deps.host } : undefined
         ),
         logger: {
-          info: (payload) => deps.logger.info(payload, "poly market protocol"),
-          warn: (payload) => deps.logger.warn(payload, "poly market protocol"),
+          info: (payload) => resolverLog.info(payload, "poly market protocol"),
+          warn: (payload) => resolverLog.warn(payload, "poly market protocol"),
         },
-      })
-    ),
-    ...(deps.v2PlacementEnabled !== undefined
-      ? { v2PlacementEnabled: deps.v2PlacementEnabled }
+      });
+    }),
+    ...(deps.orderRouting
+      ? { v2PlacementEnabled: deps.orderRouting.v2PlacementEnabled }
       : {}),
     host: deps.host ?? DEFAULT_CLOB_HOST,
     logger: loggerPort,
@@ -852,6 +860,7 @@ async function buildExecutor(
       attributes: {
         token_id: params.tokenId,
         condition_id: position.conditionId,
+        ...(params.protocol ? { protocol: params.protocol } : {}),
         ...(params.exchange ? { exchange: params.exchange } : {}),
       },
     };

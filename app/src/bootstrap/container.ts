@@ -202,6 +202,7 @@ import {
 	getPaperVenue,
 	readPaperAuthoritativeHoldings,
 } from "@/bootstrap/poly-execution-venue";
+import { getPolyOrderRoutingConfig } from "@/bootstrap/poly-order-routing";
 import {
 	getPolyTraderWalletAdapter,
 	WalletAdapterUnconfiguredError,
@@ -969,6 +970,10 @@ function createContainer(): Container {
 	// executor construction sites read paper facts the same way.
 	const paperPortfolio = getPaperPortfolio();
 
+	// One order-routing config object for every executor factory and the mirror
+	// pipeline (bug.5080); the routes read the same object.
+	const orderRouting = getPolyOrderRoutingConfig();
+
 	// Per-tenant trade-executor factory. Lazily constructs a
 	// `PolyTradeExecutor` for a given `billingAccountId` and dispatches it to the
 	// venue that account's `poly_wallet_connections.kind` names
@@ -1004,9 +1009,9 @@ function createContainer(): Container {
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_V2_PLACEMENT_SWITCH,
-				poly_v2_placement_enabled: env.POLY_V2_PLACEMENT_ENABLED,
+				poly_v2_placement_enabled: orderRouting.v2PlacementEnabled,
 			},
-			`poly V2 placement ${env.POLY_V2_PLACEMENT_ENABLED ? "ENABLED" : "DISABLED (POLY_V2_PLACEMENT_ENABLED=false)"}`,
+			`poly V2 placement ${orderRouting.v2PlacementEnabled ? "ENABLED" : "DISABLED for new opening orders (POLY_V2_PLACEMENT_ENABLED=false)"}`,
 		);
 		return createPolyTradeExecutorFactory({
 			...(walletPort ? { walletPort } : {}),
@@ -1014,7 +1019,7 @@ function createContainer(): Container {
 			metrics: noopMetricsForExecutor,
 			polygonRpcUrl: env.POLYGON_RPC_URL,
 			paperSidecarUrl: env.PAPER_SIDECAR_URL,
-			v2PlacementEnabled: env.POLY_V2_PLACEMENT_ENABLED,
+			orderRouting,
 			resolveExecutionVenue: executionVenueResolver,
 			paperVenue: getPaperVenue(),
 			// The paper venue's position reads, backed by the migration-0083 fact
@@ -1833,7 +1838,7 @@ function createContainer(): Container {
 								targetRowId: enumeratedTarget.targetRowId,
 								assignmentId: `${enumeratedTarget.targetRowId}:${enumeratedTarget.mirrorActivatedAt.toISOString()}`,
 								isAssignmentCurrent,
-								v2PlacementEnabled: env.POLY_V2_PLACEMENT_ENABLED,
+								orderRouting,
 								target,
 								source: mirrorSource,
 								ledger: orderLedger,

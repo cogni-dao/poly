@@ -42,7 +42,22 @@ const target = buildMirrorTargetConfig({
 	sizingPolicyKind: "mirror_fill_exact",
 });
 
-function fillOn(exchange: string | undefined, side: "BUY" | "SELL"): Fill {
+/** A Protocol V2 position id (PositionManager layout) and a Conditional Tokens id. */
+const V2_ASSET = (
+	(1n << 248n) |
+	(0xabcdef0123456789n << 120n) |
+	(2n << 104n) |
+	1n
+).toString();
+const CTF_ASSET = "4242424242424242424242424242424242424242";
+
+function fillOn(
+	exchange: string | undefined,
+	side: "BUY" | "SELL",
+	asset = side === "BUY" && exchange === POLYGON_POLYMARKET_EXCHANGE_V2
+		? CTF_ASSET
+		: V2_ASSET,
+): Fill {
 	return {
 		target_wallet: WALLET,
 		fill_id: `chain:tx:0:${side}`,
@@ -53,14 +68,21 @@ function fillOn(exchange: string | undefined, side: "BUY" | "SELL"): Fill {
 		price: 0.5,
 		size_usdc: 5,
 		observed_at: OBSERVED_AT,
+		// The real chain-source fill shape (bug.5079): `exchange` is `log.address`
+		// lower-cased, `protocol` its registry lookup.
 		attributes: {
-			asset: "token-1",
+			asset,
 			condition_id: "condition",
 			end_date: "2027-10-07T00:00:00.000Z",
 			transaction_hash: "0xtx",
 			log_index: 0,
 			block_number: "1001",
-			...(exchange ? { exchange } : {}),
+			...(exchange
+				? {
+						exchange: exchange.toLowerCase(),
+						protocol: exchange === POLYGON_POLYMARKET_EXCHANGE_V3 ? "pm_v2" : "ctf",
+					}
+				: {}),
 		},
 	};
 }
@@ -112,6 +134,9 @@ function harness(args: {
 		markCanceled: noop,
 	} as unknown as TenantOrderLedger;
 	const ledger = { forTenant: () => tenant } as unknown as OrderLedger;
+	const getTargetPortfolioCurrentValue = vi.fn(async () => {
+		throw new Error("the portfolio read must not run before the protocol gate");
+	});
 	const placeIntent = vi.fn(
 		args.placeIntent ??
 			(async () => {
@@ -141,47 +166,78 @@ function harness(args: {
 				minUsdcNotional: 1,
 				tickSize: 0.001,
 			}),
+			getTargetPortfolioCurrentValue,
+			getMirrorPortfolioSnapshot: async () => ({
+				currentValueUsdc: 100,
+				positions: [],
+			}),
 			...(args.v2PlacementEnabled !== undefined
-				? { v2PlacementEnabled: args.v2PlacementEnabled }
+				? { orderRouting: { v2PlacementEnabled: args.v2PlacementEnabled } }
 				: {}),
 		});
-	return { run, decisions, inserted, logs, placeIntent };
+	return {
+		run,
+		decisions,
+		inserted,
+		logs,
+		placeIntent,
+		getTargetPortfolioCurrentValue,
+	};
 }
 
 describe("mirror pipeline — V2_PLACEMENT_SWITCH (bug.5080)", () => {
-	it.each(["BUY", "SELL"] as const)(
-		"records a V2-emitter %s fill as skipped/protocol_v2_placement_disabled and never places",
-		async (side) => {
-			const h = harness({
-				fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V3.toLowerCase(), side),
-				v2PlacementEnabled: false,
-			});
+	it("records a V2-emitter BUY as skipped/protocol_v2_placement_disabled BEFORE the portfolio read, and never places", async () => {
+		const h = harness({
+			fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V3, "BUY"),
+			v2PlacementEnabled: false,
+		});
 
-			await h.run();
+		await h.run();
 
-			expect(h.placeIntent).not.toHaveBeenCalled();
-			expect(h.inserted).toHaveLength(0);
-			expect(h.decisions).toHaveLength(1);
-			expect(h.decisions[0]).toMatchObject({
-				outcome: "skipped",
-				reason: "protocol_v2_placement_disabled",
-				fill_id: `chain:tx:0:${side}`,
-			});
-			expect(
-				h.logs.find((l) => l.reason === "protocol_v2_placement_disabled"),
-			).toMatchObject({
-				event: "poly.mirror.decision",
-				outcome: "skipped",
-				protocol: "pm_v2",
-				exchange: POLYGON_POLYMARKET_EXCHANGE_V3.toLowerCase(),
-			});
-		},
-	);
+		expect(h.getTargetPortfolioCurrentValue).not.toHaveBeenCalled();
+		expect(h.placeIntent).not.toHaveBeenCalled();
+		expect(h.inserted).toHaveLength(0);
+		expect(h.decisions).toHaveLength(1);
+		expect(h.decisions[0]).toMatchObject({
+			outcome: "skipped",
+			reason: "protocol_v2_placement_disabled",
+			fill_id: "chain:tx:0:BUY",
+		});
+		expect(
+			h.logs.find((l) => l.reason === "protocol_v2_placement_disabled"),
+		).toMatchObject({
+			event: "poly.mirror.decision",
+			outcome: "skipped",
+			protocol: "pm_v2",
+			exchange: POLYGON_POLYMARKET_EXCHANGE_V3.toLowerCase(),
+		});
+	});
 
-	it("never blocks a CTF-emitter fill, a fill with no emitter, or any fill while the switch is on", async () => {
+	it("gates on the token-id layout when the fill carries no emitter", async () => {
+		const h = harness({
+			fill: fillOn(undefined, "BUY", V2_ASSET),
+			v2PlacementEnabled: false,
+		});
+		await h.run();
+		expect(h.decisions[0]).toMatchObject({
+			reason: "protocol_v2_placement_disabled",
+		});
+	});
+
+	it("never gates a V2 SELL: a held V2 position is never trapped", async () => {
+		const h = harness({
+			fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V3, "SELL"),
+			v2PlacementEnabled: false,
+		});
+		await h.run();
+		expect(
+			h.decisions.some((d) => d.reason === "protocol_v2_placement_disabled"),
+		).toBe(false);
+	});
+
+	it("never blocks a CTF-emitter fill, or any fill while the switch is on or unset", async () => {
 		for (const [exchange, enabled] of [
 			[POLYGON_POLYMARKET_EXCHANGE_V2, false],
-			[undefined, false],
 			[POLYGON_POLYMARKET_EXCHANGE_V3, true],
 			[POLYGON_POLYMARKET_EXCHANGE_V3, undefined],
 		] as const) {
@@ -198,21 +254,58 @@ describe("mirror pipeline — V2_PLACEMENT_SWITCH (bug.5080)", () => {
 });
 
 describe("mirror pipeline — EXCHANGE_FROM_FILL (bug.5080)", () => {
-	it("stamps the target fill's emitter onto the placed intent", async () => {
+	it("fails closed, logged, when the emitter and the token-id layout disagree", async () => {
+		// ExchangeV3 emitted, but the asset has the Conditional Tokens layout.
 		const h = harness({
-			fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V3, "BUY"),
+			fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V3, "BUY", CTF_ASSET),
 		});
+
+		await h.run();
+
+		expect(h.placeIntent).not.toHaveBeenCalled();
+		expect(h.decisions[0]).toMatchObject({
+			outcome: "skipped",
+			reason: "protocol_unavailable",
+		});
+		expect(
+			h.logs.find((l) => l.reason === "protocol_unavailable"),
+		).toMatchObject({ protocol_detail: "protocol_mismatch" });
+	});
+
+	it.each([
+		["an emitter outside the registry", "0x1234567890123456789012345678901234567890", V2_ASSET, "unknown_exchange"],
+		["no emitter and an unusable asset", undefined, "token-1", "no_signal"],
+	] as const)("fails closed on %s", async (_name, exchange, asset, detail) => {
+		const fill = fillOn(undefined, "BUY", asset);
+		if (exchange) fill.attributes = { ...fill.attributes, exchange };
+		const h = harness({ fill });
+
+		await h.run();
+
+		expect(h.placeIntent).not.toHaveBeenCalled();
+		expect(h.decisions[0]).toMatchObject({ reason: "protocol_unavailable" });
+		expect(h.logs.find((l) => l.reason === "protocol_unavailable")).toMatchObject({
+			protocol_detail: detail,
+		});
+	});
+
+	it("stamps the decided protocol and the emitter onto the placed intent", async () => {
+		const h = harness({ fill: fillOn(POLYGON_POLYMARKET_EXCHANGE_V3, "BUY") });
 
 		await h.run();
 
 		expect(h.inserted).toHaveLength(1);
 		expect(h.inserted[0]?.attributes).toMatchObject({
-			token_id: "token-1",
-			exchange: POLYGON_POLYMARKET_EXCHANGE_V3,
+			token_id: V2_ASSET,
+			protocol: "pm_v2",
+			exchange: POLYGON_POLYMARKET_EXCHANGE_V3.toLowerCase(),
 		});
 		expect(h.placeIntent).toHaveBeenCalledOnce();
-		expect(h.placeIntent.mock.calls[0]?.[0].attributes).toMatchObject({
-			exchange: POLYGON_POLYMARKET_EXCHANGE_V3,
-		});
+	});
+
+	it("derives the protocol from the token-id layout when the fill has no emitter", async () => {
+		const h = harness({ fill: fillOn(undefined, "BUY", V2_ASSET) });
+		await h.run();
+		expect(h.inserted[0]?.attributes).toMatchObject({ protocol: "pm_v2" });
 	});
 });

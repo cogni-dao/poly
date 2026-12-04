@@ -6,6 +6,7 @@
  * Purpose: Thin pipeline that glues `features/wallet-watch/` → the shared algorithm registry → `features/trading/`. Pure `runMirrorTick(deps)` — no `setInterval`, no env reads, no DB client construction. The ONLY file in the feature layer that imports from both sibling slices.
  * Scope: Sequencing + INSERT_BEFORE_PLACE enforcement. Does not own cadence (bootstrap job), does not own cursor persistence (deps supply `getCursor`/`setCursor`), does not construct adapters.
  * Invariants:
+ *   - EXCHANGE_FROM_FILL (bug.5080) — a fill's protocol is decided from the fill alone (`fill-protocol.ts`: emitter + token-id layout, no network, fail closed as `protocol_unavailable` on a mismatch). It is stamped on the intent (`attributes.protocol` / `.exchange`) and gates the V2 kill switch (`deps.orderRouting`) for BUYs only, BEFORE the portfolio read.
  *   - COPY_TRADE_ONLY_PIPES — the pipeline is the only slice file that imports both `trading/` and `wallet-watch/`.
  *   - INSERT_BEFORE_PLACE — `order-ledger.insertPending` runs BEFORE the placeIntent executor. `markOrderId` / `markError` run AFTER. Crash between insert and place leaves a pending row whose `client_order_id` will be in the next tick's `already_placed_ids`, so `planMirrorFromFill()` returns `skip/already_placed`.
  *   - IDEMPOTENT_BY_CLIENT_ID — `client_order_id = clientOrderIdFor(target.billing_account_id, target.target_id, fill.fill_id)`, pinned helper. Deterministic from the per-tenant PK triple so re-runs dedupe within a tenant; N tenants mirroring the same fill produce N distinct client_order_ids.
@@ -33,7 +34,6 @@ import {
   type OrderIntent,
   type OrderReceipt,
 } from "@cogni/poly-market-provider";
-import { protocolFromEmitter } from "@cogni/poly-market-provider/adapters/polymarket";
 
 import {
   AlreadyRestingError,
@@ -54,6 +54,7 @@ import {
 	evaluateAlgorithm,
 	fillAlgorithmConfig,
 } from "./algorithm-registry";
+import { protocolForFill } from "./fill-protocol";
 import { targetVwapForToken } from "./plan-mirror";
 import { TargetFallbackReadError } from "./target-book-reads";
 import {
@@ -251,11 +252,12 @@ export interface MirrorPipelineDeps {
     | ((mode: "live" | "paper") => Promise<MirrorPortfolioSnapshot>)
     | undefined;
   /**
-   * V2_PLACEMENT_SWITCH (bug.5080) — `false` records every fill whose emitter is
-   * a Protocol V2 exchange as `skipped / protocol_v2_placement_disabled` before
-   * any planning read or placement. Default (undefined) is enabled.
+   * Order-routing config (bug.5080), one object for every routing switch.
+   * `v2PlacementEnabled: false` records a NEW opening (BUY) fill on a Protocol V2
+   * market as `skipped / protocol_v2_placement_disabled` before any portfolio or
+   * planning read. Closes are never gated. Default (undefined) is enabled.
    */
-  v2PlacementEnabled?: boolean | undefined;
+  orderRouting?: { readonly v2PlacementEnabled: boolean } | undefined;
   /** Per-target config. */
   target: MirrorTargetConfig;
   /** Cursor accessor — bootstrap closures hold the in-memory state. */
@@ -535,6 +537,62 @@ async function processFill(
 		lag_ms_total,
 		...decisionBase.lineage,
 	});
+  // EXCHANGE_FROM_FILL + V2_PLACEMENT_SWITCH (bug.5080). Both run BEFORE the
+  // portfolio read: the protocol comes from the target fill alone (emitter and
+  // token-id layout, zero calls), and a blocked fill still gets a decision.
+  const fillProtocol = protocolForFill(fill);
+  const earlySkipReason = !fillProtocol.ok
+    ? ("protocol_unavailable" as const)
+    : deps.orderRouting?.v2PlacementEnabled === false &&
+        fillProtocol.protocol === "pm_v2" &&
+        fill.side === "BUY"
+      ? ("protocol_v2_placement_disabled" as const)
+      : null;
+  if (earlySkipReason !== null) {
+    if (!(await assignmentGuard.check(log, "protocol_gate_skip"))) return;
+    const decisionLogFields = {
+      position_branch: fill.side === "SELL" ? "sell_close" : "new_entry",
+      protocol: fillProtocol.ok ? fillProtocol.protocol : null,
+      exchange: fillExchangeOf(fill) ?? null,
+      ...(fillProtocol.ok ? {} : { protocol_detail: fillProtocol.detail }),
+    };
+    emitDecisionMetric(
+      deps.metrics,
+      "skipped",
+      earlySkipReason,
+      source,
+      placement,
+    );
+    await tenantLedger.recordDecision({
+      ...decisionBase,
+      outcome: "skipped",
+      reason: earlySkipReason,
+      intent: buildDecisionIntentBlob(
+        fill,
+        deps.target,
+        client_order_id,
+        decisionLogFields,
+      ),
+      receipt: null,
+    });
+    log[fillProtocol.ok ? "info" : "warn"](
+      {
+        event: EVENT_NAMES.POLY_MIRROR_DECISION,
+        outcome: "skipped",
+        reason: earlySkipReason,
+        source,
+        fill_id: fill.fill_id,
+        client_order_id,
+        market_id: fill.market_id,
+        ...decisionLogFields,
+      },
+      earlySkipReason === "protocol_unavailable"
+        ? "mirror pipeline: skip (fill protocol unavailable or emitter/token-id layout disagree; fail closed)"
+        : "mirror pipeline: skip (Protocol V2 placement disabled by POLY_V2_PLACEMENT_ENABLED=false)",
+    );
+    return;
+  }
+
   const portfolioValues = await fetchDecisionPortfolioValues({
     deps,
     fill,
@@ -591,54 +649,6 @@ async function processFill(
         ...decisionLogFields,
       },
 			"mirror pipeline: multiple position-gap targets fail closed",
-    );
-    return;
-  }
-
-  // V2_PLACEMENT_SWITCH — the protocol of a fill-driven order is its emitter's
-  // (EXCHANGE_FROM_FILL, no call). A blocked fill still gets a decision.
-  const fillExchange = fillExchangeOf(fill);
-  if (
-    deps.v2PlacementEnabled === false &&
-    protocolFromEmitter(fillExchange) === "pm_v2"
-  ) {
-    if (!(await assignmentGuard.check(log, "v2_placement_disabled_skip"))) return;
-    const decisionLogFields = {
-      position_branch: fill.side === "SELL" ? "sell_close" : "new_entry",
-      protocol: "pm_v2",
-      exchange: fillExchange,
-    };
-    emitDecisionMetric(
-      deps.metrics,
-      "skipped",
-      "protocol_v2_placement_disabled",
-      source,
-      placement,
-    );
-    await tenantLedger.recordDecision({
-      ...decisionBase,
-      outcome: "skipped",
-      reason: "protocol_v2_placement_disabled",
-      intent: buildDecisionIntentBlob(
-        fill,
-        deps.target,
-        client_order_id,
-        decisionLogFields,
-      ),
-      receipt: null,
-    });
-    log.info(
-      {
-        event: EVENT_NAMES.POLY_MIRROR_DECISION,
-        outcome: "skipped",
-        reason: "protocol_v2_placement_disabled",
-        source,
-        fill_id: fill.fill_id,
-        client_order_id,
-        market_id: fill.market_id,
-        ...decisionLogFields,
-      },
-      "mirror pipeline: skip (Protocol V2 placement disabled by POLY_V2_PLACEMENT_ENABLED=false)",
     );
     return;
   }
@@ -1025,7 +1035,7 @@ function materializeFillOrderIntent(
 			transaction_hash: nullableStringAttribute(
 				fill.attributes?.transaction_hash,
 			),
-			exchange: fillExchangeOf(fill),
+			...fillProtocolAttributes(fill),
 			...lineage,
 		},
 	};
@@ -1040,6 +1050,17 @@ function nullableStringAttribute(value: unknown): string | undefined {
  * (`fill.attributes.exchange`, set by the chain source). `undefined` for a fill
  * source that carries none; the adapter then resolves the market's protocol.
  */
+function fillProtocolAttributes(
+  fill: import("@cogni/poly-market-provider").Fill,
+): { protocol?: "ctf" | "pm_v2"; exchange?: string } {
+  const resolved = protocolForFill(fill);
+  const exchange = fillExchangeOf(fill);
+  return {
+    ...(resolved.ok ? { protocol: resolved.protocol } : {}),
+    ...(exchange ? { exchange } : {}),
+  };
+}
+
 function fillExchangeOf(
   fill: import("@cogni/poly-market-provider").Fill,
 ): string | undefined {
@@ -1724,9 +1745,7 @@ async function processSellFill(args: {
         max_size_usdc: closeSizeUsdc,
         limit_price: fill.price,
         client_order_id,
-        ...(fillExchangeOf(fill)
-          ? { exchange: fillExchangeOf(fill) as string }
-          : {}),
+        ...fillProtocolAttributes(fill),
       },
 			mode,
     );

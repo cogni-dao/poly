@@ -37,6 +37,7 @@ import {
   getPaperPortfolio,
   getPaperVenue,
 } from "@/bootstrap/poly-execution-venue";
+import { getPolyOrderRoutingConfig } from "@/bootstrap/poly-order-routing";
 import {
   getPolyTraderWalletAdapter,
   WalletAdapterUnconfiguredError,
@@ -225,6 +226,7 @@ export const POST = wrapRouteHandlerWithLogging(
         metrics: noopMetrics,
         polygonRpcUrl: env.POLYGON_RPC_URL,
         paperSidecarUrl: env.PAPER_SIDECAR_URL,
+        orderRouting: getPolyOrderRoutingConfig(),
         // VENUE_RESOLVED_FROM_ACCOUNT — this account's connection kind decides
         // which executor it gets, same as the mirror loop.
         resolveExecutionVenue: getExecutionVenueResolver(),

@@ -385,15 +385,16 @@ export const serverSchema = z.object({
     .default("true")
     .transform((v) => v === "true"),
 
-  // V2_PLACEMENT_SWITCH (bug.5080). Stops order placement on Polymarket
-  // Protocol V2 markets (ExchangeV3). Default ON: candidate-a, preview and
-  // production all place V2 orders. Set false to stop V2 placement without a
-  // code revert: a mirror fill on a V2 market is still decided and recorded as
-  // skip `protocol_v2_placement_disabled`; the watch and coverage stay on, and
-  // CTF-market trading is unaffected. The value is logged at boot.
+  // V2_PLACEMENT_SWITCH (bug.5080). A plain mode flag (set in
+  // `.cogni/workloads/poly.yaml`, not a secret). Stops NEW opening orders (BUY)
+  // on Polymarket Protocol V2 markets (ExchangeV3). Default ON. A mirror BUY
+  // fill on a V2 market is still decided and recorded as skip
+  // `protocol_v2_placement_disabled`; closes, exits and SELL-to-close on held V2
+  // positions always run, and the watch, coverage and CTF-market trading are
+  // unaffected. The value is logged at boot.
+  // An empty value (a blank workload variable) reads as the default, "true".
   POLY_V2_PLACEMENT_ENABLED: z
-    .enum(["true", "false"])
-    .default("true")
+    .preprocess(emptyToUndefined, z.enum(["true", "false"]).default("true"))
     .transform((v) => v === "true"),
 
   // Top-wallets leaderboard mirror (bug.5017). Default ON: the Top Wallets

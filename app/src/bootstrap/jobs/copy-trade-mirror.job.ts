@@ -360,8 +360,8 @@ export interface MirrorJobDeps {
 	assignmentId: string;
   /** Authoritative DB-backed liveness check for this exact assignment. */
   isAssignmentCurrent: MirrorPipelineDeps["isAssignmentCurrent"];
-  /** V2_PLACEMENT_SWITCH (bug.5080): `false` records V2-emitter fills as skipped, undefined = enabled. */
-  v2PlacementEnabled?: boolean | undefined;
+  /** Order-routing config (bug.5080); undefined = every switch at its default. */
+  orderRouting?: MirrorPipelineDeps["orderRouting"];
   /** Target config — built via `buildMirrorTargetConfig`; Phase 4 reads from a tenant-aware table. */
   target: MirrorTargetConfig;
   /** Injected source (Data-API adapter) — P4 swaps in WS. */
@@ -447,8 +447,8 @@ export function startMirrorPoll(deps: MirrorJobDeps): MirrorJobStopFn {
 		targetRowId: deps.targetRowId,
 		assignmentId: deps.assignmentId,
     isAssignmentCurrent: deps.isAssignmentCurrent,
-    ...(deps.v2PlacementEnabled !== undefined
-      ? { v2PlacementEnabled: deps.v2PlacementEnabled }
+    ...(deps.orderRouting !== undefined
+      ? { orderRouting: deps.orderRouting }
       : {}),
     source: deps.source,
     ledger: deps.ledger,

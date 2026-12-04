@@ -927,43 +927,32 @@ describe("PolymarketClobAdapter", () => {
     });
   });
 
-  it("placeOrder still reads per-market tickSize + negRisk and logs them (B1)", async () => {
+  it("placeOrder reads the per-market tick size and takes neg_risk from the order book (B1)", async () => {
     const getTickSize = vi.fn().mockResolvedValue("0.001");
-    const getNegRisk = vi.fn().mockResolvedValue(true);
+    const getNegRisk = vi.fn();
+    const getFeeRateBps = vi.fn();
+    const getOrderBook = vi.fn().mockResolvedValue({
+      min_order_size: "1",
+      tick_size: "0.001",
+      neg_risk: true,
+    });
     const placeMarketOrder = vi
       .fn()
       .mockResolvedValue(v2Ok("0xresp", { makingAmount: "1" }));
     const { logger, calls } = captureLogger();
     const adapter = makeAdapter(
-      { getTickSize, getNegRisk },
+      { getTickSize, getNegRisk, getFeeRateBps, getOrderBook },
       { logger },
       v2Client({ placeMarketOrder })
     );
     await adapter.placeOrder(BASE_INTENT);
     expect(getTickSize).toHaveBeenCalledWith(BASE_INTENT.attributes?.token_id);
-    expect(getNegRisk).toHaveBeenCalledWith(BASE_INTENT.attributes?.token_id);
+    // Lookups that only fed a log line are gone: the SDK signer reads the
+    // market's own neg-risk flag and fee rate when it signs.
+    expect(getNegRisk).not.toHaveBeenCalled();
+    expect(getFeeRateBps).not.toHaveBeenCalled();
     const ok = calls.find((c) => c.obj.phase === "ok");
     expect(ok?.obj).toMatchObject({ tick_size: "0.001", neg_risk: true });
-  });
-
-  it("placeOrder still reads per-market feeRateBps and logs it (B1b)", async () => {
-    const getFeeRateBps = vi.fn().mockResolvedValue(1000);
-    const placeMarketOrder = vi
-      .fn()
-      .mockResolvedValue(v2Ok("0xfee", { makingAmount: "1" }));
-    const { logger, calls } = captureLogger();
-    const adapter = makeAdapter(
-      { getFeeRateBps },
-      { logger },
-      v2Client({ placeMarketOrder })
-    );
-    await adapter.placeOrder(BASE_INTENT);
-    expect(getFeeRateBps).toHaveBeenCalledWith(
-      BASE_INTENT.attributes?.token_id
-    );
-    expect(calls.find((c) => c.obj.phase === "ok")?.obj.fee_rate_bps).toBe(
-      1000
-    );
   });
 
   it("routes a position-gap v3 BUY exclusively through limit GTC", async () => {
@@ -1040,12 +1029,42 @@ describe("PolymarketClobAdapter", () => {
     });
   });
 
+  it("EXCHANGE_FROM_FILL: a decided intent.attributes.protocol wins; a throwing resolver is never reached", async () => {
+    const resolver = { resolve: vi.fn().mockRejectedValue(new Error("boom")) };
+    const placeMarketOrder = placedMarket();
+    const { logger, calls } = captureLogger();
+    const adapter = makeAdapter(
+      {},
+      { logger },
+      v2Client({ placeMarketOrder }),
+      { marketProtocolResolver: resolver }
+    );
+
+    await adapter.placeOrder({
+      ...BASE_INTENT,
+      attributes: { ...BASE_INTENT.attributes, protocol: "pm_v2" },
+    });
+
+    expect(resolver.resolve).not.toHaveBeenCalled();
+    expect(calls.find((c) => c.obj.phase === "ok")?.obj).toMatchObject({
+      protocol: "pm_v2",
+      protocol_source: "fill",
+      exchange: POLYGON_POLYMARKET_EXCHANGE_V3,
+    });
+  });
+
   it("EXCHANGE_FROM_MARKET: a fill-less order resolves by the intent's condition id and logs its exchange", async () => {
     const resolver = resolverReturning("ctf");
     const placeMarketOrder = placedMarket();
     const { logger, calls } = captureLogger();
     const adapter = makeAdapter(
-      { getNegRisk: vi.fn().mockResolvedValue(true) },
+      {
+        getOrderBook: vi.fn().mockResolvedValue({
+          min_order_size: "1",
+          tick_size: "0.01",
+          neg_risk: true,
+        }),
+      },
       { logger },
       v2Client({ placeMarketOrder }),
       { marketProtocolResolver: resolver }
@@ -1131,7 +1150,7 @@ describe("PolymarketClobAdapter", () => {
     expect(placeMarketOrder).not.toHaveBeenCalled();
   });
 
-  it("V2_PLACEMENT_SWITCH: a pm_v2 order is refused before dispatch when the switch is off", async () => {
+  it("V2_PLACEMENT_SWITCH: a NEW pm_v2 opening order (BUY) is refused before dispatch when the switch is off", async () => {
     const placeMarketOrder = placedMarket();
     const placeLimitOrder = vi.fn();
     const adapter = makeAdapter(
@@ -1161,6 +1180,25 @@ describe("PolymarketClobAdapter", () => {
     expect((error as Error).message).toMatch(/CLOB rejected order \(error_code=protocol_v2_placement_disabled/);
     expect(placeMarketOrder).not.toHaveBeenCalled();
     expect(placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it("V2_PLACEMENT_SWITCH: a pm_v2 SELL (close / SELL-to-close) is never gated, so a held position is never trapped", async () => {
+    const placeMarketOrder = placedMarket();
+    const adapter = makeAdapter({}, undefined, v2Client({ placeMarketOrder }), {
+      v2PlacementEnabled: false,
+    });
+
+    await expect(
+      adapter.placeOrder({
+        ...BASE_INTENT,
+        side: "SELL",
+        attributes: {
+          ...BASE_INTENT.attributes,
+          exchange: POLYGON_POLYMARKET_EXCHANGE_V3,
+        },
+      })
+    ).resolves.toMatchObject({ order_id: "0xplaced" });
+    expect(placeMarketOrder).toHaveBeenCalledOnce();
   });
 
   it("V2_PLACEMENT_SWITCH: the switch never touches a CTF order, and defaults to enabled", async () => {
@@ -1193,7 +1231,7 @@ describe("PolymarketClobAdapter", () => {
     ).resolves.toMatchObject({ order_id: "0xplaced" });
   });
 
-  it("an owner exit resolves by the caller's condition id, then the order book, and honours the switch", async () => {
+  it("an owner exit resolves by the caller's condition id, then the order book, and is never gated by the switch", async () => {
     const resolver = resolverReturning("pm_v2");
     const placeMarketOrder = placedMarket();
     const { logger, calls } = captureLogger();
@@ -1245,12 +1283,8 @@ describe("PolymarketClobAdapter", () => {
         shares: 5,
         client_order_id: "0xclientid",
       })
-    ).rejects.toMatchObject({
-      details: {
-        error_code: POLY_CLOB_ERROR_CODES.protocolV2PlacementDisabled,
-      },
-    });
-    expect(placeMarketOrder).not.toHaveBeenCalled();
+    ).resolves.toMatchObject({ order_id: "0xplaced" });
+    expect(placeMarketOrder).toHaveBeenCalledOnce();
   });
 
   it("ONE_ORDER_SIGNER: without v2OrderClient a placement throws and never re-routes to clob-client-v2", async () => {
@@ -1352,6 +1386,41 @@ describe("PolymarketClobAdapter", () => {
           POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
         ],
       });
+    });
+
+    it("a MALFORMED ExchangeV3 value fails closed (zero); only a missing key is not reported", async () => {
+      const adapter = makeAdapter({
+        getBalanceAllowance: vi.fn().mockResolvedValue({
+          balance: "5000000",
+          allowances: { [V3]: "not-a-number" },
+        }),
+      });
+      const result = await adapter.getCollateralBalanceAllowance(
+        "token-v2",
+        v2Intent
+      );
+      expect(result.allowanceAtomic).toBe(0n);
+    });
+
+    it("takes the protocol from the decided intent attribute without a lookup", async () => {
+      const resolver = resolverReturning("fail");
+      const adapter = makeAdapter(
+        {
+          getBalanceAllowance: vi
+            .fn()
+            .mockResolvedValue({ balance: "5000000", allowances: {} }),
+        },
+        undefined,
+        undefined,
+        { marketProtocolResolver: resolver }
+      );
+      const result = await adapter.getCollateralBalanceAllowance("token-v2", {
+        market_id: "prediction-market:polymarket:anything",
+        attributes: { token_id: "token-v2", protocol: "pm_v2" },
+      });
+      expect(resolver.resolve).not.toHaveBeenCalled();
+      expect(result.protocol).toBe("pm_v2");
+      expect(result.allowanceAtomic).toBeNull();
     });
 
     it("an absent allowances map is also not reported, not zero", async () => {
