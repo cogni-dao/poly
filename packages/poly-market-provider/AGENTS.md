@@ -60,7 +60,7 @@ Standalone workspace package (`@cogni/poly-market-provider`) providing a typed p
 
 **Subpath** (`@cogni/poly-market-provider/analysis`):
 
-- Pure fns: `computeWalletMetrics(trades, resolutions, opts)`, `summariseOrderFlow(trades, resolutions, opts)`, `mapExecutionPositions(input)`, `buildPolymarketEventUrl(...)`
+- Pure fns: `computeWalletMetrics(trades, resolutions, opts)`, `summariseOrderFlow(trades, resolutions, opts)`, `mapExecutionPositions(input)`, `buildPolymarketEventUrl(...)`, `uniqueWinnerTokenId(resolution)` (the one "exactly one `winner:true`" rule; null for 50-50, unresolved or contradictory markets — bug.5086)
 - Types: `WalletTradeInput`, `MarketResolutionInput`, `WalletMetrics`, `Distributions`, `Histogram`, `FlatHistogram`, `OutcomeStatus`, `OutcomeBuckets`, `Quantiles`, `TopEvent`, `ExecutionPosition`, `ExecutionEvent`, `ExecutionTimelinePoint`
 
 ## Ports

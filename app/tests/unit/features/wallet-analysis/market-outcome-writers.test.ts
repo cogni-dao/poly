@@ -142,6 +142,91 @@ describe("market outcome writers", () => {
     expect(rendered(capture.set.payout)).toContain("<> EXCLUDED.outcome");
   });
 
+  describe("CLOB writer final outcome needs exactly one winner (bug.5086)", () => {
+    async function writeFor(
+      resolution: { closed: boolean; tokens: unknown[] },
+      tokenIds: string[]
+    ) {
+      const { db, capture } = captureWriteDb(
+        tokenIds.map((token_id) => ({ condition_id: "0xcond", token_id }))
+      );
+      await runMarketOutcomeTick({
+        db: db as never,
+        clobClient: { getMarketResolution: async () => resolution as never },
+        logger: logger as never,
+        metrics: {} as never,
+      });
+      return capture.values;
+    }
+
+    it("50-50 market (closed, both tokens winner:false) stays unknown with no resolution time", async () => {
+      const rows = await writeFor(
+        {
+          closed: true,
+          tokens: [
+            { token_id: "1", winner: false },
+            { token_id: "2", winner: false },
+          ],
+        },
+        ["1", "2"]
+      );
+      expect(rows).toHaveLength(2);
+      for (const row of rows) {
+        expect(row.outcome).toBe("unknown");
+        expect(row.resolvedAt).toBeNull();
+      }
+    });
+
+    it("closed-but-unresolved market (a single known token, no winner yet) stays unknown", async () => {
+      const rows = await writeFor(
+        { closed: true, tokens: [{ token_id: "1", winner: false }] },
+        ["1"]
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ outcome: "unknown", resolvedAt: null });
+    });
+
+    it("contradictory evidence (two winners) stays unknown", async () => {
+      const rows = await writeFor(
+        {
+          closed: true,
+          tokens: [
+            { token_id: "1", winner: true },
+            { token_id: "2", winner: true },
+          ],
+        },
+        ["1", "2"]
+      );
+      expect(rows.map((row) => row.outcome)).toEqual(["unknown", "unknown"]);
+    });
+
+    it("unique-winner market still writes winner and loser with a resolution time", async () => {
+      const rows = await writeFor(
+        {
+          closed: true,
+          tokens: [
+            { token_id: "1", winner: false },
+            { token_id: "2", winner: true },
+          ],
+        },
+        ["1", "2"]
+      );
+      expect(rows.map((row) => [row.tokenId, row.outcome])).toEqual([
+        ["1", "loser"],
+        ["2", "winner"],
+      ]);
+      for (const row of rows) expect(row.resolvedAt).toBeInstanceOf(Date);
+    });
+
+    it("open market stays unknown even when a token claims winner", async () => {
+      const rows = await writeFor(
+        { closed: false, tokens: [{ token_id: "1", winner: true }] },
+        ["1"]
+      );
+      expect(rows[0]).toMatchObject({ outcome: "unknown", resolvedAt: null });
+    });
+  });
+
   it("chain writer lowercases identity, supplies missing resolution time, and preserves terminal consensus", async () => {
     const { db, capture } = captureWriteDb();
     const adapter = new DrizzleMarketOutcomesAdapter(db as never);

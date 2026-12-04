@@ -153,6 +153,8 @@ export const EVENT_NAMES = {
 	POLY_POSITION_GAP_PAPER_FILL_EVIDENCE_UNAVAILABLE:
 		"poly.position_gap.v3.paper_fill_evidence_unavailable",
 	POLY_ALGORITHM_ATTEMPT_COMPLETE: "feature.poly_algorithm.attempt.complete",
+	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
+	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 
 	// Process health (bug.5520). One info line per 60s window: the max event-loop
 	// block is the direct signal for in-process sync work stalling every request.
