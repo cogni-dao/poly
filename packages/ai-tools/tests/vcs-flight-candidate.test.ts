@@ -44,6 +44,12 @@ function makeVcsStub(
     createBranch: async () => {
       throw new Error("not used");
     },
+    getPr: async () => {
+      throw new Error("not used");
+    },
+    compareCommits: async () => {
+      throw new Error("not used");
+    },
     dispatchCandidateFlight: dispatchImpl,
   };
 }

@@ -60,7 +60,7 @@ Pure tool definitions for AI agent execution. Defines `ToolContract`, `ToolImple
   - `vcsMergePrBoundTool`, `VCS_MERGE_PR_NAME`, `createVcsMergePrImplementation` - VCS merge PR tool
   - `vcsCreateBranchBoundTool`, `VCS_CREATE_BRANCH_NAME`, `createVcsCreateBranchImplementation` - VCS create branch tool
   - `vcsFlightCandidateBoundTool`, `VCS_FLIGHT_CANDIDATE_NAME`, `createVcsFlightCandidateImplementation` - VCS dispatch candidate-flight tool (NO_AUTO_FLIGHT)
-  - `VcsCapability`, `CiStatusResult`, `MergeResult`, `PrSummary`, `CreateBranchResult`, `CheckInfo`, `DispatchCandidateFlightResult` - VCS capability types
+  - `VcsCapability`, `CiStatusResult`, `MergeResult`, `PrSummary`, `PrFacts`, `CommitCompareResult`, `CommitCompareStatus`, `CreateBranchResult`, `CheckInfo`, `DispatchCandidateFlightResult` - VCS capability types (`getPr` / `compareCommits` are the read methods the work-item status gates use, bug.5078)
   - `workItemQueryBoundTool`, `WORK_ITEM_QUERY_NAME`, `createWorkItemQueryImplementation` - Work item query tool
   - `sandboxShellBoundTool`, `SANDBOX_SHELL_NAME`, `createSandboxShellImplementation`, `SandboxShellCapability` - the node AI's shell (released shared tool, `sandbox:exec`; bound in bootstrap, listed only by the `cogni` graph)
   - `workItemReadBoundTool`, `WORK_ITEM_READ_NAME`, `createWorkItemReadImplementation`, `workItemReadContract` - Complete single-item read tool (shared `core__work_item_read`; the work-prioritizer reads candidates with it)

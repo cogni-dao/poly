@@ -67,6 +67,7 @@ Unified serverEnv() provides all vars:
 - APP_ENV (test|production)
 - SERVICE_NAME (default: "app") - for observability service label
 - DEPLOY_ENVIRONMENT - deployment env label for metrics and analytics filtering
+- WORK_ITEMS_PR_REPO (optional, comma-separated owner/repo, bug.5078) - pins which repositories' pull requests count as code deliverables for the work-item status gates; unset accepts any github.com repo and logs `adapter.work_items.pr_repo_unpinned` once at boot. Poly pins `cogni-dao/poly` in `.cogni/workloads/poly.yaml`
 - DATABASE_URL (required, app_user role with RLS enforced)
 - DATABASE_SERVICE_URL (required, app_service role with BYPASSRLS)
 - LITELLM_BASE_URL (url, auto-detects: localhost:4000 for dev, litellm:4000 for production)
