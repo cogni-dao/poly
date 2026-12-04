@@ -59,6 +59,7 @@ import {
 } from "@cogni/knowledge-store";
 import {
 	buildDoltgresClient,
+	createDoltgresInboxStates,
 	createDoltgresEntryResolver,
 	createDoltgresPusher,
 	DoltgresEdoResolverAdapter,
@@ -172,7 +173,14 @@ import {
 } from "@/bootstrap/node-admin-gate";
 import { createNodeAdminPort } from "@/bootstrap/node-admin-port";
 import type { NodeAdminPort } from "@/ports";
-import { stubVcsCapability } from "@/bootstrap/capabilities/vcs";
+import {
+	createGithubReadVcsCapability,
+	stubVcsCapability,
+} from "@/bootstrap/capabilities/vcs";
+import {
+	createPrFactsPort,
+	resolveWorkItemsPrRepos,
+} from "@/bootstrap/capabilities/work-item-pr-facts";
 import { createWebSearchCapability } from "@/bootstrap/capabilities/web-search";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import { createWorkItemCapability } from "@/bootstrap/capabilities/work-item";
@@ -2513,6 +2521,29 @@ function createContainer(): Container {
 				applicationName: `cogni_work_items_${env.SERVICE_NAME ?? "app"}`,
 				max: 1,
 			});
+		// bug.5078: optional pin of the repository whose PRs are code deliverables. Unset (runtime env is operator
+		// custody and not provisioned everywhere) the gate accepts a PR on any github.com repo; say so once, never silently.
+		const prRepos = resolveWorkItemsPrRepos(env.WORK_ITEMS_PR_REPO);
+		if (!prRepos.repos.length) {
+			log.warn(
+				{
+					event: EVENT_NAMES.ADAPTER_WORK_ITEMS_PR_REPO_UNPINNED,
+					reason: prRepos.reason,
+				},
+				"work items accept a pull request of any github.com repository as a code deliverable; set WORK_ITEMS_PR_REPO=owner/repo to pin one",
+			);
+		}
+		// A malformed entry is never pinned, even beside valid ones: say which, so a typo does not silently narrow the pin.
+		if (prRepos.ignored.length) {
+			log.warn(
+				{
+					event: EVENT_NAMES.ADAPTER_WORK_ITEMS_PR_REPO_IGNORED,
+					ignored: prRepos.ignored,
+					pinned: prRepos.repos,
+				},
+				"WORK_ITEMS_PR_REPO entries that are not owner/repo were ignored",
+			);
+		}
 		const workItemClient = buildWorkItemClient();
 		workItemAdapter = new DoltgresPolyWorkItemAdapter(
 			workItemClient,
@@ -2525,6 +2556,11 @@ function createContainer(): Container {
 				entryResolver: createDoltgresEntryResolver(doltClient),
 				// story.0033: a `moves` entry pins the metric's latest good observation as its baseline.
 				metricBaseline: moveMetrics.baselines,
+				// bug.5078: the status gates read a PR's head and merge state (before the writer lock) through the
+				// node's unauthenticated GitHub read, and an inbox's head and merge state locally on the knowledge pool.
+				prFacts: createPrFactsPort(createGithubReadVcsCapability()),
+				inboxes: createDoltgresInboxStates(doltClient),
+				...(prRepos.repos.length ? { prRepos: prRepos.repos } : {}),
 				// bug.5077: the story needs_validation gate accepts a build artifact only from this hub's own origin.
 				...(env.APP_BASE_URL
 					? { hubOrigin: new URL(env.APP_BASE_URL).origin }
