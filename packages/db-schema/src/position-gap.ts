@@ -242,13 +242,23 @@ export const polyPositionGapCohorts = pgTable(
 			table.targetId,
 			table.cohortKey,
 		),
-		// bug.5051: serves loadCohorts/loadPlannerState `ORDER BY created_at,
-		// cohort_key` per (account, target) without a ~42k-row sort.
+		// bug.5051: `ORDER BY created_at, cohort_key` per (account, target).
+		// story.5174: the reconcile reads are now token-bounded and use
+		// `poly_position_gap_cohorts_token_idx`; this index serves whole-target
+		// ordered reads only.
 		index("poly_position_gap_cohorts_serving_idx").on(
 			table.billingAccountId,
 			table.targetId,
 			table.createdAt,
 			table.cohortKey,
+		),
+		// story.5174: token-bounded cohort reads (loadCohorts / planner floor).
+		// The cohort table has no retention; reading every row each reconcile
+		// timed out (57014) ~150x/hour in prod.
+		index("poly_position_gap_cohorts_token_idx").on(
+			table.billingAccountId,
+			table.targetId,
+			table.tokenId,
 		),
 		index("poly_position_gap_cohorts_reduction_idx").on(
 			table.billingAccountId,
