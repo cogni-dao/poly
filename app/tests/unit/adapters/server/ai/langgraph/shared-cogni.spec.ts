@@ -190,15 +190,16 @@ describe("development namespace composition", () => {
       "nonexistent",
     ])
       router.runGraph({ graphId: `langgraph:${graph}` } as any);
-    // poly-brain and poly-research list only read-only, scope-free tools and name no principal: only they may use the dev server.
+    // poly-research lists only read-only, scope-free tools and names no principal: only it may use the dev server.
+    // poly-brain now offers the EDO write and runs as node-ai, so it stays in-process with the guard.
     expect(inproc.runGraph.mock.calls.map((c) => c[0].graphId)).toEqual([
       "langgraph:cogni",
       "langgraph:work-prioritizer",
+      "langgraph:poly-brain",
       "langgraph:nonexistent",
     ]);
     router.runGraph({ graphId: "langgraph:read-only-plain" } as any);
     expect(dev.runGraph.mock.calls.map((c) => c[0].graphId)).toEqual([
-      "langgraph:poly-brain",
       "langgraph:poly-research",
       "langgraph:read-only-plain",
     ]);
