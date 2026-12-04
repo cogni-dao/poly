@@ -20,13 +20,13 @@ import type { MarketResolutionInput } from "./wallet-metrics.js";
  * Does not look at `closed`; callers decide what an open market means.
  */
 export function uniqueWinnerTokenId(
-	resolution: Pick<MarketResolutionInput, "tokens">,
+  resolution: Pick<MarketResolutionInput, "tokens">
 ): string | null {
-	let winner: string | null = null;
-	for (const token of resolution.tokens) {
-		if (token.winner !== true) continue;
-		if (winner !== null) return null;
-		winner = token.token_id;
-	}
-	return winner;
+  let winner: string | null = null;
+  for (const token of resolution.tokens) {
+    if (token.winner !== true) continue;
+    if (winner !== null) return null;
+    winner = token.token_id;
+  }
+  return winner;
 }

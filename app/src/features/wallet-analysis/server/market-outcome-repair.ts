@@ -3,12 +3,13 @@
 
 /**
  * Module: `@features/wallet-analysis/server/market-outcome-repair`
- * Purpose: One-shot boot repair for `poly_market_outcomes` rows an earlier CLOB
+ * Purpose: Boot-time repair (two passes around a leader takeover) for `poly_market_outcomes` rows an earlier CLOB
  *          writer froze as `loser` on a 50-50 (void) market (bug.5086). Resets
  *          them to `unknown` so the corrected writer or the chain writer can
  *          record the real outcome.
- * Scope: Feature service. Caller injects DB/logger and runs it once per job
- *        leader boot, before the market-outcome job starts. Not a migration.
+ * Scope: Feature service. Caller injects DB/logger; `market-outcome-repair.job`
+ *        runs it at job-leader takeover and once more after the old leader's
+ *        writer retires. Not a migration.
  * Invariants:
  *   - PROVENANCE_SELECTOR: a row matches only when the CLOB writer stored it
  *     (`raw` is the CLOB market: `closed` true, at least two tokens) as `loser`
@@ -65,6 +66,8 @@ function rowsOf(result: unknown): Array<Record<string, unknown>> {
 export async function repairClobTiedOutcomes(deps: {
 	db: Db;
 	logger: LoggerPort;
+	/** Which scheduled pass this is; logged so the follow-up's matched:0 is findable. */
+	pass?: "boot" | "followup";
 }): Promise<ClobOutcomeRepairResult> {
 	const log = deps.logger.child({ component: "market-outcome-repair" });
 	const startedAt = Date.now();
@@ -102,6 +105,7 @@ export async function repairClobTiedOutcomes(deps: {
 			{
 				event: EVENT_NAMES.POLY_MARKET_OUTCOME_CLOB_REPAIR,
 				phase: "ok",
+				pass: deps.pass ?? "boot",
 				matched,
 				updated,
 				batches,
@@ -116,6 +120,7 @@ export async function repairClobTiedOutcomes(deps: {
 			{
 				event: EVENT_NAMES.POLY_MARKET_OUTCOME_CLOB_REPAIR,
 				phase: "error",
+				pass: deps.pass ?? "boot",
 				matched,
 				updated,
 				batches,

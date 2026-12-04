@@ -2168,20 +2168,25 @@ function createContainer(): Container {
 			);
 			const outcomeLogger =
 				log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-			// bug.5086 — reset 50-50 rows an earlier CLOB writer froze as `loser`,
-			// once per leader boot and before the corrected writer's first tick.
-			// Never throws: a failed repair is logged and the job still starts.
-			const { repairClobTiedOutcomes } = await import(
-				"@/features/wallet-analysis/server/market-outcome-repair"
+			// bug.5086 — reset 50-50 rows an earlier CLOB writer froze as `loser`:
+			// one pass now (awaited, <=60s, before the corrected writer's first
+			// tick) and a follow-up ~11 min after takeover, once the old leader's
+			// in-flight writer is gone. Never throws; the job always starts.
+			const { startMarketOutcomeRepairJob } = await import(
+				"@/bootstrap/jobs/market-outcome-repair.job"
 			);
-			await repairClobTiedOutcomes({
+			const repairStop = await startMarketOutcomeRepairJob({
 				db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 					Record<string, unknown>
 				>,
 				logger: outcomeLogger,
+				isCurrent: () => epoch === _jobsEpoch,
 			});
 			// task.5016 — leadership was lost during the repair.
-			if (epoch !== _jobsEpoch) return;
+			if (epoch !== _jobsEpoch) {
+				repairStop();
+				return;
+			}
 			const marketOutcomeStop = startMarketOutcomeJob({
 				db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 					Record<string, unknown>
@@ -2192,10 +2197,14 @@ function createContainer(): Container {
 			});
 			// task.5016 — leadership was lost while this boot was in flight.
 			if (epoch !== _jobsEpoch) {
+				repairStop();
 				marketOutcomeStop();
 				return;
 			}
-			_marketOutcomeStop = marketOutcomeStop;
+			_marketOutcomeStop = () => {
+				repairStop();
+				marketOutcomeStop();
+			};
 		} catch (err: unknown) {
 			log.error(
 				{

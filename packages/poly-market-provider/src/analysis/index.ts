@@ -11,6 +11,7 @@
  * @public
  */
 
+export { uniqueWinnerTokenId } from "./market-resolution.js";
 export {
   buildPolymarketEventUrl,
   type ExecutionEvent,
@@ -36,7 +37,6 @@ export {
   type SummariseOrderFlowOptions,
   type TopEvent,
 } from "./order-flow-distributions.js";
-export { uniqueWinnerTokenId } from "./market-resolution.js";
 export {
   type ComputeWalletMetricsOptions,
   computeWalletMetrics,
