@@ -2525,6 +2525,10 @@ function createContainer(): Container {
 				entryResolver: createDoltgresEntryResolver(doltClient),
 				// story.0033: a `moves` entry pins the metric's latest good observation as its baseline.
 				metricBaseline: moveMetrics.baselines,
+				// bug.5077: the story needs_validation gate accepts a build artifact only from this hub's own origin.
+				...(env.APP_BASE_URL
+					? { hubOrigin: new URL(env.APP_BASE_URL).origin }
+					: {}),
 			},
 		);
 		// bug.5077: the artifacts route and the status-move gate share the content adapter's insert-only store.

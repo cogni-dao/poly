@@ -46,3 +46,7 @@ node_local:
   # described the template it was minted from. A README is the first thing a human or
   # an agent reads on the repo; by the rule above it is identity, not substrate.
   - "README.md"
+  # bug.5077: the Doltgres migrator guards (skip ADD COLUMN / CREATE TABLE / CREATE INDEX already present, so a
+  # replayed ledger issues no failing DDL; a failed statement makes the whole write outcome-unknown).
+  # Node-local until node-template carries the guards; exit 2026-12-31.
+  - "scripts/db/migrate-doltgres.mjs"

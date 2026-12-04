@@ -7,7 +7,7 @@
  *   `GET ?view=refs&cursor=` returns one page of 20 refs and `nextCursor`; without `view` the list answers in full.
  * Scope: Thin shells: session check, id, body parse, one `@cogni/work-items` handler call, one log event, response. PASS-grade and the insert live in the package.
  * Invariants:
- *   - SAME_DOOR: POST has the same authentication the `PATCH /work/items/{id}` status move has (a signed-in principal or a granted agent key); GET needs a session, like history.
+ *   - SAME_DOOR: POST has the same door as the `PATCH /work/items/{id}` status move: any authenticated session or agent bearer. Poly has no separate `work_item:transition` grant check (upstream adds one); that is accepted debt. GET needs a session, like history.
  *   - AUTHOR_IS_STAMPED: the author is `sessionUser.id`; a body never names one.
  *   - Errors, each with an `errorCode`: 400 `invalid_input` (an invalid JSON body too), 404 `not_found`, 409 `work_item_write_outcome_unknown` (inspect, never replay), 503 `artifacts_unavailable` (no store wired too). Nothing is written in the 400, 404 and 503 cases.
  *   - One terminal log event per call (codes and counts only): `work.items.artifact_recorded` on success, `work.items.artifact_refused` on every other write outcome, `work.items.artifacts_read` for the list.

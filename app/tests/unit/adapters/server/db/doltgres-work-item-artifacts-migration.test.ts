@@ -85,7 +85,7 @@ describe("poly work-item artifacts migration 0007", () => {
   it("backfills status_revision and rewrites needs_merge to needs_closeout", () => {
     const sql = read("0007_work_item_artifacts.sql");
     expect(sql).toContain(
-      'UPDATE "work_items" SET "status_revision" = "revision"'
+      'UPDATE "work_items" SET "status_revision" = "revision" WHERE "status_revision" = 0'
     );
     expect(sql).toContain(
       `UPDATE "work_items" SET "status" = 'needs_closeout' WHERE "status" = 'needs_merge'`

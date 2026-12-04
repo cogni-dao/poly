@@ -87,7 +87,7 @@ const CREATE_INDEX =
  * mutation marks the whole write outcome-unknown even when this loop tolerates it, so a replay (ledger rows
  * deleted behind a schema that already landed) must never issue the colliding DDL at all (bug.5077).
  */
-async function isAlreadyPresent(sql, stmt) {
+export async function isAlreadyPresent(sql, stmt) {
   // A migration's leading `--` comment lines belong to its first statement chunk.
   const body = stmt.replace(/^(?:\s*--[^\n]*\n)+/, "").trimStart();
   const column = ADD_COLUMN.exec(body);
