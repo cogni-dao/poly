@@ -9,14 +9,16 @@
  *   - HOT_PATH_NO_DATA_API — an available book answer makes zero fallback calls.
  *   - FALLBACK_IS_THE_EXISTING_READ — an unavailable book answer (or a fill without chain coordinates) runs the injected per-fill read; a failed read throws, so the pipeline fails closed. Zero is never substituted.
  *   - APPLY_ON_ARRIVAL — `applyBookOnFetch` runs right after `fetchSince`, before any per-fill logic can return early.
+ *   - BOOK_NEVER_DROPS_FILLS — the chain source's buffer is already spliced when `fetchSince` returns, so a book failure is logged and swallowed: the drained fills still reach the pipeline (their decisions fall back to the Data API read).
  * Side-effects: none
  * Links: ./target-fill-book.ts, work/items/bug.5074
  * @public
  */
 
-import type { Fill } from "@cogni/poly-market-provider";
+import type { Fill, LoggerPort } from "@cogni/poly-market-provider";
 
 import type { WalletActivitySource } from "@/features/wallet-watch";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 import {
 	type BookFill,
@@ -38,6 +40,7 @@ export function applyBookOnFetch<S extends WalletActivitySource>(
 	source: S,
 	book: TargetFillBook,
 	now_ms: () => number,
+	logger: Pick<LoggerPort, "error">,
 ): S {
 	return {
 		...source,
@@ -48,7 +51,20 @@ export function applyBookOnFetch<S extends WalletActivitySource>(
 				const bookFill = bookFillFromFill(fill);
 				if (bookFill) applied.push(bookFill);
 			}
-			book.applyFills(applied, now_ms());
+			try {
+				book.applyFills(applied, now_ms());
+			} catch (err) {
+				// The drain already emptied the source buffer; throwing here would
+				// lose every fill in `result` (bug.5079). Log and still return them.
+				logger.error(
+					{
+						event: EVENT_NAMES.POLY_MIRROR_TARGET_BOOK_APPLY_FAILED,
+						fills: result.fills.length,
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"mirror target book: applyFills threw — fills still delivered, decisions fall back to the Data API",
+				);
+			}
 			return result;
 		},
 	};

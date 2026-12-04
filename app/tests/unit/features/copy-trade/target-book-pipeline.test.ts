@@ -126,6 +126,7 @@ function harness(args: {
 		{ fetchSince: async () => ({ fills: args.fills, newSince: 1 }) },
 		args.book,
 		() => args.now.ms,
+		{ error: vi.fn() },
 	);
 	const placeIntent = vi.fn<() => Promise<OrderReceipt>>();
 	const run = () =>

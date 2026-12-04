@@ -121,6 +121,8 @@ export const EVENT_NAMES = {
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",
 	// Chain-fed target position book (bug.5074): one line per adopted snapshot.
 	POLY_MIRROR_TARGET_BOOK_RECONCILE: "poly.mirror.target_book.reconcile",
+	// A throwing book never drops drained fills (bug.5079).
+	POLY_MIRROR_TARGET_BOOK_APPLY_FAILED: "poly.mirror.target_book.apply_failed",
 	POLY_WALLET_WATCH_WS_WAKE_CALLBACK_THREW:
 		"poly.wallet_watch.ws.wake_callback_threw",
 
