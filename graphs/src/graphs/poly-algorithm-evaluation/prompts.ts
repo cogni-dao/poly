@@ -58,7 +58,7 @@ Keep the report compact. Durable evidence and one next experiment matter more th
 export const POLY_ALGORITHM_EVALUATION_RESPONSE_PROMPT =
 	`Return ONLY one JSON object, no prose and no code fences, with exactly this shape (replace the placeholder values; keep every key; literals are shown in quotes):
 {
-  "schemaVersion": "${POLY_ALGORITHM_EVALUATION_SCHEMA_VERSION}",
+  "schemaVersion": "poly-algorithm-evaluation.v1",
   "verdict": "gap" | "experiment_ready",
   "algorithm": { "algorithmId": string|null, "algorithmVersionId": string|null, "configHash": string|null },
   "evidence": [ { "id": "short-kebab-id", "source": "goal_kpi" | "knowledge" | "repository" | "edo" | "account_read", "factPath": "<exact tool result path, e.g. goal_progress.goals[0].kpis[1].assessment.value>", "observedAt": "<ISO datetime>" | null, "note": "<what the fact says>" } ],
