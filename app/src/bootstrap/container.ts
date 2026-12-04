@@ -1000,12 +1000,21 @@ function createContainer(): Container {
 				throw err;
 			}
 		})();
+		// V2_PLACEMENT_SWITCH (bug.5080): the lane's value is visible in Loki at boot.
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_V2_PLACEMENT_SWITCH,
+				poly_v2_placement_enabled: env.POLY_V2_PLACEMENT_ENABLED,
+			},
+			`poly V2 placement ${env.POLY_V2_PLACEMENT_ENABLED ? "ENABLED" : "DISABLED (POLY_V2_PLACEMENT_ENABLED=false)"}`,
+		);
 		return createPolyTradeExecutorFactory({
 			...(walletPort ? { walletPort } : {}),
 			logger: log,
 			metrics: noopMetricsForExecutor,
 			polygonRpcUrl: env.POLYGON_RPC_URL,
 			paperSidecarUrl: env.PAPER_SIDECAR_URL,
+			v2PlacementEnabled: env.POLY_V2_PLACEMENT_ENABLED,
 			resolveExecutionVenue: executionVenueResolver,
 			paperVenue: getPaperVenue(),
 			// The paper venue's position reads, backed by the migration-0083 fact
@@ -1824,6 +1833,7 @@ function createContainer(): Container {
 								targetRowId: enumeratedTarget.targetRowId,
 								assignmentId: `${enumeratedTarget.targetRowId}:${enumeratedTarget.mirrorActivatedAt.toISOString()}`,
 								isAssignmentCurrent,
+								v2PlacementEnabled: env.POLY_V2_PLACEMENT_ENABLED,
 								target,
 								source: mirrorSource,
 								ledger: orderLedger,

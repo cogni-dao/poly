@@ -8,7 +8,11 @@ const CLOB_ERROR_CODES = new Set<string>(Object.values(POLY_CLOB_ERROR_CODES));
 export type RecoverableHardClobRejectionCode =
 	| "below_min_order_size"
 	| "insufficient_allowance"
-	| "insufficient_balance";
+	| "insufficient_balance"
+	// bug.5080 — adapter refusals raised before any venue call (V2 kill switch,
+	// unresolvable protocol): no order exists, so the ambiguity is a known rejection.
+	| "protocol_v2_placement_disabled"
+	| "protocol_unavailable";
 
 const CANONICAL_BELOW_MIN_ORDER_SIZE =
 	/^invalid amount for a marketable BUY order \(\$\d+(?:\.\d+)?\), min size: \$\d+(?:\.\d+)? \(https:\/\/clob\.polymarket\.com\/order\)$/;
@@ -60,7 +64,7 @@ export function recoverableHardClobRejectionCode(
 ): RecoverableHardClobRejectionCode | null {
 	if (!detail) return null;
 	const match =
-		/^PolymarketClobAdapter\.placeOrder: CLOB rejected order \(error_code=(insufficient_allowance|insufficient_balance), response_keys=\[[^\]]*\], reason="\1", clob_error="/.exec(
+		/^PolymarketClobAdapter\.placeOrder: CLOB rejected order \(error_code=(insufficient_allowance|insufficient_balance|protocol_v2_placement_disabled|protocol_unavailable), response_keys=\[[^\]]*\], reason="\1", clob_error="/.exec(
 			detail,
 		);
 	if (match?.[1]) return match[1] as RecoverableHardClobRejectionCode;

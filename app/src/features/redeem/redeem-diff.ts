@@ -21,12 +21,21 @@
  *   - CONCURRENCY_CAPPED — fan-out to `enqueueForCondition` reuses
  *     `BACKFILL_ENQUEUE_CONCURRENCY = 4` + `Promise.allSettled` so one
  *     condition's failure doesn't halt the rest.
+ *   - REDEEM_PROTOCOL_GATE (bug.5080) — CTF redeem code never handles a Protocol
+ *     V2 position id. A position whose id layout is PositionManager
+ *     (`ledgerFromPositionId`) is deferred with logged reason
+ *     `protocol_v2_redeem_deferred` and counted as KNOWN: it never reaches
+ *     `enqueueForCondition`, so no CTF multicall, no `unknown` outcome row and
+ *     no hourly repeat. task.1791071016 replaces this skip with the V2 path.
  * Side-effects: IO (Data-API read, DB read, per-condition enqueue).
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md, work/items/bug.5028
  * @public
  */
 
-import type { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+  ledgerFromPositionId,
+  type PolymarketDataApiClient,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import pLimit from "p-limit";
 import type { Logger } from "pino";
 
@@ -125,9 +134,30 @@ export async function runRedeemDiffTick(deps: RunDiffTickDeps): Promise<void> {
     deps.funderAddress
   );
   const apiConditionIds = new Set<`0x${string}`>();
+  const v2DeferredConditionIds = new Set<`0x${string}`>();
   for (const p of positions) {
     if (!p.conditionId) continue;
+    // REDEEM_PROTOCOL_GATE: a V2 position is known-and-deferred, not diffed.
+    if (ledgerFromPositionId(p.asset) === "pm_v2") {
+      v2DeferredConditionIds.add(normalizeConditionId(p.conditionId));
+      continue;
+    }
     apiConditionIds.add(normalizeConditionId(p.conditionId));
+  }
+  if (v2DeferredConditionIds.size > 0) {
+    deps.log.info(
+      {
+        event: EVENT_NAMES.POLY_REDEEM_V2_DEFERRED,
+        reason: "protocol_v2_redeem_deferred",
+        funder: deps.funderAddress,
+        v2_deferred_condition_count: v2DeferredConditionIds.size,
+        v2_deferred_condition_ids: Array.from(v2DeferredConditionIds).slice(
+          0,
+          20
+        ),
+      },
+      "redeem diff: Protocol V2 conditions deferred (no CTF redeem path)"
+    );
   }
 
   const known = await deps.redeemJobs.listKnownConditionsForFunder(
@@ -149,6 +179,7 @@ export async function runRedeemDiffTick(deps: RunDiffTickDeps): Promise<void> {
         funder: deps.funderAddress,
         position_count: positions.length,
         api_condition_count: apiConditionIds.size,
+        v2_deferred_condition_count: v2DeferredConditionIds.size,
         known_condition_count: known.length,
         diff_size: 0,
         heap_used_mb: Math.round(mem.heapUsed / 1024 / 1024),
@@ -177,6 +208,7 @@ export async function runRedeemDiffTick(deps: RunDiffTickDeps): Promise<void> {
       funder: deps.funderAddress,
       position_count: positions.length,
       api_condition_count: apiConditionIds.size,
+      v2_deferred_condition_count: v2DeferredConditionIds.size,
       known_condition_count: known.length,
       diff_size: diff.size,
       classify_succeeded: enqueueResults.length - failures.length,

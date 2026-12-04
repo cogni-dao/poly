@@ -3,12 +3,17 @@
 
 /**
  * Module: `@cogni/poly-market-provider/adapters/polymarket/clob`
- * Purpose: Polymarket CLOB Run-phase adapter — place / cancel / status orders via `@polymarket/clob-client`.
+ * Purpose: Polymarket CLOB Run-phase adapter — place / cancel / status orders. Orders are signed by ONE signer, the official `@polymarket/client` unified SDK (`v2OrderClient`); `@polymarket/clob-client-v2` is used for reads only.
  * Scope: Trade-only adapter. Constructor injects a signer, L2 API creds, host,
  *   chainId, and active funder account. Does not list markets (use the Gamma
  *   `PolymarketAdapter` for reads). Does not load env or know about Privy.
  * Invariants:
  *   - PACKAGES_NO_ENV — all config via constructor.
+ *   - ONE_ORDER_SIGNER (bug.5080) — there is no clob-client-v2 `tokenID` fallback signer (it signs EIP-712 domain "2" for a CTF exchange, wrong for Protocol V2). A placement without `v2OrderClient` throws; it is never re-routed.
+ *   - EXCHANGE_FROM_FILL / EXCHANGE_FROM_MARKET — an order's protocol is `protocolFromEmitter(intent.attributes.exchange)` when the caller carries the target fill's emitter (zero calls); otherwise the injected `marketProtocolResolver` keyed by condition id (`intent.attributes.condition_id`, the `market_id` suffix, or the order book's `market`). An unresolvable protocol on a configured adapter fails closed with `protocol_unavailable`; an adapter without a resolver (paper read source, tests) leaves the protocol unlabelled.
+ *   - V2_BUY_PREFLIGHT_FROM_CLOB — a `pm_v2` BUY reads its ExchangeV3 allowance from the `getBalanceAllowance(COLLATERAL)` response the adapter already fetches, and never adds a chain read. A missing ExchangeV3 key means "not reported" (`allowanceAtomic: null`, log phase `allowance_unreported` with the response keys), never zero; the CLOB rejection at POST is then the allowance check.
+ *   - V2_PLACEMENT_SWITCH — `v2PlacementEnabled === false` refuses every `pm_v2` order before dispatch with `protocol_v2_placement_disabled`.
+ *   - ORDER_EXCHANGE_LOGGED — `poly.clob.place` carries `protocol`, `protocol_source` and `exchange` (the contract the order is signed for).
  *   - SIGNER_VIA_LOCAL_ACCOUNT — caller passes a viem `LocalAccount` wrapped in a `WalletClient`. No custom signer port.
  *   - V2_DEPOSIT_WALLET — production injects the official unified SDK client
  *     for POLY_1271 order signing; direct EOA remains a compatibility fallback.
@@ -28,7 +33,6 @@ import {
   Chain,
   ClobClient,
   OrderType,
-  Side,
   SignatureTypeV2,
   type Trade,
   type TickSize,
@@ -62,10 +66,20 @@ import {
   noopMetrics,
 } from "../../port/observability.port.js";
 import {
-  POLYGON_POLYMARKET_EXCHANGE_V2,
-  POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
-} from "./polymarket.exchange.js";
-import { POLYGON_NEG_RISK_ADAPTER } from "./polymarket.neg-risk-adapter.js";
+  buySpendersFor,
+  type PolymarketMarketProtocolResolver,
+  type PolymarketProtocol,
+  protocolFromEmitter,
+} from "./polymarket.protocol.js";
+
+const CONDITION_ID_66 = /^0x[0-9a-fA-F]{64}$/;
+const POLYMARKET_MARKET_ID_PREFIX = "prediction-market:polymarket:";
+
+/** Outcome of `resolveProtocol`; `protocol: null` only on an adapter without a resolver. */
+interface ResolvedProtocol {
+  protocol: PolymarketProtocol | null;
+  source: "fill" | "market" | "unconfigured";
+}
 
 /** Metric names emitted by this adapter. Stable — dashboards reference these. */
 export const POLY_CLOB_METRICS = {
@@ -334,10 +348,24 @@ export interface PolymarketClobAdapterConfig {
   signatureType?: SignatureTypeV2;
   /**
    * Official unified SDK client for V2 Deposit Wallet (POLY_1271) signing.
-   * When present, order creation/posting uses this client; the transitional
-   * clob-client-v2 remains only for reads and legacy EOA compatibility.
+   * ONE_ORDER_SIGNER: every placement signs through this client. Without it a
+   * placement throws; the clob-client-v2 `tokenID` fallback was removed
+   * (bug.5080). clob-client-v2 remains only for reads.
    */
   v2OrderClient?: PolymarketV2OrderClient;
+  /**
+   * Per-condition market-protocol resolver (EXCHANGE_FROM_MARKET). Share ONE
+   * instance process-wide so its cache spans tenants. Absent = the adapter
+   * cannot resolve a protocol for an order that carries no fill emitter and
+   * leaves it unlabelled (paper read source, unit tests).
+   */
+  marketProtocolResolver?: Pick<PolymarketMarketProtocolResolver, "resolve">;
+  /**
+   * V2_PLACEMENT_SWITCH — `false` refuses every Protocol V2 (`pm_v2`) order
+   * before dispatch. Default (undefined) is enabled. The node app maps
+   * `POLY_V2_PLACEMENT_ENABLED` onto this.
+   */
+  v2PlacementEnabled?: boolean;
   /**
    * Structured-log sink. Defaults to a no-op; the node-app bootstrap should
    * pass a pino child logger bound with `{component: "poly-clob-adapter"}`.
@@ -422,6 +450,11 @@ export interface PolymarketMarketSellParams {
   tokenId: string;
   /** Exact number of outcome shares to sell. */
   shares: number;
+  /**
+   * 66-char condition id of the market, when the caller knows it (Data API
+   * position row). Absent: the order book's `market` is used. EXCHANGE_FROM_MARKET.
+   */
+  conditionId?: string;
   /** Caller correlation key echoed in the receipt. */
   client_order_id: string;
   /** Market order execution policy. */
@@ -451,12 +484,18 @@ export class PolymarketClobAdapter implements MarketProviderPort {
   private readonly metrics: MetricsPort;
   private readonly chainId: Chain;
   private readonly v2OrderClient: PolymarketV2OrderClient | undefined;
+  private readonly marketProtocolResolver:
+    | Pick<PolymarketMarketProtocolResolver, "resolve">
+    | undefined;
+  private readonly v2PlacementEnabled: boolean | undefined;
 
   constructor(config: PolymarketClobAdapterConfig) {
     installClobSdkDiagnosticSuppression();
     this.funderAddress = config.funderAddress;
     this.chainId = config.chainId ?? Chain.POLYGON;
     this.v2OrderClient = config.v2OrderClient;
+    this.marketProtocolResolver = config.marketProtocolResolver;
+    this.v2PlacementEnabled = config.v2PlacementEnabled;
     this.client = new ClobClient({
       host: config.host ?? DEFAULT_CLOB_HOST,
       chain: this.chainId,
@@ -484,34 +523,124 @@ export class PolymarketClobAdapter implements MarketProviderPort {
   }
 
   /**
+   * Resolve the protocol an order is signed for (EXCHANGE_FROM_FILL, then
+   * EXCHANGE_FROM_MARKET). `protocol: null` only on an adapter without a
+   * resolver. A configured adapter that cannot resolve throws
+   * `protocol_unavailable` (UNKNOWN_PROTOCOL_IS_UNAVAILABLE), before dispatch.
+   */
+  private async resolveProtocol(input: {
+    exchange: string | undefined;
+    conditionId: string | null;
+    tokenId: string;
+    method: string;
+  }): Promise<ResolvedProtocol> {
+    const fromFill = protocolFromEmitter(input.exchange);
+    if (fromFill !== null) return { protocol: fromFill, source: "fill" };
+    const resolver = this.marketProtocolResolver;
+    if (!resolver) return { protocol: null, source: "unconfigured" };
+    if (input.conditionId === null) {
+      throw this.makePreDispatchRejection(
+        input.method,
+        POLY_CLOB_ERROR_CODES.protocolUnavailable,
+        "missing_condition_id"
+      );
+    }
+    const resolution = await resolver.resolve(input.conditionId, {
+      tokenId: input.tokenId,
+    });
+    if (!resolution.ok) {
+      throw this.makePreDispatchRejection(
+        input.method,
+        POLY_CLOB_ERROR_CODES.protocolUnavailable,
+        resolution.reason
+      );
+    }
+    return { protocol: resolution.protocol, source: "market" };
+  }
+
+  /**
+   * A refusal raised before any venue call. Same message shape as a CLOB
+   * rejection so the executor buckets it as `rejected` and position-gap's
+   * `recoverableHardClobRejectionCode` recognises it as "no order created".
+   */
+  private makePreDispatchRejection(
+    method: string,
+    code: PolyClobErrorCode,
+    reason: string
+  ): ClobRejectionError {
+    return new ClobRejectionError(
+      `PolymarketClobAdapter.${method}: CLOB rejected order (error_code=${code}, response_keys=[], reason="${code}", clob_error="${reason}")`,
+      { error_code: code, response_keys: [], reason }
+    );
+  }
+
+  /** V2_PLACEMENT_SWITCH — refuse a `pm_v2` order before dispatch. */
+  private assertV2PlacementAllowed(
+    protocol: PolymarketProtocol | null,
+    method: string
+  ): void {
+    if (protocol === "pm_v2" && this.v2PlacementEnabled === false) {
+      throw this.makePreDispatchRejection(
+        method,
+        POLY_CLOB_ERROR_CODES.protocolV2PlacementDisabled,
+        "POLY_V2_PLACEMENT_ENABLED=false"
+      );
+    }
+  }
+
+  /** ONE_ORDER_SIGNER — the only signer; its absence is a hard error, never a re-route. */
+  private requireV2OrderClient(method: string): PolymarketV2OrderClient {
+    if (!this.v2OrderClient) {
+      throw new Error(
+        `PolymarketClobAdapter.${method}: no v2OrderClient configured; the clob-client-v2 fallback signer was removed (bug.5080) and orders are never re-routed to it.`
+      );
+    }
+    return this.v2OrderClient;
+  }
+
+  /**
    * Authenticated CLOB view of currently spendable collateral. Unlike a raw
    * ERC-20 balance this reflects CLOB-side reservations from resting orders.
    * It is a read-only preflight; callers still treat POST /order as final
    * authority for races after this snapshot.
+   *
+   * `intent` (optional) names the order about to be placed so the BUY spender
+   * follows its protocol: a `ctf` market checks the CTF exchange (+ neg-risk
+   * adapter), a `pm_v2` market checks ExchangeV3. `allowanceAtomic: null` means
+   * the venue did not report the applicable allowance (V2_BUY_PREFLIGHT_FROM_CLOB):
+   * the caller proceeds on balance and the POST decides. It is never zero.
    */
-  async getCollateralBalanceAllowance(tokenId: string): Promise<{
+  async getCollateralBalanceAllowance(
+    tokenId: string,
+    intent?: Pick<OrderIntent, "market_id" | "attributes">
+  ): Promise<{
     balanceAtomic: bigint;
-    allowanceAtomic: bigint;
+    allowanceAtomic: bigint | null;
     spender: string;
+    protocol?: PolymarketProtocol;
   }> {
-    const [response, rawNegRisk] = await withSuppressedClobSdkDiagnostics(() =>
-      Promise.all([
-        // Polymarket's account endpoint accepts token_id only for
-        // CONDITIONAL assets. COLLATERAL is wallet-wide; including an outcome
-        // token makes the SDK return an HTTP error object instead of balance.
-        this.client.getBalanceAllowance({
-          asset_type: AssetType.COLLATERAL,
-        }),
-        this.client.getNegRisk(tokenId),
-      ])
-    );
+    const [response, rawNegRisk, resolved] =
+      await withSuppressedClobSdkDiagnostics(() =>
+        Promise.all([
+          // Polymarket's account endpoint accepts token_id only for
+          // CONDITIONAL assets. COLLATERAL is wallet-wide; including an outcome
+          // token makes the SDK return an HTTP error object instead of balance.
+          this.client.getBalanceAllowance({
+            asset_type: AssetType.COLLATERAL,
+          }),
+          this.client.getNegRisk(tokenId),
+          this.resolveProtocol({
+            exchange: intent
+              ? readStringAttribute(intent, "exchange")
+              : undefined,
+            conditionId: intent ? conditionIdFromIntent(intent) : null,
+            tokenId,
+            method: "getCollateralBalanceAllowance",
+          }),
+        ])
+      );
     const negRisk = coerceNegRiskApiValue(rawNegRisk);
-    const requiredSpenders = negRisk
-      ? [
-          POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
-          POLYGON_NEG_RISK_ADAPTER,
-        ]
-      : [POLYGON_POLYMARKET_EXCHANGE_V2];
+    const requiredSpenders = buySpendersFor(resolved.protocol ?? "ctf", negRisk);
     const raw =
       response !== null && typeof response === "object"
         ? (response as unknown as {
@@ -544,6 +673,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         }
       );
     }
+    const balanceAtomic = BigInt(raw.balance);
     const mappedAllowances = raw.allowances
       ? requiredSpenders.map((spender) => ({
           spender,
@@ -552,6 +682,44 @@ export class PolymarketClobAdapter implements MarketProviderPort {
           )?.[1],
         }))
       : [];
+
+    if (resolved.protocol === "pm_v2") {
+      // V2_BUY_PREFLIGHT_FROM_CLOB. A V2 BUY needs exactly one spender,
+      // ExchangeV3. Read it from the map; never fall back to the singular
+      // `allowance` (it does not name its spender) and never parse a missing
+      // key as zero.
+      const spender = requiredSpenders[0] ?? "";
+      const entry = mappedAllowances[0]?.allowance;
+      if (typeof entry === "string" && /^\d+$/.test(entry)) {
+        return {
+          balanceAtomic,
+          allowanceAtomic: BigInt(entry),
+          spender,
+          protocol: "pm_v2",
+        };
+      }
+      this.log.info(
+        {
+          event: "poly.clob.collateral_preflight",
+          phase: "allowance_unreported",
+          protocol: "pm_v2",
+          exchange: spender,
+          reason: raw.allowances
+            ? "exchange_key_missing"
+            : "allowances_map_missing",
+          response_keys: Object.keys(raw),
+          allowance_keys: Object.keys(raw.allowances ?? {}),
+        },
+        "V2 BUY preflight: venue did not report the ExchangeV3 allowance; proceeding on balance, the venue decides at POST"
+      );
+      return {
+        balanceAtomic,
+        allowanceAtomic: null,
+        spender,
+        protocol: "pm_v2",
+      };
+    }
+
     const parsedMappedAllowances = mappedAllowances.map((entry) => ({
       spender: entry.spender,
       allowanceAtomic:
@@ -576,18 +744,17 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       // The production CLOB singular response did not identify its spender.
       // For neg-risk BUYs the rejecting contract was the legacy adapter, so
       // name that fail-closed requirement instead of the exchange alone.
-      spender: negRisk
-        ? POLYGON_NEG_RISK_ADAPTER
-        : POLYGON_POLYMARKET_EXCHANGE_V2,
+      spender: requiredSpenders[requiredSpenders.length - 1] ?? "",
       allowanceAtomic: singularAllowance,
     };
     return {
-      balanceAtomic: BigInt(raw.balance),
+      balanceAtomic,
       // A neg-risk BUY needs both the exchange and the legacy adapter. Return
       // the limiting requirement so any missing map entry fail-closes before
       // POST /order instead of relying on a venue rejection.
       allowanceAtomic: applicable.allowanceAtomic,
       spender: applicable.spender,
+      ...(resolved.protocol ? { protocol: resolved.protocol } : {}),
     };
   }
 
@@ -634,14 +801,13 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       );
     }
 
-    const side = intent.side === "BUY" ? Side.BUY : Side.SELL;
-
     // Hoisted so the error path can include market context (bug.0335 — a
     // tick-size/fee-rate mismatch previously only appeared on the success log).
     let tickSize: TickSize | undefined;
     let negRisk: boolean | undefined;
     let feeRateBps: number | undefined;
     let orderTypeUsed: OrderType | undefined;
+    let resolvedProtocol: ResolvedProtocol | null = null;
 
     try {
       // B1 — fetch per-market tickSize + negRisk + feeRateBps rather than hardcoding.
@@ -679,6 +845,22 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       const limitPrice = normalizedPrice.price;
       const shareSize = intent.size_usdc / limitPrice;
 
+      // EXCHANGE_FROM_FILL / EXCHANGE_FROM_MARKET, then the V2 kill switch.
+      // Both run before anything is signed or posted.
+      const orderBookMarket = (orderBook as { market?: unknown }).market;
+      resolvedProtocol = await this.resolveProtocol({
+        exchange: readStringAttribute(intent, "exchange"),
+        conditionId:
+          conditionIdFromIntent(intent) ??
+          (typeof orderBookMarket === "string" &&
+          CONDITION_ID_66.test(orderBookMarket)
+            ? orderBookMarket
+            : null),
+        tokenId,
+        method: "placeOrder",
+      });
+      this.assertV2PlacementAllowed(resolvedProtocol.protocol, "placeOrder");
+
       const minShares = Number(orderBook.min_order_size);
       const effectiveUsdc = shareSize * limitPrice;
       // Polymarket marketable-BUY $1 USDC notional floor is platform-level,
@@ -706,68 +888,40 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         );
       }
 
+      // ONE_ORDER_SIGNER: the unified SDK signs for the market's own exchange.
+      const orderClient = this.requireV2OrderClient("placeOrder");
       let response: unknown;
       if (placement === "limit") {
         orderTypeUsed = OrderType.GTC;
-        response = this.v2OrderClient
-          ? mapV2OrderResponse(
-              await this.v2OrderClient.placeLimitOrder({
-                assetId: tokenId,
-                price: limitPrice,
-                size: shareSize,
-                side: intent.side,
-                postOnly,
-              })
-            )
-          : await withSuppressedClobSdkDiagnostics(() =>
-              this.client.createAndPostOrder(
-                {
-                  tokenID: tokenId,
-                  price: limitPrice,
-                  size: shareSize,
-                  side,
-                  feeRateBps,
-                },
-                { tickSize, negRisk },
-                OrderType.GTC,
-                postOnly,
-                false
-              )
-            );
+        response = mapV2OrderResponse(
+          await orderClient.placeLimitOrder({
+            assetId: tokenId,
+            price: limitPrice,
+            size: shareSize,
+            side: intent.side,
+            postOnly,
+          })
+        );
       } else {
         orderTypeUsed = OrderType.FOK;
         const marketAmount = intent.side === "BUY" ? effectiveUsdc : shareSize;
-        response = this.v2OrderClient
-          ? mapV2OrderResponse(
-              intent.side === "BUY"
-                ? await this.v2OrderClient.placeMarketOrder({
-                    assetId: tokenId,
-                    amount: marketAmount,
-                    maxPrice: limitPrice,
-                    orderType: "FOK",
-                    side: "BUY",
-                  })
-                : await this.v2OrderClient.placeMarketOrder({
-                    assetId: tokenId,
-                    minPrice: limitPrice,
-                    orderType: "FOK",
-                    shares: marketAmount,
-                    side: "SELL",
-                  })
-            )
-          : await withSuppressedClobSdkDiagnostics(() =>
-              this.client.createAndPostMarketOrder(
-                {
-                  tokenID: tokenId,
-                  price: limitPrice,
-                  amount: marketAmount,
-                  side,
-                  feeRateBps,
-                },
-                { tickSize, negRisk },
-                OrderType.FOK
-              )
-            );
+        response = mapV2OrderResponse(
+          intent.side === "BUY"
+            ? await orderClient.placeMarketOrder({
+                assetId: tokenId,
+                amount: marketAmount,
+                maxPrice: limitPrice,
+                orderType: "FOK",
+                side: "BUY",
+              })
+            : await orderClient.placeMarketOrder({
+                assetId: tokenId,
+                minPrice: limitPrice,
+                orderType: "FOK",
+                shares: marketAmount,
+                side: "SELL",
+              })
+        );
       }
 
       const receipt = mapOrderResponseToReceipt(response, intent);
@@ -811,6 +965,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
           neg_risk: negRisk,
           fee_rate_bps: feeRateBps,
           normalized_limit_price: limitPrice,
+          ...protocolLogFields(resolvedProtocol, negRisk),
         },
         "placeOrder: ok"
       );
@@ -848,6 +1003,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
           tick_size: tickSize,
           neg_risk: negRisk,
           fee_rate_bps: feeRateBps,
+          ...protocolLogFields(resolvedProtocol, negRisk),
           error_code: details.error_code,
           http_status: details.http_status,
           response_keys: details.response_keys,
@@ -883,6 +1039,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
     let tickSize: TickSize | undefined;
     let negRisk: boolean | undefined;
     let feeRateBps: number | undefined;
+    let resolvedProtocol: ResolvedProtocol | null = null;
 
     try {
       const preflight = await withSuppressedClobSdkDiagnostics(() =>
@@ -903,30 +1060,39 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         );
       }
 
-      const response: unknown = this.v2OrderClient
-        ? mapV2OrderResponse(
-            await this.v2OrderClient.placeMarketOrder({
-              assetId: params.tokenId,
-              shares: params.shares,
-              side: "SELL",
-              orderType:
-                (params.orderType ?? OrderType.FAK) === OrderType.FOK
-                  ? "FOK"
-                  : "FAK",
-            })
-          )
-        : await withSuppressedClobSdkDiagnostics(() =>
-            this.client.createAndPostMarketOrder(
-              {
-                tokenID: params.tokenId,
-                amount: params.shares,
-                side: Side.SELL,
-                feeRateBps,
-              },
-              { tickSize, negRisk },
-              params.orderType ?? OrderType.FAK
-            )
-          );
+      // EXCHANGE_FROM_MARKET: an exit has no target fill. The condition id is
+      // the caller's, else the order book's `market` (already fetched).
+      const orderBookMarket = (orderBook as { market?: unknown }).market;
+      resolvedProtocol = await this.resolveProtocol({
+        exchange: undefined,
+        conditionId:
+          params.conditionId !== undefined &&
+          CONDITION_ID_66.test(params.conditionId)
+            ? params.conditionId
+            : typeof orderBookMarket === "string" &&
+                CONDITION_ID_66.test(orderBookMarket)
+              ? orderBookMarket
+              : null,
+        tokenId: params.tokenId,
+        method: "sellPositionAtMarket",
+      });
+      this.assertV2PlacementAllowed(
+        resolvedProtocol.protocol,
+        "sellPositionAtMarket"
+      );
+
+      const orderClient = this.requireV2OrderClient("sellPositionAtMarket");
+      const response: unknown = mapV2OrderResponse(
+        await orderClient.placeMarketOrder({
+          assetId: params.tokenId,
+          shares: params.shares,
+          side: "SELL",
+          orderType:
+            (params.orderType ?? OrderType.FAK) === OrderType.FOK
+              ? "FOK"
+              : "FAK",
+        })
+      );
 
       const receipt = mapOrderResponseToReceipt(response, {
         provider: "polymarket",
@@ -956,6 +1122,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
           tick_size: tickSize,
           neg_risk: negRisk,
           fee_rate_bps: feeRateBps,
+          ...protocolLogFields(resolvedProtocol, negRisk),
         },
         "sellPositionAtMarket: ok"
       );
@@ -984,6 +1151,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
           tick_size: tickSize,
           neg_risk: negRisk,
           fee_rate_bps: feeRateBps,
+          ...protocolLogFields(resolvedProtocol, negRisk),
           error_code: details.error_code,
           http_status: details.http_status,
           response_keys: details.response_keys,
@@ -1491,11 +1659,45 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 // ---------------------------------------------------------------------------
 
 function readStringAttribute(
-  intent: OrderIntent,
+  intent: Pick<OrderIntent, "attributes">,
   key: string
 ): string | undefined {
   const value = intent.attributes?.[key];
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * The 66-char condition id an intent trades: `attributes.condition_id`, else the
+ * `market_id` suffix. `null` when neither is a condition id (the caller may
+ * still have the order book's `market`).
+ */
+export function conditionIdFromIntent(
+  intent: Pick<OrderIntent, "market_id" | "attributes">
+): string | null {
+  const fromAttribute = readStringAttribute(intent, "condition_id");
+  if (fromAttribute && CONDITION_ID_66.test(fromAttribute)) {
+    return fromAttribute;
+  }
+  const suffix = intent.market_id.startsWith(POLYMARKET_MARKET_ID_PREFIX)
+    ? intent.market_id.slice(POLYMARKET_MARKET_ID_PREFIX.length)
+    : intent.market_id;
+  return CONDITION_ID_66.test(suffix) ? suffix : null;
+}
+
+/** `protocol` + `exchange` (the contract the order is signed for) for `poly.clob.place`. */
+function protocolLogFields(
+  resolved: ResolvedProtocol | null,
+  negRisk: boolean | undefined
+): Record<string, unknown> {
+  if (resolved === null) return {};
+  return {
+    protocol: resolved.protocol ?? "unknown",
+    protocol_source: resolved.source,
+    exchange:
+      resolved.protocol === null
+        ? null
+        : (buySpendersFor(resolved.protocol, negRisk === true)[0] ?? null),
+  };
 }
 
 /**
@@ -1574,6 +1776,13 @@ export const POLY_CLOB_ERROR_CODES = {
   emptyResponse: "empty_response",
   httpError: "http_error",
   collateralPreflightUnavailable: "collateral_preflight_unavailable",
+  /**
+   * bug.5080 — pre-dispatch refusals raised by the adapter itself. No order
+   * reached the venue, so a position-gap ambiguity carrying either code is a
+   * known rejection (`recoverableHardClobRejectionCode`).
+   */
+  protocolV2PlacementDisabled: "protocol_v2_placement_disabled",
+  protocolUnavailable: "protocol_unavailable",
   unknown: "unknown",
 } as const;
 export type PolyClobErrorCode =

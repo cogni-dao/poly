@@ -59,6 +59,16 @@
  *     columns and
  *     `intent.attributes.mode` shadows were removed (task.5003); any attribute
  *     placed on an intent is purely advisory and the executor never reads it.
+ *   - PROTOCOL_PER_ORDER (bug.5080) — every live order's Polymarket protocol comes
+ *     from its target fill's emitter (`intent.attributes.exchange`, set by the
+ *     mirror pipeline, no call) or, for fill-less paths (owner close/exit,
+ *     position-gap BUY, SELL-to-close), from ONE process-wide market-protocol
+ *     resolver keyed by condition id (`closePosition` stamps `condition_id` from
+ *     the Data API position; `exitPosition` passes it to the adapter). The BUY
+ *     preflight reads the allowance from the CLOB response it already fetches;
+ *     an unreported ExchangeV3 allowance (`null`) proceeds on balance. The V2
+ *     kill switch (`deps.v2PlacementEnabled`, `POLY_V2_PLACEMENT_ENABLED`) is
+ *     applied by the adapter before dispatch.
  *   - NO_PAPER_BYPASSES — the paper venue runs the real authorization path
  *     against its own `poly_wallet_grants` row, reports its own synthetic
  *     funder address, and throws a typed unavailable for any position read it
@@ -79,7 +89,10 @@ import type {
   OrderIntent,
   OrderReceipt,
 } from "@cogni/poly-market-provider";
-import type { PolymarketUserPosition } from "@cogni/poly-market-provider/adapters/polymarket";
+import type {
+  PolymarketMarketProtocolResolver,
+  PolymarketUserPosition,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import type {
   OrderIntentSummary,
   PolyTraderWalletPort,
@@ -115,13 +128,22 @@ export function requiredBuyCollateralAtomic(usdcAmount: number): bigint {
   );
 }
 
+/**
+ * `allowanceAtomic: null` = the venue did not report the applicable allowance
+ * (a V2 BUY whose CLOB response has no ExchangeV3 key — V2_BUY_PREFLIGHT_FROM_CLOB).
+ * That is "not reported", never zero: the order proceeds on balance and the
+ * CLOB's rejection at POST is the allowance check.
+ */
 export function evaluateClobCollateralPreflight(input: {
   requiredAtomic: bigint;
   balanceAtomic: bigint;
-  allowanceAtomic: bigint;
+  allowanceAtomic: bigint | null;
 }): "insufficient_balance" | "insufficient_allowance" | null {
   if (input.balanceAtomic < input.requiredAtomic) return "insufficient_balance";
-  if (input.allowanceAtomic < input.requiredAtomic)
+  if (
+    input.allowanceAtomic !== null &&
+    input.allowanceAtomic < input.requiredAtomic
+  )
     return "insufficient_allowance";
   return null;
 }
@@ -136,6 +158,12 @@ export interface ClosePositionParams {
   limit_price?: number;
   /** Caller-supplied idempotency key. */
   client_order_id: `0x${string}`;
+  /**
+   * Emitter address of the target fill this close mirrors (`fill.attributes.exchange`).
+   * EXCHANGE_FROM_FILL: when present the order's protocol comes from it with no
+   * lookup; absent, the adapter resolves the position's condition id.
+   */
+  exchange?: string;
 }
 
 /** User-initiated full exit of the current wallet position. */
@@ -307,6 +335,11 @@ export interface PaperPositionSource {
 }
 
 export interface PolyTradeExecutorFactoryDeps {
+  /**
+   * V2_PLACEMENT_SWITCH — `false` refuses every Protocol V2 order before
+   * dispatch (`POLY_V2_PLACEMENT_ENABLED`). Default enabled.
+   */
+  v2PlacementEnabled?: boolean | undefined;
   /** Optional request lifetime for an uncached bounded paper executor. */
   paperAbortSignal?: AbortSignal;
   /** Absolute action deadline forwarded only by the uncached qualification executor. */
@@ -412,11 +445,24 @@ export function planPaperCloseIntent(
 type MarketExitAdapter = {
   sellPositionAtMarket: (params: {
     tokenId: string;
+    conditionId?: string;
     shares: number;
     client_order_id: `0x${string}`;
     orderType?: "FOK" | "FAK";
   }) => Promise<OrderReceipt>;
 };
+
+/**
+ * One market-protocol resolver per process (its LRU is per condition, not per
+ * tenant). The first live executor build creates it; later builds reuse it.
+ */
+let marketProtocolResolverSingleton: PolymarketMarketProtocolResolver | undefined;
+function sharedMarketProtocolResolver(
+  create: () => PolymarketMarketProtocolResolver
+): PolymarketMarketProtocolResolver {
+  marketProtocolResolverSingleton ??= create();
+  return marketProtocolResolverSingleton;
+}
 
 type CachedExecutor = {
   executor: PolyTradeExecutor;
@@ -553,6 +599,8 @@ async function buildExecutor(
     POLYGON_CONDITIONAL_TOKENS,
     PolymarketClobAdapter,
     PolymarketDataApiClient,
+    PolymarketClobPublicClient,
+    createPolymarketMarketProtocolResolver,
   } = await import("@cogni/poly-market-provider/adapters/polymarket");
   const {
     createPublicClient,
@@ -631,6 +679,22 @@ async function buildExecutor(
       ? SignatureTypeV2.POLY_1271
       : SignatureTypeV2.EOA,
     v2OrderClient: v2OrderClient as never,
+    // EXCHANGE_FROM_MARKET: one process-wide resolver, so its per-condition
+    // cache spans tenants (a market never changes protocol).
+    marketProtocolResolver: sharedMarketProtocolResolver(() =>
+      createPolymarketMarketProtocolResolver({
+        client: new PolymarketClobPublicClient(
+          deps.host ? { baseUrl: deps.host } : undefined
+        ),
+        logger: {
+          info: (payload) => deps.logger.info(payload, "poly market protocol"),
+          warn: (payload) => deps.logger.warn(payload, "poly market protocol"),
+        },
+      })
+    ),
+    ...(deps.v2PlacementEnabled !== undefined
+      ? { v2PlacementEnabled: deps.v2PlacementEnabled }
+      : {}),
     host: deps.host ?? DEFAULT_CLOB_HOST,
     logger: loggerPort,
     metrics: deps.metrics,
@@ -682,7 +746,10 @@ async function buildExecutor(
           ? intent.attributes.token_id
           : "";
       const requiredAtomic = requiredBuyCollateralAtomic(intent.size_usdc);
-      const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
+      const collateral = await adapter.getCollateralBalanceAllowance(
+        tokenId,
+        intent
+      );
       const preflightFailure = evaluateClobCollateralPreflight({
         requiredAtomic,
         balanceAtomic: collateral.balanceAtomic,
@@ -720,7 +787,7 @@ async function buildExecutor(
             client_order_id: intent.client_order_id,
             intent_usdc: intent.size_usdc,
             required_atomic: requiredAtomic.toString(),
-            allowance_atomic: collateral.allowanceAtomic.toString(),
+            allowance_atomic: collateral.allowanceAtomic?.toString() ?? null,
             spender: collateral.spender,
           },
           "poly-trade-executor: CLOB allowance preflight denied; refusing placeOrder"
@@ -782,7 +849,11 @@ async function buildExecutor(
       size_usdc: effective_size_usdc,
       limit_price,
       client_order_id: params.client_order_id,
-      attributes: { token_id: params.tokenId },
+      attributes: {
+        token_id: params.tokenId,
+        condition_id: position.conditionId,
+        ...(params.exchange ? { exchange: params.exchange } : {}),
+      },
     };
     return authorizedPlace(intent);
   }
@@ -903,6 +974,7 @@ async function buildExecutor(
 
     return marketExitAdapter.sellPositionAtMarket({
       tokenId: params.tokenId,
+      ...(position?.conditionId ? { conditionId: position.conditionId } : {}),
       shares,
       client_order_id: params.client_order_id,
       orderType: "FAK",

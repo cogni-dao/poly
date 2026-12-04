@@ -33,6 +33,7 @@ import {
   type OrderIntent,
   type OrderReceipt,
 } from "@cogni/poly-market-provider";
+import { protocolFromEmitter } from "@cogni/poly-market-provider/adapters/polymarket";
 
 import {
   AlreadyRestingError,
@@ -249,6 +250,12 @@ export interface MirrorPipelineDeps {
   getMirrorPortfolioSnapshot?:
     | ((mode: "live" | "paper") => Promise<MirrorPortfolioSnapshot>)
     | undefined;
+  /**
+   * V2_PLACEMENT_SWITCH (bug.5080) — `false` records every fill whose emitter is
+   * a Protocol V2 exchange as `skipped / protocol_v2_placement_disabled` before
+   * any planning read or placement. Default (undefined) is enabled.
+   */
+  v2PlacementEnabled?: boolean | undefined;
   /** Per-target config. */
   target: MirrorTargetConfig;
   /** Cursor accessor — bootstrap closures hold the in-memory state. */
@@ -278,6 +285,8 @@ export interface MirrorPipelineDeps {
       max_size_usdc: number;
       limit_price: number;
       client_order_id: `0x${string}`;
+      /** EXCHANGE_FROM_FILL — the target fill's emitter, so the exit needs no market lookup. */
+      exchange?: string;
     },
 		mode: "live" | "paper",
   ) => Promise<OrderReceipt>;
@@ -582,6 +591,54 @@ async function processFill(
         ...decisionLogFields,
       },
 			"mirror pipeline: multiple position-gap targets fail closed",
+    );
+    return;
+  }
+
+  // V2_PLACEMENT_SWITCH — the protocol of a fill-driven order is its emitter's
+  // (EXCHANGE_FROM_FILL, no call). A blocked fill still gets a decision.
+  const fillExchange = fillExchangeOf(fill);
+  if (
+    deps.v2PlacementEnabled === false &&
+    protocolFromEmitter(fillExchange) === "pm_v2"
+  ) {
+    if (!(await assignmentGuard.check(log, "v2_placement_disabled_skip"))) return;
+    const decisionLogFields = {
+      position_branch: fill.side === "SELL" ? "sell_close" : "new_entry",
+      protocol: "pm_v2",
+      exchange: fillExchange,
+    };
+    emitDecisionMetric(
+      deps.metrics,
+      "skipped",
+      "protocol_v2_placement_disabled",
+      source,
+      placement,
+    );
+    await tenantLedger.recordDecision({
+      ...decisionBase,
+      outcome: "skipped",
+      reason: "protocol_v2_placement_disabled",
+      intent: buildDecisionIntentBlob(
+        fill,
+        deps.target,
+        client_order_id,
+        decisionLogFields,
+      ),
+      receipt: null,
+    });
+    log.info(
+      {
+        event: EVENT_NAMES.POLY_MIRROR_DECISION,
+        outcome: "skipped",
+        reason: "protocol_v2_placement_disabled",
+        source,
+        fill_id: fill.fill_id,
+        client_order_id,
+        market_id: fill.market_id,
+        ...decisionLogFields,
+      },
+      "mirror pipeline: skip (Protocol V2 placement disabled by POLY_V2_PLACEMENT_ENABLED=false)",
     );
     return;
   }
@@ -968,13 +1025,25 @@ function materializeFillOrderIntent(
 			transaction_hash: nullableStringAttribute(
 				fill.attributes?.transaction_hash,
 			),
+			exchange: fillExchangeOf(fill),
 			...lineage,
 		},
 	};
 }
 
 function nullableStringAttribute(value: unknown): string | undefined {
-	return typeof value === "string" && value.length > 0 ? value : undefined;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * EXCHANGE_FROM_FILL — the contract that emitted the target's `OrderFilled`
+ * (`fill.attributes.exchange`, set by the chain source). `undefined` for a fill
+ * source that carries none; the adapter then resolves the market's protocol.
+ */
+function fillExchangeOf(
+  fill: import("@cogni/poly-market-provider").Fill,
+): string | undefined {
+  return nullableStringAttribute(fill.attributes?.exchange);
 }
 
 /** bug.5035: true if any resting order's limit_price is ≥STALE_RESTING_PRICE_DELTA disadvantageously out of band vs the new intent. Pending rows (no order_id) and rows missing limit_price are not stale — fail-closed to the existing skip-as-already_resting path. */
@@ -1655,6 +1724,9 @@ async function processSellFill(args: {
         max_size_usdc: closeSizeUsdc,
         limit_price: fill.price,
         client_order_id,
+        ...(fillExchangeOf(fill)
+          ? { exchange: fillExchangeOf(fill) as string }
+          : {}),
       },
 			mode,
     );

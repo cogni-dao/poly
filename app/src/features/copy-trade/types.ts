@@ -581,6 +581,12 @@ export const MirrorReasonSchema = z.enum([
   "target_position_unavailable",
   /** Multiple position-gap targets share indistinguishable wallet holdings. */
   "multi_target_position_gap_unsupported",
+  /**
+   * bug.5080 — V2_PLACEMENT_SWITCH. The fill's emitter is a Protocol V2
+   * exchange and `POLY_V2_PLACEMENT_ENABLED=false`. Decided and recorded before
+   * any planning read or placement; the watch and coverage stay on.
+   */
+  "protocol_v2_placement_disabled",
   /** Assignment changed after planning; pending intent was canceled before venue dispatch. */
   "assignment_retired",
   /** Assignment authority could not be read, so the runtime failed closed. */

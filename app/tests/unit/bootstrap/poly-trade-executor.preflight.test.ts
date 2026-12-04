@@ -44,6 +44,26 @@ describe("evaluateClobCollateralPreflight", () => {
 		).toBe("insufficient_allowance");
 	});
 
+	it("treats an unreported allowance (null) as not-zero: proceeds on balance (V2_BUY_PREFLIGHT_FROM_CLOB, bug.5080)", () => {
+		expect(
+			evaluateClobCollateralPreflight({
+				requiredAtomic: 5_500_000n,
+				balanceAtomic: 6_000_000n,
+				allowanceAtomic: null,
+			}),
+		).toBeNull();
+	});
+
+	it("still rejects balance first when the allowance is unreported", () => {
+		expect(
+			evaluateClobCollateralPreflight({
+				requiredAtomic: 5_500_000n,
+				balanceAtomic: 702_010n,
+				allowanceAtomic: null,
+			}),
+		).toBe("insufficient_balance");
+	});
+
 	it("accepts only when both are sufficient", () => {
 		expect(
 			evaluateClobCollateralPreflight({
