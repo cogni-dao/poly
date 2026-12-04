@@ -35,7 +35,17 @@
  * @internal
  */
 
-import { WEB_SEARCH_NAME } from "@cogni/ai-tools";
+import {
+  EDO_HYPOTHESIZE_NAME,
+  GET_CURRENT_TIME_NAME,
+  KNOWLEDGE_READ_NAME,
+  KNOWLEDGE_SEARCH_NAME,
+  REPO_LIST_NAME,
+  REPO_OPEN_NAME,
+  REPO_SEARCH_NAME,
+  WEB_SEARCH_NAME,
+  WORK_ITEM_QUERY_NAME,
+} from "@cogni/ai-tools";
 import {
   type CatalogEntry,
   type CreateGraphFn,
@@ -55,8 +65,15 @@ import {
 } from "@cogni/poly-graphs";
 
 export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
+  GET_CURRENT_TIME_NAME,
+  KNOWLEDGE_SEARCH_NAME,
+  KNOWLEDGE_READ_NAME,
+  WORK_ITEM_QUERY_NAME,
+  REPO_LIST_NAME,
+  REPO_SEARCH_NAME,
+  REPO_OPEN_NAME,
   WEB_SEARCH_NAME,
-  POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
+  EDO_HYPOTHESIZE_NAME,
 ];
 
 /**
@@ -128,7 +145,7 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   [POLY_BRAIN_GRAPH_NAME]: {
     displayName: "Poly Brain",
     description:
-      "Prediction-market analyst that can read this account's own saved copy-trade order ledger and research events on the web",
+      "Recurring DAO-objective reviewer that compares evidence-backed ethical-profit directions, persists one hypothesis, and proposes one next experiment",
     toolIds: POLY_BRAIN_NODE_TOOL_IDS,
     graphFactory: createPolyBrainGraph as CreateGraphFn,
   },
