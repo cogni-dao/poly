@@ -144,7 +144,7 @@ export type RenderBundleInput = Omit<
 	"toolingInvariants" | "watchGate" | "legacyDirectives"
 > & {
 	/** Worker projections omit the human session contract and CTO identity. */
-	audience?: "worker";
+	audience?: "worker" | undefined;
 	/** Defaults to `SESSION_BOOTSTRAP_INVARIANTS`. */
 	toolingInvariants?: readonly string[];
 };
