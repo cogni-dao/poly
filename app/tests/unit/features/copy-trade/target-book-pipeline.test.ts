@@ -207,6 +207,8 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			target_position_source: "book",
 			target_book_age_ms: 4_000,
 			target_book_rows_after_fill: 0,
+			target_book_unavailable_reason: null,
+			target_token_size: 10,
 			target_value_observed_at: new Date(CAPTURED_MS).toISOString(),
 			target_token_cost_usdc: 5,
 			target_dominant_token_id: "token-2",
@@ -304,6 +306,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		expect(h.decisionLog(fill.fill_id)).toMatchObject({
 			target_position_source: "fallback",
 			target_book_age_ms: null,
+			target_book_unavailable_reason: "snapshot_stale",
 			target_value_observed_at: new Date(now.ms).toISOString(),
 			target_token_cost_usdc: 50,
 			target_portfolio_current_value_usdc: 77,
@@ -336,8 +339,10 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			outcome: "skipped",
 			reason: "target_position_unavailable",
 		});
+		// The reason survives a failed fallback read, so a weak window is diagnosable.
 		expect(h.decisionLog(fill.fill_id)).toMatchObject({
 			target_position_source: "fallback",
+			target_book_unavailable_reason: "no_snapshot",
 		});
 		expect(h.placeIntent).not.toHaveBeenCalled();
 	});

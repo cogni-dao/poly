@@ -18,7 +18,11 @@ import type { Fill } from "@cogni/poly-market-provider";
 
 import type { WalletActivitySource } from "@/features/wallet-watch";
 
-import { bookFillFromFill, type TargetFillBook } from "./target-fill-book";
+import {
+	type BookFill,
+	bookFillFromFill,
+	type TargetFillBook,
+} from "./target-fill-book";
 import type {
 	TargetConditionPositionView,
 	TargetPortfolioValueRead,
@@ -39,14 +43,30 @@ export function applyBookOnFetch<S extends WalletActivitySource>(
 		...source,
 		async fetchSince(since) {
 			const result = await source.fetchSince(since);
-			const now = now_ms();
+			const applied: BookFill[] = [];
 			for (const fill of result.fills) {
 				const bookFill = bookFillFromFill(fill);
-				if (bookFill) book.applyFill(bookFill, now);
+				if (bookFill) applied.push(bookFill);
 			}
+			book.applyFills(applied, now_ms());
 			return result;
 		},
 	};
+}
+
+/**
+ * The per-fill Data API fallback failed. Carries why the book could not answer,
+ * so a window of `target_position_unavailable` skips is diagnosable from the
+ * pipeline's own log line. `message` and `cause` are the original error's.
+ */
+export class TargetFallbackReadError extends Error {
+	constructor(
+		cause: unknown,
+		readonly book_unavailable_reason: string,
+	) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "TargetFallbackReadError";
+	}
 }
 
 export function createBookFirstTargetReads(args: {
@@ -72,6 +92,7 @@ export function createBookFirstTargetReads(args: {
 	return {
 		async getTargetConditionPosition(params) {
 			const bookFill = bookFillFromFill(params.fill);
+			let reason = "no_fill_key"; // the fill lacks chain coordinates
 			if (bookFill) {
 				const read = book.viewAsOf({
 					condition_id: params.conditionId,
@@ -84,15 +105,22 @@ export function createBookFirstTargetReads(args: {
 						source: "book",
 						book_age_ms: read.book_age_ms,
 						book_rows_after_fill: read.rows_after_fill,
+						book_unavailable_reason: null,
 					};
 				}
+				reason = read.reason;
 			}
-			return {
-				view: await args.readConditionFallback(params.conditionId),
-				source: "fallback",
-				book_age_ms: null,
-				book_rows_after_fill: null,
-			};
+			try {
+				return {
+					view: await args.readConditionFallback(params.conditionId),
+					source: "fallback",
+					book_age_ms: null,
+					book_rows_after_fill: null,
+					book_unavailable_reason: reason,
+				};
+			} catch (err) {
+				throw new TargetFallbackReadError(err, reason);
+			}
 		},
 		async getTargetPortfolioCurrentValue() {
 			const booked = book.portfolioValue(now_ms());

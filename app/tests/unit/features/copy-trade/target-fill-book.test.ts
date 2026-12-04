@@ -735,3 +735,228 @@ describe("bookFillFromFill", () => {
 		).toBe(false);
 	});
 });
+
+describe("target-fill-book fidelity: only changed tokens are compared", () => {
+	function tokenRow(i: string, over: Partial<BookRow> = {}): BookRow {
+		return row({ token_id: i, condition_id: `cond-${i}`, ...over });
+	}
+
+	it("does not let quiet tokens dilute the mismatch rate", () => {
+		const book = createTargetFillBook();
+		const quiet = Array.from({ length: 10 }, (_, i) => `q${i}`);
+		const changed = ["c0", "c1", "c2", "c3"];
+		book.adoptSnapshot({
+			rows: [...quiet, ...changed].map((t) => tokenRow(t)),
+			captured_ms: T0,
+			now_ms: T0,
+		});
+		for (const t of changed) {
+			book.applyFill(
+				fill({
+					token_id: t,
+					condition_id: `cond-${t}`,
+					time_s: 600,
+					size_usdc: 5,
+					price: 0.5,
+				}),
+				T0,
+			);
+		}
+		const r = book.adoptSnapshot({
+			rows: [
+				...quiet.map((t) => tokenRow(t)), // identical to the held rows
+				tokenRow("c0", { size_shares: 99, cost_usdc: 9, last_event_at_s: 600 }),
+				tokenRow("c1", { size_shares: 99, cost_usdc: 9, last_event_at_s: 600 }),
+				tokenRow("c2", {
+					size_shares: 20,
+					cost_usdc: 99,
+					last_event_at_s: 600,
+				}),
+				tokenRow("c3", { size_shares: 20, cost_usdc: 9, last_event_at_s: 600 }),
+			],
+			captured_ms: T0 + 60_000,
+			now_ms: T0 + 60_000,
+		});
+		// 3 of the 4 changed tokens mismatch; the 10 quiet tokens are skipped, not
+		// counted as free matches.
+		expect(r).toMatchObject({
+			comparisons: 4,
+			mismatches: 3,
+			skipped_unchanged: 10,
+		});
+	});
+
+	it("compares a token whose watermark advanced with no fills seen (a missed fill)", () => {
+		const book = createTargetFillBook();
+		book.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+		const r = book.adoptSnapshot({
+			rows: [row({ size_shares: 20, cost_usdc: 9, last_event_at_s: 700 })],
+			captured_ms: T0 + 60_000,
+			now_ms: T0 + 60_000,
+		});
+		expect(r).toMatchObject({ comparisons: 1, mismatches: 1 });
+	});
+
+	it("counts each skip reason", () => {
+		// cold: first seen in a snapshot while the book already holds one
+		const cold = createTargetFillBook();
+		cold.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+		expect(
+			cold.adoptSnapshot({
+				rows: [row(), tokenRow("new")],
+				captured_ms: T0 + 60_000,
+				now_ms: T0 + 60_000,
+			}),
+		).toMatchObject({ skipped_cold: 1, skipped_unchanged: 1 });
+
+		// wall-clock fill inside the fold range
+		const wall = createTargetFillBook();
+		wall.adoptSnapshot({ rows: [row()], captured_ms: T0, now_ms: T0 });
+		wall.applyFill(fill({ time_s: 1000, wallclock: true }), T0);
+		expect(
+			wall.adoptSnapshot({
+				rows: [row({ last_event_at_s: 1010 })],
+				captured_ms: T0 + 10_000,
+				now_ms: T0 + 10_000,
+			}),
+		).toMatchObject({ skipped_wallclock: 1, comparisons: 0 });
+
+		// truncated: retention dropped a fill the new row does not cover
+		const trunc = createTargetFillBook();
+		trunc.adoptSnapshot({
+			rows: [row({ last_event_at_s: 500 })],
+			captured_ms: T0,
+			now_ms: T0,
+		});
+		trunc.applyFill(fill({ time_s: 1000 }), T0);
+		const later = T0 + BOOK_RETENTION_MS + 60_000;
+		trunc.adoptSnapshot({
+			rows: [row({ last_event_at_s: 500 })],
+			captured_ms: later,
+			now_ms: later,
+		});
+		expect(
+			trunc.adoptSnapshot({
+				rows: [row({ last_event_at_s: 600 })],
+				captured_ms: later + 60_000,
+				now_ms: later + 60_000,
+			}),
+		).toMatchObject({ skipped_truncated: 1, comparisons: 0 });
+	});
+});
+
+describe("target-fill-book dominant-token check", () => {
+	const A = "tok-a";
+	const B = "tok-b";
+	const base = (): ReturnType<typeof createTargetFillBook> => {
+		const book = createTargetFillBook();
+		book.adoptSnapshot({
+			rows: [
+				row({ token_id: A, cost_usdc: 10, size_shares: 20 }),
+				row({ token_id: B, cost_usdc: 5, size_shares: 10 }),
+			],
+			captured_ms: T0,
+			now_ms: T0,
+		});
+		// A BUY on B that makes B dominant (15 vs 10).
+		book.applyFill(
+			fill({ token_id: B, time_s: 600, size_usdc: 10, price: 0.5 }),
+			T0,
+		);
+		return book;
+	};
+
+	it("counts no flip when folded and new snapshot agree on the dominant token", () => {
+		const r = base().adoptSnapshot({
+			rows: [
+				row({ token_id: A, cost_usdc: 10, size_shares: 20 }),
+				row({
+					token_id: B,
+					cost_usdc: 15,
+					size_shares: 30,
+					last_event_at_s: 600,
+				}),
+			],
+			captured_ms: T0 + 60_000,
+			now_ms: T0 + 60_000,
+		});
+		expect(r).toMatchObject({ dominant_checks: 1, dominant_flips: 0 });
+	});
+
+	it("counts a flip when the new snapshot makes another token dominant", () => {
+		const r = base().adoptSnapshot({
+			rows: [
+				// A grew past B without any fill the book saw.
+				row({
+					token_id: A,
+					cost_usdc: 20,
+					size_shares: 40,
+					last_event_at_s: 650,
+				}),
+				row({
+					token_id: B,
+					cost_usdc: 15,
+					size_shares: 30,
+					last_event_at_s: 600,
+				}),
+			],
+			captured_ms: T0 + 60_000,
+			now_ms: T0 + 60_000,
+		});
+		expect(r).toMatchObject({ dominant_checks: 1, dominant_flips: 1 });
+	});
+
+	it("does not check conditions where nothing changed or a token was not comparable", () => {
+		const quiet = createTargetFillBook();
+		const rows = [
+			row({ token_id: A, cost_usdc: 10 }),
+			row({ token_id: B, cost_usdc: 5 }),
+		];
+		quiet.adoptSnapshot({ rows, captured_ms: T0, now_ms: T0 });
+		expect(
+			quiet.adoptSnapshot({
+				rows,
+				captured_ms: T0 + 60_000,
+				now_ms: T0 + 60_000,
+			}),
+		).toMatchObject({ dominant_checks: 0, dominant_flips: 0 });
+
+		// One token has a null watermark: the condition is not comparable.
+		expect(
+			base().adoptSnapshot({
+				rows: [
+					row({ token_id: A, cost_usdc: 10, last_event_at_s: null }),
+					row({
+						token_id: B,
+						cost_usdc: 15,
+						size_shares: 30,
+						last_event_at_s: 600,
+					}),
+				],
+				captured_ms: T0 + 60_000,
+				now_ms: T0 + 60_000,
+			}),
+		).toMatchObject({ dominant_checks: 0, dominant_flips: 0 });
+	});
+});
+
+describe("target-fill-book batch apply", () => {
+	it("applies a batch and bounds retention across all tokens once", () => {
+		const book = createTargetFillBook();
+		const t0 = 1_000_000;
+		book.applyFills(
+			[
+				fill({ token_id: "a", time_s: 1000 }),
+				fill({ token_id: "b", time_s: 1001 }),
+			],
+			t0,
+		);
+		expect(book.stats().retained_fills).toBe(2);
+		const later = t0 + BOOK_RETENTION_MS + 60_000;
+		book.applyFills(
+			[fill({ token_id: "c", time_s: Math.floor(later / 1000) })],
+			later,
+		);
+		expect(book.stats().retained_fills).toBe(1);
+	});
+});

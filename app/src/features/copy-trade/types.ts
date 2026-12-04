@@ -339,6 +339,8 @@ export interface TargetPositionRead {
   book_age_ms: number | null;
   /** Tokens whose snapshot row already contains fills after the deciding fill; null for `fallback`. */
   book_rows_after_fill: number | null;
+  /** Why the book could not answer (`no_snapshot`, `snapshot_stale`, `wallclock_fill`, `retention_cap`, `no_price`, `no_fill_key`); null for a `book` view. */
+  book_unavailable_reason: string | null;
 }
 
 /** Whole-book target value (USDC) and when it was observed (epoch ms). */

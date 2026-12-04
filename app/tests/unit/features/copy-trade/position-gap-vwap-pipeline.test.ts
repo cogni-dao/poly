@@ -65,6 +65,7 @@ function fallbackRead(view: TargetConditionPositionView): TargetPositionRead {
 		source: "fallback",
 		book_age_ms: null,
 		book_rows_after_fill: null,
+		book_unavailable_reason: null,
 	};
 }
 
