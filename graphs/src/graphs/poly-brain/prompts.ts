@@ -11,7 +11,8 @@
  *   - ONE_EXPERIMENT_ONE_EDO_WRITE.
  *   - NO_TRADE_OR_POLICY_AUTHORITY.
  * Side-effects: none
- * Links: task.1791070993, story.5017, docs/spec/capability-plane.md
+ * Links: task.1791070993, story.5017,
+ *   https://poly.cognidao.org/knowledge/capability-plane-contract
  * @public
  */
 
