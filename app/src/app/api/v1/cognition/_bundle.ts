@@ -143,6 +143,8 @@ export type RenderBundleInput = Omit<
 	SharedRenderBundleInput,
 	"toolingInvariants" | "watchGate" | "legacyDirectives"
 > & {
+	/** Worker projections omit the human session contract and CTO identity. */
+	audience?: "worker";
 	/** Defaults to `SESSION_BOOTSTRAP_INVARIANTS`. */
 	toolingInvariants?: readonly string[];
 };
@@ -153,10 +155,21 @@ export type RenderBundleInput = Omit<
  * into the model's context.
  */
 export function renderBundleMarkdown(input: RenderBundleInput): string {
-	return renderSharedBundleMarkdown({
-		...input,
+	const { audience, ...sharedInput } = input;
+	const markdown = renderSharedBundleMarkdown({
+		...sharedInput,
 		toolingInvariants: input.toolingInvariants ?? SESSION_BOOTSTRAP_INVARIANTS,
 		watchGate: SESSION_WATCH_GATE,
 		legacyDirectives: LEGACY_DIRECTIVES,
 	});
+	return audience === "worker" ? projectWorkerMarkdown(markdown) : markdown;
+}
+
+/** Remove human-only tagged contracts and their section headings. */
+function projectWorkerMarkdown(markdown: string): string {
+	return markdown
+		.replace(/^## The agent-contract[^\n]*\n/gm, "")
+		.replace(/<agent-contract\b[^>]*>[\s\S]*?<\/agent-contract>/g, "")
+		.replace(/<status-contract\b[^>]*>[\s\S]*?<\/status-contract>/g, "")
+		.replace(/^.*\bYou are the .*CTO-agent[^\n]*(?:\n|$)/gm, "");
 }
