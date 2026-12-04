@@ -1271,6 +1271,7 @@ function normalizeV2Position(
     realizedPnl: row.realized_pnl,
     percentRealizedPnl: row.percent_realized_pnl,
     curPrice: row.current_price,
+    lastEventAt: row.last_event_at,
     redeemable: row.redeemable ?? row.status === "REDEEMABLE",
     mergeable: row.mergeable,
     title: row.title ?? "",

@@ -465,6 +465,27 @@ describe("PolymarketDataApiClient.listUserPositions (single cursor page)", () =>
     });
   });
 
+  it("keeps v2 last_event_at and current_price on the domain position (bug.5074)", async () => {
+    const client = new PolymarketDataApiClient({
+      fetch: vi.fn(async () =>
+        jsonResponse(
+          v2Page([
+            v2PositionWire({ last_event_at: 1_700_000_123 }),
+            v2PositionWire({ token_id: "z", last_event_at: null }),
+            v2PositionWire({ token_id: "w" }),
+          ])
+        )
+      ),
+    });
+    const { rows } = await client.listUserPositions(WALLET);
+    expect(rows.map((r) => r.lastEventAt ?? null)).toEqual([
+      1_700_000_123,
+      null,
+      null,
+    ]);
+    expect(rows[0]?.curPrice).toBe(0.8);
+  });
+
   it("accepts a null outcome label on a position", async () => {
     const client = new PolymarketDataApiClient({
       fetch: vi.fn(async () =>
