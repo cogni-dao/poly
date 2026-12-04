@@ -2168,6 +2168,20 @@ function createContainer(): Container {
 			);
 			const outcomeLogger =
 				log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+			// bug.5086 — reset 50-50 rows an earlier CLOB writer froze as `loser`,
+			// once per leader boot and before the corrected writer's first tick.
+			// Never throws: a failed repair is logged and the job still starts.
+			const { repairClobTiedOutcomes } = await import(
+				"@/features/wallet-analysis/server/market-outcome-repair"
+			);
+			await repairClobTiedOutcomes({
+				db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+					Record<string, unknown>
+				>,
+				logger: outcomeLogger,
+			});
+			// task.5016 — leadership was lost during the repair.
+			if (epoch !== _jobsEpoch) return;
 			const marketOutcomeStop = startMarketOutcomeJob({
 				db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 					Record<string, unknown>
