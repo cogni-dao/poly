@@ -2166,8 +2166,8 @@ function createContainer(): Container {
 	// tenant's decisions and logs `poly.mirror.coverage_canary` + the
 	// `poly_mirror_chain_coverage_ratio` gauge. Read-only; one single-flight
 	// walk per target per hour through the shared Data API limiter, so it is
-	// not gated on the observation writer lever. The exchange list is injected:
-	// swap it for the registry export of task.1791071013 once that merges.
+	// not gated on the observation writer lever. `unknown_exchange` means an
+	// OrderFilled emitter outside the protocol registry (task.1791071013).
 	void (async () => {
 		try {
 			const { startMirrorCoverageCanaryJob } = await import(
@@ -2175,27 +2175,32 @@ function createContainer(): Container {
 			);
 			const {
 				PolymarketDataApiClient: CanaryDataApiClient,
-				POLYGON_POLYMARKET_EXCHANGE_V2,
-				POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
+				POLYMARKET_ORDER_FILLED_EMITTERS,
 			} = await import("@cogni/poly-market-provider/adapters/polymarket");
-			const { polyMirrorChainCoverageRatio, polyMirrorChainUnknownExchange } =
-				await import("@/shared/observability/server/metrics");
+			const {
+				polyMirrorChainCoverageRatio,
+				polyMirrorChainLastHourStartSeconds,
+				polyMirrorChainUnknownExchange,
+			} = await import("@/shared/observability/server/metrics");
 			const canaryStop = startMirrorCoverageCanaryJob({
 				db: serviceDb,
 				targetSource: copyTradeTargetSource,
 				dataApiClient: new CanaryDataApiClient(),
-				knownExchanges: [
-					POLYGON_POLYMARKET_EXCHANGE_V2,
-					POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
-				],
+				knownExchanges: POLYMARKET_ORDER_FILLED_EMITTERS,
 				polygonRpcUrl: env.POLYGON_RPC_URL,
 				logger:
 					log as unknown as import("@/bootstrap/jobs/mirror-coverage-canary.job").MirrorCoverageCanaryJobDeps["logger"],
 				metrics: {
 					setCoverageRatio: (labels, ratio) =>
 						polyMirrorChainCoverageRatio.labels(labels).set(ratio),
+					clearCoverageRatio: (labels) =>
+						polyMirrorChainCoverageRatio.remove(labels),
 					setUnknownExchange: (labels, count) =>
 						polyMirrorChainUnknownExchange.labels(labels).set(count),
+					clearUnknownExchange: (labels) =>
+						polyMirrorChainUnknownExchange.remove(labels),
+					setLastHourStartSeconds: (seconds) =>
+						polyMirrorChainLastHourStartSeconds.set(seconds),
 				},
 			});
 			// task.5016 — leadership was lost while this boot was in flight.

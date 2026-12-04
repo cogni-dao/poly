@@ -44,15 +44,23 @@ function makeLogger() {
 const closed = (lines: Array<{ obj: Record<string, unknown> }>) =>
 	lines.filter((l) => l.obj.phase === "hour_closed").map((l) => l.obj);
 
+const sinkInto = (
+	gauges: Array<[string, unknown, number]>,
+): CoverageMetricsSink => ({
+	setCoverageRatio: (labels, v) => void gauges.push(["ratio", labels, v]),
+	clearCoverageRatio: (labels) => void gauges.push(["clear_ratio", labels, 0]),
+	setUnknownExchange: (labels, v) => void gauges.push(["unknown", labels, v]),
+	clearUnknownExchange: (labels) =>
+		void gauges.push(["clear_unknown", labels, 0]),
+	setLastHourStartSeconds: (v) => void gauges.push(["last_hour", null, v]),
+});
+
 function makePorts(
 	over: Partial<CoveragePorts> & { trades?: CoverageTrade[] },
 ) {
 	const { logger, lines } = makeLogger();
 	const gauges: Array<[string, unknown, number]> = [];
-	const metrics: CoverageMetricsSink = {
-		setCoverageRatio: (labels, v) => void gauges.push(["ratio", labels, v]),
-		setUnknownExchange: (labels, v) => void gauges.push(["unknown", labels, v]),
-	};
+	const metrics = sinkInto(gauges);
 	const tenants: CoverageAssignment[] = [
 		{
 			billingAccountId: "aaaaaaaa-1",
@@ -72,7 +80,6 @@ function makePorts(
 		readDecisionTxs: async () => ({ txHashes: new Set(), truncated: false }),
 		readLatestReconcileAsOfMs: async () => null,
 		knownExchanges: [NV2],
-		now: () => H + 75 * 60_000,
 		logger,
 		metrics,
 		...over,
@@ -270,6 +277,7 @@ describe("runCoverageHour", () => {
 			reason: "decision_read_failed",
 		});
 		expect(gauges.filter((g) => g[0] === "ratio")).toHaveLength(0);
+		expect(gauges.filter((g) => g[0] === "clear_ratio")).toHaveLength(1);
 	});
 
 	it("treats a truncated decision read as unavailable, not as missing trades", async () => {
@@ -343,6 +351,12 @@ describe("runCoverageHour", () => {
 			receipts_no_order_filled: 1,
 			unknown_exchange: 1,
 			receipts_enabled: true,
+			receipts_truncated: true,
+			undecided_receipts_unread: 4,
+			undecided_by_emitter: {
+				"0xdead00000000000000000000000000000000beef": 1,
+				[NV2]: 18,
+			},
 		});
 		const unknown = lines.filter(
 			(l) => l.obj.event === EVENT_NAMES.POLY_MIRROR_COVERAGE_UNKNOWN_EXCHANGE,
@@ -352,7 +366,125 @@ describe("runCoverageHour", () => {
 			tx_hash: tx(2),
 			emitters: ["0xdead00000000000000000000000000000000beef"],
 		});
+		// 24 undecided txs but only 20 receipts: the count is partial, so no series.
+		expect(gauges.filter((g) => g[0] === "unknown")).toHaveLength(0);
+		expect(gauges).toContainEqual(["clear_unknown", { target: WALLET }, 0]);
+	});
+
+	it("publishes unknown_exchange only when receipts covered every undecided tx", async () => {
+		const readOrderFilledEmitters = vi.fn(async (hash: string) =>
+			hash === tx(1) ? ["0xe333000000000000000000000000000000000000"] : [NV2],
+		);
+		const { ports, lines, gauges } = makePorts({
+			trades: [trade(1), trade(2), trade(3)],
+			readOrderFilledEmitters,
+		});
+		await runCoverageHour(ports, H, { signal });
+		expect(closed(lines)[0]).toMatchObject({
+			receipts_truncated: false,
+			unknown_exchange: 1,
+			undecided_by_emitter: {
+				"0xe333000000000000000000000000000000000000": 1,
+				[NV2]: 2,
+			},
+		});
 		expect(gauges).toContainEqual(["unknown", { target: WALLET }, 1]);
+	});
+
+	it("withholds unknown_exchange when receipts are disabled or none could be read", async () => {
+		const disabled = makePorts({ trades: [trade(1)] });
+		await runCoverageHour(disabled.ports, H, { signal });
+		expect(disabled.gauges.filter((g) => g[0] === "unknown")).toHaveLength(0);
+		expect(disabled.gauges).toContainEqual([
+			"clear_unknown",
+			{ target: WALLET },
+			0,
+		]);
+		const failing = makePorts({
+			trades: [trade(1)],
+			readOrderFilledEmitters: async () => null,
+		});
+		await runCoverageHour(failing.ports, H, { signal });
+		expect(failing.gauges.filter((g) => g[0] === "unknown")).toHaveLength(0);
+		expect(closed(failing.lines)[0]).toMatchObject({
+			receipts_failed: 1,
+			undecided_receipts_unread: 1,
+			undecided_by_emitter: {},
+		});
+	});
+
+	it("bounds both reads at hour end plus the close lag, not at now()", async () => {
+		const readDecisionTxs = vi.fn(async (_args: { untilMs: number }) => ({
+			txHashes: new Set<string>(),
+			truncated: false,
+		}));
+		const readLatestReconcileAsOfMs = vi.fn(
+			async (_args: { untilMs: number }) => null,
+		);
+		const { ports } = makePorts({
+			trades: [trade(1)],
+			listAssignments: async () => [
+				{
+					billingAccountId: "aaaaaaaa-1",
+					targetWallet: WALLET,
+					policy: "fill_driven",
+					activatedAtMs: 0,
+				},
+				{
+					billingAccountId: "bbbbbbbb-2",
+					targetWallet: WALLET,
+					policy: "position_gap",
+					activatedAtMs: 0,
+				},
+			],
+			readDecisionTxs,
+			readLatestReconcileAsOfMs,
+		});
+		await runCoverageHour(ports, H, { signal });
+		const bound = H + 3_600_000 + 900_000;
+		expect(readDecisionTxs.mock.calls[0]?.[0].untilMs).toBe(bound);
+		expect(readLatestReconcileAsOfMs.mock.calls[0]?.[0].untilMs).toBe(bound);
+	});
+
+	it("logs the raw denominator as trades plus excluded_pre_activation", async () => {
+		const { ports, lines } = makePorts({
+			trades: [trade(1, 10), trade(2, 700)],
+			listAssignments: async () => [
+				{
+					billingAccountId: "aaaaaaaa-1",
+					targetWallet: WALLET,
+					policy: "fill_driven",
+					activatedAtMs: H + 600_000,
+				},
+			],
+		});
+		await runCoverageHour(ports, H, { signal });
+		expect(closed(lines)[0]).toMatchObject({
+			trades_total: 2,
+			trades: 1,
+			excluded_pre_activation: 1,
+		});
+	});
+
+	it("removes every series of a target whose walk failed", async () => {
+		const { ports, gauges } = makePorts({
+			walkTargetTrades: async () => {
+				throw Object.assign(new Error("cooldown"), { status: 429 });
+			},
+		});
+		await runCoverageHour(ports, H, { signal });
+		expect(gauges).toContainEqual([
+			"clear_ratio",
+			{ tenant: "aaaaaaaa", target: WALLET, policy: "fill_driven" },
+			0,
+		]);
+		expect(gauges).toContainEqual(["clear_unknown", { target: WALLET }, 0]);
+	});
+
+	it("removes the ratio series for an hour without trades", async () => {
+		const { ports, gauges } = makePorts({ trades: [] });
+		await runCoverageHour(ports, H, { signal });
+		expect(gauges.filter((g) => g[0] === "clear_ratio")).toHaveLength(1);
 	});
 
 	it("reads no receipts when every trade has a decision", async () => {
@@ -397,6 +529,7 @@ describe("runCoverageHour", () => {
 
 describe("startMirrorCoverageCanaryJob", () => {
 	function jobDeps(over: { listActivity: ReturnType<typeof vi.fn> }) {
+		const gauges: Array<[string, unknown, number]> = [];
 		const { logger, lines } = makeLogger();
 		const targetSource = {
 			listAllActive: async () => [
@@ -416,7 +549,9 @@ describe("startMirrorCoverageCanaryJob", () => {
 		};
 		return {
 			lines,
+			gauges,
 			deps: {
+				metrics: sinkInto(gauges),
 				db,
 				targetSource: targetSource as never,
 				dataApiClient: { listActivity: over.listActivity } as never,
@@ -436,7 +571,7 @@ describe("startMirrorCoverageCanaryJob", () => {
 			],
 			nextCursor: null,
 		}));
-		const { deps, lines } = jobDeps({ listActivity });
+		const { deps, lines, gauges } = jobDeps({ listActivity });
 		const stop = startMirrorCoverageCanaryJob(deps);
 		await vi.waitFor(() =>
 			expect(lines.some((l) => l.obj.phase === "tick_complete")).toBe(true),
@@ -454,6 +589,8 @@ describe("startMirrorCoverageCanaryJob", () => {
 			missing: 1,
 			receipts_enabled: false,
 		});
+		expect(gauges).toContainEqual(["last_hour", null, H / 1000]);
+		expect(gauges.filter((g) => g[0] === "ratio")).toHaveLength(1);
 	});
 
 	it("gives up on an unreadable target after the attempt budget", async () => {
@@ -472,5 +609,31 @@ describe("startMirrorCoverageCanaryJob", () => {
 		expect(listActivity).toHaveBeenCalledTimes(MAX_ATTEMPTS_PER_HOUR);
 		expect(lines.some((l) => l.obj.phase === "hour_incomplete")).toBe(true);
 		expect(closed(lines)).toHaveLength(0);
+	});
+
+	it("stop() aborts the in-flight tick and silences it", async () => {
+		let seen: AbortSignal | undefined;
+		const listActivity = vi.fn(
+			(_wallet: string, params: { signal: AbortSignal }) =>
+				new Promise<never>((_resolve, reject) => {
+					seen = params.signal;
+					params.signal.addEventListener("abort", () =>
+						reject(new Error("aborted")),
+					);
+				}),
+		);
+		const { deps, lines, gauges } = jobDeps({ listActivity });
+		const stop = startMirrorCoverageCanaryJob(deps);
+		await vi.waitFor(() => expect(listActivity).toHaveBeenCalled());
+		stop();
+		expect(seen?.aborted).toBe(true);
+		await new Promise((r) => setTimeout(r, 20));
+		const after = lines.filter(
+			(l) => l.level === "error" || l.obj.phase === "target_unavailable",
+		);
+		expect(after).toHaveLength(0);
+		expect(
+			gauges.filter((g) => g[0] === "ratio" || g[0] === "last_hour"),
+		).toHaveLength(0);
 	});
 });

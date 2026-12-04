@@ -13,13 +13,16 @@
  *   - UNKNOWN_IS_UNAVAILABLE_NOT_ZERO — a truncated walk, a failed read or a rate limit yields `status:"unavailable"` with a reason; the ratio and gauge are then withheld, never reported as 0 or 1.
  *   - ONE_WALK_PER_TARGET — one paginated `/v2/activity` walk per target wallet per hour, shared by every tenant that mirrors it, at most `COVERAGE_MAX_ACTIVITY_PAGES` pages, single-flight and paced through the shared Data API limiter (the caller's port owns the limiter).
  *   - RECEIPT_READS_ARE_CAPPED — at most `COVERAGE_MAX_RECEIPT_READS_PER_TARGET` receipt reads per target per hour, only for undecided txs, earliest first. The `OrderFilled` emitters found are compared with the injected exchange list; an emitter outside it logs `unknown_exchange`.
- *   - IDEMPOTENT_HOUR — the result is a pure function of (hour, Data API rows, decision rows); a new leader repeating an hour emits the same numbers under the same `hour_start`.
+ *   - IDEMPOTENT_HOUR — both SQL reads end at hour end + `COVERAGE_CLOSE_LAG_MS`, never at `now()`, so the result is a pure function of (hour, Data API rows, decision rows); a new leader repeating an hour emits the same numbers under the same `hour_start`.
+ *   - GAUGES_NEVER_STALE — every unavailable, empty or withheld path removes the labelled series; `unknown_exchange` is published only when receipts ran, read at least one, and covered every undecided tx.
+ *   - EMITTER_ATTRIBUTION — each `hour_closed` line carries `undecided_by_emitter` (known and unknown emitters, one count per tx per distinct emitter) and `trades_total = trades + excluded_pre_activation`.
  * Side-effects: none directly; calls injected ports and logger.
  * Links: https://poly.cognidao.org/work/items/task.1791071017, https://poly.cognidao.org/knowledge/poly-protocol-v2-adoption, work/items/bug.5074, work/items/bug.5079
  * @public
  */
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 export const COVERAGE_HOUR_MS = 3_600_000;
 /** An hour is judged this long after it ends. */
@@ -65,7 +68,16 @@ export interface CoverageMetricsSink {
 		labels: { tenant: string; target: string; policy: CoveragePolicyFamily },
 		ratio: number,
 	): void;
+	/** Remove the series: an unavailable or empty hour must not leave last hour's value. */
+	clearCoverageRatio(labels: {
+		tenant: string;
+		target: string;
+		policy: CoveragePolicyFamily;
+	}): void;
 	setUnknownExchange(labels: { target: string }, count: number): void;
+	clearUnknownExchange(labels: { target: string }): void;
+	/** Start (unix seconds) of the latest hour the job finished; a dead job shows as a growing age. */
+	setLastHourStartSeconds(seconds: number): void;
 }
 
 export interface CoveragePorts {
@@ -102,9 +114,8 @@ export interface CoveragePorts {
 		txHash: string,
 		signal: AbortSignal,
 	): Promise<readonly string[] | null>;
-	/** Exchange registry addresses (lowercase compare). Injected until the registry export lands (task.1791071013). */
+	/** Protocol-registry `OrderFilled` emitters (task.1791071013), compared lowercase; an emitter outside it is `unknown_exchange`. */
 	knownExchanges: readonly string[];
-	now(): number;
 	logger: CoverageLogger;
 	metrics?: CoverageMetricsSink | undefined;
 }
@@ -239,16 +250,15 @@ const errorReason = (err: unknown): CoverageUnavailableReason => {
 	return status === 429 ? "rate_limited" : "data_api_error";
 };
 
-const errorMessage = (err: unknown): string =>
-	(err instanceof Error ? err.message : String(err)).slice(0, 200);
-
 const tenantLabel = (billingAccountId: string): string =>
 	billingAccountId.slice(0, 8);
 
 /**
  * Judge one closed hour. Sequential across targets (single-flight against the
  * shared Data API limiter). `only` limits the pass to wallets that earlier
- * attempts did not finish, so a retry never repeats finished work.
+ * attempts did not finish, so a retry never repeats finished work. Both SQL
+ * reads end at hour end + the close lag, so the result is a pure function of
+ * (hour, Data API rows, decision rows).
  */
 export async function runCoverageHour(
 	ports: CoveragePorts,
@@ -258,7 +268,7 @@ export async function runCoverageHour(
 	const { signal } = opts;
 	const logger = ports.logger;
 	const hourEndMs = hourStartMs + COVERAGE_HOUR_MS;
-	const untilMs = ports.now();
+	const untilMs = hourEndMs + COVERAGE_CLOSE_LAG_MS;
 	const hourStart = new Date(hourStartMs).toISOString();
 	const known = new Set(ports.knownExchanges.map((a) => a.toLowerCase()));
 
@@ -283,8 +293,19 @@ export async function runCoverageHour(
 		tenantsUnavailable: 0,
 	};
 
+	const clearTenant = (tenant: CoverageAssignment): void =>
+		ports.metrics?.clearCoverageRatio({
+			tenant: tenantLabel(tenant.billingAccountId),
+			target: tenant.targetWallet,
+			policy: tenant.policy,
+		});
+
 	for (const [wallet, tenants] of byWallet) {
 		signal.throwIfAborted();
+		const clearWallet = (): void => {
+			for (const tenant of tenants) clearTenant(tenant);
+			ports.metrics?.clearUnknownExchange({ target: wallet });
+		};
 		let walk: CoverageTradeWalk;
 		try {
 			walk = await ports.walkTargetTrades({
@@ -294,8 +315,10 @@ export async function runCoverageHour(
 				signal,
 			});
 		} catch (err) {
+			signal.throwIfAborted();
 			const reason = errorReason(err);
 			outcome.failedWallets.push({ wallet, reason });
+			clearWallet();
 			logger.warn(
 				{
 					event: EVENT_NAMES.POLY_MIRROR_COVERAGE_CANARY,
@@ -303,7 +326,7 @@ export async function runCoverageHour(
 					hour_start: hourStart,
 					target_wallet: wallet,
 					reason,
-					err: errorMessage(err),
+					...safeErrorDimensions(err),
 				},
 				"mirror coverage canary could not read the target's trades; will retry",
 			);
@@ -311,6 +334,7 @@ export async function runCoverageHour(
 		}
 		if (!walk.complete) {
 			outcome.failedWallets.push({ wallet, reason: "walk_incomplete" });
+			clearWallet();
 			logger.warn(
 				{
 					event: EVENT_NAMES.POLY_MIRROR_COVERAGE_CANARY,
@@ -337,7 +361,7 @@ export async function runCoverageHour(
 					tenant: CoverageAssignment;
 					status: "unavailable";
 					reason: CoverageUnavailableReason;
-					detail?: string;
+					errorDims?: Record<string, unknown>;
 			  };
 		const evaluated: Evaluated[] = [];
 		for (const tenant of tenants) {
@@ -383,11 +407,12 @@ export async function runCoverageHour(
 					}),
 				});
 			} catch (err) {
+				signal.throwIfAborted();
 				evaluated.push({
 					tenant,
 					status: "unavailable",
 					reason: "decision_read_failed",
-					detail: errorMessage(err),
+					errorDims: safeErrorDimensions(err),
 				});
 			}
 		}
@@ -404,6 +429,8 @@ export async function runCoverageHour(
 			.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1))
 			.slice(0, COVERAGE_MAX_RECEIPT_READS_PER_TARGET)
 			.map(([tx]) => tx);
+		const receiptsTruncated = undecided.size > toRead.length;
+		const emittersByTx = new Map<string, readonly string[]>();
 		let receiptsRead = 0;
 		let receiptsFailed = 0;
 		let receiptsNoOrderFilled = 0;
@@ -422,15 +449,13 @@ export async function runCoverageHour(
 					continue;
 				}
 				receiptsRead += 1;
-				if (emitters.length === 0) {
+				const distinct = [...new Set(emitters.map((a) => a.toLowerCase()))];
+				emittersByTx.set(tx, distinct);
+				if (distinct.length === 0) {
 					receiptsNoOrderFilled += 1;
 					continue;
 				}
-				const unknown = [
-					...new Set(
-						emitters.map((a) => a.toLowerCase()).filter((a) => !known.has(a)),
-					),
-				];
+				const unknown = distinct.filter((a) => !known.has(a));
 				if (unknown.length > 0) {
 					unknownExchange += 1;
 					logger.warn(
@@ -446,8 +471,20 @@ export async function runCoverageHour(
 				}
 			}
 		}
-		ports.metrics?.setUnknownExchange({ target: wallet }, unknownExchange);
+		// A count is only honest when receipts ran, read something, and covered
+		// every undecided tx; otherwise withhold it rather than publish a partial.
+		if (
+			ports.readOrderFilledEmitters &&
+			receiptsRead > 0 &&
+			!receiptsTruncated
+		) {
+			ports.metrics?.setUnknownExchange({ target: wallet }, unknownExchange);
+		} else {
+			ports.metrics?.clearUnknownExchange({ target: wallet });
+		}
 
+		// A stopped job must not publish: the caller aborts the signal on stop.
+		signal.throwIfAborted();
 		for (const e of evaluated) {
 			const base = {
 				event: EVENT_NAMES.POLY_MIRROR_COVERAGE_CANARY,
@@ -458,12 +495,13 @@ export async function runCoverageHour(
 			};
 			if (e.status === "unavailable") {
 				outcome.tenantsUnavailable += 1;
+				clearTenant(e.tenant);
 				logger.warn(
 					{
 						...base,
 						phase: "tenant_unavailable",
 						reason: e.reason,
-						...(e.detail ? { err: e.detail } : {}),
+						...(e.errorDims ?? {}),
 					},
 					"mirror coverage canary could not read this tenant's decisions; ratio withheld",
 				);
@@ -482,11 +520,28 @@ export async function runCoverageHour(
 					},
 					coverageRatio,
 				);
+			} else {
+				clearTenant(e.tenant);
+			}
+			// Which contract emitted this tenant's undecided trades (known and
+			// unknown), one count per tx per distinct emitter.
+			const undecidedByEmitter: Record<string, number> = {};
+			let undecidedReceiptsUnread = 0;
+			for (const t of missing) {
+				const emitters = emittersByTx.get(t.txHash);
+				if (!emitters) {
+					undecidedReceiptsUnread += 1;
+					continue;
+				}
+				for (const address of emitters) {
+					undecidedByEmitter[address] = (undecidedByEmitter[address] ?? 0) + 1;
+				}
 			}
 			logger.info(
 				{
 					...base,
 					phase: "hour_closed",
+					trades_total: eligible + excludedPreActivation,
 					trades: eligible,
 					covered,
 					missing: missing.length,
@@ -499,10 +554,13 @@ export async function runCoverageHour(
 						.map((t) => t.txHash),
 					receipts_enabled: ports.readOrderFilledEmitters !== undefined,
 					receipts_cap: COVERAGE_MAX_RECEIPT_READS_PER_TARGET,
+					receipts_truncated: receiptsTruncated,
 					receipts_read: receiptsRead,
 					receipts_failed: receiptsFailed,
 					receipts_no_order_filled: receiptsNoOrderFilled,
 					undecided_target_txs: undecided.size,
+					undecided_by_emitter: undecidedByEmitter,
+					undecided_receipts_unread: undecidedReceiptsUnread,
 					unknown_exchange: unknownExchange,
 				},
 				"mirror coverage canary closed an hour",

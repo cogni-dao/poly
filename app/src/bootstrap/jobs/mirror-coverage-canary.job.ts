@@ -7,12 +7,14 @@
  * Scope: Wiring + cadence only. `features/copy-trade/coverage-canary.ts` owns the comparison; `coverage-canary-reads.ts` owns the SQL. This file connects the shared Data API client, the target source, the service DB and an optional receipt reader.
  * Invariants:
  *   - CLOSES_EACH_HOUR_ONCE — a one-minute check closes the latest hour whose end + 15 minutes has passed, once per process. Wallets whose walk failed are retried on later checks, up to `MAX_ATTEMPTS_PER_HOUR`, then the hour is given up with `hour_incomplete`.
- *   - IDEMPOTENT_TICK — a new leader may repeat the last hour: the result is a pure function of the hour, the Data API rows and the decision rows, and every line carries `hour_start`.
+ *   - IDEMPOTENT_TICK — a new leader may repeat the last hour: both SQL reads end at hour end + 15 minutes, so the result is a pure function of the hour, the Data API rows and the decision rows, and every line carries `hour_start`.
  *   - NO_BACKFILL — only the latest closable hour is judged at boot, so a restart never replays history.
- *   - SINGLE_FLIGHT_AND_PACED — one tick at a time, targets in sequence, one page every `PAGE_DELAY_MS`, all through the process-wide Data API cooldown and in-flight cap (bug.5284/5286). The canary is the lowest-priority reader: a 429 cooldown fails the walk fast and waits for the next check, it never queues ahead of trading.
+ *   - SINGLE_FLIGHT_AND_PACED — one tick at a time, targets in sequence, one page every `PAGE_DELAY_MS`, all through the process-wide Data API cooldown and in-flight cap (bug.5284/5286). The limiter has no priority lanes: the canary is simply paced and single-flight, and a 429 cooldown fails the walk fast and waits for the next check instead of retrying in a loop.
  *   - TICK_TIMEOUT_IS_REAL_CANCELLATION — the timeout aborts the AbortSignal threaded through every port.
+ *   - STOP_ABORTS_AND_SILENCES — `stop()` aborts the in-flight tick, drops every later log and metric write, and removes every series this process published, so a demoted pod never serves a stale gauge.
+ *   - GAUGES_TRACK_THE_HOUR — series published for an earlier hour are removed when a new hour starts (a tenant or target that left must not keep its value); `poly_mirror_chain_last_hour_start_seconds` advances only when an hour finished, so a dead job shows as a growing age.
  *   - NOT_THE_OBSERVATION_WRITER — read-only (one DB SELECT per tenant per hour, at most 10 Data API pages per target, at most 20 receipts per target); not gated on `POLY_TRADER_OBSERVATION_WRITER_ENABLED`.
- *   - EXCHANGE_LIST_IS_INJECTED — `knownExchanges` is a dependency; the container passes the pinned V2 + NegRisk V2 addresses until the registry export of task.1791071013 merges, then swaps this one argument.
+ *   - EXCHANGE_LIST_IS_THE_REGISTRY — `knownExchanges` is a dependency; the container passes `POLYMARKET_ORDER_FILLED_EMITTERS` from the protocol registry (task.1791071013), so `unknown_exchange` means not in the registry.
  * Side-effects: starts a timer; Data API and RPC reads; DB SELECTs; logs; sets Prometheus gauges through the injected sink.
  * Links: https://poly.cognidao.org/work/items/task.1791071017, https://poly.cognidao.org/knowledge/poly-job-runtime
  * @internal
@@ -78,7 +80,7 @@ function createViemEmitterReader(
 		);
 		const client = createPublicClient({
 			chain: polygon,
-			transport: http(rpcUrl),
+			transport: http(rpcUrl, { retryCount: 1, timeout: 5_000 }),
 		});
 		return { client, topic0: POLY_ORDERFILLED_TOPIC0.toLowerCase() };
 	};
@@ -86,7 +88,15 @@ function createViemEmitterReader(
 	return async (txHash, signal) => {
 		signal.throwIfAborted();
 		ready ??= build();
-		const { client, topic0 } = await ready;
+		let built: Awaited<ReturnType<typeof build>>;
+		try {
+			built = await ready;
+		} catch {
+			// A rejected build must not be cached: the next read builds again.
+			ready = null;
+			return null;
+		}
+		const { client, topic0 } = built;
 		try {
 			const receipt = await client.getTransactionReceipt({
 				hash: txHash as `0x${string}`,
@@ -142,7 +152,6 @@ export function buildCoveragePorts(
 		readLatestReconcileAsOfMs: (args) => reads.readLatestReconcileAsOfMs(args),
 		...(readEmitters ? { readOrderFilledEmitters: readEmitters } : {}),
 		knownExchanges: deps.knownExchanges,
-		now: deps.now ?? Date.now,
 		logger: deps.logger,
 		metrics: deps.metrics,
 	};
@@ -153,10 +162,61 @@ export function startMirrorCoverageCanaryJob(
 ): MirrorCoverageCanaryStopFn {
 	const checkMs = deps.checkMs ?? COVERAGE_CHECK_MS;
 	const now = deps.now ?? Date.now;
-	const log = deps.logger;
-	const ports = buildCoveragePorts(deps);
 	let running = false;
 	let stopped = false;
+	/** Aborted by `stop()` and by the tick timeout. */
+	let controller: AbortController | null = null;
+
+	// STOP_ABORTS_AND_SILENCES: nothing is logged or published after stop().
+	const log = {
+		info: (obj: Record<string, unknown>, msg: string) => {
+			if (!stopped) deps.logger.info(obj, msg);
+		},
+		warn: (obj: Record<string, unknown>, msg: string) => {
+			if (!stopped) deps.logger.warn(obj, msg);
+		},
+		error: (obj: Record<string, unknown>, msg: string) => {
+			if (!stopped) deps.logger.error(obj, msg);
+		},
+	};
+	type RatioLabels = Parameters<CoverageMetricsSink["setCoverageRatio"]>[0];
+	const publishedRatio = new Map<string, RatioLabels>();
+	const publishedUnknown = new Map<string, { target: string }>();
+	const sink = deps.metrics;
+	const clearPublished = (): void => {
+		if (!sink) return;
+		for (const labels of publishedRatio.values())
+			sink.clearCoverageRatio(labels);
+		for (const labels of publishedUnknown.values()) {
+			sink.clearUnknownExchange(labels);
+		}
+		publishedRatio.clear();
+		publishedUnknown.clear();
+	};
+	const metrics: CoverageMetricsSink | undefined = sink && {
+		setCoverageRatio: (labels, ratio) => {
+			if (stopped) return;
+			publishedRatio.set(JSON.stringify(labels), labels);
+			sink.setCoverageRatio(labels, ratio);
+		},
+		clearCoverageRatio: (labels) => {
+			publishedRatio.delete(JSON.stringify(labels));
+			sink.clearCoverageRatio(labels);
+		},
+		setUnknownExchange: (labels, count) => {
+			if (stopped) return;
+			publishedUnknown.set(labels.target, labels);
+			sink.setUnknownExchange(labels, count);
+		},
+		clearUnknownExchange: (labels) => {
+			publishedUnknown.delete(labels.target);
+			sink.clearUnknownExchange(labels);
+		},
+		setLastHourStartSeconds: (seconds) => {
+			if (!stopped) sink.setLastHourStartSeconds(seconds);
+		},
+	};
+	const ports = buildCoveragePorts({ ...deps, logger: log, metrics });
 	/** Latest hour that finished (all wallets read) or was given up. */
 	let settledHourMs: number | null = null;
 	let attemptHourMs: number | null = null;
@@ -181,13 +241,15 @@ export function startMirrorCoverageCanaryJob(
 			attemptHourMs = hourStartMs;
 			attempts = 0;
 			completed.clear();
+			clearPublished();
 		}
 		running = true;
 		const startedAt = Date.now();
-		const controller = new AbortController();
+		const tickController = new AbortController();
+		controller = tickController;
 		const timer = setTimeout(
 			() =>
-				controller.abort(
+				tickController.abort(
 					new Error(`coverage canary tick exceeded ${TICK_TIMEOUT_MS}ms`),
 				),
 			TICK_TIMEOUT_MS,
@@ -199,14 +261,16 @@ export function startMirrorCoverageCanaryJob(
 				ports,
 				hourStartMs,
 				{
-					signal: controller.signal,
+					signal: tickController.signal,
 					only: (wallet) => !completed.has(wallet),
 				},
 			);
+			if (stopped) return;
 			for (const wallet of outcome.completedWallets) completed.add(wallet);
 			const hourStart = new Date(hourStartMs).toISOString();
 			if (outcome.failedWallets.length === 0) {
 				settledHourMs = hourStartMs;
+				metrics?.setLastHourStartSeconds(hourStartMs / 1000);
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_MIRROR_COVERAGE_CANARY,
@@ -234,7 +298,8 @@ export function startMirrorCoverageCanaryJob(
 				);
 			}
 		} catch (err: unknown) {
-			const timedOut = controller.signal.aborted;
+			if (stopped) return;
+			const timedOut = tickController.signal.aborted;
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_MIRROR_COVERAGE_CANARY,
@@ -252,6 +317,7 @@ export function startMirrorCoverageCanaryJob(
 			if (attempts >= MAX_ATTEMPTS_PER_HOUR) settledHourMs = hourStartMs;
 		} finally {
 			clearTimeout(timer);
+			if (controller === tickController) controller = null;
 			running = false;
 		}
 	}
@@ -262,5 +328,7 @@ export function startMirrorCoverageCanaryJob(
 	return () => {
 		stopped = true;
 		clearInterval(interval);
+		controller?.abort(new Error("coverage canary stopped"));
+		clearPublished();
 	};
 }
