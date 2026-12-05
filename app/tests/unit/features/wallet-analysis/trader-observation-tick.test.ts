@@ -710,3 +710,39 @@ describe("runTraderObservationTick scope (bug.5083 ACCOUNT_FACTS_NEVER_GATED)", 
     expect(tickOkCall(logger)).toMatchObject({ scope: "all", wallets: 2 });
   });
 });
+
+describe("tenant enrollment (bug.5083 NO_READ_INSIDE_THE_SYNC_TX)", () => {
+  it("resolves tenant addresses before the enrollment transaction opens", async () => {
+    const { db } = createFakeDb([]);
+    let inTransaction = false;
+    const raw = db as unknown as {
+      transaction: (cb: (tx: unknown) => Promise<unknown>) => Promise<unknown>;
+    };
+    const original = raw.transaction;
+    raw.transaction = async (cb) => {
+      inTransaction = true;
+      try {
+        return await original(cb);
+      } finally {
+        inTransaction = false;
+      }
+    };
+    const readInsideTransaction: boolean[] = [];
+    await runTraderObservationTick({
+      db,
+      client: {
+        listUserTrades: vi.fn(async () => []),
+        listUserPositions: vi.fn(async () => ({ rows: [], nextCursor: null })),
+      } as unknown as PolymarketDataApiClient,
+      listActiveTradingAddresses: async () => {
+        readInsideTransaction.push(inTransaction);
+        return [WALLET_A];
+      },
+      logger: makeLogger() as never,
+      metrics,
+      runRetentionPrune: false,
+      scope: "tenant_only",
+    });
+    expect(readInsideTransaction).toEqual([false]);
+  });
+});

@@ -456,11 +456,16 @@ export async function runTraderObservationTick(
   // Pre-loop failures are counted here because `errors` is not yet in scope.
   let errorsBeforeLoop = 0;
   try {
+    // NO_READ_INSIDE_THE_SYNC_TX (bug.5083): resolve the tenant addresses
+    // BEFORE opening the sync transaction. The port reads the same service
+    // pool, which holds one connection on shared-tier lanes; reading inside
+    // the transaction waits on itself until the connection closes, so no
+    // tenant is ever enrolled there.
+    const tenantAddresses = await deps.listActiveTradingAddresses();
     await withStatementTimeout(
       deps.db,
       OBSERVATION_STATEMENT_TIMEOUT_MS,
-      async (tx) =>
-        await syncActiveTenantWallets(tx, deps.listActiveTradingAddresses)
+      async (tx) => await syncActiveTenantWallets(tx, async () => tenantAddresses)
     );
   } catch (err: unknown) {
     syncTenantWalletsFailed = true;
