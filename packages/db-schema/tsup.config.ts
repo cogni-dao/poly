@@ -25,6 +25,7 @@ export const tsupConfig = defineConfig({
     "src/ai.ts",
     "src/ai-threads.ts",
     "src/identity.ts",
+    "src/market-delta.ts",
     "src/attribution.ts",
     "src/poly-redeem-jobs.ts",
     "src/profile.ts",
