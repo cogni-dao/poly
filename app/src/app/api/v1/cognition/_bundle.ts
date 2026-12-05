@@ -24,11 +24,12 @@
  * @internal
  */
 
+import type { OrientationEntry } from "@cogni/knowledge-base/cognition-bundle";
+
 import {
-	type OrientationEntry,
 	type RenderBundleInput as SharedRenderBundleInput,
-	renderBundleMarkdown as renderSharedBundleMarkdown,
-} from "@cogni/knowledge-base/cognition-bundle";
+	renderBundleMarkdown as renderCognitionBundleMarkdown,
+} from "@/features/cognition/bundle";
 
 export type { OrientationEntry };
 
@@ -155,21 +156,10 @@ export type RenderBundleInput = Omit<
  * into the model's context.
  */
 export function renderBundleMarkdown(input: RenderBundleInput): string {
-	const { audience, ...sharedInput } = input;
-	const markdown = renderSharedBundleMarkdown({
-		...sharedInput,
+	return renderCognitionBundleMarkdown({
+		...input,
 		toolingInvariants: input.toolingInvariants ?? SESSION_BOOTSTRAP_INVARIANTS,
 		watchGate: SESSION_WATCH_GATE,
 		legacyDirectives: LEGACY_DIRECTIVES,
 	});
-	return audience === "worker" ? projectWorkerMarkdown(markdown) : markdown;
-}
-
-/** Remove human-only tagged contracts and their section headings. */
-function projectWorkerMarkdown(markdown: string): string {
-	return markdown
-		.replace(/^## The agent-contract[^\n]*\n/gm, "")
-		.replace(/<agent-contract\b[^>]*>[\s\S]*?<\/agent-contract>/g, "")
-		.replace(/<status-contract\b[^>]*>[\s\S]*?<\/status-contract>/g, "")
-		.replace(/^.*\bYou are the .*CTO-agent[^\n]*(?:\n|$)/gm, "");
 }
