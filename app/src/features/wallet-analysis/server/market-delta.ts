@@ -32,8 +32,10 @@
  * Calculator v2 (`summarizeMarketDeltaV2`, story.5031, design atom `market-delta-contract`):
  *   the ONE calculator behind the saved `poly_market_delta_rows`. v1 above is untouched
  *   and stays bound to `poly.market-delta@1` until that retires.
- *   - V2_LEG_RULES: a CLOSED leg costs `avg_price x total_size` and earns `realized_pnl`
- *     (the vendor average already holds the entry fee). A REDEEMABLE leg costs
+ *   - V2_LEG_RULES: a CLOSED leg earns `realized_pnl` and costs `100 x realized_pnl /
+ *     percent_realized_pnl` when |percent_realized_pnl| >= 10, else `(avg_price + 0.00005) x
+ *     total_size` (the vendor cost already holds the entry fee; `avg_price` is truncated to 4
+ *     decimals, so `avg_price x total_size` alone misses a cheap winner by more than 0.1%). A REDEEMABLE leg costs
  *     `total_cost_usdc` and earns `current_size x settle price - total_cost_usdc`; its
  *     `realized_pnl` is never read (it carries the fee as a loss on most rows, not all).
  *   - V2_SETTLE_FROM_GAMMA: the settle price of a token is its Gamma final `outcomePrices`
@@ -43,7 +45,8 @@
  *     CLOSED leg that still holds shares, an unknown status, a non-finite number or a token
  *     without a settle price makes its whole market unavailable; the market gets no row.
  *   - V2_FINISHED: the Gamma EVENT is closed (a staged event, halftime closed and full game
- *     open, is not finished), every condition either side touched is closed with settle
+ *     open, is not finished; an event still open `STUCK_EVENT_MS` after its last touched
+ *     condition closed, with no OPEN leg on either wallet, finishes then), every condition either side touched is closed with settle
  *     prices, and the latest closedTime is at least `SETTLEMENT_GRACE_MS` old;
  *     `finishedAtMs` is the latest closedTime of the event and its touched conditions.
  *     An unfinished market has no row.
@@ -183,6 +186,14 @@ function round(value: number, digits = 4): number {
 export const MARKET_DELTA_V2_VERSION = 2;
 /** A market is finished only when its latest Gamma `closedTime` is at least this old. */
 export const SETTLEMENT_GRACE_MS = 60 * 60 * 1000;
+/** An event still open this long after its last touched condition closed is "stuck" (design atom section 2 step 4). */
+export const STUCK_EVENT_MS = 24 * 60 * 60 * 1000;
+/** |gap| at or below this many percent counts as faithful. */
+export const MARKET_DELTA_THRESHOLD_PCT = 10;
+/** Below this |percent_realized_pnl| the ratio cost is too noisy; use the avg_price midpoint. */
+const RATIO_COST_MIN_PCT = 10;
+/** The vendor truncates `avg_price` to 4 decimals; half a unit puts the cost in the middle of the error range. */
+const AVG_PRICE_TRUNCATION_MIDPOINT = 0.00005;
 
 /** One Data API v2 position row of one wallet: condition x token x status. */
 export interface PublicLeg {
@@ -197,6 +208,8 @@ export interface PublicLeg {
   total_cost_usdc: number;
   entry_fees_usdc?: number | undefined;
   realized_pnl: number;
+  /** Vendor `percent_realized_pnl` (percent). Prices a cheap CLOSED winner exactly; see `closedLegCost`. */
+  percent_realized_pnl?: number | null | undefined;
 }
 
 /** What Gamma says about one closed condition. Absent from the map = not resolved. */
@@ -318,15 +331,16 @@ export interface MarketDeltaRowV2 {
   target: MarketSideV2;
   /** Our cost is above 0. */
   entered: boolean;
-  /** target return - our return, percentage points. Diagnosis only; null when not entered. */
-  signedGapPp: number | null;
+  /** target return - our return, percent. Diagnosis only; null when not entered. */
+  signedGapPct: number | null;
   /** The measure: |signed gap|. Null when not entered. */
-  absGapPp: number | null;
+  absGapPct: number | null;
 }
 
 export type MarketUnavailableReason =
   | "unresolved"
   | "event_open"
+  | "event_stuck"
   | "settlement_grace"
   | "no_target_legs"
   | "target_without_cost"
@@ -343,6 +357,8 @@ export interface MarketSkippedV2 {
 export interface MarketDeltaRowsV2 {
   /** Finished, unambiguous markets of the target: one saved row each. */
   rows: MarketDeltaRowV2[];
+  /** Markets in `rows` that finished by the 24 h stuck-event fallback; the run reports the count. */
+  stuckEventMarkets: string[];
   /** Markets that have no row, and why. Readers report them; they never show a zero. */
   skipped: MarketSkippedV2[];
 }
@@ -359,8 +375,8 @@ export interface MarketDeltaSummaryV2 extends MarketDeltaRowsV2 {
   /** Diagnostic only: the same count over comparable markets. */
   withinThresholdShareOfComparablePct: number | null;
   /** Over comparable markets; null below `minComparable`. */
-  medianAbsGapPp: number | null;
-  meanAbsGapPp: number | null;
+  medianAbsGapPct: number | null;
+  meanAbsGapPct: number | null;
 }
 
 interface LegAccumulator {
@@ -377,6 +393,22 @@ const finiteNumbers = (leg: PublicLeg): boolean =>
     Number.isFinite,
   ) &&
   (leg.entry_fees_usdc === undefined || Number.isFinite(leg.entry_fees_usdc));
+
+/**
+ * Cost of a CLOSED leg. The vendor cost already holds the entry fee, but the row only shows
+ * it through `avg_price`, which is TRUNCATED to 4 decimals (not rounded). So a cheap
+ * winner misses by more than 0.1% if cost = `avg_price x total_size`.
+ *   - |percent_realized_pnl| >= 10: cost = 100 x realized_pnl / percent_realized_pnl (exact
+ *     to the vendor's own rounding, and independent of the price truncation).
+ *   - otherwise: (avg_price + 0.00005) x total_size, the middle of the truncation range.
+ */
+function closedLegCost(leg: PublicLeg): number {
+  const pct = leg.percent_realized_pnl;
+  if (typeof pct === "number" && Number.isFinite(pct) && Math.abs(pct) >= RATIO_COST_MIN_PCT) {
+    return (100 * leg.realized_pnl) / pct;
+  }
+  return (leg.avg_price + AVG_PRICE_TRUNCATION_MIDPOINT) * leg.total_size;
+}
 
 /** Fold one wallet's legs into per-market cost, P&L and fees; flag what cannot be scored. */
 function foldSide(
@@ -407,7 +439,11 @@ function foldSide(
         flag(market, "ambiguous_current_size");
         continue;
       }
-      cost = leg.avg_price * leg.total_size;
+      cost = closedLegCost(leg);
+      if (!Number.isFinite(cost) || cost < 0) {
+        flag(market, "invalid_number");
+        continue;
+      }
       pnl = leg.realized_pnl;
     } else if (leg.status === "REDEEMABLE") {
       if (leg.current_size !== leg.total_size) {
@@ -464,6 +500,11 @@ export function computeMarketDeltaRowsV2(input: {
   events: ReadonlyMap<string, EventResolution>;
   now: Date;
   graceMs?: number;
+  /**
+   * Market keys where either wallet holds an `OPEN` leg. Undefined means the `OPEN` read was
+   * not done, so the stuck-event fallback is off; an empty set means "read, none open".
+   */
+  openLegMarkets?: ReadonlySet<string>;
 }): MarketDeltaRowsV2 {
   const graceMs = input.graceMs ?? SETTLEMENT_GRACE_MS;
   const bad = new Map<string, MarketUnavailableReason>();
@@ -474,6 +515,7 @@ export function computeMarketDeltaRowsV2(input: {
   const target = foldSide(input.target, input.resolutions, bad);
   const rows: MarketDeltaRowV2[] = [];
   const skipped: MarketSkippedV2[] = [];
+  const stuckEventMarkets: string[] = [];
   const markets = new Set<string>([...target.conditions.keys(), ...ours.conditions.keys()]);
   for (const market of [...markets].sort()) {
     if (!target.conditions.has(market)) {
@@ -492,17 +534,31 @@ export function computeMarketDeltaRowsV2(input: {
     // a staged event (halftime closed, full game open) is not finished. A market keyed by
     // a bare condition id has no event to ask.
     let eventClosedAtMs = 0;
+    let stuck = false;
     if (eventKeyed.has(market)) {
       const event = input.events.get(market);
       if (!event) {
         skipped.push({ market, reason: "unresolved" });
         continue;
       }
-      if (!event.closed) {
-        skipped.push({ market, reason: "event_open" });
-        continue;
+      if (event.closed) {
+        eventClosedAtMs = event.closedAtMs ?? 0;
+      } else {
+        // Stuck event: every touched market closed, the event never did. It counts as finished
+        // 24 h after its last touched condition closed, only when the OPEN read was done and
+        // neither wallet holds an OPEN leg in it.
+        const lastConditionMs = Math.max(
+          ...[...touched].map((c) => input.resolutions.get(c)?.closedAtMs ?? 0),
+        );
+        const old = input.now.getTime() - lastConditionMs >= STUCK_EVENT_MS;
+        const noOpenLeg = input.openLegMarkets !== undefined && !input.openLegMarkets.has(market);
+        if (!(old && noOpenLeg)) {
+          skipped.push({ market, reason: old ? "event_stuck" : "event_open" });
+          continue;
+        }
+        stuck = true;
+        eventClosedAtMs = lastConditionMs + STUCK_EVENT_MS;
       }
-      eventClosedAtMs = event.closedAtMs ?? 0;
     }
     const reason = bad.get(market);
     if (reason) {
@@ -513,7 +569,7 @@ export function computeMarketDeltaRowsV2(input: {
       eventClosedAtMs,
       ...[...touched].map((c) => input.resolutions.get(c)?.closedAtMs ?? 0),
     );
-    if (input.now.getTime() - finishedAtMs < graceMs) {
+    if (!stuck && input.now.getTime() - finishedAtMs < graceMs) {
       skipped.push({ market, reason: "settlement_grace" });
       continue;
     }
@@ -525,17 +581,18 @@ export function computeMarketDeltaRowsV2(input: {
     }
     const entered = o.cost > 0;
     const gap = entered ? (100 * t.pnl) / t.cost - (100 * o.pnl) / o.cost : null;
+    if (stuck) stuckEventMarkets.push(market);
     rows.push({
       market,
       finishedAtMs,
       ours: sideResult(o),
       target: sideResult(t),
       entered,
-      signedGapPp: gap === null ? null : round(gap, 6),
-      absGapPp: gap === null ? null : round(Math.abs(gap), 6),
+      signedGapPct: gap === null ? null : round(gap, 6),
+      absGapPct: gap === null ? null : round(Math.abs(gap), 6),
     });
   }
-  return { rows, skipped };
+  return { rows, skipped, stuckEventMarkets };
 }
 
 /**
@@ -549,33 +606,35 @@ export function summarizeMarketDeltaV2(input: {
   events: ReadonlyMap<string, EventResolution>;
   now: Date;
   graceMs?: number;
+  openLegMarkets?: ReadonlySet<string>;
   windowStart?: Date;
   windowEnd?: Date;
   minComparable?: number;
-  /** |gap| at or below this many percentage points counts as faithful. */
-  thresholdPp?: number;
+  /** |gap| at or below this many percent counts as faithful. */
+  thresholdPct?: number;
 }): MarketDeltaSummaryV2 {
-  const { rows: all, skipped } = computeMarketDeltaRowsV2(input);
+  const { rows: all, skipped, stuckEventMarkets } = computeMarketDeltaRowsV2(input);
   const from = input.windowStart?.getTime() ?? Number.NEGATIVE_INFINITY;
   const to = input.windowEnd?.getTime() ?? Number.POSITIVE_INFINITY;
   const rows = all.filter((r) => r.finishedAtMs >= from && r.finishedAtMs < to);
   const comparable = rows.filter((r) => r.entered);
-  const abs = comparable.map((r) => r.absGapPp ?? 0).sort((a, b) => a - b);
-  const within = abs.filter((v) => v <= (input.thresholdPp ?? MARKET_DELTA_THRESHOLD_PP)).length;
+  const abs = comparable.map((r) => r.absGapPct ?? 0).sort((a, b) => a - b);
+  const within = abs.filter((v) => v <= (input.thresholdPct ?? MARKET_DELTA_THRESHOLD_PCT)).length;
   const valid = abs.length >= (input.minComparable ?? MIN_COMPARABLE_MARKETS);
   const mid = Math.floor(abs.length / 2);
   return {
     rows,
     skipped,
+    stuckEventMarkets: stuckEventMarkets.filter((m) => rows.some((r) => r.market === m)),
     eligibleMarkets: rows.length,
     comparableMarkets: comparable.length,
     followRatePct: rows.length > 0 ? round((100 * comparable.length) / rows.length, 6) : null,
     withinThresholdSharePct: rows.length > 0 ? round((100 * within) / rows.length, 6) : null,
     withinThresholdShareOfComparablePct:
       abs.length > 0 ? round((100 * within) / abs.length, 6) : null,
-    medianAbsGapPp: valid
+    medianAbsGapPct: valid
       ? round(abs.length % 2 ? (abs[mid] ?? 0) : ((abs[mid - 1] ?? 0) + (abs[mid] ?? 0)) / 2, 6)
       : null,
-    meanAbsGapPp: valid ? round(abs.reduce((s, v) => s + v, 0) / abs.length, 6) : null,
+    meanAbsGapPct: valid ? round(abs.reduce((s, v) => s + v, 0) / abs.length, 6) : null,
   };
 }

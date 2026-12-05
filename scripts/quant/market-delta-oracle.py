@@ -175,13 +175,17 @@ def market_side(http, wallet, conditions):
     cost = cash["BUY"] + cash["SPLIT"]
     pnl = cash["SELL"] + cash["REDEEM"] + cash["MERGE"] + cash["CONVERSION"] + held_value - cost
     ret = (100.0 * pnl / cost) if cost > 0 else None
-    # Diagnostic only: avg_price has 4 decimals, so a leg's cost can be off by up to
-    # 0.00005 per share; the worst leg is the one with the lowest average buy price.
+    # Diagnostic only. The vendor TRUNCATES avg_price to 4 decimals, so a leg's cost can be off
+    # by up to 0.0001 per share (the calculator uses the midpoint, so it errs by half that).
+    # The worst leg is the one with the lowest average buy price. Never widens the tolerance.
     bound = None
+    # Sub-dollar markets also have a floor from the vendor rounding each leg's P&L field to
+    # 4 decimals (up to 0.00005 per leg): 100 x 0.00005 x legs / cost, in percent.
+    pnl_floor = 100.0 * 0.00005 * len(buys) / cost if cost > 0 and buys else None
     if ret is not None:
         prices = [pq / q for q, pq in buys.values() if q > 0 and pq > 0]
         if prices:
-            bound = 0.00005 / min(prices) * (100.0 + ret)
+            bound = 0.0001 / min(prices) * (100.0 + ret)
     return {
         "wallet": wallet,
         "cash": cash,
@@ -190,6 +194,7 @@ def market_side(http, wallet, conditions):
         "pnl": pnl,
         "return_pct": ret,
         "precision_bound_pct": bound,
+        "pnl_rounding_floor_pct": pnl_floor,
         "conditions_touched": len(touched),
         "flags": sorted(flags),
     }
@@ -227,6 +232,7 @@ def print_report(results, requests):
             s = r[name]
             print(f"  {name:6} cost={fmt(s['cost'], 2):>12} pnl={fmt(s['pnl'], 2):>12} "
                   f"return={fmt(s['return_pct'])}%  precision_bound={fmt(s['precision_bound_pct'], 4)}%  "
+                  f"pnl_rounding_floor={fmt(s['pnl_rounding_floor_pct'], 4)}%  "
                   f"flags={','.join(s['flags']) or '-'}")
         print(f"  signed_gap={fmt(r['signed_gap_pct'])}  abs_gap={fmt(r['abs_gap_pct'])}")
     print(f"requests: {requests}", file=sys.stderr)

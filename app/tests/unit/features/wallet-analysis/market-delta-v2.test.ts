@@ -7,7 +7,7 @@
  * fixture: real Data API v2 position rows and Gamma markets recorded on 2026-12-04/05,
  * each beside the value of the independent activity oracle
  * (`scripts/quant/market-delta-oracle.py`, cash flow, shares nothing with the calculator).
- * The v2 function must match the oracle within 0.1 percentage points on every market.
+ * The v2 function must match the oracle within 0.1% on every market (0.1% = the absolute difference of two returns, both in %).
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -71,27 +71,73 @@ const res = (entries: Record<string, ConditionResolution>) =>
 	new Map(Object.entries(entries));
 
 describe("v2 leg rules", () => {
-	it("CLOSED leg: cost = avg_price x total_size (fee already inside), P&L = realized_pnl", () => {
+	it("CLOSED leg, |percent_realized_pnl| >= 10: cost = 100 x realized_pnl / percent_realized_pnl", () => {
+		// A cheap winner: 229.28 shares at a truncated avg_price 0.2147 and +365.6668%.
+		// avg_price x size = 49.2256 would read +365.75%; the vendor ratio is 49.2377.
 		const { rows } = compute({
 			ours: [],
 			target: [
 				leg({
 					condition_id: "0xa",
 					token_id: "ta",
-					avg_price: 0.4724,
-					total_size: 5,
-					total_cost_usdc: 0.0621,
-					entry_fees_usdc: 0.0621,
-					realized_pnl: 2.6379,
+					avg_price: 0.2147,
+					total_size: 229.28,
+					total_cost_usdc: 0.52814,
+					entry_fees_usdc: 0.52814,
+					realized_pnl: 180.043,
+					percent_realized_pnl: 365.6668,
 				}),
 			],
 			resolutions: res({ "0xa": resolved({ ta: 1, tb: 0 }) }),
 			now: NOW,
 		});
-		// cost 0.4724 x 5 = 2.362 (total_cost_usdc 0.0621 is only the fee and is NOT added again)
-		expect(rows[0]?.target.costUsdc).toBeCloseTo(2.362, 6);
-		expect(rows[0]?.target.pnlUsdc).toBeCloseTo(2.6379, 6);
-		expect(rows[0]?.target.feesUsdc).toBeCloseTo(0.0621, 6);
+		// total_cost_usdc 0.52814 is only the fee and is NOT added again.
+		expect(rows[0]?.target.costUsdc).toBeCloseTo((100 * 180.043) / 365.6668, 6);
+		expect(rows[0]?.target.pnlUsdc).toBeCloseTo(180.043, 6);
+		expect(rows[0]?.target.returnPct).toBeCloseTo(365.6668, 4);
+		expect(rows[0]?.target.feesUsdc).toBeCloseTo(0.52814, 6);
+	});
+
+	it("CLOSED leg, |percent_realized_pnl| < 10 or absent: cost = (avg_price + 0.00005) x total_size", () => {
+		// avg_price is truncated to 4 decimals, so the midpoint is the unbiased cost.
+		for (const percent of [4.2, -9.99, undefined, null]) {
+			const { rows } = compute({
+				ours: [],
+				target: [
+					leg({
+						condition_id: "0xa",
+						token_id: "ta",
+						avg_price: 0.4724,
+						total_size: 5,
+						realized_pnl: 0.1,
+						percent_realized_pnl: percent,
+					}),
+				],
+				resolutions: res({ "0xa": resolved({ ta: 1, tb: 0 }) }),
+				now: NOW,
+			});
+			expect(rows[0]?.target.costUsdc).toBeCloseTo(0.47245 * 5, 6);
+		}
+	});
+
+	it("a loss leg with a large negative percent uses the ratio too (-100% leg = its whole cost)", () => {
+		const { rows } = compute({
+			ours: [],
+			target: [
+				leg({
+					condition_id: "0xa",
+					token_id: "ta",
+					avg_price: 0.3333,
+					total_size: 7,
+					realized_pnl: -2.3331,
+					percent_realized_pnl: -100,
+				}),
+			],
+			resolutions: res({ "0xa": resolved({ ta: 0, tb: 1 }) }),
+			now: NOW,
+		});
+		expect(rows[0]?.target.costUsdc).toBeCloseTo(2.3331, 6);
+		expect(rows[0]?.target.returnPct).toBeCloseTo(-100, 6);
 	});
 
 	it("REDEEMABLE unredeemed loser: cost = total_cost_usdc, P&L = -cost, realized_pnl ignored", () => {
@@ -230,8 +276,8 @@ describe("v2 leg rules", () => {
 		});
 		expect(rows[0]?.ours.legs).toBe(2);
 		expect(rows[0]?.ours.feesUsdc).toBeCloseTo(0.3, 6);
-		expect(rows[0]?.ours.costUsdc).toBeCloseTo(9, 6);
-		expect(rows[0]?.ours.returnPct).toBeCloseTo(100 / 9, 4); // +1 on 9
+		expect(rows[0]?.ours.costUsdc).toBeCloseTo(9, 2);
+		expect(rows[0]?.ours.returnPct).toBeCloseTo(100 / 9, 1); // +1 on 9 (cost carries the +0.00005 midpoint)
 		expect(rows[0]?.target.feesUsdc).toBeCloseTo(1, 6);
 	});
 });
@@ -364,16 +410,63 @@ describe("v2 availability", () => {
 		]);
 	});
 
-	it("a staged event is not finished: conditions closed but the Gamma event still open", () => {
-		const out = compute({
-			ours: [],
-			target,
-			resolutions,
-			events: new Map([["ev", { closed: false, closedAtMs: null }]]),
-			now: NOW,
+	describe("event still open after its markets closed", () => {
+		const open = new Map([["ev", { closed: false, closedAtMs: null }]]);
+		const H = 3_600_000;
+		const base = { ours: [], target, resolutions, events: open };
+
+		it("a staged event (halftime closed, full game open) is not finished", () => {
+			const out = compute({ ...base, now: new Date(CLOSED_AT + 2 * H) });
+			expect(out.rows).toEqual([]);
+			expect(out.skipped).toEqual([{ market: "ev", reason: "event_open" }]);
 		});
-		expect(out.rows).toEqual([]);
-		expect(out.skipped).toEqual([{ market: "ev", reason: "event_open" }]);
+
+		it("stuck 24 h with no OPEN read: no fallback, reported as event_stuck", () => {
+			const out = compute({ ...base, now: new Date(CLOSED_AT + 25 * H) });
+			expect(out.rows).toEqual([]);
+			expect(out.skipped).toEqual([{ market: "ev", reason: "event_stuck" }]);
+		});
+
+		it("stuck 24 h but a wallet holds an OPEN leg in it: still not finished", () => {
+			const out = compute({
+				...base,
+				openLegMarkets: new Set(["ev"]),
+				now: new Date(CLOSED_AT + 25 * H),
+			});
+			expect(out.rows).toEqual([]);
+			expect(out.skipped).toEqual([{ market: "ev", reason: "event_stuck" }]);
+		});
+
+		it("under 24 h the fallback never applies, even with a clean OPEN read", () => {
+			const out = compute({
+				...base,
+				openLegMarkets: new Set(),
+				now: new Date(CLOSED_AT + 23 * H),
+			});
+			expect(out.skipped).toEqual([{ market: "ev", reason: "event_open" }]);
+		});
+
+		it("stuck 24 h and a clean OPEN read: finished at last close + 24 h, and reported", () => {
+			const out = compute({
+				...base,
+				openLegMarkets: new Set(["another-event"]),
+				now: new Date(CLOSED_AT + 24 * H),
+			});
+			expect(out.rows[0]?.finishedAtMs).toBe(CLOSED_AT + 24 * H);
+			expect(out.stuckEventMarkets).toEqual(["ev"]);
+			expect(out.skipped).toEqual([]);
+		});
+
+		it("a closed event is never reported as stuck", () => {
+			const out = compute({
+				ours: [],
+				target,
+				resolutions,
+				now: new Date(CLOSED_AT + 48 * H),
+			});
+			expect(out.rows).toHaveLength(1);
+			expect(out.stuckEventMarkets).toEqual([]);
+		});
 	});
 
 	it("an event Gamma did not return is unresolved, never finished", () => {
@@ -495,12 +588,12 @@ describe("v2 aggregates", () => {
 	it("|gap| is the measure: +15 and -15 are the same miss; the sign is only kept", () => {
 		const s = summarize(base);
 		const byMarket = new Map(s.rows.map((r) => [r.market, r]));
-		expect(byMarket.get("m2")?.signedGapPp).toBeCloseTo(-15, 6); // target 10 - ours 25
-		expect(byMarket.get("m3")?.signedGapPp).toBeCloseTo(15, 6); // target 10 - ours -5
-		expect(byMarket.get("m2")?.absGapPp).toBeCloseTo(15, 6);
-		expect(byMarket.get("m3")?.absGapPp).toBeCloseTo(15, 6);
-		expect(s.medianAbsGapPp).toBeCloseTo(15, 6); // |gaps| 0, 15, 15
-		expect(s.meanAbsGapPp).toBeCloseTo(10, 6);
+		expect(byMarket.get("m2")?.signedGapPct).toBeCloseTo(-15, 2); // target 10 - ours 25
+		expect(byMarket.get("m3")?.signedGapPct).toBeCloseTo(15, 2); // target 10 - ours -5
+		expect(byMarket.get("m2")?.absGapPct).toBeCloseTo(15, 2);
+		expect(byMarket.get("m3")?.absGapPct).toBeCloseTo(15, 2);
+		expect(s.medianAbsGapPct).toBeCloseTo(15, 2); // |gaps| 0, 15, 15
+		expect(s.meanAbsGapPct).toBeCloseTo(10, 2);
 	});
 
 	it("the KPI share divides by ELIGIBLE markets: a market we never entered is a miss", () => {
@@ -508,7 +601,7 @@ describe("v2 aggregates", () => {
 		expect(s.eligibleMarkets).toBe(4);
 		expect(s.comparableMarkets).toBe(3);
 		expect(s.followRatePct).toBeCloseTo(75, 6);
-		expect(s.withinThresholdSharePct).toBeCloseTo(25, 6); // only m1 is within 10 pp
+		expect(s.withinThresholdSharePct).toBeCloseTo(25, 6); // only m1 is within 10%
 		expect(s.withinThresholdShareOfComparablePct).toBeCloseTo(100 / 3, 4); // diagnostic
 	});
 
@@ -516,14 +609,14 @@ describe("v2 aggregates", () => {
 		const row = summarize(base).rows.find((r) => r.market === "m4");
 		expect(row?.entered).toBe(false);
 		expect(row?.ours.returnPct).toBeNull();
-		expect(row?.signedGapPp).toBeNull();
-		expect(row?.absGapPp).toBeNull();
+		expect(row?.signedGapPct).toBeNull();
+		expect(row?.absGapPct).toBeNull();
 	});
 
 	it("median and mean are unavailable below 20 comparable markets", () => {
 		const s = summarize({ ...base, minComparable: undefined });
-		expect(s.medianAbsGapPp).toBeNull();
-		expect(s.meanAbsGapPp).toBeNull();
+		expect(s.medianAbsGapPct).toBeNull();
+		expect(s.meanAbsGapPct).toBeNull();
 		expect(s.withinThresholdSharePct).not.toBeNull(); // the share is a fact, not an estimate
 	});
 
@@ -648,8 +741,8 @@ const golden: { recordedAt: string; events: FixtureEvent[] } = JSON.parse(
 	),
 );
 
-/** The v2 function must match the activity oracle within this many percentage points. */
-const ORACLE_TOLERANCE_PP = 0.1;
+/** The v2 function must match the activity oracle within this many percent (absolute difference of two returns in %). */
+const ORACLE_TOLERANCE_PCT = 0.1;
 
 function resolutionsOf(event: FixtureEvent): Map<string, ConditionResolution> {
 	const out = new Map<string, ConditionResolution>();
@@ -673,19 +766,51 @@ describe("golden fixture against the independent oracle", () => {
 				"void",
 				"worked-case",
 				"v2-protocol",
+				"merge",
+				"staged-event",
+				"cheap-winner",
+				"stuck-event",
 			]),
 		);
+	});
+
+	it("cheap winner col-scf-twe: the retired avg_price x total_size rule misses the oracle by more than 0.1%", () => {
+		const event = golden.events.find((e) => e.label === "cheap-winner");
+		if (!event?.oracle?.ours.return_pct)
+			throw new Error("fixture lacks the cheap winner");
+		const closed = event.ours.filter((l) => l.status === "CLOSED");
+		const pnl = closed.reduce((s, l) => s + l.realized_pnl, 0);
+		const retiredCost = closed.reduce(
+			(s, l) => s + l.avg_price * l.total_size,
+			0,
+		);
+		const retiredReturn = (100 * pnl) / retiredCost;
+		expect(
+			Math.abs(retiredReturn - event.oracle.ours.return_pct),
+		).toBeGreaterThan(ORACLE_TOLERANCE_PCT);
+		const row = compute({
+			ours: event.ours,
+			target: event.target,
+			resolutions: resolutionsOf(event),
+			events: eventsOf(event),
+			now: new Date(golden.recordedAt),
+		}).rows[0];
+		expect(
+			Math.abs((row?.ours.returnPct ?? 0) - event.oracle.ours.return_pct),
+		).toBeLessThanOrEqual(ORACLE_TOLERANCE_PCT);
 	});
 
 	for (const event of golden.events) {
 		const oracle = event.oracle;
 		if (!oracle) continue;
-		it(`${event.label}: ${event.slug} within ${ORACLE_TOLERANCE_PP} pp of the oracle per side and in |gap|`, () => {
+		it(`${event.label}: ${event.slug} within ${ORACLE_TOLERANCE_PCT}% of the oracle per side and in |gap|`, () => {
 			const { rows, skipped } = compute({
 				ours: event.ours,
 				target: event.target,
 				resolutions: resolutionsOf(event),
 				events: eventsOf(event),
+				// Stuck events were recorded with no OPEN leg on either wallet.
+				openLegMarkets: new Set(),
 				now: new Date(golden.recordedAt),
 			});
 			expect(skipped).toEqual([]);
@@ -697,17 +822,17 @@ describe("golden fixture against the independent oracle", () => {
 					(row?.target.returnPct ?? 0) -
 						(oracle.target.return_pct ?? Number.NaN),
 				),
-			).toBeLessThanOrEqual(ORACLE_TOLERANCE_PP);
+			).toBeLessThanOrEqual(ORACLE_TOLERANCE_PCT);
 			if (oracle.ours.return_pct === null) {
 				expect(row?.entered).toBe(false);
-				expect(row?.absGapPp).toBeNull();
+				expect(row?.absGapPct).toBeNull();
 			} else {
 				expect(
 					Math.abs((row?.ours.returnPct ?? 0) - oracle.ours.return_pct),
-				).toBeLessThanOrEqual(ORACLE_TOLERANCE_PP);
+				).toBeLessThanOrEqual(ORACLE_TOLERANCE_PCT);
 				expect(
-					Math.abs((row?.absGapPp ?? 0) - (oracle.abs_gap_pct ?? Number.NaN)),
-				).toBeLessThanOrEqual(ORACLE_TOLERANCE_PP);
+					Math.abs((row?.absGapPct ?? 0) - (oracle.abs_gap_pct ?? Number.NaN)),
+				).toBeLessThanOrEqual(ORACLE_TOLERANCE_PCT);
 			}
 		});
 	}
@@ -727,7 +852,7 @@ describe("golden fixture against the independent oracle", () => {
 		expect(row?.target.legs).toBe(10);
 		expect(row?.ours.returnPct).toBeCloseTo(4.53, 1);
 		expect(row?.target.returnPct).toBeCloseTo(-19.46, 1);
-		expect(row?.absGapPp).toBeCloseTo(24.0, 1);
+		expect(row?.absGapPct).toBeCloseTo(24.0, 1);
 		expect(row?.ours.costUsdc).toBeCloseTo(9.57, 2);
 	});
 
@@ -755,22 +880,38 @@ describe("golden fixture against the independent oracle", () => {
 		expect(prices.every((p) => p === 0.5)).toBe(true);
 	});
 
-	it("a staged event (every touched market closed, Gamma event open) has no row", () => {
+	it("a staged/stuck event: markets closed, Gamma event open (wta-strakho-reasco, 9 of 10 closed)", () => {
 		const event = golden.events.find((e) => e.label === "staged-event");
 		if (!event) throw new Error("fixture lacks the staged event");
 		expect(event.event.closed).toBe(false);
+		const resolutions = resolutionsOf(event);
 		expect(event.gamma.every((g) => resolutionFromGamma(g) !== null)).toBe(
 			true,
 		);
-		const out = compute({
+		const lastClosedMs = Math.max(
+			...[...resolutions.values()].map((r) => r.closedAtMs),
+		);
+		const input = {
 			ours: event.ours,
 			target: event.target,
-			resolutions: resolutionsOf(event),
+			resolutions,
 			events: eventsOf(event),
-			now: new Date(golden.recordedAt),
-		});
-		expect(out.rows).toEqual([]);
-		expect(out.skipped).toEqual([{ market: event.slug, reason: "event_open" }]);
+		};
+		// Two hours after the last market closed it is staged: not finished.
+		expect(
+			compute({ ...input, now: new Date(lastClosedMs + 2 * 3_600_000) })
+				.skipped,
+		).toEqual([{ market: event.slug, reason: "event_open" }]);
+		// At recording time (more than 24 h later) it is stuck. Without the OPEN read: no row.
+		const now = new Date(golden.recordedAt);
+		expect(compute({ ...input, now }).skipped).toEqual([
+			{ market: event.slug, reason: "event_stuck" },
+		]);
+		// Both wallets showed no OPEN leg when recorded, so the fallback finishes it.
+		const done = compute({ ...input, now, openLegMarkets: new Set() });
+		expect(done.skipped).toEqual([]);
+		expect(done.stuckEventMarkets).toEqual([event.slug]);
+		expect(done.rows[0]?.finishedAtMs).toBe(lastClosedMs + 24 * 3_600_000);
 	});
 
 	it("the V2 event is a Protocol V2 market: Gamma says resolutionStatus resolved", () => {
