@@ -1120,6 +1120,7 @@ export async function runMarketDeltaRefreshTick(
 				changed_legs: r.changedLegs,
 				changed_rows: r.changedRows,
 				stuck_events: r.stuckEvents,
+				invalid_rows: r.invalidRows ?? 0,
 				duration_ms: r.durationMs,
 			},
 			"market-delta wallet refresh",

@@ -413,6 +413,28 @@ describe("market-delta writer tick", () => {
 		});
 	});
 
+	it("refuses a row that would break a table CHECK and logs it as invalid_rows, not silence", async () => {
+		const s = setup();
+		seedBooks(s);
+		// A negative entry fee makes the saved fees column negative: the row is refused.
+		s.dataApi.books.set(T, [
+			closedRow(T, 1, { entry_fees_usdc: -1 }),
+			redeemableRow(T, 2, { realized_pnl: 0 }),
+		]);
+		const result = await s.tick();
+		const ours = result.wallets.find((w) => w.wallet === O);
+		expect(ours?.invalidRows).toBe(1);
+		expect([...s.store.rows.values()].map((r) => r.market)).toEqual(["ev-2"]);
+		const line = s.lines.find((l) => l.phase === "wallet" && l.wallet === O);
+		expect(line).toMatchObject({
+			event: "poly.market_delta.refresh",
+			invalid_rows: 1,
+			changed_rows: 1,
+		});
+		const target = s.lines.find((l) => l.phase === "wallet" && l.wallet === T);
+		expect(target).toMatchObject({ invalid_rows: 0 });
+	});
+
 	it("asks Gamma in batches of 40 with every condition once", async () => {
 		const s = setup();
 		const rows = Array.from({ length: 95 }, (_, i) => closedRow(T, i + 1));
