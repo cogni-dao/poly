@@ -1,5 +1,5 @@
 {
-  "id": "ce32ec4e-fb20-4748-9ae4-96e4cf06834d",
+  "id": "75469850-9dbf-491a-addd-e2c4e7faa18c",
   "prevId": "6273a765-0dfd-451d-8724-28278c7487af",
   "version": "7",
   "dialect": "postgresql",
@@ -8266,6 +8266,12 @@
               "isExpression": false,
               "asc": false,
               "nulls": "last"
+            },
+            {
+              "expression": "market",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
@@ -8292,6 +8298,12 @@
               "expression": "abs_gap_pct",
               "isExpression": false,
               "asc": false,
+              "nulls": "last"
+            },
+            {
+              "expression": "market",
+              "isExpression": false,
+              "asc": true,
               "nulls": "last"
             }
           ],
@@ -8476,6 +8488,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "stuck_events": {
+          "name": "stuck_events",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         }
       },
       "indexes": {
@@ -8518,7 +8537,7 @@
         },
         "poly_market_delta_runs_counts_check": {
           "name": "poly_market_delta_runs_counts_check",
-          "value": "\"poly_market_delta_runs\".\"pages\" >= 0 AND \"poly_market_delta_runs\".\"requests\" >= 0 AND \"poly_market_delta_runs\".\"changed_legs\" >= 0 AND \"poly_market_delta_runs\".\"changed_rows\" >= 0"
+          "value": "\"poly_market_delta_runs\".\"pages\" >= 0 AND \"poly_market_delta_runs\".\"requests\" >= 0 AND \"poly_market_delta_runs\".\"changed_legs\" >= 0 AND \"poly_market_delta_runs\".\"changed_rows\" >= 0 AND \"poly_market_delta_runs\".\"stuck_events\" >= 0"
         },
         "poly_market_delta_runs_window_check": {
           "name": "poly_market_delta_runs_window_check",
@@ -8587,6 +8606,18 @@
         },
         "closed_time": {
           "name": "closed_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "event_closed": {
+          "name": "event_closed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "event_closed_time": {
+          "name": "event_closed_time",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

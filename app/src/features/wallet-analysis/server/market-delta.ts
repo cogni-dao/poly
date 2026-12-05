@@ -256,11 +256,13 @@ function parseGammaTime(value: string | null | undefined): number | null {
   if (typeof value !== "string") return null;
   const text = value.trim();
   if (text === "") return null;
-  const iso = text
+  let iso = text
     .replace(" ", "T")
     .replace(/([+-]\d{2})$/, "$1:00")
     .replace(/([+-]\d{2})(\d{2})$/, "$1:$2")
     .replace(/(\.\d{3})\d+/, "$1");
+  // A date-time with no offset is UTC. Date.parse would read it as the machine's local time.
+  if (/T\d{2}:\d{2}/.test(iso) && !/(Z|[+-]\d{2}:\d{2})$/i.test(iso)) iso = `${iso}Z`;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
 }
@@ -282,7 +284,10 @@ export function resolutionFromGamma(market: GammaMarketLike): ConditionResolutio
   let sum = 0;
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
-    const price = Number(prices[i]);
+    const entry = prices[i];
+    // An empty or null payout is not a 0 payout: Number("") and Number(null) are both 0.
+    if (typeof entry === "string" ? entry.trim() === "" : typeof entry !== "number") return null;
+    const price = Number(entry);
     if (typeof token !== "string" || token === "") return null;
     if (!Number.isFinite(price) || price < 0 || price > 1) return null;
     settlePriceByToken[token] = price;
@@ -450,6 +455,11 @@ function foldSide(
         flag(market, "ambiguous_current_size");
         continue;
       }
+      // Dust rows can carry a negative cost; an unusable cost makes the market unavailable.
+      if (!(leg.total_cost_usdc >= 0)) {
+        flag(market, "invalid_number");
+        continue;
+      }
       const resolution = resolutions.get(condition);
       // An unresolved condition is reported by the finished check, not here.
       if (!resolution) continue;
@@ -481,7 +491,8 @@ function sideResult(acc: LegAccumulator): MarketSideV2 {
     legs: acc.legs,
     costUsdc: round(acc.cost, 6),
     pnlUsdc: round(acc.pnl, 6),
-    returnPct: acc.cost > 0 ? round((100 * acc.pnl) / acc.cost, 6) : null,
+    // Decide on the stored (rounded) cost, so a cost the row stores as 0 never carries a return.
+    returnPct: round(acc.cost, 6) > 0 ? round((100 * acc.pnl) / acc.cost, 6) : null,
     feesUsdc: round(acc.fees, 6),
   };
 }
@@ -542,7 +553,12 @@ export function computeMarketDeltaRowsV2(input: {
         continue;
       }
       if (event.closed) {
-        eventClosedAtMs = event.closedAtMs ?? 0;
+        // A closed event with no parsable closedTime has no finish time: never treat it as 0.
+        if (event.closedAtMs === null || !Number.isFinite(event.closedAtMs)) {
+          skipped.push({ market, reason: "unresolved" });
+          continue;
+        }
+        eventClosedAtMs = event.closedAtMs;
       } else {
         // Stuck event: every touched market closed, the event never did. It counts as finished
         // 24 h after its last touched condition closed, only when the OPEN read was done and
@@ -575,12 +591,15 @@ export function computeMarketDeltaRowsV2(input: {
     }
     const t = target.side.get(market) ?? EMPTY_SIDE;
     const o = ours.side.get(market) ?? EMPTY_SIDE;
-    if (!(t.cost > 0)) {
+    // Presence is decided on the costs as the row stores them (6 decimals), so the saved row
+    // satisfies its own CHECKs: `entered` is exactly "our stored cost > 0".
+    if (!(round(t.cost, 6) > 0)) {
       skipped.push({ market, reason: "target_without_cost" });
       continue;
     }
-    const entered = o.cost > 0;
+    const entered = round(o.cost, 6) > 0;
     const gap = entered ? (100 * t.pnl) / t.cost - (100 * o.pnl) / o.cost : null;
+    const signedGapPct = gap === null ? null : round(gap, 6);
     if (stuck) stuckEventMarkets.push(market);
     rows.push({
       market,
@@ -588,8 +607,9 @@ export function computeMarketDeltaRowsV2(input: {
       ours: sideResult(o),
       target: sideResult(t),
       entered,
-      signedGapPct: gap === null ? null : round(gap, 6),
-      absGapPct: gap === null ? null : round(Math.abs(gap), 6),
+      signedGapPct,
+      // |stored signed gap|, so abs_gap_pct = abs(signed_gap_pct) holds on the stored values.
+      absGapPct: signedGapPct === null ? null : Math.abs(signedGapPct),
     });
   }
   return { rows, skipped, stuckEventMarkets };

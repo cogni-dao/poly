@@ -1,5 +1,5 @@
 {
- "recordedAt": "2026-12-05T01:24:22.000Z",
+ "recordedAt": "2026-12-05T01:36:46.000Z",
  "note": "Real Data API v2 /positions rows (CLOSED + REDEEMABLE, trimmed to the touched event) and Gamma markets/events, recorded from the public APIs. `oracle` is the output of scripts/quant/market-delta-oracle.py (activity cash flow) for the same event at recording time.",
  "ours": "0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296",
  "target": "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
@@ -2200,7 +2200,7 @@
    }
   },
   {
-   "label": "staged-event",
+   "label": "stuck-event-single",
    "slug": "wta-strakho-reasco-2026-12-03",
    "event": {
     "closed": false,
@@ -5041,6 +5041,217 @@
    "event": {
     "closed": false,
     "closedTime": null
+   }
+  },
+  {
+   "label": "cheap-winner-2",
+   "slug": "lal-ala-mala-2026-10-23",
+   "gamma": [
+    {
+     "conditionId": "0x579345ad48d7e5d43b2f0ae529ffa84edeff683ba7ef51bbaa6bfa5ea9725ccd",
+     "closed": true,
+     "closedTime": "2026-10-23 21:10:02+00",
+     "clobTokenIds": "[\"114784112939873337746523420133469721467681746597175142991465764489384666922231\", \"31648018745048820370327590146034712481029291138889635146618116281382318837057\"]",
+     "outcomePrices": "[\"0\", \"1\"]",
+     "resolutionStatus": null,
+     "outcomes": "[\"Yes\", \"No\"]"
+    },
+    {
+     "conditionId": "0x429d478e817ebe5a6e108702ef3646df7291f99889894d9c3a4707d837b6e6f2",
+     "closed": true,
+     "closedTime": "2026-10-23 21:10:02+00",
+     "clobTokenIds": "[\"111429902904445865298715322592206588063812362665737410521171204537661775520970\", \"73154043222223658912561722109811276645482364486179070314070514729147435129758\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "resolutionStatus": null,
+     "outcomes": "[\"Yes\", \"No\"]"
+    },
+    {
+     "conditionId": "0x363d6bae7abcf58ccb99a0d2bd2b6e5907c6f6b9d74c2e155dd8d96136821ec2",
+     "closed": true,
+     "closedTime": "2026-10-23 21:14:03+00",
+     "clobTokenIds": "[\"38452006957153788326534808792845832232500653750941424687923206405880952116288\", \"23618512160141273182736467640081380135716522568191534105089095855369309528805\"]",
+     "outcomePrices": "[\"0\", \"1\"]",
+     "resolutionStatus": null,
+     "outcomes": "[\"Yes\", \"No\"]"
+    }
+   ],
+   "ours": [
+    {
+     "condition_id": "0x363d6bae7abcf58ccb99a0d2bd2b6e5907c6f6b9d74c2e155dd8d96136821ec2",
+     "token_id": "23618512160141273182736467640081380135716522568191534105089095855369309528805",
+     "event_slug": "lal-ala-mala-2026-10-23",
+     "status": "CLOSED",
+     "avg_price": 0.1873,
+     "total_size": 5.75,
+     "current_size": 0.0,
+     "total_cost_usdc": 0.04243,
+     "entry_fees_usdc": 0.04243,
+     "realized_pnl": 4.6725,
+     "percent_realized_pnl": 433.6829,
+     "entry_cost_usdc": 0.0,
+     "current_price": 1.0,
+     "outcome": "No",
+     "last_event_at": 1792790159,
+     "end_date": "2026-10-23"
+    }
+   ],
+   "target": [
+    {
+     "condition_id": "0x363d6bae7abcf58ccb99a0d2bd2b6e5907c6f6b9d74c2e155dd8d96136821ec2",
+     "token_id": "23618512160141273182736467640081380135716522568191534105089095855369309528805",
+     "event_slug": "lal-ala-mala-2026-10-23",
+     "status": "CLOSED",
+     "avg_price": 0.5612,
+     "total_size": 16502.0604,
+     "current_size": 0.0,
+     "total_cost_usdc": 0.0,
+     "entry_fees_usdc": 0.0,
+     "realized_pnl": 7240.1305,
+     "percent_realized_pnl": 78.1708,
+     "entry_cost_usdc": 0.0,
+     "current_price": 1.0,
+     "outcome": "No",
+     "last_event_at": 1792790159,
+     "end_date": "2026-10-23"
+    },
+    {
+     "condition_id": "0x579345ad48d7e5d43b2f0ae529ffa84edeff683ba7ef51bbaa6bfa5ea9725ccd",
+     "token_id": "31648018745048820370327590146034712481029291138889635146618116281382318837057",
+     "event_slug": "lal-ala-mala-2026-10-23",
+     "status": "CLOSED",
+     "avg_price": 0.8507,
+     "total_size": 10808.641,
+     "current_size": 0.0,
+     "total_cost_usdc": 0.0,
+     "entry_fees_usdc": 0.0,
+     "realized_pnl": 1612.7897,
+     "percent_realized_pnl": 17.5382,
+     "entry_cost_usdc": 0.0,
+     "current_price": 1.0,
+     "outcome": "No",
+     "last_event_at": 1792790039,
+     "end_date": "2026-10-23"
+    },
+    {
+     "condition_id": "0x429d478e817ebe5a6e108702ef3646df7291f99889894d9c3a4707d837b6e6f2",
+     "token_id": "111429902904445865298715322592206588063812362665737410521171204537661775520970",
+     "event_slug": "lal-ala-mala-2026-10-23",
+     "status": "CLOSED",
+     "avg_price": 0.23,
+     "total_size": 900.01,
+     "current_size": 0.0,
+     "total_cost_usdc": 0.0,
+     "entry_fees_usdc": 0.0,
+     "realized_pnl": 693.0077,
+     "percent_realized_pnl": 334.7826,
+     "entry_cost_usdc": 0.0,
+     "current_price": 1.0,
+     "outcome": "Yes",
+     "last_event_at": 1792790037,
+     "end_date": "2026-10-23"
+    },
+    {
+     "condition_id": "0x429d478e817ebe5a6e108702ef3646df7291f99889894d9c3a4707d837b6e6f2",
+     "token_id": "73154043222223658912561722109811276645482364486179070314070514729147435129758",
+     "event_slug": "lal-ala-mala-2026-10-23",
+     "status": "CLOSED",
+     "avg_price": 0.1307,
+     "total_size": 15173.4024,
+     "current_size": 0.0,
+     "total_cost_usdc": 41.028,
+     "entry_fees_usdc": 41.028,
+     "realized_pnl": -1984.4837,
+     "percent_realized_pnl": -100.0,
+     "entry_cost_usdc": 0.0,
+     "current_price": 0.0,
+     "outcome": "No",
+     "last_event_at": 1792790037,
+     "end_date": "2026-10-23"
+    },
+    {
+     "condition_id": "0x579345ad48d7e5d43b2f0ae529ffa84edeff683ba7ef51bbaa6bfa5ea9725ccd",
+     "token_id": "114784112939873337746523420133469721467681746597175142991465764489384666922231",
+     "event_slug": "lal-ala-mala-2026-10-23",
+     "status": "CLOSED",
+     "avg_price": 0.1189,
+     "total_size": 22467.5349,
+     "current_size": 0.0,
+     "total_cost_usdc": 13.6346,
+     "entry_fees_usdc": 13.6346,
+     "realized_pnl": -2672.5357,
+     "percent_realized_pnl": -100.0,
+     "entry_cost_usdc": 0.0,
+     "current_price": 0.0,
+     "outcome": "Yes",
+     "last_event_at": 1792790039,
+     "end_date": "2026-10-23"
+    },
+    {
+     "condition_id": "0x363d6bae7abcf58ccb99a0d2bd2b6e5907c6f6b9d74c2e155dd8d96136821ec2",
+     "token_id": "38452006957153788326534808792845832232500653750941424687923206405880952116288",
+     "event_slug": "lal-ala-mala-2026-10-23",
+     "status": "CLOSED",
+     "avg_price": 0.3167,
+     "total_size": 19431.7947,
+     "current_size": 0.0,
+     "total_cost_usdc": 0.0,
+     "entry_fees_usdc": 0.0,
+     "realized_pnl": -6154.8072,
+     "percent_realized_pnl": -100.0,
+     "entry_cost_usdc": 0.0,
+     "current_price": 0.0,
+     "outcome": "Yes",
+     "last_event_at": 1792790159,
+     "end_date": "2026-10-23"
+    }
+   ],
+   "oracle": {
+    "event": "lal-ala-mala-2026-10-23",
+    "conditions": 3,
+    "ours": {
+     "wallet": "0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296",
+     "cash": {
+      "BUY": 1.07743,
+      "SELL": 0.0,
+      "REDEEM": 5.75,
+      "MERGE": 0.0,
+      "SPLIT": 0.0,
+      "CONVERSION": 0.0
+     },
+     "held_value": 0.0,
+     "cost": 1.07743,
+     "pnl": 4.67257,
+     "return_pct": 433.6773618703767,
+     "precision_bound_pct": 0.2964874232613204,
+     "pnl_rounding_floor_pct": 0.004640672711916319,
+     "conditions_touched": 1,
+     "flags": []
+    },
+    "target": {
+     "wallet": "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+     "cash": {
+      "BUY": 29476.965115,
+      "SELL": 0.0,
+      "REDEEM": 28210.711478999998,
+      "MERGE": 0.0,
+      "SPLIT": 0.0,
+      "CONVERSION": 0.0
+     },
+     "held_value": 0.0,
+     "cost": 29476.965115,
+     "pnl": -1266.2536360000013,
+     "return_pct": -4.295739507306471,
+     "precision_bound_pct": 0.08086568633858507,
+     "pnl_rounding_floor_pct": 1.0177438512736795e-06,
+     "conditions_touched": 3,
+     "flags": []
+    },
+    "signed_gap_pct": -437.9731013776832,
+    "abs_gap_pct": 437.9731013776832
+   },
+   "event": {
+    "closed": true,
+    "closedTime": "2026-10-23T21:15:47Z"
    }
   }
  ]

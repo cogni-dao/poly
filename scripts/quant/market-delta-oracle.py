@@ -161,6 +161,10 @@ def market_side(http, wallet, conditions):
     activity = {c: read_activity(http, wallet, c) for c in conditions}
     touched = {c: rows for c, rows in activity.items() if rows}
     cash, held, buys, flags = side_cash_flow(touched, conditions)
+    # A touched condition that Gamma has not closed with settle prices has no final value:
+    # the oracle gives no return rather than a guess.
+    if any(not conditions[c]["closed"] or not conditions[c]["settle"] for c in touched):
+        flags.add("UNSETTLED")
     held_value = 0.0
     for token, shares in held.items():
         if abs(shares) < 1e-6:
@@ -174,7 +178,7 @@ def market_side(http, wallet, conditions):
         held_value += shares * price
     cost = cash["BUY"] + cash["SPLIT"]
     pnl = cash["SELL"] + cash["REDEEM"] + cash["MERGE"] + cash["CONVERSION"] + held_value - cost
-    ret = (100.0 * pnl / cost) if cost > 0 else None
+    ret = (100.0 * pnl / cost) if cost > 0 and "UNSETTLED" not in flags else None
     # Diagnostic only. The vendor TRUNCATES avg_price to 4 decimals, so a leg's cost can be off
     # by up to 0.0001 per share (the calculator uses the midpoint, so it errs by half that).
     # The worst leg is the one with the lowest average buy price. Never widens the tolerance.
@@ -251,6 +255,12 @@ def main():
         print(json.dumps(results, indent=2))
     else:
         print_report(results, requests)
+    # Any flag means the oracle could not fully value a side: exit non-zero so no proof
+    # silently uses it.
+    flagged = [(r["event"], side, r[side]["flags"]) for r in results for side in ("ours", "target") if r[side]["flags"]]
+    if flagged:
+        print(f"FLAGGED (exit 1): {flagged}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

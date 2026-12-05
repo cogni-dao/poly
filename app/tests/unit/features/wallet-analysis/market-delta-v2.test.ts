@@ -767,43 +767,50 @@ describe("golden fixture against the independent oracle", () => {
 				"worked-case",
 				"v2-protocol",
 				"merge",
-				"staged-event",
+				"stuck-event-single",
 				"cheap-winner",
+				"cheap-winner-2",
 				"stuck-event",
 			]),
 		);
 	});
 
-	it("cheap winner col-scf-twe: the retired avg_price x total_size rule misses the oracle by more than 0.1%", () => {
-		const event = golden.events.find((e) => e.label === "cheap-winner");
-		if (!event?.oracle?.ours.return_pct)
-			throw new Error("fixture lacks the cheap winner");
-		const closed = event.ours.filter((l) => l.status === "CLOSED");
-		const pnl = closed.reduce((s, l) => s + l.realized_pnl, 0);
-		const retiredCost = closed.reduce(
-			(s, l) => s + l.avg_price * l.total_size,
-			0,
-		);
-		const retiredReturn = (100 * pnl) / retiredCost;
-		expect(
-			Math.abs(retiredReturn - event.oracle.ours.return_pct),
-		).toBeGreaterThan(ORACLE_TOLERANCE_PCT);
-		const row = compute({
-			ours: event.ours,
-			target: event.target,
-			resolutions: resolutionsOf(event),
-			events: eventsOf(event),
-			now: new Date(golden.recordedAt),
-		}).rows[0];
-		expect(
-			Math.abs((row?.ours.returnPct ?? 0) - event.oracle.ours.return_pct),
-		).toBeLessThanOrEqual(ORACLE_TOLERANCE_PCT);
-	});
+	it.each(["cheap-winner", "cheap-winner-2"])(
+		"%s: the retired avg_price x total_size rule misses the oracle by more than 0.1%",
+		(label) => {
+			const event = golden.events.find((e) => e.label === label);
+			if (!event?.oracle?.ours.return_pct)
+				throw new Error("fixture lacks the cheap winner");
+			const closed = event.ours.filter((l) => l.status === "CLOSED");
+			const pnl = closed.reduce((s, l) => s + l.realized_pnl, 0);
+			const retiredCost = closed.reduce(
+				(s, l) => s + l.avg_price * l.total_size,
+				0,
+			);
+			const retiredReturn = (100 * pnl) / retiredCost;
+			expect(
+				Math.abs(retiredReturn - event.oracle.ours.return_pct),
+			).toBeGreaterThan(ORACLE_TOLERANCE_PCT);
+			const row = compute({
+				ours: event.ours,
+				target: event.target,
+				resolutions: resolutionsOf(event),
+				events: eventsOf(event),
+				now: new Date(golden.recordedAt),
+			}).rows[0];
+			expect(
+				Math.abs((row?.ours.returnPct ?? 0) - event.oracle.ours.return_pct),
+			).toBeLessThanOrEqual(ORACLE_TOLERANCE_PCT);
+		},
+	);
 
 	for (const event of golden.events) {
 		const oracle = event.oracle;
 		if (!oracle) continue;
 		it(`${event.label}: ${event.slug} within ${ORACLE_TOLERANCE_PCT}% of the oracle per side and in |gap|`, () => {
+			// A flagged oracle value (untracked holdings, unsettled, negative held) proves nothing.
+			expect(oracle.ours.flags).toEqual([]);
+			expect(oracle.target.flags).toEqual([]);
 			const { rows, skipped } = compute({
 				ours: event.ours,
 				target: event.target,
@@ -881,7 +888,7 @@ describe("golden fixture against the independent oracle", () => {
 	});
 
 	it("a staged/stuck event: markets closed, Gamma event open (wta-strakho-reasco, 9 of 10 closed)", () => {
-		const event = golden.events.find((e) => e.label === "staged-event");
+		const event = golden.events.find((e) => e.label === "stuck-event-single");
 		if (!event) throw new Error("fixture lacks the staged event");
 		expect(event.event.closed).toBe(false);
 		const resolutions = resolutionsOf(event);
@@ -919,6 +926,222 @@ describe("golden fixture against the independent oracle", () => {
 		if (!event) throw new Error("fixture lacks the V2 event");
 		expect(event.gamma.every((g) => g.resolutionStatus === "resolved")).toBe(
 			true,
+		);
+	});
+});
+
+// ─── Replay: a staged NBA event ─────────────────────────────────────────────
+
+describe("replay of nba-min-sac-2026-11-29 while the event was staged", () => {
+	// The recorded RN1 book of the event closed between 03:26 and 04:42 UTC on 2026-11-30. Replay the
+	// moment 04:00: the early markets are closed and resolved, the late ones (the full game) are not,
+	// their legs are still OPEN, and the Gamma event is still open.
+	const event = golden.events.find((e) => e.label === "stuck-event");
+	if (!event) throw new Error("fixture lacks the stuck event");
+	const T = Date.parse("2026-11-30T04:00:00.000Z");
+	const all = resolutionsOf(event);
+	const early = new Map([...all].filter(([, r]) => r.closedAtMs <= T));
+	const lateConditions = [...all]
+		.filter(([, r]) => r.closedAtMs > T)
+		.map(([c]) => c);
+	const target = event.target.filter((l) =>
+		early.has(l.condition_id.toLowerCase()),
+	);
+	const open = new Map([[event.slug, { closed: false, closedAtMs: null }]]);
+	const lastEarlyMs = Math.max(...[...early.values()].map((r) => r.closedAtMs));
+
+	it("is a real staged shape: some markets closed before 04:00, others after, event open", () => {
+		expect(early.size).toBeGreaterThan(0);
+		expect(lateConditions.length).toBeGreaterThan(0);
+		expect(target.length).toBeGreaterThan(0);
+	});
+
+	it("gives no row within 24 h and none after 24 h while the late market's legs are OPEN", () => {
+		const input = {
+			ours: [],
+			target,
+			resolutions: early,
+			events: open,
+			openLegMarkets: new Set([event.slug]),
+		};
+		const within = compute({ ...input, now: new Date(T + 30 * 60_000) });
+		expect(within.rows).toEqual([]);
+		expect(within.skipped).toEqual([
+			{ market: event.slug, reason: "event_open" },
+		]);
+		const after = compute({
+			...input,
+			now: new Date(lastEarlyMs + 30 * 3_600_000),
+		});
+		expect(after.rows).toEqual([]);
+		expect(after.skipped).toEqual([
+			{ market: event.slug, reason: "event_stuck" },
+		]);
+	});
+
+	it("a leg on the unresolved full-game condition blocks the market too", () => {
+		const lateLegs = event.target.filter((l) =>
+			lateConditions.includes(l.condition_id.toLowerCase()),
+		);
+		const out = compute({
+			ours: [],
+			target: [...target, ...lateLegs],
+			resolutions: early,
+			events: open,
+			openLegMarkets: new Set([event.slug]),
+			now: new Date(T + 30 * 3_600_000),
+		});
+		expect(out.rows).toEqual([]);
+		expect(out.skipped).toEqual([{ market: event.slug, reason: "unresolved" }]);
+	});
+});
+
+// ─── Stored-value safety: a row must satisfy its own CHECKs ─────────────────
+
+describe("v2 rows are CHECK-safe", () => {
+	const mk = (
+		over: Partial<PublicLeg> & { condition_id?: string; token_id?: string },
+	): PublicLeg => leg({ condition_id: "0xa", token_id: "ta", ...over });
+	const resolutions = res({ "0xa": resolved({ ta: 1, tb: 0 }) });
+	const target = [mk({ avg_price: 0.5, total_size: 10, realized_pnl: 1 })];
+
+	it("abs_gap_pct is exactly abs(signed_gap_pct) of the stored values", () => {
+		// A gap whose unrounded value would round differently from its absolute value.
+		const ours = [
+			mk({ avg_price: 1, total_size: 3, realized_pnl: -0.123456789 }),
+		];
+		const row = compute({ ours, target, resolutions, now: NOW }).rows[0];
+		expect(row?.signedGapPct).not.toBeNull();
+		expect(row?.absGapPct).toBe(Math.abs(row?.signedGapPct ?? Number.NaN));
+	});
+
+	it("entered follows our STORED cost: a cost that rounds to 0 is not entered, and has no return or gap", () => {
+		const ours = [
+			mk({
+				avg_price: 0.0000001,
+				total_size: 1,
+				percent_realized_pnl: 0,
+				realized_pnl: 0,
+			}),
+		];
+		// midpoint cost = (1e-7 + 5e-5) x 1 = 5.01e-5, stored as 0.00005 (6 dp) > 0 => entered;
+		// use a smaller size so the stored cost is 0.000000
+		const tiny = [
+			mk({
+				avg_price: 0,
+				total_size: 0.00001,
+				percent_realized_pnl: 0,
+				realized_pnl: 0,
+			}),
+		];
+		const row = compute({ ours: tiny, target, resolutions, now: NOW }).rows[0];
+		expect(row?.ours.costUsdc).toBe(0);
+		expect(row?.entered).toBe(false);
+		expect(row?.ours.returnPct).toBeNull();
+		expect(row?.signedGapPct).toBeNull();
+		expect(row?.absGapPct).toBeNull();
+		expect(
+			compute({ ours, target, resolutions, now: NOW }).rows[0]?.entered,
+		).toBe(true);
+	});
+
+	it("a target cost that stores as 0 is target_without_cost, not a row", () => {
+		const out = compute({
+			ours: [],
+			target: [
+				mk({
+					avg_price: 0,
+					total_size: 0.00001,
+					percent_realized_pnl: 0,
+					realized_pnl: 0,
+				}),
+			],
+			resolutions,
+			now: NOW,
+		});
+		expect(out.rows).toEqual([]);
+		expect(out.skipped).toEqual([
+			{ market: "ev", reason: "target_without_cost" },
+		]);
+	});
+
+	it("a REDEEMABLE leg with a negative or NaN total_cost_usdc is invalid_number", () => {
+		for (const total_cost_usdc of [-0.0035, Number.NaN]) {
+			const out = compute({
+				ours: [
+					mk({
+						status: "REDEEMABLE",
+						total_size: 5,
+						current_size: 5,
+						total_cost_usdc,
+					}),
+				],
+				target,
+				resolutions,
+				now: NOW,
+			});
+			expect(out.rows).toEqual([]);
+			expect(out.skipped).toEqual([{ market: "ev", reason: "invalid_number" }]);
+		}
+	});
+
+	it("a closed event with no parsable closedTime is unresolved, never finished at 0", () => {
+		const out = compute({
+			ours: [],
+			target,
+			resolutions,
+			events: new Map([
+				[
+					"ev",
+					eventResolutionFromGamma({ closed: true, closedTime: "garbage" }),
+				],
+			]),
+			now: NOW,
+		});
+		expect(out.rows).toEqual([]);
+		expect(out.skipped).toEqual([{ market: "ev", reason: "unresolved" }]);
+		const none = compute({
+			ours: [],
+			target,
+			resolutions,
+			events: new Map([["ev", eventResolutionFromGamma({ closed: true })]]),
+			now: NOW,
+		});
+		expect(none.skipped).toEqual([{ market: "ev", reason: "unresolved" }]);
+	});
+});
+
+describe("resolutionFromGamma strictness", () => {
+	const market: GammaMarketLike = {
+		conditionId: "0xA",
+		closed: true,
+		closedTime: "2026-12-03 05:16:33+00",
+		clobTokenIds: '["111","222"]',
+		outcomePrices: '["1","0"]',
+	};
+
+	it("an empty or null payout entry is invalid, not a 0 payout", () => {
+		expect(
+			resolutionFromGamma({ ...market, outcomePrices: ["", "1"] }),
+		).toBeNull();
+		expect(
+			resolutionFromGamma({ ...market, outcomePrices: '["1",null]' }),
+		).toBeNull();
+		expect(
+			resolutionFromGamma({ ...market, outcomePrices: '["1"," "]' }),
+		).toBeNull();
+		expect(
+			resolutionFromGamma({ ...market, outcomePrices: "[1,0]" })
+				?.settlePriceByToken,
+		).toEqual({ "111": 1, "222": 0 });
+	});
+
+	it("a timestamp with no offset is UTC, whatever the machine's time zone", () => {
+		const at = (closedTime: string) =>
+			resolutionFromGamma({ ...market, closedTime })?.closedAtMs;
+		expect(at("2026-12-03 05:16:33")).toBe(Date.parse("2026-12-03T05:16:33Z"));
+		expect(at("2026-12-03T05:16:33.123456")).toBe(
+			Date.parse("2026-12-03T05:16:33.123Z"),
 		);
 	});
 });

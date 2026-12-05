@@ -78,6 +78,10 @@ export const polyPublicPositionLegs = pgTable(
 		settlePrice: numeric("settle_price", { precision: 20, scale: 10 }),
 		/** Gamma `closedTime` of the condition; null until closed. */
 		closedTime: timestamp("closed_time", { withTimezone: true }),
+		/** Gamma `events[0].closed` of the condition's event; null until Gamma has been asked. */
+		eventClosed: boolean("event_closed"),
+		/** Gamma event `closedTime`; null while the event is open or not asked. */
+		eventClosedTime: timestamp("event_closed_time", { withTimezone: true }),
 		/** The wallet walk that last read this leg (`poly_market_delta_runs.id`). */
 		runId: uuid("run_id").notNull(),
 		createdAt: timestamp("created_at", { withTimezone: true })
@@ -152,6 +156,8 @@ export const polyMarketDeltaRuns = pgTable(
 		requests: integer("requests").notNull().default(0),
 		changedLegs: integer("changed_legs").notNull().default(0),
 		changedRows: integer("changed_rows").notNull().default(0),
+		/** Markets that finished by the 24 h stuck-event fallback in this run. */
+		stuckEvents: integer("stuck_events").notNull().default(0),
 	},
 	(table) => [
 		/** Run freshness: the newest complete run of a wallet. */
@@ -166,7 +172,7 @@ export const polyMarketDeltaRuns = pgTable(
 		),
 		check(
 			"poly_market_delta_runs_counts_check",
-			sql`${table.pages} >= 0 AND ${table.requests} >= 0 AND ${table.changedLegs} >= 0 AND ${table.changedRows} >= 0`,
+			sql`${table.pages} >= 0 AND ${table.requests} >= 0 AND ${table.changedLegs} >= 0 AND ${table.changedRows} >= 0 AND ${table.stuckEvents} >= 0`,
 		),
 		check(
 			"poly_market_delta_runs_window_check",
@@ -249,17 +255,19 @@ export const polyMarketDeltaRows = pgTable(
 				table.calculatorVersion,
 			],
 		}),
-		/** The tenant's rows, newest first (keyset by finished_at). */
+		/** The tenant's rows, newest first (keyset by finished_at, then market). */
 		index("poly_market_delta_rows_account_finished_idx").on(
 			table.billingAccountId,
 			table.targetWallet,
 			table.finishedAt.desc(),
+			table.market,
 		),
-		/** The tenant's rows by the measure, largest miss first. */
+		/** The tenant's rows by the measure, largest miss first (keyset by |gap|, then market). */
 		index("poly_market_delta_rows_account_abs_gap_idx").on(
 			table.billingAccountId,
 			table.targetWallet,
 			table.absGapPct.desc(),
+			table.market,
 		),
 		index("poly_market_delta_rows_run_idx").on(table.runId),
 		check(

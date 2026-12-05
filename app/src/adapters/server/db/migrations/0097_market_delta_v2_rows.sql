@@ -56,8 +56,9 @@ CREATE TABLE "poly_market_delta_runs" (
 	"requests" integer DEFAULT 0 NOT NULL,
 	"changed_legs" integer DEFAULT 0 NOT NULL,
 	"changed_rows" integer DEFAULT 0 NOT NULL,
+	"stuck_events" integer DEFAULT 0 NOT NULL,
 	CONSTRAINT "poly_market_delta_runs_wallet_shape" CHECK ("poly_market_delta_runs"."wallet_address" ~ '^0x[0-9a-f]{40}$'),
-	CONSTRAINT "poly_market_delta_runs_counts_check" CHECK ("poly_market_delta_runs"."pages" >= 0 AND "poly_market_delta_runs"."requests" >= 0 AND "poly_market_delta_runs"."changed_legs" >= 0 AND "poly_market_delta_runs"."changed_rows" >= 0),
+	CONSTRAINT "poly_market_delta_runs_counts_check" CHECK ("poly_market_delta_runs"."pages" >= 0 AND "poly_market_delta_runs"."requests" >= 0 AND "poly_market_delta_runs"."changed_legs" >= 0 AND "poly_market_delta_runs"."changed_rows" >= 0 AND "poly_market_delta_runs"."stuck_events" >= 0),
 	CONSTRAINT "poly_market_delta_runs_window_check" CHECK ("poly_market_delta_runs"."window_end" >= "poly_market_delta_runs"."window_start")
 );
 --> statement-breakpoint
@@ -72,6 +73,8 @@ CREATE TABLE "poly_public_position_legs" (
 	"payload_hash" text NOT NULL,
 	"settle_price" numeric(20, 10),
 	"closed_time" timestamp with time zone,
+	"event_closed" boolean,
+	"event_closed_time" timestamp with time zone,
 	"run_id" uuid NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -83,8 +86,8 @@ CREATE TABLE "poly_public_position_legs" (
 );
 --> statement-breakpoint
 ALTER TABLE "poly_market_delta_rows" ADD CONSTRAINT "poly_market_delta_rows_billing_account_id_billing_accounts_id_fk" FOREIGN KEY ("billing_account_id") REFERENCES "public"."billing_accounts"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-CREATE INDEX "poly_market_delta_rows_account_finished_idx" ON "poly_market_delta_rows" USING btree ("billing_account_id","target_wallet","finished_at" DESC NULLS LAST);--> statement-breakpoint
-CREATE INDEX "poly_market_delta_rows_account_abs_gap_idx" ON "poly_market_delta_rows" USING btree ("billing_account_id","target_wallet","abs_gap_pct" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "poly_market_delta_rows_account_finished_idx" ON "poly_market_delta_rows" USING btree ("billing_account_id","target_wallet","finished_at" DESC NULLS LAST,"market");--> statement-breakpoint
+CREATE INDEX "poly_market_delta_rows_account_abs_gap_idx" ON "poly_market_delta_rows" USING btree ("billing_account_id","target_wallet","abs_gap_pct" DESC NULLS LAST,"market");--> statement-breakpoint
 CREATE INDEX "poly_market_delta_rows_run_idx" ON "poly_market_delta_rows" USING btree ("run_id");--> statement-breakpoint
 CREATE INDEX "poly_market_delta_runs_wallet_complete_idx" ON "poly_market_delta_runs" USING btree ("wallet_address","complete","started_at" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "poly_public_position_legs_wallet_status_event_idx" ON "poly_public_position_legs" USING btree ("wallet_address","status","last_event_at" DESC NULLS LAST);--> statement-breakpoint
