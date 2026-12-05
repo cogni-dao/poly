@@ -667,3 +667,46 @@ describe("pruneOldPositionSnapshots stage deadline (bug.5297)", () => {
     expect(result.exhaustedBudget).toBe(false);
   });
 });
+
+describe("runTraderObservationTick scope (bug.5083 ACCOUNT_FACTS_NEVER_GATED)", () => {
+  const rows = () => [
+    walletRow("tenant", WALLET_A, "cogni_wallet"),
+    walletRow("target", WALLET_B, "copy_target"),
+  ];
+  const client = () =>
+    ({
+      listUserTrades: vi.fn(async () => []),
+      listUserPositions: vi.fn(async () => ({ rows: [], nextCursor: null })),
+    }) as unknown as PolymarketDataApiClient;
+
+  it("tenant_only observes the node's own tenant wallet and skips research wallets", async () => {
+    const { db } = createFakeDb(rows());
+    const logger = makeLogger();
+    const result = await runTraderObservationTick({
+      db,
+      client: client(),
+      listActiveTradingAddresses: async () => [WALLET_A],
+      logger: logger as never,
+      metrics,
+      runRetentionPrune: false,
+      scope: "tenant_only",
+    });
+    expect(result.wallets).toBe(1);
+    expect(tickOkCall(logger)).toMatchObject({ scope: "tenant_only", wallets: 1 });
+  });
+
+  it("all (production default) still observes every enrolled wallet", async () => {
+    const { db } = createFakeDb(rows());
+    const logger = makeLogger();
+    const result = await runTraderObservationTick({
+      db,
+      client: client(),
+      listActiveTradingAddresses: async () => [WALLET_A],
+      logger: logger as never,
+      metrics,
+      runRetentionPrune: false,
+    });
+    expect(result.wallets).toBe(2);
+    expect(tickOkCall(logger)).toMatchObject({ scope: "all", wallets: 2 });
+  });
+});
