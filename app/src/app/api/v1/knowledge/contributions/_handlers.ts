@@ -466,7 +466,7 @@ export async function handleClose(
 export function validateMetricSpec(stored: unknown, id: string, title: string): NextResponse | null {
   // Each rejection logs one event with its reason and issue paths, never the stored values.
   const reject = (status: 400 | 422, reason: string, body: Record<string, unknown>, issues?: readonly string[]) => {
-    getContainer().log.warn({ metricId: id, reason, ...(issues ? { issues } : {}) }, "knowledge.contributions.metric_spec_rejected");
+    getContainer().log.warn({ metricId: id, reason, ...(issues ? { issues } : {}) }, EVENT_NAMES.KNOWLEDGE_CONTRIBUTIONS_METRIC_SPEC_REJECTED);
     return NextResponse.json(body, { status });
   };
   const parsed = StoredMetricSpecSchema.safeParse(stored);
