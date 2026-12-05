@@ -80,6 +80,8 @@ export const EVENT_NAMES = {
 	WORK_ITEMS_ARTIFACTS_READ: "work.items.artifacts_read",
 	KNOWLEDGE_HISTORY_READ: "knowledge.history_read",
 	KNOWLEDGE_CONTRIBUTION_DIFF_SUCCESS: "knowledge.contribution.diff_success",
+	// task.1791071012: a written metric spec refused at authoring; metricId, reason and issue paths only, never stored values.
+	KNOWLEDGE_CONTRIBUTIONS_METRIC_SPEC_REJECTED: "knowledge.contributions.metric_spec_rejected",
 	// Auth perimeter (proxy): request rejected before reaching any route handler,
 	// so the request-scoped logger never sees it — emitted directly from the proxy.
 	AUTH_PERIMETER_DENIED: "auth.perimeter.denied",
