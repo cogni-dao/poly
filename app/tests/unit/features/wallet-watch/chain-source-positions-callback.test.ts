@@ -11,7 +11,10 @@
  * @internal
  */
 
-import type { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+	POLYGON_POLYMARKET_EXCHANGE_V2,
+	type PolymarketDataApiClient,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createPolymarketChainActivitySource } from "@/features/wallet-watch/polymarket-chain-source";
@@ -58,6 +61,7 @@ function makePublicClient(getBlock: () => Promise<{ timestamp: bigint }>) {
 function orderFilledLog(wallet: string) {
 	return {
 		removed: false,
+		address: POLYGON_POLYMARKET_EXCHANGE_V2,
 		transactionHash: `0x${"34".repeat(32)}`,
 		logIndex: 2,
 		blockNumber: 200n,

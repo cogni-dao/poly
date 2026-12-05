@@ -3,9 +3,11 @@
 
 /**
  * Module: `@features/wallet-watch/polymarket-chain-source`
- * Purpose: `WalletActivitySource` implementation that listens to Polygon `OrderFilled` events on Polymarket's CTF Exchange V2 + NegRisk Exchange V2 contracts, filtered at the RPC layer by indexed target-wallet topics. Replaces the `polymarket-ws-source` Data-API drain — the wake-up path was sub-second already, but `WS_NO_WALLET_IDENTITY` forced a ~5min `/trades` poll to attach wallet identity. Chain logs carry maker/taker as indexed event fields, so identity arrives with the data and the drain is gone.
- * Scope: One source instance per (target wallet). Holds 2 viem `watchContractEvent` subscriptions — one per exchange contract (V2 + NegRisk V2), filtered at the RPC layer by `maker = target_wallet`. Polymarket emits one `OrderFilled` per party per match, so the maker-only filter catches every target trade and the event's `side` field is target's side directly. Decodes price/size/side from log fields alone; enriches `(condition_id, outcome, end_date)` from a fully-paginated `listAllUserPositions(wallet)` snapshot refreshed every `refreshAssetsIntervalMs`. Pushes via `subscribeWake` callbacks; `fetchSince` drains the in-memory ring buffer.
+ * Purpose: `WalletActivitySource` implementation that listens to Polygon `OrderFilled` events on every Polymarket exchange contract in the protocol registry (CTF Exchange V2, NegRisk Exchange V2, ExchangeV3), filtered at the RPC layer by indexed target-wallet topics. Replaces the `polymarket-ws-source` Data-API drain — the wake-up path was sub-second already, but `WS_NO_WALLET_IDENTITY` forced a ~5min `/trades` poll to attach wallet identity. Chain logs carry maker/taker as indexed event fields, so identity arrives with the data and the drain is gone.
+ * Scope: One source instance per (target wallet). Holds ONE viem `watchContractEvent` subscription (one `eth_subscribe`) whose `address` is the registry's whole emitter array, filtered at the RPC layer by `maker = target_wallet`. Polymarket emits one `OrderFilled` per party per match, so the maker-only filter catches every target trade and the event's `side` field is target's side directly. Decodes price/size/side from log fields alone; enriches `(condition_id, outcome, end_date)` from a fully-paginated `listAllUserPositions(wallet)` snapshot refreshed every `refreshAssetsIntervalMs`. Pushes via `subscribeWake` callbacks; `fetchSince` drains the in-memory ring buffer.
  * Invariants:
+ *   - ONE_SUBSCRIPTION_PER_TARGET (bug.5079) — one `watchContractEvent` with `address: POLYMARKET_ORDER_FILLED_EMITTERS` and the `maker` arg filter: ONE `eth_subscribe` per target however many exchanges exist. Heartbeat `subscriptions` is 1. No `getLogs` polling and no per-fill RPC beyond the memoized `getBlock`.
+ *   - FILL_CARRIES_EXCHANGE_AND_PROTOCOL (bug.5079) — every Fill carries `attributes.exchange` (`log.address`, lowercase) and `attributes.protocol` (`protocolFromEmitter`, a registry lookup with no call). An emitter outside the registry is unavailable, never defaulted: the log is skipped as `unknown_exchange`.
  *   - FILL_ID_SHAPE_CHAIN — `fill_id = "chain:" + txHash + ":" + logIndex + ":" + side`. `(txHash, logIndex)` is a globally unique log coordinate, so the id is deterministic from chain state alone: two readers of the same log produce the same `fill_id` and `(target_id, fill_id)` unique-index dedupes correctly across replays + multi-pod. Cross-source collision with `data-api:` is structurally impossible (different prefix).
  *   - OBSERVED_AT_IS_BLOCK_TIMESTAMP — `observed_at` is the Polygon `block.timestamp` (ISO-8601) — same semantic as the prior data-api source's `trade.timestamp`, so the task.5042 lag histogram measures actual target → mirror latency and remains comparable across sources. `block.timestamp` is fetched via memoized `getBlock` (one RPC per unique block; logs in the same block share the cached value). On `getBlock` failure we fall back to wall-clock with a warn log + `getBlockTimestampFallback` counter — fills are NEVER dropped for a transient RPC issue; lag histogram degrades to a ≤ ~2 s under-report rather than silently losing trades.
  *   - CHAIN_REORG_POLICY_V0 — `watchContractEvent` delivers logs with no confirmations buffer; reorg retractions arrive as `log.removed === true` on the next poll, are dropped + counted (`poly_mirror_chain_skip_total{reason="reorg"}`), but already-emitted Fills are NOT recalled. Mirror orders placed on a reorged log sit on CLOB until the order-reconciler (`bootstrap/jobs/order-reconciler.job`) hits its `clob_not_found` grace window (default 900 s). v1 hardening: 1-block delay-buffer or `getLogs(toBlock: latest - N)`. task.5043 follow-up.
@@ -15,7 +17,7 @@
  *   - EXACT_TOKEN_METADATA_BACKSTOP — when the wallet position snapshot does not yet contain a just-filled token (or `/positions` is stalled/rate-limited), resolve that exact CLOB token through Gamma first. Results and in-flight work are coalesced per `(target wallet, token)` across tenant sources. Missing or ambiguous mappings still fail closed. Empty-outcome skip prevents wrong-leg mirroring on NegRisk multi-outcome markets.
  *   - WALLCLOCK_FILL_IS_MARKED (bug.5074) — a fill whose block time fell back to wall clock carries `attributes.observed_at_source = "wallclock"`; time-merging consumers treat it as unavailable and never refetch.
  *   - POSITIONS_WALK_FEEDS_ONE_CALLBACK (bug.5074) — each successful metadata walk (`cold_start`, `interval` and `cache_miss`) hands its rows (walk start time) to the injected `onPositionsRefreshed`; there is no second walk, and nothing is delivered after `stop()`. wallet-watch never imports copy-trade.
- * Side-effects: opens 2 viem RPC subscriptions; HTTPS GETs to data-api.polymarket.com on each metadata refresh; logger + metrics; periodic heartbeat info log.
+ * Side-effects: opens 1 viem RPC subscription; HTTPS GETs to data-api.polymarket.com on each metadata refresh; logger + metrics; periodic heartbeat info log.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md, work/items/task.5043, work/items/task.5042
  * @public
  */
@@ -27,11 +29,11 @@ import {
   type MetricsPort,
 } from "@cogni/poly-market-provider";
 import {
-  POLYGON_POLYMARKET_EXCHANGE_V2,
-  POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
+  POLYMARKET_ORDER_FILLED_EMITTERS,
   type PolymarketDataApiClient,
   type PolymarketUserPosition,
   polymarketExchangeOrderFilledAbi,
+  protocolFromEmitter,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import type { Log, PublicClient } from "viem";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -131,10 +133,7 @@ function exactMetadataKey(wallet: string, tokenId: string): string {
   return `${wallet.toLowerCase()}:${tokenId}`;
 }
 
-function cacheExactMetadata(
-  key: string,
-  value: TokenMetadata | null
-): void {
+function cacheExactMetadata(key: string, value: TokenMetadata | null): void {
   if (exactMetadataCache.size >= EXACT_METADATA_CACHE_MAX_ENTRIES) {
     const oldest = exactMetadataCache.keys().next().value;
     if (oldest !== undefined) exactMetadataCache.delete(oldest);
@@ -481,6 +480,29 @@ export function createPolymarketChainActivitySource(
     lastLogAt = Date.now();
     deps.metrics.incr(WALLET_WATCH_CHAIN_METRICS.logsTotal, {});
 
+    // FILL_CARRIES_EXCHANGE_AND_PROTOCOL: tag from the emitting contract with a
+    // registry lookup (no call). The subscription's address array IS the
+    // registry, so an unknown emitter is unreachable on chain; fail closed
+    // rather than invent a protocol (UNKNOWN_PROTOCOL_IS_UNAVAILABLE).
+    const exchange = rawLog.address?.toLowerCase();
+    const protocol = protocolFromEmitter(exchange);
+    if (!exchange || protocol === null) {
+      deps.metrics.incr(WALLET_WATCH_CHAIN_METRICS.skipTotal, {
+        reason: "unknown_exchange",
+      });
+      log.warn(
+        {
+          event: EVENT_NAMES.POLY_WALLET_WATCH_NORMALIZE_ERROR,
+          phase: "unknown_exchange",
+          exchange: rawLog.address ?? null,
+          tx_hash: rawLog.transactionHash,
+          log_index: rawLog.logIndex,
+        },
+        "polymarket-chain-source: OrderFilled from an emitter outside the protocol registry — skipping"
+      );
+      return;
+    }
+
     const decoded = decodeOrderFilledForTarget(
       rawLog as OrderFilledLog,
       deps.wallet
@@ -560,6 +582,8 @@ export function createPolymarketChainActivitySource(
         transaction_hash: decoded.txHash,
         log_index: decoded.logIndex,
         block_number: rawLog.blockNumber?.toString() ?? null,
+        exchange,
+        protocol,
         // Block time was unavailable: `observed_at` is arrival time, an upper
         // bound only. Consumers that merge by time must not trust it (bug.5074).
         ...(fetchedBlockTs === null
@@ -610,50 +634,36 @@ export function createPolymarketChainActivitySource(
   }
 
   function subscribeAll(): void {
-    // Polymarket V2 emits OrderFilled twice per match (once per party). The
+    // Polymarket emits OrderFilled twice per match (once per party). The
     // taker-side event has `maker = target_wallet, taker = exchange_address`
     // and carries target's order side directly in the `side` field — so a
-    // single `maker = [target]` filter per contract catches every target
-    // trade and we read `side` from the event payload. One subscription per
-    // exchange contract = 2 total per target (V2 + NegRisk V2).
-    const contracts: Array<{
-      address: `0x${string}`;
-      label: "exchange" | "neg_risk";
-    }> = [
-      {
-        address: POLYGON_POLYMARKET_EXCHANGE_V2,
-        label: "exchange",
+    // single `maker = [target]` filter catches every target trade and we read
+    // `side` from the event payload. ONE_SUBSCRIPTION_PER_TARGET: one filter
+    // whose `address` is every registry emitter (CTF V2, NegRisk V2,
+    // ExchangeV3) = one `eth_subscribe` per target, so a new exchange adds a
+    // registry entry, never a subscription (RPC budget).
+    const unwatch = deps.publicClient.watchContractEvent({
+      address: [...POLYMARKET_ORDER_FILLED_EMITTERS],
+      abi: polymarketExchangeOrderFilledAbi,
+      eventName: "OrderFilled",
+      args: { maker: [deps.wallet] },
+      onLogs: (logs) => {
+        for (const lg of logs) {
+          void onLog(lg as Log<bigint, number, false>);
+        }
       },
-      {
-        address: POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
-        label: "neg_risk",
+      onError: (err: unknown) => {
+        log.warn(
+          {
+            event: EVENT_NAMES.POLY_WALLET_WATCH_NORMALIZE_ERROR,
+            phase: "watch_contract_event_error",
+            err: err instanceof Error ? err.message : String(err),
+          },
+          "polymarket-chain-source: watchContractEvent error (viem will retry)"
+        );
       },
-    ];
-    for (const c of contracts) {
-      const unwatch = deps.publicClient.watchContractEvent({
-        address: c.address,
-        abi: polymarketExchangeOrderFilledAbi,
-        eventName: "OrderFilled",
-        args: { maker: [deps.wallet] },
-        onLogs: (logs) => {
-          for (const lg of logs) {
-            void onLog(lg as Log<bigint, number, false>);
-          }
-        },
-        onError: (err: unknown) => {
-          log.warn(
-            {
-              event: EVENT_NAMES.POLY_WALLET_WATCH_NORMALIZE_ERROR,
-              phase: "watch_contract_event_error",
-              contract: c.label,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            "polymarket-chain-source: watchContractEvent error (viem will retry)"
-          );
-        },
-      }) as Unwatch;
-      unwatches.push(unwatch);
-    }
+    }) as Unwatch;
+    unwatches.push(unwatch);
   }
 
   function emitHeartbeat(): void {
@@ -691,8 +701,7 @@ export function createPolymarketChainActivitySource(
       subscriptions: unwatches.length,
       refresh_interval_ms: refreshIntervalMs,
       heartbeat_interval_ms: heartbeatIntervalMs,
-      exchange_v2: POLYGON_POLYMARKET_EXCHANGE_V2,
-      neg_risk_exchange_v2: POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2,
+      emitters: POLYMARKET_ORDER_FILLED_EMITTERS,
     },
     "polymarket-chain-source: started"
   );
