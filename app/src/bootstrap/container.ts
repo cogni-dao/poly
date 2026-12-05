@@ -467,6 +467,8 @@ let _paperProjectionStop: (() => void) | null = null;
 let _priceHistoryStop: (() => void) | null = null;
 // Top-wallets leaderboard mirror job stop fn (bug.5017). Public Data API only.
 let _topWalletStatsStop: (() => void) | null = null;
+// Hourly market-delta writer stop fn (story.5031). Public Data API + Gamma, service pool.
+let _marketDeltaRefreshStop: (() => void) | null = null;
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
@@ -567,6 +569,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_topWalletStatsStop = null;
+	}
+	if (_marketDeltaRefreshStop) {
+		try {
+			_marketDeltaRefreshStop();
+		} catch {
+			// Best-effort.
+		}
+		_marketDeltaRefreshStop = null;
 	}
 	if (_researchPrewarmStop) {
 		try {
@@ -2291,6 +2301,53 @@ function createContainer(): Container {
 						err: err instanceof Error ? err.message : String(err),
 					},
 					"top-wallet-stats job boot failed — continuing without leaderboard read model",
+				);
+			}
+		})();
+
+	// story.5031 (S2) — hourly market-delta writer. Walks both wallets' whole public Data API
+	// v2 books of every active live copy pair and saves one row per finished market. Default
+	// OFF when POLY_MARKET_DELTA_WRITER_ENABLED is unset; independent of the observation
+	// switch. Leader only (this seam), service pool only, no HTTP call under a connection.
+	if (!env.POLY_MARKET_DELTA_WRITER_ENABLED) {
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+				phase: "writer_disabled",
+				reason: "POLY_MARKET_DELTA_WRITER_ENABLED!=true",
+			},
+			"market-delta writer disabled — saved rows are not refreshed from this lane",
+		);
+	} else
+		void (async () => {
+			try {
+				const { startMarketDeltaRefreshJob } = await import(
+					"@/bootstrap/jobs/market-delta-refresh.job"
+				);
+				const { PolymarketDataApiClient: MarketDeltaDataApiClient } =
+					await import("@cogni/poly-market-provider/adapters/polymarket");
+				const marketDeltaStop = startMarketDeltaRefreshJob({
+					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+						Record<string, unknown>
+					>,
+					dataApiClient: new MarketDeltaDataApiClient(),
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					marketDeltaStop();
+					return;
+				}
+				_marketDeltaRefreshStop = marketDeltaStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"market-delta job boot failed — continuing without refreshed market-delta rows",
 				);
 			}
 		})();

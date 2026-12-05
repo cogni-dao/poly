@@ -393,6 +393,15 @@ export const serverSchema = z.object({
     .default("true")
     .transform((v) => v === "true"),
 
+  // Hourly market-delta writer (story.5031 S2): walks both wallets' public Data API v2 books
+  // and saves one `poly_market_delta_rows` row per finished market of each copy pair. Default
+  // OFF when unset, so a lane without a value never starts the writer; the lane values
+  // (production true, candidate-a true, preview false) come from the secrets catalog.
+  POLY_MARKET_DELTA_WRITER_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
   // Research prewarm (fix/research-route-caching; extended by
   // fix/comparison-per-wallet-cache): one-shot boot warm of the SWR-cached
   // snapshot/benchmark/target-overlap aggregates PLUS a recurring 4min tick

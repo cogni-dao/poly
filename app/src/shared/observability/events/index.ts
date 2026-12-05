@@ -152,6 +152,9 @@ export const EVENT_NAMES = {
 	POLY_POSITION_GAP_V3_RUN_RECOVERED: "poly.position_gap.v3.run_recovered",
 	POLY_POSITION_GAP_PAPER_FILL_EVIDENCE_UNAVAILABLE:
 		"poly.position_gap.v3.paper_fill_evidence_unavailable",
+	// Hourly market-delta writer (story.5031): one `wallet` line per wallet run (run id, wallet,
+	// complete, reason, pages, changed legs/rows, stuck events, duration) and one `tick` line.
+	POLY_MARKET_DELTA_REFRESH: "poly.market_delta.refresh",
 	POLY_ALGORITHM_ATTEMPT_COMPLETE: "feature.poly_algorithm.attempt.complete",
 
 	// Process health (bug.5520). One info line per 60s window: the max event-loop

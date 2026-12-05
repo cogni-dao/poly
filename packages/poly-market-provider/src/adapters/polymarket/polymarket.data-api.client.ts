@@ -664,6 +664,105 @@ export class PolymarketDataApiClient {
   }
 
   /**
+   * ONE cursor page of a whole-book read, for callers that pace and budget each
+   * request themselves (the market-delta writer, story.5031). Filters, cursor and
+   * `include_archived` are re-sent on every page, exactly as in the cursor walk, so
+   * the two reads cannot drift. `start`/`end` bound `last_event_at` (epoch seconds);
+   * `eventId` scopes the read to one event (`event_id`, Gamma `events[0].id`).
+   *
+   * A row that fails non-identity validation is NOT dropped silently: it is counted in
+   * `rejectedRows`, so a caller that must not miss a leg can mark its walk incomplete.
+   * An identity failure, a wrong wallet, a status outside the cohort or a page that
+   * breaks the cursor contract rejects the whole page.
+   */
+  async listUserPositionsV2Page(
+    wallet: string,
+    params: {
+      status: "OPEN" | "CLOSED" | "REDEEMABLE";
+      start?: number | undefined;
+      end?: number | undefined;
+      eventId?: string | undefined;
+      cursor?: string | null | undefined;
+      signal?: AbortSignal | undefined;
+    }
+  ): Promise<{
+    positions: PolymarketUserPositionV2[];
+    rejectedRows: number;
+    nextCursor: string | null;
+  }> {
+    assertWallet(wallet);
+    params.signal?.throwIfAborted();
+    const url = new URL("/v2/positions", this.baseUrl);
+    url.searchParams.set("user", wallet);
+    url.searchParams.set("status", params.status);
+    // CLOSED rows never carry archived rows; OPEN and REDEEMABLE reads include them.
+    url.searchParams.set(
+      "include_archived",
+      params.status === "CLOSED" ? "false" : "true"
+    );
+    url.searchParams.set("filter_type", "TOKENS");
+    url.searchParams.set("filter_amount", "0");
+    if (params.eventId !== undefined) {
+      url.searchParams.set("event_id", params.eventId);
+    }
+    if (params.start !== undefined && params.end !== undefined) {
+      url.searchParams.set("start", String(params.start));
+      url.searchParams.set("end", String(params.end));
+    }
+    if (params.cursor) {
+      url.searchParams.set("cursor", params.cursor);
+    } else {
+      url.searchParams.set("limit", String(POSITIONS_V2_PAGE_SIZE));
+    }
+    const envelope = parseResponse(
+      PolymarketPagedRowsV2Schema,
+      await this.fetchJson(url, params.signal),
+      "/v2/positions"
+    );
+    const positions: PolymarketUserPositionV2[] = [];
+    let rejectedRows = 0;
+    for (const raw of envelope.data) {
+      const parsed = PolymarketUserPositionV2Schema.safeParse(raw);
+      if (!parsed.success) {
+        const identity = PolymarketPositionIdentityV2Schema.safeParse(raw);
+        if (!identity.success) {
+          throw new PolyDataApiValidationError(
+            "/v2/positions",
+            identity.error.issues
+          );
+        }
+        rejectedRows += 1;
+        continue;
+      }
+      const row = parsed.data;
+      if (
+        (params.status === "CLOSED" && row.status !== "CLOSED") ||
+        (params.status !== "CLOSED" && row.status === "CLOSED")
+      ) {
+        throw new PolyDataApiPositionsV2Error(
+          `response status ${row.status} was outside the requested ${params.status} cohort`
+        );
+      }
+      if (params.status === "REDEEMABLE" && row.status !== "REDEEMABLE") {
+        throw new PolyDataApiPositionsV2Error(
+          `response status ${row.status} was outside the requested REDEEMABLE cohort`
+        );
+      }
+      if (row.proxy_wallet.toLowerCase() !== wallet.toLowerCase()) {
+        throw new PolyDataApiPositionsV2Error(
+          `response wallet ${row.proxy_wallet} did not match the requested wallet`
+        );
+      }
+      positions.push(row);
+    }
+    return {
+      positions,
+      rejectedRows,
+      nextCursor: envelope.pagination.next_cursor,
+    };
+  }
+
+  /**
    * Cheap positive-value discovery for complete target-book hydration.
    * The returned cohort is structurally OPEN and never treats endDate as a
    * lifecycle signal.
