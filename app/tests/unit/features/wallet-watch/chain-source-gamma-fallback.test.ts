@@ -13,7 +13,10 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+  POLYGON_POLYMARKET_EXCHANGE_V2,
+  type PolymarketDataApiClient,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import { projectPositionGapCohorts } from "@/features/copy-trade/position-gap-cohorts";
 import { createPolymarketChainActivitySource } from "@/features/wallet-watch/polymarket-chain-source";
 
@@ -49,6 +52,7 @@ function makePublicClient() {
 function orderFilledLog(logIndex = 7, maker = WALLET) {
   return {
     removed: false,
+    address: POLYGON_POLYMARKET_EXCHANGE_V2,
     transactionHash: `0x${"12".repeat(32)}`,
     logIndex,
     blockNumber: 100n,
@@ -188,7 +192,7 @@ describe("polymarket chain source — exact-token Gamma fallback", () => {
       metrics: { incr: vi.fn(), observeDurationMs: vi.fn() } as never,
       heartbeatIntervalMs: 0,
     });
-    await vi.waitFor(() => expect(chain.subscriptions).toHaveLength(2));
+    await vi.waitFor(() => expect(chain.subscriptions).toHaveLength(1));
 
     let wakes = 0;
     const bothWoke = new Promise<void>((resolve) => {
