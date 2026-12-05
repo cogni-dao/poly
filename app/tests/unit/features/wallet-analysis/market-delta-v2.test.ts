@@ -665,7 +665,7 @@ function eventsOf(event: FixtureEvent): Map<string, EventResolution> {
 }
 
 describe("golden fixture against the independent oracle", () => {
-	it("covers the unredeemed loser, the void, the worked case and a V2 event", () => {
+	it("covers the unredeemed loser, the void, the worked case, a V2 event, a MERGE market and a staged event", () => {
 		const labels = golden.events.map((e) => e.label);
 		expect(labels).toEqual(
 			expect.arrayContaining([
