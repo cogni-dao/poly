@@ -128,6 +128,11 @@ export const EVENT_NAMES = {
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",
 	// Chain-fed target position book (bug.5074): one line per adopted snapshot.
 	POLY_MIRROR_TARGET_BOOK_RECONCILE: "poly.mirror.target_book.reconcile",
+	// Hourly mirror coverage canary (task.1791071017): job lifecycle (phase job_start / tick_failed / hour_incomplete) and one `hour_closed` line per (tenant, target, hour) with the coverage and missing ratio; unavailable reasons are warn lines on the same name.
+	POLY_MIRROR_COVERAGE_CANARY: "poly.mirror.coverage_canary",
+	// An undecided target trade whose OrderFilled emitter is outside the exchange registry (task.1791071017): one warn line per tx, at most 20 per target per hour.
+	POLY_MIRROR_COVERAGE_UNKNOWN_EXCHANGE:
+		"poly.mirror.coverage_canary.unknown_exchange",
 	POLY_WALLET_WATCH_WS_WAKE_CALLBACK_THREW:
 		"poly.wallet_watch.ws.wake_callback_threw",
 

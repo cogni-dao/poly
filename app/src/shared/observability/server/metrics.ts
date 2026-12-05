@@ -237,6 +237,30 @@ export function setBuildInfo(version: string, commitSha: string) {
 }
 
 // =============================================================================
+// Poly mirror coverage canary (task.1791071017)
+// =============================================================================
+
+/** Share of a target's last closed hour of Data API trades with a mirror decision, per (tenant, target, policy). The series is removed (not zeroed) whenever the hour is unreadable, has no trades, or the job stops. */
+export const polyMirrorChainCoverageRatio = getOrCreateGauge(
+  "poly_mirror_chain_coverage_ratio",
+  "Share of the target's last closed hour of Data API trades with a mirror decision (tenant = billing account prefix)",
+  ["tenant", "target", "policy"] as const
+);
+
+/** Undecided target txs whose OrderFilled emitter is outside the protocol registry. Published only when receipts ran, at least one was read, and every undecided tx was covered (at most 20 reads per target per hour); otherwise the series is removed. */
+export const polyMirrorChainUnknownExchange = getOrCreateGauge(
+  "poly_mirror_chain_unknown_exchange",
+  "Undecided target txs in the last closed hour emitted by an address outside the exchange registry",
+  ["target"] as const
+);
+
+/** Start (unix seconds) of the latest hour the canary finished. Alert on `time() - this` growing past about 2h15m: a dead or demoted job stops advancing it. */
+export const polyMirrorChainLastHourStartSeconds = getOrCreateGauge(
+  "poly_mirror_chain_last_hour_start_seconds",
+  "Start of the latest hour the mirror coverage canary finished, unix seconds"
+);
+
+// =============================================================================
 // BYO-AI Auth Metrics (alertable — critical auth path)
 // =============================================================================
 
