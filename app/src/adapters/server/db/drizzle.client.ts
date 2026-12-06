@@ -21,6 +21,8 @@ import { processSingleton } from "@/shared/util/process-singleton";
 
 export type { Database };
 
+const APP_POOL_IDLE_TIMEOUT_SECONDS = 2;
+
 // Lazy database connection - only created when first accessed. ONE_PER_PROCESS
 // (bug.5066): held in the process registry, not a module variable — Next evaluates
 // this module once per bundle graph, and each copy would dial its own pool.
@@ -28,7 +30,12 @@ function createDb(): Database {
   return processSingleton("db.app", () => {
     const env = serverEnv();
     // Pool budget: DB_POOL_MAX (default 1; explicit overrides are preserved). Backend math: packages/db-client/src/build-client.ts.
-    const db = createAppDbClient(env.DATABASE_URL, { max: env.DB_POOL_MAX });
+    // The app role is CONNECTION LIMIT 2 on candidate-a/preview (bug.5093): blue's pool
+    // plus green's one qualification backend fill it, so an idle pool must hand its slot back fast.
+    const db = createAppDbClient(env.DATABASE_URL, {
+      max: env.DB_POOL_MAX,
+      idleTimeoutSeconds: APP_POOL_IDLE_TIMEOUT_SECONDS,
+    });
     // Construction is not a request; this is configuration, not connection success.
     makeLogger({ nodeId: getNodeId() }).info(
       {

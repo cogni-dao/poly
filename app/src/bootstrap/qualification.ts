@@ -26,9 +26,9 @@ import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 // Real budget (bug.5093): the app role is CONNECTION LIMIT 2 on candidate-a/preview
 // (operator profile dedicated-high-throughput-v1), NOT 4. Blue's pool holds up to 1, so a
 // green process may hold exactly ONE app backend while qualifying: this one. The container
-// app pool (DB_POOL_MAX default 1) is lazy and idle-closes after 20s, and a non-leader
-// green never starts background jobs, so it holds none; the qualification backend is the
-// only one green opens. There is zero slack, so a refusal (SQLSTATE 53300) while the first
+// app pool (DB_POOL_MAX default 1) is lazy and idle-closes after 2s (drizzle.client.ts),
+// and a non-leader green never starts background jobs, so it holds none at rest; the
+// qualification backend is the only one green opens. There is zero slack, so a refusal (SQLSTATE 53300) while the first
 // connection is being established is retried until shortly before the action deadline
 // (blue's transient backend or a just-closed prior qualification backend releases), then
 // surfaces as qualification_db_budget_exhausted (see the route), never a generic failure.

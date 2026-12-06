@@ -37,7 +37,10 @@ describe("app runtime pool configuration", () => {
   it("preserves the explicit maximum and logs safe configuration once", async () => {
     const { getAppDb } = await import("@/adapters/server/db/drizzle.client");
     expect(getAppDb()).toBe(getAppDb());
-    expect(fakes.app).toHaveBeenCalledExactlyOnceWith("app-dsn", { max: 3 });
+    expect(fakes.app).toHaveBeenCalledExactlyOnceWith("app-dsn", {
+      max: 3,
+      idleTimeoutSeconds: 2,
+    });
     expect(fakes.info).toHaveBeenCalledExactlyOnceWith(
       {
         event: "adapter.db_pool.configured",
