@@ -32,7 +32,7 @@ const mocks = vi.hoisted(() => ({
   setBuildInfo: vi.fn(),
   debug: vi.fn(),
   getEgressGeoblockLatch: vi.fn(),
-  verifySystemTenant: vi.fn(),
+  verifyDatabaseReach: vi.fn(),
   warn: vi.fn(),
   // Deep-probe dependencies added with the declared-dependency registry.
   streamLength: vi.fn(),
@@ -60,8 +60,8 @@ vi.mock("@/bootstrap/container", () => ({
 }));
 
 vi.mock("@/bootstrap/healthchecks", () => ({
-  verifySystemTenant: (...args: unknown[]) =>
-    mocks.verifySystemTenant(...args),
+  verifyDatabaseReach: (...args: unknown[]) =>
+    mocks.verifyDatabaseReach(...args),
 }));
 
 vi.mock("@/shared/config", async (original) => ({
@@ -141,7 +141,7 @@ describe("GET /readyz async substrate contract", () => {
     mocks.assertTemporalConnectivity.mockResolvedValue(undefined);
     mocks.assertSchedulerWorkerConnectivity.mockResolvedValue(undefined);
     mocks.checkEvmRpcConnectivity.mockResolvedValue({ ok: true });
-    mocks.verifySystemTenant.mockResolvedValue(undefined);
+    mocks.verifyDatabaseReach.mockResolvedValue(undefined);
     mocks.getEgressGeoblockLatch.mockReturnValue({ latched: false });
     // Always-declared deep probes resolve healthy by default.
     mocks.streamLength.mockResolvedValue(0);
@@ -178,14 +178,14 @@ describe("GET /readyz async substrate contract", () => {
     expect(mocks.checkEvmRpcConnectivity).not.toHaveBeenCalled();
     expect(mocks.assertTemporalConnectivity).not.toHaveBeenCalled();
     expect(mocks.assertSchedulerWorkerConnectivity).not.toHaveBeenCalled();
-    expect(mocks.verifySystemTenant).not.toHaveBeenCalled();
+    expect(mocks.verifyDatabaseReach).not.toHaveBeenCalled();
   });
 
   it("default admission does not construct the container or query dependencies", async () => {
     const response = await GET(request());
     expect(response.status).toBe(200);
     expect(mocks.getContainer).not.toHaveBeenCalled();
-    expect(mocks.verifySystemTenant).not.toHaveBeenCalled();
+    expect(mocks.verifyDatabaseReach).not.toHaveBeenCalled();
     expect(mocks.assertTemporalConnectivity).not.toHaveBeenCalled();
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
@@ -253,7 +253,7 @@ describe("GET /readyz async substrate contract", () => {
     // Deep checks run concurrently: every declared dependency is probed even
     // when one fails, so a single response names every failure.
     expect(mocks.assertSchedulerWorkerConnectivity).toHaveBeenCalledOnce();
-    expect(mocks.verifySystemTenant).toHaveBeenCalledOnce();
+    expect(mocks.verifyDatabaseReach).toHaveBeenCalledOnce();
   });
 
   it("returns 503 from the deep probe when Temporal is unavailable", async () => {
@@ -273,7 +273,7 @@ describe("GET /readyz async substrate contract", () => {
     // Deep checks run concurrently: every declared dependency is probed even
     // when one fails, so a single response names every failure.
     expect(mocks.assertSchedulerWorkerConnectivity).toHaveBeenCalledOnce();
-    expect(mocks.verifySystemTenant).toHaveBeenCalledOnce();
+    expect(mocks.verifyDatabaseReach).toHaveBeenCalledOnce();
   });
 
   it("returns 503 from the deep probe when scheduler-worker is unavailable", async () => {
@@ -291,14 +291,14 @@ describe("GET /readyz async substrate contract", () => {
       unreachable: ["scheduler-worker"],
     });
     expect(mocks.assertTemporalConnectivity).toHaveBeenCalledOnce();
-    expect(mocks.verifySystemTenant).toHaveBeenCalledOnce();
+    expect(mocks.verifyDatabaseReach).toHaveBeenCalledOnce();
   });
 
   it("default readiness still returns 503 when runtime secrets are missing, before any check runs", async () => {
     mocks.assertRuntimeSecrets.mockImplementationOnce(() => {
       throw new RuntimeSecretError("secret missing");
     });
-    mocks.verifySystemTenant.mockRejectedValue(new Error("pg down"));
+    mocks.verifyDatabaseReach.mockRejectedValue(new Error("pg down"));
 
     const response = await GET(request());
 
@@ -308,7 +308,7 @@ describe("GET /readyz async substrate contract", () => {
       reason: "MISSING_RUNTIME_SECRET",
       message: "secret missing",
     });
-    expect(mocks.verifySystemTenant).not.toHaveBeenCalled();
+    expect(mocks.verifyDatabaseReach).not.toHaveBeenCalled();
   });
 
   it("default readiness still returns 503 on invalid environment, before any check runs", async () => {
@@ -323,7 +323,7 @@ describe("GET /readyz async substrate contract", () => {
     const response = await GET(request());
 
     expect(response.status).toBe(503);
-    expect(mocks.verifySystemTenant).not.toHaveBeenCalled();
+    expect(mocks.verifyDatabaseReach).not.toHaveBeenCalled();
   });
 
   it("keeps the deep probe uncached and unbounded by the default budgets", async () => {
@@ -340,7 +340,7 @@ describe("GET /readyz async substrate contract", () => {
     expect((await GET(request("/readyz?deep=1"))).status).toBe(200);
 
     expect(mocks.warn).not.toHaveBeenCalled();
-    expect(mocks.verifySystemTenant).toHaveBeenCalledTimes(2);
+    expect(mocks.verifyDatabaseReach).toHaveBeenCalledTimes(2);
   });
 
   it("names every failing dependency in the deep 503, keeping reason and message from the first", async () => {
@@ -355,7 +355,7 @@ describe("GET /readyz async substrate contract", () => {
     mocks.assertSchedulerWorkerConnectivity.mockRejectedValue(
       new InfraConnectivityError("worker is unavailable")
     );
-    mocks.verifySystemTenant.mockRejectedValue(new Error("pg down"));
+    mocks.verifyDatabaseReach.mockRejectedValue(new Error("pg down"));
 
     const response = await GET(request("/readyz?deep=1"));
 
@@ -380,7 +380,7 @@ describe("GET /readyz async substrate contract", () => {
   });
 
   it("names postgres alone when only the database is down", async () => {
-    mocks.verifySystemTenant.mockRejectedValue(new Error("pg down"));
+    mocks.verifyDatabaseReach.mockRejectedValue(new Error("pg down"));
 
     const response = await GET(request("/readyz?deep=1"));
 
@@ -444,7 +444,7 @@ describe("GET /readyz async substrate contract", () => {
   it("bounds a hung deep check and still names the others", async () => {
     vi.useFakeTimers();
     mocks.assertTemporalConnectivity.mockReturnValue(new Promise(() => {}));
-    mocks.verifySystemTenant.mockRejectedValue(new Error("pg down"));
+    mocks.verifyDatabaseReach.mockRejectedValue(new Error("pg down"));
 
     const pending = GET(request("/readyz?deep=1"));
     await vi.advanceTimersByTimeAsync(3000);
@@ -460,7 +460,7 @@ describe("GET /readyz async substrate contract", () => {
     expect(await (await GET(request("/readyz?deep=1"))).json()).not.toHaveProperty(
       "unreachable"
     );
-    mocks.verifySystemTenant.mockRejectedValue(new Error("pg down"));
+    mocks.verifyDatabaseReach.mockRejectedValue(new Error("pg down"));
     const shallow = await GET(request());
     expect(shallow.status).toBe(200);
     expect(await shallow.json()).not.toHaveProperty("unreachable");

@@ -34,7 +34,7 @@ import {
   SUBSTRATE_ENV_KEY_PATTERN,
 } from "@cogni/substrate-health";
 import type { getContainer } from "@/bootstrap/container";
-import { verifySystemTenant } from "@/bootstrap/healthchecks";
+import { verifyDatabaseReach } from "@/bootstrap/healthchecks";
 import type { serverEnv } from "@/shared/env";
 import {
   assertSchedulerWorkerConnectivity,
@@ -220,14 +220,14 @@ export const SUBSTRATE_DEPENDENCIES: readonly SubstrateDependency[] = [
     },
   },
   {
-    // System tenant billing account (SYSTEM_TENANT_STARTUP_CHECK) is the Postgres verdict.
+    // Reach-only on the app-role pool (bug.5093): the one-connection service pool is busy with
+    // writer jobs on shared-tier lanes. SYSTEM_TENANT_STARTUP_CHECK stays at startup.
     dependency: "postgres",
     envKeys: ["DATABASE_URL", "DATABASE_SERVICE_URL"],
     isDeclared: always,
     readyz: {
       kind: "probe",
-      run: (_ctx, container) =>
-        verifySystemTenant(container.serviceAccountService),
+      run: () => verifyDatabaseReach(),
     },
   },
   {
