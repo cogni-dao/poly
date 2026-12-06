@@ -137,6 +137,11 @@ export const serverSchema = z.object({
     emptyToUndefined,
     z.coerce.number().int().positive().default(1)
   ),
+  // bug.5093: app pool idle timeout override; absent = 2 s on candidate-a/preview, db-client default elsewhere.
+  DB_POOL_IDLE_TIMEOUT_SECONDS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().positive().optional()
+  ),
   DB_SERVICE_POOL_MAX: z.preprocess(
     emptyToUndefined,
     z.coerce.number().int().positive().optional()

@@ -7,6 +7,8 @@
  * inside the action deadline; it never re-runs a body that already started.
  */
 
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
@@ -114,7 +116,8 @@ describe("qualification app-role budget", () => {
 	});
 
 	it("supersedes another release's stale active fixture row before claiming", async () => {
-		const set = vi.fn(() => ({ where: vi.fn(async () => undefined) }));
+		const where = vi.fn(async (_predicate: SQL) => undefined);
+		const set = vi.fn(() => ({ where }));
 		const tx = { update: vi.fn(() => ({ set })) };
 		h.scope
 			.mockImplementationOnce(async (_db, _actor, fn) => fn(tx))
@@ -128,6 +131,17 @@ describe("qualification app-role budget", () => {
 			expect(set).toHaveBeenCalledWith(
 				expect.objectContaining({ status: "canceled" }),
 			);
+			// SUPERSEDE_SCOPE: fixture account + fixture target, never our own fill, only open
+			// statuses, only rows older than the 60s reservation validity.
+			const predicate = where.mock.calls[0]?.[0];
+			expect(predicate).toBeDefined();
+			const q = new PgDialect().sqlToQuery(predicate as SQL);
+			expect(q.sql).toMatch(/"billing_account_id" = \$\d+/);
+			expect(q.sql).toMatch(/"target_id" = \$\d+/);
+			expect(q.sql).toMatch(/"fill_id" <> \$\d+/);
+			expect(q.sql).toMatch(/"status" in \(/);
+			expect(q.sql).toMatch(/"created_at" < \$\d+/);
+			expect(q.params).toEqual(expect.arrayContaining(["t", "f"]));
 		} finally {
 			await deps.dispose();
 		}
