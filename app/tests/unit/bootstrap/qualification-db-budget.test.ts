@@ -112,4 +112,24 @@ describe("qualification app-role budget", () => {
 			await deps.dispose();
 		}
 	});
+
+	it("supersedes another release's stale active fixture row before claiming", async () => {
+		const set = vi.fn(() => ({ where: vi.fn(async () => undefined) }));
+		const tx = { update: vi.fn(() => ({ set })) };
+		h.scope
+			.mockImplementationOnce(async (_db, _actor, fn) => fn(tx))
+			.mockRejectedValue(new Error("stop after supersede"));
+		const deps = resolve(Date.now() + 19000);
+		try {
+			await expect(
+				deps.claim({} as never, { targetId: "t", fillId: "f", clientOrderId: "c" }, new Date()),
+			).rejects.toThrow();
+			expect(tx.update).toHaveBeenCalledTimes(1);
+			expect(set).toHaveBeenCalledWith(
+				expect.objectContaining({ status: "canceled" }),
+			);
+		} finally {
+			await deps.dispose();
+		}
+	});
 });

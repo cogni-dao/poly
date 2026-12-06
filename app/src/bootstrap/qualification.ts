@@ -3,7 +3,9 @@
 /** Composition of existing authorized executor, RLS ledger and bounded helper observations. */
 import { createAppDbClient, withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
+import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
 import { PolymarketAdapter } from "@cogni/poly-market-provider/adapters/polymarket";
+import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { getContainer } from "@/bootstrap/container";
 import { createPaperCompanionTransport } from "@/bootstrap/qualification-companion";
 import { QualificationError } from "@/features/deploy-qualification/challenge";
@@ -33,6 +35,12 @@ import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 // (blue's transient backend or a just-closed prior qualification backend releases), then
 // surfaces as qualification_db_budget_exhausted (see the route), never a generic failure.
 let qualificationConnectionInUse = false;
+
+// A qualification that timed out after its claim leaves the dedicated fixture target's active
+// row behind. The partial unique index one_open_per_market (account, target, market) then
+// rejects EVERY later release's claim on the same market, so each park re-parks the next one.
+// Only another operation's row older than the 60s reservation validity is superseded.
+const STALE_QUALIFICATION_MS = 60_000;
 
 const CAPACITY_RETRY_DELAY_MS = 250;
 // Leave room for the route to publish a bounded 503 before the 19s deadline fires.
@@ -183,13 +191,39 @@ export function resolveQualificationDependencies(
 				},
 			}).listMarkets({ activeOnly: true, limit: 20 });
 		}),
-		claim: (intent, ids, observedAt) =>
-			ledger.claimPending({
+		claim: async (intent, ids, observedAt) => {
+			await scoped((tx) =>
+				tx
+					.update(polyCopyTradeFills)
+					.set({
+						status: "canceled",
+						updatedAt: new Date(),
+						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ reason: "qualification_superseded" })}::jsonb`,
+					})
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, fixture.accountId),
+							eq(polyCopyTradeFills.targetId, ids.targetId),
+							ne(polyCopyTradeFills.fillId, ids.fillId),
+							inArray(polyCopyTradeFills.status, [
+								"pending",
+								"open",
+								"partial",
+							]),
+							lt(
+								polyCopyTradeFills.createdAt,
+								new Date(Date.now() - STALE_QUALIFICATION_MS),
+							),
+						),
+					),
+			);
+			return ledger.claimPending({
 				target_id: ids.targetId,
 				fill_id: ids.fillId,
 				observed_at: observedAt,
 				intent,
-			}),
+			});
+		},
 		load: (ids) => ledger.readOperation(ids.targetId, ids.fillId),
 		place: async (intent) => (await getExecutor()).placeIntent(intent),
 		cancel: async (orderId) => (await getExecutor()).cancelOrder(orderId),
