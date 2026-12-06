@@ -32,6 +32,7 @@ import {
 	createGoalMetrics,
 	createGoalProgressReader,
 } from "@/bootstrap/capabilities/goal-metrics";
+import { createNodeAiMarketDeltaReader } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
 import type { AttributionStore } from "@cogni/attribution-ledger";
 import {
 	createDefaultRegistries,
@@ -2711,6 +2712,11 @@ function createContainer(): Container {
 			// Compute receipts and skipped invalid definitions must reach Loki.
 			log: (event) => log.info(event, "metric.event"),
 			metricsQuery,
+			// story.5031 S4b: poly.market-delta@2 reads the saved-rows capability as node-ai (app role).
+			marketDeltaReader: createNodeAiMarketDeltaReader({
+				db: getAppDb,
+				log,
+			}),
 		});
 		knowledgeCapability = createKnowledgeCapability(knowledgePort);
 		const listGoals =

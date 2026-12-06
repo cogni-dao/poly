@@ -69,6 +69,9 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
     EVENT_NAMES.POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE,
   "poly.account.target-positions.v1":
     EVENT_NAMES.POLY_ACCOUNT_TARGET_POSITIONS_COMPLETE,
+  // story.5031 S3 — saved market-delta rows and their SQL aggregates.
+  "poly.account.market-deltas.v1":
+    EVENT_NAMES.POLY_ACCOUNT_MARKET_DELTAS_COMPLETE,
   "poly.copy-trade.orders.v1": EVENT_NAMES.POLY_COPY_TRADE_ORDERS_COMPLETE,
   // task.1791070962 — the portfolio snapshot. Both of its transports (the
   // owner dashboard and the delegated agent route) share this one event, so

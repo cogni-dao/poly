@@ -35,6 +35,12 @@ the principal it carries.
   `ACCOUNT_READ_ERROR_CODES` — the outcome union and its renderings.
 - `ACCOUNT_READ_TERMINAL_EVENTS` + the per-capability handlers and `extra`
   builders in `handlers.ts`.
+- `marketDeltasAccountReadHandler` (`market-deltas-handler.ts`) —
+  `poly.account.market-deltas.v1` (story.5031): saved market-delta rows,
+  keyset-paged by `abs_gap` or `finished_at`, with SQL aggregates (histogram,
+  median, both within-threshold shares, follow rate, fee share) and run
+  freshness. The dashboard Closed view and the KPI `poly.market-delta@2`
+  (as `node-ai`) are its clients; it calls no data API.
 - `accountReadDiscoveryActions`, `accountReadDiscoveryEndpoints` — pure
   projection of the catalog into `.well-known/agent.json`.
 

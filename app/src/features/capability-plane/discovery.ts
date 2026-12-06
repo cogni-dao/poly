@@ -86,6 +86,11 @@ const DISCOVERY_NAMES: Record<
     action: "readTargetPositions",
     endpoint: "targetPositions",
   },
+  // story.5031 S3 — saved market-delta rows, aggregates and run freshness.
+  "poly.account.market-deltas.v1": {
+    action: "readMarketDeltas",
+    endpoint: "marketDeltas",
+  },
 };
 
 export type AccountReadDiscoveryAction = {

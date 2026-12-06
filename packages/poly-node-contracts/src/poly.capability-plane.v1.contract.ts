@@ -36,6 +36,10 @@ import {
   PolyAccountRecentAttemptsOwnerQuerySchema,
 } from "./poly.account.copy-operations.v1.contract";
 import {
+  PolyAccountMarketDeltasOwnerQuerySchema,
+  polyAccountMarketDeltasOperation,
+} from "./poly.account.market-deltas.v1.contract";
+import {
   PolyAccountPortfolioSnapshotOwnerQuerySchema,
   polyAccountPortfolioSnapshotOperation,
 } from "./poly.account.portfolio-snapshot.v1.contract";
@@ -333,6 +337,28 @@ export const polyAccountReadTargetPositionsOwnerOperation =
   });
 
 /**
+ * Saved market-delta rows and their SQL aggregates (story.5031 S3). The delegable agent
+ * transport; the KPI calculator `poly.market-delta@2` is a client of it as `node-ai`.
+ */
+export const polyAccountReadMarketDeltasOperation = defineAccountReadOperation({
+  ...polyAccountMarketDeltasOperation,
+  requiredScope: ACCOUNT_READ_SCOPE,
+  method: "GET",
+  path: "/api/v1/poly/account/market-deltas",
+  readOnly: true,
+  accountFrom: "input",
+});
+
+/** Owner-session transport for the identical capability and output contract. */
+export const polyAccountReadMarketDeltasOwnerOperation =
+  defineAccountReadOperation({
+    ...polyAccountReadMarketDeltasOperation,
+    input: PolyAccountMarketDeltasOwnerQuerySchema,
+    path: "/api/v1/poly/wallet/market-deltas",
+    accountFrom: "principal",
+  });
+
+/**
  * The account-read catalog. Discovery, handler binding, and terminal-event
  * maps all derive from this one array, so adding a capability without wiring
  * every surface is a type error rather than a silent gap.
@@ -346,6 +372,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
   polyAccountReadCopyTradeOrdersOperation,
   polyAccountReadPortfolioSnapshotOperation,
   polyAccountReadTargetPositionsOperation,
+  polyAccountReadMarketDeltasOperation,
 ] as const;
 
 export type PolyAccountReadOperation =

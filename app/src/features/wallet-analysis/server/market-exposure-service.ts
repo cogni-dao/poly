@@ -6,8 +6,9 @@
  * Purpose: Build the dashboard market aggregation read model from our live
  *   execution positions plus observed active copy-target current positions,
  *   pivoted into one row per (wallet, conditionId) with a primary leg + an
- *   optional hedge leg + a `net` summary, plus the rate-gap / size-scaled-gap
- *   pair that drives the alpha-leak sort.
+ *   optional hedge leg + a `net` summary. It computes NO return gap: the copy
+ *   gap of a finished market is a saved market-delta row read through
+ *   `poly.account.market-deltas.v1` (story.5031, design atom `market-delta-contract`).
  * Scope: Feature service. Caller injects DB and already-fetched live positions.
  *   No upstream Polymarket calls.
  * Invariants:
@@ -67,29 +68,6 @@
  *     makers vs directional traders. `grossBuyNotionalUsdc` (rollup BUY
  *     total) is exposed as a SEPARATE field for callers who want lifetime-
  *     volume visibility; it must never be conflated with cost basis.
- *   - KNOWN_GAP_FULLY_EXITED_TARGETS: a wallet that BOTH (a) fully exited
- *     a condition via SELL fills before we ever started observing it (so
- *     no snapshot row ever existed) AND (b) had its BUY fills predate our
- *     `poly_trader_fills` backfill horizon (so the rollup is also empty)
- *     will render with `totalBuyNotional = 0 → returnPct = null → no Δ`.
- *     This does NOT hit currently-tracked targets (RN1, swisstony) because
- *     our observer captured at-least-one snapshot per condition they
- *     touched while alive, and that latest row preserves cost+value.
- *     The gap fires only for prospective targets added to comparisons
- *     AFTER they've already cleared markets. Future remedy: index
- *     NegRiskAdapter MERGE + ConditionalTokens PayoutRedemption events
- *     as realized cash flows; Modified-Dietz on rollup BUY + all cash
- *     recoveries gives a clean answer even without a held position.
- *   - EXACT_TOKEN_RETURN_GAP (bug.5061): since #241 nulled every Δ, the
- *     return gap compares only exact same-token (our, target) pairs on their
- *     own saved capital base. Ours = saved `pnlPct` (live: unrealized ÷
- *     remaining basis; closed: lifetime P/L ÷ lifetime BUY); null when the
- *     saved economics are incomplete. Target = `(value − cost) ÷ cost` of the
- *     last observed snapshot, outcome-resolved when the market resolved.
- *     Partial fill rollups are never mixed into either side.
- *   - EDGE_GAP_NULL_WITHOUT_TARGETS: `edgeGapUsdc` and `edgeGapPct` are null
- *     on lines/groups with zero target legs that have positive buy notional.
- *     "Edge gap vs. nobody" is undefined, not `-ourPnl`.
  *   - CLOSED_LINES_KEEP_TARGET_HISTORY (bug.5071): a closed line's target
  *     leg is the target's last observed snapshot for the exact token, valued
  *     by `poly_market_outcomes` when resolved (read with the leg, not only via
@@ -99,12 +77,9 @@
  *     it (winner / redeem_pending / resolving / no order row). The Live/Closed
  *     line status is the caller's, with SQL `lines.status` as fallback. Closed
  *     groups are never evicted from the bounded group preview by live value.
- *   - SIGN_TARGET_AHEAD_POSITIVE: `edgeGapPct = targetReturnPct − ourReturnPct`
- *     (in fractional pp, internally `rateGapPct`); positive = target ahead =
- *     alpha leaking from us. `edgeGapUsdc = edgeGapPct × ourTotalBuyNotional`
- *     (internally `sizeScaledGapUsdc`) — bounded by our book, never the
- *     legacy divide-by-zero `−1.7M%` artifact. Default sort descending by
- *     `edgeGapUsdc` puts the worst leak on top.
+ *   - NO_GAP_HERE (story.5031): `edgeGapUsdc` / `edgeGapPct` of every line and
+ *     group are null. The contract fields stay for one release, then go. No
+ *     sign-based sort: groups order by our value, never by a gap.
  * Side-effects: DB read across `poly_copy_trade_targets`,
  *   `poly_trader_wallets`, `poly_trader_position_snapshots`,
  *   `poly_trader_fill_rollups_daily` (+ the unrolled `poly_trader_fills`
@@ -134,12 +109,7 @@ import { type SQL, sql } from "drizzle-orm";
 
 import { EPOCH_ISO, windowedFillFlowsSelect } from "./fill-rollup-service";
 import { liveCurrentPositionSql } from "./current-position-staleness";
-import {
-  blendTargetReturns,
-  edgeGap,
-  type MarketOutcome,
-  positionReturnPct,
-} from "./market-return-math";
+import type { MarketOutcome } from "./market-return-math";
 
 type Db = {
   execute(query: SQL): Promise<unknown>;
@@ -189,21 +159,7 @@ type RawLeg = {
   economicFact?: ComparisonEconomicFact | undefined;
   valuationUnavailable?: boolean;
   basisUnavailable?: boolean;
-  /**
-   * `our_wallet` legs only: exact saved return (fraction) of this position on
-   * its own capital base — live: unrealized P/L ÷ remaining basis; closed:
-   * lifetime P/L ÷ lifetime BUY. Null whenever the saved economics are
-   * incomplete (UNKNOWN_IS_NOT_ZERO). Weighted by `returnWeightUsdc`.
-   */
-  returnFraction?: number | null;
-  returnWeightUsdc?: number;
   oppositeTokenId?: string | null;
-  /**
-   * `copy_target` legs only: the saved `poly_market_outcomes` verdict for this
-   * exact token, read with the leg itself so a resolved market is valued by its
-   * outcome even when the target has no fill rollup row (bug.5071).
-   */
-  marketOutcome?: MarketOutcome;
   /**
    * CTF redemption credit contributed by this leg ($1 × winning shares
    * already burned). 0 for losers, open winners, and any leg whose
@@ -1600,7 +1556,6 @@ export function unavailableComparisonCoverage(): WalletDashboardComparisonCovera
 export function materializeComparisonCoverage(params: {
   counts: readonly ComparisonCoverageCountRow[];
   positionClassifications?: readonly PositionComparisonClassification[];
-  groups: readonly WalletExecutionMarketGroup[];
   livePositions: readonly WalletExecutionPosition[];
   closedPositions: readonly WalletExecutionPosition[];
   sourceComplete: boolean;
@@ -1609,71 +1564,6 @@ export function materializeComparisonCoverage(params: {
   const countsByBucket = new Map(
     params.counts.map((row) => [`${row.entity}:${row.status}`, row] as const)
   );
-  const marketSamples = {
-    live: params.groups.filter(
-      (group) =>
-        group.status === "live" &&
-        group.edgeGapPct !== null &&
-        Number.isFinite(group.edgeGapPct)
-    ).length,
-    closed: params.groups.filter(
-      (group) =>
-        group.status === "closed" &&
-        group.edgeGapPct !== null &&
-        Number.isFinite(group.edgeGapPct)
-    ).length,
-  };
-  const lineByCondition = new Map<
-    string,
-    {
-      status: WalletExecutionMarketLineStatus;
-      edgeGapPct: number | null;
-      targetTokenIds: ReadonlySet<string>;
-    } | null
-  >();
-  for (const group of params.groups) {
-    for (const line of group.lines) {
-      const key = canonicalIdentity(line.conditionId);
-      lineByCondition.set(
-        key,
-        lineByCondition.has(key)
-          ? null
-          : {
-              status: line.status,
-              edgeGapPct: line.edgeGapPct,
-              targetTokenIds: new Set(
-                (line.participants ?? [])
-                  .filter((participant) => participant.side === "copy_target")
-                  .flatMap((participant) => [
-                    participant.primary?.tokenId,
-                    participant.hedge?.tokenId,
-                    // Exact-token matches can sit on a third+ leg.
-                    ...(participant.legs ?? []).map((leg) => leg.tokenId),
-                  ])
-                  .filter(
-                    (tokenId): tokenId is string => tokenId !== undefined
-                  )
-              ),
-            }
-      );
-    }
-  }
-  const sampledPositions = (
-    positions: readonly WalletExecutionPosition[],
-    status: WalletExecutionMarketLineStatus
-  ): number =>
-    positions.filter((position) => {
-      const line = lineByCondition.get(canonicalIdentity(position.conditionId));
-      return (
-        line !== undefined &&
-        line !== null &&
-        line.status === status &&
-        line.targetTokenIds.has(position.asset) &&
-        line.edgeGapPct !== null &&
-        Number.isFinite(line.edgeGapPct)
-      );
-    }).length;
-
   const classificationByVisibleKey = new Map(
     (params.positionClassifications ?? []).map((classification) => [
       `${classification.status}:${canonicalIdentity(classification.conditionId)}:${classification.tokenId}`,
@@ -1694,10 +1584,12 @@ export function materializeComparisonCoverage(params: {
     return classification === undefined ? [] : [classification];
   });
 
+  // story.5031: no delta is sampled here any more. The Closed list and the |gap|
+  // histogram read the saved market-delta rows over every row of the interval, so a
+  // leaf's `sampled` is its full comparable population.
   const leaf = (
     entity: "markets" | "positions",
-    status: WalletExecutionMarketLineStatus,
-    sampled: number
+    status: WalletExecutionMarketLineStatus
   ): WalletDashboardComparisonCoverageLeaf => {
     const row = countsByBucket.get(`${entity}:${status}`);
     if (!row) {
@@ -1712,30 +1604,20 @@ export function materializeComparisonCoverage(params: {
       ambiguous === null ||
       typeof row.source_ambiguous !== "boolean" ||
       comparable > eligible ||
-      ambiguous > eligible - comparable ||
-      !Number.isSafeInteger(sampled) ||
-      sampled < 0
+      ambiguous > eligible - comparable
     ) {
       return unavailableCoverageLeaf();
     }
     const dropped = eligible - comparable;
     const identityAmbiguous = ambiguous > 0 || row.source_ambiguous;
-    if (!identityAmbiguous && sampled > comparable) {
-      return unavailableCoverageLeaf();
-    }
-    // Ambiguous identity never feeds a histogram. An incomplete source does:
-    // the chart always plots the finite exact-token deltas it has
-    // (DELTA_HISTOGRAM_ALWAYS_VISIBLE), so `sampled` reports them and the
-    // `source_incomplete` reason keeps `complete` false. Zeroing `sampled`
-    // here made a populated chart read as "0 sampled" (empty) in coverage.
-    const trustedSampled = identityAmbiguous ? 0 : sampled;
+    const trustedSampled = identityAmbiguous ? 0 : comparable;
     const reasons: WalletDashboardComparisonCoverageReason[] = [];
     if (!params.sourceComplete) reasons.push("source_incomplete");
     if (dropped > 0) reasons.push("comparison_missing");
     if (identityAmbiguous) {
       reasons.push("identity_ambiguous");
     }
-    if (params.previewTruncated || sampled < comparable) {
+    if (params.previewTruncated) {
       reasons.push("preview_truncated");
     }
     return {
@@ -1751,20 +1633,12 @@ export function materializeComparisonCoverage(params: {
 
   return {
     markets: {
-      live: leaf("markets", "live", marketSamples.live),
-      closed: leaf("markets", "closed", marketSamples.closed),
+      live: leaf("markets", "live"),
+      closed: leaf("markets", "closed"),
     },
     positions: {
-      live: leaf(
-        "positions",
-        "live",
-        sampledPositions(params.livePositions, "live")
-      ),
-      closed: leaf(
-        "positions",
-        "closed",
-        sampledPositions(params.closedPositions, "closed")
-      ),
+      live: leaf("positions", "live"),
+      closed: leaf("positions", "closed"),
     },
     positionClassifications: visiblePositionClassifications,
   };
@@ -1826,116 +1700,8 @@ function buildOurLegs(
       ourPositionStatus,
       pnlUsdc: 0, // Internal compatibility field; public P/L uses canonical facts only.
       redemptionProceedsUsdc: 0,
-      returnFraction: ownReturnFraction(position),
-      returnWeightUsdc: round4(position.size * position.entryPrice),
     };
   });
-}
-
-/**
- * Saved per-position return as a fraction. `pnlPct` is already derived by the
- * economic read model from exact facts only (live: unrealized ÷ remaining
- * basis, closed: lifetime ÷ lifetime BUY) and is null when unknown.
- */
-function ownReturnFraction(position: ValuedExecutionPosition): number | null {
-  const pct = position.pnlPct;
-  return typeof pct === "number" && Number.isFinite(pct)
-    ? round4(pct / 100)
-    : null;
-}
-
-function round4(value: number): number {
-  return Math.round(value * 10_000) / 10_000;
-}
-
-/**
- * Target-side held return for one exact token: `(value − cost) ÷ cost` over the
- * last observed vendor cost basis. A resolved market's outcome — not a stale
- * mark — dictates the remaining value. Null (never zero) without a positive
- * observed basis and a finite value.
- */
-function targetHeldReturn(
-  leg: RawLeg,
-  rollups: ReadonlyMap<string, FillRollup>
-): { cost: number; pnl: number } | null {
-  if (leg.basisUnavailable || leg.valuationUnavailable) return null;
-  if (!Number.isFinite(leg.costBasisUsdc) || leg.costBasisUsdc <= 0) return null;
-  if (!Number.isFinite(leg.currentValueUsdc)) return null;
-  const outcome =
-    leg.marketOutcome ??
-    rollups.get(rollupKey(leg.walletAddress, leg.conditionId, leg.tokenId))
-      ?.marketOutcome;
-  const value =
-    outcome === "winner"
-      ? leg.shares
-      : outcome === "loser"
-        ? 0
-        : leg.currentValueUsdc;
-  return { cost: leg.costBasisUsdc, pnl: value - leg.costBasisUsdc };
-}
-
-/**
- * Exact same-token return comparison for one condition. Only our positions
- * with known saved economics paired with a copy-target holding the identical
- * token contribute; opposite/hedge legs and unknown economics are omitted, not
- * zeroed.
- */
-function exactTokenReturns(
-  ourLegs: readonly RawLeg[],
-  targetLegs: readonly RawLeg[],
-  rollups: ReadonlyMap<string, FillRollup>
-): {
-  ourReturnPct: number | null;
-  targetReturnPct: number | null;
-  ourWeight: number;
-  targetWeight: number;
-} {
-  const matchedOur = new Map<string, RawLeg>();
-  const matchedTarget = new Map<string, { wallet: string; cost: number; pnl: number }>();
-  for (const our of ourLegs) {
-    const weight = our.returnWeightUsdc ?? 0;
-    if (our.returnFraction == null || !(weight > 0)) continue;
-    for (const target of targetLegs) {
-      if (comparePositionIdentity(our, target).exactMatch !== true) continue;
-      const held = targetHeldReturn(target, rollups);
-      if (held === null) continue;
-      matchedOur.set(our.tokenId, our);
-      matchedTarget.set(`${target.walletAddress}:${target.tokenId}`, {
-        wallet: target.walletAddress,
-        ...held,
-      });
-    }
-  }
-  const ourWeight = [...matchedOur.values()].reduce(
-    (sum, leg) => sum + (leg.returnWeightUsdc ?? 0),
-    0
-  );
-  const ourReturnPct =
-    ourWeight > 0
-      ? round4(
-          [...matchedOur.values()].reduce(
-            (sum, leg) => sum + (leg.returnWeightUsdc ?? 0) * (leg.returnFraction ?? 0),
-            0
-          ) / ourWeight
-        )
-      : null;
-  const byWallet = new Map<string, { cost: number; pnl: number }>();
-  for (const held of matchedTarget.values()) {
-    const agg = byWallet.get(held.wallet) ?? { cost: 0, pnl: 0 };
-    agg.cost += held.cost;
-    agg.pnl += held.pnl;
-    byWallet.set(held.wallet, agg);
-  }
-  const entries = [...byWallet.values()].map((agg) => ({
-    totalBuyNotional: agg.cost,
-    returnPct: round4(agg.pnl / agg.cost),
-  }));
-  return {
-    ourReturnPct,
-    targetReturnPct: blendTargetReturns(entries),
-    ourWeight,
-    targetWeight: entries.reduce((sum, entry) => sum + entry.totalBuyNotional, 0),
-  };
 }
 
 async function readTargetLegs(params: {
@@ -2356,7 +2122,6 @@ function boundedTargetReadFromRows(
         lifecycle: leg.lifecycle === "inactive" ? "inactive" : "active",
         lastObservedAt: isoOrNull(leg.last_observed_at),
         ourPositionStatus: null,
-        marketOutcome: normalizeOutcome(leg.market_outcome ?? null),
         pnlUsdc: roundMoney(currentValueUsdc - costBasisUsdc),
         redemptionProceedsUsdc: 0,
       });
@@ -2403,22 +2168,7 @@ function groupParticipants(
   }
 
   type Line = WalletExecutionMarketGroup["lines"][number];
-  type LineWithMeta = {
-    line: Line;
-    /** Our combined buy notional on this line; weight for group blending. */
-    ourTotalBuyNotional: number;
-    /** Capital base of the exact-token pairs behind `ourReturnPct`. */
-    ourReturnWeight: number;
-    /** Capital base of the exact-token pairs behind `targetReturnPct`. */
-    targetReturnWeight: number;
-    /** Combined target buy notional across ALL targets on this line. */
-    targetTotalBuyNotional: number;
-    /** Internal: per-line our return (Modified-Dietz). Used to roll up
-     * group-level edgeGap. Not in the public contract. */
-    ourReturnPct: number | null;
-    /** Internal: per-line blended target return. Not in the public contract. */
-    targetReturnPct: number | null;
-  };
+  type LineWithMeta = { line: Line };
 
   const groupBuckets = new Map<
     string,
@@ -2452,36 +2202,21 @@ function groupParticipants(
       ? roundMoney(sumValue(targetLegs))
       : null;
 
-    const ourAgg = aggregateWalletReturn(ourLegs, rollups);
-    // EXACT_TOKEN_RETURN_GAP: cash-flow history is not complete for every
-    // wallet, so lifetime returns are never inferred from partial fills. The
-    // gap compares only exact same-token pairs on their own saved capital base.
-    const returns = exactTokenReturns(ourLegs, targetLegs, rollups);
-    const ourReturnPct = returns.ourReturnPct;
+    const ourAgg = aggregateWalletCost(ourLegs, rollups);
 
-    // Target side: per-target return, then cost-basis-weighted blend.
+    // Target side: per-target cost, summed. No return and no gap is computed here
+    // (story.5031): the copy gap of a finished market is a saved market-delta row.
     const byTargetWallet = new Map<string, RawLeg[]>();
     for (const leg of targetLegs) {
       const list = byTargetWallet.get(leg.walletAddress) ?? [];
       list.push(leg);
       byTargetWallet.set(leg.walletAddress, list);
     }
-    const targetEntries: {
-      totalBuyNotional: number;
-      returnPct: number | null;
-    }[] = [];
+    let targetTotalBuyNotional = 0;
     let targetGrossBuyNotional: number | null = 0;
     for (const tlegs of byTargetWallet.values()) {
-      const agg = aggregateWalletReturn(tlegs, rollups);
-      targetEntries.push({
-        totalBuyNotional: agg.totalBuyNotional,
-        returnPct: positionReturnPct({
-          totalBuyNotional: agg.totalBuyNotional,
-          realizedCash: agg.realizedCash,
-          currentMarkValue: agg.currentMarkValue,
-          redemptionProceeds: agg.redemptionProceeds,
-        }),
-      });
+      const agg = aggregateWalletCost(tlegs, rollups);
+      targetTotalBuyNotional += agg.totalBuyNotional;
       const hasCompleteGrossBuyRollup = tlegs.every((leg) =>
         rollups.has(rollupKey(leg.walletAddress, leg.conditionId, leg.tokenId))
       );
@@ -2490,19 +2225,8 @@ function groupParticipants(
           ? null
           : targetGrossBuyNotional + agg.grossBuyNotional;
     }
-    const targetReturnPct = returns.targetReturnPct;
-    const targetTotalBuyNotional = targetEntries.reduce(
-      (sum, e) => sum + e.totalBuyNotional,
-      0
-    );
     const hasTargetEntryFacts =
       hasTargetFacts && !targetLegs.some(leg => leg.basisUnavailable) && targetTotalBuyNotional > 0;
-
-    const { rateGapPct, sizeScaledGapUsdc } = edgeGap({
-      ourReturnPct,
-      targetReturnPct,
-      ourTotalBuyNotional: returns.ourWeight,
-    });
 
     const lineStatus: WalletExecutionMarketLineStatus = ourLegs.some(
       (leg) => leg.ourPositionStatus === "live"
@@ -2510,11 +2234,8 @@ function groupParticipants(
       ? "live"
       : "closed";
 
-    // OLD CONTRACT FIELD MAPPING — populate `edgeGapUsdc`/`edgeGapPct` from
-    // the new math (Modified-Dietz Rate gap + size-scaled $ gap). Same sign
-    // convention as the legacy formula (positive = target ahead = leak), but
-    // bounded — no more divide-by-near-zero −1.7M% values. See
-    // .context/revert-poly-markets-ui-prompt.md for rationale.
+    // `edgeGapUsdc` / `edgeGapPct` stay on the contract for one release and are
+    // always null: the gap is a saved market-delta row, never computed here.
     const line: Line = {
       conditionId,
       marketTitle: anchor.marketTitle,
@@ -2534,8 +2255,8 @@ function groupParticipants(
           : null,
       ourVwap: weightedVwap(ourLegs),
       targetVwap: weightedVwap(targetLegs),
-      edgeGapUsdc: sizeScaledGapUsdc,
-      edgeGapPct: rateGapPct,
+      edgeGapUsdc: null,
+      edgeGapPct: null,
       hedgeCount: participants.filter((p) => p.hedge !== null).length,
       participants,
       tokenComparisons,
@@ -2549,15 +2270,7 @@ function groupParticipants(
     if (bucket.eventTitle === null && eventTitle !== null) {
       bucket.eventTitle = eventTitle;
     }
-    bucket.lines.push({
-      line,
-      ourTotalBuyNotional: ourAgg.totalBuyNotional,
-      ourReturnWeight: returns.ourWeight,
-      targetReturnWeight: returns.targetWeight,
-      targetTotalBuyNotional,
-      ourReturnPct,
-      targetReturnPct,
-    });
+    bucket.lines.push({ line });
     groupBuckets.set(groupKey, bucket);
   }
 
@@ -2572,31 +2285,6 @@ function groupParticipants(
         ? "live"
         : "closed";
       const lines = sorted.map((entry) => entry.line);
-
-      // Group-level metrics: cost-basis-weighted blends of per-line returns,
-      // weighted by each line's our (resp. target) buy notional. Mirrors the
-      // single-line formula one level up.
-      const groupOurReturnPct = blendTargetReturns(
-        sorted.map((entry) => ({
-          totalBuyNotional: entry.ourReturnWeight,
-          returnPct: entry.ourReturnPct,
-        }))
-      );
-      const groupTargetReturnPct = blendTargetReturns(
-        sorted.map((entry) => ({
-          totalBuyNotional: entry.targetReturnWeight,
-          returnPct: entry.targetReturnPct,
-        }))
-      );
-      const groupOurTotalBuyNotional = sorted.reduce(
-        (sum, entry) => sum + entry.ourReturnWeight,
-        0
-      );
-      const groupGap = edgeGap({
-        ourReturnPct: groupOurReturnPct,
-        targetReturnPct: groupTargetReturnPct,
-        ourTotalBuyNotional: groupOurTotalBuyNotional,
-      });
 
       return {
         groupKey,
@@ -2619,104 +2307,45 @@ function groupParticipants(
           lines.map((line) => line.targetGrossBuyNotionalUsdc)
         ),
         pnlUsd: sumAvailableMoney(lines.flatMap(line => line.participants.filter(p => p.side === "our_wallet").map(p => p.net.pnlUsdc))),
-        edgeGapUsdc: groupGap.sizeScaledGapUsdc,
-        edgeGapPct: groupGap.rateGapPct,
+        edgeGapUsdc: null,
+        edgeGapPct: null,
         hedgeCount: lines.reduce((sum, line) => sum + line.hedgeCount, 0),
         lines,
       };
     })
-    .sort((left, right) => {
-      // Default sort: largest alpha leak first by `edgeGapUsdc` (which is now
-      // the bounded sizeScaledGapUsdc value). Null gaps sort last so
-      // unmatched markets don't crowd the head.
-      const lv = left.edgeGapUsdc;
-      const rv = right.edgeGapUsdc;
-      if (lv === null && rv === null) {
-        return (right.ourValueUsdc ?? 0) - (left.ourValueUsdc ?? 0);
-      }
-      if (lv === null) return 1;
-      if (rv === null) return -1;
-      return rv - lv;
-    });
+    .sort(
+      (left, right) =>
+        // Our exposure first, never a gap and never its sign (ABS_GAP_IS_THE_MEASURE).
+        (right.ourValueUsdc ?? 0) - (left.ourValueUsdc ?? 0) ||
+        left.groupKey.localeCompare(right.groupKey)
+    );
 }
 
 /**
- * Sum (totalBuyNotional, currentMarkValue, grossBuyNotional) across a
- * wallet's legs in one condition. See SINGLE_BASIS_SNAPSHOT_COST in the
- * module header for the rationale.
+ * Sum (totalBuyNotional, grossBuyNotional) across a wallet's legs in one
+ * condition. It returns no return path: a copy gap is a saved market-delta row
+ * (story.5031). See SINGLE_BASIS_SNAPSHOT_COST in the module header.
  *
- * - `totalBuyNotional` = Σ snapshot.cost_basis_usdc. Canonical "cost" for
- *   P/L, return %, and the Markets-table "Entry" column. Vendor-FIFO
- *   allocated to currently held shares; correctly handles negRisk merges
- *   and partial redemptions.
- * - `currentMarkValue` = Σ snapshot.current_value_usdc. Mark-to-market of
- *   currently held shares.
+ * - `totalBuyNotional` = Σ snapshot.cost_basis_usdc. Canonical "cost" for the
+ *   Markets-table "Entry" column. Vendor-FIFO allocated to currently held
+ *   shares; correctly handles negRisk merges and partial redemptions.
  * - `grossBuyNotional` = Σ poly_trader_fills BUY size_usdc. Lifetime BUY
- *   activity — exposed for callers that want to surface it in a separate
- *   labeled column. NEVER use this as a P/L denominator; it includes
- *   capital recovered via merges/SELLs that aren't tracked as cash flows
- *   yet.
- *
- * `realizedCash` (SELL proceeds from fills) is no longer returned: see
- * module header — partial inclusion of cash flows misranks wallet classes.
+ *   activity, exposed in a separate labeled column. NEVER a P/L denominator.
  */
-function aggregateWalletReturn(
+function aggregateWalletCost(
   legs: readonly RawLeg[],
   rollups: ReadonlyMap<string, FillRollup>
-): {
-  totalBuyNotional: number;
-  realizedCash: number;
-  currentMarkValue: number;
-  redemptionProceeds: number;
-  grossBuyNotional: number;
-} {
-  if (legs.length === 0) {
-    return {
-      totalBuyNotional: 0,
-      realizedCash: 0,
-      currentMarkValue: 0,
-      redemptionProceeds: 0,
-      grossBuyNotional: 0,
-    };
-  }
-  let rollupNotional = 0;
-  let realizedCash = 0;
+): { totalBuyNotional: number; grossBuyNotional: number } {
+  let grossBuyNotional = 0;
+  let totalBuyNotional = 0;
   for (const leg of legs) {
+    totalBuyNotional += leg.costBasisUsdc;
     const r = rollups.get(
       rollupKey(leg.walletAddress, leg.conditionId, leg.tokenId)
     );
-    if (r === undefined) continue;
-    rollupNotional += r.totalBuyNotional;
-    realizedCash += r.realizedCash;
+    if (r !== undefined) grossBuyNotional += r.totalBuyNotional;
   }
-  const currentMarkValue = legs.reduce(
-    (sum, leg) => sum + leg.currentValueUsdc,
-    0
-  );
-  const snapshotCostBasis = legs.reduce(
-    (sum, leg) => sum + leg.costBasisUsdc,
-    0
-  );
-  const redemptionProceeds = legs.reduce(
-    (sum, leg) => sum + leg.redemptionProceedsUsdc,
-    0
-  );
-  // SINGLE_BASIS_SNAPSHOT_COST: totalBuyNotional is Σ snapshot.cost_basis
-  // on currently held shares only (Polymarket vendor-FIFO; post-merge,
-  // post-redemption). Earlier `max(rollupNotional, snapshotCostBasis)`
-  // policy inflated market-maker entries 10× — every BUY fill counted,
-  // even on shares merged back to USDC via NegRiskAdapter seconds later
-  // (swisstony's canonical $36k rollup vs $3,200 snapshot on a single
-  // market). Rollup BUY remains exposed as `grossBuyNotional` for any
-  // caller that wants lifetime-volume visibility, but never as the
-  // P/L denominator.
-  return {
-    totalBuyNotional: snapshotCostBasis,
-    realizedCash,
-    currentMarkValue,
-    redemptionProceeds,
-    grossBuyNotional: rollupNotional,
-  };
+  return { totalBuyNotional, grossBuyNotional };
 }
 
 // Per-condition: pivot one row per (wallet) with primary + optional hedge legs.

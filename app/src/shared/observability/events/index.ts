@@ -117,6 +117,8 @@ export const EVENT_NAMES = {
 		"feature.poly_account.recent_attempts.complete",
 	POLY_ACCOUNT_TARGET_POSITIONS_COMPLETE:
 		"feature.poly_research.target_positions.complete",
+	POLY_ACCOUNT_MARKET_DELTAS_COMPLETE:
+		"feature.poly_account.market_deltas.complete",
 	POLY_COPY_TRADE_ORDERS_COMPLETE: "feature.poly_copy_trade.orders.complete",
 	POLY_WALLET_REFRESH_COMPLETE: "feature.poly_wallet_refresh.complete",
 	POLY_WALLET_DASHBOARD_COMPLETE: "feature.poly_wallet_dashboard.complete",
