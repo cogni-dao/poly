@@ -75,6 +75,8 @@ export interface TraderObservationJobDeps {
   readEconomicSettlement?: EconomicSettlementReader;
   /** Off-render Polygon reads persisted for DB-only dashboard GETs. */
   refreshBalanceFacts?: () => Promise<void>;
+  /** ACCOUNT_FACTS_NEVER_GATED (bug.5083): `"tenant_only"` observes the node's own tenant wallets only. */
+  scope?: "all" | "tenant_only";
   logger: LoggerPort;
   metrics: MetricsPort;
   pollMs?: number;
@@ -105,6 +107,7 @@ export function startTraderObservationJob(
       event: "poly.trader.observe",
       phase: "job_start",
       poll_ms: pollMs,
+      scope: deps.scope ?? "all",
     },
     "trader observation job starting"
   );
