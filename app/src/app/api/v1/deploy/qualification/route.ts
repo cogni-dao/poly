@@ -14,6 +14,7 @@ import {
 import { getCurrentTraceId, withRootSpan } from "@/bootstrap/otel";
 import { qualificationOperation } from "@/contracts/deploy.qualification.v1.contract";
 import { QualificationError } from "@/features/deploy-qualification/challenge";
+import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 import {
 	createRequestContext,
 	httpRequestDurationMs,
@@ -97,15 +98,16 @@ export async function POST(request: NextRequest) {
 	} catch (error) {
 		if (!request.body?.locked) void request.body?.cancel().catch(() => {});
 		const known = error instanceof QualificationError;
-		ctx.log.warn(
-			{ error: known ? error.code : "qualification_failed" },
-			"deploy.qualification.failed",
-		);
+		// The app role refused a connection (SQLSTATE 53300): a bounded budget
+		// verdict, distinct from a generic failure so a park names its cause.
+		const code = known
+			? error.code
+			: isDbCapacityError(error)
+				? "qualification_db_budget_exhausted"
+				: "qualification_failed";
+		ctx.log.warn({ error: code }, "deploy.qualification.failed");
 		responseStatus = known ? error.status : 503;
-		return NextResponse.json(
-			{ error: known ? error.code : "qualification_failed" },
-			{ status: responseStatus },
-		);
+		return NextResponse.json({ error: code }, { status: responseStatus });
 	} finally {
 		// One envelope covers early auth failure, initialization timeout and output.
 		const durationMs = performance.now() - start;

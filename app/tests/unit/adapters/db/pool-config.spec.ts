@@ -50,6 +50,22 @@ describe("app runtime pool configuration", () => {
     );
   });
 
+  it("idle timeout: 2 s only where the app role is tight; an explicit override wins (bug.5093)", async () => {
+    const { appPoolIdleTimeoutSeconds } = await import(
+      "@/adapters/server/db/drizzle.client"
+    );
+    expect(appPoolIdleTimeoutSeconds({ DEPLOY_ENVIRONMENT: "candidate-a" })).toBe(2);
+    expect(appPoolIdleTimeoutSeconds({ DEPLOY_ENVIRONMENT: "preview" })).toBe(2);
+    expect(appPoolIdleTimeoutSeconds({ DEPLOY_ENVIRONMENT: "production" })).toBeUndefined();
+    expect(appPoolIdleTimeoutSeconds({})).toBeUndefined();
+    expect(
+      appPoolIdleTimeoutSeconds({
+        DEPLOY_ENVIRONMENT: "production",
+        DB_POOL_IDLE_TIMEOUT_SECONDS: 5,
+      })
+    ).toBe(5);
+  });
+
   it("leaves service/read unset (no injected limits), defaults the pod budget to 3, and carries injected values verbatim", () => {
     const schema = serverSchema.pick({
       DB_POOL_MAX: true,

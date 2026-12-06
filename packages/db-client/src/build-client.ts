@@ -17,8 +17,10 @@
  *     3. service-read pool (app_service, BYPASSRLS) — `DB_READ_POOL_MAX`,  shared-tier default 1,  application_name `cogni_service_read` (dashboard/research reads)
  *   Release qualification may own ONE transient app-role backend per process,
  *   closed on its action deadline/finally. With the default app pool of 1,
- *   blue + green each holding a qualification connection use 4 app backends,
- *   within the dedicated app-role ceiling of 4. It never closes shared pools.
+ *   the app role is CONNECTION LIMIT 2 on candidate-a/preview (operator profile
+ *   dedicated-high-throughput-v1), so blue's pool (1) + green's qualification
+ *   backend (1) leave no slack: the app pool therefore idles out after seconds
+ *   (bug.5093). It never closes shared pools.
  *   Plus ONE dedicated leader-election connection (task.5016) outside these
  *   pools: a `max: 1` postgres-js client pinned via `reserve()` holding the
  *   session-level job-runner advisory lock, application_name
@@ -58,6 +60,12 @@ export const DEFAULT_POOL_MAX = 1;
 export interface BuildClientOptions {
   /** Max connections for this pool (postgres-js `max`). Defaults to {@link DEFAULT_POOL_MAX}. */
   max?: number;
+  /**
+   * Seconds an idle backend is kept before postgres-js closes it (default 20). A short
+   * value returns the role slot soon after a burst, so a role with one spare slot (app
+   * role limit 2 on candidate-a/preview, bug.5093) is not held by an idle pool.
+   */
+  idleTimeoutSeconds?: number;
   /** Optional native limits for an action-owned client; existing pools keep defaults. */
   connectTimeoutSeconds?: number;
   statementTimeoutMs?: number;
@@ -70,7 +78,7 @@ export function buildClient(
 ) {
   const client = postgres(connectionString, {
     max: options.max ?? DEFAULT_POOL_MAX,
-    idle_timeout: 20,
+    idle_timeout: options.idleTimeoutSeconds ?? 20,
     connect_timeout: options.connectTimeoutSeconds ?? 10,
     connection: {
       application_name: applicationName,

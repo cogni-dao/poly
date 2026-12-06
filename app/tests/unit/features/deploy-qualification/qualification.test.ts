@@ -1377,6 +1377,19 @@ describe("whole qualification lifetime including disposal", () => {
   });
 });
 
+it("answers a role connection refusal (53300) with a bounded budget code, not qualification_failed", async () => {
+  vi.useFakeTimers({ now });
+  const { deps } = rig();
+  const refusal = Object.assign(new Error('too many connections for role "app_poly"'), { code: "53300" });
+  try {
+    const response = await deadlineRoute({
+      ...deps, checkFixture: async () => { throw new Error("Failed query", { cause: refusal }); }, dispose: async () => {},
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "qualification_db_budget_exhausted" });
+  } finally { vi.useRealTimers(); }
+});
+
 it("fences response serialization immediately before any successful publication", async () => {
   vi.useFakeTimers({ now });
   const { deps } = rig();
