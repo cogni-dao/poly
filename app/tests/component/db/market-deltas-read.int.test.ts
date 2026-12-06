@@ -66,6 +66,7 @@ const TARGET_1 = hex40();
 const TARGET_2 = hex40();
 const RUN_A = randomUUID();
 const RUN_TARGET_1 = randomUUID();
+const OLD_WALLET = hex40();
 const RUN_B = randomUUID();
 const RUN_TARGET_B = randomUUID();
 const tag = randomUUID().slice(0, 8);
@@ -241,9 +242,10 @@ describe("poly.account.market-deltas.v1 over saved rows", () => {
 				}),
 			),
 			// Outside 1W, inside ALL.
+			// A replaced funder wallet that never has a run: only the ALL window reaches it.
 			makeRow({
 				account: ACCOUNT_A,
-				ourWallet: WALLET_A,
+				ourWallet: OLD_WALLET,
 				targetWallet: TARGET_1,
 				market: markets.old,
 				finishedAt: new Date(NOW - 40 * DAY),

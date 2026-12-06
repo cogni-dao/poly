@@ -373,7 +373,7 @@ export function marketDeltaRowsSelect(args: {
 	const order =
 		args.sort === "finished_at"
 			? sql`finished_at DESC, target_wallet ASC, market ASC, our_wallet ASC`
-			: sql`abs_gap_pct DESC NULLS LAST, target_wallet ASC, market ASC, our_wallet ASC`;
+			: sql`poly_market_delta_rows.abs_gap_pct DESC NULLS LAST, target_wallet ASC, market ASC, our_wallet ASC`;
 	return sql`
 		SELECT
 			market, our_wallet, target_wallet, finished_at,
@@ -427,21 +427,26 @@ function legsSelect(
 	`;
 }
 
-function runsSelect(accountId: string, targetWallet: string | undefined): SQL {
-	const target = targetWallet
-		? sql`AND target_wallet = ${targetWallet}`
-		: sql``;
+/**
+ * The newest complete run of every wallet behind the rows of the SAME window the rows and the
+ * aggregate cover (`baseWhere`). A wallet that only appears outside the window (a paused target,
+ * a replaced funder) must not make the reading permanently unavailable.
+ */
+export function marketDeltaRunsSelect(
+	accountId: string,
+	window: { start: Date | null; end: Date },
+	targetWallet: string | undefined,
+): SQL {
+	const where = baseWhere(accountId, window, targetWallet);
 	return sql`
 		WITH wallets AS (
 			SELECT DISTINCT our_wallet AS wallet_address, 'ours'::text AS role
 			FROM poly_market_delta_rows
-			WHERE billing_account_id = ${accountId}
-				AND calculator_version = ${POLY_MARKET_DELTAS_CALCULATOR_VERSION} ${target}
+			WHERE ${where}
 			UNION
 			SELECT DISTINCT target_wallet, 'target'::text
 			FROM poly_market_delta_rows
-			WHERE billing_account_id = ${accountId}
-				AND calculator_version = ${POLY_MARKET_DELTAS_CALCULATOR_VERSION} ${target}
+			WHERE ${where}
 		)
 		SELECT w.wallet_address, w.role, r.id AS run_id, r.ended_at
 		FROM wallets w
@@ -591,7 +596,9 @@ export async function getMarketDeltasForAccount(
 		: null;
 
 	const runs = rowsOf<RawRunRow>(
-		await tx.execute(runsSelect(accountId, query.target_wallet)),
+		await tx.execute(
+			marketDeltaRunsSelect(accountId, window, query.target_wallet),
+		),
 	);
 
 	const last = pageRows.at(-1);

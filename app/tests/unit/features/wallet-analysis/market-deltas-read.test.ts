@@ -16,6 +16,7 @@ import {
 	encodeMarketDeltaCursor,
 	InvalidMarketDeltaCursorError,
 	marketDeltaRowsSelect,
+	marketDeltaRunsSelect,
 	marketDeltasAggregateSelect,
 	marketDeltaWindow,
 } from "@/features/wallet-analysis/server/market-deltas-read";
@@ -285,7 +286,7 @@ describe("SQL the reads send", () => {
 			}),
 		);
 		expect(byGap.sql).toContain(
-			"ORDER BY abs_gap_pct DESC NULLS LAST, target_wallet ASC, market ASC, our_wallet ASC",
+			"ORDER BY poly_market_delta_rows.abs_gap_pct DESC NULLS LAST, target_wallet ASC, market ASC, our_wallet ASC",
 		);
 		expect(byGap.params).toContain(26); // limit + 1 probe
 		const byTime = rendered(
@@ -339,6 +340,39 @@ describe("SQL the reads send", () => {
 		).sql;
 		expect(tail).toContain("abs_gap_pct IS NULL AND");
 		expect(tail).not.toContain("abs_gap_pct < $");
+	});
+
+	it("ORDER BY names the table column, never the text output alias of the same name (17 of 29 rows bug)", () => {
+		const { sql: text } = rendered(
+			marketDeltaRowsSelect({
+				accountId: ACCOUNT,
+				window: WINDOW,
+				targetWallet: undefined,
+				sort: "abs_gap",
+				cursor: null,
+				limit: 25,
+			}),
+		);
+		expect(text).toContain("abs_gap_pct::text AS abs_gap_pct");
+		const order = text.slice(text.indexOf("ORDER BY"));
+		expect(order).not.toMatch(/ORDER BY abs_gap_pct/);
+		expect(order).toContain(
+			"poly_market_delta_rows.abs_gap_pct DESC NULLS LAST",
+		);
+	});
+
+	it("freshness covers only the wallets of the rows in the same window", () => {
+		const windowed = rendered(marketDeltaRunsSelect(ACCOUNT, WINDOW, TARGET));
+		// Both wallet lists carry the rows' own predicate: account, version, window and target.
+		expect(windowed.sql.match(/finished_at < \$/g)).toHaveLength(2);
+		expect(windowed.sql.match(/finished_at >= \$/g)).toHaveLength(2);
+		expect(windowed.sql.match(/target_wallet = \$/g)).toHaveLength(2);
+		expect(windowed.params).toContain(WINDOW.start.toISOString());
+		const all = rendered(
+			marketDeltaRunsSelect(ACCOUNT, { start: null, end: NOW }, undefined),
+		);
+		expect(all.sql).not.toContain("finished_at >=");
+		expect(all.sql).toContain("finished_at < $");
 	});
 
 	it("never writes", () => {
