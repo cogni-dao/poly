@@ -20,10 +20,38 @@ import {
 } from "@/features/paper-accounts";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { serverEnv } from "@/shared/env";
+import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 
 // One transient app-role backend per process, including concurrent capability replays.
-// Default app pool 1 + qualification 1; blue/green together stay within app role 4.
+// Real budget (bug.5093): the app role is CONNECTION LIMIT 2 on candidate-a/preview
+// (operator profile dedicated-high-throughput-v1), NOT 4. Blue's pool holds up to 1, so a
+// green process may hold exactly ONE app backend while qualifying: this one. The container
+// app pool (DB_POOL_MAX default 1) is lazy and idle-closes after 20s, and a non-leader
+// green never starts background jobs, so it holds none; the qualification backend is the
+// only one green opens. There is zero slack, so a refusal (SQLSTATE 53300) while the first
+// connection is being established is retried until shortly before the action deadline
+// (blue's transient backend or a just-closed prior qualification backend releases), then
+// surfaces as qualification_db_budget_exhausted (see the route), never a generic failure.
 let qualificationConnectionInUse = false;
+
+const CAPACITY_RETRY_DELAY_MS = 250;
+// Leave room for the route to publish a bounded 503 before the 19s deadline fires.
+const CAPACITY_RETRY_RESERVE_MS = 2000;
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal.reason);
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal.addEventListener("abort", onAbort, { once: true });
+		if (signal.aborted) onAbort();
+	});
+}
 
 export function resolveQualificationDependencies(
 	fixture: QualificationFixture,
@@ -61,11 +89,35 @@ export function resolveQualificationDependencies(
 		void close().catch(() => {});
 	};
 	signal.addEventListener("abort", abort, { once: true });
-	const scoped = <T>(
+	const scoped = async <T>(
 		fn: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>,
-	) => {
-		signal.throwIfAborted();
-		return withTenantScope(db, actor, fn, lifetime);
+	): Promise<T> => {
+		for (;;) {
+			signal.throwIfAborted();
+			let entered = false;
+			try {
+				return await withTenantScope(
+					db,
+					actor,
+					(tx) => {
+						entered = true;
+						return fn(tx);
+					},
+					lifetime,
+				);
+			} catch (error) {
+				// Only a refusal before the body ran (connection establishment) is
+				// retried; the single owned backend can't be refused once established.
+				if (
+					entered ||
+					!isDbCapacityError(error) ||
+					Date.now() + CAPACITY_RETRY_DELAY_MS >=
+						deadlineAt - CAPACITY_RETRY_RESERVE_MS
+				)
+					throw error;
+				await pause(CAPACITY_RETRY_DELAY_MS, signal);
+			}
+		}
 	};
 	const resolveExecutionVenue = (accountId: string) =>
 		scoped((tx) => createExecutionVenueResolver({ db: tx })(accountId));
