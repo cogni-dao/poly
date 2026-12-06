@@ -692,6 +692,12 @@ export class PolymarketDataApiClient {
   }> {
     assertWallet(wallet);
     params.signal?.throwIfAborted();
+    if ((params.start === undefined) !== (params.end === undefined)) {
+      // A lone bound would silently give an unbounded read.
+      throw new PolyDataApiPositionsV2Error(
+        "start and end must be sent together"
+      );
+    }
     const url = new URL("/v2/positions", this.baseUrl);
     url.searchParams.set("user", wallet);
     url.searchParams.set("status", params.status);

@@ -130,6 +130,8 @@ class FakeStore implements MarketDeltaStore {
 	pairs: MarketDeltaPair[] = [PAIR];
 	active = 0;
 	writes = 0;
+	/** Wallets whose `writeWallet` throws, the way a 22003 or a 57014 does. */
+	failWriteFor = new Set<string>();
 	private async call<R>(fn: () => R): Promise<R> {
 		this.active += 1;
 		try {
@@ -220,6 +222,9 @@ class FakeStore implements MarketDeltaStore {
 	}
 	writeWallet(write: Parameters<MarketDeltaStore["writeWallet"]>[0]) {
 		return this.call(() => {
+			if (this.failWriteFor.has(write.walletAddress)) {
+				throw new Error("numeric field overflow");
+			}
 			this.writes += 1;
 			const put = (l: LegUpsert) =>
 				this.legs.set(legKey(l) + write.walletAddress, {
@@ -681,8 +686,8 @@ describe("market-delta writer tick", () => {
 		s.dataApi.books.set(T, rows);
 		for (let i = 1; i <= 3; i += 1)
 			s.gamma.markets.set(COND(i), gammaMarket(i));
-		// A budget of two legs per tick: the hourly walk reads one, so each tick adds slices only until it has read a second.
-		const lim = { backfillDays: 30, backfillLegBudget: 2 };
+		// A budget of one backfill leg per tick: each tick walks slices only until a slice has returned a leg.
+		const lim = { backfillDays: 30, backfillLegBudget: 1 };
 		await s.tick(lim);
 		let markers = s.store.runs
 			.filter((r) => r.walletAddress === T)
@@ -713,5 +718,77 @@ describe("market-delta writer tick", () => {
 			reason: null,
 		});
 		expect(s.store.rows.size).toBe(3);
+	});
+
+	it("counts only backfill-slice legs against the budget, so a large hourly book cannot starve the backfill", async () => {
+		const s = setup();
+		s.dataApi.books.set(O, []);
+		// Hourly legs (CLOSED 2-4 d, REDEEMABLE 5 d) number 4, above the budget of 1; backfill legs sit at 14 d and 25 d.
+		s.dataApi.books.set(T, [
+			closedRow(T, 1, { last_event_at: ago(2 * DAY) }),
+			closedRow(T, 2, { last_event_at: ago(3 * DAY) }),
+			closedRow(T, 3, { last_event_at: ago(4 * DAY) }),
+			redeemableRow(T, 4, { last_event_at: ago(5 * DAY) }),
+			closedRow(T, 5, { last_event_at: ago(14 * DAY) }),
+			closedRow(T, 6, { last_event_at: ago(25 * DAY) }),
+		]);
+		for (let i = 1; i <= 6; i += 1)
+			s.gamma.markets.set(COND(i), gammaMarket(i));
+		const lim = { backfillDays: 30, backfillLegBudget: 1 };
+		const cursors: number[] = [];
+		for (let i = 0; i < 12; i += 1) {
+			await s.tick(lim);
+			const last = s.store.runs.filter((r) => r.walletAddress === T).at(-1);
+			if (last?.complete) break;
+			cursors.push(Number(last?.reason?.split(":")[1]));
+			s.advance(HOUR + 10 * 60_000);
+		}
+		// The cursor advanced on the very first tick although the hourly legs (4) exceed the budget (1).
+		expect(cursors.length).toBeGreaterThan(0);
+		expect(cursors[0]).toBeLessThan(Math.floor(NOW / 1000));
+		expect(new Set(cursors).size).toBe(cursors.length);
+		expect(
+			s.store.runs.filter((r) => r.walletAddress === T).at(-1),
+		).toMatchObject({ complete: true, reason: null });
+		expect(s.store.rows.size).toBe(6);
+	});
+
+	it("bounds money at numeric(20,8): an oversize value is an invalid row, not a thrown write", async () => {
+		const s = setup();
+		seedBooks(s);
+		// 5e12 of realized P&L at 100% gives a 5e12 cost: above 1e12, so the row is refused.
+		s.dataApi.books.set(T, [
+			closedRow(T, 1, { realized_pnl: 5e12, percent_realized_pnl: 100 }),
+			redeemableRow(T, 2, { realized_pnl: 0 }),
+		]);
+		const result = await s.tick();
+		expect(result.wallets.find((w) => w.wallet === O)?.invalidRows).toBe(1);
+		expect([...s.store.rows.values()].map((r) => r.market)).toEqual(["ev-2"]);
+		expect(result.wallets.every((w) => w.complete)).toBe(true);
+	});
+
+	it("records write_failed for a wallet whose write throws and still writes the next wallet", async () => {
+		const s = setup();
+		seedBooks(s);
+		s.store.failWriteFor.add(T);
+		const result = await s.tick();
+		const failed = s.store.runs.find((r) => r.walletAddress === T);
+		expect(failed).toMatchObject({
+			complete: false,
+			reason: "write_failed",
+			changedLegs: 0,
+			changedRows: 0,
+		});
+		const other = s.store.runs.find((r) => r.walletAddress === O);
+		expect(other).toBeDefined();
+		expect(result.wallets).toHaveLength(2);
+		expect(result.wallets.find((w) => w.wallet === T)).toMatchObject({
+			complete: false,
+			reason: "write_failed",
+		});
+		expect(s.lines.some((l) => l.phase === "write_failed")).toBe(true);
+		expect(s.lines.find((l) => l.phase === "tick")).toMatchObject({
+			wallets: 2,
+		});
 	});
 });

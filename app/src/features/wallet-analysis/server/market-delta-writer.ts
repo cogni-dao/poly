@@ -323,28 +323,31 @@ const defaultSleep = (ms: number): Promise<void> =>
 		timer.unref?.();
 	});
 
+/** numeric(20,8) holds |v| < 1e12; the pct columns are numeric(24,8) and hold |v| < 1e16. */
+const USDC_BOUND = 1e12;
+const PCT_BOUND = 1e16;
+
 function isRowShapeValid(row: RowUpsert): boolean {
-	const finite = (v: number | null): boolean =>
-		v === null || (Number.isFinite(v) && Math.abs(v) < 1e15);
-	const nonNegative = (v: number): boolean =>
-		Number.isFinite(v) && v >= 0 && v < 1e15;
+	const bounded = (v: number | null, bound: number): boolean =>
+		v === null || (Number.isFinite(v) && Math.abs(v) < bound);
+	const nonNegativeUsdc = (v: number): boolean =>
+		Number.isFinite(v) && v >= 0 && v < USDC_BOUND;
 	return (
 		row.ourLegs >= 0 &&
 		row.targetLegs > 0 &&
-		nonNegative(row.ourCostUsdc) &&
-		nonNegative(row.targetCostUsdc) &&
-		nonNegative(row.ourFeesUsdc) &&
-		nonNegative(row.targetFeesUsdc) &&
+		nonNegativeUsdc(row.ourCostUsdc) &&
+		nonNegativeUsdc(row.targetCostUsdc) &&
+		nonNegativeUsdc(row.ourFeesUsdc) &&
+		nonNegativeUsdc(row.targetFeesUsdc) &&
 		row.targetCostUsdc > 0 &&
 		row.targetReturnPct !== null &&
+		[row.ourPnlUsdc, row.targetPnlUsdc].every((v) => bounded(v, USDC_BOUND)) &&
 		[
-			row.ourPnlUsdc,
-			row.targetPnlUsdc,
 			row.ourReturnPct,
 			row.targetReturnPct,
 			row.signedGapPct,
 			row.absGapPct,
-		].every(finite) &&
+		].every((v) => bounded(v, PCT_BOUND)) &&
 		row.entered === row.ourCostUsdc > 0
 	);
 }
@@ -562,7 +565,6 @@ export async function runMarketDeltaRefreshTick(
 			},
 		];
 		walk.windowStartSec = Math.min(...hourly.map((u) => u.startSec));
-		let legCount = 0;
 		for (const unit of hourly) {
 			const result = await walkUnit(wallet, unit);
 			walk.pages += result.pages;
@@ -571,14 +573,16 @@ export async function runMarketDeltaRefreshTick(
 				return walk;
 			}
 			walk.units.push(result);
-			legCount += result.legs.size;
 		}
 		// One-time CLOSED backfill, newest slice first, bounded per tick and resumable.
+		// The budget counts backfill-slice legs only: the hourly walks of a large book
+		// (RN1 is about 24k legs) must never starve the backfill.
+		let backfillLegs = 0;
 		let cursor = cursorBefore;
 		while (
 			!backfillDone &&
 			cursor !== null &&
-			legCount < limits.backfillLegBudget &&
+			backfillLegs < limits.backfillLegBudget &&
 			!overDeadline()
 		) {
 			if (cursor <= horizonSec) {
@@ -602,7 +606,7 @@ export async function runMarketDeltaRefreshTick(
 			if (!result.ok) break;
 			walk.units.push(result);
 			walk.windowStartSec = Math.min(walk.windowStartSec, sliceStart);
-			legCount += result.legs.size;
+			backfillLegs += result.legs.size;
 			cursor = sliceStart;
 			if (cursor <= horizonSec) backfillDone = true;
 		}
@@ -1080,15 +1084,44 @@ export async function runMarketDeltaRefreshTick(
 		}
 		const changedLegs = legUpserts.length + legSettleUpdates.length;
 		const run = finishRun(complete, reason, changedLegs, rows.length);
-		await deps.store.writeWallet({
-			run,
-			runId,
-			walletAddress: wallet,
-			legUpserts,
-			legSettleUpdates,
-			legDeletes,
-			rows,
-		});
+		try {
+			await deps.store.writeWallet({
+				run,
+				runId,
+				walletAddress: wallet,
+				legUpserts,
+				legSettleUpdates,
+				legDeletes,
+				rows,
+			});
+		} catch (err) {
+			// One wallet's failed write (22003, FK race, 57014) must not abort the tick.
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+					phase: "write_failed",
+					wallet,
+					...safeErrorDimensions(err),
+				},
+				"market-delta wallet write failed",
+			);
+			const failed = finishRun(false, "write_failed", 0, 0);
+			try {
+				await deps.store.writeRunOnly(failed);
+			} catch (runErr) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "write_failed_run_unrecorded",
+						wallet,
+						...safeErrorDimensions(runErr),
+					},
+					"market-delta failed-run record write failed",
+				);
+			}
+			results.push(summary(failed));
+			continue;
+		}
 		results.push({ ...summary(run), invalidRows });
 		try {
 			await deps.store.deleteExpiredLegs(
