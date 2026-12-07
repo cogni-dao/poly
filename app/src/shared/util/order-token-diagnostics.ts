@@ -12,8 +12,8 @@ export function summarizeOrderTokens<T>(rows: readonly T[], tokenOf: (row: T) =>
   const sampleSize = Math.min(rows.length, ORDER_TOKEN_SAMPLE_LIMIT);
   const tokens = new Set<string>();
   let malformed = 0;
-  for (let i = 0; i < sampleSize; i++) {
-    const token = diagnosticTokenId(tokenOf(rows[i]));
+  for (const row of rows.slice(0, sampleSize)) {
+    const token = diagnosticTokenId(tokenOf(row));
     if (token === null) malformed++;
     else tokens.add(token);
   }
