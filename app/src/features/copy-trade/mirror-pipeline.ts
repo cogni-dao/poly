@@ -25,6 +25,7 @@
  * @public
  */
 
+import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
 import {
   clientOrderIdFor,
   type LoggerPort,
@@ -534,7 +535,7 @@ async function processFill(
 	let log = parentLog.child({
 		lag_ms_total,
 		order_identity_policy: "tenant_target_market_exact_token",
-		fill_token_id: fill.attributes.asset,
+		fill_token_id: diagnosticTokenId(fill.attributes.asset),
 		...decisionBase.lineage,
 	});
   const portfolioValues = await fetchDecisionPortfolioValues({
@@ -875,8 +876,8 @@ async function processFill(
     billing_account_id: deps.target.billing_account_id,
     target_id: deps.target.target_id, market_id: fill.market_id,
     fill_id: fill.fill_id, client_order_id,
-    token_scope: "exact_token", requested_token_id: plan.intent.attributes?.token_id,
-    matched_count: open.length, matched_token_ids: [...new Set(open.map(row => row.token_id))],
+    token_scope: "exact_token", requested_token_id: diagnosticTokenId(plan.intent.attributes?.token_id),
+    ...summarizeOrderTokens(open, row => row.token_id),
     stale,
   }, "mirror pipeline: exact-token resting and stale lookup completed");
   if (open.length > 0) {
@@ -1813,8 +1814,8 @@ async function cancelOpenMirrorOrders(args: {
     billing_account_id: deps.target.billing_account_id, target_id: deps.target.target_id,
     market_id: fill.market_id, fill_id: fill.fill_id, reason,
     token_scope: reason === "multi_target_position_gap_unsupported" ? "market_safety_cleanup" : "exact_token",
-    requested_token_id: args.token_id ?? null,
-    matched_count: open.length, matched_token_ids: [...new Set(open.map(row => row.token_id))],
+    requested_token_id: diagnosticTokenId(args.token_id),
+    ...summarizeOrderTokens(open, row => row.token_id),
   }, "mirror pipeline: cancellation lookup completed");
   for (const row of open) {
     if (row.order_id === null) continue;
@@ -1839,7 +1840,7 @@ async function cancelOpenMirrorOrders(args: {
           client_order_id: row.client_order_id,
           order_id: row.order_id,
           token_id: row.token_id,
-          requested_token_id: args.token_id ?? null,
+          requested_token_id: diagnosticTokenId(args.token_id),
           market_id: row.market_id,
           reason,
         },

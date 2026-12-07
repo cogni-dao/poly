@@ -4,7 +4,8 @@
 /**
  * Module: `@features/trading/order-ledger`
  * Purpose: Drizzle-backed `OrderLedger` adapter. Reads + writes `poly_copy_trade_fills` + `poly_copy_trade_decisions`. Every placement path (agent tool, mirror-coordinator, future WS ingester) reads + writes through this adapter. The canonical per-tenant entry point is `OrderLedger.forTenant(ctx)` (bug.5022) — returns a `TenantOrderLedger` whose every method runs inside `withTenantScope(appDb, ctx.created_by_user_id, ...)` so Postgres RLS on `poly_copy_trade_{fills,decisions}` becomes the runtime backstop. Legacy root methods that still take explicit tenant args (e.g. the deprecated `snapshotState(target_id, billing_account_id)`) carry the same defensive `eq(billingAccountId, ...)` filter inside the query, fixing the pre-bug.5022 cross-tenant leak.
- * Scope: Drizzle queries only. Does not build a DB client (caller injects); does not import from `adapters/server/*` (layer boundary); does not know about copy-trade or wallet-watch (TRADING_IS_GENERIC).
+ * Scope: Drizzle queries only. Does not build a DB client (caller injects); does not import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
+import from `adapters/server/*` (layer boundary); does not know about copy-trade or wallet-watch (TRADING_IS_GENERIC).
  * Invariants:
  *   - TRADING_IS_GENERIC — no imports from `features/copy-trade/` or `features/wallet-watch/`.
  *   - FAIL_CLOSED_ON_SNAPSHOT_READ — `snapshotState` returns zeroes/empty arrays on any DB error and logs at `warn`. Never throws. (bug.0438 dropped the kill-switch read; only cap counters + dedup keys remain.)
@@ -27,7 +28,7 @@ import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-
 import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
 import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
-import { EVENT_NAMES } from "@cogni/node-shared/observability/events";
+import { EVENT_NAMES } from "@/shared/observability/events";
 import {
   polyAlgorithmInputSnapshots,
   polyCopyTradeDecisions,
@@ -780,8 +781,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE, phase: "ledger_lookup_completed",
       billing_account_id: args.billing_account_id, target_id: args.target_id, market_id: args.market_id,
       token_scope: args.token_id === undefined ? "market_safety_cleanup" : "exact_token",
-      requested_token_id: args.token_id ?? null, matched_count: rows.length,
-      matched_token_ids: [...new Set(rows.map(row => row.tokenId))],
+      requested_token_id: diagnosticTokenId(args.token_id), ...summarizeOrderTokens(rows, row => row.tokenId),
     }, "order-ledger: active resting identity lookup completed");
     return rows.map(
       (r: {
