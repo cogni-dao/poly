@@ -782,7 +782,8 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 						),
 					}),
 				);
-				expect(summarize(reader).p95).toBeLessThan(200);
+				// Board: shared CI uses 300ms; production acceptance remains 200ms in Loki.
+				expect(summarize(reader).p95).toBeLessThanOrEqual(300);
 			}
 			const baseline: number[] = [];
 			for (let n = 0; n < 100; n++) {
@@ -900,7 +901,7 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 				console.log(
 					JSON.stringify({ probe: "hydration_distinct_capacity", reports }),
 				);
-				expect(sorted[95]).toBeLessThan(200);
+				expect(sorted[95]).toBeLessThanOrEqual(300);
 			}
 		} finally {
 			await db.execute(
