@@ -24,6 +24,9 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 			return [key, value];
 		}),
 	);
+	// Let the server finish cancellation before the client would send a CancelRequest.
+	// Equal deadlines can deliver that request to the following ownership/cleanup query.
+	const serverBuildMs = Math.max(1, budget.buildMs - budget.cancelMs);
 	let deadline = performance.now() + budget.attemptMs;
 	let unsafeSession = false;
 	const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
@@ -73,7 +76,7 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 	const lock = 0x436f676e6901n;
 	await execute(client`SET lock_timeout = '2s'`);
 	await execute(
-		client`SELECT set_config('statement_timeout', ${String(budget.buildMs)}, false)`,
+		client`SELECT set_config('statement_timeout', ${String(serverBuildMs)}, false)`,
 	);
 	await execute(client`SELECT pg_advisory_lock(${lock})`);
 	const [session] = await execute(client`SELECT pg_backend_pid() AS pid`);
@@ -156,7 +159,7 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 			for (let attempt = 0; attempt < 2; attempt++) {
 				deadline = performance.now() + budget.attemptMs;
 				await execute(
-					client`SELECT set_config('statement_timeout', ${String(budget.buildMs)}, false)`,
+					client`SELECT set_config('statement_timeout', ${String(serverBuildMs)}, false)`,
 				);
 				if (await inspect())
 					throw new Error("index appeared before owned build");

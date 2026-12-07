@@ -211,6 +211,7 @@ it("packaged migration survives replay and refuses interrupted/reconnected activ
 		});
 		expect(timed.code).not.toBe(0);
 		expect(timed.receipt).toBe(false);
+		expect(timed.output).toContain("statement timeout");
 		expect(timed.elapsed_ms).toBeLessThan(10000);
 		await blocker`ROLLBACK`;
 		blocker.release();
