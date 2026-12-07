@@ -776,6 +776,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       );
       throw err;
     }
+    log.info({
+      event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE, phase: "ledger_lookup_completed",
+      billing_account_id: args.billing_account_id, target_id: args.target_id, market_id: args.market_id,
+      token_scope: args.token_id === undefined ? "market_safety_cleanup" : "exact_token",
+      requested_token_id: args.token_id ?? null, matched_count: rows.length,
+      matched_token_ids: [...new Set(rows.map(row => row.tokenId))],
+    }, "order-ledger: active resting identity lookup completed");
     return rows.map(
       (r: {
         clientOrderId: string;

@@ -533,6 +533,8 @@ async function processFill(
   );
 	let log = parentLog.child({
 		lag_ms_total,
+		order_identity_policy: "tenant_target_market_exact_token",
+		fill_token_id: fill.attributes.asset,
 		...decisionBase.lineage,
 	});
   const portfolioValues = await fetchDecisionPortfolioValues({
@@ -866,8 +868,18 @@ async function processFill(
     market_id: fill.market_id,
     token_id: typeof plan.intent.attributes?.token_id === "string" ? plan.intent.attributes.token_id : "",
   });
+  const stale = open.length > 0 && isRestingPriceStale(open, plan.intent);
+  log.info({
+    event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE,
+    phase: "resting_stale_lookup_completed",
+    billing_account_id: deps.target.billing_account_id,
+    target_id: deps.target.target_id, market_id: fill.market_id,
+    fill_id: fill.fill_id, client_order_id,
+    token_scope: "exact_token", requested_token_id: plan.intent.attributes?.token_id,
+    matched_count: open.length, matched_token_ids: [...new Set(open.map(row => row.token_id))],
+    stale,
+  }, "mirror pipeline: exact-token resting and stale lookup completed");
   if (open.length > 0) {
-    const stale = isRestingPriceStale(open, plan.intent);
     if (!stale) {
       if (!(await assignmentGuard.check(log, "already_resting_skip"))) return;
       emitDecisionMetric(
@@ -1796,6 +1808,14 @@ async function cancelOpenMirrorOrders(args: {
   const open = reason === "multi_target_position_gap_unsupported"
     ? await tenantLedger.findOpenForMarketSafetyCancellation(scope)
     : await tenantLedger.findOpenForMarket({ ...scope, token_id: args.token_id });
+  log.info({
+    event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE, phase: "cancel_lookup_completed",
+    billing_account_id: deps.target.billing_account_id, target_id: deps.target.target_id,
+    market_id: fill.market_id, fill_id: fill.fill_id, reason,
+    token_scope: reason === "multi_target_position_gap_unsupported" ? "market_safety_cleanup" : "exact_token",
+    requested_token_id: args.token_id ?? null,
+    matched_count: open.length, matched_token_ids: [...new Set(open.map(row => row.token_id))],
+  }, "mirror pipeline: cancellation lookup completed");
   for (const row of open) {
     if (row.order_id === null) continue;
     if (!(await assignmentGuard.check(log, `cancel_dispatch_${reason}`))) {

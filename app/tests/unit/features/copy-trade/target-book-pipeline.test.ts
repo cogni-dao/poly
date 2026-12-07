@@ -205,6 +205,8 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			reason: "target_dominant_other_side",
 		});
 		expect(h.decisionLog(fill.fill_id)).toMatchObject({
+			order_identity_policy: "tenant_target_market_exact_token",
+			fill_token_id: "101",
 			target_position_source: "book",
 			target_book_age_ms: 4_000,
 			target_book_rows_after_fill: 0,
