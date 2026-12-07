@@ -67,7 +67,7 @@ function chainFill(over: {
 }
 
 const rowOtherSide: BookRow = {
-	token_id: "token-2",
+	token_id: "202",
 	condition_id: "condition",
 	size_shares: 200,
 	cost_usdc: 90,
@@ -111,6 +111,7 @@ function harness(args: {
 		}),
 		cumulativeIntentForMarketToken: async () => 0,
 		findOpenForMarket: async () => [],
+    findOpenForMarketSafetyCancellation: async () => [],
 		recordDecision: async (d: TenantScopedRecordDecisionInput) => {
 			decisions.push(d);
 		},
@@ -180,7 +181,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		});
 		const fill = chainFill({
 			fill_id: "chain:a:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1001,
 			size_usdc: 5,
 		});
@@ -211,7 +212,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			target_token_size: 10,
 			target_value_observed_at: new Date(CAPTURED_MS).toISOString(),
 			target_token_cost_usdc: 5,
-			target_dominant_token_id: "token-2",
+			target_dominant_token_id: "202",
 			target_portfolio_current_value_usdc: 100,
 		});
 	});
@@ -227,14 +228,14 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		});
 		const expired = chainFill({
 			fill_id: "chain:expired:0:BUY",
-			token: "token-2",
+			token: "202",
 			block: 1001,
 			size_usdc: 50,
 			end_date: "2026-10-06T00:00:00.000Z",
 		});
 		const next = chainFill({
 			fill_id: "chain:next:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1002,
 			size_usdc: 5,
 		});
@@ -257,7 +258,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		expect(h.decisionLog(next.fill_id)).toMatchObject({
 			target_position_source: "book",
 			target_token_cost_usdc: 5,
-			target_dominant_token_id: "token-2",
+			target_dominant_token_id: "202",
 		});
 		expect(h.decisions.at(-1)).toMatchObject({
 			reason: "target_dominant_other_side",
@@ -276,7 +277,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			condition_id: "condition",
 			tokens: [
 				{
-					token_id: "token-1",
+					token_id: "101",
 					size_shares: 100,
 					cost_usdc: 50,
 					current_value_usdc: 50,
@@ -287,7 +288,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		const readPortfolio = vi.fn(async () => 77);
 		const fill = chainFill({
 			fill_id: "chain:stale:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1001,
 			size_usdc: 5,
 		});
@@ -318,7 +319,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		const now = { ms: CAPTURED_MS };
 		const fill = chainFill({
 			fill_id: "chain:cold:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1001,
 			size_usdc: 5,
 		});

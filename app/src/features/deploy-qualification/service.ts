@@ -24,7 +24,7 @@ import {
 	qualificationSubject,
 } from "@/contracts/deploy.qualification.v1.contract";
 import { assertQualificationCompanions, QualificationError } from "./challenge";
-import type { QualificationFixture } from "./fixtures";
+import { qualificationFixtures, type QualificationFixture } from "./fixtures";
 
 /** Configured native HTTP resource. Features never construct fetch or adapter clients. */
 export interface QualificationCompanionTransport {
@@ -116,6 +116,18 @@ const reservationSchema = qualificationSubject
 		reservedAt: z.iso.datetime(),
 	})
 	.strict();
+/** Only the configured paper fixture may reserve an operation without an exchange token. */
+export function isFixedQualificationReservation(input: {
+  billing_account_id: string; created_by_user_id: string; mode: string;
+  reservation: unknown;
+}): boolean {
+  const parsed = reservationSchema.safeParse(input.reservation);
+  if (!parsed.success || input.mode !== "paper") return false;
+  const env = parsed.data.env;
+  if (env === "production") return false;
+  const fixture = qualificationFixtures[env];
+  return input.billing_account_id === fixture.accountId && input.created_by_user_id === fixture.ownerId;
+}
 type SavedOperation = {
 	status: string;
 	mode: string;

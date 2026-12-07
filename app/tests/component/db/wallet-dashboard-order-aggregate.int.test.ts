@@ -55,6 +55,7 @@ describe("wallet dashboard order aggregate", () => {
         positionLifecycle: "open",
         syncedAt: observedAt,
         attributes: {
+          token_id: "101",
           side: "BUY",
           size_usdc: index === 0 ? "not-a-number" : "2.00",
           filled_size_usdc: "0.50",
@@ -73,7 +74,7 @@ describe("wallet dashboard order aggregate", () => {
         status: "open",
         positionLifecycle: "open",
         syncedAt: observedAt,
-        attributes: { side: "BUY", size_usdc: "999", filled_size_usdc: "0" },
+        attributes: { token_id: "101", side: "BUY", size_usdc: "999", filled_size_usdc: "0" },
       },
       {
         billingAccountId: TENANT_B,

@@ -5,7 +5,7 @@
 ## Metadata
 
 - **Owners:** @cogni-dao
-- **Last reviewed:** 2026-10-04
+- **Last reviewed:** 2026-12-06
 - **Status:** stable
 
 ## Purpose
@@ -86,6 +86,8 @@ pnpm --filter @cogni/db-schema build
 - Run migrations after schema changes
 
 ## Notes
+
+- bug.5054: active legacy resting uniqueness is `(billing_account_id, target_id, market_id, attributes.token_id)`; a CHECK rejects missing/non-string/empty active mirror token identity before migration replaces the old guard. Fixed paper qualification fixtures retain a single empty-token slot; Position-gap v3 cohort uniqueness is unchanged.
 
 - Subpath exports enable tree-shaking: consumers import only needed slices
 - `refs.ts` defines FK target tables shared across all slices
