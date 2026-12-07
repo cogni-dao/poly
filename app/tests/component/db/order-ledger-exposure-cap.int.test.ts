@@ -40,18 +40,18 @@ const final = (orderId: string, cost: number) => ({
 			? ("explicit_zero_size_matched" as const)
 			: ("clob_associated_trades" as const),
 });
-async function harness(mode: "live" | "paper" = "live") {
+async function harness(mode: "live" | "paper" = "live", fixedQualification = false) {
 	const db = getSeedDb();
-	const userId = randomUUID();
-	const account = randomUUID();
+	const userId = fixedQualification ? "bac2351c-89ae-404c-b8e8-d6079497eb19" : randomUUID();
+	const account = fixedQualification ? "c99f63d8-312d-4ff0-b46d-0498d1889159" : randomUUID();
 	const market = randomUUID();
 	await db.insert(users).values({
 		id: userId,
 		walletAddress: `0x${randomUUID().replaceAll("-", "").padEnd(40, "0")}`,
-	});
+	}).onConflictDoNothing();
 	await db
 		.insert(billingAccounts)
-		.values({ id: account, ownerUserId: userId, balanceCredits: 0n });
+		.values({ id: account, ownerUserId: userId, balanceCredits: 0n }).onConflictDoNothing();
 	const ledger = createOrderLedger({
 		db: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 		appDb: getAppDb() as unknown as PostgresJsDatabase<Record<string, unknown>>,
@@ -64,7 +64,7 @@ async function harness(mode: "live" | "paper" = "live") {
 	});
 	const intent = (
 		size = 1,
-		token = "token",
+		token = "101",
 		target = randomUUID(),
 	): InsertPendingInput => ({
 		billing_account_id: account,
@@ -105,7 +105,7 @@ async function harness(mode: "live" | "paper" = "live") {
       mode,
 			attributes: {
 				size_usdc: 4,
-				token_id: "token",
+				token_id: "101",
 				placement: "limit",
 				...attributes,
 			},
@@ -228,7 +228,7 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 				};
 			await h.seed(status, uniqueAttrs, uniqueOrder, lifecycle);
 			expect(
-				await h.tenant.cumulativeIntentForMarketToken(h.market, "token"),
+				await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 			).toBe(amount);
 			const [row] = await h.ledger.listRecent({
 				billing_account_id: h.account,
@@ -257,10 +257,10 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			PositionCapReachedError,
 		);
 		expect(
-			await h.tenant.cumulativeIntentForMarketToken(h.market, "token"),
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 		).toBe(5);
 		await expect(
-			h.ledger.insertPending(h.intent(1, "other-token")),
+			h.ledger.insertPending(h.intent(1, "202")),
 		).resolves.toBeUndefined();
 		const other = await harness();
 		const otherInput = other.intent();
@@ -269,7 +269,7 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			other.ledger.insertPending(otherInput),
 		).resolves.toBeUndefined();
 		expect(
-			await other.tenant.cumulativeIntentForMarketToken(h.market, "token"),
+			await other.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 		).toBe(1);
 	});
 
@@ -280,8 +280,8 @@ describe("order exposure reservation (real PostgreSQL)", () => {
     await expect(paper.ledger.insertPending(paperInput)).resolves.toBeUndefined();
     const [stored] = await paper.db.select().from(polyCopyTradeFills).where(eq(polyCopyTradeFills.clientOrderId, paperInput.intent.client_order_id));
     expect(stored?.mode).toBe("paper");
-    expect(await live.tenant.cumulativeIntentForMarketToken(live.market, "token")).toBe(4);
-    expect(await paper.tenant.cumulativeIntentForMarketToken(live.market, "token")).toBe(1);
+    expect(await live.tenant.cumulativeIntentForMarketToken(live.market, "101")).toBe(4);
+    expect(await paper.tenant.cumulativeIntentForMarketToken(live.market, "101")).toBe(1);
   });
 
 	it.each(["not-a-number", -2, null, "NaN", "Infinity"])(
@@ -290,13 +290,13 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			const h = await harness();
 			await h.seed("error", { size_usdc: size });
 			expect(
-				await h.tenant.cumulativeIntentForMarketToken(h.market, "token"),
+				await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 			).toBe(Infinity);
 			expect(
 				await h.ledger.cumulativeIntentForMarketToken(
 					h.account,
 					h.market,
-					"token",
+					"101",
 				),
 			).toBe(Infinity);
 			await expect(h.ledger.insertPending(h.intent())).rejects.toThrow();
@@ -372,13 +372,13 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 				});
 			}
 			expect(
-				await h.tenant.cumulativeIntentForMarketToken(h.market, "token"),
+				await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 			).toBe(cost);
 			expect(
 				await h.ledger.cumulativeIntentForMarketToken(
 					h.account,
 					h.market,
-					"token",
+					"101",
 				),
 			).toBe(cost);
 			const [mapped] = await h.ledger.listRecent({
@@ -465,7 +465,7 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 		}
     // Contradictory zero proof retains each full intent until coherent recovery.
 		expect(
-			await h.tenant.cumulativeIntentForMarketToken(h.market, "token"),
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 		).toBe(8);
 	});
 
@@ -482,7 +482,7 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			.set({ shares: "2", price: "0.5" })
 			.where(eq(polyCopyTradeFills.clientOrderId, id));
 		expect(
-			await h.tenant.cumulativeIntentForMarketToken(h.market, "token"),
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 		).toBe(4);
 		const [mapped] = await h.ledger.listRecent({
 			billing_account_id: h.account,
@@ -578,7 +578,7 @@ describe("release qualification claim (real PostgreSQL)", () => {
     ({ qualifyRelease, qualificationOperationIds } = await import("@/features/deploy-qualification/service"));
   }, 30000);
   it("cancels before native receipt persistence blocks to the deadline; retains that failure and cannot redispatch", async () => {
-    const h = await harness("paper"), input = h.intent();
+    const h = await harness("paper", true), input = h.intent();
     const controller = new AbortController();
     const deadlineAt = Date.now() + 2000;
     const native = resolveQualificationDependencies({ accountId: h.account, ownerId: input.created_by_user_id }, "http://127.0.0.1:9100", controller.signal, deadlineAt);
@@ -812,4 +812,75 @@ it("retains native qualification singleflight ownership across abort and repeate
     await disposing;
     createClient.mockRestore();
   }
+});
+
+
+function validReservation() {
+  const image = `ghcr.io/cogni-dao/poly@sha256:${"b".repeat(64)}`;
+  return { nodeId: "4b06359a-a859-4399-888e-a8c7a6696f7e", env: "candidate-a", releaseId: randomUUID(), sourceSha: "a".repeat(40), bundleDigest: image, services: { app: image }, attemptId: "attempt-a", allocation: "allocation-a", helper: { buildSha: "a".repeat(40), bootId: "boot-a" }, companionReadiness: { "paper-trader": { port: 9100, path: "/readyz" } }, reservedAt: observed.toISOString() };
+}
+describe("exact-token resting slots (bug.5054)", () => {
+  it("rejects marker bypasses for live rows, arbitrary paper accounts and malformed fixed-fixture reservations", async () => {
+    for (const mode of ["live", "paper"] as const) {
+      const h = await harness(mode);
+      for (const release_qualification of [null, false, {}, { allocation: "x" }, validReservation()]) {
+        await expect(h.seed("open", { token_id: null, release_qualification })).rejects.toMatchObject({ cause: { code: "23514" } });
+        const input = h.intent(); delete input.max_market_intent_usdc;
+        input.intent.attributes = { release_qualification };
+        await expect(h.ledger.insertPending(input)).rejects.toThrow("Invalid order token identity");
+      }
+    }
+    const fixed = await harness("paper", true);
+    for (const release_qualification of [null, false, {}, { allocation: "x" }]) {
+      await expect(fixed.seed("open", { token_id: null, release_qualification })).rejects.toMatchObject({ cause: { code: "23514" } });
+    }
+  });
+  it("keeps exact decimal identity beyond Number precision", async () => {
+    const h = await harness(); const target = randomUUID();
+    for (const token of ["9007199254740992", "9007199254740993"]) {
+      await h.ledger.insertPending(h.intent(1, token, target));
+      expect((await h.tenant.findOpenForMarket({ target_id: target, market_id: h.market, token_id: token }))[0]?.token_id).toBe(token);
+    }
+  });
+
+  it("allows different tokens concurrently and isolates exact-token reads under tenant RLS", async () => {
+    const h = await harness("paper");
+    const target = randomUUID();
+    const a = h.intent(1, "101", target);
+    const b = h.intent(1, "202", target);
+    await Promise.all([h.ledger.insertPending(a), h.ledger.insertPending(b)]);
+    const scope = { target_id: target, market_id: h.market };
+    const rowsA = await h.tenant.findOpenForMarket({ ...scope, token_id: "101" });
+    const rowsB = await h.tenant.findOpenForMarket({ ...scope, token_id: "202" });
+    expect(rowsA.map((r) => r.client_order_id)).toEqual([a.intent.client_order_id]);
+    expect(rowsB.map((r) => r.client_order_id)).toEqual([b.intent.client_order_id]);
+    expect(rowsA[0]?.token_id).toBe("101");
+    expect(await h.tenant.hasOpenForMarket({ ...scope, token_id: "303" })).toBe(false);
+    expect(await h.tenant.findOpenForMarket({ ...scope, target_id: randomUUID(), token_id: "101" })).toEqual([]);
+    expect((await h.tenant.findOpenForMarketSafetyCancellation(scope)).length).toBe(2);
+    const other = await harness("paper");
+    expect(await other.tenant.findOpenForMarket({ ...scope, token_id: "101" })).toEqual([]);
+  });
+  it.each([false, true])("keeps one slot for concurrent inserts (qualification=%s)", async (qualification) => {
+    const h = await harness("paper", qualification);
+    const target = randomUUID();
+    const inputs = [h.intent(1, "101", target), h.intent(1, "101", target)];
+    if (qualification) for (const input of inputs) {
+      // Match the native fixed-paper qualification contract: it has no exchange token or per-token cap.
+      delete input.max_market_intent_usdc;
+      input.intent.attributes = { placement: "limit", release_qualification: validReservation() };
+    }
+    const results = await Promise.allSettled(inputs.map((input) => h.ledger.insertPending(input)));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    expect(await h.tenant.findOpenForMarketSafetyCancellation({ target_id: target, market_id: h.market })).toHaveLength(1);
+  });
+  it("rejects active rows with unknown token identity instead of opening a NULL slot", async () => {
+    const h = await harness("paper");
+    for (const token_id of [null, "", 101, " 101", "101 ", "0101", "abc", "1.0", "1e2", "101\n"]) {
+      await expect(h.seed("open", { token_id })).rejects.toMatchObject({
+        cause: { code: "23514", constraint_name: "poly_copy_trade_fills_active_token_identity" },
+      });
+    }
+  });
 });

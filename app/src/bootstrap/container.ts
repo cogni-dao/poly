@@ -2040,16 +2040,20 @@ function createContainer(): Container {
 			// (bug.5206), so their observation writes consume production IO for
 			// zero user value. This lever lets the operator stop that per lane
 			// without a code change; prod keeps its default of ON.
-			if (!env.POLY_TRADER_OBSERVATION_WRITER_ENABLED) {
-				log.warn(
+			// ACCOUNT_FACTS_NEVER_GATED (bug.5083): the switch cuts RESEARCH observation only. With it off, the
+			// same job still observes this node's own tenant wallets, so their wallet card renders on every lane.
+			const observationScope = env.POLY_TRADER_OBSERVATION_WRITER_ENABLED
+				? ("all" as const)
+				: ("tenant_only" as const);
+			if (observationScope === "tenant_only") {
+				log.info(
 					{
 						event: "poly.trader.observe",
-						phase: "writer_disabled",
+						phase: "tenant_only",
 						reason: "POLY_TRADER_OBSERVATION_WRITER_ENABLED=false",
 					},
-					"trader observation writer DISABLED by env — no observation/snapshot/metadata writes from this lane",
+					"trader observation in tenant-only scope: research wallets skipped on this lane",
 				);
-				return;
 			}
 			const { startTraderObservationJob } = await import(
 				"@/bootstrap/jobs/trader-observation.job"
@@ -2087,6 +2091,7 @@ function createContainer(): Container {
 						concurrency: 3,
 					});
 				},
+				scope: observationScope,
 				logger: observerLogger,
 				metrics: noopMetricsForObservation,
 			});

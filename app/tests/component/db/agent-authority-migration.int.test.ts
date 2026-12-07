@@ -17,7 +17,7 @@
  *     byte-identical afterwards (the contract migration drops them in a later release).
  *   - WALLET_GUARD (0094): the released `runAgentWalletGuardConformance` row passes over the real chain (the function exists and exactly the two payout leaf tables carry it),
  *     and the function refuses a bound or stored agent wallet.
- *   - ONE_LIVE_PREDICATE (0093, 0097): the 12 delegated SELECT policies (the 11 rewritten by 0093 plus poly_market_delta_rows) call `agent_has_scope()`; no policy, view or function names a legacy table.
+ *   - ONE_LIVE_PREDICATE (0093, 0099): the 12 delegated SELECT policies (the 11 rewritten by 0093 plus poly_market_delta_rows) call `agent_has_scope()`; no policy, view or function names a legacy table.
  *   - GRANT_CONFORMANCE: `runGrantConformance` passes over `createPostgresAgentGrantsStore` on the service role.
  *   - POLY_314_PURGE: on a database holding the reverted poly#314 leftovers (the three real #314 migrations, applied on top of the real chain through 0091),
  *     0092 purges exactly those objects, creates the package tables and seed, deletes no other row and leaves `user_bindings` writable; a partial shape is not purged.
@@ -489,7 +489,7 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
     });
   }, 60_000);
 
-  it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from 0097) and leaves none naming a legacy table", async () => {
+  it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from 0099) and leaves none naming a legacy table", async () => {
     await fixture(fullTemplate, async ({ service }) => {
       const policies = await service`SELECT tablename, policyname FROM pg_policies WHERE qual LIKE '%agent_has_scope%' ORDER BY tablename, policyname`;
       expect(policies).toEqual([

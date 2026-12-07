@@ -17,7 +17,7 @@
  *   - TARGET_FACTS_CARRY_PROVENANCE (bug.5074) — `getTargetConditionPosition` receives the deciding fill and returns `{view, source: "book" | "fallback", ...}`; `getTargetPortfolioCurrentValue` returns the value plus its observed-at. Every downstream `poly.mirror.decision` log inherits `target_position_source`, `target_book_age_ms`, `target_book_rows_after_fill`, `target_book_unavailable_reason`, `target_token_size`, `target_value_observed_at` via logger-child bindings. The planner input is unchanged.
  *   - TENANT_INHERITED_FROM_TARGET — every `insertPending` and `recordDecision` writes `(billing_account_id, created_by_user_id)` taken from `deps.target` (`MirrorTargetConfig`). The pipeline never reads tenant from anywhere else.
  *   - CAPS_LIVE_IN_GRANT — daily / hourly caps are enforced by `authorizeIntent` inside the per-tenant `placeIntent` executor, not here.
- *   - ALREADY_RESTING_BEFORE_INSERT — BUY path runs `ledger.findOpenForMarket` BEFORE `insertPending`. When at least one row exists, the staleness check (`isRestingPriceStale`) decides between (a) skip as `already_resting` (current state) or (b) cancel-then-place (bug.5035: stale resting price chokes off layer-up signals). The DB partial unique index is the correctness backstop: a 23505 throws `AlreadyRestingError` which converts to the same `skip/already_resting` outcome. task.5001 / bug.5035.
+ *   - ALREADY_RESTING_BEFORE_INSERT — BUY path runs `ledger.findOpenForMarket` for the exact token BEFORE `insertPending`. When at least one row exists, the staleness check (`isRestingPriceStale`) decides between (a) skip as `already_resting` (current state) or (b) cancel-then-place (bug.5035: stale resting price chokes off layer-up signals). The DB partial unique index is the correctness backstop: a 23505 throws `AlreadyRestingError` which converts to the same `skip/already_resting` outcome. task.5001 / bug.5035.
  *   - MIRROR_BUY_CANCELED_ON_TARGET_SELL — every SELL fill cancels open mirror orders on `(target, market)` BEFORE the position-close path. `cancelOrder` is optional in tests; production wiring always sets it. Pending rows (no `order_id`) are silently skipped — race with in-flight placement is acceptable for v0. task.5001.
  *   - STALE_RESTING_CANCEL_REPLACE — BUY path: when an open row's `attributes.limit_price` differs from the new intent's `limit_price` by ≥3pp in the disadvantageous direction, the cancel pre-step runs (same machinery as MIRROR_BUY_CANCELED_ON_TARGET_SELL) and placement proceeds. Pending rows (no `order_id`) are treated as not-stale to avoid racing in-flight placements. bug.5035.
  * Side-effects: delegated — DB I/O via `OrderLedger`, HTTP via `WalletActivitySource`, Polymarket CLOB via `placeIntent`/`cancelOrder`. Pipeline itself is pure sequencing + logger/metrics calls.
@@ -25,6 +25,7 @@
  * @public
  */
 
+import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
 import {
   clientOrderIdFor,
   type LoggerPort,
@@ -40,6 +41,7 @@ import {
   type OrderLedger,
   PositionCapReachedError,
 } from "@/features/trading";
+import { isCanonicalTokenId } from "@/shared/util/token-identity";
 import type { WalletActivitySource } from "@/features/wallet-watch";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
@@ -508,6 +510,14 @@ async function processFill(
 		input_snapshot: baseEvaluation.inputSnapshot,
   };
 
+  // Fail before either BUY replacement or SELL cancellation, retaining a durable diagnosis.
+  if (!isCanonicalTokenId(fill.attributes?.asset)) {
+    if (!(await assignmentGuard.check(parentLog, "invalid_token_identity"))) return;
+    await tenantLedger.recordDecision({ ...decisionBase, outcome: "error", reason: "execution_failed", receipt: null, intent: buildDecisionIntentBlob(fill, deps.target, client_order_id, { detail: "invalid_token_identity" }) });
+    parentLog.error({ event: EVENT_NAMES.POLY_MIRROR_DECISION, outcome: "error", reason: "execution_failed", detail: "invalid_token_identity", fill_id: fill.fill_id }, "mirror pipeline: invalid token identity");
+    return;
+  }
+
   // task.5042 — one observation + log-field per fill. The `lag_ms_total`
   // child binding is inherited by every downstream decision log line
   // (skip / placed / error / SELL-close branches) without touching each
@@ -524,6 +534,8 @@ async function processFill(
   );
 	let log = parentLog.child({
 		lag_ms_total,
+		order_identity_policy: "tenant_target_market_exact_token",
+		fill_token_id: diagnosticTokenId(fill.attributes.asset),
 		...decisionBase.lineage,
 	});
   const portfolioValues = await fetchDecisionPortfolioValues({
@@ -538,7 +550,7 @@ async function processFill(
   });
 
   if (isMultiTargetPositionGapUnsupported(deps.target)) {
-    const cancellationAllowed = await cancelOpenMirrorOrdersForMarket({
+    const cancellationAllowed = await cancelOpenMirrorOrders({
       deps,
       fill,
       log,
@@ -855,9 +867,20 @@ async function processFill(
   const open = await tenantLedger.findOpenForMarket({
     target_id: deps.target.target_id,
     market_id: fill.market_id,
+    token_id: typeof plan.intent.attributes?.token_id === "string" ? plan.intent.attributes.token_id : "",
   });
+  const stale = open.length > 0 && isRestingPriceStale(open, plan.intent);
+  log.info({
+    event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE,
+    phase: "resting_stale_lookup_completed",
+    billing_account_id: deps.target.billing_account_id,
+    target_id: deps.target.target_id, market_id: fill.market_id,
+    fill_id: fill.fill_id, client_order_id,
+    token_scope: "exact_token", requested_token_id: diagnosticTokenId(plan.intent.attributes?.token_id),
+    ...summarizeOrderTokens(open, row => row.token_id),
+    stale,
+  }, "mirror pipeline: exact-token resting and stale lookup completed");
   if (open.length > 0) {
-    const stale = isRestingPriceStale(open, plan.intent);
     if (!stale) {
       if (!(await assignmentGuard.check(log, "already_resting_skip"))) return;
       emitDecisionMetric(
@@ -911,11 +934,12 @@ async function processFill(
       },
 			"mirror pipeline: cancel-then-place (resting price stale vs new intent)",
     );
-    const cancellationAllowed = await cancelOpenMirrorOrdersForMarket({
+    const cancellationAllowed = await cancelOpenMirrorOrders({
       deps,
       fill,
       log,
       reason: "stale_resting_layer_up",
+      token_id: typeof plan.intent.attributes?.token_id === "string" ? plan.intent.attributes.token_id : "",
       assignmentGuard,
     });
     if (!cancellationAllowed) return;
@@ -1480,11 +1504,12 @@ async function processSellFill(args: {
   };
 
   // Cancel resting mirror BUYs before position-close. task.5001.
-  const cancellationAllowed = await cancelOpenMirrorOrdersForMarket({
+  const cancellationAllowed = await cancelOpenMirrorOrders({
     deps,
     fill,
     log,
     reason: "target_exited_market",
+    token_id: typeof fill.attributes?.asset === "string" ? fill.attributes.asset : "",
 		assignmentGuard,
   });
   if (!cancellationAllowed) return;
@@ -1759,19 +1784,19 @@ async function recordSellSkip(args: {
  * cancel-and-replace path (bug.5035: target layered up at higher prices and
  * our resting bid is too low to fill). Idempotent: pending rows (no
  * `order_id` yet) are skipped; the adapter swallows CLOB 404 so concurrent
- * cancels from the TTL sweeper are harmless. `cancelOrder` is optional;
+ * cancels from the TTL sweeper are harmless. Normal cancellations are exact-token;
+ * only unsupported multi-target cleanup has explicit market-wide scope. `cancelOrder` is optional;
  * tests omit it and the loop no-ops.
  */
-async function cancelOpenMirrorOrdersForMarket(args: {
+async function cancelOpenMirrorOrders(args: {
   deps: MirrorPipelineDeps;
   fill: import("@cogni/poly-market-provider").Fill;
   log: LoggerPort;
-  reason:
-    | "target_exited_market"
-    | "stale_resting_layer_up"
-    | "multi_target_position_gap_unsupported";
-	assignmentGuard: AssignmentGuard;
-}): Promise<boolean> {
+  assignmentGuard: AssignmentGuard;
+} & (
+  | { reason: "multi_target_position_gap_unsupported"; token_id?: never }
+  | { reason: "target_exited_market" | "stale_resting_layer_up"; token_id: string }
+)): Promise<boolean> {
   const { deps, fill, log, reason, assignmentGuard } = args;
   if (!(await assignmentGuard.check(log, `cancel_${reason}`))) return false;
   const cancelOrder = deps.cancelOrder;
@@ -1780,10 +1805,18 @@ async function cancelOpenMirrorOrdersForMarket(args: {
     billing_account_id: deps.target.billing_account_id,
     created_by_user_id: deps.target.created_by_user_id,
   });
-  const open = await tenantLedger.findOpenForMarket({
-    target_id: deps.target.target_id,
-    market_id: fill.market_id,
-  });
+  const scope = { target_id: deps.target.target_id, market_id: fill.market_id };
+  const open = reason === "multi_target_position_gap_unsupported"
+    ? await tenantLedger.findOpenForMarketSafetyCancellation(scope)
+    : await tenantLedger.findOpenForMarket({ ...scope, token_id: args.token_id });
+  log.info({
+    event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE, phase: "cancel_lookup_completed",
+    billing_account_id: deps.target.billing_account_id, target_id: deps.target.target_id,
+    market_id: fill.market_id, fill_id: fill.fill_id, reason,
+    token_scope: reason === "multi_target_position_gap_unsupported" ? "market_safety_cleanup" : "exact_token",
+    requested_token_id: diagnosticTokenId(args.token_id),
+    ...summarizeOrderTokens(open, row => row.token_id),
+  }, "mirror pipeline: cancellation lookup completed");
   for (const row of open) {
     if (row.order_id === null) continue;
     if (!(await assignmentGuard.check(log, `cancel_dispatch_${reason}`))) {
@@ -1806,6 +1839,8 @@ async function cancelOpenMirrorOrdersForMarket(args: {
                 : "buy_canceled_on_target_sell",
           client_order_id: row.client_order_id,
           order_id: row.order_id,
+          token_id: row.token_id,
+          requested_token_id: diagnosticTokenId(args.token_id),
           market_id: row.market_id,
           reason,
         },
