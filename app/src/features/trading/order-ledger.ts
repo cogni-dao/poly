@@ -23,9 +23,12 @@
  * @public
  */
 
+import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
+import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-identity";
+import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
 import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
-import { EVENT_NAMES } from "@cogni/node-shared/observability/events";
+import { EVENT_NAMES } from "@/shared/observability/events";
 import {
   polyAlgorithmInputSnapshots,
   polyCopyTradeDecisions,
@@ -378,16 +381,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             billing_account_id: ctx.billing_account_id,
             target_id: args.target_id,
             market_id: args.market_id,
+            token_id: args.token_id,
 					}),
         ),
-      findOpenForMarket: (args) =>
-        scoped(async (tx) =>
+      findOpenForMarket: (args) => {
+        assertCanonicalTokenId(args.token_id);
+        return scoped(async (tx) =>
           findOpenForMarketImpl(tx, {
             billing_account_id: ctx.billing_account_id,
             target_id: args.target_id,
             market_id: args.market_id,
+            token_id: args.token_id,
 					}),
-        ),
+        );
+      },
+      findOpenForMarketSafetyCancellation: (args) => scoped(async (tx) =>
+        findOpenForMarketImpl(tx, { ...args, billing_account_id: ctx.billing_account_id })),
       // bug.5022 — writes also run inside `withTenantScope(appDb, ...)` so
       // RLS on `poly_copy_trade_{fills,decisions}` enforces tenant isolation
       // at the DB layer for inserts too, not just reads. The
@@ -663,9 +672,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       billing_account_id: string;
       target_id: string;
       market_id: string;
+      token_id: string;
 		},
   ): Promise<boolean> {
     try {
+      assertCanonicalTokenId(args.token_id);
       const rows = await db
         .select({ cid: polyCopyTradeFills.clientOrderId })
         .from(polyCopyTradeFills)
@@ -674,6 +685,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.billingAccountId, args.billing_account_id),
             eq(polyCopyTradeFills.targetId, args.target_id),
             eq(polyCopyTradeFills.marketId, args.market_id),
+            sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
             activeRestingPosition,
 						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
 					),
@@ -702,8 +714,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       billing_account_id: string;
       target_id: string;
       market_id: string;
+      token_id?: string;
 		},
   ): Promise<OpenOrderRow[]> {
+    if (args.token_id !== undefined) assertCanonicalTokenId(args.token_id);
     let rows: Array<{
       clientOrderId: string;
       orderId: string | null;
@@ -714,6 +728,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       createdAt: Date;
       mode: string;
       limitPrice: string | null;
+      tokenId: string | null;
     }>;
     try {
       rows = await db
@@ -726,6 +741,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           marketId: polyCopyTradeFills.marketId,
           createdAt: polyCopyTradeFills.createdAt,
           mode: polyCopyTradeFills.mode,
+          tokenId: sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`,
           limitPrice: sql<
             string | null
           >`${polyCopyTradeFills.attributes}->>'limit_price'`,
@@ -736,6 +752,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.billingAccountId, args.billing_account_id),
             eq(polyCopyTradeFills.targetId, args.target_id),
             eq(polyCopyTradeFills.marketId, args.market_id),
+            args.token_id === undefined ? undefined : sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
             activeRestingPosition,
 						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
 					),
@@ -760,6 +777,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       );
       throw err;
     }
+    log.info({
+      event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE, phase: "ledger_lookup_completed",
+      billing_account_id: args.billing_account_id, target_id: args.target_id, market_id: args.market_id,
+      token_scope: args.token_id === undefined ? "market_safety_cleanup" : "exact_token",
+      requested_token_id: diagnosticTokenId(args.token_id), ...summarizeOrderTokens(rows, row => row.tokenId),
+    }, "order-ledger: active resting identity lookup completed");
     return rows.map(
       (r: {
         clientOrderId: string;
@@ -771,6 +794,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         createdAt: Date;
         mode: string;
         limitPrice: string | null;
+        tokenId: string | null;
       }) => ({
         client_order_id: r.clientOrderId,
         order_id: r.orderId,
@@ -778,6 +802,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         billing_account_id: r.billingAccountId,
         target_id: r.targetId,
         market_id: r.marketId,
+        token_id: r.tokenId,
         created_at: r.createdAt,
         mode: r.mode as LedgerRow["mode"],
         limit_price: parseLimitPrice(r.limitPrice),
@@ -798,6 +823,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     input: InsertPendingInput,
 		mode: LedgerMode,
   ): Promise<boolean> {
+    if (!isCanonicalTokenId(input.intent.attributes?.token_id) && !(input.intent.attributes?.token_id === undefined && isFixedQualificationReservation({
+      billing_account_id: input.billing_account_id,
+      created_by_user_id: input.created_by_user_id, mode,
+      reservation: input.intent.attributes?.release_qualification,
+    }))) throw new Error("Invalid order token identity");
     // Stash placement-display fields in `attributes` so the read API +
     // dashboard don't need to re-derive from the intent blob.
 		const lineage = readAlgorithmLineage(input.intent.attributes);
@@ -1751,6 +1781,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       billing_account_id: string;
       target_id: string;
       market_id: string;
+      token_id: string;
     }): Promise<boolean> {
       return hasOpenForMarketImpl(deps.db, args);
     },
@@ -1759,7 +1790,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       billing_account_id: string;
       target_id: string;
       market_id: string;
+      token_id: string;
     }): Promise<OpenOrderRow[]> {
+      assertCanonicalTokenId(args.token_id);
       return findOpenForMarketImpl(deps.db, args);
     },
 
@@ -1776,6 +1809,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           marketId: polyCopyTradeFills.marketId,
           createdAt: polyCopyTradeFills.createdAt,
           mode: polyCopyTradeFills.mode,
+          tokenId: sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`,
           limitPrice: sql<
             string | null
           >`${polyCopyTradeFills.attributes}->>'limit_price'`,
@@ -1799,6 +1833,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         billing_account_id: r.billingAccountId,
         target_id: r.targetId,
         market_id: r.marketId,
+        token_id: r.tokenId,
         created_at: r.createdAt,
         mode: r.mode as LedgerRow["mode"],
         limit_price: parseLimitPrice(r.limitPrice),
