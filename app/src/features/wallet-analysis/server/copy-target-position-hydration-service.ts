@@ -166,7 +166,11 @@ export async function readCopyTargetPositionCohorts(db: {
           SELECT next_identity.*
           FROM latest_identities previous
           CROSS JOIN LATERAL (
-            SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
+            -- Probe within a fixed target separately from advancing targets.
+            -- A cross-target row inequality can choose the PnL index and sort
+            -- remaining history once per key at intermediate cardinalities.
+            SELECT candidate.* FROM (
+              (            SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
               lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
               f.position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal
             FROM poly_copy_trade_fills f
@@ -188,10 +192,41 @@ export async function readCopyTargetPositionCohorts(db: {
         )
               AND lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) IS NOT NULL
               AND NULLIF(f.attributes->>'token_id', '') IS NOT NULL
-              AND (f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''))
-                > (previous.target_id, previous.condition_id, previous.token_id)
+              AND f.target_id = previous.target_id
+              AND (lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''))
+                > (previous.condition_id, previous.token_id)
             ORDER BY f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''),
               f.observed_at DESC NULLS LAST, f.updated_at DESC NULLS LAST, f.client_order_id DESC NULLS LAST
+            LIMIT 1)
+              UNION ALL
+              (            SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
+              lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
+              f.position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal
+            FROM poly_copy_trade_fills f
+            WHERE f.billing_account_id = account.billing_account_id
+        AND f.order_id IS NOT NULL
+        AND f.mode = 'live'
+        AND (
+          COALESCE(f.attributes->>'position_gap_version', '') <> '3'
+          OR f.attributes->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position')
+        )
+        AND (
+          COALESCE(f.shares, 0) > 0
+          OR f.status = 'filled'
+          OR (
+            COALESCE(f.attributes->>'filled_size_usdc', '')
+              ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND (f.attributes->>'filled_size_usdc')::numeric > 0
+          )
+        )
+              AND lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) IS NOT NULL
+              AND NULLIF(f.attributes->>'token_id', '') IS NOT NULL
+              AND f.target_id > previous.target_id
+            ORDER BY f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''),
+              f.observed_at DESC NULLS LAST, f.updated_at DESC NULLS LAST, f.client_order_id DESC NULLS LAST
+            LIMIT 1)
+            ) candidate
+            ORDER BY candidate.target_id, candidate.condition_id, candidate.token_id
             LIMIT 1
           ) next_identity
         )

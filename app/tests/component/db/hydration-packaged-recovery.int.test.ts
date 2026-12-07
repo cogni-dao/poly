@@ -230,15 +230,15 @@ it("packaged migration survives replay and refuses interrupted/reconnected activ
 		const [facts] =
 			await db`SELECT count(*)::int AS count FROM poly_copy_trade_fills WHERE billing_account_id='writer'`;
 		expect(facts?.count).toBe(1050);
+	} finally {
+		// Keep child-process diagnostics even when an activation assertion fails.
 		console.log(
 			JSON.stringify({
 				probe: "hydration_packaged_recovery",
 				database: "disposable",
-				journal_count: journal?.count,
 				receipts,
 			}),
 		);
-	} finally {
 		if (blocker) {
 			await blocker`ROLLBACK`;
 			blocker.release();
