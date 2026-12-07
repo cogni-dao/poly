@@ -23,6 +23,7 @@ import type {
 	RepoCapability,
 	WebSearchCapability,
 } from "@cogni/ai-tools";
+import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { KpiBindingsSchema } from "@cogni-dao/metrics/contracts";
 import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
@@ -2306,17 +2307,19 @@ function createContainer(): Container {
 		})();
 
 	// story.5031 (S2) — hourly market-delta writer. Walks both wallets' whole public Data API
-	// v2 books of every active live copy pair and saves one row per finished market. Default
-	// OFF when POLY_MARKET_DELTA_WRITER_ENABLED is unset; independent of the observation
-	// switch. Leader only (this seam), service pool only, no HTTP call under a connection.
-	if (!env.POLY_MARKET_DELTA_WRITER_ENABLED) {
+	// v2 books of every active live copy pair and saves one row per finished market. Runs only
+	// on the lanes in MARKET_DELTA_WRITER_LANES (plain config in code, not a secret);
+	// independent of the observation switch. Leader only (this seam), service pool only, no
+	// HTTP call under a connection.
+	if (!isMarketDeltaWriterLane(env.DEPLOY_ENVIRONMENT)) {
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-				phase: "writer_disabled",
-				reason: "POLY_MARKET_DELTA_WRITER_ENABLED!=true",
+				phase: "skipped",
+				reason: "lane_disabled",
+				lane: env.DEPLOY_ENVIRONMENT ?? "local",
 			},
-			"market-delta writer disabled — saved rows are not refreshed from this lane",
+			"market-delta writer skipped — lane_disabled",
 		);
 	} else
 		void (async () => {
