@@ -293,6 +293,23 @@ export const polyCopyTradeFills = pgTable(
     index("poly_copy_trade_fills_client_order_id_idx").on(table.clientOrderId),
     // Supports fast "oldest unsynced" queries for the sync-health endpoint.
     index("idx_poly_copy_trade_fills_synced_at").on(table.syncedAt),
+    // bug.5052: tenant-scoped latest realized identity; preserve full terminal history.
+    index("poly_copy_trade_fills_hydration_identity_idx")
+      .on(
+        table.billingAccountId,
+        table.targetId,
+        sql`lower(COALESCE(NULLIF(${table.attributes}->>'condition_id', ''), NULLIF(regexp_replace(${table.marketId}, '^prediction-market:polymarket:', ''), '')))`,
+        sql`NULLIF(${table.attributes}->>'token_id', '')`,
+        table.observedAt.desc(),
+        table.updatedAt.desc(),
+        table.clientOrderId.desc(),
+      )
+      .where(sql`${table.orderId} IS NOT NULL AND ${table.mode} = 'live'
+        AND (COALESCE(${table.attributes}->>'position_gap_version', '') <> '3'
+          OR ${table.attributes}->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position'))
+        AND (COALESCE(${table.shares}, 0) > 0 OR ${table.status} = 'filled'
+          OR (COALESCE(${table.attributes}->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND (${table.attributes}->>'filled_size_usdc')::numeric > 0))`),
     // Tenant-scoped queries.
     index("poly_copy_trade_fills_billing_account_idx").on(
       table.billingAccountId

@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+/** Poly-only concurrent index preflight on one reserved migration session.
+ * Refuses definition collisions and unowned invalid indexes. Deadlines include
+ * cancellation/exit confirmation and cleanup. An uncertain session stops activation.
+ */
+// biome-ignore-all lint/suspicious/noConsole: migration receipts
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+export async function prepareHydrationIndexes(client, folder, limits = {}) {
+	const ceiling = {
+		attemptMs: 720000,
+		buildMs: 600000,
+		cleanupMs: 60000,
+		cancelMs: 10000,
+	};
+	const budget = Object.fromEntries(
+		Object.entries(ceiling).map(([key, max]) => {
+			const value = limits[key] ?? max;
+			if (!Number.isInteger(value) || value <= 0 || value > max)
+				throw new Error("invalid migration budget");
+			return [key, value];
+		}),
+	);
+	let deadline = performance.now() + budget.attemptMs;
+	let unsafeSession = false;
+	const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
+	async function bounded(promise, ms) {
+		let timer;
+		try {
+			return await Promise.race([
+				promise,
+				new Promise((_, reject) => {
+					timer = setTimeout(
+						() => reject(new Error("migration deadline exceeded")),
+						ms,
+					);
+				}),
+			]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+	async function execute(query, ms = budget.cleanupMs) {
+		if (performance.now() >= deadline)
+			throw new Error("migration attempt deadline exhausted");
+		const settled = Promise.resolve(query.execute()).then(
+			(value) => ({ value }),
+			(error) => ({ error }),
+		);
+		let result;
+		try {
+			result = await bounded(
+				settled,
+				Math.min(ms, Math.max(1, remaining() - 2 * budget.cancelMs)),
+			);
+		} catch (timeout) {
+			try {
+				// postgres.js CancelRequest uses a cancellation socket, not a second role/pool.
+				await bounded(query.cancel(), budget.cancelMs);
+				await bounded(settled, budget.cancelMs);
+			} catch {
+				unsafeSession = true;
+				throw new Error("build cancellation/exit unconfirmed; stop activation");
+			}
+			throw timeout;
+		}
+		if (result.error) throw result.error;
+		return result.value;
+	}
+	const lock = 0x436f676e6901n;
+	await execute(client`SET lock_timeout = '2s'`);
+	await execute(
+		client`SELECT set_config('statement_timeout', ${String(budget.buildMs)}, false)`,
+	);
+	await execute(client`SELECT pg_advisory_lock(${lock})`);
+	const [session] = await execute(client`SELECT pg_backend_pid() AS pid`);
+	const checkSession = async () => {
+		const [current] = await execute(client`SELECT pg_backend_pid() AS pid`);
+		if (current.pid !== session.pid) {
+			unsafeSession = true;
+			throw new Error("migration session changed; stop without retry");
+		}
+		const [progress] = await execute(
+			client`SELECT EXISTS(SELECT 1 FROM pg_stat_progress_create_index WHERE pid=${session.pid}) AS building`,
+		);
+		if (progress.building) {
+			unsafeSession = true;
+			throw new Error("identified build has not exited");
+		}
+	};
+	const normalize = (text) => text.replace(/\s+/g, " ").trim();
+	try {
+		const [existing] = await execute(
+			client`SELECT to_regclass('public.poly_copy_trade_fills') AS fills, to_regclass('public.poly_trader_current_positions') AS positions`,
+		);
+		if (!existing.fills && !existing.positions) return;
+		if (!existing.fills || !existing.positions)
+			throw new Error("partial schema: migrate prerequisite tables first");
+		const statements = readFileSync(
+			join(folder, "0099_hydration_identity.sql"),
+			"utf8",
+		).split("--> statement-breakpoint");
+		const manifest = JSON.parse(
+			readFileSync(join(folder, "0099_hydration-indexes.json"), "utf8"),
+		);
+		for (const [i, expected] of manifest.entries()) {
+			const ddl = statements[i];
+			if (createHash("sha256").update(ddl).digest("hex") !== expected.ddlHash)
+				throw new Error("index manifest/DDL mismatch");
+			const { name, table } = expected;
+			if (!/^[a-z0-9_]+$/.test(name) || !/^[a-z0-9_]+$/.test(table))
+				throw new Error("invalid index identity");
+			const marker = `poly-murmur:bug.5052:${expected.ddlHash}`;
+			const inspect = async () => {
+				await checkSession();
+				const [state] = await execute(
+					client`SELECT i.indisvalid AS valid, i.indisready AS ready, i.indislive AS live, t.relname AS table_name, tn.nspname AS table_schema, pg_get_indexdef(x.oid) AS definition, obj_description(x.oid,'pg_class') AS owner_marker, EXISTS(SELECT 1 FROM pg_depend d WHERE d.refobjid=x.oid) AS dependent FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=x.relnamespace JOIN pg_namespace tn ON tn.oid=t.relnamespace WHERE n.nspname='public' AND x.relname=${name}`,
+				);
+				if (
+					state &&
+					(state.table_schema !== "public" ||
+						state.table_name !== table ||
+						normalize(state.definition) !== normalize(expected.definition))
+				)
+					throw new Error("hydration index definition collision; never drop");
+				if (state?.valid && (!state.ready || !state.live))
+					throw new Error("index readiness mismatch");
+				return state;
+			};
+			const cleanup = async (state, createdHere) => {
+				if (
+					state.valid ||
+					state.dependent ||
+					(!createdHere && state.owner_marker !== marker)
+				)
+					throw new Error(
+						"invalid index cleanup lacks ownership/dependency proof",
+					);
+				// Cleanup is separately bounded, including after the build deadline.
+				deadline = Math.min(deadline, performance.now() + budget.cleanupMs);
+				await execute(
+					client`SELECT set_config('statement_timeout', ${String(budget.cleanupMs)}, false)`,
+				);
+				await execute(
+					client.unsafe(`DROP INDEX CONCURRENTLY public."${name}"`),
+				);
+				if (await inspect())
+					throw new Error("owned invalid index cleanup failed");
+			};
+			let state = await inspect();
+			if (state?.valid) continue;
+			if (state) await cleanup(state, false);
+			for (let attempt = 0; attempt < 2; attempt++) {
+				deadline = performance.now() + budget.attemptMs;
+				await execute(
+					client`SELECT set_config('statement_timeout', ${String(budget.buildMs)}, false)`,
+				);
+				if (await inspect())
+					throw new Error("index appeared before owned build");
+				console.log(
+					JSON.stringify({
+						event: "poly.hydration.index_build",
+						name,
+						pid: session.pid,
+						attempt,
+						ddl_hash: expected.ddlHash,
+						started_at: new Date().toISOString(),
+					}),
+				);
+				try {
+					await execute(
+						client.unsafe(
+							ddl.replace(
+								"CREATE INDEX IF NOT EXISTS",
+								"CREATE INDEX CONCURRENTLY",
+							),
+						),
+						budget.buildMs,
+					);
+					state = await inspect();
+					if (!state?.valid) throw new Error("hydration index is not valid");
+					await execute(
+						client.unsafe(`COMMENT ON INDEX public."${name}" IS '${marker}'`),
+					);
+					console.log(`POLY_HYDRATION_INDEX_READY ${name}`);
+					break;
+				} catch (error) {
+					if (unsafeSession) throw error;
+					// Only an absent-before-build index with the full expected definition
+					// can be ours. Duplicate-object races are never owned by this attempt.
+					if (performance.now() >= deadline) throw error;
+					state = await inspect();
+					if (state && !state.valid) {
+						if (error.code === "42P07") throw error;
+						await execute(
+							client.unsafe(`COMMENT ON INDEX public."${name}" IS '${marker}'`),
+						);
+						await cleanup(state, true);
+					}
+					if (attempt === 1) throw error;
+				}
+			}
+		}
+	} finally {
+		if (!unsafeSession) {
+			deadline = performance.now() + 3 * budget.cancelMs;
+			await execute(
+				client`SELECT pg_advisory_unlock(${lock})`,
+				budget.cancelMs,
+			);
+		}
+	}
+}
