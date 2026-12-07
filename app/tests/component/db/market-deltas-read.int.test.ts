@@ -344,6 +344,8 @@ describe("poly.account.market-deltas.v1 over saved rows", () => {
 			...r,
 			captured_at: "x",
 			window: "x",
+			// Two reads a second apart age the run by one second; age is wall-clock, not row data.
+			freshness: { ...r.freshness, age_seconds: 0 },
 		});
 		expect(strip(agent.data)).toEqual(strip(owner.data));
 		expect(owner.data.markets.length).toBeGreaterThan(0);
