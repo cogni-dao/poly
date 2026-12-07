@@ -29,6 +29,7 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 	const serverBuildMs = Math.max(1, budget.buildMs - budget.cancelMs);
 	let deadline = performance.now() + budget.attemptMs;
 	let unsafeSession = false;
+	let failure;
 	const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
 	async function bounded(promise, ms) {
 		let timer;
@@ -94,6 +95,22 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 			throw new Error("identified build has not exited");
 		}
 	};
+	async function unlock() {
+		try {
+			await execute(
+				client`SELECT pg_advisory_unlock(${lock})`,
+				budget.cancelMs,
+			);
+		} catch (error) {
+			if (!failure) throw error;
+			console.log(
+				JSON.stringify({
+					event: "poly.hydration.unlock_failure",
+					message: error.message,
+				}),
+			);
+		}
+	}
 	const normalize = (text) => text.replace(/\s+/g, " ").trim();
 	try {
 		const [existing] = await execute(
@@ -173,6 +190,7 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 						started_at: new Date().toISOString(),
 					}),
 				);
+				let phase = "build";
 				try {
 					await execute(
 						client.unsafe(
@@ -183,6 +201,7 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 						),
 						budget.buildMs,
 					);
+					phase = "verify_build";
 					state = await inspect();
 					if (!state?.valid) throw new Error("hydration index is not valid");
 					await execute(
@@ -191,6 +210,17 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 					console.log(`POLY_HYDRATION_INDEX_READY ${name}`);
 					break;
 				} catch (error) {
+					console.log(
+						JSON.stringify({
+							event: "poly.hydration.index_failure",
+							name,
+							phase,
+							code: error.code,
+							message: error.message,
+							remaining_ms: remaining(),
+							unsafe_session: unsafeSession,
+						}),
+					);
 					if (unsafeSession) throw error;
 					// Only an absent-before-build index with the full expected definition
 					// can be ours. Duplicate-object races are never owned by this attempt.
@@ -198,6 +228,14 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 					state = await inspect();
 					if (state && !state.valid) {
 						if (error.code === "42P07") throw error;
+						console.log(
+							JSON.stringify({
+								event: "poly.hydration.index_cleanup",
+								name,
+								phase: "mark_ownership",
+								remaining_ms: remaining(),
+							}),
+						);
 						await execute(
 							client.unsafe(`COMMENT ON INDEX public."${name}" IS '${marker}'`),
 						);
@@ -207,13 +245,13 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 				}
 			}
 		}
+	} catch (error) {
+		failure = error;
+		throw error;
 	} finally {
 		if (!unsafeSession) {
 			deadline = performance.now() + 3 * budget.cancelMs;
-			await execute(
-				client`SELECT pg_advisory_unlock(${lock})`,
-				budget.cancelMs,
-			);
+			await unlock();
 		}
 	}
 }
