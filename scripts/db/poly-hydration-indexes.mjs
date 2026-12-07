@@ -100,11 +100,11 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 		if (!existing.fills || !existing.positions)
 			throw new Error("partial schema: migrate prerequisite tables first");
 		const statements = readFileSync(
-			join(folder, "0099_hydration_identity.sql"),
+			join(folder, "0100_hydration_identity.sql"),
 			"utf8",
 		).split("--> statement-breakpoint");
 		const manifest = JSON.parse(
-			readFileSync(join(folder, "0099_hydration-indexes.json"), "utf8"),
+			readFileSync(join(folder, "0100_hydration-indexes.json"), "utf8"),
 		);
 		for (const [i, expected] of manifest.entries()) {
 			const ddl = statements[i];
