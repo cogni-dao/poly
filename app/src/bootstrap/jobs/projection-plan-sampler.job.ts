@@ -8,12 +8,12 @@
  * Scope: Wiring and cadence only. The statements and the plan shaping live in `@/features/wallet-analysis/server/projection-plan-sampler`.
  * Invariants:
  *   - LEADER_ONLY_SEAM: started through the task.5016 jobs seam, so only the job-leader pod samples.
- *   - ONE_PLAN_PER_RUN: each run explains one statement in one read-only service-pool transaction (10 s timeout per statement, 20 s worst case).
+ *   - ONE_PLAN_PER_RUN: each run explains one statement in one read-only service-pool transaction (10 s timeout per statement, 30 s worst case).
  *     A pod that becomes the job leader runs after 2 minutes and then every 2 hours, so the three statements cycle in 6 hours.
  *   - SKIP_RULES: a run does nothing, and logs `poly.projection_plan.skipped` with its reason, when the database is over `DB_SIZE_GUARD_BYTES`,
  *     when no account or wallet qualifies, or when the previous run failed or timed out.
  *   - POOL_STALL_AND_OVERLAP: on a lane without injected pool limits the service pool has one connection, so a run can delay other service work
- *     by up to 20 s. Only the job leader runs it, so a blue/green overlap adds no second run.
+ *     by up to 30 s. Only the job leader runs it, so a blue/green overlap adds no second run.
  *   - TICK_NO_OVERLAP: a run still in flight when the next interval fires is skipped.
  *   - FAILURE_NEVER_CRASHES: a failed run logs `poly.projection_plan.sample_failed` (error code only) and the interval continues.
  *   - UNREF_TIMERS: the first-run timeout and the interval are unref'd.
@@ -44,6 +44,8 @@ export interface ProjectionPlanSamplerDeps {
 	sample?: (db: PlanDb, statement: PlanStatement) => Promise<PlanRun>;
 	pollMs?: number;
 	firstDelayMs?: number;
+	/** Test seam. Default: a random index, so frequent leader starts do not always run the same statement. */
+	startIndex?: number;
 }
 
 export function startProjectionPlanSamplerJob(
@@ -55,7 +57,8 @@ export function startProjectionPlanSamplerJob(
 	const log = deps.logger.child({ component: "projection-plan-sampler-job" });
 	let running = false;
 	let stopped = false;
-	let next = 0;
+	let next =
+		deps.startIndex ?? Math.floor(Math.random() * PLAN_STATEMENTS.length);
 	let previousFailed = false;
 
 	async function tick(): Promise<void> {

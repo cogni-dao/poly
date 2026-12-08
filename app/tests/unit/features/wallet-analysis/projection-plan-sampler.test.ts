@@ -100,6 +100,8 @@ describe("summarizeAnalyzedPlan", () => {
     const byNode = summarizeAnalyzedPlan("economic_projection", cte).nodes;
     expect(byNode.find((n) => n.node === "Seq Scan")?.exclusiveMs).toBe(900);
     expect(byNode.find((n) => n.node === "CTE Scan")?.exclusiveMs).toBe(50);
+    // 1000 - 950 (the scan, which already holds the definition) = 50; the subplan is not subtracted again
+    expect(byNode.find((n) => n.node === "Aggregate")?.exclusiveMs).toBe(50);
   });
 
   it("caps the node list", () => {
@@ -161,7 +163,8 @@ describe("sampleProjectionPlan", () => {
     const run = await sampleProjectionPlan(db, "order_summary");
     expect(run.kind).toBe("sampled");
     expect(transactionOptions).toEqual([{ accessMode: "read only" }]);
-    expect(statements[0]).toContain(`statement_timeout = '${PLAN_TIMEOUT}'`);
+    expect(PLAN_TIMEOUT).toBe("10s");
+    expect(statements[0]).toContain("statement_timeout = '10s'");
     expect(statements.filter((s) => s.startsWith("EXPLAIN"))).toHaveLength(1);
     expect(statements.find((s) => s.startsWith("EXPLAIN"))).toMatch(
       /^EXPLAIN \(ANALYZE, BUFFERS, FORMAT JSON\)/
@@ -173,6 +176,17 @@ describe("sampleProjectionPlan", () => {
     expect(await sampleProjectionPlan(db, "economic_projection")).toEqual({
       kind: "skipped",
       reason: "db_size_guard",
+    });
+    expect(statements.some((s) => s.startsWith("EXPLAIN"))).toBe(false);
+    // the guard runs before any user-table read
+    expect(statements.some((s) => s.includes("poly_copy_trade_fills"))).toBe(false);
+  });
+
+  it("fails closed when the size cannot be read", async () => {
+    const { db, statements } = fakeDb({ bytes: Number.NaN });
+    expect(await sampleProjectionPlan(db, "order_summary")).toEqual({
+      kind: "skipped",
+      reason: "db_size_unreadable",
     });
     expect(statements.some((s) => s.startsWith("EXPLAIN"))).toBe(false);
   });
@@ -209,6 +223,7 @@ describe("plan sampler job", () => {
       // biome-ignore lint/suspicious/noExplicitAny: test logger
       logger: logger as any,
       sample,
+      startIndex: 0,
     });
     await vi.advanceTimersByTimeAsync(PLAN_SAMPLE_FIRST_DELAY_MS);
     expect(sample).toHaveBeenCalledTimes(1);

@@ -29,9 +29,13 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 const dialect = new PgDialect();
 const sqlText = (q: SQL): string => dialect.sqlToQuery(q).sql;
 
-function fakeDb(statements: string[]): StorageDb {
+function fakeDb(
+	statements: string[],
+	transactionOptions: unknown[] = [],
+): StorageDb {
 	return {
-		async transaction(fn) {
+		async transaction(fn, options) {
+			transactionOptions.push(options);
 			return fn({
 				async execute(q) {
 					const text = sqlText(q);
@@ -49,15 +53,20 @@ function fakeDb(statements: string[]): StorageDb {
 describe("label key census", () => {
 	it("is sampled, bounded and reads fixed key names only", async () => {
 		const statements: string[] = [];
-		await sampleLabelKeyCensus(fakeDb(statements));
+		const transactionOptions: unknown[] = [];
+		await sampleLabelKeyCensus(fakeDb(statements, transactionOptions));
+		expect(transactionOptions).toEqual([{ accessMode: "read only" }]);
 		expect(statements[0]).toContain("statement_timeout = '5s'");
 		const queries = statements.slice(1);
 		expect(queries).toHaveLength(3);
 		for (const text of queries) {
 			expect(text).toContain("TABLESAMPLE SYSTEM (0.1)");
 			expect(text).toContain(`LIMIT ${CENSUS_GROUP_LIMIT}`);
-			// counts only: no raw value is selected
-			expect(text).not.toMatch(/select\s+raw|,\s*raw\s*,/i);
+			// counts only: the only use of `raw` is the key-presence test
+			const beforeFrom = text.split(" FROM ")[0] ?? "";
+			expect(beforeFrom.replaceAll("jsonb_exists(raw,", "")).not.toMatch(
+				/\braw\b/,
+			);
 		}
 	});
 

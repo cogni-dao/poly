@@ -2486,7 +2486,8 @@ function createContainer(): Container {
 	// operator cannot read node databases, so the job leader samples the Postgres
 	// catalog every 10 minutes (service pool, one brief read-only transaction,
 	// statement_timeout 5s) and sets poly_db_* gauges. No env gate: it is cheap,
-	// catalog-only, and the first storage alert must not depend on a switch.
+	// and the first storage alert must not depend on a switch. The gauge sample is catalog-only;
+	// the one-shot label-key census samples three saved-payload tables and keeps key counts only.
 	void (async () => {
 		try {
 			const { startDbStorageTelemetryJob } = await import(
@@ -2521,7 +2522,7 @@ function createContainer(): Container {
 
 	// task.1791071032 — production plan sampler. Each run explains ONE of the three heaviest
 	// portfolio-snapshot statements (2 minutes after this pod becomes job leader, then
-	// every 2 hours), on the service pool, off the request path (20 s at most). Lane gate in code,
+	// every 2 hours), on the service pool, off the request path (30 s at most). Lane gate in code,
 	// not a secret (feature-switch-not-a-secret): production and candidate-a only.
 	if (
 		env.DEPLOY_ENVIRONMENT === "production" ||

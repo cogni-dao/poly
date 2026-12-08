@@ -10,10 +10,10 @@
  * Invariants:
  *   - OFF_THE_REQUEST_PATH: it runs on the service pool from a leader job, never inside a user request, so a slow plan cannot hold an account connection.
  *   - ONE_PLAN_PER_RUN: a run explains exactly one statement in its own short transaction. A failed or timed-out statement cannot discard another plan.
- *   - BOUNDED_READ: `READ ONLY` transaction, `SET LOCAL statement_timeout = '10s'` (it applies to each statement, so the account lookup and the
- *     explained statement cost 20 s at most), `jit = off`. The account lookup reads only the last 7 days of fills.
+ *   - BOUNDED_READ: `READ ONLY` transaction, `SET LOCAL statement_timeout = '10s'` (it applies to each statement; the account lookup, the wallet read and the
+ *     explained statement cost 30 s at most), `jit = off`. The account lookup reads only the last 7 days of fills.
  *   - SIZE_GUARD: the run does nothing when `pg_database_size` is above `DB_SIZE_GUARD_BYTES`, because ANALYZE executes the statement and the disk is near full.
- *   - POOL_STALL_AND_OVERLAP: on a lane without injected pool limits the service pool has one connection, so jobs and sign-in queue for up to 20 s while a run holds it.
+ *   - POOL_STALL_AND_OVERLAP: on a lane without injected pool limits the service pool has one connection, so jobs and sign-in queue for up to 30 s while a run holds it.
  *     Only the job leader runs it, so a blue/green overlap adds no second run.
  *   - LOWER_BOUND_FOR_APP_ROLE: the service role bypasses row-level security, so these plans omit the policy cost the app role pays.
  *     Compare `executionMs` with the logged `economicProjectionMs` of the same hour.
@@ -124,7 +124,12 @@ export function summarizeAnalyzedPlan(
   const nodes: PlanNodeSummary[] = [];
   walk(root, (node) => {
     const total = num(node["Actual Total Time"]);
-    const children = (node.Plans ?? []).reduce((sum, child) => sum + own(child), 0);
+    // A `CTE <name>` subplan is charged to the scan that ran it, so the parent does not subtract it twice.
+    const children = (node.Plans ?? []).reduce(
+      (sum, child) =>
+        label(child["Subplan Name"])?.startsWith("CTE ") ? sum : sum + own(child),
+      0
+    );
     const cte =
       label(node["CTE Name"]) ?? label(node["Subplan Name"])?.replace(/^CTE /, "") ?? null;
     const scanned = cte && longestScan.get(cte) === node ? (definitionMs.get(cte) ?? 0) : 0;
@@ -172,7 +177,11 @@ export type PlanRun =
   | { kind: "sampled"; plan: PlanSummary }
   | {
       kind: "skipped";
-      reason: "db_size_guard" | "no_active_account" | "no_wallet_address";
+      reason:
+        | "db_size_guard"
+        | "db_size_unreadable"
+        | "no_active_account"
+        | "no_wallet_address";
     };
 
 /**
@@ -194,7 +203,10 @@ export async function sampleProjectionPlan(
           )
         )[0]?.bytes
       );
-      if (!Number.isFinite(bytes) || bytes > DB_SIZE_GUARD_BYTES)
+      // Fail closed: an unreadable size skips the run.
+      if (!Number.isFinite(bytes))
+        return { kind: "skipped", reason: "db_size_unreadable" } as const;
+      if (bytes > DB_SIZE_GUARD_BYTES)
         return { kind: "skipped", reason: "db_size_guard" } as const;
       const account = rowsOf(
         await tx.execute(sql`
