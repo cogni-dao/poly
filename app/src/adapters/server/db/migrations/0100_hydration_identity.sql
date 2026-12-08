@@ -1,0 +1,7 @@
+CREATE INDEX IF NOT EXISTS "poly_copy_trade_fills_hydration_identity_idx" ON "poly_copy_trade_fills" USING btree ("billing_account_id","target_id",lower(COALESCE(NULLIF("attributes"->>'condition_id', ''), NULLIF(regexp_replace("market_id", '^prediction-market:polymarket:', ''), ''))),NULLIF("attributes"->>'token_id', ''),"observed_at" DESC NULLS LAST,"updated_at" DESC NULLS LAST,"client_order_id" DESC NULLS LAST) WHERE "poly_copy_trade_fills"."order_id" IS NOT NULL AND "poly_copy_trade_fills"."mode" = 'live'
+        AND (COALESCE("poly_copy_trade_fills"."attributes"->>'position_gap_version', '') <> '3'
+          OR "poly_copy_trade_fills"."attributes"->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position'))
+        AND (COALESCE("poly_copy_trade_fills"."shares", 0) > 0 OR "poly_copy_trade_fills"."status" = 'filled'
+          OR (COALESCE("poly_copy_trade_fills"."attributes"->>'filled_size_usdc', '') ~ '^[0-9]+(\.[0-9]+)?$'
+            AND ("poly_copy_trade_fills"."attributes"->>'filled_size_usdc')::numeric > 0));--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "poly_trader_current_positions_hydration_key_idx" ON "poly_trader_current_positions" USING btree ("trader_wallet_id",lower("condition_id"),"token_id");

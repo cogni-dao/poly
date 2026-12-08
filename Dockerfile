@@ -99,7 +99,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/.cogni ./.cogni
 # as an initContainer. The runner needs the shared wrapper + this node's migrations folder
 # colocated at the expected paths. Mirrors operator/Dockerfile (task.0370 step 1).
 COPY --from=builder --chown=nextjs:nodejs /app/app/src/adapters/server/db/migrations /app/app/migrations
-COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/migrate.mjs /app/app/migrate.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/migrate.mjs /app/app/migrate-core.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/poly-hydration-migrate.mjs /app/app/migrate.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/poly-hydration-indexes.mjs /app/app/poly-hydration-indexes.mjs
 # Doltgres migrate runner — task.5077: applies @cogni/node-template-doltgres-schema
 # migrations against `knowledge_node_template`, then stamps a dolt_commit so DDL
 # lands in dolt_log.

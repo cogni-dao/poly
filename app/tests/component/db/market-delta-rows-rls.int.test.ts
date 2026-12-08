@@ -3,7 +3,7 @@
 
 /**
  * Module: `@tests/component/db/market-delta-rows-rls.int.test`
- * Purpose: Prove, on real Postgres, that `poly_market_delta_rows` (migration 0099) is private to its tenant: the owner reads and writes it,
+ * Purpose: Prove, on real Postgres, that `poly_market_delta_rows` (migration 0101) is private to its tenant: the owner reads and writes it,
  *   a live `account:read` grantee reads it and nothing else, and a stranger, a wrong-scope, an expired and a revoked grantee read zero rows.
  * Scope: Real Postgres app/service roles through the app `withTenantScope`; the table's `tenant_isolation` owner policy and the add-only
  *   `poly_market_delta_rows_delegated_select` policy. Does not test the writer (S2) or the read capability (S3).
@@ -12,7 +12,7 @@
  *   - CROSS_TENANT_IS_ZERO: a grant on account A never exposes account B.
  *   - DELEGATED_READ_GRANTS_NO_WRITE: the delegate cannot insert, update or delete; the owner can write only its own account.
  * Side-effects: IO (testcontainers Postgres)
- * Links: task.1791071019, app/src/adapters/server/db/migrations/0099_market_delta_v2_rows.sql, app/tests/component/db/account-grant-rls.int.test.ts (precedent)
+ * Links: task.1791071019, app/src/adapters/server/db/migrations/0101_market_delta_v2_rows.sql, app/tests/component/db/account-grant-rls.int.test.ts (precedent)
  * @internal
  */
 

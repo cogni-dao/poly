@@ -1,4 +1,4 @@
--- Poly 0099 (EXPAND): the saved inputs and results of the one market-delta calculator (story.5031 S1, task.1791071019; design atom `market-delta-contract`). Three new tables, no data change, no drop.
+-- Poly 0101 (EXPAND): the saved inputs and results of the one market-delta calculator (story.5031 S1, task.1791071019; design atom `market-delta-contract`). Three new tables, no data change, no drop.
 --   poly_public_position_legs  public Data API v2 legs of both wallets + Gamma settle price/closedTime. Public data, no RLS (same family as poly_trader_*).
 --   poly_market_delta_rows     one row per finished market per (our wallet, target wallet, calculator version). Private (which target a tenant copies): ENABLE + FORCE RLS, the existing
 --                              `tenant_isolation` owner policy, plus the add-only FOR SELECT policy `poly_market_delta_rows_delegated_select` on the live predicate
