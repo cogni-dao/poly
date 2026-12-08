@@ -448,6 +448,11 @@ describe("paper facts project into the live tables (migration 0083)", () => {
 
       expect(result.fills).toBe(0);
       expect(after).toHaveLength(before.length);
+      // WRITE_ON_CHANGE (task.1791071029): same marks, so no payload rewrite;
+      // every priced row still gets a newer `last_observed_at`.
+      expect(result.rowWrites.offered).toBeGreaterThan(0);
+      expect(result.rowWrites.rewritten).toBe(0);
+      expect(result.rowWrites.stamped).toBe(result.rowWrites.offered);
     });
 
     it("aggregates the open position and marks it at the injected mid", async () => {

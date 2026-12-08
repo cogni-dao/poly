@@ -1843,4 +1843,79 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 				.where(eq(polyTraderWallets.id, wallet.id));
 		}
 	});
+
+	it("a newer Position-gap book with the same economics keeps the served values and advances last_observed_at (task.1791071029)", async () => {
+		const first = positionGapSnapshot({
+			snapshotId: `position-gap-stamp-1-${suffix}`,
+			updatedAt: "2026-10-10T10:00:00.000Z",
+			sharesA: 100,
+			includeB: true,
+		});
+		await persistPositionGapTargetSnapshot({ db, snapshot: first });
+		const [wallet] = await db
+			.select({ id: polyTraderWallets.id })
+			.from(polyTraderWallets)
+			.where(eq(polyTraderWallets.walletAddress, POSITION_GAP_WALLET));
+		if (!wallet)
+			throw new Error("Position-gap target wallet was not persisted");
+		const read = () =>
+			db
+				.select()
+				.from(polyTraderCurrentPositions)
+				.where(eq(polyTraderCurrentPositions.traderWalletId, wallet.id))
+				.orderBy(polyTraderCurrentPositions.tokenId);
+		try {
+			const before = await read();
+			expect(before).toHaveLength(2);
+
+			const same = positionGapSnapshot({
+				snapshotId: `position-gap-stamp-2-${suffix}`,
+				updatedAt: "2026-10-10T10:01:00.000Z",
+				sharesA: 100,
+				includeB: true,
+			});
+			await expect(
+				persistPositionGapTargetSnapshot({ db, snapshot: same }),
+			).resolves.toMatchObject({ applied: true });
+			const after = await read();
+			expect(after).toHaveLength(before.length);
+			for (const [i, row] of after.entries()) {
+				const prior = before[i];
+				// `raw` carries the snapshot's provenance, so it may differ by design.
+				expect({
+					active: row.active,
+					shares: row.shares,
+					costBasisUsdc: row.costBasisUsdc,
+					currentValueUsdc: row.currentValueUsdc,
+					avgPrice: row.avgPrice,
+					contentHash: row.contentHash,
+				}).toEqual({
+					active: prior?.active,
+					shares: prior?.shares,
+					costBasisUsdc: prior?.costBasisUsdc,
+					currentValueUsdc: prior?.currentValueUsdc,
+					avgPrice: prior?.avgPrice,
+					contentHash: prior?.contentHash,
+				});
+				expect(row.lastObservedAt).toEqual(new Date(same.updatedAtMs));
+			}
+
+			const moved = positionGapSnapshot({
+				snapshotId: `position-gap-stamp-3-${suffix}`,
+				updatedAt: "2026-10-10T10:02:00.000Z",
+				sharesA: 130,
+				includeB: true,
+			});
+			await persistPositionGapTargetSnapshot({ db, snapshot: moved });
+			const rewritten = await read();
+			expect(
+				rewritten.find((row) => row.tokenId === POSITION_GAP_TOKEN_A)?.shares,
+			).toBe("130.00000000");
+		} finally {
+			await db
+				.delete(polyTraderWallets)
+				.where(eq(polyTraderWallets.id, wallet.id));
+		}
+	});
+
 });

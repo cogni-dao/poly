@@ -112,6 +112,12 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { derivePaperAccountAddress } from "@/features/paper-accounts";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
+import {
+  currentPositionPayloadChanged,
+  currentPositionUpsertSet,
+  type PositionRowWrites,
+  stampUnchangedCurrentPositions,
+} from "./current-position-write";
 import { persistWalletBalanceFact } from "./wallet-balance-snapshot-service";
 
 type Db =
@@ -237,6 +243,8 @@ export type PaperObservationResult = {
   unpricedPositions: number;
   /** Whether the NAV row was published this tick. */
   navPublished: boolean;
+  /** WRITE_ON_CHANGE counters of the current-position upsert (task.1791071029). */
+  rowWrites: PositionRowWrites;
   /** Public mark calls made during this tick. */
   marksAttempted: number;
   /** Mark calls that returned an authoritative value. */
@@ -809,6 +817,8 @@ export async function projectPaperPositionsAndNav(input: {
   markRefreshLimit?: number;
 }): Promise<{
   positions: number;
+  /** WRITE_ON_CHANGE counters of the current-position upsert (task.1791071029). */
+  rowWrites: PositionRowWrites;
   unpricedPositions: number;
   navPublished: boolean;
   marksAttempted: number;
@@ -980,9 +990,10 @@ export async function projectPaperPositionsAndNav(input: {
     );
   }
 
-  if (prepared.length > 0) {
-    await writePaperPositionRows(input.db, traderWalletId, prepared, now);
-  }
+  const rowWrites: PositionRowWrites =
+    prepared.length > 0
+      ? await writePaperPositionRows(input.db, traderWalletId, prepared, now)
+      : { offered: 0, rewritten: 0, stamped: 0 };
 
   const fees = await readPaperFeesUsdc(input.db, account.billingAccountId);
   const seedUsdc = Number(account.seedUsdc);
@@ -1081,6 +1092,7 @@ export async function projectPaperPositionsAndNav(input: {
 
   return {
     positions: prepared.length,
+    rowWrites,
     unpricedPositions: unpriced.length,
     navPublished: navPublishable,
     marksAttempted: refreshWindow.length,
@@ -1127,7 +1139,7 @@ async function writePaperPositionRows(
   traderWalletId: string,
   prepared: readonly PreparedPaperPosition[],
   capturedAt: Date
-): Promise<void> {
+): Promise<PositionRowWrites> {
   await db
     .insert(polyTraderPositionSnapshots)
     .values(
@@ -1153,7 +1165,13 @@ async function writePaperPositionRows(
       ],
     });
 
-  await db
+  // WRITE_ON_CHANGE (task.1791071029): rewrite a row only when its payload
+  // changed; stamp the rest with a narrow UPDATE.
+  const expressions = {
+    active: sql`excluded.active`,
+    raw: sql`excluded.raw`,
+  };
+  const rewritten = await db
     .insert(polyTraderCurrentPositions)
     .values(
       prepared.map((position) => ({
@@ -1176,17 +1194,23 @@ async function writePaperPositionRows(
         polyTraderCurrentPositions.conditionId,
         polyTraderCurrentPositions.tokenId,
       ],
-      set: {
-        active: sql`excluded.active`,
-        shares: sql`excluded.shares`,
-        costBasisUsdc: sql`excluded.cost_basis_usdc`,
-        currentValueUsdc: sql`excluded.current_value_usdc`,
-        avgPrice: sql`excluded.avg_price`,
-        contentHash: sql`excluded.content_hash`,
-        lastObservedAt: capturedAt,
-        raw: sql`excluded.raw`,
-      },
-    });
+      set: currentPositionUpsertSet(expressions, capturedAt),
+      setWhere: currentPositionPayloadChanged(expressions),
+    })
+    .returning({ one: sql`1` });
+  const stamped = await stampUnchangedCurrentPositions(db, {
+    traderWalletId,
+    keys: prepared.map((position) => ({
+      conditionId: position.conditionId,
+      tokenId: position.tokenId,
+    })),
+    observedAt: capturedAt,
+  });
+  return {
+    offered: prepared.length,
+    rewritten: rewritten.length,
+    stamped,
+  };
 }
 
 /**
@@ -1368,6 +1392,9 @@ export async function observePaperWallet(input: {
       marks_attempted: positions.marksAttempted,
       marks_refreshed: positions.marksRefreshed,
       marks_reused: positions.marksReused,
+      rows_offered: positions.rowWrites.offered,
+      rows_rewritten: positions.rowWrites.rewritten,
+      rows_stamped: positions.rowWrites.stamped,
       duration_ms: Date.now() - startedAt,
     },
     "paper wallet observed"
@@ -1376,6 +1403,7 @@ export async function observePaperWallet(input: {
   return {
     fills: projected.inserted,
     positions: positions.positions,
+    rowWrites: positions.rowWrites,
     unpricedPositions: positions.unpricedPositions,
     navPublished: positions.navPublished,
     marksAttempted: positions.marksAttempted,

@@ -73,6 +73,12 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pLimit from "p-limit";
 import { recoverEconomicObservations, type EconomicSettlementReader } from "./economic-observation-recovery";
+import {
+  currentPositionPayloadChanged,
+  currentPositionUpsertSet,
+  type PositionRowWrites,
+  stampUnchangedCurrentPositions,
+} from "./current-position-write";
 import { hydrateCopyTargetPositions } from "./copy-target-position-hydration-service";
 import { PAPER_WALLET_KIND } from "./paper-fact-source";
 
@@ -283,6 +289,8 @@ type PersistedCurrentPositions = {
   complete: boolean;
   stalePositionRowsDeactivated: number;
   stalePositionRowsPreserved: number;
+  /** WRITE_ON_CHANGE counters of the current-position upsert (task.1791071029). */
+  rowWrites?: PositionRowWrites;
 };
 
 export interface MissingCurrentPosition {
@@ -504,6 +512,7 @@ export async function runTraderObservationTick(
   let positions = 0;
   let rollupFills = 0;
   let pnlPoints = 0;
+  let pnlPointsWritten = 0;
   let errors = (syncTenantWalletsFailed ? 1 : 0) + errorsBeforeLoop;
   let paperWalletsSkipped = 0;
 
@@ -574,6 +583,7 @@ export async function runTraderObservationTick(
             signal: deps.signal,
           });
           pnlPoints += pnlResult.inserted;
+          pnlPointsWritten += pnlResult.written;
         } catch (err: unknown) {
           if (deps.signal?.aborted) throw err;
           errors += 1;
@@ -755,6 +765,7 @@ export async function runTraderObservationTick(
       rollup_fills: rollupFills,
       paper_wallets_skipped: paperWalletsSkipped,
       pnl_points: pnlPoints,
+      pnl_points_written: pnlPointsWritten,
       pruned_pnl_points: prunedPnlPoints,
       pruned_position_snapshots: prunedPositionSnapshots,
       errors,
@@ -1682,6 +1693,7 @@ async function observePositionsSerialized(deps: {
       state,
       status: "ok",
       reason: "complete_all_zero",
+      ...(published.rowWrites ? { rowWrites: published.rowWrites } : {}),
       terminalAuthority,
       terminalRecovery,
       terminalRecoveryFailed,
@@ -1737,6 +1749,7 @@ function logPositionPublication(
     terminalRecovery?: TerminalRecovery | null;
     terminalRecoveryFailed?: boolean;
     totalChunkCount?: number;
+    rowWrites?: PositionRowWrites;
     published: boolean;
     startedAt: number;
   }
@@ -1780,6 +1793,9 @@ function logPositionPublication(
       wallet: deps.wallet.walletAddress,
       pages: input.pages,
       observed_count: input.fetchedCount,
+      rows_offered: input.rowWrites?.offered ?? 0,
+      rows_rewritten: input.rowWrites?.rewritten ?? 0,
+      rows_stamped: input.rowWrites?.stamped ?? 0,
       omitted_count: input.omittedCount,
       classified_count: input.authority.classifiedCount,
       zero_count: input.authority.zeroCount,
@@ -2334,6 +2350,37 @@ function samePositionKeys(
   );
 }
 
+/**
+ * `active` and `raw` the observer's current-position upsert writes.
+ *
+ * `active` is the FINAL state the two terminal UPDATEs below used to leave
+ * (task.1791071029): false for a redeemable row or a resolved market. Computing
+ * it here stops the old write-true-then-write-false pair on every terminal row
+ * every tick (bug.5434). The UPDATEs stay as a net for rows new in this tick.
+ * `raw` keeps the reserved recovery envelope of the saved row.
+ */
+function observerCurrentPositionExpressions() {
+  return {
+    active: sql`NOT (
+      COALESCE(excluded.raw->>'redeemable', '') = 'true'
+      OR EXISTS (
+        SELECT 1 FROM poly_market_outcomes o
+        WHERE lower(o.condition_id) = lower(excluded.condition_id)
+          AND o.token_id = excluded.token_id
+          AND o.outcome IN ('winner', 'loser')
+      )
+    )`,
+    raw: sql`excluded.raw || CASE
+      WHEN jsonb_typeof(${polyTraderCurrentPositions.raw}->'economicObservationV1') = 'object'
+        THEN jsonb_build_object(
+          'economicObservationV1',
+          ${polyTraderCurrentPositions.raw}->'economicObservationV1'
+        )
+      ELSE '{}'::jsonb
+    END`,
+  };
+}
+
 async function persistPreparedCurrentPositions(
   db: Db,
   wallet: PolyTraderWallet,
@@ -2364,6 +2411,8 @@ async function persistPreparedCurrentPositions(
       raw,
     };
   });
+  let positionRowsRewritten = 0;
+  let positionRowsStamped = 0;
   if (values.length > 0) {
     await db
       .insert(polyTraderPositionSnapshots)
@@ -2377,7 +2426,10 @@ async function persistPreparedCurrentPositions(
         ],
       });
     signal?.throwIfAborted();
-    await db
+    // WRITE_ON_CHANGE (task.1791071029): rewrite a row only when its payload
+    // changed; stamp the rest with a narrow UPDATE (see current-position-write.ts).
+    const expressions = observerCurrentPositionExpressions();
+    const rewritten = await db
       .insert(polyTraderCurrentPositions)
       .values(
         values.map((value) => ({
@@ -2400,24 +2452,20 @@ async function persistPreparedCurrentPositions(
           polyTraderCurrentPositions.conditionId,
           polyTraderCurrentPositions.tokenId,
         ],
-        set: {
-          active: true,
-          shares: sql`excluded.shares`,
-          costBasisUsdc: sql`excluded.cost_basis_usdc`,
-          currentValueUsdc: sql`excluded.current_value_usdc`,
-          avgPrice: sql`excluded.avg_price`,
-          contentHash: sql`excluded.content_hash`,
-          lastObservedAt: capturedAt,
-          raw: sql`excluded.raw || CASE
-            WHEN jsonb_typeof(${polyTraderCurrentPositions.raw}->'economicObservationV1') = 'object'
-              THEN jsonb_build_object(
-                'economicObservationV1',
-                ${polyTraderCurrentPositions.raw}->'economicObservationV1'
-              )
-            ELSE '{}'::jsonb
-          END`,
-        },
-      });
+        set: currentPositionUpsertSet(expressions, capturedAt),
+        setWhere: currentPositionPayloadChanged(expressions),
+      })
+      .returning({ one: sql`1` });
+    signal?.throwIfAborted();
+    positionRowsRewritten = rewritten.length;
+    positionRowsStamped = await stampUnchangedCurrentPositions(db, {
+      traderWalletId: wallet.id,
+      keys: values.map((value) => ({
+        conditionId: value.conditionId,
+        tokenId: value.tokenId,
+      })),
+      observedAt: capturedAt,
+    });
   }
   // Resolved market terminality is independent of Data-API omission and is
   // retained from the existing writer contract. It executes in this same
@@ -2544,6 +2592,11 @@ async function persistPreparedCurrentPositions(
     complete: true,
     stalePositionRowsDeactivated: exactZero.length,
     stalePositionRowsPreserved: 0,
+    rowWrites: {
+      offered: values.length,
+      rewritten: positionRowsRewritten,
+      stamped: positionRowsStamped,
+    },
   };
 }
 

@@ -106,7 +106,9 @@ export async function runPriceHistoryTick(
   };
 
   const assets = await listAssetsToPoll(deps.db);
+  // `upserted` counts rows written (new or changed); `offered` counts rows fetched.
   let upserted = 0;
+  let offered = 0;
   let errors = 0;
 
   // Worker-pool fan-out (bug.5168): the prior shape
@@ -141,7 +143,8 @@ export async function runPriceHistoryTick(
           HOUR_FIDELITY,
           hourPoints
         );
-        upserted += n;
+        upserted += n.written;
+        offered += n.offered;
       } catch (err: unknown) {
         errors += 1;
         log.error(
@@ -166,7 +169,8 @@ export async function runPriceHistoryTick(
           DAY_FIDELITY,
           dayPoints
         );
-        upserted += n;
+        upserted += n.written;
+        offered += n.offered;
       } catch (err: unknown) {
         errors += 1;
         log.error(
@@ -203,6 +207,7 @@ export async function runPriceHistoryTick(
       event: "poly.market-price-history.tick_ok",
       assets: assets.length,
       polled: assets.length * 2,
+      offered,
       upserted,
       errors,
       pruned_hour_points: prunedHourPoints,
@@ -255,22 +260,25 @@ async function upsertPriceHistory(
   asset: string,
   fidelity: PriceHistoryFidelity,
   points: readonly ClobPriceHistoryPoint[]
-): Promise<number> {
-  if (points.length === 0) return 0;
+): Promise<{ offered: number; written: number }> {
+  if (points.length === 0) return { offered: 0, written: 0 };
   const dedupedByT = new Map<number, ClobPriceHistoryPoint>();
   for (const point of points) {
     if (!Number.isFinite(point.t) || !Number.isFinite(point.p)) continue;
     if (point.p < 0) continue;
     dedupedByT.set(point.t, point);
   }
-  if (dedupedByT.size === 0) return 0;
+  if (dedupedByT.size === 0) return { offered: 0, written: 0 };
   const rows = Array.from(dedupedByT.values()).map((point) => ({
     asset,
     fidelity,
     ts: new Date(point.t * 1_000),
     price: point.p.toFixed(8),
   }));
-  await db
+  // WRITE_ON_CHANGE (task.1791071029): a bucket whose price did not move is not
+  // rewritten. No reader uses `observed_at` on this table, so an unchanged row
+  // keeps its old stamp; a moved price gets a new one.
+  const written = await db
     .insert(polyMarketPriceHistory)
     .values(rows)
     .onConflictDoUpdate({
@@ -283,8 +291,10 @@ async function upsertPriceHistory(
         price: sql`excluded.price`,
         observedAt: sql`now()`,
       },
-    });
-  return rows.length;
+      setWhere: sql`${polyMarketPriceHistory.price} IS DISTINCT FROM excluded.price`,
+    })
+    .returning({ one: sql`1` });
+  return { offered: rows.length, written: written.length };
 }
 
 /** Retention helper: prune `1h` rows older than 35 days. `1d` kept indefinitely. */

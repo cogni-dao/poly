@@ -46,6 +46,12 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 import { liveCurrentPositionSql } from "./current-position-staleness";
+import {
+	currentPositionPayloadChanged,
+	currentPositionUpsertSet,
+	type PositionRowWrites,
+	stampUnchangedCurrentPositions,
+} from "./current-position-write";
 import { COPY_TARGET_POSITION_CURSOR_SOURCE } from "./position-observation-sources";
 
 type Db =
@@ -369,6 +375,9 @@ export async function hydrateCopyTargetPositions(input: {
 	}
 	let conditions = 0;
 	let rows = 0;
+	let rowsOffered = 0;
+	let rowsRewritten = 0;
+	let rowsStamped = 0;
 	let errors = 0;
 	for (const cohort of cohorts) {
 		input.signal?.throwIfAborted();
@@ -383,7 +392,7 @@ export async function hydrateCopyTargetPositions(input: {
 			const positivePositions = positions.filter(
 				(position) => position.size > 0,
 			);
-			await persistScopedTargetPositions({
+			const written = await persistScopedTargetPositions({
 				db: input.db,
 				targetWallet: cohort.targetWallet,
 				conditions: cohort.conditions,
@@ -391,6 +400,11 @@ export async function hydrateCopyTargetPositions(input: {
 			});
 			conditions += cohort.conditions.length;
 			rows += positivePositions.length;
+			if (written) {
+				rowsOffered += written.offered;
+				rowsRewritten += written.rewritten;
+				rowsStamped += written.stamped;
+			}
 		} catch (error) {
 			if (input.signal?.aborted) throw error;
 			errors += 1;
@@ -412,6 +426,9 @@ export async function hydrateCopyTargetPositions(input: {
 			cohort_count: cohorts.length,
 			condition_count: conditions,
 			position_rows: rows,
+			rows_offered: rowsOffered,
+			rows_rewritten: rowsRewritten,
+			rows_stamped: rowsStamped,
 			errors,
 		},
 		"copy-target V2 position hydration complete",
@@ -514,7 +531,7 @@ export async function persistPositionGapTargetSnapshot(input: {
 			});
 		}
 	}
-	const applied = await persistTargetPositionFacts({
+	const rowWrites = await persistTargetPositionFacts({
 		db: input.db,
 		targetWallet: snapshot.targetWallet,
 		positions,
@@ -523,7 +540,7 @@ export async function persistPositionGapTargetSnapshot(input: {
 		cursorNativeId: snapshot.snapshotId,
 	});
 	return {
-		applied,
+		applied: rowWrites !== null,
 		positions: positions.length,
 		snapshotId: snapshot.snapshotId,
 	};
@@ -534,7 +551,7 @@ async function persistScopedTargetPositions(input: {
 	targetWallet: string;
 	conditions: readonly string[];
 	positions: readonly PolymarketUserPosition[];
-}): Promise<void> {
+}): Promise<PositionRowWrites | null> {
 	const observedAt = new Date();
 	const positions: PersistedTargetPosition[] = input.positions.map(
 		(position) => ({
@@ -548,7 +565,7 @@ async function persistScopedTargetPositions(input: {
 			raw: position as unknown as Record<string, unknown>,
 		}),
 	);
-	await persistTargetPositionFacts({
+	return await persistTargetPositionFacts({
 		db: input.db,
 		targetWallet: input.targetWallet,
 		positions,
@@ -556,6 +573,20 @@ async function persistScopedTargetPositions(input: {
 		scopeConditions: input.conditions,
 		cursorNativeId: null,
 	});
+}
+
+/** `active` and `raw` the hydration upsert writes (same values as before the write-on-change guard). */
+function hydrationCurrentPositionExpressions() {
+	return {
+		active: sql`true`,
+		raw: sql`jsonb_strip_nulls(excluded.raw) || jsonb_build_object(
+              'outcome', coalesce(nullif(excluded.raw->>'outcome', ''), ${polyTraderCurrentPositions.raw}->>'outcome'),
+              'title', coalesce(nullif(excluded.raw->>'title', ''), ${polyTraderCurrentPositions.raw}->>'title'),
+              'slug', coalesce(nullif(excluded.raw->>'slug', ''), ${polyTraderCurrentPositions.raw}->>'slug'),
+              'eventTitle', coalesce(nullif(excluded.raw->>'eventTitle', ''), ${polyTraderCurrentPositions.raw}->>'eventTitle'),
+              'eventSlug', coalesce(nullif(excluded.raw->>'eventSlug', ''), ${polyTraderCurrentPositions.raw}->>'eventSlug')
+            )`,
+	};
 }
 
 async function persistTargetPositionFacts(input: {
@@ -566,7 +597,7 @@ async function persistTargetPositionFacts(input: {
 	/** null means the producer proved a complete whole-wallet publication. */
 	scopeConditions: readonly string[] | null;
 	cursorNativeId: string | null;
-}): Promise<boolean> {
+}): Promise<PositionRowWrites | null> {
 	const observedAtIso = input.observedAt.toISOString();
 	return (
 		input.db as unknown as {
@@ -600,9 +631,10 @@ async function persistTargetPositionFacts(input: {
 				existingCompleteCursor.lastSeenAt.getTime() >=
 					input.observedAt.getTime()
 			) {
-				return false;
+				return null;
 			}
 		}
+		let rowWrites: PositionRowWrites = { offered: 0, rewritten: 0, stamped: 0 };
 		const values = input.positions.map((position) => ({
 			traderWalletId: wallet.id,
 			...position,
@@ -620,7 +652,10 @@ async function persistTargetPositionFacts(input: {
 						polyTraderPositionSnapshots.contentHash,
 					],
 				});
-			await tx
+			// WRITE_ON_CHANGE (task.1791071029): rewrite a row only when its payload
+			// changed; stamp the rest with a narrow UPDATE.
+			const expressions = hydrationCurrentPositionExpressions();
+			const rewritten = await tx
 				.insert(polyTraderCurrentPositions)
 				.values(
 					values.map((value) => ({
@@ -643,24 +678,23 @@ async function persistTargetPositionFacts(input: {
 						polyTraderCurrentPositions.conditionId,
 						polyTraderCurrentPositions.tokenId,
 					],
-					set: {
-						active: true,
-						shares: sql`excluded.shares`,
-						costBasisUsdc: sql`excluded.cost_basis_usdc`,
-						currentValueUsdc: sql`excluded.current_value_usdc`,
-						avgPrice: sql`excluded.avg_price`,
-						contentHash: sql`excluded.content_hash`,
-						lastObservedAt: input.observedAt,
-						raw: sql`jsonb_strip_nulls(excluded.raw) || jsonb_build_object(
-              'outcome', coalesce(nullif(excluded.raw->>'outcome', ''), ${polyTraderCurrentPositions.raw}->>'outcome'),
-              'title', coalesce(nullif(excluded.raw->>'title', ''), ${polyTraderCurrentPositions.raw}->>'title'),
-              'slug', coalesce(nullif(excluded.raw->>'slug', ''), ${polyTraderCurrentPositions.raw}->>'slug'),
-              'eventTitle', coalesce(nullif(excluded.raw->>'eventTitle', ''), ${polyTraderCurrentPositions.raw}->>'eventTitle'),
-              'eventSlug', coalesce(nullif(excluded.raw->>'eventSlug', ''), ${polyTraderCurrentPositions.raw}->>'eventSlug')
-            )`,
-					},
-					setWhere: sql`${polyTraderCurrentPositions.lastObservedAt} <= excluded.last_observed_at`,
-				});
+					set: currentPositionUpsertSet(expressions, input.observedAt),
+					setWhere: sql`${polyTraderCurrentPositions.lastObservedAt} <= excluded.last_observed_at AND (${currentPositionPayloadChanged(expressions)})`,
+				})
+				.returning({ one: sql`1` });
+			const stamped = await stampUnchangedCurrentPositions(tx, {
+				traderWalletId: wallet.id,
+				keys: values.map((value) => ({
+					conditionId: value.conditionId,
+					tokenId: value.tokenId,
+				})),
+				observedAt: input.observedAt,
+			});
+			rowWrites = {
+				offered: values.length,
+				rewritten: rewritten.length,
+				stamped,
+			};
 		}
 
 		const observedKeys = JSON.stringify(
@@ -727,7 +761,7 @@ async function persistTargetPositionFacts(input: {
 					updatedAt: sql`GREATEST(${polyTraderIngestionCursors.updatedAt}, excluded.updated_at)`,
 				},
 			});
-		return true;
+		return rowWrites;
 	});
 }
 
