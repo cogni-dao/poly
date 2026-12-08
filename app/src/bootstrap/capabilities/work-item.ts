@@ -36,6 +36,7 @@ import type {
   EnvelopeDegradedEvent,
   ItemLinksPort,
   MoveReadingPort,
+  WriteAttribution,
 } from "@cogni/work-items";
 import {
   composeItemEnvelope,
@@ -61,7 +62,8 @@ export interface WorkItemCapabilityDeps {
   readonly log?: ((event: EnvelopeDegradedEvent) => void) | undefined;
   readonly backlogWriter?: {
     readonly store: Pick<WorkItemsDoltgresPort, "patch">;
-    readonly principalId: () => string;
+    /** The run's attribution, resolved at invocation (never at construction); fails closed without an acting principal. */
+    readonly attribution: () => WriteAttribution;
   };
 }
 
@@ -184,7 +186,7 @@ export function createWorkItemCapability(
               reason: input.reason,
               ...(input.cites !== undefined && { cites: input.cites }),
             },
-            writer.principalId(),
+            writer.attribution(),
           );
           return toWorkItemInfo(updated);
         } catch (error) {

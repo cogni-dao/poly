@@ -54,8 +54,10 @@ import { toUserId, userActor } from "@cogni/ids";
 import {
 	type ContributionService,
 	createContributionService,
+	bindEdoToolCapability,
 	createEdoCapability,
 	createKnowledgeCapability,
+	type EdoCapability as EdoWriteCapability,
 	type KnowledgeStorePort,
 	shapeGate,
 } from "@cogni/knowledge-store";
@@ -91,6 +93,7 @@ import {
 	Connection as TemporalConnection,
 	type WorkflowClient,
 } from "@temporalio/client";
+import { runAttribution } from "@/bootstrap/run-attribution";
 import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
 import type { Logger } from "pino";
 import {
@@ -110,7 +113,6 @@ import {
 	GITHUB_ADAPTER_VERSION,
 	GitHubWebhookNormalizer,
 	getAppDb,
-	getExecutionScope,
 	LangfuseAdapter,
 	LiteLlmAdapter,
 	type MimirAdapterConfig,
@@ -326,7 +328,7 @@ export interface Container {
 	/** Direct knowledge store port — exposed for the cookie-only browse endpoint. Undefined when DOLTGRES_URL is unset. */
 	knowledgeStorePort: KnowledgeStorePort | undefined;
 	/** EDO hypothesis-loop capability for the langgraph tool bindings AND the bearer-auth REST routes under /api/v1/edo. Always present (stubs throw when DOLTGRES_URL is unset). */
-	edoCapability: EdoCapability;
+	edoCapability: EdoWriteCapability;
 	/** Thread persistence scoped to a user (RLS enforced) */
 	threadPersistenceForUser(userId: UserId): ThreadPersistencePort;
 	/** Governance status queries (system tenant scope) */
@@ -2737,7 +2739,7 @@ function createContainer(): Container {
 	// KnowledgeCapability + EdoCapability for AI tools (require DOLTGRES_URL)
 	let goalMetrics: MetricService | undefined;
 	let knowledgeCapability: KnowledgeCapability;
-	let edoCapability: EdoCapability;
+	let edoCapability: EdoWriteCapability;
 	let knowledgeContributionService: ContributionService | undefined;
 	let knowledgeStorePort: KnowledgeStorePort | undefined;
 	let workItemArtifacts: WorkItemArtifactDeps | undefined;
@@ -2946,19 +2948,21 @@ function createContainer(): Container {
 		log: (event) => log.warn(event, "work.items.envelope_degraded"),
 		backlogWriter: {
 			store: workItemAdapter,
-			principalId: () => {
-				const actor = getExecutionScope().actorUserId;
-				if (!actor) throw new Error("Authenticated work-item actor required");
-				return actor;
-			},
+			attribution: runAttribution,
 		},
 	});
+
+	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): a tool never builds an attribution; the host binds the run's at each call.
+	const edoToolCapability: EdoCapability = bindEdoToolCapability(
+		edoCapability,
+		runAttribution,
+	);
 
 	// ToolSource with real implementations (per CAPABILITY_INJECTION)
 	const toolBindings = createToolBindings({
 		nodePublicOrigin: env.APP_BASE_URL,
 		knowledgeCapability,
-		edoCapability,
+		edoCapability: edoToolCapability,
 		metricsCapability,
 		webSearchCapability,
 		repoCapability,
