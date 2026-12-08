@@ -9,7 +9,8 @@
  * Scope: Pure plan shaping, the statement list, and one bounded read-only transaction. No scheduling (the leader job owns cadence), no writes.
  * Invariants:
  *   - OFF_THE_REQUEST_PATH: it runs on the service pool from a leader job, never inside a user request, so a slow plan cannot hold an account connection.
- *   - BOUNDED_READ: `READ ONLY` transaction, `SET LOCAL statement_timeout = '20s'`, `jit = off`; the account lookup is bounded to the last 7 days of fills.
+ *   - BOUNDED_READ: `READ ONLY` transaction, `SET LOCAL statement_timeout = '20s'` (it applies to each of the four statements, so 80 s worst case), `jit = off`; the account lookup is bounded to the last 7 days of fills.
+ *   - LOWER_BOUND_FOR_APP_ROLE: the service role bypasses row-level security, so these plans omit the policy cost the app role pays. Compare `executionMs` with the logged `economicProjectionMs` of the same hour.
  *   - NO_VALUES_OUT: the shaped output holds node type, relation, index, CTE name, actual rows, actual milliseconds and buffer counts.
  *     It holds no predicate, no filter text, no value, and no account or wallet id.
  *   - TOP_NODES_ONLY: at most `PLAN_NODE_LIMIT` nodes per statement, slowest first by exclusive time.

@@ -2518,7 +2518,7 @@ function createContainer(): Container {
 
 	// task.1791071032 — production plan sampler. It explains the three heaviest
 	// portfolio-snapshot statements once per leadership and every 6 hours, on the
-	// service pool, off the request path (21 s at most per run). Lane gate in code,
+	// service pool, off the request path (four statements of 20 s each at most). Lane gate in code,
 	// not a secret (feature-switch-not-a-secret): production and candidate-a only.
 	if (
 		env.DEPLOY_ENVIRONMENT === "production" ||

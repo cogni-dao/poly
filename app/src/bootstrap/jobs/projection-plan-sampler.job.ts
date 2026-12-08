@@ -8,7 +8,7 @@
  * Scope: Wiring and cadence only. The statements and the plan shaping live in `@/features/wallet-analysis/server/projection-plan-sampler`.
  * Invariants:
  *   - LEADER_ONLY_SEAM: started through the task.5016 jobs seam, so only the job-leader pod samples.
- *   - SERVICE_POOL_ONE_BRIEF_CONNECTION: one read-only transaction on the service pool, at most 20 s per run, once per leadership and then every 6 hours.
+ *   - SERVICE_POOL_ONE_BRIEF_CONNECTION: one read-only transaction on the service pool: an account lookup and three EXPLAIN ANALYZE statements, each with a 20 s timeout (80 s worst case), once when a pod becomes the job leader and then every 6 hours.
  *   - TICK_NO_OVERLAP: a run still in flight when the next interval fires is skipped.
  *   - FAILURE_NEVER_CRASHES: a failed run logs `poly.projection_plan.sample_failed` (error code only) and the interval continues.
  *   - UNREF_TIMERS: the first-run timeout and the interval are unref'd.
