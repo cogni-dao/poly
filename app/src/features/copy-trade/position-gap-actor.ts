@@ -212,6 +212,14 @@ export function startPositionGapActor(
 	let cursor = Math.floor(now() / 1_000) - WARMUP_SECONDS;
 	let draining: Promise<void> | null = null;
 	let lastSnapshot: TargetBookSnapshotV1 | null = null;
+	// task.1791071031: a snapshot rebuilt from the stored input has no presentation
+	// metadata (titles, slugs). It may plan, but it must not overwrite saved facts.
+	const recoveredSnapshots = new WeakSet<TargetBookSnapshotV1>();
+	async function recoverLastSnapshot(): Promise<TargetBookSnapshotV1 | null> {
+		const recovered = await deps.store.loadLastSnapshot(deps.scope);
+		if (recovered) recoveredSnapshots.add(recovered);
+		return recovered;
+	}
 	let disabled = false;
 	let assignmentRetired = false;
 	let stopFailure: unknown = null;
@@ -531,7 +539,7 @@ export function startPositionGapActor(
 		if (refreshResult?.published === true)
 			lastSnapshot = refreshResult.snapshot;
 		if (!lastSnapshot)
-			lastSnapshot = await deps.store.loadLastSnapshot(deps.scope);
+			lastSnapshot = await recoverLastSnapshot();
 
 		if (
 			!freshSnapshot ||
@@ -597,7 +605,10 @@ export function startPositionGapActor(
 		causalHoldLogged = false;
 		causalDirty.clear();
 		causalWatermarkMs = 0;
-		if (publishedTargetSnapshotId !== freshSnapshot.snapshotId) {
+		if (
+			publishedTargetSnapshotId !== freshSnapshot.snapshotId &&
+			!recoveredSnapshots.has(freshSnapshot)
+		) {
 			if (!(await assignmentStillCurrent("before_target_snapshot_publish"))) {
 				await cancelAll("disabled");
 				return;
@@ -1816,7 +1827,7 @@ export function startPositionGapActor(
 			return;
 		}
 		const snapshot =
-			lastSnapshot ?? (await deps.store.loadLastSnapshot(deps.scope));
+			lastSnapshot ?? (await recoverLastSnapshot());
 		if (!snapshot) {
 			throw new Error(
 				"cannot audit safety cancellation without prior snapshot",
