@@ -85,8 +85,13 @@ export const SNAPSHOT_BATCH_LIMIT = 50;
 export const RETENTION_STATEMENT_TIMEOUT_MS = 5_000;
 /** Wall-clock ceiling for one tick across every batch. */
 export const RETENTION_TICK_DEADLINE_MS = 20_000;
-/** A dry-run tick takes windows until this deadline, then resumes next tick. */
-export const DRY_RUN_TICK_DEADLINE_MS = 30_000;
+/**
+ * A dry-run tick takes windows until this deadline, then resumes next tick. The walk lives in
+ * memory and a deploy restarts it, so it must finish in tens of minutes: 150s a tick is half the
+ * 5-minute cadence, in short single-connection statements (a 166 GB table needs roughly 100
+ * windows of about 3s).
+ */
+export const DRY_RUN_TICK_DEADLINE_MS = 150_000;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
