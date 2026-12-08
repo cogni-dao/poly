@@ -11,8 +11,7 @@ import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
 	ACCOUNT_READ_TERMINAL_EVENTS,
 	classifyRecentAttemptsError,
-	recentAttemptsExtra,
-	recentAttemptsOwnerAccountReadHandler,
+	createRecentAttemptsOwnerBinding,
 } from "@/features/capability-plane";
 
 export const dynamic = "force-dynamic";
@@ -29,8 +28,7 @@ export const GET = wrapRouteHandlerWithLogging(
 			ACCOUNT_READ_TERMINAL_EVENTS[
 				polyAccountReadRecentAttemptsOwnerOperation.id
 			],
-		handler: recentAttemptsOwnerAccountReadHandler,
 		classifyError: classifyRecentAttemptsError,
-		extra: recentAttemptsExtra,
+		createRequestBinding: createRecentAttemptsOwnerBinding,
 	}),
 );

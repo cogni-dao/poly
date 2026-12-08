@@ -21,6 +21,20 @@ export type PositionMetadataKey = PositionIdentityInput & {
 export type PositionMetadataAccountScope = Readonly<{
   billingAccountId: string;
 }>;
+
+/**
+ * Request-local timing for the label evidence read. Written by
+ * `readPositionMetadata`, read by the caller's terminal event. Never part of
+ * any response body.
+ */
+export type PositionMetadataReadDiagnostics = {
+  /** Wall time of every evidence query in this read, in milliseconds. */
+  labelProbeMs: number;
+  /** Distinct (condition, token, wallet, mode) keys that were probed. */
+  labelKeys: number;
+  /** Evidence rows the probes returned. */
+  labelEvidenceRows: number;
+};
 type MetadataKey = {
   conditionId: string;
   tokenId: string;
@@ -57,6 +71,7 @@ export async function readPositionMetadata(input: {
   keys: readonly PositionMetadataKey[];
   capturedAt?: string;
   accountScope?: PositionMetadataAccountScope;
+  diagnostics?: PositionMetadataReadDiagnostics;
 }): Promise<Map<string, PositionMetadataResolution>> {
   const keys = input.keys.flatMap((k) => {
     const identity = normalizePositionIdentity(k);
@@ -70,6 +85,12 @@ export async function readPositionMetadata(input: {
     ).values(),
   ];
   const out = new Map<string, PositionMetadataResolution>();
+  const diagnostics = input.diagnostics;
+  if (diagnostics) {
+    diagnostics.labelProbeMs = 0;
+    diagnostics.labelKeys = unique.length;
+    diagnostics.labelEvidenceRows = 0;
+  }
   // Batch size bounds SQL parameters and memory, never truncates requested keys.
   for (let offset = 0; offset < unique.length; offset += 100) {
     const batch = unique.slice(offset, offset + 100);
@@ -80,6 +101,7 @@ export async function readPositionMetadata(input: {
     const originKeys = accountId
       ? batch.filter((k) => k.mode === "paper" && k.wallet === ownPaperWallet)
       : [];
+    const originStartedAt = performance.now();
     const descriptors =
       originKeys.length && accountId
         ? resultRows<OriginDescriptor>(
@@ -92,6 +114,8 @@ export async function readPositionMetadata(input: {
             ),
           )
         : [];
+    if (diagnostics && originKeys.length)
+      diagnostics.labelProbeMs += performance.now() - originStartedAt;
     const verified: OriginDescriptor[] = [];
     const overflowed = new Set<string>();
     for (const key of originKeys) {
@@ -126,6 +150,7 @@ export async function readPositionMetadata(input: {
       );
       verified.push(...eligible);
     }
+    const evidenceStartedAt = performance.now();
     const result = await input.db.execute(
       positionMetadataSelect(batch, input.capturedAt, verified),
     );
@@ -134,6 +159,10 @@ export async function readPositionMetadata(input: {
         ? result
         : ((result as { rows?: unknown[] })?.rows ?? [])
     ) as EvidenceRow[];
+    if (diagnostics) {
+      diagnostics.labelProbeMs += performance.now() - evidenceStartedAt;
+      diagnostics.labelEvidenceRows += rows.length;
+    }
     for (const key of batch) {
       const candidates: PositionMetadataCandidate[] = rows
         .filter(
@@ -294,6 +323,26 @@ const canonicalFields = [
   "event_slug",
 ] as const;
 
+/**
+ * Display fields a `poly_trader_fills.raw` payload can ever carry at its top
+ * level. Both fill writers store `raw` without `title`, `slug`, `eventTitle`,
+ * `eventSlug` or `oppositeAsset`:
+ *   - data-api fills (`normalizePolymarketDataApiFill`) keep title/slug under
+ *     `raw.attributes` and only `outcome` at the top level;
+ *   - paper-ledger fills (`paper-fact-source`) keep `paper_ledger` and
+ *     `attributes`, and no top-level label.
+ * A probe on any other field can never match, so it reads and detoasts every
+ * fill of the (wallet, condition, token) key to return nothing. Do not probe a
+ * fill field that is not listed here; a future writer that adds one must add it
+ * here in the same change (pinned by `position-metadata-fill-raw-shape.test.ts`).
+ */
+export const FILL_RAW_LABEL_FIELDS: ReadonlySet<string> = new Set(["outcome"]);
+
+/** True when a probe on `source` for `field` can match some row. */
+function probeCanMatch(source: string, field: string): boolean {
+  return source !== "fill" || FILL_RAW_LABEL_FIELDS.has(field);
+}
+
 /** Keep the predicate before LIMIT so newer sparse/placeholder rows cannot mask facts. */
 function meaningful(value: SQL, identityProof = false): SQL {
   return identityProof
@@ -374,6 +423,7 @@ export function positionMetadataSelect(
     ["fill", "poly_trader_fills", "observed_at", "id"],
   ] as const) {
     for (const field of displayFields) {
+      if (!probeCanMatch(source, field)) continue;
       if (field === "oppositeAsset") {
         probes.push(
           oppositeProbe(
@@ -460,6 +510,7 @@ export function positionMetadataSelect(
     ["fill", "poly_trader_fills", "observed_at"],
   ] as const) {
     for (const field of displayFields.filter((f) => f !== "oppositeAsset")) {
+      if (!probeCanMatch(source, field)) continue;
       const value = sql`p.raw->>${field}`;
       const observations = sql`SELECT p.${sql.raw(time)} AS observed_at,btrim(${value}) AS value
         FROM ${sql.raw(table)} p

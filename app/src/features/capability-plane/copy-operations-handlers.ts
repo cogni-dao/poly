@@ -47,6 +47,7 @@ import {
   InvalidAttemptCapturedAtError,
   InvalidAttemptCursorError,
 } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
+import type { PositionMetadataReadDiagnostics } from "@/features/wallet-analysis/server/position-metadata-read";
 import { listCopyTradeOrdersForAccount } from "@/features/wallet-analysis/server/copy-trade-orders-read";
 
 import type {
@@ -124,6 +125,65 @@ export const recentAttemptsOwnerAccountReadHandler: AccountReadHandler<
     tx,
     { ...input, billing_account_id: accountId },
     accountId
+  );
+
+/** Per-request label-read timing; fields join the terminal event as-is. */
+function labelReadExtra(
+  diagnostics: PositionMetadataReadDiagnostics
+): Record<string, unknown> {
+  return {
+    labelProbeMs: Math.round(diagnostics.labelProbeMs),
+    labelKeys: diagnostics.labelKeys,
+    labelEvidenceRows: diagnostics.labelEvidenceRows,
+  };
+}
+
+/**
+ * Request-local bindings for the attempts tape: the handler records label-read
+ * timing into a closure-owned object and `extra` adds it to the terminal event.
+ * The owner variant takes the account from the authorized principal rather
+ * than the wire.
+ */
+function recentAttemptsBinding<
+  TInput extends
+    | PolyAccountRecentAttemptsQuery
+    | PolyAccountRecentAttemptsOwnerQuery,
+>(
+  toQuery: (input: TInput, accountId: string) => PolyAccountRecentAttemptsQuery
+): {
+  handler: AccountReadHandler<TInput, PolyAccountRecentAttemptsResponse>;
+  extra: (context: {
+    status: AccountReadStatus;
+    input: TInput | null;
+    data: PolyAccountRecentAttemptsResponse | null;
+  }) => Record<string, unknown>;
+} {
+  const diagnostics: PositionMetadataReadDiagnostics = {
+    labelProbeMs: 0,
+    labelKeys: 0,
+    labelEvidenceRows: 0,
+  };
+  return {
+    handler: (tx, input, accountId) =>
+      getRecentAttemptsForAccount(
+        tx,
+        toQuery(input, accountId),
+        accountId,
+        diagnostics
+      ),
+    extra: (context) => ({
+      ...recentAttemptsExtra(context),
+      ...labelReadExtra(diagnostics),
+    }),
+  };
+}
+
+export const createRecentAttemptsBinding = () =>
+  recentAttemptsBinding<PolyAccountRecentAttemptsQuery>((input) => input);
+
+export const createRecentAttemptsOwnerBinding = () =>
+  recentAttemptsBinding<PolyAccountRecentAttemptsOwnerQuery>(
+    (input, accountId) => ({ ...input, billing_account_id: accountId })
   );
 
 /**
