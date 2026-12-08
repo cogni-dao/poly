@@ -1,0 +1,9 @@
+[
+  {
+    "name": "poly_copy_trade_fills_open_lifecycle_idx",
+    "owner": "bug.5098",
+    "table": "poly_copy_trade_fills",
+    "definition": "CREATE INDEX poly_copy_trade_fills_open_lifecycle_idx ON public.poly_copy_trade_fills USING btree (billing_account_id, target_id, fill_id) WHERE ((((position_lifecycle IS NULL) AND ((status = ANY (ARRAY['filled'::text, 'partial'::text])) OR (\nCASE\n    WHEN ((attributes ->> 'filled_size_usdc'::text) ~ '^[0-9]+(\\.[0-9]+)?$'::text) THEN ((attributes ->> 'filled_size_usdc'::text))::numeric\n    ELSE (0)::numeric\nEND > (0)::numeric))) OR (position_lifecycle = ANY (ARRAY['unresolved'::text, 'open'::text, 'closing'::text, 'resolving'::text]))) AND ((attributes ->> 'closed_at'::text) IS NULL))",
+    "ddlHash": "8a11d2dfa7854d8a2a0cd4fae42c77c886c28684e4a76b57af435f1159757796"
+  }
+]

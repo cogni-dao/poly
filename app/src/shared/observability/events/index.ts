@@ -113,6 +113,10 @@ export const EVENT_NAMES = {
 	POLY_REDEEM_LIFECYCLE_MIRROR_FAILED:
 		"feature.poly_redeem.lifecycle_mirror_failed",
 
+	// Market-outcome writer (bug.5098): the research tier timed out or failed; the tick continued on held tokens.
+	POLY_MARKET_OUTCOME_RESEARCH_SELECT_FAILED:
+		"poly.market-outcome.research_select_failed",
+
 	POLY_AGENT_GRANT_ACCESS_DECISION: "feature.poly_agent_grant.access_decision",
 	POLY_RESEARCH_COPY_TRADE_PNL_COMPLETE:
 		"feature.poly_research.copy_trade_pnl.complete",
