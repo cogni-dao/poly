@@ -726,15 +726,22 @@
     {
       "idx": 104,
       "version": "7",
-      "when": 1796756410263,
-      "tag": "0104_market_delta_v2_rows",
+      "when": 1796770068222,
+      "tag": "0104_position_gap_run_facts",
       "breakpoints": true
     },
     {
       "idx": 105,
       "version": "7",
-      "when": 1796756411263,
-      "tag": "0105_market_delta_storage",
+      "when": 1796773678523,
+      "tag": "0105_market_delta_v2_rows",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1796773679523,
+      "tag": "0106_market_delta_storage",
       "breakpoints": true
     }
   ]

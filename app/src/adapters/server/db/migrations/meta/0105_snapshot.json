@@ -1,6 +1,6 @@
 {
-  "id": "e9a5ce57-aab3-40d9-8bae-1c249cfdccab",
-  "prevId": "dd6877d4-f48f-4e3a-a079-c74473199cad",
+  "id": "dd6877d4-f48f-4e3a-a079-c74473199cad",
+  "prevId": "34e33372-2e3b-4109-811c-115eb5297f3c",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -8005,6 +8005,12 @@
         "input_snapshot_id": {
           "name": "input_snapshot_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "run_facts": {
+          "name": "run_facts",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

@@ -3,9 +3,10 @@
 
 /**
  * Module: `@features/copy-trade/position-gap-lineage-retention`
- * Purpose: Expire unreferenced Position-gap lineage after 48 hours. Position-gap hashes
- *   `nowMs` into `canonical_input`, so every 30s reconcile persists a new multi-MB
+ * Purpose: Expire unreferenced Position-gap lineage after 48 hours. Before contract
+ *   `position-gap-book-input-v3` every 30s reconcile persisted a new multi-MB
  *   `poly_algorithm_input_snapshots` row (bug.5540: 89.5 GB of a 105 GB database).
+ *   Since v3 the id hashes decision facts only, so an unchanged book reuses its row.
  * Scope: Bounded per-account SQL on the service pool plus the tick orchestrator that logs
  *   stable events. Does not schedule (the bootstrap job does), return bytes to the volume
  *   (`VACUUM FULL` is separate maintenance), or change what planners persist.
@@ -35,7 +36,10 @@
  *   - DELETE_RECHECKS_IN_STATEMENT: every delete statement re-checks the full NOT EXISTS
  *     predicate on the row it deletes, in the same statement as the candidate scan. That sees
  *     references committed before the statement began; a fill or decision committed during it
- *     can still lose an old snapshot (no FK), so the 48h age is the real guard (ids hash `nowMs`).
+ *     can still lose an old snapshot (no FK), so the 48h age is the real guard. Since v3 a new
+ *     reconcile can reuse an OLD snapshot id; a remaining run that references it keeps it, and
+ *     the run insert retries once after a `23503` on `poly_position_gap_runs_input_snapshot_fk`
+ *     (task.1791071031, `persistPlan`).
  *   - DRY_RUN_IS_A_RESUMABLE_WALK: `dry_run` walks the aged rows in windows of about 1,000 rows,
  *     each its own 5s statement, keeps its position across ticks (see
  *     `position-gap-lineage-dry-run`), logs one `complete=true` event per walk, and reports exact

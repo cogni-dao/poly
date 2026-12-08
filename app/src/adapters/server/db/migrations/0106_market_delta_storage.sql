@@ -1,5 +1,5 @@
--- Poly 0105 (idempotent reconcile): bring an EARLIER shape of the market-delta tables to the final shape that 0104 creates (story.5031, task.1791071021; design atom `market-delta-contract`).
--- candidate-a ran an earlier 0101 (legs with a raw `payload` jsonb and per-leg settle columns) and an earlier 0102 under other tags. On that lane the tables already exist, so 0104 changed nothing and this migration does the work. On a fresh lane 0104 already made the final shape and every statement below does nothing. Every statement can run again.
+-- Poly 0106 (idempotent reconcile): bring an EARLIER shape of the market-delta tables to the final shape that 0105 creates (story.5031, task.1791071021; design atom `market-delta-contract`).
+-- candidate-a ran an earlier 0101 (legs with a raw `payload` jsonb and per-leg settle columns) and an earlier 0102 under other tags. On that lane the tables already exist, so 0105 changed nothing and this migration does the work. On a fresh lane 0105 already made the final shape and every statement below does nothing. Every statement can run again.
 -- The guarded DELETE removes only legs whose stored vendor row lacks a required input (it could never feed a row). Expected on candidate-a: 0 such legs; the count could not be queried from outside that lane.
 -- The `payload_hash` of existing legs hashed the whole vendor row; the writer rewrites a leg whose hash differs on its next complete walk, so the old value is harmless.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint

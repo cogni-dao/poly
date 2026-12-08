@@ -1,9 +1,9 @@
--- Poly 0104 (EXPAND, idempotent): the saved inputs and results of the one market-delta calculator (story.5031, task.1791071019; design atom `market-delta-contract`). Creates the FINAL shape of four tables, each statement guarded so it can run again.
+-- Poly 0105 (EXPAND, idempotent): the saved inputs and results of the one market-delta calculator (story.5031, task.1791071019; design atom `market-delta-contract`). Creates the FINAL shape of four tables, each statement guarded so it can run again.
 --   poly_public_position_legs  the ONE public resolved-book fact table (CLOSED + REDEEMABLE Data API v2 legs): typed calculator inputs, a hash, an absence tombstone. No raw payload. Class: fact. No RLS.
 --   poly_market_resolutions    the ONE per-condition Gamma payout truth for the delta calculator; legs join it on condition_id. Class: fact. No RLS.
 --   poly_market_delta_rows     one row per finished market per (our wallet, target wallet, calculator version). Class: read model. ENABLE + FORCE RLS, the `tenant_isolation` owner policy and the add-only FOR SELECT policy `poly_market_delta_rows_delegated_select` on the live predicate `agent_has_scope(billing_account_id, 'account:read')` of 0093.
 --   poly_market_delta_runs     one run per wallet walk. Class: lineage (14 days). Internal, no RLS.
--- Why every statement is idempotent: candidate-a already ran an earlier shape of this work under other tags (an earlier 0101 and 0102). On that lane the tables exist, so these CREATEs do nothing and 0105 reconciles the shape. A fresh lane gets the final shape here and 0105 does nothing.
+-- Why every statement is idempotent: candidate-a already ran an earlier shape of this work under other tags (an earlier 0101 and 0102). On that lane the tables exist, so these CREATEs do nothing and 0106 reconciles the shape. A fresh lane gets the final shape here and 0106 does nothing.
 -- FORCE row level security is added by hand: drizzle-kit emits ENABLE only. The service-role writer (BYPASSRLS) is unaffected.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "poly_market_delta_rows" (
