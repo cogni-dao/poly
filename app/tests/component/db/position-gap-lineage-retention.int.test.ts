@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/component/db/position-gap-lineage-retention.int.test`
+ * Purpose: Prove the task.1791071028 Position-gap lineage retention against a real Postgres:
+ *   ledger-referenced lineage survives, unreferenced lineage older than 48 hours is deleted,
+ *   the newest run per (account, target) survives, and dry_run reports without deleting.
+ * Scope: DB-backed tests for the retention statements, the store and the tick orchestrator.
+ *   Does not test the job timer (unit) or the planner that writes the lineage.
+ * Invariants:
+ *   - REFERENCED_RUNS_SURVIVE: a run with an action or a cohort survives however old.
+ *   - STATUS_KEEPS: `running`, `failed` and `halted` runs survive however old.
+ *   - NEWEST_RUN_SURVIVES: the newest run of each (account, target) survives however old.
+ *   - REFERENCED_SNAPSHOTS_SURVIVE: a snapshot referenced by a kept run, any fill, or a
+ *     `placed`/`error` decision survives; a snapshot only a `skipped` decision references goes.
+ *   - PAIR_SCOPED: the (billing_account_id, input_snapshot_id) pair is the key.
+ *   - WINDOW_IS_48H: a row 47 hours old stays, a row 49 hours old goes.
+ *   - DRY_RUN_COUNTS_WITHOUT_DELETING: dry_run reports exactly what delete mode then removes.
+ *   - BATCH_BOUNDED: one run statement deletes at most its limit.
+ *   - PROBES_USE_INDEXES: every NOT EXISTS probe is served by its named index.
+ * Side-effects: IO (database operations via testcontainers)
+ * Links: work/items/task.1791071028, src/features/copy-trade/position-gap-lineage-retention.ts
+ * @public
+ */
+
+import { randomUUID } from "node:crypto";
+import {
+	polyAlgorithmInputSnapshots,
+	polyCopyTradeDecisions,
+	polyCopyTradeFills,
+} from "@cogni/db-schema/copy-trade";
+import {
+	polyPositionGapActions,
+	polyPositionGapCohorts,
+	polyPositionGapRuns,
+} from "@cogni/db-schema/position-gap";
+import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+	createLineageRetentionStore,
+	dryRunRunsStatement,
+	dryRunSnapshotsStatement,
+	pruneRunsStatement,
+	pruneSnapshotsStatement,
+	pruneUnreferencedPositionGapLineage,
+	REQUIRED_RETENTION_INDEXES,
+} from "@/features/copy-trade/position-gap-lineage-retention";
+import { getRecentAttemptsForAccount } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
+import { billingAccounts, users } from "@/shared/db/schema";
+
+const HOUR_MS = 3_600_000;
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * HOUR_MS);
+const sha = (tag: string) =>
+	`sha256:${Buffer.from(tag).toString("hex").padEnd(64, "0").slice(0, 64)}`;
+const lineage = (snapshotId: string) => ({
+	algorithmId: "poly.copy-mirror.position-gap",
+	algorithmVersionId: sha("algorithm-version"),
+	configHash: sha("config"),
+	inputSnapshotId: snapshotId,
+	assignmentId: "lineage-retention-component",
+	correlationId: "lineage-retention-component",
+});
+
+describe("position-gap lineage retention (task.1791071028)", () => {
+	const db = getSeedDb();
+	const store = createLineageRetentionStore(db);
+	const owner = randomUUID();
+	const otherOwner = randomUUID();
+	const account = randomUUID();
+	const otherAccount = randomUUID();
+	const target = randomUUID();
+	const soloTarget = randomUUID();
+	const batchTarget = randomUUID();
+	const tieTarget = randomUUID();
+
+	const runIds = {
+		orphan: randomUUID(),
+		boundary49: randomUUID(),
+		boundary47: randomUUID(),
+		running: randomUUID(),
+		failed: randomUUID(),
+		halted: randomUUID(),
+		withAction: randomUUID(),
+		withCohort: randomUUID(),
+		holdsSnapshot: randomUUID(),
+		young: randomUUID(),
+		onlyRunOfTarget: randomUUID(),
+	};
+	const snapshots = {
+		/** Only the deletable old run references it: goes after its run, in the same tick. */
+		ofOrphanRun: sha("of-orphan-run"),
+		ofBoundary47: sha("of-boundary-47"),
+		ofRunningRun: sha("of-running-run"),
+		ofFailedRun: sha("of-failed-run"),
+		ofHaltedRun: sha("of-halted-run"),
+		ofActionRun: sha("of-action-run"),
+		ofCohortRun: sha("of-cohort-run"),
+		/** Old snapshot reused by a young remaining run. */
+		heldByYoungRun: sha("held-by-young-run"),
+		ofYoungRun: sha("of-young-run"),
+		/** The only run of its target is the newest run, so it and its snapshot stay. */
+		ofOnlyRun: sha("of-only-run"),
+		unreferenced: sha("unreferenced"),
+		young: sha("young-unreferenced"),
+		ofFill: sha("of-fill"),
+		ofPlacedDecision: sha("of-placed-decision"),
+		ofErrorDecision: sha("of-error-decision"),
+		onlySkippedDecision: sha("only-skipped-decision"),
+		/** Same id is referenced by a fill in `account`, but unreferenced in `otherAccount`. */
+		sharedId: sha("shared-id"),
+	};
+	const deletableRuns = [runIds.orphan, runIds.boundary49];
+	const deletableSnapshots = [
+		snapshots.ofOrphanRun,
+		snapshots.unreferenced,
+		snapshots.onlySkippedDecision,
+	];
+
+	function snapshotRow(
+		billingAccountId: string,
+		createdByUserId: string,
+		inputSnapshotId: string,
+		createdAt: Date,
+	) {
+		return {
+			billingAccountId,
+			createdByUserId,
+			inputSnapshotId,
+			algorithmId: "poly.copy-mirror.position-gap",
+			inputContractVersion: "test",
+			canonicalInput: { marker: inputSnapshotId },
+			quality: { marker: "lineage-retention" },
+			createdAt,
+		};
+	}
+
+	function runRow(
+		id: string,
+		targetId: string,
+		startedAt: Date,
+		inputSnapshotId: string | null,
+		status = "completed",
+	) {
+		return {
+			id,
+			billingAccountId: account,
+			createdByUserId: owner,
+			targetId,
+			budgetUsdc: "10",
+			walletCashUsdcAtStart: "10",
+			status,
+			inputSnapshotId,
+			startedAt,
+			createdAt: startedAt,
+			...(status === "running" ? {} : { completedAt: startedAt }),
+		};
+	}
+
+	async function snapshotIds(billingAccountId: string): Promise<string[]> {
+		const rows = await db
+			.select({ id: polyAlgorithmInputSnapshots.inputSnapshotId })
+			.from(polyAlgorithmInputSnapshots)
+			.where(
+				eq(polyAlgorithmInputSnapshots.billingAccountId, billingAccountId),
+			);
+		return rows.map((r) => r.id);
+	}
+
+	async function runIdsLeft(targetId: string): Promise<string[]> {
+		const rows = await db
+			.select({ id: polyPositionGapRuns.id })
+			.from(polyPositionGapRuns)
+			.where(
+				and(
+					eq(polyPositionGapRuns.billingAccountId, account),
+					eq(polyPositionGapRuns.targetId, targetId),
+				),
+			);
+		return rows.map((r) => r.id);
+	}
+
+	beforeAll(async () => {
+		await db.insert(users).values(
+			[owner, otherOwner].map((id, index) => ({
+				id,
+				name: `Lineage retention ${index}`,
+				walletAddress: `0x${id.replaceAll("-", "")}${"0".repeat(8)}`.slice(
+					0,
+					42,
+				),
+			})),
+		);
+		await db.insert(billingAccounts).values([
+			{ id: account, ownerUserId: owner, balanceCredits: 0n },
+			{ id: otherAccount, ownerUserId: otherOwner, balanceCredits: 0n },
+		]);
+
+		const old = hoursAgo(60);
+		const youngSnapshots = new Set([
+			snapshots.young,
+			snapshots.ofYoungRun,
+			snapshots.ofBoundary47,
+		]);
+		await db
+			.insert(polyAlgorithmInputSnapshots)
+			.values([
+				...Object.values(snapshots).map((id) =>
+					snapshotRow(
+						account,
+						owner,
+						id,
+						id === snapshots.ofBoundary47
+							? hoursAgo(47)
+							: youngSnapshots.has(id)
+								? hoursAgo(6)
+								: old,
+					),
+				),
+				snapshotRow(otherAccount, otherOwner, snapshots.sharedId, old),
+			]);
+
+		await db.insert(polyPositionGapRuns).values([
+			runRow(runIds.orphan, target, old, snapshots.ofOrphanRun),
+			runRow(runIds.boundary49, target, hoursAgo(49), null, "skipped"),
+			runRow(runIds.boundary47, target, hoursAgo(47), snapshots.ofBoundary47),
+			runRow(runIds.running, target, old, snapshots.ofRunningRun, "running"),
+			runRow(runIds.failed, target, old, snapshots.ofFailedRun, "failed"),
+			runRow(runIds.halted, target, old, snapshots.ofHaltedRun, "halted"),
+			runRow(runIds.withAction, target, old, snapshots.ofActionRun),
+			runRow(runIds.withCohort, target, old, snapshots.ofCohortRun),
+			// A young run that still points at an old snapshot: the snapshot must stay.
+			runRow(runIds.holdsSnapshot, target, hoursAgo(20), snapshots.heldByYoungRun),
+			// The newest run of `target`: every older run above is no longer newest.
+			runRow(runIds.young, target, hoursAgo(6), snapshots.ofYoungRun),
+			// The only run of its target is its newest, however old.
+			runRow(runIds.onlyRunOfTarget, soloTarget, old, snapshots.ofOnlyRun),
+		]);
+
+		const cohortId = randomUUID();
+		await db.insert(polyPositionGapCohorts).values({
+			id: cohortId,
+			billingAccountId: account,
+			createdByUserId: owner,
+			targetId: target,
+			cohortKey: `lineage-retention-${cohortId}`,
+			sourceKind: "activation",
+			sourceConfigRevision: "rev",
+			sourceSnapshotId: "snapshot",
+			sourceSnapshotHash: "hash",
+			sourceSnapshotAsOf: old,
+			sourceProvenance: { marker: "lineage-retention" },
+			createdRunId: runIds.withCohort,
+			conditionId: "condition-lineage",
+			tokenId: "2001",
+			marketId: "prediction-market:polymarket:condition-lineage",
+			outcome: "0",
+			targetDeltaShares: "10",
+			scaleAtCreation: "1",
+			allowedMirrorShares: "10",
+			initialAllowedMirrorShares: "10",
+			benchmarkTargetVwap: "0.5",
+			remainingShares: "10",
+		});
+		await db.insert(polyPositionGapActions).values({
+			billingAccountId: account,
+			createdByUserId: owner,
+			targetId: target,
+			runId: runIds.withAction,
+			cohortId,
+			cohortKey: `lineage-retention-${cohortId}`,
+			actionKey: `lineage-retention-action-${randomUUID()}`,
+			kind: "buy",
+			conditionId: "condition-lineage",
+			tokenId: "2001",
+			marketId: "prediction-market:polymarket:condition-lineage",
+			outcome: "0",
+			desiredShares: "2",
+			notionalUsdc: "1",
+			limitPrice: "0.5",
+			plannerAction: { marker: "lineage-retention" },
+			clientOrderId: `lineage-retention-${randomUUID()}`,
+			status: "filled",
+		});
+
+		const fill = (
+			snapshotId: string,
+			billingAccountId: string,
+			ownerId: string,
+		) => ({
+			billingAccountId,
+			createdByUserId: ownerId,
+			targetId: target,
+			fillId: `test:${randomUUID()}`,
+			marketId: "prediction-market:polymarket:lineage-retention",
+			observedAt: old,
+			clientOrderId: `lineage-retention-${randomUUID()}`,
+			orderId: `venue-${randomUUID()}`,
+			status: "filled",
+			shares: "1",
+			...lineage(snapshotId),
+		});
+		await db
+			.insert(polyCopyTradeFills)
+			.values([
+				fill(snapshots.ofFill, account, owner),
+				fill(snapshots.sharedId, account, owner),
+			]);
+
+		const decision = (
+			snapshotId: string,
+			outcome: "placed" | "skipped" | "error",
+		) => ({
+			billingAccountId: account,
+			createdByUserId: owner,
+			targetId: target,
+			fillId: `test:${randomUUID()}`,
+			outcome,
+			reason: outcome === "placed" ? null : "lineage-retention",
+			intent: { marker: "lineage-retention" },
+			decidedAt: old,
+			...lineage(snapshotId),
+		});
+		await db
+			.insert(polyCopyTradeDecisions)
+			.values([
+				decision(snapshots.ofPlacedDecision, "placed"),
+				decision(snapshots.ofErrorDecision, "error"),
+				decision(snapshots.onlySkippedDecision, "skipped"),
+			]);
+	}, 30_000);
+
+	afterAll(async () => {
+		await db
+			.delete(polyPositionGapActions)
+			.where(eq(polyPositionGapActions.billingAccountId, account));
+		await db
+			.delete(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.billingAccountId, account));
+		await db
+			.delete(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.billingAccountId, account));
+		await db
+			.delete(polyCopyTradeDecisions)
+			.where(eq(polyCopyTradeDecisions.billingAccountId, account));
+		await db
+			.delete(polyPositionGapRuns)
+			.where(eq(polyPositionGapRuns.billingAccountId, account));
+		await db
+			.delete(polyAlgorithmInputSnapshots)
+			.where(
+				inArray(polyAlgorithmInputSnapshots.billingAccountId, [
+					account,
+					otherAccount,
+				]),
+			);
+		await db
+			.delete(billingAccounts)
+			.where(inArray(billingAccounts.id, [account, otherAccount]));
+		await db.delete(users).where(inArray(users.id, [owner, otherOwner]));
+	});
+
+	it("finds every probe index valid on a migrated database", async () => {
+		expect(await store.missingIndexes()).toEqual([]);
+		expect(REQUIRED_RETENTION_INDEXES).toHaveLength(4);
+	});
+
+	it("skips and deletes nothing when a probe index is missing", async () => {
+		const result = await pruneUnreferencedPositionGapLineage({
+			store: {
+				...store,
+				missingIndexes: async () => [REQUIRED_RETENTION_INDEXES[0]],
+			},
+			mode: "delete",
+		});
+		expect(result.skippedMissingIndexes).toEqual([
+			REQUIRED_RETENTION_INDEXES[0],
+		]);
+		expect(result.runsDeleted + result.snapshotsDeleted).toBe(0);
+		expect(await runIdsLeft(target)).toContain(runIds.orphan);
+	});
+
+	it("dry_run counts exactly what delete would remove, says why the rest stays, and removes nothing", async () => {
+		expect(
+			await store.dryRunRuns({ billingAccountId: account, targetId: target }),
+		).toEqual({
+			eligible: deletableRuns.length,
+			keptStatus: 3,
+			keptReferenced: 2,
+			keptNewest: 0,
+		});
+		expect(
+			await store.dryRunRuns({
+				billingAccountId: account,
+				targetId: soloTarget,
+			}),
+		).toEqual({ eligible: 0, keptStatus: 0, keptReferenced: 0, keptNewest: 1 });
+		const snapshotsDry = await store.dryRunSnapshots(account);
+		expect(snapshotsDry).toMatchObject({
+			eligible: deletableSnapshots.length,
+			keptFill: 2,
+			keptDecision: 2,
+			keptRun: 7,
+		});
+		expect(snapshotsDry.estimatedBytes).toBeGreaterThan(0);
+		expect((await store.dryRunSnapshots(otherAccount)).eligible).toBe(1);
+		expect(await store.maxWalSize()).toMatch(/\d/);
+
+		const result = await pruneUnreferencedPositionGapLineage({
+			store,
+			mode: "dry_run",
+		});
+		expect(result.failedCode).toBeNull();
+		expect(result.eligibleRuns).toBeGreaterThanOrEqual(deletableRuns.length);
+		expect(result.eligibleSnapshots).toBeGreaterThanOrEqual(
+			deletableSnapshots.length + 1,
+		);
+		expect(result.eligibleSnapshotBytes).toBeGreaterThan(0);
+		expect(result.keptRunsStatus).toBeGreaterThanOrEqual(3);
+		expect(result.keptSnapshotsRun).toBeGreaterThanOrEqual(7);
+		expect(result.maxWalSize).not.toBeNull();
+		expect(result.runsDeleted + result.snapshotsDeleted).toBe(0);
+		expect(await runIdsLeft(target)).toHaveLength(10);
+		expect(await snapshotIds(account)).toHaveLength(
+			Object.keys(snapshots).length,
+		);
+	});
+
+	it("deletes expired unreferenced lineage and keeps everything a ledger row needs", async () => {
+		const result = await pruneUnreferencedPositionGapLineage({
+			store,
+			mode: "delete",
+		});
+		expect(result.failedCode).toBeNull();
+		expect(result.hitDeadline).toBe(false);
+		expect(result.runsDeleted).toBeGreaterThanOrEqual(deletableRuns.length);
+		// Three in `account`, one unreferenced `sharedId` in `otherAccount`.
+		expect(result.snapshotsDeleted).toBeGreaterThanOrEqual(4);
+		expect(result.snapshotBytesDeleted).toBeGreaterThan(0);
+
+		// Runs: the two expired no-op runs are gone; the newest run, the 47-hour run,
+		// failed/halted/running runs and action/cohort runs stay.
+		const left = await runIdsLeft(target);
+		expect(left.sort()).toEqual(
+			[
+				runIds.boundary47,
+				runIds.running,
+				runIds.failed,
+				runIds.halted,
+				runIds.withAction,
+				runIds.withCohort,
+				runIds.holdsSnapshot,
+				runIds.young,
+			].sort(),
+		);
+		for (const gone of deletableRuns) expect(left).not.toContain(gone);
+		// The only run of its target is its newest run and survives however old.
+		expect(await runIdsLeft(soloTarget)).toEqual([runIds.onlyRunOfTarget]);
+
+		const kept = await snapshotIds(account);
+		expect(kept.sort()).toEqual(
+			Object.values(snapshots)
+				.filter((id) => !deletableSnapshots.includes(id))
+				.sort(),
+		);
+		for (const gone of deletableSnapshots) expect(kept).not.toContain(gone);
+	});
+
+	it("scopes snapshot references by billing account", async () => {
+		// `account`'s fill references sharedId; `otherAccount` held the same id unreferenced.
+		expect(await snapshotIds(otherAccount)).toEqual([]);
+		expect(await snapshotIds(account)).toContain(snapshots.sharedId);
+	});
+
+	it("keeps every executed fill, placed or errored decision and action reachable to its snapshot", async () => {
+		const fills = await db.execute(sql`
+			SELECT f.input_snapshot_id FROM poly_copy_trade_fills f
+			WHERE f.billing_account_id = ${account}
+			  AND NOT EXISTS (
+			    SELECT 1 FROM poly_algorithm_input_snapshots s
+			    WHERE s.billing_account_id = f.billing_account_id
+			      AND s.input_snapshot_id = f.input_snapshot_id)`);
+		expect(fills.length).toBe(0);
+		const decisions = await db.execute(sql`
+			SELECT d.input_snapshot_id FROM poly_copy_trade_decisions d
+			WHERE d.billing_account_id = ${account} AND d.outcome IN ('placed', 'error')
+			  AND NOT EXISTS (
+			    SELECT 1 FROM poly_algorithm_input_snapshots s
+			    WHERE s.billing_account_id = d.billing_account_id
+			      AND s.input_snapshot_id = d.input_snapshot_id)`);
+		expect(decisions.length).toBe(0);
+		const actions = await db.execute(sql`
+			SELECT a.run_id FROM poly_position_gap_actions a
+			WHERE a.billing_account_id = ${account}
+			  AND NOT EXISTS (SELECT 1 FROM poly_position_gap_runs r WHERE r.id = a.run_id)`);
+		expect(actions.length).toBe(0);
+	});
+
+	it("is idempotent: a second tick deletes nothing more for these accounts", async () => {
+		const again = await pruneUnreferencedPositionGapLineage({
+			store,
+			mode: "delete",
+		});
+		expect(again).toMatchObject({
+			runsDeleted: 0,
+			snapshotsDeleted: 0,
+			failedCode: null,
+		});
+	});
+
+	it("shows a decision whose snapshot expired as expired, never as observed", async () => {
+		const page = await db.transaction((tx) =>
+			getRecentAttemptsForAccount(
+				tx as unknown as Parameters<typeof getRecentAttemptsForAccount>[0],
+				{ billing_account_id: account, mode: "all", outcome: "all", limit: 50 },
+				account,
+			),
+		);
+		const byId = new Map(
+			(page?.attempts ?? []).map((a) => [
+				a.algorithm.availability === "observed"
+					? a.algorithm.input_snapshot_id
+					: a.attempt_id,
+				a,
+			]),
+		);
+		// Placed and error decisions pinned their snapshots: still observed.
+		expect(byId.get(snapshots.ofPlacedDecision)?.algorithm.availability).toBe(
+			"observed",
+		);
+		expect(byId.get(snapshots.ofErrorDecision)?.algorithm.availability).toBe(
+			"observed",
+		);
+		// The skipped decision's snapshot was deleted: expired, not observed.
+		const expired = (page?.attempts ?? []).filter(
+			(a) =>
+				a.algorithm.availability === "unavailable" &&
+				a.algorithm.reason === "input_snapshot_expired",
+		);
+		expect(expired).toHaveLength(1);
+		expect(expired[0]?.decision.outcome).toBe("skipped");
+	});
+
+	it("keeps both runs when two runs tie for newest", async () => {
+		const tied = hoursAgo(80);
+		const ids = [randomUUID(), randomUUID()];
+		await db
+			.insert(polyPositionGapRuns)
+			.values(ids.map((id) => runRow(id, tieTarget, tied, null, "skipped")));
+		await pruneUnreferencedPositionGapLineage({ store, mode: "delete" });
+		expect((await runIdsLeft(tieTarget)).sort()).toEqual([...ids].sort());
+	});
+
+	it("deletes at most the batch limit per run statement, oldest first", async () => {
+		const ids = Array.from({ length: 5 }, () => randomUUID());
+		await db.insert(polyPositionGapRuns).values([
+			...ids.map((id, i) =>
+				runRow(id, batchTarget, hoursAgo(60 + i), null, "skipped"),
+			),
+			runRow(randomUUID(), batchTarget, hoursAgo(1), null),
+		]);
+		const deleted = await store.pruneRuns(
+			{ billingAccountId: account, targetId: batchTarget },
+			2,
+		);
+		expect(deleted).toBe(2);
+		const left = await runIdsLeft(batchTarget);
+		expect(left).toHaveLength(4);
+		// ids[4] and ids[3] are the two oldest.
+		expect(left).not.toContain(ids[4]);
+		expect(left).not.toContain(ids[3]);
+	});
+
+	it("serves every NOT EXISTS probe from its named index", async () => {
+		// Planner choices only mean something with realistic statistics: bulk up the runs
+		// table across several targets, then ANALYZE.
+		await db.execute(sql`
+			INSERT INTO poly_position_gap_runs
+			  (id, billing_account_id, created_by_user_id, target_id, budget_usdc,
+			   wallet_cash_usdc_at_start, status, started_at, created_at, completed_at)
+			SELECT gen_random_uuid(), ${account}, ${owner}, ${target}::uuid, 10, 10, 'skipped',
+			  now() - make_interval(mins => g) - interval '49 hours',
+			  now() - make_interval(mins => g) - interval '49 hours',
+			  now() - make_interval(mins => g) - interval '49 hours'
+			FROM generate_series(1, 20000) g`);
+		await db.execute(sql`
+			INSERT INTO poly_position_gap_runs
+			  (id, billing_account_id, created_by_user_id, target_id, budget_usdc,
+			   wallet_cash_usdc_at_start, status, started_at, created_at, completed_at)
+			SELECT gen_random_uuid(), ${account}, ${owner}, gen_random_uuid(), 10, 10, 'skipped',
+			  now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour'
+			FROM generate_series(1, 2000) g`);
+		await db.execute(sql`
+			INSERT INTO poly_algorithm_input_snapshots
+			  (billing_account_id, created_by_user_id, input_snapshot_id, algorithm_id,
+			   input_contract_version, canonical_input, quality, created_at)
+			SELECT ${account}, ${owner}, 'sha256:' || md5(g::text) || md5(g::text || 'x'),
+			  'poly.copy-mirror.position-gap', 'test', '{"bulk":true}'::jsonb, '{}'::jsonb,
+			  now() - make_interval(mins => g) - interval '49 hours'
+			FROM generate_series(1, 20000) g`);
+		await db.execute(sql`ANALYZE poly_position_gap_runs`);
+		await db.execute(sql`ANALYZE poly_algorithm_input_snapshots`);
+		const plan = async (statement: ReturnType<typeof pruneRunsStatement>) =>
+			await db.transaction(async (tx) => {
+				await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+				const rows = await tx.execute(
+					sql`EXPLAIN (FORMAT JSON) ${statement}`,
+				);
+				return JSON.stringify(rows);
+			});
+		const runsPlan = await plan(pruneRunsStatement(account, target));
+		for (const index of [
+			"poly_position_gap_actions_run_idx",
+			"poly_position_gap_cohorts_created_run_idx",
+			"poly_position_gap_runs_account_target_started_idx",
+		])
+			expect(runsPlan).toContain(index);
+		const snapshotsPlan = await plan(pruneSnapshotsStatement(account));
+		for (const index of [
+			"poly_algorithm_input_snapshots_created_idx",
+			"poly_position_gap_runs_input_snapshot_idx",
+			"poly_copy_trade_fills_input_snapshot_idx",
+			"poly_copy_trade_decisions_input_snapshot_idx",
+		])
+			expect(snapshotsPlan).toContain(index);
+		const dryRuns = await plan(dryRunRunsStatement(account, target));
+		expect(dryRuns).toContain("poly_position_gap_runs_account_target_started_idx");
+		const dry = await plan(dryRunSnapshotsStatement(account));
+		expect(dry).toContain("poly_position_gap_runs_input_snapshot_idx");
+	});
+});

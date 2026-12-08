@@ -695,7 +695,14 @@ export const PolyCopyTradeAttemptSchema = z.object({
     }),
     z.object({
       availability: z.literal("unavailable"),
-      reason: z.literal("legacy_attempt_without_lineage"),
+      /**
+       * `input_snapshot_expired`: the attempt carries lineage, but the input snapshot
+       * was deleted by the 48-hour retention (poly-storage-retention); never "observed".
+       */
+      reason: z.enum([
+        "legacy_attempt_without_lineage",
+        "input_snapshot_expired",
+      ]),
     }),
   ]),
   /**

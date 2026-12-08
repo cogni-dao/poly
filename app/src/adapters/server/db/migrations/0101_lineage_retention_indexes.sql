@@ -1,0 +1,4 @@
+CREATE INDEX IF NOT EXISTS "poly_copy_trade_decisions_input_snapshot_idx" ON "poly_copy_trade_decisions" USING btree ("billing_account_id","input_snapshot_id") WHERE "poly_copy_trade_decisions"."input_snapshot_id" IS NOT NULL AND "poly_copy_trade_decisions"."outcome" <> 'skipped';--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "poly_copy_trade_fills_input_snapshot_idx" ON "poly_copy_trade_fills" USING btree ("billing_account_id","input_snapshot_id") WHERE "poly_copy_trade_fills"."input_snapshot_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "poly_position_gap_cohorts_created_run_idx" ON "poly_position_gap_cohorts" USING btree ("created_run_id");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "poly_position_gap_runs_input_snapshot_idx" ON "poly_position_gap_runs" USING btree ("billing_account_id","input_snapshot_id");

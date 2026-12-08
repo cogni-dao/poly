@@ -41,7 +41,16 @@ function mayReadAccount(column: AnyPgColumn) {
 	return sql`${ownsAccount(column)} OR agent_has_scope(${column}, 'account:read')`;
 }
 
-/** One auditable whole-book reconciliation attempt. */
+/**
+ * One auditable whole-book reconciliation attempt.
+ *
+ * Data class: lineage. A run that an action or cohort references is kept
+ * forever (those foreign keys are ON DELETE RESTRICT). A `completed` or
+ * `skipped` run nothing references (a no-op reconcile) expires after 48 hours,
+ * except the newest run per (billing account, target), which readers use as
+ * live state. The leader job `position-gap-lineage-retention` owns the delete
+ * (task.1791071028); see poly-storage-retention and poly-database-expert.
+ */
 export const polyPositionGapRuns = pgTable(
 	"poly_position_gap_runs",
 	{
@@ -123,6 +132,13 @@ export const polyPositionGapRuns = pgTable(
 		index("poly_position_gap_runs_running_idx")
 			.on(table.billingAccountId, table.targetId)
 			.where(sql`${table.status} = 'running'`),
+		// task.1791071028: the input-snapshot foreign key's reverse lookup — the
+		// RESTRICT check on every snapshot DELETE and the retention NOT EXISTS probe.
+		// Built CONCURRENTLY by the 0101 sidecar manifest, never inside the migration.
+		index("poly_position_gap_runs_input_snapshot_idx").on(
+			table.billingAccountId,
+			table.inputSnapshotId,
+		),
 		check(
 			"poly_position_gap_runs_status_check",
 			sql`${table.status} IN ('running','completed','skipped','halted','failed')`,
@@ -260,6 +276,10 @@ export const polyPositionGapCohorts = pgTable(
 			table.targetId,
 			table.tokenId,
 		),
+		// task.1791071028: the `created_run_id` foreign key's reverse lookup (run
+		// DELETE restrict check + the retention NOT EXISTS probe). Built
+		// CONCURRENTLY by the 0101 sidecar manifest.
+		index("poly_position_gap_cohorts_created_run_idx").on(table.createdRunId),
 		index("poly_position_gap_cohorts_reduction_idx").on(
 			table.billingAccountId,
 			table.targetId,

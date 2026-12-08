@@ -701,6 +701,13 @@
       "when": 1796683148374,
       "tag": "0100_hydration_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1796719448087,
+      "tag": "0101_lineage_retention_indexes",
+      "breakpoints": true
     }
   ]
 }
