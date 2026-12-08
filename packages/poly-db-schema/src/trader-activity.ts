@@ -463,13 +463,10 @@ export const polyTraderCurrentPositions = pgTable(
       table.conditionId,
       table.tokenId
     ),
-    // Cross-wallet `active = true` scans (price-history asset enumeration,
-    // metadata projector, and the live-position staleness predicate's
-    // `last_observed_at >= NOW() - 6h` range). Partial on active=true so the
-    // index stays small as terminal rows accumulate.
-    index("poly_trader_current_positions_active_observed_idx")
-      .on(table.lastObservedAt)
-      .where(sql`${table.active} = true`),
+    // task.1791071029: no index holds `last_observed_at`. That column is stamped
+    // on every observed row every tick, and an update that changes an indexed
+    // column cannot be HOT. Cross-wallet `active = true` reads (price-history
+    // asset enumeration, metadata projector) filter the small active set.
   ]
 );
 

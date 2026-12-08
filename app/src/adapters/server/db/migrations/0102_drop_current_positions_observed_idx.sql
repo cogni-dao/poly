@@ -1,0 +1,1 @@
+DROP INDEX "poly_trader_current_positions_active_observed_idx";
