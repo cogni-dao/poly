@@ -11,6 +11,7 @@
  * @public
  */
 
+export { uniqueWinnerTokenId } from "./market-resolution.js";
 export {
   buildPolymarketEventUrl,
   type ExecutionEvent,

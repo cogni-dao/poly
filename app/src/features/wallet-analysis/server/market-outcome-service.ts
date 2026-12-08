@@ -31,6 +31,12 @@
  *     never the multi-million-row raw fills table. The observation writer
  *     folds fills into the rollup before this independent background tick;
  *     active positions cover the live condition set while that fold settles.
+ *   - UNIQUE_WINNER_FINAL: the CLOB writer records winner/loser only when
+ *     exactly one token has `winner === true` (`uniqueWinnerTokenId`). A
+ *     50-50 (void) market and a closed-but-unresolved market are `unknown`
+ *     with `resolved_at` NULL, so the first-terminal-wins upsert never freezes
+ *     a $0 loser onto a void position (bug.5086). They are re-polled while
+ *     active; `market-outcome-repair` resets rows an earlier build wrote.
  *   - TERMINAL_FACTS_ARE_MONOTONE: writers lowercase condition identity;
  *     unknown/conflicting refreshes cannot replace a saved terminal tuple,
  *     while a same-terminal refresh may fill only null payout/resolution time.
@@ -42,7 +48,10 @@
 import { polyMarketOutcomes } from "@cogni/poly-db-schema";
 import type { LoggerPort, MetricsPort } from "@cogni/poly-market-provider";
 import type { PolymarketClobPublicClient } from "@cogni/poly-market-provider/adapters/polymarket";
-import type { MarketResolutionInput } from "@cogni/poly-market-provider/analysis";
+import {
+  type MarketResolutionInput,
+  uniqueWinnerTokenId,
+} from "@cogni/poly-market-provider/analysis";
 import { sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
@@ -254,18 +263,26 @@ export async function runMarketOutcomeTick(
       (t) => t.token_id === row.token_id
     );
     if (!tokenEntry) return [];
-    const outcome: UpsertRow["outcome"] = !resolution.closed
-      ? "unknown"
-      : tokenEntry.winner
-        ? "winner"
-        : "loser";
+    // UNIQUE_WINNER_FINAL: a terminal row needs exactly one winner. A 50-50
+    // (void) market closes with every token winner:false — that is no loser
+    // fact, so it stays unknown (resolved_at NULL) like a closed market whose
+    // winner is not published yet (bug.5086).
+    const winnerTokenId = resolution.closed
+      ? uniqueWinnerTokenId(resolution)
+      : null;
+    const outcome: UpsertRow["outcome"] =
+      winnerTokenId === null
+        ? "unknown"
+        : winnerTokenId === row.token_id
+          ? "winner"
+          : "loser";
     return [
       {
         conditionId: row.condition_id.toLowerCase(),
         tokenId: row.token_id,
         outcome,
         payout: null,
-        resolvedAt: resolution.closed ? new Date() : null,
+        resolvedAt: outcome === "unknown" ? null : new Date(),
         raw: resolution as unknown as Record<string, unknown>,
       },
     ];
