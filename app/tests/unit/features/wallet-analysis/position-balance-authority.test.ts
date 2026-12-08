@@ -20,6 +20,7 @@ import {
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import { encodeAbiParameters } from "viem";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PositionObservationBudget, PositionObservationController } from "@/features/wallet-analysis/server/position-observation-control";
 import { createPolygonPositionBalanceBatchReader } from "@/features/wallet-analysis/server/position-balance-authority";
 import {
   classifyMissingPositionsWithBalances,
@@ -54,6 +55,26 @@ afterEach(() => {
 });
 
 describe("omitted-position exact balance authority", () => {
+  it("admits each physical ledger RPC against the final allowance", async () => {
+    const budget = new PositionObservationBudget();
+    budget.chunkCount = 49;
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+        result: encodeAbiParameters([{ type: "uint256[]" }], [[0n]]) }));
+    });
+    vi.stubGlobal("fetch", fetch);
+    const result = await classifyMissingPositionsWithBalances({
+      walletAddress: REREAD_WALLET,
+      positions: [omittedRow(REREAD_CONDITION, "7"), omittedRow(REREAD_CONDITION, ((1n << 248n) | (2n << 104n) | 1n).toString())],
+      budget,
+      readPositionBalances: createPolygonPositionBalanceBatchReader({ rpcUrl: "https://polygon.invalid" }),
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(budget.chunkCount).toBe(50);
+    expect(result.reason).toBe("authority_unavailable");
+  });
+
   it("keeps an omitted V2 position open when only PositionManager holds shares (bug.5081)", async () => {
     const tokenId = ((1n << 248n) | (2n << 104n) | 1n).toString();
     const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
