@@ -378,23 +378,86 @@ function countOf(result: unknown): number {
 	return typeof n === "number" ? n : 0;
 }
 
+/**
+ * Errors that mean the connection died, not that the statement was wrong. Every store call is one
+ * short idempotent transaction (upserts keyed by identity, deletes, reads), so a call that hit one
+ * of these can run again on a fresh connection. A role-level `idle_in_transaction_session_timeout`
+ * or an operator terminate on the shared service connection (pool max 1) surfaces to a queued
+ * call as `CONNECTION_CLOSED` (postgres.js `connection.js:453`).
+ */
+const CONNECTION_ERROR_CODES: ReadonlySet<string> = new Set([
+	"CONNECTION_CLOSED",
+	"CONNECTION_ENDED",
+	"CONNECTION_DESTROYED",
+	"CONNECT_TIMEOUT",
+	"ECONNRESET",
+	"EPIPE",
+	"25P03", // idle_in_transaction_session_timeout
+	"57P01", // admin_shutdown
+	"57P02", // crash_shutdown
+	"57P03", // cannot_connect_now
+	"08000",
+	"08003",
+	"08006",
+]);
+
+export function isConnectionError(err: unknown): boolean {
+	const e = err as { code?: unknown; cause?: { code?: unknown } } | null;
+	const code = e?.code ?? e?.cause?.code;
+	return typeof code === "string" && CONNECTION_ERROR_CODES.has(code);
+}
+
+/** Extra tries of a store call after a connection error (the first try is not counted). */
+export const STORE_CONNECTION_RETRIES = 2;
+
+/**
+ * The first statement of EVERY store transaction. It lifts the role's short defaults
+ * (shared-default-v1: statement_timeout 2 s, lock_timeout 2 s, idle_in_transaction 30 s) to the
+ * writer's own ceilings for this transaction only (`set_config(.., true)` is `SET LOCAL`).
+ */
+export function transactionGuardSql(timeoutMs: number): SQL {
+	const statement = Math.trunc(timeoutMs);
+	return sql.raw(
+		`SELECT set_config('statement_timeout', '${statement}', true), set_config('lock_timeout', '${Math.min(statement, 5_000)}', true), set_config('idle_in_transaction_session_timeout', '${statement * 3}', true)`,
+	);
+}
+
 export function createDrizzleMarketDeltaStore(deps: {
 	db: Db;
 	statementTimeoutMs?: number;
+	/** Pause before a retry after a connection error. Injected so tests do not wait. */
+	retryDelayMs?: number;
+	sleep?: (ms: number) => Promise<void>;
 }): MarketDeltaStore {
 	const timeoutMs = deps.statementTimeoutMs ?? WRITER_STATEMENT_TIMEOUT_MS;
+	const retryDelayMs = deps.retryDelayMs ?? 500;
+	const pause =
+		deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 	const base = deps.db as unknown as {
 		transaction: <R>(cb: (tx: Db) => Promise<R>) => Promise<R>;
 	};
 
-	/** One short transaction with a Postgres-enforced statement ceiling (SET LOCAL does not leak through the pool). */
-	const inTx = <R>(fn: (tx: Db) => Promise<R>): Promise<R> =>
-		base.transaction(async (tx) => {
-			await tx.execute(
-				sql.raw(`SET LOCAL statement_timeout = ${Math.trunc(timeoutMs)}`),
-			);
-			return fn(tx);
-		});
+	/**
+	 * One short transaction. Its first statement sets the writer's own timeouts (see
+	 * `transactionGuardSql`); no HTTP, no compute and no other store call runs inside it. A
+	 * connection error runs the whole transaction again on a fresh connection, up to
+	 * `STORE_CONNECTION_RETRIES` times.
+	 */
+	const inTx = async <R>(fn: (tx: Db) => Promise<R>): Promise<R> => {
+		for (let attempt = 0; ; attempt += 1) {
+			try {
+				return await base.transaction(async (tx) => {
+					await tx.execute(transactionGuardSql(timeoutMs));
+					return fn(tx);
+				});
+			} catch (err) {
+				if (attempt >= STORE_CONNECTION_RETRIES || !isConnectionError(err)) {
+					throw err;
+				}
+				await pause(retryDelayMs * (attempt + 1));
+			}
+		}
+	};
 
 	const runValues = (run: RunRecord) => ({
 		id: run.id,
