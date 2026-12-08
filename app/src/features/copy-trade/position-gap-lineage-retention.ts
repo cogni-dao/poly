@@ -92,6 +92,8 @@ export const RETENTION_TICK_DEADLINE_MS = 20_000;
  * windows of about 3s).
  */
 export const DRY_RUN_TICK_DEADLINE_MS = 150_000;
+/** After a tick that finished no window, the next tick takes this short deadline. */
+export const DRY_RUN_STALLED_TICK_DEADLINE_MS = 30_000;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
@@ -679,7 +681,9 @@ export async function pruneUnreferencedPositionGapLineage(
 	const deadlineMs =
 		deps.deadlineMs ??
 		(deps.mode === "dry_run"
-			? DRY_RUN_TICK_DEADLINE_MS
+			? deps.dryRunWalk?.stalled
+				? DRY_RUN_STALLED_TICK_DEADLINE_MS
+				: DRY_RUN_TICK_DEADLINE_MS
 			: RETENTION_TICK_DEADLINE_MS);
 	const startedAt = now();
 	const result: LineageRetentionResult = {
@@ -755,7 +759,10 @@ export async function pruneUnreferencedPositionGapLineage(
 				result.accountsSeen = accounts.length;
 			}
 			result.phaseMs.discovery = now() - discoveryStart;
+			const windowsBefore = walk.windows;
 			await advanceDryRunWalk(deps.store, walk, pastDeadline);
+			// A tick that finished no window (and the walk is not done) falls back to the short deadline.
+			walk.stalled = walk.windows === windowsBefore && !isWalkDone(walk);
 			await unit(
 				() => deps.store.maxWalSize(),
 				(v) => {
