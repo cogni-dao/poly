@@ -10,7 +10,7 @@
  * Invariants:
  *   - LEADER_ONLY_SEAM: started through the task.5016 jobs seam, so only the job-leader pod samples. During a blue/green overlap the old pod's elector
  *     stops this job on leadership loss; at most one pod samples at a time.
- *   - SERVICE_POOL_ONE_BRIEF_CONNECTION: one read-only catalog transaction on the service pool every 10 minutes, `statement_timeout` 5s. No tenant data is read.
+ *   - SERVICE_POOL_ONE_BRIEF_CONNECTION: one read-only catalog transaction on the service pool every 10 minutes, `statement_timeout` 5s. The gauge sample reads no tenant data; the census reads a page sample of three saved-payload tables and keeps key counts only.
  *   - TICK_NO_OVERLAP: a sample still running when the next interval fires is skipped.
  *   - FAILURE_NEVER_CRASHES: a failed sample logs `poly.db_storage.sample_failed` (error code only, never a message) and the interval continues.
  *   - UNREF_TIMERS: the first-sample timeout and the interval are unref'd; this job never keeps the process alive.

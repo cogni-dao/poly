@@ -7,7 +7,8 @@
  *   (bug.5540: 105 GB on a 100 GiB volume, 85% in one table). The operator cannot read node databases, so the node measures itself.
  * Scope: The catalog SQL, the pure shaping of its rows, and the gauge publication. No scheduling (the leader job owns cadence), no user-table reads, no writes.
  * Invariants:
- *   - CATALOG_ONLY: reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_user_tables`. Never a user table, never a row value.
+ *   - CATALOG_ONLY: the gauge sample reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_user_tables`. Never a user table, never a row value.
+ *     The one-shot label-key census (`label-key-census.ts`) is a separate read of sampled user tables that returns key counts only.
  *   - BOUNDED_READ: one transaction with `SET LOCAL statement_timeout = '5s'`; at most `STORAGE_TOP_RELATIONS` relations come back.
  *   - NO_ZERO_FROM_NON_SAMPLERS: every gauge carries a `database` label, so a pod that never sampled exports no series, not a 0.
  *   - NO_STALE_RELATIONS: relation gauges are reset before each publication, so a dropped or demoted relation does not linger.
@@ -50,7 +51,10 @@ export interface StorageTx {
 }
 
 export interface StorageDb {
-	transaction<T>(fn: (tx: StorageTx) => Promise<T>): Promise<T>;
+	transaction<T>(
+		fn: (tx: StorageTx) => Promise<T>,
+		options?: { accessMode?: "read only" | "read write" },
+	): Promise<T>;
 }
 
 /** `execute()` returns a bare array on postgres-js and `{ rows }` on node-postgres. */

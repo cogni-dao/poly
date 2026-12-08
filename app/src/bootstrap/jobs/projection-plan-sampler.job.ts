@@ -3,12 +3,17 @@
 
 /**
  * Module: `@bootstrap/jobs/projection-plan-sampler.job`
- * Purpose: Leader-only scheduler for the production plan sampler (task.1791071032). It logs `EXPLAIN (ANALYZE, BUFFERS)` summaries of the
- *   portfolio snapshot's three heaviest statements, so the fix for a slow dashboard is chosen from production plans, not from guesses.
+ * Purpose: Leader-only scheduler for the production plan sampler (task.1791071032). Each run logs `EXPLAIN (ANALYZE, BUFFERS)` of ONE of the portfolio
+ *   snapshot's three heaviest statements, in rotation, so the fix for a slow dashboard is chosen from production plans, not from guesses.
  * Scope: Wiring and cadence only. The statements and the plan shaping live in `@/features/wallet-analysis/server/projection-plan-sampler`.
  * Invariants:
  *   - LEADER_ONLY_SEAM: started through the task.5016 jobs seam, so only the job-leader pod samples.
- *   - SERVICE_POOL_ONE_BRIEF_CONNECTION: one read-only transaction on the service pool: an account lookup and three EXPLAIN ANALYZE statements, each with a 20 s timeout (80 s worst case), once when a pod becomes the job leader and then every 6 hours.
+ *   - ONE_PLAN_PER_RUN: each run explains one statement in one read-only service-pool transaction (10 s timeout per statement, 20 s worst case).
+ *     A pod that becomes the job leader runs after 2 minutes and then every 2 hours, so the three statements cycle in 6 hours.
+ *   - SKIP_RULES: a run does nothing, and logs `poly.projection_plan.skipped` with its reason, when the database is over `DB_SIZE_GUARD_BYTES`,
+ *     when no account or wallet qualifies, or when the previous run failed or timed out.
+ *   - POOL_STALL_AND_OVERLAP: on a lane without injected pool limits the service pool has one connection, so a run can delay other service work
+ *     by up to 20 s. Only the job leader runs it, so a blue/green overlap adds no second run.
  *   - TICK_NO_OVERLAP: a run still in flight when the next interval fires is skipped.
  *   - FAILURE_NEVER_CRASHES: a failed run logs `poly.projection_plan.sample_failed` (error code only) and the interval continues.
  *   - UNREF_TIMERS: the first-run timeout and the interval are unref'd.
@@ -19,14 +24,16 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
+	PLAN_STATEMENTS,
 	type PlanDb,
-	type PlanSummary,
-	sampleProjectionPlans,
+	type PlanRun,
+	type PlanStatement,
+	sampleProjectionPlan,
 } from "@/features/wallet-analysis/server/projection-plan-sampler";
 import { failureFields } from "@/shared/observability/db-error-fields";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
-export const PLAN_SAMPLE_POLL_MS = 6 * 60 * 60 * 1000;
+export const PLAN_SAMPLE_POLL_MS = 2 * 60 * 60 * 1000;
 export const PLAN_SAMPLE_FIRST_DELAY_MS = 2 * 60 * 1000;
 
 export interface ProjectionPlanSamplerDeps {
@@ -34,7 +41,7 @@ export interface ProjectionPlanSamplerDeps {
 	db: PlanDb;
 	logger: LoggerPort;
 	/** Test seam. */
-	sample?: (db: PlanDb) => Promise<PlanSummary[] | null>;
+	sample?: (db: PlanDb, statement: PlanStatement) => Promise<PlanRun>;
 	pollMs?: number;
 	firstDelayMs?: number;
 }
@@ -44,26 +51,55 @@ export function startProjectionPlanSamplerJob(
 ): () => void {
 	const pollMs = deps.pollMs ?? PLAN_SAMPLE_POLL_MS;
 	const firstDelayMs = deps.firstDelayMs ?? PLAN_SAMPLE_FIRST_DELAY_MS;
-	const sample = deps.sample ?? sampleProjectionPlans;
+	const sample = deps.sample ?? sampleProjectionPlan;
 	const log = deps.logger.child({ component: "projection-plan-sampler-job" });
 	let running = false;
 	let stopped = false;
+	let next = 0;
+	let previousFailed = false;
 
 	async function tick(): Promise<void> {
 		if (stopped || running) return;
 		running = true;
 		const startedAt = Date.now();
 		try {
-			const plans = await sample(deps.db);
+			if (previousFailed) {
+				previousFailed = false;
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_PROJECTION_PLAN_SKIPPED,
+						reason: "previous_failure",
+					},
+					"projection plan run skipped",
+				);
+				return;
+			}
+			const statement = PLAN_STATEMENTS[next % PLAN_STATEMENTS.length];
+			if (!statement) return;
+			next += 1;
+			const run = await sample(deps.db, statement);
+			if (run.kind === "skipped") {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_PROJECTION_PLAN_SKIPPED,
+						statement,
+						reason: run.reason,
+					},
+					"projection plan run skipped",
+				);
+				return;
+			}
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_PROJECTION_PLAN_SAMPLED,
-					plans,
+					statement,
+					plan: run.plan,
 					duration_ms: Date.now() - startedAt,
 				},
-				plans ? "projection plans sampled" : "no account to sample",
+				"projection plan sampled",
 			);
 		} catch (err: unknown) {
+			previousFailed = true;
 			const fields = failureFields(err);
 			log.warn(
 				{
