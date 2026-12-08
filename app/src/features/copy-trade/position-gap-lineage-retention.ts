@@ -28,10 +28,11 @@
  *   - INDEXES_OR_NO_PROBE: the `NOT EXISTS` probes need four indexes built CONCURRENTLY by the
  *     hydration-index sidecar; a tick that finds one missing or invalid logs
  *     `poly.db_retention.skipped` and probes nothing.
- *   - MODE_IS_CODE: candidate-a and preview delete; every other environment (production
- *     included) runs `dry_run` and logs per-account eligible rows, estimated bytes (rows x mean
- *     stored size of a <=100-row sample), kept rows by reason and `max_wal_size`. Production
- *     delete is a reviewed code change after a human approves those numbers.
+ *   - MODE_IS_CODE: candidate-a, preview and production delete (production was approved from
+ *     the measured `poly.db_retention.dry_run` numbers); every other environment runs `dry_run`
+ *     and logs per-account eligible rows, estimated bytes (rows x mean stored size of a
+ *     <=100-row sample), kept rows by reason and `max_wal_size`. Reverting this line is the
+ *     stop path.
  *   - DELETE_RECHECKS_IN_STATEMENT: every delete statement re-checks the full NOT EXISTS
  *     predicate on the row it deletes, in the same statement as the candidate scan. That sees
  *     references committed before the statement began; a fill or decision committed during it
@@ -86,11 +87,13 @@ export const REQUIRED_RETENTION_INDEXES = [
 
 export type RetentionMode = "delete" | "dry_run";
 
-/** Candidate-a and preview delete; production and any unknown environment never delete. */
+/** Candidate-a, preview and production delete; any unknown environment never deletes. */
 export function retentionModeFor(
 	deployEnvironment: string | undefined,
 ): RetentionMode {
-	return deployEnvironment === "candidate-a" || deployEnvironment === "preview"
+	return deployEnvironment === "candidate-a" ||
+		deployEnvironment === "preview" ||
+		deployEnvironment === "production"
 		? "delete"
 		: "dry_run";
 }

@@ -8,7 +8,7 @@
  *   deadline, failure containment, dry-run accounting, events, and timer lifecycle.
  * Scope: No real Postgres (the component test owns the SQL semantics). Fake timers.
  * Invariants:
- *   - MODE_IS_CODE: only candidate-a and preview delete; production and unknown dry-run.
+ *   - MODE_IS_CODE: candidate-a, preview and production delete; unknown environments dry-run.
  *   - INDEXES_OR_NO_PROBE: a missing index logs `poly.db_retention.skipped` and touches nothing.
  *   - RUNS_BEFORE_SNAPSHOTS: every run batch precedes the first snapshot batch.
  *   - TICK_CAPS: a tick deletes at most 2,000 runs and 200 snapshots; a statement at most 500/50.
@@ -179,10 +179,10 @@ function fakeLogger() {
 }
 
 describe("retention mode", () => {
-	it("deletes only on candidate-a and preview; production and anything else dry-runs", () => {
+	it("deletes on candidate-a, preview and production; anything else dry-runs", () => {
 		expect(retentionModeFor("candidate-a")).toBe("delete");
 		expect(retentionModeFor("preview")).toBe("delete");
-		expect(retentionModeFor("production")).toBe("dry_run");
+		expect(retentionModeFor("production")).toBe("delete");
 		expect(retentionModeFor("local")).toBe("dry_run");
 		expect(retentionModeFor(undefined)).toBe("dry_run");
 	});
