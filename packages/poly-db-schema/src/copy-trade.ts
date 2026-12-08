@@ -320,7 +320,7 @@ export const polyCopyTradeFills = pgTable(
           OR (COALESCE(${table.attributes}->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
             AND (${table.attributes}->>'filled_size_usdc')::numeric > 0))`),
     // task.1791071028: lineage retention probe — "does any fill reference this
-    // input snapshot". Built CONCURRENTLY by the 0101 sidecar manifest.
+    // input snapshot". Built CONCURRENTLY by the 0103 sidecar manifest.
     index("poly_copy_trade_fills_input_snapshot_idx")
       .on(table.billingAccountId, table.inputSnapshotId)
       .where(sql`${table.inputSnapshotId} IS NOT NULL`),

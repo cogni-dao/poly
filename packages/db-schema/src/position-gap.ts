@@ -134,7 +134,7 @@ export const polyPositionGapRuns = pgTable(
 			.where(sql`${table.status} = 'running'`),
 		// task.1791071028: the input-snapshot foreign key's reverse lookup — the
 		// RESTRICT check on every snapshot DELETE and the retention NOT EXISTS probe.
-		// Built CONCURRENTLY by the 0101 sidecar manifest, never inside the migration.
+		// Built CONCURRENTLY by the 0103 sidecar manifest, never inside the migration.
 		index("poly_position_gap_runs_input_snapshot_idx").on(
 			table.billingAccountId,
 			table.inputSnapshotId,
@@ -278,7 +278,7 @@ export const polyPositionGapCohorts = pgTable(
 		),
 		// task.1791071028: the `created_run_id` foreign key's reverse lookup (run
 		// DELETE restrict check + the retention NOT EXISTS probe). Built
-		// CONCURRENTLY by the 0101 sidecar manifest.
+		// CONCURRENTLY by the 0103 sidecar manifest.
 		index("poly_position_gap_cohorts_created_run_idx").on(table.createdRunId),
 		index("poly_position_gap_cohorts_reduction_idx").on(
 			table.billingAccountId,

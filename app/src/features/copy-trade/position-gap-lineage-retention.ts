@@ -63,7 +63,7 @@ export const RETENTION_TICK_DEADLINE_MS = 20_000;
 /** Dry-run byte estimate samples at most this many eligible snapshots. */
 export const DRY_RUN_SAMPLE_ROWS = 100;
 
-/** The probe indexes, all built CONCURRENTLY by the `0101` sidecar manifest. */
+/** The probe indexes, all built CONCURRENTLY by the `0103` sidecar manifest. */
 export const REQUIRED_RETENTION_INDEXES = [
 	"poly_position_gap_runs_input_snapshot_idx",
 	"poly_position_gap_cohorts_created_run_idx",
@@ -212,8 +212,8 @@ export function snapshotIsUnreferenced(
  * Pass 2, one account. Age scan uses `poly_algorithm_input_snapshots_created_idx
  * (billing_account_id, created_at DESC)`; probes use the runs/fills/decisions
  * `(billing_account_id, input_snapshot_id)` indexes. The outer DELETE re-checks every
- * `NOT EXISTS` on the row it deletes, in the same statement. `pg_column_size` on a TOASTed
- * value reads the pointer, not the payload.
+ * `NOT EXISTS` on the row it deletes, in the same statement. `pg_column_size` reports the stored (possibly
+ * compressed or out-of-line) size of a value.
  */
 export function pruneSnapshotsStatement(
 	billingAccountId: string,
