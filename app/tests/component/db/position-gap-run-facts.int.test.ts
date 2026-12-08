@@ -173,6 +173,27 @@ describe("position-gap run facts persistence", () => {
 		}
 	});
 
+	it("rebuilds the last target snapshot from the v3 snapshot plus the run row", async () => {
+		const store = new PositionGapRuntimeStore(getSeedDb());
+		const loaded = await store.loadLastSnapshot(scope);
+		// The newest run is the second one: its refresh stamps come from its run_facts.
+		expect(loaded).toMatchObject({
+			version: 1,
+			complete: true,
+			targetWallet: TARGET,
+			snapshotId: "snapshot-2",
+			updatedAtMs: NOW + 2,
+			expiresAtMs: NOW + 60_000,
+		});
+		expect(loaded?.refreshStats.sourceMaxSyncedBlock).toBe(BLOCK);
+		expect(loaded?.conditions[0]?.tokens[0]).toMatchObject({
+			tokenId: "condition-1-yes",
+			markPrice: 0.5,
+		});
+		// Presentation metadata is not stored with the facts.
+		expect(JSON.stringify(loaded)).not.toContain("marketTitle");
+	});
+
 	it("upserts the snapshot again and retries once when retention deletes it before the run insert", async () => {
 		const db = getSeedDb();
 		const store = new PositionGapRuntimeStore(db);

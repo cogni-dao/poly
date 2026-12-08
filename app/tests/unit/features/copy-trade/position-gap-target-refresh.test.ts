@@ -858,11 +858,12 @@ describe("buildPositionGapBuyIntent", () => {
 				forTenant: vi.fn(() => ({ recordDecision })),
 			} as never,
 			getExecutionMode: vi.fn(async () => "paper" as const),
-			executionForMode: () => ({
-				placeBuy,
-				getMarketConstraints: vi.fn(),
-				listOpenOrders: vi.fn(async () => []),
-			}) as never,
+			executionForMode: () =>
+				({
+					placeBuy,
+					getMarketConstraints: vi.fn(),
+					listOpenOrders: vi.fn(async () => []),
+				}) as never,
 			fillEvidence: {} as never,
 			getWalletCashUsdc: vi.fn(async () => 10),
 			getTargetCashUsdc: vi.fn(async () => ({
@@ -903,6 +904,119 @@ describe("buildPositionGapBuyIntent", () => {
 		expect(recordDecision).not.toHaveBeenCalled();
 		expect(placeBuy).not.toHaveBeenCalled();
 		void handle;
+	});
+
+	it("plans from a snapshot recovered from stored input but never publishes it as target facts", async () => {
+		const emptyRuntime = {
+			cohorts: [],
+			openBuyOrders: [],
+			activeBuys: [],
+			provisionalFilledHoldings: [],
+		};
+		const persistPlan = vi.fn(async () => ({
+			runId: "recovered-run",
+			inputSnapshotReused: false,
+			buys: [],
+			cancellations: [],
+		}));
+		const loadLastSnapshot = vi.fn(async () => snapshot);
+		const publishTargetSnapshot = vi.fn();
+		const handle = startPositionGapActor({
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			targetRowId: "target-row",
+			isAssignmentCurrent: vi.fn(async () => true),
+			scope: {
+				billingAccountId: "billing-account",
+				createdByUserId: "user",
+				targetId: "wallet-derived-target",
+			},
+			targetWallet: "0x1111111111111111111111111111111111111111",
+			configRevision: "revision",
+			configuredBudgetUsdc: 10,
+			positionGapBudgetGroup: {
+				positionGapTargetCount: 1,
+				explicitBudgetTotalUsdc: 10,
+				automaticTargetCount: 0,
+				unbudgetedTargetCount: 0,
+			},
+			source: { fetchSince: vi.fn() },
+			// The provider has nothing fresh and every refresh fails, so the only
+			// snapshot left is the one rebuilt from the stored input.
+			refresh: {
+				refreshFull: vi.fn(async () => ({
+					published: false,
+					reason: "upstream",
+					retainedSnapshotId: null,
+				})),
+				readFresh: vi.fn(() => null),
+			} as never,
+			store: {
+				recoverSubmittingAsAmbiguous: vi.fn(async () => 0),
+				recoverKnownRejectedAmbiguities: vi.fn(async () => []),
+				repairTargetWalletLineage: vi.fn(async () => undefined),
+				loadPlannerState: vi.fn(async () => emptyRuntime),
+				loadOrderBindings: vi.fn(async () => new Map()),
+				reconcileLedgerTerminals: vi.fn(async () => 0),
+				releaseTerminalExposure: vi.fn(async () => undefined),
+				loadLastSnapshot,
+				loadCohorts: vi.fn(async () => []),
+				previousBudgetUsdc: vi.fn(async () => 10),
+				activeReservationTotals: vi.fn(async () => ({
+					budgetUsdc: 0,
+					cashGuardAtomicForAccount: 0n,
+				})),
+				loadConfirmedCapacity: vi.fn(async () => ({
+					dailyHeadroomUsdc: 100,
+					perOrderUsdc: 100,
+					remainingIntentCount: 8,
+				})),
+				loadAccountBuyExposure: vi.fn(async () => []),
+				persistPlan,
+				finishRun: vi.fn(async () => undefined),
+			} as never,
+			ledger: {
+				forTenant: vi.fn(() => ({ recordDecision: vi.fn() })),
+			} as never,
+			getExecutionMode: vi.fn(async () => "paper" as const),
+			executionForMode: () =>
+				({
+					placeBuy: vi.fn(),
+					getMarketConstraints: vi.fn(),
+					listOpenOrders: vi.fn(async () => []),
+				}) as never,
+			fillEvidence: {} as never,
+			getWalletCashUsdc: vi.fn(async () => 10),
+			getTargetCashUsdc: vi.fn(async () => ({
+				pusdUsdc: 10,
+				usdcEUsdc: 0,
+				observedBlock: 1,
+			})),
+			getAuthoritativeHoldings: vi.fn(async () => ({
+				holdings: [],
+				tokenAliases: [],
+				observedBlock: 1,
+			})),
+			publishTargetSnapshot,
+			logger: {
+				debug: vi.fn(),
+				info: vi.fn(),
+				warn: vi.fn(),
+				error: vi.fn(),
+				child() {
+					return this;
+				},
+			},
+			now: () => 2,
+			setInterval: vi.fn(() => 1 as never),
+			clearInterval: vi.fn(),
+		});
+
+		// The first reconcile has no snapshot at all and only recovers one.
+		await vi.waitFor(() => expect(loadLastSnapshot).toHaveBeenCalledOnce());
+		// The next reconcile plans from it.
+		handle.wake("config");
+		await vi.waitFor(() => expect(persistPlan).toHaveBeenCalledOnce());
+		expect(publishTargetSnapshot).not.toHaveBeenCalled();
 	});
 
 	it("fails closed with a stable code when assignment liveness is unavailable", async () => {
