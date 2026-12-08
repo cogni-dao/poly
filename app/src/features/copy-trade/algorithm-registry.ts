@@ -400,7 +400,7 @@ const positionGapDefinition: AlgorithmDefinition<
 	parseConfig: schemaParser(PositionGapConfigSchema),
 	decide: positionGapDecision,
 	splitInput: splitPositionGapInput,
-	joinInput(facts, runFacts) {
+	joinInput(facts: unknown, runFacts: unknown) {
 		return joinPositionGapInput(
 			facts as Parameters<typeof joinPositionGapInput>[0],
 			runFacts as Parameters<typeof joinPositionGapInput>[1],
