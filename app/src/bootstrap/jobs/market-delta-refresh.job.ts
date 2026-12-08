@@ -27,7 +27,10 @@
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
-import type { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+	type PolymarketDataApiClient,
+	waitForPolyDataApiForegroundIdle,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import {
@@ -145,6 +148,10 @@ export function startMarketDeltaRefreshJob(
 	const dataApi: DataApiPositionsPort = {
 		listPage: (wallet, params) =>
 			deps.dataApiClient.listUserPositionsV2Page(wallet, params),
+		// BACKGROUND_LANE: the writer waits while mirror reads are in flight or queued (5 s at most).
+		yieldToForeground: async (signal) => {
+			await waitForPolyDataApiForegroundIdle({ signal, maxWaitMs: 5_000 });
+		},
 	};
 	const gamma = createGammaMarketsPort({
 		...(deps.gammaBaseUrl !== undefined ? { baseUrl: deps.gammaBaseUrl } : {}),

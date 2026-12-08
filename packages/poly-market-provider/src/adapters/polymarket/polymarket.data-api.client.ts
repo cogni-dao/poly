@@ -162,6 +162,46 @@ export const __polyDataApiSlotsForTests = {
   release: (): void => releaseSlot(),
 };
 
+/** Read-only load of the shared gate: requests in flight and requests queued for a slot. */
+export function polyDataApiGateLoad(): { inFlight: number; queued: number } {
+  return { inFlight, queued: waiters.length };
+}
+
+/**
+ * BACKGROUND_LANE — a background caller (the market-delta writer) gives way to the foreground
+ * (mirror and other reads). It takes no slot and queues behind nobody: it waits while any request
+ * is in flight or queued, polling the gate, and returns after `maxWaitMs` at the latest so a gate
+ * that is always busy cannot starve the background walk. The caller asks before each request and
+ * before each retry after a 429. It also waits out the shared cooldown that a 429 set.
+ */
+export async function waitForPolyDataApiForegroundIdle(
+  options: {
+    signal?: AbortSignal | undefined;
+    maxWaitMs?: number;
+    pollMs?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  } = {}
+): Promise<{ waitedMs: number; timedOut: boolean }> {
+  const maxWaitMs = options.maxWaitMs ?? 5_000;
+  const pollMs = options.pollMs ?? 50;
+  const now = options.now ?? Date.now;
+  const sleep =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const started = now();
+  for (;;) {
+    options.signal?.throwIfAborted();
+    const busy = inFlight > 0 || waiters.length > 0;
+    const cooling = cooldownUntilMs > now();
+    if (!busy && !cooling) return { waitedMs: now() - started, timedOut: false };
+    if (now() - started >= maxWaitMs) {
+      return { waitedMs: now() - started, timedOut: true };
+    }
+    await sleep(pollMs);
+  }
+}
+
 /** Test seam — observe saturation without exporting the mutable counters. */
 export function __polyDataApiInflightForTests(): {
   inFlight: number;

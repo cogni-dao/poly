@@ -285,6 +285,10 @@ export function composeMarketDeltasFreshness(
 				]
 			: [],
 	);
+	// A wallet whose one-time backfill is pending has whole hourly windows but not its full history.
+	const backfilling = attempts.some((a) =>
+		a.reason?.startsWith("backfill_pending:"),
+	);
 	return {
 		calculator_version: POLY_MARKET_DELTAS_CALCULATOR_VERSION,
 		status: neverRun
@@ -292,7 +296,9 @@ export function composeMarketDeltasFreshness(
 			: ageSeconds !== null &&
 					ageSeconds > POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS
 				? "stale"
-				: "fresh",
+				: backfilling
+					? "provisional"
+					: "fresh",
 		max_age_seconds: POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS,
 		age_seconds: ageSeconds,
 		runs: complete,
@@ -520,6 +526,22 @@ export function marketDeltaRunsSelect(
 	`;
 }
 
+/** The hourly CLOSED window of the writer: a market that finished before it needs the backfill. */
+export const POLY_MARKET_DELTAS_CLOSED_WINDOW_MS = 9 * 24 * 60 * 60 * 1000;
+
+/** Pure: while a backfill is pending, a market that finished before the 9-day CLOSED window is not final. */
+export function markProvisional(
+	rows: PolyMarketDeltaRow[],
+	backfilling: boolean,
+	now: Date,
+): PolyMarketDeltaRow[] {
+	if (!backfilling) return rows;
+	const cutoff = now.getTime() - POLY_MARKET_DELTAS_CLOSED_WINDOW_MS;
+	return rows.map((row) =>
+		Date.parse(row.finished_at) < cutoff ? { ...row, provisional: true } : row,
+	);
+}
+
 /** Pure: pair the page's rows with their legs, and pick a title. */
 export function composeMarketDeltaRows(
 	rows: readonly RawMarketRow[],
@@ -683,7 +705,11 @@ export async function getMarketDeltasForAccount(
 		target_wallet: query.target_wallet ?? null,
 		sort: query.sort,
 		limit,
-		markets: composeMarketDeltaRows(pageRows, legs),
+		markets: markProvisional(
+			composeMarketDeltaRows(pageRows, legs),
+			composeMarketDeltasFreshness(runs, now).status === "provisional",
+			now,
+		),
 		next_cursor: nextCursor,
 		aggregate,
 		freshness: composeMarketDeltasFreshness(runs, now),

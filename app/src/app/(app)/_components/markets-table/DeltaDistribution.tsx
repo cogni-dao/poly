@@ -145,7 +145,9 @@ export function DeltaDistribution({
 				<p className={HEADER_META_CLASS} role="status">
 					{freshness.status === "never_run"
 						? "Saved market deltas are still being built for this account."
-						: `Saved market deltas are stale: the newest complete run is ${Math.round((freshness.age_seconds ?? 0) / 60)} min old.`}
+						: freshness.status === "provisional"
+							? "Provisional: older history is still loading, so markets that finished more than 9 days ago may change."
+							: `Saved market deltas are stale: the newest complete run is ${Math.round((freshness.age_seconds ?? 0) / 60)} min old.`}
 				</p>
 			) : null}
 			<ChartContainer config={CHART_CONFIG} className={CHART_WRAPPER_CLASS}>

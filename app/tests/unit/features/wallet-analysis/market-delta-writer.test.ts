@@ -188,22 +188,26 @@ class FakeStore implements MarketDeltaStore {
 				: null;
 		});
 	}
-	latestRuns(wallets: readonly string[]) {
+	latestRuns(wallets: readonly string[], perWallet: number) {
 		return this.call(() =>
-			wallets.flatMap((w) => {
-				const mine = this.runs
+			wallets.flatMap((w) =>
+				this.runs
 					.filter((r) => r.walletAddress === w)
-					.sort((x, y) => y.startedAtMs - x.startedAtMs);
-				return mine[0]
-					? [
-							{
-								walletAddress: w,
-								complete: mine[0].complete,
-								reason: mine[0].reason,
-							},
-						]
-					: [];
-			}),
+					.sort((x, y) => y.startedAtMs - x.startedAtMs)
+					.slice(0, perWallet)
+					.map((r) => ({
+						walletAddress: w,
+						complete: r.complete,
+						reason: r.reason,
+					})),
+			),
+		);
+	}
+	requestsSince(sinceMs: number) {
+		return this.call(() =>
+			this.runs
+				.filter((r) => r.startedAtMs >= sinceMs)
+				.reduce((n, r) => n + r.requests, 0),
 		);
 	}
 	abandonStaleRuns(beforeMs: number) {
@@ -478,6 +482,7 @@ function setup() {
 			sleep: async (ms) => {
 				sleeps.push(ms);
 			},
+			random: () => 0,
 			randomId: () => `00000000-0000-4000-8000-${String(++idCounter).padStart(12, "0")}`,
 			limits: { backfillDays: 0, ...limits },
 		});
@@ -1416,10 +1421,9 @@ describe("market-delta writer tick", () => {
 			const result = await s.tick();
 			expect(result.wallets.every((w) => w.complete && w.reason !== "rate_limited")).toBe(true);
 			expect(s.store.rows.size).toBe(2);
-			// Three waits, each at least the 5 s minimum and at most the 30 s ceiling.
-			const waits = s.sleeps.filter((ms) => ms >= 5_000);
-			expect(waits).toHaveLength(3);
-			expect(waits.every((ms) => ms <= 30_000)).toBe(true);
+			// Three waits, each the reported cooldown (1 s) plus jitter (0 here), under the 30 s ceiling.
+			const waits = s.sleeps.filter((ms) => ms >= 1_000);
+			expect(waits).toEqual([1_000, 1_000, 1_000]);
 		});
 
 		it("ends a walk as rate_limited only after the wait budget, and the tick says catch up", async () => {
@@ -1475,6 +1479,119 @@ describe("market-delta writer tick", () => {
 			const again = await s.tick(lim);
 			expect(again.skipped).toBe("ran_recently");
 			expect(again.catchUp).toBe(false);
+		});
+
+		it("retries a rate-limited page at most 3 times, then ends the walk", async () => {
+			const s = setup();
+			seedBooks(s);
+			await rateLimit(1_000, s);
+			const result = await s.tick();
+			expect(s.sleeps.filter((ms) => ms >= 1_000)).toHaveLength(3 * 2);
+			expect(result.wallets.every((w) => w.reason === "rate_limited")).toBe(true);
+		});
+
+		it("yields to foreground reads before every request and before every retry", async () => {
+			const s = setup();
+			seedBooks(s);
+			const events: string[] = [];
+			s.dataApi.yieldToForeground = async () => {
+				events.push("yield");
+			};
+			const { PolyDataApiRateLimitedError } = await import(
+				"@cogni/poly-market-provider/adapters/polymarket"
+			);
+			const real = s.dataApi.listPage.bind(s.dataApi);
+			let first = true;
+			s.dataApi.listPage = async (wallet, params) => {
+				events.push("page");
+				if (first) {
+					first = false;
+					throw new PolyDataApiRateLimitedError("/v2/positions", 1_000);
+				}
+				return real(wallet, params);
+			};
+			await s.tick();
+			// yield, page (429), wait, yield, page (ok): the retry yields too.
+			expect(events.slice(0, 4)).toEqual(["yield", "page", "yield", "page"]);
+			expect(events.filter((e) => e === "yield").length).toBe(
+				events.filter((e) => e === "page").length,
+			);
+		});
+
+		it("walks only the wallet whose last attempt is incomplete on a catch-up tick", async () => {
+			const s = setup();
+			s.dataApi.books.set(O, [closedRow(O, 1, { last_event_at: ago(4 * DAY) })]);
+			s.dataApi.books.set(T, [
+				closedRow(T, 1, { last_event_at: ago(4 * DAY) }),
+				closedRow(T, 2, { last_event_at: ago(14 * DAY) }),
+			]);
+			for (let i = 1; i <= 2; i += 1) s.gamma.markets.set(COND(i), gammaMarket(i));
+			const lim = { backfillDays: 30, backfillLegBudget: 1 };
+			await s.tick(lim);
+			const ourCalls = s.dataApi.calls.filter((c) => c.wallet === O).length;
+			const ourRuns = s.store.runs.filter((r) => r.walletAddress === O).length;
+			s.advance(5 * 60_000);
+			const second = await s.tick(lim);
+			expect(second.skipped).toBeNull();
+			// Ours is settled: no request for it and no new run row; the target walks.
+			expect(s.dataApi.calls.filter((c) => c.wallet === O).length).toBe(ourCalls);
+			expect(s.store.runs.filter((r) => r.walletAddress === O)).toHaveLength(ourRuns);
+			expect(s.dataApi.calls.some((c) => c.wallet === T)).toBe(true);
+			// The pair's row still exists, written by the target's run from our stored legs.
+			expect([...s.store.rows.values()].find((r) => r.market === "ev-1")).toMatchObject({
+				entered: true,
+			});
+		});
+
+		it("a wallet stuck at the page cap waits for the hourly tick", async () => {
+			const s = setup();
+			seedBooks(s);
+			s.dataApi.pageSize = 1;
+			s.dataApi.books.set(T, [
+				closedRow(T, 1),
+				closedRow(T, 3),
+				closedRow(T, 4),
+				redeemableRow(T, 2),
+			]);
+			const result = await s.tick({ hourlyMaxPages: 2 });
+			expect(result.wallets.find((w) => w.wallet === T)?.reason).toBe("page_cap");
+			expect(result.catchUp).toBe(false);
+			s.advance(10 * 60_000);
+			const again = await s.tick({ hourlyMaxPages: 2 });
+			expect(again.skipped).toBe("ran_recently");
+			expect(again.catchUp).toBe(false);
+		});
+
+		it("stops after the hourly request budget, and waits for the next hour once it is spent", async () => {
+			const s = setup();
+			seedBooks(s);
+			const first = await s.tick({ hourlyRequestBudget: 3 });
+			expect(s.dataApi.calls.length).toBeLessThanOrEqual(3);
+			expect(first.wallets.some((w) => w.reason === "request_budget")).toBe(true);
+			expect(s.store.runs.reduce((n, r) => n + r.requests, 0)).toBeLessThanOrEqual(3);
+			s.advance(55 * 60_000);
+			const second = await s.tick({ hourlyRequestBudget: 3 });
+			expect(second.skipped).toBe("budget_spent");
+			s.advance(10 * 60_000);
+			expect((await s.tick({ hourlyRequestBudget: 3 })).skipped).toBeNull();
+		});
+
+		it("stops catching up after 6 incomplete attempts and logs catchup_exhausted", async () => {
+			const s = setup();
+			seedBooks(s);
+			await rateLimit(1_000_000, s);
+			const lim = { rateLimitPageRetries: 0 };
+			let last = await s.tick(lim);
+			for (let i = 1; i < 6; i += 1) {
+				expect(last.catchUp).toBe(true);
+				s.advance(5 * 60_000);
+				last = await s.tick(lim);
+			}
+			// The sixth incomplete attempt in a row ends catch-up.
+			expect(last.catchUp).toBe(false);
+			expect(s.lines.some((l) => l.phase === "catchup_exhausted")).toBe(true);
+			s.advance(5 * 60_000);
+			expect((await s.tick(lim)).skipped).toBe("ran_recently");
 		});
 
 		it("schedules the next tick: 5 minutes while catching up, an hour once whole", () => {

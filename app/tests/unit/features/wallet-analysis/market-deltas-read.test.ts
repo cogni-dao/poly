@@ -15,6 +15,7 @@ import {
 	decodeMarketDeltaCursor,
 	encodeMarketDeltaCursor,
 	InvalidMarketDeltaCursorError,
+	markProvisional,
 	marketDeltaRowsSelect,
 	marketDeltaRunsSelect,
 	marketDeltasAggregateSelect,
@@ -214,6 +215,50 @@ describe("freshness attempts (a stuck or failing writer shows without logs)", ()
 		// The attempt is the newest run whatever its state: no `complete` filter on that join.
 		const attempt = text.slice(text.indexOf("a.id AS attempt_id"));
 		expect(attempt).toContain("ORDER BY started_at DESC");
+	});
+});
+
+describe("provisional (a backfill is pending)", () => {
+	const pending = {
+		wallet_address: TARGET,
+		role: "target" as const,
+		run_id: "00000000-0000-4000-8000-0000000000b1",
+		ended_at: new Date(NOW.getTime() - 10 * 60_000),
+		attempt_id: "00000000-0000-4000-8000-0000000000b1",
+		attempt_started_at: new Date(NOW.getTime() - 12 * 60_000),
+		attempt_ended_at: new Date(NOW.getTime() - 10 * 60_000),
+		attempt_complete: true,
+		attempt_reason: "backfill_pending:1795213632",
+	};
+	const done = {
+		wallet_address: OURS,
+		role: "ours" as const,
+		run_id: "00000000-0000-4000-8000-0000000000b2",
+		ended_at: new Date(NOW.getTime() - 5 * 60_000),
+		attempt_id: "00000000-0000-4000-8000-0000000000b2",
+		attempt_started_at: new Date(NOW.getTime() - 7 * 60_000),
+		attempt_ended_at: new Date(NOW.getTime() - 5 * 60_000),
+		attempt_complete: true,
+		attempt_reason: null,
+	};
+
+	it("is provisional, never fresh, while any wallet's newest attempt carries a pending backfill", () => {
+		expect(composeMarketDeltasFreshness([pending, done], NOW).status).toBe("provisional");
+		expect(composeMarketDeltasFreshness([done], NOW).status).toBe("fresh");
+		// Stale and never_run still win: an old run is not made better by being provisional.
+		const old = { ...pending, ended_at: new Date(NOW.getTime() - 3 * 3_600_000) };
+		expect(composeMarketDeltasFreshness([old, done], NOW).status).toBe("stale");
+	});
+
+	it("marks only the markets that finished before the 9-day CLOSED window, and only while backfilling", () => {
+		const row = (finishedAgoDays: number) =>
+			({
+				finished_at: new Date(NOW.getTime() - finishedAgoDays * 86_400_000).toISOString(),
+			}) as never;
+		const rows = [row(2), row(12)];
+		expect(markProvisional(rows, false, NOW)).toEqual(rows);
+		const marked = markProvisional(rows, true, NOW);
+		expect(marked.map((r) => r.provisional)).toEqual([undefined, true]);
 	});
 });
 

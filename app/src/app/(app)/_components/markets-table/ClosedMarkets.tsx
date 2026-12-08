@@ -253,6 +253,14 @@ export function ClosedMarkets({ interval }: ClosedMarketsProps): ReactElement {
 										</TableCell>
 										<TableCell className="py-1.5 text-right text-sm tabular-nums">
 											{formatPct(row.abs_gap_pct)}
+											{row.provisional ? (
+												<span
+													className="ml-1 text-muted-foreground text-xs"
+													title="Provisional: older history is still loading"
+												>
+													(provisional)
+												</span>
+											) : null}
 										</TableCell>
 										<TableCell className="py-1.5 text-right text-muted-foreground text-xs tabular-nums">
 											{formatFinished(row.finished_at)}

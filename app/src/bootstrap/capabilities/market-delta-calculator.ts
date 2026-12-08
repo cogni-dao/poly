@@ -241,6 +241,8 @@ export const MarketDeltaV2ParamsSchema = z.strictObject({
 
 /** The outputs of one definition set share one capability call per window. */
 const AGGREGATE_CACHE_TTL_MS = 2 * 60_000;
+/** The writer's hourly CLOSED window. A window that starts inside it is unaffected by a pending backfill. */
+const PROVISIONAL_SAFE_WINDOW_MS = 9 * 24 * 60 * 60 * 1000;
 const SOURCE_V2 = "poly_market_delta_rows";
 
 export function createMarketDeltaV2Calculator(deps: {
@@ -315,7 +317,14 @@ export function createMarketDeltaV2Calculator(deps: {
 			const oldestRun =
 				freshness.runs.map((run) => run.ended_at).sort()[0] ?? null;
 			// The newest complete run is too old (or a wallet never ran): rows are not current.
-			if (freshness.status !== "fresh") {
+			// `provisional` (a backfill is pending) only matters for a window that reaches before the
+			// writer's 9-day CLOSED window; a window inside it (the 7-day KPI) reads the same rows.
+			const windowInsideHourlyWindows =
+				Date.parse(ctx.window.start) >= Date.now() - PROVISIONAL_SAFE_WINDOW_MS;
+			if (
+				freshness.status !== "fresh" &&
+				!(freshness.status === "provisional" && windowInsideHourlyWindows)
+			) {
 				return unavailable("incomplete_or_invalid_source", evidenceRefs, oldestRun);
 			}
 			const values: Record<OutputV2, number | null> = {

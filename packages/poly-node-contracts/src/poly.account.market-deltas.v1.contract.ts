@@ -124,6 +124,8 @@ export const PolyMarketDeltaRowSchema = z.object({
 	abs_gap_pct: z.number().nonnegative().nullable(),
 	/** Diagnosis only; never a sort, filter or colour key. Null when not entered. */
 	signed_gap_pct: z.number().nullable(),
+	/** True while a backfill is pending and this market finished before the 9-day CLOSED window. Not final. */
+	provisional: z.boolean().optional(),
 	ours: PolyMarketDeltaSideSchema,
 	target: PolyMarketDeltaSideSchema,
 	legs: z.array(PolyMarketDeltaLegSchema),
@@ -194,8 +196,12 @@ export const PolyMarketDeltaAttemptSchema = z.object({
 
 export const PolyMarketDeltasFreshnessSchema = z.object({
 	calculator_version: z.literal(POLY_MARKET_DELTAS_CALCULATOR_VERSION),
-	/** `never_run`: some wallet has no complete run; `stale`: the oldest complete run is too old. */
-	status: z.enum(["fresh", "stale", "never_run"]),
+	/**
+	 * `never_run`: some wallet has no complete run; `stale`: the oldest complete run is too old;
+	 * `provisional`: the hourly windows are whole but a wallet's one-time backfill is still pending, so
+	 * a market that finished before the 9-day CLOSED window may miss a leg (its row carries `provisional`).
+	 */
+	status: z.enum(["fresh", "stale", "never_run", "provisional"]),
 	max_age_seconds: z.literal(POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS),
 	/** Age of the OLDEST newest-complete run across the wallets in scope; null when never run. */
 	age_seconds: z.number().nonnegative().nullable(),
