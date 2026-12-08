@@ -9,6 +9,7 @@
  * Invariants:
  *   - CATALOG_ONLY: reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_user_tables`. Never a user table, never a row value.
  *   - BOUNDED_READ: one transaction with `SET LOCAL statement_timeout = '5s'`; at most `STORAGE_TOP_RELATIONS` relations come back.
+ *   - NO_ZERO_FROM_NON_SAMPLERS: every gauge carries a `database` label, so a pod that never sampled exports no series, not a 0.
  *   - NO_STALE_RELATIONS: relation gauges are reset before each publication, so a dropped or demoted relation does not linger.
  *   - LOW_CARDINALITY: the `relation` label is a table name in schema `public`, at most 25 values.
  * Side-effects: `sampleDatabaseStorage` runs one short read-only transaction; `publishStorageGauges` sets process-local gauges.
@@ -36,6 +37,8 @@ export interface StorageRelation {
 }
 
 export interface StorageSample {
+	/** `current_database()`: the `database` label on every gauge. */
+	readonly database: string;
 	readonly databaseBytes: number;
 	/** Largest first. */
 	readonly relations: readonly StorageRelation[];
@@ -71,6 +74,10 @@ export function shapeStorageSample(
 	databaseRows: readonly Record<string, unknown>[],
 	relationRows: readonly Record<string, unknown>[],
 ): StorageSample {
+	const database = databaseRows[0]?.database;
+	if (typeof database !== "string" || database.length === 0) {
+		throw new Error("storage_sample_malformed: database missing");
+	}
 	const databaseBytes = Number(databaseRows[0]?.database_bytes);
 	if (!Number.isFinite(databaseBytes) || databaseBytes < 0) {
 		throw new Error("storage_sample_malformed: database_bytes missing");
@@ -89,7 +96,7 @@ export function shapeStorageSample(
 		)
 		.sort((a, b) => b.bytes - a.bytes)
 		.slice(0, STORAGE_TOP_RELATIONS);
-	return { databaseBytes, relations };
+	return { database, databaseBytes, relations };
 }
 
 /** The relations carried in the sampled log line: name and bytes only. */
@@ -102,7 +109,7 @@ export function topRelationsForLog(
 		.map(({ relation, bytes }) => ({ relation, bytes }));
 }
 
-/** One bounded, read-only catalog transaction on the service-READ pool. */
+/** One bounded, read-only catalog transaction on the service pool. */
 export async function sampleDatabaseStorage(
 	db: StorageDb,
 ): Promise<StorageSample> {
@@ -110,7 +117,7 @@ export async function sampleDatabaseStorage(
 		await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
 		const databaseRows = rowsOf(
 			await tx.execute(
-				sql`SELECT pg_database_size(current_database())::text AS database_bytes`,
+				sql`SELECT current_database()::text AS database, pg_database_size(current_database())::text AS database_bytes`,
 			),
 		);
 		const relationRows = rowsOf(
@@ -130,13 +137,21 @@ export async function sampleDatabaseStorage(
 	});
 }
 
-/** Replace the storage gauges with this sample. Relation gauges are reset first. */
+/**
+ * Replace the storage gauges with this sample. Every gauge carries a `database`
+ * label, so a pod that never sampled exports NO series (an unlabeled prom-client
+ * gauge exports 0). Gauges are reset first so nothing lingers.
+ */
 export function publishStorageGauges(sample: StorageSample): void {
-	polyDbDatabaseBytes.set(sample.databaseBytes);
+	const { database } = sample;
+	polyDbDatabaseBytes.reset();
 	polyDbRelationBytes.reset();
 	polyDbRelationDeadTuples.reset();
+	polyDbDatabaseBytes.labels({ database }).set(sample.databaseBytes);
 	for (const r of sample.relations) {
-		polyDbRelationBytes.labels({ relation: r.relation }).set(r.bytes);
-		polyDbRelationDeadTuples.labels({ relation: r.relation }).set(r.deadTuples);
+		polyDbRelationBytes.labels({ database, relation: r.relation }).set(r.bytes);
+		polyDbRelationDeadTuples
+			.labels({ database, relation: r.relation })
+			.set(r.deadTuples);
 	}
 }

@@ -46,7 +46,7 @@ Job modules that wire business logic to the application container for ops-trigge
 
 - Jobs use PostgreSQL advisory locks for single-writer safety. Governance sync uses native Drizzle transactions and nonblocking transaction locks; all service callbacks use the lock-owning transaction. Native completion owns cleanup. The bounded local prune preflight precedes effects; sovereign sync never triggers operator-owned ledger collection. Native failures propagate. Read [governance-schedule-sync](https://node-template.cognidao.org/knowledge/governance-schedule-sync) before changing these boundaries.
 - Jobs import services from `@cogni/scheduler-core`, not from features
-- `db-storage-telemetry.job.ts` (task.1791071027): leader-only, every 10 min, one catalog-only transaction on the service-READ pool (`statement_timeout` 5s) that sets the `poly_db_*` gauges. SQL and shaping live in `adapters/server/db/storage-telemetry.ts`. Read [poly-storage-retention](https://poly.cognidao.org/knowledge/poly-storage-retention) before changing it
+- `db-storage-telemetry.job.ts` (task.1791071027): leader-only, every 10 min, one catalog-only transaction on the service pool (`statement_timeout` 5s) that sets the `poly_db_*` gauges. SQL and shaping live in `adapters/server/db/storage-telemetry.ts`. Read [poly-storage-retention](https://poly.cognidao.org/knowledge/poly-storage-retention) before changing it
 
 ## Dependencies
 

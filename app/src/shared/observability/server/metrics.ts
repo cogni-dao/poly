@@ -243,19 +243,20 @@ export function setBuildInfo(version: string, commitSha: string) {
 
 export const polyDbDatabaseBytes = getOrCreateGauge(
   "poly_db_database_bytes",
-  "Poly database size in bytes (pg_database_size), sampled every 10 minutes by the job leader"
+  "Poly database size in bytes (pg_database_size), sampled every 10 minutes by the job leader",
+  ["database"] as const
 );
 
 export const polyDbRelationBytes = getOrCreateGauge(
   "poly_db_relation_bytes",
   "Total relation bytes (table + indexes + TOAST) of the 25 largest public tables",
-  ["relation"] as const
+  ["database", "relation"] as const
 );
 
 export const polyDbRelationDeadTuples = getOrCreateGauge(
   "poly_db_relation_dead_tuples",
   "Estimated dead tuples (n_dead_tup) of the 25 largest public tables",
-  ["relation"] as const
+  ["database", "relation"] as const
 );
 
 // =============================================================================

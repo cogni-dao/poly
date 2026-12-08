@@ -2405,7 +2405,7 @@ function createContainer(): Container {
 
 	// task.1791071027 — Poly publishes its own database storage telemetry. The
 	// operator cannot read node databases, so the job leader samples the Postgres
-	// catalog every 10 minutes (service-READ pool, one brief read-only transaction,
+	// catalog every 10 minutes (service pool, one brief read-only transaction,
 	// statement_timeout 5s) and sets poly_db_* gauges. No env gate: it is cheap,
 	// catalog-only, and the first storage alert must not depend on a switch.
 	void (async () => {
@@ -2414,9 +2414,9 @@ function createContainer(): Container {
 				"@/bootstrap/jobs/db-storage-telemetry.job"
 			);
 			const dbStorageStop = startDbStorageTelemetryJob({
-				// Service-READ pool: its own budget, so a sample never competes with
-				// the job/worker service pool (poly-runtime-budgets).
-				db: getServiceReadDb() as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
+				// Service pool, not the service-read pool: that one is reserved for
+				// research reads (poly-db-storage-telemetry).
+				db: serviceDb as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
 			});

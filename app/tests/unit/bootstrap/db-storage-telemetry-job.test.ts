@@ -17,21 +17,21 @@ import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  STORAGE_TOP_RELATIONS,
-  type StorageDb,
-  shapeStorageSample,
-  topRelationsForLog,
+	STORAGE_TOP_RELATIONS,
+	type StorageDb,
+	shapeStorageSample,
+	topRelationsForLog,
 } from "@/adapters/server/db/storage-telemetry";
 import {
-  DB_STORAGE_FIRST_SAMPLE_DELAY_MS,
-  DB_STORAGE_POLL_MS,
-  startDbStorageTelemetryJob,
+	DB_STORAGE_FIRST_SAMPLE_DELAY_MS,
+	DB_STORAGE_POLL_MS,
+	startDbStorageTelemetryJob,
 } from "@/bootstrap/jobs/db-storage-telemetry.job";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
-  polyDbDatabaseBytes,
-  polyDbRelationBytes,
-  polyDbRelationDeadTuples,
+	polyDbDatabaseBytes,
+	polyDbRelationBytes,
+	polyDbRelationDeadTuples,
 } from "@/shared/observability/server/metrics";
 
 const dialect = new PgDialect();
@@ -41,266 +41,279 @@ type Rows = Record<string, unknown>[];
 
 /** Fake service db: records statements; answers by statement shape. */
 function makeDb(answers: () => { database: Rows; relations: Rows } | Error): {
-  db: StorageDb;
-  statements: string[];
-  transactions: () => number;
+	db: StorageDb;
+	statements: string[];
+	transactions: () => number;
 } {
-  const statements: string[] = [];
-  let transactions = 0;
-  const db: StorageDb = {
-    async transaction(fn) {
-      transactions += 1;
-      const a = answers();
-      if (a instanceof Error) throw a;
-      return fn({
-        async execute(q) {
-          const text = sqlText(q);
-          statements.push(text);
-          // postgres-js shape (bare array) for the size read, node-postgres ({ rows }) for the relation read.
-          if (text.includes("pg_database_size")) return a.database;
-          if (text.includes("pg_class")) return { rows: a.relations };
-          return [];
-        },
-      });
-    },
-  };
-  return { db, statements, transactions: () => transactions };
+	const statements: string[] = [];
+	let transactions = 0;
+	const db: StorageDb = {
+		async transaction(fn) {
+			transactions += 1;
+			const a = answers();
+			if (a instanceof Error) throw a;
+			return fn({
+				async execute(q) {
+					const text = sqlText(q);
+					statements.push(text);
+					// postgres-js shape (bare array) for the size read, node-postgres ({ rows }) for the relation read.
+					if (text.includes("pg_database_size")) return a.database;
+					if (text.includes("pg_class")) return { rows: a.relations };
+					return [];
+				},
+			});
+		},
+	};
+	return { db, statements, transactions: () => transactions };
 }
 
 function makeLogger() {
-  const logger = {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    child: vi.fn(),
-  };
-  logger.child.mockReturnValue(logger);
-  return logger;
+	const logger = {
+		info: vi.fn(),
+		warn: vi.fn(),
+		error: vi.fn(),
+		child: vi.fn(),
+	};
+	logger.child.mockReturnValue(logger);
+	return logger;
 }
 
 const relationRow = (relation: string, bytes: number, dead = 0) => ({
-  relation,
-  bytes: String(bytes),
-  dead_tuples: String(dead),
+	relation,
+	bytes: String(bytes),
+	dead_tuples: String(dead),
 });
 
 async function gaugeValues(
-  gauge: typeof polyDbRelationBytes
+	gauge: typeof polyDbRelationBytes,
 ): Promise<Record<string, number>> {
-  const { values } = await gauge.get();
-  return Object.fromEntries(
-    values.map((v) => [String(v.labels.relation), v.value])
-  );
+	const { values } = await gauge.get();
+	return Object.fromEntries(
+		values.map((v) => [String(v.labels.relation), v.value]),
+	);
 }
 
 describe("shapeStorageSample (pure)", () => {
-  it("orders largest first, coerces bigint text, and caps at 25", () => {
-    const relations = Array.from({ length: 30 }, (_, i) =>
-      relationRow(`t${i}`, (i + 1) * 1000, i)
-    );
-    const sample = shapeStorageSample(
-      [{ database_bytes: "9007199254" }],
-      relations
-    );
-    expect(sample.databaseBytes).toBe(9007199254);
-    expect(sample.relations).toHaveLength(STORAGE_TOP_RELATIONS);
-    expect(sample.relations[0]).toEqual({
-      relation: "t29",
-      bytes: 30000,
-      deadTuples: 29,
-    });
-    expect(sample.relations.map((r) => r.bytes)).toEqual(
-      [...sample.relations.map((r) => r.bytes)].sort((a, b) => b - a)
-    );
-  });
+	it("orders largest first, coerces bigint text, and caps at 25", () => {
+		const relations = Array.from({ length: 30 }, (_, i) =>
+			relationRow(`t${i}`, (i + 1) * 1000, i),
+		);
+		const sample = shapeStorageSample(
+			[{ database: "poly", database_bytes: "9007199254" }],
+			relations,
+		);
+		expect(sample.databaseBytes).toBe(9007199254);
+		expect(sample.relations).toHaveLength(STORAGE_TOP_RELATIONS);
+		expect(sample.relations[0]).toEqual({
+			relation: "t29",
+			bytes: 30000,
+			deadTuples: 29,
+		});
+		expect(sample.relations.map((r) => r.bytes)).toEqual(
+			[...sample.relations.map((r) => r.bytes)].sort((a, b) => b - a),
+		);
+	});
 
-  it("drops nameless relations and reads missing or negative counters as 0", () => {
-    const sample = shapeStorageSample(
-      [{ database_bytes: 10 }],
-      [
-        { relation: "", bytes: "5", dead_tuples: "1" },
-        { relation: "a", bytes: "-3", dead_tuples: null },
-        { relation: "b", bytes: "7", dead_tuples: "oops" },
-      ]
-    );
-    expect(sample.relations).toEqual([
-      { relation: "b", bytes: 7, deadTuples: 0 },
-      { relation: "a", bytes: 0, deadTuples: 0 },
-    ]);
-  });
+	it("drops nameless relations and reads missing or negative counters as 0", () => {
+		const sample = shapeStorageSample(
+			[{ database: "poly", database_bytes: 10 }],
+			[
+				{ relation: "", bytes: "5", dead_tuples: "1" },
+				{ relation: "a", bytes: "-3", dead_tuples: null },
+				{ relation: "b", bytes: "7", dead_tuples: "oops" },
+			],
+		);
+		expect(sample.relations).toEqual([
+			{ relation: "b", bytes: 7, deadTuples: 0 },
+			{ relation: "a", bytes: 0, deadTuples: 0 },
+		]);
+	});
 
-  it("throws on a missing database row (malformed read)", () => {
-    expect(() => shapeStorageSample([], [])).toThrow(
-      /storage_sample_malformed/
-    );
-  });
+	it("throws on a missing database row (malformed read)", () => {
+		expect(() => shapeStorageSample([], [])).toThrow(
+			/storage_sample_malformed/,
+		);
+	});
 
-  it("topRelationsForLog carries name and bytes of the top five only", () => {
-    const sample = shapeStorageSample(
-      [{ database_bytes: 1 }],
-      Array.from({ length: 8 }, (_, i) => relationRow(`t${i}`, i + 1, 99))
-    );
-    const top = topRelationsForLog(sample);
-    expect(top).toHaveLength(5);
-    expect(top[0]).toEqual({ relation: "t7", bytes: 8 });
-    expect(Object.keys(top[0] as object)).toEqual(["relation", "bytes"]);
-  });
+	it("topRelationsForLog carries name and bytes of the top five only", () => {
+		const sample = shapeStorageSample(
+			[{ database: "poly", database_bytes: 1 }],
+			Array.from({ length: 8 }, (_, i) => relationRow(`t${i}`, i + 1, 99)),
+		);
+		const top = topRelationsForLog(sample);
+		expect(top).toHaveLength(5);
+		expect(top[0]).toEqual({ relation: "t7", bytes: 8 });
+		expect(Object.keys(top[0] as object)).toEqual(["relation", "bytes"]);
+	});
 });
 
 describe("db storage telemetry job", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    polyDbDatabaseBytes.reset();
-    polyDbRelationBytes.reset();
-    polyDbRelationDeadTuples.reset();
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+	beforeEach(() => {
+		vi.useFakeTimers();
+		polyDbDatabaseBytes.reset();
+		polyDbRelationBytes.reset();
+		polyDbRelationDeadTuples.reset();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
 
-  it("samples after the first delay inside one bounded catalog transaction", async () => {
-    const fake = makeDb(() => ({
-      database: [{ database_bytes: "5000" }],
-      relations: [relationRow("big", 4000, 12), relationRow("small", 10, 1)],
-    }));
-    const logger = makeLogger();
-    const stop = startDbStorageTelemetryJob({
-      db: fake.db,
-      logger: logger as never,
-    });
+	it("a pod that never sampled exports no series (labeled gauges, not a 0)", async () => {
+		expect((await polyDbDatabaseBytes.get()).values).toEqual([]);
+		expect((await polyDbRelationBytes.get()).values).toEqual([]);
+	});
 
-    expect(fake.transactions()).toBe(0);
-    await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
-    expect(fake.transactions()).toBe(1);
+	it("samples after the first delay inside one bounded catalog transaction", async () => {
+		const fake = makeDb(() => ({
+			database: [{ database: "poly", database_bytes: "5000" }],
+			relations: [relationRow("big", 4000, 12), relationRow("small", 10, 1)],
+		}));
+		const logger = makeLogger();
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: logger as never,
+		});
 
-    expect(fake.statements[0]).toContain("SET LOCAL statement_timeout = '5s'");
-    const all = fake.statements.join("\n");
-    expect(all).toContain("pg_database_size(current_database())");
-    expect(all).toContain("pg_total_relation_size(c.oid)");
-    expect(all).toContain("pg_stat_user_tables");
-    expect(all).toContain("n.nspname = 'public'");
-    expect(all).toContain("LIMIT 25");
+		expect(fake.transactions()).toBe(0);
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
+		expect(fake.transactions()).toBe(1);
 
-    expect((await polyDbDatabaseBytes.get()).values[0]?.value).toBe(5000);
-    expect(await gaugeValues(polyDbRelationBytes)).toEqual({
-      big: 4000,
-      small: 10,
-    });
-    expect(await gaugeValues(polyDbRelationDeadTuples)).toEqual({
-      big: 12,
-      small: 1,
-    });
+		expect(fake.statements[0]).toContain("SET LOCAL statement_timeout = '5s'");
+		const all = fake.statements.join("\n");
+		expect(all).toContain("pg_database_size(current_database())");
+		expect(all).toContain("pg_total_relation_size(c.oid)");
+		expect(all).toContain("pg_stat_user_tables");
+		expect(all).toContain("n.nspname = 'public'");
+		expect(all).toContain("LIMIT 25");
 
-    const sampled = logger.info.mock.calls.find(
-      (c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLED
-    );
-    expect(sampled?.[0]).toMatchObject({
-      database_bytes: 5000,
-      top_relations: [
-        { relation: "big", bytes: 4000 },
-        { relation: "small", bytes: 10 },
-      ],
-    });
-    expect(typeof sampled?.[0].duration_ms).toBe("number");
-    stop();
-  });
+		const dbValues = (await polyDbDatabaseBytes.get()).values;
+		expect(dbValues).toHaveLength(1);
+		expect(dbValues[0]?.value).toBe(5000);
+		expect(dbValues[0]?.labels).toEqual({ database: "poly" });
+		expect(await gaugeValues(polyDbRelationBytes)).toEqual({
+			big: 4000,
+			small: 10,
+		});
+		expect(await gaugeValues(polyDbRelationDeadTuples)).toEqual({
+			big: 12,
+			small: 1,
+		});
 
-  it("resets relation gauges so a dropped relation does not linger", async () => {
-    let call = 0;
-    const fake = makeDb(() => {
-      call += 1;
-      return {
-        database: [{ database_bytes: "1" }],
-        relations:
-          call === 1
-            ? [relationRow("gone", 9), relationRow("kept", 8)]
-            : [relationRow("kept", 8)],
-      };
-    });
-    const stop = startDbStorageTelemetryJob({
-      db: fake.db,
-      logger: makeLogger() as never,
-    });
-    await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
-    expect(Object.keys(await gaugeValues(polyDbRelationBytes)).sort()).toEqual([
-      "gone",
-      "kept",
-    ]);
-    await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
-    expect(Object.keys(await gaugeValues(polyDbRelationBytes))).toEqual([
-      "kept",
-    ]);
-    stop();
-  });
+		const sampled = logger.info.mock.calls.find(
+			(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLED,
+		);
+		expect(sampled?.[0]).toMatchObject({
+			database_bytes: 5000,
+			top_relations: [
+				{ relation: "big", bytes: 4000 },
+				{ relation: "small", bytes: 10 },
+			],
+		});
+		expect(typeof sampled?.[0].duration_ms).toBe("number");
+		stop();
+	});
 
-  it("logs sample_failed with an error code, never throws, and keeps ticking", async () => {
-    let fail = true;
-    const secret = new Error("password=hunter2 row value") as Error & {
-      code?: string;
-    };
-    secret.code = "57014";
-    const fake = makeDb(() =>
-      fail ? secret : { database: [{ database_bytes: "3" }], relations: [] }
-    );
-    const logger = makeLogger();
-    const stop = startDbStorageTelemetryJob({
-      db: fake.db,
-      logger: logger as never,
-    });
+	it("resets relation gauges so a dropped relation does not linger", async () => {
+		let call = 0;
+		const fake = makeDb(() => {
+			call += 1;
+			return {
+				database: [{ database: "poly", database_bytes: "1" }],
+				relations:
+					call === 1
+						? [relationRow("gone", 9), relationRow("kept", 8)]
+						: [relationRow("kept", 8)],
+			};
+		});
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: makeLogger() as never,
+		});
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
+		expect(Object.keys(await gaugeValues(polyDbRelationBytes)).sort()).toEqual([
+			"gone",
+			"kept",
+		]);
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
+		expect(Object.keys(await gaugeValues(polyDbRelationBytes))).toEqual([
+			"kept",
+		]);
+		stop();
+	});
 
-    await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
-    const failed = logger.warn.mock.calls.find(
-      (c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLE_FAILED
-    );
-    expect(failed?.[0]).toMatchObject({ error_code: "57014" });
-    expect(JSON.stringify(failed)).not.toContain("hunter2");
+	it("logs sample_failed with an error code, never throws, and keeps ticking", async () => {
+		let fail = true;
+		const secret = new Error("password=hunter2 row value") as Error & {
+			code?: string;
+		};
+		secret.code = "57014";
+		const fake = makeDb(() =>
+			fail
+				? secret
+				: {
+						database: [{ database: "poly", database_bytes: "3" }],
+						relations: [],
+					},
+		);
+		const logger = makeLogger();
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: logger as never,
+		});
 
-    fail = false;
-    await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
-    expect(
-      logger.info.mock.calls.some(
-        (c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLED
-      )
-    ).toBe(true);
-    stop();
-  });
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
+		const failed = logger.warn.mock.calls.find(
+			(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLE_FAILED,
+		);
+		expect(failed?.[0]).toMatchObject({ error_code: "57014" });
+		expect(JSON.stringify(failed)).not.toContain("hunter2");
 
-  it("skips a tick while the previous sample is still running", async () => {
-    let release: (() => void) | undefined;
-    let started = 0;
-    const db: StorageDb = {
-      async transaction() {
-        started += 1;
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        throw new Error("done");
-      },
-    };
-    const stop = startDbStorageTelemetryJob({
-      db,
-      logger: makeLogger() as never,
-      pollMs: 1000,
-      firstSampleDelayMs: 10,
-    });
-    await vi.advanceTimersByTimeAsync(10);
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(started).toBe(1);
-    release?.();
-    stop();
-  });
+		fail = false;
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
+		expect(
+			logger.info.mock.calls.some(
+				(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLED,
+			),
+		).toBe(true);
+		stop();
+	});
 
-  it("stop() cancels the first sample and future ticks", async () => {
-    const fake = makeDb(() => ({
-      database: [{ database_bytes: "1" }],
-      relations: [],
-    }));
-    const stop = startDbStorageTelemetryJob({
-      db: fake.db,
-      logger: makeLogger() as never,
-    });
-    stop();
-    await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS * 2);
-    expect(fake.transactions()).toBe(0);
-  });
+	it("skips a tick while the previous sample is still running", async () => {
+		let release: (() => void) | undefined;
+		let started = 0;
+		const db: StorageDb = {
+			async transaction() {
+				started += 1;
+				await new Promise<void>((r) => {
+					release = r;
+				});
+				throw new Error("done");
+			},
+		};
+		const stop = startDbStorageTelemetryJob({
+			db,
+			logger: makeLogger() as never,
+			pollMs: 1000,
+			firstSampleDelayMs: 10,
+		});
+		await vi.advanceTimersByTimeAsync(10);
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(started).toBe(1);
+		release?.();
+		stop();
+	});
+
+	it("stop() cancels the first sample and future ticks", async () => {
+		const fake = makeDb(() => ({
+			database: [{ database: "poly", database_bytes: "1" }],
+			relations: [],
+		}));
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: makeLogger() as never,
+		});
+		stop();
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS * 2);
+		expect(fake.transactions()).toBe(0);
+	});
 });

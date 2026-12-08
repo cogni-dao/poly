@@ -33,7 +33,7 @@ Database client singletons and tenant-scoping helpers for PostgreSQL access. App
 - **Doltgres:** `doltgres/work-items-adapter.ts` implements the durable work-item query/command plane and is wired only from the bootstrap container.
 - **Env/Config keys:** `DATABASE_URL`, `DATABASE_SERVICE_URL`
 - **Files considered API:** `client.ts` (safe barrel), `drizzle.service-client.ts` (restricted)
-- **Storage telemetry (`storage-telemetry.ts`):** catalog-only SQL + pure shaping + `poly_db_*` gauge publication, driven by `bootstrap/jobs/db-storage-telemetry.job.ts` on the service-READ pool. Reads no user table.
+- **Storage telemetry (`storage-telemetry.ts`):** catalog-only SQL + pure shaping + `poly_db_*` gauge publication, driven by `bootstrap/jobs/db-storage-telemetry.job.ts` on the service pool. Reads no user table.
 
 ## Responsibilities
 
