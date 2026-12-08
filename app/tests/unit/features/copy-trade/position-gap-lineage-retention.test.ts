@@ -32,6 +32,7 @@ import {
 	startPositionGapLineageRetentionJob,
 } from "@/bootstrap/jobs/position-gap-lineage-retention.job";
 import {
+	DRY_RUN_STALLED_TICK_DEADLINE_MS,
 	DRY_RUN_TICK_DEADLINE_MS,
 	createLineageRetentionStore,
 	dryRunRunsStatement,
@@ -196,7 +197,8 @@ describe("retention mode", () => {
 		expect(SNAPSHOT_BATCH_LIMIT).toBe(50);
 		expect(RETENTION_STATEMENT_TIMEOUT_MS).toBe(5_000);
 		expect(RETENTION_TICK_DEADLINE_MS).toBe(20_000);
-		expect(DRY_RUN_TICK_DEADLINE_MS).toBe(30_000);
+		expect(DRY_RUN_TICK_DEADLINE_MS).toBe(150_000);
+		expect(DRY_RUN_STALLED_TICK_DEADLINE_MS).toBe(30_000);
 		expect(DRY_RUN_WINDOW_ROWS).toBe(1_000);
 		expect(LINEAGE_RETENTION_POLL_MS).toBe(5 * 60 * 1000);
 	});

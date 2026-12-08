@@ -138,12 +138,12 @@ describe("dry-run walk", () => {
 
 	it("halves a window that times out and retries it, down to a floor", async () => {
 		const { store: s, sizes } = store({
-			snapshotFailures: [timeout(), timeout()],
+			snapshotFailures: [timeout()],
 		});
 		const walk = newDryRunWalk();
 		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF, 1_000);
 		await advanceDryRunWalk(s, walk, () => false);
-		expect(sizes).toEqual([1_000, 500, 250]);
+		expect(sizes).toEqual([1_000, 500]);
 		expect(summarizeDryRunWalk(walk).complete).toBe(true);
 		expect(DRY_RUN_MIN_WINDOW_ROWS).toBe(100);
 	});
@@ -160,6 +160,8 @@ describe("dry-run walk", () => {
 			0,
 			CUTOFF,
 		);
+		// Tick 1 ends after two failures in a row; tick 2's first window is the third failure.
+		await advanceDryRunWalk(s, walk, () => false);
 		await advanceDryRunWalk(s, walk, () => false);
 		const first = summarizeDryRunWalk(walk);
 		expect(first).toMatchObject({
@@ -178,6 +180,25 @@ describe("dry-run walk", () => {
 		const second = summarizeDryRunWalk(walk);
 		expect(second).toMatchObject({ complete: true, failedUnits: 0, unitsDone: 3 });
 		expect(second.eligibleSnapshotsBeforeSample).toBe(18);
+	});
+
+	it("ends the tick after two window failures in a row", async () => {
+		const { store: s, sizes } = store({
+			snapshotFailures: [timeout(), timeout()],
+		});
+		const walk = newDryRunWalk();
+		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF);
+		await advanceDryRunWalk(s, walk, () => false);
+		// Two attempts, then the tick stops; the unit has not failed and the walk is incomplete.
+		expect(sizes).toEqual([1_000, 500]);
+		expect(summarizeDryRunWalk(walk)).toMatchObject({
+			complete: false,
+			failedUnits: 0,
+		});
+		// The next tick resumes at the halved size and finishes.
+		await advanceDryRunWalk(s, walk, () => false);
+		expect(sizes.slice(2)).toEqual([250]);
+		expect(summarizeDryRunWalk(walk).complete).toBe(true);
 	});
 
 	it("passes the walk's frozen cutoff to every window", async () => {

@@ -29,6 +29,8 @@
 export const DRY_RUN_WINDOW_ROWS = 1_000;
 export const DRY_RUN_MIN_WINDOW_ROWS = 100;
 export const DRY_RUN_UNIT_FAILURES = 3;
+/** Two window failures in a row end the tick: the database is struggling. */
+export const DRY_RUN_TICK_FAILURES = 2;
 /** A completed walk is reused for this long before the next one starts. */
 export const DRY_RUN_REFRESH_MS = 60 * 60 * 1000;
 /** Edges of the first and last windows. */
@@ -129,6 +131,8 @@ export interface DryRunWalk {
 	completedAtMs: number | null;
 	failedCode: string | null;
 	windows: number;
+	/** The last tick finished no window, so the next tick takes the short deadline. */
+	stalled: boolean;
 	eligibleRuns: number;
 	keptRunsStatus: number;
 	keptRunsReferenced: number;
@@ -148,6 +152,7 @@ export function newDryRunWalk(): DryRunWalk {
 		completedAtMs: null,
 		failedCode: null,
 		windows: 0,
+		stalled: false,
 		eligibleRuns: 0,
 		keptRunsStatus: 0,
 		keptRunsReferenced: 0,
@@ -261,6 +266,7 @@ export async function advanceDryRunWalk(
 	// A new tick retries every unit that failed in the last one.
 	for (const u of walk.units) u.failed = false;
 	walk.failedCode = null;
+	let failuresInRow = 0;
 	for (;;) {
 		if (shouldStop()) return;
 		const unit = walk.units.find((u) => !u.done && !u.failed);
@@ -284,6 +290,7 @@ export async function advanceDryRunWalk(
 				walk.keptRunsReferenced += w.keptReferenced;
 				walk.keptRunsNewest += w.keptNewest;
 				walk.windows += 1;
+				failuresInRow = 0;
 				unit.failures = 0;
 				if (boundary === null) unit.done = true;
 				else unit.after = boundary;
@@ -305,11 +312,13 @@ export async function advanceDryRunWalk(
 				walk.keptSnapshotsDecision += w.keptDecision;
 				walk.keptSnapshotsRun += w.keptRun;
 				walk.windows += 1;
+				failuresInRow = 0;
 				unit.failures = 0;
 				if (boundary === null) unit.done = true;
 				else unit.after = boundary;
 			}
 		} catch (err: unknown) {
+			failuresInRow += 1;
 			unit.failures += 1;
 			unit.rows = Math.max(DRY_RUN_MIN_WINDOW_ROWS, Math.floor(unit.rows / 2));
 			if (unit.failures >= DRY_RUN_UNIT_FAILURES) {
@@ -321,6 +330,8 @@ export async function advanceDryRunWalk(
 					? `window_at_floor:${errorCode(err)}`
 					: errorCode(err);
 			}
+			// Two timeouts in a row mean the database is struggling: end the tick, retry next tick.
+			if (failuresInRow >= DRY_RUN_TICK_FAILURES) return;
 		}
 	}
 }

@@ -89,8 +89,15 @@ export const SNAPSHOT_BATCH_LIMIT = 50;
 export const RETENTION_STATEMENT_TIMEOUT_MS = 5_000;
 /** Wall-clock ceiling for one tick across every batch. */
 export const RETENTION_TICK_DEADLINE_MS = 20_000;
-/** A dry-run tick takes windows until this deadline, then resumes next tick. */
-export const DRY_RUN_TICK_DEADLINE_MS = 30_000;
+/**
+ * A dry-run tick takes windows until this deadline, then resumes next tick. The walk lives in
+ * memory and a deploy restarts it, so it must finish in tens of minutes: 150s a tick is half the
+ * 5-minute cadence, in short single-connection statements (a 166 GB table needs roughly 100
+ * windows of about 3s).
+ */
+export const DRY_RUN_TICK_DEADLINE_MS = 150_000;
+/** After a tick that finished no window, the next tick takes this short deadline. */
+export const DRY_RUN_STALLED_TICK_DEADLINE_MS = 30_000;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
@@ -678,7 +685,9 @@ export async function pruneUnreferencedPositionGapLineage(
 	const deadlineMs =
 		deps.deadlineMs ??
 		(deps.mode === "dry_run"
-			? DRY_RUN_TICK_DEADLINE_MS
+			? deps.dryRunWalk?.stalled
+				? DRY_RUN_STALLED_TICK_DEADLINE_MS
+				: DRY_RUN_TICK_DEADLINE_MS
 			: RETENTION_TICK_DEADLINE_MS);
 	const startedAt = now();
 	const result: LineageRetentionResult = {
@@ -754,7 +763,10 @@ export async function pruneUnreferencedPositionGapLineage(
 				result.accountsSeen = accounts.length;
 			}
 			result.phaseMs.discovery = now() - discoveryStart;
+			const windowsBefore = walk.windows;
 			await advanceDryRunWalk(deps.store, walk, pastDeadline);
+			// A tick that finished no window (and the walk is not done) falls back to the short deadline.
+			walk.stalled = walk.windows === windowsBefore && !isWalkDone(walk);
 			await unit(
 				() => deps.store.maxWalSize(),
 				(v) => {
