@@ -155,6 +155,10 @@ export const EVENT_NAMES = {
 		"poly.position_gap.v3.paper_fill_evidence_unavailable",
 	POLY_ALGORITHM_ATTEMPT_COMPLETE: "feature.poly_algorithm.attempt.complete",
 
+	// Poly database storage telemetry (task.1791071027): the leader job's 10-minute catalog sample. sampled carries database_bytes, the top five relations and duration_ms; sample_failed carries an error code, never a message.
+	POLY_DB_STORAGE_SAMPLED: "poly.db_storage.sampled",
+	POLY_DB_STORAGE_SAMPLE_FAILED: "poly.db_storage.sample_failed",
+
 	// Process health (bug.5520). One info line per 60s window: the max event-loop
 	// block is the direct signal for in-process sync work stalling every request.
 	PROCESS_EVENT_LOOP_DELAY: "process.event_loop_delay",

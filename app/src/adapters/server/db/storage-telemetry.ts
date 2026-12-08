@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@adapters/server/db/storage-telemetry`
+ * Purpose: Read Poly's own database storage from the Postgres catalog and publish it as prom-client gauges, so the first storage alert is a metric and not `ENOSPC`
+ *   (bug.5540: 105 GB on a 100 GiB volume, 85% in one table). The operator cannot read node databases, so the node measures itself.
+ * Scope: The catalog SQL, the pure shaping of its rows, and the gauge publication. No scheduling (the leader job owns cadence), no user-table reads, no writes.
+ * Invariants:
+ *   - CATALOG_ONLY: reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_user_tables`. Never a user table, never a row value.
+ *   - BOUNDED_READ: one transaction with `SET LOCAL statement_timeout = '5s'`; at most `STORAGE_TOP_RELATIONS` relations come back.
+ *   - NO_STALE_RELATIONS: relation gauges are reset before each publication, so a dropped or demoted relation does not linger.
+ *   - LOW_CARDINALITY: the `relation` label is a table name in schema `public`, at most 25 values.
+ * Side-effects: `sampleDatabaseStorage` runs one short read-only transaction; `publishStorageGauges` sets process-local gauges.
+ * Links: https://poly.cognidao.org/knowledge/poly-storage-retention, https://poly.cognidao.org/knowledge/poly-database-expert,
+ *   work/items/task.1791071027
+ * @public
+ */
+
+import { type SQL, sql } from "drizzle-orm";
+import {
+  polyDbDatabaseBytes,
+  polyDbRelationBytes,
+  polyDbRelationDeadTuples,
+} from "@/shared/observability/server/metrics";
+
+/** Largest relations kept per sample. */
+export const STORAGE_TOP_RELATIONS = 25;
+/** Relations carried in the `poly.db_storage.sampled` log line. */
+export const STORAGE_LOG_TOP_RELATIONS = 5;
+
+export interface StorageRelation {
+  readonly relation: string;
+  readonly bytes: number;
+  readonly deadTuples: number;
+}
+
+export interface StorageSample {
+  readonly databaseBytes: number;
+  /** Largest first. */
+  readonly relations: readonly StorageRelation[];
+}
+
+/** The slice of a Drizzle transaction the sampler needs; node-postgres and postgres-js both satisfy it. */
+export interface StorageTx {
+  execute(query: SQL): Promise<unknown>;
+}
+
+export interface StorageDb {
+  transaction<T>(fn: (tx: StorageTx) => Promise<T>): Promise<T>;
+}
+
+/** `execute()` returns a bare array on postgres-js and `{ rows }` on node-postgres. */
+const rowsOf = (result: unknown): Record<string, unknown>[] =>
+  Array.isArray(result)
+    ? (result as Record<string, unknown>[])
+    : (((result as { rows?: Record<string, unknown>[] } | null)?.rows ??
+        []) as Record<string, unknown>[]);
+
+function nonNegativeNumber(value: unknown): number {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+/**
+ * Pure: shape the two catalog results into a sample. A missing database row is a
+ * malformed read (throws); a relation row without a name is dropped; counters
+ * that are absent or negative read as 0 (`pg_stat_user_tables` can lag a new table).
+ */
+export function shapeStorageSample(
+  databaseRows: readonly Record<string, unknown>[],
+  relationRows: readonly Record<string, unknown>[]
+): StorageSample {
+  const databaseBytes = Number(databaseRows[0]?.database_bytes);
+  if (!Number.isFinite(databaseBytes) || databaseBytes < 0) {
+    throw new Error("storage_sample_malformed: database_bytes missing");
+  }
+  const relations = relationRows
+    .flatMap((row) =>
+      typeof row.relation === "string" && row.relation.length > 0
+        ? [
+            {
+              relation: row.relation,
+              bytes: nonNegativeNumber(row.bytes),
+              deadTuples: nonNegativeNumber(row.dead_tuples),
+            },
+          ]
+        : []
+    )
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, STORAGE_TOP_RELATIONS);
+  return { databaseBytes, relations };
+}
+
+/** The relations carried in the sampled log line: name and bytes only. */
+export function topRelationsForLog(
+  sample: StorageSample,
+  limit = STORAGE_LOG_TOP_RELATIONS
+): { relation: string; bytes: number }[] {
+  return sample.relations
+    .slice(0, limit)
+    .map(({ relation, bytes }) => ({ relation, bytes }));
+}
+
+/** One bounded, read-only catalog transaction on the service pool. */
+export async function sampleDatabaseStorage(
+  db: StorageDb
+): Promise<StorageSample> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+    const databaseRows = rowsOf(
+      await tx.execute(
+        sql`SELECT pg_database_size(current_database())::text AS database_bytes`
+      )
+    );
+    const relationRows = rowsOf(
+      await tx.execute(sql`
+        SELECT c.relname::text AS relation,
+               pg_total_relation_size(c.oid)::text AS bytes,
+               COALESCE(s.n_dead_tup, 0)::text AS dead_tuples
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+         WHERE n.nspname = 'public' AND c.relkind = 'r'
+         ORDER BY pg_total_relation_size(c.oid) DESC
+         LIMIT ${sql.raw(String(STORAGE_TOP_RELATIONS))}
+      `)
+    );
+    return shapeStorageSample(databaseRows, relationRows);
+  });
+}
+
+/** Replace the storage gauges with this sample. Relation gauges are reset first. */
+export function publishStorageGauges(sample: StorageSample): void {
+  polyDbDatabaseBytes.set(sample.databaseBytes);
+  polyDbRelationBytes.reset();
+  polyDbRelationDeadTuples.reset();
+  for (const r of sample.relations) {
+    polyDbRelationBytes.labels({ relation: r.relation }).set(r.bytes);
+    polyDbRelationDeadTuples.labels({ relation: r.relation }).set(r.deadTuples);
+  }
+}

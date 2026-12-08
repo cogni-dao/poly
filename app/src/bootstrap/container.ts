@@ -471,6 +471,8 @@ let _topWalletStatsStop: (() => void) | null = null;
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
 let _fillRollupBackfillStop: (() => void) | null = null;
+// Database storage telemetry sampler (task.1791071027). Catalog reads only.
+let _dbStorageTelemetryStop: (() => void) | null = null;
 
 // task.5016 — job-runner leader election. All background-job starts flow
 // through ONE seam (`startBackgroundJobs` inside createContainer), wrapped by
@@ -583,6 +585,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_fillRollupBackfillStop = null;
+	}
+	if (_dbStorageTelemetryStop) {
+		try {
+			_dbStorageTelemetryStop();
+		} catch {
+			// Best-effort.
+		}
+		_dbStorageTelemetryStop = null;
 	}
 }
 
@@ -2392,6 +2402,38 @@ function createContainer(): Container {
 				);
 			}
 		})();
+
+	// task.1791071027 — Poly publishes its own database storage telemetry. The
+	// operator cannot read node databases, so the job leader samples the Postgres
+	// catalog every 10 minutes (service pool, one brief read-only transaction,
+	// statement_timeout 5s) and sets poly_db_* gauges. No env gate: it is cheap,
+	// catalog-only, and the first storage alert must not depend on a switch.
+	void (async () => {
+		try {
+			const { startDbStorageTelemetryJob } = await import(
+				"@/bootstrap/jobs/db-storage-telemetry.job"
+			);
+			const dbStorageStop = startDbStorageTelemetryJob({
+				db: serviceDb as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
+				logger:
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+			});
+			// task.5016 — leadership was lost while this boot was in flight.
+			if (epoch !== _jobsEpoch) {
+				dbStorageStop();
+				return;
+			}
+			_dbStorageTelemetryStop = dbStorageStop;
+		} catch (err: unknown) {
+			log.error(
+				{
+					event: "poly.db_storage.boot_failed",
+					err: err instanceof Error ? err.message : String(err),
+				},
+				"db storage telemetry boot failed — continuing without storage gauges",
+			);
+		}
+	})();
 
 	// task.0388 + task.0412 — event-driven redeem pipeline. Replaces the
 	// deleted `runRedeemSweep` polling loop. One pipeline per active
