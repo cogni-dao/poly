@@ -7,7 +7,7 @@
  *   label probes in `readPositionMetadata` can match a stored row (task.1791071032), before a probe is deleted or a typed column is added.
  * Scope: One bounded read-only transaction on the service pool. It returns key presence counts only. It never returns a row value.
  * Invariants:
- *   - SAMPLED: `TABLESAMPLE SYSTEM (0.05)` reads about 0.05 percent of table pages, never a full scan.
+ *   - SAMPLED: `TABLESAMPLE SYSTEM (0.1)` reads about 0.1 percent of table pages, never a full scan.
  *   - BOUNDED_READ: `SET LOCAL statement_timeout = '5s'`; each query returns at most `CENSUS_GROUP_LIMIT` rows.
  *   - KEY_NAMES_ONLY: the output holds table, source, sample size and one count per fixed key. No tenant value leaves the database.
  *   - LEADER_ONLY_ONCE: the storage telemetry job calls it once per leadership, after its first catalog sample.
@@ -20,7 +20,7 @@ import { type SQL, sql } from "drizzle-orm";
 import type { StorageDb } from "./storage-telemetry";
 
 /** Percent of table pages the sample reads. */
-export const CENSUS_SAMPLE_PERCENT = 0.05;
+export const CENSUS_SAMPLE_PERCENT = 0.1;
 /** Most groups one table query may return (fills group by `source`). */
 export const CENSUS_GROUP_LIMIT = 8;
 /** The label keys a probe in `readPositionMetadata` can name. */
