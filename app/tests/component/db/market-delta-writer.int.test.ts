@@ -3,17 +3,18 @@
 
 /**
  * Real-Postgres proof for the market-delta writer (story.5031 S2, task.1791071009): the Drizzle
- * store's SQL (pair selection, tuple deletes, VALUES updates, jsonb upserts, FORCE-RLS rows
- * written by the service role) and one full tick against fake Data API and Gamma ports.
+ * store's SQL (pair selection, tuple deletes, VALUES tombstones, typed leg and array resolution
+ * upserts, by-reference retention, FORCE-RLS rows written by the service role) and one full tick against fake Data API and Gamma ports.
  */
 import { randomUUID } from "node:crypto";
 import {
 	polyMarketDeltaRows,
 	polyMarketDeltaRuns,
+	polyMarketResolutions,
 	polyPublicPositionLegs,
 } from "@cogni/db-schema/market-delta";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
 	type DataApiPositionRow,
@@ -188,6 +189,14 @@ describe("market-delta writer against Postgres", () => {
 			.delete(polyPublicPositionLegs)
 			.where(inArray(polyPublicPositionLegs.walletAddress, wallets));
 		await db
+			.delete(polyMarketResolutions)
+			.where(
+				inArray(
+					polyMarketResolutions.conditionId,
+					[1, 2, 3, 4, 5].map(COND),
+				),
+			);
+		await db
 			.delete(polyMarketDeltaRuns)
 			.where(inArray(polyMarketDeltaRuns.walletAddress, wallets));
 		await db
@@ -278,10 +287,28 @@ describe("market-delta writer against Postgres", () => {
 				),
 			);
 		expect(legs).toHaveLength(3);
+		// A leg holds typed inputs only (no vendor payload) and no tombstone.
 		const redeemable = legs.find((l) => l.status === "REDEEMABLE");
-		expect(Number(redeemable?.settlePrice)).toBe(0);
-		expect(redeemable?.eventClosed).toBe(true);
-		expect(redeemable?.payload).toMatchObject({ token_id: TOKEN(2, 1) });
+		expect(redeemable).toMatchObject({
+			tokenId: TOKEN(2, 1),
+			totalCostUsdc: 5,
+			currentSize: 10,
+			absentRuns: 0,
+			absentSince: null,
+		});
+		expect(redeemable).not.toHaveProperty("payload");
+		// The settle price and the event state live once per condition.
+		const resolutions = await db
+			.select()
+			.from(polyMarketResolutions)
+			.where(inArray(polyMarketResolutions.conditionId, [COND(1), COND(2)]));
+		const second2 = resolutions.find((r) => r.conditionId === COND(2));
+		expect(resolutions).toHaveLength(2);
+		expect(second2).toMatchObject({
+			tokenIds: [TOKEN(2, 1), TOKEN(2, 2)],
+			payouts: [0, 1],
+			eventClosed: true,
+		});
 		const runs = await db
 			.select()
 			.from(polyMarketDeltaRuns)
@@ -302,7 +329,7 @@ describe("market-delta writer against Postgres", () => {
 		]);
 	});
 
-	it("removes a REDEEMABLE leg a complete walk no longer returns and a leg a redeem replaced", async () => {
+	it("drops a REDEEMABLE leg at once when a walked leg of another status replaced it (a redeem), not by absence", async () => {
 		// Market 2 was redeemed: the REDEEMABLE leg is gone and a CLOSED leg took its place.
 		books.set(TARGET_WALLET, [
 			row(TARGET_WALLET, 1),
@@ -325,17 +352,176 @@ describe("market-delta writer against Postgres", () => {
 		).toEqual(["1:CLOSED", "2:CLOSED"]);
 	});
 
-	it("expires legs 35 days after their condition closed unless a fresh row needs them", async () => {
-		const removed = await store.deleteExpiredLegs(
-			TARGET_WALLET,
-			NOW + 60 * DAY - 35 * DAY,
-		);
-		// Rows finished two days before NOW are older than that horizon: nothing keeps the legs.
-		expect(removed).toBeGreaterThan(0);
-		const left = await db
+	it("tombstones a leg a complete walk stops returning, counts it, and drops it on the third complete absence", async () => {
+		const base = books.get(TARGET_WALLET) ?? [];
+		books.set(TARGET_WALLET, [
+			...base,
+			row(TARGET_WALLET, 4, {
+				status: "REDEEMABLE",
+				current_size: 10,
+				total_cost_usdc: 5,
+				realized_pnl: 0,
+				percent_realized_pnl: 0,
+				last_event_at: ago(3 * DAY),
+			}),
+		]);
+		markets.set(COND(4), gamma(4, [0, 1]));
+		now += 70 * 60_000;
+		await tick();
+		const legOf = () =>
+			db
+				.select()
+				.from(polyPublicPositionLegs)
+				.where(
+					and(
+						eq(polyPublicPositionLegs.walletAddress, TARGET_WALLET),
+						eq(polyPublicPositionLegs.conditionId, COND(4)),
+					),
+				);
+		expect(await legOf()).toHaveLength(1);
+		const rowHashOf = async () =>
+			(
+				await db
+					.select()
+					.from(polyMarketDeltaRows)
+					.where(
+						and(
+							eq(polyMarketDeltaRows.billingAccountId, BILLING_ID),
+							eq(polyMarketDeltaRows.market, `md-${suffix}-4`),
+						),
+					)
+			)[0]?.rowHash;
+		const hashWithLeg = await rowHashOf();
+		expect(hashWithLeg).toBeDefined();
+
+		// The vendor stops returning the leg. Two complete absences keep it, and it keeps counting.
+		books.set(TARGET_WALLET, base);
+		for (const absentRuns of [1, 2]) {
+			now += 70 * 60_000;
+			const result = await tick();
+			const [leg] = await legOf();
+			expect(leg).toMatchObject({ absentRuns });
+			expect(leg?.absentSince).not.toBeNull();
+			expect(await rowHashOf()).toBe(hashWithLeg);
+			expect(result.wallets.find((w) => w.wallet === TARGET_WALLET)).toMatchObject({
+				absentLegs: 1,
+				tombstonedLegs: absentRuns === 1 ? 1 : 0,
+				droppedLegs: 0,
+			});
+		}
+		now += 70 * 60_000;
+		const third = await tick();
+		expect(await legOf()).toHaveLength(0);
+		expect(third.wallets.find((w) => w.wallet === TARGET_WALLET)).toMatchObject({
+			droppedLegs: 1,
+		});
+		const dropped = await db
+			.select()
+			.from(polyMarketDeltaRuns)
+			.where(eq(polyMarketDeltaRuns.walletAddress, TARGET_WALLET));
+		expect(dropped.some((r) => r.droppedLegs === 1)).toBe(true);
+	});
+
+	it("retains by reference: a leg a row names stays at any age; an unreferenced leg of a long-closed event, an old-version row, orphan resolutions and old runs go", async () => {
+		const far = NOW + 400 * DAY;
+		// Market 5: only we hold it, so no delta row names it; its event closed two days before NOW.
+		await db.insert(polyMarketResolutions).values({
+			conditionId: COND(5),
+			eventSlug: `md-${suffix}-5`,
+			tokenIds: [TOKEN(5, 1), TOKEN(5, 2)],
+			payouts: [1, 0],
+			closedTime: new Date(NOW - 2 * DAY),
+			eventClosed: true,
+			eventClosedTime: new Date(NOW - 2 * DAY),
+		});
+		await db.insert(polyPublicPositionLegs).values({
+			walletAddress: OUR_WALLET,
+			conditionId: COND(5),
+			tokenId: TOKEN(5, 1),
+			status: "CLOSED",
+			eventSlug: `md-${suffix}-5`,
+			lastEventAt: new Date(NOW - 40 * DAY),
+			avgPrice: 0.5,
+			totalSize: 1,
+			currentSize: 0,
+			totalCostUsdc: 0,
+			realizedPnl: 0,
+			payloadHash: "unreferenced",
+			lastSeenRunId: randomUUID(),
+		});
+		// An older calculator version of a row the current version also holds.
+		const [current] = await db
+			.select()
+			.from(polyMarketDeltaRows)
+			.where(
+				and(
+					eq(polyMarketDeltaRows.billingAccountId, BILLING_ID),
+					eq(polyMarketDeltaRows.market, `md-${suffix}-1`),
+				),
+			);
+		if (!current) throw new Error("seed row missing");
+		await db
+			.insert(polyMarketDeltaRows)
+			.values({ ...current, calculatorVersion: 1 });
+		const legsBefore = await db
 			.select()
 			.from(polyPublicPositionLegs)
-			.where(eq(polyPublicPositionLegs.walletAddress, TARGET_WALLET));
-		expect(left).toHaveLength(0);
+			.where(
+				inArray(polyPublicPositionLegs.walletAddress, [
+					OUR_WALLET,
+					TARGET_WALLET,
+				]),
+			);
+
+		const counts = await store.retain({
+			nowMs: far,
+			calculatorVersion: 2,
+			wallets: [OUR_WALLET, TARGET_WALLET],
+			batch: 100,
+			abandonRunsBeforeMs: far,
+			unreferencedLegEventClosedBeforeMs: far - 7 * DAY,
+			supersededRowsBeforeMs: far - 30 * DAY,
+			runsBeforeMs: far - 14 * DAY,
+		});
+		expect(counts.unreferencedLegs).toBe(1);
+		expect(counts.supersededRows).toBe(1);
+		expect(counts.orphanResolutions).toBeGreaterThanOrEqual(1);
+
+		const legsAfter = await db
+			.select()
+			.from(polyPublicPositionLegs)
+			.where(
+				inArray(polyPublicPositionLegs.walletAddress, [
+					OUR_WALLET,
+					TARGET_WALLET,
+				]),
+			);
+		// Every leg a row names is still here, however old.
+		expect(legsAfter.map((l) => l.conditionId).sort()).toEqual(
+			legsBefore
+				.filter((l) => l.conditionId !== COND(5))
+				.map((l) => l.conditionId)
+				.sort(),
+		);
+		const versions = await db
+			.select()
+			.from(polyMarketDeltaRows)
+			.where(
+				and(
+					eq(polyMarketDeltaRows.billingAccountId, BILLING_ID),
+					eq(polyMarketDeltaRows.market, `md-${suffix}-1`),
+				),
+			);
+		expect(versions.map((r) => r.calculatorVersion)).toEqual([2]);
+		// Old runs expire; the newest complete run of each wallet stays for the freshness reading.
+		const runs = await db
+			.select()
+			.from(polyMarketDeltaRuns)
+			.where(
+				inArray(polyMarketDeltaRuns.walletAddress, [OUR_WALLET, TARGET_WALLET]),
+			);
+		expect(runs.filter((r) => r.walletAddress === OUR_WALLET)).toHaveLength(1);
+		expect(runs.filter((r) => r.walletAddress === TARGET_WALLET)).toHaveLength(1);
+		expect(runs.every((r) => r.complete)).toBe(true);
 	});
 });

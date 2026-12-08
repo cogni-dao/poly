@@ -18,20 +18,37 @@
  *     slices back to 30 days, resumes from the pending run row (`backfill_pending:<epochSec>`)
  *     and stops adding slices after `backfillLegBudget` legs.
  *   - UNKNOWN_IS_UNAVAILABLE: a walk that hits its page cap, a 429 cooldown, a bad row or the
- *     tick deadline writes NO leg and NO row; its run row says why. A Gamma failure writes no
- *     row either. A market without a Gamma resolution has no row.
+ *     tick deadline writes NO leg and NO row; its run row says why. A market without a Gamma
+ *     resolution has no row.
  *   - STORED_LEGS_COMPLETE_THE_WINDOW: the calculator reads the walked legs plus the stored legs
  *     of the same markets that fell out of the windows (a CLOSED leg sold 10 days ago still
- *     belongs to a market that closes today). A leg in a walked window that the complete walk
- *     no longer returns is deleted (a redeemed REDEEMABLE row cannot count twice), and so is a
- *     stored leg that a walked leg of another status replaced.
- *   - CHANGED_ROWS_ONLY: a leg is written when its payload hash, settle price or closedTime
- *     changed; a row when its row hash changed. Unchanged data costs no write.
+ *     belongs to a market that closes today). Legs are typed inputs, never the vendor payload.
+ *   - NO_SILENT_DELETE: a leg in a walked window that a complete walk no longer returns is only
+ *     TOMBSTONED (`absent_since`, `absent_runs`) and keeps counting. It is dropped on the third
+ *     consecutive complete absence. A stored leg that a walked leg of another status (same
+ *     condition and token) replaced is dropped at once: that is evidence, not absence. Every run
+ *     records `tombstoned_legs`, `absent_legs` and `dropped_legs`.
+ *   - CHANGED_ROWS_ONLY: a leg is written when its input hash changed or its absence ended; a
+ *     resolution when a Gamma field changed; a row when its row hash changed. Unchanged data
+ *     costs no write.
+ *   - RUN_ROW_FIRST: the run row is written (complete=false, reason `running`) before the wallet
+ *     is walked and closed in the wallet's final transaction. A tick that throws closes every
+ *     open run as `tick_error`; one that dies leaves `running`, which retention closes as
+ *     `abandoned`. A failure is visible through the capability without logs.
+ *   - BOUNDED_FIRST_RUN: Gamma resolves the NEWEST windows first, flushes what it learned every
+ *     20 calls, and a capped, cut-off or failed Gamma pass still writes the rows of every market
+ *     that did resolve (a row exists only when every touched condition resolved). The run says
+ *     `gamma_partial:<remaining>` and the next hour asks only for the remainder.
+ *   - REBUILDABLE: markets that hold a row of an older `calculator_version` and none of the
+ *     current one rejoin the tick (at most `rebuildMarketsPerTick`) and are recomputed from the
+ *     retained legs and resolutions, with no HTTP.
+ *   - RETENTION_BY_REFERENCE: a leg that a delta row names is never expired by age.
  *   - NO_CONNECTION_ACROSS_HTTP: all rows are computed before the first write. Each store call
  *     is its own short transaction, never open while a Data API or Gamma request is in flight.
- *   - RESOLUTION_FROM_GAMMA: batches of 40 conditions, `closed=true&limit=40`, hourly, for every
- *     condition with no stored settle price and for every condition of a market without a
- *     saved row (a staged event closes later than its conditions; `end_date` never decides).
+ *   - RESOLUTION_FROM_GAMMA: batches of 40 conditions, `closed=true&limit=40`, hourly, newest
+ *     first, for every condition with no stored resolution and for every condition of a market
+ *     whose event is not known closed (a staged event closes later than its conditions;
+ *     `end_date` never decides). Resolutions live once per condition in `poly_market_resolutions`.
  *   - STUCK_EVENT_OPEN_CHECK (design review C1): a stuck event is checked with one event-scoped
  *     read per wallet, `GET /v2/positions?user=<wallet>&event_id=<Gamma events[0].id>&status=OPEN`,
  *     counting only rows whose own status is OPEN. A failed or capped read counts as open.
@@ -55,27 +72,29 @@ import {
 	eventResolutionFromGamma,
 	type GammaEventLike,
 	type GammaMarketLike,
+	gammaTokenLists,
 	MARKET_DELTA_V2_VERSION,
 	type MarketDeltaRowV2,
 	type PublicLeg,
 	resolutionFromGamma,
 } from "./market-delta";
 import {
-	type LegSettleUpdate,
+	type LegTombstone,
 	type LegUpsert,
 	legKey,
 	type MarketDeltaPair,
 	type MarketDeltaStore,
+	type RetentionCounts,
 	type RowUpsert,
 	type RunRecord,
+	type StoredLeg,
 	type StoredLegKey,
-	type StoredLegState,
-	type StoredLegWithPayload,
+	type StoredResolution,
 } from "./market-delta-writer-store";
 
 // ── ports ────────────────────────────────────────────────────────────────────
 
-/** The Data API v2 position row fields the writer reads; the rest rides along in the payload. */
+/** The Data API v2 position row fields the writer reads; the rest is never stored. */
 export interface DataApiPositionRow {
 	proxy_wallet: string;
 	condition_id: string;
@@ -150,12 +169,27 @@ export interface MarketDeltaWriterLimits {
 	gammaBatchSize: number;
 	/** Gamma calls per tick; the first run of a whale needs about 310. */
 	gammaMaxCalls: number;
+	/** Gamma calls between two saves of what Gamma returned (a cut-off tick keeps its progress). */
+	gammaFlushEvery: number;
 	pageGapMs: number;
 	gammaGapMs: number;
 	tickLimitMs: number;
 	minTickGapMs: number;
-	/** Legs stay this long after their condition closed. */
-	legRetentionMs: number;
+	/** A leg that a complete walk did not return this many times in a row is dropped. */
+	absentDropRuns: number;
+	/** A leg no row names is released this long after its event closed. */
+	unreferencedLegGraceDays: number;
+	/** An older calculator version expires this long after the current version holds the row. */
+	supersededRowDays: number;
+	/** Run rows expire after this many days (except the newest complete and backfill runs). */
+	runRetentionDays: number;
+	/** A run still `running` after this long was left by a dead process. */
+	abandonRunMs: number;
+	/** Rows per retention delete batch, and batches per tick. */
+	retentionBatch: number;
+	retentionMaxBatches: number;
+	/** Markets of an older calculator version that rejoin one tick for a rebuild. */
+	rebuildMarketsPerTick: number;
 	/** Existing rows younger than this are compared by hash. */
 	existingRowLookbackMs: number;
 	/** Stored legs last traded within this many days keep their unfinished markets in the tick. */
@@ -174,17 +208,28 @@ export const DEFAULT_MARKET_DELTA_LIMITS: MarketDeltaWriterLimits = {
 	openReadMaxPages: 5,
 	gammaBatchSize: 40,
 	gammaMaxCalls: 600,
+	gammaFlushEvery: 20,
 	pageGapMs: 250,
 	gammaGapMs: 150,
 	tickLimitMs: 25 * 60_000,
 	minTickGapMs: 50 * 60_000,
-	legRetentionMs: 35 * DAY_MS,
+	absentDropRuns: 3,
+	unreferencedLegGraceDays: 7,
+	supersededRowDays: 30,
+	runRetentionDays: 14,
+	abandonRunMs: 60 * 60_000,
+	retentionBatch: 2_000,
+	retentionMaxBatches: 5,
+	rebuildMarketsPerTick: 2_000,
 	existingRowLookbackMs: 60 * DAY_MS,
 	pendingLookbackDays: 30,
 	pendingMarketLimit: 5_000,
 };
 
 export const BACKFILL_PENDING_PREFIX = "backfill_pending:";
+export const BACKFILL_DONE_PREFIX = "backfill_done:";
+/** The reason of a run row that is open. */
+export const RUN_OPEN_REASON = "running";
 
 export type WalkIncompleteReason =
 	| "page_cap"
@@ -217,6 +262,9 @@ export interface WalletRefreshResult {
 	changedLegs: number;
 	changedRows: number;
 	stuckEvents: number;
+	tombstonedLegs: number;
+	absentLegs: number;
+	droppedLegs: number;
 	/** Computed rows the writer refused because they would break a table constraint. */
 	invalidRows?: number;
 	durationMs: number;
@@ -226,6 +274,9 @@ export interface MarketDeltaTickResult {
 	skipped: "ran_recently" | "no_pairs" | null;
 	wallets: WalletRefreshResult[];
 	gammaCalls: number;
+	/** Conditions Gamma was asked about and did not get to (a capped, cut-off or failed pass). */
+	gammaRemaining?: number;
+	retention?: RetentionCounts;
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -248,29 +299,103 @@ const sha256 = (text: string): string =>
 const marketKeyOf = (leg: PublicLeg): string =>
 	leg.event_slug || leg.condition_id.toLowerCase();
 
-function toPublicLeg(p: Record<string, unknown>): PublicLeg {
+/** The typed calculator inputs of a leg: what the table stores instead of the vendor row. */
+interface LegInputs {
+	avgPrice: number;
+	totalSize: number;
+	currentSize: number;
+	totalCostUsdc: number;
+	entryFeesUsdc: number | null;
+	realizedPnl: number;
+	percentRealizedPnl: number | null;
+}
+
+const isFiniteNumber = (v: unknown): v is number =>
+	typeof v === "number" && Number.isFinite(v);
+
+/** Null when a required input is not a finite number: a leg we cannot score is unknown, not zero. */
+function inputsOf(p: DataApiPositionRow): LegInputs | null {
+	if (
+		!isFiniteNumber(p.avg_price) ||
+		!isFiniteNumber(p.total_size) ||
+		!isFiniteNumber(p.current_size) ||
+		!isFiniteNumber(p.total_cost_usdc) ||
+		!isFiniteNumber(p.realized_pnl)
+	) {
+		return null;
+	}
 	return {
-		condition_id: String(p.condition_id ?? "").toLowerCase(),
-		token_id: String(p.token_id ?? ""),
-		event_slug: (p.event_slug as string | null | undefined) ?? null,
-		status: String(p.status ?? ""),
-		avg_price: p.avg_price as number,
-		total_size: p.total_size as number,
-		current_size: p.current_size as number,
-		total_cost_usdc: p.total_cost_usdc as number,
-		entry_fees_usdc: p.entry_fees_usdc as number | undefined,
-		realized_pnl: p.realized_pnl as number,
-		percent_realized_pnl: p.percent_realized_pnl as number | null | undefined,
+		avgPrice: p.avg_price,
+		totalSize: p.total_size,
+		currentSize: p.current_size,
+		totalCostUsdc: p.total_cost_usdc,
+		entryFeesUsdc: isFiniteNumber(p.entry_fees_usdc) ? p.entry_fees_usdc : null,
+		realizedPnl: p.realized_pnl,
+		percentRealizedPnl: isFiniteNumber(p.percent_realized_pnl)
+			? p.percent_realized_pnl
+			: null,
 	};
 }
+
+function legHash(
+	key: StoredLegKey,
+	eventSlug: string | null,
+	lastEventAtMs: number | null,
+	i: LegInputs,
+): string {
+	return sha256(
+		canonicalJson({
+			conditionId: key.conditionId,
+			tokenId: key.tokenId,
+			status: key.status,
+			eventSlug,
+			lastEventAtMs,
+			...i,
+		}),
+	);
+}
+
+/** The calculator leg of typed inputs. Walked and stored legs take the same path. */
+function publicLegOf(
+	key: StoredLegKey,
+	eventSlug: string | null,
+	i: LegInputs,
+): PublicLeg {
+	return {
+		condition_id: key.conditionId,
+		token_id: key.tokenId,
+		event_slug: eventSlug,
+		status: key.status,
+		avg_price: i.avgPrice,
+		total_size: i.totalSize,
+		current_size: i.currentSize,
+		total_cost_usdc: i.totalCostUsdc,
+		entry_fees_usdc: i.entryFeesUsdc ?? undefined,
+		realized_pnl: i.realizedPnl,
+		percent_realized_pnl: i.percentRealizedPnl,
+	};
+}
+
+const inputsOfStored = (s: StoredLeg): LegInputs => ({
+	avgPrice: s.avgPrice,
+	totalSize: s.totalSize,
+	currentSize: s.currentSize,
+	totalCostUsdc: s.totalCostUsdc,
+	entryFeesUsdc: s.entryFeesUsdc,
+	realizedPnl: s.realizedPnl,
+	percentRealizedPnl: s.percentRealizedPnl,
+});
+
+const publicLegOfStored = (s: StoredLeg): PublicLeg =>
+	publicLegOf(s, s.eventSlug, inputsOfStored(s));
 
 interface WalkedLeg extends StoredLegKey {
 	eventSlug: string | null;
 	lastEventAtMs: number | null;
 	endDateMs: number | null;
-	payload: Record<string, unknown>;
+	inputs: LegInputs;
 	payloadHash: string;
-	stored: StoredLegState | undefined;
+	stored: StoredLeg | undefined;
 	leg: PublicLeg;
 }
 
@@ -286,7 +411,8 @@ interface UnitWalk {
 	ok: true;
 	unit: WalkUnit;
 	legs: Map<string, WalkedLeg>;
-	stale: StoredLegKey[];
+	/** Stored legs of this status and window that this complete walk did not return. */
+	absent: StoredLeg[];
 	pages: number;
 }
 
@@ -294,6 +420,7 @@ type UnitFailure = { ok: false; reason: WalkIncompleteReason; pages: number };
 
 interface WalletWalk {
 	wallet: string;
+	runId: string;
 	startedAtMs: number;
 	complete: boolean;
 	reason: WalkIncompleteReason | null;
@@ -312,9 +439,11 @@ interface WalletWalk {
 
 interface EffectiveLegs {
 	legs: PublicLeg[];
-	/** Retained stored legs by key (not walked this tick, still inside the books). */
-	retained: StoredLegWithPayload[];
+	/** Stored legs counted but not walked this tick (outside the windows, or tombstoned). */
+	retained: StoredLeg[];
 	supersededDeletes: StoredLegKey[];
+	tombstones: LegTombstone[];
+	absentDrops: StoredLegKey[];
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -388,6 +517,86 @@ function toRowUpsert(pair: MarketDeltaPair, row: MarketDeltaRowV2): RowUpsert {
 	};
 }
 
+const sameList = (
+	a: readonly unknown[] | null,
+	b: readonly unknown[] | null,
+): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+function sameResolution(a: StoredResolution, b: StoredResolution): boolean {
+	return (
+		a.eventSlug === b.eventSlug &&
+		a.eventId === b.eventId &&
+		a.title === b.title &&
+		sameList(a.tokenIds, b.tokenIds) &&
+		sameList(a.outcomes, b.outcomes) &&
+		sameList(a.payouts, b.payouts) &&
+		a.closedTimeMs === b.closedTimeMs &&
+		a.eventClosed === b.eventClosed &&
+		a.eventClosedTimeMs === b.eventClosedTimeMs
+	);
+}
+
+function conditionResolutionOf(r: StoredResolution): ConditionResolution {
+	const settlePriceByToken: Record<string, number> = {};
+	r.tokenIds.forEach((token, i) => {
+		settlePriceByToken[token] = r.payouts[i] ?? 0;
+	});
+	return { closedAtMs: r.closedTimeMs, settlePriceByToken };
+}
+
+/** A resolution row from one closed Gamma market, or null while it is not final. */
+function storedResolutionOf(market: GammaMarketPayload): StoredResolution | null {
+	const resolution = resolutionFromGamma(market);
+	const lists = gammaTokenLists(market);
+	if (!resolution || !lists) return null;
+	const ev = market.events?.[0];
+	const slug =
+		ev && typeof ev.slug === "string" && ev.slug !== "" ? ev.slug : null;
+	const state = slug && ev ? eventResolutionFromGamma(ev) : null;
+	return {
+		conditionId: String(market.conditionId).toLowerCase(),
+		eventSlug: slug,
+		eventId:
+			ev && ev.id !== null && ev.id !== undefined ? String(ev.id) : null,
+		title:
+			typeof market.question === "string" && market.question !== ""
+				? market.question
+				: null,
+		tokenIds: lists.tokenIds,
+		outcomes: lists.outcomes,
+		payouts: lists.tokenIds.map((t) => resolution.settlePriceByToken[t] ?? 0),
+		closedTimeMs: resolution.closedAtMs,
+		eventClosed: state ? state.closed : null,
+		eventClosedTimeMs: state ? state.closedAtMs : null,
+	};
+}
+
+/**
+ * Event state by market key: closed when any stored condition of the event says so; open when
+ * Gamma said so and none closed it; absent when Gamma sent no event (unresolved, never a guess).
+ */
+function eventsOf(
+	resolutions: Iterable<StoredResolution>,
+): Map<string, EventResolution> {
+	const events = new Map<string, EventResolution>();
+	for (const r of resolutions) {
+		if (!r.eventSlug || r.eventClosed === null) continue;
+		const prior = events.get(r.eventSlug);
+		if (r.eventClosed !== true) {
+			if (!prior) events.set(r.eventSlug, { closed: false, closedAtMs: null });
+			continue;
+		}
+		events.set(r.eventSlug, {
+			closed: true,
+			closedAtMs:
+				prior?.closed !== true || prior.closedAtMs == null
+					? r.eventClosedTimeMs
+					: Math.max(prior.closedAtMs, r.eventClosedTimeMs ?? 0),
+		});
+	}
+	return events;
+}
+
 // ── the tick ─────────────────────────────────────────────────────────────────
 
 export async function runMarketDeltaRefreshTick(
@@ -421,18 +630,670 @@ export async function runMarketDeltaRefreshTick(
 		.sort();
 	const wallets = [...targets, ...ours];
 
-	// ── step 2: walk each distinct wallet once ────────────────────────────────
-	const walks = new Map<string, WalletWalk>();
-	for (const wallet of wallets) {
-		walks.set(wallet, await walkWallet(wallet));
+	/** Run rows opened and not yet closed. A throw closes each as `tick_error`. */
+	const openRuns = new Map<string, RunRecord>();
+	try {
+		return await runTick();
+	} catch (err) {
+		for (const run of openRuns.values()) {
+			try {
+				await deps.store.writeRunOnly({
+					...run,
+					complete: false,
+					reason: "tick_error",
+					endedAtMs: clock(),
+				});
+			} catch {
+				// The store itself is down; `abandoned` retention closes the row later.
+			}
+		}
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+				phase: "tick_error",
+				open_runs: openRuns.size,
+				...safeErrorDimensions(err),
+			},
+			"market-delta tick failed",
+		);
+		throw err;
+	}
+
+	async function runTick(): Promise<MarketDeltaTickResult> {
+		// ── step 2: walk each distinct wallet once ────────────────────────────────
+		const walks = new Map<string, WalletWalk>();
+		for (const wallet of wallets) {
+			walks.set(wallet, await walkWallet(wallet));
+		}
+
+		const completeWallets = wallets.filter((w) => walks.get(w)?.complete);
+
+		// ── step 2b: stored legs of the touched markets complete each wallet's book ──
+		const touchedMarkets = new Set<string>();
+		for (const w of completeWallets) {
+			const walk = walks.get(w) as WalletWalk;
+			for (const leg of walk.legs.values()) {
+				touchedMarkets.add(marketKeyOf(leg.leg));
+			}
+			// A leg this complete walk did not return changes its market: recompute it.
+			for (const unit of walk.units) {
+				for (const s of unit.absent) touchedMarkets.add(s.eventSlug || s.conditionId);
+			}
+		}
+		// A market whose legs all left the walk windows still finishes later (a CLOSED leg sold 12
+		// days ago on a market that closes today): keep asking about the stored legs not yet finished.
+		for (const w of completeWallets) {
+			for (const market of await deps.store.loadPendingMarkets(
+				w,
+				startedAtMs - limits.pendingLookbackDays * DAY_MS,
+				limits.pendingMarketLimit,
+			)) {
+				touchedMarkets.add(market);
+			}
+		}
+		// A calculator version bump: markets that hold only an older row rejoin, in bounded batches.
+		let rebuildMarkets = 0;
+		for (const o of [...new Set(pairs.map((p) => p.ourWallet))]) {
+			if (!completeWallets.includes(o)) continue;
+			for (const market of await deps.store.loadRebuildMarkets(
+				o,
+				MARKET_DELTA_V2_VERSION,
+				limits.rebuildMarketsPerTick,
+			)) {
+				if (!touchedMarkets.has(market)) rebuildMarkets += 1;
+				touchedMarkets.add(market);
+			}
+		}
+		const effective = new Map<string, EffectiveLegs>();
+		for (const w of completeWallets) {
+			const walk = walks.get(w) as WalletWalk;
+			const stored = await deps.store.loadStoredLegsForMarkets(w, [
+				...touchedMarkets,
+			]);
+			const absentByKey = new Map<string, StoredLeg>();
+			for (const unit of walk.units) {
+				for (const s of unit.absent) absentByKey.set(legKey(s), s);
+			}
+			const walkedTokens = new Set<string>();
+			for (const leg of walk.legs.values()) {
+				walkedTokens.add(`${leg.conditionId}|${leg.tokenId}`);
+			}
+			const retained: StoredLeg[] = [];
+			const supersededDeletes: StoredLegKey[] = [];
+			const tombstones: LegTombstone[] = [];
+			const absentDrops: StoredLegKey[] = [];
+			const handled = new Set<string>();
+			const consider = (s: StoredLeg): void => {
+				const key = legKey(s);
+				if (handled.has(key)) return;
+				handled.add(key);
+				if (walk.legs.has(key)) return;
+				// A walked leg of another status on the same token replaced this one: evidence.
+				if (walkedTokens.has(`${s.conditionId}|${s.tokenId}`)) {
+					supersededDeletes.push(s);
+					return;
+				}
+				if (absentByKey.has(key)) {
+					const next = s.absentRuns + 1;
+					if (next >= limits.absentDropRuns) {
+						absentDrops.push(s);
+						return;
+					}
+					tombstones.push({
+						conditionId: s.conditionId,
+						tokenId: s.tokenId,
+						status: s.status,
+						absentRuns: next,
+						absentSinceMs: s.absentSinceMs ?? startedAtMs,
+					});
+				}
+				retained.push(s);
+			};
+			for (const s of stored) consider(s);
+			// An absent leg of a market no walked leg touched is already in `touchedMarkets`.
+			for (const s of absentByKey.values()) consider(s);
+			const legs: PublicLeg[] = [
+				...[...walk.legs.values()].map((l) => l.leg),
+				...retained.map(publicLegOfStored),
+			];
+			effective.set(w, {
+				legs,
+				retained,
+				supersededDeletes,
+				tombstones,
+				absentDrops,
+			});
+		}
+
+		// ── existing rows per our wallet: which markets already have a saved row ──
+		const existingByOur = new Map<
+			string,
+			Map<string, { rowHash: string; finishedAtMs: number }>
+		>();
+		for (const o of [...new Set(pairs.map((p) => p.ourWallet))]) {
+			const map = new Map<string, { rowHash: string; finishedAtMs: number }>();
+			for (const r of await deps.store.loadExistingRows(
+				o,
+				MARKET_DELTA_V2_VERSION,
+				startedAtMs - limits.existingRowLookbackMs,
+			)) {
+				map.set(`${r.targetWallet}|${r.market}`, {
+					rowHash: r.rowHash,
+					finishedAtMs: r.finishedAtMs,
+				});
+			}
+			existingByOur.set(o, map);
+		}
+
+		// ── step 3: resolve through Gamma, newest first, saving as it goes ────────
+		const seenConditions = new Set<string>();
+		const endHint = new Map<string, number | null>(); // condition -> end_date ordering hint
+		const hint = (c: string, endDateMs: number | null) => {
+			const prior = endHint.get(c);
+			if (prior === undefined || (prior === null && endDateMs !== null)) {
+				endHint.set(c, endDateMs);
+			}
+		};
+		for (const w of completeWallets) {
+			const walk = walks.get(w) as WalletWalk;
+			for (const leg of walk.legs.values()) {
+				seenConditions.add(leg.conditionId);
+			}
+			for (const s of effective.get(w)?.retained ?? []) {
+				seenConditions.add(s.conditionId);
+			}
+		}
+		/** Every stored or fresh resolution of the conditions this tick touches. */
+		const resByCondition = new Map<string, StoredResolution>();
+		for (const r of await deps.store.loadResolutions([...seenConditions])) {
+			resByCondition.set(r.conditionId, r);
+		}
+		let events = eventsOf(resByCondition.values());
+		const eventKnownClosed = (slug: string | null): boolean =>
+			!slug || events.get(slug)?.closed === true;
+		for (const w of completeWallets) {
+			const walk = walks.get(w) as WalletWalk;
+			for (const leg of walk.legs.values()) {
+				if (
+					!resByCondition.has(leg.conditionId) ||
+					!eventKnownClosed(leg.eventSlug)
+				) {
+					hint(leg.conditionId, leg.endDateMs);
+				}
+			}
+			for (const s of effective.get(w)?.retained ?? []) {
+				if (!resByCondition.has(s.conditionId) || !eventKnownClosed(s.eventSlug)) {
+					hint(s.conditionId, null);
+				}
+			}
+		}
+		const eventIds = new Map<string, string>();
+		for (const r of resByCondition.values()) {
+			if (r.eventSlug && r.eventId) eventIds.set(r.eventSlug, r.eventId);
+		}
+		let gammaCalls = 0;
+		let gammaError = false;
+		const pendingSave = new Map<string, StoredResolution>();
+		const flush = async (): Promise<void> => {
+			if (pendingSave.size === 0) return;
+			const batch = [...pendingSave.values()];
+			pendingSave.clear();
+			await deps.store.upsertResolutions(batch);
+		};
+		// Newest first: the windows the KPI reads (1W, 1M) fill before the old tail.
+		const askIds = [...endHint.entries()]
+			.sort(
+				(a, b) =>
+					(b[1] ?? Number.NEGATIVE_INFINITY) -
+						(a[1] ?? Number.NEGATIVE_INFINITY) || a[0].localeCompare(b[0]),
+			)
+			.map(([id]) => id);
+		let asked = 0;
+		for (let i = 0; i < askIds.length; i += limits.gammaBatchSize) {
+			if (overDeadline() || gammaCalls >= limits.gammaMaxCalls) break;
+			const batch = askIds.slice(i, i + limits.gammaBatchSize);
+			try {
+				const markets = await deps.gamma.listClosedMarkets(batch, deps.signal);
+				gammaCalls += 1;
+				asked += batch.length;
+				for (const market of markets) {
+					const fresh = storedResolutionOf(market);
+					if (!fresh) continue;
+					const prior = resByCondition.get(fresh.conditionId);
+					resByCondition.set(fresh.conditionId, fresh);
+					if (!prior || !sameResolution(prior, fresh)) {
+						pendingSave.set(fresh.conditionId, fresh);
+					}
+					if (fresh.eventSlug && fresh.eventId) {
+						eventIds.set(fresh.eventSlug, fresh.eventId);
+					}
+				}
+			} catch (err) {
+				gammaCalls += 1;
+				gammaError = true;
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "gamma_failed",
+						...safeErrorDimensions(err),
+					},
+					"market-delta Gamma batch failed",
+				);
+				break;
+			}
+			if (gammaCalls % limits.gammaFlushEvery === 0) await flush();
+			await sleep(limits.gammaGapMs);
+		}
+		await flush();
+		const gammaRemaining = askIds.length - asked;
+		events = eventsOf(resByCondition.values());
+		const resolutions = new Map<string, ConditionResolution>();
+		for (const [c, r] of resByCondition) {
+			resolutions.set(c, conditionResolutionOf(r));
+		}
+
+		// ── step 4: rows (stuck-event fallback reads the OPEN legs of the event) ──
+		const openCache = new Map<string, { hasOpen: boolean; pages: number }>();
+		const openPagesByWallet = new Map<string, number>();
+		async function eventHasOpenLeg(
+			wallet: string,
+			market: string,
+		): Promise<boolean> {
+			const eventId = eventIds.get(market);
+			if (eventId === undefined) return true; // unknown is open
+			const cacheKey = `${wallet}|${eventId}`;
+			const cached = openCache.get(cacheKey);
+			if (cached) return cached.hasOpen;
+			let cursor: string | null = null;
+			let pages = 0;
+			let hasOpen = false;
+			for (;;) {
+				if (overDeadline() || pages >= limits.openReadMaxPages) {
+					hasOpen = true; // a capped or cut-off read is unknown, so open
+					break;
+				}
+				try {
+					const page: Awaited<ReturnType<DataApiPositionsPort["listPage"]>> =
+						await deps.dataApi.listPage(wallet, {
+							status: "OPEN",
+							eventId,
+							cursor,
+							signal: deps.signal,
+						});
+					pages += 1;
+					// OPEN also returns REDEEMABLE rows; only a row whose own status is OPEN counts.
+					if (
+						page.rejectedRows > 0 ||
+						page.positions.some((p) => p.status === "OPEN")
+					) {
+						hasOpen = true;
+						break;
+					}
+					if (page.nextCursor === null) break;
+					cursor = page.nextCursor;
+					await sleep(limits.pageGapMs);
+				} catch {
+					pages += 1;
+					hasOpen = true;
+					break;
+				}
+			}
+			openCache.set(cacheKey, { hasOpen, pages });
+			openPagesByWallet.set(
+				wallet,
+				(openPagesByWallet.get(wallet) ?? 0) + pages,
+			);
+			return hasOpen;
+		}
+
+		interface PairRows {
+			pair: MarketDeltaPair;
+			rows: RowUpsert[];
+			stuck: number;
+			invalid: number;
+		}
+		const pairRows: PairRows[] = [];
+		const tickHealthy = completeWallets.length === wallets.length;
+		// A row exists only when every touched condition resolved, so a Gamma pass that was
+		// capped, cut off or failed still yields the rows of the markets that did resolve.
+		for (const pair of pairs) {
+			const o = effective.get(pair.ourWallet);
+			const t = effective.get(pair.targetWallet);
+			if (!o || !t) continue;
+			const base = {
+				ours: o.legs,
+				target: t.legs,
+				resolutions,
+				events,
+				now: new Date(startedAtMs),
+			};
+			let result = computeMarketDeltaRowsV2(base);
+			const stuck = result.skipped.filter((s) => s.reason === "event_stuck");
+			if (stuck.length > 0) {
+				const openMarkets = new Set<string>();
+				for (const { market } of stuck) {
+					for (const [wallet, eff] of [
+						[pair.targetWallet, t],
+						[pair.ourWallet, o],
+					] as const) {
+						if (!eff.legs.some((l) => marketKeyOf(l) === market)) continue;
+						if (await eventHasOpenLeg(wallet, market)) {
+							openMarkets.add(market);
+							break;
+						}
+					}
+				}
+				result = computeMarketDeltaRowsV2({
+					...base,
+					openLegMarkets: openMarkets,
+				});
+			}
+			const rows: RowUpsert[] = [];
+			let invalid = 0;
+			for (const row of result.rows) {
+				const upsert = toRowUpsert(pair, row);
+				if (isRowShapeValid(upsert)) rows.push(upsert);
+				else invalid += 1;
+			}
+			pairRows.push({
+				pair,
+				rows,
+				stuck: result.stuckEventMarkets.length,
+				invalid,
+			});
+		}
+
+		// ── steps 5 and 6: change-only, write-only, one transaction per wallet ────
+		const results: WalletRefreshResult[] = [];
+		const bothComplete = (pair: MarketDeltaPair): boolean =>
+			walks.get(pair.ourWallet)?.complete === true &&
+			walks.get(pair.targetWallet)?.complete === true;
+		const gammaReason: string | null = gammaError
+			? "gamma_unavailable"
+			: gammaRemaining > 0
+				? `gamma_partial:${gammaRemaining}`
+				: null;
+
+		for (const wallet of wallets) {
+			const walk = walks.get(wallet) as WalletWalk;
+			const runId = walk.runId;
+			const stuckEvents = pairRows
+				.filter((p) => p.pair.ourWallet === wallet)
+				.reduce((n, p) => n + p.stuck, 0);
+			const eff = effective.get(wallet);
+			const finishRun = (
+				complete: boolean,
+				reason: string | null,
+				counts: {
+					changedLegs: number;
+					changedRows: number;
+					tombstonedLegs: number;
+					absentLegs: number;
+					droppedLegs: number;
+				},
+			): RunRecord => ({
+				id: runId,
+				walletAddress: wallet,
+				calculatorVersion: MARKET_DELTA_V2_VERSION,
+				windowStartMs: walk.windowStartSec * 1000,
+				windowEndMs: Math.max(
+					walk.windowEndSec * 1000,
+					walk.windowStartSec * 1000,
+				),
+				startedAtMs: walk.startedAtMs,
+				endedAtMs: clock(),
+				complete,
+				reason,
+				pages: walk.pages,
+				requests: walk.pages + (openPagesByWallet.get(wallet) ?? 0),
+				stuckEvents,
+				...counts,
+			});
+			const zero = {
+				changedLegs: 0,
+				changedRows: 0,
+				tombstonedLegs: 0,
+				absentLegs: 0,
+				droppedLegs: 0,
+			};
+
+			if (!walk.complete || !eff) {
+				const run = finishRun(false, walk.reason, zero);
+				await deps.store.writeRunOnly(run);
+				openRuns.delete(wallet);
+				results.push(summary(run));
+				continue;
+			}
+
+			const legUpserts: LegUpsert[] = [];
+			for (const leg of walk.legs.values()) {
+				const s = leg.stored;
+				// Written when new, when an input changed, or when an absence ended.
+				if (!s || s.payloadHash !== leg.payloadHash || s.absentRuns > 0) {
+					legUpserts.push({
+						conditionId: leg.conditionId,
+						tokenId: leg.tokenId,
+						status: leg.status,
+						eventSlug: leg.eventSlug,
+						lastEventAtMs: leg.lastEventAtMs,
+						...leg.inputs,
+						payloadHash: leg.payloadHash,
+					});
+				}
+			}
+			const legDeletes: StoredLegKey[] = [
+				...eff.absentDrops,
+				...eff.supersededDeletes,
+			];
+			const tombstonedLegs = eff.tombstones.filter(
+				(t) => t.absentRuns === 1,
+			).length;
+
+			const existing = existingByOur.get(wallet);
+			const rows: RowUpsert[] = [];
+			let invalidRows = 0;
+			for (const pr of pairRows) {
+				if (pr.pair.ourWallet !== wallet || !bothComplete(pr.pair)) continue;
+				invalidRows += pr.invalid;
+				for (const row of pr.rows) {
+					const prior = existing?.get(`${row.targetWallet}|${row.market}`);
+					if (!prior || prior.rowHash !== row.rowHash) rows.push(row);
+				}
+			}
+
+			let complete = false;
+			let reason: string | null = null;
+			const incomplete = gammaReason ?? (!tickHealthy ? "peer_walk_incomplete" : null);
+			if (!walk.backfillDoneAfter && walk.backfillCursorAfter !== null) {
+				reason = `${BACKFILL_PENDING_PREFIX}${walk.backfillCursorAfter}`;
+			} else if (incomplete) {
+				reason = `${BACKFILL_DONE_PREFIX}${incomplete}`;
+			} else {
+				complete = true;
+			}
+			const counts = {
+				changedLegs: legUpserts.length + eff.tombstones.length,
+				changedRows: rows.length,
+				tombstonedLegs,
+				absentLegs: eff.tombstones.length,
+				droppedLegs: eff.absentDrops.length,
+			};
+			const run = finishRun(complete, reason, counts);
+			try {
+				await deps.store.writeWallet({
+					run,
+					runId,
+					walletAddress: wallet,
+					legUpserts,
+					legTombstones: eff.tombstones,
+					legDeletes,
+					rows,
+				});
+				openRuns.delete(wallet);
+			} catch (err) {
+				// One wallet's failed write (22003, FK race, 57014) must not abort the tick.
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "write_failed",
+						wallet,
+						...safeErrorDimensions(err),
+					},
+					"market-delta wallet write failed",
+				);
+				const failed = finishRun(false, "write_failed", zero);
+				try {
+					await deps.store.writeRunOnly(failed);
+					openRuns.delete(wallet);
+				} catch (runErr) {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+							phase: "write_failed_run_unrecorded",
+							wallet,
+							...safeErrorDimensions(runErr),
+						},
+						"market-delta failed-run record write failed",
+					);
+				}
+				results.push(summary(failed));
+				continue;
+			}
+			results.push({
+				...summary(run),
+				invalidRows,
+			});
+		}
+
+		// ── retention: bounded, by reference, never aborts the tick ───────────────
+		let retention: RetentionCounts | undefined;
+		if (!overDeadline()) {
+			try {
+				const total: RetentionCounts = {
+					abandonedRuns: 0,
+					supersededRows: 0,
+					unreferencedLegs: 0,
+					orphanResolutions: 0,
+					expiredRuns: 0,
+				};
+				for (let i = 0; i < limits.retentionMaxBatches; i += 1) {
+					const part = await deps.store.retain({
+						nowMs: clock(),
+						calculatorVersion: MARKET_DELTA_V2_VERSION,
+						wallets: completeWallets,
+						batch: limits.retentionBatch,
+						abandonRunsBeforeMs: clock() - limits.abandonRunMs,
+						unreferencedLegEventClosedBeforeMs:
+							clock() - limits.unreferencedLegGraceDays * DAY_MS,
+						supersededRowsBeforeMs:
+							clock() - limits.supersededRowDays * DAY_MS,
+						runsBeforeMs: clock() - limits.runRetentionDays * DAY_MS,
+					});
+					total.abandonedRuns += part.abandonedRuns;
+					total.supersededRows += part.supersededRows;
+					total.unreferencedLegs += part.unreferencedLegs;
+					total.orphanResolutions += part.orphanResolutions;
+					total.expiredRuns += part.expiredRuns;
+					const full = [
+						part.supersededRows,
+						part.unreferencedLegs,
+						part.orphanResolutions,
+						part.expiredRuns,
+					].some((n) => n >= limits.retentionBatch);
+					if (!full || overDeadline()) break;
+				}
+				retention = total;
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "retention",
+						abandoned_runs: total.abandonedRuns,
+						superseded_rows: total.supersededRows,
+						unreferenced_legs: total.unreferencedLegs,
+						orphan_resolutions: total.orphanResolutions,
+						expired_runs: total.expiredRuns,
+					},
+					"market-delta retention",
+				);
+			} catch (err) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "retention_failed",
+						...safeErrorDimensions(err),
+					},
+					"market-delta retention failed",
+				);
+			}
+		}
+
+		for (const r of results) {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+					phase: "wallet",
+					run_id: r.runId,
+					wallet: r.wallet,
+					complete: r.complete,
+					reason: r.reason,
+					pages: r.pages,
+					changed_legs: r.changedLegs,
+					changed_rows: r.changedRows,
+					stuck_events: r.stuckEvents,
+					tombstoned_legs: r.tombstonedLegs,
+					absent_legs: r.absentLegs,
+					dropped_legs: r.droppedLegs,
+					invalid_rows: r.invalidRows ?? 0,
+					duration_ms: r.durationMs,
+				},
+				"market-delta wallet refresh",
+			);
+		}
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+				phase: "tick",
+				wallets: results.length,
+				complete_wallets: results.filter((r) => r.complete).length,
+				gamma_calls: gammaCalls,
+				gamma_remaining: gammaRemaining,
+				rebuild_markets: rebuildMarkets,
+				duration_ms: clock() - startedAtMs,
+			},
+			"market-delta tick finished",
+		);
+		return {
+			skipped: null,
+			wallets: results,
+			gammaCalls,
+			gammaRemaining,
+			...(retention ? { retention } : {}),
+		};
+
+		function summary(run: RunRecord): WalletRefreshResult {
+			return {
+				runId: run.id,
+				wallet: run.walletAddress,
+				complete: run.complete,
+				reason: run.reason,
+				pages: run.pages,
+				changedLegs: run.changedLegs,
+				changedRows: run.changedRows,
+				stuckEvents: run.stuckEvents,
+				tombstonedLegs: run.tombstonedLegs,
+				absentLegs: run.absentLegs,
+				droppedLegs: run.droppedLegs,
+				durationMs: (run.endedAtMs ?? run.startedAtMs) - run.startedAtMs,
+			};
+		}
 	}
 
 	async function walkUnit(
 		wallet: string,
 		unit: WalkUnit,
 	): Promise<UnitWalk | UnitFailure> {
-		const stored = new Map<string, StoredLegState>();
-		for (const s of await deps.store.loadStoredLegStates(
+		const stored = new Map<string, StoredLeg>();
+		for (const s of await deps.store.loadLegs(
 			wallet,
 			unit.status,
 			unit.startSec,
@@ -474,28 +1335,33 @@ export async function runMarketDeltaRefreshTick(
 				) {
 					return { ok: false, reason: "bad_row", pages };
 				}
+				const inputs = inputsOf(p);
+				if (inputs === null) return { ok: false, reason: "bad_row", pages };
 				const conditionId = p.condition_id.toLowerCase();
 				const key = legKey({
 					conditionId,
 					tokenId: p.token_id,
 					status: unit.status,
 				});
-				const payload = p as Record<string, unknown>;
-				const payloadHash = sha256(canonicalJson(payload));
+				const eventSlug = p.event_slug || null;
+				const lastEventAtMs =
+					typeof p.last_event_at === "number" ? p.last_event_at * 1000 : null;
 				const endDateMs = p.end_date ? Date.parse(p.end_date) : Number.NaN;
-				// Last read wins: a moving sort can return a row twice.
-				legs.set(key, {
+				const legKeyOf: StoredLegKey = {
 					conditionId,
 					tokenId: p.token_id,
 					status: unit.status,
-					eventSlug: p.event_slug || null,
-					lastEventAtMs:
-						typeof p.last_event_at === "number" ? p.last_event_at * 1000 : null,
+				};
+				// Last read wins: a moving sort can return a row twice.
+				legs.set(key, {
+					...legKeyOf,
+					eventSlug,
+					lastEventAtMs,
 					endDateMs: Number.isFinite(endDateMs) ? endDateMs : null,
-					payload,
-					payloadHash,
+					inputs,
+					payloadHash: legHash(legKeyOf, eventSlug, lastEventAtMs, inputs),
 					stored: stored.get(key),
-					leg: toPublicLeg(payload),
+					leg: publicLegOf(legKeyOf, eventSlug, inputs),
 				});
 			}
 			if (page.nextCursor === null) break;
@@ -506,11 +1372,11 @@ export async function runMarketDeltaRefreshTick(
 			cursor = page.nextCursor;
 			await sleep(limits.pageGapMs);
 		}
-		const stale: StoredLegKey[] = [];
+		const absent: StoredLeg[] = [];
 		for (const [key, s] of stored) {
-			if (!legs.has(key)) stale.push(s);
+			if (!legs.has(key)) absent.push(s);
 		}
-		return { ok: true, unit, legs, stale, pages };
+		return { ok: true, unit, legs, absent, pages };
 	}
 
 	async function walkWallet(wallet: string): Promise<WalletWalk> {
@@ -520,7 +1386,10 @@ export async function runMarketDeltaRefreshTick(
 		const marker = await deps.store.latestBackfillMarker(wallet);
 		let cursorBefore: number | null;
 		let backfillDone: boolean;
-		if (marker?.complete) {
+		if (
+			marker?.complete ||
+			marker?.reason?.startsWith(BACKFILL_DONE_PREFIX)
+		) {
 			cursorBefore = null;
 			backfillDone = true;
 		} else if (marker?.reason?.startsWith(BACKFILL_PENDING_PREFIX)) {
@@ -535,6 +1404,7 @@ export async function runMarketDeltaRefreshTick(
 		}
 		const walk: WalletWalk = {
 			wallet,
+			runId: newId(),
 			startedAtMs: walkStarted,
 			complete: false,
 			reason: null,
@@ -548,6 +1418,28 @@ export async function runMarketDeltaRefreshTick(
 			backfillCursorAfter: cursorBefore,
 			backfillDoneAfter: backfillDone,
 		};
+		// The run row exists before the first request, so a tick that never ends is still visible.
+		const opened: RunRecord = {
+			id: walk.runId,
+			walletAddress: wallet,
+			calculatorVersion: MARKET_DELTA_V2_VERSION,
+			windowStartMs: hourlyClosedStart * 1000,
+			windowEndMs: nowSec * 1000,
+			startedAtMs: walkStarted,
+			endedAtMs: null,
+			complete: false,
+			reason: RUN_OPEN_REASON,
+			pages: 0,
+			requests: 0,
+			changedLegs: 0,
+			changedRows: 0,
+			stuckEvents: 0,
+			tombstonedLegs: 0,
+			absentLegs: 0,
+			droppedLegs: 0,
+		};
+		await deps.store.openRun(opened);
+		openRuns.set(wallet, opened);
 		const hourly: WalkUnit[] = [
 			{
 				status: "CLOSED",
@@ -617,573 +1509,6 @@ export async function runMarketDeltaRefreshTick(
 		}
 		walk.complete = true;
 		return walk;
-	}
-
-	const completeWallets = wallets.filter((w) => walks.get(w)?.complete);
-
-	// ── step 2b: stored legs of the touched markets complete each wallet's book ──
-	const touchedMarkets = new Set<string>();
-	for (const w of completeWallets) {
-		for (const leg of walks.get(w)?.legs.values() ?? []) {
-			touchedMarkets.add(marketKeyOf(leg.leg));
-		}
-	}
-	// A market whose legs all left the walk windows still finishes later (a CLOSED leg sold 12
-	// days ago on a market that closes today): keep asking about the stored legs not yet finished.
-	for (const w of completeWallets) {
-		for (const market of await deps.store.loadPendingMarkets(
-			w,
-			startedAtMs - limits.pendingLookbackDays * DAY_MS,
-			limits.pendingMarketLimit,
-		)) {
-			touchedMarkets.add(market);
-		}
-	}
-	const effective = new Map<string, EffectiveLegs>();
-	for (const w of completeWallets) {
-		const walk = walks.get(w) as WalletWalk;
-		const stored = await deps.store.loadStoredLegsForMarkets(w, [
-			...touchedMarkets,
-		]);
-		const retained: StoredLegWithPayload[] = [];
-		const supersededDeletes: StoredLegKey[] = [];
-		const walkedTokens = new Set<string>();
-		for (const leg of walk.legs.values()) {
-			walkedTokens.add(`${leg.conditionId}|${leg.tokenId}`);
-		}
-		for (const s of stored) {
-			const key = legKey(s);
-			if (walk.legs.has(key)) continue;
-			const lastSec =
-				s.lastEventAtMs === null ? null : Math.floor(s.lastEventAtMs / 1000);
-			const inWalkedWindow = walk.units.some(
-				(u) =>
-					u.unit.status === s.status &&
-					lastSec !== null &&
-					lastSec >= u.unit.startSec &&
-					lastSec <= u.unit.endSec,
-			);
-			// In a walked window and not returned: stale, deleted by the unit's own stale list.
-			if (inWalkedWindow) continue;
-			if (walkedTokens.has(`${s.conditionId}|${s.tokenId}`)) {
-				supersededDeletes.push(s);
-				continue;
-			}
-			retained.push(s);
-		}
-		const legs: PublicLeg[] = [
-			...[...walk.legs.values()].map((l) => l.leg),
-			...retained.map((s) => toPublicLeg(s.payload)),
-		];
-		effective.set(w, { legs, retained, supersededDeletes });
-	}
-
-	// ── existing rows per our wallet: which markets already have a saved row ──
-	const existingByOur = new Map<
-		string,
-		Map<string, { rowHash: string; finishedAtMs: number }>
-	>();
-	for (const o of [...new Set(pairs.map((p) => p.ourWallet))]) {
-		const map = new Map<string, { rowHash: string; finishedAtMs: number }>();
-		for (const r of await deps.store.loadExistingRows(
-			o,
-			MARKET_DELTA_V2_VERSION,
-			startedAtMs - limits.existingRowLookbackMs,
-		)) {
-			map.set(`${r.targetWallet}|${r.market}`, {
-				rowHash: r.rowHash,
-				finishedAtMs: r.finishedAtMs,
-			});
-		}
-		existingByOur.set(o, map);
-	}
-
-	// ── step 3: resolve through Gamma ─────────────────────────────────────────
-	const resolutions = new Map<string, ConditionResolution>();
-	const storedSettle = (
-		conditionId: string,
-		tokenId: string,
-		settle: number | null,
-		closedMs: number | null,
-	): boolean => {
-		if (settle === null || closedMs === null) return false;
-		const entry = resolutions.get(conditionId) ?? {
-			closedAtMs: closedMs,
-			settlePriceByToken: {},
-		};
-		(entry.settlePriceByToken as Record<string, number>)[tokenId] = settle;
-		resolutions.set(conditionId, {
-			closedAtMs: Math.max(entry.closedAtMs, closedMs),
-			settlePriceByToken: entry.settlePriceByToken,
-		});
-		return true;
-	};
-	const ask = new Map<string, number | null>(); // condition -> end_date ordering hint
-	const hint = (c: string, endDateMs: number | null) => {
-		const prior = ask.get(c);
-		if (prior === undefined || (prior === null && endDateMs !== null)) {
-			ask.set(c, endDateMs);
-		}
-	};
-	// Event state known from storage: an event is closed for good once stored closed.
-	const events = new Map<string, EventResolution>();
-	const storedEvent = (
-		slug: string | null,
-		closed: boolean | null,
-		closedMs: number | null,
-	): boolean => {
-		if (!slug || closed !== true) return false;
-		const prior = events.get(slug);
-		events.set(slug, {
-			closed: true,
-			closedAtMs:
-				prior?.closedAtMs == null
-					? closedMs
-					: Math.max(prior.closedAtMs, closedMs ?? 0),
-		});
-		return true;
-	};
-	for (const w of completeWallets) {
-		const walk = walks.get(w) as WalletWalk;
-		for (const leg of walk.legs.values()) {
-			const s = leg.stored;
-			const resolved =
-				!!s &&
-				storedSettle(
-					leg.conditionId,
-					leg.tokenId,
-					s.settlePrice,
-					s.closedTimeMs,
-				);
-			const eventKnown =
-				!leg.eventSlug ||
-				(!!s && storedEvent(leg.eventSlug, s.eventClosed, s.eventClosedTimeMs));
-			if (!resolved || !eventKnown) hint(leg.conditionId, leg.endDateMs);
-		}
-		for (const s of effective.get(w)?.retained ?? []) {
-			const resolved = storedSettle(
-				s.conditionId,
-				s.tokenId,
-				s.settlePrice,
-				s.closedTimeMs,
-			);
-			const eventKnown =
-				!s.eventSlug ||
-				storedEvent(s.eventSlug, s.eventClosed, s.eventClosedTimeMs);
-			if (!resolved || !eventKnown) hint(s.conditionId, null);
-		}
-	}
-	const eventIds = new Map<string, string>();
-	/** Fresh Gamma event state per condition, as read this tick. */
-	const freshEventByCondition = new Map<
-		string,
-		{ closed: boolean; closedAtMs: number | null }
-	>();
-	let gammaCalls = 0;
-	let gammaFailed = false;
-	const askIds = [...ask.entries()]
-		.sort(
-			(a, b) =>
-				(a[1] ?? Number.POSITIVE_INFINITY) -
-					(b[1] ?? Number.POSITIVE_INFINITY) || a[0].localeCompare(b[0]),
-		)
-		.map(([id]) => id);
-	for (let i = 0; i < askIds.length; i += limits.gammaBatchSize) {
-		if (overDeadline() || gammaCalls >= limits.gammaMaxCalls) {
-			gammaFailed = true;
-			break;
-		}
-		const batch = askIds.slice(i, i + limits.gammaBatchSize);
-		try {
-			const markets = await deps.gamma.listClosedMarkets(batch, deps.signal);
-			gammaCalls += 1;
-			for (const market of markets) {
-				const resolution = resolutionFromGamma(market);
-				if (resolution)
-					resolutions.set(String(market.conditionId).toLowerCase(), resolution);
-				const ev = market.events?.[0];
-				if (ev && typeof ev.slug === "string" && ev.slug !== "") {
-					const state = eventResolutionFromGamma(ev);
-					events.set(ev.slug, state);
-					freshEventByCondition.set(
-						String(market.conditionId).toLowerCase(),
-						state,
-					);
-					if (ev.id !== null && ev.id !== undefined)
-						eventIds.set(ev.slug, String(ev.id));
-				}
-			}
-		} catch (err) {
-			gammaCalls += 1;
-			gammaFailed = true;
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-					phase: "gamma_failed",
-					...safeErrorDimensions(err),
-				},
-				"market-delta Gamma batch failed",
-			);
-			break;
-		}
-		await sleep(limits.gammaGapMs);
-	}
-
-	// ── step 4: rows (stuck-event fallback reads the OPEN legs of the event) ──
-	const openCache = new Map<string, { hasOpen: boolean; pages: number }>();
-	const openPagesByWallet = new Map<string, number>();
-	async function eventHasOpenLeg(
-		wallet: string,
-		market: string,
-	): Promise<boolean> {
-		const eventId = eventIds.get(market);
-		if (eventId === undefined) return true; // unknown is open
-		const cacheKey = `${wallet}|${eventId}`;
-		const cached = openCache.get(cacheKey);
-		if (cached) return cached.hasOpen;
-		let cursor: string | null = null;
-		let pages = 0;
-		let hasOpen = false;
-		for (;;) {
-			if (overDeadline() || pages >= limits.openReadMaxPages) {
-				hasOpen = true; // a capped or cut-off read is unknown, so open
-				break;
-			}
-			try {
-				const page: Awaited<ReturnType<DataApiPositionsPort["listPage"]>> =
-					await deps.dataApi.listPage(wallet, {
-						status: "OPEN",
-						eventId,
-						cursor,
-						signal: deps.signal,
-					});
-				pages += 1;
-				// OPEN also returns REDEEMABLE rows; only a row whose own status is OPEN counts.
-				if (
-					page.rejectedRows > 0 ||
-					page.positions.some((p) => p.status === "OPEN")
-				) {
-					hasOpen = true;
-					break;
-				}
-				if (page.nextCursor === null) break;
-				cursor = page.nextCursor;
-				await sleep(limits.pageGapMs);
-			} catch {
-				pages += 1;
-				hasOpen = true;
-				break;
-			}
-		}
-		openCache.set(cacheKey, { hasOpen, pages });
-		openPagesByWallet.set(wallet, (openPagesByWallet.get(wallet) ?? 0) + pages);
-		return hasOpen;
-	}
-
-	interface PairRows {
-		pair: MarketDeltaPair;
-		rows: RowUpsert[];
-		stuck: number;
-		invalid: number;
-	}
-	const pairRows: PairRows[] = [];
-	const tickHealthy = completeWallets.length === wallets.length && !gammaFailed;
-	if (!gammaFailed) {
-		for (const pair of pairs) {
-			const o = effective.get(pair.ourWallet);
-			const t = effective.get(pair.targetWallet);
-			if (!o || !t) continue;
-			const base = {
-				ours: o.legs,
-				target: t.legs,
-				resolutions,
-				events,
-				now: new Date(startedAtMs),
-			};
-			let result = computeMarketDeltaRowsV2(base);
-			const stuck = result.skipped.filter((s) => s.reason === "event_stuck");
-			if (stuck.length > 0) {
-				const openMarkets = new Set<string>();
-				for (const { market } of stuck) {
-					for (const [wallet, eff] of [
-						[pair.targetWallet, t],
-						[pair.ourWallet, o],
-					] as const) {
-						if (!eff.legs.some((l) => marketKeyOf(l) === market)) continue;
-						if (await eventHasOpenLeg(wallet, market)) {
-							openMarkets.add(market);
-							break;
-						}
-					}
-				}
-				result = computeMarketDeltaRowsV2({
-					...base,
-					openLegMarkets: openMarkets,
-				});
-			}
-			const rows: RowUpsert[] = [];
-			let invalid = 0;
-			for (const row of result.rows) {
-				const upsert = toRowUpsert(pair, row);
-				if (isRowShapeValid(upsert)) rows.push(upsert);
-				else invalid += 1;
-			}
-			pairRows.push({
-				pair,
-				rows,
-				stuck: result.stuckEventMarkets.length,
-				invalid,
-			});
-		}
-	}
-
-	// ── steps 5 and 6: change-only, write-only, one transaction per wallet ────
-	const results: WalletRefreshResult[] = [];
-	const bothComplete = (pair: MarketDeltaPair): boolean =>
-		walks.get(pair.ourWallet)?.complete === true &&
-		walks.get(pair.targetWallet)?.complete === true;
-
-	for (const wallet of wallets) {
-		const walk = walks.get(wallet) as WalletWalk;
-		const runId = newId();
-		const stuckEvents = pairRows
-			.filter((p) => p.pair.ourWallet === wallet)
-			.reduce((n, p) => n + p.stuck, 0);
-		const finishRun = (
-			complete: boolean,
-			reason: string | null,
-			changedLegs: number,
-			changedRows: number,
-		): RunRecord => ({
-			id: runId,
-			walletAddress: wallet,
-			calculatorVersion: MARKET_DELTA_V2_VERSION,
-			windowStartMs: walk.windowStartSec * 1000,
-			windowEndMs: Math.max(
-				walk.windowEndSec * 1000,
-				walk.windowStartSec * 1000,
-			),
-			startedAtMs: walk.startedAtMs,
-			endedAtMs: clock(),
-			complete,
-			reason,
-			pages: walk.pages,
-			requests: walk.pages + (openPagesByWallet.get(wallet) ?? 0),
-			changedLegs,
-			changedRows,
-			stuckEvents,
-		});
-
-		if (!walk.complete) {
-			const run = finishRun(false, walk.reason, 0, 0);
-			await deps.store.writeRunOnly(run);
-			results.push(summary(run));
-			continue;
-		}
-
-		const eff = effective.get(wallet) as EffectiveLegs;
-		/** What the store should hold for a leg now: Gamma settle price, condition and event state. */
-		const desiredOf = (
-			conditionId: string,
-			tokenId: string,
-			stored: StoredLegState | undefined,
-		) => {
-			const r = resolutions.get(conditionId);
-			const price = r?.settlePriceByToken[tokenId];
-			const fresh = freshEventByCondition.get(conditionId);
-			return {
-				settlePrice: r && price !== undefined ? price : null,
-				closedTimeMs: r && price !== undefined ? r.closedAtMs : null,
-				eventClosed: fresh ? fresh.closed : (stored?.eventClosed ?? null),
-				eventClosedTimeMs: fresh
-					? fresh.closedAtMs
-					: (stored?.eventClosedTimeMs ?? null),
-			};
-		};
-		const differs = (
-			s: StoredLegState,
-			d: ReturnType<typeof desiredOf>,
-		): boolean =>
-			s.settlePrice !== d.settlePrice ||
-			s.closedTimeMs !== d.closedTimeMs ||
-			s.eventClosed !== d.eventClosed ||
-			s.eventClosedTimeMs !== d.eventClosedTimeMs;
-		const legUpserts: LegUpsert[] = [];
-		const legSettleUpdates: LegSettleUpdate[] = [];
-		for (const leg of walk.legs.values()) {
-			const s = leg.stored;
-			const desired = desiredOf(leg.conditionId, leg.tokenId, s);
-			if (!s || s.payloadHash !== leg.payloadHash) {
-				legUpserts.push({
-					conditionId: leg.conditionId,
-					tokenId: leg.tokenId,
-					status: leg.status,
-					eventSlug: leg.eventSlug,
-					lastEventAtMs: leg.lastEventAtMs,
-					payload: leg.payload,
-					payloadHash: leg.payloadHash,
-					...desired,
-				});
-			} else if (differs(s, desired)) {
-				legSettleUpdates.push({
-					conditionId: leg.conditionId,
-					tokenId: leg.tokenId,
-					status: leg.status,
-					...desired,
-				});
-			}
-		}
-		for (const s of eff.retained) {
-			const desired = desiredOf(s.conditionId, s.tokenId, s);
-			// Gamma only ever adds a resolution here; never null out a stored one.
-			if (
-				(desired.settlePrice !== null || desired.eventClosed !== null) &&
-				differs(s, {
-					...desired,
-					settlePrice: desired.settlePrice ?? s.settlePrice,
-					closedTimeMs: desired.closedTimeMs ?? s.closedTimeMs,
-				})
-			) {
-				legSettleUpdates.push({
-					conditionId: s.conditionId,
-					tokenId: s.tokenId,
-					status: s.status,
-					...desired,
-					settlePrice: desired.settlePrice ?? s.settlePrice,
-					closedTimeMs: desired.closedTimeMs ?? s.closedTimeMs,
-				});
-			}
-		}
-		const legDeletes: StoredLegKey[] = [
-			...walk.units.flatMap((u) => u.stale),
-			...eff.supersededDeletes,
-		];
-
-		const existing = existingByOur.get(wallet);
-		const rows: RowUpsert[] = [];
-		let invalidRows = 0;
-		for (const pr of pairRows) {
-			if (pr.pair.ourWallet !== wallet || !bothComplete(pr.pair)) continue;
-			invalidRows += pr.invalid;
-			for (const row of pr.rows) {
-				const prior = existing?.get(`${row.targetWallet}|${row.market}`);
-				if (!prior || prior.rowHash !== row.rowHash) rows.push(row);
-			}
-		}
-
-		let complete = false;
-		let reason: string | null = null;
-		if (gammaFailed) {
-			reason = "gamma_unavailable";
-		} else if (!tickHealthy) {
-			reason = "peer_walk_incomplete";
-		} else if (!walk.backfillDoneAfter && walk.backfillCursorAfter !== null) {
-			reason = `${BACKFILL_PENDING_PREFIX}${walk.backfillCursorAfter}`;
-		} else {
-			complete = true;
-		}
-		const changedLegs = legUpserts.length + legSettleUpdates.length;
-		const run = finishRun(complete, reason, changedLegs, rows.length);
-		try {
-			await deps.store.writeWallet({
-				run,
-				runId,
-				walletAddress: wallet,
-				legUpserts,
-				legSettleUpdates,
-				legDeletes,
-				rows,
-			});
-		} catch (err) {
-			// One wallet's failed write (22003, FK race, 57014) must not abort the tick.
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-					phase: "write_failed",
-					wallet,
-					...safeErrorDimensions(err),
-				},
-				"market-delta wallet write failed",
-			);
-			const failed = finishRun(false, "write_failed", 0, 0);
-			try {
-				await deps.store.writeRunOnly(failed);
-			} catch (runErr) {
-				log.warn(
-					{
-						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-						phase: "write_failed_run_unrecorded",
-						wallet,
-						...safeErrorDimensions(runErr),
-					},
-					"market-delta failed-run record write failed",
-				);
-			}
-			results.push(summary(failed));
-			continue;
-		}
-		results.push({ ...summary(run), invalidRows });
-		try {
-			await deps.store.deleteExpiredLegs(
-				wallet,
-				startedAtMs - limits.legRetentionMs,
-			);
-		} catch (err) {
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-					phase: "retention_failed",
-					...safeErrorDimensions(err),
-				},
-				"market-delta leg retention failed",
-			);
-		}
-	}
-
-	for (const r of results) {
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-				phase: "wallet",
-				run_id: r.runId,
-				wallet: r.wallet,
-				complete: r.complete,
-				reason: r.reason,
-				pages: r.pages,
-				changed_legs: r.changedLegs,
-				changed_rows: r.changedRows,
-				stuck_events: r.stuckEvents,
-				invalid_rows: r.invalidRows ?? 0,
-				duration_ms: r.durationMs,
-			},
-			"market-delta wallet refresh",
-		);
-	}
-	log.info(
-		{
-			event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-			phase: "tick",
-			wallets: results.length,
-			complete_wallets: results.filter((r) => r.complete).length,
-			gamma_calls: gammaCalls,
-			duration_ms: clock() - startedAtMs,
-		},
-		"market-delta tick finished",
-	);
-	return { skipped: null, wallets: results, gammaCalls };
-
-	function summary(run: RunRecord): WalletRefreshResult {
-		return {
-			runId: run.id,
-			wallet: run.walletAddress,
-			complete: run.complete,
-			reason: run.reason,
-			pages: run.pages,
-			changedLegs: run.changedLegs,
-			changedRows: run.changedRows,
-			stuckEvents: run.stuckEvents,
-			durationMs: run.endedAtMs - run.startedAtMs,
-		};
 	}
 }
 

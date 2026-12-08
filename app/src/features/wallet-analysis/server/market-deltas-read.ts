@@ -232,6 +232,12 @@ type RawRunRow = {
 	role: "ours" | "target";
 	run_id: string | null;
 	ended_at: Date | string | null;
+	/** The newest run of the wallet in any state; absent in older callers. */
+	attempt_id?: string | null;
+	attempt_started_at?: Date | string | null;
+	attempt_ended_at?: Date | string | null;
+	attempt_complete?: boolean | null;
+	attempt_reason?: string | null;
 };
 
 /** Pure: the freshness of the wallet walks behind the rows. The OLDEST newest-complete run decides. */
@@ -263,6 +269,22 @@ export function composeMarketDeltasFreshness(
 		oldestMs === null
 			? null
 			: Math.max(0, Math.round((now.getTime() - oldestMs) / 1000));
+	const attempts = runs.flatMap((run) =>
+		run.attempt_id != null && run.attempt_started_at != null
+			? [
+					{
+						wallet_address: run.wallet_address,
+						role: run.role,
+						run_id: run.attempt_id,
+						started_at: toIso(run.attempt_started_at),
+						ended_at:
+							run.attempt_ended_at == null ? null : toIso(run.attempt_ended_at),
+						complete: run.attempt_complete === true,
+						reason: run.attempt_reason ?? null,
+					},
+				]
+			: [],
+	);
 	return {
 		calculator_version: POLY_MARKET_DELTAS_CALCULATOR_VERSION,
 		status: neverRun
@@ -274,6 +296,7 @@ export function composeMarketDeltasFreshness(
 		max_age_seconds: POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS,
 		age_seconds: ageSeconds,
 		runs: complete,
+		attempts,
 	};
 }
 
@@ -416,14 +439,19 @@ function legsSelect(
 		markets.map((market) => sql`${market}`),
 		sql`, `,
 	);
+	// Title, outcome and settle price come from the ONE per-condition resolution truth
+	// (`poly_market_resolutions`, aligned arrays); the leg holds only its own typed inputs.
 	return sql`
-		SELECT wallet_address, condition_id, token_id, status, event_slug,
-			payload->>'title' AS title, payload->>'outcome' AS outcome,
-			payload->>'total_cost_usdc' AS cost, settle_price::text AS settle_price
-		FROM poly_public_position_legs
-		WHERE wallet_address IN (${walletList})
-			AND (event_slug IN (${marketList})
-				OR (coalesce(event_slug, '') = '' AND condition_id IN (${marketList})))
+		SELECT l.wallet_address, l.condition_id, l.token_id, l.status, l.event_slug,
+			r.title AS title,
+			r.outcomes[array_position(r.token_ids, l.token_id)] AS outcome,
+			l.total_cost_usdc::text AS cost,
+			r.payouts[array_position(r.token_ids, l.token_id)]::text AS settle_price
+		FROM poly_public_position_legs l
+		LEFT JOIN poly_market_resolutions r ON r.condition_id = l.condition_id
+		WHERE l.wallet_address IN (${walletList})
+			AND (l.event_slug IN (${marketList})
+				OR (coalesce(l.event_slug, '') = '' AND l.condition_id IN (${marketList})))
 	`;
 }
 
@@ -438,6 +466,9 @@ export function marketDeltaRunsSelect(
 	targetWallet: string | undefined,
 ): SQL {
 	const where = baseWhere(accountId, window, targetWallet);
+	// With no saved row for the account at all, the wallets are the account's own active pair
+	// (live funder and enabled targets), so a writer that never completed a walk still shows why.
+	// Under RLS a delegated reader sees no such wallet, and the list stays as before.
 	return sql`
 		WITH wallets AS (
 			SELECT DISTINCT our_wallet AS wallet_address, 'ours'::text AS role
@@ -447,8 +478,27 @@ export function marketDeltaRunsSelect(
 			SELECT DISTINCT target_wallet, 'target'::text
 			FROM poly_market_delta_rows
 			WHERE ${where}
+			UNION
+			SELECT lower(c.funder_address), 'ours'::text
+			FROM poly_wallet_connections c
+			WHERE c.billing_account_id = ${accountId}
+				AND c.kind = 'privy_live'
+				AND c.revoked_at IS NULL
+				AND c.funder_address IS NOT NULL
+				AND NOT EXISTS (
+					SELECT 1 FROM poly_market_delta_rows x WHERE x.billing_account_id = ${accountId})
+			UNION
+			SELECT lower(t.target_wallet), 'target'::text
+			FROM poly_copy_trade_targets t
+			WHERE t.billing_account_id = ${accountId}
+				AND t.disabled_at IS NULL
+				AND NOT EXISTS (
+					SELECT 1 FROM poly_market_delta_rows x WHERE x.billing_account_id = ${accountId})
 		)
-		SELECT w.wallet_address, w.role, r.id AS run_id, r.ended_at
+		SELECT w.wallet_address, w.role, r.id AS run_id, r.ended_at,
+			a.id AS attempt_id, a.started_at AS attempt_started_at,
+			a.ended_at AS attempt_ended_at, a.complete AS attempt_complete,
+			a.reason AS attempt_reason
 		FROM wallets w
 		LEFT JOIN LATERAL (
 			SELECT id, ended_at FROM poly_market_delta_runs
@@ -459,6 +509,13 @@ export function marketDeltaRunsSelect(
 			ORDER BY started_at DESC
 			LIMIT 1
 		) r ON true
+		LEFT JOIN LATERAL (
+			SELECT id, started_at, ended_at, complete, reason FROM poly_market_delta_runs
+			WHERE wallet_address = w.wallet_address
+				AND calculator_version = ${POLY_MARKET_DELTAS_CALCULATOR_VERSION}
+			ORDER BY started_at DESC
+			LIMIT 1
+		) a ON true
 		ORDER BY w.role, w.wallet_address
 	`;
 }

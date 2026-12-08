@@ -4,13 +4,38 @@
 /**
  * Module: `@cogni/db-schema/market-delta`
  * Purpose: Saved inputs and results of the one market-delta calculator (`summarizeMarketDeltaV2`):
- *   the public Data API v2 legs of both wallets, one row per finished market and
- *   copy pair, and one run row per wallet walk (story.5031, design atom `market-delta-contract`).
+ *   the public resolved-book legs of both wallets, the one per-condition resolution truth, one
+ *   row per finished market and copy pair, and one run row per wallet walk (story.5031,
+ *   design atom `market-delta-contract`).
  * Scope: Schema only. The hourly writer (S2) and the account read capability (S3) live in the app.
+ * Data classes (poly-database-expert): each table below names its class, retention and size.
+ *   | table                       | class        | retention                                                        | measured size |
+ *   | poly_public_position_legs   | fact         | by reference: kept while a delta row of ANY version names its    | 865 B/row     |
+ *   |                             | (public)     | (wallet, market); a leg expires only after 3 consecutive         | (453 heap +   |
+ *   |                             |              | complete absences, or unreferenced on a market whose event       | 410 index)    |
+ *   |                             |              | closed 7+ days ago. Never by age alone.                          |               |
+ *   | poly_market_resolutions     | fact         | by reference: kept while a leg of that condition exists          | 675 B/row     |
+ *   | poly_market_delta_rows      | read model   | current version kept; an older version expires 30 days after the | 1,212 B/row   |
+ *   |                             |              | current version has the same (pair, market) row                  |               |
+ *   | poly_market_delta_runs      | lineage      | 14 days, except the newest complete run and the newest           | 295 B/row     |
+ *   |                             | (internal)   | backfill-pending run of each wallet                              |               |
  * Invariants:
- *   - PUBLIC_LEGS_HAVE_NO_RLS: `poly_public_position_legs` holds public market data of
- *     any wallet, in the same family as `poly_trader_*`. Only the writer and the S3
- *     capability read it.
+ *   - ONE_OWNER_PER_FACT: `poly_public_position_legs` is the ONE table of public CLOSED and
+ *     REDEEMABLE position facts. The observation writer reads the OPEN book only (never
+ *     `status=CLOSED`, value-floored, 5,000-row cap) and keeps its `poly_trader_*` tables. No
+ *     reader joins the two.
+ *   - ONE_RESOLUTION_TRUTH: `poly_market_resolutions` holds Gamma's payout per token, once per
+ *     condition. A leg joins it on `condition_id`. A per-condition fact is never copied onto a leg.
+ *   - NO_RAW_PAYLOAD: a leg holds the typed calculator inputs and `payload_hash`, never the vendor
+ *     row. The typed inputs are enough to rebuild a row at any later `calculator_version`.
+ *   - NO_SILENT_DELETE: a complete walk that no longer returns a leg only sets `absent_since` and
+ *     counts `absent_runs`. The leg keeps counting. It is dropped after 3 consecutive complete
+ *     absences, and every run logs the counts.
+ *   - WRITE_ON_CHANGE: an unchanged leg, resolution or row is not rewritten, so
+ *     `last_seen_run_id` is the run that last WROTE the leg, not the last walk that read it.
+ *   - PUBLIC_LEGS_HAVE_NO_RLS: `poly_public_position_legs` and `poly_market_resolutions` hold
+ *     public market data of any wallet, in the same family as `poly_trader_*`. Only the writer and
+ *     the S3 capability read them.
  *   - ROWS_ARE_PRIVATE: which target a tenant copies is private, so `poly_market_delta_rows`
  *     is ENABLE + FORCE RLS: the `tenant_isolation` owner policy plus an add-only FOR SELECT
  *     delegated policy on the live predicate `agent_has_scope(.., 'account:read')`
@@ -29,13 +54,14 @@ import {
 	type AnyPgColumn,
 	boolean,
 	check,
+	doublePrecision,
 	index,
 	integer,
-	jsonb,
 	numeric,
 	pgPolicy,
 	pgTable,
 	primaryKey,
+	smallint,
 	text,
 	timestamp,
 	uuid,
@@ -53,8 +79,10 @@ function ownsAccount(column: AnyPgColumn) {
 }
 
 /**
- * The latest Data API v2 position row of each wallet leg (condition x token x status), its raw
- * payload and hash, and the Gamma settle price and `closedTime` of its condition. Public data.
+ * Data class: fact (public). The typed calculator inputs of each Data API v2 resolved-book leg
+ * (condition x token x status) of a wallet, and its absence tombstone. The vendor row is NOT
+ * stored: the typed columns and `payload_hash` are what the calculator and any reader use.
+ * The Gamma settle price lives once per condition in `poly_market_resolutions`.
  */
 export const polyPublicPositionLegs = pgTable(
 	"poly_public_position_legs",
@@ -70,20 +98,29 @@ export const polyPublicPositionLegs = pgTable(
 		eventSlug: text("event_slug"),
 		/** The row's own `last_event_at`; selects the leg for a refresh window. */
 		lastEventAt: timestamp("last_event_at", { withTimezone: true }),
-		/** The raw Data API v2 row. */
-		payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
-		/** Hash of the canonical payload; an unchanged hash skips the write. */
+
+		/** Typed calculator inputs. Doubles round-trip the vendor JSON numbers exactly. */
+		avgPrice: doublePrecision("avg_price").notNull(),
+		totalSize: doublePrecision("total_size").notNull(),
+		currentSize: doublePrecision("current_size").notNull(),
+		totalCostUsdc: doublePrecision("total_cost_usdc").notNull(),
+		/** Null when the vendor sent none. */
+		entryFeesUsdc: doublePrecision("entry_fees_usdc"),
+		realizedPnl: doublePrecision("realized_pnl").notNull(),
+		/** Null when the vendor sent none. */
+		percentRealizedPnl: doublePrecision("percent_realized_pnl"),
+
+		/** Hash of the canonical typed inputs; an unchanged hash skips the write. */
 		payloadHash: text("payload_hash").notNull(),
-		/** Gamma final `outcomePrices` payout per share of this token; null until resolved. */
-		settlePrice: numeric("settle_price", { precision: 20, scale: 10 }),
-		/** Gamma `closedTime` of the condition; null until closed. */
-		closedTime: timestamp("closed_time", { withTimezone: true }),
-		/** Gamma `events[0].closed` of the condition's event; null until Gamma has been asked. */
-		eventClosed: boolean("event_closed"),
-		/** Gamma event `closedTime`; null while the event is open or not asked. */
-		eventClosedTime: timestamp("event_closed_time", { withTimezone: true }),
-		/** The wallet walk that last read this leg (`poly_market_delta_runs.id`). */
-		runId: uuid("run_id").notNull(),
+		/**
+		 * The run that last WROTE this leg (insert, input change, tombstone start or end). A walk
+		 * that returns an unchanged leg does not rewrite it (write on change).
+		 */
+		lastSeenRunId: uuid("last_seen_run_id").notNull(),
+		/** Set by the first complete walk of this leg's status and window that did not return it. */
+		absentSince: timestamp("absent_since", { withTimezone: true }),
+		/** Consecutive complete walks that did not return it. The leg is dropped at 3. */
+		absentRuns: smallint("absent_runs").notNull().default(0),
 		createdAt: timestamp("created_at", { withTimezone: true })
 			.notNull()
 			.defaultNow(),
@@ -100,7 +137,7 @@ export const polyPublicPositionLegs = pgTable(
 				table.status,
 			],
 		}),
-		/** A complete walk of one status and window removes the legs it no longer returns. */
+		/** A complete walk of one status and window compares the legs it returns with these. */
 		index("poly_public_position_legs_wallet_status_event_idx").on(
 			table.walletAddress,
 			table.status,
@@ -111,8 +148,8 @@ export const polyPublicPositionLegs = pgTable(
 			table.walletAddress,
 			table.eventSlug,
 		),
-		/** Retention: legs older than 35 days after their market closed. */
-		index("poly_public_position_legs_closed_time_idx").on(table.closedTime),
+		/** The join to `poly_market_resolutions`, and its by-reference retention probe. */
+		index("poly_public_position_legs_condition_idx").on(table.conditionId),
 		check(
 			"poly_public_position_legs_wallet_shape",
 			sql`${table.walletAddress} ~ '^0x[0-9a-f]{40}$'`,
@@ -126,13 +163,71 @@ export const polyPublicPositionLegs = pgTable(
 			sql`${table.status} IN ('CLOSED','REDEEMABLE')`,
 		),
 		check(
-			"poly_public_position_legs_settle_range",
-			sql`${table.settlePrice} IS NULL OR (${table.settlePrice} >= 0 AND ${table.settlePrice} <= 1)`,
+			"poly_public_position_legs_absent_check",
+			sql`${table.absentRuns} >= 0 AND (${table.absentRuns} = 0) = (${table.absentSince} IS NULL)`,
 		),
 	],
 );
 
-/** One wallet walk of the hourly writer. Internal; service role writes it. */
+/**
+ * Data class: fact (public). Gamma's resolution of one closed condition: the payout per share of
+ * each token, the closing times and the event state. The ONE per-condition resolution truth: a leg
+ * joins it on `condition_id`, and no per-condition fact is copied onto a leg. A row exists only for
+ * a condition Gamma returned as closed and final (`resolutionFromGamma`); an unresolved condition
+ * has no row. The event fields come in the same Gamma payload and are monotonic (an event that
+ * closed stays closed); the calculator reads them as `any closed` and `max closedTime` over the
+ * conditions of one market.
+ */
+export const polyMarketResolutions = pgTable(
+	"poly_market_resolutions",
+	{
+		/** Lowercased, as Gamma returns it. */
+		conditionId: text("condition_id").primaryKey(),
+		/** Gamma `events[0].slug`; the market key (fidelity unit). */
+		eventSlug: text("event_slug"),
+		/** Gamma `events[0].id`; the key of the stuck-event OPEN read. */
+		eventId: text("event_id"),
+		/** Gamma market `question`; display only. */
+		title: text("title"),
+		/** Gamma `clobTokenIds`. */
+		tokenIds: text("token_ids").array().notNull(),
+		/** Gamma `outcomes`, aligned with `token_ids`; display only. */
+		outcomes: text("outcomes").array(),
+		/** Final Gamma `outcomePrices`, aligned with `token_ids`: the payout per share. */
+		payouts: doublePrecision("payouts").array().notNull(),
+		/** Gamma market `closedTime`. */
+		closedTime: timestamp("closed_time", { withTimezone: true }).notNull(),
+		/** Gamma `events[0].closed`; null when Gamma sent no event. */
+		eventClosed: boolean("event_closed"),
+		/** Gamma event `closedTime`; null while the event is open or the time is unparsable. */
+		eventClosedTime: timestamp("event_closed_time", { withTimezone: true }),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		updatedAt: timestamp("updated_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(table) => [
+		check(
+			"poly_market_resolutions_condition_lower",
+			sql`${table.conditionId} = lower(${table.conditionId})`,
+		),
+		check(
+			"poly_market_resolutions_payouts_check",
+			sql`cardinality(${table.tokenIds}) >= 1
+        AND cardinality(${table.tokenIds}) = cardinality(${table.payouts})
+        AND (${table.outcomes} IS NULL OR cardinality(${table.outcomes}) = cardinality(${table.tokenIds}))
+        AND 0 <= ALL (${table.payouts}) AND 1 >= ALL (${table.payouts})`,
+		),
+	],
+);
+
+/**
+ * Data class: lineage (internal). One wallet walk of the hourly writer. Service role writes it.
+ * Retention 14 days, except the newest complete run and the newest backfill-pending run of each
+ * wallet (the freshness reading and the backfill resume point).
+ */
 export const polyMarketDeltaRuns = pgTable(
 	"poly_market_delta_runs",
 	{
@@ -158,6 +253,12 @@ export const polyMarketDeltaRuns = pgTable(
 		changedRows: integer("changed_rows").notNull().default(0),
 		/** Markets that finished by the 24 h stuck-event fallback in this run. */
 		stuckEvents: integer("stuck_events").notNull().default(0),
+		/** Legs this run newly marked absent (a complete walk did not return them). */
+		tombstonedLegs: integer("tombstoned_legs").notNull().default(0),
+		/** Legs that are absent after this run (still counting, not yet dropped). */
+		absentLegs: integer("absent_legs").notNull().default(0),
+		/** Legs this run dropped after 3 consecutive complete absences. */
+		droppedLegs: integer("dropped_legs").notNull().default(0),
 	},
 	(table) => [
 		/** Run freshness: the newest complete run of a wallet. */
@@ -172,7 +273,8 @@ export const polyMarketDeltaRuns = pgTable(
 		),
 		check(
 			"poly_market_delta_runs_counts_check",
-			sql`${table.pages} >= 0 AND ${table.requests} >= 0 AND ${table.changedLegs} >= 0 AND ${table.changedRows} >= 0 AND ${table.stuckEvents} >= 0`,
+			sql`${table.pages} >= 0 AND ${table.requests} >= 0 AND ${table.changedLegs} >= 0 AND ${table.changedRows} >= 0 AND ${table.stuckEvents} >= 0
+        AND ${table.tombstonedLegs} >= 0 AND ${table.absentLegs} >= 0 AND ${table.droppedLegs} >= 0`,
 		),
 		check(
 			"poly_market_delta_runs_window_check",
@@ -182,8 +284,11 @@ export const polyMarketDeltaRuns = pgTable(
 );
 
 /**
- * One row per finished market of one (our wallet, target wallet) pair and calculator
- * version: cost, P&L, return and fees of each side, and the gap.
+ * Data class: read model (private). One row per finished market of one (our wallet, target
+ * wallet) pair and calculator version: cost, P&L, return and fees of each side, and the gap.
+ * Rebuildable: a new `calculator_version` recomputes every market from the retained legs and
+ * resolutions. The current version is kept; an older version expires 30 days after the current
+ * version holds the same (pair, market) row.
  */
 export const polyMarketDeltaRows = pgTable(
 	"poly_market_delta_rows",
@@ -269,7 +374,12 @@ export const polyMarketDeltaRows = pgTable(
 			table.absGapPct.desc(),
 			table.market,
 		),
-		index("poly_market_delta_rows_run_idx").on(table.runId),
+		/** The rows that reference a wallet's legs (by-reference leg retention), either side. */
+		index("poly_market_delta_rows_market_idx").on(
+			table.market,
+			table.ourWallet,
+			table.targetWallet,
+		),
 		check(
 			"poly_market_delta_rows_wallet_shape",
 			sql`${table.ourWallet} ~ '^0x[0-9a-f]{40}$' AND ${table.targetWallet} ~ '^0x[0-9a-f]{40}$'`,

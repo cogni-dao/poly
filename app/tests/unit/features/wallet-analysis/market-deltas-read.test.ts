@@ -162,6 +162,61 @@ describe("composeMarketDeltasFreshness", () => {
 	});
 });
 
+describe("freshness attempts (a stuck or failing writer shows without logs)", () => {
+	const ATTEMPT_RUN = "00000000-0000-4000-8000-0000000000a1";
+
+	it("lists the newest run of each wallet in any state, and a never-completed wallet stays never_run", () => {
+		const f = composeMarketDeltasFreshness(
+			[
+				{
+					wallet_address: TARGET,
+					role: "target",
+					run_id: null,
+					ended_at: null,
+					attempt_id: ATTEMPT_RUN,
+					attempt_started_at: new Date(NOW.getTime() - 20 * 60_000),
+					attempt_ended_at: null,
+					attempt_complete: false,
+					attempt_reason: "running",
+				},
+				{
+					wallet_address: OURS,
+					role: "ours",
+					run_id: null,
+					ended_at: null,
+					attempt_id: null,
+				},
+			],
+			NOW,
+		);
+		expect(f.status).toBe("never_run");
+		expect(f.runs).toEqual([]);
+		expect(f.attempts).toEqual([
+			{
+				wallet_address: TARGET,
+				role: "target",
+				run_id: ATTEMPT_RUN,
+				started_at: "2026-12-06T11:40:00.000Z",
+				ended_at: null,
+				complete: false,
+				reason: "running",
+			},
+		]);
+	});
+
+	it("selects the account's own active pair wallets only while the account has no saved row, and the latest run in any state", () => {
+		const text = rendered(
+			marketDeltaRunsSelect(ACCOUNT, WINDOW, undefined),
+		).sql;
+		expect(text).toContain("FROM poly_wallet_connections c");
+		expect(text).toContain("FROM poly_copy_trade_targets t");
+		expect(text.match(/NOT EXISTS \(\s*SELECT 1 FROM poly_market_delta_rows x/g)).toHaveLength(2);
+		// The attempt is the newest run whatever its state: no `complete` filter on that join.
+		const attempt = text.slice(text.indexOf("a.id AS attempt_id"));
+		expect(attempt).toContain("ORDER BY started_at DESC");
+	});
+});
+
 describe("marketDeltaWindow", () => {
 	it("derives a half-open window ending now from the interval", () => {
 		expect(marketDeltaWindow({ interval: "1W" }, NOW)).toEqual({

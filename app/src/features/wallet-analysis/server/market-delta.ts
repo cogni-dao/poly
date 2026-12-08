@@ -231,6 +231,10 @@ export interface GammaMarketLike {
   outcomePrices?: readonly (string | number)[] | string | null | undefined;
   /** Present on V2 markets; anything but `resolved` is not final. */
   resolutionStatus?: string | null | undefined;
+  /** Display only: the market question. */
+  question?: string | null | undefined;
+  /** Display only: array, or the JSON-encoded string Gamma returns; aligned with `clobTokenIds`. */
+  outcomes?: readonly string[] | string | null | undefined;
 }
 
 /** A market's payouts must sum to 1 within this slack, or the prices are not final. */
@@ -295,6 +299,27 @@ export function resolutionFromGamma(market: GammaMarketLike): ConditionResolutio
   }
   if (Math.abs(sum - 1) > SETTLE_SUM_TOLERANCE) return null;
   return { closedAtMs, settlePriceByToken };
+}
+
+/**
+ * The ordered token ids of a Gamma market and its outcome labels (display only), exactly as
+ * Gamma lists them. `resolutionFromGamma` keys payouts by token; this keeps the order that the
+ * stored `poly_market_resolutions` arrays need.
+ */
+export function gammaTokenLists(market: GammaMarketLike): {
+  tokenIds: string[];
+  outcomes: string[] | null;
+} | null {
+  const tokens = decodeList(market.clobTokenIds);
+  if (!tokens || tokens.length === 0 || tokens.some((t) => typeof t !== "string" || t === "")) {
+    return null;
+  }
+  const labels = decodeList(market.outcomes);
+  const outcomes =
+    labels && labels.length === tokens.length && labels.every((l) => typeof l === "string")
+      ? (labels as string[])
+      : null;
+  return { tokenIds: tokens as string[], outcomes };
 }
 
 /** What Gamma says about one event (the market grain). */

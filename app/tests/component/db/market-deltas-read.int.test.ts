@@ -20,6 +20,7 @@ import { randomUUID } from "node:crypto";
 import {
 	polyMarketDeltaRows,
 	polyMarketDeltaRuns,
+	polyMarketResolutions,
 	polyPublicPositionLegs,
 } from "@cogni/db-schema/market-delta";
 import {
@@ -287,23 +288,41 @@ describe("poly.account.market-deltas.v1 over saved rows", () => {
 			run(RUN_B, WALLET_B, 3 * HOUR),
 			run(RUN_TARGET_B, TARGET_1, 3 * HOUR),
 		]);
-		const leg = (wallet: string, n: number, title: string, cost: number) => ({
+		const leg = (wallet: string, n: number, cost: number) => ({
 			walletAddress: wallet,
 			conditionId: `0x${tag}${n}`,
 			tokenId: `${tag}${n}`,
 			status: "REDEEMABLE",
 			eventSlug: markets.entered[0] as string,
-			payload: { title, outcome: "Nemiga", total_cost_usdc: cost },
+			avgPrice: 0.24,
+			totalSize: 5,
+			currentSize: 5,
+			totalCostUsdc: cost,
+			realizedPnl: 0,
 			payloadHash: `h${n}`,
-			settlePrice: "0",
-			runId: RUN_A,
+			lastSeenRunId: RUN_A,
+		});
+		// Title, outcome and settle price come from the one per-condition resolution truth.
+		const resolution = (n: number, title: string) => ({
+			conditionId: `0x${tag}${n}`,
+			eventSlug: markets.entered[0] as string,
+			title,
+			tokenIds: [`${tag}${n}`, `${tag}${n}9`],
+			outcomes: ["Nemiga", "Other"],
+			payouts: [0, 1],
+			closedTime: new Date(NOW - DAY),
+			eventClosed: true,
+			eventClosedTime: new Date(NOW - DAY),
 		});
 		await seed
-			.insert(polyPublicPositionLegs)
+			.insert(polyMarketResolutions)
 			.values([
-				leg(WALLET_A, 1, "CS2: TS7 vs Nemi1 - Map 1", 1.2),
-				leg(TARGET_1, 2, "CS2: TS7 vs Nemi1 - Match Winner", 41_000),
+				resolution(1, "CS2: TS7 vs Nemi1 - Map 1"),
+				resolution(2, "CS2: TS7 vs Nemi1 - Match Winner"),
 			]);
+		await seed
+			.insert(polyPublicPositionLegs)
+			.values([leg(WALLET_A, 1, 1.2), leg(TARGET_1, 2, 41_000)]);
 	});
 
 	afterAll(async () => {
@@ -318,6 +337,9 @@ describe("poly.account.market-deltas.v1 over saved rows", () => {
 		await seed
 			.delete(polyPublicPositionLegs)
 			.where(inArray(polyPublicPositionLegs.walletAddress, wallets));
+		await seed
+			.delete(polyMarketResolutions)
+			.where(inArray(polyMarketResolutions.conditionId, [`0x${tag}1`, `0x${tag}2`]));
 		await seed
 			.delete(polyMarketDeltaRuns)
 			.where(inArray(polyMarketDeltaRuns.walletAddress, wallets));

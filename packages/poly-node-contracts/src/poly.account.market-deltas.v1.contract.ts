@@ -176,6 +176,22 @@ export const PolyMarketDeltaRunSchema = z.object({
 	ended_at: IsoTimestampSchema,
 });
 
+/**
+ * The newest run of a wallet in ANY state: a run that is still `running`, ended incomplete
+ * (`reason`: `page_cap`, `rate_limited`, `gamma_partial:<n>`, `tick_error`, `abandoned`, ...) or
+ * completed. It makes a stuck or failing writer visible through the capability, without logs.
+ */
+export const PolyMarketDeltaAttemptSchema = z.object({
+	wallet_address: PolyAddressSchema,
+	role: z.enum(["ours", "target"]),
+	run_id: z.string().uuid(),
+	started_at: IsoTimestampSchema,
+	/** Null while the run is open. */
+	ended_at: IsoTimestampSchema.nullable(),
+	complete: z.boolean(),
+	reason: z.string().nullable(),
+});
+
 export const PolyMarketDeltasFreshnessSchema = z.object({
 	calculator_version: z.literal(POLY_MARKET_DELTAS_CALCULATOR_VERSION),
 	/** `never_run`: some wallet has no complete run; `stale`: the oldest complete run is too old. */
@@ -184,6 +200,12 @@ export const PolyMarketDeltasFreshnessSchema = z.object({
 	/** Age of the OLDEST newest-complete run across the wallets in scope; null when never run. */
 	age_seconds: z.number().nonnegative().nullable(),
 	runs: z.array(PolyMarketDeltaRunSchema),
+	/**
+	 * The newest run of each wallet in scope in any state (see `PolyMarketDeltaAttemptSchema`).
+	 * With no saved rows the wallets are the account's own active pair wallets, so a writer that
+	 * never completed a walk still shows why.
+	 */
+	attempts: z.array(PolyMarketDeltaAttemptSchema).optional(),
 });
 
 export const PolyAccountMarketDeltasResponseSchema = z.object({

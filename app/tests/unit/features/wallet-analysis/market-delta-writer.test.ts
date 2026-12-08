@@ -4,8 +4,11 @@
 /**
  * Hourly market-delta writer (story.5031 S2, task.1791071009) at its seams: a fake Data API,
  * a fake Gamma and an in-memory store that applies writes the way the Postgres store does.
- * Pins: complete vs incomplete walk, hash-skip, stale-leg removal, the stuck-event fallback
- * read through `event_id` + OPEN status, batching of Gamma, the backfill resume marker, and
+ * Pins: complete vs incomplete walk, hash-skip, the absence tombstone (3 complete absences
+ * before a drop, the leg keeps counting), the stuck-event fallback read through `event_id` +
+ * OPEN status, batching of Gamma newest first, the one per-condition resolution store, the
+ * run row written BEFORE the walk and closed after it (also when a tick throws), a bounded
+ * first run over a large book, the calculator-version rebuild, the backfill resume marker, and
  * that no store call is open while an HTTP call runs.
  */
 import { describe, expect, it } from "vitest";
@@ -18,13 +21,14 @@ import {
 } from "@/features/wallet-analysis/server/market-delta-writer";
 import {
 	type ExistingRowState,
-	type LegUpsert,
 	legKey,
 	type MarketDeltaPair,
 	type MarketDeltaStore,
+	type RetentionParams,
 	type RowUpsert,
 	type RunRecord,
-	type StoredLegWithPayload,
+	type StoredLeg,
+	type StoredResolution,
 } from "@/features/wallet-analysis/server/market-delta-writer-store";
 
 const NOW = Date.parse("2026-12-05T00:00:00.000Z");
@@ -124,14 +128,21 @@ function gammaMarket(
 
 /** In-memory store that applies a wallet write the way the Postgres store does. */
 class FakeStore implements MarketDeltaStore {
-	legs = new Map<string, StoredLegWithPayload & { wallet: string }>();
+	legs = new Map<string, StoredLeg & { wallet: string }>();
+	resolutions = new Map<string, StoredResolution>();
+	/** Keyed `our|target|market|version`. */
 	rows = new Map<string, RowUpsert>();
+	/** One entry per run id: `openRun` adds it, the close replaces it. */
 	runs: RunRecord[] = [];
 	pairs: MarketDeltaPair[] = [PAIR];
 	active = 0;
 	writes = 0;
+	resolutionWrites = 0;
+	retainCalls: RetentionParams[] = [];
 	/** Wallets whose `writeWallet` throws, the way a 22003 or a 57014 does. */
 	failWriteFor = new Set<string>();
+	/** Makes `loadResolutions` throw, the way a store outage mid-tick does. */
+	failLoadResolutions = false;
 	private async call<R>(fn: () => R): Promise<R> {
 		this.active += 1;
 		try {
@@ -140,6 +151,14 @@ class FakeStore implements MarketDeltaStore {
 		} finally {
 			this.active -= 1;
 		}
+	}
+	private putRun(run: RunRecord) {
+		const i = this.runs.findIndex((r) => r.id === run.id);
+		if (i >= 0) this.runs[i] = run;
+		else this.runs.push(run);
+	}
+	rowKey(r: RowUpsert) {
+		return `${r.ourWallet}|${r.targetWallet}|${r.market}|${r.calculatorVersion}`;
 	}
 	listPairs() {
 		return this.call(() => this.pairs);
@@ -157,7 +176,7 @@ class FakeStore implements MarketDeltaStore {
 				.filter(
 					(r) =>
 						r.walletAddress === wallet &&
-						(r.complete || r.reason?.startsWith("backfill_pending:")),
+						(r.complete || r.reason?.startsWith("backfill_")),
 				)
 				.sort((a, b) => b.startedAtMs - a.startedAtMs);
 			return mine[0]
@@ -165,7 +184,10 @@ class FakeStore implements MarketDeltaStore {
 				: null;
 		});
 	}
-	loadStoredLegStates(
+	openRun(run: RunRecord) {
+		return this.call(() => this.putRun(run));
+	}
+	loadLegs(
 		wallet: string,
 		status: "CLOSED" | "REDEEMABLE",
 		startSec: number,
@@ -187,14 +209,14 @@ class FakeStore implements MarketDeltaStore {
 			[
 				...new Set(
 					[...this.legs.values()]
-						.filter(
-							(l) =>
-								l.wallet === wallet &&
-								(l.lastEventAtMs ?? 0) >= sinceMs &&
-								(l.settlePrice === null ||
-									l.closedTimeMs === null ||
-									(l.eventSlug !== null && l.eventClosed !== true)),
-						)
+						.filter((l) => {
+							if (l.wallet !== wallet || (l.lastEventAtMs ?? 0) < sinceMs)
+								return false;
+							const r = this.resolutions.get(l.conditionId);
+							return (
+								!r || (l.eventSlug !== null && r.eventClosed !== true)
+							);
+						})
 						.map((l) => l.eventSlug ?? l.conditionId),
 				),
 			].slice(0, limit),
@@ -208,10 +230,27 @@ class FakeStore implements MarketDeltaStore {
 			),
 		);
 	}
+	loadResolutions(ids: readonly string[]) {
+		return this.call(() => {
+			if (this.failLoadResolutions) throw new Error("store down");
+			return ids.flatMap((id) => {
+				const r = this.resolutions.get(id);
+				return r ? [r] : [];
+			});
+		});
+	}
+	upsertResolutions(rows: readonly StoredResolution[]) {
+		return this.call(() => {
+			this.resolutionWrites += rows.length;
+			for (const r of rows) this.resolutions.set(r.conditionId, r);
+		});
+	}
 	loadExistingRows(ourWallet: string): Promise<readonly ExistingRowState[]> {
 		return this.call(() =>
 			[...this.rows.values()]
-				.filter((r) => r.ourWallet === ourWallet)
+				.filter(
+					(r) => r.ourWallet === ourWallet && r.calculatorVersion === 2,
+				)
 				.map((r) => ({
 					targetWallet: r.targetWallet,
 					market: r.market,
@@ -220,38 +259,74 @@ class FakeStore implements MarketDeltaStore {
 				})),
 		);
 	}
+	loadRebuildMarkets(ourWallet: string, version: number, limit: number) {
+		return this.call(() => {
+			const all = [...this.rows.values()];
+			return [
+				...new Set(
+					all
+						.filter(
+							(r) =>
+								r.ourWallet === ourWallet &&
+								r.calculatorVersion < version &&
+								!all.some(
+									(n) =>
+										n.ourWallet === r.ourWallet &&
+										n.targetWallet === r.targetWallet &&
+										n.market === r.market &&
+										n.calculatorVersion === version,
+								),
+						)
+						.map((r) => r.market),
+				),
+			].slice(0, limit);
+		});
+	}
 	writeWallet(write: Parameters<MarketDeltaStore["writeWallet"]>[0]) {
 		return this.call(() => {
 			if (this.failWriteFor.has(write.walletAddress)) {
 				throw new Error("numeric field overflow");
 			}
 			this.writes += 1;
-			const put = (l: LegUpsert) =>
+			for (const l of write.legUpserts) {
 				this.legs.set(legKey(l) + write.walletAddress, {
 					...l,
 					wallet: write.walletAddress,
+					absentSinceMs: null,
+					absentRuns: 0,
 				});
-			for (const l of write.legUpserts) put(l);
-			for (const u of write.legSettleUpdates) {
-				const key = legKey(u) + write.walletAddress;
+			}
+			for (const t of write.legTombstones) {
+				const key = legKey(t) + write.walletAddress;
 				const prior = this.legs.get(key);
-				if (prior) this.legs.set(key, { ...prior, ...u });
+				if (prior) {
+					this.legs.set(key, {
+						...prior,
+						absentRuns: t.absentRuns,
+						absentSinceMs: t.absentSinceMs,
+					});
+				}
 			}
 			for (const d of write.legDeletes)
 				this.legs.delete(legKey(d) + write.walletAddress);
-			for (const r of write.rows) {
-				this.rows.set(`${r.ourWallet}|${r.targetWallet}|${r.market}`, r);
-			}
-			this.runs.push(write.run);
+			for (const r of write.rows) this.rows.set(this.rowKey(r), r);
+			this.putRun(write.run);
 		});
 	}
 	writeRunOnly(run: RunRecord) {
-		return this.call(() => {
-			this.runs.push(run);
-		});
+		return this.call(() => this.putRun(run));
 	}
-	deleteExpiredLegs() {
-		return this.call(() => 0);
+	retain(params: RetentionParams) {
+		return this.call(() => {
+			this.retainCalls.push(params);
+			return {
+				abandonedRuns: 0,
+				supersededRows: 0,
+				unreferencedLegs: 0,
+				orphanResolutions: 0,
+				expiredRuns: 0,
+			};
+		});
 	}
 }
 
@@ -403,11 +478,19 @@ describe("market-delta writer tick", () => {
 			signedGapPct: null,
 			absGapPct: null,
 		});
-		// Settle price and event state were stored on the legs.
+		// The settle price and the event state live once per condition, never on a leg.
+		expect(s.store.resolutions.get(COND(2))).toMatchObject({
+			tokenIds: [TOKEN(2, "yes"), TOKEN(2, "no")],
+			payouts: [0, 1],
+			eventClosed: true,
+		});
+		expect(s.store.resolutions.size).toBe(2);
 		const leg = s.store.legs.get(
 			`${legKey({ conditionId: COND(2), tokenId: TOKEN(2, "yes"), status: "REDEEMABLE" })}${T}`,
 		);
-		expect(leg).toMatchObject({ settlePrice: 0, eventClosed: true });
+		expect(leg).toMatchObject({ totalCostUsdc: 5, absentRuns: 0 });
+		expect(leg).not.toHaveProperty("payload");
+		expect(leg).not.toHaveProperty("settlePrice");
 		// One structured event per wallet run.
 		const wallet = s.lines.filter((l) => l.phase === "wallet");
 		expect(wallet).toHaveLength(2);
@@ -478,6 +561,7 @@ describe("market-delta writer tick", () => {
 		const again = await s.tick();
 		expect(again.skipped).toBe("ran_recently");
 		expect(s.store.runs).toHaveLength(2);
+		expect(s.store.retainCalls).toHaveLength(1);
 	});
 
 	it("writes no leg and no row for an incomplete walk and says why; the peer keeps its legs", async () => {
@@ -505,7 +589,7 @@ describe("market-delta writer tick", () => {
 		const ours = result.wallets.find((w) => w.wallet === O);
 		// Our walk was complete, but it has no peer: its legs are saved, its run is not complete.
 		expect(ours?.complete).toBe(false);
-		expect(ours?.reason).toBe("peer_walk_incomplete");
+		expect(ours?.reason).toBe("backfill_done:peer_walk_incomplete");
 		expect(
 			[...s.store.legs.values()].filter((l) => l.wallet === O),
 		).toHaveLength(1);
@@ -542,10 +626,13 @@ describe("market-delta writer tick", () => {
 		const result = await s.tick();
 		expect(
 			result.wallets.every(
-				(w) => !w.complete && w.reason === "gamma_unavailable",
+				(w) =>
+					!w.complete && w.reason === "backfill_done:gamma_unavailable",
 			),
 		).toBe(true);
 		expect(s.store.rows.size).toBe(0);
+		// The walk was complete, so its legs are saved and the next hour asks Gamma again.
+		expect(s.store.legs.size).toBe(3);
 	});
 
 	it("deletes a REDEEMABLE leg a complete walk no longer returns, and the leg a redeem replaced", async () => {
@@ -789,6 +876,341 @@ describe("market-delta writer tick", () => {
 		expect(s.lines.some((l) => l.phase === "write_failed")).toBe(true);
 		expect(s.lines.find((l) => l.phase === "tick")).toMatchObject({
 			wallets: 2,
+		});
+	});
+
+	describe("run rows, first run and tombstones", () => {
+		it("writes the run row (complete=false, running) before the first request and closes the same row", async () => {
+			const s = setup();
+			seedBooks(s);
+			let atFirstRequest: RunRecord[] = [];
+			const listPage = s.dataApi.listPage.bind(s.dataApi);
+			let first = true;
+			s.dataApi.listPage = async (wallet, params) => {
+				if (first) {
+					first = false;
+					atFirstRequest = s.store.runs.map((r) => ({ ...r }));
+				}
+				return listPage(wallet, params);
+			};
+			await s.tick();
+			expect(atFirstRequest).toHaveLength(1);
+			expect(atFirstRequest[0]).toMatchObject({
+				complete: false,
+				reason: "running",
+				endedAtMs: null,
+			});
+			// One row per wallet walk, closed in place (never a second row).
+			expect(s.store.runs).toHaveLength(2);
+			expect(s.store.runs.every((r) => r.endedAtMs !== null)).toBe(true);
+			expect(s.store.runs.map((r) => r.id)).toContain(atFirstRequest[0]?.id);
+		});
+
+		it("closes every open run as tick_error when the tick throws, so the failure shows without logs", async () => {
+			const s = setup();
+			seedBooks(s);
+			s.store.failLoadResolutions = true;
+			await expect(s.tick()).rejects.toThrow("store down");
+			expect(s.store.runs).toHaveLength(2);
+			expect(
+				s.store.runs.every(
+					(r) =>
+						!r.complete && r.reason === "tick_error" && r.endedAtMs !== null,
+				),
+			).toBe(true);
+			expect(s.lines.some((l) => l.phase === "tick_error")).toBe(true);
+		});
+
+		it("bounds a first run over a large book: newest first, partial rows, a recorded run, and a complete run after a few hours", async () => {
+			const s = setup();
+			const N = 1_200;
+			// end_date climbs with n, so the newest windows are the highest n.
+			const endDate = (n: number) =>
+				new Date(NOW - (N - n) * 60_000).toISOString();
+			s.dataApi.books.set(
+				T,
+				Array.from({ length: N }, (_, i) =>
+					closedRow(T, i + 1, { end_date: endDate(i + 1) }),
+				),
+			);
+			s.dataApi.books.set(O, []);
+			for (let i = 1; i <= N; i += 1)
+				s.gamma.markets.set(COND(i), gammaMarket(i));
+			// 10 Gamma calls of 40 = 400 conditions per tick.
+			const lim = { gammaMaxCalls: 10 };
+			const first = await s.tick(lim);
+			expect(first.gammaCalls).toBe(10);
+			expect(first.gammaRemaining).toBe(800);
+			// Every wallet has a recorded run row that says why it is not complete.
+			expect(s.store.runs).toHaveLength(2);
+			expect(
+				s.store.runs.every(
+					(r) => !r.complete && r.reason === "backfill_done:gamma_partial:800",
+				),
+			).toBe(true);
+			// The newest 400 conditions resolved, were saved and have rows; the older tail has none.
+			expect(s.store.resolutions.size).toBe(400);
+			expect(s.store.rows.size).toBe(400);
+			expect(s.store.resolutions.has(COND(N))).toBe(true);
+			expect(s.store.resolutions.has(COND(1))).toBe(false);
+			// Progress persists: each next hour asks only for the remainder.
+			s.advance(HOUR + 10 * 60_000);
+			s.gamma.calls.length = 0;
+			await s.tick(lim);
+			expect(s.gamma.calls.flat().includes(COND(N))).toBe(false);
+			expect(s.store.rows.size).toBe(800);
+			s.advance(HOUR + 10 * 60_000);
+			const third = await s.tick(lim);
+			expect(third.gammaRemaining).toBe(0);
+			expect(s.store.rows.size).toBe(1_200);
+			expect(
+				s.store.runs
+					.filter((r) => r.walletAddress === T)
+					.at(-1),
+			).toMatchObject({ complete: true, reason: null });
+		});
+
+		it("flushes what Gamma returned every 20 calls, so a cut-off tick keeps its progress", async () => {
+			const s = setup();
+			const N = 400;
+			s.dataApi.books.set(
+				T,
+				Array.from({ length: N }, (_, i) => closedRow(T, i + 1)),
+			);
+			s.dataApi.books.set(O, []);
+			for (let i = 1; i <= N; i += 1)
+				s.gamma.markets.set(COND(i), gammaMarket(i));
+			const writes: number[] = [];
+			const upsert = s.store.upsertResolutions.bind(s.store);
+			s.store.upsertResolutions = async (rows) => {
+				writes.push(rows.length);
+				return upsert(rows);
+			};
+			// 400 conditions = 10 calls: one flush at the end only.
+			await s.tick();
+			expect(writes).toEqual([400]);
+			const t = setup();
+			t.dataApi.books.set(
+				T,
+				Array.from({ length: 1_000 }, (_, i) => closedRow(T, i + 1)),
+			);
+			t.dataApi.books.set(O, []);
+			for (let i = 1; i <= 1_000; i += 1)
+				t.gamma.markets.set(COND(i), gammaMarket(i));
+			const writes2: number[] = [];
+			const upsert2 = t.store.upsertResolutions.bind(t.store);
+			t.store.upsertResolutions = async (rows) => {
+				writes2.push(rows.length);
+				return upsert2(rows);
+			};
+			// 1,000 conditions = 25 calls: a flush at call 20 (800 resolutions), the rest at the end.
+			await t.tick();
+			expect(writes2).toEqual([800, 200]);
+		});
+
+		describe("absence tombstone", () => {
+			function tombstoneSetup() {
+				const s = setup();
+				seedBooks(s);
+				return s;
+			}
+			const targetLeg2 = (s: ReturnType<typeof setup>) =>
+				s.store.legs.get(
+					`${legKey({ conditionId: COND(2), tokenId: TOKEN(2, "yes"), status: "REDEEMABLE" })}${T}`,
+				);
+
+			it("keeps counting a leg through two complete absences, then drops it on the third", async () => {
+				const s = tombstoneSetup();
+				await s.tick();
+				const full = s.dataApi.books.get(T) ?? [];
+				const rowBefore = [...s.store.rows.values()].find(
+					(r) => r.market === "ev-2",
+				);
+				expect(rowBefore?.targetLegs).toBe(1);
+				// The vendor stops returning market 2's REDEEMABLE leg (a glitch that looks complete).
+				s.dataApi.books.set(
+					T,
+					full.filter((r) => r.condition_id !== COND(2)),
+				);
+				const counts: Record<string, unknown>[] = [];
+				for (const absentRuns of [1, 2]) {
+					s.advance(HOUR + 10 * 60_000);
+					const result = await s.tick();
+					expect(targetLeg2(s)).toMatchObject({ absentRuns });
+					expect(targetLeg2(s)?.absentSinceMs).not.toBeNull();
+					// The finished market still counts the leg: its row did not change.
+					expect(
+						[...s.store.rows.values()].find((r) => r.market === "ev-2"),
+					).toEqual(rowBefore);
+					counts.push(
+						result.wallets.find((w) => w.wallet === T) as unknown as Record<
+							string,
+							unknown
+						>,
+					);
+				}
+				expect(counts[0]).toMatchObject({
+					tombstonedLegs: 1,
+					absentLegs: 1,
+					droppedLegs: 0,
+				});
+				expect(counts[1]).toMatchObject({
+					tombstonedLegs: 0,
+					absentLegs: 1,
+					droppedLegs: 0,
+				});
+				s.advance(HOUR + 10 * 60_000);
+				const third = await s.tick();
+				expect(targetLeg2(s)).toBeUndefined();
+				expect(third.wallets.find((w) => w.wallet === T)).toMatchObject({
+					droppedLegs: 1,
+					absentLegs: 0,
+				});
+				// The run row and the log both carry the count.
+				expect(
+					s.store.runs.some((r) => r.walletAddress === T && r.droppedLegs === 1),
+				).toBe(true);
+				expect(
+					s.lines.some(
+						(l) =>
+							l.phase === "wallet" && l.wallet === T && l.dropped_legs === 1,
+					),
+				).toBe(true);
+			});
+
+			it("clears the tombstone when the leg comes back, and writes nothing else", async () => {
+				const s = tombstoneSetup();
+				await s.tick();
+				const full = s.dataApi.books.get(T) ?? [];
+				s.dataApi.books.set(
+					T,
+					full.filter((r) => r.condition_id !== COND(2)),
+				);
+				s.advance(HOUR + 10 * 60_000);
+				await s.tick();
+				expect(targetLeg2(s)).toMatchObject({ absentRuns: 1 });
+				s.dataApi.books.set(T, full);
+				s.advance(HOUR + 10 * 60_000);
+				const back = await s.tick();
+				expect(targetLeg2(s)).toMatchObject({
+					absentRuns: 0,
+					absentSinceMs: null,
+				});
+				expect(back.wallets.find((w) => w.wallet === T)).toMatchObject({
+					changedLegs: 1,
+					changedRows: 0,
+					absentLegs: 0,
+				});
+			});
+
+			it("does not count an absence for a leg outside the walked window", async () => {
+				const s = tombstoneSetup();
+				await s.tick();
+				// 31 days later the REDEEMABLE window no longer reaches the leg (last traded 3 days
+				// before the first tick); the vendor book is unchanged.
+				s.advance(31 * DAY);
+				await s.tick();
+				expect(targetLeg2(s)).toMatchObject({ absentRuns: 0 });
+			});
+		});
+
+		it("rebuilds markets that hold only an older calculator version from the retained legs and resolutions, with no HTTP", async () => {
+			const s = setup();
+			s.dataApi.books.set(T, []);
+			s.dataApi.books.set(O, []);
+			// A finished market of 40 days ago: its legs left every walk window, its row is version 1.
+			const legAt = ago(40 * DAY) * 1000;
+			s.store.legs.set(
+				`${legKey({ conditionId: COND(7), tokenId: TOKEN(7, "yes"), status: "CLOSED" })}${T}`,
+				{
+					wallet: T,
+					conditionId: COND(7),
+					tokenId: TOKEN(7, "yes"),
+					status: "CLOSED",
+					eventSlug: "ev-7",
+					lastEventAtMs: legAt,
+					avgPrice: 0.5,
+					totalSize: 10,
+					currentSize: 0,
+					totalCostUsdc: 0,
+					entryFeesUsdc: null,
+					realizedPnl: 5,
+					percentRealizedPnl: 100,
+					payloadHash: "h",
+					absentSinceMs: null,
+					absentRuns: 0,
+				},
+			);
+			s.store.resolutions.set(COND(7), {
+				conditionId: COND(7),
+				eventSlug: "ev-7",
+				eventId: "1007",
+				title: "m7",
+				tokenIds: [TOKEN(7, "yes"), TOKEN(7, "no")],
+				outcomes: null,
+				payouts: [1, 0],
+				closedTimeMs: NOW - 39 * DAY,
+				eventClosed: true,
+				eventClosedTimeMs: NOW - 39 * DAY,
+			});
+			const old: RowUpsert = {
+				ourWallet: O,
+				targetWallet: T,
+				market: "ev-7",
+				calculatorVersion: 1,
+				billingAccountId: "acct-1",
+				finishedAtMs: NOW - 39 * DAY,
+				ourLegs: 0,
+				ourCostUsdc: 0,
+				ourPnlUsdc: 0,
+				ourReturnPct: null,
+				ourFeesUsdc: 0,
+				targetLegs: 1,
+				targetCostUsdc: 5,
+				targetPnlUsdc: 5,
+				targetReturnPct: 100,
+				targetFeesUsdc: 0,
+				entered: false,
+				signedGapPct: null,
+				absGapPct: null,
+				rowHash: "old",
+			};
+			s.store.rows.set(s.store.rowKey(old), old);
+			s.gamma.calls.length = 0;
+			const before = s.dataApi.calls.length;
+			await s.tick();
+			const rebuilt = [...s.store.rows.values()].find(
+				(r) => r.market === "ev-7" && r.calculatorVersion === 2,
+			);
+			expect(rebuilt).toMatchObject({ targetLegs: 1, entered: false });
+			// The old version stays until retention expires it (30 days after the current one exists).
+			expect(
+				[...s.store.rows.values()].filter((r) => r.market === "ev-7"),
+			).toHaveLength(2);
+			expect(s.gamma.calls).toHaveLength(0);
+			// Only the two hourly walks per wallet were read; the rebuild asked for nothing.
+			expect(s.dataApi.calls.length - before).toBe(4);
+			expect(s.lines.find((l) => l.phase === "tick")).toMatchObject({
+				rebuild_markets: 1,
+			});
+		});
+
+		it("runs one bounded retention pass per tick for the wallets whose walk was complete, and logs its counts", async () => {
+			const s = setup();
+			seedBooks(s);
+			await s.tick();
+			expect(s.store.retainCalls).toHaveLength(1);
+			expect(s.store.retainCalls[0]).toMatchObject({
+				calculatorVersion: 2,
+				batch: 2_000,
+			});
+			expect([...(s.store.retainCalls[0]?.wallets ?? [])].sort()).toEqual(
+				[O, T].sort(),
+			);
+			expect(s.lines.find((l) => l.phase === "retention")).toMatchObject({
+				event: "poly.market_delta.refresh",
+				unreferenced_legs: 0,
+			});
 		});
 	});
 });
