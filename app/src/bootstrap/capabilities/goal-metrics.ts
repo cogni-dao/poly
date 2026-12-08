@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { createMetricTools } from "@cogni/shared-ai-tools";
-import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
  * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@1`, `poly.db-storage@1`).
@@ -13,10 +11,12 @@ import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
  * @public
  */
 import {
-	createGoalProgressReader,
-	createGoalSource,
-	createGoalMetrics as createPublishedGoalMetrics,
+  createGoalMetrics as createPublishedGoalMetrics,
+  createGoalProgressReader,
+  createGoalSource,
 } from "@cogni-dao/metrics/knowledge";
+import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
+import { createMetricTools } from "@cogni/shared-ai-tools";
 import type { Sql } from "postgres";
 import type { MetricsQueryPort } from "@/ports";
 import { getNodeId } from "@/shared/config";
@@ -27,39 +27,39 @@ import { createWalletPnlCalculator } from "./wallet-pnl-calculator";
 export { createGoalProgressReader, createGoalSource };
 
 export function createGoalMetrics(deps: {
-	knowledgeSql: Sql;
-	observationsSql: Sql;
-	environment: string;
-	log(event: object): void;
-	/** Read by `http.requests@1` and `poly.db-storage@1`; absent reads unknown (`prometheus:not_configured`). */
-	metricsQuery?: MetricsQueryPort;
+  knowledgeSql: Sql;
+  observationsSql: Sql;
+  environment: string;
+  log(event: object): void;
+  /** Read by `http.requests@1` and `poly.db-storage@1`; absent reads unknown (`prometheus:not_configured`). */
+  metricsQuery?: MetricsQueryPort;
 }) {
-	const { metricsQuery, ...rest } = deps;
-	return createPublishedGoalMetrics({
-		...rest,
-		node: getNodeId(),
-		// The operator lane scrape labels every series with node and env; the package adds both matchers.
-		...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
-		// Node-owned families only (never a reserved package family). Each reads a
-		// source this node owns or public data; none reads private connection data.
-		nodeCalculators: [
-			createWalletPnlCalculator(),
-			createMarketDeltaCalculator(),
-			// This node's own `poly_db_*` gauges, read through the same port as
-			// `http.requests@1`; absent series read unavailable (task.1791071027).
-			createDbStorageCalculator({
-				node: getNodeId(),
-				environment: deps.environment,
-				...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
-			}),
-		],
-	});
+  const { metricsQuery, ...rest } = deps;
+  return createPublishedGoalMetrics({
+    ...rest,
+    node: getNodeId(),
+    // The operator lane scrape labels every series with node and env; the package adds both matchers.
+    ...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
+    // Node-owned families only (never a reserved package family). Each reads a
+    // source this node owns or public data; none reads private connection data.
+    nodeCalculators: [
+      createWalletPnlCalculator(),
+      createMarketDeltaCalculator(),
+      // This node's own `poly_db_*` gauges, read through the same port as
+      // `http.requests@1`; absent series read unavailable (task.1791071027).
+      createDbStorageCalculator({
+        node: getNodeId(),
+        environment: deps.environment,
+        ...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
+      }),
+    ],
+  });
 }
 
 /** Bind the published core__goal_progress and core__metric_* tools to this node's reader. */
 export function createGoalMetricTools(deps: {
-	metrics: () => MetricService | undefined;
-	goalProgress: () => Promise<GoalsProgress>;
+  metrics: () => MetricService | undefined;
+  goalProgress: () => Promise<GoalsProgress>;
 }) {
-	return createMetricTools(deps.metrics, { goalProgress: deps.goalProgress });
+  return createMetricTools(deps.metrics, { goalProgress: deps.goalProgress });
 }
