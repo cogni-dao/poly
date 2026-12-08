@@ -115,10 +115,12 @@ export class PositionObservationBudget {
 
   private check(
     component: "data_api" | "authority",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    deadline?: number
   ): void {
     signal?.throwIfAborted();
     if (
+      (deadline !== undefined && this.control.now() >= deadline) ||
       (component === "data_api" && this.dataApiCalls >= 21) ||
       (component === "authority" &&
         (this.chunkCount >= 50 ||
@@ -134,10 +136,11 @@ export class PositionObservationBudget {
     component: "data_api" | "authority",
     operation: () => Promise<T>,
     signal?: AbortSignal,
-    retry = true
+    retry = true,
+    deadline?: number
   ): Promise<T> {
     const invoke = () => {
-      this.check(component, signal);
+      this.check(component, signal, deadline);
       if (component === "data_api") this.dataApiCalls += 1;
       else {
         if (this.startedAt === 0) this.startedAt = this.control.now();
@@ -153,18 +156,19 @@ export class PositionObservationBudget {
           ? err.retryable
           : err instanceof PositionBalanceTransportError;
       if (!retry || !retryable || this.retryCount > 0 || signal?.aborted) throw err;
-      this.check(component, signal);
+      this.check(component, signal, deadline);
       this.retryReason = component;
       const delay = 750 + Math.floor(this.control.random() * 501);
       if (
-        component === "authority" &&
-        this.control.now() + delay - this.startedAt >= 30_000
+        (deadline !== undefined && this.control.now() + delay >= deadline) ||
+        (component === "authority" &&
+          this.control.now() + delay - this.startedAt >= 30_000)
       ) {
         this.budgetExhausted = component;
         throw new PositionObservationBudgetError(component);
       }
       await this.control.wait(delay, signal);
-      this.check(component, signal);
+      this.check(component, signal, deadline);
       this.retryCount += 1;
       return invoke();
     }

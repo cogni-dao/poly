@@ -667,6 +667,39 @@ describe("omitted-position unfiltered re-read (bug.5059)", () => {
 });
 
 describe("transport timeout recovery and settlement", () => {
+  it.each([
+    { oversleep: 0, attempts: 2, reason: "all_zero", retries: 1 },
+    { oversleep: 1, attempts: 1, reason: "authority_unavailable", retries: 0 },
+  ])("rechecks admission after backoff with $oversleep ms timer delay", async ({ oversleep, attempts, reason, retries }) => {
+    const { PositionObservationBudget, PositionObservationController, PositionBalanceTransportError } =
+      await import("@/features/wallet-analysis/server/position-observation-control");
+    let clock = 1000;
+    const budget = new PositionObservationBudget(new PositionObservationController({
+      now: () => clock,
+      random: () => 0,
+      wait: async (ms) => { clock += ms + oversleep; },
+    }));
+    let calls = 0;
+    const read = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        clock += 4249;
+        throw new PositionBalanceTransportError();
+      }
+      return [0n];
+    });
+    const result = await classifyMissingPositionsWithBalances({
+      walletAddress: `0x${"a".repeat(40)}`,
+      positions: [omittedRow(REREAD_CONDITION, "7")],
+      readPositionBalances: read,
+      budget,
+    });
+    expect(result.reason).toBe(reason);
+    expect(read).toHaveBeenCalledTimes(attempts);
+    expect(budget.chunkCount).toBe(attempts);
+    expect(budget.retryCount).toBe(retries);
+  });
+
   it.each([5000, 4500, 4250])(
     "does not wait or charge a retry when failure at %ims leaves no room for backoff",
     async (failureAt) => {
@@ -683,7 +716,7 @@ describe("transport timeout recovery and settlement", () => {
       });
       const result = await classifyMissingPositionsWithBalances({
         walletAddress: `0x${"a".repeat(40)}`,
-        positions: [{ tokenId: "7" }],
+        positions: [omittedRow(REREAD_CONDITION, "7")],
         readPositionBalances: read,
         budget,
       });

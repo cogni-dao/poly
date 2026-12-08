@@ -2180,7 +2180,7 @@ export async function classifyMissingPositionsWithBalances(input: {
       if (budget instanceof PositionObservationBudget) {
         const before = budget.chunkCount;
         try {
-          balances = await budget.call("authority", read, input.signal);
+          balances = await budget.call("authority", read, input.signal, true, chunkDeadline);
         } finally {
           chunkCount += budget.chunkCount - before;
         }
