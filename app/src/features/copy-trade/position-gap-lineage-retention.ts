@@ -697,6 +697,12 @@ export interface LineageRetentionResult {
 	/** First failure's stable error code. */
 	failedCode: string | null;
 	durationMs: number;
+	/** Where the tick's time went, for diagnosing slow statements. */
+	phaseMs: { discovery: number; runs: number; snapshots: number };
+	targetsSeen: number;
+	accountsSeen: number;
+	runStatements: number;
+	snapshotStatements: number;
 	hitDeadline: boolean;
 }
 
@@ -772,6 +778,11 @@ export async function pruneUnreferencedPositionGapLineage(
 		failures: 0,
 		failedCode: null,
 		durationMs: 0,
+		phaseMs: { discovery: 0, runs: 0, snapshots: 0 },
+		targetsSeen: 0,
+		accountsSeen: 0,
+		runStatements: 0,
+		snapshotStatements: 0,
 		hitDeadline: false,
 	};
 	const pastDeadline = () => {
@@ -800,6 +811,7 @@ export async function pruneUnreferencedPositionGapLineage(
 	}
 
 	try {
+		const discoveryStart = now();
 		const missing = await deps.store.missingIndexes();
 		if (missing.length > 0) {
 			result.skippedMissingIndexes = missing;
@@ -807,6 +819,9 @@ export async function pruneUnreferencedPositionGapLineage(
 		}
 		const targets = await deps.store.runTargets();
 		const accounts = await deps.store.snapshotAccounts();
+		result.phaseMs.discovery = now() - discoveryStart;
+		result.targetsSeen = targets.length;
+		result.accountsSeen = accounts.length;
 
 		if (deps.mode === "dry_run") {
 			const stop = () => pastDeadline();
@@ -859,12 +874,15 @@ export async function pruneUnreferencedPositionGapLineage(
 				if (runsLeft <= 0 || pastDeadline()) break;
 				const limit = Math.min(RUN_BATCH_LIMIT, runsLeft);
 				let deleted = 0;
+				const stmtStart = now();
 				const ok = await unit(
 					() => deps.store.pruneRuns(target, limit),
 					(n) => {
 						deleted = n;
 					},
 				);
+				result.phaseMs.runs += now() - stmtStart;
+				result.runStatements += 1;
 				if (deleted > 0) {
 					result.runsDeleted += deleted;
 					result.batches += 1;
@@ -885,12 +903,15 @@ export async function pruneUnreferencedPositionGapLineage(
 				if (snapshotsLeft <= 0 || pastDeadline()) break;
 				const limit = Math.min(SNAPSHOT_BATCH_LIMIT, snapshotsLeft);
 				let deleted = { rows: 0, bytes: 0 };
+				const stmtStart = now();
 				const ok = await unit(
 					() => deps.store.pruneSnapshots(account, limit),
 					(v) => {
 						deleted = v;
 					},
 				);
+				result.phaseMs.snapshots += now() - stmtStart;
+				result.snapshotStatements += 1;
 				if (deleted.rows > 0) {
 					result.snapshotsDeleted += deleted.rows;
 					result.snapshotBytesDeleted += deleted.bytes;
@@ -972,6 +993,13 @@ export async function runPositionGapLineageRetentionTick(
 				snapshot_bytes_deleted: result.snapshotBytesDeleted,
 				batches: result.batches,
 				fk_skips: result.fkSkips,
+				discovery_ms: result.phaseMs.discovery,
+				runs_ms: result.phaseMs.runs,
+				snapshots_ms: result.phaseMs.snapshots,
+				targets: result.targetsSeen,
+				accounts: result.accountsSeen,
+				run_statements: result.runStatements,
+				snapshot_statements: result.snapshotStatements,
 			},
 			"position-gap lineage retention tick complete",
 		);
