@@ -17,6 +17,7 @@
  * @public
  */
 
+import { uniqueWinnerTokenId } from "../../analysis/market-resolution.js";
 import type { MarketResolutionInput } from "../../analysis/wallet-metrics.js";
 import type { ClobMarketVersionResult } from "./polymarket.protocol.js";
 
@@ -315,13 +316,13 @@ export class PolymarketClobPublicClient {
       return this.getLastTradePrice(tokenId, signal);
     }
 
-    const winners = resolution.tokens.filter((token) => token.winner);
-    if (winners.length !== 1) return null;
+    const winnerTokenId = uniqueWinnerTokenId(resolution);
+    if (winnerTokenId === null) return null;
 
     const token = resolution.tokens.find(
       (candidate) => candidate.token_id === tokenId
     );
     if (!token) return null;
-    return token.winner ? 1 : 0;
+    return token.token_id === winnerTokenId ? 1 : 0;
   }
 }

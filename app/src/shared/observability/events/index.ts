@@ -159,6 +159,8 @@ export const EVENT_NAMES = {
 	// complete, reason, pages, changed legs/rows, stuck events, duration) and one `tick` line.
 	POLY_MARKET_DELTA_REFRESH: "poly.market_delta.refresh",
 	POLY_ALGORITHM_ATTEMPT_COMPLETE: "feature.poly_algorithm.attempt.complete",
+	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
+	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 
 	// Process health (bug.5520). One info line per 60s window: the max event-loop
 	// block is the direct signal for in-process sync work stalling every request.
