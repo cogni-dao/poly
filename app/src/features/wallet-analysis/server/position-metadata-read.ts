@@ -334,7 +334,7 @@ const canonicalFields = [
  * A probe on any other field can never match, so it reads and detoasts every
  * fill of the (wallet, condition, token) key to return nothing. Do not probe a
  * fill field that is not listed here; a future writer that adds one must add it
- * here in the same change (pinned by `position-metadata-fill-raw-shape.test.ts`).
+ * here in the same change (pinned by `position-metadata-fill-probes.test.ts`).
  */
 export const FILL_RAW_LABEL_FIELDS: ReadonlySet<string> = new Set(["outcome"]);
 
