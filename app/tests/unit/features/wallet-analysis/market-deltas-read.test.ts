@@ -218,27 +218,47 @@ describe("freshness attempts (a stuck or failing writer shows without logs)", ()
 });
 
 describe("provisional (a backfill is pending)", () => {
-	const attempt = (reason: string | null, endedAgoMin: number) => ({
+	// One wallet row: its newest COMPLETE run (id, end, reason) and its newest attempt of any state.
+	const wallet = (
+		completeReason: string | null,
+		endedAgoMin: number,
+		attempt: { reason: string | null; complete: boolean; ended: boolean },
+	) => ({
 		wallet_address: TARGET,
 		role: "target" as const,
 		run_id: "00000000-0000-4000-8000-0000000000b1",
 		ended_at: new Date(NOW.getTime() - endedAgoMin * 60_000),
-		attempt_id: "00000000-0000-4000-8000-0000000000b1",
-		attempt_started_at: new Date(NOW.getTime() - (endedAgoMin + 2) * 60_000),
-		attempt_ended_at: new Date(NOW.getTime() - endedAgoMin * 60_000),
-		attempt_complete: true,
-		attempt_reason: reason,
+		run_reason: completeReason,
+		attempt_id: "00000000-0000-4000-8000-0000000000b2",
+		attempt_started_at: new Date(NOW.getTime() - 3 * 60_000),
+		attempt_ended_at: attempt.ended ? new Date(NOW.getTime() - 60_000) : null,
+		attempt_complete: attempt.complete,
+		attempt_reason: attempt.reason,
+	});
+	const BACKFILL = "backfill_pending:1795213632";
+
+	it("is provisional, never fresh, while the newest complete run carries a pending backfill", () => {
+		const done = { reason: BACKFILL, complete: true, ended: true };
+		expect(composeMarketDeltasFreshness([wallet(BACKFILL, 10, done)], NOW).status).toBe("provisional");
+		expect(
+			composeMarketDeltasFreshness([wallet(null, 10, { reason: null, complete: true, ended: true })], NOW).status,
+		).toBe("fresh");
 	});
 
-	it("is provisional, never fresh, while a wallet's newest attempt carries a pending backfill", () => {
-		expect(
-			composeMarketDeltasFreshness([attempt("backfill_pending:1795213632", 10)], NOW).status,
-		).toBe("provisional");
-		expect(composeMarketDeltasFreshness([attempt(null, 10)], NOW).status).toBe("fresh");
-		// Stale still wins: an old run is not made better by being provisional.
-		expect(
-			composeMarketDeltasFreshness([attempt("backfill_pending:1795213632", 180)], NOW).status,
-		).toBe("stale");
+	it("stays provisional when a running or rate-limited attempt follows the backfill-pending run", () => {
+		for (const later of [
+			{ reason: "running", complete: false, ended: false },
+			{ reason: "rate_limited", complete: false, ended: true },
+		]) {
+			expect(composeMarketDeltasFreshness([wallet(BACKFILL, 10, later)], NOW).status).toBe(
+				"provisional",
+			);
+		}
+	});
+
+	it("stale still wins: an old run is not made better by being provisional", () => {
+		const done = { reason: BACKFILL, complete: true, ended: true };
+		expect(composeMarketDeltasFreshness([wallet(BACKFILL, 180, done)], NOW).status).toBe("stale");
 	});
 });
 

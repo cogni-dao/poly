@@ -232,6 +232,8 @@ type RawRunRow = {
 	role: "ours" | "target";
 	run_id: string | null;
 	ended_at: Date | string | null;
+	/** `reason` of the newest COMPLETE run (a pending backfill rides here). */
+	run_reason?: string | null;
 	/** The newest run of the wallet in any state; absent in older callers. */
 	attempt_id?: string | null;
 	attempt_started_at?: Date | string | null;
@@ -286,8 +288,13 @@ export function composeMarketDeltasFreshness(
 			: [],
 	);
 	// A wallet whose one-time backfill is pending has whole hourly windows but not its full history.
-	const backfilling = attempts.some((a) =>
-		a.reason?.startsWith("backfill_pending:"),
+	// Read from the newest COMPLETE run of each wallet, the run the rows come from: a later
+	// running or rate-limited attempt does not make the rows final.
+	const backfilling = runs.some(
+		(run) =>
+			run.run_id !== null &&
+			run.ended_at !== null &&
+			run.run_reason?.startsWith("backfill_pending:") === true,
 	);
 	return {
 		calculator_version: POLY_MARKET_DELTAS_CALCULATOR_VERSION,
@@ -501,13 +508,13 @@ export function marketDeltaRunsSelect(
 				AND NOT EXISTS (
 					SELECT 1 FROM poly_market_delta_rows x WHERE x.billing_account_id = ${accountId})
 		)
-		SELECT w.wallet_address, w.role, r.id AS run_id, r.ended_at,
+		SELECT w.wallet_address, w.role, r.id AS run_id, r.ended_at, r.reason AS run_reason,
 			a.id AS attempt_id, a.started_at AS attempt_started_at,
 			a.ended_at AS attempt_ended_at, a.complete AS attempt_complete,
 			a.reason AS attempt_reason
 		FROM wallets w
 		LEFT JOIN LATERAL (
-			SELECT id, ended_at FROM poly_market_delta_runs
+			SELECT id, ended_at, reason FROM poly_market_delta_runs
 			WHERE wallet_address = w.wallet_address
 				AND complete
 				AND calculator_version = ${POLY_MARKET_DELTAS_CALCULATOR_VERSION}
