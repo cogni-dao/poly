@@ -57,6 +57,12 @@ import {
 	type RecoverableHardClobRejectionCode,
 	recoverableHardClobRejectionCode,
 } from "@/features/copy-trade/position-gap-placement-errors";
+import {
+	joinPositionGapInput,
+	POSITION_GAP_INPUT_CONTRACT_V3,
+	type PositionGapBookFactsV3,
+	type PositionGapRunFactsV1,
+} from "@/features/copy-trade/position-gap-v3/input-split";
 import type {
 	PositionGapHoldingV1,
 	PositionGapOpenBuyOrderV1,
@@ -125,6 +131,11 @@ export interface PersistPositionGapPlanInput {
 		canonical_input: unknown;
 		quality: Readonly<Record<string, unknown>>;
 	};
+	/**
+	 * Per-run observations the input id does not hash (clock, quotes, refresh
+	 * stamps). Stored on the run row so replay can rebuild the planner input.
+	 */
+	runFacts?: Record<string, unknown> | null;
 	plannerVersion: string;
 	budgetUsdc: number;
 	eligibleNetNavUsdc: number;
@@ -139,6 +150,8 @@ export interface PersistPositionGapPlanInput {
 
 export interface PersistedPositionGapPlan {
 	runId: string;
+	/** True when the input snapshot row already existed, so no body was written. */
+	inputSnapshotReused: boolean;
 	buys: readonly {
 		id: string;
 		actionKey: string;
@@ -189,6 +202,37 @@ export interface PositionGapAccountingTransition {
 		| typeof POSITION_GAP_DATA_API_FILL_SOURCE
 		| null;
 	reason: string | null;
+}
+
+/** Name of the run to input-snapshot foreign key (migration 0087). */
+export const INPUT_SNAPSHOT_FK = "poly_position_gap_runs_input_snapshot_fk";
+
+/**
+ * True for a Postgres `23503` on the run to input-snapshot foreign key. Lineage
+ * retention can delete an unreferenced snapshot between the snapshot upsert and
+ * the run insert; the caller upserts again and retries once.
+ */
+export function isInputSnapshotForeignKeyViolation(error: unknown): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth < 4 && current; depth += 1) {
+		const candidate = current as {
+			code?: unknown;
+			constraint_name?: unknown;
+			constraint?: unknown;
+			message?: unknown;
+			cause?: unknown;
+		};
+		if (candidate.code === "23503") {
+			const named =
+				candidate.constraint_name === INPUT_SNAPSHOT_FK ||
+				candidate.constraint === INPUT_SNAPSHOT_FK ||
+				(typeof candidate.message === "string" &&
+					candidate.message.includes(INPUT_SNAPSHOT_FK));
+			if (named) return true;
+		}
+		current = candidate.cause;
+	}
+	return false;
 }
 
 export class PositionGapReservationConflictError extends Error {
@@ -746,6 +790,8 @@ export class PositionGapRuntimeStore {
 			.select({
 				legacySnapshot: polyPositionGapRuns.targetSnapshot,
 				canonicalInput: polyAlgorithmInputSnapshots.canonicalInput,
+				inputContractVersion: polyAlgorithmInputSnapshots.inputContractVersion,
+				runFacts: polyPositionGapRuns.runFacts,
 			})
 			.from(polyPositionGapRuns)
 			.leftJoin(
@@ -770,6 +816,18 @@ export class PositionGapRuntimeStore {
 		const canonical = row?.canonicalInput as
 			| { snapshot?: TargetBookSnapshotV1 }
 			| undefined;
+		// Contract v3 stores the book without its refresh stamps; the run row holds
+		// them. Join the two to rebuild the exact snapshot the planner read.
+		if (
+			canonical?.snapshot &&
+			row?.inputContractVersion === POSITION_GAP_INPUT_CONTRACT_V3 &&
+			row.runFacts
+		) {
+			return joinPositionGapInput(
+				canonical as unknown as PositionGapBookFactsV3,
+				row.runFacts as unknown as PositionGapRunFactsV1,
+			).snapshot;
+		}
 		return canonical?.snapshot ??
 			((row?.legacySnapshot as TargetBookSnapshotV1 | undefined) ?? null);
 	}
@@ -887,7 +945,50 @@ export class PositionGapRuntimeStore {
 	private async persistInputSnapshot(
 		scope: PositionGapRuntimeScope,
 		snapshot: NonNullable<PersistPositionGapPlanInput["inputSnapshot"]>,
-	): Promise<void> {
+	): Promise<{ reused: boolean }> {
+		const findExisting = async () => {
+			const [existing] = await this.db
+				.select({
+					algorithmId: polyAlgorithmInputSnapshots.algorithmId,
+					inputContractVersion:
+						polyAlgorithmInputSnapshots.inputContractVersion,
+				})
+				.from(polyAlgorithmInputSnapshots)
+				.where(
+					and(
+						eq(
+							polyAlgorithmInputSnapshots.billingAccountId,
+							scope.billingAccountId,
+						),
+						eq(
+							polyAlgorithmInputSnapshots.inputSnapshotId,
+							snapshot.input_snapshot_id,
+						),
+					),
+				)
+				.limit(1);
+			return existing;
+		};
+		const verify = (
+			existing:
+				| { algorithmId: string; inputContractVersion: string }
+				| undefined,
+		) => {
+			if (
+				!existing ||
+				existing.algorithmId !== snapshot.algorithm_id ||
+				existing.inputContractVersion !== snapshot.input_contract_version
+			) {
+				throw new Error("algorithm_input_snapshot_collision");
+			}
+		};
+		// task.1791071031: the id hashes decision facts only, so an unchanged book
+		// reuses its row. Read the key first: a reused id uploads no body.
+		const known = await findExisting();
+		if (known) {
+			verify(known);
+			return { reused: true };
+		}
 		const inserted = await this.db
 			.insert(polyAlgorithmInputSnapshots)
 			.values({
@@ -906,27 +1007,10 @@ export class PositionGapRuntimeStore {
 				],
 			})
 			.returning({ id: polyAlgorithmInputSnapshots.inputSnapshotId });
-		if (inserted.length > 0) return;
-		const [existing] = await this.db
-			.select({
-				algorithmId: polyAlgorithmInputSnapshots.algorithmId,
-				inputContractVersion: polyAlgorithmInputSnapshots.inputContractVersion,
-			})
-			.from(polyAlgorithmInputSnapshots)
-			.where(
-				and(
-					eq(polyAlgorithmInputSnapshots.billingAccountId, scope.billingAccountId),
-					eq(polyAlgorithmInputSnapshots.inputSnapshotId, snapshot.input_snapshot_id),
-				),
-			)
-			.limit(1);
-		if (
-			!existing ||
-			existing.algorithmId !== snapshot.algorithm_id ||
-			existing.inputContractVersion !== snapshot.input_contract_version
-		) {
-			throw new Error("algorithm_input_snapshot_collision");
-		}
+		if (inserted.length > 0) return { reused: false };
+		// A concurrent writer inserted the same content between the read and the insert.
+		verify(await findExisting());
+		return { reused: true };
 	}
 
 	async persistPlan(
@@ -954,10 +1038,28 @@ export class PositionGapRuntimeStore {
 		// bug.5051: lineage, not a lock-bearing fact. Written before the
 		// reservation transaction so a multi-MB insert never holds the advisory
 		// lock; an orphan row after a rolled-back plan is inert (content-addressed).
-		if (input.inputSnapshot) {
-			await this.persistInputSnapshot(input.scope, input.inputSnapshot);
+		// task.1791071031: lineage retention may delete an unreferenced snapshot
+		// between this upsert and the run insert (foreign key 23503). Upsert again
+		// and retry the transaction once; a second violation is thrown.
+		for (let attempt = 0; ; attempt += 1) {
+			const snapshotWrite = input.inputSnapshot
+				? await this.persistInputSnapshot(input.scope, input.inputSnapshot)
+				: { reused: false };
+			try {
+				const persisted = await this.persistPlanTransaction(input);
+				return { ...persisted, inputSnapshotReused: snapshotWrite.reused };
+			} catch (error) {
+				if (attempt === 0 && isInputSnapshotForeignKeyViolation(error)) {
+					continue;
+				}
+				throw error;
+			}
 		}
+	}
 
+	private async persistPlanTransaction(
+		input: PersistPositionGapPlanInput,
+	): Promise<Omit<PersistedPositionGapPlan, "inputSnapshotReused">> {
 		return this.db.transaction(async (tx) => {
 			await tx.execute(
 				sql`SELECT pg_advisory_xact_lock(hashtext(${`position-gap-v3:${input.scope.billingAccountId}`}))`,
@@ -1131,6 +1233,7 @@ export class PositionGapRuntimeStore {
 				targetSnapshotAsOf: input.snapshot.asOf,
 				targetSnapshotExpiresAt: input.snapshot.expiresAt,
 				inputSnapshotId: input.inputSnapshot?.input_snapshot_id ?? null,
+				runFacts: input.runFacts ?? null,
 				targetSnapshot: input.inputSnapshot ? null : input.snapshot.value,
 				plannerVersion: input.plannerVersion,
 				budgetUsdc: input.budgetUsdc.toString(),

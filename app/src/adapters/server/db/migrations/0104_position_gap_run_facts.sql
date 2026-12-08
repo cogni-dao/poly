@@ -1,0 +1,1 @@
+ALTER TABLE "poly_position_gap_runs" ADD COLUMN "run_facts" jsonb;

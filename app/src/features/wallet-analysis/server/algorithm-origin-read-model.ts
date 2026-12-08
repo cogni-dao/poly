@@ -119,11 +119,21 @@ export async function readAlgorithmOriginProjection(params: {
         f.client_order_id,
         s.algorithm_id AS snapshot_algorithm_id,
         s.canonical_input,
-        s.created_at AS snapshot_created_at
+        s.created_at AS snapshot_created_at,
+        run_book.as_of AS run_snapshot_as_of
       FROM poly_copy_trade_fills f
       LEFT JOIN poly_algorithm_input_snapshots s
         ON s.billing_account_id = f.billing_account_id
        AND s.input_snapshot_id = f.input_snapshot_id
+      -- task.1791071031: input contract v3 keeps refresh stamps on the run row.
+      LEFT JOIN LATERAL (
+        SELECT r.target_snapshot_as_of AS as_of
+        FROM poly_position_gap_actions a
+        JOIN poly_position_gap_runs r ON r.id = a.run_id
+        WHERE f.algorithm_id = 'poly.copy-mirror.position-gap'
+          AND a.client_order_id = f.client_order_id
+        LIMIT 1
+      ) run_book ON TRUE
       WHERE f.billing_account_id = ${params.billingAccountId}
         AND f.mode = ${mode}
         AND f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
@@ -205,9 +215,12 @@ export async function readAlgorithmOriginProjection(params: {
             THEN (token->>'shares')::numeric END AS shares,
           CASE WHEN COALESCE(token->>'averagePrice', '') ~ '^[0-9]+(\\.[0-9]+)?$'
             THEN (token->>'averagePrice')::numeric END AS average_price,
-          CASE WHEN COALESCE(e.canonical_input #>> '{snapshot,updatedAtMs}', '') ~ '^[0-9]+$'
-            THEN to_timestamp((e.canonical_input #>> '{snapshot,updatedAtMs}')::numeric / 1000.0)
-          END AS observed_at,
+          COALESCE(
+            CASE WHEN COALESCE(e.canonical_input #>> '{snapshot,updatedAtMs}', '') ~ '^[0-9]+$'
+              THEN to_timestamp((e.canonical_input #>> '{snapshot,updatedAtMs}')::numeric / 1000.0)
+            END,
+            e.run_snapshot_as_of
+          ) AS observed_at,
           lower(NULLIF(condition->>'conditionId', '')) = e.condition_id
             AND NULLIF(token->>'tokenId', '') = e.token_id AS identity_match
         FROM jsonb_array_elements(
