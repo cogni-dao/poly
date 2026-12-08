@@ -38,7 +38,9 @@ export function createSelectorConnectionScope(
 			timing.pool_wait_ms = now() - started;
 			phase = "validation";
 			const result = await (async () => {
-				const db = drizzle(reserved);
+				// postgres-js reservations omit the parent options Drizzle requires.
+				// Share its codecs while executing exclusively on this reserved lease.
+				const db = drizzle(Object.assign(reserved, { options: pool.options }));
 				const result = await run({
 					async execute(query) {
 						const queryStarted = now();
