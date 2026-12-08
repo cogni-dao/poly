@@ -24,6 +24,7 @@ import type { Database } from "@cogni/db-client";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
 	createLineageRetentionStore,
+	newDryRunWalk,
 	type RetentionMode,
 	runPositionGapLineageRetentionTick,
 } from "@/features/copy-trade/position-gap-lineage-retention";
@@ -52,6 +53,8 @@ export function startPositionGapLineageRetentionJob(
 		component: "position-gap-lineage-retention-job",
 	});
 	const store = createLineageRetentionStore(deps.db);
+	// The production dry run is a walk that resumes across ticks (bug.5103).
+	const dryRunWalk = newDryRunWalk();
 	let running = false;
 	let interval: ReturnType<typeof setInterval> | undefined;
 
@@ -71,6 +74,7 @@ export function startPositionGapLineageRetentionJob(
 			await runPositionGapLineageRetentionTick({
 				store,
 				mode: deps.mode,
+				dryRunWalk,
 				logger: log,
 			});
 		} catch (err: unknown) {
