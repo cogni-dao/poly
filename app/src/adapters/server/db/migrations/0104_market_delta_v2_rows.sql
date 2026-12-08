@@ -5,6 +5,7 @@
 --   poly_market_delta_runs     one run per wallet walk. Class: lineage (14 days). Internal, no RLS.
 -- Why every statement is idempotent: candidate-a already ran an earlier shape of this work under other tags (an earlier 0101 and 0102). On that lane the tables exist, so these CREATEs do nothing and 0105 reconciles the shape. A fresh lane gets the final shape here and 0105 does nothing.
 -- FORCE row level security is added by hand: drizzle-kit emits ENABLE only. The service-role writer (BYPASSRLS) is unaffected.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "poly_market_delta_rows" (
 	"our_wallet" text NOT NULL,
 	"target_wallet" text NOT NULL,

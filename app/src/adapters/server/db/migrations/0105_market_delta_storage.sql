@@ -2,6 +2,7 @@
 -- candidate-a ran an earlier 0101 (legs with a raw `payload` jsonb and per-leg settle columns) and an earlier 0102 under other tags. On that lane the tables already exist, so 0104 changed nothing and this migration does the work. On a fresh lane 0104 already made the final shape and every statement below does nothing. Every statement can run again.
 -- The guarded DELETE removes only legs whose stored vendor row lacks a required input (it could never feed a row). Expected on candidate-a: 0 such legs; the count could not be queried from outside that lane.
 -- The `payload_hash` of existing legs hashed the whole vendor row; the writer rewrites a leg whose hash differs on its next complete walk, so the old value is harmless.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 ALTER TABLE "poly_market_delta_runs" ADD COLUMN IF NOT EXISTS "tombstoned_legs" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "poly_market_delta_runs" ADD COLUMN IF NOT EXISTS "absent_legs" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "poly_market_delta_runs" ADD COLUMN IF NOT EXISTS "dropped_legs" integer DEFAULT 0 NOT NULL;--> statement-breakpoint

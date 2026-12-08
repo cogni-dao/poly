@@ -12,7 +12,7 @@
  *   - CROSS_TENANT_IS_ZERO: a grant on account A never exposes account B.
  *   - DELEGATED_READ_GRANTS_NO_WRITE: the delegate cannot insert, update or delete; the owner can write only its own account.
  * Side-effects: IO (testcontainers Postgres)
- * Links: task.1791071019, app/src/adapters/server/db/migrations/0101_market_delta_v2_rows.sql, app/tests/component/db/account-grant-rls.int.test.ts (precedent)
+ * Links: task.1791071019, app/src/adapters/server/db/migrations/*_market_delta_v2_rows.sql (the market-delta migration), app/tests/component/db/account-grant-rls.int.test.ts (precedent)
  * @internal
  */
 
