@@ -46,7 +46,7 @@
  * @public
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
   type PolyTraderWallet,
@@ -647,10 +647,12 @@ export async function runTraderObservationTick(
   let targetPositionRows = 0;
   if (!deps.signal?.aborted && scope === "all") {
     stage("hydrate_copy_targets");
+    const selectionReqId = randomUUID();
     try {
       const hydration = await hydrateCopyTargetPositions({
         db: deps.db,
         withSelectorConnection: deps.withSelectorConnection,
+        selectionReqId,
         client: deps.client,
         logger: log,
         ...(deps.signal === undefined ? {} : { signal: deps.signal }),
@@ -665,6 +667,7 @@ export async function runTraderObservationTick(
         {
           event: "poly.trader.target_positions_v2",
           phase: "selection_failed",
+          reqId: selectionReqId,
           error_class: "persistence_read_error",
           err_class,
           err_code,

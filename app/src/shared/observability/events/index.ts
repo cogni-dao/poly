@@ -182,4 +182,11 @@ export const EVENT_NAMES = {
 } as const;
 
 export type EventName = (typeof EVENT_NAMES)[keyof typeof EVENT_NAMES];
+/** Safe terminal selector failures, independent of arbitrary driver messages. */
+export const SELECTOR_TIMING_ERROR_CODES = {
+	acquire: "selector_acquisition_failed",
+	query: "selector_query_failed",
+	validation: "selector_validation_failed",
+	release: "selector_release_failed",
+} as const;
 export type { EventBase };

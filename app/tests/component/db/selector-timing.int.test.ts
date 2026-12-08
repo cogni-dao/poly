@@ -15,6 +15,71 @@ function createPool() {
 }
 
 describe("selector timing on the existing pool", () => {
+	it("reports acquisition rejection without inventing query duration", async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl)
+			throw new Error("DATABASE_URL required: run component config");
+		const url = new URL(databaseUrl);
+		url.password = "invalid-component-test-password";
+		const pool = postgres(url.toString(), { max: 1, connect_timeout: 1 });
+		let timing: SelectorTiming | undefined;
+		try {
+			await expect(
+				createSelectorConnectionScope(pool)(
+					(db) => db.execute(sql`SELECT 1`),
+					(value) => {
+						timing = value;
+					},
+				),
+			).rejects.toMatchObject({ code: "28P01" });
+			expect(timing).toMatchObject({
+				pool_wait_ms: null,
+				query_ms: null,
+				query_started: false,
+				query_ok: false,
+				failure_phase: "acquire",
+			});
+		} finally {
+			await pool.end({ timeout: 1 });
+		}
+	});
+
+	it("excludes failed grouping from query time and returns the max1 lease", async () => {
+		const pool = createPool();
+		let clock = 0;
+		const scope = createSelectorConnectionScope(pool, () => clock);
+		const failure = new Error("private grouping payload");
+		let timing: SelectorTiming | undefined;
+		try {
+			await expect(
+				scope(
+					async (db) => {
+						await db.execute(sql`SELECT 42 AS answer`);
+						clock = 1000;
+						throw failure;
+					},
+					(value) => {
+						timing = value;
+					},
+				),
+			).rejects.toBe(failure);
+			expect(timing).toMatchObject({
+				query_ms: 0,
+				query_ok: true,
+				failure_phase: "validation",
+			});
+			const rows = await scope(
+				(db) => db.execute(sql`SELECT 7 AS answer`),
+				() => {},
+			);
+			expect(Array.from(rows as Array<{ answer: number }>)).toEqual([
+				{ answer: 7 },
+			]);
+		} finally {
+			await pool.end({ timeout: 1 });
+		}
+	});
+
 	it("separates a controlled acquisition wait from the query and returns unchanged rows", async () => {
 		const pool = createPool();
 		const held = await pool.reserve();
@@ -57,6 +122,8 @@ describe("selector timing on the existing pool", () => {
 				query_ms: 0,
 				query_started: true,
 				query_ok: true,
+				failure_phase: null,
+				dependency_reason: null,
 			});
 
 			// Time spent after acquisition belongs to query_ms, never pool_wait_ms.
@@ -76,6 +143,8 @@ describe("selector timing on the existing pool", () => {
 				query_ms: 80,
 				query_started: true,
 				query_ok: true,
+				failure_phase: null,
+				dependency_reason: null,
 			});
 
 			// Also exercise the native clock and driver. Only lower bounds apply;

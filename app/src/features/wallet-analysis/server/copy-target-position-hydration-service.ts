@@ -48,7 +48,10 @@ import type {
 	SelectorTiming,
 	WithSelectorConnection,
 } from "@/ports/selector-timing.port";
-import { EVENT_NAMES } from "@/shared/observability/events";
+import {
+	EVENT_NAMES,
+	SELECTOR_TIMING_ERROR_CODES,
+} from "@/shared/observability/events";
 import { logEvent } from "@/shared/observability/server";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 import { liveCurrentPositionSql } from "./current-position-staleness";
@@ -359,6 +362,7 @@ export async function readCopyTargetPositionCohorts(db: {
 export async function hydrateCopyTargetPositions(input: {
 	db: Db;
 	withSelectorConnection?: WithSelectorConnection<SQL> | undefined;
+	selectionReqId?: string | undefined;
 	client: PolymarketDataApiClient;
 	logger: LoggerPort;
 	signal?: AbortSignal | undefined;
@@ -371,7 +375,10 @@ export async function hydrateCopyTargetPositions(input: {
 		query_ms: null,
 		query_started: false,
 		query_ok: false,
+		failure_phase: null,
+		dependency_reason: null,
 	};
+	let fallbackQueryOk = false;
 	try {
 		cohorts = input.withSelectorConnection
 			? await input.withSelectorConnection(
@@ -380,16 +387,30 @@ export async function hydrateCopyTargetPositions(input: {
 						timing = value;
 					},
 				)
-			: await readCopyTargetPositionCohorts(input.db);
+			: await readCopyTargetPositionCohorts({
+					async execute(query) {
+						const rows = await input.db.execute(query);
+						fallbackQueryOk = true;
+						return rows;
+					},
+				});
 		selected = true;
+	} catch (error) {
+		timing.failure_phase ??=
+			timing.query_ok || fallbackQueryOk ? "validation" : "query";
+		timing.dependency_reason ??= "other";
+		throw error;
 	} finally {
 		try {
 			logEvent(
 				input.logger,
 				EVENT_NAMES.POLY_TRADER_TARGET_POSITIONS_V2,
 				{
-					reqId: randomUUID(),
+					reqId: input.selectionReqId ?? randomUUID(),
 					outcome: selected ? "success" : "error",
+					errorCode: timing.failure_phase
+						? SELECTOR_TIMING_ERROR_CODES[timing.failure_phase]
+						: null,
 					phase: "selection_timing",
 					elapsed_ms: performance.now() - selectionStartedAt,
 					...timing,
@@ -398,8 +419,8 @@ export async function hydrateCopyTargetPositions(input: {
 					timing_version: 1,
 					measurement_reason: !input.withSelectorConnection
 						? "unsupported_executor"
-						: !timing.query_started
-							? "acquisition_failed"
+						: timing.failure_phase
+							? SELECTOR_TIMING_ERROR_CODES[timing.failure_phase]
 							: null,
 					selection_ok: selected,
 				},
