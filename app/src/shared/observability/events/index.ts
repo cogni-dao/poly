@@ -99,6 +99,7 @@ export const EVENT_NAMES = {
 	POLY_REDEEM_DIFF_TICK_COMPLETE: "feature.poly_redeem.diff_tick.complete",
 	POLY_REDEEM_DIFF_TICK_FAILED: "feature.poly_redeem.diff_tick.failed",
 	POLY_REDEEM_DIFF_TICK_SKIPPED: "poly.ctf.redeem.diff_tick_skipped",
+	POLY_REDEEM_REAPER_CANDIDATES: "poly.ctf.redeem.reaper_candidates",
 	POLY_REDEEM_LIFECYCLE_MIRRORED: "feature.poly_redeem.lifecycle_mirrored",
 	POLY_REDEEM_LIFECYCLE_MIRROR_FAILED:
 		"feature.poly_redeem.lifecycle_mirror_failed",
