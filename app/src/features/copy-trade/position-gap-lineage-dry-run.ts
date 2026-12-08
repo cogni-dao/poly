@@ -59,8 +59,10 @@ export interface DryRunGroup {
 	totalBytes: number;
 	eligibleRows: number;
 	eligibleBytes: number;
-	/** Distinct (algorithm, clock hour) buckets among eligible rows: the hourly-keep floor. */
-	eligibleHourBuckets: number;
+	/** Replay-sample rows: the oldest eligible row of each clock hour, under 90 days old. */
+	sampleRows: number;
+	/** Exact stored bytes of those sample rows. */
+	sampleBytes: number;
 }
 
 export interface DryRunSnapshots {
@@ -233,7 +235,8 @@ function addGroups(walk: DryRunWalk, account: string, groups: DryRunGroup[]) {
 			have.totalBytes += g.totalBytes;
 			have.eligibleRows += g.eligibleRows;
 			have.eligibleBytes += g.eligibleBytes;
-			have.eligibleHourBuckets += g.eligibleHourBuckets;
+			have.sampleRows += g.sampleRows;
+			have.sampleBytes += g.sampleBytes;
 		} else {
 			walk.groups.set(key, { ...g });
 		}
@@ -257,6 +260,7 @@ export async function advanceDryRunWalk(
 	const cutoffAt = walk.cutoff;
 	// A new tick retries every unit that failed in the last one.
 	for (const u of walk.units) u.failed = false;
+	walk.failedCode = null;
 	for (;;) {
 		if (shouldStop()) return;
 		const unit = walk.units.find((u) => !u.done && !u.failed);
@@ -309,9 +313,13 @@ export async function advanceDryRunWalk(
 			unit.failures += 1;
 			unit.rows = Math.max(DRY_RUN_MIN_WINDOW_ROWS, Math.floor(unit.rows / 2));
 			if (unit.failures >= DRY_RUN_UNIT_FAILURES) {
+				// At the floor a whole clock hour is still too big for one statement.
+				const atFloor = unit.rows <= DRY_RUN_MIN_WINDOW_ROWS;
 				unit.failed = true;
 				unit.failures = 0;
-				walk.failedCode ??= errorCode(err);
+				walk.failedCode ??= atFloor
+					? `window_at_floor:${errorCode(err)}`
+					: errorCode(err);
 			}
 		}
 	}
@@ -344,12 +352,12 @@ export interface DryRunSummary {
 	totalSnapshots: number;
 	totalSnapshotBytes: number;
 	/**
-	 * Replay-sample floor: distinct (algorithm, contract version, clock hour) buckets among
-	 * eligible rows younger than 90 days. The target key arrives with the decisions index.
+	 * Replay-sample rows and their exact bytes: the oldest eligible row of each (algorithm,
+	 * contract version, UTC clock hour) younger than 90 days. The per-target key arrives with
+	 * the decisions index.
 	 */
-	hourlyKeepRows: number;
-	/** Hourly-keep bytes: each group's buckets x its mean eligible row bytes. */
-	hourlyKeepBytes: number;
+	sampleRows: number;
+	sampleBytes: number;
 	groups: DryRunGroup[];
 	perAccount: Array<{
 		billingAccountId: string;
@@ -364,14 +372,7 @@ export function summarizeDryRunWalk(walk: DryRunWalk): DryRunSummary {
 	);
 	const sum = (pick: (g: DryRunGroup) => number) =>
 		groups.reduce((total, g) => total + pick(g), 0);
-	const hourlyKeepBytes = groups.reduce(
-		(total, g) =>
-			total +
-			(g.eligibleRows > 0
-				? Math.round((g.eligibleBytes / g.eligibleRows) * g.eligibleHourBuckets)
-				: 0),
-		0,
-	);
+	const sampleBytes = sum((g) => g.sampleBytes);
 	return {
 		complete: isWalkDone(walk),
 		unitsDone: walk.units?.filter((u) => u.done).length ?? 0,
@@ -387,15 +388,15 @@ export function summarizeDryRunWalk(walk: DryRunWalk): DryRunSummary {
 		keptSnapshotsFill: walk.keptSnapshotsFill,
 		keptSnapshotsDecision: walk.keptSnapshotsDecision,
 		keptSnapshotsRun: walk.keptSnapshotsRun,
-		eligibleSnapshots: sum((g) => g.eligibleRows) - sum((g) => g.eligibleHourBuckets),
+		eligibleSnapshots: sum((g) => g.eligibleRows) - sum((g) => g.sampleRows),
 		eligibleSnapshotBytes:
-			sum((g) => g.eligibleBytes) - hourlyKeepBytes,
+			sum((g) => g.eligibleBytes) - sampleBytes,
 		eligibleSnapshotsBeforeSample: sum((g) => g.eligibleRows),
 		eligibleSnapshotBytesBeforeSample: sum((g) => g.eligibleBytes),
 		totalSnapshots: sum((g) => g.totalRows),
 		totalSnapshotBytes: sum((g) => g.totalBytes),
-		hourlyKeepRows: sum((g) => g.eligibleHourBuckets),
-		hourlyKeepBytes,
+		sampleRows: sum((g) => g.sampleRows),
+		sampleBytes,
 		groups,
 		perAccount: [...walk.perAccount.entries()].map(([billingAccountId, v]) => ({
 			billingAccountId,

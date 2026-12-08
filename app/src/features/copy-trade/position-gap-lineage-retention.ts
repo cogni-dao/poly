@@ -339,8 +339,9 @@ export function dryRunSnapshotsStatement(
 	return sql`WITH win AS (
       SELECT s.algorithm_id, s.input_contract_version,
         (pg_column_size(s.canonical_input) + pg_column_size(s.quality))::bigint AS bytes,
-        date_trunc('hour', s.created_at) AS hour,
+        date_trunc('hour', s.created_at AT TIME ZONE 'UTC') AS hour,
         s.created_at AS created_at,
+        s.input_snapshot_id AS snapshot_id,
         s.created_at < ${at} AS aged,
         CASE WHEN s.created_at < ${at} THEN ${snapshotHasFill("s")} ELSE false END AS has_fill,
         CASE WHEN s.created_at < ${at} THEN ${snapshotHasPlacedOrErrorDecision("s")} ELSE false END AS has_decision,
@@ -353,17 +354,27 @@ export function dryRunSnapshotsStatement(
     flagged AS (
       SELECT *, (aged AND NOT has_fill AND NOT has_decision AND NOT has_kept_run) AS eligible
       FROM win
+    ),
+    ranked AS (
+      -- Eligible rows rank first in each (algorithm, contract version, hour); the oldest
+      -- young-enough one is the replay sample. Windows hold whole hours, so ranks are exact.
+      SELECT *, row_number() OVER (
+        PARTITION BY algorithm_id, input_contract_version, hour
+        ORDER BY (NOT eligible), created_at, snapshot_id
+      ) AS hour_rank
+      FROM flagged
     )
     SELECT algorithm_id, input_contract_version,
       count(*)::int AS total_rows,
       COALESCE(sum(bytes), 0)::bigint AS total_bytes,
       count(*) FILTER (WHERE eligible)::int AS eligible_rows,
       COALESCE(sum(bytes) FILTER (WHERE eligible), 0)::bigint AS eligible_bytes,
-      count(DISTINCT hour) FILTER (WHERE eligible AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int))::int AS eligible_hours,
+      count(*) FILTER (WHERE eligible AND hour_rank = 1 AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int))::int AS sample_rows,
+      COALESCE(sum(bytes) FILTER (WHERE eligible AND hour_rank = 1 AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int)), 0)::bigint AS sample_bytes,
       count(*) FILTER (WHERE aged AND has_fill)::int AS kept_fill,
       count(*) FILTER (WHERE aged AND NOT has_fill AND has_decision)::int AS kept_decision,
       count(*) FILTER (WHERE aged AND NOT has_fill AND NOT has_decision AND has_kept_run)::int AS kept_run
-    FROM flagged
+    FROM ranked
     GROUP BY algorithm_id, input_contract_version`;
 }
 
@@ -377,7 +388,7 @@ export function snapshotWindowBoundaryStatement(
 	after: string,
 	rows: number = DRY_RUN_WINDOW_ROWS,
 ): SQL {
-	return sql`SELECT (date_trunc('hour', edge.created_at) + interval '1 hour' - interval '1 microsecond')::text AS boundary
+	return sql`SELECT ((date_trunc('hour', edge.created_at AT TIME ZONE 'UTC') + interval '1 hour' - interval '1 microsecond') AT TIME ZONE 'UTC')::text AS boundary
     FROM (
       SELECT s.created_at FROM poly_algorithm_input_snapshots s
       WHERE s.billing_account_id = ${billingAccountId}
@@ -565,7 +576,8 @@ export function createLineageRetentionStore(
 					totalBytes: Number(r.total_bytes ?? 0),
 					eligibleRows: Number(r.eligible_rows ?? 0),
 					eligibleBytes: Number(r.eligible_bytes ?? 0),
-					eligibleHourBuckets: Number(r.eligible_hours ?? 0),
+					sampleRows: Number(r.sample_rows ?? 0),
+					sampleBytes: Number(r.sample_bytes ?? 0),
 				})),
 				keptFill: rows.reduce((n, r) => n + Number(r.kept_fill ?? 0), 0),
 				keptDecision: rows.reduce((n, r) => n + Number(r.kept_decision ?? 0), 0),
@@ -870,8 +882,8 @@ export async function runPositionGapLineageRetentionTick(
 				eligible_snapshot_bytes_before_sample: d.eligibleSnapshotBytesBeforeSample,
 				total_snapshots: d.totalSnapshots,
 				total_snapshot_bytes: d.totalSnapshotBytes,
-				sample_rows: d.hourlyKeepRows,
-				sample_bytes: d.hourlyKeepBytes,
+				sample_rows: d.sampleRows,
+				sample_bytes: d.sampleBytes,
 				kept_runs_status: d.keptRunsStatus,
 				kept_runs_referenced_by_action_or_cohort: d.keptRunsReferenced,
 				kept_runs_newest: d.keptRunsNewest,
@@ -880,10 +892,11 @@ export async function runPositionGapLineageRetentionTick(
 				kept_snapshots_kept_run: d.keptSnapshotsRun,
 				max_wal_size: result.maxWalSize,
 				per_account: d.perAccount.map((a) => ({
-					billingAccountId: a.billingAccountId,
+					billing_account_id: a.billingAccountId,
 					eligible_rows_before_sample: a.eligibleSnapshots,
 					eligible_bytes_before_sample: a.eligibleBytes,
 				})),
+				groups_total: d.groups.length,
 				by_algorithm: d.groups.slice(0, 20).map((g) => ({
 					algorithm_id: g.algorithmId,
 					input_contract_version: g.contractVersion,
@@ -891,7 +904,7 @@ export async function runPositionGapLineageRetentionTick(
 					total_bytes: g.totalBytes,
 					eligible_rows: g.eligibleRows,
 					eligible_bytes: g.eligibleBytes,
-					sample_rows: g.eligibleHourBuckets,
+					sample_rows: g.sampleRows,
 				})),
 			},
 			"position-gap lineage retention dry run: rows and bytes a delete would remove",

@@ -439,7 +439,7 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 				keptSnapshotsDecision: 2,
 				keptSnapshotsRun: 7,
 				// All three eligible rows were created in the same clock hour.
-				hourlyKeepRows: 1,
+				sampleRows: 1,
 			});
 			// Exact bytes: eligible bytes are part of, and less than, the total bytes.
 			expect(snapshotsDry.eligibleSnapshotBytesBeforeSample).toBeGreaterThan(0);
@@ -478,6 +478,122 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		expect(await snapshotIds(account)).toHaveLength(
 			Object.keys(snapshots).length,
 		);
+	});
+
+	it("dry run is exact across clock hours, algorithms and the 90-day edge, and reads no TOAST blocks", async () => {
+		const hourOwner = randomUUID();
+		const hourAccount = randomUUID();
+		await db.insert(users).values({
+			id: hourOwner,
+			name: "Lineage hours",
+			walletAddress: `0x${hourOwner.replaceAll("-", "")}${"0".repeat(8)}`.slice(0, 42),
+		});
+		await db
+			.insert(billingAccounts)
+			.values({ id: hourAccount, ownerUserId: hourOwner, balanceCredits: 0n });
+		try {
+			// Incompressible 1 MB payloads land in TOAST, so a detoast would show in the counters.
+			const payload = sql`jsonb_build_object('pad', (SELECT string_agg(md5(i::text || ${hourAccount}), '') FROM generate_series(1, 30000) i))`;
+			const row = (
+				id: string,
+				algorithm: string,
+				created: ReturnType<typeof sql>,
+			) => sql`INSERT INTO poly_algorithm_input_snapshots
+				(billing_account_id, created_by_user_id, input_snapshot_id, algorithm_id,
+				 input_contract_version, canonical_input, quality, created_at)
+				VALUES (${hourAccount}, ${hourOwner}, ${sha(id)}, ${algorithm}, 'c1', ${payload},
+				 '{}'::jsonb, ${created})`;
+			// h1 and h2 are clock hours well inside 48h..90d; the old row is past 90 days.
+			const h1 = sql`date_trunc('hour', now() - interval '60 hours')`;
+			const h2 = sql`date_trunc('hour', now() - interval '63 hours')`;
+			await db.execute(row("a1", "algo-x", sql`${h1} + interval '5 minutes'`));
+			await db.execute(row("a2", "algo-x", sql`${h1} + interval '25 minutes'`));
+			await db.execute(row("b1", "algo-x", sql`${h2} + interval '10 minutes'`));
+			await db.execute(row("c1", "algo-y", sql`${h1} + interval '15 minutes'`));
+			await db.execute(row("d-old", "algo-x", sql`now() - interval '100 days'`));
+			await db.execute(row("e-young", "algo-x", sql`now() - interval '10 hours'`));
+
+			const oracle = await db.execute(sql`
+				SELECT
+				  sum(pg_column_size(canonical_input) + pg_column_size(quality))::bigint AS total_bytes,
+				  sum(pg_column_size(canonical_input) + pg_column_size(quality))
+				    FILTER (WHERE created_at < now() - interval '48 hours')::bigint AS eligible_bytes,
+				  sum(pg_column_size(canonical_input) + pg_column_size(quality))
+				    FILTER (WHERE input_snapshot_id IN (${sql.join(
+							["a1", "b1", "c1"].map((id) => sql`${sha(id)}`),
+							sql`, `,
+						)}))::bigint AS sample_bytes
+				FROM poly_algorithm_input_snapshots WHERE billing_account_id = ${hourAccount}`);
+			const exact = oracle[0] as {
+				total_bytes: string;
+				eligible_bytes: string;
+				sample_bytes: string;
+			};
+
+			const summaries = [];
+			for (const windowRows of [1, 2, 1_000]) {
+				const walk = newDryRunWalk();
+				startDryRunWalk(
+					walk,
+					[],
+					[hourAccount],
+					Date.now(),
+					await store.walkCutoff(),
+					windowRows,
+				);
+				await advanceDryRunWalk(store, walk, () => false);
+				summaries.push(summarizeDryRunWalk(walk));
+			}
+			for (const summary of summaries) {
+				expect(summary.complete).toBe(true);
+				expect(summary.totalSnapshots).toBe(6);
+				expect(summary.totalSnapshotBytes).toBe(Number(exact.total_bytes));
+				// Five rows are old enough; the 10-hour-old row is not.
+				expect(summary.eligibleSnapshotsBeforeSample).toBe(5);
+				expect(summary.eligibleSnapshotBytesBeforeSample).toBe(
+					Number(exact.eligible_bytes),
+				);
+				// Samples: a1 (oldest of h1/algo-x), b1 (h2), c1 (h1/algo-y). a2 is not the oldest
+				// of its hour, and d-old is past 90 days.
+				expect(summary.sampleRows).toBe(3);
+				expect(summary.sampleBytes).toBe(Number(exact.sample_bytes));
+				expect(summary.eligibleSnapshots).toBe(2);
+				expect(
+					summary.groups
+						.map((g) => `${g.algorithmId}:${g.eligibleRows}:${g.sampleRows}`)
+						.sort(),
+				).toEqual(["algo-x:4:2", "algo-y:1:1"]);
+			}
+
+			// The walk's statement reads the TOAST pointer, never the payload. Buffer counts show it:
+			// the control statement detoasts about 1 MB a row and touches far more buffers.
+			const buffers = async (statement: ReturnType<typeof sql>) =>
+				await db.transaction(async (tx) => {
+					const plan = await tx.execute(
+						sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
+					);
+					const root = (
+						plan[0] as {
+							"QUERY PLAN": Array<{
+								Plan: { "Shared Hit Blocks": number; "Shared Read Blocks": number };
+							}>;
+						}
+					)["QUERY PLAN"][0]?.Plan;
+					return (root?.["Shared Hit Blocks"] ?? 0) + (root?.["Shared Read Blocks"] ?? 0);
+				});
+			const window = await buffers(dryRunSnapshotsStatement(hourAccount));
+			const control = await buffers(
+				sql`SELECT sum(length(canonical_input::text)) FROM poly_algorithm_input_snapshots WHERE billing_account_id = ${hourAccount}`,
+			);
+			expect(control).toBeGreaterThan(500);
+			expect(window * 5).toBeLessThan(control);
+		} finally {
+			await db
+				.delete(polyAlgorithmInputSnapshots)
+				.where(eq(polyAlgorithmInputSnapshots.billingAccountId, hourAccount));
+			await db.delete(billingAccounts).where(eq(billingAccounts.id, hourAccount));
+			await db.delete(users).where(eq(users.id, hourOwner));
+		}
 	});
 
 	it("deletes expired unreferenced lineage and keeps everything a ledger row needs", async () => {

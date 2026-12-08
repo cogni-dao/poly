@@ -38,7 +38,8 @@ const GROUP = (rows: number, bytes: number, hours: number) => ({
 	totalBytes: bytes,
 	eligibleRows: rows - 1,
 	eligibleBytes: bytes - 10,
-	eligibleHourBuckets: hours,
+	sampleRows: hours,
+	sampleBytes: hours * 100,
 });
 
 function store(options: {
@@ -96,12 +97,13 @@ describe("dry-run walk", () => {
 			complete: true,
 			windows: 3,
 			eligibleSnapshots: 21,
-			eligibleSnapshotBytes: 2_310,
+			eligibleSnapshotBytes: 2_370,
 			eligibleSnapshotsBeforeSample: 27,
 			eligibleSnapshotBytesBeforeSample: 2_970,
 			totalSnapshots: 30,
 			totalSnapshotBytes: 3_000,
-			hourlyKeepRows: 6,
+			sampleRows: 6,
+			sampleBytes: 600,
 			keptSnapshotsFill: 3,
 			keptSnapshotsDecision: 6,
 			keptSnapshotsRun: 9,
