@@ -3,7 +3,7 @@
 
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
- * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@1`).
+ * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@1`, `poly.db-storage@1`).
  * Scope: Composition only; no measurement logic lives here.
  * Invariants: Observations are scoped to this node's id and deploy environment; the HTTP route and core__goal_progress share one goal-progress reader.
  * Side-effects: none (factories only)
@@ -20,6 +20,7 @@ import { createMetricTools } from "@cogni/shared-ai-tools";
 import type { Sql } from "postgres";
 import type { MetricsQueryPort } from "@/ports";
 import { getNodeId } from "@/shared/config";
+import { createDbStorageCalculator } from "./db-storage-calculator";
 import { createMarketDeltaCalculator } from "./market-delta-calculator";
 import { createWalletPnlCalculator } from "./wallet-pnl-calculator";
 
@@ -30,7 +31,7 @@ export function createGoalMetrics(deps: {
   observationsSql: Sql;
   environment: string;
   log(event: object): void;
-  /** Read by `http.requests@1`; absent reads unknown (`prometheus:not_configured`). */
+  /** Read by `http.requests@1` and `poly.db-storage@1`; absent reads unknown (`prometheus:not_configured`). */
   metricsQuery?: MetricsQueryPort;
 }) {
   const { metricsQuery, ...rest } = deps;
@@ -44,6 +45,13 @@ export function createGoalMetrics(deps: {
     nodeCalculators: [
       createWalletPnlCalculator(),
       createMarketDeltaCalculator(),
+      // This node's own `poly_db_*` gauges, read through the same port as
+      // `http.requests@1`; absent series read unavailable (task.1791071027).
+      createDbStorageCalculator({
+        node: getNodeId(),
+        environment: deps.environment,
+        ...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
+      }),
     ],
   });
 }
