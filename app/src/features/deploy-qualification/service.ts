@@ -10,7 +10,6 @@ import type {
 	OrderIntent,
 	OrderReceipt,
 } from "@cogni/poly-market-provider";
-import { z } from "zod";
 import {
 	type QualificationChallenge,
 	type QualificationCompanion,
@@ -20,11 +19,13 @@ import {
 	qualificationHelper,
 	qualificationOperation,
 	qualificationReadiness,
-	qualificationReadinessMap,
 	qualificationSubject,
 } from "@/contracts/deploy.qualification.v1.contract";
+import { reservationSchema } from "@/shared/util/qualification-reservation";
 import { assertQualificationCompanions, QualificationError } from "./challenge";
-import { qualificationFixtures, type QualificationFixture } from "./fixtures";
+import type { QualificationFixture } from "./fixtures";
+
+export { isFixedQualificationReservation } from "@/shared/util/qualification-reservation";
 
 /** Configured native HTTP resource. Features never construct fetch or adapter clients. */
 export interface QualificationCompanionTransport {
@@ -109,25 +110,6 @@ export async function observePaperCompanion(
 	});
 }
 
-const reservationSchema = qualificationSubject
-	.extend({
-		helper: qualificationHelper,
-		companionReadiness: qualificationReadinessMap,
-		reservedAt: z.iso.datetime(),
-	})
-	.strict();
-/** Only the configured paper fixture may reserve an operation without an exchange token. */
-export function isFixedQualificationReservation(input: {
-  billing_account_id: string; created_by_user_id: string; mode: string;
-  reservation: unknown;
-}): boolean {
-  const parsed = reservationSchema.safeParse(input.reservation);
-  if (!parsed.success || input.mode !== "paper") return false;
-  const env = parsed.data.env;
-  if (env === "production") return false;
-  const fixture = qualificationFixtures[env];
-  return input.billing_account_id === fixture.accountId && input.created_by_user_id === fixture.ownerId;
-}
 type SavedOperation = {
 	status: string;
 	mode: string;
