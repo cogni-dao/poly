@@ -58,6 +58,16 @@ export const EVENT_NAMES = {
 	// Reconciler skipped an account with no buildable executor (bug.5050): one per account per tick.
 	POLY_MIRROR_RECONCILE_ACCOUNT_UNAVAILABLE:
 		"poly.mirror.reconcile.account_unavailable",
+	// Position-gap lineage retention (task.1791071028, poly-storage-retention). Pruned: delete-mode tick with rows/bytes per table.
+	POLY_DB_RETENTION_PRUNED: "poly.db_retention.pruned",
+	// Production dry run: exact rows and stored bytes a delete would remove, for the human delete decision.
+	POLY_DB_RETENTION_DRY_RUN: "poly.db_retention.dry_run",
+	// Tick probed nothing because a required CONCURRENTLY-built index is missing or invalid.
+	POLY_DB_RETENTION_SKIPPED: "poly.db_retention.skipped",
+	// The retention job failed to start at boot: unreferenced lineage is not expiring.
+	POLY_DB_RETENTION_BOOT_FAILED: "poly.db_retention.boot_failed",
+	// A retention unit failed (statement timeout, connection loss); `code` is the Postgres error code. The next tick resumes.
+	POLY_DB_RETENTION_FAILED: "poly.db_retention.failed",
 	// Goal metrics (story.0021): refresh dispatch receipt and goals read.
 	METRIC_REFRESH_COMPLETE: "metric.refresh_complete",
 	GOALS_PROGRESS_READ: "goals.progress_read",

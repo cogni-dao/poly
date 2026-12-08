@@ -159,7 +159,16 @@ export const polyCopyTradeTargets = pgTable(
   ]
 );
 
-/** Content-addressed, immutable algorithm inputs. Runtime writes are insert-only. */
+/**
+ * Content-addressed, immutable algorithm inputs. Runtime writes are insert-only.
+ *
+ * Data class: lineage. Position-gap hashes `nowMs` into `canonical_input`, so
+ * every 30s reconcile writes a new multi-MB row (bug.5540: 89.5 GB of 105 GB).
+ * A snapshot is kept forever only while a position-gap run, any
+ * `poly_copy_trade_fills` row, or a non-`skipped` (placed/error) `poly_copy_trade_decisions`
+ * row references it; an unreferenced snapshot expires after 48 hours. The leader
+ * job `position-gap-lineage-retention` owns the delete (task.1791071028).
+ */
 export const polyAlgorithmInputSnapshots = pgTable(
   "poly_algorithm_input_snapshots",
   {
@@ -310,6 +319,11 @@ export const polyCopyTradeFills = pgTable(
         AND (COALESCE(${table.shares}, 0) > 0 OR ${table.status} = 'filled'
           OR (COALESCE(${table.attributes}->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
             AND (${table.attributes}->>'filled_size_usdc')::numeric > 0))`),
+    // task.1791071028: lineage retention probe — "does any fill reference this
+    // input snapshot". Built CONCURRENTLY by the 0101 sidecar manifest.
+    index("poly_copy_trade_fills_input_snapshot_idx")
+      .on(table.billingAccountId, table.inputSnapshotId)
+      .where(sql`${table.inputSnapshotId} IS NOT NULL`),
     // Tenant-scoped queries.
     index("poly_copy_trade_fills_billing_account_idx").on(
       table.billingAccountId
@@ -532,6 +546,15 @@ export const polyCopyTradeDecisions = pgTable(
       table.decidedAt.desc(),
       table.id.desc()
     ),
+    // task.1791071028: lineage retention probe — "does any placed or errored
+    // decision reference this input snapshot". Partial on the probe's exact
+    // predicate (outcome <> 'skipped'; the check constraint leaves placed and
+    // error), so the bulk of skipped decisions are not indexed.
+    index("poly_copy_trade_decisions_input_snapshot_idx")
+      .on(table.billingAccountId, table.inputSnapshotId)
+      .where(
+        sql`${table.inputSnapshotId} IS NOT NULL AND ${table.outcome} <> 'skipped'`
+      ),
     check(
       "poly_copy_trade_decisions_outcome_check",
       sql`${table.outcome} IN ('placed','skipped','error')`

@@ -703,6 +703,20 @@
       "breakpoints": true
     },
     {
+      "idx": 101,
+      "version": "7",
+      "when": 1796723200000,
+      "tag": "0101_lineage_retention_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1796723404960,
+      "tag": "0102_drop_current_positions_observed_idx",
+      "breakpoints": true
+    },
+    {
       "idx": 104,
       "version": "7",
       "when": 1796756410263,

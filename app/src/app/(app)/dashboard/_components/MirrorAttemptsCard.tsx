@@ -108,7 +108,10 @@ function attemptMarketLabel(row: PolyCopyTradeAttempt): string {
 }
 
 function algorithmLabel(row: PolyCopyTradeAttempt): string {
-  if (row.algorithm.availability === "unavailable") return "Legacy";
+  if (row.algorithm.availability === "unavailable")
+    return row.algorithm.reason === "input_snapshot_expired"
+      ? "Snapshot expired"
+      : "Legacy";
   const family = row.algorithm.algorithm_id.replace("poly.copy-mirror.", "");
   return `${family} · ${row.algorithm.algorithm_version_id.slice(-8)}`;
 }

@@ -1,0 +1,30 @@
+[
+  {
+    "name": "poly_copy_trade_decisions_input_snapshot_idx",
+    "owner": "task.1791071028",
+    "table": "poly_copy_trade_decisions",
+    "definition": "CREATE INDEX poly_copy_trade_decisions_input_snapshot_idx ON public.poly_copy_trade_decisions USING btree (billing_account_id, input_snapshot_id) WHERE ((input_snapshot_id IS NOT NULL) AND (outcome <> 'skipped'::text))",
+    "ddlHash": "e4d78e223d46886989db63afc0516501a7651462cf37191325ed4f9348d5d438"
+  },
+  {
+    "name": "poly_copy_trade_fills_input_snapshot_idx",
+    "owner": "task.1791071028",
+    "table": "poly_copy_trade_fills",
+    "definition": "CREATE INDEX poly_copy_trade_fills_input_snapshot_idx ON public.poly_copy_trade_fills USING btree (billing_account_id, input_snapshot_id) WHERE (input_snapshot_id IS NOT NULL)",
+    "ddlHash": "cc2152b0dc15331122497ca2e772ec3bc043d04eacc7c9373edd2c9188df29de"
+  },
+  {
+    "name": "poly_position_gap_cohorts_created_run_idx",
+    "owner": "task.1791071028",
+    "table": "poly_position_gap_cohorts",
+    "definition": "CREATE INDEX poly_position_gap_cohorts_created_run_idx ON public.poly_position_gap_cohorts USING btree (created_run_id)",
+    "ddlHash": "44fc8edc9a3fab985006872c15c443f0a8545c211dbf581f430cb8f57cbb5c78"
+  },
+  {
+    "name": "poly_position_gap_runs_input_snapshot_idx",
+    "owner": "task.1791071028",
+    "table": "poly_position_gap_runs",
+    "definition": "CREATE INDEX poly_position_gap_runs_input_snapshot_idx ON public.poly_position_gap_runs USING btree (billing_account_id, input_snapshot_id)",
+    "ddlHash": "a4d15c4496247f7bcee17713ee6b5579838919427fbefe10341464e9c3be2f91"
+  }
+]

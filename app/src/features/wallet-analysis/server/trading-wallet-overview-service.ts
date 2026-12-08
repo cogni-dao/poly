@@ -56,6 +56,14 @@ const DAY_FIDELITY: Fidelity = "1d";
 const HOUR_FIDELITY_RETENTION_DAYS = 35;
 const PNL_READ_LIMIT = 2_000;
 export const PNL_FRESHNESS_MS = 10 * 60_000;
+/**
+ * How old the newest P/L row's `observed_at` may get before the writer stamps
+ * it again with an unchanged value (task.1791071029). Both readers take
+ * `max(observed_at)` of the window rows, so only the newest row carries
+ * freshness. One third of {@link PNL_FRESHNESS_MS} leaves the worst-case age at
+ * heartbeat + one tick, well under the limit.
+ */
+export const PNL_HEARTBEAT_MS = PNL_FRESHNESS_MS / 3;
 
 let userPnlClient: PolymarketUserPnlClient | undefined;
 
@@ -198,7 +206,7 @@ export async function fetchAndPersistTradingWalletPnlHistory(input: {
   component?: string;
   /** Cooperative cancellation (task.5015): checked between interval plans and passed to the upstream fetch. */
   signal?: AbortSignal | undefined;
-}): Promise<{ inserted: number; fidelities: Fidelity[] }> {
+}): Promise<{ inserted: number; written: number; fidelities: Fidelity[] }> {
   const client = input.client ?? getUserPnlClient();
   const plans: Array<{
     fidelity: Fidelity;
@@ -210,6 +218,7 @@ export async function fetchAndPersistTradingWalletPnlHistory(input: {
   ];
 
   let inserted = 0;
+  let written = 0;
   const fidelities: Fidelity[] = [];
   for (const plan of plans) {
     input.signal?.throwIfAborted();
@@ -239,7 +248,11 @@ export async function fetchAndPersistTradingWalletPnlHistory(input: {
       ts: new Date(point.t * 1_000),
       pnlUsdc: roundUsd(point.p).toFixed(8),
     }));
-    await input.db
+    // WRITE_ON_CHANGE (task.1791071029): rewrite a bucket only when its value
+    // moved. The newest bucket also gets a heartbeat stamp so the readers'
+    // `max(observed_at)` freshness test stays true while the value is flat.
+    const newestTs = new Date(Math.max(...rows.map((row) => row.ts.getTime())));
+    const changed = await input.db
       .insert(polyTraderUserPnlPoints)
       .values(rows)
       .onConflictDoUpdate({
@@ -252,11 +265,18 @@ export async function fetchAndPersistTradingWalletPnlHistory(input: {
           pnlUsdc: sql`excluded.pnl_usdc`,
           observedAt: sql`now()`,
         },
-      });
+        setWhere: sql`${polyTraderUserPnlPoints.pnlUsdc} IS DISTINCT FROM excluded.pnl_usdc
+          OR (
+            ${polyTraderUserPnlPoints.ts} = ${newestTs.toISOString()}::timestamptz
+            AND ${polyTraderUserPnlPoints.observedAt} < now() - ${sql.raw(String(PNL_HEARTBEAT_MS))} * interval '1 millisecond'
+          )`,
+      })
+      .returning({ one: sql`1` });
     inserted += rows.length;
+    written += changed.length;
     fidelities.push(plan.fidelity);
   }
-  return { inserted, fidelities };
+  return { inserted, written, fidelities };
 }
 
 /** Retention helper: prune `1h` rows older than 35 days. `1d` kept indefinitely. */
