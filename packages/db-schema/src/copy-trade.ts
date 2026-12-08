@@ -408,6 +408,23 @@ export const polyCopyTradeFills = pgTable(
       table.billingAccountId,
       table.positionLifecycle
     ),
+    // bug.5098: the market-outcome writer scans only OPEN-lifecycle fills across
+    // tenants (held selection and the bounded lifecycle UPDATE). This partial
+    // index holds exactly those rows, so the scan cost follows the open
+    // population, not the ledger history. The predicate must stay textually
+    // identical to OPEN_FILL in market-outcome-service.ts for the planner to use it.
+    index("poly_copy_trade_fills_open_lifecycle_idx")
+      .on(table.billingAccountId, table.targetId, table.fillId)
+      .where(
+        sql`((${table.positionLifecycle} IS NULL AND (${table.status} IN ('filled', 'partial')
+            OR CASE
+              WHEN ${table.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+                THEN (${table.attributes}->>'filled_size_usdc')::numeric
+              ELSE 0
+            END > 0))
+          OR ${table.positionLifecycle} IN ('unresolved', 'open', 'closing', 'resolving'))
+          AND ${table.attributes}->>'closed_at' IS NULL`
+      ),
     // bug.5018 — PnL/VWAP aggregation key. Mode is included so paper vs
     // live rows don't interleave on the scan.
     index("poly_copy_trade_fills_pnl_idx").on(
