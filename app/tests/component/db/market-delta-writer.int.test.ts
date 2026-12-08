@@ -352,7 +352,7 @@ describe("market-delta writer against Postgres", () => {
 		).toEqual(["1:CLOSED", "2:CLOSED"]);
 	});
 
-	it("tombstones a leg a complete walk stops returning, counts it, and drops it on the third complete absence", async () => {
+	it("tombstones a leg a complete walk stops returning, counts it, keeps a leg that a row names for 24 hours, then drops it", async () => {
 		const base = books.get(TARGET_WALLET) ?? [];
 		books.set(TARGET_WALLET, [
 			...base,
@@ -394,9 +394,9 @@ describe("market-delta writer against Postgres", () => {
 		const hashWithLeg = await rowHashOf();
 		expect(hashWithLeg).toBeDefined();
 
-		// The vendor stops returning the leg. Two complete absences keep it, and it keeps counting.
+		// The vendor stops returning the leg. Three complete absences keep it, and it keeps counting.
 		books.set(TARGET_WALLET, base);
-		for (const absentRuns of [1, 2]) {
+		for (const absentRuns of [1, 2, 3]) {
 			now += 70 * 60_000;
 			const result = await tick();
 			const [leg] = await legOf();
@@ -409,7 +409,8 @@ describe("market-delta writer against Postgres", () => {
 				droppedLegs: 0,
 			});
 		}
-		now += 70 * 60_000;
+		// A row names this leg, so three complete absences are not enough: it waits 24 hours.
+		now += 25 * 60 * 60_000;
 		const third = await tick();
 		expect(await legOf()).toHaveLength(0);
 		expect(third.wallets.find((w) => w.wallet === TARGET_WALLET)).toMatchObject({
@@ -432,7 +433,24 @@ describe("market-delta writer against Postgres", () => {
 			payouts: [1, 0],
 			closedTime: new Date(NOW - 2 * DAY),
 			eventClosed: true,
-			eventClosedTime: new Date(NOW - 2 * DAY),
+			// Inside the retention band: closed 10 days before the retention clock.
+			eventClosedTime: new Date(far - 10 * DAY),
+		});
+		// Market 6: a leg with no resolution row, last traded 190 days before the retention clock.
+		await db.insert(polyPublicPositionLegs).values({
+			walletAddress: OUR_WALLET,
+			conditionId: COND(6),
+			tokenId: TOKEN(6, 1),
+			status: "CLOSED",
+			eventSlug: `md-${suffix}-6`,
+			lastEventAt: new Date(far - 190 * DAY),
+			avgPrice: 0.5,
+			totalSize: 1,
+			currentSize: 0,
+			totalCostUsdc: 0,
+			realizedPnl: 0,
+			payloadHash: "unresolved",
+			lastSeenRunId: randomUUID(),
 		});
 		await db.insert(polyPublicPositionLegs).values({
 			walletAddress: OUR_WALLET,
@@ -478,12 +496,15 @@ describe("market-delta writer against Postgres", () => {
 			calculatorVersion: 2,
 			wallets: [OUR_WALLET, TARGET_WALLET],
 			batch: 100,
-			abandonRunsBeforeMs: far,
-			unreferencedLegEventClosedBeforeMs: far - 7 * DAY,
+			eventClosedBeforeMs: far - 7 * DAY,
+			eventClosedAfterMs: far - 21 * DAY,
+			unresolvedLegBeforeMs: far - 180 * DAY,
+			unresolvedLegAfterMs: far - 210 * DAY,
 			supersededRowsBeforeMs: far - 30 * DAY,
 			runsBeforeMs: far - 14 * DAY,
 		});
 		expect(counts.unreferencedLegs).toBe(1);
+		expect(counts.unresolvedLegs).toBe(1);
 		expect(counts.supersededRows).toBe(1);
 		expect(counts.orphanResolutions).toBeGreaterThanOrEqual(1);
 
@@ -499,7 +520,7 @@ describe("market-delta writer against Postgres", () => {
 		// Every leg a row names is still here, however old.
 		expect(legsAfter.map((l) => l.conditionId).sort()).toEqual(
 			legsBefore
-				.filter((l) => l.conditionId !== COND(5))
+				.filter((l) => l.conditionId !== COND(5) && l.conditionId !== COND(6))
 				.map((l) => l.conditionId)
 				.sort(),
 		);

@@ -8720,7 +8720,23 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "poly_market_resolutions_event_closed_time_idx": {
+          "name": "poly_market_resolutions_event_closed_time_idx",
+          "columns": [
+            {
+              "expression": "event_closed_time",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},

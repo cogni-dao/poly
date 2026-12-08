@@ -22,9 +22,11 @@
  *   - RUN_ROW_FIRST: `openRun` writes the run row (complete=false, reason `running`) before the
  *     walk, and `writeWallet` / `writeRunOnly` UPSERT the same row at the end. A tick that dies
  *     leaves a visible `running` row, which retention closes as `abandoned`.
- *   - RETENTION_BY_REFERENCE: every delete here is a bounded batch. A leg goes only after 3
- *     consecutive complete absences (`writeWallet`), or when no delta row names its (wallet,
- *     market) and its event closed 7+ days ago. A resolution goes when no leg names its condition.
+ *   - RETENTION_BY_REFERENCE: every delete here is a bounded batch that reads an indexed band,
+ *     so the hourly cost does not grow with history. A leg goes after 3 consecutive complete
+ *     absences (24 hours too when a delta row names it), when no delta row names its (wallet,
+ *     market) and its event closed 7 to 21 days ago, or when it has no resolution row and its
+ *     last trade is 180 to 210 days old. A resolution goes when no leg names its condition.
  * Side-effects: DB reads and writes.
  * Links: https://poly.cognidao.org/knowledge/market-delta-contract, work/items/task.1791071009
  * @internal
@@ -124,9 +126,9 @@ export interface LegUpsert extends StoredLegKey {
 	payloadHash: string;
 }
 
-/** A stored leg that a complete walk did not return: it keeps counting until the third absence. */
+/** A stored leg that a complete walk did not return: it keeps counting until the drop rule is met. */
 export interface LegTombstone extends StoredLegKey {
-	/** The new consecutive count, 1 or 2 (the third absence is a delete). */
+	/** The new consecutive count of complete walks that did not return it (capped). */
 	absentRuns: number;
 	absentSinceMs: number;
 }
@@ -200,7 +202,17 @@ export interface RetentionCounts {
 	supersededRows: number;
 	unreferencedLegs: number;
 	orphanResolutions: number;
+	/** Legs with no resolution row whose last trade is older than the unresolved horizon. */
+	unresolvedLegs: number;
 	expiredRuns: number;
+}
+
+/** One Gamma payout that `poly_market_outcomes` disagrees with. Logged, never reconciled by a write. */
+export interface OutcomePayout {
+	conditionId: string;
+	tokenId: string;
+	/** `payout` when present, else winner 1 and loser 0; null while unknown. */
+	payout: number | null;
 }
 
 /** The store port of the writer. */
@@ -246,6 +258,18 @@ export interface MarketDeltaStore {
 	): Promise<readonly StoredResolution[]>;
 	/** Insert or rewrite resolutions that changed. Public facts, one short transaction per chunk. */
 	upsertResolutions(rows: readonly StoredResolution[]): Promise<void>;
+	/**
+	 * What `poly_market_outcomes` (the held-position lifecycle store) says about these
+	 * conditions, read only to log a disagreement with Gamma. Never written here.
+	 */
+	loadOutcomePayouts(
+		conditionIds: readonly string[],
+	): Promise<readonly OutcomePayout[]>;
+	/** Markets (of those given) that any delta row of any version names for this wallet. */
+	loadReferencedMarkets(
+		walletAddress: string,
+		markets: readonly string[],
+	): Promise<ReadonlySet<string>>;
 	loadExistingRows(
 		ourWallet: string,
 		calculatorVersion: number,
@@ -262,6 +286,11 @@ export interface MarketDeltaStore {
 	): Promise<readonly string[]>;
 	/** One transaction (or a few for a bulk first run) that only writes. */
 	writeWallet(write: WalletWrite): Promise<void>;
+	/**
+	 * Close runs still `running` that started before this time as `abandoned` (a dead process
+	 * left them). Runs at the start of every tick, so even an early-ending tick does it.
+	 */
+	abandonStaleRuns(startedBeforeMs: number): Promise<number>;
 	/** Close a run row without legs or rows (an incomplete walk writes no leg and no row). */
 	writeRunOnly(run: RunRecord): Promise<void>;
 	/** One bounded retention pass. Each delete is one batch; the caller loops until a batch is short. */
@@ -274,10 +303,16 @@ export interface RetentionParams {
 	/** Wallets with a complete walk this tick; only their legs are probed. */
 	wallets: readonly string[];
 	batch: number;
-	/** `running` runs older than this are closed as `abandoned`. */
-	abandonRunsBeforeMs: number;
-	/** Unreferenced legs need an event closed before this. */
-	unreferencedLegEventClosedBeforeMs: number;
+	/**
+	 * The bounded band of events that closed between these two times (7 to 21 days ago). Both
+	 * the unreferenced-leg pass and the orphan-resolution pass read only this band, through the
+	 * `event_closed_time` index, so the hourly cost does not grow with history.
+	 */
+	eventClosedBeforeMs: number;
+	eventClosedAfterMs: number;
+	/** A leg with no resolution row whose `last_event_at` is in this band is released. */
+	unresolvedLegBeforeMs: number;
+	unresolvedLegAfterMs: number;
 	/** An old-version row expires when its updated_at is before this and the current version holds the row. */
 	supersededRowsBeforeMs: number;
 	/** Runs started before this expire, except the newest complete and newest backfill run of a wallet. */
@@ -732,13 +767,15 @@ export function createDrizzleMarketDeltaStore(deps: {
 			const rows = rowsOf<{ market: string }>(
 				await inTx((tx) =>
 					tx.execute(sql`
-            SELECT DISTINCT coalesce(l.event_slug, l.condition_id) AS market
+            SELECT coalesce(l.event_slug, l.condition_id) AS market
               FROM poly_public_position_legs l
               LEFT JOIN poly_market_resolutions r ON r.condition_id = l.condition_id
              WHERE l.wallet_address = ${walletAddress}
                AND l.last_event_at >= ${iso(sinceMs)}::timestamptz
                AND (r.condition_id IS NULL
                     OR (l.event_slug IS NOT NULL AND r.event_closed IS NOT TRUE))
+             GROUP BY 1
+             ORDER BY max(l.last_event_at) DESC, 1
              LIMIT ${limit}
           `),
 				),
@@ -856,6 +893,61 @@ export function createDrizzleMarketDeltaStore(deps: {
 			}
 		},
 
+		async loadOutcomePayouts(conditionIds) {
+			const out: OutcomePayout[] = [];
+			for (const part of chunks([...new Set(conditionIds)], MARKET_CHUNK)) {
+				const rows = rowsOf<{
+					condition_id: string;
+					token_id: string;
+					outcome: string;
+					payout: number | string | null;
+				}>(
+					await inTx((tx) =>
+						tx.execute(sql`
+              SELECT lower(condition_id) AS condition_id, token_id, outcome, payout
+                FROM poly_market_outcomes
+               WHERE lower(condition_id) IN (${sql.join(
+									part.map((c) => sql`${c}`),
+									sql`, `,
+								)})
+            `),
+					),
+				);
+				for (const r of rows) {
+					const explicit = toNumberOrNull(r.payout);
+					out.push({
+						conditionId: r.condition_id,
+						tokenId: r.token_id,
+						payout:
+							explicit ??
+							(r.outcome === "winner" ? 1 : r.outcome === "loser" ? 0 : null),
+					});
+				}
+			}
+			return out;
+		},
+
+		async loadReferencedMarkets(walletAddress, markets) {
+			const out = new Set<string>();
+			for (const part of chunks([...new Set(markets)], MARKET_CHUNK)) {
+				const rows = rowsOf<{ market: string }>(
+					await inTx((tx) =>
+						tx.execute(sql`
+              SELECT DISTINCT market
+                FROM poly_market_delta_rows
+               WHERE market IN (${sql.join(
+									part.map((m) => sql`${m}`),
+									sql`, `,
+								)})
+                 AND (our_wallet = ${walletAddress} OR target_wallet = ${walletAddress})
+            `),
+					),
+				);
+				for (const r of rows) out.add(r.market);
+			}
+			return out;
+		},
+
 		async loadExistingRows(ourWallet, calculatorVersion, sinceMs) {
 			const rows = rowsOf<{
 				target_wallet: string;
@@ -935,25 +1027,29 @@ export function createDrizzleMarketDeltaStore(deps: {
 			await inTx((tx) => upsertRun(tx, run));
 		},
 
-		async retain(p) {
-			const counts: RetentionCounts = {
-				abandonedRuns: 0,
-				supersededRows: 0,
-				unreferencedLegs: 0,
-				orphanResolutions: 0,
-				expiredRuns: 0,
-			};
+		async abandonStaleRuns(startedBeforeMs) {
 			// A run row still `running` after its tick could have ended was left by a dead process.
-			counts.abandonedRuns = countOf(
+			return countOf(
 				await inTx((tx) =>
 					tx.execute(sql`
             UPDATE poly_market_delta_runs
                SET reason = 'abandoned', ended_at = now()
              WHERE ended_at IS NULL
-               AND started_at < ${iso(p.abandonRunsBeforeMs)}::timestamptz
+               AND started_at < ${iso(startedBeforeMs)}::timestamptz
           `),
 				),
 			);
+		},
+
+		async retain(p) {
+			const counts: RetentionCounts = {
+				abandonedRuns: 0, // set by the caller from `abandonStaleRuns`
+				supersededRows: 0,
+				unreferencedLegs: 0,
+				orphanResolutions: 0,
+				unresolvedLegs: 0,
+				expiredRuns: 0,
+			};
 			// An older calculator version expires only once the current version holds the same row.
 			counts.supersededRows = await batchDelete(sql`
         DELETE FROM poly_market_delta_rows d
@@ -974,18 +1070,45 @@ export function createDrizzleMarketDeltaStore(deps: {
            AND d.market = doomed.market
            AND d.calculator_version = doomed.calculator_version
       `);
-			// A leg no delta row of ANY version names, on an event that closed 7+ days ago, can never
-			// feed a row. A leg a row names is never deleted here, whatever its age.
+			// Every pass reads a bounded band through an index, so the hourly cost does not grow
+			// with history. A leg that a row names is never deleted, whatever its age.
+			// Pass 1: legs of events that closed 7 to 21 days ago and that no delta row names.
+			// The band comes from the `event_closed_time` index; the legs come from the condition index.
 			for (const wallet of p.wallets) {
 				counts.unreferencedLegs += await batchDelete(sql`
           DELETE FROM poly_public_position_legs l
            USING (
              SELECT x.wallet_address, x.condition_id, x.token_id, x.status
+               FROM poly_market_resolutions r
+               JOIN poly_public_position_legs x ON x.condition_id = r.condition_id
+              WHERE r.event_closed IS TRUE
+                AND r.event_closed_time >= ${iso(p.eventClosedAfterMs)}::timestamptz
+                AND r.event_closed_time < ${iso(p.eventClosedBeforeMs)}::timestamptz
+                AND x.wallet_address = ${wallet}
+                AND NOT EXISTS (
+                  SELECT 1 FROM poly_market_delta_rows d
+                   WHERE d.market = coalesce(x.event_slug, x.condition_id)
+                     AND (d.our_wallet = x.wallet_address OR d.target_wallet = x.wallet_address))
+              LIMIT ${p.batch}) AS doomed
+           WHERE l.wallet_address = doomed.wallet_address
+             AND l.condition_id = doomed.condition_id
+             AND l.token_id = doomed.token_id
+             AND l.status = doomed.status
+        `);
+				// Pass 2: the age fallback. A leg with no resolution row (a market that never
+				// resolved) is released once its last trade is 180 to 210 days old. The band comes
+				// from the (wallet, status, last_event_at) index.
+				counts.unresolvedLegs += await batchDelete(sql`
+          DELETE FROM poly_public_position_legs l
+           USING (
+             SELECT x.wallet_address, x.condition_id, x.token_id, x.status
                FROM poly_public_position_legs x
-               JOIN poly_market_resolutions r ON r.condition_id = x.condition_id
               WHERE x.wallet_address = ${wallet}
-                AND r.event_closed IS TRUE
-                AND r.event_closed_time < ${iso(p.unreferencedLegEventClosedBeforeMs)}::timestamptz
+                AND x.status IN ('CLOSED', 'REDEEMABLE')
+                AND x.last_event_at >= ${iso(p.unresolvedLegAfterMs)}::timestamptz
+                AND x.last_event_at < ${iso(p.unresolvedLegBeforeMs)}::timestamptz
+                AND NOT EXISTS (
+                  SELECT 1 FROM poly_market_resolutions r WHERE r.condition_id = x.condition_id)
                 AND NOT EXISTS (
                   SELECT 1 FROM poly_market_delta_rows d
                    WHERE d.market = coalesce(x.event_slug, x.condition_id)
@@ -997,13 +1120,15 @@ export function createDrizzleMarketDeltaStore(deps: {
              AND l.status = doomed.status
         `);
 			}
-			// A resolution no leg names has no reader.
+			// A resolution of a closed event that no leg names has no reader (same band).
 			counts.orphanResolutions = await batchDelete(sql`
         DELETE FROM poly_market_resolutions r
          USING (
            SELECT x.condition_id
              FROM poly_market_resolutions x
-            WHERE x.updated_at < ${iso(p.unreferencedLegEventClosedBeforeMs)}::timestamptz
+            WHERE x.event_closed IS TRUE
+              AND x.event_closed_time >= ${iso(p.eventClosedAfterMs)}::timestamptz
+              AND x.event_closed_time < ${iso(p.eventClosedBeforeMs)}::timestamptz
               AND NOT EXISTS (
                 SELECT 1 FROM poly_public_position_legs l WHERE l.condition_id = x.condition_id)
             LIMIT ${p.batch}) AS doomed

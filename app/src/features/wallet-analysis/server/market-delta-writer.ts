@@ -179,6 +179,15 @@ export interface MarketDeltaWriterLimits {
 	absentDropRuns: number;
 	/** A leg no row names is released this long after its event closed. */
 	unreferencedLegGraceDays: number;
+	/** Retention reads the band of events closed between grace and grace + this many days. */
+	retentionBandDays: number;
+	/** A leg with no resolution row is released when its last trade is this many days old. */
+	unresolvedLegDays: number;
+	unresolvedBandDays: number;
+	/** A leg that a finished row names drops on absence only after this long, besides 3 runs. */
+	absentNamedLegMs: number;
+	/** Disagreements with `poly_market_outcomes` logged per tick (the count is always logged). */
+	disagreementSampleLimit: number;
 	/** An older calculator version expires this long after the current version holds the row. */
 	supersededRowDays: number;
 	/** Run rows expire after this many days (except the newest complete and backfill runs). */
@@ -215,6 +224,11 @@ export const DEFAULT_MARKET_DELTA_LIMITS: MarketDeltaWriterLimits = {
 	minTickGapMs: 50 * 60_000,
 	absentDropRuns: 3,
 	unreferencedLegGraceDays: 7,
+	retentionBandDays: 14,
+	unresolvedLegDays: 180,
+	unresolvedBandDays: 30,
+	absentNamedLegMs: DAY_MS,
+	disagreementSampleLimit: 20,
 	supersededRowDays: 30,
 	runRetentionDays: 14,
 	abandonRunMs: 60 * 60_000,
@@ -276,6 +290,8 @@ export interface MarketDeltaTickResult {
 	gammaCalls: number;
 	/** Conditions Gamma was asked about and did not get to (a capped, cut-off or failed pass). */
 	gammaRemaining?: number;
+	/** Gamma payouts written this tick that `poly_market_outcomes` disagrees with. */
+	resolutionDisagreements?: number;
 	retention?: RetentionCounts;
 }
 
@@ -445,6 +461,9 @@ interface EffectiveLegs {
 	tombstones: LegTombstone[];
 	absentDrops: StoredLegKey[];
 }
+
+/** `absent_runs` is a smallint; a leg named by a row can stay absent for days. */
+const MAX_ABSENT_RUNS = 1_000;
 
 const defaultSleep = (ms: number): Promise<void> =>
 	new Promise((resolve) => {
@@ -662,6 +681,49 @@ export async function runMarketDeltaRefreshTick(
 	async function runTick(): Promise<MarketDeltaTickResult> {
 		// ── step 2: walk each distinct wallet once ────────────────────────────────
 		const walks = new Map<string, WalletWalk>();
+		// A run left `running` by a dead process is closed first, even on a tick that ends early.
+		let abandonedRuns = 0;
+		try {
+			abandonedRuns = await deps.store.abandonStaleRuns(
+				startedAtMs - limits.abandonRunMs,
+			);
+		} catch (err) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+					phase: "abandon_failed",
+					...safeErrorDimensions(err),
+				},
+				"market-delta abandon of stale runs failed",
+			);
+		}
+		// Every wallet's run row exists before the first request, all with the tick's start time,
+		// so a tick that never ends is visible for each wallet and the minimum tick gap counts
+		// from the tick start.
+		const hourlyClosedStart = nowSec - limits.closedWindowDays * DAY_S;
+		for (const wallet of wallets) {
+			const opened: RunRecord = {
+				id: newId(),
+				walletAddress: wallet,
+				calculatorVersion: MARKET_DELTA_V2_VERSION,
+				windowStartMs: hourlyClosedStart * 1000,
+				windowEndMs: nowSec * 1000,
+				startedAtMs,
+				endedAtMs: null,
+				complete: false,
+				reason: RUN_OPEN_REASON,
+				pages: 0,
+				requests: 0,
+				changedLegs: 0,
+				changedRows: 0,
+				stuckEvents: 0,
+				tombstonedLegs: 0,
+				absentLegs: 0,
+				droppedLegs: 0,
+			};
+			await deps.store.openRun(opened);
+			openRuns.set(wallet, opened);
+		}
 		for (const wallet of wallets) {
 			walks.set(wallet, await walkWallet(wallet));
 		}
@@ -723,6 +785,14 @@ export async function runMarketDeltaRefreshTick(
 			const tombstones: LegTombstone[] = [];
 			const absentDrops: StoredLegKey[] = [];
 			const handled = new Set<string>();
+			// A leg that a finished row names must not vanish on a vendor glitch that looks complete.
+			const absentMarkets = [
+				...new Set([...absentByKey.values()].map((s) => s.eventSlug || s.conditionId)),
+			];
+			const referenced =
+				absentMarkets.length > 0
+					? await deps.store.loadReferencedMarkets(w, absentMarkets)
+					: new Set<string>();
 			const consider = (s: StoredLeg): void => {
 				const key = legKey(s);
 				if (handled.has(key)) return;
@@ -734,8 +804,15 @@ export async function runMarketDeltaRefreshTick(
 					return;
 				}
 				if (absentByKey.has(key)) {
-					const next = s.absentRuns + 1;
-					if (next >= limits.absentDropRuns) {
+					const next = Math.min(s.absentRuns + 1, MAX_ABSENT_RUNS);
+					const since = s.absentSinceMs ?? startedAtMs;
+					const named = referenced.has(s.eventSlug || s.conditionId);
+					// Unnamed leg: 3 complete absences. Named by a finished row: also 24 hours of
+					// absence. A redeem (a walked leg of another status) is handled above.
+					if (
+						next >= limits.absentDropRuns &&
+						(!named || startedAtMs - since >= limits.absentNamedLegMs)
+					) {
 						absentDrops.push(s);
 						return;
 					}
@@ -744,7 +821,7 @@ export async function runMarketDeltaRefreshTick(
 						tokenId: s.tokenId,
 						status: s.status,
 						absentRuns: next,
-						absentSinceMs: s.absentSinceMs ?? startedAtMs,
+						absentSinceMs: since,
 					});
 				}
 				retained.push(s);
@@ -834,6 +911,8 @@ export async function runMarketDeltaRefreshTick(
 		let gammaCalls = 0;
 		let gammaError = false;
 		const pendingSave = new Map<string, StoredResolution>();
+		/** Resolutions written or rewritten this tick (the only ones checked against the outcomes store). */
+		const changedResolutions = new Map<string, StoredResolution>();
 		const flush = async (): Promise<void> => {
 			if (pendingSave.size === 0) return;
 			const batch = [...pendingSave.values()];
@@ -863,6 +942,7 @@ export async function runMarketDeltaRefreshTick(
 					resByCondition.set(fresh.conditionId, fresh);
 					if (!prior || !sameResolution(prior, fresh)) {
 						pendingSave.set(fresh.conditionId, fresh);
+						changedResolutions.set(fresh.conditionId, fresh);
 					}
 					if (fresh.eventSlug && fresh.eventId) {
 						eventIds.set(fresh.eventSlug, fresh.eventId);
@@ -886,6 +966,51 @@ export async function runMarketDeltaRefreshTick(
 		}
 		await flush();
 		const gammaRemaining = askIds.length - asked;
+		// Two stores answer 'what did this condition pay' for different readers: Gamma's
+		// `poly_market_resolutions` (the delta calculator only) and `poly_market_outcomes` (the
+		// held-position lifecycle and chain/CLOB state). Gamma wins for the delta rows; the
+		// lifecycle store keeps what its own writers wrote. A disagreement is logged, never
+		// reconciled by a write, so a human or the lifecycle owner can look at it.
+		let resolutionDisagreements = 0;
+		if (changedResolutions.size > 0) {
+			try {
+				const outcomes = await deps.store.loadOutcomePayouts([
+					...changedResolutions.keys(),
+				]);
+				for (const o of outcomes) {
+					const r = changedResolutions.get(o.conditionId);
+					if (!r || o.payout === null) continue;
+					const i = r.tokenIds.indexOf(o.tokenId);
+					const gammaPayout = r.payouts[i];
+					if (i < 0 || gammaPayout === undefined) continue;
+					if (Math.abs(gammaPayout - o.payout) <= 0.001) continue;
+					resolutionDisagreements += 1;
+					if (resolutionDisagreements <= limits.disagreementSampleLimit) {
+						log.warn(
+							{
+								event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+								phase: "resolution_disagreement",
+								condition_id: o.conditionId,
+								token_id: o.tokenId,
+								gamma_payout: gammaPayout,
+								outcomes_payout: o.payout,
+								winner: "gamma_for_delta_rows",
+							},
+							"market-delta resolution disagrees with poly_market_outcomes",
+						);
+					}
+				}
+			} catch (err) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "disagreement_check_failed",
+						...safeErrorDimensions(err),
+					},
+					"market-delta outcome comparison failed",
+				);
+			}
+		}
 		events = eventsOf(resByCondition.values());
 		const resolutions = new Map<string, ConditionResolution>();
 		for (const [c, r] of resByCondition) {
@@ -1170,10 +1295,11 @@ export async function runMarketDeltaRefreshTick(
 		if (!overDeadline()) {
 			try {
 				const total: RetentionCounts = {
-					abandonedRuns: 0,
+					abandonedRuns,
 					supersededRows: 0,
 					unreferencedLegs: 0,
 					orphanResolutions: 0,
+					unresolvedLegs: 0,
 					expiredRuns: 0,
 				};
 				for (let i = 0; i < limits.retentionMaxBatches; i += 1) {
@@ -1182,22 +1308,30 @@ export async function runMarketDeltaRefreshTick(
 						calculatorVersion: MARKET_DELTA_V2_VERSION,
 						wallets: completeWallets,
 						batch: limits.retentionBatch,
-						abandonRunsBeforeMs: clock() - limits.abandonRunMs,
-						unreferencedLegEventClosedBeforeMs:
+						eventClosedBeforeMs:
 							clock() - limits.unreferencedLegGraceDays * DAY_MS,
+						eventClosedAfterMs:
+							clock() -
+							(limits.unreferencedLegGraceDays + limits.retentionBandDays) *
+								DAY_MS,
+						unresolvedLegBeforeMs: clock() - limits.unresolvedLegDays * DAY_MS,
+						unresolvedLegAfterMs:
+							clock() -
+							(limits.unresolvedLegDays + limits.unresolvedBandDays) * DAY_MS,
 						supersededRowsBeforeMs:
 							clock() - limits.supersededRowDays * DAY_MS,
 						runsBeforeMs: clock() - limits.runRetentionDays * DAY_MS,
 					});
-					total.abandonedRuns += part.abandonedRuns;
 					total.supersededRows += part.supersededRows;
 					total.unreferencedLegs += part.unreferencedLegs;
 					total.orphanResolutions += part.orphanResolutions;
+					total.unresolvedLegs += part.unresolvedLegs;
 					total.expiredRuns += part.expiredRuns;
 					const full = [
 						part.supersededRows,
 						part.unreferencedLegs,
 						part.orphanResolutions,
+						part.unresolvedLegs,
 						part.expiredRuns,
 					].some((n) => n >= limits.retentionBatch);
 					if (!full || overDeadline()) break;
@@ -1211,6 +1345,7 @@ export async function runMarketDeltaRefreshTick(
 						superseded_rows: total.supersededRows,
 						unreferenced_legs: total.unreferencedLegs,
 						orphan_resolutions: total.orphanResolutions,
+						unresolved_legs: total.unresolvedLegs,
 						expired_runs: total.expiredRuns,
 					},
 					"market-delta retention",
@@ -1257,6 +1392,7 @@ export async function runMarketDeltaRefreshTick(
 				complete_wallets: results.filter((r) => r.complete).length,
 				gamma_calls: gammaCalls,
 				gamma_remaining: gammaRemaining,
+				resolution_disagreements: resolutionDisagreements,
 				rebuild_markets: rebuildMarkets,
 				duration_ms: clock() - startedAtMs,
 			},
@@ -1267,6 +1403,7 @@ export async function runMarketDeltaRefreshTick(
 			wallets: results,
 			gammaCalls,
 			gammaRemaining,
+			resolutionDisagreements,
 			...(retention ? { retention } : {}),
 		};
 
@@ -1380,7 +1517,6 @@ export async function runMarketDeltaRefreshTick(
 	}
 
 	async function walkWallet(wallet: string): Promise<WalletWalk> {
-		const walkStarted = clock();
 		const horizonSec = nowSec - limits.backfillDays * DAY_S;
 		const hourlyClosedStart = nowSec - limits.closedWindowDays * DAY_S;
 		const marker = await deps.store.latestBackfillMarker(wallet);
@@ -1404,8 +1540,8 @@ export async function runMarketDeltaRefreshTick(
 		}
 		const walk: WalletWalk = {
 			wallet,
-			runId: newId(),
-			startedAtMs: walkStarted,
+			runId: (openRuns.get(wallet) as RunRecord).id,
+			startedAtMs,
 			complete: false,
 			reason: null,
 			pages: 0,
@@ -1418,28 +1554,6 @@ export async function runMarketDeltaRefreshTick(
 			backfillCursorAfter: cursorBefore,
 			backfillDoneAfter: backfillDone,
 		};
-		// The run row exists before the first request, so a tick that never ends is still visible.
-		const opened: RunRecord = {
-			id: walk.runId,
-			walletAddress: wallet,
-			calculatorVersion: MARKET_DELTA_V2_VERSION,
-			windowStartMs: hourlyClosedStart * 1000,
-			windowEndMs: nowSec * 1000,
-			startedAtMs: walkStarted,
-			endedAtMs: null,
-			complete: false,
-			reason: RUN_OPEN_REASON,
-			pages: 0,
-			requests: 0,
-			changedLegs: 0,
-			changedRows: 0,
-			stuckEvents: 0,
-			tombstonedLegs: 0,
-			absentLegs: 0,
-			droppedLegs: 0,
-		};
-		await deps.store.openRun(opened);
-		openRuns.set(wallet, opened);
 		const hourly: WalkUnit[] = [
 			{
 				status: "CLOSED",

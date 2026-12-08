@@ -24,6 +24,7 @@ import {
 	legKey,
 	type MarketDeltaPair,
 	type MarketDeltaStore,
+	type OutcomePayout,
 	type RetentionParams,
 	type RowUpsert,
 	type RunRecord,
@@ -141,6 +142,8 @@ class FakeStore implements MarketDeltaStore {
 	retainCalls: RetentionParams[] = [];
 	/** Wallets whose `writeWallet` throws, the way a 22003 or a 57014 does. */
 	failWriteFor = new Set<string>();
+	/** What `poly_market_outcomes` holds, for the disagreement log. */
+	outcomes: OutcomePayout[] = [];
 	/** Makes `loadResolutions` throw, the way a store outage mid-tick does. */
 	failLoadResolutions = false;
 	private async call<R>(fn: () => R): Promise<R> {
@@ -183,6 +186,36 @@ class FakeStore implements MarketDeltaStore {
 				? { complete: mine[0].complete, reason: mine[0].reason }
 				: null;
 		});
+	}
+	abandonStaleRuns(beforeMs: number) {
+		return this.call(() => {
+			let n = 0;
+			this.runs = this.runs.map((r) => {
+				if (r.endedAtMs === null && r.startedAtMs < beforeMs) {
+					n += 1;
+					return { ...r, reason: "abandoned", endedAtMs: beforeMs };
+				}
+				return r;
+			});
+			return n;
+		});
+	}
+	loadOutcomePayouts(ids: readonly string[]) {
+		return this.call(() => this.outcomes.filter((o) => ids.includes(o.conditionId)));
+	}
+	loadReferencedMarkets(wallet: string, markets: readonly string[]) {
+		return this.call(
+			() =>
+				new Set(
+					[...this.rows.values()]
+						.filter(
+							(r) =>
+								markets.includes(r.market) &&
+								(r.ourWallet === wallet || r.targetWallet === wallet),
+						)
+						.map((r) => r.market),
+				),
+		);
 	}
 	openRun(run: RunRecord) {
 		return this.call(() => this.putRun(run));
@@ -324,6 +357,7 @@ class FakeStore implements MarketDeltaStore {
 				supersededRows: 0,
 				unreferencedLegs: 0,
 				orphanResolutions: 0,
+				unresolvedLegs: 0,
 				expiredRuns: 0,
 			};
 		});
@@ -413,6 +447,7 @@ function setup() {
 	const gamma = new FakeGamma(store);
 	const { log, lines } = logger();
 	let now = NOW;
+	let idCounter = 0;
 	const tick = (limits: Record<string, number> = {}) =>
 		runMarketDeltaRefreshTick({
 			store,
@@ -421,10 +456,7 @@ function setup() {
 			logger: log,
 			nowMs: () => now,
 			sleep: async () => undefined,
-			randomId: (() => {
-				let i = 0;
-				return () => `00000000-0000-4000-8000-${String(++i).padStart(12, "0")}`;
-			})(),
+			randomId: () => `00000000-0000-4000-8000-${String(++idCounter).padStart(12, "0")}`,
 			limits: { backfillDays: 0, ...limits },
 		});
 	return {
@@ -894,12 +926,17 @@ describe("market-delta writer tick", () => {
 				return listPage(wallet, params);
 			};
 			await s.tick();
-			expect(atFirstRequest).toHaveLength(1);
-			expect(atFirstRequest[0]).toMatchObject({
-				complete: false,
-				reason: "running",
-				endedAtMs: null,
-			});
+			// Every wallet's run row exists before the first request, all with the tick's start.
+			expect(atFirstRequest).toHaveLength(2);
+			expect(
+				atFirstRequest.every(
+					(r) =>
+						!r.complete &&
+						r.reason === "running" &&
+						r.endedAtMs === null &&
+						r.startedAtMs === NOW,
+				),
+			).toBe(true);
 			// One row per wallet walk, closed in place (never a second row).
 			expect(s.store.runs).toHaveLength(2);
 			expect(s.store.runs.every((r) => r.endedAtMs !== null)).toBe(true);
@@ -1019,7 +1056,7 @@ describe("market-delta writer tick", () => {
 					`${legKey({ conditionId: COND(2), tokenId: TOKEN(2, "yes"), status: "REDEEMABLE" })}${T}`,
 				);
 
-			it("keeps counting a leg through two complete absences, then drops it on the third", async () => {
+			it("keeps a leg that a finished row names through any number of runs, and drops it only after 24 hours of absence", async () => {
 				const s = tombstoneSetup();
 				await s.tick();
 				const full = s.dataApi.books.get(T) ?? [];
@@ -1033,7 +1070,8 @@ describe("market-delta writer tick", () => {
 					full.filter((r) => r.condition_id !== COND(2)),
 				);
 				const counts: Record<string, unknown>[] = [];
-				for (const absentRuns of [1, 2]) {
+				// Four complete absences in about 4 hours: past the 3-run mark, short of 24 hours.
+				for (const absentRuns of [1, 2, 3, 4]) {
 					s.advance(HOUR + 10 * 60_000);
 					const result = await s.tick();
 					expect(targetLeg2(s)).toMatchObject({ absentRuns });
@@ -1054,19 +1092,19 @@ describe("market-delta writer tick", () => {
 					absentLegs: 1,
 					droppedLegs: 0,
 				});
-				expect(counts[1]).toMatchObject({
+				expect(counts[3]).toMatchObject({
 					tombstonedLegs: 0,
 					absentLegs: 1,
 					droppedLegs: 0,
 				});
-				s.advance(HOUR + 10 * 60_000);
-				const third = await s.tick();
+				// 25 hours after the first absence the leg is dropped, and the run says so.
+				s.advance(25 * HOUR);
+				const last = await s.tick();
 				expect(targetLeg2(s)).toBeUndefined();
-				expect(third.wallets.find((w) => w.wallet === T)).toMatchObject({
+				expect(last.wallets.find((w) => w.wallet === T)).toMatchObject({
 					droppedLegs: 1,
 					absentLegs: 0,
 				});
-				// The run row and the log both carry the count.
 				expect(
 					s.store.runs.some((r) => r.walletAddress === T && r.droppedLegs === 1),
 				).toBe(true);
@@ -1076,6 +1114,42 @@ describe("market-delta writer tick", () => {
 							l.phase === "wallet" && l.wallet === T && l.dropped_legs === 1,
 					),
 				).toBe(true);
+			});
+
+			it("drops a leg that no row names on the third complete absence", async () => {
+				const s = tombstoneSetup();
+				// Only we hold market 3: the target has no leg, so no row ever names it.
+				s.dataApi.books.set(O, [
+					...(s.dataApi.books.get(O) ?? []),
+					redeemableRow(O, 3),
+				]);
+				s.gamma.markets.set(COND(3), gammaMarket(3));
+				await s.tick();
+				const ourLeg3 = () =>
+					s.store.legs.get(
+						`${legKey({ conditionId: COND(3), tokenId: TOKEN(3, "yes"), status: "REDEEMABLE" })}${O}`,
+					);
+				expect(ourLeg3()).toBeDefined();
+				expect([...s.store.rows.values()].some((r) => r.market === "ev-3")).toBe(
+					false,
+				);
+				s.dataApi.books.set(
+					O,
+					(s.dataApi.books.get(O) ?? []).filter(
+						(r) => r.condition_id !== COND(3),
+					),
+				);
+				for (const absentRuns of [1, 2]) {
+					s.advance(HOUR + 10 * 60_000);
+					await s.tick();
+					expect(ourLeg3()).toMatchObject({ absentRuns });
+				}
+				s.advance(HOUR + 10 * 60_000);
+				const third = await s.tick();
+				expect(ourLeg3()).toBeUndefined();
+				expect(third.wallets.find((w) => w.wallet === O)).toMatchObject({
+					droppedLegs: 1,
+				});
 			});
 
 			it("clears the tombstone when the leg comes back, and writes nothing else", async () => {
@@ -1193,6 +1267,62 @@ describe("market-delta writer tick", () => {
 			expect(s.lines.find((l) => l.phase === "tick")).toMatchObject({
 				rebuild_markets: 1,
 			});
+		});
+
+		it("logs a Gamma payout that poly_market_outcomes disagrees with, and still writes the row from Gamma", async () => {
+			const s = setup();
+			seedBooks(s);
+			// Outcomes (the lifecycle store) calls market 1's yes token a loser; Gamma pays 1.
+			s.store.outcomes = [
+				{ conditionId: COND(1), tokenId: TOKEN(1, "yes"), payout: 0 },
+				{ conditionId: COND(2), tokenId: TOKEN(2, "no"), payout: 1 },
+			];
+			const result = await s.tick();
+			expect(result.resolutionDisagreements).toBe(1);
+			expect(s.lines.find((l) => l.phase === "resolution_disagreement")).toMatchObject({
+				event: "poly.market_delta.refresh",
+				condition_id: COND(1),
+				gamma_payout: 1,
+				outcomes_payout: 0,
+				winner: "gamma_for_delta_rows",
+			});
+			expect(s.lines.find((l) => l.phase === "tick")).toMatchObject({
+				resolution_disagreements: 1,
+			});
+			// The delta row uses Gamma's payout: ours +40%, target +100%.
+			expect(
+				[...s.store.rows.values()].find((r) => r.market === "ev-1"),
+			).toMatchObject({ targetReturnPct: 100 });
+			// Nothing is written to the lifecycle store: the fake has no write method for it.
+		});
+
+		it("closes a run left running by a dead process at the start of the next tick", async () => {
+			const s = setup();
+			seedBooks(s);
+			s.store.runs.push({
+				id: "00000000-0000-4000-8000-0000000000ff",
+				walletAddress: T,
+				calculatorVersion: 2,
+				windowStartMs: NOW - 10 * DAY,
+				windowEndMs: NOW - 3 * HOUR,
+				startedAtMs: NOW - 3 * HOUR,
+				endedAtMs: null,
+				complete: false,
+				reason: "running",
+				pages: 0,
+				requests: 0,
+				changedLegs: 0,
+				changedRows: 0,
+				stuckEvents: 0,
+				tombstonedLegs: 0,
+				absentLegs: 0,
+				droppedLegs: 0,
+			});
+			const result = await s.tick();
+			const dead = s.store.runs.find((r) => r.id.endsWith("ff"));
+			expect(dead).toMatchObject({ reason: "abandoned" });
+			expect(dead?.endedAtMs).not.toBeNull();
+			expect(result.retention?.abandonedRuns).toBe(1);
 		});
 
 		it("runs one bounded retention pass per tick for the wallets whose walk was complete, and logs its counts", async () => {

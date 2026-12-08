@@ -9,28 +9,38 @@
  *   design atom `market-delta-contract`).
  * Scope: Schema only. The hourly writer (S2) and the account read capability (S3) live in the app.
  * Data classes (poly-database-expert): each table below names its class, retention and size.
- *   | table                       | class        | retention                                                        | measured size |
- *   | poly_public_position_legs   | fact         | by reference: kept while a delta row of ANY version names its    | 865 B/row     |
- *   |                             | (public)     | (wallet, market); a leg expires only after 3 consecutive         | (453 heap +   |
- *   |                             |              | complete absences, or unreferenced on a market whose event       | 410 index)    |
- *   |                             |              | closed 7+ days ago. Never by age alone.                          |               |
- *   | poly_market_resolutions     | fact         | by reference: kept while a leg of that condition exists          | 675 B/row     |
- *   | poly_market_delta_rows      | read model   | current version kept; an older version expires 30 days after the | 1,212 B/row   |
- *   |                             |              | current version has the same (pair, market) row                  |               |
- *   | poly_market_delta_runs      | lineage      | 14 days, except the newest complete run and the newest           | 295 B/row     |
- *   |                             | (internal)   | backfill-pending run of each wallet                              |               |
+ *   Sizes are bytes per row, heap + index, measured on PostgreSQL 15.19 with real Data API v2 rows
+ *   (2026-12-08); the atom `market-delta-contract` section 2 holds the rates and the totals.
+ *   | table                       | class      | retention                                                       | bytes/row |
+ *   | poly_public_position_legs   | fact       | by reference: kept while a delta row of ANY version names its   | 865       |
+ *   |                             | (public)   | (wallet, market). Dropped after 3 complete absences (24 hours   | (453+410) |
+ *   |                             |            | too when a row names it), when unreferenced and its event       |           |
+ *   |                             |            | closed 7 to 21 days ago, or with no resolution row 180 to 210   |           |
+ *   |                             |            | days after its last trade. Never by age alone while referenced. |           |
+ *   | poly_market_resolutions     | fact       | by reference: kept while a leg of that condition exists         | 683       |
+ *   |                             | (public)   |                                                                 | (546+137) |
+ *   | poly_market_delta_rows      | read model | current version kept; an older version expires 30 days after    | 1,204     |
+ *   |                             |            | the current version holds the same (pair, market) row           | (391+813) |
+ *   | poly_market_delta_runs      | lineage    | 14 days, except the newest complete run and the newest          | 295       |
+ *   |                             | (internal) | backfill run of each wallet                                     |           |
+ *   Growth: about 2.5 MB a day for RN1, the flagship and one pair; the revisit trigger is 3 GB over
+ *   these four relations in `poly_db_relation_bytes` (storage telemetry, PR #405).
  * Invariants:
  *   - ONE_OWNER_PER_FACT: `poly_public_position_legs` is the ONE table of public CLOSED and
  *     REDEEMABLE position facts. The observation writer reads the OPEN book only (never
- *     `status=CLOSED`, value-floored, 5,000-row cap) and keeps its `poly_trader_*` tables. No
- *     reader joins the two.
+ *     `status=CLOSED`, value-floored, 5,000-row cap). A REDEEMABLE row in its
+ *     `poly_trader_current_positions` is a mark, not a source. No reader joins the two.
  *   - ONE_RESOLUTION_TRUTH: `poly_market_resolutions` holds Gamma's payout per token, once per
- *     condition. A leg joins it on `condition_id`. A per-condition fact is never copied onto a leg.
+ *     condition, for the delta calculator ONLY. A leg joins it on `condition_id`. A per-condition
+ *     fact is never copied onto a leg. `poly_market_outcomes` keeps the held-position lifecycle and
+ *     chain/CLOB state with its own writers; the two coexist, Gamma wins for delta rows, and the
+ *     writer logs a disagreement (`resolution_disagreement`) without writing to the other store.
  *   - NO_RAW_PAYLOAD: a leg holds the typed calculator inputs and `payload_hash`, never the vendor
  *     row. The typed inputs are enough to rebuild a row at any later `calculator_version`.
  *   - NO_SILENT_DELETE: a complete walk that no longer returns a leg only sets `absent_since` and
  *     counts `absent_runs`. The leg keeps counting. It is dropped after 3 consecutive complete
- *     absences, and every run logs the counts.
+ *     absences, and also after 24 hours when a finished row names it. A redeem (a walked leg of
+ *     another status on the same token) drops it at once. Every run logs the counts.
  *   - WRITE_ON_CHANGE: an unchanged leg, resolution or row is not rewritten, so
  *     `last_seen_run_id` is the run that last WROTE the leg, not the last walk that read it.
  *   - PUBLIC_LEGS_HAVE_NO_RLS: `poly_public_position_legs` and `poly_market_resolutions` hold
@@ -209,6 +219,10 @@ export const polyMarketResolutions = pgTable(
 			.defaultNow(),
 	},
 	(table) => [
+		/** The bounded by-reference retention band: events that closed 7 to 21 days ago. */
+		index("poly_market_resolutions_event_closed_time_idx").on(
+			table.eventClosedTime,
+		),
 		check(
 			"poly_market_resolutions_condition_lower",
 			sql`${table.conditionId} = lower(${table.conditionId})`,

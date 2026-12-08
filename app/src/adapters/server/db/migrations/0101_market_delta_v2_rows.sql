@@ -1,4 +1,4 @@
--- Poly 0101 (EXPAND): the saved inputs and results of the one market-delta calculator (story.5031 S1, task.1791071019; design atom `market-delta-contract`). Four new tables, no data change, no drop.
+-- Poly 0101 (EXPAND): the saved inputs and results of the one market-delta calculator (story.5031 S1, task.1791071019; design atom `market-delta-contract`). Four new tables. The only DROP is of its own earlier shape (see below).
 --   poly_public_position_legs  the ONE public resolved-book fact table (CLOSED + REDEEMABLE Data API v2 legs of both wallets): typed calculator inputs, a hash, an absence tombstone. No raw payload. Class: fact. No RLS (same family as poly_trader_*).
 --   poly_market_resolutions    the ONE per-condition resolution truth (Gamma payout per token, closing times, event state). Legs join it on condition_id. Class: fact. No RLS.
 --   poly_market_delta_rows     one row per finished market per (our wallet, target wallet, calculator version). Class: read model. Private (which target a tenant copies): ENABLE + FORCE RLS, the existing
@@ -6,6 +6,8 @@
 --                              `agent_has_scope(billing_account_id, 'account:read')` of 0093 (agent_account_grants.sql). No principal seed: the metric grant goes to `node-ai` (0092).
 --   poly_market_delta_runs     one run per wallet walk. Class: lineage (14 days). Internal, no tenant column, no RLS.
 -- FORCE row level security is added by hand: drizzle-kit emits ENABLE only. The service-role writer (BYPASSRLS) is unaffected; the app role sees only owned or delegated rows.
+-- Rewritten in place after a build that applied an earlier 0101 (candidate-a): drizzle skips a changed migration whose journal `when` did not move, so this one has a new `when` and drops the earlier shape first. No-op where the tables never existed (production, preview); precedent 0029.
+DROP TABLE IF EXISTS "poly_market_delta_rows", "poly_market_delta_runs", "poly_public_position_legs", "poly_market_resolutions" CASCADE;--> statement-breakpoint
 CREATE TABLE "poly_market_delta_rows" (
 	"our_wallet" text NOT NULL,
 	"target_wallet" text NOT NULL,
@@ -119,6 +121,7 @@ CREATE INDEX "poly_market_delta_rows_account_finished_idx" ON "poly_market_delta
 CREATE INDEX "poly_market_delta_rows_account_abs_gap_idx" ON "poly_market_delta_rows" USING btree ("billing_account_id","target_wallet","abs_gap_pct" DESC NULLS LAST,"market");--> statement-breakpoint
 CREATE INDEX "poly_market_delta_rows_market_idx" ON "poly_market_delta_rows" USING btree ("market","our_wallet","target_wallet");--> statement-breakpoint
 CREATE INDEX "poly_market_delta_runs_wallet_complete_idx" ON "poly_market_delta_runs" USING btree ("wallet_address","complete","started_at" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "poly_market_resolutions_event_closed_time_idx" ON "poly_market_resolutions" USING btree ("event_closed_time");--> statement-breakpoint
 CREATE INDEX "poly_public_position_legs_wallet_status_event_idx" ON "poly_public_position_legs" USING btree ("wallet_address","status","last_event_at" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "poly_public_position_legs_wallet_market_idx" ON "poly_public_position_legs" USING btree ("wallet_address","event_slug");--> statement-breakpoint
 CREATE INDEX "poly_public_position_legs_condition_idx" ON "poly_public_position_legs" USING btree ("condition_id");--> statement-breakpoint
