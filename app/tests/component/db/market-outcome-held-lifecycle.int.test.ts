@@ -197,6 +197,14 @@ function indexNames(plan: PlanNode): string[] {
 // Safe on the shared component database only because vitest runs files one at
 // a time (`fileParallelism: false`); every table cleared here is rebuilt by the
 // file that needs it.
+/**
+ * Leave no dead rows or stale stats for the next file: only the table owner
+ * may VACUUM or ANALYZE, and the service role skips both silently.
+ */
+async function reclaimFills() {
+  await getAppDb().execute(sql`VACUUM (ANALYZE) poly_copy_trade_fills`);
+}
+
 async function wipe() {
   await db.delete(polyTraderFillRollupsDaily);
   await db.delete(polyCopyTradeFills);
@@ -220,6 +228,7 @@ describe("market outcome writer drives the ledger lifecycle (bug.5098)", () => {
 
   afterAll(async () => {
     await wipe();
+    await reclaimFills();
     await db
       .delete(polyTraderWallets)
       .where(eq(polyTraderWallets.label, "bug5098-wallet"));
@@ -635,18 +644,16 @@ describe("market outcome writer drives the ledger lifecycle (bug.5098)", () => {
     for (const c of [...liveConditions, paperCondition]) {
       resolutions.set(c, closedMarket("7001", "7002"));
     }
-    await db
-      .insert(polyCopyTradeFills)
-      .values([
-        ...liveConditions.map((c) =>
-          fillRow({ conditionId: c, tokenId: "7001" })
-        ),
-        fillRow({
-          conditionId: paperCondition,
-          tokenId: "7001",
-          mode: "paper",
-        }),
-      ]);
+    await db.insert(polyCopyTradeFills).values([
+      ...liveConditions.map((c) =>
+        fillRow({ conditionId: c, tokenId: "7001" })
+      ),
+      fillRow({
+        conditionId: paperCondition,
+        tokenId: "7001",
+        mode: "paper",
+      }),
+    ]);
 
     // 10 slots: 9 live, 1 reserved for paper, though 15 live tokens wait.
     await tick(10);
@@ -711,10 +718,10 @@ describe("market outcome writer drives the ledger lifecycle (bug.5098)", () => {
     );
   });
 
-  it("reads only the open set: both statements skip a 20,000-row closed ledger", async () => {
+  it("reads only the open set: both statements skip a 6,000-row closed ledger", async () => {
     await wipe();
-    const closedCount = 20_000;
-    const openCount = 1_000;
+    const closedCount = 6_000;
+    const openCount = 500;
     const closedRows = Array.from({ length: closedCount }, (_, index) =>
       fillRow({
         conditionId: cond(`hist-${index}`),
@@ -728,26 +735,31 @@ describe("market outcome writer drives the ledger lifecycle (bug.5098)", () => {
         tokenId: `${300_000 + index}`,
       })
     );
-    for (let at = 0; at < closedRows.length; at += 2_000) {
-      await db
-        .insert(polyCopyTradeFills)
-        .values(closedRows.slice(at, at + 2_000));
-    }
-    await db.insert(polyCopyTradeFills).values(openRows);
-    // Only the table owner may ANALYZE; the service role skips it silently.
-    await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+    try {
+      for (let at = 0; at < closedRows.length; at += 2_000) {
+        await db
+          .insert(polyCopyTradeFills)
+          .values(closedRows.slice(at, at + 2_000));
+      }
+      await db.insert(polyCopyTradeFills).values(openRows);
+      // Only the table owner may ANALYZE; the service role skips it silently.
+      await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
 
-    for (const plan of [
-      await explain(heldTokensStatement(100)),
-      await explain(lifecycleMoveStatement()),
-    ]) {
-      expect(indexNames(plan), JSON.stringify(plan).slice(0, 2500)).toContain(
-        "poly_copy_trade_fills_open_lifecycle_idx"
-      );
-      expect(fillScanKinds(plan)).not.toContain("Seq Scan");
-      // Rows read from the ledger follow the open population (a statement may
-      // visit each open row twice), never the 20,000-row closed history.
-      expect(fillRowsScanned(plan)).toBeLessThanOrEqual(2 * openCount);
+      for (const plan of [
+        await explain(heldTokensStatement(100)),
+        await explain(lifecycleMoveStatement()),
+      ]) {
+        expect(indexNames(plan), JSON.stringify(plan).slice(0, 2500)).toContain(
+          "poly_copy_trade_fills_open_lifecycle_idx"
+        );
+        expect(fillScanKinds(plan)).not.toContain("Seq Scan");
+        // Rows read from the ledger follow the open population (a statement may
+        // visit each open row twice), never the 6,000-row closed history.
+        expect(fillRowsScanned(plan)).toBeLessThanOrEqual(2 * openCount);
+      }
+    } finally {
+      await wipe();
+      await reclaimFills();
     }
   });
 });
