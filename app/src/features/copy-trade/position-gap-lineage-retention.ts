@@ -944,7 +944,10 @@ export async function runPositionGapLineageRetentionTick(
 			{
 				event: EVENT_NAMES.POLY_DB_RETENTION_DRY_RUN,
 				...common,
-				complete: result.dryRunComplete && result.failures === 0,
+				complete:
+					result.dryRunComplete &&
+					result.failures === 0 &&
+					!result.hitDeadline,
 				eligible_runs: result.eligibleRuns,
 				eligible_snapshots: result.eligibleSnapshots,
 				eligible_snapshot_bytes_estimate: result.eligibleSnapshotBytes,

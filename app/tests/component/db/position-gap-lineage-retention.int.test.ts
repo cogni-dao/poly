@@ -46,6 +46,8 @@ import {
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
 	pruneRunsStatement,
+	runWindowBoundaryStatement,
+	snapshotWindowBoundaryStatement,
 	pruneSnapshotsStatement,
 	pruneUnreferencedPositionGapLineage,
 	REQUIRED_RETENTION_INDEXES,
@@ -651,6 +653,15 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			"poly_copy_trade_decisions_input_snapshot_idx",
 		])
 			expect(snapshotsPlan).toContain(index);
+		const windows = await plan(
+			runWindowBoundaryStatement(account, target, "-infinity"),
+		);
+		expect(windows).toContain(
+			"poly_position_gap_runs_account_target_started_idx",
+		);
+		expect(
+			await plan(snapshotWindowBoundaryStatement(account, "-infinity")),
+		).toContain("poly_algorithm_input_snapshots_created_idx");
 		const dryRuns = await plan(dryRunRunsStatement(account, target));
 		expect(dryRuns).toContain("poly_position_gap_runs_account_target_started_idx");
 		const dry = await plan(dryRunSnapshotsStatement(account));

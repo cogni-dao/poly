@@ -35,6 +35,8 @@ import {
 	type DryRunRuns,
 	type DryRunSnapshots,
 	countEligibleRuns,
+	DRY_RUN_TICK_DEADLINE_MS,
+	DRY_RUN_WINDOW_ROWS,
 	countEligibleSnapshots,
 	createLineageRetentionStore,
 	dryRunRunsStatement,
@@ -193,6 +195,8 @@ describe("retention mode", () => {
 		expect(SNAPSHOT_BATCH_LIMIT).toBe(50);
 		expect(RETENTION_STATEMENT_TIMEOUT_MS).toBe(5_000);
 		expect(RETENTION_TICK_DEADLINE_MS).toBe(20_000);
+		expect(DRY_RUN_TICK_DEADLINE_MS).toBe(60_000);
+		expect(DRY_RUN_WINDOW_ROWS).toBe(3_000);
 		expect(LINEAGE_RETENTION_POLL_MS).toBe(5 * 60 * 1000);
 	});
 });
@@ -303,6 +307,34 @@ describe("windowed dry-run counts", () => {
 		await runPositionGapLineageRetentionTick({ store, mode: "dry_run", logger });
 		const dry = records.find((r) => r.obj.event === "poly.db_retention.dry_run");
 		expect(dry?.obj).toMatchObject({ complete: false });
+	});
+});
+
+describe("dry-run completeness", () => {
+	it("a deadline crossed between units marks the dry run incomplete", async () => {
+		const { store } = fakeStore({
+			targets: [T1, T2],
+			accounts: ["acct-a", "acct-b"],
+		});
+		let clock = 0;
+		const { logger, records } = fakeLogger();
+		await runPositionGapLineageRetentionTick({
+			store,
+			mode: "dry_run",
+			logger,
+			now: () => clock++,
+			deadlineMs: 1,
+		});
+		const dry = records.find((r) => r.obj.event === "poly.db_retention.dry_run");
+		expect(dry?.obj).toMatchObject({ complete: false, hit_deadline: true });
+	});
+
+	it("an uninterrupted dry run is complete", async () => {
+		const { store } = fakeStore();
+		const { logger, records } = fakeLogger();
+		await runPositionGapLineageRetentionTick({ store, mode: "dry_run", logger });
+		const dry = records.find((r) => r.obj.event === "poly.db_retention.dry_run");
+		expect(dry?.obj).toMatchObject({ complete: true, hit_deadline: false });
 	});
 });
 
