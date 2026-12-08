@@ -19,6 +19,7 @@ import {
 
 export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
+	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.
 	ADAPTER_SANDBOX_PUSH_TOKEN: "adapter.sandbox.push_token",

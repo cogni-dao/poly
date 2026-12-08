@@ -214,6 +214,8 @@ export class PositionCapReachedError extends Error {
 
 /** Subset of `LedgerRow` returned by `findOpenForMarket` / `findStaleOpen`. */
 export interface OpenOrderRow {
+  /** Exact outcome asset; null only on legacy rows. */
+  token_id: string | null;
   client_order_id: string;
   /** Null until placement returns and `markOrderId` runs. */
   order_id: string | null;
@@ -514,12 +516,20 @@ export interface TenantOrderLedger {
   hasOpenForMarket(args: {
     target_id: string;
     market_id: string;
+    token_id: string;
   }): Promise<boolean>;
 
   /**
-   * All open rows for this tenant's `(target_id, market_id)` slot.
+   * All open rows for this tenant's `(target_id, market_id, token_id)` slot.
    */
   findOpenForMarket(args: {
+    target_id: string;
+    market_id: string;
+    token_id: string;
+  }): Promise<OpenOrderRow[]>;
+
+  /** Explicit market-wide cleanup for unsupported configurations only. */
+  findOpenForMarketSafetyCancellation(args: {
     target_id: string;
     market_id: string;
   }): Promise<OpenOrderRow[]>;
@@ -684,6 +694,7 @@ export interface OrderLedger {
     billing_account_id: string;
     target_id: string;
     market_id: string;
+    token_id: string;
   }): Promise<boolean>;
 
   /** All open rows for `(billing_account_id, target_id, market_id)`. */
@@ -691,6 +702,7 @@ export interface OrderLedger {
     billing_account_id: string;
     target_id: string;
     market_id: string;
+    token_id: string;
   }): Promise<OpenOrderRow[]>;
 
   /**

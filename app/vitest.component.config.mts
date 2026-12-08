@@ -46,6 +46,9 @@ export default defineConfig({
     environment: "node",
     setupFiles: ["./tests/setup.ts"],
     globalSetup: ["./tests/component/setup/testcontainers-postgres.global.ts"],
+    // Files share the global-setup PostgreSQL database. Table-wide lock fixtures
+    // otherwise block foreign RLS/cleanup tests; sequence alone is per-file.
+    fileParallelism: false,
     sequence: { concurrent: false },
   },
   resolve: {

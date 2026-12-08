@@ -121,38 +121,27 @@ export async function readCopyTargetPositionCohorts(db: {
         ON g.wallet_connection_id = c.id
        AND g.revoked_at IS NULL
        AND (g.expires_at IS NULL OR g.expires_at > NOW())
-    ), realized_copy_lineage_ranked AS (
-      SELECT
-        f.billing_account_id,
-        f.target_id::text AS target_id,
-        lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
-        lower(COALESCE(
-          NULLIF(f.attributes->>'condition_id', ''),
-          NULLIF(regexp_replace(
-            f.market_id,
-            '^prediction-market:polymarket:',
-            ''
-          ), '')
-        )) AS condition_id,
-        NULLIF(f.attributes->>'token_id', '') AS token_id,
-        f.position_lifecycle,
-        row_number() OVER (
-          PARTITION BY
-            f.billing_account_id,
-            f.target_id,
-            lower(COALESCE(
-              NULLIF(f.attributes->>'condition_id', ''),
-              NULLIF(regexp_replace(
-                f.market_id,
-                '^prediction-market:polymarket:',
-                ''
-              ), '')
-            )),
-            NULLIF(f.attributes->>'token_id', '')
-          ORDER BY f.observed_at DESC, f.updated_at DESC, f.client_order_id DESC
-        ) AS identity_rank
-      FROM poly_copy_trade_fills f
-      WHERE f.order_id IS NOT NULL
+    ), observable_accounts AS (
+      SELECT DISTINCT billing_account_id FROM observable_targets
+    ), realized_copy_lineage AS MATERIALIZED (
+      -- Evaluate each tenant's identity walk once before joining payload facts.
+      -- Inlining lets the planner put fact rows outside the recursive LATERAL,
+      -- repeating the complete walk for every matching historical fill.
+      -- One ordered probe returns both the next identity and its latest payload.
+      -- Keep payload inside LIMIT so the planner cannot multiply the identity walk
+      -- by history rows. Match the full hydration index order, including recency.
+      SELECT account.billing_account_id, latest.target_id::text AS target_id,
+        latest.condition_id, latest.token_id, latest.target_wallet, latest.terminal
+      FROM observable_accounts account
+      CROSS JOIN LATERAL (
+        WITH RECURSIVE latest_identities AS (
+          (
+            SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
+              lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
+              f.position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal
+            FROM poly_copy_trade_fills f
+            WHERE f.billing_account_id = account.billing_account_id
+        AND f.order_id IS NOT NULL
         AND f.mode = 'live'
         AND (
           COALESCE(f.attributes->>'position_gap_version', '') <> '3'
@@ -167,16 +156,136 @@ export async function readCopyTargetPositionCohorts(db: {
             AND (f.attributes->>'filled_size_usdc')::numeric > 0
           )
         )
-    ), realized_copy_lineage AS (
-      SELECT
-        billing_account_id,
-        target_id,
-        target_wallet,
-        condition_id,
-        token_id,
-        position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal
-      FROM realized_copy_lineage_ranked
-      WHERE identity_rank = 1
+              AND lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) IS NOT NULL
+              AND NULLIF(f.attributes->>'token_id', '') IS NOT NULL
+            ORDER BY f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''),
+              f.observed_at DESC NULLS LAST, f.updated_at DESC NULLS LAST, f.client_order_id DESC NULLS LAST
+            LIMIT 1
+          )
+          UNION ALL
+          SELECT next_identity.*
+          FROM latest_identities previous
+          CROSS JOIN LATERAL (
+            -- Probe within a fixed target separately from advancing targets.
+            -- A cross-target row inequality can choose the PnL index and sort
+            -- remaining history once per key at intermediate cardinalities.
+            SELECT candidate.* FROM (
+              (            SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
+              lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
+              f.position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal
+            FROM poly_copy_trade_fills f
+            WHERE f.billing_account_id = account.billing_account_id
+        AND f.order_id IS NOT NULL
+        AND f.mode = 'live'
+        AND (
+          COALESCE(f.attributes->>'position_gap_version', '') <> '3'
+          OR f.attributes->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position')
+        )
+        AND (
+          COALESCE(f.shares, 0) > 0
+          OR f.status = 'filled'
+          OR (
+            COALESCE(f.attributes->>'filled_size_usdc', '')
+              ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND (f.attributes->>'filled_size_usdc')::numeric > 0
+          )
+        )
+              AND lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) IS NOT NULL
+              AND NULLIF(f.attributes->>'token_id', '') IS NOT NULL
+              AND f.target_id = previous.target_id
+              AND (lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''))
+                > (previous.condition_id, previous.token_id)
+            ORDER BY f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''),
+              f.observed_at DESC NULLS LAST, f.updated_at DESC NULLS LAST, f.client_order_id DESC NULLS LAST
+            LIMIT 1)
+              UNION ALL
+              (            SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
+              lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
+              f.position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal
+            FROM poly_copy_trade_fills f
+            WHERE f.billing_account_id = account.billing_account_id
+        AND f.order_id IS NOT NULL
+        AND f.mode = 'live'
+        AND (
+          COALESCE(f.attributes->>'position_gap_version', '') <> '3'
+          OR f.attributes->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position')
+        )
+        AND (
+          COALESCE(f.shares, 0) > 0
+          OR f.status = 'filled'
+          OR (
+            COALESCE(f.attributes->>'filled_size_usdc', '')
+              ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND (f.attributes->>'filled_size_usdc')::numeric > 0
+          )
+        )
+              AND lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) IS NOT NULL
+              AND NULLIF(f.attributes->>'token_id', '') IS NOT NULL
+              AND f.target_id > previous.target_id
+            ORDER BY f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))), NULLIF(f.attributes->>'token_id', ''),
+              f.observed_at DESC NULLS LAST, f.updated_at DESC NULLS LAST, f.client_order_id DESC NULLS LAST
+            LIMIT 1)
+            ) candidate
+            ORDER BY candidate.target_id, candidate.condition_id, candidate.token_id
+            LIMIT 1
+          ) next_identity
+        )
+        SELECT * FROM latest_identities
+        UNION ALL
+        -- Malformed nullable identities must still reach lineage validation.
+        -- Separate indexed NULL branches avoid scanning every valid history row.
+        (SELECT DISTINCT ON (nullable.target_id, nullable.condition_id, nullable.token_id)
+          nullable.target_id, nullable.condition_id, nullable.token_id,
+          nullable.target_wallet, nullable.terminal
+        FROM (
+          SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
+              lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
+              f.position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal, f.observed_at, f.updated_at, f.client_order_id
+          FROM poly_copy_trade_fills f
+          WHERE f.billing_account_id = account.billing_account_id
+        AND f.order_id IS NOT NULL
+        AND f.mode = 'live'
+        AND (
+          COALESCE(f.attributes->>'position_gap_version', '') <> '3'
+          OR f.attributes->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position')
+        )
+        AND (
+          COALESCE(f.shares, 0) > 0
+          OR f.status = 'filled'
+          OR (
+            COALESCE(f.attributes->>'filled_size_usdc', '')
+              ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND (f.attributes->>'filled_size_usdc')::numeric > 0
+          )
+        )
+            AND lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) IS NULL
+          UNION ALL
+          SELECT f.target_id, lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) AS condition_id, NULLIF(f.attributes->>'token_id', '') AS token_id,
+              lower(NULLIF(f.attributes->>'target_wallet', '')) AS target_wallet,
+              f.position_lifecycle IN ('closed', 'redeemed', 'loser', 'dust') AS terminal, f.observed_at, f.updated_at, f.client_order_id
+          FROM poly_copy_trade_fills f
+          WHERE f.billing_account_id = account.billing_account_id
+        AND f.order_id IS NOT NULL
+        AND f.mode = 'live'
+        AND (
+          COALESCE(f.attributes->>'position_gap_version', '') <> '3'
+          OR f.attributes->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position')
+        )
+        AND (
+          COALESCE(f.shares, 0) > 0
+          OR f.status = 'filled'
+          OR (
+            COALESCE(f.attributes->>'filled_size_usdc', '')
+              ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND (f.attributes->>'filled_size_usdc')::numeric > 0
+          )
+        )
+            AND lower(COALESCE(NULLIF(f.attributes->>'condition_id', ''), NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), ''))) IS NOT NULL AND NULLIF(f.attributes->>'token_id', '') IS NULL
+        ) nullable
+        ORDER BY nullable.target_id, nullable.condition_id, nullable.token_id,
+          nullable.observed_at DESC NULLS LAST, nullable.updated_at DESC NULLS LAST,
+          nullable.client_order_id DESC NULLS LAST)
+      ) latest
     )
     SELECT DISTINCT
       target.target_wallet,
@@ -241,7 +350,23 @@ export async function hydrateCopyTargetPositions(input: {
 	logger: LoggerPort;
 	signal?: AbortSignal | undefined;
 }): Promise<CopyTargetPositionHydrationResult> {
-	const cohorts = await readCopyTargetPositionCohorts(input.db);
+	const selectionStartedAt = performance.now();
+	let cohorts: CopyTargetPositionCohort[];
+	let selected = false;
+	try {
+		cohorts = await readCopyTargetPositionCohorts(input.db);
+		selected = true;
+	} finally {
+		input.logger.info(
+			{
+				event: "poly.trader.target_positions_v2",
+				phase: "selection_timing",
+				elapsed_ms: performance.now() - selectionStartedAt,
+				selection_ok: selected,
+			},
+			"copy-target cohort selector timing including pool wait",
+		);
+	}
 	let conditions = 0;
 	let rows = 0;
 	let errors = 0;
@@ -472,7 +597,8 @@ async function persistTargetPositionFacts(input: {
 				.limit(1);
 			if (
 				existingCompleteCursor?.lastSeenAt &&
-				existingCompleteCursor.lastSeenAt.getTime() >= input.observedAt.getTime()
+				existingCompleteCursor.lastSeenAt.getTime() >=
+					input.observedAt.getTime()
 			) {
 				return false;
 			}

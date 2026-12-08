@@ -67,7 +67,7 @@ function chainFill(over: {
 }
 
 const rowOtherSide: BookRow = {
-	token_id: "token-2",
+	token_id: "202",
 	condition_id: "condition",
 	size_shares: 200,
 	cost_usdc: 90,
@@ -98,6 +98,8 @@ function harness(args: {
 	now: { ms: number };
 	readCondition: () => Promise<TargetConditionPositionView>;
 	readPortfolio: () => Promise<number>;
+  openRows?: Array<{ order_id: string; client_order_id: string; token_id: string; mode: "paper"; market_id: string }>;
+  lookupFails?: boolean;
 }) {
 	const decisions: TenantScopedRecordDecisionInput[] = [];
 	const logs: Record<string, unknown>[] = [];
@@ -110,12 +112,15 @@ function harness(args: {
 			position_aggregates: [],
 		}),
 		cumulativeIntentForMarketToken: async () => 0,
-		findOpenForMarket: async () => [],
+		findOpenForMarket: async () => { if(args.lookupFails) throw new Error("lookup failed"); return args.openRows ?? []; },
+    findOpenForMarketSafetyCancellation: async () => [],
 		recordDecision: async (d: TenantScopedRecordDecisionInput) => {
 			decisions.push(d);
 		},
 	} as unknown as TenantOrderLedger;
-	const ledger = { forTenant: () => tenant } as unknown as OrderLedger;
+	const markCanceled = vi.fn(async () => {});
+  const cancelOrder = vi.fn(async () => {});
+  const ledger = { markCanceled, forTenant: () => tenant } as unknown as OrderLedger;
 	const reads = createBookFirstTargetReads({
 		book: args.book,
 		now_ms: () => args.now.ms,
@@ -138,6 +143,7 @@ function harness(args: {
 			ledger,
 			getExecutionMode: async () => "paper" as const,
 			placeIntent,
+      cancelOrder,
 			target,
 			getCursor: () => undefined,
 			setCursor: () => undefined,
@@ -160,7 +166,7 @@ function harness(args: {
 		logs.find(
 			(l) => l.event === "poly.mirror.decision" && l.fill_id === fill_id,
 		);
-	return { run, decisions, decisionLog, placeIntent };
+	return { run, decisions, decisionLog, placeIntent, logs, cancelOrder, markCanceled };
 }
 
 describe("mirror pipeline reads the target position from the chain-fed book (bug.5074)", () => {
@@ -180,7 +186,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		});
 		const fill = chainFill({
 			fill_id: "chain:a:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1001,
 			size_usdc: 5,
 		});
@@ -194,6 +200,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 
 		await h.run();
 
+		expect(h.logs.filter(l => l.event === "poly.order.token_scope")).toHaveLength(0);
 		expect(readCondition).not.toHaveBeenCalled();
 		expect(readPortfolio).not.toHaveBeenCalled();
 		// The decision itself depends on book data: the fill's token holds $5 of
@@ -204,6 +211,8 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			reason: "target_dominant_other_side",
 		});
 		expect(h.decisionLog(fill.fill_id)).toMatchObject({
+			order_identity_policy: "tenant_target_market_exact_token",
+			fill_token_id: "101",
 			target_position_source: "book",
 			target_book_age_ms: 4_000,
 			target_book_rows_after_fill: 0,
@@ -211,7 +220,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			target_token_size: 10,
 			target_value_observed_at: new Date(CAPTURED_MS).toISOString(),
 			target_token_cost_usdc: 5,
-			target_dominant_token_id: "token-2",
+			target_dominant_token_id: "202",
 			target_portfolio_current_value_usdc: 100,
 		});
 	});
@@ -227,14 +236,14 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		});
 		const expired = chainFill({
 			fill_id: "chain:expired:0:BUY",
-			token: "token-2",
+			token: "202",
 			block: 1001,
 			size_usdc: 50,
 			end_date: "2026-10-06T00:00:00.000Z",
 		});
 		const next = chainFill({
 			fill_id: "chain:next:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1002,
 			size_usdc: 5,
 		});
@@ -257,7 +266,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		expect(h.decisionLog(next.fill_id)).toMatchObject({
 			target_position_source: "book",
 			target_token_cost_usdc: 5,
-			target_dominant_token_id: "token-2",
+			target_dominant_token_id: "202",
 		});
 		expect(h.decisions.at(-1)).toMatchObject({
 			reason: "target_dominant_other_side",
@@ -276,7 +285,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 			condition_id: "condition",
 			tokens: [
 				{
-					token_id: "token-1",
+					token_id: "101",
 					size_shares: 100,
 					cost_usdc: 50,
 					current_value_usdc: 50,
@@ -287,7 +296,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		const readPortfolio = vi.fn(async () => 77);
 		const fill = chainFill({
 			fill_id: "chain:stale:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1001,
 			size_usdc: 5,
 		});
@@ -318,7 +327,7 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		const now = { ms: CAPTURED_MS };
 		const fill = chainFill({
 			fill_id: "chain:cold:0:BUY",
-			token: "token-1",
+			token: "101",
 			block: 1001,
 			size_usdc: 5,
 		});
@@ -346,4 +355,30 @@ describe("mirror pipeline reads the target position from the chain-fed book (bug
 		});
 		expect(h.placeIntent).not.toHaveBeenCalled();
 	});
+});
+
+
+describe("token scope diagnostics preserve cancellation work", () => {
+  function sellHarness(count: number, lookupFails = false) {
+    const fill = { ...chainFill({fill_id:"chain:scope:0:SELL",token:"101",block:1001,size_usdc:5}), side:"SELL" as const };
+    return harness({ fills:[fill], book:createTargetFillBook(), now:{ms:CAPTURED_MS}, readCondition:async()=>({condition_id:"condition",tokens:[]}), readPortfolio:async()=>100, lookupFails,
+      openRows:Array.from({length:count},(_,i)=>({order_id:`order-${i}`,client_order_id:`client-${i}`,token_id:"101",mode:"paper" as const,market_id:fill.market_id})) });
+  }
+  it("logs a bounded sample while canceling all40 matched rows", async () => {
+    const h=sellHarness(40); await h.run();
+    expect(h.cancelOrder).toHaveBeenCalledTimes(40);
+    expect(h.markCanceled).toHaveBeenCalledTimes(40);
+    const marker=h.logs.find(l=>l.event==="poly.order.token_scope");
+    expect(marker).toMatchObject({phase:"cancel_lookup_completed",token_scope:"exact_token",requested_token_id:"101",matched_count:40,token_rows_sampled:32,token_sample_truncated:true,matched_token_ids:["101"]});
+  });
+  it("logs a complete empty lookup without a cancellation", async () => {
+    const h=sellHarness(0); await h.run();
+    expect(h.cancelOrder).not.toHaveBeenCalled();
+    expect(h.logs.find(l=>l.event==="poly.order.token_scope")).toMatchObject({matched_count:0,token_sample_truncated:false,matched_token_ids:[]});
+  });
+  it("does not log completed scope or cancel after a failed lookup", async () => {
+    const h=sellHarness(40,true); await h.run();
+    expect(h.cancelOrder).not.toHaveBeenCalled();
+    expect(h.logs.filter(l=>l.event==="poly.order.token_scope")).toHaveLength(0);
+  });
 });

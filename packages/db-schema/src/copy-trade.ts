@@ -293,6 +293,23 @@ export const polyCopyTradeFills = pgTable(
     index("poly_copy_trade_fills_client_order_id_idx").on(table.clientOrderId),
     // Supports fast "oldest unsynced" queries for the sync-health endpoint.
     index("idx_poly_copy_trade_fills_synced_at").on(table.syncedAt),
+    // bug.5052: tenant-scoped latest realized identity; preserve full terminal history.
+    index("poly_copy_trade_fills_hydration_identity_idx")
+      .on(
+        table.billingAccountId,
+        table.targetId,
+        sql`lower(COALESCE(NULLIF(${table.attributes}->>'condition_id', ''), NULLIF(regexp_replace(${table.marketId}, '^prediction-market:polymarket:', ''), '')))`,
+        sql`NULLIF(${table.attributes}->>'token_id', '')`,
+        table.observedAt.desc(),
+        table.updatedAt.desc(),
+        table.clientOrderId.desc(),
+      )
+      .where(sql`${table.orderId} IS NOT NULL AND ${table.mode} = 'live'
+        AND (COALESCE(${table.attributes}->>'position_gap_version', '') <> '3'
+          OR ${table.attributes}->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position'))
+        AND (COALESCE(${table.shares}, 0) > 0 OR ${table.status} = 'filled'
+          OR (COALESCE(${table.attributes}->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND (${table.attributes}->>'filled_size_usdc')::numeric > 0))`),
     // Tenant-scoped queries.
     index("poly_copy_trade_fills_billing_account_idx").on(
       table.billingAccountId
@@ -320,14 +337,38 @@ export const polyCopyTradeFills = pgTable(
       .on(table.orderId)
       .where(sql`${table.orderId} IS NOT NULL`),
     // DEDUPE_AT_DB (task.5001/task.5006) — exactly one active resting mirror
-    // order per (tenant, target, market). A row whose `position_lifecycle` is
+    // order per (tenant, target, market, exact token). A row whose `position_lifecycle` is
     // past the active order phases or whose legacy `attributes.closed_at` is
     // present is position history, not an active resting slot. The mirror pipeline's
     // application-level `hasOpenForMarket` gate is fast-path optimization;
     // this partial unique index is the correctness backstop. Insert path
     // catches PG 23505 and converts to skip/already_resting.
-    uniqueIndex("poly_copy_trade_fills_one_open_per_market")
-      .on(table.billingAccountId, table.targetId, table.marketId)
+    check("poly_copy_trade_fills_active_token_identity", sql`
+      NOT (${table.status} IN ('pending','open','partial')
+        AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved','open','closing'))
+        AND ${table.attributes}->>'closed_at' IS NULL
+        AND COALESCE(${table.attributes}->>'position_gap_version', '') <> '3')
+      OR COALESCE(jsonb_typeof(${table.attributes}->'token_id') = 'string'
+        AND ${table.attributes}->>'token_id' ~ '^(0|[1-9][0-9]*)$', false)
+      OR COALESCE(${table.mode} = 'paper'
+        AND ${table.attributes}->'token_id' IS NULL
+        AND ((${table.billingAccountId} = 'c99f63d8-312d-4ff0-b46d-0498d1889159' AND ${table.createdByUserId} = 'bac2351c-89ae-404c-b8e8-d6079497eb19' AND ${table.attributes}->'release_qualification'->>'env' = 'candidate-a')
+          OR (${table.billingAccountId} = 'e7f20f68-b689-473c-bc74-2d46ee770f13' AND ${table.createdByUserId} = '2cc7f250-62b6-45f7-b5c5-cf2022f2cc99' AND ${table.attributes}->'release_qualification'->>'env' = 'preview'))
+        AND jsonb_typeof(${table.attributes}->'release_qualification') = 'object'
+        AND ${table.attributes}->'release_qualification'->>'sourceSha' ~ '^[a-f0-9]{40}$'
+        AND length(${table.attributes}->'release_qualification'->>'releaseId') > 0
+        AND length(${table.attributes}->'release_qualification'->>'allocation') > 0
+        AND length(${table.attributes}->'release_qualification'->>'attemptId') > 0
+        AND ${table.attributes}->'release_qualification'->>'nodeId' = '4b06359a-a859-4399-888e-a8c7a6696f7e'
+        AND ${table.attributes}->'release_qualification'->>'bundleDigest' ~ '@sha256:[a-f0-9]{64}$'
+        AND jsonb_typeof(${table.attributes}->'release_qualification'->'services') = 'object'
+        AND jsonb_typeof(${table.attributes}->'release_qualification'->'companionReadiness') = 'object'
+        AND ${table.attributes}->'release_qualification'->'helper'->>'buildSha' ~ '^[a-f0-9]{40}$'
+        AND length(${table.attributes}->'release_qualification'->'helper'->>'bootId') > 0
+        AND ${table.attributes}->'release_qualification'->>'reservedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T', false)
+    `),
+    uniqueIndex("poly_copy_trade_fills_one_open_per_market_token")
+      .on(table.billingAccountId, table.targetId, table.marketId, sql`COALESCE(${table.attributes}->>'token_id', '')`)
       .where(
         sql`${table.status} IN ('pending','open','partial')
           AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved','open','closing'))

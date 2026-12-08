@@ -174,6 +174,13 @@ describe("native economic observation persistence", () => {
         status: "closed",
         pnlUsd: 180.04,
       });
+      // Future observations must not consume this tick's recovery slot.
+      await db.insert(polyTraderCurrentPositions).values({
+        traderWalletId: wallet.id, conditionId: `0x${"fa".repeat(32)}`, tokenId: "999999",
+        shares: "1", costBasisUsdc: "1", currentValueUsdc: "1", avgPrice: "1", active: true,
+        contentHash: "future-observation", firstObservedAt: new Date(now.getTime() + 86400000),
+        lastObservedAt: new Date(now.getTime() + 86400000), raw: {},
+      });
       await recoverEconomicObservations({ ...input, now: new Date(now.getTime() + 60_000) });
       expect(
         await db

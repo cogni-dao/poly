@@ -3,6 +3,7 @@
 
 /** Real-Postgres proof for lineage-scoped copy-target V2 hydration. */
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import {
 	polyTraderCurrentPositions,
 	polyTraderIngestionCursors,
@@ -15,9 +16,11 @@ import type {
 	PolymarketUserPosition,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import type { WalletExecutionPosition } from "@cogni/poly-node-contracts";
+import { legacyHydrationSelect } from "@tests/_fixtures/db/hydration-legacy-select";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { and, eq } from "drizzle-orm";
+import { and, eq, type SQL, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { getAppDb } from "@/adapters/server/db/client";
 import { dbTargetSource } from "@/features/copy-trade/target-source";
 import {
 	hydrateCopyTargetPositions,
@@ -25,12 +28,10 @@ import {
 	readCopyTargetPositionCohorts,
 } from "@/features/wallet-analysis/server/copy-target-position-hydration-service";
 import {
-	COPY_TARGET_POSITION_CURSOR_SOURCE,
-} from "@/features/wallet-analysis/server/position-observation-sources";
-import {
 	buildBoundedMarketExposureWithCoverage,
 	readFullComparisonCoverageCounts,
 } from "@/features/wallet-analysis/server/market-exposure-service";
+import { COPY_TARGET_POSITION_CURSOR_SOURCE } from "@/features/wallet-analysis/server/position-observation-sources";
 import {
 	billingAccounts,
 	polyCopyTradeFills,
@@ -40,6 +41,7 @@ import {
 	users,
 } from "@/shared/db/schema";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
+import { prepareHydrationIndexes } from "../../../../scripts/db/poly-hydration-indexes.mjs";
 
 const suffix = randomUUID().replaceAll("-", "");
 const USER_ID = `target-hydration-user-${suffix}`;
@@ -501,6 +503,691 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 		await db.delete(users).where(eq(users.id, USER_ID));
 	});
 
+	it("refuses index collisions, cleans only owned failed builds, and replays safely", async () => {
+		const client = await getAppDb().$client.reserve();
+		const folder = fileURLToPath(
+			new URL("../../../src/adapters/server/db/migrations", import.meta.url),
+		);
+		const badId = `oversized-${suffix}`;
+		try {
+			await client.unsafe(
+				'DROP INDEX CONCURRENTLY "poly_copy_trade_fills_hydration_identity_idx"',
+			);
+			await client.unsafe(
+				'CREATE INDEX "poly_copy_trade_fills_hydration_identity_idx" ON poly_copy_trade_fills (target_id)',
+			);
+			await expect(prepareHydrationIndexes(client, folder)).rejects.toThrow(
+				"definition collision",
+			);
+			const [untouched] =
+				await client`SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass('poly_copy_trade_fills_hydration_identity_idx')`;
+			expect(untouched?.indisvalid).toBe(true);
+			// Only this test owns the collision, so the test removes it explicitly.
+			await client.unsafe(
+				'DROP INDEX CONCURRENTLY "poly_copy_trade_fills_hydration_identity_idx"',
+			);
+			const [original] = await db
+				.select()
+				.from(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, `hydration-${suffix}`));
+			if (!original) throw new Error("missing fixture");
+			await db.insert(polyCopyTradeFills).values({
+				...original,
+				fillId: badId,
+				clientOrderId: badId,
+				orderId: badId,
+				attributes: {
+					...original.attributes,
+					condition_id: Array.from({ length: 1000 }, () => randomUUID()).join(
+						"",
+					),
+				},
+			});
+			// The exact expected index fails on an oversized key. Each attempted build
+			// is absent-before-create, definition-verified, marked owned and cleaned.
+			await expect(prepareHydrationIndexes(client, folder)).rejects.toThrow();
+			const [absent] =
+				await client`SELECT to_regclass('poly_copy_trade_fills_hydration_identity_idx') AS index`;
+			expect(absent?.index).toBeNull();
+			await db
+				.delete(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, badId));
+			await prepareHydrationIndexes(client, folder);
+			await prepareHydrationIndexes(client, folder);
+			const [valid] =
+				await client`SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass('poly_copy_trade_fills_hydration_identity_idx')`;
+			expect(valid?.indisvalid).toBe(true);
+		} finally {
+			await db
+				.delete(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, badId));
+			// The disposable fixture owner may remove a collision; production may not.
+			const [state] =
+				await client`SELECT pg_get_indexdef(indexrelid) AS definition FROM pg_index WHERE indexrelid=to_regclass('poly_copy_trade_fills_hydration_identity_idx')`;
+			if (state?.definition.endsWith("(target_id)"))
+				await client.unsafe(
+					'DROP INDEX CONCURRENTLY "poly_copy_trade_fills_hydration_identity_idx"',
+				);
+			try {
+				await prepareHydrationIndexes(client, folder);
+			} finally {
+				try {
+					await client`RESET lock_timeout`;
+					await client`RESET statement_timeout`;
+				} finally {
+					client.release();
+				}
+			}
+		}
+	}, 60_000);
+
+	it("selects indexed observable lineage without ranking unrelated fill history", async () => {
+		const background = `hydration-background-${suffix}`;
+		await db.insert(users).values({
+			id: background,
+			name: background,
+			walletAddress: `0x${randomUUID().replaceAll("-", "")}${suffix.slice(0, 8)}`,
+		});
+		await db
+			.insert(billingAccounts)
+			.values({ id: background, ownerUserId: background, balanceCredits: 0n });
+		try {
+			await db.execute(sql`
+        INSERT INTO poly_copy_trade_fills
+        (billing_account_id, created_by_user_id, target_id, fill_id, market_id,
+         observed_at, client_order_id, order_id, status, position_lifecycle, shares, attributes)
+        SELECT ${background}, ${USER_ID}, ${targetIdFromWallet(TARGET_WALLET)}::uuid,
+         'background-' || n, ${CONDITION}, NOW(),
+         ${suffix} || '-background-' || n, ${suffix} || '-order-' || n,
+         'filled', 'closed', 1,
+         jsonb_build_object('target_wallet', ${TARGET_WALLET}::text, 'condition_id', ${CONDITION}::text, 'token_id', n::text)
+        FROM generate_series(1, 20000) n
+      `);
+			await db.execute(sql`
+        INSERT INTO poly_copy_trade_fills
+          (billing_account_id, created_by_user_id, target_id, fill_id, market_id,
+           observed_at, client_order_id, order_id, status, position_lifecycle, shares, attributes)
+        SELECT f.billing_account_id, f.created_by_user_id, f.target_id,
+          ${`load-${suffix}-`} || n, f.market_id, TIMESTAMPTZ '2025-01-01',
+          ${`load-client-${suffix}-`} || n, ${`load-order-${suffix}-`} || n,
+          f.status, f.position_lifecycle, f.shares, f.attributes
+        FROM poly_copy_trade_fills f CROSS JOIN generate_series(1, 5000) n
+        WHERE f.client_order_id = ${`hydration-${suffix}`}
+      `);
+
+			await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+			let statement: SQL | undefined;
+			await readCopyTargetPositionCohorts({
+				execute: async (query) => {
+					statement = query;
+					return [];
+				},
+			});
+			if (!statement) throw new Error("selector did not execute");
+			const result = await db.execute(
+				sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
+			);
+			const rows = Array.isArray(result) ? result : result.rows;
+			const raw = rows[0]?.["QUERY PLAN"];
+			const document = (typeof raw === "string" ? JSON.parse(raw) : raw)[0];
+			type Plan = {
+				"Node Type": string;
+				"Relation Name"?: string;
+				"Index Cond"?: string;
+				"Actual Rows"?: number;
+				Plans?: Plan[];
+			};
+			const flatten = (node: Plan): Plan[] => [
+				node,
+				...(node.Plans ?? []).flatMap(flatten),
+			];
+			const before = await db.execute(
+				sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${legacyHydrationSelect}`,
+			);
+			const beforeRows = Array.isArray(before) ? before : before.rows;
+			const beforeRaw = beforeRows[0]?.["QUERY PLAN"];
+			const beforeDocument = (
+				typeof beforeRaw === "string" ? JSON.parse(beforeRaw) : beforeRaw
+			)[0];
+			expect(
+				flatten(beforeDocument.Plan).some(
+					(n) => n["Node Type"] === "WindowAgg",
+				),
+			).toBe(true);
+			const definitions = await db.execute(
+				sql`SELECT indexname, indexdef FROM pg_indexes WHERE tablename='poly_copy_trade_fills' AND indexname LIKE '%hydration%'`,
+			);
+			const forced = await db.transaction(async (tx) => {
+				await tx.execute(sql`SET LOCAL enable_sort=off`);
+				return tx.execute(
+					sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
+				);
+			});
+			console.log(
+				JSON.stringify({
+					probe: "hydration_index_diagnostic",
+					definitions,
+					forced,
+				}),
+			);
+			const nodes = flatten(document.Plan);
+			console.log(
+				JSON.stringify({
+					probe: "hydration_plan_diagnostic",
+					plan: document,
+					baseline_plan: beforeDocument,
+				}),
+			);
+			expect(nodes.some((n) => n["Node Type"] === "WindowAgg")).toBe(false);
+			expect(
+				nodes.some(
+					(n) =>
+						n["Node Type"] === "Seq Scan" &&
+						n["Relation Name"] === "poly_copy_trade_fills",
+				),
+			).toBe(false);
+			expect(
+				nodes
+					.filter((n) => n["Node Type"] === "Sort")
+					.every((n) => (n["Actual Rows"] ?? 0) < 1000),
+			).toBe(true);
+			const sortRows = (plan: Plan) =>
+				Math.max(
+					0,
+					...flatten(plan)
+						.filter((n) => n["Node Type"] === "Sort")
+						.map((n) => n["Actual Rows"] ?? 0),
+				);
+			expect(sortRows(document.Plan)).toBeLessThan(
+				sortRows(beforeDocument.Plan),
+			);
+
+			const summarize = (samples: number[]) => {
+				const sorted = [...samples].sort((a, b) => a - b);
+				return {
+					raw: samples,
+					p50: sorted[Math.floor(sorted.length * 0.5)],
+					p95: sorted[Math.floor(sorted.length * 0.95)],
+					max: sorted.at(-1),
+				};
+			};
+			// Client timing includes pool wait; EXPLAIN above reports server execution separately.
+			const measurements: Record<string, unknown> = {};
+			for (const load of [false, true]) {
+				let slowPlan: unknown;
+				const reader: number[] = [];
+				const writer: number[] = [];
+				let stop = false;
+				let writes = 0;
+				const writerStart = performance.now();
+				const writing = load
+					? (async () => {
+							while (!stop) {
+								const started = performance.now();
+								if (writes % 2 === 0) {
+									await db.execute(sql`INSERT INTO poly_copy_trade_fills
+							(billing_account_id, created_by_user_id, target_id, fill_id, market_id, observed_at, client_order_id, order_id, status, position_lifecycle, shares, attributes)
+							SELECT billing_account_id, created_by_user_id, target_id, ${`load-${suffix}-insert-${writes}`}, market_id,
+							TIMESTAMPTZ '2024-01-01', ${`load-${suffix}-insert-client-${writes}`}, ${`load-${suffix}-insert-order-${writes}`}, status, position_lifecycle, shares, attributes
+							FROM poly_copy_trade_fills WHERE client_order_id=${`hydration-${suffix}`}`);
+								} else {
+									await db.execute(
+										sql`UPDATE poly_copy_trade_fills SET updated_at=NOW() WHERE billing_account_id=${BILLING_ID} AND fill_id=${`load-${suffix}-${(writes % 5000) + 1}`}`,
+									);
+								}
+								writer.push(performance.now() - started);
+								writes++;
+							}
+						})()
+					: Promise.resolve();
+				try {
+					for (let n = 0; n < 105; n++) {
+						const started = performance.now();
+						await readCopyTargetPositionCohorts(db);
+						const duration = performance.now() - started;
+						if (n >= 5) reader.push(duration);
+						if (n >= 5 && duration > 200 && !slowPlan) {
+							slowPlan = await db.execute(
+								sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
+							);
+						}
+					}
+				} finally {
+					stop = true;
+					await writing;
+				}
+				const elapsed = performance.now() - writerStart;
+				measurements[load ? "sustained_insert_update" : "idle"] = {
+					reader: summarize(reader),
+					writer: summarize(writer),
+					writes,
+					writer_completed_per_second: writes / (elapsed / 1000),
+					elapsed_ms: elapsed,
+				};
+				// Emit evidence before the gate so failures retain the actual workload and plan.
+				console.log(
+					JSON.stringify({
+						probe: "hydration_load_case",
+						slow_plan: slowPlan,
+						load,
+						reader: summarize(reader),
+						writer: summarize(writer),
+						writes,
+						elapsed_ms: elapsed,
+						plan_after: await db.execute(
+							sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
+						),
+						fixture_rows: await db.execute(
+							sql`SELECT count(*) AS rows FROM poly_copy_trade_fills WHERE billing_account_id=${BILLING_ID}`,
+						),
+					}),
+				);
+				// Board: shared CI uses 300ms; production acceptance remains 200ms in Loki.
+				expect(summarize(reader).p95).toBeLessThanOrEqual(300);
+			}
+			const baseline: number[] = [];
+			for (let n = 0; n < 100; n++) {
+				const started = performance.now();
+				await db.execute(legacyHydrationSelect);
+				baseline.push(performance.now() - started);
+			}
+			console.log(
+				JSON.stringify({
+					probe: "hydration_selector_fixture",
+					production_envelope:
+						"UNKNOWN; synthetic fixture does not establish production coverage",
+					cache:
+						"first EXPLAIN above; warmed client samples after five warmups; no cold-cache claim",
+					eligible_history: 5000,
+					unrelated_history: 20000,
+					measurements,
+					legacy_client: summarize(baseline),
+					plan: document,
+					baseline_plan: beforeDocument,
+				}),
+			);
+
+			expect(await readCopyTargetPositionCohorts(db)).toEqual([
+				{
+					targetWallet: TARGET_WALLET,
+					conditions: [CONDITION, ZERO_VALUE_CONDITION],
+					exactLocalKeys: [
+						{ conditionId: CONDITION, tokenId: LOCAL_TOKEN },
+						{ conditionId: ZERO_VALUE_CONDITION, tokenId: ZERO_VALUE_TOKEN },
+					],
+				},
+			]);
+		} finally {
+			await db.execute(
+				sql`DELETE FROM poly_copy_trade_fills WHERE billing_account_id=${BILLING_ID} AND fill_id LIKE ${`load-${suffix}-%`}`,
+			);
+			await db
+				.delete(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.billingAccountId, background));
+			await db
+				.delete(billingAccounts)
+				.where(eq(billingAccounts.id, background));
+			await db.delete(users).where(eq(users.id, background));
+			await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+		}
+	}, 60_000);
+
+	it("bounds increasing distinct eligible terminal keys under skewed history", async () => {
+		const prefix = `distinct-${suffix}-`;
+		const reports: unknown[] = [];
+		try {
+			for (const keys of [10, 100, 1000]) {
+				await db.execute(
+					sql`DELETE FROM poly_copy_trade_fills WHERE billing_account_id=${BILLING_ID} AND fill_id LIKE ${`${prefix}%`}`,
+				);
+				await db.execute(sql`INSERT INTO poly_copy_trade_fills
+				(billing_account_id,created_by_user_id,target_id,fill_id,market_id,observed_at,client_order_id,order_id,status,position_lifecycle,shares,attributes)
+				SELECT ${BILLING_ID},${USER_ID},${targetIdFromWallet(TARGET_WALLET)}::uuid,
+				${prefix} || k || '-' || h, '0x' || lpad(to_hex(k),64,'0'), NOW() - h * INTERVAL '1 second',
+				${prefix} || k || '-' || h, ${prefix} || 'order-' || k || '-' || h,
+				'filled','closed',1,jsonb_build_object('target_wallet',${TARGET_WALLET}::text,'condition_id','0x' || lpad(to_hex(k),64,'0'),'token_id',k::text)
+				FROM generate_series(1,${keys}::int) k CROSS JOIN generate_series(1,4) h`);
+				const samples: number[] = [];
+				let stopped = false;
+				let writes = 0;
+				const writerSamples: number[] = [];
+				const writing = (async () => {
+					while (!stopped) {
+						const start = performance.now();
+						await db.execute(
+							sql`UPDATE poly_copy_trade_fills SET updated_at=NOW() WHERE billing_account_id=${BILLING_ID} AND fill_id=${`${prefix}1-4`}`,
+						);
+						writerSamples.push(performance.now() - start);
+						writes++;
+					}
+				})();
+				try {
+					for (let n = 0; n < 105; n++) {
+						const start = performance.now();
+						const result = await readCopyTargetPositionCohorts(db);
+						if (n >= 5) samples.push(performance.now() - start);
+						expect(result[0]?.exactLocalKeys.length).toBe(keys + 2);
+					}
+				} finally {
+					stopped = true;
+					await writing;
+				}
+				let statement: SQL | undefined;
+				await readCopyTargetPositionCohorts({
+					execute: async (query) => {
+						statement = query;
+						return [];
+					},
+				});
+				if (!statement) throw new Error("missing selector");
+				const serverPlan = await db.execute(
+					sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
+				);
+				const sorted = [...samples].sort((a, b) => a - b);
+				reports.push({
+					eligible_keys: keys,
+					writer_raw_ms: writerSamples,
+					writes,
+					serverPlan,
+					history_per_key: 4,
+					terminal_fraction: 1,
+					raw_ms: samples,
+					p50: sorted[50],
+					p95: sorted[95],
+					max: sorted.at(-1),
+					production_envelope:
+						"UNKNOWN; conservative geometric capacity probe, not production coverage",
+				});
+				console.log(
+					JSON.stringify({ probe: "hydration_distinct_capacity", reports }),
+				);
+				expect(sorted[95]).toBeLessThanOrEqual(300);
+			}
+		} finally {
+			await db.execute(
+				sql`DELETE FROM poly_copy_trade_fills WHERE billing_account_id=${BILLING_ID} AND fill_id LIKE ${`${prefix}%`}`,
+			);
+		}
+	}, 90000);
+
+	it("requires a current non-revoked grant and tolerates duplicate valid grants", async () => {
+		const grants = await db
+			.select()
+			.from(polyWalletGrants)
+			.where(eq(polyWalletGrants.billingAccountId, BILLING_ID));
+		const original = grants[0];
+		if (!original) throw new Error("missing grant fixture");
+		const duplicateId = randomUUID();
+		try {
+			const expected = await readCopyTargetPositionCohorts(db);
+			await db
+				.insert(polyWalletGrants)
+				.values({ ...original, id: duplicateId });
+			expect(await readCopyTargetPositionCohorts(db)).toEqual(expected);
+			await db
+				.update(polyWalletGrants)
+				.set({ expiresAt: new Date("2000-01-01") })
+				.where(eq(polyWalletGrants.billingAccountId, BILLING_ID));
+			expect(await readCopyTargetPositionCohorts(db)).toEqual([]);
+			await db
+				.update(polyWalletGrants)
+				.set({ expiresAt: new Date("2099-01-01"), revokedAt: new Date() })
+				.where(eq(polyWalletGrants.billingAccountId, BILLING_ID));
+			expect(await readCopyTargetPositionCohorts(db)).toEqual([]);
+		} finally {
+			await db
+				.delete(polyWalletGrants)
+				.where(eq(polyWalletGrants.id, duplicateId));
+			await db
+				.update(polyWalletGrants)
+				.set({ expiresAt: original.expiresAt, revokedAt: original.revokedAt })
+				.where(eq(polyWalletGrants.id, original.id));
+		}
+	});
+
+	it("keeps competing observable tenant latest facts separate at one snapshot", async () => {
+		const other = `observable-${suffix}`;
+		const [fill] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, `hydration-${suffix}`));
+		const [connection] = await db
+			.select()
+			.from(polyWalletConnections)
+			.where(eq(polyWalletConnections.billingAccountId, BILLING_ID));
+		const [grant] = await db
+			.select()
+			.from(polyWalletGrants)
+			.where(eq(polyWalletGrants.billingAccountId, BILLING_ID));
+		const [target] = await db
+			.select()
+			.from(polyCopyTradeTargets)
+			.where(eq(polyCopyTradeTargets.billingAccountId, BILLING_ID));
+		if (!fill || !connection || !grant || !target)
+			throw new Error("missing tenant fixtures");
+		await db
+			.insert(users)
+			.values({
+				id: other,
+				name: other,
+				walletAddress:
+					"0x" + randomUUID().replaceAll("-", "") + suffix.slice(0, 8),
+			});
+		await db
+			.insert(billingAccounts)
+			.values({ id: other, ownerUserId: other, balanceCredits: 0n });
+		try {
+			const connectionId = randomUUID();
+			await db
+				.insert(polyWalletConnections)
+				.values({
+					...connection,
+					id: connectionId,
+					billingAccountId: other,
+					createdByUserId: other,
+					privyWalletId: other,
+					// Distinct signer, same funder: two active connections cannot share an address.
+					address: `0x${randomUUID().replaceAll("-", "")}${suffix.slice(0, 8)}`,
+				});
+			await db
+				.insert(polyWalletGrants)
+				.values({
+					...grant,
+					id: randomUUID(),
+					billingAccountId: other,
+					createdByUserId: other,
+					walletConnectionId: connectionId,
+				});
+			await db
+				.insert(polyCopyTradeTargets)
+				.values({
+					...target,
+					id: randomUUID(),
+					billingAccountId: other,
+					createdByUserId: other,
+				});
+			await db
+				.insert(polyCopyTradeFills)
+				.values({
+					...fill,
+					billingAccountId: other,
+					createdByUserId: other,
+					fillId: other,
+					clientOrderId: other,
+					orderId: other,
+					positionLifecycle: "closed",
+				});
+			await db
+				.update(polyCopyTradeFills)
+				.set({ attributes: { ...fill.attributes, target_wallet: OUR_WALLET } })
+				.where(eq(polyCopyTradeFills.clientOrderId, fill.clientOrderId));
+			await db.transaction(async (tx) => {
+				await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`);
+				let statement: SQL | undefined;
+				await readCopyTargetPositionCohorts({
+					execute: async (q) => {
+						statement = q;
+						return [];
+					},
+				});
+				if (!statement) throw new Error("missing selector");
+				const actual = await tx.execute(statement);
+				const expected = await tx.execute(legacyHydrationSelect);
+				expect(Array.from(actual)).toEqual(Array.from(expected));
+				expect(
+					Array.from(actual).some((r) => r.condition_id === CONDITION),
+				).toBe(true);
+			});
+		} finally {
+			await db
+				.update(polyCopyTradeFills)
+				.set({ attributes: fill.attributes })
+				.where(eq(polyCopyTradeFills.clientOrderId, fill.clientOrderId));
+			await db
+				.delete(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.billingAccountId, other));
+			await db
+				.delete(polyCopyTradeTargets)
+				.where(eq(polyCopyTradeTargets.billingAccountId, other));
+			await db
+				.delete(polyWalletGrants)
+				.where(eq(polyWalletGrants.billingAccountId, other));
+			await db
+				.delete(polyWalletConnections)
+				.where(eq(polyWalletConnections.billingAccountId, other));
+			await db.delete(billingAccounts).where(eq(billingAccounts.id, other));
+			await db.delete(users).where(eq(users.id, other));
+		}
+	});
+
+	it("matches legacy lineage for latest terminal/open and wallet changes at one snapshot", async () => {
+		const [original] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, `hydration-${suffix}`));
+		if (!original) throw new Error("missing fixture");
+		const newer = `parity-new-${suffix}`;
+		try {
+			await db
+				.update(polyCopyTradeFills)
+				.set({
+					positionLifecycle: "closed",
+					observedAt: new Date("2024-01-01"),
+				})
+				.where(eq(polyCopyTradeFills.clientOrderId, original.clientOrderId));
+			await db.insert(polyCopyTradeFills).values({
+				...original,
+				clientOrderId: newer,
+				fillId: newer,
+				orderId: newer,
+				observedAt: new Date("2026-01-01"),
+				positionLifecycle: "open",
+			});
+			for (const wallet of [TARGET_WALLET, OUR_WALLET]) {
+				await db
+					.update(polyCopyTradeFills)
+					.set({
+						attributes: { ...original.attributes, target_wallet: wallet },
+					})
+					.where(eq(polyCopyTradeFills.clientOrderId, newer));
+				await db.transaction(async (tx) => {
+					await tx.execute(
+						sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`,
+					);
+					let statement: SQL | undefined;
+					await readCopyTargetPositionCohorts({
+						execute: async (query) => {
+							statement = query;
+							return [];
+						},
+					});
+					if (!statement) throw new Error("selector did not execute");
+					const current = await tx.execute(statement);
+					const old = await tx.execute(legacyHydrationSelect);
+					expect(Array.from(current)).toEqual(Array.from(old));
+					if (wallet !== TARGET_WALLET)
+						expect(
+							Array.from(current).some((r) => r.condition_id === CONDITION),
+						).toBe(false);
+				});
+			}
+		} finally {
+			await db
+				.delete(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, newer));
+			await db
+				.update(polyCopyTradeFills)
+				.set({
+					observedAt: original.observedAt,
+					positionLifecycle: original.positionLifecycle,
+				})
+				.where(eq(polyCopyTradeFills.clientOrderId, original.clientOrderId));
+		}
+	});
+
+	it("keeps normalized fallback identity and exact token matching", async () => {
+		const [original] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, `hydration-${suffix}`));
+		if (!original) throw new Error("missing realized fixture");
+		try {
+			await db
+				.update(polyCopyTradeFills)
+				.set({
+					marketId: `prediction-market:polymarket:${CONDITION.toUpperCase()}`,
+					attributes: { ...original.attributes, condition_id: "" },
+				})
+				.where(eq(polyCopyTradeFills.clientOrderId, original.clientOrderId));
+			expect(
+				(await readCopyTargetPositionCohorts(db))[0]?.exactLocalKeys,
+			).toContainEqual({ conditionId: CONDITION, tokenId: LOCAL_TOKEN });
+			await db
+				.update(polyCopyTradeFills)
+				.set({
+					attributes: {
+						...original.attributes,
+						token_id: `${LOCAL_TOKEN}-other`,
+					},
+				})
+				.where(eq(polyCopyTradeFills.clientOrderId, original.clientOrderId));
+			expect(
+				(await readCopyTargetPositionCohorts(db))[0]?.exactLocalKeys,
+			).not.toContainEqual({
+				conditionId: CONDITION,
+				tokenId: `${LOCAL_TOKEN}-other`,
+			});
+		} finally {
+			await db
+				.update(polyCopyTradeFills)
+				.set({ marketId: original.marketId, attributes: original.attributes })
+				.where(eq(polyCopyTradeFills.clientOrderId, original.clientOrderId));
+		}
+	});
+
+	it("retains terminal lineage without a current-position row", async () => {
+		const removed = await db
+			.delete(polyTraderCurrentPositions)
+			.where(
+				and(
+					eq(polyTraderCurrentPositions.traderWalletId, ourTraderWalletId),
+					eq(polyTraderCurrentPositions.conditionId, ZERO_VALUE_CONDITION),
+				),
+			)
+			.returning();
+		try {
+			expect(
+				(await readCopyTargetPositionCohorts(db))[0]?.exactLocalKeys,
+			).toContainEqual({
+				conditionId: ZERO_VALUE_CONDITION,
+				tokenId: ZERO_VALUE_TOKEN,
+			});
+		} finally {
+			if (removed.length)
+				await db.insert(polyTraderCurrentPositions).values(removed);
+		}
+	});
+
 	it("rejects target-wallet attributes that disagree with deterministic target lineage", async () => {
 		const mismatchedTargetId = randomUUID();
 		await db.insert(polyTraderCurrentPositions).values({
@@ -574,358 +1261,386 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 	});
 
 	it("requires exact condition+token and publishes only complete scoped cohorts", async () => {
-		const cohorts = await readCopyTargetPositionCohorts(db);
-		expect(cohorts).toEqual([
-			{
-				targetWallet: TARGET_WALLET,
+		await db.transaction(async (db) => {
+			// Other component suites run the global paper-retirement sweep against
+			// this shared database. Own this fixture row for the full read/write
+			// exercise so that unrelated sweep cannot invalidate its active setup.
+			await db
+				.update(polyTraderWallets)
+				.set({ activeForResearch: true, disabledAt: null })
+				.where(eq(polyTraderWallets.id, paperTraderWalletId));
+			const cohorts = await readCopyTargetPositionCohorts(db);
+			expect(cohorts).toEqual([
+				{
+					targetWallet: TARGET_WALLET,
+					conditions: [CONDITION, ZERO_VALUE_CONDITION],
+					exactLocalKeys: [
+						{ conditionId: CONDITION, tokenId: LOCAL_TOKEN },
+						{ conditionId: ZERO_VALUE_CONDITION, tokenId: ZERO_VALUE_TOKEN },
+					],
+				},
+			]);
+			const before = await readFullComparisonCoverageCounts({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: OUR_WALLET,
+				connectionKind: "privy_live",
+			});
+			expect(
+				before.find(
+					(row) => row.entity === "positions" && row.status === "live",
+				),
+			).toMatchObject({ eligible: 2, comparable: 1 });
+			const paperBefore = await readFullComparisonCoverageCounts({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: PAPER_LOCAL_WALLET,
+				connectionKind: "paper",
+			});
+			console.log(
+				JSON.stringify({
+					probe: "paper_coverage_fixture",
+					paperBefore,
+					rows: await db.execute(
+						sql`SELECT w.wallet_address,w.kind,w.active_for_research,w.disabled_at,p.condition_id,p.active,p.shares,p.last_observed_at FROM poly_trader_wallets w LEFT JOIN poly_trader_current_positions p ON p.trader_wallet_id=w.id WHERE w.wallet_address=${PAPER_LOCAL_WALLET}`,
+					),
+				}),
+			);
+			expect(
+				paperBefore.find(
+					(row) => row.entity === "positions" && row.status === "live",
+				),
+			).toMatchObject({ eligible: 1, comparable: 1 });
+
+			const listUserPositionsV2 = vi
+				.fn()
+				.mockResolvedValueOnce([
+					{
+						...position(LOCAL_TOKEN),
+						currentValue: 0,
+						cashPnl: -40,
+						percentPnl: -100,
+						curPrice: 0,
+						redeemable: true,
+					},
+					position(OPPOSITE_TOKEN),
+					{
+						...position(ZERO_VALUE_TOKEN, ZERO_VALUE_CONDITION),
+						initialValue: 0,
+					},
+				])
+				.mockResolvedValueOnce([]);
+			const logger = { info: vi.fn(), warn: vi.fn() };
+			const client = {
+				listUserPositionsV2,
+			} as unknown as PolymarketDataApiClient;
+			await db.insert(polyTraderIngestionCursors).values({
+				traderWalletId: targetTraderWalletId,
+				source: "data-api-positions",
+				status: "partial",
+				errorMessage: "omission_over_cap",
+			});
+
+			const first = await hydrateCopyTargetPositions({
+				db,
+				client,
+				logger: logger as never,
+			});
+			expect(first).toEqual({ cohorts: 1, conditions: 2, rows: 3, errors: 0 });
+			expect(listUserPositionsV2).toHaveBeenLastCalledWith(TARGET_WALLET, {
 				conditions: [CONDITION, ZERO_VALUE_CONDITION],
-				exactLocalKeys: [
-					{ conditionId: CONDITION, tokenId: LOCAL_TOKEN },
-					{ conditionId: ZERO_VALUE_CONDITION, tokenId: ZERO_VALUE_TOKEN },
+			});
+			const cursors = await db
+				.select({
+					source: polyTraderIngestionCursors.source,
+					status: polyTraderIngestionCursors.status,
+					lastSuccessAt: polyTraderIngestionCursors.lastSuccessAt,
+				})
+				.from(polyTraderIngestionCursors)
+				.where(
+					eq(polyTraderIngestionCursors.traderWalletId, targetTraderWalletId),
+				);
+			expect(cursors).toEqual(
+				expect.arrayContaining([
+					{
+						source: COPY_TARGET_POSITION_CURSOR_SOURCE,
+						status: "ok",
+						lastSuccessAt: expect.any(Date),
+					},
+					{
+						source: "data-api-positions",
+						status: "partial",
+						lastSuccessAt: null,
+					},
+				]),
+			);
+			const after = await readFullComparisonCoverageCounts({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: OUR_WALLET,
+				connectionKind: "privy_live",
+			});
+			expect(
+				after.find(
+					(row) => row.entity === "positions" && row.status === "live",
+				),
+			).toMatchObject({ eligible: 2, comparable: 2 });
+			expect(
+				after.find(
+					(row) => row.entity === "positions" && row.status === "closed",
+				),
+			).toMatchObject({ eligible: 1, comparable: 0 });
+			const [zeroEntry] = await db
+				.select({ costBasisUsdc: polyTraderCurrentPositions.costBasisUsdc })
+				.from(polyTraderCurrentPositions)
+				.where(
+					and(
+						eq(polyTraderCurrentPositions.traderWalletId, targetTraderWalletId),
+						eq(polyTraderCurrentPositions.conditionId, ZERO_VALUE_CONDITION),
+						eq(polyTraderCurrentPositions.tokenId, ZERO_VALUE_TOKEN),
+					),
+				);
+			expect(zeroEntry?.costBasisUsdc).toBe("0.00000000");
+			const bounded = await buildBoundedMarketExposureWithCoverage({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: OUR_WALLET,
+				connectionKind: "privy_live",
+				livePositions: [
+					localExecutionPosition({
+						conditionId: CONDITION,
+						tokenId: LOCAL_TOKEN,
+						status: "open",
+					}),
+					localExecutionPosition({
+						conditionId: PAPER_CONDITION,
+						tokenId: PAPER_TOKEN,
+						status: "open",
+					}),
 				],
-			},
-		]);
-		const before = await readFullComparisonCoverageCounts({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: OUR_WALLET,
-			connectionKind: "privy_live",
-		});
-		expect(
-			before.find((row) => row.entity === "positions" && row.status === "live"),
-		).toMatchObject({ eligible: 2, comparable: 1 });
-		const paperBefore = await readFullComparisonCoverageCounts({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: PAPER_LOCAL_WALLET,
-			connectionKind: "paper",
-		});
-		expect(
-			paperBefore.find(
-				(row) => row.entity === "positions" && row.status === "live",
-			),
-		).toMatchObject({ eligible: 1, comparable: 1 });
-
-		const listUserPositionsV2 = vi
-			.fn()
-			.mockResolvedValueOnce([
-				{
-					...position(LOCAL_TOKEN),
-					currentValue: 0,
-					cashPnl: -40,
-					percentPnl: -100,
-					curPrice: 0,
-					redeemable: true,
-				},
-				position(OPPOSITE_TOKEN),
-				{
-					...position(ZERO_VALUE_TOKEN, ZERO_VALUE_CONDITION),
-					initialValue: 0,
-				},
-			])
-			.mockResolvedValueOnce([]);
-		const logger = { info: vi.fn(), warn: vi.fn() };
-		const client = {
-			listUserPositionsV2,
-		} as unknown as PolymarketDataApiClient;
-		await db.insert(polyTraderIngestionCursors).values({
-			traderWalletId: targetTraderWalletId,
-			source: "data-api-positions",
-			status: "partial",
-			errorMessage: "omission_over_cap",
-		});
-
-		const first = await hydrateCopyTargetPositions({
-			db,
-			client,
-			logger: logger as never,
-		});
-		expect(first).toEqual({ cohorts: 1, conditions: 2, rows: 3, errors: 0 });
-		expect(listUserPositionsV2).toHaveBeenLastCalledWith(TARGET_WALLET, {
-			conditions: [CONDITION, ZERO_VALUE_CONDITION],
-		});
-		const cursors = await db
-			.select({
-				source: polyTraderIngestionCursors.source,
-				status: polyTraderIngestionCursors.status,
-				lastSuccessAt: polyTraderIngestionCursors.lastSuccessAt,
-			})
-			.from(polyTraderIngestionCursors)
-			.where(
-				eq(polyTraderIngestionCursors.traderWalletId, targetTraderWalletId),
-			);
-		expect(cursors).toEqual(
-			expect.arrayContaining([
-				{
-					source: COPY_TARGET_POSITION_CURSOR_SOURCE,
-					status: "ok",
-					lastSuccessAt: expect.any(Date),
-				},
-				{
-					source: "data-api-positions",
-					status: "partial",
-					lastSuccessAt: null,
-				},
-			]),
-		);
-		const after = await readFullComparisonCoverageCounts({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: OUR_WALLET,
-			connectionKind: "privy_live",
-		});
-		expect(
-			after.find((row) => row.entity === "positions" && row.status === "live"),
-		).toMatchObject({ eligible: 2, comparable: 2 });
-		expect(
-			after.find(
-				(row) => row.entity === "positions" && row.status === "closed",
-			),
-		).toMatchObject({ eligible: 1, comparable: 0 });
-		const [zeroEntry] = await db
-			.select({ costBasisUsdc: polyTraderCurrentPositions.costBasisUsdc })
-			.from(polyTraderCurrentPositions)
-			.where(
-				and(
-					eq(polyTraderCurrentPositions.traderWalletId, targetTraderWalletId),
-					eq(polyTraderCurrentPositions.conditionId, ZERO_VALUE_CONDITION),
-					eq(polyTraderCurrentPositions.tokenId, ZERO_VALUE_TOKEN),
-				),
-			);
-		expect(zeroEntry?.costBasisUsdc).toBe("0.00000000");
-		const bounded = await buildBoundedMarketExposureWithCoverage({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: OUR_WALLET,
-			connectionKind: "privy_live",
-			livePositions: [
-				localExecutionPosition({
-					conditionId: CONDITION,
-					tokenId: LOCAL_TOKEN,
-					status: "open",
-				}),
-				localExecutionPosition({
-					conditionId: PAPER_CONDITION,
-					tokenId: PAPER_TOKEN,
-					status: "open",
-				}),
-			],
-			closedPositions: [
-				localExecutionPosition({
-					conditionId: ZERO_VALUE_CONDITION,
-					tokenId: ZERO_VALUE_TOKEN,
-					status: "closed",
-				}),
-			],
-		});
-		expect(bounded.positionClassifications).toContainEqual({
-			conditionId: CONDITION,
-			tokenId: LOCAL_TOKEN,
-			status: "live",
-			result: "comparable",
-		});
-		const redeemableLine = bounded.market.groups
-			.flatMap((group) => group.lines)
-			.find((line) => line.conditionId === CONDITION);
-		const exactRedeemableLeg = redeemableLine?.participants
-			.filter((participant) => participant.side === "copy_target")
-			.flatMap((participant) => [participant.primary, participant.hedge])
-			.find((leg) => leg?.tokenId === LOCAL_TOKEN);
-		expect(exactRedeemableLeg).toMatchObject({
-			costBasisUsdc: 40,
-			currentValueUsdc: 0,
-			lifecycle: "active",
-		});
-		expect(bounded.positionClassifications).toContainEqual({
-			conditionId: ZERO_VALUE_CONDITION,
-			tokenId: ZERO_VALUE_TOKEN,
-			status: "closed",
-			result: "target_entry_unavailable",
-		});
-		const zeroEntryLine = bounded.market.groups
-			.flatMap((group) => group.lines)
-			.find((line) => line.conditionId === ZERO_VALUE_CONDITION);
-		expect(zeroEntryLine).toMatchObject({
-			targetEntryValueUsdc: null,
-			targetValueUsdc: 4,
-			edgeGapPct: null,
-		});
-		expect(
-			bounded.market.groups.find((group) =>
-				group.lines.some((line) => line.conditionId === ZERO_VALUE_CONDITION),
-			)?.targetEntryValueUsdc,
-		).toBeNull();
-
-		const disabledAt = new Date();
-		await db
-			.update(polyCopyTradeTargets)
-			.set({ disabledAt })
-			.where(eq(polyCopyTradeTargets.billingAccountId, BILLING_ID));
-		await db.insert(polyCopyTradeTargets).values({
-			billingAccountId: BILLING_ID,
-			createdByUserId: USER_ID,
-			targetWallet: TARGET_WALLET,
-			disabledAt,
-		});
-
-		const executionTargets = await dbTargetSource({
-			appDb: db as never,
-			serviceDb: db as never,
-		}).listAllActive();
-		expect(
-			executionTargets.some((target) => target.billingAccountId === BILLING_ID),
-		).toBe(false);
-		expect(await readCopyTargetPositionCohorts(db)).toEqual(cohorts);
-
-		const disabledCoverage = await readFullComparisonCoverageCounts({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: OUR_WALLET,
-			connectionKind: "privy_live",
-		});
-		expect(
-			disabledCoverage.find(
-				(row) => row.entity === "positions" && row.status === "live",
-			),
-		).toMatchObject({ eligible: 2, comparable: 1, source_ambiguous: false });
-		const disabledPaperCoverage = await readFullComparisonCoverageCounts({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: PAPER_LOCAL_WALLET,
-			connectionKind: "paper",
-		});
-		expect(
-			disabledPaperCoverage.find(
-				(row) => row.entity === "positions" && row.status === "live",
-			),
-		).toMatchObject({ eligible: 1, comparable: 1, source_ambiguous: false });
-		const disabledPreview = await buildBoundedMarketExposureWithCoverage({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: OUR_WALLET,
-			connectionKind: "privy_live",
-			livePositions: [
-				localExecutionPosition({
-					conditionId: CONDITION,
-					tokenId: LOCAL_TOKEN,
-					status: "open",
-				}),
-				localExecutionPosition({
-					conditionId: PAPER_CONDITION,
-					tokenId: PAPER_TOKEN,
-					status: "open",
-				}),
-			],
-			closedPositions: [],
-		});
-		expect(disabledPreview.positionClassifications).toContainEqual({
-			conditionId: CONDITION,
-			tokenId: LOCAL_TOKEN,
-			status: "live",
-			result: "comparable",
-		});
-		expect(disabledPreview.positionClassifications).toContainEqual({
-			conditionId: PAPER_CONDITION,
-			tokenId: PAPER_TOKEN,
-			status: "live",
-			result: "no_target_position",
-		});
-		expect(
-			disabledPreview.market.groups
+				closedPositions: [
+					localExecutionPosition({
+						conditionId: ZERO_VALUE_CONDITION,
+						tokenId: ZERO_VALUE_TOKEN,
+						status: "closed",
+					}),
+				],
+			});
+			expect(bounded.positionClassifications).toContainEqual({
+				conditionId: CONDITION,
+				tokenId: LOCAL_TOKEN,
+				status: "live",
+				result: "comparable",
+			});
+			const redeemableLine = bounded.market.groups
 				.flatMap((group) => group.lines)
-				.find((line) => line.conditionId === CONDITION),
-		).toMatchObject({ targetEntryValueUsdc: 45, targetValueUsdc: 4 });
-		const disabledTarget = disabledPreview.market.groups
-			.flatMap((group) => group.lines)
-			.find((line) => line.conditionId === CONDITION)
-			?.participants.find((participant) => participant.side === "copy_target");
-		expect(disabledTarget?.hedge).toMatchObject({ tokenId: OPPOSITE_TOKEN });
-
-		const omitted = await hydrateCopyTargetPositions({
-			db,
-			client,
-			logger: logger as never,
-		});
-		expect(omitted).toEqual({
-			cohorts: 1,
-			conditions: 2,
-			rows: 0,
-			errors: 0,
-		});
-		expect(logger.warn).not.toHaveBeenCalled();
-		const selectedRows = await db
-			.select({
-				tokenId: polyTraderCurrentPositions.tokenId,
-				active: polyTraderCurrentPositions.active,
-			})
-			.from(polyTraderCurrentPositions)
-			.where(
-				and(
-					eq(polyTraderCurrentPositions.traderWalletId, targetTraderWalletId),
-					eq(polyTraderCurrentPositions.conditionId, CONDITION),
-				),
-			);
-		expect(selectedRows).toEqual(
-			expect.arrayContaining([
-				{ tokenId: LOCAL_TOKEN, active: false },
-				{ tokenId: OPPOSITE_TOKEN, active: false },
-			]),
-		);
-		const afterOmission = await readFullComparisonCoverageCounts({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: OUR_WALLET,
-			connectionKind: "privy_live",
-		});
-		expect(
-			afterOmission.find(
-				(row) => row.entity === "positions" && row.status === "live",
-			),
-		).toMatchObject({ eligible: 2, comparable: 0 });
-		expect(
-			afterOmission.find(
-				(row) => row.entity === "positions" && row.status === "closed",
-			),
-		).toMatchObject({ eligible: 1, comparable: 0 });
-		const boundedAfterOmission = await buildBoundedMarketExposureWithCoverage({
-			db,
-			billingAccountId: BILLING_ID,
-			walletAddress: OUR_WALLET,
-			connectionKind: "privy_live",
-			livePositions: [],
-			closedPositions: [
-				localExecutionPosition({
-					conditionId: ZERO_VALUE_CONDITION,
-					tokenId: ZERO_VALUE_TOKEN,
-					status: "closed",
-				}),
-			],
-		});
-		expect(boundedAfterOmission.positionClassifications).toContainEqual({
-			conditionId: ZERO_VALUE_CONDITION,
-			tokenId: ZERO_VALUE_TOKEN,
-			status: "closed",
-			result: "target_entry_unavailable",
-		});
-		expect(
-			boundedAfterOmission.market.groups
+				.find((line) => line.conditionId === CONDITION);
+			const exactRedeemableLeg = redeemableLine?.participants
+				.filter((participant) => participant.side === "copy_target")
+				.flatMap((participant) => [participant.primary, participant.hedge])
+				.find((leg) => leg?.tokenId === LOCAL_TOKEN);
+			expect(exactRedeemableLeg).toMatchObject({
+				costBasisUsdc: 40,
+				currentValueUsdc: 0,
+				lifecycle: "active",
+			});
+			expect(bounded.positionClassifications).toContainEqual({
+				conditionId: ZERO_VALUE_CONDITION,
+				tokenId: ZERO_VALUE_TOKEN,
+				status: "closed",
+				result: "target_entry_unavailable",
+			});
+			const zeroEntryLine = bounded.market.groups
 				.flatMap((group) => group.lines)
-				.find((line) => line.conditionId === ZERO_VALUE_CONDITION),
-		).toMatchObject({
-			targetEntryValueUsdc: null,
-			targetValueUsdc: 4,
-		});
-		const [unrelated] = await db
-			.select({ active: polyTraderCurrentPositions.active })
-			.from(polyTraderCurrentPositions)
-			.where(
-				and(
-					eq(polyTraderCurrentPositions.traderWalletId, targetTraderWalletId),
-					eq(polyTraderCurrentPositions.conditionId, UNRELATED_CONDITION),
-					eq(polyTraderCurrentPositions.tokenId, UNRELATED_TOKEN),
+				.find((line) => line.conditionId === ZERO_VALUE_CONDITION);
+			expect(zeroEntryLine).toMatchObject({
+				targetEntryValueUsdc: null,
+				targetValueUsdc: 4,
+				edgeGapPct: null,
+			});
+			expect(
+				bounded.market.groups.find((group) =>
+					group.lines.some((line) => line.conditionId === ZERO_VALUE_CONDITION),
+				)?.targetEntryValueUsdc,
+			).toBeNull();
+
+			const disabledAt = new Date();
+			await db
+				.update(polyCopyTradeTargets)
+				.set({ disabledAt })
+				.where(eq(polyCopyTradeTargets.billingAccountId, BILLING_ID));
+			await db.insert(polyCopyTradeTargets).values({
+				billingAccountId: BILLING_ID,
+				createdByUserId: USER_ID,
+				targetWallet: TARGET_WALLET,
+				disabledAt,
+			});
+
+			const executionTargets = await dbTargetSource({
+				appDb: db as never,
+				serviceDb: db as never,
+			}).listAllActive();
+			expect(
+				executionTargets.some(
+					(target) => target.billingAccountId === BILLING_ID,
 				),
+			).toBe(false);
+			expect(await readCopyTargetPositionCohorts(db)).toEqual(cohorts);
+
+			const disabledCoverage = await readFullComparisonCoverageCounts({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: OUR_WALLET,
+				connectionKind: "privy_live",
+			});
+			expect(
+				disabledCoverage.find(
+					(row) => row.entity === "positions" && row.status === "live",
+				),
+			).toMatchObject({ eligible: 2, comparable: 1, source_ambiguous: false });
+			const disabledPaperCoverage = await readFullComparisonCoverageCounts({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: PAPER_LOCAL_WALLET,
+				connectionKind: "paper",
+			});
+			expect(
+				disabledPaperCoverage.find(
+					(row) => row.entity === "positions" && row.status === "live",
+				),
+			).toMatchObject({ eligible: 1, comparable: 1, source_ambiguous: false });
+			const disabledPreview = await buildBoundedMarketExposureWithCoverage({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: OUR_WALLET,
+				connectionKind: "privy_live",
+				livePositions: [
+					localExecutionPosition({
+						conditionId: CONDITION,
+						tokenId: LOCAL_TOKEN,
+						status: "open",
+					}),
+					localExecutionPosition({
+						conditionId: PAPER_CONDITION,
+						tokenId: PAPER_TOKEN,
+						status: "open",
+					}),
+				],
+				closedPositions: [],
+			});
+			expect(disabledPreview.positionClassifications).toContainEqual({
+				conditionId: CONDITION,
+				tokenId: LOCAL_TOKEN,
+				status: "live",
+				result: "comparable",
+			});
+			expect(disabledPreview.positionClassifications).toContainEqual({
+				conditionId: PAPER_CONDITION,
+				tokenId: PAPER_TOKEN,
+				status: "live",
+				result: "no_target_position",
+			});
+			expect(
+				disabledPreview.market.groups
+					.flatMap((group) => group.lines)
+					.find((line) => line.conditionId === CONDITION),
+			).toMatchObject({ targetEntryValueUsdc: 45, targetValueUsdc: 4 });
+			const disabledTarget = disabledPreview.market.groups
+				.flatMap((group) => group.lines)
+				.find((line) => line.conditionId === CONDITION)
+				?.participants.find(
+					(participant) => participant.side === "copy_target",
+				);
+			expect(disabledTarget?.hedge).toMatchObject({ tokenId: OPPOSITE_TOKEN });
+
+			const omitted = await hydrateCopyTargetPositions({
+				db,
+				client,
+				logger: logger as never,
+			});
+			expect(omitted).toEqual({
+				cohorts: 1,
+				conditions: 2,
+				rows: 0,
+				errors: 0,
+			});
+			expect(logger.warn).not.toHaveBeenCalled();
+			const selectedRows = await db
+				.select({
+					tokenId: polyTraderCurrentPositions.tokenId,
+					active: polyTraderCurrentPositions.active,
+				})
+				.from(polyTraderCurrentPositions)
+				.where(
+					and(
+						eq(polyTraderCurrentPositions.traderWalletId, targetTraderWalletId),
+						eq(polyTraderCurrentPositions.conditionId, CONDITION),
+					),
+				);
+			expect(selectedRows).toEqual(
+				expect.arrayContaining([
+					{ tokenId: LOCAL_TOKEN, active: false },
+					{ tokenId: OPPOSITE_TOKEN, active: false },
+				]),
 			);
-		expect(unrelated?.active).toBe(true);
+			const afterOmission = await readFullComparisonCoverageCounts({
+				db,
+				billingAccountId: BILLING_ID,
+				walletAddress: OUR_WALLET,
+				connectionKind: "privy_live",
+			});
+			expect(
+				afterOmission.find(
+					(row) => row.entity === "positions" && row.status === "live",
+				),
+			).toMatchObject({ eligible: 2, comparable: 0 });
+			expect(
+				afterOmission.find(
+					(row) => row.entity === "positions" && row.status === "closed",
+				),
+			).toMatchObject({ eligible: 1, comparable: 0 });
+			const boundedAfterOmission = await buildBoundedMarketExposureWithCoverage(
+				{
+					db,
+					billingAccountId: BILLING_ID,
+					walletAddress: OUR_WALLET,
+					connectionKind: "privy_live",
+					livePositions: [],
+					closedPositions: [
+						localExecutionPosition({
+							conditionId: ZERO_VALUE_CONDITION,
+							tokenId: ZERO_VALUE_TOKEN,
+							status: "closed",
+						}),
+					],
+				},
+			);
+			expect(boundedAfterOmission.positionClassifications).toContainEqual({
+				conditionId: ZERO_VALUE_CONDITION,
+				tokenId: ZERO_VALUE_TOKEN,
+				status: "closed",
+				result: "target_entry_unavailable",
+			});
+			expect(
+				boundedAfterOmission.market.groups
+					.flatMap((group) => group.lines)
+					.find((line) => line.conditionId === ZERO_VALUE_CONDITION),
+			).toMatchObject({
+				targetEntryValueUsdc: null,
+				targetValueUsdc: 4,
+			});
+			const [unrelated] = await db
+				.select({ active: polyTraderCurrentPositions.active })
+				.from(polyTraderCurrentPositions)
+				.where(
+					and(
+						eq(polyTraderCurrentPositions.traderWalletId, targetTraderWalletId),
+						eq(polyTraderCurrentPositions.conditionId, UNRELATED_CONDITION),
+						eq(polyTraderCurrentPositions.tokenId, UNRELATED_TOKEN),
+					),
+				);
+			expect(unrelated?.active).toBe(true);
+		});
 	});
 
 	it("projects complete Position-gap books monotonically into shared target facts", async () => {

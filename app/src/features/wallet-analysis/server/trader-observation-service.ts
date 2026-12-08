@@ -75,6 +75,9 @@ import pLimit from "p-limit";
 import { recoverEconomicObservations, type EconomicSettlementReader } from "./economic-observation-recovery";
 import { hydrateCopyTargetPositions } from "./copy-target-position-hydration-service";
 import { PAPER_WALLET_KIND } from "./paper-fact-source";
+
+/** The node's own live tenant wallets (`poly_trader_wallets.kind`). */
+const TENANT_WALLET_KIND = "cogni_wallet";
 import {
   accumulateFillRollups,
   TICK_ROLLUP_MAX_BATCHES,
@@ -209,6 +212,16 @@ export interface TraderObservationTickDeps {
    * behaviour). `false`: skip both prune stages this tick.
    */
   runRetentionPrune?: boolean;
+  /**
+   * ACCOUNT_FACTS_NEVER_GATED (bug.5083): `"tenant_only"` observes only the
+   * node's own live tenant wallets (`kind = 'cogni_wallet'`): enrollment,
+   * fills, positions, P/L points, economic recovery and market metadata run as
+   * usual. Research wallets, copy-target hydration and retention prunes are
+   * skipped. Lanes whose research observation is switched off use this, so a
+   * tenant's wallet card renders there exactly as on production. Omitted or
+   * `"all"`: the full tick (production).
+   */
+  scope?: "all" | "tenant_only";
 }
 
 /**
@@ -443,11 +456,16 @@ export async function runTraderObservationTick(
   // Pre-loop failures are counted here because `errors` is not yet in scope.
   let errorsBeforeLoop = 0;
   try {
+    // NO_READ_INSIDE_THE_SYNC_TX (bug.5083): resolve the tenant addresses
+    // BEFORE opening the sync transaction. The port reads the same service
+    // pool, which holds one connection on shared-tier lanes; reading inside
+    // the transaction waits on itself until the connection closes, so no
+    // tenant is ever enrolled there.
+    const tenantAddresses = await deps.listActiveTradingAddresses();
     await withStatementTimeout(
       deps.db,
       OBSERVATION_STATEMENT_TIMEOUT_MS,
-      async (tx) =>
-        await syncActiveTenantWallets(tx, deps.listActiveTradingAddresses)
+      async (tx) => await syncActiveTenantWallets(tx, async () => tenantAddresses)
     );
   } catch (err: unknown) {
     syncTenantWalletsFailed = true;
@@ -461,7 +479,7 @@ export async function runTraderObservationTick(
     );
   }
   stage("select_wallets");
-  const wallets = await withStatementTimeout(
+  const selectedWallets = await withStatementTimeout(
     deps.db,
     OBSERVATION_STATEMENT_TIMEOUT_MS,
     async (tx) =>
@@ -476,6 +494,11 @@ export async function runTraderObservationTick(
         )
         .orderBy(polyTraderWallets.kind, polyTraderWallets.label)
   );
+  const scope = deps.scope ?? "all";
+  const wallets =
+    scope === "tenant_only"
+      ? selectedWallets.filter((wallet) => wallet.kind === TENANT_WALLET_KIND)
+      : selectedWallets;
 
   let fills = 0;
   let positions = 0;
@@ -609,7 +632,7 @@ export async function runTraderObservationTick(
   // copy-fill + current-position lineage. The shared V2 reader completes all
   // cursor/chunk walks before this off-render writer publishes any target row.
   let targetPositionRows = 0;
-  if (!deps.signal?.aborted) {
+  if (!deps.signal?.aborted && scope === "all") {
     stage("hydrate_copy_targets");
     try {
       const hydration = await hydrateCopyTargetPositions({
@@ -640,7 +663,7 @@ export async function runTraderObservationTick(
   }
 
   let prunedPnlPoints = 0;
-  if (deps.userPnlClient && !deps.signal?.aborted && deps.runRetentionPrune !== false) {
+  if (deps.userPnlClient && !deps.signal?.aborted && deps.runRetentionPrune !== false && scope === "all") {
     stage("prune_pnl_points");
     try {
       const prune = await withStatementTimeout(
@@ -665,7 +688,7 @@ export async function runTraderObservationTick(
   // Runs once per tick after all wallets, mirroring the pnl-points prune;
   // NOT gated on `userPnlClient` because snapshots are written regardless.
   let prunedPositionSnapshots = 0;
-  if (!deps.signal?.aborted && deps.runRetentionPrune !== false) {
+  if (!deps.signal?.aborted && deps.runRetentionPrune !== false && scope === "all") {
     stage("prune_position_snapshots");
     try {
       // bug.5297 — prod stage telemetry named this stage as a hang site (3x).
@@ -721,6 +744,7 @@ export async function runTraderObservationTick(
     {
       event: "poly.trader.observe",
       phase: "tick_ok",
+      scope,
       wallets: wallets.length,
       wallets_processed: loop.processed,
       wallets_aborted: loop.aborted,
