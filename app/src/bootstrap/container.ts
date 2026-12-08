@@ -467,6 +467,8 @@ let _paperProjectionStop: (() => void) | null = null;
 let _priceHistoryStop: (() => void) | null = null;
 // Top-wallets leaderboard mirror job stop fn (bug.5017). Public Data API only.
 let _topWalletStatsStop: (() => void) | null = null;
+// Position-gap lineage retention stop fn (task.1791071028). DB only; every lane.
+let _positionGapLineageRetentionStop: (() => void) | null = null;
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
@@ -569,6 +571,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_topWalletStatsStop = null;
+	}
+	if (_positionGapLineageRetentionStop) {
+		try {
+			_positionGapLineageRetentionStop();
+		} catch {
+			// Best-effort.
+		}
+		_positionGapLineageRetentionStop = null;
 	}
 	if (_researchPrewarmStop) {
 		try {
@@ -2332,6 +2342,42 @@ function createContainer(): Container {
 				);
 			}
 		})();
+
+	// task.1791071028 — expire unreferenced Position-gap lineage after 48 hours
+	// (bug.5540: the input-snapshot table was 89.5 GB of a 105 GB database). DB
+	// only, service pool. Mode is code, not an env switch: candidate-a/preview
+	// delete; production runs dry_run until a human approves the logged numbers.
+	void (async () => {
+		try {
+			const { startPositionGapLineageRetentionJob } = await import(
+				"@/bootstrap/jobs/position-gap-lineage-retention.job"
+			);
+			const { retentionModeFor } = await import(
+				"@/features/copy-trade/position-gap-lineage-retention"
+			);
+			const lineageRetentionStop = startPositionGapLineageRetentionJob({
+				db: serviceDb,
+				logger:
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				mode: retentionModeFor(env.DEPLOY_ENVIRONMENT),
+			});
+			// task.5016 — leadership was lost while this boot was in flight.
+			if (epoch !== _jobsEpoch) {
+				lineageRetentionStop();
+				return;
+			}
+			_positionGapLineageRetentionStop = lineageRetentionStop;
+		} catch (err: unknown) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_DB_RETENTION_BOOT_FAILED,
+					phase: "boot_failed",
+					err: err instanceof Error ? err.message : String(err),
+				},
+				"position-gap lineage retention boot failed — unreferenced lineage is not expiring",
+			);
+		}
+	})();
 
 	// fix/research-route-caching — one-shot boot prewarm of the SWR-cached
 	// research aggregates (snapshot/benchmark for the two primary research

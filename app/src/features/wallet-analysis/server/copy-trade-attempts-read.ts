@@ -135,6 +135,8 @@ type AttemptRow = {
   algorithm_version_id: string | null;
   config_hash: string | null;
   input_snapshot_id: string | null;
+  /** False when retention deleted the snapshot the decision still names. */
+  input_snapshot_present: boolean | null;
   assignment_id: string | null;
   correlation_id: string | null;
   outcome: "placed" | "skipped" | "error";
@@ -250,6 +252,11 @@ export function copyTradeAttemptsSelect(
       d.algorithm_version_id,
       d.config_hash,
       d.input_snapshot_id,
+      EXISTS (
+        SELECT 1 FROM poly_algorithm_input_snapshots snap
+        WHERE snap.billing_account_id = d.billing_account_id
+          AND snap.input_snapshot_id = d.input_snapshot_id
+      )                                                 AS input_snapshot_present,
       d.assignment_id,
       d.correlation_id,
       d.outcome,
@@ -471,6 +478,8 @@ function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
           availability: "unavailable" as const,
           reason: "legacy_attempt_without_lineage" as const,
         } as const);
+  // Retention deletes unreferenced snapshots after 48h; a skipped decision can still name one.
+  const expired = algorithm.availability === "observed" && row.input_snapshot_present === false;
   return {
     attempt_id: row.attempt_id,
     decided_at: toIso(row.decided_at) ?? fallbackIso,
@@ -481,7 +490,12 @@ function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
     market_title: row.market_title,
     outcome_label: row.outcome_label,
     mode: mode(row.mode),
-    algorithm,
+    algorithm: expired
+      ? ({
+          availability: "unavailable" as const,
+          reason: "input_snapshot_expired" as const,
+        } as const)
+      : algorithm,
     decision: { outcome: row.outcome, reason: row.reason },
     intended: {
       side: side(row.intended_side),

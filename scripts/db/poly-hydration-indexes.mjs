@@ -6,8 +6,27 @@
  */
 // biome-ignore-all lint/suspicious/noConsole: migration receipts
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+// Every migration that needs online index builds ships `NNNN_hydration-indexes.json` next to
+// its `NNNN_<tag>.sql`. The manifest pins each statement's hash and expected definition, in
+// statement order. Sets run in migration order. A manifest entry may name its `owner`
+// (work item, used only for the cleanup ownership marker); 0100 predates the field.
+function discoverIndexSets(folder) {
+	const files = readdirSync(folder).sort();
+	return files
+		.filter((file) => /^\d{4}_hydration-indexes\.json$/.test(file))
+		.map((manifest) => {
+			const prefix = manifest.slice(0, 5);
+			const sqlFiles = files.filter(
+				(file) => file.startsWith(prefix) && file.endsWith(".sql"),
+			);
+			if (sqlFiles.length !== 1)
+				throw new Error(`index manifest ${manifest} needs exactly one .sql`);
+			return { sql: sqlFiles[0], manifest };
+		});
+}
 
 export async function prepareHydrationIndexes(client, folder, limits = {}) {
 	const ceiling = {
@@ -113,135 +132,146 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 	}
 	const normalize = (text) => text.replace(/\s+/g, " ").trim();
 	try {
-		const [existing] = await execute(
-			client`SELECT to_regclass('public.poly_copy_trade_fills') AS fills, to_regclass('public.poly_trader_current_positions') AS positions`,
-		);
-		if (!existing.fills && !existing.positions) return;
-		if (!existing.fills || !existing.positions)
-			throw new Error("partial schema: migrate prerequisite tables first");
-		const statements = readFileSync(
-			join(folder, "0100_hydration_identity.sql"),
-			"utf8",
-		).split("--> statement-breakpoint");
-		const manifest = JSON.parse(
-			readFileSync(join(folder, "0100_hydration-indexes.json"), "utf8"),
-		);
-		for (const [i, expected] of manifest.entries()) {
-			const ddl = statements[i];
-			if (createHash("sha256").update(ddl).digest("hex") !== expected.ddlHash)
-				throw new Error("index manifest/DDL mismatch");
-			const { name, table } = expected;
-			if (!/^[a-z0-9_]+$/.test(name) || !/^[a-z0-9_]+$/.test(table))
-				throw new Error("invalid index identity");
-			const marker = `poly-murmur:bug.5052:${expected.ddlHash}`;
-			const inspect = async () => {
-				await checkSession();
-				const [state] = await execute(
-					client`SELECT i.indisvalid AS valid, i.indisready AS ready, i.indislive AS live, t.relname AS table_name, tn.nspname AS table_schema, pg_get_indexdef(x.oid) AS definition, obj_description(x.oid,'pg_class') AS owner_marker, EXISTS(SELECT 1 FROM pg_depend d WHERE d.refobjid=x.oid) AS dependent FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=x.relnamespace JOIN pg_namespace tn ON tn.oid=t.relnamespace WHERE n.nspname='public' AND x.relname=${name}`,
+		for (const set of discoverIndexSets(folder)) {
+			const manifest = JSON.parse(
+				readFileSync(join(folder, set.manifest), "utf8"),
+			);
+			const tables = [...new Set(manifest.map((entry) => entry.table))];
+			const present = [];
+			for (const table of tables) {
+				if (!/^[a-z0-9_]+$/.test(table))
+					throw new Error("invalid index identity");
+				const [found] = await execute(
+					client`SELECT to_regclass(${`public.${table}`}) AS oid`,
 				);
-				if (
-					state &&
-					(state.table_schema !== "public" ||
-						state.table_name !== table ||
-						normalize(state.definition) !== normalize(expected.definition))
-				)
-					throw new Error("hydration index definition collision; never drop");
-				if (state?.valid && (!state.ready || !state.live))
-					throw new Error("index readiness mismatch");
-				return state;
-			};
-			const cleanup = async (state, createdHere) => {
-				if (
-					state.valid ||
-					state.dependent ||
-					(!createdHere && state.owner_marker !== marker)
-				)
-					throw new Error(
-						"invalid index cleanup lacks ownership/dependency proof",
+				if (found.oid) present.push(table);
+			}
+			// A fresh database has no tables yet: the unchanged core migrator creates the indexes.
+			if (present.length === 0) continue;
+			if (present.length !== tables.length)
+				throw new Error("partial schema: migrate prerequisite tables first");
+			const statements = readFileSync(join(folder, set.sql), "utf8").split(
+				"--> statement-breakpoint",
+			);
+			for (const [i, expected] of manifest.entries()) {
+				const ddl = statements[i];
+				if (createHash("sha256").update(ddl).digest("hex") !== expected.ddlHash)
+					throw new Error("index manifest/DDL mismatch");
+				const { name, table } = expected;
+				if (!/^[a-z0-9_]+$/.test(name) || !/^[a-z0-9_]+$/.test(table))
+					throw new Error("invalid index identity");
+				const marker = `poly-murmur:${expected.owner ?? "bug.5052"}:${expected.ddlHash}`;
+				const inspect = async () => {
+					await checkSession();
+					const [state] = await execute(
+						client`SELECT i.indisvalid AS valid, i.indisready AS ready, i.indislive AS live, t.relname AS table_name, tn.nspname AS table_schema, pg_get_indexdef(x.oid) AS definition, obj_description(x.oid,'pg_class') AS owner_marker, EXISTS(SELECT 1 FROM pg_depend d WHERE d.refobjid=x.oid) AS dependent FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=x.relnamespace JOIN pg_namespace tn ON tn.oid=t.relnamespace WHERE n.nspname='public' AND x.relname=${name}`,
 					);
-				// Cleanup is separately bounded, including after the build deadline.
-				deadline = Math.min(deadline, performance.now() + budget.cleanupMs);
-				await execute(
-					client`SELECT set_config('statement_timeout', ${String(budget.cleanupMs)}, false)`,
-				);
-				await execute(
-					client.unsafe(`DROP INDEX CONCURRENTLY public."${name}"`),
-				);
-				if (await inspect())
-					throw new Error("owned invalid index cleanup failed");
-			};
-			let state = await inspect();
-			if (state?.valid) continue;
-			if (state) await cleanup(state, false);
-			for (let attempt = 0; attempt < 2; attempt++) {
-				deadline = performance.now() + budget.attemptMs;
-				await execute(
-					client`SELECT set_config('statement_timeout', ${String(serverBuildMs)}, false)`,
-				);
-				if (await inspect())
-					throw new Error("index appeared before owned build");
-				console.log(
-					JSON.stringify({
-						event: "poly.hydration.index_build",
-						name,
-						pid: session.pid,
-						attempt,
-						ddl_hash: expected.ddlHash,
-						started_at: new Date().toISOString(),
-					}),
-				);
-				let phase = "build";
-				try {
+					if (
+						state &&
+						(state.table_schema !== "public" ||
+							state.table_name !== table ||
+							normalize(state.definition) !== normalize(expected.definition))
+					)
+						throw new Error("hydration index definition collision; never drop");
+					if (state?.valid && (!state.ready || !state.live))
+						throw new Error("index readiness mismatch");
+					return state;
+				};
+				const cleanup = async (state, createdHere) => {
+					if (
+						state.valid ||
+						state.dependent ||
+						(!createdHere && state.owner_marker !== marker)
+					)
+						throw new Error(
+							"invalid index cleanup lacks ownership/dependency proof",
+						);
+					// Cleanup is separately bounded, including after the build deadline.
+					deadline = Math.min(deadline, performance.now() + budget.cleanupMs);
 					await execute(
-						client.unsafe(
-							ddl.replace(
-								"CREATE INDEX IF NOT EXISTS",
-								"CREATE INDEX CONCURRENTLY",
-							),
-						),
-						budget.buildMs,
+						client`SELECT set_config('statement_timeout', ${String(budget.cleanupMs)}, false)`,
 					);
-					phase = "verify_build";
-					state = await inspect();
-					if (!state?.valid) throw new Error("hydration index is not valid");
 					await execute(
-						client.unsafe(`COMMENT ON INDEX public."${name}" IS '${marker}'`),
+						client.unsafe(`DROP INDEX CONCURRENTLY public."${name}"`),
 					);
-					console.log(`POLY_HYDRATION_INDEX_READY ${name}`);
-					break;
-				} catch (error) {
+					if (await inspect())
+						throw new Error("owned invalid index cleanup failed");
+				};
+				let state = await inspect();
+				if (state?.valid) continue;
+				if (state) await cleanup(state, false);
+				for (let attempt = 0; attempt < 2; attempt++) {
+					deadline = performance.now() + budget.attemptMs;
+					await execute(
+						client`SELECT set_config('statement_timeout', ${String(serverBuildMs)}, false)`,
+					);
+					if (await inspect())
+						throw new Error("index appeared before owned build");
 					console.log(
 						JSON.stringify({
-							event: "poly.hydration.index_failure",
+							event: "poly.hydration.index_build",
 							name,
-							phase,
-							code: error.code,
-							message: error.message,
-							remaining_ms: remaining(),
-							unsafe_session: unsafeSession,
+							pid: session.pid,
+							attempt,
+							ddl_hash: expected.ddlHash,
+							started_at: new Date().toISOString(),
 						}),
 					);
-					if (unsafeSession) throw error;
-					// Only an absent-before-build index with the full expected definition
-					// can be ours. Duplicate-object races are never owned by this attempt.
-					if (performance.now() >= deadline) throw error;
-					state = await inspect();
-					if (state && !state.valid) {
-						if (error.code === "42P07") throw error;
-						console.log(
-							JSON.stringify({
-								event: "poly.hydration.index_cleanup",
-								name,
-								phase: "mark_ownership",
-								remaining_ms: remaining(),
-							}),
+					let phase = "build";
+					try {
+						await execute(
+							client.unsafe(
+								ddl.replace(
+									"CREATE INDEX IF NOT EXISTS",
+									"CREATE INDEX CONCURRENTLY",
+								),
+							),
+							budget.buildMs,
 						);
+						phase = "verify_build";
+						state = await inspect();
+						if (!state?.valid) throw new Error("hydration index is not valid");
 						await execute(
 							client.unsafe(`COMMENT ON INDEX public."${name}" IS '${marker}'`),
 						);
-						await cleanup(state, true);
+						console.log(`POLY_HYDRATION_INDEX_READY ${name}`);
+						break;
+					} catch (error) {
+						console.log(
+							JSON.stringify({
+								event: "poly.hydration.index_failure",
+								name,
+								phase,
+								code: error.code,
+								message: error.message,
+								remaining_ms: remaining(),
+								unsafe_session: unsafeSession,
+							}),
+						);
+						if (unsafeSession) throw error;
+						// Only an absent-before-build index with the full expected definition
+						// can be ours. Duplicate-object races are never owned by this attempt.
+						if (performance.now() >= deadline) throw error;
+						state = await inspect();
+						if (state && !state.valid) {
+							if (error.code === "42P07") throw error;
+							console.log(
+								JSON.stringify({
+									event: "poly.hydration.index_cleanup",
+									name,
+									phase: "mark_ownership",
+									remaining_ms: remaining(),
+								}),
+							);
+							await execute(
+								client.unsafe(
+									`COMMENT ON INDEX public."${name}" IS '${marker}'`,
+								),
+							);
+							await cleanup(state, true);
+						}
+						if (attempt === 1) throw error;
 					}
-					if (attempt === 1) throw error;
 				}
 			}
 		}

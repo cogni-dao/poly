@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@bootstrap/jobs/position-gap-lineage-retention.job`
+ * Purpose: Process-local scheduler that expires unreferenced Position-gap lineage
+ *   (`poly_position_gap_runs`, `poly_algorithm_input_snapshots`) after 48 hours.
+ * Scope: Wiring + cadence only. The caller injects the service-pool database and logger;
+ *   the feature service owns the batches, the deadline and the events.
+ * Invariants:
+ *   - LEADER_ONLY: started through `startBackgroundJobs`, so only the task.5016 job leader runs it.
+ *   - FIRST_RUN_AFTER_SETTLE: the first tick waits a few minutes after leadership so boot-time
+ *     reconciles and migrations settle; then every 5 minutes.
+ *   - MODE_FROM_CODE: the caller passes `delete` or `dry_run` derived from DEPLOY_ENVIRONMENT
+ *     (`retentionModeFor`); there is no env switch to flip it.
+ *   - TICK_IS_SELF_HEALING: ticks never overlap and never throw; the service logs failures.
+ *   - TIMERS_UNREFD: neither timer keeps the process alive.
+ * Side-effects: starts timers; Postgres DELETEs through the injected service database.
+ * Links: task.1791071028, story.5034, src/features/copy-trade/position-gap-lineage-retention.ts
+ * @internal
+ */
+
+import type { Database } from "@cogni/db-client";
+import type { LoggerPort } from "@cogni/poly-market-provider";
+import {
+	createLineageRetentionStore,
+	type RetentionMode,
+	runPositionGapLineageRetentionTick,
+} from "@/features/copy-trade/position-gap-lineage-retention";
+import { EVENT_NAMES } from "@/shared/observability/events";
+
+export const LINEAGE_RETENTION_POLL_MS = 5 * 60 * 1000;
+export const LINEAGE_RETENTION_FIRST_RUN_DELAY_MS = 3 * 60 * 1000;
+
+export type PositionGapLineageRetentionJobStopFn = () => void;
+
+export interface PositionGapLineageRetentionJobDeps {
+	db: Database;
+	logger: LoggerPort;
+	mode: RetentionMode;
+	pollMs?: number;
+	firstRunDelayMs?: number;
+}
+
+export function startPositionGapLineageRetentionJob(
+	deps: PositionGapLineageRetentionJobDeps,
+): PositionGapLineageRetentionJobStopFn {
+	const pollMs = deps.pollMs ?? LINEAGE_RETENTION_POLL_MS;
+	const firstRunDelayMs =
+		deps.firstRunDelayMs ?? LINEAGE_RETENTION_FIRST_RUN_DELAY_MS;
+	const log = deps.logger.child({
+		component: "position-gap-lineage-retention-job",
+	});
+	const store = createLineageRetentionStore(deps.db);
+	let running = false;
+	let interval: ReturnType<typeof setInterval> | undefined;
+
+	log.info(
+		{
+			mode: deps.mode,
+			poll_ms: pollMs,
+			first_run_delay_ms: firstRunDelayMs,
+		},
+		"position-gap lineage retention job starting",
+	);
+
+	async function tick(): Promise<void> {
+		if (running) return;
+		running = true;
+		try {
+			await runPositionGapLineageRetentionTick({
+				store,
+				mode: deps.mode,
+				logger: log,
+			});
+		} catch (err: unknown) {
+			// The service never throws; this guard keeps the timer alive regardless.
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_DB_RETENTION_FAILED,
+					code: err instanceof Error ? err.name : "unknown_error",
+				},
+				"position-gap lineage retention tick escaped",
+			);
+		} finally {
+			running = false;
+		}
+	}
+
+	const first = setTimeout(() => {
+		void tick();
+		interval = setInterval(() => {
+			void tick();
+		}, pollMs);
+		interval.unref?.();
+	}, firstRunDelayMs);
+	first.unref?.();
+
+	return function stop() {
+		clearTimeout(first);
+		if (interval) clearInterval(interval);
+		log.info({}, "position-gap lineage retention job stopped");
+	};
+}

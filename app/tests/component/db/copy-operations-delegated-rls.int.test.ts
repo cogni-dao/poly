@@ -39,6 +39,7 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  polyAlgorithmInputSnapshots,
   polyCopyTargetConditionBaseline,
   polyCopyTradeDecisions,
   polyCopyTradeFills,
@@ -306,6 +307,21 @@ describe("copy-operations delegated RLS", () => {
       },
     ]);
 
+    // Production writers persist the snapshot with the decision; the reader marks a
+    // decision whose snapshot is gone as expired (task.1791071028), so seed them.
+    await seedDb.insert(polyAlgorithmInputSnapshots).values(
+      [ownerA, ownerB].flatMap((owner) =>
+        [HASH_A, HASH_B].map((inputSnapshotId) => ({
+          billingAccountId: owner.billingAccountId,
+          createdByUserId: owner.userId,
+          inputSnapshotId,
+          algorithmId: "poly.copy-mirror.position-gap",
+          inputContractVersion: "test",
+          canonicalInput: { marker: "copy-operations-delegated-rls" },
+          quality: { marker: "copy-operations-delegated-rls" },
+        })),
+      ),
+    );
     await seedDb.insert(polyCopyTradeFills).values([
       {
         billingAccountId: ownerA.billingAccountId,
@@ -582,6 +598,9 @@ describe("copy-operations delegated RLS", () => {
     await seedDb
       .delete(polyCopyTradeDecisions)
       .where(inArray(polyCopyTradeDecisions.billingAccountId, accounts));
+    await seedDb
+      .delete(polyAlgorithmInputSnapshots)
+      .where(inArray(polyAlgorithmInputSnapshots.billingAccountId, accounts));
     await seedDb
       .delete(polyCopyTradeFills)
       .where(inArray(polyCopyTradeFills.billingAccountId, accounts));
