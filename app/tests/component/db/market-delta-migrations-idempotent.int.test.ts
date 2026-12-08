@@ -20,25 +20,23 @@ import { randomUUID } from "node:crypto";
 import {
 	applyMarketDeltaMigrations,
 	describeSchema,
-	START_STATES,
 	type SchemaExec,
+	START_STATES,
 } from "@tests/_fixtures/db/market-delta-migration-proof";
-import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { sql } from "drizzle-orm";
+import postgres from "postgres";
 import { afterAll, describe, expect, it } from "vitest";
 
-const db = getSeedDb();
+// The DB owner (`DATABASE_URL`, app_user, the role that runs the migrations): the foreign key to
+// `public.billing_accounts` needs REFERENCES on it, which the BYPASSRLS service role does not hold.
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error("DATABASE_URL not set (run via the component config)");
+const client = postgres(url, { max: 1, onnotice: () => undefined });
 const created: string[] = [];
 
 const exec: SchemaExec = (schema, statement) =>
-	db.transaction(async (tx) => {
-		await tx.execute(
-			sql.raw(`SET LOCAL search_path TO "${schema}", public`),
-		);
-		const result = await tx.execute(sql.raw(statement));
-		return (Array.isArray(result)
-			? result
-			: ((result as { rows?: unknown[] }).rows ?? [])) as Record<
+	client.begin(async (tx) => {
+		await tx.unsafe(`SET LOCAL search_path TO "${schema}", public`);
+		return (await tx.unsafe(statement)) as unknown as Record<
 			string,
 			unknown
 		>[];
@@ -46,7 +44,7 @@ const exec: SchemaExec = (schema, statement) =>
 
 async function scratch(): Promise<string> {
 	const name = `md_proof_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-	await db.execute(sql.raw(`CREATE SCHEMA "${name}"`));
+	await client.unsafe(`CREATE SCHEMA "${name}"`);
 	created.push(name);
 	return name;
 }
@@ -54,8 +52,9 @@ async function scratch(): Promise<string> {
 describe("market-delta migrations from every starting state", () => {
 	afterAll(async () => {
 		for (const name of created) {
-			await db.execute(sql.raw(`DROP SCHEMA IF EXISTS "${name}" CASCADE`));
+			await client.unsafe(`DROP SCHEMA IF EXISTS "${name}" CASCADE`);
 		}
+		await client.end();
 	});
 
 	it("reach the same schema, and a second run changes nothing", async () => {
