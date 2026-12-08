@@ -453,6 +453,12 @@ export const polyTraderCurrentPositions = pgTable(
       table.active,
       table.currentValueUsdc
     ),
+    // bug.5052: exact local condition/token lookup with case-folded condition IDs.
+    index("poly_trader_current_positions_hydration_key_idx").on(
+      table.traderWalletId,
+      sql`lower(${table.conditionId})`,
+      table.tokenId,
+    ),
     index("poly_trader_current_positions_market_idx").on(
       table.conditionId,
       table.tokenId
