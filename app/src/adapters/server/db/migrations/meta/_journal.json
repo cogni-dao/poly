@@ -705,8 +705,15 @@
     {
       "idx": 101,
       "version": "7",
-      "when": 1796721826284,
+      "when": 1796683149374,
       "tag": "0101_market_delta_v2_rows",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1796723060295,
+      "tag": "0102_market_delta_storage",
       "breakpoints": true
     }
   ]

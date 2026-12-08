@@ -1,13 +1,10 @@
--- Poly 0101 (EXPAND): the saved inputs and results of the one market-delta calculator (story.5031 S1, task.1791071019; design atom `market-delta-contract`). Four new tables. The only DROP is of its own earlier shape (see below).
---   poly_public_position_legs  the ONE public resolved-book fact table (CLOSED + REDEEMABLE Data API v2 legs of both wallets): typed calculator inputs, a hash, an absence tombstone. No raw payload. Class: fact. No RLS (same family as poly_trader_*).
---   poly_market_resolutions    the ONE per-condition resolution truth (Gamma payout per token, closing times, event state). Legs join it on condition_id. Class: fact. No RLS.
---   poly_market_delta_rows     one row per finished market per (our wallet, target wallet, calculator version). Class: read model. Private (which target a tenant copies): ENABLE + FORCE RLS, the existing
+-- Poly 0101 (EXPAND): the saved inputs and results of the one market-delta calculator (story.5031 S1, task.1791071019; design atom `market-delta-contract`). Three new tables, no data change, no drop.
+--   poly_public_position_legs  public Data API v2 legs of both wallets + Gamma settle price/closedTime. Public data, no RLS (same family as poly_trader_*).
+--   poly_market_delta_rows     one row per finished market per (our wallet, target wallet, calculator version). Private (which target a tenant copies): ENABLE + FORCE RLS, the existing
 --                              `tenant_isolation` owner policy, plus the add-only FOR SELECT policy `poly_market_delta_rows_delegated_select` on the live predicate
 --                              `agent_has_scope(billing_account_id, 'account:read')` of 0093 (agent_account_grants.sql). No principal seed: the metric grant goes to `node-ai` (0092).
---   poly_market_delta_runs     one run per wallet walk. Class: lineage (14 days). Internal, no tenant column, no RLS.
+--   poly_market_delta_runs     one run per wallet walk. Internal, no tenant column, no RLS.
 -- FORCE row level security is added by hand: drizzle-kit emits ENABLE only. The service-role writer (BYPASSRLS) is unaffected; the app role sees only owned or delegated rows.
--- Rewritten in place after a build that applied an earlier 0101 (candidate-a): drizzle skips a changed migration whose journal `when` did not move, so this one has a new `when` and drops the earlier shape first. No-op where the tables never existed (production, preview); precedent 0029.
-DROP TABLE IF EXISTS "poly_market_delta_rows", "poly_market_delta_runs", "poly_public_position_legs", "poly_market_resolutions" CASCADE;--> statement-breakpoint
 CREATE TABLE "poly_market_delta_rows" (
 	"our_wallet" text NOT NULL,
 	"target_wallet" text NOT NULL,
@@ -60,33 +57,9 @@ CREATE TABLE "poly_market_delta_runs" (
 	"changed_legs" integer DEFAULT 0 NOT NULL,
 	"changed_rows" integer DEFAULT 0 NOT NULL,
 	"stuck_events" integer DEFAULT 0 NOT NULL,
-	"tombstoned_legs" integer DEFAULT 0 NOT NULL,
-	"absent_legs" integer DEFAULT 0 NOT NULL,
-	"dropped_legs" integer DEFAULT 0 NOT NULL,
 	CONSTRAINT "poly_market_delta_runs_wallet_shape" CHECK ("poly_market_delta_runs"."wallet_address" ~ '^0x[0-9a-f]{40}$'),
-	CONSTRAINT "poly_market_delta_runs_counts_check" CHECK ("poly_market_delta_runs"."pages" >= 0 AND "poly_market_delta_runs"."requests" >= 0 AND "poly_market_delta_runs"."changed_legs" >= 0 AND "poly_market_delta_runs"."changed_rows" >= 0 AND "poly_market_delta_runs"."stuck_events" >= 0
-        AND "poly_market_delta_runs"."tombstoned_legs" >= 0 AND "poly_market_delta_runs"."absent_legs" >= 0 AND "poly_market_delta_runs"."dropped_legs" >= 0),
+	CONSTRAINT "poly_market_delta_runs_counts_check" CHECK ("poly_market_delta_runs"."pages" >= 0 AND "poly_market_delta_runs"."requests" >= 0 AND "poly_market_delta_runs"."changed_legs" >= 0 AND "poly_market_delta_runs"."changed_rows" >= 0 AND "poly_market_delta_runs"."stuck_events" >= 0),
 	CONSTRAINT "poly_market_delta_runs_window_check" CHECK ("poly_market_delta_runs"."window_end" >= "poly_market_delta_runs"."window_start")
-);
---> statement-breakpoint
-CREATE TABLE "poly_market_resolutions" (
-	"condition_id" text PRIMARY KEY NOT NULL,
-	"event_slug" text,
-	"event_id" text,
-	"title" text,
-	"token_ids" text[] NOT NULL,
-	"outcomes" text[],
-	"payouts" double precision[] NOT NULL,
-	"closed_time" timestamp with time zone NOT NULL,
-	"event_closed" boolean,
-	"event_closed_time" timestamp with time zone,
-	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
-	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "poly_market_resolutions_condition_lower" CHECK ("poly_market_resolutions"."condition_id" = lower("poly_market_resolutions"."condition_id")),
-	CONSTRAINT "poly_market_resolutions_payouts_check" CHECK (cardinality("poly_market_resolutions"."token_ids") >= 1
-        AND cardinality("poly_market_resolutions"."token_ids") = cardinality("poly_market_resolutions"."payouts")
-        AND ("poly_market_resolutions"."outcomes" IS NULL OR cardinality("poly_market_resolutions"."outcomes") = cardinality("poly_market_resolutions"."token_ids"))
-        AND 0 <= ALL ("poly_market_resolutions"."payouts") AND 1 >= ALL ("poly_market_resolutions"."payouts"))
 );
 --> statement-breakpoint
 CREATE TABLE "poly_public_position_legs" (
@@ -96,35 +69,30 @@ CREATE TABLE "poly_public_position_legs" (
 	"status" text NOT NULL,
 	"event_slug" text,
 	"last_event_at" timestamp with time zone,
-	"avg_price" double precision NOT NULL,
-	"total_size" double precision NOT NULL,
-	"current_size" double precision NOT NULL,
-	"total_cost_usdc" double precision NOT NULL,
-	"entry_fees_usdc" double precision,
-	"realized_pnl" double precision NOT NULL,
-	"percent_realized_pnl" double precision,
+	"payload" jsonb NOT NULL,
 	"payload_hash" text NOT NULL,
-	"last_seen_run_id" uuid NOT NULL,
-	"absent_since" timestamp with time zone,
-	"absent_runs" smallint DEFAULT 0 NOT NULL,
+	"settle_price" numeric(20, 10),
+	"closed_time" timestamp with time zone,
+	"event_closed" boolean,
+	"event_closed_time" timestamp with time zone,
+	"run_id" uuid NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "poly_public_position_legs_wallet_address_condition_id_token_id_status_pk" PRIMARY KEY("wallet_address","condition_id","token_id","status"),
 	CONSTRAINT "poly_public_position_legs_wallet_shape" CHECK ("poly_public_position_legs"."wallet_address" ~ '^0x[0-9a-f]{40}$'),
 	CONSTRAINT "poly_public_position_legs_condition_lower" CHECK ("poly_public_position_legs"."condition_id" = lower("poly_public_position_legs"."condition_id")),
 	CONSTRAINT "poly_public_position_legs_status_check" CHECK ("poly_public_position_legs"."status" IN ('CLOSED','REDEEMABLE')),
-	CONSTRAINT "poly_public_position_legs_absent_check" CHECK ("poly_public_position_legs"."absent_runs" >= 0 AND ("poly_public_position_legs"."absent_runs" = 0) = ("poly_public_position_legs"."absent_since" IS NULL))
+	CONSTRAINT "poly_public_position_legs_settle_range" CHECK ("poly_public_position_legs"."settle_price" IS NULL OR ("poly_public_position_legs"."settle_price" >= 0 AND "poly_public_position_legs"."settle_price" <= 1))
 );
 --> statement-breakpoint
 ALTER TABLE "poly_market_delta_rows" ADD CONSTRAINT "poly_market_delta_rows_billing_account_id_billing_accounts_id_fk" FOREIGN KEY ("billing_account_id") REFERENCES "public"."billing_accounts"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "poly_market_delta_rows_account_finished_idx" ON "poly_market_delta_rows" USING btree ("billing_account_id","target_wallet","finished_at" DESC NULLS LAST,"market");--> statement-breakpoint
 CREATE INDEX "poly_market_delta_rows_account_abs_gap_idx" ON "poly_market_delta_rows" USING btree ("billing_account_id","target_wallet","abs_gap_pct" DESC NULLS LAST,"market");--> statement-breakpoint
-CREATE INDEX "poly_market_delta_rows_market_idx" ON "poly_market_delta_rows" USING btree ("market","our_wallet","target_wallet");--> statement-breakpoint
+CREATE INDEX "poly_market_delta_rows_run_idx" ON "poly_market_delta_rows" USING btree ("run_id");--> statement-breakpoint
 CREATE INDEX "poly_market_delta_runs_wallet_complete_idx" ON "poly_market_delta_runs" USING btree ("wallet_address","complete","started_at" DESC NULLS LAST);--> statement-breakpoint
-CREATE INDEX "poly_market_resolutions_event_closed_time_idx" ON "poly_market_resolutions" USING btree ("event_closed_time");--> statement-breakpoint
 CREATE INDEX "poly_public_position_legs_wallet_status_event_idx" ON "poly_public_position_legs" USING btree ("wallet_address","status","last_event_at" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "poly_public_position_legs_wallet_market_idx" ON "poly_public_position_legs" USING btree ("wallet_address","event_slug");--> statement-breakpoint
-CREATE INDEX "poly_public_position_legs_condition_idx" ON "poly_public_position_legs" USING btree ("condition_id");--> statement-breakpoint
+CREATE INDEX "poly_public_position_legs_closed_time_idx" ON "poly_public_position_legs" USING btree ("closed_time");--> statement-breakpoint
 CREATE POLICY "tenant_isolation" ON "poly_market_delta_rows" AS PERMISSIVE FOR ALL TO public USING (EXISTS (
       SELECT 1 FROM "billing_accounts" ba
       WHERE ba."id" = "poly_market_delta_rows"."billing_account_id"
