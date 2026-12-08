@@ -115,11 +115,6 @@ export interface DataApiPositionRow {
 }
 
 export interface DataApiPositionsPort {
-	/**
-	 * BACKGROUND_LANE: resolves when no foreground (mirror) request is in flight or queued, or after a
-	 * short cap. The writer asks before each request and each 429 retry so it gives way to mirror reads.
-	 */
-	yieldToForeground?(signal?: AbortSignal): Promise<void>;
 	/** One cursor page; every request goes through the shared Data API gate. */
 	listPage(
 		wallet: string,
@@ -180,16 +175,8 @@ export interface MarketDeltaWriterLimits {
 	gammaGapMs: number;
 	tickLimitMs: number;
 	minTickGapMs: number;
-	/** The smaller gap while any wallet's last attempt is incomplete (a catch-up tick may run sooner). */
-	catchUpGapMs: number;
-	/** A rate-limited page waits out the shared cooldown plus jitter, then retries (the tick limit bounds it too). */
-	/** Retries of one page after a 429, and 429 waits in one wallet walk. */
+	/** Retries of one page after a 429, each after the shared cooldown has ended. */
 	rateLimitPageRetries: number;
-	rateLimitMaxWaits: number;
-	/** Data API requests per hour for the whole writer, catch-up and retries included. */
-	hourlyRequestBudget: number;
-	/** Consecutive incomplete attempts of one wallet after which catch-up stops (hourly again). */
-	catchUpMaxAttempts: number;
 	rateLimitMinWaitMs: number;
 	rateLimitMaxWaitMs: number;
 	/** A leg that a complete walk did not return this many times in a row is dropped. */
@@ -239,11 +226,7 @@ export const DEFAULT_MARKET_DELTA_LIMITS: MarketDeltaWriterLimits = {
 	gammaGapMs: 150,
 	tickLimitMs: 25 * 60_000,
 	minTickGapMs: 50 * 60_000,
-	catchUpGapMs: 4 * 60_000,
 	rateLimitPageRetries: 3,
-	rateLimitMaxWaits: 10,
-	hourlyRequestBudget: 160,
-	catchUpMaxAttempts: 6,
 	rateLimitMinWaitMs: 1_000,
 	rateLimitMaxWaitMs: 30_000,
 	absentDropRuns: 3,
@@ -275,7 +258,6 @@ export type WalkIncompleteReason =
 	| "bad_row"
 	| "data_api_error"
 	| "cursor_cycle"
-	| "request_budget"
 	| "tick_deadline";
 
 export interface MarketDeltaWriterDeps {
@@ -290,8 +272,6 @@ export interface MarketDeltaWriterDeps {
 	signal?: AbortSignal | undefined;
 	limits?: Partial<MarketDeltaWriterLimits>;
 	randomId?: () => string;
-	/** Jitter source in [0, 1). Injected so tests are deterministic. */
-	random?: () => number;
 }
 
 export interface WalletRefreshResult {
@@ -314,9 +294,7 @@ export interface WalletRefreshResult {
 }
 
 export interface MarketDeltaTickResult {
-	skipped: "ran_recently" | "no_pairs" | "budget_spent" | null;
-	/** Some wallet's attempt is incomplete (a rate limit, a pending backfill, a Gamma remainder): run again soon. */
-	catchUp?: boolean;
+	skipped: "ran_recently" | "no_pairs" | null;
 	wallets: WalletRefreshResult[];
 	gammaCalls: number;
 	/** Conditions Gamma was asked about and did not get to (a capped, cut-off or failed pass). */
@@ -467,8 +445,6 @@ type UnitFailure = { ok: false; reason: WalkIncompleteReason; pages: number };
 
 interface WalletWalk {
 	wallet: string;
-	/** Catch-up tick: a settled wallet is not walked again; its stored legs stand in. */
-	skipped?: boolean;
 	runId: string;
 	startedAtMs: number;
 	complete: boolean;
@@ -497,55 +473,6 @@ interface EffectiveLegs {
 
 /** `absent_runs` is a smallint; a leg named by a row can stay absent for days. */
 const MAX_ABSENT_RUNS = 1_000;
-
-/** A wallet whose newest attempt has not completed, or whose one-time backfill is still running. */
-export function isIncompleteAttempt(run: {
-	complete: boolean;
-	reason: string | null;
-}): boolean {
-	return !run.complete || run.reason?.startsWith(BACKFILL_PENDING_PREFIX) === true;
-}
-
-/**
- * What a wallet's newest attempt says about the next tick:
- *  - `settled`: its hourly walk is whole (complete, or only its peer was incomplete): do not walk it
- *    again on a catch-up tick;
- *  - `progress`: the next attempt moves forward (a pending backfill, a Gamma remainder, a rate limit,
- *    a spent tick): catch up soon, a bounded number of times;
- *  - `stuck`: the same failure repeats (page cap, bad row, Data API error, a failed write, a dead
- *    tick, a spent request budget): wait for the hourly tick.
- */
-export function attemptKind(run: {
-	complete: boolean;
-	reason: string | null;
-}): "settled" | "progress" | "stuck" {
-	const reason = run.reason ?? "";
-	if (reason.startsWith(BACKFILL_PENDING_PREFIX)) return "progress";
-	if (run.complete) return "settled";
-	if (reason.startsWith(`${BACKFILL_DONE_PREFIX}peer_walk_incomplete`)) {
-		return "settled";
-	}
-	if (
-		reason.startsWith(`${BACKFILL_DONE_PREFIX}gamma_partial`) ||
-		reason === "rate_limited" ||
-		reason === "tick_deadline"
-	) {
-		return "progress";
-	}
-	return "stuck";
-}
-
-/** Consecutive incomplete attempts, newest first. */
-function incompleteStreak(
-	runs: readonly { complete: boolean; reason: string | null }[],
-): number {
-	let n = 0;
-	for (const r of runs) {
-		if (!isIncompleteAttempt(r)) break;
-		n += 1;
-	}
-	return n;
-}
 
 const defaultSleep = (ms: number): Promise<void> =>
 	new Promise((resolve) => {
@@ -710,9 +637,6 @@ export async function runMarketDeltaRefreshTick(
 	const clock = deps.nowMs ?? Date.now;
 	const sleep = deps.sleep ?? defaultSleep;
 	const newId = deps.randomId ?? (() => crypto.randomUUID());
-	const random = deps.random ?? Math.random;
-	/** 429 waits spent in one wallet walk. */
-	const walkWaits = new Map<string, number>();
 	const log = deps.logger.child({ component: "market-delta-writer" });
 	const startedAtMs = clock();
 	const deadlineMs = startedAtMs + limits.tickLimitMs;
@@ -720,90 +644,21 @@ export async function runMarketDeltaRefreshTick(
 	const overDeadline = (): boolean =>
 		clock() >= deadlineMs || deps.signal?.aborted === true;
 
+	const newest = await deps.store.newestRunStartedAtMs();
+	if (newest !== null && startedAtMs - newest < limits.minTickGapMs) {
+		return { skipped: "ran_recently", wallets: [], gammaCalls: 0 };
+	}
 	const pairs = await deps.store.listPairs();
 	if (pairs.length === 0)
 		return { skipped: "no_pairs", wallets: [], gammaCalls: 0 };
 
-	// Small wallets first: ours before the targets, so the rate-limit cooldown that a whale walk
-	// (RN1 is about 50 pages) leaves behind cannot starve our own small walk.
 	const targets = [...new Set(pairs.map((p) => p.targetWallet))].sort();
 	const ours = [...new Set(pairs.map((p) => p.ourWallet))]
 		.filter((w) => !targets.includes(w))
 		.sort();
+	// Ours before the targets: the cooldown that a whale walk (RN1 is about 50 pages) leaves behind
+	// cannot starve our own small walk.
 	const wallets = [...ours, ...targets];
-
-	// Catch-up, bounded. A wallet whose newest attempt made progress (a pending backfill, a Gamma
-	// remainder, a rate limit) is caught up on the short gap, at most `catchUpMaxAttempts` incomplete
-	// attempts in a row; a wallet that repeats one failure waits for the hourly tick.
-	const history = await deps.store.latestRuns(wallets, limits.catchUpMaxAttempts);
-	const runsOf = (w: string) => history.filter((h) => h.walletAddress === w);
-	const streakBefore = new Map<string, number>();
-	const catchUpWallets = new Set<string>();
-	for (const w of wallets) {
-		const mine = runsOf(w);
-		streakBefore.set(w, incompleteStreak(mine));
-		const newestRun = mine[0];
-		if (!newestRun || attemptKind(newestRun) !== "progress") continue;
-		if ((streakBefore.get(w) ?? 0) >= limits.catchUpMaxAttempts) {
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-					phase: "catchup_exhausted",
-					wallet: w,
-					attempts: streakBefore.get(w),
-					reason: newestRun.reason,
-				},
-				"market-delta catch-up exhausted; back to the hourly tick",
-			);
-			continue;
-		}
-		catchUpWallets.add(w);
-	}
-	const catchUpBefore = catchUpWallets.size > 0;
-	const newest = await deps.store.newestRunStartedAtMs();
-	const gapMs = catchUpBefore ? limits.catchUpGapMs : limits.minTickGapMs;
-	if (newest !== null && startedAtMs - newest < gapMs) {
-		return {
-			skipped: "ran_recently",
-			wallets: [],
-			gammaCalls: 0,
-			catchUp: catchUpBefore,
-		};
-	}
-	// The hourly request budget of the whole writer. Once it is spent, wait for the next hour.
-	const requestsLastHour = await deps.store.requestsSince(
-		startedAtMs - 60 * 60_000,
-	);
-	if (requestsLastHour >= limits.hourlyRequestBudget) {
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-				phase: "budget_spent",
-				requests_last_hour: requestsLastHour,
-				budget: limits.hourlyRequestBudget,
-			},
-			"market-delta request budget spent; waiting for the next hour",
-		);
-		return { skipped: "budget_spent", wallets: [], gammaCalls: 0, catchUp: false };
-	}
-	/** Data API requests used by this tick (pages, retries, event reads), across wallets. */
-	let usedRequests = 0;
-	const requestsByWallet = new Map<string, number>();
-	const spend = (wallet: string): void => {
-		usedRequests += 1;
-		requestsByWallet.set(wallet, (requestsByWallet.get(wallet) ?? 0) + 1);
-	};
-	const budgetSpent = (): boolean =>
-		requestsLastHour + usedRequests >= limits.hourlyRequestBudget;
-	// On a catch-up tick only the wallets that are not settled walk; a settled wallet stands in
-	// with its stored legs. A wallet with no run yet always walks.
-	const skipWalk = new Set<string>();
-	if (catchUpBefore) {
-		for (const w of wallets) {
-			const newestRun = runsOf(w)[0];
-			if (newestRun && attemptKind(newestRun) === "settled") skipWalk.add(w);
-		}
-	}
 
 	/** Run rows opened and not yet closed. A throw closes each as `tick_error`. */
 	const openRuns = new Map<string, RunRecord>();
@@ -858,7 +713,6 @@ export async function runMarketDeltaRefreshTick(
 		// from the tick start.
 		const hourlyClosedStart = nowSec - limits.closedWindowDays * DAY_S;
 		for (const wallet of wallets) {
-			if (skipWalk.has(wallet)) continue;
 			const opened: RunRecord = {
 				id: newId(),
 				walletAddress: wallet,
@@ -883,10 +737,7 @@ export async function runMarketDeltaRefreshTick(
 			openRuns.set(wallet, opened);
 		}
 		for (const wallet of wallets) {
-			walks.set(
-				wallet,
-				skipWalk.has(wallet) ? settledWalk(wallet) : await walkWallet(wallet),
-			);
+			walks.set(wallet, await walkWallet(wallet));
 		}
 
 		const completeWallets = wallets.filter((w) => walks.get(w)?.complete);
@@ -1182,6 +1033,7 @@ export async function runMarketDeltaRefreshTick(
 
 		// ── step 4: rows (stuck-event fallback reads the OPEN legs of the event) ──
 		const openCache = new Map<string, { hasOpen: boolean; pages: number }>();
+		const openPagesByWallet = new Map<string, number>();
 		async function eventHasOpenLeg(
 			wallet: string,
 			market: string,
@@ -1195,16 +1047,10 @@ export async function runMarketDeltaRefreshTick(
 			let pages = 0;
 			let hasOpen = false;
 			for (;;) {
-				if (
-					overDeadline() ||
-					pages >= limits.openReadMaxPages ||
-					budgetSpent()
-				) {
-					hasOpen = true; // a capped, cut-off or unaffordable read is unknown, so open
+				if (overDeadline() || pages >= limits.openReadMaxPages) {
+					hasOpen = true; // a capped or cut-off read is unknown, so open
 					break;
 				}
-				await deps.dataApi.yieldToForeground?.(deps.signal);
-				spend(wallet);
 				try {
 					const page: Awaited<ReturnType<DataApiPositionsPort["listPage"]>> =
 						await deps.dataApi.listPage(wallet, {
@@ -1232,6 +1078,10 @@ export async function runMarketDeltaRefreshTick(
 				}
 			}
 			openCache.set(cacheKey, { hasOpen, pages });
+			openPagesByWallet.set(
+				wallet,
+				(openPagesByWallet.get(wallet) ?? 0) + pages,
+			);
 			return hasOpen;
 		}
 
@@ -1303,17 +1153,11 @@ export async function runMarketDeltaRefreshTick(
 				? `gamma_partial:${gammaRemaining}`
 				: null;
 
-		// Rows are written by the run of our wallet. When a catch-up tick did not walk our wallet,
-		// the walked target's run writes them instead.
-		const ownerOf = (pair: MarketDeltaPair): string =>
-			skipWalk.has(pair.ourWallet) ? pair.targetWallet : pair.ourWallet;
-
 		for (const wallet of wallets) {
 			const walk = walks.get(wallet) as WalletWalk;
-			if (walk.skipped) continue;
 			const runId = walk.runId;
 			const stuckEvents = pairRows
-				.filter((p) => ownerOf(p.pair) === wallet)
+				.filter((p) => p.pair.ourWallet === wallet)
 				.reduce((n, p) => n + p.stuck, 0);
 			const eff = effective.get(wallet);
 			const finishRun = (
@@ -1341,7 +1185,7 @@ export async function runMarketDeltaRefreshTick(
 				complete,
 				reason,
 				pages: walk.pages,
-				requests: requestsByWallet.get(wallet) ?? 0,
+				requests: walk.pages + (openPagesByWallet.get(wallet) ?? 0),
 				stuckEvents,
 				...counts,
 			});
@@ -1386,11 +1230,11 @@ export async function runMarketDeltaRefreshTick(
 				(t) => t.absentRuns === 1,
 			).length;
 
+			const existing = existingByOur.get(wallet);
 			const rows: RowUpsert[] = [];
 			let invalidRows = 0;
 			for (const pr of pairRows) {
-				if (ownerOf(pr.pair) !== wallet || !bothComplete(pr.pair)) continue;
-				const existing = existingByOur.get(pr.pair.ourWallet);
+				if (pr.pair.ourWallet !== wallet || !bothComplete(pr.pair)) continue;
 				invalidRows += pr.invalid;
 				for (const row of pr.rows) {
 					const prior = existing?.get(`${row.targetWallet}|${row.market}`);
@@ -1586,31 +1430,9 @@ export async function runMarketDeltaRefreshTick(
 			},
 			"market-delta tick finished",
 		);
-		// Catch up again soon only for a wallet whose attempt made progress and has not used up its
-		// attempts; otherwise the hourly tick. Log the wallet that used them up.
-		let catchUpAfter = false;
-		for (const r of results) {
-			if (attemptKind(r) !== "progress") continue;
-			const attempts = (streakBefore.get(r.wallet) ?? 0) + 1;
-			if (attempts >= limits.catchUpMaxAttempts) {
-				log.warn(
-					{
-						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-						phase: "catchup_exhausted",
-						wallet: r.wallet,
-						attempts,
-						reason: r.reason,
-					},
-					"market-delta catch-up exhausted; back to the hourly tick",
-				);
-			} else {
-				catchUpAfter = true;
-			}
-		}
 		return {
 			skipped: null,
 			wallets: results,
-			catchUp: catchUpAfter,
 			gammaCalls,
 			gammaRemaining,
 			resolutionDisagreements,
@@ -1636,27 +1458,6 @@ export async function runMarketDeltaRefreshTick(
 		}
 	}
 
-	/** A catch-up tick does not walk a settled wallet: its stored legs stand in, and it gets no run row. */
-	function settledWalk(wallet: string): WalletWalk {
-		return {
-			wallet,
-			skipped: true,
-			runId: "",
-			startedAtMs,
-			complete: true,
-			reason: null,
-			pages: 0,
-			openPages: 0,
-			windowStartSec: nowSec,
-			windowEndSec: nowSec,
-			units: [],
-			legs: new Map(),
-			backfillCursorBefore: null,
-			backfillCursorAfter: null,
-			backfillDoneAfter: true,
-		};
-	}
-
 	async function walkUnit(
 		wallet: string,
 		unit: WalkUnit,
@@ -1679,11 +1480,7 @@ export async function runMarketDeltaRefreshTick(
 			if (overDeadline()) return { ok: false, reason: "tick_deadline", pages };
 			if (pages >= unit.maxPages)
 				return { ok: false, reason: "page_cap", pages };
-			if (budgetSpent()) return { ok: false, reason: "request_budget", pages };
-			// Give way to mirror reads before every request.
-			await deps.dataApi.yieldToForeground?.(deps.signal);
 			let page: Awaited<ReturnType<DataApiPositionsPort["listPage"]>>;
-			spend(wallet);
 			try {
 				page = await deps.dataApi.listPage(wallet, {
 					status: unit.status,
@@ -1694,17 +1491,14 @@ export async function runMarketDeltaRefreshTick(
 				});
 			} catch (err) {
 				// A 429 (or the shared cooldown that follows one) is a wait, not the end of the walk:
-				// wait out the shared cooldown plus jitter, then ask for the same page again, at most
-				// `rateLimitPageRetries` times for this page and `rateLimitMaxWaits` in this walk.
+				// wait for the shared cooldown to end, then ask for the same page again, 3 times at most.
 				if (
 					isRateLimit(err) &&
 					pageRetries < limits.rateLimitPageRetries &&
-					(walkWaits.get(wallet) ?? 0) < limits.rateLimitMaxWaits &&
 					!overDeadline()
 				) {
 					pageRetries += 1;
-					walkWaits.set(wallet, (walkWaits.get(wallet) ?? 0) + 1);
-					await sleep(rateLimitWaitMs(err, limits, random));
+					await sleep(rateLimitWaitMs(err, limits));
 					continue;
 				}
 				return {
@@ -1881,19 +1675,12 @@ export async function runMarketDeltaRefreshTick(
 }
 
 /** The wait before a retry: the cooldown the client reports, kept inside the configured bounds. */
-function rateLimitWaitMs(
-	err: unknown,
-	limits: MarketDeltaWriterLimits,
-	random: () => number,
-): number {
+function rateLimitWaitMs(err: unknown, limits: MarketDeltaWriterLimits): number {
 	const hinted = (err as { retryAfterMs?: unknown }).retryAfterMs;
 	const ms = typeof hinted === "number" && Number.isFinite(hinted) ? hinted : 0;
-	// The cooldown the client reports, plus jitter so the retry does not land with a herd.
-	return (
-		Math.min(
-			Math.max(ms, limits.rateLimitMinWaitMs),
-			limits.rateLimitMaxWaitMs,
-		) + Math.floor(random() * 1_000)
+	return Math.min(
+		Math.max(ms, limits.rateLimitMinWaitMs),
+		limits.rateLimitMaxWaitMs,
 	);
 }
 

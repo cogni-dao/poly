@@ -25,8 +25,6 @@ import {
   __polyDataApiSlotsForTests,
   __resetPolyDataApiCooldownForTests,
   parseRetryAfterMs,
-  polyDataApiGateLoad,
-  waitForPolyDataApiForegroundIdle,
   PolyDataApiRateLimitedError,
 } from "../src/adapters/polymarket/polymarket.data-api.client.js";
 
@@ -1675,63 +1673,5 @@ describe("bounded native activity recovery", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const foreign = new PolymarketDataApiClient({ fetch: vi.fn().mockResolvedValue(jsonResponse(page([{ ...row, condition_id: `0x${"ee".repeat(32)}` }]))) });
     await expect(foreign.listConditionActivityV2(wallet, { conditionId, start: 0, end: 200, maxRequests: 2 })).rejects.toThrow(/outside requested/);
-  });
-});
-
-describe("background lane (market-delta writer yields to foreground reads)", () => {
-  it("waits while foreground requests are in flight or queued, then returns", async () => {
-    __resetPolyDataApiCooldownForTests();
-    const { acquire, release } = __polyDataApiSlotsForTests;
-    await acquire();
-    await acquire();
-    const queued = acquire(); // a third foreground request queues behind the cap of 2
-    expect(polyDataApiGateLoad()).toEqual({ inFlight: 2, queued: 1 });
-    let clock = 0;
-    const waits: number[] = [];
-    const busy = await waitForPolyDataApiForegroundIdle({
-      maxWaitMs: 200,
-      pollMs: 50,
-      now: () => clock,
-      sleep: async (ms) => {
-        waits.push(ms);
-        clock += ms;
-      },
-    });
-    // It never takes a slot and gives up at the cap so a busy gate cannot starve it.
-    expect(busy).toEqual({ waitedMs: 200, timedOut: true });
-    expect(waits).toEqual([50, 50, 50, 50]);
-    expect(polyDataApiGateLoad()).toEqual({ inFlight: 2, queued: 1 });
-    release(); // hands the slot to the queued request
-    await queued;
-    release();
-    release();
-    expect(polyDataApiGateLoad()).toEqual({ inFlight: 0, queued: 0 });
-    expect(await waitForPolyDataApiForegroundIdle()).toMatchObject({ timedOut: false });
-  });
-
-  it("also waits out the shared cooldown that a 429 set", async () => {
-    __resetPolyDataApiCooldownForTests();
-    const real = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(real);
-    const client = new PolymarketDataApiClient({
-      fetch: async () =>
-        new Response("{}", { status: 429, headers: { "retry-after": "2" } }),
-    } as never);
-    await client.listUserPositions(`0x${"a".repeat(40)}`).catch(() => undefined);
-    let clock = real;
-    const sleeps: number[] = [];
-    const result = await waitForPolyDataApiForegroundIdle({
-      maxWaitMs: 10_000,
-      pollMs: 500,
-      now: () => clock,
-      sleep: async (ms) => {
-        sleeps.push(ms);
-        clock += ms;
-      },
-    });
-    expect(result.timedOut).toBe(false);
-    expect(sleeps.length).toBeGreaterThan(0);
-    vi.restoreAllMocks();
-    __resetPolyDataApiCooldownForTests();
   });
 });

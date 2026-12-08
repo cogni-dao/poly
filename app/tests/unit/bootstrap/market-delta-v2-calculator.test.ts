@@ -89,7 +89,7 @@ function ok(
 	freshness:
 		| typeof FRESH
 		| (Omit<typeof FRESH, "status"> & {
-				status: "stale" | "never_run" | "provisional";
+				status: "stale" | "never_run";
 		  }) = FRESH,
 ): MarketDeltaAggregateResult {
 	return { status: "ok", aggregate: aggregate(patch), freshness };
@@ -205,42 +205,6 @@ describe("poly.market-delta@2", () => {
 		expect((await compute(ok({}, never), "follow_rate")).sample.reason).toBe(
 			"incomplete_or_invalid_source",
 		);
-	});
-
-	it("a provisional source (backfill pending) reads for a window inside the 9-day CLOSED window, and is unavailable for an older window", async () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(new Date("2026-12-06T12:00:00.000Z"));
-		try {
-			const provisional = { ...FRESH, status: "provisional" as const };
-			const read = vi.fn<MarketDeltaAggregateReader>(async () =>
-				ok({}, provisional),
-			);
-			const calculator = createMarketDeltaV2Calculator({ read });
-			const params = {
-				wallet: OURS,
-				target: TARGET,
-				days: 7,
-				output: "within_threshold_share",
-			};
-			// The 7-day KPI window (2026-11-29 to 2026-12-06) lies inside the hourly windows.
-			expect(await calculator.compute(params, context())).toMatchObject({
-				complete: true,
-			});
-			// A window that reaches before the 9-day CLOSED window needs the finished backfill.
-			const older = {
-				...context(),
-				window: {
-					start: "2026-11-01T00:00:00.000Z",
-					end: "2026-12-06T00:00:00.000Z",
-				},
-			};
-			expect(await calculator.compute({ ...params, days: 30 }, older)).toMatchObject({
-				complete: false,
-				reason: "incomplete_or_invalid_source",
-			});
-		} finally {
-			vi.useRealTimers();
-		}
 	});
 
 	it("an undefined share is zero_denominator and a median below the floor is insufficient_history", async () => {

@@ -223,22 +223,6 @@ export interface MarketDeltaStore {
 	/** Start time of the newest run of any wallet; null when there is none. */
 	newestRunStartedAtMs(): Promise<number | null>;
 	/**
-	 * The newest `perWallet` runs of each of these wallets (any state), newest first within a wallet:
-	 * what decides the catch-up cadence and when it stops.
-	 */
-	latestRuns(
-		wallets: readonly string[],
-		perWallet: number,
-	): Promise<
-		readonly {
-			walletAddress: string;
-			complete: boolean;
-			reason: string | null;
-		}[]
-	>;
-	/** Data API requests the writer made in runs that started at or after this time (the hourly budget). */
-	requestsSince(sinceMs: number): Promise<number>;
-	/**
 	 * The resume state of one wallet's one-time CLOSED backfill: the reason text of the newest
 	 * run that is complete or carries a `backfill_` reason (`backfill_pending:<cursor>` while it
 	 * runs, `backfill_done:<why not complete>` once it finished). Other runs are ignored.
@@ -807,49 +791,6 @@ export function createDrizzleMarketDeltaStore(deps: {
 				),
 			);
 			return toMs(rows[0]?.started_at);
-		},
-
-		async latestRuns(wallets, perWallet) {
-			if (wallets.length === 0) return [];
-			const rows = rowsOf<{
-				wallet_address: string;
-				complete: boolean;
-				reason: string | null;
-			}>(
-				await inTx((tx) =>
-					tx.execute(sql`
-            SELECT wallet_address, complete, reason
-              FROM (
-                SELECT wallet_address, complete, reason, started_at,
-                       row_number() OVER (PARTITION BY wallet_address ORDER BY started_at DESC) AS rn
-                  FROM poly_market_delta_runs
-                 WHERE wallet_address IN (${sql.join(
-										wallets.map((w) => sql`${w}`),
-										sql`, `,
-									)})) x
-             WHERE rn <= ${perWallet}
-             ORDER BY wallet_address, started_at DESC
-          `),
-				),
-			);
-			return rows.map((r) => ({
-				walletAddress: r.wallet_address,
-				complete: r.complete,
-				reason: r.reason,
-			}));
-		},
-
-		async requestsSince(sinceMs) {
-			const rows = rowsOf<{ n: string | number | null }>(
-				await inTx((tx) =>
-					tx.execute(sql`
-            SELECT coalesce(sum(requests), 0) AS n
-              FROM poly_market_delta_runs
-             WHERE started_at >= ${iso(sinceMs)}::timestamptz
-          `),
-				),
-			);
-			return Number(rows[0]?.n ?? 0);
 		},
 
 		async latestBackfillMarker(walletAddress) {

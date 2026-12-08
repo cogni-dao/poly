@@ -73,8 +73,6 @@ export {
   PolyDataApiPositionsV2Error,
   PolyDataApiValidationError,
   PolyDataApiRateLimitedError,
-  polyDataApiGateLoad,
-  waitForPolyDataApiForegroundIdle,
   setPolyDataApiRowRejectionSink,
   type PolyDataApiRowRejection,
   PolyDataApiRequestError,
