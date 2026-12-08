@@ -11,8 +11,13 @@
  * Invariants:
  *   - WINDOWED: every statement covers about `rows` aged rows, so none scans the backlog.
  *   - HALVE_AND_RETRY: a window that fails (statement timeout) halves its size and retries;
- *     after three failures in a row its unit is dropped and the walk can only report
- *     `complete=false`.
+ *     after three failures in a row its unit stops for this tick and counts as failed. The
+ *     next tick retries it from its position, and the walk is `complete` only when no unit
+ *     failed and every unit finished.
+ *   - FROZEN_CUTOFF: the walk reads the age cutoff once at its start, so every window of one
+ *     walk compares the same age, whatever the window size or tick.
+ *   - WHOLE_HOURS: snapshot windows end on a clock-hour edge, so distinct hour buckets add
+ *     exactly across windows and any window size gives the same sample.
  *   - RESUMABLE: position and totals live in the `DryRunWalk` object, which the job keeps
  *     across 5-minute ticks. A finished walk is reused for an hour, then restarts.
  *   - EXACT_BYTES: bytes are the sum of stored `pg_column_size` over the rows counted.
@@ -70,32 +75,43 @@ export interface DryRunSnapshots {
 
 /** What the walk needs from the retention store. Window edges are timestamptz text. */
 export interface DryRunStore {
+	/** The 48-hour age cutoff as timestamptz text; a walk reads it once at its start. */
+	walkCutoff(): Promise<string>;
 	runWindowBoundary(
 		target: RunTarget,
 		after: string,
 		rows: number,
+		cutoffAt: string,
 	): Promise<string | null>;
 	dryRunRuns(
 		target: RunTarget,
 		after: string,
 		upTo: string,
+		cutoffAt: string,
 	): Promise<DryRunRuns>;
 	snapshotWindowBoundary(
 		billingAccountId: string,
 		after: string,
 		rows: number,
+		cutoffAt: string,
 	): Promise<string | null>;
 	dryRunSnapshots(
 		billingAccountId: string,
 		after: string,
 		upTo: string,
+		cutoffAt: string,
 	): Promise<DryRunSnapshots>;
 }
 
 interface UnitState {
 	after: string;
 	rows: number;
+	/** Consecutive window failures; three stop the unit for this tick. */
 	failures: number;
+	/** Every window of the unit is counted. */
+	done: boolean;
+	/** The unit stopped this tick after repeated failures; the next tick retries it. */
+	failed: boolean;
 }
 
 export type WalkUnit =
@@ -105,10 +121,10 @@ export type WalkUnit =
 export interface DryRunWalk {
 	/** Null until the walk starts; discovery fills it. */
 	units: WalkUnit[] | null;
-	index: number;
+	/** The age cutoff frozen at the walk's start. */
+	cutoff: string | null;
 	startedAtMs: number | null;
 	completedAtMs: number | null;
-	failures: number;
 	failedCode: string | null;
 	windows: number;
 	eligibleRuns: number;
@@ -125,10 +141,9 @@ export interface DryRunWalk {
 export function newDryRunWalk(): DryRunWalk {
 	return {
 		units: null,
-		index: 0,
+		cutoff: null,
 		startedAtMs: null,
 		completedAtMs: null,
-		failures: 0,
 		failedCode: null,
 		windows: 0,
 		eligibleRuns: 0,
@@ -153,9 +168,11 @@ export function startDryRunWalk(
 	targets: RunTarget[],
 	accounts: string[],
 	nowMs: number,
+	cutoff: string,
 	windowRows: number = DRY_RUN_WINDOW_ROWS,
 ): void {
 	walk.startedAtMs = nowMs;
+	walk.cutoff = cutoff;
 	walk.units = [
 		...targets.map(
 			(target): WalkUnit => ({
@@ -164,6 +181,8 @@ export function startDryRunWalk(
 				after: WALK_BEGINNING,
 				rows: windowRows,
 				failures: 0,
+				done: false,
+				failed: false,
 			}),
 		),
 		...accounts.map(
@@ -173,14 +192,15 @@ export function startDryRunWalk(
 				after: WALK_BEGINNING,
 				rows: windowRows,
 				failures: 0,
+				done: false,
+				failed: false,
 			}),
 		),
 	];
-	walk.index = 0;
 }
 
 export function isWalkDone(walk: DryRunWalk): boolean {
-	return walk.units !== null && walk.index >= walk.units.length;
+	return walk.units !== null && walk.units.every((u) => u.done);
 }
 
 function errorCode(err: unknown): string {
@@ -224,17 +244,22 @@ function addGroups(walk: DryRunWalk, account: string, groups: DryRunGroup[]) {
 }
 
 /**
- * Take windows until the walk finishes or `shouldStop` says the tick is out of time.
- * A failed window halves and retries; a unit that keeps failing is dropped.
+ * Take windows until every unit is done or `shouldStop` says the tick is out of time. A
+ * failed window halves and retries; a unit that fails three times in a row stops for this
+ * tick, and the next tick retries it from its position.
  */
 export async function advanceDryRunWalk(
 	store: DryRunStore,
 	walk: DryRunWalk,
 	shouldStop: () => boolean,
 ): Promise<void> {
-	while (walk.units !== null && walk.index < walk.units.length) {
+	if (walk.units === null || walk.cutoff === null) return;
+	const cutoffAt = walk.cutoff;
+	// A new tick retries every unit that failed in the last one.
+	for (const u of walk.units) u.failed = false;
+	for (;;) {
 		if (shouldStop()) return;
-		const unit = walk.units[walk.index];
+		const unit = walk.units.find((u) => !u.done && !u.failed);
 		if (!unit) return;
 		try {
 			if (unit.kind === "runs") {
@@ -242,11 +267,13 @@ export async function advanceDryRunWalk(
 					unit.target,
 					unit.after,
 					unit.rows,
+					cutoffAt,
 				);
 				const w = await store.dryRunRuns(
 					unit.target,
 					unit.after,
 					boundary ?? WALK_END,
+					cutoffAt,
 				);
 				walk.eligibleRuns += w.eligible;
 				walk.keptRunsStatus += w.keptStatus;
@@ -254,18 +281,20 @@ export async function advanceDryRunWalk(
 				walk.keptRunsNewest += w.keptNewest;
 				walk.windows += 1;
 				unit.failures = 0;
-				if (boundary === null) walk.index += 1;
+				if (boundary === null) unit.done = true;
 				else unit.after = boundary;
 			} else {
 				const boundary = await store.snapshotWindowBoundary(
 					unit.billingAccountId,
 					unit.after,
 					unit.rows,
+					cutoffAt,
 				);
 				const w = await store.dryRunSnapshots(
 					unit.billingAccountId,
 					unit.after,
 					boundary ?? WALK_END,
+					cutoffAt,
 				);
 				addGroups(walk, unit.billingAccountId, w.groups);
 				walk.keptSnapshotsFill += w.keptFill;
@@ -273,32 +302,32 @@ export async function advanceDryRunWalk(
 				walk.keptSnapshotsRun += w.keptRun;
 				walk.windows += 1;
 				unit.failures = 0;
-				if (boundary === null) walk.index += 1;
+				if (boundary === null) unit.done = true;
 				else unit.after = boundary;
 			}
 		} catch (err: unknown) {
 			unit.failures += 1;
-			unit.rows = Math.max(
-				DRY_RUN_MIN_WINDOW_ROWS,
-				Math.floor(unit.rows / 2),
-			);
+			unit.rows = Math.max(DRY_RUN_MIN_WINDOW_ROWS, Math.floor(unit.rows / 2));
 			if (unit.failures >= DRY_RUN_UNIT_FAILURES) {
-				walk.failures += 1;
+				unit.failed = true;
+				unit.failures = 0;
 				walk.failedCode ??= errorCode(err);
-				walk.index += 1;
 			}
 		}
 	}
 }
 
 export interface DryRunSummary {
-	/** True only when every unit finished and none was dropped. */
+	/** True only when every unit finished; a failed unit keeps the walk incomplete. */
 	complete: boolean;
 	unitsDone: number;
 	unitsTotal: number;
 	windows: number;
-	failures: number;
+	/** Units that failed this tick and retry on the next. */
+	failedUnits: number;
 	failedCode: string | null;
+	/** The age cutoff frozen at the walk's start. */
+	cutoff: string | null;
 	eligibleRuns: number;
 	keptRunsStatus: number;
 	keptRunsReferenced: number;
@@ -337,12 +366,13 @@ export function summarizeDryRunWalk(walk: DryRunWalk): DryRunSummary {
 		0,
 	);
 	return {
-		complete: isWalkDone(walk) && walk.failures === 0,
-		unitsDone: Math.min(walk.index, walk.units?.length ?? 0),
+		complete: isWalkDone(walk),
+		unitsDone: walk.units?.filter((u) => u.done).length ?? 0,
 		unitsTotal: walk.units?.length ?? 0,
 		windows: walk.windows,
-		failures: walk.failures,
+		failedUnits: walk.units?.filter((u) => u.failed).length ?? 0,
 		failedCode: walk.failedCode,
+		cutoff: walk.cutoff,
 		eligibleRuns: walk.eligibleRuns,
 		keptRunsStatus: walk.keptRunsStatus,
 		keptRunsReferenced: walk.keptRunsReferenced,

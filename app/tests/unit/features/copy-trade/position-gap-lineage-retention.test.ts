@@ -122,6 +122,10 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			const rows = take(snapshotBacklog, account, limit);
 			return { rows, bytes: rows * 1_000_000 };
 		},
+		async walkCutoff() {
+			calls.push("walkCutoff");
+			return "2026-12-06 00:00:00+00";
+		},
 		async runWindowBoundary(_target, after) {
 			calls.push(`runWindowBoundary:${after}`);
 			return options.runWindows?.[after] ?? null;

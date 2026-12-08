@@ -147,10 +147,10 @@ function runIsNewest(alias: string): SQL {
  * run of its (account, target). Probes: actions `poly_position_gap_actions_run_idx (run_id, ...)`,
  * cohorts `poly_position_gap_cohorts_created_run_idx (created_run_id)`, newest above.
  */
-export function runIsExpired(alias: string): SQL {
+export function runIsExpired(alias: string, at: SQL = cutoff): SQL {
 	const r = sql.raw(alias);
 	return sql`(
-      ${r}.started_at < ${cutoff}
+      ${r}.started_at < ${at}
       AND ${r}.status IN ${FINISHED}
       AND NOT ${runIsReferenced(alias)}
       AND NOT ${runIsNewest(alias)}
@@ -209,13 +209,17 @@ function snapshotHasPlacedOrErrorDecision(alias: string): SQL {
  * still present blocks the delete). Dry run: only a run that would be kept, because expired
  * runs are still present while nothing deletes them.
  */
-function snapshotHasPinningRun(alias: string, simulateRunDeletion: boolean): SQL {
+function snapshotHasPinningRun(
+	alias: string,
+	simulateRunDeletion: boolean,
+	at: SQL = cutoff,
+): SQL {
 	const s = sql.raw(alias);
 	return sql`EXISTS (
         SELECT 1 FROM poly_position_gap_runs k
         WHERE k.billing_account_id = ${s}.billing_account_id
           AND k.input_snapshot_id = ${s}.input_snapshot_id
-          ${simulateRunDeletion ? sql`AND NOT ${runIsExpired("k")}` : sql``}
+          ${simulateRunDeletion ? sql`AND NOT ${runIsExpired("k", at)}` : sql``}
       )`;
 }
 
@@ -223,11 +227,12 @@ function snapshotHasPinningRun(alias: string, simulateRunDeletion: boolean): SQL
 export function snapshotIsUnreferenced(
 	alias: string,
 	simulateRunDeletion: boolean,
+	at: SQL = cutoff,
 ): SQL {
 	const s = sql.raw(alias);
 	return sql`(
-      ${s}.created_at < ${cutoff}
-      AND NOT ${snapshotHasPinningRun(alias, simulateRunDeletion)}
+      ${s}.created_at < ${at}
+      AND NOT ${snapshotHasPinningRun(alias, simulateRunDeletion, at)}
       AND NOT ${snapshotHasFill(alias)}
       AND NOT ${snapshotHasPlacedOrErrorDecision(alias)}
     )`;
@@ -261,12 +266,19 @@ export function pruneSnapshotsStatement(
   SELECT count(*)::int AS n, COALESCE(sum(bytes), 0)::bigint AS bytes FROM deleted`;
 }
 
+/** The walk's frozen cutoff as SQL; without one the statement uses `now()` (tests, EXPLAIN). */
+function frozenCutoff(cutoffAt: string | null | undefined): SQL {
+	return cutoffAt ? sql`${cutoffAt}::timestamptz` : cutoff;
+}
+
 export function dryRunRunsStatement(
 	billingAccountId: string,
 	targetId: string,
 	after: string = BEGINNING,
 	upTo: string = END,
+	cutoffAt?: string | null,
 ): SQL {
+	const at = frozenCutoff(cutoffAt);
 	return sql`WITH aged AS (
       SELECT r.status IN ${FINISHED} AS finished,
         ${runIsReferenced("r")} AS referenced,
@@ -274,7 +286,7 @@ export function dryRunRunsStatement(
       FROM poly_position_gap_runs r
       WHERE r.billing_account_id = ${billingAccountId}
         AND r.target_id = ${targetId}::uuid
-        AND r.started_at < ${cutoff}
+        AND r.started_at < ${at}
         AND r.started_at > ${after}::timestamptz
         AND r.started_at <= ${upTo}::timestamptz
     )
@@ -296,11 +308,13 @@ export function runWindowBoundaryStatement(
 	targetId: string,
 	after: string,
 	rows: number = DRY_RUN_WINDOW_ROWS,
+	cutoffAt?: string | null,
 ): SQL {
+	const at = frozenCutoff(cutoffAt);
 	return sql`SELECT r.started_at::text AS boundary FROM poly_position_gap_runs r
     WHERE r.billing_account_id = ${billingAccountId}
       AND r.target_id = ${targetId}::uuid
-      AND r.started_at < ${cutoff}
+      AND r.started_at < ${at}
       AND r.started_at > ${after}::timestamptz
     ORDER BY r.started_at
     OFFSET ${rows - 1}::int LIMIT 1`;
@@ -317,15 +331,17 @@ export function dryRunSnapshotsStatement(
 	billingAccountId: string,
 	after: string = BEGINNING,
 	upTo: string = END,
+	cutoffAt?: string | null,
 ): SQL {
+	const at = frozenCutoff(cutoffAt);
 	return sql`WITH win AS (
       SELECT s.algorithm_id, s.input_contract_version,
         (pg_column_size(s.canonical_input) + pg_column_size(s.quality))::bigint AS bytes,
         date_trunc('hour', s.created_at) AS hour,
-        s.created_at < ${cutoff} AS aged,
-        CASE WHEN s.created_at < ${cutoff} THEN ${snapshotHasFill("s")} ELSE false END AS has_fill,
-        CASE WHEN s.created_at < ${cutoff} THEN ${snapshotHasPlacedOrErrorDecision("s")} ELSE false END AS has_decision,
-        CASE WHEN s.created_at < ${cutoff} THEN ${snapshotHasPinningRun("s", true)} ELSE false END AS has_kept_run
+        s.created_at < ${at} AS aged,
+        CASE WHEN s.created_at < ${at} THEN ${snapshotHasFill("s")} ELSE false END AS has_fill,
+        CASE WHEN s.created_at < ${at} THEN ${snapshotHasPlacedOrErrorDecision("s")} ELSE false END AS has_decision,
+        CASE WHEN s.created_at < ${at} THEN ${snapshotHasPinningRun("s", true, at)} ELSE false END AS has_kept_run
       FROM poly_algorithm_input_snapshots s
       WHERE s.billing_account_id = ${billingAccountId}
         AND s.created_at > ${after}::timestamptz
@@ -366,6 +382,11 @@ export function snapshotWindowBoundaryStatement(
       ORDER BY s.created_at
       OFFSET ${rows - 1}::int LIMIT 1
     ) edge`;
+}
+
+/** The cutoff a walk freezes at its start, as microsecond-exact text. */
+export function walkCutoffStatement(): SQL {
+	return sql`SELECT (${cutoff})::text AS cutoff`;
 }
 
 export function maxWalSizeStatement(): SQL {
@@ -490,24 +511,30 @@ export function createLineageRetentionStore(
 		async pruneSnapshots(billingAccountId, limit) {
 			return sized(await run(pruneSnapshotsStatement(billingAccountId, limit)));
 		},
-		async runWindowBoundary(target, after, rows) {
+		async walkCutoff() {
+			const [row] = await run(walkCutoffStatement());
+			return String(row?.cutoff);
+		},
+		async runWindowBoundary(target, after, rows, cutoffAt) {
 			const [row] = await run(
 				runWindowBoundaryStatement(
 					target.billingAccountId,
 					target.targetId,
 					after,
 					rows,
+					cutoffAt,
 				),
 			);
 			return row?.boundary === undefined ? null : String(row.boundary);
 		},
-		async dryRunRuns(target, after, upTo) {
+		async dryRunRuns(target, after, upTo, cutoffAt) {
 			const [row] = await run(
 				dryRunRunsStatement(
 					target.billingAccountId,
 					target.targetId,
 					after,
 					upTo,
+					cutoffAt,
 				),
 			);
 			return {
@@ -517,15 +544,15 @@ export function createLineageRetentionStore(
 				keptNewest: Number(row?.kept_newest ?? 0),
 			};
 		},
-		async snapshotWindowBoundary(billingAccountId, after, rows) {
+		async snapshotWindowBoundary(billingAccountId, after, rows, _cutoffAt) {
 			const [row] = await run(
 				snapshotWindowBoundaryStatement(billingAccountId, after, rows),
 			);
 			return row?.boundary === undefined ? null : String(row.boundary);
 		},
-		async dryRunSnapshots(billingAccountId, after, upTo) {
+		async dryRunSnapshots(billingAccountId, after, upTo, cutoffAt) {
 			const rows = await run(
-				dryRunSnapshotsStatement(billingAccountId, after, upTo),
+				dryRunSnapshotsStatement(billingAccountId, after, upTo, cutoffAt),
 			);
 			return {
 				groups: rows.map((r) => ({
@@ -702,7 +729,8 @@ export async function pruneUnreferencedPositionGapLineage(
 			if (walk.units === null) {
 				const targets = await deps.store.runTargets();
 				const accounts = await deps.store.snapshotAccounts();
-				startDryRunWalk(walk, targets, accounts, now());
+				const frozen = await deps.store.walkCutoff();
+				startDryRunWalk(walk, targets, accounts, now(), frozen);
 				result.targetsSeen = targets.length;
 				result.accountsSeen = accounts.length;
 			}
@@ -827,6 +855,8 @@ export async function runPositionGapLineageRetentionTick(
 				event: EVENT_NAMES.POLY_DB_RETENTION_DRY_RUN,
 				...common,
 				complete: d.complete,
+				failed_units: d.failedUnits,
+				cutoff: d.cutoff,
 				units_done: d.unitsDone,
 				units_total: d.unitsTotal,
 				windows: d.windows,
@@ -857,15 +887,15 @@ export async function runPositionGapLineageRetentionTick(
 			},
 			"position-gap lineage retention dry run: rows and bytes a delete would remove",
 		);
-		if (d.failures > 0) {
+		if (d.failedUnits > 0) {
 			deps.logger.warn(
 				{
 					event: EVENT_NAMES.POLY_DB_RETENTION_FAILED,
 					...common,
 					code: d.failedCode,
-					failures: d.failures,
+					failures: d.failedUnits,
 				},
-				"position-gap lineage retention dry-run unit dropped after repeated failures",
+				"position-gap lineage retention dry-run unit failed; the next tick retries it",
 			);
 		}
 	} else {

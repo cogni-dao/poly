@@ -398,7 +398,14 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			windowRows: number,
 		) => {
 			const walk = newDryRunWalk();
-			startDryRunWalk(walk, targets, accounts, Date.now(), windowRows);
+			startDryRunWalk(
+				walk,
+				targets,
+				accounts,
+				Date.now(),
+				await store.walkCutoff(),
+				windowRows,
+			);
 			await advanceDryRunWalk(store, walk, never);
 			return summarizeDryRunWalk(walk);
 		};

@@ -29,6 +29,8 @@ import {
 	summarizeDryRunWalk,
 } from "@/features/copy-trade/position-gap-lineage-dry-run";
 
+const CUTOFF = "2026-12-06 00:00:00+00";
+
 const GROUP = (rows: number, bytes: number, hours: number) => ({
 	algorithmId: "poly.copy-mirror.position-gap",
 	contractVersion: "v2",
@@ -49,6 +51,9 @@ function store(options: {
 	return {
 		sizes,
 		store: {
+			async walkCutoff() {
+				return CUTOFF;
+			},
 			async runWindowBoundary() {
 				return null;
 			},
@@ -84,7 +89,7 @@ describe("dry-run walk", () => {
 	it("adds exact rows, bytes and hour buckets across windows and finishes complete", async () => {
 		const { store: s } = store({ edges: { "-infinity": "a", a: "b" } });
 		const walk = newDryRunWalk();
-		startDryRunWalk(walk, [], ["acct"], 0, 1_000);
+		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF, 1_000);
 		await advanceDryRunWalk(s, walk, () => false);
 		const summary = summarizeDryRunWalk(walk);
 		expect(summary).toMatchObject({
@@ -108,11 +113,11 @@ describe("dry-run walk", () => {
 	it("resumes where a tick stopped and ends with the same totals as one pass", async () => {
 		const edges = { "-infinity": "a", a: "b" };
 		const oneShot = newDryRunWalk();
-		startDryRunWalk(oneShot, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0);
+		startDryRunWalk(oneShot, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0, CUTOFF);
 		await advanceDryRunWalk(store({ edges }).store, oneShot, () => false);
 
 		const stepped = newDryRunWalk();
-		startDryRunWalk(stepped, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0);
+		startDryRunWalk(stepped, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0, CUTOFF);
 		const s = store({ edges }).store;
 		let budget = 1;
 		let ticks = 0;
@@ -132,37 +137,70 @@ describe("dry-run walk", () => {
 			snapshotFailures: [timeout(), timeout()],
 		});
 		const walk = newDryRunWalk();
-		startDryRunWalk(walk, [], ["acct"], 0, 1_000);
+		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF, 1_000);
 		await advanceDryRunWalk(s, walk, () => false);
 		expect(sizes).toEqual([1_000, 500, 250]);
 		expect(summarizeDryRunWalk(walk).complete).toBe(true);
 		expect(DRY_RUN_MIN_WINDOW_ROWS).toBe(100);
 	});
 
-	it("drops a unit after three failures in a row and reports the walk incomplete", async () => {
+	it("stops a unit after three failures, finishes the others, and retries it next tick", async () => {
 		const { store: s } = store({
 			snapshotFailures: [timeout(), timeout(), timeout()],
 		});
 		const walk = newDryRunWalk();
-		startDryRunWalk(walk, [{ billingAccountId: "acct", targetId: "t" }], ["acct", "acct-2"], 0);
+		startDryRunWalk(
+			walk,
+			[{ billingAccountId: "acct", targetId: "t" }],
+			["acct", "acct-2"],
+			0,
+			CUTOFF,
+		);
 		await advanceDryRunWalk(s, walk, () => false);
-		const summary = summarizeDryRunWalk(walk);
-		expect(summary).toMatchObject({
+		const first = summarizeDryRunWalk(walk);
+		expect(first).toMatchObject({
 			complete: false,
-			failures: 1,
+			failedUnits: 1,
 			failedCode: "57014",
-			unitsDone: 3,
+			unitsDone: 2,
 			unitsTotal: 3,
+			cutoff: CUTOFF,
 		});
-		// The second account still counted.
-		expect(summary.eligibleSnapshots).toBe(9);
-		expect(summary.eligibleRuns).toBe(2);
+		// The other account and the run unit still counted.
+		expect(first.eligibleSnapshots).toBe(9);
+		expect(first.eligibleRuns).toBe(2);
+		// The next tick retries the failed unit from its position and completes the walk.
+		await advanceDryRunWalk(s, walk, () => false);
+		const second = summarizeDryRunWalk(walk);
+		expect(second).toMatchObject({ complete: true, failedUnits: 0, unitsDone: 3 });
+		expect(second.eligibleSnapshots).toBe(18);
+	});
+
+	it("passes the walk's frozen cutoff to every window", async () => {
+		const seen: string[] = [];
+		const base = store({ edges: { "-infinity": "a" } }).store;
+		const spy: DryRunStore = {
+			...base,
+			async snapshotWindowBoundary(a, b, c, cutoffAt) {
+				seen.push(cutoffAt);
+				return base.snapshotWindowBoundary(a, b, c, cutoffAt);
+			},
+			async dryRunSnapshots(a, b, c, cutoffAt) {
+				seen.push(cutoffAt);
+				return base.dryRunSnapshots(a, b, c, cutoffAt);
+			},
+		};
+		const walk = newDryRunWalk();
+		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF);
+		await advanceDryRunWalk(spy, walk, () => false);
+		expect(seen.length).toBeGreaterThan(2);
+		expect(new Set(seen)).toEqual(new Set([CUTOFF]));
 	});
 
 	it("is not complete before it starts or while units remain", () => {
 		const walk = newDryRunWalk();
 		expect(summarizeDryRunWalk(walk).complete).toBe(false);
-		startDryRunWalk(walk, [], ["acct"], 0);
+		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF);
 		expect(summarizeDryRunWalk(walk)).toMatchObject({ complete: false, unitsDone: 0, unitsTotal: 1 });
 	});
 });
