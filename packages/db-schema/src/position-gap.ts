@@ -77,6 +77,13 @@ export const polyPositionGapRuns = pgTable(
 		targetSnapshot: jsonb("target_snapshot").$type<Record<string, unknown>>(),
 		/** Forward runs reference the canonical payload; legacy rows retain target_snapshot. */
 		inputSnapshotId: text("input_snapshot_id"),
+		/**
+		 * Per-run observations the input snapshot id does not hash: clock, venue
+		 * quotes, refresh stamps (task.1791071031). Replay joins this with the
+		 * snapshot's `canonical_input` to rebuild the exact planner input. Null on
+		 * rows written before contract `position-gap-book-input-v3`.
+		 */
+		runFacts: jsonb("run_facts").$type<Record<string, unknown>>(),
 		plannerVersion: text("planner_version"),
 		budgetUsdc: numeric("budget_usdc", { precision: 20, scale: 8 }).notNull(),
 		eligibleNetNavUsdc: numeric("eligible_net_nav_usdc", {

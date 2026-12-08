@@ -850,6 +850,7 @@ export function startPositionGapActor(
 			plan,
 			lineage: evaluation.lineage,
 			inputSnapshot: evaluation.inputSnapshot,
+			runFacts: evaluation.runFacts,
 			cohortCreations: cohortProjection.creations,
 			cohortReductions: cohortProjection.reductions,
 			cohortTiming,
@@ -1295,6 +1296,7 @@ export function startPositionGapActor(
 		plan: PositionGapBookPlanV1;
 		lineage: AlgorithmLineage;
 		inputSnapshot: AlgorithmInputSnapshot;
+		runFacts: unknown;
 		cohortCreations: ReturnType<typeof projectPositionGapCohorts>["creations"];
 		cohortReductions: ReturnType<
 			typeof projectPositionGapCohorts
@@ -1388,6 +1390,7 @@ export function startPositionGapActor(
 				value: input.snapshot as unknown as Record<string, unknown>,
 			},
 			inputSnapshot: input.inputSnapshot,
+			runFacts: (input.runFacts ?? null) as Record<string, unknown> | null,
 			plannerVersion: input.lineage.algorithm_version_id,
 			budgetUsdc: input.budgetUsdc,
 			eligibleNetNavUsdc: input.plan.eligibleNetNavUsdc,
@@ -1704,6 +1707,8 @@ export function startPositionGapActor(
 					target_id: deps.scope.targetId,
 					run_id: persisted.runId,
 					...input.lineage,
+					// task.1791071031: true when this run reused an existing snapshot row.
+					input_snapshot_reused: persisted.inputSnapshotReused,
 					trigger_reasons: input.triggerReasons,
 					fill_accounting_transitions: input.accountingTransitions,
 					outcome,

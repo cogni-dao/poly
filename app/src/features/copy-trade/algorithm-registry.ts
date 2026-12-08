@@ -27,6 +27,11 @@ import { z } from "zod";
 
 import { planMirrorFromFill } from "./plan-mirror";
 import { planPositionGapBook } from "./position-gap-v3/batch-plan";
+import {
+	joinPositionGapInput,
+	POSITION_GAP_INPUT_CONTRACT_V3,
+	splitPositionGapInput,
+} from "./position-gap-v3/input-split";
 import type {
 	PositionGapBookInputV1,
 	PositionGapBookPlanV1,
@@ -91,6 +96,12 @@ export type CanonicalAlgorithmDecision = Readonly<{
 export type AlgorithmEvaluation = Readonly<{
 	lineage: AlgorithmLineage;
 	inputSnapshot: AlgorithmInputSnapshot;
+	/**
+	 * Per-run observations (clock, quotes, refresh stamps) that the input id does
+	 * not hash. `null` when the family hashes its whole input. Replay rebuilds the
+	 * planner input with the definition's `joinInput(canonical_input, runFacts)`.
+	 */
+	runFacts: unknown;
 	decision: CanonicalAlgorithmDecision;
 }>;
 
@@ -115,6 +126,14 @@ export interface AlgorithmDefinition<TInput, TConfig> {
 	parseInput(value: unknown): ParseResult<TInput>;
 	parseConfig(value: unknown): ParseResult<TConfig>;
 	decide(input: TInput, config: TConfig): CanonicalAlgorithmDecision;
+	/**
+	 * Optional. Splits a validated input into hashed decision facts and per-run
+	 * facts. Both or neither of `splitInput` and `joinInput` must exist.
+	 * `decide` always receives `joinInput(facts, runFacts)`, so a replay that joins
+	 * stored facts reads the same bytes as the run did.
+	 */
+	splitInput?(input: TInput): { facts: unknown; runFacts: unknown };
+	joinInput?(facts: unknown, runFacts: unknown): TInput;
 }
 
 type RegisteredAlgorithmDefinition = AlgorithmDefinition<unknown, unknown>;
@@ -375,11 +394,18 @@ const positionGapDefinition: AlgorithmDefinition<
 > = Object.freeze({
 	algorithmId: "poly.copy-mirror.position-gap",
 	codeVersion: "position-gap-v3/book-plan-v1",
-	inputContractVersion: "position-gap-book-input-v2",
+	inputContractVersion: POSITION_GAP_INPUT_CONTRACT_V3,
 	configSchemaVersion: "position-gap-config-v1",
 	parseInput: positionGapInputParser,
 	parseConfig: schemaParser(PositionGapConfigSchema),
 	decide: positionGapDecision,
+	splitInput: splitPositionGapInput,
+	joinInput(facts, runFacts) {
+		return joinPositionGapInput(
+			facts as Parameters<typeof joinPositionGapInput>[0],
+			runFacts as Parameters<typeof joinPositionGapInput>[1],
+		);
+	},
 });
 
 export const ALGORITHM_DEFINITIONS = Object.freeze({
@@ -457,8 +483,17 @@ export function evaluateAlgorithm(args: {
 			? parsedConfig.data
 			: { invalid_config_for: args.definition.algorithmId },
 	);
+	const split =
+		parsedInput.success &&
+		args.definition.splitInput &&
+		args.definition.joinInput
+			? args.definition.splitInput(parsedInput.data)
+			: null;
+	const runFacts = split ? split.runFacts : null;
 	const canonicalInput = parsedInput.success
-		? parsedInput.data
+		? split
+			? split.facts
+			: parsedInput.data
 		: { invalid_input_for: args.definition.algorithmId };
 	const inputSnapshotId = hashCanonical({
 		algorithm_id: args.definition.algorithmId,
@@ -498,6 +533,7 @@ export function evaluateAlgorithm(args: {
 		return {
 			lineage,
 			inputSnapshot,
+			runFacts,
 			decision: {
 				status: "blocked",
 				reason: "invalid_input",
@@ -509,13 +545,16 @@ export function evaluateAlgorithm(args: {
 	}
 	try {
 		const decision = args.definition.decide(
-			parsedInput.data,
+			split && args.definition.joinInput
+				? args.definition.joinInput(split.facts, split.runFacts)
+				: parsedInput.data,
 			parsedConfig.data,
 		);
 		if (decision.status === "blocked" && decision.reason === "invalid_input") {
 			return {
 				lineage,
 				inputSnapshot,
+				runFacts,
 				decision: {
 					status: "blocked",
 					reason: "invalid_input",
@@ -528,12 +567,14 @@ export function evaluateAlgorithm(args: {
 		return {
 			lineage,
 			inputSnapshot,
+			runFacts,
 			decision,
 		};
 	} catch {
 		return {
 			lineage,
 			inputSnapshot,
+			runFacts,
 			decision: {
 				status: "blocked",
 				reason: "invalid_input",
