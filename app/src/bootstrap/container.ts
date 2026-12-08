@@ -2486,6 +2486,9 @@ function createContainer(): Container {
 				// Service pool, not the service-read pool: that one is reserved for
 				// research reads (poly-db-storage-telemetry).
 				db: serviceDb as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
+				labelKeyCensus: (
+					await import("@/adapters/server/db/label-key-census")
+				).sampleLabelKeyCensus,
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
 			});
