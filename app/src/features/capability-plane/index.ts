@@ -36,6 +36,8 @@ export {
   copySetupExtra,
   copyTradeOrdersAccountReadHandler,
   copyTradeOrdersExtra,
+  createRecentAttemptsBinding,
+  createRecentAttemptsOwnerBinding,
   recentAttemptsAccountReadHandler,
   recentAttemptsOwnerAccountReadHandler,
   recentAttemptsExtra,

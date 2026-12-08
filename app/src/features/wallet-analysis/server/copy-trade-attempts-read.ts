@@ -54,7 +54,11 @@ import {
   type PolyAccountRecentAttemptsResponse,
   type PolyCopyTradeAttempt,
 } from "@cogni/poly-node-contracts";
-import { readPositionMetadata, positionMetadataRequestKey } from "./position-metadata-read";
+import {
+  type PositionMetadataReadDiagnostics,
+  positionMetadataRequestKey,
+  readPositionMetadata,
+} from "./position-metadata-read";
 import { type SQL, sql } from "drizzle-orm";
 
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
@@ -521,7 +525,8 @@ function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
 export async function getRecentAttemptsForAccount(
   tx: AgentGrantTransaction,
   rawQuery: PolyAccountRecentAttemptsQuery,
-  accountId: string
+  accountId: string,
+  diagnostics?: PositionMetadataReadDiagnostics
 ): Promise<PolyAccountRecentAttemptsResponse | null> {
   // ACCOUNT_IS_EXPLICIT — see the note in `copy-setup-read`. Overriding the
   // field here rather than threading a second parameter keeps the exported
@@ -578,7 +583,7 @@ export async function getRecentAttemptsForAccount(
   // limit+1 was fetched, so truncation is OBSERVED rather than inferred.
   const truncated = rawRows.length > limit;
   const page = rawRows.slice(0, limit);
-  const metadata = await readPositionMetadata({ db: tx, keys: page.map(row => ({ conditionId: (row.market_id ?? "").replace(/^prediction-market:polymarket:/, ""), tokenId: row.intended_token_id, walletAddress: row.target_wallet })), capturedAt });
+  const metadata = await readPositionMetadata({ db: tx, ...(diagnostics ? { diagnostics } : {}), keys: page.map(row => ({ conditionId: (row.market_id ?? "").replace(/^prediction-market:polymarket:/, ""), tokenId: row.intended_token_id, walletAddress: row.target_wallet })), capturedAt });
   for (const row of page) {
     const saved = metadata.get(positionMetadataRequestKey({ conditionId: (row.market_id ?? "").replace(/^prediction-market:polymarket:/, ""), tokenId: row.intended_token_id, walletAddress: row.target_wallet }) ?? "");
     if (saved) { row.market_title = saved.marketTitle ?? row.market_title; row.outcome_label = saved.availability === "conflict" ? null : saved.outcome ?? row.outcome_label; }

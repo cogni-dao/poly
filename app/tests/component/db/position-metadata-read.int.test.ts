@@ -331,10 +331,13 @@ describe("saved metadata publication and indexed exact identity reads", () => {
       db,
       keys: [{ conditionId: fieldCondition, tokenId, walletAddress: wallet }],
     });
+    // Fill rows carry labels only in `outcome` (task.1791071032): the data-api
+    // and paper writers never store a top-level title/eventTitle, so a fill's
+    // `title` and `eventTitle` here are ignored, not selected.
     expect(metadata.get(lookup(wallet, fieldCondition))).toMatchObject({
-      marketTitle: "Newer title only",
+      marketTitle: "Current title only",
       marketSlug: "snapshot-title-only",
-      eventTitle: "Older event",
+      eventTitle: null,
       eventSlug: "newer-event",
       outcome: "Older exact outcome",
     });
@@ -453,7 +456,8 @@ describe("saved metadata publication and indexed exact identity reads", () => {
     }
   });
 
-  it.each(["current", "snapshot", "fill", "outcome"] as const)(
+  // A fill `raw` never carries `oppositeAsset`, so it has no mapping to conflict.
+  it.each(["current", "snapshot", "outcome"] as const)(
     "preserves %s mapping conflicts through actual saved reader and assembly",
     async (source) => {
       const sourceIndex = ["current", "snapshot", "fill", "outcome"].indexOf(source);
@@ -781,7 +785,14 @@ describe("saved metadata publication and indexed exact identity reads", () => {
         await db.execute(sql`INSERT INTO poly_trader_fills
           (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
           SELECT id,'data-api',${randomUUID()},${condition},${token},'BUY',.4,10,4,${at(1)}::timestamptz,
-            '{"title":"Older exact title","eventTitle":"Older event","eventSlug":"older-event","slug":"older-market","outcome":"Older exact outcome"}'::jsonb
+            '{"outcome":"Older exact outcome"}'::jsonb
+          FROM poly_trader_wallets WHERE wallet_address=${ownWallet} AND kind='cogni_wallet'`);
+        // Fill raw carries only `outcome` (task.1791071032); the rest of the
+        // older labels come from the wallet's saved position snapshot.
+        await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+          (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
+          SELECT id,${condition},${token},10,4,6,.4,${randomUUID()},${at(1)}::timestamptz,
+            '{"title":"Older exact title","eventTitle":"Older event","eventSlug":"older-event","slug":"older-market"}'::jsonb
           FROM poly_trader_wallets WHERE wallet_address=${ownWallet} AND kind='cogni_wallet'`);
       }
       await db.execute(sql`INSERT INTO poly_trader_fills
@@ -859,13 +870,13 @@ describe("saved metadata publication and indexed exact identity reads", () => {
       (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
       SELECT w.id,${planCondition},CASE WHEN n<=80 THEN ${tokenId} ELSE 'unrelated-'||n END,
         1,.4,.5,.4,'plan-'||n,${at(15)}::timestamptz-(n||' seconds')::interval,
-        CASE WHEN n=80 THEN '{"outcome":"Deep saved label"}'::jsonb ELSE '{}'::jsonb END
+        CASE WHEN n=80 THEN '{"outcome":"Deep saved label","title":"Deep saved title"}'::jsonb ELSE '{}'::jsonb END
       FROM poly_trader_wallets w CROSS JOIN generate_series(1,5080) n WHERE w.wallet_address=${wallet}`);
     await db.execute(sql`INSERT INTO poly_trader_fills
       (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
       SELECT w.id,'data-api','plan-'||n,${planCondition},CASE WHEN n<=80 THEN ${tokenId} ELSE 'unrelated-'||n END,
         'BUY',.4,1,.4,${at(15)}::timestamptz-(n||' seconds')::interval,
-        CASE WHEN n=80 THEN '{"title":"Deep saved title"}'::jsonb ELSE '{}'::jsonb END
+        '{}'::jsonb
       FROM poly_trader_wallets w CROSS JOIN generate_series(1,5080) n WHERE w.wallet_address=${wallet}`);
     await db.execute(sql`ANALYZE poly_trader_position_snapshots`);
     await db.execute(sql`ANALYZE poly_trader_fills`);

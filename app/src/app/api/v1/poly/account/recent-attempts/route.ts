@@ -20,8 +20,7 @@ import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
   ACCOUNT_READ_TERMINAL_EVENTS,
   classifyRecentAttemptsError,
-  recentAttemptsAccountReadHandler,
-  recentAttemptsExtra,
+  createRecentAttemptsBinding,
 } from "@/features/capability-plane";
 
 export const dynamic = "force-dynamic";
@@ -36,8 +35,7 @@ export const GET = wrapRouteHandlerWithLogging(
     operation: polyAccountReadRecentAttemptsOperation,
     eventName:
       ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadRecentAttemptsOperation.id],
-    handler: recentAttemptsAccountReadHandler,
     classifyError: classifyRecentAttemptsError,
-    extra: recentAttemptsExtra,
+    createRequestBinding: createRecentAttemptsBinding,
   })
 );
