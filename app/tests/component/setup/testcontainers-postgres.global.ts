@@ -22,6 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
+import { PullPolicy } from "testcontainers";
 
 import { CORE_TEST_ENV } from "../../_fixtures/env/base-env";
 
@@ -82,6 +83,7 @@ export async function setup() {
   }
   // Start Postgres with provision.sh copied into the container
   const c = await new PostgreSqlContainer("postgres:15-alpine")
+    .withPullPolicy(PullPolicy.alwaysPull())
     .withCopyFilesToContainer([
       { source: PROVISION_SH, target: "/tmp/provision.sh" },
     ])
