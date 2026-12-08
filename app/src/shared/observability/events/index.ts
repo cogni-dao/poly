@@ -170,6 +170,9 @@ export const EVENT_NAMES = {
 	// Poly database storage telemetry (task.1791071027): the leader job's 10-minute catalog sample. sampled carries database_bytes, the top five relations and duration_ms; sample_failed carries an error code, never a message.
 	POLY_DB_STORAGE_SAMPLED: "poly.db_storage.sampled",
 	POLY_DB_STORAGE_SAMPLE_FAILED: "poly.db_storage.sample_failed",
+	// One sampled census per leadership (task.1791071032): per table and source, how many saved raw payloads carry each display-label key. Counts only; failed carries an error code.
+	POLY_DB_LABEL_KEY_CENSUS: "poly.db_storage.label_key_census",
+	POLY_DB_LABEL_KEY_CENSUS_FAILED: "poly.db_storage.label_key_census_failed",
 
 	// Production plan sampler (task.1791071032): EXPLAIN (ANALYZE, BUFFERS) summaries of the portfolio snapshot statements. No predicate, value or account id; failed carries an error code.
 	POLY_PROJECTION_PLAN_SAMPLED: "poly.projection_plan.sampled",
