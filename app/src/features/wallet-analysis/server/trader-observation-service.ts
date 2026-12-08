@@ -72,6 +72,8 @@ import { and, eq, exists, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pLimit from "p-limit";
+import type { SQL } from "drizzle-orm";
+import type { WithSelectorConnection } from "@/ports/selector-timing.port";
 import { recoverEconomicObservations, type EconomicSettlementReader } from "./economic-observation-recovery";
 import {
   currentPositionPayloadChanged,
@@ -165,6 +167,7 @@ export type TenantTradingAddressReader = () => Promise<readonly string[]>;
 
 export interface TraderObservationTickDeps {
   db: Db;
+  withSelectorConnection?: WithSelectorConnection<SQL> | undefined;
   client: PolymarketDataApiClient;
   userPnlClient?: PolymarketUserPnlClient;
   /**
@@ -647,6 +650,7 @@ export async function runTraderObservationTick(
     try {
       const hydration = await hydrateCopyTargetPositions({
         db: deps.db,
+        withSelectorConnection: deps.withSelectorConnection,
         client: deps.client,
         logger: log,
         ...(deps.signal === undefined ? {} : { signal: deps.signal }),

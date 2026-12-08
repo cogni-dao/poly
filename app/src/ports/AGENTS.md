@@ -54,6 +54,7 @@ Does NOT re-export packages with `node:` transitive dependencies.
 - ThreadPersistencePort, ThreadConflictError, ThreadSummary
 - OperatorWalletPort
 - PolyWalletResetStatePort (RLS-scoped reset preconditions + target quiesce)
+- `selector-timing.port.ts`: generic `WithSelectorConnection<Query>` and `SelectorTiming` for request-local acquisition/query measurements.
 - IdentityBindingRepositoryPort, IdentityBindingTransactionPort
 - TreasurySettlementPort, TreasurySettlementOutcome
 - Types (ChargeReceiptParams, LlmCaller, BillingAccount, CreditLedgerEntry, etc.)

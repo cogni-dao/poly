@@ -133,6 +133,7 @@ import {
 	PlatformModelProvider,
 } from "@/adapters/server/ai/providers";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
+import { createSelectorConnectionScope } from "@/adapters/server/db/selector-timing";
 import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
 import { DoltgresPolyWorkItemAdapter } from "@/adapters/server/db/doltgres/work-items-adapter";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
@@ -2082,6 +2083,7 @@ function createContainer(): Container {
 				"@/features/wallet-analysis/server/wallet-balance-snapshot-service"
 			);
 			const traderObservationStop = startTraderObservationJob({
+				withSelectorConnection: createSelectorConnectionScope(serviceDb.$client),
 				db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 					Record<string, unknown>
 				>,
