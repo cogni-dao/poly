@@ -14,11 +14,17 @@
  * @public
  */
 
-import type { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+  POLYGON_POLYMARKET_POSITION_MANAGER,
+  type PolymarketDataApiClient,
+} from "@cogni/poly-market-provider/adapters/polymarket";
+import { encodeAbiParameters } from "viem";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PositionObservationBudget, PositionObservationController } from "@/features/wallet-analysis/server/position-observation-control";
 import { createPolygonPositionBalanceBatchReader } from "@/features/wallet-analysis/server/position-balance-authority";
 import {
   classifyMissingPositionsWithBalances,
+  createPositionLedgerSample,
   classifyMissingPositionBalances,
   fetchTraderPositionsPages,
   positionPageValueFloor,
@@ -50,6 +56,116 @@ afterEach(() => {
 });
 
 describe("omitted-position exact balance authority", () => {
+  it("admits each physical ledger RPC against the final allowance", async () => {
+    const budget = new PositionObservationBudget();
+    budget.chunkCount = 49;
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+        result: encodeAbiParameters([{ type: "uint256[]" }], [[0n]]) }));
+    });
+    vi.stubGlobal("fetch", fetch);
+    const result = await classifyMissingPositionsWithBalances({
+      walletAddress: REREAD_WALLET,
+      positions: [omittedRow(REREAD_CONDITION, "7"), omittedRow(REREAD_CONDITION, ((1n << 248n) | (2n << 104n) | 1n).toString())],
+      budget,
+      readPositionBalances: createPolygonPositionBalanceBatchReader({ rpcUrl: "https://polygon.invalid" }),
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(budget.chunkCount).toBe(50);
+    expect(result.reason).toBe("authority_unavailable");
+  });
+
+  it("keeps an omitted V2 position open when only PositionManager holds shares (bug.5081)", async () => {
+    const tokenId = ((1n << 248n) | (2n << 104n) | 1n).toString();
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      const held =
+        request.params[0].to.toLowerCase() ===
+        POLYGON_POLYMARKET_POSITION_MANAGER.toLowerCase();
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: request.id,
+          result: encodeAbiParameters(
+            [{ type: "uint256[]" }],
+            [[held ? 5_030_000n : 0n]],
+          ),
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetch);
+    const result = await classifyMissingPositionsWithBalances({
+      walletAddress: REREAD_WALLET,
+      positions: [omittedRow(REREAD_CONDITION, tokenId)],
+      readPositionBalances: createPolygonPositionBalanceBatchReader({
+        rpcUrl: "https://polygon.invalid",
+      }),
+    });
+    expect(result).toMatchObject({
+      reason: "authority_nonzero",
+      zeroCount: 0,
+      nonzeroCount: 1,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+
+  it("retries only the failed second ledger and charges all physical attempts", async () => {
+    const budget = new PositionObservationBudget(new PositionObservationController({ wait: async () => {}, random: () => 0 }));
+    let calls = 0;
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      calls += 1;
+      if (calls === 2) return new Response("unavailable", { status: 503 });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+        result: encodeAbiParameters([{ type: "uint256[]" }], [[0n]]) }));
+    });
+    vi.stubGlobal("fetch", fetch);
+    const result = await classifyMissingPositionsWithBalances({
+      walletAddress: REREAD_WALLET,
+      positions: [omittedRow(REREAD_CONDITION, "7"), omittedRow(REREAD_CONDITION, ((1n << 248n) | (2n << 104n) | 1n).toString())],
+      budget,
+      readPositionBalances: createPolygonPositionBalanceBatchReader({ rpcUrl: "https://polygon.invalid" }),
+    });
+    expect(result.reason).toBe("all_zero");
+    expect(budget.chunkCount).toBe(3);
+    expect(budget.retryCount).toBe(1);
+    const destinations = fetch.mock.calls.map((call) => JSON.parse(String(call[1]?.body)).params[0].to);
+    expect(destinations[1]).toBe(destinations[2]);
+    expect(destinations[0]).not.toBe(destinations[1]);
+  });
+
+  it("samples once, caps distinct IDs at fifty, and logs mismatches without blocking", async () => {
+    let resolve!: (rows: { tokenId: string; conditionId: string; module: string }[]) => void;
+    const listTokenModulesV2 = vi.fn((_ids: readonly string[], _params?: { signal?: AbortSignal | undefined; priority?: "non_trading" }) => new Promise<{ tokenId: string; conditionId: string; module: string }[]>((done) => { resolve = done; }));
+    const warn = vi.fn();
+    const logger = { warn } as unknown as import("@cogni/poly-market-provider").LoggerPort;
+    const budget = new PositionObservationBudget();
+    const sample = createPositionLedgerSample({ client: { listTokenModulesV2 }, budget, logger });
+    const positions = Array.from({ length: 100 }, (_, i) => ({ tokenId: String(i % 60) }));
+    expect(sample(positions)).toBeUndefined();
+    sample(positions);
+    expect(listTokenModulesV2).toHaveBeenCalledTimes(1);
+    expect(listTokenModulesV2.mock.calls[0]?.[0]).toHaveLength(50);
+    expect(listTokenModulesV2).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ priority: "non_trading" }));
+    expect(budget.dataApiCalls).toBe(1);
+    resolve([{ tokenId: "7", conditionId: REREAD_CONDITION, module: "binary" }]);
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: "poly.market_protocol.protocol_mismatch" }), expect.any(String)));
+  });
+
+  it("never retries a failed verification sample or changes authority", async () => {
+    const listTokenModulesV2 = vi.fn(async () => { throw new Error("sample unavailable"); });
+    const budget = new PositionObservationBudget();
+    const sample = createPositionLedgerSample({ client: { listTokenModulesV2 }, budget });
+    sample([{ tokenId: "7" }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    sample([{ tokenId: "8" }]);
+    expect(listTokenModulesV2).toHaveBeenCalledTimes(1);
+    expect(budget.retryCount).toBe(0);
+  });
+
   it("sends exactly one wire request on RPC failure instead of hidden transport retries", async () => {
     const fetch = vi.fn(
       async () => new Response("upstream unavailable", { status: 503 })
@@ -551,6 +667,68 @@ describe("omitted-position unfiltered re-read (bug.5059)", () => {
 });
 
 describe("transport timeout recovery and settlement", () => {
+  it.each([
+    { oversleep: 0, attempts: 2, reason: "all_zero", retries: 1 },
+    { oversleep: 1, attempts: 1, reason: "authority_unavailable", retries: 0 },
+  ])("rechecks admission after backoff with $oversleep ms timer delay", async ({ oversleep, attempts, reason, retries }) => {
+    const { PositionObservationBudget, PositionObservationController, PositionBalanceTransportError } =
+      await import("@/features/wallet-analysis/server/position-observation-control");
+    let clock = 1000;
+    const budget = new PositionObservationBudget(new PositionObservationController({
+      now: () => clock,
+      random: () => 0,
+      wait: async (ms) => { clock += ms + oversleep; },
+    }));
+    let calls = 0;
+    const read = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        clock += 4249;
+        throw new PositionBalanceTransportError();
+      }
+      return [0n];
+    });
+    const result = await classifyMissingPositionsWithBalances({
+      walletAddress: `0x${"a".repeat(40)}`,
+      positions: [omittedRow(REREAD_CONDITION, "7")],
+      readPositionBalances: read,
+      budget,
+    });
+    expect(result.reason).toBe(reason);
+    expect(read).toHaveBeenCalledTimes(attempts);
+    expect(budget.chunkCount).toBe(attempts);
+    expect(budget.retryCount).toBe(retries);
+  });
+
+  it.each([5000, 4500, 4250])(
+    "does not wait or charge a retry when failure at %ims leaves no room for backoff",
+    async (failureAt) => {
+      const { PositionObservationBudget, PositionObservationController, PositionBalanceTransportError } =
+        await import("@/features/wallet-analysis/server/position-observation-control");
+      let clock = 1000;
+      const wait = vi.fn(async (ms: number) => { clock += ms; });
+      const budget = new PositionObservationBudget(new PositionObservationController({
+        now: () => clock, wait, random: () => 0,
+      }));
+      const read = vi.fn(async () => {
+        clock += failureAt;
+        throw new PositionBalanceTransportError();
+      });
+      const result = await classifyMissingPositionsWithBalances({
+        walletAddress: `0x${"a".repeat(40)}`,
+        positions: [omittedRow(REREAD_CONDITION, "7")],
+        readPositionBalances: read,
+        budget,
+      });
+      expect(result.reason).toBe("authority_unavailable");
+      expect(clock).toBe(1000 + failureAt);
+      expect(wait).not.toHaveBeenCalled();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(budget.chunkCount).toBe(1);
+      expect(budget.retryCount).toBe(0);
+    }
+  );
+
   it("waits for the timed-out HTTP call to settle, then gives its one retry a fresh five-second signal", async () => {
     vi.useFakeTimers();
     const { PolymarketDataApiClient } = await import(

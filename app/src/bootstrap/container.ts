@@ -1076,7 +1076,7 @@ function createContainer(): Container {
 					"@/features/wallet-watch"
 				);
 				const {
-					POLYGON_CONDITIONAL_TOKENS,
+					readPolymarketPositionBalances,
 					POLYGON_PUSD,
 					POLYGON_USDC_E,
 					PolymarketDataApiClient,
@@ -1566,19 +1566,16 @@ function createContainer(): Container {
 									if (!Number.isSafeInteger(observedBlock)) {
 										throw new Error("local holding block exceeded safe integer range");
 									}
-									const balances =
-										tokenIds.length === 0
-											? []
-											: await chainPublicClient.readContract({
-													address: POLYGON_CONDITIONAL_TOKENS,
-													abi: ctfBalanceAbi,
-													functionName: "balanceOfBatch",
-													args: [
-														tokenIds.map(() => executor.funderAddress),
-														tokenIds.map((tokenId) => BigInt(tokenId)),
-													],
-													blockNumber: BigInt(observedBlock),
-												});
+									const balances = await readPolymarketPositionBalances({
+										tokenIds,
+										readBatch: (ledger, ids) => chainPublicClient.readContract({
+											address: ledger,
+											abi: ctfBalanceAbi,
+											functionName: "balanceOfBatch",
+											args: [ids.map(() => executor.funderAddress), ids],
+											blockNumber: BigInt(observedBlock),
+										}),
+									});
 									if (balances.length !== tokenIds.length) {
 										throw new Error("local holding balance tuple was incomplete");
 									}

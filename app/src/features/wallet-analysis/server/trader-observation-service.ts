@@ -64,6 +64,9 @@ import type {
 } from "@cogni/poly-market-provider";
 import {
   createPolymarketActivitySource,
+  ledgerAddressFromPositionId,
+  findLedgerMismatches,
+  POLYMARKET_MARKET_PROTOCOL_EVENTS,
   type PolymarketDataApiClient,
   type PolymarketUserPnlClient,
   type PolymarketUserPosition,
@@ -1353,6 +1356,29 @@ async function observePositionsNow(deps: {
   return admitted.value;
 }
 
+/** One best-effort non-trading sample per closure run, never awaited by chain authority. */
+export function createPositionLedgerSample(input: {
+  client: Pick<PolymarketDataApiClient, "listTokenModulesV2">;
+  budget: PositionObservationBudget;
+  logger?: LoggerPort | undefined;
+  signal?: AbortSignal | undefined;
+}): (positions: readonly Pick<MissingCurrentPosition, "tokenId">[]) => void {
+  let sampled = false;
+  return (positions) => {
+    if (sampled || positions.length === 0) return;
+    sampled = true;
+    const ids = [...new Set(positions.map((position) => position.tokenId))].slice(0, 50);
+    // No retry: the separate verification contract allows at most one call.
+    void input.budget.call("data_api", () => input.client.listTokenModulesV2(ids, {
+      signal: input.signal, priority: "non_trading",
+    }), input.signal, false).then((rows) => {
+      for (const mismatch of findLedgerMismatches(rows)) {
+        input.logger?.warn({ event: POLYMARKET_MARKET_PROTOCOL_EVENTS.protocolMismatch, ...mismatch }, "position ledger sample disagrees with ID layout");
+      }
+    }).catch(() => { /* A missing sample never changes chain authority. */ });
+  };
+}
+
 async function observePositionsSerialized(deps: {
   db: Db;
   client: PolymarketDataApiClient;
@@ -1371,6 +1397,7 @@ async function observePositionsSerialized(deps: {
   const startedAt = Date.now();
   // One budget spans both cohorts AND superseded generation retries.
   const authorityBudget = deps.budget;
+  const sampleLedger = createPositionLedgerSample({ client: deps.client, budget: deps.budget, logger: deps.logger, signal: deps.signal });
   let lastPositions: PolymarketUserPosition[] = [];
   let lastOmissionCount = 0;
   let lastPages = 0;
@@ -1551,6 +1578,7 @@ async function observePositionsSerialized(deps: {
     const authority = await classifyMissingPositionsWithBalances({
       walletAddress: deps.wallet.walletAddress,
       positions: omitted,
+      onAttemptChunk: sampleLedger,
       stopOnNonzero: true,
       budget: authorityBudget,
       readPositionBalances: deps.readPositionBalances,
@@ -1622,6 +1650,7 @@ async function observePositionsSerialized(deps: {
       signal: deps.signal,
       budget: authorityBudget,
       onAttemptChunk: (chunk) => {
+        sampleLedger(chunk);
         const last = chunk.at(-1);
         if (last)
           terminalResume = JSON.stringify([last.conditionId, last.tokenId]);
@@ -2121,50 +2150,53 @@ export async function classifyMissingPositionsWithBalances(input: {
   let zeroCount = 0;
   let nonzeroCount = 0;
   let chunkCount = 0;
-  const chunks = Math.ceil(
-    input.positions.length / POSITION_BALANCE_CHUNK_SIZE
-  );
-  if (chunks > POSITION_BALANCE_MAX_CHUNKS) {
+  if (input.positions.length > POSITION_BALANCE_MAX_CHUNKS * POSITION_BALANCE_CHUNK_SIZE) {
     return emptyAuthorityResult("authority_malformed");
   }
-  for (let offset = 0; offset < input.positions.length; offset += POSITION_BALANCE_CHUNK_SIZE) {
-    input.signal?.throwIfAborted();
-    const elapsed = now() - budget.startedAt;
-    const remainingTotal = POSITION_BALANCE_TOTAL_TIMEOUT_MS - elapsed;
-    if (
-      remainingTotal <= 0 ||
-      budget.chunkCount >= POSITION_BALANCE_MAX_CHUNKS
-    ) {
-      return {
-        reason: "authority_unavailable",
-        classifiedCount,
-        zeroCount,
-        nonzeroCount,
-        chunkCount,
-      };
+  // Admit one ledger per operation: a mixed reader can start two physical
+  // requests, and retrying it would repeat an already successful ledger.
+  const chunks: MissingCurrentPosition[][] = [];
+  let previousLedger: string | undefined;
+  for (const position of input.positions) {
+    const ledger = ledgerAddressFromPositionId(position.tokenId);
+    if (ledger === null) return emptyAuthorityResult("authority_malformed");
+    let chunk = chunks.at(-1);
+    // Contiguous runs retain terminal cursor order, including partial failure.
+    if (!chunk || ledger !== previousLedger || chunk.length >= POSITION_BALANCE_CHUNK_SIZE) {
+      chunk = [];
+      chunks.push(chunk);
     }
-    const chunk = input.positions.slice(
-      offset,
-      offset + POSITION_BALANCE_CHUNK_SIZE
-    );
+    chunk.push(position);
+    previousLedger = ledger;
+  }
+  for (const chunk of chunks) {
+    input.signal?.throwIfAborted();
+    const remainingTotal = POSITION_BALANCE_TOTAL_TIMEOUT_MS - (now() - budget.startedAt);
+    if (remainingTotal <= 0 || budget.chunkCount >= POSITION_BALANCE_MAX_CHUNKS) {
+      return { reason: "authority_unavailable", classifiedCount, zeroCount, nonzeroCount, chunkCount };
+    }
+    // A retry shares the same five-second chunk lifetime.
+    const chunkDeadline = now() + Math.min(POSITION_BALANCE_CHUNK_TIMEOUT_MS, remainingTotal);
     let balances: readonly bigint[];
     try {
       input.onAttemptChunk?.(chunk);
-      const read = () =>
-        readBalanceChunkWithDeadline({
+      const read = () => {
+        if (now() >= chunkDeadline) throw new PositionBalanceTransportError("position authority chunk deadline exhausted");
+        return readBalanceChunkWithDeadline({
           read: readPositionBalances,
           walletAddress: input.walletAddress,
           tokenIds: chunk.map((position) => position.tokenId),
           timeoutMs: Math.min(
-            POSITION_BALANCE_CHUNK_TIMEOUT_MS,
+            Math.max(0, chunkDeadline - now()),
             POSITION_BALANCE_TOTAL_TIMEOUT_MS - (now() - budget.startedAt)
           ),
           parentSignal: input.signal,
         });
+      };
       if (budget instanceof PositionObservationBudget) {
         const before = budget.chunkCount;
         try {
-          balances = await budget.call("authority", read, input.signal);
+          balances = await budget.call("authority", read, input.signal, true, chunkDeadline);
         } finally {
           chunkCount += budget.chunkCount - before;
         }

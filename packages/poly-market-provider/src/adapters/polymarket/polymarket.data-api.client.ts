@@ -110,8 +110,13 @@ const waiters: Array<() => void> = [];
  * threading `signal` through every fetch (task.5015) is defeated if the
  * limiter in front of those fetches ignores it.
  */
-async function acquireSlot(signal?: AbortSignal): Promise<void> {
+async function acquireSlot(signal?: AbortSignal, priority?: "non_trading"): Promise<void> {
   signal?.throwIfAborted();
+  // Optional verification never queues ahead of trading and leaves one slot
+  // reserved. It shares the same process-wide cap and 429 cooldown.
+  if (priority === "non_trading" && (inFlight > 0 || waiters.length > 0)) {
+    throw new Error("non-trading Data API allowance unavailable");
+  }
   if (inFlight < MAX_INFLIGHT) {
     inFlight += 1;
     return;
@@ -1022,7 +1027,7 @@ export class PolymarketDataApiClient {
    */
   async listTokenModulesV2(
     tokenIds: readonly string[],
-    params?: { signal?: AbortSignal | undefined }
+    params?: { signal?: AbortSignal | undefined; priority?: "non_trading" }
   ): Promise<
     Array<{ tokenId: string; conditionId: string; module: string }>
   > {
@@ -1043,7 +1048,7 @@ export class PolymarketDataApiClient {
     });
     const response = parseResponse(
       PolymarketTokensV2ResponseSchema,
-      await this.fetchJson(url, params?.signal),
+      await this.fetchJson(url, params?.signal, params?.priority),
       "/v2/tokens"
     );
     return response.data.map((row) => ({
@@ -1187,7 +1192,7 @@ export class PolymarketDataApiClient {
    * observation tick timing out) reject distinctly from timeouts so callers
    * can classify them.
    */
-  private async fetchJson(url: URL, signal?: AbortSignal): Promise<unknown> {
+  private async fetchJson(url: URL, signal?: AbortSignal, priority?: "non_trading"): Promise<unknown> {
     signal?.throwIfAborted();
     const remainingMs = cooldownUntilMs - Date.now();
     if (remainingMs > 0) {
@@ -1202,7 +1207,7 @@ export class PolymarketDataApiClient {
     let acquired = false;
     try {
       try {
-        await acquireSlot(controller.signal);
+        await acquireSlot(controller.signal, priority);
         acquired = true;
       } catch (err) {
         if (signal?.aborted) {

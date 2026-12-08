@@ -203,3 +203,4 @@ export {
   type UserPnlOutboundLogger,
   type UserPnlResultEvent,
 } from "./polymarket.user-pnl.client.js";
+export { readPolymarketPositionBalances } from "./polymarket.position-balances.js";
