@@ -40,8 +40,6 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
-	countEligibleRuns,
-	countEligibleSnapshots,
 	createLineageRetentionStore,
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
@@ -52,6 +50,12 @@ import {
 	pruneUnreferencedPositionGapLineage,
 	REQUIRED_RETENTION_INDEXES,
 } from "@/features/copy-trade/position-gap-lineage-retention";
+import {
+	advanceDryRunWalk,
+	newDryRunWalk,
+	startDryRunWalk,
+	summarizeDryRunWalk,
+} from "@/features/copy-trade/position-gap-lineage-dry-run";
 import { getRecentAttemptsForAccount } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
 import { billingAccounts, users } from "@/shared/db/schema";
 
@@ -388,66 +392,77 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 
 	it("dry_run counts exactly what delete would remove, says why the rest stays, and removes nothing", async () => {
 		const never = () => false;
-		// Window sizes 1, 2 and the default must agree: windows tile the aged rows exactly.
+		const walkOf = async (
+			targets: Array<{ billingAccountId: string; targetId: string }>,
+			accounts: string[],
+			windowRows: number,
+		) => {
+			const walk = newDryRunWalk();
+			startDryRunWalk(walk, targets, accounts, Date.now(), windowRows);
+			await advanceDryRunWalk(store, walk, never);
+			return summarizeDryRunWalk(walk);
+		};
+		const targetKey = { billingAccountId: account, targetId: target };
+		const soloKey = { billingAccountId: account, targetId: soloTarget };
+		// Window sizes 1, 2 and the default must agree: windows tile the rows exactly.
 		for (const windowRows of [1, 2, undefined]) {
-			const main = await countEligibleRuns(
-				store,
-				{ billingAccountId: account, targetId: target },
-				never,
-				windowRows,
-			);
-			expect(main.complete).toBe(true);
-			expect(main.counts).toEqual({
-				eligible: deletableRuns.length,
-				keptStatus: 3,
-				keptReferenced: 2,
-				keptNewest: 0,
+			const main = await walkOf([targetKey], [], windowRows ?? 1_000);
+			expect(main).toMatchObject({
+				complete: true,
+				eligibleRuns: deletableRuns.length,
+				keptRunsStatus: 3,
+				keptRunsReferenced: 2,
+				keptRunsNewest: 0,
 			});
-			const solo = await countEligibleRuns(
-				store,
-				{ billingAccountId: account, targetId: soloTarget },
-				never,
-				windowRows,
-			);
-			expect(solo.counts).toEqual({
-				eligible: 0,
-				keptStatus: 0,
-				keptReferenced: 0,
-				keptNewest: 1,
+			const solo = await walkOf([soloKey], [], windowRows ?? 1_000);
+			expect(solo).toMatchObject({
+				eligibleRuns: 0,
+				keptRunsStatus: 0,
+				keptRunsReferenced: 0,
+				keptRunsNewest: 1,
 			});
-			const snapshotsDry = await countEligibleSnapshots(
-				store,
-				account,
-				never,
-				windowRows,
-			);
-			expect(snapshotsDry.complete).toBe(true);
-			expect(snapshotsDry.counts).toEqual({
-				eligible: deletableSnapshots.length,
-				keptFill: 2,
-				keptDecision: 2,
-				keptRun: 7,
+			const snapshotsDry = await walkOf([], [account], windowRows ?? 1_000);
+			expect(snapshotsDry).toMatchObject({
+				complete: true,
+				eligibleSnapshots: deletableSnapshots.length,
+				totalSnapshots: Object.keys(snapshots).length,
+				keptSnapshotsFill: 2,
+				keptSnapshotsDecision: 2,
+				keptSnapshotsRun: 7,
+				// All three eligible rows were created in the same clock hour.
+				hourlyKeepRows: 1,
 			});
-			expect(snapshotsDry.estimatedBytes).toBeGreaterThan(0);
-			expect(
-				(await countEligibleSnapshots(store, otherAccount, never, windowRows))
-					.counts.eligible,
-			).toBe(1);
+			// Exact bytes: eligible bytes are part of, and less than, the total bytes.
+			expect(snapshotsDry.eligibleSnapshotBytes).toBeGreaterThan(0);
+			expect(snapshotsDry.totalSnapshotBytes).toBeGreaterThan(
+				snapshotsDry.eligibleSnapshotBytes,
+			);
+			expect(snapshotsDry.groups).toHaveLength(1);
+			expect(snapshotsDry.groups[0]).toMatchObject({
+				algorithmId: "poly.copy-mirror.position-gap",
+				contractVersion: "test",
+			});
+			const other = await walkOf([], [otherAccount], windowRows ?? 1_000);
+			expect(other.eligibleSnapshots).toBe(1);
 		}
 		expect(await store.maxWalSize()).toMatch(/\d/);
 
 		const result = await pruneUnreferencedPositionGapLineage({
 			store,
 			mode: "dry_run",
+			dryRunWalk: newDryRunWalk(),
 		});
 		expect(result.failedCode).toBeNull();
-		expect(result.eligibleRuns).toBeGreaterThanOrEqual(deletableRuns.length);
-		expect(result.eligibleSnapshots).toBeGreaterThanOrEqual(
+		expect(result.dryRun?.complete).toBe(true);
+		expect(result.dryRun?.eligibleRuns).toBeGreaterThanOrEqual(
+			deletableRuns.length,
+		);
+		expect(result.dryRun?.eligibleSnapshots).toBeGreaterThanOrEqual(
 			deletableSnapshots.length + 1,
 		);
-		expect(result.eligibleSnapshotBytes).toBeGreaterThan(0);
-		expect(result.keptRunsStatus).toBeGreaterThanOrEqual(3);
-		expect(result.keptSnapshotsRun).toBeGreaterThanOrEqual(7);
+		expect(result.dryRun?.eligibleSnapshotBytes).toBeGreaterThan(0);
+		expect(result.dryRun?.keptRunsStatus).toBeGreaterThanOrEqual(3);
+		expect(result.dryRun?.keptSnapshotsRun).toBeGreaterThanOrEqual(7);
 		expect(result.maxWalSize).not.toBeNull();
 		expect(result.runsDeleted + result.snapshotsDeleted).toBe(0);
 		expect(await runIdsLeft(target)).toHaveLength(10);
