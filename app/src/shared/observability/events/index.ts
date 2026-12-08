@@ -162,6 +162,10 @@ export const EVENT_NAMES = {
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 
+	// Poly database storage telemetry (task.1791071027): the leader job's 10-minute catalog sample. sampled carries database_bytes, the top five relations and duration_ms; sample_failed carries an error code, never a message.
+	POLY_DB_STORAGE_SAMPLED: "poly.db_storage.sampled",
+	POLY_DB_STORAGE_SAMPLE_FAILED: "poly.db_storage.sample_failed",
+
 	// Process health (bug.5520). One info line per 60s window: the max event-loop
 	// block is the direct signal for in-process sync work stalling every request.
 	PROCESS_EVENT_LOOP_DELAY: "process.event_loop_delay",
