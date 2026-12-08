@@ -574,7 +574,7 @@ export const polyCopyTradeDecisions = pgTable(
       ),
     // task.1791071033: the replay-sample key probe: "which target does this
     // input snapshot belong to", for skipped decisions too (the partial index
-    // above excludes them). Built CONCURRENTLY by the 0107 sidecar manifest.
+    // above excludes them). Built CONCURRENTLY by the sidecar manifest of its own migration.
     index("poly_copy_trade_decisions_snapshot_target_idx")
       .on(table.billingAccountId, table.inputSnapshotId)
       .where(sql`${table.inputSnapshotId} IS NOT NULL`),

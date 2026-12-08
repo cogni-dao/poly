@@ -34,6 +34,7 @@ import {
 import {
 	DRY_RUN_STALLED_TICK_DEADLINE_MS,
 	DRY_RUN_TICK_DEADLINE_MS,
+	HOUR_RUNS_LIMIT,
 	createLineageRetentionStore,
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
@@ -123,9 +124,20 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			calls.push(`pruneRuns:${target.targetId}:${limit}`);
 			return take(runBacklog, target.targetId, limit);
 		},
-		async pruneSampleHour(account, after, limit) {
-			calls.push(`pruneSampleHour:${account}:${limit}`);
+		async pruneSampleHour(account, after, limit, skipHour = false) {
+			calls.push(`pruneSampleHour:${account}:${limit}${skipHour ? ":skip" : ""}`);
 			afters.push(after);
+			if (skipHour) {
+				return {
+					hourStart: `hour-${after}`,
+					snapshots: 0,
+					snapshotBytes: 0,
+					runs: 0,
+					samples: 0,
+					done: true,
+					nextAfter: `skipped-${calls.length}`,
+				};
+			}
 			const rows = take(snapshotBacklog, account, limit);
 			const empty = rows === 0;
 			return {
@@ -258,11 +270,12 @@ describe("retention statements", () => {
 	});
 
 	it("hour batch runs and snapshots are deleted by id, each re-checked in its statement", () => {
-		const runs = render(sampleHourRunsStatement("acct", ["a"], ["b"]));
+		const runs = render(sampleHourRunsStatement("acct", ["a"], ["b"], ["c"]));
+		expect(runs.params).toContain(HOUR_RUNS_LIMIT);
 		expect(runs.sql).toContain("DELETE FROM poly_position_gap_runs d");
 		expect(runs.sql).toContain("status IN ('completed', 'skipped')");
 		// A sample snapshot keeps only its oldest run.
-		expect(runs.sql).toContain("(o.started_at, o.id) < (d.started_at, d.id)");
+		expect(runs.sql).toContain("(o.started_at, o.id) < (r.started_at, r.id)");
 		const snaps = render(sampleHourSnapshotsStatement("acct", ["a", "b"]));
 		expect(snaps.sql).toContain("DELETE FROM poly_algorithm_input_snapshots d");
 		for (const table of [
@@ -322,6 +335,38 @@ describe("sample hour cursors", () => {
 		clock += SAMPLE_CURSOR_RESET_MS;
 		await tick();
 		expect(afters[0]).toBe("-infinity");
+	});
+});
+
+describe("failing hours", () => {
+	it("skips an hour that failed three ticks in a row so it cannot starve the account", async () => {
+		const boom = Object.assign(new Error("canceling statement"), { code: "57014" });
+		const { store, calls } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotBacklog: { "acct-a": boom },
+		});
+		const cursors = newSampleCursors(0);
+		const tick = () =>
+			pruneUnreferencedPositionGapLineage({
+				store,
+				mode: "delete",
+				sampleCursors: cursors,
+				now: () => 0,
+				yieldToEventLoop: noYield,
+			});
+		for (let i = 0; i < 3; i += 1) {
+			const r = await tick();
+			expect(r.failures).toBe(1);
+		}
+		expect(calls.filter((c) => c.endsWith(":skip"))).toHaveLength(0);
+		const fourth = await tick();
+		// The fourth tick only moves the cursor past the hour.
+		expect(calls.filter((c) => c.endsWith(":skip"))).toHaveLength(1);
+		expect(fourth.sampleHoursSkipped).toBe(1);
+		// The next hour starts with a clean count and fails once in the same tick.
+		expect(cursors.failures.get("acct-a")).toBe(1);
+		expect(cursors.positions.get("acct-a")).toMatch(/^skipped-/);
 	});
 });
 

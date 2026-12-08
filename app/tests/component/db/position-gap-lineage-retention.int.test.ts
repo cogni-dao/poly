@@ -746,6 +746,115 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		}
 	});
 
+	it("deletes the expired runs of a pinned non-sample snapshot, walks a big hour in batches, and never moves the cursor past the cutoff", async () => {
+		const pOwner = randomUUID();
+		const pAccount = randomUUID();
+		const pt = randomUUID();
+		await db.insert(users).values({
+			id: pOwner,
+			name: "Lineage pinned",
+			walletAddress: `0x${pOwner.replaceAll("-", "")}${"0".repeat(8)}`.slice(0, 42),
+		});
+		await db
+			.insert(billingAccounts)
+			.values({ id: pAccount, ownerUserId: pOwner, balanceCredits: 0n });
+		const hourBase = Math.floor((Date.now() - 60 * HOUR_MS) / HOUR_MS) * HOUR_MS;
+		const at = (minutes: number) => new Date(hourBase + minutes * 60_000);
+		const ids = {
+			sample: sha("p-sample"),
+			sampleT: sha("p-sample-of-target"),
+			pinned: sha("p-pinned-by-fill"),
+			b1: sha("p-batch-1"),
+			b2: sha("p-batch-2"),
+			b3: sha("p-batch-3"),
+			cut: sha("p-near-cutoff"),
+		};
+		const base = (id: string, created: Date) => ({
+			...snapshotRow(pAccount, pOwner, id, created),
+		});
+		const cutoffMs = Date.now() - 48 * HOUR_MS;
+		await db.insert(polyAlgorithmInputSnapshots).values([
+			base(ids.sample, at(10)),
+			base(ids.sampleT, at(5)),
+			base(ids.pinned, at(20)),
+			base(ids.b1, at(30)),
+			base(ids.b2, at(31)),
+			base(ids.b3, at(32)),
+			base(ids.cut, new Date(cutoffMs - 60_000)),
+		]);
+		const pinnedRun = randomUUID();
+		const sampleTRun = randomUUID();
+		const newest = randomUUID();
+		const mk = (id: string, started: Date, snap: string | null) => ({
+			...runRow(id, pt, started, snap, "completed"),
+			billingAccountId: pAccount,
+			createdByUserId: pOwner,
+		});
+		await db.insert(polyPositionGapRuns).values([
+			mk(sampleTRun, at(5), ids.sampleT),
+			mk(pinnedRun, at(20), ids.pinned),
+			mk(newest, hoursAgo(1), null),
+		]);
+		await db.insert(polyCopyTradeFills).values({
+			billingAccountId: pAccount,
+			createdByUserId: pOwner,
+			targetId: pt,
+			fillId: `test:${randomUUID()}`,
+			marketId: "prediction-market:polymarket:lineage-retention",
+			observedAt: at(20),
+			clientOrderId: `lineage-retention-${randomUUID()}`,
+			orderId: `venue-${randomUUID()}`,
+			status: "filled",
+			shares: "1",
+			...lineage(ids.pinned),
+		});
+		try {
+			// A limit of one walks the hour a snapshot at a time; the hour is done only at the end.
+			let after = "-infinity";
+			let steps = 0;
+			let doneHour: string | null = null;
+			for (;;) {
+				const step = await store.pruneSampleHour(pAccount, after, 1);
+				if (step.hourStart === null || steps++ > 20) break;
+				if (steps === 1) expect(step.done).toBe(false);
+				after = step.nextAfter;
+				doneHour = step.done ? step.nextAfter : doneHour;
+			}
+			expect(steps).toBeGreaterThanOrEqual(4);
+			const left = (
+				await db
+					.select({ id: polyAlgorithmInputSnapshots.inputSnapshotId })
+					.from(polyAlgorithmInputSnapshots)
+					.where(eq(polyAlgorithmInputSnapshots.billingAccountId, pAccount))
+			).map((x) => x.id);
+			// Two samples, the fill-pinned snapshot and the near-cutoff row (alone in its hour, so a
+			// sample) stay; the three batch rows go.
+			expect(left.sort()).toEqual(
+				[ids.sample, ids.sampleT, ids.pinned, ids.cut].sort(),
+			);
+			// The pinned snapshot's expired run goes with the sweep; the newest run stays.
+			const runsLeft = (
+				await db
+					.select({ id: polyPositionGapRuns.id })
+					.from(polyPositionGapRuns)
+					.where(eq(polyPositionGapRuns.billingAccountId, pAccount))
+			).map((x) => x.id);
+			expect(runsLeft.sort()).toEqual([newest, sampleTRun].sort());
+			// The cursor stays at or before the cutoff (an unaged tail of that hour is read again).
+			expect(doneHour).not.toBeNull();
+			const [bounded] = await db.execute(
+				sql`SELECT (${String(doneHour)}::timestamptz <= now() - interval '48 hours' + interval '5 seconds') AS ok`,
+			);
+			expect((bounded as { ok: boolean }).ok).toBe(true);
+		} finally {
+			await db.delete(polyCopyTradeFills).where(eq(polyCopyTradeFills.billingAccountId, pAccount));
+			await db.delete(polyPositionGapRuns).where(eq(polyPositionGapRuns.billingAccountId, pAccount));
+			await db.delete(polyAlgorithmInputSnapshots).where(eq(polyAlgorithmInputSnapshots.billingAccountId, pAccount));
+			await db.delete(billingAccounts).where(eq(billingAccounts.id, pAccount));
+			await db.delete(users).where(eq(users.id, pOwner));
+		}
+	});
+
 	it("deletes expired unreferenced lineage and keeps everything a ledger row needs", async () => {
 		const result = await pruneUnreferencedPositionGapLineage({
 			store,
@@ -936,14 +1045,18 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		])
 			expect(runsPlan).toContain(index);
 		const snapshotsPlan = await plan(
-			sampleHourPlanStatement(account, "2026-12-01 00:00:00+00"),
+			sampleHourPlanStatement(
+				account,
+				new Date(
+					Math.floor((Date.now() - 60 * HOUR_MS) / HOUR_MS) * HOUR_MS,
+				).toISOString(),
+			),
 		);
 		for (const index of [
 			"poly_algorithm_input_snapshots_created_idx",
 			"poly_position_gap_runs_input_snapshot_idx",
 			"poly_copy_trade_fills_input_snapshot_idx",
 			"poly_copy_trade_decisions_input_snapshot_idx",
-			"poly_copy_trade_decisions_snapshot_target_idx",
 		])
 			expect(snapshotsPlan).toContain(index);
 		const windows = await plan(

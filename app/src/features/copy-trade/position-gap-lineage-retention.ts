@@ -90,6 +90,10 @@ export const RUNS_PER_TICK = 2_000;
 export const SNAPSHOTS_PER_TICK = 200;
 /** Runs are small; snapshots are 0.8-2.3 MB each, so the snapshot batch is smaller. */
 export const RUN_BATCH_LIMIT = 500;
+/** Hour batch: most runs one statement deletes; a full statement means the hour is not done. */
+export const HOUR_RUNS_LIMIT = 2_000;
+/** Hour batch: most pinned snapshots whose expired runs one statement may delete. */
+export const PINNED_PER_HOUR = 500;
 export const SNAPSHOT_BATCH_LIMIT = 50;
 /** Per-statement ceiling (SET LOCAL, transaction scoped; the shared pool never inherits it). */
 export const RETENTION_STATEMENT_TIMEOUT_MS = 5_000;
@@ -107,7 +111,7 @@ export const DRY_RUN_STALLED_TICK_DEADLINE_MS = 30_000;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
-/** The probe indexes, all built CONCURRENTLY by the `0101` sidecar manifest. */
+/** The probe indexes, all built CONCURRENTLY by the `0104` sidecar manifest. */
 export const REQUIRED_RETENTION_INDEXES = [
 	"poly_position_gap_runs_input_snapshot_idx",
 	"poly_position_gap_cohorts_created_run_idx",
@@ -319,7 +323,7 @@ export function sampleHourPlanStatement(
       FROM hs
     ),
     flagged AS (
-      SELECT r.id, r.created_at,
+      SELECT r.id, r.created_at, (r.created_at < ${cutoff}) AS aged,
         (r.hour_rank = 1 AND r.created_at >= ${SAMPLE_CUTOFF}) AS is_sample,
         (r.created_at < ${cutoff}
           AND NOT ${snapshotHasFill("r")}
@@ -335,7 +339,11 @@ export function sampleHourPlanStatement(
     (SELECT id, 'sample' AS kind FROM flagged WHERE is_sample)
     UNION ALL
     (SELECT id, 'delete' AS kind FROM flagged
-      WHERE unpinned AND NOT is_sample ORDER BY created_at, id LIMIT ${limit}::int)`;
+      WHERE unpinned AND NOT is_sample ORDER BY created_at, id LIMIT ${limit}::int)
+    UNION ALL
+    (SELECT id, 'pinned' AS kind FROM flagged
+      WHERE aged AND NOT unpinned AND NOT is_sample ORDER BY created_at, id
+      LIMIT ${PINNED_PER_HOUR}::int)`;
 }
 
 /**
@@ -347,6 +355,7 @@ export function sampleHourRunsStatement(
 	billingAccountId: string,
 	deleteIds: string[],
 	sampleIds: string[],
+	pinnedIds: string[] = [],
 ): SQL {
 	const list = (ids: string[]) =>
 		ids.length > 0
@@ -355,22 +364,30 @@ export function sampleHourRunsStatement(
 					sql`, `,
 				)}]::text[]`
 			: sql`ARRAY[]::text[]`;
+	// Runs of a deletable or pinned (non-sample) snapshot all expire; a sample keeps its oldest run.
 	return sql`WITH deleted AS (
     DELETE FROM poly_position_gap_runs d
-    WHERE d.billing_account_id = ${billingAccountId}
-      AND ${runIsExpired("d")}
-      AND (
-        d.input_snapshot_id = ANY(${list(deleteIds)})
-        OR (
-          d.input_snapshot_id = ANY(${list(sampleIds)})
-          AND EXISTS (
-            SELECT 1 FROM poly_position_gap_runs o
-            WHERE o.billing_account_id = d.billing_account_id
-              AND o.input_snapshot_id = d.input_snapshot_id
-              AND (o.started_at, o.id) < (d.started_at, d.id)
+    WHERE d.id IN (
+      SELECT r.id FROM poly_position_gap_runs r
+      WHERE r.billing_account_id = ${billingAccountId}
+        AND ${runIsExpired("r")}
+        AND (
+          r.input_snapshot_id = ANY(${list(deleteIds)})
+          OR r.input_snapshot_id = ANY(${list(pinnedIds)})
+          OR (
+            r.input_snapshot_id = ANY(${list(sampleIds)})
+            AND EXISTS (
+              SELECT 1 FROM poly_position_gap_runs o
+              WHERE o.billing_account_id = r.billing_account_id
+                AND o.input_snapshot_id = r.input_snapshot_id
+                AND (o.started_at, o.id) < (r.started_at, r.id)
+            )
           )
         )
-      )
+      ORDER BY r.started_at, r.id
+      LIMIT ${HOUR_RUNS_LIMIT}::int
+    )
+    AND ${runIsExpired("d")}
     RETURNING 1
   )
   SELECT count(*)::int AS n FROM deleted`;
@@ -554,7 +571,7 @@ export function maxWalSizeStatement(): SQL {
 	return sql`SHOW max_wal_size`;
 }
 
-/** Valid, ready, live probe indexes among the required four. */
+/** Valid, ready, live probe indexes among the required five. */
 export function retentionIndexesStatement(): SQL {
 	return sql`SELECT c.relname AS name
     FROM pg_class c
@@ -635,6 +652,8 @@ export interface LineageRetentionStore extends DryRunStore {
 		billingAccountId: string,
 		after: string,
 		limit: number,
+		/** Only move the cursor past the hour, deleting nothing (a hour that keeps failing). */
+		skipHour?: boolean,
 	): Promise<SampleHourStep>;
 	/** `SHOW max_wal_size`: the WAL bound a tick's deletes must stay under. */
 	maxWalSize(): Promise<string>;
@@ -691,7 +710,7 @@ export function createLineageRetentionStore(
 				),
 			);
 		},
-		async pruneSampleHour(billingAccountId, after, limit) {
+		async pruneSampleHour(billingAccountId, after, limit, skipHour = false) {
 			return await db.transaction(async (tx) => {
 				await tx.execute(
 					sql.raw(
@@ -713,19 +732,20 @@ export function createLineageRetentionStore(
 						nextAfter: after,
 					};
 				}
-				const plan = rowsOf(
-					await tx.execute(
-						sampleHourPlanStatement(billingAccountId, hourStart, limit),
-					),
-				);
-				const deleteIds = plan
-					.filter((r) => r.kind === "delete")
-					.map((r) => String(r.id));
-				const sampleIds = plan
-					.filter((r) => r.kind === "sample")
-					.map((r) => String(r.id));
+				const plan = skipHour
+					? []
+					: rowsOf(
+							await tx.execute(
+								sampleHourPlanStatement(billingAccountId, hourStart, limit),
+							),
+						);
+				const idsOf = (kind: string) =>
+					plan.filter((r) => r.kind === kind).map((r) => String(r.id));
+				const deleteIds = idsOf("delete");
+				const sampleIds = idsOf("sample");
+				const pinnedIds = idsOf("pinned");
 				const runs =
-					deleteIds.length + sampleIds.length > 0
+					deleteIds.length + sampleIds.length + pinnedIds.length > 0
 						? count(
 								rowsOf(
 									await tx.execute(
@@ -733,6 +753,7 @@ export function createLineageRetentionStore(
 											billingAccountId,
 											deleteIds,
 											sampleIds,
+											pinnedIds,
 										),
 									),
 								),
@@ -748,10 +769,12 @@ export function createLineageRetentionStore(
 								),
 							)
 						: { rows: 0, bytes: 0 };
-				const done = deleteIds.length < limit;
+				// Done when neither snapshots nor runs hit their per-batch limits.
+				const done = deleteIds.length < limit && runs < HOUR_RUNS_LIMIT;
+				// The cursor never passes the cutoff: the unaged tail of the cutoff hour is read again.
 				const hourEnd = rowsOf(
 					await tx.execute(
-						sql`SELECT (${hourStart}::timestamptz + interval '1 hour' - interval '1 microsecond')::text AS edge`,
+						sql`SELECT LEAST(${hourStart}::timestamptz + interval '1 hour' - interval '1 microsecond', ${cutoff})::text AS edge`,
 					),
 				)[0]?.edge;
 				return {
@@ -846,6 +869,8 @@ export interface LineageRetentionResult {
 	batches: number;
 	/** Replay samples kept in the hours this tick walked. */
 	samplesSeen: number;
+	/** Hours skipped after three failures in a row. */
+	sampleHoursSkipped: number;
 	/** Dry run only: the walk's totals so far (complete when `dryRun.complete`). */
 	dryRun: DryRunSummary | null;
 	/** Dry run only: `SHOW max_wal_size`. */
@@ -871,11 +896,14 @@ export interface LineageRetentionResult {
 /** Per-account cursor over UTC hours; in memory, so it resets at restart and once a day. */
 export interface SampleCursors {
 	positions: Map<string, string>;
+	/** Consecutive failures of the hour at an account's cursor; three skip that hour. */
+	failures: Map<string, number>;
 	resetAtMs: number;
 }
+export const SAMPLE_HOUR_FAILURES = 3;
 export const SAMPLE_CURSOR_RESET_MS = 24 * 60 * 60 * 1000;
 export function newSampleCursors(nowMs: number): SampleCursors {
-	return { positions: new Map(), resetAtMs: nowMs };
+	return { positions: new Map(), failures: new Map(), resetAtMs: nowMs };
 }
 
 export interface LineageRetentionDeps {
@@ -941,6 +969,7 @@ export async function pruneUnreferencedPositionGapLineage(
 		snapshotBytesDeleted: 0,
 		batches: 0,
 		samplesSeen: 0,
+		sampleHoursSkipped: 0,
 		dryRun: null,
 		maxWalSize: null,
 		dryRunFresh: false,
@@ -1062,6 +1091,7 @@ export async function pruneUnreferencedPositionGapLineage(
 		const cursors = deps.sampleCursors ?? newSampleCursors(startedAt);
 		if (now() - cursors.resetAtMs >= SAMPLE_CURSOR_RESET_MS) {
 			cursors.positions.clear();
+			cursors.failures.clear();
 			cursors.resetAtMs = now();
 		}
 		let snapshotsLeft = deps.snapshotsPerTick ?? SNAPSHOTS_PER_TICK;
@@ -1072,10 +1102,13 @@ export async function pruneUnreferencedPositionGapLineage(
 				if (snapshotsLeft <= 0 || pastDeadline()) break;
 				const limit = Math.min(SNAPSHOT_BATCH_LIMIT, snapshotsLeft);
 				const after = cursors.positions.get(account) ?? BEGINNING;
+				// An hour that failed three times in a row is skipped, so it cannot starve the account.
+				const skipHour =
+					(cursors.failures.get(account) ?? 0) >= SAMPLE_HOUR_FAILURES;
 				let step: SampleHourStep | null = null;
 				const stmtStart = now();
 				const ok = await unit(
-					() => deps.store.pruneSampleHour(account, after, limit),
+					() => deps.store.pruneSampleHour(account, after, limit, skipHour),
 					(v) => {
 						step = v;
 					},
@@ -1083,7 +1116,13 @@ export async function pruneUnreferencedPositionGapLineage(
 				result.phaseMs.snapshots += now() - stmtStart;
 				result.snapshotStatements += 1;
 				const got = step as SampleHourStep | null;
-				if (!ok || got === null || got.hourStart === null) continue;
+				if (!ok) {
+					cursors.failures.set(account, (cursors.failures.get(account) ?? 0) + 1);
+					continue;
+				}
+				cursors.failures.delete(account);
+				if (skipHour) result.sampleHoursSkipped += 1;
+				if (got === null || got.hourStart === null) continue;
 				result.samplesSeen += got.samples;
 				if (got.snapshots > 0 || got.runs > 0) {
 					result.snapshotsDeleted += got.snapshots;
@@ -1204,6 +1243,7 @@ export async function runPositionGapLineageRetentionTick(
 				snapshots_deleted: result.snapshotsDeleted,
 				snapshot_bytes_deleted: result.snapshotBytesDeleted,
 				samples_seen: result.samplesSeen,
+				hours_skipped: result.sampleHoursSkipped,
 				batches: result.batches,
 				fk_skips: result.fkSkips,
 				discovery_ms: result.phaseMs.discovery,
