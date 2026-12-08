@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { polyAlgorithmInputSnapshots } from "@cogni/db-schema/copy-trade";
 import { polyPositionGapRuns } from "@cogni/db-schema/position-gap";
 import {
+	BLOCK,
 	input,
 	NOW,
 	REVISION,
