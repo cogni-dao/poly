@@ -95,8 +95,10 @@ describe("dry-run walk", () => {
 		expect(summary).toMatchObject({
 			complete: true,
 			windows: 3,
-			eligibleSnapshots: 27,
-			eligibleSnapshotBytes: 2_970,
+			eligibleSnapshots: 21,
+			eligibleSnapshotBytes: 2_310,
+			eligibleSnapshotsBeforeSample: 27,
+			eligibleSnapshotBytesBeforeSample: 2_970,
 			totalSnapshots: 30,
 			totalSnapshotBytes: 3_000,
 			hourlyKeepRows: 6,
@@ -167,13 +169,13 @@ describe("dry-run walk", () => {
 			cutoff: CUTOFF,
 		});
 		// The other account and the run unit still counted.
-		expect(first.eligibleSnapshots).toBe(9);
+		expect(first.eligibleSnapshotsBeforeSample).toBe(9);
 		expect(first.eligibleRuns).toBe(2);
 		// The next tick retries the failed unit from its position and completes the walk.
 		await advanceDryRunWalk(s, walk, () => false);
 		const second = summarizeDryRunWalk(walk);
 		expect(second).toMatchObject({ complete: true, failedUnits: 0, unitsDone: 3 });
-		expect(second.eligibleSnapshots).toBe(18);
+		expect(second.eligibleSnapshotsBeforeSample).toBe(18);
 	});
 
 	it("passes the walk's frozen cutoff to every window", async () => {

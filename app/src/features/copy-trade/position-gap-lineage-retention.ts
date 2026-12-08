@@ -74,6 +74,8 @@ export { newDryRunWalk } from "./position-gap-lineage-dry-run";
 
 /** Unreferenced lineage younger than this is kept (a constant, not a switch). */
 export const LINEAGE_RETENTION_HOURS = 48;
+/** A replay sample stays until it is this many days old. */
+export const SAMPLE_DAYS = 90;
 export const RUNS_PER_TICK = 2_000;
 export const SNAPSHOTS_PER_TICK = 200;
 /** Runs are small; snapshots are 0.8-2.3 MB each, so the snapshot batch is smaller. */
@@ -338,6 +340,7 @@ export function dryRunSnapshotsStatement(
       SELECT s.algorithm_id, s.input_contract_version,
         (pg_column_size(s.canonical_input) + pg_column_size(s.quality))::bigint AS bytes,
         date_trunc('hour', s.created_at) AS hour,
+        s.created_at AS created_at,
         s.created_at < ${at} AS aged,
         CASE WHEN s.created_at < ${at} THEN ${snapshotHasFill("s")} ELSE false END AS has_fill,
         CASE WHEN s.created_at < ${at} THEN ${snapshotHasPlacedOrErrorDecision("s")} ELSE false END AS has_decision,
@@ -356,7 +359,7 @@ export function dryRunSnapshotsStatement(
       COALESCE(sum(bytes), 0)::bigint AS total_bytes,
       count(*) FILTER (WHERE eligible)::int AS eligible_rows,
       COALESCE(sum(bytes) FILTER (WHERE eligible), 0)::bigint AS eligible_bytes,
-      count(DISTINCT hour) FILTER (WHERE eligible)::int AS eligible_hours,
+      count(DISTINCT hour) FILTER (WHERE eligible AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int))::int AS eligible_hours,
       count(*) FILTER (WHERE aged AND has_fill)::int AS kept_fill,
       count(*) FILTER (WHERE aged AND NOT has_fill AND has_decision)::int AS kept_decision,
       count(*) FILTER (WHERE aged AND NOT has_fill AND NOT has_decision AND has_kept_run)::int AS kept_run
@@ -863,10 +866,12 @@ export async function runPositionGapLineageRetentionTick(
 				eligible_runs: d.eligibleRuns,
 				eligible_snapshots: d.eligibleSnapshots,
 				eligible_snapshot_bytes: d.eligibleSnapshotBytes,
+				eligible_snapshots_before_sample: d.eligibleSnapshotsBeforeSample,
+				eligible_snapshot_bytes_before_sample: d.eligibleSnapshotBytesBeforeSample,
 				total_snapshots: d.totalSnapshots,
 				total_snapshot_bytes: d.totalSnapshotBytes,
-				hourly_keep_rows: d.hourlyKeepRows,
-				hourly_keep_bytes: d.hourlyKeepBytes,
+				sample_rows: d.hourlyKeepRows,
+				sample_bytes: d.hourlyKeepBytes,
 				kept_runs_status: d.keptRunsStatus,
 				kept_runs_referenced_by_action_or_cohort: d.keptRunsReferenced,
 				kept_runs_newest: d.keptRunsNewest,
@@ -874,7 +879,11 @@ export async function runPositionGapLineageRetentionTick(
 				kept_snapshots_placed_or_error_decision: d.keptSnapshotsDecision,
 				kept_snapshots_kept_run: d.keptSnapshotsRun,
 				max_wal_size: result.maxWalSize,
-				per_account: d.perAccount,
+				per_account: d.perAccount.map((a) => ({
+					billingAccountId: a.billingAccountId,
+					eligible_rows_before_sample: a.eligibleSnapshots,
+					eligible_bytes_before_sample: a.eligibleBytes,
+				})),
 				by_algorithm: d.groups.slice(0, 20).map((g) => ({
 					algorithm_id: g.algorithmId,
 					input_contract_version: g.contractVersion,
@@ -882,7 +891,7 @@ export async function runPositionGapLineageRetentionTick(
 					total_bytes: g.totalBytes,
 					eligible_rows: g.eligibleRows,
 					eligible_bytes: g.eligibleBytes,
-					hourly_keep_rows: g.eligibleHourBuckets,
+					sample_rows: g.eligibleHourBuckets,
 				})),
 			},
 			"position-gap lineage retention dry run: rows and bytes a delete would remove",

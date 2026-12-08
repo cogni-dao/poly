@@ -441,8 +441,10 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		expect(result.dryRun).toMatchObject({
 			complete: true,
 			eligibleRuns: 200,
-			eligibleSnapshots: 80,
-			eligibleSnapshotBytes: 160_000_000,
+			eligibleSnapshots: 72,
+			eligibleSnapshotBytes: 144_000_000,
+			eligibleSnapshotsBeforeSample: 80,
+			eligibleSnapshotBytesBeforeSample: 160_000_000,
 			totalSnapshots: 100,
 			totalSnapshotBytes: 200_000_000,
 			hourlyKeepRows: 8,
@@ -501,7 +503,7 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		}
 		expect(last.dryRun?.complete).toBe(true);
 		expect(ticks).toBeGreaterThan(1);
-		expect(last.dryRun?.eligibleSnapshots).toBe(120);
+		expect(last.dryRun?.eligibleSnapshotsBeforeSample).toBe(120);
 		// Discovery ran once for the whole walk.
 		expect(calls.filter((c) => c === "runTargets")).toHaveLength(1);
 		expect(calls.filter((c) => c === "snapshotAccounts")).toHaveLength(1);
@@ -598,12 +600,14 @@ describe("runPositionGapLineageRetentionTick events", () => {
 			mode: "dry_run",
 			complete: true,
 			eligible_runs: 9,
-			eligible_snapshots: 4,
-			eligible_snapshot_bytes: 8_000_000,
+			eligible_snapshots: 2,
+			eligible_snapshot_bytes: 4_000_000,
+			eligible_snapshots_before_sample: 4,
+			eligible_snapshot_bytes_before_sample: 8_000_000,
 			total_snapshots: 10,
 			total_snapshot_bytes: 10_000_000,
-			hourly_keep_rows: 2,
-			hourly_keep_bytes: 4_000_000,
+			sample_rows: 2,
+			sample_bytes: 4_000_000,
 			kept_runs_status: 1,
 			kept_runs_referenced_by_action_or_cohort: 2,
 			kept_runs_newest: 3,
@@ -620,7 +624,7 @@ describe("runPositionGapLineageRetentionTick events", () => {
 				total_bytes: 10_000_000,
 				eligible_rows: 4,
 				eligible_bytes: 8_000_000,
-				hourly_keep_rows: 2,
+				sample_rows: 2,
 			},
 		]);
 	});

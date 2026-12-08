@@ -335,11 +335,18 @@ export interface DryRunSummary {
 	keptSnapshotsFill: number;
 	keptSnapshotsDecision: number;
 	keptSnapshotsRun: number;
+	/** Rows delete frees: eligible rows minus the replay-sample rows. */
 	eligibleSnapshots: number;
+	/** Bytes delete frees: eligible bytes minus the replay-sample bytes. */
 	eligibleSnapshotBytes: number;
+	eligibleSnapshotsBeforeSample: number;
+	eligibleSnapshotBytesBeforeSample: number;
 	totalSnapshots: number;
 	totalSnapshotBytes: number;
-	/** Hourly-keep floor: distinct (algorithm, clock hour) buckets among eligible rows. */
+	/**
+	 * Replay-sample floor: distinct (algorithm, contract version, clock hour) buckets among
+	 * eligible rows younger than 90 days. The target key arrives with the decisions index.
+	 */
 	hourlyKeepRows: number;
 	/** Hourly-keep bytes: each group's buckets x its mean eligible row bytes. */
 	hourlyKeepBytes: number;
@@ -380,8 +387,11 @@ export function summarizeDryRunWalk(walk: DryRunWalk): DryRunSummary {
 		keptSnapshotsFill: walk.keptSnapshotsFill,
 		keptSnapshotsDecision: walk.keptSnapshotsDecision,
 		keptSnapshotsRun: walk.keptSnapshotsRun,
-		eligibleSnapshots: sum((g) => g.eligibleRows),
-		eligibleSnapshotBytes: sum((g) => g.eligibleBytes),
+		eligibleSnapshots: sum((g) => g.eligibleRows) - sum((g) => g.eligibleHourBuckets),
+		eligibleSnapshotBytes:
+			sum((g) => g.eligibleBytes) - hourlyKeepBytes,
+		eligibleSnapshotsBeforeSample: sum((g) => g.eligibleRows),
+		eligibleSnapshotBytesBeforeSample: sum((g) => g.eligibleBytes),
 		totalSnapshots: sum((g) => g.totalRows),
 		totalSnapshotBytes: sum((g) => g.totalBytes),
 		hourlyKeepRows: sum((g) => g.eligibleHourBuckets),

@@ -431,7 +431,9 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			const snapshotsDry = await walkOf([], [account], windowRows ?? 1_000);
 			expect(snapshotsDry).toMatchObject({
 				complete: true,
-				eligibleSnapshots: deletableSnapshots.length,
+				eligibleSnapshotsBeforeSample: deletableSnapshots.length,
+				// One replay sample (the three share a clock hour) stays, so delete frees two.
+				eligibleSnapshots: deletableSnapshots.length - 1,
 				totalSnapshots: Object.keys(snapshots).length,
 				keptSnapshotsFill: 2,
 				keptSnapshotsDecision: 2,
@@ -440,9 +442,9 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 				hourlyKeepRows: 1,
 			});
 			// Exact bytes: eligible bytes are part of, and less than, the total bytes.
-			expect(snapshotsDry.eligibleSnapshotBytes).toBeGreaterThan(0);
+			expect(snapshotsDry.eligibleSnapshotBytesBeforeSample).toBeGreaterThan(0);
 			expect(snapshotsDry.totalSnapshotBytes).toBeGreaterThan(
-				snapshotsDry.eligibleSnapshotBytes,
+				snapshotsDry.eligibleSnapshotBytesBeforeSample,
 			);
 			expect(snapshotsDry.groups).toHaveLength(1);
 			expect(snapshotsDry.groups[0]).toMatchObject({
@@ -450,7 +452,7 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 				contractVersion: "test",
 			});
 			const other = await walkOf([], [otherAccount], windowRows ?? 1_000);
-			expect(other.eligibleSnapshots).toBe(1);
+			expect(other.eligibleSnapshotsBeforeSample).toBe(1);
 		}
 		expect(await store.maxWalSize()).toMatch(/\d/);
 
@@ -464,10 +466,10 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		expect(result.dryRun?.eligibleRuns).toBeGreaterThanOrEqual(
 			deletableRuns.length,
 		);
-		expect(result.dryRun?.eligibleSnapshots).toBeGreaterThanOrEqual(
+		expect(result.dryRun?.eligibleSnapshotsBeforeSample).toBeGreaterThanOrEqual(
 			deletableSnapshots.length + 1,
 		);
-		expect(result.dryRun?.eligibleSnapshotBytes).toBeGreaterThan(0);
+		expect(result.dryRun?.eligibleSnapshotBytesBeforeSample).toBeGreaterThan(0);
 		expect(result.dryRun?.keptRunsStatus).toBeGreaterThanOrEqual(3);
 		expect(result.dryRun?.keptSnapshotsRun).toBeGreaterThanOrEqual(7);
 		expect(result.maxWalSize).not.toBeNull();
