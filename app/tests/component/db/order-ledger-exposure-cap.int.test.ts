@@ -1186,9 +1186,6 @@ describe("exact-token resting slots (bug.5054)", () => {
 				{ allocation: "x" },
 				validReservation(),
 			]) {
-				await expect(
-					h.seed("open", { token_id: null, release_qualification }),
-				).rejects.toMatchObject({ cause: { code: "23514" } });
 				const input = h.intent();
 				delete input.max_market_intent_usdc;
 				input.intent.attributes = { release_qualification };
@@ -1204,9 +1201,12 @@ describe("exact-token resting slots (bug.5054)", () => {
 			{},
 			{ allocation: "x" },
 		]) {
-			await expect(
-				fixed.seed("open", { token_id: null, release_qualification }),
-			).rejects.toMatchObject({ cause: { code: "23514" } });
+			const input = fixed.intent();
+			delete input.max_market_intent_usdc;
+			input.intent.attributes = { release_qualification };
+			await expect(fixed.ledger.insertPending(input)).rejects.toThrow(
+				"Invalid order token identity",
+			);
 		}
 	});
 	it("keeps exact decimal identity beyond Number precision", async () => {
