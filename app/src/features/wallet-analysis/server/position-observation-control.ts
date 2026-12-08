@@ -133,7 +133,8 @@ export class PositionObservationBudget {
   async call<T>(
     component: "data_api" | "authority",
     operation: () => Promise<T>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    retry = true
   ): Promise<T> {
     const invoke = () => {
       this.check(component, signal);
@@ -151,7 +152,7 @@ export class PositionObservationBudget {
         err instanceof PolyDataApiRequestError
           ? err.retryable
           : err instanceof PositionBalanceTransportError;
-      if (!retryable || this.retryCount > 0 || signal?.aborted) throw err;
+      if (!retry || !retryable || this.retryCount > 0 || signal?.aborted) throw err;
       this.check(component, signal);
       this.retryReason = component;
       const delay = 750 + Math.floor(this.control.random() * 501);

@@ -47,9 +47,9 @@ describe("position ledger balance authority (bug.5081)", () => {
   });
 
   it.each([
-    [],
-    [-1n],
-  ])("rejects malformed balance vectors %#", async (balances) => {
+    { balances: [] },
+    { balances: [-1n] },
+  ])("rejects malformed balance vectors %#", async ({ balances }) => {
     await expect(
       readPolymarketPositionBalances({
         tokenIds: [V2.toString()],

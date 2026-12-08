@@ -22,7 +22,7 @@ import {
   PolymarketClobPublicClient,
   PolymarketDataApiClient,
 } from "../src/adapters/polymarket/index.js";
-import { __resetPolyDataApiCooldownForTests } from "../src/adapters/polymarket/polymarket.data-api.client.js";
+import { __polyDataApiSlotsForTests, __resetPolyDataApiCooldownForTests } from "../src/adapters/polymarket/polymarket.data-api.client.js";
 
 // Real ids (2026-12-04): a v2 market and a v1 market, both 66 chars.
 const V2_CONDITION = "0x016e676cf13746d5612e086eb1aa25dfe5000000000000000000000000000000";
@@ -367,6 +367,20 @@ describe("PolymarketDataApiClient.listTokenModulesV2 (batched /v2/tokens cross-c
     ]);
     // Real ledger-vs-module agreement on the sampled ids.
     expect(findLedgerMismatches(rows)).toEqual([]);
+  });
+
+  it("admits non-trading samples only on spare capacity without queueing", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse({ data: [] }));
+    const client = new PolymarketDataApiClient({ fetch: fetchImpl as unknown as typeof fetch });
+    await __polyDataApiSlotsForTests.acquire();
+    try {
+      await expect(client.listTokenModulesV2([PM_TOKEN], { priority: "non_trading" })).rejects.toThrow();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      __polyDataApiSlotsForTests.release();
+    }
+    await expect(client.listTokenModulesV2([PM_TOKEN], { priority: "non_trading" })).resolves.toEqual([]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("allows exactly 50 distinct ids and refuses 51 before any request", async () => {
