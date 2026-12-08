@@ -12,13 +12,26 @@ type WriteCapture = {
   set: Record<string, unknown>;
 };
 
-function captureWriteDb(executeRows: unknown[] = []) {
+function captureWriteDb(
+  executeRows: unknown[] = [],
+  options: { researchError?: unknown } = {}
+) {
   const capture: WriteCapture = { values: [], set: {} };
   const queries: unknown[] = [];
+  const dialect = new PgDialect();
+  const execute = async (query: unknown) => {
+    queries.push(query);
+    // The lifecycle UPDATE is the only statement that names the CTE `moved`.
+    return dialect.sqlToQuery(query as never).sql.includes("moved AS")
+      ? []
+      : executeRows;
+  };
   const db = {
-    execute: async (query: unknown) => {
-      queries.push(query);
-      return executeRows;
+    execute,
+    // Research tier: its own transaction (`SET LOCAL statement_timeout` + select).
+    transaction: async (fn: (tx: { execute: typeof execute }) => unknown) => {
+      if (options.researchError) throw options.researchError;
+      return fn({ execute: async () => [] });
     },
     insert: () => ({
       values: (
@@ -38,11 +51,12 @@ function rendered(fragment: unknown): string {
   return new PgDialect().sqlToQuery(fragment as never).sql;
 }
 
+const logs: Array<Record<string, unknown>> = [];
 const logger = {
   child: () => logger,
-  info: () => undefined,
-  warn: () => undefined,
-  error: () => undefined,
+  info: (fields: Record<string, unknown>) => void logs.push(fields),
+  warn: (fields: Record<string, unknown>) => void logs.push(fields),
+  error: (fields: Record<string, unknown>) => void logs.push(fields),
 };
 
 describe("market outcome writers", () => {
@@ -250,5 +264,85 @@ describe("market outcome writers", () => {
     expect(rendered(capture.set.payout)).toContain("EXCLUDED.outcome");
     expect(rendered(capture.set.resolvedAt)).toContain("<> EXCLUDED.outcome");
     expect(rendered(capture.set.raw)).toContain("poly_market_outcomes");
+  });
+  it("a research-tier timeout does not fail the tick, and held tokens still resolve", async () => {
+    logs.length = 0;
+    const { db, capture } = captureWriteDb(
+      [{ condition_id: "0xheld", token_id: "301", account_holding: false }],
+      {
+        researchError: Object.assign(new Error("canceling statement"), {
+          code: "57014",
+        }),
+      }
+    );
+    const getMarketResolution = vi.fn(async () => ({
+      closed: true,
+      tokens: [{ token_id: "301", winner: true }],
+    }));
+
+    const result = await runMarketOutcomeTick({
+      db: db as never,
+      clobClient: { getMarketResolution },
+      logger: logger as never,
+      metrics: {} as never,
+    });
+
+    expect(result).toMatchObject({ conditions: 1, polled: 1, upserted: 1 });
+    expect(capture.values[0]).toMatchObject({
+      tokenId: "301",
+      outcome: "winner",
+    });
+    expect(
+      logs.find((l) => l.event === "poly.market-outcome.tick_ok")
+    ).toMatchObject({
+      research_phase: "timeout",
+      held_tokens: 1,
+    });
+    expect(logs.some((l) => l.event === "poly.market-outcome.tick_error")).toBe(
+      false
+    );
+  });
+
+  it("fails the tick with its stage when the held selection fails", async () => {
+    const { db } = captureWriteDb();
+    db.execute = async () => {
+      throw Object.assign(new Error("canceling statement"), { code: "57014" });
+    };
+
+    await expect(
+      runMarketOutcomeTick({
+        db: db as never,
+        clobClient: { getMarketResolution: async () => null },
+        logger: logger as never,
+        metrics: {} as never,
+      })
+    ).rejects.toMatchObject({
+      name: "MarketOutcomeTickError",
+      stage: "held_select",
+    });
+  });
+
+  it("logs held tokens waiting behind the per-tick bound", async () => {
+    logs.length = 0;
+    const { db } = captureWriteDb([
+      { condition_id: "0xa", token_id: "1", held_eligible: 7 },
+      { condition_id: "0xb", token_id: "2", held_eligible: 7 },
+    ]);
+
+    await runMarketOutcomeTick({
+      db: db as never,
+      clobClient: { getMarketResolution: async () => null },
+      logger: logger as never,
+      metrics: {} as never,
+      batchSize: 2,
+    });
+
+    expect(
+      logs.find((l) => l.event === "poly.market-outcome.tick_ok")
+    ).toMatchObject({
+      held_tokens: 2,
+      held_eligible: 7,
+      held_waiting: 5,
+    });
   });
 });

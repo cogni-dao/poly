@@ -29,17 +29,17 @@
  *     hydration-index sidecar; a tick that finds one missing or invalid logs
  *     `poly.db_retention.skipped` and probes nothing.
  *   - MODE_IS_CODE: candidate-a and preview delete; every other environment (production
- *     included) runs `dry_run` and logs per-account eligible rows, estimated bytes (rows x mean
- *     stored size of a <=100-row sample), kept rows by reason and `max_wal_size`. Production
- *     delete is a reviewed code change after a human approves those numbers.
+ *     included) runs `dry_run` and logs eligible rows and exact bytes by algorithm, kept rows by
+ *     reason and `max_wal_size`. Production delete is a reviewed code change after a human
+ *     approves those numbers.
  *   - DELETE_RECHECKS_IN_STATEMENT: every delete statement re-checks the full NOT EXISTS
  *     predicate on the row it deletes, in the same statement as the candidate scan. That sees
  *     references committed before the statement began; a fill or decision committed during it
  *     can still lose an old snapshot (no FK), so the 48h age is the real guard (ids hash `nowMs`).
- *   - DRY_RUN_IS_WINDOWED: dry-run counts walk the aged rows in ~3,000-row windows, each its
- *     own 5s statement, under a 60s read-only deadline; `complete=false` marks partial totals.
- *   - NEVER_CRASH: a failed unit ends that unit with a stable `poly.db_retention.failed`
- *     event; other units and the next tick continue. FK violation `23503` skips the batch.
+ *   - DRY_RUN_IS_A_RESUMABLE_WALK: `dry_run` walks the aged rows in windows of about 1,000 rows,
+ *     each its own 5s statement, keeps its position across ticks (see
+ *     `position-gap-lineage-dry-run`), logs one `complete=true` event per walk, and reports exact
+ *     stored bytes by `algorithm_id` x `input_contract_version` (bug.5103).
  * Side-effects: Postgres DELETE (delete mode) / SELECT (dry_run) through the injected service
  *   database; log events.
  * Links: task.1791071028, story.5034, bug.5540,
@@ -52,9 +52,30 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 import { type SQL, sql } from "drizzle-orm";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+import {
+	advanceDryRunWalk,
+	DRY_RUN_REFRESH_MS,
+	DRY_RUN_WINDOW_ROWS,
+	type DryRunStore,
+	type DryRunSummary,
+	type DryRunWalk,
+	isWalkDone,
+	newDryRunWalk,
+	type RunTarget,
+	resetDryRunWalk,
+	startDryRunWalk,
+	summarizeDryRunWalk,
+	WALK_BEGINNING,
+	WALK_END,
+} from "./position-gap-lineage-dry-run";
+
+export type { DryRunSummary, DryRunWalk } from "./position-gap-lineage-dry-run";
+export { newDryRunWalk } from "./position-gap-lineage-dry-run";
 
 /** Unreferenced lineage younger than this is kept (a constant, not a switch). */
 export const LINEAGE_RETENTION_HOURS = 48;
+/** A replay sample stays until it is this many days old. */
+export const SAMPLE_DAYS = 90;
 export const RUNS_PER_TICK = 2_000;
 export const SNAPSHOTS_PER_TICK = 200;
 /** Runs are small; snapshots are 0.8-2.3 MB each, so the snapshot batch is smaller. */
@@ -64,17 +85,10 @@ export const SNAPSHOT_BATCH_LIMIT = 50;
 export const RETENTION_STATEMENT_TIMEOUT_MS = 5_000;
 /** Wall-clock ceiling for one tick across every batch. */
 export const RETENTION_TICK_DEADLINE_MS = 20_000;
-/** Dry-run byte estimate samples at most this many eligible snapshots. */
-export const DRY_RUN_SAMPLE_ROWS = 100;
-/**
- * Dry-run counts walk the aged rows in windows of about this many rows, each its own
- * statement under the 5s timeout, so the count cannot time out as the backlog grows.
- */
-export const DRY_RUN_WINDOW_ROWS = 3_000;
-/** A dry run is read-only and short-statement, so it may run longer than a delete tick. */
-export const DRY_RUN_TICK_DEADLINE_MS = 60_000;
-const BEGINNING = "-infinity";
-const END = "infinity";
+/** A dry-run tick takes windows until this deadline, then resumes next tick. */
+export const DRY_RUN_TICK_DEADLINE_MS = 30_000;
+const BEGINNING = WALK_BEGINNING;
+const END = WALK_END;
 
 /** The probe indexes, all built CONCURRENTLY by the `0101` sidecar manifest. */
 export const REQUIRED_RETENTION_INDEXES = [
@@ -135,10 +149,10 @@ function runIsNewest(alias: string): SQL {
  * run of its (account, target). Probes: actions `poly_position_gap_actions_run_idx (run_id, ...)`,
  * cohorts `poly_position_gap_cohorts_created_run_idx (created_run_id)`, newest above.
  */
-export function runIsExpired(alias: string): SQL {
+export function runIsExpired(alias: string, at: SQL = cutoff): SQL {
 	const r = sql.raw(alias);
 	return sql`(
-      ${r}.started_at < ${cutoff}
+      ${r}.started_at < ${at}
       AND ${r}.status IN ${FINISHED}
       AND NOT ${runIsReferenced(alias)}
       AND NOT ${runIsNewest(alias)}
@@ -197,13 +211,17 @@ function snapshotHasPlacedOrErrorDecision(alias: string): SQL {
  * still present blocks the delete). Dry run: only a run that would be kept, because expired
  * runs are still present while nothing deletes them.
  */
-function snapshotHasPinningRun(alias: string, simulateRunDeletion: boolean): SQL {
+function snapshotHasPinningRun(
+	alias: string,
+	simulateRunDeletion: boolean,
+	at: SQL = cutoff,
+): SQL {
 	const s = sql.raw(alias);
 	return sql`EXISTS (
         SELECT 1 FROM poly_position_gap_runs k
         WHERE k.billing_account_id = ${s}.billing_account_id
           AND k.input_snapshot_id = ${s}.input_snapshot_id
-          ${simulateRunDeletion ? sql`AND NOT ${runIsExpired("k")}` : sql``}
+          ${simulateRunDeletion ? sql`AND NOT ${runIsExpired("k", at)}` : sql``}
       )`;
 }
 
@@ -211,11 +229,12 @@ function snapshotHasPinningRun(alias: string, simulateRunDeletion: boolean): SQL
 export function snapshotIsUnreferenced(
 	alias: string,
 	simulateRunDeletion: boolean,
+	at: SQL = cutoff,
 ): SQL {
 	const s = sql.raw(alias);
 	return sql`(
-      ${s}.created_at < ${cutoff}
-      AND NOT ${snapshotHasPinningRun(alias, simulateRunDeletion)}
+      ${s}.created_at < ${at}
+      AND NOT ${snapshotHasPinningRun(alias, simulateRunDeletion, at)}
       AND NOT ${snapshotHasFill(alias)}
       AND NOT ${snapshotHasPlacedOrErrorDecision(alias)}
     )`;
@@ -249,12 +268,19 @@ export function pruneSnapshotsStatement(
   SELECT count(*)::int AS n, COALESCE(sum(bytes), 0)::bigint AS bytes FROM deleted`;
 }
 
+/** The walk's frozen cutoff as SQL; without one the statement uses `now()` (tests, EXPLAIN). */
+function frozenCutoff(cutoffAt: string | null | undefined): SQL {
+	return cutoffAt ? sql`${cutoffAt}::timestamptz` : cutoff;
+}
+
 export function dryRunRunsStatement(
 	billingAccountId: string,
 	targetId: string,
 	after: string = BEGINNING,
 	upTo: string = END,
+	cutoffAt?: string | null,
 ): SQL {
+	const at = frozenCutoff(cutoffAt);
 	return sql`WITH aged AS (
       SELECT r.status IN ${FINISHED} AS finished,
         ${runIsReferenced("r")} AS referenced,
@@ -262,7 +288,7 @@ export function dryRunRunsStatement(
       FROM poly_position_gap_runs r
       WHERE r.billing_account_id = ${billingAccountId}
         AND r.target_id = ${targetId}::uuid
-        AND r.started_at < ${cutoff}
+        AND r.started_at < ${at}
         AND r.started_at > ${after}::timestamptz
         AND r.started_at <= ${upTo}::timestamptz
     )
@@ -284,68 +310,97 @@ export function runWindowBoundaryStatement(
 	targetId: string,
 	after: string,
 	rows: number = DRY_RUN_WINDOW_ROWS,
+	cutoffAt?: string | null,
 ): SQL {
+	const at = frozenCutoff(cutoffAt);
 	return sql`SELECT r.started_at::text AS boundary FROM poly_position_gap_runs r
     WHERE r.billing_account_id = ${billingAccountId}
       AND r.target_id = ${targetId}::uuid
-      AND r.started_at < ${cutoff}
+      AND r.started_at < ${at}
       AND r.started_at > ${after}::timestamptz
     ORDER BY r.started_at
     OFFSET ${rows - 1}::int LIMIT 1`;
 }
 
 /**
- * Dry run, one account window: how many aged snapshots in `(after, upTo]` delete mode would
- * remove, and why the other aged snapshots stay (exclusive, in priority order: fill,
- * placed/error decision, kept run).
+ * Dry run, one account window `(after, upTo]` of ALL snapshots by `created_at`: per
+ * `algorithm_id` x `input_contract_version`, total and eligible rows and exact stored bytes
+ * (`pg_column_size` reads the TOAST pointer, no detoast), the distinct clock-hour buckets of
+ * the eligible rows, and why aged snapshots stay (exclusive, in priority order: fill,
+ * non-skipped decision, kept run). Probes run only for aged rows (`CASE` is lazy).
  */
 export function dryRunSnapshotsStatement(
 	billingAccountId: string,
 	after: string = BEGINNING,
 	upTo: string = END,
+	cutoffAt?: string | null,
 ): SQL {
-	return sql`WITH aged AS (
-      SELECT ${snapshotHasFill("s")} AS has_fill,
-        ${snapshotHasPlacedOrErrorDecision("s")} AS has_decision,
-        ${snapshotHasPinningRun("s", true)} AS has_kept_run
+	const at = frozenCutoff(cutoffAt);
+	return sql`WITH win AS (
+      SELECT s.algorithm_id, s.input_contract_version,
+        (pg_column_size(s.canonical_input) + pg_column_size(s.quality))::bigint AS bytes,
+        date_trunc('hour', s.created_at AT TIME ZONE 'UTC') AS hour,
+        s.created_at AS created_at,
+        s.input_snapshot_id AS snapshot_id,
+        s.created_at < ${at} AS aged,
+        CASE WHEN s.created_at < ${at} THEN ${snapshotHasFill("s")} ELSE false END AS has_fill,
+        CASE WHEN s.created_at < ${at} THEN ${snapshotHasPlacedOrErrorDecision("s")} ELSE false END AS has_decision,
+        CASE WHEN s.created_at < ${at} THEN ${snapshotHasPinningRun("s", true, at)} ELSE false END AS has_kept_run
       FROM poly_algorithm_input_snapshots s
       WHERE s.billing_account_id = ${billingAccountId}
-        AND s.created_at < ${cutoff}
         AND s.created_at > ${after}::timestamptz
         AND s.created_at <= ${upTo}::timestamptz
+    ),
+    flagged AS (
+      SELECT *, (aged AND NOT has_fill AND NOT has_decision AND NOT has_kept_run) AS eligible
+      FROM win
+    ),
+    ranked AS (
+      -- Eligible rows rank first in each (algorithm, contract version, hour); the oldest
+      -- young-enough one is the replay sample. Windows hold whole hours, so ranks are exact.
+      SELECT *, row_number() OVER (
+        PARTITION BY algorithm_id, input_contract_version, hour
+        ORDER BY (NOT eligible), created_at, snapshot_id
+      ) AS hour_rank
+      FROM flagged
     )
-    SELECT
-      count(*) FILTER (WHERE NOT has_fill AND NOT has_decision AND NOT has_kept_run)::int AS eligible,
-      count(*) FILTER (WHERE has_fill)::int AS kept_fill,
-      count(*) FILTER (WHERE NOT has_fill AND has_decision)::int AS kept_decision,
-      count(*) FILTER (WHERE NOT has_fill AND NOT has_decision AND has_kept_run)::int AS kept_run
-    FROM aged`;
+    SELECT algorithm_id, input_contract_version,
+      count(*)::int AS total_rows,
+      COALESCE(sum(bytes), 0)::bigint AS total_bytes,
+      count(*) FILTER (WHERE eligible)::int AS eligible_rows,
+      COALESCE(sum(bytes) FILTER (WHERE eligible), 0)::bigint AS eligible_bytes,
+      count(*) FILTER (WHERE eligible AND hour_rank = 1 AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int))::int AS sample_rows,
+      COALESCE(sum(bytes) FILTER (WHERE eligible AND hour_rank = 1 AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int)), 0)::bigint AS sample_bytes,
+      count(*) FILTER (WHERE aged AND has_fill)::int AS kept_fill,
+      count(*) FILTER (WHERE aged AND NOT has_fill AND has_decision)::int AS kept_decision,
+      count(*) FILTER (WHERE aged AND NOT has_fill AND NOT has_decision AND has_kept_run)::int AS kept_run
+    FROM ranked
+    GROUP BY algorithm_id, input_contract_version`;
 }
 
-/** Upper edge of the next snapshot dry-run window; see `runWindowBoundaryStatement`. */
+/**
+ * Upper edge of the next snapshot dry-run window: the end of the clock hour that holds the
+ * row `rows` places after `after` (as text, microsecond-exact), so every window holds whole
+ * hours and distinct hour buckets add exactly across windows. Null when fewer rows remain.
+ */
 export function snapshotWindowBoundaryStatement(
 	billingAccountId: string,
 	after: string,
 	rows: number = DRY_RUN_WINDOW_ROWS,
 ): SQL {
-	return sql`SELECT s.created_at::text AS boundary FROM poly_algorithm_input_snapshots s
-    WHERE s.billing_account_id = ${billingAccountId}
-      AND s.created_at < ${cutoff}
-      AND s.created_at > ${after}::timestamptz
-    ORDER BY s.created_at
-    OFFSET ${rows - 1}::int LIMIT 1`;
+	return sql`SELECT ((date_trunc('hour', edge.created_at AT TIME ZONE 'UTC') + interval '1 hour' - interval '1 microsecond') AT TIME ZONE 'UTC')::text AS boundary
+    FROM (
+      SELECT s.created_at FROM poly_algorithm_input_snapshots s
+      WHERE s.billing_account_id = ${billingAccountId}
+        AND s.created_at > ${after}::timestamptz
+      ORDER BY s.created_at
+      OFFSET ${rows - 1}::int LIMIT 1
+    ) edge`;
 }
 
-/** Mean stored size of `canonical_input` over at most 100 eligible snapshots (bytes are an estimate). */
-export function dryRunSnapshotSampleStatement(billingAccountId: string): SQL {
-	return sql`SELECT COALESCE(avg(pg_column_size(sample.canonical_input)), 0)::float8 AS mean_bytes
-    FROM (
-      SELECT s.canonical_input FROM poly_algorithm_input_snapshots s
-      WHERE s.billing_account_id = ${billingAccountId}
-        AND ${snapshotIsUnreferenced("s", true)}
-      ORDER BY s.created_at
-      LIMIT ${DRY_RUN_SAMPLE_ROWS}::int
-    ) sample`;
+/** The cutoff a walk freezes at its start, as microsecond-exact text. */
+export function walkCutoffStatement(): SQL {
+	return sql`SELECT (${cutoff})::text AS cutoff`;
 }
 
 export function maxWalSizeStatement(): SQL {
@@ -401,12 +456,9 @@ export function runTargetsStatement(): SQL {
 // Store: every statement in its own short transaction under SET LOCAL statement_timeout
 // ---------------------------------------------------------------------------
 
-export interface RunTarget {
-	billingAccountId: string;
-	targetId: string;
-}
+export type { RunTarget } from "./position-gap-lineage-dry-run";
 
-export interface LineageRetentionStore {
+export interface LineageRetentionStore extends DryRunStore {
 	missingIndexes(): Promise<string[]>;
 	snapshotAccounts(): Promise<string[]>;
 	runTargets(): Promise<RunTarget[]>;
@@ -415,49 +467,8 @@ export interface LineageRetentionStore {
 		billingAccountId: string,
 		limit: number,
 	): Promise<{ rows: number; bytes: number }>;
-	/** Window edges are timestamptz text (microsecond-exact); `after` exclusive, `upTo` inclusive. */
-	runWindowBoundary(
-		target: RunTarget,
-		after: string,
-		rows: number,
-	): Promise<string | null>;
-	dryRunRuns(target: RunTarget, after: string, upTo: string): Promise<DryRunRuns>;
-	snapshotWindowBoundary(
-		billingAccountId: string,
-		after: string,
-		rows: number,
-	): Promise<string | null>;
-	dryRunSnapshots(
-		billingAccountId: string,
-		after: string,
-		upTo: string,
-	): Promise<DryRunSnapshots>;
-	/** Mean stored `canonical_input` bytes over <=100 eligible snapshots. */
-	sampleSnapshotMeanBytes(billingAccountId: string): Promise<number>;
 	/** `SHOW max_wal_size`: the WAL bound a tick's deletes must stay under. */
 	maxWalSize(): Promise<string>;
-}
-
-export interface DryRunRuns {
-	/** Aged runs delete mode would remove. */
-	eligible: number;
-	/** Aged runs kept because status is failed, halted or running. */
-	keptStatus: number;
-	/** Aged finished runs kept because an action or cohort references them. */
-	keptReferenced: number;
-	/** Aged finished, unreferenced runs kept as the newest of their target. */
-	keptNewest: number;
-}
-
-export interface DryRunSnapshots {
-	/** Aged snapshots delete mode would remove. */
-	eligible: number;
-	/** Aged snapshots kept because a fill references them. */
-	keptFill: number;
-	/** Aged snapshots kept because a placed/error decision references them. */
-	keptDecision: number;
-	/** Aged snapshots kept because a kept run references them. */
-	keptRun: number;
 }
 
 function rowsOf(result: unknown): Array<Record<string, unknown>> {
@@ -514,24 +525,30 @@ export function createLineageRetentionStore(
 		async pruneSnapshots(billingAccountId, limit) {
 			return sized(await run(pruneSnapshotsStatement(billingAccountId, limit)));
 		},
-		async runWindowBoundary(target, after, rows) {
+		async walkCutoff() {
+			const [row] = await run(walkCutoffStatement());
+			return String(row?.cutoff);
+		},
+		async runWindowBoundary(target, after, rows, cutoffAt) {
 			const [row] = await run(
 				runWindowBoundaryStatement(
 					target.billingAccountId,
 					target.targetId,
 					after,
 					rows,
+					cutoffAt,
 				),
 			);
 			return row?.boundary === undefined ? null : String(row.boundary);
 		},
-		async dryRunRuns(target, after, upTo) {
+		async dryRunRuns(target, after, upTo, cutoffAt) {
 			const [row] = await run(
 				dryRunRunsStatement(
 					target.billingAccountId,
 					target.targetId,
 					after,
 					upTo,
+					cutoffAt,
 				),
 			);
 			return {
@@ -541,117 +558,36 @@ export function createLineageRetentionStore(
 				keptNewest: Number(row?.kept_newest ?? 0),
 			};
 		},
-		async snapshotWindowBoundary(billingAccountId, after, rows) {
+		async snapshotWindowBoundary(billingAccountId, after, rows, _cutoffAt) {
 			const [row] = await run(
 				snapshotWindowBoundaryStatement(billingAccountId, after, rows),
 			);
 			return row?.boundary === undefined ? null : String(row.boundary);
 		},
-		async dryRunSnapshots(billingAccountId, after, upTo) {
-			const [row] = await run(
-				dryRunSnapshotsStatement(billingAccountId, after, upTo),
+		async dryRunSnapshots(billingAccountId, after, upTo, cutoffAt) {
+			const rows = await run(
+				dryRunSnapshotsStatement(billingAccountId, after, upTo, cutoffAt),
 			);
 			return {
-				eligible: Number(row?.eligible ?? 0),
-				keptFill: Number(row?.kept_fill ?? 0),
-				keptDecision: Number(row?.kept_decision ?? 0),
-				keptRun: Number(row?.kept_run ?? 0),
+				groups: rows.map((r) => ({
+					algorithmId: String(r.algorithm_id),
+					contractVersion: String(r.input_contract_version),
+					totalRows: Number(r.total_rows ?? 0),
+					totalBytes: Number(r.total_bytes ?? 0),
+					eligibleRows: Number(r.eligible_rows ?? 0),
+					eligibleBytes: Number(r.eligible_bytes ?? 0),
+					sampleRows: Number(r.sample_rows ?? 0),
+					sampleBytes: Number(r.sample_bytes ?? 0),
+				})),
+				keptFill: rows.reduce((n, r) => n + Number(r.kept_fill ?? 0), 0),
+				keptDecision: rows.reduce((n, r) => n + Number(r.kept_decision ?? 0), 0),
+				keptRun: rows.reduce((n, r) => n + Number(r.kept_run ?? 0), 0),
 			};
-		},
-		async sampleSnapshotMeanBytes(billingAccountId) {
-			const [row] = await run(dryRunSnapshotSampleStatement(billingAccountId));
-			return Number(row?.mean_bytes ?? 0);
 		},
 		async maxWalSize() {
 			const [row] = await run(maxWalSizeStatement());
 			return String(row?.max_wal_size ?? "unknown");
 		},
-	};
-}
-
-// ---------------------------------------------------------------------------
-// Windowed dry-run counts
-// ---------------------------------------------------------------------------
-
-/**
- * Count one target's aged runs window by window, so no statement scans the whole backlog.
- * `complete` is false when `shouldStop` cut the walk short.
- */
-export async function countEligibleRuns(
-	store: LineageRetentionStore,
-	target: RunTarget,
-	shouldStop: () => boolean,
-	windowRows: number = DRY_RUN_WINDOW_ROWS,
-): Promise<{ counts: DryRunRuns; complete: boolean }> {
-	const counts: DryRunRuns = {
-		eligible: 0,
-		keptStatus: 0,
-		keptReferenced: 0,
-		keptNewest: 0,
-	};
-	let after = BEGINNING;
-	for (;;) {
-		if (shouldStop()) return { counts, complete: false };
-		const boundary = await store.runWindowBoundary(target, after, windowRows);
-		const window = await store.dryRunRuns(target, after, boundary ?? END);
-		counts.eligible += window.eligible;
-		counts.keptStatus += window.keptStatus;
-		counts.keptReferenced += window.keptReferenced;
-		counts.keptNewest += window.keptNewest;
-		if (boundary === null) return { counts, complete: true };
-		after = boundary;
-	}
-}
-
-/** Count one account's aged snapshots window by window, then estimate bytes from a sample. */
-export async function countEligibleSnapshots(
-	store: LineageRetentionStore,
-	billingAccountId: string,
-	shouldStop: () => boolean,
-	windowRows: number = DRY_RUN_WINDOW_ROWS,
-): Promise<{
-	counts: DryRunSnapshots;
-	estimatedBytes: number;
-	complete: boolean;
-}> {
-	const counts: DryRunSnapshots = {
-		eligible: 0,
-		keptFill: 0,
-		keptDecision: 0,
-		keptRun: 0,
-	};
-	let after = BEGINNING;
-	let complete = false;
-	for (;;) {
-		if (shouldStop()) break;
-		const boundary = await store.snapshotWindowBoundary(
-			billingAccountId,
-			after,
-			windowRows,
-		);
-		const window = await store.dryRunSnapshots(
-			billingAccountId,
-			after,
-			boundary ?? END,
-		);
-		counts.eligible += window.eligible;
-		counts.keptFill += window.keptFill;
-		counts.keptDecision += window.keptDecision;
-		counts.keptRun += window.keptRun;
-		if (boundary === null) {
-			complete = true;
-			break;
-		}
-		after = boundary;
-	}
-	const mean =
-		counts.eligible > 0
-			? await store.sampleSnapshotMeanBytes(billingAccountId)
-			: 0;
-	return {
-		counts,
-		estimatedBytes: Math.round(counts.eligible * mean),
-		complete,
 	};
 }
 
@@ -668,28 +604,12 @@ export interface LineageRetentionResult {
 	snapshotBytesDeleted: number;
 	/** Statements that deleted at least one row. */
 	batches: number;
-	/** Dry run only: what the delete mode would remove. */
-	eligibleRuns: number;
-	eligibleSnapshots: number;
-	/** Estimate: eligible snapshots x mean stored `canonical_input` size of a <=100-row sample. */
-	eligibleSnapshotBytes: number;
-	/** Dry run only: false when the deadline or a failed unit left the counts partial. */
-	dryRunComplete: boolean;
-	/** Dry run only: aged rows kept, by reason (exclusive, priority order). */
-	keptRunsStatus: number;
-	keptRunsReferenced: number;
-	keptRunsNewest: number;
-	keptSnapshotsFill: number;
-	keptSnapshotsDecision: number;
-	keptSnapshotsRun: number;
-	/** Dry run only: eligible snapshots and estimated bytes per account. */
-	perAccount: Array<{
-		billingAccountId: string;
-		eligibleSnapshots: number;
-		estimatedBytes: number;
-	}>;
+	/** Dry run only: the walk's totals so far (complete when `dryRun.complete`). */
+	dryRun: DryRunSummary | null;
 	/** Dry run only: `SHOW max_wal_size`. */
 	maxWalSize: string | null;
+	/** Dry run only: a finished walk is still fresh, so this tick did nothing. */
+	dryRunFresh: boolean;
 	/** Batches skipped on FK violation 23503. */
 	fkSkips: number;
 	/** Units (target or account) that failed and were dropped for this tick. */
@@ -714,6 +634,8 @@ export interface LineageRetentionDeps {
 	/** Injectable for tests; the default yields one macrotask. */
 	yieldToEventLoop?: () => Promise<void>;
 	deadlineMs?: number;
+	/** Dry run only: the walk the job keeps across ticks; a fresh one per tick when absent. */
+	dryRunWalk?: DryRunWalk;
 	runsPerTick?: number;
 	snapshotsPerTick?: number;
 }
@@ -762,18 +684,9 @@ export async function pruneUnreferencedPositionGapLineage(
 		snapshotsDeleted: 0,
 		snapshotBytesDeleted: 0,
 		batches: 0,
-		eligibleRuns: 0,
-		eligibleSnapshots: 0,
-		eligibleSnapshotBytes: 0,
-		dryRunComplete: true,
-		keptRunsStatus: 0,
-		keptRunsReferenced: 0,
-		keptRunsNewest: 0,
-		keptSnapshotsFill: 0,
-		keptSnapshotsDecision: 0,
-		keptSnapshotsRun: 0,
-		perAccount: [],
+		dryRun: null,
 		maxWalSize: null,
+		dryRunFresh: false,
 		fkSkips: 0,
 		failures: 0,
 		failedCode: null,
@@ -812,59 +725,48 @@ export async function pruneUnreferencedPositionGapLineage(
 
 	try {
 		const discoveryStart = now();
+		const walk = deps.mode === "dry_run" ? (deps.dryRunWalk ?? newDryRunWalk()) : null;
+		if (walk && walk.completedAtMs !== null) {
+			if (now() - walk.completedAtMs < DRY_RUN_REFRESH_MS) {
+				result.dryRunFresh = true;
+				return result;
+			}
+			resetDryRunWalk(walk);
+		}
 		const missing = await deps.store.missingIndexes();
 		if (missing.length > 0) {
 			result.skippedMissingIndexes = missing;
 			return result;
 		}
-		const targets = await deps.store.runTargets();
-		const accounts = await deps.store.snapshotAccounts();
-		result.phaseMs.discovery = now() - discoveryStart;
-		result.targetsSeen = targets.length;
-		result.accountsSeen = accounts.length;
 
-		if (deps.mode === "dry_run") {
-			const stop = () => pastDeadline();
-			for (const target of targets) {
-				if (pastDeadline()) break;
-				await unit(
-					() => countEligibleRuns(deps.store, target, stop),
-					(v) => {
-						result.eligibleRuns += v.counts.eligible;
-						result.keptRunsStatus += v.counts.keptStatus;
-						result.keptRunsReferenced += v.counts.keptReferenced;
-						result.keptRunsNewest += v.counts.keptNewest;
-						if (!v.complete) result.dryRunComplete = false;
-					},
-				);
+		if (walk) {
+			// A resumable walk: discovery only when it starts, windows until the tick's deadline.
+			if (walk.units === null) {
+				const targets = await deps.store.runTargets();
+				const accounts = await deps.store.snapshotAccounts();
+				const frozen = await deps.store.walkCutoff();
+				startDryRunWalk(walk, targets, accounts, now(), frozen);
+				result.targetsSeen = targets.length;
+				result.accountsSeen = accounts.length;
 			}
-			for (const account of accounts) {
-				if (pastDeadline()) break;
-				await unit(
-					() => countEligibleSnapshots(deps.store, account, stop),
-					(v) => {
-						result.eligibleSnapshots += v.counts.eligible;
-						result.eligibleSnapshotBytes += v.estimatedBytes;
-						result.keptSnapshotsFill += v.counts.keptFill;
-						result.keptSnapshotsDecision += v.counts.keptDecision;
-						result.keptSnapshotsRun += v.counts.keptRun;
-						result.perAccount.push({
-							billingAccountId: account,
-							eligibleSnapshots: v.counts.eligible,
-							estimatedBytes: v.estimatedBytes,
-						});
-						if (!v.complete) result.dryRunComplete = false;
-					},
-				);
-			}
+			result.phaseMs.discovery = now() - discoveryStart;
+			await advanceDryRunWalk(deps.store, walk, pastDeadline);
 			await unit(
 				() => deps.store.maxWalSize(),
 				(v) => {
 					result.maxWalSize = v;
 				},
 			);
+			if (isWalkDone(walk)) walk.completedAtMs = now();
+			result.dryRun = summarizeDryRunWalk(walk);
 			return result;
 		}
+
+		const targets = await deps.store.runTargets();
+		const accounts = await deps.store.snapshotAccounts();
+		result.phaseMs.discovery = now() - discoveryStart;
+		result.targetsSeen = targets.length;
+		result.accountsSeen = accounts.length;
 
 		let runsLeft = deps.runsPerTick ?? RUNS_PER_TICK;
 		let activeTargets = targets;
@@ -961,28 +863,63 @@ export async function runPositionGapLineageRetentionTick(
 			"position-gap lineage retention skipped: probe indexes are missing or invalid",
 		);
 	} else if (result.mode === "dry_run") {
+		const d = result.dryRun;
+		if (result.dryRunFresh || d === null) return result;
 		deps.logger.info(
 			{
 				event: EVENT_NAMES.POLY_DB_RETENTION_DRY_RUN,
 				...common,
-				complete:
-					result.dryRunComplete &&
-					result.failures === 0 &&
-					!result.hitDeadline,
-				eligible_runs: result.eligibleRuns,
-				eligible_snapshots: result.eligibleSnapshots,
-				eligible_snapshot_bytes_estimate: result.eligibleSnapshotBytes,
-				kept_runs_status: result.keptRunsStatus,
-				kept_runs_referenced_by_action_or_cohort: result.keptRunsReferenced,
-				kept_runs_newest: result.keptRunsNewest,
-				kept_snapshots_fill: result.keptSnapshotsFill,
-				kept_snapshots_placed_or_error_decision: result.keptSnapshotsDecision,
-				kept_snapshots_kept_run: result.keptSnapshotsRun,
+				complete: d.complete,
+				failed_units: d.failedUnits,
+				cutoff: d.cutoff,
+				units_done: d.unitsDone,
+				units_total: d.unitsTotal,
+				windows: d.windows,
+				eligible_runs: d.eligibleRuns,
+				eligible_snapshots: d.eligibleSnapshots,
+				eligible_snapshot_bytes: d.eligibleSnapshotBytes,
+				eligible_snapshots_before_sample: d.eligibleSnapshotsBeforeSample,
+				eligible_snapshot_bytes_before_sample: d.eligibleSnapshotBytesBeforeSample,
+				total_snapshots: d.totalSnapshots,
+				total_snapshot_bytes: d.totalSnapshotBytes,
+				sample_rows: d.sampleRows,
+				sample_bytes: d.sampleBytes,
+				kept_runs_status: d.keptRunsStatus,
+				kept_runs_referenced_by_action_or_cohort: d.keptRunsReferenced,
+				kept_runs_newest: d.keptRunsNewest,
+				kept_snapshots_fill: d.keptSnapshotsFill,
+				kept_snapshots_placed_or_error_decision: d.keptSnapshotsDecision,
+				kept_snapshots_kept_run: d.keptSnapshotsRun,
 				max_wal_size: result.maxWalSize,
-				per_account: result.perAccount,
+				per_account: d.perAccount.map((a) => ({
+					billing_account_id: a.billingAccountId,
+					eligible_rows_before_sample: a.eligibleSnapshots,
+					eligible_bytes_before_sample: a.eligibleBytes,
+				})),
+				groups_total: d.groups.length,
+				by_algorithm: d.groups.slice(0, 20).map((g) => ({
+					algorithm_id: g.algorithmId,
+					input_contract_version: g.contractVersion,
+					total_rows: g.totalRows,
+					total_bytes: g.totalBytes,
+					eligible_rows: g.eligibleRows,
+					eligible_bytes: g.eligibleBytes,
+					sample_rows: g.sampleRows,
+				})),
 			},
 			"position-gap lineage retention dry run: rows and bytes a delete would remove",
 		);
+		if (d.failedUnits > 0) {
+			deps.logger.warn(
+				{
+					event: EVENT_NAMES.POLY_DB_RETENTION_FAILED,
+					...common,
+					code: d.failedCode,
+					failures: d.failedUnits,
+				},
+				"position-gap lineage retention dry-run unit failed; the next tick retries it",
+			);
+		}
 	} else {
 		deps.logger.info(
 			{

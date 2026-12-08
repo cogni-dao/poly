@@ -6060,6 +6060,34 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "poly_copy_trade_fills_open_lifecycle_idx": {
+          "name": "poly_copy_trade_fills_open_lifecycle_idx",
+          "columns": [
+            {
+              "expression": "billing_account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "target_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "fill_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "((\"poly_copy_trade_fills\".\"position_lifecycle\" IS NULL AND (\"poly_copy_trade_fills\".\"status\" IN ('filled', 'partial')\n            OR CASE\n              WHEN \"poly_copy_trade_fills\".\"attributes\"->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'\n                THEN (\"poly_copy_trade_fills\".\"attributes\"->>'filled_size_usdc')::numeric\n              ELSE 0\n            END > 0))\n          OR \"poly_copy_trade_fills\".\"position_lifecycle\" IN ('unresolved', 'open', 'closing', 'resolving'))\n          AND \"poly_copy_trade_fills\".\"attributes\"->>'closed_at' IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {},

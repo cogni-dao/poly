@@ -717,6 +717,13 @@
       "breakpoints": true
     },
     {
+      "idx": 103,
+      "version": "7",
+      "when": 1796724000000,
+      "tag": "0103_open_lifecycle_index",
+      "breakpoints": true
+    },
+    {
       "idx": 104,
       "version": "7",
       "when": 1796756410263,

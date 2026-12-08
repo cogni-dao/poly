@@ -45,8 +45,31 @@ const logger = {
 };
 
 describe("market outcome condition discovery", () => {
-  it("uses daily rollups and never scans raw fills in normal mode", async () => {
-    const db = captureDb([], "array");
+  function tieredDb() {
+    const held: string[] = [];
+    const research: string[] = [];
+    const db = {
+      held,
+      research,
+      execute: async (query: unknown) => {
+        held.push(new PgDialect().sqlToQuery(query as never).sql);
+        return [];
+      },
+      transaction: async (
+        fn: (tx: { execute: (q: unknown) => Promise<unknown[]> }) => unknown
+      ) =>
+        fn({
+          execute: async (query: unknown) => {
+            research.push(new PgDialect().sqlToQuery(query as never).sql);
+            return [];
+          },
+        }),
+    };
+    return db;
+  }
+
+  it("reads research tokens from daily rollups under a local 1.5 s timeout, never raw fills", async () => {
+    const db = tieredDb();
 
     await runMarketOutcomeTick({
       db: db as never,
@@ -55,7 +78,8 @@ describe("market outcome condition discovery", () => {
       metrics: {} as never,
     });
 
-    const query = db.captured[0] ?? "";
+    expect(db.research[0]).toBe("SET LOCAL statement_timeout = 1500");
+    const query = db.research[1] ?? "";
     expect(query).toContain("FROM poly_trader_fill_rollups_daily");
     expect(query).toContain(
       "WHERE last_observed_at > now() - INTERVAL '30 days'"
@@ -63,21 +87,24 @@ describe("market outcome condition discovery", () => {
     expect(query).not.toContain("FROM poly_trader_fills");
   });
 
-  it("uses the full rollup history, not raw fills, during boot backfill", async () => {
-    const db = captureDb([], "array");
+  it("selects held tokens without a table-wide outcome aggregate or any backfill", async () => {
+    const db = tieredDb();
 
     await runMarketOutcomeTick({
       db: db as never,
       clobClient: { getMarketResolution: async () => null },
       logger: logger as never,
       metrics: {} as never,
-      includeBackfill: true,
     });
 
-    const query = db.captured[0] ?? "";
-    expect(query).toContain("FROM poly_trader_fill_rollups_daily");
-    expect(query).not.toContain("last_observed_at > now()");
-    expect(query).not.toContain("FROM poly_trader_fills");
+    for (const query of [db.held[0] ?? "", db.research[1] ?? ""]) {
+      expect(query).toContain("poly_market_outcomes o");
+      expect(query).toContain("lower(o.condition_id) =");
+      expect(query).not.toContain("GROUP BY lower(condition_id), token_id");
+      expect(query).not.toContain("FROM poly_trader_fills");
+    }
+    expect(db.held[0]).toContain("FROM poly_copy_trade_fills f");
+    expect(db.held[0]).toContain("w.kind = 'cogni_wallet'");
   });
 });
 
