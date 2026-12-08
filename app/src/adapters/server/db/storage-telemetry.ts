@@ -19,9 +19,9 @@
 
 import { type SQL, sql } from "drizzle-orm";
 import {
-  polyDbDatabaseBytes,
-  polyDbRelationBytes,
-  polyDbRelationDeadTuples,
+	polyDbDatabaseBytes,
+	polyDbRelationBytes,
+	polyDbRelationDeadTuples,
 } from "@/shared/observability/server/metrics";
 
 /** Largest relations kept per sample. */
@@ -30,36 +30,36 @@ export const STORAGE_TOP_RELATIONS = 25;
 export const STORAGE_LOG_TOP_RELATIONS = 5;
 
 export interface StorageRelation {
-  readonly relation: string;
-  readonly bytes: number;
-  readonly deadTuples: number;
+	readonly relation: string;
+	readonly bytes: number;
+	readonly deadTuples: number;
 }
 
 export interface StorageSample {
-  readonly databaseBytes: number;
-  /** Largest first. */
-  readonly relations: readonly StorageRelation[];
+	readonly databaseBytes: number;
+	/** Largest first. */
+	readonly relations: readonly StorageRelation[];
 }
 
 /** The slice of a Drizzle transaction the sampler needs; node-postgres and postgres-js both satisfy it. */
 export interface StorageTx {
-  execute(query: SQL): Promise<unknown>;
+	execute(query: SQL): Promise<unknown>;
 }
 
 export interface StorageDb {
-  transaction<T>(fn: (tx: StorageTx) => Promise<T>): Promise<T>;
+	transaction<T>(fn: (tx: StorageTx) => Promise<T>): Promise<T>;
 }
 
 /** `execute()` returns a bare array on postgres-js and `{ rows }` on node-postgres. */
 const rowsOf = (result: unknown): Record<string, unknown>[] =>
-  Array.isArray(result)
-    ? (result as Record<string, unknown>[])
-    : (((result as { rows?: Record<string, unknown>[] } | null)?.rows ??
-        []) as Record<string, unknown>[]);
+	Array.isArray(result)
+		? (result as Record<string, unknown>[])
+		: (((result as { rows?: Record<string, unknown>[] } | null)?.rows ??
+				[]) as Record<string, unknown>[]);
 
 function nonNegativeNumber(value: unknown): number {
-  const parsed = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+	const parsed = typeof value === "number" ? value : Number(value);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
 
 /**
@@ -68,53 +68,53 @@ function nonNegativeNumber(value: unknown): number {
  * that are absent or negative read as 0 (`pg_stat_user_tables` can lag a new table).
  */
 export function shapeStorageSample(
-  databaseRows: readonly Record<string, unknown>[],
-  relationRows: readonly Record<string, unknown>[]
+	databaseRows: readonly Record<string, unknown>[],
+	relationRows: readonly Record<string, unknown>[],
 ): StorageSample {
-  const databaseBytes = Number(databaseRows[0]?.database_bytes);
-  if (!Number.isFinite(databaseBytes) || databaseBytes < 0) {
-    throw new Error("storage_sample_malformed: database_bytes missing");
-  }
-  const relations = relationRows
-    .flatMap((row) =>
-      typeof row.relation === "string" && row.relation.length > 0
-        ? [
-            {
-              relation: row.relation,
-              bytes: nonNegativeNumber(row.bytes),
-              deadTuples: nonNegativeNumber(row.dead_tuples),
-            },
-          ]
-        : []
-    )
-    .sort((a, b) => b.bytes - a.bytes)
-    .slice(0, STORAGE_TOP_RELATIONS);
-  return { databaseBytes, relations };
+	const databaseBytes = Number(databaseRows[0]?.database_bytes);
+	if (!Number.isFinite(databaseBytes) || databaseBytes < 0) {
+		throw new Error("storage_sample_malformed: database_bytes missing");
+	}
+	const relations = relationRows
+		.flatMap((row) =>
+			typeof row.relation === "string" && row.relation.length > 0
+				? [
+						{
+							relation: row.relation,
+							bytes: nonNegativeNumber(row.bytes),
+							deadTuples: nonNegativeNumber(row.dead_tuples),
+						},
+					]
+				: [],
+		)
+		.sort((a, b) => b.bytes - a.bytes)
+		.slice(0, STORAGE_TOP_RELATIONS);
+	return { databaseBytes, relations };
 }
 
 /** The relations carried in the sampled log line: name and bytes only. */
 export function topRelationsForLog(
-  sample: StorageSample,
-  limit = STORAGE_LOG_TOP_RELATIONS
+	sample: StorageSample,
+	limit = STORAGE_LOG_TOP_RELATIONS,
 ): { relation: string; bytes: number }[] {
-  return sample.relations
-    .slice(0, limit)
-    .map(({ relation, bytes }) => ({ relation, bytes }));
+	return sample.relations
+		.slice(0, limit)
+		.map(({ relation, bytes }) => ({ relation, bytes }));
 }
 
-/** One bounded, read-only catalog transaction on the service pool. */
+/** One bounded, read-only catalog transaction on the service-READ pool. */
 export async function sampleDatabaseStorage(
-  db: StorageDb
+	db: StorageDb,
 ): Promise<StorageSample> {
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
-    const databaseRows = rowsOf(
-      await tx.execute(
-        sql`SELECT pg_database_size(current_database())::text AS database_bytes`
-      )
-    );
-    const relationRows = rowsOf(
-      await tx.execute(sql`
+	return db.transaction(async (tx) => {
+		await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+		const databaseRows = rowsOf(
+			await tx.execute(
+				sql`SELECT pg_database_size(current_database())::text AS database_bytes`,
+			),
+		);
+		const relationRows = rowsOf(
+			await tx.execute(sql`
         SELECT c.relname::text AS relation,
                pg_total_relation_size(c.oid)::text AS bytes,
                COALESCE(s.n_dead_tup, 0)::text AS dead_tuples
@@ -124,19 +124,19 @@ export async function sampleDatabaseStorage(
          WHERE n.nspname = 'public' AND c.relkind = 'r'
          ORDER BY pg_total_relation_size(c.oid) DESC
          LIMIT ${sql.raw(String(STORAGE_TOP_RELATIONS))}
-      `)
-    );
-    return shapeStorageSample(databaseRows, relationRows);
-  });
+      `),
+		);
+		return shapeStorageSample(databaseRows, relationRows);
+	});
 }
 
 /** Replace the storage gauges with this sample. Relation gauges are reset first. */
 export function publishStorageGauges(sample: StorageSample): void {
-  polyDbDatabaseBytes.set(sample.databaseBytes);
-  polyDbRelationBytes.reset();
-  polyDbRelationDeadTuples.reset();
-  for (const r of sample.relations) {
-    polyDbRelationBytes.labels({ relation: r.relation }).set(r.bytes);
-    polyDbRelationDeadTuples.labels({ relation: r.relation }).set(r.deadTuples);
-  }
+	polyDbDatabaseBytes.set(sample.databaseBytes);
+	polyDbRelationBytes.reset();
+	polyDbRelationDeadTuples.reset();
+	for (const r of sample.relations) {
+		polyDbRelationBytes.labels({ relation: r.relation }).set(r.bytes);
+		polyDbRelationDeadTuples.labels({ relation: r.relation }).set(r.deadTuples);
+	}
 }
