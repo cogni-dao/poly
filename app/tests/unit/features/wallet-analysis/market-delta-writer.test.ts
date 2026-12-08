@@ -12,6 +12,7 @@
  * that no store call is open while an HTTP call runs.
  */
 import { describe, expect, it } from "vitest";
+import { nextTickDelayMs } from "@/bootstrap/jobs/market-delta-refresh.job";
 import {
 	type DataApiPositionRow,
 	type DataApiPositionsPort,
@@ -186,6 +187,24 @@ class FakeStore implements MarketDeltaStore {
 				? { complete: mine[0].complete, reason: mine[0].reason }
 				: null;
 		});
+	}
+	latestRuns(wallets: readonly string[]) {
+		return this.call(() =>
+			wallets.flatMap((w) => {
+				const mine = this.runs
+					.filter((r) => r.walletAddress === w)
+					.sort((x, y) => y.startedAtMs - x.startedAtMs);
+				return mine[0]
+					? [
+							{
+								walletAddress: w,
+								complete: mine[0].complete,
+								reason: mine[0].reason,
+							},
+						]
+					: [];
+			}),
+		);
 	}
 	abandonStaleRuns(beforeMs: number) {
 		return this.call(() => {
@@ -448,6 +467,7 @@ function setup() {
 	const { log, lines } = logger();
 	let now = NOW;
 	let idCounter = 0;
+	const sleeps: number[] = [];
 	const tick = (limits: Record<string, number> = {}) =>
 		runMarketDeltaRefreshTick({
 			store,
@@ -455,7 +475,9 @@ function setup() {
 			gamma,
 			logger: log,
 			nowMs: () => now,
-			sleep: async () => undefined,
+			sleep: async (ms) => {
+				sleeps.push(ms);
+			},
 			randomId: () => `00000000-0000-4000-8000-${String(++idCounter).padStart(12, "0")}`,
 			limits: { backfillDays: 0, ...limits },
 		});
@@ -463,6 +485,7 @@ function setup() {
 		store,
 		dataApi,
 		gamma,
+		sleeps,
 		lines,
 		tick,
 		advance: (ms: number) => {
@@ -823,8 +846,8 @@ describe("market-delta writer tick", () => {
 		for (
 			let i = 0;
 			i < 12 &&
-			s.store.runs.filter((r) => r.walletAddress === T).at(-1)?.complete !==
-				true;
+			s.store.runs.filter((r) => r.walletAddress === T).at(-1)?.reason !==
+				null;
 			i += 1
 		) {
 			s.advance(HOUR + 10 * 60_000);
@@ -858,7 +881,7 @@ describe("market-delta writer tick", () => {
 		for (let i = 0; i < 12; i += 1) {
 			await s.tick(lim);
 			const last = s.store.runs.filter((r) => r.walletAddress === T).at(-1);
-			if (last?.complete) break;
+			if (last?.reason === null) break;
 			cursors.push(Number(last?.reason?.split(":")[1]));
 			s.advance(HOUR + 10 * 60_000);
 		}
@@ -1358,6 +1381,112 @@ describe("market-delta writer tick", () => {
 				event: "poly.market_delta.refresh",
 				unreferenced_legs: 0,
 			});
+		});
+	});
+
+	describe("first rows without waiting hours (catch-up)", () => {
+		async function rateLimit(times: number, s: ReturnType<typeof setup>) {
+			const { PolyDataApiRateLimitedError } = await import(
+				"@cogni/poly-market-provider/adapters/polymarket"
+			);
+			const real = s.dataApi.listPage.bind(s.dataApi);
+			let failed = 0;
+			s.dataApi.listPage = async (wallet, params) => {
+				if (failed < times) {
+					failed += 1;
+					throw new PolyDataApiRateLimitedError("/v2/positions", 1_000);
+				}
+				return real(wallet, params);
+			};
+		}
+
+		it("walks our small wallet before the target's whale walk", async () => {
+			const s = setup();
+			seedBooks(s);
+			await s.tick();
+			expect(s.dataApi.calls[0]?.wallet).toBe(O);
+			expect(s.dataApi.calls.at(-1)?.wallet).toBe(T);
+			expect(s.store.runs.map((r) => r.walletAddress)).toEqual([O, T]);
+		});
+
+		it("waits out a rate limit and asks for the same page again instead of ending the walk", async () => {
+			const s = setup();
+			seedBooks(s);
+			await rateLimit(3, s);
+			const result = await s.tick();
+			expect(result.wallets.every((w) => w.complete && w.reason !== "rate_limited")).toBe(true);
+			expect(s.store.rows.size).toBe(2);
+			// Three waits, each at least the 5 s minimum and at most the 30 s ceiling.
+			const waits = s.sleeps.filter((ms) => ms >= 5_000);
+			expect(waits).toHaveLength(3);
+			expect(waits.every((ms) => ms <= 30_000)).toBe(true);
+		});
+
+		it("ends a walk as rate_limited only after the wait budget, and the tick says catch up", async () => {
+			const s = setup();
+			seedBooks(s);
+			await rateLimit(1_000, s);
+			const result = await s.tick({ rateLimitMaxWaits: 2 });
+			expect(result.wallets.every((w) => w.reason === "rate_limited")).toBe(true);
+			expect(result.catchUp).toBe(true);
+			expect(s.store.rows.size).toBe(0);
+		});
+
+		it("does not let a pending backfill block rows or the complete flag of the hourly windows", async () => {
+			const s = setup();
+			s.dataApi.books.set(O, []);
+			s.dataApi.books.set(T, [
+				closedRow(T, 1, { last_event_at: ago(4 * DAY) }),
+				closedRow(T, 2, { last_event_at: ago(14 * DAY) }),
+				closedRow(T, 3, { last_event_at: ago(25 * DAY) }),
+			]);
+			for (let i = 1; i <= 3; i += 1) s.gamma.markets.set(COND(i), gammaMarket(i));
+			const result = await s.tick({ backfillDays: 30, backfillLegBudget: 1 });
+			const target = result.wallets.find((w) => w.wallet === T);
+			expect(target?.reason).toMatch(/^backfill_pending:\d+$/);
+			// The hourly windows are whole, so the reading is available and the in-window market has its row.
+			expect(target?.complete).toBe(true);
+			expect([...s.store.rows.values()].map((r) => r.market)).toContain("ev-1");
+			expect(result.catchUp).toBe(true);
+		});
+
+		it("ticks again after the short catch-up gap while incomplete, and after the hourly gap once complete", async () => {
+			const s = setup();
+			s.dataApi.books.set(O, []);
+			s.dataApi.books.set(T, [
+				closedRow(T, 1, { last_event_at: ago(4 * DAY) }),
+				closedRow(T, 2, { last_event_at: ago(14 * DAY) }),
+			]);
+			for (let i = 1; i <= 2; i += 1) s.gamma.markets.set(COND(i), gammaMarket(i));
+			const lim = { backfillDays: 30, backfillLegBudget: 1 };
+			await s.tick(lim);
+			s.advance(2 * 60_000);
+			expect((await s.tick(lim)).skipped).toBe("ran_recently");
+			s.advance(3 * 60_000);
+			// 5 minutes after the first tick: runs, and walks one more backfill slice.
+			expect((await s.tick(lim)).skipped).toBeNull();
+			for (let i = 0; i < 12; i += 1) {
+				s.advance(5 * 60_000);
+				const r = await s.tick(lim);
+				if (!r.catchUp) break;
+			}
+			// Backfill done and complete: the hourly gap applies again.
+			s.advance(10 * 60_000);
+			const again = await s.tick(lim);
+			expect(again.skipped).toBe("ran_recently");
+			expect(again.catchUp).toBe(false);
+		});
+
+		it("schedules the next tick: 5 minutes while catching up, an hour once whole", () => {
+			const HOUR_MS = 3_600_000;
+			const FIVE = 300_000;
+			expect(nextTickDelayMs({ skipped: null, catchUp: true }, HOUR_MS, FIVE)).toBe(FIVE);
+			expect(nextTickDelayMs({ skipped: null, catchUp: false }, HOUR_MS, FIVE)).toBe(HOUR_MS);
+			expect(nextTickDelayMs({ skipped: "ran_recently", catchUp: true }, HOUR_MS, FIVE)).toBe(60_000);
+			expect(nextTickDelayMs({ skipped: "ran_recently", catchUp: false }, HOUR_MS, FIVE)).toBe(HOUR_MS);
+			expect(nextTickDelayMs({ skipped: "no_pairs" }, HOUR_MS, FIVE)).toBe(HOUR_MS);
+			// A tick that threw is retried soon.
+			expect(nextTickDelayMs(null, HOUR_MS, FIVE)).toBe(FIVE);
 		});
 	});
 });

@@ -222,6 +222,10 @@ export interface MarketDeltaStore {
 	listPairs(): Promise<readonly MarketDeltaPair[]>;
 	/** Start time of the newest run of any wallet; null when there is none. */
 	newestRunStartedAtMs(): Promise<number | null>;
+	/** The newest run of each of these wallets (any state): what decides the catch-up cadence. */
+	latestRuns(
+		wallets: readonly string[],
+	): Promise<readonly { walletAddress: string; complete: boolean; reason: string | null }[]>;
 	/**
 	 * The resume state of one wallet's one-time CLOSED backfill: the reason text of the newest
 	 * run that is complete or carries a `backfill_` reason (`backfill_pending:<cursor>` while it
@@ -791,6 +795,32 @@ export function createDrizzleMarketDeltaStore(deps: {
 				),
 			);
 			return toMs(rows[0]?.started_at);
+		},
+
+		async latestRuns(wallets) {
+			if (wallets.length === 0) return [];
+			const rows = rowsOf<{
+				wallet_address: string;
+				complete: boolean;
+				reason: string | null;
+			}>(
+				await inTx((tx) =>
+					tx.execute(sql`
+            SELECT DISTINCT ON (wallet_address) wallet_address, complete, reason
+              FROM poly_market_delta_runs
+             WHERE wallet_address IN (${sql.join(
+								wallets.map((w) => sql`${w}`),
+								sql`, `,
+							)})
+             ORDER BY wallet_address, started_at DESC
+          `),
+				),
+			);
+			return rows.map((r) => ({
+				walletAddress: r.wallet_address,
+				complete: r.complete,
+				reason: r.reason,
+			}));
 		},
 
 		async latestBackfillMarker(walletAddress) {

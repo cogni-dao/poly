@@ -157,6 +157,7 @@ function everyCall(store: ReturnType<typeof createDrizzleMarketDeltaStore>) {
 		listPairs: () => store.listPairs(),
 		newestRunStartedAtMs: () => store.newestRunStartedAtMs(),
 		latestBackfillMarker: () => store.latestBackfillMarker(WALLET),
+		latestRuns: () => store.latestRuns([WALLET]),
 		openRun: () => store.openRun(row),
 		abandonStaleRuns: () => store.abandonStaleRuns(5),
 		loadLegs: () => store.loadLegs(WALLET, "CLOSED", 1, 2),

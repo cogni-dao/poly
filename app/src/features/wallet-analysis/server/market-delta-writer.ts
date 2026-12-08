@@ -175,6 +175,12 @@ export interface MarketDeltaWriterLimits {
 	gammaGapMs: number;
 	tickLimitMs: number;
 	minTickGapMs: number;
+	/** The smaller gap while any wallet's last attempt is incomplete (a catch-up tick may run sooner). */
+	catchUpGapMs: number;
+	/** A rate-limited page waits out the cooldown and retries, this many times in a walk (tick limit bounds it too). */
+	rateLimitMaxWaits: number;
+	rateLimitMinWaitMs: number;
+	rateLimitMaxWaitMs: number;
 	/** A leg that a complete walk did not return this many times in a row is dropped. */
 	absentDropRuns: number;
 	/** A leg no row names is released this long after its event closed. */
@@ -222,6 +228,10 @@ export const DEFAULT_MARKET_DELTA_LIMITS: MarketDeltaWriterLimits = {
 	gammaGapMs: 150,
 	tickLimitMs: 25 * 60_000,
 	minTickGapMs: 50 * 60_000,
+	catchUpGapMs: 4 * 60_000,
+	rateLimitMaxWaits: 60,
+	rateLimitMinWaitMs: 5_000,
+	rateLimitMaxWaitMs: 30_000,
 	absentDropRuns: 3,
 	unreferencedLegGraceDays: 7,
 	retentionBandDays: 14,
@@ -288,6 +298,8 @@ export interface WalletRefreshResult {
 
 export interface MarketDeltaTickResult {
 	skipped: "ran_recently" | "no_pairs" | null;
+	/** Some wallet's attempt is incomplete (a rate limit, a pending backfill, a Gamma remainder): run again soon. */
+	catchUp?: boolean;
 	wallets: WalletRefreshResult[];
 	gammaCalls: number;
 	/** Conditions Gamma was asked about and did not get to (a capped, cut-off or failed pass). */
@@ -467,6 +479,14 @@ interface EffectiveLegs {
 /** `absent_runs` is a smallint; a leg named by a row can stay absent for days. */
 const MAX_ABSENT_RUNS = 1_000;
 
+/** A wallet whose newest attempt has not completed, or whose one-time backfill is still running. */
+export function isIncompleteAttempt(run: {
+	complete: boolean;
+	reason: string | null;
+}): boolean {
+	return !run.complete || run.reason?.startsWith(BACKFILL_PENDING_PREFIX) === true;
+}
+
 const defaultSleep = (ms: number): Promise<void> =>
 	new Promise((resolve) => {
 		const timer = setTimeout(() => setImmediate(resolve), ms);
@@ -637,19 +657,32 @@ export async function runMarketDeltaRefreshTick(
 	const overDeadline = (): boolean =>
 		clock() >= deadlineMs || deps.signal?.aborted === true;
 
-	const newest = await deps.store.newestRunStartedAtMs();
-	if (newest !== null && startedAtMs - newest < limits.minTickGapMs) {
-		return { skipped: "ran_recently", wallets: [], gammaCalls: 0 };
-	}
 	const pairs = await deps.store.listPairs();
 	if (pairs.length === 0)
 		return { skipped: "no_pairs", wallets: [], gammaCalls: 0 };
 
+	// Small wallets first: ours before the targets, so the rate-limit cooldown that a whale walk
+	// (RN1 is about 50 pages) leaves behind cannot starve our own small walk.
 	const targets = [...new Set(pairs.map((p) => p.targetWallet))].sort();
 	const ours = [...new Set(pairs.map((p) => p.ourWallet))]
 		.filter((w) => !targets.includes(w))
 		.sort();
-	const wallets = [...targets, ...ours];
+	const wallets = [...ours, ...targets];
+
+	// Catch-up: while any wallet's last attempt is incomplete, the next tick may run after the
+	// shorter gap. Once every wallet's last attempt is complete the hourly gap applies again.
+	const lastRuns = await deps.store.latestRuns(wallets);
+	const catchUpBefore = lastRuns.some(isIncompleteAttempt);
+	const newest = await deps.store.newestRunStartedAtMs();
+	const gapMs = catchUpBefore ? limits.catchUpGapMs : limits.minTickGapMs;
+	if (newest !== null && startedAtMs - newest < gapMs) {
+		return {
+			skipped: "ran_recently",
+			wallets: [],
+			gammaCalls: 0,
+			catchUp: catchUpBefore,
+		};
+	}
 
 	/** Run rows opened and not yet closed. A throw closes each as `tick_error`. */
 	const openRuns = new Map<string, RunRecord>();
@@ -1233,16 +1266,19 @@ export async function runMarketDeltaRefreshTick(
 				}
 			}
 
-			let complete = false;
-			let reason: string | null = null;
-			const incomplete = gammaReason ?? (!tickHealthy ? "peer_walk_incomplete" : null);
-			if (!walk.backfillDoneAfter && walk.backfillCursorAfter !== null) {
-				reason = `${BACKFILL_PENDING_PREFIX}${walk.backfillCursorAfter}`;
-			} else if (incomplete) {
-				reason = `${BACKFILL_DONE_PREFIX}${incomplete}`;
-			} else {
-				complete = true;
-			}
+			// Rows depend on the hourly windows (CLOSED 9 days, REDEEMABLE 30 days) of both wallets,
+			// not on the one-time backfill. A run whose hourly windows and Gamma pass are whole is
+			// complete even while the backfill is pending; its reason keeps the resume cursor.
+			const backfillPending =
+				!walk.backfillDoneAfter && walk.backfillCursorAfter !== null;
+			const incomplete =
+				gammaReason ?? (!tickHealthy ? "peer_walk_incomplete" : null);
+			const complete = incomplete === null;
+			const reason: string | null = backfillPending
+				? `${BACKFILL_PENDING_PREFIX}${walk.backfillCursorAfter}`
+				: incomplete
+					? `${BACKFILL_DONE_PREFIX}${incomplete}`
+					: null;
 			const counts = {
 				changedLegs: legUpserts.length + eff.tombstones.length,
 				changedRows: rows.length,
@@ -1421,6 +1457,7 @@ export async function runMarketDeltaRefreshTick(
 		return {
 			skipped: null,
 			wallets: results,
+			catchUp: results.some(isIncompleteAttempt),
 			gammaCalls,
 			gammaRemaining,
 			resolutionDisagreements,
@@ -1463,6 +1500,7 @@ export async function runMarketDeltaRefreshTick(
 		let cursor: string | null = null;
 		const seenCursors = new Set<string>();
 		let pages = 0;
+		let rateLimitWaits = 0;
 		for (;;) {
 			if (overDeadline()) return { ok: false, reason: "tick_deadline", pages };
 			if (pages >= unit.maxPages)
@@ -1477,6 +1515,18 @@ export async function runMarketDeltaRefreshTick(
 					signal: deps.signal,
 				});
 			} catch (err) {
+				// A 429 (or the shared cooldown that follows one) is a wait, not the end of the walk:
+				// wait out the cooldown and ask for the same page again, until the wait budget or
+				// the tick limit runs out.
+				if (
+					isRateLimit(err) &&
+					rateLimitWaits < limits.rateLimitMaxWaits &&
+					!overDeadline()
+				) {
+					rateLimitWaits += 1;
+					await sleep(rateLimitWaitMs(err, limits));
+					continue;
+				}
 				return {
 					ok: false,
 					reason: isRateLimit(err) ? "rate_limited" : "data_api_error",
@@ -1543,18 +1593,20 @@ export async function runMarketDeltaRefreshTick(
 		const marker = await deps.store.latestBackfillMarker(wallet);
 		let cursorBefore: number | null;
 		let backfillDone: boolean;
-		if (
-			marker?.complete ||
-			marker?.reason?.startsWith(BACKFILL_DONE_PREFIX)
-		) {
-			cursorBefore = null;
-			backfillDone = true;
-		} else if (marker?.reason?.startsWith(BACKFILL_PENDING_PREFIX)) {
+		// A run can be complete (its hourly windows were read) and still carry a pending backfill, so
+		// the reason decides before the flag does.
+		if (marker?.reason?.startsWith(BACKFILL_PENDING_PREFIX)) {
 			const parsed = Number(
 				marker.reason.slice(BACKFILL_PENDING_PREFIX.length),
 			);
 			cursorBefore = Number.isFinite(parsed) ? parsed : hourlyClosedStart;
 			backfillDone = false;
+		} else if (
+			marker?.complete ||
+			marker?.reason?.startsWith(BACKFILL_DONE_PREFIX)
+		) {
+			cursorBefore = null;
+			backfillDone = true;
 		} else {
 			cursorBefore = hourlyClosedStart;
 			backfillDone = false;
@@ -1645,6 +1697,16 @@ export async function runMarketDeltaRefreshTick(
 		walk.complete = true;
 		return walk;
 	}
+}
+
+/** The wait before a retry: the cooldown the client reports, kept inside the configured bounds. */
+function rateLimitWaitMs(err: unknown, limits: MarketDeltaWriterLimits): number {
+	const hinted = (err as { retryAfterMs?: unknown }).retryAfterMs;
+	const ms = typeof hinted === "number" && Number.isFinite(hinted) ? hinted : 0;
+	return Math.min(
+		Math.max(ms, limits.rateLimitMinWaitMs),
+		limits.rateLimitMaxWaitMs,
+	);
 }
 
 function isRateLimit(err: unknown): boolean {

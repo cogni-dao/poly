@@ -35,6 +35,7 @@ import {
 	DEFAULT_MARKET_DELTA_LIMITS,
 	type GammaMarketPayload,
 	type GammaMarketsPort,
+	type MarketDeltaTickResult,
 	runMarketDeltaRefreshTick,
 } from "@/features/wallet-analysis/server/market-delta-writer";
 import { createDrizzleMarketDeltaStore } from "@/features/wallet-analysis/server/market-delta-writer-store";
@@ -46,10 +47,33 @@ type Db =
 	| PostgresJsDatabase<Record<string, unknown>>;
 
 const HOUR_MS = 60 * 60 * 1000;
+/** While any wallet's last attempt is incomplete (a rate limit, a pending backfill), tick this often. */
+const CATCH_UP_MS = 5 * 60 * 1000;
+/** A skipped catch-up tick looks again after this long (the catch-up gap has not passed yet). */
+const CATCH_UP_RETRY_MS = 60_000;
 /** First tick waits so a freshly elected leader finishes booting its other jobs first. */
 const FIRST_TICK_DELAY_MS = 60_000;
 const GAMMA_TIMEOUT_MS = 15_000;
 const DEFAULT_GAMMA_BASE_URL = "https://gamma-api.polymarket.com";
+
+/**
+ * The delay before the next tick: hourly once every wallet's last attempt is complete, and the
+ * catch-up interval while any wallet's last attempt is incomplete (also after a failed tick).
+ */
+export function nextTickDelayMs(
+	result: Pick<MarketDeltaTickResult, "skipped" | "catchUp"> | null,
+	intervalMs: number,
+	catchUpMs: number,
+): number {
+	if (result === null) return Math.min(catchUpMs, intervalMs);
+	if (result.skipped === "ran_recently") {
+		return result.catchUp
+			? Math.min(CATCH_UP_RETRY_MS, catchUpMs, intervalMs)
+			: intervalMs;
+	}
+	if (result.skipped === "no_pairs") return intervalMs;
+	return result.catchUp ? Math.min(catchUpMs, intervalMs) : intervalMs;
+}
 
 export type MarketDeltaRefreshJobStopFn = () => void;
 
@@ -60,6 +84,7 @@ export interface MarketDeltaRefreshJobDeps {
 	gammaBaseUrl?: string;
 	fetch?: typeof fetch;
 	intervalMs?: number;
+	catchUpIntervalMs?: number;
 	firstTickDelayMs?: number;
 	tickLimitMs?: number;
 }
@@ -112,6 +137,7 @@ export function startMarketDeltaRefreshJob(
 	deps: MarketDeltaRefreshJobDeps,
 ): MarketDeltaRefreshJobStopFn {
 	const intervalMs = deps.intervalMs ?? HOUR_MS;
+	const catchUpMs = deps.catchUpIntervalMs ?? CATCH_UP_MS;
 	const tickLimitMs =
 		deps.tickLimitMs ?? DEFAULT_MARKET_DELTA_LIMITS.tickLimitMs;
 	const log = deps.logger.child({ component: "market-delta-refresh-job" });
@@ -137,9 +163,10 @@ export function startMarketDeltaRefreshJob(
 		"market-delta refresh job starting",
 	);
 
-	async function tick(): Promise<void> {
-		if (running || stopped) return;
+	async function tick(): Promise<number> {
+		if (running || stopped) return intervalMs;
 		running = true;
+		let delay = Math.min(catchUpMs, intervalMs);
 		const controller = new AbortController();
 		activeAbort = controller;
 		const limit = setTimeout(() => controller.abort(), tickLimitMs);
@@ -152,6 +179,7 @@ export function startMarketDeltaRefreshJob(
 				signal: controller.signal,
 				limits: { tickLimitMs },
 			});
+			delay = nextTickDelayMs(result, intervalMs, catchUpMs);
 			if (result.skipped) {
 				log.info(
 					{
@@ -176,21 +204,23 @@ export function startMarketDeltaRefreshJob(
 			activeAbort = null;
 			running = false;
 		}
+		return delay;
 	}
 
-	const first = setTimeout(() => {
-		void tick();
-	}, deps.firstTickDelayMs ?? FIRST_TICK_DELAY_MS);
-	first.unref?.();
-	const handle = setInterval(() => {
-		void tick();
-	}, intervalMs);
-	handle.unref?.();
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	const schedule = (ms: number): void => {
+		if (stopped) return;
+		timer = setTimeout(() => {
+			void tick().then(schedule);
+		}, ms);
+		timer.unref?.();
+	};
+
+	schedule(deps.firstTickDelayMs ?? FIRST_TICK_DELAY_MS);
 
 	return function stop() {
 		stopped = true;
-		clearTimeout(first);
-		clearInterval(handle);
+		if (timer) clearTimeout(timer);
 		activeAbort?.abort();
 		log.info(
 			{ event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH, phase: "job_stop" },

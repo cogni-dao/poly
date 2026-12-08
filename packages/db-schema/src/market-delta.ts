@@ -257,7 +257,7 @@ export const polyMarketDeltaRuns = pgTable(
 			.defaultNow(),
 		/** Null while the walk runs. */
 		endedAt: timestamp("ended_at", { withTimezone: true }),
-		/** True only for a walk that read every page of every status and window. */
+		/** True for a walk that read every page of the hourly windows (CLOSED 9 days, REDEEMABLE 30 days) and resolved them; the one-time backfill is tracked in `reason`. */
 		complete: boolean("complete").notNull().default(false),
 		/** Why a walk is incomplete: page cap, 429 cooldown, bad row, no resolution. */
 		reason: text("reason"),
