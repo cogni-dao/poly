@@ -853,7 +853,7 @@ type ActiveWalletConnection = {
  * same columns through a BYPASSRLS service handle and a tenant resolved from
  * the caller's own id. Here the tenant is a parameter and RLS is underneath.
  */
-async function readActiveWalletConnection(
+export async function readActiveWalletConnection(
   db: ExecuteDb,
   billingAccountId: string
 ): Promise<ActiveWalletConnection | null> {
@@ -931,13 +931,9 @@ function walletReadiness(
   };
 }
 
-/** @internal Exported only for aggregate/tenant component coverage. */
-export async function readOrderSummary(
-  db: ExecuteDb,
-  billingAccountId: string,
-  _capturedAt: string
-) {
-  const rows = normalizeRows<OrderSummaryRow>(await db.execute(sql`
+/** The order-summary statement, exported so the plan sampler explains the exact production SQL. */
+export function orderSummarySql(billingAccountId: string): SQL {
+  return sql`
     SELECT
       COUNT(*) FILTER (
         WHERE f.status IN ('pending', 'open', 'partial')
@@ -997,7 +993,18 @@ export async function readOrderSummary(
       )::int AS malformed_buy_rows
     FROM poly_copy_trade_fills f
     WHERE f.billing_account_id = ${billingAccountId}
-  `));
+  `;
+}
+
+/** @internal Exported only for aggregate/tenant component coverage. */
+export async function readOrderSummary(
+  db: ExecuteDb,
+  billingAccountId: string,
+  _capturedAt: string
+) {
+  const rows = normalizeRows<OrderSummaryRow>(
+    await db.execute(orderSummarySql(billingAccountId))
+  );
   const row = rows[0];
   const openOrders = nonnegativeInt(row?.open_orders);
   const malformedBuyRows = nonnegativeInt(row?.malformed_buy_rows);
@@ -1010,6 +1017,33 @@ export async function readOrderSummary(
     observedAt: toIso(row?.observed_at),
     malformedBuyRows,
   };
+}
+
+/** The 1D/1W/1M trade-activity statement, exported so the plan sampler explains the exact production SQL. */
+export function tradeActivityWindowSql(
+  billingAccountId: string,
+  windowStart: Date,
+  capturedAt: Date,
+  bucketCount: number,
+  bucketSeconds: number
+): SQL {
+  return sql`
+      SELECT
+        LEAST(
+          ${bucketCount - 1},
+          FLOOR(EXTRACT(EPOCH FROM (
+            f.observed_at - ${windowStart.toISOString()}::timestamptz
+          )) / ${bucketSeconds})
+        )::int AS bucket_index,
+        COUNT(*)::int AS n
+      FROM poly_copy_trade_fills f
+      WHERE f.billing_account_id = ${billingAccountId}
+        AND f.observed_at >= ${windowStart.toISOString()}::timestamptz
+        AND f.observed_at <= ${capturedAt.toISOString()}::timestamptz
+        AND ${countedTradePredicate()}
+      GROUP BY 1
+      ORDER BY 1
+    `;
 }
 
 /**
@@ -1030,23 +1064,17 @@ export async function readTradeActivity(
     const windowStart = portfolioWindowStart(interval, capturedAt);
     if (windowStart === null) throw new Error(`missing ${interval} window start`);
     const bucketSeconds = bucketMs / 1_000;
-    const rows = normalizeRows<TradeActivityRow>(await db.execute(sql`
-      SELECT
-        LEAST(
-          ${bucketCount - 1},
-          FLOOR(EXTRACT(EPOCH FROM (
-            f.observed_at - ${windowStart.toISOString()}::timestamptz
-          )) / ${bucketSeconds})
-        )::int AS bucket_index,
-        COUNT(*)::int AS n
-      FROM poly_copy_trade_fills f
-      WHERE f.billing_account_id = ${billingAccountId}
-        AND f.observed_at >= ${windowStart.toISOString()}::timestamptz
-        AND f.observed_at <= ${capturedAt.toISOString()}::timestamptz
-        AND ${countedTradePredicate()}
-      GROUP BY 1
-      ORDER BY 1
-    `));
+    const rows = normalizeRows<TradeActivityRow>(
+      await db.execute(
+        tradeActivityWindowSql(
+          billingAccountId,
+          windowStart,
+          capturedAt,
+          bucketCount,
+          bucketSeconds
+        )
+      )
+    );
     const byIndex = new Map(
       rows.map((row) => [
         nonnegativeInt(row.bucket_index),

@@ -475,6 +475,8 @@ let _researchPrewarmStop: (() => void) | null = null;
 let _fillRollupBackfillStop: (() => void) | null = null;
 // Database storage telemetry sampler (task.1791071027). Catalog reads only.
 let _dbStorageTelemetryStop: (() => void) | null = null;
+// Production plan sampler (task.1791071032). Read-only EXPLAIN ANALYZE on the service pool.
+let _projectionPlanSamplerStop: (() => void) | null = null;
 
 // task.5016 — job-runner leader election. All background-job starts flow
 // through ONE seam (`startBackgroundJobs` inside createContainer), wrapped by
@@ -603,6 +605,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_dbStorageTelemetryStop = null;
+	}
+	if (_projectionPlanSamplerStop) {
+		try {
+			_projectionPlanSamplerStop();
+		} catch {
+			// Best-effort.
+		}
+		_projectionPlanSamplerStop = null;
 	}
 }
 
@@ -2505,6 +2515,41 @@ function createContainer(): Container {
 			);
 		}
 	})();
+
+	// task.1791071032 — production plan sampler. It explains the three heaviest
+	// portfolio-snapshot statements once per leadership and every 6 hours, on the
+	// service pool, off the request path (21 s at most per run). Lane gate in code,
+	// not a secret (feature-switch-not-a-secret): production and candidate-a only.
+	if (
+		env.DEPLOY_ENVIRONMENT === "production" ||
+		env.DEPLOY_ENVIRONMENT === "candidate-a"
+	) {
+		void (async () => {
+			try {
+				const { startProjectionPlanSamplerJob } = await import(
+					"@/bootstrap/jobs/projection-plan-sampler.job"
+				);
+				const planSamplerStop = startProjectionPlanSamplerJob({
+					db: serviceDb as unknown as import("@/features/wallet-analysis/server/projection-plan-sampler").PlanDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				});
+				if (epoch !== _jobsEpoch) {
+					planSamplerStop();
+					return;
+				}
+				_projectionPlanSamplerStop = planSamplerStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.projection_plan.boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"projection plan sampler boot failed — continuing without plan samples",
+				);
+			}
+		})();
+	}
 
 	// task.0388 + task.0412 — event-driven redeem pipeline. Replaces the
 	// deleted `runRedeemSweep` polling loop. One pipeline per active

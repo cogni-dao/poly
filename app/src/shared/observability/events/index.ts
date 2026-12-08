@@ -171,6 +171,10 @@ export const EVENT_NAMES = {
 	POLY_DB_STORAGE_SAMPLED: "poly.db_storage.sampled",
 	POLY_DB_STORAGE_SAMPLE_FAILED: "poly.db_storage.sample_failed",
 
+	// Production plan sampler (task.1791071032): EXPLAIN (ANALYZE, BUFFERS) summaries of the portfolio snapshot statements. No predicate, value or account id; failed carries an error code.
+	POLY_PROJECTION_PLAN_SAMPLED: "poly.projection_plan.sampled",
+	POLY_PROJECTION_PLAN_SAMPLE_FAILED: "poly.projection_plan.sample_failed",
+
 	// Process health (bug.5520). One info line per 60s window: the max event-loop
 	// block is the direct signal for in-process sync work stalling every request.
 	PROCESS_EVENT_LOOP_DELAY: "process.event_loop_delay",
