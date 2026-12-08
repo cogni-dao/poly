@@ -14,7 +14,10 @@
  * @public
  */
 
-import { POLYGON_POLYMARKET_POSITION_MANAGER, type PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+  POLYGON_POLYMARKET_POSITION_MANAGER,
+  type PolymarketDataApiClient,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import { encodeAbiParameters } from "viem";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPolygonPositionBalanceBatchReader } from "@/features/wallet-analysis/server/position-balance-authority";
@@ -55,20 +58,33 @@ describe("omitted-position exact balance authority", () => {
     const tokenId = ((1n << 248n) | (2n << 104n) | 1n).toString();
     const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
       const request = JSON.parse(String(init?.body));
-      const held = request.params[0].to.toLowerCase() ===
+      const held =
+        request.params[0].to.toLowerCase() ===
         POLYGON_POLYMARKET_POSITION_MANAGER.toLowerCase();
-      return new Response(JSON.stringify({
-        jsonrpc: "2.0", id: request.id,
-        result: encodeAbiParameters([{ type: "uint256[]" }], [[held ? 5_030_000n : 0n]]),
-      }));
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: request.id,
+          result: encodeAbiParameters(
+            [{ type: "uint256[]" }],
+            [[held ? 5_030_000n : 0n]],
+          ),
+        }),
+      );
     });
     vi.stubGlobal("fetch", fetch);
     const result = await classifyMissingPositionsWithBalances({
       walletAddress: REREAD_WALLET,
       positions: [omittedRow(REREAD_CONDITION, tokenId)],
-      readPositionBalances: createPolygonPositionBalanceBatchReader({ rpcUrl: "https://polygon.invalid" }),
+      readPositionBalances: createPolygonPositionBalanceBatchReader({
+        rpcUrl: "https://polygon.invalid",
+      }),
     });
-    expect(result).toMatchObject({ reason: "authority_nonzero", zeroCount: 0, nonzeroCount: 1 });
+    expect(result).toMatchObject({
+      reason: "authority_nonzero",
+      zeroCount: 0,
+      nonzeroCount: 1,
+    });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 

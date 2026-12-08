@@ -44,7 +44,7 @@
  *     process-level singleton; wallet clients fan out per tenant.
  *   - DATA_API_DISCOVERY_HINT_FOR_EXIT — `exitPosition` uses Data API as the
  *     cheap discovery path only. If a ledger-backed token is omitted there,
- *     CTF ERC-1155 `balanceOf(funder, tokenId)` is the close authority before
+ *     position-ledger ERC-1155 `balanceOf(funder, tokenId)` is the close authority before
  *     deciding there is no position to sell.
  *   - VENUE_RESOLVED_FROM_ACCOUNT — the account's `poly_wallet_connections.kind`
  *     is the ONLY thing that selects a venue. The factory resolves it per
@@ -216,7 +216,7 @@ export interface PolyTradeExecutor {
    * User-facing full exit path. Sells the wallet's entire share balance for
    * the token via a market FOK order and bypasses grant caps so users can
    * always unwind exposure. Data API is only a discovery hint; Data API
-   * omission falls through to CTF ERC-1155 `balanceOf` before refusing close.
+   * omission falls through to position-ledger ERC-1155 `balanceOf` before refusing close.
    */
   exitPosition: (params: ExitPositionParams) => Promise<OrderReceipt>;
   /** Per-tenant position query for the operator address. */
@@ -550,7 +550,7 @@ async function buildExecutor(
   }
 
   const {
-    POLYGON_CONDITIONAL_TOKENS,
+    readPolymarketPositionBalances,
     PolymarketClobAdapter,
     PolymarketDataApiClient,
   } = await import("@cogni/poly-market-provider/adapters/polymarket");
@@ -584,7 +584,7 @@ async function buildExecutor(
     transport: http(deps.polygonRpcUrl),
   });
   const conditionalTokensAbi = parseAbi([
-    "function balanceOf(address account, uint256 id) view returns (uint256)",
+    "function balanceOfBatch(address[] accounts, uint256[] ids) view returns (uint256[])",
   ]);
   // biome-ignore lint/suspicious/noExplicitAny: cross-peerDep viem type drift
   const signerAny: any = walletClient;
@@ -927,12 +927,17 @@ async function buildExecutor(
   }
 
   async function getPositionShareBalance(tokenId: string): Promise<number> {
-    const rawBalance = await publicClient.readContract({
-      address: POLYGON_CONDITIONAL_TOKENS,
-      abi: conditionalTokensAbi,
-      functionName: "balanceOf",
-      args: [funderAddress, BigInt(tokenId)],
+    const balances = await readPolymarketPositionBalances({
+      tokenIds: [tokenId],
+      readBatch: (ledger, ids) => publicClient.readContract({
+        address: ledger,
+        abi: conditionalTokensAbi,
+        functionName: "balanceOfBatch",
+        args: [ids.map(() => funderAddress), ids],
+      }),
     });
+    const rawBalance = balances[0];
+    if (rawBalance === undefined) throw new Error("Position balance unavailable");
     return Number(formatUnits(rawBalance, 6));
   }
 

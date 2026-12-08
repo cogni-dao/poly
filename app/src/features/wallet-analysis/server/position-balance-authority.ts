@@ -3,7 +3,7 @@
 
 /**
  * Module: `@features/wallet-analysis/server/position-balance-authority`
- * Purpose: Construct the shared Polygon CTF `balanceOfBatch` reader used by
+ * Purpose: Construct the shared split-ledger Polygon `balanceOfBatch` reader used by
  *   both scheduled and explicit current-position observation.
  * Scope: One read-only Polygon adapter. Writer sequencing, chunk bounds,
  *   deadlines, validation, and publication remain in the observation service.
@@ -19,14 +19,14 @@
  * @public
  */
 
-import { POLYGON_CONDITIONAL_TOKENS } from "@cogni/poly-market-provider/adapters/polymarket";
+import { readPolymarketPositionBalances } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
   BaseError,
-  HttpRequestError,
-  TimeoutError,
   createPublicClient,
+  HttpRequestError,
   http,
   parseAbi,
+  TimeoutError,
 } from "viem";
 import { polygon } from "viem/chains";
 import { PositionBalanceTransportError } from "./position-observation-control";
@@ -51,10 +51,10 @@ export function createPolygonPositionBalanceBatchReader(input: {
       () =>
         controller.abort(
           new PositionBalanceTransportError(
-            "Polygon position transport timed out"
-          )
+            "Polygon position transport timed out",
+          ),
         ),
-      5_000
+      5_000,
     );
     timer.unref?.();
     const client = createPublicClient({
@@ -67,14 +67,17 @@ export function createPolygonPositionBalanceBatchReader(input: {
     });
     const account = walletAddress as `0x${string}`;
     try {
-      const balances = await client.readContract({
-        address: POLYGON_CONDITIONAL_TOKENS,
-        abi: CTF_BALANCE_OF_BATCH_ABI,
-        functionName: "balanceOfBatch",
-        args: [
-          tokenIds.map(() => account),
-          tokenIds.map((tokenId) => BigInt(tokenId)),
-        ],
+      const balances = await readPolymarketPositionBalances({
+        tokenIds,
+        readBatch: async (ledger, ids) => {
+          controller.signal.throwIfAborted();
+          return await client.readContract({
+            address: ledger,
+            abi: CTF_BALANCE_OF_BATCH_ABI,
+            functionName: "balanceOfBatch",
+            args: [ids.map(() => account), ids],
+          });
+        },
       });
       controller.signal.throwIfAborted();
       return balances;
@@ -97,7 +100,7 @@ export function createPolygonPositionBalanceBatchReader(input: {
         err instanceof BaseError ? err.walk(retryableTransport) : err;
       if (retryableTransport(transport)) {
         throw new PositionBalanceTransportError(
-          "Polygon position transport unavailable"
+          "Polygon position transport unavailable",
         );
       }
       throw err;

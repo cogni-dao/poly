@@ -50,6 +50,8 @@ Standalone workspace package (`@cogni/poly-market-provider`) providing a typed p
 - `createPolymarketActivitySource`, `WalletActivitySource`, `NextFillsResult`, `POLYMARKET_ACTIVITY_SOURCE_METRICS` for public Data-API wallet activity normalization used by copy trading and research observation.
 - Protocol registry (`polymarket.protocol.ts`, ONE_PROTOCOL_REGISTRY, task.1791071013): `POLYMARKET_PROTOCOLS` (`ctf` | `pm_v2` -> `OrderFilled` emitters, ledger, EIP-712 domain version, BUY spenders, SELL operators, redeem target), `POLYMARKET_ORDER_FILLED_EMITTERS`, `protocolFromEmitter()`, `buySpendersFor()` / `sellOperatorsFor()` / `redeemTargetFor()`, the V2 address constants, `ledgerFromPositionId()` (zero-network id-layout rule), `createPolymarketMarketProtocolResolver()` (CLOB `/clob-markets` field `v`, LRU 4,096, fill-less paths only; `PolymarketClobPublicClient.getMarketVersion`), and `PolymarketDataApiClient.listTokenModulesV2()` + `findLedgerMismatches()` (batched <=50-id `/v2/tokens` cross-check).
 
+- `readPolymarketPositionBalances()` (bug.5081) splits a position cohort by the registry ledger, calls one injected read-only batch per ledger, validates exact bigint vectors and restores input order, including duplicate IDs. Invalid IDs and incomplete authority reject the whole cohort.
+
 **Subpath** (`@cogni/market-provider/adapters/kalshi`):
 
 - `KalshiAdapter`, `KalshiAdapterConfig` (read-only by design; Run methods always throw)
