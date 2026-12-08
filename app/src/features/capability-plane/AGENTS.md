@@ -34,7 +34,7 @@ the principal it carries.
 - `AccountReadOutcome<O>`, `AccountReadStatus`, `ACCOUNT_READ_HTTP_STATUS`,
   `ACCOUNT_READ_ERROR_CODES` — the outcome union and its renderings.
 - `ACCOUNT_READ_TERMINAL_EVENTS` + the per-capability handlers and `extra`
-  builders in `handlers.ts`.
+  builders in `handlers.ts`. The portfolio snapshot terminal event carries per-read wall times (`phaseConnectionMs`, `phaseBalanceMs`, `phaseOrdersMs`, `phaseOriginMs`, `phaseActivityMs`, `phasePnlMs`) next to `economicProjectionMs` and the comparison timers. (task.1791071032)
 - `accountReadDiscoveryActions`, `accountReadDiscoveryEndpoints` — pure
   projection of the catalog into `.well-known/agent.json`.
 

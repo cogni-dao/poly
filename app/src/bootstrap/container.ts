@@ -475,6 +475,8 @@ let _researchPrewarmStop: (() => void) | null = null;
 let _fillRollupBackfillStop: (() => void) | null = null;
 // Database storage telemetry sampler (task.1791071027). Catalog reads only.
 let _dbStorageTelemetryStop: (() => void) | null = null;
+// Production plan sampler (task.1791071032). Read-only EXPLAIN ANALYZE on the service pool.
+let _projectionPlanSamplerStop: (() => void) | null = null;
 
 // task.5016 — job-runner leader election. All background-job starts flow
 // through ONE seam (`startBackgroundJobs` inside createContainer), wrapped by
@@ -603,6 +605,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_dbStorageTelemetryStop = null;
+	}
+	if (_projectionPlanSamplerStop) {
+		try {
+			_projectionPlanSamplerStop();
+		} catch {
+			// Best-effort.
+		}
+		_projectionPlanSamplerStop = null;
 	}
 }
 
@@ -2476,7 +2486,8 @@ function createContainer(): Container {
 	// operator cannot read node databases, so the job leader samples the Postgres
 	// catalog every 10 minutes (service pool, one brief read-only transaction,
 	// statement_timeout 5s) and sets poly_db_* gauges. No env gate: it is cheap,
-	// catalog-only, and the first storage alert must not depend on a switch.
+	// and the first storage alert must not depend on a switch. The gauge sample is catalog-only;
+	// the one-shot label-key census samples three saved-payload tables and keeps key counts only.
 	void (async () => {
 		try {
 			const { startDbStorageTelemetryJob } = await import(
@@ -2486,6 +2497,9 @@ function createContainer(): Container {
 				// Service pool, not the service-read pool: that one is reserved for
 				// research reads (poly-db-storage-telemetry).
 				db: serviceDb as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
+				labelKeyCensus: (
+					await import("@/adapters/server/db/label-key-census")
+				).sampleLabelKeyCensus,
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
 			});
@@ -2505,6 +2519,41 @@ function createContainer(): Container {
 			);
 		}
 	})();
+
+	// task.1791071032 — production plan sampler. Each run explains ONE of the three heaviest
+	// portfolio-snapshot statements (2 minutes after this pod becomes job leader, then
+	// every 2 hours), on the service pool, off the request path (30 s at most). Lane gate in code,
+	// not a secret (feature-switch-not-a-secret): production and candidate-a only.
+	if (
+		env.DEPLOY_ENVIRONMENT === "production" ||
+		env.DEPLOY_ENVIRONMENT === "candidate-a"
+	) {
+		void (async () => {
+			try {
+				const { startProjectionPlanSamplerJob } = await import(
+					"@/bootstrap/jobs/projection-plan-sampler.job"
+				);
+				const planSamplerStop = startProjectionPlanSamplerJob({
+					db: serviceDb as unknown as import("@/features/wallet-analysis/server/projection-plan-sampler").PlanDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				});
+				if (epoch !== _jobsEpoch) {
+					planSamplerStop();
+					return;
+				}
+				_projectionPlanSamplerStop = planSamplerStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.projection_plan.boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"projection plan sampler boot failed — continuing without plan samples",
+				);
+			}
+		})();
+	}
 
 	// task.0388 + task.0412 — event-driven redeem pipeline. Replaces the
 	// deleted `runRedeemSweep` polling loop. One pipeline per active

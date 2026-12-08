@@ -63,7 +63,23 @@ type TradeActivityRow = {
   n: string | number | null;
 };
 
+/**
+ * Reads of the snapshot handler that have no timer of their own. The economic
+ * projection and the comparison bundle already report theirs (task.1791071032).
+ */
+export const DASHBOARD_READ_PHASES = [
+  "connection",
+  "balance",
+  "orders",
+  "origin",
+  "activity",
+  "pnl",
+] as const;
+export type DashboardReadPhase = (typeof DASHBOARD_READ_PHASES)[number];
+
 export type WalletDashboardReadDiagnostics = ComparisonReadDiagnostics & EconomicPositionReadDiagnostics & {
+  /** Wall time of each untimed read, in milliseconds, including its savepoint. */
+  phaseMs?: Partial<Record<DashboardReadPhase, number>>;
   comparisonPath?:
     | "cache_hit"
     | "unknown"
@@ -142,7 +158,9 @@ export async function readTenantWalletDashboardIn(
   const snapshotId = randomUUID();
   const warnings: WalletDashboardWarning[] = [];
 
-  const connection = await readActiveWalletConnection(db, input.billingAccountId);
+  const connection = await timedPhase(input.diagnostics, "connection", () =>
+    readActiveWalletConnection(db, input.billingAccountId)
+  );
   // Paper has its own complete venue adapter and must not inherit Privy's
   // deployment-readiness flag. Live remains gated exactly as before.
   const accountConfigured =
@@ -173,8 +191,10 @@ export async function readTenantWalletDashboardIn(
   }
   const address = connection.address;
 
-  const balanceRead = await optionalRead(db, (savepoint) =>
-    (input.readBalance ?? readWalletBalanceFact)(savepoint, input.billingAccountId)
+  const balanceRead = await timedPhase(input.diagnostics, "balance", () =>
+    optionalRead(db, (savepoint) =>
+      (input.readBalance ?? readWalletBalanceFact)(savepoint, input.billingAccountId)
+    )
   );
   const balance: Exclude<WalletBalanceRead, { kind: "no_wallet" }> =
     balanceRead.ok && balanceRead.value.kind !== "no_wallet"
@@ -195,8 +215,10 @@ export async function readTenantWalletDashboardIn(
       )
     );
   }
-  const orderRead = await optionalRead(db, (savepoint) =>
-    readOrderSummary(savepoint, input.billingAccountId, capturedAt)
+  const orderRead = await timedPhase(input.diagnostics, "orders", () =>
+    optionalRead(db, (savepoint) =>
+      readOrderSummary(savepoint, input.billingAccountId, capturedAt)
+    )
   );
   const economicInput = {
     billingAccountId: input.billingAccountId,
@@ -225,7 +247,7 @@ export async function readTenantWalletDashboardIn(
     }
   }
   const originRead = economicRead.ok
-    ? await optionalRead(db, (savepoint) =>
+    ? await timedPhase(input.diagnostics, "origin", () => optionalRead(db, (savepoint) =>
         readAlgorithmOriginProjection({
           db: savepoint,
           billingAccountId: input.billingAccountId,
@@ -239,23 +261,27 @@ export async function readTenantWalletDashboardIn(
             tokenId: position.asset,
           })),
         })
-      )
+      ))
     : { ok: false as const, error: economicRead.error };
-  const activityRead = await optionalRead(db, (savepoint) =>
-    readTradeActivity(
-      savepoint,
-      input.billingAccountId,
-      capturedAtDate,
-      input.interval
+  const activityRead = await timedPhase(input.diagnostics, "activity", () =>
+    optionalRead(db, (savepoint) =>
+      readTradeActivity(
+        savepoint,
+        input.billingAccountId,
+        capturedAtDate,
+        input.interval
+      )
     )
   );
-  const pnlRead = await optionalRead(db, (savepoint) =>
-    getTradingWalletPnlHistoryRead({
-      db: savepoint,
-      address,
-      interval: input.interval,
-      capturedAt,
-    })
+  const pnlRead = await timedPhase(input.diagnostics, "pnl", () =>
+    optionalRead(db, (savepoint) =>
+      getTradingWalletPnlHistoryRead({
+        db: savepoint,
+        address,
+        interval: input.interval,
+        capturedAt,
+      })
+    )
   );
 
   const orderFact = orderRead.ok
@@ -827,7 +853,7 @@ type ActiveWalletConnection = {
  * same columns through a BYPASSRLS service handle and a tenant resolved from
  * the caller's own id. Here the tenant is a parameter and RLS is underneath.
  */
-async function readActiveWalletConnection(
+export async function readActiveWalletConnection(
   db: ExecuteDb,
   billingAccountId: string
 ): Promise<ActiveWalletConnection | null> {
@@ -905,13 +931,9 @@ function walletReadiness(
   };
 }
 
-/** @internal Exported only for aggregate/tenant component coverage. */
-export async function readOrderSummary(
-  db: ExecuteDb,
-  billingAccountId: string,
-  _capturedAt: string
-) {
-  const rows = normalizeRows<OrderSummaryRow>(await db.execute(sql`
+/** The order-summary statement, exported so the plan sampler explains the exact production SQL. */
+export function orderSummarySql(billingAccountId: string): SQL {
+  return sql`
     SELECT
       COUNT(*) FILTER (
         WHERE f.status IN ('pending', 'open', 'partial')
@@ -971,7 +993,18 @@ export async function readOrderSummary(
       )::int AS malformed_buy_rows
     FROM poly_copy_trade_fills f
     WHERE f.billing_account_id = ${billingAccountId}
-  `));
+  `;
+}
+
+/** @internal Exported only for aggregate/tenant component coverage. */
+export async function readOrderSummary(
+  db: ExecuteDb,
+  billingAccountId: string,
+  _capturedAt: string
+) {
+  const rows = normalizeRows<OrderSummaryRow>(
+    await db.execute(orderSummarySql(billingAccountId))
+  );
   const row = rows[0];
   const openOrders = nonnegativeInt(row?.open_orders);
   const malformedBuyRows = nonnegativeInt(row?.malformed_buy_rows);
@@ -984,6 +1017,33 @@ export async function readOrderSummary(
     observedAt: toIso(row?.observed_at),
     malformedBuyRows,
   };
+}
+
+/** The 1D/1W/1M trade-activity statement, exported so the plan sampler explains the exact production SQL. */
+export function tradeActivityWindowSql(
+  billingAccountId: string,
+  windowStart: Date,
+  capturedAt: Date,
+  bucketCount: number,
+  bucketSeconds: number
+): SQL {
+  return sql`
+      SELECT
+        LEAST(
+          ${bucketCount - 1},
+          FLOOR(EXTRACT(EPOCH FROM (
+            f.observed_at - ${windowStart.toISOString()}::timestamptz
+          )) / ${bucketSeconds})
+        )::int AS bucket_index,
+        COUNT(*)::int AS n
+      FROM poly_copy_trade_fills f
+      WHERE f.billing_account_id = ${billingAccountId}
+        AND f.observed_at >= ${windowStart.toISOString()}::timestamptz
+        AND f.observed_at <= ${capturedAt.toISOString()}::timestamptz
+        AND ${countedTradePredicate()}
+      GROUP BY 1
+      ORDER BY 1
+    `;
 }
 
 /**
@@ -1004,23 +1064,17 @@ export async function readTradeActivity(
     const windowStart = portfolioWindowStart(interval, capturedAt);
     if (windowStart === null) throw new Error(`missing ${interval} window start`);
     const bucketSeconds = bucketMs / 1_000;
-    const rows = normalizeRows<TradeActivityRow>(await db.execute(sql`
-      SELECT
-        LEAST(
-          ${bucketCount - 1},
-          FLOOR(EXTRACT(EPOCH FROM (
-            f.observed_at - ${windowStart.toISOString()}::timestamptz
-          )) / ${bucketSeconds})
-        )::int AS bucket_index,
-        COUNT(*)::int AS n
-      FROM poly_copy_trade_fills f
-      WHERE f.billing_account_id = ${billingAccountId}
-        AND f.observed_at >= ${windowStart.toISOString()}::timestamptz
-        AND f.observed_at <= ${capturedAt.toISOString()}::timestamptz
-        AND ${countedTradePredicate()}
-      GROUP BY 1
-      ORDER BY 1
-    `));
+    const rows = normalizeRows<TradeActivityRow>(
+      await db.execute(
+        tradeActivityWindowSql(
+          billingAccountId,
+          windowStart,
+          capturedAt,
+          bucketCount,
+          bucketSeconds
+        )
+      )
+    );
     const byIndex = new Map(
       rows.map((row) => [
         nonnegativeInt(row.bucket_index),
@@ -1115,6 +1169,29 @@ function countedTradePredicate(): SQL {
         THEN (f.attributes->>'size_usdc')::numeric ELSE 0 END > 0
     )
   )`;
+}
+
+/** Time one read into `diagnostics.phaseMs`. Fail-open: timing never alters a read or its error. */
+async function timedPhase<T>(
+  diagnostics: WalletDashboardReadDiagnostics | undefined,
+  phase: DashboardReadPhase,
+  run: () => Promise<T>
+): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    return await run();
+  } finally {
+    if (diagnostics) {
+      try {
+        diagnostics.phaseMs = {
+          ...diagnostics.phaseMs,
+          [phase]: Math.max(0, Math.round(performance.now() - startedAt)),
+        };
+      } catch {
+        // Observability is fail-open and cannot alter wallet truth.
+      }
+    }
+  }
 }
 
 async function optionalRead<T>(
