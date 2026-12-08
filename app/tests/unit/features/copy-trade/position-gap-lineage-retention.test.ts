@@ -34,6 +34,9 @@ import {
 import {
 	type DryRunRuns,
 	type DryRunSnapshots,
+	countEligibleRuns,
+	countEligibleSnapshots,
+	createLineageRetentionStore,
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
 	LINEAGE_RETENTION_HOURS,
@@ -73,6 +76,10 @@ interface FakeStoreOptions {
 	snapshotBacklog?: Record<string, number | Error>;
 	dryRuns?: DryRunRuns;
 	dryRunSnapshots?: DryRunSnapshots;
+	/** Window edges by `after`: the boundary the store returns (absent = last window). */
+	runWindows?: Record<string, string>;
+	snapshotWindows?: Record<string, string>;
+	meanBytes?: number;
 }
 
 function fakeStore(options: FakeStoreOptions = {}) {
@@ -112,8 +119,12 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			const rows = take(snapshotBacklog, account, limit);
 			return { rows, bytes: rows * 1_000_000 };
 		},
-		async dryRunRuns() {
-			calls.push("dryRunRuns");
+		async runWindowBoundary(_target, after) {
+			calls.push(`runWindowBoundary:${after}`);
+			return options.runWindows?.[after] ?? null;
+		},
+		async dryRunRuns(_target, after, upTo) {
+			calls.push(`dryRunRuns:${after}:${upTo}`);
 			return (
 				options.dryRuns ?? {
 					eligible: 0,
@@ -123,17 +134,24 @@ function fakeStore(options: FakeStoreOptions = {}) {
 				}
 			);
 		},
-		async dryRunSnapshots() {
-			calls.push("dryRunSnapshots");
+		async snapshotWindowBoundary(_account, after) {
+			calls.push(`snapshotWindowBoundary:${after}`);
+			return options.snapshotWindows?.[after] ?? null;
+		},
+		async dryRunSnapshots(_account, after, upTo) {
+			calls.push(`dryRunSnapshots:${after}:${upTo}`);
 			return (
 				options.dryRunSnapshots ?? {
 					eligible: 0,
 					keptFill: 0,
 					keptDecision: 0,
 					keptRun: 0,
-					estimatedBytes: 0,
 				}
 			);
+		},
+		async sampleSnapshotMeanBytes() {
+			calls.push("sampleSnapshotMeanBytes");
+			return options.meanBytes ?? 0;
 		},
 		async maxWalSize() {
 			calls.push("maxWalSize");
@@ -222,6 +240,99 @@ describe("retention statements", () => {
 		expect(snaps).toContain("dc.outcome <> 'skipped'");
 		expect(snaps).toContain("kept_fill");
 		expect(REQUIRED_RETENTION_INDEXES).toHaveLength(4);
+	});
+});
+
+describe("windowed dry-run counts", () => {
+	it("walks aged snapshots window by window and estimates bytes from the sample mean", async () => {
+		const { store, calls } = fakeStore({
+			snapshotWindows: { "-infinity": "t1", t1: "t2" },
+			dryRunSnapshots: { eligible: 10, keptFill: 1, keptDecision: 2, keptRun: 3 },
+			meanBytes: 1_500_000,
+		});
+		const out = await countEligibleSnapshots(store, "acct-a", () => false, 3);
+		expect(out.complete).toBe(true);
+		expect(out.counts).toEqual({
+			eligible: 30,
+			keptFill: 3,
+			keptDecision: 6,
+			keptRun: 9,
+		});
+		expect(out.estimatedBytes).toBe(45_000_000);
+		expect(calls.filter((c) => c.startsWith("dryRunSnapshots"))).toEqual([
+			"dryRunSnapshots:-infinity:t1",
+			"dryRunSnapshots:t1:t2",
+			"dryRunSnapshots:t2:infinity",
+		]);
+		expect(calls.filter((c) => c === "sampleSnapshotMeanBytes")).toHaveLength(1);
+	});
+
+	it("walks aged runs window by window", async () => {
+		const { store, calls } = fakeStore({
+			runWindows: { "-infinity": "t1" },
+			dryRuns: { eligible: 4, keptStatus: 1, keptReferenced: 1, keptNewest: 1 },
+		});
+		const out = await countEligibleRuns(store, T1, () => false, 3);
+		expect(out).toMatchObject({
+			complete: true,
+			counts: { eligible: 8, keptStatus: 2, keptReferenced: 2, keptNewest: 2 },
+		});
+		expect(calls.filter((c) => c.startsWith("dryRunRuns"))).toEqual([
+			"dryRunRuns:-infinity:t1",
+			"dryRunRuns:t1:infinity",
+		]);
+	});
+
+	it("reports partial totals as incomplete when the deadline stops the walk", async () => {
+		const { store } = fakeStore({
+			snapshotWindows: { "-infinity": "t1", t1: "t2" },
+			dryRunSnapshots: { eligible: 5, keptFill: 0, keptDecision: 0, keptRun: 0 },
+		});
+		let windows = 0;
+		const out = await countEligibleSnapshots(store, "acct-a", () => windows++ >= 1);
+		expect(out.complete).toBe(false);
+		expect(out.counts.eligible).toBe(5);
+	});
+
+	it("a dry-run tick marks complete=false when a unit fails", async () => {
+		const { store } = fakeStore();
+		store.dryRunSnapshots = async () => {
+			throw Object.assign(new Error("t"), { code: "57014" });
+		};
+		const { logger, records } = fakeLogger();
+		await runPositionGapLineageRetentionTick({ store, mode: "dry_run", logger });
+		const dry = records.find((r) => r.obj.event === "poly.db_retention.dry_run");
+		expect(dry?.obj).toMatchObject({ complete: false });
+	});
+});
+
+describe("store statement timeout", () => {
+	it("opens every statement with SET LOCAL statement_timeout = 5000 in its own transaction", async () => {
+		const executed: string[] = [];
+		let transactions = 0;
+		const db = {
+			transaction: async (
+				cb: (tx: {
+					execute: (s: unknown) => Promise<unknown>;
+				}) => Promise<unknown>,
+			) => {
+				transactions += 1;
+				return cb({
+					execute: async (statement: unknown) => {
+						executed.push(
+							render(statement as Parameters<typeof render>[0]).sql,
+						);
+						return [];
+					},
+				});
+			},
+		} as unknown as Database;
+		const store = createLineageRetentionStore(db);
+		await store.pruneRuns(T1, 10);
+		await store.pruneSnapshots("acct-a", 10);
+		expect(transactions).toBe(2);
+		expect(executed[0]).toBe("SET LOCAL statement_timeout = 5000");
+		expect(executed[2]).toBe("SET LOCAL statement_timeout = 5000");
 	});
 });
 
@@ -367,8 +478,8 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 				keptFill: 5,
 				keptDecision: 6,
 				keptRun: 7,
-				estimatedBytes: 80_000_000,
 			},
+			meanBytes: 2_000_000,
 		});
 		const result = await pruneUnreferencedPositionGapLineage({
 			store,
@@ -454,8 +565,8 @@ describe("runPositionGapLineageRetentionTick events", () => {
 				keptFill: 1,
 				keptDecision: 2,
 				keptRun: 3,
-				estimatedBytes: 8_000_000,
 			},
+			meanBytes: 2_000_000,
 		});
 		const { logger, records } = fakeLogger();
 		await runPositionGapLineageRetentionTick({

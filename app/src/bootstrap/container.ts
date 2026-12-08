@@ -2360,7 +2360,7 @@ function createContainer(): Container {
 		} catch (err: unknown) {
 			log.error(
 				{
-					event: "poly.db_retention.boot_failed",
+					event: EVENT_NAMES.POLY_DB_RETENTION_BOOT_FAILED,
 					phase: "boot_failed",
 					err: err instanceof Error ? err.message : String(err),
 				},

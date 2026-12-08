@@ -40,6 +40,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
+	countEligibleRuns,
+	countEligibleSnapshots,
 	createLineageRetentionStore,
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
@@ -383,29 +385,53 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 	});
 
 	it("dry_run counts exactly what delete would remove, says why the rest stays, and removes nothing", async () => {
-		expect(
-			await store.dryRunRuns({ billingAccountId: account, targetId: target }),
-		).toEqual({
-			eligible: deletableRuns.length,
-			keptStatus: 3,
-			keptReferenced: 2,
-			keptNewest: 0,
-		});
-		expect(
-			await store.dryRunRuns({
-				billingAccountId: account,
-				targetId: soloTarget,
-			}),
-		).toEqual({ eligible: 0, keptStatus: 0, keptReferenced: 0, keptNewest: 1 });
-		const snapshotsDry = await store.dryRunSnapshots(account);
-		expect(snapshotsDry).toMatchObject({
-			eligible: deletableSnapshots.length,
-			keptFill: 2,
-			keptDecision: 2,
-			keptRun: 7,
-		});
-		expect(snapshotsDry.estimatedBytes).toBeGreaterThan(0);
-		expect((await store.dryRunSnapshots(otherAccount)).eligible).toBe(1);
+		const never = () => false;
+		// Window sizes 1, 2 and the default must agree: windows tile the aged rows exactly.
+		for (const windowRows of [1, 2, undefined]) {
+			const main = await countEligibleRuns(
+				store,
+				{ billingAccountId: account, targetId: target },
+				never,
+				windowRows,
+			);
+			expect(main.complete).toBe(true);
+			expect(main.counts).toEqual({
+				eligible: deletableRuns.length,
+				keptStatus: 3,
+				keptReferenced: 2,
+				keptNewest: 0,
+			});
+			const solo = await countEligibleRuns(
+				store,
+				{ billingAccountId: account, targetId: soloTarget },
+				never,
+				windowRows,
+			);
+			expect(solo.counts).toEqual({
+				eligible: 0,
+				keptStatus: 0,
+				keptReferenced: 0,
+				keptNewest: 1,
+			});
+			const snapshotsDry = await countEligibleSnapshots(
+				store,
+				account,
+				never,
+				windowRows,
+			);
+			expect(snapshotsDry.complete).toBe(true);
+			expect(snapshotsDry.counts).toEqual({
+				eligible: deletableSnapshots.length,
+				keptFill: 2,
+				keptDecision: 2,
+				keptRun: 7,
+			});
+			expect(snapshotsDry.estimatedBytes).toBeGreaterThan(0);
+			expect(
+				(await countEligibleSnapshots(store, otherAccount, never, windowRows))
+					.counts.eligible,
+			).toBe(1);
+		}
 		expect(await store.maxWalSize()).toMatch(/\d/);
 
 		const result = await pruneUnreferencedPositionGapLineage({
