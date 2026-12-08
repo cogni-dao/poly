@@ -2,15 +2,18 @@
 -- Migration 0101 stays byte-for-byte as it was applied on candidate-a (build f450704b). A lane that ran 0101 applies only this migration; a lane that never ran it applies 0101 and then this one.
 --   poly_public_position_legs   drop the raw `payload` jsonb for typed calculator inputs (backfilled from the payload), add the absence tombstone, drop the per-leg resolution columns (moved to poly_market_resolutions).
 --   poly_market_resolutions     new: the ONE per-condition Gamma payout truth, joined by condition_id. Class: fact. No RLS.
---   poly_market_delta_runs      add the tombstone counters.
+--   poly_market_delta_runs      add the tombstone and resolution-disagreement counters.
 --   poly_market_delta_rows      swap the unused run index for the market index of by-reference retention.
+-- The DELETE below removes only legs whose stored vendor row lacks a required input (it could never feed a row). Expected on candidate-a: 0 such legs. The count could not be queried from outside that lane before this migration.
 -- The `payload_hash` of existing legs hashed the whole vendor row; the writer rewrites a leg whose hash differs on its next complete walk, so the old value is harmless.
 ALTER TABLE "poly_market_delta_runs" ADD COLUMN "tombstoned_legs" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "poly_market_delta_runs" ADD COLUMN "absent_legs" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "poly_market_delta_runs" ADD COLUMN "dropped_legs" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "poly_market_delta_runs" ADD COLUMN "resolution_disagreements" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "poly_market_delta_runs" DROP CONSTRAINT "poly_market_delta_runs_counts_check";--> statement-breakpoint
 ALTER TABLE "poly_market_delta_runs" ADD CONSTRAINT "poly_market_delta_runs_counts_check" CHECK ("poly_market_delta_runs"."pages" >= 0 AND "poly_market_delta_runs"."requests" >= 0 AND "poly_market_delta_runs"."changed_legs" >= 0 AND "poly_market_delta_runs"."changed_rows" >= 0 AND "poly_market_delta_runs"."stuck_events" >= 0
-        AND "poly_market_delta_runs"."tombstoned_legs" >= 0 AND "poly_market_delta_runs"."absent_legs" >= 0 AND "poly_market_delta_runs"."dropped_legs" >= 0);--> statement-breakpoint
+        AND "poly_market_delta_runs"."tombstoned_legs" >= 0 AND "poly_market_delta_runs"."absent_legs" >= 0 AND "poly_market_delta_runs"."dropped_legs" >= 0
+        AND "poly_market_delta_runs"."resolution_disagreements" >= 0);--> statement-breakpoint
 CREATE TABLE "poly_market_resolutions" (
 	"condition_id" text PRIMARY KEY NOT NULL,
 	"event_slug" text,

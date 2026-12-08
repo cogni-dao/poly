@@ -1289,6 +1289,22 @@ describe("market-delta writer tick", () => {
 			expect(s.lines.find((l) => l.phase === "tick")).toMatchObject({
 				resolution_disagreements: 1,
 			});
+			// The count lives on the run rows of the wallets whose legs touch the condition.
+			expect(
+				s.store.runs
+					.filter((r) => r.reason !== "abandoned")
+					.map((r) => [r.walletAddress, r.resolutionDisagreements])
+					.sort(),
+			).toEqual([
+				[T, 1],
+				[O, 1],
+			]);
+			expect(s.lines.find((l) => l.phase === "retention")).toMatchObject({
+				duration_ms: expect.any(Number),
+			});
+			expect(s.lines.find((l) => l.phase === "tick")).toMatchObject({
+				retention_ms: expect.any(Number),
+			});
 			// The delta row uses Gamma's payout: ours +40%, target +100%.
 			expect(
 				[...s.store.rows.values()].find((r) => r.market === "ev-1"),
@@ -1317,6 +1333,7 @@ describe("market-delta writer tick", () => {
 				tombstonedLegs: 0,
 				absentLegs: 0,
 				droppedLegs: 0,
+				resolutionDisagreements: 0,
 			});
 			const result = await s.tick();
 			const dead = s.store.runs.find((r) => r.id.endsWith("ff"));

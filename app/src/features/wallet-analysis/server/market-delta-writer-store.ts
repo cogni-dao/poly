@@ -176,6 +176,8 @@ export interface RunRecord {
 	absentLegs: number;
 	/** Legs dropped after 3 consecutive complete absences. */
 	droppedLegs: number;
+	/** Gamma payouts of this wallet's conditions that `poly_market_outcomes` disagrees with. */
+	resolutionDisagreements: number;
 	/** Null while the run is open (`openRun`). */
 	endedAtMs: number | null;
 }
@@ -412,6 +414,7 @@ export function createDrizzleMarketDeltaStore(deps: {
 		tombstonedLegs: run.tombstonedLegs,
 		absentLegs: run.absentLegs,
 		droppedLegs: run.droppedLegs,
+		resolutionDisagreements: run.resolutionDisagreements,
 	});
 
 	/** Insert the run row, or close the row `openRun` wrote. */
@@ -435,6 +438,7 @@ export function createDrizzleMarketDeltaStore(deps: {
 					tombstonedLegs: sql`excluded.tombstoned_legs`,
 					absentLegs: sql`excluded.absent_legs`,
 					droppedLegs: sql`excluded.dropped_legs`,
+					resolutionDisagreements: sql`excluded.resolution_disagreements`,
 				},
 			});
 	}

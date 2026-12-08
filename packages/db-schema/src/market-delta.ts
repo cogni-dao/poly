@@ -273,6 +273,10 @@ export const polyMarketDeltaRuns = pgTable(
 		absentLegs: integer("absent_legs").notNull().default(0),
 		/** Legs this run dropped after 3 consecutive complete absences. */
 		droppedLegs: integer("dropped_legs").notNull().default(0),
+		/** Gamma payouts of this wallet's conditions that `poly_market_outcomes` disagrees with (logged and counted, never written). */
+		resolutionDisagreements: integer("resolution_disagreements")
+			.notNull()
+			.default(0),
 	},
 	(table) => [
 		/** Run freshness: the newest complete run of a wallet. */
@@ -288,7 +292,8 @@ export const polyMarketDeltaRuns = pgTable(
 		check(
 			"poly_market_delta_runs_counts_check",
 			sql`${table.pages} >= 0 AND ${table.requests} >= 0 AND ${table.changedLegs} >= 0 AND ${table.changedRows} >= 0 AND ${table.stuckEvents} >= 0
-        AND ${table.tombstonedLegs} >= 0 AND ${table.absentLegs} >= 0 AND ${table.droppedLegs} >= 0`,
+        AND ${table.tombstonedLegs} >= 0 AND ${table.absentLegs} >= 0 AND ${table.droppedLegs} >= 0
+        AND ${table.resolutionDisagreements} >= 0`,
 		),
 		check(
 			"poly_market_delta_runs_window_check",

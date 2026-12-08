@@ -279,6 +279,8 @@ export interface WalletRefreshResult {
 	tombstonedLegs: number;
 	absentLegs: number;
 	droppedLegs: number;
+	/** Gamma payouts of this wallet's conditions that `poly_market_outcomes` disagrees with. */
+	resolutionDisagreements: number;
 	/** Computed rows the writer refused because they would break a table constraint. */
 	invalidRows?: number;
 	durationMs: number;
@@ -720,6 +722,7 @@ export async function runMarketDeltaRefreshTick(
 				tombstonedLegs: 0,
 				absentLegs: 0,
 				droppedLegs: 0,
+				resolutionDisagreements: 0,
 			};
 			await deps.store.openRun(opened);
 			openRuns.set(wallet, opened);
@@ -972,6 +975,7 @@ export async function runMarketDeltaRefreshTick(
 		// lifecycle store keeps what its own writers wrote. A disagreement is logged, never
 		// reconciled by a write, so a human or the lifecycle owner can look at it.
 		let resolutionDisagreements = 0;
+		const disagreeingConditions = new Set<string>();
 		if (changedResolutions.size > 0) {
 			try {
 				const outcomes = await deps.store.loadOutcomePayouts([
@@ -985,6 +989,7 @@ export async function runMarketDeltaRefreshTick(
 					if (i < 0 || gammaPayout === undefined) continue;
 					if (Math.abs(gammaPayout - o.payout) <= 0.001) continue;
 					resolutionDisagreements += 1;
+					disagreeingConditions.add(o.conditionId);
 					if (resolutionDisagreements <= limits.disagreementSampleLimit) {
 						log.warn(
 							{
@@ -1155,6 +1160,7 @@ export async function runMarketDeltaRefreshTick(
 					tombstonedLegs: number;
 					absentLegs: number;
 					droppedLegs: number;
+					resolutionDisagreements: number;
 				},
 			): RunRecord => ({
 				id: runId,
@@ -1180,6 +1186,7 @@ export async function runMarketDeltaRefreshTick(
 				tombstonedLegs: 0,
 				absentLegs: 0,
 				droppedLegs: 0,
+				resolutionDisagreements: 0,
 			};
 
 			if (!walk.complete || !eff) {
@@ -1242,6 +1249,13 @@ export async function runMarketDeltaRefreshTick(
 				tombstonedLegs,
 				absentLegs: eff.tombstones.length,
 				droppedLegs: eff.absentDrops.length,
+				// The disagreeing conditions that this wallet's legs touch.
+				resolutionDisagreements: [
+					...new Set([
+						...[...walk.legs.values()].map((l) => l.conditionId),
+						...eff.retained.map((l) => l.conditionId),
+					]),
+				].filter((c) => disagreeingConditions.has(c)).length,
 			};
 			const run = finishRun(complete, reason, counts);
 			try {
@@ -1292,6 +1306,8 @@ export async function runMarketDeltaRefreshTick(
 
 		// ── retention: bounded, by reference, never aborts the tick ───────────────
 		let retention: RetentionCounts | undefined;
+		let retentionMs: number | null = null;
+		const retentionStarted = clock();
 		if (!overDeadline()) {
 			try {
 				const total: RetentionCounts = {
@@ -1337,10 +1353,12 @@ export async function runMarketDeltaRefreshTick(
 					if (!full || overDeadline()) break;
 				}
 				retention = total;
+				retentionMs = clock() - retentionStarted;
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
 						phase: "retention",
+						duration_ms: retentionMs,
 						abandoned_runs: total.abandonedRuns,
 						superseded_rows: total.supersededRows,
 						unreferenced_legs: total.unreferencedLegs,
@@ -1378,6 +1396,7 @@ export async function runMarketDeltaRefreshTick(
 					tombstoned_legs: r.tombstonedLegs,
 					absent_legs: r.absentLegs,
 					dropped_legs: r.droppedLegs,
+					resolution_disagreements: r.resolutionDisagreements,
 					invalid_rows: r.invalidRows ?? 0,
 					duration_ms: r.durationMs,
 				},
@@ -1394,6 +1413,7 @@ export async function runMarketDeltaRefreshTick(
 				gamma_remaining: gammaRemaining,
 				resolution_disagreements: resolutionDisagreements,
 				rebuild_markets: rebuildMarkets,
+				retention_ms: retentionMs,
 				duration_ms: clock() - startedAtMs,
 			},
 			"market-delta tick finished",
@@ -1420,6 +1440,7 @@ export async function runMarketDeltaRefreshTick(
 				tombstonedLegs: run.tombstonedLegs,
 				absentLegs: run.absentLegs,
 				droppedLegs: run.droppedLegs,
+				resolutionDisagreements: run.resolutionDisagreements,
 				durationMs: (run.endedAtMs ?? run.startedAtMs) - run.startedAtMs,
 			};
 		}
