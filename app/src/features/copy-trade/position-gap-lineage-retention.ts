@@ -76,7 +76,7 @@ export const DRY_RUN_TICK_DEADLINE_MS = 60_000;
 const BEGINNING = "-infinity";
 const END = "infinity";
 
-/** The probe indexes, all built CONCURRENTLY by the `0103` sidecar manifest. */
+/** The probe indexes, all built CONCURRENTLY by the `0101` sidecar manifest. */
 export const REQUIRED_RETENTION_INDEXES = [
 	"poly_position_gap_runs_input_snapshot_idx",
 	"poly_position_gap_cohorts_created_run_idx",
