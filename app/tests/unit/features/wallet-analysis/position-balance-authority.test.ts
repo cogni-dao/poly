@@ -667,6 +667,35 @@ describe("omitted-position unfiltered re-read (bug.5059)", () => {
 });
 
 describe("transport timeout recovery and settlement", () => {
+  it.each([5000, 4500, 4250])(
+    "does not wait or charge a retry when failure at %ims leaves no room for backoff",
+    async (failureAt) => {
+      const { PositionObservationBudget, PositionObservationController, PositionBalanceTransportError } =
+        await import("@/features/wallet-analysis/server/position-observation-control");
+      let clock = 1000;
+      const wait = vi.fn(async (ms: number) => { clock += ms; });
+      const budget = new PositionObservationBudget(new PositionObservationController({
+        now: () => clock, wait, random: () => 0,
+      }));
+      const read = vi.fn(async () => {
+        clock += failureAt;
+        throw new PositionBalanceTransportError();
+      });
+      const result = await classifyMissingPositionsWithBalances({
+        walletAddress: `0x${"a".repeat(40)}`,
+        positions: [{ tokenId: "7" }],
+        readPositionBalances: read,
+        budget,
+      });
+      expect(result.reason).toBe("authority_unavailable");
+      expect(clock).toBe(1000 + failureAt);
+      expect(wait).not.toHaveBeenCalled();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(budget.chunkCount).toBe(1);
+      expect(budget.retryCount).toBe(0);
+    }
+  );
+
   it("waits for the timed-out HTTP call to settle, then gives its one retry a fresh five-second signal", async () => {
     vi.useFakeTimers();
     const { PolymarketDataApiClient } = await import(
