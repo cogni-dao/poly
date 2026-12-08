@@ -54,7 +54,7 @@ describe("label key census", () => {
 		const queries = statements.slice(1);
 		expect(queries).toHaveLength(3);
 		for (const text of queries) {
-			expect(text).toContain("TABLESAMPLE SYSTEM (0.05)");
+			expect(text).toContain("TABLESAMPLE SYSTEM (0.1)");
 			expect(text).toContain(`LIMIT ${CENSUS_GROUP_LIMIT}`);
 			// counts only: no raw value is selected
 			expect(text).not.toMatch(/select\s+raw|,\s*raw\s*,/i);
