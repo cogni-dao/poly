@@ -388,6 +388,7 @@ export function planMirrorFromFill(input: PlanMirrorInput): MirrorPlan {
     min_shares,
     min_usdc_notional,
     tick_size,
+    best_ask,
     now_ms,
   } = input;
 
@@ -510,6 +511,10 @@ export function planMirrorFromFill(input: PlanMirrorInput): MirrorPlan {
   // price (legacy behavior) when the re-sized plan no longer places.
   let sizeUsdc = decision.sizing.size_usdc;
   let limitPrice = normalizedPrice.price;
+  // maker-only-placement: a BUY never prices at or above the best ask, so the
+  // post-only order rests as a maker instead of being refused.
+  const makerCap =
+    fill.side === "BUY" ? makerBuyCap(best_ask, tick_size) : undefined;
   const marketableLimit = marketableBuyLimit({
     fillPrice: normalizedPrice.price,
     side: fill.side,
@@ -519,6 +524,7 @@ export function planMirrorFromFill(input: PlanMirrorInput): MirrorPlan {
       state.target_position,
       typeof fill.attributes?.asset === "string" ? fill.attributes.asset : ""
     ),
+    makerCap,
   });
   if (marketableLimit > normalizedPrice.price) {
     const repriced = decideMirrorBranch(
@@ -537,6 +543,12 @@ export function planMirrorFromFill(input: PlanMirrorInput): MirrorPlan {
       sizeUsdc = repriced.sizing.size_usdc;
       limitPrice = marketableLimit;
     }
+  }
+  // The ask moved to or below the target's price: rest one tick under it.
+  // A lower BUY price keeps the same USDC and buys more shares, so every USDC
+  // cap and the share floor still hold.
+  if (makerCap !== undefined && limitPrice > makerCap) {
+    limitPrice = makerCap;
   }
   const intent = buildIntent(
     fill,
@@ -577,8 +589,10 @@ function marketableBuyLimit(args: {
   config: PlanMirrorInput["config"];
   tick_size: number | undefined;
   targetVwap: number | undefined;
+  /** maker-only-placement: never reprice above one tick below the best ask. */
+  makerCap: number | undefined;
 }): number {
-  const { fillPrice, side, config, tick_size, targetVwap } = args;
+  const { fillPrice, side, config, tick_size, targetVwap, makerCap } = args;
   const allowance = config.buy_slippage_allowance;
   if (
     side !== "BUY" ||
@@ -602,7 +616,38 @@ function marketableBuyLimit(args: {
     ticks = Math.min(ticks, Math.floor((targetVwap + tolerance) * scale + EPS));
   }
   ticks = Math.min(ticks, scale - 1);
+  if (makerCap !== undefined) {
+    ticks = Math.min(ticks, Math.round(makerCap * scale));
+  }
   return Math.max(ticks, fillTicks) / scale;
+}
+
+/**
+ * maker-only-placement: the highest BUY price that rests on the book instead
+ * of crossing: one tick below the best ask. Returns `undefined` when the ask
+ * or the tick is unknown, the ask side is empty, or no valid price is left
+ * (an ask at one tick). The venue's post-only flag still refuses a cross.
+ */
+export function makerBuyCap(
+  bestAsk: number | null | undefined,
+  tickSize: number | undefined
+): number | undefined {
+  if (
+    bestAsk === null ||
+    bestAsk === undefined ||
+    !Number.isFinite(bestAsk) ||
+    tickSize === undefined ||
+    !Number.isFinite(tickSize) ||
+    tickSize <= 0 ||
+    tickSize >= 1
+  ) {
+    return undefined;
+  }
+  const scale = Math.round(1 / tickSize);
+  if (scale <= 1 || Math.abs(1 / scale - tickSize) > 1e-12) return undefined;
+  const capTicks = Math.ceil(bestAsk * scale - 1e-9) - 1;
+  if (capTicks < 1) return undefined;
+  return capTicks / scale;
 }
 
 /**

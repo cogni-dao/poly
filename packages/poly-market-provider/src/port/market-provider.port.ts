@@ -70,6 +70,18 @@ export interface MarketConstraints {
    * because not all providers expose/enforce this; Polymarket returns 1.
    */
   minUsdcNotional?: number;
+  /**
+   * maker-only-placement: best bid and best ask from the same book read, so
+   * the planner can price a BUY below the ask before the ledger row lands.
+   * Absent when the adapter reads no book.
+   */
+  topOfBook?: TopOfBook;
+}
+
+/** Best bid and best ask at read time. `null` marks an empty side. */
+export interface TopOfBook {
+  bestBid: number | null;
+  bestAsk: number | null;
 }
 
 /**
