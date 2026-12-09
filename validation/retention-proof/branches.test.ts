@@ -9,7 +9,7 @@ function fixture() {
   let failuresLeft = 0, terminal = false, missing: string[] = [], deletes = 0;
   const calls: unknown[] = [], events: unknown[] = [];
   const walk = newDryRunWalk();
-  const cutoff = '2026-12-06T00:00:00Z';
+  let cutoff = '2026-12-06T00:00:00Z';
   function call(op: string, args: unknown[]) {
     calls.push({op, at: clock, args: structuredClone(args)});
     if(op==='boundary' && pattern.shift()===true){clock+=duration;throw Object.assign(new Error('scripted synthetic timeout'),{code:'57014'});}
@@ -32,7 +32,7 @@ function fixture() {
   };
   const logger: any = {info:(obj:unknown)=>events.push(obj),warn:(obj:unknown)=>events.push(obj),debug(){},error(){},child(){return logger;}};
   return {
-    walk,calls,events,cutoff,
+    walk,calls,events,get cutoff(){return cutoff;},setCutoff(v:string){cutoff=v;},
     get clock(){return clock;}, get deletes(){return deletes;},
     advanceClock(ms:number){clock+=ms;}, setPattern(p:boolean[]){pattern=p;}, setDuration(ms:number){duration=ms;}, setTerminal(){terminal=true;}, setMissing(){missing=['synthetic-missing'];},
     fail(where:'boundary'|'count',n:number){failureAt=where;failuresLeft=n;},
@@ -94,7 +94,10 @@ it('hourly refresh starts a new walk and clears stalled state',async()=>{
  const f=fixture();f.setTerminal();await f.tick('initial-complete');
  expect(f.walk.completedAtMs).not.toBeNull();
  const cutoffs=(f.calls as any[]).filter(x=>x.op==='cutoff').length;
- f.walk.stalled=true;f.advanceClock(3_600_000);await f.tick('hourly-refresh');
+ f.walk.stalled=true;f.setCutoff('2026-12-06T01:00:00Z');f.advanceClock(3_600_000);await f.tick('hourly-refresh');
  expect((f.calls as any[]).filter(x=>x.op==='cutoff').length).toBe(cutoffs+1);
  expect(f.walk.stalled).toBe(false);expect(f.walk.windows).toBe(1);
+ expect(f.walk.cutoff).toBe('2026-12-06T01:00:00Z');
+ const lastBoundary=(f.calls as any[]).filter(x=>x.op==='boundary').at(-1);expect(lastBoundary.args[3]).toBe(f.cutoff);
+ expect((f.events as any[]).some(e=>e.event==='poly.db_retention.dry_run'&&e.complete===true)).toBe(true);
 });

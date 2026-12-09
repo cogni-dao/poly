@@ -68,3 +68,36 @@ explicit unproven items. Retain failed receipts. POL95 judges results independen
 
 Followed: poly-architect§7, poly-storage-retention (cfa90e81), poly-job-runtime,
 poly-runtime-budgets and validate-candidate§3/4/6, approved method/review at hub revisions22/23.
+
+## v2 review corrections (not executed)
+
+H1: setup changes proof_setup to NOLOGIN, terminates other setup sessions and closes its own
+session before reader execution. A fresh setup reconnect must fail with SQLSTATE28000;
+reader SELECT, zero surviving setup sessions, no role memberships and all-six-table DML
+rights/role flags are recorded. No bootstrap login remains available to execution.
+The disposable database service may use local trust, but trust cannot override NOLOGIN.
+The runner receives no Docker socket or alternate DB service. Failure to revoke or refuse
+reconnect stops the harness before the store is invoked.
+
+H2: contract-fixtures.ts independently enumerates targetA/targetB same-hour samples,
+decision-over-run and lowest-decision target precedence, shared sampled-snapshot oldest/later
+runs, null-snapshot expiry, both sides and exact48h/90d ages and adjacent UTC hours. The
+SELECT-only hypothetical-removal relation shadows runs without modifying stored data.
+Actual small/large-window sample counts/bytes and actual expired-run IDs are compared to
+these expectations with soft assertions, so all raw discrepancies survive one run.
+Expected sample IDs/keys are explicit; actual store API exposes aggregate sample counts/bytes,
+not selected sample IDs/keys. Exact production key selection remains explicitly UNPROVEN
+when aggregates disagree; the harness must not fabricate an observed selected-ID list.
+
+Static source discrepancy identified while adding H2 (NOT an execution finding): pinned
+retention.ts dryRunSnapshotsStatement ranks by algorithm_id,input_contract_version,hour,
+without target; runIsExpired has no replay-sample oldest-run exemption; sample age uses >=
+90d boundary. These appear inconsistent with the cfa90e81 contract. Keep contract oracle
+unchanged and return any failing raw receipt to design/code owner. This harness does not
+repair PR418 or claim this source is contract-conformant. Independent reviewer must judge
+whether expanded cases and disclosed selected-ID observation limitation meet the method;
+no complete scenario5 conformance or PASS is claimed.
+
+N1/N2: statement traces include backend/session metadata and effective statement_timeout;
+reader role/DML/membership/session assertions are expanded. Hourly reset now returns a
+new cutoff, asserts its use in the next boundary and checks a complete dry-run event.
