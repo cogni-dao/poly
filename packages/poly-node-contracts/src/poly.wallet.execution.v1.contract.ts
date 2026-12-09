@@ -340,17 +340,11 @@ export const WalletExecutionMarketLineSchema = z.object({
   targetVwap: z.number().min(0).nullable(),
   hedgeCount: z.number().int().nonnegative(),
   /**
-   * `edgeGapPct × ourTotalBuyNotional`. Bounded to OUR book scale; never
-   * the legacy divide-by-near-zero artifact. Null when either return is
-   * undefined (no copy-target legs with positive buy notional, or our
-   * wallet has no observed buys yet).
+   * @deprecated Always null since story.5031 and removed next release. The copy gap of a
+   * market is a saved market-delta row (`poly.account.market-deltas.v1`, `abs_gap_pct`).
    */
   edgeGapUsdc: z.number().nullable(),
-  /**
-   * `targetReturnPct − ourReturnPct` (Modified-Dietz, fractional). Positive
-   * = targets are ahead = alpha leaking from us. Null when either side's
-   * return cannot be computed.
-   */
+  /** @deprecated Always null since story.5031 and removed next release; see `edgeGapUsdc`. */
   edgeGapPct: z.number().nullable(),
   participants: z.array(WalletExecutionMarketParticipantRowSchema),
   tokenComparisons: z.array(z.object({
@@ -385,18 +379,9 @@ export const WalletExecutionMarketGroupSchema = z.object({
   /** Group-level Σ of per-line `targetGrossBuyNotionalUsdc`. */
   targetGrossBuyNotionalUsdc: z.number().nonnegative().nullable(),
   pnlUsd: z.number().nullable(),
-  /**
-   * Group-level `edgeGapPct × groupOurTotalBuyNotional`, where the
-   * percentages are cost-basis-weighted blends across the group's lines.
-   * Bounded to our book scale. Null when either blended return is
-   * undefined.
-   */
+  /** @deprecated Always null since story.5031 and removed next release. */
   edgeGapUsdc: z.number().nullable(),
-  /**
-   * Cost-basis-weighted blend of per-line `targetReturnPct − ourReturnPct`
-   * across the group. Positive = targets ahead = alpha leaking. Null when
-   * either side's blend is undefined.
-   */
+  /** @deprecated Always null since story.5031 and removed next release. */
   edgeGapPct: z.number().nullable(),
   hedgeCount: z.number().int().nonnegative(),
   lines: z.array(WalletExecutionMarketLineSchema),

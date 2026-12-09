@@ -36,6 +36,12 @@ vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
 }));
 
+vi.mock("@/app/(app)/dashboard/_components/MarketDeltaHistogram", () => ({
+  MarketDeltaHistogram: ({ interval }: { interval: string }) => (
+    <div data-testid="delta-histogram">histogram {interval}</div>
+  ),
+}));
+
 vi.mock("@/app/(app)/dashboard/_hooks/useWalletDashboard", () => ({
   WALLET_DASHBOARD_QUERY_KEY: "dashboard-wallet-snapshot",
   useWalletDashboard: () => ({
@@ -140,20 +146,11 @@ vi.mock("@/features/wallet-analysis", async (importOriginal) => {
 });
 
 vi.mock("@/app/(app)/_components/markets-table", () => ({
-  MarketsDeltaDistribution: () => <div>market distribution</div>,
-  MarketsTable: ({
-    onStatusFilterChange,
-  }: {
-    onStatusFilterChange?: (status: "closed") => void;
-  }) => (
-    <div>
-      markets table
-      <button type="button" onClick={() => onStatusFilterChange?.("closed")}>
-        Closed markets
-      </button>
-    </div>
+  // The Closed view reads the saved market-delta rows (story.5031), never the snapshot groups.
+  ClosedMarkets: ({ interval }: { interval: string }) => (
+    <div>closed markets {interval}</div>
   ),
-  PositionsDeltaDistribution: () => <div>position distribution</div>,
+  MarketsTable: () => <div>markets table</div>,
 }));
 
 vi.mock("@/app/(app)/_components/positions-table", () => ({
@@ -439,6 +436,25 @@ describe("dashboard missing read-model states", () => {
     expect(screen.queryByText("No P/L history yet.")).not.toBeInTheDocument();
   });
 
+  it("renders one |Δ| histogram above the tabs: in the default Positions view and still after switching to Markets", () => {
+    state.execution = {
+      address: "0x1111111111111111111111111111111111111111",
+      freshness: "live",
+      capturedAt: "2026-10-02T12:00:00.000Z",
+      dailyTradeCounts: [],
+      live_positions: [],
+      market_groups: [],
+      closed_positions: [],
+      warnings: [],
+    };
+    render(<ExecutionActivityCard />);
+    // Default view is Positions.
+    expect(screen.getByText("Positions", { selector: "h2, h3, span, div" })).toBeInTheDocument();
+    expect(screen.getAllByTestId("delta-histogram")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Markets" }));
+    expect(screen.getAllByTestId("delta-histogram")).toHaveLength(1);
+  });
+
   it("renders never-observed live positions as unavailable, not Live(0) or empty", () => {
       state.execution = {
         address: "0x1111111111111111111111111111111111111111",
@@ -550,7 +566,7 @@ describe("dashboard missing read-model states", () => {
     expect(
       screen.getByRole("button", { name: /Live.*501/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText("position distribution")).toBeInTheDocument();
+    expect(screen.queryByText(/distribution/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/bounded preview/i)).not.toBeInTheDocument();
     expect(
       screen.queryByText(/upstream data is temporarily unavailable/i),
@@ -632,7 +648,7 @@ describe("dashboard missing read-model states", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Markets" }));
     expect(screen.queryByTestId("time-window")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Closed markets" }));
+    fireEvent.click(screen.getByRole("button", { name: "Closed" }));
     expect(screen.getByTestId("time-window")).toBeInTheDocument();
   });
 
@@ -658,11 +674,13 @@ describe("dashboard missing read-model states", () => {
       screen.getByText("Market exposure temporarily unavailable.")
     ).toBeInTheDocument();
     expect(screen.queryByText(/not a zero-exposure/i)).not.toBeInTheDocument();
-    expect(screen.getByText("market distribution")).toBeInTheDocument();
     expect(screen.queryByText("markets table")).not.toBeInTheDocument();
+    // The Closed view does not depend on the snapshot's exposure read.
+    fireEvent.click(screen.getByRole("button", { name: /Closed/ }));
+    expect(screen.getByText("closed markets 1W")).toBeInTheDocument();
   });
 
-  it("keeps the market histogram without rendering preview disclaimers", () => {
+  it("the Closed view mounts the saved-rows list without rendering preview disclaimers", () => {
     state.execution = {
       address: "0x1111111111111111111111111111111111111111",
       freshness: "read_model",
@@ -681,13 +699,15 @@ describe("dashboard missing read-model states", () => {
     render(<ExecutionActivityCard />);
     fireEvent.click(screen.getByRole("button", { name: "Markets" }));
 
-    expect(screen.getByText("market distribution")).toBeInTheDocument();
+    expect(screen.getByText("markets table")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Closed/ }));
+    expect(screen.getByText("closed markets 1W")).toBeInTheDocument();
     expect(
       screen.queryByText("Showing a bounded market-comparison preview.")
     ).not.toBeInTheDocument();
   });
 
-  it("ignores partial coverage metadata and renders the saved market deltas", () => {
+  it("ignores partial coverage metadata and keeps the Live view free of any gap", () => {
     state.execution = {
       address: "0x1111111111111111111111111111111111111111",
       freshness: "read_model",
@@ -720,7 +740,8 @@ describe("dashboard missing read-model states", () => {
     render(<ExecutionActivityCard />);
     fireEvent.click(screen.getByRole("button", { name: "Markets" }));
 
-    expect(screen.getByText("market distribution")).toBeInTheDocument();
+    expect(screen.getByText("markets table")).toBeInTheDocument();
+    expect(screen.queryByText(/alpha leak/i)).not.toBeInTheDocument();
     expect(
       screen.queryByText(/Compared 1 of 1 markets/i),
     ).not.toBeInTheDocument();

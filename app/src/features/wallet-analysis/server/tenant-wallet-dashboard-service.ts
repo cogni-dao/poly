@@ -608,7 +608,6 @@ export async function readTenantWalletDashboardIn(
     : materializeComparisonCoverage({
         counts: coverageRead.value,
         positionClassifications,
-        groups: marketRead.value.groups,
         livePositions: livePositions.slice(0, LIVE_PREVIEW_LIMIT),
         closedPositions: closedPositions.slice(0, CLOSED_PREVIEW_LIMIT),
         sourceComplete:

@@ -3,23 +3,21 @@
 
 /**
  * Module: `@app/(app)/_components/markets-table/MarketsTable`
- * Purpose: THE single markets-aggregation table organism. Any surface that
- *   renders the dashboard "Markets" view (today: `ExecutionActivityCard`,
- *   future research surfaces) MUST render this component — no hand-rolled
- *   `<details>` lists.
+ * Purpose: THE single markets-aggregation table organism for the dashboard Live view: our
+ *   live market groups next to the copy targets' current legs. Closed markets are a different
+ *   read: the saved market-delta rows in `ClosedMarkets` (story.5031).
  * Scope: Client component. Thin wrapper over the vendored `reui` DataGrid kit;
  *   inline expansion is wired through TanStack `getExpandedRowModel` and the
- *   reui `meta.expandedContent` slot. Mirrors the singleton positions-table
- *   organism pattern (`@app/(app)/_components/positions-table/PositionsTable`).
+ *   reui `meta.expandedContent` slot.
  * Invariants:
  *   - HEADER_OWNS_CONTROLS: sort + hide live on column-header dropdown.
  *   - SINGLE_TABLE_EXPANSION: expanded children render inside one rendered row
  *     of the same table (colspan body), not a sibling card or sheet.
  *   - PIVOTED_PARTICIPANT_ROW: relies on the server-side participant pivot in
  *     `market-exposure-service.ts`; the client never reshapes legs.
- *   - DEFAULT_EXPAND_FIRST: the first group is expanded on mount so the user
- *     sees the deepest exposure immediately, matching the legacy `<details>`
- *     behavior.
+ *   - NO_LIVE_GAP: this view shows current positions and marks. It has no gap column, no
+ *     gap-sign filter and no gap-sign colour; the copy gap is a saved row of a finished market.
+ *   - DEFAULT_EXPAND_FIRST: the first group is expanded on mount.
  * Side-effects: none
  * @public
  */
@@ -37,7 +35,6 @@ import {
   useReactTable,
   type VisibilityState,
 } from "@tanstack/react-table";
-import { Flame } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useState } from "react";
 
@@ -47,36 +44,14 @@ import {
 } from "@/components/reui/data-grid/data-grid";
 import { DataGridPagination } from "@/components/reui/data-grid/data-grid-pagination";
 import { DataGridTable } from "@/components/reui/data-grid/data-grid-table";
-// eslint-disable-next-line no-restricted-imports -- pre-existing vendor import in app/, predates the kit-wrapper rule; tracked as follow-up
-import { Toggle } from "@/components/vendor/shadcn/toggle";
-// eslint-disable-next-line no-restricted-imports -- pre-existing vendor import in app/, predates the kit-wrapper rule; tracked as follow-up
-import {
-  ToggleGroup,
-  ToggleGroupItem,
-} from "@/components/vendor/shadcn/toggle-group";
 
 import { makeColumns } from "./columns";
 
 export type StatusFilter = "live" | "closed";
 
-/**
- * Group is an "alpha leak": we lost money AND the targets' blended return
- * outperformed ours on this market. Uses `edgeGapPct =
- * targetReturnPct − ourReturnPct`; positive = targets ahead. Null gap
- * (no comparable target legs, or undefined return) → not a leak.
- * Exported so the predicate can be unit-tested without rendering React.
- */
-export function isAlphaLeak(group: WalletExecutionMarketGroup): boolean {
-  if (group.edgeGapPct === null) return false;
-  return group.pnlUsd !== null && group.pnlUsd < 0 && group.edgeGapPct > 0;
-}
-
 export type MarketsTableProps = {
   groups?: readonly WalletExecutionMarketGroup[] | undefined;
   isLoading?: boolean | undefined;
-  /** Controlled by the parent panel so the histogram and table share state. */
-  statusFilter: StatusFilter;
-  onStatusFilterChange: (next: StatusFilter) => void;
 };
 
 const DEFAULT_VISIBILITY: VisibilityState = {
@@ -89,7 +64,6 @@ const DEFAULT_VISIBILITY: VisibilityState = {
   // Status owned by the toolbar segmented control; redundant in every row.
   // Still toggleable via column-visibility menu.
   status: false,
-  edgeGap: true,
   pnl: true,
   hedges: true,
 };
@@ -99,23 +73,11 @@ const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
 export function MarketsTable({
   groups,
   isLoading = false,
-  statusFilter,
-  onStatusFilterChange,
 }: MarketsTableProps): ReactElement {
-  const allGroups = useMemo(() => (groups ? Array.from(groups) : []), [groups]);
-  const [alphaLeakOnly, setAlphaLeakOnly] = useState(false);
-  const { data, alphaLeakCount, liveCount, closedCount } = useMemo(() => {
-    const live = allGroups.filter((g) => g.status === "live");
-    const closed = allGroups.filter((g) => g.status === "closed");
-    const base = statusFilter === "live" ? live : closed;
-    const leaks = base.filter(isAlphaLeak);
-    return {
-      data: alphaLeakOnly ? leaks : base,
-      alphaLeakCount: leaks.length,
-      liveCount: live.length,
-      closedCount: closed.length,
-    };
-  }, [allGroups, statusFilter, alphaLeakOnly]);
+  const data = useMemo(
+    () => (groups ? groups.filter((g) => g.status === "live") : []),
+    [groups]
+  );
 
   const columns = useMemo(() => makeColumns(), []);
 
@@ -161,51 +123,6 @@ export function MarketsTable({
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <ToggleGroup
-          type="single"
-          size="sm"
-          variant="outline"
-          value={statusFilter}
-          onValueChange={(value) => {
-            if (value === "live" || value === "closed")
-              onStatusFilterChange(value);
-          }}
-          disabled={isLoading || allGroups.length === 0}
-          aria-label="Filter markets by status"
-        >
-          <ToggleGroupItem value="live" className="gap-1.5">
-            <span className="text-xs">Live</span>
-            <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              ({liveCount})
-            </span>
-          </ToggleGroupItem>
-          <ToggleGroupItem value="closed" className="gap-1.5">
-            <span className="text-xs">Closed</span>
-            <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              ({closedCount})
-            </span>
-          </ToggleGroupItem>
-        </ToggleGroup>
-        <Toggle
-          size="sm"
-          variant="outline"
-          pressed={alphaLeakOnly}
-          onPressedChange={setAlphaLeakOnly}
-          // Stay enabled while pressed even when leaks=0 in the new status,
-          // otherwise switching status with leaks-only on traps the toggle.
-          disabled={isLoading || (!alphaLeakOnly && alphaLeakCount === 0)}
-          aria-label="Show only markets where we lost and the copy target won"
-          title="Markets where we are red and the copy target is green"
-          className="gap-1.5"
-        >
-          <Flame className="size-3.5" aria-hidden="true" />
-          <span className="text-xs">Alpha leak only</span>
-          <span className="font-mono text-muted-foreground text-xs tabular-nums">
-            ({alphaLeakCount})
-          </span>
-        </Toggle>
-      </div>
       <DataGrid
         table={table}
         recordCount={data.length}
@@ -218,13 +135,7 @@ export function MarketsTable({
           dense: true,
           columnsVisibility: true,
         }}
-        emptyMessage={
-          alphaLeakOnly
-            ? `No alpha-leak markets in ${statusFilter} right now.`
-            : statusFilter === "live"
-              ? "No live markets."
-              : "No closed markets yet."
-        }
+        emptyMessage="No live markets."
       >
         <DataGridContainer className="overflow-x-auto">
           <DataGridTable />

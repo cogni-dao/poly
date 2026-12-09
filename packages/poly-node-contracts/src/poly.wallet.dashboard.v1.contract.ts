@@ -67,8 +67,10 @@ export type WalletDashboardComparisonCoverageReason = z.infer<
 /**
  * Full-population comparison coverage for one dashboard delta histogram.
  * `eligible`/`comparable`/`dropped` are exact SQL counts over the full saved
- * inventory. `sampled` is the number of finite deltas present in the bounded
- * response that feeds the histogram. Unavailable sources use null counts,
+ * inventory. `sampled` is the comparable population the snapshot stands behind:
+ * since story.5031 no delta is sampled from the snapshot (the |Δ| histogram reads
+ * the saved market-delta rows over every row), so it equals `comparable`, and is 0
+ * only when identity is ambiguous. Unavailable sources use null counts,
  * never fabricated zeroes. Multiple reasons may coexist.
  */
 export const WalletDashboardComparisonCoverageLeafSchema = z

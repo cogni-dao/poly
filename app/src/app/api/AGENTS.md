@@ -80,6 +80,8 @@ routes direct adapter, persistence or feature-policy ownership.
   - `/api/v1/agent-access/mine` [GET, POST, DELETE] and `/api/v1/agent-access/mine/preview` [POST] - session-only: the account owner turns an AI's `account:read` On or Off on `/profile`
   - `/api/v1/poly/account/target-positions` [GET] - delegated, account-scoped saved target positions
   - `/api/v1/poly/research/target-positions` [GET] - owner-session saved target positions
+  - `/api/v1/poly/account/market-deltas` [GET] - delegated, account-scoped saved market-delta rows and SQL aggregates (story.5031)
+  - `/api/v1/poly/wallet/market-deltas` [GET] - owner-session saved market-delta rows and SQL aggregates
   - `/api/v1/ai/runs/[runId]/ui-stream` [GET] - session-authenticated AI SDK chat replay stream
 - **Files considered API:** v1/_/route.ts, admin/_/route.ts
 

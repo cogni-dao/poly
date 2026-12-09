@@ -3,17 +3,15 @@
 
 /**
  * Module: `@app/(app)/_components/markets-table`
- * Purpose: Public surface for the singleton markets-aggregation table.
+ * Purpose: Public surface for the markets-aggregation table (Live view) and the saved-rows Closed view.
  * Scope: Re-exports only.
  * Side-effects: none
  * @public
  */
 
+export type { ClosedMarketsProps } from "./ClosedMarkets";
+export { ClosedMarkets } from "./ClosedMarkets";
 export type { DeltaDistributionProps } from "./DeltaDistribution";
 export { DeltaDistribution } from "./DeltaDistribution";
-export type { MarketsDeltaDistributionProps } from "./MarketsDeltaDistribution";
-export { MarketsDeltaDistribution } from "./MarketsDeltaDistribution";
 export type { MarketsTableProps, StatusFilter } from "./MarketsTable";
 export { MarketsTable } from "./MarketsTable";
-export type { PositionsDeltaDistributionProps } from "./PositionsDeltaDistribution";
-export { PositionsDeltaDistribution } from "./PositionsDeltaDistribution";

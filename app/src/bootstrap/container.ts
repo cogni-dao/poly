@@ -23,6 +23,7 @@ import type {
 	RepoCapability,
 	WebSearchCapability,
 } from "@cogni/ai-tools";
+import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { KpiBindingsSchema } from "@cogni-dao/metrics/contracts";
 import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
@@ -31,6 +32,7 @@ import {
 	createGoalMetrics,
 	createGoalProgressReader,
 } from "@/bootstrap/capabilities/goal-metrics";
+import { createNodeAiMarketDeltaReader } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
 import type { AttributionStore } from "@cogni/attribution-ledger";
 import {
 	createDefaultRegistries,
@@ -467,6 +469,9 @@ let _paperProjectionStop: (() => void) | null = null;
 let _priceHistoryStop: (() => void) | null = null;
 // Top-wallets leaderboard mirror job stop fn (bug.5017). Public Data API only.
 let _topWalletStatsStop: (() => void) | null = null;
+// Hourly market-delta writer stop fn (story.5031). Public Data API + Gamma, service pool.
+let _marketDeltaRefreshStop: (() => void) | null = null;
+
 // Position-gap lineage retention stop fn (task.1791071028). DB only; every lane.
 let _positionGapLineageRetentionStop: (() => void) | null = null;
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
@@ -571,6 +576,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_topWalletStatsStop = null;
+	}
+	if (_marketDeltaRefreshStop) {
+		try {
+			_marketDeltaRefreshStop();
+		} catch {
+			// Best-effort.
+		}
+		_marketDeltaRefreshStop = null;
 	}
 	if (_positionGapLineageRetentionStop) {
 		try {
@@ -2343,6 +2356,55 @@ function createContainer(): Container {
 			}
 		})();
 
+	// story.5031 (S2) — hourly market-delta writer. Walks both wallets' whole public Data API
+	// v2 books of every active live copy pair and saves one row per finished market. Runs only
+	// on the lanes in MARKET_DELTA_WRITER_LANES (plain config in code, not a secret);
+	// independent of the observation switch. Leader only (this seam), service pool only, no
+	// HTTP call under a connection.
+	if (!isMarketDeltaWriterLane(env.DEPLOY_ENVIRONMENT)) {
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+				phase: "skipped",
+				reason: "lane_disabled",
+				lane: env.DEPLOY_ENVIRONMENT ?? "local",
+			},
+			"market-delta writer skipped — lane_disabled",
+		);
+	} else
+		void (async () => {
+			try {
+				const { startMarketDeltaRefreshJob } = await import(
+					"@/bootstrap/jobs/market-delta-refresh.job"
+				);
+				const { PolymarketDataApiClient: MarketDeltaDataApiClient } =
+					await import("@cogni/poly-market-provider/adapters/polymarket");
+				const marketDeltaStop = startMarketDeltaRefreshJob({
+					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+						Record<string, unknown>
+					>,
+					dataApiClient: new MarketDeltaDataApiClient(),
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					marketDeltaStop();
+					return;
+				}
+				_marketDeltaRefreshStop = marketDeltaStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+						phase: "boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"market-delta job boot failed — continuing without refreshed market-delta rows",
+				);
+			}
+		})();
+
 	// task.1791071028 — expire unreferenced Position-gap lineage after 48 hours
 	// (bug.5540: the input-snapshot table was 89.5 GB of a 105 GB database). DB
 	// only, service pool. Mode is code, not an env switch: candidate-a/preview
@@ -2769,6 +2831,11 @@ function createContainer(): Container {
 			// Compute receipts and skipped invalid definitions must reach Loki.
 			log: (event) => log.info(event, "metric.event"),
 			metricsQuery,
+			// story.5031 S4b: poly.market-delta@2 reads the saved-rows capability as node-ai (app role).
+			marketDeltaReader: createNodeAiMarketDeltaReader({
+				db: getAppDb,
+				log,
+			}),
 		});
 		knowledgeCapability = createKnowledgeCapability(knowledgePort);
 		const listGoals =

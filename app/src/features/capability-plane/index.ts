@@ -62,3 +62,8 @@ export {
   targetPositionsAccountReadHandler,
   targetPositionsExtra,
 } from "./target-positions-handler";
+export {
+  classifyMarketDeltasError,
+  marketDeltasAccountReadHandler,
+  marketDeltasExtra,
+} from "./market-deltas-handler";

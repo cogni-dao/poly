@@ -36,6 +36,11 @@
       "import": "./dist/copy-trade.js",
       "default": "./dist/copy-trade.js"
     },
+    "./market-delta": {
+      "types": "./dist/market-delta.d.ts",
+      "import": "./dist/market-delta.js",
+      "default": "./dist/market-delta.js"
+    },
     "./position-gap": {
       "types": "./dist/position-gap.d.ts",
       "import": "./dist/position-gap.js",
@@ -92,7 +97,7 @@
   ],
   "scripts": {
     "build": "tsup",
-    "postbuild": "node -e \"const fs=require('fs'); for(const f of ['dist/index.js','dist/refs.js','dist/copy-trade.js','dist/position-gap.js','dist/poly-redeem-jobs.js','dist/trader-activity.js','dist/wallet-connections.js','dist/wallet-grants.js']){if(!fs.existsSync(f)){console.error('ERROR: '+f+' missing'); process.exit(1)}}\"",
+    "postbuild": "node -e \"const fs=require('fs'); for(const f of ['dist/index.js','dist/refs.js','dist/copy-trade.js','dist/position-gap.js','dist/market-delta.js','dist/poly-redeem-jobs.js','dist/trader-activity.js','dist/wallet-connections.js','dist/wallet-grants.js']){if(!fs.existsSync(f)){console.error('ERROR: '+f+' missing'); process.exit(1)}}\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

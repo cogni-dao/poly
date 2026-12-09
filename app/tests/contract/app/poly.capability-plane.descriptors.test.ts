@@ -26,6 +26,8 @@ import {
   polyAccountReadCopyTradeInvestigationEvidenceOperation,
   polyAccountReadCopyTradeInvestigationOperation,
   polyAccountReadCopyTradePnlOperation,
+  polyAccountReadMarketDeltasOperation,
+  polyAccountReadMarketDeltasOwnerOperation,
   polyAccountReadTargetPositionsOperation,
   polyAccountReadTargetPositionsOwnerOperation,
   polyResearchCopyTradePnlOperation,
@@ -90,6 +92,86 @@ describe("account-read descriptors", () => {
     expect(polyAccountReadTargetPositionsOperation.path).toBe(
       "/api/v1/poly/account/target-positions",
     );
+  });
+
+  it("serves saved market-delta rows to owners and agents through one contract (story.5031)", () => {
+    expect(polyAccountReadMarketDeltasOwnerOperation.id).toBe(
+      polyAccountReadMarketDeltasOperation.id,
+    );
+    expect(polyAccountReadMarketDeltasOwnerOperation.output).toBe(
+      polyAccountReadMarketDeltasOperation.output,
+    );
+    expect(polyAccountReadMarketDeltasOperation.accountFrom).toBe("input");
+    expect(polyAccountReadMarketDeltasOwnerOperation.accountFrom).toBe(
+      "principal",
+    );
+    expect(polyAccountReadMarketDeltasOperation.path).toBe(
+      "/api/v1/poly/account/market-deltas",
+    );
+    expect(polyAccountReadMarketDeltasOperation.id).toBe(
+      "poly.account.market-deltas.v1",
+    );
+    expect(POLY_ACCOUNT_READ_OPERATIONS.map((entry) => entry.id)).toContain(
+      polyAccountReadMarketDeltasOperation.id,
+    );
+    // The owner transport is deliberately NOT published to agents.
+    expect(
+      Object.values(accountReadDiscoveryEndpoints(ORIGIN)),
+    ).not.toContain(`${ORIGIN}${polyAccountReadMarketDeltasOwnerOperation.path}`);
+  });
+
+  it("parses market-delta query strings: defaults, 0 limit, string booleans, and rejects out-of-range input", () => {
+    const account = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
+    const parsed = polyAccountReadMarketDeltasOperation.input.parse({
+      billing_account_id: account,
+    });
+    expect(parsed).toMatchObject({
+      interval: "1W",
+      sort: "finished_at",
+      limit: 25,
+      threshold_pct: 10,
+      include_aggregate: true,
+    });
+    const aggregateOnly = polyAccountReadMarketDeltasOperation.input.parse({
+      billing_account_id: account,
+      limit: "0",
+      include_aggregate: "false",
+      sort: "abs_gap",
+      threshold_pct: "5",
+      target_wallet: `0x${"AB".repeat(20)}`,
+    });
+    expect(aggregateOnly).toMatchObject({
+      limit: 0,
+      include_aggregate: false,
+      sort: "abs_gap",
+      threshold_pct: 5,
+      target_wallet: `0x${"ab".repeat(20)}`,
+    });
+    for (const bad of [
+      { limit: "101" },
+      { sort: "signed_gap" },
+      { interval: "2W" },
+      { threshold_pct: "0" },
+      { include_aggregate: "maybe" },
+    ]) {
+      expect(
+        polyAccountReadMarketDeltasOperation.input.safeParse({
+          billing_account_id: account,
+          ...bad,
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("publishes market deltas in discovery with an agent-readable input and output schema", () => {
+    const action = accountReadDiscoveryActions(ORIGIN).readMarketDeltas;
+    expect(action?.endpoint).toBe(`${ORIGIN}/api/v1/poly/account/market-deltas`);
+    expect(action?.auth.requiredScope).toBe("account:read");
+    // Positive controls: an empty projection would pass every "does not contain" check.
+    expect(JSON.stringify(action?.inputSchema)).toContain("billing_account_id");
+    expect(JSON.stringify(action?.inputSchema)).toContain("threshold_pct");
+    expect(JSON.stringify(action?.outputSchema)).toContain("abs_gap_pct");
+    expect(JSON.stringify(action?.outputSchema)).toContain("histogram");
   });
 
   it("publishes a read-only, account-scoped, single-scope catalog", () => {
