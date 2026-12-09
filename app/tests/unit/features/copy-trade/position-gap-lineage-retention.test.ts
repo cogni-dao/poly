@@ -12,7 +12,7 @@
  *   - BYTES_FIRST: a delete tick runs snapshot hour batches before run-target discovery and the
  *     null-snapshot run pass, and the hour phase stops at 75% of the deadline.
  *   - INDEXES_OR_NO_PROBE: a missing index logs `poly.db_retention.skipped` and touches nothing.
- *   - RUNS_BEFORE_SNAPSHOTS: every run batch precedes the first snapshot batch.
+ *   - RUNS_WITH_THEIR_SNAPSHOTS: the hour batch deletes a snapshot's runs with it; null-snapshot runs go last.
  *   - TICK_CAPS: a tick deletes at most 2,000 runs and 200 snapshots; a statement at most 500/50.
  *   - DEADLINE_STOPS_TICK: a tick past its deadline stops and reports `hit_deadline`.
  *   - UNIT_FAILURE_IS_CONTAINED: a failed target does not stop other targets; 23503 is a skip.

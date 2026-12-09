@@ -20,8 +20,9 @@
  *   - AGE_PLUS_NOT_EXISTS: the eligible set is defined by age and `NOT EXISTS`, so no cursor
  *     is needed and a re-run is idempotent. Fills/decisions have no FK to snapshots; the 48h
  *     age is the guard against a fresh reference.
- *   - RUNS_BEFORE_SNAPSHOTS: deleting runs first releases their snapshots (runs -> snapshots
- *     is `ON DELETE RESTRICT`).
+ *   - RUNS_WITH_THEIR_SNAPSHOTS: an hour batch deletes a deletable snapshot's expired runs first, in
+ *     the same transaction (runs -> snapshots is `ON DELETE RESTRICT`); the null-snapshot run pass
+ *     runs after the hour batches.
  *   - BOUNDED_TICK: at most 2,000 runs and 200 snapshots per tick, 500 runs / 50 snapshots per
  *     statement, each in its own short transaction under `SET LOCAL statement_timeout` of 5s;
  *     a tick stops at a 20s deadline and yields to the event loop between batches. Bounds the
@@ -1127,7 +1128,7 @@ export async function pruneUnreferencedPositionGapLineage(
 		}
 		// Runs with no snapshot: the small leftover pass, with whatever time is left.
 		const targetStart = now();
-		const targets = await deps.store.runTargets();
+		const targets = pastDeadline() ? [] : await deps.store.runTargets();
 		result.phaseMs.discovery += now() - targetStart;
 		result.targetsSeen = targets.length;
 
@@ -1161,7 +1162,7 @@ export async function pruneUnreferencedPositionGapLineage(
 		}
 
 	} catch (err: unknown) {
-		// The discovery statements (indexes, targets, accounts) failed; nothing was deleted.
+		// A discovery statement (indexes, accounts or run targets) failed; earlier deletes stand.
 		result.failures += 1;
 		result.failedCode ??= retentionErrorCode(err);
 	} finally {
