@@ -1,0 +1,120 @@
+{
+  "scope": "reward snapshot and registered method; logs incomplete, excluded from this manifest",
+  "files": [
+    {
+      "file": "README.md",
+      "bytes": 1373,
+      "sha256": "752d81e08732d6a4446735f2073d629ba7d1e6acf5a142502ab54cef3cbab221"
+    },
+    {
+      "file": "preregistration.md",
+      "bytes": 5143,
+      "sha256": "3365ff672d73a802e8e5f128ecb5f5273242a508262137ebfab6f1b9034c3f83"
+    },
+    {
+      "file": "h1-bounds.json",
+      "bytes": 24460,
+      "sha256": "5336c369928f05113fb77efd924a627a8f4a42105a26b5ba9f74b4b032335ef1"
+    },
+    {
+      "file": "collect.mjs",
+      "bytes": 3291,
+      "sha256": "63a5924bdd9ad2515bec92a3d68226eaa5e4e628c31cd0125bd233f10caea9cb"
+    },
+    {
+      "file": "reduce-rewards.mjs",
+      "bytes": 3082,
+      "sha256": "764c9a871d6abd93de771b4ddd0f8443565135d3cd7a9b3fe4b96d09d48f29d9"
+    },
+    {
+      "file": "rewards-results.json",
+      "bytes": 484136,
+      "sha256": "b390244aa04a567934a65168843910a470c228a8fdae6fb995f47fb8cd9bf79e"
+    },
+    {
+      "file": "rewards-queries.json",
+      "bytes": 2284,
+      "sha256": "80a3fe9f0ceb174f390b4bfe06aa39db514364c518a831e8bc954b345446da0e"
+    },
+    {
+      "file": "rewards-nba-pages.json",
+      "bytes": 183,
+      "sha256": "c0dc8e0e1bc5473b886a803c04e5fbe1fb70ec56fb1edef81b5b535486aa63e4"
+    },
+    {
+      "file": "rewards-cs2-pages.json",
+      "bytes": 57,
+      "sha256": "9d85f137c297e9113e0a6723997633fdae6c5b5f8e4ad091c9cd6e30ad2796bf"
+    },
+    {
+      "file": "raw/000001.json",
+      "bytes": 440600,
+      "sha256": "8e60c8adda9554ee6231420865d89a7918cd4fc20f4a00fed270a2c823229da7"
+    },
+    {
+      "file": "raw/000002.json",
+      "bytes": 443655,
+      "sha256": "4a74a8806975e081893f615202f66aac2c0045c0b9f3729d416bf4cc6e473cb1"
+    },
+    {
+      "file": "raw/000003.json",
+      "bytes": 454081,
+      "sha256": "48c3b8652a35a8551db8f06796f2663f6e92b2258afc33f122042108dfc3a4b5"
+    },
+    {
+      "file": "raw/000004.json",
+      "bytes": 452953,
+      "sha256": "4a427a8861ba30fd5a5e640fc7c76e6e1916f8ed1be3232b76904e0cc6995c4b"
+    },
+    {
+      "file": "raw/000005.json",
+      "bytes": 448564,
+      "sha256": "3f965ec2d5cc6cfe1e29390e29bd281b294f732530c84595b0374aea66853e65"
+    },
+    {
+      "file": "raw/000006.json",
+      "bytes": 448462,
+      "sha256": "e0bdbf0469721a5144132b087ef7bf35e839ca7666994ab567c9e8e333725e09"
+    },
+    {
+      "file": "raw/000007.json",
+      "bytes": 449698,
+      "sha256": "c36920c97cd62b9d1803456a61203a676c387560b0b1a209598b1ff2265c15e0"
+    },
+    {
+      "file": "raw/000008.json",
+      "bytes": 79222,
+      "sha256": "3372793e7feaa6025e5682a5387e591c56ac1d9b49ec5e0575e9853ab7c7583b"
+    },
+    {
+      "file": "raw/000009.json",
+      "bytes": 318869,
+      "sha256": "1b6ff1f79d2d947f392dd8826da221ea80093d2f750cde4540b1e1bd2013e7eb"
+    },
+    {
+      "file": "sources/Events.sol",
+      "bytes": 3736,
+      "sha256": "50ec1ce60573fa46cf7776a9207aacbefa8881a899df706da2ce7275692c5f3b"
+    },
+    {
+      "file": "sources/Trading.sol",
+      "bytes": 29162,
+      "sha256": "dd8d18fca897e664583a93944b379435e6f70e84f4190c39d669b2be62596012"
+    },
+    {
+      "file": "sources/contracts.md",
+      "bytes": 15519,
+      "sha256": "3e87e2f9273eb287874794638b195846f37389caa98da8c9004629ff096b8958"
+    },
+    {
+      "file": "sources/rewards-rules.md",
+      "bytes": 15449,
+      "sha256": "cc667d3da6b749602991db79c5e02c919090a04a8f687f0f48044eb844e8d748"
+    },
+    {
+      "file": "sources/rewards-multi-doc.md",
+      "bytes": 12816,
+      "sha256": "33e61cc0b2df375f0965bde7aa304d7e5ad410191b368bd3206548cbc48f2d63"
+    }
+  ]
+}
