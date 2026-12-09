@@ -244,9 +244,9 @@ describe("poly.wallet-pnl@1 contract", () => {
 			log: () => undefined,
 		});
 		const calc = service.registry.get("poly.wallet-pnl@1");
-		expect(service.registry.get("poly.market-delta@1").id).toBe(
-			"poly.market-delta@1",
-		);
+		// The Data API calculator `poly.market-delta@1` is deleted; @2 registers only with its reader.
+		expect(() => service.registry.get("poly.market-delta@1")).toThrow();
+		expect(service.registry.get("poly.db-storage@1").id).toBe("poly.db-storage@1");
 		expect(calc.unitFor?.(params(7))).toBe("usdc");
 		expect(calc.windowSeconds?.(params(7))).toBe(7 * 86_400);
 		expect(calc.historicalWindows).toBeFalsy();
