@@ -4,7 +4,7 @@ Incomplete executed-fill proxy collection, not a profit result. Target Polygon b
 
 210 contiguous successful pages contain 2,839,519 all-category raw logs. E111 and E222 cover the full target. E333 exclusive frontier is 98368661. HTTP 429 ended this run. Resume at first uncovered block; do not recollect rewards.
 
-checkpoint-2308 contains 274 RPC bodies and seven Gamma pages. This delta adds 109 RPC response bodies, including unsuccessful requests, in 11 gzip NDJSON parts. Each line stores exact original bytes as {file,base64}. Verify compressed SHA256 and original SHA256 from the corresponding manifest. Both manifests are required; delta queries and coverage supersede earlier query/coverage indexes.
+checkpoint-2308 contains 274 RPC bodies and seven Gamma pages. This delta adds 109 public response bodies (100 RPC and nine CLOB rewards), including unsuccessful requests, in 11 gzip NDJSON parts. Each line stores exact original bytes as {file,base64}. Verify compressed SHA256 and original SHA256 from the corresponding manifest. Both manifests are required; delta queries and coverage supersede earlier query/coverage indexes.
 
 Two oversized base checkpoint files use storageChunks: concatenate chunks in listed order to recover the original gzip and verify its full hash. restore-checkpoint.mjs understands storageChunks. Locally all raw files are also retained as verified .json.gz; extract-candidates.mjs accepts either form. collect-resume.mjs assigns query IDs above the maximum existing ID.
 
