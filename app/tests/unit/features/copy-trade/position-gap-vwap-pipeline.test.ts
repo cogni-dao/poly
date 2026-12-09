@@ -1223,3 +1223,86 @@ describe("exact-token resting order isolation (bug.5054)", () => {
     if (!stale) expect(h.decisions.some((d) => d.reason === "already_resting")).toBe(true);
   });
 });
+
+describe("maker-only-placement through the real pipeline (task.1791071040)", () => {
+	function levelLogger(entries: Array<Record<string, unknown>>): LoggerPort {
+		const build = (bindings: Record<string, unknown>): LoggerPort => {
+			const at =
+				(level: string) => (obj: Record<string, unknown>, msg?: string) => {
+					entries.push({ level, msg, ...bindings, ...obj });
+				};
+			return {
+				debug: at("debug"),
+				info: at("info"),
+				warn: at("warn"),
+				error: at("error"),
+				child: (childBindings) => build({ ...bindings, ...childBindings }),
+			} as LoggerPort;
+		};
+		return build({});
+	}
+
+	it("places a BUY one tick below the best ask read with the market constraints", async () => {
+		const harness = ledgerHarness();
+		const deps = commonDeps(
+			{ ...buyFill, price: 0.5 },
+			harness.ledger,
+			recordingLogger([]),
+			minBetTarget,
+		);
+		const placeIntent = vi.fn(
+			async (intent: { client_order_id: string; limit_price: number }) => ({
+				order_id: "maker-order",
+				client_order_id: intent.client_order_id,
+				status: "open" as const,
+				filled_size_usdc: 0,
+				submitted_at: "2026-10-07T00:00:01.000Z",
+			}),
+		);
+
+		await runMirrorTick({
+			...deps,
+			placeIntent,
+			getMarketConstraints: async () => ({
+				minShares: 1,
+				minUsdcNotional: 1,
+				tickSize: 0.001,
+				topOfBook: { bestBid: 0.44, bestAsk: 0.45 },
+			}),
+		});
+
+		expect(placeIntent).toHaveBeenCalledOnce();
+		const placed = placeIntent.mock.calls[0]?.[0];
+		expect(placed?.limit_price).toBeCloseTo(0.449, 10);
+		expect(placed?.limit_price).toBeLessThan(0.45);
+	});
+
+	it("logs a refused taker order at info as a clean skip, never as an error", async () => {
+		const harness = ledgerHarness();
+		const logs: Array<Record<string, unknown>> = [];
+		const deps = commonDeps(
+			{ ...buyFill, price: 0.5 },
+			harness.ledger,
+			levelLogger(logs),
+			minBetTarget,
+		);
+		const placeIntent = vi.fn(async () => {
+			throw Object.assign(new Error("post-only order would cross"), {
+				details: { error_code: "taker_refused", reason: "post_only_cross" },
+			});
+		});
+
+		await runMirrorTick({ ...deps, placeIntent });
+
+		expect(placeIntent).toHaveBeenCalledOnce();
+		const refusal = logs.find(
+			(l) => l.event === "poly.mirror.decision" && l.errorCode === "taker_refused",
+		);
+		expect(refusal).toMatchObject({ level: "info" });
+		expect(
+			logs.filter(
+				(l) => l.level === "error" && l.event === "poly.mirror.decision",
+			),
+		).toEqual([]);
+	});
+});

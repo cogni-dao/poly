@@ -2184,8 +2184,10 @@ async function executeMirrorOrder(
         limit_price: intent.limit_price,
         ...decisionLogFields,
       },
-      isCleanSkip
-        ? "mirror pipeline: FOK no-match or taker refused — clean skip, no retry"
+      adapterErrorCode === "taker_refused"
+        ? "mirror pipeline: taker order refused (maker-only-placement) — clean skip, no retry"
+        : isCleanSkip
+          ? "mirror pipeline: FOK no-match — clean skip, no retry"
 				: "mirror pipeline: placement error",
     );
 		return;

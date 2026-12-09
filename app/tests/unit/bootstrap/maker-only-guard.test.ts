@@ -80,6 +80,8 @@ function scannedRoots(): string[] {
   return [
     join(REPO_ROOT, "app/src"),
     join(REPO_ROOT, "graphs/src"),
+    join(REPO_ROOT, "scripts"),
+    join(REPO_ROOT, "sidecars"),
     ...nested("packages"),
     ...nested("services"),
   ].filter(isDirectory);
