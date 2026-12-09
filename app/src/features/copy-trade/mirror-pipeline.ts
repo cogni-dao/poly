@@ -735,7 +735,8 @@ async function processFill(
     min_shares,
     min_usdc_notional,
     tick_size,
-    best_ask,
+    // Omitted when unknown so the hashed input snapshot is unchanged.
+    ...(best_ask !== undefined ? { best_ask } : {}),
 		now_ms: decisionBase.decided_at.getTime(),
 	};
 	const evaluation = evaluateAlgorithm({
