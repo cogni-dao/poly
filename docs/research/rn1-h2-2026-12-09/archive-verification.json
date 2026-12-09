@@ -1,17 +1,17 @@
 {
-  "generatedAt": "2026-12-09T22:45:37.467Z",
-  "pages": 300,
-  "verifiedHashPairs": 300,
-  "rawRows": 300000,
-  "uniquePositionKeys": 300000,
-  "uniqueConditionsDiscovered": 176944,
+  "generatedAt": "2026-12-09T22:53:18.031Z",
+  "pages": 320,
+  "verifiedHashPairs": 320,
+  "rawRows": 320000,
+  "uniquePositionKeys": 320000,
+  "uniqueConditionsDiscovered": 196296,
   "duplicateRows": 0,
   "conflictingRows": 0,
   "earliestLastEvent": 1763115290,
-  "latestLastEvent": 1796851844,
+  "latestLastEvent": 1796856710,
   "statusCounts": {
     "CLOSED": 300000,
-    "REDEEMABLE": 0
+    "REDEEMABLE": 20000
   },
   "completeStatuses": [],
   "acquisitionPhase": "positions",
