@@ -1,15 +1,23 @@
 {
-  "generatedAt": "2026-12-09T22:40:06.027Z",
-  "pages": 280,
-  "verifiedHashPairs": 280,
-  "rawRows": 280000,
-  "uniquePositionKeys": 280000,
-  "uniqueConditionsDiscovered": 167898,
+  "generatedAt": "2026-12-09T22:45:37.467Z",
+  "pages": 300,
+  "verifiedHashPairs": 300,
+  "rawRows": 300000,
+  "uniquePositionKeys": 300000,
+  "uniqueConditionsDiscovered": 176944,
   "duplicateRows": 0,
   "conflictingRows": 0,
-  "earliestLastEvent": 1769357916,
+  "earliestLastEvent": 1763115290,
   "latestLastEvent": 1796851844,
+  "statusCounts": {
+    "CLOSED": 300000,
+    "REDEEMABLE": 0
+  },
   "completeStatuses": [],
+  "acquisitionPhase": "positions",
   "enumerationComplete": false,
+  "incompleteReasons": [
+    "CLOSED historical enumeration capped after300pages; nonterminal cursor preserved; population denominator unavailable"
+  ],
   "note": "Discovery coverage only. Last-event timestamps are not resolution dates. No settlement, cost, margin or complete-wallet inference."
 }

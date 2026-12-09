@@ -1,0 +1,11 @@
+# Historical discovery budget and coverage limitation
+
+Operational decision recorded 2026-12-09 after 300 public CLOSED pages (300,000 rows), before venue settlement joins or paired/residual margin analysis. The original preregistration remains unchanged. It explicitly permits incomplete enumeration under a bounded acquisition budget and requires an INCONCLUSIVE verdict when completeness is insufficient.
+
+Stop the historical CLOSED walk at 300 pages. Preserve its nonterminal cursor and all raw pages; do not call CLOSED cursor-exhausted. Continue the REDEEMABLE walk from its first page, with archived rows, under the same per-run call budget. The condition-selection rule and fixed resolution window do not change: discovered conditions must be joined to venue resolution truth before inclusion. No profitability-based selection, new parameter variant, date extension or replacement of the prior Q1 cohort is permitted.
+
+The numerical 300-page ceiling was NOT preregistered. It is a post-discovery operational resource limit, not a statistical pass rule. Position response bodies already contain vendor PNL fields; they were archived, but no PNL-based selection, margin computation or settlement join was performed before this decision. Final reporting must disclose this timing and incomplete coverage. The historical population denominator and any eligible conditions beyond the preserved CLOSED cursor remain unavailable. Missing campaigns are not zero-profit campaigns.
+
+This cap does not establish >=300 resolved, reconciled conditions. That count must come from the later settlement and inventory/cash checks. If full coverage or canonical inventory/cost evidence remains insufficient, the preregistered population hypothesis stays INCONCLUSIVE; descriptive numbers must be explicitly conditional on observed/reconciled coverage. No confirmatory population PASS may be inferred from the bounded discovery sample.
+
+Reason: keep the evidence acquisition bounded and advance the authorized settlement/accounting question. Governing atoms: poly-copy-data-sources (bound research and share public budgets), polymarket-data-api-v2 (CLOSED excludes unredeemed losers and last_event_at is not resolution), quant-proof-checklist (disclose trials and settle on venue truth), and the unchanged preregistration's coverage/refusal rules.
