@@ -1,0 +1,79 @@
+[
+  {
+    "file": "gamma-raw/nba-0.json",
+    "url": "https://gamma-api.polymarket.com/events?tag_id=745&end_date_min=2026-12-02T20%3A00%3A00Z&limit=100&offset=0&order=id&ascending=true",
+    "started": "2026-12-09T23:04:37.188Z",
+    "ended": "2026-12-09T23:04:39.964Z",
+    "bytes": 73648364,
+    "sha256": "f98141f67cdfa73b2176d895323dd0dbc2c8e2ddf34ba38f7282cbc870e0d0d7",
+    "events": 100,
+    "markets": 18733,
+    "decompressed": true
+  },
+  {
+    "file": "gamma-raw/nba-100.json",
+    "url": "https://gamma-api.polymarket.com/events?tag_id=745&end_date_min=2026-12-02T20%3A00%3A00Z&limit=100&offset=100&order=id&ascending=true",
+    "started": "2026-12-09T23:04:39.999Z",
+    "ended": "2026-12-09T23:04:41.324Z",
+    "bytes": 7771640,
+    "sha256": "8028da8f2d2a4a273f047cd068cf4fd10e28a7fa5eb182c77787d5ed26edcdbb",
+    "events": 100,
+    "markets": 1902,
+    "decompressed": true
+  },
+  {
+    "file": "gamma-raw/nba-200.json",
+    "url": "https://gamma-api.polymarket.com/events?tag_id=745&end_date_min=2026-12-02T20%3A00%3A00Z&limit=100&offset=200&order=id&ascending=true",
+    "started": "2026-12-09T23:04:41.327Z",
+    "ended": "2026-12-09T23:04:42.211Z",
+    "bytes": 1386618,
+    "sha256": "dfdaa7f34585b1f04575e31a648b2c37551088ffb60cb289efa2b6e7237ab0b9",
+    "events": 28,
+    "markets": 339,
+    "decompressed": true
+  },
+  {
+    "file": "gamma-raw/cs2-0.json",
+    "url": "https://gamma-api.polymarket.com/events?tag_id=100780&end_date_min=2026-12-02T20%3A00%3A00Z&limit=100&offset=0&order=id&ascending=true",
+    "started": "2026-12-09T23:04:42.212Z",
+    "ended": "2026-12-09T23:04:43.041Z",
+    "bytes": 4155253,
+    "sha256": "a2e175165509cc868be1a8df64a43a024681778f84bd28882b3ae7ef63423586",
+    "events": 100,
+    "markets": 834,
+    "decompressed": true
+  },
+  {
+    "file": "gamma-raw/cs2-100.json",
+    "url": "https://gamma-api.polymarket.com/events?tag_id=100780&end_date_min=2026-12-02T20%3A00%3A00Z&limit=100&offset=100&order=id&ascending=true",
+    "started": "2026-12-09T23:04:43.043Z",
+    "ended": "2026-12-09T23:04:44.571Z",
+    "bytes": 5966788,
+    "sha256": "754cddcb0cf5e5c646b953216eef557bb771b40a91f16ea459040b75235f9bf0",
+    "events": 100,
+    "markets": 848,
+    "decompressed": true
+  },
+  {
+    "file": "gamma-raw/cs2-200.json",
+    "url": "https://gamma-api.polymarket.com/events?tag_id=100780&end_date_min=2026-12-02T20%3A00%3A00Z&limit=100&offset=200&order=id&ascending=true",
+    "started": "2026-12-09T23:04:44.596Z",
+    "ended": "2026-12-09T23:04:45.277Z",
+    "bytes": 5083415,
+    "sha256": "d72c8d1886c45f38db79ce6332fd13739b1bf2e9e0805c0572e3d87e531595e7",
+    "events": 100,
+    "markets": 710,
+    "decompressed": true
+  },
+  {
+    "file": "gamma-raw/cs2-300.json",
+    "url": "https://gamma-api.polymarket.com/events?tag_id=100780&end_date_min=2026-12-02T20%3A00%3A00Z&limit=100&offset=300&order=id&ascending=true",
+    "started": "2026-12-09T23:04:45.279Z",
+    "ended": "2026-12-09T23:04:46.191Z",
+    "bytes": 3894764,
+    "sha256": "a3e83bb94557d370af0bc6ced757a4dc3d16e975dbe95d6b2b3fa395df784081",
+    "events": 95,
+    "markets": 546,
+    "decompressed": true
+  }
+]
