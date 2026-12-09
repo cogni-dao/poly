@@ -1,9 +1,11 @@
 {
-  "at": "2026-12-09T23:47:03.176Z",
+  "at": "2026-12-09T23:51:23.451Z",
   "integrityCommand": "node restore-all.mjs --verify-only",
   "integrity": {
     "status": "passed",
-    "exactRpcBodies": 617,
+    "exactResponseBodies": 617,
+    "exactRpcBodies": 608,
+    "clobResponseBodies": 9,
     "gammaPages": 7,
     "checkpoints": [
       "checkpoint-2308",
@@ -26,5 +28,6 @@
     "complete": false,
     "claim": "query/response coverage only; no profit outcome evaluated"
   },
+  "classificationCorrection": "Archive body totals include nine CLOB rewards responses; previous RPC-only labels were incorrect. Byte integrity and log counts unchanged.",
   "profitOutcomeEvaluated": false
 }
