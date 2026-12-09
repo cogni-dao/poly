@@ -1,0 +1,1 @@
+{"tag":"cs2","pages":["gamma-raw/cs2-0.json","gamma-raw/cs2-100.json","gamma-raw/cs2-200.json","gamma-raw/cs2-300.json"],"terminal":true,"limitation":"end_date_min selects events ending on/after window start, excludes missing-end-date events; snapshot metadata not historical taxonomy. Future-created events/markets excluded in reducer."}
