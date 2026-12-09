@@ -259,6 +259,25 @@ export const polyDbRelationDeadTuples = getOrCreateGauge(
   ["database", "relation"] as const
 );
 
+// bug.5113: proof that vacuum completes on the heap AND on the TOAST relation of each sampled table.
+export const polyDbRelationToastDeadTuples = getOrCreateGauge(
+  "poly_db_relation_toast_dead_tuples",
+  "Estimated dead tuples (n_dead_tup) of the TOAST relation of the 25 largest public tables; no series for a table without TOAST",
+  ["database", "relation"] as const
+);
+
+export const polyDbRelationVacuums = getOrCreateGauge(
+  "poly_db_relation_vacuums",
+  "vacuum_count + autovacuum_count of a sampled table (part=heap) or its TOAST relation (part=toast)",
+  ["database", "relation", "part"] as const
+);
+
+export const polyDbRelationLastVacuumSeconds = getOrCreateGauge(
+  "poly_db_relation_last_vacuum_seconds",
+  "Unix seconds of the later of last_vacuum and last_autovacuum (part=heap|toast); no series for a relation never vacuumed",
+  ["database", "relation", "part"] as const
+);
+
 // =============================================================================
 // BYO-AI Auth Metrics (alertable — critical auth path)
 // =============================================================================
