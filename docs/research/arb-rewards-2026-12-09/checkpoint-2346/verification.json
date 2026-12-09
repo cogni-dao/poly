@@ -1,0 +1,30 @@
+{
+  "at": "2026-12-09T23:47:03.176Z",
+  "integrityCommand": "node restore-all.mjs --verify-only",
+  "integrity": {
+    "status": "passed",
+    "exactRpcBodies": 617,
+    "gammaPages": 7,
+    "checkpoints": [
+      "checkpoint-2308",
+      "checkpoint-2319",
+      "checkpoint-2332",
+      "checkpoint-2346"
+    ],
+    "claim": "byte integrity only; not complete coverage or profit proof"
+  },
+  "coverageCommand": "node verify-coverage.mjs checkpoint-2346",
+  "coverage": {
+    "status": "passed",
+    "successfulPages": 372,
+    "allCategoryRawLogs": 4732302,
+    "frontier": {
+      "0xe111180000d2663c0091e4f400237545b87b996b": 98760597,
+      "0xe2222d279d744050d28e00520010520000310f59": 98760597,
+      "0xe3333700ca9d93003f00f0f71f8515005f6c00aa": 98478036
+    },
+    "complete": false,
+    "claim": "query/response coverage only; no profit outcome evaluated"
+  },
+  "profitOutcomeEvaluated": false
+}
