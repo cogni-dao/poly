@@ -6,7 +6,7 @@ import { sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { expect, it } from 'vitest';
 import { createLineageRetentionStore, runIsExpired, snapshotIsUnreferenced } from '@/features/copy-trade/position-gap-lineage-retention';
-import { contractSnapshots,contractRuns,contractDecisions,expectedSampleIds,expectedExpiredRunIds,expectedKeys } from './contract-fixtures';
+import { contractSnapshots,contractRuns,contractDecisions,expectedReplayMemberIds,expectedKeptRunSnapshotIds,expectedSampleIds,expectedEligibleIds,expectedBeforeSampleIds,expectedYoungIds,expectedExpiredRunIds,expectedKeys } from './contract-fixtures';
 import { newDryRunWalk, startDryRunWalk, advanceDryRunWalk, summarizeDryRunWalk } from '@/features/copy-trade/position-gap-lineage-dry-run';
 
 const target='00000000-0000-4000-8000-000000000001';
@@ -134,7 +134,11 @@ it('SELECT-only actual store matches an independent fixture oracle at small/larg
     expect(eligible.map((r:any)=>r.account+':'+r.id)).toEqual(rows.filter(r=>['eligible','sample'].includes(r.reason)).map(r=>r.account+':'+r.id).sort());
     // H2: contract cases deliberately use oracle meanings even if pinned source disagrees.
     const contractSizes=Object.fromEntries(sizes.filter(s=>s.account==='contract').map(s=>[s.id,Number(s.bytes)]));
-    const contractExpected={totalRows:contractSnapshots.length,totalBytes:Object.values(contractSizes).reduce((a,b)=>a+b,0),sampleRows:expectedSampleIds.length,sampleBytes:expectedSampleIds.reduce((n,id)=>n+contractSizes[id],0)};
+    const bytesOf=(ids:string[])=>ids.reduce((n,id)=>n+contractSizes[id],0);
+    const contractExpected={eligibleRows:expectedEligibleIds.length,eligibleBytes:bytesOf(expectedEligibleIds),beforeSampleRows:expectedBeforeSampleIds.length,beforeSampleBytes:bytesOf(expectedBeforeSampleIds),keptRunRows:expectedKeptRunSnapshotIds.length,totalRows:contractSnapshots.length,totalBytes:Object.values(contractSizes).reduce((a,b)=>a+b,0),sampleRows:expectedSampleIds.length,sampleBytes:expectedSampleIds.reduce((n,id)=>n+contractSizes[id],0)};
+    expect.soft(expectedSampleIds.every(id=>expectedReplayMemberIds.includes(id)&&!expectedKeptRunSnapshotIds.includes(id))).toBe(true);
+    const disjoint=[...expectedKeptRunSnapshotIds,...expectedSampleIds,...expectedEligibleIds,...expectedYoungIds];
+    expect.soft([...new Set(disjoint)].sort()).toEqual(contractSnapshots.map(s=>s.id).sort());expect.soft(new Set(disjoint).size).toBe(disjoint.length);
     const contractResults=[];
     for(const window of [1,1000]){
       const walk=newDryRunWalk();startDryRunWalk(walk,(await store.runTargets()).filter(t=>t.billingAccountId==='contract'),['contract'],origin,cutoff,window);
@@ -142,6 +146,10 @@ it('SELECT-only actual store matches an independent fixture oracle at small/larg
       expect.soft(summary.complete).toBe(true);
       expect.soft(summary.totalSnapshots).toBe(contractExpected.totalRows);expect.soft(summary.totalSnapshotBytes).toBe(contractExpected.totalBytes);
       expect.soft(summary.sampleRows).toBe(contractExpected.sampleRows);expect.soft(summary.sampleBytes).toBe(contractExpected.sampleBytes);
+      expect.soft(summary.eligibleSnapshots).toBe(contractExpected.eligibleRows);expect.soft(summary.eligibleSnapshotBytes).toBe(contractExpected.eligibleBytes);
+      expect.soft(summary.eligibleSnapshotsBeforeSample).toBe(contractExpected.beforeSampleRows);expect.soft(summary.eligibleSnapshotBytesBeforeSample).toBe(contractExpected.beforeSampleBytes);
+      expect.soft(summary.keptSnapshotsRun).toBe(contractExpected.keptRunRows);
+      expect.soft(summary.groups).toEqual([{algorithmId:'contract-algo',contractVersion:'v1',totalRows:contractExpected.totalRows,totalBytes:contractExpected.totalBytes,eligibleRows:contractExpected.beforeSampleRows,eligibleBytes:contractExpected.beforeSampleBytes,sampleRows:contractExpected.sampleRows,sampleBytes:contractExpected.sampleBytes}]);
     }
     const runProjection=sql`select r.id from poly_position_gap_runs r where r.billing_account_id='contract' AND ${runIsExpired('r',sql`${cutoff}::timestamptz`)} order by r.id`;
     const actualExpired=await db.execute(runProjection);
@@ -168,8 +176,10 @@ it('SELECT-only actual store matches an independent fixture oracle at small/larg
     const query=dialect.sqlToQuery(dryRunSnapshotsStatement('contract','-infinity','infinity',cutoff));
     const shadow=query.sql.replace(/^WITH /, "WITH poly_position_gap_runs AS (SELECT * FROM public.poly_position_gap_runs WHERE id NOT IN ('shared-later','null-old','run48-before')), ");
     const hypothetical=await reader.unsafe(shadow,query.params as any[]);
+    const afterEligibleBefore=hypothetical.reduce((n,r)=>n+Number(r.eligible_rows),0),afterEligibleBytesBefore=hypothetical.reduce((n,r)=>n+Number(r.eligible_bytes),0);
     const afterSampleRows=hypothetical.reduce((n,r)=>n+Number(r.sample_rows),0),afterSampleBytes=hypothetical.reduce((n,r)=>n+Number(r.sample_bytes),0);
     expect.soft(afterSampleRows).toBe(contractExpected.sampleRows);expect.soft(afterSampleBytes).toBe(contractExpected.sampleBytes);
+    expect.soft(afterEligibleBefore-afterSampleRows).toBe(contractExpected.eligibleRows);expect.soft(afterEligibleBytesBefore-afterSampleBytes).toBe(contractExpected.eligibleBytes);
     const rights=[];for(const table of tables)rights.push({table,...(await reader`select has_table_privilege(current_user,${table},'INSERT') as ins,has_table_privilege(current_user,${table},'UPDATE') as upd,has_table_privilege(current_user,${table},'DELETE') as del`)[0]});
     const setupSessions=await reader`select count(*)::int as n from pg_stat_activity where usename='proof_setup'`;
     expect.soft(setupSessions[0].n).toBe(0);
@@ -180,7 +190,7 @@ it('SELECT-only actual store matches an independent fixture oracle at small/larg
     expect.soft(roles.find(r=>r.rolname==='proof_read')!.rolsuper).toBe(false);
     expect.soft(rights.every(r=>!r.ins&&!r.upd&&!r.del)).toBe(true);
     const backend=await reader`select pg_backend_pid() as pid,current_user as role,current_setting('transaction_read_only') as ro`;
-    console.log(JSON.stringify({scenario:'contract-boundaries-and-keys',contractSnapshots,contractRuns,expectedSampleIds,expectedExpiredRunIds,contractExpected,contractResults,actualExpired,keysBefore,keysAfter,frozenKeys,original,hypothetical,afterSampleRows,afterSampleBytes,reconnectCode,setupSessions,membership,roles,rights,backend,limit:'Pinned source does not expose selected sample IDs/keys: aggregate byte oracle tests contract selection; exact production key-selection remains UNPROVEN if counts disagree. Retain failures, do not rewrite expectations.'}));
+    console.log(JSON.stringify({scenario:'contract-boundaries-and-keys',contractSnapshots,contractRuns,expectedReplayMemberIds,expectedKeptRunSnapshotIds,expectedSampleIds,expectedEligibleIds,expectedBeforeSampleIds,expectedYoungIds,expectedExpiredRunIds,contractExpected,contractResults,actualExpired,keysBefore,keysAfter,frozenKeys,original,hypothetical,afterSampleRows,afterSampleBytes,reconnectCode,setupSessions,membership,roles,rights,backend,limit:'Pinned source does not expose selected sample IDs/keys: aggregate byte oracle tests contract selection; exact production key-selection remains UNPROVEN if counts disagree. Retain failures, do not rewrite expectations.'}));
     const after=[];for(const table of tables)after.push([table,await reader.unsafe(`select to_jsonb(t)::text as row from ${table} t order by to_jsonb(t)::text`)]);
     expect(digest(after)).toBe(beforeHash);expect(maxActive).toBe(1);
     console.log(JSON.stringify({scenario:'synthetic-sql',fixture:rows,fixtureHash:digest(rows),beforeHash,afterHash:digest(after),identity:id,permissions,results,expected:[...expected.values()],statements,maxActive,toastCounters:'UNPROVEN: no counter probe in this harness; native/production-scale and full schema/FK proof excluded'}));

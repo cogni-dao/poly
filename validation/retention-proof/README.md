@@ -101,3 +101,17 @@ no complete scenario5 conformance or PASS is claimed.
 N1/N2: statement traces include backend/session metadata and effective statement_timeout;
 reader role/DML/membership/session assertions are expanded. Hourly reset now returns a
 new cutoff, asserts its use in the next boundary and checks a complete dry-run event.
+
+## v3 oracle correction (not executed)
+
+Replay membership and reporting now have separate explicit ID oracles. The eight replay
+members define oldest-run retention. Two members (shared-sample and decision-wins-run-key)
+are independently retained by kept runs, so reported sample totals include only the other
+six members. Three explicit eligible IDs remain after kept-reference/sample exclusions;
+two IDs are young. Disjoint/exhaustive classification, grouped before-sample and final
+eligible rows/stored bytes, kept-run rows, total rows/bytes and six reported-sample bytes
+are asserted at both window sizes and after SELECT-only hypothetical removal. No expected
+value comes from observed production output. The prior v2 conflation is corrected; source
+mismatches and exact observed selected-ID/key limitations remain unchanged. This remains
+a limited diagnostic harness requiring independent approval before execution, never a
+complete scenario5 or release PASS substitute.
