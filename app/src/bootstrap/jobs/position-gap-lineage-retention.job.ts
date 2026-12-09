@@ -25,6 +25,7 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
 	createLineageRetentionStore,
 	newDryRunWalk,
+	newSampleCursors,
 	type RetentionMode,
 	runPositionGapLineageRetentionTick,
 } from "@/features/copy-trade/position-gap-lineage-retention";
@@ -55,6 +56,8 @@ export function startPositionGapLineageRetentionJob(
 	const store = createLineageRetentionStore(deps.db);
 	// The production dry run is a walk that resumes across ticks (bug.5103).
 	const dryRunWalk = newDryRunWalk();
+	// The delete mode's per-account hour cursors; they reset daily and at restart (task.1791071033).
+	const sampleCursors = newSampleCursors(Date.now());
 	let running = false;
 	let interval: ReturnType<typeof setInterval> | undefined;
 
@@ -75,6 +78,7 @@ export function startPositionGapLineageRetentionJob(
 				store,
 				mode: deps.mode,
 				dryRunWalk,
+				sampleCursors,
 				logger: log,
 			});
 		} catch (err: unknown) {
