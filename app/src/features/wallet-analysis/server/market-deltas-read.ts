@@ -28,6 +28,7 @@
 
 import {
 	POLY_MARKET_DELTAS_CALCULATOR_VERSION,
+	POLY_MARKET_DELTAS_CLOSED_COVERAGE_DAYS,
 	POLY_MARKET_DELTAS_HISTOGRAM_EDGES_PCT,
 	POLY_MARKET_DELTAS_MAX_LIMIT,
 	POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS,
@@ -111,7 +112,7 @@ export function decodeMarketDeltaCursor(
 	}
 }
 
-/** `[start, end)` of the finished-at window. `start` is null for ALL (the backfill horizon). */
+/** `[start, end)` of the finished-at window. `start` is null for ALL. */
 export function marketDeltaWindow(
 	query: Pick<
 		MarketDeltasReadQuery,
@@ -232,8 +233,6 @@ type RawRunRow = {
 	role: "ours" | "target";
 	run_id: string | null;
 	ended_at: Date | string | null;
-	/** `reason` of the newest COMPLETE run (a pending backfill rides here). */
-	run_reason?: string | null;
 	/** The newest run of the wallet in any state; absent in older callers. */
 	attempt_id?: string | null;
 	attempt_started_at?: Date | string | null;
@@ -287,15 +286,6 @@ export function composeMarketDeltasFreshness(
 				]
 			: [],
 	);
-	// A wallet whose one-time backfill is pending has whole hourly windows but not its full history.
-	// Read from the newest COMPLETE run of each wallet, the run the rows come from: a later
-	// running or rate-limited attempt does not make the rows final.
-	const backfilling = runs.some(
-		(run) =>
-			run.run_id !== null &&
-			run.ended_at !== null &&
-			run.run_reason?.startsWith("backfill_pending:") === true,
-	);
 	return {
 		calculator_version: POLY_MARKET_DELTAS_CALCULATOR_VERSION,
 		status: neverRun
@@ -303,9 +293,7 @@ export function composeMarketDeltasFreshness(
 			: ageSeconds !== null &&
 					ageSeconds > POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS
 				? "stale"
-				: backfilling
-					? "provisional"
-					: "fresh",
+				: "fresh",
 		max_age_seconds: POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS,
 		age_seconds: ageSeconds,
 		runs: complete,
@@ -508,7 +496,7 @@ export function marketDeltaRunsSelect(
 				AND NOT EXISTS (
 					SELECT 1 FROM poly_market_delta_rows x WHERE x.billing_account_id = ${accountId})
 		)
-		SELECT w.wallet_address, w.role, r.id AS run_id, r.ended_at, r.reason AS run_reason,
+		SELECT w.wallet_address, w.role, r.id AS run_id, r.ended_at,
 			a.id AS attempt_id, a.started_at AS attempt_started_at,
 			a.ended_at AS attempt_ended_at, a.complete AS attempt_complete,
 			a.reason AS attempt_reason
@@ -700,6 +688,7 @@ export async function getMarketDeltasForAccount(
 		next_cursor: nextCursor,
 		aggregate,
 		freshness: composeMarketDeltasFreshness(runs, now),
+		closed_coverage_days: POLY_MARKET_DELTAS_CLOSED_COVERAGE_DAYS,
 		sources: {
 			rows: "poly_market_delta_rows",
 			legs: "poly_public_position_legs",

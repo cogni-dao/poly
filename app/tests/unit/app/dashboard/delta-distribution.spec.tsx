@@ -39,7 +39,10 @@ vi.mock("@/components/vendor/shadcn/chart", () => ({
 	ChartTooltipContent: () => null,
 }));
 
-import { DeltaDistribution } from "@/app/(app)/_components/markets-table/DeltaDistribution";
+import {
+	closedHistoryNote,
+	DeltaDistribution,
+} from "@/app/(app)/_components/markets-table/DeltaDistribution";
 
 const LABELS = ["<1%", "1–5%", "5–10%", "10–25%", "25–50%", "50–100%", "100%+"];
 
@@ -144,5 +147,33 @@ describe("DeltaDistribution reads the saved-rows aggregate", () => {
 			/>,
 		);
 		expect(screen.getByRole("status")).toHaveTextContent(/still being built/);
+	});
+});
+
+describe("closed history coverage", () => {
+	const end = "2026-12-09T12:00:00.000Z";
+	const daysBefore = (n: number) =>
+		new Date(Date.parse(end) - n * 86_400_000).toISOString();
+
+	it("notes the 9-day CLOSED coverage only for a window older than it", () => {
+		expect(closedHistoryNote({ start: null, end }, 9)).toBe(
+			"Closed history covers 9 days",
+		);
+		expect(closedHistoryNote({ start: daysBefore(30), end }, 9)).toBe(
+			"Closed history covers 9 days",
+		);
+		expect(closedHistoryNote({ start: daysBefore(7), end }, 9)).toBeNull();
+		expect(closedHistoryNote({ start: daysBefore(9), end }, 9)).toBeNull();
+	});
+
+	it("renders the note beside the histogram", () => {
+		render(
+			<DeltaDistribution
+				aggregate={aggregate()}
+				closedHistoryNote="Closed history covers 9 days"
+				subtitle="closed · 1M"
+			/>,
+		);
+		expect(screen.getByText("Closed history covers 9 days")).toBeInTheDocument();
 	});
 });

@@ -14,9 +14,8 @@
  *     that copies RN1 shares one RN1 walk. A tick that follows another by less than
  *     `minTickGapMs` does nothing (a leader change or a restart never doubles the load).
  *   - WALK_WINDOWS: CLOSED `last_event_at` 9 days, REDEEMABLE 30 days (asked by name: the OPEN
- *     status returns REDEEMABLE rows too). A wallet's one-time CLOSED backfill walks 3-day
- *     slices back to 30 days, resumes from the pending run row (`backfill_pending:<epochSec>`)
- *     and stops adding slices after `backfillLegBudget` legs.
+ *     status returns REDEEMABLE rows too). These two hourly windows are the only walk: there is no
+ *     one-time backfill, so CLOSED history older than 9 days is not read.
  *   - UNKNOWN_IS_UNAVAILABLE: a walk that hits its page cap, a 429 cooldown, a bad row or the
  *     tick deadline writes NO leg and NO row; its run row says why. A market without a Gamma
  *     resolution has no row.
@@ -159,12 +158,7 @@ const DAY_MS = 86_400_000;
 export interface MarketDeltaWriterLimits {
 	closedWindowDays: number;
 	redeemableWindowDays: number;
-	backfillDays: number;
-	backfillSliceDays: number;
-	/** Walked legs after which a tick adds no further backfill slice. */
-	backfillLegBudget: number;
 	hourlyMaxPages: number;
-	sliceMaxPages: number;
 	openReadMaxPages: number;
 	gammaBatchSize: number;
 	/** Gamma calls per tick; the first run of a whale needs about 310. */
@@ -194,7 +188,7 @@ export interface MarketDeltaWriterLimits {
 	disagreementSampleLimit: number;
 	/** An older calculator version expires this long after the current version holds the row. */
 	supersededRowDays: number;
-	/** Run rows expire after this many days (except the newest complete and backfill runs). */
+	/** Run rows expire after this many days (except the newest complete run of each wallet). */
 	runRetentionDays: number;
 	/** A run still `running` after this long was left by a dead process. */
 	abandonRunMs: number;
@@ -213,11 +207,7 @@ export interface MarketDeltaWriterLimits {
 export const DEFAULT_MARKET_DELTA_LIMITS: MarketDeltaWriterLimits = {
 	closedWindowDays: 9,
 	redeemableWindowDays: 30,
-	backfillDays: 30,
-	backfillSliceDays: 3,
-	backfillLegBudget: 15_000,
 	hourlyMaxPages: 40,
-	sliceMaxPages: 20,
 	openReadMaxPages: 5,
 	gammaBatchSize: 40,
 	gammaMaxCalls: 600,
@@ -247,8 +237,6 @@ export const DEFAULT_MARKET_DELTA_LIMITS: MarketDeltaWriterLimits = {
 	pendingMarketLimit: 5_000,
 };
 
-export const BACKFILL_PENDING_PREFIX = "backfill_pending:";
-export const BACKFILL_DONE_PREFIX = "backfill_done:";
 /** The reason of a run row that is open. */
 export const RUN_OPEN_REASON = "running";
 
@@ -429,7 +417,6 @@ interface WalkUnit {
 	startSec: number;
 	endSec: number;
 	maxPages: number;
-	backfill: boolean;
 }
 
 interface UnitWalk {
@@ -456,10 +443,6 @@ interface WalletWalk {
 	/** Units that finished and whose legs the tick may write. */
 	units: UnitWalk[];
 	legs: Map<string, WalkedLeg>;
-	/** CLOSED backfill state before and after this tick. */
-	backfillCursorBefore: number | null;
-	backfillCursorAfter: number | null;
-	backfillDoneAfter: boolean;
 }
 
 interface EffectiveLegs {
@@ -1242,19 +1225,12 @@ export async function runMarketDeltaRefreshTick(
 				}
 			}
 
-			// Rows depend on the hourly windows (CLOSED 9 days, REDEEMABLE 30 days) of both wallets,
-			// not on the one-time backfill. A run whose hourly windows and Gamma pass are whole is
-			// complete even while the backfill is pending; its reason keeps the resume cursor.
-			const backfillPending =
-				!walk.backfillDoneAfter && walk.backfillCursorAfter !== null;
+			// Rows depend on the hourly windows (CLOSED 9 days, REDEEMABLE 30 days) of both wallets.
+			// A run whose hourly windows and Gamma pass are whole is complete.
 			const incomplete =
 				gammaReason ?? (!tickHealthy ? "peer_walk_incomplete" : null);
 			const complete = incomplete === null;
-			const reason: string | null = backfillPending
-				? `${BACKFILL_PENDING_PREFIX}${walk.backfillCursorAfter}`
-				: incomplete
-					? `${BACKFILL_DONE_PREFIX}${incomplete}`
-					: null;
+			const reason: string | null = incomplete;
 			const counts = {
 				changedLegs: legUpserts.length + eff.tombstones.length,
 				changedRows: rows.length,
@@ -1563,29 +1539,7 @@ export async function runMarketDeltaRefreshTick(
 	}
 
 	async function walkWallet(wallet: string): Promise<WalletWalk> {
-		const horizonSec = nowSec - limits.backfillDays * DAY_S;
 		const hourlyClosedStart = nowSec - limits.closedWindowDays * DAY_S;
-		const marker = await deps.store.latestBackfillMarker(wallet);
-		let cursorBefore: number | null;
-		let backfillDone: boolean;
-		// A run can be complete (its hourly windows were read) and still carry a pending backfill, so
-		// the reason decides before the flag does.
-		if (marker?.reason?.startsWith(BACKFILL_PENDING_PREFIX)) {
-			const parsed = Number(
-				marker.reason.slice(BACKFILL_PENDING_PREFIX.length),
-			);
-			cursorBefore = Number.isFinite(parsed) ? parsed : hourlyClosedStart;
-			backfillDone = false;
-		} else if (
-			marker?.complete ||
-			marker?.reason?.startsWith(BACKFILL_DONE_PREFIX)
-		) {
-			cursorBefore = null;
-			backfillDone = true;
-		} else {
-			cursorBefore = hourlyClosedStart;
-			backfillDone = false;
-		}
 		const walk: WalletWalk = {
 			wallet,
 			runId: (openRuns.get(wallet) as RunRecord).id,
@@ -1598,9 +1552,6 @@ export async function runMarketDeltaRefreshTick(
 			windowEndSec: nowSec,
 			units: [],
 			legs: new Map(),
-			backfillCursorBefore: cursorBefore,
-			backfillCursorAfter: cursorBefore,
-			backfillDoneAfter: backfillDone,
 		};
 		const hourly: WalkUnit[] = [
 			{
@@ -1608,14 +1559,12 @@ export async function runMarketDeltaRefreshTick(
 				startSec: hourlyClosedStart,
 				endSec: nowSec,
 				maxPages: limits.hourlyMaxPages,
-				backfill: false,
 			},
 			{
 				status: "REDEEMABLE",
 				startSec: nowSec - limits.redeemableWindowDays * DAY_S,
 				endSec: nowSec,
 				maxPages: limits.hourlyMaxPages,
-				backfill: false,
 			},
 		];
 		walk.windowStartSec = Math.min(...hourly.map((u) => u.startSec));
@@ -1628,44 +1577,6 @@ export async function runMarketDeltaRefreshTick(
 			}
 			walk.units.push(result);
 		}
-		// One-time CLOSED backfill, newest slice first, bounded per tick and resumable.
-		// The budget counts backfill-slice legs only: the hourly walks of a large book
-		// (RN1 is about 24k legs) must never starve the backfill.
-		let backfillLegs = 0;
-		let cursor = cursorBefore;
-		while (
-			!backfillDone &&
-			cursor !== null &&
-			backfillLegs < limits.backfillLegBudget &&
-			!overDeadline()
-		) {
-			if (cursor <= horizonSec) {
-				backfillDone = true;
-				break;
-			}
-			const sliceStart = Math.max(
-				horizonSec,
-				cursor - limits.backfillSliceDays * DAY_S,
-			);
-			const unit: WalkUnit = {
-				status: "CLOSED",
-				startSec: sliceStart,
-				endSec: cursor,
-				maxPages: limits.sliceMaxPages,
-				backfill: true,
-			};
-			const result = await walkUnit(wallet, unit);
-			walk.pages += result.pages;
-			// A failed optional slice leaves the hourly walk complete and the cursor where it was.
-			if (!result.ok) break;
-			walk.units.push(result);
-			walk.windowStartSec = Math.min(walk.windowStartSec, sliceStart);
-			backfillLegs += result.legs.size;
-			cursor = sliceStart;
-			if (cursor <= horizonSec) backfillDone = true;
-		}
-		walk.backfillCursorAfter = cursor;
-		walk.backfillDoneAfter = backfillDone;
 		for (const unitWalk of walk.units) {
 			for (const [key, leg] of unitWalk.legs) walk.legs.set(key, leg);
 		}
