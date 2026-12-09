@@ -25,6 +25,7 @@ import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import { PullPolicy } from "testcontainers";
 
 import { CORE_TEST_ENV } from "../../_fixtures/env/base-env";
+import { nativePostgresEnv } from "./native-postgres-env";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -66,19 +67,9 @@ export async function setup() {
   // authority migration test (story.0090; same hunk as red#88). It owns its own
   // roles and databases, so the container, provision.sh and the shared-database
   // preflights are skipped. Never a default or shared port.
-  const nativeUrl = process.env.TEST_POSTGRES_ADMIN_URL;
-  if (nativeUrl) {
-    const url = new URL(nativeUrl);
-    if (
-      !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-      !url.port ||
-      url.port === "5432"
-    ) {
-      throw new Error(
-        "Native component Postgres must use an explicit nondefault loopback port"
-      );
-    }
-    Object.assign(process.env, CORE_TEST_ENV, { APP_ENV: "test" });
+  const nativeEnv = nativePostgresEnv(process.env);
+  if (nativeEnv) {
+    Object.assign(process.env, CORE_TEST_ENV, nativeEnv, { APP_ENV: "test" });
     return;
   }
   // Start Postgres with provision.sh copied into the container

@@ -94,24 +94,6 @@ function pnlClass(value: number | null): string {
 }
 
 /**
- * Δ = `targetReturnPct − ourReturnPct` (pp), and the $ companion is that
- * scaled by our cost basis. Positive = targets ahead → destructive.
- * Negative = we are ahead → success. Null = no target legs → muted (`—`).
- */
-function edgeGapClass(value: number | null): string {
-  if (value === null) return "text-muted-foreground";
-  if (value > 0) return "text-destructive";
-  if (value < 0) return "text-success";
-  return "text-muted-foreground";
-}
-
-function formatEdgeGapPct(value: number | null): string {
-  if (value === null) return "—";
-  const sign = value > 0 ? "+" : value < 0 ? "-" : "";
-  return `${sign}${(Math.abs(value) * 100).toFixed(1)}%`;
-}
-
-/**
  * Best human-readable label for a market group. Prefer the server-hydrated
  * `eventTitle`, then a prettified `eventSlug`, then the first line's
  * `marketTitle`, then a literal placeholder. Slugs like
@@ -360,45 +342,6 @@ export function makeColumns(): AnyCol[] {
       meta: {
         headerTitle: "Status",
         skeleton: <Skeleton className="h-4 w-12" />,
-      },
-    }),
-    col.accessor((row) => row.edgeGapPct, {
-      id: "edgeGap",
-      header: ({ column }) =>
-        rightHeader(
-          <DataGridColumnHeader column={column} title="Δ" visibility />
-        ),
-      size: 90,
-      sortingFn: (left, right) => {
-        const lv = left.original.edgeGapPct;
-        const rv = right.original.edgeGapPct;
-        if (lv === null && rv === null) return 0;
-        if (lv === null) return 1;
-        if (rv === null) return -1;
-        return lv - rv;
-      },
-      cell: ({ row }) => {
-        const pct = row.original.edgeGapPct;
-        const usdc = row.original.edgeGapUsdc;
-        const tooltip =
-          usdc === null
-            ? "No copy-target legs in this market"
-            : `Δ return × our notional = ${formatSignedUsd(usdc)}`;
-        return (
-          <div
-            className={cn(
-              "text-right text-sm tabular-nums",
-              edgeGapClass(usdc)
-            )}
-            title={tooltip}
-          >
-            {formatEdgeGapPct(pct)}
-          </div>
-        );
-      },
-      meta: {
-        headerTitle: "Δ",
-        skeleton: <Skeleton className="ms-auto h-3.5 w-10" />,
       },
     }),
     col.accessor((row) => row.pnlUsd, {

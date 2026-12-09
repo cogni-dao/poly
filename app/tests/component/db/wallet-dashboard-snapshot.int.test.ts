@@ -943,9 +943,8 @@ describe("wallet dashboard coherent snapshot", () => {
       expect(own?.legs).toContainEqual(expect.objectContaining({ tokenId: "904", costBasisUsdc: mode === "live" ? null : 2, currentValueUsdc: null, pnlUsdc: null }));
       expect(line?.participants.find(p => p.side === "copy_target")?.legs?.map(leg => leg.tokenId)).toEqual(["901", "902", "903"]);
       expect(line?.tokenComparisons).toContainEqual(expect.objectContaining({ ourTokenId: "903", targetTokenId: "903", relation: "same", economicsAvailability: "unavailable" }));
-      // Exact token 903: ours +50% (2 / 4 saved basis) vs target +50% ((6-4)/4) → gap 0.
-      // The unmeasured 904 leg has no exact target token and never feeds a delta.
-      expect(line?.edgeGapPct).toBeCloseTo(0, 6);
+      // story.5031: the snapshot computes no copy gap; it is a saved market-delta row.
+      expect(line?.edgeGapPct).toBeNull();
       if (!fallback) {
         const coverage = dashboard.execution.comparisonCoverage.positions.live;
         expect(coverage.eligible).toBe(2);
@@ -979,8 +978,8 @@ describe("wallet dashboard coherent snapshot", () => {
       eligible: 501,
       comparable: 1,
       dropped: 500,
-      // Exact identity is comparable, but canonical return inputs are absent.
-      sampled: 0,
+      // No delta is sampled from the snapshot any more: `sampled` is the comparable population.
+      sampled: 1,
       complete: false,
       reasons: [
         "comparison_missing",
@@ -1106,14 +1105,14 @@ describe("wallet dashboard coherent snapshot", () => {
     expect(classifications).toContainEqual({
       conditionId: "condition-0", tokenId: `token-${walletB.id}-0`, status: "live", result: "comparable",
     });
-    expect(tenantB.execution.comparisonCoverage.markets.live).toMatchObject({
-      eligible: 1, comparable: 1, dropped: 0, sampled: 0,
-      complete: false, reasons: ["preview_truncated"],
-    });
-    expect(tenantB.execution.comparisonCoverage.positions.live).toMatchObject({
-      eligible: 1, comparable: 1, dropped: 0, sampled: 0,
-      complete: false, reasons: ["preview_truncated"],
-    });
+    for (const leaf of [
+      tenantB.execution.comparisonCoverage.markets.live,
+      tenantB.execution.comparisonCoverage.positions.live,
+    ]) {
+      expect(leaf).toMatchObject({ eligible: 1, comparable: 1, dropped: 0, sampled: 1 });
+      // The population is not truncated and no delta is sampled, so there is no preview caveat.
+      expect(leaf.reasons).not.toContain("preview_truncated");
+    }
     expect(tenantB.execution.market_groups.every(group => group.edgeGapPct === null)).toBe(true);
   });
 
@@ -1321,9 +1320,9 @@ describe("wallet dashboard coherent snapshot", () => {
       expect(dashboard.execution.closed_positions.some((position) => position.conditionId === conditionId)).toBe(true);
       expect(line?.status).toBe("closed");
       expect(line?.participants.some((participant) => participant.side === "copy_target")).toBe(true);
-      // target (5 - 2) / 2 = +150% vs ours 0.5 / 1 = +50%.
-      expect(line?.edgeGapPct).toBeCloseTo(1, 6);
-      expect(group?.edgeGapPct).toBeCloseTo(1, 6);
+      // story.5031: no gap from the snapshot, whatever the saved economics.
+      expect(line?.edgeGapPct).toBeNull();
+      expect(group?.edgeGapPct).toBeNull();
     } finally {
       await db.delete(polyCopyTradeFills).where(and(eq(polyCopyTradeFills.billingAccountId, TENANT_A), eq(polyCopyTradeFills.fillId, fillId)));
       await db.delete(polyTraderFills).where(inArray(polyTraderFills.nativeId, nativeIds));

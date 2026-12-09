@@ -133,6 +133,8 @@ export const EVENT_NAMES = {
 		"feature.poly_account.recent_attempts.complete",
 	POLY_ACCOUNT_TARGET_POSITIONS_COMPLETE:
 		"feature.poly_research.target_positions.complete",
+	POLY_ACCOUNT_MARKET_DELTAS_COMPLETE:
+		"feature.poly_account.market_deltas.complete",
 	POLY_COPY_TRADE_ORDERS_COMPLETE: "feature.poly_copy_trade.orders.complete",
 	POLY_WALLET_REFRESH_COMPLETE: "feature.poly_wallet_refresh.complete",
 	POLY_WALLET_DASHBOARD_COMPLETE: "feature.poly_wallet_dashboard.complete",
@@ -168,6 +170,9 @@ export const EVENT_NAMES = {
 	POLY_POSITION_GAP_V3_RUN_RECOVERED: "poly.position_gap.v3.run_recovered",
 	POLY_POSITION_GAP_PAPER_FILL_EVIDENCE_UNAVAILABLE:
 		"poly.position_gap.v3.paper_fill_evidence_unavailable",
+	// Hourly market-delta writer (story.5031): one `wallet` line per wallet run (run id, wallet,
+	// complete, reason, pages, changed legs/rows, stuck events, duration) and one `tick` line.
+	POLY_MARKET_DELTA_REFRESH: "poly.market_delta.refresh",
 	POLY_ALGORITHM_ATTEMPT_COMPLETE: "feature.poly_algorithm.attempt.complete",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",

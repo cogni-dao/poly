@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS "poly_copy_trade_decisions_snapshot_target_idx" ON "poly_copy_trade_decisions" USING btree ("billing_account_id","input_snapshot_id") WHERE "poly_copy_trade_decisions"."input_snapshot_id" IS NOT NULL;

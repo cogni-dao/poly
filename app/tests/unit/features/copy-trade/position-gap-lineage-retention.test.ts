@@ -34,13 +34,16 @@ import {
 import {
 	DRY_RUN_STALLED_TICK_DEADLINE_MS,
 	DRY_RUN_TICK_DEADLINE_MS,
+	HOUR_RUNS_LIMIT,
 	createLineageRetentionStore,
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
 	LINEAGE_RETENTION_HOURS,
 	type LineageRetentionStore,
 	pruneRunsStatement,
-	pruneSnapshotsStatement,
+	sampleHourPlanStatement,
+	sampleHourRunsStatement,
+	sampleHourSnapshotsStatement,
 	pruneUnreferencedPositionGapLineage,
 	RETENTION_STATEMENT_TIMEOUT_MS,
 	RETENTION_TICK_DEADLINE_MS,
@@ -49,7 +52,9 @@ import {
 	REQUIRED_RETENTION_INDEXES,
 	retentionErrorCode,
 	retentionModeFor,
+	newSampleCursors,
 	runPositionGapLineageRetentionTick,
+	SAMPLE_CURSOR_RESET_MS,
 	SNAPSHOT_BATCH_LIMIT,
 	SNAPSHOTS_PER_TICK,
 } from "@/features/copy-trade/position-gap-lineage-retention";
@@ -88,6 +93,7 @@ interface FakeStoreOptions {
 
 function fakeStore(options: FakeStoreOptions = {}) {
 	const calls: string[] = [];
+	const afters: string[] = [];
 	const runBacklog = { ...(options.runBacklog ?? {}) };
 	const snapshotBacklog = { ...(options.snapshotBacklog ?? {}) };
 	const take = (
@@ -118,10 +124,31 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			calls.push(`pruneRuns:${target.targetId}:${limit}`);
 			return take(runBacklog, target.targetId, limit);
 		},
-		async pruneSnapshots(account, limit) {
-			calls.push(`pruneSnapshots:${account}:${limit}`);
+		async pruneSampleHour(account, after, limit, skipHour = false) {
+			calls.push(`pruneSampleHour:${account}:${limit}${skipHour ? ":skip" : ""}`);
+			afters.push(after);
+			if (skipHour) {
+				return {
+					hourStart: `hour-${after}`,
+					snapshots: 0,
+					snapshotBytes: 0,
+					runs: 0,
+					samples: 0,
+					done: true,
+					nextAfter: `skipped-${calls.length}`,
+				};
+			}
 			const rows = take(snapshotBacklog, account, limit);
-			return { rows, bytes: rows * 1_000_000 };
+			const empty = rows === 0;
+			return {
+				hourStart: empty ? null : `hour-${after}`,
+				snapshots: rows,
+				snapshotBytes: rows * 1_000_000,
+				runs: 0,
+				samples: 0,
+				done: rows < limit,
+				nextAfter: `after-${calls.length}`,
+			};
 		},
 		async walkCutoff() {
 			calls.push("walkCutoff");
@@ -162,7 +189,7 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			return "1GB";
 		},
 	};
-	return { store, calls };
+	return { store, calls, afters };
 }
 
 function fakeLogger() {
@@ -222,19 +249,46 @@ describe("retention statements", () => {
 		expect(text.split("poly_position_gap_actions a").length - 1).toBe(2);
 	});
 
-	it("snapshots: one account, re-checks run, fill and non-skipped decision probes in the outer DELETE", () => {
-		const { sql: text, params } = render(pruneSnapshotsStatement("acct", 9));
-		expect(params).toContain("acct");
-		expect(params).toContain(9);
-		expect(text).toContain("DELETE FROM poly_algorithm_input_snapshots d");
+	it("hour batch: ranks one UTC hour by algorithm and target, resolves the key before deleting, never deletes a pinned snapshot", () => {
+		const plan = render(sampleHourPlanStatement("acct", "2026-12-06 10:00:00+00", 9));
+		expect(plan.params).toContain("acct");
+		expect(plan.params).toContain(9);
+		// Key: lowest decision target, else lowest run target, else none; ranked per algorithm.
+		expect(plan.sql).toContain("FROM poly_copy_trade_decisions dc");
+		expect(plan.sql).toContain("ORDER BY dc.target_id LIMIT 1");
+		expect(plan.sql).toContain("FROM poly_position_gap_runs k");
+		expect(plan.sql).toContain("PARTITION BY algorithm_id, target_key ORDER BY created_at, id");
+		expect(plan.sql).toContain("interval '1 hour'");
+		// Pins: a fill, a placed/error decision, or a run something else keeps.
+		expect(plan.sql).toContain("FROM poly_copy_trade_fills f");
+		expect(plan.sql).toContain("dc.outcome <> 'skipped'");
+		expect(plan.sql).toContain("AND NOT (");
+		// Samples stay; deletable rows come oldest first and are limited.
+		expect(plan.sql).toContain("'sample' AS kind");
+		expect(plan.sql).toContain("'delete' AS kind");
+		expect(plan.sql).toContain("ORDER BY created_at, id LIMIT");
+	});
+
+	it("hour batch runs and snapshots are deleted by id, each re-checked in its statement", () => {
+		const runs = render(sampleHourRunsStatement("acct", ["a"], ["b"], ["c"]));
+		expect(runs.params).toContain(HOUR_RUNS_LIMIT);
+		expect(runs.sql).toContain("DELETE FROM poly_position_gap_runs d");
+		expect(runs.sql).toContain("status IN ('completed', 'skipped')");
+		// A sample snapshot keeps only its oldest run.
+		expect(runs.sql).toContain("(o.started_at, o.id) < (r.started_at, r.id)");
+		const snaps = render(sampleHourSnapshotsStatement("acct", ["a", "b"]));
+		expect(snaps.sql).toContain("DELETE FROM poly_algorithm_input_snapshots d");
 		for (const table of [
 			"poly_position_gap_runs k",
 			"poly_copy_trade_fills f",
 			"poly_copy_trade_decisions dc",
 		])
-			expect(text.split(`FROM ${table}`).length - 1).toBe(2);
-		expect(text).toContain("dc.outcome <> 'skipped'");
-		expect(text).toContain("ORDER BY s.created_at");
+			expect(snaps.sql).toContain(`FROM ${table}`);
+	});
+
+	it("the null-snapshot run pass touches only runs with no snapshot", () => {
+		const { sql: text } = render(pruneRunsStatement("acct", "tgt", 7));
+		expect(text).toContain("input_snapshot_id IS NULL");
 	});
 
 	it("dry run reuses the same predicates and sums exact stored bytes by algorithm", () => {
@@ -246,7 +300,73 @@ describe("retention statements", () => {
 		expect(snaps).toContain("poly_copy_trade_fills f");
 		expect(snaps).toContain("dc.outcome <> 'skipped'");
 		expect(snaps).toContain("kept_fill");
-		expect(REQUIRED_RETENTION_INDEXES).toHaveLength(4);
+		expect(REQUIRED_RETENTION_INDEXES).toHaveLength(5);
+	});
+});
+
+describe("sample hour cursors", () => {
+	it("keeps each account's cursor across ticks and resets it once a day", async () => {
+		const { store, afters } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotBacklog: { "acct-a": 120 },
+		});
+		let clock = 0;
+		const cursors = newSampleCursors(0);
+		const tick = () =>
+			pruneUnreferencedPositionGapLineage({
+				store,
+				mode: "delete",
+				sampleCursors: cursors,
+				now: () => clock,
+				yieldToEventLoop: noYield,
+			});
+		await tick();
+		// Within one tick the cursor moves forward after each hour batch.
+		expect(afters[0]).toBe("-infinity");
+		expect(afters.slice(1).every((a) => a !== "-infinity")).toBe(true);
+		const next = cursors.positions.get("acct-a");
+		expect(next).toBeDefined();
+		afters.length = 0;
+		clock += 5 * 60_000;
+		await tick();
+		expect(afters[0]).toBe(next);
+		afters.length = 0;
+		clock += SAMPLE_CURSOR_RESET_MS;
+		await tick();
+		expect(afters[0]).toBe("-infinity");
+	});
+});
+
+describe("failing hours", () => {
+	it("skips an hour that failed three ticks in a row so it cannot starve the account", async () => {
+		const boom = Object.assign(new Error("canceling statement"), { code: "57014" });
+		const { store, calls } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotBacklog: { "acct-a": boom },
+		});
+		const cursors = newSampleCursors(0);
+		const tick = () =>
+			pruneUnreferencedPositionGapLineage({
+				store,
+				mode: "delete",
+				sampleCursors: cursors,
+				now: () => 0,
+				yieldToEventLoop: noYield,
+			});
+		for (let i = 0; i < 3; i += 1) {
+			const r = await tick();
+			expect(r.failures).toBe(1);
+		}
+		expect(calls.filter((c) => c.endsWith(":skip"))).toHaveLength(0);
+		const fourth = await tick();
+		// The fourth tick only moves the cursor past the hour.
+		expect(calls.filter((c) => c.endsWith(":skip"))).toHaveLength(1);
+		expect(fourth.sampleHoursSkipped).toBe(1);
+		// The next hour starts with a clean count and fails once in the same tick.
+		expect(cursors.failures.get("acct-a")).toBe(1);
+		expect(cursors.positions.get("acct-a")).toMatch(/^skipped-/);
 	});
 });
 
@@ -273,10 +393,11 @@ describe("store statement timeout", () => {
 		} as unknown as Database;
 		const store = createLineageRetentionStore(db);
 		await store.pruneRuns(T1, 10);
-		await store.pruneSnapshots("acct-a", 10);
+		await store.pruneSampleHour("acct-a", "-infinity", 10);
 		expect(transactions).toBe(2);
 		expect(executed[0]).toBe("SET LOCAL statement_timeout = 5000");
-		expect(executed[2]).toBe("SET LOCAL statement_timeout = 5000");
+		// One transaction holds the whole hour batch, so it opens with one SET LOCAL.
+		expect(executed.filter((e) => e.startsWith("SET LOCAL")).length).toBe(2);
 	});
 });
 
@@ -295,7 +416,7 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		expect(calls).toEqual(["missingIndexes"]);
 	});
 
-	it("drains runs before snapshots, in batches no larger than the statement limits", async () => {
+	it("drains null-snapshot runs, then replay-sample hour batches no larger than the statement limits", async () => {
 		const { store, calls } = fakeStore({
 			runBacklog: { t1: 1_200 },
 			snapshotBacklog: { "acct-a": 120 },
@@ -317,9 +438,11 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 			"pruneRuns:t1:500",
 			"pruneRuns:t1:500",
 			"pruneRuns:t1:500",
-			"pruneSnapshots:acct-a:50",
-			"pruneSnapshots:acct-a:50",
-			"pruneSnapshots:acct-a:50",
+			"pruneSampleHour:acct-a:50",
+			"pruneSampleHour:acct-a:50",
+			"pruneSampleHour:acct-a:50",
+			// The last hour batch ended short, so one more call finds no hour left.
+			"pruneSampleHour:acct-a:50",
 		]);
 	});
 
@@ -379,7 +502,7 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		// t=0, 8s, 16s batches; t=24s >= 20s deadline.
 		expect(result.hitDeadline).toBe(true);
 		expect(result.runsDeleted).toBe(1_500);
-		expect(calls.some((c) => c.startsWith("pruneSnapshots"))).toBe(false);
+		expect(calls.some((c) => c.startsWith("pruneSampleHour"))).toBe(false);
 	});
 
 	it("drops a failed target but keeps draining the others", async () => {

@@ -21,9 +21,11 @@
  *   - MISSING_MODEL_IS_NOT_EMPTY: when the current-position read model is
  *     unavailable, the Live count and empty state render as unavailable rather
  *     than claiming there are zero open positions.
- *   - DELTA_HISTOGRAM_ALWAYS_VISIBLE: each execution tab always mounts its
- *     bounded histogram from the finite deltas in the shared portfolio
- *     snapshot. Freshness and coverage metadata never suppress the chart.
+ *   - CLOSED_MARKETS_FROM_SAVED_ROWS (story.5031): the Markets tab's Closed view and the one |Δ|
+ *     histogram above the tabs (visible in every view) read the saved market-delta rows through `poly.account.market-deltas.v1`
+ *     (every finished market of the interval, keyset-paged, sorted by |gap|). The 30-position
+ *     preview of the snapshot decides nothing there. The Live view is unchanged and has no gap.
+ *     The Positions tab has no per-position |Δ| histogram of its own: a per-position gap was client math on stale marks.
  *   - SHARED_ACCOUNT_READ: the owner dashboard and approved account-read tools
  *     receive this same snapshot through `portfolioSnapshotAccountReadHandler`.
  * Side-effects: IO (React Query), clipboard (user-triggered).
@@ -46,12 +48,12 @@ import {
   useState,
 } from "react";
 import {
-  MarketsDeltaDistribution,
+  ClosedMarkets,
   MarketsTable,
-  PositionsDeltaDistribution,
   type StatusFilter,
 } from "@/app/(app)/_components/markets-table";
 import { PositionsTable } from "@/app/(app)/_components/positions-table";
+import { MarketDeltaHistogram } from "./MarketDeltaHistogram";
 import {
   Card,
   CardContent,
@@ -212,6 +214,10 @@ export function ExecutionActivityCard(): ReactElement {
   );
 
   return (
+    <div className="space-y-4">
+      {accessWarning ? null : (
+        <MarketDeltaHistogram interval={dashboard.interval} />
+      )}
     <Card id="markets">
       <CardHeader className="px-5 py-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -255,7 +261,6 @@ export function ExecutionActivityCard(): ReactElement {
             livePositionCount={executionData?.live_position_count}
             closedPositionCount={executionData?.closed_position_count}
             closedPositions={closedPositions}
-            groups={executionData?.market_groups ?? []}
             warnings={executionData?.warnings ?? []}
             isLoading={isExecutionLoading}
             isError={isExecutionError}
@@ -279,6 +284,7 @@ export function ExecutionActivityCard(): ReactElement {
         )}
       </CardContent>
     </Card>
+    </div>
   );
 }
 
@@ -310,14 +316,42 @@ function MarketGroupsPanel({
   const exposureUnavailable = warnings.some(
     (warning) => warning.code === "market_exposure_unavailable"
   );
+  const liveCount = groups.filter((group) => group.status === "live").length;
   return (
     <div className="space-y-3 px-5 pb-4">
       <div className="space-y-2">
         <h3 className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
           Markets
         </h3>
-        <MarketsDeltaDistribution groups={groups} statusFilter={statusFilter} />
-        {exposureUnavailable ? (
+        <ToggleGroup
+          type="single"
+          size="sm"
+          variant="outline"
+          value={statusFilter}
+          onValueChange={(value) => {
+            if (value === "live" || value === "closed") setStatusFilter(value);
+          }}
+          aria-label="Filter markets by status"
+        >
+          <ToggleGroupItem value="live" className="gap-1.5">
+            <span className="text-xs">Live</span>
+            <span className="font-mono text-muted-foreground text-xs tabular-nums">
+              ({liveCount})
+            </span>
+          </ToggleGroupItem>
+          <ToggleGroupItem value="closed" className="text-xs">
+            Closed
+          </ToggleGroupItem>
+        </ToggleGroup>
+        {statusFilter === "closed" ? (
+          <>
+            <TimeWindowHeader
+              interval={interval}
+              onIntervalChange={onIntervalChange}
+            />
+            <ClosedMarkets interval={interval} />
+          </>
+        ) : exposureUnavailable ? (
           <p
             className="py-6 text-center text-muted-foreground text-sm"
             role="status"
@@ -325,20 +359,7 @@ function MarketGroupsPanel({
             Market exposure temporarily unavailable.
           </p>
         ) : (
-          <>
-            {statusFilter === "closed" ? (
-              <TimeWindowHeader
-                interval={interval}
-                onIntervalChange={onIntervalChange}
-              />
-            ) : null}
-            <MarketsTable
-              groups={groups}
-              isLoading={isLoading}
-              statusFilter={statusFilter}
-              onStatusFilterChange={setStatusFilter}
-            />
-          </>
+          <MarketsTable groups={groups} isLoading={isLoading} />
         )}
       </div>
     </div>
@@ -350,7 +371,6 @@ function PositionsPanel({
   livePositionCount,
   closedPositionCount,
   closedPositions,
-  groups,
   warnings,
   isLoading,
   isError,
@@ -366,7 +386,6 @@ function PositionsPanel({
   livePositionCount?: number | null | undefined;
   closedPositionCount?: number | null | undefined;
   closedPositions: readonly WalletPosition[];
-  groups: readonly WalletExecutionMarketGroup[];
   warnings: readonly { code: string; message: string }[];
   isLoading: boolean;
   isError: boolean;
@@ -404,11 +423,6 @@ function PositionsPanel({
         <h3 className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
           Positions
         </h3>
-        <PositionsDeltaDistribution
-          positions={positions}
-          groups={groups}
-          statusFilter={statusFilter}
-        />
         {isLive && !actionsAllowed && !liveInventoryUnavailable ? (
           <p className="text-muted-foreground text-xs" role="status">
             {isPaperAccount
