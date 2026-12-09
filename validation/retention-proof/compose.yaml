@@ -1,0 +1,38 @@
+# No build/install here. An authorized runner owner prebuilds dependencies using target lockfile.
+# Both values MUST be image@sha256:<64hex>, supplied in the execution evidence packet.
+services:
+  proof-db:
+    image: ${PROOF_POSTGRES_IMAGE:?digest-pinned postgres image required}
+    environment:
+      POSTGRES_USER: proof_setup
+      POSTGRES_DB: retention_proof
+      POSTGRES_HOST_AUTH_METHOD: trust
+    networks: [proof-only]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U proof_setup -d retention_proof']
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    # No published ports or external credentials. Ephemeral trust is limited to internal network.
+  proof-runner:
+    image: ${PROOF_RUNNER_IMAGE:?digest-pinned prepared target image required}
+    depends_on:
+      proof-db: {condition: service_healthy}
+    networks: [proof-only]
+    read_only: true
+    tmpfs: [/tmp]
+    working_dir: /work/app
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - >-
+        env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp PROOF_ISOLATED=yes
+        node retention-proof/preflight.mjs &&
+        env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp PROOF_ISOLATED=yes
+        ./node_modules/.bin/vitest run --config retention-proof/vitest.config.mts
+        --configLoader runner --no-file-parallelism --reporter verbose
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+networks:
+  proof-only:
+    internal: true

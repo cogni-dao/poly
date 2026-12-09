@@ -1,0 +1,15 @@
+{
+  "sourceSha": "832b9a32916f802f8ca23e41ae1617b83eba0a13",
+  "sha256": {
+    "pnpm-lock.yaml": "b9f77bb28e64bdbc2a384c4bc33521100f42fe4cd96ad432204532dbd424f3a9",
+    "package.json": "bf8aa5dcb669b9bacecf7a11f7cc493e69c563751a41f01324b1c6106e70b477",
+    "app/package.json": "c3eb3f4d9cdee0cfd1be308410b8ee4c787b598ba9d1ca15ff6cd07be6b44647",
+    "app/src/features/copy-trade/position-gap-lineage-retention.ts": "6f55f6fc6710f15dc631f85bfef3accbef84fb7cfa02adeeab52e997e609c59d",
+    "app/src/features/copy-trade/position-gap-lineage-dry-run.ts": "578f9cae06f76b197a07a7f41880da119077591c80c260541134ecddee263bdf",
+    "app/src/bootstrap/jobs/position-gap-lineage-retention.job.ts": "a32c50e16c6f9182d6b3ff0fe715fd7bf4c75ae8cc693f5c2f5a9243e389b74d",
+    "app/vitest.config.mts": "950d3209464bdf24cec241156c29ef6988c16df9f223bdb05dc8f0bdb7cd1a14",
+    "app/vitest.component.config.mts": "11904a1403e4a1be8970152eff95eaab344a831cfd3b8ac337faf5475dd57fd2",
+    ".github/workflows/ci.yaml": "7cfc20adf602ce1eb7f480ecf37a6bdc921a553b4703c6a51846e18fcbe2b587",
+    "app/src/shared/observability/events/index.ts": "dddb073fc4fc2f421f677317529e6c44205262534e27fdbcf01e4a8367a0fbb2"
+  }
+}
