@@ -1,0 +1,18 @@
+gm=1 T=  0 B=$10   entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial  243  peak $283,458,012  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=1 T=  0 B=$25   entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial  164  peak $708,645,201  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=1 T=  0 B=$50   entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial  130  peak $1,417,290,515  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=1 T=  0 B=$100  entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial   85  peak $2,834,581,105  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=1 T= 60 B=$10   entered  729/1726 follow  42.2%  within10(entered)  94.7%  w10(all) 39.98  median  0.00  partial   46  peak $528,118  spend/B p50 1.30 p90 2.62 max 52811.0
+gm=1 T= 60 B=$25   entered  857/1726 follow  49.7%  within10(entered)  98.4%  w10(all) 48.84  median  0.00  partial   41  peak $1,320,300  spend/B p50 1.32 p90 2.36 max 52811.0
+gm=1 T= 60 B=$50   entered  951/1726 follow  55.1%  within10(entered)  99.2%  w10(all) 54.63  median  0.00  partial   45  peak $2,640,603  spend/B p50 1.31 p90 2.25 max 52811.0
+gm=1 T= 60 B=$100  entered 1042/1726 follow  60.4%  within10(entered)  99.9%  w10(all) 60.31  median  0.00  partial   44  peak $5,281,206  spend/B p50 1.35 p90 2.23 max 52811.0
+
+gm=2 T=  0 B=$10   entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial  243  peak $283,458,012  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=2 T=  0 B=$25   entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial  164  peak $708,645,201  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=2 T=  0 B=$50   entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial  130  peak $1,417,290,515  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=2 T=  0 B=$100  entered 1701/1726 follow  98.6%  within10(entered) 100.0%  w10(all) 98.55  median  0.00  partial   85  peak $2,834,581,105  spend/B p50 128.25 p90 11071.65 max 28315781.3
+gm=2 T= 60 B=$10   entered  617/1726 follow  35.7%  within10(entered)  97.7%  w10(all) 34.94  median  0.00  partial   39  peak $528,118  spend/B p50 1.30 p90 3.13 max 52811.0
+gm=2 T= 60 B=$25   entered  757/1726 follow  43.9%  within10(entered)  99.5%  w10(all) 43.63  median  0.00  partial   34  peak $1,320,300  spend/B p50 1.32 p90 2.76 max 52811.0
+gm=2 T= 60 B=$50   entered  857/1726 follow  49.7%  within10(entered)  99.8%  w10(all) 49.54  median  0.00  partial   37  peak $2,640,603  spend/B p50 1.33 p90 2.44 max 52811.0
+gm=2 T= 60 B=$100  entered  951/1726 follow  55.1%  within10(entered)  99.9%  w10(all) 55.04  median  0.00  partial   37  peak $5,281,206  spend/B p50 1.35 p90 2.31 max 52811.0
+

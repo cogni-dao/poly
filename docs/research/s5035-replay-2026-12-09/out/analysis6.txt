@@ -1,0 +1,40 @@
+## chosen rule candidate: pinned ratio, causal gate gm=2, hold-off 60 min, k=0.006 (sleeve $7,369 at W=$1,228,231)
+pinned      n=115 follow 6.7% w10(ent) 95.7 w10(all) 6.37 med 0.51 p90 5.4 partial 20 peak $1411
+global k(t) n=115 follow 6.7% w10(ent) 96.5 w10(all) 6.43 med 0.57 p90 5.4 partial 20 peak $1429
+entered by one rule only: 0 ; same markets: 115 ; within10 status differs on 1 ; max |gap diff| pp 1.636123223087754
+largest differences (pp, market, RN1 cost): [(1.64, 'wta-maria-pigossi-2026-12-03', 15402), (1.5, 'atp-bruncli-krajci-2026-12-09', 6132), (1.03, 'ucl-aek1-gal-2026-12-08', 19039)]
+entry delay min p50/p90: 64.11666666666666 116.83333333333333
+
+## delta (adverse entry price, per share, on every leg) at the candidate rule
+delta -0.010:  n=115 follow 6.7% w10(ent) 93.0 w10(all) 6.20 med 2.11 p90 8.3 partial 20 peak $1384
+delta +0.000:  n=115 follow 6.7% w10(ent) 95.7 w10(all) 6.37 med 0.51 p90 5.4 partial 20 peak $1411
+delta +0.005:  n=115 follow 6.7% w10(ent) 94.8 w10(all) 6.32 med 1.06 p90 4.6 partial 20 peak $1425
+delta +0.010:  n=115 follow 6.7% w10(ent) 95.7 w10(all) 6.37 med 1.85 p90 6.1 partial 20 peak $1438
+delta +0.020:  n=115 follow 6.7% w10(ent) 88.7 w10(all) 5.91 med 3.56 p90 10.1 partial 20 peak $1466
+delta +0.030:  n=115 follow 6.7% w10(ent) 84.3 w10(all) 5.62 med 5.26 p90 13.1 partial 20 peak $1493
+delta +0.050:  n=115 follow 6.7% w10(ent) 65.2 w10(all) 4.35 med 8.24 p90 18.0 partial 20 peak $1548
+
+## each leg misses with probability q (post-only at VWAP never fills), 20 seeds mean
+q=0.00: n~115 within10(entered) 95.7% (min 95.7) median|gap| 0.51 partial 17%
+q=0.01: n~115 within10(entered) 94.2% (min 92.2) median|gap| 0.55 partial 19%
+q=0.03: n~114 within10(entered) 90.8% (min 87.7) median|gap| 0.66 partial 23%
+q=0.05: n~113 within10(entered) 88.6% (min 85.0) median|gap| 0.78 partial 26%
+q=0.10: n~111 within10(entered) 82.7% (min 78.9) median|gap| 1.05 partial 34%
+q=0.20: n~107 within10(entered) 70.6% (min 63.5) median|gap| 1.90 partial 46%
+
+## catch-up share and capital for the candidate rule
+share of our dollars bought at catch-up (RN1 shares bought before our entry): 58%
+RN1 peak concurrent cost basis over the 1726 finished markets: $552,329 (k=1); at k=0.006: $3,314
+
+## flagship actual entry price vs RN1 on shared tokens (7d eligible)
+shared legs 284; our unit cost minus RN1 unit cost: p10 -0.1260 p50 -0.0044 p90 +0.0759; cost-weighted mean -0.0071; share of legs we paid more 43%
+
+## per-fill cohort floors: share of sampled RN1 fills whose scaled size clears the floor on its own
+k=0.00077: 1.31% of 7500 fills (median fill 152.7 shares)
+k=0.002: 4.75% of 7500 fills (median fill 152.7 shares)
+k=0.006: 15.52% of 7500 fills (median fill 152.7 shares)
+k=0.02: 37.83% of 7500 fills (median fill 152.7 shares)
+k=0.1: 66.63% of 7500 fills (median fill 152.7 shares)
+
+## running-VWAP test: share of follow-up RN1 fills priced above its own running VWAP of the sampled fills so far
+follow-up fills 3427: above running VWAP 55%, above by more than 1c 48%

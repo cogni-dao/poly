@@ -1,0 +1,55 @@
+## A. hold-off T (minutes since the last RN1 leg opened) - per-market k pinned, causal gate
+k=0.001  sleeve $   1228 T=  0                                        75/1726 follow   4.3%  w10(entered)  84.0  w10(all)  3.65  med  2.21  p90  11.9  partial   44  peak $264 (0.21 of sleeve)
+k=0.001  sleeve $   1228 T= 15                                        61/1726 follow   3.5%  w10(entered)  86.9  w10(all)  3.07  med  2.00  p90  11.7  partial   30  peak $264 (0.21 of sleeve)
+k=0.001  sleeve $   1228 T= 30                                        54/1726 follow   3.1%  w10(entered)  87.0  w10(all)  2.72  med  1.91  p90  11.6  partial   23  peak $183 (0.15 of sleeve)
+k=0.001  sleeve $   1228 T= 60                                        45/1726 follow   2.6%  w10(entered)  86.7  w10(all)  2.26  med  1.96  p90  11.6  partial   14  peak $138 (0.11 of sleeve)
+k=0.001  sleeve $   1228 T=120                                        37/1726 follow   2.1%  w10(entered)  89.2  w10(all)  1.91  med  1.87  p90   9.3  partial    6  peak $115 (0.09 of sleeve)
+
+k=0.002  sleeve $   2456 T=  0                                       148/1726 follow   8.6%  w10(entered)  83.1  w10(all)  7.13  med  1.64  p90  17.2  partial   85  peak $682 (0.28 of sleeve)
+k=0.002  sleeve $   2456 T= 15                                       114/1726 follow   6.6%  w10(entered)  88.6  w10(all)  5.85  med  1.46  p90  13.5  partial   51  peak $682 (0.28 of sleeve)
+k=0.002  sleeve $   2456 T= 30                                       104/1726 follow   6.0%  w10(entered)  89.4  w10(all)  5.39  med  1.41  p90   9.5  partial   41  peak $507 (0.21 of sleeve)
+k=0.002  sleeve $   2456 T= 60                                        86/1726 follow   5.0%  w10(entered)  87.2  w10(all)  4.35  med  1.19  p90  13.7  partial   23  peak $403 (0.16 of sleeve)
+k=0.002  sleeve $   2456 T=120                                        71/1726 follow   4.1%  w10(entered)  90.1  w10(all)  3.71  med  1.05  p90   7.1  partial    8  peak $244 (0.10 of sleeve)
+
+k=0.004  sleeve $   4913 T=  0                                       263/1726 follow  15.2%  w10(entered)  86.3  w10(all) 13.15  med  1.37  p90  12.3  partial  149  peak $1,511 (0.31 of sleeve)
+k=0.004  sleeve $   4913 T= 15                                       197/1726 follow  11.4%  w10(entered)  85.8  w10(all)  9.79  med  1.12  p90  12.3  partial   83  peak $1,501 (0.31 of sleeve)
+k=0.004  sleeve $   4913 T= 30                                       175/1726 follow  10.1%  w10(entered)  87.4  w10(all)  8.86  med  0.90  p90  11.9  partial   61  peak $1,399 (0.28 of sleeve)
+k=0.004  sleeve $   4913 T= 60                                       141/1726 follow   8.2%  w10(entered)  90.8  w10(all)  7.42  med  0.62  p90   8.3  partial   27  peak $910 (0.19 of sleeve)
+k=0.004  sleeve $   4913 T=120                                       122/1726 follow   7.1%  w10(entered)  93.4  w10(all)  6.60  med  0.50  p90   6.8  partial    8  peak $519 (0.11 of sleeve)
+
+k=0.006  sleeve $   7369 T=  0                                       345/1726 follow  20.0%  w10(entered)  87.0  w10(all) 17.38  med  1.17  p90  11.0  partial  197  peak $2,353 (0.32 of sleeve)
+k=0.006  sleeve $   7369 T= 15                                       267/1726 follow  15.5%  w10(entered)  88.4  w10(all) 13.67  med  1.01  p90  10.9  partial  119  peak $2,339 (0.32 of sleeve)
+k=0.006  sleeve $   7369 T= 30                                       238/1726 follow  13.8%  w10(entered)  89.5  w10(all) 12.34  med  0.84  p90  10.0  partial   90  peak $2,309 (0.31 of sleeve)
+k=0.006  sleeve $   7369 T= 60                                       181/1726 follow  10.5%  w10(entered)  92.3  w10(all)  9.68  med  0.51  p90   6.4  partial   33  peak $1,389 (0.19 of sleeve)
+k=0.006  sleeve $   7369 T=120                                       156/1726 follow   9.0%  w10(entered)  95.5  w10(all)  8.63  med  0.29  p90   4.3  partial    8  peak $797 (0.11 of sleeve)
+
+k=0.01   sleeve $  12282 T=  0                                       473/1726 follow  27.4%  w10(entered)  89.2  w10(all) 24.45  med  0.75  p90  11.0  partial  261  peak $4,337 (0.35 of sleeve)
+k=0.01   sleeve $  12282 T= 15                                       364/1726 follow  21.1%  w10(entered)  90.4  w10(all) 19.06  med  0.49  p90   9.5  partial  151  peak $3,988 (0.32 of sleeve)
+k=0.01   sleeve $  12282 T= 30                                       318/1726 follow  18.4%  w10(entered)  92.5  w10(all) 17.03  med  0.36  p90   7.4  partial  105  peak $3,938 (0.32 of sleeve)
+k=0.01   sleeve $  12282 T= 60                                       246/1726 follow  14.3%  w10(entered)  93.1  w10(all) 13.27  med  0.13  p90   4.7  partial   33  peak $2,401 (0.20 of sleeve)
+k=0.01   sleeve $  12282 T=120                                       219/1726 follow  12.7%  w10(entered)  94.5  w10(all) 11.99  med  0.01  p90   3.9  partial    6  peak $2,376 (0.19 of sleeve)
+
+## B. gate multiple m (every leg must hold >= m x floor shares at ratio k); per-market k, causal gate T=60 and hindsight
+m=1 k=0.002  sleeve $   2456 hindsight                                       63/1726 follow   3.7%  w10(entered)  92.1  w10(all)  3.36  med  0.98  p90   6.1  partial    0  peak $344 (0.14 o
+m=1 k=0.004  sleeve $   4913 hindsight                                      114/1726 follow   6.6%  w10(entered)  94.7  w10(all)  6.26  med  0.43  p90   5.8  partial    0  peak $690 (0.14 o
+m=1 k=0.006  sleeve $   7369 hindsight                                      148/1726 follow   8.6%  w10(entered)  95.9  w10(all)  8.23  med  0.20  p90   4.2  partial    0  peak $1,118 (0.15
+m=1 k=0.01   sleeve $  12282 hindsight                                      213/1726 follow  12.3%  w10(entered)  94.8  w10(all) 11.70  med  0.00  p90   3.4  partial    0  peak $2,413 (0.20
+m=2 k=0.002  sleeve $   2456 hindsight                                       31/1726 follow   1.8%  w10(entered) 100.0  w10(all)  1.80  med  0.91  p90   2.4  partial    0  peak $344 (0.14 o
+m=2 k=0.004  sleeve $   4913 hindsight                                       63/1726 follow   3.7%  w10(entered)  98.4  w10(all)  3.59  med  0.59  p90   3.3  partial    0  peak $690 (0.14 o
+m=2 k=0.006  sleeve $   7369 hindsight                                       90/1726 follow   5.2%  w10(entered)  97.8  w10(all)  5.10  med  0.22  p90   3.9  partial    0  peak $1,118 (0.15
+m=2 k=0.01   sleeve $  12282 hindsight                                      132/1726 follow   7.6%  w10(entered)  97.7  w10(all)  7.47  med  0.00  p90   2.3  partial    0  peak $2,413 (0.20
+m=3 k=0.002  sleeve $   2456 hindsight                                       21/1726 follow   1.2%  w10(entered) 100.0  w10(all)  1.22  med  0.98  p90   2.1  partial    0  peak $344 (0.14 o
+m=3 k=0.004  sleeve $   4913 hindsight                                       42/1726 follow   2.4%  w10(entered)  97.6  w10(all)  2.38  med  0.47  p90   4.6  partial    0  peak $690 (0.14 o
+m=3 k=0.006  sleeve $   7369 hindsight                                       63/1726 follow   3.7%  w10(entered)  98.4  w10(all)  3.59  med  0.19  p90   3.0  partial    0  peak $1,118 (0.15
+m=3 k=0.01   sleeve $  12282 hindsight                                       95/1726 follow   5.5%  w10(entered)  98.9  w10(all)  5.45  med  0.00  p90   1.5  partial    0  peak $2,413 (0.20
+m=5 k=0.002  sleeve $   2456 hindsight                                       14/1726 follow   0.8%  w10(entered) 100.0  w10(all)  0.81  med  0.62  p90   1.6  partial    0  peak $344 (0.14 o
+m=5 k=0.004  sleeve $   4913 hindsight                                       24/1726 follow   1.4%  w10(entered) 100.0  w10(all)  1.39  med  0.46  p90   2.0  partial    0  peak $690 (0.14 o
+m=5 k=0.006  sleeve $   7369 hindsight                                       36/1726 follow   2.1%  w10(entered) 100.0  w10(all)  2.09  med  0.00  p90   2.7  partial    0  peak $1,118 (0.15
+m=5 k=0.01   sleeve $  12282 hindsight                                       63/1726 follow   3.7%  w10(entered) 100.0  w10(all)  3.65  med  0.00  p90   1.0  partial    0  peak $2,413 (0.20
+
+## C. per-market budget B (hindsight k_m = B / RN1 market cost; enter only when every leg clears the floor)
+B=$10                                        622/1726 follow  36.0%  w10(entered)  94.5  w10(all) 34.07  med  0.00  p90   4.8  partial    0  peak $388 (388.02 of sleeve)
+B=$25                                        764/1726 follow  44.3%  w10(entered)  97.1  w10(all) 42.99  med  0.00  p90   4.6  partial    0  peak $1,234 (1233.62 of sleeve)
+B=$50                                        864/1726 follow  50.1%  w10(entered)  99.1  w10(all) 49.59  med  0.00  p90   2.4  partial    0  peak $2,913 (2913.11 of sleeve)
+B=$100                                       966/1726 follow  56.0%  w10(entered)  99.7  w10(all) 55.79  med  0.00  p90   1.5  partial    0  peak $6,324 (6324.45 of sleeve)
+B=$200                                      1041/1726 follow  60.3%  w10(entered)  99.7  w10(all) 60.14  med  0.00  p90   1.0  partial    0  peak $13,357 (13356.59 of sleeve)

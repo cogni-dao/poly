@@ -1,0 +1,6 @@
+our cost per entered market ($): p10 5.4 p50 43.1 p90 225.1 max 730.4; total 11,615
+RN1 cost of entered markets p50 $8,528 p90 $40,231; eligible p50 $583
+entered markets carry 21% of RN1's eligible cost dollars (115 of 1726 markets)
+0.002 14% of RN1 cost dollars, 45 markets
+0.004 19% of RN1 cost dollars, 86 markets
+0.01 24% of RN1 cost dollars, 161 markets

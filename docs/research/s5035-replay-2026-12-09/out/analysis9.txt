@@ -1,0 +1,2 @@
+entered 115; legs/market p50 2 p90 6 max 27; orders/market (50-slice upper bound) p50 7 p90 36 max 111; total 1719
+orders per clock hour p50 7 p90 44 max 160 of 100 active hours

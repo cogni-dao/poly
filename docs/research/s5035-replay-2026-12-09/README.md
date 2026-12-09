@@ -1,0 +1,88 @@
+# story.5035 replay evidence (frozen 2026-12-09)
+
+Replay of the Position-gap market-entry design for [story.5035](https://poly.cognidao.org/work/items/story.5035).
+Design atoms: `mirror-position-gap` and `position-gap-market-entry` (knowledge inbox
+`contrib-poly-local-canonical-cognition-a9962ef0`). Standard-library Python only. Every number in the atoms
+comes from a file in `out/`.
+
+## Inputs (public Polymarket Data API v2, read 2026-12-09)
+
+Raw files above 1 MB are not committed. Their SHA-256 is fixed here; `fetch*.py` rebuilds them (a later fetch
+returns later data, so compare hashes before you compare numbers).
+
+| file | rows / note | sha256 |
+|---|---|---|
+| data/meta.json | fetched_at 1796850047 | d43bdfd48ecbf8ec553d9bb2931ae2251347efac3c6b9b4ab9ce03b9b05312ab |
+| data/rn1-CLOSED.json | RN1 CLOSED legs, 9 days | 609aa14b648a44079f4b365c845a7bfb91b3bbdfa0e44ed927409f16754daf99 |
+| data/rn1-REDEEMABLE.json | RN1 REDEEMABLE legs, all history | 86a901863503002fc0f35230cb15b4f6b5d7354d6987f90481f474f86da3d797 |
+| data/rn1-OPEN.json | RN1 OPEN legs | a9f36805886453110b14c71de2c9eea3ea660fd30ef0ab3735dba74dc23e95c2 |
+| data/rn1-trades.json | 7,500 latest RN1 fills (sample, 10.8 days, all BUY) | 1ae96c297209c399487477c5a53d837e2c3d831d540c762387613408cf70d15e |
+| data/rn1-user-pnl.json | committed | 1556cf4cd9dc53064e9fc861b6f56ba76248593cf7b189c404a202bfe2698838 |
+| data/flag-CLOSED.json | committed | cf5307a534583620a77a21d92829d66b2c13360ed4d5ae5a4c60ce8f42a6fa56 |
+| data/flag-REDEEMABLE.json | flagship legs | 47c0c7c345d2b4e251387a5e1b5393b594a5aa19c9731cea66d774b78edd686e |
+| data/flag-OPEN.json | flagship open legs | 313750781281eaea4d9c5f7d0f5a98116d6d62eb45222480b0e0ef079493ed01 |
+| data/flag-trades.json | committed | e2a012d288bf75a956c767c7139850714338042b75cc960e8ecc13c58460a644 |
+| data/cond-trades.json | every public trade of 363 week-1 candidate conditions (191,538 trades, none truncated) | 398ec5ef9f6a00493dec858dea70d9c83d8f5dd13677814eb5e0b20087d54ea2 |
+| data2/rn1-CLOSED.json | RN1 CLOSED legs for the out-of-sample week (11,086) | 43feae387e66b23ee849f44c701620b0465b8c0c4c0b6989bb5e473fdf662b7e |
+| data2/cond-trades.json | every public trade of 307 week-2 candidate conditions | 9064c8ba104ef465b22e187bbca9f676191e59885d2f2c8514ef10c5a14f5a68 |
+| data2/meta.json | committed | 9bff50f1a3b7b33a963bb344209bb89999d635207ac09b6472255b9ccbcde0fa |
+
+Week 1 = RN1 markets finished in the 7 days to 2026-12-09 20:00Z (1,726). Week 2 (out of sample) = the 7 days
+before that (1,692). Gate parameters were chosen on week 1 only.
+
+## Run
+
+```
+python3 -I fetch.py data && python3 -I fetch_week2.py data2
+python3 -I conds.py week1 && python3 -I fetch_cond_trades.py out/conds-week1.json data/cond-trades.json
+python3 -I conds.py week2 && python3 -I fetch_cond_trades.py out/conds-week2.json data2/cond-trades.json
+python3 -I replay.py > out/replay.txt; python3 -I final_table.py      # replay 1 (design review 1)
+python3 -I replay2.py week1 > out/replay2-week1.txt                   # replay 2 (design review 2)
+python3 -I replay2.py week2 > out/replay2-week2.txt
+python3 -I sweep2.py week1 > out/sweep2-week1.txt; python3 -I sweep2.py week2 > out/sweep2-week2.txt
+python3 -I netlean.py > out/netlean.txt
+```
+
+## Replay 2 model (`replay2.py`)
+
+- `k` is a configured ratio, the same for every market. It is never sleeve ÷ NAV and never prorated.
+- One event loop over all markets shares one wallet. Wallet cash is the only capital cap.
+- Entry cash rule: a market enters only when `k × RN1 shares held at entry × RN1 unit cost` fits free cash
+  (and the grant's 24 h cap when set). Otherwise it is re-checked on its next event. After entry a buy takes what
+  fits; a leg still short at the close is a `cash_headroom` miss. Capital returns at the market's finish, at cost.
+- Gate: every leg held at entry ≥ 2× its floor `max(5, $1/price)` at `k`; no leg opened in the last 15 minutes.
+- Measured fills: each leg's catch-up order sits at RN1's VWAP (`min(VWAP, ask)`, today's code). It fills now when
+  the ask (last print + half a tick) is at or below VWAP, later when a later public print crosses the limit (token
+  print ≤ limit, or complement print ≥ 1 − limit), else never. "Never" is a sound measurement; "later" is
+  optimistic about queue position. A never-filled order keeps its shares reserved; later follow buys fill at RN1's price.
+- Pair completion (follow-up scenario): a never-filled leg whose opposite leg filled is bought at market when the
+  pair deficit `1 + tick − (VWAP_A + VWAP_B)` is at most 5c, paying the taker fee (1.5%).
+- Fees at RN1's ratio (fee parity) except in pair completion. Follow buys at RN1's price, zero lag.
+
+## Results (k 0.006 unless noted; full tables in `out/replay2-week*.txt`)
+
+| shape | week | k | cash cap $ | entered / eligible | within 10% of entered | median abs gap | peak capital $ | peak 24 h spend $ | both legs filled |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| every order fills | 1 | 0.006 | 980 | 161 / 1,726 | 96.9% | 0.82% | 980 | 3,974 | 100% of 58 |
+| measured fills, today's limit | 1 | 0.006 | 980 | 156 / 1,726 | 91.0% | 0.99% | 980 | 3,976 | 72.4% of 58 |
+| measured fills + pair completion | 1 | 0.006 | 980 | 156 / 1,726 | 95.5% | 0.98% | 980 | 3,980 | 91.4% of 58 |
+| every order fills | 2 | 0.006 | 980 | 171 / 1,692 | 86.5% | 0.64% | 980 | 4,485 | 100% of 51 |
+| measured fills, today's limit | 2 | 0.006 | 980 | 166 / 1,692 | 82.5% | 0.73% | 980 | 4,386 | 88.2% of 51 |
+| measured fills + pair completion | 2 | 0.006 | 980 | 166 / 1,692 | 84.9% | 0.76% | 980 | 4,406 | 96.1% of 51 |
+| measured fills, today's limit | 1 | 0.015 | 3,000 | 320 / 1,726 | 93.8% | 0.43% | 3,000 | 11,441 | 90.0% of 110 |
+| measured fills + pair completion | 1 | 0.015 | 3,000 | 320 / 1,726 | 95.0% | 0.43% | 3,000 | 12,567 | 93.6% of 110 |
+| measured fills, today's limit | 2 | 0.015 | 3,000 | 307 / 1,692 | 94.1% | 0.22% | 3,000 | 13,629 | 92.7% of 82 |
+| measured fills + pair completion | 2 | 0.015 | 3,000 | 307 / 1,692 | 94.8% | 0.22% | 3,000 | 13,629 | 96.3% of 82 |
+| replay-1 gate (hold-off 60), measured fills | 1 | 0.006 | 980 | 101 / 1,726 | 77.2% | 1.48% | 980 | 2,733 | 51.6% of 62 |
+
+Findings: the 60-minute hold-off of replay 1 lost fills (77.2% measured); 15 minutes is best under measured fills
+(`out/sweep2-*.txt`). Week 2 does not reproduce 95% at k 0.006: late sub-floor legs miss in 77 of 171 markets.
+k 0.015 with $3,000 reads about 94-95% in both weeks. Today's grant 24 h cap of $200 cuts week 1 to 41 markets and
+63.4%. At k 0.006, replay 1 let 7 of 117 markets pass the gate after they had finished (hold-off end after the close); replay 2 removes them.
+Net lean on the 167 flagship-entered markets: median abs gap 17.9%, 33.5% within 10% (`out/netlean.txt`).
+
+## Limits
+
+No order-book history: queue position and depth are not modelled. Fill price for follow buys equals RN1's. The
+sampled RN1 prints (`replay2-calibration.json`) only calibrate the Monte Carlo sensitivity; the measured model
+uses every public trade. Fidelity only; nothing here measures profit.

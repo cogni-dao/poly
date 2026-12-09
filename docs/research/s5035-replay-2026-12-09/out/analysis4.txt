@@ -1,0 +1,13 @@
+## anatomy of partial markets: per-market k pinned, causal gate
+gm=1 T=0 k=0.006: entered 345 partial 197 (57%); within10 partial 80.2% full 95.9% all 87.0%; missing-leg cost share of RN1 market p50 2.18% p90 24.38% max 58.7%; entry delay p50 0 min p90 36
+gm=2 T=30 k=0.006: entered 143 partial 44 (31%); within10 partial 88.6% full 98.0% all 95.1%; missing-leg cost share of RN1 market p50 0.83% p90 6.99% max 28.4%; entry delay p50 37 min p90 76
+gm=2 T=60 k=0.006: entered 115 partial 20 (17%); within10 partial 85.0% full 97.9% all 95.7%; missing-leg cost share of RN1 market p50 1.66% p90 5.87% max 28.4%; entry delay p50 64 min p90 117
+gm=2 T=60 k=0.004: entered 86 partial 19 (22%); within10 partial 84.2% full 95.5% all 93.0%; missing-leg cost share of RN1 market p50 1.66% p90 6.23% max 28.4%; entry delay p50 67 min p90 117
+gm=2 T=60 k=0.002: entered 45 partial 12 (27%); within10 partial 83.3% full 100.0% all 95.6%; missing-leg cost share of RN1 market p50 1.57% p90 4.14% max 27.1%; entry delay p50 72 min p90 117
+
+## informational (outside the frozen shape): round every leg below the floor up to the floor (dust_up)
+gm=1 T=0 k=0.002 sleeve $2456: n=148 follow 8.6 w10(ent) 79.7 med 2.23 partial 0 peak $689
+gm=1 T=0 k=0.004 sleeve $4913: n=263 follow 15.2 w10(ent) 79.5 med 1.81 partial 0 peak $1519
+gm=1 T=0 k=0.006 sleeve $7369: n=345 follow 20.0 w10(ent) 81.2 med 1.46 partial 0 peak $2360
+gm=2 T=30 k=0.004 sleeve $4913: n=104 follow 6.0 w10(ent) 89.4 med 0.80 partial 0 peak $1124
+gm=2 T=30 k=0.006 sleeve $7369: n=143 follow 8.3 w10(ent) 88.8 med 0.91 partial 0 peak $2140

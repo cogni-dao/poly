@@ -1,0 +1,73 @@
+## causal gate grid: per-market k pinned; gm = gate multiple of the floor; T = hold-off minutes
+gm=1 T= 60 k=0.002  sleeve $  2456    86/1726 follow   5.0%  w10(ent)  87.2  w10(all)  4.35  med  1.19  p90  13.7  partial  23  peak $403
+gm=1 T= 60 k=0.003  sleeve $  3685   115/1726 follow   6.7%  w10(ent)  84.3  w10(all)  5.62  med  0.91  p90  13.3  partial  25  peak $666
+gm=1 T= 60 k=0.004  sleeve $  4913   141/1726 follow   8.2%  w10(ent)  90.8  w10(all)  7.42  med  0.62  p90   8.3  partial  27  peak $910
+gm=1 T= 60 k=0.006  sleeve $  7369   181/1726 follow  10.5%  w10(ent)  92.3  w10(all)  9.68  med  0.51  p90   6.4  partial  33  peak $1,389
+gm=1 T= 60 k=0.01   sleeve $ 12282   246/1726 follow  14.3%  w10(ent)  93.1  w10(all) 13.27  med  0.13  p90   4.7  partial  33  peak $2,401
+
+gm=1 T=120 k=0.002  sleeve $  2456    71/1726 follow   4.1%  w10(ent)  90.1  w10(all)  3.71  med  1.05  p90   7.1  partial   8  peak $244
+gm=1 T=120 k=0.003  sleeve $  3685    98/1726 follow   5.7%  w10(ent)  88.8  w10(all)  5.04  med  0.63  p90  10.1  partial   8  peak $385
+gm=1 T=120 k=0.004  sleeve $  4913   122/1726 follow   7.1%  w10(ent)  93.4  w10(all)  6.60  med  0.50  p90   6.8  partial   8  peak $519
+gm=1 T=120 k=0.006  sleeve $  7369   156/1726 follow   9.0%  w10(ent)  95.5  w10(all)  8.63  med  0.29  p90   4.3  partial   8  peak $797
+gm=1 T=120 k=0.01   sleeve $ 12282   219/1726 follow  12.7%  w10(ent)  94.5  w10(all) 11.99  med  0.01  p90   3.9  partial   6  peak $2,376
+
+gm=1 T=180 k=0.002  sleeve $  2456    69/1726 follow   4.0%  w10(ent)  89.9  w10(all)  3.59  med  0.98  p90   7.1  partial   6  peak $223
+gm=1 T=180 k=0.003  sleeve $  3685    96/1726 follow   5.6%  w10(ent)  88.5  w10(all)  4.92  med  0.55  p90  10.1  partial   6  peak $366
+gm=1 T=180 k=0.004  sleeve $  4913   119/1726 follow   6.9%  w10(ent)  93.3  w10(all)  6.43  med  0.50  p90   6.9  partial   5  peak $503
+gm=1 T=180 k=0.006  sleeve $  7369   153/1726 follow   8.9%  w10(ent)  95.4  w10(all)  8.46  med  0.27  p90   4.3  partial   5  peak $736
+gm=1 T=180 k=0.01   sleeve $ 12282   217/1726 follow  12.6%  w10(ent)  94.5  w10(all) 11.88  med  0.00  p90   3.9  partial   4  peak $1,257
+
+gm=1 T=240 k=0.002  sleeve $  2456    67/1726 follow   3.9%  w10(ent)  89.6  w10(all)  3.48  med  0.98  p90   7.1  partial   4  peak $128
+gm=1 T=240 k=0.003  sleeve $  3685    94/1726 follow   5.4%  w10(ent)  88.3  w10(all)  4.81  med  0.54  p90  10.1  partial   4  peak $227
+gm=1 T=240 k=0.004  sleeve $  4913   118/1726 follow   6.8%  w10(ent)  93.2  w10(all)  6.37  med  0.47  p90   6.9  partial   4  peak $191
+gm=1 T=240 k=0.006  sleeve $  7369   152/1726 follow   8.8%  w10(ent)  95.4  w10(all)  8.40  med  0.25  p90   4.3  partial   4  peak $259
+gm=1 T=240 k=0.01   sleeve $ 12282   216/1726 follow  12.5%  w10(ent)  94.4  w10(all) 11.82  med  0.00  p90   3.9  partial   3  peak $1,212
+
+gm=2 T= 60 k=0.002  sleeve $  2456    45/1726 follow   2.6%  w10(ent)  95.6  w10(all)  2.49  med  1.05  p90   3.7  partial  12  peak $317
+gm=2 T= 60 k=0.003  sleeve $  3685    68/1726 follow   3.9%  w10(ent)  92.6  w10(all)  3.65  med  0.86  p90   8.3  partial  18  peak $666
+gm=2 T= 60 k=0.004  sleeve $  4913    86/1726 follow   5.0%  w10(ent)  93.0  w10(all)  4.63  med  0.80  p90   5.8  partial  19  peak $907
+gm=2 T= 60 k=0.006  sleeve $  7369   115/1726 follow   6.7%  w10(ent)  95.7  w10(all)  6.37  med  0.51  p90   5.4  partial  20  peak $1,411
+gm=2 T= 60 k=0.01   sleeve $ 12282   161/1726 follow   9.3%  w10(ent)  96.3  w10(all)  8.98  med  0.12  p90   3.3  partial  25  peak $2,401
+
+gm=2 T=120 k=0.002  sleeve $  2456    37/1726 follow   2.1%  w10(ent)  97.3  w10(all)  2.09  med  0.98  p90   2.7  partial   4  peak $233
+gm=2 T=120 k=0.003  sleeve $  3685    55/1726 follow   3.2%  w10(ent)  94.5  w10(all)  3.01  med  0.57  p90   5.9  partial   7  peak $367
+gm=2 T=120 k=0.004  sleeve $  4913    71/1726 follow   4.1%  w10(ent)  95.8  w10(all)  3.94  med  0.62  p90   4.9  partial   7  peak $512
+gm=2 T=120 k=0.006  sleeve $  7369    98/1726 follow   5.7%  w10(ent)  96.9  w10(all)  5.50  med  0.35  p90   3.9  partial   7  peak $795
+gm=2 T=120 k=0.01   sleeve $ 12282   140/1726 follow   8.1%  w10(ent)  97.1  w10(all)  7.88  med  0.00  p90   3.1  partial   6  peak $1,387
+
+gm=2 T=180 k=0.002  sleeve $  2456    35/1726 follow   2.0%  w10(ent)  97.1  w10(all)  1.97  med  0.98  p90   2.7  partial   3  peak $172
+gm=2 T=180 k=0.003  sleeve $  3685    52/1726 follow   3.0%  w10(ent)  94.2  w10(all)  2.84  med  0.55  p90   5.9  partial   5  peak $365
+gm=2 T=180 k=0.004  sleeve $  4913    69/1726 follow   4.0%  w10(ent)  95.7  w10(all)  3.82  med  0.61  p90   4.9  partial   5  peak $503
+gm=2 T=180 k=0.006  sleeve $  7369    96/1726 follow   5.6%  w10(ent)  96.9  w10(all)  5.39  med  0.32  p90   3.9  partial   5  peak $795
+gm=2 T=180 k=0.01   sleeve $ 12282   137/1726 follow   7.9%  w10(ent)  97.1  w10(all)  7.71  med  0.00  p90   3.0  partial   4  peak $1,258
+
+gm=2 T=240 k=0.002  sleeve $  2456    33/1726 follow   1.9%  w10(ent)  97.0  w10(all)  1.85  med  0.98  p90   2.7  partial   1  peak $64
+gm=2 T=240 k=0.003  sleeve $  3685    50/1726 follow   2.9%  w10(ent)  94.0  w10(all)  2.72  med  0.54  p90   8.3  partial   3  peak $227
+gm=2 T=240 k=0.004  sleeve $  4913    67/1726 follow   3.9%  w10(ent)  95.5  w10(all)  3.71  med  0.61  p90   4.9  partial   4  peak $308
+gm=2 T=240 k=0.006  sleeve $  7369    94/1726 follow   5.4%  w10(ent)  96.8  w10(all)  5.27  med  0.29  p90   3.9  partial   4  peak $480
+gm=2 T=240 k=0.01   sleeve $ 12282   136/1726 follow   7.9%  w10(ent)  97.1  w10(all)  7.65  med  0.00  p90   3.0  partial   3  peak $448
+
+gm=3 T= 60 k=0.002  sleeve $  2456    34/1726 follow   2.0%  w10(ent)  97.1  w10(all)  1.91  med  1.02  p90   3.7  partial   8  peak $288
+gm=3 T= 60 k=0.003  sleeve $  3685    45/1726 follow   2.6%  w10(ent)  97.8  w10(all)  2.55  med  0.57  p90   4.5  partial  10  peak $507
+gm=3 T= 60 k=0.004  sleeve $  4913    61/1726 follow   3.5%  w10(ent)  93.4  w10(all)  3.30  med  0.82  p90   5.8  partial  14  peak $863
+gm=3 T= 60 k=0.006  sleeve $  7369    86/1726 follow   5.0%  w10(ent)  96.5  w10(all)  4.81  med  0.52  p90   3.9  partial  18  peak $1,411
+gm=3 T= 60 k=0.01   sleeve $ 12282   121/1726 follow   7.0%  w10(ent)  97.5  w10(all)  6.84  med  0.11  p90   2.7  partial  19  peak $2,412
+
+gm=3 T=120 k=0.002  sleeve $  2456    26/1726 follow   1.5%  w10(ent)  96.2  w10(all)  1.45  med  1.02  p90   2.7  partial   3  peak $233
+gm=3 T=120 k=0.003  sleeve $  3685    37/1726 follow   2.1%  w10(ent)  97.3  w10(all)  2.09  med  0.53  p90   4.5  partial   4  peak $355
+gm=3 T=120 k=0.004  sleeve $  4913    50/1726 follow   2.9%  w10(ent)  96.0  w10(all)  2.78  med  0.61  p90   4.9  partial   5  peak $503
+gm=3 T=120 k=0.006  sleeve $  7369    71/1726 follow   4.1%  w10(ent)  97.2  w10(all)  4.00  med  0.43  p90   3.9  partial   7  peak $783
+gm=3 T=120 k=0.01   sleeve $ 12282   104/1726 follow   6.0%  w10(ent)  98.1  w10(all)  5.91  med  0.00  p90   2.1  partial   6  peak $1,382
+
+gm=3 T=180 k=0.002  sleeve $  2456    24/1726 follow   1.4%  w10(ent)  95.8  w10(all)  1.33  med  1.02  p90   2.7  partial   2  peak $172
+gm=3 T=180 k=0.003  sleeve $  3685    35/1726 follow   2.0%  w10(ent)  97.1  w10(all)  1.97  med  0.53  p90   4.5  partial   3  peak $261
+gm=3 T=180 k=0.004  sleeve $  4913    47/1726 follow   2.7%  w10(ent)  95.7  w10(all)  2.61  med  0.51  p90   4.9  partial   3  peak $460
+gm=3 T=180 k=0.006  sleeve $  7369    69/1726 follow   4.0%  w10(ent)  97.1  w10(all)  3.88  med  0.33  p90   3.9  partial   5  peak $783
+gm=3 T=180 k=0.01   sleeve $ 12282   101/1726 follow   5.9%  w10(ent)  98.0  w10(all)  5.74  med  0.00  p90   2.1  partial   4  peak $1,382
+
+gm=3 T=240 k=0.002  sleeve $  2456    23/1726 follow   1.3%  w10(ent)  95.7  w10(all)  1.27  med  1.05  p90   2.7  partial   1  peak $64
+gm=3 T=240 k=0.003  sleeve $  3685    33/1726 follow   1.9%  w10(ent)  97.0  w10(all)  1.85  med  0.50  p90   4.5  partial   1  peak $94
+gm=3 T=240 k=0.004  sleeve $  4913    45/1726 follow   2.6%  w10(ent)  95.6  w10(all)  2.49  med  0.51  p90   4.9  partial   2  peak $264
+gm=3 T=240 k=0.006  sleeve $  7369    67/1726 follow   3.9%  w10(ent)  97.0  w10(all)  3.77  med  0.31  p90   3.9  partial   4  peak $480
+gm=3 T=240 k=0.01   sleeve $ 12282    99/1726 follow   5.7%  w10(ent)  98.0  w10(all)  5.62  med  0.00  p90   2.1  partial   3  peak $828
+

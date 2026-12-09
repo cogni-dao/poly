@@ -1,0 +1,8 @@
+first half entered 58/955  within10 96.6%  median 0.49
+second half entered 57/771  within10 94.7%  median 0.53
+overall 110/115 = 95.7%  Wilson95 [90.2, 98.1]
+miss cwbb-stbr-flatl-2026-12-08 gap +20.8 full missing-share 0.0% rn1cost $2,068
+miss atp-raquill-oliel-2026-12-02 gap -17.2 partial missing-share 28.4% rn1cost $1,523
+miss atp-ovchare-tabacc-2026-12-08 gap -13.9 partial missing-share 5.9% rn1cost $2,479
+miss dfb-boc-aug-2026-12-02 gap +13.3 partial missing-share 2.8% rn1cost $7,065
+miss lal-get-val-2026-12-06 gap +10.0 full missing-share 0.0% rn1cost $7,121

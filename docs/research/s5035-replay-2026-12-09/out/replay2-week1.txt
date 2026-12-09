@@ -1,0 +1,30 @@
+# replay2 week1: eligible RN1 markets 1726; N=50; H p10/p50/p90 = 0.00/0.47/2.16 h; per-order cap $10
+# calibration (RN1 sampled prints, week 1): {"legs": 66, "abs_p50_c": 12.536, "abs_p90_c": 33.148, "signed_mean_c": 1.124, "above_share": 0.439, "rest_share": 0.47, "r": 0.29, "rest_n": 31, "conds": 29, "p_both_now": 0.138, "p_both_rest": 0.034, "p_one_rest": 0.828, "w": 0.292, "both_end": 0.414}
+| shape and fills | hold-off min | k | cash cap $ | 24 h cap $ | entered / eligible | within 10% of entered (Wilson 95%) | median abs gap | late-leg miss mkts | cash-short mkts | one-sided mkts (catch-up legs never filled) | peak capital $ | peak 24 h spend $ | both legs filled (two-sided conds at entry) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| every order fills, no cash cap | 15 | 0.006 | none | none | 166/1726 (9.6%) | 97.0% (93.1-98.7) | 0.73% | 60 | 0 | 0 (0 of 260 legs) | 2,215 | 4,343 | 100.0% of 53 |
+| every order fills, entry cash rule | 15 | 0.006 | 980 | none | 161/1726 (9.3%) | 96.9% (92.9-98.7) | 0.82% | 58 | 17 | 0 (0 of 263 legs) | 980 | 3,974 | 100.0% of 58 |
+| every order fills, entry cash rule | 15 | 0.006 | 1,500 | none | 166/1726 (9.6%) | 96.4% (92.3-98.3) | 0.75% | 61 | 4 | 0 (0 of 260 legs) | 1,500 | 4,343 | 100.0% of 53 |
+| every order fills, entry cash rule | 15 | 0.004 | 980 | none | 128/1726 (7.4%) | 96.1% (91.2-98.3) | 1.03% | 46 | 4 | 0 (0 of 200 legs) | 980 | 2,684 | 100.0% of 40 |
+| every order fills, entry cash rule | 15 | 0.01 | 980 | none | 228/1726 (13.2%) | 90.4% (85.8-93.5) | 0.79% | 83 | 46 | 0 (0 of 373 legs) | 980 | 5,674 | 100.0% of 79 |
+| every order fills, entry cash rule + today's grant 24 h cap | 15 | 0.006 | 980 | 200 | 41/1726 (2.4%) | 63.4% (48.1-76.4) | 4.42% | 24 | 26 | 0 (0 of 55 legs) | 231 | 200 | 100.0% of 7 |
+| measured fills, min(VWAP, ask) (today's code) | 15 | 0.006 | 980 | none | 156/1726 (9.0%) | 91.0% (85.5-94.6) | 0.99% | 58 | 20 | 17 (22 of 258 legs) | 980 | 3,976 | 72.4% of 58 |
+| measured fills, min(VWAP, ask) (today's code) | 15 | 0.006 | 1,500 | none | 161/1726 (9.3%) | 91.3% (85.9-94.7) | 0.82% | 61 | 5 | 17 (19 of 255 legs) | 1,500 | 4,297 | 79.2% of 53 |
+| measured fills, post-only min(VWAP, ask - tick) | 15 | 0.006 | 980 | none | 151/1726 (8.7%) | 90.1% (84.3-93.9) | 1.37% | 58 | 15 | 23 (37 of 248 legs) | 980 | 3,867 | 65.5% of 55 |
+| measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.006 | 980 | none | 156/1726 (9.0%) | 95.5% (91.0-97.8) | 0.98% | 58 | 20 | 10 (11 of 258 legs) | 980 | 3,980 | 91.4% of 58 |
+| measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.006 | 1,500 | none | 161/1726 (9.3%) | 95.0% (90.5-97.5) | 0.82% | 61 | 5 | 11 (11 of 255 legs) | 1,500 | 4,297 | 94.3% of 53 |
+| every order fills, entry cash rule | 15 | 0.015 | 3,000 | none | 322/1726 (18.7%) | 96.6% (94.0-98.1) | 0.42% | 119 | 15 | 0 (0 of 538 legs) | 3,000 | 12,647 | 100.0% of 112 |
+| measured fills, min(VWAP, ask) (today's code) | 15 | 0.015 | 3,000 | none | 320/1726 (18.5%) | 93.8% (90.5-95.9) | 0.43% | 119 | 15 | 28 (29 of 533 legs) | 3,000 | 11,441 | 90.0% of 110 |
+| measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.015 | 3,000 | none | 320/1726 (18.5%) | 95.0% (92.0-96.9) | 0.43% | 119 | 16 | 24 (25 of 533 legs) | 3,000 | 12,567 | 93.6% of 110 |
+| replay-1 gate, every order fills | 60 | 0.006 | 980 | none | 100/1726 (5.8%) | 95.0% (88.8-97.8) | 0.74% | 17 | 15 | 0 (0 of 183 legs) | 980 | 2,501 | 100.0% of 57 |
+| replay-1 gate, measured fills, min(VWAP, ask) | 60 | 0.006 | 980 | none | 101/1726 (5.9%) | 77.2% (68.1-84.3) | 1.48% | 18 | 12 | 32 (39 of 189 legs) | 980 | 2,733 | 51.6% of 62 |
+
+# k 0.006 cash $980 hold-off 15: late-leg miss markets 58 of 161 (93.1% of them within 10%); cash waits 235; orders/hour at a $10 per-order cap p90 74 max 188; legs held at entry p50 1 max 6; orders at entry p50 2 max 42
+
+## correlated one-sided fills, Monte Carlo sensitivity (k 0.006, cash $980, hold-off 15; 100 seeds; mean [p10, p90])
+| fill model | entered | within 10% of entered | median abs gap | both legs filled | KPI of eligible |
+|---|---:|---:|---:|---:|---:|
+| RN1-sample calibrated r=0.29 w=0.29 (r is a lower bound) | 160 [158, 162] | 76.1 [73.0, 79.5]% | 2.10 [1.74, 2.66]% | 40.2 [32.1, 48.3]% | 7.08 [6.72, 7.42]% |
+| r=0.50 | 161 [158, 162] | 81.9 [78.8, 85.1]% | 1.53 [1.30, 1.76]% | 56.8 [48.3, 65.5]% | 7.62 [7.30, 7.94]% |
+| r=0.80 | 161 [159, 162] | 90.1 [87.0, 92.6]% | 1.05 [0.97, 1.15]% | 81.8 [75.9, 87.9]% | 8.40 [8.17, 8.63]% |
+| r=0.95 | 161 [160, 162] | 95.2 [93.8, 96.3]% | 0.87 [0.82, 0.96]% | 95.6 [91.4, 98.3]% | 8.88 [8.75, 9.04]% |

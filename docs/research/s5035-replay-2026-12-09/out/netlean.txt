@@ -1,0 +1,2 @@
+all eligible RN1 markets: n=1716  net lean median |gap| 0.0%  within 10% 72.4%  | gross legs: 0.0% and 100% by construction
+markets the flagship entered: n=167  net lean median |gap| 17.9%  within 10% 33.5%  | gross legs: 0.0% and 100% by construction
