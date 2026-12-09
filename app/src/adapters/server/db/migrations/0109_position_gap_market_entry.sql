@@ -1,0 +1,4 @@
+ALTER TABLE "poly_position_gap_cohorts" DROP CONSTRAINT "poly_position_gap_cohorts_source_kind_check";--> statement-breakpoint
+ALTER TABLE "poly_copy_trade_targets" ADD COLUMN "mirror_position_gap_ratio" numeric(20, 12);--> statement-breakpoint
+ALTER TABLE "poly_copy_trade_targets" ADD CONSTRAINT "poly_copy_trade_targets_position_gap_ratio_positive" CHECK ("poly_copy_trade_targets"."mirror_position_gap_ratio" IS NULL OR "poly_copy_trade_targets"."mirror_position_gap_ratio" > 0);--> statement-breakpoint
+ALTER TABLE "poly_position_gap_cohorts" ADD CONSTRAINT "poly_position_gap_cohorts_source_kind_check" CHECK ("poly_position_gap_cohorts"."source_kind" IN ('activation','target_buy','config_increase','market_entry'));

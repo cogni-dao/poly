@@ -93,3 +93,22 @@ export function effectivePositionGapBudget(params: {
 		overallocated,
 	};
 }
+
+/**
+ * story.5035 (`position-gap-v3/market-entry-v1`): the Position-gap actor no
+ * longer prorates a budget. Its only remaining capital-config check is this
+ * one: exactly one Position-gap target per account (holdings are not yet
+ * attributable per target) and a configured positive ratio `k`.
+ */
+export function positionGapAssignmentValid(params: {
+	ratio: number | null;
+	group: PositionGapBudgetGroup;
+}): boolean {
+	return (
+		params.ratio !== null &&
+		Number.isFinite(params.ratio) &&
+		params.ratio > 0 &&
+		Number.isInteger(params.group.positionGapTargetCount) &&
+		params.group.positionGapTargetCount === 1
+	);
+}

@@ -29,7 +29,7 @@ import { planMirrorFromFill } from "./plan-mirror";
 import { planPositionGapBook } from "./position-gap-v3/batch-plan";
 import {
 	joinPositionGapInput,
-	POSITION_GAP_INPUT_CONTRACT_V3,
+	POSITION_GAP_INPUT_CONTRACT_V4,
 	splitPositionGapInput,
 } from "./position-gap-v3/input-split";
 import type {
@@ -166,10 +166,15 @@ const FillAlgorithmConfigSchema = MirrorTargetConfigSchema.pick({
 
 export type FillAlgorithmConfig = z.infer<typeof FillAlgorithmConfigSchema>;
 
+/**
+ * `position-gap-config-v2` (story.5035): the ratio `k` is configured, never
+ * derived from NAV or target wealth. It applies to markets entered later.
+ */
 const PositionGapConfigSchema = z
 	.object({
 		config_revision: z.string().min(1),
-		configured_budget_usdc: z.number().positive().nullable(),
+		ratio: z.number().positive().finite(),
+		market_gate_floor_multiple: z.number().min(1).finite(),
 	})
 	.strict();
 
@@ -195,6 +200,9 @@ function positionGapInputParser(
 	const candidate = value as Partial<PositionGapBookInputV1>;
 	if (
 		typeof candidate.nowMs !== "number" ||
+		typeof candidate.ratio !== "number" ||
+		typeof candidate.marketGateFloorMultiple !== "number" ||
+		!Array.isArray(candidate.enteredMarkets) ||
 		!candidate.snapshot ||
 		candidate.snapshot.complete !== true ||
 		!Array.isArray(candidate.venues) ||
@@ -316,7 +324,22 @@ function fillDecision(
 
 function positionGapDecision(
 	input: PositionGapBookInputV1,
+	config: PositionGapAlgorithmConfig,
 ): CanonicalAlgorithmDecision {
+	// The planner reads the ratio and floor multiple from its input so a replay
+	// is self-contained; the config hash binds them, so they must agree.
+	if (
+		input.ratio !== config.ratio ||
+		input.marketGateFloorMultiple !== config.market_gate_floor_multiple
+	) {
+		return {
+			status: "blocked",
+			reason: "invalid_input",
+			orders: [],
+			cancellations: [],
+			diagnostics: {},
+		};
+	}
 	const plan: PositionGapBookPlanV1 = planPositionGapBook(input);
 	return {
 		status:
@@ -352,6 +375,7 @@ function positionGapDecision(
 			snapshot_id: plan.snapshotId,
 			planned_order_count: plan.intents.length,
 			planned_cancellation_count: plan.cancellations.length,
+			entered_market_count: plan.entries.length,
 			source_plan: plan,
 		},
 	};
@@ -393,9 +417,10 @@ const positionGapDefinition: AlgorithmDefinition<
 	PositionGapAlgorithmConfig
 > = Object.freeze({
 	algorithmId: "poly.copy-mirror.position-gap",
-	codeVersion: "position-gap-v3/book-plan-v1",
-	inputContractVersion: POSITION_GAP_INPUT_CONTRACT_V3,
-	configSchemaVersion: "position-gap-config-v1",
+	// story.5035: gross legs, configured ratio, market entry gate.
+	codeVersion: "position-gap-v3/market-entry-v1",
+	inputContractVersion: POSITION_GAP_INPUT_CONTRACT_V4,
+	configSchemaVersion: "position-gap-config-v2",
 	parseInput: positionGapInputParser,
 	parseConfig: schemaParser(PositionGapConfigSchema),
 	decide: positionGapDecision,

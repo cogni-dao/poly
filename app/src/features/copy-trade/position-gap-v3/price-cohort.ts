@@ -7,7 +7,11 @@ export type StrictBuyLimitResult =
 	| Readonly<{ ok: true; price: number }>
 	| Readonly<{ ok: false; reason: "invalid_price" | "invalid_tick" }>;
 
-/** Tick-floor a strict BUY cap. This never rounds into adverse price. */
+/**
+ * Strict BUY limit (story.5035): `min(benchmark, bestAsk − tick)`, tick-floored.
+ * A BUY rests at or below the target's price and never pays the ask; with no
+ * ask quote the limit is the benchmark. This never rounds into adverse price.
+ */
 export function strictBuyLimitPrice(params: {
 	targetVwap: number;
 	bestAsk: number | null;
@@ -34,7 +38,8 @@ export function strictBuyLimitPrice(params: {
 	}
 
 	const scale = Math.round(1 / tickSize);
-	const sourcePrice = Math.min(targetVwap, bestAsk ?? targetVwap);
+	const sourcePrice =
+		bestAsk === null ? targetVwap : Math.min(targetVwap, bestAsk - tickSize);
 	const flooredTicks = Math.floor((sourcePrice + POSITION_GAP_EPSILON) * scale);
 	if (flooredTicks < 1 || flooredTicks >= scale) {
 		return { ok: false, reason: "invalid_price" };
