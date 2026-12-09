@@ -1,4 +1,4 @@
-# story.5035 replay evidence (frozen 2026-12-09, revised at design review 3)
+# story.5035 replay evidence (frozen 2026-12-09, revised at design reviews 3 and 4)
 
 Replay of the Position-gap market-entry design for [story.5035](https://poly.cognidao.org/work/items/story.5035).
 Design atoms: `mirror-position-gap` and `position-gap-market-entry` (knowledge inbox
@@ -44,11 +44,41 @@ python3 -I netlean.py > out/netlean.txt
 python3 -I replay3.py week1 > out/replay3-week1.txt; python3 -I replay3.py week2 > out/replay3-week2.txt   # replay 3 (design review 3)
 python3 -I table3.py > out/replay3-table.md
 python3 -I realpath_probe.py week1 > out/realpath-week1.txt                # rejected probe, see below
+python3 -I replay4.py week1 > out/replay4-week1.txt; python3 -I replay4.py week2 > out/replay4-week2.txt   # replay 4 (design review 4)
+cat data/delay/wallets.txt | xargs -L 1 sh -c 'python3 -I delay_test.py $0 $1'; python3 -I delay_table.py > out/delay-table.md
 ```
 
 `conds.py` lists the conditions of every market the gate can enter at k 0.004-0.015 and hold-off 0/15/60 min.
 
-## Replay 3 (design review 3): every order priced — the headline
+## Replay 4 (design review 4): the headline
+
+`replay4.py` keeps replay 3 and fixes what review 3 found:
+- Follow fills calibrated on RN1's real sampled fills: a limit at the real fill price, placed 30 s later, fills if a later
+  print crosses it before the close (queue ignored, optimistic). Losing legs fill 99.4% / 100%; winning legs 73.6% / 75.6%.
+  A take-at-ask follow pays the measured premium (+1.9c / +2.3c on winners) plus the 1.48% fee.
+- Cash moves with realized P&L (payout returns at the market's finish), and orders above the $10 per-order cap go out as
+  $10 chunks that must each fill.
+
+$980, k 0.006, hold-off 0, 5 seeds (week 1 / week 2):
+
+| catch-up / follow | entered | within 10% | median gap | RN1 return | our return after fees | P&L after fees |
+|---|---:|---:|---:|---:|---:|---:|
+| min(VWAP, ask) / rest at RN1's price | 64 / 176 | 51.3% / 55.1% | 10.0 / 8.3% | −3.7 / +1.3% | −18.6 / −5.0% | −$979 / −$658 |
+| min(VWAP, ask) / take at the ask | 98 / 200 | 60.2% / 75.5% | 5.5 / 5.3% | −5.4 / +0.9% | −11.5 / −2.2% | −$979 / −$476 |
+| upper bound: every fill at RN1's prices | 94 / 222 | 84.0% / 87.4% | 2.0 / 1.1% | −7.0 / +1.0% | −9.7 / +0.9% | −$980 / +$237 |
+
+A delayed copy of RN1 loses at $980 in both weeks with either rule. Full rows: `out/replay4-week*.txt`.
+
+## Target delay test (design review 4)
+
+`delay_test.py <wallet> <label>` copies every BUY of one wallet 60 s after its real fill with $980 of peak capital and
+holds to settlement (take at the ask, or rest at the target's price). Wallets: top 10 by 30-day profit on
+`/v2/leaderboard` with volume ≥ $100k (`data/delay/leaderboard-month.json`, `data/delay/wallets.txt`) plus RN1.
+Inputs under `data/delay/` are pinned in `out/delay-inputs.sha256`. Ranked table: `out/delay-table.md`
+(`delay_table.py`). Pass (≥ 30 markets, ≥ 80% within 10%, positive return after fees): keeptheblueflagflyinghigh
+(+12.4%, +$435) and fantasy7788 (+6.8%, +$332). RN1 fails (−20.4%, −$670).
+
+## Replay 3 (design review 3): catch-ups priced; follow buys still at RN1's price (superseded by replay 4)
 
 Review 2 found that replay 2 booked every filled order at RN1's VWAP. `replay3.py` prices them:
 
@@ -65,10 +95,10 @@ Headline (full grid in `out/replay3-table.md`; week 1 / week 2):
 
 | cash $ | k | hold-off | catch-up rule | entered | within 10% | median abs gap | peak 24 h spend $ |
 |---:|---:|---:|---|---:|---:|---:|---:|
-| 980 | 0.006 | 0 | post-only, rest at RN1 VWAP (chosen) | 186 / 206 | 84.9% / 83.5% | 2.37% / 1.69% | 4,586 / 6,888 |
+| 980 | 0.006 | 0 | post-only, rest at RN1 VWAP | 186 / 206 | 84.9% / 83.5% | 2.37% / 1.69% | 4,586 / 6,888 |
 | 980 | 0.006 | 0 | take at the ask | 192 / 214 | 72.4% / 73.8% | 4.80% / 4.41% | |
 | 980 | 0.006 | 15 | post-only, rest at RN1 VWAP | 152 / 163 | 76.3% / 71.2% | 3.11% / 3.94% | |
-| 3,000 | 0.015 | 0 | post-only, rest at RN1 VWAP (chosen) | 350 / 362 | 86.6% / 89.8% | 1.31% / 0.74% | 16,730 / 22,135 |
+| 3,000 | 0.015 | 0 | post-only, rest at RN1 VWAP | 350 / 362 | 86.6% / 89.8% | 1.31% / 0.74% | 16,730 / 22,135 |
 | 3,000 | 0.015 | 0 | take at the ask | 378 / 373 | 74.6% / 85.8% | 4.23% / 3.56% | |
 | 3,000 | 0.015 | 0 | upper bound: at RN1's prices | 377 / 377 | 93.6% / 93.9% | 0.51% / 0.40% | |
 

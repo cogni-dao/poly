@@ -1,0 +1,16 @@
+{
+ "wallet": "0xcb8deb73fbdd20b366d51c91e6e2c80365368d08",
+ "label": "pleaseletmealone",
+ "trades": 8500,
+ "span_days": 8.31,
+ "markets_picked": 14,
+ "markets_eligible": 0,
+ "rules": {
+  "take": {
+   "entered": 0
+  },
+  "rest": {
+   "entered": 0
+  }
+ }
+}

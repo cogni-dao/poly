@@ -1,0 +1,12 @@
+# replay4 week2: eligible 1692; follow-fill calibration on RN1's sampled fills (30 s latency, to close): lose legs n 231 fill 100.0% take premium +1.3c; win legs n 271 fill 75.6% take premium +2.3c
+# 5 seeds, mean [min, max]; hold-off 0; cash shrinks with losses; $10 per-order chunks
+| cash $ | k | catch-up | follow | entered | within 10% | median abs gap | RN1 return | our return after fees | P&L $ after fees | P&L $ before fees | goal KPI of eligible | cash at end $ |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 980 | 0.006 | min(VWAP, ask) (default) | rest at RN1's fill price (calibrated) | 176 | 55.1 [52.0, 59.7]% | 8.28 [7.30, 9.48]% | +1.32% | -5.02 [-5.77, -4.61]% | -658 [-672, -630] | -651 [-666, -623] | 5.7 [5.0, 6.6]% | 322 [308, 350] |
+| 980 | 0.006 | min(VWAP, ask) | take at the ask | 200 | 75.5 [75.5, 75.5]% | 5.28 [5.28, 5.28]% | +0.94% | -2.17 [-2.17, -2.17]% | -476 [-476, -476] | -170 [-170, -170] | 8.9 [8.9, 8.9]% | 504 [504, 504] |
+| 980 | 0.006 | post-only at min(VWAP, bid) | rest (calibrated) | 173 | 53.8 [49.4, 57.2]% | 8.83 [7.53, 10.40]% | +1.01% | -5.17 [-5.92, -4.77]% | -701 [-750, -654] | -701 [-750, -654] | 5.5 [4.7, 6.1]% | 279 [230, 326] |
+| 980 | 0.006 | take at the ask | take at the ask | 203 | 65.0 [65.0, 65.0]% | 6.40 [6.40, 6.40]% | +1.05% | -2.23 [-2.23, -2.23]% | -489 [-489, -489] | -170 [-170, -170] | 7.8 [7.8, 7.8]% | 491 [491, 491] |
+| 3,000 | 0.015 | min(VWAP, ask) | rest (calibrated) | 259 | 62.6 [59.2, 64.8]% | 5.58 [5.09, 6.32]% | +1.35% | -7.41 [-8.58, -5.81]% | -2,529 [-2,590, -2,347] | -2,518 [-2,579, -2,335] | 9.6 [7.8, 10.3]% | 471 [410, 653] |
+| 3,000 | 0.015 | min(VWAP, ask) | take at the ask | 336 | 81.8 [81.8, 81.8]% | 4.66 [4.66, 4.66]% | +1.31% | -2.84 [-2.84, -2.84]% | -1,881 [-1,881, -1,881] | -960 [-960, -960] | 16.3 [16.3, 16.3]% | 1,119 [1,119, 1,119] |
+| 980 | 0.006 | upper bound: everything at RN1's prices | | 222 | 87.4% | 1.14% | +0.99% | +0.87% | +237 | +237 | 11.5% | 1,217 |
+| 3,000 | 0.015 | upper bound: everything at RN1's prices | | 386 | 95.9% | 0.34% | +1.08% | +1.39% | +1,239 | +1,239 | 21.9% | 4,239 |
