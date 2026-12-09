@@ -20,8 +20,9 @@
  *   - AGE_PLUS_NOT_EXISTS: the eligible set is defined by age and `NOT EXISTS`, so no cursor
  *     is needed and a re-run is idempotent. Fills/decisions have no FK to snapshots; the 48h
  *     age is the guard against a fresh reference.
- *   - RUNS_BEFORE_SNAPSHOTS: deleting runs first releases their snapshots (runs -> snapshots
- *     is `ON DELETE RESTRICT`).
+ *   - RUNS_WITH_THEIR_SNAPSHOTS: an hour batch deletes a deletable snapshot's expired runs first, in
+ *     the same transaction (runs -> snapshots is `ON DELETE RESTRICT`); the null-snapshot run pass
+ *     runs after the hour batches.
  *   - BOUNDED_TICK: at most 2,000 runs and 200 snapshots per tick, 500 runs / 50 snapshots per
  *     statement, each in its own short transaction under `SET LOCAL statement_timeout` of 5s;
  *     a tick stops at a 20s deadline and yields to the event loop between batches. Bounds the
@@ -35,10 +36,13 @@
  *   - INDEXES_OR_NO_PROBE: the `NOT EXISTS` probes need five indexes built CONCURRENTLY by the
  *     hydration-index sidecar; a tick that finds one missing or invalid logs
  *     `poly.db_retention.skipped` and probes nothing.
- *   - MODE_IS_CODE: candidate-a and preview delete; every other environment (production
- *     included) runs `dry_run` and logs eligible rows and exact bytes by algorithm, kept rows by
- *     reason and `max_wal_size`. Production delete is a reviewed code change after a human
- *     approves those numbers.
+ *   - MODE_IS_CODE: candidate-a, preview and production delete (production approved by the CEO
+ *     2026-12-09 on the measured dry-run numbers); every other environment runs `dry_run` and
+ *     logs eligible rows and exact bytes by algorithm, kept rows by reason and `max_wal_size`.
+ *     Reverting the production term is the stop path.
+ *   - BYTES_FIRST: a delete tick lists accounts and runs the snapshot hour batches first (at most
+ *     75% of the 20s deadline), then discovers run targets and runs the null-snapshot run pass
+ *     with the time left, so a slow database cannot starve the snapshot deletes (bug.5107).
  *   - DELETE_RECHECKS_IN_STATEMENT: every delete statement re-checks the full NOT EXISTS
  *     predicate on the row it deletes, in the same statement as the candidate scan. That sees
  *     references committed before the statement began; a fill or decision committed during it
@@ -126,7 +130,9 @@ export type RetentionMode = "delete" | "dry_run";
 export function retentionModeFor(
 	deployEnvironment: string | undefined,
 ): RetentionMode {
-	return deployEnvironment === "candidate-a" || deployEnvironment === "preview"
+	return deployEnvironment === "candidate-a" ||
+		deployEnvironment === "preview" ||
+		deployEnvironment === "production"
 		? "delete"
 		: "dry_run";
 }
@@ -901,6 +907,8 @@ export interface SampleCursors {
 	resetAtMs: number;
 }
 export const SAMPLE_HOUR_FAILURES = 3;
+/** The hour batches take at most this share of the delete tick; the run pass gets the rest. */
+export const HOUR_PHASE_SHARE = 0.75;
 export const SAMPLE_CURSOR_RESET_MS = 24 * 60 * 60 * 1000;
 export function newSampleCursors(nowMs: number): SampleCursors {
 	return { positions: new Map(), failures: new Map(), resetAtMs: nowMs };
@@ -1051,40 +1059,14 @@ export async function pruneUnreferencedPositionGapLineage(
 			return result;
 		}
 
-		const targets = await deps.store.runTargets();
+		// Byte-heavy work first (bug.5107): the hour batches need only the account list, so a slow
+		// database cannot spend the tick on target discovery and the null-snapshot run pass before
+		// any snapshot is deleted. The hour phase stops at 75% of the deadline and leaves the rest
+		// for the run pass, so neither starves the other.
 		const accounts = await deps.store.snapshotAccounts();
 		result.phaseMs.discovery = now() - discoveryStart;
-		result.targetsSeen = targets.length;
 		result.accountsSeen = accounts.length;
-
-		let runsLeft = deps.runsPerTick ?? RUNS_PER_TICK;
-		let activeTargets = targets;
-		while (runsLeft > 0 && activeTargets.length > 0 && !pastDeadline()) {
-			const next: RunTarget[] = [];
-			for (const target of activeTargets) {
-				if (runsLeft <= 0 || pastDeadline()) break;
-				const limit = Math.min(RUN_BATCH_LIMIT, runsLeft);
-				let deleted = 0;
-				const stmtStart = now();
-				const ok = await unit(
-					() => deps.store.pruneRuns(target, limit),
-					(n) => {
-						deleted = n;
-					},
-				);
-				result.phaseMs.runs += now() - stmtStart;
-				result.runStatements += 1;
-				if (deleted > 0) {
-					result.runsDeleted += deleted;
-					result.batches += 1;
-					runsLeft -= deleted;
-					await yieldToEventLoop();
-				}
-				// A full batch means more may remain for this target.
-				if (ok && deleted >= limit) next.push(target);
-			}
-			activeTargets = next;
-		}
+		const hourPhaseOver = () => now() - startedAt >= deadlineMs * HOUR_PHASE_SHARE;
 
 		// Replay-sample hour batches. Each account walks UTC hours oldest first from an in-memory
 		// cursor that skips kept rows; the cursor resets daily so a sample that reaches 90 days is seen.
@@ -1096,10 +1078,15 @@ export async function pruneUnreferencedPositionGapLineage(
 		}
 		let snapshotsLeft = deps.snapshotsPerTick ?? SNAPSHOTS_PER_TICK;
 		let activeAccounts = accounts;
-		while (snapshotsLeft > 0 && activeAccounts.length > 0 && !pastDeadline()) {
+		while (
+			snapshotsLeft > 0 &&
+			activeAccounts.length > 0 &&
+			!hourPhaseOver() &&
+			!pastDeadline()
+		) {
 			const next: string[] = [];
 			for (const account of activeAccounts) {
-				if (snapshotsLeft <= 0 || pastDeadline()) break;
+				if (snapshotsLeft <= 0 || hourPhaseOver() || pastDeadline()) break;
 				const limit = Math.min(SNAPSHOT_BATCH_LIMIT, snapshotsLeft);
 				const after = cursors.positions.get(account) ?? BEGINNING;
 				// An hour that failed three times in a row is skipped, so it cannot starve the account.
@@ -1139,8 +1126,43 @@ export async function pruneUnreferencedPositionGapLineage(
 			}
 			activeAccounts = next;
 		}
+		// Runs with no snapshot: the small leftover pass, with whatever time is left.
+		const targetStart = now();
+		const targets = pastDeadline() ? [] : await deps.store.runTargets();
+		result.phaseMs.discovery += now() - targetStart;
+		result.targetsSeen = targets.length;
+
+		let runsLeft = deps.runsPerTick ?? RUNS_PER_TICK;
+		let activeTargets = targets;
+		while (runsLeft > 0 && activeTargets.length > 0 && !pastDeadline()) {
+			const next: RunTarget[] = [];
+			for (const target of activeTargets) {
+				if (runsLeft <= 0 || pastDeadline()) break;
+				const limit = Math.min(RUN_BATCH_LIMIT, runsLeft);
+				let deleted = 0;
+				const stmtStart = now();
+				const ok = await unit(
+					() => deps.store.pruneRuns(target, limit),
+					(n) => {
+						deleted = n;
+					},
+				);
+				result.phaseMs.runs += now() - stmtStart;
+				result.runStatements += 1;
+				if (deleted > 0) {
+					result.runsDeleted += deleted;
+					result.batches += 1;
+					runsLeft -= deleted;
+					await yieldToEventLoop();
+				}
+				// A full batch means more may remain for this target.
+				if (ok && deleted >= limit) next.push(target);
+			}
+			activeTargets = next;
+		}
+
 	} catch (err: unknown) {
-		// The discovery statements (indexes, targets, accounts) failed; nothing was deleted.
+		// A discovery statement (indexes, accounts or run targets) failed; earlier deletes stand.
 		result.failures += 1;
 		result.failedCode ??= retentionErrorCode(err);
 	} finally {

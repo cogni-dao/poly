@@ -8,9 +8,11 @@
  *   deadline, failure containment, dry-run accounting, events, and timer lifecycle.
  * Scope: No real Postgres (the component test owns the SQL semantics). Fake timers.
  * Invariants:
- *   - MODE_IS_CODE: only candidate-a and preview delete; production and unknown dry-run.
+ *   - MODE_IS_CODE: candidate-a, preview and production delete; unknown environments dry-run.
+ *   - BYTES_FIRST: a delete tick runs snapshot hour batches before run-target discovery and the
+ *     null-snapshot run pass, and the hour phase stops at 75% of the deadline.
  *   - INDEXES_OR_NO_PROBE: a missing index logs `poly.db_retention.skipped` and touches nothing.
- *   - RUNS_BEFORE_SNAPSHOTS: every run batch precedes the first snapshot batch.
+ *   - RUNS_WITH_THEIR_SNAPSHOTS: the hour batch deletes a snapshot's runs with it; null-snapshot runs go last.
  *   - TICK_CAPS: a tick deletes at most 2,000 runs and 200 snapshots; a statement at most 500/50.
  *   - DEADLINE_STOPS_TICK: a tick past its deadline stops and reports `hit_deadline`.
  *   - UNIT_FAILURE_IS_CONTAINED: a failed target does not stop other targets; 23503 is a skip.
@@ -208,10 +210,10 @@ function fakeLogger() {
 }
 
 describe("retention mode", () => {
-	it("deletes only on candidate-a and preview; production and anything else dry-runs", () => {
+	it("deletes on candidate-a, preview and production; anything else dry-runs", () => {
 		expect(retentionModeFor("candidate-a")).toBe("delete");
 		expect(retentionModeFor("preview")).toBe("delete");
-		expect(retentionModeFor("production")).toBe("dry_run");
+		expect(retentionModeFor("production")).toBe("delete");
 		expect(retentionModeFor("local")).toBe("dry_run");
 		expect(retentionModeFor(undefined)).toBe("dry_run");
 	});
@@ -416,7 +418,7 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		expect(calls).toEqual(["missingIndexes"]);
 	});
 
-	it("drains null-snapshot runs, then replay-sample hour batches no larger than the statement limits", async () => {
+	it("drains replay-sample hour batches first, then null-snapshot runs, in batches no larger than the statement limits", async () => {
 		const { store, calls } = fakeStore({
 			runBacklog: { t1: 1_200 },
 			snapshotBacklog: { "acct-a": 120 },
@@ -435,15 +437,22 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		});
 		const prunes = calls.filter((c) => c.startsWith("prune"));
 		expect(prunes).toEqual([
-			"pruneRuns:t1:500",
-			"pruneRuns:t1:500",
-			"pruneRuns:t1:500",
 			"pruneSampleHour:acct-a:50",
 			"pruneSampleHour:acct-a:50",
 			"pruneSampleHour:acct-a:50",
 			// The last hour batch ended short, so one more call finds no hour left.
 			"pruneSampleHour:acct-a:50",
+			"pruneRuns:t1:500",
+			"pruneRuns:t1:500",
+			"pruneRuns:t1:500",
 		]);
+		// Accounts first, run targets only after the hour phase.
+		expect(calls.indexOf("snapshotAccounts")).toBeLessThan(
+			calls.indexOf("pruneSampleHour:acct-a:50"),
+		);
+		expect(calls.indexOf("runTargets")).toBeGreaterThan(
+			calls.lastIndexOf("pruneSampleHour:acct-a:50"),
+		);
 	});
 
 	it("caps a tick at 2,000 runs and 200 snapshots however large the backlog", async () => {
@@ -502,7 +511,40 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		// t=0, 8s, 16s batches; t=24s >= 20s deadline.
 		expect(result.hitDeadline).toBe(true);
 		expect(result.runsDeleted).toBe(1_500);
-		expect(calls.some((c) => c.startsWith("pruneSampleHour"))).toBe(false);
+		// The hour phase ran first (and found nothing); the run pass used the rest of the tick.
+		expect(calls.some((c) => c.startsWith("pruneSampleHour"))).toBe(true);
+	});
+
+	it("on a slow database the hour batches still run first and the run pass still gets the tick's last quarter", async () => {
+		const { store, calls } = fakeStore({
+			runBacklog: { t1: 50_000 },
+			snapshotBacklog: { "acct-a": 50_000 },
+		});
+		let clock = 0;
+		const slow = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
+			async (...a: A) => {
+				clock += 3_000;
+				return fn(...a);
+			};
+		store.pruneSampleHour = slow(store.pruneSampleHour);
+		store.pruneRuns = slow(store.pruneRuns);
+		store.runTargets = slow(store.runTargets);
+		store.snapshotAccounts = slow(store.snapshotAccounts);
+		const result = await pruneUnreferencedPositionGapLineage({
+			store,
+			mode: "delete",
+			now: () => clock,
+			yieldToEventLoop: noYield,
+		});
+		const hour = calls.filter((c) => c.startsWith("pruneSampleHour")).length;
+		const runs = calls.filter((c) => c.startsWith("pruneRuns")).length;
+		// 3s statements: accounts, hour batches until 75% of 20s = 15s, then targets and one run batch.
+		expect(hour).toBeGreaterThanOrEqual(2);
+		expect(runs).toBeGreaterThanOrEqual(1);
+		expect(calls.indexOf("runTargets")).toBeGreaterThan(
+			calls.lastIndexOf("pruneSampleHour:acct-a:50"),
+		);
+		expect(result.snapshotsDeleted).toBeGreaterThan(0);
 	});
 
 	it("drops a failed target but keeps draining the others", async () => {

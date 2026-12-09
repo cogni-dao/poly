@@ -3,7 +3,7 @@
 
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
- * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@1`, `poly.market-delta@2`, `poly.db-storage@1`).
+ * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.db-storage@1`).
  * Scope: Composition only; no measurement logic lives here.
  * Invariants: Observations are scoped to this node's id and deploy environment; the HTTP route and core__goal_progress share one goal-progress reader.
  * Side-effects: none (factories only)
@@ -21,10 +21,7 @@ import type { Sql } from "postgres";
 import type { MetricsQueryPort } from "@/ports";
 import { getNodeId } from "@/shared/config";
 import { createDbStorageCalculator } from "./db-storage-calculator";
-import {
-  createMarketDeltaCalculator,
-  createMarketDeltaV2Calculator,
-} from "./market-delta-calculator";
+import { createMarketDeltaV2Calculator } from "./market-delta-calculator";
 import type { MarketDeltaAggregateReader } from "./market-delta-node-ai-reader";
 import { createWalletPnlCalculator } from "./wallet-pnl-calculator";
 
@@ -50,7 +47,6 @@ export function createGoalMetrics(deps: {
     // source this node owns or public data; none reads private connection data.
     nodeCalculators: [
       createWalletPnlCalculator(),
-      createMarketDeltaCalculator(),
       ...(marketDeltaReader
         ? [createMarketDeltaV2Calculator({ read: marketDeltaReader })]
         : []),
