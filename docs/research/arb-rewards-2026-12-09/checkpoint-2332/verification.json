@@ -2,7 +2,7 @@
   "at": "2026-12-09T23:33:10.391Z",
   "status": "passed",
   "command": "node restore-all.mjs --verify-only",
-  "exactRpcBodies": 529,
+  "exactRpcBodies": 520,
   "gammaPages": 7,
   "checkpoints": [
     "checkpoint-2308",
@@ -11,5 +11,8 @@
   ],
   "rewardCheck": "reduce-rewards.mjs compressed-input result SHA256 equals previously frozen result",
   "completeUniverse": false,
-  "profitOutcomeEvaluated": false
+  "profitOutcomeEvaluated": false,
+  "exactResponseBodies": 529,
+  "clobResponseBodies": 9,
+  "classificationCorrection": "Previous 529 RPC label counted nine CLOB reward responses; all byte checks unchanged."
 }
