@@ -222,14 +222,6 @@ export interface MarketDeltaStore {
 	listPairs(): Promise<readonly MarketDeltaPair[]>;
 	/** Start time of the newest run of any wallet; null when there is none. */
 	newestRunStartedAtMs(): Promise<number | null>;
-	/**
-	 * The resume state of one wallet's one-time CLOSED backfill: the reason text of the newest
-	 * run that is complete or carries a `backfill_` reason (`backfill_pending:<cursor>` while it
-	 * runs, `backfill_done:<why not complete>` once it finished). Other runs are ignored.
-	 */
-	latestBackfillMarker(
-		walletAddress: string,
-	): Promise<{ complete: boolean; reason: string | null } | null>;
 	/** Write the run row before the walk: complete=false, reason `running`, no end time. */
 	openRun(run: RunRecord): Promise<void>;
 	/** Stored legs of one status whose `last_event_at` is inside [startSec, endSec]. */
@@ -317,7 +309,7 @@ export interface RetentionParams {
 	unresolvedLegAfterMs: number;
 	/** An old-version row expires when its updated_at is before this and the current version holds the row. */
 	supersededRowsBeforeMs: number;
-	/** Runs started before this expire, except the newest complete and newest backfill run of a wallet. */
+	/** Runs started before this expire, except the newest complete run of a wallet. */
 	runsBeforeMs: number;
 }
 
@@ -793,23 +785,6 @@ export function createDrizzleMarketDeltaStore(deps: {
 			return toMs(rows[0]?.started_at);
 		},
 
-		async latestBackfillMarker(walletAddress) {
-			const rows = rowsOf<{ complete: boolean; reason: string | null }>(
-				await inTx((tx) =>
-					tx.execute(sql`
-            SELECT complete, reason
-              FROM poly_market_delta_runs
-             WHERE wallet_address = ${walletAddress}
-               AND (complete OR reason LIKE 'backfill_%')
-             ORDER BY started_at DESC
-             LIMIT 1
-          `),
-				),
-			);
-			const row = rows[0];
-			return row ? { complete: row.complete, reason: row.reason } : null;
-		},
-
 		async openRun(run) {
 			await inTx((tx) => upsertRun(tx, run));
 		},
@@ -1201,7 +1176,7 @@ export function createDrizzleMarketDeltaStore(deps: {
             LIMIT ${p.batch}) AS doomed
          WHERE r.condition_id = doomed.condition_id
       `);
-			// Run lineage: 14 days, except what the readers and the backfill resume still need.
+			// Run lineage: 14 days, except what the freshness reading still needs.
 			counts.expiredRuns = await batchDelete(sql`
         DELETE FROM poly_market_delta_runs d
          USING (
@@ -1212,11 +1187,6 @@ export function createDrizzleMarketDeltaStore(deps: {
               AND NOT (r.complete AND NOT EXISTS (
                 SELECT 1 FROM poly_market_delta_runs n
                  WHERE n.wallet_address = r.wallet_address AND n.complete
-                   AND n.started_at > r.started_at))
-              AND NOT (coalesce(r.reason LIKE 'backfill_%', false) AND NOT EXISTS (
-                SELECT 1 FROM poly_market_delta_runs n
-                 WHERE n.wallet_address = r.wallet_address
-                   AND (n.complete OR n.reason LIKE 'backfill_%')
                    AND n.started_at > r.started_at))
             LIMIT ${p.batch}) AS doomed
          WHERE d.id = doomed.id

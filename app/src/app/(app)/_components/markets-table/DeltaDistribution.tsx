@@ -75,10 +75,29 @@ export function formatPct(value: number | null | undefined): string {
 	return value === null || value === undefined ? "—" : `${value.toFixed(1)}%`;
 }
 
+/**
+ * The honest coverage note: CLOSED history reaches back `closedCoverageDays` only. A window that
+ * starts earlier (or has no start) gets the note; a window inside it gets none.
+ */
+export function closedHistoryNote(
+	window: { start: string | null; end: string },
+	closedCoverageDays: number,
+): string | null {
+	const insideCoverage =
+		window.start !== null &&
+		Date.parse(window.end) - Date.parse(window.start) <=
+			closedCoverageDays * 86_400_000;
+	return insideCoverage
+		? null
+		: `Closed history covers ${closedCoverageDays} days`;
+}
+
 export type DeltaDistributionProps = {
 	/** The SQL aggregate over every finished market of the interval; null while loading. */
 	aggregate: PolyMarketDeltasAggregate | null | undefined;
 	freshness?: PolyAccountMarketDeltasResponse["freshness"] | undefined;
+	/** Set when the window reaches past the CLOSED walk window (`closedHistoryNote`). */
+	closedHistoryNote?: string | null | undefined;
 	/** Right-side caption, e.g. the interval. */
 	subtitle: string;
 };
@@ -86,6 +105,7 @@ export type DeltaDistributionProps = {
 export function DeltaDistribution({
 	aggregate,
 	freshness,
+	closedHistoryNote: coverageNote,
 	subtitle,
 }: DeltaDistributionProps): ReactElement {
 	const bars = (aggregate?.histogram ?? []).map((bin, index) => ({
@@ -145,9 +165,12 @@ export function DeltaDistribution({
 				<p className={HEADER_META_CLASS} role="status">
 					{freshness.status === "never_run"
 						? "Saved market deltas are still being built for this account."
-						: freshness.status === "provisional"
-							? "Provisional: older history is still loading."
-							: `Saved market deltas are stale: the newest complete run is ${Math.round((freshness.age_seconds ?? 0) / 60)} min old.`}
+						: `Saved market deltas are stale: the newest complete run is ${Math.round((freshness.age_seconds ?? 0) / 60)} min old.`}
+				</p>
+			) : null}
+			{coverageNote ? (
+				<p className={HEADER_META_CLASS} role="note">
+					{coverageNote}
 				</p>
 			) : null}
 			<ChartContainer config={CHART_CONFIG} className={CHART_WRAPPER_CLASS}>

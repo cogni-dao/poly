@@ -40,6 +40,11 @@ export const POLY_MARKET_DELTAS_THRESHOLD_PCT = 10;
 export const POLY_MARKET_DELTAS_MIN_COMPARABLE = 20;
 /** A newest complete run older than this makes the rows stale (design atom section 3). */
 export const POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS = 90 * 60;
+/**
+ * Days of CLOSED history the hourly walk reads (REDEEMABLE reads 30). A window older than this
+ * has no CLOSED legs from before the writer ran, so readers show this note and no more.
+ */
+export const POLY_MARKET_DELTAS_CLOSED_COVERAGE_DAYS = 9;
 /** The one calculator version this capability reads. */
 export const POLY_MARKET_DELTAS_CALCULATOR_VERSION = 2;
 /**
@@ -194,12 +199,8 @@ export const PolyMarketDeltaAttemptSchema = z.object({
 
 export const PolyMarketDeltasFreshnessSchema = z.object({
 	calculator_version: z.literal(POLY_MARKET_DELTAS_CALCULATOR_VERSION),
-	/**
-	 * `never_run`: some wallet has no complete run; `stale`: the oldest complete run is too old;
-	 * `provisional`: the hourly windows are whole but a wallet's one-time backfill is still pending, so
-	 * history older than the 9-day CLOSED window may be incomplete.
-	 */
-	status: z.enum(["fresh", "stale", "never_run", "provisional"]),
+	/** `never_run`: some wallet has no complete run; `stale`: the oldest complete run is too old. */
+	status: z.enum(["fresh", "stale", "never_run"]),
 	max_age_seconds: z.literal(POLY_MARKET_DELTAS_MAX_RUN_AGE_SECONDS),
 	/** Age of the OLDEST newest-complete run across the wallets in scope; null when never run. */
 	age_seconds: z.number().nonnegative().nullable(),
@@ -227,6 +228,8 @@ export const PolyAccountMarketDeltasResponseSchema = z.object({
 	/** Null when the caller sent `include_aggregate=false`. */
 	aggregate: PolyMarketDeltasAggregateSchema.nullable(),
 	freshness: PolyMarketDeltasFreshnessSchema,
+	/** The CLOSED history the rows cover, in days. A window older than this is partly uncovered. */
+	closed_coverage_days: z.literal(POLY_MARKET_DELTAS_CLOSED_COVERAGE_DAYS),
 	sources: z.object({
 		rows: z.literal("poly_market_delta_rows"),
 		legs: z.literal("poly_public_position_legs"),

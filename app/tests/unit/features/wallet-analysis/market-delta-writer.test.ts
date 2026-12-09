@@ -8,7 +8,7 @@
  * before a drop, the leg keeps counting), the stuck-event fallback read through `event_id` +
  * OPEN status, batching of Gamma newest first, the one per-condition resolution store, the
  * run row written BEFORE the walk and closed after it (also when a tick throws), a bounded
- * first run over a large book, the calculator-version rebuild, the backfill resume marker, and
+ * first run over a large book, the calculator-version rebuild, and
  * that no store call is open while an HTTP call runs.
  */
 import { describe, expect, it } from "vitest";
@@ -172,20 +172,6 @@ class FakeStore implements MarketDeltaStore {
 				? Math.max(...this.runs.map((r) => r.startedAtMs))
 				: null,
 		);
-	}
-	latestBackfillMarker(wallet: string) {
-		return this.call(() => {
-			const mine = this.runs
-				.filter(
-					(r) =>
-						r.walletAddress === wallet &&
-						(r.complete || r.reason?.startsWith("backfill_")),
-				)
-				.sort((a, b) => b.startedAtMs - a.startedAtMs);
-			return mine[0]
-				? { complete: mine[0].complete, reason: mine[0].reason }
-				: null;
-		});
 	}
 	abandonStaleRuns(beforeMs: number) {
 		return this.call(() => {
@@ -460,7 +446,7 @@ function setup() {
 				sleeps.push(ms);
 			},
 			randomId: () => `00000000-0000-4000-8000-${String(++idCounter).padStart(12, "0")}`,
-			limits: { backfillDays: 0, ...limits },
+			limits,
 		});
 	return {
 		store,
@@ -625,7 +611,7 @@ describe("market-delta writer tick", () => {
 		const ours = result.wallets.find((w) => w.wallet === O);
 		// Our walk was complete, but it has no peer: its legs are saved, its run is not complete.
 		expect(ours?.complete).toBe(false);
-		expect(ours?.reason).toBe("backfill_done:peer_walk_incomplete");
+		expect(ours?.reason).toBe("peer_walk_incomplete");
 		expect(
 			[...s.store.legs.values()].filter((l) => l.wallet === O),
 		).toHaveLength(1);
@@ -663,7 +649,7 @@ describe("market-delta writer tick", () => {
 		expect(
 			result.wallets.every(
 				(w) =>
-					!w.complete && w.reason === "backfill_done:gamma_unavailable",
+					!w.complete && w.reason === "gamma_unavailable",
 			),
 		).toBe(true);
 		expect(s.store.rows.size).toBe(0);
@@ -799,81 +785,27 @@ describe("market-delta writer tick", () => {
 		expect(s.store.rows.size).toBe(1);
 	});
 
-	it("resumes the one-time CLOSED backfill from the pending run row, 3-day slices, until 30 days", async () => {
+	it("walks only the hourly windows: a CLOSED leg older than 9 days is never read and the run is complete", async () => {
 		const s = setup();
 		s.dataApi.books.set(O, []);
-		// Target legs in three slices: 4 d ago, 14 d ago, 25 d ago (all CLOSED, market closed).
-		const rows = [4, 14, 25].map((d, i) =>
-			closedRow(T, i + 1, { last_event_at: ago(d * DAY) }),
-		);
-		s.dataApi.books.set(T, rows);
-		for (let i = 1; i <= 3; i += 1)
-			s.gamma.markets.set(COND(i), gammaMarket(i));
-		// A budget of one backfill leg per tick: each tick walks slices only until a slice has returned a leg.
-		const lim = { backfillDays: 30, backfillLegBudget: 1 };
-		await s.tick(lim);
-		let markers = s.store.runs
-			.filter((r) => r.walletAddress === T)
-			.map((r) => r.reason);
-		expect(markers.at(-1)).toMatch(/^backfill_pending:\d+$/);
-		const firstCursor = Number(markers.at(-1)?.split(":")[1]);
+		s.dataApi.books.set(T, [
+			closedRow(T, 1, { last_event_at: ago(4 * DAY) }),
+			closedRow(T, 2, { last_event_at: ago(14 * DAY) }),
+			closedRow(T, 3, { last_event_at: ago(25 * DAY) }),
+		]);
+		for (let i = 1; i <= 3; i += 1) s.gamma.markets.set(COND(i), gammaMarket(i));
+		const result = await s.tick();
+		const target = result.wallets.find((w) => w.wallet === T);
+		expect(target).toMatchObject({ complete: true, reason: null });
+		expect([...s.store.rows.values()].map((r) => r.market)).toEqual(["ev-1"]);
+		// No run ever carries a backfill reason, and a second tick reads the same windows only.
 		s.advance(HOUR + 10 * 60_000);
-		await s.tick(lim);
-		markers = s.store.runs
-			.filter((r) => r.walletAddress === T)
-			.map((r) => r.reason);
-		const secondCursor = Number(markers.at(-1)?.split(":")[1]);
-		expect(secondCursor).toBeLessThan(firstCursor);
-		for (
-			let i = 0;
-			i < 12 &&
-			s.store.runs.filter((r) => r.walletAddress === T).at(-1)?.reason !==
-				null;
-			i += 1
-		) {
-			s.advance(HOUR + 10 * 60_000);
-			await s.tick(lim);
-		}
-		expect(
-			s.store.runs.filter((r) => r.walletAddress === T).at(-1),
-		).toMatchObject({
+		await s.tick();
+		expect(s.store.runs.every((r) => !r.reason?.startsWith("backfill"))).toBe(true);
+		expect(s.store.runs.filter((r) => r.walletAddress === T).at(-1)).toMatchObject({
 			complete: true,
 			reason: null,
 		});
-		expect(s.store.rows.size).toBe(3);
-	});
-
-	it("counts only backfill-slice legs against the budget, so a large hourly book cannot starve the backfill", async () => {
-		const s = setup();
-		s.dataApi.books.set(O, []);
-		// Hourly legs (CLOSED 2-4 d, REDEEMABLE 5 d) number 4, above the budget of 1; backfill legs sit at 14 d and 25 d.
-		s.dataApi.books.set(T, [
-			closedRow(T, 1, { last_event_at: ago(2 * DAY) }),
-			closedRow(T, 2, { last_event_at: ago(3 * DAY) }),
-			closedRow(T, 3, { last_event_at: ago(4 * DAY) }),
-			redeemableRow(T, 4, { last_event_at: ago(5 * DAY) }),
-			closedRow(T, 5, { last_event_at: ago(14 * DAY) }),
-			closedRow(T, 6, { last_event_at: ago(25 * DAY) }),
-		]);
-		for (let i = 1; i <= 6; i += 1)
-			s.gamma.markets.set(COND(i), gammaMarket(i));
-		const lim = { backfillDays: 30, backfillLegBudget: 1 };
-		const cursors: number[] = [];
-		for (let i = 0; i < 12; i += 1) {
-			await s.tick(lim);
-			const last = s.store.runs.filter((r) => r.walletAddress === T).at(-1);
-			if (last?.reason === null) break;
-			cursors.push(Number(last?.reason?.split(":")[1]));
-			s.advance(HOUR + 10 * 60_000);
-		}
-		// The cursor advanced on the very first tick although the hourly legs (4) exceed the budget (1).
-		expect(cursors.length).toBeGreaterThan(0);
-		expect(cursors[0]).toBeLessThan(Math.floor(NOW / 1000));
-		expect(new Set(cursors).size).toBe(cursors.length);
-		expect(
-			s.store.runs.filter((r) => r.walletAddress === T).at(-1),
-		).toMatchObject({ complete: true, reason: null });
-		expect(s.store.rows.size).toBe(6);
 	});
 
 	it("bounds money at numeric(20,8): an oversize value is an invalid row, not a thrown write", async () => {
@@ -986,7 +918,7 @@ describe("market-delta writer tick", () => {
 			expect(s.store.runs).toHaveLength(2);
 			expect(
 				s.store.runs.every(
-					(r) => !r.complete && r.reason === "backfill_done:gamma_partial:800",
+					(r) => !r.complete && r.reason === "gamma_partial:800",
 				),
 			).toBe(true);
 			// The newest 400 conditions resolved, were saved and have rows; the older tail has none.
@@ -1408,22 +1340,6 @@ describe("market-delta writer tick", () => {
 			expect(s.sleeps.filter((ms) => ms >= 1_000)).toHaveLength(3 * 2);
 			expect(result.wallets.every((w) => w.reason === "rate_limited")).toBe(true);
 			expect(s.store.rows.size).toBe(0);
-		});
-
-		it("does not let a pending backfill block rows or the complete flag of the hourly windows", async () => {
-			const s = setup();
-			s.dataApi.books.set(O, []);
-			s.dataApi.books.set(T, [
-				closedRow(T, 1, { last_event_at: ago(4 * DAY) }),
-				closedRow(T, 2, { last_event_at: ago(14 * DAY) }),
-				closedRow(T, 3, { last_event_at: ago(25 * DAY) }),
-			]);
-			for (let i = 1; i <= 3; i += 1) s.gamma.markets.set(COND(i), gammaMarket(i));
-			const result = await s.tick({ backfillDays: 30, backfillLegBudget: 1 });
-			const target = result.wallets.find((w) => w.wallet === T);
-			expect(target?.reason).toMatch(/^backfill_pending:\d+$/);
-			expect(target?.complete).toBe(true);
-			expect([...s.store.rows.values()].map((r) => r.market)).toContain("ev-1");
 		});
 	});
 });
