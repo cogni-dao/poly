@@ -22,7 +22,7 @@
  *   | poly_market_delta_rows      | read model | current version kept; an older version expires 30 days after    | 1,204     |
  *   |                             |            | the current version holds the same (pair, market) row           | (391+813) |
  *   | poly_market_delta_runs      | lineage    | 14 days, except the newest complete run and the newest          | 295       |
- *   |                             | (internal) | backfill run of each wallet                                     |           |
+ *   |                             | (internal) | run of each wallet                                              |           |
  *   Growth: about 2.5 MB a day for RN1, the flagship and one pair; the revisit trigger is 3 GB over
  *   these four relations in `poly_db_relation_bytes` (storage telemetry, PR #405).
  * Invariants:
@@ -239,8 +239,7 @@ export const polyMarketResolutions = pgTable(
 
 /**
  * Data class: lineage (internal). One wallet walk of the hourly writer. Service role writes it.
- * Retention 14 days, except the newest complete run and the newest backfill-pending run of each
- * wallet (the freshness reading and the backfill resume point).
+ * Retention 14 days, except the newest complete run of each wallet (the freshness reading).
  */
 export const polyMarketDeltaRuns = pgTable(
 	"poly_market_delta_runs",
@@ -257,7 +256,7 @@ export const polyMarketDeltaRuns = pgTable(
 			.defaultNow(),
 		/** Null while the walk runs. */
 		endedAt: timestamp("ended_at", { withTimezone: true }),
-		/** True for a walk that read every page of the hourly windows (CLOSED 9 days, REDEEMABLE 30 days) and resolved them; the one-time backfill is tracked in `reason`. */
+		/** True for a walk that read every page of the hourly windows (CLOSED 9 days, REDEEMABLE 30 days). */
 		complete: boolean("complete").notNull().default(false),
 		/** Why a walk is incomplete: page cap, 429 cooldown, bad row, no resolution. */
 		reason: text("reason"),

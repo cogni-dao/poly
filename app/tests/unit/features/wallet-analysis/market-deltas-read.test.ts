@@ -6,8 +6,10 @@
  * and run rows, the keyset cursor, the window, and the SQL the reads send. The statements run
  * against real Postgres in `tests/component/db/market-deltas-read.int.test.ts`.
  */
+import { POLY_MARKET_DELTAS_CLOSED_COVERAGE_DAYS } from "@cogni/poly-node-contracts";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
+import { DEFAULT_MARKET_DELTA_LIMITS } from "@/features/wallet-analysis/server/market-delta-writer";
 import {
 	composeMarketDeltaRows,
 	composeMarketDeltasAggregate,
@@ -217,10 +219,9 @@ describe("freshness attempts (a stuck or failing writer shows without logs)", ()
 	});
 });
 
-describe("provisional (a backfill is pending)", () => {
-	// One wallet row: its newest COMPLETE run (id, end, reason) and its newest attempt of any state.
+describe("freshness has no provisional state", () => {
+	// One wallet row: its newest COMPLETE run (id, end) and its newest attempt of any state.
 	const wallet = (
-		completeReason: string | null,
 		endedAgoMin: number,
 		attempt: { reason: string | null; complete: boolean; ended: boolean },
 	) => ({
@@ -228,37 +229,40 @@ describe("provisional (a backfill is pending)", () => {
 		role: "target" as const,
 		run_id: "00000000-0000-4000-8000-0000000000b1",
 		ended_at: new Date(NOW.getTime() - endedAgoMin * 60_000),
-		run_reason: completeReason,
 		attempt_id: "00000000-0000-4000-8000-0000000000b2",
 		attempt_started_at: new Date(NOW.getTime() - 3 * 60_000),
 		attempt_ended_at: attempt.ended ? new Date(NOW.getTime() - 60_000) : null,
 		attempt_complete: attempt.complete,
 		attempt_reason: attempt.reason,
 	});
-	const BACKFILL = "backfill_pending:1795213632";
 
-	it("is provisional, never fresh, while the newest complete run carries a pending backfill", () => {
-		const done = { reason: BACKFILL, complete: true, ended: true };
-		expect(composeMarketDeltasFreshness([wallet(BACKFILL, 10, done)], NOW).status).toBe("provisional");
-		expect(
-			composeMarketDeltasFreshness([wallet(null, 10, { reason: null, complete: true, ended: true })], NOW).status,
-		).toBe("fresh");
+	it("is fresh for a complete run, even when an old run row still carries a backfill reason", () => {
+		const done = { reason: null, complete: true, ended: true };
+		expect(composeMarketDeltasFreshness([wallet(10, done)], NOW).status).toBe("fresh");
+		// A row written by the retired backfill: its stale reason text changes nothing.
+		const legacy = { ...wallet(10, done), run_reason: "backfill_pending:1795213632" };
+		expect(composeMarketDeltasFreshness([legacy as never], NOW).status).toBe("fresh");
 	});
 
-	it("stays provisional when a running or rate-limited attempt follows the backfill-pending run", () => {
+	it("stays fresh while a later attempt runs or is rate limited", () => {
 		for (const later of [
 			{ reason: "running", complete: false, ended: false },
 			{ reason: "rate_limited", complete: false, ended: true },
 		]) {
-			expect(composeMarketDeltasFreshness([wallet(BACKFILL, 10, later)], NOW).status).toBe(
-				"provisional",
-			);
+			expect(composeMarketDeltasFreshness([wallet(10, later)], NOW).status).toBe("fresh");
 		}
 	});
 
-	it("stale still wins: an old run is not made better by being provisional", () => {
-		const done = { reason: BACKFILL, complete: true, ended: true };
-		expect(composeMarketDeltasFreshness([wallet(BACKFILL, 180, done)], NOW).status).toBe("stale");
+	it("stale still wins for an old run", () => {
+		const done = { reason: null, complete: true, ended: true };
+		expect(composeMarketDeltasFreshness([wallet(180, done)], NOW).status).toBe("stale");
+	});
+
+	it("states the CLOSED walk window the rows cover, equal to the writer's window", () => {
+		expect(POLY_MARKET_DELTAS_CLOSED_COVERAGE_DAYS).toBe(9);
+		expect(DEFAULT_MARKET_DELTA_LIMITS.closedWindowDays).toBe(
+			POLY_MARKET_DELTAS_CLOSED_COVERAGE_DAYS,
+		);
 	});
 });
 

@@ -114,7 +114,6 @@ describe("market-delta writer against Postgres", () => {
 			logger,
 			nowMs: () => now,
 			sleep: async () => undefined,
-			limits: { backfillDays: 0 },
 			dataApi: {
 				async listPage(wallet, params) {
 					const pool = (books.get(wallet) ?? []).filter(
