@@ -83,13 +83,14 @@ const DEFAULT_MIN_TARGET_SIDE_FRACTION = 0.2;
  */
 const DEFAULT_VWAP_TOLERANCE = 0.005;
 /**
- * bug.5057 — bounded upward slippage over the target's fill price so a BUY is
- * marketable against the ask the target just swept (a bid AT the fill price
- * rested below the new best ask and the TTL sweep canceled it unfilled). The
- * effective limit is still capped at target VWAP + DEFAULT_VWAP_TOLERANCE and
- * 0.99, and sizing is recomputed at the higher price (spend never rises).
+ * bug.5057 added a 0.02 upward slippage so a mirror BUY would cross the ask
+ * the target just swept. A crossing order takes liquidity and pays the taker
+ * fee: about 98% of flagship fills did, 1.48% of volume (30 days to
+ * 2026-12-09). maker-only-placement sets it to 0, so the BUY rests at the
+ * target's price as a post-only maker order. Fewer fills is the known cost
+ * (task.1791071040 Done when).
  */
-const DEFAULT_BUY_SLIPPAGE_ALLOWANCE = 0.02;
+const DEFAULT_BUY_SLIPPAGE_ALLOWANCE = 0;
 const DEFAULT_POSITION_FOLLOWUP_POLICY: PositionFollowupPolicy = {
   enabled: true,
   min_mirror_position_usdc: 5,

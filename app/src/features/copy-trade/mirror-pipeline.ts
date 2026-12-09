@@ -2148,8 +2148,10 @@ async function executeMirrorOrder(
       }),
       receipt: extractAdapterErrorReceipt(err),
     });
-    const isFokNoMatch = adapterErrorCode === "fok_no_match";
-    const logLevel = isFokNoMatch ? "info" : "error";
+    // maker-only-placement: a refused taker order is a clean skip, not a fault.
+    const isCleanSkip =
+      adapterErrorCode === "fok_no_match" || adapterErrorCode === "taker_refused";
+    const logLevel = isCleanSkip ? "info" : "error";
     log[logLevel](
       {
         event: EVENT_NAMES.POLY_MIRROR_DECISION,
@@ -2176,8 +2178,8 @@ async function executeMirrorOrder(
         limit_price: intent.limit_price,
         ...decisionLogFields,
       },
-      isFokNoMatch
-        ? "mirror pipeline: FOK no-match — clean skip, no retry"
+      isCleanSkip
+        ? "mirror pipeline: FOK no-match or taker refused — clean skip, no retry"
 				: "mirror pipeline: placement error",
     );
 		return;
