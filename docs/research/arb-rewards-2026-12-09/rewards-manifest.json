@@ -23,8 +23,8 @@
     },
     {
       "file": "reduce-rewards.mjs",
-      "bytes": 3082,
-      "sha256": "764c9a871d6abd93de771b4ddd0f8443565135d3cd7a9b3fe4b96d09d48f29d9"
+      "bytes": 3188,
+      "sha256": "5eba71a4a25c4ec818dd64f8d9feeff99f73ee1fe426b55ad28d10640c3ec3eb"
     },
     {
       "file": "rewards-results.json",
