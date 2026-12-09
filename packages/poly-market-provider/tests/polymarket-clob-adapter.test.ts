@@ -1408,7 +1408,23 @@ describe("PolymarketClobAdapter", () => {
       minShares: 5,
       tickSize: 0.001,
       minUsdcNotional: 1,
+      topOfBook: { bestBid: null, bestAsk: null },
     });
+  });
+
+  it("getMarketConstraints reads the best bid and ask from any level order (maker-only-placement)", async () => {
+    const adapter = makeAdapter({
+      getOrderBook: vi.fn().mockResolvedValue({
+        min_order_size: "5",
+        bids: [{ price: "0.41" }, { price: "0.44" }, { price: "0.43" }],
+        asks: [{ price: "0.49" }, { price: "0.46" }, { price: "0.47" }],
+      }),
+      getTickSize: vi.fn().mockResolvedValue("0.01"),
+    });
+
+    const constraints = await adapter.getMarketConstraints("0xtoken");
+
+    expect(constraints.topOfBook).toEqual({ bestBid: 0.44, bestAsk: 0.46 });
   });
 
   it("getMarketConstraints omits the market-FOK notional floor for limit-GTC", async () => {
@@ -1419,7 +1435,11 @@ describe("PolymarketClobAdapter", () => {
 
     await expect(
       adapter.getMarketConstraints("0xtoken", "limit")
-    ).resolves.toEqual({ minShares: 5, tickSize: 0.01 });
+    ).resolves.toEqual({
+      minShares: 5,
+      tickSize: 0.01,
+      topOfBook: { bestBid: null, bestAsk: null },
+    });
   });
 
   it("placeOrder rounds limit_price to market tick before submission (bug.5160)", async () => {
