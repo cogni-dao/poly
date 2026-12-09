@@ -8,6 +8,7 @@ prices and order books are NEVER cached (always live).
 from __future__ import annotations
 
 import json
+import math
 import asyncio
 import time
 from datetime import datetime, timezone
@@ -272,7 +273,9 @@ class PolymarketClient:
         cache_key = f"fee_schedule:{condition_id}"
         cached = self._get_cached(cache_key)
         if cached is not None:
-            return _parse_fee_schedule(cached.get("fd"), condition_id)
+            if not isinstance(cached, dict) or "fd" not in cached:
+                raise ApiError(f"Malformed cached fee response for {condition_id}")
+            return _parse_fee_schedule(cached["fd"], condition_id)
 
         data = self._clob_get(f"/clob-markets/{condition_id}")
         if not isinstance(data, dict) or "fd" not in data:
@@ -401,16 +404,22 @@ def _parse_fee_schedule(fd: object, condition_id: str) -> FeeSchedule | None:
         return None
     if not isinstance(fd, dict):
         raise ApiError(f"Malformed fee schedule for {condition_id}: {fd!r}")
+    # CLOB supplies JSON numbers and a boolean, not float()/bool() coercions.
+    # Validate every field before the zero-rate shortcut, including cached data.
+    if (type(fd.get("r")) not in (int, float)
+            or type(fd.get("e")) not in (int, float)
+            or type(fd.get("to")) is not bool):
+        raise ApiError(f"Malformed fee schedule for {condition_id}: {fd!r}")
     try:
         rate = float(fd["r"])
         exponent = float(fd["e"])
-    except (KeyError, TypeError, ValueError) as e:
+    except (ValueError, OverflowError) as e:
         raise ApiError(f"Malformed fee schedule for {condition_id}: {fd!r}") from e
-    if rate < 0 or exponent <= 0:
+    if not math.isfinite(rate) or not math.isfinite(exponent) or rate < 0 or exponent <= 0:
         raise ApiError(f"Out-of-range fee schedule for {condition_id}: {fd!r}")
     if rate == 0:
         return None
-    return FeeSchedule(rate=rate, exponent=exponent, taker_only=bool(fd.get("to", True)))
+    return FeeSchedule(rate=rate, exponent=exponent, taker_only=fd["to"])
 
 
 def _has_condition_id(data: dict) -> bool:
