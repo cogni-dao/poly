@@ -1,20 +1,22 @@
 {
-  "generatedAt": "2026-12-09T23:02:53.191Z",
-  "pages": 340,
-  "verifiedHashPairs": 340,
-  "rawRows": 340000,
-  "uniquePositionKeys": 340000,
-  "uniqueConditionsDiscovered": 216051,
+  "generatedAt": "2026-12-09T23:56:59.979Z",
+  "pages": 352,
+  "verifiedHashPairs": 352,
+  "rawRows": 351328,
+  "uniquePositionKeys": 351328,
+  "uniqueConditionsDiscovered": 222097,
   "duplicateRows": 0,
   "conflictingRows": 0,
-  "earliestLastEvent": 1763115290,
+  "earliestLastEvent": 0,
   "latestLastEvent": 1796856710,
   "statusCounts": {
     "CLOSED": 300000,
-    "REDEEMABLE": 40000
+    "REDEEMABLE": 51328
   },
-  "completeStatuses": [],
-  "acquisitionPhase": "positions",
+  "completeStatuses": [
+    "REDEEMABLE"
+  ],
+  "acquisitionPhase": "metadata",
   "enumerationComplete": false,
   "incompleteReasons": [
     "CLOSED historical enumeration capped after300pages; nonterminal cursor preserved; population denominator unavailable"

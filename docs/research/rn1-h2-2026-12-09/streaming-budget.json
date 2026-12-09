@@ -1,0 +1,10 @@
+{
+  "recordedAt": "2026-12-09T23:57:22.557Z",
+  "newResponses": 20,
+  "newCompressedBytes": 414037,
+  "batchCompressedStopBytes": 8000000,
+  "maxUncompressedResponseBytes": 20000000,
+  "uncompressedDiskWrites": false,
+  "existingEvidencePreserved": true,
+  "note": "50 MB cap applies to acquisition working data; frozen preexisting archive preserved. One page streamed directly into gzip, no raw disk staging. Metadata cursor resumed at320; now1120. Position walk already completed REDEEMABLE in saved checkpoint; no position repull."
+}
