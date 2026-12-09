@@ -59,7 +59,7 @@ Review 2 found that replay 2 booked every filled order at RN1's VWAP. `replay3.p
 - Follow buys are bounded, not measured: RN1's per-fill path is not public in full (`realpath_probe.py`: the
   condition feed holds a median 38% of RN1's leg size; only 43 of 1,726 markets could be rebuilt). A post-only or
   resting follow joins RN1's price level and is assumed to fill there (optimistic); a taker pays one tick more plus fee.
-- Taker fee 1.5% of cost; post-only pays none.
+- Taker fee 1.48% of cost (tracked apart); post-only pays none.
 
 Headline (full grid in `out/replay3-table.md`; week 1 / week 2):
 
@@ -77,6 +77,24 @@ configuration reaches 95% within 10%. Resting at RN1's price beats paying the as
 configuration, and a hold-off of 0 beats 15 minutes by 7-12 points. Review 2's own repricing read lower (73.2% /
 65.5% at k 0.006, $980, hold-off 15) because replay2.py keeps the catch-up price gap per leg (`extra`), so it also
 charged every later follow buy of that leg.
+
+### Profit and the copyability filter (owner request, design review 3)
+
+`replay3.py` also reports, per row, RN1's return and ours (P&L ÷ gross cost, cost-weighted over the markets we
+entered), the slip (ours − RN1), and our week's $ P&L before fees and after 1.48% taker fees. The copyability
+filter enters a market only when every leg held at entry trades within 2c of RN1's VWAP (re-checked each event).
+No pre-game start time is in the data, so that variant is not run. Default shape: $980, k 0.006, hold-off 0,
+take min(VWAP, ask). Week 1 / week 2:
+
+| shape | entered | within 10% | RN1 return | our return after fees | slip | our P&L $ after fees | gross cost $ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| default | 191 / 211 | 85.3% / 82.0% | −2.99% / +1.00% | −3.14% / +2.23% | −0.15 / +1.23 pp | −719 / +563 | 22,880 / 25,260 |
+| default + moved ≤ 2c filter | 72 / 87 | 97.2% / 86.2% | −1.50% / +1.20% | −1.72% / +1.02% | −0.22 / −0.18 pp | −160 / +80 | 9,308 / 7,838 |
+| take at the ask | 192 / 214 | 72.4% / 73.8% | −3.06% / +1.17% | −8.28% / −1.87% | −5.22 / −3.04 pp | −2,070 / −490 | 24,999 / 26,219 |
+| $3,000, k 0.015, default rule | 364 / 370 | 85.4% / 89.7% | −2.49% / +1.05% | −2.25% / +1.36% | +0.24 / +0.31 pp | −1,756 / +1,137 | 77,993 / 83,804 |
+
+Our P&L follows RN1's week; the slip of resting at RN1's price is small (−0.15 to +1.23 pp), paying the ask costs
+3-5 pp. $980 of cash turns over about 23× a week, so a −3% RN1 week loses about $700.
 
 ## Replay 2 — superseded; numbers are at RN1's prices (upper bound)
 
