@@ -1,0 +1,15 @@
+{
+  "at": "2026-12-09T23:33:10.391Z",
+  "status": "passed",
+  "command": "node restore-all.mjs --verify-only",
+  "exactRpcBodies": 529,
+  "gammaPages": 7,
+  "checkpoints": [
+    "checkpoint-2308",
+    "checkpoint-2319",
+    "checkpoint-2332"
+  ],
+  "rewardCheck": "reduce-rewards.mjs compressed-input result SHA256 equals previously frozen result",
+  "completeUniverse": false,
+  "profitOutcomeEvaluated": false
+}
