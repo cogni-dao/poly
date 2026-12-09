@@ -1,0 +1,18 @@
+{
+  "accessed": "2026-12-09",
+  "ctf": {
+    "repo": "Polymarket/ctf-exchange-v2",
+    "sha": "ccc0596074f4dfd62c944fbca4de252893b82b4b",
+    "files": [
+      "src/exchange/mixins/Trading.sol",
+      "src/exchange/mixins/Events.sol",
+      "src/exchange/interfaces/ITrading.sol"
+    ]
+  },
+  "v3": {
+    "repo": "Polymarket/polymarket-v2-external",
+    "sha": "741f8bbe88c3f29a1c55d1248a3dd411f622f111",
+    "file": "src/exchange/Exchange.sol"
+  },
+  "contracts": "https://docs.polymarket.com/resources/contracts.md"
+}

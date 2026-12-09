@@ -1,0 +1,74 @@
+{
+  "window": [
+    "2026-12-02T20:00:00Z",
+    "2026-12-09T20:00:00Z"
+  ],
+  "blocks": [
+    98357411,
+    98760596
+  ],
+  "coveragePages": 246,
+  "matchedPages": 123,
+  "uniqueOrderFilled": 59345,
+  "duplicates": 0,
+  "selfBothRole": 0,
+  "bothRoleTransactions": 0,
+  "unsupported": 0,
+  "counterpartTakerLegEvents": 8214,
+  "confirmedTakerAggregates": 4264,
+  "denominatorOrderExecutions": 51131,
+  "denominatorCollateralMicro": "10266090368731",
+  "totals": {
+    "maker": {
+      "count": 46867,
+      "collateralMicro": "9071529268978"
+    },
+    "taker": {
+      "count": 4264,
+      "collateralMicro": "1194561099753"
+    }
+  },
+  "perExchange": {
+    "0xe111180000d2663c0091e4f400237545b87b996b": {
+      "maker": {
+        "count": 25293,
+        "collateralMicro": "4252755178557"
+      },
+      "taker": {
+        "count": 2640,
+        "collateralMicro": "466750750710"
+      }
+    },
+    "0xe2222d279d744050d28e00520010520000310f59": {
+      "maker": {
+        "count": 8872,
+        "collateralMicro": "2435797002183"
+      },
+      "taker": {
+        "count": 73,
+        "collateralMicro": "16536945730"
+      }
+    },
+    "0xe3333700ca9d93003f00f0f71f8515005f6c00aa": {
+      "maker": {
+        "count": 12702,
+        "collateralMicro": "2382977088238"
+      },
+      "taker": {
+        "count": 1551,
+        "collateralMicro": "711273403313"
+      }
+    }
+  },
+  "makerCountShare": 0.9166063640452954,
+  "makerCollateralShare": 0.8836401145082984,
+  "makerLegCountShare": 0.8508741671356729,
+  "sampleSufficient": true,
+  "limitations": [
+    "count unit is wallet-owned OrderFilled executions: taker aggregate counts once per matched active order; counterpart-leg sensitivity separately reported",
+    "Collateral notional is pUSD base units / 1e6, not a verified USDC transfer; no fees/rebates included",
+    "Roles do not prove resting duration, simultaneous two-sided quoting, or causal profit",
+    "Public RPC completeness follows successful bounded log queries; no independent chain index cross-check"
+  ],
+  "verdict": "H1 maker-majority supported descriptively"
+}
