@@ -97,6 +97,7 @@ function targetBook(): TargetBookSnapshotV1 {
 		conditions: [
 			{
 				conditionId: "condition-1",
+				eventSlug: "event-1",
 				status: "OPEN",
 				redeemable: false,
 				endDate: null,
@@ -124,19 +125,25 @@ function targetBook(): TargetBookSnapshotV1 {
 	};
 }
 
+const POSITION_GAP_CONFIG = {
+	config_revision: "fixture-v1",
+	ratio: 1,
+	market_gate_floor_multiple: 2,
+} as const;
+
 function positionGapInput(): PositionGapBookInputV1 {
 	const snapshot = targetBook();
 	return {
 		nowMs: NOW,
 		snapshot,
-		sleeveBudgetUsdc: 10,
+		ratio: 1,
+		marketGateFloorMultiple: 2,
+		enteredMarkets: [{ marketKey: "event-1", ratio: 1 }],
 		targetCashPusdUsdc: 0,
 		targetCashUsdcEUsdc: 0,
 		targetCashObservedBlock: snapshot.refreshStats.sourceMaxSyncedBlock,
 		actualWalletCashUsdc: 10,
 		confirmedBuyNotionalCashHeadroomUsdc: 10,
-		confirmedSleeveHeadroomUsdc: 10,
-		confirmedStrategyCapHeadroomUsdc: 10,
 		confirmedAccountCapHeadroomUsdc: 10,
 		confirmedPerOrderCapUsdc: 2,
 		confirmedRemainingIntentCount: 8,
@@ -152,16 +159,17 @@ function positionGapInput(): PositionGapBookInputV1 {
 						tickSize: 0.01,
 						minOrderShares: 1,
 						minOrderUsdc: 1,
+						observedAtMs: NOW - 1_000,
 					},
 				],
 			},
 		],
 		cohorts: [
 			{
-				cohortId: "activation:condition-1-yes",
+				cohortId: "entry:condition-1-yes",
 				conditionId: "condition-1",
 				tokenId: "condition-1-yes",
-				kind: "activation",
+				kind: "market_entry",
 				allowedMirrorShares: 10,
 				acquiredMirrorShares: 0,
 				availableNewBuyShares: 10,
@@ -181,7 +189,7 @@ function evaluate(id: PolyAlgorithmId) {
 			id === "poly.copy-mirror.position-gap" ? positionGapInput() : fillInput(),
 		config:
 			id === "poly.copy-mirror.position-gap"
-				? { config_revision: "fixture-v1", configured_budget_usdc: 10 }
+				? POSITION_GAP_CONFIG
 				: fillConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,
 		assignmentId: "assignment-1",
@@ -264,7 +272,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 				openBuyOrders: [],
 				unmanagedBuyExposure: [],
 			},
-			config: { config_revision: "fixture-v1", configured_budget_usdc: 10 },
+			config: POSITION_GAP_CONFIG,
 			implementationRevision: IMPLEMENTATION_REVISION,
 			assignmentId: "assignment-1",
 			correlationId: CLIENT_ORDER_ID,
@@ -311,7 +319,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 				input: {},
 				config:
 					id === "poly.copy-mirror.position-gap"
-						? { config_revision: "fixture-v1", configured_budget_usdc: 10 }
+						? POSITION_GAP_CONFIG
 						: fillConfig(id),
 				implementationRevision: IMPLEMENTATION_REVISION,
 				assignmentId: "assignment-1",

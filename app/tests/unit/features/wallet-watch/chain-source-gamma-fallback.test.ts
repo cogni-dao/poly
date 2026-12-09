@@ -116,16 +116,20 @@ describe("polymarket chain source — exact-token Gamma fallback", () => {
 
     const projection = projectPositionGapCohorts({
       existing: [],
-      netTargetPositions: [
+      targetLegs: [
         {
           conditionId: CONDITION_ID,
           tokenId: TOKEN_ID,
           marketId: fill?.market_id ?? "",
           outcome: fill?.outcome ?? "",
-          netShares: 20,
-          activationPriceCap: 0.4,
+          shares: 20,
+          marketKey: "player-a-v-player-b",
         },
       ],
+      // story.5035: growth follows only an entered market, at its pinned ratio.
+      enteredMarkets: new Map([
+        ["player-a-v-player-b", { ratio: 0.1, enteredAtMs: 0 }],
+      ]),
       activity: [
         {
           fillId: fill?.fill_id ?? "",
@@ -143,11 +147,6 @@ describe("polymarket chain source — exact-token Gamma fallback", () => {
       snapshotId: "snapshot-1",
       snapshotHash: "hash-1",
       configRevision: "revision-1",
-      previousBudgetUsdc: 20,
-      budgetUsdc: 20,
-      allocationDenominatorUsdc: 200,
-      scale: 0.1,
-      activation: false,
       nowMs: 1_790_000_000_000,
     });
     expect(projection.creations).toEqual([

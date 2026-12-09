@@ -223,6 +223,12 @@ export const PolyTargetActivationSchema = z.object({
   explanation: z.string(),
 });
 
+/**
+ * Per-token Position-gap reasons. story.5035 (`position-gap-v3/market-entry-v1`)
+ * adds `late_leg_below_floor` and `market_not_entered` and no longer emits
+ * `blocked_by_opposite_hold`, which stays here so saved plans of earlier
+ * versions still read.
+ */
 export const PolyPositionGapDecisionReasonSchema = z.enum([
   "allocated",
   "allocation_headroom",
@@ -233,6 +239,8 @@ export const PolyPositionGapDecisionReasonSchema = z.enum([
   "invalid_target_mark",
   "invalid_cohort",
   "invalid_quote",
+  "late_leg_below_floor",
+  "market_not_entered",
   "missing_cohort",
   "no_gap",
   "per_order_cap",

@@ -76,6 +76,7 @@ function buildTargetView(params: {
   targetRangeMaxUsdc: number | null;
   mirrorMaxAllocPerConditionUsdc: number | null;
   mirrorCapitalBudgetUsdc: number | null;
+  mirrorPositionGapRatio?: number | null;
   minEntryPrice: number | null;
   mirrorActivatedAt: Date;
   source: "env" | "db";
@@ -96,6 +97,9 @@ function buildTargetView(params: {
     target_range_max_usdc: params.targetRangeMaxUsdc,
     mirror_max_alloc_per_condition_usdc: params.mirrorMaxAllocPerConditionUsdc,
     mirror_capital_budget_usdc: params.mirrorCapitalBudgetUsdc,
+    ...(params.mirrorPositionGapRatio !== undefined
+      ? { mirror_position_gap_ratio: params.mirrorPositionGapRatio }
+      : {}),
     min_entry_price: params.minEntryPrice,
     mirror_activated_at: params.mirrorActivatedAt.toISOString(),
     source: params.source,
@@ -160,6 +164,7 @@ export const POST = wrapRouteHandlerWithLogging(
       parsed.data.mirror_max_alloc_per_condition_usdc;
     const mirrorCapitalBudgetInput = parsed.data.mirror_capital_budget_usdc;
     const minEntryPriceInput = parsed.data.min_entry_price;
+    const mirrorPositionGapRatioInput = parsed.data.mirror_position_gap_ratio;
 
     const container = getContainer();
     const account = await container
@@ -207,6 +212,14 @@ export const POST = wrapRouteHandlerWithLogging(
                     : minEntryPriceInput.toFixed(4),
               }
             : {}),
+          ...(mirrorPositionGapRatioInput !== undefined
+            ? {
+                mirrorPositionGapRatio:
+                  mirrorPositionGapRatioInput === null
+                    ? null
+                    : mirrorPositionGapRatioInput.toFixed(12),
+              }
+            : {}),
         })
         // Conflict resolves against the partial unique index
         // `poly_copy_trade_targets_billing_wallet_active_idx` (WHERE disabled_at IS NULL).
@@ -223,6 +236,8 @@ export const POST = wrapRouteHandlerWithLogging(
             polyCopyTradeTargets.mirrorMaxAllocPerConditionUsdc,
           mirror_capital_budget_usdc:
             polyCopyTradeTargets.mirrorCapitalBudgetUsdc,
+          mirror_position_gap_ratio:
+            polyCopyTradeTargets.mirrorPositionGapRatio,
           min_entry_price: polyCopyTradeTargets.minEntryPrice,
           mirror_activated_at: polyCopyTradeTargets.mirrorActivatedAt,
         }),
@@ -247,6 +262,8 @@ export const POST = wrapRouteHandlerWithLogging(
               polyCopyTradeTargets.mirrorMaxAllocPerConditionUsdc,
             mirror_capital_budget_usdc:
               polyCopyTradeTargets.mirrorCapitalBudgetUsdc,
+            mirror_position_gap_ratio:
+              polyCopyTradeTargets.mirrorPositionGapRatio,
             min_entry_price: polyCopyTradeTargets.minEntryPrice,
             mirror_activated_at: polyCopyTradeTargets.mirrorActivatedAt,
           })
@@ -310,6 +327,10 @@ export const POST = wrapRouteHandlerWithLogging(
         inserted.min_entry_price === null
           ? null
           : Number(inserted.min_entry_price),
+      mirrorPositionGapRatio:
+        inserted.mirror_position_gap_ratio === null
+          ? null
+          : Number(inserted.mirror_position_gap_ratio),
       mirrorActivatedAt: inserted.mirror_activated_at,
       source: "db",
     });

@@ -183,7 +183,7 @@ describe("selectPositionGapVenueCandidates", () => {
 		expect(candidates.has("expensive-15")).toBe(false);
 	});
 
-	it("nets mirror complete sets before deciding whether a target-side gap needs venue truth", () => {
+	it("never nets our holdings across a condition before deciding a gap needs venue truth (story.5035)", () => {
 		const binarySnapshot: TargetBookSnapshotV1 = {
 			...snapshot,
 			conditions: [
@@ -232,7 +232,7 @@ describe("selectPositionGapVenueCandidates", () => {
 				openOrders: [],
 				perOrderHeadroomUsdc: 24,
 			}),
-		).toEqual(new Set(["yes"]));
+		).toEqual(new Set());
 	});
 });
 
@@ -515,7 +515,7 @@ describe("buildPositionGapBuyIntent", () => {
 			},
 			targetWallet: "0x1111111111111111111111111111111111111111",
 			configRevision: "revision",
-			configuredBudgetUsdc: 10,
+			ratio: 1,
 			positionGapBudgetGroup: {
 				positionGapTargetCount: 1,
 				explicitBudgetTotalUsdc: 10,
@@ -652,7 +652,7 @@ describe("buildPositionGapBuyIntent", () => {
 			},
 			targetWallet: "0x1111111111111111111111111111111111111111",
 			configRevision: "revision",
-			configuredBudgetUsdc: 10,
+			ratio: 1,
 			positionGapBudgetGroup: {
 				positionGapTargetCount: 1,
 				explicitBudgetTotalUsdc: 10,
@@ -722,7 +722,7 @@ describe("buildPositionGapBuyIntent", () => {
 			},
 			targetWallet: "0x1111111111111111111111111111111111111111",
 			configRevision: "revision",
-			configuredBudgetUsdc: 10,
+			ratio: 1,
 			positionGapBudgetGroup: {
 				positionGapTargetCount: 1,
 				explicitBudgetTotalUsdc: 10,
@@ -818,7 +818,7 @@ describe("buildPositionGapBuyIntent", () => {
 			},
 			targetWallet: "0x1111111111111111111111111111111111111111",
 			configRevision: "revision",
-			configuredBudgetUsdc: 10,
+			ratio: 1,
 			positionGapBudgetGroup: {
 				positionGapTargetCount: 1,
 				explicitBudgetTotalUsdc: 10,
@@ -932,7 +932,7 @@ describe("buildPositionGapBuyIntent", () => {
 			},
 			targetWallet: "0x1111111111111111111111111111111111111111",
 			configRevision: "revision",
-			configuredBudgetUsdc: 10,
+			ratio: 1,
 			positionGapBudgetGroup: {
 				positionGapTargetCount: 1,
 				explicitBudgetTotalUsdc: 10,
@@ -1046,7 +1046,7 @@ describe("buildPositionGapBuyIntent", () => {
 			},
 			targetWallet: "0x1111111111111111111111111111111111111111",
 			configRevision: "revision",
-			configuredBudgetUsdc: 10,
+			ratio: 1,
 			positionGapBudgetGroup: {
 				positionGapTargetCount: 1,
 				explicitBudgetTotalUsdc: 10,
@@ -1123,7 +1123,7 @@ describe("buildPositionGapBuyIntent", () => {
 				},
 				targetWallet: "0x1111111111111111111111111111111111111111",
 				configRevision: "revision",
-				configuredBudgetUsdc: 10,
+				ratio: 1,
 				positionGapBudgetGroup: {
 					positionGapTargetCount: 1,
 					explicitBudgetTotalUsdc: 10,

@@ -108,7 +108,6 @@ export interface PositionGapPreparedCancel {
 	orderId: string;
 	reason:
 		| "condition_closed"
-		| "opposite_hold"
 		| "price_cap_lowered"
 		| "runtime_safety"
 		| "target_reduced";
@@ -2119,6 +2118,8 @@ export class PositionGapRuntimeStore {
 				const reason = String(
 					requestedCancel?.plannerAction.reason ?? "venue_canceled",
 				);
+				// `opposite_hold`: cancels requested before story.5035 removed the
+				// opposite-side block may still confirm after deploy.
 				restoreCanceledEntitlement = [
 					"venue_canceled",
 					"price_cap_lowered",
@@ -2531,6 +2532,7 @@ export class PositionGapRuntimeStore {
 				.update(polyPositionGapCohorts)
 				.set({
 					openOrderShares: sql`GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${unfilledShares})`,
+					// `opposite_hold` only on cancels requested before story.5035.
 					...(reason === "price_cap_lowered" ||
 					reason === "opposite_hold" ||
 					reason === "runtime_safety"

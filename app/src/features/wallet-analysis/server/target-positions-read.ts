@@ -364,7 +364,8 @@ export function targetPositionRowsSelect(args: {
         AND diagnostic.value->>'reason' IN (
           'allocated','allocation_headroom','below_market_floor',
           'blocked_by_opposite_hold','cohort_waiting','condition_closed',
-          'invalid_target_mark','invalid_cohort','invalid_quote','missing_cohort',
+          'invalid_target_mark','invalid_cohort','invalid_quote',
+          'late_leg_below_floor','market_not_entered','missing_cohort',
           'no_gap','per_order_cap','venue_unknown'
         )
         AND coalesce(diagnostic.value->>'desiredShares', '') ~ '^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'

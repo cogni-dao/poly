@@ -24,7 +24,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Database } from "@/adapters/server/db/client";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
 import { buildPositionGapBuyIntent } from "@/features/copy-trade/position-gap-actor";
-import { projectPositionGapCohorts } from "@/features/copy-trade/position-gap-cohorts";
+import {
+	enteredPositionGapMarkets,
+	marketEntryCohortCreations,
+	projectPositionGapCohorts,
+} from "@/features/copy-trade/position-gap-cohorts";
 import {
 	PositionGapReservationConflictError,
 	PositionGapRuntimeStore,
@@ -1022,7 +1026,7 @@ describe("position-gap runtime persistence", () => {
 		expect(Number(releasedReservation?.releasedBudgetUsdc)).toBe(5);
 	});
 
-	it("backfills late activation once across timer replay, restart, and resolved tombstones", async () => {
+	it("persists a market entry once and follows a later target BUY at the pinned ratio across replay, restart, and resolved tombstones (story.5035)", async () => {
 		const db = getSeedDb();
 		const scope = {
 			billingAccountId: accountA,
@@ -1030,40 +1034,48 @@ describe("position-gap runtime persistence", () => {
 			targetId: targetActivationBackfill,
 		};
 		const store = new PositionGapRuntimeStore(db);
-		const firstPosition = {
+		const marketKey = "event-activation";
+		const firstLeg = {
 			conditionId: "condition-activation-first",
 			tokenId: "1008",
 			marketId: "prediction-market:polymarket:condition-activation-first",
 			outcome: "0",
-			netShares: 100,
-			activationPriceCap: 0.4,
+			shares: 100,
+			marketKey,
 		};
-		const latePosition = {
+		const lateLeg = {
 			conditionId: "condition-activation-late",
 			tokenId: "1009",
 			marketId: "prediction-market:polymarket:condition-activation-late",
 			outcome: "1",
-			netShares: 50,
-			activationPriceCap: 0.3,
+			shares: 50,
+			marketKey,
 		};
-		const activationTokens = [firstPosition.tokenId, latePosition.tokenId];
+		const activationTokens = [firstLeg.tokenId, lateLeg.tokenId];
+		const entryAtMs = asOf.getTime() + 1_000;
+		const lateBuy = {
+			fillId: "data-api:late-leg-buy",
+			side: "BUY" as const,
+			conditionId: lateLeg.conditionId,
+			tokenId: lateLeg.tokenId,
+			marketId: lateLeg.marketId,
+			outcome: lateLeg.outcome,
+			shares: 20,
+			price: 0.35,
+			observedAtMs: entryAtMs + 500,
+		};
 		const projection = (
 			existing: Awaited<ReturnType<typeof store.loadCohorts>>,
-			positions: readonly (typeof firstPosition)[],
 			snapshot: number,
 		) =>
 			projectPositionGapCohorts({
 				existing,
-				netTargetPositions: positions,
-				activity: [],
+				targetLegs: [firstLeg, lateLeg],
+				enteredMarkets: enteredPositionGapMarkets(existing),
+				activity: [lateBuy],
 				snapshotId: `activation-snapshot-${snapshot}`,
 				snapshotHash: `activation-hash-${snapshot}`,
 				configRevision: "activation-revision",
-				previousBudgetUsdc: null,
-				budgetUsdc: 40,
-				allocationDenominatorUsdc: 400,
-				scale: 0.1,
-				activation: true,
 				nowMs: asOf.getTime() + snapshot * 1_000,
 			});
 		const persist = async (
@@ -1093,33 +1105,61 @@ describe("position-gap runtime persistence", () => {
 				cancellations: [],
 			});
 
-		const initial = projection([], [firstPosition], 1);
-		expect(initial.creations).toHaveLength(1);
-		await persist(1, initial.creations);
+		// The plan entered the market with one leg held at entry.
+		const entryCreations = marketEntryCohortCreations({
+			entries: [
+				{
+					marketKey,
+					ratio: 0.1,
+					entryNeedUsdc: 4,
+					legs: [
+						{
+							cohortId: "entry-activation-1008",
+							conditionId: firstLeg.conditionId,
+							tokenId: firstLeg.tokenId,
+							targetShares: 100,
+							allowedMirrorShares: 10,
+							benchmarkTargetVwap: 0.4,
+						},
+					],
+				},
+			],
+			marketIdFor: () => firstLeg.marketId,
+			outcomeFor: () => firstLeg.outcome,
+			snapshotId: "activation-snapshot-1",
+			snapshotHash: "activation-hash-1",
+			configRevision: "activation-revision",
+			nowMs: entryAtMs,
+		});
+		await persist(1, entryCreations);
 		const [firstBefore] = await db
 			.select()
 			.from(polyPositionGapCohorts)
-			.where(
-				eq(
-					polyPositionGapCohorts.cohortKey,
-					initial.creations[0]?.cohortKey ?? "",
-				),
-			);
-
-		const late = projection(
-			await store.loadCohorts(scope, activationTokens),
-			[firstPosition, latePosition],
-			2,
+			.where(eq(polyPositionGapCohorts.cohortKey, "entry-activation-1008"));
+		const afterEntry = await store.loadCohorts(scope, activationTokens);
+		expect(afterEntry).toEqual([
+			expect.objectContaining({
+				sourceKind: "market_entry",
+				marketKey,
+				scaleAtCreation: 0.1,
+			}),
+		]);
+		expect(enteredPositionGapMarkets(afterEntry)).toEqual(
+			new Map([[marketKey, { ratio: 0.1, enteredAtMs: entryAtMs }]]),
 		);
+
+		const late = projection(afterEntry, 2);
 		expect(late.creations).toHaveLength(1);
 		expect(late.creations[0]).toMatchObject({
-			conditionId: latePosition.conditionId,
-			tokenId: latePosition.tokenId,
-			sourceKind: "activation",
-			benchmarkTargetVwap: latePosition.activationPriceCap,
+			conditionId: lateLeg.conditionId,
+			tokenId: lateLeg.tokenId,
+			sourceKind: "target_buy",
+			scaleAtCreation: 0.1,
+			allowedMirrorShares: 2,
+			benchmarkTargetVwap: 0.35,
 		});
 		const lateCreation = late.creations[0];
-		if (!lateCreation) throw new Error("late activation creation missing");
+		if (!lateCreation) throw new Error("late leg growth creation missing");
 		const actionKey = "late-activation-buy";
 		const clientOrderId = `pg-${randomUUID()}`;
 		await persist(2, late.creations, [
@@ -1142,10 +1182,14 @@ describe("position-gap runtime persistence", () => {
 				},
 			},
 		]);
+		expect(
+			(await store.loadCohorts(scope, activationTokens)).find(
+				(row) => row.cohortKey === lateCreation.cohortKey,
+			)?.marketKey,
+		).toBe(marketKey);
 
 		const timerReplay = projection(
 			await store.loadCohorts(scope, activationTokens),
-			[firstPosition, latePosition],
 			3,
 		);
 		expect(timerReplay.creations).toEqual([]);
@@ -1154,7 +1198,6 @@ describe("position-gap runtime persistence", () => {
 		const restartedStore = new PositionGapRuntimeStore(db);
 		const restartReplay = projection(
 			await restartedStore.loadCohorts(scope, activationTokens),
-			[firstPosition, latePosition],
 			4,
 		);
 		expect(restartReplay.creations).toEqual([]);
@@ -1170,11 +1213,11 @@ describe("position-gap runtime persistence", () => {
 		// story.5174: only the requested tokens are read.
 		const firstTokenOnly = await new PositionGapRuntimeStore(db).loadCohorts(
 			scope,
-			[firstPosition.tokenId],
+			[firstLeg.tokenId],
 		);
 		expect(firstTokenOnly.length).toBeGreaterThan(0);
 		expect(
-			firstTokenOnly.every((row) => row.tokenId === firstPosition.tokenId),
+			firstTokenOnly.every((row) => row.tokenId === firstLeg.tokenId),
 		).toBe(true);
 		expect(
 			await new PositionGapRuntimeStore(db).loadCohorts(scope, []),
@@ -1184,11 +1227,7 @@ describe("position-gap runtime persistence", () => {
 		expect(afterResolve.map((row) => row.cohortKey)).toContain(
 			lateCreation.cohortKey,
 		);
-		const resolvedReplay = projection(
-			afterResolve,
-			[firstPosition, latePosition],
-			5,
-		);
+		const resolvedReplay = projection(afterResolve, 5);
 		expect(resolvedReplay.creations).toEqual([]);
 
 		const [firstAfter] = await db

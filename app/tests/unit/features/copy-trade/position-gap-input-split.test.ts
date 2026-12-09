@@ -3,11 +3,14 @@
 
 /**
  * task.1791071031: the Position-gap input snapshot id hashes decision facts
- * only. Per-run facts (clock, quotes, refresh stamps) ride on the run row, and
- * replay joins the two back into the exact planner input.
+ * only. Per-run facts (clock, quotes with their read time, refresh stamps)
+ * ride on the run row, and replay joins the two back into the exact planner
+ * input. story.5035 (contract v4): the event slug, ratio and entered markets
+ * are decision facts.
  */
 import {
 	BLOCK,
+	CONFIG,
 	input,
 	NOW,
 	REVISION,
@@ -22,7 +25,7 @@ import {
 import { planPositionGapBook } from "@/features/copy-trade/position-gap-v3/batch-plan";
 import {
 	joinPositionGapInput,
-	POSITION_GAP_INPUT_CONTRACT_V3,
+	POSITION_GAP_INPUT_CONTRACT_V4,
 	splitPositionGapInput,
 } from "@/features/copy-trade/position-gap-v3/input-split";
 import type { PositionGapBookInputV1 } from "@/features/copy-trade/position-gap-v3/model";
@@ -33,7 +36,7 @@ function evaluate(value: PositionGapBookInputV1) {
 	return evaluateAlgorithm({
 		definition,
 		input: value,
-		config: { config_revision: "fixture-v1", configured_budget_usdc: 10 },
+		config: CONFIG,
 		implementationRevision: REVISION,
 		assignmentId: "assignment-1",
 		correlationId: "position-gap:test",
@@ -46,11 +49,30 @@ function stored<T>(value: T): T {
 }
 
 describe("Position-gap input split (task.1791071031)", () => {
-	it("binds the v3 input contract into the registered definition", () => {
+	it("binds the v4 input contract and market-entry identity into the registered definition", () => {
 		expect(definition.inputContractVersion).toBe(
-			POSITION_GAP_INPUT_CONTRACT_V3,
+			POSITION_GAP_INPUT_CONTRACT_V4,
 		);
-		expect(POSITION_GAP_INPUT_CONTRACT_V3).toBe("position-gap-book-input-v3");
+		expect(POSITION_GAP_INPUT_CONTRACT_V4).toBe("position-gap-book-input-v4");
+		expect(definition.codeVersion).toBe("position-gap-v3/market-entry-v1");
+		expect(definition.configSchemaVersion).toBe("position-gap-config-v2");
+	});
+
+	it("blocks with zero actions when the input ratio disagrees with the config", () => {
+		const run = evaluateAlgorithm({
+			definition,
+			input: { ...input(), ratio: 0.5 },
+			config: CONFIG,
+			implementationRevision: REVISION,
+			assignmentId: "assignment-1",
+			correlationId: "position-gap:test",
+		});
+		expect(run.decision).toMatchObject({
+			status: "blocked",
+			reason: "invalid_input",
+			orders: [],
+			cancellations: [],
+		});
 	});
 
 	it("reuses one input_snapshot_id when only the run facts differ", () => {
@@ -62,7 +84,13 @@ describe("Position-gap input split (task.1791071031)", () => {
 			venues: [
 				{
 					...later.venues[0],
-					quotes: [{ ...later.venues[0]?.quotes[0], bestAsk: 0.52 }],
+					quotes: [
+						{
+							...later.venues[0]?.quotes[0],
+							bestAsk: 0.52,
+							observedAtMs: NOW + 29_000,
+						},
+					],
 				},
 			],
 			targetCashObservedBlock: BLOCK + 13,
@@ -102,6 +130,7 @@ describe("Position-gap input split (task.1791071031)", () => {
 			"nowMs",
 			"venues",
 			"bestAsk",
+			"observedAtMs",
 			"snapshotId",
 			"updatedAtMs",
 			"expiresAtMs",
@@ -110,13 +139,15 @@ describe("Position-gap input split (task.1791071031)", () => {
 			"marketTitle",
 			"marketSlug",
 			"eventTitle",
-			"eventSlug",
 			"endDate",
 			"oppositeOutcome",
 		]) {
 			expect(text).not.toContain(absent);
 		}
 		expect(text).toContain("condition-1-yes");
+		// The market key of the entry gate is a decision fact.
+		expect(text).toContain('"eventSlug":"weather"');
+		expect(text).toContain('"enteredMarkets"');
 	});
 
 	it.each([
@@ -163,6 +194,23 @@ describe("Position-gap input split (task.1791071031)", () => {
 			"target cash",
 			(value: PositionGapBookInputV1) => {
 				(value as { targetCashPusdUsdc: number }).targetCashPusdUsdc = 5;
+			},
+		],
+		[
+			"an event slug",
+			(value: PositionGapBookInputV1) => {
+				const condition = value.snapshot.conditions[0];
+				if (condition) {
+					(condition as { eventSlug: string }).eventSlug = "weather-2";
+				}
+			},
+		],
+		[
+			"an entered market's pinned ratio",
+			(value: PositionGapBookInputV1) => {
+				(value as { enteredMarkets: unknown }).enteredMarkets = [
+					{ marketKey: "weather", ratio: 0.5 },
+				];
 			},
 		],
 	])("changes the id when %s changes", (_name, mutate) => {

@@ -4,18 +4,27 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	enteredPositionGapMarkets,
+	isEnteredMarketCohort,
+	marketEntryCohortCreations,
 	type PositionGapCohortState,
+	type PositionGapEnteredMarket,
+	type ProjectPositionGapCohortsInput,
 	projectPositionGapCohorts,
 } from "@/features/copy-trade/position-gap-cohorts";
 
-const position = {
+const leg = {
 	conditionId: "condition-1",
 	tokenId: "token-yes",
 	marketId: "prediction-market:polymarket:condition-1",
 	outcome: "YES",
-	netShares: 100,
-	activationPriceCap: 0.4,
+	shares: 100,
+	marketKey: "event-1",
 };
+
+const entered: ReadonlyMap<string, PositionGapEnteredMarket> = new Map([
+	["event-1", { ratio: 0.1, enteredAtMs: 1_000 }],
+]);
 
 function cohort(
 	overrides: Partial<PositionGapCohortState>,
@@ -23,11 +32,11 @@ function cohort(
 	return {
 		id: "cohort-1",
 		cohortKey: "cohort-1",
-		sourceKind: "target_buy",
-		conditionId: position.conditionId,
-		tokenId: position.tokenId,
-		marketId: position.marketId,
-		outcome: position.outcome,
+		sourceKind: "market_entry",
+		conditionId: leg.conditionId,
+		tokenId: leg.tokenId,
+		marketId: leg.marketId,
+		outcome: leg.outcome,
 		targetDeltaShares: 100,
 		scaleAtCreation: 0.1,
 		allowedMirrorShares: 10,
@@ -35,143 +44,120 @@ function cohort(
 		acquiredShares: 0,
 		openOrderShares: 0,
 		remainingShares: 10,
-		createdAtMs: 1,
+		createdAtMs: 1_000,
+		marketKey: "event-1",
 		...overrides,
 	};
 }
 
-function base(overrides: Record<string, unknown> = {}) {
+function base(
+	overrides: Partial<ProjectPositionGapCohortsInput> = {},
+): ProjectPositionGapCohortsInput {
 	return {
-		existing: [] as PositionGapCohortState[],
-		netTargetPositions: [position],
+		existing: [],
+		targetLegs: [leg],
+		enteredMarkets: entered,
 		activity: [],
 		snapshotId: "snapshot-1",
 		snapshotHash: "hash-1",
 		configRevision: "revision-1",
-		previousBudgetUsdc: null,
-		budgetUsdc: 40,
-		allocationDenominatorUsdc: 400,
-		scale: 0.1,
-		activation: false,
-		nowMs: 1_000,
+		nowMs: 5_000,
 		...overrides,
 	};
 }
 
-describe("projectPositionGapCohorts", () => {
-	it("creates one deterministic activation cohort and keeps sub-floor entitlement", () => {
-		const first = projectPositionGapCohorts(base({ activation: true }));
-		const second = projectPositionGapCohorts(base({ activation: true }));
+function buy(overrides: Partial<{ observedAtMs: number; tokenId: string }>) {
+	return {
+		fillId: "data-api:trade-1",
+		side: "BUY" as const,
+		conditionId: leg.conditionId,
+		tokenId: leg.tokenId,
+		marketId: leg.marketId,
+		outcome: leg.outcome,
+		shares: 20,
+		price: 0.35,
+		observedAtMs: 2_000,
+		...overrides,
+	};
+}
 
-		expect(first.creations).toHaveLength(1);
-		expect(first.creations[0]).toMatchObject({
-			sourceKind: "activation",
-			allowedMirrorShares: 10,
-			remainingShares: 10,
-			benchmarkTargetVwap: 0.4,
-		});
-		expect(second.creations[0]?.cohortKey).toBe(first.creations[0]?.cohortKey);
-	});
-
-	it("backfills a position omitted from the first complete snapshot exactly once", () => {
-		const latePosition = {
-			...position,
-			conditionId: "condition-2",
-			tokenId: "token-late",
-			marketId: "prediction-market:polymarket:condition-2",
-			netShares: 50,
-			activationPriceCap: 0.3,
-		};
-		const initial = projectPositionGapCohorts(base({ activation: true }));
-		const persistedInitial = cohort({
-			id: "persisted-initial",
-			cohortKey: initial.creations[0]?.cohortKey,
-			sourceKind: "activation",
-		});
-		const later = projectPositionGapCohorts(
-			base({
-				activation: true,
-				existing: [persistedInitial],
-				netTargetPositions: [position, latePosition],
-				snapshotId: "snapshot-2",
-				snapshotHash: "hash-2",
-				nowMs: 2_000,
-			}),
-		);
-
-		expect(later.creations).toHaveLength(1);
-		expect(later.creations[0]).toMatchObject({
-			sourceKind: "activation",
-			conditionId: latePosition.conditionId,
-			tokenId: latePosition.tokenId,
-			allowedMirrorShares: 5,
-			benchmarkTargetVwap: 0.3,
-		});
-		expect(
-			later.cohorts.find((entry) => entry.id === persistedInitial.id),
-		).toEqual(persistedInitial);
-
-		const persistedLate = cohort({
-			id: "persisted-late",
-			cohortKey: later.creations[0]?.cohortKey,
-			sourceKind: "activation",
-			conditionId: latePosition.conditionId,
-			tokenId: latePosition.tokenId,
-			marketId: latePosition.marketId,
-			targetDeltaShares: latePosition.netShares,
-			allowedMirrorShares: 5,
-			remainingShares: 5,
-			benchmarkTargetVwap: 0.3,
-			createdAtMs: 2_000,
-		});
-		const replay = projectPositionGapCohorts(
-			base({
-				activation: true,
-				existing: [persistedInitial, persistedLate],
-				netTargetPositions: [position, latePosition],
-				snapshotId: "snapshot-3",
-				snapshotHash: "hash-3",
-				nowMs: 3_000,
-			}),
-		);
-
-		expect(replay.creations).toEqual([]);
-	});
-
-	it("does not manufacture entitlement when scale rises without BUY or config growth", () => {
+describe("projectPositionGapCohorts (story.5035 market entry)", () => {
+	it("never creates entry rows itself: entry belongs to the planner", () => {
 		const result = projectPositionGapCohorts(
-			base({ existing: [cohort({})], scale: 0.2 }),
+			base({ enteredMarkets: new Map() }),
+		);
+
+		expect(result.creations).toEqual([]);
+		expect(result.reductions).toEqual([]);
+	});
+
+	it("writes a plan's entries as market_entry cohorts that pin the ratio", () => {
+		const creations = marketEntryCohortCreations({
+			entries: [
+				{
+					marketKey: "event-1",
+					ratio: 0.1,
+					entryNeedUsdc: 4,
+					legs: [
+						{
+							cohortId: "entry-key",
+							conditionId: leg.conditionId,
+							tokenId: leg.tokenId,
+							targetShares: 100,
+							allowedMirrorShares: 10,
+							benchmarkTargetVwap: 0.4,
+						},
+					],
+				},
+			],
+			marketIdFor: () => leg.marketId,
+			outcomeFor: () => "0",
+			snapshotId: "snapshot-1",
+			snapshotHash: "hash-1",
+			configRevision: "revision-1",
+			nowMs: 1_000,
+		});
+
+		expect(creations).toEqual([
+			expect.objectContaining({
+				cohortKey: "entry-key",
+				sourceKind: "market_entry",
+				sourceEventId: null,
+				scaleAtCreation: 0.1,
+				allowedMirrorShares: 10,
+				remainingShares: 10,
+				benchmarkTargetVwap: 0.4,
+				createdAtMs: 1_000,
+				provenance: expect.objectContaining({
+					market_key: "event-1",
+					entry_need_usdc: 4,
+				}),
+			}),
+		]);
+		const projected = projectPositionGapCohorts(
+			base({
+				existing: [cohort({ cohortKey: "entry-key", id: "entry-key" })],
+			}),
+		);
+		expect(enteredPositionGapMarkets(projected.cohorts)).toEqual(
+			new Map([["event-1", { ratio: 0.1, enteredAtMs: 1_000 }]]),
+		);
+	});
+
+	it("does not manufacture entitlement when the configured ratio changes", () => {
+		const result = projectPositionGapCohorts(
+			base({
+				existing: [cohort({})],
+				configRevision: "revision-2",
+			}),
 		);
 
 		expect(result.creations).toEqual([]);
 		expect(result.cohorts[0]?.allowedMirrorShares).toBe(10);
 	});
 
-	it("fails closed when the complete-set-netted activation cap is unavailable", () => {
-		const result = projectPositionGapCohorts(
-			base({
-				activation: true,
-				netTargetPositions: [{ ...position, activationPriceCap: null }],
-			}),
-		);
-
-		expect(result.creations).toEqual([]);
-	});
-
-	it("creates a stable cohort for an observed BUY and dedupes replay", () => {
-		const activity = [
-			{
-				fillId: "data-api:trade-1",
-				side: "BUY" as const,
-				conditionId: position.conditionId,
-				tokenId: position.tokenId,
-				marketId: position.marketId,
-				outcome: position.outcome,
-				shares: 20,
-				price: 0.35,
-				observedAtMs: 2_000,
-			},
-		];
+	it("follows a target BUY after entry at the pinned ratio and dedupes replay", () => {
+		const activity = [buy({})];
 		const first = projectPositionGapCohorts(base({ activity }));
 		const replay = projectPositionGapCohorts(
 			base({
@@ -179,7 +165,8 @@ describe("projectPositionGapCohorts", () => {
 				existing: [
 					cohort({
 						id: "persisted",
-						cohortKey: first.creations[0]?.cohortKey,
+						cohortKey: first.creations[0]?.cohortKey ?? "missing",
+						sourceKind: "target_buy",
 						allowedMirrorShares: 2,
 						remainingShares: 2,
 					}),
@@ -187,42 +174,68 @@ describe("projectPositionGapCohorts", () => {
 			}),
 		);
 
-		expect(first.creations[0]).toMatchObject({
-			sourceKind: "target_buy",
-			targetDeltaShares: 20,
-			allowedMirrorShares: 2,
-			benchmarkTargetVwap: 0.35,
-		});
+		expect(first.creations).toEqual([
+			expect.objectContaining({
+				sourceKind: "target_buy",
+				targetDeltaShares: 20,
+				scaleAtCreation: 0.1,
+				allowedMirrorShares: 2,
+				benchmarkTargetVwap: 0.35,
+				provenance: expect.objectContaining({ market_key: "event-1" }),
+			}),
+		]);
+		expect(
+			first.cohorts.find(
+				(entry) => entry.cohortKey === first.creations[0]?.cohortKey,
+			)?.marketKey,
+		).toBe("event-1");
 		expect(replay.creations).toEqual([]);
 	});
 
-	it("reduces highest benchmark then newest and never reduces acquired shares", () => {
+	it("ignores a BUY at or before entry and a BUY in a market not entered", () => {
+		const atEntry = projectPositionGapCohorts(
+			base({ activity: [buy({ observedAtMs: 1_000 })] }),
+		);
+		const notEntered = projectPositionGapCohorts(
+			base({
+				targetLegs: [{ ...leg, marketKey: "event-2" }],
+				activity: [buy({})],
+			}),
+		);
+
+		expect(atEntry.creations).toEqual([]);
+		expect(notEntered.creations).toEqual([]);
+	});
+
+	it("reduces highest benchmark then newest to the pinned ratio and never reduces acquired shares", () => {
 		const result = projectPositionGapCohorts(
 			base({
-				netTargetPositions: [{ ...position, netShares: 50 }],
+				targetLegs: [{ ...leg, shares: 50 }],
 				existing: [
 					cohort({
 						id: "low",
 						cohortKey: "low",
 						benchmarkTargetVwap: 0.3,
-						createdAtMs: 1,
+						createdAtMs: 1_000,
 					}),
 					cohort({
 						id: "high-old",
 						cohortKey: "high-old",
+						sourceKind: "target_buy",
 						benchmarkTargetVwap: 0.7,
 						allowedMirrorShares: 4,
 						remainingShares: 4,
-						createdAtMs: 2,
+						createdAtMs: 2_000,
 					}),
 					cohort({
 						id: "high-new",
 						cohortKey: "high-new",
+						sourceKind: "target_buy",
 						benchmarkTargetVwap: 0.7,
 						allowedMirrorShares: 3,
 						acquiredShares: 2,
 						remainingShares: 1,
-						createdAtMs: 3,
+						createdAtMs: 3_000,
 					}),
 				],
 			}),
@@ -235,31 +248,46 @@ describe("projectPositionGapCohorts", () => {
 		]);
 		expect(
 			result.cohorts.find((entry) => entry.id === "high-new"),
-		).toMatchObject({
-			allowedMirrorShares: 2,
-			acquiredShares: 2,
+		).toMatchObject({ allowedMirrorShares: 2, acquiredShares: 2 });
+		expect(result.cohorts.find((entry) => entry.id === "low")).toMatchObject({
+			allowedMirrorShares: 3,
 		});
 	});
 
-	it("creates explicit config-increase cohorts instead of raising old rows", () => {
+	it("leaves rows of earlier versions inert: never reduced, never followed", () => {
+		const legacy = cohort({
+			id: "legacy",
+			cohortKey: "legacy",
+			sourceKind: "activation",
+			marketKey: null,
+			allowedMirrorShares: 50,
+			remainingShares: 50,
+		});
+		const result = projectPositionGapCohorts(
+			base({ targetLegs: [{ ...leg, shares: 10 }], existing: [legacy] }),
+		);
+
+		expect(result.reductions).toEqual([]);
+		expect(result.cohorts).toEqual([legacy]);
+		expect(isEnteredMarketCohort(legacy, entered)).toBe(false);
+		expect(isEnteredMarketCohort(cohort({}), entered)).toBe(true);
+	});
+
+	it("reduces a leg that left the target book to its acquired shares", () => {
 		const result = projectPositionGapCohorts(
 			base({
-				existing: [cohort({})],
-				previousBudgetUsdc: 40,
-				budgetUsdc: 60,
-				scale: 0.15,
-				configRevision: "revision-2",
+				targetLegs: [],
+				existing: [cohort({ acquiredShares: 4, remainingShares: 6 })],
 			}),
 		);
 
-		expect(result.creations).toHaveLength(1);
-		expect(result.creations[0]).toMatchObject({
-			sourceKind: "config_increase",
-			allowedMirrorShares: 5,
-		});
-		expect(
-			result.cohorts.find((entry) => entry.id === "cohort-1"),
-		).toMatchObject({ allowedMirrorShares: 10 });
+		expect(result.reductions).toEqual([
+			expect.objectContaining({
+				cohortId: "cohort-1",
+				allowedMirrorShares: 4,
+				remainingShares: 0,
+			}),
+		]);
 	});
 
 	it("counts fully acquired (resolved-like) rows in the per-token allowance, so live cohorts shrink (bug.5051 behavior pin)", () => {
@@ -267,7 +295,7 @@ describe("projectPositionGapCohorts", () => {
 		// the live cohort at 8 instead of shrinking it to 2.
 		const result = projectPositionGapCohorts(
 			base({
-				netTargetPositions: [{ ...position, netShares: 120 }],
+				targetLegs: [{ ...leg, shares: 120 }],
 				existing: [
 					cohort({
 						id: "resolved-like",
@@ -275,14 +303,15 @@ describe("projectPositionGapCohorts", () => {
 						allowedMirrorShares: 10,
 						acquiredShares: 10,
 						remainingShares: 0,
-						createdAtMs: 1,
+						createdAtMs: 1_000,
 					}),
 					cohort({
 						id: "live",
 						cohortKey: "live",
+						sourceKind: "target_buy",
 						allowedMirrorShares: 8,
 						remainingShares: 8,
-						createdAtMs: 2,
+						createdAtMs: 2_000,
 					}),
 				],
 			}),

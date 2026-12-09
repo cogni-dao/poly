@@ -11,6 +11,13 @@ export const REVISION = "0123456789abcdef0123456789abcdef01234567";
 export const NOW = Date.parse("2026-10-08T02:30:00.000Z");
 export const BLOCK = 95_148_252;
 
+/** Algorithm config matching `input()` (position-gap-config-v2, story.5035). */
+export const CONFIG = {
+	config_revision: "fixture-v1",
+	ratio: 1,
+	market_gate_floor_multiple: 2,
+} as const;
+
 export function book(): TargetBookSnapshotV1 {
 	return {
 		version: 1,
@@ -70,14 +77,14 @@ export function input(): PositionGapBookInputV1 {
 	return {
 		nowMs: NOW,
 		snapshot: book(),
-		sleeveBudgetUsdc: 10,
+		ratio: CONFIG.ratio,
+		marketGateFloorMultiple: CONFIG.market_gate_floor_multiple,
+		enteredMarkets: [{ marketKey: "weather", ratio: CONFIG.ratio }],
 		targetCashPusdUsdc: 0,
 		targetCashUsdcEUsdc: 0,
 		targetCashObservedBlock: BLOCK,
 		actualWalletCashUsdc: 10,
 		confirmedBuyNotionalCashHeadroomUsdc: 10,
-		confirmedSleeveHeadroomUsdc: 10,
-		confirmedStrategyCapHeadroomUsdc: 10,
 		confirmedAccountCapHeadroomUsdc: 10,
 		confirmedPerOrderCapUsdc: 2,
 		confirmedRemainingIntentCount: 8,
@@ -93,16 +100,17 @@ export function input(): PositionGapBookInputV1 {
 						tickSize: 0.01,
 						minOrderShares: 1,
 						minOrderUsdc: 1,
+						observedAtMs: NOW - 1_000,
 					},
 				],
 			},
 		],
 		cohorts: [
 			{
-				cohortId: "activation:condition-1-yes",
+				cohortId: "entry:condition-1-yes",
 				conditionId: "condition-1",
 				tokenId: "condition-1-yes",
-				kind: "activation",
+				kind: "market_entry",
 				allowedMirrorShares: 10,
 				acquiredMirrorShares: 0,
 				availableNewBuyShares: 10,

@@ -40,6 +40,22 @@ const mirrorMaxUsdcPerTradeSchema = z
 const mirrorCapitalBudgetUsdcSchema = mirrorMaxUsdcPerTradeSchema.nullable();
 
 /**
+ * story.5035 — Position-gap ratio `k`: desired shares = k × the target's gross
+ * shares, pinned per market when the market is entered. Positive, at most 12
+ * decimals (`numeric(20,12)`); null means unset, which keeps Position-gap
+ * from trading. Never derived from NAV or the target's wealth.
+ */
+const mirrorPositionGapRatioSchema = z
+  .number()
+  .positive()
+  .finite()
+  .max(1_000)
+  .refine((n) => Math.abs(n * 1e12 - Math.round(n * 1e12)) < 1e-3, {
+    message: "Expected a value with at most 12 decimal places",
+  })
+  .nullable();
+
+/**
  * story.5028 — optional entry-price floor for `target_percentile_scaled`.
  * Strictly between 0 and 1 (DB CHECK mirrors it), at most 4 decimals
  * (`numeric(5,4)`); null means off.
@@ -108,6 +124,8 @@ const targetPolicySchema = z.object({
     mirrorMaxAllocPerConditionUsdcSchema.optional(),
   /** Position-gap portfolio budget. Null/omitted uses full NAV for one target. */
   mirror_capital_budget_usdc: mirrorCapitalBudgetUsdcSchema.optional(),
+  /** story.5035 Position-gap ratio `k`; on PATCH, omitted leaves the stored value. */
+  mirror_position_gap_ratio: mirrorPositionGapRatioSchema.optional(),
   /**
    * Entry-price floor (0<x<1) for `target_percentile_scaled`; BUYs below it
    * skip. Null/omitted = off. On PATCH, omitted leaves the stored value.
@@ -145,6 +163,8 @@ const targetSchema = z.object({
     mirrorMaxAllocPerConditionUsdcSchema.nullable(),
   /** Position-gap portfolio budget. Null means full NAV for one target. */
   mirror_capital_budget_usdc: mirrorCapitalBudgetUsdcSchema,
+  /** story.5035 Position-gap ratio `k`; null = unset (Position-gap does not trade). */
+  mirror_position_gap_ratio: mirrorPositionGapRatioSchema.optional(),
   /** Entry-price floor for `target_percentile_scaled`; null = off. */
   min_entry_price: minEntryPriceSchema.optional(),
   /** Optimistic-concurrency token and cold-start fence for this configuration. */
@@ -182,6 +202,8 @@ const targetCreateInputSchema = z.object({
     mirrorMaxAllocPerConditionUsdcSchema.optional(),
   /** Position-gap portfolio budget. Null/omitted uses full NAV for one target. */
   mirror_capital_budget_usdc: mirrorCapitalBudgetUsdcSchema.optional(),
+  /** story.5035 Position-gap ratio `k`; null/omitted = unset. */
+  mirror_position_gap_ratio: mirrorPositionGapRatioSchema.optional(),
   /** Entry-price floor (0<x<1) for `target_percentile_scaled`; null/omitted = off. */
   min_entry_price: minEntryPriceSchema.optional(),
 });
