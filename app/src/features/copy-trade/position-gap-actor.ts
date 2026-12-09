@@ -786,13 +786,15 @@ export function startPositionGapActor(
 			ratio,
 			marketGateFloorMultiple: POSITION_GAP_MARKET_GATE_FLOOR_MULTIPLE,
 			enteredMarketKeys: new Set(enteredMarkets.keys()),
+			// The same exposure facts the planner's prior-holding gate reads.
 			exposedConditionIds: new Set([
 				...holdings
 					.filter((holding) => holding.shares > 0)
 					.map((holding) => holding.conditionId),
 				...runtime.openBuyOrders.map((order) => order.conditionId),
-				...runtime.activeBuys.map((buy) => buy.conditionId),
-				...unmanagedBuyExposure.map((exposure) => exposure.conditionId),
+				...unmanagedBuyExposure
+					.filter((exposure) => exposure.remainingShares > 0)
+					.map((exposure) => exposure.conditionId),
 			]),
 			knownFloors: new Map(
 				[...venueCache].map(([tokenId, cached]) => [tokenId, cached.quote]),
@@ -881,7 +883,12 @@ export function startPositionGapActor(
 			snapshotId: freshSnapshot.snapshotId,
 			snapshotHash,
 			configRevision: deps.configRevision,
-			nowMs: decidedAtMs,
+			// The entry's causal boundary: the target book already holds every fill
+			// up to its Data API computation time, so growth follows only fills
+			// observed after it (no double count, no gap).
+			nowMs: Number.isFinite(sourceComputedAtMs)
+				? Math.min(sourceComputedAtMs, decidedAtMs)
+				: decidedAtMs,
 		});
 		logMarketDecisions(plan.markets, evaluation.lineage);
 		await persistAndExecute({
