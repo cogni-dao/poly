@@ -282,17 +282,17 @@ describe("position-gap-v3 strict price cohorts", () => {
 		).toEqual({ ok: true, price: 0.5 });
 	});
 
-	it("rests one tick under a cheaper ask and never pays the ask", () => {
+	it("takes an ask at or below the target VWAP and never prices above it", () => {
 		expect(
 			strictBuyLimitPrice({
 				targetVwap: 0.507,
 				bestAsk: 0.493,
 				tickSize: 0.01,
 			}),
-		).toEqual({ ok: true, price: 0.48 });
+		).toEqual({ ok: true, price: 0.49 });
 		expect(
-			strictBuyLimitPrice({ targetVwap: 0.5, bestAsk: 0.01, tickSize: 0.01 }),
-		).toEqual({ ok: false, reason: "invalid_price" });
+			strictBuyLimitPrice({ targetVwap: 0.5, bestAsk: 0.5, tickSize: 0.01 }),
+		).toEqual({ ok: true, price: 0.5 });
 	});
 });
 
@@ -1066,7 +1066,7 @@ describe("position-gap-v3 whole-book planning", () => {
 
 		expect(withAsk(null).intents[0]?.limitPrice).toBe(0.5);
 		expect(withAsk(0.8).intents[0]?.limitPrice).toBe(0.5);
-		expect(withAsk(0.45).intents[0]?.limitPrice).toBe(0.44);
+		expect(withAsk(0.45).intents[0]?.limitPrice).toBe(0.45);
 		expect(noNotionalHeadroom.intents).toEqual([]);
 		expect(noNotionalHeadroom.actualWalletCashUsdc).toBe(11);
 		expect(noNotionalHeadroom.minimumFeasibleSleeveUsdc).toBe(1);
@@ -1477,7 +1477,7 @@ describe("position-gap-v3 market entry (story.5035)", () => {
 		).toBe(true);
 	});
 
-	it("refuses a market whose catch-up does not fit cash and enters the one that does (S11)", () => {
+	it("enters the smallest catch-up first and refuses a market whose catch-up does not fit cash (S11)", () => {
 		const book = snapshot([
 			twoSided(),
 			condition({
@@ -1510,6 +1510,24 @@ describe("position-gap-v3 market entry (story.5035)", () => {
 			}),
 		]);
 		expect(plan.intents.map((intent) => intent.tokenId)).toEqual(["small-yes"]);
+		// $16 fits either market alone; smallest first enters the $5 market and
+		// leaves $11, so the $15.80 market waits (largest first would enter it).
+		const both = planPositionGapBook(
+			input(
+				book,
+				{ ratio: 0.02, confirmedBuyNotionalCashHeadroomUsdc: 16 },
+				{ entered: false },
+			),
+		);
+		expect(both.entries.map((entry) => entry.marketKey)).toEqual([
+			"event-small",
+		]);
+		expect(both.markets).toContainEqual(
+			expect.objectContaining({
+				marketKey: "event-condition-1",
+				reason: "market_gate_cash",
+			}),
+		);
 		expect(
 			planPositionGapBook(
 				input(
@@ -1755,7 +1773,7 @@ describe("position-gap-v3 market entry (story.5035)", () => {
 		expect(JSON.stringify(planPositionGapBook(value))).toBe(first);
 	});
 
-	it("ranks entry venue reads by catch-up cost and reads whole markets only", () => {
+	it("ranks entry venue reads smallest catch-up first and reads whole markets only", () => {
 		const book = snapshot([
 			twoSided(),
 			condition({ conditionId: "small", leftShares: 500, rightShares: 0 }),
@@ -1781,7 +1799,8 @@ describe("position-gap-v3 market entry (story.5035)", () => {
 			maxTokens: 16,
 		});
 
-		expect([...reads]).toEqual(["condition-1-yes", "condition-1-no"]);
+		// small ($5, 1 token) first; the two-token market no longer fits 2 tokens.
+		expect([...reads]).toEqual(["small-yes"]);
 		expect([...roomForAll].sort()).toEqual(["held-yes", "small-yes"]);
 	});
 });

@@ -48,8 +48,9 @@ export function marketEntryCohortKey(
  * floor (a known quote's floor, else 5 shares and $1). A market whose
  * catch-up cost exceeds the entry headroom is skipped: it cannot enter, so it
  * must not starve the read budget. Rank by catch-up cost
- * `ratio × Σ shares × VWAP` (largest first), then market key; take whole
- * markets that fit `maxTokens` tokens, but always the whole top market.
+ * `ratio × Σ shares × VWAP` (smallest first, the planner's entry order), then
+ * market key; take whole markets that fit `maxTokens` tokens, but always the
+ * whole top market.
  */
 export function selectEntryVenueReads(input: {
 	snapshot: TargetBookSnapshotV1;
@@ -119,7 +120,7 @@ export function selectEntryVenueReads(input: {
 		)
 		.sort(
 			([leftKey, left], [rightKey, right]) =>
-				right.costUsdc - left.costUsdc || leftKey.localeCompare(rightKey),
+				left.costUsdc - right.costUsdc || leftKey.localeCompare(rightKey),
 		);
 	const selected = new Set<string>();
 	for (const [, market] of ranked) {

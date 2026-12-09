@@ -10,7 +10,8 @@
  *   - ENTRY_GATE — the planner alone decides entry. A market (event slug) enters
  *     whole or not at all: every leg clears `marketGateFloorMultiple × floor`
  *     on a fresh quote, the account holds nothing in it, and the catch-up fits
- *     the entry headroom. A refused market yields zero intents.
+ *     the entry headroom. Candidates enter smallest catch-up first (more
+ *     markets enter), ties by market key. A refused market yields zero intents.
  *   - RATIO_PINNED / CONFIGURED_RATIO — desired shares = market ratio × target
  *     gross shares. A new market uses the configured `ratio`; an entered market
  *     keeps the ratio it entered with. No ratio is derived from NAV or wealth.
@@ -253,8 +254,9 @@ export function planPositionGapBook(
 		});
 	}
 
-	// Largest catch-up first, then market key. Each entry consumes headroom
-	// from the markets after it in this plan.
+	// Smallest catch-up first, then market key: when cash cannot cover every
+	// candidate, more markets enter. Each entry consumes headroom from the
+	// markets after it in this plan. Markets with missing facts sort last.
 	let entryHeadroomUsdc = Math.max(
 		0,
 		Math.min(
@@ -264,7 +266,8 @@ export function planPositionGapBook(
 	);
 	candidates.sort(
 		(left, right) =>
-			(right.gate.entryNeedUsdc ?? -1) - (left.gate.entryNeedUsdc ?? -1) ||
+			(left.gate.entryNeedUsdc ?? Number.POSITIVE_INFINITY) -
+				(right.gate.entryNeedUsdc ?? Number.POSITIVE_INFINITY) ||
 			left.marketKey.localeCompare(right.marketKey),
 	);
 	for (const candidate of candidates) {
