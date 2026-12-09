@@ -36,6 +36,12 @@ vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
 }));
 
+vi.mock("@/app/(app)/dashboard/_components/MarketDeltaHistogram", () => ({
+  MarketDeltaHistogram: ({ interval }: { interval: string }) => (
+    <div data-testid="delta-histogram">histogram {interval}</div>
+  ),
+}));
+
 vi.mock("@/app/(app)/dashboard/_hooks/useWalletDashboard", () => ({
   WALLET_DASHBOARD_QUERY_KEY: "dashboard-wallet-snapshot",
   useWalletDashboard: () => ({
@@ -428,6 +434,25 @@ describe("dashboard missing read-model states", () => {
     expect(screen.queryByText(/saved read/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/observer/i)).not.toBeInTheDocument();
     expect(screen.queryByText("No P/L history yet.")).not.toBeInTheDocument();
+  });
+
+  it("renders one |Δ| histogram above the tabs: in the default Positions view and still after switching to Markets", () => {
+    state.execution = {
+      address: "0x1111111111111111111111111111111111111111",
+      freshness: "live",
+      capturedAt: "2026-10-02T12:00:00.000Z",
+      dailyTradeCounts: [],
+      live_positions: [],
+      market_groups: [],
+      closed_positions: [],
+      warnings: [],
+    };
+    render(<ExecutionActivityCard />);
+    // Default view is Positions.
+    expect(screen.getByText("Positions", { selector: "h2, h3, span, div" })).toBeInTheDocument();
+    expect(screen.getAllByTestId("delta-histogram")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Markets" }));
+    expect(screen.getAllByTestId("delta-histogram")).toHaveLength(1);
   });
 
   it("renders never-observed live positions as unavailable, not Live(0) or empty", () => {

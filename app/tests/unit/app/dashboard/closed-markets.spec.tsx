@@ -131,7 +131,8 @@ beforeEach(() => {
 describe("ClosedMarkets", () => {
 	it("lists the saved rows: title (or slug), |gap| and the finished date, with the histogram of the aggregate", () => {
 		render(<ClosedMarkets interval="1W" />);
-		expect(screen.getByText("histogram 29")).toBeInTheDocument();
+		// The |Δ| histogram is one card above the tabs, not part of this list.
+		expect(screen.queryByText(/^histogram/)).not.toBeInTheDocument();
 		expect(screen.getByText("29 finished markets")).toBeInTheDocument();
 		expect(screen.getByText("CS2: TS7 vs Nemi1")).toBeInTheDocument();
 		// No saved title: the slug is the label, never a blank.

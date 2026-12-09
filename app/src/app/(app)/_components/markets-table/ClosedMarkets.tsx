@@ -5,7 +5,8 @@
  * Module: `@app/(app)/_components/markets-table/ClosedMarkets`
  * Purpose: The dashboard Markets table, Closed view: every finished market of the interval
  *   from the saved market-delta rows (`poly.account.market-deltas.v1`), keyset-paged, sorted
- *   by |gap| with the sort in the URL, plus the |Δ| histogram of the SQL aggregate.
+ *   by |gap| with the sort in the URL. The |Δ| histogram is one card above the Positions and Markets
+ *   tabs (`MarketDeltaHistogram`), so it shows in every view.
  * Scope: Client component. It renders what the capability returned; it computes no return,
  *   gap, median or bin. The list is the rows, never the 30-position closed preview.
  * Invariants:
@@ -44,7 +45,7 @@ import {
 	TableRow,
 } from "@/components/vendor/shadcn/table";
 import { useMarketDeltas } from "../../dashboard/_hooks/useMarketDeltas";
-import { DeltaDistribution, formatPct } from "./DeltaDistribution";
+import { formatPct } from "./DeltaDistribution";
 import { formatMarketUsd } from "./format";
 
 const SORT_PARAM = "market_sort";
@@ -162,11 +163,6 @@ export function ClosedMarkets({ interval }: ClosedMarketsProps): ReactElement {
 
 	return (
 		<div className="space-y-2">
-			<DeltaDistribution
-				aggregate={aggregate.data?.aggregate}
-				freshness={aggregate.data?.freshness}
-				subtitle={`closed · ${interval}`}
-			/>
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<span className="font-mono text-muted-foreground text-xs tabular-nums">
 					{eligible === undefined ? "Closed" : `${eligible} finished markets`}

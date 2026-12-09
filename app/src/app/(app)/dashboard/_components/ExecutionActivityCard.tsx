@@ -21,11 +21,11 @@
  *   - MISSING_MODEL_IS_NOT_EMPTY: when the current-position read model is
  *     unavailable, the Live count and empty state render as unavailable rather
  *     than claiming there are zero open positions.
- *   - CLOSED_MARKETS_FROM_SAVED_ROWS (story.5031): the Markets tab's Closed view and its
- *     |Δ| histogram read the saved market-delta rows through `poly.account.market-deltas.v1`
+ *   - CLOSED_MARKETS_FROM_SAVED_ROWS (story.5031): the Markets tab's Closed view and the one |Δ|
+ *     histogram above the tabs (visible in every view) read the saved market-delta rows through `poly.account.market-deltas.v1`
  *     (every finished market of the interval, keyset-paged, sorted by |gap|). The 30-position
  *     preview of the snapshot decides nothing there. The Live view is unchanged and has no gap.
- *     The Positions tab shows no |Δ| histogram: a per-position gap was client math on stale marks.
+ *     The Positions tab has no per-position |Δ| histogram of its own: a per-position gap was client math on stale marks.
  *   - SHARED_ACCOUNT_READ: the owner dashboard and approved account-read tools
  *     receive this same snapshot through `portfolioSnapshotAccountReadHandler`.
  * Side-effects: IO (React Query), clipboard (user-triggered).
@@ -53,6 +53,7 @@ import {
   type StatusFilter,
 } from "@/app/(app)/_components/markets-table";
 import { PositionsTable } from "@/app/(app)/_components/positions-table";
+import { MarketDeltaHistogram } from "./MarketDeltaHistogram";
 import {
   Card,
   CardContent,
@@ -213,6 +214,10 @@ export function ExecutionActivityCard(): ReactElement {
   );
 
   return (
+    <div className="space-y-4">
+      {accessWarning ? null : (
+        <MarketDeltaHistogram interval={dashboard.interval} />
+      )}
     <Card id="markets">
       <CardHeader className="px-5 py-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -279,6 +284,7 @@ export function ExecutionActivityCard(): ReactElement {
         )}
       </CardContent>
     </Card>
+    </div>
   );
 }
 

@@ -20,11 +20,8 @@ export const MARKET_DELTAS_QUERY_KEY = "dashboard-market-deltas";
  * row of the interval from one `limit=0` request, and the rows as a keyset-paged list. The
  * 30-position closed preview of the dashboard snapshot decides nothing here.
  */
-export function useMarketDeltas(
-	interval: PolyWalletOverviewInterval,
-	sort: PolyMarketDeltasSort,
-) {
-	const aggregate = useQuery({
+export function useMarketDeltasAggregate(interval: PolyWalletOverviewInterval) {
+	return useQuery({
 		queryKey: [MARKET_DELTAS_QUERY_KEY, "aggregate", interval],
 		queryFn: () =>
 			fetchMarketDeltas({
@@ -37,6 +34,14 @@ export function useMarketDeltas(
 		gcTime: 5 * 60_000,
 		retry: 1,
 	});
+}
+
+export function useMarketDeltas(
+	interval: PolyWalletOverviewInterval,
+	sort: PolyMarketDeltasSort,
+) {
+	// The same query the page-level histogram uses: one fetch for both.
+	const aggregate = useMarketDeltasAggregate(interval);
 	const rows = useInfiniteQuery({
 		queryKey: [MARKET_DELTAS_QUERY_KEY, "rows", interval, sort],
 		initialPageParam: undefined as string | undefined,
