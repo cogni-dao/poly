@@ -26,7 +26,13 @@
  *     statement, each in its own short transaction under `SET LOCAL statement_timeout` of 5s;
  *     a tick stops at a 20s deadline and yields to the event loop between batches. Bounds the
  *     WAL a tick writes (about its deleted bytes) below the default 1 GB `max_wal_size`.
- *   - INDEXES_OR_NO_PROBE: the `NOT EXISTS` probes need four indexes built CONCURRENTLY by the
+ *   - REPLAY_SAMPLE: the oldest snapshot of each (account, algorithm_id, target, UTC clock hour)
+ *     stays until it is 90 days old (the target is the lowest `target_id` of its decisions, else
+ *     of its runs, else none). Only the oldest run of a sample snapshot stays. Keys are resolved
+ *     for the whole hour in one statement before the batch deletes runs and snapshots by id in
+ *     one transaction, so a deleted run never changes a key. Each account keeps an in-memory
+ *     hour cursor that resets daily and at restart (task.1791071033).
+ *   - INDEXES_OR_NO_PROBE: the `NOT EXISTS` probes need five indexes built CONCURRENTLY by the
  *     hydration-index sidecar; a tick that finds one missing or invalid logs
  *     `poly.db_retention.skipped` and probes nothing.
  *   - MODE_IS_CODE: candidate-a and preview delete; every other environment (production
@@ -84,6 +90,10 @@ export const RUNS_PER_TICK = 2_000;
 export const SNAPSHOTS_PER_TICK = 200;
 /** Runs are small; snapshots are 0.8-2.3 MB each, so the snapshot batch is smaller. */
 export const RUN_BATCH_LIMIT = 500;
+/** Hour batch: most runs one statement deletes; a full statement means the hour is not done. */
+export const HOUR_RUNS_LIMIT = 2_000;
+/** Hour batch: most pinned snapshots whose expired runs one statement may delete. */
+export const PINNED_PER_HOUR = 500;
 export const SNAPSHOT_BATCH_LIMIT = 50;
 /** Per-statement ceiling (SET LOCAL, transaction scoped; the shared pool never inherits it). */
 export const RETENTION_STATEMENT_TIMEOUT_MS = 5_000;
@@ -101,12 +111,13 @@ export const DRY_RUN_STALLED_TICK_DEADLINE_MS = 30_000;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
-/** The probe indexes, all built CONCURRENTLY by the `0101` sidecar manifest. */
+/** The probe indexes, all built CONCURRENTLY by the `0107` sidecar manifest. */
 export const REQUIRED_RETENTION_INDEXES = [
 	"poly_position_gap_runs_input_snapshot_idx",
 	"poly_position_gap_cohorts_created_run_idx",
 	"poly_copy_trade_decisions_input_snapshot_idx",
 	"poly_copy_trade_fills_input_snapshot_idx",
+	"poly_copy_trade_decisions_snapshot_target_idx",
 ] as const;
 
 export type RetentionMode = "delete" | "dry_run";
@@ -171,7 +182,8 @@ export function runIsExpired(alias: string, at: SQL = cutoff): SQL {
 }
 
 /**
- * Pass 1, one (account, target). The age scan uses the account+target+started_at index, so
+ * Pass 1, one (account, target), for runs with no snapshot (runs that reference a snapshot are
+ * deleted with it, in the hour batch below). The age scan uses the account+target+started_at index, so
  * every statement is prefix-bounded. The outer DELETE re-checks the full predicate on the row
  * it deletes, in the same statement, so a reference committed before the statement started keeps it.
  */
@@ -188,10 +200,12 @@ export function pruneRunsStatement(
         SELECT r.id FROM poly_position_gap_runs r
         WHERE r.billing_account_id = ${billingAccountId}
           AND r.target_id = ${targetId}::uuid
-          AND ${runIsExpired("r")}
+          AND r.input_snapshot_id IS NULL
+        AND ${runIsExpired("r")}
         ORDER BY r.started_at
         LIMIT ${limit}::int
       )
+      AND d.input_snapshot_id IS NULL
       AND ${runIsExpired("d")}
     RETURNING 1
   )
@@ -252,28 +266,157 @@ export function snapshotIsUnreferenced(
 }
 
 /**
- * Pass 2, one account. Age scan uses `poly_algorithm_input_snapshots_created_idx
- * (billing_account_id, created_at DESC)`; probes use the runs/fills/decisions
- * `(billing_account_id, input_snapshot_id)` indexes. The outer DELETE re-checks every
- * `NOT EXISTS` on the row it deletes, in the same statement. `pg_column_size` reports the stored (possibly
- * compressed or out-of-line) size of a value.
+ * The replay-sample hour batch (task.1791071033). One account, one UTC clock hour.
+ *
+ * Sample key = (algorithm_id, target) per hour, where the target is the lowest `target_id`
+ * among the decisions that reference the snapshot, else the lowest among the runs that
+ * reference it, else none. The oldest snapshot of each key-hour (ties on `id`) is a replay
+ * sample until it is 90 days old. Keys are resolved for the whole hour in one statement
+ * BEFORE any run is deleted, so a deleted run never changes a key.
  */
-export function pruneSnapshotsStatement(
+const SAMPLE_CUTOFF = sql`now() - make_interval(days => ${SAMPLE_DAYS}::int)`;
+
+/** The UTC hour of the oldest aged snapshot after `after` (timestamptz text), or no row. */
+export function sampleHourEdgeStatement(
 	billingAccountId: string,
+	after: string,
+): SQL {
+	return sql`SELECT (date_trunc('hour', min(s.created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::text AS hour_start
+    FROM poly_algorithm_input_snapshots s
+    WHERE s.billing_account_id = ${billingAccountId}
+      AND s.created_at > ${after}::timestamptz
+      AND s.created_at < ${cutoff}`;
+}
+
+/**
+ * The plan for one hour: `sample` rows stay; `delete` rows (oldest first, at most `limit`)
+ * are aged, not a sample, and pinned by no fill, no placed/error decision and no kept run.
+ */
+export function sampleHourPlanStatement(
+	billingAccountId: string,
+	hourStart: string,
 	limit: number = SNAPSHOT_BATCH_LIMIT,
 ): SQL {
+	return sql`WITH hs AS (
+      SELECT s.input_snapshot_id AS id, s.billing_account_id, s.input_snapshot_id,
+        s.algorithm_id, s.created_at,
+        COALESCE(
+          (SELECT dc.target_id::text FROM poly_copy_trade_decisions dc
+            WHERE dc.billing_account_id = s.billing_account_id
+              AND dc.input_snapshot_id = s.input_snapshot_id
+            ORDER BY dc.target_id LIMIT 1),
+          (SELECT k.target_id::text FROM poly_position_gap_runs k
+            WHERE k.billing_account_id = s.billing_account_id
+              AND k.input_snapshot_id = s.input_snapshot_id
+            ORDER BY k.target_id LIMIT 1),
+          ''
+        ) AS target_key
+      FROM poly_algorithm_input_snapshots s
+      WHERE s.billing_account_id = ${billingAccountId}
+        AND s.created_at >= ${hourStart}::timestamptz
+        AND s.created_at < ${hourStart}::timestamptz + interval '1 hour'
+    ),
+    ranked AS (
+      SELECT hs.*, row_number() OVER (
+        PARTITION BY algorithm_id, target_key ORDER BY created_at, id
+      ) AS hour_rank
+      FROM hs
+    ),
+    flagged AS (
+      SELECT r.id, r.created_at, (r.created_at < ${cutoff}) AS aged,
+        (r.hour_rank = 1 AND r.created_at >= ${SAMPLE_CUTOFF}) AS is_sample,
+        (r.created_at < ${cutoff}
+          AND NOT ${snapshotHasFill("r")}
+          AND NOT ${snapshotHasPlacedOrErrorDecision("r")}
+          AND NOT EXISTS (
+            SELECT 1 FROM poly_position_gap_runs kr
+            WHERE kr.billing_account_id = ${billingAccountId}
+              AND kr.input_snapshot_id = r.id
+              AND NOT ${runIsExpired("kr")}
+          )) AS unpinned
+      FROM ranked r
+    )
+    (SELECT id, 'sample' AS kind FROM flagged WHERE is_sample)
+    UNION ALL
+    (SELECT id, 'delete' AS kind FROM flagged
+      WHERE unpinned AND NOT is_sample ORDER BY created_at, id LIMIT ${limit}::int)
+    UNION ALL
+    (SELECT id, 'pinned' AS kind FROM flagged
+      WHERE aged AND NOT unpinned AND NOT is_sample ORDER BY created_at, id
+      LIMIT ${PINNED_PER_HOUR}::int)`;
+}
+
+/**
+ * Runs of one hour batch. Deletes every expired run of a deletable snapshot, and every
+ * expired run of a sample snapshot except its oldest. A run with a kept reason (action,
+ * cohort, newest, status) is never touched; `runIsExpired` re-checks that on the row.
+ */
+export function sampleHourRunsStatement(
+	billingAccountId: string,
+	deleteIds: string[],
+	sampleIds: string[],
+	pinnedIds: string[] = [],
+): SQL {
+	const list = (ids: string[]) =>
+		ids.length > 0
+			? sql`ARRAY[${sql.join(
+					ids.map((id) => sql`${id}`),
+					sql`, `,
+				)}]::text[]`
+			: sql`ARRAY[]::text[]`;
+	// Runs of a deletable or pinned (non-sample) snapshot all expire; a sample keeps its oldest run.
+	return sql`WITH deleted AS (
+    DELETE FROM poly_position_gap_runs d
+    WHERE d.id IN (
+      SELECT r.id FROM poly_position_gap_runs r
+      WHERE r.billing_account_id = ${billingAccountId}
+        AND ${runIsExpired("r")}
+        AND (
+          r.input_snapshot_id = ANY(${list(deleteIds)})
+          OR r.input_snapshot_id = ANY(${list(pinnedIds)})
+          OR (
+            r.input_snapshot_id = ANY(${list(sampleIds)})
+            AND EXISTS (
+              SELECT 1 FROM poly_position_gap_runs o
+              WHERE o.billing_account_id = r.billing_account_id
+                AND o.input_snapshot_id = r.input_snapshot_id
+                AND (o.started_at, o.id) < (r.started_at, r.id)
+            )
+          )
+        )
+      ORDER BY r.started_at, r.id
+      LIMIT ${HOUR_RUNS_LIMIT}::int
+    )
+    AND ${runIsExpired("d")}
+    RETURNING 1
+  )
+  SELECT count(*)::int AS n FROM deleted`;
+}
+
+/** Snapshots of one hour batch, by id, each re-checked in the statement. */
+export function sampleHourSnapshotsStatement(
+	billingAccountId: string,
+	deleteIds: string[],
+): SQL {
+	const ids =
+		deleteIds.length > 0
+			? sql`ARRAY[${sql.join(
+					deleteIds.map((id) => sql`${id}`),
+					sql`, `,
+				)}]::text[]`
+			: sql`ARRAY[]::text[]`;
 	return sql`WITH deleted AS (
     DELETE FROM poly_algorithm_input_snapshots d
     WHERE d.billing_account_id = ${billingAccountId}
-      AND (d.billing_account_id, d.input_snapshot_id) IN (
-        SELECT s.billing_account_id, s.input_snapshot_id
-        FROM poly_algorithm_input_snapshots s
-        WHERE s.billing_account_id = ${billingAccountId}
-          AND ${snapshotIsUnreferenced("s", false)}
-        ORDER BY s.created_at
-        LIMIT ${limit}::int
+      AND d.input_snapshot_id = ANY(${ids})
+      AND d.created_at < ${cutoff}
+      AND NOT EXISTS (
+        SELECT 1 FROM poly_position_gap_runs k
+        WHERE k.billing_account_id = d.billing_account_id
+          AND k.input_snapshot_id = d.input_snapshot_id
       )
-      AND ${snapshotIsUnreferenced("d", false)}
+      AND NOT ${snapshotHasFill("d")}
+      AND NOT ${snapshotHasPlacedOrErrorDecision("d")}
     RETURNING pg_column_size(d.canonical_input) + pg_column_size(d.quality) AS bytes
   )
   SELECT count(*)::int AS n, COALESCE(sum(bytes), 0)::bigint AS bytes FROM deleted`;
@@ -353,6 +496,17 @@ export function dryRunSnapshotsStatement(
         date_trunc('hour', s.created_at AT TIME ZONE 'UTC') AS hour,
         s.created_at AS created_at,
         s.input_snapshot_id AS snapshot_id,
+        COALESCE(
+          (SELECT dc.target_id::text FROM poly_copy_trade_decisions dc
+            WHERE dc.billing_account_id = s.billing_account_id
+              AND dc.input_snapshot_id = s.input_snapshot_id
+            ORDER BY dc.target_id LIMIT 1),
+          (SELECT k.target_id::text FROM poly_position_gap_runs k
+            WHERE k.billing_account_id = s.billing_account_id
+              AND k.input_snapshot_id = s.input_snapshot_id
+            ORDER BY k.target_id LIMIT 1),
+          ''
+        ) AS target_key,
         s.created_at < ${at} AS aged,
         CASE WHEN s.created_at < ${at} THEN ${snapshotHasFill("s")} ELSE false END AS has_fill,
         CASE WHEN s.created_at < ${at} THEN ${snapshotHasPlacedOrErrorDecision("s")} ELSE false END AS has_decision,
@@ -367,11 +521,10 @@ export function dryRunSnapshotsStatement(
       FROM win
     ),
     ranked AS (
-      -- Eligible rows rank first in each (algorithm, contract version, hour); the oldest
-      -- young-enough one is the replay sample. Windows hold whole hours, so ranks are exact.
+      -- The oldest snapshot of each (algorithm, target, UTC hour) is the replay sample, whatever
+      -- else keeps it. Windows hold whole hours, so ranks are exact.
       SELECT *, row_number() OVER (
-        PARTITION BY algorithm_id, input_contract_version, hour
-        ORDER BY (NOT eligible), created_at, snapshot_id
+        PARTITION BY algorithm_id, target_key, hour ORDER BY created_at, snapshot_id
       ) AS hour_rank
       FROM flagged
     )
@@ -418,7 +571,7 @@ export function maxWalSizeStatement(): SQL {
 	return sql`SHOW max_wal_size`;
 }
 
-/** Valid, ready, live probe indexes among the required four. */
+/** Valid, ready, live probe indexes among the required five. */
 export function retentionIndexesStatement(): SQL {
 	return sql`SELECT c.relname AS name
     FROM pg_class c
@@ -469,15 +622,39 @@ export function runTargetsStatement(): SQL {
 
 export type { RunTarget } from "./position-gap-lineage-dry-run";
 
+export interface SampleHourStep {
+	/** Null when the account has no aged snapshot after the cursor. */
+	hourStart: string | null;
+	/** Snapshots deleted in this batch. */
+	snapshots: number;
+	snapshotBytes: number;
+	/** Runs deleted in this batch. */
+	runs: number;
+	/** Replay samples seen in the hour. */
+	samples: number;
+	/** The hour has no deletable snapshot left. */
+	done: boolean;
+	/** The cursor to use next: the end of the hour when `done`, else unchanged. */
+	nextAfter: string;
+}
+
 export interface LineageRetentionStore extends DryRunStore {
 	missingIndexes(): Promise<string[]>;
 	snapshotAccounts(): Promise<string[]>;
 	runTargets(): Promise<RunTarget[]>;
 	pruneRuns(target: RunTarget, limit: number): Promise<number>;
-	pruneSnapshots(
+	/**
+	 * One replay-sample hour batch for an account: the UTC hour of the oldest aged snapshot
+	 * after `after`, its runs and its deletable snapshots, in one transaction. `done` means
+	 * the hour held no more deletable snapshots, so the cursor may move past it.
+	 */
+	pruneSampleHour(
 		billingAccountId: string,
+		after: string,
 		limit: number,
-	): Promise<{ rows: number; bytes: number }>;
+		/** Only move the cursor past the hour, deleting nothing (a hour that keeps failing). */
+		skipHour?: boolean,
+	): Promise<SampleHourStep>;
 	/** `SHOW max_wal_size`: the WAL bound a tick's deletes must stay under. */
 	maxWalSize(): Promise<string>;
 }
@@ -533,8 +710,83 @@ export function createLineageRetentionStore(
 				),
 			);
 		},
-		async pruneSnapshots(billingAccountId, limit) {
-			return sized(await run(pruneSnapshotsStatement(billingAccountId, limit)));
+		async pruneSampleHour(billingAccountId, after, limit, skipHour = false) {
+			return await db.transaction(async (tx) => {
+				await tx.execute(
+					sql.raw(
+						`SET LOCAL statement_timeout = ${Math.trunc(statementTimeoutMs)}`,
+					),
+				);
+				const [edge] = rowsOf(
+					await tx.execute(sampleHourEdgeStatement(billingAccountId, after)),
+				);
+				const hourStart = edge?.hour_start ? String(edge.hour_start) : null;
+				if (hourStart === null) {
+					return {
+						hourStart: null,
+						snapshots: 0,
+						snapshotBytes: 0,
+						runs: 0,
+						samples: 0,
+						done: true,
+						nextAfter: after,
+					};
+				}
+				const plan = skipHour
+					? []
+					: rowsOf(
+							await tx.execute(
+								sampleHourPlanStatement(billingAccountId, hourStart, limit),
+							),
+						);
+				const idsOf = (kind: string) =>
+					plan.filter((r) => r.kind === kind).map((r) => String(r.id));
+				const deleteIds = idsOf("delete");
+				const sampleIds = idsOf("sample");
+				const pinnedIds = idsOf("pinned");
+				const runs =
+					deleteIds.length + sampleIds.length + pinnedIds.length > 0
+						? count(
+								rowsOf(
+									await tx.execute(
+										sampleHourRunsStatement(
+											billingAccountId,
+											deleteIds,
+											sampleIds,
+											pinnedIds,
+										),
+									),
+								),
+							)
+						: 0;
+				const snaps =
+					deleteIds.length > 0
+						? sized(
+								rowsOf(
+									await tx.execute(
+										sampleHourSnapshotsStatement(billingAccountId, deleteIds),
+									),
+								),
+							)
+						: { rows: 0, bytes: 0 };
+				// Done when neither snapshots nor runs hit their per-batch limits.
+				const done = deleteIds.length < limit && runs < HOUR_RUNS_LIMIT;
+				// The cursor never passes the cutoff: the unaged tail of the cutoff hour is read again.
+				const hourEnd = rowsOf(
+					await tx.execute(
+						sql`SELECT LEAST(${hourStart}::timestamptz + interval '1 hour' - interval '1 microsecond', ${cutoff})::text AS edge`,
+					),
+				)[0]?.edge;
+				return {
+					hourStart,
+					snapshots: snaps.rows,
+					snapshotBytes: snaps.bytes,
+					runs,
+					samples: sampleIds.length,
+					done,
+					nextAfter: done ? String(hourEnd) : after,
+				};
+			});
 		},
 		async walkCutoff() {
 			const [row] = await run(walkCutoffStatement());
@@ -615,6 +867,10 @@ export interface LineageRetentionResult {
 	snapshotBytesDeleted: number;
 	/** Statements that deleted at least one row. */
 	batches: number;
+	/** Replay samples kept in the hours this tick walked. */
+	samplesSeen: number;
+	/** Hours skipped after three failures in a row. */
+	sampleHoursSkipped: number;
 	/** Dry run only: the walk's totals so far (complete when `dryRun.complete`). */
 	dryRun: DryRunSummary | null;
 	/** Dry run only: `SHOW max_wal_size`. */
@@ -637,6 +893,19 @@ export interface LineageRetentionResult {
 	hitDeadline: boolean;
 }
 
+/** Per-account cursor over UTC hours; in memory, so it resets at restart and once a day. */
+export interface SampleCursors {
+	positions: Map<string, string>;
+	/** Consecutive failures of the hour at an account's cursor; three skip that hour. */
+	failures: Map<string, number>;
+	resetAtMs: number;
+}
+export const SAMPLE_HOUR_FAILURES = 3;
+export const SAMPLE_CURSOR_RESET_MS = 24 * 60 * 60 * 1000;
+export function newSampleCursors(nowMs: number): SampleCursors {
+	return { positions: new Map(), failures: new Map(), resetAtMs: nowMs };
+}
+
 export interface LineageRetentionDeps {
 	store: LineageRetentionStore;
 	mode: RetentionMode;
@@ -645,6 +914,8 @@ export interface LineageRetentionDeps {
 	/** Injectable for tests; the default yields one macrotask. */
 	yieldToEventLoop?: () => Promise<void>;
 	deadlineMs?: number;
+	/** Delete mode only: per-account hour cursors the job keeps across ticks. */
+	sampleCursors?: SampleCursors;
 	/** Dry run only: the walk the job keeps across ticks; a fresh one per tick when absent. */
 	dryRunWalk?: DryRunWalk;
 	runsPerTick?: number;
@@ -697,6 +968,8 @@ export async function pruneUnreferencedPositionGapLineage(
 		snapshotsDeleted: 0,
 		snapshotBytesDeleted: 0,
 		batches: 0,
+		samplesSeen: 0,
+		sampleHoursSkipped: 0,
 		dryRun: null,
 		maxWalSize: null,
 		dryRunFresh: false,
@@ -813,6 +1086,14 @@ export async function pruneUnreferencedPositionGapLineage(
 			activeTargets = next;
 		}
 
+		// Replay-sample hour batches. Each account walks UTC hours oldest first from an in-memory
+		// cursor that skips kept rows; the cursor resets daily so a sample that reaches 90 days is seen.
+		const cursors = deps.sampleCursors ?? newSampleCursors(startedAt);
+		if (now() - cursors.resetAtMs >= SAMPLE_CURSOR_RESET_MS) {
+			cursors.positions.clear();
+			cursors.failures.clear();
+			cursors.resetAtMs = now();
+		}
 		let snapshotsLeft = deps.snapshotsPerTick ?? SNAPSHOTS_PER_TICK;
 		let activeAccounts = accounts;
 		while (snapshotsLeft > 0 && activeAccounts.length > 0 && !pastDeadline()) {
@@ -820,24 +1101,41 @@ export async function pruneUnreferencedPositionGapLineage(
 			for (const account of activeAccounts) {
 				if (snapshotsLeft <= 0 || pastDeadline()) break;
 				const limit = Math.min(SNAPSHOT_BATCH_LIMIT, snapshotsLeft);
-				let deleted = { rows: 0, bytes: 0 };
+				const after = cursors.positions.get(account) ?? BEGINNING;
+				// An hour that failed three times in a row is skipped, so it cannot starve the account.
+				const skipHour =
+					(cursors.failures.get(account) ?? 0) >= SAMPLE_HOUR_FAILURES;
+				let step: SampleHourStep | null = null;
 				const stmtStart = now();
 				const ok = await unit(
-					() => deps.store.pruneSnapshots(account, limit),
+					() => deps.store.pruneSampleHour(account, after, limit, skipHour),
 					(v) => {
-						deleted = v;
+						step = v;
 					},
 				);
 				result.phaseMs.snapshots += now() - stmtStart;
 				result.snapshotStatements += 1;
-				if (deleted.rows > 0) {
-					result.snapshotsDeleted += deleted.rows;
-					result.snapshotBytesDeleted += deleted.bytes;
+				const got = step as SampleHourStep | null;
+				if (!ok) {
+					cursors.failures.set(account, (cursors.failures.get(account) ?? 0) + 1);
+					continue;
+				}
+				cursors.failures.delete(account);
+				if (skipHour) result.sampleHoursSkipped += 1;
+				if (got === null || got.hourStart === null) continue;
+				result.samplesSeen += got.samples;
+				if (got.snapshots > 0 || got.runs > 0) {
+					result.snapshotsDeleted += got.snapshots;
+					result.snapshotBytesDeleted += got.snapshotBytes;
+					result.runsDeleted += got.runs;
 					result.batches += 1;
-					snapshotsLeft -= deleted.rows;
+					snapshotsLeft -= got.snapshots;
 					await yieldToEventLoop();
 				}
-				if (ok && deleted.rows >= limit) next.push(account);
+				cursors.positions.set(account, got.nextAfter);
+				// An hour with more to delete, or more hours after it, keeps the account active.
+				// A batch that could not delete what it planned drops the account for this tick.
+				if (got.done || got.snapshots > 0) next.push(account);
 			}
 			activeAccounts = next;
 		}
@@ -944,6 +1242,8 @@ export async function runPositionGapLineageRetentionTick(
 				runs_deleted: result.runsDeleted,
 				snapshots_deleted: result.snapshotsDeleted,
 				snapshot_bytes_deleted: result.snapshotBytesDeleted,
+				samples_seen: result.samplesSeen,
+				hours_skipped: result.sampleHoursSkipped,
 				batches: result.batches,
 				fk_skips: result.fkSkips,
 				discovery_ms: result.phaseMs.discovery,
