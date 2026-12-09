@@ -9,12 +9,11 @@ This file is only the trigger. The knowledge hub is the authoritative, refinable
 
 Read these node-owned entries in order with `COGNI_NODE_API_KEY`, then follow them:
 - `GET https://poly.cognidao.org/api/v1/knowledge/poly-database-expert`
+- `GET https://poly.cognidao.org/api/v1/knowledge/poly-data-north-star`
 - `GET https://poly.cognidao.org/api/v1/knowledge/poly-storage-retention`
 - `GET https://poly.cognidao.org/api/v1/knowledge/poly-db-storage-telemetry`
+- `GET https://poly.cognidao.org/api/v1/knowledge/position-gap-run-facts`
 - `GET https://poly.cognidao.org/api/v1/knowledge/poly-wallet-reads-sql`
 - `GET https://poly.cognidao.org/api/v1/knowledge/poly-runtime-budgets`
-
-Read this operator-owned entry with the separate `COGNI_OPERATOR_API_KEY`, then follow it:
-- `GET https://cognidao.org/api/v1/knowledge/database-expert`
 
 Do not reconstruct or preserve a fallback copy in this repository.
