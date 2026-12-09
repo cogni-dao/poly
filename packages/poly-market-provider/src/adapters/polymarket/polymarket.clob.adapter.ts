@@ -54,6 +54,7 @@ import {
   BELOW_MARKET_MIN_CODE,
   type MarketConstraints,
   type MarketProviderPort,
+  type TopOfBook,
 } from "../../port/market-provider.port.js";
 import {
   type LoggerPort,
@@ -868,13 +869,20 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         err instanceof ClobRejectionError
           ? err.details
           : classifyClientError(err);
+      // maker-only-placement: a post-only cross refusal can arrive as a thrown
+      // HTTP error instead of a rejection body. It is still a known
+      // no-order: surface it as a `ClobRejectionError` so callers (e.g.
+      // Position-gap's `knownNoOrder`) skip cleanly instead of halting.
+      const takerRefused =
+        details.error_code === POLY_CLOB_ERROR_CODES.takerRefused;
       if (
         orderTypeUsed === OrderType.FOK &&
         details.error_code === POLY_CLOB_ERROR_CODES.emptyResponse
       ) {
         details.error_code = POLY_CLOB_ERROR_CODES.fokNoMatch;
       }
-      const result = err instanceof ClobRejectionError ? "rejected" : "error";
+      const result =
+        err instanceof ClobRejectionError || takerRefused ? "rejected" : "error";
       this.metrics.incr(POLY_CLOB_METRICS.placeTotal, {
         result,
         error_code: details.error_code,
@@ -903,6 +911,12 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         },
         `placeOrder: ${result}`
       );
+      if (takerRefused && !(err instanceof ClobRejectionError)) {
+        throw new ClobRejectionError(
+          `PolymarketClobAdapter.placeOrder: post-only order refused because it would cross the book (maker-only-placement). ${details.error_text ?? ""}`.trim(),
+          details
+        );
+      }
       attachDetailsIfMissing(err, details);
       throw err;
     }
@@ -1537,6 +1551,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         minShares,
         tickSize,
         ...(minUsdcNotional === undefined ? {} : { minUsdcNotional }),
+        // maker-only-placement: same book read, no extra request.
+        topOfBook: readTopOfBook(book),
       };
     } catch (err) {
       const duration_ms = Date.now() - start;
@@ -1553,6 +1569,29 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       throw err;
     }
   }
+}
+
+/**
+ * Best bid (max) and best ask (min) from a CLOB book. Never trusts level
+ * order. A side with no valid level is `null` (empty), a valid state that is
+ * distinct from a failed read.
+ */
+export function readTopOfBook(book: {
+  bids?: ReadonlyArray<{ price: string | number }>;
+  asks?: ReadonlyArray<{ price: string | number }>;
+}): TopOfBook {
+  const prices = (
+    levels: ReadonlyArray<{ price: string | number }> | undefined
+  ): number[] =>
+    (levels ?? [])
+      .map((level) => Number(level.price))
+      .filter((price) => Number.isFinite(price) && price > 0 && price < 1);
+  const bids = prices(book.bids);
+  const asks = prices(book.asks);
+  return {
+    bestBid: bids.length > 0 ? Math.max(...bids) : null,
+    bestAsk: asks.length > 0 ? Math.min(...asks) : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1872,8 +1911,13 @@ export function classifyClientError(err: unknown): ClobFailureDetails {
     });
   }
 
+  // maker-only-placement: a post-only cross refusal stays `taker_refused`
+  // even when it arrives as a plain-text HTTP error body.
+  const bodyText = typeof data === "string" && data !== "" ? data : message;
   const error_code = http_status
-    ? POLY_CLOB_ERROR_CODES.httpError
+    ? classifyRejectionMessage(bodyText) === POLY_CLOB_ERROR_CODES.takerRefused
+      ? POLY_CLOB_ERROR_CODES.takerRefused
+      : POLY_CLOB_ERROR_CODES.httpError
     : classifyRejectionMessage(message);
   return enrich({
     error_code,

@@ -1061,6 +1061,53 @@ describe("PolymarketClobAdapter", () => {
       expect(getOrderBook).not.toHaveBeenCalled();
     });
 
+    it("surfaces a V2 post-only cross rejection body as a ClobRejectionError taker_refused", async () => {
+      const placeLimitOrder = vi.fn().mockResolvedValue({
+        ok: false,
+        code: "INVALID_ORDER",
+        message: "invalid post-only order: order crosses book",
+      });
+      const adapter = makeAdapter({}, undefined, {
+        placeLimitOrder,
+        placeMarketOrder: vi.fn(),
+      } satisfies PolymarketV2OrderClient);
+
+      const caught = await adapter
+        .placeOrder({
+          ...BASE_INTENT,
+          attributes: { ...MAKER_ATTRIBUTES, placement: "limit" },
+        })
+        .catch((err: unknown) => err);
+
+      expect(caught).toBeInstanceOf(ClobRejectionError);
+      expect((caught as ClobRejectionError).details.error_code).toBe(
+        POLY_CLOB_ERROR_CODES.takerRefused
+      );
+    });
+
+    it("surfaces a thrown HTTP post-only cross refusal as a ClobRejectionError taker_refused", async () => {
+      const httpError = Object.assign(new Error("Request failed with status code 400"), {
+        response: {
+          status: 400,
+          data: "invalid post-only order: order crosses book",
+        },
+      });
+      const createAndPostOrder = vi.fn().mockRejectedValue(httpError);
+      const adapter = makeAdapter({ createAndPostOrder });
+
+      const caught = await adapter
+        .placeOrder({
+          ...BASE_INTENT,
+          attributes: { ...MAKER_ATTRIBUTES, placement: "limit" },
+        })
+        .catch((err: unknown) => err);
+
+      expect(caught).toBeInstanceOf(ClobRejectionError);
+      expect((caught as ClobRejectionError).details.error_code).toBe(
+        POLY_CLOB_ERROR_CODES.takerRefused
+      );
+    });
+
     it("classifies a CLOB post-only cross rejection as taker_refused", () => {
       expect(
         classifyClobFailure({

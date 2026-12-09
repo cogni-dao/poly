@@ -248,6 +248,7 @@ export interface PolyTradeExecutor {
     minShares: number;
     minUsdcNotional?: number;
     tickSize?: number;
+    topOfBook?: { bestBid: number | null; bestAsk: number | null };
   }>;
   /** Per-tenant live open orders from the CLOB. */
   listOpenOrders: () => Promise<OpenOrderSummary[]>;

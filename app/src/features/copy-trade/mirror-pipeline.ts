@@ -224,6 +224,7 @@ export interface MirrorPipelineDeps {
         minShares: number;
         minUsdcNotional?: number;
         tickSize?: number;
+        topOfBook?: { bestBid: number | null; bestAsk: number | null };
       }>)
     | undefined;
   /**
@@ -620,6 +621,8 @@ async function processFill(
   let min_shares: number | undefined;
   let min_usdc_notional: number | undefined;
   let tick_size: number | undefined;
+  // maker-only-placement: the planner caps a BUY one tick below this ask.
+  let best_ask: number | null | undefined;
   if (deps.getMarketConstraints) {
     const tokenId =
       typeof fill.attributes?.asset === "string" ? fill.attributes.asset : "";
@@ -629,6 +632,7 @@ async function processFill(
         min_shares = constraints.minShares;
         min_usdc_notional = constraints.minUsdcNotional;
         tick_size = constraints.tickSize;
+        best_ask = constraints.topOfBook?.bestAsk;
       } catch (err) {
         log.warn(
           {
@@ -731,6 +735,7 @@ async function processFill(
     min_shares,
     min_usdc_notional,
     tick_size,
+    best_ask,
 		now_ms: decisionBase.decided_at.getTime(),
 	};
 	const evaluation = evaluateAlgorithm({

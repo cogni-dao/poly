@@ -4,8 +4,8 @@
 /**
  * Module: `@tests/unit/bootstrap/maker-only-guard`
  * Purpose: Keep every fee-paying (taker) Polymarket order behind one reviewed opt-in (maker-only-placement, task.1791071040).
- * Scope: Static scan of app and package source for `allow_taker: true` / `allowTaker: true`; no runtime IO beyond reading files.
- * Invariants: Only the owner's manual exit in poly-trade-executor.ts opts into a taker order. A new opt-in fails CI until it is reviewed and allowlisted here.
+ * Scope: Static scan of app, package and graph source; no runtime IO beyond reading files.
+ * Invariants: The taker opt-in key appears only in the CLOB adapter (which reads it) and the trade executor (the owner's manual exit, exactly once). SDK market-order calls appear only in the CLOB adapter. A new taker path fails CI until it is reviewed and allowlisted here.
  * Side-effects: reads source files
  * Links: packages/poly-market-provider/src/adapters/polymarket/polymarket.clob.adapter.ts, https://poly.cognidao.org/knowledge/maker-only-placement
  * @internal
@@ -18,18 +18,35 @@ import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = new URL("../../../../", import.meta.url).pathname;
 
-/** The one reviewed taker path: the owner's manual exit. */
-const ALLOWED_TAKER_OPT_INS = new Set([
-  "app/src/bootstrap/capabilities/poly-trade-executor.ts",
-]);
+const CLOB_ADAPTER =
+  "packages/poly-market-provider/src/adapters/polymarket/polymarket.clob.adapter.ts";
+const TRADE_EXECUTOR = "app/src/bootstrap/capabilities/poly-trade-executor.ts";
 
-const TAKER_OPT_IN = /\b(?:allow_taker|allowTaker)\s*:\s*true\b/;
+/** Files that may name the taker opt-in: the adapter reads it, the owner exit sets it. */
+const OPT_IN_FILES = new Set([CLOB_ADAPTER, TRADE_EXECUTOR]);
+/** The only file that may call the SDK's market-order methods. */
+const MARKET_CALL_FILES = new Set([CLOB_ADAPTER]);
 
-function findTakerOptIns(text: string): number {
+const OPT_IN_KEY = /\ballow_?taker\b/i;
+const OPT_IN_SET = /\ballow_?taker\b["'\]]*\s*:\s*(?:true|!0|!!)/i;
+const MARKET_CALL = /\b(?:placeMarketOrder|createAndPostMarketOrder)\s*\(/;
+
+function stripComments(text: string): string {
   return text
-    .split("\n")
-    .filter((line) => !line.trim().startsWith("*") && !line.trim().startsWith("//"))
-    .filter((line) => TAKER_OPT_IN.test(line)).length;
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+}
+
+function violations(path: string, text: string): string[] {
+  const code = stripComments(text);
+  const out: string[] = [];
+  if (!OPT_IN_FILES.has(path) && OPT_IN_KEY.test(code)) {
+    out.push(`${path}: taker opt-in outside the owner exit`);
+  }
+  if (!MARKET_CALL_FILES.has(path) && MARKET_CALL.test(code)) {
+    out.push(`${path}: market-order call outside the CLOB adapter`);
+  }
+  return out;
 }
 
 function sourceFiles(dir: string): string[] {
@@ -40,50 +57,75 @@ function sourceFiles(dir: string): string[] {
     }
     const path = join(dir, name);
     if (statSync(path).isDirectory()) out.push(...sourceFiles(path));
-    else if (/\.(?:ts|tsx|mts)$/.test(name)) out.push(path);
+    else if (/\.(?:[cm]?[jt]s|tsx|jsx)$/.test(name)) out.push(path);
   }
   return out;
 }
 
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function scannedRoots(): string[] {
-  const packages = join(REPO_ROOT, "packages");
+  const nested = (parent: string) =>
+    isDirectory(join(REPO_ROOT, parent))
+      ? readdirSync(join(REPO_ROOT, parent)).map((name) =>
+          join(REPO_ROOT, parent, name, "src"),
+        )
+      : [];
   return [
     join(REPO_ROOT, "app/src"),
-    ...readdirSync(packages)
-      .map((name) => join(packages, name, "src"))
-      .filter((path) => {
-        try {
-          return statSync(path).isDirectory();
-        } catch {
-          return false;
-        }
-      }),
-  ];
+    join(REPO_ROOT, "graphs/src"),
+    ...nested("packages"),
+    ...nested("services"),
+  ].filter(isDirectory);
 }
 
 describe("maker-only-placement guard", () => {
-  it("detects a planted taker opt-in and ignores comments", () => {
-    expect(findTakerOptIns("    attributes: { allow_taker: true },")).toBe(1);
-    expect(findTakerOptIns("      allowTaker: true,")).toBe(1);
-    expect(findTakerOptIns("   * Set allow_taker: true only for an exit.")).toBe(0);
-    expect(findTakerOptIns("    allowTaker: false,")).toBe(0);
+  it("flags planted taker opt-ins and market calls, including disguised ones", () => {
+    const planted = [
+      "const intent = { attributes: { allow_taker: true } };",
+      'const a = { ["allow_taker"]: true };',
+      "sell({ allowTaker: !0 });",
+      "/* note */ sell({ allowTaker: true });",
+      "await client.createAndPostMarketOrder(order, opts, type);",
+      "await v2.placeMarketOrder({ side: 'BUY' });",
+    ];
+    for (const line of planted) {
+      expect(violations("app/src/features/x.ts", line)).not.toEqual([]);
+    }
+  });
+
+  it("ignores comments and accepts a maker order", () => {
+    expect(
+      violations(
+        "app/src/features/x.ts",
+        "// never set allow_taker: true here\n/** allowTaker: true */\nplaceOrder({ attributes: { placement: 'limit' } });",
+      ),
+    ).toEqual([]);
   });
 
   it("allows a taker order only in the owner's manual exit", () => {
     const offenders = scannedRoots()
       .flatMap(sourceFiles)
       .map((path) => relative(REPO_ROOT, path))
-      .filter((path) => !ALLOWED_TAKER_OPT_INS.has(path))
-      .filter((path) => findTakerOptIns(readFileSync(join(REPO_ROOT, path), "utf8")) > 0);
-
+      .flatMap((path) =>
+        violations(path, readFileSync(join(REPO_ROOT, path), "utf8")),
+      );
     expect(offenders).toEqual([]);
   });
 
   it("keeps the owner's manual exit as the single opt-in", () => {
-    const executor = readFileSync(
-      join(REPO_ROOT, "app/src/bootstrap/capabilities/poly-trade-executor.ts"),
-      "utf8",
+    const executor = stripComments(
+      readFileSync(join(REPO_ROOT, TRADE_EXECUTOR), "utf8"),
     );
-    expect(findTakerOptIns(executor)).toBe(1);
+    const sets = executor
+      .split("\n")
+      .filter((line) => OPT_IN_SET.test(line));
+    expect(sets).toHaveLength(1);
   });
 });
