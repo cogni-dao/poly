@@ -1,0 +1,65 @@
+[
+  {
+    "file": "raw/000001.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500",
+    "started": "2026-12-09T22:52:10.990Z",
+    "ended": "2026-12-09T22:52:11.583Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000002.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500&next_cursor=NTAw",
+    "started": "2026-12-09T22:52:11.587Z",
+    "ended": "2026-12-09T22:52:12.190Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000003.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500&next_cursor=MTAwMA%3D%3D",
+    "started": "2026-12-09T22:52:12.191Z",
+    "ended": "2026-12-09T22:52:12.889Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000004.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500&next_cursor=MTUwMA%3D%3D",
+    "started": "2026-12-09T22:52:12.891Z",
+    "ended": "2026-12-09T22:52:13.820Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000005.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500&next_cursor=MjAwMA%3D%3D",
+    "started": "2026-12-09T22:52:13.823Z",
+    "ended": "2026-12-09T22:52:14.556Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000006.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500&next_cursor=MjUwMA%3D%3D",
+    "started": "2026-12-09T22:52:14.560Z",
+    "ended": "2026-12-09T22:52:15.310Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000007.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500&next_cursor=MzAwMA%3D%3D",
+    "started": "2026-12-09T22:52:15.312Z",
+    "ended": "2026-12-09T22:52:16.207Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000008.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=nba&page_size=500&next_cursor=MzUwMA%3D%3D",
+    "started": "2026-12-09T22:52:16.210Z",
+    "ended": "2026-12-09T22:52:16.973Z",
+    "status": "200"
+  },
+  {
+    "file": "raw/000009.json",
+    "url": "https://clob.polymarket.com/rewards/markets/multi?tag_slug=cs2&page_size=500",
+    "started": "2026-12-09T22:52:16.974Z",
+    "ended": "2026-12-09T22:52:17.484Z",
+    "status": "200"
+  }
+]
