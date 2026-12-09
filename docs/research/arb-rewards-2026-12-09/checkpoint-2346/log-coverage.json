@@ -1,0 +1,2909 @@
+[
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98357411,
+    "to": 98358035,
+    "file": "raw/000014.json",
+    "count": 11466
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98358036,
+    "to": 98358660,
+    "file": "raw/000015.json",
+    "count": 12365
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98358661,
+    "to": 98359285,
+    "file": "raw/000017.json",
+    "count": 11634
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98359286,
+    "to": 98359910,
+    "file": "raw/000018.json",
+    "count": 11666
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98359911,
+    "to": 98360535,
+    "file": "raw/000021.json",
+    "count": 11447
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98360536,
+    "to": 98361160,
+    "file": "raw/000022.json",
+    "count": 14017
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98361161,
+    "to": 98361785,
+    "file": "raw/000024.json",
+    "count": 12705
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98361786,
+    "to": 98362410,
+    "file": "raw/000025.json",
+    "count": 11998
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98362411,
+    "to": 98363660,
+    "file": "raw/000028.json",
+    "count": 18093
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98363661,
+    "to": 98364910,
+    "file": "raw/000029.json",
+    "count": 15834
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98364911,
+    "to": 98366160,
+    "file": "raw/000031.json",
+    "count": 16462
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98366161,
+    "to": 98367410,
+    "file": "raw/000032.json",
+    "count": 17974
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98367411,
+    "to": 98368660,
+    "file": "raw/000036.json",
+    "count": 16902
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98368661,
+    "to": 98369285,
+    "file": "raw/000038.json",
+    "count": 11681
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98369286,
+    "to": 98369910,
+    "file": "raw/000039.json",
+    "count": 12050
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98369911,
+    "to": 98370535,
+    "file": "raw/000042.json",
+    "count": 10536
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98370536,
+    "to": 98371160,
+    "file": "raw/000043.json",
+    "count": 10603
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98371161,
+    "to": 98371785,
+    "file": "raw/000045.json",
+    "count": 12681
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98371786,
+    "to": 98372410,
+    "file": "raw/000046.json",
+    "count": 13293
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98372411,
+    "to": 98373035,
+    "file": "raw/000050.json",
+    "count": 13161
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98373036,
+    "to": 98373660,
+    "file": "raw/000051.json",
+    "count": 13178
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98373661,
+    "to": 98374285,
+    "file": "raw/000053.json",
+    "count": 15031
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98374286,
+    "to": 98374910,
+    "file": "raw/000054.json",
+    "count": 17547
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98374911,
+    "to": 98375535,
+    "file": "raw/000057.json",
+    "count": 17427
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98375536,
+    "to": 98376160,
+    "file": "raw/000058.json",
+    "count": 10479
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98376161,
+    "to": 98377410,
+    "file": "raw/000059.json",
+    "count": 18268
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98377411,
+    "to": 98378660,
+    "file": "raw/000063.json",
+    "count": 14611
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98378661,
+    "to": 98379910,
+    "file": "raw/000064.json",
+    "count": 15104
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98379911,
+    "to": 98380535,
+    "file": "raw/000067.json",
+    "count": 11473
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98380536,
+    "to": 98381160,
+    "file": "raw/000068.json",
+    "count": 10648
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98381161,
+    "to": 98381785,
+    "file": "raw/000070.json",
+    "count": 11704
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98381786,
+    "to": 98382410,
+    "file": "raw/000071.json",
+    "count": 8810
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98382411,
+    "to": 98383660,
+    "file": "raw/000074.json",
+    "count": 12777
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98383661,
+    "to": 98384910,
+    "file": "raw/000075.json",
+    "count": 12409
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98384911,
+    "to": 98386160,
+    "file": "raw/000077.json",
+    "count": 15154
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98386161,
+    "to": 98387410,
+    "file": "raw/000078.json",
+    "count": 12065
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98387411,
+    "to": 98388660,
+    "file": "raw/000082.json",
+    "count": 12451
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98388661,
+    "to": 98389910,
+    "file": "raw/000083.json",
+    "count": 14573
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98389911,
+    "to": 98390535,
+    "file": "raw/000086.json",
+    "count": 10569
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98390536,
+    "to": 98391160,
+    "file": "raw/000087.json",
+    "count": 12475
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98391161,
+    "to": 98391785,
+    "file": "raw/000089.json",
+    "count": 10669
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98391786,
+    "to": 98392410,
+    "file": "raw/000090.json",
+    "count": 12506
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98392411,
+    "to": 98393035,
+    "file": "raw/000094.json",
+    "count": 12392
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98393036,
+    "to": 98393660,
+    "file": "raw/000095.json",
+    "count": 10390
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98393661,
+    "to": 98394910,
+    "file": "raw/000096.json",
+    "count": 18345
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98394911,
+    "to": 98396160,
+    "file": "raw/000098.json",
+    "count": 18007
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98396161,
+    "to": 98396785,
+    "file": "raw/000100.json",
+    "count": 12053
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98396786,
+    "to": 98397410,
+    "file": "raw/000101.json",
+    "count": 9073
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98397411,
+    "to": 98398035,
+    "file": "raw/000106.json",
+    "count": 10187
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98398036,
+    "to": 98398660,
+    "file": "raw/000107.json",
+    "count": 10871
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98398661,
+    "to": 98399910,
+    "file": "raw/000108.json",
+    "count": 16837
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98399911,
+    "to": 98401160,
+    "file": "raw/000110.json",
+    "count": 19195
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98401161,
+    "to": 98402410,
+    "file": "raw/000111.json",
+    "count": 18443
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98402411,
+    "to": 98403660,
+    "file": "raw/000114.json",
+    "count": 14972
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98403661,
+    "to": 98404910,
+    "file": "raw/000115.json",
+    "count": 18199
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98404911,
+    "to": 98406160,
+    "file": "raw/000117.json",
+    "count": 18687
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98406161,
+    "to": 98407410,
+    "file": "raw/000118.json",
+    "count": 17291
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98407411,
+    "to": 98408660,
+    "file": "raw/000122.json",
+    "count": 14333
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98408661,
+    "to": 98409910,
+    "file": "raw/000123.json",
+    "count": 13047
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98409911,
+    "to": 98411160,
+    "file": "raw/000125.json",
+    "count": 14298
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98411161,
+    "to": 98412410,
+    "file": "raw/000126.json",
+    "count": 13973
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98412411,
+    "to": 98413660,
+    "file": "raw/000129.json",
+    "count": 15155
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98413661,
+    "to": 98414910,
+    "file": "raw/000130.json",
+    "count": 12677
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98414911,
+    "to": 98416160,
+    "file": "raw/000132.json",
+    "count": 15817
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98416161,
+    "to": 98417410,
+    "file": "raw/000133.json",
+    "count": 14586
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98417411,
+    "to": 98418660,
+    "file": "raw/000137.json",
+    "count": 13765
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98418661,
+    "to": 98419910,
+    "file": "raw/000138.json",
+    "count": 13534
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98419911,
+    "to": 98421160,
+    "file": "raw/000140.json",
+    "count": 11065
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98421161,
+    "to": 98422410,
+    "file": "raw/000141.json",
+    "count": 10624
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98422411,
+    "to": 98427410,
+    "file": "raw/000174.json",
+    "count": 17686,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98427411,
+    "to": 98429910,
+    "file": "raw/000176.json",
+    "count": 11444,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98429911,
+    "to": 98432410,
+    "file": "raw/000177.json",
+    "count": 11864,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98432411,
+    "to": 98437410,
+    "file": "raw/000179.json",
+    "count": 17161,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98437411,
+    "to": 98442410,
+    "file": "raw/000180.json",
+    "count": 10148,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98442411,
+    "to": 98447410,
+    "file": "raw/000182.json",
+    "count": 10529,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98447411,
+    "to": 98452410,
+    "file": "raw/000183.json",
+    "count": 11633,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98452411,
+    "to": 98457410,
+    "file": "raw/000185.json",
+    "count": 13510,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98457411,
+    "to": 98462410,
+    "file": "raw/000186.json",
+    "count": 12262,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98462411,
+    "to": 98467410,
+    "file": "raw/000188.json",
+    "count": 13931,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98467411,
+    "to": 98472410,
+    "file": "raw/000189.json",
+    "count": 17881,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98472411,
+    "to": 98474910,
+    "file": "raw/000192.json",
+    "count": 11265,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98474911,
+    "to": 98477410,
+    "file": "raw/000193.json",
+    "count": 10275,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98477411,
+    "to": 98482410,
+    "file": "raw/000194.json",
+    "count": 18292,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98482411,
+    "to": 98487410,
+    "file": "raw/000196.json",
+    "count": 18698,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98487411,
+    "to": 98492410,
+    "file": "raw/000197.json",
+    "count": 17277,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98492411,
+    "to": 98497410,
+    "file": "raw/000199.json",
+    "count": 14446,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98497411,
+    "to": 98502410,
+    "file": "raw/000200.json",
+    "count": 9038,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98502411,
+    "to": 98507410,
+    "file": "raw/000202.json",
+    "count": 8084,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98507411,
+    "to": 98512410,
+    "file": "raw/000203.json",
+    "count": 16168,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98512411,
+    "to": 98514910,
+    "file": "raw/000206.json",
+    "count": 10547,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98514911,
+    "to": 98517410,
+    "file": "raw/000207.json",
+    "count": 14155,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98517411,
+    "to": 98519910,
+    "file": "raw/000209.json",
+    "count": 13500,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98519911,
+    "to": 98522410,
+    "file": "raw/000210.json",
+    "count": 17059,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98522411,
+    "to": 98524910,
+    "file": "raw/000213.json",
+    "count": 18660,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98524911,
+    "to": 98527410,
+    "file": "raw/000214.json",
+    "count": 15978,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98527411,
+    "to": 98529910,
+    "file": "raw/000216.json",
+    "count": 16041,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98529911,
+    "to": 98532410,
+    "file": "raw/000217.json",
+    "count": 15629,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98532411,
+    "to": 98534910,
+    "file": "raw/000220.json",
+    "count": 12495,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98534911,
+    "to": 98537410,
+    "file": "raw/000221.json",
+    "count": 8796,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98537411,
+    "to": 98542410,
+    "file": "raw/000222.json",
+    "count": 16067,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98542411,
+    "to": 98547410,
+    "file": "raw/000224.json",
+    "count": 18411,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98547411,
+    "to": 98552410,
+    "file": "raw/000225.json",
+    "count": 17776,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98552411,
+    "to": 98562410,
+    "file": "raw/000226.json",
+    "count": 19849,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98562411,
+    "to": 98567410,
+    "file": "raw/000228.json",
+    "count": 8530,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98567411,
+    "to": 98572410,
+    "file": "raw/000229.json",
+    "count": 13423,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98572411,
+    "to": 98574910,
+    "file": "raw/000232.json",
+    "count": 9648,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98574911,
+    "to": 98577410,
+    "file": "raw/000233.json",
+    "count": 10602,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98577411,
+    "to": 98579910,
+    "file": "raw/000235.json",
+    "count": 11658,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98579911,
+    "to": 98582410,
+    "file": "raw/000236.json",
+    "count": 11192,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98582411,
+    "to": 98584910,
+    "file": "raw/000239.json",
+    "count": 12697,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98584911,
+    "to": 98587410,
+    "file": "raw/000240.json",
+    "count": 10653,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98587411,
+    "to": 98589910,
+    "file": "raw/000242.json",
+    "count": 11620,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98589911,
+    "to": 98592410,
+    "file": "raw/000243.json",
+    "count": 13793,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98592411,
+    "to": 98594910,
+    "file": "raw/000246.json",
+    "count": 10325,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98594911,
+    "to": 98597410,
+    "file": "raw/000247.json",
+    "count": 10713,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98597411,
+    "to": 98599910,
+    "file": "raw/000249.json",
+    "count": 12701,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98599911,
+    "to": 98602410,
+    "file": "raw/000250.json",
+    "count": 12235,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98602411,
+    "to": 98607410,
+    "file": "raw/000252.json",
+    "count": 18646,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98607411,
+    "to": 98612410,
+    "file": "raw/000253.json",
+    "count": 5127,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98612411,
+    "to": 98622410,
+    "file": "raw/000254.json",
+    "count": 9038,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98622411,
+    "to": 98632410,
+    "file": "raw/000255.json",
+    "count": 13959,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98632411,
+    "to": 98642410,
+    "file": "raw/000256.json",
+    "count": 15633,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98642411,
+    "to": 98652410,
+    "file": "raw/000257.json",
+    "count": 19984,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98652411,
+    "to": 98657410,
+    "file": "raw/000259.json",
+    "count": 12470,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98657411,
+    "to": 98662410,
+    "file": "raw/000260.json",
+    "count": 19566,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98662411,
+    "to": 98672410,
+    "file": "raw/000261.json",
+    "count": 14576,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98672411,
+    "to": 98682410,
+    "file": "raw/000262.json",
+    "count": 7376,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98682411,
+    "to": 98692410,
+    "file": "raw/000263.json",
+    "count": 10187,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98692411,
+    "to": 98697410,
+    "file": "raw/000265.json",
+    "count": 6970,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98697411,
+    "to": 98702410,
+    "file": "raw/000266.json",
+    "count": 14597,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98702411,
+    "to": 98704910,
+    "file": "raw/000269.json",
+    "count": 9532,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98704911,
+    "to": 98707410,
+    "file": "raw/000270.json",
+    "count": 10719,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98707411,
+    "to": 98712410,
+    "file": "raw/000271.json",
+    "count": 7832,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98712411,
+    "to": 98722410,
+    "file": "raw/000272.json",
+    "count": 15544,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98722411,
+    "to": 98732410,
+    "file": "raw/000273.json",
+    "count": 9168,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98732411,
+    "to": 98742410,
+    "file": "raw/000274.json",
+    "count": 8916,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98742411,
+    "to": 98752410,
+    "file": "raw/000275.json",
+    "count": 17023,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98752411,
+    "to": 98756503,
+    "file": "raw/000277.json",
+    "count": 10148,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe111180000d2663c0091e4f400237545b87b996b",
+    "from": 98756504,
+    "to": 98760596,
+    "file": "raw/000278.json",
+    "count": 10971,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98357411,
+    "to": 98359910,
+    "file": "raw/000281.json",
+    "count": 14936,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98359911,
+    "to": 98362410,
+    "file": "raw/000282.json",
+    "count": 16680,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98362411,
+    "to": 98367410,
+    "file": "raw/000285.json",
+    "count": 10292,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98367411,
+    "to": 98372410,
+    "file": "raw/000286.json",
+    "count": 12978,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98372411,
+    "to": 98382410,
+    "file": "raw/000287.json",
+    "count": 16773,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98382411,
+    "to": 98392410,
+    "file": "raw/000288.json",
+    "count": 15406,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98392411,
+    "to": 98402410,
+    "file": "raw/000289.json",
+    "count": 18855,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98402411,
+    "to": 98407410,
+    "file": "raw/000291.json",
+    "count": 11463,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98407411,
+    "to": 98412410,
+    "file": "raw/000292.json",
+    "count": 12764,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98412411,
+    "to": 98417410,
+    "file": "raw/000294.json",
+    "count": 13408,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98417411,
+    "to": 98422410,
+    "file": "raw/000295.json",
+    "count": 9852,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98422411,
+    "to": 98432410,
+    "file": "raw/000296.json",
+    "count": 10613,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98432411,
+    "to": 98442410,
+    "file": "raw/000297.json",
+    "count": 14513,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98442411,
+    "to": 98452410,
+    "file": "raw/000298.json",
+    "count": 15936,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98452411,
+    "to": 98457410,
+    "file": "raw/000300.json",
+    "count": 10859,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98457411,
+    "to": 98462410,
+    "file": "raw/000301.json",
+    "count": 12540,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98462411,
+    "to": 98467410,
+    "file": "raw/000303.json",
+    "count": 13022,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98467411,
+    "to": 98472410,
+    "file": "raw/000304.json",
+    "count": 16282,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98472411,
+    "to": 98477410,
+    "file": "raw/000306.json",
+    "count": 19418,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98477411,
+    "to": 98482410,
+    "file": "raw/000307.json",
+    "count": 8438,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98482411,
+    "to": 98492410,
+    "file": "raw/000308.json",
+    "count": 13224,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98492411,
+    "to": 98502410,
+    "file": "raw/000309.json",
+    "count": 18615,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98502411,
+    "to": 98512410,
+    "file": "raw/000310.json",
+    "count": 18896,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98512411,
+    "to": 98514910,
+    "file": "raw/000313.json",
+    "count": 11245,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98514911,
+    "to": 98517410,
+    "file": "raw/000314.json",
+    "count": 14516,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98517411,
+    "to": 98519910,
+    "file": "raw/000316.json",
+    "count": 16745,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98519911,
+    "to": 98522410,
+    "file": "raw/000317.json",
+    "count": 14941,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98522411,
+    "to": 98524910,
+    "file": "raw/000320.json",
+    "count": 13709,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98524911,
+    "to": 98527410,
+    "file": "raw/000321.json",
+    "count": 10632,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98527411,
+    "to": 98532410,
+    "file": "raw/000322.json",
+    "count": 18419,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98532411,
+    "to": 98542410,
+    "file": "raw/000323.json",
+    "count": 18883,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98542411,
+    "to": 98552410,
+    "file": "raw/000324.json",
+    "count": 9725,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98552411,
+    "to": 98562410,
+    "file": "raw/000325.json",
+    "count": 15881,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98562411,
+    "to": 98567410,
+    "file": "raw/000327.json",
+    "count": 6117,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98567411,
+    "to": 98572410,
+    "file": "raw/000328.json",
+    "count": 15812,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98572411,
+    "to": 98574910,
+    "file": "raw/000331.json",
+    "count": 12865,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98574911,
+    "to": 98577410,
+    "file": "raw/000332.json",
+    "count": 12745,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98577411,
+    "to": 98579910,
+    "file": "raw/000334.json",
+    "count": 14459,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98579911,
+    "to": 98582410,
+    "file": "raw/000335.json",
+    "count": 11300,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98582411,
+    "to": 98587410,
+    "file": "raw/000337.json",
+    "count": 16527,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98587411,
+    "to": 98592410,
+    "file": "raw/000338.json",
+    "count": 15539,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98592411,
+    "to": 98602410,
+    "file": "raw/000339.json",
+    "count": 10205,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98602411,
+    "to": 98612410,
+    "file": "raw/000340.json",
+    "count": 7706,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98612411,
+    "to": 98622410,
+    "file": "raw/000341.json",
+    "count": 9703,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98622411,
+    "to": 98632410,
+    "file": "raw/000342.json",
+    "count": 11472,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98632411,
+    "to": 98642410,
+    "file": "raw/000343.json",
+    "count": 19244,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98642411,
+    "to": 98652410,
+    "file": "raw/000344.json",
+    "count": 16752,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98652411,
+    "to": 98662410,
+    "file": "raw/000345.json",
+    "count": 9455,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98662411,
+    "to": 98672410,
+    "file": "raw/000346.json",
+    "count": 13767,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98672411,
+    "to": 98682410,
+    "file": "raw/000347.json",
+    "count": 11463,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98682411,
+    "to": 98692410,
+    "file": "raw/000348.json",
+    "count": 14007,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98692411,
+    "to": 98697410,
+    "file": "raw/000350.json",
+    "count": 8780,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98697411,
+    "to": 98702410,
+    "file": "raw/000351.json",
+    "count": 14177,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98702411,
+    "to": 98704910,
+    "file": "raw/000354.json",
+    "count": 11368,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98704911,
+    "to": 98707410,
+    "file": "raw/000355.json",
+    "count": 14512,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98707411,
+    "to": 98712410,
+    "file": "raw/000356.json",
+    "count": 8639,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98712411,
+    "to": 98722410,
+    "file": "raw/000357.json",
+    "count": 7991,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98722411,
+    "to": 98732410,
+    "file": "raw/000358.json",
+    "count": 12780,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98732411,
+    "to": 98742410,
+    "file": "raw/000359.json",
+    "count": 12952,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98742411,
+    "to": 98752410,
+    "file": "raw/000360.json",
+    "count": 16589,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98752411,
+    "to": 98756503,
+    "file": "raw/000362.json",
+    "count": 9254,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe2222d279d744050d28e00520010520000310f59",
+    "from": 98756504,
+    "to": 98760596,
+    "file": "raw/000363.json",
+    "count": 16783,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98357411,
+    "to": 98358660,
+    "file": "raw/000367.json",
+    "count": 15958,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98358661,
+    "to": 98359910,
+    "file": "raw/000368.json",
+    "count": 16415,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98359911,
+    "to": 98361160,
+    "file": "raw/000370.json",
+    "count": 15079,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98361161,
+    "to": 98362410,
+    "file": "raw/000371.json",
+    "count": 18633,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98362411,
+    "to": 98363660,
+    "file": "raw/000374.json",
+    "count": 12991,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98363661,
+    "to": 98364910,
+    "file": "raw/000375.json",
+    "count": 17336,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98364911,
+    "to": 98366160,
+    "file": "raw/000377.json",
+    "count": 19898,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98366161,
+    "to": 98367410,
+    "file": "raw/000378.json",
+    "count": 16220,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98367411,
+    "to": 98368660,
+    "file": "raw/000382.json",
+    "count": 14928,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98368661,
+    "to": 98369910,
+    "file": "raw/000387.json",
+    "count": 19834,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98369911,
+    "to": 98371160,
+    "file": "raw/000388.json",
+    "count": 14623,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98371161,
+    "to": 98372410,
+    "file": "raw/000390.json",
+    "count": 16456,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98372411,
+    "to": 98373660,
+    "file": "raw/000391.json",
+    "count": 13387,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98373661,
+    "to": 98374910,
+    "file": "raw/000394.json",
+    "count": 15081,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98374911,
+    "to": 98376160,
+    "file": "raw/000395.json",
+    "count": 14533,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98376161,
+    "to": 98377410,
+    "file": "raw/000397.json",
+    "count": 15956,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98377411,
+    "to": 98378660,
+    "file": "raw/000398.json",
+    "count": 14151,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98378661,
+    "to": 98379910,
+    "file": "raw/000402.json",
+    "count": 19703,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98379911,
+    "to": 98380535,
+    "file": "raw/000404.json",
+    "count": 11349,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98380536,
+    "to": 98381160,
+    "file": "raw/000405.json",
+    "count": 10034,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98381161,
+    "to": 98381785,
+    "file": "raw/000408.json",
+    "count": 10972,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98381786,
+    "to": 98382410,
+    "file": "raw/000409.json",
+    "count": 12662,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98382411,
+    "to": 98383035,
+    "file": "raw/000411.json",
+    "count": 10881,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98383036,
+    "to": 98383660,
+    "file": "raw/000412.json",
+    "count": 10316,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98383661,
+    "to": 98384285,
+    "file": "raw/000416.json",
+    "count": 12261,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98384286,
+    "to": 98384910,
+    "file": "raw/000417.json",
+    "count": 9596,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98384911,
+    "to": 98385535,
+    "file": "raw/000419.json",
+    "count": 12542,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98385536,
+    "to": 98386160,
+    "file": "raw/000420.json",
+    "count": 9476,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98386161,
+    "to": 98386785,
+    "file": "raw/000423.json",
+    "count": 11779,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98386786,
+    "to": 98387410,
+    "file": "raw/000424.json",
+    "count": 10227,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98387411,
+    "to": 98388660,
+    "file": "raw/000425.json",
+    "count": 19661,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98388661,
+    "to": 98389285,
+    "file": "raw/000430.json",
+    "count": 13188,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98389286,
+    "to": 98389910,
+    "file": "raw/000431.json",
+    "count": 11861,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98389911,
+    "to": 98390535,
+    "file": "raw/000433.json",
+    "count": 14996,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98390536,
+    "to": 98391160,
+    "file": "raw/000434.json",
+    "count": 14570,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98391161,
+    "to": 98391785,
+    "file": "raw/000437.json",
+    "count": 12736,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98391786,
+    "to": 98392410,
+    "file": "raw/000438.json",
+    "count": 12059,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98392411,
+    "to": 98393035,
+    "file": "raw/000440.json",
+    "count": 11387,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98393036,
+    "to": 98393660,
+    "file": "raw/000441.json",
+    "count": 11264,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98393661,
+    "to": 98394285,
+    "file": "raw/000445.json",
+    "count": 12816,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98394286,
+    "to": 98394910,
+    "file": "raw/000446.json",
+    "count": 10832,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98394911,
+    "to": 98395535,
+    "file": "raw/000448.json",
+    "count": 9875,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98395536,
+    "to": 98396160,
+    "file": "raw/000449.json",
+    "count": 11984,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98396161,
+    "to": 98396785,
+    "file": "raw/000452.json",
+    "count": 13416,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98396786,
+    "to": 98397410,
+    "file": "raw/000453.json",
+    "count": 11371,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98397411,
+    "to": 98398035,
+    "file": "raw/000455.json",
+    "count": 12243,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98398036,
+    "to": 98398660,
+    "file": "raw/000456.json",
+    "count": 12730,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98398661,
+    "to": 98399285,
+    "file": "raw/000461.json",
+    "count": 10975,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98399286,
+    "to": 98399910,
+    "file": "raw/000462.json",
+    "count": 12149,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98399911,
+    "to": 98400535,
+    "file": "raw/000464.json",
+    "count": 12416,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98400536,
+    "to": 98401160,
+    "file": "raw/000465.json",
+    "count": 10482,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98401161,
+    "to": 98401785,
+    "file": "raw/000468.json",
+    "count": 12058,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98401786,
+    "to": 98402410,
+    "file": "raw/000469.json",
+    "count": 13293,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98402411,
+    "to": 98403035,
+    "file": "raw/000471.json",
+    "count": 12778,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98403036,
+    "to": 98403660,
+    "file": "raw/000472.json",
+    "count": 13636,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98403661,
+    "to": 98404285,
+    "file": "raw/000476.json",
+    "count": 12712,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98404286,
+    "to": 98404910,
+    "file": "raw/000477.json",
+    "count": 9699,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98404911,
+    "to": 98405535,
+    "file": "raw/000479.json",
+    "count": 14698,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98405536,
+    "to": 98406160,
+    "file": "raw/000480.json",
+    "count": 11394,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98406161,
+    "to": 98406785,
+    "file": "raw/000483.json",
+    "count": 11929,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98406786,
+    "to": 98407410,
+    "file": "raw/000484.json",
+    "count": 11137,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98407411,
+    "to": 98408035,
+    "file": "raw/000486.json",
+    "count": 11426,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98408036,
+    "to": 98408660,
+    "file": "raw/000487.json",
+    "count": 10959,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98408661,
+    "to": 98409285,
+    "file": "raw/000492.json",
+    "count": 11240,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98409286,
+    "to": 98409910,
+    "file": "raw/000493.json",
+    "count": 11327,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98409911,
+    "to": 98410535,
+    "file": "raw/000495.json",
+    "count": 11307,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98410536,
+    "to": 98411160,
+    "file": "raw/000496.json",
+    "count": 13851,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98411161,
+    "to": 98411785,
+    "file": "raw/000499.json",
+    "count": 13368,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98411786,
+    "to": 98412410,
+    "file": "raw/000500.json",
+    "count": 10572,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98412411,
+    "to": 98413035,
+    "file": "raw/000502.json",
+    "count": 11731,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98413036,
+    "to": 98413660,
+    "file": "raw/000503.json",
+    "count": 11697,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98413661,
+    "to": 98414285,
+    "file": "raw/000507.json",
+    "count": 11041,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98414286,
+    "to": 98414910,
+    "file": "raw/000508.json",
+    "count": 10796,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98414911,
+    "to": 98415535,
+    "file": "raw/000510.json",
+    "count": 12432,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98415536,
+    "to": 98416160,
+    "file": "raw/000511.json",
+    "count": 12067,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98416161,
+    "to": 98416785,
+    "file": "raw/000514.json",
+    "count": 11586,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98416786,
+    "to": 98417410,
+    "file": "raw/000515.json",
+    "count": 9994,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98417411,
+    "to": 98418035,
+    "file": "raw/000517.json",
+    "count": 10181,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98418036,
+    "to": 98418660,
+    "file": "raw/000518.json",
+    "count": 11211,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98418661,
+    "to": 98419285,
+    "file": "raw/000523.json",
+    "count": 10961,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98419286,
+    "to": 98419910,
+    "file": "raw/000524.json",
+    "count": 10384,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98419911,
+    "to": 98421160,
+    "file": "raw/000525.json",
+    "count": 16232,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98421161,
+    "to": 98422410,
+    "file": "raw/000527.json",
+    "count": 16991,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98422411,
+    "to": 98423660,
+    "file": "raw/000528.json",
+    "count": 18177,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98423661,
+    "to": 98424285,
+    "file": "raw/000530.json",
+    "count": 8078,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98424286,
+    "to": 98424910,
+    "file": "raw/000531.json",
+    "count": 8956,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98424911,
+    "to": 98425535,
+    "file": "raw/000532.json",
+    "count": 8845,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98425536,
+    "to": 98426160,
+    "file": "raw/000533.json",
+    "count": 6884,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98426161,
+    "to": 98426785,
+    "file": "raw/000534.json",
+    "count": 7488,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98426786,
+    "to": 98427410,
+    "file": "raw/000535.json",
+    "count": 6959,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98427411,
+    "to": 98428035,
+    "file": "raw/000536.json",
+    "count": 6533,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98428036,
+    "to": 98428660,
+    "file": "raw/000537.json",
+    "count": 7152,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98428661,
+    "to": 98429285,
+    "file": "raw/000538.json",
+    "count": 5703,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98429286,
+    "to": 98429910,
+    "file": "raw/000539.json",
+    "count": 9501,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98429911,
+    "to": 98430535,
+    "file": "raw/000540.json",
+    "count": 8173,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98430536,
+    "to": 98431160,
+    "file": "raw/000541.json",
+    "count": 8033,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98431161,
+    "to": 98431785,
+    "file": "raw/000542.json",
+    "count": 7759,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98431786,
+    "to": 98432410,
+    "file": "raw/000543.json",
+    "count": 8001,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98432411,
+    "to": 98433035,
+    "file": "raw/000544.json",
+    "count": 8088,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98433036,
+    "to": 98433660,
+    "file": "raw/000545.json",
+    "count": 8369,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98433661,
+    "to": 98434285,
+    "file": "raw/000546.json",
+    "count": 7333,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98434286,
+    "to": 98434910,
+    "file": "raw/000547.json",
+    "count": 10266,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98434911,
+    "to": 98435535,
+    "file": "raw/000548.json",
+    "count": 8304,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98435536,
+    "to": 98436160,
+    "file": "raw/000549.json",
+    "count": 8445,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98436161,
+    "to": 98436785,
+    "file": "raw/000550.json",
+    "count": 10236,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98436786,
+    "to": 98437410,
+    "file": "raw/000551.json",
+    "count": 10199,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98437411,
+    "to": 98438035,
+    "file": "raw/000552.json",
+    "count": 11194,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98438036,
+    "to": 98438660,
+    "file": "raw/000553.json",
+    "count": 10338,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98438661,
+    "to": 98439285,
+    "file": "raw/000554.json",
+    "count": 9889,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98439286,
+    "to": 98439910,
+    "file": "raw/000555.json",
+    "count": 9843,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98439911,
+    "to": 98440535,
+    "file": "raw/000556.json",
+    "count": 10324,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98440536,
+    "to": 98441160,
+    "file": "raw/000557.json",
+    "count": 10128,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98441161,
+    "to": 98441785,
+    "file": "raw/000558.json",
+    "count": 11690,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98441786,
+    "to": 98442410,
+    "file": "raw/000559.json",
+    "count": 8268,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98442411,
+    "to": 98443035,
+    "file": "raw/000560.json",
+    "count": 8036,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98443036,
+    "to": 98443660,
+    "file": "raw/000561.json",
+    "count": 12022,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98443661,
+    "to": 98444285,
+    "file": "raw/000562.json",
+    "count": 10247,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98444286,
+    "to": 98444910,
+    "file": "raw/000563.json",
+    "count": 12061,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98444911,
+    "to": 98445535,
+    "file": "raw/000564.json",
+    "count": 11026,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98445536,
+    "to": 98446160,
+    "file": "raw/000565.json",
+    "count": 9839,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98446161,
+    "to": 98446785,
+    "file": "raw/000566.json",
+    "count": 11616,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98446786,
+    "to": 98447410,
+    "file": "raw/000567.json",
+    "count": 10154,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98447411,
+    "to": 98448035,
+    "file": "raw/000568.json",
+    "count": 9454,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98448036,
+    "to": 98448660,
+    "file": "raw/000569.json",
+    "count": 8944,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98448661,
+    "to": 98449285,
+    "file": "raw/000570.json",
+    "count": 10526,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98449286,
+    "to": 98449910,
+    "file": "raw/000571.json",
+    "count": 10824,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98449911,
+    "to": 98450535,
+    "file": "raw/000572.json",
+    "count": 10126,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98450536,
+    "to": 98451160,
+    "file": "raw/000573.json",
+    "count": 8132,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98451161,
+    "to": 98451785,
+    "file": "raw/000574.json",
+    "count": 13269,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98451786,
+    "to": 98452410,
+    "file": "raw/000575.json",
+    "count": 9963,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98452411,
+    "to": 98453035,
+    "file": "raw/000576.json",
+    "count": 10536,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98453036,
+    "to": 98453660,
+    "file": "raw/000577.json",
+    "count": 12152,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98453661,
+    "to": 98454285,
+    "file": "raw/000578.json",
+    "count": 12509,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98454286,
+    "to": 98454910,
+    "file": "raw/000579.json",
+    "count": 11975,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98454911,
+    "to": 98455535,
+    "file": "raw/000580.json",
+    "count": 12347,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98455536,
+    "to": 98456160,
+    "file": "raw/000581.json",
+    "count": 11815,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98456161,
+    "to": 98456785,
+    "file": "raw/000582.json",
+    "count": 13213,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98456786,
+    "to": 98457410,
+    "file": "raw/000583.json",
+    "count": 18193,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98457411,
+    "to": 98458035,
+    "file": "raw/000584.json",
+    "count": 10677,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98458036,
+    "to": 98458660,
+    "file": "raw/000585.json",
+    "count": 13110,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98458661,
+    "to": 98459285,
+    "file": "raw/000586.json",
+    "count": 10542,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98459286,
+    "to": 98459910,
+    "file": "raw/000587.json",
+    "count": 12826,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98459911,
+    "to": 98460535,
+    "file": "raw/000588.json",
+    "count": 13188,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98460536,
+    "to": 98461160,
+    "file": "raw/000589.json",
+    "count": 15757,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98461161,
+    "to": 98461785,
+    "file": "raw/000590.json",
+    "count": 14038,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98461786,
+    "to": 98462410,
+    "file": "raw/000591.json",
+    "count": 9546,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98462411,
+    "to": 98463035,
+    "file": "raw/000592.json",
+    "count": 12261,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98463036,
+    "to": 98463660,
+    "file": "raw/000593.json",
+    "count": 13760,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98463661,
+    "to": 98464285,
+    "file": "raw/000594.json",
+    "count": 12020,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98464286,
+    "to": 98464910,
+    "file": "raw/000595.json",
+    "count": 11690,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98464911,
+    "to": 98465535,
+    "file": "raw/000596.json",
+    "count": 11765,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98465536,
+    "to": 98466160,
+    "file": "raw/000597.json",
+    "count": 12985,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98466161,
+    "to": 98466785,
+    "file": "raw/000598.json",
+    "count": 13388,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98466786,
+    "to": 98467410,
+    "file": "raw/000599.json",
+    "count": 12489,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98467411,
+    "to": 98468035,
+    "file": "raw/000600.json",
+    "count": 15133,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98468036,
+    "to": 98468660,
+    "file": "raw/000601.json",
+    "count": 14040,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98468661,
+    "to": 98469285,
+    "file": "raw/000602.json",
+    "count": 13641,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98469286,
+    "to": 98469910,
+    "file": "raw/000603.json",
+    "count": 11637,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98469911,
+    "to": 98470535,
+    "file": "raw/000604.json",
+    "count": 14782,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98470536,
+    "to": 98471160,
+    "file": "raw/000605.json",
+    "count": 10686,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98471161,
+    "to": 98471785,
+    "file": "raw/000606.json",
+    "count": 10049,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98471786,
+    "to": 98472410,
+    "file": "raw/000607.json",
+    "count": 13486,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98472411,
+    "to": 98473035,
+    "file": "raw/000608.json",
+    "count": 14174,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98473036,
+    "to": 98473660,
+    "file": "raw/000609.json",
+    "count": 12937,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98473661,
+    "to": 98474285,
+    "file": "raw/000610.json",
+    "count": 15342,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98474286,
+    "to": 98474910,
+    "file": "raw/000611.json",
+    "count": 12690,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98474911,
+    "to": 98475535,
+    "file": "raw/000612.json",
+    "count": 12177,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98475536,
+    "to": 98476160,
+    "file": "raw/000613.json",
+    "count": 12710,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98476161,
+    "to": 98476785,
+    "file": "raw/000614.json",
+    "count": 12721,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98476786,
+    "to": 98477410,
+    "file": "raw/000615.json",
+    "count": 12744,
+    "scope": "indexed-taker-aggregate-candidates"
+  },
+  {
+    "address": "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+    "from": 98477411,
+    "to": 98478035,
+    "file": "raw/000616.json",
+    "count": 12139,
+    "scope": "indexed-taker-aggregate-candidates"
+  }
+]
