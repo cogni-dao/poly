@@ -14,4 +14,6 @@ for(const m of checkpoints){const expected=new Map(m.rawFiles.map(e=>[e.file,e])
  }
 }
 if(!verify){const last=checkpoints.at(-1);for(const [source,dest] of [[last.queryIndex,'queries.json'],[last.coverage,'log-coverage.json']])fs.copyFileSync(root+'/'+source,root+'/'+dest);}
-console.log(JSON.stringify({status:'passed',exactRpcBodies:bodies,gammaPages:gamma,checkpoints:checkpoints.map(m=>m.dir),claim:'byte integrity only; not complete coverage or profit proof'}));
+const latest=checkpoints.at(-1),queries=new Map(JSON.parse(fs.readFileSync(root+'/'+latest.queryIndex)).map(q=>[q.file,q]));
+const rpcBodies=[...seen.keys()].filter(file=>queries.get(file)?.request?.method).length;
+console.log(JSON.stringify({status:'passed',exactResponseBodies:bodies,exactRpcBodies:rpcBodies,clobResponseBodies:bodies-rpcBodies,gammaPages:gamma,checkpoints:checkpoints.map(m=>m.dir),claim:'byte integrity only; not complete coverage or profit proof'}));
