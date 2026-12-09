@@ -1,0 +1,9 @@
+[
+  {
+    "name": "poly_copy_trade_decisions_snapshot_target_idx",
+    "owner": "task.1791071033",
+    "table": "poly_copy_trade_decisions",
+    "definition": "CREATE INDEX poly_copy_trade_decisions_snapshot_target_idx ON public.poly_copy_trade_decisions USING btree (billing_account_id, input_snapshot_id) WHERE (input_snapshot_id IS NOT NULL)",
+    "ddlHash": "54af72832ab546c61fc21ad6bdde1e3b19e84693d3b091c83429cca0de831fa1"
+  }
+]

@@ -111,7 +111,7 @@ export const DRY_RUN_STALLED_TICK_DEADLINE_MS = 30_000;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
-/** The probe indexes, all built CONCURRENTLY by the `0104` sidecar manifest. */
+/** The probe indexes, all built CONCURRENTLY by the `0107` sidecar manifest. */
 export const REQUIRED_RETENTION_INDEXES = [
 	"poly_position_gap_runs_input_snapshot_idx",
 	"poly_position_gap_cohorts_created_run_idx",
