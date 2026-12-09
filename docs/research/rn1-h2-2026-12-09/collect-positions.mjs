@@ -40,4 +40,4 @@ while(state.phase==='positions' && calls<Number(process.argv[2]||20) && Date.now
  fs.writeFileSync(stateFile,JSON.stringify(state,null,2)+'\n');
 }
 let verified=0;for(const r of state.requests){const z=fs.readFileSync(dir+'/'+r.file);if(hash(z)!==r.gzipSha256||hash(gunzipSync(z))!==r.sha256)throw Error('archive hash mismatch');verified++;}
-console.log(JSON.stringify({calls,counts:state.counts,phase:state.phase,status:state.status,completeStatuses:state.completeStatuses,verified,latest:state.requests.at(-1)},null,2));
+console.log(JSON.stringify({calls,counts:state.counts,phase:state.phase,status:state.status,completeStatuses:state.completeStatuses,verified,latestFile:state.requests.at(-1)?.file,error:state.requests.at(-1)?.error},null,2));

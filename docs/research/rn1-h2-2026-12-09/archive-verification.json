@@ -1,0 +1,15 @@
+{
+  "generatedAt": "2026-12-09T21:53:04.011Z",
+  "pages": 40,
+  "verifiedHashPairs": 40,
+  "rawRows": 40000,
+  "uniquePositionKeys": 40000,
+  "uniqueConditionsDiscovered": 24555,
+  "duplicateRows": 0,
+  "conflictingRows": 0,
+  "earliestLastEvent": 1794154311,
+  "latestLastEvent": 1796851844,
+  "completeStatuses": [],
+  "enumerationComplete": false,
+  "note": "Discovery coverage only. Last-event timestamps are not resolution dates. No settlement, cost, margin or complete-wallet inference."
+}
