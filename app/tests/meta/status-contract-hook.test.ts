@@ -67,6 +67,17 @@ describe("status-contract Stop hook", () => {
 		expect(stop(block("| task.1 | PR | 🔵 | close |", "🟢"), "c")).toEqual({});
 	});
 
+	it("reads 🟢 and 👉 only from their own cells, not anywhere in the line", () => {
+		expect(
+			stop(block("| task.1 | PR | 🔵 | flight |", "🔵 not 🟢 yet,"), "f")
+				.decision,
+		).toBe("block");
+		expect(
+			stop(block("| task.1 | [👉](x) | 🔵 | flight, 🟢 soon |", "🔵"), "g")
+				.decision,
+		).toBe("block");
+	});
+
 	it("only warns on format", () => {
 		const out = stop("Should I continue?", "d");
 		expect(out.decision).toBeUndefined();

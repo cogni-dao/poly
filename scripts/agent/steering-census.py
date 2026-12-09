@@ -7,11 +7,18 @@ keep going or decide. The KPI is drive_failure_share = messages tagged poll or n
 human messages in the window. Baseline: 39.3% (130/331, 22 sessions), 2026-11-09 to 2026-12-09T19:28Z.
 Tags are keyword-based, so read the share as a trend, not an exact count.
 
-Usage: python3 -I scripts/agent/steering-census.py [--since 2026-12-10] [--until 2026-12-13] [--show]
+Scope: Claude Code sessions on the CEO's Mac only. Paperclip/Hermes runs are not counted.
+Frozen baseline: docs/research/steering-census-2026-12-09/baseline.jsonl holds one row per message
+(timestamp, session prefix, tags, sha256 of the text; no text, the repo is public). Reproduce the
+share from it with --from-ledger, or re-derive it from local transcripts with --until 2026-12-09T19:28.
+
+Usage: python3 -I scripts/agent/steering-census.py [--since 2026-12-10] [--until 2026-12-13]
+       [--show] [--ledger out.jsonl] [--from-ledger baseline.jsonl]
 """
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -52,18 +59,28 @@ def main():
     ap.add_argument("--until", default="9999")
     ap.add_argument("--projects", default=os.path.expanduser("~/.claude/projects/*poly*/*.jsonl"))
     ap.add_argument("--show", action="store_true", help="print each drive-failure message")
+    ap.add_argument("--ledger", help="write one hashed row per message to this jsonl file")
+    ap.add_argument("--from-ledger", help="reduce a frozen ledger instead of reading transcripts")
     a = ap.parse_args()
-    total, failures, sessions = 0, [], set()
-    for path in glob.glob(a.projects):
-        for ts, sess, text in human_messages(path):
-            if not (a.since <= ts < a.until):
-                continue
-            total += 1
-            sessions.add(sess)
-            low = text.lower()
-            tags = [t for t, rx in TAGS.items() if re.search(rx, low)]
-            if tags:
-                failures.append((ts, sess, "+".join(tags), text.replace("\n", " ")[:160]))
+    rows = []
+    if a.from_ledger:
+        rows = [json.loads(line) for line in open(a.from_ledger)]
+    else:
+        for path in glob.glob(a.projects):
+            for ts, sess, text in human_messages(path):
+                low = text.lower()
+                rows.append({"ts": ts, "session": sess,
+                             "tags": [t for t, rx in TAGS.items() if re.search(rx, low)],
+                             "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                             "text": text})
+    rows = sorted((r for r in rows if a.since <= r["ts"] < a.until), key=lambda r: (r["ts"], r["session"]))
+    if a.ledger:
+        with open(a.ledger, "w") as out:
+            for r in rows:
+                out.write(json.dumps({k: r[k] for k in ("ts", "session", "tags", "sha256")}) + "\n")
+    total, sessions = len(rows), {r["session"] for r in rows}
+    failures = [(r["ts"], r["session"], "+".join(r["tags"]), r.get("text", "").replace("\n", " ")[:160])
+                for r in rows if r["tags"]]
     if a.show:
         for row in sorted(failures):
             print(" | ".join(row))

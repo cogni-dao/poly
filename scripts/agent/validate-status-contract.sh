@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Claude Code Stop hook for the agent-contract's status block (task.1791071041).
-# DRIVE (blocking): a final block with an open row that does not wait on 👉, and a Bottom line
-# that is not 🟢, is a premature stop. The hook returns decision=block so the agent keeps working.
-# At most MAX_BLOCKS blocks in a row per session, then it lets the stop through with a warning.
-# FORMAT (warn-only): the message starts with the Goal row and ends with the Bottom line.
-# The hook never grades truth; the bundle's agent-contract owns everything else.
+# DRIVE (blocking, best effort): the final block's Bottom line does not start with 🟢, and an
+# items-table row has neither a status cell starting with 🟢 nor a `next` cell holding 👉. That is
+# a premature stop, so the hook returns decision=block and the agent keeps working. At most
+# MAX_BLOCKS blocks in a row per session, then the stop goes through with a warning.
+# FORMAT (warn-only): the message starts with the Goal row and ends with the Bottom line. A message
+# without the block fails open. Claude Code only. The hook never grades truth.
+# Poly-only exception to cognition-expert's warn-only rule; see poly-agent-orientation.
 set -euo pipefail
 MAX_BLOCKS=3
 INPUT="$(cat)"
@@ -27,14 +29,19 @@ first="$(printf '%s\n' "$MESSAGE" | awk 'NF { print; exit }')"
 last="$(printf '%s\n' "$MESSAGE" | awk 'NF { line=$0 } END { print line }')"
 case "$first" in '| 🎯 **Goal**'*) ;; *) allow "the last message of a turn is the status block: start with the Goal row.";; esac
 case "$last" in '>'*'**Bottom line —**'*) ;; *) allow "end the status block with the Bottom line and nothing after it.";; esac
-case "$last" in *🟢*) allow;; esac
+bottom="${last#>}"; bottom="${bottom#"${bottom%%[![:space:]]*}"}"
+case "$bottom" in '🟢'*) allow;; esac
 
-# Item rows: the table whose header is `| item | ...`. A row is closed when it waits on 👉 or is 🟢.
+# Item rows: the table whose header is `| item | ...`. Cells: item | links | status | next.
 open_rows="$(printf '%s\n' "$MESSAGE" | awk '
 	/^\| *item *\|/ { in_items=1; next }
 	in_items && /^\|[ -:|]*$/ { next }
 	in_items && !/^\|/ { in_items=0 }
-	in_items && $0 !~ /👉/ && $0 !~ /🟢/ { print }')"
+	in_items {
+		n = split($0, cell, "|"); status = cell[4]; nxt = cell[5]
+		sub(/^[ \t]+/, "", status)
+		if (index(status, "🟢") != 1 && index(nxt, "👉") == 0) print
+	}')"
 [[ -n "$open_rows" ]] || allow
 
 blocks=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 ))
