@@ -1,4 +1,4 @@
-# story.5035 replay evidence (frozen 2026-12-09)
+# story.5035 replay evidence (frozen 2026-12-09, revised at design review 3)
 
 Replay of the Position-gap market-entry design for [story.5035](https://poly.cognidao.org/work/items/story.5035).
 Design atoms: `mirror-position-gap` and `position-gap-market-entry` (knowledge inbox
@@ -22,9 +22,9 @@ returns later data, so compare hashes before you compare numbers).
 | data/flag-REDEEMABLE.json | flagship legs | 47c0c7c345d2b4e251387a5e1b5393b594a5aa19c9731cea66d774b78edd686e |
 | data/flag-OPEN.json | flagship open legs | 313750781281eaea4d9c5f7d0f5a98116d6d62eb45222480b0e0ef079493ed01 |
 | data/flag-trades.json | committed | e2a012d288bf75a956c767c7139850714338042b75cc960e8ecc13c58460a644 |
-| data/cond-trades.json | every public trade of 363 week-1 candidate conditions (191,538 trades, none truncated) | 398ec5ef9f6a00493dec858dea70d9c83d8f5dd13677814eb5e0b20087d54ea2 |
+| data/cond-trades.json | every public trade of 2,104 week-1 candidate conditions (597,993 trades, none truncated; rows token, time, price, size, is_rn1) | baf2ca79555c8371c638e56a991a1db9be9c41561bee8c4b866a817b74a0842c |
 | data2/rn1-CLOSED.json | RN1 CLOSED legs for the out-of-sample week (11,086) | 43feae387e66b23ee849f44c701620b0465b8c0c4c0b6989bb5e473fdf662b7e |
-| data2/cond-trades.json | every public trade of 307 week-2 candidate conditions | 9064c8ba104ef465b22e187bbca9f676191e59885d2f2c8514ef10c5a14f5a68 |
+| data2/cond-trades.json | every public trade of 2,072 week-2 candidate conditions (569,681 trades, none truncated) | de79d0679a975795b5b4f8f69cc0e2d4f1a96e57e7af29a4d06d505ac6a1f43c |
 | data2/meta.json | committed | 9bff50f1a3b7b33a963bb344209bb89999d635207ac09b6472255b9ccbcde0fa |
 
 Week 1 = RN1 markets finished in the 7 days to 2026-12-09 20:00Z (1,726). Week 2 (out of sample) = the 7 days
@@ -41,9 +41,46 @@ python3 -I replay2.py week1 > out/replay2-week1.txt                   # replay 2
 python3 -I replay2.py week2 > out/replay2-week2.txt
 python3 -I sweep2.py week1 > out/sweep2-week1.txt; python3 -I sweep2.py week2 > out/sweep2-week2.txt
 python3 -I netlean.py > out/netlean.txt
+python3 -I replay3.py week1 > out/replay3-week1.txt; python3 -I replay3.py week2 > out/replay3-week2.txt   # replay 3 (design review 3)
+python3 -I table3.py > out/replay3-table.md
+python3 -I realpath_probe.py week1 > out/realpath-week1.txt                # rejected probe, see below
 ```
 
-## Replay 2 model (`replay2.py`)
+`conds.py` lists the conditions of every market the gate can enter at k 0.004-0.015 and hold-off 0/15/60 min.
+
+## Replay 3 (design review 3): every order priced — the headline
+
+Review 2 found that replay 2 booked every filled order at RN1's VWAP. `replay3.py` prices them:
+
+- Catch-up at entry: the market price from every public trade of the condition (last token print, or 1 − last
+  complement print). ask = mid + half a tick; bid = ask − tick. Rules: post-only at min(VWAP, bid) ("rest at RN1's
+  price"), post-only at the bid, take at min(VWAP, ask) (today's code), take at the ask, and the upper bound at RN1's
+  prices. A resting limit fills at its limit if a later print crosses it before the close, else never.
+- Follow buys are bounded, not measured: RN1's per-fill path is not public in full (`realpath_probe.py`: the
+  condition feed holds a median 38% of RN1's leg size; only 43 of 1,726 markets could be rebuilt). A post-only or
+  resting follow joins RN1's price level and is assumed to fill there (optimistic); a taker pays one tick more plus fee.
+- Taker fee 1.5% of cost; post-only pays none.
+
+Headline (full grid in `out/replay3-table.md`; week 1 / week 2):
+
+| cash $ | k | hold-off | catch-up rule | entered | within 10% | median abs gap | peak 24 h spend $ |
+|---:|---:|---:|---|---:|---:|---:|---:|
+| 980 | 0.006 | 0 | post-only, rest at RN1 VWAP (chosen) | 186 / 206 | 84.9% / 83.5% | 2.37% / 1.69% | 4,586 / 6,888 |
+| 980 | 0.006 | 0 | take at the ask | 192 / 214 | 72.4% / 73.8% | 4.80% / 4.41% | |
+| 980 | 0.006 | 15 | post-only, rest at RN1 VWAP | 152 / 163 | 76.3% / 71.2% | 3.11% / 3.94% | |
+| 3,000 | 0.015 | 0 | post-only, rest at RN1 VWAP (chosen) | 350 / 362 | 86.6% / 89.8% | 1.31% / 0.74% | 16,730 / 22,135 |
+| 3,000 | 0.015 | 0 | take at the ask | 378 / 373 | 74.6% / 85.8% | 4.23% / 3.56% | |
+| 3,000 | 0.015 | 0 | upper bound: at RN1's prices | 377 / 377 | 93.6% / 93.9% | 0.51% / 0.40% | |
+
+Ask − RN1 VWAP at entry (k 0.006, $980, hold-off 0): median |gap| 13.9c / 6.9c, p90 36.8c / 32.6c. No priced
+configuration reaches 95% within 10%. Resting at RN1's price beats paying the ask by 3-13 points in every
+configuration, and a hold-off of 0 beats 15 minutes by 7-12 points. Review 2's own repricing read lower (73.2% /
+65.5% at k 0.006, $980, hold-off 15) because replay2.py keeps the catch-up price gap per leg (`extra`), so it also
+charged every later follow buy of that leg.
+
+## Replay 2 — superseded; numbers are at RN1's prices (upper bound)
+
+### Replay 2 model (`replay2.py`)
 
 - `k` is a configured ratio, the same for every market. It is never sleeve ÷ NAV and never prorated.
 - One event loop over all markets shares one wallet. Wallet cash is the only capital cap.
@@ -59,7 +96,11 @@ python3 -I netlean.py > out/netlean.txt
   pair deficit `1 + tick − (VWAP_A + VWAP_B)` is at most 5c, paying the taker fee (1.5%).
 - Fees at RN1's ratio (fee parity) except in pair completion. Follow buys at RN1's price, zero lag.
 
-## Results (k 0.006 unless noted; full tables in `out/replay2-week*.txt`)
+### Replay 2 results as published at 7125aecd (at RN1's prices)
+
+The outputs in `out/replay2-*` were rerun on the larger trade files: markets entered at hold-off 15 had conditions
+missing from the first fetch (it listed hold-off-60 markets), which counted as filled. Week 1 measured fills at
+k 0.006 read 89.7% instead of 91.0%; k 0.015 rows moved most.
 
 | shape | week | k | cash cap $ | entered / eligible | within 10% of entered | median abs gap | peak capital $ | peak 24 h spend $ | both legs filled |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|

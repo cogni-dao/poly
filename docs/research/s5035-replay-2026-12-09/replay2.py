@@ -173,7 +173,7 @@ def cond_trades():
         ct = {}
         for c, v in raw.items():
             bt = collections.defaultdict(list)
-            for tok, ts, px, sz in v["trades"]: bt[tok].append((ts, px))
+            for tok, ts, px, *_ in v["trades"]: bt[tok].append((ts, px))
             for x in bt.values(): x.sort()
             ct[c] = dict(complete=v["complete"], bt=bt)
         _CT[path] = ct

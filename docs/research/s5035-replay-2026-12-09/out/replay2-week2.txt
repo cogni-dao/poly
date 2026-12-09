@@ -9,13 +9,13 @@
 | every order fills, entry cash rule | 15 | 0.01 | 980 | none | 202/1692 (11.9%) | 89.6% (84.6-93.1) | 0.26% | 71 | 45 | 0 (0 of 293 legs) | 980 | 7,911 | 100.0% of 57 |
 | every order fills, entry cash rule + today's grant 24 h cap | 15 | 0.006 | 980 | 200 | 45/1692 (2.7%) | 62.2% (47.6-74.9) | 1.38% | 19 | 25 | 0 (0 of 57 legs) | 408 | 200 | 100.0% of 7 |
 | measured fills, min(VWAP, ask) (today's code) | 15 | 0.006 | 980 | none | 166/1692 (9.8%) | 82.5% (76.0-87.6) | 0.73% | 77 | 18 | 15 (15 of 244 legs) | 980 | 4,386 | 88.2% of 51 |
-| measured fills, min(VWAP, ask) (today's code) | 15 | 0.006 | 1,500 | none | 174/1692 (10.3%) | 83.9% (77.7-88.6) | 0.79% | 77 | 7 | 15 (15 of 255 legs) | 1,500 | 4,541 | 90.4% of 52 |
-| measured fills, post-only min(VWAP, ask - tick) | 15 | 0.006 | 980 | none | 162/1692 (9.6%) | 82.1% (75.5-87.2) | 0.79% | 77 | 18 | 19 (21 of 240 legs) | 980 | 4,372 | 84.0% of 50 |
+| measured fills, min(VWAP, ask) (today's code) | 15 | 0.006 | 1,500 | none | 174/1692 (10.3%) | 83.3% (77.1-88.1) | 0.79% | 77 | 7 | 16 (16 of 255 legs) | 1,500 | 4,525 | 90.4% of 52 |
+| measured fills, post-only min(VWAP, ask - tick) | 15 | 0.006 | 980 | none | 162/1692 (9.6%) | 80.2% (73.4-85.6) | 0.80% | 77 | 18 | 25 (27 of 240 legs) | 980 | 4,288 | 78.0% of 50 |
 | measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.006 | 980 | none | 166/1692 (9.8%) | 84.9% (78.7-89.6) | 0.76% | 77 | 18 | 11 (11 of 244 legs) | 980 | 4,406 | 96.1% of 51 |
-| measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.006 | 1,500 | none | 174/1692 (10.3%) | 86.2% (80.3-90.6) | 0.79% | 77 | 7 | 11 (11 of 255 legs) | 1,500 | 4,587 | 98.1% of 52 |
+| measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.006 | 1,500 | none | 174/1692 (10.3%) | 85.6% (79.7-90.1) | 0.79% | 77 | 7 | 12 (12 of 255 legs) | 1,500 | 4,571 | 98.1% of 52 |
 | every order fills, entry cash rule | 15 | 0.015 | 3,000 | none | 308/1692 (18.2%) | 94.8% (91.7-96.8) | 0.22% | 116 | 25 | 0 (0 of 461 legs) | 3,000 | 13,696 | 100.0% of 82 |
-| measured fills, min(VWAP, ask) (today's code) | 15 | 0.015 | 3,000 | none | 307/1692 (18.1%) | 94.1% (90.9-96.3) | 0.22% | 114 | 23 | 25 (26 of 460 legs) | 3,000 | 13,629 | 92.7% of 82 |
-| measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.015 | 3,000 | none | 307/1692 (18.1%) | 94.8% (91.7-96.8) | 0.22% | 114 | 24 | 22 (23 of 460 legs) | 3,000 | 13,629 | 96.3% of 82 |
+| measured fills, min(VWAP, ask) (today's code) | 15 | 0.015 | 3,000 | none | 298/1692 (17.6%) | 91.3% (87.5-94.0) | 0.30% | 114 | 23 | 38 (44 of 451 legs) | 3,000 | 13,507 | 76.8% of 82 |
+| measured fills + pair completion (deficit <= 5c, taker; follow-up) | 15 | 0.015 | 3,000 | none | 298/1692 (17.6%) | 92.6% (89.1-95.1) | 0.30% | 114 | 24 | 34 (36 of 451 legs) | 3,000 | 13,606 | 86.6% of 82 |
 | replay-1 gate, every order fills | 60 | 0.006 | 980 | none | 102/1692 (6.0%) | 87.3% (79.4-92.4) | 0.33% | 28 | 11 | 0 (0 of 155 legs) | 980 | 2,838 | 100.0% of 38 |
 | replay-1 gate, measured fills, min(VWAP, ask) | 60 | 0.006 | 980 | none | 103/1692 (6.1%) | 60.2% (50.5-69.1) | 2.43% | 29 | 1 | 32 (37 of 177 legs) | 979 | 2,448 | 40.7% of 54 |
 
