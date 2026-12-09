@@ -1,4 +1,4 @@
-# story.5035 replay evidence (frozen 2026-12-09, revised at design reviews 3 and 4)
+# story.5035 replay evidence (frozen 2026-12-09, revised at design reviews 3, 4 and 5)
 
 Replay of the Position-gap market-entry design for [story.5035](https://poly.cognidao.org/work/items/story.5035).
 Design atoms: `mirror-position-gap` and `position-gap-market-entry` (knowledge inbox
@@ -69,7 +69,17 @@ $980, k 0.006, hold-off 0, 5 seeds (week 1 / week 2):
 
 A delayed copy of RN1 loses at $980 in both weeks with either rule. Full rows: `out/replay4-week*.txt`.
 
-## Target delay test (design review 4)
+## Review 4 lesson: the capped delay test was a lucky sample (design review 5)
+
+`delay_test.py` capped each wallet at 200 conditions. For keeptheblueflagflyinghigh that sampled 116 of 798 markets,
+near the 88th percentile of 116-market bootstraps. Review 4 re-derived it on every settled market with Gamma
+settlement (`review4/rederive.py <wallet> <datadir>`; helpers `rederive_sub.py`, `subset.py`, `conc.py`, `bycond.py`,
+`dwell.py`, copied from the reviewer and refetching their own inputs): whole week 791 markets, 359 entered, 73.3% within
+10%, target −3.2%, ours −5.9% after fees, −$676 (ask +0.5c) to −$1,030 (ask +2c). fantasy7788 holds at 30 markets
+(one market carries it; sells 37% of shares; P&L drawdown 51%). xtxpleasecallme +$9. The table below is superseded
+as a selection result; the test is a candidate filter for poly-wallet-selection-method, not a selection rule.
+
+## Target delay test (design review 4, superseded as a selection result)
 
 `delay_test.py <wallet> <label>` copies every BUY of one wallet 60 s after its real fill with $980 of peak capital and
 holds to settlement (take at the ask, or rest at the target's price). Wallets: top 10 by 30-day profit on
