@@ -32,6 +32,9 @@ import {
 	polyDbDatabaseBytes,
 	polyDbRelationBytes,
 	polyDbRelationDeadTuples,
+	polyDbRelationLastVacuumSeconds,
+	polyDbRelationToastDeadTuples,
+	polyDbRelationVacuums,
 } from "@/shared/observability/server/metrics";
 
 const dialect = new PgDialect();
@@ -78,11 +81,27 @@ function makeLogger() {
 	return logger;
 }
 
-const relationRow = (relation: string, bytes: number, dead = 0) => ({
+const relationRow = (
+	relation: string,
+	bytes: number,
+	dead = 0,
+	extra: Record<string, unknown> = {},
+) => ({
 	relation,
 	bytes: String(bytes),
 	dead_tuples: String(dead),
+	...extra,
 });
+
+/** Gauge values keyed `relation/part`. */
+async function partValues(
+	gauge: typeof polyDbRelationVacuums,
+): Promise<Record<string, number>> {
+	const { values } = await gauge.get();
+	return Object.fromEntries(
+		values.map((v) => [`${v.labels.relation}/${v.labels.part}`, v.value]),
+	);
+}
 
 async function gaugeValues(
 	gauge: typeof polyDbRelationBytes,
@@ -108,6 +127,9 @@ describe("shapeStorageSample (pure)", () => {
 			relation: "t29",
 			bytes: 30000,
 			deadTuples: 29,
+			vacuums: 0,
+			lastVacuumSeconds: null,
+			toast: null,
 		});
 		expect(sample.relations.map((r) => r.bytes)).toEqual(
 			[...sample.relations.map((r) => r.bytes)].sort((a, b) => b - a),
@@ -124,9 +146,62 @@ describe("shapeStorageSample (pure)", () => {
 			],
 		);
 		expect(sample.relations).toEqual([
-			{ relation: "b", bytes: 7, deadTuples: 0 },
-			{ relation: "a", bytes: 0, deadTuples: 0 },
+			{
+				relation: "b",
+				bytes: 7,
+				deadTuples: 0,
+				vacuums: 0,
+				lastVacuumSeconds: null,
+				toast: null,
+			},
+			{
+				relation: "a",
+				bytes: 0,
+				deadTuples: 0,
+				vacuums: 0,
+				lastVacuumSeconds: null,
+				toast: null,
+			},
 		]);
+	});
+
+	it("shapes vacuum evidence: heap and TOAST, never-vacuumed reads null (not 0), no TOAST reads null", () => {
+		const sample = shapeStorageSample(
+			[{ database: "poly", database_bytes: 10 }],
+			[
+				relationRow("snap", 9, 4, {
+					vacuums: "3",
+					last_vacuum_seconds: "1796800000.5",
+					has_toast: true,
+					toast_dead_tuples: "77",
+					toast_vacuums: "0",
+					toast_last_vacuum_seconds: null,
+				}),
+				relationRow("plain", 8, 1, {
+					vacuums: "0",
+					last_vacuum_seconds: null,
+					has_toast: false,
+					toast_dead_tuples: "0",
+				}),
+				relationRow("zero", 7, 1, {
+					last_vacuum_seconds: "0",
+					has_toast: "t",
+				}),
+			],
+		);
+		expect(sample.relations[0]).toMatchObject({
+			relation: "snap",
+			vacuums: 3,
+			lastVacuumSeconds: 1796800000.5,
+			toast: { deadTuples: 77, vacuums: 0, lastVacuumSeconds: null },
+		});
+		expect(sample.relations[1]).toMatchObject({
+			relation: "plain",
+			lastVacuumSeconds: null,
+			toast: null,
+		});
+		expect(sample.relations[2]?.lastVacuumSeconds).toBeNull();
+		expect(sample.relations[2]?.toast).not.toBeNull();
 	});
 
 	it("throws on a missing database row (malformed read)", () => {
@@ -153,6 +228,9 @@ describe("db storage telemetry job", () => {
 		polyDbDatabaseBytes.reset();
 		polyDbRelationBytes.reset();
 		polyDbRelationDeadTuples.reset();
+		polyDbRelationToastDeadTuples.reset();
+		polyDbRelationVacuums.reset();
+		polyDbRelationLastVacuumSeconds.reset();
 	});
 	afterEach(() => {
 		vi.useRealTimers();
@@ -182,7 +260,10 @@ describe("db storage telemetry job", () => {
 		const all = fake.statements.join("\n");
 		expect(all).toContain("pg_database_size(current_database())");
 		expect(all).toContain("pg_total_relation_size(c.oid)");
-		expect(all).toContain("pg_stat_user_tables");
+		expect(all).toContain("pg_stat_all_tables");
+		expect(all).toContain("reltoastrelid");
+		expect(all).toContain("autovacuum_count");
+		expect(all).toContain("last_autovacuum");
 		expect(all).toContain("n.nspname = 'public'");
 		expect(all).toContain("LIMIT 25");
 
@@ -210,6 +291,47 @@ describe("db storage telemetry job", () => {
 			],
 		});
 		expect(typeof sampled?.[0].duration_ms).toBe("number");
+		stop();
+	});
+
+	it("publishes heap and TOAST vacuum gauges; no toast series without TOAST, no last_vacuum series when never vacuumed", async () => {
+		const fake = makeDb(() => ({
+			database: [{ database: "poly", database_bytes: "5000" }],
+			relations: [
+				relationRow("snap", 4000, 12, {
+					vacuums: "5",
+					last_vacuum_seconds: "1796800000",
+					has_toast: true,
+					toast_dead_tuples: "900",
+					toast_vacuums: "2",
+					toast_last_vacuum_seconds: null,
+				}),
+				relationRow("plain", 10, 1, {
+					vacuums: "0",
+					last_vacuum_seconds: null,
+					has_toast: false,
+				}),
+			],
+		}));
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: makeLogger() as never,
+		});
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
+
+		expect(await gaugeValues(polyDbRelationToastDeadTuples)).toEqual({
+			snap: 900,
+		});
+		expect(await partValues(polyDbRelationVacuums)).toEqual({
+			"snap/heap": 5,
+			"snap/toast": 2,
+			"plain/heap": 0,
+		});
+		expect(await partValues(polyDbRelationLastVacuumSeconds)).toEqual({
+			"snap/heap": 1796800000,
+		});
+		const labels = (await polyDbRelationVacuums.get()).values[0]?.labels;
+		expect(labels).toMatchObject({ database: "poly" });
 		stop();
 	});
 

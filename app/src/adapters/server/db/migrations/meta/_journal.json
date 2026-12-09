@@ -750,6 +750,13 @@
       "when": 1796780025072,
       "tag": "0107_retention_sample_key_index",
       "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1796852000000,
+      "tag": "0108_autovacuum_retention_tables",
+      "breakpoints": true
     }
   ]
 }

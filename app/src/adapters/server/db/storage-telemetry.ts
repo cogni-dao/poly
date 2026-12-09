@@ -7,7 +7,7 @@
  *   (bug.5540: 105 GB on a 100 GiB volume, 85% in one table). The operator cannot read node databases, so the node measures itself.
  * Scope: The catalog SQL, the pure shaping of its rows, and the gauge publication. No scheduling (the leader job owns cadence), no user-table reads, no writes.
  * Invariants:
- *   - CATALOG_ONLY: reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_user_tables`. Never a user table, never a row value.
+ *   - CATALOG_ONLY: reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_all_tables` (the table and its TOAST relation). Never a user table, never a row value.
  *   - BOUNDED_READ: one transaction with `SET LOCAL statement_timeout = '5s'`; at most `STORAGE_TOP_RELATIONS` relations come back.
  *   - NO_ZERO_FROM_NON_SAMPLERS: every gauge carries a `database` label, so a pod that never sampled exports no series, not a 0.
  *   - NO_STALE_RELATIONS: relation gauges are reset before each publication, so a dropped or demoted relation does not linger.
@@ -23,6 +23,9 @@ import {
 	polyDbDatabaseBytes,
 	polyDbRelationBytes,
 	polyDbRelationDeadTuples,
+	polyDbRelationLastVacuumSeconds,
+	polyDbRelationToastDeadTuples,
+	polyDbRelationVacuums,
 } from "@/shared/observability/server/metrics";
 
 /** Largest relations kept per sample. */
@@ -30,10 +33,24 @@ export const STORAGE_TOP_RELATIONS = 25;
 /** Relations carried in the `poly.db_storage.sampled` log line. */
 export const STORAGE_LOG_TOP_RELATIONS = 5;
 
+/** Vacuum evidence of one relation (heap or TOAST). */
+export interface StorageVacuum {
+	readonly deadTuples: number;
+	/** `vacuum_count + autovacuum_count`. */
+	readonly vacuums: number;
+	/** Unix seconds of the later of `last_vacuum` and `last_autovacuum`; null when never vacuumed (never 0). */
+	readonly lastVacuumSeconds: number | null;
+}
+
 export interface StorageRelation {
 	readonly relation: string;
 	readonly bytes: number;
+	/** Heap `n_dead_tup`. */
 	readonly deadTuples: number;
+	readonly vacuums: number;
+	readonly lastVacuumSeconds: number | null;
+	/** Null when the table has no TOAST relation. */
+	readonly toast: StorageVacuum | null;
 }
 
 export interface StorageSample {
@@ -65,6 +82,17 @@ function nonNegativeNumber(value: unknown): number {
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
 
+/** Unix seconds, or null when absent or not a positive number (a never-vacuumed relation must not export 0). */
+function optionalEpochSeconds(value: unknown): number | null {
+	if (value === null || value === undefined) return null;
+	const parsed = typeof value === "number" ? value : Number(value);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function truthy(value: unknown): boolean {
+	return value === true || value === "t" || value === "true";
+}
+
 /**
  * Pure: shape the two catalog results into a sample. A missing database row is a
  * malformed read (throws); a relation row without a name is dropped; counters
@@ -90,6 +118,17 @@ export function shapeStorageSample(
 							relation: row.relation,
 							bytes: nonNegativeNumber(row.bytes),
 							deadTuples: nonNegativeNumber(row.dead_tuples),
+							vacuums: nonNegativeNumber(row.vacuums),
+							lastVacuumSeconds: optionalEpochSeconds(row.last_vacuum_seconds),
+							toast: truthy(row.has_toast)
+								? {
+										deadTuples: nonNegativeNumber(row.toast_dead_tuples),
+										vacuums: nonNegativeNumber(row.toast_vacuums),
+										lastVacuumSeconds: optionalEpochSeconds(
+											row.toast_last_vacuum_seconds,
+										),
+									}
+								: null,
 						},
 					]
 				: [],
@@ -124,10 +163,17 @@ export async function sampleDatabaseStorage(
 			await tx.execute(sql`
         SELECT c.relname::text AS relation,
                pg_total_relation_size(c.oid)::text AS bytes,
-               COALESCE(s.n_dead_tup, 0)::text AS dead_tuples
+               COALESCE(s.n_dead_tup, 0)::text AS dead_tuples,
+               (COALESCE(s.vacuum_count, 0) + COALESCE(s.autovacuum_count, 0))::text AS vacuums,
+               extract(epoch FROM greatest(s.last_vacuum, s.last_autovacuum))::text AS last_vacuum_seconds,
+               (c.reltoastrelid <> 0) AS has_toast,
+               COALESCE(ts.n_dead_tup, 0)::text AS toast_dead_tuples,
+               (COALESCE(ts.vacuum_count, 0) + COALESCE(ts.autovacuum_count, 0))::text AS toast_vacuums,
+               extract(epoch FROM greatest(ts.last_vacuum, ts.last_autovacuum))::text AS toast_last_vacuum_seconds
           FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
-          LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+          LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid
+          LEFT JOIN pg_stat_all_tables ts ON ts.relid = c.reltoastrelid AND c.reltoastrelid <> 0
          WHERE n.nspname = 'public' AND c.relkind = 'r'
          ORDER BY pg_total_relation_size(c.oid) DESC
          LIMIT ${sql.raw(String(STORAGE_TOP_RELATIONS))}
@@ -147,11 +193,31 @@ export function publishStorageGauges(sample: StorageSample): void {
 	polyDbDatabaseBytes.reset();
 	polyDbRelationBytes.reset();
 	polyDbRelationDeadTuples.reset();
+	polyDbRelationToastDeadTuples.reset();
+	polyDbRelationVacuums.reset();
+	polyDbRelationLastVacuumSeconds.reset();
 	polyDbDatabaseBytes.labels({ database }).set(sample.databaseBytes);
 	for (const r of sample.relations) {
 		polyDbRelationBytes.labels({ database, relation: r.relation }).set(r.bytes);
 		polyDbRelationDeadTuples
 			.labels({ database, relation: r.relation })
 			.set(r.deadTuples);
+		const heap = { database, relation: r.relation, part: "heap" };
+		polyDbRelationVacuums.labels(heap).set(r.vacuums);
+		if (r.lastVacuumSeconds !== null) {
+			polyDbRelationLastVacuumSeconds.labels(heap).set(r.lastVacuumSeconds);
+		}
+		if (r.toast) {
+			const toast = { database, relation: r.relation, part: "toast" };
+			polyDbRelationToastDeadTuples
+				.labels({ database, relation: r.relation })
+				.set(r.toast.deadTuples);
+			polyDbRelationVacuums.labels(toast).set(r.toast.vacuums);
+			if (r.toast.lastVacuumSeconds !== null) {
+				polyDbRelationLastVacuumSeconds
+					.labels(toast)
+					.set(r.toast.lastVacuumSeconds);
+			}
+		}
 	}
 }
