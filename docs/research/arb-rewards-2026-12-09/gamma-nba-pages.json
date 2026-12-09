@@ -1,0 +1,1 @@
+{"tag":"nba","pages":["gamma-raw/nba-0.json","gamma-raw/nba-100.json","gamma-raw/nba-200.json"],"terminal":true,"limitation":"end_date_min selects events ending on/after window start, excludes missing-end-date events; snapshot metadata not historical taxonomy. Future-created events/markets excluded in reducer."}
