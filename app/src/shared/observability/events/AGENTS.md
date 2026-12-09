@@ -37,6 +37,7 @@ Event name registry as single source of truth. Prevents ad-hoc event strings and
 
 - **Exports:**
   - `EVENT_NAMES` - as const registry with all valid event names
+  - `SELECTOR_TIMING_ERROR_CODES` - bounded acquire/query/validation/release terminal failure codes for hydration timing.
   - `EventName` - union type derived from EVENT_NAMES
   - `EventBase` - required base fields (reqId always; routeId for HTTP)
   - `AiActivityQueryCompletedEvent` - typed event with fetchedLogCount/unjoinedLogCount

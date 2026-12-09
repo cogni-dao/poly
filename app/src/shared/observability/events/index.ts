@@ -100,6 +100,7 @@ export const EVENT_NAMES = {
 
 	POLY_WALLET_ENABLE_TRADING_COMPLETE:
 		"feature.poly_wallet_enable_trading.complete",
+	POLY_TRADER_TARGET_POSITIONS_V2: "poly.trader.target_positions_v2",
 	ADAPTER_POLY_WALLET_RESOLVE_ERROR: "adapter.poly_wallet.resolve_error",
 
 	// Poly redeem lifecycle bridge (task.5006)
@@ -186,4 +187,11 @@ export const EVENT_NAMES = {
 } as const;
 
 export type EventName = (typeof EVENT_NAMES)[keyof typeof EVENT_NAMES];
+/** Safe terminal selector failures, independent of arbitrary driver messages. */
+export const SELECTOR_TIMING_ERROR_CODES = {
+	acquire: "selector_acquisition_failed",
+	query: "selector_query_failed",
+	validation: "selector_validation_failed",
+	release: "selector_release_failed",
+} as const;
 export type { EventBase };

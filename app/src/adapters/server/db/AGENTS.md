@@ -31,6 +31,7 @@ Database client singletons and tenant-scoping helpers for PostgreSQL access. App
 - **Exports (via `client.ts` barrel):** `Database` type, `getAppDb()`, `setTenantContext`, `withTenantScope`
 - **Exports (via `drizzle.service-client.ts`, NOT in barrel):** `getServiceDb()` (service-role singleton, BYPASSRLS). Only `src/auth.ts` and `src/bootstrap/container.ts` may import this (enforced by depcruiser `no-service-db-adapter-import` rule).
 - **Doltgres:** `doltgres/work-items-adapter.ts` implements the durable work-item query/command plane and is wired only from the bootstrap container.
+- **Selector timing:** `selector-timing.ts` exports `createSelectorConnectionScope(pool)` for bootstrap injection; leases the existing pool and never creates one.
 - **Env/Config keys:** `DATABASE_URL`, `DATABASE_SERVICE_URL`
 - **Files considered API:** `client.ts` (safe barrel), `drizzle.service-client.ts` (restricted)
 - **Storage telemetry (`storage-telemetry.ts`):** catalog-only SQL + pure shaping + `poly_db_*` gauge publication, driven by `bootstrap/jobs/db-storage-telemetry.job.ts` on the service pool. Reads no user table.

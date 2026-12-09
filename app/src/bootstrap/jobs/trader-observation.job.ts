@@ -33,6 +33,8 @@ import {
 } from "@/features/wallet-analysis/server/trader-observation-service";
 import { createEconomicSettlementReader, type EconomicSettlementReader } from "@/features/wallet-analysis/server/economic-observation-recovery";
 import { serverEnv } from "@/shared/env/server-env";
+import type { SQL } from "drizzle-orm";
+import type { WithSelectorConnection } from "@/ports/selector-timing.port";
 
 type Db =
   | NodePgDatabase<Record<string, unknown>>
@@ -62,6 +64,7 @@ export type TraderObservationJobStopFn = () => void;
 
 export interface TraderObservationJobDeps {
   db: Db;
+  withSelectorConnection?: WithSelectorConnection<SQL> | undefined;
   client: PolymarketDataApiClient;
   userPnlClient?: PolymarketUserPnlClient;
   /**
