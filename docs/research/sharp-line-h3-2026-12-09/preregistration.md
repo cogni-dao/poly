@@ -1,0 +1,31 @@
+# H3 preregistration: sharp probability versus executable Polymarket price
+
+POL-120; story.5032. Frozen before acquisition of any H3 prices, books or outcomes. One primary trial, zero outcome evaluations. Source 3 in polymarket-edge-canon: better probability. H1 maker majority supplies no evidence for this hypothesis.
+
+## Hypothesis and population
+
+An independently observed Pinnacle two-way moneyline, de-vigged proportionally, yields positive simulated net P/L against Polymarket on NBA full-game winners (including overtime) and CS2 full-match winners (not maps), with aligned settlement rules. Do not substitute another bookmaker or exchange after seeing results. An unavailable source is an inconclusive feasibility result.
+
+Freeze scheduled starts in [2026-11-01T00:00:00Z,2026-12-08T00:00:00Z). Development: [Nov 1,Nov 24); untouched one-use holdout: [Nov 24,Dec 8). Census both sports; no top-wallet selection, profit selection, rolling extension or reselection. Deduplicate condition/token and cluster by underlying game. Require >=100 resolved traded conditions in the holdout, with each sport reported separately; pooled success does not establish either sport independently. Postponed games without a point-in-time schedule, draws/three-way markets, ambiguous teams, forfeiture/void rule mismatches, or missing inputs are rejected with reasons. Freeze identity/schedule coverage before retrieving payouts. Keep holdout outcome files unopened until input completeness passes.
+
+## Signal, time and units
+
+Decision t = scheduled start minus 5 minutes, using the schedule version published before t. Pinnacle decimal odds d0,d1 must have source publication timestamps <=t and age <=60 seconds. q_i=(1/d_i)/sum_j(1/d_j). Both legs must come from the same source snapshot. No retrospectively labelled closing line is admitted: a closing price published after t cannot enter. No forward fill beyond 60 seconds. Odds timestamp and capture timestamp must both be retained.
+
+Polymarket book at t must be reconstructible from a complete snapshot and sequenced updates through t; no gap, crossed book or age >5 seconds. Record bid, ask and quantities for both exact tradable outcome tokens, condition, market protocol and source timestamps. Mid m_i=(bid_i+ask_i)/2. Candidate side is the largest q_i-m_i with q_i-m_i>=0.05 probability units (5 percentage points); ties choose lexicographically smaller token ID. Require q_i-a_i-fee_per_share>=0.02, where a_i is worst visible ask price needed for the proposed size. One entry per game, hold to venue settlement. No sell simulation and no incentives/rebates. Prices and payout are collateral units/share; report pUSD versus USDC denomination explicitly.
+
+Sizing is quarter Kelly on net cost c=a+fee_per_share: fraction=min(0.01,0.25*max(0,(q-c)/(1-c))). Fixed reference bankroll 10,000 collateral units; cap 100 units cost/game, shared by correlated conditions. Never compound; quantities rounded down to venue size increments. Recompute worst ask and fee until size and cost are consistent. Drop orders exceeding displayed depth at the worst price, violating minimum size, or with unavailable cost schedule. No synthetic spread, inferred queue fills or fabricated depth.
+
+Read and freeze each market's live fd {r,e,to} as dated sensitivity; separately require the historically effective schedule at t. Use the authoritative fee formula and rounding for that schedule; do not read an on/off base_fee flag as a rate. Apply the more expensive of contemporaneous and current schedules for conservative net simulation. Unknown schedule/formula/denomination/other nonzero costs blocks all-cost claims. Never assume absent fees zero. Settlement requires final CLOB payout and corresponding protocol-correct chain resolution, not a price near 0 or 1. P/L=sum(shares*payout-entry cash-fees-other evidenced costs).
+
+## Outcomes, falsifier and interpretation
+
+Operational H3 support requires holdout n>=100, total net P/L>0 and mean Brier improvement >=0.005 on the 0-to-1 squared-probability scale (0.5 points on a 0-to-100 scale), comparing sharp q and contemporaneous mid on the same selected game-side pairs. Report Brier also over all complete eligible games to expose selection. Sufficient coverage with net P/L<=0 or improvement<0.005 falsifies the combined operational prediction. Missing inputs or insufficient sample gives INCONCLUSIVE, never zero profit or strategy PASS.
+
+The stricter quant checklist additionally requires per-market return t>=3, DSR>=0.95 with all trials, PBO<0.5 and neighbor robustness. Freeze neighbors divergence {0.04,0.06} and net margin {0.01,0.03}, one-at-a-time around primary (5 total registered parameter variants). These are additional trials if run; none is allowed to replace the primary. Report all trials, event clusters, gross/net returns, costs, rejects and denominators. No strategy PASS unless every checklist requirement is meaningfully estimable and passes; one primary alone cannot establish PBO. No live/paper run is authorized by this feasibility stage. EDO's later seven-day paper stage and fidelity gate remain outstanding.
+
+## Feasibility gate
+
+First required input: public, no-account, timestamped Pinnacle two-sided odds for the frozen NBA/CS2 windows with point-in-time event identities/rules. Next: matched Polymarket historical books/depth, current and historical fees, then venue settlement truth. Collect only source/coverage metadata until the first input passes. Count retrieved eligible records; distinguish zero acquired from zero existing. A bounded source audit cannot prove global absence. Readiness: a reproducible authorized public export yields the full frozen population inventory, >=100 complete holdout traded conditions, source timestamps/rules, book reconstruction and cost/resolution bridges with hashes; only then unlock outcomes once. No paid subscription, private account, scraping analytics, application changes, money or wallets.
+
+Read: poly-architect; poly-copy-data-sources; polymarket-taker-fees; polymarket-data-api-v2; knowledge-contribution-flow; sharp-odds-divergence-test; story.5032. Canon/checklist pinned to contrib-poly-local-canonical-cognition-2304f8da@01d3ere3gosf1mi85oepc8thkuvigluf. Independent-strategy KPI/baseline unavailable; research does not move flagship P/L.

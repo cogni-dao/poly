@@ -1,0 +1,28 @@
+{
+  "scope": "bounded source-documentation audit; not a market-population census",
+  "documentationRequests": 4,
+  "documentationSuccess": 4,
+  "sharpRoutesAssessed": 3,
+  "sharpDataRequests": 0,
+  "acquiredEligibleSharpSnapshots": 0,
+  "acquiredHistoricalBookSnapshots": 0,
+  "acquiredHistoricalFeeSchedules": 0,
+  "acquiredCurrentMarketFeeSchedules": 0,
+  "acquiredSettlements": 0,
+  "joinedExecutableHoldoutMarkets": 0,
+  "populationDenominator": null,
+  "registeredPrimaryTrials": 1,
+  "registeredTotalParameterVariants": 5,
+  "evaluatedVariants": 0,
+  "holdoutEvaluations": 0,
+  "netPnl": null,
+  "brierImprovement": null,
+  "verdict": "INCONCLUSIVE",
+  "firstMissingInput": "Public no-account point-in-time Pinnacle two-way odds with event identity and rules in the frozen windows",
+  "facts": {
+    "pinnaclePublicClosed": true,
+    "oddsHistoryPaid": true,
+    "betfairRegistered": true,
+    "polymarketPriceSeries": true
+  }
+}

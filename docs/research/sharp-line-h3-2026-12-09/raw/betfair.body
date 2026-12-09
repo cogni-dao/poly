@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html dir="ltr" lang="en-US">
+<head>
+  <meta charset="utf-8" />
+  <!-- v28317 -->
+
+
+  <title>How do I download and view Betfair Historical Data? &ndash; Betfair Developer Program</title>
+
+  <meta name="csrf-param" content="authenticity_token">
+<meta name="csrf-token" content="hc:meta:server:n6JO67jYphN0tgzbBJf5kpRlCdGDrcE4IQFnq6lyyWJawKbMvwxn4ONIlAzrji40wqP1vcmN0S_81Ee-QkxZVg">
+
+  <meta name="description" content="The Betfair Historical Data service provides time-stamped Betfair Exchange data for purchase &amp; download to registered Betfair..." /><meta property="og:image" content="https://support.developer.betfair.com/hc/theming_assets/01HZPTGXPG7AXSYD1C60TM3WHJ" />
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="Betfair Developer Program" />
+<meta property="og:title" content="How do I download and view Betfair Historical Data?" />
+<meta property="og:description" content="The Betfair Historical Data service provides time-stamped Betfair Exchange data for purchase &amp; download to registered Betfair customers.  See the Data Specification for a description of the his..." />
+<meta property="og:url" content="https://support.developer.betfair.com/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data" />
+<link rel="canonical" href="https://support.developer.betfair.com/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data">
+<link rel="alternate" hreflang="en-us" href="https://support.developer.betfair.com/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data">
+<link rel="alternate" hreflang="x-default" href="https://support.developer.betfair.com/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data">
+
+  <link rel="stylesheet" href="//static.zdassets.com/hc/assets/application-3904866c8eaf942dcbb80414afe7895a.css" media="all" id="stylesheet" />
+    <!-- Entypo pictograms by Daniel Bruce — www.entypo.com -->
+    <link rel="stylesheet" href="//static.zdassets.com/hc/assets/theming_v1_support-0809a7dfd7a468257660caa2c60532a0.css" media="all" />
+  <link rel="stylesheet" type="text/css" href="/hc/theming_assets/2183889/114095265952/style.css?digest=25874029975708">
+
+  <link rel="icon" type="image/x-icon" href="/hc/theming_assets/01HZPTGXV9343KRKSXZV4X0SSX">
+
+    <script src="//static.zdassets.com/hc/assets/jquery-ed472032c65bb4295993684c673d706a.js"></script>
+    
+
+  <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0" name="viewport" />
+
+  <script type="text/javascript" src="/hc/theming_assets/2183889/114095265952/script.js?digest=25874029975708"></script>
+</head>
+<body class="">
+  
+  
+  
+
+  <header class="header">
+<div id="betfair-header">
+<section class="top-box content-box"><a href="https://betfair-developer-docs.atlassian.net/wiki/spaces/1smk3cen4v3lu3yomq5qye0ni/overview?" id="logo" title="Betfair Developers"><img src="/hc/theming_assets/01HZPTGQ79BCGN9R8E81076JF9"alt="Betfair Developers" /></a><div class="slogan"></div>
+</section>
+</div>
+  <div class="logo">
+    <a title="Home" href="/hc/en-us">
+      <img src="/hc/theming_assets/01HZPTGXPG7AXSYD1C60TM3WHJ" alt="Logo">
+    </a>
+  </div>
+  <div class="nav-wrapper">
+    <span class="icon-menu"></span>
+    <nav class="user-nav" id="user-nav">
+      
+      <a class="submit-a-request" href="/hc/en-us/requests/new">Submit a request</a>
+    </nav>
+      <a class="login" data-auth-action="signin" role="button" rel="nofollow" title="Opens a dialog" href="https://betfairdevelopersupport.zendesk.com/access?locale=en-us&amp;brand_id=114095265952&amp;return_to=https%3A%2F%2Fsupport.developer.betfair.com%2Fhc%2Fen-us%2Farticles%2F360000402211-How-do-I-download-and-view-Betfair-Historical-Data&amp;locale=en-us">Sign in</a>
+
+  </div>
+</header>
+
+
+  <main role="main">
+    <div class="container-divider"></div>
+<div class="container">
+  <nav class="sub-nav">
+    <ol class="breadcrumbs">
+  
+    <li title="Betfair Developer Program">
+      
+        <a href="/hc/en-us">Betfair Developer Program</a>
+      
+    </li>
+  
+    <li title="Historical Data">
+      
+        <a href="/hc/en-us/categories/10104265927580-Historical-Data">Historical Data</a>
+      
+    </li>
+  
+    <li title="Historical Data FAQ&#39;s">
+      
+        <a href="/hc/en-us/sections/360000564912-Historical-Data-FAQ-s">Historical Data FAQ&#39;s</a>
+      
+    </li>
+  
+</ol>
+
+    <form role="search" class="search" data-search="" action="/hc/en-us/search" accept-charset="UTF-8" method="get"><input type="hidden" name="utf8" value="&#x2713;" autocomplete="off" /><input type="hidden" name="category" id="category" value="10104265927580" autocomplete="off" />
+<input type="search" name="query" id="query" placeholder="Search" aria-label="Search" /></form>
+  </nav>
+
+  <div class="article-container" id="article-container">
+    <section class="article-sidebar">
+      <section class="section-articles collapsible-sidebar">
+        <h3 class="collapsible-sidebar-title sidenav-title">Articles in this section</h3>
+        <ul>
+          
+            <li>
+              <a href="/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data" class="sidenav-item current-article">How do I download and view Betfair Historical Data?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/360002410032-How-do-I-view-download-data-that-I-ve-previously-purchased" class="sidenav-item ">How do I view &amp; download data that I’ve previously purchased?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/360003790277-Tips-for-Downloading-Historical-Data" class="sidenav-item ">Tips for Downloading Historical Data</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/31953038006556-What-free-historical-data-packages-are-available" class="sidenav-item ">What free historical data packages are available?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/360019984158-Are-bulk-purchase-discounts-available" class="sidenav-item ">Are bulk purchase discounts available?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/360002427051-How-frequently-is-the-historical-data-updated" class="sidenav-item ">How frequently is the historical data updated?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/12859956891932-How-Can-I-Make-HTTP-Requests-to-the-Historical-Data-API" class="sidenav-item ">How Can I Make HTTP Requests to the Historical Data API?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/10111059056669-What-are-the-request-rate-limits-on-the-Historical-Data-API" class="sidenav-item ">What are the request rate limits on the Historical Data API?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/360002423271-Where-can-I-view-the-data-specification-for-each-historical-data-package" class="sidenav-item ">Where can I view the data specification for each historical data package?</a>
+            </li>
+          
+            <li>
+              <a href="/hc/en-us/articles/360018468438-Advanced-Historical-Data-How-do-I-interpret-updates" class="sidenav-item ">Advanced Historical Data - How do I interpret updates?</a>
+            </li>
+          
+        </ul>
+        
+          <a href="/hc/en-us/sections/360000564912-Historical-Data-FAQ-s" class="article-sidebar-item">See more</a>
+        
+      </section>
+    </section>
+
+    <article class="article">
+      <header class="article-header">
+        <h1 title="How do I download and view Betfair Historical Data?" class="article-title">
+          How do I download and view Betfair Historical Data?
+          
+        </h1>
+
+        <div class="article-author">
+          <div class="avatar article-avatar">
+            
+              <span class="icon-agent"></span>
+            
+            <img src="https://support.developer.betfair.com/system/photos/360082726858/me2.jpg" alt="Avatar" class="user-avatar"/>
+          </div>
+          <div class="article-meta">
+            
+              Neil T
+            
+
+            <ul class="meta-group">
+              
+                <li class="meta-data"><time datetime="2026-11-19T12:30:58Z" title="2026-11-19T12:30:58Z" data-datetime="relative">November 19, 2026 12:30</time></li>
+                <li class="meta-data">Updated</li>
+              
+            </ul>
+          </div>
+        </div>
+      </header>
+
+      <section class="article-info">
+        <div class="article-content">
+          <div class="article-body"><div class="ng-binding ng-scope">The <a href="https://historicdata.betfair.com/#/home"><strong><span class="wysiwyg-underline">Betfair Historical Data</span></strong></a> service provides time-stamped Betfair Exchange data for purchase &amp; download to registered Betfair customers.&nbsp;</div><div class="ng-binding ng-scope">&nbsp;</div><div class="ng-binding ng-scope">See the <a href="https://historicdata.betfair.com/files/Betfair-Historical-Data-Feed-Specification.pdf" title="Help Page" target="_blank" rel="noopener noreferrer"><strong>Data Specification</strong></a><strong>&nbsp;</strong>for a description of the historical data packages and fields.</div><div class="ng-binding ng-scope">&nbsp;</div><div class="ng-binding ng-scope">The data format is the same as that provided via the <a href="https://betfair-developer-docs.atlassian.net/wiki/spaces/1smk3cen4v3lu3yomq5qye0ni/pages/2687396/Exchange+Stream+API" target="_self"><strong>Exchange Stream API</strong></a>
+</div><div class="ng-binding ng-scope">&nbsp;</div><div class="ng-binding ng-scope"><strong><span class="wysiwyg-underline">Historical Data API &amp; Sample code (Recommended)</span></strong></div><p>We recommend that you download any purchased files automatically using the provided <a href="https://historicdata.betfair.com/apidocs" target="_blank" rel="noopener noreferrer"><strong>Historical Data API&nbsp;</strong></a></p><p>In addition:</p><ul>
+<li data-list-item-id="ed003d29304c126d14875a37e887e5ef1">
+<strong>Python</strong> and<strong> Excel</strong> <strong>(VBA)</strong> sample code that interacts with the Historical Data API is available <a href="https://betfair-developer-docs.atlassian.net/wiki/spaces/1smk3cen4v3lu3yomq5qye0ni/pages/2687537/Sample+Code+Client+Libraries+Tutorials#SampleCode,ClientLibraries&amp;Tutorials-HistoricalData"><strong>here</strong></a>
+</li>
+<li data-list-item-id="ec568cbbbd45436d6ce8f3cf127f4c359">A simple<strong> web-based JSON to CSV conversion too</strong>l is available via <a href="https://www.betfairhistoricdata.co.uk/"><strong>Betfair Historical Data</strong> <strong>Processor</strong></a><strong>&nbsp; </strong>This tool accepts BASIC/ADVANCED/PRO files that have previously been purchased &amp; downloaded.</li>
+</ul><p><strong><span class="wysiwyg-underline">How to open historical data files you've downloaded manually (using 7zip)</span></strong></p><p>The historical data files are downloaded as compressed .tar files and can be opened manually using zip utility such as WinZip / 7zip.<br><br>Assuming you've downloaded the data and are using&nbsp;<a href="https://www.7-zip.org/download.html" target="_self">7zip</a> with Windows, please go to;</p><ul id="yui-gen78">
+<li class="wysiwyg-list-bold" id="yui-gen77" data-list-item-id="e8f709f85070b1b98c3f1cb3fceabc5f9"><strong>Start &gt; Computer &gt; Downloads</strong></li>
+<li class="wysiwyg-list-bold" data-list-item-id="ef0c5177ac5223f87a7703b8ac207c145"><strong>Select the 'data' file</strong></li>
+<li class="wysiwyg-list-bold" data-list-item-id="e29a49c678d507cfaa2cf4f97a4528a1c"><strong>Right click &gt; Select 7-Zip &gt; Open archive</strong></li>
+</ul><p><img src="/hc/article_attachments/360016731438" alt="mceclip0.png"></p><ul><li class="wysiwyg-list-bold" data-list-item-id="e399b21e5e82db90c73e30f2f76b2fffe"><strong>Drill down through the data directory until you reach a marketId (1.12345678) level</strong></li></ul><ul><li class="wysiwyg-list-bold" data-list-item-id="e81d5fed99b1c11ff436cb6144ca3c081"><strong>Select 'Extract' &amp; selection where you like to save the file (e.g. Downloads/Desktop)</strong></li></ul><p><img src="/hc/article_attachments/360016732598" alt="mceclip1.png"></p><ul>
+<li class="wysiwyg-list-bold" data-list-item-id="e1137310c8950103c997b59c27b85459b"><strong>Right-click on the saved file and select ‘Open With’</strong></li>
+<li class="wysiwyg-list-bold" data-list-item-id="ef118945e746f2e4543756988aee837a6"><strong>Select ‘Notepad/Word’ from the provided list of applications</strong></li>
+</ul><p><strong><img src="/hc/article_attachments/360016661357" alt="mceclip2.png"></strong></p><ul><li class="wysiwyg-list-bold" data-list-item-id="e8822b47f9a630c0205698dabd97416e4"><strong>The data will be opened in Notepad/Word and can be copied and pasted into Excel (for example).</strong></li></ul><p><img src="/hc/article_attachments/360004324338" alt="mceclip3.png"></p><p>&nbsp;</p><p>&nbsp;</p><p><strong><span class="wysiwyg-underline">Available Historical Data Applications</span></strong></p><p>If you have no experience of coding or managing large amounts of data we recommend that you use licensed software that already incorporates the ADVANCED historical data such as&nbsp;<a href="https://apps.betfair.com/data/time-machine-for-market-feeder-pro/" target="_self" rel="noreferrer"><strong>Time Machine for MarketFeederPro</strong></a> or&nbsp; <a href="https://www.gruss-software.co.uk/betfair-products/betfair-betting-assistant/market-replay" target="_blank" rel="noopener noreferrer"><strong>Market Replay for Betting Assistant</strong></a><strong>.</strong><br><br>&nbsp;</p></div>
+
+          <div class="article-attachments">
+            <ul class="attachments">
+              
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <footer>
+        <div class="article-footer">
+          <div class="article-share">
+  <ul class="share">
+    <li><a href="https://www.facebook.com/share.php?title=How+do+I+download+and+view+Betfair+Historical+Data%3F&u=https%3A%2F%2Fsupport.developer.betfair.com%2Fhc%2Fen-us%2Farticles%2F360000402211-How-do-I-download-and-view-Betfair-Historical-Data" class="share-facebook">Facebook</a></li>
+    <li><a href="https://twitter.com/share?lang=en&text=How+do+I+download+and+view+Betfair+Historical+Data%3F&url=https%3A%2F%2Fsupport.developer.betfair.com%2Fhc%2Fen-us%2Farticles%2F360000402211-How-do-I-download-and-view-Betfair-Historical-Data" class="share-twitter">Twitter</a></li>
+    <li><a href="https://www.linkedin.com/shareArticle?mini=true&source=Betfair+Developer+Support&title=How+do+I+download+and+view+Betfair+Historical+Data%3F&url=https%3A%2F%2Fsupport.developer.betfair.com%2Fhc%2Fen-us%2Farticles%2F360000402211-How-do-I-download-and-view-Betfair-Historical-Data" class="share-linkedin">LinkedIn</a></li>
+  </ul>
+
+</div>
+          
+        </div>
+        
+          <div class="article-votes">
+            <span class="article-votes-question">Was this article helpful?</span>
+            <div class="article-votes-controls" role='radiogroup'>
+              <a class="button article-vote article-vote-up" data-helper="vote" data-item="article" data-type="up" data-id="360000402211" data-upvote-count="431" data-vote-count="758" data-vote-sum="104" data-vote-url="/hc/en-us/articles/360000402211/vote" data-value="null" data-label="431 out of 758 found this helpful" data-selected-class="null" data-as="link" aria-selected="false" role="radio" rel="nofollow" title="Yes" href="#"></a>
+              <a class="button article-vote article-vote-down" data-helper="vote" data-item="article" data-type="down" data-id="360000402211" data-upvote-count="431" data-vote-count="758" data-vote-sum="104" data-vote-url="/hc/en-us/articles/360000402211/vote" data-value="null" data-label="431 out of 758 found this helpful" data-selected-class="null" data-as="link" aria-selected="false" role="radio" rel="nofollow" title="No" href="#"></a>
+            </div>
+            <small class="article-votes-count">
+              <span class="article-vote-label" data-helper="vote" data-item="article" data-type="label" data-id="360000402211" data-upvote-count="431" data-vote-count="758" data-vote-sum="104" data-vote-url="/hc/en-us/articles/360000402211/vote" data-value="null" data-label="431 out of 758 found this helpful">431 out of 758 found this helpful</span>
+            </small>
+          </div>
+        
+
+        <div class="article-more-questions">
+          Have more questions? <a href="/hc/en-us/requests/new">Submit a request</a>
+        </div>
+        <div class="article-return-to-top">
+          <a href="#article-container">Return to top<span class="icon-arrow-up"></span></a>
+        </div>
+      </footer>
+
+      <section class="article-relatives">
+        <div data-recent-articles></div>
+        
+  <section class="related-articles">
+    
+      <h3 class="related-articles-title">Related articles</h3>
+    
+    <ul>
+      
+        <li>
+          <a href="/hc/en-us/related/click?data=BAh7CjobZGVzdGluYXRpb25fYXJ0aWNsZV9pZGwrCMXl5dFTADoYcmVmZXJyZXJfYXJ0aWNsZV9pZGwrCCMzstFTADoLbG9jYWxlSSIKZW4tdXMGOgZFVDoIdXJsSSJJL2hjL2VuLXVzL2FydGljbGVzLzM2MDAwMzc5MDI3Ny1UaXBzLWZvci1Eb3dubG9hZGluZy1IaXN0b3JpY2FsLURhdGEGOwhUOglyYW5raQY%3D--31d25b818a0f5d19adf7a2aabbb8920bc2658c86" rel="nofollow">Tips for Downloading Historical Data</a>
+        </li>
+      
+        <li>
+          <a href="/hc/en-us/related/click?data=BAh7CjobZGVzdGluYXRpb25fYXJ0aWNsZV9pZGwrCB7%2F3NJTADoYcmVmZXJyZXJfYXJ0aWNsZV9pZGwrCCMzstFTADoLbG9jYWxlSSIKZW4tdXMGOgZFVDoIdXJsSSJKL2hjL2VuLXVzL2FydGljbGVzLzM2MDAxOTk4NDE1OC1BcmUtYnVsay1wdXJjaGFzZS1kaXNjb3VudHMtYXZhaWxhYmxlBjsIVDoJcmFua2kH--65348d3cd2112fb4d571c5116b6f374baf55ea48" rel="nofollow">Are bulk purchase discounts available?</a>
+        </li>
+      
+        <li>
+          <a href="/hc/en-us/related/click?data=BAh7CjobZGVzdGluYXRpb25fYXJ0aWNsZV9pZGwrCCDN0NFTADoYcmVmZXJyZXJfYXJ0aWNsZV9pZGwrCCMzstFTADoLbG9jYWxlSSIKZW4tdXMGOgZFVDoIdXJsSSJZL2hjL2VuLXVzL2FydGljbGVzLzM2MDAwMjQwNzcxMi1Ib3ctY2FuLUktYWNjZXNzLXRoZS1CZXRmYWlyLUhpc3RvcmljYWwtRGF0YS1zZXJ2aWNlBjsIVDoJcmFua2kI--659c9fcb7b7a9b10fca4596e30ce102a123bfa48" rel="nofollow">How can I access the Betfair Historical Data service?</a>
+        </li>
+      
+        <li>
+          <a href="/hc/en-us/related/click?data=BAh7CjobZGVzdGluYXRpb25fYXJ0aWNsZV9pZGwrCJ1RUNTyBToYcmVmZXJyZXJfYXJ0aWNsZV9pZGwrCCMzstFTADoLbG9jYWxlSSIKZW4tdXMGOgZFVDoIdXJsSSJ2L2hjL2VuLXVzL2FydGljbGVzLzY1NDA1MDIyNTgwNzctV2hhdC1CZXRmYWlyLUV4Y2hhbmdlLW1hcmtldC1kYXRhLWlzLWF2YWlsYWJsZS1mcm9tLWxpc3RNYXJrZXRCb29rLW9yLVN0cmVhbS1BUEkGOwhUOglyYW5raQk%3D--ac2b1e7fa6d7acba2571d213090ce25575f42c22" rel="nofollow">What Betfair Exchange market data is available from listMarketBook or Stream API?</a>
+        </li>
+      
+        <li>
+          <a href="/hc/en-us/related/click?data=BAh7CjobZGVzdGluYXRpb25fYXJ0aWNsZV9pZGwrCJG20NFTADoYcmVmZXJyZXJfYXJ0aWNsZV9pZGwrCCMzstFTADoLbG9jYWxlSSIKZW4tdXMGOgZFVDoIdXJsSSJ0L2hjL2VuLXVzL2FydGljbGVzLzM2MDAwMjQwMTkzNy1Ib3ctaXMtdHJhZGVkLWF2YWlsYWJsZS12b2x1bWUtcmVwcmVzZW50ZWQtd2l0aGluLXRoZS1QUk8tSGlzdG9yaWNhbC1EYXRhLWZpbGVzBjsIVDoJcmFua2kK--5d93def14777143418a3e6a0dc79ff9e02e440b2" rel="nofollow">How is traded &amp; available volume represented within the PRO Historical Data files?</a>
+        </li>
+      
+    </ul>
+  </section>
+
+
+      </section>
+      <div class="article-comments" id="article-comments">
+        <section class="comments">
+          <header class="comment-overview">
+            <h3 class="comment-heading">
+              Comments
+            </h3>
+            <p class="comment-callout">0 comments</p>
+            
+          </header>
+
+          <ul id="comments" class="comment-list">
+            
+          </ul>
+
+          
+
+          
+
+          <p class="comment-callout">Article is closed for comments.</p>
+        </section>
+      </div>
+    </article>
+  </div>
+</div>
+
+  </main>
+
+  <footer class="footer"><strong><a href="https://status.developer.betfair.com/" target="_blank">API Status</a> | <a href="https://betfair-developer-docs.atlassian.net/wiki/spaces/1smk3cen4v3lu3yomq5qye0ni/overview?" target="_blank">Docs</a> | <a href="https://forum.developer.betfair.com/" target="_blank">Developer Forum</a> | <a href="http://www.betfair.com/aboutUs/Privacy.Policy/" target="_blank">Privacy Policy</a> | <a href="http://www.betfair.com/aboutUs/Terms.and.Conditions/" target="_blank">Terms &amp; Conditions</a> | <a href="https://www.betfair.com/exchange/plus/" target="_blank">Betfair </a> </footer>
+
+
+  <!-- / -->
+
+  
+  <script src="//static.zdassets.com/hc/assets/en-us.8bcefb3110e58c1786d1.js"></script>
+  
+
+  <script type="text/javascript">
+  /*
+
+    Greetings sourcecode lurker!
+
+    This is for internal Zendesk and legacy usage,
+    we don't support or guarantee any of these values
+    so please don't build stuff on top of them.
+
+  */
+
+  HelpCenter = {};
+  HelpCenter.account = {"subdomain":"betfairdevelopersupport","environment":"production","name":"Betfair Developer Support"};
+  HelpCenter.user = {"identifier":"da39a3ee5e6b4b0d3255bfef95601890afd80709","email":null,"name":"","role":"anonymous","avatar_url":"https://assets.zendesk.com/hc/assets/default_avatar.png","is_admin":false,"external_id":null,"organizations":[],"groups":[]};
+  HelpCenter.internal = {"asset_url":"//static.zdassets.com/hc/assets/","web_widget_asset_composer_url":"https://static.zdassets.com/ekr/snippet.js","current_session":{"locale":"en-us","csrf_token":"hc:hcobject:server:GzJDn2qgCqhJMpkS_jqLmBq60urM8vKVjetM2rvph9TeUKu4bXTLW97MAcURI1w-THwuhobS4oJQPmzPUNcX4A","shared_csrf_token":null},"usage_tracking":{"event":"article_viewed","data":"BAh7CDoLbG9jYWxlSSIKZW4tdXMGOgZFVDoPYXJ0aWNsZV9pZGwrCCMzstFTADoKX21ldGF7DDoPYWNjb3VudF9pZGkD0VIhOhNoZWxwX2NlbnRlcl9pZGwrCFihi8YaADoNYnJhbmRfaWRsKwigmJuQGgA6DHVzZXJfaWQwOhN1c2VyX3JvbGVfbmFtZUkiDkFOT05ZTU9VUwY7BlQ7AEkiCmVuLXVzBjsGVDoaYW5vbnltb3VzX3RyYWNraW5nX2lkMA==--3ca3263b737b2cfe068d23ffa09e1fb772e8c9ec","url":"https://support.developer.betfair.com/hc/activity"},"current_record_id":"360000402211","current_record_url":"/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data","current_record_title":"How do I download and view Betfair Historical Data?","current_text_direction":"ltr","current_brand_id":114095265952,"current_brand_name":"Betfair Developer Support","current_brand_url":"https://betfairdevelopersupport.zendesk.com","current_brand_active":true,"current_path":"/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data","show_autocomplete_breadcrumbs":true,"user_info_changing_enabled":false,"has_user_profiles_enabled":false,"has_end_user_attachments":false,"user_aliases_enabled":false,"has_anonymous_kb_voting":true,"has_multi_language_help_center":true,"show_at_mentions":false,"embeddables_config":{"embeddables_web_widget":true,"embeddables_help_center_auth_enabled":false,"embeddables_connect_ipms":false},"answer_bot_subdomain":"static","gather_plan_state":"subscribed","has_article_verification":false,"has_gather":true,"has_ckeditor":false,"has_community_enabled":false,"has_community_badges":false,"has_community_post_content_tagging":false,"has_gather_content_tags":false,"has_guide_content_tags":true,"has_user_segments":true,"has_answer_bot_web_form_enabled":true,"has_garden_modals":false,"has_auth_email_less_sso":false,"theming_cookie_key":"hc-da39a3ee5e6b4b0d3255bfef95601890afd80709-2-preview","is_preview":false,"has_search_settings_in_plan":true,"theming_api_version":1,"theming_settings":{"brand_color":"rgba(255, 184, 12, 1)","brand_text_color":"rgba(30, 30, 30, 1)","text_color":"rgba(30, 30, 30, 1)","link_color":"rgba(12, 11, 11, 0.94)","background_color":"rgba(204, 207, 210, 0.08)","heading_font":"'Arial Black', Arial, 'Helvetica Neue', Helvetica, sans-serif","text_font":"Arial, 'Helvetica Neue', Helvetica, sans-serif","logo":"/hc/theming_assets/01HZPTGXPG7AXSYD1C60TM3WHJ","favicon":"/hc/theming_assets/01HZPTGXV9343KRKSXZV4X0SSX","homepage_background_image":"/hc/theming_assets/01HZPTGXZXXKN6XRFB59C4Q2JR","community_background_image":"/hc/theming_assets/01HZPTGZHQAAM60NYM4JCBQ13J","community_image":"/hc/theming_assets/01HZPTH0RH0E9NVKHKQ3WGXNYJ"},"has_pci_credit_card_custom_field":true,"help_center_restricted":false,"is_assuming_someone_else":false,"flash_messages":[],"user_photo_editing_enabled":true,"user_preferred_locale":"en-us","base_locale":"en-us","login_url":"https://betfairdevelopersupport.zendesk.com/access?locale=en-us\u0026brand_id=114095265952\u0026return_to=https%3A%2F%2Fsupport.developer.betfair.com%2Fhc%2Fen-us%2Farticles%2F360000402211-How-do-I-download-and-view-Betfair-Historical-Data","has_alternate_templates":false,"has_custom_statuses_enabled":true,"has_hc_generative_answers_setting_enabled":true,"has_suggested_initial_questions_enabled":false,"has_contentful_eap":false,"has_contentful_eap_eligible":false,"has_pdf_ingestion_eap":true,"has_pdf_ingestion_eap_eligible":true,"has_saas_management":false,"has_knowledge_category_translation_modal":false,"has_guide_service_catalog":false,"has_csat_reverse_2_scale_in_mobile":false,"has_knowledge_locale_display_names":true,"has_csat_bet365_branding":false,"has_csat_flora":false,"has_csat_theming_integration_phase_1":false,"has_help_center_gen_search_follow_up_conversation":true,"chat_page_renderable":false,"version":"v28317","dev_mode":false};
+</script>
+
+  
+  <script src="//static.zdassets.com/hc/assets/moment-3b62525bdab669b7b17d1a9d8b5d46b4.js"></script>
+  <script src="//static.zdassets.com/hc/assets/hc_enduser-926509a011bcbfe38eb50ecdb41230fc.js"></script>
+  
+  
+</body>
+</html>

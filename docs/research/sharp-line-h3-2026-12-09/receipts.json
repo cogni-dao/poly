@@ -1,0 +1,58 @@
+[
+  {
+    "id": "pinnacle",
+    "url": "https://raw.githubusercontent.com/pinnacleapi/pinnacleapi-documentation/master/README.md",
+    "startedAt": "2026-12-09T21:32:44.783Z",
+    "completedAt": "2026-12-09T21:32:45.227Z",
+    "exitCode": 0,
+    "httpStatus": "200",
+    "error": "",
+    "byteSize": 6117,
+    "sha256": "ad742f1f7ca5f6971f1ee6ba132005580f34a1bac1c557900710613c5bfca09c",
+    "file": "raw/pinnacle.body",
+    "kind": "source-documentation",
+    "outcomeRecords": 0
+  },
+  {
+    "id": "odds-api",
+    "url": "https://the-odds-api.com/liveapi/guides/v4/index.html",
+    "startedAt": "2026-12-09T21:32:45.228Z",
+    "completedAt": "2026-12-09T21:32:46.355Z",
+    "exitCode": 0,
+    "httpStatus": "200",
+    "error": "",
+    "byteSize": 350506,
+    "sha256": "eecf75086fbe42738cea143b2c1287d7d9b624009809c23b86e3edafdeb4a019",
+    "file": "raw/odds-api.body",
+    "kind": "source-documentation",
+    "outcomeRecords": 0
+  },
+  {
+    "id": "betfair",
+    "url": "https://support.developer.betfair.com/hc/en-us/articles/360000402211-How-do-I-download-and-view-Betfair-Historical-Data",
+    "startedAt": "2026-12-09T21:32:46.355Z",
+    "completedAt": "2026-12-09T21:32:47.199Z",
+    "exitCode": 0,
+    "httpStatus": "200",
+    "error": "",
+    "byteSize": 25888,
+    "sha256": "bc434de08305b9a3c55934a9c9bff8ca3043b4784925dba1fb6631df677c4b19",
+    "file": "raw/betfair.body",
+    "kind": "source-documentation",
+    "outcomeRecords": 0
+  },
+  {
+    "id": "polymarket",
+    "url": "https://institute.polymarket.com/data",
+    "startedAt": "2026-12-09T21:32:47.200Z",
+    "completedAt": "2026-12-09T21:32:47.955Z",
+    "exitCode": 0,
+    "httpStatus": "200",
+    "error": "",
+    "byteSize": 157041,
+    "sha256": "008dc820ecbc4d4cd9f7c834cc9ab397d7ef27f5411f52dbe0be7436cfcad5ed",
+    "file": "raw/polymarket.body",
+    "kind": "source-documentation",
+    "outcomeRecords": 0
+  }
+]

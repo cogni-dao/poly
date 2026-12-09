@@ -1,0 +1,122 @@
+[
+  {
+    "file": "acquire.mjs",
+    "byteSize": 1536,
+    "sha256": "d8e1c6c957ab4b6ef0eabb5636ce66e0434be6ba2b3b8b7d698407ed5a065abd"
+  },
+  {
+    "file": "delivery-status.json",
+    "byteSize": 704,
+    "sha256": "a38d91a10baa803c0a9aaada7ac93c3d83e86bb18d0836f698adf5691d7eb1a8"
+  },
+  {
+    "file": "finding.md",
+    "byteSize": 4723,
+    "sha256": "326226895485a6b83e925b7f0c13066b88d51ff4ba90557025c9a48a0087e15e"
+  },
+  {
+    "file": "guides/architect.json",
+    "byteSize": 23945,
+    "sha256": "efadbcb771ceace9767fed505c4d1634968052efdfc93e07a6fc30e823463981"
+  },
+  {
+    "file": "guides/canon-diff.json",
+    "byteSize": 28800,
+    "sha256": "e1768bad64f996bfbfa1b13fdc7e52c72f56c926efcaf93c921ad43118779bec"
+  },
+  {
+    "file": "guides/canon.json",
+    "byteSize": 678,
+    "sha256": "ab0c56b3a505cfa1c712c8bcc7e385dbc0a3930d7f5cff900f1619c9210d0a4f"
+  },
+  {
+    "file": "guides/contributions.json",
+    "byteSize": 11483,
+    "sha256": "3c7db81ae08cad7c3fe13b927767276d8c322b286311798dd304ace56d29b75f"
+  },
+  {
+    "file": "guides/coordination.json",
+    "byteSize": 138,
+    "sha256": "b0ee23d83d57d4b6d4ba4c3bedbe804e6e6778a1af2b42b58d4a9f83b4c6cd3e"
+  },
+  {
+    "file": "guides/data-api.json",
+    "byteSize": 5597,
+    "sha256": "59e985f9359e0d5c4cde34b2eb78f3d58a1d53ac1e12d12ed759df915af0e633"
+  },
+  {
+    "file": "guides/fees.json",
+    "byteSize": 3073,
+    "sha256": "c2628f61113e3de6e5e8c557c1e45af274af7d1c2a6fad0379e2297de15d442e"
+  },
+  {
+    "file": "guides/flow.json",
+    "byteSize": 5519,
+    "sha256": "b41c7e6de217446b1cf6133921da7b77f4b46174df81354d5d98b1042377f776"
+  },
+  {
+    "file": "guides/mission.json",
+    "byteSize": 865,
+    "sha256": "6d8a02dffdfb9c88099725c288a5be18eb42ed6b7d827d32cae8257405111a8a"
+  },
+  {
+    "file": "guides/prereg-hub-receipt.json",
+    "byteSize": 29292,
+    "sha256": "bfe9eb5ebac8057fcda3244d53f5c583cd8f30e1842be5dabf4bd0c450a62ff3"
+  },
+  {
+    "file": "guides/sharp.json",
+    "byteSize": 961,
+    "sha256": "773eec30b59a071ee81423a840379d22a09d5d382b31e1f3c216eaf4174d846d"
+  },
+  {
+    "file": "guides/sources.json",
+    "byteSize": 8947,
+    "sha256": "d972a5b4130f4cfae9653d54eafc7c46ed41c81969d45dfaed43a11e8ecaa5c8"
+  },
+  {
+    "file": "guides/story.json",
+    "byteSize": 22575,
+    "sha256": "ffb1eb4a381f6b6c3a18a2109caa830e5fb65d434a50cd9422a1558fe7c0cd29"
+  },
+  {
+    "file": "preregistration.md",
+    "byteSize": 6312,
+    "sha256": "869fc69c42f09e6985f6e14d0bae7dbf4652ddf3aa780373c080c743192aff8f"
+  },
+  {
+    "file": "raw/betfair.body",
+    "byteSize": 25888,
+    "sha256": "bc434de08305b9a3c55934a9c9bff8ca3043b4784925dba1fb6631df677c4b19"
+  },
+  {
+    "file": "raw/odds-api.body",
+    "byteSize": 350506,
+    "sha256": "eecf75086fbe42738cea143b2c1287d7d9b624009809c23b86e3edafdeb4a019"
+  },
+  {
+    "file": "raw/pinnacle.body",
+    "byteSize": 6117,
+    "sha256": "ad742f1f7ca5f6971f1ee6ba132005580f34a1bac1c557900710613c5bfca09c"
+  },
+  {
+    "file": "raw/polymarket.body",
+    "byteSize": 157041,
+    "sha256": "008dc820ecbc4d4cd9f7c834cc9ab397d7ef27f5411f52dbe0be7436cfcad5ed"
+  },
+  {
+    "file": "receipts.json",
+    "byteSize": 1891,
+    "sha256": "a81a2ebf43dba707996bb026aa5011bfcb0745ba5ea0c5e43ccd24e39a0f295a"
+  },
+  {
+    "file": "reduce.mjs",
+    "byteSize": 2503,
+    "sha256": "ad10ee53c11948cd1ca8966ad16e21dddea6d04b93c5cd377a687f34a34a64bf"
+  },
+  {
+    "file": "results.json",
+    "byteSize": 936,
+    "sha256": "e92de4d37d5f7eaac1477195adf22957e9d0a37a263a4d6a29bd6741a8c06214"
+  }
+]

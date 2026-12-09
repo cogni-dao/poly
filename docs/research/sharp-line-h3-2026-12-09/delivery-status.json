@@ -1,0 +1,12 @@
+{
+  "repositoryBranch": null,
+  "gitSha": null,
+  "githubWriteStatus": "denied: tool requires approval; session approval policy never",
+  "hubInbox": "contrib-poly-murmur-69c857cf",
+  "hubInboxHead": null,
+  "hubInboxState": "open empty; commit writes returned Internal server error; reconciled head null and commitCount 0",
+  "independentReview": "not ready: no Git SHA or contribution head to review",
+  "preregistrationHubRevision": 24,
+  "preregistrationHubUpdatedAt": "2026-12-09T21:32:07Z",
+  "requiredRecovery": "Infra repairs repository write access and hub contribution commit failure; reuse the same H3 inbox, publish frozen files, then CEO routes independent exact-head Poly Reviewer task."
+}
