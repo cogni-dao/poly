@@ -25,6 +25,7 @@ import {
 import type { CatalogBoundTool } from "@cogni/ai-tools";
 import type { NodeAdminAuthority } from "@cogni/knowledge-store";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
+import { accountCreditsReadContract } from "@cogni/shared-ai-tools";
 import type { Logger } from "pino";
 
 import { nodeExtensions } from "@/node-extensions";
@@ -33,6 +34,26 @@ import { failureFields } from "@/shared/observability";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "./ai/node-catalog";
 
 export type { AgentAuthoritySql, AgentToolAuthority };
+
+/**
+ * The `account:read` switch for `node-ai` on /profile. The KPI `poly.market-delta@2` reads the owner's saved rows as `node-ai`, so the
+ * owner needs a row to turn On. The package lists a profile row for an AI from its graphs' tool ids (`listMine` -> `scopesByPrincipalOf`),
+ * and it learns a tool's scope only from the `tools` it is given. The shared catalog's `node-ai` graph already lists
+ * `core__account_credits_read`, but Poly binds no such tool, so its scope was unknown and the row never showed. This record tells the
+ * package the scope of that id. It binds nothing and adds no tool to a run. Id and `requires` are the shared contract's own (declared once).
+ */
+const ACCOUNT_READ_TOOL_RECORD = {
+  id: accountCreditsReadContract.name,
+  requires: accountCreditsReadContract.requires,
+} as const;
+
+/** The `tools` the authority derives its permission tables from: the bound bundle plus the scope record above. */
+export function authorityToolRecords(toolBundle: readonly CatalogBoundTool[]) {
+  return [
+    ...toolBundle.map((tool) => ({ id: tool.contract.name, requires: tool.contract.requires })),
+    ACCOUNT_READ_TOOL_RECORD,
+  ];
+}
 
 export function createAgentToolAuthority(deps: {
   sql: AgentAuthoritySql;
@@ -46,10 +67,7 @@ export function createAgentToolAuthority(deps: {
     sql: deps.sql,
     nodeAdmin: deps.nodeAdmin,
     log: deps.log,
-    tools: deps.toolBundle.map((tool) => ({
-      id: tool.contract.name,
-      requires: tool.contract.requires,
-    })),
+    tools: authorityToolRecords(deps.toolBundle),
     ...(nodeExtensions.routes ? { routes: nodeExtensions.routes } : {}),
     graphs: Object.values(POLY_NODE_LANGGRAPH_CATALOG),
     systemUserIds: [COGNI_SYSTEM_PRINCIPAL_USER_ID],
