@@ -17,6 +17,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type MimirAdapterConfig,
   MimirMetricsAdapter,
+  MimirResponseTooLargeError,
 } from "@/adapters/server/metrics/mimir.adapter";
 
 describe("MimirMetricsAdapter", () => {
@@ -385,6 +386,139 @@ describe("MimirMetricsAdapter", () => {
       });
 
       expect(result).toEqual(mockData);
+    });
+  });
+
+  // task.1791071052: the calculator budget (64 KiB, caller cancellation) reaches the real transport.
+  describe("queryInstant budget (signal + maxResponseBytes)", () => {
+    const CAP = 64 * 1024;
+    const encoder = new TextEncoder();
+    /** A four-row vector whose labels pad it to roughly `bytes`. */
+    const fourRows = (padTo: number) => {
+      const pad = "x".repeat(Math.max(0, Math.floor(padTo / 4)));
+      return {
+        status: "success",
+        data: {
+          resultType: "vector",
+          result: ["now_bytes", "now_sampled", "start_bytes", "start_sampled"].map(
+            (k) => ({
+              metric: { database: "poly", point: k, pad },
+              value: [1609459200, "1"],
+            })
+          ),
+        },
+      };
+    };
+    /** A pull-based body that records how much was read and whether it was cancelled. */
+    function trackedBody(json: unknown, chunkSize = 8 * 1024) {
+      const bytes = encoder.encode(JSON.stringify(json));
+      const state = { pulled: 0, cancelled: false, total: bytes.byteLength };
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (state.pulled >= bytes.byteLength) {
+            controller.close();
+            return;
+          }
+          const next = bytes.subarray(state.pulled, state.pulled + chunkSize);
+          state.pulled += next.byteLength;
+          controller.enqueue(next);
+        },
+        cancel() {
+          state.cancelled = true;
+        },
+      });
+      return { stream, state };
+    }
+
+    it("a small four-row response within the cap is decoded from the stream", async () => {
+      const json = fourRows(1024);
+      const { stream } = trackedBody(json);
+      mockFetch.mockResolvedValueOnce(new Response(stream, { status: 200 }));
+
+      const result = await adapter.queryInstant({
+        query: "up",
+        maxResponseBytes: CAP,
+      });
+      expect(result).toEqual(json.data);
+    });
+
+    it("an oversized four-row response is refused while streaming and its body cancelled", async () => {
+      const { stream, state } = trackedBody(fourRows(CAP * 2));
+      mockFetch.mockResolvedValueOnce(new Response(stream, { status: 200 }));
+
+      await expect(
+        adapter.queryInstant({ query: "up", maxResponseBytes: CAP })
+      ).rejects.toBeInstanceOf(MimirResponseTooLargeError);
+      expect(state.cancelled).toBe(true);
+      // Refused once past the cap, never read to the end.
+      expect(state.pulled).toBeLessThan(state.total);
+      expect(state.pulled).toBeLessThanOrEqual(CAP + 4 * 8 * 1024);
+    });
+
+    it("a declared Content-Length over the cap is refused before reading", async () => {
+      const { stream, state } = trackedBody(fourRows(CAP * 2));
+      mockFetch.mockResolvedValueOnce(
+        new Response(stream, {
+          status: 200,
+          headers: { "content-length": String(CAP * 2) },
+        })
+      );
+
+      await expect(
+        adapter.queryInstant({ query: "up", maxResponseBytes: CAP })
+      ).rejects.toThrow(`Mimir response exceeds ${CAP} bytes`);
+      expect(state.cancelled).toBe(true);
+    });
+
+    it("caller cancellation reaches fetch and is not reported as an adapter timeout", async () => {
+      let seen: AbortSignal | undefined;
+      mockFetch.mockImplementationOnce(
+        (_url: string, init: { signal: AbortSignal }) =>
+          new Promise((_, reject) => {
+            seen = init.signal;
+            init.signal.addEventListener("abort", () =>
+              reject(init.signal.reason)
+            );
+          })
+      );
+      const caller = new AbortController();
+
+      const pending = adapter.queryInstant({
+        query: "up",
+        signal: caller.signal,
+        maxResponseBytes: CAP,
+      });
+      expect(seen?.aborted).toBe(false);
+      caller.abort();
+
+      const err = (await pending.catch((e: unknown) => e)) as Error;
+      expect(err.name).toBe("AbortError");
+      expect(String(err.message)).not.toMatch(/timeout/);
+      expect(seen?.aborted).toBe(true);
+    });
+
+    it("the adapter timeout still aborts when a caller signal is passed", async () => {
+      let seen: AbortSignal | undefined;
+      mockFetch.mockImplementationOnce(
+        (_url: string, init: { signal: AbortSignal }) =>
+          new Promise((_, reject) => {
+            seen = init.signal;
+            init.signal.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          })
+      );
+      const fast = new MimirMetricsAdapter({ ...testConfig, timeoutMs: 20 });
+
+      await expect(
+        fast.queryInstant({
+          query: "up",
+          signal: new AbortController().signal,
+        })
+      ).rejects.toThrow("Mimir query timeout after 20ms");
+      expect(seen?.aborted).toBe(true);
     });
   });
 

@@ -16,7 +16,12 @@
  *     labelled `at` (`now` | `start`) × `gauge` (`bytes` | `sampled`). The query text is pinned in this file from code constants, the validated
  *     `window_hours` enum and validated scope values; no definition row or free-form param reaches a query.
  *   - SCOPE_IN_CODE: the node and env matchers (`promMatchers` from the published package) are on every selector.
- *   - MAX_AT_TWO_INSTANTS: `max(...)` now and `max(... offset window)`, never `delta`. The gauges are set only by the job leader and the leader changes
+ *   - ONE_DATABASE: each point is `max by (database)`, and all four points must carry one identical `database` label. Two databases for one
+ *     point read `database_ambiguous`; different databases across points (a rename or replacement inside the window, or bytes and freshness
+ *     from different databases) read `database_mismatch`. Both are `incomplete_or_invalid_source`, never a number.
+ *   - BUDGET_REACHES_TRANSPORT: the engine's abort signal and the 64 KiB `maxResponseBytes` pass through `MetricsQueryPort.queryInstant` to the
+ *     Mimir adapter, which combines the signal with its own timeout and refuses an oversized body while streaming, before JSON decoding.
+ *   - MAX_AT_TWO_INSTANTS: `max by (database) (...)` now and at `offset window`, never `delta`. The gauges are set only by the job leader and the leader changes
  *     on a blue/green release, so one series starts mid-window; `max` across pods reads the live sampler at each end.
  *   - FRESH_AT_BOTH_ENDS: the last successful sample (`poly_db_storage_sampled_seconds`) must be at most 20 minutes older than its endpoint. A stalled
  *     sampler keeps exporting its last bytes, which would read as zero growth and a healthy cap; it reads unavailable with `stale_sample` instead.
@@ -68,7 +73,10 @@ export interface DbRunwayReader {
 	queryInstant(params: {
 		query: string;
 		time: Date;
+		/** Calculator cancellation; the transport combines it with its own timeout. */
 		signal?: AbortSignal;
+		/** Response body cap, enforced while streaming before JSON decoding. */
+		maxResponseBytes?: number;
 	}): Promise<{
 		resultType: string;
 		result: ReadonlyArray<{
@@ -89,8 +97,9 @@ const POINTS: readonly Point[] = [
 ];
 
 /**
- * The pinned query for one scope's matchers: `max` of database bytes and of the last-sample timestamp, now and at the window start, each tagged
- * with `at` and `gauge`. `or` keeps all four because their label sets differ; an absent endpoint simply drops its series.
+ * The pinned query for one scope's matchers: `max by (database)` of database bytes and of the last-sample timestamp, now and at the window
+ * start, each tagged with `at` and `gauge`. `or` keeps all four because their label sets differ; an absent endpoint simply drops its series.
+ * `by (database)` keeps database identity, so the parser can require one database across all four points.
  */
 export function dbRunwayQuery(
 	matchers: string,
@@ -106,7 +115,7 @@ export function dbRunwayQuery(
 			["sampled", SAMPLED_SERIES],
 		] as const) {
 			parts.push(
-				`label_replace(label_replace(max(${series}{${matchers}}${offset}), "at", "${at}", "", ""), "gauge", "${gauge}", "", "")`,
+				`label_replace(label_replace(max by (database) (${series}{${matchers}}${offset}), "at", "${at}", "", ""), "gauge", "${gauge}", "", "")`,
 			);
 		}
 	}
@@ -130,22 +139,46 @@ function unavailable(
 
 const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
 
-/** Parse the tagged vector; `null` means a shape this calculator does not accept. */
-function readPoints(result: unknown): Partial<Record<Point, number>> | null {
-	if (!Array.isArray(result) || result.length > DB_RUNWAY_BUDGET.maxRows)
-		return null;
-	const points: Partial<Record<Point, number>> = {};
+type ReadResult =
+	| { ok: true; points: Partial<Record<Point, number>>; database: string | null }
+	| { ok: false; marker: "invalid_vector" | "database_ambiguous" | "database_mismatch" };
+
+/**
+ * Parse the tagged vector. Every row must carry a database label, and all present points must name the same database: two databases for one
+ * point is `database_ambiguous`; different databases across points (a replacement or rename inside the window, or bytes and freshness from
+ * different databases) is `database_mismatch`. Any other bad shape is `invalid_vector`.
+ */
+function readPoints(result: unknown): ReadResult {
+	if (!Array.isArray(result)) return { ok: false, marker: "invalid_vector" };
+	const rows: { point: Point; database: string; n: number }[] = [];
 	for (const row of result) {
-		const key: unknown = `${row?.metric?.at}_${row?.metric?.gauge}`;
+		const key = `${row?.metric?.at}_${row?.metric?.gauge}`;
+		const database: unknown = row?.metric?.database;
 		const raw: unknown = row?.value?.[1];
 		const n = typeof raw === "string" ? Number(raw) : Number.NaN;
-		if (!POINTS.includes(key as Point)) return null;
-		const point = key as Point;
-		if (points[point] !== undefined) return null;
-		if (!Number.isFinite(n) || n < 0) return null;
-		points[point] = n;
+		if (!POINTS.includes(key as Point)) return { ok: false, marker: "invalid_vector" };
+		if (typeof database !== "string" || database === "")
+			return { ok: false, marker: "invalid_vector" };
+		if (!Number.isFinite(n) || n < 0) return { ok: false, marker: "invalid_vector" };
+		rows.push({ point: key as Point, database, n });
 	}
-	return points;
+	const points: Partial<Record<Point, number>> = {};
+	const owner: Partial<Record<Point, string>> = {};
+	for (const r of rows) {
+		const prior = owner[r.point];
+		if (prior !== undefined)
+			return {
+				ok: false,
+				marker: prior === r.database ? "invalid_vector" : "database_ambiguous",
+			};
+		owner[r.point] = r.database;
+		points[r.point] = r.n;
+	}
+	if (rows.length > DB_RUNWAY_BUDGET.maxRows)
+		return { ok: false, marker: "invalid_vector" };
+	const databases = new Set(rows.map((r) => r.database));
+	if (databases.size > 1) return { ok: false, marker: "database_mismatch" };
+	return { ok: true, points, database: rows[0]?.database ?? null };
 }
 
 export function createDbRunwayCalculator(deps: {
@@ -194,18 +227,31 @@ export function createDbRunwayCalculator(deps: {
 				p.window_hours,
 			);
 			const reader = deps.prometheus.query;
-			const result = await ctx.read((signal) =>
-				reader.queryInstant({ query, time: new Date(end), signal }),
+			// The engine's signal and byte cap reach the transport: the adapter aborts on cancellation and refuses an oversized body.
+			const result = await ctx.read((signal, budget) =>
+				reader.queryInstant({
+					query,
+					time: new Date(end),
+					signal,
+					maxResponseBytes: Math.min(
+						budget.maxResponseBytes,
+						DB_RUNWAY_BUDGET.maxResponseBytes,
+					),
+				}),
 			);
 
-			const points =
-				result.resultType === "vector" ? readPoints(result.result) : null;
-			if (!points)
+			const read: ReadResult =
+				result.resultType === "vector"
+					? readPoints(result.result)
+					: { ok: false, marker: "invalid_vector" };
+			if (!read.ok)
 				return unavailable(
 					"incomplete_or_invalid_source",
-					[...base, "invalid_vector"],
+					[...base, read.marker],
 					asOf,
 				);
+			const { points } = read;
+			if (read.database !== null) base.push(`database:${read.database}`);
 			const seen = POINTS.flatMap((k) => {
 				const v = points[k];
 				return v === undefined ? [] : [`${k}:${Math.round(v)}`];

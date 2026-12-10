@@ -32,13 +32,22 @@ const ctx = (): CalculatorContext => ({
 
 function reader(result: unknown[] | Error, resultType = "vector") {
 	const queries: string[] = [];
-	const fn = vi.fn(async ({ query }: { query: string }) => {
-		queries.push(query);
-		if (result instanceof Error) throw result;
-		return { resultType, result } as Awaited<
-			ReturnType<DbRunwayReader["queryInstant"]>
-		>;
-	});
+	const fn = vi.fn(
+		async ({
+			query,
+		}: {
+			query: string;
+			time: Date;
+			signal?: AbortSignal;
+			maxResponseBytes?: number;
+		}) => {
+			queries.push(query);
+			if (result instanceof Error) throw result;
+			return { resultType, result } as Awaited<
+				ReturnType<DbRunwayReader["queryInstant"]>
+			>;
+		},
+	);
 	return { query: { queryInstant: fn } as DbRunwayReader, queries, fn };
 }
 const calc = (r?: DbRunwayReader) =>
@@ -47,8 +56,13 @@ const calc = (r?: DbRunwayReader) =>
 		environment: "production",
 		...(r ? { prometheus: { query: r } } : {}),
 	});
-const row = (at: string, gauge: string, v: string | number) => ({
-	metric: { at, gauge },
+const row = (
+	at: string,
+	gauge: string,
+	v: string | number,
+	database = "poly",
+) => ({
+	metric: { at, gauge, database },
 	value: [1, String(v)] as const,
 });
 /**
@@ -80,15 +94,15 @@ describe("poly.db-runway@1 compute", () => {
 		expect(r.fn).toHaveBeenCalledTimes(1);
 		const m = 'env="production",node="4b06359a-a859-4399-888e-a8c7a6696f7e"';
 		const tag = (expr: string, at: string, gauge: string) =>
-			`label_replace(label_replace(${expr}, "at", "${at}", "", ""), "gauge", "${gauge}", "", "")`;
+			`label_replace(label_replace(max by (database) (${expr}), "at", "${at}", "", ""), "gauge", "${gauge}", "", "")`;
 		// max across pods at two instants, never delta (a new leader's series starts mid-window).
 		expect(r.queries[0]).toBe(
 			[
-				tag(`max(poly_db_database_bytes{${m}})`, "now", "bytes"),
-				tag(`max(poly_db_storage_sampled_seconds{${m}})`, "now", "sampled"),
-				tag(`max(poly_db_database_bytes{${m}} offset 24h)`, "start", "bytes"),
+				tag(`poly_db_database_bytes{${m}}`, "now", "bytes"),
+				tag(`poly_db_storage_sampled_seconds{${m}}`, "now", "sampled"),
+				tag(`poly_db_database_bytes{${m}} offset 24h`, "start", "bytes"),
 				tag(
-					`max(poly_db_storage_sampled_seconds{${m}} offset 24h)`,
+					`poly_db_storage_sampled_seconds{${m}} offset 24h`,
 					"start",
 					"sampled",
 				),
@@ -96,9 +110,15 @@ describe("poly.db-runway@1 compute", () => {
 		);
 		expect(r.queries[0]).not.toContain("delta");
 		expect(r.fn.mock.calls[0]?.[0].time).toEqual(new Date(END));
+		// The engine's signal and the 64 KiB cap reach the transport.
+		expect(r.fn.mock.calls[0]?.[0]).toMatchObject({
+			maxResponseBytes: 64 * 1024,
+		});
+		expect(r.fn.mock.calls[0]?.[0].signal).toBeInstanceOf(AbortSignal);
 		expect(out.evidenceRefs).toEqual(
 			expect.arrayContaining([
 				"query:poly.db-runway@1",
+				"database:poly",
 				"now_bytes:187380000000",
 				"start_bytes:187330000000",
 				"capacity_gb:210",
@@ -224,6 +244,66 @@ describe("poly.db-runway@1 compute", () => {
 		expect(out.evidenceRefs).not.toContain("growth_nonpositive");
 	});
 
+	it("a database that changes between endpoints is database_mismatch, never growth", async () => {
+		// The database was replaced or renamed inside the window: comparing the two would read as growth or the cap.
+		const rows = [
+			row("now", "bytes", "187380000000", "poly_v2"),
+			row("now", "sampled", END_S - 300, "poly_v2"),
+			row("start", "bytes", "187380000000", "poly"),
+			row("start", "sampled", END_S - 86_400 - 300, "poly"),
+		];
+		const out = await calc(reader(rows).query).compute(DAY, ctx());
+		expect(out.complete).toBe(false);
+		expect(out.reason).toBe("incomplete_or_invalid_source");
+		expect(out.evidenceRefs).toContain("database_mismatch");
+		expect(out.evidenceRefs).not.toContain("growth_nonpositive");
+	});
+
+	it("bytes and freshness from different databases is database_mismatch", async () => {
+		const rows = [
+			row("now", "bytes", "187380000000", "poly"),
+			row("now", "sampled", END_S - 300, "other"),
+			row("start", "bytes", "187330000000", "poly"),
+			row("start", "sampled", END_S - 86_400 - 300, "other"),
+		];
+		const out = await calc(reader(rows).query).compute(DAY, ctx());
+		expect(out.complete).toBe(false);
+		expect(out.reason).toBe("incomplete_or_invalid_source");
+		expect(out.evidenceRefs).toContain("database_mismatch");
+	});
+
+	it("two databases for one point is database_ambiguous", async () => {
+		const ok = points("187380000000", "187330000000");
+		for (const rows of [
+			// Two databases inside the four-row bound.
+			[...ok.slice(0, 3), row("now", "bytes", "1000", "other")],
+			// Two complete databases: eight rows, still ambiguous rather than a guess.
+			[
+				...ok,
+				...ok.map((r) => ({
+					...r,
+					metric: { ...r.metric, database: "other" },
+				})),
+			],
+		]) {
+			const out = await calc(reader(rows).query).compute(DAY, ctx());
+			expect(out.complete).toBe(false);
+			expect(out.reason).toBe("incomplete_or_invalid_source");
+			expect(out.evidenceRefs).toContain("database_ambiguous");
+		}
+	});
+
+	it("a missing endpoint under a mismatched database is still refused as a mismatch", async () => {
+		const rows = [
+			row("now", "bytes", "187380000000", "poly"),
+			row("now", "sampled", END_S - 300, "poly"),
+			row("start", "bytes", "187330000000", "other"),
+		];
+		const out = await calc(reader(rows).query).compute(DAY, ctx());
+		expect(out.reason).toBe("incomplete_or_invalid_source");
+		expect(out.evidenceRefs).toContain("database_mismatch");
+	});
+
 	it("no reader configured reads unknown, not a number", async () => {
 		const out = await calc().compute(DAY, ctx());
 		expect(out.complete).toBe(false);
@@ -240,6 +320,12 @@ describe("poly.db-runway@1 compute", () => {
 			reader([...ok.slice(0, 3), row("then", "sampled", "2")]),
 			reader([...ok.slice(0, 3), row("start", "rows", "2")]),
 			reader([{ metric: {}, value: [1, "1"] }]),
+			// No database label: identity cannot be checked.
+			reader([
+				{ metric: { at: "now", gauge: "bytes" }, value: [1, "2"] },
+				...ok.slice(1),
+			]),
+			reader([row("now", "bytes", "2", ""), ...ok.slice(1)]),
 			reader([...ok, row("start", "bytes", "1")]),
 			reader(ok, "matrix"),
 		]) {
@@ -293,6 +379,8 @@ describe("poly.db-runway@1 params and registration", () => {
 	it("dbRunwayQuery pins four tagged series and the offset window", () => {
 		const q = dbRunwayQuery('env="x",node="y"', 168);
 		expect(q.split(" or ")).toHaveLength(4);
+		expect(q.match(/max by \(database\) \(/g)).toHaveLength(4);
+		expect(q).not.toMatch(/max\(/);
 		expect(q.match(/offset 168h/g)).toHaveLength(2);
 		expect(q).toContain('"gauge", "sampled"');
 		expect(q).toContain('"at", "start"');
