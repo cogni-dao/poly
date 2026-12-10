@@ -177,6 +177,17 @@ export interface OrderLedgerDeps {
 /** Postgres unique-violation SQLSTATE — partial unique index rejection. */
 const PG_UNIQUE_VIOLATION = "23505";
 
+/** SQLSTATE of a driver error, or of the driver error a query wrapper carries as `cause`. */
+function sqlState(err: unknown): unknown {
+  if (typeof err !== "object" || err === null) return undefined;
+  const own = (err as { code?: unknown }).code;
+  if (own !== undefined) return own;
+  const cause = (err as { cause?: unknown }).cause;
+  return typeof cause === "object" && cause !== null
+    ? (cause as { code?: unknown }).code
+    : undefined;
+}
+
 function parseLimitPrice(raw: string | null): number | null {
   if (raw === null) return null;
   const n = Number(raw);
@@ -1104,12 +1115,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       }
     } catch (err: unknown) {
       // Partial unique index rejection → typed AlreadyRestingError. task.5001.
-      if (
-        typeof err === "object" &&
-        err !== null &&
-        "code" in err &&
-        (err as { code: unknown }).code === PG_UNIQUE_VIOLATION
-      ) {
+      // drizzle-orm wraps driver errors (`DrizzleQueryError`), so the SQLSTATE
+      // sits on `cause`; read both (task.1791071054 component proof).
+      if (sqlState(err) === PG_UNIQUE_VIOLATION) {
         throw new AlreadyRestingError(
           input.billing_account_id,
           input.target_id,
