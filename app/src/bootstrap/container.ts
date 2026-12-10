@@ -83,16 +83,18 @@ import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
 import { noopMetrics as noopMetricsForExecutor } from "@cogni/poly-market-provider";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
-import type {
-	WorkItemArtifactDeps,
-	WorkItemCommandPort,
-	WorkItemQueryPort,
+import {
+	createWorkItemWriters,
+	type WorkItemArtifactDeps,
+	type WorkItemCommandPort,
+	type WorkItemQueryPort,
 } from "@cogni/work-items";
 import {
 	Client as TemporalClient,
 	Connection as TemporalConnection,
 	type WorkflowClient,
 } from "@temporalio/client";
+import { getCurrentTraceId } from "@/bootstrap/otel";
 import { runAttribution } from "@/bootstrap/run-attribution";
 import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
 import type { Logger } from "pino";
@@ -125,6 +127,7 @@ import {
 	ViemEvmOnchainClient,
 	ViemTreasuryAdapter,
 } from "@/adapters/server";
+import { getExecutionScope } from "@/adapters/server/ai/execution-scope";
 import { ServiceDrizzleAccountService } from "@/adapters/server/accounts/drizzle.adapter";
 import {
 	AggregatingModelCatalog,
@@ -2939,6 +2942,15 @@ function createContainer(): Container {
 		log.warn("Knowledge store not configured (DOLTGRES_URL not set)");
 	}
 
+	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): every tool write of the work-item capability is attributed here, and only here: see `createWorkItemWriters` in `@cogni/work-items`.
+	// `workItemAdapter` is reassigned above when Doltgres is configured, so the store is read at call time.
+	const workItemWriters = createWorkItemWriters({
+		log,
+		scope: getExecutionScope,
+		traceId: getCurrentTraceId,
+		store: () => workItemAdapter,
+		artifacts: () => workItemArtifacts,
+	});
 	const workItemCapability = createWorkItemCapability({
 		workItemQuery: workItemAdapter,
 		workItemCommand,
@@ -2946,10 +2958,7 @@ function createContainer(): Container {
 		// task.0118: first page of an item's citation links, the same read the UI and the route use.
 		links: createCitationLinksPort(() => knowledgeStorePort),
 		log: (event) => log.warn(event, "work.items.envelope_degraded"),
-		backlogWriter: {
-			store: workItemAdapter,
-			attribution: runAttribution,
-		},
+		backlogWriter: workItemWriters.backlogWriter,
 	});
 
 	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): a tool never builds an attribution; the host binds the run's at each call.
