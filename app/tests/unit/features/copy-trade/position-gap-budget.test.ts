@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import {
 	effectivePositionGapBudget,
+	positionGapAssignmentFault,
 	summarizePositionGapBudgetGroup,
 } from "@/features/copy-trade/position-gap-budget";
 
@@ -90,5 +91,32 @@ describe("position-gap portfolio budgets", () => {
 				group,
 			}),
 		).toBeUndefined();
+	});
+});
+
+describe("position-gap assignment checks (story.5035)", () => {
+	const oneTarget = summarizePositionGapBudgetGroup([null], 0);
+
+	it("reports an unset or non-positive ratio as invalid_ratio", () => {
+		for (const ratio of [null, 0, -0.01, Number.NaN]) {
+			expect(positionGapAssignmentFault({ ratio, group: oneTarget })).toBe(
+				"invalid_ratio",
+			);
+		}
+	});
+
+	it("reports more than one Position-gap target as invalid_budget_group", () => {
+		expect(
+			positionGapAssignmentFault({
+				ratio: 0.006,
+				group: summarizePositionGapBudgetGroup([null, 20], 0),
+			}),
+		).toBe("invalid_budget_group");
+	});
+
+	it("lets one target with a configured ratio trade", () => {
+		expect(positionGapAssignmentFault({ ratio: 0.006, group: oneTarget })).toBe(
+			null,
+		);
 	});
 });

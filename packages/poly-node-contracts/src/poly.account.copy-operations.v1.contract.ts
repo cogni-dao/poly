@@ -247,6 +247,21 @@ export const PolyPositionGapDecisionReasonSchema = z.enum([
   "venue_unknown",
 ]);
 
+/**
+ * story.5035 market-entry decisions of one saved plan (`plan.markets`): why each
+ * target market was entered, followed, or refused. Read from the durable run
+ * row, so a proof never depends on Loki.
+ */
+export const PolyPositionGapMarketReasonSchema = z.enum([
+  "market_entered",
+  "market_followed",
+  "market_gate_cash",
+  "market_gate_leg_below_floor",
+  "market_gate_pending",
+  "market_gate_prior_holding",
+  "market_gate_unknown_event",
+]);
+
 export const PolyPositionGapFillAccountingMismatchReasonSchema = z.enum([
   "activity_history_incomplete",
   "ambiguous_activity",
@@ -400,6 +415,23 @@ export const PolyPositionGapRuntimeSchema = z.discriminatedUnion("status", [
       minimum_sleeve_usdc: z.number().nonnegative().nullable(),
       locked_overweight_shares: z.number().nonnegative(),
     })).max(2_000),
+    /** Latest saved plan's market decisions; empty for plans before story.5035. */
+    market_decisions_truncated: z.boolean().optional(),
+    market_decisions: z
+      .array(
+        z.object({
+          /** Event slug; null for a condition without one. */
+          market_key: z.string().min(1).nullable(),
+          condition_ids: z.array(z.string().min(1)),
+          reason: PolyPositionGapMarketReasonSchema,
+          ratio: z.number().nonnegative(),
+          leg_count: z.number().int().nonnegative(),
+          entry_need_usdc: z.number().nonnegative().nullable(),
+          blocking_token_id: z.string().min(1).nullable(),
+        })
+      )
+      .max(2_000)
+      .optional(),
   }),
 ]);
 export type PolyPositionGapRuntime = z.infer<typeof PolyPositionGapRuntimeSchema>;

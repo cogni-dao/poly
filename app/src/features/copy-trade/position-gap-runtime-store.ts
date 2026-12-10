@@ -737,23 +737,6 @@ export class PositionGapRuntimeStore {
 		);
 	}
 
-	async previousBudgetUsdc(
-		scope: PositionGapRuntimeScope,
-	): Promise<number | null> {
-		const [row] = await this.db
-			.select({ budget: polyPositionGapRuns.budgetUsdc })
-			.from(polyPositionGapRuns)
-			.where(
-				and(
-					eq(polyPositionGapRuns.billingAccountId, scope.billingAccountId),
-					eq(polyPositionGapRuns.targetId, scope.targetId),
-				),
-			)
-			.orderBy(desc(polyPositionGapRuns.startedAt))
-			.limit(1);
-		return row ? numberOf(row.budget) : null;
-	}
-
 	/**
 	 * Repair the one PGv3 producer-field omission that predates canonical
 	 * copy-target correlation. The deterministic target id proves the wallet;

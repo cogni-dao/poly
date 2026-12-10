@@ -34,7 +34,7 @@ import {
 } from "@/features/copy-trade/algorithm-registry";
 import {
 	type PositionGapBudgetGroup,
-	positionGapAssignmentValid,
+	positionGapAssignmentFault,
 } from "@/features/copy-trade/position-gap-budget";
 import {
 	enteredPositionGapMarkets,
@@ -475,14 +475,13 @@ export function startPositionGapActor(
 			await cancelAll("disabled");
 			return;
 		}
-		// Static assignment validity: one Position-gap target and a ratio.
-		if (
-			!positionGapAssignmentValid({
-				ratio: deps.ratio,
-				group: deps.positionGapBudgetGroup,
-			})
-		) {
-			await cancelAll("invalid_budget_group");
+		// Static assignment validity: a configured ratio and one target.
+		const assignmentFault = positionGapAssignmentFault({
+			ratio: deps.ratio,
+			group: deps.positionGapBudgetGroup,
+		});
+		if (assignmentFault !== null) {
+			await cancelAll(assignmentFault);
 			return;
 		}
 		const snapshot = deps.refresh.readFresh(deps.targetWallet) ?? lastSnapshot;
@@ -714,14 +713,12 @@ export function startPositionGapActor(
 		const walletCashUsdc = await deps.getWalletCashUsdc(planningMode);
 		// CONFIGURED_RATIO: `k` comes from config only; no NAV, no proration.
 		const ratio = deps.ratio;
-		if (
-			ratio === null ||
-			!positionGapAssignmentValid({
-				ratio,
-				group: deps.positionGapBudgetGroup,
-			})
-		) {
-			await cancelAll("invalid_budget_group");
+		const assignmentFault = positionGapAssignmentFault({
+			ratio,
+			group: deps.positionGapBudgetGroup,
+		});
+		if (ratio === null || assignmentFault !== null) {
+			await cancelAll(assignmentFault ?? "invalid_ratio");
 			return;
 		}
 		const loadCohortsStartedMs = performance.now();
@@ -890,7 +887,6 @@ export function startPositionGapActor(
 				? Math.min(sourceComputedAtMs, decidedAtMs)
 				: decidedAtMs,
 		});
-		logMarketDecisions(plan.markets, evaluation.lineage);
 		await persistAndExecute({
 			decidedAtMs,
 			triggerReasons,
@@ -916,13 +912,17 @@ export function startPositionGapActor(
 
 	/**
 	 * One `poly.position_gap.market_decision` per market whose reason changed
-	 * since the last plan (story.5035). Diagnosis only; the 7-day read uses
-	 * durable cohort rows, never these logs.
+	 * since the last saved plan (story.5035). Called only after the plan (and
+	 * its entry cohorts) committed, so a logged `market_entered` always has its
+	 * durable row. A blocked plan carries no market decisions and leaves the
+	 * dedupe state alone. Diagnosis only; proof reads the saved run plan.
 	 */
 	function logMarketDecisions(
-		markets: readonly PositionGapMarketDecisionV1[],
+		plan: PositionGapBookPlanV1,
 		lineage: AlgorithmLineage,
 	): void {
+		if (plan.status === "blocked") return;
+		const markets: readonly PositionGapMarketDecisionV1[] = plan.markets;
 		const current = new Map<string, string>();
 		for (const market of markets) {
 			const marketKey =
@@ -1529,6 +1529,7 @@ export function startPositionGapActor(
 			);
 			return;
 		}
+		logMarketDecisions(input.plan, input.lineage);
 		const tenantLedger = deps.ledger.forTenant({
 			billing_account_id: deps.scope.billingAccountId,
 			created_by_user_id: deps.scope.createdByUserId,
@@ -1897,7 +1898,11 @@ export function startPositionGapActor(
 	}
 
 	async function cancelAll(
-		reason: "disabled" | "invalid_budget_group" | "stale_snapshot",
+		reason:
+			| "disabled"
+			| "invalid_budget_group"
+			| "invalid_ratio"
+			| "stale_snapshot",
 	): Promise<void> {
 		const runtime = await deps.store.loadPlannerState(deps.scope);
 		const unresolvedPlacements: string[] = [];
@@ -2436,7 +2441,11 @@ function blockedSafetyPlan(
 		cohortId: string;
 		reservedUsdc: number;
 	}[],
-	reason: "disabled" | "invalid_budget_group" | "stale_snapshot",
+	reason:
+		| "disabled"
+		| "invalid_budget_group"
+		| "invalid_ratio"
+		| "stale_snapshot",
 	sleeveBudgetUsdc: number,
 	walletCashUsdc: number,
 ): PositionGapBookPlanV1 {

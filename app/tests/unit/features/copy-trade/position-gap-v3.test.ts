@@ -1580,6 +1580,82 @@ describe("position-gap-v3 market entry (story.5035)", () => {
 		}
 	});
 
+	it("refuses a sub-floor market with no venue quote as below the floor, not pending (B1)", () => {
+		// Entry reads never fetch a quote for a market below the universal floor,
+		// so the planner must name the refusal from the quote-free floor.
+		const book = snapshot([
+			twoSided({ rightShares: 200 }),
+			condition({ conditionId: "quoted", leftShares: 1_000, rightShares: 0 }),
+		]);
+		const base = input(book, { ratio: 0.02 }, { entered: false });
+		const plan = planPositionGapBook({
+			...base,
+			venues: base.venues.map((venue) =>
+				venue.conditionId === "condition-1"
+					? { ...venue, status: "unknown" as const, quotes: [] }
+					: venue,
+			),
+		});
+
+		// 0.02 × 200 = 4 shares < 2 × 5 shares (universal minimum).
+		expect(plan.markets).toContainEqual(
+			expect.objectContaining({
+				marketKey: "event-condition-1",
+				reason: "market_gate_leg_below_floor",
+				blockingTokenId: "condition-1-no",
+			}),
+		);
+		expect(
+			plan.intents.filter((intent) => intent.conditionId === "condition-1"),
+		).toEqual([]);
+		expect(plan.entries.map((entry) => entry.marketKey)).toEqual([
+			"event-quoted",
+		]);
+	});
+
+	it("adds no entry and no BUY on an unchanged tick after the entry filled", () => {
+		const book = snapshot([twoSided()]);
+		const first = planPositionGapBook(
+			input(book, { ratio: 0.02 }, { entered: false }),
+		);
+		const entry = first.entries[0];
+		if (!entry) throw new Error("expected an entry");
+		const filled = new Map(
+			first.intents.map((intent) => [intent.tokenId, intent.shares]),
+		);
+		const next = planPositionGapBook({
+			...input(book, { ratio: 0.02 }, { entered: false }),
+			enteredMarkets: [{ marketKey: entry.marketKey, ratio: entry.ratio }],
+			cohorts: entry.legs.map((leg) => ({
+				cohortId: leg.cohortId,
+				conditionId: leg.conditionId,
+				tokenId: leg.tokenId,
+				kind: "market_entry" as const,
+				allowedMirrorShares: leg.allowedMirrorShares,
+				acquiredMirrorShares: filled.get(leg.tokenId) ?? 0,
+				availableNewBuyShares:
+					leg.allowedMirrorShares - (filled.get(leg.tokenId) ?? 0),
+				targetVwap: leg.benchmarkTargetVwap,
+			})),
+			holdings: entry.legs.map((leg) => ({
+				conditionId: leg.conditionId,
+				tokenId: leg.tokenId,
+				shares: filled.get(leg.tokenId) ?? 0,
+			})),
+		});
+
+		expect(first.intents).toHaveLength(2);
+		expect(next.entries).toEqual([]);
+		expect(next.intents).toEqual([]);
+		expect(next.cancellations).toEqual([]);
+		expect(next.markets).toEqual([
+			expect.objectContaining({
+				marketKey: entry.marketKey,
+				reason: "market_followed",
+			}),
+		]);
+	});
+
 	it("never enters a market where the account already holds exposure (S14)", () => {
 		const book = snapshot([twoSided()]);
 		const base = input(book, { ratio: 0.02 }, { entered: false });

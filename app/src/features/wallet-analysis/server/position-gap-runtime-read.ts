@@ -220,6 +220,23 @@ function runtimeFromRun(
 			String(left.token_id).localeCompare(String(right.token_id)),
 	);
 
+	// story.5035: the saved plan's market-entry decisions (absent before it).
+	const marketDecisions = (
+		Array.isArray(plan.markets) ? (plan.markets as unknown[]) : []
+	).map((value) => {
+		const row = recordOf(value) ?? {};
+		return {
+			market_key: row.marketKey,
+			condition_ids: row.conditionIds,
+			reason: row.reason,
+			ratio: numberOf(row.ratio),
+			leg_count: numberOf(row.legCount),
+			entry_need_usdc:
+				row.entryNeedUsdc === null ? null : numberOf(row.entryNeedUsdc),
+			blocking_token_id: row.blockingTokenId,
+		};
+	});
+
 	const savedSleeve = numberOf(plan.sleeveBudgetUsdc);
 	const sleeve =
 		savedSleeve && savedSleeve > 0 ? savedSleeve : numberOf(run.budgetUsdc);
@@ -330,6 +347,8 @@ function runtimeFromRun(
 		position_count: positions.length,
 		positions_truncated: positions.length > MAX_POSITIONS,
 		positions: positions.slice(0, MAX_POSITIONS),
+		market_decisions_truncated: marketDecisions.length > MAX_POSITIONS,
+		market_decisions: marketDecisions.slice(0, MAX_POSITIONS),
 	});
 	return parsed.success
 		? parsed.data

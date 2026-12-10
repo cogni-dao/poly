@@ -28,7 +28,7 @@
  */
 
 import { allocatePositionGapLots } from "./allocator";
-import { marketEntryCohortKey } from "./market-entry";
+import { entryLegClearsFloor, marketEntryCohortKey } from "./market-entry";
 import type {
 	PositionGapBookInputV1,
 	PositionGapBookPlanV1,
@@ -459,8 +459,8 @@ export function planPositionGapBook(
 
 /**
  * The entry gate for one market not yet entered. Precedence when several
- * facts fail: prior holding, then missing or stale facts, then a leg below
- * the floor. Cash is checked by the caller, in entry order.
+ * facts fail: prior holding, then a leg below the shared entry floor, then
+ * missing or stale facts. Cash is checked by the caller, in entry order.
  */
 function evaluateGate(params: {
 	legs: readonly PositionGapTargetLegV1[];
@@ -484,44 +484,49 @@ function evaluateGate(params: {
 	let entryNeedUsdc = 0;
 	for (const leg of legs) {
 		const vwap = leg.averagePrice;
-		const venue = venues.get(leg.conditionId);
-		const quote = venue?.quotes.find((entry) => entry.tokenId === leg.tokenId);
-		if (
-			!Number.isFinite(vwap) ||
-			vwap <= 0 ||
-			vwap >= 1 ||
-			venue?.status !== "accepting_orders" ||
-			quote === undefined ||
-			!validQuote(quote) ||
-			quote.observedAtMs > nowMs ||
-			nowMs - quote.observedAtMs > POSITION_GAP_ENTRY_QUOTE_MAX_AGE_MS
-		) {
+		if (!Number.isFinite(vwap) || vwap <= 0 || vwap >= 1) {
 			pendingTokenId ??= leg.tokenId;
 			continue;
 		}
-		const floorShares = Math.max(
-			quote.minOrderShares,
-			quote.minOrderUsdc / vwap,
-			POSITION_GAP_MIN_BUY_NOTIONAL_USDC / vwap,
-		);
-		const mirrorShares = ratio * leg.shares;
-		if (mirrorShares + POSITION_GAP_EPSILON < floorMultiple * floorShares) {
+		const venue = venues.get(leg.conditionId);
+		const quote = venue?.quotes.find((entry) => entry.tokenId === leg.tokenId);
+		const usableQuote = quote !== undefined && validQuote(quote) ? quote : null;
+		// The floor test needs no fresh quote: the universal floor is known, and
+		// any valid quote (even a stale one) can only raise it. So a sub-floor
+		// market is refused as such, not left pending on a quote never read.
+		if (
+			!entryLegClearsFloor({
+				ratio,
+				targetShares: leg.shares,
+				vwap,
+				floorMultiple,
+				quote: usableQuote,
+			})
+		) {
 			belowFloorTokenId ??= leg.tokenId;
 		}
-		entryNeedUsdc += mirrorShares * vwap;
+		if (
+			venue?.status !== "accepting_orders" ||
+			usableQuote === null ||
+			usableQuote.observedAtMs > nowMs ||
+			nowMs - usableQuote.observedAtMs > POSITION_GAP_ENTRY_QUOTE_MAX_AGE_MS
+		) {
+			pendingTokenId ??= leg.tokenId;
+		}
+		entryNeedUsdc += ratio * leg.shares * vwap;
+	}
+	if (belowFloorTokenId !== null) {
+		return {
+			reason: "market_gate_leg_below_floor",
+			entryNeedUsdc: pendingTokenId === null ? entryNeedUsdc : null,
+			blockingTokenId: belowFloorTokenId,
+		};
 	}
 	if (pendingTokenId !== null) {
 		return {
 			reason: "market_gate_pending",
 			entryNeedUsdc: null,
 			blockingTokenId: pendingTokenId,
-		};
-	}
-	if (belowFloorTokenId !== null) {
-		return {
-			reason: "market_gate_leg_below_floor",
-			entryNeedUsdc,
-			blockingTokenId: belowFloorTokenId,
 		};
 	}
 	return { reason: null, entryNeedUsdc, blockingTokenId: null };

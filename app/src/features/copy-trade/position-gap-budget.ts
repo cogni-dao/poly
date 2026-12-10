@@ -96,19 +96,27 @@ export function effectivePositionGapBudget(params: {
 
 /**
  * story.5035 (`position-gap-v3/market-entry-v1`): the Position-gap actor no
- * longer prorates a budget. Its only remaining capital-config check is this
- * one: exactly one Position-gap target per account (holdings are not yet
- * attributable per target) and a configured positive ratio `k`.
+ * longer prorates a budget. Its only remaining assignment checks: a configured
+ * positive ratio `k` (else `invalid_ratio`) and exactly one Position-gap target
+ * per account, because holdings are not yet attributable per target (else
+ * `invalid_budget_group`). Returns null when the assignment may trade.
  */
-export function positionGapAssignmentValid(params: {
+export function positionGapAssignmentFault(params: {
 	ratio: number | null;
 	group: PositionGapBudgetGroup;
-}): boolean {
-	return (
-		params.ratio !== null &&
-		Number.isFinite(params.ratio) &&
-		params.ratio > 0 &&
-		Number.isInteger(params.group.positionGapTargetCount) &&
-		params.group.positionGapTargetCount === 1
-	);
+}): "invalid_ratio" | "invalid_budget_group" | null {
+	if (
+		params.ratio === null ||
+		!Number.isFinite(params.ratio) ||
+		params.ratio <= 0
+	) {
+		return "invalid_ratio";
+	}
+	if (
+		!Number.isInteger(params.group.positionGapTargetCount) ||
+		params.group.positionGapTargetCount !== 1
+	) {
+		return "invalid_budget_group";
+	}
+	return null;
 }

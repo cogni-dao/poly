@@ -840,7 +840,6 @@ describe("buildPositionGapBuyIntent", () => {
 				releaseTerminalExposure: vi.fn(async () => undefined),
 				loadLastSnapshot: vi.fn(async () => snapshot),
 				loadCohorts: vi.fn(async () => []),
-				previousBudgetUsdc: vi.fn(async () => 10),
 				activeReservationTotals: vi.fn(async () => ({
 					budgetUsdc: 0,
 					cashGuardAtomicForAccount: 0n,
@@ -960,7 +959,6 @@ describe("buildPositionGapBuyIntent", () => {
 				releaseTerminalExposure: vi.fn(async () => undefined),
 				loadLastSnapshot,
 				loadCohorts: vi.fn(async () => []),
-				previousBudgetUsdc: vi.fn(async () => 10),
 				activeReservationTotals: vi.fn(async () => ({
 					budgetUsdc: 0,
 					cashGuardAtomicForAccount: 0n,
@@ -1263,5 +1261,243 @@ describe("buildPositionGapBuyIntent", () => {
 			expect(loggerError).toHaveBeenCalledTimes(1);
 			expect(timeouts).toHaveLength(1);
 		});
+	});
+});
+
+describe("position-gap actor market entry (story.5035)", () => {
+	const marketSnapshot: TargetBookSnapshotV1 = {
+		...snapshot,
+		snapshotId: "snapshot-entry",
+		expiresAtMs: Date.parse("2026-10-08T00:10:00.000Z"),
+		refreshStats: { ...snapshot.refreshStats, conditionCount: 1 },
+		conditions: [
+			{
+				conditionId: "condition-entry",
+				eventSlug: "event-entry",
+				status: "OPEN",
+				redeemable: false,
+				endDate: null,
+				negativeRisk: false,
+				tokens: [
+					{
+						tokenId: "entry-yes",
+						oppositeTokenId: "entry-no",
+						outcomeIndex: 0,
+						shares: 1_000,
+						markPrice: 0.5,
+						averagePrice: 0.5,
+					},
+					{
+						tokenId: "entry-no",
+						oppositeTokenId: "entry-yes",
+						outcomeIndex: 1,
+						shares: 0,
+						markPrice: 0.5,
+						averagePrice: 0.5,
+					},
+				],
+			},
+		],
+	};
+
+	it("records the entry with its BUYs in one saved plan, logs each market decision once per change, and adds nothing on an unchanged tick", async () => {
+		const calls: string[] = [];
+		const savedPlans: Array<{
+			cohortCreations: Array<Record<string, unknown>>;
+			buys: Array<{ cohortKey: string }>;
+		}> = [];
+		let durableCohorts: unknown[] = [];
+		const persistPlan = vi.fn(async (input: (typeof savedPlans)[number]) => {
+			calls.push("persistPlan");
+			savedPlans.push(input);
+			// The store committed the entry rows; this test reserves no BUY, so
+			// nothing reaches the venue.
+			durableCohorts = [
+				...durableCohorts,
+				...input.cohortCreations.map((creation) => ({
+					id: creation.cohortKey,
+					cohortKey: creation.cohortKey,
+					sourceKind: creation.sourceKind,
+					conditionId: creation.conditionId,
+					tokenId: creation.tokenId,
+					marketId: creation.marketId,
+					outcome: creation.outcome,
+					targetDeltaShares: creation.targetDeltaShares,
+					scaleAtCreation: creation.scaleAtCreation,
+					allowedMirrorShares: creation.allowedMirrorShares,
+					benchmarkTargetVwap: creation.benchmarkTargetVwap,
+					acquiredShares: creation.allowedMirrorShares,
+					openOrderShares: 0,
+					remainingShares: 0,
+					createdAtMs: creation.createdAtMs,
+					marketKey: (creation.provenance as { market_key: string }).market_key,
+				})),
+			];
+			return {
+				runId: `run-${savedPlans.length}`,
+				buys: [],
+				cancellations: [],
+			};
+		});
+		const placeBuy = vi.fn(async () => {
+			calls.push("placeBuy");
+			throw new Error("no placement expected");
+		});
+		const info = vi.fn();
+		const logger = {
+			debug: vi.fn(),
+			info,
+			warn: vi.fn(),
+			error: vi.fn(),
+			child() {
+				return this;
+			},
+		};
+		const emptyRuntime = {
+			cohorts: [],
+			openBuyOrders: [],
+			activeBuys: [],
+			provisionalFilledHoldings: [],
+		};
+		const handle = startPositionGapActor({
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			targetRowId: "target-row",
+			isAssignmentCurrent: vi.fn(async () => true),
+			scope: {
+				billingAccountId: "billing-account",
+				createdByUserId: "user",
+				targetId: "wallet-derived-target",
+			},
+			targetWallet: "0x1111111111111111111111111111111111111111",
+			configRevision: "revision",
+			ratio: 0.02,
+			positionGapBudgetGroup: {
+				positionGapTargetCount: 1,
+				explicitBudgetTotalUsdc: 0,
+				automaticTargetCount: 1,
+				unbudgetedTargetCount: 0,
+			},
+			source: { fetchSince: vi.fn() },
+			refresh: {
+				refreshFull: vi.fn(async () => ({
+					published: true,
+					snapshot: marketSnapshot,
+				})),
+				readFresh: vi.fn(() => marketSnapshot),
+			} as never,
+			store: {
+				recoverSubmittingAsAmbiguous: vi.fn(async () => 0),
+				recoverKnownRejectedAmbiguities: vi.fn(async () => []),
+				repairTargetWalletLineage: vi.fn(async () => undefined),
+				loadPlannerState: vi.fn(async () => emptyRuntime),
+				loadOrderBindings: vi.fn(async () => new Map()),
+				reconcileLedgerTerminals: vi.fn(async () => 0),
+				releaseTerminalExposure: vi.fn(async () => undefined),
+				loadLastSnapshot: vi.fn(async () => marketSnapshot),
+				loadCohorts: vi.fn(async () => durableCohorts),
+				activeReservationTotals: vi.fn(async () => ({
+					budgetUsdc: 0,
+					cashGuardAtomicForAccount: 0n,
+				})),
+				loadConfirmedCapacity: vi.fn(async () => ({
+					dailyHeadroomUsdc: 100,
+					perOrderUsdc: 100,
+					remainingIntentCount: 8,
+				})),
+				loadAccountBuyExposure: vi.fn(async () => []),
+				persistPlan,
+				finishRun: vi.fn(async () => undefined),
+			} as never,
+			ledger: {
+				forTenant: vi.fn(() => ({ recordDecision: vi.fn() })),
+			} as never,
+			getExecutionMode: vi.fn(async () => "paper" as const),
+			executionForMode: () =>
+				({
+					placeBuy,
+					getMarketConstraints: vi.fn(async () => ({
+						minShares: 5,
+						minUsdcNotional: 1,
+						tickSize: 0.01,
+					})),
+					listOpenOrders: vi.fn(async () => []),
+				}) as never,
+			fillEvidence: {} as never,
+			getWalletCashUsdc: vi.fn(async () => 100),
+			getTargetCashUsdc: vi.fn(async () => ({
+				pusdUsdc: 0,
+				usdcEUsdc: 0,
+				observedBlock: 1,
+			})),
+			getAuthoritativeHoldings: vi.fn(async () => ({
+				holdings: [
+					{ conditionId: "condition-entry", tokenId: "entry-yes", shares: 0 },
+					{ conditionId: "condition-entry", tokenId: "entry-no", shares: 0 },
+				],
+				tokenAliases: [
+					{
+						conditionId: "condition-entry",
+						sourceTokenId: "entry-yes",
+						canonicalTokenId: "entry-yes",
+					},
+					{
+						conditionId: "condition-entry",
+						sourceTokenId: "entry-no",
+						canonicalTokenId: "entry-no",
+					},
+				],
+				observedBlock: 1,
+			})),
+			publishTargetSnapshot: vi.fn(async () => ({
+				applied: true,
+				positions: 1,
+				snapshotId: "snapshot-entry",
+			})),
+			logger,
+			now: () => Date.parse("2026-10-08T00:00:01.000Z"),
+			setInterval: vi.fn(() => 1 as never),
+			clearInterval: vi.fn(),
+		});
+		const marketLogs = () =>
+			info.mock.calls
+				.map(([fields]) => fields as { event?: string; reason?: string })
+				.filter(
+					(fields) => fields.event === "poly.position_gap.market_decision",
+				)
+				.map((fields) => fields.reason);
+
+		await vi.waitFor(() => expect(persistPlan).toHaveBeenCalledTimes(1));
+		const [entryPlan] = savedPlans;
+		const entryKeys = (entryPlan?.cohortCreations ?? [])
+			.filter((creation) => creation.sourceKind === "market_entry")
+			.map((creation) => creation.cohortKey);
+		// The entry rows travel in the same saved plan (one run transaction) as the
+		// BUYs that spend them; nothing is placed before the store commits.
+		expect(entryKeys).toHaveLength(1);
+		expect(
+			(
+				(entryPlan as unknown as { plan: { intents: { cohortId: string }[] } })
+					.plan.intents ?? []
+			).map((intent) => intent.cohortId),
+		).toEqual(entryKeys);
+		expect(calls).toEqual(["persistPlan"]);
+		expect(marketLogs()).toEqual(["market_entered"]);
+
+		handle.wake("config");
+		await vi.waitFor(() => expect(persistPlan).toHaveBeenCalledTimes(2));
+		handle.wake("config");
+		await vi.waitFor(() => expect(persistPlan).toHaveBeenCalledTimes(3));
+
+		// The entered (and here fully acquired) market is followed: no second
+		// entry row, no new BUY, and one more log line only for the change.
+		for (const later of savedPlans.slice(1)) {
+			expect(later.cohortCreations).toEqual([]);
+			expect(
+				(later as unknown as { plan: { intents: unknown[] } }).plan.intents,
+			).toEqual([]);
+		}
+		expect(marketLogs()).toEqual(["market_entered", "market_followed"]);
+		expect(placeBuy).not.toHaveBeenCalled();
+		await handle.stop();
 	});
 });

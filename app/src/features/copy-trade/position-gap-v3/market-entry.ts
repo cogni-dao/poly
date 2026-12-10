@@ -24,8 +24,47 @@ import {
 	POSITION_GAP_MIN_BUY_NOTIONAL_USDC,
 } from "./model";
 
-/** Venue minimum assumed for ranking before any quote exists (5 shares, $1). */
-const DEFAULT_MIN_ORDER_SHARES = 5;
+/**
+ * Universal venue minimum (5 shares, with the $1 notional floor below). It is
+ * known without a quote; a venue quote can only raise the floor, never lower
+ * it. This keeps a below-floor refusal stable whether or not a quote exists.
+ */
+export const POSITION_GAP_UNIVERSAL_MIN_ORDER_SHARES = 5;
+
+/**
+ * The one entry floor (in shares) of a leg, shared by the planner's gate and
+ * the entry venue-read ranking: `max(5, minOrderShares, minOrderUsdc ÷ VWAP,
+ * $1 ÷ VWAP)`. Without a quote it is the universal floor. An invalid VWAP has
+ * no floor (infinite).
+ */
+export function entryLegFloorShares(
+	vwap: number,
+	quote?: Readonly<{ minOrderShares: number; minOrderUsdc: number }> | null,
+): number {
+	if (!Number.isFinite(vwap) || vwap <= 0 || vwap >= 1) {
+		return Number.POSITIVE_INFINITY;
+	}
+	return Math.max(
+		POSITION_GAP_UNIVERSAL_MIN_ORDER_SHARES,
+		quote?.minOrderShares ?? 0,
+		(quote?.minOrderUsdc ?? 0) / vwap,
+		POSITION_GAP_MIN_BUY_NOTIONAL_USDC / vwap,
+	);
+}
+
+/** True when `ratio × targetShares` holds at least `floorMultiple` floors. */
+export function entryLegClearsFloor(params: {
+	ratio: number;
+	targetShares: number;
+	vwap: number;
+	floorMultiple: number;
+	quote?: Readonly<{ minOrderShares: number; minOrderUsdc: number }> | null;
+}): boolean {
+	return (
+		params.ratio * params.targetShares + POSITION_GAP_EPSILON >=
+		params.floorMultiple * entryLegFloorShares(params.vwap, params.quote)
+	);
+}
 
 /** Durable `market_entry` cohort key for one leg of an entered market. */
 export function marketEntryCohortKey(
@@ -44,8 +83,8 @@ export function marketEntryCohortKey(
 
 /**
  * Rank candidate markets for entry floor reads. A candidate is not entered,
- * has an event slug, holds no prior exposure, and passes the gate at the
- * floor (a known quote's floor, else 5 shares and $1). A market whose
+ * has an event slug, holds no prior exposure, and clears the shared entry
+ * floor (`entryLegFloorShares`, with a cached quote when known). A market whose
  * catch-up cost exceeds the entry headroom is skipped: it cannot enter, so it
  * must not starve the read budget. Rank by catch-up cost
  * `ratio × Σ shares × VWAP` (smallest first, the planner's entry order), then
@@ -91,18 +130,14 @@ export function selectEntryVenueReads(input: {
 			if (token.shares <= POSITION_GAP_EPSILON) continue;
 			const vwap = token.averagePrice;
 			const mirrorShares = input.ratio * token.shares;
-			const known = input.knownFloors?.get(token.tokenId);
-			const floorShares =
-				Number.isFinite(vwap) && vwap > 0 && vwap < 1
-					? Math.max(
-							known?.minOrderShares ?? DEFAULT_MIN_ORDER_SHARES,
-							(known?.minOrderUsdc ?? 0) / vwap,
-							POSITION_GAP_MIN_BUY_NOTIONAL_USDC / vwap,
-						)
-					: Number.POSITIVE_INFINITY;
 			if (
-				mirrorShares + POSITION_GAP_EPSILON <
-				input.marketGateFloorMultiple * floorShares
+				!entryLegClearsFloor({
+					ratio: input.ratio,
+					targetShares: token.shares,
+					vwap,
+					floorMultiple: input.marketGateFloorMultiple,
+					quote: input.knownFloors?.get(token.tokenId) ?? null,
+				})
 			) {
 				market.eligible = false;
 			}
