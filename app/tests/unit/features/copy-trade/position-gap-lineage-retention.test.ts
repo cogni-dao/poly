@@ -17,6 +17,9 @@
  *   - DEADLINE_STOPS_TICK: a tick past its deadline stops and reports `hit_deadline`.
  *   - UNIT_FAILURE_IS_CONTAINED: a failed target does not stop other targets; 23503 is a skip.
  *   - DRY_RUN_DELETES_NOTHING: dry_run never calls a prune method and logs the numbers.
+ *   - WINDOW_CHECK_IS_A_WALK: a delete tick deletes first, then advances the window-check walk;
+ *     only a complete walk sets `poly_db_retention_eligible_over_7d` and
+ *     `poly_db_retention_walk_completed_seconds` (task.1791071055, the five proof cases).
  * Side-effects: none
  * Links: src/features/copy-trade/position-gap-lineage-retention.ts,
  *   src/bootstrap/jobs/position-gap-lineage-retention.job.ts, task.1791071028
@@ -31,6 +34,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	LINEAGE_RETENTION_FIRST_RUN_DELAY_MS,
 	LINEAGE_RETENTION_POLL_MS,
+	publishRetentionWindowCheck,
 	startPositionGapLineageRetentionJob,
 } from "@/bootstrap/jobs/position-gap-lineage-retention.job";
 import {
@@ -59,8 +63,13 @@ import {
 	SAMPLE_CURSOR_RESET_MS,
 	SNAPSHOT_BATCH_LIMIT,
 	SNAPSHOTS_PER_TICK,
+	WINDOW_WALK_REFRESH_MS,
 } from "@/features/copy-trade/position-gap-lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import {
+	polyDbRetentionEligibleOver7d,
+	polyDbRetentionWalkCompletedSeconds,
+} from "@/shared/observability/server/metrics";
 import {
 	DRY_RUN_REFRESH_MS,
 	DRY_RUN_WINDOW_ROWS,
@@ -91,6 +100,8 @@ interface FakeStoreOptions {
 	/** Window edges by `after`: the boundary the store returns (absent = last window). */
 	runWindows?: Record<string, string>;
 	snapshotWindows?: Record<string, string>;
+	/** Eligible rows over 7 days each account's snapshot window reports, or the error it throws. Read live. */
+	over7d?: Record<string, number | Error>;
 }
 
 function fakeStore(options: FakeStoreOptions = {}) {
@@ -175,20 +186,26 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			calls.push(`snapshotWindowBoundary:${after}`);
 			return options.snapshotWindows?.[after] ?? null;
 		},
-		async dryRunSnapshots(_account, after, upTo) {
+		async dryRunSnapshots(account, after, upTo) {
 			calls.push(`dryRunSnapshots:${after}:${upTo}`);
-			return (
-				options.dryRunSnapshots ?? {
-					groups: [],
-					keptFill: 0,
-					keptDecision: 0,
-					keptRun: 0,
-				}
-			);
+			const over = options.over7d?.[account] ?? 0;
+			if (over instanceof Error) throw over;
+			const base = options.dryRunSnapshots ?? {
+				groups: [],
+				keptFill: 0,
+				keptDecision: 0,
+				keptRun: 0,
+				eligibleOver7d: 0,
+			};
+			return options.over7d ? { ...base, eligibleOver7d: over } : base;
 		},
 		async maxWalSize() {
 			calls.push("maxWalSize");
 			return "1GB";
+		},
+		async currentDatabase() {
+			calls.push("currentDatabase");
+			return "poly";
 		},
 	};
 	return { store, calls, afters };
@@ -593,6 +610,7 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		keptFill: 5,
 		keptDecision: 6,
 		keptRun: 7,
+		eligibleOver7d: 0,
 	};
 
 	it("dry run deletes nothing and totals exact rows, bytes, hourly keep and kept reasons", async () => {
@@ -755,6 +773,7 @@ describe("runPositionGapLineageRetentionTick events", () => {
 				keptFill: 1,
 				keptDecision: 2,
 				keptRun: 3,
+				eligibleOver7d: 0,
 			},
 		});
 		const { logger, records } = fakeLogger();
@@ -829,6 +848,232 @@ describe("runPositionGapLineageRetentionTick events", () => {
 		);
 		expect(failed?.level).toBe("warn");
 		expect(failed?.obj).toMatchObject({ code: "57014", failures: 1 });
+	});
+});
+
+describe("window check (task.1791071055)", () => {
+	const T0 = Date.UTC(2026, 11, 10, 12);
+	const timeout = () => Object.assign(new Error("canceling statement"), { code: "57014" });
+
+	beforeEach(() => {
+		polyDbRetentionEligibleOver7d.reset();
+		polyDbRetentionWalkCompletedSeconds.reset();
+	});
+
+	async function gauges() {
+		const [over] = (await polyDbRetentionEligibleOver7d.get()).values;
+		const [done] = (await polyDbRetentionWalkCompletedSeconds.get()).values;
+		return { over: over?.value, done: done?.value, labels: over?.labels };
+	}
+
+	/** One delete tick at a fixed clock, then the job's gauge step. */
+	async function tick(
+		store: LineageRetentionStore,
+		windowWalk: ReturnType<typeof newDryRunWalk>,
+		at: number,
+	) {
+		const { logger, records } = fakeLogger();
+		const result = await runPositionGapLineageRetentionTick({
+			store,
+			mode: "delete",
+			logger,
+			windowWalk,
+			now: () => at,
+			yieldToEventLoop: noYield,
+		});
+		const published = publishRetentionWindowCheck(result, "poly");
+		return { result, records, published };
+	}
+
+	it("an old skipped hour while recent deletes succeed: the walk still counts the old row", async () => {
+		const { store, calls } = fakeStore({
+			snapshotBacklog: { "acct-a": 120 },
+			over7d: { "acct-a": 3 },
+		});
+		const { result, records, published } = await tick(store, newDryRunWalk(), T0);
+		expect(result.snapshotsDeleted).toBe(120);
+		expect(result.windowWalk).toMatchObject({ complete: true, eligibleOver7d: 3 });
+		expect(result.windowWalkCompletedAtMs).toBe(T0);
+		// Deletes first, then the walk.
+		expect(calls.lastIndexOf("pruneSampleHour:acct-a:50")).toBeLessThan(
+			calls.findIndex((c) => c.startsWith("snapshotWindowBoundary")),
+		);
+		expect(published).toBe(true);
+		expect(await gauges()).toEqual({ over: 3, done: T0 / 1000, labels: { database: "poly" } });
+		const pruned = records.find((r) => r.obj.event === "poly.db_retention.pruned");
+		expect(pruned?.obj.window_walk).toMatchObject({
+			complete: true,
+			completed_this_tick: true,
+			eligible_over_7d: 3,
+		});
+	});
+
+	it("the same skipped hour behind a failing window: the walk is incomplete and nothing exports 0", async () => {
+		const { store } = fakeStore({
+			snapshotBacklog: { "acct-a": 120 },
+			over7d: { "acct-a": timeout() },
+		});
+		const { result, records, published } = await tick(store, newDryRunWalk(), T0);
+		expect(result.snapshotsDeleted).toBe(120);
+		expect(result.windowWalk?.complete).toBe(false);
+		expect(result.windowWalkCompletedAtMs).toBeNull();
+		expect(published).toBe(false);
+		expect(await gauges()).toEqual({ over: undefined, done: undefined, labels: undefined });
+		const pruned = records.find((r) => r.obj.event === "poly.db_retention.pruned");
+		expect(pruned?.obj.window_walk).toMatchObject({ complete: false, eligible_over_7d: null });
+	});
+
+	it("old eligible rows in another account are counted", async () => {
+		const { store } = fakeStore({
+			accounts: ["acct-a", "acct-b"],
+			snapshotBacklog: { "acct-a": 30 },
+			over7d: { "acct-b": 5 },
+		});
+		const { result } = await tick(store, newDryRunWalk(), T0);
+		expect(result.snapshotsDeleted).toBe(30);
+		expect(result.windowWalk).toMatchObject({
+			complete: true,
+			unitsTotal: 2,
+			eligibleOver7d: 5,
+		});
+		expect((await gauges()).over).toBe(5);
+	});
+
+	it("no deletes after a healthy walk: the gauges stay as they were until the next complete walk", async () => {
+		const over7d: Record<string, number | Error> = { "acct-a": 0 };
+		const { store } = fakeStore({ over7d });
+		const walk = newDryRunWalk();
+		await tick(store, walk, T0);
+		expect(await gauges()).toMatchObject({ over: 0, done: T0 / 1000 });
+
+		// Within 24 hours the walk is not redone; a tick with no deletes changes nothing.
+		over7d["acct-a"] = 9;
+		const quiet = await tick(store, walk, T0 + LINEAGE_RETENTION_POLL_MS);
+		expect(quiet.result.snapshotsDeleted).toBe(0);
+		expect(quiet.result.windowWalk).toBeNull();
+		expect(quiet.published).toBe(false);
+		expect(await gauges()).toMatchObject({ over: 0, done: T0 / 1000 });
+
+		// After 24 hours the walk restarts; an incomplete restart leaves the gauges alone.
+		over7d["acct-a"] = timeout();
+		const T1 = T0 + WINDOW_WALK_REFRESH_MS;
+		const failing = await tick(store, walk, T1);
+		expect(failing.result.windowWalk?.complete).toBe(false);
+		expect(await gauges()).toMatchObject({ over: 0, done: T0 / 1000 });
+
+		// The next complete walk replaces both.
+		over7d["acct-a"] = 9;
+		const T2 = T1 + LINEAGE_RETENTION_POLL_MS;
+		const done = await tick(store, walk, T2);
+		expect(done.result.windowWalkCompletedAtMs).toBe(T2);
+		expect(await gauges()).toMatchObject({ over: 9, done: T2 / 1000 });
+	});
+
+	it("a complete walk over an empty eligible set sets 0 and the completion time", async () => {
+		const { store } = fakeStore();
+		const { result, published } = await tick(store, newDryRunWalk(), T0);
+		expect(result.snapshotsDeleted).toBe(0);
+		expect(result.windowWalk).toMatchObject({ complete: true, eligibleOver7d: 0 });
+		expect(published).toBe(true);
+		expect(await gauges()).toEqual({ over: 0, done: T0 / 1000, labels: { database: "poly" } });
+	});
+
+	it("normal draining control: the tick deletes to its cap and the walk reads no backlog", async () => {
+		const { store } = fakeStore({
+			snapshotBacklog: { "acct-a": 5_000 },
+			runBacklog: { t1: 700 },
+		});
+		const { result } = await tick(store, newDryRunWalk(), T0);
+		expect(result.snapshotsDeleted).toBe(SNAPSHOTS_PER_TICK);
+		expect(result.runsDeleted).toBe(700);
+		expect(result.hitDeadline).toBe(false);
+		expect(result.windowWalk).toMatchObject({ complete: true, eligibleOver7d: 0 });
+		expect(await gauges()).toMatchObject({ over: 0, done: T0 / 1000 });
+	});
+
+	it("a boundary query that crosses the deadline starts no count; the next tick resumes from the same position", async () => {
+		const { store, calls } = fakeStore({
+			snapshotWindows: { "-infinity": "edge-1" },
+			over7d: { "acct-a": 2 },
+		});
+		let clock = T0;
+		// The first boundary query starts at 19s into the tick and ends 4.9s later, past the 20s deadline.
+		const boundary = store.snapshotWindowBoundary;
+		let slowOnce = true;
+		store.snapshotWindowBoundary = async (...args) => {
+			if (slowOnce) {
+				slowOnce = false;
+				clock = T0 + 19_000;
+				const edge = await boundary(...args);
+				clock += 4_900;
+				return edge;
+			}
+			return boundary(...args);
+		};
+		const walk = newDryRunWalk();
+		const run = async () => {
+			const { logger } = fakeLogger();
+			const result = await runPositionGapLineageRetentionTick({
+				store,
+				mode: "delete",
+				logger,
+				windowWalk: walk,
+				now: () => clock,
+				yieldToEventLoop: noYield,
+			});
+			return { result, published: publishRetentionWindowCheck(result, "poly") };
+		};
+
+		const first = await run();
+		expect(clock - T0).toBeGreaterThan(RETENTION_TICK_DEADLINE_MS);
+		expect(calls.filter((c) => c.startsWith("snapshotWindowBoundary"))).toEqual([
+			"snapshotWindowBoundary:-infinity",
+		]);
+		// No count started after the deadline, and nothing moved.
+		expect(calls.some((c) => c.startsWith("dryRunSnapshots"))).toBe(false);
+		expect(first.result.hitDeadline).toBe(false);
+		expect(first.result.windowWalk).toMatchObject({
+			complete: false,
+			windows: 0,
+			eligibleOver7d: 0,
+		});
+		expect(walk.units?.[0]).toMatchObject({ after: "-infinity", done: false });
+		expect(first.published).toBe(false);
+		expect(await gauges()).toEqual({ over: undefined, done: undefined, labels: undefined });
+
+		// Next tick: the same window again, then the last one; each counted exactly once.
+		clock = T0 + LINEAGE_RETENTION_POLL_MS;
+		const second = await run();
+		expect(calls.filter((c) => c.startsWith("dryRunSnapshots"))).toEqual([
+			"dryRunSnapshots:-infinity:edge-1",
+			"dryRunSnapshots:edge-1:infinity",
+		]);
+		expect(second.result.windowWalk).toMatchObject({
+			complete: true,
+			windows: 2,
+			eligibleOver7d: 4,
+		});
+		expect(second.published).toBe(true);
+		expect(await gauges()).toMatchObject({ over: 4, done: (T0 + LINEAGE_RETENTION_POLL_MS) / 1000 });
+	});
+
+	it("dry_run keeps its behaviour: no window-check walk and no gauges", async () => {
+		const { store, calls } = fakeStore({ over7d: { "acct-a": 4 } });
+		const walk = newDryRunWalk();
+		const { logger } = fakeLogger();
+		const result = await runPositionGapLineageRetentionTick({
+			store,
+			mode: "dry_run",
+			logger,
+			windowWalk: walk,
+		});
+		expect(calls.some((c) => c.startsWith("prune"))).toBe(false);
+		expect(result.dryRun?.complete).toBe(true);
+		expect(result.windowWalk).toBeNull();
+		expect(result.windowWalkCompletedAtMs).toBeNull();
+		expect(walk.units).toBeNull();
+		expect(publishRetentionWindowCheck(result, "poly")).toBe(false);
+		expect(await gauges()).toEqual({ over: undefined, done: undefined, labels: undefined });
 	});
 });
 

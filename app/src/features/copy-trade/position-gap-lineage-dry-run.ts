@@ -10,6 +10,9 @@
  *   owns it). Does not delete, schedule or log.
  * Invariants:
  *   - WINDOWED: every statement covers about `rows` aged rows, so none scans the backlog.
+ *   - NO_STATEMENT_PAST_DEADLINE: `shouldStop` is checked before every statement, including
+ *     between a window's boundary query and its count. A window cut there changes no position,
+ *     total or completion, so the next tick redoes it from the same `after` (task.1791071055).
  *   - HALVE_AND_RETRY: a window that fails (statement timeout) halves its size and retries;
  *     after three failures in a row its unit stops for this tick and counts as failed. The
  *     next tick retries it from its position, and the walk is `complete` only when no unit
@@ -19,10 +22,13 @@
  *   - WHOLE_HOURS: snapshot windows end on a clock-hour edge, so distinct hour buckets add
  *     exactly across windows and any window size gives the same sample.
  *   - RESUMABLE: position and totals live in the `DryRunWalk` object, which the job keeps
- *     across 5-minute ticks. A finished walk is reused for an hour, then restarts.
+ *     across 5-minute ticks. A finished `dry_run` walk is reused for an hour, then restarts; the
+ *     delete-mode window check restarts at most once every 24 hours (the retention module).
+ *   - OVER_7D: each snapshot window also counts eligible, non-sample rows older than 7 days at
+ *     the walk's start; the summary sums them as `eligibleOver7d` (task.1791071055).
  *   - EXACT_BYTES: bytes are the sum of stored `pg_column_size` over the rows counted.
  * Side-effects: store reads only.
- * Links: bug.5103, task.1791071028, https://poly.cognidao.org/knowledge/poly-storage-retention
+ * Links: bug.5103, task.1791071028, task.1791071055, https://poly.cognidao.org/knowledge/poly-storage-retention
  * @internal
  */
 
@@ -75,6 +81,8 @@ export interface DryRunSnapshots {
 	keptDecision: number;
 	/** Aged snapshots kept because a kept run references them. */
 	keptRun: number;
+	/** Eligible, non-sample snapshots older than 7 days at the walk's start (task.1791071055). */
+	eligibleOver7d: number;
 }
 
 /** What the walk needs from the retention store. Window edges are timestamptz text. */
@@ -140,6 +148,7 @@ export interface DryRunWalk {
 	keptSnapshotsFill: number;
 	keptSnapshotsDecision: number;
 	keptSnapshotsRun: number;
+	eligibleOver7d: number;
 	groups: Map<string, DryRunGroup>;
 	perAccount: Map<string, { eligibleRows: number; eligibleBytes: number }>;
 }
@@ -160,6 +169,7 @@ export function newDryRunWalk(): DryRunWalk {
 		keptSnapshotsFill: 0,
 		keptSnapshotsDecision: 0,
 		keptSnapshotsRun: 0,
+		eligibleOver7d: 0,
 		groups: new Map(),
 		perAccount: new Map(),
 	};
@@ -252,7 +262,8 @@ function addGroups(walk: DryRunWalk, account: string, groups: DryRunGroup[]) {
 }
 
 /**
- * Take windows until every unit is done or `shouldStop` says the tick is out of time. A
+ * Take windows until every unit is done or `shouldStop` says the tick is out of time; it is
+ * checked before every statement, so no statement starts past the deadline. A
  * failed window halves and retries; a unit that fails three times in a row stops for this
  * tick, and the next tick retries it from its position.
  */
@@ -279,6 +290,8 @@ export async function advanceDryRunWalk(
 					unit.rows,
 					cutoffAt,
 				);
+				// The boundary query may have crossed the deadline: never start the count after it.
+				if (shouldStop()) return;
 				const w = await store.dryRunRuns(
 					unit.target,
 					unit.after,
@@ -301,6 +314,7 @@ export async function advanceDryRunWalk(
 					unit.rows,
 					cutoffAt,
 				);
+				if (shouldStop()) return;
 				const w = await store.dryRunSnapshots(
 					unit.billingAccountId,
 					unit.after,
@@ -311,6 +325,7 @@ export async function advanceDryRunWalk(
 				walk.keptSnapshotsFill += w.keptFill;
 				walk.keptSnapshotsDecision += w.keptDecision;
 				walk.keptSnapshotsRun += w.keptRun;
+				walk.eligibleOver7d += w.eligibleOver7d;
 				walk.windows += 1;
 				failuresInRow = 0;
 				unit.failures = 0;
@@ -354,6 +369,11 @@ export interface DryRunSummary {
 	keptSnapshotsFill: number;
 	keptSnapshotsDecision: number;
 	keptSnapshotsRun: number;
+	/**
+	 * Eligible, non-sample snapshots older than 7 days at the walk's start: the retention
+	 * backlog behind its window. Final only when `complete`.
+	 */
+	eligibleOver7d: number;
 	/** Rows delete frees: eligible rows minus the replay-sample rows. */
 	eligibleSnapshots: number;
 	/** Bytes delete frees: eligible bytes minus the replay-sample bytes. */
@@ -399,6 +419,7 @@ export function summarizeDryRunWalk(walk: DryRunWalk): DryRunSummary {
 		keptSnapshotsFill: walk.keptSnapshotsFill,
 		keptSnapshotsDecision: walk.keptSnapshotsDecision,
 		keptSnapshotsRun: walk.keptSnapshotsRun,
+		eligibleOver7d: walk.eligibleOver7d,
 		eligibleSnapshots: sum((g) => g.eligibleRows) - sum((g) => g.sampleRows),
 		eligibleSnapshotBytes:
 			sum((g) => g.eligibleBytes) - sampleBytes,

@@ -35,6 +35,8 @@ const mocks = vi.hoisted(() => ({
   heartbeatRequest: vi.fn().mockResolvedValue(undefined),
   finalizeRequest: vi.fn(),
   markRunCompleted: vi.fn().mockResolvedValue(undefined),
+  getRunByRunId: vi.fn().mockResolvedValue(null),
+  scopedRunKind: "unset" as string | undefined,
   publish: vi.fn(async (_runId: string, event: { type: string }) => {
     if (event.type === "done") throw new Error("redis unavailable");
   }),
@@ -107,13 +109,16 @@ vi.mock("@/bootstrap/graph-executor.factory", () => {
   };
   return {
     createGraphExecutor: () => executor,
-    createScopedGraphExecutor: (options: any) =>
-      mocks.integrated
+    createScopedGraphExecutor: (options: any) => {
+      mocks.scopedRunKind = options.runKind;
+      return mocks.integrated
         ? {
             runGraph: (req: any, ctx: any) => {
               return runInScope(
                 {
+                  // Mirrors runGraphWithScope: the caller is the subject; no identity falls back to another.
                   actorUserId: ctx.actorUserId,
+                  subjectUserId: ctx.actorUserId,
                   billing: options.billing,
                   usageSource: "litellm",
                   llmService: {},
@@ -122,7 +127,8 @@ vi.mock("@/bootstrap/graph-executor.factory", () => {
               );
             },
           }
-        : executor,
+        : executor;
+    },
   };
 });
 
@@ -160,6 +166,7 @@ vi.mock("@/bootstrap/container", () => ({
     },
     graphRunRepository: {
       markRunCompleted: mocks.markRunCompleted,
+      getRunByRunId: mocks.getRunByRunId,
       patchRunStateKey: vi.fn().mockResolvedValue(undefined),
     },
     accountsForUser: () => ({}),
@@ -197,6 +204,65 @@ describe("POST /api/internal/graphs/{graphId}/runs terminal publication", () => 
     vi.clearAllMocks();
     mocks.executeCount = 0;
     mocks.checkIdempotency.mockResolvedValue({ status: "new" });
+    mocks.getRunByRunId.mockResolvedValue(null);
+    mocks.scopedRunKind = "unset";
+  });
+
+  const runChat = () =>
+    POST(
+      new NextRequest(
+        "http://localhost/api/internal/graphs/langgraph:default/runs",
+        {
+          method: "POST",
+          headers: {
+            authorization: "Bearer scheduler-secret-value-1234567890",
+            "content-type": "application/json",
+            "idempotency-key": "api:kind",
+          },
+          body: JSON.stringify({
+            executionGrantId: null,
+            runId: RUN_ID,
+            input: {
+              messages: [{ role: "user", content: "hello" }],
+              modelRef: { providerKey: "platform", modelId: "test-model" },
+              actorUserId: USER_ID,
+              billingAccountId: BILLING_ID,
+              virtualKeyId: VIRTUAL_KEY_ID,
+            },
+          }),
+        },
+      ),
+      { params: Promise.resolve({ graphId: "langgraph:default" }) },
+    );
+
+  it.each(["user_immediate", "system_scheduled", "system_webhook"])(
+    "forwards the run record's kind %s into the run scope (task.0133)",
+    async (runKind) => {
+      mocks.getRunByRunId.mockResolvedValue({ runKind });
+      await runChat();
+      expect(mocks.getRunByRunId).toHaveBeenCalledWith(
+        expect.anything(),
+        RUN_ID,
+      );
+      expect(mocks.scopedRunKind).toBe(runKind);
+    },
+  );
+
+  it("an unreadable run record never fails the run: it runs with no run kind (task.0133)", async () => {
+    mocks.getRunByRunId.mockRejectedValue(new Error("ledger down"));
+    const response = await runChat();
+    expect(response.status).toBe(200);
+    expect(mocks.executeCount).toBe(1);
+    expect(mocks.scopedRunKind).toBeUndefined();
+  });
+
+  it("a missing run record or one with a null kind runs with no run kind (task.0133)", async () => {
+    for (const record of [null, { runKind: null }]) {
+      mocks.scopedRunKind = "unset";
+      mocks.getRunByRunId.mockResolvedValue(record);
+      await runChat();
+      expect(mocks.scopedRunKind).toBeUndefined();
+    }
   });
 
   it("finalizes failure when durable done publication rejects", async () => {

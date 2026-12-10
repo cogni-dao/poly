@@ -24,6 +24,8 @@
  *     startup targets begin polling without waiting 30s.
  *   - STOP_IS_TERMINAL — once `stop()` is called, an in-flight enumeration or
  *     predecessor retirement cannot launch an unowned poll.
+ *   - TARGET_START_IS_AUDIBLE (story.5037) — every started poll logs `poly.mirror.poll.target_started` with the
+ *     target row, account, wallet and config revision.
  *   - SELF_HEALING — tick errors (DB failure, factory throw) are caught, logged
  *     under `poly.mirror.targets.reconcile.tick_error`, and do not tear down
  *     the interval. The next tick reattempts enumeration from scratch.
@@ -40,12 +42,12 @@
  * @internal
  */
 
-import { EVENT_NAMES } from "@cogni/node-shared/observability/events";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type {
   CopyTradeTargetSource,
   EnumeratedTarget,
 } from "@/features/copy-trade/target-source";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 /** Stop handle returned by `startMirrorPoll`. Re-declared here to avoid the
  *  reconciler importing from the job shim (keeps module cohesion one-way). */
@@ -226,6 +228,19 @@ export function startCopyTradeReconciler(
           retirement: null,
         });
         added += 1;
+        // story.5037: one stable line per started poll, so a validator waits on the mirror rather than a timer.
+        log.info(
+          {
+            event: EVENT_NAMES.POLY_MIRROR_POLL_TARGET_STARTED,
+            key,
+            target_row_id: target.targetRowId,
+            billing_account_id: target.billingAccountId,
+            target_wallet: target.targetWallet,
+            sizing_policy_kind: target.sizingPolicyKind,
+            config_revision: target.mirrorActivatedAt.toISOString(),
+          },
+          "mirror poll started for target"
+        );
       } catch (err: unknown) {
         log.error(
           {

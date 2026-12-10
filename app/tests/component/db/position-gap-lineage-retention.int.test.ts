@@ -521,6 +521,10 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			await db.execute(row("c1", "algo-y", sql`${h1} + interval '15 minutes'`));
 			await db.execute(row("d-old", "algo-x", sql`now() - interval '100 days'`));
 			await db.execute(row("e-young", "algo-x", sql`now() - interval '10 hours'`));
+			// task.1791071055: an 8-day-old hour of algo-z holds a sample (z1) and one row past 7 days (z2).
+			const h8 = sql`date_trunc('hour', now() - interval '8 days')`;
+			await db.execute(row("z1", "algo-z", sql`${h8} + interval '5 minutes'`));
+			await db.execute(row("z2", "algo-z", sql`${h8} + interval '20 minutes'`));
 
 			const oracle = await db.execute(sql`
 				SELECT
@@ -529,7 +533,7 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 				    FILTER (WHERE created_at < now() - interval '48 hours')::bigint AS eligible_bytes,
 				  sum(pg_column_size(canonical_input) + pg_column_size(quality))
 				    FILTER (WHERE input_snapshot_id IN (${sql.join(
-							["a1", "b1", "c1"].map((id) => sql`${sha(id)}`),
+							["a1", "b1", "c1", "z1"].map((id) => sql`${sha(id)}`),
 							sql`, `,
 						)}))::bigint AS sample_bytes
 				FROM poly_algorithm_input_snapshots WHERE billing_account_id = ${hourAccount}`);
@@ -555,23 +559,25 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			}
 			for (const summary of summaries) {
 				expect(summary.complete).toBe(true);
-				expect(summary.totalSnapshots).toBe(6);
+				expect(summary.totalSnapshots).toBe(8);
 				expect(summary.totalSnapshotBytes).toBe(Number(exact.total_bytes));
-				// Five rows are old enough; the 10-hour-old row is not.
-				expect(summary.eligibleSnapshotsBeforeSample).toBe(5);
+				// Seven rows are old enough; the 10-hour-old row is not.
+				expect(summary.eligibleSnapshotsBeforeSample).toBe(7);
 				expect(summary.eligibleSnapshotBytesBeforeSample).toBe(
 					Number(exact.eligible_bytes),
 				);
-				// Samples: a1 (oldest of h1/algo-x), b1 (h2), c1 (h1/algo-y). a2 is not the oldest
-				// of its hour, and d-old is past 90 days.
-				expect(summary.sampleRows).toBe(3);
+				// Samples: a1 (oldest of h1/algo-x), b1 (h2), c1 (h1/algo-y), z1 (h8/algo-z). a2 is not
+				// the oldest of its hour, and d-old is past 90 days.
+				expect(summary.sampleRows).toBe(4);
 				expect(summary.sampleBytes).toBe(Number(exact.sample_bytes));
-				expect(summary.eligibleSnapshots).toBe(2);
+				expect(summary.eligibleSnapshots).toBe(3);
+				// Eligible non-samples older than 7 days: d-old and z2. a2 is too young; z1 is a sample.
+				expect(summary.eligibleOver7d).toBe(2);
 				expect(
 					summary.groups
 						.map((g) => `${g.algorithmId}:${g.eligibleRows}:${g.sampleRows}`)
 						.sort(),
-				).toEqual(["algo-x:4:2", "algo-y:1:1"]);
+				).toEqual(["algo-x:4:2", "algo-y:1:1", "algo-z:2:1"]);
 			}
 
 			// The walk's statement reads the TOAST pointer, never the payload. Buffer counts show it:

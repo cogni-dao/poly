@@ -82,6 +82,9 @@ export const EVENT_NAMES = {
 	WORK_ITEMS_CREATE_REFUSED: "work.items.create_refused",
 	WORK_ITEMS_PATCH_SUCCESS: "work.items.patch_success",
 	WORK_ITEMS_PATCH_REFUSED: "work.items.patch_refused",
+	// The single-item read (story.0085): one terminal event per GET from the package route core; ids, parts and codes only. The names repeat WORK_ITEM_READ_EVENTS.
+	WORK_ITEMS_GET_SUCCESS: "work.items.get_success",
+	WORK_ITEMS_GET_REFUSED: "work.items.get_refused",
 	// Work-item PR repo pin at boot (task.0122): unset or malformed leaves it unpinned; entries that are not owner/repo are ignored. Once at boot, never per request.
 	ADAPTER_WORK_ITEMS_PR_REPO_UNPINNED: "adapter.work_items.pr_repo_unpinned",
 	ADAPTER_WORK_ITEMS_PR_REPO_IGNORED: "adapter.work_items.pr_repo_ignored",
@@ -135,6 +138,9 @@ export const EVENT_NAMES = {
 		"feature.poly_research.target_positions.complete",
 	POLY_ACCOUNT_MARKET_DELTAS_COMPLETE:
 		"feature.poly_account.market_deltas.complete",
+	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
+	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
+		"feature.poly_account.copy_setup_apply.complete",
 	POLY_COPY_TRADE_ORDERS_COMPLETE: "feature.poly_copy_trade.orders.complete",
 	POLY_WALLET_REFRESH_COMPLETE: "feature.poly_wallet_refresh.complete",
 	POLY_WALLET_DASHBOARD_COMPLETE: "feature.poly_wallet_dashboard.complete",
@@ -144,6 +150,8 @@ export const EVENT_NAMES = {
 	// Push-on-wake mirror dispatch (task.5017)
 	POLY_MIRROR_ASSIGNMENT_RETIRED: "poly.mirror.assignment_retired",
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",
+	// The target reconciler started a mirror poll for one target (story.5037): validators wait on this, not on a timer.
+	POLY_MIRROR_POLL_TARGET_STARTED: "poly.mirror.poll.target_started",
 	// Chain-fed target position book (bug.5074): one line per adopted snapshot.
 	POLY_MIRROR_TARGET_BOOK_RECONCILE: "poly.mirror.target_book.reconcile",
 	POLY_WALLET_WATCH_WS_WAKE_CALLBACK_THREW:

@@ -286,6 +286,21 @@ export const polyDbRelationLastVacuumSeconds = getOrCreateGauge(
   ["database", "relation", "part"] as const
 );
 
+// task.1791071055: the retention window check. Only the retention job leader sets these, and only when its
+// resumable walk over every account completes with every window counted; a pod with no complete walk exports
+// no series. A completion older than 26 hours, or no series, reads unknown, never healthy.
+export const polyDbRetentionEligibleOver7d = getOrCreateGauge(
+  "poly_db_retention_eligible_over_7d",
+  "Eligible, non-sample lineage snapshots older than 7 days, counted by the last complete retention window-check walk",
+  ["database"] as const
+);
+
+export const polyDbRetentionWalkCompletedSeconds = getOrCreateGauge(
+  "poly_db_retention_walk_completed_seconds",
+  "Unix seconds when the last complete retention window-check walk finished",
+  ["database"] as const
+);
+
 // =============================================================================
 // BYO-AI Auth Metrics (alertable — critical auth path)
 // =============================================================================

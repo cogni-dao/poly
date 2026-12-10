@@ -78,6 +78,7 @@ function store(options: {
 					keptFill: 1,
 					keptDecision: 2,
 					keptRun: 3,
+					eligibleOver7d: 1,
 				};
 			},
 		},
@@ -107,6 +108,8 @@ describe("dry-run walk", () => {
 			keptSnapshotsFill: 3,
 			keptSnapshotsDecision: 6,
 			keptSnapshotsRun: 9,
+			// One eligible row over 7 days per window, summed across the three windows.
+			eligibleOver7d: 3,
 		});
 		expect(summary.perAccount).toEqual([
 			{ billingAccountId: "acct", eligibleSnapshots: 27, eligibleBytes: 2_970 },
@@ -123,10 +126,10 @@ describe("dry-run walk", () => {
 		const stepped = newDryRunWalk();
 		startDryRunWalk(stepped, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0, CUTOFF);
 		const s = store({ edges }).store;
-		let budget = 1;
+		let budget = 2;
 		let ticks = 0;
 		while (!isWalkDone(stepped) && ticks < 20) {
-			budget = 1; // one window per tick
+			budget = 2; // one window per tick: a boundary and a count, each checked
 			await advanceDryRunWalk(s, stepped, () => budget-- <= 0);
 			ticks += 1;
 		}

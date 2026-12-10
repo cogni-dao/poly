@@ -15,8 +15,18 @@
  *     (`retentionModeFor`); there is no env switch to flip it.
  *   - TICK_IS_SELF_HEALING: ticks never overlap and never throw; the service logs failures.
  *   - TIMERS_UNREFD: neither timer keeps the process alive.
- * Side-effects: starts timers; Postgres DELETEs through the injected service database.
- * Links: task.1791071028, story.5034, src/features/copy-trade/position-gap-lineage-retention.ts
+ *   - WINDOW_CHECK_GAUGES: in delete mode the job keeps a window-check walk across ticks
+ *     (restarted at most once every 24 hours). Only on the tick that walk completes with every
+ *     window counted does it set `poly_db_retention_eligible_over_7d{database}` (the count) and
+ *     `poly_db_retention_walk_completed_seconds{database}` (the finish time). An incomplete walk,
+ *     a failed unit and every dry-run tick leave both unchanged, so nothing exports 0 before the
+ *     first complete walk. The `database` label is `current_database()`, read once, like the
+ *     storage gauges (task.1791071055).
+ * Side-effects: starts timers; Postgres DELETEs through the injected service database; sets
+ *   two process-local gauges.
+ * Links: task.1791071028, task.1791071055, story.5034,
+ *   src/features/copy-trade/position-gap-lineage-retention.ts,
+ *   https://poly.cognidao.org/knowledge/poly-storage-retention
  * @internal
  */
 
@@ -24,17 +34,51 @@ import type { Database } from "@cogni/db-client";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
 	createLineageRetentionStore,
+	type LineageRetentionResult,
 	newDryRunWalk,
 	newSampleCursors,
 	type RetentionMode,
+	retentionErrorCode,
 	runPositionGapLineageRetentionTick,
 } from "@/features/copy-trade/position-gap-lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import {
+	polyDbRetentionEligibleOver7d,
+	polyDbRetentionWalkCompletedSeconds,
+} from "@/shared/observability/server/metrics";
 
 export const LINEAGE_RETENTION_POLL_MS = 5 * 60 * 1000;
 export const LINEAGE_RETENTION_FIRST_RUN_DELAY_MS = 3 * 60 * 1000;
 
 export type PositionGapLineageRetentionJobStopFn = () => void;
+
+/**
+ * Set the window-check gauges from a tick result. Returns false, and leaves both gauges as they
+ * were, unless this delete tick completed the walk with every window counted.
+ */
+export function publishRetentionWindowCheck(
+	result: Pick<
+		LineageRetentionResult,
+		"mode" | "windowWalk" | "windowWalkCompletedAtMs"
+	>,
+	database: string,
+): boolean {
+	const walk = result.windowWalk;
+	if (
+		result.mode !== "delete" ||
+		result.windowWalkCompletedAtMs === null ||
+		walk === null ||
+		!walk.complete ||
+		walk.failedUnits > 0
+	) {
+		return false;
+	}
+	polyDbRetentionEligibleOver7d.labels({ database }).set(walk.eligibleOver7d);
+	polyDbRetentionWalkCompletedSeconds
+		.labels({ database })
+		.set(result.windowWalkCompletedAtMs / 1000);
+	return true;
+}
 
 export interface PositionGapLineageRetentionJobDeps {
 	db: Database;
@@ -58,6 +102,10 @@ export function startPositionGapLineageRetentionJob(
 	const dryRunWalk = newDryRunWalk();
 	// The delete mode's per-account hour cursors; they reset daily and at restart (task.1791071033).
 	const sampleCursors = newSampleCursors(Date.now());
+	// The delete mode's window-check walk; it restarts at most once a day (task.1791071055).
+	const windowWalk = newDryRunWalk();
+	// The gauges' `database` label, read on the first completed window check.
+	let database: string | null = null;
 	let running = false;
 	let interval: ReturnType<typeof setInterval> | undefined;
 
@@ -74,13 +122,30 @@ export function startPositionGapLineageRetentionJob(
 		if (running) return;
 		running = true;
 		try {
-			await runPositionGapLineageRetentionTick({
+			const result = await runPositionGapLineageRetentionTick({
 				store,
 				mode: deps.mode,
 				dryRunWalk,
 				sampleCursors,
+				windowWalk,
 				logger: log,
 			});
+			if (result.windowWalkCompletedAtMs !== null) {
+				try {
+					database ??= await store.currentDatabase();
+					publishRetentionWindowCheck(result, database);
+				} catch (err: unknown) {
+					// The walk stays complete; its gauges wait for the next complete walk.
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_DB_RETENTION_FAILED,
+							phase: "window_check_gauges",
+							code: retentionErrorCode(err),
+						},
+						"position-gap lineage retention could not set the window-check gauges",
+					);
+				}
+			}
 		} catch (err: unknown) {
 			// The service never throws; this guard keeps the timer alive regardless.
 			log.warn(

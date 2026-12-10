@@ -36,8 +36,11 @@
 
 import {
   type AccountReadOperation,
+  type AccountWriteOperation,
   POLY_ACCOUNT_READ_OPERATIONS,
+  POLY_ACCOUNT_WRITE_OPERATIONS,
   type PolyAccountReadOperationId,
+  type PolyAccountWriteOperationId,
 } from "@cogni/poly-node-contracts";
 import { z } from "zod";
 
@@ -156,6 +159,76 @@ export function accountReadDiscoveryEndpoints(
   const endpoints: Record<string, string> = {};
   for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
     endpoints[DISCOVERY_NAMES[operation.id].endpoint] =
+      `${origin}${operation.path}`;
+  }
+  return endpoints;
+}
+
+/**
+ * Stable public names for each account WRITE (story.5037). Keyed by the write catalog's id union, so a write descriptor cannot ship
+ * unpublished. A write is reachable only with its `poly.`-prefixed scope plus `account:read`.
+ */
+const WRITE_DISCOVERY_NAMES: Record<
+  PolyAccountWriteOperationId,
+  { action: string; endpoint: string }
+> = {
+  "poly.account.copy-setup-apply.v1": {
+    action: "applyCopySetup",
+    endpoint: "copySetupApply",
+  },
+};
+
+export type AccountWriteDiscoveryAction = {
+  method: AccountWriteOperation["method"];
+  endpoint: string;
+  summary: string;
+  auth: {
+    type: "bearer";
+    requiredScope: AccountWriteOperation["requiredScope"];
+    /** A delegate also needs `account:read` on the same account. */
+    alsoRequires: "account:read";
+  };
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+};
+
+type CatalogWriteOperation = AccountWriteOperation & {
+  id: PolyAccountWriteOperationId;
+};
+const WRITE_OPERATIONS =
+  POLY_ACCOUNT_WRITE_OPERATIONS as readonly CatalogWriteOperation[];
+
+/** `actions` entries for every account write, projected from the descriptors (PROJECTION_FAILURE_IS_ISOLATED applies). */
+export function accountWriteDiscoveryActions(
+  origin: string
+): Record<string, AccountWriteDiscoveryAction> {
+  const actions: Record<string, AccountWriteDiscoveryAction> = {};
+  for (const operation of WRITE_OPERATIONS) {
+    const inputSchema = projectSchema(operation.input);
+    const outputSchema = projectSchema(operation.output);
+    actions[WRITE_DISCOVERY_NAMES[operation.id].action] = {
+      method: operation.method,
+      endpoint: `${origin}${operation.path}`,
+      summary: operation.summary,
+      auth: {
+        type: "bearer",
+        requiredScope: operation.requiredScope,
+        alsoRequires: "account:read",
+      },
+      ...(inputSchema === undefined ? {} : { inputSchema }),
+      ...(outputSchema === undefined ? {} : { outputSchema }),
+    };
+  }
+  return actions;
+}
+
+/** `endpoints` entries for every account write, projected from the descriptors. */
+export function accountWriteDiscoveryEndpoints(
+  origin: string
+): Record<string, string> {
+  const endpoints: Record<string, string> = {};
+  for (const operation of WRITE_OPERATIONS) {
+    endpoints[WRITE_DISCOVERY_NAMES[operation.id].endpoint] =
       `${origin}${operation.path}`;
   }
   return endpoints;

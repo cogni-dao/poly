@@ -160,6 +160,61 @@ export const polyCopyTradeTargets = pgTable(
 );
 
 /**
+ * story.5037 — append-only audit of every delegated copy-setup write (`poly.account.copy-setup-apply.v1`): who changed what (principal,
+ * grant), on which account and target, the action, the row before and the answer after, and the policy hash. A record, not a gate.
+ * INSERT and SELECT only: migration 0109 revokes UPDATE, DELETE and TRUNCATE and a trigger raises on each. RLS is declared in that migration.
+ *
+ * A change (anything but a create) must carry `before` (CHECK): a missing `before` aborts the write.
+ *
+ * @public
+ */
+export const polyCopySetupAudit = pgTable(
+  "poly_copy_setup_audit",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    billingAccountId: text("billing_account_id").notNull(),
+    /** The acting principal (the agent). */
+    principalUserId: text("principal_user_id").notNull(),
+    /** The `poly.account:write` grant that authorized the write. */
+    grantId: uuid("grant_id").notNull(),
+    /** `poly_copy_trade_targets.id` of the row written. */
+    targetId: uuid("target_id").notNull(),
+    targetWallet: text("target_wallet").notNull(),
+    action: text("action").notNull(),
+    outcome: text("outcome").notNull(),
+    before: jsonb("before"),
+    after: jsonb("after").notNull(),
+    configHash: text("config_hash").notNull(),
+    paramsHash: text("params_hash").notNull(),
+    idempotencyKey: text("idempotency_key"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      "poly_copy_setup_audit_action_check",
+      sql`${table.action} IN ('set','disable')`
+    ),
+    check(
+      "poly_copy_setup_audit_outcome_check",
+      sql`${table.outcome} IN ('created','updated','disabled')`
+    ),
+    check(
+      "poly_copy_setup_audit_change_has_before",
+      sql`${table.outcome} = 'created' OR ${table.before} IS NOT NULL`
+    ),
+    uniqueIndex("poly_copy_setup_audit_idempotency_idx")
+      .on(table.billingAccountId, table.principalUserId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    index("poly_copy_setup_audit_account_created_idx").on(
+      table.billingAccountId,
+      table.createdAt
+    ),
+  ]
+);
+
+/**
  * Content-addressed, immutable algorithm inputs. Runtime writes are insert-only.
  *
  * Data class: lineage. Position-gap hashes `nowMs` into `canonical_input`, so

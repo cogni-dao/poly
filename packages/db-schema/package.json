@@ -102,8 +102,8 @@
   },
   "dependencies": {
     "drizzle-orm": "^0.44.7",
-    "@cogni/agent-grants": "https://github.com/cogni-dao/node-template/releases/download/agent-grants-v0.11.0/cogni-dao-agent-grants-0.11.0.tgz",
-    "@cogni-dao/metrics": "https://github.com/cogni-dao/node-template/releases/download/metrics-v0.29.0/cogni-dao-metrics-0.29.0.tgz"
+    "@cogni/agent-grants": "https://github.com/cogni-dao/node-template/releases/download/agent-grants-v0.11.1/cogni-dao-agent-grants-0.11.1.tgz",
+    "@cogni-dao/metrics": "https://github.com/cogni-dao/node-template/releases/download/metrics-v0.30.0/cogni-dao-metrics-0.30.0.tgz"
   },
   "devDependencies": {
     "tsup": "^8.5.1",
