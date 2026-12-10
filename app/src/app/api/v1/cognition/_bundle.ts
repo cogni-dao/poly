@@ -24,11 +24,12 @@
  * @internal
  */
 
+import type { OrientationEntry } from "@cogni/knowledge-base/cognition-bundle";
+
 import {
-	type OrientationEntry,
 	type RenderBundleInput as SharedRenderBundleInput,
-	renderBundleMarkdown as renderSharedBundleMarkdown,
-} from "@cogni/knowledge-base/cognition-bundle";
+	renderBundleMarkdown as renderCognitionBundleMarkdown,
+} from "@/features/cognition/bundle";
 
 export type { OrientationEntry };
 
@@ -143,6 +144,8 @@ export type RenderBundleInput = Omit<
 	SharedRenderBundleInput,
 	"toolingInvariants" | "watchGate" | "legacyDirectives"
 > & {
+	/** Worker projections omit the human session contract and CTO identity. */
+	audience?: "worker" | undefined;
 	/** Defaults to `SESSION_BOOTSTRAP_INVARIANTS`. */
 	toolingInvariants?: readonly string[];
 };
@@ -153,7 +156,7 @@ export type RenderBundleInput = Omit<
  * into the model's context.
  */
 export function renderBundleMarkdown(input: RenderBundleInput): string {
-	return renderSharedBundleMarkdown({
+	return renderCognitionBundleMarkdown({
 		...input,
 		toolingInvariants: input.toolingInvariants ?? SESSION_BOOTSTRAP_INVARIANTS,
 		watchGate: SESSION_WATCH_GATE,

@@ -74,6 +74,10 @@ export const GET = wrapRouteHandlerWithLogging(
 		if (!sessionUser) {
 			return NextResponse.json({ error: "unauthorized" }, { status: 401 });
 		}
+		const audience =
+			new URL(request.url).searchParams.get("audience") === "worker"
+				? "worker"
+				: undefined;
 		const container = getContainer();
 		const origin = publicOrigin(request);
 		const node = container.nodeId;
@@ -145,6 +149,7 @@ export const GET = wrapRouteHandlerWithLogging(
 			"Refine in place over writing new (REFINE_OVER_EXTEND).";
 
 		const markdown = renderBundleMarkdown({
+			audience,
 			node,
 			name,
 			mission,
@@ -165,6 +170,7 @@ export const GET = wrapRouteHandlerWithLogging(
 				skills: skillsIndex.length,
 				domains: domainPointers.length,
 				orientation: orientation?.id ?? null,
+				audience: audience ?? "default",
 				goalsStatus: goals.status,
 				goals: goals.status === "ok" ? goals.goals.map((g) => g.id) : [],
 				hub: Boolean(port),
