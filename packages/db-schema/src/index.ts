@@ -28,6 +28,7 @@ export * from "./scheduling";
 export * from "./trader-activity";
 export * from "./wallet-connections";
 export * from "./wallet-grants";
+export * from "./work-item-leases";
 // Goal-metric evidence tables are defined once in @cogni-dao/metrics; migrations stay node-local.
 export {
   metricObservations,

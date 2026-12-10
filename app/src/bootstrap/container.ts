@@ -89,6 +89,7 @@ import {
 	type WorkItemCommandPort,
 	type WorkItemQueryPort,
 } from "@cogni/work-items";
+import { PostgresWorkItemLeaseAdapter } from "@cogni/work-items/adapters/postgres";
 import {
 	Client as TemporalClient,
 	Connection as TemporalConnection,
@@ -142,7 +143,7 @@ import {
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { createSelectorConnectionScope } from "@/adapters/server/db/selector-timing";
 import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
-import { DoltgresPolyWorkItemAdapter } from "@/adapters/server/db/doltgres/work-items-adapter";
+import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
 import { ServiceDrizzlePaymentAttemptRepository } from "@/adapters/server/payments/drizzle-payment-attempt.adapter";
 import { SplitTreasurySettlementAdapter } from "@/adapters/server/treasury/split-treasury-settlement.adapter";
@@ -2788,12 +2789,16 @@ function createContainer(): Container {
 			);
 		}
 		const workItemClient = buildWorkItemClient();
-		workItemAdapter = new DoltgresPolyWorkItemAdapter(
+		// task.1791071023: claims live in Postgres `work_item_leases` on the service-role pool (RLS denies the app
+		// role), composed over Doltgres content exactly as node-template does.
+		workItemAdapter = createPolyWorkItemStore(
 			workItemClient,
+			new PostgresWorkItemLeaseAdapter(serviceDb.$client, {
+				logger: log.child({ component: "postgres-work-item-leases" }),
+			}),
 			log.child({ component: "doltgres-work-items" }),
 			{
 				recreateClient: buildWorkItemClient,
-				legacyClient: buildWorkItemClient(),
 				// task.0086: pins a patch's cites to commits with lock-free reads on the
 				// knowledge pool, never on the writer connection that holds the lock.
 				entryResolver: createDoltgresEntryResolver(doltClient),

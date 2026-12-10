@@ -77,7 +77,7 @@ import {
   getCurrentTimeImplementation,
   sandboxShellUnavailableImplementation,
   type WorkItemCapability,
-} from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";
 
 /**
  * Dependencies required to create tool bindings.

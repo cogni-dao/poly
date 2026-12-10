@@ -2,27 +2,27 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Poly's content upgrade preserves its existing v1 Dolt lease authority.
- * Both immutable adapters serialize through legacy advisory key 5001001.
- * The legacy reconciler treats scores as opaque; the new writer validates them.
- * No PostgreSQL lease migration, token conversion or database-only lock cutover.
+ * Poly's work-item store: versioned Doltgres content composed with ONE PostgreSQL lease authority
+ * (task.1791071023), the node-template shape: `withWorkItemLeases(content, new PostgresWorkItemLeaseAdapter(...))`.
+ *
+ * ONE_LEASE_AUTHORITY: claims, heartbeats and releases live only in `work_item_leases` (Postgres, service role).
+ * Old Doltgres claim columns are history, never read or written. Heartbeat and release never touch Doltgres and
+ * require the claim's lease token; a missing or stale token is a conflict that changes nothing.
+ *
+ * BRIDGE_WRITER_LOCK: the content writer keeps the `bridge` lock protocol and Poly's id floor through the lease
+ * cutover (node-template adopt-node-package-release, "Move leases to one authority").
  *
  * ONE_PATCH_ENFORCER (task.0086): every patch commits through the content adapter, which alone enforces the
- * required reason and the pinned cites; `entryResolver` passes to it through `contentOptions`. The legacy lease
- * adapter only claims, heartbeats, releases and deletes; its `patch` is never called, so no content commit
- * can bypass that enforcer.
+ * required reason and the pinned cites.
  *
- * BOUNDED_CLAIM_OVERLAY (task.0056): the legacy claim overlay applies only to the
- * full-item agent list, and reads exactly the page's ids (limit = page length),
- * never a fixed 500-row window. Summary pages and board columns (the /work and
- * /dashboard read path) carry no claim fields and never touch the legacy adapter.
+ * BOUNDED_CLAIM_OVERLAY (task.0056): get/list project leases with one `getMany` per page; summary pages and board
+ * columns carry no claim fields and never read leases.
  */
-import type {
-  WorkItem,
-  WorkItemArtifactStore,
-  WorkItemId,
-  WorkQuery,
-  WorkSummaryReadOptions,
+import {
+  type WorkItemLeasePort,
+  type WorkItemQueryPort,
+  type WorkItemsPort,
+  withWorkItemLeases,
 } from "@cogni/work-items";
 import {
   DoltgresWorkItemAdapter,
@@ -31,102 +31,29 @@ import {
   WorkItemLeaseConflictError,
   WorkItemsBusyError,
 } from "@cogni/work-items/adapters/doltgres";
-import { DoltgresWorkItemAdapter as LegacyLeaseAdapter } from "@cogni/legacy-work-items/adapters/doltgres";
 import type { Sql } from "postgres";
-import type { WorkItemsDoltgresPort } from "@/ports/work-items-doltgres.port";
 
 export { WorkItemAuthorizationError, WorkItemLeaseConflictError, WorkItemsBusyError };
 
-type Options = Omit<DoltgresWorkItemAdapterOptions, "idFloor" | "logger"> & {
-  readonly legacyClient?: Sql;
-};
+type Options = Omit<DoltgresWorkItemAdapterOptions, "idFloor" | "logger" | "writerLockProtocol">;
 
-type Claim = Pick<WorkItem, "claimedByRun" | "claimedAt" | "lastCommand">;
-function project(item: WorkItem, claim: Claim | null): WorkItem {
-  const { claimedByRun: _run, claimedAt: _at, lastCommand: _command, ...content } = item;
+/** The composed store the container wires as both `doltgresWorkItems` and `workItemQuery`. */
+export type PolyWorkItemStore = WorkItemsPort & Pick<WorkItemQueryPort, "listRelations">;
+
+export function createPolyWorkItemStore(
+  sql: Sql,
+  leases: WorkItemLeasePort,
+  logger?: DoltgresWorkItemAdapterOptions["logger"],
+  options: Options = {},
+): PolyWorkItemStore {
+  const content = new DoltgresWorkItemAdapter(sql, {
+    ...options,
+    idFloor: 5000,
+    writerLockProtocol: "bridge",
+    ...(logger ? { logger } : {}),
+  });
   return {
-    ...content,
-    ...(claim?.claimedByRun !== undefined && { claimedByRun: claim.claimedByRun }),
-    ...(claim?.claimedAt !== undefined && { claimedAt: claim.claimedAt }),
-    ...(claim?.lastCommand !== undefined && { lastCommand: claim.lastCommand }),
+    ...withWorkItemLeases(content, leases),
+    listRelations: (id) => content.listRelations(id),
   };
-}
-
-export class DoltgresPolyWorkItemAdapter implements WorkItemsDoltgresPort {
-  private readonly content: DoltgresWorkItemAdapter;
-  private readonly legacy: LegacyLeaseAdapter;
-
-  constructor(sql: Sql, logger?: DoltgresWorkItemAdapterOptions["logger"], options: Options = {}) {
-    const { legacyClient, ...contentOptions } = options;
-    this.content = new DoltgresWorkItemAdapter(sql, {
-      ...contentOptions, idFloor: 5000, writerLockProtocol: "bridge",
-      ...(logger ? { logger } : {}),
-    });
-    this.legacy = new LegacyLeaseAdapter(legacyClient ?? sql, {
-      idFloor: 5000,
-      ...(options.recreateClient ? { recreateClient: options.recreateClient } : {}),
-      ...(logger ? { logger } : {}),
-    });
-  }
-
-  /**
-   * bug.5077: the insert-only `work_item_artifacts` store of the content adapter. The status-move gate inside the
-   * content adapter reads the same table, so the artifacts route and the gate share one store and one writer lock.
-   */
-  get artifacts(): WorkItemArtifactStore {
-    return this.content.artifacts;
-  }
-
-  async get(id: WorkItemId): Promise<WorkItem | null> {
-    const item = await this.content.get(id);
-    return item ? project(item, await this.legacy.get(id)) : null;
-  }
-  async list(query?: WorkQuery) {
-    const result = await this.content.list(query);
-    if (!result.items.length) return result;
-    // One keyed read of this page's ids only; the page itself is already bounded.
-    const ids = result.items.map((item) => item.id);
-    const claims = await this.legacy.list({ ids, limit: ids.length });
-    const byId = new Map(claims.items.map((item) => [item.id, item]));
-    return { ...result, items: result.items.map((item) => project(item, byId.get(item.id) ?? null)) };
-  }
-  listSummaries(query?: WorkQuery, options?: WorkSummaryReadOptions) {
-    return this.content.listSummaries(query, options);
-  }
-  listBoardColumns(
-    query: WorkQuery,
-    statuses: readonly string[],
-    perColumn: number,
-    options?: { readonly signal?: AbortSignal },
-  ) {
-    return this.content.listBoardColumns(query, statuses, perColumn, options);
-  }
-  history(id: WorkItemId) { return this.content.history(id); }
-  historyPage(...args: Parameters<DoltgresWorkItemAdapter["historyPage"]>) {
-    return this.content.historyPage(...args);
-  }
-  writerHealth() { return this.content.writerHealth(); }
-  async create(...args: Parameters<WorkItemsDoltgresPort["create"]>) {
-    const item = await this.content.create(...args);
-    return project(item, await this.legacy.get(item.id));
-  }
-  async patch(...args: Parameters<WorkItemsDoltgresPort["patch"]>) {
-    const item = await this.content.patch(...args);
-    return project(item, await this.legacy.get(item.id));
-  }
-  // Keep Poly's existing authenticated DELETE endpoint compatible during adoption.
-  delete(...args: Parameters<WorkItemsDoltgresPort["delete"]>) { return this.legacy.delete(...args); }
-  async claim(input: Parameters<WorkItemsDoltgresPort["claim"]>[0]) {
-    const claim = await this.legacy.claim(input);
-    return project((await this.content.get(input.id)) ?? claim, claim);
-  }
-  async heartbeat(input: Parameters<WorkItemsDoltgresPort["heartbeat"]>[0]) {
-    const claim = await this.legacy.heartbeat(input);
-    return project((await this.content.get(input.id)) ?? claim, claim);
-  }
-  async release(input: Parameters<WorkItemsDoltgresPort["release"]>[0]) {
-    const claim = await this.legacy.release(input);
-    return project((await this.content.get(input.id)) ?? claim, claim);
-  }
-  listRelations(id: WorkItemId) { return this.content.listRelations(id); }
 }

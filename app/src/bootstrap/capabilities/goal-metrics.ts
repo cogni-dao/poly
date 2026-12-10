@@ -16,7 +16,7 @@ import {
   createGoalSource,
 } from "@cogni-dao/metrics/knowledge";
 import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
-import { createMetricTools } from "@cogni/shared-ai-tools";
+import { createMetricTools } from "@cogni-dao/ai-tools";
 import type { Sql } from "postgres";
 import type { MetricsQueryPort } from "@/ports";
 import { getNodeId } from "@/shared/config";

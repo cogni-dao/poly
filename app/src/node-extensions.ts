@@ -24,7 +24,7 @@
 
 import { defineNodeExtensions } from "@cogni/extension-kit";
 import { POLY_ACCOUNT_WRITE_SCOPE } from "@cogni/poly-node-contracts";
-import { accountCreditsReadContract } from "@cogni/shared-ai-tools";
+import { accountCreditsReadContract } from "@cogni-dao/ai-tools";
 
 /** The `routeId` of every Poly route that serves an account's data under `account:read` (the published account-read operations). */
 export const POLY_ACCOUNT_READ_ROUTE_IDS = [

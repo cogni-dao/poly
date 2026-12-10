@@ -7,4 +7,4 @@ export type {
   WorkItemCapability,
   WorkItemInfo,
   WorkItemQueryParams,
-} from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";

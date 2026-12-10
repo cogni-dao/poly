@@ -25,7 +25,7 @@ import {
 import type { CatalogBoundTool } from "@cogni/ai-tools";
 import type { NodeAdminAuthority } from "@cogni/knowledge-store";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
-import { accountCreditsReadContract } from "@cogni/shared-ai-tools";
+import { accountCreditsReadContract } from "@cogni-dao/ai-tools";
 import type { Logger } from "pino";
 
 import { nodeExtensions } from "@/node-extensions";

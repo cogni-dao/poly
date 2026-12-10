@@ -166,7 +166,7 @@ export {
   sandboxShellBoundTool,
   sandboxShellContract,
   sandboxShellUnavailableImplementation,
-} from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";
 export {
   createKnowledgeReadImplementation,
   KNOWLEDGE_READ_NAME,

@@ -8,5 +8,5 @@ export type {
   KnowledgeListParams,
   KnowledgeSearchParams,
   KnowledgeWriteParams,
-} from "@cogni/shared-ai-tools";
-export { CONFIDENCE } from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";
+export { CONFIDENCE } from "@cogni-dao/ai-tools";

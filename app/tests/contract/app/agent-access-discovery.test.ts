@@ -99,7 +99,6 @@ describe("agent access discovery", () => {
       createWorkItem: ["POST", "https://poly.example.test/api/v1/work/items"],
       getWorkItem: ["GET", "https://poly.example.test/api/v1/work/items/{id}"],
       updateWorkItem: ["PATCH", "https://poly.example.test/api/v1/work/items/{id}"],
-      deleteWorkItem: ["DELETE", "https://poly.example.test/api/v1/work/items/{id}"],
       claimWorkItem: [
         "POST",
         "https://poly.example.test/api/v1/work/items/{id}/claims",
@@ -110,13 +109,15 @@ describe("agent access discovery", () => {
       ],
       releaseWorkItem: [
         "DELETE",
-        "https://poly.example.test/api/v1/work/items/{id}/claims?runId={runId}",
+        "https://poly.example.test/api/v1/work/items/{id}/claims?runId={runId}&leaseToken={leaseToken}",
       ],
       getWorkItemCoordination: [
         "GET",
         "https://poly.example.test/api/v1/work/items/{id}/coordination",
       ],
     } as const;
+    // Hard delete is retired with HTTP 410 (task.1791071023); discovery no longer offers it.
+    expect(body.actions).not.toHaveProperty("deleteWorkItem");
 
     for (const [name, [method, endpoint]] of Object.entries(expected)) {
       expect(body.actions[name]).toMatchObject({

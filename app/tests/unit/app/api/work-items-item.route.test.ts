@@ -26,7 +26,6 @@ vi.mock("@/app/_facades/work/items.server", async () => {
 	EntryUnresolvedError: pkg.EntryUnresolvedError,
 	WorkItemScoresInvalidError: class WorkItemScoresInvalidError extends Error {},
 	WorkItemRevisionConflictError: class WorkItemRevisionConflictError extends Error {},
-	deleteWorkItem: vi.fn(),
 	getWorkItem: vi.fn(),
 	patchWorkItem: (...args: unknown[]) => mockPatchWorkItem(...args),
 	WorkItemForbiddenError: class WorkItemForbiddenError extends Error {},

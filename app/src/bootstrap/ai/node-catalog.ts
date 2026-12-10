@@ -82,7 +82,7 @@ export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
 export const POLY_RESEARCH_NODE_TOOL_IDS: readonly string[] = [WEB_SEARCH_NAME];
 
 /**
- * Node-scoped goal KPI reads (published `@cogni/shared-ai-tools` METRIC_TOOL_BUNDLE, bound
+ * Node-scoped goal KPI reads (published `@cogni-dao/ai-tools` METRIC_TOOL_BUNDLE, bound
  * in the container). They resolve from the node, not from a principal's account, so a
  * scheduled delegate reads them without the billing-account ambiguity that keeps
  * `core__poly_account_copy_trade_orders` out of this graph. `core__metric_compute` is a

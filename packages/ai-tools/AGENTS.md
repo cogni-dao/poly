@@ -112,7 +112,7 @@ pnpm --filter @cogni/ai-tools build
 
 ## Adoption boundary
 
-Read/query/search contracts and execution delegate to immutable shared-ai-tools. Local Zod 3 operators and the Poly bundle remain local; schema compilation accepts published Zod 4 read contracts.
+Read/query/search contracts and execution delegate to the published `@cogni-dao/ai-tools`. Local Zod 3 operators and the Poly bundle remain local; schema compilation accepts published Zod 4 read contracts.
 
 ## Notes
 

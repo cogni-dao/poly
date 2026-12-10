@@ -22,8 +22,8 @@ import type {
   WorkItemCapability,
   WorkItemInfo,
   WorkItemQueryParams,
-} from "@cogni/shared-ai-tools";
-import { WorkItemPatchConflictError } from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";
+import { WorkItemPatchConflictError } from "@cogni-dao/ai-tools";
 import type {
   ActorKind,
   WorkItem,

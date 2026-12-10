@@ -27,6 +27,7 @@ import type {
 import type {
 	WorkBoardColumnPages,
 	WorkItem,
+	WorkItemLease,
 	WorkQuery,
 	WorkSummaryReadOptions,
 	WriteAttribution,
@@ -403,50 +404,20 @@ export async function patchWorkItem(
 	}
 }
 
-export async function deleteWorkItem(
-	id: string,
-	sessionUser: { id: string },
-): Promise<boolean> {
-	const container = getContainer();
-	try {
-		return await container.doltgresWorkItems.delete(
-			toWorkItemId(id),
-			sessionUser.id,
-		);
-	} catch (error) {
-		rethrowBackendError(error);
-	}
-}
-
-/**
- * LEASE_CUTOVER_FENCE (task.1791071023): claims and heartbeats pause while work-item leases move from Doltgres to
- * Postgres, so two lease authorities never accept claims at once (operator adopt-node-package-release, "Move leases to
- * one authority"). Release stays open so holders can let go. The next release removes this with the Doltgres store.
- */
-const LEASE_CUTOVER = "lease_cutover: work-item claims pause while leases move to Postgres; retry after the next release";
-
-export async function claimWorkItem(_input: {
+export async function claimWorkItem(input: {
 	id: string;
 	runId: string;
 	command: string;
 	principalId: string;
-}): Promise<WorkItemDto> {
-	throw new WorkItemsBackendNotReadyError(LEASE_CUTOVER);
-}
-
-export async function releaseWorkItem(input: {
-	id: string;
-	runId: string;
-	principalId: string;
-}): Promise<WorkItemDto> {
+}): Promise<WorkItemLease> {
 	const container = getContainer();
 	try {
-		const item = await container.doltgresWorkItems.release({
+		return await container.doltgresWorkItems.claim({
 			id: toWorkItemId(input.id),
 			runId: input.runId,
+			command: input.command,
 			principalId: input.principalId,
 		});
-		return toDto(item);
 	} catch (error) {
 		if ((error as Error)?.message === `Work item not found: ${input.id}`) {
 			throw new WorkItemNotFoundError(input.id);
@@ -455,13 +426,46 @@ export async function releaseWorkItem(input: {
 	}
 }
 
-export async function heartbeatWorkItem(_input: {
+/** Lease-only: never reads or writes the Doltgres item (task.1791071023). A missing or stale token is a conflict. */
+export async function releaseWorkItem(input: {
 	id: string;
 	runId: string;
+	leaseToken: string;
+	principalId: string;
+}): Promise<WorkItemLease> {
+	const container = getContainer();
+	try {
+		return await container.doltgresWorkItems.release({
+			id: toWorkItemId(input.id),
+			runId: input.runId,
+			leaseToken: input.leaseToken,
+			principalId: input.principalId,
+		});
+	} catch (error) {
+		rethrowBackendError(error);
+	}
+}
+
+/** Lease-only: never reads or writes the Doltgres item (task.1791071023). A missing or stale token is a conflict. */
+export async function heartbeatWorkItem(input: {
+	id: string;
+	runId: string;
+	leaseToken: string;
 	command?: string;
 	principalId: string;
-}): Promise<WorkItemDto> {
-	throw new WorkItemsBackendNotReadyError(LEASE_CUTOVER);
+}): Promise<WorkItemLease> {
+	const container = getContainer();
+	try {
+		return await container.doltgresWorkItems.heartbeat({
+			id: toWorkItemId(input.id),
+			runId: input.runId,
+			leaseToken: input.leaseToken,
+			...(input.command !== undefined && { command: input.command }),
+			principalId: input.principalId,
+		});
+	} catch (error) {
+		rethrowBackendError(error);
+	}
 }
 
 export async function getWorkItemCoordination(

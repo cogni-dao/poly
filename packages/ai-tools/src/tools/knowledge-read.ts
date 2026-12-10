@@ -14,8 +14,8 @@ export {
   knowledgeReadBoundTool,
   knowledgeReadContract,
   knowledgeReadStubImplementation,
-} from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";
 
-import { KnowledgeReadOutputSchema } from "@cogni/shared-ai-tools";
+import { KnowledgeReadOutputSchema } from "@cogni-dao/ai-tools";
 export const KnowledgeReadEntrySchema =
   KnowledgeReadOutputSchema.shape.entries.element;
