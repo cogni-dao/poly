@@ -42,6 +42,8 @@ import {
 export const LATE_SETTLE_LOOKBACK_MS = 12 * 60 * 60 * 1000;
 export const MAX_BOOK_READS = 30;
 export const BOOK_CONCURRENCY = 6;
+/** Wall-clock bound for one tick; in-flight reads are aborted after it. */
+export const TICK_DEADLINE_MS = 30_000;
 /** Dry-run sizing denominator only; no cash is read or reserved. */
 export const DRY_RUN_ALLOCATED_CASH_USDC = 1000;
 
@@ -51,8 +53,13 @@ export interface LateSettleScanClient {
 		endDateMin: Date;
 		endDateMax: Date;
 		observedAtMs: () => number;
+		signal?: AbortSignal;
 	}): Promise<SportsFinalsRead>;
-	getBookTop(tokenId: string, observedAtMs: () => number): Promise<ClobBookTop>;
+	getBookTop(
+		tokenId: string,
+		observedAtMs: () => number,
+		signal?: AbortSignal,
+	): Promise<ClobBookTop>;
 }
 
 export interface LateSettleScanDeps {
@@ -76,8 +83,8 @@ function toPlannerCandidate(
 	return {
 		conditionId: c.conditionId,
 		slug: c.eventSlug,
-		winningTokenId: c.winningTokenId,
-		losingTokenId: c.losingTokenId,
+		winningTokenId: c.winningTokenId ?? "",
+		losingTokenId: c.losingTokenId ?? "",
 		bestAsk: book?.bestAsk ?? null,
 		opportunityDepthShares: book?.bestAskShares ?? null,
 		tickSize: book?.tickSize ?? c.tickSize,
@@ -100,9 +107,25 @@ function toPlannerCandidate(
 	};
 }
 
-/** One dry-run scan tick. Throws on an unreadable source reply. */
+/**
+ * One dry-run scan tick. Throws on an unreadable source reply or when the
+ * TICK_DEADLINE_MS wall-clock bound aborts the result read.
+ */
 export async function runLateSettleScanTick(
 	deps: LateSettleScanDeps,
+): Promise<LateSettleScanResult> {
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(), TICK_DEADLINE_MS);
+	try {
+		return await scanTick(deps, deadline.signal);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function scanTick(
+	deps: LateSettleScanDeps,
+	signal: AbortSignal,
 ): Promise<LateSettleScanResult> {
 	const { now } = deps;
 	const started = now();
@@ -110,24 +133,34 @@ export async function runLateSettleScanTick(
 		endDateMin: new Date(started - LATE_SETTLE_LOOKBACK_MS),
 		endDateMax: new Date(started),
 		observedAtMs: now,
+		signal,
 	});
 	const candidates = [...read.candidates].sort((a, b) =>
 		a.conditionId < b.conditionId ? -1 : a.conditionId > b.conditionId ? 1 : 0,
 	);
 
-	const bookTargets = candidates
-		.filter((c) => c.fact !== null)
-		.slice(0, MAX_BOOK_READS);
+	// Books are keyed by token id: two markets never share one book entry.
+	const bookTargets = [
+		...new Set(
+			candidates.flatMap((c) =>
+				c.fact !== null && c.winningTokenId ? [c.winningTokenId] : [],
+			),
+		),
+	].slice(0, MAX_BOOK_READS);
 	const limit = pLimit(BOOK_CONCURRENCY);
 	const books = new Map<string, ClobBookTop>();
 	let bookErrors = 0;
 	await Promise.all(
-		bookTargets.map((c) =>
+		bookTargets.map((tokenId) =>
 			limit(async () => {
+				if (signal.aborted) {
+					bookErrors += 1;
+					return;
+				}
 				try {
 					books.set(
-						c.conditionId,
-						await deps.client.getBookTop(c.winningTokenId, now),
+						tokenId,
+						await deps.client.getBookTop(tokenId, now, signal),
 					);
 				} catch {
 					bookErrors += 1;
@@ -140,13 +173,17 @@ export async function runLateSettleScanTick(
 		...DEFAULT_LATE_SETTLE_CONFIG,
 		allocatedCashUsdc: DRY_RUN_ALLOCATED_CASH_USDC,
 	};
+	// Taken after every book read so the planner's 5 s book-age check is honest.
 	const nowMs = now();
 	const evaluation = evaluateAlgorithm({
 		definition: ALGORITHM_DEFINITIONS["poly.late-settle"],
 		input: {
 			nowMs,
 			candidates: candidates.map((c) =>
-				toPlannerCandidate(c, books.get(c.conditionId)),
+				toPlannerCandidate(
+					c,
+					c.winningTokenId ? books.get(c.winningTokenId) : undefined,
+				),
 			),
 		},
 		config,
@@ -167,6 +204,7 @@ export async function runLateSettleScanTick(
 		events_read: read.eventsRead,
 		book_reads: books.size,
 		book_errors: bookErrors,
+		deadline_hit: signal.aborted,
 	};
 	const plan = (evaluation.decision.diagnostics.source_plan ??
 		null) as LateSettlePlan | null;
@@ -202,7 +240,8 @@ export async function runLateSettleScanTick(
 						? `no_official_final:${source.refusal}`
 						: row.detail,
 				ask: row.ask,
-				book_read: books.has(row.conditionId),
+				book_read: row.tokenId !== "" && books.has(row.tokenId),
+				bid: (row.tokenId && books.get(row.tokenId)?.bestBid) ?? null,
 				limit: row.limit,
 				size_shares:
 					row.allocation?.shares ?? row.wouldAllocate?.shares ?? null,

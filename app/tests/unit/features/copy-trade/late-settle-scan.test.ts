@@ -30,8 +30,8 @@ function candidate(id: string, facted: boolean): SportsMoneylineCandidate {
 		eventSlug: `slug-${id}`,
 		conditionId: id,
 		question: `q-${id}`,
-		winningTokenId: `${id}-w`,
-		losingTokenId: `${id}-l`,
+		winningTokenId: facted ? `${id}-w` : null,
+		losingTokenId: facted ? `${id}-l` : null,
 		tickSize: 0.01,
 		minOrderShares: 5,
 		makerFeePerShare: 0,
@@ -90,6 +90,8 @@ function client(
 				tokenId,
 				bestAsk: 0.97,
 				bestAskShares: 50,
+				bestBid: 0.95,
+				bestBidShares: 10,
 				tickSize: 0.01,
 				minOrderShares: 5,
 				observedAtMs: NOW,
@@ -112,10 +114,11 @@ describe("runLateSettleScanTick", () => {
 			now: () => NOW,
 		});
 		expect(fake.getBookTop).toHaveBeenCalledTimes(MAX_BOOK_READS);
-		expect(fake.getBookTop).not.toHaveBeenCalledWith(
-			"bookonly-w",
-			expect.anything(),
-		);
+		expect(
+			fake.getBookTop.mock.calls.every(([token]) =>
+				String(token).endsWith("-w"),
+			),
+		).toBe(true);
 		const bookOnly = result.plan?.rows.find((r) => r.conditionId === "bookonly");
 		expect(bookOnly).toMatchObject({ reason: "not_eligible" });
 		const tick = lines.find(
@@ -145,6 +148,35 @@ describe("runLateSettleScanTick", () => {
 		);
 		// tail stop is unapproved: book-read facted rows are tail_stop with wouldAllocate
 		expect(tick?.reasons).toMatchObject({ allocated: 0 });
+	});
+
+	it("keys books by token so two markets never share or overwrite a book", async () => {
+		const a = candidate("a", true);
+		const b = candidate("b", true);
+		const fake = client([a, b]);
+		fake.getBookTop = vi.fn(
+			async (tokenId: string): Promise<ClobBookTop> => ({
+				tokenId,
+				bestAsk: tokenId === "a-w" ? 0.96 : 0.98,
+				bestAskShares: 50,
+				bestBid: null,
+				bestBidShares: null,
+				tickSize: 0.01,
+				minOrderShares: 5,
+				observedAtMs: NOW,
+			}),
+		);
+		const { logger } = fakeLogger();
+		const result = await runLateSettleScanTick({
+			client: fake,
+			logger,
+			implementationRevision: REVISION,
+			now: () => NOW,
+		});
+		const asks = Object.fromEntries(
+			(result.plan?.rows ?? []).map((r) => [r.conditionId, r.ask]),
+		);
+		expect(asks).toEqual({ a: 0.96, b: 0.98 });
 	});
 
 	it("logs blocked when the revision cannot bind lineage", async () => {

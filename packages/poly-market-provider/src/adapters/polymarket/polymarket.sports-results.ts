@@ -92,9 +92,9 @@ export interface SportsMoneylineCandidate {
   readonly eventSlug: string;
   readonly conditionId: string;
   readonly question: string;
-  /** Winner token when a fact exists, else outcome[0] token (refused upstream). */
-  readonly winningTokenId: string;
-  readonly losingTokenId: string;
+  /** Winner/loser tokens only when an official-final fact maps them; else null. */
+  readonly winningTokenId: string | null;
+  readonly losingTokenId: string | null;
   readonly tickSize: number | null;
   readonly minOrderShares: number | null;
   /** Maker fee USDC/share: 0 when fees are off or the schedule is taker-only; null when unknown. */
@@ -118,6 +118,8 @@ export interface ClobBookTop {
   readonly tokenId: string;
   readonly bestAsk: number | null;
   readonly bestAskShares: number | null;
+  readonly bestBid: number | null;
+  readonly bestBidShares: number | null;
   readonly tickSize: number;
   readonly minOrderShares: number;
   readonly observedAtMs: number;
@@ -189,6 +191,7 @@ type GammaEvent = z.infer<typeof GammaEventSchema>;
 export const ClobBookReplySchema = z
   .object({
     asks: z.array(z.object({ price: z.string(), size: z.string() }).passthrough()),
+    bids: z.array(z.object({ price: z.string(), size: z.string() }).passthrough()),
     tick_size: z.string(),
     min_order_size: z.string(),
   })
@@ -263,14 +266,65 @@ function refusedCandidate(
   eventSlug: string,
   refusal: SportsFinalRefusal
 ): SportsMoneylineCandidate {
-  const tokens = strings(market.clobTokenIds);
   return {
     ...baseOf(market, eventSlug),
-    winningTokenId: tokens[0] ?? "",
-    losingTokenId: tokens[1] ?? "",
+    winningTokenId: null,
+    losingTokenId: null,
     fact: null,
     refusal,
   };
+}
+
+/** Minimal game state the winner rule reads. */
+export interface SportsEventState {
+  readonly teams: readonly (string | null)[];
+  readonly period: string | null;
+  readonly ended: boolean | null;
+  readonly score: string | null;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  /** Allowlisted sport code, or null when the sport is unsupported. */
+  readonly sport: string | null;
+}
+
+export type OfficialFinalVerdict =
+  | Readonly<{ kind: "final"; winnerName: string; finishedAtMs: number }>
+  | Readonly<{ kind: "refused"; refusal: SportsFinalRefusal }>;
+
+/**
+ * Pure winner rule: the higher score in `teams` order wins, only for a final,
+ * allowlisted game with a readable score, distinct teams and no draw.
+ */
+export function officialFinalWinner(state: SportsEventState): OfficialFinalVerdict {
+  const refuse = (refusal: SportsFinalRefusal): OfficialFinalVerdict => ({
+    kind: "refused",
+    refusal,
+  });
+  if (state.ended !== true || !FINAL_PERIODS.has(state.period ?? "")) {
+    return refuse("not_final");
+  }
+  if (state.sport === null) return refuse("sport_unsupported");
+  const finishedAtMs = Date.parse(state.finishedAt ?? "");
+  if (!Number.isFinite(finishedAtMs)) return refuse("no_finished_timestamp");
+  if (!SCORE_DECIDES_SPORTS.has(state.sport)) {
+    const startMs = Date.parse(state.startedAt ?? "");
+    if (
+      !Number.isFinite(startMs) ||
+      finishedAtMs - startMs > SOCCER_MAX_REGULATION_WALL_MS
+    ) {
+      return refuse("possible_extra_time");
+    }
+  }
+  const match = /^(\d+)-(\d+)$/.exec(state.score ?? "");
+  if (!match) return refuse("score_unreadable");
+  const [first, second] = state.teams;
+  if (state.teams.length !== 2 || !first || !second || first === second) {
+    return refuse("teams_ambiguous");
+  }
+  const a = Number(match[1]);
+  const b = Number(match[2]);
+  if (a === b) return refuse("draw");
+  return { kind: "final", winnerName: a > b ? first : second, finishedAtMs };
 }
 
 /**
@@ -286,43 +340,21 @@ export function translateSportsFinals(
   for (const event of events) {
     const eventSlug = event.slug;
     const teams = (event.teams ?? []).map((t) => t.name ?? null);
-    const period = event.period ?? "";
-    const finishedMs = Date.parse(event.finishedTimestamp ?? "");
-    const startMs = Date.parse(event.startTime ?? "");
-    const scoreText = event.score ?? "";
-    const scoreMatch = /^(\d+)-(\d+)$/.exec(scoreText);
     const sport = sportAllowed(event);
-    const isSoccer = sport !== null && !SCORE_DECIDES_SPORTS.has(sport);
-
-    let eventRefusal: SportsFinalRefusal | null = null;
-    let winnerName: string | null = null;
-    if (event.ended !== true || !FINAL_PERIODS.has(period)) {
-      eventRefusal = "not_final";
-    } else if (sport === null) {
-      eventRefusal = "sport_unsupported";
-    } else if (!Number.isFinite(finishedMs)) {
-      eventRefusal = "no_finished_timestamp";
-    } else if (
-      isSoccer &&
-      (!Number.isFinite(startMs) ||
-        finishedMs - startMs > SOCCER_MAX_REGULATION_WALL_MS)
-    ) {
-      eventRefusal = "possible_extra_time";
-    } else if (!scoreMatch) {
-      eventRefusal = "score_unreadable";
-    } else if (
-      teams.length !== 2 ||
-      !teams[0] ||
-      !teams[1] ||
-      teams[0] === teams[1]
-    ) {
-      eventRefusal = "teams_ambiguous";
-    } else {
-      const a = Number(scoreMatch[1]);
-      const b = Number(scoreMatch[2]);
-      if (a === b) eventRefusal = "draw";
-      else winnerName = a > b ? teams[0] : teams[1];
-    }
+    const verdict = officialFinalWinner({
+      teams,
+      period: event.period ?? null,
+      ended: event.ended ?? null,
+      score: event.score ?? null,
+      startedAt: event.startTime ?? null,
+      finishedAt: event.finishedTimestamp ?? null,
+      sport,
+    });
+    const eventRefusal = verdict.kind === "refused" ? verdict.refusal : null;
+    const winnerName = verdict.kind === "final" ? verdict.winnerName : null;
+    const finishedMs = verdict.kind === "final" ? verdict.finishedAtMs : NaN;
+    const scoreText = event.score ?? "";
+    const period = event.period ?? "";
     const pendingReview = deriveSportsPendingReview(event.markets);
 
     for (const market of event.markets) {
@@ -416,8 +448,15 @@ export class PolymarketSportsResultsClient {
     this.fetchImpl = config?.fetchImpl ?? fetch;
   }
 
-  private async getJson<T>(url: URL, schema: z.ZodType<T, z.ZodTypeDef, unknown>): Promise<T> {
+  private async getJson<T>(
+    url: URL,
+    schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    if (signal?.aborted) throw new Error(`aborted ${url.pathname}`);
     const controller = new AbortController();
+    const onAbort = (): void => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const response = await this.fetchImpl(url.toString(), {
@@ -434,6 +473,7 @@ export class PolymarketSportsResultsClient {
       return parsed.data;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -447,6 +487,7 @@ export class PolymarketSportsResultsClient {
     endDateMin: Date;
     endDateMax: Date;
     observedAtMs: () => number;
+    signal?: AbortSignal;
   }): Promise<SportsFinalsRead> {
     const marketsUrl = new URL("/markets", this.gammaBaseUrl);
     marketsUrl.searchParams.set("sports_market_types", "moneyline");
@@ -454,7 +495,11 @@ export class PolymarketSportsResultsClient {
     marketsUrl.searchParams.set("end_date_min", params.endDateMin.toISOString());
     marketsUrl.searchParams.set("end_date_max", params.endDateMax.toISOString());
     marketsUrl.searchParams.set("limit", String(MONEYLINE_PAGE_LIMIT));
-    const page = await this.getJson(marketsUrl, GammaMoneylinePageSchema);
+    const page = await this.getJson(
+      marketsUrl,
+      GammaMoneylinePageSchema,
+      params.signal
+    );
 
     const finishedIds: string[] = [];
     const unfinished: SportsMoneylineCandidate[] = [];
@@ -474,7 +519,7 @@ export class PolymarketSportsResultsClient {
       const eventsUrl = new URL("/events", this.gammaBaseUrl);
       for (const id of readIds) eventsUrl.searchParams.append("id", id);
       eventsUrl.searchParams.set("limit", String(readIds.length));
-      events = await this.getJson(eventsUrl, GammaEventsReplySchema);
+      events = await this.getJson(eventsUrl, GammaEventsReplySchema, params.signal);
     }
     const observedAtMs = params.observedAtMs();
     const finished = translateSportsFinals(events, observedAtMs, this.gammaBaseUrl);
@@ -500,10 +545,14 @@ export class PolymarketSportsResultsClient {
   }
 
   /** Best ask (lowest ask level) and its size for one token. Throws on a bad reply. */
-  async getBookTop(tokenId: string, observedAtMs: () => number): Promise<ClobBookTop> {
+  async getBookTop(
+    tokenId: string,
+    observedAtMs: () => number,
+    signal?: AbortSignal
+  ): Promise<ClobBookTop> {
     const url = new URL("/book", this.clobBaseUrl);
     url.searchParams.set("token_id", tokenId);
-    const body = await this.getJson(url, ClobBookReplySchema);
+    const body = await this.getJson(url, ClobBookReplySchema, signal);
     const tickSize = num(body.tick_size);
     const minOrderShares = num(body.min_order_size);
     if (tickSize === null || tickSize <= 0 || minOrderShares === null || minOrderShares <= 0) {
@@ -523,6 +572,29 @@ export class PolymarketSportsResultsClient {
         bestAskShares = size;
       }
     }
-    return { tokenId, bestAsk, bestAskShares, tickSize, minOrderShares, observedAtMs: observedAtMs() };
+    let bestBid: number | null = null;
+    let bestBidShares: number | null = null;
+    for (const level of body.bids) {
+      const price = num(level.price);
+      const size = num(level.size);
+      if (price === null || size === null) {
+        throw new Error("unreadable reply /book level");
+      }
+      if (size <= 0) continue;
+      if (bestBid === null || price > bestBid) {
+        bestBid = price;
+        bestBidShares = size;
+      }
+    }
+    return {
+      tokenId,
+      bestAsk,
+      bestAskShares,
+      bestBid,
+      bestBidShares,
+      tickSize,
+      minOrderShares,
+      observedAtMs: observedAtMs(),
+    };
   }
 }

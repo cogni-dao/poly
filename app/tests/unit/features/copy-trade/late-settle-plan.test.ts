@@ -10,7 +10,10 @@
  * @internal
  */
 
-import { translateSportsFinals } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+	officialFinalWinner,
+	translateSportsFinals,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it } from "vitest";
 import {
 	DEFAULT_LATE_SETTLE_CONFIG,
@@ -270,6 +273,42 @@ describe("translateSportsFinals", () => {
 			observedAtMs: observed,
 		});
 		expect(c?.makerFeePerShare).toBe(0);
+	});
+
+	it("officialFinalWinner is pure over the game state", () => {
+		const state = {
+			teams: ["A", "B"],
+			period: "VFT",
+			ended: true,
+			score: "3-1",
+			startedAt: "2026-12-10T00:00:00Z",
+			finishedAt: "2026-12-10T02:00:00Z",
+			sport: "nhl",
+		};
+		expect(officialFinalWinner(state)).toEqual({
+			kind: "final",
+			winnerName: "A",
+			finishedAtMs: Date.parse("2026-12-10T02:00:00Z"),
+		});
+		expect(officialFinalWinner({ ...state, sport: null })).toEqual({
+			kind: "refused",
+			refusal: "sport_unsupported",
+		});
+		expect(officialFinalWinner({ ...state, score: "2-2" })).toMatchObject({
+			refusal: "draw",
+		});
+	});
+
+	it("names no token for a market without an official final", () => {
+		const [c] = translateSportsFinals(
+			[event({ ended: false, period: "Q4" })],
+			observed,
+		);
+		expect(c).toMatchObject({
+			fact: null,
+			winningTokenId: null,
+			losingTokenId: null,
+		});
 	});
 
 	it("maps the first-listed team when it has the higher score", () => {

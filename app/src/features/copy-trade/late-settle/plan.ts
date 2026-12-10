@@ -196,6 +196,10 @@ function screen(
 	nowMs: number,
 	perMarketCapUsdc: number,
 ): Screened {
+	// OFFICIAL_FINAL_REQUIRED — checked first, before token or book facts, so a
+	// book-only market is always refused, whatever its price.
+	const fact = c.resultFact;
+	if (fact === null) return refused(c, "not_eligible", "no_official_final");
 	if (
 		!c.conditionId ||
 		!c.winningTokenId ||
@@ -204,10 +208,6 @@ function screen(
 	) {
 		return refused(c, "invalid_facts", "token_mapping_invalid");
 	}
-	// OFFICIAL_FINAL_REQUIRED — checked before any book fact so a book-only
-	// market is always refused, whatever its price.
-	const fact = c.resultFact;
-	if (fact === null) return refused(c, "not_eligible", "no_official_final");
 	if (fact.status !== "final" || fact.pendingReview !== false) {
 		return refused(
 			c,
