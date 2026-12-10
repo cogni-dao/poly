@@ -116,7 +116,9 @@ vi.mock("@/bootstrap/graph-executor.factory", () => {
             runGraph: (req: any, ctx: any) => {
               return runInScope(
                 {
+                  // Mirrors runGraphWithScope: the caller is the subject; no identity falls back to another.
                   actorUserId: ctx.actorUserId,
+                  subjectUserId: ctx.actorUserId,
                   billing: options.billing,
                   usageSource: "litellm",
                   llmService: {},
