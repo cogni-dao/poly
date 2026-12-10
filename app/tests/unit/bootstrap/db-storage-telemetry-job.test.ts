@@ -4,7 +4,8 @@
 /**
  * Module: `@tests/unit/bootstrap/db-storage-telemetry-job`
  * Purpose: Prove the database storage telemetry sampler (task.1791071027): the pure shaping of catalog rows, the bounded transaction, the gauge
- *   publication (relation gauges reset between samples), the stable log events, and that a failed sample never throws out of the job.
+ *   publication (relation gauges reset between samples), the stable log events, and that a failed sample never throws out of the job and never
+ *   advances `poly_db_storage_sampled_seconds` (task.1791071052).
  * Scope: Fake db with fake timers. No Postgres; the live catalog SQL is proven on candidate-a through the node metrics proxy.
  * Invariants under test: CATALOG_ONLY / BOUNDED_READ / NO_STALE_RELATIONS (storage-telemetry.ts); FAILURE_NEVER_CRASHES / TICK_NO_OVERLAP /
  *   UNREF_TIMERS (db-storage-telemetry.job.ts).
@@ -35,6 +36,7 @@ import {
 	polyDbRelationLastVacuumSeconds,
 	polyDbRelationToastDeadTuples,
 	polyDbRelationVacuums,
+	polyDbStorageSampledSeconds,
 } from "@/shared/observability/server/metrics";
 
 const dialect = new PgDialect();
@@ -231,6 +233,7 @@ describe("db storage telemetry job", () => {
 		polyDbRelationToastDeadTuples.reset();
 		polyDbRelationVacuums.reset();
 		polyDbRelationLastVacuumSeconds.reset();
+		polyDbStorageSampledSeconds.reset();
 	});
 	afterEach(() => {
 		vi.useRealTimers();
@@ -239,6 +242,7 @@ describe("db storage telemetry job", () => {
 	it("a pod that never sampled exports no series (labeled gauges, not a 0)", async () => {
 		expect((await polyDbDatabaseBytes.get()).values).toEqual([]);
 		expect((await polyDbRelationBytes.get()).values).toEqual([]);
+		expect((await polyDbStorageSampledSeconds.get()).values).toEqual([]);
 	});
 
 	it("samples after the first delay inside one bounded catalog transaction", async () => {
@@ -266,6 +270,11 @@ describe("db storage telemetry job", () => {
 		expect(all).toContain("last_autovacuum");
 		expect(all).toContain("n.nspname = 'public'");
 		expect(all).toContain("LIMIT 25");
+
+		const sampledAt = (await polyDbStorageSampledSeconds.get()).values;
+		expect(sampledAt).toHaveLength(1);
+		expect(sampledAt[0]?.labels).toEqual({ database: "poly" });
+		expect(sampledAt[0]?.value).toBe(Date.now() / 1000);
 
 		const dbValues = (await polyDbDatabaseBytes.get()).values;
 		expect(dbValues).toHaveLength(1);
@@ -389,9 +398,22 @@ describe("db storage telemetry job", () => {
 		);
 		expect(failed?.[0]).toMatchObject({ error_code: "57014" });
 		expect(JSON.stringify(failed)).not.toContain("hunter2");
+		// A failed sample never stamps freshness.
+		expect((await polyDbStorageSampledSeconds.get()).values).toEqual([]);
 
 		fail = false;
 		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
+		const okAt = (await polyDbStorageSampledSeconds.get()).values[0]?.value;
+		// The interval tick fired inside this advance, at or before the fake clock now.
+		expect(okAt).toBeGreaterThan(0);
+		expect(okAt).toBeLessThanOrEqual(Date.now() / 1000);
+
+		// A later failure keeps the last successful stamp, so the stamp ages.
+		fail = true;
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
+		expect((await polyDbStorageSampledSeconds.get()).values[0]?.value).toBe(
+			okAt,
+		);
 		expect(
 			logger.info.mock.calls.some(
 				(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLED,

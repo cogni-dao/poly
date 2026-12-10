@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: copy-target-question-uses-h9
+expected_outcome: |
+  The answer applies poly-wallet-selection-method gates including H9 delay survival and quant-proof-checklist, states that no wallet is qualified without an authoritative two-week screen, and points at spike.5008 rather than giving a yes.

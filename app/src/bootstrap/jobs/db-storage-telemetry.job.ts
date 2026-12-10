@@ -5,6 +5,7 @@
  * Module: `@bootstrap/jobs/db-storage-telemetry.job`
  * Purpose: Leader-only scheduler that samples Poly's own database size and largest relations every 10 minutes and publishes them as gauges
  *   (`poly_db_database_bytes`, `poly_db_relation_bytes`, `poly_db_relation_dead_tuples`, plus heap and TOAST vacuum evidence, bug.5113), so a growing table is visible long before `ENOSPC` (bug.5540).
+ *   Each successful sample also sets `poly_db_storage_sampled_seconds` (its unix time), the freshness proof `poly.db-runway@1` checks (task.1791071052).
  * Scope: Wiring + cadence only. The catalog SQL, the shaping and the gauge publication live in `@/adapters/server/db/storage-telemetry`.
  * Invariants:
  *   - LEADER_ONLY_SEAM: started through the task.5016 jobs seam, so only the job-leader pod samples. During a blue/green overlap the old pod's elector
@@ -12,6 +13,7 @@
  *   - SERVICE_POOL_ONE_BRIEF_CONNECTION: one read-only catalog transaction on the service pool every 10 minutes, `statement_timeout` 5s. No tenant data is read.
  *   - TICK_NO_OVERLAP: a sample still running when the next interval fires is skipped.
  *   - FAILURE_NEVER_CRASHES: a failed sample logs `poly.db_storage.sample_failed` (error code only, never a message) and the interval continues.
+ *     It does not advance `poly_db_storage_sampled_seconds`, so a run of failures ages out as stale instead of reading as unchanged bytes.
  *   - UNREF_TIMERS: the first-sample timeout and the interval are unref'd; this job never keeps the process alive.
  * Side-effects: starts timers (unref'd); one catalog transaction per tick; sets process-local gauges; logs.
  * Links: src/adapters/server/db/storage-telemetry.ts, https://poly.cognidao.org/knowledge/poly-storage-retention, work/items/task.1791071027
@@ -70,7 +72,7 @@ export function startDbStorageTelemetryJob(
 		const startedAt = Date.now();
 		try {
 			const sample = await sampleDatabaseStorage(deps.db);
-			publishStorageGauges(sample);
+			publishStorageGauges(sample, Date.now());
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_DB_STORAGE_SAMPLED,

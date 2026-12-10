@@ -147,6 +147,8 @@ const FillAlgorithmInputSchema = z
 		min_shares: z.number().positive().optional(),
 		min_usdc_notional: z.number().positive().optional(),
 		tick_size: z.number().positive().optional(),
+		/** maker-only-placement: best ask at plan time; null = empty ask side. */
+		best_ask: z.number().gt(0).lt(1).nullable().optional(),
 		now_ms: z.number().finite().optional(),
 	})
 	.strict();

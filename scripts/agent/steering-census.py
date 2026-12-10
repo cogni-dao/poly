@@ -14,9 +14,14 @@ share from it with --from-ledger, or re-derive it from local transcripts with --
 
 Usage: python3 -I scripts/agent/steering-census.py [--since 2026-12-10] [--until 2026-12-13]
        [--show] [--ledger out.jsonl] [--from-ledger baseline.jsonl]
+
+Checkpoint cohort (hub atom poly-cognition-expert): --exposed "<exact orientation text>" keeps only
+sessions whose first delivered cognition bundle (the first SessionStart hook context) contains that
+text. --first N then keeps the first N such CEO messages by full timestamp (ties: session, line).
 """
 
 import argparse
+from datetime import datetime, timezone
 import glob
 import hashlib
 import json
@@ -32,6 +37,25 @@ TAGS = {
     r"|dont as|you'?re in charge|take ownership|i'?m afk|until green|finish up|now what"
     r"|do something|did you do anything|waiting|twiddl|thumbs|don'?t leave|limbo|well fix them",
 }
+
+
+def parse_instant(value):
+    """A timezone-aware UTC instant from an ISO timestamp; a bare minute or date counts as UTC."""
+    value = value.strip()
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    t = datetime.fromisoformat(value)
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def bound(value):
+    """An open bound is "" or 9999; anything else must parse, or the run stops."""
+    if value in ("", "9999"):
+        return None
+    try:
+        return parse_instant(value)
+    except ValueError:
+        raise SystemExit(f"invalid timestamp bound: {value!r}")
 
 
 def human_messages(path):
@@ -50,7 +74,27 @@ def human_messages(path):
         text = (content or "").strip() if isinstance(content, str) else ""
         if not text or text.startswith("<") or text.startswith("This session is being continued"):
             continue
-        yield d.get("timestamp", "")[:16], os.path.basename(path)[:8], text
+        yield d.get("timestamp", ""), os.path.basename(path)[:8], text
+
+
+def first_bundle(path):
+    """The bundle a session received before its first prompt, or "" when none was delivered.
+
+    Only SessionStart hook contexts before the first non-meta user event count. A later
+    resume hook cannot repair a session that started without a bundle."""
+    parts = []
+    for line in open(path, errors="ignore"):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        att = d.get("attachment") if isinstance(d.get("attachment"), dict) else {}
+        if att.get("type") == "hook_additional_context" and att.get("hookEvent") == "SessionStart":
+            content = att.get("content")
+            parts.append("\n".join(content) if isinstance(content, list) else str(content or ""))
+        elif d.get("type") == "user" and not d.get("isMeta"):
+            break
+    return "\n".join(parts)
 
 
 def main():
@@ -61,23 +105,47 @@ def main():
     ap.add_argument("--show", action="store_true", help="print each drive-failure message")
     ap.add_argument("--ledger", help="write one hashed row per message to this jsonl file")
     ap.add_argument("--from-ledger", help="reduce a frozen ledger instead of reading transcripts")
+    ap.add_argument("--exposed", help="keep sessions whose first delivered bundle contains this text")
+    ap.add_argument("--first", type=int, help="keep only the first N CEO messages, by full timestamp")
     a = ap.parse_args()
     rows = []
     if a.from_ledger:
         rows = [json.loads(line) for line in open(a.from_ledger)]
     else:
         for path in glob.glob(a.projects):
-            for ts, sess, text in human_messages(path):
+            bundle = first_bundle(path) if a.exposed else ""
+            if a.exposed and a.exposed not in bundle:
+                continue
+            exposure = hashlib.sha256(bundle.encode()).hexdigest() if bundle else None
+            session_id = os.path.splitext(os.path.basename(path))[0]
+            for n, (at, sess, text) in enumerate(human_messages(path)):
                 low = text.lower()
-                rows.append({"ts": ts, "session": sess,
+                rows.append({"ts": at[:16], "at": at, "line": n, "session": sess, "session_id": session_id,
+                             "exposure": exposure,
                              "tags": [t for t, rx in TAGS.items() if re.search(rx, low)],
                              "sha256": hashlib.sha256(text.encode()).hexdigest(),
                              "text": text})
-    rows = sorted((r for r in rows if a.since <= r["ts"] < a.until), key=lambda r: (r["ts"], r["session"]))
+    since, until = bound(a.since), bound(a.until)
+    kept, skipped = [], 0
+    for r in rows:
+        try:
+            r["instant"] = parse_instant(r.get("at") or r["ts"])
+        except (ValueError, KeyError):
+            skipped += 1  # a row without a valid timestamp is counted out loud, never guessed
+            continue
+        if (since is None or r["instant"] >= since) and (until is None or r["instant"] < until):
+            kept.append(r)
+    rows = sorted(kept, key=lambda r: (r["instant"], r.get("session_id", r["session"]), r.get("line", 0)))
+    if a.first:
+        rows = rows[:a.first]
     if a.ledger:
         with open(a.ledger, "w") as out:
             for r in rows:
-                out.write(json.dumps({k: r[k] for k in ("ts", "session", "tags", "sha256")}) + "\n")
+                keys = ("ts", "session", "tags", "sha256") + tuple(k for k in ("at", "line", "session_id", "exposure") if k in r)
+                row = {k: r[k] for k in keys}
+                if "at" in r:
+                    row["instant"] = r["instant"].isoformat(timespec="microseconds")
+                out.write(json.dumps(row) + "\n")
     total, sessions = len(rows), {r["session"] for r in rows}
     failures = [(r["ts"], r["session"], "+".join(r["tags"]), r.get("text", "").replace("\n", " ")[:160])
                 for r in rows if r["tags"]]
@@ -87,7 +155,8 @@ def main():
     share = round(100 * len(failures) / total, 1) if total else None
     print(json.dumps({"since": a.since, "until": a.until, "sessions": len(sessions),
                       "human_messages": total, "drive_failures": len(failures),
-                      "drive_failure_share_pct": share, "baseline_pct": 39.3}))
+                      "drive_failure_share_pct": share, "baseline_pct": 39.3,
+                      **({"skipped_no_timestamp": skipped} if skipped else {})}))
 
 
 if __name__ == "__main__":

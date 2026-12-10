@@ -83,11 +83,16 @@ const DEFAULT_MIN_TARGET_SIDE_FRACTION = 0.2;
  */
 const DEFAULT_VWAP_TOLERANCE = 0.005;
 /**
- * bug.5057 — bounded upward slippage over the target's fill price so a BUY is
- * marketable against the ask the target just swept (a bid AT the fill price
+ * bug.5057 — bounded upward slippage over the target's fill price, so a BUY
+ * bids up toward the book the target just swept (a bid AT the fill price
  * rested below the new best ask and the TTL sweep canceled it unfilled). The
- * effective limit is still capped at target VWAP + DEFAULT_VWAP_TOLERANCE and
- * 0.99, and sizing is recomputed at the higher price (spend never rises).
+ * limit is capped at target VWAP + DEFAULT_VWAP_TOLERANCE and 0.99, and
+ * sizing is recomputed at the higher price (spend never rises).
+ *
+ * maker-only-placement: the planner also caps the limit one tick below the
+ * best ask (`makerBuyCap`), and the adapter posts it post-only. So this
+ * allowance raises the bid toward the ask but can never cross it or pay the
+ * taker fee. Before that cap, it made about 98% of flagship fills taker.
  */
 const DEFAULT_BUY_SLIPPAGE_ALLOWANCE = 0.02;
 const DEFAULT_POSITION_FOLLOWUP_POLICY: PositionFollowupPolicy = {

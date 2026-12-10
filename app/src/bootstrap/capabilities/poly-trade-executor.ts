@@ -248,6 +248,7 @@ export interface PolyTradeExecutor {
     minShares: number;
     minUsdcNotional?: number;
     tickSize?: number;
+    topOfBook?: { bestBid: number | null; bestAsk: number | null };
   }>;
   /** Per-tenant live open orders from the CLOB. */
   listOpenOrders: () => Promise<OpenOrderSummary[]>;
@@ -415,6 +416,7 @@ type MarketExitAdapter = {
     shares: number;
     client_order_id: `0x${string}`;
     orderType?: "FOK" | "FAK";
+    allowTaker?: boolean;
   }) => Promise<OrderReceipt>;
 };
 
@@ -906,6 +908,9 @@ async function buildExecutor(
       shares,
       client_order_id: params.client_order_id,
       orderType: "FAK",
+      // maker-only-placement: the owner's manual exit is the one approved
+      // taker path. It pays the taker fee by the owner's explicit choice.
+      allowTaker: true,
     });
   }
 

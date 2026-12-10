@@ -247,6 +247,14 @@ export const polyDbDatabaseBytes = getOrCreateGauge(
   ["database"] as const
 );
 
+// task.1791071052: freshness of the bytes above. A stalled sampler keeps exporting its last
+// bytes; poly.db-runway@1 reads this to refuse a stale sample instead of reading zero growth.
+export const polyDbStorageSampledSeconds = getOrCreateGauge(
+  "poly_db_storage_sampled_seconds",
+  "Unix seconds of the last successful storage sample, set only by the job leader",
+  ["database"] as const
+);
+
 export const polyDbRelationBytes = getOrCreateGauge(
   "poly_db_relation_bytes",
   "Total relation bytes (table + indexes + TOAST) of the 25 largest public tables",

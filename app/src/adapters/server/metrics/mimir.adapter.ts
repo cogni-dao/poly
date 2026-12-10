@@ -6,6 +6,9 @@
  * Purpose: Prometheus HTTP API client for metrics queries (compatible with Grafana Cloud Mimir).
  * Scope: Implements MetricsQueryPort; HTTP client for Prometheus query API; handles auth, timeout, error mapping. Does not implement query building, k-anonymity logic, or caching.
  * Invariants: Uses basic auth; respects timeout via AbortSignal; converts HTTP errors to exceptions.
+ *   CALLER_CANCELLATION: an instant query's optional `signal` is combined with the adapter timeout (`AbortSignal.any`); either aborts fetch and the body read.
+ *   BYTE_CAP_BEFORE_DECODE: an instant query's optional `maxResponseBytes` is enforced while streaming the body, before JSON decoding; an oversized body
+ *   (by Content-Length or by bytes read) is cancelled and the query throws `MimirResponseTooLargeError`. Callers without these params are unchanged.
  * Side-effects: IO (HTTP requests to Prometheus/Mimir)
  * Notes: Queries use Prometheus HTTP API v1 format (query, query_range).
  * Links: Used by analytics service via container; uses PROMETHEUS_QUERY_URL + PROMETHEUS_READ_USERNAME/PASSWORD.
@@ -155,7 +158,12 @@ export class MimirMetricsAdapter implements MetricsQueryPort {
       );
     }
 
-    const result = await this.fetch<PrometheusInstantResult>(url);
+    const result = await this.fetch<PrometheusInstantResult>(url, {
+      ...(params.signal ? { signal: params.signal } : {}),
+      ...(params.maxResponseBytes !== undefined
+        ? { maxResponseBytes: params.maxResponseBytes }
+        : {}),
+    });
     return result;
   }
 
@@ -303,7 +311,10 @@ export class MimirMetricsAdapter implements MetricsQueryPort {
   /**
    * Internal fetch with auth, timeout, and error handling.
    */
-  private async fetch<T>(url: URL): Promise<T> {
+  private async fetch<T>(
+    url: URL,
+    opts: { signal?: AbortSignal; maxResponseBytes?: number } = {}
+  ): Promise<T> {
     const authHeader = `Basic ${Buffer.from(
       `${this.config.username}:${this.config.password}`
     ).toString("base64")}`;
@@ -314,6 +325,10 @@ export class MimirMetricsAdapter implements MetricsQueryPort {
       this.config.timeoutMs
     );
 
+    const signal = opts.signal
+      ? AbortSignal.any([controller.signal, opts.signal])
+      : controller.signal;
+
     try {
       const response = await fetch(url.toString(), {
         method: "GET",
@@ -321,7 +336,7 @@ export class MimirMetricsAdapter implements MetricsQueryPort {
           Authorization: authHeader,
           Accept: "application/json",
         },
-        signal: controller.signal,
+        signal,
       });
 
       if (!response.ok) {
@@ -339,7 +354,10 @@ export class MimirMetricsAdapter implements MetricsQueryPort {
         );
       }
 
-      const json = await response.json();
+      const json =
+        opts.maxResponseBytes === undefined
+          ? await response.json()
+          : await readJsonCapped(response, opts.maxResponseBytes);
 
       // Prometheus API wraps results in { status: "success", data: ... }
       if (json.status !== "success") {
@@ -356,6 +374,30 @@ export class MimirMetricsAdapter implements MetricsQueryPort {
 
       return json.data as T;
     } catch (error) {
+      if (error instanceof MimirResponseTooLargeError) {
+        logger.error(
+          {
+            event: EVENT_NAMES.ADAPTER_MIMIR_ERROR,
+            dep: "mimir",
+            reasonCode: "response_too_large",
+            maxResponseBytes: error.maxBytes,
+          },
+          EVENT_NAMES.ADAPTER_MIMIR_ERROR
+        );
+        throw error;
+      }
+      if (opts.signal?.aborted) {
+        // The caller cancelled (its own timeout or budget): not an adapter timeout.
+        logger.error(
+          {
+            event: EVENT_NAMES.ADAPTER_MIMIR_ERROR,
+            dep: "mimir",
+            reasonCode: "cancelled",
+          },
+          EVENT_NAMES.ADAPTER_MIMIR_ERROR
+        );
+        throw error;
+      }
       if (error instanceof Error && error.name === "AbortError") {
         logger.error(
           {
@@ -388,9 +430,49 @@ export class MimirMetricsAdapter implements MetricsQueryPort {
   }
 }
 
+/**
+ * Read a JSON body with a hard byte cap, before decoding. A declared
+ * Content-Length over the cap, or more bytes than the cap while streaming,
+ * cancels the body and throws.
+ */
+async function readJsonCapped(
+  response: Response,
+  maxBytes: number
+): Promise<{ status?: string; error?: string; data?: unknown }> {
+  const declared = Number(response.headers?.get("content-length") ?? NaN);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new MimirResponseTooLargeError(maxBytes);
+  }
+  const body = response.body;
+  if (!body) throw new Error("Mimir query failed: empty response body");
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new MimirResponseTooLargeError(maxBytes);
+    }
+    chunks.push(value);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Error Types
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** A response body larger than the caller's `maxResponseBytes`; the body was cancelled. */
+export class MimirResponseTooLargeError extends Error {
+  constructor(public readonly maxBytes: number) {
+    super(`Mimir response exceeds ${maxBytes} bytes`);
+    this.name = "MimirResponseTooLargeError";
+  }
+}
 
 export type TemplateQueryErrorCode =
   | "UNKNOWN_TEMPLATE"
