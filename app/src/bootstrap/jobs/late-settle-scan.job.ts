@@ -53,6 +53,8 @@ export function startLateSettleScanJob(deps: LateSettleScanJobDeps): () => void 
   const log = deps.logger.child({ component: "late-settle-scan-job" });
   let running = false;
   let stopped = false;
+  // RESOLUTION_ONCE_PER_PROCESS — closedTime high-water mark; lost on restart.
+  let resolutionHighWaterMs: number | null = null;
 
   log.info(
     {
@@ -78,12 +80,14 @@ export function startLateSettleScanJob(deps: LateSettleScanJobDeps): () => void 
     }
     running = true;
     try {
-      await runLateSettleScanTick({
+      const result = await runLateSettleScanTick({
         client: deps.client,
         logger: deps.logger,
         implementationRevision: deps.implementationRevision,
         now: Date.now,
+        resolutionHighWaterMs,
       });
+      resolutionHighWaterMs = result.resolutionHighWaterMs;
     } catch (err: unknown) {
       log.error(
         {
