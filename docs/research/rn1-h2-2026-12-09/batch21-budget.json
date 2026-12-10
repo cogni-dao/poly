@@ -1,0 +1,12 @@
+{
+  "recordedAt": "2026-12-10T00:33:27.120Z",
+  "startOffset": 2720,
+  "endOffset": 3520,
+  "newResponses": 20,
+  "newCompressedBytes": 481158,
+  "uncompressedDiskWrites": false,
+  "existingEvidencePreserved": true,
+  "metadataHashPairsVerified": 88,
+  "missingMetadataIds": 0,
+  "coordinationDeviation": "Initial claim HTTP525; shell continued with stale prior receipt.20 public metadata calls completed before reconciliation. Readback session none; subsequent fresh current-run claim succeeded. No further acquisition this run; correction recorded on hub."
+}
