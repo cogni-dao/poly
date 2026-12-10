@@ -58,15 +58,21 @@ def human_messages(path):
 
 
 def first_bundle(path):
-    """The cognition bundle a session actually received: its SessionStart hook contexts before the first prompt."""
+    """The bundle a session received before its first prompt, or "" when none was delivered.
+
+    Only SessionStart hook contexts before the first non-meta user event count. A later
+    resume hook cannot repair a session that started without a bundle."""
     parts = []
     for line in open(path, errors="ignore"):
-        d = json.loads(line) if line.strip().startswith("{") else {}
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
         att = d.get("attachment") if isinstance(d.get("attachment"), dict) else {}
         if att.get("type") == "hook_additional_context" and att.get("hookEvent") == "SessionStart":
             content = att.get("content")
             parts.append("\n".join(content) if isinstance(content, list) else str(content or ""))
-        elif d.get("type") == "user" and not d.get("isMeta") and parts:
+        elif d.get("type") == "user" and not d.get("isMeta"):
             break
     return "\n".join(parts)
 
@@ -87,22 +93,28 @@ def main():
         rows = [json.loads(line) for line in open(a.from_ledger)]
     else:
         for path in glob.glob(a.projects):
-            if a.exposed and a.exposed not in first_bundle(path):
+            bundle = first_bundle(path) if a.exposed else ""
+            if a.exposed and a.exposed not in bundle:
                 continue
+            exposure = hashlib.sha256(bundle.encode()).hexdigest() if bundle else None
+            session_id = os.path.splitext(os.path.basename(path))[0]
             for n, (at, sess, text) in enumerate(human_messages(path)):
                 low = text.lower()
-                rows.append({"ts": at[:16], "at": at, "line": n, "session": sess,
+                rows.append({"ts": at[:16], "at": at, "line": n, "session": sess, "session_id": session_id,
+                             "exposure": exposure,
                              "tags": [t for t, rx in TAGS.items() if re.search(rx, low)],
                              "sha256": hashlib.sha256(text.encode()).hexdigest(),
                              "text": text})
-    rows = sorted((r for r in rows if a.since <= r["ts"] < a.until),
-                  key=lambda r: (r.get("at", r["ts"]), r["session"], r.get("line", 0)))
+    instant = lambda r: r.get("at") or r["ts"]  # full UTC instant; frozen baseline rows carry minutes only
+    rows = sorted((r for r in rows if a.since <= instant(r) < a.until),
+                  key=lambda r: (instant(r), r.get("session_id", r["session"]), r.get("line", 0)))
     if a.first:
         rows = rows[:a.first]
     if a.ledger:
         with open(a.ledger, "w") as out:
             for r in rows:
-                out.write(json.dumps({k: r[k] for k in ("ts", "session", "tags", "sha256")}) + "\n")
+                keys = ("ts", "session", "tags", "sha256") + tuple(k for k in ("at", "line", "session_id", "exposure") if k in r)
+                out.write(json.dumps({k: r[k] for k in keys}) + "\n")
     total, sessions = len(rows), {r["session"] for r in rows}
     failures = [(r["ts"], r["session"], "+".join(r["tags"]), r.get("text", "").replace("\n", " ")[:160])
                 for r in rows if r["tags"]]
