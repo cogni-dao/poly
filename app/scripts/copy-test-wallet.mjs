@@ -54,9 +54,9 @@ for (const file of [".env.local", ".env.cogni"]) {
   if (!existsSync(path)) continue;
   for (const line of readFileSync(path, "utf8").split("\n")) {
     const match = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line.trim());
-    if (match && process.env[match[1]] === undefined) {
-      process.env[match[1]] = match[2].replace(/^["']|["']$/g, "");
-    }
+    const value = match?.[2].replace(/^["']|["']$/g, "");
+    // Blank lines from .env.cogni.example must not mask a later or fallback value.
+    if (match && value && !process.env[match[1]]) process.env[match[1]] = value;
   }
 }
 
@@ -70,14 +70,15 @@ const TOKENS = {
 };
 const DATA_API = "https://data-api.polymarket.com";
 const RPC = process.env.POLYGON_RPC_URL;
-if (!RPC) {
-  // The SDK default RPC rejects JSON-RPC batches above 10 calls (PR #377).
+// busy-target needs no RPC; every chain command does. The SDK default RPC
+// rejects JSON-RPC batches above 10 calls (PR #377), so never fall back to it.
+if (!RPC && process.argv[2] !== "busy-target") {
   console.error("missing POLYGON_RPC_URL in .env.local or .env.cogni");
   process.exit(2);
 }
 
 const env = (name, fallback) => {
-  const value = process.env[name] ?? (fallback && process.env[fallback]);
+  const value = process.env[name] || (fallback && process.env[fallback]);
   if (!value) throw new Error(`missing ${name} in .env.cogni (run init first)`);
   return value;
 };
@@ -272,6 +273,7 @@ async function fund() {
     value: sendable,
   });
   const receipt = await pc.waitForTransactionReceipt({ hash });
+  if (receipt.status !== "success") process.exitCode = 1;
   console.log(
     JSON.stringify({
       sent_pol: formatUnits(sendable, 18),
