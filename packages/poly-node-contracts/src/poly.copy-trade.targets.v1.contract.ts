@@ -247,3 +247,11 @@ export type PolyCopyTradeTargetUpdateInput = z.infer<
 export type PolyCopyTradeTargetUpdateOutput = z.infer<
   typeof polyCopyTradeTargetUpdateOperation.output
 >;
+
+/**
+ * The target row view and its policy fields, exported so the story.5037 write capability
+ * (`poly.account.copy-setup-apply.v1`) composes them instead of retyping them (CAPABILITY_DEFINED_ONCE).
+ */
+export const PolyCopyTradeTargetSchema = targetSchema;
+export const PolyCopyTradeTargetPolicySchema = targetPolicySchema;
+export const PolyCopyTradeSizingPolicyKindSchema = sizingPolicyKindSchema;

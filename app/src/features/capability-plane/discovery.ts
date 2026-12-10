@@ -171,7 +171,12 @@ export function accountReadDiscoveryEndpoints(
 const WRITE_DISCOVERY_NAMES: Record<
   PolyAccountWriteOperationId,
   { action: string; endpoint: string }
-> = {};
+> = {
+  "poly.account.copy-setup-apply.v1": {
+    action: "applyCopySetup",
+    endpoint: "copySetupApply",
+  },
+};
 
 export type AccountWriteDiscoveryAction = {
   method: AccountWriteOperation["method"];

@@ -21,6 +21,7 @@
 import {
   defineAccountReadOperation,
   POLY_ACCOUNT_READ_OPERATIONS,
+  POLY_ACCOUNT_WRITE_OPERATIONS,
   polyAccountReadCopySetupOperation,
   polyAccountReadCopySetupOwnerOperation,
   polyAccountReadCopyTradeInvestigationEvidenceOperation,
@@ -38,6 +39,8 @@ import { z } from "zod";
 import {
   accountReadDiscoveryActions,
   accountReadDiscoveryEndpoints,
+  accountWriteDiscoveryActions,
+  accountWriteDiscoveryEndpoints,
   projectSchema,
 } from "@/features/capability-plane/discovery";
 import { ACCOUNT_READ_TERMINAL_EVENTS } from "@/features/capability-plane/handlers";
@@ -333,6 +336,31 @@ describe("discovery projection", () => {
       copyTradePnl: `${ORIGIN}/api/v1/poly/research/copy-trade-pnl`,
       copyTradeInvestigation: `${ORIGIN}${polyAccountReadCopyTradeInvestigationOperation.path}`,
       copyTradeInvestigationEvidence: `${ORIGIN}${polyAccountReadCopyTradeInvestigationEvidenceOperation.path}`,
+    });
+  });
+});
+
+// story.5037: the write catalog projects into discovery with its own scope and the `account:read` it also needs, so an agent learns
+// the write door from the same document it learns the reads from.
+describe("account-write discovery", () => {
+  it("publishes every write descriptor with its poly.-prefixed scope, account:read, and a derived input schema", () => {
+    const actions = accountWriteDiscoveryActions(ORIGIN);
+    expect(Object.keys(actions)).toHaveLength(POLY_ACCOUNT_WRITE_OPERATIONS.length);
+    expect(actions.applyCopySetup).toMatchObject({
+      method: "POST",
+      endpoint: `${ORIGIN}/api/v1/poly/account/copy-setup`,
+      auth: {
+        type: "bearer",
+        requiredScope: "poly.account:write",
+        alsoRequires: "account:read",
+      },
+    });
+    expect(actions.applyCopySetup?.inputSchema).toBeDefined();
+    expect(JSON.stringify(actions.applyCopySetup?.inputSchema)).toContain(
+      "lease_seconds",
+    );
+    expect(accountWriteDiscoveryEndpoints(ORIGIN)).toMatchObject({
+      copySetupApply: `${ORIGIN}/api/v1/poly/account/copy-setup`,
     });
   });
 });

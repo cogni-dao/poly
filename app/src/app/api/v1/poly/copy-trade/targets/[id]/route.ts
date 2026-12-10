@@ -3,43 +3,76 @@
 
 /**
  * Module: `@app/api/v1/poly/copy-trade/targets/[id]`
- * Purpose: HTTP DELETE/PATCH for one of the calling user's tracked Polymarket wallets.
- *          DELETE soft-deletes by setting `disabled_at`; PATCH updates the per-target
- *          mirror sizing policy. Per https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md.
- * Scope: Validators + RLS-scoped UPDATEs. No cross-tenant access.
+ * Purpose: HTTP DELETE/PATCH for one tracked Polymarket wallet. DELETE soft-deletes (`disabled_at`); PATCH replaces the per-target
+ *          mirror policy. Per https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md.
+ * Scope: Owner transports of `poly.account.copy-setup-apply.v1` (story.5037). Each resolves the row's account as the caller sees it
+ *        (RLS-clamped), then calls the same executor and guarded handler as `POST /api/v1/poly/account/copy-setup`.
  * Invariants:
- *   - TENANT_SCOPED: UPDATE runs under `withTenantScope(appDb, sessionUser.id)`. RLS
- *     clamp means a user attempting to delete another user's row sees 0 rows
- *     affected → returns 404. Cross-tenant visibility blocked at the DB layer.
- *   - SOFT_DELETE: writes `disabled_at = now()` rather than DELETE. Preserves
- *     attribution history in `poly_copy_trade_fills`.
- *   - SAFE_POLICY_ASSIGNMENT: PATCH compares `mirror_activated_at`, advances it
- *     as the config revision, and clears old position-gap baselines atomically.
- * Side-effects: IO (Postgres UPDATE via appDb).
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md, work/items/task.0318
+ *   - ONE_DOOR (story.5037): a granted bearer here gets exactly the outcome it gets on the new route: the environment allowlist, the
+ *     ceiling, the lease, own-rows-only and the audit row. The credential never picks the guards.
+ *   - TENANT_SCOPED: a row the caller cannot see, an absent row and a disabled row are the same 404.
+ *   - SOFT_DELETE: DELETE writes `disabled_at`; history in `poly_copy_trade_fills` is kept.
+ *   - SAFE_POLICY_ASSIGNMENT: PATCH carries the revision it read (`expected_mirror_activated_at`); a stale save is a 409
+ *     (`stale_target_policy`). A successful save advances the revision and clears old position-gap baselines atomically.
+ * Side-effects: IO (via the capability plane).
+ * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md, work/items/task.0318, story.5037
  * @public
  */
 
-import { withTenantScope } from "@cogni/db-client";
-import { toUserId, userActor } from "@cogni/ids";
 import {
-  polyCopyTargetConditionBaseline,
-  polyCopyTradeTargets,
-} from "@cogni/poly-db-schema";
-import {
+  polyAccountWriteCopySetupApplyOperation,
   polyCopyTradeTargetDeleteOperation,
   polyCopyTradeTargetUpdateOperation,
 } from "@cogni/poly-node-contracts";
-import { and, eq, isNull, sql } from "drizzle-orm";
-import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
+import { accountWriteRefusalResponse } from "@/app/_lib/capability-plane/account-write-route";
 import { resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
-import { targetIdFromWallet } from "@/features/copy-trade/target-id";
+import {
+  ACCOUNT_WRITE_TERMINAL_EVENTS,
+  copySetupApplyHandler,
+  executeAccountWrite,
+  resolveCopyTargetForPrincipal,
+} from "@/features/capability-plane";
+import { serverEnv } from "@/shared/env/server-env";
+import type { RequestContext } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
+
+const notFound = () =>
+  accountWriteRefusalResponse({ status: "not_found" });
+
+/** Resolve the row's account as the caller sees it, then run the one guarded copy-setup write. */
+async function applyToTarget(
+  ctx: RequestContext,
+  principalId: string,
+  targetId: string,
+  change: Record<string, unknown>,
+) {
+  const db = resolveAppDb();
+  const row = await resolveCopyTargetForPrincipal(db, principalId, targetId);
+  if (!row) return null;
+  return executeAccountWrite({
+    db,
+    ctx,
+    operation: polyAccountWriteCopySetupApplyOperation,
+    principalId,
+    rawInput: {
+      ...change,
+      billing_account_id: row.billingAccountId,
+      target_wallet: row.targetWallet,
+      target_id: targetId,
+    },
+    deployEnvironment: serverEnv().DEPLOY_ENVIRONMENT,
+    eventName:
+      ACCOUNT_WRITE_TERMINAL_EVENTS[polyAccountWriteCopySetupApplyOperation.id],
+    handler: copySetupApplyHandler({
+      resolveEffectiveKind: sizingPolicyKindForTargetWallet,
+    }),
+  });
+}
 
 export const DELETE = wrapRouteHandlerWithLogging<{
   params: Promise<{ id: string }>;
@@ -61,38 +94,11 @@ export const DELETE = wrapRouteHandlerWithLogging<{
       );
     }
 
-    const appDb = resolveAppDb() as unknown as PostgresJsDatabase<
-      Record<string, unknown>
-    >;
-    const actorId = userActor(toUserId(sessionUser.id));
-
-    const updatedRows = await withTenantScope(appDb, actorId, async (tx) =>
-      tx
-        .update(polyCopyTradeTargets)
-        .set({ disabledAt: new Date() })
-        .where(
-          and(
-            eq(polyCopyTradeTargets.id, parsed.data.id),
-            isNull(polyCopyTradeTargets.disabledAt),
-          ),
-        )
-        .returning({ id: polyCopyTradeTargets.id }),
-    );
-
-    if (updatedRows.length === 0) {
-      // RLS-clamped UPDATE returned 0 rows — either the row never existed,
-      // already disabled, or belongs to another tenant. All collapse to 404
-      // (do not distinguish — would leak existence across tenants).
-      return NextResponse.json(
-        { error: "Tracked wallet not found" },
-        { status: 404 },
-      );
-    }
-
-    ctx.log.info(
-      { target_id: parsed.data.id },
-      "poly.copy_trade.targets.delete_success",
-    );
+    const outcome = await applyToTarget(ctx, sessionUser.id, parsed.data.id, {
+      action: "disable",
+    });
+    if (!outcome) return notFound();
+    if (outcome.status !== "ok") return accountWriteRefusalResponse(outcome);
 
     return NextResponse.json(
       polyCopyTradeTargetDeleteOperation.output.parse({ deleted: true }),
@@ -129,219 +135,28 @@ export const PATCH = wrapRouteHandlerWithLogging<{
       );
     }
 
-    const appDb = resolveAppDb() as unknown as PostgresJsDatabase<
-      Record<string, unknown>
-    >;
-    const actorId = userActor(toUserId(sessionUser.id));
-
     // PATCH carries the complete next policy. This makes selection explicit
     // and prevents a hidden stored kind from changing how visible knobs behave.
-    const updateSet: Record<string, unknown> = {
-      mirrorFilterPercentile: parsed.data.mirror_filter_percentile,
-      mirrorMaxUsdcPerTrade: parsed.data.mirror_max_usdc_per_trade.toFixed(2),
-      sizingPolicyKind: parsed.data.sizing_policy_kind,
-      // The activation timestamp doubles as the config revision token.
-      // Millisecond precision matches ISO JSON; Postgres otherwise retains
-      // microseconds that a round-tripped browser token cannot reproduce.
-      mirrorActivatedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()), date_trunc('milliseconds', ${polyCopyTradeTargets.mirrorActivatedAt}) + interval '1 millisecond')`,
-    };
-    if (parsed.data.target_range_max_usdc !== undefined) {
-      updateSet.targetRangeMaxUsdc =
-        parsed.data.target_range_max_usdc.toFixed(2);
-    }
-    if (parsed.data.mirror_max_alloc_per_condition_usdc !== undefined) {
-      updateSet.mirrorMaxAllocPerConditionUsdc =
-        parsed.data.mirror_max_alloc_per_condition_usdc.toFixed(2);
-    }
-    if (parsed.data.mirror_capital_budget_usdc !== undefined) {
-      updateSet.mirrorCapitalBudgetUsdc =
-        parsed.data.mirror_capital_budget_usdc === null
-          ? null
-          : parsed.data.mirror_capital_budget_usdc.toFixed(2);
-    }
-    if (parsed.data.min_entry_price !== undefined) {
-      updateSet.minEntryPrice =
-        parsed.data.min_entry_price === null
-          ? null
-          : parsed.data.min_entry_price.toFixed(4);
-    }
-
-    const updateResult = await withTenantScope(appDb, actorId, async (tx) => {
-      const currentRows = await tx
-        .select({
-          billing_account_id: polyCopyTradeTargets.billingAccountId,
-          target_wallet: polyCopyTradeTargets.targetWallet,
-          mirror_activated_at: polyCopyTradeTargets.mirrorActivatedAt,
-        })
-        .from(polyCopyTradeTargets)
-        .where(
-          and(
-            eq(polyCopyTradeTargets.id, parsed.data.id),
-            isNull(polyCopyTradeTargets.disabledAt),
-          ),
-        )
-        .limit(1);
-
-      const current = currentRows[0];
-      if (!current) return { status: "not_found" as const };
-
-      const expectedActivatedAt = new Date(
-        parsed.data.expected_mirror_activated_at,
-      );
-      if (
-        current.mirror_activated_at.getTime() !== expectedActivatedAt.getTime()
-      ) {
-        return { status: "conflict" as const };
-      }
-
-      const updatedRows = await tx
-        .update(polyCopyTradeTargets)
-        .set(updateSet)
-        .where(
-          and(
-            eq(polyCopyTradeTargets.id, parsed.data.id),
-            sql`date_trunc('milliseconds', ${polyCopyTradeTargets.mirrorActivatedAt}) = ${parsed.data.expected_mirror_activated_at}::timestamptz`,
-            isNull(polyCopyTradeTargets.disabledAt),
-          ),
-        )
-        .returning({
-          id: polyCopyTradeTargets.id,
-          target_wallet: polyCopyTradeTargets.targetWallet,
-          mirror_filter_percentile: polyCopyTradeTargets.mirrorFilterPercentile,
-          mirror_max_usdc_per_trade: polyCopyTradeTargets.mirrorMaxUsdcPerTrade,
-          sizing_policy_kind: polyCopyTradeTargets.sizingPolicyKind,
-          target_range_max_usdc: polyCopyTradeTargets.targetRangeMaxUsdc,
-          mirror_max_alloc_per_condition_usdc:
-            polyCopyTradeTargets.mirrorMaxAllocPerConditionUsdc,
-          mirror_capital_budget_usdc:
-            polyCopyTradeTargets.mirrorCapitalBudgetUsdc,
-          min_entry_price: polyCopyTradeTargets.minEntryPrice,
-          mirror_activated_at: polyCopyTradeTargets.mirrorActivatedAt,
-        });
-
-      const updated = updatedRows[0];
-      if (!updated) return { status: "conflict" as const };
-
-      // A position-gap baseline belongs to the previous activation. Clearing
-      // it atomically ensures the first BUY under the new configuration takes
-      // a fresh baseline instead of silently reusing stale position state.
-      await tx
-        .delete(polyCopyTargetConditionBaseline)
-        .where(
-          and(
-            eq(
-              polyCopyTargetConditionBaseline.billingAccountId,
-              current.billing_account_id,
-            ),
-            eq(
-              polyCopyTargetConditionBaseline.targetId,
-              targetIdFromWallet(current.target_wallet as `0x${string}`),
-            ),
-          ),
-        );
-
-      return { status: "updated" as const, row: updated };
+    const { id: targetId, ...policy } = parsed.data;
+    // A delegate's lease rides on the body too (`lease_seconds`), so old and new routes take the same input.
+    const leaseSeconds =
+      typeof body === "object" &&
+      body !== null &&
+      "lease_seconds" in body
+        ? (body as { lease_seconds?: unknown }).lease_seconds
+        : undefined;
+    const outcome = await applyToTarget(ctx, sessionUser.id, targetId, {
+      ...policy,
+      action: "set",
+      ...(leaseSeconds !== undefined ? { lease_seconds: leaseSeconds } : {}),
     });
-
-    if (updateResult.status === "not_found") {
-      return NextResponse.json(
-        { error: "Tracked wallet not found" },
-        { status: 404 },
-      );
-    }
-    if (updateResult.status === "conflict") {
-      return NextResponse.json(
-        {
-          error: "Target policy changed since it was loaded; refresh and retry",
-          code: "stale_target_policy",
-        },
-        { status: 409 },
-      );
-    }
-
-    const row = updateResult.row;
-
-    const storedSizingPolicyKind = coercePatchedSizingPolicyKind(
-      row.sizing_policy_kind,
-    );
-    const effectiveKind = sizingPolicyKindForTargetWallet(
-      row.target_wallet as `0x${string}`,
-      storedSizingPolicyKind,
-    );
-    const targetRangeMaxUsdc =
-      row.target_range_max_usdc === null
-        ? null
-        : Number(row.target_range_max_usdc);
-    const mirrorMaxAllocPerConditionUsdc =
-      row.mirror_max_alloc_per_condition_usdc === null
-        ? null
-        : Number(row.mirror_max_alloc_per_condition_usdc);
-    const mirrorCapitalBudgetUsdc =
-      row.mirror_capital_budget_usdc === null
-        ? null
-        : Number(row.mirror_capital_budget_usdc);
-    const minEntryPrice =
-      row.min_entry_price === null ? null : Number(row.min_entry_price);
-
-    ctx.log.info(
-      {
-        target_id: parsed.data.id,
-        mirror_filter_percentile: row.mirror_filter_percentile,
-        mirror_max_usdc_per_trade: row.mirror_max_usdc_per_trade,
-        sizing_policy_kind: storedSizingPolicyKind,
-        target_range_max_usdc: targetRangeMaxUsdc,
-        mirror_max_alloc_per_condition_usdc: mirrorMaxAllocPerConditionUsdc,
-        mirror_capital_budget_usdc: mirrorCapitalBudgetUsdc,
-        min_entry_price: minEntryPrice,
-      },
-      "poly.copy_trade.targets.update_success",
-    );
-
-		// Compatibility display field only. position_gap v2 ignores it entirely.
-		const mirrorUsdc = Number(row.mirror_max_usdc_per_trade);
+    if (!outcome) return notFound();
+    if (outcome.status !== "ok") return accountWriteRefusalResponse(outcome);
 
     return NextResponse.json(
       polyCopyTradeTargetUpdateOperation.output.parse({
-        target: {
-          target_id: row.id,
-          target_wallet: row.target_wallet,
-          mirror_usdc: mirrorUsdc,
-          mirror_filter_percentile: row.mirror_filter_percentile,
-          mirror_max_usdc_per_trade: Number(row.mirror_max_usdc_per_trade),
-          sizing_policy_kind: effectiveKind,
-          target_range_max_usdc: targetRangeMaxUsdc,
-          mirror_max_alloc_per_condition_usdc: mirrorMaxAllocPerConditionUsdc,
-          mirror_capital_budget_usdc: mirrorCapitalBudgetUsdc,
-          min_entry_price: minEntryPrice,
-          mirror_activated_at: row.mirror_activated_at.toISOString(),
-          source: "db",
-        },
+        target: outcome.data.target,
       }),
     );
   },
 );
-
-/**
- * Narrow a DB text column to the stored-sizing-policy-kind union. DB CHECK
- * enforces the enum at write time, so an unknown value here means schema
- * drift — fail closed to `'auto'`.
- */
-function coercePatchedSizingPolicyKind(
-  value: string,
-):
-  | "auto"
-  | "min_bet"
-  | "target_percentile_scaled"
-  | "position_gap"
-  | "mirror_fill_exact" {
-  if (
-    value === "auto" ||
-    value === "min_bet" ||
-    value === "target_percentile_scaled" ||
-    value === "position_gap" ||
-    value === "mirror_fill_exact"
-  ) {
-    return value;
-  }
-  return "auto";
-}

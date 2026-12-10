@@ -71,11 +71,13 @@ export async function setup() {
       `🔌 Connected to ${connectionInfo.current_database} @ ${connectionInfo.server_addr ?? "unknown"}:${connectionInfo.server_port}`
     );
 
-    // Dynamically discover all user tables (exclude postgres system tables)
+    // Dynamically discover all user tables (exclude postgres system tables).
+    // `poly_copy_setup_audit` is append-only by design (migration 0109 revokes TRUNCATE and a trigger raises), so it is never reset.
     const tables = await sql<{ tablename: string }[]>`
       SELECT tablename
       FROM pg_tables
       WHERE schemaname = 'public'
+        AND tablename <> 'poly_copy_setup_audit'
     `;
 
     if (tables.length === 0) {

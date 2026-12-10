@@ -85,3 +85,9 @@ export {
   type ExecuteAccountWriteArgs,
 } from "./execute-account-write";
 export { ACCOUNT_WRITE_TERMINAL_EVENTS } from "./write-handlers";
+export {
+  type CopySetupApplyBinding,
+  copySetupApplyHandler,
+  resolveCopyTargetCreateAccount,
+  resolveCopyTargetForPrincipal,
+} from "./copy-setup-apply-handler";

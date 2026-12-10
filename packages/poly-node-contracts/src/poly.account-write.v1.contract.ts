@@ -21,6 +21,8 @@
 
 import type { z } from "zod";
 
+import { polyAccountCopySetupApplyOperation } from "./poly.account.copy-setup-apply.v1.contract";
+
 /** "Change your account settings": the write peer of `account:read`, approved by the account owner on `/profile`, until Off. */
 export const POLY_ACCOUNT_WRITE_SCOPE = "poly.account:write" as const;
 
@@ -60,11 +62,24 @@ export function defineAccountWriteOperation<
   return operation;
 }
 
+/** `POST /api/v1/poly/account/copy-setup`: create, tune or disable one copy target (capability A, task.1791071047). */
+export const polyAccountWriteCopySetupApplyOperation =
+  defineAccountWriteOperation({
+    ...polyAccountCopySetupApplyOperation,
+    requiredScope: POLY_ACCOUNT_WRITE_SCOPE,
+    method: "POST",
+    path: "/api/v1/poly/account/copy-setup",
+    readOnly: false,
+    accountFrom: "input",
+  });
+
 /**
  * The account-write catalog. Discovery, handler binding and terminal-event maps derive from this one array, so adding a write without
  * wiring every surface is a type error.
  */
-export const POLY_ACCOUNT_WRITE_OPERATIONS = [] as const satisfies readonly AccountWriteOperation[];
+export const POLY_ACCOUNT_WRITE_OPERATIONS = [
+  polyAccountWriteCopySetupApplyOperation,
+] as const;
 
 export type PolyAccountWriteOperation =
   (typeof POLY_ACCOUNT_WRITE_OPERATIONS)[number];

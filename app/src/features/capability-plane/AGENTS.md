@@ -47,6 +47,32 @@ the principal it carries.
 REST transport lives in `@app/_lib/capability-plane/account-read-route`; route
 modules only name a descriptor, its binding, and `resolveDb: resolveAppDb`.
 
+### Account writes (story.5037)
+
+- `executeAccountWrite(args)` — the write executor: input parse → tenant
+  transaction → `authorizeAccountWrite()` (write scope, plus `account:read` for a
+  delegate) → environment allowlist for a delegate (`candidate-a` only; unset or
+  unknown denies; owners are never gated) → access-decision event → handler →
+  output parse inside the transaction → ONE terminal event. A handler refusal
+  (`invalid_input` 400, `conflict` 409, `not_found` 404) rolls back. Every
+  denial is the same 404 as an absent account.
+- `POLY_ACCOUNT_WRITE_OPERATIONS` (in `@cogni/poly-node-contracts`) is the write
+  catalog; `ACCOUNT_WRITE_TERMINAL_EVENTS` (`write-handlers.ts`) and the write
+  `DISCOVERY_NAMES` (`discovery.ts`) are keyed by its id union.
+- `copySetupApplyHandler(binding)` — the ONE guarded handler of
+  `poly.account.copy-setup-apply.v1`. `POST /api/v1/poly/account/copy-setup` and
+  the owner's `POST /copy-trade/targets`, `PATCH`/`DELETE /copy-trade/targets/:id`
+  all call it, so a delegate gets the $5 ceiling and wallet cap (400), own rows
+  only (409 `target_not_agent_created`), the lease (default 1800 s, max 7200 s),
+  at most 5 active agent targets (409), revision and idempotency 409s and one
+  `poly_copy_setup_audit` row per change, on every route.
+- REST transport: `@app/_lib/capability-plane/account-write-route`.
+
+To add a write: add a descriptor to `poly.account-write.v1.contract.ts`, its
+event to `ACCOUNT_WRITE_TERMINAL_EVENTS`, its names to `WRITE_DISCOVERY_NAMES`,
+its route id to a `routeOnlyCapabilities` entry in `app/src/node-extensions.ts`,
+and delegated write policies (both scopes) for every table it writes.
+
 ## Invariants
 
 - DISPATCH_ORDER_IS_THE_CONTRACT — input parse → tenant transaction →
