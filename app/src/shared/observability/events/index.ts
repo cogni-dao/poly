@@ -20,8 +20,6 @@ import {
 export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
 	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
-	// copy_test_wallet (story.5037): one terminal event per test order request.
-	POLY_COPY_TEST_WALLET_ORDER: "poly.copy_test_wallet.order",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.
 	ADAPTER_SANDBOX_PUSH_TOKEN: "adapter.sandbox.push_token",

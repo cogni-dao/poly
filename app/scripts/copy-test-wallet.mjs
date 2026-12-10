@@ -3,27 +3,22 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * copy_test_wallet CLI (story.5037). The agent-run Polymarket wallet that the
- * candidate-a flagship copy-targets. Skill: poly-test-expert. Atom: copy-test-wallet.
+ * copy_test_wallet CLI (story.5037). A Privy server wallet in the agent's local
+ * Privy app, with a Polymarket Deposit Wallet. It does not trade: the CLOB
+ * geoblocks the agent's machine (US), and posting its orders from another
+ * region would circumvent that geoblock (hub atom polymarket-two-geo-boundaries).
+ * Skill: poly-test-expert. Atom: copy-test-wallet.
  *
  * Run from the repo root with the local Privy app env loaded:
  *   set -a; source .env.local; set +a
  *   node app/scripts/copy-test-wallet.mjs <command>
  *
  * Commands
- *   status              addresses, balances, positions, last trades (reads only)
- *   setup               idempotent: deploy Deposit Wallet + gasless trading approvals
- *   fund-address        Polymarket bridge address: any Polygon USDC/USDC.e/POL sent there lands as pUSD
- *   pick                one liquid, fee-free, open market token with an ask under 0.9
- *   busy-target         public wallets trading most often in the last 30 min (no-spend target source)
- *   buy <token> [usd]   FOK BUY (default $1) through candidate-a (the CLOB geoblocks this machine)
- *   sell <token> <sh>   FOK SELL of <sh> shares through candidate-a
+ *   status                           addresses, balances, positions, last trades (reads only)
+ *   busy-target                      fee-free public wallets trading most often in the last 30 min:
+ *                                    the copy-target source for candidate placement proofs
  *   withdraw <asset> <amount> <to>   gasless ERC-20 transfer out of the Deposit Wallet
- *                       (asset pUSD | USDC.e | USDC). Runs locally: a relayer
- *                       transaction, not a CLOB order, so the geoblock does not apply.
- *
- * buy/sell need COGNI_NODE_API_KEY_CANDIDATE (from .env.cogni). This script never
- * posts an order itself: orders come from the candidate-a workload.
+ *                                    (asset pUSD | USDC.e | USDC); a relayer transaction, not an order
  */
 
 import { PrivyClient } from "@privy-io/node";
@@ -35,7 +30,6 @@ import {
   erc20Abi,
   formatUnits,
   http,
-  maxUint256,
   parseUnits,
 } from "viem";
 import { polygon } from "viem/chains";
@@ -177,31 +171,6 @@ async function depositClient() {
   return dep;
 }
 
-async function setup() {
-  const dep = await depositClient();
-  const handle = await dep.setupTradingApprovals();
-  if (handle?.wait) await handle.wait();
-  // @polymarket/client 0.11 omits the legacy NegRiskAdapter that some neg-risk
-  // BUYs still spend through; same repair as app/src/bootstrap/poly-trader-wallet.ts.
-  const { getContractConfig } = await import("@polymarket/clob-client-v2");
-  const legacyAdapter = getContractConfig(137).negRiskAdapter;
-  const allowance = await publicClient().readContract({
-    address: TOKENS.pUSD,
-    abi: erc20Abi,
-    functionName: "allowance",
-    args: [WALLET.deposit, legacyAdapter],
-  });
-  if (allowance !== maxUint256) {
-    const approval = await dep.approveErc20({
-      amount: "max",
-      spenderAddress: legacyAdapter,
-      tokenAddress: TOKENS.pUSD,
-    });
-    await approval.wait();
-  }
-  console.log(`setup ok: ${WALLET.deposit} approvals verified`);
-}
-
 async function withdraw(asset, amount, to) {
   const token = TOKENS[asset];
   if (!token) {
@@ -225,62 +194,6 @@ async function withdraw(asset, amount, to) {
       tx: outcome?.transactionHash ?? null,
     })
   );
-}
-
-async function fundAddress() {
-  const res = await fetch("https://bridge.polymarket.com/deposit", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ address: WALLET.deposit }),
-  });
-  const body = await res.json();
-  console.log(
-    JSON.stringify(
-      {
-        send_polygon_usdc_or_pol_to: body.address?.evm,
-        lands_as_pusd_in: WALLET.deposit,
-        or_send_pusd_or_usdce_directly_to: WALLET.deposit,
-        bridge_minimum_usd: 2,
-      },
-      null,
-      2
-    )
-  );
-}
-
-async function pick() {
-  for (let offset = 0; offset < 500; offset += 100) {
-    const markets = await fetch(
-      `https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=100&offset=${offset}&order=volume24hr&ascending=false`
-    ).then((r) => r.json());
-    for (const m of markets) {
-      // Gamma's feesEnabled=false marks the fee-free markets (geopolitics, most politics).
-      if (!m.enableOrderBook || !m.clobTokenIds || m.feesEnabled !== false) continue;
-      for (const token of JSON.parse(m.clobTokenIds)) {
-        const book = await fetch(
-          `https://clob.polymarket.com/book?token_id=${token}`
-        ).then((r) => r.json());
-        const best = (book.asks ?? [])
-          .map((x) => ({ price: Number(x.price), size: Number(x.size) }))
-          .reduce((min, x) => (x.price < min.price ? x : min), {
-            price: 2,
-            size: 0,
-          });
-        if (best.price >= 0.1 && best.price <= 0.9 && best.price * best.size >= 5) {
-          console.log(
-            JSON.stringify({
-              question: m.question,
-              token_id: token,
-              best_ask: best.price,
-              ask_usd: Number((best.price * best.size).toFixed(2)),
-            })
-          );
-          return;
-        }
-      }
-    }
-  }
-  throw new Error("no fee-free market with a usable ask found");
 }
 
 async function busyTarget() {
@@ -317,45 +230,14 @@ async function busyTarget() {
   console.log(JSON.stringify(ranked, null, 2));
 }
 
-async function order(body) {
-  const res = await fetch(`${CANDIDATE}/api/v1/poly/copy-test-wallet/orders`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${need("COGNI_NODE_API_KEY_CANDIDATE")}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify(body),
-  });
-  console.log(res.status, await res.text());
-  if (!res.ok) process.exitCode = 1;
-}
-
-async function bestAsk(token) {
-  const book = await fetch(
-    `https://clob.polymarket.com/book?token_id=${token}`
-  ).then((r) => r.json());
-  return Math.min(...(book.asks ?? []).map((a) => Number(a.price)));
-}
-
 const [cmd, a, b] = process.argv.slice(2);
 const commands = {
   status,
-  setup,
-  "fund-address": fundAddress,
-  pick,
   "busy-target": busyTarget,
-  buy: async () => {
-    const ask = await bestAsk(a);
-    // Two ticks of slippage room above the best ask, capped below 1.
-    const maxPrice = Math.min(0.99, Number((ask + 0.02).toFixed(2)));
-    await order({ side: "BUY", token_id: a, usdc: Number(b ?? 1), max_price: maxPrice });
-  },
   withdraw: () => withdraw(a, b, process.argv[5]),
-  sell: () =>
-    order({ side: "SELL", token_id: a, shares: Number(b), min_price: 0.01 }),
 };
 if (!commands[cmd]) {
-  console.error("usage: copy-test-wallet.mjs status|setup|fund-address|pick|busy-target|buy <token> [usd]|sell <token> <shares>|withdraw <asset> <amount> <to>");
+  console.error("usage: copy-test-wallet.mjs status|busy-target|withdraw <asset> <amount> <to>");
   process.exit(2);
 }
 await commands[cmd]();
