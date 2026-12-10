@@ -171,13 +171,18 @@ async function configuredClients() {
 }
 
 async function init() {
+  // Reuse the configured wallet; create one only when none is set. Privy keeps an
+  // idempotency key for 24 h only, so the key is not what makes this idempotent.
   const label = `${userInfo().username}@${hostname()}`;
-  const wallet = await privy()
-    .wallets()
-    .create({
-      chain_type: "ethereum",
-      idempotency_key: `copy_test_wallet:${label}`,
-    });
+  const existingId = process.env.COPY_TEST_WALLET_PRIVY_WALLET_ID;
+  const wallet = existingId
+    ? await privy().wallets().get(existingId)
+    : await privy()
+        .wallets()
+        .create({
+          chain_type: "ethereum",
+          idempotency_key: `copy_test_wallet:${label}:${Date.now()}`,
+        });
   const { dep } = await clients(wallet.id, wallet.address);
   const handle = await dep.setupTradingApprovals();
   if (handle?.wait) await handle.wait();
@@ -226,7 +231,7 @@ async function status() {
         positions: (positions.data ?? []).map((p) => ({
           title: p.title,
           outcome: p.outcome,
-          size: p.size,
+          size: p.current_size ?? p.size,
         })),
         last_trades: (trades.data ?? []).map((t) => ({
           side: t.side,
@@ -242,31 +247,27 @@ async function status() {
 }
 
 async function withdraw(asset, amount, to) {
-  const recipient = getAddress(to);
-  const { dep } = await configuredClients();
-  let txHash;
   if (asset === "POL") {
     // Verified 2026-12-10: the relayer allowlists call targets, so it refuses native
     // POL to any address and WPOL.deposit() ("calls to X are not allowed").
     throw new Error(
-      "native POL cannot leave a Deposit Wallet through the relayer; send pUSD or USDC.e instead"
+      "native POL cannot leave a Deposit Wallet through the relayer; fund with pUSD or USDC.e"
     );
-  } else {
-    const token = TOKENS[asset];
-    if (!token) {
-      throw new Error(
-        `asset must be POL or one of ${Object.keys(TOKENS).join(", ")}`
-      );
-    }
-    const atomic = parseUnits(String(amount), token.decimals);
-    if (atomic <= 0n) throw new Error("amount must be positive");
-    const handle = await dep.transferErc20({
-      amount: atomic,
-      recipientAddress: recipient,
-      tokenAddress: token.address,
-    });
-    txHash = (await handle.wait())?.transactionHash ?? null;
   }
+  const token = TOKENS[asset];
+  if (!token) {
+    throw new Error(`asset must be one of ${Object.keys(TOKENS).join(", ")}`);
+  }
+  const recipient = getAddress(to);
+  const atomic = parseUnits(String(amount), token.decimals);
+  if (atomic <= 0n) throw new Error("amount must be positive");
+  const { dep } = await configuredClients();
+  const handle = await dep.transferErc20({
+    amount: atomic,
+    recipientAddress: recipient,
+    tokenAddress: token.address,
+  });
+  const txHash = (await handle.wait())?.transactionHash ?? null;
   console.log(JSON.stringify({ asset, amount, to: recipient, tx: txHash }));
 }
 
@@ -279,9 +280,11 @@ async function busyTarget() {
   ).then((r) => r.json());
   const counts = new Map();
   for (const m of markets.filter((x) => x.feesEnabled === false)) {
-    const page = await fetch(
+    const res = await fetch(
       `${DATA_API}/v2/trades?condition_id=${m.conditionId}&limit=200`
-    ).then((r) => r.json());
+    );
+    if (!res.ok) continue;
+    const page = await res.json();
     for (const t of page.data ?? []) {
       if (t.timestamp < since) continue;
       const row = counts.get(t.proxy_wallet) ?? {

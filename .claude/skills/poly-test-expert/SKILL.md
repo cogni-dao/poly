@@ -30,8 +30,10 @@ Native POL cannot leave a Deposit Wallet through the relayer. Fund with pUSD or 
 
 ## The loop (one run, 1–5 minutes, candidate-a)
 
-1. Sweep: disable any of your targets past its lease (`POST /api/v1/poly/account/copy-setup`, `action: "disable"`).
-2. `busy-target`, then set the flagship target with `action: "set"`, `target_wallet` = the top wallet, `sizing_policy_kind: "min_bet"`, `lease_seconds: 1800`.
+Find the flagship account: `GET https://poly-test.cognidao.org/api/v1/agent/access-requests` with your candidate key. The row with `scope: "poly.account:write"`, `state: "granted"` names its `accountId`. Every copy-setup call carries it as `billing_account_id`.
+
+1. Sweep: `GET /api/v1/poly/account/copy-setup?billing_account_id=<id>` lists targets. Disable each of yours past its lease: `POST /api/v1/poly/account/copy-setup` with `billing_account_id`, `target_wallet`, `action: "disable"`.
+2. `busy-target`, then `POST /api/v1/poly/account/copy-setup` with `billing_account_id`, `target_wallet` = the top wallet, `action: "set"`, `sizing_policy_kind: "min_bet"`, `lease_seconds: 1800`.
 3. Wait for Loki `poly.mirror.poll.target_started` (at most 90 s), then the target's next trade.
 4. Within 300 s of that trade: the decision is `placed`, `poly.clob.place` has `phase:"ok"` and the property under test, and the CLOB or data-api shows the order.
 5. Disable the target after the first `placed` decision. Read back: none of your targets active, human targets unchanged, audit rows match. Record the run on the work item.
