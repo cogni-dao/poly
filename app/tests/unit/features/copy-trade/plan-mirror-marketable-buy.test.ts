@@ -9,7 +9,7 @@
 
 import type { Fill } from "@cogni/poly-market-provider";
 import { describe, expect, it } from "vitest";
-import { planMirrorFromFill } from "@/features/copy-trade/plan-mirror";
+import { makerBuyCap, planMirrorFromFill } from "@/features/copy-trade/plan-mirror";
 import type {
 	MirrorTargetConfig,
 	RuntimeState,
@@ -69,6 +69,7 @@ function plan(params: {
 	vwap?: number;
 	tick_size?: number | null;
 	cumulative?: number;
+	best_ask?: number | null;
 }) {
 	const price = params.price ?? 0.75;
 	const tick = params.tick_size === undefined ? 0.01 : params.tick_size;
@@ -87,6 +88,7 @@ function plan(params: {
 		min_shares: 5,
 		min_usdc_notional: 1,
 		...(tick !== null ? { tick_size: tick } : {}),
+		...(params.best_ask !== undefined ? { best_ask: params.best_ask } : {}),
 	});
 }
 
@@ -194,5 +196,45 @@ describe("marketable BUY limit (bug.5057)", () => {
 			kind: "skip",
 			reason: "vwap_floor_breach",
 		});
+	});
+});
+
+describe("maker-only-placement: BUY rests one tick below the best ask", () => {
+	it("caps the bid-up at one tick below the ask", () => {
+		// Allowance would bid 0.77; the ask is 0.76, so the order rests at 0.75.
+		const intent = placed(plan({ price: 0.75, vwap: 0.8, best_ask: 0.76 }));
+		expect(intent.limit_price).toBeCloseTo(0.75, 10);
+	});
+
+	it("still bids up toward a higher ask without reaching it", () => {
+		const intent = placed(plan({ price: 0.75, vwap: 0.8, best_ask: 0.8 }));
+		expect(intent.limit_price).toBeCloseTo(0.77, 10);
+		expect(intent.limit_price).toBeLessThan(0.8);
+	});
+
+	it("rests below the target's price when the ask fell under it", () => {
+		const intent = placed(plan({ price: 0.75, vwap: 0.8, best_ask: 0.7 }));
+		expect(intent.limit_price).toBeCloseTo(0.69, 10);
+	});
+
+	it("leaves the price to the venue's post-only flag when the ask is unknown or empty", () => {
+		expect(placed(plan({ price: 0.75, vwap: 0.8 })).limit_price).toBeCloseTo(0.77, 10);
+		expect(
+			placed(plan({ price: 0.75, vwap: 0.8, best_ask: null })).limit_price,
+		).toBeCloseTo(0.77, 10);
+	});
+});
+
+describe("makerBuyCap", () => {
+	it("is one tick below the ask on the tick grid", () => {
+		expect(makerBuyCap(0.57, 0.01)).toBeCloseTo(0.56, 10);
+		expect(makerBuyCap(0.5, 0.001)).toBeCloseTo(0.499, 10);
+	});
+
+	it("has no cap for an unknown or empty ask, an unknown tick, or an ask at one tick", () => {
+		expect(makerBuyCap(undefined, 0.01)).toBeUndefined();
+		expect(makerBuyCap(null, 0.01)).toBeUndefined();
+		expect(makerBuyCap(0.5, undefined)).toBeUndefined();
+		expect(makerBuyCap(0.01, 0.01)).toBeUndefined();
 	});
 });

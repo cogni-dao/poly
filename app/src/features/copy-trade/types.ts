@@ -650,6 +650,13 @@ export interface PlanMirrorInput {
    */
   tick_size?: number | undefined;
   /**
+   * maker-only-placement: best ask at plan time. A BUY limit is capped one
+   * tick below it so the post-only order rests instead of crossing. `null`
+   * means the ask side is empty; absent means unknown (no cap, and the
+   * venue's post-only flag refuses a crossing order).
+   */
+  best_ask?: number | null | undefined;
+  /**
    * Plan-time clock injected by the caller. Compared against
    * `fill.attributes.end_date` to skip BUYs onto markets past their scheduled
    * Gamma resolution time. When absent, the gate is skipped — matches the

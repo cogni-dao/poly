@@ -47,7 +47,9 @@ const BASE_INTENT: OrderIntent = {
   size_usdc: 1,
   limit_price: 0.5,
   client_order_id: "0xclientid",
-  attributes: { token_id: "7132104567...token" },
+  // maker-only-placement: legacy market-order tests opt in explicitly.
+  // The refusal without this flag is covered in "maker-only-placement" below.
+  attributes: { token_id: "7132104567...token", allow_taker: true },
 };
 
 describe("normalizePolymarketStatus", () => {
@@ -985,6 +987,136 @@ describe("PolymarketClobAdapter", () => {
     expect(createAndPostMarketOrder).not.toHaveBeenCalled();
   });
 
+  describe("maker-only-placement (task.1791071040)", () => {
+    // No allow_taker: what every autonomous Poly caller sends.
+    const MAKER_ATTRIBUTES = { token_id: "7132104567...token" };
+
+    it("refuses a market order without allow_taker before any venue call", async () => {
+      const createAndPostMarketOrder = vi.fn();
+      const getTickSize = vi.fn();
+      const adapter = makeAdapter({ createAndPostMarketOrder, getTickSize });
+
+      await expect(
+        adapter.placeOrder({ ...BASE_INTENT, attributes: MAKER_ATTRIBUTES })
+      ).rejects.toThrow(/maker-only-placement/);
+      expect(createAndPostMarketOrder).not.toHaveBeenCalled();
+      expect(getTickSize).not.toHaveBeenCalled();
+    });
+
+    it("posts a limit order post-only when allow_taker is absent", async () => {
+      const createAndPostOrder = vi.fn().mockResolvedValue({
+        orderID: "0xmaker",
+        status: "live",
+      });
+      const adapter = makeAdapter({ createAndPostOrder });
+
+      await adapter.placeOrder({
+        ...BASE_INTENT,
+        attributes: { ...MAKER_ATTRIBUTES, placement: "limit" },
+      });
+
+      const call = createAndPostOrder.mock.calls[0] as unknown[];
+      expect(call[2]).toBe("GTC");
+      expect(call[3]).toBe(true);
+    });
+
+    it("posts a V2 limit order post-only when allow_taker is absent", async () => {
+      const placeLimitOrder = vi.fn().mockResolvedValue({
+        ok: true,
+        orderId: "0xv2maker",
+        status: "live",
+        makingAmount: "0",
+        takingAmount: "0",
+      });
+      const placeMarketOrder = vi.fn();
+      const adapter = makeAdapter({}, undefined, {
+        placeLimitOrder,
+        placeMarketOrder,
+      } satisfies PolymarketV2OrderClient);
+
+      await adapter.placeOrder({
+        ...BASE_INTENT,
+        attributes: { ...MAKER_ATTRIBUTES, placement: "limit" },
+      });
+
+      expect(placeLimitOrder).toHaveBeenCalledWith(
+        expect.objectContaining({ postOnly: true })
+      );
+      expect(placeMarketOrder).not.toHaveBeenCalled();
+    });
+
+    it("refuses a market sell without allowTaker before any venue call", async () => {
+      const createAndPostMarketOrder = vi.fn();
+      const getOrderBook = vi.fn();
+      const adapter = makeAdapter({ createAndPostMarketOrder, getOrderBook });
+
+      await expect(
+        adapter.sellPositionAtMarket({
+          tokenId: "0xtoken",
+          shares: 5,
+          client_order_id: "0xclientid",
+        })
+      ).rejects.toThrow(/maker-only-placement/);
+      expect(createAndPostMarketOrder).not.toHaveBeenCalled();
+      expect(getOrderBook).not.toHaveBeenCalled();
+    });
+
+    it("surfaces a V2 post-only cross rejection body as a ClobRejectionError taker_refused", async () => {
+      const placeLimitOrder = vi.fn().mockResolvedValue({
+        ok: false,
+        code: "INVALID_ORDER",
+        message: "invalid post-only order: order crosses book",
+      });
+      const adapter = makeAdapter({}, undefined, {
+        placeLimitOrder,
+        placeMarketOrder: vi.fn(),
+      } satisfies PolymarketV2OrderClient);
+
+      const caught = await adapter
+        .placeOrder({
+          ...BASE_INTENT,
+          attributes: { ...MAKER_ATTRIBUTES, placement: "limit" },
+        })
+        .catch((err: unknown) => err);
+
+      expect(caught).toBeInstanceOf(ClobRejectionError);
+      expect((caught as ClobRejectionError).details.error_code).toBe(
+        POLY_CLOB_ERROR_CODES.takerRefused
+      );
+    });
+
+    it("surfaces a thrown HTTP post-only cross refusal as a ClobRejectionError taker_refused", async () => {
+      const httpError = Object.assign(new Error("Request failed with status code 400"), {
+        response: {
+          status: 400,
+          data: "invalid post-only order: order crosses book",
+        },
+      });
+      const createAndPostOrder = vi.fn().mockRejectedValue(httpError);
+      const adapter = makeAdapter({ createAndPostOrder });
+
+      const caught = await adapter
+        .placeOrder({
+          ...BASE_INTENT,
+          attributes: { ...MAKER_ATTRIBUTES, placement: "limit" },
+        })
+        .catch((err: unknown) => err);
+
+      expect(caught).toBeInstanceOf(ClobRejectionError);
+      expect((caught as ClobRejectionError).details.error_code).toBe(
+        POLY_CLOB_ERROR_CODES.takerRefused
+      );
+    });
+
+    it("classifies a CLOB post-only cross rejection as taker_refused", () => {
+      expect(
+        classifyClobFailure({
+          errorMsg: "invalid post-only order: order crosses book",
+        }).error_code
+      ).toBe("taker_refused");
+    });
+  });
+
   it("placeOrder rejects when token_id attribute is missing", async () => {
     const adapter = makeAdapter({});
     await expect(
@@ -1039,6 +1171,7 @@ describe("PolymarketClobAdapter", () => {
       shares: 5,
       client_order_id: "0xclientid",
       orderType: "FAK",
+      allowTaker: true,
     });
 
     expect(createAndPostMarketOrder).toHaveBeenCalledOnce();
@@ -1075,6 +1208,7 @@ describe("PolymarketClobAdapter", () => {
         tokenId: "0xtoken",
         shares: 2,
         client_order_id: "0xclientid",
+        allowTaker: true,
       });
     } catch (err) {
       caught = err;
@@ -1274,7 +1408,23 @@ describe("PolymarketClobAdapter", () => {
       minShares: 5,
       tickSize: 0.001,
       minUsdcNotional: 1,
+      topOfBook: { bestBid: null, bestAsk: null },
     });
+  });
+
+  it("getMarketConstraints reads the best bid and ask from any level order (maker-only-placement)", async () => {
+    const adapter = makeAdapter({
+      getOrderBook: vi.fn().mockResolvedValue({
+        min_order_size: "5",
+        bids: [{ price: "0.41" }, { price: "0.44" }, { price: "0.43" }],
+        asks: [{ price: "0.49" }, { price: "0.46" }, { price: "0.47" }],
+      }),
+      getTickSize: vi.fn().mockResolvedValue("0.01"),
+    });
+
+    const constraints = await adapter.getMarketConstraints("0xtoken");
+
+    expect(constraints.topOfBook).toEqual({ bestBid: 0.44, bestAsk: 0.46 });
   });
 
   it("getMarketConstraints omits the market-FOK notional floor for limit-GTC", async () => {
@@ -1285,7 +1435,11 @@ describe("PolymarketClobAdapter", () => {
 
     await expect(
       adapter.getMarketConstraints("0xtoken", "limit")
-    ).resolves.toEqual({ minShares: 5, tickSize: 0.01 });
+    ).resolves.toEqual({
+      minShares: 5,
+      tickSize: 0.01,
+      topOfBook: { bestBid: null, bestAsk: null },
+    });
   });
 
   it("placeOrder rounds limit_price to market tick before submission (bug.5160)", async () => {

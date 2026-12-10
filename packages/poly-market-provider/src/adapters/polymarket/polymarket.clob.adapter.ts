@@ -54,6 +54,7 @@ import {
   BELOW_MARKET_MIN_CODE,
   type MarketConstraints,
   type MarketProviderPort,
+  type TopOfBook,
 } from "../../port/market-provider.port.js";
 import {
   type LoggerPort,
@@ -308,8 +309,11 @@ const DEFAULT_CLOB_HOST = "https://clob.polymarket.com";
 
 /**
  * Order-placement strategy. Caller sets `intent.attributes.placement`;
- * absent or unrecognized falls back to `"market_fok"` (legacy default —
- * agent-tool path keeps FOK semantics without changes). task.5001.
+ * absent or unrecognized falls back to `"market_fok"`. task.5001.
+ *
+ * maker-only-placement: `market_fok` takes liquidity and pays the taker fee,
+ * so `placeOrder` refuses it unless the intent carries `allow_taker: true`.
+ * A `limit` order is always post-only unless `allow_taker: true`.
  */
 export type PolyPlacement = "limit" | "market_fok";
 
@@ -426,6 +430,12 @@ export interface PolymarketMarketSellParams {
   client_order_id: string;
   /** Market order execution policy. */
   orderType?: OrderType.FOK | OrderType.FAK;
+  /**
+   * maker-only-placement: a market sell takes liquidity and pays the taker
+   * fee. The adapter refuses it unless this is `true`. Only the owner's
+   * manual exit sets it.
+   */
+  allowTaker?: boolean;
 }
 
 /**
@@ -594,8 +604,17 @@ export class PolymarketClobAdapter implements MarketProviderPort {
   async placeOrder(intent: OrderIntent): Promise<OrderReceipt> {
     const start = Date.now();
     const tokenId = readStringAttribute(intent, "token_id");
-    const postOnly = intent.attributes?.post_only === true;
-    const placement = postOnly ? "limit" : readPolyPlacement(intent);
+    // maker-only-placement: a taker order needs an explicit, greppable opt-in.
+    // Without `allow_taker: true`, a limit order is post-only and a market
+    // order is refused before any venue call, so no fee can be paid.
+    const allowTaker = intent.attributes?.allow_taker === true;
+    const placement =
+      intent.attributes?.post_only === true
+        ? "limit"
+        : readPolyPlacement(intent);
+    const postOnly =
+      placement === "limit" &&
+      (intent.attributes?.post_only === true || !allowTaker);
     const baseFields = {
       event: "poly.clob.place",
       market_id: intent.market_id,
@@ -631,6 +650,33 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       );
       throw new Error(
         "PolymarketClobAdapter.placeOrder requires intent.attributes.token_id (ERC-1155 asset id)."
+      );
+    }
+
+    if (placement === "market_fok" && !allowTaker) {
+      const duration_ms = Date.now() - start;
+      this.metrics.incr(POLY_CLOB_METRICS.placeTotal, {
+        result: "rejected",
+        error_code: POLY_CLOB_ERROR_CODES.takerRefused,
+        placement,
+      });
+      this.log.info(
+        {
+          ...baseFields,
+          phase: "rejected",
+          duration_ms,
+          error_code: POLY_CLOB_ERROR_CODES.takerRefused,
+          reason: "market_order_without_allow_taker",
+        },
+        "placeOrder: taker order refused (maker-only-placement)"
+      );
+      throw new ClobRejectionError(
+        "PolymarketClobAdapter.placeOrder: market order refused; Poly places maker orders only (maker-only-placement). Set allow_taker only for an owner-approved exit.",
+        {
+          error_code: POLY_CLOB_ERROR_CODES.takerRefused,
+          response_keys: [],
+          reason: "market_order_without_allow_taker",
+        }
       );
     }
 
@@ -823,13 +869,20 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         err instanceof ClobRejectionError
           ? err.details
           : classifyClientError(err);
+      // maker-only-placement: a post-only cross refusal can arrive as a thrown
+      // HTTP error instead of a rejection body. It is still a known
+      // no-order: surface it as a `ClobRejectionError` so callers (e.g.
+      // Position-gap's `knownNoOrder`) skip cleanly instead of halting.
+      const takerRefused =
+        details.error_code === POLY_CLOB_ERROR_CODES.takerRefused;
       if (
         orderTypeUsed === OrderType.FOK &&
         details.error_code === POLY_CLOB_ERROR_CODES.emptyResponse
       ) {
         details.error_code = POLY_CLOB_ERROR_CODES.fokNoMatch;
       }
-      const result = err instanceof ClobRejectionError ? "rejected" : "error";
+      const result =
+        err instanceof ClobRejectionError || takerRefused ? "rejected" : "error";
       this.metrics.incr(POLY_CLOB_METRICS.placeTotal, {
         result,
         error_code: details.error_code,
@@ -858,6 +911,12 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         },
         `placeOrder: ${result}`
       );
+      if (takerRefused && !(err instanceof ClobRejectionError)) {
+        throw new ClobRejectionError(
+          `PolymarketClobAdapter.placeOrder: post-only order refused because it would cross the book (maker-only-placement). ${details.error_text ?? ""}`.trim(),
+          details
+        );
+      }
       attachDetailsIfMissing(err, details);
       throw err;
     }
@@ -879,6 +938,30 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       { ...baseFields, phase: "start" },
       "sellPositionAtMarket: start"
     );
+    if (params.allowTaker !== true) {
+      this.metrics.incr(POLY_CLOB_METRICS.placeTotal, {
+        result: "rejected",
+        error_code: POLY_CLOB_ERROR_CODES.takerRefused,
+      });
+      this.log.info(
+        {
+          ...baseFields,
+          phase: "rejected",
+          duration_ms: Date.now() - start,
+          error_code: POLY_CLOB_ERROR_CODES.takerRefused,
+          reason: "market_sell_without_allow_taker",
+        },
+        "sellPositionAtMarket: taker order refused (maker-only-placement)"
+      );
+      throw new ClobRejectionError(
+        "PolymarketClobAdapter.sellPositionAtMarket: market sell refused; Poly places maker orders only (maker-only-placement). Only the owner's manual exit sets allowTaker.",
+        {
+          error_code: POLY_CLOB_ERROR_CODES.takerRefused,
+          response_keys: [],
+          reason: "market_sell_without_allow_taker",
+        }
+      );
+    }
 
     let tickSize: TickSize | undefined;
     let negRisk: boolean | undefined;
@@ -1468,6 +1551,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         minShares,
         tickSize,
         ...(minUsdcNotional === undefined ? {} : { minUsdcNotional }),
+        // maker-only-placement: same book read, no extra request.
+        topOfBook: readTopOfBook(book),
       };
     } catch (err) {
       const duration_ms = Date.now() - start;
@@ -1484,6 +1569,29 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       throw err;
     }
   }
+}
+
+/**
+ * Best bid (max) and best ask (min) from a CLOB book. Never trusts level
+ * order. A side with no valid level is `null` (empty), a valid state that is
+ * distinct from a failed read.
+ */
+export function readTopOfBook(book: {
+  bids?: ReadonlyArray<{ price: string | number }>;
+  asks?: ReadonlyArray<{ price: string | number }>;
+}): TopOfBook {
+  const prices = (
+    levels: ReadonlyArray<{ price: string | number }> | undefined
+  ): number[] =>
+    (levels ?? [])
+      .map((level) => Number(level.price))
+      .filter((price) => Number.isFinite(price) && price > 0 && price < 1);
+  const bids = prices(book.bids);
+  const asks = prices(book.asks);
+  return {
+    bestBid: bids.length > 0 ? Math.max(...bids) : null,
+    bestAsk: asks.length > 0 ? Math.min(...asks) : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1571,6 +1679,13 @@ export const POLY_CLOB_ERROR_CODES = {
    * could mean a CLOB-internal error). bug.0405 FILL_NEVER_BELOW_FLOOR.
    */
   fokNoMatch: "fok_no_match",
+  /**
+   * maker-only-placement: a taker order was refused. Either the caller asked
+   * for a market order without `allow_taker`, or the CLOB rejected a
+   * post-only order that would cross the book. Nothing settled and no fee
+   * was paid. A clean skip, like `fokNoMatch`.
+   */
+  takerRefused: "taker_refused",
   emptyResponse: "empty_response",
   httpError: "http_error",
   collateralPreflightUnavailable: "collateral_preflight_unavailable",
@@ -1624,6 +1739,15 @@ export class ClobRejectionError extends Error {
 
 function classifyRejectionMessage(msg: string): PolyClobErrorCode {
   const lowered = msg.toLowerCase();
+  // maker-only-placement: the CLOB refused a post-only order that would cross.
+  if (
+    lowered.includes("post-only") ||
+    lowered.includes("post only") ||
+    lowered.includes("postonly") ||
+    lowered.includes("crosses book") ||
+    lowered.includes("cross the book")
+  )
+    return POLY_CLOB_ERROR_CODES.takerRefused;
   // Polymarket prefixes both failure variants with the same
   // "not enough balance / allowance" text. Classify the specific clause
   // first or every allowance failure is swallowed by "not enough balance".
@@ -1787,8 +1911,13 @@ export function classifyClientError(err: unknown): ClobFailureDetails {
     });
   }
 
+  // maker-only-placement: a post-only cross refusal stays `taker_refused`
+  // even when it arrives as a plain-text HTTP error body.
+  const bodyText = typeof data === "string" && data !== "" ? data : message;
   const error_code = http_status
-    ? POLY_CLOB_ERROR_CODES.httpError
+    ? classifyRejectionMessage(bodyText) === POLY_CLOB_ERROR_CODES.takerRefused
+      ? POLY_CLOB_ERROR_CODES.takerRefused
+      : POLY_CLOB_ERROR_CODES.httpError
     : classifyRejectionMessage(message);
   return enrich({
     error_code,
