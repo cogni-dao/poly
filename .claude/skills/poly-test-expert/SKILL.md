@@ -1,27 +1,39 @@
 ---
 name: poly-test-expert
-description: "Prove a Poly placement change live on candidate-a in minutes: give the candidate flagship a leased copy target on a busy public wallet, then read its copy. Use for: 'test this placement change', 'deterministic e2e', 'why did the flagship not copy', validate-candidate §4c, story.5037, copy_test_wallet balances or withdraw. Not for paper A/B (tenant-matrix-evaluator) or unit-test layering (test-expert)."
+description: "Prove a Poly placement change live on candidate-a in minutes: give the candidate flagship a leased copy target on a busy public wallet with poly.account:write, then read its copy. Also sets up and manages your own copy_test_wallet. Use for: 'test this placement change', 'deterministic e2e', 'why did the flagship not copy', validate-candidate §4c, story.5037, 'copy_test_wallet', 'withdraw the test wallet'. Not for paper A/B (tenant-matrix-evaluator) or unit-test layering (test-expert)."
 ---
 
 # Poly test expert
 
-Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the leased target write), `validate-candidate` §4c, and `copy-test-wallet` (why the test wallet does not trade).
+Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the leased target write), `validate-candidate` §4c, `copy-test-wallet` (why it never places orders).
+
+## Your config lives in your .env.cogni
+
+The hub and repo are public. Wallet ids, addresses and keys stay in your gitignored `.env.cogni`. Each developer has their own. Names (see `.env.cogni.example`):
+
+| var | value |
+| --- | --- |
+| `COPY_TEST_WALLET_PRIVY_APP_ID`, `COPY_TEST_WALLET_PRIVY_APP_SECRET` | your local Privy app (falls back to `PRIVY_USER_WALLETS_*` in `.env.local`) |
+| `COPY_TEST_WALLET_PRIVY_WALLET_ID`, `COPY_TEST_WALLET_SIGNER`, `COPY_TEST_WALLET_DEPOSIT` | printed by `init` |
+| `COGNI_NODE_API_KEY_CANDIDATE` | your candidate-a agent key; it needs `account:read` and `poly.account:write` on the flagship |
 
 ## Commands (repo root)
 
 ```bash
-set -a; source .env.local; set +a
-node app/scripts/copy-test-wallet.mjs busy-target                 # fee-free wallets trading every few minutes
-node app/scripts/copy-test-wallet.mjs status                      # copy_test_wallet balances
-node app/scripts/copy-test-wallet.mjs withdraw pUSD <amount> <to>  # gasless transfer out
+node app/scripts/copy-test-wallet.mjs busy-target                  # fee-free wallets trading every few minutes
+node app/scripts/copy-test-wallet.mjs init                         # once: create your wallet, print env lines
+node app/scripts/copy-test-wallet.mjs status                       # balances, positions, trades
+node app/scripts/copy-test-wallet.mjs withdraw pUSD <amount> <to>  # gasless; USDC.e and USDC too
 ```
 
-## The loop (one run, 1–5 minutes)
+Native POL cannot leave a Deposit Wallet through the relayer. Fund with pUSD or USDC.e only.
 
-1. Sweep: disable any agent target past its lease (`POST /api/v1/poly/account/copy-setup`, action `disable`).
-2. `busy-target`, then set the flagship target: `target_wallet` = the top wallet, `sizing_policy_kind: min_bet`, `lease_seconds: 1800`.
+## The loop (one run, 1–5 minutes, candidate-a)
+
+1. Sweep: disable any of your targets past its lease (`POST /api/v1/poly/account/copy-setup`, `action: "disable"`).
+2. `busy-target`, then set the flagship target with `action: "set"`, `target_wallet` = the top wallet, `sizing_policy_kind: "min_bet"`, `lease_seconds: 1800`.
 3. Wait for Loki `poly.mirror.poll.target_started` (at most 90 s), then the target's next trade.
 4. Within 300 s of that trade: the decision is `placed`, `poly.clob.place` has `phase:"ok"` and the property under test, and the CLOB or data-api shows the order.
-5. Disable the target after the first `placed` decision. Read back: no agent target active, human targets unchanged, audit rows match. Record the run on the work item.
+5. Disable the target after the first `placed` decision. Read back: none of your targets active, human targets unchanged, audit rows match. Record the run on the work item.
 
-A skip, an error or a missing row fails the run. Never place an order for copy_test_wallet, and never route Polymarket traffic through a VPN or proxy.
+A skip, an error or a missing row fails the run. Never place an order for copy_test_wallet. Never route Polymarket traffic through a VPN or proxy.

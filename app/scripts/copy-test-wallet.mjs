@@ -3,55 +3,82 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * copy_test_wallet CLI (story.5037). A Privy server wallet in the agent's local
- * Privy app, with a Polymarket Deposit Wallet. It does not trade: the CLOB
- * geoblocks the agent's machine (US), and posting its orders from another
- * region would circumvent that geoblock (hub atom polymarket-two-geo-boundaries).
- * Skill: poly-test-expert. Atom: copy-test-wallet.
+ * copy_test_wallet CLI (story.5037). Each developer's own Privy server wallet with
+ * a Polymarket Deposit Wallet, plus the busy-target finder for candidate placement
+ * proofs. It never places orders: the CLOB geoblocks restricted regions, and routing
+ * orders around that is forbidden (hub atom polymarket-two-geo-boundaries).
+ * Skill: poly-test-expert. Hub atom: copy-test-wallet.
  *
- * Run from the repo root with the local Privy app env loaded:
- *   set -a; source .env.local; set +a
- *   node app/scripts/copy-test-wallet.mjs <command>
+ * Config lives in YOUR gitignored .env.cogni (repo root; process env wins):
+ *   COPY_TEST_WALLET_PRIVY_APP_ID / _APP_SECRET   your local Privy app (falls back to
+ *                                                 PRIVY_USER_WALLETS_* in .env.local)
+ *   COPY_TEST_WALLET_PRIVY_WALLET_ID              printed by `init`
+ *   COPY_TEST_WALLET_SIGNER                       printed by `init`
+ *   COPY_TEST_WALLET_DEPOSIT                      printed by `init`
+ *   POLYGON_RPC_URL                               Polygon RPC (.env.local works)
  *
- * Commands
- *   status                           addresses, balances, positions, last trades (reads only)
- *   busy-target                      fee-free public wallets trading most often in the last 30 min:
- *                                    the copy-target source for candidate placement proofs
- *   withdraw <asset> <amount> <to>   gasless ERC-20 transfer out of the Deposit Wallet
- *                                    (asset pUSD | USDC.e | USDC); a relayer transaction, not an order
+ * Commands (run from the repo root: node app/scripts/copy-test-wallet.mjs <cmd>)
+ *   init                              create your wallet, deploy its Deposit Wallet with
+ *                                     gasless approvals, print the env lines to save
+ *   status                            balances, positions, last trades (reads only)
+ *   withdraw <asset> <amount> <to>    gasless transfer out of the Deposit Wallet;
+ *                                     asset pUSD | USDC.e | USDC (native POL cannot leave)
+ *   busy-target                       fee-free public wallets trading most often in the
+ *                                     last 30 min: the copy target for placement proofs
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { hostname, userInfo } from "node:os";
+import { resolve } from "node:path";
 import { PrivyClient } from "@privy-io/node";
 import { createViemAccount } from "@privy-io/node/viem";
 import {
   createPublicClient,
-  getAddress,
   createWalletClient,
   erc20Abi,
   formatUnits,
+  getAddress,
   http,
+  maxUint256,
   parseUnits,
 } from "viem";
 import { polygon } from "viem/chains";
 
-const WALLET = {
-  privyWalletId: "glj065e72k5qeztdp3y4y9vh",
-  signer: "0x2cF75a930C97Bd3641A9b211421BDc4341609a88",
-  deposit: "0x568ecd6140196b4711f7184dcb26133c428f7e8a",
-};
+for (const file of [".env.local", ".env.cogni"]) {
+  const path = resolve(process.cwd(), file);
+  if (!existsSync(path)) continue;
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const match = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line.trim());
+    if (match && process.env[match[1]] === undefined) {
+      process.env[match[1]] = match[2].replace(/^["']|["']$/g, "");
+    }
+  }
+}
+
 const TOKENS = {
-  pUSD: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",
-  "USDC.e": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
-  USDC: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+  pUSD: { address: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB", decimals: 6 },
+  "USDC.e": {
+    address: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+    decimals: 6,
+  },
+  USDC: { address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", decimals: 6 },
 };
-const CANDIDATE = process.env.CANDIDATE_URL ?? "https://poly-test.cognidao.org";
 const DATA_API = "https://data-api.polymarket.com";
 const RPC = process.env.POLYGON_RPC_URL;
 
-const need = (name) => {
-  if (!process.env[name]) throw new Error(`missing env ${name}`);
-  return process.env[name];
+const env = (name, fallback) => {
+  const value = process.env[name] ?? (fallback && process.env[fallback]);
+  if (!value) throw new Error(`missing ${name} in .env.cogni (run init first)`);
+  return value;
 };
+const privy = () =>
+  new PrivyClient({
+    appId: env("COPY_TEST_WALLET_PRIVY_APP_ID", "PRIVY_USER_WALLETS_APP_ID"),
+    appSecret: env(
+      "COPY_TEST_WALLET_PRIVY_APP_SECRET",
+      "PRIVY_USER_WALLETS_APP_SECRET"
+    ),
+  });
 const publicClient = () =>
   createPublicClient({ chain: polygon, transport: http(RPC) });
 
@@ -61,55 +88,19 @@ async function balances(address) {
   for (const [sym, token] of Object.entries(TOKENS)) {
     out[sym] = formatUnits(
       await pc.readContract({
-        address: token,
+        address: token.address,
         abi: erc20Abi,
         functionName: "balanceOf",
         args: [address],
       }),
-      6
+      token.decimals
     );
   }
   return out;
 }
 
-async function status() {
-  const [deposit, signer, positions, trades] = await Promise.all([
-    balances(WALLET.deposit),
-    balances(WALLET.signer),
-    fetch(`${DATA_API}/v2/positions?user=${WALLET.deposit}`).then((r) =>
-      r.json()
-    ),
-    fetch(`${DATA_API}/v2/trades?user=${WALLET.deposit}&limit=5`).then((r) =>
-      r.json()
-    ),
-  ]);
-  console.log(
-    JSON.stringify(
-      {
-        wallet: WALLET,
-        deposit_wallet_balances: deposit,
-        signer_balances: signer,
-        positions: (positions.data ?? []).map((p) => ({
-          title: p.title,
-          outcome: p.outcome,
-          size: p.size,
-          token_id: p.token_id ?? p.asset,
-        })),
-        last_trades: (trades.data ?? []).map((t) => ({
-          side: t.side,
-          size: t.size,
-          price: t.price,
-          title: t.title,
-          timestamp: t.timestamp,
-        })),
-      },
-      null,
-      2
-    )
-  );
-}
-
-async function depositClient() {
+/** Signed clients for the wallet: `dep` acts as the Deposit Wallet through the relayer. */
+async function clients(walletId, signerAddress) {
   const [
     { createSecureClient, forkEnvironmentConfig, production },
     { createBuilderApiKey },
@@ -123,13 +114,9 @@ async function depositClient() {
     import("@polymarket/client/viem"),
     import("@polymarket/clob-client"),
   ]);
-  const privy = new PrivyClient({
-    appId: need("PRIVY_USER_WALLETS_APP_ID"),
-    appSecret: need("PRIVY_USER_WALLETS_APP_SECRET"),
-  });
-  const account = createViemAccount(privy, {
-    walletId: WALLET.privyWalletId,
-    address: WALLET.signer,
+  const account = createViemAccount(privy(), {
+    walletId,
+    address: signerAddress,
   });
   const walletClient = createWalletClient({
     account,
@@ -148,6 +135,7 @@ async function depositClient() {
   );
   const c = await clob.createOrDeriveApiKey();
   const credentials = { key: c.key, secret: c.secret, passphrase: c.passphrase };
+  // The SDK default RPC rejects JSON-RPC batches above 10 calls (PR #377).
   const environment = forkEnvironmentConfig(
     { name: "production", rpc: RPC },
     production
@@ -155,7 +143,7 @@ async function depositClient() {
   const signer = signerFrom(walletClient);
   const eoa = await createSecureClient({
     signer,
-    wallet: WALLET.signer,
+    wallet: signerAddress,
     credentials,
     environment,
   });
@@ -165,40 +153,126 @@ async function depositClient() {
     apiKey: builderApiKey(await createBuilderApiKey(eoa)),
     environment,
   });
-  if (dep.account.wallet.toLowerCase() !== WALLET.deposit.toLowerCase()) {
-    throw new Error(`deposit wallet drift: ${dep.account.wallet}`);
-  }
-  return dep;
+  return { dep };
 }
 
-async function withdraw(asset, amount, to) {
-  const token = TOKENS[asset];
-  if (!token) {
-    throw new Error(`asset must be one of ${Object.keys(TOKENS).join(", ")}`);
+async function configuredClients() {
+  const { dep } = await clients(
+    env("COPY_TEST_WALLET_PRIVY_WALLET_ID"),
+    env("COPY_TEST_WALLET_SIGNER")
+  );
+  if (
+    dep.account.wallet.toLowerCase() !==
+    env("COPY_TEST_WALLET_DEPOSIT").toLowerCase()
+  ) {
+    throw new Error(`Deposit Wallet drift: ${dep.account.wallet}`);
   }
-  const recipient = getAddress(to);
-  const atomic = parseUnits(String(amount), 6);
-  if (atomic <= 0n) throw new Error("amount must be positive");
-  const dep = await depositClient();
-  const handle = await dep.transferErc20({
-    amount: atomic,
-    recipientAddress: recipient,
-    tokenAddress: token,
+  return { dep };
+}
+
+async function init() {
+  const label = `${userInfo().username}@${hostname()}`;
+  const wallet = await privy()
+    .wallets()
+    .create({
+      chain_type: "ethereum",
+      idempotency_key: `copy_test_wallet:${label}`,
+    });
+  const { dep } = await clients(wallet.id, wallet.address);
+  const handle = await dep.setupTradingApprovals();
+  if (handle?.wait) await handle.wait();
+  // @polymarket/client 0.11 omits the legacy NegRiskAdapter that some neg-risk
+  // BUYs still spend through; same repair as app/src/bootstrap/poly-trader-wallet.ts.
+  const { getContractConfig } = await import("@polymarket/clob-client-v2");
+  const legacyAdapter = getContractConfig(137).negRiskAdapter;
+  const allowance = await publicClient().readContract({
+    address: TOKENS.pUSD.address,
+    abi: erc20Abi,
+    functionName: "allowance",
+    args: [dep.account.wallet, legacyAdapter],
   });
-  const outcome = await handle.wait();
+  if (allowance !== maxUint256) {
+    const approval = await dep.approveErc20({
+      amount: "max",
+      spenderAddress: legacyAdapter,
+      tokenAddress: TOKENS.pUSD.address,
+    });
+    await approval.wait();
+  }
+  console.log(`# copy_test_wallet for ${label}: add to your .env.cogni
+COPY_TEST_WALLET_PRIVY_WALLET_ID=${wallet.id}
+COPY_TEST_WALLET_SIGNER=${getAddress(wallet.address)}
+COPY_TEST_WALLET_DEPOSIT=${getAddress(dep.account.wallet)}
+# Fund COPY_TEST_WALLET_DEPOSIT with pUSD or USDC.e on Polygon.`);
+}
+
+async function status() {
+  const deposit = getAddress(env("COPY_TEST_WALLET_DEPOSIT"));
+  const [depositBalances, signerBalances, positions, trades] =
+    await Promise.all([
+      balances(deposit),
+      balances(getAddress(env("COPY_TEST_WALLET_SIGNER"))),
+      fetch(`${DATA_API}/v2/positions?user=${deposit}`).then((r) => r.json()),
+      fetch(`${DATA_API}/v2/trades?user=${deposit}&limit=5`).then((r) =>
+        r.json()
+      ),
+    ]);
   console.log(
-    JSON.stringify({
-      asset,
-      amount,
-      to: recipient,
-      tx: outcome?.transactionHash ?? null,
-    })
+    JSON.stringify(
+      {
+        deposit_wallet: deposit,
+        deposit_wallet_balances: depositBalances,
+        signer_balances: signerBalances,
+        positions: (positions.data ?? []).map((p) => ({
+          title: p.title,
+          outcome: p.outcome,
+          size: p.size,
+        })),
+        last_trades: (trades.data ?? []).map((t) => ({
+          side: t.side,
+          size: t.size,
+          price: t.price,
+          title: t.title,
+        })),
+      },
+      null,
+      2
+    )
   );
 }
 
+async function withdraw(asset, amount, to) {
+  const recipient = getAddress(to);
+  const { dep } = await configuredClients();
+  let txHash;
+  if (asset === "POL") {
+    // Verified 2026-12-10: the relayer allowlists call targets, so it refuses native
+    // POL to any address and WPOL.deposit() ("calls to X are not allowed").
+    throw new Error(
+      "native POL cannot leave a Deposit Wallet through the relayer; send pUSD or USDC.e instead"
+    );
+  } else {
+    const token = TOKENS[asset];
+    if (!token) {
+      throw new Error(
+        `asset must be POL or one of ${Object.keys(TOKENS).join(", ")}`
+      );
+    }
+    const atomic = parseUnits(String(amount), token.decimals);
+    if (atomic <= 0n) throw new Error("amount must be positive");
+    const handle = await dep.transferErc20({
+      amount: atomic,
+      recipientAddress: recipient,
+      tokenAddress: token.address,
+    });
+    txHash = (await handle.wait())?.transactionHash ?? null;
+  }
+  console.log(JSON.stringify({ asset, amount, to: recipient, tx: txHash }));
+}
+
 async function busyTarget() {
-  // The no-spend default (deterministic-validation): copy a wallet that already
-  // trades often, in fee-free markets only, so a taker-style copy pays no fee either.
+  // Placement proofs copy a wallet that already trades often, in fee-free markets,
+  // so a copy costs no taker fee even before maker-only placement.
   const since = Math.floor(Date.now() / 1000) - 1800;
   const markets = await fetch(
     "https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=100&order=volume24hr&ascending=false"
@@ -210,13 +284,18 @@ async function busyTarget() {
     ).then((r) => r.json());
     for (const t of page.data ?? []) {
       if (t.timestamp < since) continue;
-      const row = counts.get(t.proxy_wallet) ?? { trades: 0, last: 0, markets: new Set() };
+      const row = counts.get(t.proxy_wallet) ?? {
+        trades: 0,
+        last: 0,
+        markets: new Set(),
+      };
       row.trades += 1;
       row.last = Math.max(row.last, t.timestamp);
       row.markets.add(m.question);
       counts.set(t.proxy_wallet, row);
     }
   }
+  const now = Math.floor(Date.now() / 1000);
   const ranked = [...counts.entries()]
     .filter(([, r]) => r.trades >= 5 && r.trades <= 120)
     .sort((x, y) => y[1].trades - x[1].trades)
@@ -224,20 +303,23 @@ async function busyTarget() {
     .map(([wallet, r]) => ({
       wallet,
       trades_30m: r.trades,
-      last_s_ago: Math.floor(Date.now() / 1000) - r.last,
+      last_s_ago: now - r.last,
       markets: [...r.markets].slice(0, 3),
     }));
   console.log(JSON.stringify(ranked, null, 2));
 }
 
-const [cmd, a, b] = process.argv.slice(2);
+const [cmd, a, b, c] = process.argv.slice(2);
 const commands = {
+  init,
   status,
+  withdraw: () => withdraw(a, b, c),
   "busy-target": busyTarget,
-  withdraw: () => withdraw(a, b, process.argv[5]),
 };
 if (!commands[cmd]) {
-  console.error("usage: copy-test-wallet.mjs status|busy-target|withdraw <asset> <amount> <to>");
+  console.error(
+    "usage: copy-test-wallet.mjs init|status|withdraw <asset> <amount> <to>|busy-target"
+  );
   process.exit(2);
 }
 await commands[cmd]();
