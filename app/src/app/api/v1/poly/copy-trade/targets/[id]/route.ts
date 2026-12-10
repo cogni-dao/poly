@@ -43,7 +43,7 @@ export const dynamic = "force-dynamic";
 const notFound = () =>
   accountWriteRefusalResponse({ status: "not_found" });
 
-/** Resolve the row's account as the caller sees it, then run the one guarded copy-setup write. */
+/** Resolve the row's account as the caller sees it, then run the one copy-setup write. */
 async function applyToTarget(
   ctx: RequestContext,
   principalId: string,

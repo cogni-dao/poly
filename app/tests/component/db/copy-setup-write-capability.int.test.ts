@@ -315,7 +315,6 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     });
     await grant(expiredAgent, ownerA, "account:read");
   });
-  });
 
   afterAll(async () => {
     const seedDb = getSeedDb();
