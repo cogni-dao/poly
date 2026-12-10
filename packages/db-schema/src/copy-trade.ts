@@ -252,6 +252,27 @@ export const polyAlgorithmInputSnapshots = pgTable(
 );
 
 /**
+ * Per-account replay-sample hour cursor of the lineage retention job (bug.5125).
+ *
+ * Data class: state. One row per billing account that holds input snapshots, about 100 bytes;
+ * kept while the account exists (a few rows in total, so no retention path). The leader job
+ * `position-gap-lineage-retention` is the only reader and writer: it upserts the row in the
+ * same transaction as each hour batch, so a restart or deploy resumes from `hour_cursor`
+ * instead of re-reading 90 days of kept sample hours. `hour_cursor` NULL means the oldest
+ * hour. The cursor resets once a day, measured from `reset_at`. No foreign key: snapshots
+ * carry none either, and a failed reference would abort the hour batch. Service-role only:
+ * RLS is enabled and forced with no policy, so app-role SQL is denied.
+ */
+export const polyRetentionHourCursors = pgTable("poly_retention_hour_cursors", {
+  billingAccountId: text("billing_account_id").primaryKey(),
+  hourCursor: timestamp("hour_cursor", { withTimezone: true }),
+  resetAt: timestamp("reset_at", { withTimezone: true }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+}).enableRLS();
+
+/**
  * Observed fills from tracked target wallets + their mirror placement state.
  * Composite PK `(billing_account_id, target_id, fill_id)` is the per-tenant dedupe gate.
  * `target_id` is `uuidv5(target_wallet)` — deterministic and SHARED across tenants —

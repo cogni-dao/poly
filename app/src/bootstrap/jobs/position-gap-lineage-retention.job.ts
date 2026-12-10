@@ -22,9 +22,12 @@
  *     a failed unit and every dry-run tick leave both unchanged, so nothing exports 0 before the
  *     first complete walk. The `database` label is `current_database()`, read once, like the
  *     storage gauges (task.1791071055).
- * Side-effects: starts timers; Postgres DELETEs through the injected service database; sets
- *   two process-local gauges.
- * Links: task.1791071028, task.1791071055, story.5034,
+ *   - STORED_HOUR_CURSOR: the delete mode's per-account hour cursors persist in
+ *     `poly_retention_hour_cursors` with each hour batch; the first tick after a restart or
+ *     deploy reads them and resumes from the stored hour (bug.5125).
+ * Side-effects: starts timers; Postgres DELETEs and hour-cursor upserts through the injected
+ *   service database; sets two process-local gauges.
+ * Links: task.1791071028, task.1791071055, story.5034, bug.5125,
  *   src/features/copy-trade/position-gap-lineage-retention.ts,
  *   https://poly.cognidao.org/knowledge/poly-storage-retention
  * @internal
@@ -100,8 +103,9 @@ export function startPositionGapLineageRetentionJob(
 	const store = createLineageRetentionStore(deps.db);
 	// The production dry run is a walk that resumes across ticks (bug.5103).
 	const dryRunWalk = newDryRunWalk();
-	// The delete mode's per-account hour cursors; they reset daily and at restart (task.1791071033).
-	const sampleCursors = newSampleCursors(Date.now());
+	// The delete mode's per-account hour cursors. The first tick reads them from
+	// `poly_retention_hour_cursors`, so a restart resumes; each resets daily (bug.5125).
+	const sampleCursors = newSampleCursors();
 	// The delete mode's window-check walk; it restarts at most once a day (task.1791071055).
 	const windowWalk = newDryRunWalk();
 	// The gauges' `database` label, read on the first completed window check.
