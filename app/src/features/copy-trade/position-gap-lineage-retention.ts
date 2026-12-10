@@ -1205,8 +1205,10 @@ export async function pruneUnreferencedPositionGapLineage(
 
 		// Window check (task.1791071055): the rest of the deadline advances a resumable walk over
 		// every account's snapshots. It never sets `hitDeadline`, which reports the delete work.
+		// Every walk statement checks this first, so none starts past the deadline.
+		const walkOver = () => now() - startedAt >= deadlineMs;
 		const ww = deps.windowWalk;
-		if (ww && now() - startedAt < deadlineMs) {
+		if (ww && !walkOver()) {
 			if (
 				ww.completedAtMs !== null &&
 				ww.startedAtMs !== null &&
@@ -1220,11 +1222,7 @@ export async function pruneUnreferencedPositionGapLineage(
 					const frozen = await deps.store.walkCutoff();
 					startDryRunWalk(ww, [], accounts, now(), frozen);
 				}
-				await advanceDryRunWalk(
-					deps.store,
-					ww,
-					() => now() - startedAt >= deadlineMs,
-				);
+				await advanceDryRunWalk(deps.store, ww, walkOver);
 				if (isWalkDone(ww)) {
 					ww.completedAtMs = now();
 					result.windowWalkCompletedAtMs = ww.completedAtMs;

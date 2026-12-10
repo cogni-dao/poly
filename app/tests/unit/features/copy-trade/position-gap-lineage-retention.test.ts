@@ -991,6 +991,72 @@ describe("window check (task.1791071055)", () => {
 		expect(await gauges()).toMatchObject({ over: 0, done: T0 / 1000 });
 	});
 
+	it("a boundary query that crosses the deadline starts no count; the next tick resumes from the same position", async () => {
+		const { store, calls } = fakeStore({
+			snapshotWindows: { "-infinity": "edge-1" },
+			over7d: { "acct-a": 2 },
+		});
+		let clock = T0;
+		// The first boundary query starts at 19s into the tick and ends 4.9s later, past the 20s deadline.
+		const boundary = store.snapshotWindowBoundary;
+		let slowOnce = true;
+		store.snapshotWindowBoundary = async (...args) => {
+			if (slowOnce) {
+				slowOnce = false;
+				clock = T0 + 19_000;
+				const edge = await boundary(...args);
+				clock += 4_900;
+				return edge;
+			}
+			return boundary(...args);
+		};
+		const walk = newDryRunWalk();
+		const run = async () => {
+			const { logger } = fakeLogger();
+			const result = await runPositionGapLineageRetentionTick({
+				store,
+				mode: "delete",
+				logger,
+				windowWalk: walk,
+				now: () => clock,
+				yieldToEventLoop: noYield,
+			});
+			return { result, published: publishRetentionWindowCheck(result, "poly") };
+		};
+
+		const first = await run();
+		expect(clock - T0).toBeGreaterThan(RETENTION_TICK_DEADLINE_MS);
+		expect(calls.filter((c) => c.startsWith("snapshotWindowBoundary"))).toEqual([
+			"snapshotWindowBoundary:-infinity",
+		]);
+		// No count started after the deadline, and nothing moved.
+		expect(calls.some((c) => c.startsWith("dryRunSnapshots"))).toBe(false);
+		expect(first.result.hitDeadline).toBe(false);
+		expect(first.result.windowWalk).toMatchObject({
+			complete: false,
+			windows: 0,
+			eligibleOver7d: 0,
+		});
+		expect(walk.units?.[0]).toMatchObject({ after: "-infinity", done: false });
+		expect(first.published).toBe(false);
+		expect(await gauges()).toEqual({ over: undefined, done: undefined, labels: undefined });
+
+		// Next tick: the same window again, then the last one; each counted exactly once.
+		clock = T0 + LINEAGE_RETENTION_POLL_MS;
+		const second = await run();
+		expect(calls.filter((c) => c.startsWith("dryRunSnapshots"))).toEqual([
+			"dryRunSnapshots:-infinity:edge-1",
+			"dryRunSnapshots:edge-1:infinity",
+		]);
+		expect(second.result.windowWalk).toMatchObject({
+			complete: true,
+			windows: 2,
+			eligibleOver7d: 4,
+		});
+		expect(second.published).toBe(true);
+		expect(await gauges()).toMatchObject({ over: 4, done: (T0 + LINEAGE_RETENTION_POLL_MS) / 1000 });
+	});
+
 	it("dry_run keeps its behaviour: no window-check walk and no gauges", async () => {
 		const { store, calls } = fakeStore({ over7d: { "acct-a": 4 } });
 		const walk = newDryRunWalk();

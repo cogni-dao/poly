@@ -10,6 +10,9 @@
  *   owns it). Does not delete, schedule or log.
  * Invariants:
  *   - WINDOWED: every statement covers about `rows` aged rows, so none scans the backlog.
+ *   - NO_STATEMENT_PAST_DEADLINE: `shouldStop` is checked before every statement, including
+ *     between a window's boundary query and its count. A window cut there changes no position,
+ *     total or completion, so the next tick redoes it from the same `after` (task.1791071055).
  *   - HALVE_AND_RETRY: a window that fails (statement timeout) halves its size and retries;
  *     after three failures in a row its unit stops for this tick and counts as failed. The
  *     next tick retries it from its position, and the walk is `complete` only when no unit
@@ -259,7 +262,8 @@ function addGroups(walk: DryRunWalk, account: string, groups: DryRunGroup[]) {
 }
 
 /**
- * Take windows until every unit is done or `shouldStop` says the tick is out of time. A
+ * Take windows until every unit is done or `shouldStop` says the tick is out of time; it is
+ * checked before every statement, so no statement starts past the deadline. A
  * failed window halves and retries; a unit that fails three times in a row stops for this
  * tick, and the next tick retries it from its position.
  */
@@ -286,6 +290,8 @@ export async function advanceDryRunWalk(
 					unit.rows,
 					cutoffAt,
 				);
+				// The boundary query may have crossed the deadline: never start the count after it.
+				if (shouldStop()) return;
 				const w = await store.dryRunRuns(
 					unit.target,
 					unit.after,
@@ -308,6 +314,7 @@ export async function advanceDryRunWalk(
 					unit.rows,
 					cutoffAt,
 				);
+				if (shouldStop()) return;
 				const w = await store.dryRunSnapshots(
 					unit.billingAccountId,
 					unit.after,

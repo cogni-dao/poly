@@ -126,10 +126,10 @@ describe("dry-run walk", () => {
 		const stepped = newDryRunWalk();
 		startDryRunWalk(stepped, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0, CUTOFF);
 		const s = store({ edges }).store;
-		let budget = 1;
+		let budget = 2;
 		let ticks = 0;
 		while (!isWalkDone(stepped) && ticks < 20) {
-			budget = 1; // one window per tick
+			budget = 2; // one window per tick: a boundary and a count, each checked
 			await advanceDryRunWalk(s, stepped, () => budget-- <= 0);
 			ticks += 1;
 		}
