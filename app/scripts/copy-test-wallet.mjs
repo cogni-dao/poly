@@ -70,6 +70,11 @@ const TOKENS = {
 };
 const DATA_API = "https://data-api.polymarket.com";
 const RPC = process.env.POLYGON_RPC_URL;
+if (!RPC) {
+  // The SDK default RPC rejects JSON-RPC batches above 10 calls (PR #377).
+  console.error("missing POLYGON_RPC_URL in .env.local or .env.cogni");
+  process.exit(2);
+}
 
 const env = (name, fallback) => {
   const value = process.env[name] ?? (fallback && process.env[fallback]);
@@ -242,8 +247,9 @@ async function fund() {
   const usd = Number(formatUnits(sendable, 18)) * price;
   if (usd < 3) {
     console.log(
-      `signer holds ${formatUnits(balance, 18)} POL (~$${(Number(formatUnits(balance, 18)) * price).toFixed(2)}); send at least $${(3 + GAS_RESERVE_POL * price).toFixed(2)} of POL to ${signerAddress}`
+      `not sent: signer holds ${formatUnits(balance, 18)} POL (~$${(Number(formatUnits(balance, 18)) * price).toFixed(2)}); ask the human for at least $5 of POL to ${signerAddress}`
     );
+    process.exitCode = 1;
     return;
   }
   const bridge = await fetch("https://bridge.polymarket.com/deposit", {
@@ -270,7 +276,7 @@ async function fund() {
     JSON.stringify({
       sent_pol: formatUnits(sendable, 18),
       approx_usd: Number(usd.toFixed(2)),
-      bridge: bridgeAddress,
+      bridge_agent_only: bridgeAddress,
       lands_as_pusd_in: deposit,
       tx: hash,
       status: receipt.status,
@@ -343,9 +349,14 @@ async function busyTarget() {
   // Placement proofs copy a wallet that already trades often, in fee-free markets,
   // so a copy costs no taker fee even before maker-only placement.
   const since = Math.floor(Date.now() / 1000) - 1800;
-  const markets = await fetch(
-    "https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=100&order=volume24hr&ascending=false"
-  ).then((r) => r.json());
+  const markets = [];
+  for (let offset = 0; offset < 500; offset += 100) {
+    const page = await fetch(
+      `https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=100&offset=${offset}&order=volume24hr&ascending=false`
+    );
+    if (!page.ok) break;
+    markets.push(...(await page.json()));
+  }
   const counts = new Map();
   for (const m of markets.filter((x) => x.feesEnabled === false)) {
     const res = await fetch(
@@ -378,6 +389,7 @@ async function busyTarget() {
       markets: [...r.markets].slice(0, 3),
     }));
   console.log(JSON.stringify(ranked, null, 2));
+  if (ranked.length === 0) process.exitCode = 1;
 }
 
 const [cmd, a, b, c] = process.argv.slice(2);
