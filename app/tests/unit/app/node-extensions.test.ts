@@ -7,7 +7,8 @@
  *   grant, the composition adds only (empty module = baseline unchanged), and the package's SAME_DOOR parity suite passes over Poly's composed set.
  * Scope: Pure composition. No database. Route ids are checked against the real route files.
  * Invariants:
- *   - DECLARE_NEVER_BUILD: Poly declares no scope of its own; `account:read` comes out of the catalog as the one account-kind, owner-approved permission.
+ *   - DECLARE_NEVER_BUILD: Poly builds no grant table; `account:read` and Poly's own `poly.account:write` (story.5037) come out of the catalog as
+ *     account-kind, owner-approved permissions.
  *   - ROUTE_IDS_ARE_REAL: every route id the capability lists is the `routeId` of a route file that serves an account-read operation.
  *   - ORDER_NEVER_CHANGES_THE_RESULT: the composed routes do not depend on key order.
  *   - NODE_OWNS_ITS_PREFIX: the capability id starts with `poly.`.
@@ -32,6 +33,8 @@ import {
   nodeExtensions,
   POLY_ACCOUNT_READ_CAPABILITY,
   POLY_ACCOUNT_READ_ROUTE_IDS,
+  POLY_ACCOUNT_WRITE_CAPABILITY,
+  POLY_ACCOUNT_WRITE_ROUTE_IDS,
 } from "@/node-extensions";
 
 const apiRoot = path.resolve(import.meta.dirname, "../../../src/app");
@@ -39,11 +42,13 @@ const contracts = POLY_CORE_TOOL_BUNDLE.map((tool) => tool.contract);
 const routes = composeAgentRoutes(nodeExtensions.routes);
 
 describe("poly node extensions: the quant read is the shared account:read grant", () => {
-  it("declares one route-only capability, prefixed poly., and no scope of its own", () => {
+  it("declares the read and write route-only capabilities, prefixed poly.; the only own scope is poly.account:write", () => {
     const capabilities = nodeExtensions.routes?.routeOnlyCapabilities ?? {};
-    expect(Object.keys(capabilities)).toEqual([POLY_ACCOUNT_READ_CAPABILITY]);
+    expect(Object.keys(capabilities)).toEqual([POLY_ACCOUNT_READ_CAPABILITY, POLY_ACCOUNT_WRITE_CAPABILITY]);
     expect(POLY_ACCOUNT_READ_CAPABILITY.startsWith("poly.")).toBe(true);
+    expect(POLY_ACCOUNT_WRITE_CAPABILITY.startsWith("poly.")).toBe(true);
     expect(capabilities[POLY_ACCOUNT_READ_CAPABILITY]?.requires.scope).toBe("account:read");
+    expect(capabilities[POLY_ACCOUNT_WRITE_CAPABILITY]?.requires.scope).toBe("poly.account:write");
     expect(nodeExtensions.tools).toBeUndefined();
     expect(nodeExtensions.routes?.sameDoorRoutes).toBeUndefined();
   });
@@ -60,12 +65,36 @@ describe("poly node extensions: the quant read is the shared account:read grant"
     expect(permission?.label).toBe("Read your account data");
   });
 
+  it("makes poly.account:write declared, account-kind and askable, as \"Change your account settings\" (story.5037)", () => {
+    const catalog = buildPermissionCatalog(
+      buildRequiresById(contracts.map((contract) => ({ id: contract.name, requires: contract.requires }))),
+      nodeExtensions.routes
+    );
+    expect(catalog.declaredScopes).toContain("poly.account:write");
+    expect(catalog.scopeKinds["poly.account:write"]).toBe("account");
+    expect(catalog.askableScopes).toContain("poly.account:write");
+    const permission = catalog.permissions.find((entry) => entry.scope === "poly.account:write");
+    expect(permission?.label).toBe("Change your account settings");
+  });
+
+  it("lists the routeId of a real route file for every copy-setup write route", () => {
+    const files = [
+      "api/v1/poly/account/copy-setup/route.ts",
+      "api/v1/poly/copy-trade/targets/route.ts",
+      "api/v1/poly/copy-trade/targets/[id]/route.ts",
+    ];
+    const ids = files.flatMap((file) =>
+      [...readFileSync(path.join(apiRoot, file), "utf8").matchAll(/routeId:\s*"([^"]+)"/g)].map((match) => match[1])
+    );
+    for (const routeId of POLY_ACCOUNT_WRITE_ROUTE_IDS) expect(ids, routeId).toContain(routeId);
+  });
+
   it("keeps every baseline entry and adds only Poly's capability (an empty module changes nothing)", () => {
     const baseline = composeAgentRoutes(undefined);
     expect(Object.keys(routes.sameDoorRoutes)).toEqual(Object.keys(baseline.sameDoorRoutes));
     expect(routes.noRouteTwin).toEqual(baseline.noRouteTwin);
     expect(Object.keys(routes.routeOnlyCapabilities).sort()).toEqual(
-      [...Object.keys(baseline.routeOnlyCapabilities), POLY_ACCOUNT_READ_CAPABILITY].sort()
+      [...Object.keys(baseline.routeOnlyCapabilities), POLY_ACCOUNT_READ_CAPABILITY, POLY_ACCOUNT_WRITE_CAPABILITY].sort()
     );
     for (const [key, value] of Object.entries(baseline.routeOnlyCapabilities))
       expect(routes.routeOnlyCapabilities[key]).toEqual(value);
@@ -77,6 +106,9 @@ describe("poly node extensions: the quant read is the shared account:read grant"
     const reversed = composeAgentRoutes({
       routeOnlyCapabilities: {
         [POLY_ACCOUNT_READ_CAPABILITY]: { ...capability, routes: [...capability.routes].reverse() },
+        ...(nodeExtensions.routes?.routeOnlyCapabilities?.[POLY_ACCOUNT_WRITE_CAPABILITY]
+          ? { [POLY_ACCOUNT_WRITE_CAPABILITY]: nodeExtensions.routes.routeOnlyCapabilities[POLY_ACCOUNT_WRITE_CAPABILITY] }
+          : {}),
       },
     });
     expect(

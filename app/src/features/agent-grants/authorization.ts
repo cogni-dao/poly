@@ -3,10 +3,11 @@
 
 /**
  * Module: `@features/agent-grants/authorization`
- * Purpose: The ONE authorization decision for every delegated account read.
- *   `authorize()` answers "may this principal read this billing account under
- *   `account:read`?" for owner sessions, approved external agents, and internal
- *   agents alike.
+ * Purpose: The ONE authorization decision for every delegated account read and
+ *   write. `authorize()` answers "may this principal use this billing account
+ *   under this scope?" for owner sessions, approved external agents, and
+ *   internal agents alike; `authorizeAccountWrite()` composes it for the
+ *   story.5037 write scopes (write scope plus `account:read`).
  * Scope: Read-only seam over the shared grant plane. A delegated grant is one
  *   `agent_roles` row (`resource = 'account'`) of `@cogni/agent-grants`; the
  *   live test is its SQL function `agent_has_scope(account, scope)`, the same
@@ -33,7 +34,10 @@
 
 import type { Database } from "@cogni/db-client";
 import { billingAccounts } from "@cogni/db-schema";
-import { ACCOUNT_READ_SCOPE } from "@cogni/poly-node-contracts";
+import {
+  ACCOUNT_READ_SCOPE,
+  type AccountWriteScope,
+} from "@cogni/poly-node-contracts";
 import { and, eq, sql } from "drizzle-orm";
 
 export type AgentGrantTransaction = Parameters<
@@ -65,7 +69,7 @@ export async function authorize(
   input: {
     principalId: string;
     accountId: string;
-    requiredScope: typeof ACCOUNT_READ_SCOPE;
+    requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
   }
 ): Promise<AccountReadAccess | null> {
   const [ownedAccount] = await tx
@@ -99,6 +103,32 @@ export async function authorize(
   );
   const row = rows[0];
   return row ? { accessKind: "delegated", grantId: row.id } : null;
+}
+
+/**
+ * The account-WRITE decision (story.5037), composed from `authorize()` so there is still one live predicate.
+ *
+ * The owner may write its own account. A delegate needs a live row for the write scope AND a live `account:read` row for exactly this
+ * account: Postgres UPDATE needs the row visible, and the delegated write policies (migration 0109) test both scopes with the same
+ * `agent_has_scope()`. The returned `grantId` is the WRITE grant, which the copy-setup audit records. This is the whole check: past it,
+ * a delegate changes the account the way the owner can. Every denial is null, indistinguishable from an absent account.
+ */
+export async function authorizeAccountWrite(
+  tx: AgentGrantTransaction,
+  input: {
+    principalId: string;
+    accountId: string;
+    requiredScope: AccountWriteScope;
+  }
+): Promise<AccountReadAccess | null> {
+  const write = await authorize(tx, input);
+  if (!write || write.accessKind === "owner") return write;
+  const read = await authorize(tx, {
+    principalId: input.principalId,
+    accountId: input.accountId,
+    requiredScope: ACCOUNT_READ_SCOPE,
+  });
+  return read ? write : null;
 }
 
 /**
@@ -136,7 +166,10 @@ export type SubjectAccountResolution =
 
 export async function resolveSubjectAccountId(
   tx: AgentGrantTransaction,
-  input: { principalId: string; requiredScope: typeof ACCOUNT_READ_SCOPE }
+  input: {
+    principalId: string;
+    requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
+  }
 ): Promise<SubjectAccountResolution> {
   const granted = rowsOf<{ account_id: string }>(
     await tx.execute(sql`

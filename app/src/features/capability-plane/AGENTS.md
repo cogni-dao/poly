@@ -47,6 +47,35 @@ the principal it carries.
 REST transport lives in `@app/_lib/capability-plane/account-read-route`; route
 modules only name a descriptor, its binding, and `resolveDb: resolveAppDb`.
 
+### Account writes (story.5037)
+
+- `executeAccountWrite(args)` — the write executor: input parse → tenant
+  transaction → `authorizeAccountWrite()` (write scope, plus `account:read` for a
+  delegate) → access-decision event → handler → output parse inside the
+  transaction → ONE terminal event. A handler refusal
+  (`invalid_input` 400, `conflict` 409, `not_found` 404) rolls back. Every
+  denial is the same 404 as an absent account.
+- `POLY_ACCOUNT_WRITE_OPERATIONS` (in `@cogni/poly-node-contracts`) is the write
+  catalog; `ACCOUNT_WRITE_TERMINAL_EVENTS` (`write-handlers.ts`) and the write
+  `DISCOVERY_NAMES` (`discovery.ts`) are keyed by its id union.
+- `copySetupApplyHandler(binding)` — the ONE handler of
+  `poly.account.copy-setup-apply.v1`. `POST /api/v1/poly/account/copy-setup` and
+  the owner's `POST /copy-trade/targets`, `PATCH`/`DELETE /copy-trade/targets/:id`
+  all call it. `poly.account:write` means "change the account's settings the
+  same as the owner can": a delegate runs the owner's code path (same fields,
+  sizing kinds, amounts and rows; revision and idempotency 409s apply to both)
+  and its change also writes one `poly_copy_setup_audit` row, a record of who
+  changed what, not a gate. There is no agent-only ceiling, lease, own-rows
+  rule, target cap or environment allowlist; money stays bounded by the wallet
+  grant caps `authorizeIntent` enforces on every order.
+- REST transport: `@app/_lib/capability-plane/account-write-route`.
+
+To add a write: add a descriptor to `poly.account-write.v1.contract.ts`, its
+event to `ACCOUNT_WRITE_TERMINAL_EVENTS`, its names to `WRITE_DISCOVERY_NAMES`,
+its route id to a `routeOnlyCapabilities` entry in `app/src/node-extensions.ts`,
+and delegated write policies (both scopes, checking only the grant) for every
+table it writes.
+
 ## Invariants
 
 - DISPATCH_ORDER_IS_THE_CONTRACT — input parse → tenant transaction →

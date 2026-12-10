@@ -489,13 +489,20 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
     });
   }, 60_000);
 
-  it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from the market-delta migration) and leaves none naming a legacy table", async () => {
+  it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from the market-delta migration, plus the story.5037 grant-only write policies of 0109) and leaves none naming a legacy table", async () => {
     await fixture(fullTemplate, async ({ service }) => {
       const policies = await service`SELECT tablename, policyname FROM pg_policies WHERE qual LIKE '%agent_has_scope%' ORDER BY tablename, policyname`;
       expect(policies).toEqual([
+        // story.5037 (0109): a holder of both write scopes sees the account row the delegated WITH CHECK reads.
+        { tablename: "billing_accounts", policyname: "poly_account_write_delegated_select" },
         { tablename: "poly_algorithm_input_snapshots", policyname: "poly_algorithm_input_snapshots_select" },
+        // story.5037 (0109): a holder of both write scopes clears a target's position-gap baselines, as the owner does.
+        { tablename: "poly_copy_target_condition_baseline", policyname: "poly_copy_target_condition_baseline_delegated_delete" },
+        { tablename: "poly_copy_target_condition_baseline", policyname: "poly_copy_target_condition_baseline_delegated_select" },
         { tablename: "poly_copy_trade_decisions", policyname: "poly_copy_trade_decisions_select" },
         { tablename: "poly_copy_trade_fills", policyname: "poly_copy_trade_fills_select" },
+        // story.5037 (0109): a holder of both write scopes updates the account's targets, as the owner does.
+        { tablename: "poly_copy_trade_targets", policyname: "poly_copy_trade_targets_delegated_update" },
         { tablename: "poly_copy_trade_targets", policyname: "poly_copy_trade_targets_select" },
         { tablename: "poly_market_delta_rows", policyname: "poly_market_delta_rows_delegated_select" },
         { tablename: "poly_position_gap_actions", policyname: "poly_position_gap_actions_select" },
@@ -665,6 +672,98 @@ async function poly314Presence(sql: postgres.Sql) {
       AND ((table_name = 'agent_roles' AND column_name IN ('resource_kind','owner_user_id')) OR (table_name = 'agent_principals' AND column_name = 'owner_user_id')) ORDER BY 1,2`,
   };
 }
+
+// task.1791071047: 0109 was edited in place after candidate-a applied its first version. 0110 must converge that database and a
+// fresh one onto the same grant-only schema. The first 0109's differing statements are reproduced verbatim below (git 41b4df7e).
+const FIRST_0109_ONLY = [
+  `DROP POLICY "poly_copy_trade_targets_delegated_insert" ON "poly_copy_trade_targets"`,
+  `DROP POLICY "poly_copy_trade_targets_delegated_update" ON "poly_copy_trade_targets"`,
+  `DROP POLICY "poly_copy_target_condition_baseline_delegated_select" ON "poly_copy_target_condition_baseline"`,
+  `DROP POLICY "poly_copy_target_condition_baseline_delegated_delete" ON "poly_copy_target_condition_baseline"`,
+  `ALTER TABLE "poly_copy_trade_targets" ADD COLUMN "created_via_grant_id" uuid`,
+  `ALTER TABLE "poly_copy_trade_targets" ADD COLUMN "agent_lease_expires_at" timestamp with time zone`,
+  `CREATE POLICY "poly_copy_trade_targets_delegated_insert" ON "poly_copy_trade_targets" AS PERMISSIVE FOR INSERT TO public WITH CHECK (
+  agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'poly.account:write')
+  AND agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'account:read')
+  AND "poly_copy_trade_targets"."created_by_user_id" = (
+    SELECT ba.owner_user_id FROM billing_accounts ba WHERE ba.id = "poly_copy_trade_targets"."billing_account_id"
+  )
+  AND "poly_copy_trade_targets"."mirror_max_usdc_per_trade" <= 5
+  AND "poly_copy_trade_targets"."sizing_policy_kind" IN ('auto','min_bet','target_percentile_scaled')
+  AND EXISTS (
+    SELECT 1 FROM agent_roles r
+    WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id"
+      AND r.scope = 'poly.account:write'
+      AND r.account_id = "poly_copy_trade_targets"."billing_account_id"
+  )
+  AND "poly_copy_trade_targets"."agent_lease_expires_at" IS NOT NULL
+  AND "poly_copy_trade_targets"."agent_lease_expires_at" <= now() + interval '7200 seconds'
+)`,
+  `CREATE POLICY "poly_copy_trade_targets_delegated_update" ON "poly_copy_trade_targets" AS PERMISSIVE FOR UPDATE TO public USING (
+  agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'poly.account:write')
+  AND agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'account:read')
+  AND EXISTS (SELECT 1 FROM agent_roles r WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id")
+) WITH CHECK (
+  agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'poly.account:write')
+  AND agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'account:read')
+  AND "poly_copy_trade_targets"."created_by_user_id" = (
+    SELECT ba.owner_user_id FROM billing_accounts ba WHERE ba.id = "poly_copy_trade_targets"."billing_account_id"
+  )
+  AND "poly_copy_trade_targets"."mirror_max_usdc_per_trade" <= 5
+  AND "poly_copy_trade_targets"."sizing_policy_kind" IN ('auto','min_bet','target_percentile_scaled')
+  AND EXISTS (
+    SELECT 1 FROM agent_roles r
+    WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id"
+      AND r.scope = 'poly.account:write'
+      AND r.account_id = "poly_copy_trade_targets"."billing_account_id"
+  )
+  AND "poly_copy_trade_targets"."agent_lease_expires_at" IS NOT NULL
+  AND "poly_copy_trade_targets"."agent_lease_expires_at" <= now() + interval '7200 seconds'
+)`,
+];
+
+describe("migration 0110: converges the first 0109 (candidate-a) and a fresh 0109 onto one grant-only schema", () => {
+  it("leaves the first-0109 state identical to the fresh state, and re-running it changes nothing", async () => {
+    await fixture(fullTemplate, async ({ app, service }) => {
+      const converge = statements(await readFile(path.join(migrations, "0110_copy_setup_write_converge.sql"), "utf8"));
+      const tables = ["billing_accounts", "poly_copy_setup_audit", "poly_copy_target_condition_baseline", "poly_copy_trade_targets"];
+      const schemaState = async () => ({
+        policies: await service`SELECT tablename, policyname, cmd, qual, with_check FROM pg_policies
+          WHERE tablename IN ${service(tables)} ORDER BY tablename, policyname`,
+        targetColumns: await service`SELECT column_name FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'poly_copy_trade_targets' ORDER BY column_name`,
+        auditColumns: await service`SELECT column_name, data_type, is_nullable FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'poly_copy_setup_audit' ORDER BY column_name`,
+        auditTriggers: await service`SELECT tgname FROM pg_trigger WHERE tgrelid = 'poly_copy_setup_audit'::regclass AND NOT tgisinternal ORDER BY tgname`,
+        auditMutable: await service`SELECT has_table_privilege(current_user, 'poly_copy_setup_audit', 'UPDATE') AS u,
+          has_table_privilege(current_user, 'poly_copy_setup_audit', 'DELETE') AS d,
+          has_table_privilege(current_user, 'poly_copy_setup_audit', 'TRUNCATE') AS t`,
+      });
+      const fresh = await schemaState();
+      // The fresh state is the grant-only one: no lease or grant column, no ceiling, kind list, lease or own-rows check in any policy.
+      expect(fresh.targetColumns.map((row) => row.column_name)).not.toContain("agent_lease_expires_at");
+      expect(fresh.targetColumns.map((row) => row.column_name)).not.toContain("created_via_grant_id");
+      expect(JSON.stringify(fresh.policies)).not.toMatch(/mirror_max_usdc_per_trade|sizing_policy_kind|agent_lease_expires_at|created_via_grant_id/);
+      expect(fresh.auditMutable).toEqual([{ u: false, d: false, t: false }]);
+
+      // Put the database into candidate-a's state (the first 0109), and prove it differs.
+      await app.begin(async (tx) => {
+        for (const statement of FIRST_0109_ONLY) await tx.unsafe(statement);
+      });
+      const first = await schemaState();
+      expect(first.targetColumns.map((row) => row.column_name)).toContain("agent_lease_expires_at");
+      expect(JSON.stringify(first.policies)).toMatch(/mirror_max_usdc_per_trade/);
+
+      // 0110 converges it, and a second run is a no-op.
+      for (let run = 0; run < 2; run++) {
+        await app.begin(async (tx) => {
+          for (const statement of converge) await tx.unsafe(statement);
+        });
+        expect(await schemaState()).toEqual(fresh);
+      }
+    });
+  });
+});
 
 describe("migration 0092 on a database holding the reverted poly#314 leftovers (CEO-approved purge, forward-looking only)", () => {
   it("purges exactly the #314 objects, creates the package tables, keeps the seed users, deletes no other row, and leaves user_bindings writable", async () => {

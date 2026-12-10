@@ -5,21 +5,25 @@
  * Module: `@/node-extensions`
  * Purpose: Poly's ONE node composition root for the shared identity plane (https://node-template.cognidao.org/knowledge/node-plugin-architecture): what Poly adds to
  *   the baseline of `@cogni/agent-grants`, declared through `@cogni/extension-kit` and read by `bootstrap/agent-authority.ts`.
- * Scope: Declarations only (data, no code at run time). One route-only capability: Poly's agent-reachable quant and copy-trade reads. They carry the
+ * Scope: Declarations only (data, no code at run time). Two route-only capabilities. (1) Poly's agent-reachable quant and copy-trade reads carry the
  *   shared `account:read` grant ("Read your account data", kind `account`): the account owner approves it on `/profile`, and the delegated SELECT policies
- *   (migration 0093) call the same `agent_has_scope()` the package uses.
+ *   (migration 0093) call the same `agent_has_scope()` the package uses. (2) story.5037: the copy-setup write routes carry Poly's own `poly.account:write`
+ *   ("Change your account settings", kind `account`, until Off): the agent may change the account's settings the same as the owner can. The delegated
+ *   INSERT/UPDATE policies (migration 0109) test it with `agent_has_scope()` too.
  * Invariants:
- *   - DECLARE_NEVER_BUILD: Poly declares no scope of its own and no grant table. `account:read` is the baseline scope; its `requires` is imported from the
- *     released `core__account_credits_read` contract, never retyped (SCOPE_DECLARED_ONCE: a retyped copy would drift from the shared label).
+ *   - DECLARE_NEVER_BUILD: Poly builds no grant table. `account:read` is the baseline scope; its `requires` is imported from the
+ *     released `core__account_credits_read` contract, never retyped (SCOPE_DECLARED_ONCE: a retyped copy would drift from the shared label). Poly's one
+ *     own scope, `poly.account:write`, is declared here and nowhere else (the scope string lives in `@cogni/poly-node-contracts`).
  *   - NODE_OWNS_ITS_PREFIX: Poly's own ids start with `poly.` (capability ids) or `poly__` (tool ids). The capability id below follows the rule.
  *   - ROUTE_IDS_ARE_REAL: every listed route id is the `routeId` of a Poly account-read route file (a unit test reads the files).
- *   - A narrower grant, if one is ever needed, is a `poly.`-prefixed route-only scope declared here through `routeOnlyCapabilities`. It is NOT built.
+ *   - A Poly scope is `poly.`-prefixed and route-only, declared here through `routeOnlyCapabilities`.
  * Side-effects: none
- * Links: story.0090, task.0205, https://node-template.cognidao.org/knowledge/grant-account-outside-ai
+ * Links: story.0090, task.0205, story.5037, https://node-template.cognidao.org/knowledge/grant-account-outside-ai
  * @public
  */
 
 import { defineNodeExtensions } from "@cogni/extension-kit";
+import { POLY_ACCOUNT_WRITE_SCOPE } from "@cogni/poly-node-contracts";
 import { accountCreditsReadContract } from "@cogni/shared-ai-tools";
 
 /** The `routeId` of every Poly route that serves an account's data under `account:read` (the published account-read operations). */
@@ -41,8 +45,37 @@ if (!ACCOUNT_READ_REQUIRES || ACCOUNT_READ_REQUIRES.scope !== "account:read") {
   throw new Error("node-extensions: core__account_credits_read no longer declares the account:read scope");
 }
 
-/** The one capability id Poly adds. */
+/** The capability id of Poly's account reads. */
 export const POLY_ACCOUNT_READ_CAPABILITY = "poly.account_read" as const;
+
+/**
+ * story.5037: the `routeId` of every route that applies a copy-setup change (`poly.account.copy-setup-apply.v1`). The new agent route and
+ * the owner's legacy target routes call the same handler, so all four carry the same write scope (ONE_DOOR).
+ */
+export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
+  "poly.account.copy_setup_apply",
+  "poly.copy_trade.targets.create",
+  "poly.copy_trade.targets.update",
+  "poly.copy_trade.targets.delete",
+] as const;
+
+/** The capability id of Poly's account writes (story.5037). */
+export const POLY_ACCOUNT_WRITE_CAPABILITY = "poly.account_write" as const;
+
+/**
+ * "Change your account settings": Poly's own route-only, account-kind scope, the write peer of `account:read` (NODE_OWNS_ITS_PREFIX). It
+ * means exactly "this agent can change the account's settings, the same as the owner can", with no agent-only limits; money stays bounded
+ * by the wallet grant caps every order passes. The account owner turns it On at `/profile`; it lasts until Off, like every account grant.
+ * A delegate also needs `account:read`. When node-template carries a shared `account:write`, Poly adopts that name.
+ */
+export const POLY_ACCOUNT_WRITE_REQUIRES = {
+  scope: POLY_ACCOUNT_WRITE_SCOPE,
+  kind: "account",
+  subject: "member",
+  label: "Change your account settings",
+  description:
+    "Change copy targets and trading settings on this account, like you can.",
+} as const;
 
 export const nodeExtensions = defineNodeExtensions({
   routes: {
@@ -50,6 +83,10 @@ export const nodeExtensions = defineNodeExtensions({
       [POLY_ACCOUNT_READ_CAPABILITY]: {
         requires: ACCOUNT_READ_REQUIRES,
         routes: POLY_ACCOUNT_READ_ROUTE_IDS,
+      },
+      [POLY_ACCOUNT_WRITE_CAPABILITY]: {
+        requires: POLY_ACCOUNT_WRITE_REQUIRES,
+        routes: POLY_ACCOUNT_WRITE_ROUTE_IDS,
       },
     },
   },
