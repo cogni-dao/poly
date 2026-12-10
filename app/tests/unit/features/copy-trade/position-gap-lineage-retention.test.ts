@@ -17,12 +17,14 @@
  *   - DEADLINE_STOPS_TICK: a tick past its deadline stops and reports `hit_deadline`.
  *   - UNIT_FAILURE_IS_CONTAINED: a failed target does not stop other targets; 23503 is a skip.
  *   - DRY_RUN_DELETES_NOTHING: dry_run never calls a prune method and logs the numbers.
+ *   - STORED_HOUR_CURSOR: the hour cursor survives a simulated restart through the store, the
+ *     daily reset follows the stored reset time, and a failed read never rewinds it (bug.5125).
  *   - WINDOW_CHECK_IS_A_WALK: a delete tick deletes first, then advances the window-check walk;
  *     only a complete walk sets `poly_db_retention_eligible_over_7d` and
  *     `poly_db_retention_walk_completed_seconds` (task.1791071055, the five proof cases).
  * Side-effects: none
  * Links: src/features/copy-trade/position-gap-lineage-retention.ts,
- *   src/bootstrap/jobs/position-gap-lineage-retention.job.ts, task.1791071028
+ *   src/bootstrap/jobs/position-gap-lineage-retention.job.ts, task.1791071028, bug.5125
  * @public
  */
 
@@ -63,6 +65,8 @@ import {
 	SAMPLE_CURSOR_RESET_MS,
 	SNAPSHOT_BATCH_LIMIT,
 	SNAPSHOTS_PER_TICK,
+	type SampleHourStep,
+	type StoredSampleCursor,
 	WINDOW_WALK_REFRESH_MS,
 } from "@/features/copy-trade/position-gap-lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -102,11 +106,15 @@ interface FakeStoreOptions {
 	snapshotWindows?: Record<string, string>;
 	/** Eligible rows over 7 days each account's snapshot window reports, or the error it throws. Read live. */
 	over7d?: Record<string, number | Error>;
+	/** Rows of `poly_retention_hour_cursors`; the store keeps them across simulated restarts. */
+	stored?: Map<string, StoredSampleCursor>;
 }
 
 function fakeStore(options: FakeStoreOptions = {}) {
 	const calls: string[] = [];
 	const afters: string[] = [];
+	const stored = options.stored ?? new Map<string, StoredSampleCursor>();
+	const loads = { count: 0 };
 	const runBacklog = { ...(options.runBacklog ?? {}) };
 	const snapshotBacklog = { ...(options.snapshotBacklog ?? {}) };
 	const take = (
@@ -137,11 +145,26 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			calls.push(`pruneRuns:${target.targetId}:${limit}`);
 			return take(runBacklog, target.targetId, limit);
 		},
-		async pruneSampleHour(account, after, limit, skipHour = false) {
+		async loadSampleCursors() {
+			loads.count += 1;
+			return [...stored.values()].map((c) => ({ ...c }));
+		},
+		async pruneSampleHour(account, after, limit, skipHour = false, resetAt) {
 			calls.push(`pruneSampleHour:${account}:${limit}${skipHour ? ":skip" : ""}`);
 			afters.push(after);
+			// Like the real store: the cursor commits with the batch, and a failed batch stores nothing.
+			const persist = (step: SampleHourStep): SampleHourStep => {
+				if (resetAt !== undefined) {
+					stored.set(account, {
+						billingAccountId: account,
+						hourCursor: step.nextAfter,
+						resetAtMs: Date.parse(resetAt),
+					});
+				}
+				return step;
+			};
 			if (skipHour) {
-				return {
+				return persist({
 					hourStart: `hour-${after}`,
 					snapshots: 0,
 					snapshotBytes: 0,
@@ -149,19 +172,19 @@ function fakeStore(options: FakeStoreOptions = {}) {
 					samples: 0,
 					done: true,
 					nextAfter: `skipped-${calls.length}`,
-				};
+				});
 			}
 			const rows = take(snapshotBacklog, account, limit);
 			const empty = rows === 0;
-			return {
+			return persist({
 				hourStart: empty ? null : `hour-${after}`,
 				snapshots: rows,
 				snapshotBytes: rows * 1_000_000,
 				runs: 0,
 				samples: 0,
 				done: rows < limit,
-				nextAfter: `after-${calls.length}`,
-			};
+				nextAfter: empty ? after : `after-${calls.length}`,
+			});
 		},
 		async walkCutoff() {
 			calls.push("walkCutoff");
@@ -208,7 +231,7 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			return "poly";
 		},
 	};
-	return { store, calls, afters };
+	return { store, calls, afters, stored, loads };
 }
 
 function fakeLogger() {
@@ -331,7 +354,7 @@ describe("sample hour cursors", () => {
 			snapshotBacklog: { "acct-a": 120 },
 		});
 		let clock = 0;
-		const cursors = newSampleCursors(0);
+		const cursors = newSampleCursors();
 		const tick = () =>
 			pruneUnreferencedPositionGapLineage({
 				store,
@@ -355,6 +378,113 @@ describe("sample hour cursors", () => {
 		await tick();
 		expect(afters[0]).toBe("-infinity");
 	});
+
+	it("resumes from the stored cursor after a restart and reads the store once (bug.5125)", async () => {
+		const { store, afters, stored, loads } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotBacklog: { "acct-a": 200 },
+		});
+		const clock = 1_000_000;
+		const tick = (cursors: ReturnType<typeof newSampleCursors>) =>
+			pruneUnreferencedPositionGapLineage({
+				store,
+				mode: "delete",
+				sampleCursors: cursors,
+				snapshotsPerTick: 60,
+				now: () => clock,
+				yieldToEventLoop: noYield,
+			});
+		const before = newSampleCursors();
+		await tick(before);
+		await tick(before);
+		expect(loads.count).toBe(1);
+		const walked = before.positions.get("acct-a");
+		expect(walked).toMatch(/^after-/);
+		// Every hour batch stored its cursor and the reset time.
+		expect(stored.get("acct-a")).toEqual({
+			billingAccountId: "acct-a",
+			hourCursor: walked,
+			resetAtMs: clock,
+		});
+		// A deploy: a fresh process starts with empty cursors over the same table.
+		afters.length = 0;
+		const after = newSampleCursors();
+		const first = await tick(after);
+		expect(loads.count).toBe(2);
+		expect(afters[0]).toBe(walked);
+		expect(first.snapshotsDeleted).toBeGreaterThan(0);
+		expect(after.resetAtMs.get("acct-a")).toBe(clock);
+	});
+
+	it("resets a restored cursor once a day, measured from its stored reset time", async () => {
+		const day = SAMPLE_CURSOR_RESET_MS;
+		const stored = new Map<string, StoredSampleCursor>([
+			[
+				"acct-a",
+				{ billingAccountId: "acct-a", hourCursor: "hour-7", resetAtMs: 0 },
+			],
+		]);
+		const { store, afters } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotBacklog: { "acct-a": 10 },
+			stored,
+		});
+		const tickAt = (clock: number) =>
+			pruneUnreferencedPositionGapLineage({
+				store,
+				mode: "delete",
+				sampleCursors: newSampleCursors(),
+				now: () => clock,
+				yieldToEventLoop: noYield,
+			});
+		// A restart just under a day after the stored reset resumes the stored hour.
+		await tickAt(day - 1);
+		expect(afters[0]).toBe("hour-7");
+		expect(stored.get("acct-a")?.resetAtMs).toBe(0);
+		// A restart a day after the stored reset starts again at the oldest hour.
+		stored.set("acct-a", {
+			billingAccountId: "acct-a",
+			hourCursor: "hour-7",
+			resetAtMs: 0,
+		});
+		afters.length = 0;
+		await tickAt(day);
+		expect(afters[0]).toBe("-infinity");
+		// The reset time is stored with the batch, so the next restart counts from it.
+		expect(stored.get("acct-a")?.resetAtMs).toBe(day);
+	});
+
+	it("skips the hour batches, without rewinding the stored cursor, when the read fails", async () => {
+		const { store, calls, stored } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotBacklog: { "acct-a": 10 },
+			stored: new Map([
+				[
+					"acct-a",
+					{ billingAccountId: "acct-a", hourCursor: "hour-7", resetAtMs: 0 },
+				],
+			]),
+		});
+		store.loadSampleCursors = async () => {
+			throw Object.assign(new Error("canceling statement"), { code: "57014" });
+		};
+		const cursors = newSampleCursors();
+		const result = await pruneUnreferencedPositionGapLineage({
+			store,
+			mode: "delete",
+			sampleCursors: cursors,
+			now: () => 1_000,
+			yieldToEventLoop: noYield,
+		});
+		expect(result.failures).toBe(1);
+		expect(result.failedCode).toBe("57014");
+		expect(cursors.loaded).toBe(false);
+		expect(calls.some((c) => c.startsWith("pruneSampleHour"))).toBe(false);
+		expect(stored.get("acct-a")?.hourCursor).toBe("hour-7");
+	});
 });
 
 describe("failing hours", () => {
@@ -365,7 +495,7 @@ describe("failing hours", () => {
 			targets: [],
 			snapshotBacklog: { "acct-a": boom },
 		});
-		const cursors = newSampleCursors(0);
+		const cursors = newSampleCursors();
 		const tick = () =>
 			pruneUnreferencedPositionGapLineage({
 				store,
@@ -417,6 +547,25 @@ describe("store statement timeout", () => {
 		expect(executed[0]).toBe("SET LOCAL statement_timeout = 5000");
 		// One transaction holds the whole hour batch, so it opens with one SET LOCAL.
 		expect(executed.filter((e) => e.startsWith("SET LOCAL")).length).toBe(2);
+		expect(executed.some((e) => e.includes("poly_retention_hour_cursors"))).toBe(
+			false,
+		);
+		// With a reset time the cursor upsert runs inside the same hour-batch transaction.
+		executed.length = 0;
+		await store.pruneSampleHour(
+			"acct-a",
+			"-infinity",
+			10,
+			false,
+			"2026-12-10T00:00:00.000Z",
+		);
+		expect(transactions).toBe(3);
+		expect(executed[0]).toBe("SET LOCAL statement_timeout = 5000");
+		const upsert = executed.find((e) =>
+			e.startsWith("INSERT INTO poly_retention_hour_cursors"),
+		);
+		expect(upsert).toContain("ON CONFLICT (billing_account_id) DO UPDATE");
+		expect(upsert).toContain("IS DISTINCT FROM");
 	});
 });
 

@@ -19,8 +19,10 @@
  *   - DRY_RUN_COUNTS_WITHOUT_DELETING: dry_run reports exactly what delete mode then removes.
  *   - BATCH_BOUNDED: one run statement deletes at most its limit.
  *   - PROBES_USE_INDEXES: every NOT EXISTS probe is served by its named index.
+ *   - STORED_HOUR_CURSOR: a deploy mid-walk resumes at the stored hour, and the first tick
+ *     after the restart deletes from it (bug.5125).
  * Side-effects: IO (database operations via testcontainers)
- * Links: work/items/task.1791071028, src/features/copy-trade/position-gap-lineage-retention.ts
+ * Links: work/items/task.1791071028, bug.5125, src/features/copy-trade/position-gap-lineage-retention.ts
  * @public
  */
 
@@ -43,6 +45,7 @@ import {
 	createLineageRetentionStore,
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
+	newSampleCursors,
 	pruneRunsStatement,
 	runWindowBoundaryStatement,
 	snapshotWindowBoundaryStatement,
@@ -374,6 +377,9 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 					otherAccount,
 				]),
 			);
+		await db.execute(
+			sql`DELETE FROM poly_retention_hour_cursors WHERE billing_account_id IN (${account}, ${otherAccount})`,
+		);
 		await db
 			.delete(billingAccounts)
 			.where(inArray(billingAccounts.id, [account, otherAccount]));
@@ -858,6 +864,110 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			await db.delete(polyAlgorithmInputSnapshots).where(eq(polyAlgorithmInputSnapshots.billingAccountId, pAccount));
 			await db.delete(billingAccounts).where(eq(billingAccounts.id, pAccount));
 			await db.delete(users).where(eq(users.id, pOwner));
+		}
+	});
+
+	it("resumes at the stored hour after a deploy mid-walk, and the first tick after the restart deletes from it (bug.5125)", async () => {
+		const rAccount = randomUUID();
+		const rOwner = randomUUID();
+		await db.insert(users).values({
+			id: rOwner,
+			name: "Lineage cursor restart",
+			walletAddress: `0x${rOwner.replaceAll("-", "")}${"0".repeat(8)}`.slice(0, 42),
+		});
+		await db
+			.insert(billingAccounts)
+			.values({ id: rAccount, ownerUserId: rOwner, balanceCredits: 0n });
+		const hourStart = (hoursBack: number) =>
+			Math.floor((Date.now() - hoursBack * HOUR_MS) / HOUR_MS) * HOUR_MS;
+		// Five sample-only hours (one snapshot each, so each is its hour's replay sample), then
+		// one hour 60h ago whose two newer snapshots are deletable.
+		const sampleHours = [100, 99, 98, 97, 96];
+		const oneHour = hourStart(60);
+		const rows = [
+			...sampleHours.map((h) =>
+				snapshotRow(rAccount, rOwner, sha(`r-sample-${h}`), new Date(hourStart(h) + 600_000)),
+			),
+			snapshotRow(rAccount, rOwner, sha("r-keep"), new Date(oneHour + 600_000)),
+			snapshotRow(rAccount, rOwner, sha("r-drop-1"), new Date(oneHour + 1_200_000)),
+			snapshotRow(rAccount, rOwner, sha("r-drop-2"), new Date(oneHour + 1_800_000)),
+		];
+		await db.insert(polyAlgorithmInputSnapshots).values(rows);
+		// Only this account, and no run pass, so the other fixtures are untouched.
+		const scoped = (afters: string[], statements: { n: number }) => ({
+			...store,
+			snapshotAccounts: async () => [rAccount],
+			runTargets: async () => [],
+			pruneSampleHour: async (
+				...args: Parameters<typeof store.pruneSampleHour>
+			) => {
+				afters.push(args[1]);
+				statements.n += 1;
+				return await store.pruneSampleHour(...args);
+			},
+		});
+		const storedCursor = async () => {
+			const [row] = await db.execute(
+				sql`SELECT hour_cursor::text AS hour_cursor,
+				  (extract(epoch FROM reset_at) * 1000)::float8 AS reset_at_ms
+				FROM poly_retention_hour_cursors WHERE billing_account_id = ${rAccount}`,
+			);
+			return row as { hour_cursor: string | null; reset_at_ms: number } | undefined;
+		};
+		try {
+			// Before the deploy: the leader walks three sample-only hours, then the tick ends.
+			const base = Date.now();
+			const beforeAfters: string[] = [];
+			const beforeStatements = { n: 0 };
+			const before = newSampleCursors();
+			const first = await pruneUnreferencedPositionGapLineage({
+				store: scoped(beforeAfters, beforeStatements),
+				mode: "delete",
+				sampleCursors: before,
+				now: () => base + (beforeStatements.n >= 3 ? 60_000 : 0),
+			});
+			expect(beforeStatements.n).toBe(3);
+			expect(first.snapshotsDeleted).toBe(0);
+			expect(first.samplesSeen).toBe(3);
+			const walked = before.positions.get(rAccount);
+			expect(walked).toBeDefined();
+			// Each sample-only hour stored its advance in the batch transaction.
+			const stored = await storedCursor();
+			expect(stored?.hour_cursor).toBe(walked);
+			expect(stored?.reset_at_ms).toBe(base);
+
+			// The deploy: a new process with empty in-memory cursors over the same database.
+			const afterAfters: string[] = [];
+			const afterStatements = { n: 0 };
+			const after = newSampleCursors();
+			const resumed = await pruneUnreferencedPositionGapLineage({
+				store: scoped(afterAfters, afterStatements),
+				mode: "delete",
+				sampleCursors: after,
+			});
+			expect(resumed.failedCode).toBeNull();
+			// It starts at the stored hour, never re-reading the walked sample hours.
+			expect(afterAfters[0]).toBe(walked);
+			expect(afterAfters).not.toContain("-infinity");
+			expect(resumed.samplesSeen).toBe(3);
+			// The first tick after the restart deletes from there.
+			expect(resumed.snapshotsDeleted).toBe(2);
+			const left = await snapshotIds(rAccount);
+			expect(left.sort()).toEqual(
+				[...sampleHours.map((h) => sha(`r-sample-${h}`)), sha("r-keep")].sort(),
+			);
+			// The daily reset still counts from the stored reset time, not from the restart.
+			expect(after.resetAtMs.get(rAccount)).toBe(base);
+			expect((await storedCursor())?.reset_at_ms).toBe(base);
+		} finally {
+			await db
+				.delete(polyAlgorithmInputSnapshots)
+				.where(eq(polyAlgorithmInputSnapshots.billingAccountId, rAccount));
+			await db.execute(
+				sql`DELETE FROM poly_retention_hour_cursors WHERE billing_account_id = ${rAccount}`,
+			);
+			await db.delete(billingAccounts).where(eq(billingAccounts.id, rAccount));
+			await db.delete(users).where(eq(users.id, rOwner));
 		}
 	});
 

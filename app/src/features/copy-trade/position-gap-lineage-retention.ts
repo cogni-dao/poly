@@ -31,8 +31,12 @@
  *     stays until it is 90 days old (the target is the lowest `target_id` of its decisions, else
  *     of its runs, else none). Only the oldest run of a sample snapshot stays. Keys are resolved
  *     for the whole hour in one statement before the batch deletes runs and snapshots by id in
- *     one transaction, so a deleted run never changes a key. Each account keeps an in-memory
- *     hour cursor that resets daily and at restart (task.1791071033).
+ *     one transaction, so a deleted run never changes a key.
+ *   - STORED_HOUR_CURSOR: each account's hour cursor and its last reset time persist in
+ *     `poly_retention_hour_cursors`, written in the same transaction as each hour batch
+ *     (including a sample-only or skipped hour that only advances it). A restart or deploy
+ *     resumes from the stored hour; the cursor resets once a day, measured from the stored
+ *     reset time (task.1791071033, bug.5125).
  *   - INDEXES_OR_NO_PROBE: the `NOT EXISTS` probes need five indexes built CONCURRENTLY by the
  *     hydration-index sidecar; a tick that finds one missing or invalid logs
  *     `poly.db_retention.skipped` and probes nothing.
@@ -61,9 +65,9 @@
  *     once every 24 hours from its start. The tick reports `windowWalkCompletedAtMs` only on the
  *     tick the walk completes with every window counted; the job sets its gauges from that alone
  *     (task.1791071055).
- * Side-effects: Postgres DELETE (delete mode) / SELECT (dry_run) through the injected service
- *   database; log events.
- * Links: task.1791071028, task.1791071055, story.5034, bug.5540,
+ * Side-effects: Postgres DELETE and hour-cursor upsert (delete mode) / SELECT (dry_run)
+ *   through the injected service database; log events.
+ * Links: task.1791071028, task.1791071055, story.5034, bug.5540, bug.5125,
  *   https://poly.cognidao.org/knowledge/poly-storage-retention
  * @internal
  */
@@ -303,6 +307,32 @@ export function sampleHourEdgeStatement(
     WHERE s.billing_account_id = ${billingAccountId}
       AND s.created_at > ${after}::timestamptz
       AND s.created_at < ${cutoff}`;
+}
+
+/** Every stored per-account hour cursor (bug.5125); one small read when the job starts. */
+export function loadSampleCursorsStatement(): SQL {
+	return sql`SELECT billing_account_id AS account,
+      hour_cursor::text AS hour_cursor,
+      (extract(epoch FROM reset_at) * 1000)::float8 AS reset_at_ms
+    FROM poly_retention_hour_cursors`;
+}
+
+/**
+ * Store one account's hour cursor and its last reset time. Runs inside the hour batch's
+ * transaction, so a rolled-back batch never moves the stored cursor. Writes only on change.
+ * `hourCursor` null means the oldest hour.
+ */
+export function upsertSampleCursorStatement(
+	billingAccountId: string,
+	hourCursor: string | null,
+	resetAt: string,
+): SQL {
+	return sql`INSERT INTO poly_retention_hour_cursors AS c
+      (billing_account_id, hour_cursor, reset_at, updated_at)
+    VALUES (${billingAccountId}, ${hourCursor}::timestamptz, ${resetAt}::timestamptz, now())
+    ON CONFLICT (billing_account_id) DO UPDATE
+    SET hour_cursor = EXCLUDED.hour_cursor, reset_at = EXCLUDED.reset_at, updated_at = now()
+    WHERE (c.hour_cursor, c.reset_at) IS DISTINCT FROM (EXCLUDED.hour_cursor, EXCLUDED.reset_at)`;
 }
 
 /**
@@ -658,15 +688,27 @@ export interface SampleHourStep {
 	nextAfter: string;
 }
 
+/** One account's stored hour cursor (`poly_retention_hour_cursors`, bug.5125). */
+export interface StoredSampleCursor {
+	billingAccountId: string;
+	/** Timestamptz text; `-infinity` (the oldest hour) when the stored cursor is null. */
+	hourCursor: string;
+	resetAtMs: number;
+}
+
 export interface LineageRetentionStore extends DryRunStore {
 	missingIndexes(): Promise<string[]>;
 	snapshotAccounts(): Promise<string[]>;
 	runTargets(): Promise<RunTarget[]>;
 	pruneRuns(target: RunTarget, limit: number): Promise<number>;
+	/** Every stored per-account hour cursor, read once when the delete job starts. */
+	loadSampleCursors(): Promise<StoredSampleCursor[]>;
 	/**
 	 * One replay-sample hour batch for an account: the UTC hour of the oldest aged snapshot
 	 * after `after`, its runs and its deletable snapshots, in one transaction. `done` means
-	 * the hour held no more deletable snapshots, so the cursor may move past it.
+	 * the hour held no more deletable snapshots, so the cursor may move past it. With
+	 * `resetAt` (ISO time) the same transaction stores `nextAfter` and `resetAt` as the
+	 * account's cursor; the tick always passes it.
 	 */
 	pruneSampleHour(
 		billingAccountId: string,
@@ -674,6 +716,7 @@ export interface LineageRetentionStore extends DryRunStore {
 		limit: number,
 		/** Only move the cursor past the hour, deleting nothing (a hour that keeps failing). */
 		skipHour?: boolean,
+		resetAt?: string,
 	): Promise<SampleHourStep>;
 	/** `SHOW max_wal_size`: the WAL bound a tick's deletes must stay under. */
 	maxWalSize(): Promise<string>;
@@ -732,18 +775,46 @@ export function createLineageRetentionStore(
 				),
 			);
 		},
-		async pruneSampleHour(billingAccountId, after, limit, skipHour = false) {
+		async loadSampleCursors() {
+			return (await run(loadSampleCursorsStatement())).map((r) => ({
+				billingAccountId: String(r.account),
+				hourCursor:
+					r.hour_cursor === null || r.hour_cursor === undefined
+						? BEGINNING
+						: String(r.hour_cursor),
+				resetAtMs: Number(r.reset_at_ms),
+			}));
+		},
+		async pruneSampleHour(
+			billingAccountId,
+			after,
+			limit,
+			skipHour = false,
+			resetAt,
+		) {
 			return await db.transaction(async (tx) => {
 				await tx.execute(
 					sql.raw(
 						`SET LOCAL statement_timeout = ${Math.trunc(statementTimeoutMs)}`,
 					),
 				);
+				// The cursor commits with the batch, so a restart resumes where the batch left off.
+				const persist = async (nextAfter: string) => {
+					if (resetAt === undefined) return;
+					await tx.execute(
+						upsertSampleCursorStatement(
+							billingAccountId,
+							nextAfter === BEGINNING ? null : nextAfter,
+							resetAt,
+						),
+					);
+				};
 				const [edge] = rowsOf(
 					await tx.execute(sampleHourEdgeStatement(billingAccountId, after)),
 				);
 				const hourStart = edge?.hour_start ? String(edge.hour_start) : null;
 				if (hourStart === null) {
+					await persist(after);
 					return {
 						hourStart: null,
 						snapshots: 0,
@@ -799,6 +870,8 @@ export function createLineageRetentionStore(
 						sql`SELECT LEAST(${hourStart}::timestamptz + interval '1 hour' - interval '1 microsecond', ${cutoff})::text AS edge`,
 					),
 				)[0]?.edge;
+				const nextAfter = done ? String(hourEnd) : after;
+				await persist(nextAfter);
 				return {
 					hourStart,
 					snapshots: snaps.rows,
@@ -806,7 +879,7 @@ export function createLineageRetentionStore(
 					runs,
 					samples: sampleIds.length,
 					done,
-					nextAfter: done ? String(hourEnd) : after,
+					nextAfter,
 				};
 			});
 		},
@@ -934,19 +1007,31 @@ export interface LineageRetentionResult {
 	hitDeadline: boolean;
 }
 
-/** Per-account cursor over UTC hours; in memory, so it resets at restart and once a day. */
+/**
+ * Per-account cursor over UTC hours. The cursor and its last reset time persist in
+ * `poly_retention_hour_cursors` with each hour batch, so a restart resumes from the stored
+ * hour (bug.5125); each account's cursor resets once a day, measured from its stored reset time.
+ */
 export interface SampleCursors {
 	positions: Map<string, string>;
-	/** Consecutive failures of the hour at an account's cursor; three skip that hour. */
+	/** Consecutive failures of the hour at an account's cursor; three skip that hour. In memory. */
 	failures: Map<string, number>;
-	resetAtMs: number;
+	/** When each account's cursor last reset (`reset_at`). */
+	resetAtMs: Map<string, number>;
+	/** False until the stored cursors are read; the first delete tick reads them once. */
+	loaded: boolean;
 }
 export const SAMPLE_HOUR_FAILURES = 3;
 /** The hour batches take at most this share of the delete tick; the run pass gets the rest. */
 export const HOUR_PHASE_SHARE = 0.75;
 export const SAMPLE_CURSOR_RESET_MS = 24 * 60 * 60 * 1000;
-export function newSampleCursors(nowMs: number): SampleCursors {
-	return { positions: new Map(), failures: new Map(), resetAtMs: nowMs };
+export function newSampleCursors(): SampleCursors {
+	return {
+		positions: new Map(),
+		failures: new Map(),
+		resetAtMs: new Map(),
+		loaded: false,
+	};
 }
 
 export interface LineageRetentionDeps {
@@ -1110,16 +1195,36 @@ export async function pruneUnreferencedPositionGapLineage(
 		result.accountsSeen = accounts.length;
 		const hourPhaseOver = () => now() - startedAt >= deadlineMs * HOUR_PHASE_SHARE;
 
-		// Replay-sample hour batches. Each account walks UTC hours oldest first from an in-memory
-		// cursor that skips kept rows; the cursor resets daily so a sample that reaches 90 days is seen.
-		const cursors = deps.sampleCursors ?? newSampleCursors(startedAt);
-		if (now() - cursors.resetAtMs >= SAMPLE_CURSOR_RESET_MS) {
-			cursors.positions.clear();
-			cursors.failures.clear();
-			cursors.resetAtMs = now();
+		// Replay-sample hour batches. Each account walks UTC hours oldest first from a stored
+		// cursor that skips kept rows (bug.5125); the cursor resets daily, measured from its stored
+		// reset time, so a sample that reaches 90 days is seen.
+		const cursors = deps.sampleCursors ?? newSampleCursors();
+		if (!cursors.loaded) {
+			// A failed read skips the hour batches this tick rather than rewind the stored cursors.
+			await unit(
+				() => deps.store.loadSampleCursors(),
+				(stored) => {
+					for (const c of stored) {
+						if (c.hourCursor !== BEGINNING) {
+							cursors.positions.set(c.billingAccountId, c.hourCursor);
+						}
+						cursors.resetAtMs.set(c.billingAccountId, c.resetAtMs);
+					}
+					cursors.loaded = true;
+				},
+			);
+		}
+		for (const account of cursors.loaded ? accounts : []) {
+			const resetAt = cursors.resetAtMs.get(account);
+			if (resetAt !== undefined && now() - resetAt < SAMPLE_CURSOR_RESET_MS) {
+				continue;
+			}
+			cursors.positions.delete(account);
+			cursors.failures.delete(account);
+			cursors.resetAtMs.set(account, now());
 		}
 		let snapshotsLeft = deps.snapshotsPerTick ?? SNAPSHOTS_PER_TICK;
-		let activeAccounts = accounts;
+		let activeAccounts = cursors.loaded ? accounts : [];
 		while (
 			snapshotsLeft > 0 &&
 			activeAccounts.length > 0 &&
@@ -1136,8 +1241,12 @@ export async function pruneUnreferencedPositionGapLineage(
 					(cursors.failures.get(account) ?? 0) >= SAMPLE_HOUR_FAILURES;
 				let step: SampleHourStep | null = null;
 				const stmtStart = now();
+				const resetAt = new Date(
+					cursors.resetAtMs.get(account) ?? now(),
+				).toISOString();
 				const ok = await unit(
-					() => deps.store.pruneSampleHour(account, after, limit, skipHour),
+					() =>
+						deps.store.pruneSampleHour(account, after, limit, skipHour, resetAt),
 					(v) => {
 						step = v;
 					},
