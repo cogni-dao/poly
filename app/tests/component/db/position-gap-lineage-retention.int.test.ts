@@ -870,6 +870,14 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 	it("resumes at the stored hour after a deploy mid-walk, and the first tick after the restart deletes from it (bug.5125)", async () => {
 		const rAccount = randomUUID();
 		const rOwner = randomUUID();
+		await db.insert(users).values({
+			id: rOwner,
+			name: "Lineage cursor restart",
+			walletAddress: `0x${rOwner.replaceAll("-", "")}${"0".repeat(8)}`.slice(0, 42),
+		});
+		await db
+			.insert(billingAccounts)
+			.values({ id: rAccount, ownerUserId: rOwner, balanceCredits: 0n });
 		const hourStart = (hoursBack: number) =>
 			Math.floor((Date.now() - hoursBack * HOUR_MS) / HOUR_MS) * HOUR_MS;
 		// Five sample-only hours (one snapshot each, so each is its hour's replay sample), then
@@ -958,6 +966,8 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			await db.execute(
 				sql`DELETE FROM poly_retention_hour_cursors WHERE billing_account_id = ${rAccount}`,
 			);
+			await db.delete(billingAccounts).where(eq(billingAccounts.id, rAccount));
+			await db.delete(users).where(eq(users.id, rOwner));
 		}
 	});
 

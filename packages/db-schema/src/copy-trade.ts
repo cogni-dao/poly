@@ -259,9 +259,9 @@ export const polyAlgorithmInputSnapshots = pgTable(
  * `position-gap-lineage-retention` is the only reader and writer: it upserts the row in the
  * same transaction as each hour batch, so a restart or deploy resumes from `hour_cursor`
  * instead of re-reading 90 days of kept sample hours. `hour_cursor` NULL means the oldest
- * hour. The cursor resets once a day, measured from `reset_at`. No foreign key: snapshots
- * carry none either, and a failed reference would abort the hour batch. Service-role only:
- * RLS is enabled and forced with no policy, so app-role SQL is denied.
+ * hour. The cursor resets once a day, measured from `reset_at`. Like the snapshots, the
+ * migration (0112) adds the `billing_account_id` FK → billing_accounts ON DELETE CASCADE.
+ * Service-role only: RLS is enabled and forced with no policy, so app-role SQL is denied.
  */
 export const polyRetentionHourCursors = pgTable("poly_retention_hour_cursors", {
   billingAccountId: text("billing_account_id").primaryKey(),
