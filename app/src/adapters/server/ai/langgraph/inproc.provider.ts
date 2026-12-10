@@ -85,15 +85,15 @@ export interface PolyProviderWiring {
 }
 
 /**
- * Poly's run scope (`ExecutionScope`) seen as the package's `RunScopePort`. The launcher sets `subjectUserId` (never the system
- * principal) beside Poly's `actorUserId`; the provider's subject falls back to `actorUserId` so a system-principal run keeps Poly's
- * provider behavior. A write's actor never comes from either: it is the principal the guard binds (`actingPrincipal`, task.0133).
+ * Poly's run scope (`ExecutionScope`) seen as the package's `RunScopePort`, as node-template's `nodeRunScope`. The subject is the
+ * caller the launcher set (never the system principal); a run with no caller has none. No identity falls back to another
+ * (THREE_IDENTITIES). A write's actor is the principal the guard binds (`actingPrincipal`, task.0133).
  */
 const polyRunScope: RunScopePort = {
   current() {
     const scope = getExecutionScope();
     return {
-      subjectUserId: scope.subjectUserId ?? scope.actorUserId,
+      subjectUserId: scope.subjectUserId,
       accountId: scope.billing.billingAccountId,
       abortSignal: scope.abortSignal,
       runAs: (identity, fn) =>
