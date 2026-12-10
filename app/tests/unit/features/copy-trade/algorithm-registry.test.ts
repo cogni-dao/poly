@@ -174,15 +174,36 @@ function positionGapInput(): PositionGapBookInputV1 {
 	};
 }
 
+function lateSettleConfig() {
+	return {
+		askMin: 0.95,
+		askMax: 0.995,
+		marginPerShare: 0.005,
+		perMarketFraction: 0.1,
+		allocatedCashUsdc: 100,
+		resultMaxAgeSec: 60,
+		bookMaxAgeSec: 5,
+		tailStopRate: null,
+		forecastResolutionHours: 2,
+		forecastProvenance: "fixture",
+	};
+}
+
 function evaluate(id: PolyAlgorithmId) {
 	return evaluateAlgorithm({
 		definition: ALGORITHM_DEFINITIONS[id],
 		input:
-			id === "poly.copy-mirror.position-gap" ? positionGapInput() : fillInput(),
+			id === "poly.copy-mirror.position-gap"
+				? positionGapInput()
+				: id === "poly.late-settle"
+					? { nowMs: NOW, candidates: [] }
+					: fillInput(),
 		config:
 			id === "poly.copy-mirror.position-gap"
 				? { config_revision: "fixture-v1", configured_budget_usdc: 10 }
-				: fillConfig(id),
+				: id === "poly.late-settle"
+					? lateSettleConfig()
+					: fillConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,
 		assignmentId: "assignment-1",
 		correlationId: CLIENT_ORDER_ID,
@@ -235,7 +256,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 	});
 
-	it("registers exactly the five current families once", () => {
+	it("registers exactly the six current families once", () => {
 		expect(Object.keys(ALGORITHM_DEFINITIONS).sort()).toEqual(
 			[...POLY_ALGORITHM_IDS].sort(),
 		);
@@ -279,7 +300,9 @@ describe("Poly AlgorithmDefinition conformance", () => {
 	});
 
 	it.each(
-		POLY_ALGORITHM_IDS.filter((id) => id !== "poly.copy-mirror.position-gap"),
+		POLY_ALGORITHM_IDS.filter(
+			(id) => id !== "poly.copy-mirror.position-gap" && id !== "poly.late-settle",
+		),
 	)("owns %s SELL economics without emitting venue or attempt fields", (id) => {
 		const result = evaluateAlgorithm({
 			definition: ALGORITHM_DEFINITIONS[id],
@@ -312,7 +335,9 @@ describe("Poly AlgorithmDefinition conformance", () => {
 				config:
 					id === "poly.copy-mirror.position-gap"
 						? { config_revision: "fixture-v1", configured_budget_usdc: 10 }
-						: fillConfig(id),
+						: id === "poly.late-settle"
+							? lateSettleConfig()
+							: fillConfig(id),
 				implementationRevision: IMPLEMENTATION_REVISION,
 				assignmentId: "assignment-1",
 				correlationId: CLIENT_ORDER_ID,

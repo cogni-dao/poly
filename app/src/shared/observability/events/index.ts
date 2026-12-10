@@ -182,6 +182,10 @@ export const EVENT_NAMES = {
 	// complete, reason, pages, changed legs/rows, stuck events, duration) and one `tick` line.
 	POLY_MARKET_DELTA_REFRESH: "poly.market_delta.refresh",
 	POLY_ALGORITHM_ATTEMPT_COMPLETE: "feature.poly_algorithm.attempt.complete",
+	// Late-settle dry-run scan (task.1791071059): one `scan` tick line (evaluated, eligible,
+	// would-allocate count, reasons histogram) and one `decision` line per moneyline market.
+	POLY_LATE_SETTLE_SCAN: "poly.late_settle.scan",
+	POLY_LATE_SETTLE_DECISION: "poly.late_settle.decision",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 

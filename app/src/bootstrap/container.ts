@@ -479,6 +479,8 @@ let _topWalletStatsStop: (() => void) | null = null;
 // Hourly market-delta writer stop fn (story.5031). Public Data API + Gamma, service pool.
 let _marketDeltaRefreshStop: (() => void) | null = null;
 
+// Late-settle dry-run scan stop fn (task.1791071059). Public reads only; no orders.
+let _lateSettleScanStop: (() => void) | null = null;
 // Position-gap lineage retention stop fn (task.1791071028). DB only; every lane.
 let _positionGapLineageRetentionStop: (() => void) | null = null;
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
@@ -583,6 +585,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_topWalletStatsStop = null;
+	}
+	if (_lateSettleScanStop) {
+		try {
+			_lateSettleScanStop();
+		} catch {
+			// Best-effort.
+		}
+		_lateSettleScanStop = null;
 	}
 	if (_marketDeltaRefreshStop) {
 		try {
@@ -2412,6 +2422,65 @@ function createContainer(): Container {
 				);
 			}
 		})();
+
+	// task.1791071059 — late-settle dry-run scan. Leader only, public Gamma + CLOB
+	// reads, logs poly.late_settle.* and places nothing. Lanes are code
+	// (LATE_SETTLE_SCAN_LANES), not a secret.
+	void (async () => {
+		try {
+			const { isLateSettleScanLane, startLateSettleScanJob } = await import(
+				"@/bootstrap/jobs/late-settle-scan.job"
+			);
+			if (!isLateSettleScanLane(env.DEPLOY_ENVIRONMENT)) {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
+						phase: "skipped",
+						reason: "lane_disabled",
+						lane: env.DEPLOY_ENVIRONMENT ?? "local",
+					},
+					"late-settle scan skipped — lane_disabled",
+				);
+				return;
+			}
+			const lateSettleRevision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+			if (!lateSettleRevision) {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
+						phase: "skipped",
+						reason: "implementation_revision_missing",
+					},
+					"late-settle scan skipped — no build SHA for algorithm lineage",
+				);
+				return;
+			}
+			const { PolymarketSportsResultsClient } = await import(
+				"@cogni/poly-market-provider/adapters/polymarket"
+			);
+			const lateSettleStop = startLateSettleScanJob({
+				client: new PolymarketSportsResultsClient(),
+				logger:
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				implementationRevision: lateSettleRevision,
+			});
+			// task.5016 — leadership was lost while this boot was in flight.
+			if (epoch !== _jobsEpoch) {
+				lateSettleStop();
+				return;
+			}
+			_lateSettleScanStop = lateSettleStop;
+		} catch (err: unknown) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
+					phase: "boot_failed",
+					err: err instanceof Error ? err.message : String(err),
+				},
+				"late-settle scan boot failed — continuing without dry-run scan",
+			);
+		}
+	})();
 
 	// task.1791071028 — expire unreferenced Position-gap lineage after 48 hours
 	// (bug.5540: the input-snapshot table was 89.5 GB of a 105 GB database). DB

@@ -25,6 +25,17 @@ import { createHash } from "node:crypto";
 import { type Fill, FillSchema } from "@cogni/poly-market-provider";
 import { z } from "zod";
 
+import {
+	joinLateSettleInput,
+	LATE_SETTLE_INPUT_CONTRACT_V1,
+	type LateSettleInput,
+	splitLateSettleInput,
+} from "./late-settle/input-split";
+import {
+	type LateSettleConfig,
+	type LateSettlePlan,
+	planLateSettle,
+} from "./late-settle/plan";
 import { planMirrorFromFill } from "./plan-mirror";
 import { planPositionGapBook } from "./position-gap-v3/batch-plan";
 import {
@@ -49,6 +60,8 @@ export const POLY_ALGORITHM_IDS = [
 	"poly.copy-mirror.target-percentile-scaled",
 	"poly.copy-mirror.fill-exact",
 	"poly.copy-mirror.position-gap",
+	// Target-free family (task.1791071059): no target wallet, no fill trigger.
+	"poly.late-settle",
 ] as const;
 
 export type PolyAlgorithmId = (typeof POLY_ALGORITHM_IDS)[number];
@@ -365,7 +378,10 @@ const fillInputParser = schemaParser(FillAlgorithmInputSchema) as (
 const fillConfigParser = schemaParser(FillAlgorithmConfigSchema);
 
 function fillDefinition(
-	algorithmId: Exclude<PolyAlgorithmId, "poly.copy-mirror.position-gap">,
+	algorithmId: Exclude<
+		PolyAlgorithmId,
+		"poly.copy-mirror.position-gap" | "poly.late-settle"
+	>,
 	codeVersion: string,
 ): AlgorithmDefinition<FillAlgorithmInput, FillAlgorithmConfig> {
 	return Object.freeze({
@@ -410,6 +426,99 @@ const positionGapDefinition: AlgorithmDefinition<
 	},
 });
 
+export type LateSettleAlgorithmInput = LateSettleInput;
+
+const LateSettleConfigSchema = z
+	.object({
+		askMin: z.number().gt(0).lt(1),
+		askMax: z.number().gt(0).lt(1),
+		marginPerShare: z.number().nonnegative(),
+		perMarketFraction: z.number().gt(0).max(1),
+		allocatedCashUsdc: z.number().nonnegative(),
+		resultMaxAgeSec: z.number().positive(),
+		bookMaxAgeSec: z.number().positive(),
+		tailStopRate: z.number().min(0).lt(1).nullable(),
+		forecastResolutionHours: z.number().positive(),
+		forecastProvenance: z.string().min(1),
+	})
+	.strict()
+	.refine((c) => c.askMin <= c.askMax);
+
+function lateSettleInputParser(
+	value: unknown,
+): ParseResult<LateSettleAlgorithmInput> {
+	if (!value || typeof value !== "object") return { success: false };
+	const candidate = value as Partial<LateSettleAlgorithmInput>;
+	if (
+		typeof candidate.nowMs !== "number" ||
+		!Number.isFinite(candidate.nowMs) ||
+		!Array.isArray(candidate.candidates)
+	) {
+		return { success: false };
+	}
+	return { success: true, data: value as LateSettleAlgorithmInput };
+}
+
+function lateSettleDecision(
+	input: LateSettleAlgorithmInput,
+	config: LateSettleConfig,
+): CanonicalAlgorithmDecision {
+	const plan: LateSettlePlan = planLateSettle({
+		nowMs: input.nowMs,
+		candidates: input.candidates,
+		config,
+	});
+	const orders: CanonicalAlgorithmOrder[] = plan.rows.flatMap((row) =>
+		row.reason === "allocated" && row.allocation && row.limit !== null
+			? [
+					{
+						market_id: `prediction-market:polymarket:${row.conditionId}`,
+						condition_id: row.conditionId,
+						token_id: row.tokenId,
+						outcome: null,
+						side: "BUY" as const,
+						size_usdc: row.allocation.notionalUsdc,
+						shares: row.allocation.shares,
+						limit_price: row.limit,
+						position_branch: "late_settle",
+					},
+				]
+			: [],
+	);
+	return {
+		status: orders.length > 0 ? "ready" : "skipped",
+		reason:
+			orders.length > 0
+				? "allocated"
+				: plan.reasonCounts.tail_stop > 0
+					? "tail_stop"
+					: "no_eligible_market",
+		orders,
+		cancellations: [],
+		diagnostics: { source_plan: plan },
+	};
+}
+
+const lateSettleDefinition: AlgorithmDefinition<
+	LateSettleAlgorithmInput,
+	LateSettleConfig
+> = Object.freeze({
+	algorithmId: "poly.late-settle",
+	codeVersion: "late-settle/plan-v1",
+	inputContractVersion: LATE_SETTLE_INPUT_CONTRACT_V1,
+	configSchemaVersion: "late-settle-config-v1",
+	parseInput: lateSettleInputParser,
+	parseConfig: schemaParser(LateSettleConfigSchema as z.ZodType<LateSettleConfig>),
+	decide: lateSettleDecision,
+	splitInput: splitLateSettleInput,
+	joinInput(facts: unknown, runFacts: unknown) {
+		return joinLateSettleInput(
+			facts as Parameters<typeof joinLateSettleInput>[0],
+			runFacts as Parameters<typeof joinLateSettleInput>[1],
+		);
+	},
+});
+
 export const ALGORITHM_DEFINITIONS = Object.freeze({
 	"poly.copy-mirror.min-bet": fillDefinition(
 		"poly.copy-mirror.min-bet",
@@ -429,6 +538,7 @@ export const ALGORITHM_DEFINITIONS = Object.freeze({
 		"fill-exact-v1",
 	),
 	"poly.copy-mirror.position-gap": positionGapDefinition,
+	"poly.late-settle": lateSettleDefinition,
 } as const satisfies Record<PolyAlgorithmId, RegisteredAlgorithmDefinition>);
 
 export function algorithmIdForSizingKind(
