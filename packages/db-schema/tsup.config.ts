@@ -32,6 +32,7 @@ export const tsupConfig = defineConfig({
     "src/trader-activity.ts",
     "src/wallet-connections.ts",
     "src/wallet-grants.ts",
+    "src/work-item-leases.ts",
   ],
   format: ["esm"],
   dts: false, // tsc -b emits per-file declarations; tsup handles JS only
