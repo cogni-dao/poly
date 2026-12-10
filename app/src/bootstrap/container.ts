@@ -483,6 +483,9 @@ let _marketDeltaRefreshStop: (() => void) | null = null;
 let _lateSettleScanStop: (() => void) | null = null;
 // Position-gap lineage retention stop fn (task.1791071028). DB only; every lane.
 let _positionGapLineageRetentionStop: (() => void) | null = null;
+// Market-maker quote session stop fn (task.1791071054). Async: it cancels every
+// owned order before it resolves; the resting sweep is the backstop.
+let _marketMakerQuoteStop: (() => Promise<void>) | null = null;
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
@@ -514,6 +517,13 @@ let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
  */
 function stopAllJobHandles(): void {
 	_jobsEpoch += 1;
+	if (_marketMakerQuoteStop) {
+		const stopQuotes = _marketMakerQuoteStop;
+		_marketMakerQuoteStop = null;
+		void stopQuotes().catch(() => {
+			// Best-effort — the resting sweep cancels any survivor after 10 minutes.
+		});
+	}
 	if (_reconcilerHandle) {
 		try {
 			_reconcilerHandle.stop();
@@ -2693,6 +2703,79 @@ function createContainer(): Container {
 			}
 		})();
 	}
+	// task.1791071054 — one market-maker quote session (paper, candidate-a).
+	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
+	// complete lane assignment in code, a build SHA, the build-time planner
+	// digest and the market-data facts feed (task.1791071064).
+	void (async () => {
+		const skip = (reason: string) =>
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "skipped",
+					reason,
+					lane: env.DEPLOY_ENVIRONMENT ?? "local",
+				},
+				`market-maker quote session not started — ${reason}`,
+			);
+		try {
+			const { resolveMarketMakerAssignment, startMarketMakerQuoteJob } =
+				await import("@/bootstrap/jobs/market-maker-quote.job");
+			const resolved = resolveMarketMakerAssignment(env.DEPLOY_ENVIRONMENT);
+			if (!resolved.ok) return skip(resolved.reason);
+			const polygonWssUrl =
+				env.POLYGON_RPC_WSS_URL ??
+				env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
+			if (!polygonWssUrl) return skip("chain_source_disabled");
+			const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+			if (!revision) return skip("implementation_revision_missing");
+			const { MARKET_MAKER_PLANNER_DIGEST } = await import(
+				"@/features/copy-trade/market-maker-planner-digest"
+			);
+			const { createMarketMakerFactsFeed } = await import(
+				"@/bootstrap/jobs/market-maker-facts-feed"
+			);
+			const facts = createMarketMakerFactsFeed(resolved.assignment);
+			if (!facts) return skip("facts_feed_unavailable");
+			const { assignment } = resolved;
+			if ((await executionVenueResolver(assignment.billingAccountId)) !== "paper") {
+				facts.stop();
+				return skip("assignment_not_paper");
+			}
+			const executor = await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+				assignment.billingAccountId,
+				"paper",
+			);
+			const handle = startMarketMakerQuoteJob({
+				assignment,
+				facts,
+				ledger: orderLedger,
+				venue: {
+					placeOrder: (intent) => executor.placeIntent(intent),
+					cancelOrder: (orderId) => executor.cancelOrder(orderId),
+				},
+				implementationRevision: revision,
+				plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+				logger:
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+			});
+			// task.5016 — leadership was lost while this boot was in flight.
+			if (epoch !== _jobsEpoch) {
+				await handle.stop();
+				return;
+			}
+			_marketMakerQuoteStop = handle.stop;
+		} catch (err: unknown) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "boot_failed",
+					errorCode: err instanceof Error ? err.name : "unknown",
+				},
+				"market-maker quote session boot failed — continuing without it",
+			);
+		}
+	})();
 	}; // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant

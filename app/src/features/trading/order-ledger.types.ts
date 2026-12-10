@@ -162,7 +162,35 @@ export type LedgerCancelReason =
   | "position_gap_runtime_safety"
   | "multi_target_position_gap_unsupported"
   | "assignment_retired"
-  | "assignment_liveness_unavailable";
+  | "assignment_liveness_unavailable"
+  // Quote session (task.1791071054): a planned re-quote, a blocked plan's
+  // safety withdrawal, and the stop handle / restart cleanup.
+  | "quote_replaced"
+  | "quote_facts_blocked"
+  | "quote_session_stopped";
+
+/**
+ * Algorithm family whose quote session owns and cancels its own resting
+ * orders (task.1791071054). The resting sweep skips its open rows younger than
+ * `SELF_MANAGED_SWEEP_AFTER_MINUTES`; an older open row means its session is
+ * gone, so the sweep cancels it.
+ */
+export const SELF_MANAGED_QUOTE_ALGORITHM_ID = "poly.market-maker.two-sided";
+export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
+
+/**
+ * One (target, algorithm, token) group of a tenant's ledger rows in one market
+ * whose position is not terminal. Executed figures are realized fills only;
+ * resting intent is counted in `open_orders`, never as held shares.
+ */
+export interface MarketExposureRow {
+  target_id: string;
+  algorithm_id: string | null;
+  token_id: string | null;
+  executed_shares: number;
+  executed_usdc: number;
+  open_orders: number;
+}
 
 /**
  * Thrown by `insertPending` when the partial unique index
@@ -533,6 +561,13 @@ export interface TenantOrderLedger {
     target_id: string;
     market_id: string;
   }): Promise<OpenOrderRow[]>;
+
+  /**
+   * Non-terminal exposure in one market, grouped by (target, algorithm, token):
+   * realized shares and USDC plus open order count. Groups with neither are
+   * omitted. Throws on DB error; callers treat the read as unavailable.
+   */
+  marketExposure(market_id: string): Promise<MarketExposureRow[]>;
 
   /**
    * Append a `poly_copy_trade_decisions` row scoped to this tenant. `input`

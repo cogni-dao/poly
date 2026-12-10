@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Quote session (task.1791071054) with fake ledger, venue and decision ports:
+ * cancel-then-replace ordering, one unresolved order per side, decision rows
+ * only on change, fail-safe withdrawal, restart cleanup and stop.
+ */
+
+import type { OrderIntent, OrderReceipt } from "@cogni/poly-market-provider";
+import { describe, expect, it } from "vitest";
+
+import type {
+	OpenOrderRow,
+	OrderLedger,
+	TenantOrderLedger,
+} from "@/features/trading/order-ledger.types";
+import {
+	type QuoteDecision,
+	type QuoteDecisionInput,
+	type QuoteOrderIntent,
+	startQuoteSession,
+} from "@/features/trading/quote-session";
+
+const A = "1001";
+const B = "1002";
+const TARGET = "7e0c3c2e-6a43-5f51-9d3a-0b8f3c1d2e4f";
+const MARKET = "prediction-market:polymarket:0xc0ffee";
+const SNAPSHOT = `sha256:${"a".repeat(64)}`;
+
+function quote(tokenId: string, limitPrice: number): QuoteOrderIntent {
+	return {
+		tokenId,
+		level: 0,
+		outcome: tokenId === A ? "Lakers" : "Celtics",
+		limitPrice,
+		shares: 5,
+		sizeUsdc: Number((limitPrice * 5).toFixed(6)),
+	};
+}
+
+function decision(
+	overrides: Partial<QuoteDecision> & { signature: string },
+): QuoteDecision {
+	return {
+		status: "ready",
+		reason: "quoted",
+		quoting: true,
+		orders: [],
+		cancellations: [],
+		lineage: {
+			algorithm_id: "poly.market-maker.two-sided",
+			algorithm_version_id: `sha256:${"b".repeat(64)}`,
+			config_hash: `sha256:${"c".repeat(64)}`,
+			input_snapshot_id: SNAPSHOT,
+			assignment_id: "assignment-1",
+			correlation_id: "session-1:1",
+		},
+		inputSnapshot: {
+			input_snapshot_id: SNAPSHOT,
+			algorithm_id: "poly.market-maker.two-sided",
+			input_contract_version: "market-maker-facts-v1",
+			canonical_input: {},
+			quality: { validation: "validated" },
+		},
+		record: { planner_digest: "d".repeat(40) },
+		...overrides,
+	};
+}
+
+function harness(options: {
+	decide: (input: QuoteDecisionInput) => QuoteDecision;
+	openRows?: OpenOrderRow[];
+	failCancel?: Set<string>;
+}) {
+	const log: string[] = [];
+	const lines: Record<string, unknown>[] = [];
+	let clock = 1_000_000;
+	let placed = 0;
+	const intents: OrderIntent[] = [];
+	const openRows = [...(options.openRows ?? [])];
+	const tenant = {
+		insertPending: async (input: { intent: OrderIntent }) => {
+			log.push(
+				`insert:${input.intent.attributes?.token_id}@${input.intent.limit_price}`,
+			);
+			return "paper" as const;
+		},
+		findOpenForMarket: async (args: { token_id: string }) =>
+			openRows.filter((row) => row.token_id === args.token_id),
+		recordDecision: async (input: {
+			reason: string | null;
+			outcome: string;
+		}) => {
+			log.push(`decision:${input.reason}:${input.outcome}`);
+		},
+		marketExposure: async () => [],
+	} as unknown as TenantOrderLedger;
+	const ledger = {
+		forTenant: () => tenant,
+		markOrderId: async (params: { receipt: OrderReceipt }) => {
+			log.push(`ack:${params.receipt.order_id}`);
+		},
+		markError: async (params: { client_order_id: string; error: string }) => {
+			log.push(`error:${params.error}`);
+		},
+		markCanceled: async (params: {
+			client_order_id: string;
+			reason: string;
+		}) => {
+			log.push(`marked_canceled:${params.reason}`);
+			const index = openRows.findIndex(
+				(row) => row.client_order_id === params.client_order_id,
+			);
+			if (index >= 0) openRows.splice(index, 1);
+		},
+	} as unknown as OrderLedger;
+	const venue = {
+		placeOrder: async (intent: OrderIntent): Promise<OrderReceipt> => {
+			placed += 1;
+			clock += 40;
+			intents.push(intent);
+			log.push(`place:${intent.attributes?.token_id}@${intent.limit_price}`);
+			return {
+				order_id: `ord-${placed}`,
+				client_order_id: intent.client_order_id,
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: new Date(clock).toISOString(),
+			} as OrderReceipt;
+		},
+		cancelOrder: async (orderId: string) => {
+			if (options.failCancel?.has(orderId)) {
+				log.push(`cancel_failed:${orderId}`);
+				throw new Error("venue down");
+			}
+			log.push(`cancel:${orderId}`);
+		},
+	};
+	const logger = {
+		debug: () => {},
+		info: (obj: Record<string, unknown>) =>
+			lines.push({ level: "info", ...obj }),
+		warn: (obj: Record<string, unknown>) =>
+			lines.push({ level: "warn", ...obj }),
+		error: (obj: Record<string, unknown>) =>
+			lines.push({ level: "error", ...obj }),
+		child() {
+			return logger;
+		},
+	};
+	const inputs: QuoteDecisionInput[] = [];
+	const session = startQuoteSession({
+		sessionId: "session-1",
+		tenant: { billing_account_id: "billing-1", created_by_user_id: "user-1" },
+		targetId: TARGET,
+		marketId: MARKET,
+		conditionId: "0xc0ffee",
+		tokenIds: [A, B],
+		ledger,
+		venue,
+		decide: async (input) => {
+			inputs.push(input);
+			return options.decide(input);
+		},
+		now: () => clock,
+		logger,
+		setInterval: (() => 0) as unknown as typeof globalThis.setInterval,
+		clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+	});
+	return {
+		session,
+		log,
+		lines,
+		inputs,
+		intents,
+		tick(ms: number) {
+			clock += ms;
+		},
+		now: () => clock,
+	};
+}
+
+describe("quote session", () => {
+	it("cancels before it replaces, and records the changed decision first", async () => {
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+			decision({
+				signature: "s2",
+				orders: [quote(A, 0.48)],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replaced" }],
+			}),
+		];
+		let call = 0;
+		const h = harness({
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+		});
+		await h.session.idle();
+		expect(h.session.state()).toBe("resting");
+		h.log.length = 0;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.log).toEqual([
+			"decision:quoted:placed",
+			"cancel:ord-1",
+			"marked_canceled:quote_replaced",
+			"insert:1001@0.48",
+			"place:1001@0.48",
+			"ack:ord-3",
+		]);
+		expect(
+			h.session.ownOrders().map((row) => [row.tokenId, row.limitPrice]),
+		).toEqual([
+			[B, 0.52],
+			[A, 0.48],
+		]);
+	});
+
+	it("leaves the side unreplaced and pending when its cancel fails", async () => {
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [quote(A, 0.48)],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replaced" }],
+			}),
+		];
+		let call = 0;
+		const h = harness({
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			failCancel: new Set(["ord-1"]),
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.log).not.toContain("insert:1001@0.48");
+		expect(h.session.state()).toBe("cancel_pending");
+		expect(h.session.ownOrders().map((row) => row.orderId)).toEqual(["ord-1"]);
+	});
+
+	it("keeps at most one unresolved order per side", async () => {
+		const h = harness({
+			decide: () =>
+				decision({ signature: "s1", orders: [quote(A, 0.47), quote(A, 0.46)] }),
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.log.filter((line) => line.startsWith("place:"))).toEqual([
+			"place:1001@0.47",
+		]);
+	});
+
+	it("writes a decision row only when the plan changes", async () => {
+		let signature = "s1";
+		const h = harness({
+			decide: () =>
+				decision({
+					signature,
+					quoting: false,
+					reason: "pre_game",
+					status: "skipped",
+				}),
+		});
+		await h.session.idle();
+		for (let i = 0; i < 3; i += 1) {
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+		}
+		expect(h.log.filter((line) => line.startsWith("decision:"))).toHaveLength(
+			1,
+		);
+		signature = "s2";
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.log.filter((line) => line.startsWith("decision:"))).toHaveLength(
+			2,
+		);
+		expect(
+			h.lines.some((line) => line.event === "poly.quote_session.refusal"),
+		).toBe(true);
+	});
+
+	it("withdraws every owned order on a blocked decision", async () => {
+		let blocked = false;
+		const h = harness({
+			decide: () =>
+				blocked
+					? decision({
+							signature: "b",
+							status: "blocked",
+							reason: "stale_facts",
+							quoting: false,
+						})
+					: decision({
+							signature: "s1",
+							orders: [quote(A, 0.47), quote(B, 0.52)],
+						}),
+		});
+		await h.session.idle();
+		blocked = true;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.log.filter((line) => line.startsWith("cancel:"))).toEqual([
+			"cancel:ord-1",
+			"cancel:ord-2",
+		]);
+		expect(h.log.filter((line) => line.startsWith("marked_canceled"))).toEqual([
+			"marked_canceled:quote_facts_blocked",
+			"marked_canceled:quote_facts_blocked",
+		]);
+		expect(h.session.state()).toBe("blocked");
+		expect(h.session.ownOrders()).toEqual([]);
+	});
+
+	it("samples latency from the book change to the resting ack", async () => {
+		const h = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+		});
+		await h.session.idle();
+		const latency = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(latency).toMatchObject({ latency_ms: 40, rests: true, token_id: A });
+	});
+
+	it("cancels orphan open rows of its identity at start and marks unacked ones error", async () => {
+		const row = (
+			clientOrderId: string,
+			orderId: string | null,
+		): OpenOrderRow => ({
+			client_order_id: clientOrderId,
+			order_id: orderId,
+			status: orderId ? "open" : "pending",
+			billing_account_id: "billing-1",
+			target_id: TARGET,
+			market_id: MARKET,
+			token_id: A,
+			created_at: new Date(0),
+			mode: "paper",
+			limit_price: 0.47,
+		});
+		const h = harness({
+			decide: () =>
+				decision({
+					signature: "s1",
+					quoting: false,
+					reason: "pre_game",
+					status: "skipped",
+				}),
+			openRows: [row("coid-old", "ord-old"), row("coid-unacked", null)],
+		});
+		await h.session.idle();
+		expect(h.log.slice(0, 3)).toEqual([
+			"cancel:ord-old",
+			"marked_canceled:quote_session_stopped",
+			"error:quote_session_unacked_at_restart",
+		]);
+		expect(h.session.state()).toBe("ready");
+	});
+
+	it("re-places an owned order before it ages into the sweep window", async () => {
+		const h = harness({
+			decide: (input) =>
+				decision({
+					signature: "s1",
+					orders: input.ownOrders.some((row) => row.tokenId === A)
+						? []
+						: [quote(A, 0.47)],
+				}),
+		});
+		await h.session.idle();
+		h.tick(5 * 60_000);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(
+			h.log.filter(
+				(line) => line.startsWith("cancel:") || line.startsWith("place:"),
+			),
+		).toEqual(["place:1001@0.47", "cancel:ord-1", "place:1001@0.47"]);
+	});
+
+	it("stop cancels every owned order and ignores later wakes", async () => {
+		const h = harness({
+			decide: () =>
+				decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+		});
+		await h.session.idle();
+		await h.session.stop();
+		expect(h.log.filter((line) => line.startsWith("marked_canceled"))).toEqual([
+			"marked_canceled:quote_session_stopped",
+			"marked_canceled:quote_session_stopped",
+		]);
+		expect(h.session.state()).toBe("stopped");
+		const before = h.inputs.length;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.inputs.length).toBe(before);
+	});
+
+	it("posts BUY limit orders with the ledger identity and never a taker flag", async () => {
+		const h = harness({
+			decide: () =>
+				decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+		});
+		await h.session.idle();
+		expect(h.intents).toHaveLength(2);
+		for (const intent of h.intents) {
+			expect(intent.side).toBe("BUY");
+			expect(intent.attributes).toMatchObject({
+				placement: "limit",
+				quote_level: "0",
+			});
+			expect(intent.attributes).not.toHaveProperty("allow_taker");
+			expect(intent.attributes).not.toHaveProperty("post_only");
+		}
+		expect(
+			new Set(h.intents.map((intent) => intent.client_order_id)).size,
+		).toBe(2);
+	});
+});

@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Real PostgreSQL proof of the market-maker ledger identity (task.1791071054):
+ * the family passes the lineage CHECK, one open quote per (tenant, target,
+ * token, level), the resting sweep's 10-minute boundary, and the per-market
+ * exposure read the planner's account facts come from.
+ */
+import { randomUUID } from "node:crypto";
+import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import pino from "pino";
+import { describe, expect, it, vi } from "vitest";
+import { getAppDb } from "@/adapters/server/db/client";
+import { createOrderLedger } from "@/features/trading/order-ledger";
+import {
+	AlreadyRestingError,
+	type InsertPendingInput,
+} from "@/features/trading/order-ledger.types";
+import { billingAccounts, polyCopyTradeFills, users } from "@/shared/db/schema";
+import { marketMakerTargetId } from "@/shared/util/poly-target-id";
+
+vi.mock("@/bootstrap/container", () => ({
+	getContainer: () => ({
+		log: pino({ enabled: false }),
+		getBoundedPaperExecutor: vi.fn(),
+	}),
+}));
+
+const FAMILY = "poly.market-maker.two-sided";
+const hash = (c: string) => `sha256:${c.repeat(64)}`;
+const lineage = (correlation: string) => ({
+	algorithm_id: FAMILY,
+	algorithm_version_id: hash("a"),
+	config_hash: hash("b"),
+	input_snapshot_id: hash("c"),
+	assignment_id: "market-maker:candidate-a:test",
+	correlation_id: correlation,
+});
+
+async function harness() {
+	const db = getSeedDb();
+	const userId = randomUUID();
+	const account = randomUUID();
+	const conditionId = `0x${randomUUID().replaceAll("-", "")}`;
+	const market = `prediction-market:polymarket:${conditionId}`;
+	const target = marketMakerTargetId(conditionId);
+	await db.insert(users).values({
+		id: userId,
+		walletAddress: `0x${randomUUID().replaceAll("-", "").padEnd(40, "0")}`,
+	});
+	await db
+		.insert(billingAccounts)
+		.values({ id: account, ownerUserId: userId, balanceCredits: 0n });
+	const ledger = createOrderLedger({
+		db: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+		appDb: getAppDb() as unknown as PostgresJsDatabase<Record<string, unknown>>,
+		logger: pino({ enabled: false }),
+		resolveExecutionMode: async () => "paper",
+	});
+	const tenant = ledger.forTenant({
+		billing_account_id: account,
+		created_by_user_id: userId,
+	});
+	const quote = (
+		token: string,
+		level: string,
+		fillId = randomUUID(),
+	): InsertPendingInput => ({
+		billing_account_id: account,
+		created_by_user_id: userId,
+		target_id: target,
+		fill_id: fillId,
+		observed_at: new Date(),
+		intent: {
+			provider: "polymarket",
+			market_id: market,
+			outcome: "Lakers",
+			side: "BUY",
+			size_usdc: 2.35,
+			limit_price: 0.47,
+			client_order_id: randomUUID(),
+			attributes: {
+				token_id: token,
+				condition_id: conditionId,
+				placement: "limit",
+				quote_level: level,
+				...lineage(fillId),
+			},
+		},
+	});
+	async function seed(row: {
+		target?: string;
+		family?: boolean;
+		status: string;
+		ageMinutes: number;
+		token?: string;
+		shares?: string;
+	}) {
+		const id = randomUUID();
+		const createdAt = new Date(Date.now() - row.ageMinutes * 60_000);
+		await db.insert(polyCopyTradeFills).values({
+			billingAccountId: account,
+			createdByUserId: userId,
+			targetId: row.target ?? target,
+			fillId: id,
+			marketId: market,
+			observedAt: createdAt,
+			clientOrderId: id,
+			orderId: `ord-${id}`,
+			status: row.status,
+			mode: "paper",
+			attributes: {
+				token_id: row.token ?? "101",
+				size_usdc: 2.35,
+				limit_price: 0.47,
+				quote_level: "0",
+			},
+			...(row.shares ? { shares: row.shares, price: "0.47" } : {}),
+			...(row.family === false
+				? {}
+				: {
+						algorithmId: FAMILY,
+						algorithmVersionId: hash("a"),
+						configHash: hash("b"),
+						inputSnapshotId: hash("c"),
+						assignmentId: "market-maker:candidate-a:test",
+						correlationId: id,
+					}),
+			createdAt,
+			updatedAt: createdAt,
+		});
+		return id;
+	}
+	return { db, account, market, target, ledger, tenant, quote, seed };
+}
+
+describe("market-maker ledger identity (real PostgreSQL)", () => {
+	it("accepts the family in the lineage CHECK and keeps one open quote per token and level", async () => {
+		const h = await harness();
+		const first = h.quote("101", "0");
+		await h.ledger.insertPending(first);
+		await expect(
+			h.ledger.insertPending(h.quote("101", "0")),
+		).rejects.toBeInstanceOf(AlreadyRestingError);
+		await h.ledger.insertPending(h.quote("202", "0"));
+		await h.ledger.markCanceled({
+			client_order_id: first.intent.client_order_id,
+			reason: "quote_replaced",
+		});
+		await h.ledger.insertPending(h.quote("101", "0"));
+		const open = await h.tenant.findOpenForMarket({
+			target_id: h.target,
+			market_id: h.market,
+			token_id: "101",
+		});
+		expect(open).toHaveLength(1);
+	});
+
+	it("sweeps the family's open rows only after 10 minutes; other rows keep the 2-minute TTL", async () => {
+		const h = await harness();
+		const young = await h.seed({ status: "open", ageMinutes: 5 });
+		const old = await h.seed({ status: "open", ageMinutes: 11, token: "202" });
+		const mirror = await h.seed({
+			status: "open",
+			ageMinutes: 5,
+			family: false,
+			target: randomUUID(),
+		});
+		const stale = (await h.ledger.findStaleOpen({ max_age_minutes: 2 }))
+			.filter((row) => row.billing_account_id === h.account)
+			.map((row) => row.client_order_id)
+			.sort();
+		expect(stale).toEqual([old, mirror].sort());
+		expect(stale).not.toContain(young);
+	});
+
+	it("reads realized holdings and foreign exposure in one market", async () => {
+		const h = await harness();
+		await h.seed({ status: "filled", ageMinutes: 1, shares: "5" });
+		await h.seed({ status: "open", ageMinutes: 1, token: "202" });
+		const foreign = randomUUID();
+		await h.seed({
+			status: "filled",
+			ageMinutes: 1,
+			family: false,
+			target: foreign,
+			shares: "3",
+		});
+		const rows = await h.tenant.marketExposure(h.market);
+		const own = rows.filter((row) => row.target_id === h.target);
+		expect(own.find((row) => row.token_id === "101")).toMatchObject({
+			algorithm_id: FAMILY,
+			executed_shares: 5,
+			open_orders: 0,
+		});
+		expect(own.find((row) => row.token_id === "202")).toMatchObject({
+			executed_shares: 0,
+			open_orders: 1,
+		});
+		expect(rows.find((row) => row.target_id === foreign)).toMatchObject({
+			algorithm_id: null,
+			executed_shares: 3,
+		});
+	});
+});
