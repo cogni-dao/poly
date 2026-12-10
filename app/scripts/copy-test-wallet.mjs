@@ -285,14 +285,13 @@ async function pick() {
 
 async function busyTarget() {
   // The no-spend default (deterministic-validation): copy a wallet that already
-  // trades every minute or two. The flagship's copy is a post-only maker order,
-  // so the market's taker fee does not apply to it.
+  // trades often, in fee-free markets only, so a taker-style copy pays no fee either.
   const since = Math.floor(Date.now() / 1000) - 1800;
   const markets = await fetch(
-    "https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=50&order=volume24hr&ascending=false"
+    "https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=100&order=volume24hr&ascending=false"
   ).then((r) => r.json());
   const counts = new Map();
-  for (const m of markets) {
+  for (const m of markets.filter((x) => x.feesEnabled === false)) {
     const page = await fetch(
       `${DATA_API}/v2/trades?condition_id=${m.conditionId}&limit=200`
     ).then((r) => r.json());
@@ -306,7 +305,7 @@ async function busyTarget() {
     }
   }
   const ranked = [...counts.entries()]
-    .filter(([, r]) => r.trades >= 10 && r.trades <= 120)
+    .filter(([, r]) => r.trades >= 5 && r.trades <= 120)
     .sort((x, y) => y[1].trades - x[1].trades)
     .slice(0, 5)
     .map(([wallet, r]) => ({

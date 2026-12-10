@@ -78,7 +78,16 @@ export const POST = wrapRouteHandlerWithLogging(
       );
     }
 
-    const tradesToday = await countCopyTestTradesToday(new Date());
+    let tradesToday: number;
+    try {
+      tradesToday = await countCopyTestTradesToday(new Date());
+    } catch (err: unknown) {
+      log("denied", {
+        reason: "cap_unavailable",
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return NextResponse.json({ error: "cap_unavailable" }, { status: 503 });
+    }
     if (dailyCapReached(tradesToday)) {
       log("denied", { reason: "daily_cap", trades_today: tradesToday });
       return NextResponse.json({ error: "daily_cap" }, { status: 429 });
