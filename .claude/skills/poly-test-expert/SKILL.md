@@ -29,18 +29,19 @@ set -a; source .env.local; set +a          # Privy app + POLYGON_RPC_URL
 node app/scripts/copy-test-wallet.mjs status        # balances, positions, last trades
 node app/scripts/copy-test-wallet.mjs setup         # idempotent gasless approvals
 node app/scripts/copy-test-wallet.mjs fund-address  # bridge address: Polygon USDC/POL lands as pUSD
+node app/scripts/copy-test-wallet.mjs busy-target   # no-spend default: wallets trading every minute
 node app/scripts/copy-test-wallet.mjs pick          # fee-free market with a real ask
 COGNI_NODE_API_KEY_CANDIDATE=... node app/scripts/copy-test-wallet.mjs buy <token> 1
 ```
 
-`buy`/`sell` call `POST https://poly-test.cognidao.org/api/v1/poly/copy-test-wallet/orders`. The Polymarket CLOB answers 403 to orders from a restricted region, so never post from your machine and never use a proxy.
+**Geoblock gate.** The Polymarket CLOB answers 403 to orders from the agent's machine (US, close-only). `buy`/`sell` call `POST https://poly-test.cognidao.org/api/v1/poly/copy-test-wallet/orders`, which posts from candidate-a's egress. That is the user-boundary case in hub atom `polymarket-two-geo-boundaries`. Use `buy`/`sell` only after the CEO accepts that risk in writing on story.5037. Until then, use `busy-target`. Never post from your machine and never use a proxy.
 
 ## The loop (one run, 1–5 minutes)
 
-1. `status`: pUSD ≥ $2, else stop and ask the CEO for funds (money gate).
-2. Set the flagship target: `POST /api/v1/poly/account/copy-setup` on candidate-a, `target_wallet` = Deposit Wallet, `sizing_policy_kind: min_bet`, `lease_seconds: 1800`.
-3. `pick`, then `buy <token> 1`. Keep the `order_id`.
+1. Choose the target: `busy-target` (default), or copy_test_wallet if the geoblock gate is accepted and `status` shows pUSD ≥ $2.
+2. Set the flagship target: `POST /api/v1/poly/account/copy-setup` on candidate-a, `target_wallet` = the chosen wallet, `sizing_policy_kind: min_bet`, `lease_seconds: 1800`.
+3. Busy target: wait for its next trade. copy_test_wallet: `pick`, then `buy <token> 1`.
 4. Within 300 s: the flagship decision for the target is `placed` (`recent-attempts`), and Loki has `poly.clob.place` phase ok for it.
-5. Disable the target, `sell` the test position, record the run on the work item.
+5. Disable the target (and `sell` any test position). Record the run on the work item.
 
 A skip, an error or a missing row fails the run. Never cite a run you did not read back.

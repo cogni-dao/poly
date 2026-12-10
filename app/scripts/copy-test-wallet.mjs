@@ -15,6 +15,7 @@
  *   setup               idempotent: deploy Deposit Wallet + gasless trading approvals
  *   fund-address        Polymarket bridge address: any Polygon USDC/USDC.e/POL sent there lands as pUSD
  *   pick                one liquid, fee-free, open market token with an ask under 0.9
+ *   busy-target         public wallets trading most often in the last 30 min (no-spend target source)
  *   buy <token> [usd]   FOK BUY (default $1) through candidate-a (the CLOB geoblocks this machine)
  *   sell <token> <sh>   FOK SELL of <sh> shares through candidate-a
  *
@@ -76,8 +77,8 @@ async function status() {
   const [deposit, signer, positions, trades] = await Promise.all([
     balances(WALLET.deposit),
     balances(WALLET.signer),
-    fetch(`${DATA_API}/positions?user=${WALLET.deposit}&sizeThreshold=0`).then(
-      (r) => r.json()
+    fetch(`${DATA_API}/v2/positions?user=${WALLET.deposit}`).then((r) =>
+      r.json()
     ),
     fetch(`${DATA_API}/v2/trades?user=${WALLET.deposit}&limit=5`).then((r) =>
       r.json()
@@ -89,13 +90,19 @@ async function status() {
         wallet: WALLET,
         deposit_wallet_balances: deposit,
         signer_balances: signer,
-        positions: (Array.isArray(positions) ? positions : []).map((p) => ({
+        positions: (positions.data ?? []).map((p) => ({
           title: p.title,
           outcome: p.outcome,
           size: p.size,
-          asset: p.asset,
+          token_id: p.token_id ?? p.asset,
         })),
-        last_trades: (trades.data ?? trades ?? []).slice?.(0, 5) ?? trades,
+        last_trades: (trades.data ?? []).map((t) => ({
+          side: t.side,
+          size: t.size,
+          price: t.price,
+          title: t.title,
+          timestamp: t.timestamp,
+        })),
       },
       null,
       2
@@ -246,6 +253,41 @@ async function pick() {
   throw new Error("no fee-free market with a usable ask found");
 }
 
+async function busyTarget() {
+  // The no-spend default (deterministic-validation): copy a wallet that already
+  // trades every minute or two. The flagship's copy is a post-only maker order,
+  // so the market's taker fee does not apply to it.
+  const since = Math.floor(Date.now() / 1000) - 1800;
+  const markets = await fetch(
+    "https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=50&order=volume24hr&ascending=false"
+  ).then((r) => r.json());
+  const counts = new Map();
+  for (const m of markets) {
+    const page = await fetch(
+      `${DATA_API}/v2/trades?condition_id=${m.conditionId}&limit=200`
+    ).then((r) => r.json());
+    for (const t of page.data ?? []) {
+      if (t.timestamp < since) continue;
+      const row = counts.get(t.proxy_wallet) ?? { trades: 0, last: 0, markets: new Set() };
+      row.trades += 1;
+      row.last = Math.max(row.last, t.timestamp);
+      row.markets.add(m.question);
+      counts.set(t.proxy_wallet, row);
+    }
+  }
+  const ranked = [...counts.entries()]
+    .filter(([, r]) => r.trades >= 10 && r.trades <= 120)
+    .sort((x, y) => y[1].trades - x[1].trades)
+    .slice(0, 5)
+    .map(([wallet, r]) => ({
+      wallet,
+      trades_30m: r.trades,
+      last_s_ago: Math.floor(Date.now() / 1000) - r.last,
+      markets: [...r.markets].slice(0, 3),
+    }));
+  console.log(JSON.stringify(ranked, null, 2));
+}
+
 async function order(body) {
   const res = await fetch(`${CANDIDATE}/api/v1/poly/copy-test-wallet/orders`, {
     method: "POST",
@@ -272,6 +314,7 @@ const commands = {
   setup,
   "fund-address": fundAddress,
   pick,
+  "busy-target": busyTarget,
   buy: async () => {
     const ask = await bestAsk(a);
     // Two ticks of slippage room above the best ask, capped below 1.
@@ -282,7 +325,7 @@ const commands = {
     order({ side: "SELL", token_id: a, shares: Number(b), min_price: 0.01 }),
 };
 if (!commands[cmd]) {
-  console.error("usage: copy-test-wallet.mjs status|setup|fund-address|pick|buy <token> [usd]|sell <token> <shares>");
+  console.error("usage: copy-test-wallet.mjs status|setup|fund-address|pick|busy-target|buy <token> [usd]|sell <token> <shares>");
   process.exit(2);
 }
 await commands[cmd]();
