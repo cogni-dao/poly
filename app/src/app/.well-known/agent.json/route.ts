@@ -57,6 +57,8 @@ import { z } from "zod";
 import {
 	accountReadDiscoveryActions,
 	accountReadDiscoveryEndpoints,
+	accountWriteDiscoveryActions,
+	accountWriteDiscoveryEndpoints,
 } from "@/features/capability-plane/discovery";
 import {
 	getNodeBrandColor,
@@ -127,6 +129,8 @@ export async function GET(request: Request) {
 			agentAccessRequests: `${origin}/api/v1/agent/access-requests`,
 			// GENERATED_DISCOVERY: one entry per account-read descriptor.
 			...accountReadDiscoveryEndpoints(origin),
+			// GENERATED_DISCOVERY: one entry per account-write descriptor (story.5037).
+			...accountWriteDiscoveryEndpoints(origin),
 		},
 		actions: {
 			readGoalsProgress: {
@@ -199,6 +203,8 @@ export async function GET(request: Request) {
 			// schemas are projected from the pure account-read descriptors, so an
 			// agent can never read a shape the executor does not enforce.
 			...accountReadDiscoveryActions(origin),
+			// Account writes (story.5037): a poly.-prefixed scope plus account:read, candidate-a only.
+			...accountWriteDiscoveryActions(origin),
 			listWorkItems: {
 				method: "GET",
 				endpoint: `${origin}/api/v1/work/items`,
