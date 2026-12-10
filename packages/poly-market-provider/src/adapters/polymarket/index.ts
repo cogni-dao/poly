@@ -203,3 +203,14 @@ export {
   type UserPnlOutboundLogger,
   type UserPnlResultEvent,
 } from "./polymarket.user-pnl.client.js";
+export {
+  type ClobBookTop,
+  GAMMA_SPORTS_RESULT_SOURCE_ID,
+  GAMMA_SPORTS_TAG_ID,
+  PolymarketSportsResultsClient,
+  type SportsFinalFact,
+  type SportsFinalRefusal,
+  type SportsMoneylineCandidate,
+  type SportsResultsClientConfig,
+  translateSportsFinals,
+} from "./polymarket.sports-results.js";
