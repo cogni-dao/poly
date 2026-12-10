@@ -17,9 +17,14 @@
  *   COPY_TEST_WALLET_DEPOSIT                      printed by `init`
  *   POLYGON_RPC_URL                               Polygon RPC (.env.local works)
  *
+ * The human sends POL to ONE address: COPY_TEST_WALLET_SIGNER. Everything else is `fund`.
+ *
  * Commands (run from the repo root: node app/scripts/copy-test-wallet.mjs <cmd>)
  *   init                              create your wallet, deploy its Deposit Wallet with
  *                                     gasless approvals, print the env lines to save
+ *   fund                              keep 1 POL at the signer for gas; send the rest through
+ *                                     the Polymarket bridge, where it lands as pUSD in the
+ *                                     Deposit Wallet
  *   status                            balances, positions, last trades (reads only)
  *   withdraw <asset> <amount> <to>    gasless transfer out of the Deposit Wallet;
  *                                     asset pUSD | USDC.e | USDC (native POL cannot leave)
@@ -212,7 +217,52 @@ async function init() {
 COPY_TEST_WALLET_PRIVY_WALLET_ID=${wallet.id}
 COPY_TEST_WALLET_SIGNER=${getAddress(wallet.address)}
 COPY_TEST_WALLET_DEPOSIT=${getAddress(dep.account.wallet)}
-# Fund COPY_TEST_WALLET_DEPOSIT with pUSD or USDC.e on Polygon.`);
+# Fund: send POL on Polygon to COPY_TEST_WALLET_SIGNER only, then run fund.`);
+}
+
+const GAS_RESERVE_POL = 1;
+
+async function fund() {
+  const signerAddress = getAddress(env("COPY_TEST_WALLET_SIGNER"));
+  const deposit = getAddress(env("COPY_TEST_WALLET_DEPOSIT"));
+  const pc = publicClient();
+  const balance = await pc.getBalance({ address: signerAddress });
+  const reserve = parseUnits(String(GAS_RESERVE_POL), 18);
+  // Bridge minimum is $2; 20 POL keeps a margin at any recent POL price.
+  if (balance < reserve + parseUnits("20", 18)) {
+    console.log(
+      `signer holds ${formatUnits(balance, 18)} POL; send at least ${GAS_RESERVE_POL + 20} POL to ${signerAddress}`
+    );
+    return;
+  }
+  const bridge = await fetch("https://bridge.polymarket.com/deposit", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ address: deposit }),
+  }).then((r) => r.json());
+  const bridgeAddress = getAddress(bridge.address?.evm ?? "");
+  const account = createViemAccount(privy(), {
+    walletId: env("COPY_TEST_WALLET_PRIVY_WALLET_ID"),
+    address: signerAddress,
+  });
+  const walletClient = createWalletClient({
+    account,
+    chain: polygon,
+    transport: http(RPC),
+  });
+  const value = balance - reserve;
+  const hash = await walletClient.sendTransaction({ to: bridgeAddress, value });
+  const receipt = await pc.waitForTransactionReceipt({ hash });
+  console.log(
+    JSON.stringify({
+      sent_pol: formatUnits(value, 18),
+      bridge: bridgeAddress,
+      lands_as_pusd_in: deposit,
+      tx: hash,
+      status: receipt.status,
+      note: "the bridge credits pUSD within minutes; check with status",
+    })
+  );
 }
 
 async function status() {
@@ -319,13 +369,14 @@ async function busyTarget() {
 const [cmd, a, b, c] = process.argv.slice(2);
 const commands = {
   init,
+  fund,
   status,
   withdraw: () => withdraw(a, b, c),
   "busy-target": busyTarget,
 };
 if (!commands[cmd]) {
   console.error(
-    "usage: copy-test-wallet.mjs init|status|withdraw <asset> <amount> <to>|busy-target"
+    "usage: copy-test-wallet.mjs init|fund|status|withdraw <asset> <amount> <to>|busy-target"
   );
   process.exit(2);
 }

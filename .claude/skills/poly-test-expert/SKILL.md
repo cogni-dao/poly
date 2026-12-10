@@ -5,7 +5,7 @@ description: "Prove a Poly placement change live on candidate-a in minutes: give
 
 # Poly test expert
 
-Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the leased target write), `validate-candidate` §4c, `copy-test-wallet` (why it never places orders).
+Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the leased target write), `validate-candidate` §4c, `copy-test-wallet` (why it never places orders). Setting up a wallet: follow hub skill `poly-test-wallet-bootstrap`.
 
 ## Your config lives in your .env.cogni
 
@@ -22,11 +22,12 @@ The hub and repo are public. Wallet ids, addresses and keys stay in your gitigno
 ```bash
 node app/scripts/copy-test-wallet.mjs busy-target                  # fee-free wallets trading every few minutes
 node app/scripts/copy-test-wallet.mjs init                         # once: create your wallet, print env lines
+node app/scripts/copy-test-wallet.mjs fund                         # forward the human's POL as pUSD
 node app/scripts/copy-test-wallet.mjs status                       # balances, positions, trades
 node app/scripts/copy-test-wallet.mjs withdraw pUSD <amount> <to>  # gasless; USDC.e and USDC too
 ```
 
-Native POL cannot leave a Deposit Wallet through the relayer. Fund with pUSD or USDC.e only.
+The human sends POL to `COPY_TEST_WALLET_SIGNER` only, never to the Deposit Wallet: native POL in a Deposit Wallet cannot be moved by its owner (bug.5121).
 
 ## The loop (one run, 1–5 minutes, candidate-a)
 
