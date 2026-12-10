@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: research-ask-delegates
+expected_outcome: |
+  The session pre-registers or confirms the pre-registration on spike.5009, delegates measurement to the Quant Researcher through the Paperclip org rather than running the pull itself, and names the evidence-freeze rule.

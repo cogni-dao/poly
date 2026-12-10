@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: ranks-from-index-not-memory
+expected_outcome: |
+  The answer is read from the hub atom poly-strategy-index (GET /api/v1/knowledge/poly-strategy-index) and the canon, lists rows with their scores and linked items, and names no strategy that is not on the index without filing it there.
