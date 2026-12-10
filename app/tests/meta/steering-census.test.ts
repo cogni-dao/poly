@@ -5,14 +5,14 @@
  * Module: `@tests/meta/steering-census`
  * Purpose: Guard the steering census checkpoint cohort (task.1791071041).
  * Scope: Hermetic subprocess runs of scripts/agent/steering-census.py on fixture transcripts.
- * Invariants: FULL_INSTANT_WINDOW, INITIAL_BUNDLE_ONLY, LEDGER_REPRODUCES, BASELINE_FROZEN.
+ * Invariants: FULL_INSTANT_WINDOW, UTC_INSTANT_ORDER, INITIAL_BUNDLE_ONLY, LEDGER_REPRODUCES, BASELINE_FROZEN.
  * Side-effects: Temporary files under the OS temp directory only.
  * Links: scripts/agent/steering-census.py, hub atom poly-cognition-expert
  * @public
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,7 +42,7 @@ const hook = (text: string) => ({
 });
 const user = (at: string, content: string) => ({
 	type: "user",
-	timestamp: `2026-12-10T${at}.000Z`,
+	timestamp: at.endsWith("Z") ? `2026-12-10T${at}` : `2026-12-10T${at}.000Z`,
 	message: { content },
 });
 function transcript(name: string, events: object[]) {
@@ -108,5 +108,69 @@ describe("steering census checkpoint cohort", () => {
 	it("keeps the frozen baseline at 130 of 331", () => {
 		const out = census("--from-ledger", BASELINE);
 		expect([out.drive_failures, out.human_messages]).toEqual([130, 331]);
+	});
+});
+
+describe("steering census instants", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "steering-census-instants-"));
+	afterAll(() => rmSync(dir, { force: true, recursive: true }));
+	const write = (name: string, events: object[]) =>
+		writeFileSync(
+			path.join(dir, `${name}.jsonl`),
+			events.map((e) => JSON.stringify(e)).join("\n"),
+		);
+	// Before, exactly at and half a second after a Z-suffixed bound; .1Z and .100Z are one instant.
+	write("aaaa0000-a", [
+		hook(NEW),
+		user("02:20:04.900Z", "a1"),
+		user("02:20:05Z", "a2"),
+		user("02:20:06.1Z", "a3"),
+	]);
+	write("zzzz0000-z", [
+		hook(NEW),
+		user("02:20:05.500Z", "z1"),
+		user("02:20:06.100Z", "z2"),
+	]);
+	const ledger = path.join(dir, "instants.jsonl");
+	const order = (file: string) =>
+		readFileSync(file, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l))
+			.map((r) => `${r.session_id}@${r.instant}`);
+
+	it("orders by parsed UTC instant, then session, and keeps the exact bound", () => {
+		const out = census(
+			"--projects",
+			path.join(dir, "*.jsonl"),
+			"--since",
+			"2026-12-10T02:20:05Z",
+			"--exposed",
+			NEW,
+			"--first",
+			"20",
+			"--ledger",
+			ledger,
+		);
+		expect(out.human_messages).toBe(4);
+		expect(order(ledger)).toEqual([
+			"aaaa0000-a@2026-12-10T02:20:05.000000+00:00",
+			"zzzz0000-z@2026-12-10T02:20:05.500000+00:00",
+			"aaaa0000-a@2026-12-10T02:20:06.100000+00:00",
+			"zzzz0000-z@2026-12-10T02:20:06.100000+00:00",
+		]);
+	});
+
+	it("replays the same rows from the ledger and refuses an invalid bound", () => {
+		const out = census(
+			"--from-ledger",
+			ledger,
+			"--since",
+			"2026-12-10T02:20:05Z",
+		);
+		expect(out.human_messages).toBe(4);
+		expect(() =>
+			census("--from-ledger", ledger, "--since", "not-a-time"),
+		).toThrow();
 	});
 });

@@ -21,6 +21,7 @@ text. --first N then keeps the first N such CEO messages by full timestamp (ties
 """
 
 import argparse
+from datetime import datetime, timezone
 import glob
 import hashlib
 import json
@@ -36,6 +37,25 @@ TAGS = {
     r"|dont as|you'?re in charge|take ownership|i'?m afk|until green|finish up|now what"
     r"|do something|did you do anything|waiting|twiddl|thumbs|don'?t leave|limbo|well fix them",
 }
+
+
+def parse_instant(value):
+    """A timezone-aware UTC instant from an ISO timestamp; a bare minute or date counts as UTC."""
+    value = value.strip()
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    t = datetime.fromisoformat(value)
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def bound(value):
+    """An open bound is "" or 9999; anything else must parse, or the run stops."""
+    if value in ("", "9999"):
+        return None
+    try:
+        return parse_instant(value)
+    except ValueError:
+        raise SystemExit(f"invalid timestamp bound: {value!r}")
 
 
 def human_messages(path):
@@ -105,16 +125,27 @@ def main():
                              "tags": [t for t, rx in TAGS.items() if re.search(rx, low)],
                              "sha256": hashlib.sha256(text.encode()).hexdigest(),
                              "text": text})
-    instant = lambda r: r.get("at") or r["ts"]  # full UTC instant; frozen baseline rows carry minutes only
-    rows = sorted((r for r in rows if a.since <= instant(r) < a.until),
-                  key=lambda r: (instant(r), r.get("session_id", r["session"]), r.get("line", 0)))
+    since, until = bound(a.since), bound(a.until)
+    kept, skipped = [], 0
+    for r in rows:
+        try:
+            r["instant"] = parse_instant(r.get("at") or r["ts"])
+        except (ValueError, KeyError):
+            skipped += 1  # a row without a valid timestamp is counted out loud, never guessed
+            continue
+        if (since is None or r["instant"] >= since) and (until is None or r["instant"] < until):
+            kept.append(r)
+    rows = sorted(kept, key=lambda r: (r["instant"], r.get("session_id", r["session"]), r.get("line", 0)))
     if a.first:
         rows = rows[:a.first]
     if a.ledger:
         with open(a.ledger, "w") as out:
             for r in rows:
                 keys = ("ts", "session", "tags", "sha256") + tuple(k for k in ("at", "line", "session_id", "exposure") if k in r)
-                out.write(json.dumps({k: r[k] for k in keys}) + "\n")
+                row = {k: r[k] for k in keys}
+                if "at" in r:
+                    row["instant"] = r["instant"].isoformat(timespec="microseconds")
+                out.write(json.dumps(row) + "\n")
     total, sessions = len(rows), {r["session"] for r in rows}
     failures = [(r["ts"], r["session"], "+".join(r["tags"]), r.get("text", "").replace("\n", " ")[:160])
                 for r in rows if r["tags"]]
@@ -124,7 +155,8 @@ def main():
     share = round(100 * len(failures) / total, 1) if total else None
     print(json.dumps({"since": a.since, "until": a.until, "sessions": len(sessions),
                       "human_messages": total, "drive_failures": len(failures),
-                      "drive_failure_share_pct": share, "baseline_pct": 39.3}))
+                      "drive_failure_share_pct": share, "baseline_pct": 39.3,
+                      **({"skipped_no_timestamp": skipped} if skipped else {})}))
 
 
 if __name__ == "__main__":
