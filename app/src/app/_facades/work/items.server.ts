@@ -418,27 +418,20 @@ export async function deleteWorkItem(
 	}
 }
 
-export async function claimWorkItem(input: {
+/**
+ * LEASE_CUTOVER_FENCE (task.1791071023): claims and heartbeats pause while work-item leases move from Doltgres to
+ * Postgres, so two lease authorities never accept claims at once (operator adopt-node-package-release, "Move leases to
+ * one authority"). Release stays open so holders can let go. The next release removes this with the Doltgres store.
+ */
+const LEASE_CUTOVER = "lease_cutover: work-item claims pause while leases move to Postgres; retry after the next release";
+
+export async function claimWorkItem(_input: {
 	id: string;
 	runId: string;
 	command: string;
 	principalId: string;
 }): Promise<WorkItemDto> {
-	const container = getContainer();
-	try {
-		const item = await container.doltgresWorkItems.claim({
-			id: toWorkItemId(input.id),
-			runId: input.runId,
-			command: input.command,
-			principalId: input.principalId,
-		});
-		return toDto(item);
-	} catch (error) {
-		if ((error as Error)?.message === `Work item not found: ${input.id}`) {
-			throw new WorkItemNotFoundError(input.id);
-		}
-		rethrowBackendError(error);
-	}
+	throw new WorkItemsBackendNotReadyError(LEASE_CUTOVER);
 }
 
 export async function releaseWorkItem(input: {
@@ -462,25 +455,13 @@ export async function releaseWorkItem(input: {
 	}
 }
 
-export async function heartbeatWorkItem(input: {
+export async function heartbeatWorkItem(_input: {
 	id: string;
 	runId: string;
 	command?: string;
 	principalId: string;
 }): Promise<WorkItemDto> {
-	const container = getContainer();
-	try {
-		const item = await container.doltgresWorkItems.heartbeat({
-			id: toWorkItemId(input.id),
-			runId: input.runId,
-			...(input.command !== undefined && { command: input.command }),
-			principalId: input.principalId,
-		});
-		return toDto(item);
-	} catch (error) {
-		if (error instanceof WorkItemNotFoundError) throw error;
-		rethrowBackendError(error);
-	}
+	throw new WorkItemsBackendNotReadyError(LEASE_CUTOVER);
 }
 
 export async function getWorkItemCoordination(

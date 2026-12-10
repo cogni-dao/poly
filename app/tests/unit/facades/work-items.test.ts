@@ -25,10 +25,13 @@ vi.mock("@/bootstrap/container", () => ({
 }));
 
 import {
+  claimWorkItem,
   createWorkItem,
   getWorkItem,
+  heartbeatWorkItem,
   listWorkItems,
   patchWorkItem,
+  releaseWorkItem,
   WorkItemsBackendNotReadyError,
 } from "@/app/_facades/work/items.server";
 import { getContainer } from "@/bootstrap/container";
@@ -350,6 +353,23 @@ describe("app/_facades/work/items.server", () => {
           });
         }
       });
+    });
+  });
+
+  describe("lease cutover fence (task.1791071023)", () => {
+    it("refuses claim and heartbeat without touching the lease store, and keeps release open", async () => {
+      const port = { claim: vi.fn(), heartbeat: vi.fn(), release: vi.fn().mockResolvedValue(SAMPLE_WORK_ITEM) };
+      mockGetContainer.mockReturnValue({ doltgresWorkItems: port } as never);
+      const owner = { id: "task.0001", runId: "run-1", principalId: "agent-1" };
+      for (const call of [() => claimWorkItem({ ...owner, command: "x" }), () => heartbeatWorkItem(owner)]) {
+        const error = await call().catch((e) => e);
+        expect(error).toBeInstanceOf(WorkItemsBackendNotReadyError);
+        expect(error.message).toMatch(/^lease_cutover/);
+      }
+      expect(port.claim).not.toHaveBeenCalled();
+      expect(port.heartbeat).not.toHaveBeenCalled();
+      await releaseWorkItem(owner);
+      expect(port.release).toHaveBeenCalledTimes(1);
     });
   });
 });
