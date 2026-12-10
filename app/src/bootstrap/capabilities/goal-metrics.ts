@@ -3,7 +3,7 @@
 
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
- * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.db-storage@1`).
+ * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.db-runway@1`, and `poly.db-storage@1` until its row is retired).
  * Scope: Composition only; no measurement logic lives here.
  * Invariants: Observations are scoped to this node's id and deploy environment; the HTTP route and core__goal_progress share one goal-progress reader.
  * Side-effects: none (factories only)
@@ -20,6 +20,7 @@ import { createMetricTools } from "@cogni/shared-ai-tools";
 import type { Sql } from "postgres";
 import type { MetricsQueryPort } from "@/ports";
 import { getNodeId } from "@/shared/config";
+import { createDbRunwayCalculator } from "./db-runway-calculator";
 import { createDbStorageCalculator } from "./db-storage-calculator";
 import { createMarketDeltaV2Calculator } from "./market-delta-calculator";
 import type { MarketDeltaAggregateReader } from "./market-delta-node-ai-reader";
@@ -32,7 +33,7 @@ export function createGoalMetrics(deps: {
   observationsSql: Sql;
   environment: string;
   log(event: object): void;
-  /** Read by `http.requests@1` and `poly.db-storage@1`; absent reads unknown (`prometheus:not_configured`). */
+  /** Read by `http.requests@1`, `poly.db-runway@1` and `poly.db-storage@1`; absent reads unknown (`prometheus:not_configured`). */
   metricsQuery?: MetricsQueryPort;
   /** Saved-rows reader behind `poly.market-delta@2`; absent leaves @2 unregistered. */
   marketDeltaReader?: MarketDeltaAggregateReader;
@@ -52,6 +53,13 @@ export function createGoalMetrics(deps: {
         : []),
       // This node's own `poly_db_*` gauges, read through the same port as
       // `http.requests@1`; absent series read unavailable (task.1791071027).
+      // `poly.db-runway@1` (days to a full volume) replaces `poly.db-storage@1`;
+      // the growth calculator stays until its row poly-db-growth-24h is retired.
+      createDbRunwayCalculator({
+        node: getNodeId(),
+        environment: deps.environment,
+        ...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
+      }),
       createDbStorageCalculator({
         node: getNodeId(),
         environment: deps.environment,
