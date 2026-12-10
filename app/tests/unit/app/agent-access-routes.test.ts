@@ -6,8 +6,8 @@
  * Purpose: Handler-level proof of the two routes that replaced Poly's own grant routes (migration 0093): the person's own table `/api/v1/agent-access/mine` (human
  *   plane) and the agent's ask `/api/v1/agent/access-requests` (AI plane).
  * Scope: The real route files and the real `@cogni/agent-grants/http` cores; session, container and the route wrapper are the only fakes.
- * Invariants: HUMAN_ROUTES_SESSION_ONLY (any Authorization header is 403 before a read), COOKIE_WRITES_ARE_SAME_ORIGIN, KIND_PICKS_THE_PLANE (a session gets 404 on
- *   the ask route), SELF_REQUEST_ONLY (the principal is the caller, never the body).
+ * Invariants: HUMAN_ROUTES_SESSION_ONLY (any Authorization header is 403 before a read), COOKIE_WRITES_ARE_SAME_ORIGIN (a session ask needs Poly's own Origin),
+ *   SELF_REQUEST_ONLY (the principal is the caller, never the body).
  * Side-effects: none
  * Links: src/app/api/v1/agent-access/mine/route.ts, src/app/api/v1/agent/access-requests/route.ts
  * @internal
@@ -139,12 +139,23 @@ describe("/api/v1/agent/access-requests (AI plane)", () => {
     expect(body.approvalUrl).toBe("https://poly.example/profile#agent-request=tok");
   });
 
-  it("answers a browser session with 404, as if the route did not exist for it", async () => {
-    const res = await askCreate(ask({}));
-    expect(res.status).toBe(404);
+  it("refuses a session ask without Poly's own Origin, before any write", async () => {
+    for (const headers of [{}, { origin: "https://evil.example" }]) {
+      const res = await askCreate(ask(headers));
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: "invalid_origin" });
+    }
     expect(io.requestAccess).not.toHaveBeenCalled();
+  });
+
+  it("lets a same-origin session ask for itself and list its own asks", async () => {
+    io.requestAccess.mockResolvedValue({ state: "pending", created: true, approvalPath: "/profile#agent-request=tok" });
+    io.listOwnAccess.mockResolvedValue([]);
+    const res = await askCreate(ask({ origin: "https://poly.example" }));
+    expect(res.status).toBeLessThan(300);
+    expect(io.requestAccess).toHaveBeenCalledWith({ principalUserId: "agent-fixture", scope: "account:read" });
     const list = await askList(new Request("https://poly.example/api/v1/agent/access-requests"));
-    expect(list.status).toBe(404);
-    expect(io.listOwnAccess).not.toHaveBeenCalled();
+    expect(list.status).toBeLessThan(300);
+    expect(io.listOwnAccess).toHaveBeenCalledWith("agent-fixture");
   });
 });

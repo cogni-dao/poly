@@ -33,7 +33,7 @@ import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/** A bearer is the only credential that reaches this plane; Poly's resolver reads the Authorization header first. */
+/** Poly's resolver reads the Authorization header first, so a bearer header marks the bearer plane. */
 const viaOf = (request: Request): "bearer" | "session" =>
   request.headers.get("authorization")?.toLowerCase().startsWith("bearer ")
     ? "bearer"
@@ -41,16 +41,28 @@ const viaOf = (request: Request): "bearer" | "session" =>
 
 export const POST = wrapRouteHandlerWithLogging(
   { routeId: "agent.access.requests.create", auth: { mode: "required", getSessionUser } },
-  async (ctx, request, sessionUser) =>
-    send(
+  async (ctx, request, sessionUser) => {
+    const via = viaOf(request);
+    let canonical: string | undefined;
+    try {
+      canonical = resolveAgentApprovalOrigin();
+    } catch {
+      // A missing or malformed configured origin fails closed.
+    }
+    // agent-grants 0.11.1 lets a session ask; a cookie write must come from Poly's own origin.
+    if (via === "session" && (!canonical || request.headers.get("origin") !== canonical)) {
+      return send({ status: 403, body: { error: "invalid_origin" }, headers: { "cache-control": "no-store" } });
+    }
+    return send(
       await accessRequestCreateHttp(httpDeps(ctx.log), {
-        via: viaOf(request),
+        via,
         principalUserId: sessionUser.id,
         body: await readJsonBody(request),
-        origin: resolveAgentApprovalOrigin(),
+        origin: canonical ?? resolveAgentApprovalOrigin(),
         authority: getContainer().agentAuthority,
       })
-    )
+    );
+  }
 );
 
 export const GET = wrapRouteHandlerWithLogging(
