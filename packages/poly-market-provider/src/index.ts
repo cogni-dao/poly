@@ -57,6 +57,7 @@ export {
   BELOW_MARKET_MIN_CODE,
   type MarketConstraintPlacement,
   type MarketConstraints,
+  type TopOfBook,
   type MarketCredentials,
   type MarketProviderConfig,
   type MarketProviderPort,

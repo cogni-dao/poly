@@ -5,6 +5,8 @@
  * Module: `@bootstrap/capabilities/db-storage-calculator`
  * Purpose: Node calculator `poly.db-storage@1`: how much Poly's database grew over the last 24 hours, read from the `poly_db_database_bytes` gauge the
  *   leader job publishes (task.1791071027). Diagnostic only; it is never a goal KPI and carries no work target.
+ *   Superseded by `poly.db-runway@1` (db-runway-calculator.ts, task.1791071052); kept registered only while the metric row `poly-db-growth-24h` reads it.
+ *   A later inbox retires that row, then a follow-up deletes this file.
  * Scope: Measurement only. Registered through `createGoalMetrics({ nodeCalculators })`; the metric definition row is a hub contribution, never code. The
  *   series is node-local (this node's own database), so the calculator lives here and not in `@cogni-dao/metrics` (metrics-oss-boundary).
  * Invariants:

@@ -74,6 +74,16 @@ export interface InstantQueryParams {
   query: string;
   /** Evaluation timestamp (optional, defaults to now) */
   time?: Date;
+  /**
+   * Caller cancellation (optional). The adapter combines it with its own
+   * timeout, so either one aborts the request and its body read.
+   */
+  signal?: AbortSignal;
+  /**
+   * Response body cap in bytes (optional). Enforced while streaming, before
+   * JSON decoding; an oversized body is cancelled and the query throws.
+   */
+  maxResponseBytes?: number;
 }
 
 /**

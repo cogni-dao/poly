@@ -1,0 +1,16 @@
+{
+ "wallet": "0x629c2844d5c0e36774a67fe10dcd43ca31a76c01",
+ "label": "CoffeeDespiser",
+ "trades": 500,
+ "span_days": 276.2,
+ "markets_picked": 1,
+ "markets_eligible": 0,
+ "rules": {
+  "take": {
+   "entered": 0
+  },
+  "rest": {
+   "entered": 0
+  }
+ }
+}
