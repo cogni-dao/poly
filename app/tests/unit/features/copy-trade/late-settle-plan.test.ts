@@ -96,6 +96,15 @@ describe("planLateSettle", () => {
 		expect(only([stale]).rows[0]?.reason).toBe("allocated");
 	});
 
+	it("refuses an unknowable review state", () => {
+		const fact = market("a").resultFact;
+		if (!fact) throw new Error("fixture");
+		expect(
+			only([market("a", { resultFact: { ...fact, pendingReview: null } })])
+				.rows[0],
+		).toMatchObject({ reason: "not_eligible", detail: "review_unknown" });
+	});
+
 	it("refuses a pending-review final and a winner mismatch", () => {
 		const fact = market("a").resultFact;
 		if (!fact) throw new Error("fixture");
@@ -216,7 +225,8 @@ describe("planLateSettle", () => {
 
 describe("translateSportsFinals", () => {
 	const observed = NOW;
-	function event(overrides: Record<string, unknown> = {}) {
+	type Ev = Parameters<typeof translateSportsFinals>[0][number];
+	function event(overrides: Partial<Ev> = {}): Ev {
 		return {
 			id: "1",
 			slug: "cbb-jax-sfl-2026-12-09",
@@ -224,7 +234,9 @@ describe("translateSportsFinals", () => {
 			ended: true,
 			period: "VFT",
 			score: "82-85",
+			startTime: "2026-12-10T00:30:00Z",
 			finishedTimestamp: "2026-12-10T02:31:55.115239Z",
+			sport: { sport: "cbb", tags: "1,101178,100639,101954" },
 			teams: [{ name: "Jacksonville Dolphins" }, { name: "South Florida Bulls" }],
 			markets: [
 				{
@@ -238,7 +250,8 @@ describe("translateSportsFinals", () => {
 					orderPriceMinTickSize: 0.001,
 					orderMinSize: 5,
 					feesEnabled: true,
-					feeSchedule: { takerOnly: true, rate: 0.05 },
+					feeSchedule: { takerOnly: true },
+					umaResolutionStatus: "proposed",
 				},
 			],
 			...overrides,
@@ -251,22 +264,83 @@ describe("translateSportsFinals", () => {
 		expect(c?.fact).toMatchObject({
 			winnerTokenId: "t-sfl",
 			winnerName: "South Florida Bulls",
+			sport: "cbb",
+			pendingReview: false,
 			publishedAtMs: Date.parse("2026-12-10T02:31:55.115239Z"),
 			observedAtMs: observed,
 		});
 		expect(c?.makerFeePerShare).toBe(0);
 	});
 
-	it("maps three-way team legs exactly and refuses the draw leg", () => {
+	it("maps the first-listed team when it has the higher score", () => {
+		const [c] = translateSportsFinals([event({ score: "85-82" })], observed);
+		expect(c?.fact).toMatchObject({
+			winnerTokenId: "t-jax",
+			winnerName: "Jacksonville Dolphins",
+		});
+		expect(c?.losingTokenId).toBe("t-sfl");
+	});
+
+	it("refuses a multi-day cricket draw shaped like cricshield-wea-tig (576-580)", () => {
+		const cricket = event({
+			slug: "cricshield-wea-tig-2026-11-22",
+			period: "FT",
+			score: "576-580",
+			sport: { sport: "cricshield", tags: "1,100639,517,102817" },
+			teams: [{ name: "Western Australia" }, { name: "Tasmania Tigers" }],
+			markets: [
+				{
+					conditionId: "0xcr",
+					question: "Will Tasmania Tigers win?",
+					groupItemTitle: "Tasmania Tigers",
+					sportsMarketType: "moneyline",
+					outcomes: '["Yes", "No"]',
+					clobTokenIds: '["tig-yes", "tig-no"]',
+					acceptingOrders: true,
+					closed: false,
+					umaResolutionStatus: "proposed",
+				},
+			],
+		});
+		expect(translateSportsFinals([cricket], observed)[0]).toMatchObject({
+			fact: null,
+			refusal: "sport_unsupported",
+		});
+	});
+
+	it("derives review state: dispute → true, no UMA status → null", () => {
+		const disputed = event();
+		(disputed.markets[0] as Record<string, unknown>).umaResolutionStatus =
+			"disputed";
+		expect(
+			translateSportsFinals([disputed], observed)[0]?.fact?.pendingReview,
+		).toBe(true);
+		const unknown = event();
+		delete (unknown.markets[0] as Record<string, unknown>).umaResolutionStatus;
+		expect(
+			translateSportsFinals([unknown], observed)[0]?.fact?.pendingReview,
+		).toBeNull();
+	});
+
+	it("maps three-way soccer team legs exactly, refuses the draw leg and possible extra time", () => {
 		const legs = event({
+			slug: "uel-hbs-juv-2026-12-10",
 			score: "1-5",
+			startTime: "2026-12-10T17:45:00Z",
+			finishedTimestamp: "2026-12-10T19:39:38Z",
+			sport: { sport: "uel", tags: "1,100639,101787,100350" },
 			teams: [{ name: "Hapoel" }, { name: "Juventus FC" }],
 			markets: [
 				["0xh", "Will Hapoel win on 2026-12-10?", "Hapoel", "h"],
-				["0xd", "Will Hapoel vs. Juventus FC end in a draw?", "Draw (Hapoel vs. Juventus FC)", "d"],
+				[
+					"0xd",
+					"Will Hapoel vs. Juventus FC end in a draw?",
+					"Draw (Hapoel vs. Juventus FC)",
+					"d",
+				],
 				["0xj", "Will Juventus FC win on 2026-12-10?", "Juventus FC", "j"],
 			].map(([conditionId, question, groupItemTitle, t]) => ({
-				conditionId,
+				conditionId: conditionId as string,
 				question,
 				groupItemTitle,
 				sportsMarketType: "moneyline",
@@ -278,11 +352,20 @@ describe("translateSportsFinals", () => {
 			})),
 		});
 		const out = translateSportsFinals([legs], observed);
-		expect(out.map((c) => [c.conditionId, c.fact?.winnerTokenId ?? c.refusal])).toEqual([
+		expect(
+			out.map((c) => [c.conditionId, c.fact?.winnerTokenId ?? c.refusal]),
+		).toEqual([
 			["0xh", "h-no"],
 			["0xd", "not_two_team_moneyline"],
 			["0xj", "j-yes"],
 		]);
+		const extraTime = translateSportsFinals(
+			[{ ...legs, finishedTimestamp: "2026-12-10T20:20:00Z" }],
+			observed,
+		);
+		expect(extraTime.every((c) => c.refusal === "possible_extra_time")).toBe(
+			true,
+		);
 	});
 
 	it("refuses not-final, draws, yes/no legs and unknown fee schedules", () => {
@@ -290,17 +373,20 @@ describe("translateSportsFinals", () => {
 			translateSportsFinals([event({ ended: false, period: "Q4" })], observed)[0],
 		).toMatchObject({ fact: null, refusal: "not_final" });
 		expect(
-			translateSportsFinals([event({ score: "1-1" })], observed)[0],
+			translateSportsFinals([event({ score: "70-70" })], observed)[0],
 		).toMatchObject({ fact: null, refusal: "draw" });
 		const yesNo = event();
 		(yesNo.markets[0] as Record<string, unknown>).outcomes = '["Yes", "No"]';
-		(yesNo.markets[0] as Record<string, unknown>).groupItemTitle = "Jacksonville";
+		(yesNo.markets[0] as Record<string, unknown>).groupItemTitle =
+			"Jacksonville";
 		expect(translateSportsFinals([yesNo], observed)[0]).toMatchObject({
 			fact: null,
 			refusal: "not_two_team_moneyline",
 		});
 		const noFee = event();
 		delete (noFee.markets[0] as Record<string, unknown>).feeSchedule;
-		expect(translateSportsFinals([noFee], observed)[0]?.makerFeePerShare).toBeNull();
+		expect(
+			translateSportsFinals([noFee], observed)[0]?.makerFeePerShare,
+		).toBeNull();
 	});
 });

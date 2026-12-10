@@ -11,7 +11,7 @@
  *   - OFFICIAL_FINAL_REQUIRED — every allocated (and would-allocate) row carries a
  *     fresh official-final result fact whose winner is the row's token. Book
  *     prices never qualify a market on their own.
- *   - UNKNOWN_IS_UNAVAILABLE — an unknown fee, tick, min size, book or forecast
+ *   - UNKNOWN_IS_UNAVAILABLE — an unknown review state, fee, tick, min size, book or forecast
  *     refuses the row (`invalid_facts`); it is never read as zero.
  *   - MAKER_ONLY — the limit is best ask minus one tick, strictly below the ask,
  *     so the bid never crosses. No taker path exists here.
@@ -44,8 +44,8 @@ export interface LateSettleResultFact {
 	readonly gameId: string;
 	readonly winnerTokenId: string;
 	readonly status: "final";
-	/** Review, protest or overtime pending at the source. Any true refuses. */
-	readonly pendingReview: boolean;
+	/** Review/protest pending at the source; null = unknowable. Only false allows. */
+	readonly pendingReview: boolean | null;
 	/** When the source announced the final (ms epoch). */
 	readonly publishedAtMs: number;
 	/** When the runtime last observed the final at the source (ms epoch). */
@@ -208,8 +208,12 @@ function screen(
 	// market is always refused, whatever its price.
 	const fact = c.resultFact;
 	if (fact === null) return refused(c, "not_eligible", "no_official_final");
-	if (fact.status !== "final" || fact.pendingReview) {
-		return refused(c, "not_eligible", "final_not_cleared");
+	if (fact.status !== "final" || fact.pendingReview !== false) {
+		return refused(
+			c,
+			"not_eligible",
+			fact.pendingReview === null ? "review_unknown" : "final_not_cleared",
+		);
 	}
 	if (fact.winnerTokenId !== c.winningTokenId) {
 		return refused(c, "invalid_facts", "winner_token_mismatch");

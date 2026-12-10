@@ -2442,6 +2442,18 @@ function createContainer(): Container {
 				);
 				return;
 			}
+			const lateSettleRevision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+			if (!lateSettleRevision) {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
+						phase: "skipped",
+						reason: "implementation_revision_missing",
+					},
+					"late-settle scan skipped — no build SHA for algorithm lineage",
+				);
+				return;
+			}
 			const { PolymarketSportsResultsClient } = await import(
 				"@cogni/poly-market-provider/adapters/polymarket"
 			);
@@ -2449,8 +2461,7 @@ function createContainer(): Container {
 				client: new PolymarketSportsResultsClient(),
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-				implementationRevision:
-					env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA ?? "unknown",
+				implementationRevision: lateSettleRevision,
 			});
 			// task.5016 — leadership was lost while this boot was in flight.
 			if (epoch !== _jobsEpoch) {
