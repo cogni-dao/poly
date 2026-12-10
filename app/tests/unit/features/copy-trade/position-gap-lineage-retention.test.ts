@@ -17,6 +17,9 @@
  *   - DEADLINE_STOPS_TICK: a tick past its deadline stops and reports `hit_deadline`.
  *   - UNIT_FAILURE_IS_CONTAINED: a failed target does not stop other targets; 23503 is a skip.
  *   - DRY_RUN_DELETES_NOTHING: dry_run never calls a prune method and logs the numbers.
+ *   - BACKLOG_AGE: a delete tick reports the oldest hour it deleted a snapshot from, and the job
+ *     sets `poly_db_retention_oldest_deleted_hour_seconds` from it; a tick with no snapshot
+ *     delete and every dry-run tick leave the gauge unset (task.1791071055).
  * Side-effects: none
  * Links: src/features/copy-trade/position-gap-lineage-retention.ts,
  *   src/bootstrap/jobs/position-gap-lineage-retention.job.ts, task.1791071028
@@ -31,6 +34,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	LINEAGE_RETENTION_FIRST_RUN_DELAY_MS,
 	LINEAGE_RETENTION_POLL_MS,
+	publishRetentionBacklogAge,
 	startPositionGapLineageRetentionJob,
 } from "@/bootstrap/jobs/position-gap-lineage-retention.job";
 import {
@@ -43,6 +47,7 @@ import {
 	LINEAGE_RETENTION_HOURS,
 	type LineageRetentionStore,
 	pruneRunsStatement,
+	type SampleHourStep,
 	sampleHourPlanStatement,
 	sampleHourRunsStatement,
 	sampleHourSnapshotsStatement,
@@ -61,6 +66,7 @@ import {
 	SNAPSHOTS_PER_TICK,
 } from "@/features/copy-trade/position-gap-lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { polyDbRetentionOldestDeletedHourSeconds } from "@/shared/observability/server/metrics";
 import {
 	DRY_RUN_REFRESH_MS,
 	DRY_RUN_WINDOW_ROWS,
@@ -78,6 +84,9 @@ const render = (statement: Parameters<PgDialect["sqlToQuery"]>[0]) => {
 const noYield = async () => undefined;
 const T1 = { billingAccountId: "acct-a", targetId: "t1" };
 const T2 = { billingAccountId: "acct-a", targetId: "t2" };
+const HOUR_MS = 60 * 60 * 1000;
+/** A fixed UTC hour start the fake store reports for every batch. */
+const FAKE_HOUR_MS = Date.UTC(2026, 11, 1, 0);
 
 interface FakeStoreOptions {
 	missing?: string[];
@@ -132,6 +141,7 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			if (skipHour) {
 				return {
 					hourStart: `hour-${after}`,
+					hourStartMs: FAKE_HOUR_MS,
 					snapshots: 0,
 					snapshotBytes: 0,
 					runs: 0,
@@ -144,6 +154,7 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			const empty = rows === 0;
 			return {
 				hourStart: empty ? null : `hour-${after}`,
+				hourStartMs: empty ? null : FAKE_HOUR_MS,
 				snapshots: rows,
 				snapshotBytes: rows * 1_000_000,
 				runs: 0,
@@ -189,6 +200,10 @@ function fakeStore(options: FakeStoreOptions = {}) {
 		async maxWalSize() {
 			calls.push("maxWalSize");
 			return "1GB";
+		},
+		async currentDatabase() {
+			calls.push("currentDatabase");
+			return "poly";
 		},
 	};
 	return { store, calls, afters };
@@ -400,6 +415,129 @@ describe("store statement timeout", () => {
 		expect(executed[0]).toBe("SET LOCAL statement_timeout = 5000");
 		// One transaction holds the whole hour batch, so it opens with one SET LOCAL.
 		expect(executed.filter((e) => e.startsWith("SET LOCAL")).length).toBe(2);
+	});
+});
+
+describe("store hour edge", () => {
+	it("reads the hour start as epoch milliseconds beside its text", async () => {
+		const hourMs = Date.UTC(2026, 10, 30, 7);
+		const db = {
+			transaction: async (
+				cb: (tx: { execute: (s: unknown) => Promise<unknown> }) => Promise<unknown>,
+			) =>
+				cb({
+					execute: async (statement: unknown) => {
+						const text = render(statement as Parameters<typeof render>[0]).sql;
+						if (text.includes("hour_start_ms")) {
+							// node-postgres may hand float8 back as text; the store parses it.
+							return [
+								{ hour_start: "2026-11-30 07:00:00+00", hour_start_ms: String(hourMs) },
+							];
+						}
+						if (text.includes("AS edge")) return [{ edge: "2026-11-30 07:59:59.999999+00" }];
+						return [];
+					},
+				}),
+		} as unknown as Database;
+		const step = await createLineageRetentionStore(db).pruneSampleHour(
+			"acct-a",
+			"-infinity",
+			10,
+		);
+		expect(step.hourStart).toBe("2026-11-30 07:00:00+00");
+		expect(step.hourStartMs).toBe(hourMs);
+	});
+});
+
+describe("backlog age (task.1791071055)", () => {
+	const H0 = Date.UTC(2026, 10, 20, 3);
+	const H1 = H0 + 5 * HOUR_MS;
+	const H2 = H0 + 9 * HOUR_MS;
+	const step = (
+		hourStartMs: number | null,
+		snapshots: number,
+		runs = 0,
+	): SampleHourStep => ({
+		hourStart: hourStartMs === null ? null : new Date(hourStartMs).toISOString(),
+		hourStartMs,
+		snapshots,
+		snapshotBytes: snapshots * 1_000_000,
+		runs,
+		samples: 0,
+		done: true,
+		nextAfter: hourStartMs === null ? "end" : `after-${hourStartMs}`,
+	});
+
+	beforeEach(() => {
+		polyDbRetentionOldestDeletedHourSeconds.reset();
+	});
+
+	/** Two accounts with scripted hour batches; acct-a's oldest hour deletes only runs. */
+	function scriptedStore() {
+		const { store } = fakeStore({ accounts: ["acct-a", "acct-b"] });
+		const script: Record<string, SampleHourStep[]> = {
+			"acct-a": [step(H0, 0, 3), step(H2, 5)],
+			"acct-b": [step(H1, 4)],
+		};
+		store.pruneSampleHour = async (account) => script[account]?.shift() ?? step(null, 0);
+		return store;
+	}
+
+	async function gaugeValues() {
+		return (await polyDbRetentionOldestDeletedHourSeconds.get()).values;
+	}
+
+	it("reports the oldest hour a snapshot was deleted from, logs it, and the job sets the gauge from it", async () => {
+		const { logger, records } = fakeLogger();
+		const result = await runPositionGapLineageRetentionTick({
+			store: scriptedStore(),
+			mode: "delete",
+			logger,
+			yieldToEventLoop: noYield,
+		});
+		// H0 deleted runs only, so the oldest snapshot-deleting hour is acct-b's H1, not acct-a's H2.
+		expect(result.snapshotsDeleted).toBe(9);
+		expect(result.oldestDeletedHourStartMs).toBe(H1);
+		const pruned = records.find((r) => r.obj.event === "poly.db_retention.pruned");
+		expect(pruned?.obj.oldest_deleted_hour).toBe(new Date(H1).toISOString());
+
+		expect(publishRetentionBacklogAge(result, "poly", H1 + 49 * HOUR_MS)).toBe(true);
+		expect(await gaugeValues()).toEqual([
+			expect.objectContaining({ labels: { database: "poly" }, value: 49 * 3600 }),
+		]);
+	});
+
+	it("a tick that deletes no snapshot leaves the gauge unset", async () => {
+		const { store } = fakeStore({ runBacklog: { t1: 7 } });
+		const { logger, records } = fakeLogger();
+		const result = await runPositionGapLineageRetentionTick({
+			store,
+			mode: "delete",
+			logger,
+			yieldToEventLoop: noYield,
+		});
+		expect(result.runsDeleted).toBe(7);
+		expect(result.oldestDeletedHourStartMs).toBeNull();
+		const pruned = records.find((r) => r.obj.event === "poly.db_retention.pruned");
+		expect(pruned?.obj.oldest_deleted_hour).toBeNull();
+		expect(publishRetentionBacklogAge(result, "poly", Date.now())).toBe(false);
+		expect(await gaugeValues()).toEqual([]);
+	});
+
+	it("dry_run never sets the gauge", async () => {
+		const { store, calls } = fakeStore({ snapshotBacklog: { "acct-a": 120 } });
+		const result = await pruneUnreferencedPositionGapLineage({ store, mode: "dry_run" });
+		expect(calls.some((c) => c.startsWith("prune"))).toBe(false);
+		expect(result.oldestDeletedHourStartMs).toBeNull();
+		// Even a forged value is ignored outside delete mode.
+		expect(
+			publishRetentionBacklogAge(
+				{ mode: "dry_run", oldestDeletedHourStartMs: H0 },
+				"poly",
+				Date.now(),
+			),
+		).toBe(false);
+		expect(await gaugeValues()).toEqual([]);
 	});
 });
 

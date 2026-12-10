@@ -43,6 +43,11 @@
  *   - BYTES_FIRST: a delete tick lists accounts and runs the snapshot hour batches first (at most
  *     75% of the 20s deadline), then discovers run targets and runs the null-snapshot run pass
  *     with the time left, so a slow database cannot starve the snapshot deletes (bug.5107).
+ *   - BACKLOG_AGE: a delete tick returns `oldestDeletedHourStartMs`, the start of the oldest UTC
+ *     hour (from `sampleHourEdgeStatement`) from which it deleted at least one snapshot; null when
+ *     it deleted none, and always null in `dry_run`. The job turns it into the gauge
+ *     `poly_db_retention_oldest_deleted_hour_seconds`; `poly.db_retention.pruned` logs it as
+ *     `oldest_deleted_hour` (task.1791071055).
  *   - DELETE_RECHECKS_IN_STATEMENT: every delete statement re-checks the full NOT EXISTS
  *     predicate on the row it deletes, in the same statement as the candidate scan. That sees
  *     references committed before the statement began; a fill or decision committed during it
@@ -56,7 +61,7 @@
  *     stored bytes by `algorithm_id` x `input_contract_version` (bug.5103).
  * Side-effects: Postgres DELETE (delete mode) / SELECT (dry_run) through the injected service
  *   database; log events.
- * Links: task.1791071028, story.5034, bug.5540,
+ * Links: task.1791071028, task.1791071055, story.5034, bug.5540,
  *   https://poly.cognidao.org/knowledge/poly-storage-retention
  * @internal
  */
@@ -282,16 +287,23 @@ export function snapshotIsUnreferenced(
  */
 const SAMPLE_CUTOFF = sql`now() - make_interval(days => ${SAMPLE_DAYS}::int)`;
 
-/** The UTC hour of the oldest aged snapshot after `after` (timestamptz text), or no row. */
+/**
+ * The UTC hour of the oldest aged snapshot after `after`, as timestamptz text and as epoch
+ * milliseconds (`hour_start_ms`, for the backlog-age gauge), or nulls when none.
+ */
 export function sampleHourEdgeStatement(
 	billingAccountId: string,
 	after: string,
 ): SQL {
-	return sql`SELECT (date_trunc('hour', min(s.created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::text AS hour_start
-    FROM poly_algorithm_input_snapshots s
-    WHERE s.billing_account_id = ${billingAccountId}
-      AND s.created_at > ${after}::timestamptz
-      AND s.created_at < ${cutoff}`;
+	return sql`SELECT e.hour_start::text AS hour_start,
+      (extract(epoch FROM e.hour_start) * 1000)::float8 AS hour_start_ms
+    FROM (
+      SELECT date_trunc('hour', min(s.created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS hour_start
+      FROM poly_algorithm_input_snapshots s
+      WHERE s.billing_account_id = ${billingAccountId}
+        AND s.created_at > ${after}::timestamptz
+        AND s.created_at < ${cutoff}
+    ) e`;
 }
 
 /**
@@ -631,6 +643,8 @@ export type { RunTarget } from "./position-gap-lineage-dry-run";
 export interface SampleHourStep {
 	/** Null when the account has no aged snapshot after the cursor. */
 	hourStart: string | null;
+	/** `hourStart` as epoch milliseconds; null with it. */
+	hourStartMs: number | null;
 	/** Snapshots deleted in this batch. */
 	snapshots: number;
 	snapshotBytes: number;
@@ -663,6 +677,8 @@ export interface LineageRetentionStore extends DryRunStore {
 	): Promise<SampleHourStep>;
 	/** `SHOW max_wal_size`: the WAL bound a tick's deletes must stay under. */
 	maxWalSize(): Promise<string>;
+	/** `current_database()`: the `database` label of the backlog-age gauge. */
+	currentDatabase(): Promise<string>;
 }
 
 function rowsOf(result: unknown): Array<Record<string, unknown>> {
@@ -730,6 +746,7 @@ export function createLineageRetentionStore(
 				if (hourStart === null) {
 					return {
 						hourStart: null,
+						hourStartMs: null,
 						snapshots: 0,
 						snapshotBytes: 0,
 						runs: 0,
@@ -783,8 +800,10 @@ export function createLineageRetentionStore(
 						sql`SELECT LEAST(${hourStart}::timestamptz + interval '1 hour' - interval '1 microsecond', ${cutoff})::text AS edge`,
 					),
 				)[0]?.edge;
+				const hourStartMs = Number(edge?.hour_start_ms);
 				return {
 					hourStart,
+					hourStartMs: Number.isFinite(hourStartMs) ? hourStartMs : null,
 					snapshots: snaps.rows,
 					snapshotBytes: snaps.bytes,
 					runs,
@@ -857,6 +876,14 @@ export function createLineageRetentionStore(
 			const [row] = await run(maxWalSizeStatement());
 			return String(row?.max_wal_size ?? "unknown");
 		},
+		async currentDatabase() {
+			const [row] = await run(sql`SELECT current_database()::text AS database`);
+			const database = row?.database;
+			if (typeof database !== "string" || database.length === 0) {
+				throw new Error("current_database missing");
+			}
+			return database;
+		},
 	};
 }
 
@@ -871,6 +898,11 @@ export interface LineageRetentionResult {
 	runsDeleted: number;
 	snapshotsDeleted: number;
 	snapshotBytesDeleted: number;
+	/**
+	 * Delete mode only: epoch ms of the start of the oldest UTC hour from which this tick
+	 * deleted at least one snapshot; null when it deleted none (task.1791071055).
+	 */
+	oldestDeletedHourStartMs: number | null;
 	/** Statements that deleted at least one row. */
 	batches: number;
 	/** Replay samples kept in the hours this tick walked. */
@@ -975,6 +1007,7 @@ export async function pruneUnreferencedPositionGapLineage(
 		runsDeleted: 0,
 		snapshotsDeleted: 0,
 		snapshotBytesDeleted: 0,
+		oldestDeletedHourStartMs: null,
 		batches: 0,
 		samplesSeen: 0,
 		sampleHoursSkipped: 0,
@@ -1118,6 +1151,15 @@ export async function pruneUnreferencedPositionGapLineage(
 					result.batches += 1;
 					snapshotsLeft -= got.snapshots;
 					await yieldToEventLoop();
+				}
+				// The backlog age counts hours that lost a snapshot; a runs-only batch does not count.
+				if (
+					got.snapshots > 0 &&
+					got.hourStartMs !== null &&
+					(result.oldestDeletedHourStartMs === null ||
+						got.hourStartMs < result.oldestDeletedHourStartMs)
+				) {
+					result.oldestDeletedHourStartMs = got.hourStartMs;
 				}
 				cursors.positions.set(account, got.nextAfter);
 				// An hour with more to delete, or more hours after it, keeps the account active.
@@ -1264,6 +1306,10 @@ export async function runPositionGapLineageRetentionTick(
 				runs_deleted: result.runsDeleted,
 				snapshots_deleted: result.snapshotsDeleted,
 				snapshot_bytes_deleted: result.snapshotBytesDeleted,
+				oldest_deleted_hour:
+					result.oldestDeletedHourStartMs === null
+						? null
+						: new Date(result.oldestDeletedHourStartMs).toISOString(),
 				samples_seen: result.samplesSeen,
 				hours_skipped: result.sampleHoursSkipped,
 				batches: result.batches,

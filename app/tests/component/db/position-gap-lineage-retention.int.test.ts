@@ -702,6 +702,12 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			for (;;) {
 				const step = await store.pruneSampleHour(sAccount, after, 50);
 				if (step.hourStart === null || guard++ > 20) break;
+				// task.1791071055: the epoch value is the same instant as the text, on a whole UTC hour.
+				expect(step.hourStartMs).not.toBeNull();
+				expect(step.hourStartMs).toBe(
+					Date.parse(step.hourStart.replace(" ", "T").replace(/([+-]\d\d)$/, "$1:00")),
+				);
+				expect((step.hourStartMs ?? 0) % (60 * 60 * 1000)).toBe(0);
 				after = step.nextAfter;
 			}
 			const left = new Set(

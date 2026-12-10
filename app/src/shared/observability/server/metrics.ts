@@ -286,6 +286,14 @@ export const polyDbRelationLastVacuumSeconds = getOrCreateGauge(
   ["database", "relation", "part"] as const
 );
 
+// task.1791071055: retention backlog age. Set by the retention job leader after a delete tick that deleted a
+// snapshot; a tick that deleted none leaves it, and a pod that never deleted exports no series.
+export const polyDbRetentionOldestDeletedHourSeconds = getOrCreateGauge(
+  "poly_db_retention_oldest_deleted_hour_seconds",
+  "Seconds from the start of the oldest UTC hour the last snapshot-deleting retention tick deleted from, to that tick's end; above 7 days means retention is behind",
+  ["database"] as const
+);
+
 // =============================================================================
 // BYO-AI Auth Metrics (alertable — critical auth path)
 // =============================================================================
