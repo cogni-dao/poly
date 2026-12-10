@@ -1,0 +1,32 @@
+{
+ "item": "https://poly.cognidao.org/work/items/spike.5010",
+ "question": "Does maker-only make more money than paying the taker fee? 7-day RN1 BUY replay, 2026-12-03..09, read 2026-12-10.",
+ "sources": [
+  "https://data-api.polymarket.com/v2/trades (user=RN1 0x2005d16a84ceefa912d4e380cd32e7ff827875ea, taker_only=false; condition=<id>, taker_only=true)",
+  "https://clob.polymarket.com/markets/{conditionId}",
+  "https://clob.polymarket.com/clob-markets/{conditionId} fd.r",
+  "https://data-api.polymarket.com/v2/activity (flagship 0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296)"
+ ],
+ "data_note": "data.tar.gz: rn1_trades.json trimmed to used fields; mk/<conditionId>.json market meta, fee and taker prints trimmed to +/-600 s of each copied bid (p50, p75, p90); copied*.json and rows_ttl120*.json are derived outputs.",
+ "reproduce": [
+  "tar -xzf data.tar.gz",
+  "python3 -I select.py",
+  "python3 -I analyze.py",
+  "CAT=1 python3 -I stats.py",
+  "NOFALLBACK=1 python3 -I stats.py",
+  "PCT_USD=3253 COPIED=data/copied_p75.json python3 -I select.py && COPIED=data/copied_p75.json TAG=_p75 python3 -I analyze.py && TAG=_p75 python3 -I stats.py",
+  "PCT_USD=8855 COPIED=data/copied_p90.json python3 -I select.py && COPIED=data/copied_p90.json TAG=_p90 python3 -I analyze.py && TAG=_p90 python3 -I stats.py"
+ ],
+ "refetch": [
+  "python3 -I fetch_rn1.py 0x2005d16a84ceefa912d4e380cd32e7ff827875ea 1796256000 1796860800 rn1_trades.json",
+  "python3 -I fetch_markets.py data/copied.json 6"
+ ],
+ "sha256": {
+  "analyze.py": "c43758ce19d7674c2fb073d7f1219ca63f7624627a32421465cebc69738fa18e",
+  "data.tar.gz": "b680c38757980e7d2d7c34b727d7286ad9f0d65b010f71c7712f2fd25859ae85",
+  "fetch_markets.py": "9dfb030b5f824b4e13c8a935b96f9ba87ef71529cf9b08b84b850a503e7e461b",
+  "fetch_rn1.py": "b4fe89d49cb54bd146eefb29bef942158966d0be7fa2b6bc5710b8492fee069d",
+  "select.py": "7eea496d55b1de806ff7a5452a4a830bd0207bdadfc7cac38ef590abbe4c1204",
+  "stats.py": "331351f805885660fcb793b803e18b4ab353e08c6ce1bc94c43555bf27545cab"
+ }
+}
