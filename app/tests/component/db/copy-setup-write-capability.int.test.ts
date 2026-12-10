@@ -32,7 +32,7 @@ import {
   seedAccountGrant,
 } from "@tests/_fixtures/db/account-grants";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { NextRequest } from "next/server";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -181,6 +181,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
   const agentOnB = principal("Agent: write + read on B");
   const paperAgent = principal("Agent: write + read on P");
   const stranger = principal("Agent: no grant");
+  const expiredAgent = principal("Agent: expired write grant on A");
   const agentOwnAccount = randomUUID();
 
   const humanTargetA = randomUUID();
@@ -201,6 +202,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       agentOnB,
       paperAgent,
       stranger,
+      expiredAgent,
     ];
     await seedDb.insert(users).values(
       everyone.map((entry) => ({
@@ -292,6 +294,16 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     await grant(agentOnB, ownerB, "account:read");
     await grant(paperAgent, ownerP, "poly.account:write");
     await grant(paperAgent, ownerP, "account:read");
+    // A grant that carried an end date which has passed (the package keeps the expired state for a row with an end).
+    await seedAccountGrant(seedDb, {
+      principalId: expiredAgent.userId,
+      accountId: ownerA.billingAccountId,
+      approvedBy: ownerA.userId,
+      scope: "poly.account:write",
+      grantedAt: new Date(Date.now() - 2 * 86_400_000),
+      expiresAt: new Date(Date.now() - 86_400_000),
+    });
+    await grant(expiredAgent, ownerA, "account:read");
 
     // A human-created target on A: read-only to every agent.
     await seedDb.insert(polyCopyTradeTargets).values({
@@ -399,6 +411,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     const cases: Array<[string, string, string]> = [
       ["no grant", stranger.userId, ownerA.billingAccountId],
       ["revoked write grant", revokedAgent.userId, ownerA.billingAccountId],
+      ["expired write grant", expiredAgent.userId, ownerA.billingAccountId],
       ["wrong scope (account:read only)", readOnlyAgent.userId, ownerA.billingAccountId],
       ["wrong account (granted on B, writes A)", agentOnB.userId, ownerA.billingAccountId],
       ["wrong account (granted on A, writes B)", agent.userId, ownerB.billingAccountId],
@@ -570,19 +583,161 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect(owner.body.target.mirror_filter_percentile).toBe(85);
   });
 
-  it("refuses an agent row above the ceiling at the database too (RLS WITH CHECK backstop)", async () => {
-    await expect(
+  it("refuses an agent row above the ceiling or with an unbounded sizing kind at the database too (RLS WITH CHECK), and admits $5.00", async () => {
+    const directInsert = (
+      mirrorMaxUsdcPerTrade: string,
+      sizingPolicyKind: string,
+    ) =>
       withTenantScope(getAppDb(), userActor(toUserId(agent.userId)), async (tx) =>
-        tx.insert(polyCopyTradeTargets).values({
-          billingAccountId: ownerA.billingAccountId,
-          createdByUserId: ownerA.userId,
-          targetWallet: wallet(),
-          mirrorMaxUsdcPerTrade: "6.00",
-          createdViaGrantId: agentWriteGrantA,
-          agentLeaseExpiresAt: new Date(Date.now() + 60_000),
-        }),
+        tx
+          .insert(polyCopyTradeTargets)
+          .values({
+            billingAccountId: ownerA.billingAccountId,
+            createdByUserId: ownerA.userId,
+            targetWallet: wallet(),
+            mirrorMaxUsdcPerTrade,
+            sizingPolicyKind,
+            createdViaGrantId: agentWriteGrantA,
+            agentLeaseExpiresAt: new Date(Date.now() + 60_000),
+          })
+          .returning({ id: polyCopyTradeTargets.id }),
+      );
+    // Valid control: exactly the ceiling, a bounded kind.
+    expect(await directInsert("5.00", "min_bet")).toHaveLength(1);
+    await expect(directInsert("6.00", "min_bet")).rejects.toThrow();
+    await expect(directInsert("1.00", "mirror_fill_exact")).rejects.toThrow();
+    await expect(directInsert("1.00", "position_gap")).rejects.toThrow();
+  });
+
+  it("refuses every sizing kind the ceiling does not bound (400) on both routes, beside each allowed kind", async () => {
+    for (const kind of ["auto", "min_bet", "target_percentile_scaled"]) {
+      const allowed = await apply(agent.userId, {
+        billing_account_id: ownerA.billingAccountId,
+        target_wallet: wallet(),
+        action: "set",
+        sizing_policy_kind: kind,
+        mirror_max_usdc_per_trade: 1,
+      });
+      expect([kind, allowed.status]).toEqual([kind, 200]);
+    }
+    const mine = await apply(agent.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: wallet(),
+      action: "set",
+      sizing_policy_kind: "min_bet",
+      mirror_max_usdc_per_trade: 1,
+    });
+    expect(mine.status).toBe(200);
+    for (const kind of ["mirror_fill_exact", "position_gap"]) {
+      const created = await apply(agent.userId, {
+        billing_account_id: ownerA.billingAccountId,
+        target_wallet: wallet(),
+        action: "set",
+        sizing_policy_kind: kind,
+        mirror_max_usdc_per_trade: 1,
+      });
+      expect([kind, created.status, created.body.code]).toEqual([
+        kind,
+        400,
+        "sizing_kind_not_allowed",
+      ]);
+      const viaOld = await patchOld(agent.userId, mine.body.target.target_id, {
+        sizing_policy_kind: kind,
+        expected_mirror_activated_at: mine.body.target.mirror_activated_at,
+        mirror_filter_percentile: 75,
+        mirror_max_usdc_per_trade: 1,
+        mirror_capital_budget_usdc: 1,
+      });
+      expect([kind, viaOld.status, viaOld.body.code]).toEqual([
+        kind,
+        400,
+        "sizing_kind_not_allowed",
+      ]);
+    }
+    expect((await targetRow(mine.body.target.target_id))?.sizingPolicyKind).toBe(
+      "min_bet",
+    );
+  });
+
+  it("lets the owner take over an agent row (lease and grant cleared) and retire one past its lease on create", async () => {
+    const created = await apply(agent.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: wallet(),
+      action: "set",
+      mirror_max_usdc_per_trade: 1,
+    });
+    expect(created.status).toBe(200);
+    const owner = await patchOld(ownerA.userId, created.body.target.target_id, {
+      sizing_policy_kind: "min_bet",
+      expected_mirror_activated_at: created.body.target.mirror_activated_at,
+      mirror_filter_percentile: 75,
+      mirror_max_usdc_per_trade: 1,
+    });
+    expect(owner.status).toBe(200);
+    const takenOver = await targetRow(created.body.target.target_id);
+    expect(takenOver?.createdViaGrantId).toBeNull();
+    expect(takenOver?.agentLeaseExpiresAt).toBeNull();
+
+    // An agent row past its lease: the owner's legacy create retires it and adds its own row.
+    const expiredWallet = wallet();
+    const expired = await apply(agent.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: expiredWallet,
+      action: "set",
+      mirror_max_usdc_per_trade: 1,
+    });
+    expect(expired.status).toBe(200);
+    await getSeedDb()
+      .update(polyCopyTradeTargets)
+      .set({ agentLeaseExpiresAt: new Date(Date.now() - 1000) })
+      .where(eq(polyCopyTradeTargets.id, expired.body.target.target_id));
+    as(ownerA.userId);
+    const recreated = await createTargetRoute(
+      json(
+        { target_wallet: expiredWallet },
+        "POST",
+        "http://localhost:3000/api/v1/poly/copy-trade/targets",
       ),
-    ).rejects.toThrow();
+    );
+    expect(recreated.status).toBe(201);
+    const recreatedBody = (await recreated.json()) as ResponseBody;
+    expect(recreatedBody.target.target_id).not.toBe(expired.body.target.target_id);
+    expect((await targetRow(expired.body.target.target_id))?.disabledAt).not.toBeNull();
+    const fresh = await targetRow(recreatedBody.target.target_id);
+    expect(fresh?.createdViaGrantId).toBeNull();
+    expect(fresh?.agentLeaseExpiresAt).toBeNull();
+  });
+
+  it("serializes the active-target cap: two concurrent creates at four leave exactly five", async () => {
+    for (let n = 0; n < 4; n += 1) {
+      const created = await apply(agent.userId, {
+        billing_account_id: ownerA.billingAccountId,
+        target_wallet: wallet(),
+        action: "set",
+        mirror_max_usdc_per_trade: 1,
+      });
+      expect(created.status).toBe(200);
+    }
+    // One principal for both calls, so the shared principal mock cannot swap them.
+    as(agent.userId);
+    const race = await Promise.all(
+      [wallet(), wallet()].map(async (targetWallet) => {
+        const res = await applyCopySetupRoute(
+          json(
+            {
+              billing_account_id: ownerA.billingAccountId,
+              target_wallet: targetWallet,
+              action: "set",
+              mirror_max_usdc_per_trade: 1,
+            },
+            "POST",
+            "http://localhost:3000/api/v1/poly/account/copy-setup",
+          ),
+        );
+        return res.status;
+      }),
+    );
+    expect([...race].sort()).toEqual([200, 409]);
   });
 
   it("gives a granted bearer the same outcome on the old PATCH and DELETE routes as on the new route", async () => {
@@ -701,7 +856,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       ).toContain("disabled");
     }
 
-    // The old create cannot pick an account for a delegate (it owns one and holds a grant on another): it must name one on the new route.
+    // The old create fails closed when a delegate (it owns one account and holds a grant on another) names no account...
     as(agent.userId);
     const oldCreate = await createTargetRoute(
       json(
@@ -711,6 +866,30 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       ),
     );
     expect(oldCreate.status).toBe(400);
+    // ...and, naming it, gets the same guarded, leased, audited create as the new route (SAME_DOOR).
+    as(agent.userId);
+    const namedCreate = await createTargetRoute(
+      json(
+        { target_wallet: wallet(), billing_account_id: ownerA.billingAccountId },
+        "POST",
+        "http://localhost:3000/api/v1/poly/copy-trade/targets",
+      ),
+    );
+    expect(namedCreate.status).toBe(201);
+    const namedBody = (await namedCreate.json()) as ResponseBody;
+    const namedRow = await targetRow(namedBody.target.target_id);
+    expect(namedRow?.createdViaGrantId).toBe(agentWriteGrantA);
+    expect(namedRow?.agentLeaseExpiresAt).not.toBeNull();
+    expect(await auditFor(namedBody.target.target_id)).toHaveLength(1);
+    as(agent.userId);
+    const namedOther = await createTargetRoute(
+      json(
+        { target_wallet: wallet(), billing_account_id: ownerB.billingAccountId },
+        "POST",
+        "http://localhost:3000/api/v1/poly/copy-trade/targets",
+      ),
+    );
+    expect([namedOther.status, await namedOther.json()]).toEqual([404, NOT_FOUND]);
   });
 
   it("holds at most 5 active agent targets per account (409 on the sixth)", async () => {
@@ -749,6 +928,19 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       mirror_max_usdc_per_trade: 6,
     });
     expect(over.status).toBe(400);
+    const updated = await apply(paperAgent.userId, {
+      billing_account_id: ownerP.billingAccountId,
+      target_wallet: created.body.target.target_wallet,
+      action: "set",
+      mirror_max_usdc_per_trade: 3,
+      expected_mirror_activated_at: created.body.target.mirror_activated_at,
+    });
+    expect([updated.status, updated.body.outcome]).toEqual([200, "updated"]);
+    const disabled = await deleteOld(paperAgent.userId, created.body.target.target_id);
+    expect([disabled.status, disabled.body]).toEqual([200, { deleted: true }]);
+    expect(
+      (await auditFor(created.body.target.target_id)).map((row) => row.outcome).sort(),
+    ).toEqual(["created", "disabled", "updated"]);
   });
 
   it("keeps the audit append-only: UPDATE and DELETE raise even for the service role", async () => {
@@ -775,5 +967,38 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
         .delete(polyCopySetupAudit)
         .where(eq(polyCopySetupAudit.id, row.id)),
     ).rejects.toThrow();
+    await expect(
+      getSeedDb().execute(sql`TRUNCATE poly_copy_setup_audit`),
+    ).rejects.toThrow();
+    await expect(
+      getAppDb().execute(sql`TRUNCATE poly_copy_setup_audit`),
+    ).rejects.toThrow();
+  });
+
+  it("grants the app role INSERT and SELECT on the audit and nobody UPDATE, DELETE or TRUNCATE", async () => {
+    const privileges = sql`
+      SELECT has_table_privilege(current_user, 'poly_copy_setup_audit', 'INSERT') AS can_insert,
+             has_table_privilege(current_user, 'poly_copy_setup_audit', 'SELECT') AS can_select,
+             has_table_privilege(current_user, 'poly_copy_setup_audit', 'UPDATE') AS can_update,
+             has_table_privilege(current_user, 'poly_copy_setup_audit', 'DELETE') AS can_delete,
+             has_table_privilege(current_user, 'poly_copy_setup_audit', 'TRUNCATE') AS can_truncate`;
+    const rowsOf = (result: unknown) =>
+      (Array.isArray(result) ? result : (result as { rows: unknown[] }).rows) as Array<
+        Record<string, boolean>
+      >;
+    const [app] = rowsOf(await getAppDb().execute(privileges));
+    expect(app).toEqual({
+      can_insert: true,
+      can_select: true,
+      can_update: false,
+      can_delete: false,
+      can_truncate: false,
+    });
+    const [service] = rowsOf(await getSeedDb().execute(privileges));
+    expect(service).toMatchObject({
+      can_update: false,
+      can_delete: false,
+      can_truncate: false,
+    });
   });
 });

@@ -7,8 +7,9 @@
 --   2. The append-only audit `poly_copy_setup_audit`: INSERT and SELECT only. UPDATE, DELETE and TRUNCATE are revoked from every grantee and a trigger raises on
 --      each (the trigger also binds the table owner). A change must carry `before` (CHECK), so a missing `before` aborts the write.
 --   3. Delegated INSERT and UPDATE policies on `poly_copy_trade_targets`. Both need BOTH scopes (`poly.account:write` and `account:read`). WITH CHECK pins
---      `created_by_user_id` to the account owner, `mirror_max_usdc_per_trade <= 5`, a creating grant that is the caller's own write grant on this account, and a
---      lease of at most 7200 s. UPDATE's USING admits only rows created through one of the caller's own grants (agent_roles shows a connection only its own rows),
+--      `created_by_user_id` to the account owner, `mirror_max_usdc_per_trade <= 5`, a ceiling-bounded sizing kind (`auto`, `min_bet`,
+--      `target_percentile_scaled`; `mirror_fill_exact` copies the target's fill size and `position_gap` sizes from a capital budget, so neither is bounded by
+--      the $5 ceiling), a creating grant that is the caller's own write grant on this account, and a lease of at most 7200 s. UPDATE's USING admits only rows created through one of the caller's own grants (agent_roles shows a connection only its own rows),
 --      so owner-created targets stay read-only to agents. The owner policy `tenant_isolation` is unchanged.
 --   4. A delegated SELECT policy on `billing_accounts` for a holder of both scopes: the WITH CHECK above must read the account owner, and the account row is
 --      otherwise invisible to a delegate (FORCE row-level security). Permissive policies OR together; the owner policy is unchanged.
@@ -63,11 +64,16 @@ END
 $poly0109_revoke$;--> statement-breakpoint
 ALTER TABLE "poly_copy_setup_audit" ENABLE ROW LEVEL SECURITY;--> statement-breakpoint
 ALTER TABLE "poly_copy_setup_audit" FORCE ROW LEVEL SECURITY;--> statement-breakpoint
--- An agent writes an audit row only as itself, for an account it holds the write scope on, naming one of its own grants.
+-- An agent writes an audit row only as itself, for an account it holds the write scope on, naming its own write grant on that account.
 CREATE POLICY "poly_copy_setup_audit_delegated_insert" ON "poly_copy_setup_audit" AS PERMISSIVE FOR INSERT TO public WITH CHECK (
   "poly_copy_setup_audit"."principal_user_id" = current_setting('app.current_user_id', true)
   AND agent_has_scope("poly_copy_setup_audit"."billing_account_id", 'poly.account:write')
-  AND EXISTS (SELECT 1 FROM agent_roles r WHERE r.id = "poly_copy_setup_audit"."grant_id")
+  AND EXISTS (
+    SELECT 1 FROM agent_roles r
+    WHERE r.id = "poly_copy_setup_audit"."grant_id"
+      AND r.scope = 'poly.account:write'
+      AND r.account_id = "poly_copy_setup_audit"."billing_account_id"
+  )
 );--> statement-breakpoint
 -- The account owner reads every audit row of its account; an agent reads its own rows (idempotent replay, read-back).
 CREATE POLICY "poly_copy_setup_audit_select" ON "poly_copy_setup_audit" AS PERMISSIVE FOR SELECT TO public USING (
@@ -86,6 +92,7 @@ CREATE POLICY "poly_copy_trade_targets_delegated_insert" ON "poly_copy_trade_tar
     SELECT ba.owner_user_id FROM billing_accounts ba WHERE ba.id = "poly_copy_trade_targets"."billing_account_id"
   )
   AND "poly_copy_trade_targets"."mirror_max_usdc_per_trade" <= 5
+  AND "poly_copy_trade_targets"."sizing_policy_kind" IN ('auto','min_bet','target_percentile_scaled')
   AND EXISTS (
     SELECT 1 FROM agent_roles r
     WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id"
@@ -106,6 +113,7 @@ CREATE POLICY "poly_copy_trade_targets_delegated_update" ON "poly_copy_trade_tar
     SELECT ba.owner_user_id FROM billing_accounts ba WHERE ba.id = "poly_copy_trade_targets"."billing_account_id"
   )
   AND "poly_copy_trade_targets"."mirror_max_usdc_per_trade" <= 5
+  AND "poly_copy_trade_targets"."sizing_policy_kind" IN ('auto','min_bet','target_percentile_scaled')
   AND EXISTS (
     SELECT 1 FROM agent_roles r
     WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id"

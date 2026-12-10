@@ -13,10 +13,10 @@
  *   - ONE_DOOR (story.5037): a session and a bearer reach the same handler through
  *     `executeAccountWrite`; a delegated caller gets the environment allowlist, the
  *     ceiling, the lease, own-rows-only and the audit row here exactly as on the new route.
- *   - SUBJECT_IS_NOT_CALLER: the account is the single one the principal can reach for
- *     `poly.account:write` (owned ∪ granted). Several reachable accounts are a 400: a
- *     delegate must name the account on the new route. A principal with no account at
- *     all gets one created, as before (the owner's first target).
+ *   - SUBJECT_IS_NOT_CALLER: an optional `billing_account_id` names the account. Omitted,
+ *     the account is the single one the principal can reach for `poly.account:write`
+ *     (owned ∪ granted); several reachable accounts are a 400 (fail closed). A principal
+ *     with no account at all gets one created, as before (the owner's first target).
  *   - EXISTING_ROW_RETURNED: POSTing an already-tracked wallet returns the row unchanged.
  *   - NO_KILL_SWITCH (bug.0438): the act of having an active target row IS the user's opt-in.
  * Side-effects: IO (via the capability plane).
@@ -107,7 +107,10 @@ export const POST = wrapRouteHandlerWithLogging(
     }
 
     const db = resolveAppDb();
-    const subject = await resolveCopyTargetCreateAccount(db, sessionUser.id);
+    // A named account goes straight to the executor, which authorizes it (an unauthorized one is the same 404 as on the new route).
+    const subject = parsed.data.billing_account_id
+      ? ({ kind: "resolved", accountId: parsed.data.billing_account_id } as const)
+      : await resolveCopyTargetCreateAccount(db, sessionUser.id);
     if (subject.kind === "ambiguous") {
       return NextResponse.json(
         {

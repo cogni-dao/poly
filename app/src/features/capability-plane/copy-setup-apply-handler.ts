@@ -9,12 +9,15 @@
  * Scope: SQL over `poly_copy_trade_targets`, `poly_copy_setup_audit` and a bounded read of the account's wallet grant caps, inside the
  *   executor's app-role tenant transaction. No HTTP, no env, no logging (the executor owns the terminal event).
  * Invariants:
- *   - ONE_DOOR: a delegated caller gets every guard on every route: the $5 per-trade ceiling and the wallet per-order cap (400), only
+ *   - ONE_DOOR: a delegated caller gets every guard on every route: only ceiling-bounded sizing kinds (400), the $5 per-trade ceiling
+ *     and the wallet per-order cap (400), only
  *     rows it created (409 for an owner-created row), a lease of at most 7200 s, at most 5 active agent targets, and one audit row per
  *     change. The environment allowlist runs in the executor before this handler.
  *   - REVISION_GUARDS_CHANGES: changing an existing row needs the revision the caller read (`mirror_activated_at`); stale or missing is 409.
  *   - IDEMPOTENT_BY_KEY: a delegated write with a reused key replays the audited answer for the same parameters and is a 409 otherwise.
  *   - BEFORE_OR_ABORT: a change records the row before it; the audit CHECK refuses a change without `before`, aborting the write.
+ *   - OWNER_TAKES_OVER: an owner change to an agent row clears its lease and creating grant; the owner's legacy create retires an agent
+ *     row past its lease and adds its own.
  *   - ACCOUNT_IS_EXPLICIT: every query filters by the authorized account id; RLS is the backstop (migration 0109), not the selector.
  *   - PAPER_IS_A_TENANT: nothing here reads the connection kind; paper and live accounts behave the same.
  * Side-effects: IO (Postgres reads and writes inside the caller's transaction)
@@ -36,6 +39,7 @@ import {
 import {
   COPY_SETUP_AGENT_MAX_ACTIVE_TARGETS,
   COPY_SETUP_AGENT_MAX_USDC_PER_TRADE,
+  COPY_SETUP_AGENT_SIZING_KINDS,
   POLY_ACCOUNT_WRITE_SCOPE,
   type PolyAccountCopySetupApplyInput,
   type PolyAccountCopySetupApplyOutput,
@@ -102,6 +106,8 @@ type TargetRow = {
   disabledAt: Date | null;
   createdViaGrantId: string | null;
   agentLeaseExpiresAt: Date | null;
+  /** Set only on the first read: the row is agent-created and its lease has ended (database clock). */
+  leaseExpired?: boolean;
 };
 
 const STORED_KINDS: readonly StoredKind[] = [
@@ -312,8 +318,11 @@ export function copySetupApplyHandler(
 
     // A plain read, never FOR UPDATE: row-level security filters a locking read through the UPDATE policies too, which would hide an
     // owner-created row from a delegate and turn "read-only to agents" into "absent". Every change below is revision-guarded instead.
-    const [current] = (await tx
-      .select(targetColumns)
+    const [found] = (await tx
+      .select({
+        ...targetColumns,
+        leaseExpired: sql<boolean>`(${polyCopyTradeTargets.agentLeaseExpiresAt} IS NOT NULL AND ${polyCopyTradeTargets.agentLeaseExpiresAt} <= now())`,
+      })
       .from(polyCopyTradeTargets)
       .where(
         and(
@@ -324,8 +333,32 @@ export function copySetupApplyHandler(
       )
       .limit(1)) as TargetRow[];
 
+    let current: TargetRow | undefined = found;
+
     if (input.target_id !== undefined && current?.id !== input.target_id) {
       return { status: "not_found" };
+    }
+
+    // An agent row past its lease no longer mirrors. The owner's legacy create retires it and adds its own row, so "add this wallet"
+    // never answers with a target that silently does not trade.
+    if (
+      !delegated &&
+      current?.leaseExpired === true &&
+      input.action === "set" &&
+      input.if_exists === "return_existing" &&
+      input.target_id === undefined
+    ) {
+      await tx
+        .update(polyCopyTradeTargets)
+        .set({ disabledAt: new Date() })
+        .where(
+          and(
+            eq(polyCopyTradeTargets.id, current.id),
+            eq(polyCopyTradeTargets.billingAccountId, accountId),
+            isNull(polyCopyTradeTargets.disabledAt)
+          )
+        );
+      current = undefined;
     }
 
     // The owner's legacy create returns an existing row unchanged: a read, not a change, so no guard and no audit.
@@ -381,8 +414,30 @@ export function copySetupApplyHandler(
       outcome = "disabled";
     } else {
       if (delegated) {
+        // AGENT_KINDS_ARE_CEILING_BOUNDED: only kinds that size from the per-trade max (or the market minimum).
+        if (
+          input.sizing_policy_kind !== undefined &&
+          !(COPY_SETUP_AGENT_SIZING_KINDS as readonly string[]).includes(
+            input.sizing_policy_kind
+          )
+        ) {
+          return invalid(
+            "sizing_kind_not_allowed",
+            `An agent may set only ${COPY_SETUP_AGENT_SIZING_KINDS.join(", ")}; ${input.sizing_policy_kind} is not bounded by the per-trade ceiling`
+          );
+        }
         const ceilingResult = await delegatedCeiling(tx, accountId, input, current);
         if (ceilingResult) return ceilingResult;
+        // A new agent target, or reviving one past its lease, counts against the active-target cap.
+        if (
+          (!current || current.leaseExpired === true) &&
+          (await agentTargetCapReached(tx, accountId))
+        ) {
+          return conflict(
+            "active_target_limit",
+            `An account holds at most ${COPY_SETUP_AGENT_MAX_ACTIVE_TARGETS} active agent targets`
+          );
+        }
       }
       const lease = delegated
         ? {
@@ -411,6 +466,10 @@ export function copySetupApplyHandler(
           .set({
             ...policyColumns(input),
             ...lease,
+            // The owner writing an agent row takes it over: no lease, no creating grant, read-only to agents from now on.
+            ...(!delegated && current.createdViaGrantId !== null
+              ? { createdViaGrantId: null, agentLeaseExpiresAt: null }
+              : {}),
             // The activation timestamp doubles as the config revision token (millisecond precision, strictly increasing).
             mirrorActivatedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()), date_trunc('milliseconds', ${polyCopyTradeTargets.mirrorActivatedAt}) + interval '1 millisecond')`,
           })
@@ -445,23 +504,6 @@ export function copySetupApplyHandler(
         written = updated;
         outcome = "updated";
       } else {
-        if (delegated) {
-          const [active] = rowsOf<{ n: number }>(
-            await tx.execute(sql`
-              SELECT count(*)::int AS n FROM poly_copy_trade_targets t
-              WHERE t.billing_account_id = ${accountId}
-                AND t.disabled_at IS NULL
-                AND t.created_via_grant_id IS NOT NULL
-                AND t.agent_lease_expires_at > now()
-            `)
-          );
-          if ((active?.n ?? 0) >= COPY_SETUP_AGENT_MAX_ACTIVE_TARGETS) {
-            return conflict(
-              "active_target_limit",
-              `An account holds at most ${COPY_SETUP_AGENT_MAX_ACTIVE_TARGETS} active agent targets`
-            );
-          }
-        }
         const ownerUserId = delegated
           ? (
               await tx
@@ -517,6 +559,27 @@ export function copySetupApplyHandler(
 
     return { status: "ok", data };
   };
+}
+
+/**
+ * True when the account already holds the most active agent targets. A transaction-scoped advisory lock on the account serializes
+ * concurrent agent creates, so two writes cannot both read four and both insert a fifth and sixth.
+ */
+async function agentTargetCapReached(
+  tx: AgentGrantTransaction,
+  accountId: string
+): Promise<boolean> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${accountId}))`);
+  const [active] = rowsOf<{ n: number }>(
+    await tx.execute(sql`
+      SELECT count(*)::int AS n FROM poly_copy_trade_targets t
+      WHERE t.billing_account_id = ${accountId}
+        AND t.disabled_at IS NULL
+        AND t.created_via_grant_id IS NOT NULL
+        AND t.agent_lease_expires_at > now()
+    `)
+  );
+  return (active?.n ?? 0) >= COPY_SETUP_AGENT_MAX_ACTIVE_TARGETS;
 }
 
 /** The delegated ceilings: $5 per trade (the agent cap) and the account's live wallet per-order cap. Both refuse with 400. */

@@ -10,6 +10,7 @@
  *   - ACTION_IS_EXPLICIT: `set` creates or changes the active row for (account, wallet); `disable` soft-deletes it.
  *   - REVISION_GUARDS_CHANGES: changing an existing row needs `expected_mirror_activated_at`; a stale or missing revision is a 409.
  *     `if_exists: "return_existing"` (the owner's legacy create) returns an existing row unchanged instead.
+ *   - AGENT_KINDS_ARE_CEILING_BOUNDED: an agent may set only `COPY_SETUP_AGENT_SIZING_KINDS`; any other kind is a 400 for a delegate.
  *   - LEASE_IS_BOUNDED: `lease_seconds` defaults to 1800 and is at most 7200. Only a delegated write carries a lease; the mirror
  *     enumerator ignores a row past it.
  *   - IDEMPOTENT_BY_KEY: the same `idempotency_key` with the same parameters replays the first answer; with other parameters it is a 409.
@@ -35,6 +36,17 @@ export const COPY_SETUP_DEFAULT_LEASE_SECONDS = 1800;
 export const COPY_SETUP_AGENT_MAX_USDC_PER_TRADE = 5;
 /** The most active agent-created targets one account may hold. */
 export const COPY_SETUP_AGENT_MAX_ACTIVE_TARGETS = 5;
+/**
+ * The sizing kinds an agent may set. Each one sizes from `mirror_max_usdc_per_trade` (or the market minimum), so the $5 ceiling
+ * bounds every order. `mirror_fill_exact` copies the target's own fill size and `position_gap` sizes from a capital budget inside the
+ * owner's budget group: neither is bounded by the ceiling, so an agent may not set them. Migration 0109 repeats this list in the
+ * delegated WITH CHECK.
+ */
+export const COPY_SETUP_AGENT_SIZING_KINDS = [
+  "auto",
+  "min_bet",
+  "target_percentile_scaled",
+] as const;
 
 const isoTimestampSchema = z.string().datetime({ offset: true });
 const policy = PolyCopyTradeTargetPolicySchema.shape;

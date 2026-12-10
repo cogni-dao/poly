@@ -165,6 +165,11 @@ export const polyCopyTradeTargetsOperation = {
 } as const;
 
 const targetCreateInputSchema = z.object({
+  /**
+   * story.5037 — optional: the account to add the target to. Omitted, the account is the single one the caller can write (its own,
+   * for an owner). A grant holder that can reach several accounts must name one (SAME_DOOR with `POST /api/v1/poly/account/copy-setup`).
+   */
+  billing_account_id: z.string().min(1).optional(),
   target_wallet: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
   /**
    * Optional initial sizing-policy kind. Defaults to `'auto'` (server-side)
