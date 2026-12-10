@@ -183,6 +183,10 @@ async function init() {
           chain_type: "ethereum",
           idempotency_key: `copy_test_wallet:${label}:${Date.now()}`,
         });
+  if (!existingId) {
+    // Save this before approvals run, so a failed setup never strands a wallet.
+    console.log(`COPY_TEST_WALLET_PRIVY_WALLET_ID=${wallet.id}`);
+  }
   const { dep } = await clients(wallet.id, wallet.address);
   const handle = await dep.setupTradingApprovals();
   if (handle?.wait) await handle.wait();
