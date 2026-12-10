@@ -13,4 +13,4 @@ export type {
   HypothesizeParams,
   RecordOutcomeParams,
   RecordOutcomeResult,
-} from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";

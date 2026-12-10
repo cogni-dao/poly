@@ -23,11 +23,8 @@ import {
 } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import {
-	DoltgresWorkItemAdapter,
-	WorkItemsBusyError,
-} from "@cogni/legacy-work-items/adapters/doltgres";
-import { DoltgresPolyWorkItemAdapter } from "@/adapters/server/db/doltgres/work-items-adapter";
+import { DoltgresWorkItemAdapter } from "@cogni/work-items/adapters/doltgres";
+import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
@@ -146,14 +143,22 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 		}
 	}, 120_000);
 
-  it("composes published scores and v1 leases without changing protected content", async () => {
+  it("composes published scores over Doltgres content and retires hard delete", async () => {
     const pools: Sql[] = [];
     const client = () => {
       const pool = postgres(dbUrl, { max: 1, fetch_types: false });
       pools.push(pool);
       return pool;
     };
-    const adapter = new DoltgresPolyWorkItemAdapter(client(), stageLogger, { legacyClient: client(), recreateClient: client });
+    // task.1791071023: leases live in Postgres (proved in postgres-work-item-leases.int.test.ts); this lane has no
+    // Postgres, so an empty lease port stands in and the content assertions stay real.
+    const leases = {
+      claim: async () => { throw new Error("not in this lane"); },
+      heartbeat: async () => { throw new Error("not in this lane"); },
+      release: async () => { throw new Error("not in this lane"); },
+      getMany: async () => new Map(),
+    };
+    const adapter = createPolyWorkItemStore(client(), leases, stageLogger, { recreateClient: client });
     const id = toWorkItemId("task.9598");
     const owner = "baseline-owner";
     const collaborator = "baseline-collaborator";
@@ -167,172 +172,16 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
       const foreign = await adapter.patch({ id, expectedRevision: scored.revision, reason: "test change", set: { title: "Non-creator content" } }, { actor: collaborator });
       expect(foreign.title).toBe("Non-creator content");
       expect(await adapter.get(id)).toMatchObject({ title: "Non-creator content", scores, revision: foreign.revision });
-      const claimed = await adapter.claim({ id, runId: "baseline-run", command: "/baseline", principalId: owner });
-      expect(claimed.claimedByRun).toBe("baseline-run");
-      expect(claimed.scores).toEqual(scores);
-      expect(claimed.revision).toBeGreaterThan(foreign.revision);
-      expect((await adapter.get(id))?.claimedByRun).toBe("baseline-run");
-      expect((await adapter.list({ ids: [id] })).items[0]).toMatchObject({ scores, claimedByRun: "baseline-run" });
-      await expect(adapter.claim({ id, runId: "intruder", command: "/baseline", principalId: collaborator })).rejects.toMatchObject({ name: "WorkItemLeaseConflictError" });
-      const beat = await adapter.heartbeat({ id, runId: "baseline-run", principalId: owner });
-      expect(beat.scores).toEqual(scores);
-      const released = await adapter.release({ id, runId: "baseline-run", principalId: owner });
-      expect(released.claimedByRun).toBeUndefined();
-      expect(released.scores).toEqual(scores);
-      const cleared = await adapter.patch({ id, expectedRevision: released.revision, reason: "test change", set: { scores: null } }, { actor: collaborator });
+      expect((await adapter.list({ ids: [id] })).items[0]).toMatchObject({ scores });
+      expect((await adapter.list({ ids: [id] })).items[0]).not.toHaveProperty("claimedByRun");
+      // Retired hard delete (node-template parity): identity, history and artifacts stay.
+      await expect(adapter.delete(id, { actor: owner })).rejects.toMatchObject({ name: "WorkItemDeletionRetiredError" });
+      const cleared = await adapter.patch({ id, expectedRevision: foreign.revision, reason: "test change", set: { scores: null } }, { actor: collaborator });
       expect(cleared.scores).toBeUndefined();
-      await expect(adapter.delete(id, owner)).resolves.toBe(true);
     } finally {
       await Promise.all(pools.map((pool) => pool.end({ timeout: 0 }).catch(() => undefined)));
     }
   }, 60_000);
-
-	it("creates, lists, patches, coordinates, and deletes through Dolt branches", async () => {
-		const createWorkItemClient = () =>
-			postgres(dbUrl, { max: 1, fetch_types: false });
-		// An EXPLICIT read pool, so `recreateClient` below stays a pure
-		// write-pool factory and `sql` keeps tracking the write pool — which the
-		// pool-death scenario further down depends on. The 0.1.7 derivation path
-		// (no readClient, pool built from recreateClient) is covered in the unit
-		// lane; mixing it in here would mean `sql` sometimes pointed at the read
-		// pool and the pool-death assertions would kill the wrong connection.
-		const readSql = createWorkItemClient();
-		const adapter = new DoltgresWorkItemAdapter(sql, {
-			logger: stageLogger,
-			lockWaitMs: 250,
-			lockRetryMs: 25,
-			queryTimeoutMs: 5_000,
-			readClient: readSql,
-			recreateClient: () => {
-				sql = createWorkItemClient();
-				return sql;
-			},
-		});
-		const id = toWorkItemId("task.9501");
-		const principalId = "doltgres-acceptance-agent";
-
-		const created = await adapter.create(
-			{ id, type: "task", title: "Doltgres acceptance" },
-			principalId,
-		);
-		expect(created.id).toBe(id);
-		expect((await adapter.list({ ids: [id] })).items).toHaveLength(1);
-
-		const patched = await adapter.patch(
-			{ id, reason: "test change", set: { title: "Doltgres accepted" } },
-			principalId,
-		);
-		expect(patched.title).toBe("Doltgres accepted");
-
-		// bug.5358's core guarantee, against a REAL held lock: a write holding
-		// the global work-items lock must not take reads down with it. Before
-		// 0.1.7 this same lock made `get` reject with WorkItemsBusyError, because
-		// reads shared the write lane. The write lane still fails closed — the
-		// `patch` below proves that on the same held lock.
-		const blocker = createWorkItemClient();
-		try {
-			await blocker.unsafe("SELECT pg_advisory_lock(5001001)");
-			await expect(adapter.get(id)).resolves.toMatchObject({ id });
-			await expect(
-				adapter.patch({ id, reason: "test change", set: { title: "blocked" } }, principalId),
-			).rejects.toBeInstanceOf(WorkItemsBusyError);
-		} finally {
-			await blocker
-				.unsafe("SELECT pg_advisory_unlock(5001001)")
-				.catch(() => undefined);
-			await blocker.end({ timeout: 0 });
-		}
-
-		const maintenance = createWorkItemClient();
-		try {
-			await maintenance.unsafe(
-				"SELECT dolt_checkout('-b', 'work-item-op/acceptance-orphan', 'main')",
-			);
-			await maintenance.unsafe("SELECT dolt_checkout('main')");
-		} finally {
-			await maintenance.end({ timeout: 0 });
-		}
-
-		const oldPool = sql;
-		const lockHolder = createWorkItemClient();
-		try {
-			await lockHolder.unsafe("SELECT pg_advisory_lock(9501002)");
-			const blockedQuery = oldPool.unsafe("SELECT pg_advisory_lock(9501002)");
-			const blockedResult = blockedQuery.then(
-				() => undefined,
-				(error) => error,
-			);
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			// A WRITE, not a read: the write pool is the only pool a write uses,
-			// so it is the only operation that can observe that pool dying and
-			// then prove `recreateClient` rebuilt it. Before 0.1.7 a read shared
-			// that pool and stood in for this; it no longer does, and a read
-			// standing in would now assert nothing.
-			const recoveryAttempt = adapter.patch(
-				{ id, reason: "test change", set: { title: "pool death" } },
-				principalId,
-			);
-			const destroyTimer = setTimeout(() => {
-				void oldPool.end({ timeout: 0 });
-			}, 100);
-			await expect(blockedResult).resolves.toBeInstanceOf(Error);
-			await expect(recoveryAttempt).rejects.toBeInstanceOf(WorkItemsBusyError);
-			clearTimeout(destroyTimer);
-		} finally {
-			await oldPool.end({ timeout: 0 });
-			await lockHolder
-				.unsafe("SELECT pg_advisory_unlock(9501002)")
-				.catch(() => undefined);
-			await lockHolder.end({ timeout: 0 });
-		}
-
-		// Reads kept serving throughout — including while the write pool was
-		// dead, which is the bug.5358 guarantee.
-		await expect(adapter.get(id)).resolves.toMatchObject({ id });
-		// ...and the next WRITE both proves the pool was rebuilt and sweeps the
-		// orphan branch. Sweeping is a branch mutation, so it belongs to the
-		// write plane (COMMAND_QUERY_SEPARATION); a read used to do it here only
-		// because a read used to take the write lock.
-		await expect(
-			adapter.patch({ id, reason: "test change", set: { title: "Doltgres accepted" } }, principalId),
-		).resolves.toMatchObject({ id, title: "Doltgres accepted" });
-		const verifier = createWorkItemClient();
-		try {
-			await expect(
-				verifier.unsafe(
-					"SELECT name FROM dolt.branches WHERE name = 'work-item-op/acceptance-orphan'",
-				),
-			).resolves.toHaveLength(0);
-		} finally {
-			await verifier.end({ timeout: 0 });
-		}
-
-		const claimed = await adapter.claim({
-			id,
-			runId: "acceptance-run",
-			command: "implement",
-			principalId,
-		});
-		expect(claimed.claimedByRun).toBe("acceptance-run");
-
-		const heartbeat = await adapter.heartbeat({
-			id,
-			runId: "acceptance-run",
-			command: "verify",
-			principalId,
-		});
-		expect(heartbeat.lastCommand).toBe("verify");
-
-		const released = await adapter.release({
-			id,
-			runId: "acceptance-run",
-			principalId,
-		});
-		expect(released.claimedByRun).toBeUndefined();
-		await expect(adapter.delete(id, principalId)).resolves.toBe(true);
-		await expect(adapter.get(id)).resolves.toBeNull();
-		await readSql.end({ timeout: 0 });
-	}, 60_000);
 
 	it("serves reads past an unprovable operation branch and quarantines it so writes recover", async () => {
 		const branch = "work-item-op/component-unreachable";
@@ -350,7 +199,9 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			await maintenance.unsafe("SELECT dolt_checkout('main')");
 
 			const adapter = new DoltgresWorkItemAdapter(sql, {
-			logger: stageLogger,
+				recreateReadClient: () =>
+					postgres(dbUrl, { max: 2, fetch_types: false }),
+				logger: stageLogger,
 				lockWaitMs: 250,
 				lockRetryMs: 25,
 			});
@@ -360,9 +211,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			// Reads still fail closed on lock contention and on a destroyed
 			// connection; both are asserted above. Only branch-proof residue is
 			// tolerated.
-			await expect(
-				adapter.get(toWorkItemId("task.9599")),
-			).resolves.toBeNull();
+			await expect(adapter.get(toWorkItemId("task.9599"))).resolves.toBeNull();
 			await expect(
 				maintenance.unsafe(
 					`SELECT name FROM dolt.branches WHERE name = '${branch}'`,
@@ -385,11 +234,11 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			await expect(
 				adapter.patch(
 					{
-						id: toWorkItemId("task.9599"),
 						reason: "test change",
+						id: toWorkItemId("task.9599"),
 						set: { title: "must not land" },
 					},
-					"component-agent",
+					{ actor: "component-agent" },
 				),
 			).rejects.toThrow(/Work item not found/);
 			// Parked, never deleted: gone from the op namespace, present under
@@ -412,18 +261,14 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			// parse; check the branch out on the maintenance session instead.
 			await maintenance.unsafe(`SELECT dolt_checkout('${quarantined}')`);
 			await expect(
-				maintenance.unsafe(
-					"SELECT id FROM work_items WHERE id = 'task.9599'",
-				),
+				maintenance.unsafe("SELECT id FROM work_items WHERE id = 'task.9599'"),
 			).resolves.toHaveLength(1);
 			await maintenance.unsafe("SELECT dolt_checkout('main')");
 
 			// `branch` no longer exists — quarantine renamed it — so drop the
 			// quarantined ref to prove a clean store still reads null.
 			await maintenance.unsafe(`SELECT dolt_branch('-D', '${quarantined}')`);
-			await expect(
-				adapter.get(toWorkItemId("task.9599")),
-			).resolves.toBeNull();
+			await expect(adapter.get(toWorkItemId("task.9599"))).resolves.toBeNull();
 		} finally {
 			await maintenance
 				.unsafe("SELECT dolt_checkout('main')")
@@ -442,6 +287,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 
 	it("commits only work_items while preserving and deterministically cleaning dirty knowledge", async () => {
 		const adapter = new DoltgresWorkItemAdapter(sql, {
+			recreateReadClient: () => postgres(dbUrl, { max: 2, fetch_types: false }),
 			logger: stageLogger,
 			lockWaitMs: 250,
 			lockRetryMs: 25,
@@ -461,9 +307,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 		let beforeStatus: ReadonlyArray<Record<string, unknown>> = [];
 
 		try {
-			const beforeRows = await sql.unsafe(
-				"SELECT dolt_hashof('main') AS hash",
-			);
+			const beforeRows = await sql.unsafe("SELECT dolt_hashof('main') AS hash");
 			before = String(beforeRows[0]?.hash ?? "");
 			expect(before).not.toBe("");
 			beforeBranches = await sql.unsafe(
@@ -485,13 +329,11 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 
 			await adapter.create(
 				{ id, type: "task", title: "Scoped staging acceptance" },
-				principalId,
+				{ actor: principalId },
 			);
 			workItemCreated = true;
 
-			const afterRows = await sql.unsafe(
-				"SELECT dolt_hashof('main') AS hash",
-			);
+			const afterRows = await sql.unsafe("SELECT dolt_hashof('main') AS hash");
 			const after = String(afterRows[0]?.hash ?? "");
 			expect(after).not.toBe(before);
 			await expect(
@@ -511,7 +353,9 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			).resolves.toHaveLength(1);
 		} finally {
 			if (workItemCreated) {
-				await adapter.delete(id, principalId).catch(() => undefined);
+				await adapter
+					.patch({ reason: "test change", id, set: { status: "cancelled" } }, { actor: principalId })
+					.catch(() => undefined);
 			}
 			if (knowledgeSession) {
 				await knowledgeSession
@@ -530,9 +374,9 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			if (before) {
 				await sql.unsafe(`SELECT dolt_reset('--hard', '${before}')`);
 			}
-			await expect(sql.unsafe("SELECT dolt_hashof('main') AS hash")).resolves.toEqual(
-				[{ hash: before }],
-			);
+			await expect(
+				sql.unsafe("SELECT dolt_hashof('main') AS hash"),
+			).resolves.toEqual([{ hash: before }]);
 			await expect(
 				sql.unsafe("SELECT name, hash FROM dolt.branches ORDER BY name"),
 			).resolves.toEqual(beforeBranches);

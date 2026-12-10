@@ -4,7 +4,7 @@
 /**
  * Module: `@app/api/v1/work/items/[id]/route`
  * Purpose: HTTP endpoints for a single Dolt-backed work item.
- * Scope: Auth-protected GET, PATCH, and DELETE endpoints.
+ * Scope: Auth-protected GET and PATCH endpoints; DELETE is retired with HTTP 410.
  * Invariants: VALIDATE_IO, CONTRACTS_ARE_TRUTH
  * Write errors (task.0097, bug.0063): the package route core `handleWorkItemPatch` answers every write-contract error and emits the one terminal work.items.patch_* event; this route keeps only auth, 403, 404 and backend-unavailable.
  * Reason + cites (task.0086): a missing or over-cap reason is HTTP400 `invalid input` with an issue at `reason`; an unknown cite id or a closed inbox is HTTP400 `cite_unresolved`; cites with no resolver wired is HTTP400 `cites_unsupported`; a resolver failure is HTTP503. Nothing is written in each case.
@@ -27,7 +27,6 @@ import {
 } from "@cogni/work-items";
 import { NextResponse } from "next/server";
 import {
-  deleteWorkItem,
   getWorkItem,
   patchWorkItem,
   WorkItemForbiddenError,
@@ -109,11 +108,15 @@ export const PATCH = wrapRouteHandlerWithLogging<{
   }
 );
 
+/**
+ * DELETE /api/v1/work/items/:id — Retired (task.1791071023, node-template parity): always HTTP 410.
+ * Cancel with PATCH status=cancelled so the item keeps its identity, history and artifacts.
+ */
 export const DELETE = wrapRouteHandlerWithLogging<{
   params: Promise<{ id: string }>;
 }>(
   { routeId: "work.items.delete", auth: { mode: "required", getSessionUser } },
-  async (ctx, _request, sessionUser, context) => {
+  async (_ctx, _request, sessionUser, context) => {
     if (!context) throw new Error("context required for dynamic routes");
     if (!sessionUser) {
       return NextResponse.json({ error: "unauthorized" }, { status: 401 });
@@ -121,34 +124,15 @@ export const DELETE = wrapRouteHandlerWithLogging<{
     const { id } = await context.params;
     const parsed = workItemsDeleteOperation.input.safeParse({ id });
     if (!parsed.success) {
-      return NextResponse.json(
-        { error: "invalid input", issues: parsed.error.issues },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: "invalid input" }, { status: 400 });
     }
-
-    try {
-      const deleted = await deleteWorkItem(id, {
-        id: sessionUser.id,
-      });
-      if (!deleted) {
-        return NextResponse.json(
-          { error: `Work item not found: ${id}` },
-          { status: 404 }
-        );
-      }
-      ctx.log.info({ workItemId: id }, "work.items.delete_success");
-      return NextResponse.json(
-        workItemsDeleteOperation.output.parse({ id, deleted: true })
-      );
-    } catch (error) {
-      if (error instanceof WorkItemForbiddenError) {
-        return NextResponse.json({ error: error.message }, { status: 403 });
-      }
-      if (error instanceof WorkItemsBackendNotReadyError) {
-        return NextResponse.json({ error: error.message }, { status: 503 });
-      }
-      throw error;
-    }
+    return NextResponse.json(
+      workItemsDeleteOperation.output.parse({
+        error: "work_item_deletion_retired",
+        message:
+          "PATCH status=cancelled to preserve work-item identity and provenance",
+      }),
+      { status: 410 }
+    );
   }
 );

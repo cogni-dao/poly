@@ -7,4 +7,4 @@ export {
   WORK_ITEM_READ_NAME,
   workItemReadBoundTool,
   workItemReadContract,
-} from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";

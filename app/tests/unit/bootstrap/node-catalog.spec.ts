@@ -25,7 +25,7 @@ import {
   WORK_ITEM_READ_NAME,
 } from "@cogni/ai-tools";
 import { SHARED_LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
-import { WORK_ITEM_UPDATE_NAME } from "@cogni/shared-ai-tools";
+import { WORK_ITEM_UPDATE_NAME } from "@cogni-dao/ai-tools";
 import { describe, expect, it } from "vitest";
 
 import {

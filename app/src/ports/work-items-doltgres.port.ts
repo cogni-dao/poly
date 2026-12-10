@@ -20,6 +20,7 @@ import type {
   WorkItemArtifactStore,
   WorkItemCommandPort,
   WorkItemId,
+  WorkItemLeasePort,
   WorkItemSummary,
   WorkItemWriterHealth,
   WorkQuery,
@@ -73,7 +74,6 @@ export interface WorkItemsDoltgresPort {
   ): Promise<WorkBoardColumnPages>;
   create(input: WorkItemsCreateInput, attribution: WriteAttribution): Promise<WorkItem>;
   patch(input: WorkItemsPatchInput, attribution: WriteAttribution): Promise<WorkItem>;
-  delete(id: WorkItemId, principalId: string): Promise<boolean>;
   /** Versions of one item, newest first, with their change reasons (task.0052). */
   history?(id: WorkItemId): Promise<HistoryEntry[]>;
   /** One page of versions, newest first (story.0058): the history refs the item read carries. */
@@ -85,21 +85,8 @@ export interface WorkItemsDoltgresPort {
   readonly artifacts?: WorkItemArtifactStore;
   /** In-memory writer state for deep readiness; makes no database call (bug.0042). */
   writerHealth?(): WorkItemWriterHealth;
-  claim(input: {
-    id: WorkItemId;
-    runId: string;
-    command: string;
-    principalId: string;
-  }): Promise<WorkItem>;
-  heartbeat(input: {
-    id: WorkItemId;
-    runId: string;
-    command?: string;
-    principalId: string;
-  }): Promise<WorkItem>;
-  release(input: {
-    id: WorkItemId;
-    runId: string;
-    principalId: string;
-  }): Promise<WorkItem>;
+  /** Lease authority (task.1791071023): PostgreSQL `work_item_leases`; heartbeat and release need the claim's token. */
+  claim: WorkItemLeasePort["claim"];
+  heartbeat: WorkItemLeasePort["heartbeat"];
+  release: WorkItemLeasePort["release"];
 }

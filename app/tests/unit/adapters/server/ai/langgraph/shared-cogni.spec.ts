@@ -235,7 +235,7 @@ describe("chat ingress identity", () => {
 
 describe("released shared coordinator scheduling", () => {
   it("uses the released schedule contracts for purpose lookup, create, readback and reuse", async () => {
-    const tools = await import("@cogni/shared-ai-tools");
+    const tools = await import("@cogni-dao/ai-tools");
     const core = await import("@cogni/ai-core");
     const grants = await import("@cogni/agent-grants");
     const schedules: any[] = [];

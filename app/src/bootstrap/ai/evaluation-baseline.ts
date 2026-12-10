@@ -6,7 +6,7 @@ import { type CatalogBoundTool, CORE_TOOL_BUNDLE } from "@cogni/ai-tools";
 import {
   METRIC_TOOL_BUNDLE,
   CORE_TOOL_BUNDLE as SHARED_TOOL_BUNDLE,
-} from "@cogni/shared-ai-tools";
+} from "@cogni-dao/ai-tools";
 
 const baselineIds = new Set([
   "core__goal_list", "core__work_item_query",
