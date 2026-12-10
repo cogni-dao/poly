@@ -17,7 +17,10 @@
  *     tick, BOOK_CONCURRENCY at a time.
  *   - LINEAGE_ON_LOGS — tick and decision lines log through
  *     `logger.child(evaluation.lineage)`.
- *   - SATURATION_VISIBLE — `events_returned` and `page_saturated` on every tick.
+ *   - SATURATION_VISIBLE — `events_returned`, `page_saturated`, `book_targets`
+ *     and `book_cap_hit` on every tick.
+ *   - DECISIONS_ONLY_FOR_FINALS — decision lines are logged only for rows with
+ *     an official-final fact; refusals without one live in the reasons histogram.
  * Side-effects: IO through the injected client; logs.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-murmur-3a0837b4
  * @public
@@ -140,13 +143,14 @@ async function scanTick(
 	);
 
 	// Books are keyed by token id: two markets never share one book entry.
-	const bookTargets = [
+	const factedTokens = [
 		...new Set(
 			candidates.flatMap((c) =>
 				c.fact !== null && c.winningTokenId ? [c.winningTokenId] : [],
 			),
 		),
-	].slice(0, MAX_BOOK_READS);
+	];
+	const bookTargets = factedTokens.slice(0, MAX_BOOK_READS);
 	const limit = pLimit(BOOK_CONCURRENCY);
 	const books = new Map<string, ClobBookTop>();
 	let bookErrors = 0;
@@ -202,6 +206,8 @@ async function scanTick(
 		page_saturated: read.pageSaturated,
 		finished_events: read.finishedEvents,
 		events_read: read.eventsRead,
+		book_targets: factedTokens.length,
+		book_cap_hit: factedTokens.length > MAX_BOOK_READS,
 		book_reads: books.size,
 		book_errors: bookErrors,
 		deadline_hit: signal.aborted,
@@ -223,9 +229,12 @@ async function scanTick(
 	}
 
 	const byCondition = new Map(candidates.map((c) => [c.conditionId, c]));
+	// Decision lines only for rows with an official final; the rest are counted
+	// in the tick's reasons histogram.
 	for (const row of plan.rows) {
 		const source = byCondition.get(row.conditionId);
 		const fact = source?.fact ?? null;
+		if (fact === null) continue;
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_DECISION,
@@ -241,7 +250,7 @@ async function scanTick(
 						: row.detail,
 				ask: row.ask,
 				book_read: row.tokenId !== "" && books.has(row.tokenId),
-				bid: (row.tokenId && books.get(row.tokenId)?.bestBid) ?? null,
+				bid: row.tokenId ? (books.get(row.tokenId)?.bestBid ?? null) : null,
 				limit: row.limit,
 				size_shares:
 					row.allocation?.shares ?? row.wouldAllocate?.shares ?? null,

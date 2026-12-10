@@ -26,7 +26,12 @@ import { type Fill, FillSchema } from "@cogni/poly-market-provider";
 import { z } from "zod";
 
 import {
-	type LateSettleCandidate,
+	joinLateSettleInput,
+	LATE_SETTLE_INPUT_CONTRACT_V1,
+	type LateSettleInput,
+	splitLateSettleInput,
+} from "./late-settle/input-split";
+import {
 	type LateSettleConfig,
 	type LateSettlePlan,
 	planLateSettle,
@@ -421,10 +426,7 @@ const positionGapDefinition: AlgorithmDefinition<
 	},
 });
 
-export type LateSettleAlgorithmInput = Readonly<{
-	nowMs: number;
-	candidates: readonly LateSettleCandidate[];
-}>;
+export type LateSettleAlgorithmInput = LateSettleInput;
 
 const LateSettleConfigSchema = z
 	.object({
@@ -503,11 +505,18 @@ const lateSettleDefinition: AlgorithmDefinition<
 > = Object.freeze({
 	algorithmId: "poly.late-settle",
 	codeVersion: "late-settle/plan-v1",
-	inputContractVersion: "late-settle-facts-v1",
+	inputContractVersion: LATE_SETTLE_INPUT_CONTRACT_V1,
 	configSchemaVersion: "late-settle-config-v1",
 	parseInput: lateSettleInputParser,
 	parseConfig: schemaParser(LateSettleConfigSchema as z.ZodType<LateSettleConfig>),
 	decide: lateSettleDecision,
+	splitInput: splitLateSettleInput,
+	joinInput(facts: unknown, runFacts: unknown) {
+		return joinLateSettleInput(
+			facts as Parameters<typeof joinLateSettleInput>[0],
+			runFacts as Parameters<typeof joinLateSettleInput>[1],
+		);
+	},
 });
 
 export const ALGORITHM_DEFINITIONS = Object.freeze({

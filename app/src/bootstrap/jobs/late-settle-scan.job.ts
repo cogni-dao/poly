@@ -54,6 +54,15 @@ export function startLateSettleScanJob(deps: LateSettleScanJobDeps): () => void 
   let running = false;
   let stopped = false;
 
+  log.info(
+    {
+      event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
+      phase: "job_start",
+      interval_ms: pollMs,
+    },
+    "late-settle scan job starting (dry run)"
+  );
+
   async function tick(): Promise<void> {
     if (stopped) return;
     if (running) {
@@ -97,5 +106,9 @@ export function startLateSettleScanJob(deps: LateSettleScanJobDeps): () => void 
   return function stop() {
     stopped = true;
     clearInterval(handle);
+    log.info(
+      { event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN, phase: "job_stop" },
+      "late-settle scan job stopped"
+    );
   };
 }

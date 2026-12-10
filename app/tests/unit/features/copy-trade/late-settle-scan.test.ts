@@ -142,7 +142,12 @@ describe("runLateSettleScanTick", () => {
 		const decisions = lines.filter(
 			(l) => l.event === "poly.late_settle.decision",
 		);
-		expect(decisions).toHaveLength(MAX_BOOK_READS + 6);
+		// only rows with an official final get a decision line
+		expect(decisions).toHaveLength(MAX_BOOK_READS + 5);
+		expect(tick).toMatchObject({
+			book_targets: MAX_BOOK_READS + 5,
+			book_cap_hit: true,
+		});
 		expect(decisions.every((d) => d.algorithm_id === "poly.late-settle")).toBe(
 			true,
 		);

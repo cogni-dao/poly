@@ -16,6 +16,10 @@ import {
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it } from "vitest";
 import {
+	joinLateSettleInput,
+	splitLateSettleInput,
+} from "@/features/copy-trade/late-settle/input-split";
+import {
 	DEFAULT_LATE_SETTLE_CONFIG,
 	type LateSettleCandidate,
 	type LateSettleConfig,
@@ -223,6 +227,30 @@ describe("planLateSettle", () => {
 		expect(only([market("a", { opportunityDepthShares: 4 })]).rows[0]).toMatchObject({
 			reason: "no_capacity",
 		});
+	});
+});
+
+describe("late-settle input split", () => {
+	it("join(split(x)) equals x and run facts stay off the hashed facts", () => {
+		const input = {
+			nowMs: NOW,
+			candidates: [market("a"), market("b", { resultFact: null, bestAsk: null })],
+		};
+		const { facts, runFacts } = splitLateSettleInput(input);
+		expect(joinLateSettleInput(facts, runFacts)).toEqual(input);
+		const later = splitLateSettleInput({
+			nowMs: NOW + 60_000,
+			candidates: [
+				market("a", {
+					bestAsk: 0.98,
+					opportunityDepthShares: 7,
+					bookObservedAtMs: NOW + 59_000,
+				}),
+				market("b", { resultFact: null, bestAsk: 0.97 }),
+			],
+		});
+		expect(later.facts).toEqual(facts);
+		expect(JSON.stringify(facts)).not.toContain("observedAtMs");
 	});
 });
 

@@ -527,9 +527,11 @@ export class PolymarketSportsResultsClient {
     const unread: SportsMoneylineCandidate[] = [];
     for (const market of page) {
       const event = market.events?.[0];
+      // Any ended market without a translated row — over the read cap, or an
+      // id /events did not return — is refused visibly, never dropped.
       if (
         event?.ended === true &&
-        !readIds.includes(event.id) &&
+        market.sportsMarketType === "moneyline" &&
         !seen.has(market.conditionId)
       ) {
         unread.push(refusedCandidate(market, event.slug ?? "", "event_not_read"));
