@@ -583,6 +583,53 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect(owner.body.target.mirror_filter_percentile).toBe(85);
   });
 
+  it("matches the wallet in any letter case: the owner's row stays read-only to an agent, and the agent's own row is the same row", async () => {
+    const upper = (address: string) => `0x${address.slice(2).toUpperCase()}`;
+    const activeRowsFor = async (address: string) =>
+      getSeedDb()
+        .select({ id: polyCopyTradeTargets.id })
+        .from(polyCopyTradeTargets)
+        .where(
+          and(
+            eq(polyCopyTradeTargets.billingAccountId, ownerA.billingAccountId),
+            sql`lower(${polyCopyTradeTargets.targetWallet}) = lower(${address})`,
+            isNull(polyCopyTradeTargets.disabledAt),
+          ),
+        );
+
+    // The owner's wallet in upper case is still the owner's row: refused, and no second row appears.
+    const dodge = await apply(agent.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: upper(humanWalletA),
+      action: "set",
+      mirror_max_usdc_per_trade: 1,
+    });
+    expect(dodge.status).toBe(409);
+    expect(dodge.body.code).toBe("target_not_agent_created");
+    expect(await activeRowsFor(humanWalletA)).toEqual([{ id: humanTargetA }]);
+
+    // Valid control: the agent creates a new wallet in upper case, then tunes it in lower case. One row, updated in place.
+    const ownWallet = wallet();
+    const created = await apply(agent.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: upper(ownWallet),
+      action: "set",
+      mirror_max_usdc_per_trade: 1,
+    });
+    expect(created.status).toBe(200);
+    const tuned = await apply(agent.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: ownWallet,
+      action: "set",
+      expected_mirror_activated_at: created.body.target.mirror_activated_at,
+      mirror_max_usdc_per_trade: 2,
+    });
+    expect(tuned.status).toBe(200);
+    expect(tuned.body.outcome).toBe("updated");
+    expect(tuned.body.target.target_id).toBe(created.body.target.target_id);
+    expect(await activeRowsFor(ownWallet)).toEqual([{ id: created.body.target.target_id }]);
+  });
+
   it("refuses an agent row above the ceiling or with an unbounded sizing kind at the database too (RLS WITH CHECK), and admits $5.00", async () => {
     const directInsert = (
       mirrorMaxUsdcPerTrade: string,

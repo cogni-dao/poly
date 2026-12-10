@@ -18,6 +18,7 @@
  *   - BEFORE_OR_ABORT: a change records the row before it; the audit CHECK refuses a change without `before`, aborting the write.
  *   - OWNER_TAKES_OVER: an owner change to an agent row clears its lease and creating grant; the owner's legacy create retires an agent
  *     row past its lease and adds its own.
+ *   - WALLET_MATCH_IGNORES_CASE: the active row for a wallet is found by lower(address); a delegate cannot dodge the owner's row by case.
  *   - ACCOUNT_IS_EXPLICIT: every query filters by the authorized account id; RLS is the backstop (migration 0109), not the selector.
  *   - PAPER_IS_A_TENANT: nothing here reads the connection kind; paper and live accounts behave the same.
  * Side-effects: IO (Postgres reads and writes inside the caller's transaction)
@@ -318,6 +319,8 @@ export function copySetupApplyHandler(
 
     // A plain read, never FOR UPDATE: row-level security filters a locking read through the UPDATE policies too, which would hide an
     // owner-created row from a delegate and turn "read-only to agents" into "absent". Every change below is revision-guarded instead.
+    // WALLET_MATCH_IGNORES_CASE: an address in other letter case is the same wallet (the mirror keys polls by lower(wallet)), so a
+    // delegate cannot miss the owner's row by changing case and add a second row that takes over its poll. An exact match wins.
     const [found] = (await tx
       .select({
         ...targetColumns,
@@ -327,9 +330,13 @@ export function copySetupApplyHandler(
       .where(
         and(
           eq(polyCopyTradeTargets.billingAccountId, accountId),
-          eq(polyCopyTradeTargets.targetWallet, input.target_wallet),
+          sql`lower(${polyCopyTradeTargets.targetWallet}) = lower(${input.target_wallet})`,
           isNull(polyCopyTradeTargets.disabledAt)
         )
+      )
+      .orderBy(
+        sql`(${polyCopyTradeTargets.targetWallet} = ${input.target_wallet}) DESC`,
+        polyCopyTradeTargets.createdAt
       )
       .limit(1)) as TargetRow[];
 
