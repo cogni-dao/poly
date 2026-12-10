@@ -54,8 +54,10 @@ import { toUserId, userActor } from "@cogni/ids";
 import {
 	type ContributionService,
 	createContributionService,
+	bindEdoToolCapability,
 	createEdoCapability,
 	createKnowledgeCapability,
+	type EdoCapability as EdoWriteCapability,
 	type KnowledgeStorePort,
 	shapeGate,
 } from "@cogni/knowledge-store";
@@ -81,16 +83,19 @@ import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
 import { noopMetrics as noopMetricsForExecutor } from "@cogni/poly-market-provider";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
-import type {
-	WorkItemArtifactDeps,
-	WorkItemCommandPort,
-	WorkItemQueryPort,
+import {
+	createWorkItemWriters,
+	type WorkItemArtifactDeps,
+	type WorkItemCommandPort,
+	type WorkItemQueryPort,
 } from "@cogni/work-items";
 import {
 	Client as TemporalClient,
 	Connection as TemporalConnection,
 	type WorkflowClient,
 } from "@temporalio/client";
+import { getCurrentTraceId } from "@/bootstrap/otel";
+import { runAttribution } from "@/bootstrap/run-attribution";
 import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
 import type { Logger } from "pino";
 import {
@@ -110,7 +115,6 @@ import {
 	GITHUB_ADAPTER_VERSION,
 	GitHubWebhookNormalizer,
 	getAppDb,
-	getExecutionScope,
 	LangfuseAdapter,
 	LiteLlmAdapter,
 	type MimirAdapterConfig,
@@ -123,6 +127,7 @@ import {
 	ViemEvmOnchainClient,
 	ViemTreasuryAdapter,
 } from "@/adapters/server";
+import { getExecutionScope } from "@/adapters/server/ai/execution-scope";
 import { ServiceDrizzleAccountService } from "@/adapters/server/accounts/drizzle.adapter";
 import {
 	AggregatingModelCatalog,
@@ -326,7 +331,7 @@ export interface Container {
 	/** Direct knowledge store port — exposed for the cookie-only browse endpoint. Undefined when DOLTGRES_URL is unset. */
 	knowledgeStorePort: KnowledgeStorePort | undefined;
 	/** EDO hypothesis-loop capability for the langgraph tool bindings AND the bearer-auth REST routes under /api/v1/edo. Always present (stubs throw when DOLTGRES_URL is unset). */
-	edoCapability: EdoCapability;
+	edoCapability: EdoWriteCapability;
 	/** Thread persistence scoped to a user (RLS enforced) */
 	threadPersistenceForUser(userId: UserId): ThreadPersistencePort;
 	/** Governance status queries (system tenant scope) */
@@ -2737,7 +2742,7 @@ function createContainer(): Container {
 	// KnowledgeCapability + EdoCapability for AI tools (require DOLTGRES_URL)
 	let goalMetrics: MetricService | undefined;
 	let knowledgeCapability: KnowledgeCapability;
-	let edoCapability: EdoCapability;
+	let edoCapability: EdoWriteCapability;
 	let knowledgeContributionService: ContributionService | undefined;
 	let knowledgeStorePort: KnowledgeStorePort | undefined;
 	let workItemArtifacts: WorkItemArtifactDeps | undefined;
@@ -2937,6 +2942,15 @@ function createContainer(): Container {
 		log.warn("Knowledge store not configured (DOLTGRES_URL not set)");
 	}
 
+	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): every tool write of the work-item capability is attributed here, and only here: see `createWorkItemWriters` in `@cogni/work-items`.
+	// `workItemAdapter` is reassigned above when Doltgres is configured, so the store is read at call time.
+	const workItemWriters = createWorkItemWriters({
+		log,
+		scope: getExecutionScope,
+		traceId: getCurrentTraceId,
+		store: () => workItemAdapter,
+		artifacts: () => workItemArtifacts,
+	});
 	const workItemCapability = createWorkItemCapability({
 		workItemQuery: workItemAdapter,
 		workItemCommand,
@@ -2944,21 +2958,20 @@ function createContainer(): Container {
 		// task.0118: first page of an item's citation links, the same read the UI and the route use.
 		links: createCitationLinksPort(() => knowledgeStorePort),
 		log: (event) => log.warn(event, "work.items.envelope_degraded"),
-		backlogWriter: {
-			store: workItemAdapter,
-			principalId: () => {
-				const actor = getExecutionScope().actorUserId;
-				if (!actor) throw new Error("Authenticated work-item actor required");
-				return actor;
-			},
-		},
+		backlogWriter: workItemWriters.backlogWriter,
 	});
+
+	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): a tool never builds an attribution; the host binds the run's at each call.
+	const edoToolCapability: EdoCapability = bindEdoToolCapability(
+		edoCapability,
+		runAttribution,
+	);
 
 	// ToolSource with real implementations (per CAPABILITY_INJECTION)
 	const toolBindings = createToolBindings({
 		nodePublicOrigin: env.APP_BASE_URL,
 		knowledgeCapability,
-		edoCapability,
+		edoCapability: edoToolCapability,
 		metricsCapability,
 		webSearchCapability,
 		repoCapability,

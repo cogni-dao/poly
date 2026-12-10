@@ -16,7 +16,7 @@ import {
   workItemsCreateOperation,
   workItemsListOperation,
 } from "@cogni/node-contracts";
-import { handleWorkItemCreate } from "@cogni/work-items";
+import { handleWorkItemCreate, routeAttribution } from "@cogni/work-items";
 import { NextResponse } from "next/server";
 import {
   createWorkItem,
@@ -91,10 +91,12 @@ export const POST = wrapRouteHandlerWithLogging(
       return NextResponse.json({ error: "unauthorized" }, { status: 401 });
     }
     // The package owns parse, refusals and the one terminal event (bug.0063); this route keeps auth, the actor and node errors.
+    const attribution = routeAttribution(sessionUser.id);
     const result = await handleWorkItemCreate({
       readJson: () => request.json(),
       parse: (body) => workItemsCreateOperation.input.safeParse(body),
-      write: (input) => createWorkItem(input, { id: sessionUser.id }),
+      write: (input) => createWorkItem(input, attribution),
+      attribution,
       toBody: (created) => workItemsCreateOperation.output.parse(created),
       mapNodeError: (e) => {
         if (e instanceof WorkItemsBackendNotReadyError)
