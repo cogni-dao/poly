@@ -14,6 +14,10 @@ share from it with --from-ledger, or re-derive it from local transcripts with --
 
 Usage: python3 -I scripts/agent/steering-census.py [--since 2026-12-10] [--until 2026-12-13]
        [--show] [--ledger out.jsonl] [--from-ledger baseline.jsonl]
+
+Checkpoint cohort (hub atom poly-cognition-expert): --exposed "<exact orientation text>" keeps only
+sessions whose first delivered cognition bundle (the first SessionStart hook context) contains that
+text. --first N then keeps the first N such CEO messages by full timestamp (ties: session, line).
 """
 
 import argparse
@@ -50,7 +54,21 @@ def human_messages(path):
         text = (content or "").strip() if isinstance(content, str) else ""
         if not text or text.startswith("<") or text.startswith("This session is being continued"):
             continue
-        yield d.get("timestamp", "")[:16], os.path.basename(path)[:8], text
+        yield d.get("timestamp", ""), os.path.basename(path)[:8], text
+
+
+def first_bundle(path):
+    """The cognition bundle a session actually received: its SessionStart hook contexts before the first prompt."""
+    parts = []
+    for line in open(path, errors="ignore"):
+        d = json.loads(line) if line.strip().startswith("{") else {}
+        att = d.get("attachment") if isinstance(d.get("attachment"), dict) else {}
+        if att.get("type") == "hook_additional_context" and att.get("hookEvent") == "SessionStart":
+            content = att.get("content")
+            parts.append("\n".join(content) if isinstance(content, list) else str(content or ""))
+        elif d.get("type") == "user" and not d.get("isMeta") and parts:
+            break
+    return "\n".join(parts)
 
 
 def main():
@@ -61,19 +79,26 @@ def main():
     ap.add_argument("--show", action="store_true", help="print each drive-failure message")
     ap.add_argument("--ledger", help="write one hashed row per message to this jsonl file")
     ap.add_argument("--from-ledger", help="reduce a frozen ledger instead of reading transcripts")
+    ap.add_argument("--exposed", help="keep sessions whose first delivered bundle contains this text")
+    ap.add_argument("--first", type=int, help="keep only the first N CEO messages, by full timestamp")
     a = ap.parse_args()
     rows = []
     if a.from_ledger:
         rows = [json.loads(line) for line in open(a.from_ledger)]
     else:
         for path in glob.glob(a.projects):
-            for ts, sess, text in human_messages(path):
+            if a.exposed and a.exposed not in first_bundle(path):
+                continue
+            for n, (at, sess, text) in enumerate(human_messages(path)):
                 low = text.lower()
-                rows.append({"ts": ts, "session": sess,
+                rows.append({"ts": at[:16], "at": at, "line": n, "session": sess,
                              "tags": [t for t, rx in TAGS.items() if re.search(rx, low)],
                              "sha256": hashlib.sha256(text.encode()).hexdigest(),
                              "text": text})
-    rows = sorted((r for r in rows if a.since <= r["ts"] < a.until), key=lambda r: (r["ts"], r["session"]))
+    rows = sorted((r for r in rows if a.since <= r["ts"] < a.until),
+                  key=lambda r: (r.get("at", r["ts"]), r["session"], r.get("line", 0)))
+    if a.first:
+        rows = rows[:a.first]
     if a.ledger:
         with open(a.ledger, "w") as out:
             for r in rows:
