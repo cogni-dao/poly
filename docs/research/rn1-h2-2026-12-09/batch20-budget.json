@@ -1,0 +1,11 @@
+{
+  "recordedAt": "2026-12-10T00:18:12.087Z",
+  "startOffset": 1920,
+  "endOffset": 2720,
+  "newResponses": 20,
+  "newCompressedBytes": 433807,
+  "uncompressedDiskWrites": false,
+  "maximumWorkingDataBytes": 50000000,
+  "existingEvidencePreserved": true,
+  "missingMetadataIds": 0
+}
