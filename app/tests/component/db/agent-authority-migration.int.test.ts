@@ -489,13 +489,17 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
     });
   }, 60_000);
 
-  it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from the market-delta migration) and leaves none naming a legacy table", async () => {
+  it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from the market-delta migration, plus the story.5037 write policies of 0109) and leaves none naming a legacy table", async () => {
     await fixture(fullTemplate, async ({ service }) => {
       const policies = await service`SELECT tablename, policyname FROM pg_policies WHERE qual LIKE '%agent_has_scope%' ORDER BY tablename, policyname`;
       expect(policies).toEqual([
+        // story.5037 (0109): a holder of both write scopes sees the account row the delegated WITH CHECK reads.
+        { tablename: "billing_accounts", policyname: "poly_account_write_delegated_select" },
         { tablename: "poly_algorithm_input_snapshots", policyname: "poly_algorithm_input_snapshots_select" },
         { tablename: "poly_copy_trade_decisions", policyname: "poly_copy_trade_decisions_select" },
         { tablename: "poly_copy_trade_fills", policyname: "poly_copy_trade_fills_select" },
+        // story.5037 (0109): an agent updates only targets created through its own write grant.
+        { tablename: "poly_copy_trade_targets", policyname: "poly_copy_trade_targets_delegated_update" },
         { tablename: "poly_copy_trade_targets", policyname: "poly_copy_trade_targets_select" },
         { tablename: "poly_market_delta_rows", policyname: "poly_market_delta_rows_delegated_select" },
         { tablename: "poly_position_gap_actions", policyname: "poly_position_gap_actions_select" },
