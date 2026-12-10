@@ -708,7 +708,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect(fresh?.agentLeaseExpiresAt).toBeNull();
   });
 
-  it("serializes the active-target cap: two concurrent creates at four leave exactly five", async () => {
+  it("serializes the active-target cap: a create that waits on a concurrent fifth create is refused, leaving exactly five", async () => {
     for (let n = 0; n < 4; n += 1) {
       const created = await apply(agent.userId, {
         billing_account_id: ownerA.billingAccountId,
@@ -718,26 +718,68 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       });
       expect(created.status).toBe(200);
     }
-    // One principal for both calls, so the shared principal mock cannot swap them.
-    as(agent.userId);
-    const race = await Promise.all(
-      [wallet(), wallet()].map(async (targetWallet) => {
-        const res = await applyCopySetupRoute(
-          json(
-            {
-              billing_account_id: ownerA.billingAccountId,
-              target_wallet: targetWallet,
-              action: "set",
-              mirror_max_usdc_per_trade: 1,
-            },
-            "POST",
-            "http://localhost:3000/api/v1/poly/account/copy-setup",
-          ),
+    const accountId = ownerA.billingAccountId;
+    const activeAgentTargets = sql`
+      SELECT count(*)::int AS n FROM poly_copy_trade_targets
+      WHERE billing_account_id = ${accountId} AND disabled_at IS NULL
+        AND created_via_grant_id IS NOT NULL AND agent_lease_expires_at > now()`;
+    const countOf = (result: unknown) =>
+      Number(
+        (Array.isArray(result) ? result : (result as { rows: unknown[] }).rows)
+          .map((row) => (row as { n: number }).n)[0] ?? 0,
+      );
+
+    // The competing writer is a second connection that holds the account's cap lock and has inserted the fifth agent target, uncommitted.
+    // The request must wait on that lock and count again after it: without the lock it would count four and insert a sixth (200).
+    // One request in flight, not two, so the proof needs neither a two-connection app pool nor concurrent route imports in the harness.
+    let request: Promise<{ status: number; code?: unknown } | { error: unknown }> | undefined;
+    let settled = false;
+    await getSeedDb().transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${accountId}))`);
+      await tx.insert(polyCopyTradeTargets).values({
+        billingAccountId: accountId,
+        createdByUserId: ownerA.userId,
+        targetWallet: wallet(),
+        mirrorMaxUsdcPerTrade: "1.00",
+        createdViaGrantId: agentWriteGrantA,
+        agentLeaseExpiresAt: new Date(Date.now() + 3_600_000),
+      });
+      as(agent.userId);
+      request = applyCopySetupRoute(
+        json(
+          {
+            billing_account_id: accountId,
+            target_wallet: wallet(),
+            action: "set",
+            mirror_max_usdc_per_trade: 1,
+          },
+          "POST",
+          "http://localhost:3000/api/v1/poly/account/copy-setup",
+        ),
+      ).then(
+        async (res) => ({ status: res.status, code: ((await res.json()) as ResponseBody).code }),
+        (error: unknown) => ({ error }),
+      );
+      void request.finally(() => {
+        settled = true;
+      });
+      // Wait until the request is blocked on this exact advisory key (int8 key: low 32 bits in objid, objsubid 1).
+      for (let attempt = 0; ; attempt += 1) {
+        const waiting = countOf(
+          await tx.execute(sql`
+            SELECT count(*)::int AS n FROM pg_locks
+            WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+              AND objid::text::bigint = (hashtext(${accountId})::bigint & 4294967295)`),
         );
-        return res.status;
-      }),
-    );
-    expect([...race].sort()).toEqual([200, 409]);
+        if (waiting === 1) break;
+        if (settled) throw new Error(`request finished before waiting on the cap lock: ${JSON.stringify(await request)}`);
+        if (attempt >= 200) throw new Error("request never waited on the cap lock");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    });
+
+    expect(await request).toEqual({ status: 409, code: "active_target_limit" });
+    expect(countOf(await getSeedDb().execute(activeAgentTargets))).toBe(5);
   });
 
   it("gives a granted bearer the same outcome on the old PATCH and DELETE routes as on the new route", async () => {
