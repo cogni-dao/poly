@@ -1,0 +1,26 @@
+{
+  "coverage": {
+    "status": "passed",
+    "successfulPages": 449,
+    "allCategoryRawLogs": 5678419,
+    "frontier": {
+      "0xe111180000d2663c0091e4f400237545b87b996b": 98760597,
+      "0xe2222d279d744050d28e00520010520000310f59": 98760597,
+      "0xe3333700ca9d93003f00f0f71f8515005f6c00aa": 98526161
+    },
+    "complete": false
+  },
+  "compression": {
+    "status": "passed",
+    "newBodies": 78,
+    "totalBodies": 695
+  },
+  "fifoSynthetic": "passed; no real outcome evaluated",
+  "integrity": {
+    "status": "passed",
+    "exactResponseBodies": 695,
+    "exactRpcBodies": 686,
+    "clobResponseBodies": 9,
+    "gammaPages": 7
+  }
+}
