@@ -10,6 +10,8 @@
  *   - CATALOG_ONLY: reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_all_tables` (the table and its TOAST relation). Never a user table, never a row value.
  *   - BOUNDED_READ: one transaction with `SET LOCAL statement_timeout = '5s'`; at most `STORAGE_TOP_RELATIONS` relations come back.
  *   - NO_ZERO_FROM_NON_SAMPLERS: every gauge carries a `database` label, so a pod that never sampled exports no series, not a 0.
+ *   - SAMPLED_AT_PROVES_FRESHNESS: `poly_db_storage_sampled_seconds` is set only on a successful publication, so its age shows a stalled sampler whose
+ *     last bytes are still exported (task.1791071052).
  *   - NO_STALE_RELATIONS: relation gauges are reset before each publication, so a dropped or demoted relation does not linger.
  *   - LOW_CARDINALITY: the `relation` label is a table name in schema `public`, at most 25 values.
  * Side-effects: `sampleDatabaseStorage` runs one short read-only transaction; `publishStorageGauges` sets process-local gauges.
@@ -26,6 +28,7 @@ import {
 	polyDbRelationLastVacuumSeconds,
 	polyDbRelationToastDeadTuples,
 	polyDbRelationVacuums,
+	polyDbStorageSampledSeconds,
 } from "@/shared/observability/server/metrics";
 
 /** Largest relations kept per sample. */
@@ -187,9 +190,15 @@ export async function sampleDatabaseStorage(
  * Replace the storage gauges with this sample. Every gauge carries a `database`
  * label, so a pod that never sampled exports NO series (an unlabeled prom-client
  * gauge exports 0). Gauges are reset first so nothing lingers.
+ * `sampledAtMs` is when this successful sample was taken; it becomes
+ * `poly_db_storage_sampled_seconds`, the freshness proof `poly.db-runway@1` checks.
  */
-export function publishStorageGauges(sample: StorageSample): void {
+export function publishStorageGauges(
+	sample: StorageSample,
+	sampledAtMs: number,
+): void {
 	const { database } = sample;
+	polyDbStorageSampledSeconds.reset();
 	polyDbDatabaseBytes.reset();
 	polyDbRelationBytes.reset();
 	polyDbRelationDeadTuples.reset();
@@ -197,6 +206,7 @@ export function publishStorageGauges(sample: StorageSample): void {
 	polyDbRelationVacuums.reset();
 	polyDbRelationLastVacuumSeconds.reset();
 	polyDbDatabaseBytes.labels({ database }).set(sample.databaseBytes);
+	polyDbStorageSampledSeconds.labels({ database }).set(sampledAtMs / 1000);
 	for (const r of sample.relations) {
 		polyDbRelationBytes.labels({ database, relation: r.relation }).set(r.bytes);
 		polyDbRelationDeadTuples

@@ -3,24 +3,28 @@
 
 /**
  * Module: `@bootstrap/capabilities/db-runway-calculator`
- * Purpose: Node calculator `poly.db-runway@1`: days until Poly's database volume fills at the recent growth rate, read from the
- *   `poly_db_database_bytes` gauge the leader job publishes (task.1791071027). It is the storage guardrail for `flagship-pnl-7d`: a full database stops
- *   trading. It replaces `poly.db-storage@1` (24h growth in GB), which stays registered until its metric row `poly-db-growth-24h` is retired.
+ * Purpose: Node calculator `poly.db-runway@1`: days until Poly's database files fill a declared capacity at the recent growth rate, read from the
+ *   `poly_db_database_bytes` and `poly_db_storage_sampled_seconds` gauges the leader job publishes (task.1791071027). It is the storage guardrail for
+ *   `flagship-pnl-7d`: a full database stops trading. It replaces `poly.db-storage@1` (24h growth in GB), which stays registered until its metric row
+ *   `poly-db-growth-24h` is retired. It is database-file runway within a declared budget, not measured disk-free runway: WAL and other volume usage
+ *   are excluded, and operator volume-free and WAL signals stay authoritative.
  * Scope: Measurement only. Registered through `createGoalMetrics({ nodeCalculators })`; the metric definition row (`poly-db-runway-days`) is a hub
- *   contribution, never code. The series is node-local (this node's own database), so the calculator lives here and not in `@cogni-dao/metrics`
+ *   contribution, never code. The series are node-local (this node's own database), so the calculator lives here and not in `@cogni-dao/metrics`
  *   (metrics-oss-boundary).
  * Invariants:
- *   - ONE_SOURCE_CALL: a single PromQL instant read through the same `MetricsQueryPort` that feeds `http.requests@1`. It returns at most two series,
- *     labelled `at="now"` and `at="start"`. The query text is pinned in this file from code constants, the validated `window_hours` enum and validated
- *     scope values; no definition row or free-form param reaches a query.
- *   - SCOPE_IN_CODE: the node and env matchers (`promMatchers` from the published package) are on every query.
- *   - MAX_AT_TWO_INSTANTS: `max(now)` and `max(now offset window)`, never `delta`. The gauge is set only by the job leader and the leader changes on a
- *     blue/green release, so one series starts mid-window; `max` across pods reads the live sampler at each end.
- *   - CAPACITY_IS_A_PARAM: the node cannot read its volume size (the operator owns it), so `capacity_gb` is a reviewed row param. A resize edits the row.
- *   - ABSENT_IS_NOT_A_NUMBER: a missing end (a young lane, a stale feed past the 5-minute lookback) reads `history_unavailable`; any other shape reads
- *     `incomplete_or_invalid_source`. A failed read throws and surfaces as `source_failed`.
- *   - BOUNDED_VALUE: no headroom reads 0; zero or negative growth reads the 3,650-day cap (`growth_nonpositive`); otherwise
- *     min(headroom / growth per day, cap), rounded to 0.1 day.
+ *   - ONE_SOURCE_CALL: a single PromQL instant read through the same `MetricsQueryPort` that feeds `http.requests@1`. It returns at most four series,
+ *     labelled `at` (`now` | `start`) × `gauge` (`bytes` | `sampled`). The query text is pinned in this file from code constants, the validated
+ *     `window_hours` enum and validated scope values; no definition row or free-form param reaches a query.
+ *   - SCOPE_IN_CODE: the node and env matchers (`promMatchers` from the published package) are on every selector.
+ *   - MAX_AT_TWO_INSTANTS: `max(...)` now and `max(... offset window)`, never `delta`. The gauges are set only by the job leader and the leader changes
+ *     on a blue/green release, so one series starts mid-window; `max` across pods reads the live sampler at each end.
+ *   - FRESH_AT_BOTH_ENDS: the last successful sample (`poly_db_storage_sampled_seconds`) must be at most 20 minutes older than its endpoint. A stalled
+ *     sampler keeps exporting its last bytes, which would read as zero growth and a healthy cap; it reads unavailable with `stale_sample` instead.
+ *   - CAPACITY_IS_A_PARAM: the node cannot read its volume size (the operator owns it), so `capacity_gb` (decimal GB) is a reviewed row param.
+ *   - ABSENT_IS_NOT_A_NUMBER: a missing endpoint (a young lane, a stale feed past the 5-minute lookback) reads `history_unavailable`; any other
+ *     shape reads `incomplete_or_invalid_source`. A failed read throws and surfaces as `source_failed`.
+ *   - HEADROOM_FIRST: headroom = capacity_gb − now_bytes/1e9. Headroom ≤ 0 reads 0 days, even when growth ≤ 0. Otherwise growth ≤ 0 reads the
+ *     3,650-day cap (`growth_nonpositive`); positive growth reads min(3650, headroom / growth GB per day), rounded to 0.1 day.
  * Side-effects: IO (one Prometheus-compatible instant query per compute)
  * Links: https://poly.cognidao.org/knowledge/poly-db-storage-telemetry, https://poly.cognidao.org/knowledge/poly-database-expert,
  *   https://node-template.cognidao.org/knowledge/metrics-oss-boundary, work/items/task.1791071052
@@ -37,20 +41,23 @@ export const DB_RUNWAY_CALCULATOR_ID = "poly.db-runway@1";
 export const DB_RUNWAY_BUDGET = {
 	timeoutMs: 10_000,
 	maxSourceCalls: 1,
-	maxRows: 2,
+	maxRows: 4,
 	maxResponseBytes: 64 * 1024,
 } as const;
 
 /** Runway cap: zero or negative growth reads this many days. */
 export const DB_RUNWAY_CAP_DAYS = 3650;
+/** Oldest acceptable last-successful-sample age at each endpoint (the sampler runs every 10 minutes). */
+export const DB_RUNWAY_MAX_SAMPLE_AGE_SECONDS = 20 * 60;
 
 const UNIT = "days";
 const BYTES_PER_GB = 1e9;
-const DATABASE_SERIES = "poly_db_database_bytes";
+const BYTES_SERIES = "poly_db_database_bytes";
+const SAMPLED_SERIES = "poly_db_storage_sampled_seconds";
 
 export const DbRunwayParamsSchema = z.strictObject({
-	/** Usable volume in GB (1e9 bytes); the operator owns the volume, so this is a reviewed param. */
-	capacity_gb: z.number().positive().max(100_000),
+	/** Usable capacity in decimal GB (1e9 bytes); the operator owns the volume, so this is a reviewed param. */
+	capacity_gb: z.number().finite().positive().max(100_000),
 	/** Growth window: the last day or the last week. */
 	window_hours: z.union([z.literal(24), z.literal(168)]),
 });
@@ -71,20 +78,39 @@ export interface DbRunwayReader {
 	}>;
 }
 
+type End = "now" | "start";
+type Gauge = "bytes" | "sampled";
+type Point = `${End}_${Gauge}`;
+const POINTS: readonly Point[] = [
+	"now_bytes",
+	"now_sampled",
+	"start_bytes",
+	"start_sampled",
+];
+
 /**
- * The pinned query for one scope's matchers: the `max` sample now (`at="now"`) and at the window start (`at="start"`).
- * `or` keeps both because their label sets differ; an absent end simply drops its series.
+ * The pinned query for one scope's matchers: `max` of database bytes and of the last-sample timestamp, now and at the window start, each tagged
+ * with `at` and `gauge`. `or` keeps all four because their label sets differ; an absent endpoint simply drops its series.
  */
 export function dbRunwayQuery(
 	matchers: string,
 	windowHours: DbRunwayParams["window_hours"],
 ): string {
-	const selector = `${DATABASE_SERIES}{${matchers}}`;
-	return (
-		`label_replace(max(${selector}), "at", "now", "", "")` +
-		` or ` +
-		`label_replace(max(${selector} offset ${windowHours}h), "at", "start", "", "")`
-	);
+	const parts: string[] = [];
+	for (const [at, offset] of [
+		["now", ""],
+		["start", ` offset ${windowHours}h`],
+	] as const) {
+		for (const [gauge, series] of [
+			["bytes", BYTES_SERIES],
+			["sampled", SAMPLED_SERIES],
+		] as const) {
+			parts.push(
+				`label_replace(label_replace(max(${series}{${matchers}}${offset}), "at", "${at}", "", ""), "gauge", "${gauge}", "", "")`,
+			);
+		}
+	}
+	return parts.join(" or ");
 }
 
 function unavailable(
@@ -97,28 +123,29 @@ function unavailable(
 		unit: UNIT,
 		complete: false,
 		reason,
-		sourceWatermarks: [{ source: `prometheus.${DATABASE_SERIES}`, asOf }],
+		sourceWatermarks: [{ source: `prometheus.${BYTES_SERIES}`, asOf }],
 		evidenceRefs,
 	};
 }
 
-/** Parse the two-series vector; `null` means a shape this calculator does not accept. */
-function readEnds(
-	result: unknown,
-): { now?: number; start?: number } | null {
+const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+
+/** Parse the tagged vector; `null` means a shape this calculator does not accept. */
+function readPoints(result: unknown): Partial<Record<Point, number>> | null {
 	if (!Array.isArray(result) || result.length > DB_RUNWAY_BUDGET.maxRows)
 		return null;
-	const ends: { now?: number; start?: number } = {};
+	const points: Partial<Record<Point, number>> = {};
 	for (const row of result) {
-		const at: unknown = row?.metric?.at;
+		const key: unknown = `${row?.metric?.at}_${row?.metric?.gauge}`;
 		const raw: unknown = row?.value?.[1];
-		const bytes = typeof raw === "string" ? Number(raw) : Number.NaN;
-		if ((at !== "now" && at !== "start") || ends[at] !== undefined)
-			return null;
-		if (!Number.isFinite(bytes) || bytes < 0) return null;
-		ends[at] = bytes;
+		const n = typeof raw === "string" ? Number(raw) : Number.NaN;
+		if (!POINTS.includes(key as Point)) return null;
+		const point = key as Point;
+		if (points[point] !== undefined) return null;
+		if (!Number.isFinite(n) || n < 0) return null;
+		points[point] = n;
 	}
-	return ends;
+	return points;
 }
 
 export function createDbRunwayCalculator(deps: {
@@ -130,7 +157,7 @@ export function createDbRunwayCalculator(deps: {
 		id: DB_RUNWAY_CALCULATOR_ID,
 		unit: UNIT,
 		unitFor: () => UNIT,
-		// A plain amount: the row carries no goal target, and the healthy floor (≥ 90 days) is a band, not a target.
+		// A plain amount: the row carries no goal target, and the 30/90-day bands are bands, not a target.
 		display: "volume",
 		windowSeconds: (params) =>
 			DbRunwayParamsSchema.parse(params).window_hours * 3600,
@@ -141,7 +168,8 @@ export function createDbRunwayCalculator(deps: {
 			const asOf = ctx.window.end;
 			const base = [
 				"source:prometheus",
-				`series:${DATABASE_SERIES}`,
+				`series:${BYTES_SERIES}`,
+				`series:${SAMPLED_SERIES}`,
 				`query:${DB_RUNWAY_CALCULATOR_ID}`,
 				`window:${p.window_hours}h`,
 				`capacity_gb:${p.capacity_gb}`,
@@ -170,58 +198,88 @@ export function createDbRunwayCalculator(deps: {
 				reader.queryInstant({ query, time: new Date(end), signal }),
 			);
 
-			const ends =
-				result.resultType === "vector" ? readEnds(result.result) : null;
-			if (!ends)
+			const points =
+				result.resultType === "vector" ? readPoints(result.result) : null;
+			if (!points)
 				return unavailable(
 					"incomplete_or_invalid_source",
 					[...base, "invalid_vector"],
 					asOf,
 				);
-			const { now, start } = ends;
-			const seen = [
-				...(now !== undefined ? [`now_bytes:${Math.round(now)}`] : []),
-				...(start !== undefined ? [`start_bytes:${Math.round(start)}`] : []),
-			];
+			const seen = POINTS.flatMap((k) => {
+				const v = points[k];
+				return v === undefined ? [] : [`${k}:${Math.round(v)}`];
+			});
+			const absent = POINTS.filter((k) => points[k] === undefined);
 			// A young lane, a stale feed or a leader gap: never a number.
-			if (now === undefined || start === undefined)
+			if (absent.length > 0)
 				return unavailable(
 					"history_unavailable",
+					[...base, ...seen, ...absent.map((k) => `series_absent:${k}`)],
+					asOf,
+				);
+			const nowBytes = points.now_bytes as number;
+			const startBytes = points.start_bytes as number;
+
+			// A stalled sampler keeps exporting its last bytes: unchanged bytes must not read as a healthy cap.
+			const endSeconds = end / 1000;
+			const ages = {
+				now: endSeconds - (points.now_sampled as number),
+				start:
+					endSeconds - p.window_hours * 3600 - (points.start_sampled as number),
+			};
+			const ageRefs = [
+				`now_sample_age_seconds:${Math.round(ages.now)}`,
+				`start_sample_age_seconds:${Math.round(ages.start)}`,
+			];
+			const stale = (["now", "start"] as const).filter(
+				(e) => ages[e] > DB_RUNWAY_MAX_SAMPLE_AGE_SECONDS,
+			);
+			// The published reason enum has no `stale`; the marker names the failed check (as `feed_stale` does for http.requests@1).
+			if (stale.length > 0)
+				return unavailable(
+					"incomplete_or_invalid_source",
 					[
 						...base,
 						...seen,
-						...(now === undefined ? ["series_absent:now"] : []),
-						...(start === undefined ? ["series_absent:start"] : []),
+						...ageRefs,
+						"stale_sample",
+						...stale.map((e) => `stale:${e}`),
 					],
 					asOf,
 				);
 
-			const growthPerDay = (now - start) / (p.window_hours / 24);
-			const headroom = p.capacity_gb * BYTES_PER_GB - now;
+			const headroomGb = p.capacity_gb - nowBytes / BYTES_PER_GB;
+			const growthGbPerDay =
+				(nowBytes - startBytes) / BYTES_PER_GB / (p.window_hours / 24);
 			const refs = [
 				...base,
 				...seen,
-				`growth_bytes_per_day:${Math.round(growthPerDay)}`,
-				`headroom_bytes:${Math.round(headroom)}`,
+				...ageRefs,
+				`headroom_gb:${round6(headroomGb)}`,
+				`growth_gb_per_day:${round6(growthGbPerDay)}`,
 			];
 			let value: number;
-			if (headroom <= 0) {
+			if (headroomGb <= 0) {
 				value = 0;
 				refs.push("headroom_exhausted");
-			} else if (growthPerDay <= 0) {
+			} else if (growthGbPerDay <= 0) {
 				value = DB_RUNWAY_CAP_DAYS;
 				refs.push("growth_nonpositive");
 			} else {
-				const days = headroom / growthPerDay;
+				const days = headroomGb / growthGbPerDay;
 				if (days >= DB_RUNWAY_CAP_DAYS) refs.push("runway_capped");
-				value = Math.round(Math.min(days, DB_RUNWAY_CAP_DAYS) * 10) / 10;
+				value = Math.round(Math.min(DB_RUNWAY_CAP_DAYS, days) * 10) / 10;
 			}
 
 			return {
 				value,
 				unit: UNIT,
 				complete: true,
-				sourceWatermarks: [{ source: `prometheus.${DATABASE_SERIES}`, asOf }],
+				sourceWatermarks: [
+					{ source: `prometheus.${BYTES_SERIES}`, asOf },
+					{ source: `prometheus.${SAMPLED_SERIES}`, asOf },
+				],
 				evidenceRefs: refs,
 			};
 		},
