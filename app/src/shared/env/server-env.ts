@@ -331,6 +331,10 @@ export const serverSchema = z.object({
   PRIVY_USER_WALLETS_SIGNING_KEY: optionalString,
   POLY_WALLET_AEAD_KEY_HEX: optionalString,
   POLY_WALLET_AEAD_KEY_ID: optionalString,
+  // copy_test_wallet (story.5037): the local Privy app that holds the agent-run test
+  // wallet. candidate-a only; never the tenant-custody app above.
+  COPY_TEST_WALLET_PRIVY_APP_ID: optionalString,
+  COPY_TEST_WALLET_PRIVY_APP_SECRET: optionalString,
 
   // Polymarket / paper execution knobs - Optional.
   POLYGON_RPC_URL: optionalUrl,
