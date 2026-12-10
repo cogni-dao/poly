@@ -22,10 +22,12 @@ const io = vi.hoisted(() => ({
   turnMineOn: vi.fn(),
   requestAccess: vi.fn(),
   listOwnAccess: vi.fn(),
+  actorKind: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/server", () => ({ getServerSessionUser: () => io.sessionUser() }));
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: () => io.agentUser() }));
+vi.mock("@/app/_lib/auth/request-identity", () => ({ resolveRequestActorKind: () => io.actorKind() }));
 vi.mock("@/app/_lib/approval-origin", () => ({ resolveAgentApprovalOrigin: () => "https://poly.example" }));
 vi.mock("@/bootstrap/container", () => ({
   getContainer: () => ({
@@ -66,6 +68,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   io.sessionUser.mockResolvedValue({ id: "person-fixture" });
   io.agentUser.mockResolvedValue({ id: "agent-fixture" });
+  io.actorKind.mockResolvedValue("agent");
   io.listMine.mockResolvedValue({ permissions: [], more: 0 });
   io.turnMineOn.mockResolvedValue({ changed: true });
 });
@@ -116,7 +119,7 @@ describe("/api/v1/agent-access/mine (human plane)", () => {
   });
 });
 
-describe("/api/v1/agent/access-requests (AI plane)", () => {
+describe("/api/v1/agent/access-requests", () => {
   const ask = (headers: Record<string, string>, body: unknown = { scope: "account:read", principal: "someone-else" }) =>
     new Request("https://poly.example/api/v1/agent/access-requests", {
       method: "POST",
@@ -140,7 +143,9 @@ describe("/api/v1/agent/access-requests (AI plane)", () => {
   });
 
   it("refuses a session ask without Poly's own Origin, before any write", async () => {
-    for (const headers of [{}, { origin: "https://evil.example" }]) {
+    io.actorKind.mockResolvedValue("user");
+    // A blank or unverifiable bearer header does not make a session a bearer: the plane is the verified token.
+    for (const headers of [{}, { origin: "https://evil.example" }, { authorization: "Bearer " }]) {
       const res = await askCreate(ask(headers));
       expect(res.status).toBe(403);
       expect(await res.json()).toEqual({ error: "invalid_origin" });
@@ -149,6 +154,7 @@ describe("/api/v1/agent/access-requests (AI plane)", () => {
   });
 
   it("lets a same-origin session ask for itself and list its own asks", async () => {
+    io.actorKind.mockResolvedValue("user");
     io.requestAccess.mockResolvedValue({ state: "pending", created: true, approvalPath: "/profile#agent-request=tok" });
     io.listOwnAccess.mockResolvedValue([]);
     const res = await askCreate(ask({ origin: "https://poly.example" }));
