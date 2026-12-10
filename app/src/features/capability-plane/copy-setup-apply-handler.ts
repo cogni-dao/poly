@@ -310,6 +310,8 @@ export function copySetupApplyHandler(
       }
     }
 
+    // A plain read, never FOR UPDATE: row-level security filters a locking read through the UPDATE policies too, which would hide an
+    // owner-created row from a delegate and turn "read-only to agents" into "absent". Every change below is revision-guarded instead.
     const [current] = (await tx
       .select(targetColumns)
       .from(polyCopyTradeTargets)
@@ -320,8 +322,7 @@ export function copySetupApplyHandler(
           isNull(polyCopyTradeTargets.disabledAt)
         )
       )
-      .limit(1)
-      .for("update")) as TargetRow[];
+      .limit(1)) as TargetRow[];
 
     if (input.target_id !== undefined && current?.id !== input.target_id) {
       return { status: "not_found" };
@@ -364,11 +365,18 @@ export function copySetupApplyHandler(
           and(
             eq(polyCopyTradeTargets.id, current.id),
             eq(polyCopyTradeTargets.billingAccountId, accountId),
+            // The row is still the one recorded as `before`; a concurrent change makes this a 409, not a silent overwrite.
+            sql`date_trunc('milliseconds', ${polyCopyTradeTargets.mirrorActivatedAt}) = ${current.mirrorActivatedAt.toISOString()}::timestamptz`,
             isNull(polyCopyTradeTargets.disabledAt)
           )
         )
         .returning(targetColumns)) as TargetRow[];
-      if (!disabled) return { status: "not_found" };
+      if (!disabled) {
+        return conflict(
+          "stale_target_policy",
+          "Target changed since it was loaded; refresh and retry"
+        );
+      }
       written = disabled;
       outcome = "disabled";
     } else {
