@@ -78,6 +78,7 @@ function store(options: {
 					keptFill: 1,
 					keptDecision: 2,
 					keptRun: 3,
+					eligibleOver7d: 1,
 				};
 			},
 		},
@@ -107,6 +108,8 @@ describe("dry-run walk", () => {
 			keptSnapshotsFill: 3,
 			keptSnapshotsDecision: 6,
 			keptSnapshotsRun: 9,
+			// One eligible row over 7 days per window, summed across the three windows.
+			eligibleOver7d: 3,
 		});
 		expect(summary.perAccount).toEqual([
 			{ billingAccountId: "acct", eligibleSnapshots: 27, eligibleBytes: 2_970 },

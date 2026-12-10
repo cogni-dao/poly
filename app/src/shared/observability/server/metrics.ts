@@ -286,11 +286,18 @@ export const polyDbRelationLastVacuumSeconds = getOrCreateGauge(
   ["database", "relation", "part"] as const
 );
 
-// task.1791071055: retention backlog age. Set by the retention job leader after a delete tick that deleted a
-// snapshot; a tick that deleted none leaves it, and a pod that never deleted exports no series.
-export const polyDbRetentionOldestDeletedHourSeconds = getOrCreateGauge(
-  "poly_db_retention_oldest_deleted_hour_seconds",
-  "Seconds from the start of the oldest UTC hour the last snapshot-deleting retention tick deleted from, to that tick's end; above 7 days means retention is behind",
+// task.1791071055: the retention window check. Only the retention job leader sets these, and only when its
+// resumable walk over every account completes with every window counted; a pod with no complete walk exports
+// no series. A completion older than 26 hours, or no series, reads unknown, never healthy.
+export const polyDbRetentionEligibleOver7d = getOrCreateGauge(
+  "poly_db_retention_eligible_over_7d",
+  "Eligible, non-sample lineage snapshots older than 7 days, counted by the last complete retention window-check walk",
+  ["database"] as const
+);
+
+export const polyDbRetentionWalkCompletedSeconds = getOrCreateGauge(
+  "poly_db_retention_walk_completed_seconds",
+  "Unix seconds when the last complete retention window-check walk finished",
   ["database"] as const
 );
 

@@ -43,11 +43,6 @@
  *   - BYTES_FIRST: a delete tick lists accounts and runs the snapshot hour batches first (at most
  *     75% of the 20s deadline), then discovers run targets and runs the null-snapshot run pass
  *     with the time left, so a slow database cannot starve the snapshot deletes (bug.5107).
- *   - BACKLOG_AGE: a delete tick returns `oldestDeletedHourStartMs`, the start of the oldest UTC
- *     hour (from `sampleHourEdgeStatement`) from which it deleted at least one snapshot; null when
- *     it deleted none, and always null in `dry_run`. The job turns it into the gauge
- *     `poly_db_retention_oldest_deleted_hour_seconds`; `poly.db_retention.pruned` logs it as
- *     `oldest_deleted_hour` (task.1791071055).
  *   - DELETE_RECHECKS_IN_STATEMENT: every delete statement re-checks the full NOT EXISTS
  *     predicate on the row it deletes, in the same statement as the candidate scan. That sees
  *     references committed before the statement began; a fill or decision committed during it
@@ -59,6 +54,13 @@
  *     each its own 5s statement, keeps its position across ticks (see
  *     `position-gap-lineage-dry-run`), logs one `complete=true` event per walk, and reports exact
  *     stored bytes by `algorithm_id` x `input_contract_version` (bug.5103).
+ *   - WINDOW_CHECK_IS_A_WALK: deletes skip a failing hour and advance per account, so what they
+ *     delete cannot prove what remains. When the job passes `windowWalk`, a delete tick does its
+ *     delete work first, then advances that same resumable walk (snapshot units of every account,
+ *     the same predicates as `dry_run`) with the rest of its deadline. The walk restarts at most
+ *     once every 24 hours from its start. The tick reports `windowWalkCompletedAtMs` only on the
+ *     tick the walk completes with every window counted; the job sets its gauges from that alone
+ *     (task.1791071055).
  * Side-effects: Postgres DELETE (delete mode) / SELECT (dry_run) through the injected service
  *   database; log events.
  * Links: task.1791071028, task.1791071055, story.5034, bug.5540,
@@ -117,6 +119,10 @@ export const RETENTION_TICK_DEADLINE_MS = 20_000;
 export const DRY_RUN_TICK_DEADLINE_MS = 150_000;
 /** After a tick that finished no window, the next tick takes this short deadline. */
 export const DRY_RUN_STALLED_TICK_DEADLINE_MS = 30_000;
+/** An eligible snapshot older than this many days is backlog behind the retention window. */
+export const BACKLOG_WINDOW_DAYS = 7;
+/** The delete-mode window-check walk restarts at most once per this interval, from its start. */
+export const WINDOW_WALK_REFRESH_MS = 24 * 60 * 60 * 1000;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
@@ -287,23 +293,16 @@ export function snapshotIsUnreferenced(
  */
 const SAMPLE_CUTOFF = sql`now() - make_interval(days => ${SAMPLE_DAYS}::int)`;
 
-/**
- * The UTC hour of the oldest aged snapshot after `after`, as timestamptz text and as epoch
- * milliseconds (`hour_start_ms`, for the backlog-age gauge), or nulls when none.
- */
+/** The UTC hour of the oldest aged snapshot after `after` (timestamptz text), or no row. */
 export function sampleHourEdgeStatement(
 	billingAccountId: string,
 	after: string,
 ): SQL {
-	return sql`SELECT e.hour_start::text AS hour_start,
-      (extract(epoch FROM e.hour_start) * 1000)::float8 AS hour_start_ms
-    FROM (
-      SELECT date_trunc('hour', min(s.created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS hour_start
-      FROM poly_algorithm_input_snapshots s
-      WHERE s.billing_account_id = ${billingAccountId}
-        AND s.created_at > ${after}::timestamptz
-        AND s.created_at < ${cutoff}
-    ) e`;
+	return sql`SELECT (date_trunc('hour', min(s.created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::text AS hour_start
+    FROM poly_algorithm_input_snapshots s
+    WHERE s.billing_account_id = ${billingAccountId}
+      AND s.created_at > ${after}::timestamptz
+      AND s.created_at < ${cutoff}`;
 }
 
 /**
@@ -553,6 +552,9 @@ export function dryRunSnapshotsStatement(
       COALESCE(sum(bytes) FILTER (WHERE eligible), 0)::bigint AS eligible_bytes,
       count(*) FILTER (WHERE eligible AND hour_rank = 1 AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int))::int AS sample_rows,
       COALESCE(sum(bytes) FILTER (WHERE eligible AND hour_rank = 1 AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int)), 0)::bigint AS sample_bytes,
+      count(*) FILTER (WHERE eligible
+        AND NOT (hour_rank = 1 AND created_at >= ${at} - make_interval(days => ${SAMPLE_DAYS - LINEAGE_RETENTION_HOURS / 24}::int))
+        AND created_at < ${at} - make_interval(hours => ${BACKLOG_WINDOW_DAYS * 24 - LINEAGE_RETENTION_HOURS}::int))::int AS eligible_over_7d,
       count(*) FILTER (WHERE aged AND has_fill)::int AS kept_fill,
       count(*) FILTER (WHERE aged AND NOT has_fill AND has_decision)::int AS kept_decision,
       count(*) FILTER (WHERE aged AND NOT has_fill AND NOT has_decision AND has_kept_run)::int AS kept_run
@@ -643,8 +645,6 @@ export type { RunTarget } from "./position-gap-lineage-dry-run";
 export interface SampleHourStep {
 	/** Null when the account has no aged snapshot after the cursor. */
 	hourStart: string | null;
-	/** `hourStart` as epoch milliseconds; null with it. */
-	hourStartMs: number | null;
 	/** Snapshots deleted in this batch. */
 	snapshots: number;
 	snapshotBytes: number;
@@ -677,7 +677,7 @@ export interface LineageRetentionStore extends DryRunStore {
 	): Promise<SampleHourStep>;
 	/** `SHOW max_wal_size`: the WAL bound a tick's deletes must stay under. */
 	maxWalSize(): Promise<string>;
-	/** `current_database()`: the `database` label of the backlog-age gauge. */
+	/** `current_database()`: the `database` label of the window-check gauges. */
 	currentDatabase(): Promise<string>;
 }
 
@@ -746,7 +746,6 @@ export function createLineageRetentionStore(
 				if (hourStart === null) {
 					return {
 						hourStart: null,
-						hourStartMs: null,
 						snapshots: 0,
 						snapshotBytes: 0,
 						runs: 0,
@@ -800,10 +799,8 @@ export function createLineageRetentionStore(
 						sql`SELECT LEAST(${hourStart}::timestamptz + interval '1 hour' - interval '1 microsecond', ${cutoff})::text AS edge`,
 					),
 				)[0]?.edge;
-				const hourStartMs = Number(edge?.hour_start_ms);
 				return {
 					hourStart,
-					hourStartMs: Number.isFinite(hourStartMs) ? hourStartMs : null,
 					snapshots: snaps.rows,
 					snapshotBytes: snaps.bytes,
 					runs,
@@ -870,6 +867,10 @@ export function createLineageRetentionStore(
 				keptFill: rows.reduce((n, r) => n + Number(r.kept_fill ?? 0), 0),
 				keptDecision: rows.reduce((n, r) => n + Number(r.kept_decision ?? 0), 0),
 				keptRun: rows.reduce((n, r) => n + Number(r.kept_run ?? 0), 0),
+				eligibleOver7d: rows.reduce(
+					(n, r) => n + Number(r.eligible_over_7d ?? 0),
+					0,
+				),
 			};
 		},
 		async maxWalSize() {
@@ -898,11 +899,6 @@ export interface LineageRetentionResult {
 	runsDeleted: number;
 	snapshotsDeleted: number;
 	snapshotBytesDeleted: number;
-	/**
-	 * Delete mode only: epoch ms of the start of the oldest UTC hour from which this tick
-	 * deleted at least one snapshot; null when it deleted none (task.1791071055).
-	 */
-	oldestDeletedHourStartMs: number | null;
 	/** Statements that deleted at least one row. */
 	batches: number;
 	/** Replay samples kept in the hours this tick walked. */
@@ -915,6 +911,13 @@ export interface LineageRetentionResult {
 	maxWalSize: string | null;
 	/** Dry run only: a finished walk is still fresh, so this tick did nothing. */
 	dryRunFresh: boolean;
+	/**
+	 * Delete mode with `windowWalk` only: the window-check walk after this tick's windows; null
+	 * when the tick took no window (the last complete walk is under 24 hours old, or no time).
+	 */
+	windowWalk: DryRunSummary | null;
+	/** Set only on the tick whose windows completed the window-check walk: its finish time. */
+	windowWalkCompletedAtMs: number | null;
 	/** Batches skipped on FK violation 23503. */
 	fkSkips: number;
 	/** Units (target or account) that failed and were dropped for this tick. */
@@ -958,6 +961,11 @@ export interface LineageRetentionDeps {
 	sampleCursors?: SampleCursors;
 	/** Dry run only: the walk the job keeps across ticks; a fresh one per tick when absent. */
 	dryRunWalk?: DryRunWalk;
+	/**
+	 * Delete mode only: the window-check walk the job keeps across ticks. Absent means the tick
+	 * runs no window check.
+	 */
+	windowWalk?: DryRunWalk;
 	runsPerTick?: number;
 	snapshotsPerTick?: number;
 }
@@ -1007,13 +1015,14 @@ export async function pruneUnreferencedPositionGapLineage(
 		runsDeleted: 0,
 		snapshotsDeleted: 0,
 		snapshotBytesDeleted: 0,
-		oldestDeletedHourStartMs: null,
 		batches: 0,
 		samplesSeen: 0,
 		sampleHoursSkipped: 0,
 		dryRun: null,
 		maxWalSize: null,
 		dryRunFresh: false,
+		windowWalk: null,
+		windowWalkCompletedAtMs: null,
 		fkSkips: 0,
 		failures: 0,
 		failedCode: null,
@@ -1152,15 +1161,6 @@ export async function pruneUnreferencedPositionGapLineage(
 					snapshotsLeft -= got.snapshots;
 					await yieldToEventLoop();
 				}
-				// The backlog age counts hours that lost a snapshot; a runs-only batch does not count.
-				if (
-					got.snapshots > 0 &&
-					got.hourStartMs !== null &&
-					(result.oldestDeletedHourStartMs === null ||
-						got.hourStartMs < result.oldestDeletedHourStartMs)
-				) {
-					result.oldestDeletedHourStartMs = got.hourStartMs;
-				}
 				cursors.positions.set(account, got.nextAfter);
 				// An hour with more to delete, or more hours after it, keeps the account active.
 				// A batch that could not delete what it planned drops the account for this tick.
@@ -1203,6 +1203,35 @@ export async function pruneUnreferencedPositionGapLineage(
 			activeTargets = next;
 		}
 
+		// Window check (task.1791071055): the rest of the deadline advances a resumable walk over
+		// every account's snapshots. It never sets `hitDeadline`, which reports the delete work.
+		const ww = deps.windowWalk;
+		if (ww && now() - startedAt < deadlineMs) {
+			if (
+				ww.completedAtMs !== null &&
+				ww.startedAtMs !== null &&
+				now() - ww.startedAtMs >= WINDOW_WALK_REFRESH_MS
+			) {
+				resetDryRunWalk(ww);
+			}
+			if (ww.completedAtMs === null) {
+				if (ww.units === null) {
+					// Snapshot units only: the backlog count needs no run windows.
+					const frozen = await deps.store.walkCutoff();
+					startDryRunWalk(ww, [], accounts, now(), frozen);
+				}
+				await advanceDryRunWalk(
+					deps.store,
+					ww,
+					() => now() - startedAt >= deadlineMs,
+				);
+				if (isWalkDone(ww)) {
+					ww.completedAtMs = now();
+					result.windowWalkCompletedAtMs = ww.completedAtMs;
+				}
+				result.windowWalk = summarizeDryRunWalk(ww);
+			}
+		}
 	} catch (err: unknown) {
 		// A discovery statement (indexes, accounts or run targets) failed; earlier deletes stand.
 		result.failures += 1;
@@ -1211,6 +1240,23 @@ export async function pruneUnreferencedPositionGapLineage(
 		result.durationMs = now() - startedAt;
 	}
 	return result;
+}
+
+/** The window-check fields of `poly.db_retention.pruned`; null when the tick took no window. */
+function windowWalkFields(result: LineageRetentionResult) {
+	const w = result.windowWalk;
+	if (w === null) return null;
+	return {
+		complete: w.complete,
+		completed_this_tick: result.windowWalkCompletedAtMs !== null,
+		units_done: w.unitsDone,
+		units_total: w.unitsTotal,
+		windows: w.windows,
+		failed_units: w.failedUnits,
+		cutoff: w.cutoff,
+		// A partial count is not the backlog; only a complete walk reports it.
+		eligible_over_7d: w.complete ? w.eligibleOver7d : null,
+	};
 }
 
 export interface LineageRetentionTickDeps extends LineageRetentionDeps {
@@ -1306,10 +1352,6 @@ export async function runPositionGapLineageRetentionTick(
 				runs_deleted: result.runsDeleted,
 				snapshots_deleted: result.snapshotsDeleted,
 				snapshot_bytes_deleted: result.snapshotBytesDeleted,
-				oldest_deleted_hour:
-					result.oldestDeletedHourStartMs === null
-						? null
-						: new Date(result.oldestDeletedHourStartMs).toISOString(),
 				samples_seen: result.samplesSeen,
 				hours_skipped: result.sampleHoursSkipped,
 				batches: result.batches,
@@ -1321,9 +1363,23 @@ export async function runPositionGapLineageRetentionTick(
 				accounts: result.accountsSeen,
 				run_statements: result.runStatements,
 				snapshot_statements: result.snapshotStatements,
+				window_walk: windowWalkFields(result),
 			},
 			"position-gap lineage retention tick complete",
 		);
+		const w = result.windowWalk;
+		if (w && w.failedUnits > 0) {
+			deps.logger.warn(
+				{
+					event: EVENT_NAMES.POLY_DB_RETENTION_FAILED,
+					...common,
+					phase: "window_walk",
+					code: w.failedCode,
+					failures: w.failedUnits,
+				},
+				"position-gap lineage retention window-check unit failed; the next tick retries it",
+			);
+		}
 	}
 	if (result.failures > 0) {
 		deps.logger.warn(

@@ -15,13 +15,15 @@
  *     (`retentionModeFor`); there is no env switch to flip it.
  *   - TICK_IS_SELF_HEALING: ticks never overlap and never throw; the service logs failures.
  *   - TIMERS_UNREFD: neither timer keeps the process alive.
- *   - BACKLOG_AGE_GAUGE: after a delete tick that deleted a snapshot, sets
- *     `poly_db_retention_oldest_deleted_hour_seconds{database}` to now minus the start of the oldest
- *     UTC hour it deleted from (task.1791071055). A tick that deleted no snapshot, and every dry-run
- *     tick, leaves the gauge unchanged, so a pod that never deleted exports no series. The
- *     `database` label is `current_database()`, read once, like the storage gauges.
- * Side-effects: starts timers; Postgres DELETEs through the injected service database; sets one
- *   process-local gauge.
+ *   - WINDOW_CHECK_GAUGES: in delete mode the job keeps a window-check walk across ticks
+ *     (restarted at most once every 24 hours). Only on the tick that walk completes with every
+ *     window counted does it set `poly_db_retention_eligible_over_7d{database}` (the count) and
+ *     `poly_db_retention_walk_completed_seconds{database}` (the finish time). An incomplete walk,
+ *     a failed unit and every dry-run tick leave both unchanged, so nothing exports 0 before the
+ *     first complete walk. The `database` label is `current_database()`, read once, like the
+ *     storage gauges (task.1791071055).
+ * Side-effects: starts timers; Postgres DELETEs through the injected service database; sets
+ *   two process-local gauges.
  * Links: task.1791071028, task.1791071055, story.5034,
  *   src/features/copy-trade/position-gap-lineage-retention.ts,
  *   https://poly.cognidao.org/knowledge/poly-storage-retention
@@ -40,7 +42,10 @@ import {
 	runPositionGapLineageRetentionTick,
 } from "@/features/copy-trade/position-gap-lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
-import { polyDbRetentionOldestDeletedHourSeconds } from "@/shared/observability/server/metrics";
+import {
+	polyDbRetentionEligibleOver7d,
+	polyDbRetentionWalkCompletedSeconds,
+} from "@/shared/observability/server/metrics";
 
 export const LINEAGE_RETENTION_POLL_MS = 5 * 60 * 1000;
 export const LINEAGE_RETENTION_FIRST_RUN_DELAY_MS = 3 * 60 * 1000;
@@ -48,21 +53,30 @@ export const LINEAGE_RETENTION_FIRST_RUN_DELAY_MS = 3 * 60 * 1000;
 export type PositionGapLineageRetentionJobStopFn = () => void;
 
 /**
- * Set the backlog-age gauge from a tick result: seconds from the oldest deleted hour's start to
- * `nowMs`. Returns false, and leaves the gauge as it was, for a dry run or a tick that deleted no
- * snapshot.
+ * Set the window-check gauges from a tick result. Returns false, and leaves both gauges as they
+ * were, unless this delete tick completed the walk with every window counted.
  */
-export function publishRetentionBacklogAge(
-	result: Pick<LineageRetentionResult, "mode" | "oldestDeletedHourStartMs">,
+export function publishRetentionWindowCheck(
+	result: Pick<
+		LineageRetentionResult,
+		"mode" | "windowWalk" | "windowWalkCompletedAtMs"
+	>,
 	database: string,
-	nowMs: number,
 ): boolean {
-	if (result.mode !== "delete" || result.oldestDeletedHourStartMs === null) {
+	const walk = result.windowWalk;
+	if (
+		result.mode !== "delete" ||
+		result.windowWalkCompletedAtMs === null ||
+		walk === null ||
+		!walk.complete ||
+		walk.failedUnits > 0
+	) {
 		return false;
 	}
-	polyDbRetentionOldestDeletedHourSeconds
+	polyDbRetentionEligibleOver7d.labels({ database }).set(walk.eligibleOver7d);
+	polyDbRetentionWalkCompletedSeconds
 		.labels({ database })
-		.set(Math.max(0, nowMs - result.oldestDeletedHourStartMs) / 1000);
+		.set(result.windowWalkCompletedAtMs / 1000);
 	return true;
 }
 
@@ -88,7 +102,9 @@ export function startPositionGapLineageRetentionJob(
 	const dryRunWalk = newDryRunWalk();
 	// The delete mode's per-account hour cursors; they reset daily and at restart (task.1791071033).
 	const sampleCursors = newSampleCursors(Date.now());
-	// The gauge's `database` label, read on the first tick that has a value to set.
+	// The delete mode's window-check walk; it restarts at most once a day (task.1791071055).
+	const windowWalk = newDryRunWalk();
+	// The gauges' `database` label, read on the first completed window check.
 	let database: string | null = null;
 	let running = false;
 	let interval: ReturnType<typeof setInterval> | undefined;
@@ -111,24 +127,22 @@ export function startPositionGapLineageRetentionJob(
 				mode: deps.mode,
 				dryRunWalk,
 				sampleCursors,
+				windowWalk,
 				logger: log,
 			});
-			if (
-				result.mode === "delete" &&
-				result.oldestDeletedHourStartMs !== null
-			) {
+			if (result.windowWalkCompletedAtMs !== null) {
 				try {
 					database ??= await store.currentDatabase();
-					publishRetentionBacklogAge(result, database, Date.now());
+					publishRetentionWindowCheck(result, database);
 				} catch (err: unknown) {
-					// The deletes stand; only this tick's gauge update is lost.
+					// The walk stays complete; its gauges wait for the next complete walk.
 					log.warn(
 						{
 							event: EVENT_NAMES.POLY_DB_RETENTION_FAILED,
+							phase: "window_check_gauges",
 							code: retentionErrorCode(err),
-							phase: "backlog_age_gauge",
 						},
-						"position-gap lineage retention could not set the backlog-age gauge",
+						"position-gap lineage retention could not set the window-check gauges",
 					);
 				}
 			}
