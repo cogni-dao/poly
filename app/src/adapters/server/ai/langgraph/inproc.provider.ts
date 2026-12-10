@@ -84,7 +84,11 @@ export interface PolyProviderWiring {
   readonly log?: ProviderLogger;
 }
 
-/** Poly's run scope (`ExecutionScope`) seen as the package's `RunScopePort`. The launcher sets `actorUserId`; that caller is the run's subject. */
+/**
+ * Poly's run scope (`ExecutionScope`) seen as the package's `RunScopePort`. The launcher sets `subjectUserId` (never the system
+ * principal) beside Poly's `actorUserId`; the provider's subject falls back to `actorUserId` so a system-principal run keeps Poly's
+ * provider behavior. A write's actor never comes from either: it is the principal the guard binds (`actingPrincipal`, task.0133).
+ */
 const polyRunScope: RunScopePort = {
   current() {
     const scope = getExecutionScope();
