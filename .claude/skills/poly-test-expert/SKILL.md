@@ -5,7 +5,7 @@ description: "Prove a Poly placement change live on candidate-a in minutes: give
 
 # Poly test expert
 
-Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the leased target write), `validate-candidate` §4c, `copy-test-wallet` (why it never places orders). Setting up a wallet: follow hub skill `poly-test-wallet-bootstrap`.
+Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the agent write grant), `validate-candidate` §4c, `copy-test-wallet` (why it never places orders). Setting up a wallet: follow hub skill `poly-test-wallet-bootstrap`.
 
 ## Your config lives in your .env.cogni
 
