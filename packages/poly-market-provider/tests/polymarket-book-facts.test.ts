@@ -391,9 +391,12 @@ describe("refusals carry a named reason, never a default", () => {
     ]);
     expect(client.listAssets()).toEqual([TOKEN_A, TOKEN_B]);
 
-    // Changes before the resync snapshot refuse without a second resync.
+    // Changes before the resync snapshot keep the drop reason, without a second resync.
     socket.message(change(TOKEN_A, "0.41", "3", "BUY", "0.41", "0.42"));
-    expect(facts.at(-1)).toMatchObject({ reason: "no_snapshot" });
+    expect(facts.at(-1)).toMatchObject({
+      reason: "malformed",
+      detail: "awaiting_resync_snapshot",
+    });
     expect(socket.sent).toHaveLength(sentBefore + 2);
 
     // The resync snapshot restores the token.
@@ -580,6 +583,133 @@ describe("refusals carry a named reason, never a default", () => {
   });
 });
 
+describe("review defects (PR #441 Standards: H1, H2, H3)", () => {
+  const subscribeFrames = (socket: FakeWebSocket, from = 0) =>
+    socket.sent
+      .slice(from)
+      .filter((f) => f.startsWith("{"))
+      .map((f) => JSON.parse(f) as { operation?: string });
+
+  it("H1: a throwing onBook listener neither blocks the resync nor the reconnect", async () => {
+    vi.useFakeTimers();
+    const lines: LogLine[] = [];
+    const { client, socket } = harness([TOKEN_A], lines);
+    client.onBook(() => {
+      throw new Error("consumer bug");
+    });
+
+    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+    const sentBefore = socket.sent.length;
+    socket.message(change(TOKEN_A, "1.5", "3", "BUY", "0.40", "0.42"));
+    expect(subscribeFrames(socket, sentBefore)).toEqual([
+      { assets_ids: [TOKEN_A], operation: "unsubscribe" },
+      { assets_ids: [TOKEN_A], operation: "subscribe" },
+    ]);
+    socket.message(book(TOKEN_A, [["0.41", "3"]], [["0.42", "7"]]));
+    expect(client.getBookTop(TOKEN_A)).toMatchObject({ status: "available" });
+    expect(
+      lines.filter((l) => l.obj.event === POLYMARKET_BOOK_EVENTS.listenerError)
+    ).toHaveLength(1);
+
+    socket.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    await client.close();
+  });
+
+  it("H2: frames for an unsubscribed token leave no state, no read and no summary", async () => {
+    vi.useFakeTimers();
+    const lines: LogLine[] = [];
+    const { client, socket, facts } = harness([TOKEN_A, TOKEN_B], lines);
+    client.unsubscribeAsset(TOKEN_B);
+
+    // In flight after the unsubscribe, a sibling in a shared change, and a stranger.
+    socket.message(book(TOKEN_B, [["0.57", "10"]], [["0.59", "7"]]));
+    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+    socket.message({
+      ...change(TOKEN_A, "0.41", "2", "BUY", "0.41", "0.42"),
+      price_changes: [
+        { asset_id: TOKEN_A, price: "0.41", size: "2", side: "BUY", best_bid: "0.41", best_ask: "0.42" },
+        { asset_id: TOKEN_B, price: "0.59", size: "2", side: "SELL", best_bid: "0.57", best_ask: "0.59" },
+      ],
+    });
+    socket.message(book("999", [["0.10", "1"]], [["0.20", "1"]]));
+
+    expect(new Set(facts.map(tokenOf))).toEqual(new Set([TOKEN_A]));
+    expect(client.getBookTop(TOKEN_B)).toBeNull();
+    expect(client.getBookTop("999")).toBeNull();
+    vi.advanceTimersByTime(60_000);
+    const summaries = lines.filter(
+      (l) => l.obj.event === POLYMARKET_BOOK_EVENTS.summary
+    );
+    expect(summaries.map((l) => l.obj.token_id)).toEqual([TOKEN_A]);
+    await client.close();
+  });
+
+  it("H3: a token that desyncs on every snapshot gets bounded resyncs and log lines", async () => {
+    vi.useFakeTimers();
+    const lines: LogLine[] = [];
+    const { client, socket } = harness([TOKEN_A], lines);
+    const sentBefore = socket.sent.length;
+    const linesBefore = lines.length;
+
+    // 50 cycles over 10 s: a snapshot, then a change the venue disagrees with.
+    for (let cycle = 0; cycle < 50; cycle += 1) {
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42"));
+      await vi.advanceTimersByTimeAsync(200);
+    }
+
+    // Cooldowns 2 s, 4 s, 8 s → resyncs at t=0, ~2 s and ~6 s only.
+    const resyncFrames = subscribeFrames(socket, sentBefore);
+    expect(resyncFrames.length).toBeLessThanOrEqual(6);
+    expect(resyncFrames.length).toBeGreaterThanOrEqual(4);
+    const storm = lines
+      .slice(linesBefore)
+      .filter(
+        (l) =>
+          String(l.obj.event).startsWith("poly.market_data.book") ||
+          l.obj.event === "poly.wallet_watch.ws.subscribe"
+      );
+    expect(storm.map((l) => l.obj.event)).toEqual([
+      POLYMARKET_BOOK_EVENTS.refused,
+    ]);
+    // Held between resyncs, the token stays refused with the drop reason.
+    expect(client.getBookTop(TOKEN_A)).toMatchObject({ reason: "book_desync" });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const summary = lines.find(
+      (l) => l.obj.event === POLYMARKET_BOOK_EVENTS.summary
+    );
+    // Still wanted after the last desync, the resync keeps retrying on the cooldown.
+    // The minute summary carries the resync count instead of a line per resync.
+    expect(Number(summary?.obj.resyncs)).toBeGreaterThanOrEqual(resyncFrames.length / 2);
+    expect(Number(summary?.obj.resyncs)).toBeLessThanOrEqual(
+      subscribeFrames(socket, sentBefore).length / 2
+    );
+    expect(subscribeFrames(socket, sentBefore).length).toBeLessThanOrEqual(12);
+    await client.close();
+  });
+
+  it("H3: a resync whose snapshot never arrives is re-sent after the cooldown", async () => {
+    vi.useFakeTimers();
+    const { client, socket } = harness([TOKEN_A]);
+    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+    const sentBefore = socket.sent.length;
+    socket.message(change(TOKEN_A, "1.5", "3", "BUY", "0.40", "0.42"));
+    expect(subscribeFrames(socket, sentBefore)).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(subscribeFrames(socket, sentBefore)).toHaveLength(4);
+
+    socket.message(book(TOKEN_A, [["0.41", "3"]], [["0.42", "7"]]));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(subscribeFrames(socket, sentBefore)).toHaveLength(4);
+    expect(client.getBookTop(TOKEN_A)).toMatchObject({ status: "available" });
+    await client.close();
+  });
+});
+
 // Live shapes read 2026-12-10 from clob.polymarket.com for nba-cle-mia-2026-12-10 (trimmed).
 const CLE_MIA = "0xe5452abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718";
 const CLE = "55951334742819832417908353635504101585649649532376881575066367742283377976964";
@@ -687,6 +817,38 @@ describe("token metadata", () => {
     now += 600_001;
     expect(await reader.read(CLE_MIA, CLE)).toMatchObject({ source: "clob" });
     expect(urls).toHaveLength(4);
+  });
+
+  it("maps a non-JSON 2xx body to malformed and lets one caller abort alone", async () => {
+    const notJson = (async () =>
+      new Response("<html>cf</html>", { status: 200 })) as typeof fetch;
+    const bad = createPolymarketTokenMetadataReader({
+      source: new PolymarketClobPublicClient({ fetch: notJson }),
+    });
+    expect(await bad.read(CLE_MIA, CLE)).toMatchObject({
+      status: "unavailable",
+      reason: "malformed",
+    });
+
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slow = (async (input: string | URL) => {
+      await gate;
+      const body = String(input).includes("/clob-markets/") ? clobMarketsBody : marketsBody;
+      return new Response(JSON.stringify(body), { status: 200 });
+    }) as typeof fetch;
+    const reader = createPolymarketTokenMetadataReader({
+      source: new PolymarketClobPublicClient({ fetch: slow }),
+    });
+    const controller = new AbortController();
+    const first = reader.read(CLE_MIA, CLE, controller.signal);
+    const second = reader.read(CLE_MIA, MIA);
+    controller.abort();
+    release?.();
+    expect(await first).toMatchObject({ reason: "network", detail: "aborted" });
+    expect(await second).toMatchObject({ status: "available" });
   });
 
   it("returns a named refusal on HTTP failure and does not cache it", async () => {

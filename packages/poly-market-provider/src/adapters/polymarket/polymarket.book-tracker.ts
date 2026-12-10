@@ -10,6 +10,8 @@
  *   - SNAPSHOT_THEN_DELTAS — a token is available only after a full `book`; a `price_change` sets one level (size 0 removes it).
  *   - WIRE_TOP_CHECK — after a message's changes for one token are applied, the rebuilt best bid/ask must equal the venue's `best_bid`/`best_ask` on the last change for that token, else `book_desync` and resync.
  *   - SEQUENCE_CURSOR — per token `(epoch, seq)` exactly as the NEX sequencing guide prescribes: duplicates drop, a gap or new epoch refuses `sequence_gap` and asks for a resync, an unsequenced snapshot is the baseline.
+ *   - TRACKED_TOKENS_ONLY — with `isTracked`, frames for unsubscribed tokens create no state and no fact, so state is bounded by the subscription set.
+ *   - DROP_REASON_HOLDS — after a book is dropped, later changes refuse with the drop reason (e.g. `book_desync`) until the next snapshot.
  *   - REFUSE_NEVER_DEFAULT — crossed, one-sided, malformed or out-of-sequence books yield `BookTopUnavailable` with a named reason, never a zero price or an empty book.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/market-maker-pricing-engine, work item task.1791071064
@@ -145,11 +147,20 @@ interface TokenState {
   hasBook: boolean;
   /** A resync was requested for a dropped book and its snapshot has not arrived. */
   resyncRequested: boolean;
+  /** Why the book was dropped; later changes refuse with it until the next snapshot. */
+  dropReason: BookTopUnavailableReason | null;
   cursor: Cursor;
   last: BookTopRead | undefined;
 }
 
 const UNSEQUENCED: Cursor = { epoch: "", seq: 0 };
+
+const EMPTY: BookTrackerApplyResult = {
+  facts: [],
+  resync: [],
+  ignored: [],
+  unattributedMalformed: false,
+};
 
 function toPrice(raw: unknown): number | null {
   if (typeof raw !== "string" && typeof raw !== "number") return null;
@@ -202,15 +213,36 @@ function freshState(conditionId: string | null): TokenState {
     tickSize: null,
     hasBook: false,
     resyncRequested: false,
+    dropReason: null,
     cursor: { ...UNSEQUENCED },
     last: undefined,
   };
 }
 
-export function createPolymarketBookTracker(): PolymarketBookTracker {
-  const states = new Map<string, TokenState>();
+export interface PolymarketBookTrackerConfig {
+  /**
+   * TRACKED_TOKENS_ONLY — state is kept only for tokens this predicate accepts
+   * (the client passes "has a subscriber"). Frames for any other token, such as
+   * one still in flight after an unsubscribe, are dropped without a fact.
+   * Default: every token.
+   */
+  readonly isTracked?: (tokenId: string) => boolean;
+}
 
-  function stateFor(tokenId: string, conditionId: string | null): TokenState {
+export function createPolymarketBookTracker(
+  config: PolymarketBookTrackerConfig = {}
+): PolymarketBookTracker {
+  const states = new Map<string, TokenState>();
+  const isTracked = config.isTracked ?? (() => true);
+
+  function stateFor(
+    tokenId: string,
+    conditionId: string | null
+  ): TokenState | null {
+    if (!isTracked(tokenId)) {
+      states.delete(tokenId);
+      return null;
+    }
     let state = states.get(tokenId);
     if (!state) {
       state = freshState(conditionId);
@@ -247,7 +279,11 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
   }
 
   /** Drop the book and mark it for resync. Returns true when a resync frame should be sent. */
-  function dropBook(state: TokenState): boolean {
+  function dropBook(
+    state: TokenState,
+    reason: BookTopUnavailableReason
+  ): boolean {
+    state.dropReason = reason;
     state.bids.clear();
     state.asks.clear();
     state.hasBook = false;
@@ -349,7 +385,8 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
         return { facts: [], resync: [], ignored: [], unattributedMalformed: true };
       }
       const state = stateFor(assetId, null);
-      const resync = dropBook(state) ? [assetId] : [];
+      if (!state) return EMPTY;
+      const resync = dropBook(state, "malformed") ? [assetId] : [];
       return {
         facts: [
           refuse(assetId, state, "malformed", "book", null, ctx, "schema"),
@@ -361,6 +398,7 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
     }
     const frame = parsed.data;
     const state = stateFor(frame.asset_id, frame.market);
+    if (!state) return EMPTY;
     const sourceTimestampMs = toTimestamp(frame.timestamp);
     const bids = readLevels(frame.bids);
     const asks = readLevels(frame.asks);
@@ -372,7 +410,7 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
       asks === null ||
       tick === null
     ) {
-      const resync = dropBook(state) ? [frame.asset_id] : [];
+      const resync = dropBook(state, "malformed") ? [frame.asset_id] : [];
       return {
         facts: [
           refuse(
@@ -416,6 +454,7 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
     if (tick !== undefined) state.tickSize = tick;
     state.hasBook = true;
     state.resyncRequested = false;
+    state.dropReason = null;
     state.cursor = incoming;
     state.conditionId = frame.market;
     return {
@@ -455,7 +494,8 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
       const resync: string[] = [];
       for (const assetId of assetIds) {
         const state = stateFor(assetId, null);
-        if (dropBook(state)) resync.push(assetId);
+        if (!state) continue;
+        if (dropBook(state, "malformed")) resync.push(assetId);
         facts.push(
           refuse(assetId, state, "malformed", "price_change", null, ctx, "schema")
         );
@@ -478,8 +518,9 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
 
     for (const [assetId, entries] of byAsset) {
       const state = stateFor(assetId, frame.market);
+      if (!state) continue;
       if (sourceTimestampMs === null) {
-        if (dropBook(state)) resync.push(assetId);
+        if (dropBook(state, "malformed")) resync.push(assetId);
         facts.push(
           refuse(assetId, state, "malformed", "price_change", null, ctx, "timestamp")
         );
@@ -489,7 +530,15 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
       // so a change before it is refused without asking again.
       if (!state.hasBook) {
         facts.push(
-          refuse(assetId, state, "no_snapshot", "price_change", sourceTimestampMs, ctx)
+          refuse(
+            assetId,
+            state,
+            state.dropReason ?? "no_snapshot",
+            "price_change",
+            sourceTimestampMs,
+            ctx,
+            state.dropReason ? "awaiting_resync_snapshot" : undefined
+          )
         );
         continue;
       }
@@ -539,7 +588,7 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
       }
 
       if (refusal) {
-        if (dropBook(state)) resync.push(assetId);
+        if (dropBook(state, refusal.reason)) resync.push(assetId);
         facts.push(
           refuse(
             assetId,
@@ -559,7 +608,7 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
       const wireBid = toWireBest(lastApplied.best_bid);
       const wireAsk = toWireBest(lastApplied.best_ask);
       if (wireBid === "malformed" || wireAsk === "malformed") {
-        if (dropBook(state)) resync.push(assetId);
+        if (dropBook(state, "malformed")) resync.push(assetId);
         facts.push(
           refuse(assetId, state, "malformed", "price_change", sourceTimestampMs, ctx, "best_bid_ask")
         );
@@ -573,7 +622,7 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
         const askOk = wireAsk === undefined || wireAsk === ask;
         if (!bidOk || !askOk) {
           const detail = `rebuilt=${bid}/${ask} venue=${wireBid}/${wireAsk}`;
-          if (dropBook(state)) resync.push(assetId);
+          if (dropBook(state, "book_desync")) resync.push(assetId);
           facts.push(
             refuse(assetId, state, "book_desync", "price_change", sourceTimestampMs, ctx, detail)
           );
@@ -604,7 +653,8 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
         return { facts: [], resync: [], ignored: [], unattributedMalformed: true };
       }
       const state = stateFor(assetId, null);
-      const resync = dropBook(state) ? [assetId] : [];
+      if (!state) return EMPTY;
+      const resync = dropBook(state, "malformed") ? [assetId] : [];
       return {
         facts: [
           refuse(assetId, state, "malformed", "tick_size_change", sourceTimestampMs, ctx, "tick_size")
@@ -615,11 +665,19 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
       };
     }
     const state = stateFor(parsed.data.asset_id, parsed.data.market);
+    if (!state) return EMPTY;
     state.tickSize = tick;
     if (!state.hasBook) {
       return {
         facts: [
-          refuse(parsed.data.asset_id, state, "no_snapshot", "tick_size_change", sourceTimestampMs, ctx)
+          refuse(
+            parsed.data.asset_id,
+            state,
+            state.dropReason ?? "no_snapshot",
+            "tick_size_change",
+            sourceTimestampMs,
+            ctx
+          )
         ],
         resync: [],
         ignored: [],
@@ -658,6 +716,7 @@ export function createPolymarketBookTracker(): PolymarketBookTracker {
         state.hasBook = false;
         // The reconnect's initial subscribe frame re-snapshots every token.
         state.resyncRequested = false;
+        state.dropReason = null;
         state.cursor = { ...UNSEQUENCED };
       }
       return facts;

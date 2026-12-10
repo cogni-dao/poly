@@ -7,7 +7,8 @@
  * Scope: In-memory cache and lookup only. HTTP happens only through the injected source. Does not read env, does not log per read.
  * Invariants:
  *   - CACHE_PER_CONDITION — one CLOB read serves every outcome token of a condition until `ttlMs` (default `TOKEN_METADATA_STALE_AFTER_MS`, 10 min) passes; concurrent reads of one condition share one request; the cache holds at most `maxEntries` conditions (LRU).
- *   - FAILURES_NOT_CACHED — an unavailable read is returned, logged once per call, and retried on the next call.
+ *   - FAILURES_NOT_CACHED — an unavailable read is returned and retried on the next call; its warning is logged at most once per minute per (condition, reason).
+ *   - SHARED_REQUEST_UNABORTABLE — the shared CLOB request takes no caller signal; a caller whose signal aborts gets `network`/`aborted` alone, while other callers keep waiting.
  *   - UNKNOWN_IS_UNAVAILABLE — a token that is not one of the market's outcome tokens is `token_not_in_market`, never a borrowed sibling's metadata.
  * Side-effects: none by itself (in-memory cache; HTTP through the source).
  * Links: https://poly.cognidao.org/knowledge/market-maker-pricing-engine, https://poly.cognidao.org/knowledge/poly-copy-data-sources (rate-limit rules: cache market metadata by condition), work item task.1791071064
@@ -74,6 +75,18 @@ export function createPolymarketTokenMetadataReader(
     component: "market-data",
     subcomponent: "polymarket-token-metadata",
   });
+  const lastWarnedAt = new Map<string, number>();
+  const WARN_EVERY_MS = 60_000;
+  const warnUnavailable = (fields: Record<string, unknown>) => {
+    if (!log) return;
+    const key = `${fields.condition_id}:${fields.reason}`;
+    const at = now();
+    const last = lastWarnedAt.get(key);
+    if (last !== undefined && at - last < WARN_EVERY_MS) return;
+    lastWarnedAt.set(key, at);
+    if (lastWarnedAt.size > maxEntries) lastWarnedAt.clear();
+    log.warn({ event: POLYMARKET_TOKEN_METADATA_EVENTS.unavailable, ...fields });
+  };
   /** Insertion-ordered: first key = least recently used. */
   const cache = new Map<string, CacheEntry>();
   const inFlight = new Map<
@@ -98,8 +111,7 @@ export function createPolymarketTokenMetadataReader(
   ): TokenMetadataRead => {
     const token = entry.value.tokens.find((t) => t.tokenId === tokenId);
     if (!token) {
-      log?.warn({
-        event: POLYMARKET_TOKEN_METADATA_EVENTS.unavailable,
+      warnUnavailable({
         condition_id: entry.value.conditionId,
         token_id: tokenId,
         reason: "token_not_in_market",
@@ -142,15 +154,30 @@ export function createPolymarketTokenMetadataReader(
       if (!pending) {
         const observedAtMs = now();
         pending = config.source
-          .getConditionMetadata(conditionId, signal)
+          .getConditionMetadata(conditionId)
           .then((result) => ({ result, observedAtMs }))
           .finally(() => inFlight.delete(key));
         inFlight.set(key, pending);
       }
-      const { result, observedAtMs } = await pending;
+      const aborted = (): TokenMetadataRead => ({
+        status: "unavailable",
+        conditionId: key,
+        tokenId,
+        reason: "network",
+        detail: "aborted",
+      });
+      if (signal?.aborted) return aborted();
+      let onAbort: (() => void) | undefined;
+      const abortedRace = new Promise<null>((resolve) => {
+        onAbort = () => resolve(null);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      const settled = await Promise.race([pending, abortedRace]);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      if (settled === null) return aborted();
+      const { result, observedAtMs } = settled;
       if (!result.ok) {
-        log?.warn({
-          event: POLYMARKET_TOKEN_METADATA_EVENTS.unavailable,
+        warnUnavailable({
           condition_id: key,
           token_id: tokenId,
           reason: result.reason,
