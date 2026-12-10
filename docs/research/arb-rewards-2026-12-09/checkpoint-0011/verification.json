@@ -1,0 +1,26 @@
+{
+  "integrity": {
+    "status": "passed",
+    "exactResponseBodies": 785,
+    "exactRpcBodies": 776,
+    "clobResponseBodies": 9,
+    "gammaPages": 7
+  },
+  "coverage": {
+    "status": "passed",
+    "successfulPages": 538,
+    "allCategoryRawLogs": 6625727,
+    "frontier": {
+      "0xe111180000d2663c0091e4f400237545b87b996b": 98760597,
+      "0xe2222d279d744050d28e00520010520000310f59": 98760597,
+      "0xe3333700ca9d93003f00f0f71f8515005f6c00aa": 98581786
+    },
+    "complete": false
+  },
+  "compression": {
+    "status": "passed",
+    "newBodies": 90,
+    "totalBodies": 785
+  },
+  "claim": "Integrity and coverage checks only; no real FIFO profit outcome evaluated"
+}
