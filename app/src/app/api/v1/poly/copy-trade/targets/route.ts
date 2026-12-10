@@ -7,12 +7,12 @@
  *          wallets. Per https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md.
  * Scope: GET is the owner transport for `poly.account.copy-setup.v1`; POST is the
  *        owner transport for `poly.account.copy-setup-apply.v1` (story.5037): it names
- *        the account and calls the same guarded handler as
+ *        the account and calls the same handler as
  *        `POST /api/v1/poly/account/copy-setup`. No query and no authorization here.
  * Invariants:
  *   - ONE_DOOR (story.5037): a session and a bearer reach the same handler through
- *     `executeAccountWrite`; a delegated caller gets the environment allowlist, the
- *     ceiling, the lease, own-rows-only and the audit row here exactly as on the new route.
+ *     `executeAccountWrite`; a delegated caller gets exactly the outcome it gets on the
+ *     new route (the grant check, then the owner's rules, plus its audit row).
  *   - SUBJECT_IS_NOT_CALLER: an optional `billing_account_id` names the account. Omitted,
  *     the account is the single one the principal can reach for `poly.account:write`
  *     (owned ∪ granted); several reachable accounts are a 400 (fail closed). A principal
@@ -142,7 +142,6 @@ export const POST = wrapRouteHandlerWithLogging(
         action: "set",
         if_exists: "return_existing",
       },
-      deployEnvironment: serverEnv().DEPLOY_ENVIRONMENT,
       eventName:
         ACCOUNT_WRITE_TERMINAL_EVENTS[
           polyAccountWriteCopySetupApplyOperation.id

@@ -1,23 +1,23 @@
--- Poly 0109 (story.5037, task.1791071047): an approved agent may create and tune its OWN leased copy targets on an account it holds grants for.
--- Design: https://poly.cognidao.org/knowledge/copy-setup-write-capability. The app check is `authorizeAccountWrite()`; these policies are the backstop and use the
---   same live predicate, `agent_has_scope(account, scope)` (migration 0093), so the app check and row-level security cannot disagree.
+-- Poly 0109 (story.5037, task.1791071047): `poly.account:write` lets an approved agent change an account's copy targets the same way the
+--   account owner can. Design: https://poly.cognidao.org/knowledge/copy-setup-write-capability. The app check is `authorizeAccountWrite()`;
+--   these policies are the backstop and use the same live predicate, `agent_has_scope(account, scope)` (migration 0093), so the app check
+--   and row-level security cannot disagree. The policies check the grant and nothing else: no ceiling, no sizing-kind list, no lease, no
+--   own-rows rule. Money stays bounded by the wallet grant caps that `authorizeIntent` enforces on every order.
 -- What it adds:
---   1. `poly_copy_trade_targets.created_via_grant_id` (the `poly.account:write` agent_roles row that created the target; NULL = owner-created) and
---      `agent_lease_expires_at` (NULL = no lease; the mirror enumerator skips a row past it). Nullable, no default, no rewrite.
---   2. The append-only audit `poly_copy_setup_audit`: INSERT and SELECT only. UPDATE, DELETE and TRUNCATE are revoked from every grantee and a trigger raises on
---      each (the trigger also binds the table owner). A change must carry `before` (CHECK), so a missing `before` aborts the write.
---   3. Delegated INSERT and UPDATE policies on `poly_copy_trade_targets`. Both need BOTH scopes (`poly.account:write` and `account:read`). WITH CHECK pins
---      `created_by_user_id` to the account owner, `mirror_max_usdc_per_trade <= 5`, a ceiling-bounded sizing kind (`auto`, `min_bet`,
---      `target_percentile_scaled`; `mirror_fill_exact` copies the target's fill size and `position_gap` sizes from a capital budget, so neither is bounded by
---      the $5 ceiling), a creating grant that is the caller's own write grant on this account, and a lease of at most 7200 s. UPDATE's USING admits only rows created through one of the caller's own grants (agent_roles shows a connection only its own rows),
---      so owner-created targets stay read-only to agents. The owner policy `tenant_isolation` is unchanged.
---   4. A delegated SELECT policy on `billing_accounts` for a holder of both scopes: the WITH CHECK above must read the account owner, and the account row is
---      otherwise invisible to a delegate (FORCE row-level security). Permissive policies OR together; the owner policy is unchanged.
--- LOCKS: CREATE POLICY takes ACCESS EXCLUSIVE on billing_accounts and poly_copy_trade_targets until commit. `lock_timeout` fails a blocked migrate fast while the old
---   release keeps serving.
+--   1. The append-only audit `poly_copy_setup_audit` (who changed what): INSERT and SELECT only. UPDATE, DELETE and TRUNCATE are revoked
+--      from every grantee and a trigger raises on each (the trigger also binds the table owner). A change must carry `before` (CHECK), so a
+--      missing `before` aborts the write. It is a record, not a gate.
+--   2. Delegated INSERT and UPDATE policies on `poly_copy_trade_targets` for a holder of both `poly.account:write` and `account:read`
+--      (`account:read` because Postgres UPDATE and RETURNING need the row visible through the SELECT policy). WITH CHECK also keeps
+--      `created_by_user_id` equal to the account owner: that is the row's identity, not a limit (the owner's own `tenant_isolation` policy
+--      keys on it, so a row written by an agent stays the owner's row).
+--   3. Delegated SELECT and DELETE policies on `poly_copy_target_condition_baseline` for the same holder: changing a target clears its
+--      position-gap baselines in the same transaction, as it does for the owner.
+--   4. A delegated SELECT policy on `billing_accounts` for the same holder: the WITH CHECK above reads the account owner, and the account
+--      row is otherwise invisible to a delegate (FORCE row-level security). Permissive policies OR together; the owner policy is unchanged.
+-- LOCKS: CREATE POLICY takes ACCESS EXCLUSIVE on billing_accounts, poly_copy_trade_targets and poly_copy_target_condition_baseline until
+--   commit. `lock_timeout` fails a blocked migrate fast while the old release keeps serving.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
-ALTER TABLE "poly_copy_trade_targets" ADD COLUMN "created_via_grant_id" uuid;--> statement-breakpoint
-ALTER TABLE "poly_copy_trade_targets" ADD COLUMN "agent_lease_expires_at" timestamp with time zone;--> statement-breakpoint
 CREATE TABLE "poly_copy_setup_audit" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"billing_account_id" text NOT NULL,
@@ -91,35 +91,22 @@ CREATE POLICY "poly_copy_trade_targets_delegated_insert" ON "poly_copy_trade_tar
   AND "poly_copy_trade_targets"."created_by_user_id" = (
     SELECT ba.owner_user_id FROM billing_accounts ba WHERE ba.id = "poly_copy_trade_targets"."billing_account_id"
   )
-  AND "poly_copy_trade_targets"."mirror_max_usdc_per_trade" <= 5
-  AND "poly_copy_trade_targets"."sizing_policy_kind" IN ('auto','min_bet','target_percentile_scaled')
-  AND EXISTS (
-    SELECT 1 FROM agent_roles r
-    WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id"
-      AND r.scope = 'poly.account:write'
-      AND r.account_id = "poly_copy_trade_targets"."billing_account_id"
-  )
-  AND "poly_copy_trade_targets"."agent_lease_expires_at" IS NOT NULL
-  AND "poly_copy_trade_targets"."agent_lease_expires_at" <= now() + interval '7200 seconds'
 );--> statement-breakpoint
 CREATE POLICY "poly_copy_trade_targets_delegated_update" ON "poly_copy_trade_targets" AS PERMISSIVE FOR UPDATE TO public USING (
   agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'poly.account:write')
   AND agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'account:read')
-  AND EXISTS (SELECT 1 FROM agent_roles r WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id")
 ) WITH CHECK (
   agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'poly.account:write')
   AND agent_has_scope("poly_copy_trade_targets"."billing_account_id", 'account:read')
   AND "poly_copy_trade_targets"."created_by_user_id" = (
     SELECT ba.owner_user_id FROM billing_accounts ba WHERE ba.id = "poly_copy_trade_targets"."billing_account_id"
   )
-  AND "poly_copy_trade_targets"."mirror_max_usdc_per_trade" <= 5
-  AND "poly_copy_trade_targets"."sizing_policy_kind" IN ('auto','min_bet','target_percentile_scaled')
-  AND EXISTS (
-    SELECT 1 FROM agent_roles r
-    WHERE r.id = "poly_copy_trade_targets"."created_via_grant_id"
-      AND r.scope = 'poly.account:write'
-      AND r.account_id = "poly_copy_trade_targets"."billing_account_id"
-  )
-  AND "poly_copy_trade_targets"."agent_lease_expires_at" IS NOT NULL
-  AND "poly_copy_trade_targets"."agent_lease_expires_at" <= now() + interval '7200 seconds'
+);--> statement-breakpoint
+CREATE POLICY "poly_copy_target_condition_baseline_delegated_select" ON "poly_copy_target_condition_baseline" AS PERMISSIVE FOR SELECT TO public USING (
+  agent_has_scope("poly_copy_target_condition_baseline"."billing_account_id", 'poly.account:write')
+  AND agent_has_scope("poly_copy_target_condition_baseline"."billing_account_id", 'account:read')
+);--> statement-breakpoint
+CREATE POLICY "poly_copy_target_condition_baseline_delegated_delete" ON "poly_copy_target_condition_baseline" AS PERMISSIVE FOR DELETE TO public USING (
+  agent_has_scope("poly_copy_target_condition_baseline"."billing_account_id", 'poly.account:write')
+  AND agent_has_scope("poly_copy_target_condition_baseline"."billing_account_id", 'account:read')
 );

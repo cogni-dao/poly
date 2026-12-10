@@ -15,8 +15,8 @@ stay until the contract migration.
   function the 11 delegated SELECT policies call, so the app check and row-level security cannot disagree.
 - `authorizeAccountWrite(tx, { principalId, accountId, requiredScope })` — the account-WRITE decision (story.5037), composed from `authorize()`:
   the owner, or a delegate holding a live write-scope row (`poly.account:write`) AND a live `account:read` row for exactly this account. Returns the
-  WRITE grant id, which a created target records as `created_via_grant_id`. Migration 0109's delegated INSERT/UPDATE policies test both scopes with
-  the same `agent_has_scope()`.
+  WRITE grant id, which the copy-setup audit records. Migration 0109's delegated INSERT/UPDATE policies test both scopes with the same
+  `agent_has_scope()`, and nothing else.
 - `resolveSubjectAccountId(tx, { principalId, requiredScope })` — the account an `accountFrom: "principal"` operation is about.
 - `resolvePrincipalAccountId(tx, principalId)` — the account a principal owns.
 
@@ -32,8 +32,9 @@ stay until the contract migration.
   settings", story.5037), both kind `account`, both declared in `app/src/node-extensions.ts`, both approved by the account owner on `/profile`
   (`/api/v1/agent-access/mine`) and lasting until Off; an outside agent asks at `POST /api/v1/agent/access-requests`. There is no `performance:read`
   alias. A write always needs `account:read` too (Postgres UPDATE needs the row visible).
-- A delegated WRITE is also environment-gated (candidate-a only; unset or unknown denies). That gate lives in `executeAccountWrite`, not here:
-  this directory answers "does the principal hold the grant", never "may it run on this lane".
+- `poly.account:write` means exactly "this agent can change the account's settings, the same as the owner can". The grant is the only check: no
+  per-agent ceiling, sizing-kind list, lease, own-rows rule, target cap or environment allowlist. Money stays bounded by the wallet grant caps
+  `authorizeIntent` enforces on every order. Do not add an agent-only gate here or in a handler.
 - Access decisions are never cached, and `authorize()` runs before any account-keyed cache lookup (AUTHORIZE_BEFORE_CACHE).
 - Missing, expired, revoked, and wrong-scope grants fail closed.
 - Callers use app-role transactions with `app.current_user_id` set; never the service-role bypass. `agent_roles` is readable by the app role only

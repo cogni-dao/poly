@@ -7,7 +7,7 @@
  *   and renders every non-ok write outcome for the legacy owner routes that call the same executor.
  * Scope: Transport only. No query, no authorization and no logging of its own: `executeAccountWrite` owns the single terminal event.
  * Invariants:
- *   - TRANSPORT_NEVER_GRANTS_AUTHORITY: it forwards the authenticated principal (session or bearer) and the deploy environment, nothing else.
+ *   - TRANSPORT_NEVER_GRANTS_AUTHORITY: it forwards the authenticated principal (session or bearer), nothing else.
  *   - FAIL_CLOSED_NON_DISCLOSING: denied and not-found render the identical `{"error":"not_found"}` 404.
  *   - STATUS_FROM_ONE_TABLE: HTTP statuses come from `ACCOUNT_WRITE_HTTP_STATUS`.
  * Side-effects: IO, via the executor.
@@ -67,8 +67,6 @@ type AccountWritePostConfig<TOperation extends AccountWriteOperation> = {
   operation: TOperation;
   /** Pass `resolveAppDb`; never a service-role handle. */
   resolveDb: () => Database;
-  /** `serverEnv().DEPLOY_ENVIRONMENT`, read per request. */
-  resolveDeployEnvironment: () => string | undefined;
   eventName: EventName;
   handler: AccountWriteHandler<
     z.infer<TOperation["input"]>,
@@ -103,7 +101,6 @@ export function accountWritePostHandler<
       operation: config.operation,
       principalId: sessionUser.id,
       rawInput,
-      deployEnvironment: config.resolveDeployEnvironment(),
       eventName: config.eventName,
       handler: config.handler,
     });

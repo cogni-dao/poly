@@ -114,18 +114,6 @@ export const polyCopyTradeTargets = pgTable(
       .defaultNow(),
     /** Soft-delete tombstone. NULL = active. */
     disabledAt: timestamp("disabled_at", { withTimezone: true }),
-    /**
-     * story.5037 — the `agent_roles` row (`poly.account:write`) that created this target, or NULL for an owner-created row. A
-     * delegated principal may change only rows created through one of its own grants; owner-created rows stay read-only to agents.
-     */
-    createdViaGrantId: uuid("created_via_grant_id"),
-    /**
-     * story.5037 — when an agent-created target stops mirroring (at most 2 hours after its last agent write). The mirror target
-     * enumerator skips a row past it. NULL for an owner-created row (no lease).
-     */
-    agentLeaseExpiresAt: timestamp("agent_lease_expires_at", {
-      withTimezone: true,
-    }),
   },
   (table) => [
     check(
@@ -172,9 +160,9 @@ export const polyCopyTradeTargets = pgTable(
 );
 
 /**
- * story.5037 — append-only audit of every delegated copy-setup write (`poly.account.copy-setup-apply.v1`): who (principal, grant),
- * on which account and target, the action, the row before and the answer after, and the policy hash. INSERT and SELECT only: migration
- * 0109 revokes UPDATE, DELETE and TRUNCATE and a trigger raises on each. RLS is declared in that migration.
+ * story.5037 — append-only audit of every delegated copy-setup write (`poly.account.copy-setup-apply.v1`): who changed what (principal,
+ * grant), on which account and target, the action, the row before and the answer after, and the policy hash. A record, not a gate.
+ * INSERT and SELECT only: migration 0109 revokes UPDATE, DELETE and TRUNCATE and a trigger raises on each. RLS is declared in that migration.
  *
  * A change (anything but a create) must carry `before` (CHECK): a missing `before` aborts the write.
  *

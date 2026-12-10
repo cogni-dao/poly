@@ -166,7 +166,7 @@ export function accountReadDiscoveryEndpoints(
 
 /**
  * Stable public names for each account WRITE (story.5037). Keyed by the write catalog's id union, so a write descriptor cannot ship
- * unpublished. A write is reachable only with its `poly.`-prefixed scope plus `account:read`, and only on an allowlisted environment.
+ * unpublished. A write is reachable only with its `poly.`-prefixed scope plus `account:read`.
  */
 const WRITE_DISCOVERY_NAMES: Record<
   PolyAccountWriteOperationId,

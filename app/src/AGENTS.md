@@ -22,7 +22,7 @@ Next.js application source implementing hexagonal architecture for a fully web3-
 - [Environment modes](https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/environments.md)
 - [DB schema](./shared/db/schema.ts) - Users, billing accounts, ledger, virtual keys
 - [Auth implementation](auth.ts) - NextAuth.js with SIWE provider
-- [Node extensions](node-extensions.ts) - Poly's composition root for the shared grant plane. `routeOnlyCapabilities` there is catalog metadata (it makes `account:read` and Poly's own `poly.account:write` askable); it does not enforce Poly's routes. Enforcement is `features/agent-grants` `authorize()` / `authorizeAccountWrite()` plus the delegated RLS policies, all asking `agent_has_scope()`; a delegated write is also limited to candidate-a by `executeAccountWrite`.
+- [Node extensions](node-extensions.ts) - Poly's composition root for the shared grant plane. `routeOnlyCapabilities` there is catalog metadata (it makes `account:read` and Poly's own `poly.account:write` askable); it does not enforce Poly's routes. Enforcement is `features/agent-grants` `authorize()` / `authorizeAccountWrite()` plus the delegated RLS policies, all asking `agent_has_scope()`. A holder of `poly.account:write` changes the account the same way the owner can.
 
 ## Boundaries
 

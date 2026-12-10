@@ -8,7 +8,8 @@
  * Scope: Declarations only (data, no code at run time). Two route-only capabilities. (1) Poly's agent-reachable quant and copy-trade reads carry the
  *   shared `account:read` grant ("Read your account data", kind `account`): the account owner approves it on `/profile`, and the delegated SELECT policies
  *   (migration 0093) call the same `agent_has_scope()` the package uses. (2) story.5037: the copy-setup write routes carry Poly's own `poly.account:write`
- *   ("Change your account settings", kind `account`, until Off); the delegated INSERT/UPDATE policies (migration 0109) test it with `agent_has_scope()` too.
+ *   ("Change your account settings", kind `account`, until Off): the agent may change the account's settings the same as the owner can. The delegated
+ *   INSERT/UPDATE policies (migration 0109) test it with `agent_has_scope()` too.
  * Invariants:
  *   - DECLARE_NEVER_BUILD: Poly builds no grant table. `account:read` is the baseline scope; its `requires` is imported from the
  *     released `core__account_credits_read` contract, never retyped (SCOPE_DECLARED_ONCE: a retyped copy would drift from the shared label). Poly's one
@@ -49,7 +50,7 @@ export const POLY_ACCOUNT_READ_CAPABILITY = "poly.account_read" as const;
 
 /**
  * story.5037: the `routeId` of every route that applies a copy-setup change (`poly.account.copy-setup-apply.v1`). The new agent route and
- * the owner's legacy target routes call the same guarded handler, so all four carry the same write scope (ONE_DOOR).
+ * the owner's legacy target routes call the same handler, so all four carry the same write scope (ONE_DOOR).
  */
 export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
   "poly.account.copy_setup_apply",
@@ -62,9 +63,10 @@ export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
 export const POLY_ACCOUNT_WRITE_CAPABILITY = "poly.account_write" as const;
 
 /**
- * "Change your account settings": Poly's own route-only, account-kind scope, the write peer of `account:read` (NODE_OWNS_ITS_PREFIX). The
- * account owner turns it On at `/profile`; it lasts until Off, like every account grant. A delegate also needs `account:read`. When
- * node-template carries a shared `account:write`, Poly adopts that name.
+ * "Change your account settings": Poly's own route-only, account-kind scope, the write peer of `account:read` (NODE_OWNS_ITS_PREFIX). It
+ * means exactly "this agent can change the account's settings, the same as the owner can", with no agent-only limits; money stays bounded
+ * by the wallet grant caps every order passes. The account owner turns it On at `/profile`; it lasts until Off, like every account grant.
+ * A delegate also needs `account:read`. When node-template carries a shared `account:write`, Poly adopts that name.
  */
 export const POLY_ACCOUNT_WRITE_REQUIRES = {
   scope: POLY_ACCOUNT_WRITE_SCOPE,
@@ -72,7 +74,7 @@ export const POLY_ACCOUNT_WRITE_REQUIRES = {
   subject: "member",
   label: "Change your account settings",
   description:
-    "Create, tune and stop its own copy targets on this account: leased, at most $5 per trade, and never your own targets.",
+    "Change copy targets and trading settings on this account, like you can.",
 } as const;
 
 export const nodeExtensions = defineNodeExtensions({

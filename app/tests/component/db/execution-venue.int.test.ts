@@ -25,7 +25,7 @@
 
 import { randomUUID } from "node:crypto";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { and, eq, isNull, type SQL, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { beforeAll, describe, expect, it } from "vitest";
 
@@ -384,52 +384,6 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
           targetRowId: randomUUID(),
         })
       ).toBe(false);
-    });
-
-    // story.5037 LEASE_ENDS_MIRRORING: an agent-created target past its lease is neither enumerated nor current, so its poll retires.
-    it("skips a target whose agent lease expired, and keeps a live or absent lease", async () => {
-      const source = dbTargetSource({
-        appDb: asPgDb(getAppDb()),
-        serviceDb: asPgDb(getSeedDb()),
-      });
-      const setLease = (lease: SQL | null) =>
-        getSeedDb()
-          .update(polyCopyTradeTargets)
-          .set({ agentLeaseExpiresAt: lease })
-          .where(
-            eq(polyCopyTradeTargets.billingAccountId, liveOnly.billingAccountId)
-          );
-      const enumerated = async () =>
-        (await source.listAllActive()).filter(
-          (row) => row.billingAccountId === liveOnly.billingAccountId
-        );
-
-      try {
-        await setLease(sql`now() + interval '30 minutes'`);
-        const [leased] = await enumerated();
-        expect(leased).toBeDefined();
-        if (!leased) return;
-        const assignment = {
-          targetRowId: leased.targetRowId,
-          billingAccountId: leased.billingAccountId,
-          mirrorActivatedAt: leased.mirrorActivatedAt,
-          sizingPolicyKind: leased.sizingPolicyKind,
-        };
-        expect(await source.isAssignmentCurrent(assignment)).toBe(true);
-
-        await setLease(sql`now() - interval '1 second'`);
-        expect(await enumerated()).toHaveLength(0);
-        expect(await source.isAssignmentCurrent(assignment)).toBe(false);
-        // Control: the paper tenant's owner-created target (no lease) is still enumerated in the same read.
-        expect(
-          (await source.listAllActive()).filter(
-            (row) => row.billingAccountId === paperEnumerated.billingAccountId
-          )
-        ).toHaveLength(1);
-      } finally {
-        await setLease(null);
-      }
-      expect(await enumerated()).toHaveLength(1);
     });
   });
 });

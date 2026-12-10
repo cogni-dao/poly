@@ -5,18 +5,16 @@
  * Module: `@features/capability-plane/execute-account-write`
  * Purpose: The ONE app-local executor for every account WRITE in the capability plane (story.5037). The write peer of
  *   `executeAccountRead`: given a pure write descriptor, a principal and a feature handler, it validates input, opens an app-role tenant
- *   transaction, authorizes, applies the delegated environment allowlist, runs the handler, validates output, and emits exactly one
- *   terminal feature event. Owner sessions and approved agents reach the same handler; only the principal differs.
- * Scope: Orchestration only. Owns no business query and no HTTP object. The transport injects the app-role `Database` handle and the
- *   deploy environment (features never read `@/bootstrap` or env).
+ *   transaction, authorizes, runs the handler, validates output, and emits exactly one terminal feature event. Owner sessions and
+ *   approved agents reach the same handler; only the principal differs.
+ * Scope: Orchestration only. Owns no business query and no HTTP object. The transport injects the app-role `Database` handle (features
+ *   never read `@/bootstrap` or env).
  * Invariants:
  *   - DISPATCH_ORDER_IS_THE_CONTRACT: input parse -> tenant transaction -> authorize (write scope, plus `account:read` for a delegate)
- *     -> environment allowlist for a delegate -> access-decision event -> handler -> output parse (inside the transaction) -> ONE terminal event.
- *   - ONE_DOOR: the credential never picks the route. A delegated caller gets the allowlist here and the capability's guards in its
- *     handler, on every route that calls this executor.
- *   - ENV_ALLOWLIST_FAILS_CLOSED: a delegated write runs only when the deploy environment is in `ACCOUNT_WRITE_ALLOWED_ENVIRONMENTS`.
- *     Unset or unknown denies. Owners are never environment-gated (their own account, their own routes).
- *   - FAIL_CLOSED_NON_DISCLOSING: no grant, revoked, wrong scope, wrong account and a disallowed environment all render the same
+ *     -> access-decision event -> handler -> output parse (inside the transaction) -> ONE terminal event.
+ *   - ONE_DOOR: the credential never picks the route or the rules. The grant is the only check; past it, a delegate runs the owner's
+ *     handler on every route that calls this executor.
+ *   - FAIL_CLOSED_NON_DISCLOSING: no grant, revoked, wrong scope and wrong account all render the same
  *     `denied` (404). The terminal event carries no access kind on a denial and never an account id.
  *   - REFUSAL_ROLLS_BACK: a handler refusal (`invalid_input`, `conflict`, `not_found`) aborts the transaction, so a guard that fires
  *     after a partial write leaves nothing behind.
@@ -42,21 +40,6 @@ import {
   logEvent,
   type RequestContext,
 } from "@/shared/observability";
-
-/** The deploy environments where a DELEGATED write may run. Unset or unknown denies. */
-export const ACCOUNT_WRITE_ALLOWED_ENVIRONMENTS: readonly string[] = [
-  "candidate-a",
-];
-
-/** True only for an allowlisted deploy environment. */
-export function accountWriteEnvironmentAllowed(
-  deployEnvironment: string | undefined
-): boolean {
-  return (
-    deployEnvironment !== undefined &&
-    ACCOUNT_WRITE_ALLOWED_ENVIRONMENTS.includes(deployEnvironment)
-  );
-}
 
 /** What the handler learns about the caller after the allow. `grantId` is the write grant of a delegate. */
 export type AccountWriteContext = {
@@ -124,8 +107,6 @@ export type ExecuteAccountWriteArgs<TOperation extends AccountWriteOperation> =
     principalId: string;
     /** Unvalidated request input; parsed here against `operation.input`. */
     rawInput: unknown;
-    /** `DEPLOY_ENVIRONMENT`, injected by the transport. */
-    deployEnvironment: string | undefined;
     eventName: EventName;
     handler: AccountWriteHandler<InputOf<TOperation>, OutputOf<TOperation>>;
     /** Transport-specific terminal-event fields. Never allowed to suppress the event. */
@@ -219,18 +200,13 @@ export async function executeAccountWrite<
       args.db,
       userActor(toUserId(args.principalId)),
       async (tx) => {
-        const granted = accountId
+        const access = accountId
           ? await authorizeAccountWrite(tx, {
               principalId: args.principalId,
               accountId,
               requiredScope: args.operation.requiredScope,
             })
           : null;
-        // ENV_ALLOWLIST_FAILS_CLOSED: a delegate outside the allowlist is denied exactly like a missing grant.
-        const environmentAllowed =
-          granted?.accessKind !== "delegated" ||
-          accountWriteEnvironmentAllowed(args.deployEnvironment);
-        const access = granted && environmentAllowed ? granted : null;
         state.access = access;
 
         logEvent(args.ctx.log, EVENT_NAMES.POLY_AGENT_GRANT_ACCESS_DECISION, {
@@ -241,12 +217,6 @@ export async function executeAccountWrite<
           requiredScope: args.operation.requiredScope,
           principalId: args.principalId,
           ...(accountId ? { billingAccountId: accountId } : {}),
-          ...(granted && !environmentAllowed
-            ? {
-                denialReason: "environment_not_allowed",
-                deployEnvironment: args.deployEnvironment ?? "unset",
-              }
-            : {}),
           ...(access
             ? {
                 accessKind: access.accessKind,

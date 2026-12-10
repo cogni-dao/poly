@@ -110,8 +110,8 @@ export async function authorize(
  *
  * The owner may write its own account. A delegate needs a live row for the write scope AND a live `account:read` row for exactly this
  * account: Postgres UPDATE needs the row visible, and the delegated write policies (migration 0109) test both scopes with the same
- * `agent_has_scope()`. The returned `grantId` is the WRITE grant, which a created row records as `created_via_grant_id`. Every denial is
- * null, indistinguishable from an absent account.
+ * `agent_has_scope()`. The returned `grantId` is the WRITE grant, which the copy-setup audit records. This is the whole check: past it,
+ * a delegate changes the account the way the owner can. Every denial is null, indistinguishable from an absent account.
  */
 export async function authorizeAccountWrite(
   tx: AgentGrantTransaction,

@@ -404,10 +404,6 @@ export const PolyTrackedTargetSchema = z.object({
   /** Cold-start fence defining "first post-activation fill". */
   mirror_activated_at: IsoTimestampSchema,
   disabled_at: IsoTimestampSchema.nullable(),
-  /** story.5037: the write grant that created this target; null for an owner-created target. */
-  created_via_grant_id: z.string().uuid().nullable().optional(),
-  /** story.5037: when an agent-created target stops mirroring; null for an owner-created target (no lease). */
-  agent_lease_expires_at: IsoTimestampSchema.nullable().optional(),
   policy: PolyEffectiveSizingPolicySchema,
   activation: PolyTargetActivationSchema,
   position_gap_runtime: PolyPositionGapRuntimeSchema,

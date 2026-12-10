@@ -4,15 +4,17 @@
 /**
  * Module: `@tests/component/db/copy-setup-write-capability.int.test`
  * Purpose: Prove story.5037 capability A at its public seams, on real Postgres: `POST /api/v1/poly/account/copy-setup` and the owner's
- *   legacy target routes reach ONE guarded handler, so an approved agent can create and tune only its own leased targets on a granted
- *   account, on candidate-a only, and every refusal is the one the design names.
+ *   legacy target routes reach ONE handler, and `poly.account:write` means exactly "change the account's settings the same as the owner
+ *   can": the grant is the only check, and every agent change is recorded in the append-only audit.
  * Scope: Route handlers called in-process with a mocked principal resolver (a session and a bearer are the same principal id to the
- *   route), the real app-role RLS connection, migration 0109's policies and audit table. Two tenants, five agent principals.
+ *   route), the real app-role RLS connection, migration 0109's policies and audit table. Three tenants, several agent principals.
  * Invariants:
- *   - FAIL_CLOSED_NON_DISCLOSING: no grant, revoked, wrong scope, wrong account and a disallowed environment return the SAME 404 body.
- *     Each refusal sits beside a valid control in the same test, so a policy that refuses everyone cannot pass.
+ *   - FAIL_CLOSED_NON_DISCLOSING: no grant, revoked, expired, wrong scope and wrong account return the SAME 404 body. Each refusal
+ *     sits beside a valid control in the same test, so a policy that refuses everyone cannot pass.
+ *   - SAME_AS_OWNER: a granted agent sets any sizing kind and amount the owner may, and changes owner-created targets.
+ *   - TENANT_ISOLATION: a grant on one account opens nothing on another, at the route and at row-level security.
  *   - ONE_DOOR: a granted bearer gets the same outcome on the old PATCH and DELETE routes as on the new route.
- *   - CEILING_400, STALE_409, IDEMPOTENCY_409, OWN_ROWS_ONLY, LEASE_BOUNDED, AUDIT_APPEND_ONLY, PAPER_IS_A_TENANT.
+ *   - STALE_409, IDEMPOTENCY_409, AUDIT_APPEND_ONLY, PAPER_IS_A_TENANT.
  * Side-effects: IO (testcontainers Postgres)
  * Links: story.5037, task.1791071047, migrations/0109_copy_setup_write_capability.sql,
  *   https://poly.cognidao.org/knowledge/copy-setup-write-capability
@@ -22,6 +24,7 @@
 import { randomUUID } from "node:crypto";
 import {
   polyCopySetupAudit,
+  polyCopyTargetConditionBaseline,
   polyCopyTradeTargets,
 } from "@cogni/db-schema/copy-trade";
 import { polyWalletConnections } from "@cogni/db-schema/wallet-connections";
@@ -32,25 +35,9 @@ import {
   seedAccountGrant,
 } from "@tests/_fixtures/db/account-grants";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { NextRequest } from "next/server";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
-const envState = vi.hoisted(() => ({
-  deployEnvironment: "candidate-a" as string | undefined,
-}));
-
-vi.mock("@/shared/env/server-env", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("@/shared/env/server-env")>();
-  return {
-    ...actual,
-    serverEnv: () => ({
-      ...actual.serverEnv(),
-      DEPLOY_ENVIRONMENT: envState.deployEnvironment,
-    }),
-  };
-});
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/app/_lib/auth/session", () => ({
   getSessionUser: vi.fn(),
@@ -82,6 +69,7 @@ import {
   PATCH as patchTargetRoute,
 } from "@/app/api/v1/poly/copy-trade/targets/[id]/route";
 import { POST as createTargetRoute } from "@/app/api/v1/poly/copy-trade/targets/route";
+import { targetIdFromWallet } from "@/features/copy-trade/target-id";
 import { derivePaperAccountAddress } from "@/features/paper-accounts";
 import { billingAccounts, users } from "@/shared/db/schema";
 
@@ -184,9 +172,31 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
   const expiredAgent = principal("Agent: expired write grant on A");
   const agentOwnAccount = randomUUID();
 
-  const humanTargetA = randomUUID();
-  const humanWalletA = wallet();
   let agentWriteGrantA = "";
+
+  /** A fresh owner-created target on an account, so no test depends on another test's changes to a shared row. */
+  async function ownerTarget(owner: Tenant) {
+    const [row] = await getSeedDb()
+      .insert(polyCopyTradeTargets)
+      .values({
+        billingAccountId: owner.billingAccountId,
+        createdByUserId: owner.userId,
+        targetWallet: wallet(),
+        mirrorFilterPercentile: 80,
+        mirrorMaxUsdcPerTrade: "9.00",
+      })
+      .returning({
+        id: polyCopyTradeTargets.id,
+        targetWallet: polyCopyTradeTargets.targetWallet,
+        mirrorActivatedAt: polyCopyTradeTargets.mirrorActivatedAt,
+      });
+    if (!row) throw new Error("owner target insert returned no row");
+    return {
+      id: row.id,
+      wallet: row.targetWallet,
+      revision: row.mirrorActivatedAt.toISOString(),
+    };
+  }
 
   const NOT_FOUND = { error: "not_found" };
 
@@ -304,38 +314,10 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       expiresAt: new Date(Date.now() - 86_400_000),
     });
     await grant(expiredAgent, ownerA, "account:read");
-
-    // A human-created target on A: read-only to every agent.
-    await seedDb.insert(polyCopyTradeTargets).values({
-      id: humanTargetA,
-      billingAccountId: ownerA.billingAccountId,
-      createdByUserId: ownerA.userId,
-      targetWallet: humanWalletA,
-      mirrorFilterPercentile: 80,
-      mirrorMaxUsdcPerTrade: "9.00",
-    });
   });
-
-  // Each test starts with no active agent target, so the 5-target limit never couples two tests through fixture order.
-  afterEach(async () => {
-    envState.deployEnvironment = "candidate-a";
-    await getSeedDb()
-      .update(polyCopyTradeTargets)
-      .set({ disabledAt: new Date() })
-      .where(
-        and(
-          inArray(polyCopyTradeTargets.billingAccountId, [
-            ownerA.billingAccountId,
-            ownerP.billingAccountId,
-          ]),
-          isNotNull(polyCopyTradeTargets.createdViaGrantId),
-          isNull(polyCopyTradeTargets.disabledAt),
-        ),
-      );
   });
 
   afterAll(async () => {
-    envState.deployEnvironment = "candidate-a";
     const seedDb = getSeedDb();
     const accounts = [
       ownerA.billingAccountId,
@@ -344,6 +326,9 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       agentOwnAccount,
     ];
     // `poly_copy_setup_audit` is append-only by design (its trigger refuses DELETE); its rows stay in the disposable test database.
+    await seedDb
+      .delete(polyCopyTargetConditionBaseline)
+      .where(inArray(polyCopyTargetConditionBaseline.billingAccountId, accounts));
     await seedDb
       .delete(polyCopyTradeTargets)
       .where(inArray(polyCopyTradeTargets.billingAccountId, accounts));
@@ -359,32 +344,33 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       .where(inArray(billingAccounts.id, accounts));
   });
 
-  it("creates a leased, audited, agent-owned target for a granted agent (the valid control)", async () => {
+  it("lets a granted agent set any sizing kind and amount the owner may, audited, on a row that stays the owner's (the valid control)", async () => {
     const targetWallet = wallet();
+    // mirror_fill_exact at $25 per trade: above the wallet grant's $20 per-order cap, which binds each ORDER (authorizeIntent), not the setting.
     const created = await apply(agent.userId, {
       billing_account_id: ownerA.billingAccountId,
       target_wallet: targetWallet,
       action: "set",
-      sizing_policy_kind: "min_bet",
-      mirror_max_usdc_per_trade: 2,
+      sizing_policy_kind: "mirror_fill_exact",
+      mirror_max_usdc_per_trade: 25,
     });
     expect(created.status).toBe(200);
     expect(created.body).toMatchObject({
       action: "set",
       outcome: "created",
-      created_via_grant_id: agentWriteGrantA,
       replayed: false,
-      target: { target_wallet: targetWallet, mirror_max_usdc_per_trade: 2 },
+      target: {
+        target_wallet: targetWallet,
+        mirror_max_usdc_per_trade: 25,
+        sizing_policy_kind: "mirror_fill_exact",
+      },
     });
-    const leaseMs =
-      new Date(created.body.agent_lease_expires_at).getTime() - Date.now();
-    expect(leaseMs).toBeGreaterThan(1700_000);
-    expect(leaseMs).toBeLessThanOrEqual(1800_000);
+    expect(created.body).not.toHaveProperty("agent_lease_expires_at");
+    expect(created.body).not.toHaveProperty("created_via_grant_id");
 
     const row = await targetRow(created.body.target.target_id);
-    // The row belongs to the account owner; the agent is recorded only through its grant.
+    // The row belongs to the account owner; the agent is recorded only in the audit.
     expect(row?.createdByUserId).toBe(ownerA.userId);
-    expect(row?.createdViaGrantId).toBe(agentWriteGrantA);
     const audit = await auditFor(created.body.target.target_id);
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
@@ -395,9 +381,20 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       before: null,
     });
     expect(audit[0]?.configHash).toMatch(/^sha256:[a-f0-9]{64}$/);
+
+    // The owner gets the same answer for the same request, and no audit row (the audit records delegated changes).
+    const owner = await apply(ownerA.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: wallet(),
+      action: "set",
+      sizing_policy_kind: "mirror_fill_exact",
+      mirror_max_usdc_per_trade: 25,
+    });
+    expect([owner.status, owner.body.outcome]).toEqual([200, "created"]);
+    expect(await auditFor(owner.body.target.target_id)).toHaveLength(0);
   });
 
-  it("refuses no grant, revoked, wrong scope and wrong account with the same 404, beside a valid control", async () => {
+  it("refuses no grant, revoked, expired, wrong scope and wrong account with the same 404, beside a valid control", async () => {
     const body = (account: string) => ({
       billing_account_id: account,
       target_wallet: wallet(),
@@ -429,64 +426,128 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect(rows).toHaveLength(0);
   });
 
-  it("refuses a delegate outside candidate-a (unset or unknown) with the same 404; the owner is never environment-gated", async () => {
-    const body = () => ({
+  it("lets a granted agent change and disable an owner-created target on both routes, clearing its baselines like the owner", async () => {
+    const human = await ownerTarget(ownerA);
+    await getSeedDb().insert(polyCopyTargetConditionBaseline).values({
+      billingAccountId: ownerA.billingAccountId,
+      targetId: targetIdFromWallet(human.wallet as `0x${string}`),
+      conditionId: `0x${"ab".repeat(32)}`,
+      baselineTargetPositionUsdc: "10.00",
+      capturedAtFillId: `data-api:${randomUUID()}`,
+    });
+
+    const changed = await patchOld(agent.userId, human.id, {
+      sizing_policy_kind: "target_percentile_scaled",
+      expected_mirror_activated_at: human.revision,
+      mirror_filter_percentile: 85,
+      mirror_max_usdc_per_trade: 12,
+    });
+    expect(changed.status).toBe(200);
+    expect(changed.body.target).toMatchObject({
+      target_id: human.id,
+      mirror_filter_percentile: 85,
+      mirror_max_usdc_per_trade: 12,
+    });
+    const after = await targetRow(human.id);
+    expect(after?.createdByUserId).toBe(ownerA.userId);
+    // The position-gap baseline of the previous activation is gone, exactly as when the owner saves.
+    const baselines = await getSeedDb()
+      .select({ id: polyCopyTargetConditionBaseline.conditionId })
+      .from(polyCopyTargetConditionBaseline)
+      .where(eq(polyCopyTargetConditionBaseline.billingAccountId, ownerA.billingAccountId));
+    expect(baselines).toHaveLength(0);
+    const [change] = (await auditFor(human.id)).filter((row) => row.outcome === "updated");
+    expect(change?.before).toMatchObject({ mirror_filter_percentile: 80, mirror_max_usdc_per_trade: 9 });
+
+    // The same wallet in other letter case is the same row: no second row, the change needs the revision like any change.
+    const upper = `0x${human.wallet.slice(2).toUpperCase()}`;
+    const caseless = await apply(agent.userId, {
       billing_account_id: ownerA.billingAccountId,
-      target_wallet: wallet(),
+      target_wallet: upper,
       action: "set",
       mirror_max_usdc_per_trade: 1,
     });
-    try {
-      for (const environment of ["preview", "production", undefined]) {
-        envState.deployEnvironment = environment;
-        const refused = await apply(agent.userId, body());
-        expect(refused.status).toBe(404);
-        expect(refused.body).toEqual(NOT_FOUND);
-      }
-      envState.deployEnvironment = "production";
-      const owner = await apply(ownerA.userId, body());
-      expect(owner.status).toBe(200);
-      expect(owner.body.created_via_grant_id).toBeNull();
-      expect(owner.body.agent_lease_expires_at).toBeNull();
-    } finally {
-      envState.deployEnvironment = "candidate-a";
+    expect([caseless.status, caseless.body.code]).toEqual([409, "revision_required"]);
+
+    const disabled = await apply(agent.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: human.wallet,
+      action: "disable",
+    });
+    expect([disabled.status, disabled.body.outcome]).toEqual([200, "disabled"]);
+    expect((await targetRow(human.id))?.disabledAt).not.toBeNull();
+  });
+
+  it("keeps two tenants apart: a grant on B opens no route and no row on A, beside the valid A grant", async () => {
+    const targetA = await ownerTarget(ownerA);
+
+    // Routes: agentOnB holds both scopes on B, none on A.
+    const viaOldPatch = await patchOld(agentOnB.userId, targetA.id, {
+      sizing_policy_kind: "min_bet",
+      expected_mirror_activated_at: targetA.revision,
+      mirror_filter_percentile: 70,
+      mirror_max_usdc_per_trade: 1,
+    });
+    const viaOldDelete = await deleteOld(agentOnB.userId, targetA.id);
+    const viaNew = await apply(agentOnB.userId, {
+      billing_account_id: ownerA.billingAccountId,
+      target_wallet: targetA.wallet,
+      action: "disable",
+    });
+    for (const refusal of [viaOldPatch, viaOldDelete, viaNew]) {
+      expect(refusal.status).toBe(404);
     }
-    expect((await apply(agent.userId, body())).status).toBe(200);
+    expect(viaNew.body).toEqual(NOT_FOUND);
+
+    // Row-level security under the app check: neither the B agent nor a read-only agent on A can touch A's row or add one.
+    const directUpdate = (who: string) =>
+      withTenantScope(getAppDb(), userActor(toUserId(who)), async (tx) =>
+        tx
+          .update(polyCopyTradeTargets)
+          .set({ mirrorFilterPercentile: 51 })
+          .where(eq(polyCopyTradeTargets.id, targetA.id))
+          .returning({ id: polyCopyTradeTargets.id }),
+      );
+    const directInsert = (who: string) =>
+      withTenantScope(getAppDb(), userActor(toUserId(who)), async (tx) =>
+        tx
+          .insert(polyCopyTradeTargets)
+          .values({
+            billingAccountId: ownerA.billingAccountId,
+            createdByUserId: ownerA.userId,
+            targetWallet: wallet(),
+            mirrorMaxUsdcPerTrade: "1.00",
+          })
+          .returning({ id: polyCopyTradeTargets.id }),
+      );
+    expect(await directUpdate(agentOnB.userId)).toHaveLength(0);
+    expect(await directUpdate(readOnlyAgent.userId)).toHaveLength(0);
+    await expect(directInsert(agentOnB.userId)).rejects.toThrow();
+    await expect(directInsert(readOnlyAgent.userId)).rejects.toThrow();
+    expect((await targetRow(targetA.id))?.mirrorFilterPercentile).toBe(80);
+
+    // Valid control: the A agent passes the same RLS for the same statements.
+    expect(await directUpdate(agent.userId)).toHaveLength(1);
+    expect(await directInsert(agent.userId)).toHaveLength(1);
+    // A delegated row is always the owner's row: an agent cannot write one attributed to itself.
+    await expect(
+      withTenantScope(getAppDb(), userActor(toUserId(agent.userId)), async (tx) =>
+        tx.insert(polyCopyTradeTargets).values({
+          billingAccountId: ownerA.billingAccountId,
+          createdByUserId: agent.userId,
+          targetWallet: wallet(),
+          mirrorMaxUsdcPerTrade: "1.00",
+        }),
+      ),
+    ).rejects.toThrow();
   });
 
-  it("refuses above the $5 ceiling with 400 and accepts exactly $5", async () => {
-    const over = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: wallet(),
-      action: "set",
-      mirror_max_usdc_per_trade: 5.01,
-    });
-    expect(over.status).toBe(400);
-    expect(over.body.code).toBe("ceiling_exceeded");
-    const atCeiling = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: wallet(),
-      action: "set",
-      mirror_max_usdc_per_trade: 5,
-    });
-    expect(atCeiling.status).toBe(200);
-  });
-
-  it("caps the lease at 7200 s and refreshes it on change; a stale revision is 409", async () => {
-    const tooLong = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: wallet(),
-      action: "set",
-      lease_seconds: 7201,
-    });
-    expect(tooLong.status).toBe(400);
-
+  it("refuses a stale revision with 409 and records the row before each change", async () => {
     const targetWallet = wallet();
     const created = await apply(agent.userId, {
       billing_account_id: ownerA.billingAccountId,
       target_wallet: targetWallet,
       action: "set",
-      lease_seconds: 60,
     });
     expect(created.status).toBe(200);
 
@@ -505,14 +566,10 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       target_wallet: targetWallet,
       action: "set",
       mirror_filter_percentile: 90,
-      lease_seconds: 7200,
       expected_mirror_activated_at: created.body.target.mirror_activated_at,
     });
     expect(updated.status).toBe(200);
     expect(updated.body.outcome).toBe("updated");
-    expect(
-      new Date(updated.body.agent_lease_expires_at).getTime() - Date.now(),
-    ).toBeGreaterThan(7000_000);
     const audit = await auditFor(created.body.target.target_id);
     const change = audit.find((row) => row.outcome === "updated");
     // A change records the row before it.
@@ -542,293 +599,6 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect(reused.body.code).toBe("idempotency_key_reused");
   });
 
-  it("keeps human-created targets read-only to agents on both routes; the owner still changes them", async () => {
-    const before = await targetRow(humanTargetA);
-    expect(before).toBeDefined();
-    if (!before) return;
-    const revision = before.mirrorActivatedAt.toISOString();
-
-    const viaNew = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: humanWalletA,
-      action: "disable",
-    });
-    expect(viaNew.status).toBe(409);
-    expect(viaNew.body.code).toBe("target_not_agent_created");
-    const viaOld = await deleteOld(agent.userId, humanTargetA);
-    expect(viaOld.status).toBe(409);
-    expect(viaOld.body.code).toBe("target_not_agent_created");
-    expect((await targetRow(humanTargetA))?.disabledAt).toBeNull();
-
-    // RLS backstop under the app check: a direct UPDATE by the agent touches no human row.
-    const touched = await withTenantScope(
-      getAppDb(),
-      userActor(toUserId(agent.userId)),
-      async (tx) =>
-        tx
-          .update(polyCopyTradeTargets)
-          .set({ mirrorFilterPercentile: 51 })
-          .where(eq(polyCopyTradeTargets.id, humanTargetA))
-          .returning({ id: polyCopyTradeTargets.id }),
-    );
-    expect(touched).toHaveLength(0);
-
-    const owner = await patchOld(ownerA.userId, humanTargetA, {
-      sizing_policy_kind: "auto",
-      expected_mirror_activated_at: revision,
-      mirror_filter_percentile: 85,
-      mirror_max_usdc_per_trade: 9,
-    });
-    expect(owner.status).toBe(200);
-    expect(owner.body.target.mirror_filter_percentile).toBe(85);
-  });
-
-  it("matches the wallet in any letter case: the owner's row stays read-only to an agent, and the agent's own row is the same row", async () => {
-    const upper = (address: string) => `0x${address.slice(2).toUpperCase()}`;
-    const activeRowsFor = async (address: string) =>
-      getSeedDb()
-        .select({ id: polyCopyTradeTargets.id })
-        .from(polyCopyTradeTargets)
-        .where(
-          and(
-            eq(polyCopyTradeTargets.billingAccountId, ownerA.billingAccountId),
-            sql`lower(${polyCopyTradeTargets.targetWallet}) = lower(${address})`,
-            isNull(polyCopyTradeTargets.disabledAt),
-          ),
-        );
-
-    // The owner's wallet in upper case is still the owner's row: refused, and no second row appears.
-    const dodge = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: upper(humanWalletA),
-      action: "set",
-      mirror_max_usdc_per_trade: 1,
-    });
-    expect(dodge.status).toBe(409);
-    expect(dodge.body.code).toBe("target_not_agent_created");
-    expect(await activeRowsFor(humanWalletA)).toEqual([{ id: humanTargetA }]);
-
-    // Valid control: the agent creates a new wallet in upper case, then tunes it in lower case. One row, updated in place.
-    const ownWallet = wallet();
-    const created = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: upper(ownWallet),
-      action: "set",
-      mirror_max_usdc_per_trade: 1,
-    });
-    expect(created.status).toBe(200);
-    const tuned = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: ownWallet,
-      action: "set",
-      expected_mirror_activated_at: created.body.target.mirror_activated_at,
-      mirror_max_usdc_per_trade: 2,
-    });
-    expect(tuned.status).toBe(200);
-    expect(tuned.body.outcome).toBe("updated");
-    expect(tuned.body.target.target_id).toBe(created.body.target.target_id);
-    expect(await activeRowsFor(ownWallet)).toEqual([{ id: created.body.target.target_id }]);
-  });
-
-  it("refuses an agent row above the ceiling or with an unbounded sizing kind at the database too (RLS WITH CHECK), and admits $5.00", async () => {
-    const directInsert = (
-      mirrorMaxUsdcPerTrade: string,
-      sizingPolicyKind: string,
-    ) =>
-      withTenantScope(getAppDb(), userActor(toUserId(agent.userId)), async (tx) =>
-        tx
-          .insert(polyCopyTradeTargets)
-          .values({
-            billingAccountId: ownerA.billingAccountId,
-            createdByUserId: ownerA.userId,
-            targetWallet: wallet(),
-            mirrorMaxUsdcPerTrade,
-            sizingPolicyKind,
-            createdViaGrantId: agentWriteGrantA,
-            agentLeaseExpiresAt: new Date(Date.now() + 60_000),
-          })
-          .returning({ id: polyCopyTradeTargets.id }),
-      );
-    // Valid control: exactly the ceiling, a bounded kind.
-    expect(await directInsert("5.00", "min_bet")).toHaveLength(1);
-    await expect(directInsert("6.00", "min_bet")).rejects.toThrow();
-    await expect(directInsert("1.00", "mirror_fill_exact")).rejects.toThrow();
-    await expect(directInsert("1.00", "position_gap")).rejects.toThrow();
-  });
-
-  it("refuses every sizing kind the ceiling does not bound (400) on both routes, beside each allowed kind", async () => {
-    for (const kind of ["auto", "min_bet", "target_percentile_scaled"]) {
-      const allowed = await apply(agent.userId, {
-        billing_account_id: ownerA.billingAccountId,
-        target_wallet: wallet(),
-        action: "set",
-        sizing_policy_kind: kind,
-        mirror_max_usdc_per_trade: 1,
-      });
-      expect([kind, allowed.status]).toEqual([kind, 200]);
-    }
-    const mine = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: wallet(),
-      action: "set",
-      sizing_policy_kind: "min_bet",
-      mirror_max_usdc_per_trade: 1,
-    });
-    expect(mine.status).toBe(200);
-    for (const kind of ["mirror_fill_exact", "position_gap"]) {
-      const created = await apply(agent.userId, {
-        billing_account_id: ownerA.billingAccountId,
-        target_wallet: wallet(),
-        action: "set",
-        sizing_policy_kind: kind,
-        mirror_max_usdc_per_trade: 1,
-      });
-      expect([kind, created.status, created.body.code]).toEqual([
-        kind,
-        400,
-        "sizing_kind_not_allowed",
-      ]);
-      const viaOld = await patchOld(agent.userId, mine.body.target.target_id, {
-        sizing_policy_kind: kind,
-        expected_mirror_activated_at: mine.body.target.mirror_activated_at,
-        mirror_filter_percentile: 75,
-        mirror_max_usdc_per_trade: 1,
-        mirror_capital_budget_usdc: 1,
-      });
-      expect([kind, viaOld.status, viaOld.body.code]).toEqual([
-        kind,
-        400,
-        "sizing_kind_not_allowed",
-      ]);
-    }
-    expect((await targetRow(mine.body.target.target_id))?.sizingPolicyKind).toBe(
-      "min_bet",
-    );
-  });
-
-  it("lets the owner take over an agent row (lease and grant cleared) and retire one past its lease on create", async () => {
-    const created = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: wallet(),
-      action: "set",
-      mirror_max_usdc_per_trade: 1,
-    });
-    expect(created.status).toBe(200);
-    const owner = await patchOld(ownerA.userId, created.body.target.target_id, {
-      sizing_policy_kind: "min_bet",
-      expected_mirror_activated_at: created.body.target.mirror_activated_at,
-      mirror_filter_percentile: 75,
-      mirror_max_usdc_per_trade: 1,
-    });
-    expect(owner.status).toBe(200);
-    const takenOver = await targetRow(created.body.target.target_id);
-    expect(takenOver?.createdViaGrantId).toBeNull();
-    expect(takenOver?.agentLeaseExpiresAt).toBeNull();
-
-    // An agent row past its lease: the owner's legacy create retires it and adds its own row.
-    const expiredWallet = wallet();
-    const expired = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: expiredWallet,
-      action: "set",
-      mirror_max_usdc_per_trade: 1,
-    });
-    expect(expired.status).toBe(200);
-    await getSeedDb()
-      .update(polyCopyTradeTargets)
-      .set({ agentLeaseExpiresAt: new Date(Date.now() - 1000) })
-      .where(eq(polyCopyTradeTargets.id, expired.body.target.target_id));
-    as(ownerA.userId);
-    const recreated = await createTargetRoute(
-      json(
-        { target_wallet: expiredWallet },
-        "POST",
-        "http://localhost:3000/api/v1/poly/copy-trade/targets",
-      ),
-    );
-    expect(recreated.status).toBe(201);
-    const recreatedBody = (await recreated.json()) as ResponseBody;
-    expect(recreatedBody.target.target_id).not.toBe(expired.body.target.target_id);
-    expect((await targetRow(expired.body.target.target_id))?.disabledAt).not.toBeNull();
-    const fresh = await targetRow(recreatedBody.target.target_id);
-    expect(fresh?.createdViaGrantId).toBeNull();
-    expect(fresh?.agentLeaseExpiresAt).toBeNull();
-  });
-
-  it("serializes the active-target cap: a create that waits on a concurrent fifth create is refused, leaving exactly five", async () => {
-    for (let n = 0; n < 4; n += 1) {
-      const created = await apply(agent.userId, {
-        billing_account_id: ownerA.billingAccountId,
-        target_wallet: wallet(),
-        action: "set",
-        mirror_max_usdc_per_trade: 1,
-      });
-      expect(created.status).toBe(200);
-    }
-    const accountId = ownerA.billingAccountId;
-    const activeAgentTargets = sql`
-      SELECT count(*)::int AS n FROM poly_copy_trade_targets
-      WHERE billing_account_id = ${accountId} AND disabled_at IS NULL
-        AND created_via_grant_id IS NOT NULL AND agent_lease_expires_at > now()`;
-    const countOf = (result: unknown) =>
-      Number(
-        (Array.isArray(result) ? result : (result as { rows: unknown[] }).rows)
-          .map((row) => (row as { n: number }).n)[0] ?? 0,
-      );
-
-    // The competing writer is a second connection that holds the account's cap lock and has inserted the fifth agent target, uncommitted.
-    // The request must wait on that lock and count again after it: without the lock it would count four and insert a sixth (200).
-    // One request in flight, not two, so the proof needs neither a two-connection app pool nor concurrent route imports in the harness.
-    let request: Promise<{ status: number; code?: unknown } | { error: unknown }> | undefined;
-    let settled = false;
-    await getSeedDb().transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${accountId}))`);
-      await tx.insert(polyCopyTradeTargets).values({
-        billingAccountId: accountId,
-        createdByUserId: ownerA.userId,
-        targetWallet: wallet(),
-        mirrorMaxUsdcPerTrade: "1.00",
-        createdViaGrantId: agentWriteGrantA,
-        agentLeaseExpiresAt: new Date(Date.now() + 3_600_000),
-      });
-      as(agent.userId);
-      request = applyCopySetupRoute(
-        json(
-          {
-            billing_account_id: accountId,
-            target_wallet: wallet(),
-            action: "set",
-            mirror_max_usdc_per_trade: 1,
-          },
-          "POST",
-          "http://localhost:3000/api/v1/poly/account/copy-setup",
-        ),
-      ).then(
-        async (res) => ({ status: res.status, code: ((await res.json()) as ResponseBody).code }),
-        (error: unknown) => ({ error }),
-      );
-      void request.finally(() => {
-        settled = true;
-      });
-      // Wait until the request is blocked on this exact advisory key (int8 key: low 32 bits in objid, objsubid 1).
-      for (let attempt = 0; ; attempt += 1) {
-        const waiting = countOf(
-          await tx.execute(sql`
-            SELECT count(*)::int AS n FROM pg_locks
-            WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
-              AND objid::text::bigint = (hashtext(${accountId})::bigint & 4294967295)`),
-        );
-        if (waiting === 1) break;
-        if (settled) throw new Error(`request finished before waiting on the cap lock: ${JSON.stringify(await request)}`);
-        if (attempt >= 200) throw new Error("request never waited on the cap lock");
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    });
-
-    expect(await request).toEqual({ status: 409, code: "active_target_limit" });
-    expect(countOf(await getSeedDb().execute(activeAgentTargets))).toBe(5);
-  });
-
   it("gives a granted bearer the same outcome on the old PATCH and DELETE routes as on the new route", async () => {
     const make = async () => {
       const created = await apply(agent.userId, {
@@ -846,7 +616,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     const oldT = await make();
     const newT = await make();
     const policy = (revision: string, max: number) => ({
-      sizing_policy_kind: "min_bet",
+      sizing_policy_kind: "mirror_fill_exact",
       expected_mirror_activated_at: revision,
       mirror_filter_percentile: 70,
       mirror_max_usdc_per_trade: max,
@@ -862,19 +632,6 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
         action: "set",
       });
 
-    // Above the ceiling: 400 on both.
-    const oldOver = await patchOld(
-      agent.userId,
-      oldT.target.target_id,
-      policy(oldT.target.mirror_activated_at, 6),
-    );
-    const newOver = await viaNew(
-      newT.target,
-      policy(newT.target.mirror_activated_at, 6),
-    );
-    expect([oldOver.status, oldOver.body.code]).toEqual([400, "ceiling_exceeded"]);
-    expect([newOver.status, newOver.body.code]).toEqual([400, "ceiling_exceeded"]);
-
     // Stale revision: 409 on both.
     const oldStale = await patchOld(
       agent.userId,
@@ -888,38 +645,20 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect([oldStale.status, oldStale.body.code]).toEqual([409, "stale_target_policy"]);
     expect([newStale.status, newStale.body.code]).toEqual([409, "stale_target_policy"]);
 
-    // Outside candidate-a: the same 404 on both.
-    envState.deployEnvironment = "preview";
-    try {
-      const oldEnv = await patchOld(
-        agent.userId,
-        oldT.target.target_id,
-        policy(oldT.target.mirror_activated_at, 2),
-      );
-      const newEnv = await viaNew(
-        newT.target,
-        policy(newT.target.mirror_activated_at, 2),
-      );
-      expect([oldEnv.status, oldEnv.body]).toEqual([404, NOT_FOUND]);
-      expect([newEnv.status, newEnv.body]).toEqual([404, NOT_FOUND]);
-    } finally {
-      envState.deployEnvironment = "candidate-a";
-    }
-
-    // Valid change: 200 on both, each audited with its `before`, the lease refreshed.
+    // Valid change (any kind, any amount): 200 on both, each audited with its `before`.
     const oldOk = await patchOld(
       agent.userId,
       oldT.target.target_id,
-      policy(oldT.target.mirror_activated_at, 2),
+      policy(oldT.target.mirror_activated_at, 30),
     );
     const newOk = await viaNew(
       newT.target,
-      policy(newT.target.mirror_activated_at, 2),
+      policy(newT.target.mirror_activated_at, 30),
     );
     expect(oldOk.status).toBe(200);
     expect(newOk.status).toBe(200);
-    expect(oldOk.body.target.mirror_max_usdc_per_trade).toBe(2);
-    expect(newOk.body.target.mirror_max_usdc_per_trade).toBe(2);
+    expect(oldOk.body.target).toMatchObject({ mirror_max_usdc_per_trade: 30, sizing_policy_kind: "mirror_fill_exact" });
+    expect(newOk.body.target).toMatchObject({ mirror_max_usdc_per_trade: 30, sizing_policy_kind: "mirror_fill_exact" });
     for (const target of [oldT, newT]) {
       const updates = (await auditFor(target.target.target_id)).filter(
         (row) => row.outcome === "updated",
@@ -955,7 +694,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       ),
     );
     expect(oldCreate.status).toBe(400);
-    // ...and, naming it, gets the same guarded, leased, audited create as the new route (SAME_DOOR).
+    // ...and, naming it, gets the same audited create as the new route (SAME_DOOR).
     as(agent.userId);
     const namedCreate = await createTargetRoute(
       json(
@@ -967,8 +706,7 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect(namedCreate.status).toBe(201);
     const namedBody = (await namedCreate.json()) as ResponseBody;
     const namedRow = await targetRow(namedBody.target.target_id);
-    expect(namedRow?.createdViaGrantId).toBe(agentWriteGrantA);
-    expect(namedRow?.agentLeaseExpiresAt).not.toBeNull();
+    expect(namedRow?.createdByUserId).toBe(ownerA.userId);
     expect(await auditFor(namedBody.target.target_id)).toHaveLength(1);
     as(agent.userId);
     const namedOther = await createTargetRoute(
@@ -981,26 +719,6 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     expect([namedOther.status, await namedOther.json()]).toEqual([404, NOT_FOUND]);
   });
 
-  it("holds at most 5 active agent targets per account (409 on the sixth)", async () => {
-    for (let n = 0; n < 5; n += 1) {
-      const created = await apply(agent.userId, {
-        billing_account_id: ownerA.billingAccountId,
-        target_wallet: wallet(),
-        action: "set",
-        mirror_max_usdc_per_trade: 1,
-      });
-      expect(created.status).toBe(200);
-    }
-    const sixth = await apply(agent.userId, {
-      billing_account_id: ownerA.billingAccountId,
-      target_wallet: wallet(),
-      action: "set",
-      mirror_max_usdc_per_trade: 1,
-    });
-    expect(sixth.status).toBe(409);
-    expect(sixth.body.code).toBe("active_target_limit");
-  });
-
   it("behaves the same on a paper tenant", async () => {
     const created = await apply(paperAgent.userId, {
       billing_account_id: ownerP.billingAccountId,
@@ -1010,18 +728,11 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
     });
     expect(created.status).toBe(200);
     expect(created.body.outcome).toBe("created");
-    const over = await apply(paperAgent.userId, {
-      billing_account_id: ownerP.billingAccountId,
-      target_wallet: wallet(),
-      action: "set",
-      mirror_max_usdc_per_trade: 6,
-    });
-    expect(over.status).toBe(400);
     const updated = await apply(paperAgent.userId, {
       billing_account_id: ownerP.billingAccountId,
       target_wallet: created.body.target.target_wallet,
       action: "set",
-      mirror_max_usdc_per_trade: 3,
+      mirror_max_usdc_per_trade: 30,
       expected_mirror_activated_at: created.body.target.mirror_activated_at,
     });
     expect([updated.status, updated.body.outcome]).toEqual([200, "updated"]);

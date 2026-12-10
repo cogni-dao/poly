@@ -30,8 +30,6 @@
  *     has always been able to hold several active grants, so the former INNER joins
  *     fanned a single target row into N enumerated targets — N concurrent mirror polls
  *     on the same wallet, each placing its own orders.
- *   - LEASE_ENDS_MIRRORING (story.5037): `listAllActive` and `isAssignmentCurrent` skip an agent-created
- *     target past its `agent_lease_expires_at` through one predicate, `targetLeaseIsLive()`.
  *   - ENV_IMPL_LOCAL_DEV_ONLY — `envTargetSource` is wired only when APP_ENV=test;
  *     production wires `dbTargetSource`.
  * Side-effects: dbTargetSource → DB I/O. envTargetSource → none.
@@ -247,19 +245,6 @@ export function envTargetSource(
 
 // ── DB impl (production) ────────────────────────────────────────────────────
 
-/**
- * LEASE_ENDS_MIRRORING (story.5037) — the ONE lease predicate of the enumerator. An agent-created target carries
- * `agent_lease_expires_at` (at most 2 hours after its last agent write); past it, the row is not enumerated and a
- * running poll fails `isAssignmentCurrent`, so it retires on the next reconcile. Owner-created rows carry no lease
- * (NULL) and are unaffected.
- */
-export function targetLeaseIsLive() {
-  return or(
-    isNull(polyCopyTradeTargets.agentLeaseExpiresAt),
-    gt(polyCopyTradeTargets.agentLeaseExpiresAt, sql`now()`)
-  );
-}
-
 export interface DbTargetSourceDeps {
   /**
    * RLS-enforced client for per-user reads. `withTenantScope` opens a
@@ -409,7 +394,6 @@ export function dbTargetSource(
         .where(
           and(
             isNull(polyCopyTradeTargets.disabledAt),
-            targetLeaseIsLive(),
             hasActiveConnectionWithGrant
           )
         )
@@ -477,7 +461,6 @@ export function dbTargetSource(
               assignment.billingAccountId
             ),
             isNull(polyCopyTradeTargets.disabledAt),
-            targetLeaseIsLive(),
             exists(
               deps.serviceDb
                 .select({ one: sql<number>`1`.as("one") })
@@ -613,7 +596,6 @@ async function explainExcludedTargets(
              ) AS latest_grant_expires_at
         FROM poly_copy_trade_targets t
        WHERE t.disabled_at IS NULL
-         AND (t.agent_lease_expires_at IS NULL OR t.agent_lease_expires_at > now())
     `)) as unknown as Array<{
       billing_account_id: string;
       target_wallet: string;

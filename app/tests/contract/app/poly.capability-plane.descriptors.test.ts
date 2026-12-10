@@ -356,7 +356,8 @@ describe("account-write discovery", () => {
       },
     });
     expect(actions.applyCopySetup?.inputSchema).toBeDefined();
-    expect(JSON.stringify(actions.applyCopySetup?.inputSchema)).toContain(
+    // SAME_AS_OWNER: the agent input carries no agent-only knob.
+    expect(JSON.stringify(actions.applyCopySetup?.inputSchema)).not.toContain(
       "lease_seconds",
     );
     expect(accountWriteDiscoveryEndpoints(ORIGIN)).toMatchObject({

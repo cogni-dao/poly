@@ -203,7 +203,7 @@ export async function GET(request: Request) {
 			// schemas are projected from the pure account-read descriptors, so an
 			// agent can never read a shape the executor does not enforce.
 			...accountReadDiscoveryActions(origin),
-			// Account writes (story.5037): a poly.-prefixed scope plus account:read, candidate-a only.
+			// Account writes (story.5037): a poly.-prefixed scope plus account:read; the agent then changes the account as the owner can.
 			...accountWriteDiscoveryActions(origin),
 			listWorkItems: {
 				method: "GET",

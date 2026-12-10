@@ -5,7 +5,7 @@
  * Module: `@cogni/poly-node-contracts/poly.account-write.v1.contract`
  * Purpose: The pure account-WRITE operation catalog of the capability plane (story.5037). The write peer of
  *   `poly.capability-plane.v1.contract`: one descriptor defines a write capability once, and every actor (owner session, approved
- *   external agent) is a client of the same descriptor and the same guarded handler.
+ *   external agent) is a client of the same descriptor and the same handler.
  * Scope: Pure metadata only: zod schemas and plain literals. No handler, no database, no env, no container.
  * Invariants:
  *   - CAPABILITY_DEFINED_ONCE: a write capability's id, input, output and scope live here only.

@@ -86,8 +86,6 @@ type TargetRow = {
   mirrorActivatedAt: Date;
   createdAt: Date;
   disabledAt: Date | null;
-  createdViaGrantId: string | null;
-  agentLeaseExpiresAt: Date | null;
 };
 
 type GrantRow = {
@@ -252,8 +250,6 @@ export async function getCopySetupForAccount(
       mirrorActivatedAt: polyCopyTradeTargets.mirrorActivatedAt,
       createdAt: polyCopyTradeTargets.createdAt,
       disabledAt: polyCopyTradeTargets.disabledAt,
-      createdViaGrantId: polyCopyTradeTargets.createdViaGrantId,
-      agentLeaseExpiresAt: polyCopyTradeTargets.agentLeaseExpiresAt,
     })
     .from(polyCopyTradeTargets)
     .where(eq(polyCopyTradeTargets.billingAccountId, accountId))
@@ -447,8 +443,6 @@ export async function getCopySetupForAccount(
       created_at: iso(row.createdAt),
       mirror_activated_at: iso(row.mirrorActivatedAt),
       disabled_at: nullableIso(row.disabledAt),
-      created_via_grant_id: row.createdViaGrantId,
-      agent_lease_expires_at: nullableIso(row.agentLeaseExpiresAt),
       policy: {
         declared_kind: declaredKind,
         effective_kind: effectiveKind,

@@ -6,10 +6,10 @@
  * Purpose: HTTP DELETE/PATCH for one tracked Polymarket wallet. DELETE soft-deletes (`disabled_at`); PATCH replaces the per-target
  *          mirror policy. Per https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md.
  * Scope: Owner transports of `poly.account.copy-setup-apply.v1` (story.5037). Each resolves the row's account as the caller sees it
- *        (RLS-clamped), then calls the same executor and guarded handler as `POST /api/v1/poly/account/copy-setup`.
+ *        (RLS-clamped), then calls the same executor and handler as `POST /api/v1/poly/account/copy-setup`.
  * Invariants:
- *   - ONE_DOOR (story.5037): a granted bearer here gets exactly the outcome it gets on the new route: the environment allowlist, the
- *     ceiling, the lease, own-rows-only and the audit row. The credential never picks the guards.
+ *   - ONE_DOOR (story.5037): a granted bearer here gets exactly the outcome it gets on the new route: the grant check, then the
+ *     owner's rules, plus its audit row. The credential never picks the rules.
  *   - TENANT_SCOPED: a row the caller cannot see, an absent row and a disabled row are the same 404.
  *   - SOFT_DELETE: DELETE writes `disabled_at`; history in `poly_copy_trade_fills` is kept.
  *   - SAFE_POLICY_ASSIGNMENT: PATCH carries the revision it read (`expected_mirror_activated_at`); a stale save is a 409
@@ -36,7 +36,6 @@ import {
   executeAccountWrite,
   resolveCopyTargetForPrincipal,
 } from "@/features/capability-plane";
-import { serverEnv } from "@/shared/env/server-env";
 import type { RequestContext } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
@@ -65,7 +64,6 @@ async function applyToTarget(
       target_wallet: row.targetWallet,
       target_id: targetId,
     },
-    deployEnvironment: serverEnv().DEPLOY_ENVIRONMENT,
     eventName:
       ACCOUNT_WRITE_TERMINAL_EVENTS[polyAccountWriteCopySetupApplyOperation.id],
     handler: copySetupApplyHandler({
@@ -138,17 +136,9 @@ export const PATCH = wrapRouteHandlerWithLogging<{
     // PATCH carries the complete next policy. This makes selection explicit
     // and prevents a hidden stored kind from changing how visible knobs behave.
     const { id: targetId, ...policy } = parsed.data;
-    // A delegate's lease rides on the body too (`lease_seconds`), so old and new routes take the same input.
-    const leaseSeconds =
-      typeof body === "object" &&
-      body !== null &&
-      "lease_seconds" in body
-        ? (body as { lease_seconds?: unknown }).lease_seconds
-        : undefined;
     const outcome = await applyToTarget(ctx, sessionUser.id, targetId, {
       ...policy,
       action: "set",
-      ...(leaseSeconds !== undefined ? { lease_seconds: leaseSeconds } : {}),
     });
     if (!outcome) return notFound();
     if (outcome.status !== "ok") return accountWriteRefusalResponse(outcome);
