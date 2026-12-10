@@ -18,6 +18,9 @@
  *   busy-target         public wallets trading most often in the last 30 min (no-spend target source)
  *   buy <token> [usd]   FOK BUY (default $1) through candidate-a (the CLOB geoblocks this machine)
  *   sell <token> <sh>   FOK SELL of <sh> shares through candidate-a
+ *   withdraw <asset> <amount> <to>   gasless ERC-20 transfer out of the Deposit Wallet
+ *                       (asset pUSD | USDC.e | USDC). Runs locally: a relayer
+ *                       transaction, not a CLOB order, so the geoblock does not apply.
  *
  * buy/sell need COGNI_NODE_API_KEY_CANDIDATE (from .env.cogni). This script never
  * posts an order itself: orders come from the candidate-a workload.
@@ -27,11 +30,13 @@ import { PrivyClient } from "@privy-io/node";
 import { createViemAccount } from "@privy-io/node/viem";
 import {
   createPublicClient,
+  getAddress,
   createWalletClient,
   erc20Abi,
   formatUnits,
   http,
   maxUint256,
+  parseUnits,
 } from "viem";
 import { polygon } from "viem/chains";
 
@@ -197,6 +202,31 @@ async function setup() {
   console.log(`setup ok: ${WALLET.deposit} approvals verified`);
 }
 
+async function withdraw(asset, amount, to) {
+  const token = TOKENS[asset];
+  if (!token) {
+    throw new Error(`asset must be one of ${Object.keys(TOKENS).join(", ")}`);
+  }
+  const recipient = getAddress(to);
+  const atomic = parseUnits(String(amount), 6);
+  if (atomic <= 0n) throw new Error("amount must be positive");
+  const dep = await depositClient();
+  const handle = await dep.transferErc20({
+    amount: atomic,
+    recipientAddress: recipient,
+    tokenAddress: token,
+  });
+  const outcome = await handle.wait();
+  console.log(
+    JSON.stringify({
+      asset,
+      amount,
+      to: recipient,
+      tx: outcome?.transactionHash ?? null,
+    })
+  );
+}
+
 async function fundAddress() {
   const res = await fetch("https://bridge.polymarket.com/deposit", {
     method: "POST",
@@ -321,11 +351,12 @@ const commands = {
     const maxPrice = Math.min(0.99, Number((ask + 0.02).toFixed(2)));
     await order({ side: "BUY", token_id: a, usdc: Number(b ?? 1), max_price: maxPrice });
   },
+  withdraw: () => withdraw(a, b, process.argv[5]),
   sell: () =>
     order({ side: "SELL", token_id: a, shares: Number(b), min_price: 0.01 }),
 };
 if (!commands[cmd]) {
-  console.error("usage: copy-test-wallet.mjs status|setup|fund-address|pick|busy-target|buy <token> [usd]|sell <token> <shares>");
+  console.error("usage: copy-test-wallet.mjs status|setup|fund-address|pick|busy-target|buy <token> [usd]|sell <token> <shares>|withdraw <asset> <amount> <to>");
   process.exit(2);
 }
 await commands[cmd]();
