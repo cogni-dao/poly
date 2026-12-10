@@ -104,6 +104,8 @@ export interface EnumeratedTarget {
   mirrorMaxAllocPerConditionUsdc: number | null;
   /** Null means full mirror NAV when this is the account's only position-gap target. */
   mirrorCapitalBudgetUsdc: number | null;
+  /** story.5035 — Position-gap ratio `k`; null = unset (Position-gap fails closed). */
+  mirrorPositionGapRatio: number | null;
   /** story.5028 — entry-price floor (0<x<1) for target_percentile_scaled; null = off. */
   minEntryPrice: number | null;
   /** Account-wide allocation inputs, computed from the same eligible row set. */
@@ -219,6 +221,7 @@ export function envTargetSource(
       targetRangeMaxUsdc: null,
       mirrorMaxAllocPerConditionUsdc: null,
       mirrorCapitalBudgetUsdc: null,
+      mirrorPositionGapRatio: null,
       minEntryPrice: null,
       positionGapBudgetGroup: {
         positionGapTargetCount: 0,
@@ -360,6 +363,8 @@ export function dbTargetSource(
             polyCopyTradeTargets.mirrorMaxAllocPerConditionUsdc,
           mirror_capital_budget_usdc:
             polyCopyTradeTargets.mirrorCapitalBudgetUsdc,
+          mirror_position_gap_ratio:
+            polyCopyTradeTargets.mirrorPositionGapRatio,
           min_entry_price: polyCopyTradeTargets.minEntryPrice,
         })
         .from(polyCopyTradeTargets);
@@ -437,6 +442,10 @@ export function dbTargetSource(
           r.mirror_capital_budget_usdc === null
             ? null
             : Number(r.mirror_capital_budget_usdc),
+        mirrorPositionGapRatio:
+          r.mirror_position_gap_ratio === null
+            ? null
+            : Number(r.mirror_position_gap_ratio),
         minEntryPrice: minEntryPriceFromColumn(r.min_entry_price),
         positionGapBudgetGroup:
           budgetGroups.get(r.billing_account_id) ??

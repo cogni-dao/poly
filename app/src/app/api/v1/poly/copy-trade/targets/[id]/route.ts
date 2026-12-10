@@ -159,6 +159,12 @@ export const PATCH = wrapRouteHandlerWithLogging<{
           ? null
           : parsed.data.mirror_capital_budget_usdc.toFixed(2);
     }
+    if (parsed.data.mirror_position_gap_ratio !== undefined) {
+      updateSet.mirrorPositionGapRatio =
+        parsed.data.mirror_position_gap_ratio === null
+          ? null
+          : parsed.data.mirror_position_gap_ratio.toFixed(12);
+    }
     if (parsed.data.min_entry_price !== undefined) {
       updateSet.minEntryPrice =
         parsed.data.min_entry_price === null
@@ -215,6 +221,8 @@ export const PATCH = wrapRouteHandlerWithLogging<{
             polyCopyTradeTargets.mirrorMaxAllocPerConditionUsdc,
           mirror_capital_budget_usdc:
             polyCopyTradeTargets.mirrorCapitalBudgetUsdc,
+          mirror_position_gap_ratio:
+            polyCopyTradeTargets.mirrorPositionGapRatio,
           min_entry_price: polyCopyTradeTargets.minEntryPrice,
           mirror_activated_at: polyCopyTradeTargets.mirrorActivatedAt,
         });
@@ -282,6 +290,10 @@ export const PATCH = wrapRouteHandlerWithLogging<{
         : Number(row.mirror_capital_budget_usdc);
     const minEntryPrice =
       row.min_entry_price === null ? null : Number(row.min_entry_price);
+    const mirrorPositionGapRatio =
+      row.mirror_position_gap_ratio === null
+        ? null
+        : Number(row.mirror_position_gap_ratio);
 
     ctx.log.info(
       {
@@ -292,6 +304,7 @@ export const PATCH = wrapRouteHandlerWithLogging<{
         target_range_max_usdc: targetRangeMaxUsdc,
         mirror_max_alloc_per_condition_usdc: mirrorMaxAllocPerConditionUsdc,
         mirror_capital_budget_usdc: mirrorCapitalBudgetUsdc,
+        mirror_position_gap_ratio: mirrorPositionGapRatio,
         min_entry_price: minEntryPrice,
       },
       "poly.copy_trade.targets.update_success",
@@ -312,6 +325,7 @@ export const PATCH = wrapRouteHandlerWithLogging<{
           target_range_max_usdc: targetRangeMaxUsdc,
           mirror_max_alloc_per_condition_usdc: mirrorMaxAllocPerConditionUsdc,
           mirror_capital_budget_usdc: mirrorCapitalBudgetUsdc,
+          mirror_position_gap_ratio: mirrorPositionGapRatio,
           min_entry_price: minEntryPrice,
           mirror_activated_at: row.mirror_activated_at.toISOString(),
           source: "db",

@@ -1380,8 +1380,7 @@ function createContainer(): Container {
 								},
 								targetWallet,
 								configRevision: enumeratedTarget.mirrorActivatedAt.toISOString(),
-								configuredBudgetUsdc:
-									enumeratedTarget.mirrorCapitalBudgetUsdc,
+								ratio: enumeratedTarget.mirrorPositionGapRatio,
 								positionGapBudgetGroup:
 									enumeratedTarget.positionGapBudgetGroup,
 								source,

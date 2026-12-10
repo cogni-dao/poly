@@ -33,10 +33,13 @@ import {
 	hashCanonical,
 } from "@/features/copy-trade/algorithm-registry";
 import {
-	effectivePositionGapBudget,
 	type PositionGapBudgetGroup,
+	positionGapAssignmentFault,
 } from "@/features/copy-trade/position-gap-budget";
 import {
+	enteredPositionGapMarkets,
+	isEnteredMarketCohort,
+	marketEntryCohortCreations,
 	type PositionGapTargetActivity,
 	projectPositionGapCohorts,
 } from "@/features/copy-trade/position-gap-cohorts";
@@ -56,15 +59,17 @@ import {
 	PositionGapTargetLineageMismatchError,
 } from "@/features/copy-trade/position-gap-runtime-store";
 import type { PositionGapTargetRefreshCoordinator } from "@/features/copy-trade/position-gap-target-refresh";
+import { selectEntryVenueReads } from "@/features/copy-trade/position-gap-v3/market-entry";
 import type {
-	NettedTargetPositionV1,
 	PositionGapBookPlanV1,
 	PositionGapHoldingV1,
+	PositionGapMarketDecisionV1,
 	PositionGapPriceCohortV1,
+	PositionGapTargetLegV1,
 	PositionGapUnmanagedBuyExposureV1,
 	PositionGapVenueConditionV1,
 } from "@/features/copy-trade/position-gap-v3/model";
-import { netTargetBook } from "@/features/copy-trade/position-gap-v3/netting";
+import { grossTargetBook } from "@/features/copy-trade/position-gap-v3/target-book";
 import type { OrderLedger } from "@/features/trading";
 import type { WalletActivitySource } from "@/features/wallet-watch";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
@@ -73,7 +78,13 @@ import { safeErrorDimensions } from "@/shared/observability/safe-error-dimension
 const RECONCILE_MS = 30_000;
 const FULL_REFRESH_MS = 5 * 60_000;
 const VENUE_CACHE_MS = 30_000;
+/** story.5035: floor quotes of markets before entry; the planner applies 10 min. */
+const ENTRY_VENUE_CACHE_MS = 10 * 60_000;
 const MAX_VENUE_CANDIDATES = 16;
+/** Entry floor reads per tick, beside `MAX_VENUE_CANDIDATES` (top market always whole). */
+const MAX_ENTRY_VENUE_TOKENS = 16;
+/** Config `market_gate_floor_multiple` (design: every entry leg ≥ 2 floors). */
+const POSITION_GAP_MARKET_GATE_FLOOR_MULTIPLE = 2;
 const WARMUP_SECONDS = 60;
 /**
  * Wakes that must never wait out a failure backoff (safety / operator intent).
@@ -153,7 +164,8 @@ export interface PositionGapActorDeps {
 	scope: PositionGapRuntimeScope;
 	targetWallet: `0x${string}`;
 	configRevision: string;
-	configuredBudgetUsdc: number | null;
+	/** Config `ratio` `k` (story.5035). Null or non-positive fails closed. */
+	ratio: number | null;
 	positionGapBudgetGroup: PositionGapBudgetGroup;
 	source: WalletActivitySource;
 	refresh: PositionGapTargetRefreshCoordinator;
@@ -233,6 +245,8 @@ export function startPositionGapActor(
 	const deferredReasons = new Set<string>();
 	let backoffWake: ReturnType<typeof globalThis.setTimeout> | null = null;
 	let publishedTargetSnapshotId: string | null = null;
+	// story.5035: log each market's decision once per change, not every tick.
+	let loggedMarketReasons = new Map<string, string>();
 	const venueCache = new Map<
 		string,
 		{
@@ -461,16 +475,13 @@ export function startPositionGapActor(
 			await cancelAll("disabled");
 			return;
 		}
-		// Static budget-group / configured-budget validity; NAV is irrelevant
-		// to it, so any finite non-negative probe NAV decides the same way.
-		if (
-			!effectivePositionGapBudget({
-				configuredBudgetUsdc: deps.configuredBudgetUsdc,
-				mirrorNavUsdc: 0,
-				group: deps.positionGapBudgetGroup,
-			})
-		) {
-			await cancelAll("invalid_budget_group");
+		// Static assignment validity: a configured ratio and one target.
+		const assignmentFault = positionGapAssignmentFault({
+			ratio: deps.ratio,
+			group: deps.positionGapBudgetGroup,
+		});
+		if (assignmentFault !== null) {
+			await cancelAll(assignmentFault);
 			return;
 		}
 		const snapshot = deps.refresh.readFresh(deps.targetWallet) ?? lastSnapshot;
@@ -538,8 +549,7 @@ export function startPositionGapActor(
 		const freshSnapshot = snapshot ?? lastSnapshot;
 		if (refreshResult?.published === true)
 			lastSnapshot = refreshResult.snapshot;
-		if (!lastSnapshot)
-			lastSnapshot = await recoverLastSnapshot();
+		if (!lastSnapshot) lastSnapshot = await recoverLastSnapshot();
 
 		if (
 			!freshSnapshot ||
@@ -585,7 +595,7 @@ export function startPositionGapActor(
 						dirty_condition_count: dirtyConditions.length,
 						retained_active_buy_count: heldRuntime.activeBuys.filter(
 							(action) =>
-							!["filled", "canceled", "rejected"].includes(action.status),
+								!["filled", "canceled", "rejected"].includes(action.status),
 						).length,
 						retained_open_buy_count: heldRuntime.openBuyOrders.length,
 					},
@@ -682,9 +692,9 @@ export function startPositionGapActor(
 				)
 				.map((action) => action.cohortKey),
 		);
-		// Unknown venue state stays in the economic denominator. CLOB reads are
-		// deferred until after the $1 theoretical feasibility bound below.
-		const netBook = netTargetBook(freshSnapshot, new Map());
+		// story.5035: gross legs grouped by market (event slug). Unknown venue
+		// state stays in the book; CLOB reads are bounded below.
+		const targetBook = grossTargetBook(freshSnapshot, new Map());
 		const targetCash = validateTargetCash(
 			await deps.getTargetCashUsdc(
 				freshSnapshot.refreshStats.sourceMaxSyncedBlock,
@@ -701,27 +711,16 @@ export function startPositionGapActor(
 			provisionalFilledHoldings: runtime.provisionalFilledHoldings,
 		});
 		const walletCashUsdc = await deps.getWalletCashUsdc(planningMode);
-		const mirrorMarkedExposure = holdings.reduce((sum, holding) => {
-			const token = tokenById(freshSnapshot, holding.tokenId);
-			return sum + holding.shares * (token?.markPrice ?? 0);
-		}, 0);
-		const budgetAllocation = effectivePositionGapBudget({
-			configuredBudgetUsdc: deps.configuredBudgetUsdc,
-			mirrorNavUsdc: walletCashUsdc + mirrorMarkedExposure,
+		// CONFIGURED_RATIO: `k` comes from config only; no NAV, no proration.
+		const ratio = deps.ratio;
+		const assignmentFault = positionGapAssignmentFault({
+			ratio,
 			group: deps.positionGapBudgetGroup,
 		});
-		if (!budgetAllocation) {
-			await cancelAll("invalid_budget_group");
+		if (ratio === null || assignmentFault !== null) {
+			await cancelAll(assignmentFault ?? "invalid_ratio");
 			return;
 		}
-		const budgetUsdc = budgetAllocation.effectiveBudgetUsdc;
-		const targetTotalWealthUsdc =
-			netBook.eligibleNetNavUsdc +
-			netBook.completeSetValueUsdc +
-			targetCash.pusdUsdc +
-			targetCash.usdcEUsdc;
-		const scale =
-			targetTotalWealthUsdc > 0 ? budgetUsdc / targetTotalWealthUsdc : 0;
 		const loadCohortsStartedMs = performance.now();
 		const existingCohorts = await deps.store.loadCohorts(
 			deps.scope,
@@ -732,26 +731,17 @@ export function startPositionGapActor(
 			}),
 		);
 		const loadCohortsMs = performance.now() - loadCohortsStartedMs;
-		const previousBudget = await deps.store.previousBudgetUsdc(deps.scope);
+		const enteredMarkets = enteredPositionGapMarkets(existingCohorts);
 		const snapshotHash = hashJson(freshSnapshot);
 		const projectionStartedMs = performance.now();
 		const cohortProjection = projectPositionGapCohorts({
 			existing: existingCohorts,
-			netTargetPositions: netBook.positions.map((position) =>
-				toCohortPosition(freshSnapshot, position),
-			),
+			targetLegs: targetBook.legs.map((leg) => toCohortLeg(freshSnapshot, leg)),
+			enteredMarkets,
 			activity: activity.flatMap(toTargetActivity),
 			snapshotId: freshSnapshot.snapshotId,
 			snapshotHash,
 			configRevision: deps.configRevision,
-			previousBudgetUsdc: previousBudget,
-			budgetUsdc,
-			allocationDenominatorUsdc: targetTotalWealthUsdc,
-			scale,
-			// Every complete snapshot projects the config-revision activation keys.
-			// Persisted keys (including resolved cohorts) make this an exact-once
-			// backfill when a position first appears after activation.
-			activation: true,
 			nowMs: now(),
 		});
 		// bug.5520: projection runs synchronously on the web process event loop.
@@ -760,6 +750,10 @@ export function startPositionGapActor(
 			loadCohortsMs: Math.round(loadCohortsMs),
 			projectionMs: Math.round(performance.now() - projectionStartedMs),
 		};
+		// Only this version's rows of entered markets are entitlement.
+		const plannerCohorts = cohortProjection.cohorts.filter((cohort) =>
+			isEnteredMarketCohort(cohort, enteredMarkets),
+		);
 		const reservations = await deps.store.activeReservationTotals(deps.scope);
 		const capacity = await deps.store.loadConfirmedCapacity(deps.scope);
 		const cashAtomic = BigInt(
@@ -769,61 +763,85 @@ export function startPositionGapActor(
 			cashAtomic > reservations.cashGuardAtomicForAccount
 				? cashAtomic - reservations.cashGuardAtomicForAccount
 				: 0n;
-		const candidateTokens = selectPositionGapVenueCandidates({
-			snapshot: freshSnapshot,
-			cohorts: cohortProjection.cohorts,
-			holdings,
-			openOrders: runtime.openBuyOrders,
-			perOrderHeadroomUsdc: capacity.perOrderUsdc,
-		});
-		const venues = await loadVenues(
-			freshSnapshot,
-			candidateTokens,
-			planningExecution,
-		);
+		const confirmedBuyNotionalCashHeadroomUsdc =
+			buyNotionalForCollateral(unreservedCashAtomic);
 		const unmanagedBuyExposure = await loadUnmanagedBuyExposure({
 			snapshot: freshSnapshot,
 			runtime,
 			localHoldings,
 			planningMode,
 		});
+		const candidateTokens = selectPositionGapVenueCandidates({
+			snapshot: freshSnapshot,
+			cohorts: plannerCohorts,
+			holdings,
+			openOrders: runtime.openBuyOrders,
+			perOrderHeadroomUsdc: capacity.perOrderUsdc,
+		});
+		const entryTokens = selectEntryVenueReads({
+			snapshot: freshSnapshot,
+			ratio,
+			marketGateFloorMultiple: POSITION_GAP_MARKET_GATE_FLOOR_MULTIPLE,
+			enteredMarketKeys: new Set(enteredMarkets.keys()),
+			// The same exposure facts the planner's prior-holding gate reads.
+			exposedConditionIds: new Set([
+				...holdings
+					.filter((holding) => holding.shares > 0)
+					.map((holding) => holding.conditionId),
+				...runtime.openBuyOrders.map((order) => order.conditionId),
+				...unmanagedBuyExposure
+					.filter((exposure) => exposure.remainingShares > 0)
+					.map((exposure) => exposure.conditionId),
+			]),
+			knownFloors: new Map(
+				[...venueCache].map(([tokenId, cached]) => [tokenId, cached.quote]),
+			),
+			entryHeadroomUsdc: Math.min(
+				confirmedBuyNotionalCashHeadroomUsdc,
+				capacity.dailyHeadroomUsdc,
+			),
+			maxTokens: MAX_ENTRY_VENUE_TOKENS,
+		});
+		const venues = await loadVenues(
+			freshSnapshot,
+			candidateTokens,
+			entryTokens,
+			planningExecution,
+		);
 		const decidedAtMs = now();
 		const plannerInput = {
 			nowMs: decidedAtMs,
 			snapshot: freshSnapshot,
-			sleeveBudgetUsdc: budgetUsdc,
+			ratio,
+			marketGateFloorMultiple: POSITION_GAP_MARKET_GATE_FLOOR_MULTIPLE,
+			enteredMarkets: [...enteredMarkets]
+				.map(([marketKey, market]) => ({ marketKey, ratio: market.ratio }))
+				.sort((left, right) => left.marketKey.localeCompare(right.marketKey)),
 			targetCashPusdUsdc: targetCash.pusdUsdc,
 			targetCashUsdcEUsdc: targetCash.usdcEUsdc,
 			targetCashObservedBlock: targetCash.observedBlock,
 			actualWalletCashUsdc: walletCashUsdc,
-			confirmedBuyNotionalCashHeadroomUsdc:
-				buyNotionalForCollateral(unreservedCashAtomic),
-			confirmedSleeveHeadroomUsdc: Math.max(
-				0,
-				budgetUsdc - reservations.budgetUsdc,
-			),
-			confirmedStrategyCapHeadroomUsdc: Math.max(
-				0,
-				budgetUsdc - reservations.budgetUsdc,
-			),
+			confirmedBuyNotionalCashHeadroomUsdc,
 			confirmedAccountCapHeadroomUsdc: capacity.dailyHeadroomUsdc,
 			confirmedPerOrderCapUsdc: capacity.perOrderUsdc,
 			confirmedRemainingIntentCount: capacity.remainingIntentCount,
 			maxIntents: 8,
 			venues,
 			// bug.5051: the planner reads cohorts only for target-book tokens and
-			// open BUY orders. Retired history (~42k RN1 rows) stays in the
-			// durable cohort table but is not part of this decision's facts, so it
-			// is not persisted into the content-addressed input snapshot.
+			// open BUY orders. Retired history stays in the durable cohort table but
+			// is not part of this decision's facts.
 			cohorts: selectPlannerRelevantCohorts({
 				snapshot: freshSnapshot,
 				openBuyOrders: runtime.openBuyOrders,
-				cohorts: cohortProjection.cohorts,
+				cohorts: plannerCohorts,
 			}).map((cohort) => ({
 				cohortId: cohort.cohortKey,
 				conditionId: cohort.conditionId,
 				tokenId: cohort.tokenId,
-				kind: cohort.sourceKind === "target_buy" ? "forward" : "activation",
+				kind:
+					cohort.sourceKind === "target_buy"
+						? ("forward" as const)
+						: ("market_entry" as const),
 				allowedMirrorShares: cohort.allowedMirrorShares,
 				acquiredMirrorShares: cohort.acquiredShares,
 				availableNewBuyShares: activeCohortKeys.has(cohort.cohortKey)
@@ -840,7 +858,8 @@ export function startPositionGapActor(
 			input: plannerInput,
 			config: {
 				config_revision: deps.configRevision,
-				configured_budget_usdc: deps.configuredBudgetUsdc,
+				ratio,
+				market_gate_floor_multiple: POSITION_GAP_MARKET_GATE_FLOOR_MULTIPLE,
 			},
 			implementationRevision: deps.implementationRevision,
 			assignmentId,
@@ -851,23 +870,85 @@ export function startPositionGapActor(
 		if (!plan) {
 			throw new Error("position-gap registry returned no typed source plan");
 		}
+		// The plan's entries become durable `market_entry` cohorts in the same
+		// run transaction, before any placement. A refused market writes nothing.
+		const entryCreations = marketEntryCohortCreations({
+			entries: plan.entries,
+			marketIdFor: marketId,
+			outcomeFor: (tokenId) =>
+				String(tokenById(freshSnapshot, tokenId)?.outcomeIndex ?? "unknown"),
+			snapshotId: freshSnapshot.snapshotId,
+			snapshotHash,
+			configRevision: deps.configRevision,
+			// The entry's causal boundary: the target book already holds every fill
+			// up to its Data API computation time, so growth follows only fills
+			// observed after it (no double count, no gap).
+			nowMs: Number.isFinite(sourceComputedAtMs)
+				? Math.min(sourceComputedAtMs, decidedAtMs)
+				: decidedAtMs,
+		});
 		await persistAndExecute({
 			decidedAtMs,
 			triggerReasons,
 			snapshot: freshSnapshot,
 			snapshotHash,
-			budgetUsdc,
+			// CASH_ONLY_CAP (story.5035): the store's durable "sleeve" guard compares
+			// active reservations with the run's `budget_usdc`. Wallet cash makes it
+			// never bind before the stricter executor cash guard. The notional
+			// sleeve (`ratio × target wealth`) stays a plan diagnostic.
+			budgetUsdc: Math.max(walletCashUsdc, 0.00000001),
 			walletCashUsdc,
 			plan,
 			lineage: evaluation.lineage,
 			inputSnapshot: evaluation.inputSnapshot,
 			runFacts: evaluation.runFacts,
-			cohortCreations: cohortProjection.creations,
+			cohortCreations: [...entryCreations, ...cohortProjection.creations],
 			cohortReductions: cohortProjection.reductions,
 			cohortTiming,
 			accountingTransitions,
 			planningMode,
 		});
+	}
+
+	/**
+	 * One `poly.position_gap.market_decision` per market whose reason changed
+	 * since the last saved plan (story.5035). Called only after the plan (and
+	 * its entry cohorts) committed, so a logged `market_entered` always has its
+	 * durable row. A blocked plan carries no market decisions and leaves the
+	 * dedupe state alone. Diagnosis only; proof reads the saved run plan.
+	 */
+	function logMarketDecisions(
+		plan: PositionGapBookPlanV1,
+		lineage: AlgorithmLineage,
+	): void {
+		if (plan.status === "blocked") return;
+		const markets: readonly PositionGapMarketDecisionV1[] = plan.markets;
+		const current = new Map<string, string>();
+		for (const market of markets) {
+			const marketKey =
+				market.marketKey ?? `condition:${market.conditionIds[0]}`;
+			current.set(marketKey, market.reason);
+			if (loggedMarketReasons.get(marketKey) === market.reason) continue;
+			actorLogger.info(
+				{
+					event: EVENT_NAMES.POLY_POSITION_GAP_MARKET_DECISION,
+					billing_account_id: deps.scope.billingAccountId,
+					target_id: deps.scope.targetId,
+					target_wallet: deps.targetWallet.toLowerCase(),
+					market_key: market.marketKey,
+					condition_ids: market.conditionIds,
+					reason: market.reason,
+					ratio: market.ratio,
+					leg_count: market.legCount,
+					entry_need_usdc: market.entryNeedUsdc,
+					blocking_token_id: market.blockingTokenId,
+					algorithm_version_id: lineage.algorithm_version_id,
+					input_snapshot_id: lineage.input_snapshot_id,
+				},
+				"position-gap market decision changed",
+			);
+		}
+		loggedMarketReasons = current;
 	}
 	async function reconcileKnownOrders(): Promise<
 		readonly PositionGapAccountingTransition[]
@@ -1115,32 +1196,56 @@ export function startPositionGapActor(
 		}
 	}
 
+	/**
+	 * Bounded venue reads: cohort-gap candidates (cached 30 s) plus entry
+	 * floor reads for pre-entry markets (cached 10 min). Each quote carries the
+	 * time it was read; the planner, not this cache, applies freshness.
+	 */
 	async function loadVenues(
 		snapshot: TargetBookSnapshotV1,
 		candidateTokenIds: ReadonlySet<string>,
+		entryTokenIds: ReadonlySet<string>,
 		execution: PositionGapBuyExecutionPort,
 	): Promise<PositionGapVenueConditionV1[]> {
+		for (const [tokenId, cached] of venueCache) {
+			if (cached.expiresAtMs <= now()) venueCache.delete(tokenId);
+		}
 		return Promise.all(
 			snapshot.conditions.map(async (condition) => {
 				const settled = await Promise.allSettled(
 					condition.tokens
-						.filter((token) => candidateTokenIds.has(token.tokenId))
+						.filter(
+							(token) =>
+								candidateTokenIds.has(token.tokenId) ||
+								entryTokenIds.has(token.tokenId),
+						)
 						.map(async (token) => {
+							const cacheMs = candidateTokenIds.has(token.tokenId)
+								? VENUE_CACHE_MS
+								: ENTRY_VENUE_CACHE_MS;
 							const cached = venueCache.get(token.tokenId);
-							if (cached && cached.expiresAtMs > now()) return cached.quote;
+							if (
+								cached &&
+								cached.expiresAtMs > now() &&
+								cached.quote.observedAtMs + cacheMs > now()
+							) {
+								return cached.quote;
+							}
 							const constraints = await execution.getMarketConstraints(
 								token.tokenId,
 								"limit",
 							);
+							const observedAtMs = now();
 							const quote = {
 								tokenId: token.tokenId,
 								bestAsk: null,
 								tickSize: constraints.tickSize ?? 0.01,
 								minOrderShares: constraints.minShares,
 								minOrderUsdc: constraints.minUsdcNotional ?? 0,
+								observedAtMs,
 							};
 							venueCache.set(token.tokenId, {
-								expiresAtMs: now() + VENUE_CACHE_MS,
+								expiresAtMs: observedAtMs + cacheMs,
 								quote,
 							});
 							return quote;
@@ -1424,14 +1529,12 @@ export function startPositionGapActor(
 			);
 			return;
 		}
+		logMarketDecisions(input.plan, input.lineage);
 		const tenantLedger = deps.ledger.forTenant({
 			billing_account_id: deps.scope.billingAccountId,
 			created_by_user_id: deps.scope.createdByUserId,
 		});
-		if (
-			persisted.buys.length === 0 &&
-			persisted.cancellations.length === 0
-		) {
+		if (persisted.buys.length === 0 && persisted.cancellations.length === 0) {
 			const reason = input.plan.blockReason ?? "no_feasible_position";
 			await tenantLedger.recordDecision({
 				target_id: deps.scope.targetId,
@@ -1540,12 +1643,12 @@ export function startPositionGapActor(
 			const attemptLog = actorLogger.child(prepared.lineage);
 			try {
 				const placementMode = await tenantLedger.insertPending({
-						target_id: deps.scope.targetId,
-						fill_id: `position-gap-v3:${prepared.actionKey}`,
-						observed_at: new Date(input.snapshot.updatedAtMs),
-						intent,
-						input_snapshot: input.inputSnapshot,
-					});
+					target_id: deps.scope.targetId,
+					fill_id: `position-gap-v3:${prepared.actionKey}`,
+					observed_at: new Date(input.snapshot.updatedAtMs),
+					intent,
+					input_snapshot: input.inputSnapshot,
+				});
 				if (placementMode !== input.planningMode) {
 					throw new Error(
 						`execution venue changed during position-gap planning (${input.planningMode} -> ${placementMode})`,
@@ -1795,7 +1898,11 @@ export function startPositionGapActor(
 	}
 
 	async function cancelAll(
-		reason: "disabled" | "invalid_budget_group" | "stale_snapshot",
+		reason:
+			| "disabled"
+			| "invalid_budget_group"
+			| "invalid_ratio"
+			| "stale_snapshot",
 	): Promise<void> {
 		const runtime = await deps.store.loadPlannerState(deps.scope);
 		const unresolvedPlacements: string[] = [];
@@ -1826,8 +1933,7 @@ export function startPositionGapActor(
 			}
 			return;
 		}
-		const snapshot =
-			lastSnapshot ?? (await recoverLastSnapshot());
+		const snapshot = lastSnapshot ?? (await recoverLastSnapshot());
 		if (!snapshot) {
 			throw new Error(
 				"cannot audit safety cancellation without prior snapshot",
@@ -1856,10 +1962,8 @@ export function startPositionGapActor(
 		}));
 		const planningMode = await deps.getExecutionMode();
 		const walletCashUsdc = await deps.getWalletCashUsdc(planningMode);
-		const safetyBudgetUsdc = Math.max(
-			deps.configuredBudgetUsdc ?? walletCashUsdc,
-			0.00000001,
-		);
+		// story.5035: no budget exists; the run row records wallet cash instead.
+		const safetyBudgetUsdc = Math.max(walletCashUsdc, 0.00000001);
 		const plan = blockedSafetyPlan(
 			snapshot,
 			orders,
@@ -2058,8 +2162,10 @@ function positionGapPlanDecisionIntent(
 		eligible_net_nav_usdc: plan.eligibleNetNavUsdc,
 		sleeve_budget_usdc: plan.sleeveBudgetUsdc,
 		minimum_feasible_sleeve_usdc: plan.minimumFeasibleSleeveUsdc,
+		ratio: plan.scale,
 		planned_order_count: plan.intents.length,
 		planned_cancellation_count: plan.cancellations.length,
+		entered_market_count: plan.entries.length,
 		...lineage,
 	};
 }
@@ -2109,18 +2215,18 @@ function toTargetActivity(fill: Fill): PositionGapTargetActivity[] {
 	];
 }
 
-function toCohortPosition(
+function toCohortLeg(
 	snapshot: TargetBookSnapshotV1,
-	position: NettedTargetPositionV1,
+	leg: PositionGapTargetLegV1,
 ) {
-	const token = tokenById(snapshot, position.tokenId);
+	const token = tokenById(snapshot, leg.tokenId);
 	return {
-		conditionId: position.conditionId,
-		tokenId: position.tokenId,
-		marketId: marketId(position.conditionId),
+		conditionId: leg.conditionId,
+		tokenId: leg.tokenId,
+		marketId: marketId(leg.conditionId),
 		outcome: String(token?.outcomeIndex ?? "unknown"),
-		netShares: position.netShares,
-		activationPriceCap: position.activationPriceCap,
+		shares: leg.shares,
+		marketKey: leg.marketKey,
 	};
 }
 
@@ -2335,7 +2441,11 @@ function blockedSafetyPlan(
 		cohortId: string;
 		reservedUsdc: number;
 	}[],
-	reason: "disabled" | "invalid_budget_group" | "stale_snapshot",
+	reason:
+		| "disabled"
+		| "invalid_budget_group"
+		| "invalid_ratio"
+		| "stale_snapshot",
 	sleeveBudgetUsdc: number,
 	walletCashUsdc: number,
 ): PositionGapBookPlanV1 {
@@ -2371,6 +2481,8 @@ function blockedSafetyPlan(
 		})),
 		lockedOverweights: [],
 		diagnostics: [],
+		markets: [],
+		entries: [],
 		minimumFeasibleSleeveUsdc: null,
 	};
 }
@@ -2449,26 +2561,15 @@ export function selectPositionGapVenueCandidates(input: {
 		current.priceCap = Math.max(current.priceCap, cohort.benchmarkTargetVwap);
 		byToken.set(cohort.tokenId, current);
 	}
-	const netHoldings = new Map<string, number>();
+	// story.5035 GROSS_LEGS: holdings are never netted across a condition.
+	const grossHoldings = new Map<string, number>();
 	for (const holding of input.holdings) {
-		netHoldings.set(
+		grossHoldings.set(
 			holding.tokenId,
-			(netHoldings.get(holding.tokenId) ?? 0) + holding.shares,
+			(grossHoldings.get(holding.tokenId) ?? 0) + holding.shares,
 		);
 	}
-	for (const condition of input.snapshot.conditions) {
-		const [left, right] = condition.tokens;
-		if (!left || !right) continue;
-		const leftShares = netHoldings.get(left.tokenId) ?? 0;
-		const rightShares = netHoldings.get(right.tokenId) ?? 0;
-		const completeSetShares = Math.min(leftShares, rightShares);
-		netHoldings.set(left.tokenId, Math.max(0, leftShares - completeSetShares));
-		netHoldings.set(
-			right.tokenId,
-			Math.max(0, rightShares - completeSetShares),
-		);
-	}
-	for (const [tokenId, shares] of netHoldings) {
+	for (const [tokenId, shares] of grossHoldings) {
 		const current = byToken.get(tokenId);
 		if (current) current.held += shares;
 	}

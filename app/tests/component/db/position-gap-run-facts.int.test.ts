@@ -11,6 +11,7 @@ import { polyAlgorithmInputSnapshots } from "@cogni/db-schema/copy-trade";
 import { polyPositionGapRuns } from "@cogni/db-schema/position-gap";
 import {
 	BLOCK,
+	CONFIG,
 	input,
 	NOW,
 	REVISION,
@@ -31,7 +32,7 @@ import {
 import { planPositionGapBook } from "@/features/copy-trade/position-gap-v3/batch-plan";
 import {
 	joinPositionGapInput,
-	type PositionGapBookFactsV3,
+	type PositionGapBookFactsV4,
 	type PositionGapRunFactsV1,
 } from "@/features/copy-trade/position-gap-v3/input-split";
 import { billingAccounts, users } from "@/shared/db/schema";
@@ -43,7 +44,7 @@ function evaluate(value: ReturnType<typeof input>) {
 	return evaluateAlgorithm({
 		definition,
 		input: value,
-		config: { config_revision: "fixture-v1", configured_budget_usdc: 10 },
+		config: CONFIG,
 		implementationRevision: REVISION,
 		assignmentId: "assignment-1",
 		correlationId: `position-gap:${randomUUID()}`,
@@ -167,14 +168,14 @@ describe("position-gap run facts persistence", () => {
 		// Replay: join the stored snapshot with each run's stored run facts.
 		for (const run of runs) {
 			const replayInput = joinPositionGapInput(
-				snapshots[0]?.canonicalInput as PositionGapBookFactsV3,
+				snapshots[0]?.canonicalInput as PositionGapBookFactsV4,
 				run.runFacts as unknown as PositionGapRunFactsV1,
 			);
 			expect(planPositionGapBook(replayInput)).toEqual(run.plan);
 		}
 	});
 
-	it("rebuilds the last target snapshot from the v3 snapshot plus the run row", async () => {
+	it("rebuilds the last target snapshot from the v4 snapshot plus the run row", async () => {
 		const store = new PositionGapRuntimeStore(getSeedDb());
 		const loaded = await store.loadLastSnapshot(scope);
 		// The newest run is the second one: its refresh stamps come from its run_facts.

@@ -7,7 +7,13 @@ export type StrictBuyLimitResult =
 	| Readonly<{ ok: true; price: number }>
 	| Readonly<{ ok: false; reason: "invalid_price" | "invalid_tick" }>;
 
-/** Tick-floor a strict BUY cap. This never rounds into adverse price. */
+/**
+ * Strict BUY limit (story.5035): `min(benchmark, bestAsk)`, tick-floored. The
+ * ask is taken only when it is at or below the target's price; otherwise the
+ * BUY rests at the benchmark. With no ask quote the limit is the benchmark.
+ * A post-only clamp belongs to the venue adapter, not the planner. This never
+ * rounds into adverse price.
+ */
 export function strictBuyLimitPrice(params: {
 	targetVwap: number;
 	bestAsk: number | null;

@@ -295,7 +295,9 @@ export const polyPositionGapCohorts = pgTable(
 		),
 		check(
 			"poly_position_gap_cohorts_source_kind_check",
-			sql`${table.sourceKind} IN ('activation','target_buy','config_increase')`,
+			// story.5035: `market_entry` replaces `activation` for new writes; legacy
+			// kinds stay valid for rows written by earlier versions.
+			sql`${table.sourceKind} IN ('activation','target_buy','config_increase','market_entry')`,
 		),
 		check(
 			"poly_position_gap_cohorts_status_check",

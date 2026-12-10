@@ -7,11 +7,19 @@
  * Scope: Pure cohort arithmetic. No database, provider, or execution IO.
  * Invariants: ALLOWANCE_NEVER_INCREASES_IN_PLACE, GROWTH_CREATES_A_COHORT,
  *   REDUCE_HIGHEST_PRICE_THEN_NEWEST, NO_DENOMINATOR_GROWTH,
+ *   ENTRY_IS_THE_PLANNERS (story.5035: `market_entry` cohorts come only from a
+ *   plan's `entries`; the projector never decides entry),
+ *   GROWTH_ONLY_FOR_ENTERED_MARKETS (a target BUY after entry adds a
+ *   `target_buy` cohort at the market's pinned ratio; nothing else grows),
+ *   REDUCTION_PINNED (a token's allowance cap is its market's pinned ratio ×
+ *   target gross shares), LEGACY_ROWS_ARE_INERT (cohorts of earlier versions
+ *   carry no market key: never reduced, never planned),
  *   LINEAR_GROUPING (bug.5520: one pass per cohort, never tokens x cohorts),
  *   ORDER_EQUALS_LOCALE_COMPARE (cheap comparators only where provably
  *   identical to `String#localeCompare`; otherwise localeCompare itself).
  * Side-effects: none
- * Links: story.5015, task.1791070974, bug.5520
+ * Links: story.5015, task.1791070974, bug.5520, story.5035,
+ *   https://poly.cognidao.org/knowledge/position-gap-market-entry
  * @public
  */
 
@@ -19,10 +27,15 @@ import { createHash } from "node:crypto";
 
 const EPSILON = 1e-9;
 
+/**
+ * `market_entry` and `target_buy` are written by `position-gap-v3/market-entry-v1`.
+ * `activation` and `config_increase` are rows of earlier versions: loaded, inert.
+ */
 export type PositionGapCohortSourceKind =
 	| "activation"
-	| "target_buy"
-	| "config_increase";
+	| "config_increase"
+	| "market_entry"
+	| "target_buy";
 
 export interface PositionGapCohortState {
 	id: string;
@@ -40,16 +53,24 @@ export interface PositionGapCohortState {
 	openOrderShares: number;
 	remainingShares: number;
 	createdAtMs: number;
+	/** `source_provenance.market_key`; null on rows of earlier versions. */
+	marketKey: string | null;
 }
 
-export interface PositionGapNetTargetPosition {
+/** One gross target leg, with the market (event slug) it belongs to. */
+export interface PositionGapTargetLeg {
 	conditionId: string;
 	tokenId: string;
 	marketId: string;
 	outcome: string;
-	netShares: number;
-	/** Complete-set-netted economic cap from the pure book model. */
-	activationPriceCap: number | null;
+	shares: number;
+	marketKey: string | null;
+}
+
+/** A durably entered market: pinned ratio and the time its entry was written. */
+export interface PositionGapEnteredMarket {
+	ratio: number;
+	enteredAtMs: number;
 }
 
 export interface PositionGapTargetActivity {
@@ -99,16 +120,13 @@ export interface PositionGapCohortProjection {
 
 export interface ProjectPositionGapCohortsInput {
 	existing: readonly PositionGapCohortState[];
-	netTargetPositions: readonly PositionGapNetTargetPosition[];
+	targetLegs: readonly PositionGapTargetLeg[];
+	/** Entered markets by market key (`enteredPositionGapMarkets`). */
+	enteredMarkets: ReadonlyMap<string, PositionGapEnteredMarket>;
 	activity: readonly PositionGapTargetActivity[];
 	snapshotId: string;
 	snapshotHash: string;
 	configRevision: string;
-	previousBudgetUsdc: number | null;
-	budgetUsdc: number;
-	allocationDenominatorUsdc: number;
-	scale: number;
-	activation: boolean;
 	nowMs: number;
 }
 
@@ -176,25 +194,20 @@ function assertFiniteNonnegative(value: number, name: string): void {
 	}
 }
 
-function creationFromPosition(params: {
-	position: PositionGapNetTargetPosition;
-	sourceKind: PositionGapCohortSourceKind;
-	sourceIdentity: string;
-	sourceEventId: string | null;
+function growthCreation(params: {
+	leg: PositionGapTargetLeg;
+	marketKey: string;
+	event: PositionGapTargetActivity;
 	configRevision: string;
 	targetDeltaShares: number;
-	scale: number;
-	createdAtMs: number;
+	ratio: number;
 	snapshotId: string;
 	snapshotHash: string;
-	benchmarkTargetVwap?: number;
 }): PositionGapCohortCreation | null {
-	const allowedMirrorShares = params.targetDeltaShares * params.scale;
-	const benchmarkTargetVwap =
-		params.benchmarkTargetVwap ?? params.position.activationPriceCap;
+	const allowedMirrorShares = params.targetDeltaShares * params.ratio;
+	const benchmarkTargetVwap = params.event.price;
 	if (
 		allowedMirrorShares <= EPSILON ||
-		benchmarkTargetVwap === null ||
 		!Number.isFinite(benchmarkTargetVwap) ||
 		benchmarkTargetVwap <= 0 ||
 		benchmarkTargetVwap >= 1
@@ -203,61 +216,152 @@ function creationFromPosition(params: {
 	}
 	const cohortKey = stableKey([
 		"position-gap-v3",
-		params.sourceKind,
-		params.sourceIdentity,
-		params.position.conditionId,
-		params.position.tokenId,
+		"target_buy",
+		params.event.fillId,
+		params.leg.conditionId,
+		params.leg.tokenId,
 	]);
 	return {
 		cohortKey,
-		sourceKind: params.sourceKind,
-		sourceEventId: params.sourceEventId,
+		sourceKind: "target_buy",
+		sourceEventId: params.event.fillId,
 		sourceConfigRevision: params.configRevision,
-		conditionId: params.position.conditionId,
-		tokenId: params.position.tokenId,
-		marketId: params.position.marketId,
-		outcome: params.position.outcome,
+		conditionId: params.leg.conditionId,
+		tokenId: params.leg.tokenId,
+		marketId: params.event.marketId,
+		outcome: params.event.outcome,
 		targetDeltaShares: params.targetDeltaShares,
-		scaleAtCreation: params.scale,
+		scaleAtCreation: params.ratio,
 		allowedMirrorShares,
 		benchmarkTargetVwap,
 		remainingShares: allowedMirrorShares,
-		createdAtMs: params.createdAtMs,
+		createdAtMs: params.event.observedAtMs,
 		provenance: {
 			snapshot_id: params.snapshotId,
 			snapshot_hash: params.snapshotHash,
-			source_identity: params.sourceIdentity,
+			source_identity: params.event.fillId,
+			market_key: params.marketKey,
 			target_delta_shares: params.targetDeltaShares,
-			scale_at_creation: params.scale,
+			scale_at_creation: params.ratio,
 			benchmark_target_vwap: benchmarkTargetVwap,
-			created_at_ms: params.createdAtMs,
+			created_at_ms: params.event.observedAtMs,
 		},
 	};
 }
 
 /**
- * Project cohort state for the pure planner. Existing rows only shrink;
- * activation, observed target BUYs, and explicit budget growth create rows.
- * Callers project activation on every complete snapshot: the deterministic
- * config-revision key, retained even for resolved rows, is the exact-once
- * identity for positions that appear after the first snapshot.
+ * Entered markets read from durable `market_entry` cohorts: the pinned ratio
+ * is the entry's `scale_at_creation`, the entry time its earliest row.
+ */
+export function enteredPositionGapMarkets(
+	cohorts: readonly Pick<
+		PositionGapCohortState,
+		"sourceKind" | "marketKey" | "scaleAtCreation" | "createdAtMs"
+	>[],
+): ReadonlyMap<string, PositionGapEnteredMarket> {
+	const markets = new Map<string, PositionGapEnteredMarket>();
+	for (const cohort of cohorts) {
+		if (cohort.sourceKind !== "market_entry" || cohort.marketKey === null) {
+			continue;
+		}
+		const current = markets.get(cohort.marketKey);
+		if (!current || cohort.createdAtMs < current.enteredAtMs) {
+			markets.set(cohort.marketKey, {
+				ratio: cohort.scaleAtCreation,
+				enteredAtMs: cohort.createdAtMs,
+			});
+		}
+	}
+	return markets;
+}
+
+/**
+ * Cohorts the planner follows: the entry and growth rows of entered markets.
+ * Rows of earlier versions (no market key) and rows of other markets are not
+ * this version's entitlement.
+ */
+export function isEnteredMarketCohort(
+	cohort: Pick<PositionGapCohortState, "sourceKind" | "marketKey">,
+	enteredMarkets: ReadonlyMap<string, PositionGapEnteredMarket>,
+): boolean {
+	return (
+		(cohort.sourceKind === "market_entry" ||
+			cohort.sourceKind === "target_buy") &&
+		cohort.marketKey !== null &&
+		enteredMarkets.has(cohort.marketKey)
+	);
+}
+
+/** Durable cohort rows for the markets one plan entered. */
+export function marketEntryCohortCreations(params: {
+	entries: readonly Readonly<{
+		marketKey: string;
+		ratio: number;
+		entryNeedUsdc: number;
+		legs: readonly Readonly<{
+			cohortId: string;
+			conditionId: string;
+			tokenId: string;
+			targetShares: number;
+			allowedMirrorShares: number;
+			benchmarkTargetVwap: number;
+		}>[];
+	}>[];
+	marketIdFor: (conditionId: string) => string;
+	outcomeFor: (tokenId: string) => string;
+	snapshotId: string;
+	snapshotHash: string;
+	configRevision: string;
+	nowMs: number;
+}): PositionGapCohortCreation[] {
+	return params.entries.flatMap((entry) =>
+		entry.legs.map((leg) => ({
+			cohortKey: leg.cohortId,
+			sourceKind: "market_entry" as const,
+			sourceEventId: null,
+			sourceConfigRevision: params.configRevision,
+			conditionId: leg.conditionId,
+			tokenId: leg.tokenId,
+			marketId: params.marketIdFor(leg.conditionId),
+			outcome: params.outcomeFor(leg.tokenId),
+			targetDeltaShares: leg.targetShares,
+			scaleAtCreation: entry.ratio,
+			allowedMirrorShares: leg.allowedMirrorShares,
+			benchmarkTargetVwap: leg.benchmarkTargetVwap,
+			remainingShares: leg.allowedMirrorShares,
+			createdAtMs: params.nowMs,
+			provenance: {
+				snapshot_id: params.snapshotId,
+				snapshot_hash: params.snapshotHash,
+				source_identity: entry.marketKey,
+				market_key: entry.marketKey,
+				entry_need_usdc: entry.entryNeedUsdc,
+				target_delta_shares: leg.targetShares,
+				scale_at_creation: entry.ratio,
+				benchmark_target_vwap: leg.benchmarkTargetVwap,
+				created_at_ms: params.nowMs,
+			},
+		})),
+	);
+}
+
+/**
+ * Project cohort state for the pure planner. Existing rows only shrink. The
+ * only creation here is growth: an observed target BUY on a leg of an entered
+ * market, after its entry, at the market's pinned ratio. Entry rows come from
+ * the plan (`marketEntryCohortCreations`).
  */
 export function projectPositionGapCohorts(
 	input: ProjectPositionGapCohortsInput,
 ): PositionGapCohortProjection {
-	assertFiniteNonnegative(input.budgetUsdc, "budget");
-	assertFiniteNonnegative(
-		input.allocationDenominatorUsdc,
-		"allocation denominator",
-	);
-	assertFiniteNonnegative(input.scale, "scale");
+	for (const market of input.enteredMarkets.values()) {
+		assertFiniteNonnegative(market.ratio, "ratio");
+	}
 
 	const existingKeys = new Set(
 		input.existing.map((cohort) => cohort.cohortKey),
 	);
-	const positionByToken = new Map(
-		input.netTargetPositions.map((position) => [position.tokenId, position]),
-	);
+	const legByToken = new Map(input.targetLegs.map((leg) => [leg.tokenId, leg]));
 	const creations: PositionGapCohortCreation[] = [];
 
 	const addCreation = (creation: PositionGapCohortCreation | null): void => {
@@ -265,51 +369,6 @@ export function projectPositionGapCohorts(
 		existingKeys.add(creation.cohortKey);
 		creations.push(creation);
 	};
-
-	if (input.activation) {
-		for (const position of input.netTargetPositions) {
-			addCreation(
-				creationFromPosition({
-					position,
-					sourceKind: "activation",
-					sourceIdentity: input.configRevision,
-					sourceEventId: null,
-					configRevision: input.configRevision,
-					targetDeltaShares: position.netShares,
-					scale: input.scale,
-					createdAtMs: input.nowMs,
-					snapshotId: input.snapshotId,
-					snapshotHash: input.snapshotHash,
-				}),
-			);
-		}
-	}
-
-	if (
-		input.previousBudgetUsdc !== null &&
-		input.budgetUsdc > input.previousBudgetUsdc + EPSILON &&
-		input.allocationDenominatorUsdc > EPSILON
-	) {
-		const addedScale =
-			(input.budgetUsdc - input.previousBudgetUsdc) /
-			input.allocationDenominatorUsdc;
-		for (const position of input.netTargetPositions) {
-			addCreation(
-				creationFromPosition({
-					position,
-					sourceKind: "config_increase",
-					sourceIdentity: input.configRevision,
-					sourceEventId: null,
-					configRevision: input.configRevision,
-					targetDeltaShares: position.netShares,
-					scale: addedScale,
-					createdAtMs: input.nowMs,
-					snapshotId: input.snapshotId,
-					snapshotHash: input.snapshotHash,
-				}),
-			);
-		}
-	}
 
 	const compareFillId = comparatorFor(
 		input.activity.map((event) => event.fillId),
@@ -320,26 +379,21 @@ export function projectPositionGapCohorts(
 			compareFillId(left.fillId, right.fillId),
 	)) {
 		if (event.side !== "BUY") continue;
-		const position = positionByToken.get(event.tokenId);
-		if (!position) continue;
-		const targetDeltaShares = Math.min(event.shares, position.netShares);
+		const leg = legByToken.get(event.tokenId);
+		if (!leg || leg.marketKey === null) continue;
+		const market = input.enteredMarkets.get(leg.marketKey);
+		// A BUY at or before entry is already inside the entry's catch-up.
+		if (!market || event.observedAtMs <= market.enteredAtMs) continue;
 		addCreation(
-			creationFromPosition({
-				position: {
-					...position,
-					marketId: event.marketId,
-					outcome: event.outcome,
-				},
-				sourceKind: "target_buy",
-				sourceIdentity: event.fillId,
-				sourceEventId: event.fillId,
+			growthCreation({
+				leg,
+				marketKey: leg.marketKey,
+				event,
 				configRevision: input.configRevision,
-				targetDeltaShares,
-				scale: input.scale,
-				createdAtMs: event.observedAtMs,
+				targetDeltaShares: Math.min(event.shares, leg.shares),
+				ratio: market.ratio,
 				snapshotId: input.snapshotId,
 				snapshotHash: input.snapshotHash,
-				benchmarkTargetVwap: event.price,
 			}),
 		);
 	}
@@ -362,14 +416,18 @@ export function projectPositionGapCohorts(
 			openOrderShares: 0,
 			remainingShares: creation.remainingShares,
 			createdAtMs: creation.createdAtMs,
+			marketKey: marketKeyOf(creation.provenance),
 		})),
 	];
 
 	// Group in one pass. Map insertion order = first appearance in `projected`,
 	// and each group keeps `projected` order, matching the former per-token
 	// `filter`; the stable sort below therefore sees identical input.
+	// Only this version's rows of entered markets are reduced (REDUCTION_PINNED);
+	// legacy rows stay inert.
 	const cohortsByToken = new Map<string, PositionGapCohortState[]>();
 	for (const cohort of projected) {
+		if (!isEnteredMarketCohort(cohort, input.enteredMarkets)) continue;
 		const group = cohortsByToken.get(cohort.tokenId);
 		if (group) group.push(cohort);
 		else cohortsByToken.set(cohort.tokenId, [cohort]);
@@ -380,8 +438,14 @@ export function projectPositionGapCohorts(
 
 	const reductions: PositionGapCohortReduction[] = [];
 	for (const [tokenId, tokenCohorts] of cohortsByToken) {
+		const leg = legByToken.get(tokenId);
+		const marketKey = tokenCohorts[0]?.marketKey ?? null;
+		const ratio =
+			marketKey === null
+				? 0
+				: (input.enteredMarkets.get(marketKey)?.ratio ?? 0);
 		const desiredMaximum =
-			(positionByToken.get(tokenId)?.netShares ?? 0) * input.scale;
+			leg !== undefined && leg.marketKey === marketKey ? leg.shares * ratio : 0;
 		let excess = Math.max(
 			0,
 			tokenCohorts.reduce(
@@ -432,7 +496,9 @@ export function projectPositionGapCohorts(
 	const compareConditionId = comparatorFor(
 		projected.map((cohort) => cohort.conditionId),
 	);
-	const compareTokenId = comparatorFor(cohortsByToken.keys());
+	const compareTokenId = comparatorFor(
+		projected.map((cohort) => cohort.tokenId),
+	);
 	return {
 		creations,
 		reductions,
@@ -444,4 +510,9 @@ export function projectPositionGapCohorts(
 				compareCohortKey(left.cohortKey, right.cohortKey),
 		),
 	};
+}
+
+function marketKeyOf(provenance: Record<string, unknown>): string | null {
+	const value = provenance.market_key;
+	return typeof value === "string" && value.length > 0 ? value : null;
 }

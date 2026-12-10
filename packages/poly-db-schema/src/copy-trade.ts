@@ -100,6 +100,15 @@ export const polyCopyTradeTargets = pgTable(
       scale: 2,
     }),
     /**
+     * story.5035 — Position-gap ratio `k`: desired shares = k × target gross
+     * shares, pinned per entered market. NULL = not configured (Position-gap
+     * fails closed). Never derived from NAV or target wealth.
+     */
+    mirrorPositionGapRatio: numeric("mirror_position_gap_ratio", {
+      precision: 20,
+      scale: 12,
+    }),
+    /**
      * story.5028 — optional entry-price floor (0..1 exclusive) for
      * `target_percentile_scaled` sizing. NULL = off (legacy behavior). A BUY whose
      * target fill price is below this skips `below_entry_price_floor`.
@@ -143,6 +152,10 @@ export const polyCopyTradeTargets = pgTable(
     check(
       "poly_copy_trade_targets_capital_budget_positive",
       sql`${table.mirrorCapitalBudgetUsdc} IS NULL OR ${table.mirrorCapitalBudgetUsdc} > 0`
+    ),
+    check(
+      "poly_copy_trade_targets_position_gap_ratio_positive",
+      sql`${table.mirrorPositionGapRatio} IS NULL OR ${table.mirrorPositionGapRatio} > 0`
     ),
     check(
       "poly_copy_trade_targets_min_entry_price_range",

@@ -170,6 +170,10 @@ export const EVENT_NAMES = {
 	POLY_POSITION_GAP_V3_RUN_RECOVERED: "poly.position_gap.v3.run_recovered",
 	POLY_POSITION_GAP_PAPER_FILL_EVIDENCE_UNAVAILABLE:
 		"poly.position_gap.v3.paper_fill_evidence_unavailable",
+	// story.5035: one info line per market whose entry decision changed (market_entered,
+	// market_followed or a market_gate_* refusal), with ratio, leg count and entry need.
+	// Diagnosis only; the 7-day read uses durable market_entry cohort rows.
+	POLY_POSITION_GAP_MARKET_DECISION: "poly.position_gap.market_decision",
 	// Hourly market-delta writer (story.5031): one `wallet` line per wallet run (run id, wallet,
 	// complete, reason, pages, changed legs/rows, stuck events, duration) and one `tick` line.
 	POLY_MARKET_DELTA_REFRESH: "poly.market_delta.refresh",

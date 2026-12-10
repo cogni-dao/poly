@@ -59,8 +59,8 @@ import {
 } from "@/features/copy-trade/position-gap-placement-errors";
 import {
 	joinPositionGapInput,
-	POSITION_GAP_INPUT_CONTRACT_V3,
-	type PositionGapBookFactsV3,
+	POSITION_GAP_INPUT_CONTRACT_V4,
+	type PositionGapBookFactsV4,
 	type PositionGapRunFactsV1,
 } from "@/features/copy-trade/position-gap-v3/input-split";
 import type {
@@ -70,6 +70,8 @@ import type {
 } from "@/features/copy-trade/position-gap-v3/model";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 
+/** Stored by `position-gap-v3/book-plan-v1`; same split shape as v4. */
+const LEGACY_POSITION_GAP_INPUT_CONTRACT_V3 = "position-gap-book-input-v3";
 const CASH_GUARD_SOURCE = "poly_trade_executor.requiredBuyCollateralAtomic/v1";
 const EPSILON = 1e-9;
 
@@ -106,7 +108,6 @@ export interface PositionGapPreparedCancel {
 	orderId: string;
 	reason:
 		| "condition_closed"
-		| "opposite_hold"
 		| "price_cap_lowered"
 		| "runtime_safety"
 		| "target_reduced";
@@ -360,6 +361,10 @@ export class PositionGapRuntimeStore {
 				openOrderShares: polyPositionGapCohorts.openOrderShares,
 				remainingShares: polyPositionGapCohorts.remainingShares,
 				createdAt: polyPositionGapCohorts.createdAt,
+				// story.5035: the market an entry/growth row belongs to.
+				marketKey: sql<
+					string | null
+				>`${polyPositionGapCohorts.sourceProvenance}->>'market_key'`,
 			})
 			.from(polyPositionGapCohorts)
 			.where(
@@ -390,6 +395,7 @@ export class PositionGapRuntimeStore {
 			openOrderShares: numberOf(row.openOrderShares),
 			remainingShares: numberOf(row.remainingShares),
 			createdAtMs: row.createdAt.getTime(),
+			marketKey: row.marketKey ?? null,
 		}));
 	}
 
@@ -584,7 +590,7 @@ export class PositionGapRuntimeStore {
 				cohortId: row.cohortKey,
 				conditionId: row.conditionId,
 				tokenId: row.tokenId,
-				kind: row.sourceKind === "target_buy" ? "forward" : "activation",
+				kind: row.sourceKind === "target_buy" ? "forward" : "market_entry",
 				allowedMirrorShares: numberOf(row.allowedMirrorShares),
 				acquiredMirrorShares: numberOf(row.acquiredShares),
 				availableNewBuyShares: activeCohortKeys.has(row.cohortKey)
@@ -731,23 +737,6 @@ export class PositionGapRuntimeStore {
 		);
 	}
 
-	async previousBudgetUsdc(
-		scope: PositionGapRuntimeScope,
-	): Promise<number | null> {
-		const [row] = await this.db
-			.select({ budget: polyPositionGapRuns.budgetUsdc })
-			.from(polyPositionGapRuns)
-			.where(
-				and(
-					eq(polyPositionGapRuns.billingAccountId, scope.billingAccountId),
-					eq(polyPositionGapRuns.targetId, scope.targetId),
-				),
-			)
-			.orderBy(desc(polyPositionGapRuns.startedAt))
-			.limit(1);
-		return row ? numberOf(row.budget) : null;
-	}
-
 	/**
 	 * Repair the one PGv3 producer-field omission that predates canonical
 	 * copy-target correlation. The deterministic target id proves the wallet;
@@ -816,15 +805,18 @@ export class PositionGapRuntimeStore {
 		const canonical = row?.canonicalInput as
 			| { snapshot?: TargetBookSnapshotV1 }
 			| undefined;
-		// Contract v3 stores the book without its refresh stamps; the run row holds
-		// them. Join the two to rebuild the exact snapshot the planner read.
+		// Contracts v3 and v4 store the book without its refresh stamps; the run
+		// row holds them. Join the two to rebuild the exact snapshot the planner
+		// read. A v3 book has no event slugs, so the v4 planner refuses every
+		// market of it (`market_gate_unknown_event`): safe, never an entry.
 		if (
 			canonical?.snapshot &&
-			row?.inputContractVersion === POSITION_GAP_INPUT_CONTRACT_V3 &&
+			(row?.inputContractVersion === POSITION_GAP_INPUT_CONTRACT_V4 ||
+				row?.inputContractVersion === LEGACY_POSITION_GAP_INPUT_CONTRACT_V3) &&
 			row.runFacts
 		) {
 			return joinPositionGapInput(
-				canonical as unknown as PositionGapBookFactsV3,
+				canonical as unknown as PositionGapBookFactsV4,
 				row.runFacts as unknown as PositionGapRunFactsV1,
 			).snapshot;
 		}
@@ -2109,6 +2101,8 @@ export class PositionGapRuntimeStore {
 				const reason = String(
 					requestedCancel?.plannerAction.reason ?? "venue_canceled",
 				);
+				// `opposite_hold`: cancels requested before story.5035 removed the
+				// opposite-side block may still confirm after deploy.
 				restoreCanceledEntitlement = [
 					"venue_canceled",
 					"price_cap_lowered",
@@ -2521,6 +2515,7 @@ export class PositionGapRuntimeStore {
 				.update(polyPositionGapCohorts)
 				.set({
 					openOrderShares: sql`GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${unfilledShares})`,
+					// `opposite_hold` only on cancels requested before story.5035.
 					...(reason === "price_cap_lowered" ||
 					reason === "opposite_hold" ||
 					reason === "runtime_safety"

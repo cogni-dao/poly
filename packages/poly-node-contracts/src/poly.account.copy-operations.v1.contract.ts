@@ -223,6 +223,12 @@ export const PolyTargetActivationSchema = z.object({
   explanation: z.string(),
 });
 
+/**
+ * Per-token Position-gap reasons. story.5035 (`position-gap-v3/market-entry-v1`)
+ * adds `late_leg_below_floor` and `market_not_entered` and no longer emits
+ * `blocked_by_opposite_hold`, which stays here so saved plans of earlier
+ * versions still read.
+ */
 export const PolyPositionGapDecisionReasonSchema = z.enum([
   "allocated",
   "allocation_headroom",
@@ -233,10 +239,27 @@ export const PolyPositionGapDecisionReasonSchema = z.enum([
   "invalid_target_mark",
   "invalid_cohort",
   "invalid_quote",
+  "late_leg_below_floor",
+  "market_not_entered",
   "missing_cohort",
   "no_gap",
   "per_order_cap",
   "venue_unknown",
+]);
+
+/**
+ * story.5035 market-entry decisions of one saved plan (`plan.markets`): why each
+ * target market was entered, followed, or refused. Read from the durable run
+ * row, so a proof never depends on Loki.
+ */
+export const PolyPositionGapMarketReasonSchema = z.enum([
+  "market_entered",
+  "market_followed",
+  "market_gate_cash",
+  "market_gate_leg_below_floor",
+  "market_gate_pending",
+  "market_gate_prior_holding",
+  "market_gate_unknown_event",
 ]);
 
 export const PolyPositionGapFillAccountingMismatchReasonSchema = z.enum([
@@ -392,6 +415,23 @@ export const PolyPositionGapRuntimeSchema = z.discriminatedUnion("status", [
       minimum_sleeve_usdc: z.number().nonnegative().nullable(),
       locked_overweight_shares: z.number().nonnegative(),
     })).max(2_000),
+    /** Latest saved plan's market decisions; empty for plans before story.5035. */
+    market_decisions_truncated: z.boolean().optional(),
+    market_decisions: z
+      .array(
+        z.object({
+          /** Event slug; null for a condition without one. */
+          market_key: z.string().min(1).nullable(),
+          condition_ids: z.array(z.string().min(1)),
+          reason: PolyPositionGapMarketReasonSchema,
+          ratio: z.number().nonnegative(),
+          leg_count: z.number().int().nonnegative(),
+          entry_need_usdc: z.number().nonnegative().nullable(),
+          blocking_token_id: z.string().min(1).nullable(),
+        })
+      )
+      .max(2_000)
+      .optional(),
   }),
 ]);
 export type PolyPositionGapRuntime = z.infer<typeof PolyPositionGapRuntimeSchema>;

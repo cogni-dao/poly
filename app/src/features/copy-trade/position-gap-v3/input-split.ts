@@ -9,14 +9,17 @@
  * Invariants:
  *   - JOIN_INVERTS_SPLIT — `join(split(x))` equals `x` except for the metadata
  *     keys named below, which the planner never reads.
- *   - RUN_FACTS_ARE_NOT_HASHED — the clock, venue quotes, refresh stamps and the
- *     cash observation block never enter the input snapshot id.
+ *   - RUN_FACTS_ARE_NOT_HASHED — the clock, venue quotes (with their
+ *     `observedAtMs`), refresh stamps and the cash observation block never
+ *     enter the input snapshot id.
+ *   - MARKET_KEY_IS_A_FACT (story.5035, contract v4) — `eventSlug` groups legs
+ *     into markets for the entry gate, so it stays in the hashed facts.
  *   - UNKNOWN_KEYS_STAY_FACTS — only the named keys leave the facts. A key added
  *     later stays a decision fact until a reviewed change moves it.
  *   - PLANNER_SEES_JOINED_INPUT — the runtime and replay both hand the planner
  *     `join(facts, runFacts)`, so a replay reads the same bytes as the run did.
  * Side-effects: none
- * Links: task.1791071031, story.5034,
+ * Links: task.1791071031, story.5034, story.5035,
  *   https://poly.cognidao.org/knowledge/positiongap-input-snapshot-size
  * @internal
  */
@@ -26,8 +29,12 @@ import type {
 	PositionGapVenueConditionV1,
 } from "./model";
 
-/** Contract version of the hashed, stored facts part. */
-export const POSITION_GAP_INPUT_CONTRACT_V3 = "position-gap-book-input-v3";
+/**
+ * Contract version of the hashed, stored facts part. v4 (story.5035): config
+ * `ratio`, `marketGateFloorMultiple` and `enteredMarkets` are facts; the sleeve
+ * fields are gone; `eventSlug` is a fact; quotes carry `observedAtMs`.
+ */
+export const POSITION_GAP_INPUT_CONTRACT_V4 = "position-gap-book-input-v4";
 
 /** Target-book snapshot keys that are refresh stamps, not book facts. */
 const SNAPSHOT_FACT_KEYS = [
@@ -37,12 +44,14 @@ const SNAPSHOT_FACT_KEYS = [
 	"conditions",
 ] as const;
 
-/** Presentation fields. The planner never reads them (`endDate` is metadata only). */
+/**
+ * Presentation fields. The planner never reads them (`endDate` is metadata
+ * only). `eventSlug` is not here: it is the market key of the entry gate.
+ */
 const CONDITION_METADATA_KEYS = [
 	"marketTitle",
 	"marketSlug",
 	"eventTitle",
-	"eventSlug",
 	"endDate",
 ] as const;
 const TOKEN_METADATA_KEYS = ["outcome", "oppositeOutcome"] as const;
@@ -60,7 +69,7 @@ export type PositionGapRunFactsV1 = Readonly<{
 }>;
 
 /** The hashed and stored part: every decision fact, nothing per run. */
-export type PositionGapBookFactsV3 = Readonly<Record<string, unknown>>;
+export type PositionGapBookFactsV4 = Readonly<Record<string, unknown>>;
 
 function isPlain(value: unknown): value is Plain {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -85,7 +94,7 @@ function stripCondition(condition: unknown): unknown {
 }
 
 export function splitPositionGapInput(input: PositionGapBookInputV1): {
-	facts: PositionGapBookFactsV3;
+	facts: PositionGapBookFactsV4;
 	runFacts: PositionGapRunFactsV1;
 } {
 	const { nowMs, venues, targetCashObservedBlock, snapshot, ...rest } =
@@ -116,7 +125,7 @@ export function splitPositionGapInput(input: PositionGapBookInputV1): {
 
 /** Rebuild the exact planner input of one run. Replay and the runtime both call this. */
 export function joinPositionGapInput(
-	facts: PositionGapBookFactsV3,
+	facts: PositionGapBookFactsV4,
 	runFacts: PositionGapRunFactsV1,
 ): PositionGapBookInputV1 {
 	const snapshot = isPlain(facts.snapshot) ? facts.snapshot : {};

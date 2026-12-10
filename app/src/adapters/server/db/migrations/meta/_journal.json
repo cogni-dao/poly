@@ -757,6 +757,13 @@
       "when": 1796852000000,
       "tag": "0108_autovacuum_retention_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 109,
+      "version": "7",
+      "when": 1796858519464,
+      "tag": "0109_position_gap_market_entry",
+      "breakpoints": true
     }
   ]
 }
