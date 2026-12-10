@@ -224,14 +224,25 @@ const GAS_RESERVE_POL = 1;
 
 async function fund() {
   const signerAddress = getAddress(env("COPY_TEST_WALLET_SIGNER"));
-  const deposit = getAddress(env("COPY_TEST_WALLET_DEPOSIT"));
+  // Prove COPY_TEST_WALLET_DEPOSIT is this signer's Deposit Wallet before an
+  // irreversible send to its bridge address.
+  const { dep } = await configuredClients();
+  const deposit = getAddress(dep.account.wallet);
   const pc = publicClient();
   const balance = await pc.getBalance({ address: signerAddress });
   const reserve = parseUnits(String(GAS_RESERVE_POL), 18);
-  // Bridge minimum is $2; 20 POL keeps a margin at any recent POL price.
-  if (balance < reserve + parseUnits("20", 18)) {
+  const price = await fetch(
+    "https://api.coingecko.com/api/v3/simple/price?ids=polygon-ecosystem-token&vs_currencies=usd"
+  )
+    .then((r) => r.json())
+    .then((j) => Number(j["polygon-ecosystem-token"]?.usd));
+  if (!(price > 0)) throw new Error("POL price unavailable; not sending");
+  const sendable = balance > reserve ? balance - reserve : 0n;
+  // The bridge minimum is $2; require $3 so price moves cannot strand a deposit.
+  const usd = Number(formatUnits(sendable, 18)) * price;
+  if (usd < 3) {
     console.log(
-      `signer holds ${formatUnits(balance, 18)} POL; send at least ${GAS_RESERVE_POL + 20} POL to ${signerAddress}`
+      `signer holds ${formatUnits(balance, 18)} POL (~$${(Number(formatUnits(balance, 18)) * price).toFixed(2)}); send at least $${(3 + GAS_RESERVE_POL * price).toFixed(2)} of POL to ${signerAddress}`
     );
     return;
   }
@@ -250,12 +261,15 @@ async function fund() {
     chain: polygon,
     transport: http(RPC),
   });
-  const value = balance - reserve;
-  const hash = await walletClient.sendTransaction({ to: bridgeAddress, value });
+  const hash = await walletClient.sendTransaction({
+    to: bridgeAddress,
+    value: sendable,
+  });
   const receipt = await pc.waitForTransactionReceipt({ hash });
   console.log(
     JSON.stringify({
-      sent_pol: formatUnits(value, 18),
+      sent_pol: formatUnits(sendable, 18),
+      approx_usd: Number(usd.toFixed(2)),
       bridge: bridgeAddress,
       lands_as_pusd_in: deposit,
       tx: hash,
@@ -305,7 +319,7 @@ async function withdraw(asset, amount, to) {
     // Verified 2026-12-10: the relayer allowlists call targets, so it refuses native
     // POL to any address and WPOL.deposit() ("calls to X are not allowed").
     throw new Error(
-      "native POL cannot leave a Deposit Wallet through the relayer; fund with pUSD or USDC.e"
+      "native POL cannot leave a Deposit Wallet; fund only by sending POL to COPY_TEST_WALLET_SIGNER, then run fund"
     );
   }
   const token = TOKENS[asset];
