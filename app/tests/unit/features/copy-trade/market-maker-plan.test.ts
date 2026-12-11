@@ -396,7 +396,7 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		const past = plan(
 			input({
 				account: {
-					holdings: [{ tokenId: A, shares: 15, costUsdc: 7.05 }],
+					holdings: [{ tokenId: A, shares: 11, costUsdc: 5.17 }],
 					foreignExposure: [],
 					observedAtMs: NOW - 1_000,
 				},
@@ -407,16 +407,16 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		expect(past.diagnostics.withheldTokenId).toBe(A);
 	});
 
-	it("scales the inventory cap to twice the common size, so one raised fill stays two-sided", () => {
+	it("holds twice the common size unmatched and still bids twice; one share more bids once", () => {
 		const tokens = complementary(3, 4);
 		const holding = (shares: number) => ({
 			holdings: [{ tokenId: A, shares, costUsdc: shares * 0.03 }],
 			foreignExposure: [],
 			observedAtMs: NOW - 1_000,
 		});
-		const afterOneFill = plan(input({ tokens, account: holding(34) }));
-		expect(afterOneFill.reason).toBe("quoted");
-		expect(afterOneFill.diagnostics).toMatchObject({
+		const atCap = plan(input({ tokens, account: holding(68) }));
+		expect(atCap.reason).toBe("quoted");
+		expect(atCap.diagnostics).toMatchObject({
 			sizeShares: 34,
 			inventoryCapShares: 68,
 		});

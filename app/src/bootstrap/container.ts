@@ -2734,10 +2734,18 @@ function createContainer(): Container {
 			if (!polygonWssUrl) return skip("chain_source_disabled");
 			const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
 			if (!revision) return skip("implementation_revision_missing");
-			const [digest, feedModule, gammaModule, sourcesModule, paperModule] =
+			const [
+				digest,
+				feedModule,
+				laneModule,
+				gammaModule,
+				sourcesModule,
+				paperModule,
+			] =
 				await Promise.all([
 					import("@/features/copy-trade/market-maker-planner-digest"),
-					import("@/bootstrap/jobs/market-maker-facts-feed"),
+					import("@/features/copy-trade/market-maker-lane/facts-feed"),
+					import("@/features/copy-trade/market-maker-lane/lane"),
 					import("@/adapters/server/market-data/gamma-live-game"),
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
@@ -2758,7 +2766,10 @@ function createContainer(): Container {
 			if (!createdByUserId) return skip("paper_connection_missing");
 			const providerLog =
 				log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-			const marketSources = sourcesModule.createMarketMakerSources(providerLog);
+			const marketSources = sourcesModule.createMarketMakerSources(
+				providerLog,
+				"paper",
+			);
 			if (!marketSources) return skip("facts_feed_unavailable");
 			sources = marketSources;
 			const executor = await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
@@ -2770,7 +2781,7 @@ function createContainer(): Container {
 				return;
 			}
 			const gamma = new gammaModule.GammaLiveGameClient();
-			const laneHandle = quoteJob.startMarketMakerLane({
+			const laneHandle = laneModule.startMarketMakerLane({
 				lane: { ...resolved.lane, createdByUserId },
 				isCurrent: current,
 				listMoneylines: (window) => gamma.listMoneylines(window),

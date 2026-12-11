@@ -6,9 +6,12 @@
  * Purpose: Leader-only wiring of one `poly.market-maker.two-sided` quote
  *   session (task.1791071054): lane assignment, facts feed -> session wakes,
  *   and a stop handle that cancels every owned order.
- * Scope: Wiring only. The planner lives in `features/copy-trade/market-maker/`,
- *   the decision composition in `features/copy-trade/market-maker-runtime.ts`
- *   and the serial session in `features/trading/quote-session.ts`.
+ * Scope: Wiring only: the lane's config and the construction of one session.
+ *   The planner lives in `features/copy-trade/market-maker/`, the decision
+ *   composition in `features/copy-trade/market-maker-runtime.ts`, the facts
+ *   feed and the lane (market selection, next market after the final) in
+ *   `features/copy-trade/market-maker-lane/`, and the serial session in
+ *   `features/trading/quote-session.ts`.
  * Invariants:
  *   - ASSIGNMENT_IN_CODE — the lane, tenant, market and config are code, not
  *     an env var or secret (feature switches are not secrets). A lane without
@@ -26,12 +29,11 @@
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 
-import type { GammaMarketGame } from "@/adapters/server/market-data/gamma-live-game";
-import {
-	type MarketMakerFactsFeedHandle,
-	selectLiveNbaMoneyline,
-} from "@/bootstrap/jobs/market-maker-facts-feed";
-import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/copy-trade/market-maker/plan";
+import type {
+	MarketMakerMarketSelector,
+	MarketMakerSessionHandle,
+	ResolvedMarketMakerLane,
+} from "@/features/copy-trade/market-maker-lane/lane";
 import {
 	createMarketMakerDecider,
 	type MarketMakerAssignment,
@@ -39,17 +41,10 @@ import {
 } from "@/features/copy-trade/market-maker-runtime";
 import {
 	type OrderLedger,
-	type QuoteSessionState,
 	type QuoteVenuePort,
 	startQuoteSession,
 } from "@/features/trading";
-import { EVENT_NAMES } from "@/shared/observability/events";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
-
-/** Which market a lane quotes: one fixed condition, or the first live NBA moneyline. */
-export type MarketMakerMarketSelector =
-	| { readonly kind: "condition"; readonly conditionId: string }
-	| { readonly kind: "first_live_nba_moneyline" };
 
 /** One lane's assignment, keyed by the paper tenant's billing account only. */
 export interface MarketMakerLaneAssignment {
@@ -77,17 +72,6 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 	},
 });
 
-export interface ResolvedMarketMakerLane {
-	readonly lane: string;
-	readonly billingAccountId: string;
-	readonly market: MarketMakerMarketSelector;
-}
-
-/** A resolved lane plus the tenant user read from the paper connection row. */
-export interface MarketMakerTenantLane extends ResolvedMarketMakerLane {
-	readonly createdByUserId: string;
-}
-
 export type MarketMakerLaneResolution =
 	| { ok: true; lane: ResolvedMarketMakerLane }
 	| { ok: false; reason: "lane_disabled" | "assignment_unset" };
@@ -114,22 +98,6 @@ export function resolveMarketMakerLane(
 	};
 }
 
-/** Build the immutable assignment once the market and its tokens are known. */
-export function marketMakerAssignment(
-	lane: MarketMakerTenantLane,
-	conditionId: string,
-	tokens: readonly { tokenId: string; outcome: string }[],
-): MarketMakerAssignment {
-	return {
-		assignmentId: `market-maker:${lane.lane}:${conditionId}`,
-		billingAccountId: lane.billingAccountId,
-		createdByUserId: lane.createdByUserId,
-		conditionId,
-		tokens,
-		config: DEFAULT_MARKET_MAKER_CONFIG,
-	};
-}
-
 export interface MarketMakerQuoteJobDeps {
 	readonly assignment: MarketMakerAssignment;
 	readonly facts: MarketMakerFactsFeed;
@@ -141,10 +109,7 @@ export interface MarketMakerQuoteJobDeps {
 	readonly now?: () => number;
 }
 
-export interface MarketMakerQuoteJobHandle {
-	state(): QuoteSessionState;
-	stop(): Promise<void>;
-}
+export type MarketMakerQuoteJobHandle = MarketMakerSessionHandle;
 
 export function startMarketMakerQuoteJob(
 	deps: MarketMakerQuoteJobDeps,
@@ -198,200 +163,6 @@ export function startMarketMakerQuoteJob(
 				unsubscribe();
 				deps.facts.stop();
 				await session.stop();
-			})();
-			return stopping;
-		},
-	};
-}
-
-export interface MarketMakerLaneDeps {
-	readonly lane: MarketMakerTenantLane;
-	readonly listMoneylines: (window: {
-		endDateMin: Date;
-		endDateMax: Date;
-	}) => Promise<readonly GammaMarketGame[]>;
-	/** The condition's outcome tokens in venue order, or null when unreadable. */
-	readonly readConditionTokens: (
-		conditionId: string,
-	) => Promise<readonly { tokenId: string; outcome: string }[] | null>;
-	readonly createFeed: (
-		assignment: MarketMakerAssignment,
-	) => MarketMakerFactsFeedHandle;
-	/** Leadership epoch check: false once the leader that started this lane stopped. */
-	readonly isCurrent?: () => boolean;
-	readonly startJob: (
-		assignment: MarketMakerAssignment,
-		facts: MarketMakerFactsFeedHandle,
-	) => MarketMakerQuoteJobHandle;
-	readonly logger: LoggerPort;
-	readonly now?: () => number;
-	/** Retry cadence while no market is selectable. Default 60 s. */
-	readonly selectEveryMs?: number;
-	readonly setTimeout?: typeof globalThis.setTimeout;
-	readonly clearTimeout?: typeof globalThis.clearTimeout;
-}
-
-/** Live games start within this window before now; the list read is bounded to it. */
-const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
-
-/**
- * Select the lane's market (retrying every minute until one is selectable),
- * then start one quote session on it. When that game ends the session first
- * cancels at the final (`game_over`), then the lane stops it and selects the
- * next live market. `stop()` cancels the retry or stops the session, which
- * cancels every owned order.
- */
-export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
-	stop(): Promise<void>;
-} {
-	const now = deps.now ?? Date.now;
-	const schedule = deps.setTimeout ?? globalThis.setTimeout;
-	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
-	const everyMs = deps.selectEveryMs ?? 60_000;
-	const log = deps.logger.child({
-		component: "market-maker-lane",
-		lane: deps.lane.lane,
-		billing_account_id: deps.lane.billingAccountId,
-	});
-	let stopped = false;
-	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
-	let job: MarketMakerQuoteJobHandle | null = null;
-	let jobFacts: MarketMakerFactsFeedHandle | null = null;
-	let jobConditionId: string | null = null;
-	/** Conditions whose game this lane already quoted to the final. */
-	const finished = new Set<string>();
-	let overChecks = 0;
-
-	async function selectConditionId(): Promise<string | null> {
-		const market = deps.lane.market;
-		if (market.kind === "condition") {
-			return finished.has(market.conditionId) ? null : market.conditionId;
-		}
-		const nowMs = now();
-		const games = await deps.listMoneylines({
-			endDateMin: new Date(nowMs - LIVE_LOOKBACK_MS),
-			endDateMax: new Date(nowMs),
-		});
-		return (
-			selectLiveNbaMoneyline(
-				games.filter((game) => !finished.has(game.conditionId)),
-				nowMs,
-			)?.conditionId ?? null
-		);
-	}
-
-	/** The running market is over: its game ended or a token stopped accepting orders. */
-	function marketOver(): boolean {
-		const facts = jobFacts?.current();
-		if (!facts) return false;
-		return (
-			facts.game?.ended === true ||
-			facts.tokens.some((token) => token.metadata?.acceptingOrders === false)
-		);
-	}
-
-	/**
-	 * While a session runs, check every interval whether its market is over.
-	 * The first observation leaves the session one interval to refuse
-	 * `game_over` and cancel at the final; the second stops it and selects the
-	 * next live market.
-	 */
-	async function watch(): Promise<void> {
-		timer = null;
-		if (!live() || job === null) return;
-		overChecks = marketOver() ? overChecks + 1 : 0;
-		if (overChecks >= 2 && jobConditionId !== null) {
-			const ended = jobConditionId;
-			finished.add(ended);
-			const stopping = job;
-			job = null;
-			jobFacts = null;
-			jobConditionId = null;
-			overChecks = 0;
-			await stopping.stop();
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_finished",
-					condition_id: ended,
-				},
-				"market-maker market finished; selecting the next live market",
-			);
-			return attempt();
-		}
-		if (live()) timer = schedule(() => void watch(), everyMs);
-	}
-
-	/** False after stop() or once the leader that started this lane lost its epoch. */
-	const live = () => !stopped && (deps.isCurrent?.() ?? true);
-
-	async function attempt(): Promise<void> {
-		timer = null;
-		if (!live()) return;
-		let reason = "no_live_nba_moneyline";
-		let facts: MarketMakerFactsFeedHandle | null = null;
-		try {
-			const conditionId = await selectConditionId();
-			if (!live()) return;
-			if (conditionId !== null) {
-				const tokens = await deps.readConditionTokens(conditionId);
-				if (!live()) return;
-				if (tokens !== null && tokens.length === 2) {
-					const assignment = marketMakerAssignment(
-						deps.lane,
-						conditionId,
-						tokens,
-					);
-					facts = deps.createFeed(assignment);
-					await facts.refresh();
-					if (!live()) {
-						facts.stop();
-						return;
-					}
-					job = deps.startJob(assignment, facts);
-					jobFacts = facts;
-					jobConditionId = conditionId;
-					overChecks = 0;
-					timer = schedule(() => void watch(), everyMs);
-					log.info(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "market_selected",
-							condition_id: conditionId,
-							token_ids: tokens.map((token) => token.tokenId),
-							outcomes: tokens.map((token) => token.outcome),
-							selector: deps.lane.market.kind,
-						},
-						"market-maker market selected; quote session starting",
-					);
-					return;
-				}
-				reason = "condition_tokens_unavailable";
-			}
-		} catch (error) {
-			facts?.stop();
-			reason = error instanceof Error ? error.name : "unknown";
-		}
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-				phase: "market_pending",
-				reason,
-				retry_ms: everyMs,
-			},
-			"market-maker market not selectable yet",
-		);
-		if (live()) timer = schedule(() => void attempt(), everyMs);
-	}
-
-	void attempt();
-	let stopping: Promise<void> | null = null;
-	return {
-		stop() {
-			stopping ??= (async () => {
-				stopped = true;
-				if (timer) cancel(timer);
-				if (job) await job.stop();
 			})();
 			return stopping;
 		},

@@ -23,6 +23,9 @@
  *   - FAIL_SAFE — a blocked decision or a failed evaluation cancels every owned
  *     order; `stop()` cancels every owned order, including ledger-open rows of
  *     this session's identity left by an earlier process.
+ *   - STOP_WINS — the stop flag is re-checked after the decision, the decision
+ *     row, the cancels and each pending-row insert; a stop during any of them
+ *     places nothing and leaves no unowned open row.
  *   - POST_ONLY — intents carry `placement: "limit"` and never `allow_taker`.
  * Side-effects: ledger writes, venue calls, logs, one resync timer.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
@@ -360,7 +363,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
-	/** Per-evaluation stage timings (ms) carried onto every latency sample. */
+	/**
+	 * Per-evaluation stage timings (ms) carried onto every latency sample. They
+	 * exclude the aged-order refresh cancels and the 15 s ledger resync, which
+	 * run before the decision; `stage_queue_ms` absorbs waiting behind them.
+	 */
 	interface EvaluationTiming {
 		/** Trigger observed -> evaluation start: time spent queued behind earlier work. */
 		queueMs: number;
@@ -433,6 +440,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				return;
 			}
 			throw error;
+		}
+		if (stopping) {
+			// Stopped while the pending row was written: never dispatch, and never
+			// leave an unowned open row behind. The row carries proof it was not sent.
+			await deps.ledger.markError({
+				client_order_id: clientOrderId,
+				error: "quote_session_stopped_before_place",
+				non_execution_proof: {
+					source: "pre_dispatch_retirement",
+					reason: "quote_session_stopped",
+					observed_at: new Date(deps.now()).toISOString(),
+				},
+			});
+			return;
 		}
 		const sentAtMs = deps.now();
 		let receipt: OrderReceipt;
@@ -584,6 +605,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			ownOrders: [...owned],
 		});
 		timing.decideMs = deps.now() - decideStartMs;
+		// STOP_WINS — a stop that lands during any await of an evaluation ends it
+		// before the next action; stopSession then cancels what is owned.
+		if (stopping) return;
 		reasonCounts[decision.reason] = (reasonCounts[decision.reason] ?? 0) + 1;
 		if (decision.signature !== lastSignature) {
 			const writeStartMs = deps.now();
@@ -591,6 +615,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			timing.decisionWriteMs = deps.now() - writeStartMs;
 			timing.snapshotPersisted = true;
 			lastSignature = decision.signature;
+			if (stopping) return;
 		}
 		if (decision.status === "blocked") {
 			const failed = await cancelAll("quote_facts_blocked");
@@ -600,7 +625,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			return;
 		}
 		// CANCEL_THEN_REPLACE: every cancel settles before the first placement.
-		// Sides are independent, so each phase runs both sides at once.
+		// Sides are independent, so each phase runs both sides at once. Two
+		// concurrent placements cannot jointly pass a spending cap: each pending
+		// row commits before its own authorizeIntent, and the cap windows count
+		// pending rows, so whichever side authorizes second sees both.
 		const cancels = decision.cancellations.flatMap((directive) => {
 			const order = owned.find((row) => row.orderId === directive.orderId);
 			return order ? [order] : [];
@@ -614,6 +642,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			timing.cancelMs = deps.now() - cancelStartMs;
 			const failed = settled.find((result) => result.status === "rejected");
 			if (failed && failed.status === "rejected") throw failed.reason;
+			if (stopping) return;
 		}
 		const sides = new Set<string>();
 		const placements = decision.orders.filter((order) => {

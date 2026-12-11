@@ -21,13 +21,13 @@ import {
 import { describe, expect, it } from "vitest";
 
 import { parseGammaMarketGames } from "@/adapters/server/market-data/gamma-live-game";
-import { createMarketMakerFactsFeed } from "@/bootstrap/jobs/market-maker-facts-feed";
-import { marketMakerAssignment } from "@/bootstrap/jobs/market-maker-quote.job";
 import {
 	bookSourceFromStream,
 	bookUpdateFromRead,
 	metadataFromRead,
 } from "@/bootstrap/jobs/market-maker-sources";
+import { createMarketMakerFactsFeed } from "@/features/copy-trade/market-maker-lane/facts-feed";
+import { marketMakerAssignment } from "@/features/copy-trade/market-maker-lane/lane";
 import { createMarketMakerDecider } from "@/features/copy-trade/market-maker-runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
@@ -137,7 +137,7 @@ async function decideOnCapture(startedAt: string, period: string) {
 		assignment: ASSIGNMENT,
 		books: bookSourceFromStream(stream),
 		readMetadata: async (_condition, tokenId) =>
-			metadataFromRead(rules(tokenId)),
+			metadataFromRead(rules(tokenId), 1),
 		readGame: async () => (state ? { ...state, startedAt, period } : null),
 		wallNow: () => LAST_MS,
 		logger: silent,
@@ -210,15 +210,25 @@ describe("market-maker slice-1a sources on the recorded NBA capture", () => {
 			tickSize: null,
 			observedAtMs: LAST_MS + 10,
 		});
-		expect(metadataFromRead(rules(TOKEN_A, true))?.acceptingOrders).toBe(false);
+		expect(metadataFromRead(rules(TOKEN_A, true), 1)?.acceptingOrders).toBe(
+			false,
+		);
 		expect(
-			metadataFromRead({
-				status: "unavailable",
-				conditionId: CONDITION,
-				tokenId: TOKEN_A,
-				reason: "network",
-			}),
+			metadataFromRead(
+				{
+					status: "unavailable",
+					conditionId: CONDITION,
+					tokenId: TOKEN_A,
+					reason: "network",
+				},
+				1,
+			),
 		).toBeNull();
+	});
+
+	it("applies the $1 minimum order value to the paper venue only", () => {
+		expect(metadataFromRead(rules(TOKEN_A), 1)?.minOrderUsdc).toBe(1);
+		expect(metadataFromRead(rules(TOKEN_A), null)?.minOrderUsdc).toBeNull();
 	});
 
 	it("registers slice 1a's market-data log events", () => {

@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@bootstrap/jobs/market-maker-facts-feed`
+ * Module: `@features/copy-trade/market-maker-lane/facts-feed`
  * Purpose: Assemble the market-maker planner's market facts for one assigned
  *   market (task.1791071054): book tops and token rules from injected sources
- *   (the slice-1a stream and CLOB reader, mapped in `market-maker-sources.ts`)
+ *   (the slice-1a stream and CLOB reader, mapped in
+ *   `bootstrap/jobs/market-maker-sources.ts`)
  *   and game state from `SportsEventState`, plus the pure live-NBA selector.
- * Scope: Wiring plus pure mappers, in planner types only.
+ * Scope: Feature logic behind injected ports, in planner types only.
  * Invariants:
  *   - PLANNER_OWNS_ITS_TYPES — the planner and the session see only
  *     `MarketMakerMarketFacts`; provider types stop at the sources.
@@ -23,13 +24,12 @@
  *     `ended === true` is game over.
  * Side-effects: one source subscription, two poll timers.
  * Links: task.1791071054, task.1791071064
- * @internal
+ * @public
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { SportsEventState } from "@cogni/poly-market-provider/adapters/polymarket";
 
-import type { GammaMarketGame } from "@/adapters/server/market-data/gamma-live-game";
 import {
 	MARKET_MAKER_NOT_STARTED_PERIODS,
 	type MarketMakerBookTop,
@@ -68,6 +68,20 @@ export type MarketMakerMetadataReader = (
 	tokenId: string,
 ) => Promise<MarketMakerTokenMetadata | null>;
 
+/**
+ * One moneyline market with its game state, as the market list reports it.
+ * The Gamma reader (`adapters/server/market-data/gamma-live-game.ts`) returns
+ * this shape.
+ */
+export interface MarketMakerGameMarket {
+	readonly conditionId: string;
+	readonly sportsMarketType: string | null;
+	readonly acceptingOrders: boolean | null;
+	readonly closed: boolean | null;
+	readonly eventSlug: string | null;
+	readonly state: SportsEventState | null;
+}
+
 /** Planner game state; `ended` is true only when the source says so. */
 export function gameFromState(
 	state: SportsEventState | null,
@@ -90,9 +104,9 @@ export function gameFromState(
  * defines it (started, period not `NS`, not ended).
  */
 export function selectLiveNbaMoneyline(
-	games: readonly GammaMarketGame[],
+	games: readonly MarketMakerGameMarket[],
 	nowMs: number,
-): GammaMarketGame | null {
+): MarketMakerGameMarket | null {
 	const live = games
 		.filter((game) => {
 			if (game.sportsMarketType !== "moneyline") return false;

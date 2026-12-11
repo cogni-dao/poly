@@ -12,17 +12,17 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { parseGammaMarketGames } from "@/adapters/server/market-data/gamma-live-game";
+import { resolveMarketMakerLane } from "@/bootstrap/jobs/market-maker-quote.job";
 import {
 	createMarketMakerFactsFeed,
 	gameFromState,
 	type MarketMakerBookUpdate,
 	selectLiveNbaMoneyline,
-} from "@/bootstrap/jobs/market-maker-facts-feed";
+} from "@/features/copy-trade/market-maker-lane/facts-feed";
 import {
 	marketMakerAssignment,
-	resolveMarketMakerLane,
 	startMarketMakerLane,
-} from "@/bootstrap/jobs/market-maker-quote.job";
+} from "@/features/copy-trade/market-maker-lane/lane";
 import type { MarketMakerTokenMetadata } from "@/features/copy-trade/market-maker/plan";
 import { createMarketMakerDecider } from "@/features/copy-trade/market-maker-runtime";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";

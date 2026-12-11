@@ -37,7 +37,7 @@ import type {
 	MarketMakerBookSource,
 	MarketMakerBookUpdate,
 	MarketMakerMetadataReader,
-} from "@/bootstrap/jobs/market-maker-facts-feed";
+} from "@/features/copy-trade/market-maker-lane/facts-feed";
 import type { MarketMakerTokenMetadata } from "@/features/copy-trade/market-maker/plan";
 
 export interface MarketMakerSources {
@@ -47,12 +47,13 @@ export interface MarketMakerSources {
 }
 
 /**
- * Venue minimum order value, USD. The paper sidecar refuses a BUY under $1.00
- * (candidate-a validation, 2026-12-11: `Minimum buy order size is $1.00`), and
- * the CLOB applies the same $1 to marketable BUYs; slice 1a's metadata carries
- * no notional minimum, so this is the one source until it does.
+ * Paper venue minimum order value, USD: the paper sidecar refuses a BUY under
+ * $1.00 (candidate-a validation, 2026-12-11: `Minimum buy order size is
+ * $1.00`). PAPER ONLY — the live CLOB's metadata minimum is in shares and a
+ * resting post-only order has no notional minimum we can read, so a live
+ * venue gets `null` (none) rather than a guessed value.
  */
-export const VENUE_MIN_ORDER_USDC = 1;
+export const PAPER_VENUE_MIN_ORDER_USDC = 1;
 
 /** Rules cache lifetime: short, so `acceptingOrders` flips reach the planner fast. */
 const METADATA_TTL_MS = 30_000;
@@ -87,13 +88,14 @@ export function bookUpdateFromRead(read: BookTopRead): MarketMakerBookUpdate {
 /** Planner token rules from one slice-1a metadata read; null when unavailable. */
 export function metadataFromRead(
 	read: TokenMetadataRead,
+	minOrderUsdc: number | null,
 ): MarketMakerTokenMetadata | null {
 	if (read.status !== "available") return null;
 	const meta = read.metadata;
 	return {
 		tickSize: meta.tickSize,
 		minOrderShares: meta.minOrderSize,
-		minOrderUsdc: VENUE_MIN_ORDER_USDC,
+		minOrderUsdc,
 		// `null` schedule = fees disabled (a known zero); else the taker rate.
 		feeRateBps: meta.feeSchedule === null ? 0 : meta.feeSchedule.rate * 10_000,
 		negRisk: meta.negRisk,
@@ -127,7 +129,10 @@ export function bookSourceFromStream(
 /** Slice-1a sources on a dedicated market-channel socket. */
 export function createMarketMakerSources(
 	logger: LoggerPort,
+	venueKind: "paper" | "live",
 ): MarketMakerSources | null {
+	const minOrderUsdc =
+		venueKind === "paper" ? PAPER_VENUE_MIN_ORDER_USDC : null;
 	const stream = createPolymarketWsClient({ logger });
 	const reader = createPolymarketTokenMetadataReader({
 		source: new PolymarketClobPublicClient(),
@@ -137,7 +142,7 @@ export function createMarketMakerSources(
 	return {
 		books: bookSourceFromStream(stream),
 		readMetadata: async (conditionId, tokenId) =>
-			metadataFromRead(await reader.read(conditionId, tokenId)),
+			metadataFromRead(await reader.read(conditionId, tokenId), minOrderUsdc),
 		close: () => stream.close(),
 	};
 }

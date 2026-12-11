@@ -72,6 +72,13 @@ function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
 	openRows?: OpenOrderRow[];
 	failCancel?: Set<string>;
+	/** Called inside the named port call (e.g. to stop the session mid-await). */
+	hooks?: {
+		decide?: () => void;
+		decision?: () => void;
+		cancel?: () => void;
+		insert?: () => void;
+	};
 	/** Fake-clock cost (ms) of each port call. */
 	delays?: {
 		insert?: number;
@@ -98,6 +105,7 @@ function harness(options: {
 	const tenant = {
 		insertPending: async (input: { intent: OrderIntent }) => {
 			clock += delays.insert;
+			options.hooks?.insert?.();
 			log.push(
 				`insert:${input.intent.attributes?.token_id}@${input.intent.limit_price}`,
 			);
@@ -110,6 +118,7 @@ function harness(options: {
 			outcome: string;
 		}) => {
 			clock += delays.decision;
+			options.hooks?.decision?.();
 			log.push(`decision:${input.reason}:${input.outcome}`);
 		},
 		marketExposure: async () => [],
@@ -149,6 +158,7 @@ function harness(options: {
 			} as OrderReceipt;
 		},
 		cancelOrder: async (orderId: string) => {
+			options.hooks?.cancel?.();
 			if (options.failCancel?.has(orderId)) {
 				log.push(`cancel_failed:${orderId}`);
 				throw new Error("venue down");
@@ -180,6 +190,7 @@ function harness(options: {
 		venue,
 		decide: async (input) => {
 			clock += delays.decide;
+			options.hooks?.decide?.();
 			inputs.push(input);
 			return options.decide(input);
 		},
@@ -403,6 +414,79 @@ describe("quote session", () => {
 		expect(summary).toMatchObject({
 			reasons: { market_cap: 3, pre_game: 1 },
 			evaluations: 4,
+		});
+	});
+
+	describe("a stop that lands mid-evaluation places nothing", () => {
+		const both = () =>
+			decision({
+				signature: `s${Math.random()}`,
+				orders: [quote(A, 0.47), quote(B, 0.52)],
+			});
+
+		it.each(["decide", "decision"] as const)(
+			"stopped during %s",
+			async (port) => {
+				const ref: { stop?: () => Promise<void> } = {};
+				let armed = false;
+				const h = harness({
+					// Nothing to place until armed, so the armed evaluation must place.
+					decide: () =>
+						armed ? both() : decision({ signature: "idle", quoting: false }),
+					hooks: {
+						[port]: () => {
+							if (armed) void ref.stop?.();
+						},
+					},
+				});
+				ref.stop = () => h.session.stop();
+				await h.session.idle();
+				armed = true;
+				h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+				await h.session.stop();
+				expect(h.intents).toEqual([]);
+				expect(h.session.state()).toBe("stopped");
+			},
+		);
+
+		it("stopped while the cancels settle", async () => {
+			const ref: { stop?: () => Promise<void> } = {};
+			let call = 0;
+			const plans = [
+				decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				decision({
+					signature: "s2",
+					orders: [quote(A, 0.48)],
+					cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replaced" }],
+				}),
+			];
+			const h = harness({
+				decide: () => plans[Math.min(call++, 1)] as QuoteDecision,
+				hooks: { cancel: () => void ref.stop?.() },
+			});
+			await h.session.idle();
+			ref.stop = () => h.session.stop();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.stop();
+			expect(h.log).not.toContain("insert:1001@0.48");
+			expect(h.intents.map((intent) => intent.limit_price)).toEqual([0.47]);
+		});
+
+		it("stopped after the pending row: the row is retired, never sent", async () => {
+			const ref: { stop?: () => Promise<void> } = {};
+			const h = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				hooks: { insert: () => void ref.stop?.() },
+			});
+			let stopped: Promise<void> | undefined;
+			ref.stop = () => {
+				stopped = h.session.stop();
+				return stopped;
+			};
+			await h.session.idle();
+			await stopped;
+			expect(h.intents).toEqual([]);
+			expect(h.log).toContain("error:quote_session_stopped_before_place");
 		});
 	});
 
