@@ -3,9 +3,10 @@
 
 /**
  * Module: `@features/copy-trade/late-settle/scan`
- * Purpose: One late-settle dry-run scan tick (task.1791071059): bounded
- *   official-final read, book reads for facted markets only, registry
- *   evaluation, and the `poly.late_settle.scan` / `.decision` log lines.
+ * Purpose: One late-settle dry-run scan tick (task.1791071059, task.1791071067):
+ *   bounded official-final read, book reads for facted markets only, registry
+ *   evaluation, one bounded closed-moneyline read for the UMA wait, and the
+ *   `poly.late_settle.scan` / `.decision` / `.resolution` log lines.
  * Scope: Feature logic behind injected ports (result/book client, logger,
  *   clock). Places NO orders: no wallet, ledger, DB or CLOB writes.
  * Invariants:
@@ -20,15 +21,29 @@
  *   - SATURATION_VISIBLE — `events_returned`, `page_saturated`, `book_targets`
  *     and `book_cap_hit` on every tick.
  *   - DECISIONS_ONLY_FOR_FINALS — decision lines are logged only for rows with
- *     an official-final fact; refusals without one live in the reasons histogram.
+ *     an official-final fact; refusals without one live in the reasons histogram
+ *     and the `refusals` histogram keyed by provider refusal.
+ *   - BOOK_UNREAD_IS_NULL — a final whose book was not read logs bid, ask and
+ *     their sizes as null with book_read=false, never 0.
+ *   - RESOLUTION_ONCE_PER_PROCESS — a closed condition gets one `.resolution`
+ *     line when its closedTime is newer than the caller's in-memory high-water
+ *     mark; the tick returns the advanced mark. A restart may repeat lines;
+ *     readers dedupe by condition_id.
+ *   - UNREADABLE_NEVER_MINUTES — a missing stamp or negative interval is counted
+ *     on the tick line (`resolution_unreadable`), never logged as minutes.
+ *   - RESOLUTION_READ_IS_ISOLATED — a failed closed-market read is reported on
+ *     the tick line; it never blocks the decision lines.
  * Side-effects: IO through the injected client; logs.
- * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-murmur-3a0837b4
+ * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-murmur-3a0837b4,
+ *   https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-da8c3143
  * @public
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type {
 	ClobBookTop,
+	ClosedMoneyline,
+	ClosedMoneylinesRead,
 	SportsFinalsRead,
 	SportsMoneylineCandidate,
 } from "@cogni/poly-market-provider/adapters/polymarket";
@@ -63,6 +78,9 @@ export interface LateSettleScanClient {
 		observedAtMs: () => number,
 		signal?: AbortSignal,
 	): Promise<ClobBookTop>;
+	listRecentlyClosedMoneylines(params: {
+		signal?: AbortSignal;
+	}): Promise<ClosedMoneylinesRead>;
 }
 
 export interface LateSettleScanDeps {
@@ -71,13 +89,83 @@ export interface LateSettleScanDeps {
 	readonly implementationRevision: string;
 	readonly now: () => number;
 	readonly config?: LateSettleConfig;
+	/** closedTime high-water mark from the previous tick; null on the first. */
+	readonly resolutionHighWaterMs?: number | null;
 }
 
 export interface LateSettleScanResult {
 	readonly plan: LateSettlePlan | null;
 	readonly bookReads: number;
 	readonly read: SportsFinalsRead;
+	/** Conditions logged as `.resolution` lines this tick. */
+	readonly resolutions: readonly ClosedMoneyline[];
+	/** Advanced closedTime high-water mark for the next tick. */
+	readonly resolutionHighWaterMs: number | null;
 }
+
+export interface ResolutionSelection {
+	readonly logged: readonly ClosedMoneyline[];
+	/** Unreadable rows newer than the mark, plus rows with no closedTime. */
+	readonly unreadable: Readonly<Record<string, number>>;
+	readonly highWaterMs: number | null;
+	/** A saturated page entirely newer than the mark may have skipped closes. */
+	readonly gapPossible: boolean;
+}
+
+/**
+ * Pure: the closed rows newer than the closedTime high-water mark. Readable
+ * rows are logged; unreadable ones are counted by reason. A row without a
+ * closedTime cannot be ordered against the mark, so it is counted every read.
+ */
+export function selectNewResolutions(
+	read: ClosedMoneylinesRead,
+	highWaterMs: number | null,
+): ResolutionSelection {
+	const logged: ClosedMoneyline[] = [];
+	const unreadable: Record<string, number> = {};
+	let next = highWaterMs;
+	let older = 0;
+	for (const m of read.markets) {
+		const isNew =
+			m.closedAtMs === null || highWaterMs === null || m.closedAtMs > highWaterMs;
+		if (m.closedAtMs !== null && (next === null || m.closedAtMs > next)) {
+			next = m.closedAtMs;
+		}
+		if (!isNew) {
+			older += 1;
+			continue;
+		}
+		if (m.unreadable !== null || m.waitMinutes === null) {
+			const key = m.unreadable ?? "missing_closed_time";
+			unreadable[key] = (unreadable[key] ?? 0) + 1;
+			continue;
+		}
+		logged.push(m);
+	}
+	logged.sort((a, b) =>
+		a.conditionId < b.conditionId ? -1 : a.conditionId > b.conditionId ? 1 : 0,
+	);
+	return {
+		logged,
+		unreadable,
+		highWaterMs: next,
+		gapPossible: highWaterMs !== null && read.pageSaturated && older === 0,
+	};
+}
+
+/** Pure: tick histogram keyed by the provider refusal of every non-final row. */
+export function refusalHistogram(
+	candidates: readonly SportsMoneylineCandidate[],
+): Record<string, number> {
+	const out: Record<string, number> = {};
+	for (const c of candidates) {
+		if (c.fact !== null) continue;
+		const key = c.refusal ?? "no_official_final";
+		out[key] = (out[key] ?? 0) + 1;
+	}
+	return out;
+}
+
 
 function toPlannerCandidate(
 	c: SportsMoneylineCandidate,
@@ -132,6 +220,13 @@ async function scanTick(
 ): Promise<LateSettleScanResult> {
 	const { now } = deps;
 	const started = now();
+	// RESOLUTION_READ_IS_ISOLATED — runs alongside the finals read; a failure
+	// becomes a tick field, never a thrown tick.
+	const closedRead: Promise<ClosedMoneylinesRead | Error> = deps.client
+		.listRecentlyClosedMoneylines({ signal })
+		.catch((err: unknown) =>
+			err instanceof Error ? err : new Error(String(err)),
+		);
 	const read = await deps.client.listOfficialFinalMoneylines({
 		endDateMin: new Date(started - LATE_SETTLE_LOOKBACK_MS),
 		endDateMax: new Date(started),
@@ -199,6 +294,49 @@ async function scanTick(
 		component: "late-settle-scan",
 		...evaluation.lineage,
 	});
+	const priorHighWater = deps.resolutionHighWaterMs ?? null;
+	const closed = await closedRead;
+	const selection =
+		closed instanceof Error ? null : selectNewResolutions(closed, priorHighWater);
+	for (const m of selection?.logged ?? []) {
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_RESOLUTION,
+				dry_run: true,
+				condition_id: m.conditionId,
+				event_slug: m.eventSlug,
+				series_slug: m.seriesSlug,
+				question: m.question,
+				finished_at: iso(m.finishedAtMs),
+				closed_at: iso(m.closedAtMs),
+				wait_minutes: m.waitMinutes,
+				uma_end_date: iso(m.umaEndDateMs),
+				uma_resolution_status: m.umaResolutionStatus,
+			},
+			"late-settle resolution observed (dry run)",
+		);
+	}
+	const resolutionHighWaterMs = selection?.highWaterMs ?? priorHighWater;
+	const resolutionSummary =
+		closed instanceof Error || selection === null
+			? {
+					resolution_read: "error",
+					resolution_error:
+						closed instanceof Error ? closed.message : "unknown",
+				}
+			: {
+					resolution_read: "ok",
+					resolution_returned: closed.marketsReturned,
+					resolution_page_saturated: closed.pageSaturated,
+					resolution_logged: selection.logged.length,
+					resolution_unreadable: Object.values(selection.unreadable).reduce(
+						(a, b) => a + b,
+						0,
+					),
+					resolution_unreadable_reasons: selection.unreadable,
+					resolution_gap_possible: selection.gapPossible,
+					resolution_high_water: iso(resolutionHighWaterMs),
+				};
 	const tickBase = {
 		event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
 		dry_run: true,
@@ -211,6 +349,8 @@ async function scanTick(
 		book_reads: books.size,
 		book_errors: bookErrors,
 		deadline_hit: signal.aborted,
+		refusals: refusalHistogram(candidates),
+		...resolutionSummary,
 	};
 	const plan = (evaluation.decision.diagnostics.source_plan ??
 		null) as LateSettlePlan | null;
@@ -225,7 +365,13 @@ async function scanTick(
 			},
 			"late-settle scan blocked before planning",
 		);
-		return { plan: null, bookReads: books.size, read };
+		return {
+			plan: null,
+			bookReads: books.size,
+			read,
+			resolutions: selection?.logged ?? [],
+			resolutionHighWaterMs,
+		};
 	}
 
 	const byCondition = new Map(candidates.map((c) => [c.conditionId, c]));
@@ -235,6 +381,7 @@ async function scanTick(
 		const source = byCondition.get(row.conditionId);
 		const fact = source?.fact ?? null;
 		if (fact === null) continue;
+		const book = row.tokenId ? books.get(row.tokenId) : undefined;
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_DECISION,
@@ -244,13 +391,17 @@ async function scanTick(
 				question: source?.question ?? null,
 				token_id: row.tokenId,
 				reason: row.reason,
-				detail:
-					row.detail === "no_official_final" && source?.refusal
-						? `no_official_final:${source.refusal}`
-						: row.detail,
-				ask: row.ask,
-				book_read: row.tokenId !== "" && books.has(row.tokenId),
-				bid: row.tokenId ? (books.get(row.tokenId)?.bestBid ?? null) : null,
+				detail: row.detail,
+				result_sport: fact.sport,
+				// Seconds since the source published the final.
+				result_age_sec: round1((nowMs - fact.publishedAtMs) / 1000),
+				uma_resolution_status: source?.umaResolutionStatus ?? null,
+				// BOOK_UNREAD_IS_NULL — null, never 0, when no book was read.
+				book_read: book !== undefined,
+				bid: book?.bestBid ?? null,
+				bid_shares: book?.bestBidShares ?? null,
+				ask: book?.bestAsk ?? null,
+				ask_shares: book?.bestAskShares ?? null,
 				limit: row.limit,
 				size_shares:
 					row.allocation?.shares ?? row.wouldAllocate?.shares ?? null,
@@ -260,20 +411,16 @@ async function scanTick(
 				net_per_share: row.score?.netPerShare ?? null,
 				planned_shares: row.score?.plannedShares ?? null,
 				maker_fee_per_share: source?.makerFeePerShare ?? null,
-				uma_resolution_status: source?.umaResolutionStatus ?? null,
-				result_source: fact?.sourceId ?? null,
-				result_source_uri: fact?.sourceUri ?? null,
-				result_sport: fact?.sport ?? null,
-				result_game_id: fact?.gameId ?? null,
-				result_winner: fact?.winnerName ?? null,
-				result_score: fact?.score ?? null,
-				result_period: fact?.period ?? null,
-				result_pending_review: fact?.pendingReview ?? null,
-				result_published_at: fact
-					? new Date(fact.publishedAtMs).toISOString()
-					: null,
-				result_age_sec: row.resultAgeSec,
-				final_age_sec: fact ? (nowMs - fact.publishedAtMs) / 1000 : null,
+				result_source: fact.sourceId,
+				result_source_uri: fact.sourceUri,
+				result_game_id: fact.gameId,
+				result_winner: fact.winnerName,
+				result_score: fact.score,
+				result_period: fact.period,
+				result_pending_review: fact.pendingReview,
+				result_published_at: new Date(fact.publishedAtMs).toISOString(),
+				// Planner freshness: seconds since the final was last observed.
+				result_observed_age_sec: row.resultAgeSec,
 			},
 			"late-settle decision (dry run)",
 		);
@@ -296,5 +443,19 @@ async function scanTick(
 		},
 		"late-settle scan tick (dry run)",
 	);
-	return { plan, bookReads: books.size, read };
+	return {
+		plan,
+		bookReads: books.size,
+		read,
+		resolutions: selection?.logged ?? [],
+		resolutionHighWaterMs,
+	};
+}
+
+function iso(ms: number | null): string | null {
+	return ms === null ? null : new Date(ms).toISOString();
+}
+
+function round1(n: number): number {
+	return Math.round(n * 10) / 10;
 }

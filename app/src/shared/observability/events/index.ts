@@ -186,6 +186,9 @@ export const EVENT_NAMES = {
 	// would-allocate count, reasons histogram) and one `decision` line per moneyline market.
 	POLY_LATE_SETTLE_SCAN: "poly.late_settle.scan",
 	POLY_LATE_SETTLE_DECISION: "poly.late_settle.decision",
+	// UMA wait (task.1791071067), info: one line per closed moneyline newer than the in-memory
+	// closedTime high-water mark (finished_at, closed_at, wait_minutes, uma_end_date, series_slug).
+	POLY_LATE_SETTLE_RESOLUTION: "poly.late_settle.resolution",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 

@@ -27,12 +27,21 @@
  *     with no dispute, and null (unknown → the planner refuses) otherwise.
  *   - BOUNDED_READS — one Gamma /markets page (moneyline only, ≤100) plus one
  *     /events call for ≤MAX_FINISHED_EVENTS finished games per scan; one /book
- *     per token. Saturation is reported, never hidden.
+ *     per token; one closed-moneyline page (≤100, newest closedTime first) for
+ *     the UMA wait (task.1791071067). Saturation is reported, never hidden.
+ *   - CLOSED_AT_IS_GAMMA_CLOSED_TIME — a closed row's closed_at is Gamma
+ *     `closedTime`, a proxy for settlement (not proven settlement); umaEndDate
+ *     and the UMA status ride beside it, never substitute for it.
+ *   - WAIT_NEVER_FABRICATED — wait = closedTime − event finishedTimestamp. A
+ *     missing stamp or a negative interval is `unreadable` with a reason and
+ *     null minutes, never zero or a negative number.
+ *   - SERIES_NOT_SPORT — closed rows carry Gamma `seriesSlug`; the nested event
+ *     has no sport object, so the sport allowlist is never claimed for them.
  *   - BAD_REPLY_THROWS — every reply is zod-validated; an unreadable reply
  *     throws, it never becomes "no events" or "no ask".
  *   - UNKNOWN_IS_NULL — an unreadable fee schedule is null, never 0.
  * Side-effects: IO (HTTP GET to gamma-api and clob public endpoints).
- * Links: task.1791071059, story.5038
+ * Links: task.1791071059, task.1791071067, story.5038
  * @public
  */
 
@@ -125,6 +134,34 @@ export interface ClobBookTop {
   readonly observedAtMs: number;
 }
 
+export type ResolutionUnreadable =
+  | "missing_finished_timestamp"
+  | "missing_closed_time"
+  | "negative_interval";
+
+/** One recently closed moneyline market, for the UMA-wait measurement. */
+export interface ClosedMoneyline {
+  readonly conditionId: string;
+  readonly eventSlug: string;
+  readonly seriesSlug: string | null;
+  readonly question: string;
+  /** Gamma event `finishedTimestamp` (official final); null when absent. */
+  readonly finishedAtMs: number | null;
+  /** Gamma market `closedTime`; null when absent or unparseable. */
+  readonly closedAtMs: number | null;
+  readonly umaEndDateMs: number | null;
+  readonly umaResolutionStatus: string | null;
+  /** closedAt − finishedAt in minutes (2 dp); null whenever `unreadable` is set. */
+  readonly waitMinutes: number | null;
+  readonly unreadable: ResolutionUnreadable | null;
+}
+
+export interface ClosedMoneylinesRead {
+  readonly markets: readonly ClosedMoneyline[];
+  readonly marketsReturned: number;
+  readonly pageSaturated: boolean;
+}
+
 const idSchema = z.union([z.string(), z.number()]).transform(String);
 
 const GammaMarketSchema = z
@@ -163,6 +200,22 @@ const NestedEventSchema = z
 export const GammaMoneylinePageSchema = z.array(
   GammaMarketSchema.extend({ events: z.array(NestedEventSchema).nullish() })
 );
+
+export const GammaClosedMoneylinePageSchema = z.array(
+  GammaMarketSchema.extend({
+    closedTime: z.string().nullish(),
+    umaEndDate: z.string().nullish(),
+    events: z
+      .array(
+        NestedEventSchema.extend({
+          finishedTimestamp: z.string().nullish(),
+          seriesSlug: z.string().nullish(),
+        })
+      )
+      .nullish(),
+  })
+);
+type GammaClosedMarket = z.infer<typeof GammaClosedMoneylinePageSchema>[number];
 
 const GammaEventSchema = z
   .object({
@@ -257,8 +310,13 @@ function baseOf(market: GammaMarket, eventSlug: string) {
     tickSize: num(market.orderPriceMinTickSize),
     minOrderShares: num(market.orderMinSize),
     makerFeePerShare: makerFee(market),
-    umaResolutionStatus: market.umaResolutionStatus ?? null,
+    umaResolutionStatus: latestUmaStatus(market),
   };
+}
+
+/** `umaResolutionStatus`, else the last of `umaResolutionStatuses`, else null. */
+function latestUmaStatus(market: GammaMarket): string | null {
+  return market.umaResolutionStatus ?? umaStatuses(market).at(-1) ?? null;
 }
 
 function refusedCandidate(
@@ -428,6 +486,79 @@ export function translateSportsFinals(
   return out;
 }
 
+const GAMMA_TIME =
+  /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2})?(?::\d{2})?)$/;
+
+/**
+ * Parse a Gamma timestamp: ISO (`2026-12-10T19:51:09Z`) or the Postgres forms
+ * Gamma also returns (`2026-12-10 19:51:13.85+00`, `...+00:00:00`). A value
+ * without a zone, or with nonzero seconds in the offset, is null.
+ */
+export function parseGammaTimestamp(raw: string | null | undefined): number | null {
+  if (typeof raw !== "string") return null;
+  const m = GAMMA_TIME.exec(raw.trim());
+  if (!m) return null;
+  const [, date, time, frac, zone] = m as unknown as [
+    string,
+    string,
+    string,
+    string | undefined,
+    string,
+  ];
+  const ms = (frac ?? "").padEnd(3, "0").slice(0, 3);
+  let tz = zone;
+  if (tz !== "Z") {
+    const digits = tz.slice(1).replace(/:/g, "");
+    const ss = digits.slice(4, 6);
+    if (ss !== "" && ss !== "00") return null;
+    tz = `${tz[0]}${digits.slice(0, 2)}:${digits.slice(2, 4) || "00"}`;
+  }
+  const t = Date.parse(`${date}T${time}.${ms}${tz}`);
+  return Number.isFinite(t) ? t : null;
+}
+
+/** Pure: the UMA wait between two source stamps, or why it is unreadable. */
+export function resolutionWait(
+  finishedAtMs: number | null,
+  closedAtMs: number | null
+): { waitMinutes: number | null; unreadable: ResolutionUnreadable | null } {
+  if (finishedAtMs === null) {
+    return { waitMinutes: null, unreadable: "missing_finished_timestamp" };
+  }
+  if (closedAtMs === null) {
+    return { waitMinutes: null, unreadable: "missing_closed_time" };
+  }
+  const ms = closedAtMs - finishedAtMs;
+  if (ms < 0) return { waitMinutes: null, unreadable: "negative_interval" };
+  return { waitMinutes: Math.round(ms / 600) / 100, unreadable: null };
+}
+
+/** Pure: translate one closed-moneyline page into UMA-wait rows. */
+export function translateClosedMoneylines(
+  page: readonly GammaClosedMarket[]
+): ClosedMoneyline[] {
+  const out: ClosedMoneyline[] = [];
+  for (const market of page) {
+    if (market.sportsMarketType !== "moneyline" || market.closed !== true) continue;
+    const event = market.events?.[0];
+    const finishedAtMs =
+      event?.ended === true ? parseGammaTimestamp(event.finishedTimestamp) : null;
+    const closedAtMs = parseGammaTimestamp(market.closedTime);
+    out.push({
+      conditionId: market.conditionId,
+      eventSlug: event?.slug ?? "",
+      seriesSlug: event?.seriesSlug ?? null,
+      question: market.question ?? "",
+      finishedAtMs,
+      closedAtMs,
+      umaEndDateMs: parseGammaTimestamp(market.umaEndDate),
+      umaResolutionStatus: latestUmaStatus(market),
+      ...resolutionWait(finishedAtMs, closedAtMs),
+    });
+  }
+  return out;
+}
+
 export interface SportsResultsClientConfig {
   readonly gammaBaseUrl?: string;
   readonly clobBaseUrl?: string;
@@ -543,6 +674,27 @@ export class PolymarketSportsResultsClient {
       pageSaturated: page.length >= MONEYLINE_PAGE_LIMIT,
       finishedEvents: finishedIds.length,
       eventsRead: events.length,
+    };
+  }
+
+  /**
+   * One bounded Gamma read: the newest-closed moneyline markets, newest
+   * closedTime first (≤MONEYLINE_PAGE_LIMIT). Throws on a bad reply.
+   */
+  async listRecentlyClosedMoneylines(params: {
+    signal?: AbortSignal;
+  }): Promise<ClosedMoneylinesRead> {
+    const url = new URL("/markets", this.gammaBaseUrl);
+    url.searchParams.set("sports_market_types", "moneyline");
+    url.searchParams.set("closed", "true");
+    url.searchParams.set("order", "closedTime");
+    url.searchParams.set("ascending", "false");
+    url.searchParams.set("limit", String(MONEYLINE_PAGE_LIMIT));
+    const page = await this.getJson(url, GammaClosedMoneylinePageSchema, params.signal);
+    return {
+      markets: translateClosedMoneylines(page),
+      marketsReturned: page.length,
+      pageSaturated: page.length >= MONEYLINE_PAGE_LIMIT,
     };
   }
 

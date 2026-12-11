@@ -444,20 +444,51 @@ const LateSettleConfigSchema = z
 	.strict()
 	.refine((c) => c.askMin <= c.askMax);
 
-function lateSettleInputParser(
-	value: unknown,
-): ParseResult<LateSettleAlgorithmInput> {
-	if (!value || typeof value !== "object") return { success: false };
-	const candidate = value as Partial<LateSettleAlgorithmInput>;
-	if (
-		typeof candidate.nowMs !== "number" ||
-		!Number.isFinite(candidate.nowMs) ||
-		!Array.isArray(candidate.candidates)
-	) {
-		return { success: false };
-	}
-	return { success: true, data: value as LateSettleAlgorithmInput };
-}
+const finiteNumber = z.number().finite();
+const nullableFinite = finiteNumber.nullable();
+
+const LateSettleResultFactSchema = z
+	.object({
+		sourceId: z.string().min(1),
+		sourceUri: z.string().min(1),
+		eventId: z.string(),
+		gameId: z.string(),
+		winnerTokenId: z.string(),
+		status: z.literal("final"),
+		pendingReview: z.boolean().nullable(),
+		publishedAtMs: finiteNumber,
+		observedAtMs: finiteNumber,
+	})
+	.strict();
+
+/** Strict: a malformed input fails parsing (→ blocked), never throws in the planner. */
+const LateSettleInputSchema = z
+	.object({
+		nowMs: finiteNumber,
+		candidates: z.array(
+			z
+				.object({
+					conditionId: z.string(),
+					slug: z.string(),
+					// Empty when no fact maps a token; the planner refuses the row.
+					winningTokenId: z.string(),
+					losingTokenId: z.string(),
+					bestAsk: nullableFinite,
+					opportunityDepthShares: nullableFinite,
+					tickSize: nullableFinite,
+					minOrderShares: nullableFinite,
+					makerFeePerShare: nullableFinite,
+					bookObservedAtMs: nullableFinite,
+					resultFact: LateSettleResultFactSchema.nullable(),
+				})
+				.strict(),
+		),
+	})
+	.strict();
+
+const lateSettleInputParser = schemaParser(
+	LateSettleInputSchema as z.ZodType<LateSettleAlgorithmInput>,
+);
 
 function lateSettleDecision(
 	input: LateSettleAlgorithmInput,
