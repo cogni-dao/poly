@@ -115,6 +115,7 @@ export function startLateSettleJob(
 	const memory = createLateSettleMemory();
 	let running: Promise<void> | null = null;
 	let stopped = false;
+	let tickAbort: AbortController | null = null;
 
 	log.info(
 		{
@@ -132,6 +133,7 @@ export function startLateSettleJob(
 
 	async function tickBody(): Promise<void> {
 		const deadline = new AbortController();
+		tickAbort = deadline;
 		const timer = setTimeout(() => deadline.abort(), LATE_SETTLE_TICK_DEADLINE_MS);
 		try {
 			await runLateSettleTick({ ...deps, now, memory, signal: deadline.signal });
@@ -164,6 +166,8 @@ export function startLateSettleJob(
 		stopping ??= (async () => {
 			stopped = true;
 			clearInterval(handle);
+			// STOP_WINS — the running tick places nothing after this point.
+			tickAbort?.abort();
 			if (running) {
 				let timer: ReturnType<typeof setTimeout> | undefined;
 				await Promise.race([

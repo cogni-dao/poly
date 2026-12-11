@@ -360,6 +360,20 @@ describe("runLateSettleTick", () => {
 		expect(r.cancelled).toBe(2);
 	});
 
+	it("places nothing once the tick's signal is aborted (stop wins)", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const abort = new AbortController();
+		abort.abort();
+		const r = await runLateSettleTick({
+			...deps(c, ledger, v),
+			signal: abort.signal,
+		});
+		expect(r.placed).toBe(0);
+		expect(v.placed).toHaveLength(0);
+	});
+
 	it("skips the level that would cross a visible ask", async () => {
 		const { c } = client(() => [candidate()], 0.995);
 		const v = venue();

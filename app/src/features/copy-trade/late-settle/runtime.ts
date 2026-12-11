@@ -745,6 +745,8 @@ async function placeLevel(
 		lineage,
 		input_snapshot: evaluation.inputSnapshot,
 	};
+	// STOP_WINS — a tick that outlives stop() or its deadline places nothing.
+	if (deps.signal?.aborted) return "refused";
 	let mode: LedgerMode;
 	try {
 		const claim = await deps.ledger.claimPending({
@@ -776,6 +778,17 @@ async function placeLevel(
 	}
 	try {
 		const venue = await deps.venueFor(mode);
+		if (deps.signal?.aborted) {
+			// No venue call happened: the row is a known non-order.
+			await deps.ledger
+				.markError({ client_order_id: clientOrderId, error: "tick_aborted" })
+				.catch(() => undefined);
+			log.info(
+				{ event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED, ...common, reason: "tick_aborted" },
+				"late-settle placement skipped: tick aborted or job stopped",
+			);
+			return "refused";
+		}
 		const receipt = await withDeadline(venue.placeBuy(intent), "placeBuy");
 		try {
 			await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
