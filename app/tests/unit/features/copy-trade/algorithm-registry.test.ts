@@ -177,14 +177,15 @@ function positionGapInput(): PositionGapBookInputV1 {
 
 function lateSettleConfig() {
 	return {
-		askMin: 0.95,
-		askMax: 0.995,
-		marginPerShare: 0.005,
+		levels: [0.99, 0.995],
+		marginPerShare: 0.002,
 		perMarketFraction: 0.1,
 		allocatedCashUsdc: 100,
 		resultMaxAgeSec: 60,
 		bookMaxAgeSec: 5,
-		tailStopRate: null,
+		maxFinalAgeSec: 300,
+		tailStopRate: 0.005,
+		pricingLossRate: 0.001,
 		forecastResolutionHours: 2,
 		forecastProvenance: "fixture",
 	};
@@ -220,7 +221,12 @@ function evaluate(id: PolyAlgorithmId) {
 				: id === "poly.market-maker.two-sided"
 					? marketMakerInput()
 					: id === "poly.late-settle"
-						? { nowMs: NOW, candidates: [] }
+						? {
+								nowMs: NOW,
+								candidates: [],
+								committedCashUsdc: 0,
+								tailHistory: { entered: 0, toZero: 0 },
+							}
 						: fillInput(),
 		config: familyConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,

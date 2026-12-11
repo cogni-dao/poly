@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/copy-trade/late-settle/runtime`
+ * Purpose: One late-settle trading tick for one assigned tenant
+ *   (task.1791071063): trigger read → official finals → book reads for NEW
+ *   finals only → registry evaluation → ledger-first post-only maker BUYs, plus
+ *   fill observation and cancellation of owned bids whose market closed, stopped
+ *   accepting orders, resolved, or changed winner.
+ * Scope: Feature logic behind injected ports (trigger client, ledger, venue,
+ *   logger, clock). No env, no DB client, no container.
+ * Invariants:
+ *   - REGISTRY_IS_THE_ONLY_PLANNER_SEAM — `evaluateAlgorithm(poly.late-settle)`.
+ *   - INSERT_BEFORE_PLACE — `claimPending` commits the ledger row before the
+ *     venue call; only the insert winner dispatches. The venue call runs the
+ *     tenant executor's `authorizeIntent` (grant caps) before signing.
+ *   - ONE_PLACEMENT_PER_LEVEL — fill_id `late-settle:<eventId>:<conditionId>:<level>`
+ *     under a per-level target id; the ledger PK makes a duplicate tick a no-op.
+ *   - POST_ONLY — intents carry `placement: "limit"`, `post_only: true`; never
+ *     `allow_taker`, never FOK.
+ *   - BOOKS_ONLY_FOR_NEW_FINALS — a book is read only for a final with an
+ *     unplaced level inside `maxFinalAgeSec`; ≤MAX_BOOK_READS per tick.
+ *   - UNKNOWN_KEEPS_BIDS — an owned bid is cancelled only on a positive
+ *     observation (closed, not accepting, UMA resolved, winner changed). An
+ *     unread event never cancels.
+ *   - CANCEL_CONFIRMED — a cancel frees cash only after the venue reports the
+ *     order canceled (or not found); else the row stays open and retries.
+ *   - UNKNOWN_IS_UNAVAILABLE — an unreadable ledger blocks the tenant's tick.
+ * Side-effects: IO through the injected ports; logs.
+ * Links: https://poly.cognidao.org/knowledge/late-settle-algorithm, story.5038,
+ *   task.1791071063
+ * @public
+ */
+
+import type {
+	GetOrderResult,
+	LoggerPort,
+	OrderIntent,
+	OrderReceipt,
+} from "@cogni/poly-market-provider";
+import { clientOrderIdFor } from "@cogni/poly-market-provider";
+import type {
+	ClobBookTop,
+	SportsMoneylineCandidate,
+} from "@cogni/poly-market-provider/adapters/polymarket";
+import type {
+	LedgerMode,
+	LedgerRow,
+	TenantScopedInsertPendingInput,
+	TenantScopedRecordDecisionInput,
+} from "@/features/trading";
+import { EVENT_NAMES } from "@/shared/observability/events";
+import { lateSettleTargetId } from "@/shared/util/poly-target-id";
+import {
+	type AlgorithmLineage,
+	ALGORITHM_DEFINITIONS,
+	evaluateAlgorithm,
+} from "../algorithm-registry";
+import {
+	type LateSettleCandidate,
+	type LateSettleConfig,
+	type LateSettlePlan,
+	type LateSettleRow,
+	levelKey,
+} from "./plan";
+
+export const LATE_SETTLE_LOOKBACK_MS = 12 * 60 * 60 * 1000;
+export const MAX_BOOK_READS = 10;
+export const MAX_EVENT_READS = 20;
+const ROW_LIST_LIMIT = 500;
+
+/** One in-code assignment: tenant, owner and immutable config. */
+export interface LateSettleAssignment {
+	readonly assignmentId: string;
+	readonly billingAccountId: string;
+	readonly createdByUserId: string;
+	readonly config: LateSettleConfig;
+}
+
+export interface MoneylineEventRow {
+	readonly eventId: string;
+	readonly eventSlug: string;
+	readonly ended: boolean;
+	readonly live: boolean;
+}
+
+/** Port: the provider's trigger, event and book reads. */
+export interface LateSettleTriggerClient {
+	listMoneylineEvents(params: {
+		endDateMin: Date;
+		endDateMax: Date;
+		signal?: AbortSignal;
+	}): Promise<{
+		events: readonly MoneylineEventRow[];
+		marketsReturned: number;
+		pageSaturated: boolean;
+	}>;
+	readSportsEvents(params: {
+		eventIds: readonly string[];
+		observedAtMs: () => number;
+		signal?: AbortSignal;
+	}): Promise<readonly SportsMoneylineCandidate[]>;
+	getBookTop(
+		tokenId: string,
+		observedAtMs: () => number,
+		signal?: AbortSignal,
+	): Promise<ClobBookTop>;
+}
+
+/** Port: the tenant's order ledger, closed over the assignment's tenant. */
+export interface LateSettleLedgerPort {
+	listRows(targetId: string, limit: number): Promise<readonly LedgerRow[]>;
+	claimPending(
+		input: TenantScopedInsertPendingInput,
+	): Promise<{ inserted: boolean; mode: LedgerMode }>;
+	markOrderId(params: {
+		client_order_id: string;
+		receipt: OrderReceipt;
+	}): Promise<void>;
+	markError(params: { client_order_id: string; error: string }): Promise<void>;
+	markCanceled(params: { client_order_id: string }): Promise<void>;
+	recordDecision(input: TenantScopedRecordDecisionInput): Promise<void>;
+}
+
+/** Port: the tenant's venue for one durable mode (executor → authorizeIntent → venue). */
+export interface LateSettleVenuePort {
+	placeBuy(intent: OrderIntent): Promise<OrderReceipt>;
+	cancelOrder(orderId: string): Promise<void>;
+	getOrder(orderId: string): Promise<GetOrderResult>;
+}
+
+/** Process memory across ticks (lost on restart; the ledger is the truth). */
+export interface LateSettleMemory {
+	/** Ended events already evaluated: never re-read unless a bid is owned. */
+	readonly processedEvents: Set<string>;
+	/** client_order_id → last logged fill state, so `.filled` logs once per change. */
+	readonly fillsLogged: Map<string, string>;
+}
+
+export function createLateSettleMemory(): LateSettleMemory {
+	return { processedEvents: new Set(), fillsLogged: new Map() };
+}
+
+export interface LateSettleTickDeps {
+	readonly assignment: LateSettleAssignment;
+	readonly client: LateSettleTriggerClient;
+	readonly ledger: LateSettleLedgerPort;
+	readonly venueFor: (mode: LedgerMode) => Promise<LateSettleVenuePort>;
+	readonly logger: LoggerPort;
+	readonly implementationRevision: string;
+	readonly now: () => number;
+	readonly memory: LateSettleMemory;
+	readonly signal?: AbortSignal;
+}
+
+export interface LateSettleTickResult {
+	readonly placed: number;
+	readonly refused: number;
+	readonly cancelled: number;
+	readonly fillsObserved: number;
+	readonly plan: LateSettlePlan | null;
+}
+
+const OPEN_STATUSES = new Set(["pending", "open", "partial"]);
+const TERMINAL_LIFECYCLE = new Set([
+	"redeemed",
+	"loser",
+	"closed",
+	"dust",
+	"abandoned",
+]);
+const RESOLVED_LIFECYCLE = new Set([
+	"winner",
+	"redeem_pending",
+	"redeemed",
+	"loser",
+]);
+
+export function lateSettleFillId(
+	eventId: string,
+	conditionId: string,
+	level: number,
+): string {
+	return `late-settle:${eventId}:${conditionId}:${levelKey(level)}`;
+}
+
+/** Inverse of `lateSettleFillId`; null for a foreign shape. */
+export function parseLateSettleFillId(
+	fillId: string,
+): { eventId: string; conditionId: string; level: number } | null {
+	const m = /^late-settle:([^:]+):([^:]+):(\d+\.\d+)$/.exec(fillId);
+	if (!m) return null;
+	return {
+		eventId: m[1] as string,
+		conditionId: m[2] as string,
+		level: Number(m[3]),
+	};
+}
+
+function numAttr(row: LedgerRow, key: string): number | null {
+	const v = row.attributes?.[key];
+	const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+	return Number.isFinite(n) ? n : null;
+}
+
+function strAttr(row: LedgerRow, key: string): string | null {
+	const v = row.attributes?.[key];
+	return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+/** Cash a row still commits: reserved while open, held until resolution. */
+export function rowCommittedUsdc(row: LedgerRow): number {
+	if (row.position_lifecycle && TERMINAL_LIFECYCLE.has(row.position_lifecycle))
+		return 0;
+	if (row.attributes?.closed_at) return 0;
+	const intent = numAttr(row, "size_usdc") ?? 0;
+	if (OPEN_STATUSES.has(row.status) || row.status === "filled") return intent;
+	if (row.status === "canceled") return numAttr(row, "filled_size_usdc") ?? 0;
+	return 0;
+}
+
+export interface OwnedBid {
+	readonly row: LedgerRow;
+	readonly eventId: string;
+	readonly conditionId: string;
+	readonly tokenId: string | null;
+	readonly level: number;
+}
+
+/** Pure: what the ledger says about this tenant's late-settle book. */
+export function summarizeLateSettleRows(rows: readonly LedgerRow[]): {
+	committedUsdc: number;
+	placed: Map<string, number[]>;
+	heldByCondition: Map<string, number>;
+	openBids: OwnedBid[];
+	tail: { entered: number; toZero: number };
+	filledNotionalUsdc: number;
+} {
+	const placed = new Map<string, number[]>();
+	const heldByCondition = new Map<string, number>();
+	const openBids: OwnedBid[] = [];
+	const resolved = new Map<string, boolean>();
+	let committedUsdc = 0;
+	let filledNotionalUsdc = 0;
+	for (const row of rows) {
+		const id = parseLateSettleFillId(row.fill_id);
+		if (!id) continue;
+		placed.set(id.conditionId, [...(placed.get(id.conditionId) ?? []), id.level]);
+		const committed = rowCommittedUsdc(row);
+		committedUsdc += committed;
+		heldByCondition.set(
+			id.conditionId,
+			(heldByCondition.get(id.conditionId) ?? 0) + committed,
+		);
+		filledNotionalUsdc += numAttr(row, "filled_size_usdc") ?? 0;
+		if (
+			OPEN_STATUSES.has(row.status) &&
+			row.order_id &&
+			!row.attributes?.closed_at
+		) {
+			openBids.push({
+				row,
+				eventId: id.eventId,
+				conditionId: id.conditionId,
+				tokenId: strAttr(row, "token_id"),
+				level: id.level,
+			});
+		}
+		if (row.position_lifecycle && RESOLVED_LIFECYCLE.has(row.position_lifecycle)) {
+			const zero = row.position_lifecycle === "loser";
+			resolved.set(id.conditionId, (resolved.get(id.conditionId) ?? false) || zero);
+		}
+	}
+	const tail = {
+		entered: resolved.size,
+		toZero: [...resolved.values()].filter(Boolean).length,
+	};
+	return {
+		committedUsdc: Number(committedUsdc.toFixed(6)),
+		placed,
+		heldByCondition,
+		openBids,
+		tail,
+		filledNotionalUsdc: Number(filledNotionalUsdc.toFixed(6)),
+	};
+}
+
+/**
+ * Pure: why an owned bid must be cancelled, or null to keep it. Only a positive
+ * observation cancels (UNKNOWN_KEEPS_BIDS).
+ */
+export function cancelReasonFor(
+	bid: OwnedBid,
+	observed: SportsMoneylineCandidate | undefined,
+): string | null {
+	if (!observed) return null;
+	if (observed.refusal === "market_closed") return "market_closed";
+	if (observed.refusal === "not_accepting_orders") return "not_accepting_orders";
+	if ((observed.umaResolutionStatus ?? "").toLowerCase() === "resolved")
+		return "uma_resolved";
+	if (observed.fact === null) {
+		// The event was read and no longer maps a final (score/period change,
+		// draw, mapping refusal): the winner mapping changed.
+		return observed.refusal === "event_not_read" ? null : "winner_mapping_changed";
+	}
+	if (bid.tokenId !== null && observed.fact.winnerTokenId !== bid.tokenId)
+		return "winner_mapping_changed";
+	if (observed.fact.pendingReview === true) return "under_review";
+	return null;
+}
+
+function toPlannerCandidate(
+	c: SportsMoneylineCandidate,
+	book: ClobBookTop | undefined,
+	placedLevels: readonly number[],
+	heldCostUsdc: number,
+): LateSettleCandidate {
+	return {
+		conditionId: c.conditionId,
+		slug: c.eventSlug,
+		winningTokenId: c.winningTokenId ?? "",
+		losingTokenId: c.losingTokenId ?? "",
+		bestAsk: book?.bestAsk ?? null,
+		tickSize: book?.tickSize ?? c.tickSize,
+		minOrderShares: book?.minOrderShares ?? c.minOrderShares,
+		makerFeePerShare: c.makerFeePerShare,
+		bookObservedAtMs: book?.observedAtMs ?? null,
+		placedLevels,
+		heldCostUsdc: Number(heldCostUsdc.toFixed(6)),
+		resultFact: c.fact
+			? {
+					sourceId: c.fact.sourceId,
+					sourceUri: c.fact.sourceUri,
+					eventId: c.fact.eventId,
+					gameId: c.fact.gameId,
+					winnerTokenId: c.fact.winnerTokenId,
+					status: c.fact.status,
+					pendingReview: c.fact.pendingReview,
+					publishedAtMs: c.fact.publishedAtMs,
+					observedAtMs: c.fact.observedAtMs,
+				}
+			: null,
+	};
+}
+
+function errorDetail(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+/** Known no-order venue outcomes: the order never reached the book. */
+function knownNoOrder(err: unknown): boolean {
+	if (!(err instanceof Error)) return false;
+	const name = err.name;
+	return (
+		name === "ClobRejectionError" ||
+		name === "PolyTradeExecutorError" ||
+		/insufficient|below market floor|invalid price|not_authorized|cap_exceeded|no_active_grant|post.?only|cross/i.test(
+			err.message,
+		)
+	);
+}
+
+/** One trading tick for one assignment. Throws only on an unreadable ledger. */
+export async function runLateSettleTick(
+	deps: LateSettleTickDeps,
+): Promise<LateSettleTickResult> {
+	const { assignment, now, memory } = deps;
+	const started = now();
+	const log = deps.logger.child({
+		component: "late-settle",
+		billing_account_id: assignment.billingAccountId,
+		assignment_id: assignment.assignmentId,
+	});
+	const config = assignment.config;
+	const levelTargets = config.levels.map((l) => lateSettleTargetId(levelKey(l)));
+	const rows = (
+		await Promise.all(
+			levelTargets.map((t) => deps.ledger.listRows(t, ROW_LIST_LIMIT)),
+		)
+	).flat();
+	const book0 = summarizeLateSettleRows(rows);
+
+	// Fill observation: one `.filled` line per state change of an owned row.
+	let fillsObserved = 0;
+	for (const row of rows) {
+		const id = parseLateSettleFillId(row.fill_id);
+		if (!id) continue;
+		const filledUsdc = numAttr(row, "filled_size_usdc") ?? 0;
+		if (!(row.status === "filled" || row.status === "partial" || filledUsdc > 0))
+			continue;
+		const state = `${row.status}:${filledUsdc}`;
+		if (memory.fillsLogged.get(row.client_order_id) === state) continue;
+		memory.fillsLogged.set(row.client_order_id, state);
+		fillsObserved += 1;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_FILLED,
+				condition_id: id.conditionId,
+				event_id: id.eventId,
+				level: id.level,
+				client_order_id: row.client_order_id,
+				order_id: row.order_id,
+				status: row.status,
+				filled_size_usdc: filledUsdc,
+				mode: row.mode,
+				// Upper bound: post time → the tick that first saw the fill.
+				fill_latency_ms: now() - row.created_at.getTime(),
+			},
+			"late-settle fill observed",
+		);
+	}
+
+	// Trigger read: which games ended, which are live.
+	const page = await deps.client.listMoneylineEvents({
+		endDateMin: new Date(started - LATE_SETTLE_LOOKBACK_MS),
+		endDateMax: new Date(started),
+		...(deps.signal ? { signal: deps.signal } : {}),
+	});
+	const liveEvents = page.events.filter((e) => e.live && !e.ended).length;
+	const newEnded = page.events
+		.filter((e) => e.ended && !memory.processedEvents.has(e.eventId))
+		.map((e) => e.eventId);
+	const ownedEvents = [...new Set(book0.openBids.map((b) => b.eventId))];
+	const readIds = [...new Set([...ownedEvents, ...newEnded])].slice(
+		0,
+		MAX_EVENT_READS,
+	);
+	const observed =
+		readIds.length === 0
+			? []
+			: await deps.client.readSportsEvents({
+					eventIds: readIds,
+					observedAtMs: now,
+					...(deps.signal ? { signal: deps.signal } : {}),
+				});
+	const byCondition = new Map(observed.map((c) => [c.conditionId, c]));
+
+	// Cancels first: they free cash for this tick's plan once confirmed.
+	let cancelled = 0;
+	for (const bid of book0.openBids) {
+		const reason = cancelReasonFor(bid, byCondition.get(bid.conditionId));
+		if (reason === null || !bid.row.order_id) continue;
+		const outcome = await cancelOwnedBid(deps, bid, reason, log);
+		if (outcome) cancelled += 1;
+	}
+
+	// Plan only on new finals with an unplaced level inside the age window.
+	const placedFor = (conditionId: string) => book0.placed.get(conditionId) ?? [];
+	const nowForAge = now();
+	const fresh = observed.filter((c) => {
+		if (c.fact === null || !c.winningTokenId) return false;
+		if ((nowForAge - c.fact.publishedAtMs) / 1000 > config.maxFinalAgeSec)
+			return false;
+		const placed = placedFor(c.conditionId);
+		return config.levels.some(
+			(l) => !placed.some((p) => levelKey(p) === levelKey(l)),
+		);
+	});
+	const books = new Map<string, ClobBookTop>();
+	let bookErrors = 0;
+	for (const c of fresh.slice(0, MAX_BOOK_READS)) {
+		const tokenId = c.winningTokenId as string;
+		if (books.has(tokenId)) continue;
+		try {
+			books.set(
+				tokenId,
+				await deps.client.getBookTop(tokenId, now, deps.signal),
+			);
+		} catch {
+			bookErrors += 1;
+		}
+	}
+	// Re-read the ledger summary after cancels so freed cash counts.
+	const book1 =
+		cancelled > 0
+			? summarizeLateSettleRows(
+					(
+						await Promise.all(
+							levelTargets.map((t) => deps.ledger.listRows(t, ROW_LIST_LIMIT)),
+						)
+					).flat(),
+				)
+			: book0;
+	const finals = observed.filter((c) => c.fact !== null);
+	const nowMs = now();
+	const evaluation = evaluateAlgorithm({
+		definition: ALGORITHM_DEFINITIONS["poly.late-settle"],
+		input: {
+			nowMs,
+			committedCashUsdc: book1.committedUsdc,
+			tailHistory: book1.tail,
+			candidates: fresh.map((c) =>
+				toPlannerCandidate(
+					c,
+					books.get(c.winningTokenId as string),
+					book1.placed.get(c.conditionId) ?? [],
+					book1.heldByCondition.get(c.conditionId) ?? 0,
+				),
+			),
+		},
+		config,
+		implementationRevision: deps.implementationRevision,
+		assignmentId: assignment.assignmentId,
+		correlationId: `late-settle:${assignment.billingAccountId}:${nowMs}`,
+	});
+	const plan = (evaluation.decision.diagnostics.source_plan ??
+		null) as LateSettlePlan | null;
+	const byConditionFresh = new Map(fresh.map((c) => [c.conditionId, c]));
+
+	let placed = 0;
+	let refused = 0;
+	for (const r of plan?.rows ?? []) {
+		const source = byConditionFresh.get(r.conditionId);
+		if (!source?.fact) continue;
+		if (r.reason !== "allocated") {
+			// Market-level "already placed" is bookkeeping, not a refusal.
+			if (r.detail === "already_placed") continue;
+			refused += 1;
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+					...evaluation.lineage,
+					condition_id: r.conditionId,
+					event_slug: r.slug,
+					token_id: r.tokenId,
+					level: r.level,
+					reason: r.reason,
+					detail: r.detail,
+					ask: r.ask,
+					final_latency_ms: nowMs - source.fact.publishedAtMs,
+					uma_resolution_status: source.umaResolutionStatus,
+					result_score: source.fact.score,
+				},
+				"late-settle level refused",
+			);
+			continue;
+		}
+		const ok = await placeLevel(deps, r, source, evaluation, nowMs, log);
+		if (ok === "placed") placed += 1;
+		else if (ok === "refused") refused += 1;
+	}
+	// Ended events are processed once evaluated; owned ones stay watched via bids.
+	for (const id of newEnded.slice(0, MAX_EVENT_READS)) {
+		memory.processedEvents.add(id);
+	}
+
+	log.info(
+		{
+			event: EVENT_NAMES.POLY_LATE_SETTLE_TICK,
+			...evaluation.lineage,
+			events_returned: page.marketsReturned,
+			page_saturated: page.pageSaturated,
+			live_events: liveEvents,
+			new_ended_events: newEnded.length,
+			events_read: readIds.length,
+			official_finals: finals.length,
+			fresh_finals: fresh.length,
+			book_reads: books.size,
+			book_errors: bookErrors,
+			placed,
+			refused,
+			cancelled,
+			fills_observed: fillsObserved,
+			open_bids: book1.openBids.length,
+			posted_total: rows.filter((r) => r.order_id).length,
+			filled_total: rows.filter(
+				(r) =>
+					r.status === "filled" ||
+					r.status === "partial" ||
+					(numAttr(r, "filled_size_usdc") ?? 0) > 0,
+			).length,
+			cancelled_total: rows.filter((r) => r.status === "canceled").length,
+			filled_notional_usdc: book1.filledNotionalUsdc,
+			committed_usdc: book1.committedUsdc,
+			allocated_cash_usdc: config.allocatedCashUsdc,
+			tail_entered: book1.tail.entered,
+			tail_to_zero: book1.tail.toZero,
+			reasons: plan?.reasonCounts ?? null,
+			decision_status: evaluation.decision.status,
+			decision_reason: evaluation.decision.reason,
+			duration_ms: now() - started,
+		},
+		"late-settle tick",
+	);
+	return { placed, refused, cancelled, fillsObserved, plan };
+}
+
+async function placeLevel(
+	deps: LateSettleTickDeps,
+	r: LateSettleRow,
+	source: SportsMoneylineCandidate,
+	evaluation: ReturnType<typeof evaluateAlgorithm>,
+	nowMs: number,
+	log: LoggerPort,
+): Promise<"placed" | "refused" | "duplicate"> {
+	const { assignment } = deps;
+	const fact = source.fact;
+	if (!fact || r.level === null || r.notionalUsdc === null) return "refused";
+	const targetId = lateSettleTargetId(levelKey(r.level));
+	const fillId = lateSettleFillId(fact.eventId, r.conditionId, r.level);
+	const clientOrderId = clientOrderIdFor(
+		assignment.billingAccountId,
+		targetId,
+		fillId,
+	);
+	const lineage: AlgorithmLineage = {
+		...evaluation.lineage,
+		correlation_id: clientOrderId,
+	};
+	const intent: OrderIntent = {
+		provider: "polymarket",
+		market_id: `prediction-market:polymarket:${r.conditionId}`,
+		outcome: fact.winnerName,
+		side: "BUY",
+		size_usdc: r.notionalUsdc,
+		limit_price: r.level,
+		client_order_id: clientOrderId,
+		attributes: {
+			token_id: r.tokenId,
+			condition_id: r.conditionId,
+			event_slug: source.eventSlug,
+			title: source.question,
+			orderType: "GTC",
+			placement: "limit",
+			post_only: true,
+			// #443 ledger vocabulary: the ladder level of this order.
+			quote_level: levelKey(r.level),
+			position_branch: "late_settle",
+			...lineage,
+		},
+	};
+	const finalLatencyMs = nowMs - fact.publishedAtMs;
+	const common = {
+		...lineage,
+		condition_id: r.conditionId,
+		event_id: fact.eventId,
+		event_slug: source.eventSlug,
+		token_id: r.tokenId,
+		level: r.level,
+		size_usdc: r.notionalUsdc,
+		shares: r.shares,
+		client_order_id: clientOrderId,
+		final_latency_ms: finalLatencyMs,
+		uma_resolution_status: source.umaResolutionStatus,
+		result_score: fact.score,
+		result_winner: fact.winnerName,
+		result_finished_at: new Date(fact.publishedAtMs).toISOString(),
+	};
+	log.info(
+		{ event: EVENT_NAMES.POLY_LATE_SETTLE_DECISION, phase: "intent", ...common },
+		"late-settle placement intent",
+	);
+	const decisionBase = {
+		target_id: targetId,
+		fill_id: fillId,
+		intent: { ...intent.attributes, ...common, side: "BUY", limit_price: r.level },
+		decided_at: new Date(nowMs),
+		lineage,
+		input_snapshot: evaluation.inputSnapshot,
+	};
+	let mode: LedgerMode;
+	try {
+		const claim = await deps.ledger.claimPending({
+			target_id: targetId,
+			fill_id: fillId,
+			observed_at: new Date(fact.observedAtMs),
+			intent,
+			input_snapshot: evaluation.inputSnapshot,
+		});
+		// ONE_PLACEMENT_PER_LEVEL — the PK already holds this level.
+		if (!claim.inserted) return "duplicate";
+		mode = claim.mode;
+	} catch (err: unknown) {
+		// The one-open-per-(account, level target, market, token) index already
+		// holds this level: already placed, a no-op.
+		if (err instanceof Error && err.name === "AlreadyRestingError") {
+			return "duplicate";
+		}
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+				...common,
+				reason: "pending_insert_failed",
+				detail: errorDetail(err),
+			},
+			"late-settle placement refused before the venue",
+		);
+		return "refused";
+	}
+	try {
+		const venue = await deps.venueFor(mode);
+		const receipt = await venue.placeBuy(intent);
+		await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
+		await deps.ledger.recordDecision({
+			...decisionBase,
+			outcome: "placed",
+			reason: "allocated",
+			receipt: {
+				order_id: receipt.order_id,
+				client_order_id: receipt.client_order_id,
+				status: receipt.status,
+				filled_size_usdc: receipt.filled_size_usdc,
+				submitted_at: receipt.submitted_at,
+			},
+			mode_override: mode,
+		});
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_PLACED,
+				...common,
+				mode,
+				order_id: receipt.order_id,
+				order_status: receipt.status,
+				filled_size_usdc: receipt.filled_size_usdc,
+				placed_latency_ms: deps.now() - fact.publishedAtMs,
+			},
+			"late-settle bid placed",
+		);
+		return "placed";
+	} catch (err: unknown) {
+		const detail = errorDetail(err);
+		const noOrder = knownNoOrder(err);
+		if (noOrder) {
+			await deps.ledger
+				.markError({ client_order_id: clientOrderId, error: detail })
+				.catch(() => {});
+		}
+		await deps.ledger
+			.recordDecision({
+				...decisionBase,
+				outcome: "error",
+				reason: noOrder ? "placement_failed" : "placement_ambiguous",
+				receipt: null,
+				mode_override: mode,
+			})
+			.catch(() => {});
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+				...common,
+				mode,
+				reason: noOrder ? "placement_failed" : "placement_ambiguous",
+				detail,
+			},
+			"late-settle placement refused by the venue",
+		);
+		return "refused";
+	}
+}
+
+/** Cancel one owned bid and confirm it before the ledger frees its cash. */
+export async function cancelOwnedBid(
+	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger">,
+	bid: OwnedBid,
+	reason: string,
+	log: LoggerPort,
+): Promise<boolean> {
+	const orderId = bid.row.order_id;
+	if (!orderId) return false;
+	try {
+		const venue = await deps.venueFor(bid.row.mode);
+		await venue.cancelOrder(orderId);
+		const after = await venue.getOrder(orderId);
+		const confirmed =
+			("status" in after && after.status === "not_found") ||
+			("found" in after && after.found.status === "canceled");
+		if (!confirmed) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
+					phase: "unconfirmed",
+					condition_id: bid.conditionId,
+					level: bid.level,
+					order_id: orderId,
+					reason,
+					observed_status: "found" in after ? after.found.status : null,
+				},
+				"late-settle cancel not confirmed; bid stays committed",
+			);
+			return false;
+		}
+		if ("found" in after && after.found.filled_size_usdc > 0) {
+			await deps.ledger.markOrderId({
+				client_order_id: bid.row.client_order_id,
+				receipt: after.found,
+			});
+		}
+		await deps.ledger.markCanceled({ client_order_id: bid.row.client_order_id });
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
+				phase: "confirmed",
+				condition_id: bid.conditionId,
+				event_id: bid.eventId,
+				level: bid.level,
+				order_id: orderId,
+				client_order_id: bid.row.client_order_id,
+				reason,
+				filled_size_usdc:
+					"found" in after ? after.found.filled_size_usdc : null,
+			},
+			"late-settle bid cancelled",
+		);
+		return true;
+	} catch (err: unknown) {
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
+				phase: "error",
+				condition_id: bid.conditionId,
+				level: bid.level,
+				order_id: orderId,
+				reason,
+				detail: errorDetail(err),
+			},
+			"late-settle cancel failed; retried next tick",
+		);
+		return false;
+	}
+}
+
+/** STOP_CANCELS_EVERYTHING — cancel every owned open bid of the assignment. */
+export async function cancelAllLateSettleBids(
+	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger" | "assignment" | "logger">,
+): Promise<number> {
+	const rows = (
+		await Promise.all(
+			deps.assignment.config.levels.map((l) =>
+				deps.ledger.listRows(lateSettleTargetId(levelKey(l)), ROW_LIST_LIMIT),
+			),
+		)
+	).flat();
+	const { openBids } = summarizeLateSettleRows(rows);
+	let n = 0;
+	for (const bid of openBids) {
+		if (await cancelOwnedBid(deps, bid, "stopped", deps.logger)) n += 1;
+	}
+	return n;
+}

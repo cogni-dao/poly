@@ -207,6 +207,13 @@ export const EVENT_NAMES = {
 	// UMA wait (task.1791071067), info: one line per closed moneyline newer than the in-memory
 	// closedTime high-water mark (finished_at, closed_at, wait_minutes, uma_end_date, series_slug).
 	POLY_LATE_SETTLE_RESOLUTION: "poly.late_settle.resolution",
+	// task.1791071063 — late-settle trading runtime (assignment-gated, live).
+	POLY_LATE_SETTLE_PLACED: "poly.late_settle.placed",
+	POLY_LATE_SETTLE_REFUSED: "poly.late_settle.refused",
+	POLY_LATE_SETTLE_FILLED: "poly.late_settle.filled",
+	POLY_LATE_SETTLE_CANCELLED: "poly.late_settle.cancelled",
+	POLY_LATE_SETTLE_TICK: "poly.late_settle.tick",
+	POLY_LATE_SETTLE_JOB: "poly.late_settle.job",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 

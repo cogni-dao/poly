@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `tests/unit/features/copy-trade/late-settle-runtime`
+ * Purpose: The late-settle trading tick against in-memory ports
+ *   (task.1791071063): ledger-first post-only placement, duplicate-tick
+ *   idempotency, no-assignment no-op, book-only refusal and cancel on close.
+ * Side-effects: none
+ * Links: task.1791071063, story.5038
+ * @internal
+ */
+
+import type {
+	OrderIntent,
+	OrderReceipt,
+} from "@cogni/poly-market-provider";
+import type {
+	ClobBookTop,
+	SportsMoneylineCandidate,
+} from "@cogni/poly-market-provider/adapters/polymarket";
+import { describe, expect, it } from "vitest";
+import {
+	LATE_SETTLE_LANE_ASSIGNMENTS,
+	resolveLateSettleLane,
+} from "@/bootstrap/jobs/late-settle.job";
+import {
+	createLateSettleMemory,
+	type LateSettleLedgerPort,
+	type LateSettleTriggerClient,
+	runLateSettleTick,
+} from "@/features/copy-trade/late-settle/runtime";
+import type { LedgerRow } from "@/features/trading";
+
+const NOW = 1_800_000_000_000;
+const ACCOUNT = "acct-1";
+
+function logger() {
+	const lines: Record<string, unknown>[] = [];
+	const l = {
+		lines,
+		info: (o: Record<string, unknown>) => lines.push(o),
+		warn: (o: Record<string, unknown>) => lines.push(o),
+		error: (o: Record<string, unknown>) => lines.push(o),
+		debug: () => {},
+		child: () => l,
+	};
+	return l;
+}
+
+function candidate(
+	overrides: Partial<SportsMoneylineCandidate> = {},
+): SportsMoneylineCandidate {
+	return {
+		eventSlug: "nba-a-b",
+		conditionId: "0xcond",
+		question: "A vs B",
+		winningTokenId: "111",
+		losingTokenId: "222",
+		tickSize: 0.001,
+		minOrderShares: 5,
+		makerFeePerShare: 0,
+		umaResolutionStatus: null,
+		refusal: null,
+		fact: {
+			sourceId: "polymarket-gamma-sports-events",
+			sourceUri: "https://gamma-api.polymarket.com/events/slug/nba-a-b",
+			eventId: "ev1",
+			gameId: "g1",
+			sport: "nba",
+			winnerTokenId: "111",
+			winnerName: "A",
+			score: "100-90",
+			period: "FT",
+			status: "final",
+			pendingReview: false,
+			publishedAtMs: NOW - 8_000,
+			observedAtMs: NOW,
+		},
+		...overrides,
+	} as SportsMoneylineCandidate;
+}
+
+function client(observed: () => SportsMoneylineCandidate[], ask: number | null = null) {
+	const calls = { events: 0, books: 0 };
+	const c: LateSettleTriggerClient = {
+		async listMoneylineEvents() {
+			return {
+				events: [{ eventId: "ev1", eventSlug: "nba-a-b", ended: true, live: false }],
+				marketsReturned: 1,
+				pageSaturated: false,
+			};
+		},
+		async readSportsEvents() {
+			calls.events += 1;
+			return observed();
+		},
+		async getBookTop(tokenId: string): Promise<ClobBookTop> {
+			calls.books += 1;
+			return {
+				tokenId,
+				bestAsk: ask,
+				bestAskShares: ask === null ? null : 100,
+				bestBid: 0.999,
+				bestBidShares: 5000,
+				tickSize: 0.001,
+				minOrderShares: 5,
+				observedAtMs: NOW,
+			};
+		},
+	};
+	return { c, calls };
+}
+
+function memoryLedger() {
+	const rows: LedgerRow[] = [];
+	const ledger: LateSettleLedgerPort & { rows: LedgerRow[] } = {
+		rows,
+		async listRows(targetId) {
+			return rows.filter((r) => r.target_id === targetId);
+		},
+		async claimPending(input) {
+			if (rows.some((r) => r.target_id === input.target_id && r.fill_id === input.fill_id)) {
+				return { inserted: false, mode: "live" };
+			}
+			rows.push({
+				target_id: input.target_id,
+				fill_id: input.fill_id,
+				observed_at: input.observed_at,
+				client_order_id: input.intent.client_order_id,
+				order_id: null,
+				status: "pending",
+				position_lifecycle: null,
+				attributes: {
+					size_usdc: input.intent.size_usdc,
+					limit_price: input.intent.limit_price,
+					token_id: input.intent.attributes?.token_id,
+				},
+				synced_at: null,
+				created_at: new Date(NOW),
+				updated_at: new Date(NOW),
+				billing_account_id: ACCOUNT,
+				mode: "live",
+			});
+			return { inserted: true, mode: "live" };
+		},
+		async markOrderId({ client_order_id, receipt }) {
+			const r = rows.find((x) => x.client_order_id === client_order_id);
+			if (r) {
+				r.order_id = receipt.order_id;
+				r.status = receipt.status === "filled" ? "filled" : "open";
+			}
+		},
+		async markError({ client_order_id }) {
+			const r = rows.find((x) => x.client_order_id === client_order_id);
+			if (r) r.status = "error";
+		},
+		async markCanceled({ client_order_id }) {
+			const r = rows.find((x) => x.client_order_id === client_order_id);
+			if (r) r.status = "canceled";
+		},
+		async recordDecision() {},
+	};
+	return ledger;
+}
+
+function venue() {
+	const placed: OrderIntent[] = [];
+	const cancelled: string[] = [];
+	return {
+		placed,
+		cancelled,
+		port: {
+			async placeBuy(intent: OrderIntent): Promise<OrderReceipt> {
+				placed.push(intent);
+				return {
+					order_id: `order-${placed.length}`,
+					client_order_id: intent.client_order_id,
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: new Date(NOW).toISOString(),
+				};
+			},
+			async cancelOrder(orderId: string) {
+				cancelled.push(orderId);
+			},
+			async getOrder(orderId: string) {
+				return {
+					found: {
+						order_id: orderId,
+						client_order_id: "x",
+						status: "canceled" as const,
+						filled_size_usdc: 0,
+						submitted_at: new Date(NOW).toISOString(),
+					},
+				};
+			},
+		},
+	};
+}
+
+const assignment = {
+	assignmentId: "late-settle:test:acct-1:v0",
+	billingAccountId: ACCOUNT,
+	createdByUserId: "user-1",
+	config: resolveLateSettleLaneConfig(),
+};
+
+function resolveLateSettleLaneConfig() {
+	const r = resolveLateSettleLane("candidate-a");
+	if (!r.ok) throw new Error("candidate-a must carry the v0 assignment");
+	return r.config;
+}
+
+function deps(
+	c: LateSettleTriggerClient,
+	ledger: LateSettleLedgerPort,
+	v: ReturnType<typeof venue>,
+	memory = createLateSettleMemory(),
+) {
+	return {
+		assignment,
+		client: c,
+		ledger,
+		venueFor: async () => v.port,
+		logger: logger() as never,
+		implementationRevision: "a".repeat(40),
+		now: () => NOW,
+		memory,
+	};
+}
+
+describe("late-settle lane assignment", () => {
+	it("runs only where an in-code assignment exists (no assignment → nothing)", () => {
+		expect(resolveLateSettleLane("preview")).toEqual({
+			ok: false,
+			reason: "lane_disabled",
+		});
+		expect(resolveLateSettleLane("production").ok).toBe(false);
+		expect(resolveLateSettleLane(undefined).ok).toBe(false);
+		expect(Object.keys(LATE_SETTLE_LANE_ASSIGNMENTS)).toEqual(["candidate-a"]);
+		const lane = resolveLateSettleLane("candidate-a");
+		expect(lane.ok && lane.config.levels).toEqual([0.99, 0.995]);
+		expect(lane.ok && lane.config.allocatedCashUsdc).toBe(100);
+	});
+});
+
+describe("runLateSettleTick", () => {
+	it("places two post-only bids ledger-first on a fresh final; a duplicate tick places nothing new", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const memory = createLateSettleMemory();
+		const first = await runLateSettleTick(deps(c, ledger, v, memory));
+		expect(first.placed).toBe(2);
+		expect(v.placed.map((i) => i.limit_price)).toEqual([0.99, 0.995]);
+		for (const intent of v.placed) {
+			expect(intent.attributes?.post_only).toBe(true);
+			expect(intent.attributes?.placement).toBe("limit");
+			expect(intent.attributes?.allow_taker).toBeUndefined();
+			expect(intent.attributes?.algorithm_id).toBe("poly.late-settle");
+		}
+		expect(ledger.rows).toHaveLength(2);
+		// Fresh process memory, same ledger: the PK and placed levels hold.
+		const second = await runLateSettleTick(
+			deps(c, ledger, v, createLateSettleMemory()),
+		);
+		expect(second.placed).toBe(0);
+		expect(v.placed).toHaveLength(2);
+		expect(ledger.rows).toHaveLength(2);
+	});
+
+	it("skips the level that would cross a visible ask", async () => {
+		const { c } = client(() => [candidate()], 0.995);
+		const v = venue();
+		await runLateSettleTick(deps(c, memoryLedger(), v));
+		expect(v.placed.map((i) => i.limit_price)).toEqual([0.99]);
+	});
+
+	it("places nothing and reads no book for a market without an official final", async () => {
+		const { c, calls } = client(() => [
+			candidate({ fact: null, refusal: "not_final", winningTokenId: null }),
+		]);
+		const v = venue();
+		const r = await runLateSettleTick(deps(c, memoryLedger(), v));
+		expect(r.placed).toBe(0);
+		expect(calls.books).toBe(0);
+		expect(v.placed).toHaveLength(0);
+	});
+
+	it("cancels owned bids, confirmed, once the market closes; an unread event keeps them", async () => {
+		let state: SportsMoneylineCandidate[] = [candidate()];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		await runLateSettleTick(deps(c, ledger, v));
+		expect(ledger.rows.filter((r) => r.status === "open")).toHaveLength(2);
+		state = [];
+		const keep = await runLateSettleTick(deps(c, ledger, v));
+		expect(keep.cancelled).toBe(0);
+		state = [candidate({ refusal: "market_closed", fact: null })];
+		const closed = await runLateSettleTick(deps(c, ledger, v));
+		expect(closed.cancelled).toBe(2);
+		expect(v.cancelled).toEqual(["order-1", "order-2"]);
+		expect(ledger.rows.every((r) => r.status === "canceled")).toBe(true);
+	});
+});

@@ -242,6 +242,8 @@ export {
   GammaMoneylinePageSchema,
   MAX_FINISHED_EVENTS,
   MONEYLINE_PAGE_LIMIT,
+  type MoneylineEventState,
+  type MoneylineEventsRead,
   type OfficialFinalVerdict,
   officialFinalWinner,
   PolymarketSportsResultsClient,

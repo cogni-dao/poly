@@ -479,8 +479,8 @@ let _topWalletStatsStop: (() => void) | null = null;
 // Hourly market-delta writer stop fn (story.5031). Public Data API + Gamma, service pool.
 let _marketDeltaRefreshStop: (() => void) | null = null;
 
-// Late-settle dry-run scan stop fn (task.1791071059). Public reads only; no orders.
-let _lateSettleScanStop: (() => void) | null = null;
+// Late-settle trading stop fn (task.1791071063). Async: cancels every owned bid.
+let _lateSettleStop: (() => Promise<void>) | null = null;
 // Position-gap lineage retention stop fn (task.1791071028). DB only; every lane.
 let _positionGapLineageRetentionStop: (() => void) | null = null;
 // Market-maker quote session stop fn (task.1791071054). Async: it cancels every
@@ -596,13 +596,12 @@ function stopAllJobHandles(): void {
 		}
 		_topWalletStatsStop = null;
 	}
-	if (_lateSettleScanStop) {
-		try {
-			_lateSettleScanStop();
-		} catch {
-			// Best-effort.
-		}
-		_lateSettleScanStop = null;
+	if (_lateSettleStop) {
+		const stopLateSettle = _lateSettleStop;
+		_lateSettleStop = null;
+		void stopLateSettle().catch(() => {
+			// Best-effort: an uncancelled bid rests until its market closes.
+		});
 	}
 	if (_marketDeltaRefreshStop) {
 		try {
@@ -2433,61 +2432,102 @@ function createContainer(): Container {
 			}
 		})();
 
-	// task.1791071059 — late-settle dry-run scan. Leader only, public Gamma + CLOB
-	// reads, logs poly.late_settle.* and places nothing. Lanes are code
-	// (LATE_SETTLE_SCAN_LANES), not a secret.
+	// task.1791071063 — late-settle trading runtime. Leader only. Runs ONLY on a
+	// lane with an in-code assignment (LATE_SETTLE_LANE_ASSIGNMENTS); every other
+	// lane logs 0 assignments and reads nothing. Places post-only maker bids
+	// through the tenant executor (authorizeIntent → venue), ledger first.
 	void (async () => {
-		try {
-			const { isLateSettleScanLane, startLateSettleScanJob } = await import(
-				"@/bootstrap/jobs/late-settle-scan.job"
+		const current = () => epoch === _jobsEpoch;
+		const skip = (reason: string) =>
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
+					phase: "skipped",
+					reason,
+					assignments: 0,
+					lane: env.DEPLOY_ENVIRONMENT ?? "local",
+				},
+				`late-settle not started — ${reason}`,
 			);
-			if (!isLateSettleScanLane(env.DEPLOY_ENVIRONMENT)) {
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
-						phase: "skipped",
-						reason: "lane_disabled",
-						lane: env.DEPLOY_ENVIRONMENT ?? "local",
-					},
-					"late-settle scan skipped — lane_disabled",
-				);
-				return;
-			}
-			const lateSettleRevision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
-			if (!lateSettleRevision) {
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
-						phase: "skipped",
-						reason: "implementation_revision_missing",
-					},
-					"late-settle scan skipped — no build SHA for algorithm lineage",
-				);
-				return;
-			}
+		try {
+			const job = await import("@/bootstrap/jobs/late-settle.job");
+			if (!current()) return;
+			const resolved = job.resolveLateSettleLane(env.DEPLOY_ENVIRONMENT);
+			if (!resolved.ok) return skip(resolved.reason);
+			const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+			if (!revision) return skip("implementation_revision_missing");
+			const { billingAccounts } = await import("@cogni/db-schema");
+			const { eq } = await import("drizzle-orm");
+			const [owner] = await serviceDb
+				.select({ ownerUserId: billingAccounts.ownerUserId })
+				.from(billingAccounts)
+				.where(eq(billingAccounts.id, resolved.billingAccountId))
+				.limit(1);
+			if (!current()) return;
+			if (!owner?.ownerUserId) return skip("assignment_account_missing");
 			const { PolymarketSportsResultsClient } = await import(
 				"@cogni/poly-market-provider/adapters/polymarket"
 			);
-			const lateSettleStop = startLateSettleScanJob({
+			const tenant = {
+				billing_account_id: resolved.billingAccountId,
+				created_by_user_id: owner.ownerUserId,
+			};
+			const tenantLedger = orderLedger.forTenant(tenant);
+			const stopLateSettle = job.startLateSettleJob({
+				assignment: {
+					assignmentId: `late-settle:${resolved.lane}:${resolved.billingAccountId}:v0`,
+					billingAccountId: resolved.billingAccountId,
+					createdByUserId: owner.ownerUserId,
+					config: resolved.config,
+				},
 				client: new PolymarketSportsResultsClient(),
+				ledger: {
+					listRows: (targetId, limit) =>
+						orderLedger.listRecent({
+							billing_account_id: resolved.billingAccountId,
+							target_id: targetId,
+							limit,
+						}),
+					claimPending: (input) => tenantLedger.claimPending(input),
+					markOrderId: (params) => orderLedger.markOrderId(params),
+					markError: (params) => orderLedger.markError(params),
+					markCanceled: ({ client_order_id }) =>
+						orderLedger.markCanceled({
+							client_order_id,
+							reason: "late_settle_ineligible",
+						}),
+					recordDecision: (input) => tenantLedger.recordDecision(input),
+				},
+				venueFor: async (mode) => {
+					const executor =
+						await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							resolved.billingAccountId,
+							mode,
+						);
+					return {
+						placeBuy: (intent) => executor.placeIntent(intent),
+						cancelOrder: (orderId) => executor.cancelOrder(orderId),
+						getOrder: (orderId) => executor.getOrder(orderId),
+					};
+				},
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-				implementationRevision: lateSettleRevision,
+				implementationRevision: revision,
 			});
 			// task.5016 — leadership was lost while this boot was in flight.
-			if (epoch !== _jobsEpoch) {
-				lateSettleStop();
+			if (!current()) {
+				await stopLateSettle();
 				return;
 			}
-			_lateSettleScanStop = lateSettleStop;
+			_lateSettleStop = stopLateSettle;
 		} catch (err: unknown) {
 			log.error(
 				{
-					event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
+					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
 					phase: "boot_failed",
 					err: err instanceof Error ? err.message : String(err),
 				},
-				"late-settle scan boot failed — continuing without dry-run scan",
+				"late-settle boot failed — continuing without it",
 			);
 		}
 	})();

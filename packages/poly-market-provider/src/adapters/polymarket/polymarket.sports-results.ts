@@ -123,6 +123,20 @@ export interface SportsFinalsRead {
   readonly eventsRead: number;
 }
 
+/** One moneyline game on the unresolved page: the cheap trigger read. */
+export interface MoneylineEventState {
+  readonly eventId: string;
+  readonly eventSlug: string;
+  readonly ended: boolean;
+  readonly live: boolean;
+}
+
+export interface MoneylineEventsRead {
+  readonly events: readonly MoneylineEventState[];
+  readonly marketsReturned: number;
+  readonly pageSaturated: boolean;
+}
+
 export interface ClobBookTop {
   readonly tokenId: string;
   readonly bestAsk: number | null;
@@ -193,6 +207,7 @@ const NestedEventSchema = z
     id: idSchema,
     slug: z.string().nullish(),
     ended: z.boolean().nullish(),
+    live: z.boolean().nullish(),
     period: z.string().nullish(),
   })
   .passthrough();
@@ -675,6 +690,61 @@ export class PolymarketSportsResultsClient {
       finishedEvents: finishedIds.length,
       eventsRead: events.length,
     };
+  }
+
+  /**
+   * The trigger read (task.1791071063): one Gamma /markets page of unresolved
+   * moneylines whose endDate (about the start time) is in the window, reduced
+   * to one row per event with its `ended` / `live` flags. No /events call.
+   */
+  async listMoneylineEvents(params: {
+    endDateMin: Date;
+    endDateMax: Date;
+    signal?: AbortSignal;
+  }): Promise<MoneylineEventsRead> {
+    const url = new URL("/markets", this.gammaBaseUrl);
+    url.searchParams.set("sports_market_types", "moneyline");
+    url.searchParams.set("closed", "false");
+    url.searchParams.set("end_date_min", params.endDateMin.toISOString());
+    url.searchParams.set("end_date_max", params.endDateMax.toISOString());
+    url.searchParams.set("limit", String(MONEYLINE_PAGE_LIMIT));
+    const page = await this.getJson(url, GammaMoneylinePageSchema, params.signal);
+    const byId = new Map<string, MoneylineEventState>();
+    for (const market of page) {
+      if (market.sportsMarketType !== "moneyline") continue;
+      const event = market.events?.[0];
+      if (!event || byId.has(event.id)) continue;
+      byId.set(event.id, {
+        eventId: event.id,
+        eventSlug: event.slug ?? "",
+        ended: event.ended === true,
+        live: event.live === true,
+      });
+    }
+    return {
+      events: [...byId.values()],
+      marketsReturned: page.length,
+      pageSaturated: page.length >= MONEYLINE_PAGE_LIMIT,
+    };
+  }
+
+  /**
+   * One bounded Gamma /events read for at most MAX_FINISHED_EVENTS ids,
+   * translated to moneyline candidates (official-final fact or refusal).
+   * Closed markets are included, so an owned bid's market is seen closing.
+   */
+  async readSportsEvents(params: {
+    eventIds: readonly string[];
+    observedAtMs: () => number;
+    signal?: AbortSignal;
+  }): Promise<SportsMoneylineCandidate[]> {
+    const ids = [...new Set(params.eventIds)].slice(0, MAX_FINISHED_EVENTS);
+    if (ids.length === 0) return [];
+    const url = new URL("/events", this.gammaBaseUrl);
+    for (const id of ids) url.searchParams.append("id", id);
+    url.searchParams.set("limit", String(ids.length));
+    const events = await this.getJson(url, GammaEventsReplySchema, params.signal);
+    return translateSportsFinals(events, params.observedAtMs(), this.gammaBaseUrl);
   }
 
   /**
