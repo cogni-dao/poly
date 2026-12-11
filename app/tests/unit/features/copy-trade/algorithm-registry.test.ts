@@ -13,6 +13,7 @@ import {
 	POLY_ALGORITHM_IDS,
 	type PolyAlgorithmId,
 } from "@/features/copy-trade/algorithm-registry";
+import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/copy-trade/market-maker/plan";
 import type { PositionGapBookInputV1 } from "@/features/copy-trade/position-gap-v3/model";
 
 const TARGET = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
@@ -176,17 +177,39 @@ function positionGapInput(): PositionGapBookInputV1 {
 
 function lateSettleConfig() {
 	return {
-		askMin: 0.95,
-		askMax: 0.995,
-		marginPerShare: 0.005,
+		levels: [0.99, 0.995],
+		marginPerShare: 0.002,
 		perMarketFraction: 0.1,
 		allocatedCashUsdc: 100,
 		resultMaxAgeSec: 60,
 		bookMaxAgeSec: 5,
-		tailStopRate: null,
+		maxFinalAgeSec: 300,
+		tailStopRate: 0.005,
+		pricingLossRate: 0.001,
 		forecastResolutionHours: 2,
 		forecastProvenance: "fixture",
 	};
+}
+
+function marketMakerInput() {
+	return {
+		nowMs: NOW,
+		conditionId: "condition-1",
+		tokens: [],
+		game: null,
+		account: null,
+		ownOrders: [],
+	};
+}
+
+function familyConfig(id: PolyAlgorithmId) {
+	return id === "poly.copy-mirror.position-gap"
+		? { config_revision: "fixture-v1", configured_budget_usdc: 10 }
+		: id === "poly.market-maker.two-sided"
+			? DEFAULT_MARKET_MAKER_CONFIG
+			: id === "poly.late-settle"
+				? lateSettleConfig()
+				: fillConfig(id);
 }
 
 function evaluate(id: PolyAlgorithmId) {
@@ -195,15 +218,17 @@ function evaluate(id: PolyAlgorithmId) {
 		input:
 			id === "poly.copy-mirror.position-gap"
 				? positionGapInput()
-				: id === "poly.late-settle"
-					? { nowMs: NOW, candidates: [] }
-					: fillInput(),
-		config:
-			id === "poly.copy-mirror.position-gap"
-				? { config_revision: "fixture-v1", configured_budget_usdc: 10 }
-				: id === "poly.late-settle"
-					? lateSettleConfig()
-					: fillConfig(id),
+				: id === "poly.market-maker.two-sided"
+					? marketMakerInput()
+					: id === "poly.late-settle"
+						? {
+								nowMs: NOW,
+								candidates: [],
+								committedCashUsdc: 0,
+								tailHistory: { entered: 0, toZero: 0 },
+							}
+						: fillInput(),
+		config: familyConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,
 		assignmentId: "assignment-1",
 		correlationId: CLIENT_ORDER_ID,
@@ -256,7 +281,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 	});
 
-	it("registers exactly the six current families once", () => {
+	it("registers exactly the seven current families once", () => {
 		expect(Object.keys(ALGORITHM_DEFINITIONS).sort()).toEqual(
 			[...POLY_ALGORITHM_IDS].sort(),
 		);
@@ -301,7 +326,10 @@ describe("Poly AlgorithmDefinition conformance", () => {
 
 	it.each(
 		POLY_ALGORITHM_IDS.filter(
-			(id) => id !== "poly.copy-mirror.position-gap" && id !== "poly.late-settle",
+			(id) =>
+				id !== "poly.copy-mirror.position-gap" &&
+				id !== "poly.market-maker.two-sided" &&
+				id !== "poly.late-settle",
 		),
 	)("owns %s SELL economics without emitting venue or attempt fields", (id) => {
 		const result = evaluateAlgorithm({
@@ -332,12 +360,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 			const result = evaluateAlgorithm({
 				definition: ALGORITHM_DEFINITIONS[id],
 				input: {},
-				config:
-					id === "poly.copy-mirror.position-gap"
-						? { config_revision: "fixture-v1", configured_budget_usdc: 10 }
-						: id === "poly.late-settle"
-							? lateSettleConfig()
-							: fillConfig(id),
+				config: familyConfig(id),
 				implementationRevision: IMPLEMENTATION_REVISION,
 				assignmentId: "assignment-1",
 				correlationId: CLIENT_ORDER_ID,

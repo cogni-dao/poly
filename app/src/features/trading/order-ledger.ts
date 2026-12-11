@@ -64,6 +64,7 @@ import {
   type MarkPositionClosedByAssetInput,
   type MarkPositionLifecycleByAssetInput,
   type MarkPositionLifecycleByConditionIdInput,
+  type MarketExposureRow,
 	type NonExecutionProof,
   type OpenOrderRow,
   type OrderLedger,
@@ -71,6 +72,8 @@ import {
   PositionCapReachedError,
   type PositionIntentAggregate,
   type RecordDecisionInput,
+  SELF_MANAGED_QUOTE_ALGORITHM_ID,
+  SELF_MANAGED_SWEEP_AFTER_MINUTES,
   type StateSnapshot,
   type SyncHealthSummary,
   type TenantContext,
@@ -173,6 +176,17 @@ export interface OrderLedgerDeps {
 
 /** Postgres unique-violation SQLSTATE — partial unique index rejection. */
 const PG_UNIQUE_VIOLATION = "23505";
+
+/** SQLSTATE of a driver error, or of the driver error a query wrapper carries as `cause`. */
+function sqlState(err: unknown): unknown {
+  if (typeof err !== "object" || err === null) return undefined;
+  const own = (err as { code?: unknown }).code;
+  if (own !== undefined) return own;
+  const cause = (err as { cause?: unknown }).cause;
+  return typeof cause === "object" && cause !== null
+    ? (cause as { code?: unknown }).code
+    : undefined;
+}
 
 function parseLimitPrice(raw: string | null): number | null {
   if (raw === null) return null;
@@ -397,6 +411,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       },
       findOpenForMarketSafetyCancellation: (args) => scoped(async (tx) =>
         findOpenForMarketImpl(tx, { ...args, billing_account_id: ctx.billing_account_id })),
+      marketExposure: (market_id) =>
+        scoped(async (tx) =>
+          marketExposureImpl(tx, ctx.billing_account_id, market_id),
+        ),
       // bug.5022 — writes also run inside `withTenantScope(appDb, ...)` so
       // RLS on `poly_copy_trade_{fills,decisions}` enforces tenant isolation
       // at the DB layer for inserts too, not just reads. The
@@ -708,6 +726,60 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     }
   }
 
+  /** task.1791071054 — bounded per-(tenant, market) grouped read. */
+  async function marketExposureImpl(
+    db: AnyDb,
+    billingAccountId: string,
+    marketId: string,
+  ): Promise<MarketExposureRow[]> {
+    const executedUsdc = sql<string>`COALESCE(SUM(CASE
+      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+      ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
+    END), 0)`;
+    const executedShares = sql<string>`COALESCE(SUM(COALESCE(${polyCopyTradeFills.shares}, 0)), 0)`;
+    const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${polyCopyTradeFills.status} IN ('pending','open','partial'))`;
+    const tokenId = sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`;
+    const rows: Array<{
+      targetId: string;
+      algorithmId: string | null;
+      tokenId: string | null;
+      executedShares: string;
+      executedUsdc: string;
+      openOrders: string;
+    }> = await db
+      .select({
+        targetId: polyCopyTradeFills.targetId,
+        algorithmId: polyCopyTradeFills.algorithmId,
+        tokenId,
+        executedShares,
+        executedUsdc,
+        openOrders,
+      })
+      .from(polyCopyTradeFills)
+      .where(
+        and(
+          eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+          eq(polyCopyTradeFills.marketId, marketId),
+          notPositionTerminal,
+        ),
+      )
+      .groupBy(
+        polyCopyTradeFills.targetId,
+        polyCopyTradeFills.algorithmId,
+        tokenId,
+      )
+      .having(sql`${executedShares} > 0 OR ${openOrders} > 0`);
+    return rows.map((row) => ({
+      target_id: row.targetId,
+      algorithm_id: row.algorithmId,
+      token_id: row.tokenId,
+      executed_shares: Number(row.executedShares),
+      executed_usdc: Number(row.executedUsdc),
+      open_orders: Number(row.openOrders),
+    }));
+  }
+
   async function findOpenForMarketImpl(
     db: AnyDb,
     args: {
@@ -720,6 +792,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     if (args.token_id !== undefined) assertCanonicalTokenId(args.token_id);
     let rows: Array<{
       clientOrderId: string;
+      fillId: string;
       orderId: string | null;
       status: string;
       billingAccountId: string;
@@ -734,6 +807,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       rows = await db
         .select({
           clientOrderId: polyCopyTradeFills.clientOrderId,
+          fillId: polyCopyTradeFills.fillId,
           orderId: polyCopyTradeFills.orderId,
           status: polyCopyTradeFills.status,
           billingAccountId: polyCopyTradeFills.billingAccountId,
@@ -786,6 +860,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     return rows.map(
       (r: {
         clientOrderId: string;
+        fillId: string;
         orderId: string | null;
         status: string;
         billingAccountId: string;
@@ -797,6 +872,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         tokenId: string | null;
       }) => ({
         client_order_id: r.clientOrderId,
+        fill_id: r.fillId,
         order_id: r.orderId,
         status: r.status as LedgerRow["status"],
         billing_account_id: r.billingAccountId,
@@ -859,6 +935,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       position_gap_cohort_key:
         typeof input.intent.attributes?.position_gap_cohort_key === "string"
           ? input.intent.attributes.position_gap_cohort_key
+          : undefined,
+      // task.1791071054 — quote level; one open order per (target, token, level).
+      quote_level:
+        typeof input.intent.attributes?.quote_level === "string"
+          ? input.intent.attributes.quote_level
           : undefined,
       target_wallet:
         typeof input.intent.attributes?.target_wallet === "string"
@@ -1038,12 +1119,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       }
     } catch (err: unknown) {
       // Partial unique index rejection → typed AlreadyRestingError. task.5001.
-      if (
-        typeof err === "object" &&
-        err !== null &&
-        "code" in err &&
-        (err as { code: unknown }).code === PG_UNIQUE_VIOLATION
-      ) {
+      // drizzle-orm wraps driver errors (`DrizzleQueryError`), so the SQLSTATE
+      // sits on `cause`; read both (task.1791071054 component proof).
+      if (sqlState(err) === PG_UNIQUE_VIOLATION) {
         throw new AlreadyRestingError(
           input.billing_account_id,
           input.target_id,
@@ -1819,11 +1897,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           and(
             inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
             sql`COALESCE(${polyCopyTradeFills.attributes}->>'position_gap_version', '') <> '3'`,
+            // task.1791071063: late-settle bids rest until their market closes;
+            // the late-settle runtime owns their cancel, not the 2-minute TTL.
+            sql`${polyCopyTradeFills.algorithmId} IS DISTINCT FROM 'poly.late-settle'`,
             activeRestingPosition,
             lt(
               polyCopyTradeFills.createdAt,
 							sql`now() - make_interval(mins => ${args.max_age_minutes})`,
 						),
+            // task.1791071054 — a quote session cancels its own orders; only an
+            // open row older than the grace means its session is gone.
+            sql`(${polyCopyTradeFills.algorithmId} IS DISTINCT FROM ${SELF_MANAGED_QUOTE_ALGORITHM_ID}
+              OR ${polyCopyTradeFills.createdAt} < now() - make_interval(mins => ${SELF_MANAGED_SWEEP_AFTER_MINUTES}))`,
 					),
         );
       return rows.map((r) => ({

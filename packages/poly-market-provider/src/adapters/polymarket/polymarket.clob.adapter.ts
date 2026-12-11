@@ -453,9 +453,107 @@ export interface PolymarketMarketSellParams {
  *     the intent verbatim and the caller's PK (`poly_copy_trade_fills`) is the
  *     sole dedupe gate. See task.0315 `IDEMPOTENT_BY_CLIENT_ID`.
  */
+/** bug.5129 metadata cache TTLs. Tick can change as price crosses a band. */
+const META_TICK_TTL_MS = 60_000;
+const META_MIN_SIZE_TTL_MS = 5 * 60_000;
+const META_STATIC_TTL_MS = 6 * 60 * 60_000;
+const COLLATERAL_TTL_MS = 60_000;
+
 export class PolymarketClobAdapter implements MarketProviderPort {
   readonly provider = "polymarket" as const;
   private readonly client: ClobClient;
+  /**
+   * bug.5129 — per-token market metadata (tick, neg-risk, fee, min size) and
+   * the account's collateral read, cached with short TTLs so a placement right
+   * after a final does not pay four cold GETs plus an authenticated read.
+   * Only valid values are cached; an invalid-tick rejection drops the token.
+   */
+  private metaCacheStore?: Map<string, { value: unknown; expiresAt: number }>;
+  /** Lazy: some callers build the adapter without running field initializers. */
+  private get metaCache(): Map<string, { value: unknown; expiresAt: number }> {
+    if (!this.metaCacheStore) this.metaCacheStore = new Map();
+    return this.metaCacheStore;
+  }
+
+  private async cachedMeta<T>(
+    key: string,
+    ttlMs: number,
+    load: () => Promise<T>,
+    valid: (value: T) => boolean
+  ): Promise<{ value: T; hit: boolean }> {
+    const now = Date.now();
+    const entry = this.metaCache.get(key);
+    if (entry && entry.expiresAt > now) {
+      return { value: entry.value as T, hit: true };
+    }
+    const value = await load();
+    if (valid(value)) {
+      this.metaCache.set(key, { value, expiresAt: now + ttlMs });
+    }
+    return { value, hit: false };
+  }
+
+  private dropTokenMeta(tokenId: string): void {
+    for (const kind of ["tick", "negrisk", "fee", "minsize"]) {
+      this.metaCache.delete(`${kind}:${tokenId}`);
+    }
+  }
+
+  /** Placement metadata for one token, through the cache. */
+  private async placementMetadata(tokenId: string): Promise<{
+    tickSize: TickSize;
+    negRisk: unknown;
+    feeRateBps: number;
+    minOrderSize: unknown;
+    hits: number;
+  }> {
+    const [tick, neg, fee, min] = await withSuppressedClobSdkDiagnostics(() =>
+      Promise.all([
+        this.cachedMeta(
+          `tick:${tokenId}`,
+          META_TICK_TTL_MS,
+          () => this.client.getTickSize(tokenId),
+          (v) => Number.isFinite(Number(v)) && Number(v) > 0 && Number(v) < 1
+        ),
+        this.cachedMeta(
+          `negrisk:${tokenId}`,
+          META_STATIC_TTL_MS,
+          () => this.client.getNegRisk(tokenId),
+          (v) => typeof v === "boolean" || v === "true" || v === "false"
+        ),
+        this.cachedMeta(
+          `fee:${tokenId}`,
+          META_STATIC_TTL_MS,
+          () => this.client.getFeeRateBps(tokenId),
+          (v) => Number.isFinite(Number(v)) && Number(v) >= 0
+        ),
+        this.cachedMeta(
+          `minsize:${tokenId}`,
+          META_MIN_SIZE_TTL_MS,
+          async () => (await this.client.getOrderBook(tokenId)).min_order_size,
+          (v) => Number.isFinite(Number(v)) && Number(v) > 0
+        ),
+      ])
+    );
+    return {
+      tickSize: tick.value,
+      negRisk: neg.value,
+      feeRateBps: fee.value,
+      minOrderSize: min.value,
+      hits: [tick, neg, fee, min].filter((x) => x.hit).length,
+    };
+  }
+
+  /**
+   * bug.5129 pre-warm: fill the token's placement metadata cache (and the
+   * account's collateral read) before an order needs them. Never throws.
+   */
+  async warmMarketMetadata(tokenId: string): Promise<void> {
+    await Promise.all([
+      this.placementMetadata(tokenId).catch(() => undefined),
+      this.getCollateralBalanceAllowance(tokenId).catch(() => undefined),
+    ]);
+  }
   private readonly funderAddress: `0x${string}`;
   private readonly log: LoggerPort;
   private readonly metrics: MetricsPort;
@@ -504,17 +602,34 @@ export class PolymarketClobAdapter implements MarketProviderPort {
     allowanceAtomic: bigint;
     spender: string;
   }> {
-    const [response, rawNegRisk] = await withSuppressedClobSdkDiagnostics(() =>
-      Promise.all([
-        // Polymarket's account endpoint accepts token_id only for
-        // CONDITIONAL assets. COLLATERAL is wallet-wide; including an outcome
-        // token makes the SDK return an HTTP error object instead of balance.
-        this.client.getBalanceAllowance({
-          asset_type: AssetType.COLLATERAL,
-        }),
-        this.client.getNegRisk(tokenId),
-      ])
-    );
+    const [{ value: response }, { value: rawNegRisk }] =
+      await withSuppressedClobSdkDiagnostics(() =>
+        Promise.all([
+          // Polymarket's account endpoint accepts token_id only for
+          // CONDITIONAL assets. COLLATERAL is wallet-wide; including an outcome
+          // token makes the SDK return an HTTP error object instead of balance.
+          // bug.5129: reused for COLLATERAL_TTL_MS; the venue still rejects an
+          // order the wallet cannot fund.
+          this.cachedMeta(
+            "collateral",
+            COLLATERAL_TTL_MS,
+            () =>
+              this.client.getBalanceAllowance({
+                asset_type: AssetType.COLLATERAL,
+              }),
+            (v) =>
+              v !== null &&
+              typeof v === "object" &&
+              typeof (v as { balance?: unknown }).balance === "string"
+          ),
+          this.cachedMeta(
+            `negrisk:${tokenId}`,
+            META_STATIC_TTL_MS,
+            () => this.client.getNegRisk(tokenId),
+            (v) => typeof v === "boolean" || v === "true" || v === "false"
+          ),
+        ])
+      );
     const negRisk = coerceNegRiskApiValue(rawNegRisk);
     const requiredSpenders = negRisk
       ? [
@@ -688,6 +803,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
     let negRisk: boolean | undefined;
     let feeRateBps: number | undefined;
     let orderTypeUsed: OrderType | undefined;
+    // bug.5129 — per-stage timing returned on the receipt.
+    const stageMs: Record<string, number> = {};
 
     try {
       // B1 — fetch per-market tickSize + negRisk + feeRateBps rather than hardcoding.
@@ -700,17 +817,14 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       // Polymarket rejects sub-min orders with an empty `{}` body — the adapter
       // MUST pre-check before signing. The share-space guard below runs
       // regardless of whether the coordinator already scaled the intent.
-      const preflight = await withSuppressedClobSdkDiagnostics(() =>
-        Promise.all([
-          this.client.getTickSize(tokenId),
-          this.client.getNegRisk(tokenId),
-          this.client.getFeeRateBps(tokenId),
-          this.client.getOrderBook(tokenId),
-        ])
-      );
-      [tickSize, negRisk, feeRateBps] = preflight;
-      negRisk = coerceNegRiskApiValue(negRisk);
-      const orderBook = preflight[3];
+      const metadataStarted = Date.now();
+      const meta = await this.placementMetadata(tokenId);
+      stageMs.metadata_ms = Date.now() - metadataStarted;
+      stageMs.metadata_cache_hits = meta.hits;
+      tickSize = meta.tickSize;
+      feeRateBps = meta.feeRateBps;
+      negRisk = coerceNegRiskApiValue(meta.negRisk as never);
+      const orderBook = { min_order_size: meta.minOrderSize };
       const normalizedPrice = normalizeLimitPriceToTick(
         intent.limit_price,
         Number(tickSize)
@@ -753,6 +867,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       }
 
       let response: unknown;
+      const sdkStarted = Date.now();
       if (placement === "limit") {
         orderTypeUsed = OrderType.GTC;
         response = this.v2OrderClient
@@ -816,7 +931,12 @@ export class PolymarketClobAdapter implements MarketProviderPort {
             );
       }
 
-      const receipt = mapOrderResponseToReceipt(response, intent);
+      stageMs.sdk_ms = Date.now() - sdkStarted;
+      const mapped = mapOrderResponseToReceipt(response, intent);
+      const receipt: OrderReceipt = {
+        ...mapped,
+        attributes: { ...(mapped.attributes ?? {}), stage_ms: { ...stageMs } },
+      };
       // FOK success-with-0-fill is semantically a no-match — CLOB returns
       // `{success: true, orderID, makingAmount: "0"}` when no liquidity matched
       // the FOK price cap. Without this throw, mirror pipeline records
@@ -875,6 +995,10 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       // Position-gap's `knownNoOrder`) skip cleanly instead of halting.
       const takerRefused =
         details.error_code === POLY_CLOB_ERROR_CODES.takerRefused;
+      // bug.5129: a tick/price rejection may mean the cached tick moved.
+      if (details.error_code === POLY_CLOB_ERROR_CODES.invalidPriceOrTick) {
+        this.dropTokenMeta(tokenId);
+      }
       if (
         orderTypeUsed === OrderType.FOK &&
         details.error_code === POLY_CLOB_ERROR_CODES.emptyResponse
