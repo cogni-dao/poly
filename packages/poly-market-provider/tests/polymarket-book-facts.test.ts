@@ -795,27 +795,35 @@ describe("book-feed follow-ups (task.1791071069)", () => {
     await client.close();
   });
 
-  it("J-A: the cooldown resets after the book stays consistent for the current cooldown", async () => {
-    vi.useFakeTimers();
-    const { client, socket, setClock } = harness([TOKEN_A]);
-    const sentBefore = socket.sent.length;
-    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
-    socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 1
-    await vi.advanceTimersByTimeAsync(2_500);
-    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
-    // Consistent for 2 s (the current cooldown) on the monotonic clock.
-    setClock(10_000);
-    socket.message(change(TOKEN_A, "0.40", "11", "BUY", "0.40", "0.42"));
-    setClock(12_001);
-    socket.message(change(TOKEN_A, "0.40", "12", "BUY", "0.40", "0.42"));
-    await vi.advanceTimersByTimeAsync(10_000);
-    socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 2
-    await vi.advanceTimersByTimeAsync(2_000);
-    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
-    socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 3 after 2 s, not 4 s
-    await vi.advanceTimersByTimeAsync(2_001);
-    expect(sent(socket, sentBefore).length / 2).toBe(3);
-    await client.close();
+  it("J-A: the cooldown resets only after the book stays consistent for the current cooldown", async () => {
+    const run = async (consistentForMs: number) => {
+      vi.useFakeTimers();
+      FakeWebSocket.instances = [];
+      const { client, socket, setClock } = harness([TOKEN_A]);
+      const sentBefore = socket.sent.length;
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 1, cooldown 2 s
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      setClock(10_000);
+      socket.message(change(TOKEN_A, "0.40", "11", "BUY", "0.40", "0.42"));
+      setClock(10_000 + consistentForMs);
+      socket.message(change(TOKEN_A, "0.40", "12", "BUY", "0.40", "0.42"));
+      await vi.advanceTimersByTimeAsync(2_000);
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 2
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // held
+      await vi.advanceTimersByTimeAsync(2_000);
+      const pairs = sent(socket, sentBefore).length / 2;
+      await client.close();
+      vi.useRealTimers();
+      return pairs;
+    };
+    // Consistent for the 2 s cooldown: reset, so resync 3 follows after 2 s.
+    expect(await run(2_000)).toBe(3);
+    // Consistent for 1 s only: no reset, the cooldown is 4 s, resync 3 is still held.
+    expect(await run(1_000)).toBe(2);
   });
 
   it("J-B: a throwing trade listener does not drop book frames in the same message", async () => {
