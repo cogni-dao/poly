@@ -149,6 +149,13 @@ export interface MoneylineEventState {
   readonly eventSlug: string;
   readonly ended: boolean;
   readonly live: boolean;
+  readonly sourceLive: boolean | null;
+  readonly sourceEnded: boolean | null;
+  readonly eventStartTime: string | null;
+  readonly marketGameStartTime: string | null;
+  readonly marketEndDate: string | null;
+  readonly eventEndDate: string | null;
+  readonly period: string | null;
   /** Outcome token ids of the event's moneyline markets (pre-warm input). */
   readonly tokenIds: readonly string[];
 }
@@ -204,6 +211,8 @@ const GammaMarketSchema = z
   .object({
     conditionId: z.string().min(1),
     question: z.string().nullish(),
+    gameStartTime: z.string().nullish(),
+    endDate: z.string().nullish(),
     sportsMarketType: z.string().nullish(),
     outcomes: z.string().nullish(),
     clobTokenIds: z.string().nullish(),
@@ -233,6 +242,8 @@ const NestedEventSchema = z
     ended: z.boolean().nullish(),
     live: z.boolean().nullish(),
     period: z.string().nullish(),
+    startTime: z.string().nullish(),
+    endDate: z.string().nullish(),
   })
   .passthrough();
 
@@ -769,6 +780,13 @@ export class PolymarketSportsResultsClient {
         eventSlug: event.slug ?? "",
         ended: event.ended === true,
         live: event.live === true,
+        sourceLive: event.live ?? null,
+        sourceEnded: event.ended ?? null,
+        eventStartTime: event.startTime ?? null,
+        marketGameStartTime: market.gameStartTime ?? null,
+        marketEndDate: market.endDate ?? null,
+        eventEndDate: event.endDate ?? null,
+        period: event.period ?? null,
         tokenIds: [...new Set([...(prior?.tokenIds ?? []), ...tokens])],
       });
     }

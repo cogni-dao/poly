@@ -16,6 +16,7 @@ import type {
 	ClobBookTop,
 	SportsMoneylineCandidate,
 } from "@cogni/poly-market-provider/adapters/polymarket";
+import { PolymarketSportsResultsClient } from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it, vi } from "vitest";
 import {
 	LATE_SETTLE_LANE_ASSIGNMENTS,
@@ -262,6 +263,109 @@ describe("late-settle lane assignment", () => {
 });
 
 describe("runLateSettleTick", () => {
+	it("reports source schedule and unknowns while future games remain ineligible", async () => {
+		const futureStart = new Date(NOW + 30 * 60_000).toISOString();
+		const requests: string[] = [];
+		const provider = new PolymarketSportsResultsClient({
+			fetchImpl: async (input) => {
+				const url = new URL(String(input));
+				requests.push(url.toString());
+				const future =
+					url.searchParams.get("end_date_min") === new Date(NOW).toISOString();
+				const event = future
+					? {
+							id: "next",
+							slug: "nba-next",
+							startTime: futureStart,
+							endDate: futureStart,
+							live: false,
+							ended: false,
+						}
+					: {
+							id: "live",
+							slug: "nba-live",
+							live: true,
+							ended: false,
+							period: "Q2",
+						};
+				return new Response(
+					JSON.stringify([
+						{
+							conditionId: future ? "next-cond" : "live-cond",
+							sportsMarketType: "moneyline",
+							gameStartTime: future ? futureStart : null,
+							endDate: future ? futureStart : null,
+							clobTokenIds: JSON.stringify([
+								future ? "next-token" : "live-token",
+							]),
+							events: [event],
+						},
+						...(!future
+							? [
+									{
+										conditionId: "unknown-cond",
+										sportsMarketType: "moneyline",
+										events: [{ id: "unknown", slug: "nba-unknown" }],
+									},
+								]
+							: []),
+					]),
+				);
+			},
+		});
+		const v = venue();
+		const lg = logger();
+		const warmed: string[] = [];
+		const memory = createLateSettleMemory();
+		const d = {
+			...deps(provider, memoryLedger(), v, memory),
+			logger: lg as never,
+			warmMarket: async (token: string) => {
+				warmed.push(token);
+			},
+		};
+		await runLateSettleTick(d);
+		await runLateSettleTick(d);
+		const line = lg.lines.find((l) => l.phase === "watchlist");
+		expect(line).toMatchObject({
+			coverage_filter: "market_end_date",
+			future_page_saturated: false,
+			watchlist_total: 3,
+			watchlist: [
+				{
+					event_id: "live",
+					reason: "live_awaiting_final",
+					event_start_time: null,
+					expected_finish: null,
+				},
+				{
+					event_id: "unknown",
+					reason: "unknown",
+					live: null,
+					ended: null,
+					event_start_time: null,
+				},
+				{
+					event_id: "next",
+					reason: "pending_kickoff",
+					event_start_time: futureStart,
+					market_game_start_time: futureStart,
+					venue_resolution: null,
+					cash_return: null,
+				},
+			],
+		});
+		expect(
+			requests.filter(
+				(r) =>
+					new URL(r).searchParams.get("end_date_min") ===
+					new Date(NOW).toISOString(),
+			),
+		).toHaveLength(1);
+		expect(warmed).toEqual(["live-token", "next-token"]);
+		expect(v.placed).toHaveLength(0);
+	});
+
 	it("places two post-only bids ledger-first on a fresh final; a duplicate tick places nothing new", async () => {
 		const { c } = client(() => [candidate()]);
 		const ledger = memoryLedger();

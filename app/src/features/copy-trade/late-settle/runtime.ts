@@ -83,6 +83,13 @@ export interface MoneylineEventRow {
 	readonly eventSlug: string;
 	readonly ended: boolean;
 	readonly live: boolean;
+	readonly sourceLive?: boolean | null;
+	readonly sourceEnded?: boolean | null;
+	readonly eventStartTime?: string | null;
+	readonly marketGameStartTime?: string | null;
+	readonly marketEndDate?: string | null;
+	readonly eventEndDate?: string | null;
+	readonly period?: string | null;
 	/** Moneyline outcome token ids (pre-warm input); absent = none known. */
 	readonly tokenIds?: readonly string[];
 }
@@ -186,6 +193,7 @@ export interface LateSettleMemory {
 	readonly firstVenueNotFoundMs: Map<string, number>;
 	/** Tokens whose placement metadata was pre-warmed (bug.5129). */
 	readonly warmedTokens: Set<string>;
+	lastLookaheadMs: number | null;
 	/** conditionId → Gamma protocol version seen at placement. */
 	readonly protocolByCondition: Map<string, string | null>;
 }
@@ -261,6 +269,7 @@ export function createLateSettleMemory(): LateSettleMemory {
 		cancelLogged: new Set(),
 		firstVenueNotFoundMs: new Map(),
 		warmedTokens: new Set(),
+		lastLookaheadMs: null,
 		protocolByCondition: new Map(),
 	};
 }
@@ -580,6 +589,78 @@ export async function runLateSettleTick(
 		endDateMax: new Date(started),
 		...(deps.signal ? { signal: deps.signal } : {}),
 	});
+	// A separate bounded page cannot consume the final-detection page budget.
+	// Gamma filters market endDate, which is not always the game start.
+	let future: Awaited<
+		ReturnType<LateSettleTriggerClient["listMoneylineEvents"]>
+	> | null = null;
+	let futureError = false;
+	if (
+		memory.lastLookaheadMs === null ||
+		started - memory.lastLookaheadMs >= 60_000
+	) {
+		memory.lastLookaheadMs = started;
+		try {
+			future = await deps.client.listMoneylineEvents({
+				endDateMin: new Date(started),
+				endDateMax: new Date(started + 60 * 60 * 1000),
+				signal: deps.signal
+					? AbortSignal.any([deps.signal, AbortSignal.timeout(1500)])
+					: AbortSignal.timeout(1500),
+			});
+		} catch {
+			futureError = true;
+		}
+		const watch = [
+			...new Map(
+				[...page.events, ...(future?.events ?? [])].map((e) => [e.eventId, e]),
+			).values(),
+		]
+			.filter((e) => !e.ended)
+			.map((e) => {
+				const start = e.eventStartTime ?? e.marketGameStartTime ?? null;
+				const startMs = start === null ? NaN : Date.parse(start);
+				return {
+					event_id: e.eventId,
+					slug: e.eventSlug,
+					live: e.sourceLive ?? null,
+					ended: e.sourceEnded ?? null,
+					period: e.period ?? null,
+					event_start_time: e.eventStartTime ?? null,
+					market_game_start_time: e.marketGameStartTime ?? null,
+					market_end_date: e.marketEndDate ?? null,
+					event_end_date: e.eventEndDate ?? null,
+					expected_finish: null,
+					venue_resolution: null,
+					cash_return: null,
+					reason: e.live
+						? "live_awaiting_final"
+						: Number.isFinite(startMs) && startMs > started
+							? "pending_kickoff"
+							: "unknown",
+				};
+			});
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_TICK,
+				phase: "watchlist",
+				source: "polymarket-gamma-markets",
+				observed_at: new Date(now()).toISOString(),
+				coverage_filter: "market_end_date",
+				coverage_min: new Date(started - LATE_SETTLE_LOOKBACK_MS).toISOString(),
+				coverage_max: new Date(started + 60 * 60 * 1000).toISOString(),
+				coverage_note:
+					"end date is not always kickoff; later end dates are outside coverage",
+				current_page_saturated: page.pageSaturated,
+				future_page_saturated: future?.pageSaturated ?? null,
+				future_read_failed: futureError,
+				watchlist_total: watch.length,
+				watchlist_truncated: watch.length > 50,
+				watchlist: watch.slice(0, 50),
+			},
+			"late-settle watchlist",
+		);
+	}
 	const liveEvents = page.events.filter((e) => e.live && !e.ended).length;
 	for (const e of page.events) {
 		if (e.live && !e.ended) memory.seenLiveEvents.add(e.eventId);
@@ -587,8 +668,20 @@ export async function runLateSettleTick(
 	// bug.5129 PRE_WARM — fill placement metadata for in-progress games' tokens
 	// so the post after the final pays no cold reads. Fire-and-forget, bounded.
 	if (deps.warmMarket) {
-		const toWarm = page.events
-			.filter((e) => e.live && !e.ended)
+		const toWarm = [
+			...page.events.filter((e) => e.live && !e.ended),
+			...(future?.events ?? []).filter((e) => {
+				const start = Date.parse(
+					e.eventStartTime ?? e.marketGameStartTime ?? "",
+				);
+				return (
+					!e.ended &&
+					!e.live &&
+					start > started &&
+					start <= started + 60 * 60 * 1000
+				);
+			}),
+		]
 			.flatMap((e) => e.tokenIds ?? [])
 			.filter((t) => !memory.warmedTokens.has(t))
 			.slice(0, MAX_WARM_TOKENS_PER_TICK);
