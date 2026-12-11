@@ -119,7 +119,11 @@ export interface LateSettleLedgerPort {
 		receipt: OrderReceipt;
 	}): Promise<void>;
 	markError(params: { client_order_id: string; error: string }): Promise<void>;
-	markCanceled(params: { client_order_id: string }): Promise<void>;
+	markCanceled(params: {
+		client_order_id: string;
+		/** `venue_closed`: the venue dropped the order at market close. */
+		reason?: "ineligible" | "venue_closed";
+	}): Promise<void>;
 	recordDecision(input: TenantScopedRecordDecisionInput): Promise<void>;
 }
 
@@ -139,6 +143,17 @@ export interface LateSettleVenuePort {
 	>;
 }
 
+/** Port: our fills on one token at one price since a time (Data API v2 trades). Throws when unreadable. */
+export interface LateSettleFillLookup {
+	(params: {
+		mode: LedgerMode;
+		conditionId: string;
+		tokenId: string;
+		price: number;
+		sinceMs: number;
+	}): Promise<{ shares: number; usdc: number }>;
+}
+
 /** Process memory across ticks (lost on restart; the ledger is the truth). */
 export interface LateSettleMemory {
 	/** Ended events already evaluated: never re-read unless a bid is owned. */
@@ -155,7 +170,16 @@ export interface LateSettleMemory {
 	readonly unmatchedPending: Set<string>;
 	/** eventId → when the trigger page first showed it ended (ms epoch). */
 	readonly firstSeenEndedMs: Map<string, number>;
+	/** client_order_id of cancel outcomes already logged (log once per order). */
+	readonly cancelLogged: Set<string>;
 }
+
+/** Cancel reasons that mean the market itself closed: a not_found order was dropped by the venue. */
+const MARKET_CLOSED_REASONS: ReadonlySet<string> = new Set([
+	"market_closed",
+	"not_accepting_orders",
+	"uma_resolved",
+]);
 
 /** An ended event that has not settled into a final is re-read this long. */
 export const SETTLE_WATCH_MS = 10 * 60 * 1000;
@@ -217,6 +241,7 @@ export function createLateSettleMemory(): LateSettleMemory {
 		orphans: new Map(),
 		unmatchedPending: new Set(),
 		firstSeenEndedMs: new Map(),
+		cancelLogged: new Set(),
 	};
 }
 
@@ -229,6 +254,8 @@ export interface LateSettleTickDeps {
 	readonly implementationRevision: string;
 	readonly now: () => number;
 	readonly memory: LateSettleMemory;
+	/** Fill history for orders the venue dropped at close; absent → never freed on not_found. */
+	readonly fills?: LateSettleFillLookup;
 	readonly signal?: AbortSignal;
 	/**
 	 * STOP_WINS — true once the job is stopping: no venue placement starts.
@@ -626,6 +653,7 @@ export async function runLateSettleTick(
 
 	let placed = 0;
 	let refused = 0;
+	const toPlace: { r: LateSettleRow; source: SportsMoneylineCandidate }[] = [];
 	for (const r of plan?.rows ?? []) {
 		const source = byConditionFresh.get(r.conditionId);
 		if (!source?.fact) continue;
@@ -652,15 +680,25 @@ export async function runLateSettleTick(
 			);
 			continue;
 		}
-		const ok = await placeLevel(
-			deps,
-			r,
-			source,
-			evaluation,
-			nowMs,
-			log,
-			books.get(r.tokenId)?.bestBid ?? null,
-		);
+		toPlace.push({ r, source });
+	}
+	// SPEED — every allocated level posts concurrently (each idempotent by its
+	// ledger PK, each with its own venue deadline), so read→post is about one
+	// venue round trip instead of one per level.
+	const outcomes = await Promise.all(
+		toPlace.map(({ r, source }) =>
+			placeLevel(
+				deps,
+				r,
+				source,
+				evaluation,
+				nowMs,
+				log,
+				books.get(r.tokenId)?.bestBid ?? null,
+			),
+		),
+	);
+	for (const ok of outcomes) {
 		if (ok === "placed") placed += 1;
 		else if (ok === "refused") refused += 1;
 	}
@@ -1195,7 +1233,8 @@ export async function retryOrphanCancels(
 
 /** Cancel one owned bid and confirm it before the ledger frees its cash. */
 export async function cancelOwnedBid(
-	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger">,
+	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger"> &
+		Partial<Pick<LateSettleTickDeps, "memory" | "fills">>,
 	bid: OwnedBid,
 	reason: string,
 	log: LoggerPort,
@@ -1229,8 +1268,19 @@ export async function cancelOwnedBid(
 			);
 			return false;
 		}
+		// VENUE_CLOSED — the market closed and the venue no longer knows the
+		// order: it was dropped at close. Our fills decide what it became.
+		if (
+			!("found" in after) &&
+			MARKET_CLOSED_REASONS.has(reason) &&
+			deps.fills !== undefined
+		) {
+			return await settleVenueClosed(deps, bid, orderId, reason, log);
+		}
 		// H2: only an observed `canceled` confirms; not_found keeps the row committed.
 		if (!("found" in after) || after.found.status !== "canceled") {
+			if (deps.memory?.cancelLogged.has(bid.row.client_order_id)) return false;
+			deps.memory?.cancelLogged.add(bid.row.client_order_id);
 			log.warn(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_CANCEL_UNCONFIRMED,
@@ -1244,7 +1294,10 @@ export async function cancelOwnedBid(
 			);
 			return false;
 		}
-		await deps.ledger.markCanceled({ client_order_id: bid.row.client_order_id });
+		await deps.ledger.markCanceled({
+			client_order_id: bid.row.client_order_id,
+			reason: "ineligible",
+		});
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
@@ -1278,12 +1331,116 @@ export async function cancelOwnedBid(
 	}
 }
 
+/**
+ * A closed market's order the venue no longer knows: read our fills on that
+ * token at that price since the post. No fill → cancelled by the venue
+ * (`venue_closed`), cash freed. A fill → recorded (shares, price) and held to
+ * redemption; an unfilled remainder is cancelled. An unreadable fill history
+ * keeps the row committed and is logged once.
+ */
+async function settleVenueClosed(
+	deps: Pick<LateSettleTickDeps, "ledger"> &
+		Partial<Pick<LateSettleTickDeps, "memory" | "fills">>,
+	bid: OwnedBid,
+	orderId: string,
+	reason: string,
+	log: LoggerPort,
+): Promise<boolean> {
+	const coid = bid.row.client_order_id;
+	const intendedUsdc = numAttr(bid.row, "size_usdc") ?? 0;
+	const intendedShares = intendedUsdc > 0 ? intendedUsdc / bid.level : 0;
+	if (!bid.tokenId || !deps.fills) return false;
+	let fill: { shares: number; usdc: number };
+	try {
+		fill = await withDeadline(
+			deps.fills({
+				mode: bid.row.mode,
+				conditionId: bid.conditionId,
+				tokenId: bid.tokenId,
+				price: bid.level,
+				sinceMs: bid.row.created_at.getTime() - 60_000,
+			}),
+			"fillHistory",
+		);
+	} catch (err: unknown) {
+		if (!deps.memory?.cancelLogged.has(coid)) {
+			deps.memory?.cancelLogged.add(coid);
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_CANCEL_UNCONFIRMED,
+					phase: "fill_history_unavailable",
+					condition_id: bid.conditionId,
+					price_level: bid.level,
+					order_id: orderId,
+					reason,
+					detail: errorDetail(err),
+				},
+				"late-settle venue-dropped order: fill history unreadable; bid stays committed",
+			);
+		}
+		return false;
+	}
+	const shares = Math.min(fill.shares, intendedShares || fill.shares);
+	if (shares > 1e-9) {
+		const full = intendedShares > 0 && shares >= intendedShares - 1e-6;
+		const usdc = Number(fill.usdc.toFixed(6));
+		await deps.ledger.markOrderId({
+			client_order_id: coid,
+			receipt: {
+				order_id: orderId,
+				client_order_id: coid,
+				status: full ? "filled" : "partial",
+				filled_size_usdc: usdc,
+				fill_price: usdc / shares,
+				total_shares: shares,
+				submitted_at: bid.row.created_at.toISOString(),
+			},
+		});
+		if (!full) {
+			await deps.ledger.markCanceled({ client_order_id: coid, reason: "venue_closed" });
+		}
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_FILLED,
+				phase: "venue_closed_filled",
+				condition_id: bid.conditionId,
+				price_level: bid.level,
+				order_id: orderId,
+				client_order_id: coid,
+				filled_shares: shares,
+				filled_size_usdc: usdc,
+				full,
+				reason,
+			},
+			"late-settle venue-dropped order had fills; held to redemption",
+		);
+		return !full;
+	}
+	await deps.ledger.markCanceled({ client_order_id: coid, reason: "venue_closed" });
+	log.info(
+		{
+			event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
+			phase: "venue_closed",
+			condition_id: bid.conditionId,
+			event_id: bid.eventId,
+			price_level: bid.level,
+			order_id: orderId,
+			client_order_id: coid,
+			reason,
+			filled_size_usdc: 0,
+		},
+		"late-settle order dropped by the venue at close with no fill; cash freed",
+	);
+	return true;
+}
+
 /** STOP_CANCELS_EVERYTHING — cancel every owned open bid of the assignment. */
 export async function cancelAllLateSettleBids(
 	deps: Pick<
 		LateSettleTickDeps,
 		"venueFor" | "ledger" | "assignment" | "logger" | "memory"
-	>,
+	> &
+		Partial<Pick<LateSettleTickDeps, "fills">>,
 ): Promise<number> {
 	await retryOrphanCancels(deps, deps.logger);
 	const rows = (

@@ -2465,9 +2465,9 @@ function createContainer(): Container {
 				.limit(1);
 			if (!current()) return;
 			if (!owner?.ownerUserId) return skip("assignment_account_missing");
-			const { PolymarketSportsResultsClient } = await import(
-				"@cogni/poly-market-provider/adapters/polymarket"
-			);
+			const { PolymarketSportsResultsClient, PolymarketDataApiClient } =
+				await import("@cogni/poly-market-provider/adapters/polymarket");
+			const lateSettleDataApi = new PolymarketDataApiClient();
 			const tenant = {
 				billing_account_id: resolved.billingAccountId,
 				created_by_user_id: owner.ownerUserId,
@@ -2491,10 +2491,13 @@ function createContainer(): Container {
 					claimPending: (input) => tenantLedger.claimPending(input),
 					markOrderId: (params) => orderLedger.markOrderId(params),
 					markError: (params) => orderLedger.markError(params),
-					markCanceled: ({ client_order_id }) =>
+					markCanceled: ({ client_order_id, reason }) =>
 						orderLedger.markCanceled({
 							client_order_id,
-							reason: "late_settle_ineligible",
+							reason:
+								reason === "venue_closed"
+									? "late_settle_venue_closed"
+									: "late_settle_ineligible",
 						}),
 					recordDecision: (input) => tenantLedger.recordDecision(input),
 				},
@@ -2510,6 +2513,37 @@ function createContainer(): Container {
 						getOrder: (orderId) => executor.getOrder(orderId),
 						listOpenOrders: () => executor.listOpenOrders(),
 					};
+				},
+				// Our fills on a token at a price since the post: Data API v2
+				// /v2/trades for the account's funder (maker fills included).
+				fills: async ({ mode, tokenId, price, sinceMs }) => {
+					const executor =
+						await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							resolved.billingAccountId,
+							mode,
+						);
+					const trades = await lateSettleDataApi.listUserTrades(
+						executor.funderAddress,
+						{
+							takerOnly: false,
+							sinceTs: Math.floor(sinceMs / 1000),
+							limit: 200,
+							maxPages: 3,
+						},
+					);
+					let shares = 0;
+					let usdc = 0;
+					for (const t of trades) {
+						if (
+							t.asset === tokenId &&
+							t.side === "BUY" &&
+							Math.abs(t.price - price) < 1e-9
+						) {
+							shares += t.size;
+							usdc += t.size * t.price;
+						}
+					}
+					return { shares, usdc };
 				},
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,

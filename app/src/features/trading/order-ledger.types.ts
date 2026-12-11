@@ -170,7 +170,9 @@ export type LedgerCancelReason =
   | "quote_session_stopped"
   | "quote_receipt_write_failed"
   /** task.1791071063: late-settle bid whose market closed, resolved or changed winner, or the job stopped. */
-  | "late_settle_ineligible";
+  | "late_settle_ineligible"
+  /** task.1791071063: the venue dropped a late-settle bid at market close (no fill). */
+  | "late_settle_venue_closed";
 
 /**
  * Algorithm family whose quote session owns and cancels its own resting
