@@ -5,8 +5,8 @@
 /**
  * copy_test_wallet CLI (story.5037). Each developer's own Privy server wallet with
  * a Polymarket Deposit Wallet, plus the busy-target finder for candidate placement
- * proofs. It never places orders: the CLOB geoblocks restricted regions, and routing
- * orders around that is forbidden (hub atom polymarket-two-geo-boundaries).
+ * proofs. It never places orders itself. Live local orders come from the owner's wallet
+ * on the top-priority dev's stack only (hub atoms polymarket-two-geo-boundaries, poly-local-dev).
  * Skill: poly-test-expert. Hub atom: copy-test-wallet.
  *
  * Config lives in YOUR gitignored .env.cogni (repo root; process env wins):
