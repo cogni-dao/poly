@@ -22,7 +22,9 @@
  *     not an explicit not-started marker (`NS`) and `ended` is not true; an ended game or a market that stopped accepting orders cancels
  *     every owned order (`game_over`).
  *   - REFUSAL_WITHDRAWS — every refusal cancels every owned order; the desired
- *     quote set is empty.
+ *     quote set is empty. Only the inventory cap quotes one side.
+ *   - ONE_COMMON_SIZE — both sides rest the same share count (raised to the
+ *     largest side floor), so every fill can pair.
  *   - SAME_INPUT_SAME_OUTPUT — integer tick arithmetic and sorted output.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf
@@ -100,6 +102,11 @@ export interface MarketMakerBookTop {
 export interface MarketMakerTokenMetadata {
 	readonly tickSize: number;
 	readonly minOrderShares: number;
+	/**
+	 * Venue minimum order value in USD (the paper sidecar refuses a BUY under
+	 * $1.00); null when the venue sets none. Raises the share count of a cheap side.
+	 */
+	readonly minOrderUsdc: number | null;
 	/** Taker fee rate; version 0 rests as maker and never pays it. null = unknown. */
 	readonly feeRateBps: number | null;
 	readonly negRisk: boolean;
@@ -566,10 +573,36 @@ export function planTwoSidedQuotes(
 		return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
 	}
 
-	// Rule 4 — fixed size; the venue floor applies per side.
-	const size = config.sizeShares;
-	if (size < metaA.minOrderShares - EPS || size < metaB.minOrderShares - EPS) {
-		return refuse(input, "below_floor", "min_order_shares", priced);
+	// Rule 4 — one common size for both sides: the largest of `sizeShares` and
+	// each side's floor (its minimum shares, and the venue minimum order value
+	// over its bid where the venue sets one), rounded up to whole shares. Equal
+	// sizes keep every fill pairable; `market_cap` below bounds the cost.
+	const priceA = fromTicks(bidATicks, scale);
+	const priceB = fromTicks(bidBTicks, scale);
+	const floorShares = (meta: MarketMakerTokenMetadata, price: number) =>
+		Math.max(
+			meta.minOrderShares,
+			meta.minOrderUsdc !== null && meta.minOrderUsdc > 0
+				? meta.minOrderUsdc / price
+				: 0,
+		);
+	const size = Math.ceil(
+		Math.max(
+			config.sizeShares,
+			floorShares(metaA, priceA),
+			floorShares(metaB, priceB),
+		) - EPS,
+	);
+	for (const [meta, price] of [
+		[metaA, priceA],
+		[metaB, priceB],
+	] as const) {
+		if (size < meta.minOrderShares - EPS) {
+			return refuse(input, "below_floor", "min_order_shares", priced);
+		}
+		if (size * price < (meta.minOrderUsdc ?? 0) - EPS) {
+			return refuse(input, "below_floor", "min_order_usdc", priced);
+		}
 	}
 
 	// Rule 5 — inventory cap on unmatched held shares.

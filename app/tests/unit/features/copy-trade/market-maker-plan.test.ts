@@ -57,6 +57,7 @@ function token(
 		metadata: {
 			tickSize,
 			minOrderShares: 5,
+			minOrderUsdc: 1,
 			feeRateBps: 0,
 			negRisk: false,
 			acceptingOrders: true,
@@ -460,24 +461,24 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		expect(result.intents).toEqual([]);
 	});
 
-	it("refuses below_floor and market_cap", () => {
+	it("raises both sides to a side's minimum shares, and refuses market_cap past the cap", () => {
 		const floor = token(A, "Lakers", 0.47, 0.49);
-		expect(
-			plan(
-				input({
-					tokens: [
-						{
-							...floor,
-							metadata: {
-								...(floor.metadata as NonNullable<typeof floor.metadata>),
-								minOrderShares: 10,
-							},
+		const raised = plan(
+			input({
+				tokens: [
+					{
+						...floor,
+						metadata: {
+							...(floor.metadata as NonNullable<typeof floor.metadata>),
+							minOrderShares: 10,
 						},
-						token(B, "Celtics", 0.51, 0.53),
-					],
-				}),
-			).reason,
-		).toBe("below_floor");
+					},
+					token(B, "Celtics", 0.51, 0.53),
+				],
+			}),
+		);
+		expect(raised.quotes.map((quote) => quote.shares)).toEqual([10, 10]);
+
 		expect(
 			plan(
 				input({
@@ -492,6 +493,136 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 				}),
 			).reason,
 		).toBe("market_cap");
+	});
+
+	it("raises both sides to one common size when one side is under the minimum value (0.03 -> 34 shares)", () => {
+		const result = plan(input({ tokens: complementary(3, 4) }));
+		expect(result.reason).toBe("quoted");
+		expect(
+			result.quotes.map((quote) => [
+				quote.limitPrice,
+				quote.shares,
+				quote.sizeUsdc,
+			]),
+		).toEqual([
+			[0.03, 34, 1.02],
+			[0.96, 34, 32.64],
+		]);
+		for (const quote of result.quotes)
+			expect(quote.sizeUsdc).toBeGreaterThanOrEqual(1);
+	});
+
+	it("refuses market_cap when the common size makes the pair too dear for the cap (0.001)", () => {
+		const tokens = complementary(1, 2, 1000);
+		const result = plan(input({ tokens }));
+		expect(result).toMatchObject({
+			reason: "market_cap",
+			quotes: [],
+			intents: [],
+		});
+		const roomy = plan(input({ tokens }), {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			marketCapUsd: 1_000,
+		});
+		expect(
+			roomy.quotes.map((quote) => [quote.limitPrice, quote.shares]),
+		).toEqual([
+			[0.001, 1000],
+			[0.989, 1000],
+		]);
+	});
+
+	it("yields zero BUY intents for every refusal except the inventory cap", () => {
+		const game = input().game as NonNullable<MarketMakerInput["game"]>;
+		const owned = [order("o-a", A, 0.47), order("o-b", B, 0.52)];
+		const refusals: Array<[string, MarketMakerPlan]> = [
+			[
+				"spread_too_wide",
+				plan(
+					input({
+						ownOrders: owned,
+						tokens: [
+							token(A, "Lakers", 0.4, 0.5),
+							token(B, "Celtics", 0.5, 0.6),
+						],
+					}),
+				),
+			],
+			[
+				"pair_too_dear",
+				plan(
+					input({
+						ownOrders: owned,
+						tokens: [
+							token(A, "Lakers", 0.4, 0.5, 0.1),
+							token(B, "Celtics", 0.5, 0.6, 0.1),
+						],
+					}),
+				),
+			],
+			[
+				"would_cross",
+				plan(
+					input({
+						ownOrders: owned,
+						tokens: [
+							token(A, "Lakers", 0.4, 0.42),
+							token(B, "Celtics", 0.57, 0.59),
+						],
+					}),
+				),
+			],
+			[
+				"market_cap",
+				plan(input({ ownOrders: owned }), {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					marketCapUsd: 1,
+				}),
+			],
+			[
+				"game_over",
+				plan(input({ ownOrders: owned, game: { ...game, ended: true } })),
+			],
+			[
+				"pre_game",
+				plan(input({ ownOrders: owned, game: { ...game, period: "NS" } })),
+			],
+			[
+				"other_algorithm_position",
+				plan(
+					input({
+						ownOrders: owned,
+						account: {
+							holdings: [],
+							foreignExposure: [
+								{ tokenId: A, algorithmId: null, kind: "open_order" },
+							],
+							observedAtMs: NOW - 1_000,
+						},
+					}),
+				),
+			],
+		];
+		for (const [reason, result] of refusals) {
+			expect(result.reason).toBe(reason);
+			expect(result.intents).toEqual([]);
+			expect(result.quotes).toEqual([]);
+			expect(result.cancels.map((cancel) => cancel.orderId)).toEqual([
+				"o-a",
+				"o-b",
+			]);
+		}
+		const capped = plan(
+			input({
+				account: {
+					holdings: [{ tokenId: A, shares: 15, costUsdc: 7.05 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+		);
+		expect(capped.reason).toBe("inventory_cap");
+		expect(capped.intents).toHaveLength(1);
 	});
 
 	it("keeps resting quotes that already match and replaces one whose price moved", () => {

@@ -72,7 +72,23 @@ function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
 	openRows?: OpenOrderRow[];
 	failCancel?: Set<string>;
+	/** Fake-clock cost (ms) of each port call. */
+	delays?: {
+		insert?: number;
+		venue?: number;
+		mark?: number;
+		decision?: number;
+		decide?: number;
+	};
 }) {
+	const delays = {
+		insert: 0,
+		venue: 40,
+		mark: 0,
+		decision: 0,
+		decide: 0,
+		...options.delays,
+	};
 	const log: string[] = [];
 	const lines: Record<string, unknown>[] = [];
 	let clock = 1_000_000;
@@ -81,6 +97,7 @@ function harness(options: {
 	const openRows = [...(options.openRows ?? [])];
 	const tenant = {
 		insertPending: async (input: { intent: OrderIntent }) => {
+			clock += delays.insert;
 			log.push(
 				`insert:${input.intent.attributes?.token_id}@${input.intent.limit_price}`,
 			);
@@ -92,6 +109,7 @@ function harness(options: {
 			reason: string | null;
 			outcome: string;
 		}) => {
+			clock += delays.decision;
 			log.push(`decision:${input.reason}:${input.outcome}`);
 		},
 		marketExposure: async () => [],
@@ -99,6 +117,7 @@ function harness(options: {
 	const ledger = {
 		forTenant: () => tenant,
 		markOrderId: async (params: { receipt: OrderReceipt }) => {
+			clock += delays.mark;
 			log.push(`ack:${params.receipt.order_id}`);
 		},
 		markError: async (params: { client_order_id: string; error: string }) => {
@@ -118,7 +137,7 @@ function harness(options: {
 	const venue = {
 		placeOrder: async (intent: OrderIntent): Promise<OrderReceipt> => {
 			placed += 1;
-			clock += 40;
+			clock += delays.venue;
 			intents.push(intent);
 			log.push(`place:${intent.attributes?.token_id}@${intent.limit_price}`);
 			return {
@@ -160,6 +179,7 @@ function harness(options: {
 		ledger,
 		venue,
 		decide: async (input) => {
+			clock += delays.decide;
 			inputs.push(input);
 			return options.decide(input);
 		},
@@ -323,6 +343,42 @@ describe("quote session", () => {
 			(line) => line.event === "poly.quote_session.latency",
 		);
 		expect(latency).toMatchObject({ latency_ms: 40, rests: true, token_id: A });
+	});
+
+	it("reports per-stage spans on every latency sample, timed to the venue ack", async () => {
+		const h = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			delays: { decide: 12, decision: 30, insert: 25, venue: 80, mark: 15 },
+		});
+		await h.session.idle();
+		const sample = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(sample).toMatchObject({
+			stage_queue_ms: 0,
+			stage_decide_ms: 12,
+			stage_decision_write_ms: 30,
+			stage_insert_ms: 25,
+			stage_venue_ms: 80,
+			stage_mark_ms: 15,
+			latency_ms: 12 + 30 + 25 + 80,
+			recorded_latency_ms: 12 + 30 + 25 + 80 + 15,
+		});
+	});
+
+	it("issues both sides' placements together after every cancel settled", async () => {
+		const h = harness({
+			decide: () =>
+				decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+			delays: { venue: 100 },
+		});
+		await h.session.idle();
+		const samples = h.lines.filter(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(samples).toHaveLength(2);
+		// Both inserts are issued before either venue call returns.
+		expect(h.log.slice(1, 3)).toEqual(["insert:1001@0.47", "insert:1002@0.52"]);
 	});
 
 	it("cancels orphan open rows of its identity at start and marks unacked ones error", async () => {

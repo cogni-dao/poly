@@ -236,8 +236,10 @@ const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
 /**
  * Select the lane's market (retrying every minute until one is selectable),
- * then start one quote session on it. `stop()` cancels the retry or stops the
- * session, which cancels every owned order.
+ * then start one quote session on it. When that game ends the session first
+ * cancels at the final (`game_over`), then the lane stops it and selects the
+ * next live market. `stop()` cancels the retry or stops the session, which
+ * cancels every owned order.
  */
 export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	stop(): Promise<void>;
@@ -254,16 +256,70 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let stopped = false;
 	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
 	let job: MarketMakerQuoteJobHandle | null = null;
+	let jobFacts: MarketMakerFactsFeedHandle | null = null;
+	let jobConditionId: string | null = null;
+	/** Conditions whose game this lane already quoted to the final. */
+	const finished = new Set<string>();
+	let overChecks = 0;
 
 	async function selectConditionId(): Promise<string | null> {
 		const market = deps.lane.market;
-		if (market.kind === "condition") return market.conditionId;
+		if (market.kind === "condition") {
+			return finished.has(market.conditionId) ? null : market.conditionId;
+		}
 		const nowMs = now();
 		const games = await deps.listMoneylines({
 			endDateMin: new Date(nowMs - LIVE_LOOKBACK_MS),
 			endDateMax: new Date(nowMs),
 		});
-		return selectLiveNbaMoneyline(games, nowMs)?.conditionId ?? null;
+		return (
+			selectLiveNbaMoneyline(
+				games.filter((game) => !finished.has(game.conditionId)),
+				nowMs,
+			)?.conditionId ?? null
+		);
+	}
+
+	/** The running market is over: its game ended or a token stopped accepting orders. */
+	function marketOver(): boolean {
+		const facts = jobFacts?.current();
+		if (!facts) return false;
+		return (
+			facts.game?.ended === true ||
+			facts.tokens.some((token) => token.metadata?.acceptingOrders === false)
+		);
+	}
+
+	/**
+	 * While a session runs, check every interval whether its market is over.
+	 * The first observation leaves the session one interval to refuse
+	 * `game_over` and cancel at the final; the second stops it and selects the
+	 * next live market.
+	 */
+	async function watch(): Promise<void> {
+		timer = null;
+		if (!live() || job === null) return;
+		overChecks = marketOver() ? overChecks + 1 : 0;
+		if (overChecks >= 2 && jobConditionId !== null) {
+			const ended = jobConditionId;
+			finished.add(ended);
+			const stopping = job;
+			job = null;
+			jobFacts = null;
+			jobConditionId = null;
+			overChecks = 0;
+			await stopping.stop();
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "market_finished",
+					condition_id: ended,
+				},
+				"market-maker market finished; selecting the next live market",
+			);
+			return attempt();
+		}
+		if (live()) timer = schedule(() => void watch(), everyMs);
 	}
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
@@ -293,6 +349,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						return;
 					}
 					job = deps.startJob(assignment, facts);
+					jobFacts = facts;
+					jobConditionId = conditionId;
+					overChecks = 0;
+					timer = schedule(() => void watch(), everyMs);
 					log.info(
 						{
 							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

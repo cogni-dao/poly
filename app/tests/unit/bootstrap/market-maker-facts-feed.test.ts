@@ -52,6 +52,7 @@ const ASSIGNMENT = marketMakerAssignment(LANE, CONDITION, [
 const RULES: MarketMakerTokenMetadata = {
 	tickSize: 0.01,
 	minOrderShares: 5,
+	minOrderUsdc: 1,
 	feeRateBps: 0,
 	negRisk: false,
 	acceptingOrders: true,
@@ -403,6 +404,78 @@ describe("market-maker lane", () => {
 		await tick();
 		expect(h.started).toHaveLength(1);
 		await h.lane.stop();
+	});
+
+	it("after the final, cancels through the session, then quotes the next live game", async () => {
+		const nowRef = { ms: Date.parse("2026-12-11T00:10:00Z") };
+		const retries: Array<() => void> = [];
+		const started: string[] = [];
+		const stopped: string[] = [];
+		const ended = new Set<string>();
+		const lane = startMarketMakerLane({
+			lane: LANE,
+			listMoneylines: async () =>
+				parseGammaMarketGames(gamma.moneylines).map((game) =>
+					game.state
+						? { ...game, state: { ...game.state, period: "Q1" } }
+						: game,
+				),
+			readConditionTokens: async () => [
+				{ tokenId: TOKEN_A, outcome: "A" },
+				{ tokenId: TOKEN_B, outcome: "B" },
+			],
+			createFeed: (assignment) => ({
+				current: () => ({
+					conditionId: assignment.conditionId,
+					tokens: [],
+					game: {
+						startedAtMs: 0,
+						ended: ended.has(assignment.conditionId),
+						period: "Q4",
+						observedAtMs: nowRef.ms,
+					},
+				}),
+				subscribe: () => () => {},
+				stop() {},
+				refresh: async () => {},
+				bookQuality: () => ({}),
+			}),
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return {
+					state: () => "resting",
+					stop: async () => {
+						stopped.push(assignment.conditionId);
+					},
+				};
+			},
+			logger: silent,
+			now: () => nowRef.ms,
+			setTimeout: ((fn: () => void) => {
+				retries.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const run = async () => {
+			const next = retries.shift();
+			next?.();
+			await tick();
+		};
+		await tick();
+		expect(started).toHaveLength(1);
+		const first = started[0] as string;
+		await run(); // still live: keep quoting
+		expect(stopped).toEqual([]);
+		ended.add(first);
+		await run(); // first sight of the final: the session cancels via game_over
+		expect(stopped).toEqual([]);
+		await run(); // second sight: stop it and pick the next live game
+		expect(stopped).toEqual([first]);
+		expect(started).toHaveLength(2);
+		expect(started[1]).not.toBe(first);
+		await lane.stop();
+		expect(stopped).toEqual([first, started[1]]);
 	});
 
 	it("starts no session once the leader that started the lane lost its epoch", async () => {

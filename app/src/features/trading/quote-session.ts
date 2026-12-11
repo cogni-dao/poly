@@ -341,11 +341,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
+	/** Per-evaluation stage timings (ms) carried onto every latency sample. */
+	interface EvaluationTiming {
+		/** Trigger observed -> evaluation start: time spent queued behind earlier work. */
+		queueMs: number;
+		decideMs: number;
+		decisionWriteMs: number;
+		cancelMs: number;
+		/** The input snapshot is already persisted in this evaluation. */
+		snapshotPersisted: boolean;
+	}
+
 	async function place(
 		order: QuoteOrderIntent,
 		decision: QuoteDecision,
 		trigger: QuoteTrigger,
 		nowMs: number,
+		timing: EvaluationTiming,
 	): Promise<void> {
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
@@ -371,13 +383,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...decision.lineage,
 			},
 		};
+		// The snapshot row is content-addressed: when this evaluation's decision
+		// row already wrote it, orders skip the insert-and-verify round trip.
+		const carrySnapshot = !timing.snapshotPersisted;
+		const insertStartMs = deps.now();
 		try {
 			await tenantLedger.insertPending({
 				target_id: deps.targetId,
 				fill_id: fillId,
 				observed_at: new Date(nowMs),
 				intent,
-				input_snapshot: decision.inputSnapshot,
+				...(carrySnapshot ? { input_snapshot: decision.inputSnapshot } : {}),
 			});
 		} catch (error) {
 			if (error instanceof AlreadyRestingError) {
@@ -420,14 +436,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					token_id: order.tokenId,
 					level: order.level,
 					limit_price: order.limitPrice,
+					shares: order.shares,
+					size_usdc: order.sizeUsdc,
 					errorCode: code,
 				},
 				"quote placement failed",
 			);
 			return;
 		}
+		// The order rests once the venue acknowledges it; the ledger receipt
+		// write below is bookkeeping, timed separately.
+		const venueAckMs = deps.now();
 		await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
-		const ackAtMs = deps.now();
+		const recordedAtMs = deps.now();
 		const rests =
 			typeof receipt.order_id === "string" &&
 			receipt.order_id.length > 0 &&
@@ -443,18 +464,29 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				level: order.level,
 				limitPrice: order.limitPrice,
 				shares: order.shares,
-				placedAtMs: ackAtMs,
+				placedAtMs: venueAckMs,
 			});
 		}
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_LATENCY,
-				latency_ms: ackAtMs - trigger.observedAtMs,
-				place_ms: ackAtMs - sentAtMs,
+				/** Book change observed -> venue acknowledged the resting order. */
+				latency_ms: venueAckMs - trigger.observedAtMs,
+				/** Book change observed -> the receipt is in the ledger. */
+				recorded_latency_ms: recordedAtMs - trigger.observedAtMs,
+				place_ms: venueAckMs - sentAtMs,
+				stage_queue_ms: timing.queueMs,
+				stage_decide_ms: timing.decideMs,
+				stage_decision_write_ms: timing.decisionWriteMs,
+				stage_cancel_ms: timing.cancelMs,
+				stage_insert_ms: sentAtMs - insertStartMs,
+				stage_venue_ms: venueAckMs - sentAtMs,
+				stage_mark_ms: recordedAtMs - venueAckMs,
 				trigger_reason: trigger.reason,
 				token_id: order.tokenId,
 				level: order.level,
 				limit_price: order.limitPrice,
+				shares: order.shares,
 				venue_status: receipt.status,
 				rests,
 				correlation_id: decision.lineage.correlation_id,
@@ -508,7 +540,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	}
 
 	async function evaluate(trigger: QuoteTrigger): Promise<void> {
-		const nowMs = deps.now();
+		const startMs = deps.now();
+		const nowMs = startMs;
+		const timing: EvaluationTiming = {
+			queueMs: Math.max(0, startMs - trigger.observedAtMs),
+			decideMs: 0,
+			decisionWriteMs: 0,
+			cancelMs: 0,
+			snapshotPersisted: false,
+		};
 		// Re-place aged orders so a live session never reaches the sweep's age.
 		for (const order of [...owned]) {
 			if (nowMs - order.placedAtMs >= refreshMs) {
@@ -517,14 +557,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 		}
 		evaluationSeq += 1;
+		const decideStartMs = deps.now();
 		const decision = await deps.decide({
 			nowMs,
 			correlationId: `${deps.sessionId}:${evaluationSeq}`,
 			trigger,
 			ownOrders: [...owned],
 		});
+		timing.decideMs = deps.now() - decideStartMs;
 		if (decision.signature !== lastSignature) {
+			const writeStartMs = deps.now();
 			await recordDecision(decision, nowMs);
+			timing.decisionWriteMs = deps.now() - writeStartMs;
+			timing.snapshotPersisted = true;
 			lastSignature = decision.signature;
 		}
 		if (decision.status === "blocked") {
@@ -534,23 +579,43 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			});
 			return;
 		}
-		for (const directive of decision.cancellations) {
+		// CANCEL_THEN_REPLACE: every cancel settles before the first placement.
+		// Sides are independent, so each phase runs both sides at once.
+		const cancels = decision.cancellations.flatMap((directive) => {
 			const order = owned.find((row) => row.orderId === directive.orderId);
-			if (!order) continue;
+			return order ? [order] : [];
+		});
+		if (cancels.length > 0) {
 			setState("cancel_pending");
-			await cancelOne(order, "quote_replaced");
+			const cancelStartMs = deps.now();
+			const settled = await Promise.allSettled(
+				cancels.map((order) => cancelOne(order, "quote_replaced")),
+			);
+			timing.cancelMs = deps.now() - cancelStartMs;
+			const failed = settled.find((result) => result.status === "rejected");
+			if (failed && failed.status === "rejected") throw failed.reason;
 		}
-		for (const order of decision.orders) {
+		const sides = new Set<string>();
+		const placements = decision.orders.filter((order) => {
+			const side = `${order.tokenId}:${order.level}`;
+			if (sides.has(side)) return false;
+			sides.add(side);
 			if (
 				owned.some(
 					(row) => row.tokenId === order.tokenId && row.level === order.level,
 				)
 			) {
-				continue;
+				return false;
 			}
 			const coolingUntil = placeCooldown.get(`${order.tokenId}:${order.level}`);
-			if (coolingUntil !== undefined && nowMs < coolingUntil) continue;
-			await place(order, decision, trigger, nowMs);
+			return coolingUntil === undefined || nowMs >= coolingUntil;
+		});
+		const placed = await Promise.allSettled(
+			placements.map((order) => place(order, decision, trigger, nowMs, timing)),
+		);
+		const placeFailure = placed.find((result) => result.status === "rejected");
+		if (placeFailure && placeFailure.status === "rejected") {
+			throw placeFailure.reason;
 		}
 		setState(owned.length > 0 ? "resting" : "ready", {
 			reason: decision.reason,

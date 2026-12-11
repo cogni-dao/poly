@@ -46,6 +46,14 @@ export interface MarketMakerSources {
 	close(): Promise<void>;
 }
 
+/**
+ * Venue minimum order value, USD. The paper sidecar refuses a BUY under $1.00
+ * (candidate-a validation, 2026-12-11: `Minimum buy order size is $1.00`), and
+ * the CLOB applies the same $1 to marketable BUYs; slice 1a's metadata carries
+ * no notional minimum, so this is the one source until it does.
+ */
+export const VENUE_MIN_ORDER_USDC = 1;
+
 /** Rules cache lifetime: short, so `acceptingOrders` flips reach the planner fast. */
 const METADATA_TTL_MS = 30_000;
 
@@ -85,6 +93,7 @@ export function metadataFromRead(
 	return {
 		tickSize: meta.tickSize,
 		minOrderShares: meta.minOrderSize,
+		minOrderUsdc: VENUE_MIN_ORDER_USDC,
 		// `null` schedule = fees disabled (a known zero); else the taker rate.
 		feeRateBps: meta.feeSchedule === null ? 0 : meta.feeSchedule.rate * 10_000,
 		negRisk: meta.negRisk,
