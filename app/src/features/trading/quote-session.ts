@@ -206,6 +206,25 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let decisionSeq = 0;
 	let lastSignature: string | null = null;
 	let stopPromise: Promise<void> | null = null;
+	/** Decision reasons since the last summary line (refusals included). */
+	let reasonCounts: Record<string, number> = {};
+
+	/** One bounded line per resync interval: how often each reason decided. */
+	function logReasonSummary(): void {
+		if (Object.keys(reasonCounts).length === 0) return;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "reason_summary",
+				reasons: reasonCounts,
+				evaluations: Object.values(reasonCounts).reduce((a, b) => a + b, 0),
+				state,
+				owned_orders: owned.length,
+			},
+			"quote session decision reasons since the last summary",
+		);
+		reasonCounts = {};
+	}
 
 	function setState(
 		next: QuoteSessionState,
@@ -565,6 +584,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			ownOrders: [...owned],
 		});
 		timing.decideMs = deps.now() - decideStartMs;
+		reasonCounts[decision.reason] = (reasonCounts[decision.reason] ?? 0) + 1;
 		if (decision.signature !== lastSignature) {
 			const writeStartMs = deps.now();
 			await recordDecision(decision, nowMs);
@@ -664,6 +684,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	}
 
 	const resyncTimer = scheduleInterval(() => {
+		logReasonSummary();
 		resyncDue = true;
 		wake({ reason: "resync", observedAtMs: deps.now() });
 	}, resyncMs);
@@ -699,6 +720,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		cancelInterval(resyncTimer);
 		pending = null;
 		while (draining) await draining;
+		logReasonSummary();
 		const failed = await cancelAll("quote_session_stopped");
 		let orphans = 0;
 		try {

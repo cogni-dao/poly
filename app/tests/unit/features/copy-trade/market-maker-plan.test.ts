@@ -407,6 +407,24 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		expect(past.diagnostics.withheldTokenId).toBe(A);
 	});
 
+	it("scales the inventory cap to twice the common size, so one raised fill stays two-sided", () => {
+		const tokens = complementary(3, 4);
+		const holding = (shares: number) => ({
+			holdings: [{ tokenId: A, shares, costUsdc: shares * 0.03 }],
+			foreignExposure: [],
+			observedAtMs: NOW - 1_000,
+		});
+		const afterOneFill = plan(input({ tokens, account: holding(34) }));
+		expect(afterOneFill.reason).toBe("quoted");
+		expect(afterOneFill.diagnostics).toMatchObject({
+			sizeShares: 34,
+			inventoryCapShares: 68,
+		});
+		const pastCap = plan(input({ tokens, account: holding(69) }));
+		expect(pastCap.reason).toBe("inventory_cap");
+		expect(pastCap.quotes.map((quote) => quote.tokenId)).toEqual([B]);
+	});
+
 	it("refuses other_algorithm_position and withdraws its own quotes", () => {
 		const result = plan(
 			input({

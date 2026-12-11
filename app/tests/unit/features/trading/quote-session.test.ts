@@ -381,6 +381,31 @@ describe("quote session", () => {
 		expect(h.log.slice(1, 3)).toEqual(["insert:1001@0.47", "insert:1002@0.52"]);
 	});
 
+	it("summarizes how often each reason decided, refusals included", async () => {
+		let reason = "market_cap";
+		const h = harness({
+			decide: () =>
+				decision({
+					signature: reason,
+					reason,
+					quoting: false,
+					status: "skipped",
+				}),
+		});
+		await h.session.idle();
+		for (const next of ["market_cap", "market_cap", "pre_game"]) {
+			reason = next;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+		}
+		await h.session.stop();
+		const summary = h.lines.find((line) => line.phase === "reason_summary");
+		expect(summary).toMatchObject({
+			reasons: { market_cap: 3, pre_game: 1 },
+			evaluations: 4,
+		});
+	});
+
 	it("cancels orphan open rows of its identity at start and marks unacked ones error", async () => {
 		const row = (
 			clientOrderId: string,

@@ -221,6 +221,9 @@ export interface MarketMakerDiagnostics {
 	readonly heldCostUsdc: number | null;
 	/** The side withheld by `inventory_cap`. */
 	readonly withheldTokenId: string | null;
+	/** Common size per side and the effective inventory cap, max(cap, 2 × size). */
+	readonly sizeShares: number | null;
+	readonly inventoryCapShares: number | null;
 }
 
 export interface MarketMakerPlan {
@@ -246,6 +249,8 @@ const EMPTY_DIAGNOSTICS: MarketMakerDiagnostics = Object.freeze({
 	plannedCostUsdc: null,
 	heldCostUsdc: null,
 	withheldTokenId: null,
+	sizeShares: null,
+	inventoryCapShares: null,
 });
 
 function finitePositive(value: unknown): value is number {
@@ -629,10 +634,12 @@ export function planTwoSidedQuotes(
 		{ token: tokenA, bidTicks: bidATicks },
 		{ token: tokenB, bidTicks: bidBTicks },
 	];
+	// Rule 5 scales with the common size so one fill of a raised size never
+	// makes the session one-sided: effective cap = max(cap, 2 × size).
+	const inventoryCap = Math.max(config.inventoryCapShares, 2 * size);
 	let withheldTokenId: string | null = null;
 	const quotedSides = sides.filter((side, index) => {
-		const over =
-			(unmatchedShares[index] ?? 0) > config.inventoryCapShares + EPS;
+		const over = (unmatchedShares[index] ?? 0) > inventoryCap + EPS;
 		if (over) withheldTokenId = side.token.tokenId;
 		return !over;
 	});
@@ -656,6 +663,8 @@ export function planTwoSidedQuotes(
 		plannedCostUsdc,
 		heldCostUsdc,
 		withheldTokenId,
+		sizeShares: size,
+		inventoryCapShares: inventoryCap,
 	};
 
 	// Rule 4 (cap) — planned plus held cost within the market cap.
