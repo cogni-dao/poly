@@ -177,22 +177,29 @@ export function startLateSettleJob(
 			// A timed-out placement may still be accepted by the venue. Do not
 			// finish shutdown until its receipt and cleanup have been handled.
 			if (running) await running;
+			const cancelOwned = () =>
+				cancelAllLateSettleBids({
+					...deps,
+					memory,
+					logger: log,
+				}).catch((err: unknown) => {
+					log.error(
+						{
+							event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
+							phase: "stop_cancel_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"late-settle stop could not cancel owned bids",
+					);
+					return -1;
+				});
+			const firstCancelled = await cancelOwned();
 			await Promise.allSettled([...memory.pendingPlacements]);
-			const cancelled = await cancelAllLateSettleBids({
-				...deps,
-				memory,
-				logger: log,
-			}).catch((err: unknown) => {
-				log.error(
-					{
-						event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
-						phase: "stop_cancel_failed",
-						err: err instanceof Error ? err.message : String(err),
-					},
-					"late-settle stop could not cancel owned bids",
-				);
-				return -1;
-			});
+			const finalCancelled = await cancelOwned();
+			const cancelled =
+				firstCancelled < 0 || finalCancelled < 0
+					? -1
+					: firstCancelled + finalCancelled;
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,

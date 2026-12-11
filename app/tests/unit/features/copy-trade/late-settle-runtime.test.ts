@@ -21,6 +21,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	LATE_SETTLE_LANE_ASSIGNMENTS,
 	resolveLateSettleLane,
+	startLateSettleJob,
 } from "@/bootstrap/jobs/late-settle.job";
 import {
 	createLateSettleMemory,
@@ -613,6 +614,44 @@ describe("runLateSettleTick", () => {
 		});
 		expect(result.placed).toBe(0);
 		expect(v.cancelled).toHaveLength(1);
+	});
+
+	it("cancels known bids before waiting for a hung placement, then cleans up a late receipt", async () => {
+		vi.useFakeTimers();
+		try {
+			const { c } = client(() => [candidate()]);
+			const ledger = memoryLedger();
+			const v = venue();
+			const place = v.port.placeBuy;
+			let resolveLate: ((receipt: OrderReceipt) => void) | undefined;
+			let calls = 0;
+			v.port.placeBuy = (intent) => {
+				calls++;
+				return calls === 1
+					? place(intent)
+					: new Promise((resolve) => {
+							resolveLate = resolve;
+						});
+			};
+			const stop = startLateSettleJob(deps(c, ledger, v));
+			for (let i = 0; i < 100 && !resolveLate; i++) await Promise.resolve();
+			expect(resolveLate).toBeDefined();
+			const stopping = stop();
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(v.cancelled).toContain("order-1");
+			expect(ledger.rows.some((row) => row.status === "pending")).toBe(true);
+			resolveLate?.({
+				order_id: "late",
+				client_order_id: ledger.rows[1]?.client_order_id ?? "",
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: new Date(NOW).toISOString(),
+			});
+			await stopping;
+			expect(v.cancelled).toContain("late");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("owns and cancels receipts arriving after the placement timeout", async () => {
