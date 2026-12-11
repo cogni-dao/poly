@@ -174,3 +174,58 @@ describe("steering census instants", () => {
 		).toThrow();
 	});
 });
+
+describe("steering census stop rows", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "steering-census-stops-"));
+	afterAll(() => rmSync(dir, { force: true, recursive: true }));
+	const said = (at: string, text: string) => ({
+		type: "assistant",
+		timestamp: `2026-12-11T${at}.000Z`,
+		message: { content: [{ type: "text", text }] },
+	});
+	const asked = (at: string, content: string) => ({
+		type: "user",
+		timestamp: `2026-12-11T${at}.000Z`,
+		message: { content },
+	});
+	const status = (row: string) =>
+		`| item | links | status | next |\n|---|---|---|---|\n${row}\n\n> 👉 **Bottom line —** b.`;
+	writeFileSync(
+		path.join(dir, "ssss0000-s.jsonl"),
+		[
+			asked("09:00:00", "go"),
+			said("09:01:00", status("| [t](u) | — | 🔵 needs_implement | code |")),
+			asked("09:02:00", "keep going"),
+			said("09:03:00", "thinking, no block"),
+			asked("09:04:00", "status?"),
+			said("09:05:00", status("| [t](u) | — | 👉 needs_merge | 👉 merge |")),
+		]
+			.map((e) => JSON.stringify(e))
+			.join("\n"),
+	);
+	const STOPS = path.join(
+		REPO,
+		"docs/research/steering-census-2026-12-09/stops-baseline.jsonl",
+	);
+
+	it("counts each turn-ending status block once, with the hook's rule", () => {
+		const out = census("--stops", "--projects", path.join(dir, "*.jsonl"));
+		expect([out.stops, out.agent_row_stops]).toEqual([2, 1]);
+	});
+
+	it("drops sessions that started before --started-after", () => {
+		const out = census(
+			"--stops",
+			"--projects",
+			path.join(dir, "*.jsonl"),
+			"--started-after",
+			"2026-12-11T09:00:01Z",
+		);
+		expect(out.stops).toBe(0);
+	});
+
+	it("keeps the frozen stop baseline at 113 of 150", () => {
+		const out = census("--stops", "--from-ledger", STOPS);
+		expect([out.agent_row_stops, out.stops]).toEqual([113, 150]);
+	});
+});
