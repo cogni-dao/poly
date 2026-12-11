@@ -14,8 +14,9 @@
  *   - BOOK_FACT_PER_FRAME — every book-family frame yields one `BookTopRead` per token it touches (`polymarket.book-tracker.ts`); a crossed, one-sided, malformed, out-of-sequence or desynced book is a named refusal, never a default. A socket close emits `disconnected` for every tracked token and clears every book; a dropped book is resynced with an unsubscribe→subscribe pair that leaves the refcounts untouched.
  *   - BOOK_LOGS_BOUNDED — one `poly.market_data.book.summary` line per subscribed token per summary interval (default 60 s) plus one `poly.market_data.book.refused` line the first time in an interval that a token enters each refusal reason, and at most one `poly.market_data.book.listener_error` per token per interval; resyncs and further listener throws are counted in the summary; never one line per frame.
  *   - TRACKED_TOKENS_ONLY — book state, facts and summaries exist only for tokens with a subscriber; a frame in flight after the last unsubscribe is dropped.
- *   - RESYNC_BUDGET — a dropped book is resynced at most once per per-token cooldown (2 s doubling to 60 s, reset when a level change proves the book consistent); a resync whose snapshot never arrives is re-sent when the cooldown ends.
- *   - LISTENER_ISOLATION — each `onBook` listener call is wrapped; a throw is logged and counted, and resync frames and reconnects are scheduled before listeners run.
+ *   - RESYNC_BUDGET — a dropped book is resynced at most once per per-token cooldown (2 s doubling to 60 s); the cooldown resets only after the book stays consistent for the current cooldown (at most 60 s); a resync whose snapshot never arrives is re-sent when the cooldown ends.
+ *   - LISTENER_ISOLATION — every `onBook`, `onState` and `onTrade` listener call is wrapped; a throw is logged (book: once per token per interval; state/trade: `poly.wallet_watch.ws.listener_error` once per kind per minute) and never stops a reconnect, a resync or the rest of a batched message.
+ *   - FINAL_SUMMARY — the last unsubscribe of a token, and `close()`, write its summary (`final: true`, with `elapsed_ms` of the partial window) before its state is dropped.
  * Side-effects: opens a single TCP/TLS WS to `wss://ws-subscriptions-clob.polymarket.com/ws/market`; logger emissions; setInterval/setTimeout for heartbeat + backoff.
  * Links: docs https://docs.polymarket.com/market-data/realtime-data , https://docs.polymarket.com/nex/market-feed-sequencing ; task.0322, task.1791071064
  * @public
@@ -34,6 +35,9 @@ import {
   createPolymarketBookTracker,
   isPolymarketBookEvent,
 } from "./polymarket.book-tracker.js";
+
+/** Stable log event for a throwing `onState` / `onTrade` listener. */
+export const WS_LISTENER_ERROR_EVENT = "poly.wallet_watch.ws.listener_error";
 
 /** Stable log event names for the book stream. */
 export const POLYMARKET_BOOK_EVENTS = {
@@ -124,12 +128,18 @@ interface BookTokenStats {
   ignored: number;
   resyncs: number;
   listenerErrors: number;
+  /** Levels pruned as matched or cancelled at the venue (VENUE_TOP_PRUNES). */
+  prunedLevels: number;
+  /** Monotonic start of this summary window. */
+  sinceMono: number;
   /** Refusal reasons already logged this interval (BOOK_LOGS_BOUNDED). */
   loggedReasons: Set<BookTopUnavailableReason>;
 }
 
-function emptyStats(): BookTokenStats {
+function emptyStats(sinceMono: number): BookTokenStats {
   return {
+    prunedLevels: 0,
+    sinceMono,
     frames: 0,
     available: 0,
     refused: {},
@@ -148,6 +158,8 @@ interface ResyncState {
   attempts: number;
   /** Cooldown after the last send; on expiry a still-wanted resync is re-sent. */
   timer: ReturnType<typeof setTimeout> | null;
+  /** Monotonic receive time of the first consistent change in the current consistent run; `null` after any refusal. */
+  consistentSinceMono: number | null;
 }
 
 export function createPolymarketWsClient(
@@ -199,8 +211,39 @@ export function createPolymarketWsClient(
   let reconnectAttempts = 0;
   let closed = false;
 
+  /** LISTENER_ISOLATION — throttle state per listener kind for `poly.wallet_watch.ws.listener_error`. */
+  const listenerErrorLog = new Map<
+    "state" | "trade",
+    { lastLoggedMono: number; suppressed: number }
+  >();
+
+  function reportListenerError(kind: "state" | "trade", err: unknown) {
+    const now = monotonicNow();
+    const entry = listenerErrorLog.get(kind);
+    if (entry && now - entry.lastLoggedMono < 60_000) {
+      entry.suppressed += 1;
+      return;
+    }
+    log.error(
+      {
+        event: WS_LISTENER_ERROR_EVENT,
+        listener: kind,
+        err: err instanceof Error ? err.message : String(err),
+        suppressed_since_last: entry?.suppressed ?? 0,
+      },
+      "ws listener threw; further throws within a minute are counted"
+    );
+    listenerErrorLog.set(kind, { lastLoggedMono: now, suppressed: 0 });
+  }
+
   function emitState(state: WsConnectionState) {
-    for (const l of stateListeners) l(state);
+    for (const l of stateListeners) {
+      try {
+        l(state);
+      } catch (err) {
+        reportListenerError("state", err);
+      }
+    }
   }
 
   function frameContext(): BookFrameContext {
@@ -214,7 +257,7 @@ export function createPolymarketWsClient(
   function statsFor(tokenId: string): BookTokenStats {
     let stats = bookStats.get(tokenId);
     if (!stats) {
-      stats = emptyStats();
+      stats = emptyStats(monotonicNow());
       bookStats.set(tokenId, stats);
     }
     return stats;
@@ -233,7 +276,26 @@ export function createPolymarketWsClient(
   /** BOOK_LOGS_BOUNDED — one line per tracked token per interval. */
   function logBookSummaries() {
     const now = monotonicNow();
-    for (const tokenId of bookTracker.tokens()) {
+    for (const tokenId of bookTracker.tokens()) logBookSummary(tokenId, now, false);
+    if (unattributedMalformed > 0) {
+      bookLog.warn(
+        {
+          event: POLYMARKET_BOOK_EVENTS.refused,
+          token_id: null,
+          reason: "malformed",
+          detail: "unattributed",
+          count: unattributedMalformed,
+          interval_ms: bookSummaryMs,
+        },
+        "book frames refused without a token id"
+      );
+      unattributedMalformed = 0;
+    }
+  }
+
+  /** One summary line for one token; `final` marks the line written on its last unsubscribe. */
+  function logBookSummary(tokenId: string, now: number, final: boolean) {
+    {
       const stats = statsFor(tokenId);
       const last = bookTracker.current(tokenId);
       const read = last ? assessBookTopFreshness(last, now, bookStaleAfterMs) : null;
@@ -252,6 +314,8 @@ export function createPolymarketWsClient(
           resyncs: stats.resyncs,
           resync_pending: resyncs.get(tokenId)?.wanted ?? false,
           listener_errors: stats.listenerErrors,
+          pruned_levels: stats.prunedLevels,
+          elapsed_ms: Math.round(now - stats.sinceMono),
           status: read?.status ?? "unseen",
           reason: read?.status === "unavailable" ? read.reason : null,
           best_bid: read?.status === "available" ? read.top.bestBid : null,
@@ -269,24 +333,11 @@ export function createPolymarketWsClient(
             : null,
           connection_epoch: connectionEpoch,
           interval_ms: bookSummaryMs,
+          final,
         },
         "book summary"
       );
-      bookStats.set(tokenId, emptyStats());
-    }
-    if (unattributedMalformed > 0) {
-      bookLog.warn(
-        {
-          event: POLYMARKET_BOOK_EVENTS.refused,
-          token_id: null,
-          reason: "malformed",
-          detail: "unattributed",
-          count: unattributedMalformed,
-          interval_ms: bookSummaryMs,
-        },
-        "book frames refused without a token id"
-      );
-      unattributedMalformed = 0;
+      bookStats.set(tokenId, emptyStats(now));
     }
   }
 
@@ -297,6 +348,7 @@ export function createPolymarketWsClient(
     stats.frames += 1;
     if (read.status === "available") {
       stats.available += 1;
+      stats.prunedLevels += read.top.quality.prunedLevels;
     } else {
       stats.refused[read.reason] = (stats.refused[read.reason] ?? 0) + 1;
       const transitioned =
@@ -348,7 +400,12 @@ export function createPolymarketWsClient(
   function resyncStateFor(tokenId: string): ResyncState {
     let state = resyncs.get(tokenId);
     if (!state) {
-      state = { wanted: false, attempts: 0, timer: null };
+      state = {
+        wanted: false,
+        attempts: 0,
+        timer: null,
+        consistentSinceMono: null,
+      };
       resyncs.set(tokenId, state);
     }
     return state;
@@ -367,10 +424,11 @@ export function createPolymarketWsClient(
 
   /**
    * RESYNC_BUDGET — send unsubscribe→subscribe at most once per cooldown per
-   * token. The cooldown doubles with each resync until the book proves
-   * consistent (an available fact from a level change), capped at
-   * `resyncMaxMs`. When the cooldown ends and no snapshot has arrived, the
-   * resync is re-sent, so a lost snapshot cannot strand the token.
+   * token. The cooldown doubles with each resync, capped at `resyncMaxMs`, and
+   * resets only after the book stays consistent (available level changes, with
+   * no refusal in between) for the current cooldown. When the cooldown ends and
+   * no snapshot has arrived, the resync is re-sent, so a lost snapshot cannot
+   * strand the token.
    */
   function pumpResync(tokenId: string) {
     const state = resyncs.get(tokenId);
@@ -411,8 +469,20 @@ export function createPolymarketWsClient(
         read.reason === "crossed" ||
         read.reason === "one_sided");
     if (snapshotLanded) state.wanted = false;
+    // RESYNC_BUDGET — the cooldown resets only after the book stays consistent
+    // for the current cooldown (at most `resyncMaxMs`), not after one change.
     if (read.status === "available" && trigger === "price_change") {
-      state.attempts = 0;
+      const at = read.top.receivedAtMonoMs;
+      if (state.consistentSinceMono === null) state.consistentSinceMono = at;
+      const cooldown =
+        state.attempts === 0
+          ? 0
+          : Math.min(resyncBaseMs * 2 ** (state.attempts - 1), resyncMaxMs);
+      if (at - state.consistentSinceMono >= cooldown) state.attempts = 0;
+    } else if (read.status !== "available") {
+      // An available snapshot does not break the run: the venue sends one after
+      // every trade. Only a refusal does.
+      state.consistentSinceMono = null;
     }
   }
 
@@ -598,7 +668,13 @@ export function createPolymarketWsClient(
         },
         "ws trade frame"
       );
-      for (const l of tradeListeners) l(parsed.data);
+      for (const l of tradeListeners) {
+        try {
+          l(parsed.data);
+        } catch (err) {
+          reportListenerError("trade", err);
+        }
+      }
     }
   }
 
@@ -739,6 +815,10 @@ export function createPolymarketWsClient(
         assetRefCounts.set(assetId, current - 1);
         return;
       }
+      // P6 — flush this token's partial-minute counts before forgetting it.
+      if (bookTracker.current(assetId) !== undefined || bookStats.has(assetId)) {
+        logBookSummary(assetId, monotonicNow(), true);
+      }
       assetRefCounts.delete(assetId);
       bookTracker.remove(assetId);
       bookStats.delete(assetId);
@@ -780,6 +860,9 @@ export function createPolymarketWsClient(
         bookSummaryTimer = null;
       }
       for (const tokenId of [...resyncs.keys()]) dropResync(tokenId);
+      // FINAL_SUMMARY — flush every token's partial-window counts.
+      const now = monotonicNow();
+      for (const tokenId of bookTracker.tokens()) logBookSummary(tokenId, now, true);
       if (socket) {
         try {
           socket.close();

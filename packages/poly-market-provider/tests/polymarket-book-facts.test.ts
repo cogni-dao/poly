@@ -21,6 +21,7 @@ import {
   PolymarketClobPublicClient,
   POLYMARKET_BOOK_EVENTS,
   parseClobConditionMetadata,
+  WS_LISTENER_ERROR_EVENT,
 } from "../src/adapters/polymarket/index.js";
 import {
   assessBookTopFreshness,
@@ -707,6 +708,254 @@ describe("review defects (PR #441 Standards: H1, H2, H3)", () => {
     expect(subscribeFrames(socket, sentBefore)).toHaveLength(4);
     expect(client.getBookTop(TOKEN_A)).toMatchObject({ status: "available" });
     await client.close();
+  });
+});
+
+const lopsided = JSON.parse(
+  readFileSync(
+    new URL("./fixtures/polymarket-ws-nba-lopsided-frames.json", import.meta.url),
+    "utf8"
+  )
+) as Fixture;
+
+describe("book-feed follow-ups (task.1791071069)", () => {
+  const sent = (socket: FakeWebSocket, from = 0) =>
+    socket.sent
+      .slice(from)
+      .filter((f) => f.startsWith("{"))
+      .map((f) => JSON.parse(f) as { operation?: string });
+
+  it("replays a live lopsided in-game book with zero refusals: matched-away levels are pruned", async () => {
+    const [tokenA, tokenB] = lopsided.market.tokenIds;
+    const { client, socket, facts, setClock } = harness([tokenA, tokenB]);
+    const sentBefore = socket.sent.length;
+    for (const frame of lopsided.frames) {
+      setClock(frame.recvMonoMs, frame.recvWallMs);
+      socket.message(frame.data);
+    }
+    const refused = facts.filter((f) => f.status === "unavailable");
+    expect(refused).toEqual([]);
+    const pruned = facts.filter(
+      (f) => f.status === "available" && f.top.quality.prunedLevels > 0
+    );
+    expect(pruned.length).toBeGreaterThanOrEqual(5);
+    expect(
+      facts.every(
+        (f) =>
+          f.status === "available" &&
+          (f.top.trigger !== "price_change" || f.top.quality.wireTopMatched === true)
+      )
+    ).toBe(true);
+    expect(sent(socket, sentBefore)).toEqual([]);
+    await client.close();
+  });
+
+  it("an event split across two messages stays available; a venue level we never saw is a desync", async () => {
+    const { client, socket, facts } = harness();
+    socket.message(book(TOKEN_A, [["0.39", "4"], ["0.40", "10"]], [["0.42", "7"]]));
+    // The venue's best bid already reflects removing 0.40, which arrives next.
+    socket.message(change(TOKEN_A, "0.38", "5", "BUY", "0.39", "0.42"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: { bestBid: 0.39, bestBidSize: 4, quality: { prunedLevels: 1 } },
+    });
+    socket.message(change(TOKEN_A, "0.40", "0", "BUY", "0.39", "0.42"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: { bestBid: 0.39, quality: { prunedLevels: 0 } },
+    });
+    // A venue best above everything we hold is liquidity we never saw.
+    socket.message(change(TOKEN_A, "0.38", "6", "BUY", "0.41", "0.42"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "unavailable",
+      reason: "book_desync",
+      detail: "rebuilt=0.39/0.42 venue=0.41/0.42",
+    });
+    await client.close();
+  });
+
+  it("J-A: a consistent-then-desync pattern resyncs at most once per cooldown step", async () => {
+    vi.useFakeTimers();
+    const { client, socket, setClock } = harness([TOKEN_A]);
+    const sentBefore = socket.sent.length;
+    let mono = 1_000;
+    // Every 300 ms for 10 s: a snapshot, one consistent change, then a desync.
+    for (let cycle = 0; cycle < 34; cycle += 1) {
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.40", "11", "BUY", "0.40", "0.42"));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42"));
+      mono += 300;
+      setClock(mono);
+      await vi.advanceTimersByTimeAsync(300);
+    }
+    // Cooldowns 2 s, 4 s, 8 s → resyncs near t=0, 2 s and 6 s; never one per 2 s.
+    const resyncPairs = sent(socket, sentBefore).length / 2;
+    expect(resyncPairs).toBeGreaterThanOrEqual(2);
+    expect(resyncPairs).toBeLessThanOrEqual(3);
+    await client.close();
+  });
+
+  it("J-A: the cooldown resets only after the book stays consistent for the current cooldown", async () => {
+    const run = async (consistentForMs: number) => {
+      vi.useFakeTimers();
+      FakeWebSocket.instances = [];
+      const { client, socket, setClock } = harness([TOKEN_A]);
+      const sentBefore = socket.sent.length;
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 1, cooldown 2 s
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      setClock(10_000);
+      socket.message(change(TOKEN_A, "0.40", "11", "BUY", "0.40", "0.42"));
+      setClock(10_000 + consistentForMs);
+      socket.message(change(TOKEN_A, "0.40", "12", "BUY", "0.40", "0.42"));
+      await vi.advanceTimersByTimeAsync(2_000);
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 2
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // held
+      await vi.advanceTimersByTimeAsync(2_000);
+      const pairs = sent(socket, sentBefore).length / 2;
+      await client.close();
+      vi.useRealTimers();
+      return pairs;
+    };
+    // Consistent for the 2 s cooldown: reset, so resync 3 follows after 2 s.
+    expect(await run(2_000)).toBe(3);
+    // Consistent for 1 s only: no reset, the cooldown is 4 s, resync 3 is still held.
+    expect(await run(1_000)).toBe(2);
+  });
+
+  it("J-A: snapshots after trades do not break a consistent run; the next resync follows the 2 s base cooldown", async () => {
+    const run = async (snapshotBreaksRun: boolean) => {
+      vi.useFakeTimers();
+      FakeWebSocket.instances = [];
+      const { client, socket, setClock } = harness([TOKEN_A]);
+      const sentBefore = socket.sent.length;
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 1, cooldown 2 s
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      // Consistent changes for 2.1 s with an available post-trade book every 1 s.
+      for (let t = 0; t <= 2_100; t += 300) {
+        setClock(10_000 + t);
+        if (t % 900 === 0 && t > 0) {
+          socket.message(
+            snapshotBreaksRun
+              ? book(TOKEN_A, [["0.40", "10"]], [["0.40", "7"]]) // crossed: a refusal
+              : book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]])
+          );
+        }
+        socket.message(change(TOKEN_A, "0.40", String(11 + t), "BUY", "0.40", "0.42"));
+      }
+      await vi.advanceTimersByTimeAsync(2_000);
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 2
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // held until 2 s
+      await vi.advanceTimersByTimeAsync(2_000);
+      const pairs = sent(socket, sentBefore).length / 2;
+      await client.close();
+      vi.useRealTimers();
+      return pairs;
+    };
+    // Available snapshots keep the run: reset, resync 3 follows after 2 s.
+    expect(await run(false)).toBe(3);
+    // A refused snapshot breaks the run: no reset, the 4 s cooldown holds resync 3.
+    expect(await run(true)).toBe(2);
+  });
+
+  it("a venue side reported empty (0 or 1) prunes that side and refuses one_sided, not book_desync", async () => {
+    const { client, socket, facts } = harness();
+    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+    socket.message(change(TOKEN_A, "0.43", "5", "SELL", "0", "0.42"));
+    expect(facts.at(-1)).toMatchObject({ status: "unavailable", reason: "one_sided" });
+    socket.message(book(TOKEN_B, [["0.40", "10"]], [["0.42", "7"]]));
+    socket.message(change(TOKEN_B, "0.39", "5", "BUY", "0.40", "1"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "unavailable",
+      tokenId: TOKEN_B,
+      reason: "one_sided",
+      detail: "bid_levels=2 ask_levels=0",
+    });
+    await client.close();
+  });
+
+  it("J-B: a throwing trade listener does not drop book frames in the same message", async () => {
+    const lines: LogLine[] = [];
+    const { client, socket, facts } = harness([TOKEN_A], lines);
+    client.onTrade(() => {
+      throw new Error("trade consumer bug");
+    });
+    socket.message([
+      {
+        event_type: "last_trade_price",
+        market: CONDITION,
+        asset_id: TOKEN_A,
+        price: "0.42",
+        size: "5",
+        side: "BUY",
+        timestamp: "1796943610001",
+      },
+      book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]),
+    ]);
+    expect(facts).toHaveLength(1);
+    expect(
+      lines.filter(
+        (l) => l.obj.event === WS_LISTENER_ERROR_EVENT && l.obj.listener === "trade"
+      )
+    ).toHaveLength(1);
+    await client.close();
+  });
+
+  it("J-B: a throwing state listener does not stop the reconnect", async () => {
+    vi.useFakeTimers();
+    const { client, socket } = harness([TOKEN_A]);
+    client.onState(() => {
+      throw new Error("state consumer bug");
+    });
+    socket.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+    await client.close();
+  });
+
+  it("P6: the last unsubscribe writes the token's final summary", async () => {
+    vi.useFakeTimers();
+    const lines: LogLine[] = [];
+    const { client, socket } = harness([TOKEN_A], lines);
+    socket.message(book(TOKEN_A, [["0.55", "10"]], [["0.50", "10"]]));
+    socket.message(book(TOKEN_A, [["0.55", "10"]], [["0.50", "10"]]));
+    client.unsubscribeAsset(TOKEN_A);
+    const finals = lines.filter(
+      (l) => l.obj.event === POLYMARKET_BOOK_EVENTS.summary
+    );
+    expect(finals).toEqual([
+      expect.objectContaining({
+        obj: expect.objectContaining({
+          token_id: TOKEN_A,
+          final: true,
+          frames: 2,
+          refused: { crossed: 2 },
+        }),
+      }),
+    ]);
+    vi.advanceTimersByTime(60_000);
+    expect(
+      lines.filter((l) => l.obj.event === POLYMARKET_BOOK_EVENTS.summary)
+    ).toHaveLength(1);
+    await client.close();
+  });
+
+  it("J-C: a 2xx JSON null body is malformed, not http_error", async () => {
+    const nullBody = (async () =>
+      new Response("null", { status: 200 })) as typeof fetch;
+    const client = new PolymarketClobPublicClient({ fetch: nullBody });
+    expect(
+      await client.getConditionMetadata(
+        "0xe5452abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718"
+      )
+    ).toMatchObject({ ok: false, reason: "malformed" });
   });
 });
 

@@ -201,6 +201,7 @@ export {
 export {
   createPolymarketWsClient,
   POLYMARKET_BOOK_EVENTS,
+  WS_LISTENER_ERROR_EVENT,
   type PolymarketWsClientConfig,
   type PolymarketWsClientHandle,
   type WsConnectionState,
