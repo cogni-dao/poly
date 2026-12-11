@@ -18,8 +18,8 @@
  *   - UNKNOWN_IS_UNAVAILABLE — a missing or stale fact returns `blocked` with
  *     zero actions, never a guess. A one-sided or crossed book is incomplete
  *     or incoherent and blocks too.
- *   - LIVE_GAMES_ONLY — quote only while `startedAt` is past and `ended` is not
- *     true; an ended game or a market that stopped accepting orders cancels
+ *   - LIVE_GAMES_ONLY — quote only while `startedAt` is past, the period is
+ *     not an explicit not-started marker (`NS`) and `ended` is not true; an ended game or a market that stopped accepting orders cancels
  *     every owned order (`game_over`).
  *   - REFUSAL_WITHDRAWS — every refusal cancels every owned order; the desired
  *     quote set is empty.
@@ -40,6 +40,19 @@ export const MARKET_MAKER_STALE_AFTER_MS = Object.freeze({
 	/** Ledger holdings/foreign exposure; the runtime refreshes them every 15 s. */
 	account: 60_000,
 });
+
+/**
+ * Explicit not-started periods. A scheduled start in the past does not make a
+ * game live while the source still reports one of these (pre-tip-off quoting
+ * is the loss RN1 took pre-game).
+ */
+export const MARKET_MAKER_NOT_STARTED_PERIODS: ReadonlySet<string> = new Set([
+	"NS",
+	"PRE",
+	"PREGAME",
+	"SCHEDULED",
+	"NOT_STARTED",
+]);
 
 /** An observation stamped further than this in the future is incoherent. */
 const FUTURE_SKEW_MS = 1_000;
@@ -428,6 +441,10 @@ export function planTwoSidedQuotes(
 		return refuse(input, "pre_game", "start_unknown");
 	}
 	if (startedAtMs > nowMs) return refuse(input, "pre_game", "not_started");
+	const period = input.game.period?.trim().toUpperCase() ?? null;
+	if (period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) {
+		return refuse(input, "pre_game", "period_not_started");
+	}
 
 	for (const token of input.tokens) {
 		if (token.metadata === null) return blocked("missing_facts", "metadata");

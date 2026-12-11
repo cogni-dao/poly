@@ -367,6 +367,20 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		});
 	});
 
+	it("refuses pre_game while the source still reports period NS after the scheduled start", () => {
+		const game = input().game as NonNullable<MarketMakerInput["game"]>;
+		const result = plan(input({ game: { ...game, period: "NS" } }));
+		expect(result).toMatchObject({
+			status: "no_action",
+			reason: "pre_game",
+			detail: "period_not_started",
+			intents: [],
+		});
+		expect(plan(input({ game: { ...game, period: "Q1" } })).reason).toBe(
+			"quoted",
+		);
+	});
+
 	it("quotes one side when the other side is past the inventory cap", () => {
 		const atCap = plan(
 			input({

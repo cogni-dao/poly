@@ -3,35 +3,290 @@
 
 /**
  * Module: `@bootstrap/jobs/market-maker-facts-feed`
- * Purpose: The one adapter seam between the market-data facts of slice 1a
- *   (task.1791071064: BookTop per token from `book` / `price_change` frames,
- *   token metadata, `SportsEventState` game state) and the market-maker
- *   planner's own snapshot types (`MarketMakerFactsFeed`).
- * Scope: Wiring. Returns `null` while no provider stream exists, so the quote
- *   session never starts on guessed facts; the container logs
- *   `facts_feed_unavailable`.
+ * Purpose: Assemble the market-maker planner's market facts for one assigned
+ *   market (task.1791071054): book tops and token rules from injected sources
+ *   (the slice-1a stream and CLOB reader, mapped in `market-maker-sources.ts`)
+ *   and game state from `SportsEventState`, plus the pure live-NBA selector.
+ * Scope: Wiring plus pure mappers, in planner types only.
  * Invariants:
- *   - PLANNER_OWNS_ITS_TYPES — provider types stop here; the planner and the
- *     session see only `MarketMakerMarketFacts`.
- *   - UNKNOWN_IS_UNAVAILABLE — a token without a frame maps to `book: null`, a
- *     token without metadata to `metadata: null`, an unknown game to `null`.
- * Side-effects: none today.
- * Links: task.1791071064, task.1791071054
+ *   - PLANNER_OWNS_ITS_TYPES — the planner and the session see only
+ *     `MarketMakerMarketFacts`; provider types stop at the sources.
+ *   - UNKNOWN_IS_UNAVAILABLE — an unavailable book maps to `book: null` and
+ *     keeps its reason for the decision record; unknown rules to
+ *     `metadata: null`; an unknown game to `null`. Nothing is defaulted.
+ *   - WALL_CLOCK_STAMPS — every fact carries the wall time it was received or
+ *     read, the clock the planner ages it against.
+ *   - CHANGE_WAKES — a book update for an assigned token, a rules change or a
+ *     game-state change fires `book_change`; unchanged polls do not.
+ *   - LIVE_IS_STARTED_AND_NOT_ENDED — live means `startedAt` is past, the
+ *     period is not `NS` (or another not-started marker) and `ended !== true`;
+ *     `ended === true` is game over.
+ * Side-effects: one source subscription, two poll timers.
+ * Links: task.1791071054, task.1791071064
  * @internal
  */
 
+import type { LoggerPort } from "@cogni/poly-market-provider";
+import type { SportsEventState } from "@cogni/poly-market-provider/adapters/polymarket";
+
+import type { GammaMarketGame } from "@/adapters/server/market-data/gamma-live-game";
+import {
+	MARKET_MAKER_NOT_STARTED_PERIODS,
+	type MarketMakerBookTop,
+	type MarketMakerGameState,
+	type MarketMakerTokenMetadata,
+} from "@/features/copy-trade/market-maker/plan";
 import type {
 	MarketMakerAssignment,
 	MarketMakerFactsFeed,
+	MarketMakerMarketFacts,
 } from "@/features/copy-trade/market-maker-runtime";
+import { EVENT_NAMES } from "@/shared/observability/events";
+
+/** One book update for one token, already in planner types. */
+export interface MarketMakerBookUpdate {
+	readonly tokenId: string;
+	/** null = unavailable (no snapshot, one-sided, crossed, desync, disconnected…). */
+	readonly book: MarketMakerBookTop | null;
+	readonly unavailableReason: string | null;
+	/** Venue tick from the stream, when it stated one. */
+	readonly tickSize: number | null;
+	readonly observedAtMs: number;
+}
+
+/** Port: book updates for a set of tokens. Returns an unsubscribe fn. */
+export interface MarketMakerBookSource {
+	subscribe(
+		tokenIds: readonly string[],
+		onUpdate: (update: MarketMakerBookUpdate) => void,
+	): () => void;
+}
+
+/** Port: token rules for one token, null when unavailable. */
+export type MarketMakerMetadataReader = (
+	conditionId: string,
+	tokenId: string,
+) => Promise<MarketMakerTokenMetadata | null>;
+
+/** Planner game state; `ended` is true only when the source says so. */
+export function gameFromState(
+	state: SportsEventState | null,
+	observedAtMs: number,
+): MarketMakerGameState | null {
+	if (state === null) return null;
+	const startedAtMs =
+		state.startedAt === null ? Number.NaN : Date.parse(state.startedAt);
+	return {
+		startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : null,
+		ended: state.ended === true,
+		period: state.period,
+		observedAtMs,
+	};
+}
 
 /**
- * Build the facts feed for one assignment. Finished when task.1791071064
- * merges: subscribe its market-channel stream to the assignment's two tokens
- * and map each BookTop, metadata and game-state fact into the planner types.
+ * Pure: the earliest-started live NBA moneyline still accepting orders, ties
+ * by condition id. NBA is the event slug prefix `nba-`; live as the planner
+ * defines it (started, period not `NS`, not ended).
  */
+export function selectLiveNbaMoneyline(
+	games: readonly GammaMarketGame[],
+	nowMs: number,
+): GammaMarketGame | null {
+	const live = games
+		.filter((game) => {
+			if (game.sportsMarketType !== "moneyline") return false;
+			if (!game.eventSlug?.startsWith("nba-")) return false;
+			if (game.acceptingOrders !== true || game.closed === true) return false;
+			const startedAtMs = Date.parse(game.state?.startedAt ?? "");
+			const period = game.state?.period?.trim().toUpperCase() ?? null;
+			return (
+				Number.isFinite(startedAtMs) &&
+				startedAtMs <= nowMs &&
+				!(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) &&
+				game.state?.ended !== true
+			);
+		})
+		.map((game) => ({
+			game,
+			startedAtMs: Date.parse(game.state?.startedAt ?? ""),
+		}));
+	live.sort((a, b) =>
+		a.startedAtMs !== b.startedAtMs
+			? a.startedAtMs - b.startedAtMs
+			: a.game.conditionId < b.game.conditionId
+				? -1
+				: 1,
+	);
+	return live[0]?.game ?? null;
+}
+
+/** The quoting rule a metadata read carries, without its read stamp. */
+function ruleKey(meta: MarketMakerTokenMetadata | null): string {
+	if (meta === null) return "unavailable";
+	const { observedAtMs: _observedAtMs, ...rule } = meta;
+	return JSON.stringify(rule);
+}
+
+export interface MarketMakerFactsFeedDeps {
+	readonly assignment: MarketMakerAssignment;
+	readonly books: MarketMakerBookSource;
+	readonly readMetadata: MarketMakerMetadataReader;
+	readonly readGame: (conditionId: string) => Promise<SportsEventState | null>;
+	readonly wallNow: () => number;
+	readonly logger: LoggerPort;
+	readonly metadataRefreshMs?: number;
+	readonly gameRefreshMs?: number;
+	readonly setInterval?: typeof globalThis.setInterval;
+	readonly clearInterval?: typeof globalThis.clearInterval;
+}
+
+export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
+	metadataRefreshMs: 30_000,
+	gameRefreshMs: 10_000,
+});
+
+export interface MarketMakerFactsFeedHandle extends MarketMakerFactsFeed {
+	/** Run both polls once now; resolves when both reads settle. */
+	refresh(): Promise<void>;
+	bookQuality(): Readonly<Record<string, string | null>>;
+}
+
 export function createMarketMakerFactsFeed(
-	_assignment: MarketMakerAssignment,
-): MarketMakerFactsFeed | null {
-	return null;
+	deps: MarketMakerFactsFeedDeps,
+): MarketMakerFactsFeedHandle {
+	const { assignment } = deps;
+	const tokenIds = assignment.tokens.map((token) => token.tokenId);
+	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
+	const cancelInterval = deps.clearInterval ?? globalThis.clearInterval;
+	const log = deps.logger.child({
+		component: "market-maker-facts-feed",
+		condition_id: assignment.conditionId,
+	});
+	const books = new Map<string, MarketMakerBookUpdate>();
+	const streamTicks = new Map<string, number>();
+	const metadata = new Map<string, MarketMakerTokenMetadata | null>();
+	let game: MarketMakerGameState | null = null;
+	let gameSignature: string | null = null;
+	const listeners = new Set<(observedAtMs: number) => void>();
+	let stopped = false;
+
+	const notify = (observedAtMs: number) => {
+		for (const listener of listeners) listener(observedAtMs);
+	};
+
+	const unsubscribeBooks = deps.books.subscribe(tokenIds, (update) => {
+		if (stopped || !tokenIds.includes(update.tokenId)) return;
+		books.set(update.tokenId, update);
+		if (update.tickSize !== null)
+			streamTicks.set(update.tokenId, update.tickSize);
+		notify(update.observedAtMs);
+	});
+
+	async function refreshMetadata(): Promise<void> {
+		let changed = false;
+		for (const tokenId of tokenIds) {
+			try {
+				const read = await deps.readMetadata(assignment.conditionId, tokenId);
+				const before = ruleKey(metadata.get(tokenId) ?? null);
+				metadata.set(tokenId, read);
+				if (ruleKey(read) !== before) changed = true;
+			} catch {
+				// Keep the last read; the planner blocks once it is 10 minutes old.
+			}
+		}
+		if (changed && !stopped) notify(deps.wallNow());
+	}
+
+	async function refreshGame(): Promise<void> {
+		try {
+			const state = await deps.readGame(assignment.conditionId);
+			const observedAtMs = deps.wallNow();
+			game = gameFromState(state, observedAtMs);
+			const signature = JSON.stringify(
+				game && { s: game.startedAtMs, e: game.ended, p: game.period },
+			);
+			if (signature !== gameSignature) {
+				gameSignature = signature;
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "game_state",
+						started_at_ms: game?.startedAtMs ?? null,
+						ended: game?.ended ?? null,
+						period: game?.period ?? null,
+					},
+					"market-maker game state changed",
+				);
+				if (!stopped) notify(observedAtMs);
+			}
+		} catch {
+			// Keep the last read; the planner blocks once it is 60 s old.
+		}
+	}
+
+	const metadataTimer = scheduleInterval(
+		() => void refreshMetadata(),
+		deps.metadataRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.metadataRefreshMs,
+	);
+	const gameTimer = scheduleInterval(
+		() => void refreshGame(),
+		deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs,
+	);
+	(metadataTimer as { unref?: () => void }).unref?.();
+	(gameTimer as { unref?: () => void }).unref?.();
+
+	return {
+		current(): MarketMakerMarketFacts | null {
+			return {
+				conditionId: assignment.conditionId,
+				tokens: assignment.tokens.map((token) => {
+					const meta = metadata.get(token.tokenId) ?? null;
+					const tick = streamTicks.get(token.tokenId);
+					return {
+						tokenId: token.tokenId,
+						outcome: token.outcome,
+						book: books.get(token.tokenId)?.book ?? null,
+						metadata:
+							meta === null
+								? null
+								: tick === undefined
+									? meta
+									: { ...meta, tickSize: tick },
+					};
+				}),
+				game,
+			};
+		},
+		subscribe(onChange) {
+			listeners.add(onChange);
+			return () => listeners.delete(onChange);
+		},
+		async refresh() {
+			await Promise.all([refreshMetadata(), refreshGame()]);
+		},
+		bookQuality() {
+			return Object.fromEntries(
+				tokenIds.map((tokenId) => {
+					const update = books.get(tokenId);
+					return [
+						tokenId,
+						update === undefined
+							? "no_snapshot"
+							: update.book === null
+								? (update.unavailableReason ?? "unavailable")
+								: null,
+					];
+				}),
+			);
+		},
+		stop() {
+			if (stopped) return;
+			stopped = true;
+			cancelInterval(metadataTimer);
+			cancelInterval(gameTimer);
+			unsubscribeBooks();
+			listeners.clear();
+		},
+	};
 }

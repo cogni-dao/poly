@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Market-maker facts feed and lane (task.1791071054): planner facts from book
+ * and rule sources plus Gamma game state (a recorded `/markets` reply,
+ * 2026-12-10), the live-NBA selector and the lane's market selection loop.
+ */
+
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+import { parseGammaMarketGames } from "@/adapters/server/market-data/gamma-live-game";
+import {
+	createMarketMakerFactsFeed,
+	gameFromState,
+	type MarketMakerBookUpdate,
+	selectLiveNbaMoneyline,
+} from "@/bootstrap/jobs/market-maker-facts-feed";
+import {
+	marketMakerAssignment,
+	resolveMarketMakerLane,
+	startMarketMakerLane,
+} from "@/bootstrap/jobs/market-maker-quote.job";
+import type { MarketMakerTokenMetadata } from "@/features/copy-trade/market-maker/plan";
+import { createMarketMakerDecider } from "@/features/copy-trade/market-maker-runtime";
+import { marketMakerTargetId } from "@/shared/util/poly-target-id";
+
+const gamma = JSON.parse(
+	readFileSync(
+		path.resolve("tests/_fixtures/poly/gamma-nba-moneylines.json"),
+		"utf8",
+	),
+) as { market: unknown[]; moneylines: unknown[] };
+
+const CONDITION =
+	"0xe5452abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718";
+const TOKEN_A = "1001";
+const TOKEN_B = "1002";
+const NOW = Date.parse("2026-12-11T01:00:00Z");
+const LANE = {
+	lane: "candidate-a",
+	billingAccountId: "7d9d3380-cc6f-4a43-9c68-dc0c4830c900",
+	createdByUserId: "22222222-2222-4222-8222-222222222222",
+	market: { kind: "first_live_nba_moneyline" as const },
+};
+const ASSIGNMENT = marketMakerAssignment(LANE, CONDITION, [
+	{ tokenId: TOKEN_A, outcome: "Cavaliers" },
+	{ tokenId: TOKEN_B, outcome: "Heat" },
+]);
+const RULES: MarketMakerTokenMetadata = {
+	tickSize: 0.01,
+	minOrderShares: 5,
+	feeRateBps: 0,
+	negRisk: false,
+	acceptingOrders: true,
+	observedAtMs: NOW - 1_000,
+};
+
+const silent = {
+	debug() {},
+	info() {},
+	warn() {},
+	error() {},
+	child() {
+		return silent;
+	},
+};
+const noTimers = {
+	setInterval: (() => 0) as unknown as typeof globalThis.setInterval,
+	clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+};
+
+function bookSource() {
+	let push: ((update: MarketMakerBookUpdate) => void) | null = null;
+	let subscribed: readonly string[] = [];
+	return {
+		get subscribed() {
+			return subscribed;
+		},
+		emit(update: MarketMakerBookUpdate) {
+			push?.(update);
+		},
+		subscribe(
+			tokenIds: readonly string[],
+			onUpdate: (u: MarketMakerBookUpdate) => void,
+		) {
+			subscribed = tokenIds;
+			push = onUpdate;
+			return () => {
+				subscribed = [];
+				push = null;
+			};
+		},
+	};
+}
+
+function top(tokenId: string, bid: number, ask: number): MarketMakerBookUpdate {
+	return {
+		tokenId,
+		book: {
+			bestBid: bid,
+			bestBidShares: 900,
+			bestAsk: ask,
+			bestAskShares: 700,
+			observedAtMs: NOW - 200,
+		},
+		unavailableReason: null,
+		tickSize: null,
+		observedAtMs: NOW - 200,
+	};
+}
+
+/** The recorded Gamma game, with its start and period overridden per case. */
+function recordedGame(startedAt: string, period: string) {
+	const state = parseGammaMarketGames(gamma.market)[0]?.state;
+	return state ? { ...state, startedAt, period } : null;
+}
+
+function feedWith(game: ReturnType<typeof recordedGame>, wakes: number[] = []) {
+	const books = bookSource();
+	const feed = createMarketMakerFactsFeed({
+		assignment: ASSIGNMENT,
+		books,
+		readMetadata: async () => RULES,
+		readGame: async () => game,
+		wallNow: () => NOW - 500,
+		logger: silent,
+		...noTimers,
+	});
+	feed.subscribe((at) => wakes.push(at));
+	return { books, feed };
+}
+
+function decider(feed: ReturnType<typeof feedWith>["feed"]) {
+	return createMarketMakerDecider({
+		assignment: ASSIGNMENT,
+		targetId: marketMakerTargetId(CONDITION),
+		implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+		plannerDigest: "f".repeat(40),
+		facts: feed,
+		readMarketExposure: async () => [],
+		now: () => NOW,
+	});
+}
+
+const decideInput = {
+	nowMs: NOW,
+	correlationId: "session-1:1",
+	trigger: { reason: "book_change", observedAtMs: NOW - 200 },
+	ownOrders: [],
+};
+
+describe("market-maker facts feed", () => {
+	it("quotes both outcomes from source books, rules and a live recorded game", async () => {
+		const { books, feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "Q2"),
+		);
+		expect(books.subscribed).toEqual([TOKEN_A, TOKEN_B]);
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		const decision = await decider(feed)(decideInput);
+		expect(decision.reason).toBe("quoted");
+		expect(
+			decision.orders.map((order) => [order.tokenId, order.limitPrice]),
+		).toEqual([
+			[TOKEN_A, 0.45],
+			[TOKEN_B, 0.54],
+		]);
+		expect(decision.record).toMatchObject({
+			planner_digest: "f".repeat(40),
+			trigger_kind: "book_change",
+		});
+	});
+
+	it("refuses pre_game on the recorded game while Gamma still says period NS", async () => {
+		const { books, feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "NS"),
+		);
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		const decision = await decider(feed)(decideInput);
+		expect(decision.reason).toBe("pre_game");
+		expect(decision.orders).toEqual([]);
+	});
+
+	it("blocks on an unavailable book and keeps the source's reason for the record", async () => {
+		const { books, feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "Q2"),
+		);
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit({
+			tokenId: TOKEN_B,
+			book: null,
+			unavailableReason: "crossed",
+			tickSize: null,
+			observedAtMs: NOW - 100,
+		});
+		await feed.refresh();
+		expect(feed.bookQuality()).toEqual({
+			[TOKEN_A]: null,
+			[TOKEN_B]: "crossed",
+		});
+		const decision = await decider(feed)(decideInput);
+		expect(decision).toMatchObject({
+			status: "blocked",
+			reason: "missing_facts",
+		});
+		expect(decision.record.book_quality).toEqual({
+			[TOKEN_A]: null,
+			[TOKEN_B]: "crossed",
+		});
+	});
+
+	it("lets a stream tick change override the cached rule tick", async () => {
+		const { books, feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "Q2"),
+		);
+		await feed.refresh();
+		books.emit({ ...top(TOKEN_A, 0.455, 0.456), tickSize: 0.001 });
+		expect(feed.current()?.tokens[0]?.metadata?.tickSize).toBe(0.001);
+		expect(feed.current()?.tokens[1]?.metadata?.tickSize).toBe(0.01);
+	});
+
+	it("wakes on book updates and game changes, not on unchanged polls", async () => {
+		const wakes: number[] = [];
+		const { books, feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "Q2"),
+			wakes,
+		);
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		expect(wakes).toEqual([NOW - 200]);
+		await feed.refresh();
+		const afterFirstPoll = wakes.length;
+		expect(afterFirstPoll).toBe(3);
+		await feed.refresh();
+		expect(wakes.length).toBe(afterFirstPoll);
+		feed.stop();
+		expect(books.subscribed).toEqual([]);
+	});
+
+	it("maps game state exactly", () => {
+		expect(
+			gameFromState(
+				{
+					teams: [],
+					period: "Q4",
+					ended: true,
+					score: null,
+					startedAt: "2026-12-11T00:30:00Z",
+					finishedAt: null,
+					sport: "nba",
+				},
+				5,
+			),
+		).toEqual({
+			startedAtMs: Date.parse("2026-12-11T00:30:00Z"),
+			ended: true,
+			period: "Q4",
+			observedAtMs: 5,
+		});
+		expect(
+			gameFromState(
+				{
+					teams: [],
+					period: "NS",
+					ended: null,
+					score: null,
+					startedAt: null,
+					finishedAt: null,
+					sport: "nba",
+				},
+				5,
+			)?.startedAtMs,
+		).toBeNull();
+		expect(gameFromState(null, 5)).toBeNull();
+	});
+});
+
+describe("live NBA selection on the recorded Gamma list", () => {
+	it("selects nothing before tip-off, nothing while period is NS, then the earliest started game", () => {
+		const games = parseGammaMarketGames(gamma.moneylines);
+		expect(
+			selectLiveNbaMoneyline(games, Date.parse("2026-12-10T23:58:00Z")),
+		).toBeNull();
+		// Recorded: start 00:00Z but period NS — not started yet.
+		expect(
+			selectLiveNbaMoneyline(games, Date.parse("2026-12-11T00:10:00Z")),
+		).toBeNull();
+		const tipped = games.map((game) =>
+			game.state ? { ...game, state: { ...game.state, period: "Q1" } } : game,
+		);
+		const live = selectLiveNbaMoneyline(
+			tipped,
+			Date.parse("2026-12-11T00:10:00Z"),
+		);
+		expect(live?.eventSlug).toMatch(/^nba-/);
+		expect(Date.parse(live?.state?.startedAt ?? "")).toBe(
+			Date.parse("2026-12-11T00:00:00Z"),
+		);
+		const ended = tipped.map((game) =>
+			game.conditionId === live?.conditionId && game.state
+				? { ...game, state: { ...game.state, ended: true } }
+				: game,
+		);
+		expect(
+			selectLiveNbaMoneyline(ended, Date.parse("2026-12-11T00:10:00Z"))
+				?.conditionId,
+		).not.toBe(live?.conditionId);
+		expect(games.some((game) => !game.eventSlug?.startsWith("nba-"))).toBe(
+			true,
+		);
+	});
+});
+
+describe("market-maker lane", () => {
+	it("names only the paper tenant's billing account; production starts nothing", () => {
+		expect(resolveMarketMakerLane("candidate-a")).toEqual({
+			ok: true,
+			lane: {
+				lane: "candidate-a",
+				billingAccountId: "7d9d3380-cc6f-4a43-9c68-dc0c4830c900",
+				market: { kind: "first_live_nba_moneyline" },
+			},
+		});
+		expect(resolveMarketMakerLane("production")).toEqual({
+			ok: false,
+			reason: "lane_disabled",
+		});
+		expect(
+			resolveMarketMakerLane("candidate-a", {
+				"candidate-a": { billingAccountId: null, market: LANE.market },
+			}),
+		).toEqual({ ok: false, reason: "assignment_unset" });
+	});
+
+	function startLane(nowRef: { ms: number }, current: { value: boolean }) {
+		const retries: Array<() => void> = [];
+		const started: string[] = [];
+		const stoppedFeeds: number[] = [];
+		const lane = startMarketMakerLane({
+			lane: LANE,
+			isCurrent: () => current.value,
+			listMoneylines: async () =>
+				parseGammaMarketGames(gamma.moneylines).map((game) =>
+					game.state
+						? { ...game, state: { ...game.state, period: "Q1" } }
+						: game,
+				),
+			readConditionTokens: async () => [
+				{ tokenId: TOKEN_A, outcome: "Knicks" },
+				{ tokenId: TOKEN_B, outcome: "Hornets" },
+			],
+			createFeed: () => ({
+				current: () => null,
+				subscribe: () => () => {},
+				stop: () => stoppedFeeds.push(1),
+				refresh: async () => {},
+				bookQuality: () => ({}),
+			}),
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return { state: () => "ready", stop: async () => {} };
+			},
+			logger: silent,
+			now: () => nowRef.ms,
+			setTimeout: ((fn: () => void) => {
+				retries.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		return { lane, retries, started, stoppedFeeds };
+	}
+
+	const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+	it("retries selection until a live NBA game exists, then starts one session", async () => {
+		const nowRef = { ms: Date.parse("2026-12-10T23:58:00Z") };
+		const h = startLane(nowRef, { value: true });
+		await tick();
+		expect(h.started).toEqual([]);
+		expect(h.retries).toHaveLength(1);
+		nowRef.ms = Date.parse("2026-12-11T00:10:00Z");
+		h.retries[0]?.();
+		await tick();
+		expect(h.started).toHaveLength(1);
+		await h.lane.stop();
+	});
+
+	it("starts no session once the leader that started the lane lost its epoch", async () => {
+		const h = startLane(
+			{ ms: Date.parse("2026-12-11T00:10:00Z") },
+			{ value: false },
+		);
+		await tick();
+		expect(h.started).toEqual([]);
+		expect(h.retries).toEqual([]);
+	});
+});

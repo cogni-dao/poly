@@ -174,6 +174,7 @@ function harness(options: {
 		lines,
 		inputs,
 		intents,
+		openRows,
 		tick(ms: number) {
 			clock += ms;
 		},
@@ -396,6 +397,39 @@ describe("quote session", () => {
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
 		expect(h.inputs.length).toBe(before);
+	});
+
+	it("stop cancels only open rows of its own session, never another session's", async () => {
+		const h = harness({
+			decide: () =>
+				decision({
+					signature: "s1",
+					quoting: false,
+					reason: "pre_game",
+					status: "skipped",
+				}),
+		});
+		await h.session.idle();
+		const row = (fillId: string, orderId: string): OpenOrderRow => ({
+			client_order_id: `coid-${orderId}`,
+			order_id: orderId,
+			fill_id: fillId,
+			status: "open",
+			billing_account_id: "billing-1",
+			target_id: TARGET,
+			market_id: MARKET,
+			token_id: A,
+			created_at: new Date(0),
+			mode: "paper",
+			limit_price: 0.47,
+		});
+		h.openRows.push(
+			row("session-1:1001:0:9", "ord-mine"),
+			row("session-2:1001:0:1", "ord-new-leader"),
+		);
+		await h.session.stop();
+		expect(h.log).toContain("cancel:ord-mine");
+		expect(h.log).not.toContain("cancel:ord-new-leader");
 	});
 
 	it("posts BUY limit orders with the ledger identity and never a taker flag", async () => {

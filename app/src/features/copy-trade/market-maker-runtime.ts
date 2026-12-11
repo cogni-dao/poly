@@ -63,6 +63,8 @@ export interface MarketMakerFactsFeed {
 	current(): MarketMakerMarketFacts | null;
 	/** Fires on a book frame for either token, a metadata or a game-state change. */
 	subscribe(onChange: (observedAtMs: number) => void): () => void;
+	/** Optional: the stream's reason per token when its book is unavailable. */
+	bookQuality?(): Readonly<Record<string, string | null>>;
 	stop(): void;
 }
 
@@ -248,6 +250,7 @@ export function createMarketMakerDecider(
 								diagnostics: plan.diagnostics,
 							},
 				run_facts: evaluation.runFacts,
+				book_quality: deps.facts.bookQuality?.() ?? null,
 			},
 		};
 	};

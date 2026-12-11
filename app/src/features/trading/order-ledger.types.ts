@@ -266,6 +266,11 @@ export interface OpenOrderRow {
    * BUY-side staleness check (bug.5035) to decide cancel-then-place vs skip.
    */
   limit_price: number | null;
+  /**
+   * Ledger `fill_id`. Set by the tenant `findOpenForMarket` read; a quote
+   * session uses its `sessionId:` prefix to touch only its own rows.
+   */
+  fill_id?: string;
 }
 
 /** Tenant attribution required by every write into `poly_copy_trade_*`. */

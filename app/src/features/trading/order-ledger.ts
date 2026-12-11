@@ -792,6 +792,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     if (args.token_id !== undefined) assertCanonicalTokenId(args.token_id);
     let rows: Array<{
       clientOrderId: string;
+      fillId: string;
       orderId: string | null;
       status: string;
       billingAccountId: string;
@@ -806,6 +807,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       rows = await db
         .select({
           clientOrderId: polyCopyTradeFills.clientOrderId,
+          fillId: polyCopyTradeFills.fillId,
           orderId: polyCopyTradeFills.orderId,
           status: polyCopyTradeFills.status,
           billingAccountId: polyCopyTradeFills.billingAccountId,
@@ -858,6 +860,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     return rows.map(
       (r: {
         clientOrderId: string;
+        fillId: string;
         orderId: string | null;
         status: string;
         billingAccountId: string;
@@ -869,6 +872,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         tokenId: string | null;
       }) => ({
         client_order_id: r.clientOrderId,
+        fill_id: r.fillId,
         order_id: r.orderId,
         status: r.status as LedgerRow["status"],
         billing_account_id: r.billingAccountId,

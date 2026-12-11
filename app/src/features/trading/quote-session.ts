@@ -382,6 +382,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		} catch (error) {
 			if (error instanceof AlreadyRestingError) {
 				resyncDue = true;
+				placeCooldown.set(
+					`${order.tokenId}:${order.level}`,
+					deps.now() + placeRetryMs,
+				);
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -634,7 +638,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let orphans = 0;
 		try {
 			for (const row of await readOpenRows()) {
+				// Only this session's rows: an old leader stopping late must never
+				// cancel the orders of the session that replaced it.
 				if (row.order_id === null) continue;
+				if (!row.fill_id?.startsWith(`${deps.sessionId}:`)) continue;
 				try {
 					await deps.venue.cancelOrder(row.order_id);
 					await deps.ledger.markCanceled({

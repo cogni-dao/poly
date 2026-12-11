@@ -130,3 +130,34 @@ export function createExecutionVenueResolver(deps: {
     return kinds.includes(LIVE_CONNECTION_KIND) ? "live" : "paper";
   };
 }
+
+/**
+ * Resolves the owner user of an account's one active paper connection, or null
+ * when the account has none (task.1791071054: the market-maker lane names only
+ * the billing account; the user id comes from this row, never from config).
+ */
+export type PaperTenantUserResolver = (
+  billingAccountId: string
+) => Promise<string | null>;
+
+/** @public */
+export function createPaperTenantUserResolver(deps: {
+  db: PostgresJsDatabase<Record<string, unknown>>;
+}): PaperTenantUserResolver {
+  return async function resolvePaperTenantUser(
+    billingAccountId: string
+  ): Promise<string | null> {
+    const rows = await deps.db
+      .select({ createdByUserId: polyWalletConnections.createdByUserId })
+      .from(polyWalletConnections)
+      .where(
+        and(
+          eq(polyWalletConnections.billingAccountId, billingAccountId),
+          eq(polyWalletConnections.kind, "paper"),
+          isNull(polyWalletConnections.revokedAt)
+        )
+      )
+      .limit(2);
+    return rows.length === 1 ? (rows[0]?.createdByUserId ?? null) : null;
+  };
+}

@@ -2705,9 +2705,13 @@ function createContainer(): Container {
 	}
 	// task.1791071054 — one market-maker quote session (paper, candidate-a).
 	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
-	// complete lane assignment in code, a build SHA, the build-time planner
-	// digest and the market-data facts feed (task.1791071064).
+	// lane assignment in code (the paper tenant's billing account and a market
+	// selector), the account resolving paper with one active paper connection
+	// (its user id comes from that row), a build SHA, the committed planner
+	// digest and the slice-1a book/rules sources. Every await re-checks the
+	// leadership epoch (task.5016) so a lost leader never starts a session.
 	void (async () => {
+		const current = () => epoch === _jobsEpoch;
 		const skip = (reason: string) =>
 			log.info(
 				{
@@ -2718,10 +2722,11 @@ function createContainer(): Container {
 				},
 				`market-maker quote session not started — ${reason}`,
 			);
+		let sources: { close(): Promise<void> } | null = null;
 		try {
-			const { resolveMarketMakerAssignment, startMarketMakerQuoteJob } =
-				await import("@/bootstrap/jobs/market-maker-quote.job");
-			const resolved = resolveMarketMakerAssignment(env.DEPLOY_ENVIRONMENT);
+			const quoteJob = await import("@/bootstrap/jobs/market-maker-quote.job");
+			if (!current()) return;
+			const resolved = quoteJob.resolveMarketMakerLane(env.DEPLOY_ENVIRONMENT);
 			if (!resolved.ok) return skip(resolved.reason);
 			const polygonWssUrl =
 				env.POLYGON_RPC_WSS_URL ??
@@ -2729,43 +2734,91 @@ function createContainer(): Container {
 			if (!polygonWssUrl) return skip("chain_source_disabled");
 			const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
 			if (!revision) return skip("implementation_revision_missing");
-			const { MARKET_MAKER_PLANNER_DIGEST } = await import(
-				"@/features/copy-trade/market-maker-planner-digest"
+			const [digest, feedModule, gammaModule, sourcesModule, paperModule] =
+				await Promise.all([
+					import("@/features/copy-trade/market-maker-planner-digest"),
+					import("@/bootstrap/jobs/market-maker-facts-feed"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/bootstrap/jobs/market-maker-sources"),
+					import("@/features/paper-accounts"),
+				]);
+			if (!current()) return;
+			const { billingAccountId } = resolved.lane;
+			const venue = await executionVenueResolver(billingAccountId).catch(
+				() => null,
 			);
-			const { createMarketMakerFactsFeed } = await import(
-				"@/bootstrap/jobs/market-maker-facts-feed"
-			);
-			const facts = createMarketMakerFactsFeed(resolved.assignment);
-			if (!facts) return skip("facts_feed_unavailable");
-			const { assignment } = resolved;
-			if ((await executionVenueResolver(assignment.billingAccountId)) !== "paper") {
-				facts.stop();
-				return skip("assignment_not_paper");
-			}
+			if (!current()) return;
+			if (venue !== "paper") return skip("assignment_not_paper");
+			const createdByUserId = await paperModule.createPaperTenantUserResolver({
+				db: serviceDb as unknown as Parameters<
+					typeof paperModule.createPaperTenantUserResolver
+				>[0]["db"],
+			})(billingAccountId);
+			if (!current()) return;
+			if (!createdByUserId) return skip("paper_connection_missing");
+			const providerLog =
+				log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+			const marketSources = sourcesModule.createMarketMakerSources(providerLog);
+			if (!marketSources) return skip("facts_feed_unavailable");
+			sources = marketSources;
 			const executor = await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-				assignment.billingAccountId,
+				billingAccountId,
 				"paper",
 			);
-			const handle = startMarketMakerQuoteJob({
-				assignment,
-				facts,
-				ledger: orderLedger,
-				venue: {
-					placeOrder: (intent) => executor.placeIntent(intent),
-					cancelOrder: (orderId) => executor.cancelOrder(orderId),
-				},
-				implementationRevision: revision,
-				plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
-				logger:
-					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-			});
-			// task.5016 — leadership was lost while this boot was in flight.
-			if (epoch !== _jobsEpoch) {
-				await handle.stop();
+			if (!current()) {
+				await marketSources.close();
 				return;
 			}
-			_marketMakerQuoteStop = handle.stop;
+			const gamma = new gammaModule.GammaLiveGameClient();
+			const laneHandle = quoteJob.startMarketMakerLane({
+				lane: { ...resolved.lane, createdByUserId },
+				isCurrent: current,
+				listMoneylines: (window) => gamma.listMoneylines(window),
+				readConditionTokens: async (conditionId) => {
+					const { PolymarketClobPublicClient } = await import(
+						"@cogni/poly-market-provider/adapters/polymarket"
+					);
+					const read = await new PolymarketClobPublicClient().getConditionMetadata(
+						conditionId,
+					);
+					return read.ok ? read.value.tokens : null;
+				},
+				createFeed: (assignment) =>
+					feedModule.createMarketMakerFactsFeed({
+						assignment,
+						books: marketSources.books,
+						readMetadata: marketSources.readMetadata,
+						readGame: async (conditionId) =>
+							(await gamma.readMarket(conditionId))?.state ?? null,
+						wallNow: Date.now,
+						logger: providerLog,
+					}),
+				startJob: (assignment, facts) =>
+					quoteJob.startMarketMakerQuoteJob({
+						assignment,
+						facts,
+						ledger: orderLedger,
+						venue: {
+							placeOrder: (intent) => executor.placeIntent(intent),
+							cancelOrder: (orderId) => executor.cancelOrder(orderId),
+						},
+						implementationRevision: revision,
+						plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+						logger: providerLog,
+					}),
+				logger: providerLog,
+			});
+			const stopLane = async () => {
+				await laneHandle.stop();
+				await marketSources.close();
+			};
+			if (!current()) {
+				await stopLane();
+				return;
+			}
+			_marketMakerQuoteStop = stopLane;
 		} catch (err: unknown) {
+			await sources?.close().catch(() => {});
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

@@ -4,7 +4,7 @@
 /**
  * Real PostgreSQL proof of the market-maker ledger identity (task.1791071054):
  * the family passes the lineage CHECK, one open quote per (tenant, target,
- * token, level), the resting sweep's 10-minute boundary, and the per-market
+ * token) through the market-token index (version 0 quotes one level), the resting sweep's 10-minute boundary, and the per-market
  * exposure read the planner's account facts come from.
  */
 import { randomUUID } from "node:crypto";
@@ -137,7 +137,7 @@ async function harness() {
 }
 
 describe("market-maker ledger identity (real PostgreSQL)", () => {
-	it("accepts the family in the lineage CHECK and keeps one open quote per token and level", async () => {
+	it("accepts the family in the lineage CHECK and keeps one open quote per token (version 0: one level)", async () => {
 		const h = await harness();
 		const first = h.quote("101", "0");
 		await h.ledger.insertPending(first);
