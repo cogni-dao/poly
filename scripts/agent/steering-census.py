@@ -34,6 +34,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 
 TAGS = {
     "poll": r"\bstatus\b|are we done|are you done|donedone|done here|what did you ship|what have you"
@@ -89,7 +90,7 @@ HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validate-status
 
 def human_text(d):
     """The text of a human message event, or "" for tool results, meta, hook feedback and continuations."""
-    if d.get("type") != "user" or d.get("isMeta") or d.get("isSidechain"):
+    if not isinstance(d, dict) or d.get("type") != "user" or d.get("isMeta") or d.get("isSidechain"):
         return ""
     content = d.get("message", {}).get("content")
     if isinstance(content, list):
@@ -111,7 +112,7 @@ def turn_ends(path):
             d = json.loads(line)
         except ValueError:
             continue
-        if d.get("isSidechain"):
+        if not isinstance(d, dict) or d.get("isSidechain"):
             continue
         if d.get("type") == "assistant":
             for x in d.get("message", {}).get("content") or []:
@@ -161,12 +162,18 @@ def first_human_at(path):
     return ""
 
 
+HOOK_TMP = tempfile.mkdtemp(prefix="steering-census-hook-")
+
+
 def agent_row(message):
-    """True when the Stop hook would block this message: one rule for the hook and the measure."""
-    out = subprocess.run(["bash", HOOK], input=json.dumps({"last_assistant_message": message, "session_id": "census"}),
-                         capture_output=True, text=True, env={**os.environ, "COGNI_STOP_MAX_BLOCKS": "1000000",
-                                                             "TMPDIR": os.environ.get("TMPDIR", "/tmp")}).stdout
-    return '"decision":"block"' in out
+    """True when the Stop hook would block this message: one rule for the hook and the measure.
+    A hook that fails or prints nothing parseable stops the run; it never reads as zero agent rows."""
+    done = subprocess.run(["bash", HOOK], input=json.dumps({"last_assistant_message": message, "session_id": "census"}),
+                          capture_output=True, text=True, timeout=10,
+                          env={**os.environ, "COGNI_STOP_MAX_BLOCKS": "1000000", "TMPDIR": HOOK_TMP})
+    if done.returncode != 0 or (done.stdout.strip() and not done.stdout.strip().startswith("{")):
+        raise SystemExit(f"stop hook failed (exit {done.returncode}): {done.stderr.strip()[:200]}")
+    return '"decision":"block"' in done.stdout
 
 
 def first_bundle(path):
@@ -258,7 +265,7 @@ def main():
 def stop_census(a):
     rows = []
     if a.from_ledger:
-        rows = [json.loads(line) for line in open(a.from_ledger)]
+        rows = [json.loads(line) for line in open(a.from_ledger) if line.strip()]
     else:
         start = bound(a.started_after) if a.started_after else None
         for path in glob.glob(a.projects):

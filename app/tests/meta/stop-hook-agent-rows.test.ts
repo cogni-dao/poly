@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,11 +43,13 @@ function stop(
 	message: string,
 	session = "s1",
 	env: Record<string, string> = {},
+	active = false,
 ) {
 	const out = execFileSync("bash", [HOOK], {
 		input: JSON.stringify({
 			last_assistant_message: message,
 			session_id: session,
+			stop_hook_active: active,
 		}),
 		env: { ...process.env, TMPDIR: DIR, ...env },
 	}).toString();
@@ -90,17 +92,33 @@ describe("Stop hook: a turn cannot end on agent work", () => {
 		expect(out.decision).toBeUndefined();
 	});
 
-	it("lets the stop through after the push budget, then resets", () => {
+	it("lets the stop through after the push budget, then a new turn resets it", () => {
 		const msg = block(
 			"| [task.1 — x](u) | — | 🔵 needs_implement | code |",
 		);
 		const env = { COGNI_STOP_MAX_BLOCKS: "2" };
-		expect(stop(msg, "d", env).decision).toBe("block");
-		expect(stop(msg, "d", env).decision).toBe("block");
-		const third = stop(msg, "d", env);
+		expect(stop(msg, "d", env, false).decision).toBe("block");
+		expect(stop(msg, "d", env, true).decision).toBe("block");
+		const third = stop(msg, "d", env, true);
 		expect(third.decision).toBeUndefined();
 		expect(third.systemMessage).toContain("after 2 pushes");
-		expect(stop(msg, "d", env).decision).toBe("block");
+		expect(stop(msg, "d", env, false).decision).toBe("block");
+	});
+
+	it("treats a counter that is not a number as zero", () => {
+		writeFileSync(path.join(DIR, "cogni-stop-blocks-g"), "a[$(exit 3)]=1");
+		const msg = block(
+			"| [task.1 — x](u) | — | 🔵 needs_implement | code |",
+		);
+		expect(stop(msg, "g", {}, true).decision).toBe("block");
+	});
+
+	it("never blocks a status table that is not the status block", () => {
+		const out = stop(
+			"| check | status |\n|---|---|\n| build | 🔴 fail |",
+			"h",
+		);
+		expect(out.decision).toBeUndefined();
 	});
 
 	it("never blocks a message without an items table", () => {
