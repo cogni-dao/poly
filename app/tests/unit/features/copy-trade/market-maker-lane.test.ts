@@ -478,6 +478,76 @@ describe("market-maker lane", () => {
 		expect(stopped).toEqual([first, started[1]]);
 	});
 
+	it("a lane stop during a market switch waits for the old session's cancels", async () => {
+		const nowRef = { ms: Date.parse("2026-12-11T00:10:00Z") };
+		const retries: Array<() => void> = [];
+		let releaseOldStop: () => void = () => {};
+		let oldStopDone = false;
+		let ended = false;
+		const lane = startMarketMakerLane({
+			lane: LANE,
+			listMoneylines: async () =>
+				parseGammaMarketGames(gamma.moneylines).map((game) =>
+					game.state
+						? { ...game, state: { ...game.state, period: "Q1" } }
+						: game,
+				),
+			readConditionTokens: async () => [
+				{ tokenId: TOKEN_A, outcome: "A" },
+				{ tokenId: TOKEN_B, outcome: "B" },
+			],
+			createFeed: (assignment) => ({
+				current: () => ({
+					conditionId: assignment.conditionId,
+					tokens: [],
+					game: {
+						startedAtMs: 0,
+						ended,
+						period: "Q4",
+						observedAtMs: nowRef.ms,
+					},
+				}),
+				subscribe: () => () => {},
+				stop() {},
+				refresh: async () => {},
+				bookQuality: () => ({}),
+			}),
+			startJob: () => ({
+				state: () => "resting",
+				stop: () =>
+					new Promise<void>((resolve) => {
+						releaseOldStop = () => {
+							oldStopDone = true;
+							resolve();
+						};
+					}),
+			}),
+			logger: silent,
+			now: () => nowRef.ms,
+			setTimeout: ((fn: () => void) => {
+				retries.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		await tick();
+		ended = true;
+		retries.shift()?.();
+		await tick();
+		retries.shift()?.(); // second sight of the final: the switch starts
+		await tick();
+		let laneStopped = false;
+		const stopping = lane.stop().then(() => {
+			laneStopped = true;
+		});
+		await tick();
+		expect(laneStopped).toBe(false);
+		releaseOldStop();
+		await stopping;
+		expect(oldStopDone).toBe(true);
+		expect(laneStopped).toBe(true);
+	});
+
 	it("starts no session once the leader that started the lane lost its epoch", async () => {
 		const h = startLane(
 			{ ms: Date.parse("2026-12-11T00:10:00Z") },

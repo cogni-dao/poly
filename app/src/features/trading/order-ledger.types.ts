@@ -167,7 +167,8 @@ export type LedgerCancelReason =
   // safety withdrawal, and the stop handle / restart cleanup.
   | "quote_replaced"
   | "quote_facts_blocked"
-  | "quote_session_stopped";
+  | "quote_session_stopped"
+  | "quote_receipt_write_failed";
 
 /**
  * Algorithm family whose quote session owns and cancels its own resting

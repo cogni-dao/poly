@@ -127,6 +127,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	/** Conditions whose game this lane already quoted to the final. */
 	const finished = new Set<string>();
 	let overChecks = 0;
+	/** The old session's stop while the lane switches markets. */
+	let switching: Promise<void> | null = null;
 
 	async function selectConditionId(): Promise<string | null> {
 		const market = deps.lane.market;
@@ -169,12 +171,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		if (overChecks >= 2 && jobConditionId !== null) {
 			const ended = jobConditionId;
 			finished.add(ended);
-			const stopping = job;
+			const finishing = job;
 			job = null;
 			jobFacts = null;
 			jobConditionId = null;
 			overChecks = 0;
-			await stopping.stop();
+			// A lane stop during the switch waits for these cancels too.
+			switching = finishing.stop();
+			await switching;
+			switching = null;
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -257,6 +262,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			stopping ??= (async () => {
 				stopped = true;
 				if (timer) cancel(timer);
+				if (switching) await switching;
 				if (job) await job.stop();
 			})();
 			return stopping;

@@ -26,6 +26,9 @@
  *   - STOP_WINS — the stop flag is re-checked after the decision, the decision
  *     row, the cancels and each pending-row insert; a stop during any of them
  *     places nothing and leaves no unowned open row.
+ *   - OWN_ON_ACK — an acknowledged order is owned before its receipt write;
+ *     if that write fails the order is cancelled at the venue (or stays owned
+ *     when the cancel fails), never left resting unowned.
  *   - POST_ONLY — intents carry `placement: "limit"` and never `allow_taker`.
  * Side-effects: ledger writes, venue calls, logs, one resync timer.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
@@ -487,26 +490,37 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// The order rests once the venue acknowledges it; the ledger receipt
 		// write below is bookkeeping, timed separately.
 		const venueAckMs = deps.now();
-		await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
-		const recordedAtMs = deps.now();
 		const rests =
 			typeof receipt.order_id === "string" &&
 			receipt.order_id.length > 0 &&
 			(receipt.status === "open" ||
 				receipt.status === "pending" ||
 				receipt.status === "partial");
-		if (rests) {
-			owned.push({
-				clientOrderId,
-				fillId,
-				orderId: receipt.order_id,
-				tokenId: order.tokenId,
-				level: order.level,
-				limitPrice: order.limitPrice,
-				shares: order.shares,
-				placedAtMs: venueAckMs,
+		// OWN_ON_ACK — the venue order is owned from its ack, before the receipt
+		// write, so a failed write can never leave a resting order nobody owns.
+		const ownedOrder: QuoteSessionOrder | null = rests
+			? {
+					clientOrderId,
+					fillId,
+					orderId: receipt.order_id,
+					tokenId: order.tokenId,
+					level: order.level,
+					limitPrice: order.limitPrice,
+					shares: order.shares,
+					placedAtMs: venueAckMs,
+				}
+			: null;
+		if (ownedOrder) owned.push(ownedOrder);
+		try {
+			await deps.ledger.markOrderId({
+				client_order_id: clientOrderId,
+				receipt,
 			});
+		} catch (error) {
+			await withdrawUnrecorded(clientOrderId, receipt, ownedOrder, error);
+			return;
 		}
+		const recordedAtMs = deps.now();
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_LATENCY,
@@ -533,6 +547,71 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			},
 			"quote acknowledged by the venue",
 		);
+	}
+
+	/**
+	 * The venue accepted an order whose receipt could not be written: cancel it
+	 * at the venue, then try once more to put the order id and the cancel in
+	 * the ledger. If the venue cancel fails the order stays owned, so the next
+	 * evaluation or stop cancels it; if the ledger stays unreachable the row is
+	 * left for the resync/sweep, with its order id written whenever it can be.
+	 */
+	async function withdrawUnrecorded(
+		clientOrderId: string,
+		receipt: OrderReceipt,
+		ownedOrder: QuoteSessionOrder | null,
+		error: unknown,
+	): Promise<void> {
+		log.error(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "receipt_write_failed",
+				order_id: receipt.order_id,
+				token_id: ownedOrder?.tokenId ?? null,
+				errorCode: errorCode(error),
+			},
+			"quote receipt write failed; withdrawing the venue order",
+		);
+		resyncDue = true;
+		if (typeof receipt.order_id === "string" && receipt.order_id.length > 0) {
+			try {
+				await deps.venue.cancelOrder(receipt.order_id);
+			} catch (cancelError) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "receipt_write_failed_cancel_failed",
+						order_id: receipt.order_id,
+						errorCode: errorCode(cancelError),
+					},
+					"quote venue cancel failed after a receipt write failure; the order stays owned",
+				);
+				return;
+			}
+		}
+		if (ownedOrder) {
+			owned = owned.filter((row) => row.clientOrderId !== clientOrderId);
+		}
+		try {
+			await deps.ledger.markOrderId({
+				client_order_id: clientOrderId,
+				receipt,
+			});
+			await deps.ledger.markCanceled({
+				client_order_id: clientOrderId,
+				reason: "quote_receipt_write_failed",
+			});
+		} catch (retryError) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "receipt_write_retry_failed",
+					order_id: receipt.order_id,
+					errorCode: errorCode(retryError),
+				},
+				"quote receipt still unrecorded; the venue order is cancelled, the row waits for resync",
+			);
+		}
 	}
 
 	async function recordDecision(
@@ -765,8 +844,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						reason: "quote_session_stopped",
 					});
 					orphans += 1;
-				} catch {
-					// The resting sweep cancels it after 10 minutes.
+				} catch (error) {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "stop_cancel_failed",
+							order_id: row.order_id,
+							errorCode: errorCode(error),
+						},
+						"quote session could not cancel an open row at stop; the resting sweep cancels it after 10 minutes",
+					);
 				}
 			}
 		} catch (error) {

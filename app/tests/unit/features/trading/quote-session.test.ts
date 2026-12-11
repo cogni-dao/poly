@@ -72,6 +72,8 @@ function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
 	openRows?: OpenOrderRow[];
 	failCancel?: Set<string>;
+	/** markOrderId rejects this many times before it succeeds. */
+	markOrderIdFailures?: number;
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
 	hooks?: {
 		decide?: () => void;
@@ -101,6 +103,7 @@ function harness(options: {
 	let clock = 1_000_000;
 	let placed = 0;
 	const intents: OrderIntent[] = [];
+	const markFailures = { left: options.markOrderIdFailures ?? 0 };
 	const openRows = [...(options.openRows ?? [])];
 	const tenant = {
 		insertPending: async (input: { intent: OrderIntent }) => {
@@ -127,6 +130,11 @@ function harness(options: {
 		forTenant: () => tenant,
 		markOrderId: async (params: { receipt: OrderReceipt }) => {
 			clock += delays.mark;
+			if ((markFailures.left ?? 0) > 0) {
+				markFailures.left -= 1;
+				log.push(`ack_failed:${params.receipt.order_id}`);
+				throw new Error("statement timeout");
+			}
 			log.push(`ack:${params.receipt.order_id}`);
 		},
 		markError: async (params: { client_order_id: string; error: string }) => {
@@ -417,6 +425,68 @@ describe("quote session", () => {
 		});
 	});
 
+	describe("a receipt write that fails after the venue accepted", () => {
+		it("cancels the venue order, owns nothing and records the cancel on retry", async () => {
+			const h = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+			});
+			await h.session.idle();
+			expect(h.log).toEqual(
+				expect.arrayContaining([
+					"place:1001@0.47",
+					"ack_failed:ord-1",
+					"cancel:ord-1",
+					"ack:ord-1",
+					"marked_canceled:quote_receipt_write_failed",
+				]),
+			);
+			expect(h.session.ownOrders()).toEqual([]);
+			expect(
+				h.lines.some(
+					(line) =>
+						line.phase === "receipt_write_failed" && line.level === "error",
+				),
+			).toBe(true);
+		});
+
+		it("still cancels at the venue when the ledger stays unreachable", async () => {
+			const h = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 2,
+			});
+			await h.session.idle();
+			expect(h.log).toContain("cancel:ord-1");
+			expect(h.session.ownOrders()).toEqual([]);
+			expect(
+				h.lines.some((line) => line.phase === "receipt_write_retry_failed"),
+			).toBe(true);
+		});
+
+		it("keeps the order owned when the venue cancel also fails, so stop cancels it", async () => {
+			let cancelFails = true;
+			const h = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+				hooks: {
+					cancel: () => {
+						if (cancelFails) {
+							cancelFails = false;
+							throw new Error("venue down");
+						}
+					},
+				},
+			});
+			await h.session.idle();
+			expect(h.session.ownOrders().map((row) => row.orderId)).toEqual([
+				"ord-1",
+			]);
+			await h.session.stop();
+			expect(h.log).toContain("cancel:ord-1");
+			expect(h.session.ownOrders()).toEqual([]);
+		});
+	});
+
 	describe("a stop that lands mid-evaluation places nothing", () => {
 		const both = () =>
 			decision({
@@ -439,12 +509,28 @@ describe("quote session", () => {
 						},
 					},
 				});
-				ref.stop = () => h.session.stop();
+				let stopped: Promise<void> | undefined;
+				ref.stop = () => {
+					stopped = h.session.stop();
+					return stopped;
+				};
 				await h.session.idle();
+				const decisionsBefore = h.log.filter((line) =>
+					line.startsWith("decision:"),
+				).length;
 				armed = true;
 				h.session.wake({ reason: "book_change", observedAtMs: h.now() });
-				await h.session.stop();
+				// Only the hook stops the session, inside the named await.
+				await h.session.idle();
+				expect(stopped).toBeDefined();
+				await stopped;
 				expect(h.intents).toEqual([]);
+				expect(h.log.filter((line) => line.startsWith("insert:"))).toEqual([]);
+				// Stopped in decide: no decision row. Stopped in the decision write:
+				// only that in-flight row, and nothing after it.
+				expect(
+					h.log.filter((line) => line.startsWith("decision:")).length,
+				).toBe(decisionsBefore + (port === "decision" ? 1 : 0));
 				expect(h.session.state()).toBe("stopped");
 			},
 		);
