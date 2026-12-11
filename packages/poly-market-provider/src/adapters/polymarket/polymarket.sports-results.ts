@@ -24,7 +24,11 @@
  *     `teams` order. Draws, the draw leg and any ambiguity refuse.
  *   - REVIEW_IS_DERIVED — `pendingReview` is true when any of the event's
  *     moneyline markets shows a UMA dispute, false when a UMA proposal exists
- *     with no dispute, and null (unknown → the planner refuses) otherwise.
+ *     with no dispute, and null when no UMA proposal exists yet. Late-settle
+ *     entry allows null (a proposal arrives ~5 min after the final, past the
+ *     edge) and refuses only true (late-settle-algorithm, inbox 7f522843, B2).
+ *   - V1_ONLY — a market whose Gamma `version` is not "v1" (missing included)
+ *     is `protocol_unsupported`: Protocol V2 has no dispute value.
  *   - BOUNDED_READS — one Gamma /markets page (moneyline only, ≤100) plus one
  *     /events call for ≤MAX_FINISHED_EVENTS finished games per scan; one /book
  *     per token; one closed-moneyline page (≤100, newest closedTime first) for
@@ -80,7 +84,8 @@ export type SportsFinalRefusal =
   | "token_mapping_invalid"
   | "market_closed"
   | "not_accepting_orders"
-  | "event_not_read";
+  | "event_not_read"
+  | "protocol_unsupported";
 
 export interface SportsFinalFact {
   readonly sourceId: string;
@@ -199,6 +204,8 @@ const GammaMarketSchema = z
       .nullish(),
     umaResolutionStatus: z.string().nullish(),
     umaResolutionStatuses: z.union([z.string(), z.array(z.string())]).nullish(),
+    /** Polymarket protocol version ("v1" UMA, "v2"). */
+    version: z.string().nullish(),
   })
   .passthrough();
 
@@ -463,6 +470,11 @@ export function translateSportsFinals(
         refusal = "not_two_team_moneyline";
       }
       if (refusal === null && market.closed === true) refusal = "market_closed";
+      // A Protocol V2 market has no UMA dispute value, so review and resolution
+      // can never be observed: refused (late-settle-algorithm, inbox 7f522843).
+      if (refusal === null && market.version !== "v1") {
+        refusal = "protocol_unsupported";
+      }
       if (refusal === null && market.acceptingOrders !== true) {
         refusal = "not_accepting_orders";
       }

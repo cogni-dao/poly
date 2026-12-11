@@ -144,6 +144,16 @@ describe("planLateSettle (ladder)", () => {
 		).toBe("book_stale");
 	});
 
+	it("allows pendingReview null (no UMA proposal yet) and refuses true (Gamma review), per B2", () => {
+		const fact = market("a").resultFact!;
+		expect(
+			allocated(plan([market("a", { resultFact: { ...fact, pendingReview: null } })])),
+		).toHaveLength(2);
+		expect(
+			allocated(plan([market("a", { resultFact: { ...fact, pendingReview: true } })])),
+		).toHaveLength(0);
+	});
+
 	it("refuses an unknown fee (never read as zero)", () => {
 		expect(plan([market("a", { makerFeePerShare: null })]).rows[0]?.detail).toBe(
 			"fee_unknown",
@@ -215,6 +225,7 @@ describe("translateSportsFinals", () => {
 					feesEnabled: true,
 					feeSchedule: { takerOnly: true },
 					umaResolutionStatus: "proposed",
+					version: "v1",
 				},
 			],
 			...overrides,
@@ -307,6 +318,22 @@ describe("translateSportsFinals", () => {
 		});
 	});
 
+	it("refuses a Protocol V2 (or versionless) market as protocol_unsupported; the same market as v1 maps", () => {
+		const v2 = event({ slug: "nhl-bos-tb-2026-12-10", sport: { sport: "nhl", tags: "1,899" } });
+		(v2.markets[0] as Record<string, unknown>).version = "v2";
+		expect(translateSportsFinals([v2], observed)[0]).toMatchObject({
+			fact: null,
+			refusal: "protocol_unsupported",
+		});
+		const none = event();
+		delete (none.markets[0] as Record<string, unknown>).version;
+		expect(translateSportsFinals([none], observed)[0]?.refusal).toBe(
+			"protocol_unsupported",
+		);
+		const v1 = event({ slug: "nhl-bos-tb-2026-12-10", sport: { sport: "nhl", tags: "1,899" } });
+		expect(translateSportsFinals([v1], observed)[0]?.refusal).toBeNull();
+	});
+
 	it("derives review state: dispute → true, no UMA status → null", () => {
 		const disputed = event();
 		(disputed.markets[0] as Record<string, unknown>).umaResolutionStatus =
@@ -348,6 +375,7 @@ describe("translateSportsFinals", () => {
 				acceptingOrders: true,
 				closed: false,
 				feesEnabled: false,
+				version: "v1",
 			})),
 		});
 		const out = translateSportsFinals([legs], observed);

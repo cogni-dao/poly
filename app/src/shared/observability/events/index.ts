@@ -216,6 +216,10 @@ export const EVENT_NAMES = {
 	POLY_LATE_SETTLE_JOB: "poly.late_settle.job",
 	// A venue order whose ledger write failed was cancelled (warn) or could not be (error).
 	POLY_LATE_SETTLE_ORPHAN_CANCEL: "poly.late_settle.orphan_cancel",
+	// A cancel the venue did not confirm as canceled (not_found or still open): the bid stays committed.
+	POLY_LATE_SETTLE_CANCEL_UNCONFIRMED: "poly.late_settle.cancel_unconfirmed",
+	// A placement whose venue outcome is unknown (timeout/unknown error): slot blocked, error level.
+	POLY_LATE_SETTLE_PLACEMENT_UNKNOWN: "poly.late_settle.placement_unknown",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 

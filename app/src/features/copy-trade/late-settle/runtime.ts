@@ -140,6 +140,44 @@ export interface LateSettleMemory {
 	readonly firstFinalReadMs: Map<string, number>;
 	/** Events seen live (started, not ended) by this process. */
 	readonly seenLiveEvents: Set<string>;
+	/** Venue orders whose ledger write and first cancel failed: retried every tick and in stop(). */
+	readonly orphans: Map<string, OrphanOrder>;
+}
+
+export interface OrphanOrder {
+	readonly orderId: string;
+	readonly mode: LedgerMode;
+	readonly clientOrderId: string;
+	readonly conditionId: string;
+	readonly level: number;
+}
+
+/** J1: a hung venue call never freezes the loop or a cancel. */
+export const VENUE_CALL_DEADLINE_MS = 10_000;
+
+export class VenueDeadlineError extends Error {
+	constructor(label: string) {
+		super(`venue call timed out: ${label}`);
+		this.name = "VenueDeadlineError";
+	}
+}
+
+async function withDeadline<T>(
+	call: Promise<T>,
+	label: string,
+	ms: number = VENUE_CALL_DEADLINE_MS,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			call,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new VenueDeadlineError(label)), ms);
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
 }
 
 export function createLateSettleMemory(): LateSettleMemory {
@@ -148,6 +186,7 @@ export function createLateSettleMemory(): LateSettleMemory {
 		fillsLogged: new Map(),
 		firstFinalReadMs: new Map(),
 		seenLiveEvents: new Set(),
+		orphans: new Map(),
 	};
 }
 
@@ -306,6 +345,7 @@ export function cancelReasonFor(
 	if (!observed) return null;
 	if (observed.refusal === "market_closed") return "market_closed";
 	if (observed.refusal === "not_accepting_orders") return "not_accepting_orders";
+	if (observed.refusal === "protocol_unsupported") return "protocol_unsupported";
 	if ((observed.umaResolutionStatus ?? "").toLowerCase() === "resolved")
 		return "uma_resolved";
 	if (observed.fact === null) {
@@ -383,6 +423,7 @@ export async function runLateSettleTick(
 	});
 	const config = assignment.config;
 	const levelTargets = config.levels.map((l) => lateSettleTargetId(levelKey(l)));
+	await retryOrphanCancels(deps, log);
 	const rows = (
 		await Promise.all(
 			levelTargets.map((t) => deps.ledger.listRows(t, ROW_LIST_LIMIT)),
@@ -691,7 +732,15 @@ async function placeLevel(
 	const decisionBase = {
 		target_id: targetId,
 		fill_id: fillId,
-		intent: { ...intent.attributes, ...common, side: "BUY", limit_price: r.level },
+		intent: {
+			...intent.attributes,
+			...common,
+			side: "BUY",
+			limit_price: r.level,
+			// H3 replay: join(canonical_input, run_facts) rebuilds the planner input.
+			run_id: evaluation.lineage.correlation_id,
+			run_facts: evaluation.runFacts,
+		},
 		decided_at: new Date(nowMs),
 		lineage,
 		input_snapshot: evaluation.inputSnapshot,
@@ -727,14 +776,23 @@ async function placeLevel(
 	}
 	try {
 		const venue = await deps.venueFor(mode);
-		const receipt = await venue.placeBuy(intent);
+		const receipt = await withDeadline(venue.placeBuy(intent), "placeBuy");
 		try {
 			await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
 		} catch (writeErr: unknown) {
 			// ORPHAN_CANCEL — the venue holds an order the ledger cannot name.
 			// Cancel it now by its returned id; the pending row stays, so the
 			// slot is never placed twice.
-			await cancelOrphan(venue, receipt, common, errorDetail(writeErr), log);
+			const orphan: OrphanOrder = {
+				orderId: receipt.order_id,
+				mode,
+				clientOrderId,
+				conditionId: r.conditionId,
+				level: r.level,
+			};
+			if (!(await cancelOrphan(venue, orphan, common, errorDetail(writeErr), log))) {
+				deps.memory.orphans.set(orphan.orderId, orphan);
+			}
 			return "refused";
 		}
 		await deps.ledger
@@ -780,10 +838,32 @@ async function placeLevel(
 	} catch (err: unknown) {
 		const detail = errorDetail(err);
 		const noOrder = knownNoOrder(err);
+		const logWriteFailure = (step: string) => (writeErr: unknown) =>
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+					phase: `${step}_failed`,
+					client_order_id: clientOrderId,
+					detail: errorDetail(writeErr),
+				},
+				`late-settle ${step} failed after a venue refusal`,
+			);
 		if (noOrder) {
 			await deps.ledger
 				.markError({ client_order_id: clientOrderId, error: detail })
-				.catch(() => {});
+				.catch(logWriteFailure("mark_error"));
+		} else {
+			// Ambiguous (timeout or unknown venue error): the row stays pending,
+			// the slot stays blocked, exposure is bounded by this level's size.
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_UNKNOWN,
+					...common,
+					mode,
+					detail,
+				},
+				"late-settle placement outcome unknown; slot blocked",
+			);
 		}
 		await deps.ledger
 			.recordDecision({
@@ -793,7 +873,7 @@ async function placeLevel(
 				receipt: null,
 				mode_override: mode,
 			})
-			.catch(() => {});
+			.catch(logWriteFailure("decision_write"));
 		log.warn(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
@@ -827,36 +907,63 @@ function placementTiming(
 /** Cancel a venue order whose ledger write failed (never re-placed). */
 async function cancelOrphan(
 	venue: LateSettleVenuePort,
-	receipt: OrderReceipt,
+	orphan: OrphanOrder,
 	common: Record<string, unknown>,
 	writeError: string,
 	log: LoggerPort,
-): Promise<void> {
+): Promise<boolean> {
 	try {
-		await venue.cancelOrder(receipt.order_id);
+		await withDeadline(venue.cancelOrder(orphan.orderId), "cancelOrder");
 		log.warn(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
 				...common,
 				phase: "cancelled",
-				order_id: receipt.order_id,
+				order_id: orphan.orderId,
 				write_error: writeError,
 			},
 			"late-settle orphan venue order cancelled after a ledger write failure",
 		);
+		return true;
 	} catch (cancelErr: unknown) {
 		log.error(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
 				...common,
 				phase: "cancel_failed",
-				order_id: receipt.order_id,
+				order_id: orphan.orderId,
 				write_error: writeError,
 				detail: errorDetail(cancelErr),
 			},
-			"late-settle orphan venue order NOT cancelled; pending row keeps the slot blocked",
+			"late-settle orphan venue order NOT cancelled; retried every tick and in stop()",
 		);
+		return false;
 	}
+}
+
+/** H4: retry the cancel of every remembered orphan order. */
+export async function retryOrphanCancels(
+	deps: Pick<LateSettleTickDeps, "venueFor" | "memory">,
+	log: LoggerPort,
+): Promise<number> {
+	let n = 0;
+	for (const orphan of [...deps.memory.orphans.values()]) {
+		const venue = await deps.venueFor(orphan.mode).catch(() => null);
+		if (
+			venue &&
+			(await cancelOrphan(
+				venue,
+				orphan,
+				{ condition_id: orphan.conditionId, level: orphan.level, client_order_id: orphan.clientOrderId },
+				"retry",
+				log,
+			))
+		) {
+			deps.memory.orphans.delete(orphan.orderId);
+			n += 1;
+		}
+	}
+	return n;
 }
 
 /** Cancel one owned bid and confirm it before the ledger frees its cash. */
@@ -870,31 +977,45 @@ export async function cancelOwnedBid(
 	if (!orderId) return false;
 	try {
 		const venue = await deps.venueFor(bid.row.mode);
-		await venue.cancelOrder(orderId);
-		const after = await venue.getOrder(orderId);
-		const confirmed =
-			("status" in after && after.status === "not_found") ||
-			("found" in after && after.found.status === "canceled");
-		if (!confirmed) {
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
-					phase: "unconfirmed",
-					condition_id: bid.conditionId,
-					level: bid.level,
-					order_id: orderId,
-					reason,
-					observed_status: "found" in after ? after.found.status : null,
-				},
-				"late-settle cancel not confirmed; bid stays committed",
-			);
-			return false;
-		}
-		if ("found" in after && after.found.filled_size_usdc > 0) {
+		await withDeadline(venue.cancelOrder(orderId), "cancelOrder");
+		const after = await withDeadline(venue.getOrder(orderId), "getOrder");
+		// J5: the venue's view (status, filled size) lands in the ledger even when
+		// the order reconciler is not running.
+		if ("found" in after) {
 			await deps.ledger.markOrderId({
 				client_order_id: bid.row.client_order_id,
 				receipt: after.found,
 			});
+		}
+		if ("found" in after && after.found.status === "filled") {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_FILLED,
+					phase: "filled_before_cancel",
+					condition_id: bid.conditionId,
+					level: bid.level,
+					order_id: orderId,
+					client_order_id: bid.row.client_order_id,
+					filled_size_usdc: after.found.filled_size_usdc,
+				},
+				"late-settle bid filled before its cancel; held to redemption",
+			);
+			return false;
+		}
+		// H2: only an observed `canceled` confirms; not_found keeps the row committed.
+		if (!("found" in after) || after.found.status !== "canceled") {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_CANCEL_UNCONFIRMED,
+					condition_id: bid.conditionId,
+					level: bid.level,
+					order_id: orderId,
+					reason,
+					observed_status: "found" in after ? after.found.status : "not_found",
+				},
+				"late-settle cancel not confirmed; bid stays committed",
+			);
+			return false;
 		}
 		await deps.ledger.markCanceled({ client_order_id: bid.row.client_order_id });
 		log.info(
@@ -932,8 +1053,12 @@ export async function cancelOwnedBid(
 
 /** STOP_CANCELS_EVERYTHING — cancel every owned open bid of the assignment. */
 export async function cancelAllLateSettleBids(
-	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger" | "assignment" | "logger">,
+	deps: Pick<
+		LateSettleTickDeps,
+		"venueFor" | "ledger" | "assignment" | "logger" | "memory"
+	>,
 ): Promise<number> {
+	await retryOrphanCancels(deps, deps.logger);
 	const rows = (
 		await Promise.all(
 			deps.assignment.config.levels.map((l) =>

@@ -38,6 +38,8 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 export const LATE_SETTLE_POLL_MS = 5_000;
 /** Wall-clock bound for one tick; in-flight reads are aborted after it. */
 export const LATE_SETTLE_TICK_DEADLINE_MS = 20_000;
+/** J1: stop() waits at most this long for the running tick before cancelling. */
+export const LATE_SETTLE_STOP_WAIT_MS = 15_000;
 
 export interface LateSettleLaneAssignment {
 	readonly billingAccountId: string;
@@ -162,11 +164,31 @@ export function startLateSettleJob(
 		stopping ??= (async () => {
 			stopped = true;
 			clearInterval(handle);
-			if (running) await running;
+			if (running) {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				await Promise.race([
+					running,
+					new Promise<void>((resolve) => {
+						timer = setTimeout(resolve, LATE_SETTLE_STOP_WAIT_MS);
+					}),
+				]);
+				if (timer) clearTimeout(timer);
+			}
 			const cancelled = await cancelAllLateSettleBids({
 				...deps,
+				memory,
 				logger: log,
-			}).catch(() => -1);
+			}).catch((err: unknown) => {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
+						phase: "stop_cancel_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"late-settle stop could not cancel owned bids",
+				);
+				return -1;
+			});
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,

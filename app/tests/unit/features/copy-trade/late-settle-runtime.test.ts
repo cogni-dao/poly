@@ -312,6 +312,54 @@ describe("runLateSettleTick", () => {
 		expect(v.placed).toHaveLength(2);
 	});
 
+	it("keeps an orphan whose first cancel failed and retries its cancel on the next tick", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		ledger.markOrderId = async () => {
+			throw new Error("db down");
+		};
+		const v = venue();
+		let failCancels = true;
+		const cancelOrder = v.port.cancelOrder;
+		v.port.cancelOrder = async (orderId: string) => {
+			if (failCancels) throw new Error("venue down");
+			await cancelOrder(orderId);
+		};
+		const memory = createLateSettleMemory();
+		await runLateSettleTick(deps(c, ledger, v, memory));
+		expect([...memory.orphans.keys()]).toEqual(["order-1", "order-2"]);
+		expect(v.cancelled).toEqual([]);
+		failCancels = false;
+		await runLateSettleTick(deps(c, ledger, v, memory));
+		expect(v.cancelled).toEqual(["order-1", "order-2"]);
+		expect(memory.orphans.size).toBe(0);
+		expect(v.placed).toHaveLength(2);
+	});
+
+	it("does not free cash when the venue answers not_found after a cancel", async () => {
+		let state: SportsMoneylineCandidate[] = [candidate()];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		await runLateSettleTick(deps(c, ledger, v));
+		v.port.getOrder = async () => ({ status: "not_found" as const });
+		state = [candidate({ refusal: "market_closed", fact: null })];
+		const r = await runLateSettleTick(deps(c, ledger, v));
+		expect(r.cancelled).toBe(0);
+		expect(ledger.rows.every((row) => row.status === "open")).toBe(true);
+	});
+
+	it("cancels an owned bid when its market now reads Protocol V2", async () => {
+		let state: SportsMoneylineCandidate[] = [candidate()];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		await runLateSettleTick(deps(c, ledger, v));
+		state = [candidate({ refusal: "protocol_unsupported", fact: null })];
+		const r = await runLateSettleTick(deps(c, ledger, v));
+		expect(r.cancelled).toBe(2);
+	});
+
 	it("skips the level that would cross a visible ask", async () => {
 		const { c } = client(() => [candidate()], 0.995);
 		const v = venue();

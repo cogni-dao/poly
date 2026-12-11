@@ -12,8 +12,11 @@
  *   - OFFICIAL_FINAL_REQUIRED — every allocated row carries a fresh official-final
  *     result fact whose winner is the row's token. Book prices never qualify a
  *     market on their own; a book-only market is refused before any book matters.
- *   - UNKNOWN_IS_UNAVAILABLE — an unknown review state, fee, tick, min size, book
- *     or tail history refuses the row (`invalid_facts`); it is never read as zero.
+ *   - UNKNOWN_IS_UNAVAILABLE — an unknown fee, tick, min size, book or tail
+ *     history refuses the row (`invalid_facts`); it is never read as zero.
+ *   - REVIEW_TRUE_REFUSES — `pendingReview` true (Gamma review/dispute) refuses;
+ *     null (no UMA proposal yet) is allowed for entry (late-settle-algorithm,
+ *     inbox 7f522843, decision B2).
  *   - MAKER_ONLY — a level at or above a visible best ask is skipped
  *     (`would_cross`). No ask is required. Levels are < 0.999 by schema.
  *   - ONE_PLACEMENT_PER_LEVEL — a level already placed on a condition (any
@@ -49,7 +52,7 @@ export interface LateSettleResultFact {
 	readonly gameId: string;
 	readonly winnerTokenId: string;
 	readonly status: "final";
-	/** Review/protest pending at the source; null = unknowable. Only false allows. */
+	/** Review/dispute at the source: true refuses; false and null (no UMA proposal yet) allow (B2). */
 	readonly pendingReview: boolean | null;
 	/** When the source finished the game (Gamma finishedTimestamp, ms epoch). */
 	readonly publishedAtMs: number;
