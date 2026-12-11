@@ -21,7 +21,6 @@
  * @internal
  */
 
-import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
 	DEFAULT_LATE_SETTLE_CONFIG,
 	type LateSettleConfig,
@@ -38,8 +37,6 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 export const LATE_SETTLE_POLL_MS = 5_000;
 /** Wall-clock bound for one tick; in-flight reads are aborted after it. */
 export const LATE_SETTLE_TICK_DEADLINE_MS = 20_000;
-/** J1: stop() waits at most this long for the running tick before cancelling. */
-export const LATE_SETTLE_STOP_WAIT_MS = 15_000;
 
 export interface LateSettleLaneAssignment {
 	readonly billingAccountId: string;
@@ -134,7 +131,10 @@ export function startLateSettleJob(
 	async function tickBody(): Promise<void> {
 		const deadline = new AbortController();
 		tickAbort = deadline;
-		const timer = setTimeout(() => deadline.abort(), LATE_SETTLE_TICK_DEADLINE_MS);
+		const timer = setTimeout(
+			() => deadline.abort(),
+			LATE_SETTLE_TICK_DEADLINE_MS,
+		);
 		try {
 			await runLateSettleTick({
 				...deps,
@@ -174,16 +174,10 @@ export function startLateSettleJob(
 			clearInterval(handle);
 			// STOP_WINS — `stopped` blocks new placements; abort the running reads.
 			tickAbort?.abort();
-			if (running) {
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				await Promise.race([
-					running,
-					new Promise<void>((resolve) => {
-						timer = setTimeout(resolve, LATE_SETTLE_STOP_WAIT_MS);
-					}),
-				]);
-				if (timer) clearTimeout(timer);
-			}
+			// A timed-out placement may still be accepted by the venue. Do not
+			// finish shutdown until its receipt and cleanup have been handled.
+			if (running) await running;
+			await Promise.allSettled([...memory.pendingPlacements]);
 			const cancelled = await cancelAllLateSettleBids({
 				...deps,
 				memory,

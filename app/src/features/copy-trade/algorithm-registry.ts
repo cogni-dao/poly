@@ -571,11 +571,13 @@ const lateSettleDefinition: AlgorithmDefinition<
 	LateSettleConfig
 > = Object.freeze({
 	algorithmId: "poly.late-settle",
-	codeVersion: "late-settle/ladder-v2",
+	codeVersion: "late-settle/ladder-v3",
 	inputContractVersion: LATE_SETTLE_INPUT_CONTRACT_V1,
 	configSchemaVersion: "late-settle-config-v2",
 	parseInput: lateSettleInputParser,
-	parseConfig: schemaParser(LateSettleConfigSchema as z.ZodType<LateSettleConfig>),
+	parseConfig: schemaParser(
+		LateSettleConfigSchema as z.ZodType<LateSettleConfig>,
+	),
 	decide: lateSettleDecision,
 	splitInput: splitLateSettleInput,
 	joinInput(facts: unknown, runFacts: unknown) {

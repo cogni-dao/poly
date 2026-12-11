@@ -282,9 +282,11 @@ function screen(
 		0,
 		config.allocatedCashUsdc * config.perMarketFraction - c.heldCostUsdc,
 	);
-	const levelCap =
+	const levelCap = Math.min(
+		5,
 		(config.allocatedCashUsdc * config.perMarketFraction) /
-		Math.max(1, config.levels.length);
+			Math.max(1, config.levels.length),
+	);
 	let marketLeft = marketCap;
 	const levels: LevelPlan[] = [];
 	const skipped: LateSettleRow[] = [];
@@ -326,7 +328,14 @@ function screen(
 	const score =
 		levels.reduce((s, l) => s + l.netPerShare * l.shares, 0) /
 		config.forecastResolutionHours;
-	return { kind: "candidate", candidate: c, levels, skipped, score, finalAgeSec };
+	return {
+		kind: "candidate",
+		candidate: c,
+		levels,
+		skipped,
+		score,
+		finalAgeSec,
+	};
 }
 
 /** Pure late-settle plan. `nowMs` is supplied by the runtime. */
@@ -339,7 +348,13 @@ export function planLateSettle(input: {
 	const refusedRows: LateSettleRow[] = [];
 	const ranked: Extract<Screened, { kind: "candidate" }>[] = [];
 	for (const c of candidates) {
-		const s = screen(c, config, nowMs);
+		const s =
+			config.allocatedCashUsdc * config.perMarketFraction > 10 + EPS
+				? {
+						kind: "refused" as const,
+						rows: [row(c, "invalid_facts", "market_cap_exceeds_10")],
+					}
+				: screen(c, config, nowMs);
 		if (s.kind === "refused") refusedRows.push(...s.rows);
 		else {
 			ranked.push(s);
@@ -365,6 +380,7 @@ export function planLateSettle(input: {
 				: null;
 	let remaining = Math.max(0, config.allocatedCashUsdc - committedCashUsdc);
 	let allocatedUsdc = 0;
+	const eventAllocated = new Map<string, number>();
 	const rows: LateSettleRow[] = [];
 	for (const r of ranked) {
 		const c = r.candidate;
@@ -385,7 +401,14 @@ export function planLateSettle(input: {
 				);
 				continue;
 			}
-			const shares = Math.floor(Math.min(l.shares, remaining / l.unit) + EPS);
+			const eventId = c.resultFact?.eventId ?? c.conditionId;
+			const eventRemaining = Math.max(
+				0,
+				10 - c.heldCostUsdc - (eventAllocated.get(eventId) ?? 0),
+			);
+			const shares = Math.floor(
+				Math.min(l.shares, remaining / l.unit, eventRemaining / l.unit) + EPS,
+			);
 			if (shares < (c.minOrderShares ?? Number.POSITIVE_INFINITY)) {
 				rows.push(row(c, "no_capacity", "cash_exhausted", base));
 				continue;
@@ -393,6 +416,10 @@ export function planLateSettle(input: {
 			const notionalUsdc = Number((shares * l.level).toFixed(6));
 			remaining -= shares * l.unit;
 			allocatedUsdc += notionalUsdc;
+			eventAllocated.set(
+				eventId,
+				(eventAllocated.get(eventId) ?? 0) + shares * l.unit,
+			);
 			rows.push(
 				row(c, "allocated", "allocated", { ...base, shares, notionalUsdc }),
 			);

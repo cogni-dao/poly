@@ -92,15 +92,38 @@ const allocated = (p: ReturnType<typeof plan>) =>
 describe("planLateSettle (ladder)", () => {
 	it("rests one bid per level at 0.990 and 0.995, about 5 USD each, with no ask required", () => {
 		const p = plan([market("a")]);
-		expect(allocated(p).map((r) => [r.level, r.shares, r.notionalUsdc])).toEqual([
+		expect(
+			allocated(p).map((r) => [r.level, r.shares, r.notionalUsdc]),
+		).toEqual([
 			[0.99, 5, 4.95],
 			[0.995, 5, 4.975],
 		]);
 		expect(p.allocatedUsdc).toBeCloseTo(9.925, 6);
 	});
 
+	it("enforces absolute market and level limits at large allocations", () => {
+		const oversized = plan([market("a")], config({ allocatedCashUsdc: 1000 }));
+		expect(allocated(oversized)).toHaveLength(0);
+		const single = plan([market("a")], config({ levels: [0.99] }));
+		expect(allocated(single)[0]?.notionalUsdc).toBeLessThanOrEqual(5);
+	});
+
+	it("shares the event ceiling across correlated conditions", () => {
+		const first = market("a");
+		const second = market("b", {
+			resultFact: {
+				...market("b").resultFact!,
+				eventId: first.resultFact!.eventId,
+			},
+		});
+		const p = plan([first, second]);
+		expect(p.allocatedUsdc).toBeLessThanOrEqual(10);
+	});
+
 	it("refuses a book-only market; the same market with an official final allocates", () => {
-		expect(allocated(plan([market("a", { resultFact: null })]))).toHaveLength(0);
+		expect(allocated(plan([market("a", { resultFact: null })]))).toHaveLength(
+			0,
+		);
 		expect(allocated(plan([market("a")]))).toHaveLength(2);
 	});
 
@@ -111,13 +134,13 @@ describe("planLateSettle (ladder)", () => {
 	});
 
 	it("never plans a level already placed on the condition", () => {
-		const p = plan([
-			market("a", { placedLevels: [0.99], heldCostUsdc: 4.95 }),
-		]);
+		const p = plan([market("a", { placedLevels: [0.99], heldCostUsdc: 4.95 })]);
 		expect(allocated(p).map((r) => r.level)).toEqual([0.995]);
 		expect(
 			allocated(
-				plan([market("a", { placedLevels: [0.99, 0.995], heldCostUsdc: 9.925 })]),
+				plan([
+					market("a", { placedLevels: [0.99, 0.995], heldCostUsdc: 9.925 }),
+				]),
 			),
 		).toHaveLength(0);
 	});
@@ -132,12 +155,12 @@ describe("planLateSettle (ladder)", () => {
 	it("refuses a pending-review final, a winner mismatch and a stale book", () => {
 		const fact = market("a").resultFact!;
 		expect(
-			plan([market("a", { resultFact: { ...fact, pendingReview: true } })]).rows[0]
-				?.detail,
+			plan([market("a", { resultFact: { ...fact, pendingReview: true } })])
+				.rows[0]?.detail,
 		).toBe("final_not_cleared");
 		expect(
-			plan([market("a", { resultFact: { ...fact, winnerTokenId: "x" } })]).rows[0]
-				?.detail,
+			plan([market("a", { resultFact: { ...fact, winnerTokenId: "x" } })])
+				.rows[0]?.detail,
 		).toBe("winner_token_mismatch");
 		expect(
 			plan([market("a", { bookObservedAtMs: NOW - 10_000 })]).rows[0]?.detail,
@@ -147,17 +170,21 @@ describe("planLateSettle (ladder)", () => {
 	it("allows pendingReview null (no UMA proposal yet) and refuses true (Gamma review), per B2", () => {
 		const fact = market("a").resultFact!;
 		expect(
-			allocated(plan([market("a", { resultFact: { ...fact, pendingReview: null } })])),
+			allocated(
+				plan([market("a", { resultFact: { ...fact, pendingReview: null } })]),
+			),
 		).toHaveLength(2);
 		expect(
-			allocated(plan([market("a", { resultFact: { ...fact, pendingReview: true } })])),
+			allocated(
+				plan([market("a", { resultFact: { ...fact, pendingReview: true } })]),
+			),
 		).toHaveLength(0);
 	});
 
 	it("refuses an unknown fee (never read as zero)", () => {
-		expect(plan([market("a", { makerFeePerShare: null })]).rows[0]?.detail).toBe(
-			"fee_unknown",
-		);
+		expect(
+			plan([market("a", { makerFeePerShare: null })]).rows[0]?.detail,
+		).toBe("fee_unknown");
 	});
 
 	it("exhausts shared cash across markets in rank order", () => {
@@ -185,7 +212,10 @@ describe("late-settle input split", () => {
 	it("join(split(x)) equals x and run facts stay off the hashed facts", () => {
 		const input: LateSettlePlanInput = {
 			nowMs: NOW,
-			candidates: [market("a", { bestAsk: 0.999 }), market("b", { resultFact: null })],
+			candidates: [
+				market("a", { bestAsk: 0.999 }),
+				market("b", { resultFact: null }),
+			],
 			committedCashUsdc: 4.95,
 			tailHistory: { entered: 1, toZero: 0 },
 		};
@@ -210,7 +240,10 @@ describe("translateSportsFinals", () => {
 			startTime: "2026-12-10T00:30:00Z",
 			finishedTimestamp: "2026-12-10T02:31:55.115239Z",
 			sport: { sport: "cbb", tags: "1,101178,100639,101954" },
-			teams: [{ name: "Jacksonville Dolphins" }, { name: "South Florida Bulls" }],
+			teams: [
+				{ name: "Jacksonville Dolphins" },
+				{ name: "South Florida Bulls" },
+			],
 			markets: [
 				{
 					conditionId: "0xc1",
@@ -319,12 +352,17 @@ describe("translateSportsFinals", () => {
 	});
 
 	it("maps a Protocol V2 market and records its protocol version", () => {
-		const v2 = event({ slug: "nhl-bos-tb-2026-12-10", sport: { sport: "nhl", tags: "1,899" } });
+		const v2 = event({
+			slug: "nhl-bos-tb-2026-12-10",
+			sport: { sport: "nhl", tags: "1,899" },
+		});
 		(v2.markets[0] as Record<string, unknown>).version = "v2";
 		const [c] = translateSportsFinals([v2], observed);
 		expect(c?.refusal).toBeNull();
 		expect(c?.protocolVersion).toBe("v2");
-		expect(translateSportsFinals([event()], observed)[0]?.protocolVersion).toBe("v1");
+		expect(translateSportsFinals([event()], observed)[0]?.protocolVersion).toBe(
+			"v1",
+		);
 	});
 
 	it("derives review state: dispute → true, no UMA status → null", () => {
@@ -390,7 +428,10 @@ describe("translateSportsFinals", () => {
 
 	it("refuses not-final, draws, yes/no legs and unknown fee schedules", () => {
 		expect(
-			translateSportsFinals([event({ ended: false, period: "Q4" })], observed)[0],
+			translateSportsFinals(
+				[event({ ended: false, period: "Q4" })],
+				observed,
+			)[0],
 		).toMatchObject({ fact: null, refusal: "not_final" });
 		expect(
 			translateSportsFinals([event({ score: "70-70" })], observed)[0],
