@@ -30,6 +30,9 @@ const GammaGameMarketSchema = z
 		conditionId: z.string().min(1),
 		slug: z.string().nullish(),
 		sportsMarketType: z.string().nullish(),
+		/** JSON-encoded string arrays, index-aligned. */
+		outcomes: z.string().nullish(),
+		clobTokenIds: z.string().nullish(),
 		acceptingOrders: z.boolean().nullish(),
 		closed: z.boolean().nullish(),
 		events: z
@@ -61,8 +64,38 @@ export interface GammaMarketGame {
 	readonly closed: boolean | null;
 	readonly eventId: string | null;
 	readonly eventSlug: string | null;
+	/** Outcome tokens in venue order; null when Gamma's arrays are missing or misaligned. */
+	readonly tokens: readonly { tokenId: string; outcome: string }[] | null;
 	/** null when the market carries no nested event. */
 	readonly state: SportsEventState | null;
+}
+
+function stringArray(raw: string | null | undefined): string[] | null {
+	if (!raw) return null;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		return Array.isArray(parsed) && parsed.every((v) => typeof v === "string")
+			? (parsed as string[])
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+/** Index-aligned outcome tokens, or null when the arrays disagree. */
+function outcomeTokens(
+	outcomes: string | null | undefined,
+	clobTokenIds: string | null | undefined,
+): { tokenId: string; outcome: string }[] | null {
+	const names = stringArray(outcomes);
+	const ids = stringArray(clobTokenIds);
+	if (!names || !ids || names.length !== ids.length || ids.length === 0) {
+		return null;
+	}
+	return ids.map((tokenId, index) => ({
+		tokenId,
+		outcome: names[index] as string,
+	}));
 }
 
 /** Pure: translate a Gamma `/markets` reply. Throws on a malformed reply. */
@@ -78,6 +111,7 @@ export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 			closed: market.closed ?? null,
 			eventId: event?.id ?? null,
 			eventSlug,
+			tokens: outcomeTokens(market.outcomes, market.clobTokenIds),
 			state: event
 				? {
 						teams: [],

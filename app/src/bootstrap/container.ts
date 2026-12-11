@@ -2774,15 +2774,8 @@ function createContainer(): Container {
 				lane: { ...resolved.lane, createdByUserId },
 				isCurrent: current,
 				listMoneylines: (window) => gamma.listMoneylines(window),
-				readConditionTokens: async (conditionId) => {
-					const { PolymarketClobPublicClient } = await import(
-						"@cogni/poly-market-provider/adapters/polymarket"
-					);
-					const read = await new PolymarketClobPublicClient().getConditionMetadata(
-						conditionId,
-					);
-					return read.ok ? read.value.tokens : null;
-				},
+				readConditionTokens: async (conditionId) =>
+					(await gamma.readMarket(conditionId))?.tokens ?? null,
 				createFeed: (assignment) =>
 					feedModule.createMarketMakerFactsFeed({
 						assignment,

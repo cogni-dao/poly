@@ -242,6 +242,20 @@ describe("market-maker facts feed", () => {
 		expect(books.subscribed).toEqual([]);
 	});
 
+	it("reads the condition's outcome tokens from the recorded Gamma market", () => {
+		const [market] = parseGammaMarketGames(gamma.market);
+		expect(market?.tokens?.map((token) => token.outcome)).toEqual([
+			"Cavaliers",
+			"Heat",
+		]);
+		expect(market?.tokens?.[0]?.tokenId).toMatch(/^[0-9]+$/);
+		expect(
+			parseGammaMarketGames([
+				{ conditionId: "0x1", outcomes: '["A"]', clobTokenIds: '["1","2"]' },
+			])[0]?.tokens,
+		).toBeNull();
+	});
+
 	it("maps game state exactly", () => {
 		expect(
 			gameFromState(
