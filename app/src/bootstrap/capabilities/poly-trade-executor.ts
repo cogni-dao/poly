@@ -72,6 +72,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { processSingleton } from "@/shared/util/process-singleton";
 import type {
   GetOrderResult,
   LoggerPort,
@@ -275,7 +276,11 @@ export interface PolyTradeExecutor {
  * bug.5129 — per-placement stage timings. `placeIntent` opens a store; the
  * signer wrapper adds `sign_ms` / `sign_count` from inside the SDK call.
  */
-const placeStageStore = new AsyncLocalStorage<Record<string, number>>();
+const placeStageStore = processSingleton(
+  "poly.trade-executor.place-stage.als",
+  () => new AsyncLocalStorage<Record<string, number>>(),
+  { persistent: true }
+);
 
 /** Wrap an account so each EIP-712 signature adds its duration to the open stage store. */
 function withSignTiming<T>(account: T): T {
