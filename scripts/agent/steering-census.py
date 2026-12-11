@@ -15,6 +15,12 @@ share from it with --from-ledger, or re-derive it from local transcripts with --
 Usage: python3 -I scripts/agent/steering-census.py [--since 2026-12-10] [--until 2026-12-13]
        [--show] [--ledger out.jsonl] [--from-ledger baseline.jsonl]
 
+Stop rows (task.1791071071): --stops counts turn-ending status blocks instead of human messages. A stop is
+the agent's last text before a human message, or at the end of the transcript, when it holds a Bottom line.
+It is an agent-row stop when scripts/agent/validate-status-contract.sh would block it (a 🔵, 👀 or 🔴 status
+row), so the hook and the measure share one rule. --started-after keeps sessions whose first human message
+is at or after that instant. Baseline: docs/research/steering-census-2026-12-09/stops-baseline.jsonl.
+
 Checkpoint cohort (hub atom poly-cognition-expert): --exposed "<exact orientation text>" keeps only
 sessions whose first delivered cognition bundle (the first SessionStart hook context) contains that
 text. --first N then keeps the first N such CEO messages by full timestamp (ties: session, line).
@@ -27,6 +33,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import tempfile
 
 TAGS = {
     "poll": r"\bstatus\b|are we done|are you done|donedone|done here|what did you ship|what have you"
@@ -77,6 +85,97 @@ def human_messages(path):
         yield d.get("timestamp", ""), os.path.basename(path)[:8], text
 
 
+HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validate-status-contract.sh")
+
+
+def human_text(d):
+    """The text of a human message event, or "" for tool results, meta, hook feedback and continuations."""
+    if not isinstance(d, dict) or d.get("type") != "user" or d.get("isMeta") or d.get("isSidechain"):
+        return ""
+    content = d.get("message", {}).get("content")
+    if isinstance(content, list):
+        if any(isinstance(x, dict) and x.get("type") == "tool_result" for x in content):
+            return ""
+        content = " ".join(x.get("text", "") for x in content if isinstance(x, dict))
+    text = (content or "").strip() if isinstance(content, str) else ""
+    if text.startswith(("<", "This session is being continued", "Stop hook feedback")):
+        return ""
+    return text
+
+
+def turn_ends(path):
+    """Yield (timestamp, message) for each turn end in one transcript: the agent's last text before a
+    human message, or at the end of the transcript."""
+    last = None
+    for line in open(path, errors="ignore"):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or d.get("isSidechain"):
+            continue
+        if d.get("type") == "assistant":
+            for x in d.get("message", {}).get("content") or []:
+                if isinstance(x, dict) and x.get("type") == "text" and x.get("text", "").strip():
+                    last = (d.get("timestamp", ""), x["text"])
+        elif human_text(d):
+            if last:
+                yield last
+            last = None
+    if last:
+        yield last
+
+
+AGENT_STAGE = re.compile(r"needs_(triage|research|design|design_review|implement|implementation_review|validation|closeout)\b")
+HUMAN_MARK = re.compile("👉|⏳|🟢|🔵|👀|🔴")
+
+
+def evaded_row(message):
+    """True when a status row hides agent work from the hook: a 👉, ⏳ or 🟢 on an agent stage, or no emoji."""
+    col = 0
+    for line in message.splitlines():
+        if not line.lstrip().startswith("|"):
+            col = 0
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not col:
+            col = next((i for i, c in enumerate(cells) if c.lower() == "status"), -1) + 1
+            continue
+        if set(line.strip()) <= set("|-: ") or col > len(cells):
+            continue
+        cell = cells[col - 1]
+        if AGENT_STAGE.search(cell) or not HUMAN_MARK.search(cell):
+            if not re.search("🔵|👀|🔴", cell):
+                return True
+    return False
+
+
+def first_human_at(path):
+    """The timestamp of a transcript's first human message, or "" when it has none."""
+    for line in open(path, errors="ignore"):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if human_text(d):
+            return d.get("timestamp", "")
+    return ""
+
+
+HOOK_TMP = tempfile.mkdtemp(prefix="steering-census-hook-")
+
+
+def agent_row(message):
+    """True when the Stop hook would block this message: one rule for the hook and the measure.
+    A hook that fails or prints nothing parseable stops the run; it never reads as zero agent rows."""
+    done = subprocess.run(["bash", HOOK], input=json.dumps({"last_assistant_message": message, "session_id": "census"}),
+                          capture_output=True, text=True, timeout=10,
+                          env={**os.environ, "COGNI_STOP_MAX_BLOCKS": "1000000", "TMPDIR": HOOK_TMP})
+    if done.returncode != 0 or (done.stdout.strip() and not done.stdout.strip().startswith("{")):
+        raise SystemExit(f"stop hook failed (exit {done.returncode}): {done.stderr.strip()[:200]}")
+    return '"decision":"block"' in done.stdout
+
+
 def first_bundle(path):
     """The bundle a session received before its first prompt, or "" when none was delivered.
 
@@ -107,7 +206,11 @@ def main():
     ap.add_argument("--from-ledger", help="reduce a frozen ledger instead of reading transcripts")
     ap.add_argument("--exposed", help="keep sessions whose first delivered bundle contains this text")
     ap.add_argument("--first", type=int, help="keep only the first N CEO messages, by full timestamp")
+    ap.add_argument("--stops", action="store_true", help="count turn-ending status blocks and agent-row stops")
+    ap.add_argument("--started-after", help="keep sessions whose first human message is at or after this instant")
     a = ap.parse_args()
+    if a.stops:
+        return stop_census(a)
     rows = []
     if a.from_ledger:
         rows = [json.loads(line) for line in open(a.from_ledger)]
@@ -157,6 +260,54 @@ def main():
                       "human_messages": total, "drive_failures": len(failures),
                       "drive_failure_share_pct": share, "baseline_pct": 39.3,
                       **({"skipped_no_timestamp": skipped} if skipped else {})}))
+
+
+def stop_census(a):
+    rows = []
+    if a.from_ledger:
+        rows = [json.loads(line) for line in open(a.from_ledger) if line.strip()]
+    else:
+        start = bound(a.started_after) if a.started_after else None
+        for path in glob.glob(a.projects):
+            session_id = os.path.splitext(os.path.basename(path))[0]
+            if start is not None:
+                first = first_human_at(path)
+                if not first or parse_instant(first) < start:
+                    continue
+            for n, (at, message) in enumerate(turn_ends(path)):
+                block = "Bottom line" in message
+                rows.append({"at": at, "line": n, "session_id": session_id, "block": block,
+                             "agent_row": block and agent_row(message), "evaded_row": block and evaded_row(message),
+                             "sha256": hashlib.sha256(message.encode()).hexdigest()})
+    since, until = bound(a.since), bound(a.until)
+    kept = []
+    for r in rows:
+        try:
+            r["instant"] = parse_instant(r["at"])
+        except (ValueError, KeyError):
+            continue
+        if (since is None or r["instant"] >= since) and (until is None or r["instant"] < until):
+            kept.append(r)
+    rows = sorted(kept, key=lambda r: (r["instant"], r["session_id"], r["line"]))
+    ends = rows
+    rows = [r for r in rows if r.get("block", True)]
+    if a.first:
+        rows = rows[:a.first]
+        last = rows[-1]["instant"] if rows else None
+        ends = [r for r in ends if last is not None and r["instant"] <= last]
+    if a.ledger:
+        with open(a.ledger, "w") as out:
+            for r in ends:
+                keys = ("at", "line", "session_id", "block", "agent_row", "evaded_row", "sha256")
+                out.write(json.dumps({k: r[k] for k in keys if k in r}) + "\n")
+    hits = sum(1 for r in rows if r["agent_row"])
+    evaded = sum(1 for r in rows if r.get("evaded_row"))
+    pct = lambda n, d: round(100 * n / d, 1) if d else None
+    print(json.dumps({"since": a.since, "until": a.until, "sessions": len({r["session_id"] for r in rows}),
+                      "stops": len(rows), "agent_row_stops": hits, "agent_row_share_pct": pct(hits, len(rows)),
+                      "turn_ends": len(ends), "no_block_ends": len(ends) - len(rows),
+                      "no_block_share_pct": pct(len(ends) - len(rows), len(ends)),
+                      "evaded_row_stops": evaded, "evaded_row_share_pct": pct(evaded, len(rows))}))
 
 
 if __name__ == "__main__":
