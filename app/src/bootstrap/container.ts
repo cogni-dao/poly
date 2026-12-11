@@ -2531,6 +2531,8 @@ function createContainer(): Container {
 							maxPages: 3,
 						},
 					);
+					// 3 pages x 200 rows: a full read may have missed older trades.
+					const capped = trades.length >= 600;
 					let shares = 0;
 					let usdc = 0;
 					for (const t of trades) {
@@ -2543,7 +2545,7 @@ function createContainer(): Container {
 							usdc += t.size * t.price;
 						}
 					}
-					return { shares, usdc };
+					return { shares, usdc, capped };
 				},
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,

@@ -151,8 +151,16 @@ export interface LateSettleFillLookup {
 		tokenId: string;
 		price: number;
 		sinceMs: number;
-	}): Promise<{ shares: number; usdc: number }>;
+	}): Promise<{
+		shares: number;
+		usdc: number;
+		/** True when the read hit its page cap: the history may be incomplete. */
+		capped?: boolean;
+	}>;
 }
+
+/** A closed market's not_found order is freed as unfilled only after this grace. */
+export const VENUE_CLOSED_GRACE_MS = 5 * 60 * 1000;
 
 /** Process memory across ticks (lost on restart; the ledger is the truth). */
 export interface LateSettleMemory {
@@ -172,6 +180,8 @@ export interface LateSettleMemory {
 	readonly firstSeenEndedMs: Map<string, number>;
 	/** client_order_id of cancel outcomes already logged (log once per order). */
 	readonly cancelLogged: Set<string>;
+	/** client_order_id → first not_found on a closed market (ms epoch). */
+	readonly firstVenueNotFoundMs: Map<string, number>;
 }
 
 /** Cancel reasons that mean the market itself closed: a not_found order was dropped by the venue. */
@@ -242,6 +252,7 @@ export function createLateSettleMemory(): LateSettleMemory {
 		unmatchedPending: new Set(),
 		firstSeenEndedMs: new Map(),
 		cancelLogged: new Set(),
+		firstVenueNotFoundMs: new Map(),
 	};
 }
 
@@ -1234,7 +1245,7 @@ export async function retryOrphanCancels(
 /** Cancel one owned bid and confirm it before the ledger frees its cash. */
 export async function cancelOwnedBid(
 	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger"> &
-		Partial<Pick<LateSettleTickDeps, "memory" | "fills">>,
+		Partial<Pick<LateSettleTickDeps, "memory" | "fills" | "now">>,
 	bid: OwnedBid,
 	reason: string,
 	log: LoggerPort,
@@ -1340,7 +1351,7 @@ export async function cancelOwnedBid(
  */
 async function settleVenueClosed(
 	deps: Pick<LateSettleTickDeps, "ledger"> &
-		Partial<Pick<LateSettleTickDeps, "memory" | "fills">>,
+		Partial<Pick<LateSettleTickDeps, "memory" | "fills" | "now">>,
 	bid: OwnedBid,
 	orderId: string,
 	reason: string,
@@ -1350,7 +1361,13 @@ async function settleVenueClosed(
 	const intendedUsdc = numAttr(bid.row, "size_usdc") ?? 0;
 	const intendedShares = intendedUsdc > 0 ? intendedUsdc / bid.level : 0;
 	if (!bid.tokenId || !deps.fills) return false;
-	let fill: { shares: number; usdc: number };
+	const nowMs = (deps.now ?? Date.now)();
+	if (!deps.memory?.firstVenueNotFoundMs.has(coid)) {
+		deps.memory?.firstVenueNotFoundMs.set(coid, nowMs);
+	}
+	const sinceFirstNotFound =
+		nowMs - (deps.memory?.firstVenueNotFoundMs.get(coid) ?? nowMs);
+	let fill: { shares: number; usdc: number; capped?: boolean };
 	try {
 		fill = await withDeadline(
 			deps.fills({
@@ -1362,6 +1379,9 @@ async function settleVenueClosed(
 			}),
 			"fillHistory",
 		);
+		if (fill.capped === true) {
+			throw new Error("trade history read hit its page cap; may be incomplete");
+		}
 	} catch (err: unknown) {
 		if (!deps.memory?.cancelLogged.has(coid)) {
 			deps.memory?.cancelLogged.add(coid);
@@ -1416,7 +1436,11 @@ async function settleVenueClosed(
 		);
 		return !full;
 	}
+	// A fill in the last seconds before close can reach the Data API late:
+	// "no fill" frees cash only after the grace since the first not_found.
+	if (sinceFirstNotFound < VENUE_CLOSED_GRACE_MS) return false;
 	await deps.ledger.markCanceled({ client_order_id: coid, reason: "venue_closed" });
+	deps.memory?.firstVenueNotFoundMs.delete(coid);
 	log.info(
 		{
 			event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,

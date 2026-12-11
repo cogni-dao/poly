@@ -369,8 +369,16 @@ describe("runLateSettleTick", () => {
 		v.port.getOrder = async () => ({ status: "not_found" as const });
 		state = [candidate({ refusal: "market_closed", fact: null })];
 		const lg = logger();
+		// First not_found: inside the 5-min grace, nothing is freed yet.
+		const early = await runLateSettleTick({
+			...deps(c, ledger, v, memory),
+			fills: async () => ({ shares: 0, usdc: 0 }),
+		});
+		expect(early.cancelled).toBe(0);
+		expect(ledger.rows.every((row) => row.status === "open")).toBe(true);
 		const r = await runLateSettleTick({
 			...deps(c, ledger, v, memory),
+			now: () => NOW + 5 * 60 * 1000 + 1,
 			logger: lg as never,
 			fills: async () => ({ shares: 0, usdc: 0 }),
 		});
@@ -381,9 +389,30 @@ describe("runLateSettleTick", () => {
 		).toHaveLength(2);
 		const again = await runLateSettleTick({
 			...deps(c, ledger, v, memory),
+			now: () => NOW + 6 * 60 * 1000,
 			fills: async () => ({ shares: 0, usdc: 0 }),
 		});
 		expect(again.cancelled).toBe(0);
+	});
+
+	it("keeps a closed market's order committed when the trade read hits its page cap", async () => {
+		let state: SportsMoneylineCandidate[] = [candidate()];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		const memory = createLateSettleMemory();
+		await runLateSettleTick(deps(c, ledger, v, memory));
+		v.port.getOrder = async () => ({ status: "not_found" as const });
+		state = [candidate({ refusal: "market_closed", fact: null })];
+		for (const at of [NOW, NOW + 10 * 60 * 1000]) {
+			const r = await runLateSettleTick({
+				...deps(c, ledger, v, memory),
+				now: () => at,
+				fills: async () => ({ shares: 0, usdc: 0, capped: true }),
+			});
+			expect(r.cancelled).toBe(0);
+		}
+		expect(ledger.rows.every((row) => row.status === "open")).toBe(true);
 	});
 
 	it("records a fill and holds it when a closed market's order is gone but filled", async () => {
