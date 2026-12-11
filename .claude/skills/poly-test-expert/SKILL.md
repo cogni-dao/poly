@@ -39,4 +39,8 @@ Find the flagship account: `GET https://poly-test.cognidao.org/api/v1/agent/acce
 4. Within 300 s of that trade: the decision is `placed`, `poly.clob.place` has `phase:"ok"` and the property under test, and the CLOB or data-api shows the order.
 5. Always disable the target when the run ends: after the first `placed` decision, or on any skip, error or timeout. A live target keeps copying with real money until you disable it. Read back: the test target is off, the owner's targets are unchanged, audit rows match. Record the run on the work item.
 
-A skip, an error or a missing row fails the run. Never place an order for copy_test_wallet. Never route Polymarket traffic through a VPN or proxy.
+A skip, an error or a missing row fails the run. Never place an order for copy_test_wallet.
+
+## Local loop
+
+The same loop runs against the local app with a local owner wallet: see the `local-dev` skill, "Local trading loop". Local orders go out only when `https://polymarket.com/api/geoblock` reports `blocked:false` for this machine's egress; the owner chose that egress (2026-12-11).
