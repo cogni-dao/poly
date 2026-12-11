@@ -176,8 +176,12 @@ export interface MarketMakerConfig {
 	/** Price levels per side. Version 0 quotes exactly one. */
 	readonly levels: 1;
 	readonly sizeShares: number;
-	/** A token whose spread is wider than this cannot set fair alone. */
-	readonly maxSpreadTicks: number;
+	/**
+	 * A token whose bid/ask spread is wider than this many cents (price × 100)
+	 * cannot set fair alone. In cents, not ticks, so a 0.001-tick market is
+	 * not held to a 0.4-cent spread.
+	 */
+	readonly maxSpreadCents: number;
 	/** Unmatched held shares on one side above this stop that side's bid. */
 	readonly inventoryCapShares: number;
 	/** Planned cost plus held cost may not exceed this. */
@@ -188,7 +192,7 @@ export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
 	pairSum: 0.99,
 	levels: 1,
 	sizeShares: 5,
-	maxSpreadTicks: 4,
+	maxSpreadCents: 10,
 	inventoryCapShares: 10,
 	marketCapUsd: 100,
 });
@@ -390,8 +394,7 @@ function validConfig(config: MarketMakerConfig): boolean {
 		config.pairSum < 2 &&
 		config.levels === 1 &&
 		finitePositive(config.sizeShares) &&
-		Number.isInteger(config.maxSpreadTicks) &&
-		config.maxSpreadTicks >= 1 &&
+		finitePositive(config.maxSpreadCents) &&
 		finitePositive(config.inventoryCapShares) &&
 		finitePositive(config.marketCapUsd)
 	);
@@ -537,12 +540,14 @@ export function planTwoSidedQuotes(
 	const spreadA = topA.ask - topA.bid;
 	const spreadB = topB.ask - topB.bid;
 	const spreadTicks = [spreadA, spreadB];
+	const withinSpread = (ticks: number) =>
+		(ticks * 100) / scale <= config.maxSpreadCents + EPS;
 	let fairATicks: number;
 	let fairSource: "mid_a" | "complement_b";
-	if (spreadA <= config.maxSpreadTicks) {
+	if (withinSpread(spreadA)) {
 		fairATicks = Math.ceil((topA.bid + topA.ask) / 2);
 		fairSource = "mid_a";
-	} else if (spreadB <= config.maxSpreadTicks) {
+	} else if (withinSpread(spreadB)) {
 		fairATicks = Math.ceil((2 * scale - topB.bid - topB.ask) / 2);
 		fairSource = "complement_b";
 	} else {

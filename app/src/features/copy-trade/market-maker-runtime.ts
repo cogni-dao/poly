@@ -212,9 +212,17 @@ export function createMarketMakerDecider(
 				shares: quote.shares,
 			})),
 		});
+		const firstBook = facts?.tokens.find(
+			(token) => token.tokenId === deps.assignment.tokens[0]?.tokenId,
+		)?.book;
+		const spreadCents =
+			firstBook && firstBook.bestBid !== null && firstBook.bestAsk !== null
+				? Number(((firstBook.bestAsk - firstBook.bestBid) * 100).toFixed(4))
+				: null;
 		return {
 			status: decision.status,
 			reason: decision.reason,
+			spreadCents,
 			quoting: plan !== null && plan.quotes.length > 0,
 			signature,
 			orders: (plan?.intents ?? []).map((quote) => ({

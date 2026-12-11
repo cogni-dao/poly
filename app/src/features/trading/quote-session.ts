@@ -116,6 +116,8 @@ export interface QuoteDecision {
 	readonly inputSnapshot: OrderLedgerAlgorithmInputSnapshot;
 	/** Decision-row intent body: plan, diagnostics, planner digest. */
 	readonly record: Record<string, unknown>;
+	/** Bid/ask spread of the first outcome in cents, when its book is known. */
+	readonly spreadCents?: number | null;
 }
 
 export interface QuoteVenuePort {
@@ -215,6 +217,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let stopPromise: Promise<void> | null = null;
 	/** Decision reasons since the last summary line (refusals included). */
 	let reasonCounts: Record<string, number> = {};
+	/** First-outcome spreads seen since the last summary, bucketed in cents. */
+	let spreadCounts: Record<string, number> = {};
+	/** Wakes merged into the pending trigger since the last evaluation began. */
+	let coalescedWakes = 0;
+
+	function spreadBucket(cents: number | null | undefined): string {
+		if (cents === null || cents === undefined || !Number.isFinite(cents)) {
+			return "unknown";
+		}
+		if (cents <= 2 + 1e-9) return "le_2c";
+		if (cents <= 4 + 1e-9) return "le_4c";
+		if (cents <= 6 + 1e-9) return "le_6c";
+		if (cents <= 10 + 1e-9) return "le_10c";
+		return "gt_10c";
+	}
 
 	/** One bounded line per resync interval: how often each reason decided. */
 	function logReasonSummary(): void {
@@ -224,6 +241,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 				phase: "reason_summary",
 				reasons: reasonCounts,
+				spread_a_cents: spreadCounts,
 				evaluations: Object.values(reasonCounts).reduce((a, b) => a + b, 0),
 				state,
 				owned_orders: owned.length,
@@ -231,6 +249,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			"quote session decision reasons since the last summary",
 		);
 		reasonCounts = {};
+		spreadCounts = {};
 	}
 
 	function setState(
@@ -380,6 +399,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		cancelMs: number;
 		/** The input snapshot is already persisted in this evaluation. */
 		snapshotPersisted: boolean;
+		/** Wakes coalesced into this evaluation's trigger (the queue holds one). */
+		coalescedWakes: number;
 	}
 
 	async function place(
@@ -437,7 +458,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 						phase: "slot_occupied",
 						token_id: order.tokenId,
-						level: order.level,
+						quote_level: order.level,
 					},
 					"quote slot already holds an open ledger row; resyncing",
 				);
@@ -478,7 +499,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "place_failed",
 					token_id: order.tokenId,
-					level: order.level,
+					quote_level: order.level,
 					limit_price: order.limitPrice,
 					shares: order.shares,
 					size_usdc: order.sizeUsdc,
@@ -537,9 +558,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				stage_insert_ms: sentAtMs - insertStartMs,
 				stage_venue_ms: venueAckMs - sentAtMs,
 				stage_mark_ms: recordedAtMs - venueAckMs,
+				coalesced_wakes: timing.coalescedWakes,
+				wake_waiting_at_ack: pending !== null,
 				trigger_reason: trigger.reason,
 				token_id: order.tokenId,
-				level: order.level,
+				quote_level: order.level,
 				limit_price: order.limitPrice,
 				shares: order.shares,
 				venue_status: receipt.status,
@@ -667,7 +690,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				planned_cancels: decision.cancellations.length,
 				quotes: decision.orders.map((order) => ({
 					token_id: order.tokenId,
-					level: order.level,
+					quote_level: order.level,
 					limit_price: order.limitPrice,
 					shares: order.shares,
 				})),
@@ -677,7 +700,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 	}
 
-	async function evaluate(trigger: QuoteTrigger): Promise<void> {
+	async function evaluate(
+		trigger: QuoteTrigger,
+		mergedWakes: number,
+	): Promise<void> {
 		const startMs = deps.now();
 		const nowMs = startMs;
 		const timing: EvaluationTiming = {
@@ -686,6 +712,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			decisionWriteMs: 0,
 			cancelMs: 0,
 			snapshotPersisted: false,
+			coalescedWakes: mergedWakes,
 		};
 		// Re-place aged orders so a live session never reaches the sweep's age.
 		for (const order of [...owned]) {
@@ -707,6 +734,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// before the next action; stopSession then cancels what is owned.
 		if (stopping) return;
 		reasonCounts[decision.reason] = (reasonCounts[decision.reason] ?? 0) + 1;
+		const bucket = spreadBucket(decision.spreadCents);
+		spreadCounts[bucket] = (spreadCounts[bucket] ?? 0) + 1;
 		if (decision.signature !== lastSignature) {
 			const writeStartMs = deps.now();
 			await recordDecision(decision, nowMs);
@@ -771,14 +800,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	function drain(): Promise<void> {
 		if (draining) return draining;
+		// SERIAL: yield once before the loop so `draining` is assigned before
+		// any evaluation code runs; a wake raised synchronously from inside an
+		// evaluation (e.g. a feed callback fired in the same tick) then joins
+		// this drain instead of starting a second one.
 		draining = (async () => {
+			await Promise.resolve();
 			while (pending && !stopping) {
 				const trigger = pending;
 				pending = null;
+				const mergedWakes = coalescedWakes;
+				coalescedWakes = 0;
 				try {
 					if (needsSync) await synchronize();
 					else if (resyncDue) await resync();
-					await evaluate(trigger);
+					await evaluate(trigger, mergedWakes);
 				} catch (error) {
 					const cancelFailed = error instanceof CancelFailedError;
 					log.error(
@@ -803,6 +839,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	function wake(trigger: QuoteTrigger): void {
 		if (stopping) return;
+		// The queue holds at most one evaluation: a wake while one is pending
+		// merges into it, keeping the earliest stamp for honest latency.
+		if (pending !== null) coalescedWakes += 1;
 		pending =
 			pending === null || trigger.observedAtMs < pending.observedAtMs
 				? { reason: trigger.reason, observedAtMs: trigger.observedAtMs }

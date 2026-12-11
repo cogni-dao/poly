@@ -177,11 +177,11 @@ function harness(options: {
 	const logger = {
 		debug: () => {},
 		info: (obj: Record<string, unknown>) =>
-			lines.push({ level: "info", ...obj }),
+			lines.push({ ...obj, logLevel: "info" }),
 		warn: (obj: Record<string, unknown>) =>
-			lines.push({ level: "warn", ...obj }),
+			lines.push({ ...obj, logLevel: "warn" }),
 		error: (obj: Record<string, unknown>) =>
-			lines.push({ level: "error", ...obj }),
+			lines.push({ ...obj, logLevel: "error" }),
 		child() {
 			return logger;
 		},
@@ -364,6 +364,19 @@ describe("quote session", () => {
 		expect(latency).toMatchObject({ latency_ms: 40, rests: true, token_id: A });
 	});
 
+	it("never logs a top-level `level` field (pino's level), so failures stay filterable", async () => {
+		const h = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			failCancel: new Set(),
+		});
+		await h.session.idle();
+		const sample = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(sample).toMatchObject({ quote_level: 0 });
+		for (const line of h.lines) expect(line).not.toHaveProperty("level");
+	});
+
 	it("reports per-stage spans on every latency sample, timed to the venue ack", async () => {
 		const h = harness({
 			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
@@ -400,6 +413,42 @@ describe("quote session", () => {
 		expect(h.log.slice(1, 3)).toEqual(["insert:1001@0.47", "insert:1002@0.52"]);
 	});
 
+	it("coalesces wakes behind a running evaluation into one, keeping the earliest stamp", async () => {
+		const ref: { wake?: (at: number) => void; now?: () => number } = {};
+		let call = 0;
+		let firstStamp = 0;
+		const h = harness({
+			decide: () => {
+				call += 1;
+				if (call === 2) {
+					// Three book changes land while evaluation 2 runs.
+					const t = ref.now?.() ?? 0;
+					firstStamp = t;
+					ref.wake?.(t);
+					ref.wake?.(t + 1);
+					ref.wake?.(t + 2);
+				}
+				return call >= 3
+					? decision({ signature: "q", orders: [quote(A, 0.47)] })
+					: decision({ signature: `idle${call}`, quoting: false });
+			},
+		});
+		ref.wake = (at) =>
+			h.session.wake({ reason: "book_change", observedAtMs: at });
+		ref.now = h.now;
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		// One evaluation absorbed all three wakes; nothing ran in parallel.
+		expect(call).toBe(3);
+		expect(h.log.filter((line) => line.startsWith("insert:"))).toHaveLength(1);
+		const sample = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(sample).toMatchObject({ coalesced_wakes: 2 });
+		expect(sample?.latency_ms).toBe(h.now() - firstStamp);
+	});
+
 	it("summarizes how often each reason decided, refusals included", async () => {
 		let reason = "market_cap";
 		const h = harness({
@@ -409,6 +458,7 @@ describe("quote session", () => {
 					reason,
 					quoting: false,
 					status: "skipped",
+					spreadCents: reason === "pre_game" ? 12 : 3,
 				}),
 		});
 		await h.session.idle();
@@ -421,6 +471,7 @@ describe("quote session", () => {
 		const summary = h.lines.find((line) => line.phase === "reason_summary");
 		expect(summary).toMatchObject({
 			reasons: { market_cap: 3, pre_game: 1 },
+			spread_a_cents: { le_4c: 3, gt_10c: 1 },
 			evaluations: 4,
 		});
 	});
@@ -445,7 +496,7 @@ describe("quote session", () => {
 			expect(
 				h.lines.some(
 					(line) =>
-						line.phase === "receipt_write_failed" && line.level === "error",
+						line.phase === "receipt_write_failed" && line.logLevel === "error",
 				),
 			).toBe(true);
 		});
