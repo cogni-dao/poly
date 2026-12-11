@@ -256,6 +256,7 @@ export {
   type SportsEventState,
   type SportsFinalsRead,
   type SportsMoneylineCandidate,
+  type SportsObservedState,
   type SportsResultsClientConfig,
   translateClosedMoneylines,
   translateSportsFinals,

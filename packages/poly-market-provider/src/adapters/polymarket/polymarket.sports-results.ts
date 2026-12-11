@@ -118,6 +118,16 @@ export interface SportsMoneylineCandidate {
   readonly umaResolutionStatus: string | null;
   readonly fact: SportsFinalFact | null;
   readonly refusal: SportsFinalRefusal | null;
+  /** Source fields as read (events read only), so a refusal can be explained. */
+  readonly observed?: SportsObservedState | null;
+}
+
+export interface SportsObservedState {
+  readonly ended: boolean | null;
+  readonly period: string | null;
+  readonly score: string | null;
+  readonly version: string | null;
+  readonly acceptingOrders: boolean | null;
 }
 
 export interface SportsFinalsRead {
@@ -478,8 +488,18 @@ export function translateSportsFinals(
       if (refusal === null && market.acceptingOrders !== true) {
         refusal = "not_accepting_orders";
       }
+      const observed: SportsObservedState = {
+        ended: event.ended ?? null,
+        period: event.period ?? null,
+        score: event.score ?? null,
+        version: market.version ?? null,
+        acceptingOrders: market.acceptingOrders ?? null,
+      };
       if (refusal !== null || winnerName === null || sport === null) {
-        out.push(refusedCandidate(market, eventSlug, refusal ?? "not_final"));
+        out.push({
+          ...refusedCandidate(market, eventSlug, refusal ?? "not_final"),
+          observed,
+        });
         continue;
       }
       const winnerIndex = sameTeams
@@ -494,6 +514,7 @@ export function translateSportsFinals(
         winningTokenId: winnerTokenId,
         losingTokenId: loserTokenId,
         refusal: null,
+        observed,
         fact: {
           sourceId: GAMMA_SPORTS_RESULT_SOURCE_ID,
           sourceUri: `${gammaBaseUrl}/events/slug/${eventSlug}`,

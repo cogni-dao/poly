@@ -153,7 +153,22 @@ export interface LateSettleMemory {
 	readonly orphans: Map<string, OrphanOrder>;
 	/** Ambiguous pending rows already logged as unmatched (log once). */
 	readonly unmatchedPending: Set<string>;
+	/** eventId → when the trigger page first showed it ended (ms epoch). */
+	readonly firstSeenEndedMs: Map<string, number>;
 }
+
+/** An ended event that has not settled into a final is re-read this long. */
+export const SETTLE_WATCH_MS = 10 * 60 * 1000;
+
+/** Refusals that no later Gamma update turns into an entry. */
+const DEFINITIVE_REFUSALS: ReadonlySet<string> = new Set([
+	"sport_unsupported",
+	"protocol_unsupported",
+	"draw",
+	"not_two_team_moneyline",
+	"possible_extra_time",
+	"market_closed",
+]);
 
 export interface OrphanOrder {
 	readonly orderId: string;
@@ -201,6 +216,7 @@ export function createLateSettleMemory(): LateSettleMemory {
 		seenLiveEvents: new Set(),
 		orphans: new Map(),
 		unmatchedPending: new Set(),
+		firstSeenEndedMs: new Map(),
 	};
 }
 
@@ -500,9 +516,22 @@ export async function runLateSettleTick(
 	for (const e of page.events) {
 		if (e.live && !e.ended) memory.seenLiveEvents.add(e.eventId);
 	}
+	const tickNow = now();
+	for (const e of page.events) {
+		if (e.ended && !memory.firstSeenEndedMs.has(e.eventId)) {
+			memory.firstSeenEndedMs.set(e.eventId, tickNow);
+		}
+	}
+	const slugByEvent = new Map(page.events.map((e) => [e.eventId, e.eventSlug]));
+	// Newest-ended first, so a game that just ended wins the read cap.
 	const newEnded = page.events
 		.filter((e) => e.ended && !memory.processedEvents.has(e.eventId))
-		.map((e) => e.eventId);
+		.map((e) => e.eventId)
+		.sort(
+			(a, b) =>
+				(memory.firstSeenEndedMs.get(b) ?? 0) -
+				(memory.firstSeenEndedMs.get(a) ?? 0),
+		);
 	const ownedEvents = [...new Set(book0.openBids.map((b) => b.eventId))];
 	const readIds = [...new Set([...ownedEvents, ...newEnded])].slice(
 		0,
@@ -635,20 +664,57 @@ export async function runLateSettleTick(
 		if (ok === "placed") placed += 1;
 		else if (ok === "refused") refused += 1;
 	}
-	// An ended event is processed once read, unless one of its finals is still
-	// inside the entry window: a book miss or a transient refusal retries on the
-	// next tick. Owned events stay watched through their bids.
+	// SETTLE_WATCH — an ended event is processed only once it yields a final
+	// fact outside the entry window, a definitive refusal, or SETTLE_WATCH_MS
+	// passes since it was first seen ended. Gamma flips `ended` seconds before
+	// the period/score settle, so a not-yet-final read is re-read next tick.
 	const readSet = new Set(readIds);
-	const stillFresh = new Set(
-		observed.flatMap((c) =>
-			c.fact !== null &&
-			(nowMs - c.fact.publishedAtMs) / 1000 <= config.maxFinalAgeSec
-				? [c.fact.eventId]
-				: [],
-		),
-	);
+	const bySlug = new Map<string, SportsMoneylineCandidate[]>();
+	for (const c of observed) {
+		bySlug.set(c.eventSlug, [...(bySlug.get(c.eventSlug) ?? []), c]);
+	}
 	for (const id of newEnded) {
-		if (readSet.has(id) && !stillFresh.has(id)) memory.processedEvents.add(id);
+		if (!readSet.has(id)) continue;
+		const cands = bySlug.get(slugByEvent.get(id) ?? "") ?? [];
+		const facts = cands.filter((c) => c.fact !== null);
+		const timedOut =
+			nowMs - (memory.firstSeenEndedMs.get(id) ?? nowMs) > SETTLE_WATCH_MS;
+		let done: boolean;
+		if (facts.length > 0) {
+			done = facts.every(
+				(c) =>
+					(nowMs - (c.fact?.publishedAtMs ?? nowMs)) / 1000 >
+					config.maxFinalAgeSec,
+			);
+		} else {
+			done =
+				timedOut ||
+				(cands.length > 0 &&
+					cands.every((c) => DEFINITIVE_REFUSALS.has(c.refusal ?? "")));
+			for (const c of cands) {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_DECISION,
+						phase: "ended_not_final",
+						event_id: id,
+						event_slug: c.eventSlug,
+						condition_id: c.conditionId,
+						refusal: c.refusal,
+						observed_ended: c.observed?.ended ?? null,
+						observed_period: c.observed?.period ?? null,
+						observed_score: c.observed?.score ?? null,
+						observed_version: c.observed?.version ?? null,
+						observed_accepting_orders: c.observed?.acceptingOrders ?? null,
+						uma_resolution_status: c.umaResolutionStatus,
+						watching: !done,
+						since_first_seen_ended_ms:
+							nowMs - (memory.firstSeenEndedMs.get(id) ?? nowMs),
+					},
+					"late-settle ended event not yet an official final",
+				);
+			}
+		}
+		if (done) memory.processedEvents.add(id);
 	}
 
 	log.info(

@@ -416,6 +416,42 @@ describe("runLateSettleTick", () => {
 		expect(closed.cancelled).toBe(2);
 	});
 
+	it("re-reads an ended event that is not yet final (Q4) and places once it reads VFT", async () => {
+		let state: SportsMoneylineCandidate[] = [
+			candidate({
+				fact: null,
+				refusal: "not_final",
+				winningTokenId: null,
+				losingTokenId: null,
+				observed: {
+					ended: true,
+					period: "Q4",
+					score: "120-104",
+					version: "v1",
+					acceptingOrders: true,
+				},
+			} as Partial<SportsMoneylineCandidate>),
+		];
+		const { c, calls } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		const memory = createLateSettleMemory();
+		const lg = logger();
+		const first = await runLateSettleTick({
+			...deps(c, ledger, v, memory),
+			logger: lg as never,
+		});
+		expect(first.placed).toBe(0);
+		expect(memory.processedEvents.has("ev1")).toBe(false);
+		expect(
+			lg.lines.find((l) => l.phase === "ended_not_final"),
+		).toMatchObject({ refusal: "not_final", observed_period: "Q4", watching: true });
+		state = [candidate()];
+		const second = await runLateSettleTick(deps(c, ledger, v, memory));
+		expect(calls.events).toBe(2);
+		expect(second.placed).toBe(2);
+	});
+
 	it("skips the level that would cross a visible ask", async () => {
 		const { c } = client(() => [candidate()], 0.995);
 		const v = venue();
