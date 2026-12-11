@@ -7,7 +7,7 @@ description: "Run the full Poly node locally (app + LangGraph + native Postgres)
 
 This file is only the trigger. The hub owns the procedure; read these in full before acting:
 
-- Operator `GET https://cognidao.org/api/v1/knowledge/local-agent-development` — the node local stack (`pnpm dev:stack`, `dev:preflight`, `dev:verify`, `dev:runtime`), bindings and isolation rules.
+- Operator `GET https://cognidao.org/api/v1/knowledge/local-agent-development` — the node local stack (`pnpm dev:stack`, `dev:preflight`), bindings and isolation rules.
 - Poly `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-bootstrap` — Poly inputs, one capped Postgres, readiness gate, geoblock oracle.
 - Poly `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-iteration` — proof standard: the algorithm's native trigger through the real planner, ledger and executor.
 
