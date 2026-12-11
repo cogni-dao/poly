@@ -826,6 +826,61 @@ describe("book-feed follow-ups (task.1791071069)", () => {
     expect(await run(1_000)).toBe(2);
   });
 
+  it("J-A: snapshots after trades do not break a consistent run; the next resync follows the 2 s base cooldown", async () => {
+    const run = async (snapshotBreaksRun: boolean) => {
+      vi.useFakeTimers();
+      FakeWebSocket.instances = [];
+      const { client, socket, setClock } = harness([TOKEN_A]);
+      const sentBefore = socket.sent.length;
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 1, cooldown 2 s
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      // Consistent changes for 2.1 s with an available post-trade book every 1 s.
+      for (let t = 0; t <= 2_100; t += 300) {
+        setClock(10_000 + t);
+        if (t % 900 === 0 && t > 0) {
+          socket.message(
+            snapshotBreaksRun
+              ? book(TOKEN_A, [["0.40", "10"]], [["0.40", "7"]]) // crossed: a refusal
+              : book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]])
+          );
+        }
+        socket.message(change(TOKEN_A, "0.40", String(11 + t), "BUY", "0.40", "0.42"));
+      }
+      await vi.advanceTimersByTimeAsync(2_000);
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // resync 2
+      await vi.advanceTimersByTimeAsync(100);
+      socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+      socket.message(change(TOKEN_A, "0.39", "5", "BUY", "0.41", "0.42")); // held until 2 s
+      await vi.advanceTimersByTimeAsync(2_000);
+      const pairs = sent(socket, sentBefore).length / 2;
+      await client.close();
+      vi.useRealTimers();
+      return pairs;
+    };
+    // Available snapshots keep the run: reset, resync 3 follows after 2 s.
+    expect(await run(false)).toBe(3);
+    // A refused snapshot breaks the run: no reset, the 4 s cooldown holds resync 3.
+    expect(await run(true)).toBe(2);
+  });
+
+  it("a venue side reported empty (0 or 1) prunes that side and refuses one_sided, not book_desync", async () => {
+    const { client, socket, facts } = harness();
+    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+    socket.message(change(TOKEN_A, "0.43", "5", "SELL", "0", "0.42"));
+    expect(facts.at(-1)).toMatchObject({ status: "unavailable", reason: "one_sided" });
+    socket.message(book(TOKEN_B, [["0.40", "10"]], [["0.42", "7"]]));
+    socket.message(change(TOKEN_B, "0.39", "5", "BUY", "0.40", "1"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "unavailable",
+      tokenId: TOKEN_B,
+      reason: "one_sided",
+      detail: "bid_levels=2 ask_levels=0",
+    });
+    await client.close();
+  });
+
   it("J-B: a throwing trade listener does not drop book frames in the same message", async () => {
     const lines: LogLine[] = [];
     const { client, socket, facts } = harness([TOKEN_A], lines);

@@ -8,7 +8,7 @@
  * Invariants:
  *   - WIRE_FIELDS_FROM_DOCS — field names are the raw market-channel shape at https://docs.polymarket.com/market-data/realtime-data (API tab): `book {event_type, market, asset_id, timestamp, hash, bids[], asks[], tick_size}`, `price_change {event_type, market, timestamp, price_changes[{asset_id, price, size, side, hash, best_bid, best_ask}]}`, `tick_size_change {asset_id, market, new_tick_size, timestamp}`; plus `epoch`/`seq` from https://docs.polymarket.com/nex/market-feed-sequencing.
  *   - SNAPSHOT_THEN_DELTAS — a token is available only after a full `book`; a `price_change` sets one level (size 0 removes it).
- *   - VENUE_TOP_PRUNES — the venue's `best_bid`/`best_ask` on a change is its post-match top. Liquidity a match consumes is not sent as a size-0 change at that moment: it arrives later as a size-0 change in a following message with the same timestamp, or in the post-trade `book` snapshot. So after a message's changes for one token are applied, every bid above the venue's best bid and every ask below its best ask is pruned (counted in `quality.prunedLevels`). Live evidence: det-phi 2026-12-11 01:52Z, 3 min, 25,078 token changes — 283 per-message mismatches before pruning, 0 after, 155 levels pruned (task.1791071069).
+ *   - VENUE_TOP_PRUNES — the venue's `best_bid`/`best_ask` on a change already reflects every removal at that timestamp, including removals it sends in a later message (matches and cancels): a size-0 change in a following message with the same timestamp, or a later `book` snapshot (298–1,442 ms after a trade in the fixture). So after a message's changes for one token are applied, every bid above the venue's best bid and every ask below its best ask is pruned (counted in `quality.prunedLevels`). Live evidence: det-phi 2026-12-11 01:52Z, 3 min, 25,078 token changes — 283 per-message mismatches before pruning, 0 after, 155 levels pruned (task.1791071069).
  *   - WIRE_TOP_CHECK — after pruning, the rebuilt best bid/ask must equal the venue's; a venue best we never saw (our best is worse) is `book_desync` and a resync.
  *   - SEQUENCE_CURSOR — per token `(epoch, seq)` exactly as the NEX sequencing guide prescribes: duplicates drop, a gap or new epoch refuses `sequence_gap` and asks for a resync, an unsequenced snapshot is the baseline.
  *   - TRACKED_TOKENS_ONLY — with `isTracked`, frames for unsubscribed tokens create no state and no fact, so state is bounded by the subscription set.
@@ -618,7 +618,7 @@ export function createPolymarketBookTracker(
         continue;
       }
       let wireTopMatched: boolean | null = null;
-      // VENUE_TOP_PRUNES — drop levels the venue has already matched away.
+      // VENUE_TOP_PRUNES — drop levels the venue has already removed (matched or cancelled).
       let prunedLevels = 0;
       if (wireBid !== undefined) {
         for (const price of [...state.bids.keys()]) {

@@ -63,7 +63,7 @@ export interface BookTopQuality {
   readonly sequenced: boolean;
   /** `true` when the venue's own best bid/ask on this change matched the rebuilt top; `null` when the frame carried none (a snapshot). */
   readonly wireTopMatched: boolean | null;
-  /** Levels better than the venue's best bid/ask that this change pruned: liquidity a match consumed before its removal arrived (VENUE_TOP_PRUNES). */
+  /** Levels better than the venue's best bid/ask that this change pruned. The venue's best already reflects every removal at that timestamp, including removals it sends in a later message (matches and cancels); see VENUE_TOP_PRUNES. The size at the new top may stay stale until the next snapshot. */
   readonly prunedLevels: number;
 }
 
