@@ -125,60 +125,61 @@ function invokeWriteCallback(args: readonly unknown[]): void {
   }
 }
 
-let consoleErrorTarget: typeof console.error = console.error;
-let consoleWarnTarget: typeof console.warn = console.warn;
-let consoleLogTarget: typeof console.log = console.log;
-let stdoutWriteTarget: typeof process.stdout.write = process.stdout.write;
-let stderrWriteTarget: typeof process.stderr.write = process.stderr.write;
+// A process singleton survives Next module reloads. A framework wrapper may
+// call an older filter, so re-entry must use the original sink, not the wrapper.
+const suppressionKey = Symbol.for("cogni.clob.diagnostic-suppression");
+type SuppressionState = { install: () => void };
+const suppressionGlobal = globalThis as typeof globalThis & {
+  [suppressionKey]?: SuppressionState;
+};
 
-const suppressedConsoleError = (...args: unknown[]) => {
-  if (isClobSdkDiagnostic(args)) return;
-  consoleErrorTarget(...args);
-};
-const suppressedConsoleWarn = (...args: unknown[]) => {
-  if (isClobSdkDiagnostic(args)) return;
-  consoleWarnTarget(...args);
-};
-const suppressedConsoleLog = (...args: unknown[]) => {
-  if (isClobSdkDiagnostic(args)) return;
-  consoleLogTarget(...args);
-};
-const suppressedStdoutWrite = ((...args: unknown[]) => {
-  if (isClobSdkDiagnostic(args)) {
-    invokeWriteCallback(args);
-    return true;
+function createSuppressionState(): SuppressionState {
+  function consoleFilter(key: "error" | "warn" | "log") {
+    const original = console[key];
+    let target = original;
+    let active = false;
+    const filter = (...args: unknown[]) => {
+      if (isClobSdkDiagnostic(args)) return;
+      if (active) return original.apply(console, args);
+      active = true;
+      try { target.apply(console, args); } finally { active = false; }
+    };
+    return () => {
+      if (console[key] !== filter) {
+        target = console[key];
+        console[key] = filter;
+      }
+    };
   }
-  return stdoutWriteTarget.apply(process.stdout, args as never) ?? true;
-}) as typeof process.stdout.write;
-const suppressedStderrWrite = ((...args: unknown[]) => {
-  if (isClobSdkDiagnostic(args)) {
-    invokeWriteCallback(args);
-    return true;
+  function writeFilter(stream: NodeJS.WriteStream) {
+    const original = stream.write;
+    let target = original;
+    let active = false;
+    const filter = ((...args: unknown[]) => {
+      if (isClobSdkDiagnostic(args)) {
+        invokeWriteCallback(args);
+        return true;
+      }
+      if (active) return original.apply(stream, args as never) ?? true;
+      active = true;
+      try { return target.apply(stream, args as never) ?? true; }
+      finally { active = false; }
+    }) as typeof stream.write;
+    return () => {
+      if (stream.write !== filter) {
+        target = stream.write;
+        stream.write = filter;
+      }
+    };
   }
-  return stderrWriteTarget.apply(process.stderr, args as never) ?? true;
-}) as typeof process.stderr.write;
+  const installers = [consoleFilter("error"), consoleFilter("warn"),
+    consoleFilter("log"), writeFilter(process.stdout), writeFilter(process.stderr)];
+  return { install: () => { for (const install of installers) install(); } };
+}
 
 export function installClobSdkDiagnosticSuppression(): void {
-  if (console.error !== suppressedConsoleError) {
-    consoleErrorTarget = console.error;
-    console.error = suppressedConsoleError;
-  }
-  if (console.warn !== suppressedConsoleWarn) {
-    consoleWarnTarget = console.warn;
-    console.warn = suppressedConsoleWarn;
-  }
-  if (console.log !== suppressedConsoleLog) {
-    consoleLogTarget = console.log;
-    console.log = suppressedConsoleLog;
-  }
-  if (process.stdout.write !== suppressedStdoutWrite) {
-    stdoutWriteTarget = process.stdout.write;
-    process.stdout.write = suppressedStdoutWrite;
-  }
-  if (process.stderr.write !== suppressedStderrWrite) {
-    stderrWriteTarget = process.stderr.write;
-    process.stderr.write = suppressedStderrWrite;
-  }
+  const state = suppressionGlobal[suppressionKey] ??= createSuppressionState();
+  state.install();
 }
 
 export async function withSuppressedClobSdkDiagnostics<T>(
