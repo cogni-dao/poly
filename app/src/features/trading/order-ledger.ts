@@ -1897,6 +1897,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           and(
             inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
             sql`COALESCE(${polyCopyTradeFills.attributes}->>'position_gap_version', '') <> '3'`,
+            // task.1791071063: late-settle bids rest until their market closes;
+            // the late-settle runtime owns their cancel, not the 2-minute TTL.
+            sql`${polyCopyTradeFills.algorithmId} IS DISTINCT FROM 'poly.late-settle'`,
             activeRestingPosition,
             lt(
               polyCopyTradeFills.createdAt,

@@ -23,3 +23,13 @@ export function marketMakerTargetId(conditionId: string): string {
 		POLY_TARGET_WALLET_NAMESPACE,
 	);
 }
+
+/**
+ * Ledger `target_id` of one late-settle ladder level (task.1791071063). The
+ * family has no target wallet. One id per level lets each level hold its own
+ * resting row under the one-open-per-(tenant, target, market, token) index,
+ * and never collides with a wallet-derived id.
+ */
+export function lateSettleTargetId(levelKey: string): string {
+	return uuidv5(`poly.late-settle:level:${levelKey}`, POLY_TARGET_WALLET_NAMESPACE);
+}

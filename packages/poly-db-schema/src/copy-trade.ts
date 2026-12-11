@@ -526,7 +526,8 @@ export const polyCopyTradeFills = pgTable(
           'poly.copy-mirror.target-percentile-scaled',
           'poly.copy-mirror.fill-exact',
           'poly.copy-mirror.position-gap',
-          'poly.market-maker.two-sided'
+          'poly.market-maker.two-sided',
+          'poly.late-settle'
         ) AND
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND
@@ -652,7 +653,8 @@ export const polyCopyTradeDecisions = pgTable(
           'poly.copy-mirror.target-percentile-scaled',
           'poly.copy-mirror.fill-exact',
           'poly.copy-mirror.position-gap',
-          'poly.market-maker.two-sided'
+          'poly.market-maker.two-sided',
+          'poly.late-settle'
         ) AND
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND

@@ -4,42 +4,44 @@
 /**
  * Module: `@features/copy-trade/late-settle/input-split`
  * Purpose: Split one late-settle planner input into content-addressed decision
- *   facts and per-run facts, and join them back exactly (task.1791071059).
+ *   facts and per-run facts, and join them back exactly.
  * Scope: Pure functions over plain data. No DB, clock, env, logger or network.
  * Invariants:
  *   - JOIN_INVERTS_SPLIT — `join(split(x))` equals `x`.
- *   - RUN_FACTS_ARE_NOT_HASHED — the clock, book quotes (best ask, opportunity
- *     depth), book observation stamps and result observation stamps never enter
- *     the input snapshot id, so one game's facts hash the same across ticks.
+ *   - RUN_FACTS_ARE_NOT_HASHED — the clock, best ask, book observation stamps
+ *     and result observation stamps never enter the input snapshot id.
  *   - INDEX_ALIGNED — runFacts.quotes[i] belongs to facts.candidates[i].
  * Side-effects: none
  * Links: task.1791071059, https://poly.cognidao.org/knowledge/position-gap-run-facts
  * @internal
  */
 
-import type { LateSettleCandidate, LateSettleResultFact } from "./plan";
+import type {
+	LateSettleCandidate,
+	LateSettlePlanInput,
+	LateSettleResultFact,
+	LateSettleTailHistory,
+} from "./plan";
 
-export const LATE_SETTLE_INPUT_CONTRACT_V1 = "late-settle-facts-v1";
+export const LATE_SETTLE_INPUT_CONTRACT_V1 = "late-settle-facts-v2";
 
-export type LateSettleInput = Readonly<{
-	nowMs: number;
-	candidates: readonly LateSettleCandidate[];
-}>;
+export type LateSettleInput = LateSettlePlanInput;
 
 type FactCandidate = Omit<
 	LateSettleCandidate,
-	"bestAsk" | "opportunityDepthShares" | "bookObservedAtMs" | "resultFact"
+	"bestAsk" | "bookObservedAtMs" | "resultFact"
 > & {
 	readonly resultFact: Omit<LateSettleResultFact, "observedAtMs"> | null;
 };
 
 export type LateSettleFactsV1 = Readonly<{
 	candidates: readonly FactCandidate[];
+	committedCashUsdc: number;
+	tailHistory: LateSettleTailHistory | null;
 }>;
 
 export type LateSettleQuoteRunFact = Readonly<{
 	bestAsk: number | null;
-	opportunityDepthShares: number | null;
 	bookObservedAtMs: number | null;
 	resultObservedAtMs: number | null;
 }>;
@@ -56,13 +58,7 @@ export function splitLateSettleInput(input: LateSettleInput): {
 	const candidates: FactCandidate[] = [];
 	const quotes: LateSettleQuoteRunFact[] = [];
 	for (const c of input.candidates) {
-		const {
-			bestAsk,
-			opportunityDepthShares,
-			bookObservedAtMs,
-			resultFact,
-			...rest
-		} = c;
+		const { bestAsk, bookObservedAtMs, resultFact, ...rest } = c;
 		let factPart: FactCandidate["resultFact"] = null;
 		let resultObservedAtMs: number | null = null;
 		if (resultFact !== null) {
@@ -71,15 +67,14 @@ export function splitLateSettleInput(input: LateSettleInput): {
 			resultObservedAtMs = observedAtMs;
 		}
 		candidates.push({ ...rest, resultFact: factPart });
-		quotes.push({
-			bestAsk,
-			opportunityDepthShares,
-			bookObservedAtMs,
-			resultObservedAtMs,
-		});
+		quotes.push({ bestAsk, bookObservedAtMs, resultObservedAtMs });
 	}
 	return {
-		facts: { candidates },
+		facts: {
+			candidates,
+			committedCashUsdc: input.committedCashUsdc,
+			tailHistory: input.tailHistory,
+		},
 		runFacts: { nowMs: input.nowMs, quotes },
 	};
 }
@@ -94,6 +89,8 @@ export function joinLateSettleInput(
 	}
 	return {
 		nowMs: runFacts.nowMs,
+		committedCashUsdc: facts.committedCashUsdc,
+		tailHistory: facts.tailHistory,
 		candidates: facts.candidates.map((c, i) => {
 			const q = runFacts.quotes[i] as LateSettleQuoteRunFact;
 			const resultFact: LateSettleResultFact | null =
@@ -106,7 +103,6 @@ export function joinLateSettleInput(
 			return {
 				...c,
 				bestAsk: q.bestAsk,
-				opportunityDepthShares: q.opportunityDepthShares,
 				bookObservedAtMs: q.bookObservedAtMs,
 				resultFact,
 			};

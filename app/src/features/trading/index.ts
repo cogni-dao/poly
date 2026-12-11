@@ -49,6 +49,7 @@ export {
   AlreadyRestingError,
   type InsertPendingInput,
   type LedgerCancelReason,
+  type LedgerMode,
   type LedgerPositionLifecycle,
   type LedgerRow,
   type LedgerStatus,
@@ -64,6 +65,8 @@ export {
   SELF_MANAGED_SWEEP_AFTER_MINUTES,
   type StateSnapshot,
   type SyncHealthSummary,
+  type TenantScopedInsertPendingInput,
+  type TenantScopedRecordDecisionInput,
   type UpdateStatusInput,
 } from "./order-ledger.types";
 export {

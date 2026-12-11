@@ -3,10 +3,10 @@
 
 /**
  * Module: `tests/unit/features/copy-trade/late-settle-plan`
- * Purpose: Refusal/valid-control pairs for the pure late-settle planner and the
- *   Gamma official-final translation (task.1791071059).
+ * Purpose: Refusal/valid-control pairs for the pure late-settle ladder planner
+ *   and the Gamma official-final translation (task.1791071059, task.1791071063).
  * Side-effects: none
- * Links: task.1791071059, story.5038
+ * Links: task.1791071063, story.5038
  * @internal
  */
 
@@ -23,6 +23,7 @@ import {
 	DEFAULT_LATE_SETTLE_CONFIG,
 	type LateSettleCandidate,
 	type LateSettleConfig,
+	type LateSettlePlanInput,
 	planLateSettle,
 } from "@/features/copy-trade/late-settle/plan";
 
@@ -31,8 +32,8 @@ const NOW = 1_800_000_000_000;
 function config(overrides: Partial<LateSettleConfig> = {}): LateSettleConfig {
 	return {
 		...DEFAULT_LATE_SETTLE_CONFIG,
-		allocatedCashUsdc: 1000,
-		tailStopRate: 0.001,
+		allocatedCashUsdc: 100,
+		tailStopRate: 0.005,
 		...overrides,
 	};
 }
@@ -46,12 +47,13 @@ function market(
 		slug: `slug-${id}`,
 		winningTokenId: `${id}-win`,
 		losingTokenId: `${id}-lose`,
-		bestAsk: 0.97,
-		opportunityDepthShares: 50,
-		tickSize: 0.01,
+		bestAsk: null,
+		tickSize: 0.001,
 		minOrderShares: 5,
 		makerFeePerShare: 0,
 		bookObservedAtMs: NOW - 1_000,
+		placedLevels: [],
+		heldCostUsdc: 0,
 		resultFact: {
 			sourceId: "polymarket-gamma-sports-events",
 			sourceUri: `https://gamma-api.polymarket.com/events/slug/slug-${id}`,
@@ -60,196 +62,136 @@ function market(
 			winnerTokenId: `${id}-win`,
 			status: "final",
 			pendingReview: false,
-			publishedAtMs: NOW - 600_000,
-			observedAtMs: NOW - 5_000,
+			publishedAtMs: NOW - 20_000,
+			observedAtMs: NOW - 2_000,
 		},
 		...overrides,
 	};
 }
 
-function only(candidates: LateSettleCandidate[], cfg = config()) {
-	return planLateSettle({ nowMs: NOW, candidates, config: cfg });
+function plan(
+	candidates: LateSettleCandidate[],
+	cfg: LateSettleConfig = config(),
+	extra: Partial<LateSettlePlanInput> = {},
+) {
+	return planLateSettle({
+		input: {
+			nowMs: NOW,
+			candidates,
+			committedCashUsdc: 0,
+			tailHistory: { entered: 0, toZero: 0 },
+			...extra,
+		},
+		config: cfg,
+	});
 }
 
-describe("planLateSettle", () => {
-	it("refuses a book-only 0.97 market; the same market with an official final allocates", () => {
-		const refused = only([market("a", { resultFact: null })]).rows[0];
-		expect(refused).toMatchObject({
-			reason: "not_eligible",
-			detail: "no_official_final",
-			allocation: null,
-			wouldAllocate: null,
+const allocated = (p: ReturnType<typeof plan>) =>
+	p.rows.filter((r) => r.reason === "allocated");
+
+describe("planLateSettle (ladder)", () => {
+	it("rests one bid per level at 0.990 and 0.995, about 5 USD each, with no ask required", () => {
+		const p = plan([market("a")]);
+		expect(allocated(p).map((r) => [r.level, r.shares, r.notionalUsdc])).toEqual([
+			[0.99, 5, 4.95],
+			[0.995, 5, 4.975],
+		]);
+		expect(p.allocatedUsdc).toBeCloseTo(9.925, 6);
+	});
+
+	it("refuses a book-only market; the same market with an official final allocates", () => {
+		expect(allocated(plan([market("a", { resultFact: null })]))).toHaveLength(0);
+		expect(allocated(plan([market("a")]))).toHaveLength(2);
+	});
+
+	it("skips a level that would cross a visible ask and keeps the one below it", () => {
+		const p = plan([market("a", { bestAsk: 0.995 })]);
+		expect(allocated(p).map((r) => r.level)).toEqual([0.99]);
+		expect(p.rows.find((r) => r.level === 0.995)?.detail).toBe("would_cross");
+	});
+
+	it("never plans a level already placed on the condition", () => {
+		const p = plan([
+			market("a", { placedLevels: [0.99], heldCostUsdc: 4.95 }),
+		]);
+		expect(allocated(p).map((r) => r.level)).toEqual([0.995]);
+		expect(
+			allocated(
+				plan([market("a", { placedLevels: [0.99, 0.995], heldCostUsdc: 9.925 })]),
+			),
+		).toHaveLength(0);
+	});
+
+	it("refuses a final older than maxFinalAgeSec; a fresh one allocates", () => {
+		const old = market("a", {
+			resultFact: { ...market("a").resultFact!, publishedAtMs: NOW - 400_000 },
 		});
-		const control = only([market("a")]).rows[0];
-		expect(control?.reason).toBe("allocated");
-		expect(control?.resultFact?.sourceId).toBe(
-			"polymarket-gamma-sports-events",
+		expect(plan([old]).rows[0]?.detail).toBe("final_too_old");
+	});
+
+	it("refuses a pending-review final, a winner mismatch and a stale book", () => {
+		const fact = market("a").resultFact!;
+		expect(
+			plan([market("a", { resultFact: { ...fact, pendingReview: true } })]).rows[0]
+				?.detail,
+		).toBe("final_not_cleared");
+		expect(
+			plan([market("a", { resultFact: { ...fact, winnerTokenId: "x" } })]).rows[0]
+				?.detail,
+		).toBe("winner_token_mismatch");
+		expect(
+			plan([market("a", { bookObservedAtMs: NOW - 10_000 })]).rows[0]?.detail,
+		).toBe("book_stale");
+	});
+
+	it("allows pendingReview null (no UMA proposal yet) and refuses true (Gamma review), per B2", () => {
+		const fact = market("a").resultFact!;
+		expect(
+			allocated(plan([market("a", { resultFact: { ...fact, pendingReview: null } })])),
+		).toHaveLength(2);
+		expect(
+			allocated(plan([market("a", { resultFact: { ...fact, pendingReview: true } })])),
+		).toHaveLength(0);
+	});
+
+	it("refuses an unknown fee (never read as zero)", () => {
+		expect(plan([market("a", { makerFeePerShare: null })]).rows[0]?.detail).toBe(
+			"fee_unknown",
 		);
-		// maker: one tick below the ask, never crossing
-		expect(control?.limit).toBe(0.96);
-		// min(depth 50, cap 100/0.96=104, cash) = 50
-		expect(control?.allocation).toEqual({ shares: 50, notionalUsdc: 48 });
-	});
-
-	it("refuses a stale result fact; a fresh one allocates", () => {
-		const stale = market("a");
-		const fact = stale.resultFact;
-		if (!fact) throw new Error("fixture");
-		expect(
-			only([
-				market("a", { resultFact: { ...fact, observedAtMs: NOW - 61_000 } }),
-			]).rows[0],
-		).toMatchObject({ reason: "invalid_facts", detail: "result_stale" });
-		expect(only([stale]).rows[0]?.reason).toBe("allocated");
-	});
-
-	it("refuses an unknowable review state", () => {
-		const fact = market("a").resultFact;
-		if (!fact) throw new Error("fixture");
-		expect(
-			only([market("a", { resultFact: { ...fact, pendingReview: null } })])
-				.rows[0],
-		).toMatchObject({ reason: "not_eligible", detail: "review_unknown" });
-	});
-
-	it("refuses a pending-review final and a winner mismatch", () => {
-		const fact = market("a").resultFact;
-		if (!fact) throw new Error("fixture");
-		expect(
-			only([market("a", { resultFact: { ...fact, pendingReview: true } })])
-				.rows[0]?.reason,
-		).toBe("not_eligible");
-		expect(
-			only([
-				market("a", { resultFact: { ...fact, winnerTokenId: "a-lose" } }),
-			]).rows[0],
-		).toMatchObject({
-			reason: "invalid_facts",
-			detail: "winner_token_mismatch",
-		});
-	});
-
-	it("refuses an ask outside the 0.95–0.995 band; an in-band ask allocates", () => {
-		expect(only([market("a", { bestAsk: 0.94 })]).rows[0]).toMatchObject({
-			reason: "not_eligible",
-			detail: "ask_out_of_band",
-		});
-		expect(
-			only([market("a", { bestAsk: 0.999, tickSize: 0.001 })]).rows[0]?.reason,
-		).toBe("not_eligible");
-		expect(only([market("a", { bestAsk: 0.95 })]).rows[0]?.reason).toBe(
-			"allocated",
-		);
-	});
-
-	it("refuses an edge below margin; a wider edge allocates", () => {
-		// 0.995 ask, 0.001 tick → limit 0.994; fee 0.002 → net 0.004 < 0.005
-		const tight = market("a", {
-			bestAsk: 0.995,
-			tickSize: 0.001,
-			makerFeePerShare: 0.002,
-		});
-		expect(only([tight]).rows[0]).toMatchObject({
-			reason: "edge_too_small",
-			detail: "below_margin",
-		});
-		expect(
-			only([{ ...tight, makerFeePerShare: 0 }]).rows[0]?.reason,
-		).toBe("allocated");
-	});
-
-	it("refuses an unknown fee and a stale book (never read as zero)", () => {
-		expect(only([market("a", { makerFeePerShare: null })]).rows[0]).toMatchObject(
-			{ reason: "invalid_facts", detail: "fee_unknown" },
-		);
-		expect(
-			only([market("a", { bookObservedAtMs: NOW - 6_000 })]).rows[0],
-		).toMatchObject({ reason: "invalid_facts", detail: "book_stale" });
 	});
 
 	it("exhausts shared cash across markets in rank order", () => {
-		// cash 100, per-market cap 0.5 → 50 USDC each; depth 100 shares.
-		const cfg = config({ allocatedCashUsdc: 100, perMarketFraction: 0.5 });
-		const plan = only(
-			[
-				market("a", { opportunityDepthShares: 100, bestAsk: 0.96 }),
-				market("b", { opportunityDepthShares: 100, bestAsk: 0.96 }),
-				market("c", { opportunityDepthShares: 100, bestAsk: 0.96 }),
-			],
-			cfg,
-		);
-		expect(plan.rows.map((r) => [r.conditionId, r.reason])).toEqual([
-			["a", "allocated"],
-			["b", "allocated"],
-			["c", "no_capacity"],
-		]);
-		expect(plan.allocatedUsdc).toBeLessThanOrEqual(100);
+		const p = plan([market("a"), market("b")], config(), {
+			committedCashUsdc: 91,
+		});
+		// 9 USD left: one 5-share level (4.95) fits; the next three do not.
+		expect(allocated(p)).toHaveLength(1);
+		expect(p.rows.filter((r) => r.detail === "cash_exhausted").length).toBe(3);
 	});
 
-	it("ranks by USDC per locked hour with a stable conditionId tie-break", () => {
-		const plan = only([
-			market("z", { bestAsk: 0.97 }),
-			market("b", { bestAsk: 0.96 }),
-			market("a", { bestAsk: 0.97 }),
-		]);
-		// 0.96 ask has the widest spread → first; 0.97 ties broken a before z
-		expect(plan.rows.map((r) => r.conditionId)).toEqual(["b", "a", "z"]);
-		const reversed = only([
-			market("a", { bestAsk: 0.97 }),
-			market("b", { bestAsk: 0.96 }),
-			market("z", { bestAsk: 0.97 }),
-		]);
-		expect(reversed.rows.map((r) => r.conditionId)).toEqual(["b", "a", "z"]);
-	});
-
-	it("tail-stops every row without an approved tail rate but records wouldAllocate", () => {
-		const plan = only([market("a"), market("b", { resultFact: null })], config({
-			tailStopRate: null,
-		}));
-		const a = plan.rows.find((r) => r.conditionId === "a");
-		expect(a).toMatchObject({
-			reason: "tail_stop",
-			allocation: null,
-			wouldAllocate: { shares: 50, notionalUsdc: 48 },
+	it("latches entry off when resolutions to zero exceed the tail-stop rate", () => {
+		const p = plan([market("a")], config(), {
+			tailHistory: { entered: 100, toZero: 1 },
 		});
-		expect(plan.allocatedUsdc).toBe(0);
-		expect(plan.reasonCounts).toMatchObject({
-			tail_stop: 1,
-			not_eligible: 1,
-			allocated: 0,
-		});
-		for (const row of plan.rows) {
-			if (row.wouldAllocate) expect(row.resultFact).not.toBeNull();
-		}
-	});
-
-	it("refuses below the minimum order size", () => {
-		expect(only([market("a", { opportunityDepthShares: 4 })]).rows[0]).toMatchObject({
-			reason: "no_capacity",
-		});
+		expect(allocated(p)).toHaveLength(0);
+		expect(p.reasonCounts.tail_stop).toBe(2);
+		expect(
+			allocated(plan([market("a")], config(), { tailHistory: null })),
+		).toHaveLength(0);
 	});
 });
 
 describe("late-settle input split", () => {
 	it("join(split(x)) equals x and run facts stay off the hashed facts", () => {
-		const input = {
+		const input: LateSettlePlanInput = {
 			nowMs: NOW,
-			candidates: [market("a"), market("b", { resultFact: null, bestAsk: null })],
+			candidates: [market("a", { bestAsk: 0.999 }), market("b", { resultFact: null })],
+			committedCashUsdc: 4.95,
+			tailHistory: { entered: 1, toZero: 0 },
 		};
 		const { facts, runFacts } = splitLateSettleInput(input);
 		expect(joinLateSettleInput(facts, runFacts)).toEqual(input);
-		const later = splitLateSettleInput({
-			nowMs: NOW + 60_000,
-			candidates: [
-				market("a", {
-					bestAsk: 0.98,
-					opportunityDepthShares: 7,
-					bookObservedAtMs: NOW + 59_000,
-				}),
-				market("b", { resultFact: null, bestAsk: 0.97 }),
-			],
-		});
-		expect(later.facts).toEqual(facts);
+		expect(JSON.stringify(facts)).not.toContain("bestAsk");
 		expect(JSON.stringify(facts)).not.toContain("observedAtMs");
 	});
 });
@@ -283,6 +225,7 @@ describe("translateSportsFinals", () => {
 					feesEnabled: true,
 					feeSchedule: { takerOnly: true },
 					umaResolutionStatus: "proposed",
+					version: "v1",
 				},
 			],
 			...overrides,
@@ -375,6 +318,15 @@ describe("translateSportsFinals", () => {
 		});
 	});
 
+	it("maps a Protocol V2 market and records its protocol version", () => {
+		const v2 = event({ slug: "nhl-bos-tb-2026-12-10", sport: { sport: "nhl", tags: "1,899" } });
+		(v2.markets[0] as Record<string, unknown>).version = "v2";
+		const [c] = translateSportsFinals([v2], observed);
+		expect(c?.refusal).toBeNull();
+		expect(c?.protocolVersion).toBe("v2");
+		expect(translateSportsFinals([event()], observed)[0]?.protocolVersion).toBe("v1");
+	});
+
 	it("derives review state: dispute → true, no UMA status → null", () => {
 		const disputed = event();
 		(disputed.markets[0] as Record<string, unknown>).umaResolutionStatus =
@@ -416,6 +368,7 @@ describe("translateSportsFinals", () => {
 				acceptingOrders: true,
 				closed: false,
 				feesEnabled: false,
+				version: "v1",
 			})),
 		});
 		const out = translateSportsFinals([legs], observed);
