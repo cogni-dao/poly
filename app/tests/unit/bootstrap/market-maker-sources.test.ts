@@ -26,6 +26,7 @@ import {
 	bookUpdateFromRead,
 	metadataFromRead,
 } from "@/bootstrap/jobs/market-maker-sources";
+import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/copy-trade/market-maker/plan";
 import { createMarketMakerFactsFeed } from "@/features/copy-trade/market-maker-lane/facts-feed";
 import { marketMakerAssignment } from "@/features/copy-trade/market-maker-lane/lane";
 import { createMarketMakerDecider } from "@/features/copy-trade/market-maker-runtime";
@@ -56,7 +57,9 @@ const ASSIGNMENT = marketMakerAssignment(
 		lane: "candidate-a",
 		billingAccountId: "7d9d3380-cc6f-4a43-9c68-dc0c4830c900",
 		createdByUserId: "22222222-2222-4222-8222-222222222222",
+		venue: "paper",
 		market: { kind: "first_live_nba_moneyline" },
+		config: DEFAULT_MARKET_MAKER_CONFIG,
 	},
 	CONDITION,
 	[

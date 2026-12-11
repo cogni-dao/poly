@@ -23,7 +23,10 @@ import {
 	marketMakerAssignment,
 	startMarketMakerLane,
 } from "@/features/copy-trade/market-maker-lane/lane";
-import type { MarketMakerTokenMetadata } from "@/features/copy-trade/market-maker/plan";
+import {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	type MarketMakerTokenMetadata,
+} from "@/features/copy-trade/market-maker/plan";
 import { createMarketMakerDecider } from "@/features/copy-trade/market-maker-runtime";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
@@ -43,7 +46,9 @@ const LANE = {
 	lane: "candidate-a",
 	billingAccountId: "7d9d3380-cc6f-4a43-9c68-dc0c4830c900",
 	createdByUserId: "22222222-2222-4222-8222-222222222222",
+	venue: "paper" as const,
 	market: { kind: "first_live_nba_moneyline" as const },
+	config: DEFAULT_MARKET_MAKER_CONFIG,
 };
 const ASSIGNMENT = marketMakerAssignment(LANE, CONDITION, [
 	{ tokenId: TOKEN_A, outcome: "Cavaliers" },
@@ -332,13 +337,19 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
-	it("names only the paper tenant's billing account; production starts nothing", () => {
+	it("resolves candidate-a to the live flagship at a 20 USD market cap; production starts nothing", () => {
 		expect(resolveMarketMakerLane("candidate-a")).toEqual({
 			ok: true,
 			lane: {
 				lane: "candidate-a",
-				billingAccountId: "7d9d3380-cc6f-4a43-9c68-dc0c4830c900",
+				billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+				venue: "live",
 				market: { kind: "first_live_nba_moneyline" },
+				config: {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					marketCapUsd: 20,
+					sizeShares: 5,
+				},
 			},
 		});
 		expect(resolveMarketMakerLane("production")).toEqual({
@@ -347,9 +358,26 @@ describe("market-maker lane", () => {
 		});
 		expect(
 			resolveMarketMakerLane("candidate-a", {
-				"candidate-a": { billingAccountId: null, market: LANE.market },
+				"candidate-a": {
+					billingAccountId: null,
+					venue: "live",
+					market: LANE.market,
+				},
 			}),
 		).toEqual({ ok: false, reason: "assignment_unset" });
+		// The paper path stays available by config.
+		expect(
+			resolveMarketMakerLane("candidate-a", {
+				"candidate-a": {
+					billingAccountId: LANE.billingAccountId,
+					venue: "paper",
+					market: LANE.market,
+				},
+			}),
+		).toMatchObject({
+			ok: true,
+			lane: { venue: "paper", config: DEFAULT_MARKET_MAKER_CONFIG },
+		});
 	});
 
 	function startLane(nowRef: { ms: number }, current: { value: boolean }) {

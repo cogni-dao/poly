@@ -16,8 +16,8 @@
  *   - ASSIGNMENT_IN_CODE — the lane, tenant, market and config are code, not
  *     an env var or secret (feature switches are not secrets). A lane without
  *     a complete assignment starts nothing and logs why.
- *   - PAPER_FIRST — slice 1b quotes a paper tenant only; the container refuses
- *     an assignment whose account resolves live.
+ *   - VENUE_MATCHES_LANE — the account must resolve to the lane's venue and
+ *     hold one active connection of that kind; otherwise nothing starts.
  *   - STOP_CANCELS_EVERYTHING — `stop()` unsubscribes the feed, then waits for
  *     the session to cancel every owned order. The resting sweep is the
  *     backstop after 10 minutes.
@@ -44,31 +44,44 @@ import {
 	type QuoteVenuePort,
 	startQuoteSession,
 } from "@/features/trading";
+import {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	type MarketMakerConfig,
+} from "@/features/copy-trade/market-maker/plan";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
-/** One lane's assignment, keyed by the paper tenant's billing account only. */
+/** One lane's assignment, keyed by the quoting account's billing account only. */
 export interface MarketMakerLaneAssignment {
 	/**
-	 * The paper tenant. Its owner user id is never configured: it is read at
-	 * boot from the account's one active `poly_wallet_connections` row with
-	 * `kind = 'paper'`, and the lane refuses to start without one.
+	 * The quoting account. Its owner user id is never configured: it is read at
+	 * boot from the account's one active `poly_wallet_connections` row of the
+	 * lane's venue kind, and the lane refuses to start without one.
 	 */
 	readonly billingAccountId: string | null;
+	/** The venue the account must resolve to (paper sidecar or the live CLOB). */
+	readonly venue: "paper" | "live";
 	readonly market: MarketMakerMarketSelector;
+	/** Overrides of the version-0 defaults for this lane. */
+	readonly config?: Partial<Omit<MarketMakerConfig, "levels">>;
 }
 
 /**
- * Lanes whose leader runs a quote session. Candidate-a only for slice 1b: one
- * paper tenant (no mirror activity, so no other algorithm in NBA markets), and
- * the first NBA moneyline that is live when the leader looks (re-checked every
- * minute until one is), so a proof needs no per-game edit.
+ * Lanes whose leader runs a quote session. Candidate-a: the candidate
+ * flagship (live Privy wallet, post-only by default per maker-only-placement,
+ * bounded by its own grant caps and a 20 USD market cap), the first live NBA
+ * moneyline (re-checked every minute until one is). The flagship still copies
+ * RN1, so a market where it holds a copy position refuses
+ * `other_algorithm_position`. The paper tenant path stays available: set
+ * `venue: "paper"` and a paper account (e.g. 7d9d3380-cc6f-4a43-9c68-dc0c4830c900).
  */
 export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 	Record<string, MarketMakerLaneAssignment>
 > = Object.freeze({
 	"candidate-a": {
-		billingAccountId: "7d9d3380-cc6f-4a43-9c68-dc0c4830c900",
+		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+		venue: "live",
 		market: { kind: "first_live_nba_moneyline" },
+		config: { marketCapUsd: 20, sizeShares: 5 },
 	},
 });
 
@@ -93,7 +106,9 @@ export function resolveMarketMakerLane(
 		lane: {
 			lane: deployEnvironment,
 			billingAccountId: lane.billingAccountId,
+			venue: lane.venue,
 			market: lane.market,
+			config: { ...DEFAULT_MARKET_MAKER_CONFIG, ...lane.config },
 		},
 	};
 }
