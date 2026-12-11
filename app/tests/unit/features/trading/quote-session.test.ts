@@ -481,6 +481,8 @@ describe("quote session", () => {
 			expect(h.session.ownOrders().map((row) => row.orderId)).toEqual([
 				"ord-1",
 			]);
+			// The owned order's row gets its order id on the retry.
+			expect(h.log).toContain("ack:ord-1");
 			await h.session.stop();
 			expect(h.log).toContain("cancel:ord-1");
 			expect(h.session.ownOrders()).toEqual([]);

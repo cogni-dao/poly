@@ -27,8 +27,9 @@
  *     row, the cancels and each pending-row insert; a stop during any of them
  *     places nothing and leaves no unowned open row.
  *   - OWN_ON_ACK — an acknowledged order is owned before its receipt write;
- *     if that write fails the order is cancelled at the venue (or stays owned
- *     when the cancel fails), never left resting unowned.
+ *     if that write fails the order is cancelled at the venue, or, when that
+ *     cancel fails, stays owned (resting until a price change, the refresh, a
+ *     block or stop) with its receipt write retried; never resting unowned.
  *   - POST_ONLY — intents carry `placement: "limit"` and never `allow_taker`.
  * Side-effects: ledger writes, venue calls, logs, one resync timer.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
@@ -552,9 +553,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/**
 	 * The venue accepted an order whose receipt could not be written: cancel it
 	 * at the venue, then try once more to put the order id and the cancel in
-	 * the ledger. If the venue cancel fails the order stays owned, so the next
-	 * evaluation or stop cancels it; if the ledger stays unreachable the row is
-	 * left for the resync/sweep, with its order id written whenever it can be.
+	 * the ledger. If the venue cancel fails the order stays owned and rests
+	 * until a price change, the 5-minute refresh, a blocked plan or stop
+	 * cancels it; the receipt write is retried so its row carries the order id
+	 * (the sweep and the stop orphan pass need it). If the ledger stays
+	 * unreachable the row is left for the resync/sweep.
 	 */
 	async function withdrawUnrecorded(
 		clientOrderId: string,
@@ -586,6 +589,22 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					},
 					"quote venue cancel failed after a receipt write failure; the order stays owned",
 				);
+				try {
+					await deps.ledger.markOrderId({
+						client_order_id: clientOrderId,
+						receipt,
+					});
+				} catch (retryError) {
+					log.error(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "receipt_write_retry_failed",
+							order_id: receipt.order_id,
+							errorCode: errorCode(retryError),
+						},
+						"quote receipt still unrecorded for an owned resting order; the row waits for resync",
+					);
+				}
 				return;
 			}
 		}
