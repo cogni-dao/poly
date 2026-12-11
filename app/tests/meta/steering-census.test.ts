@@ -203,13 +203,26 @@ describe("steering census stop rows", () => {
 			.map((e) => JSON.stringify(e))
 			.join("\n"),
 	);
+	writeFileSync(
+		path.join(dir, "tttt0000-t.jsonl"),
+		[
+			asked("10:00:00", "go"),
+			said("10:01:00", status("| [t](u) | — | 👉 needs_implement | code |")),
+		]
+			.map((e) => JSON.stringify(e))
+			.join("\n"),
+	);
 	const STOPS = path.join(
 		REPO,
 		"docs/research/steering-census-2026-12-09/stops-baseline.jsonl",
 	);
 
 	it("counts each turn-ending status block once, with the hook's rule", () => {
-		const out = census("--stops", "--projects", path.join(dir, "*.jsonl"));
+		const out = census(
+			"--stops",
+			"--projects",
+			path.join(dir, "ssss0000-s.jsonl"),
+		);
 		expect([out.stops, out.agent_row_stops]).toEqual([2, 1]);
 	});
 
@@ -219,13 +232,21 @@ describe("steering census stop rows", () => {
 			"--projects",
 			path.join(dir, "*.jsonl"),
 			"--started-after",
-			"2026-12-11T09:00:01Z",
+			"2026-12-11T09:30:00Z",
 		);
-		expect(out.stops).toBe(0);
+		expect(out.stops).toBe(1);
 	});
 
-	it("keeps the frozen stop baseline at 113 of 150", () => {
+	it("keeps the frozen stop baseline and its guards", () => {
 		const out = census("--stops", "--from-ledger", STOPS);
 		expect([out.agent_row_stops, out.stops]).toEqual([113, 150]);
+		expect([out.no_block_ends, out.turn_ends]).toEqual([14, 164]);
+		expect(out.evaded_row_stops).toBe(31);
+	});
+
+	it("counts a relabelled agent-stage row and a bare turn end as guards", () => {
+		const out = census("--stops", "--projects", path.join(dir, "*.jsonl"));
+		expect([out.turn_ends, out.no_block_ends]).toEqual([4, 1]);
+		expect([out.stops, out.evaded_row_stops]).toEqual([3, 1]);
 	});
 });

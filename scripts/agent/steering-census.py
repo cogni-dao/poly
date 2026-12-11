@@ -102,8 +102,9 @@ def human_text(d):
     return text
 
 
-def stops(path):
-    """Yield (timestamp, message) for each turn-ending status block in one transcript."""
+def turn_ends(path):
+    """Yield (timestamp, message) for each turn end in one transcript: the agent's last text before a
+    human message, or at the end of the transcript."""
     last = None
     for line in open(path, errors="ignore"):
         try:
@@ -117,11 +118,35 @@ def stops(path):
                 if isinstance(x, dict) and x.get("type") == "text" and x.get("text", "").strip():
                     last = (d.get("timestamp", ""), x["text"])
         elif human_text(d):
-            if last and "Bottom line" in last[1]:
+            if last:
                 yield last
             last = None
-    if last and "Bottom line" in last[1]:
+    if last:
         yield last
+
+
+AGENT_STAGE = re.compile(r"needs_(triage|research|design|design_review|implement|implementation_review|validation|closeout)\b")
+HUMAN_MARK = re.compile("👉|⏳|🟢|🔵|👀|🔴")
+
+
+def evaded_row(message):
+    """True when a status row hides agent work from the hook: a 👉, ⏳ or 🟢 on an agent stage, or no emoji."""
+    col = 0
+    for line in message.splitlines():
+        if not line.lstrip().startswith("|"):
+            col = 0
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not col:
+            col = next((i for i, c in enumerate(cells) if c.lower() == "status"), -1) + 1
+            continue
+        if set(line.strip()) <= set("|-: ") or col > len(cells):
+            continue
+        cell = cells[col - 1]
+        if AGENT_STAGE.search(cell) or not HUMAN_MARK.search(cell):
+            if not re.search("🔵|👀|🔴", cell):
+                return True
+    return False
 
 
 def first_human_at(path):
@@ -242,8 +267,10 @@ def stop_census(a):
                 first = first_human_at(path)
                 if not first or parse_instant(first) < start:
                     continue
-            for n, (at, message) in enumerate(stops(path)):
-                rows.append({"at": at, "line": n, "session_id": session_id, "agent_row": agent_row(message),
+            for n, (at, message) in enumerate(turn_ends(path)):
+                block = "Bottom line" in message
+                rows.append({"at": at, "line": n, "session_id": session_id, "block": block,
+                             "agent_row": block and agent_row(message), "evaded_row": block and evaded_row(message),
                              "sha256": hashlib.sha256(message.encode()).hexdigest()})
     since, until = bound(a.since), bound(a.until)
     kept = []
@@ -255,16 +282,25 @@ def stop_census(a):
         if (since is None or r["instant"] >= since) and (until is None or r["instant"] < until):
             kept.append(r)
     rows = sorted(kept, key=lambda r: (r["instant"], r["session_id"], r["line"]))
+    ends = rows
+    rows = [r for r in rows if r.get("block", True)]
     if a.first:
         rows = rows[:a.first]
+        last = rows[-1]["instant"] if rows else None
+        ends = [r for r in ends if last is not None and r["instant"] <= last]
     if a.ledger:
         with open(a.ledger, "w") as out:
-            for r in rows:
-                out.write(json.dumps({k: r[k] for k in ("at", "line", "session_id", "agent_row", "sha256")}) + "\n")
+            for r in ends:
+                keys = ("at", "line", "session_id", "block", "agent_row", "evaded_row", "sha256")
+                out.write(json.dumps({k: r[k] for k in keys if k in r}) + "\n")
     hits = sum(1 for r in rows if r["agent_row"])
+    evaded = sum(1 for r in rows if r.get("evaded_row"))
+    pct = lambda n, d: round(100 * n / d, 1) if d else None
     print(json.dumps({"since": a.since, "until": a.until, "sessions": len({r["session_id"] for r in rows}),
-                      "stops": len(rows), "agent_row_stops": hits,
-                      "agent_row_share_pct": round(100 * hits / len(rows), 1) if rows else None}))
+                      "stops": len(rows), "agent_row_stops": hits, "agent_row_share_pct": pct(hits, len(rows)),
+                      "turn_ends": len(ends), "no_block_ends": len(ends) - len(rows),
+                      "no_block_share_pct": pct(len(ends) - len(rows), len(ends)),
+                      "evaded_row_stops": evaded, "evaded_row_share_pct": pct(evaded, len(rows))}))
 
 
 if __name__ == "__main__":
