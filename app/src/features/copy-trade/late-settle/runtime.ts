@@ -136,10 +136,19 @@ export interface LateSettleMemory {
 	readonly processedEvents: Set<string>;
 	/** client_order_id → last logged fill state, so `.filled` logs once per change. */
 	readonly fillsLogged: Map<string, string>;
+	/** conditionId → when we first read its official final (ms epoch). */
+	readonly firstFinalReadMs: Map<string, number>;
+	/** Events seen live (started, not ended) by this process. */
+	readonly seenLiveEvents: Set<string>;
 }
 
 export function createLateSettleMemory(): LateSettleMemory {
-	return { processedEvents: new Set(), fillsLogged: new Map() };
+	return {
+		processedEvents: new Set(),
+		fillsLogged: new Map(),
+		firstFinalReadMs: new Map(),
+		seenLiveEvents: new Set(),
+	};
 }
 
 export interface LateSettleTickDeps {
@@ -418,6 +427,9 @@ export async function runLateSettleTick(
 		...(deps.signal ? { signal: deps.signal } : {}),
 	});
 	const liveEvents = page.events.filter((e) => e.live && !e.ended).length;
+	for (const e of page.events) {
+		if (e.live && !e.ended) memory.seenLiveEvents.add(e.eventId);
+	}
 	const newEnded = page.events
 		.filter((e) => e.ended && !memory.processedEvents.has(e.eventId))
 		.map((e) => e.eventId);
@@ -435,6 +447,11 @@ export async function runLateSettleTick(
 					...(deps.signal ? { signal: deps.signal } : {}),
 				});
 	const byCondition = new Map(observed.map((c) => [c.conditionId, c]));
+	for (const c of observed) {
+		if (c.fact !== null && !memory.firstFinalReadMs.has(c.conditionId)) {
+			memory.firstFinalReadMs.set(c.conditionId, c.fact.observedAtMs);
+		}
+	}
 
 	// Cancels first: they free cash for this tick's plan once confirmed.
 	let cancelled = 0;
@@ -536,7 +553,15 @@ export async function runLateSettleTick(
 			);
 			continue;
 		}
-		const ok = await placeLevel(deps, r, source, evaluation, nowMs, log);
+		const ok = await placeLevel(
+			deps,
+			r,
+			source,
+			evaluation,
+			nowMs,
+			log,
+			books.get(r.tokenId)?.bestBid ?? null,
+		);
 		if (ok === "placed") placed += 1;
 		else if (ok === "refused") refused += 1;
 	}
@@ -604,6 +629,7 @@ async function placeLevel(
 	evaluation: ReturnType<typeof evaluateAlgorithm>,
 	nowMs: number,
 	log: LoggerPort,
+	bestBidAtPost: number | null,
 ): Promise<"placed" | "refused" | "duplicate"> {
 	const { assignment } = deps;
 	const fact = source.fact;
@@ -746,6 +772,7 @@ async function placeLevel(
 				order_status: receipt.status,
 				filled_size_usdc: receipt.filled_size_usdc,
 				placed_latency_ms: deps.now() - fact.publishedAtMs,
+				...placementTiming(deps, r.conditionId, fact, bestBidAtPost),
 			},
 			"late-settle bid placed",
 		);
@@ -779,6 +806,22 @@ async function placeLevel(
 		);
 		return "refused";
 	}
+}
+
+/** Latency split and context of one placement, from process memory. */
+function placementTiming(
+	deps: Pick<LateSettleTickDeps, "memory" | "now">,
+	conditionId: string,
+	fact: { eventId: string; publishedAtMs: number },
+	bestBidAtPost: number | null,
+): Record<string, number | boolean | null> {
+	const firstRead = deps.memory.firstFinalReadMs.get(conditionId) ?? null;
+	return {
+		finish_to_read_ms: firstRead === null ? null : firstRead - fact.publishedAtMs,
+		read_to_post_ms: firstRead === null ? null : deps.now() - firstRead,
+		warm_final: deps.memory.seenLiveEvents.has(fact.eventId),
+		best_bid_at_post: bestBidAtPost,
+	};
 }
 
 /** Cancel a venue order whose ledger write failed (never re-placed). */

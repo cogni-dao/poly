@@ -270,6 +270,31 @@ describe("runLateSettleTick", () => {
 		expect(ledger.rows).toHaveLength(2);
 	});
 
+	it("logs read_to_post_ms, finish_to_read_ms, warm_final and best_bid_at_post on every placed line", async () => {
+		const { c } = client(() => [candidate()]);
+		const memory = createLateSettleMemory();
+		memory.seenLiveEvents.add("ev1");
+		const d = { ...deps(c, memoryLedger(), venue(), memory), logger: logger() };
+		await runLateSettleTick(d as never);
+		const placed = d.logger.lines.filter(
+			(l) => l.event === "poly.late_settle.placed",
+		);
+		expect(placed).toHaveLength(2);
+		for (const l of placed) {
+			expect(l).toMatchObject({
+				finish_to_read_ms: 8_000,
+				read_to_post_ms: 0,
+				warm_final: true,
+				best_bid_at_post: 0.999,
+			});
+		}
+		const cold = { ...deps(c, memoryLedger(), venue()), logger: logger() };
+		await runLateSettleTick(cold as never);
+		expect(
+			cold.logger.lines.find((l) => l.event === "poly.late_settle.placed"),
+		).toMatchObject({ warm_final: false });
+	});
+
 	it("cancels the venue order when the post-venue ledger write fails, and never re-places the slot", async () => {
 		const { c } = client(() => [candidate()]);
 		const ledger = memoryLedger();
