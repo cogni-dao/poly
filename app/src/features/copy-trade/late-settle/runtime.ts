@@ -540,9 +540,20 @@ export async function runLateSettleTick(
 		if (ok === "placed") placed += 1;
 		else if (ok === "refused") refused += 1;
 	}
-	// Ended events are processed once evaluated; owned ones stay watched via bids.
-	for (const id of newEnded.slice(0, MAX_EVENT_READS)) {
-		memory.processedEvents.add(id);
+	// An ended event is processed once read, unless one of its finals is still
+	// inside the entry window: a book miss or a transient refusal retries on the
+	// next tick. Owned events stay watched through their bids.
+	const readSet = new Set(readIds);
+	const stillFresh = new Set(
+		observed.flatMap((c) =>
+			c.fact !== null &&
+			(nowMs - c.fact.publishedAtMs) / 1000 <= config.maxFinalAgeSec
+				? [c.fact.eventId]
+				: [],
+		),
+	);
+	for (const id of newEnded) {
+		if (readSet.has(id) && !stillFresh.has(id)) memory.processedEvents.add(id);
 	}
 
 	log.info(
