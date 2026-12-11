@@ -83,7 +83,12 @@ export interface MoneylineEventRow {
 	readonly eventSlug: string;
 	readonly ended: boolean;
 	readonly live: boolean;
+	/** Moneyline outcome token ids (pre-warm input); absent = none known. */
+	readonly tokenIds?: readonly string[];
 }
+
+/** bug.5129: tokens pre-warmed per tick (fire-and-forget, bounded). */
+export const MAX_WARM_TOKENS_PER_TICK = 8;
 
 /** Port: the provider's trigger, event and book reads. */
 export interface LateSettleTriggerClient {
@@ -182,6 +187,10 @@ export interface LateSettleMemory {
 	readonly cancelLogged: Set<string>;
 	/** client_order_id → first not_found on a closed market (ms epoch). */
 	readonly firstVenueNotFoundMs: Map<string, number>;
+	/** Tokens whose placement metadata was pre-warmed (bug.5129). */
+	readonly warmedTokens: Set<string>;
+	/** conditionId → Gamma protocol version seen at placement. */
+	readonly protocolByCondition: Map<string, string | null>;
 }
 
 /** Cancel reasons that mean the market itself closed: a not_found order was dropped by the venue. */
@@ -253,6 +262,8 @@ export function createLateSettleMemory(): LateSettleMemory {
 		firstSeenEndedMs: new Map(),
 		cancelLogged: new Set(),
 		firstVenueNotFoundMs: new Map(),
+		warmedTokens: new Set(),
+		protocolByCondition: new Map(),
 	};
 }
 
@@ -267,6 +278,8 @@ export interface LateSettleTickDeps {
 	readonly memory: LateSettleMemory;
 	/** Fill history for orders the venue dropped at close; absent → never freed on not_found. */
 	readonly fills?: LateSettleFillLookup;
+	/** bug.5129: pre-warm a token's placement metadata (live games). Never awaited by the tick. */
+	readonly warmMarket?: (tokenId: string) => Promise<void>;
 	readonly signal?: AbortSignal;
 	/**
 	 * STOP_WINS — true once the job is stopping: no venue placement starts.
@@ -537,6 +550,7 @@ export async function runLateSettleTick(
 				status: row.status,
 				filled_size_usdc: filledUsdc,
 				mode: row.mode,
+				protocol: memory.protocolByCondition.get(id.conditionId) ?? null,
 				// Upper bound: post time → the tick that first saw the fill.
 				fill_latency_ms: now() - row.created_at.getTime(),
 			},
@@ -553,6 +567,19 @@ export async function runLateSettleTick(
 	const liveEvents = page.events.filter((e) => e.live && !e.ended).length;
 	for (const e of page.events) {
 		if (e.live && !e.ended) memory.seenLiveEvents.add(e.eventId);
+	}
+	// bug.5129 PRE_WARM — fill placement metadata for in-progress games' tokens
+	// so the post after the final pays no cold reads. Fire-and-forget, bounded.
+	if (deps.warmMarket) {
+		const toWarm = page.events
+			.filter((e) => e.live && !e.ended)
+			.flatMap((e) => e.tokenIds ?? [])
+			.filter((t) => !memory.warmedTokens.has(t))
+			.slice(0, MAX_WARM_TOKENS_PER_TICK);
+		for (const tokenId of toWarm) {
+			memory.warmedTokens.add(tokenId);
+			void deps.warmMarket(tokenId).catch(() => undefined);
+		}
 	}
 	const tickNow = now();
 	for (const e of page.events) {
@@ -865,10 +892,15 @@ async function placeLevel(
 		client_order_id: clientOrderId,
 		final_latency_ms: finalLatencyMs,
 		uma_resolution_status: source.umaResolutionStatus,
+		protocol: source.protocolVersion ?? null,
 		result_score: fact.score,
 		result_winner: fact.winnerName,
 		result_finished_at: new Date(fact.publishedAtMs).toISOString(),
 	};
+	deps.memory.protocolByCondition.set(
+		r.conditionId,
+		source.protocolVersion ?? null,
+	);
 	log.info(
 		{ event: EVENT_NAMES.POLY_LATE_SETTLE_DECISION, phase: "intent", ...common },
 		"late-settle placement intent",
@@ -994,6 +1026,8 @@ async function placeLevel(
 				filled_size_usdc: receipt.filled_size_usdc,
 				placed_latency_ms: deps.now() - fact.publishedAtMs,
 				venue_place_ms: venuePlaceMs,
+				// bug.5129 per-stage profile from the executor and adapter.
+				stage_ms: receipt.attributes?.stage_ms ?? null,
 				...placementTiming(deps, r.conditionId, fact, bestBidAtPost),
 			},
 			"late-settle bid placed",

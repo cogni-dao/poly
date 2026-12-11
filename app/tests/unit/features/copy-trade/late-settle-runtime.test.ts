@@ -541,6 +541,52 @@ describe("runLateSettleTick", () => {
 		expect(second.placed).toBe(2);
 	});
 
+	it("places on a V2 market and logs protocol and stage_ms on the placed line", async () => {
+		const { c } = client(() => [
+			candidate({ protocolVersion: "v2" } as Partial<SportsMoneylineCandidate>),
+		]);
+		const v = venue();
+		const placeBuy = v.port.placeBuy;
+		v.port.placeBuy = async (intent) => ({
+			...(await placeBuy(intent)),
+			attributes: { stage_ms: { sign_ms: 900, sdk_ms: 1200 } },
+		});
+		const lg = logger();
+		const r = await runLateSettleTick({
+			...deps(c, memoryLedger(), v),
+			logger: lg as never,
+		});
+		expect(r.placed).toBe(2);
+		const placed = lg.lines.find((l) => l.event === "poly.late_settle.placed");
+		expect(placed).toMatchObject({
+			protocol: "v2",
+			stage_ms: { sign_ms: 900, sdk_ms: 1200 },
+		});
+	});
+
+	it("pre-warms live games' tokens once, bounded per tick", async () => {
+		const warmed: string[] = [];
+		const { c } = client(() => []);
+		c.listMoneylineEvents = async () => ({
+			events: [
+				{ eventId: "live1", eventSlug: "nba-x-y", ended: false, live: true, tokenIds: ["a", "b"] },
+				{ eventId: "pre", eventSlug: "nba-p-q", ended: false, live: false, tokenIds: ["c"] },
+			],
+			marketsReturned: 2,
+			pageSaturated: false,
+		});
+		const memory = createLateSettleMemory();
+		const d = {
+			...deps(c, memoryLedger(), venue(), memory),
+			warmMarket: async (t: string) => {
+				warmed.push(t);
+			},
+		};
+		await runLateSettleTick(d);
+		await runLateSettleTick(d);
+		expect(warmed).toEqual(["a", "b"]);
+	});
+
 	it("skips the level that would cross a visible ask", async () => {
 		const { c } = client(() => [candidate()], 0.995);
 		const v = venue();

@@ -27,8 +27,9 @@
  *     with no dispute, and null when no UMA proposal exists yet. Late-settle
  *     entry allows null (a proposal arrives ~5 min after the final, past the
  *     edge) and refuses only true (late-settle-algorithm, inbox 7f522843, B2).
- *   - V1_ONLY — a market whose Gamma `version` is not "v1" (missing included)
- *     is `protocol_unsupported`: Protocol V2 has no dispute value.
+ *   - PROTOCOL_RECORDED — v1 and v2 (ExchangeV3) markets both map; the Gamma
+ *     `version` rides on the candidate as `protocolVersion` (window 2 allows
+ *     V2; settlement gap: task.1791071016, bug.5099).
  *   - BOUNDED_READS — one Gamma /markets page (moneyline only, ≤100) plus one
  *     /events call for ≤MAX_FINISHED_EVENTS finished games per scan; one /book
  *     per token; one closed-moneyline page (≤100, newest closedTime first) for
@@ -120,6 +121,8 @@ export interface SportsMoneylineCandidate {
   readonly refusal: SportsFinalRefusal | null;
   /** Source fields as read (events read only), so a refusal can be explained. */
   readonly observed?: SportsObservedState | null;
+  /** Gamma market `version` ("v1", "v2"); null when absent. */
+  readonly protocolVersion?: string | null;
 }
 
 export interface SportsObservedState {
@@ -146,6 +149,8 @@ export interface MoneylineEventState {
   readonly eventSlug: string;
   readonly ended: boolean;
   readonly live: boolean;
+  /** Outcome token ids of the event's moneyline markets (pre-warm input). */
+  readonly tokenIds: readonly string[];
 }
 
 export interface MoneylineEventsRead {
@@ -345,6 +350,7 @@ function baseOf(market: GammaMarket, eventSlug: string) {
     minOrderShares: num(market.orderMinSize),
     makerFeePerShare: makerFee(market),
     umaResolutionStatus: latestUmaStatus(market),
+    protocolVersion: market.version ?? null,
   };
 }
 
@@ -480,11 +486,6 @@ export function translateSportsFinals(
         refusal = "not_two_team_moneyline";
       }
       if (refusal === null && market.closed === true) refusal = "market_closed";
-      // A Protocol V2 market has no UMA dispute value, so review and resolution
-      // can never be observed: refused (late-settle-algorithm, inbox 7f522843).
-      if (refusal === null && market.version !== "v1") {
-        refusal = "protocol_unsupported";
-      }
       if (refusal === null && market.acceptingOrders !== true) {
         refusal = "not_accepting_orders";
       }
@@ -758,12 +759,17 @@ export class PolymarketSportsResultsClient {
     for (const market of page) {
       if (market.sportsMarketType !== "moneyline") continue;
       const event = market.events?.[0];
-      if (!event || byId.has(event.id)) continue;
+      if (!event) continue;
+      const tokens = strings(market.clobTokenIds).filter(
+        (t): t is string => t !== null
+      );
+      const prior = byId.get(event.id);
       byId.set(event.id, {
         eventId: event.id,
         eventSlug: event.slug ?? "",
         ended: event.ended === true,
         live: event.live === true,
+        tokenIds: [...new Set([...(prior?.tokenIds ?? []), ...tokens])],
       });
     }
     return {

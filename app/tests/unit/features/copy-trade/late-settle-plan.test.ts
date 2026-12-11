@@ -318,20 +318,13 @@ describe("translateSportsFinals", () => {
 		});
 	});
 
-	it("refuses a Protocol V2 (or versionless) market as protocol_unsupported; the same market as v1 maps", () => {
+	it("maps a Protocol V2 market and records its protocol version", () => {
 		const v2 = event({ slug: "nhl-bos-tb-2026-12-10", sport: { sport: "nhl", tags: "1,899" } });
 		(v2.markets[0] as Record<string, unknown>).version = "v2";
-		expect(translateSportsFinals([v2], observed)[0]).toMatchObject({
-			fact: null,
-			refusal: "protocol_unsupported",
-		});
-		const none = event();
-		delete (none.markets[0] as Record<string, unknown>).version;
-		expect(translateSportsFinals([none], observed)[0]?.refusal).toBe(
-			"protocol_unsupported",
-		);
-		const v1 = event({ slug: "nhl-bos-tb-2026-12-10", sport: { sport: "nhl", tags: "1,899" } });
-		expect(translateSportsFinals([v1], observed)[0]?.refusal).toBeNull();
+		const [c] = translateSportsFinals([v2], observed);
+		expect(c?.refusal).toBeNull();
+		expect(c?.protocolVersion).toBe("v2");
+		expect(translateSportsFinals([event()], observed)[0]?.protocolVersion).toBe("v1");
 	});
 
 	it("derives review state: dispute → true, no UMA status → null", () => {

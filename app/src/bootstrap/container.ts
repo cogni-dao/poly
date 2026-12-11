@@ -2514,6 +2514,16 @@ function createContainer(): Container {
 						listOpenOrders: () => executor.listOpenOrders(),
 					};
 				},
+				// bug.5129: pre-warm a live game's token metadata on the account's venue.
+				warmMarket: async (tokenId) => {
+					const venue = await executionVenueResolver(resolved.billingAccountId);
+					const executor =
+						await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							resolved.billingAccountId,
+							venue,
+						);
+					await executor.warmMarket?.(tokenId);
+				},
 				// Our fills on a token at a price since the post: Data API v2
 				// /v2/trades for the account's funder (maker fills included).
 				fills: async ({ mode, tokenId, price, sinceMs }) => {
@@ -2557,6 +2567,16 @@ function createContainer(): Container {
 				return;
 			}
 			_lateSettleStop = stopLateSettle;
+			// bug.5129: build the account's executor (Privy resolve, SDK client)
+			// at boot so the first post after a final does not pay for it.
+			void executionVenueResolver(resolved.billingAccountId)
+				.then((venue) =>
+					polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+						resolved.billingAccountId,
+						venue,
+					),
+				)
+				.catch(() => undefined);
 		} catch (err: unknown) {
 			log.error(
 				{
