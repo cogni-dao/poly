@@ -457,15 +457,14 @@ export interface PolymarketMarketSellParams {
 const META_TICK_TTL_MS = 60_000;
 const META_MIN_SIZE_TTL_MS = 5 * 60_000;
 const META_STATIC_TTL_MS = 6 * 60 * 60_000;
-const COLLATERAL_TTL_MS = 60_000;
 
 export class PolymarketClobAdapter implements MarketProviderPort {
   readonly provider = "polymarket" as const;
   private readonly client: ClobClient;
   /**
-   * bug.5129 — per-token market metadata (tick, neg-risk, fee, min size) and
-   * the account's collateral read, cached with short TTLs so a placement right
-   * after a final does not pay four cold GETs plus an authenticated read.
+   * bug.5129 — per-token market metadata (tick, neg-risk, fee, min size) is
+   * cached with short TTLs so a placement right after a final does not pay
+   * four cold GETs. Account collateral is always read fresh.
    * Only valid values are cached; an invalid-tick rejection drops the token.
    */
   private metaCacheStore?: Map<string, { value: unknown; expiresAt: number }>;
@@ -545,14 +544,11 @@ export class PolymarketClobAdapter implements MarketProviderPort {
   }
 
   /**
-   * bug.5129 pre-warm: fill the token's placement metadata cache (and the
-   * account's collateral read) before an order needs them. Never throws.
+   * bug.5129 pre-warm: fill the token's placement metadata cache before an
+   * order needs it. Never throws.
    */
   async warmMarketMetadata(tokenId: string): Promise<void> {
-    await Promise.all([
-      this.placementMetadata(tokenId).catch(() => undefined),
-      this.getCollateralBalanceAllowance(tokenId).catch(() => undefined),
-    ]);
+    await this.placementMetadata(tokenId).catch(() => undefined);
   }
   private readonly funderAddress: `0x${string}`;
   private readonly log: LoggerPort;
@@ -602,26 +598,15 @@ export class PolymarketClobAdapter implements MarketProviderPort {
     allowanceAtomic: bigint;
     spender: string;
   }> {
-    const [{ value: response }, { value: rawNegRisk }] =
+    const [response, { value: rawNegRisk }] =
       await withSuppressedClobSdkDiagnostics(() =>
         Promise.all([
           // Polymarket's account endpoint accepts token_id only for
           // CONDITIONAL assets. COLLATERAL is wallet-wide; including an outcome
           // token makes the SDK return an HTTP error object instead of balance.
-          // bug.5129: reused for COLLATERAL_TTL_MS; the venue still rejects an
-          // order the wallet cannot fund.
-          this.cachedMeta(
-            "collateral",
-            COLLATERAL_TTL_MS,
-            () =>
-              this.client.getBalanceAllowance({
-                asset_type: AssetType.COLLATERAL,
-              }),
-            (v) =>
-              v !== null &&
-              typeof v === "object" &&
-              typeof (v as { balance?: unknown }).balance === "string"
-          ),
+          this.client.getBalanceAllowance({
+            asset_type: AssetType.COLLATERAL,
+          }),
           this.cachedMeta(
             `negrisk:${tokenId}`,
             META_STATIC_TTL_MS,
