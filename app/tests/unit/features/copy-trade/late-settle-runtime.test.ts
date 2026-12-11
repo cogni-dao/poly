@@ -270,6 +270,23 @@ describe("runLateSettleTick", () => {
 		expect(ledger.rows).toHaveLength(2);
 	});
 
+	it("cancels the venue order when the post-venue ledger write fails, and never re-places the slot", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		ledger.markOrderId = async () => {
+			throw new Error("db down");
+		};
+		const v = venue();
+		const first = await runLateSettleTick(deps(c, ledger, v));
+		expect(first.placed).toBe(0);
+		expect(v.placed).toHaveLength(2);
+		expect(v.cancelled).toEqual(["order-1", "order-2"]);
+		// Pending rows keep both slots: a later tick places nothing new.
+		expect(ledger.rows.every((r) => r.status === "pending")).toBe(true);
+		await runLateSettleTick(deps(c, ledger, v));
+		expect(v.placed).toHaveLength(2);
+	});
+
 	it("skips the level that would cross a visible ask", async () => {
 		const { c } = client(() => [candidate()], 0.995);
 		const v = venue();

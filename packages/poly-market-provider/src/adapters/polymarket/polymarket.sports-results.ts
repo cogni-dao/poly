@@ -64,6 +64,8 @@ export const SCORE_DECIDES_SPORTS: ReadonlySet<string> = new Set([
 export const SOCCER_MAX_REGULATION_WALL_MS = 2 * 60 * 60 * 1000 + 15 * 60 * 1000;
 export const MAX_FINISHED_EVENTS = 20;
 export const MONEYLINE_PAGE_LIMIT = 100;
+/** Trigger read bound: at most this many 100-market pages per tick. */
+export const MAX_TRIGGER_PAGES = 5;
 const FINAL_PERIODS: ReadonlySet<string> = new Set(["FT", "VFT"]);
 
 export type SportsFinalRefusal =
@@ -702,13 +704,23 @@ export class PolymarketSportsResultsClient {
     endDateMax: Date;
     signal?: AbortSignal;
   }): Promise<MoneylineEventsRead> {
-    const url = new URL("/markets", this.gammaBaseUrl);
-    url.searchParams.set("sports_market_types", "moneyline");
-    url.searchParams.set("closed", "false");
-    url.searchParams.set("end_date_min", params.endDateMin.toISOString());
-    url.searchParams.set("end_date_max", params.endDateMax.toISOString());
-    url.searchParams.set("limit", String(MONEYLINE_PAGE_LIMIT));
-    const page = await this.getJson(url, GammaMoneylinePageSchema, params.signal);
+    // Pages until a short page, at most MAX_TRIGGER_PAGES: one call when the
+    // window holds fewer than 100 moneylines; saturation is reported, never hidden.
+    const page: z.infer<typeof GammaMoneylinePageSchema> = [];
+    let saturated = false;
+    for (let i = 0; i < MAX_TRIGGER_PAGES; i += 1) {
+      const url = new URL("/markets", this.gammaBaseUrl);
+      url.searchParams.set("sports_market_types", "moneyline");
+      url.searchParams.set("closed", "false");
+      url.searchParams.set("end_date_min", params.endDateMin.toISOString());
+      url.searchParams.set("end_date_max", params.endDateMax.toISOString());
+      url.searchParams.set("limit", String(MONEYLINE_PAGE_LIMIT));
+      url.searchParams.set("offset", String(i * MONEYLINE_PAGE_LIMIT));
+      const chunk = await this.getJson(url, GammaMoneylinePageSchema, params.signal);
+      page.push(...chunk);
+      saturated = chunk.length >= MONEYLINE_PAGE_LIMIT;
+      if (!saturated) break;
+    }
     const byId = new Map<string, MoneylineEventState>();
     for (const market of page) {
       if (market.sportsMarketType !== "moneyline") continue;
@@ -724,7 +736,7 @@ export class PolymarketSportsResultsClient {
     return {
       events: [...byId.values()],
       marketsReturned: page.length,
-      pageSaturated: page.length >= MONEYLINE_PAGE_LIMIT,
+      pageSaturated: saturated,
     };
   }
 

@@ -702,20 +702,41 @@ async function placeLevel(
 	try {
 		const venue = await deps.venueFor(mode);
 		const receipt = await venue.placeBuy(intent);
-		await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
-		await deps.ledger.recordDecision({
-			...decisionBase,
-			outcome: "placed",
-			reason: "allocated",
-			receipt: {
-				order_id: receipt.order_id,
-				client_order_id: receipt.client_order_id,
-				status: receipt.status,
-				filled_size_usdc: receipt.filled_size_usdc,
-				submitted_at: receipt.submitted_at,
-			},
-			mode_override: mode,
-		});
+		try {
+			await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
+		} catch (writeErr: unknown) {
+			// ORPHAN_CANCEL — the venue holds an order the ledger cannot name.
+			// Cancel it now by its returned id; the pending row stays, so the
+			// slot is never placed twice.
+			await cancelOrphan(venue, receipt, common, errorDetail(writeErr), log);
+			return "refused";
+		}
+		await deps.ledger
+			.recordDecision({
+				...decisionBase,
+				outcome: "placed",
+				reason: "allocated",
+				receipt: {
+					order_id: receipt.order_id,
+					client_order_id: receipt.client_order_id,
+					status: receipt.status,
+					filled_size_usdc: receipt.filled_size_usdc,
+					submitted_at: receipt.submitted_at,
+				},
+				mode_override: mode,
+			})
+			.catch((decisionErr: unknown) =>
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_PLACED,
+						phase: "decision_write_failed",
+						client_order_id: clientOrderId,
+						order_id: receipt.order_id,
+						detail: errorDetail(decisionErr),
+					},
+					"late-settle decision row failed after a recorded order",
+				),
+			);
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_PLACED,
@@ -757,6 +778,41 @@ async function placeLevel(
 			"late-settle placement refused by the venue",
 		);
 		return "refused";
+	}
+}
+
+/** Cancel a venue order whose ledger write failed (never re-placed). */
+async function cancelOrphan(
+	venue: LateSettleVenuePort,
+	receipt: OrderReceipt,
+	common: Record<string, unknown>,
+	writeError: string,
+	log: LoggerPort,
+): Promise<void> {
+	try {
+		await venue.cancelOrder(receipt.order_id);
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
+				...common,
+				phase: "cancelled",
+				order_id: receipt.order_id,
+				write_error: writeError,
+			},
+			"late-settle orphan venue order cancelled after a ledger write failure",
+		);
+	} catch (cancelErr: unknown) {
+		log.error(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
+				...common,
+				phase: "cancel_failed",
+				order_id: receipt.order_id,
+				write_error: writeError,
+				detail: errorDetail(cancelErr),
+			},
+			"late-settle orphan venue order NOT cancelled; pending row keeps the slot blocked",
+		);
 	}
 }
 

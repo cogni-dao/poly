@@ -214,6 +214,8 @@ export const EVENT_NAMES = {
 	POLY_LATE_SETTLE_CANCELLED: "poly.late_settle.cancelled",
 	POLY_LATE_SETTLE_TICK: "poly.late_settle.tick",
 	POLY_LATE_SETTLE_JOB: "poly.late_settle.job",
+	// A venue order whose ledger write failed was cancelled (warn) or could not be (error).
+	POLY_LATE_SETTLE_ORPHAN_CANCEL: "poly.late_settle.orphan_cancel",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 
