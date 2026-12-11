@@ -6,7 +6,8 @@
  * Purpose: a contribution that writes a metric row may carry `serves` and `band` beside the spec
  *   (story.0033) and must carry a `brief` (task.0125); a malformed or missing annex is a clear 4xx,
  *   never a 422 from the strict core spec.
- * Scope: the real handleCreate and handleAppendCommit with a mocked container and a real MetricRegistry. No Doltgres.
+ * Scope: the real handleCreate and handleAppendCommit with a mocked container and a real MetricRegistry holding a stub
+ *   calculator and Poly's real `poly.db-storage@1` calculator. No Doltgres.
  * Invariants: ANNEX_NOT_CORE.
  * Side-effects: none
  * Links: src/app/api/v1/knowledge/contributions/_handlers.ts, story.0033, task.0125, task.1791071012 (poly port of node-template #380)
@@ -16,6 +17,7 @@
 import { MetricRegistry } from "@cogni-dao/metrics";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { createDbStorageCalculator } from "@/bootstrap/capabilities/db-storage-calculator";
 
 const create = vi.fn();
 const appendCommit = vi.fn();
@@ -30,6 +32,8 @@ registry.register({
     throw new Error("not computed");
   },
 });
+// Poly's real node calculator behind the hub row poly-db-growth-24h; compute is never called here.
+registry.register(createDbStorageCalculator({ node: "poly", environment: "test" }));
 vi.mock("@/bootstrap/container", () => ({
   getContainer: () => ({
     knowledgeContributionService: { create, appendCommit },
@@ -46,19 +50,19 @@ const brief = {
   justification: "Shows whether open scope grows faster than the node closes it.",
 };
 const spec = { calculatorId: "work.count@1", params: { mode: "open" }, maxAgeSeconds: 7200, brief };
-const entry = (metricSpec: unknown) => ({
-  id: "open-work",
+const entry = (metricSpec: unknown, id = "open-work") => ({
+  id,
   domain: "strategy",
   title: "Open work",
   content: "A metric.",
   entryType: "metric",
   metricSpec,
 });
-const post = (metricSpec: unknown) =>
+const post = (metricSpec: unknown, id?: string) =>
   handleCreate(
     new Request("http://x/api/v1/knowledge/contributions", {
       method: "POST",
-      body: JSON.stringify({ message: "add metric", edits: [{ op: "insert", entry: entry(metricSpec) }] }),
+      body: JSON.stringify({ message: "add metric", edits: [{ op: "insert", entry: entry(metricSpec, id) }] }),
     }),
     session
   );
@@ -131,6 +135,47 @@ describe("handleCreate metric spec with serves + band (story.0033)", () => {
     const res = await post({ ...spec, display: "slo" });
     expect(res.status).toBe(422);
     expect((await res.json()).error).toContain("display");
+  });
+});
+
+describe("real Poly calculator poly.db-storage@1 with serves + band + brief (task.1791071012)", () => {
+  // The stored spec of hub row poly-db-growth-24h, plus the annex production refused with a 422 before this fix.
+  const growth = {
+    calculatorId: "poly.db-storage@1",
+    params: { output: "growth_gb_24h" },
+    maxAgeSeconds: 7200,
+    cadenceSeconds: 3600,
+    serves: { kpi: "flagship-pnl-7d", role: "guardrail" },
+    band: { comparator: "lte", target: { value: 2, unit: "GB" }, breach: "failing" },
+    brief: {
+      summary: "How many GB Poly's database grew over the last 24 hours.",
+      justification: "A full database stops trading, so growth must stay bounded by retention.",
+    },
+  };
+
+  it("accepts the row on create and update: 201, no rejection logged", async () => {
+    const created = await post(growth, "poly-db-growth-24h");
+    expect(created.status).toBe(201);
+    expect(create).toHaveBeenCalledTimes(1);
+    const updated = await append(growth);
+    expect(updated.status).toBe(201);
+    expect(appendCommit).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("rejects a band in a unit the calculator does not emit: 422 band_unit_mismatch", async () => {
+    const res = await post({ ...growth, band: { ...growth.band, target: { value: 2, unit: "days" } } }, "poly-db-growth-24h");
+    expect(res.status).toBe(422);
+    expect((await res.json()).error).toContain("(GB)");
+    expect(create).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith({ metricId: "poly-db-growth-24h", reason: "band_unit_mismatch" }, "knowledge.contributions.metric_spec_rejected");
+  });
+
+  it("rejects the row without its brief: 400 brief_missing", async () => {
+    const { brief: _brief, ...bare } = growth;
+    const res = await post(bare, "poly-db-growth-24h");
+    expect(res.status).toBe(400);
+    expect(warn).toHaveBeenCalledWith({ metricId: "poly-db-growth-24h", reason: "brief_missing" }, "knowledge.contributions.metric_spec_rejected");
   });
 });
 
