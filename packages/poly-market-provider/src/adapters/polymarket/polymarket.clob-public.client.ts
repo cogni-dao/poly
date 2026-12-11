@@ -297,18 +297,29 @@ export class PolymarketClobPublicClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const read = async (
       path: string
-    ): Promise<{ status: number; body: unknown; unparseable?: true }> => {
+    ): Promise<{
+      ok: boolean;
+      status: number;
+      body: unknown;
+      unparseable?: true;
+    }> => {
       const response = await this.fetchImpl(
         new URL(path, this.baseUrl).toString(),
         { signal: controller.signal }
       );
-      if (!response.ok) return { status: response.status, body: null };
+      if (!response.ok) {
+        return { ok: false, status: response.status, body: null };
+      }
       const text = await response.text();
       try {
-        return { status: response.status, body: JSON.parse(text) as unknown };
+        return {
+          ok: true,
+          status: response.status,
+          body: JSON.parse(text) as unknown,
+        };
       } catch {
         // A 2xx body that is not JSON is a shape failure, not a transport one.
-        return { status: response.status, body: null, unparseable: true };
+        return { ok: true, status: response.status, body: null, unparseable: true };
       }
     };
     try {
@@ -324,7 +335,9 @@ export class PolymarketClobPublicClient {
           detail: market.unparseable ? "markets_not_json" : "clob_markets_not_json",
         };
       }
-      if (market.body === null || clobMarket.body === null) {
+      // A 2xx JSON `null` body reaches the parser and is `malformed` there;
+      // only a non-2xx status is `http_error`.
+      if (!market.ok || !clobMarket.ok) {
         return {
           ok: false,
           reason: "http_error",

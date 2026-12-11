@@ -26,7 +26,7 @@ export type BookTopTrigger =
 
 /** Why a token's book is unavailable. One reason per fact. */
 export type BookTopUnavailableReason =
-  /** No full `book` snapshot has arrived on this connection yet (or a resync is waiting for one). */
+  /** No full `book` snapshot has arrived on this connection yet. A book dropped for another reason keeps that reason until its resync snapshot arrives. */
   | "no_snapshot"
   /** The frame failed the wire schema or carried a price outside (0, 1) or a negative size. */
   | "malformed"
@@ -63,6 +63,8 @@ export interface BookTopQuality {
   readonly sequenced: boolean;
   /** `true` when the venue's own best bid/ask on this change matched the rebuilt top; `null` when the frame carried none (a snapshot). */
   readonly wireTopMatched: boolean | null;
+  /** Levels better than the venue's best bid/ask that this change pruned: liquidity a match consumed before its removal arrived (VENUE_TOP_PRUNES). */
+  readonly prunedLevels: number;
 }
 
 /** Top of one outcome token's book. Prices are probabilities in (0, 1); sizes are shares. */
