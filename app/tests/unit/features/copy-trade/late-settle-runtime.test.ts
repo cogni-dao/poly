@@ -167,9 +167,16 @@ function memoryLedger() {
 function venue() {
 	const placed: OrderIntent[] = [];
 	const cancelled: string[] = [];
+	const openOrders: {
+		orderId: string;
+		tokenId: string | null;
+		side: "BUY" | "SELL" | null;
+		price: number | null;
+	}[] = [];
 	return {
 		placed,
 		cancelled,
+		openOrders,
 		port: {
 			async placeBuy(intent: OrderIntent): Promise<OrderReceipt> {
 				placed.push(intent);
@@ -183,6 +190,9 @@ function venue() {
 			},
 			async cancelOrder(orderId: string) {
 				cancelled.push(orderId);
+			},
+			async listOpenOrders() {
+				return openOrders;
 			},
 			async getOrder(orderId: string) {
 				return {
@@ -360,18 +370,50 @@ describe("runLateSettleTick", () => {
 		expect(r.cancelled).toBe(2);
 	});
 
-	it("places nothing once the tick's signal is aborted (stop wins)", async () => {
+	it("places nothing once the job is stopping (stop wins)", async () => {
 		const { c } = client(() => [candidate()]);
 		const ledger = memoryLedger();
 		const v = venue();
-		const abort = new AbortController();
-		abort.abort();
 		const r = await runLateSettleTick({
 			...deps(c, ledger, v),
-			signal: abort.signal,
+			stopped: () => true,
 		});
 		expect(r.placed).toBe(0);
 		expect(v.placed).toHaveLength(0);
+	});
+
+	it("reconciles a timed-out placement to the live open order, then cancels it on close", async () => {
+		let state: SportsMoneylineCandidate[] = [candidate()];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		const placeBuy = v.port.placeBuy;
+		v.port.placeBuy = async (intent) => {
+			const receipt = await placeBuy(intent);
+			v.openOrders.push({
+				orderId: receipt.order_id,
+				tokenId: "111",
+				side: "BUY",
+				price: intent.limit_price,
+			});
+			throw new Error("venue call timed out: placeBuy");
+		};
+		const first = await runLateSettleTick(deps(c, ledger, v));
+		expect(first.placed).toBe(0);
+		expect(ledger.rows.every((r) => r.status === "pending" && !r.order_id)).toBe(true);
+		const lg = logger();
+		await runLateSettleTick({ ...deps(c, ledger, v), logger: lg as never });
+		expect(ledger.rows.map((r) => r.order_id).sort()).toEqual(["order-1", "order-2"]);
+		const attached = lg.lines.filter(
+			(l) => l.event === "poly.late_settle.placement_reconciled" && l.phase === "attached",
+		);
+		expect(attached).toHaveLength(2);
+		expect(attached[0]).toHaveProperty("price_level");
+		expect(attached[0]).not.toHaveProperty("level");
+		expect(v.placed).toHaveLength(2);
+		state = [candidate({ refusal: "market_closed", fact: null })];
+		const closed = await runLateSettleTick(deps(c, ledger, v));
+		expect(closed.cancelled).toBe(2);
 	});
 
 	it("skips the level that would cross a visible ask", async () => {

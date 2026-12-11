@@ -128,6 +128,15 @@ export interface LateSettleVenuePort {
 	placeBuy(intent: OrderIntent): Promise<OrderReceipt>;
 	cancelOrder(orderId: string): Promise<void>;
 	getOrder(orderId: string): Promise<GetOrderResult>;
+	/** The account's live open orders (ambiguous-placement reconcile). */
+	listOpenOrders(): Promise<
+		readonly {
+			orderId: string;
+			tokenId: string | null;
+			side: "BUY" | "SELL" | null;
+			price: number | null;
+		}[]
+	>;
 }
 
 /** Process memory across ticks (lost on restart; the ledger is the truth). */
@@ -142,6 +151,8 @@ export interface LateSettleMemory {
 	readonly seenLiveEvents: Set<string>;
 	/** Venue orders whose ledger write and first cancel failed: retried every tick and in stop(). */
 	readonly orphans: Map<string, OrphanOrder>;
+	/** Ambiguous pending rows already logged as unmatched (log once). */
+	readonly unmatchedPending: Set<string>;
 }
 
 export interface OrphanOrder {
@@ -154,6 +165,8 @@ export interface OrphanOrder {
 
 /** J1: a hung venue call never freezes the loop or a cancel. */
 export const VENUE_CALL_DEADLINE_MS = 10_000;
+/** A Privy-signed CLOB post can take tens of seconds (live 2026-12-11: >10 s). */
+export const VENUE_PLACE_DEADLINE_MS = 45_000;
 
 export class VenueDeadlineError extends Error {
 	constructor(label: string) {
@@ -187,6 +200,7 @@ export function createLateSettleMemory(): LateSettleMemory {
 		firstFinalReadMs: new Map(),
 		seenLiveEvents: new Set(),
 		orphans: new Map(),
+		unmatchedPending: new Set(),
 	};
 }
 
@@ -200,6 +214,12 @@ export interface LateSettleTickDeps {
 	readonly now: () => number;
 	readonly memory: LateSettleMemory;
 	readonly signal?: AbortSignal;
+	/**
+	 * STOP_WINS — true once the job is stopping: no venue placement starts.
+	 * Separate from `signal` (the read deadline), so a slow first placement
+	 * never burns the next level's slot.
+	 */
+	readonly stopped?: () => boolean;
 }
 
 export interface LateSettleTickResult {
@@ -424,11 +444,20 @@ export async function runLateSettleTick(
 	const config = assignment.config;
 	const levelTargets = config.levels.map((l) => lateSettleTargetId(levelKey(l)));
 	await retryOrphanCancels(deps, log);
-	const rows = (
+	const rows0 = (
 		await Promise.all(
 			levelTargets.map((t) => deps.ledger.listRows(t, ROW_LIST_LIMIT)),
 		)
 	).flat();
+	const reconciled = await reconcileAmbiguousPlacements(deps, rows0, log);
+	const rows =
+		reconciled > 0
+			? (
+					await Promise.all(
+						levelTargets.map((t) => deps.ledger.listRows(t, ROW_LIST_LIMIT)),
+					)
+				).flat()
+			: rows0;
 	const book0 = summarizeLateSettleRows(rows);
 
 	// Fill observation: one `.filled` line per state change of an owned row.
@@ -448,7 +477,7 @@ export async function runLateSettleTick(
 				event: EVENT_NAMES.POLY_LATE_SETTLE_FILLED,
 				condition_id: id.conditionId,
 				event_id: id.eventId,
-				level: id.level,
+				price_level: id.level,
 				client_order_id: row.client_order_id,
 				order_id: row.order_id,
 				status: row.status,
@@ -582,7 +611,7 @@ export async function runLateSettleTick(
 					condition_id: r.conditionId,
 					event_slug: r.slug,
 					token_id: r.tokenId,
-					level: r.level,
+					price_level: r.level,
 					reason: r.reason,
 					detail: r.detail,
 					ask: r.ask,
@@ -715,7 +744,7 @@ async function placeLevel(
 		event_id: fact.eventId,
 		event_slug: source.eventSlug,
 		token_id: r.tokenId,
-		level: r.level,
+		price_level: r.level,
 		size_usdc: r.notionalUsdc,
 		shares: r.shares,
 		client_order_id: clientOrderId,
@@ -746,7 +775,7 @@ async function placeLevel(
 		input_snapshot: evaluation.inputSnapshot,
 	};
 	// STOP_WINS — a tick that outlives stop() or its deadline places nothing.
-	if (deps.signal?.aborted) return "refused";
+	if (deps.stopped?.()) return "refused";
 	let mode: LedgerMode;
 	try {
 		const claim = await deps.ledger.claimPending({
@@ -778,7 +807,7 @@ async function placeLevel(
 	}
 	try {
 		const venue = await deps.venueFor(mode);
-		if (deps.signal?.aborted) {
+		if (deps.stopped?.()) {
 			// No venue call happened: the row is a known non-order.
 			await deps.ledger
 				.markError({ client_order_id: clientOrderId, error: "tick_aborted" })
@@ -789,7 +818,13 @@ async function placeLevel(
 			);
 			return "refused";
 		}
-		const receipt = await withDeadline(venue.placeBuy(intent), "placeBuy");
+		const placeStarted = deps.now();
+		const receipt = await withDeadline(
+			venue.placeBuy(intent),
+			"placeBuy",
+			VENUE_PLACE_DEADLINE_MS,
+		);
+		const venuePlaceMs = deps.now() - placeStarted;
 		try {
 			await deps.ledger.markOrderId({ client_order_id: clientOrderId, receipt });
 		} catch (writeErr: unknown) {
@@ -843,6 +878,7 @@ async function placeLevel(
 				order_status: receipt.status,
 				filled_size_usdc: receipt.filled_size_usdc,
 				placed_latency_ms: deps.now() - fact.publishedAtMs,
+				venue_place_ms: venuePlaceMs,
 				...placementTiming(deps, r.conditionId, fact, bestBidAtPost),
 			},
 			"late-settle bid placed",
@@ -899,6 +935,118 @@ async function placeLevel(
 		);
 		return "refused";
 	}
+}
+
+/**
+ * Ambiguous-placement reconcile: a pending late-settle row with no order id
+ * (placement timed out or returned unclear) is matched to the account's live
+ * open BUY on the same token at the same price, and the order id is attached
+ * with `markOrderId`. The normal cancel and fill paths then own it. A row
+ * with no match stays pending (slot blocked), logged once.
+ */
+export async function reconcileAmbiguousPlacements(
+	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger" | "memory" | "now">,
+	rows: readonly LedgerRow[],
+	log: LoggerPort,
+): Promise<number> {
+	const pending = rows.filter(
+		(r) =>
+			r.status === "pending" &&
+			!r.order_id &&
+			parseLateSettleFillId(r.fill_id) !== null,
+	);
+	if (pending.length === 0) return 0;
+	const known = new Set(rows.flatMap((r) => (r.order_id ? [r.order_id] : [])));
+	const openByMode = new Map<
+		LedgerMode,
+		Awaited<ReturnType<LateSettleVenuePort["listOpenOrders"]>>
+	>();
+	let attached = 0;
+	for (const row of pending) {
+		const id = parseLateSettleFillId(row.fill_id);
+		const tokenId = strAttr(row, "token_id");
+		const price = numAttr(row, "limit_price");
+		if (!id || !tokenId || price === null) continue;
+		try {
+			const venue = await deps.venueFor(row.mode);
+			let open = openByMode.get(row.mode);
+			if (!open) {
+				open = await withDeadline(venue.listOpenOrders(), "listOpenOrders");
+				openByMode.set(row.mode, open);
+			}
+			const match = open.find(
+				(o) =>
+					!known.has(o.orderId) &&
+					o.tokenId === tokenId &&
+					o.side === "BUY" &&
+					o.price !== null &&
+					Math.abs(o.price - price) < 1e-9,
+			);
+			if (!match) {
+				if (!deps.memory.unmatchedPending.has(row.client_order_id)) {
+					deps.memory.unmatchedPending.add(row.client_order_id);
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
+							phase: "unmatched",
+							condition_id: id.conditionId,
+							price_level: id.level,
+							client_order_id: row.client_order_id,
+							token_id: tokenId,
+						},
+						"late-settle ambiguous placement has no matching open order; slot stays blocked",
+					);
+				}
+				continue;
+			}
+			const observed = await withDeadline(
+				venue.getOrder(match.orderId),
+				"getOrder",
+			).catch(() => null);
+			const receipt: OrderReceipt =
+				observed && "found" in observed
+					? { ...observed.found, client_order_id: row.client_order_id }
+					: {
+							order_id: match.orderId,
+							client_order_id: row.client_order_id,
+							status: "open",
+							filled_size_usdc: 0,
+							submitted_at: new Date(deps.now()).toISOString(),
+						};
+			await deps.ledger.markOrderId({
+				client_order_id: row.client_order_id,
+				receipt,
+			});
+			known.add(match.orderId);
+			attached += 1;
+			deps.memory.unmatchedPending.delete(row.client_order_id);
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
+					phase: "attached",
+					condition_id: id.conditionId,
+					price_level: id.level,
+					client_order_id: row.client_order_id,
+					order_id: match.orderId,
+					order_status: receipt.status,
+				},
+				"late-settle ambiguous placement reconciled to a live venue order",
+			);
+		} catch (err: unknown) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
+					phase: "error",
+					condition_id: id.conditionId,
+					price_level: id.level,
+					client_order_id: row.client_order_id,
+					detail: errorDetail(err),
+				},
+				"late-settle ambiguous placement reconcile failed; retried next tick",
+			);
+		}
+	}
+	return attached;
 }
 
 /** Latency split and context of one placement, from process memory. */
@@ -967,7 +1115,7 @@ export async function retryOrphanCancels(
 			(await cancelOrphan(
 				venue,
 				orphan,
-				{ condition_id: orphan.conditionId, level: orphan.level, client_order_id: orphan.clientOrderId },
+				{ condition_id: orphan.conditionId, price_level: orphan.level, client_order_id: orphan.clientOrderId },
 				"retry",
 				log,
 			))
@@ -1006,7 +1154,7 @@ export async function cancelOwnedBid(
 					event: EVENT_NAMES.POLY_LATE_SETTLE_FILLED,
 					phase: "filled_before_cancel",
 					condition_id: bid.conditionId,
-					level: bid.level,
+					price_level: bid.level,
 					order_id: orderId,
 					client_order_id: bid.row.client_order_id,
 					filled_size_usdc: after.found.filled_size_usdc,
@@ -1021,7 +1169,7 @@ export async function cancelOwnedBid(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_CANCEL_UNCONFIRMED,
 					condition_id: bid.conditionId,
-					level: bid.level,
+					price_level: bid.level,
 					order_id: orderId,
 					reason,
 					observed_status: "found" in after ? after.found.status : "not_found",
@@ -1037,7 +1185,7 @@ export async function cancelOwnedBid(
 				phase: "confirmed",
 				condition_id: bid.conditionId,
 				event_id: bid.eventId,
-				level: bid.level,
+				price_level: bid.level,
 				order_id: orderId,
 				client_order_id: bid.row.client_order_id,
 				reason,
@@ -1053,7 +1201,7 @@ export async function cancelOwnedBid(
 				event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
 				phase: "error",
 				condition_id: bid.conditionId,
-				level: bid.level,
+				price_level: bid.level,
 				order_id: orderId,
 				reason,
 				detail: errorDetail(err),

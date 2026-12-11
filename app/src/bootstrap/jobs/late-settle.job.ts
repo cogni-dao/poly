@@ -95,7 +95,7 @@ export function resolveLateSettleLane(
 }
 
 export interface LateSettleJobDeps
-	extends Omit<LateSettleTickDeps, "memory" | "now" | "signal"> {
+	extends Omit<LateSettleTickDeps, "memory" | "now" | "signal" | "stopped"> {
 	readonly pollMs?: number;
 	readonly now?: () => number;
 }
@@ -136,7 +136,13 @@ export function startLateSettleJob(
 		tickAbort = deadline;
 		const timer = setTimeout(() => deadline.abort(), LATE_SETTLE_TICK_DEADLINE_MS);
 		try {
-			await runLateSettleTick({ ...deps, now, memory, signal: deadline.signal });
+			await runLateSettleTick({
+				...deps,
+				now,
+				memory,
+				signal: deadline.signal,
+				stopped: () => stopped,
+			});
 		} catch (err: unknown) {
 			log.error(
 				{
@@ -166,7 +172,7 @@ export function startLateSettleJob(
 		stopping ??= (async () => {
 			stopped = true;
 			clearInterval(handle);
-			// STOP_WINS — the running tick places nothing after this point.
+			// STOP_WINS — `stopped` blocks new placements; abort the running reads.
 			tickAbort?.abort();
 			if (running) {
 				let timer: ReturnType<typeof setTimeout> | undefined;

@@ -220,6 +220,8 @@ export const EVENT_NAMES = {
 	POLY_LATE_SETTLE_CANCEL_UNCONFIRMED: "poly.late_settle.cancel_unconfirmed",
 	// A placement whose venue outcome is unknown (timeout/unknown error): slot blocked, error level.
 	POLY_LATE_SETTLE_PLACEMENT_UNKNOWN: "poly.late_settle.placement_unknown",
+	// An ambiguous placement matched to a live venue order (attached) or not (unmatched, once).
+	POLY_LATE_SETTLE_PLACEMENT_RECONCILED: "poly.late_settle.placement_reconciled",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 

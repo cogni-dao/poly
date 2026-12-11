@@ -2508,6 +2508,7 @@ function createContainer(): Container {
 						placeBuy: (intent) => executor.placeIntent(intent),
 						cancelOrder: (orderId) => executor.cancelOrder(orderId),
 						getOrder: (orderId) => executor.getOrder(orderId),
+						listOpenOrders: () => executor.listOpenOrders(),
 					};
 				},
 				logger:
