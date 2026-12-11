@@ -15,9 +15,4 @@ Poly deltas to node-template: `scripts/dev/local-stack.mjs` treats Doltgres as o
 
 ## Local trading loop
 
-The hub owns the steps and the failure signatures: `poly-local-bootstrap` (start, grants, wallet, egress) and `deterministic-validation` (the copy loop). Run the repo's tools, never your own launcher, and keep each blocking wait under 6 minutes.
-
-- Owner session: `node scripts/dev/siwe-login.mjs http://127.0.0.1:3200 --slug local-owner --pk $POLY_TEST_TRADER_OWNER_PK` (host must match `NEXTAUTH_URL`).
-- Agent control: register at `/api/v1/agent/register`, ask `account:read` and `poly.account:write` at `/api/v1/agent/access-requests`, approve each token as the owner at `POST /api/v1/agent-access/mine`. Caps live in the owner's `PUT /api/v1/poly/wallet/grants`.
-- Fund: the human sends POL to `COPY_TEST_WALLET_SIGNER`; `copy-test-wallet.mjs fund`, then `withdraw pUSD <amount> <local funder_address>`.
-- Stop the stack by its process group; signalling the `pnpm` wrapper alone leaves `next` running on the port.
+Read Poly `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-dev` first. It owns who may run the local stack (only the session the human named top-priority dev), the one-command loop, agent account control through standard grants, money and stop. Setup and failure signatures: `poly-local-bootstrap`.
