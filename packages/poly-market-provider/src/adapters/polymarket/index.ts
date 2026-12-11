@@ -43,12 +43,36 @@ export {
   withSuppressedClobSdkDiagnostics,
 } from "./polymarket.clob.adapter.js";
 export {
+  type ClobConditionMetadata,
+  type ClobConditionMetadataResult,
   type ClobMarketResolutionConfig,
   type ClobPriceHistoryParams,
   type ClobPriceHistoryPoint,
   PolymarketClobPublicClient,
+  parseClobConditionMetadata,
   type PriceHistoryOutboundLogger,
 } from "./polymarket.clob-public.client.js";
+export {
+  createPolymarketTokenMetadataReader,
+  type PolymarketConditionMetadataSource,
+  POLYMARKET_TOKEN_METADATA_CACHE_MAX,
+  POLYMARKET_TOKEN_METADATA_EVENTS,
+  type PolymarketTokenMetadataReader,
+  type PolymarketTokenMetadataReaderConfig,
+} from "./polymarket.token-metadata.js";
+export {
+  type BookFrameContext,
+  type BookTrackerApplyResult,
+  createPolymarketBookTracker,
+  isPolymarketBookEvent,
+  POLYMARKET_BOOK_EVENT_TYPES,
+  type PolymarketBookTracker,
+  type WsBookFrame,
+  WsBookFrameSchema,
+  type WsPriceChangeFrame,
+  WsPriceChangeFrameSchema,
+  WsTickSizeChangeFrameSchema,
+} from "./polymarket.book-tracker.js";
 export {
   normalizePolygonConditionId,
   PARENT_COLLECTION_ID_ZERO,
@@ -176,6 +200,7 @@ export {
 } from "./polymarket.normalize-fill.js";
 export {
   createPolymarketWsClient,
+  POLYMARKET_BOOK_EVENTS,
   type PolymarketWsClientConfig,
   type PolymarketWsClientHandle,
   type WsConnectionState,

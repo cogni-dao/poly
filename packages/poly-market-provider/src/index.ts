@@ -10,8 +10,31 @@
  * @public
  */
 
+// Market facts (task.1791071064): BookTop from the market-channel stream and
+// per-token quoting metadata. Readers live under the polymarket adapter subpath.
+export {
+  assessBookTopFreshness,
+  BOOK_TOP_STALE_AFTER_MS,
+  BOOK_TOP_UNAVAILABLE_REASONS,
+  type BookTop,
+  type BookTopAvailable,
+  type BookTopQuality,
+  type BookTopRead,
+  type BookTopTrigger,
+  type BookTopUnavailable,
+  type BookTopUnavailableReason,
+} from "./domain/book-top.js";
 // Idempotency-key helper (task.0315 CP3.3) — pinned for executor + WS path.
 export { clientOrderIdFor } from "./domain/client-order-id.js";
+export {
+  type PolymarketFeeSchedule,
+  TOKEN_METADATA_STALE_AFTER_MS,
+  type TokenMetadata,
+  type TokenMetadataAvailable,
+  type TokenMetadataRead,
+  type TokenMetadataUnavailable,
+  type TokenMetadataUnavailableReason,
+} from "./domain/token-metadata.js";
 // Order domain (Run phase — added task.0315 Phase 1)
 export {
   type Fill,

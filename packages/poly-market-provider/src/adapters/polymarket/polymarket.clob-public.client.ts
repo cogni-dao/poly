@@ -3,7 +3,7 @@
 
 /**
  * Module: `@cogni/poly-market-provider/adapters/polymarket/polymarket.clob-public.client`
- * Purpose: Read-only client for the public, unauthenticated Polymarket CLOB endpoints — market resolution (`/markets/{conditionId}`), market protocol version (`/clob-markets/{conditionId}` field `v`), price history (`/prices-history`), token midpoint (`/midpoint`), last trade (`/last-trade-price`), and authoritative open-or-settled marks.
+ * Purpose: Read-only client for the public, unauthenticated Polymarket CLOB endpoints — market resolution (`/markets/{conditionId}`), market protocol version (`/clob-markets/{conditionId}` field `v`), condition quoting metadata (`/markets/{conditionId}` + `/clob-markets/{conditionId}` `fd`), price history (`/prices-history`), token midpoint (`/midpoint`), last trade (`/last-trade-price`), and authoritative open-or-settled marks.
  * Scope: Public reads only. Does not place orders, does not require auth, does not load env. Distinct from `polymarket.clob.adapter.ts` (which signs orders) — this is a public-read sibling.
  * Invariants:
  *   - PACKAGES_NO_ENV, READ_ONLY.
@@ -19,7 +19,130 @@
 
 import { uniqueWinnerTokenId } from "../../analysis/market-resolution.js";
 import type { MarketResolutionInput } from "../../analysis/wallet-metrics.js";
+import type {
+  PolymarketFeeSchedule,
+  TokenMetadataUnavailableReason,
+} from "../../domain/token-metadata.js";
 import type { ClobMarketVersionResult } from "./polymarket.protocol.js";
+
+/** Quoting rules of one condition, shared by its outcome tokens. */
+export interface ClobConditionMetadata {
+  readonly conditionId: string;
+  readonly tickSize: number;
+  readonly minOrderSize: number;
+  readonly negRisk: boolean;
+  readonly acceptingOrders: boolean;
+  readonly closed: boolean;
+  /** `null` = the venue reports fees disabled (`fd: null`). */
+  readonly feeSchedule: PolymarketFeeSchedule | null;
+  readonly tokens: ReadonlyArray<{ readonly tokenId: string; readonly outcome: string }>;
+}
+
+export type ClobConditionMetadataResult =
+  | { readonly ok: true; readonly value: ClobConditionMetadata }
+  | {
+      readonly ok: false;
+      readonly reason: Exclude<TokenMetadataUnavailableReason, "token_not_in_market">;
+      readonly detail?: string;
+    };
+
+const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
+
+function openUnitInterval(raw: unknown): number | null {
+  if (typeof raw !== "number" && typeof raw !== "string") return null;
+  if (raw === "") return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 && value < 1 ? value : null;
+}
+
+/**
+ * Parse `/markets/{conditionId}` plus `/clob-markets/{conditionId}` into one
+ * condition's quoting rules. Exported for unit tests. Every field is required;
+ * a missing or out-of-range one is `malformed`, never a default.
+ */
+export function parseClobConditionMetadata(
+  conditionId: string,
+  market: unknown,
+  clobMarket: unknown
+): ClobConditionMetadataResult {
+  const malformed = (detail: string): ClobConditionMetadataResult => ({
+    ok: false,
+    reason: "malformed",
+    detail,
+  });
+  if (typeof market !== "object" || market === null) return malformed("markets_body");
+  if (typeof clobMarket !== "object" || clobMarket === null) {
+    return malformed("clob_markets_body");
+  }
+  const m = market as Record<string, unknown>;
+  const c = clobMarket as Record<string, unknown>;
+  const want = conditionId.toLowerCase();
+  if (typeof m.condition_id !== "string" || m.condition_id.toLowerCase() !== want) {
+    return malformed("markets_condition_id");
+  }
+  if (typeof c.c !== "string" || c.c.toLowerCase() !== want) {
+    return malformed("clob_markets_condition_id");
+  }
+  const tickSize = openUnitInterval(m.minimum_tick_size);
+  if (tickSize === null) return malformed("minimum_tick_size");
+  const minOrderSize = Number(m.minimum_order_size);
+  if (
+    (typeof m.minimum_order_size !== "number" &&
+      typeof m.minimum_order_size !== "string") ||
+    !Number.isFinite(minOrderSize) ||
+    minOrderSize <= 0
+  ) {
+    return malformed("minimum_order_size");
+  }
+  if (typeof m.neg_risk !== "boolean") return malformed("neg_risk");
+  if (typeof m.accepting_orders !== "boolean") return malformed("accepting_orders");
+  if (typeof m.closed !== "boolean") return malformed("closed");
+  if (!Array.isArray(m.tokens) || m.tokens.length === 0) return malformed("tokens");
+  const tokens: Array<{ tokenId: string; outcome: string }> = [];
+  for (const raw of m.tokens) {
+    const t = raw as Record<string, unknown> | null;
+    if (
+      !t ||
+      typeof t.token_id !== "string" ||
+      t.token_id.length === 0 ||
+      typeof t.outcome !== "string"
+    ) {
+      return malformed("tokens");
+    }
+    tokens.push({ tokenId: t.token_id, outcome: t.outcome });
+  }
+  // FEE_FROM_SCHEDULE: `fd` is the rate; `null` = fees disabled; absent = unknown.
+  if (!("fd" in c)) return malformed("fd");
+  let feeSchedule: PolymarketFeeSchedule | null = null;
+  if (c.fd !== null) {
+    const fd = c.fd as Record<string, unknown>;
+    if (
+      typeof fd !== "object" ||
+      typeof fd.r !== "number" ||
+      !Number.isFinite(fd.r) ||
+      fd.r < 0 ||
+      typeof fd.e !== "number" ||
+      !Number.isFinite(fd.e) ||
+      typeof fd.to !== "boolean"
+    ) {
+      return malformed("fd");
+    }
+    feeSchedule = { rate: fd.r, exponent: fd.e, takerOnly: fd.to };
+  }
+  return {
+    ok: true,
+    value: {
+      conditionId: want,
+      tickSize,
+      minOrderSize,
+      negRisk: m.neg_risk,
+      acceptingOrders: m.accepting_orders,
+      closed: m.closed,
+      feeSchedule,
+      tokens,
+    },
+  };
+}
 
 const DEFAULT_CLOB_PUBLIC_BASE_URL = "https://clob.polymarket.com";
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -146,6 +269,69 @@ export class PolymarketClobPublicClient {
         ok: false,
         reason: version === undefined ? "unparseable" : "unknown_version",
       };
+    } catch {
+      return { ok: false, reason: "network" };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * Quoting rules for one condition: tick, minimum order size, negRisk,
+   * accepting orders and closed from `/markets/{conditionId}`, and the fee
+   * schedule `fd` from `/clob-markets/{conditionId}`, read in parallel. Never
+   * throws; any transport, HTTP or shape failure is a typed `{ ok: false }`.
+   * Callers cache per condition — see `createPolymarketTokenMetadataReader`.
+   */
+  async getConditionMetadata(
+    conditionId: string,
+    signal?: AbortSignal
+  ): Promise<ClobConditionMetadataResult> {
+    if (!CONDITION_ID_RE.test(conditionId)) {
+      return { ok: false, reason: "invalid_condition_id" };
+    }
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const read = async (
+      path: string
+    ): Promise<{ status: number; body: unknown; unparseable?: true }> => {
+      const response = await this.fetchImpl(
+        new URL(path, this.baseUrl).toString(),
+        { signal: controller.signal }
+      );
+      if (!response.ok) return { status: response.status, body: null };
+      const text = await response.text();
+      try {
+        return { status: response.status, body: JSON.parse(text) as unknown };
+      } catch {
+        // A 2xx body that is not JSON is a shape failure, not a transport one.
+        return { status: response.status, body: null, unparseable: true };
+      }
+    };
+    try {
+      if (signal?.aborted) return { ok: false, reason: "network" };
+      const [market, clobMarket] = await Promise.all([
+        read(`/markets/${conditionId}`),
+        read(`/clob-markets/${conditionId}`),
+      ]);
+      if (market.unparseable || clobMarket.unparseable) {
+        return {
+          ok: false,
+          reason: "malformed",
+          detail: market.unparseable ? "markets_not_json" : "clob_markets_not_json",
+        };
+      }
+      if (market.body === null || clobMarket.body === null) {
+        return {
+          ok: false,
+          reason: "http_error",
+          detail: `markets=${market.status} clob_markets=${clobMarket.status}`,
+        };
+      }
+      return parseClobConditionMetadata(conditionId, market.body, clobMarket.body);
     } catch {
       return { ok: false, reason: "network" };
     } finally {
