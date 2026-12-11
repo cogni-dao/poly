@@ -39,9 +39,6 @@ node_local:
   # Poly validates against its own hub guide and live-money candidate flagship
   # (task.1791071011); a template sync must not repoint this trigger.
   - ".claude/skills/validate-candidate/**"
-  # task.1791071071: Poly's Stop hook blocks a turn that ends on agent work; node-template's
-  # copy only warns. Node-local until node-template adopts it (hub atom poly-cognition-expert).
-  - "scripts/agent/validate-status-contract.sh"
   # Spawned-node secret names, targets, and OpenBao paths are node identity.
   - "k8s/external-secrets/**"
   # The repo's front page — the same call as `tailwind.css` above, for the same reason.
