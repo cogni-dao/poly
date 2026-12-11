@@ -178,7 +178,8 @@ function createSuppressionState(): SuppressionState {
 }
 
 export function installClobSdkDiagnosticSuppression(): void {
-  const state = suppressionGlobal[suppressionKey] ??= createSuppressionState();
+  const state = suppressionGlobal[suppressionKey] ?? createSuppressionState();
+  suppressionGlobal[suppressionKey] = state;
   state.install();
 }
 
