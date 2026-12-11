@@ -190,6 +190,16 @@ export const EVENT_NAMES = {
 	POLY_QUOTE_SESSION_QUOTE: "poly.quote_session.quote",
 	POLY_QUOTE_SESSION_REFUSAL: "poly.quote_session.refusal",
 	POLY_QUOTE_SESSION_LATENCY: "poly.quote_session.latency",
+	// Market-data facts (task.1791071064, `@cogni/poly-market-provider` POLYMARKET_BOOK_EVENTS and
+	// POLYMARKET_TOKEN_METADATA_EVENTS): the names repeat the package's values. One book `summary` per
+	// subscribed token per minute, `refused` the first time per interval a token enters a refusal
+	// reason, `listener_error` for a throwing BookTop listener; `token_metadata.unavailable` per
+	// condition and reason at most once a minute.
+	POLY_MARKET_DATA_BOOK_SUMMARY: "poly.market_data.book.summary",
+	POLY_MARKET_DATA_BOOK_REFUSED: "poly.market_data.book.refused",
+	POLY_MARKET_DATA_BOOK_LISTENER_ERROR: "poly.market_data.book.listener_error",
+	POLY_MARKET_DATA_TOKEN_METADATA_UNAVAILABLE:
+		"poly.market_data.token_metadata.unavailable",
 	// Late-settle dry-run scan (task.1791071059): one `scan` tick line (evaluated, eligible,
 	// would-allocate count, reasons histogram) and one `decision` line per moneyline market.
 	POLY_LATE_SETTLE_SCAN: "poly.late_settle.scan",
