@@ -16,7 +16,9 @@
  *     once a market resolves); a share with no usable price counts at 0, so an
  *     unknown mark can only raise the loss.
  *   - NIGHT_STARTS_AT_NOON_UTC — a night runs from 12:00Z to 12:00Z, so one
- *     NBA slate (tips 23:00Z to 03:30Z) never spans two nights.
+ *     NBA slate (tips 23:00Z to 03:30Z) never spans two nights. A soccer game
+ *     kicking off 10:00-12:00Z can: its fills split across two nights (at most
+ *     one market cap each).
  *   - OPEN_COST_IS_UNRESOLVED_COST — the open cost is the cost of the
  *     canary's fills in markets Gamma does not report closed; a market the
  *     read cannot find counts as open.

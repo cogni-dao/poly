@@ -210,12 +210,20 @@ export function listLiveNbaMoneylinesAndTotals(
 export const MARKET_MAKER_SOCCER_TICK = 0.01;
 
 /**
- * Soccer periods that are not live play although the start time passed and
- * `ended` is not true: postponed, cancelled, abandoned, suspended (Gamma
- * showed `POST` on a past-start Ukrainian league game, 2026-12-12).
+ * Soccer periods of live play. A soccer market is live only when Gamma names
+ * one of these and says `ended: false`: some leagues carry no period and no
+ * `ended` at all (Japan's third division, 2026-12-12), and a postponed game
+ * reads `POST` after its start time. Gamma's soccer periods over
+ * 2026-12-09..12 were 1H, 2H and VFT (final).
  */
-export const MARKET_MAKER_SOCCER_NOT_LIVE_PERIODS: ReadonlySet<string> =
-	new Set(["POST", "PST", "POSTPONED", "CANC", "CANCELLED", "ABD", "SUSP"]);
+export const MARKET_MAKER_SOCCER_LIVE_PERIODS: ReadonlySet<string> = new Set([
+	"1H",
+	"HT",
+	"2H",
+	"ET",
+	"BT",
+	"PEN",
+]);
 
 /** Pure: a soccer "team wins" market: a moneyline that is not the draw. */
 function isSoccerTeamWin(game: MarketMakerGameMarket): boolean {
@@ -228,8 +236,8 @@ function isSoccerTeamWin(game: MarketMakerGameMarket): boolean {
 /**
  * Pure (task.1791071078, story.5036 architect decision 2026-12-12): every live
  * soccer "team wins" moneyline (never the draw) and each live game's
- * highest-volume spread line, any league, tick 0.01 only, never a postponed
- * or abandoned game, highest market
+ * highest-volume spread line, any league, tick 0.01 only, only while Gamma
+ * names a live period and `ended: false`, highest market
  * volume first, ties by condition id. Soccer markets are the ones the list
  * read under the soccer tag.
  */
@@ -250,9 +258,10 @@ export function listLiveSoccerTeamWinsAndSpreads(
 			game.sportTag === "soccer" &&
 			game.tickSize === MARKET_MAKER_SOCCER_TICK &&
 			game.eventSlug !== null &&
-			!MARKET_MAKER_SOCCER_NOT_LIVE_PERIODS.has(
+			MARKET_MAKER_SOCCER_LIVE_PERIODS.has(
 				game.state?.period?.trim().toUpperCase() ?? "",
 			) &&
+			game.state?.ended === false &&
 			isLiveMarket(game, nowMs),
 	);
 	const teamWins = eligible.filter(isSoccerTeamWin);
@@ -265,7 +274,10 @@ export function listLiveSoccerTeamWinsAndSpreads(
 			busiestSpread.set(event, game);
 		}
 	}
-	return [...teamWins, ...busiestSpread.values()].sort(byVolume);
+	const seen = new Set<string>();
+	return [...teamWins, ...busiestSpread.values()]
+		.sort(byVolume)
+		.filter((game) => !seen.has(game.conditionId) && seen.add(game.conditionId));
 }
 
 /**
