@@ -29,6 +29,7 @@
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 
+import type { MarketMakerRiskLimits } from "@/features/copy-trade/market-maker-lane/risk";
 import type {
 	MarketMakerMarketSelector,
 	MarketMakerSessionHandle,
@@ -69,14 +70,35 @@ export interface MarketMakerLaneAssignment {
 	 * owner raises it only with the grant caps to match (roadmap slice 3).
 	 */
 	readonly maxMarkets?: number;
+	/**
+	 * The canary's money limits (task.1791071078): nightly loss stop, total
+	 * loss budget, open-cost cap. Unset = none.
+	 */
+	readonly risk?: MarketMakerRiskLimits;
 }
 
 /**
- * Lanes whose leader runs a quote session. Candidate-a: the candidate
- * flagship (live Privy wallet, post-only by default per maker-only-placement,
- * bounded by its own grant caps and a 20 USD market cap), the first live NBA
- * moneyline (re-checked every minute until one is), one market at a time
- * (`maxMarkets` unset; the slate of task.1791071066). The flagship still copies
+ * The broad canary's limits (market-making-roadmap, task.1791071078): agent-set
+ * inside the CEO's 2026-12-11 live-proof authorization (candidate flagship,
+ * post-only, existing grant caps); the CEO can lower them. The account holds
+ * about 137 USD, so the open-cost cap keeps 100 USD the most the canary holds.
+ */
+export const MARKET_MAKER_CANARY_RISK: MarketMakerRiskLimits = Object.freeze({
+	nightLossStopUsd: 30,
+	lossBudgetUsd: 100,
+	maxOpenCostUsd: 100,
+	canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
+});
+
+/**
+ * Lanes whose leader runs a quote session. Candidate-a runs the broad canary
+ * (task.1791071078): the candidate flagship (live Privy wallet, post-only by
+ * default per maker-only-placement, bounded by its own grant caps), live soccer
+ * "team wins" moneylines and spreads first (any league, tick 0.01, by volume;
+ * RN1's measured pair edge, task.1791071077), then every live NBA game's
+ * moneyline and busiest total line, games by volume, up to ten
+ * markets at once, 5 shares a side and a 20 USD cap per market, under the
+ * canary's loss stop, loss budget and open-cost cap. The flagship still copies
  * RN1, so a market where it holds a copy position refuses
  * `other_algorithm_position`. The paper tenant path stays available: set
  * `venue: "paper"` and a paper account (e.g. 7d9d3380-cc6f-4a43-9c68-dc0c4830c900).
@@ -87,8 +109,10 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 	"candidate-a": {
 		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 		venue: "live",
-		market: { kind: "first_live_nba_moneyline" },
+		market: { kind: "live_soccer_then_nba" },
 		config: { marketCapUsd: 20, sizeShares: 5 },
+		maxMarkets: 10,
+		risk: MARKET_MAKER_CANARY_RISK,
 	},
 });
 
@@ -117,6 +141,7 @@ export function resolveMarketMakerLane(
 			market: lane.market,
 			config: { ...DEFAULT_MARKET_MAKER_CONFIG, ...lane.config },
 			...(lane.maxMarkets === undefined ? {} : { maxMarkets: lane.maxMarkets }),
+			...(lane.risk === undefined ? {} : { risk: lane.risk }),
 		},
 	};
 }
