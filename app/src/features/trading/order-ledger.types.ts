@@ -418,7 +418,7 @@ export interface NonExecutionProof {
 export interface FinalOrderObservation {
 	source: "venue_get_order";
 	order_id: string;
-	status: "canceled";
+	status: "canceled" | "filled";
 	filled_size_usdc: number;
 	observed_at: string;
 	fill_evidence:

@@ -1217,7 +1217,7 @@ describe("position-gap runtime persistence", () => {
 			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
 		expect(recoveredAction).toMatchObject({
 			status: "filled",
-			filledShares: "10.00000000",
+			filledShares: "10.000000000000",
 			filledUsdc: "5.00000000",
 		});
 		expect(recoveredLedger?.status).toBe("filled");
@@ -1764,6 +1764,15 @@ describe("position-gap runtime persistence", () => {
 			createdByUserId: ownerA,
 			targetId: targetAmbiguousRejection,
 		};
+		const tokenFor = (suffix: string): string => {
+			if (suffix === "hard") return "1012";
+			if (suffix === "transport") return "1014";
+			if (suffix === "legacy") return "1015";
+			if (suffix === "legacy-unknown") return "1016";
+			const match = /^legacy-noise-(\d+)$/.exec(suffix);
+			if (!match) throw new Error(`Unknown fixture suffix: ${suffix}`);
+			return String(2000 + Number(match[1]));
+		};
 		const persistBuy = async (suffix: string) => {
 			const cohortKey = `ambiguous-cohort-${suffix}`;
 			return store.persistPlan({
@@ -1789,7 +1798,7 @@ describe("position-gap runtime persistence", () => {
 						sourceEventId: null,
 						sourceConfigRevision: "rev-ambiguous",
 						conditionId: `condition-${suffix}`,
-						tokenId: `token-${suffix}`,
+						tokenId: tokenFor(suffix),
 						marketId: `prediction-market:polymarket:condition-${suffix}`,
 						outcome: "0",
 						targetDeltaShares: 4,
@@ -1807,7 +1816,7 @@ describe("position-gap runtime persistence", () => {
 						actionKey: `ambiguous-buy-${suffix}`,
 						cohortKey,
 						conditionId: `condition-${suffix}`,
-						tokenId: `token-${suffix}`,
+						tokenId: tokenFor(suffix),
 						marketId: `prediction-market:polymarket:condition-${suffix}`,
 						outcome: "0",
 						shares: 4,
@@ -2004,7 +2013,7 @@ describe("position-gap runtime persistence", () => {
 			notionalUsdc: 2,
 			limitPrice: 0.5,
 			clientOrderId: "ambiguous-client-legacy",
-			tokenId: "token-legacy",
+			tokenId: tokenFor("legacy"),
 			conditionId: "condition-legacy",
 			cohortKey: "ambiguous-cohort-legacy",
 			targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
@@ -2057,7 +2066,8 @@ describe("position-gap runtime persistence", () => {
 					client_order_id: `ambiguous-client-${suffix}`,
 					attributes: {
 						...legacyIntent.attributes,
-						token_id: `token-${suffix}`,
+						token_id: tokenFor(suffix),
+						condition_id: `condition-${suffix}`,
 						position_gap_cohort_key: `ambiguous-cohort-${suffix}`,
 					},
 				},
@@ -2141,7 +2151,7 @@ describe("position-gap runtime persistence", () => {
 			notionalUsdc: 2,
 			limitPrice: 0.5,
 			clientOrderId: "ambiguous-client-legacy-unknown",
-			tokenId: "token-legacy-unknown",
+			tokenId: tokenFor("legacy-unknown"),
 			conditionId: "condition-legacy-unknown",
 			cohortKey: "ambiguous-cohort-legacy-unknown",
 			targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",

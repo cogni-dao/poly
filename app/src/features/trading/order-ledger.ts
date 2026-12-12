@@ -1532,11 +1532,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           nextStatus,
 					input.filled_size_usdc,
         );
-        // Reconciler cancellation updates carry the same authenticated final
+        // Reconciler terminal updates carry the same authenticated final
         // observation as receipt writes; apply identical same-quantity repair.
         const final = input.final_order_observation;
         const authenticatedSameShares = (current.mode === "live" || current.mode === "paper") && final !== undefined &&
           final.source === "venue_get_order" && final.order_id === current.orderId &&
+          final.status === input.status && (input.status === "filled" || input.status === "canceled") &&
+          typeof final.observed_at === "string" && final.observed_at.trim() !== "" &&
           input.order_id === current.orderId &&
           input.total_shares === Number(current.shares) &&
           input.filled_size_usdc === final.filled_size_usdc &&
@@ -1547,21 +1549,24 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               filled_size_usdc: input.filled_size_usdc,
               total_shares: input.total_shares, fill_price: input.fill_price,
               attributes: { realizedFillSource: input.realized_fill_source } },
-            final.observed_at) !== undefined;
+            final.observed_at)?.fill_evidence === final.fill_evidence;
         const fill = acceptedFillAccounting(current, input, authenticatedSameShares);
         if (!terminalFillAccountingAccepted(current, input, fill, input.status))
           throw new Error("ledger_final_accounting_unconfirmed");
         if (input.final_order_observation !== undefined) {
           const observation = input.final_order_observation;
+          // Reuse the terminal cost/evidence validator without changing the
+          // observed status saved below (filled receipts remain filled).
           const finalCost = ledgerFinalCancellationUsdc({
             mode: current.mode as LedgerMode, order_id: current.orderId,
-            status: nextStatus, attributes: {...(current.attributes as Record<string, unknown>),
-              ...(fill?.attributes ?? {}), final_order_observation: observation},
+            status: "canceled", attributes: {...(current.attributes as Record<string, unknown>),
+              ...(fill?.attributes ?? {}), final_order_observation: { ...observation, status: "canceled" }},
             executed_shares: Number(fill?.columns.shares ?? current.shares ?? 0),
           });
           if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill, "filled"))
             throw new Error("ledger_final_accounting_unconfirmed");
-          if (finalCost === null || (!authenticatedSameShares && regressesVerifiedCost(current, observation.filled_size_usdc)) ||
+          if (observation.status !== input.status || (input.status !== "filled" && input.status !== "canceled") ||
+              finalCost === null || (!authenticatedSameShares && regressesVerifiedCost(current, observation.filled_size_usdc)) ||
               (observation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0))
             throw new Error("ledger_final_accounting_unconfirmed");
         }

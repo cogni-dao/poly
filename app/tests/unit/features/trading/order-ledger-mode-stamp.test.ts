@@ -393,35 +393,45 @@ it("recovers canceled -> filled, then releases redeemed exposure exactly once", 
 	expect(reservation.state).toBe("released");
 });
 
-it.each([2.5, 2])(
-	"reconciler updateStatus accepts the same exact-order correction to %s USDC",
-	async (cost) => {
-		const { ledger, writes } = receiptWriter("live");
-		await ledger.updateStatus({
-			client_order_id: "client",
-			order_id: "venue-order",
-			status: "canceled",
-			total_shares: 5,
-			filled_size_usdc: cost,
-			fill_price: cost / 5,
-			realized_fill_source: "clob_associated_trades",
-			final_order_observation: {
-				source: "venue_get_order",
-				order_id: "venue-order",
-				status: "canceled",
-				filled_size_usdc: cost,
-				observed_at: "2026-12-11T00:00:00Z",
-				fill_evidence: "clob_associated_trades",
+for (const mode of ["live", "paper"] as const) {
+	for (const status of ["filled", "canceled"] as const) {
+		it.each([2.5, 2])(
+			`reconciler ${mode} ${status} accepts the same exact-order correction to %s USDC`,
+			async (cost) => {
+				const { ledger, writes } = receiptWriter(mode, "partial");
+				const source =
+					mode === "live" ? "clob_associated_trades" : "paper_order_receipt";
+				await ledger.updateStatus({
+					client_order_id: "client",
+					order_id: "venue-order",
+					status,
+					total_shares: 5,
+					filled_size_usdc: cost,
+					fill_price: cost / 5,
+					realized_fill_source: source,
+					final_order_observation: {
+						source: "venue_get_order",
+						order_id: "venue-order",
+						status,
+						filled_size_usdc: cost,
+						observed_at: "2026-12-11T00:00:00Z",
+						fill_evidence: source,
+					},
+				});
+				expect(writes).toHaveLength(1);
+				expect(writes[0]).toMatchObject({
+					status,
+					shares: "5",
+					price: String(cost / 5),
+				});
+				expect(savedAttributes(writes[0] ?? {})).toMatchObject({
+					filled_size_usdc: cost,
+					final_order_observation: { status },
+				});
 			},
-		});
-		expect(writes[0]).toMatchObject({
-			status: "canceled",
-			shares: "5",
-			price: String(cost / 5),
-		});
-		expect(savedAttributes(writes[0] ?? {}).filled_size_usdc).toBe(cost);
-	},
-);
+		);
+	}
+}
 
 it.each([
 	[
@@ -467,3 +477,60 @@ it.each([
 	).rejects.toThrow("ledger_final_accounting_unconfirmed");
 	expect(writes).toEqual([]);
 });
+
+for (const status of ["filled", "canceled"] as const) {
+	it.each([
+		"absent",
+		"wrong_status",
+		"wrong_source",
+		"wrong_evidence",
+		"empty_time",
+	] as const)(
+		`reconciler ${status} refuses correction with %s final evidence`,
+		async (kind) => {
+			const { ledger, writes } = receiptWriter("live", "partial");
+			const final = {
+				source: "venue_get_order" as const,
+				order_id: "venue-order",
+				status,
+				filled_size_usdc: 2,
+				observed_at: "2026-12-11T00:00:00Z",
+				fill_evidence: "clob_associated_trades" as const,
+			};
+			await expect(
+				ledger.updateStatus({
+					client_order_id: "client",
+					order_id: "venue-order",
+					status,
+					total_shares: 5,
+					filled_size_usdc: 2,
+					fill_price: 0.4,
+					realized_fill_source: "clob_associated_trades",
+					...(kind === "absent"
+						? {}
+						: {
+								final_order_observation: {
+									...final,
+									...(kind === "wrong_status"
+										? {
+												status:
+													status === "filled"
+														? ("canceled" as const)
+														: ("filled" as const),
+											}
+										: {}),
+									...(kind === "wrong_source"
+										? { source: "cancel_ack" as never }
+										: {}),
+									...(kind === "wrong_evidence"
+										? { fill_evidence: "paper_order_receipt" as const }
+										: {}),
+									...(kind === "empty_time" ? { observed_at: "" } : {}),
+								},
+							}),
+				}),
+			).rejects.toThrow("ledger_final_accounting_unconfirmed");
+			expect(writes).toEqual([]);
+		},
+	);
+}

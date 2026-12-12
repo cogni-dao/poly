@@ -290,37 +290,32 @@ export async function runReconcileOnce(
         if (!receipt || receipt.order_id !== row.order_id)
           throw new Error("order_identity_mismatch");
         syncedIds.push(row.client_order_id);
-				// A smaller cumulative verified cost contradicts the accepted trade set,
-				// even when the next receipt reports more shares. Keep it in recovery.
-				reconcileStage = "validate_cumulative_cost";
-				const priorCost = Number(row.attributes?.filled_size_usdc);
-				if (
-					(row.attributes?.realized_fill_source === "clob_associated_trades" ||
-            row.attributes?.realized_fill_source === "paper_order_receipt" ||
-            (row.mode === "paper" && row.attributes?.realized_fill_source === undefined &&
-              typeof row.attributes?.submitted_at === "string" && row.attributes.submitted_at.trim() !== "")) &&
-					Number.isFinite(priorCost) &&
-					priorCost > 0 &&
-					typeof receipt.filled_size_usdc === "number" &&
-					Number.isFinite(receipt.filled_size_usdc) &&
-					receipt.filled_size_usdc < priorCost
-				) {
-					throw new Error("verified_cumulative_cost_regression");
-				}
       reconcileStage = "prepare_status_update";
       const newStatus = mapReceiptStatus(receipt.status);
-				const finalObservation = finalCancellationObservation(
-					row,
-					receipt,
-					clock().toISOString(),
-				);
-      if (newStatus === "canceled" && !finalObservation)
+      // Both terminal outcomes carry exact-order cumulative evidence to the
+      // locked writer. Only unchanged shares permit a corrected verified cost.
+      const terminalEvidence = newStatus === "filled" || newStatus === "canceled"
+        ? finalCancellationObservation(row, { ...receipt, status: "canceled" }, clock().toISOString())
+        : undefined;
+      const finalObservation = terminalEvidence && (newStatus === "filled" || newStatus === "canceled")
+        ? { ...terminalEvidence, status: newStatus }
+        : undefined;
+      if ((newStatus === "canceled" && !finalObservation) ||
+          (newStatus === "filled" && (!finalObservation || finalObservation.filled_size_usdc <= 0)))
         throw new Error("final_accounting_unconfirmed");
-      if (newStatus === "filled") {
-        const execution = finalCancellationObservation(row, {...receipt, status: "canceled"}, clock().toISOString());
-        if (!execution || execution.filled_size_usdc <= 0)
-          throw new Error("final_accounting_unconfirmed");
-      }
+      reconcileStage = "validate_cumulative_cost";
+      const priorCost = Number(row.attributes?.filled_size_usdc);
+      const sameSharesCorrection = finalObservation !== undefined &&
+        finalObservation.filled_size_usdc > 0 && receipt.total_shares === row.executed_shares;
+      if (!sameSharesCorrection &&
+          (row.attributes?.realized_fill_source === "clob_associated_trades" ||
+           row.attributes?.realized_fill_source === "paper_order_receipt" ||
+           (row.mode === "paper" && row.attributes?.realized_fill_source === undefined &&
+            typeof row.attributes?.submitted_at === "string" && row.attributes.submitted_at.trim() !== "")) &&
+          Number.isFinite(priorCost) && priorCost > 0 &&
+          typeof receipt.filled_size_usdc === "number" && Number.isFinite(receipt.filled_size_usdc) &&
+          receipt.filled_size_usdc < priorCost)
+        throw new Error("verified_cumulative_cost_regression");
       const filledChanged =
         receipt.filled_size_usdc !== undefined &&
         receipt.filled_size_usdc !== ledgerExecutedUsdc(row);

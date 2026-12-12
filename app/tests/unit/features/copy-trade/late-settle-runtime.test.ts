@@ -3734,7 +3734,11 @@ describe("terminal authority regression controls", () => {
 						"decreasing",
 						"missing",
 						"incoherent",
-						"corrected_spend",
+						"corrected_spend_higher",
+						"corrected_spend_lower",
+						"increasing_lower_spend",
+						"wrong_identity",
+						"wrong_fill_source",
 						"zero",
 						"unknown",
 						"identical",
@@ -3755,25 +3759,34 @@ describe("terminal authority regression controls", () => {
 					realized_fill_source: "clob_associated_trades",
 				},
 			});
-			const accepted = kind === "identical" || kind === "increasing";
+			const accepted = [
+				"identical",
+				"increasing",
+				"corrected_spend_higher",
+				"corrected_spend_lower",
+			].includes(kind);
 			const shares =
 				kind === "zero"
 					? 0
 					: kind === "decreasing"
 						? 1
-						: kind === "increasing"
+						: kind === "increasing" || kind === "increasing_lower_spend"
 							? 3
 							: 2;
 			const cost =
 				kind === "zero" || kind === "unknown"
 					? 0
-					: kind === "identical"
-						? 0.98
-						: kind === "increasing"
-							? 1.47
-							: 0.99;
+					: kind === "corrected_spend_lower" ||
+							kind === "increasing_lower_spend"
+						? 0.97
+						: kind === "identical"
+							? 0.98
+							: kind === "increasing"
+								? 1.47
+								: 0.99;
 			const receipt: OrderReceipt = {
-				order_id: "boundary-order",
+				order_id:
+					kind === "wrong_identity" ? "another-order" : "boundary-order",
 				client_order_id: row.client_order_id,
 				status,
 				filled_size_usdc: cost,
@@ -3790,7 +3803,8 @@ describe("terminal authority regression controls", () => {
 						}),
 				submitted_at: new Date(NOW).toISOString(),
 				attributes: {
-					realizedFillSource: "clob_associated_trades",
+					realizedFillSource:
+						kind === "wrong_fill_source" ? "unknown" : "clob_associated_trades",
 					...(kind === "zero" ? { sizeMatched: "0" } : {}),
 				},
 			};
@@ -3835,6 +3849,57 @@ describe("terminal authority regression controls", () => {
 			expect(isLedgerRestingOrder(row)).toBe(!accepted);
 			if (!accepted)
 				expect(row.attributes?.final_order_observation).toBeUndefined();
+		},
+	);
+	it.each(["filled", "canceled"] as const)(
+		"rechecks cumulative shares inside the locked writer after a stale caller read: %s",
+		async (status) => {
+			const row = boundaryRow({
+				status: "partial",
+				executed_shares: 2,
+				attributes: {
+					size_usdc: 4.95,
+					filled_size_usdc: 0.98,
+					realized_fill_source: "clob_associated_trades",
+				},
+			});
+			await runReconcileOnce({
+				ledger: {
+					listOpenOrPending: async () => [row],
+					markReconcileAttempted: async () => {},
+					markSynced: async () => {},
+					updateStatus: async (
+						input: Parameters<
+							ReturnType<typeof productionLedger>["updateStatus"]
+						>[0],
+					) => {
+						// A newer accepted fill lands after getOrder but before FOR UPDATE.
+						Object.assign(row, { executed_shares: 3 });
+						row.attributes = { ...row.attributes, filled_size_usdc: 1.47 };
+						await productionLedger(row).updateStatus(input);
+					},
+				} as never,
+				getOrderForTenant: async () => ({
+					found: {
+						order_id: "boundary-order",
+						client_order_id: row.client_order_id,
+						status,
+						total_shares: 2,
+						filled_size_usdc: 0.97,
+						fill_price: 0.485,
+						submitted_at: new Date(NOW).toISOString(),
+						attributes: { realizedFillSource: "clob_associated_trades" },
+					},
+				}),
+				logger: logger() as never,
+				metrics: { incr() {} } as never,
+				notFoundGraceMs: 0,
+			});
+			expect(row.status).toBe("partial");
+			expect(row.executed_shares).toBe(3);
+			expect(row.attributes?.filled_size_usdc).toBe(1.47);
+			expect(row.attributes?.final_order_observation).toBeUndefined();
+			expect(ledgerCountedIntentUsdc(row)).toBe(4.95);
 		},
 	);
 	it("refuses an unaccounted filled update at the public writer", async () => {
