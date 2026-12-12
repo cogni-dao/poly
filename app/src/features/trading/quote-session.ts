@@ -1,0 +1,1539 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/trading/quote-session`
+ * Purpose: One serial quote session per market (task.1791071054). It turns an
+ *   injected decision (two-sided BUY quotes plus cancel directives) into ledger
+ *   rows and venue calls: cancel first, then replace, never two unresolved
+ *   orders on one side.
+ * Scope: Runtime orchestration behind injected ports (ledger, venue, decide,
+ *   clock, logger). Knows orders, intents, receipts and the ledger; it does not
+ *   know which algorithm decided or where facts come from (TRADING_IS_GENERIC).
+ * Invariants:
+ *   - SERIAL — one drain loop per session; wakes coalesce while it runs, and the
+ *     earliest unprocessed trigger stamp is kept for the latency sample.
+ *   - DECISION_BEFORE_ACTION — a changed decision row lands before any cancel
+ *     or placement of that evaluation; an unchanged plan writes no row.
+ *   - CANCEL_THEN_REPLACE — every cancel of an evaluation resolves (venue
+ *     cancel + ledger mark) before its first placement; a failed cancel stops
+ *     the evaluation in `cancel_pending`.
+ *   - ONE_UNRESOLVED_PER_SIDE — at most one owned order per (token, level).
+ *   - INSERT_BEFORE_PLACE — the pending ledger row commits before the venue call.
+ *   - FAIL_SAFE — a blocked decision or a failed evaluation cancels every owned
+ *     order; `stop()` cancels every owned order, including ledger-open rows of
+ *     this session's identity left by an earlier process.
+ *   - STOP_WINS — the stop flag is re-checked after the decision, the decision
+ *     row, the cancels and each pending-row insert; a stop during any of them
+ *     places nothing and leaves no unowned open row.
+ *   - OWN_ON_ACK — an acknowledged order is owned before its receipt write;
+ *     if that write fails the order is cancelled at the venue, or, when that
+ *     cancel fails, stays owned (resting until a price change, the refresh, a
+ *     block or stop) with its receipt write retried; never resting unowned.
+ *   - POST_ONLY — intents carry `placement: "limit"` and never `allow_taker`.
+ *   - CANCEL_IS_VENUE_TRUTH — a cancel the venue did not confirm (refused,
+ *     e.g. matched, or not found) reads the order before any terminal ledger
+ *     write; a filled order is written filled with its fill, never canceled.
+ *   - CANCEL_TIMING — every venue cancel logs one `poly.quote_session.cancel_timing`
+ *     line (task.1791071079): book frame to cancel ack (`frame_to_ack_ms`), with
+ *     the queue, decision, venue, order-read and ledger split, and `still_owned`
+ *     when the quote may still rest. Timing only; it changes no cancel and no
+ *     ledger write.
+ *   - OWN_FILLS_IMMEDIATE — a fill the session sees itself (cancel read,
+ *     place ack) reaches the next decision as `ownFills` at once; a fill
+ *     discovered by this evaluation's cancels re-plans before any placement.
+ * Side-effects: ledger writes, venue calls, logs, one resync timer.
+ * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
+ *   https://poly.cognidao.org/knowledge/poly-order-lifecycle
+ * @public
+ */
+
+import {
+	type CancelOrderOutcome,
+	clientOrderIdFor,
+	type GetOrderResult,
+	type LoggerPort,
+	type OrderIntent,
+	type OrderReceipt,
+} from "@cogni/poly-market-provider";
+
+import { EVENT_NAMES } from "@/shared/observability/events";
+
+import {
+	AlreadyRestingError,
+	type LedgerCancelReason,
+	type MarketExposureRow,
+	type OrderLedger,
+	type OrderLedgerAlgorithmInputSnapshot,
+	type OrderLedgerAlgorithmLineage,
+	type TenantContext,
+} from "./order-ledger.types";
+
+export type QuoteSessionState =
+	| "stopped"
+	| "synchronizing"
+	| "ready"
+	| "resting"
+	| "cancel_pending"
+	| "blocked";
+
+/** An owned order the venue acknowledged and the session believes rests. */
+export interface QuoteSessionOrder {
+	readonly clientOrderId: string;
+	readonly fillId: string;
+	readonly orderId: string;
+	readonly tokenId: string;
+	readonly level: number;
+	readonly limitPrice: number;
+	readonly shares: number;
+	readonly placedAtMs: number;
+}
+
+export interface QuoteTrigger {
+	readonly reason: string;
+	/** When the change that caused this wake was observed (ms epoch). */
+	readonly observedAtMs: number;
+}
+
+/**
+ * A fill the session saw itself, from a cancel's order read or a place ack.
+ * The ledger's exposure read lags fills by seconds; this is current.
+ */
+export interface QuoteSessionFill {
+	readonly clientOrderId: string;
+	readonly tokenId: string;
+	/** Cumulative filled shares of this order. */
+	readonly shares: number;
+	/** Cumulative filled cost of this order, USDC. */
+	readonly costUsdc: number;
+	readonly observedAtMs: number;
+	/** When the session's own ledger write of this fill committed; null until it does. */
+	readonly recordedAtMs: number | null;
+}
+
+export interface QuoteDecisionInput {
+	readonly nowMs: number;
+	readonly correlationId: string;
+	readonly trigger: QuoteTrigger;
+	readonly ownOrders: readonly QuoteSessionOrder[];
+	/** Fills the session saw itself in the last few minutes (OWN_FILLS_IMMEDIATE). */
+	readonly ownFills?: readonly QuoteSessionFill[];
+}
+
+export interface QuoteOrderIntent {
+	readonly tokenId: string;
+	readonly level: number;
+	readonly outcome: string;
+	readonly limitPrice: number;
+	readonly shares: number;
+	readonly sizeUsdc: number;
+}
+
+export interface QuoteCancelDirective {
+	readonly orderId: string;
+	readonly tokenId: string;
+	readonly reason: string;
+}
+
+export interface QuoteDecision {
+	readonly status: "ready" | "skipped" | "blocked";
+	readonly reason: string;
+	/** True when the plan wants resting quotes; false for a refusal or block. */
+	readonly quoting: boolean;
+	/** Plan identity: an equal signature writes no new decision row. */
+	readonly signature: string;
+	readonly orders: readonly QuoteOrderIntent[];
+	readonly cancellations: readonly QuoteCancelDirective[];
+	readonly lineage: OrderLedgerAlgorithmLineage;
+	readonly inputSnapshot: OrderLedgerAlgorithmInputSnapshot;
+	/** Decision-row intent body: plan, diagnostics, planner digest. */
+	readonly record: Record<string, unknown>;
+	/** Bid/ask spread of the first outcome in cents, when its book is known. */
+	readonly spreadCents?: number | null;
+	/**
+	 * Which input or guard decided, e.g. the stale fact and its age. Logged on
+	 * the quote/refusal line and the reason summary, cut to 160 characters.
+	 */
+	readonly detail?: string | null;
+}
+
+export interface QuoteVenuePort {
+	placeOrder(intent: OrderIntent): Promise<OrderReceipt>;
+	/** Cancel and report the venue's answer; a returned call is not a cancel. */
+	cancelOrder(orderId: string): Promise<CancelOrderOutcome>;
+	/** Authenticated order read, used when a cancel was not confirmed. */
+	getOrder(orderId: string): Promise<GetOrderResult>;
+}
+
+export interface QuoteSessionDeps {
+	readonly sessionId: string;
+	readonly tenant: TenantContext;
+	/** Ledger identity of this session's rows (`target_id` column). */
+	readonly targetId: string;
+	readonly marketId: string;
+	readonly conditionId: string;
+	readonly tokenIds: readonly string[];
+	readonly ledger: Pick<
+		OrderLedger,
+		"forTenant" | "markOrderId" | "markError" | "markCanceled" | "updateStatus"
+	>;
+	readonly venue: QuoteVenuePort;
+	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
+	readonly now: () => number;
+	readonly logger: LoggerPort;
+	/** Re-place an owned order older than this. Default 5 min (sweep skips < 10). */
+	readonly orderRefreshMs?: number;
+	/** Re-read owned open rows from the ledger this often. Default 15 s. */
+	readonly resyncMs?: number;
+	/** After a failed placement, leave that side unquoted this long. Default 5 s. */
+	readonly placeRetryMs?: number;
+	/** Keep an own fill in decision inputs this long. Default 2 min. */
+	readonly fillMemoryMs?: number;
+	readonly setInterval?: typeof globalThis.setInterval;
+	readonly clearInterval?: typeof globalThis.clearInterval;
+}
+
+export interface QuoteSessionHandle {
+	wake(trigger: QuoteTrigger): void;
+	state(): QuoteSessionState;
+	ownOrders(): readonly QuoteSessionOrder[];
+	/** Resolves once the drain is idle; for tests and orderly shutdown. */
+	idle(): Promise<void>;
+	stop(): Promise<void>;
+}
+
+export const QUOTE_SESSION_DEFAULTS = Object.freeze({
+	orderRefreshMs: 5 * 60_000,
+	resyncMs: 15_000,
+	placeRetryMs: 5_000,
+	/** Longer than the 15 s exposure refresh and the reconciler's 60 s tick. */
+	fillMemoryMs: 2 * 60_000,
+});
+
+/** Bound on a decision detail in logs. */
+const DETAIL_MAX_CHARS = 160;
+
+/** Venue order states that still rest on the book. */
+const RESTING_STATUSES = new Set(["open", "pending", "partial"]);
+
+function boundedDetail(detail: string | null | undefined): string | null {
+	if (detail === null || detail === undefined || detail.length === 0) {
+		return null;
+	}
+	return detail.slice(0, DETAIL_MAX_CHARS);
+}
+
+/**
+ * Overlay the session's own fills on a market-exposure read (OWN_FILLS_IMMEDIATE).
+ * A fill whose ledger write had not committed when the read started is not in
+ * the read, so its shares and cost are added to the own (target, token) row.
+ * A fill recorded before the read started is already counted. When the
+ * reconciler wrote a fill before the session saw it, it counts twice until the
+ * next read (at most 15 s); that errs toward the inventory cap. Pure.
+ */
+export function withSessionFills(
+	rows: readonly MarketExposureRow[],
+	fills: readonly QuoteSessionFill[],
+	targetId: string,
+	readStartedAtMs: number,
+): MarketExposureRow[] {
+	const out = rows.map((row) => ({ ...row }));
+	for (const fill of fills) {
+		if (fill.recordedAtMs !== null && fill.recordedAtMs <= readStartedAtMs) {
+			continue;
+		}
+		if (!(fill.shares > 0)) continue;
+		const row = out.find(
+			(candidate) =>
+				candidate.target_id === targetId && candidate.token_id === fill.tokenId,
+		);
+		if (row) {
+			row.executed_shares += fill.shares;
+			row.executed_usdc += fill.costUsdc;
+		} else {
+			out.push({
+				target_id: targetId,
+				algorithm_id: null,
+				token_id: fill.tokenId,
+				executed_shares: fill.shares,
+				executed_usdc: fill.costUsdc,
+				open_orders: 0,
+			});
+		}
+	}
+	return out;
+}
+
+/**
+ * Where a venue cancel came from (task.1791071079). `replace` and `blocked`
+ * cancel a quote the latest book frame made stale or unsafe; the
+ * cancel-latency read takes its samples from those two.
+ */
+export type QuoteCancelPath =
+	| "replace"
+	| "blocked"
+	| "refresh"
+	| "failure"
+	| "stop"
+	| "sync"
+	| "withdraw";
+
+/** What the `cancel_timing` line knows about the cancel's cause. */
+interface CancelContext {
+	readonly path: QuoteCancelPath;
+	/** The wake whose evaluation issued the cancel; null outside one. */
+	readonly trigger: QuoteTrigger | null;
+	/** Evaluation stages spent before the cancel; null when they did not run. */
+	readonly queueMs: number | null;
+	readonly decideMs: number | null;
+	readonly decisionWriteMs: number | null;
+}
+
+/** Time a cancel spent after the venue ack (ms); null when the call did not run. */
+interface CancelSpan {
+	readMs: number | null;
+	ledgerMs: number | null;
+}
+
+function outsideEvaluation(path: QuoteCancelPath): CancelContext {
+	return {
+		path,
+		trigger: null,
+		queueMs: null,
+		decideMs: null,
+		decisionWriteMs: null,
+	};
+}
+
+class CancelFailedError extends Error {
+	constructor(readonly orderId: string) {
+		super("quote cancel failed");
+		this.name = "CancelFailedError";
+	}
+}
+
+function errorCode(error: unknown): string {
+	if (error && typeof error === "object") {
+		const details = (error as { details?: { error_code?: unknown } }).details;
+		if (details && typeof details.error_code === "string") {
+			return details.error_code;
+		}
+		const name = (error as { name?: unknown }).name;
+		if (typeof name === "string" && name.length > 0) return name;
+	}
+	return "unknown";
+}
+
+export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
+	const log = deps.logger.child({
+		component: "quote-session",
+		session_id: deps.sessionId,
+		billing_account_id: deps.tenant.billing_account_id,
+		target_id: deps.targetId,
+		condition_id: deps.conditionId,
+	});
+	const tenantLedger = deps.ledger.forTenant(deps.tenant);
+	const refreshMs =
+		deps.orderRefreshMs ?? QUOTE_SESSION_DEFAULTS.orderRefreshMs;
+	const resyncMs = deps.resyncMs ?? QUOTE_SESSION_DEFAULTS.resyncMs;
+	const placeRetryMs = deps.placeRetryMs ?? QUOTE_SESSION_DEFAULTS.placeRetryMs;
+	const fillMemoryMs = deps.fillMemoryMs ?? QUOTE_SESSION_DEFAULTS.fillMemoryMs;
+	/** Own fills by client order id (OWN_FILLS_IMMEDIATE). */
+	const fills = new Map<string, QuoteSessionFill>();
+	/** A cancel in the current phase found a fill: re-plan before placing. */
+	let fillSeen = false;
+	/** Side key -> earliest retry time after a failed placement. */
+	const placeCooldown = new Map<string, number>();
+	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
+	const cancelInterval = deps.clearInterval ?? globalThis.clearInterval;
+
+	let state: QuoteSessionState = "synchronizing";
+	let owned: QuoteSessionOrder[] = [];
+	let pending: QuoteTrigger | null = null;
+	let draining: Promise<void> | null = null;
+	let needsSync = true;
+	let resyncDue = false;
+	let stopping = false;
+	let orderRevision = 0;
+	let evaluationSeq = 0;
+	let decisionSeq = 0;
+	let lastSignature: string | null = null;
+	let stopPromise: Promise<void> | null = null;
+	/** Decision reasons since the last summary line (refusals included). */
+	let reasonCounts: Record<string, number> = {};
+	/** First-outcome spreads seen since the last summary, bucketed in cents. */
+	let spreadCounts: Record<string, number> = {};
+	/** Latest detail per reason since the last summary (bounded by the reason set). */
+	let reasonDetails: Record<string, string> = {};
+	/** Wakes merged into the pending trigger since the last evaluation began. */
+	let coalescedWakes = 0;
+
+	function spreadBucket(cents: number | null | undefined): string {
+		if (cents === null || cents === undefined || !Number.isFinite(cents)) {
+			return "unknown";
+		}
+		if (cents <= 2 + 1e-9) return "le_2c";
+		if (cents <= 4 + 1e-9) return "le_4c";
+		if (cents <= 6 + 1e-9) return "le_6c";
+		if (cents <= 10 + 1e-9) return "le_10c";
+		return "gt_10c";
+	}
+
+	/** One bounded line per resync interval: how often each reason decided. */
+	function logReasonSummary(): void {
+		if (Object.keys(reasonCounts).length === 0) return;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "reason_summary",
+				reasons: reasonCounts,
+				...(Object.keys(reasonDetails).length > 0
+					? { reason_details: reasonDetails }
+					: {}),
+				spread_a_cents: spreadCounts,
+				evaluations: Object.values(reasonCounts).reduce((a, b) => a + b, 0),
+				state,
+				owned_orders: owned.length,
+			},
+			"quote session decision reasons since the last summary",
+		);
+		reasonCounts = {};
+		spreadCounts = {};
+		reasonDetails = {};
+	}
+
+	function setState(
+		next: QuoteSessionState,
+		fields: Record<string, unknown> = {},
+	) {
+		if (next === state) return;
+		const previous = state;
+		state = next;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "transition",
+				from: previous,
+				to: next,
+				owned_orders: owned.length,
+				...fields,
+			},
+			`quote session ${previous} -> ${next}`,
+		);
+	}
+
+	/** Remember an own fill from a venue receipt; true when it is new or grew. */
+	function noteFill(
+		target: { clientOrderId: string; tokenId: string },
+		receipt: OrderReceipt,
+		source: "cancel_read" | "place_ack",
+	): boolean {
+		const shares = receipt.total_shares ?? 0;
+		if (!(shares > 0) || target.tokenId.length === 0) return false;
+		const known = fills.get(target.clientOrderId);
+		if (known && known.shares >= shares) return false;
+		fills.set(target.clientOrderId, {
+			clientOrderId: target.clientOrderId,
+			tokenId: target.tokenId,
+			shares,
+			costUsdc: receipt.filled_size_usdc,
+			observedAtMs: deps.now(),
+			recordedAtMs: null,
+		});
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "own_fill",
+				source,
+				order_id: receipt.order_id,
+				token_id: target.tokenId,
+				filled_shares: shares,
+				filled_usdc: receipt.filled_size_usdc,
+				venue_status: receipt.status,
+			},
+			"quote session saw its own fill; the next plan counts it",
+		);
+		return true;
+	}
+
+	function markFillRecorded(clientOrderId: string): void {
+		const known = fills.get(clientOrderId);
+		if (known) fills.set(clientOrderId, { ...known, recordedAtMs: deps.now() });
+	}
+
+	interface CancelTarget {
+		readonly orderId: string;
+		readonly clientOrderId: string;
+		readonly tokenId: string;
+		/** Venue ack time of an owned quote; absent for ledger-only rows. */
+		readonly placedAtMs?: number;
+	}
+
+	/** The later of the trigger frame and the quote's own ack. */
+	function exposureStartMs(
+		trigger: QuoteTrigger,
+		target: CancelTarget,
+	): number {
+		return target.placedAtMs === undefined
+			? trigger.observedAtMs
+			: Math.max(trigger.observedAtMs, target.placedAtMs);
+	}
+
+	/** Cancels issued after this evaluation's decision (and its row) landed. */
+	function evaluationContext(
+		path: "replace" | "blocked",
+		trigger: QuoteTrigger,
+		timing: EvaluationTiming,
+	): CancelContext {
+		return {
+			path,
+			trigger,
+			queueMs: timing.queueMs,
+			decideMs: timing.decideMs,
+			decisionWriteMs: timing.decisionWriteMs,
+		};
+	}
+
+	/** Add the time `fn` takes to one field of the span, even when it throws. */
+	async function timed<T>(
+		span: CancelSpan,
+		key: keyof CancelSpan,
+		fn: () => Promise<T>,
+	): Promise<T> {
+		const startMs = deps.now();
+		try {
+			return await fn();
+		} finally {
+			span[key] = (span[key] ?? 0) + Math.max(0, deps.now() - startMs);
+		}
+	}
+
+	/**
+	 * CANCEL_TIMING (task.1791071079) — one line per venue cancel. A stale quote
+	 * is exposed until the venue ack, so `frame_to_ack_ms` (book frame to ack)
+	 * is the cancel latency; the ledger write after the ack only delays the
+	 * replacement. Logging never changes the cancel or its ledger writes.
+	 */
+	function logCancelTiming(input: {
+		readonly target: CancelTarget;
+		readonly reason: LedgerCancelReason;
+		readonly context: CancelContext;
+		readonly startMs: number;
+		readonly venueEndMs: number;
+		readonly ackMs: number | null;
+		readonly endMs: number;
+		readonly outcome: CancelOrderOutcome | null;
+		readonly span: CancelSpan;
+		readonly settled: boolean | null;
+		/**
+		 * The quote may still rest at the venue (the cancel failed); null when
+		 * the caller cannot tell yet.
+		 */
+		readonly mayRest: boolean | null;
+	}): void {
+		const { context, outcome, span, ackMs } = input;
+		// A log failure must never mask the cancel's own result or error.
+		try {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_CANCEL_TIMING,
+					path: context.path,
+					cancel_reason: input.reason,
+					trigger_reason: context.trigger?.reason ?? null,
+					// A wake merged into a later evaluation can predate the quote; the
+					// exposure starts when the quote rested, never before.
+					frame_to_ack_ms:
+						ackMs !== null && context.trigger
+							? Math.max(
+									0,
+									ackMs - exposureStartMs(context.trigger, input.target),
+								)
+							: null,
+					frame_clamped:
+						context.trigger !== null &&
+						input.target.placedAtMs !== undefined &&
+						input.target.placedAtMs > context.trigger.observedAtMs,
+					queue_ms: context.queueMs,
+					decide_ms: context.decideMs,
+					decision_write_ms: context.decisionWriteMs,
+					venue_ms: Math.max(0, input.venueEndMs - input.startMs),
+					order_read_ms: span.readMs,
+					ledger_ms: span.ledgerMs,
+					total_ms: Math.max(0, input.endMs - input.startMs),
+					venue_outcome: outcome?.status ?? "error",
+					confirmed: outcome?.status === "canceled",
+					settled: input.settled,
+					/** The quote may still rest: the read counts it as a failed cancel. */
+					still_owned: input.mayRest,
+					order_id: input.target.orderId,
+					token_id: input.target.tokenId,
+				},
+				"quote cancel timing",
+			);
+		} catch {
+			// Timing is observability only.
+		}
+	}
+
+	/**
+	 * CANCEL_IS_VENUE_TRUTH — cancel one order and write what the venue says
+	 * happened. Resolves once the order no longer rests (dropped from `owned`,
+	 * ledger written); throws `CancelFailedError` while it may still rest.
+	 * Logs one `cancel_timing` line whatever the result.
+	 */
+	async function cancelAndSettle(
+		target: CancelTarget,
+		reason: LedgerCancelReason,
+		context: CancelContext,
+	): Promise<void> {
+		const span: CancelSpan = { readMs: null, ledgerMs: null };
+		const startMs = deps.now();
+		let venueEndMs = startMs;
+		let ackMs: number | null = null;
+		let outcome: CancelOrderOutcome | null = null;
+		let settled = false;
+		let mayRest = false;
+		try {
+			try {
+				outcome = await deps.venue.cancelOrder(target.orderId);
+				ackMs = deps.now();
+				venueEndMs = ackMs;
+			} catch (error) {
+				venueEndMs = deps.now();
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "cancel_failed",
+						order_id: target.orderId,
+						token_id: target.tokenId,
+						errorCode: errorCode(error),
+					},
+					"quote cancel failed; order stays owned",
+				);
+				throw new CancelFailedError(target.orderId);
+			}
+			await settleCancel(target, reason, outcome, span);
+			settled = true;
+		} catch (error) {
+			// CancelFailedError is thrown exactly when the order may still rest;
+			// a ledger error after the venue let go of the order is not that.
+			mayRest = error instanceof CancelFailedError;
+			throw error;
+		} finally {
+			logCancelTiming({
+				target,
+				reason,
+				context,
+				startMs,
+				venueEndMs,
+				ackMs,
+				endMs: deps.now(),
+				outcome,
+				span,
+				settled,
+				mayRest,
+			});
+		}
+	}
+
+	async function settleCancel(
+		target: CancelTarget,
+		reason: LedgerCancelReason,
+		outcome: CancelOrderOutcome,
+		span: CancelSpan = { readMs: null, ledgerMs: null },
+	): Promise<void> {
+		const release = () => {
+			owned = owned.filter((row) => row.orderId !== target.orderId);
+		};
+		if (outcome.status === "canceled" || outcome.status === "unconfirmed") {
+			release();
+			await timed(span, "ledgerMs", () =>
+				deps.ledger.markCanceled({
+					client_order_id: target.clientOrderId,
+					reason,
+				}),
+			);
+			return;
+		}
+		// Refused (matched or already cancelled) or unknown to the venue: read
+		// the order before any terminal write (poly-order-lifecycle).
+		const venueReason =
+			outcome.status === "not_canceled" ? outcome.reason : null;
+		let read: GetOrderResult;
+		try {
+			read = await timed(span, "readMs", () =>
+				deps.venue.getOrder(target.orderId),
+			);
+		} catch (error) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "cancel_unresolved",
+					order_id: target.orderId,
+					token_id: target.tokenId,
+					venue_outcome: outcome.status,
+					not_canceled_reason: venueReason,
+					errorCode: errorCode(error),
+				},
+				"quote cancel not confirmed and the order read failed; order stays owned",
+			);
+			throw new CancelFailedError(target.orderId);
+		}
+		if (!("found" in read)) {
+			// Unknown to the venue at both calls: nothing rests. The reconciler
+			// re-reads canceled rows without a final observation.
+			release();
+			await timed(span, "ledgerMs", () =>
+				deps.ledger.markCanceled({
+					client_order_id: target.clientOrderId,
+					reason,
+				}),
+			);
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "cancel_settled",
+					order_id: target.orderId,
+					token_id: target.tokenId,
+					venue_outcome: outcome.status,
+					not_canceled_reason: venueReason,
+					venue_status: "not_found",
+				},
+				"quote cancel settled: the venue does not know the order",
+			);
+			return;
+		}
+		const receipt = read.found;
+		if (RESTING_STATUSES.has(receipt.status)) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "cancel_failed",
+					order_id: target.orderId,
+					token_id: target.tokenId,
+					venue_outcome: outcome.status,
+					not_canceled_reason: venueReason,
+					venue_status: receipt.status,
+					errorCode: "still_resting",
+				},
+				"quote cancel refused and the order still rests; order stays owned",
+			);
+			throw new CancelFailedError(target.orderId);
+		}
+		release();
+		if (noteFill(target, receipt, "cancel_read")) fillSeen = true;
+		const fillSource = receipt.attributes?.realizedFillSource;
+		await timed(span, "ledgerMs", () =>
+			deps.ledger.updateStatus({
+				client_order_id: target.clientOrderId,
+				order_id: target.orderId,
+				status: receipt.status,
+				filled_size_usdc: receipt.filled_size_usdc,
+				...(receipt.fill_price !== undefined
+					? { fill_price: receipt.fill_price }
+					: {}),
+				...(receipt.total_shares !== undefined
+					? { total_shares: receipt.total_shares }
+					: {}),
+				...(receipt.fees_usdc !== undefined
+					? { fees_usdc: receipt.fees_usdc }
+					: {}),
+				...(fillSource === "clob_associated_trades" ||
+				fillSource === "paper_order_receipt"
+					? { realized_fill_source: fillSource }
+					: {}),
+				reason,
+			}),
+		);
+		markFillRecorded(target.clientOrderId);
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "cancel_settled",
+				order_id: target.orderId,
+				token_id: target.tokenId,
+				venue_outcome: outcome.status,
+				not_canceled_reason: venueReason,
+				venue_status: receipt.status,
+				filled_shares: receipt.total_shares ?? 0,
+				filled_usdc: receipt.filled_size_usdc,
+			},
+			`quote cancel settled: the venue reports ${receipt.status}`,
+		);
+	}
+
+	async function cancelOne(
+		order: QuoteSessionOrder,
+		reason: LedgerCancelReason,
+		context: CancelContext,
+	): Promise<void> {
+		await cancelAndSettle(order, reason, context);
+	}
+
+	/** Best effort: cancel every owned order; failures stay owned and logged. */
+	async function cancelAll(
+		reason: LedgerCancelReason,
+		context: CancelContext,
+	): Promise<number> {
+		let failed = 0;
+		for (const order of [...owned]) {
+			try {
+				await cancelOne(order, reason, context);
+			} catch {
+				failed += 1;
+			}
+		}
+		return failed;
+	}
+
+	/** Open ledger rows of this session's identity, across its tokens. */
+	async function readOpenRows() {
+		const rows = [];
+		for (const tokenId of deps.tokenIds) {
+			rows.push(
+				...(await tenantLedger.findOpenForMarket({
+					target_id: deps.targetId,
+					market_id: deps.marketId,
+					token_id: tokenId,
+				})),
+			);
+		}
+		return rows;
+	}
+
+	/**
+	 * A fresh session owns nothing yet: every open row of this identity is an
+	 * orphan of an earlier process. Acknowledged ones are cancelled; unacked
+	 * pending rows cannot be cancelled and are marked error so the slot frees.
+	 */
+	async function synchronize(): Promise<void> {
+		setState("synchronizing");
+		const rows = await readOpenRows();
+		let cancelled = 0;
+		let unacked = 0;
+		for (const row of rows) {
+			if (row.order_id === null) {
+				await deps.ledger.markError({
+					client_order_id: row.client_order_id,
+					error: "quote_session_unacked_at_restart",
+				});
+				unacked += 1;
+				continue;
+			}
+			await cancelAndSettle(
+				{
+					orderId: row.order_id,
+					clientOrderId: row.client_order_id,
+					tokenId: row.token_id ?? "",
+				},
+				"quote_session_stopped",
+				outsideEvaluation("sync"),
+			);
+			cancelled += 1;
+		}
+		owned = [];
+		needsSync = false;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "synchronized",
+				orphans_cancelled: cancelled,
+				orphans_unacked: unacked,
+			},
+			"quote session synchronized with the ledger",
+		);
+		setState("ready");
+	}
+
+	/** Drop owned orders the ledger no longer shows open (filled or swept). */
+	async function resync(): Promise<void> {
+		resyncDue = false;
+		const open = new Set(
+			(await readOpenRows()).map((row) => row.client_order_id),
+		);
+		const before = owned.length;
+		owned = owned.filter((order) => open.has(order.clientOrderId));
+		if (owned.length !== before) {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "resynced",
+					dropped_orders: before - owned.length,
+				},
+				"quote session dropped orders the ledger no longer shows open",
+			);
+		}
+	}
+
+	/**
+	 * Per-evaluation stage timings (ms) carried onto every latency sample. They
+	 * exclude the aged-order refresh cancels and the 15 s ledger resync, which
+	 * run before the decision; `stage_queue_ms` absorbs waiting behind them.
+	 */
+	interface EvaluationTiming {
+		/** Trigger observed -> evaluation start: time spent queued behind earlier work. */
+		queueMs: number;
+		decideMs: number;
+		decisionWriteMs: number;
+		cancelMs: number;
+		/** The input snapshot is already persisted in this evaluation. */
+		snapshotPersisted: boolean;
+		/** Wakes coalesced into this evaluation's trigger (the queue holds one). */
+		coalescedWakes: number;
+	}
+
+	async function place(
+		order: QuoteOrderIntent,
+		decision: QuoteDecision,
+		trigger: QuoteTrigger,
+		nowMs: number,
+		timing: EvaluationTiming,
+	): Promise<void> {
+		orderRevision += 1;
+		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
+		const clientOrderId = clientOrderIdFor(
+			deps.tenant.billing_account_id,
+			deps.targetId,
+			fillId,
+		);
+		const intent: OrderIntent = {
+			provider: "polymarket",
+			market_id: deps.marketId,
+			outcome: order.outcome,
+			side: "BUY",
+			size_usdc: order.sizeUsdc,
+			limit_price: order.limitPrice,
+			client_order_id: clientOrderId,
+			attributes: {
+				token_id: order.tokenId,
+				condition_id: deps.conditionId,
+				placement: "limit",
+				orderType: "GTC",
+				quote_level: String(order.level),
+				...decision.lineage,
+			},
+		};
+		// The snapshot row is content-addressed: when this evaluation's decision
+		// row already wrote it, orders skip the insert-and-verify round trip.
+		const carrySnapshot = !timing.snapshotPersisted;
+		const insertStartMs = deps.now();
+		try {
+			await tenantLedger.insertPending({
+				target_id: deps.targetId,
+				fill_id: fillId,
+				observed_at: new Date(nowMs),
+				intent,
+				...(carrySnapshot ? { input_snapshot: decision.inputSnapshot } : {}),
+			});
+		} catch (error) {
+			if (error instanceof AlreadyRestingError) {
+				resyncDue = true;
+				placeCooldown.set(
+					`${order.tokenId}:${order.level}`,
+					deps.now() + placeRetryMs,
+				);
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "slot_occupied",
+						token_id: order.tokenId,
+						quote_level: order.level,
+					},
+					"quote slot already holds an open ledger row; resyncing",
+				);
+				return;
+			}
+			throw error;
+		}
+		if (stopping) {
+			// Stopped while the pending row was written: never dispatch, and never
+			// leave an unowned open row behind. The row carries proof it was not sent.
+			await deps.ledger.markError({
+				client_order_id: clientOrderId,
+				error: "quote_session_stopped_before_place",
+				non_execution_proof: {
+					source: "pre_dispatch_retirement",
+					reason: "quote_session_stopped",
+					observed_at: new Date(deps.now()).toISOString(),
+				},
+			});
+			return;
+		}
+		const sentAtMs = deps.now();
+		let receipt: OrderReceipt;
+		try {
+			receipt = await deps.venue.placeOrder(intent);
+		} catch (error) {
+			const code = errorCode(error);
+			placeCooldown.set(
+				`${order.tokenId}:${order.level}`,
+				deps.now() + placeRetryMs,
+			);
+			await deps.ledger.markError({
+				client_order_id: clientOrderId,
+				error: code,
+			});
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "place_failed",
+					token_id: order.tokenId,
+					quote_level: order.level,
+					limit_price: order.limitPrice,
+					shares: order.shares,
+					size_usdc: order.sizeUsdc,
+					errorCode: code,
+				},
+				"quote placement failed",
+			);
+			return;
+		}
+		// The order rests once the venue acknowledges it; the ledger receipt
+		// write below is bookkeeping, timed separately.
+		const venueAckMs = deps.now();
+		const rests =
+			typeof receipt.order_id === "string" &&
+			receipt.order_id.length > 0 &&
+			(receipt.status === "open" ||
+				receipt.status === "pending" ||
+				receipt.status === "partial");
+		// OWN_ON_ACK — the venue order is owned from its ack, before the receipt
+		// write, so a failed write can never leave a resting order nobody owns.
+		const ownedOrder: QuoteSessionOrder | null = rests
+			? {
+					clientOrderId,
+					fillId,
+					orderId: receipt.order_id,
+					tokenId: order.tokenId,
+					level: order.level,
+					limitPrice: order.limitPrice,
+					shares: order.shares,
+					placedAtMs: venueAckMs,
+				}
+			: null;
+		if (ownedOrder) owned.push(ownedOrder);
+		noteFill({ clientOrderId, tokenId: order.tokenId }, receipt, "place_ack");
+		try {
+			await deps.ledger.markOrderId({
+				client_order_id: clientOrderId,
+				receipt,
+			});
+		} catch (error) {
+			await withdrawUnrecorded(clientOrderId, receipt, ownedOrder, error);
+			return;
+		}
+		markFillRecorded(clientOrderId);
+		const recordedAtMs = deps.now();
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_LATENCY,
+				/** Book change observed -> venue acknowledged the resting order. */
+				latency_ms: venueAckMs - trigger.observedAtMs,
+				/** Book change observed -> the receipt is in the ledger. */
+				recorded_latency_ms: recordedAtMs - trigger.observedAtMs,
+				place_ms: venueAckMs - sentAtMs,
+				stage_queue_ms: timing.queueMs,
+				stage_decide_ms: timing.decideMs,
+				stage_decision_write_ms: timing.decisionWriteMs,
+				stage_cancel_ms: timing.cancelMs,
+				stage_insert_ms: sentAtMs - insertStartMs,
+				stage_venue_ms: venueAckMs - sentAtMs,
+				stage_mark_ms: recordedAtMs - venueAckMs,
+				coalesced_wakes: timing.coalescedWakes,
+				wake_waiting_at_ack: pending !== null,
+				trigger_reason: trigger.reason,
+				token_id: order.tokenId,
+				quote_level: order.level,
+				limit_price: order.limitPrice,
+				shares: order.shares,
+				venue_status: receipt.status,
+				rests,
+				correlation_id: decision.lineage.correlation_id,
+			},
+			"quote acknowledged by the venue",
+		);
+	}
+
+	/**
+	 * The venue accepted an order whose receipt could not be written: cancel it
+	 * at the venue, then try once more to put the order id and the cancel in
+	 * the ledger. If the venue cancel fails the order stays owned and rests
+	 * until a price change, the 5-minute refresh, a blocked plan or stop
+	 * cancels it; the receipt write is retried so its row carries the order id
+	 * (the sweep and the stop orphan pass need it). If the ledger stays
+	 * unreachable the row is left for the resync/sweep.
+	 */
+	async function withdrawUnrecorded(
+		clientOrderId: string,
+		receipt: OrderReceipt,
+		ownedOrder: QuoteSessionOrder | null,
+		error: unknown,
+	): Promise<void> {
+		log.error(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "receipt_write_failed",
+				order_id: receipt.order_id,
+				token_id: ownedOrder?.tokenId ?? null,
+				errorCode: errorCode(error),
+			},
+			"quote receipt write failed; withdrawing the venue order",
+		);
+		resyncDue = true;
+		let outcome: CancelOrderOutcome = { status: "unconfirmed" };
+		if (typeof receipt.order_id === "string" && receipt.order_id.length > 0) {
+			// The withdrawal's ledger work is receipt repair, not a cancel
+			// settle: its timing line carries the venue split only.
+			const withdrawTarget: CancelTarget = {
+				orderId: receipt.order_id,
+				clientOrderId,
+				tokenId: ownedOrder?.tokenId ?? "",
+			};
+			const startMs = deps.now();
+			const noSpan: CancelSpan = { readMs: null, ledgerMs: null };
+			try {
+				outcome = await deps.venue.cancelOrder(receipt.order_id);
+				const ackMs = deps.now();
+				logCancelTiming({
+					target: withdrawTarget,
+					reason: "quote_receipt_write_failed",
+					context: outsideEvaluation("withdraw"),
+					startMs,
+					venueEndMs: ackMs,
+					ackMs,
+					endMs: ackMs,
+					outcome,
+					span: noSpan,
+					settled: null,
+					// canceled/unconfirmed: off the book; otherwise the read below decides.
+					mayRest:
+						outcome.status === "canceled" || outcome.status === "unconfirmed"
+							? false
+							: null,
+				});
+			} catch (cancelError) {
+				const failedAtMs = deps.now();
+				logCancelTiming({
+					target: withdrawTarget,
+					reason: "quote_receipt_write_failed",
+					context: outsideEvaluation("withdraw"),
+					startMs,
+					venueEndMs: failedAtMs,
+					ackMs: null,
+					endMs: failedAtMs,
+					outcome: null,
+					span: noSpan,
+					settled: false,
+					mayRest: true,
+				});
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "receipt_write_failed_cancel_failed",
+						order_id: receipt.order_id,
+						errorCode: errorCode(cancelError),
+					},
+					"quote venue cancel failed after a receipt write failure; the order stays owned",
+				);
+				try {
+					await deps.ledger.markOrderId({
+						client_order_id: clientOrderId,
+						receipt,
+					});
+				} catch (retryError) {
+					log.error(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "receipt_write_retry_failed",
+							order_id: receipt.order_id,
+							errorCode: errorCode(retryError),
+						},
+						"quote receipt still unrecorded for an owned resting order; the row waits for resync",
+					);
+				}
+				return;
+			}
+		}
+		if (outcome.status !== "canceled" && outcome.status !== "unconfirmed") {
+			// CANCEL_IS_VENUE_TRUTH — the venue did not confirm the withdrawal:
+			// read the order and write what it reports (status and order id).
+			// While it may still rest it stays owned; resync retries the row.
+			try {
+				await settleCancel(
+					{
+						orderId: receipt.order_id,
+						clientOrderId,
+						tokenId: ownedOrder?.tokenId ?? "",
+					},
+					"quote_receipt_write_failed",
+					outcome,
+				);
+			} catch (settleError) {
+				if (settleError instanceof CancelFailedError) return;
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "receipt_write_retry_failed",
+						order_id: receipt.order_id,
+						errorCode: errorCode(settleError),
+					},
+					"quote receipt still unrecorded; the venue order no longer rests, the row waits for resync",
+				);
+			}
+			return;
+		}
+		if (ownedOrder) {
+			owned = owned.filter((row) => row.clientOrderId !== clientOrderId);
+		}
+		try {
+			await deps.ledger.markOrderId({
+				client_order_id: clientOrderId,
+				receipt,
+			});
+			await deps.ledger.markCanceled({
+				client_order_id: clientOrderId,
+				reason: "quote_receipt_write_failed",
+			});
+		} catch (retryError) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "receipt_write_retry_failed",
+					order_id: receipt.order_id,
+					errorCode: errorCode(retryError),
+				},
+				"quote receipt still unrecorded; the venue order is cancelled, the row waits for resync",
+			);
+		}
+	}
+
+	async function recordDecision(
+		decision: QuoteDecision,
+		nowMs: number,
+	): Promise<void> {
+		decisionSeq += 1;
+		await tenantLedger.recordDecision({
+			target_id: deps.targetId,
+			fill_id: `${deps.sessionId}:decision:${decisionSeq}`,
+			outcome: decision.orders.length > 0 ? "placed" : "skipped",
+			reason: decision.reason,
+			intent: {
+				market_id: deps.marketId,
+				condition_id: deps.conditionId,
+				session_id: deps.sessionId,
+				status: decision.status,
+				...decision.record,
+			},
+			receipt: null,
+			decided_at: new Date(nowMs),
+			lineage: decision.lineage,
+			input_snapshot: decision.inputSnapshot,
+		});
+		const quoting = decision.status !== "blocked" && decision.quoting;
+		log.info(
+			{
+				event: quoting
+					? EVENT_NAMES.POLY_QUOTE_SESSION_QUOTE
+					: EVENT_NAMES.POLY_QUOTE_SESSION_REFUSAL,
+				decision_status: decision.status,
+				reason: decision.reason,
+				detail: boundedDetail(decision.detail),
+				planned_orders: decision.orders.length,
+				planned_cancels: decision.cancellations.length,
+				quotes: decision.orders.map((order) => ({
+					token_id: order.tokenId,
+					quote_level: order.level,
+					limit_price: order.limitPrice,
+					shares: order.shares,
+				})),
+				...decision.lineage,
+			},
+			quoting ? "quote plan changed" : "quote plan refused",
+		);
+	}
+
+	async function evaluate(
+		trigger: QuoteTrigger,
+		mergedWakes: number,
+	): Promise<void> {
+		const startMs = deps.now();
+		const nowMs = startMs;
+		const timing: EvaluationTiming = {
+			queueMs: Math.max(0, startMs - trigger.observedAtMs),
+			decideMs: 0,
+			decisionWriteMs: 0,
+			cancelMs: 0,
+			snapshotPersisted: false,
+			coalescedWakes: mergedWakes,
+		};
+		// Re-place aged orders so a live session never reaches the sweep's age.
+		for (const order of [...owned]) {
+			if (nowMs - order.placedAtMs >= refreshMs) {
+				setState("cancel_pending");
+				await cancelOne(order, "quote_replaced", {
+					path: "refresh",
+					trigger,
+					queueMs: timing.queueMs,
+					decideMs: null,
+					decisionWriteMs: null,
+				});
+			}
+		}
+		for (const [key, fill] of fills) {
+			if (nowMs - fill.observedAtMs > fillMemoryMs) fills.delete(key);
+		}
+		evaluationSeq += 1;
+		const decideStartMs = deps.now();
+		const decision = await deps.decide({
+			nowMs,
+			correlationId: `${deps.sessionId}:${evaluationSeq}`,
+			trigger,
+			ownOrders: [...owned],
+			ownFills: [...fills.values()],
+		});
+		timing.decideMs = deps.now() - decideStartMs;
+		// STOP_WINS — a stop that lands during any await of an evaluation ends it
+		// before the next action; stopSession then cancels what is owned.
+		if (stopping) return;
+		reasonCounts[decision.reason] = (reasonCounts[decision.reason] ?? 0) + 1;
+		const detail = boundedDetail(decision.detail);
+		if (detail !== null) reasonDetails[decision.reason] = detail;
+		const bucket = spreadBucket(decision.spreadCents);
+		spreadCounts[bucket] = (spreadCounts[bucket] ?? 0) + 1;
+		if (decision.signature !== lastSignature) {
+			const writeStartMs = deps.now();
+			await recordDecision(decision, nowMs);
+			timing.decisionWriteMs = deps.now() - writeStartMs;
+			timing.snapshotPersisted = true;
+			lastSignature = decision.signature;
+			if (stopping) return;
+		}
+		if (decision.status === "blocked") {
+			const failed = await cancelAll(
+				"quote_facts_blocked",
+				evaluationContext("blocked", trigger, timing),
+			);
+			setState(failed > 0 ? "cancel_pending" : "blocked", {
+				reason: decision.reason,
+			});
+			return;
+		}
+		// CANCEL_THEN_REPLACE: every cancel settles before the first placement.
+		// Sides are independent, so each phase runs both sides at once. Two
+		// concurrent placements cannot jointly pass a spending cap: each pending
+		// row commits before its own authorizeIntent, and the cap windows count
+		// pending rows, so whichever side authorizes second sees both.
+		const cancels = decision.cancellations.flatMap((directive) => {
+			const order = owned.find((row) => row.orderId === directive.orderId);
+			return order ? [order] : [];
+		});
+		if (cancels.length > 0) {
+			setState("cancel_pending");
+			fillSeen = false;
+			const cancelStartMs = deps.now();
+			const settled = await Promise.allSettled(
+				cancels.map((order) =>
+					cancelOne(
+						order,
+						"quote_replaced",
+						evaluationContext("replace", trigger, timing),
+					),
+				),
+			);
+			timing.cancelMs = deps.now() - cancelStartMs;
+			const failed = settled.find((result) => result.status === "rejected");
+			if (failed && failed.status === "rejected") throw failed.reason;
+			if (stopping) return;
+			if (fillSeen) {
+				// OWN_FILLS_IMMEDIATE — this plan predates the fill a cancel just
+				// found; re-plan with it before placing. The re-plan keeps this
+				// trigger's stamp so its latency sample stays honest.
+				fillSeen = false;
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "replan_after_fill",
+						skipped_placements: decision.orders.length,
+					},
+					"quote cancel found a fill; re-planning before any placement",
+				);
+				if (pending === null || trigger.observedAtMs < pending.observedAtMs) {
+					pending = { reason: "own_fill", observedAtMs: trigger.observedAtMs };
+				}
+				setState(owned.length > 0 ? "resting" : "ready", {
+					reason: "own_fill",
+				});
+				return;
+			}
+		}
+		const sides = new Set<string>();
+		const placements = decision.orders.filter((order) => {
+			const side = `${order.tokenId}:${order.level}`;
+			if (sides.has(side)) return false;
+			sides.add(side);
+			if (
+				owned.some(
+					(row) => row.tokenId === order.tokenId && row.level === order.level,
+				)
+			) {
+				return false;
+			}
+			const coolingUntil = placeCooldown.get(`${order.tokenId}:${order.level}`);
+			return coolingUntil === undefined || nowMs >= coolingUntil;
+		});
+		const placed = await Promise.allSettled(
+			placements.map((order) => place(order, decision, trigger, nowMs, timing)),
+		);
+		const placeFailure = placed.find((result) => result.status === "rejected");
+		if (placeFailure && placeFailure.status === "rejected") {
+			throw placeFailure.reason;
+		}
+		setState(owned.length > 0 ? "resting" : "ready", {
+			reason: decision.reason,
+		});
+	}
+
+	function drain(): Promise<void> {
+		if (draining) return draining;
+		// SERIAL: yield once before the loop so `draining` is assigned before
+		// any evaluation code runs; a wake raised synchronously from inside an
+		// evaluation (e.g. a feed callback fired in the same tick) then joins
+		// this drain instead of starting a second one.
+		draining = (async () => {
+			await Promise.resolve();
+			while (pending && !stopping) {
+				const trigger = pending;
+				pending = null;
+				const mergedWakes = coalescedWakes;
+				coalescedWakes = 0;
+				try {
+					if (needsSync) await synchronize();
+					else if (resyncDue) await resync();
+					await evaluate(trigger, mergedWakes);
+				} catch (error) {
+					const cancelFailed = error instanceof CancelFailedError;
+					log.error(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "evaluation_failed",
+							errorCode: cancelFailed ? "cancel_failed" : errorCode(error),
+						},
+						"quote session evaluation failed; withdrawing owned orders",
+					);
+					if (!cancelFailed) {
+						await cancelAll("quote_facts_blocked", {
+							...outsideEvaluation("failure"),
+							trigger,
+						});
+					}
+					resyncDue = true;
+					setState(owned.length > 0 ? "cancel_pending" : "blocked");
+				}
+			}
+		})().finally(() => {
+			draining = null;
+			if (pending && !stopping) void drain();
+		});
+		return draining;
+	}
+
+	function wake(trigger: QuoteTrigger): void {
+		if (stopping) return;
+		// The queue holds at most one evaluation: a wake while one is pending
+		// merges into it, keeping the earliest stamp for honest latency.
+		if (pending !== null) coalescedWakes += 1;
+		pending =
+			pending === null || trigger.observedAtMs < pending.observedAtMs
+				? { reason: trigger.reason, observedAtMs: trigger.observedAtMs }
+				: pending;
+		void drain();
+	}
+
+	const resyncTimer = scheduleInterval(() => {
+		logReasonSummary();
+		resyncDue = true;
+		wake({ reason: "resync", observedAtMs: deps.now() });
+	}, resyncMs);
+	(resyncTimer as { unref?: () => void }).unref?.();
+
+	log.info(
+		{
+			event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+			phase: "start",
+			token_ids: deps.tokenIds,
+			order_refresh_ms: refreshMs,
+			resync_ms: resyncMs,
+		},
+		"quote session starting",
+	);
+	wake({ reason: "session_start", observedAtMs: deps.now() });
+
+	return {
+		wake,
+		state: () => state,
+		ownOrders: () => [...owned],
+		async idle() {
+			while (draining) await draining;
+		},
+		stop() {
+			stopPromise ??= stopSession();
+			return stopPromise;
+		},
+	};
+
+	async function stopSession(): Promise<void> {
+		stopping = true;
+		cancelInterval(resyncTimer);
+		pending = null;
+		while (draining) await draining;
+		logReasonSummary();
+		const failed = await cancelAll(
+			"quote_session_stopped",
+			outsideEvaluation("stop"),
+		);
+		let orphans = 0;
+		try {
+			for (const row of await readOpenRows()) {
+				// Only this session's rows: an old leader stopping late must never
+				// cancel the orders of the session that replaced it.
+				if (row.order_id === null) continue;
+				if (!row.fill_id?.startsWith(`${deps.sessionId}:`)) continue;
+				try {
+					await cancelAndSettle(
+						{
+							orderId: row.order_id,
+							clientOrderId: row.client_order_id,
+							tokenId: row.token_id ?? "",
+						},
+						"quote_session_stopped",
+						outsideEvaluation("stop"),
+					);
+					orphans += 1;
+				} catch (error) {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "stop_cancel_failed",
+							order_id: row.order_id,
+							errorCode: errorCode(error),
+						},
+						"quote session could not cancel an open row at stop; the resting sweep cancels it after 10 minutes",
+					);
+				}
+			}
+		} catch (error) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "stop_ledger_read_failed",
+					errorCode: errorCode(error),
+				},
+				"quote session could not re-read open rows at stop; the sweep is the backstop",
+			);
+		}
+		setState("stopped", {
+			cancel_failures: failed,
+			orphans_cancelled: orphans,
+		});
+	}
+}

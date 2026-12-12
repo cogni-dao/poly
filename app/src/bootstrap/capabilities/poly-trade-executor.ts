@@ -72,6 +72,7 @@
  */
 
 import type {
+  CancelOrderOutcome,
   GetOrderResult,
   LoggerPort,
   MarketConstraintPlacement,
@@ -93,6 +94,16 @@ import {
   type ClobExecutor,
   createClobExecutor,
 } from "@/features/trading/clob-executor";
+import {
+  type PlaceStageTimings,
+  type PlaceTimingOutcome,
+  placeTimingFields,
+  startEventLoopLagProbe,
+} from "@/features/trading/place-timing";
+import {
+  recordPlacementStage,
+  runInPlacementStage,
+} from "@/shared/observability/placement-stage";
 
 export {
   classifyClobCredentialRotationError,
@@ -104,6 +115,59 @@ export {
 const DEFAULT_CLOB_HOST = "https://clob.polymarket.com";
 const BUY_COLLATERAL_RESERVE_BPS = 1_000;
 const USDC_ATOMIC_SCALE = 1_000_000;
+
+/**
+ * bug.5129 — run one `placeIntent` inside the placement stage record (the ONE
+ * timing seam, `@/shared/observability/placement-stage`) and emit ONE
+ * `poly.trade.executor.place_timing` line with its stage split, whatever the
+ * outcome. Nested code (the authorize statement) adds its own stages to the same
+ * record. A `not_authorized` refusal (authorize, balance or allowance preflight)
+ * logs `denied` with its reason; any other throw logs `error`. The receipt and the
+ * thrown error pass through unchanged.
+ */
+export async function runTimedPlacement(
+  logger: Pick<Logger, "info">,
+  base: Record<string, unknown>,
+  intent: OrderIntent,
+  run: (stage: PlaceStageTimings) => Promise<OrderReceipt>,
+  now: () => number = Date.now
+): Promise<OrderReceipt> {
+  const stage: PlaceStageTimings = {};
+  const startedAtMs = now();
+  const lagProbe = startEventLoopLagProbe();
+  let outcome: PlaceTimingOutcome = "error";
+  let reason: string | undefined;
+  try {
+    const receipt = await runInPlacementStage(stage, () => run(stage));
+    outcome = "placed";
+    return receipt;
+  } catch (err) {
+    if (err instanceof PolyTradeExecutorError && err.code === "not_authorized") {
+      outcome = "denied";
+      reason = err.reason;
+    }
+    throw err;
+  } finally {
+    const eventLoopLagMaxMs = lagProbe.stop();
+    logger.info(
+      {
+        ...base,
+        client_order_id: intent.client_order_id,
+        intent_side: intent.side,
+        ...placeTimingFields({
+          intent,
+          stage,
+          startedAtMs,
+          endedAtMs: now(),
+          outcome,
+          reason,
+          eventLoopLagMaxMs,
+        }),
+      },
+      "poly-trade-executor: placement stage timing"
+    );
+  }
+}
 
 /** Conservative CLOB fee/rounding reserve; never resizes the algorithm intent. */
 export function requiredBuyCollateralAtomic(usdcAmount: number): bigint {
@@ -236,6 +300,13 @@ export interface PolyTradeExecutor {
    */
   cancelOrder: (orderId: string) => Promise<void>;
   /**
+   * `cancelOrder` that returns the venue's answer (task.1791071054): the live
+   * CLOB reports `canceled`, `not_canceled` (with its reason, e.g. matched)
+   * or `not_found`; the paper sidecar body names neither, so it reports
+   * `unconfirmed`. Same audit log as `cancelOrder`.
+   */
+  cancelOrderWithOutcome: (orderId: string) => Promise<CancelOrderOutcome>;
+  /**
    * Market-constraints fetch — returns market floors + tick for a token id. Used
    * by the mirror pipeline to pre-flight sizing against the market's share
    * minimum and normalize limit prices. Raw passthrough to
@@ -262,6 +333,35 @@ export interface PolyTradeExecutor {
   getPositionShareBalance: (tokenId: string) => Promise<number>;
   /** The tenant's current EOA address (used for profile URLs + position queries). */
   readonly funderAddress: `0x${string}`;
+  /**
+   * bug.5129 — pre-warm the token's placement metadata and the account's
+   * collateral read so a later `placeIntent` skips cold reads. Never throws.
+   * Absent on venues with nothing to warm.
+   */
+  readonly warmMarket?: (tokenId: string) => Promise<void>;
+}
+
+/**
+ * Wrap an account so each EIP-712 signature adds its duration to the open
+ * placement stage record (`@/shared/observability/placement-stage`, bug.5129).
+ */
+function withSignTiming<T>(account: T): T {
+  const base = account as unknown as {
+    signTypedData?: (args: unknown) => Promise<unknown>;
+  };
+  if (!base || typeof base.signTypedData !== "function") return account;
+  const original = base.signTypedData.bind(base);
+  const wrapped = Object.create(base) as typeof base;
+  wrapped.signTypedData = async (args: unknown) => {
+    const started = Date.now();
+    try {
+      return await original(args);
+    } finally {
+      recordPlacementStage("sign_ms", Date.now() - started);
+      recordPlacementStage("sign_count", 1);
+    }
+  };
+  return wrapped as unknown as T;
 }
 
 /**
@@ -575,7 +675,7 @@ async function buildExecutor(
   ]);
 
   // biome-ignore lint/suspicious/noExplicitAny: cross-peerDep viem type drift
-  const accountAny: any = resolved.account;
+  const accountAny: any = withSignTiming(resolved.account);
   const walletClient = createWalletClient({
     account: accountAny,
     chain: polygon,
@@ -651,13 +751,63 @@ async function buildExecutor(
     metrics: deps.metrics,
   });
 
-  const authorizedPlace = async (
-    intent: OrderIntent
+  // bug.5129 — ONE timing seam (`@/shared/observability/placement-stage`):
+  // `runTimedPlacement` opens the stage record and logs
+  // `poly.trade.executor.place_timing`; nested code (authorize statement, the
+  // signer wrapper) records into the same record. Every live receipt also carries
+  // `receipt.attributes.stage_ms` for the late-settle placed line.
+  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> =>
+    runTimedPlacement(
+      deps.logger,
+      { billing_account_id: billingAccountId, execution_mode: "live" },
+      intent,
+      async (stage) => {
+        const started = Date.now();
+        const receipt = await authorizedPlaceStaged(intent, stage);
+        const adapterStages =
+          (receipt.attributes?.stage_ms as Record<string, number> | undefined) ??
+          {};
+        for (const [key, value] of Object.entries(adapterStages)) {
+          if (stage[key] === undefined) stage[key] = value;
+        }
+        if (stage.sdk_ms !== undefined && stage.sign_ms !== undefined) {
+          stage.sdk_non_sign_ms = stage.sdk_ms - stage.sign_ms;
+        }
+        return {
+          ...receipt,
+          attributes: {
+            ...(receipt.attributes ?? {}),
+            stage_ms: { ...stage, executor_total_ms: Date.now() - started },
+          },
+        };
+      }
+    );
+
+  const assertDispatchEligible = (intent: OrderIntent): void => {
+    const reason = intent.dispatch_signal?.aborted
+      ? "dispatch_aborted"
+      : intent.dispatch_deadline_at_ms !== undefined &&
+          (!Number.isFinite(intent.dispatch_deadline_at_ms) ||
+            Date.now() >= intent.dispatch_deadline_at_ms)
+        ? "dispatch_deadline_exceeded"
+        : null;
+    if (reason) throw new PolyTradeExecutorError(
+      "not_authorized", `Order was not dispatched: ${reason}`, reason
+    );
+  };
+
+  const authorizedPlaceStaged = async (
+    intent: OrderIntent,
+    stage: PlaceStageTimings
   ): Promise<OrderReceipt> => {
+    assertDispatchEligible(intent);
+    const authorizeStartedAt = Date.now();
     const authz = await walletPort.authorizeIntent(
       billingAccountId,
       toOrderIntentSummary(intent)
     );
+    stage.authorize_ms = Date.now() - authorizeStartedAt;
+    assertDispatchEligible(intent);
     if (!authz.ok) {
       deps.metrics.incr("poly_authorize_denied_total", {
         reason: authz.reason,
@@ -684,7 +834,10 @@ async function buildExecutor(
           ? intent.attributes.token_id
           : "";
       const requiredAtomic = requiredBuyCollateralAtomic(intent.size_usdc);
+      const collateralStartedAt = Date.now();
       const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
+      stage.collateral_ms = Date.now() - collateralStartedAt;
+      assertDispatchEligible(intent);
       const preflightFailure = evaluateClobCollateralPreflight({
         requiredAtomic,
         balanceAtomic: collateral.balanceAtomic,
@@ -748,7 +901,12 @@ async function buildExecutor(
       },
       "poly-trade-executor: authorized → placeOrder"
     );
-    return livePlace(intent);
+    const venueStartedAt = Date.now();
+    try {
+      return await livePlace(intent);
+    } finally {
+      stage.venue_ms = Date.now() - venueStartedAt;
+    }
   };
 
   // At this point `resolved` has been null-checked at top of `buildExecutor`;
@@ -914,7 +1072,9 @@ async function buildExecutor(
     });
   }
 
-  async function cancelOrder(orderId: string): Promise<void> {
+  async function cancelOrderWithOutcome(
+    orderId: string
+  ): Promise<CancelOrderOutcome> {
     deps.logger.info(
       {
         event: "poly.mirror.cancel.tenant",
@@ -924,7 +1084,11 @@ async function buildExecutor(
       },
       "poly-trade-executor: cancelOrder (tenant-scoped)"
     );
-    await adapter.cancelOrder(orderId);
+    return adapter.cancelOrderWithOutcome(orderId);
+  }
+
+  async function cancelOrder(orderId: string): Promise<void> {
+    await cancelOrderWithOutcome(orderId);
   }
 
   async function getOrder(orderId: string): Promise<GetOrderResult> {
@@ -953,11 +1117,13 @@ async function buildExecutor(
     listPositions: () => dataApiClient.listAllUserPositions(funderAddress),
     getOrder,
     cancelOrder,
+    cancelOrderWithOutcome,
     getMarketConstraints: adapter.getMarketConstraints.bind(adapter),
     listOpenOrders: async () =>
       (await adapter.listOpenOrders()).map(mapOpenOrderSummary),
     getPositionShareBalance,
     funderAddress,
+    warmMarket: (tokenId: string) => adapter.warmMarketMetadata(tokenId),
   };
 
   return { executor, funderAddress };
@@ -1094,17 +1260,28 @@ async function buildPaperOnlyExecutor(
     metrics: deps.metrics,
   });
 
-  const authorizedPlace = async (
-    intent: OrderIntent
+  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> =>
+    runTimedPlacement(
+      deps.logger,
+      { billing_account_id: billingAccountId, execution_mode: "paper" },
+      intent,
+      (stage) => paperPlaceStaged(intent, stage)
+    );
+
+  const paperPlaceStaged = async (
+    intent: OrderIntent,
+    stage: PlaceStageTimings
   ): Promise<OrderReceipt> => {
     // AUTHORIZED_PLACE_ONLY applies to paper exactly as it does to live: the
     // grant row, its scopes, and its per-order / daily / hourly caps decide.
     // Read fresh on every call, so a revoke that lands after this executor was
     // cached still denies (CACHE_INVALIDATED_BY_AUTHORIZE).
+    const authorizeStartedAt = Date.now();
     const authz = await paperVenue.authorizeIntent(
       billingAccountId,
       toOrderIntentSummary(intent)
     );
+    stage.authorize_ms = Date.now() - authorizeStartedAt;
     if (!authz.ok) {
       deps.metrics.incr("poly_authorize_denied_total", {
         reason: authz.reason,
@@ -1140,7 +1317,12 @@ async function buildPaperOnlyExecutor(
       "poly-trade-executor (paper): authorized → placeOrder"
     );
     deps.paperAbortSignal?.throwIfAborted();
-    return paperPlace(intent);
+    const venueStartedAt = Date.now();
+    try {
+      return await paperPlace(intent);
+    } finally {
+      stage.venue_ms = Date.now() - venueStartedAt;
+    }
   };
 
   const paperPositions = deps.paperPositions;
@@ -1234,6 +1416,11 @@ async function buildPaperOnlyExecutor(
       ),
     getOrder: paperAdapter.getOrder.bind(paperAdapter),
     cancelOrder: paperAdapter.cancelOrder.bind(paperAdapter),
+    // The sidecar's cancel body names no id lists; never claim more than that.
+    cancelOrderWithOutcome: async (orderId: string) => {
+      await paperAdapter.cancelOrder(orderId);
+      return { status: "unconfirmed" } as const;
+    },
     getMarketConstraints: adapter.getMarketConstraints.bind(adapter),
     listOpenOrders: async () =>
       (await paperAdapter.listOpenOrders()).map(mapOpenOrderSummary),

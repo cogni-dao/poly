@@ -58,11 +58,11 @@ import type {
 } from "@cogni/poly-market-provider";
 
 import {
+  finalCancellationObservation,
   type LedgerRow,
   type LedgerStatus,
   ledgerExecutedUsdc,
   type OrderLedger,
-	type UpdateStatusInput,
 } from "@/features/trading";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -202,55 +202,6 @@ function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
   return undefined;
 }
 
-/** A local cancellation acknowledgement is insufficient: use the exact
- * authenticated order's final cumulative observation, with explicit evidence. */
-function finalCancellationObservation(
-	row: LedgerRow,
-	receipt: OrderReceipt,
-	observedAt: string,
-): UpdateStatusInput["final_order_observation"] {
-	if (receipt.status !== "canceled" || receipt.order_id !== row.order_id)
-		return undefined;
-	const cost = receipt.filled_size_usdc;
-	if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0)
-		return undefined;
-	const matched = receipt.attributes?.sizeMatched;
-	const explicitZero =
-		(typeof matched === "number" ||
-			(typeof matched === "string" && matched.trim() !== "")) &&
-		Number.isFinite(Number(matched)) &&
-		Number(matched) === 0;
-	const shares = receipt.total_shares;
-	const price = receipt.fill_price;
-	const coherentFill =
-		typeof shares === "number" &&
-		Number.isFinite(shares) &&
-		shares > 0 &&
-		typeof price === "number" &&
-		Number.isFinite(price) &&
-		price > 0 &&
-		cost > 0 &&
-		Math.abs(shares * price - cost) <= Math.max(0.000001, cost * 0.000001);
-	const evidence =
-		receiptFillSource(row, receipt) === "paper_order_receipt" && (cost === 0 || coherentFill)
-			? ("paper_order_receipt" as const)
-			: cost === 0 && explicitZero
-				? ("explicit_zero_size_matched" as const)
-				: coherentFill &&
-						receipt.attributes?.realizedFillSource === "clob_associated_trades"
-					? ("clob_associated_trades" as const)
-					: undefined;
-	if (!evidence) return undefined;
-	return {
-		source: "venue_get_order",
-		order_id: receipt.order_id,
-		status: "canceled",
-		filled_size_usdc: cost,
-		observed_at: observedAt,
-		fill_evidence: evidence,
-	};
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Pure tick — exported for unit tests; job shim wraps it in setInterval.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -363,6 +314,13 @@ export async function runReconcileOnce(
 					receipt,
 					clock().toISOString(),
 				);
+      if (newStatus === "canceled" && !finalObservation)
+        throw new Error("final_accounting_unconfirmed");
+      if (newStatus === "filled") {
+        const execution = finalCancellationObservation(row, {...receipt, status: "canceled"}, clock().toISOString());
+        if (!execution || execution.filled_size_usdc <= 0)
+          throw new Error("final_accounting_unconfirmed");
+      }
       const filledChanged =
         receipt.filled_size_usdc !== undefined &&
         receipt.filled_size_usdc !== ledgerExecutedUsdc(row);

@@ -36,6 +36,17 @@ import {
 	type LateSettlePlan,
 	planLateSettle,
 } from "./late-settle/plan";
+import {
+	joinMarketMakerInput,
+	MARKET_MAKER_INPUT_CONTRACT_V1,
+	splitMarketMakerInput,
+} from "./market-maker/input-split";
+import {
+	type MarketMakerConfig,
+	type MarketMakerInput,
+	type MarketMakerPlan,
+	planTwoSidedQuotes,
+} from "./market-maker/plan";
 import { planMirrorFromFill } from "./plan-mirror";
 import { planPositionGapBook } from "./position-gap-v3/batch-plan";
 import {
@@ -62,9 +73,21 @@ export const POLY_ALGORITHM_IDS = [
 	"poly.copy-mirror.position-gap",
 	// Target-free family (task.1791071059): no target wallet, no fill trigger.
 	"poly.late-settle",
+	// Independent (target-free) family, task.1791071054: two-sided post-only quotes.
+	"poly.market-maker.two-sided",
 ] as const;
 
 export type PolyAlgorithmId = (typeof POLY_ALGORITHM_IDS)[number];
+
+/**
+ * Registered native trigger kinds (poly-algorithm-contract §Required input
+ * envelope). `book_change` fires on a book frame for either outcome token, an
+ * owned order's fill or cancel, or a game-state change.
+ */
+export type AlgorithmTriggerKind =
+	| "target_fill"
+	| "portfolio_reconcile"
+	| "book_change";
 
 export const AlgorithmLineageSchema = z
 	.object({
@@ -136,6 +159,8 @@ export interface AlgorithmDefinition<TInput, TConfig> {
 	readonly codeVersion: string;
 	readonly inputContractVersion: string;
 	readonly configSchemaVersion: string;
+	/** Native trigger; set by families registered after the trigger list existed. */
+	readonly nativeTrigger?: AlgorithmTriggerKind;
 	parseInput(value: unknown): ParseResult<TInput>;
 	parseConfig(value: unknown): ParseResult<TConfig>;
 	decide(input: TInput, config: TConfig): CanonicalAlgorithmDecision;
@@ -380,7 +405,9 @@ const fillConfigParser = schemaParser(FillAlgorithmConfigSchema);
 function fillDefinition(
 	algorithmId: Exclude<
 		PolyAlgorithmId,
-		"poly.copy-mirror.position-gap" | "poly.late-settle"
+		| "poly.copy-mirror.position-gap"
+		| "poly.late-settle"
+		| "poly.market-maker.two-sided"
 	>,
 	codeVersion: string,
 ): AlgorithmDefinition<FillAlgorithmInput, FillAlgorithmConfig> {
@@ -430,19 +457,20 @@ export type LateSettleAlgorithmInput = LateSettleInput;
 
 const LateSettleConfigSchema = z
 	.object({
-		askMin: z.number().gt(0).lt(1),
-		askMax: z.number().gt(0).lt(1),
+		// MAKER_ONLY: never 0.999 or above.
+		levels: z.array(z.number().gt(0).lt(0.999)).min(1).max(5),
 		marginPerShare: z.number().nonnegative(),
 		perMarketFraction: z.number().gt(0).max(1),
 		allocatedCashUsdc: z.number().nonnegative(),
 		resultMaxAgeSec: z.number().positive(),
 		bookMaxAgeSec: z.number().positive(),
-		tailStopRate: z.number().min(0).lt(1).nullable(),
+		maxFinalAgeSec: z.number().positive(),
+		tailStopRate: z.number().min(0).lt(1),
+		pricingLossRate: z.number().min(0).lt(1),
 		forecastResolutionHours: z.number().positive(),
 		forecastProvenance: z.string().min(1),
 	})
-	.strict()
-	.refine((c) => c.askMin <= c.askMax);
+	.strict();
 
 const finiteNumber = z.number().finite();
 const nullableFinite = finiteNumber.nullable();
@@ -465,6 +493,14 @@ const LateSettleResultFactSchema = z
 const LateSettleInputSchema = z
 	.object({
 		nowMs: finiteNumber,
+		committedCashUsdc: finiteNumber.nonnegative(),
+		tailHistory: z
+			.object({
+				entered: z.number().int().nonnegative(),
+				toZero: z.number().int().nonnegative(),
+			})
+			.strict()
+			.nullable(),
 		candidates: z.array(
 			z
 				.object({
@@ -474,12 +510,13 @@ const LateSettleInputSchema = z
 					winningTokenId: z.string(),
 					losingTokenId: z.string(),
 					bestAsk: nullableFinite,
-					opportunityDepthShares: nullableFinite,
 					tickSize: nullableFinite,
 					minOrderShares: nullableFinite,
 					makerFeePerShare: nullableFinite,
 					bookObservedAtMs: nullableFinite,
 					resultFact: LateSettleResultFactSchema.nullable(),
+					placedLevels: z.array(finiteNumber),
+					heldCostUsdc: finiteNumber.nonnegative(),
 				})
 				.strict(),
 		),
@@ -494,13 +531,12 @@ function lateSettleDecision(
 	input: LateSettleAlgorithmInput,
 	config: LateSettleConfig,
 ): CanonicalAlgorithmDecision {
-	const plan: LateSettlePlan = planLateSettle({
-		nowMs: input.nowMs,
-		candidates: input.candidates,
-		config,
-	});
+	const plan: LateSettlePlan = planLateSettle({ input, config });
 	const orders: CanonicalAlgorithmOrder[] = plan.rows.flatMap((row) =>
-		row.reason === "allocated" && row.allocation && row.limit !== null
+		row.reason === "allocated" &&
+		row.level !== null &&
+		row.shares !== null &&
+		row.notionalUsdc !== null
 			? [
 					{
 						market_id: `prediction-market:polymarket:${row.conditionId}`,
@@ -508,9 +544,9 @@ function lateSettleDecision(
 						token_id: row.tokenId,
 						outcome: null,
 						side: "BUY" as const,
-						size_usdc: row.allocation.notionalUsdc,
-						shares: row.allocation.shares,
-						limit_price: row.limit,
+						size_usdc: row.notionalUsdc,
+						shares: row.shares,
+						limit_price: row.level,
 						position_branch: "late_settle",
 					},
 				]
@@ -535,17 +571,106 @@ const lateSettleDefinition: AlgorithmDefinition<
 	LateSettleConfig
 > = Object.freeze({
 	algorithmId: "poly.late-settle",
-	codeVersion: "late-settle/plan-v1",
+	codeVersion: "late-settle/ladder-v4",
 	inputContractVersion: LATE_SETTLE_INPUT_CONTRACT_V1,
-	configSchemaVersion: "late-settle-config-v1",
+	configSchemaVersion: "late-settle-config-v2",
 	parseInput: lateSettleInputParser,
-	parseConfig: schemaParser(LateSettleConfigSchema as z.ZodType<LateSettleConfig>),
+	parseConfig: schemaParser(
+		LateSettleConfigSchema as z.ZodType<LateSettleConfig>,
+	),
 	decide: lateSettleDecision,
 	splitInput: splitLateSettleInput,
 	joinInput(facts: unknown, runFacts: unknown) {
 		return joinLateSettleInput(
 			facts as Parameters<typeof joinLateSettleInput>[0],
 			runFacts as Parameters<typeof joinLateSettleInput>[1],
+		);
+	},
+});
+
+const MarketMakerConfigSchema = z
+	.object({
+		pairSum: z.number().gt(0).lt(2),
+		levels: z.literal(1),
+		sizeShares: z.number().positive(),
+		maxSpreadCents: z.number().positive(),
+		inventoryCapShares: z.number().positive(),
+		marketCapUsd: z.number().positive(),
+		// Engine version 1 (task.1791071074): the realized-leg cap; false = version 0.
+		realizedLegCap: z.boolean(),
+	})
+	.strict();
+
+function marketMakerInputParser(value: unknown): ParseResult<MarketMakerInput> {
+	if (!value || typeof value !== "object") return { success: false };
+	const candidate = value as Partial<MarketMakerInput>;
+	if (
+		typeof candidate.nowMs !== "number" ||
+		!Number.isFinite(candidate.nowMs) ||
+		typeof candidate.conditionId !== "string" ||
+		!Array.isArray(candidate.tokens) ||
+		!Array.isArray(candidate.ownOrders)
+	) {
+		return { success: false };
+	}
+	return { success: true, data: value as MarketMakerInput };
+}
+
+function marketMakerDecision(
+	input: MarketMakerInput,
+	config: MarketMakerConfig,
+): CanonicalAlgorithmDecision {
+	const plan: MarketMakerPlan = planTwoSidedQuotes(input, config);
+	const marketId = `prediction-market:polymarket:${input.conditionId}`;
+	return {
+		status:
+			plan.status === "blocked"
+				? "blocked"
+				: plan.intents.length > 0 || plan.cancels.length > 0
+					? "ready"
+					: "skipped",
+		reason: plan.reason,
+		orders: plan.intents.map((quote) => ({
+			market_id: marketId,
+			condition_id: input.conditionId,
+			token_id: quote.tokenId,
+			outcome: quote.outcome,
+			side: "BUY" as const,
+			size_usdc: quote.sizeUsdc,
+			shares: quote.shares,
+			limit_price: quote.limitPrice,
+			position_branch: "market_maker",
+		})),
+		cancellations: plan.cancels.map((cancel) => ({
+			order_id: cancel.orderId,
+			reason: cancel.reason,
+			condition_id: input.conditionId,
+			token_id: cancel.tokenId,
+		})),
+		diagnostics: { source_plan: plan },
+	};
+}
+
+const marketMakerDefinition: AlgorithmDefinition<
+	MarketMakerInput,
+	MarketMakerConfig
+> = Object.freeze({
+	algorithmId: "poly.market-maker.two-sided",
+	// Engine version 1: the realized-leg cap (market-maker-pricing-engine §Versions).
+	codeVersion: "market-maker/two-sided-v1",
+	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V1,
+	configSchemaVersion: "market-maker-config-v3",
+	nativeTrigger: "book_change",
+	parseInput: marketMakerInputParser,
+	parseConfig: schemaParser(
+		MarketMakerConfigSchema as z.ZodType<MarketMakerConfig>,
+	),
+	decide: marketMakerDecision,
+	splitInput: splitMarketMakerInput,
+	joinInput(facts: unknown, runFacts: unknown) {
+		return joinMarketMakerInput(
+			facts as Parameters<typeof joinMarketMakerInput>[0],
+			runFacts as Parameters<typeof joinMarketMakerInput>[1],
 		);
 	},
 });
@@ -570,6 +695,7 @@ export const ALGORITHM_DEFINITIONS = Object.freeze({
 	),
 	"poly.copy-mirror.position-gap": positionGapDefinition,
 	"poly.late-settle": lateSettleDefinition,
+	"poly.market-maker.two-sided": marketMakerDefinition,
 } as const satisfies Record<PolyAlgorithmId, RegisteredAlgorithmDefinition>);
 
 export function algorithmIdForSizingKind(

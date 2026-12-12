@@ -162,7 +162,52 @@ export type LedgerCancelReason =
   | "position_gap_runtime_safety"
   | "multi_target_position_gap_unsupported"
   | "assignment_retired"
-  | "assignment_liveness_unavailable";
+  | "assignment_liveness_unavailable"
+  // Quote session (task.1791071054): a planned re-quote, a blocked plan's
+  // safety withdrawal, and the stop handle / restart cleanup.
+  | "quote_replaced"
+  | "quote_facts_blocked"
+  | "quote_session_stopped"
+  | "quote_receipt_write_failed"
+  /** task.1791071063: late-settle bid whose market closed, resolved or changed winner, or the job stopped. */
+  | "late_settle_ineligible"
+  /** task.1791071063: the venue dropped a late-settle bid at market close (no fill). */
+  | "late_settle_venue_closed";
+
+/**
+ * Algorithm family whose quote session owns and cancels its own resting
+ * orders (task.1791071054). The resting sweep skips its open rows younger than
+ * `SELF_MANAGED_SWEEP_AFTER_MINUTES`; an older open row means its session is
+ * gone, so the sweep cancels it.
+ */
+export const SELF_MANAGED_QUOTE_ALGORITHM_ID = "poly.market-maker.two-sided";
+export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
+
+/**
+ * One (target, algorithm, token) group of a tenant's ledger rows in one market
+ * whose position is not terminal. Executed figures are realized fills only;
+ * resting intent is counted in `open_orders`, never as held shares.
+ */
+export interface MarketExposureRow {
+  target_id: string;
+  algorithm_id: string | null;
+  token_id: string | null;
+  executed_shares: number;
+  executed_usdc: number;
+  open_orders: number;
+}
+
+/**
+ * One (market, token) group of an algorithm's executed fills since a time
+ * (task.1791071078). Unlike `MarketExposureRow` it keeps position-terminal
+ * rows: a redeemed or closed position still carries its cost.
+ */
+export interface AlgorithmExposureRow {
+  market_id: string;
+  token_id: string | null;
+  executed_shares: number;
+  executed_usdc: number;
+}
 
 /**
  * Thrown by `insertPending` when the partial unique index
@@ -238,6 +283,11 @@ export interface OpenOrderRow {
    * BUY-side staleness check (bug.5035) to decide cancel-then-place vs skip.
    */
   limit_price: number | null;
+  /**
+   * Ledger `fill_id`. Set by the tenant `findOpenForMarket` read; a quote
+   * session uses its `sessionId:` prefix to touch only its own rows.
+   */
+  fill_id?: string;
 }
 
 /** Tenant attribution required by every write into `poly_copy_trade_*`. */
@@ -369,9 +419,9 @@ export interface ListOpenOrPendingOptions {
   limit?: number;
 }
 
-/** Evidence recorded only before venue dispatch. Absence remains ambiguous. */
+/** Affirmative no-order evidence; absence and transport failure remain ambiguous. */
 export interface NonExecutionProof {
-	source: "executor_authorize_denied" | "pre_dispatch_retirement";
+	source: "executor_authorize_denied" | "pre_dispatch_retirement" | "venue_explicit_rejection";
 	reason: string;
 	observed_at: string;
 }
@@ -535,6 +585,25 @@ export interface TenantOrderLedger {
   }): Promise<OpenOrderRow[]>;
 
   /**
+   * Non-terminal exposure in one market, grouped by (target, algorithm, token):
+   * realized shares and USDC plus open order count. Groups with neither are
+   * omitted. Throws on DB error; callers treat the read as unavailable.
+   */
+  marketExposure(market_id: string): Promise<MarketExposureRow[]>;
+
+  /**
+   * task.1791071078 — this tenant's executed shares and USDC for one
+   * algorithm, grouped by (market, token), over rows created at or after
+   * `since`, position-terminal rows included. Groups with no executed shares
+   * are omitted. The market-maker lane's loss stop and budget read it.
+   * Throws on DB error; callers treat the read as unavailable.
+   */
+  algorithmExposureSince(args: {
+    algorithm_id: string;
+    since: Date;
+  }): Promise<AlgorithmExposureRow[]>;
+
+  /**
    * Append a `poly_copy_trade_decisions` row scoped to this tenant. `input`
    * no longer needs `billing_account_id` or `created_by_user_id` (stamped
    * from `ctx`).
@@ -611,7 +680,7 @@ export interface OrderLedger {
 	 * no order ID. Cancellation releases only its unexecuted remainder after
 	 * authenticated exact-order final execution proof; explicit pre-dispatch
 	 * denial can release only in the absence of contradictory execution.
-	 * Typed terminal lifecycle is authority; JSON closed_at alone is not.
+	 * Holding closure excludes only finished holdings, never unresolved orders.
    *
    * Cross-target by design (the cap is on the tenant's exposure to a market×
    * token, not per-target). Fail-closed: returns `Infinity` on DB error so
@@ -640,6 +709,8 @@ export interface OrderLedger {
   markOrderId(params: {
     client_order_id: string;
     receipt: OrderReceipt;
+    /** Authenticated exact-order read. Invalid final cancellation accounting rejects the write. */
+    observation?: "venue_get_order";
   }): Promise<void>;
 
   /** Transition pending → error. `error` is stored in `attributes.error`. */

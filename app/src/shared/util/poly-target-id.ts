@@ -10,3 +10,26 @@ const POLY_TARGET_WALLET_NAMESPACE =
 export function targetIdFromWallet(wallet: `0x${string}`): string {
 	return uuidv5(wallet.toLowerCase(), POLY_TARGET_WALLET_NAMESPACE);
 }
+
+/**
+ * Ledger `target_id` of the market-maker family (task.1791071054). The maker
+ * has no target wallet; its rows key on `uuidv5("poly.market-maker:" +
+ * conditionId)`, so every tenant's quote rows in one market share one id and
+ * never collide with a wallet-derived id.
+ */
+export function marketMakerTargetId(conditionId: string): string {
+	return uuidv5(
+		`poly.market-maker:${conditionId.toLowerCase()}`,
+		POLY_TARGET_WALLET_NAMESPACE,
+	);
+}
+
+/**
+ * Ledger `target_id` of one late-settle ladder level (task.1791071063). The
+ * family has no target wallet. One id per level lets each level hold its own
+ * resting row under the one-open-per-(tenant, target, market, token) index,
+ * and never collides with a wallet-derived id.
+ */
+export function lateSettleTargetId(levelKey: string): string {
+	return uuidv5(`poly.late-settle:level:${levelKey}`, POLY_TARGET_WALLET_NAMESPACE);
+}
