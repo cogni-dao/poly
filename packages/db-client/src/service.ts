@@ -4,7 +4,7 @@
 /**
  * Module: `@cogni/db-client/service`
  * Purpose: Service-role DB client factories (BYPASSRLS) — job/writer pool + read pool.
- * Scope: Exports createServiceDbClient and createServiceReadDbClient only. Does not export SYSTEM_ACTOR (now in @cogni/ids/system).
+ * Scope: Exports createServiceDbClient, createServiceReadDbClient and createServiceTradingDbClient (bug.5129). Does not export SYSTEM_ACTOR (now in @cogni/ids/system).
  * Invariants:
  * - MUST NOT be imported from Next.js web runtime code (enforced by dependency-cruiser)
  * - Only the drizzle.service-*-client.ts singletons and services/ may import this
@@ -64,5 +64,29 @@ export function createServiceReadDbClient(
 ) {
   return buildClient(connectionString, "cogni_service_read", {
     max: options.max ?? DEFAULT_READ_POOL_MAX,
+  });
+}
+
+/**
+ * Creates the order-placement hot-path pool (bug.5129): `app_service` role, its own
+ * small budget and application_name `cogni_service_trading`, so placement statements
+ * never queue behind jobs on the service pool. Carries a short `statement_timeout`
+ * (also lock and idle-in-transaction timeouts) so one stuck statement cannot hold
+ * the pool's only connection.
+ *
+ * @param options - `max` and `statementTimeoutMs` are injected by the app layer.
+ */
+export function createServiceTradingDbClient(
+  connectionString: string,
+  options: BuildClientOptions = {}
+) {
+  return buildClient(connectionString, "cogni_service_trading", {
+    max: options.max ?? 1,
+    ...(options.idleTimeoutSeconds !== undefined
+      ? { idleTimeoutSeconds: options.idleTimeoutSeconds }
+      : {}),
+    ...(options.statementTimeoutMs !== undefined
+      ? { statementTimeoutMs: options.statementTimeoutMs }
+      : {}),
   });
 }

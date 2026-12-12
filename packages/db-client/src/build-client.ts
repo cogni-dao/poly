@@ -33,7 +33,10 @@
  *   service/read maxes are used exactly and the operator provisions role caps that
  *   leave one connection spare. With NO injected limits (candidate-a/preview on
  *   the shared tier, `shared-default-v1`: service role 4) the defaults are
- *   service 1 + read 1 + leader 1 = 3, one spare (DB_SERVICE_ROLE_BUDGET default 3).
+ *   service 1 + read 1 + leader 1 = 3 (DB_SERVICE_ROLE_BUDGET default 3). bug.5129 adds
+ *   a 4th service_poly pool, `cogni_service_trading` (order-placement hot path), sized
+ *   per DEPLOY_ENVIRONMENT in app/src/adapters/server/db/service-role-budget.ts:
+ *   candidate-a/preview 1 (the former spare, so 4 of 4), every other lane 0.
  *   The former 4 + 2 + 1 = 7 defaults caused SQLSTATE 53300 (bug.5064); service
  *   10 + read 5 did earlier (bug.5045). Do NOT restore them. Blue/green overlap
  *   (two replicas) is an operator budget gap (operator bug.5645), not node-fixable.

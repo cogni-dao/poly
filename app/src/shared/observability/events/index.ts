@@ -94,6 +94,8 @@ export const EVENT_NAMES = {
 	WORK_ITEMS_ARTIFACTS_READ: "work.items.artifacts_read",
 	KNOWLEDGE_HISTORY_READ: "knowledge.history_read",
 	KNOWLEDGE_CONTRIBUTION_DIFF_SUCCESS: "knowledge.contribution.diff_success",
+	// task.1791071012: a written metric spec refused at authoring; metricId, reason and issue paths only, never stored values.
+	KNOWLEDGE_CONTRIBUTIONS_METRIC_SPEC_REJECTED: "knowledge.contributions.metric_spec_rejected",
 	// Auth perimeter (proxy): request rejected before reaching any route handler,
 	// so the request-scoped logger never sees it — emitted directly from the proxy.
 	AUTH_PERIMETER_DENIED: "auth.perimeter.denied",
@@ -147,6 +149,12 @@ export const EVENT_NAMES = {
 	POLY_WALLET_POSITIONS_CLOSE_COMPLETE:
 		"feature.poly_wallet_positions_close.complete",
 
+	// bug.5129 — one info line per executor placeIntent (live and paper, every algorithm):
+	// outcome, reason, authorize_ms, authorize_db_{wall,exec,wait}_ms, collateral_ms, venue_ms,
+	// ledger_insert_ms, event_loop_lag_max_ms, executor_total_ms.
+	POLY_TRADE_EXECUTOR_PLACE_TIMING: "poly.trade.executor.place_timing",
+	// bug.5129 — a trading-pool ledger write failed and was retried once on the service pool (warn).
+	POLY_LEDGER_HOT_POOL_FALLBACK: "poly.ledger.hot_pool_fallback",
 	// Push-on-wake mirror dispatch (task.5017)
 	POLY_MIRROR_ASSIGNMENT_RETIRED: "poly.mirror.assignment_retired",
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",

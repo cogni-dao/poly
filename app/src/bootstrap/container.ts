@@ -143,6 +143,7 @@ import {
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { createSelectorConnectionScope } from "@/adapters/server/db/selector-timing";
 import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
+import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
 import { ServiceDrizzlePaymentAttemptRepository } from "@/adapters/server/payments/drizzle-payment-attempt.adapter";
@@ -998,6 +999,10 @@ function createContainer(): Container {
 	const executionVenueResolver = getExecutionVenueResolver();
 	const orderLedger = createOrderLedger({
 		db: serviceDb,
+		// bug.5129 — per-order mark/error/cancel writes on the trading hot-path pool.
+		hotDb: getTradingDb() as unknown as import("drizzle-orm/postgres-js").PostgresJsDatabase<
+			Record<string, unknown>
+		>,
 		appDb: db,
 		logger: log.child({ component: "order-ledger" }),
 		// MODE_STAMPED_FROM_ACCOUNT — resolved per write from the row's own

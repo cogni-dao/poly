@@ -157,6 +157,13 @@ export const serverSchema = z.object({
     emptyToUndefined,
     z.coerce.number().int().min(3).default(3)
   ),
+  // bug.5129: trading hot-path pool (authorize, venue lookup, order mark writes) on
+  // service_poly. Absent = the per-DEPLOY_ENVIRONMENT table in
+  // adapters/server/db/service-role-budget.ts (TRADING_POOL_BY_DEPLOY_ENV); 0 = off.
+  DB_TRADING_POOL_MAX: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(0).optional()
+  ),
 
   // NextAuth secret (required for JWT signing)
   AUTH_SECRET: z.string().min(32),
