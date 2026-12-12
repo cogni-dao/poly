@@ -140,6 +140,7 @@ function ledgerHarness(openOrders: OpenOrderRow[] = []) {
       (!("token_id" in args) || row.token_id === args.token_id)),
     findOpenForMarketSafetyCancellation: async () => openOrders,
 		marketExposure: async () => [],
+		algorithmExposureSince: async () => [],
 		recordDecision: async (decision) => {
 			await decisionLedger.recordDecision({
 				...decision,

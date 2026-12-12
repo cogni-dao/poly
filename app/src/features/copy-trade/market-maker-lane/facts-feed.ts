@@ -7,7 +7,10 @@
  *   market (task.1791071054): book tops and token rules from injected sources
  *   (the slice-1a stream and CLOB reader, mapped in
  *   `bootstrap/jobs/market-maker-sources.ts`)
- *   and game state from `SportsEventState`, plus the pure live-NBA selector.
+ *   and game state from `SportsEventState`, plus the pure live-NBA selectors
+ *   (the ordered live lists the lane's slate fills from: moneylines,
+ *   task.1791071066; moneylines and each game's highest-volume total ranked by
+ *   volume, task.1791071078).
  * Scope: Feature logic behind injected ports, in planner types only.
  * Invariants:
  *   - PLANNER_OWNS_ITS_TYPES — the planner and the session see only
@@ -23,7 +26,7 @@
  *     period is not `NS` (or another not-started marker) and `ended !== true`;
  *     `ended === true` is game over.
  * Side-effects: one source subscription, two poll timers.
- * Links: task.1791071054, task.1791071064
+ * Links: task.1791071054, task.1791071064, task.1791071066, task.1791071078
  * @public
  */
 
@@ -69,9 +72,9 @@ export type MarketMakerMetadataReader = (
 ) => Promise<MarketMakerTokenMetadata | null>;
 
 /**
- * One moneyline market with its game state, as the market list reports it.
- * The Gamma reader (`adapters/server/market-data/gamma-live-game.ts`) returns
- * this shape.
+ * One game market (a moneyline or a total line) with its game state, as the
+ * market list reports it. The Gamma reader
+ * (`adapters/server/market-data/gamma-live-game.ts`) returns this shape.
  */
 export interface MarketMakerGameMarket {
 	readonly conditionId: string;
@@ -80,6 +83,8 @@ export interface MarketMakerGameMarket {
 	readonly closed: boolean | null;
 	readonly eventSlug: string | null;
 	readonly state: SportsEventState | null;
+	/** Lifetime traded volume, USD; absent or null when the list does not say. */
+	readonly volumeUsd?: number | null;
 }
 
 /** Planner game state; `ended` is true only when the source says so. */
@@ -98,29 +103,110 @@ export function gameFromState(
 	};
 }
 
+/** Pure: an NBA game market still accepting orders whose game is live now. */
+function isLiveNbaMarket(game: MarketMakerGameMarket, nowMs: number): boolean {
+	if (!game.eventSlug?.startsWith("nba-")) return false;
+	if (game.acceptingOrders !== true || game.closed === true) return false;
+	const startedAtMs = Date.parse(game.state?.startedAt ?? "");
+	const period = game.state?.period?.trim().toUpperCase() ?? null;
+	return (
+		Number.isFinite(startedAtMs) &&
+		startedAtMs <= nowMs &&
+		!(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) &&
+		game.state?.ended !== true
+	);
+}
+
+/** Gamma's `sportsMarketType` for a game's over/under line. */
+export const MARKET_MAKER_TOTALS_MARKET_TYPE = "totals";
+
 /**
- * Pure: the earliest-started live NBA moneyline still accepting orders, ties
- * by condition id. NBA is the event slug prefix `nba-`; live as the planner
- * defines it (started, period not `NS`, not ended).
+ * Pure (task.1791071078, the broad canary): every live NBA game's moneyline
+ * and its highest-volume total line, two markets per game. Games rank by
+ * their moneyline's traded volume, highest first (a game with no moneyline
+ * listed ranks by its total), ties by earliest start, then event slug; within
+ * a game the moneyline comes first. Total lines tie on volume by condition id.
+ * The lane's slate fills its free slots from the head of this list, so when
+ * the slate binds the busiest games quote.
  */
-export function selectLiveNbaMoneyline(
+export function listLiveNbaMoneylinesAndTotals(
 	games: readonly MarketMakerGameMarket[],
 	nowMs: number,
-): MarketMakerGameMarket | null {
+): readonly MarketMakerGameMarket[] {
+	const byEvent = new Map<
+		string,
+		{
+			moneyline: MarketMakerGameMarket | null;
+			total: MarketMakerGameMarket | null;
+		}
+	>();
+	const volume = (game: MarketMakerGameMarket | null) =>
+		game?.volumeUsd ?? Number.NEGATIVE_INFINITY;
+	for (const game of games) {
+		const kind = game.sportsMarketType;
+		if (kind !== "moneyline" && kind !== MARKET_MAKER_TOTALS_MARKET_TYPE) {
+			continue;
+		}
+		if (!isLiveNbaMarket(game, nowMs)) continue;
+		const event = game.eventSlug as string;
+		const entry = byEvent.get(event) ?? { moneyline: null, total: null };
+		if (kind === "moneyline") {
+			if (
+				entry.moneyline === null ||
+				game.conditionId < entry.moneyline.conditionId
+			) {
+				entry.moneyline = game;
+			}
+		} else if (
+			entry.total === null ||
+			volume(game) > volume(entry.total) ||
+			(volume(game) === volume(entry.total) &&
+				game.conditionId < entry.total.conditionId)
+		) {
+			entry.total = game;
+		}
+		byEvent.set(event, entry);
+	}
+	const ranked = [...byEvent.entries()].map(([event, entry]) => {
+		const lead = (entry.moneyline ?? entry.total) as MarketMakerGameMarket;
+		return {
+			event,
+			entry,
+			volume: volume(lead),
+			startedAtMs: Date.parse(lead.state?.startedAt ?? ""),
+		};
+	});
+	ranked.sort((a, b) =>
+		a.volume !== b.volume
+			? b.volume - a.volume
+			: a.startedAtMs !== b.startedAtMs
+				? a.startedAtMs - b.startedAtMs
+				: a.event < b.event
+					? -1
+					: 1,
+	);
+	return ranked.flatMap(({ entry }) =>
+		[entry.moneyline, entry.total].filter(
+			(game): game is MarketMakerGameMarket => game !== null,
+		),
+	);
+}
+
+/**
+ * Pure: every live NBA moneyline still accepting orders, earliest start first,
+ * ties by condition id. NBA is the event slug prefix `nba-`; live as the
+ * planner defines it (started, period not `NS`, not ended). The lane's slate
+ * fills its free slots from the head of this list.
+ */
+export function listLiveNbaMoneylines(
+	games: readonly MarketMakerGameMarket[],
+	nowMs: number,
+): readonly MarketMakerGameMarket[] {
 	const live = games
-		.filter((game) => {
-			if (game.sportsMarketType !== "moneyline") return false;
-			if (!game.eventSlug?.startsWith("nba-")) return false;
-			if (game.acceptingOrders !== true || game.closed === true) return false;
-			const startedAtMs = Date.parse(game.state?.startedAt ?? "");
-			const period = game.state?.period?.trim().toUpperCase() ?? null;
-			return (
-				Number.isFinite(startedAtMs) &&
-				startedAtMs <= nowMs &&
-				!(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) &&
-				game.state?.ended !== true
-			);
-		})
+		.filter(
+			(game) =>
+				game.sportsMarketType === "moneyline" && isLiveNbaMarket(game, nowMs),
+		)
 		.map((game) => ({
 			game,
 			startedAtMs: Date.parse(game.state?.startedAt ?? ""),
@@ -132,7 +218,15 @@ export function selectLiveNbaMoneyline(
 				? -1
 				: 1,
 	);
-	return live[0]?.game ?? null;
+	return live.map((entry) => entry.game);
+}
+
+/** Pure: the head of `listLiveNbaMoneylines`, or null when no game is live. */
+export function selectLiveNbaMoneyline(
+	games: readonly MarketMakerGameMarket[],
+	nowMs: number,
+): MarketMakerGameMarket | null {
+	return listLiveNbaMoneylines(games, nowMs)[0] ?? null;
 }
 
 /** The quoting rule a metadata read carries, without its read stamp. */

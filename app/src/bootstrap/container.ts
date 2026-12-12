@@ -225,6 +225,7 @@ import {
 import {
 	createOrderLedger,
 	type OrderLedger,
+	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 } from "@/features/trading";
 import type {
 	AccountService,
@@ -2805,7 +2806,8 @@ function createContainer(): Container {
 			}
 		})();
 	}
-	// task.1791071054 — one market-maker quote session (candidate-a; venue per lane).
+	// task.1791071054 — the market-maker lane (candidate-a; venue per lane): a
+	// slate of quote sessions, one market each, one by default (task.1791071066).
 	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
 	// lane assignment in code (the paper tenant's billing account and a market
 	// selector), the account resolving to the lane's venue with one active
@@ -2843,6 +2845,7 @@ function createContainer(): Container {
 				gammaModule,
 				sourcesModule,
 				paperModule,
+				riskModule,
 			] =
 				await Promise.all([
 					import("@/features/copy-trade/market-maker-planner-digest"),
@@ -2851,6 +2854,7 @@ function createContainer(): Container {
 					import("@/adapters/server/market-data/gamma-live-game"),
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
+					import("@/features/copy-trade/market-maker-lane/risk"),
 				]);
 			if (!current()) return;
 			const { billingAccountId, venue: laneVenue } = resolved.lane;
@@ -2887,7 +2891,28 @@ function createContainer(): Container {
 			const laneHandle = laneModule.startMarketMakerLane({
 				lane: { ...resolved.lane, createdByUserId },
 				isCurrent: current,
-				listMoneylines: (window) => gamma.listMoneylines(window),
+				listGameMarkets: (window) =>
+					resolved.lane.market.kind === "live_nba_moneyline_and_total"
+						? gamma.listMoneylinesAndNbaTotals(window)
+						: gamma.listMoneylines(window),
+				// task.1791071078 — the canary's loss stop, budget and open-cost
+				// cap: the maker's own fills in the ledger, marked at Gamma prices.
+				...(resolved.lane.risk === undefined
+					? {}
+					: {
+							readRisk: riskModule.createMarketMakerRiskReader({
+								limits: resolved.lane.risk,
+								algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+								exposureSince: (args) =>
+									orderLedger
+										.forTenant({
+											billing_account_id: billingAccountId,
+											created_by_user_id: createdByUserId,
+										})
+										.algorithmExposureSince(args),
+								readMarks: (conditionIds) => gamma.readMarkets(conditionIds),
+							}),
+						}),
 				readConditionTokens: async (conditionId) =>
 					(await gamma.readMarket(conditionId))?.tokens ?? null,
 				createFeed: (assignment) =>

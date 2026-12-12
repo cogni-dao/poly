@@ -198,6 +198,18 @@ export interface MarketExposureRow {
 }
 
 /**
+ * One (market, token) group of an algorithm's executed fills since a time
+ * (task.1791071078). Unlike `MarketExposureRow` it keeps position-terminal
+ * rows: a redeemed or closed position still carries its cost.
+ */
+export interface AlgorithmExposureRow {
+  market_id: string;
+  token_id: string | null;
+  executed_shares: number;
+  executed_usdc: number;
+}
+
+/**
  * Thrown by `insertPending` when the partial unique index
  * `poly_copy_trade_fills_one_open_per_market` rejects a second open row for
  * the same `(billing_account_id, target_id, market_id)` where the existing row
@@ -578,6 +590,18 @@ export interface TenantOrderLedger {
    * omitted. Throws on DB error; callers treat the read as unavailable.
    */
   marketExposure(market_id: string): Promise<MarketExposureRow[]>;
+
+  /**
+   * task.1791071078 — this tenant's executed shares and USDC for one
+   * algorithm, grouped by (market, token), over rows created at or after
+   * `since`, position-terminal rows included. Groups with no executed shares
+   * are omitted. The market-maker lane's loss stop and budget read it.
+   * Throws on DB error; callers treat the read as unavailable.
+   */
+  algorithmExposureSince(args: {
+    algorithm_id: string;
+    since: Date;
+  }): Promise<AlgorithmExposureRow[]>;
 
   /**
    * Append a `poly_copy_trade_decisions` row scoped to this tenant. `input`

@@ -65,6 +65,7 @@ import {
   type MarkPositionClosedByAssetInput,
   type MarkPositionLifecycleByAssetInput,
   type MarkPositionLifecycleByConditionIdInput,
+  type AlgorithmExposureRow,
   type MarketExposureRow,
 	type NonExecutionProof,
   type OpenOrderRow,
@@ -465,6 +466,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         scoped(async (tx) =>
           marketExposureImpl(tx, ctx.billing_account_id, market_id),
         ),
+      algorithmExposureSince: (args) =>
+        scoped(async (tx) =>
+          algorithmExposureSinceImpl(tx, ctx.billing_account_id, args),
+        ),
       // bug.5022 — writes also run inside `withTenantScope(appDb, ...)` so
       // RLS on `poly_copy_trade_{fills,decisions}` enforces tenant isolation
       // at the DB layer for inserts too, not just reads. The
@@ -832,6 +837,49 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       executed_shares: Number(row.executedShares),
       executed_usdc: Number(row.executedUsdc),
       open_orders: Number(row.openOrders),
+    }));
+  }
+
+  /** task.1791071078 — one algorithm's executed fills since a time, by (market, token). */
+  async function algorithmExposureSinceImpl(
+    db: AnyDb,
+    billingAccountId: string,
+    args: { algorithm_id: string; since: Date },
+  ): Promise<AlgorithmExposureRow[]> {
+    const executedUsdc = sql<string>`COALESCE(SUM(CASE
+      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+      ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
+    END), 0)`;
+    const executedShares = sql<string>`COALESCE(SUM(COALESCE(${polyCopyTradeFills.shares}, 0)), 0)`;
+    const tokenId = sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`;
+    const rows: Array<{
+      marketId: string;
+      tokenId: string | null;
+      executedShares: string;
+      executedUsdc: string;
+    }> = await db
+      .select({
+        marketId: polyCopyTradeFills.marketId,
+        tokenId,
+        executedShares,
+        executedUsdc,
+      })
+      .from(polyCopyTradeFills)
+      .where(
+        and(
+          eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+          eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
+          gte(polyCopyTradeFills.createdAt, args.since),
+        ),
+      )
+      .groupBy(polyCopyTradeFills.marketId, tokenId)
+      .having(sql`${executedShares} > 0`);
+    return rows.map((row) => ({
+      market_id: row.marketId,
+      token_id: row.tokenId,
+      executed_shares: Number(row.executedShares),
+      executed_usdc: Number(row.executedUsdc),
     }));
   }
 

@@ -3,18 +3,20 @@
 
 /**
  * Module: `@adapters/server/market-data/gamma-live-game`
- * Purpose: Read the live game state of sports moneyline markets from the public
- *   Gamma `/markets` endpoint (task.1791071054): the nested event's `startTime`,
- *   `ended` and `period`, translated into the shared `SportsEventState`.
+ * Purpose: Read the live game state of sports moneyline and total markets from
+ *   the public Gamma `/markets` endpoint (task.1791071054, task.1791071078):
+ *   the nested event's `startTime`, `ended` and `period`, translated into the
+ *   shared `SportsEventState`, plus each market's volume and outcome prices.
  * Scope: Public HTTP reads plus a pure zod parse. No env, no logging, no DB.
- *   One condition read is about 6 KB; the moneyline list is one bounded page.
+ *   One condition read is about 6 KB; the moneyline list is one bounded page;
+ *   the NBA totals list is at most four pages, highest volume first.
  * Invariants:
  *   - UNKNOWN_IS_UNAVAILABLE — a failed or malformed read throws; a market
  *     without a nested event has `state: null`, never a guessed start.
  *   - LIVE_RULE_IS_THE_CALLER'S — this adapter reports facts; "live" is
  *     decided downstream (`startedAt` past and `ended !== true`).
  * Side-effects: IO (HTTPS to gamma-api.polymarket.com).
- * Links: task.1791071054, https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf
+ * Links: task.1791071054, task.1791071078, https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf
  * @public
  */
 
@@ -24,6 +26,12 @@ import { z } from "zod";
 const DEFAULT_GAMMA_BASE_URL = "https://gamma-api.polymarket.com";
 const DEFAULT_TIMEOUT_MS = 5_000;
 const MONEYLINE_PAGE_LIMIT = 100;
+/** Gamma caps a `/markets` page at 100 rows. */
+const PAGE_LIMIT = 100;
+/** Gamma's NBA tag: bounds the totals list to NBA games. */
+export const GAMMA_NBA_TAG_ID = "745";
+/** Totals pages read per list, highest volume first (about 30 lines per game). */
+const TOTALS_MAX_PAGES = 4;
 
 const GammaGameMarketSchema = z
 	.object({
@@ -35,6 +43,9 @@ const GammaGameMarketSchema = z
 		clobTokenIds: z.string().nullish(),
 		acceptingOrders: z.boolean().nullish(),
 		closed: z.boolean().nullish(),
+		volumeNum: z.number().nullish(),
+		/** JSON-encoded string array of prices, index-aligned with the outcomes. */
+		outcomePrices: z.string().nullish(),
 		events: z
 			.array(
 				z
@@ -68,6 +79,13 @@ export interface GammaMarketGame {
 	readonly tokens: readonly { tokenId: string; outcome: string }[] | null;
 	/** null when the market carries no nested event. */
 	readonly state: SportsEventState | null;
+	/** Lifetime traded volume, USD; null when Gamma omits it. */
+	readonly volumeUsd: number | null;
+	/**
+	 * Gamma's outcome prices in token order (a resolved market reads 1 and 0);
+	 * null when missing, misaligned with the tokens or not numbers in [0, 1].
+	 */
+	readonly outcomePrices: readonly number[] | null;
 }
 
 function stringArray(raw: string | null | undefined): string[] | null {
@@ -98,11 +116,24 @@ function outcomeTokens(
 	}));
 }
 
+/** Index-aligned outcome prices in [0, 1], or null when unusable. */
+function outcomePriceList(
+	raw: string | null | undefined,
+	tokens: readonly unknown[] | null,
+): number[] | null {
+	const prices = stringArray(raw)?.map(Number) ?? null;
+	if (!prices || !tokens || prices.length !== tokens.length) return null;
+	return prices.every((p) => Number.isFinite(p) && p >= 0 && p <= 1)
+		? prices
+		: null;
+}
+
 /** Pure: translate a Gamma `/markets` reply. Throws on a malformed reply. */
 export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 	return GammaGameMarketsReplySchema.parse(body).map((market) => {
 		const event = market.events?.[0];
 		const eventSlug = event?.slug ?? null;
+		const tokens = outcomeTokens(market.outcomes, market.clobTokenIds);
 		return {
 			conditionId: market.conditionId,
 			marketSlug: market.slug ?? null,
@@ -111,7 +142,9 @@ export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 			closed: market.closed ?? null,
 			eventId: event?.id ?? null,
 			eventSlug,
-			tokens: outcomeTokens(market.outcomes, market.clobTokenIds),
+			tokens,
+			volumeUsd: market.volumeNum ?? null,
+			outcomePrices: outcomePriceList(market.outcomePrices, tokens),
 			state: event
 				? {
 						teams: [],
@@ -173,13 +206,87 @@ export class GammaLiveGameClient {
 		);
 	}
 
-	/** Open moneylines whose end date (the game start) falls in the window. */
-	async listMoneylines(window: {
+	/**
+	 * The market rows of these conditions, open and closed (Gamma's default
+	 * list hides closed markets, so this reads both). Batches of 50 ids.
+	 */
+	async readMarkets(
+		conditionIds: readonly string[],
+	): Promise<GammaMarketGame[]> {
+		const out: GammaMarketGame[] = [];
+		const unique = [...new Set(conditionIds)];
+		for (let i = 0; i < unique.length; i += 50) {
+			const batch = unique.slice(i, i + 50);
+			for (const closed of ["false", "true"]) {
+				const url = new URL("/markets", this.baseUrl);
+				for (const id of batch) url.searchParams.append("condition_ids", id);
+				url.searchParams.set("closed", closed);
+				url.searchParams.set("limit", String(PAGE_LIMIT));
+				out.push(...(await this.read(url)));
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Open NBA total lines whose end date (the game start) falls in the window,
+	 * highest volume first, up to `TOTALS_MAX_PAGES` pages. Each NBA game lists
+	 * about 30 total lines; the busiest line of every live game sits in the
+	 * first pages.
+	 */
+	async listNbaTotals(window: {
 		endDateMin: Date;
 		endDateMax: Date;
 	}): Promise<GammaMarketGame[]> {
+		const out: GammaMarketGame[] = [];
+		for (let page = 0; page < TOTALS_MAX_PAGES; page++) {
+			const url = new URL("/markets", this.baseUrl);
+			url.searchParams.set("sports_market_types", "totals");
+			url.searchParams.set("tag_id", GAMMA_NBA_TAG_ID);
+			url.searchParams.set("closed", "false");
+			url.searchParams.set("end_date_min", window.endDateMin.toISOString());
+			url.searchParams.set("end_date_max", window.endDateMax.toISOString());
+			url.searchParams.set("order", "volumeNum");
+			url.searchParams.set("ascending", "false");
+			url.searchParams.set("limit", String(PAGE_LIMIT));
+			url.searchParams.set("offset", String(page * PAGE_LIMIT));
+			const rows = await this.read(url);
+			out.push(...rows);
+			if (rows.length < PAGE_LIMIT) break;
+		}
+		return out;
+	}
+
+	/**
+	 * Open NBA moneylines and NBA total lines in the window (the canary's
+	 * list). Both reads carry the NBA tag, so a busy multi-sport window cannot
+	 * push an NBA game out of the 100-row moneyline page.
+	 */
+	async listMoneylinesAndNbaTotals(window: {
+		endDateMin: Date;
+		endDateMax: Date;
+	}): Promise<GammaMarketGame[]> {
+		const [moneylines, totals] = await Promise.all([
+			this.listMoneylines(window, { tagId: GAMMA_NBA_TAG_ID }),
+			this.listNbaTotals(window),
+		]);
+		return [...moneylines, ...totals];
+	}
+
+	/**
+	 * Open moneylines whose end date (the game start) falls in the window,
+	 * optionally only one Gamma tag's (one bounded page either way).
+	 */
+	async listMoneylines(
+		window: {
+			endDateMin: Date;
+			endDateMax: Date;
+		},
+		options: { tagId?: string } = {},
+	): Promise<GammaMarketGame[]> {
 		const url = new URL("/markets", this.baseUrl);
 		url.searchParams.set("sports_market_types", "moneyline");
+		if (options.tagId) url.searchParams.set("tag_id", options.tagId);
 		url.searchParams.set("closed", "false");
 		url.searchParams.set("end_date_min", window.endDateMin.toISOString());
 		url.searchParams.set("end_date_max", window.endDateMax.toISOString());
