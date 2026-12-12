@@ -21,6 +21,8 @@ export {
   createClobExecutor,
 } from "./clob-executor";
 export {
+  finalCancellationObservation,
+  ledgerFinalCancellationUsdc,
   isLedgerPositionClosed,
   isLedgerPositionStatus,
   isLedgerRestingOrder,

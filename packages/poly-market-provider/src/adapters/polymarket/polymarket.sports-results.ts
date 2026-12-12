@@ -139,7 +139,9 @@ export interface SportsEventUnavailable {
     | "event_not_read"
     | "event_id_duplicate"
     | "event_not_requested"
-    | "event_read_limit";
+    | "event_read_limit"
+    | "event_markets_empty"
+    | "event_moneyline_unavailable";
 }
 
 export type SportsEventReadObservation =
@@ -871,9 +873,11 @@ export class PolymarketSportsResultsClient {
           ),
         );
       } else {
-        out.push(
-          ...translateSportsFinals(replies, observedAtMs, this.gammaBaseUrl),
-        );
+        const candidates = translateSportsFinals(replies, observedAtMs, this.gammaBaseUrl);
+        if (candidates.length === 0) {
+          out.push(unavailable(id, replies[0]?.markets.length === 0
+            ? "event_markets_empty" : "event_moneyline_unavailable"));
+        } else out.push(...candidates);
       }
     }
     const readIds = new Set(ids);

@@ -59,6 +59,7 @@ import type {
 	TenantScopedInsertPendingInput,
 	TenantScopedRecordDecisionInput,
 } from "@/features/trading";
+import { ledgerFinalCancellationUsdc } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { lateSettleTargetId } from "@/shared/util/poly-target-id";
 import {
@@ -138,6 +139,7 @@ export interface LateSettleLedgerPort {
 	markOrderId(params: {
 		client_order_id: string;
 		receipt: OrderReceipt;
+		observation?: "venue_get_order";
 	}): Promise<void>;
 	markError(params: { client_order_id: string; error: string }): Promise<void>;
 	markCanceled(params: {
@@ -214,13 +216,6 @@ export interface LateSettleMemory {
 	/** conditionId → Gamma protocol version seen at placement. */
 	readonly protocolByCondition: Map<string, string | null>;
 }
-
-/** Cancel reasons that mean the market itself closed: a not_found order was dropped by the venue. */
-const MARKET_CLOSED_REASONS: ReadonlySet<string> = new Set([
-	"market_closed",
-	"not_accepting_orders",
-	"uma_resolved",
-]);
 
 /** An ended event that has not settled into a final is re-read this long. */
 export const SETTLE_WATCH_MS = 10 * 60 * 1000;
@@ -410,12 +405,16 @@ export function rowCommittedUsdc(row: LedgerRow): number {
 	// likewise cannot prove no execution. Reserve at least every known fill.
 	if (OPEN_STATUSES.has(row.status) || (row.status === "error" && row.order_id))
 		return Math.max(intended(), filled ?? 0);
+	const terminalCost =
+		row.status === "canceled" ? ledgerFinalCancellationUsdc(row) : null;
+	if (row.status === "canceled" && terminalCost === null)
+		return Math.max(intended(), filled ?? 0);
 	if (row.position_lifecycle && TERMINAL_LIFECYCLE.has(row.position_lifecycle))
 		return 0;
 	if (row.attributes?.closed_at) return 0;
 	if (row.status === "filled")
 		return filled !== null && filled > 0 ? filled : intended();
-	if (row.status === "canceled") return filled ?? intended();
+	if (row.status === "canceled") return terminalCost ?? intended();
 	// Known no-order failures use error without an order ID. Never discard an
 	// acquired holding solely because the order carries that error label.
 	return filled ?? 0;
@@ -1764,6 +1763,12 @@ export async function reconcileAmbiguousPlacements(
 				await cleanup();
 				continue;
 			}
+			if (
+				observed &&
+				"found" in observed &&
+				observed.found.order_id !== match.orderId
+			)
+				throw new Error("getOrder identity mismatch");
 			const receipt: OrderReceipt =
 				observed && "found" in observed
 					? { ...observed.found, client_order_id: row.client_order_id }
@@ -1783,6 +1788,9 @@ export async function reconcileAmbiguousPlacements(
 				deps.ledger.markOrderId({
 					client_order_id: row.client_order_id,
 					receipt,
+					...(observed && "found" in observed
+						? { observation: "venue_get_order" as const }
+						: {}),
 				}),
 			);
 			if (cleanupOwns()) {
@@ -1875,10 +1883,13 @@ async function cancelOrphan(
 			"getOrder",
 		);
 		if (!("found" in after)) throw new Error("cancel unconfirmed: not_found");
+		if (after.found.order_id !== orphan.orderId)
+			throw new Error("getOrder identity mismatch");
 		await persistOrderWrite(deps, orphan.clientOrderId, () =>
 			deps.ledger.markOrderId({
 				client_order_id: orphan.clientOrderId,
 				receipt: after.found,
+				observation: "venue_get_order",
 			}),
 		);
 		if (after.found.status !== "canceled" && after.found.status !== "filled")
@@ -1991,11 +2002,14 @@ export async function cancelOwnedBid(
 		const after = await withDeadline(venue.getOrder(orderId), "getOrder");
 		// J5: the venue's view (status, filled size) lands in the ledger even when
 		// the order reconciler is not running.
+		if ("found" in after && after.found.order_id !== orderId)
+			throw new Error("getOrder identity mismatch");
 		if ("found" in after) {
 			await persistOrderWrite(deps, bid.row.client_order_id, () =>
 				deps.ledger.markOrderId({
 					client_order_id: bid.row.client_order_id,
 					receipt: after.found,
+					observation: "venue_get_order",
 				}),
 			);
 		}
@@ -2013,15 +2027,6 @@ export async function cancelOwnedBid(
 				"late-settle bid filled before its cancel; held to redemption",
 			);
 			return false;
-		}
-		// VENUE_CLOSED — the market closed and the venue no longer knows the
-		// order: it was dropped at close. Our fills decide what it became.
-		if (
-			!("found" in after) &&
-			MARKET_CLOSED_REASONS.has(reason) &&
-			deps.fills !== undefined
-		) {
-			return await settleVenueClosed(deps, bid, orderId, reason, log);
 		}
 		// H2: only an observed `canceled` confirms; not_found keeps the row committed.
 		if (!("found" in after) || after.found.status !== "canceled") {
@@ -2077,97 +2082,6 @@ export async function cancelOwnedBid(
 		);
 		return false;
 	}
-}
-
-/** Record observed fills for a missing order; only a full fill is terminal.
- * An absent or partially observed order retains its full reservation.
- */
-async function settleVenueClosed(
-	deps: Pick<LateSettleTickDeps, "ledger"> &
-		Partial<Pick<LateSettleTickDeps, "memory" | "fills" | "now">>,
-	bid: OwnedBid,
-	orderId: string,
-	reason: string,
-	log: LoggerPort,
-): Promise<boolean> {
-	const coid = bid.row.client_order_id;
-	const intendedUsdc = numAttr(bid.row, "size_usdc") ?? 0;
-	const intendedShares = intendedUsdc > 0 ? intendedUsdc / bid.level : 0;
-	if (!bid.tokenId || !deps.fills) return false;
-	const nowMs = (deps.now ?? Date.now)();
-	if (!deps.memory?.firstVenueNotFoundMs.has(coid)) {
-		deps.memory?.firstVenueNotFoundMs.set(coid, nowMs);
-	}
-	let fill: { shares: number; usdc: number; capped?: boolean };
-	try {
-		fill = await withDeadline(
-			deps.fills({
-				mode: bid.row.mode,
-				conditionId: bid.conditionId,
-				tokenId: bid.tokenId,
-				price: bid.level,
-				sinceMs: bid.row.created_at.getTime() - 60_000,
-			}),
-			"fillHistory",
-		);
-		if (fill.capped === true) {
-			throw new Error("trade history read hit its page cap; may be incomplete");
-		}
-	} catch (err: unknown) {
-		if (!deps.memory?.cancelLogged.has(coid)) {
-			deps.memory?.cancelLogged.add(coid);
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_LATE_SETTLE_CANCEL_UNCONFIRMED,
-					phase: "fill_history_unavailable",
-					condition_id: bid.conditionId,
-					price_level: bid.level,
-					order_id: orderId,
-					reason,
-					detail: errorDetail(err),
-				},
-				"late-settle venue-dropped order: fill history unreadable; bid stays committed",
-			);
-		}
-		return false;
-	}
-	const shares = Math.min(fill.shares, intendedShares || fill.shares);
-	if (shares > 1e-9) {
-		const full = intendedShares > 0 && shares >= intendedShares - 1e-6;
-		const usdc = Number(fill.usdc.toFixed(6));
-		await persistOrderWrite(deps, coid, () =>
-			deps.ledger.markOrderId({
-				client_order_id: coid,
-				receipt: {
-					order_id: orderId,
-					client_order_id: coid,
-					status: full ? "filled" : "partial",
-					filled_size_usdc: usdc,
-					fill_price: usdc / shares,
-					total_shares: shares,
-					submitted_at: bid.row.created_at.toISOString(),
-				},
-			}),
-		);
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_LATE_SETTLE_FILLED,
-				phase: "venue_closed_filled",
-				condition_id: bid.conditionId,
-				price_level: bid.level,
-				order_id: orderId,
-				client_order_id: coid,
-				filled_shares: shares,
-				filled_size_usdc: usdc,
-				full,
-				reason,
-			},
-			"late-settle venue-dropped order had fills; held to redemption",
-		);
-		return false;
-	}
-	// Absence from the venue and fill history does not prove cancellation.
-	return false;
 }
 
 /** Attempt every known owned order independently; report incomplete shutdown. */

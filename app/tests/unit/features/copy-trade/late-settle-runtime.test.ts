@@ -21,11 +21,14 @@ import type {
 	SportsMoneylineCandidate,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
+	mapOpenOrderToReceipt,
 	PolymarketClobAdapter,
 	PolymarketSportsResultsClient,
 	translateSportsFinals,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import { buildHmacSignature } from "@polymarket/client";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import {
 	LATE_SETTLE_LANE_ASSIGNMENTS,
@@ -47,7 +50,11 @@ import {
 	runLateSettleTick,
 	summarizeLateSettleRows,
 } from "@/features/copy-trade/late-settle/runtime";
-import type { LedgerRow } from "@/features/trading";
+import {
+	finalCancellationObservation,
+	type LedgerRow,
+} from "@/features/trading";
+import { createOrderLedger } from "@/features/trading/order-ledger";
 import { lateSettleTargetId } from "@/shared/util/poly-target-id";
 
 const NOW = 1_800_000_000_000;
@@ -171,16 +178,9 @@ function memoryLedger() {
 			});
 			return { inserted: true, mode: "live" };
 		},
-		async markOrderId({ client_order_id, receipt }) {
-			const r = rows.find((x) => x.client_order_id === client_order_id);
-			if (r) {
-				r.order_id = receipt.order_id;
-				r.status = receipt.status;
-				r.attributes = {
-					...r.attributes,
-					filled_size_usdc: receipt.filled_size_usdc,
-				};
-			}
+		async markOrderId(params) {
+			const r = rows.find((x) => x.client_order_id === params.client_order_id);
+			if (r) await writeProductionReceipt(r, params);
 		},
 		async markError({ client_order_id }) {
 			const r = rows.find((x) => x.client_order_id === client_order_id);
@@ -193,6 +193,58 @@ function memoryLedger() {
 		async recordDecision() {},
 	};
 	return ledger;
+}
+
+/** Runs the production receipt writer. This captures its UPDATE values, not SQL
+ * execution: the JSON parameter is exactly what Postgres would merge. */
+async function writeProductionReceipt(
+	row: LedgerRow,
+	params: Parameters<ReturnType<typeof createOrderLedger>["markOrderId"]>[0],
+) {
+	const current = () => ({
+		mode: row.mode,
+		orderId: row.order_id,
+		status: row.status,
+		price: null,
+		shares: row.executed_shares?.toString() ?? null,
+		feesUsdc: null,
+		attributes: row.attributes,
+	});
+	const db = {
+		transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
+		execute: async () => [],
+		select: () => ({
+			from: () => ({ where: () => ({ limit: async () => [current()] }) }),
+		}),
+		update: () => ({
+			set: (patch: Record<string, unknown>) => ({
+				where: async () => {
+					if (patch.orderId !== undefined)
+						row.order_id = patch.orderId as string;
+					row.status = patch.status as LedgerRow["status"];
+					if (patch.shares !== undefined)
+						Object.assign(row, { executed_shares: Number(patch.shares) });
+					if (patch.attributes) {
+						const query = new PgDialect().sqlToQuery(patch.attributes as SQL);
+						const json = query.params.find(
+							(v) => typeof v === "string" && v.startsWith("{"),
+						);
+						if (typeof json !== "string")
+							throw new Error("missing production attributes patch");
+						row.attributes = { ...row.attributes, ...JSON.parse(json) };
+					}
+				},
+			}),
+		}),
+	};
+	const ledger = createOrderLedger({
+		db: db as unknown as Parameters<typeof createOrderLedger>[0]["db"],
+		logger: logger() as unknown as Parameters<
+			typeof createOrderLedger
+		>[0]["logger"],
+		resolveExecutionMode: async () => row.mode,
+	});
+	await ledger.markOrderId(params);
 }
 
 function venue() {
@@ -232,6 +284,7 @@ function venue() {
 						client_order_id: "x",
 						status: "canceled" as const,
 						filled_size_usdc: 0,
+						attributes: { sizeMatched: "0" },
 						submitted_at: new Date(NOW).toISOString(),
 					},
 				};
@@ -663,7 +716,7 @@ describe("runLateSettleTick", () => {
 			...deps(c, ledger, v, memory),
 			fills: async ({ price }) => ({ shares: 1, usdc: price }),
 		});
-		expect(ledger.rows.every((row) => row.status === "partial")).toBe(true);
+		expect(ledger.rows.every((row) => row.status === "open")).toBe(true);
 	});
 
 	it("keeps a closed market's order committed when the trade read hits its page cap", async () => {
@@ -686,7 +739,7 @@ describe("runLateSettleTick", () => {
 		expect(ledger.rows.every((row) => row.status === "open")).toBe(true);
 	});
 
-	it("records a fill and holds it when a closed market's order is gone but filled", async () => {
+	it("ignores earlier/manual aggregate BUYs when this exact order is missing", async () => {
 		let state: SportsMoneylineCandidate[] = [candidate()];
 		const { c } = client(() => state);
 		const ledger = memoryLedger();
@@ -698,7 +751,12 @@ describe("runLateSettleTick", () => {
 			...deps(c, ledger, v),
 			fills: async ({ price }) => ({ shares: 5, usdc: 5 * price }),
 		});
-		expect(ledger.rows.map((row) => row.status)).toEqual(["filled", "filled"]);
+		expect(ledger.rows.map((row) => row.status)).toEqual(["open", "open"]);
+		expect(summarizeLateSettleRows(ledger.rows).openBids).toHaveLength(2);
+		expect(summarizeLateSettleRows(ledger.rows).committedUsdc).toBe(9.925);
+		const before = v.cancelled.length;
+		await runLateSettleTick(deps(c, ledger, v));
+		expect(v.cancelled.length).toBeGreaterThan(before);
 	});
 
 	it("logs an unconfirmed cancel once, not every tick", async () => {
@@ -2059,6 +2117,13 @@ describe("complete evaluation and recovery lifecycle", () => {
 		client_order_id: "pending-client",
 		status,
 		filled_size_usdc: filled,
+		...(filled > 0
+			? {
+					total_shares: filled / 0.99,
+					fill_price: 0.99,
+					attributes: { realizedFillSource: "clob_associated_trades" },
+				}
+			: { attributes: { sizeMatched: "0" } }),
 		submitted_at: new Date(NOW).toISOString(),
 	});
 
@@ -2243,7 +2308,7 @@ function boundaryRow(overrides: Partial<LedgerRow> = {}): LedgerRow {
 		order_id: "boundary-order",
 		status: "open",
 		position_lifecycle: null,
-		attributes: { size_usdc: 4.95, filled_size_usdc: 0, token_id: "111" },
+		attributes: { size_usdc: 4.95, token_id: "111" },
 		synced_at: null,
 		created_at: new Date(NOW),
 		updated_at: new Date(NOW),
@@ -2578,6 +2643,24 @@ describe("independent order reservation and holding value", () => {
 					position_lifecycle: lifecycle,
 					attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
 				});
+				if (status === "canceled")
+					row.attributes = {
+						...row.attributes,
+						final_order_observation: finalCancellationObservation(
+							row,
+							{
+								order_id: "boundary-order",
+								client_order_id: "boundary-client",
+								status: "canceled",
+								filled_size_usdc: 1.98,
+								total_shares: 2,
+								fill_price: 0.99,
+								attributes: { realizedFillSource: "clob_associated_trades" },
+								submitted_at: new Date(NOW).toISOString(),
+							},
+							new Date(NOW).toISOString(),
+						),
+					};
 				expect(rowCommittedUsdc(row), String(lifecycle)).toBe(1.98);
 				for (const terminal of [
 					"redeemed",
@@ -2645,7 +2728,7 @@ describe("independent order reservation and holding value", () => {
 					attributes: { size_usdc: 4.95, filled_size_usdc: 0 },
 				}),
 			),
-		).toBe(0);
+		).toBe(4.95);
 		expect(
 			rowCommittedUsdc(boundaryRow({ status: "error", order_id: null })),
 		).toBe(0);
@@ -2693,6 +2776,9 @@ describe("independent order reservation and holding value", () => {
 								client_order_id: "boundary-client",
 								status: "canceled",
 								filled_size_usdc: 1.98,
+								total_shares: 2,
+								fill_price: 0.99,
+								attributes: { realizedFillSource: "clob_associated_trades" },
 								submitted_at: new Date(NOW).toISOString(),
 							},
 						}
@@ -2712,55 +2798,71 @@ describe("independent order reservation and holding value", () => {
 	);
 });
 
-it("uses unresolved reservations in correlated-event sizing until authoritative cancellation", async () => {
-	const { c } = client(() => [
-		candidate({ conditionId: "0xprior", refusal: "market_closed", fact: null }),
-		candidate(),
-	]);
-	const ledger = memoryLedger();
-	const prior = boundaryRow({
-		fill_id: "late-settle:ev1:0xprior:0.9900",
-		status: "partial",
-		position_lifecycle: "redeemed",
-		attributes: {
-			size_usdc: 4.95,
-			filled_size_usdc: 1.98,
-			token_id: "prior-token",
-		},
-	});
-	ledger.rows.push(prior);
-	const v = venue();
-	let confirmed = false;
-	v.port.getOrder = async () =>
-		confirmed
-			? {
-					found: {
-						order_id: "boundary-order",
-						client_order_id: "boundary-client",
-						status: "canceled",
-						filled_size_usdc: 1.98,
-						submitted_at: new Date(NOW).toISOString(),
-					},
-				}
-			: { status: "not_found" };
-	const d = deps(c, ledger, v);
-	const first = await runLateSettleTick(d);
-	expect(first.cancelled).toBe(0);
-	expect(first.placed).toBe(1);
-	expect(first.plan?.rows).toContainEqual(
-		expect.objectContaining({
-			reason: "no_capacity",
-			level: 0.995,
-		}),
-	);
-	expect(rowCommittedUsdc(prior)).toBe(4.95);
-	confirmed = true;
-	const next = await runLateSettleTick(d);
-	expect(next.cancelled).toBe(1);
-	expect(next.placed).toBe(1);
-	expect(rowCommittedUsdc(prior)).toBe(0);
-	expect(v.placed.map((intent) => intent.size_usdc)).toEqual([4.95, 4.975]);
-});
+it.each([0, 1.98])(
+	"uses unresolved reservations until authoritative cancellation at %s USDC filled",
+	async (filled) => {
+		const { c } = client(() => [
+			candidate({
+				conditionId: "0xprior",
+				refusal: "market_closed",
+				fact: null,
+			}),
+			candidate(),
+		]);
+		const ledger = memoryLedger();
+		const prior = boundaryRow({
+			fill_id: "late-settle:ev1:0xprior:0.9900",
+			status: "partial",
+			position_lifecycle: "redeemed",
+			attributes: {
+				size_usdc: 4.95,
+				...(filled > 0 ? { filled_size_usdc: filled } : {}),
+				token_id: "prior-token",
+			},
+		});
+		ledger.rows.push(prior);
+		const v = venue();
+		let confirmed = false;
+		v.port.getOrder = async () =>
+			confirmed
+				? {
+						found: {
+							order_id: "boundary-order",
+							client_order_id: "boundary-client",
+							status: "canceled",
+							filled_size_usdc: filled,
+							...(filled > 0
+								? {
+										total_shares: 2,
+										fill_price: 0.99,
+										attributes: {
+											realizedFillSource: "clob_associated_trades",
+										},
+									}
+								: { attributes: { sizeMatched: "0" } }),
+							submitted_at: new Date(NOW).toISOString(),
+						},
+					}
+				: { status: "not_found" };
+		const d = deps(c, ledger, v);
+		const first = await runLateSettleTick(d);
+		expect(first.cancelled).toBe(0);
+		expect(first.placed).toBe(1);
+		expect(first.plan?.rows).toContainEqual(
+			expect.objectContaining({
+				reason: "no_capacity",
+				level: 0.995,
+			}),
+		);
+		expect(rowCommittedUsdc(prior)).toBe(4.95);
+		confirmed = true;
+		const next = await runLateSettleTick(d);
+		expect(next.cancelled).toBe(1);
+		expect(next.placed).toBe(1);
+		expect(rowCommittedUsdc(prior)).toBe(0);
+		expect(v.placed.map((intent) => intent.size_usdc)).toEqual([4.95, 4.975]);
+	},
+);
 
 it("refuses runtime allocation against an unknown unresolved reservation amount", async () => {
 	const { c } = client(() => [candidate()]);
@@ -2777,4 +2879,228 @@ it("refuses runtime allocation against an unknown unresolved reservation amount"
 	);
 	expect(v.placed).toHaveLength(0);
 	expect(ledger.rows).toHaveLength(1);
+});
+
+describe("terminal cancellation through production writer", () => {
+	it.each([
+		"zero",
+		"partial",
+		"full",
+		"unknown",
+		"wrong_id",
+		"wrong_source",
+		"positive_then_zero",
+	] as const)(
+		"preserves the authoritative %s observation and capacity",
+		async (kind) => {
+			const row = boundaryRow({
+				attributes: { size_usdc: 4.95, token_id: "111" },
+			});
+			const receipt = mapOpenOrderToReceipt(
+				{
+					id: kind === "wrong_id" ? "another-order" : "boundary-order",
+					status: "CANCELED",
+					side: "BUY",
+					original_size: "5",
+					price: "0.99",
+					size_matched:
+						kind === "unknown"
+							? "unavailable"
+							: kind === "partial"
+								? "2"
+								: kind === "full"
+									? "5"
+									: "0",
+					created_at: NOW / 1000,
+				},
+				kind === "partial" || kind === "full"
+					? {
+							filledSizeUsdc: kind === "partial" ? 1.98 : 4.95,
+							totalShares: kind === "partial" ? 2 : 5,
+							fillPrice: 0.99,
+							tradeIds: ["authenticated-trade"],
+						}
+					: undefined,
+			);
+			if (kind === "positive_then_zero") {
+				await writeProductionReceipt(row, {
+					client_order_id: row.client_order_id,
+					receipt: {
+						...receipt,
+						status: "partial",
+						filled_size_usdc: 1.98,
+						total_shares: 2,
+						fill_price: 0.99,
+						attributes: { realizedFillSource: "clob_associated_trades" },
+					},
+				});
+			}
+			const v = venue();
+			v.port.getOrder = async () => ({ found: receipt });
+			const ledger = memoryLedger();
+			ledger.rows.push(row);
+			const { c } = client(() => [
+				candidate({ refusal: "market_closed", fact: null }),
+			]);
+			if (kind === "wrong_source") {
+				// A placement/cancel acknowledgement is not an authenticated order read.
+				await writeProductionReceipt(row, {
+					client_order_id: row.client_order_id,
+					receipt,
+				});
+			} else await runLateSettleTick(deps(c, ledger, v));
+			const expected = kind === "zero" ? 0 : kind === "partial" ? 1.98 : 4.95;
+			expect(rowCommittedUsdc(row)).toBe(expected);
+			if (kind === "wrong_id") {
+				expect(row.order_id).toBe("boundary-order");
+				expect(row.status).toBe("open");
+			}
+			if (kind === "zero")
+				expect(row.attributes?.filled_size_usdc).toBeUndefined();
+			if (
+				["unknown", "wrong_id", "wrong_source", "positive_then_zero"].includes(
+					kind,
+				)
+			) {
+				expect(row.attributes?.final_order_observation).toBeUndefined();
+			} else {
+				expect(row.attributes?.final_order_observation).toMatchObject({
+					source: "venue_get_order",
+					order_id: "boundary-order",
+					status: "canceled",
+					filled_size_usdc: expected,
+				});
+				row.position_lifecycle = "redeemed";
+				expect(rowCommittedUsdc(row)).toBe(0);
+			}
+			if (kind === "positive_then_zero")
+				expect(row.attributes?.filled_size_usdc).toBe(1.98);
+		},
+	);
+	it.each([
+		{ source: "data_api" },
+		{ order_id: "another-order" },
+		{ status: "open" },
+		{ fill_evidence: "arbitrary_json" },
+		{ observed_at: "" },
+		{ filled_size_usdc: null },
+		{ filled_size_usdc: -1 },
+	])("does not trust malformed saved final JSON %j", async (patch) => {
+		const row = boundaryRow({ attributes: { size_usdc: 4.95 } });
+		await writeProductionReceipt(row, {
+			client_order_id: row.client_order_id,
+			observation: "venue_get_order",
+			receipt: mapOpenOrderToReceipt({
+				id: "boundary-order",
+				status: "CANCELED",
+				side: "BUY",
+				original_size: "5",
+				size_matched: "0",
+				price: "0.99",
+				created_at: NOW / 1000,
+			}),
+		});
+		expect(rowCommittedUsdc(row)).toBe(0);
+		row.attributes = {
+			...row.attributes,
+			final_order_observation: {
+				...(row.attributes?.final_order_observation as Record<string, unknown>),
+				...patch,
+			},
+		};
+		for (const lifecycle of [null, "redeemed"] as const) {
+			row.position_lifecycle = lifecycle;
+			expect(rowCommittedUsdc(row)).toBe(4.95);
+		}
+	});
+});
+
+describe("returned event applicability at the real HTTP boundary", () => {
+	it.each(["empty", "unsupported", "valid"] as const)(
+		"persists and retries %s markets",
+		async (kind) => {
+			const one = boundaryEvent();
+			let reply: unknown = [
+				{
+					...one,
+					markets:
+						kind === "empty"
+							? []
+							: kind === "unsupported"
+								? [{ ...one.markets[0], sportsMarketType: "spread" }]
+								: one.markets,
+				},
+			];
+			const { provider } = boundaryProvider(() => reply);
+			const observations = await provider.readSportsEvents({
+				eventIds: ["ev1"],
+				observedAtMs: () => NOW,
+			});
+			if (kind === "valid") {
+				expect(observations[0]).toMatchObject({
+					conditionId: "0xcond",
+					refusal: null,
+				});
+				return;
+			}
+			const reason =
+				kind === "empty"
+					? "event_markets_empty"
+					: "event_moneyline_unavailable";
+			expect(observations).toEqual([
+				expect.objectContaining({
+					kind: "unavailable",
+					eventId: "ev1",
+					refusal: reason,
+				}),
+			]);
+			expect(observations[0]).not.toHaveProperty("conditionId");
+			expect(observations[0]).not.toHaveProperty("fact");
+			const ledger = memoryLedger();
+			ledger.rows.push(boundaryRow());
+			const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] =
+				[];
+			ledger.recordDecision = async (input) => {
+				records.push(input);
+			};
+			const v = venue();
+			const d = deps(provider, ledger, v);
+			await runLateSettleTick(d);
+			await runLateSettleTick({ ...d, now: () => NOW + 601_000 });
+			const refusals = records.filter((r) => r.reason === reason);
+			expect(refusals).toHaveLength(2);
+			expect(refusals[0]?.intent.source_observation).toMatchObject({
+				kind: "unavailable",
+				eventId: "ev1",
+				refusal: reason,
+				sourceId: "polymarket-gamma-sports-events",
+			});
+			expect(refusals[0]?.intent).not.toHaveProperty("condition_id");
+			expect(d.memory.processedEvents.has("ev1")).toBe(false);
+			expect(v.cancelled).toEqual([]);
+			expect(v.placed).toEqual([]);
+			reply = [one];
+			await runLateSettleTick(d);
+			expect(v.placed.length).toBeGreaterThan(0);
+		},
+	);
+	it.each([
+		{},
+		null,
+		[null],
+		[{ id: "ev1", slug: "nba", markets: null }],
+		[{ ...boundaryEvent(), markets: [{}] }],
+		[{ ...boundaryEvent(), score: {} }],
+	])(
+		"rejects malformed result/market payload %j without an empty success",
+		async (reply) => {
+			const { provider } = boundaryProvider(() => reply);
+			await expect(
+				provider.readSportsEvents({
+					eventIds: ["ev1"],
+					observedAtMs: () => NOW,
+				}),
+			).rejects.toThrow();
+		},
+	);
 });

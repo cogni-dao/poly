@@ -19,10 +19,13 @@
  * @public
  */
 
+import type { OrderReceipt } from "@cogni/poly-market-provider";
+
 import type {
   LedgerPositionLifecycle,
   LedgerRow,
   LedgerStatus,
+  UpdateStatusInput,
 } from "./order-ledger.types";
 
 export const RESTING_LEDGER_STATUSES = [
@@ -172,6 +175,23 @@ export function ledgerCountedIntentUsdc(row: LedgerRow): number {
 		proof.reason.length > 0
 	)
 		return 0;
+	const final = ledgerFinalCancellationUsdc(row);
+	if (final !== null) return final;
+	return Math.max(filled, numeric(row.attributes?.size_usdc));
+}
+
+/** Validated terminal cost only; null means the order reservation is unknown. */
+export function ledgerFinalCancellationUsdc(row: LedgerRow): number | null {
+	const numeric = (value: unknown, fallback?: number): number => {
+		if (value === undefined || value === null) return fallback ?? Number.POSITIVE_INFINITY;
+		if ((typeof value !== "number" && typeof value !== "string") ||
+			(typeof value === "string" && value.trim() === "")) return Number.POSITIVE_INFINITY;
+		const n = Number(value);
+		return Number.isFinite(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
+	};
+	const filled = numeric(row.attributes?.filled_size_usdc, 0);
+	const hasAcceptedShares = row.executed_shares !== undefined &&
+		(!Number.isFinite(row.executed_shares) || row.executed_shares > 0);
 	const final = row.attributes?.final_order_observation as
 		| Record<string, unknown>
 		| undefined;
@@ -198,5 +218,54 @@ export function ledgerCountedIntentUsdc(row: LedgerRow): number {
 	) {
 		return Math.max(filled, numeric(final.filled_size_usdc));
   }
-	return Math.max(filled, numeric(row.attributes?.size_usdc));
+	return null;
+}
+
+/** A local cancellation acknowledgement is insufficient: use the exact
+ * authenticated order's final cumulative observation, with explicit evidence. */
+export function finalCancellationObservation(
+	row: Pick<LedgerRow, "mode" | "order_id">,
+	receipt: OrderReceipt,
+	observedAt: string,
+): UpdateStatusInput["final_order_observation"] {
+	if (receipt.status !== "canceled" || receipt.order_id !== row.order_id)
+		return undefined;
+	const cost = receipt.filled_size_usdc;
+	if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0)
+		return undefined;
+	const matched = receipt.attributes?.sizeMatched;
+	const explicitZero =
+		(typeof matched === "number" ||
+			(typeof matched === "string" && matched.trim() !== "")) &&
+		Number.isFinite(Number(matched)) &&
+		Number(matched) === 0;
+	const shares = receipt.total_shares;
+	const price = receipt.fill_price;
+	const coherentFill =
+		typeof shares === "number" &&
+		Number.isFinite(shares) &&
+		shares > 0 &&
+		typeof price === "number" &&
+		Number.isFinite(price) &&
+		price > 0 &&
+		cost > 0 &&
+		Math.abs(shares * price - cost) <= Math.max(0.000001, cost * 0.000001);
+	const evidence =
+		(row.mode === "paper" && (receipt.attributes?.realizedFillSource === undefined || receipt.attributes?.realizedFillSource === "paper_order_receipt")) && (cost === 0 || coherentFill)
+			? ("paper_order_receipt" as const)
+			: cost === 0 && explicitZero
+				? ("explicit_zero_size_matched" as const)
+				: coherentFill &&
+						receipt.attributes?.realizedFillSource === "clob_associated_trades"
+					? ("clob_associated_trades" as const)
+					: undefined;
+	if (!evidence) return undefined;
+	return {
+		source: "venue_get_order",
+		order_id: receipt.order_id,
+		status: "canceled",
+		filled_size_usdc: cost,
+		observed_at: observedAt,
+		fill_evidence: evidence,
+	};
 }
