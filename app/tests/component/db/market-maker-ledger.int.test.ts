@@ -19,7 +19,10 @@ import {
 	type InsertPendingInput,
 } from "@/features/trading/order-ledger.types";
 import { billingAccounts, polyCopyTradeFills, users } from "@/shared/db/schema";
-import { marketMakerTargetId } from "@/shared/util/poly-target-id";
+import {
+	lateSettleTargetId,
+	marketMakerTargetId,
+} from "@/shared/util/poly-target-id";
 
 vi.mock("@/bootstrap/container", () => ({
 	getContainer: () => ({
@@ -177,6 +180,17 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
 			2.35,
 		);
+		await expect(
+			h.ledger.insertPending(h.quote("101", "0")),
+		).rejects.toBeInstanceOf(AlreadyRestingError);
+		await expect(
+			h.tenant.insertPending(h.quote("101", "0")),
+		).rejects.toBeInstanceOf(AlreadyRestingError);
+		// Repeating the operation grants no new insertion ownership.
+		expect(await h.tenant.claimPending(first)).toEqual({
+			inserted: false,
+			mode: "paper",
+		});
 		await h.ledger.markOrderId({
 			client_order_id: first.intent.client_order_id,
 			observation: "venue_get_order",
@@ -225,6 +239,81 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 		expect(open).toMatchObject([
 			{ client_order_id: replacement.intent.client_order_id },
 		]);
+	});
+
+	it("serializes uncapped same-slot attempts but preserves distinct late-settle level targets", async () => {
+		const h = await harness();
+		const results = await Promise.allSettled(
+			Array.from({ length: 4 }, () =>
+				h.tenant.claimPending(h.quote("101", "0")),
+			),
+		);
+		expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+		for (const result of results)
+			if (result.status === "rejected")
+				expect(result.reason).toBeInstanceOf(AlreadyRestingError);
+		const levels = ["0.9900", "0.9950"].map((level) => {
+			const input = h.quote("202", level);
+			input.target_id = lateSettleTargetId(level);
+			input.intent = {
+				...input.intent,
+				attributes: {
+					...input.intent.attributes,
+					algorithm_id: "poly.late-settle",
+				},
+			};
+			return input;
+		});
+		expect(
+			await Promise.all(levels.map((input) => h.tenant.claimPending(input))),
+		).toEqual([
+			{ inserted: true, mode: "paper" },
+			{ inserted: true, mode: "paper" },
+		]);
+		const firstLevel = levels[0];
+		if (!firstLevel) throw new Error("missing level fixture");
+		await expect(
+			h.tenant.claimPending({
+				...firstLevel,
+				fill_id: randomUUID(),
+				intent: { ...firstLevel.intent, client_order_id: randomUUID() },
+			}),
+		).rejects.toBeInstanceOf(AlreadyRestingError);
+	});
+
+	it("keeps exact acquired exposure after terminal partial cancellation before replacement", async () => {
+		const h = await harness();
+		const first = h.quote("101", "0");
+		await h.ledger.insertPending(first);
+		await h.ledger.markOrderId({
+			client_order_id: first.intent.client_order_id,
+			observation: "venue_get_order",
+			receipt: {
+				order_id: "partial-order",
+				client_order_id: first.intent.client_order_id,
+				status: "canceled",
+				filled_size_usdc: 0.94,
+				fill_price: 0.47,
+				total_shares: 2,
+				attributes: { realizedFillSource: "paper_order_receipt" },
+				submitted_at: new Date().toISOString(),
+			},
+		});
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			0.94,
+		);
+		await h.tenant.insertPending(h.quote("101", "0"));
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			3.29,
+		);
+		const row = (
+			await h.ledger.listRecent({ billing_account_id: h.account })
+		).find((row) => row.client_order_id === first.intent.client_order_id);
+		expect(row).toMatchObject({
+			status: "canceled",
+			executed_shares: 2,
+			attributes: { filled_size_usdc: 0.94 },
+		});
 	});
 
 	it("sweeps the family's open rows only after 10 minutes; other rows keep the 2-minute TTL", async () => {

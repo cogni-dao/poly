@@ -1063,11 +1063,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			) {
 				throw new Error("invalid_cap_intent");
 			}
-      if (
-        input.max_market_intent_usdc !== undefined &&
-        input.intent.side === "BUY" &&
-        intentTokenId !== undefined
-      ) {
+      if (intentTokenId !== undefined) {
         const maxMarketIntentUsdc = input.max_market_intent_usdc;
         const lockToken = intentTokenId;
         // `db.transaction()` opens a top-level tx when `db` is `deps.db` and
@@ -1096,33 +1092,58 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           await tx.execute(
 						sql`SELECT pg_advisory_xact_lock(hashtext(${`${input.billing_account_id}:${input.intent.market_id}:${lockToken}`}))`,
           );
-          const rows = await tx
-            .select({
-							sum: sum(reservedIntentUsdc),
-            })
+          // Preserve PK idempotency before checking the unresolved slot or cap.
+          const [existing] = await tx
+            .select({ fillId: polyCopyTradeFills.fillId })
             .from(polyCopyTradeFills)
-            .where(
-              and(
-                eq(
-                  polyCopyTradeFills.billingAccountId,
-									input.billing_account_id,
-                ),
+            .where(and(
+              eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
+              eq(polyCopyTradeFills.targetId, input.target_id),
+              eq(polyCopyTradeFills.fillId, input.fill_id),
+            ))
+            .limit(1);
+          if (existing) return false;
+          // Same predicate as resting/recovery readers. Holding closure and a
+          // cancel acknowledgement cannot free a slot. Targets remain distinct
+          // (late-settle gives each ladder level its own target identity).
+          const [occupied] = await tx
+            .select({ fillId: polyCopyTradeFills.fillId })
+            .from(polyCopyTradeFills)
+            .where(and(
+              eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
+              eq(polyCopyTradeFills.targetId, input.target_id),
+              eq(polyCopyTradeFills.marketId, input.intent.market_id),
+              sql`${polyCopyTradeFills.attributes}->>'token_id' = ${lockToken}`,
+              unresolvedOrder,
+            ))
+            .limit(1);
+          if (occupied) {
+            throw new AlreadyRestingError(
+              input.billing_account_id, input.target_id, input.intent.market_id,
+            );
+          }
+          if (maxMarketIntentUsdc !== undefined && input.intent.side === "BUY") {
+            const rows = await tx
+              .select({ sum: sum(reservedIntentUsdc) })
+              .from(polyCopyTradeFills)
+              .where(and(
+                eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
                 eq(polyCopyTradeFills.marketId, input.intent.market_id),
                 sql`${polyCopyTradeFills.attributes}->>'token_id' = ${lockToken}`,
-							),
-            );
-          const currentIntent = Number(rows[0]?.sum ?? 0);
-					if (!Number.isFinite(currentIntent) || currentIntent < 0)
-						throw new Error("invalid_reservation");
-          if (currentIntent + input.intent.size_usdc > maxMarketIntentUsdc) {
-            throw new PositionCapReachedError(
-              input.billing_account_id,
-              input.intent.market_id,
-              lockToken,
-              currentIntent,
-              input.intent.size_usdc,
-							maxMarketIntentUsdc,
-            );
+              ));
+            const currentIntent = Number(rows[0]?.sum ?? 0);
+            if (!Number.isFinite(currentIntent) || currentIntent < 0)
+              throw new Error("invalid_reservation");
+            if (currentIntent + input.intent.size_usdc > maxMarketIntentUsdc) {
+              throw new PositionCapReachedError(
+                input.billing_account_id,
+                input.intent.market_id,
+                lockToken,
+                currentIntent,
+                input.intent.size_usdc,
+                maxMarketIntentUsdc,
+              );
+            }
           }
           return insert(tx);
         });

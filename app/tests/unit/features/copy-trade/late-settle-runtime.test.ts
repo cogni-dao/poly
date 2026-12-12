@@ -3631,7 +3631,25 @@ describe("ownership repair", () => {
 			market_id: "market",
 			token_id: "111",
 		});
-		expect(selected).toHaveLength(5);
+		// Exact operation lookup and unresolved-slot admission now share the
+		// existing lock with capacity. No holding lifecycle can bypass them.
+		const slot = selected.find(
+			(query) =>
+				query.projection &&
+				"fillId" in query.projection &&
+				new PgDialect()
+					.sqlToQuery(query.predicate)
+					.sql.includes("final_order_observation"),
+		);
+		expect(slot).toBeDefined();
+		if (!slot) throw new Error("missing unresolved slot query");
+		const admission = new PgDialect().sqlToQuery(slot.predicate);
+		expect(admission.params).toContain(ACCOUNT);
+		expect(admission.params).toContain(lateSettleTargetId("0.9900"));
+		expect(admission.params).toContain("market");
+		expect(admission.params).toContain("111");
+		expect(admission.sql).toContain("'canceled'");
+		expect(admission.sql).toContain("non_execution_proof");
 		for (const query of selected) {
 			const sql = new PgDialect().sqlToQuery(query.predicate).sql;
 			expect(sql).not.toContain('"position_lifecycle"');
