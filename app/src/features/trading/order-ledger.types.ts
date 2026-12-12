@@ -685,6 +685,8 @@ export interface OrderLedger {
   markOrderId(params: {
     client_order_id: string;
     receipt: OrderReceipt;
+    /** Set only for an authenticated exact-order getOrder result. */
+    observation?: "venue_get_order";
   }): Promise<void>;
 
   /** Transition pending → error. `error` is stored in `attributes.error`. */

@@ -83,6 +83,8 @@ import {
   type UpdateStatusInput,
 } from "./order-ledger.types";
 
+import { finalCancellationObservation } from "./ledger-lifecycle";
+
 /**
  * bug.5023 — `snapshotState.cidRows` (the COID/fill_id dedup arrays) is
  * bounded to fills `created_at` within this many days. Anything older is
@@ -1388,6 +1390,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
   async function markReceiptOnDb(db: AnyDb, params: {
     client_order_id: string;
     receipt: import("@cogni/poly-market-provider").OrderReceipt;
+    observation?: "venue_get_order";
   }, predicate: import("drizzle-orm").SQL, requireVisible = false): Promise<void> {
       const status: LedgerRow["status"] = mapReceiptStatus(
 				params.receipt.status,
@@ -1403,6 +1406,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         );
         const [current] = await tx
           .select({
+            orderId: polyCopyTradeFills.orderId,
             mode: polyCopyTradeFills.mode,
             price: polyCopyTradeFills.price,
             shares: polyCopyTradeFills.shares,
@@ -1417,6 +1421,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           if (requireVisible) throw new Error("ledger_receipt_not_found");
           return;
         }
+        if (params.observation === "venue_get_order" && current.orderId &&
+            current.orderId !== params.receipt.order_id) {
+          throw new Error("ledger_receipt_order_identity_mismatch");
+        }
+        const finalObservation = params.observation === "venue_get_order"
+          ? finalCancellationObservation(
+              { mode: current.mode, order_id: current.orderId ?? params.receipt.order_id },
+              params.receipt, new Date().toISOString())
+          : undefined;
+        const acceptFinal = finalObservation !== undefined &&
+          !regressesVerifiedCost(current, finalObservation.filled_size_usdc) &&
+          !(finalObservation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0);
         const nextStatus = monotonicLedgerStatus(current.status, status);
         const positionLifecycle = lifecycleFromOrderUpdate(
           nextStatus,
@@ -1443,6 +1459,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         });
         const attributesPatch = {
           submitted_at: params.receipt.submitted_at,
+          ...(acceptFinal ? { final_order_observation: finalObservation } : {}),
           ...(fill?.attributes ?? {}),
         };
         await tx
