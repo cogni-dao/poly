@@ -13528,7 +13528,7 @@
   "raw/activity-trade.jsonl.gz": "6934ff29ec1adb03fd61db329e1583a24299f55c66728d59b23c6d1666d1c5c2",
   "raw/gamma-markets.jsonl.gz": "578beca75f479a4afad01d8d3fc51bc0baf4f8cb75ab9e09553a892cd48829c8",
   "raw/trades-week.jsonl.gz": "e50513e9f87caa3ccf9922adceb17d479e2fbfe7a6714a95f7805fc41a5cc628",
-  "README.md": "ea7ab46cd185921f556dfd11ef954e34cceadf47fdd00988a4b3cc02c52d2998",
+  "README.md": "65ee83d4d431d7f0c6928b8353077175fe8d8079f288ddb897f5c9bd98315268",
   "data/chunks.txt": "b1188fdb2812c2582656d372504c333062cee7e85adf2b1b7f3221b0480d8e3a",
   "data/gamma-sports.json": "76a173b13d3c17ac0801447f494f77330600d214b54616126d3e03463fd997a8",
   "data/user-pnl-all-1d.json": "683109b427b54941d94211bbeef489af2111c13f67ffd2aa3672ff9f533955e6",
@@ -13536,11 +13536,13 @@
   "out/results.json": "7ad118649a21adf6b9fb6331c783a2da79b687f5f567918bc20e0097264c9135",
   "out/results.md": "7fce232b9de46915821bfcab607749f2570faecfc90f6eeea8de47cdfd7e39b1",
   "out/robustness.md": "f49e5e7c23f7415f6d784f5b4fab0228c5988bfacc9543448d34e524e8e4e614",
+  "out/spot-check-redeem.md": "f62b006a37d3328b81650398f5046c9c840cd88fe5822964fd1896cf00ab846c",
   "scripts/manifest.py": "676d379e64036c9b918d3df400e630b69bc0ad2dacc14c76ea65c8a2aaffd80b",
   "scripts/pull_activity.py": "722b4c9c12dac9158e8c3c4eaa5af7fd1c2cafeeaa064975995b503452d5681f",
   "scripts/pull_gamma.py": "f6cc8626ffbb0684e914f60ff13854b2e147d85d4aad9d6c0f5c4bdbee58273e",
   "scripts/pull_trades_week.py": "b6ea131a3375bc1a4a9a21299dca35efa80bac0efa7d4988254924c76e124d50",
   "scripts/reduce.py": "e52ec0e5e34e0d0f9b4bffe36603b083686d0064022dd60cbfc7429fe5670fc2",
-  "scripts/robustness.py": "438a2fdcf77091b990e4036e9d0cfc3cca22731e1f78888a696958e3f9fe80ec"
+  "scripts/robustness.py": "438a2fdcf77091b990e4036e9d0cfc3cca22731e1f78888a696958e3f9fe80ec",
+  "scripts/spot_check_redeem.py": "cb189b07b96f28cf40976abc5d645dfff300fec03cdc3888518e14ed452913e3"
  }
 }

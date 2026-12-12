@@ -27,13 +27,14 @@ Raw pulls (activity 86 MB, Gamma 21 MB) are not committed. `manifest.json` pins 
 - Edge = 100 x sum pair P&L / sum pairs (cents per pair, pair-weighted). t_pair = mean / se of per-market edge, two-sided markets. t_net = mean / se of per-market net / cost, all markets.
 - PASS: two-sided n >= 100, edge >= +1.0 c, t_pair >= 2, net P&L > 0 with one-sided markets. STRONG adds pair cost <= 0.985 and t_pair >= 3.
 
-Run: `python3 -I scripts/reduce.py --activity raw/activity-trade.jsonl.gz --gamma raw/gamma-markets.jsonl.gz --sports data/gamma-sports.json --out-json out/results.json --out-md out/results.md`, then `python3 -I scripts/robustness.py out/results-markets.csv.gz out/robustness.md`.
+Run: `python3 -I scripts/reduce.py --activity raw/activity-trade.jsonl.gz --gamma raw/gamma-markets.jsonl.gz --sports data/gamma-sports.json --out-json out/results.json --out-md out/results.md`, then `python3 -I scripts/robustness.py out/results-markets.csv.gz out/robustness.md` and `python3 -I scripts/spot_check_redeem.py out/results-markets.csv.gz out/spot-check-redeem.md`.
 
 ## Deviations from the pre-registration
 
 1. The pull walked ten 10-day chunks in parallel with the `start`/`end` query params, not one cursor walk from the newest row. The serial walk ran at 2 s a page. Same endpoint, same filter; chunks overlap by 1 s and rows dedupe.
 2. A condition with any fill before the window start is excluded, in addition to the 24 h guard. Both guard against truncated campaigns.
 3. `out/robustness.md` is not pre-registered: event-clustered t and the edge per 30-day third. These are two more trials.
+4. `out/spot-check-redeem.md` is not pre-registered: on 8 random two-sided markets (2 each in NBA moneyline, soccer moneyline, NBA total, tennis moneyline), the payout from Gamma's final prices equals RN1's REDEEM cash to the cent, and the fill counts equal the per-condition `/v2/activity` read.
 
 ## Results
 
@@ -63,7 +64,7 @@ All 30 cells: `out/results.md`. USD, before rebates and rewards.
 ## Limits
 
 - Rows are not reconciled to chain logs. The `trade_count` check agrees within 0.5% per chunk.
-- Settlement is Gamma's final price, not RN1's REDEEM rows.
+- Settlement is Gamma's final price. RN1's REDEEM cash agrees on 8 sampled markets; the other markets are not checked against REDEEM rows.
 - Pairing averages each leg over the whole campaign; it is not FIFO and not a simultaneous quote.
 - No row carries a maker or taker flag, so the edge is not split by role. Game phase is not split.
 - Markets in one event are correlated. The pre-registered t treats them as independent; the event-clustered t in `out/robustness.md` does not.
