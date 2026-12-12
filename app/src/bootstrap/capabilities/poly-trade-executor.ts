@@ -717,16 +717,31 @@ async function buildExecutor(
     });
   };
 
+  const assertDispatchEligible = (intent: OrderIntent): void => {
+    const reason = intent.dispatch_signal?.aborted
+      ? "dispatch_aborted"
+      : intent.dispatch_deadline_at_ms !== undefined &&
+          (!Number.isFinite(intent.dispatch_deadline_at_ms) ||
+            Date.now() >= intent.dispatch_deadline_at_ms)
+        ? "dispatch_deadline_exceeded"
+        : null;
+    if (reason) throw new PolyTradeExecutorError(
+      "not_authorized", `Order was not dispatched: ${reason}`, reason
+    );
+  };
+
   const authorizedPlaceTimed = async (
     intent: OrderIntent,
     stage: Record<string, number>
   ): Promise<OrderReceipt> => {
+    assertDispatchEligible(intent);
     const authorizeStarted = Date.now();
     const authz = await walletPort.authorizeIntent(
       billingAccountId,
       toOrderIntentSummary(intent)
     );
     stage.authorize_ms = Date.now() - authorizeStarted;
+    assertDispatchEligible(intent);
     if (!authz.ok) {
       deps.metrics.incr("poly_authorize_denied_total", {
         reason: authz.reason,
@@ -756,6 +771,7 @@ async function buildExecutor(
       const collateralStarted = Date.now();
       const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
       stage.collateral_ms = Date.now() - collateralStarted;
+      assertDispatchEligible(intent);
       const preflightFailure = evaluateClobCollateralPreflight({
         requiredAtomic,
         balanceAtomic: collateral.balanceAtomic,

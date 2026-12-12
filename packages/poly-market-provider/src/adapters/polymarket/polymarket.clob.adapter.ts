@@ -22,6 +22,8 @@
  * @public
  */
 
+import { createHmac } from "node:crypto";
+
 import {
   type ApiKeyCreds,
   AssetType,
@@ -30,8 +32,8 @@ import {
   OrderType,
   Side,
   SignatureTypeV2,
-  type Trade,
   type TickSize,
+  type Trade,
 } from "@polymarket/clob-client-v2";
 import { z } from "zod";
 
@@ -344,6 +346,8 @@ export interface PolymarketClobAdapterConfig {
    * clob-client-v2 remains only for reads and legacy EOA compatibility.
    */
   v2OrderClient?: PolymarketV2OrderClient;
+  /** Native signed-order dispatch transport; injected for offline proof. */
+  fetchImpl?: typeof fetch;
   /**
    * Structured-log sink. Defaults to a no-op; the node-app bootstrap should
    * pass a pino child logger bound with `{component: "poly-clob-adapter"}`.
@@ -382,7 +386,32 @@ type PolymarketV2OrderResponse =
   | PolymarketV2AcceptedOrder
   | PolymarketV2RejectedOrder;
 
+interface PolymarketSignedOrder {
+  builder: string;
+  expiration: number | string;
+  maker: string;
+  makerAmount: string;
+  metadata: string;
+  salt: string;
+  side: "BUY" | "SELL";
+  signature: string;
+  signatureType: number;
+  signer: string;
+  takerAmount: string;
+  timestamp: string;
+  tokenId: string;
+  orderType: string;
+  postOnly?: boolean;
+}
+
 export interface PolymarketV2OrderClient {
+  readonly account?: { readonly signer: string };
+  createLimitOrder?(
+    request: Parameters<PolymarketV2OrderClient["placeLimitOrder"]>[0]
+  ): Promise<PolymarketSignedOrder>;
+  createMarketOrder?(
+    request: Parameters<PolymarketV2OrderClient["placeMarketOrder"]>[0]
+  ): Promise<PolymarketSignedOrder>;
   cancelOrder?(request: { orderId: string }): Promise<unknown>;
   placeLimitOrder(request: {
     assetId: string;
@@ -557,12 +586,16 @@ export class PolymarketClobAdapter implements MarketProviderPort {
   private readonly metrics: MetricsPort;
   private readonly chainId: Chain;
   private readonly v2OrderClient: PolymarketV2OrderClient | undefined;
+  private readonly dispatchConfig: Pick<PolymarketClobAdapterConfig, "creds" | "host" | "fetchImpl">;
 
   constructor(config: PolymarketClobAdapterConfig) {
     installClobSdkDiagnosticSuppression();
     this.funderAddress = config.funderAddress;
     this.chainId = config.chainId ?? Chain.POLYGON;
     this.v2OrderClient = config.v2OrderClient;
+    this.dispatchConfig = {
+      creds: config.creds, host: config.host, fetchImpl: config.fetchImpl,
+    };
     this.client = new ClobClient({
       host: config.host ?? DEFAULT_CLOB_HOST,
       chain: this.chainId,
@@ -579,6 +612,80 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       funder: this.funderAddress,
     });
     this.metrics = config.metrics ?? noopMetrics;
+  }
+
+  private assertDispatchEligible(intent: OrderIntent): void {
+    const code = intent.dispatch_signal?.aborted
+      ? "dispatch_aborted"
+      : intent.dispatch_deadline_at_ms !== undefined &&
+          (!Number.isFinite(intent.dispatch_deadline_at_ms) ||
+            Date.now() >= intent.dispatch_deadline_at_ms)
+        ? "dispatch_deadline_exceeded"
+        : null;
+    if (code) {
+      throw new ClobRejectionError(`Order was not dispatched: ${code}`, {
+        error_code: code,
+        response_keys: [],
+        reason: code,
+      });
+    }
+  }
+
+  /** SDK signs; this transport fences the POST after all signing/auth awaits.
+   * Payload and L2 auth match the pinned official SDK orders/post.ts contract.
+   * No allowance recovery/retry: after dispatch, failures remain ambiguous.
+   */
+  private async postGuardedOrder(
+    intent: OrderIntent,
+    order: PolymarketSignedOrder
+  ): Promise<unknown> {
+    const config = this.dispatchConfig;
+    const signer = this.v2OrderClient?.account?.signer;
+    if (!signer) throw new ClobRejectionError("Dispatch guard unavailable", {
+      error_code: "dispatch_guard_unavailable", response_keys: [],
+    });
+    const body = JSON.stringify({
+      deferExec: false,
+      order: {
+        builder: order.builder, expiration: `${order.expiration}`,
+        maker: order.maker, makerAmount: order.makerAmount,
+        metadata: order.metadata, salt: Number(BigInt(order.salt)),
+        side: order.side, signature: order.signature,
+        signatureType: order.signatureType, signer: order.signer,
+        takerAmount: order.takerAmount, timestamp: order.timestamp,
+        tokenId: order.tokenId,
+      },
+      orderType: order.orderType, owner: config.creds.key,
+      ...(order.postOnly === true ? { postOnly: true } : {}),
+    });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = createHmac("sha256", Buffer.from(config.creds.secret, "base64"))
+      .update(`${timestamp}POST/order${body}`).digest("base64")
+      .replace(/\+/g, "-").replace(/\//g, "_");
+    const request: RequestInit = {
+      method: "POST", body, redirect: "error",
+      headers: {
+        "content-type": "application/json", POLY_ADDRESS: signer,
+        POLY_API_KEY: config.creds.key, POLY_PASSPHRASE: config.creds.passphrase,
+        POLY_SIGNATURE: signature, POLY_TIMESTAMP: `${timestamp}`,
+      },
+      ...(intent.dispatch_signal ? { signal: intent.dispatch_signal } : {}),
+    };
+    const dispatch = config.fetchImpl ?? fetch;
+    const url = `${(config.host ?? DEFAULT_CLOB_HOST).replace(/\/$/, "")}/order`;
+    this.assertDispatchEligible(intent);
+    const response = await dispatch(url, request);
+    const result: unknown = await response.json();
+    // Receipt translation owns structured venue rejection; network/body errors
+    // must keep their ambiguous classification after a POST was attempted.
+    if (!response.ok) {
+      const error = new Error(`Guarded order HTTP failure (${response.status})`);
+      attachDetailsIfMissing(error, {
+        ...classifyClobFailure(result), http_status: response.status,
+      });
+      throw error;
+    }
+    return result;
   }
 
   listMarkets(_params?: ListMarketsParams): Promise<NormalizedMarket[]> {
@@ -805,7 +912,9 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       // MUST pre-check before signing. The share-space guard below runs
       // regardless of whether the coordinator already scaled the intent.
       const metadataStarted = Date.now();
+      this.assertDispatchEligible(intent);
       const meta = await this.placementMetadata(tokenId);
+      this.assertDispatchEligible(intent);
       stageMs.metadata_ms = Date.now() - metadataStarted;
       stageMs.metadata_cache_hits = meta.hits;
       tickSize = meta.tickSize;
@@ -855,7 +964,32 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 
       let response: unknown;
       const sdkStarted = Date.now();
-      if (placement === "limit") {
+      const guarded = intent.dispatch_deadline_at_ms !== undefined ||
+        intent.dispatch_signal !== undefined;
+      if (guarded) {
+        const client = this.v2OrderClient;
+        if (!client?.account?.signer ||
+            (placement === "limit" ? !client.createLimitOrder : !client.createMarketOrder)) {
+          throw new ClobRejectionError("Dispatch guard unavailable", {
+            error_code: "dispatch_guard_unavailable", response_keys: [],
+          });
+        }
+        orderTypeUsed = placement === "limit" ? OrderType.GTC : OrderType.FOK;
+        const signed = placement === "limit" && client.createLimitOrder
+          ? await client.createLimitOrder({
+              assetId: tokenId, price: limitPrice, size: shareSize,
+              side: intent.side, postOnly,
+            })
+          : client.createMarketOrder ? await client.createMarketOrder(intent.side === "BUY"
+              ? { assetId: tokenId, amount: effectiveUsdc, maxPrice: limitPrice,
+                  orderType: "FOK", side: "BUY" }
+              : { assetId: tokenId, shares: shareSize, minPrice: limitPrice,
+                  orderType: "FOK", side: "SELL" }) : null;
+        if (!signed) throw new ClobRejectionError("Dispatch guard unavailable", {
+          error_code: "dispatch_guard_unavailable", response_keys: [],
+        });
+        response = await this.postGuardedOrder(intent, signed);
+      } else if (placement === "limit") {
         orderTypeUsed = OrderType.GTC;
         response = this.v2OrderClient
           ? mapV2OrderResponse(
@@ -1800,6 +1934,9 @@ export const POLY_CLOB_ERROR_CODES = {
   emptyResponse: "empty_response",
   httpError: "http_error",
   collateralPreflightUnavailable: "collateral_preflight_unavailable",
+  dispatchDeadlineExceeded: "dispatch_deadline_exceeded",
+  dispatchAborted: "dispatch_aborted",
+  dispatchGuardUnavailable: "dispatch_guard_unavailable",
   unknown: "unknown",
 } as const;
 export type PolyClobErrorCode =

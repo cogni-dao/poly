@@ -70,6 +70,12 @@ export const OrderIntentSchema = z.object({
   limit_price: z.number().positive(),
   /** Caller idempotency key — adapters pass verbatim to the platform. */
   client_order_id: z.string().min(1),
+  /** Absolute Unix epoch milliseconds; refuse dispatch at or after this time.
+   * This bounds request eligibility, not the lifetime of an accepted order.
+   */
+  dispatch_deadline_at_ms: z.number().finite().int().optional(),
+  /** Optional in-process stop signal; never serialized onto the venue wire. */
+  dispatch_signal: z.instanceof(AbortSignal).optional(),
   /**
    * Platform-specific placement fields (e.g., Polymarket `asset` = ERC1155 token id,
    * `orderType` = GTC/FOK). Adapters interpret; callers do not populate unless
