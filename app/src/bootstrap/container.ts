@@ -2790,9 +2790,11 @@ function createContainer(): Container {
 				lane: { ...resolved.lane, createdByUserId },
 				isCurrent: current,
 				listGameMarkets: (window) =>
-					resolved.lane.market.kind === "live_nba_moneyline_and_total"
-						? gamma.listMoneylinesAndNbaTotals(window)
-						: gamma.listMoneylines(window),
+					resolved.lane.market.kind === "live_soccer_then_nba"
+						? gamma.listCanaryMarkets(window)
+						: resolved.lane.market.kind === "live_nba_moneyline_and_total"
+							? gamma.listMoneylinesAndNbaTotals(window)
+							: gamma.listMoneylines(window),
 				// task.1791071078 — the canary's loss stop, budget and open-cost
 				// cap: the maker's own fills in the ledger, marked at Gamma prices.
 				...(resolved.lane.risk === undefined
