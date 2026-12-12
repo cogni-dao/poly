@@ -29,6 +29,7 @@ import { isFixedQualificationReservation } from "@/features/deploy-qualification
 import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { noteLedgerInsertMs } from "./place-timing";
 import {
   polyAlgorithmInputSnapshots,
   polyCopyTradeDecisions,
@@ -135,6 +136,14 @@ export interface OrderLedgerDeps {
    * real driver split.
    */
   db: PostgresJsDatabase<Record<string, unknown>>;
+  /**
+   * bug.5129 — the trading hot-path pool (service role, BYPASSRLS, same
+   * credentials as `db`) for the per-order writes on the placement path:
+   * `markOrderId`, `markError`, `markCanceled`. Single-row statements keyed by
+   * `client_order_id`, so they never queue behind job scans on `db`.
+   * Absent = `db`, identical to before.
+   */
+  hotDb?: PostgresJsDatabase<Record<string, unknown>>;
   /**
    * Drizzle client wired to the RLS-enforced `app_user` role. Used by every
    * read on the `TenantOrderLedger` returned by `forTenant(ctx)` — wrapped
@@ -338,6 +347,32 @@ function materializeIntentAggregates(
 
 export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
   const log = deps.logger.child({ component: "order-ledger" });
+  // bug.5129 — per-order placement writes go to the trading hot-path pool when wired.
+  // HOT_WRITE_FALLS_BACK: a failed hot-pool write (53300, statement timeout, dead
+  // connection) is retried ONCE on the shared service pool. Each of these writes
+  // is idempotent by client_order_id (markReceipt is monotonic), so a retry after
+  // an ambiguous failure cannot double-apply.
+  const onHotPool = async <T>(
+    op: "mark_order_id" | "mark_error" | "mark_canceled",
+    clientOrderId: string,
+    write: (db: AnyDb) => Promise<T>,
+  ): Promise<T> => {
+    if (!deps.hotDb || deps.hotDb === deps.db) return write(deps.db);
+    try {
+      return await write(deps.hotDb);
+    } catch (err) {
+      log.warn(
+        {
+          event: EVENT_NAMES.POLY_LEDGER_HOT_POOL_FALLBACK,
+          op,
+          client_order_id: clientOrderId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        "trading pool write failed; retrying once on the service pool",
+      );
+      return write(deps.db);
+    }
+  };
 
   // `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
   // transaction around each tenant-scoped read so Postgres RLS on
@@ -406,6 +441,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       // serializing concurrent inserts on the same (billing, market, token)
       // tuple, same semantics as the root path.
       insertPending: async (input: TenantScopedInsertPendingInput) => {
+        // bug.5129: the executor's place_timing line reads this as ledger_insert_ms.
+        const insertStartedAt = performance.now();
         // Venue read first, OUTSIDE the tenant transaction (see the `mode`
         // param docs on `insertPendingOnDb`).
         const mode = await deps.resolveExecutionMode(ctx.billing_account_id);
@@ -418,8 +455,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               created_by_user_id: ctx.created_by_user_id,
             },
 						mode,
+						true,
 					),
         );
+        noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
         return mode;
       },
       readOperation: (target_id, fill_id) =>
@@ -441,14 +480,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.clientOrderId, receipt.client_order_id),
           ) ?? sql`false`, true)),
       claimPending: async (input: TenantScopedInsertPendingInput) => {
+        const insertStartedAt = performance.now();
         const mode = await deps.resolveExecutionMode(ctx.billing_account_id);
         const inserted = await scoped(async (tx) =>
           insertPendingOnDb(tx, {
             ...input,
             billing_account_id: ctx.billing_account_id,
             created_by_user_id: ctx.created_by_user_id,
-          }, mode),
+          }, mode, true),
         );
+        noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
         return { inserted, mode };
       },
       recordDecision: async (input: TenantScopedRecordDecisionInput) => {
@@ -817,11 +858,20 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
    *   holds an `appDb` transaction when it calls this, and awaiting a second
    *   pool's connection from inside an open transaction is how a saturated pool
    *   turns a cheap SELECT into a stall.
+   * @param inTenantTransaction - true when `db` is already the `withTenantScope`
+   *   transaction (bug.5129). The capped path then runs lock → cap SUM → INSERT
+   *   directly on that transaction instead of opening a SAVEPOINT (two fewer
+   *   round trips on the app connection). Atomicity is unchanged: the
+   *   `pg_advisory_xact_lock` is held until the outer COMMIT either way, and the
+   *   SUM is a LATER statement than the lock, so under READ COMMITTED its
+   *   snapshot includes every competitor that committed before the lock was
+   *   granted. Any throw still aborts the whole tenant transaction.
    */
   async function insertPendingOnDb(
     db: AnyDb,
     input: InsertPendingInput,
 		mode: LedgerMode,
+		inTenantTransaction = false,
   ): Promise<boolean> {
     if (!isCanonicalTokenId(input.intent.attributes?.token_id) && !(input.intent.attributes?.token_id === undefined && isFixedQualificationReservation({
       billing_account_id: input.billing_account_id,
@@ -998,7 +1048,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         // tuple's cap-check serialization, not correctness. The two fixed
         // string keys are asserted non-colliding in
         // tests/component/jobs/job-leader-election.int.test.ts.
-        return await db.transaction(async (tx: AnyDb) => {
+        const cappedInsert = async (tx: AnyDb) => {
           await tx.execute(
 						sql`SELECT pg_advisory_xact_lock(hashtext(${`${input.billing_account_id}:${input.intent.market_id}:${lockToken}`}))`,
           );
@@ -1032,7 +1082,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             );
           }
           return insert(tx);
-        });
+        };
+        return inTenantTransaction
+          ? await cappedInsert(db)
+          : await db.transaction(cappedInsert);
       } else {
         return await insert(db);
       }
@@ -1420,12 +1473,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     // running on `deps.db`. `forTenant(ctx).insertPending` is the
     // RLS-enforced canonical surface; both paths share one implementation.
     async insertPending(input: InsertPendingInput): Promise<void> {
+      const insertStartedAt = performance.now();
       const mode = await deps.resolveExecutionMode(input.billing_account_id);
       await insertPendingOnDb(deps.db, input, mode);
+      noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
     },
 
-    markOrderId: (params) => markReceiptOnDb(deps.db, params,
-      eq(polyCopyTradeFills.clientOrderId, params.client_order_id)),
+    markOrderId: (params) =>
+      onHotPool("mark_order_id", params.client_order_id, (db) =>
+        markReceiptOnDb(db, params,
+          eq(polyCopyTradeFills.clientOrderId, params.client_order_id))),
 
     async markError(params: {
       client_order_id: string;
@@ -1438,7 +1495,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         params.error.length > 512
           ? `${params.error.slice(0, 512)}…`
           : params.error;
-      await deps.db
+      await onHotPool("mark_error", params.client_order_id, (db) => db
         .update(polyCopyTradeFills)
         .set({
 					status: sql`CASE WHEN ${polyCopyTradeFills.orderId} IS NOT NULL
@@ -1454,7 +1511,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						},
           )}::jsonb`,
         })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id));
+        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id)));
     },
 
     // bug.5022 — legacy root entry point. Delegates to `recordDecisionOnDb`
@@ -1670,7 +1727,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       client_order_id: string;
       reason: LedgerCancelReason;
     }): Promise<void> {
-      await deps.db
+      await onHotPool("mark_canceled", params.client_order_id, (db) => db
         .update(polyCopyTradeFills)
         .set({
           status: "canceled",
@@ -1679,7 +1736,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						{ reason: params.reason },
           )}::jsonb`,
         })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id));
+        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id)));
     },
 
     async markPositionClosedByAsset(
