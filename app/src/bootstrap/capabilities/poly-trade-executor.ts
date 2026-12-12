@@ -93,6 +93,11 @@ import {
   type ClobExecutor,
   createClobExecutor,
 } from "@/features/trading/clob-executor";
+import {
+  type PlaceStageTimings,
+  type PlaceTimingOutcome,
+  placeTimingFields,
+} from "@/features/trading/place-timing";
 
 export {
   classifyClobCredentialRotationError,
@@ -104,6 +109,53 @@ export {
 const DEFAULT_CLOB_HOST = "https://clob.polymarket.com";
 const BUY_COLLATERAL_RESERVE_BPS = 1_000;
 const USDC_ATOMIC_SCALE = 1_000_000;
+
+/**
+ * bug.5129 — run one `placeIntent` and emit ONE `poly.trade.executor.place_timing`
+ * line with its stage split, whatever the outcome. A `not_authorized` refusal
+ * (authorize, balance or allowance preflight) logs `denied` with its reason; any
+ * other throw logs `error`. The receipt and the thrown error pass through unchanged.
+ */
+export async function runTimedPlacement(
+  logger: Pick<Logger, "info">,
+  base: Record<string, unknown>,
+  intent: OrderIntent,
+  run: (stage: PlaceStageTimings) => Promise<OrderReceipt>,
+  now: () => number = Date.now
+): Promise<OrderReceipt> {
+  const stage: PlaceStageTimings = {};
+  const startedAtMs = now();
+  let outcome: PlaceTimingOutcome = "error";
+  let reason: string | undefined;
+  try {
+    const receipt = await run(stage);
+    outcome = "placed";
+    return receipt;
+  } catch (err) {
+    if (err instanceof PolyTradeExecutorError && err.code === "not_authorized") {
+      outcome = "denied";
+      reason = err.reason;
+    }
+    throw err;
+  } finally {
+    logger.info(
+      {
+        ...base,
+        client_order_id: intent.client_order_id,
+        intent_side: intent.side,
+        ...placeTimingFields({
+          intent,
+          stage,
+          startedAtMs,
+          endedAtMs: now(),
+          outcome,
+          reason,
+        }),
+      },
+      "poly-trade-executor: placement stage timing"
+    );
+  }
+}
 
 /** Conservative CLOB fee/rounding reserve; never resizes the algorithm intent. */
 export function requiredBuyCollateralAtomic(usdcAmount: number): bigint {
@@ -651,13 +703,24 @@ async function buildExecutor(
     metrics: deps.metrics,
   });
 
-  const authorizedPlace = async (
-    intent: OrderIntent
+  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> =>
+    runTimedPlacement(
+      deps.logger,
+      { billing_account_id: billingAccountId, execution_mode: "live" },
+      intent,
+      (stage) => authorizedPlaceStaged(intent, stage)
+    );
+
+  const authorizedPlaceStaged = async (
+    intent: OrderIntent,
+    stage: PlaceStageTimings
   ): Promise<OrderReceipt> => {
+    const authorizeStartedAt = Date.now();
     const authz = await walletPort.authorizeIntent(
       billingAccountId,
       toOrderIntentSummary(intent)
     );
+    stage.authorize_ms = Date.now() - authorizeStartedAt;
     if (!authz.ok) {
       deps.metrics.incr("poly_authorize_denied_total", {
         reason: authz.reason,
@@ -684,7 +747,9 @@ async function buildExecutor(
           ? intent.attributes.token_id
           : "";
       const requiredAtomic = requiredBuyCollateralAtomic(intent.size_usdc);
+      const collateralStartedAt = Date.now();
       const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
+      stage.collateral_ms = Date.now() - collateralStartedAt;
       const preflightFailure = evaluateClobCollateralPreflight({
         requiredAtomic,
         balanceAtomic: collateral.balanceAtomic,
@@ -748,7 +813,12 @@ async function buildExecutor(
       },
       "poly-trade-executor: authorized → placeOrder"
     );
-    return livePlace(intent);
+    const venueStartedAt = Date.now();
+    try {
+      return await livePlace(intent);
+    } finally {
+      stage.venue_ms = Date.now() - venueStartedAt;
+    }
   };
 
   // At this point `resolved` has been null-checked at top of `buildExecutor`;
@@ -1094,17 +1164,28 @@ async function buildPaperOnlyExecutor(
     metrics: deps.metrics,
   });
 
-  const authorizedPlace = async (
-    intent: OrderIntent
+  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> =>
+    runTimedPlacement(
+      deps.logger,
+      { billing_account_id: billingAccountId, execution_mode: "paper" },
+      intent,
+      (stage) => paperPlaceStaged(intent, stage)
+    );
+
+  const paperPlaceStaged = async (
+    intent: OrderIntent,
+    stage: PlaceStageTimings
   ): Promise<OrderReceipt> => {
     // AUTHORIZED_PLACE_ONLY applies to paper exactly as it does to live: the
     // grant row, its scopes, and its per-order / daily / hourly caps decide.
     // Read fresh on every call, so a revoke that lands after this executor was
     // cached still denies (CACHE_INVALIDATED_BY_AUTHORIZE).
+    const authorizeStartedAt = Date.now();
     const authz = await paperVenue.authorizeIntent(
       billingAccountId,
       toOrderIntentSummary(intent)
     );
+    stage.authorize_ms = Date.now() - authorizeStartedAt;
     if (!authz.ok) {
       deps.metrics.incr("poly_authorize_denied_total", {
         reason: authz.reason,
@@ -1140,7 +1221,12 @@ async function buildPaperOnlyExecutor(
       "poly-trade-executor (paper): authorized → placeOrder"
     );
     deps.paperAbortSignal?.throwIfAborted();
-    return paperPlace(intent);
+    const venueStartedAt = Date.now();
+    try {
+      return await paperPlace(intent);
+    } finally {
+      stage.venue_ms = Date.now() - venueStartedAt;
+    }
   };
 
   const paperPositions = deps.paperPositions;

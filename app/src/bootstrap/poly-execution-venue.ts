@@ -32,6 +32,7 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
+import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import type { PaperPositionSource } from "@/bootstrap/capabilities/poly-trade-executor";
 import {
   createExecutionVenueResolver,
@@ -60,10 +61,18 @@ function serviceDbForVenue(): PostgresJsDatabase<Record<string, unknown>> {
   >;
 }
 
-/** Process-memoized `billingAccountId → 'live' | 'paper'`. */
+/**
+ * Process-memoized `billingAccountId → 'live' | 'paper'`. One indexed read per
+ * call on the trading hot-path pool (bug.5129): the executor factory and the
+ * ledger's mode stamp call it on every placement.
+ */
 export function getExecutionVenueResolver(): ExecutionVenueResolver {
   if (!cachedResolver) {
-    cachedResolver = createExecutionVenueResolver({ db: serviceDbForVenue() });
+    cachedResolver = createExecutionVenueResolver({
+      db: getTradingDb() as unknown as PostgresJsDatabase<
+        Record<string, unknown>
+      >,
+    });
   }
   return cachedResolver;
 }

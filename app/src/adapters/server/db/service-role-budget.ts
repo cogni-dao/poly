@@ -18,6 +18,11 @@
  *   - Pure: same inputs → same outputs (unit-tested without a database).
  *   - Blue/green (two replicas) overlap is an OPERATOR budget gap (operator bug.5645),
  *     not something a node can size away.
+ *   - TRADING_POOL_FITS_THE_ROLE (bug.5129): the trading hot-path pool is counted in
+ *     the same per-pod total. Injected: carved out of the declared service max (the
+ *     role total does not change). Not injected: it needs its own slot in `podBudget`.
+ *     When it cannot fit, `tradingMax` is 0 and the hot path stays on the service pool.
+ *   - `requestedTrading` absent or 0 → every other output is identical to before.
  * Side-effects: none
  * Links: packages/db-client/src/build-client.ts (backend math), work/items/bug.5064
  * @internal
@@ -34,13 +39,17 @@ export interface ServiceRoleBudgetInput {
   leaderConnections: 0 | 1;
   /** Per-pod ceiling on service_poly backends for the NON-injected case (DB_SERVICE_ROLE_BUDGET). */
   podBudget: number;
+  /** bug.5129 — requested trading hot-path pool max; absent or 0 means no dedicated pool. */
+  requestedTrading?: number;
 }
 
 export interface ServiceRoleBudget {
   serviceMax: number;
   readMax: number;
+  /** bug.5129 — dedicated trading hot-path pool max; 0 = the hot path uses the service pool. */
+  tradingMax: number;
   leaderConnections: 0 | 1;
-  /** serviceMax + readMax + leaderConnections — the per-pod worst case on service_poly. */
+  /** serviceMax + readMax + tradingMax + leaderConnections — the per-pod worst case on service_poly. */
   podTotal: number;
   /** The ceiling applied: declared service + read + leader when injected, else podBudget. */
   podBudget: number;
@@ -56,13 +65,18 @@ export function resolveServiceRoleBudget(
   const { leaderConnections, injected } = input;
   const requestedService = Math.max(1, Math.floor(input.requestedService));
   const requestedRead = Math.max(1, Math.floor(input.requestedRead));
+  const requestedTrading = Math.max(0, Math.floor(input.requestedTrading ?? 0));
   const requestedTotal = requestedService + requestedRead;
 
   if (injected) {
-    // The catalog is the authority: honor the declared values exactly.
+    // The catalog is the authority: honor the declared values exactly. A trading
+    // pool is carved out of the declared service max, so the role total is unchanged.
+    const tradingMax =
+      requestedService - requestedTrading >= 1 ? requestedTrading : 0;
     return {
-      serviceMax: requestedService,
+      serviceMax: requestedService - tradingMax,
       readMax: requestedRead,
+      tradingMax,
       leaderConnections,
       podTotal: requestedTotal + leaderConnections,
       podBudget: requestedTotal + leaderConnections,
@@ -73,14 +87,19 @@ export function resolveServiceRoleBudget(
 
   // Never below leader + 1 + 1: each pool needs a connection to function.
   const podBudget = Math.max(input.podBudget, leaderConnections + 2);
-  const available = podBudget - leaderConnections;
+  // The trading pool takes its slot first, but only if the two shared pools still
+  // keep one connection each; otherwise it is dropped (tradingMax 0).
+  const tradingMax =
+    podBudget - leaderConnections - requestedTrading >= 2 ? requestedTrading : 0;
+  const available = podBudget - leaderConnections - tradingMax;
 
   if (requestedTotal <= available) {
     return {
       serviceMax: requestedService,
       readMax: requestedRead,
+      tradingMax,
       leaderConnections,
-      podTotal: requestedTotal + leaderConnections,
+      podTotal: requestedTotal + tradingMax + leaderConnections,
       podBudget,
       injected: false,
       clamped: false,
@@ -96,10 +115,48 @@ export function resolveServiceRoleBudget(
   return {
     serviceMax,
     readMax,
+    tradingMax,
     leaderConnections,
-    podTotal: serviceMax + readMax + leaderConnections,
+    podTotal: serviceMax + readMax + tradingMax + leaderConnections,
     podBudget,
     injected: false,
     clamped: true,
+  };
+}
+
+/**
+ * bug.5129 — the trading hot-path pool, explicit per DEPLOY_ENVIRONMENT.
+ *
+ * - candidate-a / preview (shared tier, service role limit 4, no injected limits):
+ *   one trading connection that takes the pod's spare slot (`addsToPodBudget`), so
+ *   the pod holds service 1 + read 1 + leader 1 + trading 1 = 4 while it is open.
+ *   Only the job leader places, and the pool is lazy, so standby pods never open it.
+ * - production (injected `runtimePoolLimits`): one trading connection carved out of
+ *   the declared service pool (4 → 3 shared + 1 trading); the role total is unchanged.
+ * - any other environment (local, test, unset): no trading pool — identical behavior.
+ *
+ * `DB_TRADING_POOL_MAX` overrides the table on any lane; 0 turns the pool off.
+ */
+export const TRADING_POOL_BY_DEPLOY_ENV: Readonly<
+  Record<string, { tradingMax: number; addsToPodBudget: boolean }>
+> = {
+  "candidate-a": { tradingMax: 1, addsToPodBudget: true },
+  preview: { tradingMax: 1, addsToPodBudget: true },
+  production: { tradingMax: 1, addsToPodBudget: false },
+};
+
+/** Requested trading-pool max and the pod-budget slot it brings (pure). */
+export function resolveTradingPoolRequest(env: {
+  DEPLOY_ENVIRONMENT?: string | undefined;
+  DB_TRADING_POOL_MAX?: number | undefined;
+}): { requestedTrading: number; podBudgetBonus: number } {
+  const policy = TRADING_POOL_BY_DEPLOY_ENV[env.DEPLOY_ENVIRONMENT ?? ""];
+  const requestedTrading = Math.max(
+    0,
+    Math.floor(env.DB_TRADING_POOL_MAX ?? policy?.tradingMax ?? 0)
+  );
+  return {
+    requestedTrading,
+    podBudgetBonus: policy?.addsToPodBudget ? requestedTrading : 0,
   };
 }

@@ -106,7 +106,6 @@ import {
   inArray,
   isNull,
   sql,
-  sum,
 } from "drizzle-orm";
 import type { Logger } from "pino";
 import {
@@ -546,6 +545,11 @@ export interface PrivyPolyTraderWalletAdapterConfig {
   privySigningKey: string;
   /** BYPASSRLS service DB handle — this adapter does cross-tenant reads. */
   serviceDb: Database;
+  /**
+   * bug.5129 — pool for `authorizeIntent`'s single statement (the trading hot-path
+   * pool). Absent = `serviceDb`, identical to before.
+   */
+  hotPathDb?: Database;
   /** AEAD envelope key + ring id, 32 bytes for AES-256-GCM. */
   encryptionKey: Buffer;
   encryptionKeyId: string;
@@ -590,6 +594,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
   private readonly privyClient: PrivyClient;
   private readonly authorizationContext: AuthorizationContext;
   private readonly serviceDb: Database;
+  private readonly hotPathDb: Database;
   private readonly encryptionKey: Buffer;
   private readonly encryptionKeyId: string;
   private readonly clobCredsFactory: (
@@ -621,6 +626,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
       authorization_private_keys: [config.privySigningKey],
     };
     this.serviceDb = config.serviceDb;
+    this.hotPathDb = config.hotPathDb ?? config.serviceDb;
     this.encryptionKey = config.encryptionKey;
     this.encryptionKeyId = config.encryptionKeyId;
     this.clobCredsFactory = config.clobCredsFactory;
@@ -671,7 +677,18 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
 
     const row = rows[0];
     if (!row) return { ok: false, reason: "no_connection" };
+    return this.signingContextFromRow(billingAccountId, row);
+  }
 
+  /**
+   * Build the signing context from a connection row the caller already read
+   * (bug.5129: `authorizeIntent` reads the row once and builds from it, instead of
+   * a second SELECT). Same checks, same failure reasons as before.
+   */
+  private signingContextFromRow(
+    billingAccountId: string,
+    row: typeof polyWalletConnections.$inferSelect
+  ): ResolveSigningContextResult {
     // TENANT_DEFENSE_IN_DEPTH
     if (row.billingAccountId !== billingAccountId) {
       return { ok: false, reason: "tenant_mismatch", connectionId: row.id };
@@ -1414,28 +1431,70 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
    * Cap windows count any fill status that currently commits or has
    * committed USDC (pending / open / filled / partial). Counting only
    * `filled` would let two concurrent pending orders race past the cap.
+   *
+   * ONE_STATEMENT (bug.5129): the active live connection, its latest
+   * non-revoked grant and both cap windows come back from ONE statement on the
+   * hot-path pool, and the signing context is built from that same connection
+   * row. It used to be five serial round trips (connection, grant, 24 h spend,
+   * 1 h count, then `resolve()` re-reading the connection), each queued behind
+   * job traffic on the shared service pool. The decision order and every deny
+   * reason are unchanged; any error still fails closed as `backend_unreachable`.
    */
   async authorizeIntent(
     billingAccountId: string,
     intent: OrderIntentSummary
   ): Promise<AuthorizeIntentResult> {
     try {
-      // APPROVALS_BEFORE_PLACE — check the connection row's readiness stamp
-      // up front. Order matters: we want `no_connection` (never provisioned)
-      // and `trading_not_ready` (provisioned but hasn't run the 6 approvals)
-      // to short-circuit BEFORE we run cap math, otherwise those counters
-      // would fill with ghost reservations for wallets that can't settle.
-      const [connection] = await this.serviceDb
+      // Cap windows — include every status that has USDC attached (pending /
+      // open / filled / partial). CAPS_COUNT_INTENTS: filter by createdAt
+      // (intent insertion time) NOT observedAt (upstream fill time) so
+      // historical target activity doesn't artificially backdate caps.
+      //
+      // CAPS_COUNT_ONLY_THEIR_OWN_MODE (migration 0082): this is the LIVE
+      // authorizer — `liveRow()` below guarantees a `privy_live` connection —
+      // so it counts only `mode = 'live'` intents. A tenant may hold a live AND
+      // a paper connection against the same `billing_account_id`; without this
+      // predicate simulated fills would consume the real daily USDC and
+      // hourly-fill caps. The paper authorizer in
+      // `@features/paper-accounts/server/paper-venue` applies the mirror-image
+      // filter (`mode = 'paper'`), so the two budgets are disjoint.
+      const capWindow = (interval: "24 hours" | "1 hour") =>
+        and(
+          eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+          eq(polyCopyTradeFills.mode, "live"),
+          gte(
+            polyCopyTradeFills.createdAt,
+            sql`now() - ${sql.raw(`interval '${interval}'`)}`
+          ),
+          inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES])
+        );
+      const spent24hQuery = this.hotPathDb
         .select({
-          id: polyWalletConnections.id,
-          billingAccountId: polyWalletConnections.billingAccountId,
-          address: polyWalletConnections.address,
-          funderAddress: polyWalletConnections.funderAddress,
-          allowanceState: polyWalletConnections.allowanceState,
-          tradingApprovalsReadyAt:
-            polyWalletConnections.tradingApprovalsReadyAt,
+          spent: sql`COALESCE(SUM(COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)), 0)`,
+        })
+        .from(polyCopyTradeFills)
+        .where(capWindow("24 hours"));
+      const fillsLastHourQuery = this.hotPathDb
+        .select({ n: sql`COUNT(*)` })
+        .from(polyCopyTradeFills)
+        .where(capWindow("1 hour"));
+
+      const [row] = await this.hotPathDb
+        .select({
+          connection: polyWalletConnections,
+          grant: polyWalletGrants,
+          spent24h: sql<string | number | null>`(${spent24hQuery})`,
+          fillsLastHour: sql<string | number | null>`(${fillsLastHourQuery})`,
         })
         .from(polyWalletConnections)
+        .leftJoin(
+          polyWalletGrants,
+          and(
+            eq(polyWalletGrants.billingAccountId, billingAccountId),
+            eq(polyWalletGrants.walletConnectionId, polyWalletConnections.id),
+            isNull(polyWalletGrants.revokedAt)
+          )
+        )
         .where(
           and(
             eq(polyWalletConnections.billingAccountId, billingAccountId),
@@ -1443,8 +1502,15 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
             isNull(polyWalletConnections.revokedAt)
           )
         )
+        // Latest non-revoked grant of the one active connection
+        // (ONE_ACTIVE_WALLET_PER_TENANT), same as the old `ORDER BY created_at DESC LIMIT 1`.
+        .orderBy(desc(polyWalletGrants.createdAt))
         .limit(1);
 
+      // APPROVALS_BEFORE_PLACE — `no_connection` (never provisioned) and
+      // `trading_not_ready` (provisioned but hasn't run the 6 approvals) are
+      // decided BEFORE any grant or cap decision, exactly as before.
+      const connection = row?.connection;
       if (!connection) {
         return this.denyAuthorization(
           billingAccountId,
@@ -1482,19 +1548,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         );
       }
 
-      const [grant] = await this.serviceDb
-        .select()
-        .from(polyWalletGrants)
-        .where(
-          and(
-            eq(polyWalletGrants.billingAccountId, billingAccountId),
-            eq(polyWalletGrants.walletConnectionId, connection.id),
-            isNull(polyWalletGrants.revokedAt)
-          )
-        )
-        .orderBy(desc(polyWalletGrants.createdAt))
-        .limit(1);
-
+      const grant = row.grant;
       if (!grant) {
         return this.denyAuthorization(
           billingAccountId,
@@ -1548,41 +1602,10 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         );
       }
 
-      // Cap windows — include every status that has USDC attached (pending /
-      // open / filled / partial). CAPS_COUNT_INTENTS: filter by createdAt
-      // (intent insertion time) NOT observedAt (upstream fill time) so
-      // historical target activity doesn't artificially backdate caps.
-      //
-      // CAPS_COUNT_ONLY_THEIR_OWN_MODE (migration 0082): this is the LIVE
-      // authorizer — `liveRow()` above already guaranteed a `privy_live`
-      // connection — so it must count only `mode = 'live'` intents. Before
-      // 0082 one billing account could hold at most one connection, so every
-      // row in this window was necessarily live and the filter was implicit.
-      // Now a tenant may hold a live AND a paper connection against the same
-      // `billing_account_id`, and without this predicate simulated fills would
-      // consume the real daily USDC and hourly-fill caps — paper activity
-      // throttling real trading. The paper authorizer in
-      // `@features/paper-accounts/server/paper-venue` applies the mirror-image
-      // filter (`mode = 'paper'`), so the two budgets are disjoint.
-      const [spendRow] = await this.serviceDb
-        .select({
-          spent: sum(
-            sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`
-          ),
-        })
-        .from(polyCopyTradeFills)
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-            eq(polyCopyTradeFills.mode, "live"),
-            gte(polyCopyTradeFills.createdAt, sql`now() - interval '24 hours'`),
-            inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES])
-          )
-        );
-
-      const spent24h = Number(spendRow?.spent ?? 0);
+      // An unreadable aggregate fails closed (NaN never passes a `>` check).
+      const spent24h = Number(row.spent24h ?? Number.NaN);
       const dailyCap = Number(grant.dailyUsdcCap);
-      if (spent24h + intent.usdcAmount > dailyCap) {
+      if (!Number.isFinite(spent24h) || spent24h + intent.usdcAmount > dailyCap) {
         return this.denyAuthorization(
           billingAccountId,
           intent,
@@ -1591,20 +1614,11 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         );
       }
 
-      // CAPS_COUNT_ONLY_THEIR_OWN_MODE — see the 24h window above.
-      const [rateRow] = await this.serviceDb
-        .select({ n: count() })
-        .from(polyCopyTradeFills)
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-            eq(polyCopyTradeFills.mode, "live"),
-            gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
-            inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES])
-          )
-        );
-      const fillsLastHour = Number(rateRow?.n ?? 0);
-      if (fillsLastHour >= grant.hourlyFillsCap) {
+      const fillsLastHour = Number(row.fillsLastHour ?? Number.NaN);
+      if (
+        !Number.isFinite(fillsLastHour) ||
+        fillsLastHour >= grant.hourlyFillsCap
+      ) {
         return this.denyAuthorization(
           billingAccountId,
           intent,
@@ -1613,12 +1627,12 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         );
       }
 
-      // All checks passed; resolve signing context. `resolve` performs the
-      // connection SELECT + decrypt + viem-account wrap; if it returns null
-      // the connection was revoked (or never existed) despite the grant —
-      // treat as `no_connection` so callers see the right failure class.
-      const signingContext = await this.resolve(billingAccountId);
-      if (!signingContext) {
+      // All checks passed; build the signing context from the SAME connection
+      // row (decrypt + viem-account wrap). A failure here is `no_connection`, so
+      // callers see the same failure class `resolve()` returning null gave.
+      const resolved = this.signingContextFromRow(billingAccountId, connection);
+      if (!resolved.ok) {
+        this.logResolveFailure(billingAccountId, resolved);
         return this.denyAuthorization(
           billingAccountId,
           intent,
@@ -1626,6 +1640,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
           grant.id
         );
       }
+      const signingContext = resolved.context;
 
       const authorized = {
         ...signingContext,

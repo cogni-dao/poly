@@ -23,6 +23,7 @@ import { processSingleton } from "@/shared/util/process-singleton";
 
 import {
   resolveServiceRoleBudget,
+  resolveTradingPoolRequest,
   type ServiceRoleBudget,
 } from "./service-role-budget";
 
@@ -45,9 +46,12 @@ export const SHARED_TIER_READ_POOL_MAX = 1;
  * DB_SERVICE_POOL_MAX / DB_READ_POOL_MAX they are used exactly. Absent (no injected
  * limits — candidate-a/preview on the shared tier) the defaults service 1 / read 1 +
  * leader 1 = 3 apply, bounded by DB_SERVICE_ROLE_BUDGET (default 3, one spare under 4).
+ * bug.5129: the trading hot-path pool joins the same budget, sized per
+ * DEPLOY_ENVIRONMENT (`TRADING_POOL_BY_DEPLOY_ENV`) or by DB_TRADING_POOL_MAX.
  */
 export function resolveServiceRoleBudgetFromEnv(): ServiceRoleBudget {
   const env = serverEnv();
+  const trading = resolveTradingPoolRequest(env);
   return resolveServiceRoleBudget({
     requestedService: env.DB_SERVICE_POOL_MAX ?? SHARED_TIER_SERVICE_POOL_MAX,
     requestedRead: env.DB_READ_POOL_MAX ?? SHARED_TIER_READ_POOL_MAX,
@@ -55,13 +59,14 @@ export function resolveServiceRoleBudgetFromEnv(): ServiceRoleBudget {
       env.DB_SERVICE_POOL_MAX !== undefined ||
       env.DB_READ_POOL_MAX !== undefined,
     leaderConnections: env.JOB_LEADER_ELECTION_ENABLED ? 1 : 0,
-    podBudget: env.DB_SERVICE_ROLE_BUDGET,
+    podBudget: env.DB_SERVICE_ROLE_BUDGET + trading.podBudgetBonus,
+    requestedTrading: trading.requestedTrading,
   });
 }
 
 /** Configuration receipt (not connection success): declared/requested vs effective pool max. */
 export function logServicePoolConfigured(
-  role: "service" | "service_read",
+  role: "service" | "service_read" | "service_trading",
   requestedMax: number,
   budget: ServiceRoleBudget
 ): void {
@@ -71,7 +76,13 @@ export function logServicePoolConfigured(
       role,
       pgRole: "service_poly",
       requestedMax,
-      max: role === "service" ? budget.serviceMax : budget.readMax,
+      max:
+        role === "service"
+          ? budget.serviceMax
+          : role === "service_read"
+            ? budget.readMax
+            : budget.tradingMax,
+      tradingMax: budget.tradingMax,
       leaderConnections: budget.leaderConnections,
       podTotal: budget.podTotal,
       podBudget: budget.podBudget,

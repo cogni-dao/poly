@@ -149,6 +149,9 @@ export const EVENT_NAMES = {
 	POLY_WALLET_POSITIONS_CLOSE_COMPLETE:
 		"feature.poly_wallet_positions_close.complete",
 
+	// bug.5129 — one info line per executor placeIntent (live and paper, every algorithm):
+	// outcome, authorize_ms, collateral_ms, venue_ms, ledger_insert_ms (when the caller timed it), total_ms.
+	POLY_TRADE_EXECUTOR_PLACE_TIMING: "poly.trade.executor.place_timing",
 	// Push-on-wake mirror dispatch (task.5017)
 	POLY_MIRROR_ASSIGNMENT_RETIRED: "poly.mirror.assignment_retired",
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",
