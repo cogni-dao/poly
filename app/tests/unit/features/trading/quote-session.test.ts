@@ -101,6 +101,12 @@ function harness(options: {
 		mark?: number;
 		decision?: number;
 		decide?: number;
+		/** The venue cancel call. */
+		cancel?: number;
+		/** The ledger's cancel write. */
+		cancelMark?: number;
+		/** The venue order read after an unconfirmed cancel. */
+		read?: number;
 	};
 }) {
 	const delays = {
@@ -109,6 +115,9 @@ function harness(options: {
 		mark: 0,
 		decision: 0,
 		decide: 0,
+		cancel: 0,
+		cancelMark: 0,
+		read: 0,
 		...options.delays,
 	};
 	const log: string[] = [];
@@ -166,6 +175,7 @@ function harness(options: {
 			client_order_id: string;
 			reason: string;
 		}) => {
+			clock += delays.cancelMark;
 			log.push(`marked_canceled:${params.reason}`);
 			const index = openRows.findIndex(
 				(row) => row.client_order_id === params.client_order_id,
@@ -189,6 +199,7 @@ function harness(options: {
 		},
 		cancelOrder: async (orderId: string): Promise<CancelOrderOutcome> => {
 			options.hooks?.cancel?.();
+			clock += delays.cancel;
 			if (options.failCancel?.has(orderId)) {
 				log.push(`cancel_failed:${orderId}`);
 				throw new Error("venue down");
@@ -197,6 +208,7 @@ function harness(options: {
 			return options.cancelOutcomes?.[orderId] ?? { status: "canceled" };
 		},
 		getOrder: async (orderId: string): Promise<GetOrderResult> => {
+			clock += delays.read;
 			log.push(`get_order:${orderId}`);
 			return options.orderReads?.[orderId] ?? { status: "not_found" };
 		},
@@ -505,9 +517,9 @@ describe("quote session", () => {
 
 	describe("a cancel the venue does not confirm (task.1791071054 finding 1)", () => {
 		it("reads the venue's cancel body: listed, refused with its reason, or neither", () => {
-			expect(cancelOutcomeFromResponse({ canceled: ["0xABC"] }, "0xabc")).toEqual(
-				{ status: "canceled" },
-			);
+			expect(
+				cancelOutcomeFromResponse({ canceled: ["0xABC"] }, "0xabc"),
+			).toEqual({ status: "canceled" });
 			expect(
 				cancelOutcomeFromResponse(
 					{
@@ -996,5 +1008,226 @@ describe("quote session", () => {
 		expect(
 			new Set(h.intents.map((intent) => intent.client_order_id)).size,
 		).toBe(2);
+	});
+
+	describe("cancel timing (task.1791071079)", () => {
+		const cancelTiming = (lines: Record<string, unknown>[]) =>
+			lines.filter((line) => line.event === "poly.quote_session.cancel_timing");
+		const replacePlans = () => {
+			const plans = [
+				decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				decision({
+					signature: "s2",
+					cancellations: [{ orderId: "ord-1", tokenId: A, reason: "stale" }],
+				}),
+			];
+			let call = 0;
+			return () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision;
+		};
+
+		it("times a stale quote from the book frame to the venue cancel ack, apart from the ledger write", async () => {
+			const h = harness({
+				decide: replacePlans(),
+				delays: { decide: 10, decision: 30, cancel: 60, cancelMark: 500 },
+			});
+			await h.session.idle();
+			h.tick(1_000);
+			const frameAtMs = h.now() - 100;
+			h.session.wake({ reason: "book_change", observedAtMs: frameAtMs });
+			await h.session.idle();
+			const lines = cancelTiming(h.lines);
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toMatchObject({
+				path: "replace",
+				cancel_reason: "quote_replaced",
+				trigger_reason: "book_change",
+				queue_ms: 100,
+				decide_ms: 10,
+				decision_write_ms: 30,
+				venue_ms: 60,
+				frame_to_ack_ms: 100 + 10 + 30 + 60,
+				order_read_ms: null,
+				ledger_ms: 500,
+				total_ms: 560,
+				venue_outcome: "canceled",
+				confirmed: true,
+				settled: true,
+				still_owned: false,
+				frame_clamped: false,
+				order_id: "ord-1",
+				token_id: A,
+				logLevel: "info",
+			});
+		});
+
+		it("starts the exposure at the quote's own ack when the frame predates it", async () => {
+			const h = harness({
+				decide: replacePlans(),
+				delays: { cancel: 60 },
+			});
+			await h.session.idle();
+			const placedAtMs = h.now();
+			h.tick(300);
+			// A wake stamped before the quote rested (merged into a later evaluation).
+			h.session.wake({
+				reason: "book_change",
+				observedAtMs: placedAtMs - 5_000,
+			});
+			await h.session.idle();
+			expect(cancelTiming(h.lines)[0]).toMatchObject({
+				frame_to_ack_ms: 300 + 60,
+				frame_clamped: true,
+			});
+		});
+
+		it("logs a failed venue cancel as unsettled with no ack and no ledger time", async () => {
+			const h = harness({
+				decide: replacePlans(),
+				failCancel: new Set(["ord-1"]),
+				delays: { cancel: 70 },
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			const line = cancelTiming(h.lines).find((row) => row.path === "replace");
+			expect(line).toMatchObject({
+				venue_ms: 70,
+				frame_to_ack_ms: null,
+				ledger_ms: null,
+				venue_outcome: "error",
+				confirmed: false,
+				settled: false,
+				still_owned: true,
+			});
+			expect(h.session.ownOrders().map((row) => row.orderId)).toEqual([
+				"ord-1",
+			]);
+		});
+
+		it("splits the order read from the ledger write when the venue does not confirm", async () => {
+			const h = harness({
+				decide: replacePlans(),
+				cancelOutcomes: {
+					"ord-1": { status: "not_found" },
+				},
+				delays: { cancel: 50, read: 200, cancelMark: 300 },
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(cancelTiming(h.lines)[0]).toMatchObject({
+				venue_ms: 50,
+				order_read_ms: 200,
+				ledger_ms: 300,
+				total_ms: 550,
+				venue_outcome: "not_found",
+				confirmed: false,
+				settled: true,
+			});
+		});
+
+		it("times the withdrawal of an unrecorded order on the venue only", async () => {
+			const h = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+				delays: { cancel: 45 },
+			});
+			await h.session.idle();
+			const lines = cancelTiming(h.lines);
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toMatchObject({
+				path: "withdraw",
+				cancel_reason: "quote_receipt_write_failed",
+				venue_ms: 45,
+				ledger_ms: null,
+				frame_to_ack_ms: null,
+				venue_outcome: "canceled",
+				settled: null,
+				still_owned: false,
+			});
+		});
+
+		it("marks a failed orphan cancel at start as possibly still resting", async () => {
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						quoting: false,
+						reason: "pre_game",
+						status: "skipped",
+					}),
+				openRows: [
+					{
+						client_order_id: "coid-old",
+						order_id: "ord-old",
+						status: "open",
+						billing_account_id: "billing-1",
+						target_id: TARGET,
+						market_id: MARKET,
+						token_id: A,
+						created_at: new Date(0),
+						mode: "paper",
+						limit_price: 0.47,
+					} as OpenOrderRow,
+				],
+				failCancel: new Set(["ord-old"]),
+			});
+			await h.session.idle();
+			expect(
+				cancelTiming(h.lines).find((line) => line.path === "sync"),
+			).toMatchObject({
+				order_id: "ord-old",
+				settled: false,
+				still_owned: true,
+				venue_outcome: "error",
+				frame_to_ack_ms: null,
+			});
+		});
+
+		it("logs one line per venue cancel on the blocked and stop paths, with no frame outside an evaluation", async () => {
+			let blocked = false;
+			const h = harness({
+				decide: () =>
+					blocked
+						? decision({
+								signature: "b",
+								status: "blocked",
+								reason: "stale_facts",
+								quoting: false,
+							})
+						: decision({
+								signature: "s1",
+								orders: [quote(A, 0.47), quote(B, 0.52)],
+							}),
+			});
+			await h.session.idle();
+			blocked = true;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			blocked = false;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			await h.session.stop();
+			const venueCancels = h.log.filter((line) => line.startsWith("cancel:"));
+			const lines = cancelTiming(h.lines);
+			expect(lines).toHaveLength(venueCancels.length);
+			expect(lines.map((line) => line.path)).toEqual([
+				"blocked",
+				"blocked",
+				"stop",
+				"stop",
+			]);
+			for (const line of lines.filter((row) => row.path === "stop")) {
+				expect(line).toMatchObject({
+					frame_to_ack_ms: null,
+					trigger_reason: null,
+					queue_ms: null,
+					cancel_reason: "quote_session_stopped",
+				});
+			}
+			for (const line of lines.filter((row) => row.path === "blocked")) {
+				expect(line.frame_to_ack_ms).toEqual(expect.any(Number));
+			}
+		});
 	});
 });

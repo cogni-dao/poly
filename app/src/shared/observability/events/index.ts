@@ -190,6 +190,10 @@ export const EVENT_NAMES = {
 	POLY_QUOTE_SESSION_QUOTE: "poly.quote_session.quote",
 	POLY_QUOTE_SESSION_REFUSAL: "poly.quote_session.refusal",
 	POLY_QUOTE_SESSION_LATENCY: "poly.quote_session.latency",
+	// task.1791071079: one line per venue cancel of a quote session — book frame to cancel ack
+	// (`frame_to_ack_ms`), with the queue, decision, venue and ledger split. The cancel-latency read
+	// (`features/trading/cancel-latency.ts`, `scripts/quant/cancel-latency-read.ts`) takes its p95.
+	POLY_QUOTE_SESSION_CANCEL_TIMING: "poly.quote_session.cancel_timing",
 	// Market-data facts (task.1791071064, `@cogni/poly-market-provider` POLYMARKET_BOOK_EVENTS and
 	// POLYMARKET_TOKEN_METADATA_EVENTS): the names repeat the package's values. One book `summary` per
 	// subscribed token per minute, `refused` the first time per interval a token enters a refusal

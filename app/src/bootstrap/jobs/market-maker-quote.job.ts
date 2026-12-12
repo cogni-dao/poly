@@ -28,7 +28,10 @@
 
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
-
+import {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	type MarketMakerConfig,
+} from "@/features/copy-trade/market-maker/plan";
 import type {
 	MarketMakerMarketSelector,
 	MarketMakerSessionHandle,
@@ -44,10 +47,6 @@ import {
 	type QuoteVenuePort,
 	startQuoteSession,
 } from "@/features/trading";
-import {
-	DEFAULT_MARKET_MAKER_CONFIG,
-	type MarketMakerConfig,
-} from "@/features/copy-trade/market-maker/plan";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 /** One lane's assignment, keyed by the quoting account's billing account only. */
@@ -165,6 +164,9 @@ export function startMarketMakerQuoteJob(
 			algorithm_id: "poly.market-maker.two-sided",
 			assignment_id: assignment.assignmentId,
 			planner_digest: deps.plannerDigest,
+			// task.1791071079: the job leader can run an older build than /version
+			// for minutes after a flight; each line names the build that wrote it.
+			implementation_revision: deps.implementationRevision,
 		}),
 	});
 	const unsubscribe = deps.facts.subscribe((observedAtMs) =>
