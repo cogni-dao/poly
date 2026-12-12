@@ -41,6 +41,10 @@ the principal it carries.
   median, both within-threshold shares, follow rate, fee share) and run
   freshness. The dashboard Closed view and the KPI `poly.market-delta@2`
   (as `node-ai`) are its clients; it calls no data API.
+- `marketMakerPairsAccountReadHandler` (`handlers.ts`) —
+  `poly.account.market-maker-pairs.v1` (task.1791071065): the two-sided maker's
+  per-condition pairs, pair cost, unmatched shares and fees, summed per leg in
+  SQL over `poly_copy_trade_fills`; delegable only, no owner transport.
 - `accountReadDiscoveryActions`, `accountReadDiscoveryEndpoints` — pure
   projection of the catalog into `.well-known/agent.json`.
 

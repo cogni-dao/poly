@@ -82,6 +82,7 @@ routes direct adapter, persistence or feature-policy ownership.
   - `/api/v1/poly/research/target-positions` [GET] - owner-session saved target positions
   - `/api/v1/poly/account/market-deltas` [GET] - delegated, account-scoped saved market-delta rows and SQL aggregates (story.5031)
   - `/api/v1/poly/wallet/market-deltas` [GET] - owner-session saved market-delta rows and SQL aggregates
+  - `/api/v1/poly/account/market-maker-pairs` [GET] - delegated, account-scoped two-sided market-maker pair accounting over the order ledger (task.1791071065)
   - `/api/v1/ai/runs/[runId]/ui-stream` [GET] - session-authenticated AI SDK chat replay stream
 - **Files considered API:** v1/_/route.ts, admin/_/route.ts
 

@@ -32,6 +32,7 @@ import { z } from "zod";
 import {
   PolyAccountCopySetupOwnerQuerySchema,
   polyAccountCopySetupOperation,
+  polyAccountMarketMakerPairsOperation,
   polyAccountRecentAttemptsOperation,
   PolyAccountRecentAttemptsOwnerQuerySchema,
 } from "./poly.account.copy-operations.v1.contract";
@@ -189,6 +190,21 @@ export const polyAccountReadRecentAttemptsOperation =
     requiredScope: ACCOUNT_READ_SCOPE,
     method: "GET",
     path: "/api/v1/poly/account/recent-attempts",
+    readOnly: true,
+    accountFrom: "input",
+  });
+
+/**
+ * Two-sided market-maker pair accounting over the order ledger
+ * (task.1791071065). Delegable only: an agent names the account. No owner
+ * transport yet; the dashboard has no surface for it.
+ */
+export const polyAccountReadMarketMakerPairsOperation =
+  defineAccountReadOperation({
+    ...polyAccountMarketMakerPairsOperation,
+    requiredScope: ACCOUNT_READ_SCOPE,
+    method: "GET",
+    path: "/api/v1/poly/account/market-maker-pairs",
     readOnly: true,
     accountFrom: "input",
   });
@@ -373,6 +389,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
   polyAccountReadPortfolioSnapshotOperation,
   polyAccountReadTargetPositionsOperation,
   polyAccountReadMarketDeltasOperation,
+  polyAccountReadMarketMakerPairsOperation,
 ] as const;
 
 export type PolyAccountReadOperation =

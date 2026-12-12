@@ -29,6 +29,7 @@ import {
   polyAccountReadCopyTradePnlOperation,
   polyAccountReadMarketDeltasOperation,
   polyAccountReadMarketDeltasOwnerOperation,
+  polyAccountReadMarketMakerPairsOperation,
   polyAccountReadTargetPositionsOperation,
   polyAccountReadTargetPositionsOwnerOperation,
   polyResearchCopyTradePnlOperation,
@@ -175,6 +176,66 @@ describe("account-read descriptors", () => {
     expect(JSON.stringify(action?.inputSchema)).toContain("threshold_pct");
     expect(JSON.stringify(action?.outputSchema)).toContain("abs_gap_pct");
     expect(JSON.stringify(action?.outputSchema)).toContain("histogram");
+  });
+
+  it("publishes market-maker pairs as a delegable account read (task.1791071065)", () => {
+    expect(polyAccountReadMarketMakerPairsOperation.id).toBe(
+      "poly.account.market-maker-pairs.v1",
+    );
+    expect(polyAccountReadMarketMakerPairsOperation.accountFrom).toBe("input");
+    expect(polyAccountReadMarketMakerPairsOperation.requiredScope).toBe(
+      "account:read",
+    );
+    expect(POLY_ACCOUNT_READ_OPERATIONS.map((entry) => entry.id)).toContain(
+      polyAccountReadMarketMakerPairsOperation.id,
+    );
+    expect(
+      ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadMarketMakerPairsOperation.id],
+    ).toBe("feature.poly_account.market_maker_pairs.complete");
+    const action = accountReadDiscoveryActions(ORIGIN).readMarketMakerPairs;
+    expect(action?.endpoint).toBe(
+      `${ORIGIN}/api/v1/poly/account/market-maker-pairs`,
+    );
+    expect(action?.auth.requiredScope).toBe("account:read");
+    // Positive controls: an empty projection would pass every "does not contain" check.
+    expect(JSON.stringify(action?.inputSchema)).toContain("condition_id");
+    expect(JSON.stringify(action?.outputSchema)).toContain("median_pair_cost");
+    expect(JSON.stringify(action?.outputSchema)).toContain("unmatched_cost");
+  });
+
+  it("parses market-maker pair queries: defaults, coercion, and refusals", () => {
+    const account = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
+    const condition = `0x${"ab".repeat(32)}`;
+    expect(
+      polyAccountReadMarketMakerPairsOperation.input.parse({
+        billing_account_id: account,
+      }),
+    ).toMatchObject({ limit: 50 });
+    expect(
+      polyAccountReadMarketMakerPairsOperation.input.parse({
+        billing_account_id: account,
+        condition_id: condition,
+        since: "2026-12-11T00:00:00.000Z",
+        until: "2026-12-12T00:00:00.000Z",
+        limit: "200",
+      }),
+    ).toMatchObject({ condition_id: condition, limit: 200 });
+    for (const bad of [
+      { limit: "0" },
+      { limit: "201" },
+      { condition_id: "0x1234" },
+      { since: "2026-12-12T00:00:00.000Z", until: "2026-12-11T00:00:00.000Z" },
+    ]) {
+      expect(
+        polyAccountReadMarketMakerPairsOperation.input.safeParse({
+          billing_account_id: account,
+          ...bad,
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      polyAccountReadMarketMakerPairsOperation.input.safeParse({}).success,
+    ).toBe(false);
   });
 
   it("publishes a read-only, account-scoped, single-scope catalog", () => {

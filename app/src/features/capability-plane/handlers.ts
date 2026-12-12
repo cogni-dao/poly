@@ -21,6 +21,8 @@
  */
 
 import type {
+  PolyAccountMarketMakerPairsQuery,
+  PolyAccountMarketMakerPairsResponse,
   PolyAccountReadOperationId,
   PolyResearchCopyTradeInvestigationEvidenceQuery,
   PolyResearchCopyTradeInvestigationEvidenceResponse,
@@ -38,6 +40,7 @@ import {
   InvalidInvestigationCursorError,
 } from "@/features/wallet-analysis/server/copy-trade-investigation-service";
 import { getCopyTradePnlForTenant } from "@/features/wallet-analysis/server/copy-trade-pnl-service";
+import { getMarketMakerPairsForAccount } from "@/features/wallet-analysis/server/market-maker-pairs-read";
 import { EVENT_NAMES, type EventName } from "@/shared/observability";
 
 import type {
@@ -72,6 +75,9 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
   // story.5031 S3 — saved market-delta rows and their SQL aggregates.
   "poly.account.market-deltas.v1":
     EVENT_NAMES.POLY_ACCOUNT_MARKET_DELTAS_COMPLETE,
+  // task.1791071065 — market-maker pair accounting over the order ledger.
+  "poly.account.market-maker-pairs.v1":
+    EVENT_NAMES.POLY_ACCOUNT_MARKET_MAKER_PAIRS_COMPLETE,
   "poly.copy-trade.orders.v1": EVENT_NAMES.POLY_COPY_TRADE_ORDERS_COMPLETE,
   // task.1791070962 — the portfolio snapshot. Both of its transports (the
   // owner dashboard and the delegated agent route) share this one event, so
@@ -174,5 +180,34 @@ export function copyTradeInvestigationEvidenceExtra(context: {
     ...(context.input ? { evidenceKind: context.input.kind } : {}),
     evidenceCount: context.status === "ok" && data ? data.items.length : 0,
     ...(context.status === "ok" && data ? { truncated: data.truncated } : {}),
+  };
+}
+
+/**
+ * Two-sided market-maker pair accounting (task.1791071065). Filters by the
+ * account the executor authorized (ACCOUNT_IS_EXPLICIT), never the wire value.
+ */
+export const marketMakerPairsAccountReadHandler: AccountReadHandler<
+  PolyAccountMarketMakerPairsQuery,
+  PolyAccountMarketMakerPairsResponse
+> = (tx, input, accountId) =>
+  getMarketMakerPairsForAccount(tx, accountId, input);
+
+/** Terminal-event counts for the pair read. Counts and flags only. */
+export function marketMakerPairsExtra(context: {
+  status: AccountReadStatus;
+  data: PolyAccountMarketMakerPairsResponse | null;
+}): Record<string, unknown> {
+  const data = context.data;
+  return {
+    conditionsCount: data?.conditions.length ?? 0,
+    ...(context.status === "ok" && data
+      ? {
+          pairedConditions: data.summary.conditions_with_both_legs,
+          fillsCount: data.summary.fills,
+          fillsMissingFees: data.summary.fills_missing_fees,
+          truncated: data.truncated,
+        }
+      : {}),
   };
 }
