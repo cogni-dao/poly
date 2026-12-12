@@ -139,7 +139,9 @@ function reservationNumber(value: unknown, fallback?: number): number {
   return Number.isFinite(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
 }
 
-function ledgerNonExecutionProven(row: LedgerRow): boolean {
+export function ledgerNonExecutionProven(
+  row: Pick<LedgerRow, "order_id" | "executed_shares" | "attributes"> & { status: string },
+): boolean {
   const proof = row.attributes?.non_execution_proof as Record<string, unknown> | undefined;
   return !row.order_id && !(row.executed_shares !== undefined &&
       (!Number.isFinite(row.executed_shares) || row.executed_shares > 0)) &&

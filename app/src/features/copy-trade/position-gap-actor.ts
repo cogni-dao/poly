@@ -10,7 +10,6 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
-	BELOW_MARKET_MIN_CODE,
 	clientOrderIdFor,
 	type Fill,
 	type GetOrderResult,
@@ -19,11 +18,7 @@ import {
 	type OrderReceipt,
 	type TargetBookSnapshotV1,
 } from "@cogni/poly-market-provider";
-import {
-	ClobRejectionError,
-	FillAccountingPendingError,
-} from "@cogni/poly-market-provider/adapters/polymarket";
-
+import { FillAccountingPendingError } from "@cogni/poly-market-provider/adapters/polymarket";
 import { requiredBuyCollateralAtomic } from "@/bootstrap/capabilities/poly-trade-executor";
 import {
 	ALGORITHM_DEFINITIONS,
@@ -45,7 +40,6 @@ import {
 	type PositionGapFillEvidencePort,
 	reconcilePositionGapFillEvidence,
 } from "@/features/copy-trade/position-gap-fill-evidence";
-import { isStructuredClobRejection } from "@/features/copy-trade/position-gap-placement-errors";
 import {
 	type PositionGapAccountBuyExposure,
 	type PositionGapAccountingTransition,
@@ -66,6 +60,7 @@ import type {
 } from "@/features/copy-trade/position-gap-v3/model";
 import { netTargetBook } from "@/features/copy-trade/position-gap-v3/netting";
 import type { OrderLedger } from "@/features/trading";
+import { placementNonExecutionProof } from "@/features/trading/clob-executor";
 import type { WalletActivitySource } from "@/features/wallet-watch";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
@@ -924,34 +919,16 @@ export function startPositionGapActor(
 			runtime.activeBuys.map((action) => action.clientOrderId),
 		);
 
-		// LEDGER_TERMINAL_SURVIVES_RESTART (bug.5023). `ledgerTerminals` is an
-		// in-memory map fed by `observeLedgerTerminal`, which the shared
-		// reconciler calls exactly ONCE, into whichever actor instance happens
-		// to be alive at that moment. If the ledger row terminalizes while no
-		// actor is running — a pod restart, a redeploy, a leadership handover —
-		// that single notification lands on nothing, and the action stays
-		// `ambiguous` forever: the recovery sweep above only matches known CLOB
-		// rejection codes, so a non-CLOB failure (e.g. a paper sidecar 502) is
-		// outside it. The target then halts on every tick, permanently, while
-		// the ledger has long since recorded the truth.
-		//
-		// Re-derive the map from the ledger instead of depending on having
-		// caught the live event. The ledger is the authority on whether an
-		// order ever reached a venue, so this is the same answer, just sourced
-		// from durable state. Only actions with no `orderId` qualify: an action
-		// that HAS one is reconciled against the venue below, which is strictly
-		// better evidence than our own ledger row.
+		// A restart/event cannot turn an error label or missing ID into proof.
+		// Rehydrate only the ledger's saved affirmative nonexecution evidence.
 		const unplacedAmbiguous = runtime.activeBuys.filter(
 			(a) => !a.orderId && !ledgerTerminals.has(a.clientOrderId),
 		);
 		if (unplacedAmbiguous.length > 0) {
 			for (const action of unplacedAmbiguous) {
-				const status = ledgerByClientOrderId.get(action.clientOrderId)?.status;
-				// `error` is what the reconciler writes for `never_placed`;
-				// `canceled` means it was retired without ever reporting an id.
-				// Both say the same thing for an action with no `orderId`: the
-				// venue never acknowledged it, so there is nothing to deny.
-				if (status !== "error" && status !== "canceled") continue;
+				const binding = ledgerByClientOrderId.get(action.clientOrderId);
+				if (!binding?.nonExecutionProof) continue;
+				const status = binding.status;
 				ledgerTerminals.set(action.clientOrderId, "never_placed");
 				actorLogger.warn(
 					{
@@ -975,37 +952,15 @@ export function startPositionGapActor(
 				continue;
 			}
 			if (terminalReason === "never_placed") {
-				// `markKnownRejected` admits an `ambiguous` action ONLY when its
-				// stored errorDetail parses as a known CLOB rejection code. A
-				// non-CLOB failure — a paper sidecar 502, a transport fault —
-				// does not, so the call returns false and the action stays
-				// ambiguous forever, halting the target on every tick. That is
-				// the actual mechanism behind bug.5023; rehydrating the terminal
-				// is necessary but not sufficient without this.
-				//
-				// Fall through to the venue-not-found release, which is the only
-				// transition that can retire an ambiguous BUY — and which is
-				// literally true here: the ledger reached a terminal state with
-				// no order id, so the venue does not have this order. We are not
-				// widening what counts as a CLOB rejection; we are recording the
-				// release on the evidence we actually have.
-				const retired = await deps.store.markKnownRejected(
-					action.id,
-					terminalReason,
-				);
-				if (!retired) {
-					await deps.store.markVenueNotFoundCanceled(action.id);
-					actorLogger.warn(
-						{
-							event: "poly.position_gap.v3.ambiguous_released_by_ledger",
-							billing_account_id: deps.scope.billingAccountId,
-							target_id: deps.scope.targetId,
-							action_id: action.id,
-							client_order_id: action.clientOrderId,
-						},
-						"position-gap released an ambiguous BUY the rejection path could not retire",
-					);
+				const proof = ledgerByClientOrderId.get(
+					action.clientOrderId,
+				)?.nonExecutionProof;
+				if (!proof) {
+					ledgerTerminals.delete(action.clientOrderId);
+					continue;
 				}
+
+				await deps.store.markKnownRejected(action.id, terminalReason, proof);
 				ledgerTerminals.delete(action.clientOrderId);
 				continue;
 			}
@@ -1556,10 +1511,19 @@ export function startPositionGapActor(
 			} catch (error) {
 				const detail = error instanceof Error ? error.message : String(error);
 				// No venue call has occurred; releasing this reservation is exact.
-				await deps.store.markKnownRejected(buy.id, detail);
+				await deps.store.markKnownRejected(buy.id, detail, {
+					source: "pre_dispatch_retirement",
+					reason: detail,
+					observed_at: new Date(now()).toISOString(),
+				});
 				await deps.ledger.markError({
 					client_order_id: prepared.clientOrderId,
 					error: detail,
+					non_execution_proof: {
+						source: "pre_dispatch_retirement",
+						reason: detail,
+						observed_at: new Date(now()).toISOString(),
+					},
 				});
 				await tenantLedger.recordDecision({
 					...decisionBase,
@@ -1583,10 +1547,19 @@ export function startPositionGapActor(
 				!(await assignmentStillCurrent("placement_dispatch", persisted.runId))
 			) {
 				const detail = "assignment retired before venue dispatch";
-				await deps.store.markKnownRejected(buy.id, detail);
+				await deps.store.markKnownRejected(buy.id, detail, {
+					source: "pre_dispatch_retirement",
+					reason: detail,
+					observed_at: new Date(now()).toISOString(),
+				});
 				await deps.ledger.markError({
 					client_order_id: prepared.clientOrderId,
 					error: detail,
+					non_execution_proof: {
+						source: "pre_dispatch_retirement",
+						reason: detail,
+						observed_at: new Date(now()).toISOString(),
+					},
 				});
 				await tenantLedger.recordDecision({
 					...decisionBase,
@@ -1654,11 +1627,16 @@ export function startPositionGapActor(
 				);
 			} catch (error) {
 				const detail = error instanceof Error ? error.message : String(error);
-				if (knownNoOrder(error)) {
-					await deps.store.markKnownRejected(buy.id, detail);
+				const proof = placementNonExecutionProof(
+					error,
+					new Date(now()).toISOString(),
+				);
+				if (proof) {
+					await deps.store.markKnownRejected(buy.id, detail, proof);
 					await deps.ledger.markError({
 						client_order_id: prepared.clientOrderId,
 						error: detail,
+						non_execution_proof: proof,
 					});
 					await tenantLedger.recordDecision({
 						...decisionBase,
@@ -1804,10 +1782,19 @@ export function startPositionGapActor(
 				!action.orderId &&
 				(action.status === "reserved" || action.status === "ledgered")
 			) {
-				await deps.store.markKnownRejected(action.id, `runtime_${reason}`);
+				await deps.store.markKnownRejected(action.id, `runtime_${reason}`, {
+					source: "pre_dispatch_retirement",
+					reason: `runtime_${reason}`,
+					observed_at: new Date(now()).toISOString(),
+				});
 				await deps.ledger.markError({
 					client_order_id: action.clientOrderId,
 					error: `runtime_${reason}`,
+					non_execution_proof: {
+						source: "pre_dispatch_retirement",
+						reason: `runtime_${reason}`,
+						observed_at: new Date(now()).toISOString(),
+					},
 				});
 			}
 			if (
@@ -2232,15 +2219,7 @@ function buyNotionalForCollateral(atomic: bigint): number {
 }
 
 export function knownNoOrder(error: unknown): boolean {
-	if (!(error instanceof Error)) return false;
-	if (
-		error.name === "PolyTradeExecutorError" &&
-		(error as Error & { code?: string }).code === "not_authorized"
-	)
-		return true;
-	if (error instanceof ClobRejectionError || isStructuredClobRejection(error))
-		return true;
-	return (error as Error & { code?: string }).code === BELOW_MARKET_MIN_CODE;
+	return placementNonExecutionProof(error, "unused") !== undefined;
 }
 
 export async function requireConfirmedSafetyCancellation(input: {

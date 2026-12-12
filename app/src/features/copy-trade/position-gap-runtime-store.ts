@@ -68,6 +68,8 @@ import type {
 	PositionGapOpenBuyOrderV1,
 	PositionGapPriceCohortV1,
 } from "@/features/copy-trade/position-gap-v3/model";
+import { ledgerNonExecutionProven } from "@/features/trading/ledger-lifecycle";
+import type { NonExecutionProof } from "@/features/trading/order-ledger.types";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 
 const CASH_GUARD_SOURCE = "poly_trade_executor.requiredBuyCollateralAtomic/v1";
@@ -699,7 +701,14 @@ export class PositionGapRuntimeStore {
 		scope: PositionGapRuntimeScope,
 		clientOrderIds: readonly string[],
 	): Promise<
-		ReadonlyMap<string, { mode: "live" | "paper"; status: string }>
+		ReadonlyMap<
+			string,
+			{
+				mode: "live" | "paper";
+				status: string;
+				nonExecutionProof: NonExecutionProof | null;
+			}
+		>
 	> {
 		if (clientOrderIds.length === 0) return new Map();
 		const rows = await this.db
@@ -707,6 +716,9 @@ export class PositionGapRuntimeStore {
 				clientOrderId: polyCopyTradeFills.clientOrderId,
 				mode: polyCopyTradeFills.mode,
 				status: polyCopyTradeFills.status,
+				order_id: polyCopyTradeFills.orderId,
+				executedShares: polyCopyTradeFills.shares,
+				attributes: polyCopyTradeFills.attributes,
 			})
 			.from(polyCopyTradeFills)
 			.where(
@@ -725,7 +737,18 @@ export class PositionGapRuntimeStore {
 				}
 				return [
 					row.clientOrderId,
-					{ mode: row.mode, status: row.status },
+					{
+						mode: row.mode,
+						status: row.status,
+						nonExecutionProof: ledgerNonExecutionProven({
+							...row,
+							...(row.executedShares === null
+								? {}
+								: { executed_shares: Number(row.executedShares) }),
+						})
+							? (row.attributes?.non_execution_proof as NonExecutionProof)
+							: null,
+					},
 				] as const;
 			}),
 		);
@@ -1669,7 +1692,11 @@ export class PositionGapRuntimeStore {
 		});
 	}
 
-	async markKnownRejected(actionId: string, detail: string): Promise<boolean> {
+	async markKnownRejected(
+		actionId: string,
+		detail: string,
+		nonExecutionProof?: NonExecutionProof,
+	): Promise<boolean> {
 		return this.db.transaction(async (tx) => {
 			await tx.execute(
 				sql`SELECT 1 FROM ${polyPositionGapActions} WHERE ${polyPositionGapActions.id} = ${actionId} FOR UPDATE`,
@@ -1688,9 +1715,11 @@ export class PositionGapRuntimeStore {
 				) !== null;
 			if (
 				!["reserved", "ledgered", "submitting"].includes(before.status) &&
-				!recoverableAmbiguity
+				!recoverableAmbiguity &&
+				!(before.status === "ambiguous" && nonExecutionProof)
 			)
 				return false;
+			if (before.status === "submitting" && !nonExecutionProof) return false;
 			const durableDetail = recoverableAmbiguity
 				? (before.errorDetail ?? detail)
 				: detail;
@@ -1731,7 +1760,29 @@ export class PositionGapRuntimeStore {
 					updatedAt: new Date(),
 				})
 				.where(eq(polyPositionGapCohorts.id, action.cohortId));
-			if (recoverableAmbiguity && action.clientOrderId) {
+			// This writer owns the phase and the existing narrow historical decoder.
+			// A submitting/ambiguous action needs affirmative evidence; no-ID and
+			// arbitrary stored error strings never release the shared ledger.
+			const proof: NonExecutionProof | undefined =
+				nonExecutionProof ??
+				(recoverableAmbiguity
+					? {
+							source: "venue_explicit_rejection",
+							reason:
+								recoverableHardClobRejectionCode(
+									before.errorDetail,
+									before.submitStartedAt,
+								) ?? "known_rejection",
+							observed_at: new Date().toISOString(),
+						}
+					: before.status === "reserved" || before.status === "ledgered"
+						? {
+								source: "pre_dispatch_retirement",
+								reason: detail || "known_rejected_before_dispatch",
+								observed_at: new Date().toISOString(),
+							}
+						: undefined);
+			if (proof && action.clientOrderId) {
 				const ledgerError =
 					durableDetail.length > 512
 						? `${durableDetail.slice(0, 512)}…`
@@ -1739,10 +1790,10 @@ export class PositionGapRuntimeStore {
 				await tx
 					.update(polyCopyTradeFills)
 					.set({
-						status: "error",
+						status: sql`CASE WHEN ${polyCopyTradeFills.orderId} IS NOT NULL OR ${polyCopyTradeFills.status} IN ('open','partial','filled','canceled') THEN ${polyCopyTradeFills.status} ELSE 'error' END`,
 						updatedAt: new Date(),
 						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
-							{ error: ledgerError },
+							{ error: ledgerError, non_execution_proof: proof },
 						)}::jsonb`,
 					})
 					.where(
@@ -1892,7 +1943,14 @@ export class PositionGapRuntimeStore {
 		const rows = await this.db
 			.select({
 				actionId: polyPositionGapActions.id,
-				ledgerStatus: polyCopyTradeFills.status,
+				clientOrderId: polyPositionGapActions.clientOrderId,
+				ledgerBillingAccountId: polyCopyTradeFills.billingAccountId,
+				ledgerTargetId: polyCopyTradeFills.targetId,
+				mode: polyCopyTradeFills.mode,
+				status: polyCopyTradeFills.status,
+				order_id: polyCopyTradeFills.orderId,
+				executedShares: polyCopyTradeFills.shares,
+				attributes: polyCopyTradeFills.attributes,
 				reason: sql<string | null>`${polyCopyTradeFills.attributes}->>'reason'`,
 			})
 			.from(polyPositionGapActions)
@@ -1932,12 +1990,36 @@ export class PositionGapRuntimeStore {
 				),
 			);
 		for (const row of rows) {
-			if (row.ledgerStatus === "canceled" && row.reason === "clob_not_found") {
+			if (row.status === "canceled" && row.reason === "clob_not_found") {
 				await this.markVenueNotFoundCanceled(row.actionId);
-			} else if (row.ledgerStatus === "error" && row.reason === "never_placed") {
-				await this.markKnownRejected(row.actionId, "never_placed");
+			} else if (
+				row.status === "error" &&
+				row.reason === "never_placed" &&
+				row.clientOrderId &&
+				row.ledgerBillingAccountId === scope.billingAccountId &&
+				row.ledgerTargetId === scope.targetId
+			) {
+				if (row.mode !== "live" && row.mode !== "paper") {
+					throw new Error(
+						`position-gap ledger row has invalid venue binding: ${row.clientOrderId}`,
+					);
+				}
+				if (
+					ledgerNonExecutionProven({
+						...row,
+						...(row.executedShares === null
+							? {}
+							: { executed_shares: Number(row.executedShares) }),
+					})
+				)
+					await this.markKnownRejected(
+						row.actionId,
+						"never_placed",
+						row.attributes?.non_execution_proof as NonExecutionProof,
+					);
 			}
 		}
+
 		return rows.length;
 	}
 

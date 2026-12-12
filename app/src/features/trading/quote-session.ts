@@ -53,6 +53,7 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { placementNonExecutionProof } from "./clob-executor";
 
 import {
 	AlreadyRestingError,
@@ -576,7 +577,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/**
 	 * A fresh session owns nothing yet: every open row of this identity is an
 	 * orphan of an earlier process. Acknowledged ones are cancelled; unacked
-	 * pending rows cannot be cancelled and are marked error so the slot frees.
+	 * pending rows have unknown submission state: mark error but retain the slot.
 	 */
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
@@ -740,9 +741,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				`${order.tokenId}:${order.level}`,
 				deps.now() + placeRetryMs,
 			);
+			const proof = placementNonExecutionProof(
+				error,
+				new Date(deps.now()).toISOString(),
+			);
 			await deps.ledger.markError({
 				client_order_id: clientOrderId,
 				error: code,
+				...(proof ? { non_execution_proof: proof } : {}),
 			});
 			log.warn(
 				{

@@ -454,7 +454,9 @@ describe("position-gap runtime persistence", () => {
 			.from(polyPositionGapRuns)
 			.where(eq(polyPositionGapRuns.billingAccountId, accountA));
 		expect(runs.length).toBeGreaterThan(0);
-		expect(runs.every((run) => run.inputSnapshotId === algorithmHash)).toBe(true);
+		expect(runs.every((run) => run.inputSnapshotId === algorithmHash)).toBe(
+			true,
+		);
 		expect(runs.every((run) => run.targetSnapshot === null)).toBe(true);
 		await expect(
 			store.persistPlan({
@@ -951,14 +953,10 @@ describe("position-gap runtime persistence", () => {
 		expect(Number(cohort?.remainingShares)).toBe(6);
 		expect(Number(cohort?.openOrderShares)).toBe(0);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(2);
-		const runtime = await store.loadPlannerState(scope, [
-			"1006",
-		]);
+		const runtime = await store.loadPlannerState(scope, ["1006"]);
 		expect(runtime.cohorts[0]?.acquiredMirrorShares).toBe(4);
 		// story.5174: cohort reads are token-bounded; other tokens are not read.
-		expect(
-			(await store.loadPlannerState(scope, ["1007"])).cohorts,
-		).toEqual([]);
+		expect((await store.loadPlannerState(scope, ["1007"])).cohorts).toEqual([]);
 		expect((await store.loadPlannerState(scope)).cohorts).toEqual([]);
 		expect(runtime.activeBuys.map((entry) => entry.id)).toContain(buy.id);
 		await db.insert(polyCopyTradeFills).values({
@@ -1589,7 +1587,9 @@ describe("position-gap runtime persistence", () => {
 			.where(
 				eq(polyAlgorithmInputSnapshots.inputSnapshotId, ledgerSnapshotHash),
 			);
-		expect(durableInput?.canonicalInput).toEqual({ exact: "ledger-pre-dispatch" });
+		expect(durableInput?.canonicalInput).toEqual({
+			exact: "ledger-pre-dispatch",
+		});
 		await expect(
 			ledger.insertPending({
 				billing_account_id: accountA,
@@ -1614,7 +1614,10 @@ describe("position-gap runtime persistence", () => {
 					conditionId: "condition-collision",
 					cohortKey: "collision-cohort",
 					targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
-					lineage: { ...algorithmLineage, input_snapshot_id: ledgerSnapshotHash },
+					lineage: {
+						...algorithmLineage,
+						input_snapshot_id: ledgerSnapshotHash,
+					},
 				}),
 			}),
 		).rejects.toThrow("algorithm_input_snapshot_collision");
@@ -1665,7 +1668,45 @@ describe("position-gap runtime persistence", () => {
 		expect(Number(hardCohort?.openOrderShares)).toBe(0);
 		expect(Number(hardCohort?.remainingShares)).toBe(4);
 		expect(hardLedger).toMatchObject({ status: "error" });
-		expect(hardLedger?.attributes).toMatchObject({ error: durableDetail });
+		expect(hardLedger?.attributes).toMatchObject({
+			error: durableDetail,
+			non_execution_proof: {
+				source: "venue_explicit_rejection",
+				reason: "insufficient_allowance",
+			},
+		});
+		expect(
+			(await store.loadOrderBindings(scope, ["ambiguous-client-hard"])).get(
+				"ambiguous-client-hard",
+			)?.nonExecutionProof?.source,
+		).toBe("venue_explicit_rejection");
+		const retryIntent = buildPositionGapBuyIntent({
+			marketId: "prediction-market:polymarket:condition-hard",
+			outcome: "0",
+			notionalUsdc: 2,
+			limitPrice: 0.5,
+			clientOrderId: "hard-retry",
+			tokenId: "1012",
+			conditionId: "condition-hard",
+			cohortKey: "ambiguous-cohort-hard",
+			targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+			lineage: { ...algorithmLineage, input_snapshot_id: ledgerSnapshotHash },
+		});
+		await ledger.insertPending({
+			billing_account_id: accountA,
+			created_by_user_id: ownerA,
+			target_id: targetAmbiguousRejection,
+			fill_id: "hard-retry",
+			observed_at: asOf,
+			intent: retryIntent,
+		});
+		expect(
+			await ledger.cumulativeIntentForMarketToken(
+				accountA,
+				retryIntent.market_id,
+				"1012",
+			),
+		).toBe(2);
 
 		const transport = await persistBuy("transport");
 		const transportBuy = transport.buys[0];
@@ -1673,6 +1714,56 @@ describe("position-gap runtime persistence", () => {
 		await store.markLedgered(transportBuy.id);
 		await store.markSubmitting(transportBuy.id);
 		await store.markAmbiguous(transportBuy.id, "connection reset after submit");
+		const transportIntent = buildPositionGapBuyIntent({
+			marketId: "prediction-market:polymarket:condition-transport",
+			outcome: "0",
+			notionalUsdc: 2,
+			limitPrice: 0.5,
+			clientOrderId: "ambiguous-client-transport",
+			tokenId: "1014",
+			conditionId: "condition-transport",
+			cohortKey: "ambiguous-cohort-transport",
+			targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+			lineage: { ...algorithmLineage, input_snapshot_id: ledgerSnapshotHash },
+		});
+		await ledger.insertPending({
+			billing_account_id: accountA,
+			created_by_user_id: ownerA,
+			target_id: targetAmbiguousRejection,
+			fill_id: "transport",
+			observed_at: asOf,
+			intent: transportIntent,
+		});
+		await ledger.markError({
+			client_order_id: "ambiguous-client-transport",
+			error: "transport timeout",
+		});
+		expect(
+			(
+				await store.loadOrderBindings(scope, ["ambiguous-client-transport"])
+			).get("ambiguous-client-transport")?.nonExecutionProof,
+		).toBeNull();
+		expect(
+			await store.markKnownRejected(transportBuy.id, "generic error text"),
+		).toBe(false);
+		await expect(
+			ledger.insertPending({
+				billing_account_id: accountA,
+				created_by_user_id: ownerA,
+				target_id: targetAmbiguousRejection,
+				fill_id: "transport-retry",
+				observed_at: asOf,
+				intent: { ...transportIntent, client_order_id: "transport-retry" },
+			}),
+		).rejects.toThrow();
+		expect(
+			await ledger.cumulativeIntentForMarketToken(
+				accountA,
+				transportIntent.market_id,
+				"1014",
+			),
+		).toBe(2);
+
 		await expect(store.recoverKnownRejectedAmbiguities(scope)).resolves.toEqual(
 			[],
 		);
@@ -1823,7 +1914,7 @@ describe("position-gap runtime persistence", () => {
 				price: "0.002",
 				shares: "12",
 				attributes: {
-          token_id: "9007199254740993",
+					token_id: "9007199254740993",
 					filled_size_usdc: 0.024,
 					realized_fill_source: "data_api_activity_position",
 				},

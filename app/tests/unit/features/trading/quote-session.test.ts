@@ -15,6 +15,7 @@ import {
 	type OrderIntent,
 	type OrderReceipt,
 } from "@cogni/poly-market-provider";
+import { ClobRejectionError } from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it } from "vitest";
 import { finalCancellationObservation } from "@/features/trading/ledger-lifecycle";
 
@@ -90,6 +91,7 @@ function harness(options: {
 	markOrderIdFailures?: number;
 	terminalError?: boolean;
 	readError?: boolean;
+	placeError?: Error;
 	terminalGate?: Promise<void>;
 	terminalStarted?: () => void;
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
@@ -124,6 +126,7 @@ function harness(options: {
 	const markFailures = { left: options.markOrderIdFailures ?? 0 };
 	const openRows = [...(options.openRows ?? [])];
 	const receipts: OrderReceipt[] = [];
+	const errors: Parameters<OrderLedger["markError"]>[0][] = [];
 	const placedRows = new Map<string, OpenOrderRow>();
 	const tenant = {
 		insertPending: async (input: { intent: OrderIntent }) => {
@@ -204,7 +207,8 @@ function harness(options: {
 			}
 			log.push(`ack:${params.receipt.order_id}`);
 		},
-		markError: async (params: { client_order_id: string; error: string }) => {
+		markError: async (params: Parameters<OrderLedger["markError"]>[0]) => {
+			errors.push(params);
 			log.push(`error:${params.error}`);
 		},
 		updateStatus: async (params: {
@@ -229,6 +233,7 @@ function harness(options: {
 	} as unknown as OrderLedger;
 	const venue = {
 		placeOrder: async (intent: OrderIntent): Promise<OrderReceipt> => {
+			if (options.placeError) throw options.placeError;
 			placed += 1;
 			clock += delays.venue;
 			intents.push(intent);
@@ -318,6 +323,7 @@ function harness(options: {
 		intents,
 		openRows,
 		receipts,
+		errors,
 		tick(ms: number) {
 			clock += ms;
 		},
@@ -1259,4 +1265,80 @@ describe("quote session", () => {
 			new Set(h.intents.map((intent) => intent.client_order_id)).size,
 		).toBe(2);
 	});
+});
+
+describe("quote refusal evidence", () => {
+	it.each([
+		[
+			"venue rejection",
+			new ClobRejectionError("post-only refused", {
+				error_code: "taker_refused",
+				response_keys: ["error"],
+			}),
+			"venue_explicit_rejection",
+		],
+		[
+			"authorization denial",
+			Object.assign(new Error("denied"), {
+				name: "PolyTradeExecutorError",
+				code: "not_authorized",
+			}),
+			"executor_authorize_denied",
+		],
+		[
+			"pre-dispatch stop",
+			new ClobRejectionError("stopped", {
+				error_code: "dispatch_aborted",
+				response_keys: [],
+			}),
+			"pre_dispatch_retirement",
+		],
+		[
+			"below minimum before dispatch",
+			Object.assign(new Error("below minimum"), { code: "BELOW_MARKET_MIN" }),
+			"pre_dispatch_retirement",
+		],
+		[
+			"cross-bundle rejection",
+			Object.assign(new Error("explicit rejection"), {
+				name: "ClobRejectionError",
+				details: { error_code: "taker_refused", response_keys: ["error"] },
+			}),
+			"venue_explicit_rejection",
+		],
+		[
+			"classified transport error",
+			Object.assign(new Error("timeout"), {
+				details: { error_code: "http_error", response_keys: [] },
+			}),
+			undefined,
+		],
+		[
+			"structured executor denial",
+			Object.assign(new Error("denied"), {
+				details: { error_class: "PolyTradeExecutorError", error_code: "authorize_denied", reason: "scope_missing" },
+			}),
+			"executor_authorize_denied",
+		],
+		["transport timeout", new Error("transport timeout"), undefined],
+		["generic rejection text", new Error("CLOB rejected order"), undefined],
+	] as const)(
+		"persists only typed no-order evidence: %s",
+		async (_label, error, source) => {
+			const h = harness({
+				placeError: error,
+				decide: () =>
+					decision({ signature: "refusal", orders: [quote(A, 0.47)] }),
+			});
+			h.session.wake({ reason: "book", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.errors).toHaveLength(1);
+			expect(h.errors[0]?.non_execution_proof?.source).toBe(source);
+			if (source)
+				expect(
+					Date.parse(h.errors[0]?.non_execution_proof?.observed_at ?? ""),
+				).toBe(h.now());
+			await h.session.stop();
+		},
+	);
 });

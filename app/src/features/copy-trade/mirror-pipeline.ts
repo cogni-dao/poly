@@ -25,7 +25,6 @@
  * @public
  */
 
-import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
 import {
   clientOrderIdFor,
   type LoggerPort,
@@ -41,10 +40,15 @@ import {
   type OrderLedger,
   PositionCapReachedError,
 } from "@/features/trading";
-import { isCanonicalTokenId } from "@/shared/util/token-identity";
+import { placementNonExecutionProof } from "@/features/trading/clob-executor";
 import type { WalletActivitySource } from "@/features/wallet-watch";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
+import {
+	diagnosticTokenId,
+	summarizeOrderTokens,
+} from "@/shared/util/order-token-diagnostics";
+import { isCanonicalTokenId } from "@/shared/util/token-identity";
 
 import {
 	ALGORITHM_DEFINITIONS,
@@ -56,11 +60,11 @@ import {
 	fillAlgorithmConfig,
 } from "./algorithm-registry";
 import { targetVwapForToken } from "./plan-mirror";
-import { TargetFallbackReadError } from "./target-book-reads";
 import {
   type EffectivePositionGapBudget,
   effectivePositionGapBudget,
 } from "./position-gap-budget";
+import { TargetFallbackReadError } from "./target-book-reads";
 import type {
   MirrorPositionView,
   MirrorReason,
@@ -2117,24 +2121,17 @@ async function executeMirrorOrder(
           ? err.name
           : null;
     deps.metrics.incr(MIRROR_PIPELINE_METRICS.placementErrorsTotal, {});
+		const proof = !venueDispatchStarted
+			? {
+					source: "pre_dispatch_retirement" as const,
+					reason: "venue_changed_before_dispatch",
+					observed_at: new Date().toISOString(),
+				}
+			: placementNonExecutionProof(err, new Date().toISOString());
 		await deps.ledger.markError({
 			client_order_id,
 			error: msg,
-			...(!venueDispatchStarted ||
-			(detailsObj.error_class === "PolyTradeExecutorError" &&
-				adapterErrorCode === "authorize_denied")
-				? {
-						non_execution_proof: {
-							source: !venueDispatchStarted
-								? ("pre_dispatch_retirement" as const)
-								: ("executor_authorize_denied" as const),
-							reason: !venueDispatchStarted
-								? "venue_changed_before_dispatch"
-								: "authorize_denied",
-							observed_at: new Date().toISOString(),
-						},
-					}
-				: {}),
+			...(proof ? { non_execution_proof: proof } : {}),
 		});
     emitDecisionMetric(
       deps.metrics,

@@ -1115,6 +1115,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               eq(polyCopyTradeFills.marketId, input.intent.market_id),
               sql`${polyCopyTradeFills.attributes}->>'token_id' = ${lockToken}`,
               unresolvedOrder,
+              // Migration 0081: separate known v3 cohorts may own separate slots.
+              // Unknown or legacy cohort identity still blocks the token slot.
+              ...(attrs.position_gap_version === "3" && attrs.position_gap_cohort_key?.trim()
+                ? [sql`(
+                    COALESCE(${polyCopyTradeFills.attributes}->>'position_gap_version', '') <> '3'
+                    OR NULLIF(BTRIM(${polyCopyTradeFills.attributes}->>'position_gap_cohort_key'), '') IS NULL
+                    OR ${polyCopyTradeFills.attributes}->>'position_gap_cohort_key' = ${attrs.position_gap_cohort_key}
+                  )`]
+                : []),
             ))
             .limit(1);
           if (occupied) {
