@@ -28,6 +28,21 @@ import {
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import type { NonExecutionProof } from "./order-ledger.types";
 
+/** Affirmative phase evidence, minted only outside the venue placement call.
+ * Keep the original error (including its stack, details and cause) as cause.
+ */
+export class PlacementPreDispatchError extends Error {
+	public readonly details = {
+		error_class: "PlacementPreDispatchError",
+		phase: "placement_dispatch_not_started",
+	} as const;
+
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "PlacementPreDispatchError";
+	}
+}
+
 /**
  * Metric names emitted by the executor. Dashboards reference these.
  * Names retain the `poly_copy_trade_execute_*` prefix from PR #900 for
@@ -188,8 +203,25 @@ export function placementNonExecutionProof(
 ): NonExecutionProof | undefined {
 	// The mirror executor also publishes a bundler-stable denial contract.
 	const details = error && typeof error === "object" && "details" in error
-		? error.details as { error_class?: unknown; error_code?: unknown; reason?: unknown } | null
+		? error.details as { error_class?: unknown; error_code?: unknown; reason?: unknown; phase?: unknown } | null
 		: null;
+	if (
+		details?.error_class === "PlacementPreDispatchError" &&
+		details.phase === "placement_dispatch_not_started"
+	) {
+		const message =
+			error && typeof error === "object" && "message" in error
+				? error.message
+				: undefined;
+		return {
+			source: "pre_dispatch_retirement",
+			reason:
+				typeof message === "string" && message.length > 0
+					? message.slice(0, 512)
+					: "placement_dispatch_not_started",
+			observed_at: observedAt,
+		};
+	}
 	if (details?.error_class === "PolyTradeExecutorError" && details.error_code === "authorize_denied") {
 		return {
 			source: "executor_authorize_denied",

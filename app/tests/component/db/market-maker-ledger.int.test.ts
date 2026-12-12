@@ -322,6 +322,82 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 		});
 	});
 
+	it("admits a SELL only after exact partial-cancel accounting commits", async () => {
+		const h = await harness();
+		const buy = h.quote("101", "0");
+		await h.ledger.insertPending(buy);
+		await h.ledger.markOrderId({
+			client_order_id: buy.intent.client_order_id,
+			receipt: {
+				order_id: "mirror-partial",
+				client_order_id: buy.intent.client_order_id,
+				status: "partial",
+				filled_size_usdc: 0.94,
+				total_shares: 2,
+				fill_price: 0.47,
+				submitted_at: new Date().toISOString(),
+				attributes: { realizedFillSource: "paper_order_receipt" },
+			},
+		});
+		const sellBase = h.quote("101", "sell");
+		const sell = {
+			...sellBase,
+			intent: { ...sellBase.intent, side: "SELL" as const },
+		};
+		await h.ledger.markCanceled({
+			client_order_id: buy.intent.client_order_id,
+			reason: "target_exited_market",
+		});
+		await expect(h.tenant.insertPending(sell)).rejects.toBeInstanceOf(
+			AlreadyRestingError,
+		);
+		await expect(
+			h.ledger.markOrderId({
+				client_order_id: buy.intent.client_order_id,
+				observation: "venue_get_order",
+				receipt: {
+					order_id: "mirror-partial",
+					client_order_id: buy.intent.client_order_id,
+					status: "canceled",
+					filled_size_usdc: 0,
+					submitted_at: new Date().toISOString(),
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		await expect(h.tenant.insertPending(sell)).rejects.toBeInstanceOf(
+			AlreadyRestingError,
+		);
+		await h.ledger.markOrderId({
+			client_order_id: buy.intent.client_order_id,
+			observation: "venue_get_order",
+			receipt: {
+				order_id: "mirror-partial",
+				client_order_id: buy.intent.client_order_id,
+				status: "canceled",
+				filled_size_usdc: 0.94,
+				total_shares: 2,
+				fill_price: 0.47,
+				submitted_at: new Date().toISOString(),
+				attributes: { realizedFillSource: "paper_order_receipt" },
+			},
+		});
+		await expect(h.tenant.insertPending(sell)).resolves.toBe("paper");
+		const saved = (
+			await h.ledger.listRecent({ billing_account_id: h.account })
+		).find((row) => row.client_order_id === buy.intent.client_order_id);
+		expect(saved).toMatchObject({
+			status: "canceled",
+			executed_shares: 2,
+			attributes: {
+				filled_size_usdc: 0.94,
+				final_order_observation: {
+					order_id: "mirror-partial",
+					filled_size_usdc: 0.94,
+				},
+			},
+		});
+	});
+
 	it("sweeps the family's open rows only after 10 minutes; other rows keep the 2-minute TTL", async () => {
 		const h = await harness();
 		const young = await h.seed({ status: "open", ageMinutes: 5 });

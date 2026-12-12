@@ -18,7 +18,7 @@ import {
 	seedAccountGrant,
 } from "@tests/_fixtures/db/account-grants";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Database } from "@/adapters/server/db/client";
@@ -914,16 +914,68 @@ describe("position-gap runtime persistence", () => {
 		if (!cancel) throw new Error("canceled receipt cancellation missing");
 		const terminalReceipt = {
 			order_id: "canceled-receipt-order",
-			client_order_id: "canceled-receipt-client",
+			client_order_id: "canceled-receipt-order", // CLOB getOrder has no separate client ID.
 			status: "canceled" as const,
 			filled_size_usdc: 2,
 			fill_price: 0.5,
 			total_shares: 4,
 			submitted_at: asOf.toISOString(),
 		};
-		await store.markPlacementReceipt(buy.id, terminalReceipt);
+
+		await db.insert(polyCopyTradeFills).values({
+			billingAccountId: accountA,
+			createdByUserId: ownerA,
+			targetId: targetCanceledReceipt,
+			fillId: "canceled-receipt-ledger",
+			marketId: "prediction-market:polymarket:condition-canceled-receipt",
+			observedAt: asOf,
+			clientOrderId: "canceled-receipt-client",
+			orderId: "canceled-receipt-order",
+			status: "partial",
+			mode: "paper",
+			price: "0.5",
+			shares: "2",
+			attributes: {
+				token_id: "1006",
+				size_usdc: 5,
+				filled_size_usdc: 1,
+				realized_fill_source: "paper_order_receipt",
+			},
+		});
+		await expect(
+			store.markPlacementReceipt(
+				buy.id,
+				{ ...terminalReceipt, total_shares: undefined },
+				"venue_get_order",
+			),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		const [stillReserved] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+		expect(Number(stillReserved?.releasedBudgetUsdc)).toBe(0);
+		await store.markPlacementReceipt(
+			buy.id,
+			terminalReceipt,
+			"venue_get_order",
+		);
 		await store.markCancelConfirmed(cancel.id);
-		await store.markPlacementReceipt(buy.id, terminalReceipt);
+		await store.markPlacementReceipt(
+			buy.id,
+			terminalReceipt,
+			"venue_get_order",
+		);
+		const [sharedCanceled] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
+		expect(sharedCanceled?.attributes).toMatchObject({
+			filled_size_usdc: 2,
+			final_order_observation: {
+				order_id: "canceled-receipt-order",
+				filled_size_usdc: 2,
+			},
+		});
 
 		const [action] = await db
 			.select()
@@ -1430,6 +1482,34 @@ describe("position-gap runtime persistence", () => {
 		});
 		const cancel = cancellation.cancellations[0];
 		expect(cancel).toBeDefined();
+
+		await expect(
+			store.markCancelConfirmed(cancel?.id ?? "missing"),
+		).rejects.toThrow("position_gap_cancellation_unconfirmed");
+		await db.insert(polyCopyTradeFills).values({
+			billingAccountId: accountA,
+			createdByUserId: ownerA,
+			targetId: targetSafety,
+			fillId: "safety-ledger",
+			marketId: "prediction-market:polymarket:condition-safety",
+			observedAt: asOf,
+			clientOrderId: "safety-client-1",
+			orderId: "safety-order-1",
+			status: "open",
+			mode: "paper",
+			attributes: { token_id: "1011", size_usdc: 2 },
+		});
+		await store.markPlacementReceipt(
+			buy?.id ?? "missing",
+			{
+				order_id: "safety-order-1",
+				client_order_id: "safety-client-1",
+				status: "canceled",
+				filled_size_usdc: 0,
+				submitted_at: asOf.toISOString(),
+			},
+			"venue_get_order",
+		);
 		await store.markCancelConfirmed(cancel?.id ?? "missing");
 		await store.markCancelConfirmed(cancel?.id ?? "missing");
 
@@ -1707,6 +1787,201 @@ describe("position-gap runtime persistence", () => {
 				"1012",
 			),
 		).toBe(2);
+
+		// Recreate the pre-upgrade writer's already-released rejected action and
+		// error ledger, which carried the structured rejection but no typed proof.
+		const legacy = await persistBuy("legacy");
+		const legacyBuy = legacy.buys[0];
+		if (!legacyBuy) throw new Error("legacy BUY missing");
+		const legacyIntent = buildPositionGapBuyIntent({
+			marketId: "prediction-market:polymarket:condition-legacy",
+			outcome: "0",
+			notionalUsdc: 2,
+			limitPrice: 0.5,
+			clientOrderId: "ambiguous-client-legacy",
+			tokenId: "token-legacy",
+			conditionId: "condition-legacy",
+			cohortKey: "ambiguous-cohort-legacy",
+			targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+			lineage: { ...algorithmLineage, input_snapshot_id: ledgerSnapshotHash },
+		});
+		await ledger.insertPending({
+			billing_account_id: accountA,
+			created_by_user_id: ownerA,
+			target_id: targetAmbiguousRejection,
+			fill_id: "position-gap-v3:ambiguous-buy-legacy",
+			observed_at: asOf,
+			intent: legacyIntent,
+		});
+		await store.markLedgered(legacyBuy.id);
+		await store.markSubmitting(legacyBuy.id);
+		await store.markAmbiguous(legacyBuy.id, durableDetail);
+		await store.markKnownRejected(legacyBuy.id, durableDetail);
+		await db
+			.update(polyCopyTradeFills)
+			.set({
+				attributes: {
+					...((
+						await db
+							.select()
+							.from(polyCopyTradeFills)
+							.where(
+								eq(polyCopyTradeFills.clientOrderId, "ambiguous-client-legacy"),
+							)
+					)[0]?.attributes ?? {}),
+					non_execution_proof: null,
+				},
+			})
+			.where(eq(polyCopyTradeFills.clientOrderId, "ambiguous-client-legacy"));
+		// More unknown historical outcomes than a repair batch must not consume
+		// slots ahead of a canonical rejection, even on repeated recovery ticks.
+		for (let index = 0; index < 105; index++) {
+			const suffix = `legacy-noise-${index}`;
+			const noise = await persistBuy(suffix);
+			const noiseBuy = noise.buys[0];
+			if (!noiseBuy) throw new Error("noise BUY missing");
+			await ledger.insertPending({
+				billing_account_id: accountA,
+				created_by_user_id: ownerA,
+				target_id: targetAmbiguousRejection,
+				fill_id: `position-gap-v3:ambiguous-buy-${suffix}`,
+				observed_at: asOf,
+				intent: {
+					...legacyIntent,
+					market_id: `prediction-market:polymarket:condition-${suffix}`,
+					client_order_id: `ambiguous-client-${suffix}`,
+					attributes: {
+						...legacyIntent.attributes,
+						token_id: `token-${suffix}`,
+						position_gap_cohort_key: `ambiguous-cohort-${suffix}`,
+					},
+				},
+			});
+			await store.markLedgered(noiseBuy.id);
+			await store.markKnownRejected(
+				noiseBuy.id,
+				"connection reset after submit",
+			);
+			await db
+				.update(polyCopyTradeFills)
+				.set({
+					attributes: sql`${polyCopyTradeFills.attributes} - 'non_execution_proof'`,
+				})
+				.where(
+					eq(polyCopyTradeFills.clientOrderId, `ambiguous-client-${suffix}`),
+				);
+		}
+		const [cohortBeforeRepair] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "ambiguous-cohort-legacy"));
+		const [reservationBeforeRepair] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, legacyBuy.id));
+		await expect(
+			ledger.insertPending({
+				billing_account_id: accountA,
+				created_by_user_id: ownerA,
+				target_id: targetAmbiguousRejection,
+				fill_id: "legacy-retry",
+				observed_at: asOf,
+				intent: { ...legacyIntent, client_order_id: "legacy-retry" },
+			}),
+		).rejects.toThrow();
+		await expect(store.recoverKnownRejectedAmbiguities(scope)).resolves.toEqual(
+			[
+				{
+					id: legacyBuy.id,
+					clientOrderId: "ambiguous-client-legacy",
+					errorCode: "insufficient_allowance",
+				},
+			],
+		);
+		await expect(store.recoverKnownRejectedAmbiguities(scope)).resolves.toEqual(
+			[],
+		);
+		const [cohortAfterRepair] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "ambiguous-cohort-legacy"));
+		const [reservationAfterRepair] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, legacyBuy.id));
+		expect(cohortAfterRepair).toEqual(cohortBeforeRepair);
+		expect(reservationAfterRepair).toEqual(reservationBeforeRepair);
+		expect(
+			(await store.loadOrderBindings(scope, ["ambiguous-client-legacy"])).get(
+				"ambiguous-client-legacy",
+			)?.nonExecutionProof?.source,
+		).toBe("venue_explicit_rejection");
+		await expect(
+			ledger.insertPending({
+				billing_account_id: accountA,
+				created_by_user_id: ownerA,
+				target_id: targetAmbiguousRejection,
+				fill_id: "legacy-retry",
+				observed_at: asOf,
+				intent: { ...legacyIntent, client_order_id: "legacy-retry" },
+			}),
+		).resolves.toBeDefined();
+
+		const unknown = await persistBuy("legacy-unknown");
+		const unknownBuy = unknown.buys[0];
+		if (!unknownBuy) throw new Error("unknown BUY missing");
+		const unknownIntent = buildPositionGapBuyIntent({
+			marketId: "prediction-market:polymarket:condition-legacy-unknown",
+			outcome: "0",
+			notionalUsdc: 2,
+			limitPrice: 0.5,
+			clientOrderId: "ambiguous-client-legacy-unknown",
+			tokenId: "token-legacy-unknown",
+			conditionId: "condition-legacy-unknown",
+			cohortKey: "ambiguous-cohort-legacy-unknown",
+			targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+			lineage: { ...algorithmLineage, input_snapshot_id: ledgerSnapshotHash },
+		});
+		await ledger.insertPending({
+			billing_account_id: accountA,
+			created_by_user_id: ownerA,
+			target_id: targetAmbiguousRejection,
+			fill_id: "position-gap-v3:ambiguous-buy-legacy-unknown",
+			observed_at: asOf,
+			intent: unknownIntent,
+		});
+		await store.markLedgered(unknownBuy.id);
+		await store.markKnownRejected(
+			unknownBuy.id,
+			"connection reset after submit",
+		);
+		const [unknownLedger] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(
+				eq(polyCopyTradeFills.clientOrderId, "ambiguous-client-legacy-unknown"),
+			);
+		await db
+			.update(polyCopyTradeFills)
+			.set({
+				attributes: { ...unknownLedger?.attributes, non_execution_proof: null },
+			})
+			.where(
+				eq(polyCopyTradeFills.clientOrderId, "ambiguous-client-legacy-unknown"),
+			);
+		await expect(store.recoverKnownRejectedAmbiguities(scope)).resolves.toEqual(
+			[],
+		);
+		await expect(
+			ledger.insertPending({
+				billing_account_id: accountA,
+				created_by_user_id: ownerA,
+				target_id: targetAmbiguousRejection,
+				fill_id: "legacy-unknown-retry",
+				observed_at: asOf,
+				intent: { ...unknownIntent, client_order_id: "legacy-unknown-retry" },
+			}),
+		).rejects.toThrow();
 
 		const transport = await persistBuy("transport");
 		const transportBuy = transport.buys[0];

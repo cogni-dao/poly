@@ -69,11 +69,19 @@ import type {
 	PositionGapPriceCohortV1,
 } from "@/features/copy-trade/position-gap-v3/model";
 import { ledgerNonExecutionProven } from "@/features/trading/ledger-lifecycle";
+import { markOrderReceiptOnDb } from "@/features/trading/order-ledger";
 import type { NonExecutionProof } from "@/features/trading/order-ledger.types";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 
 const CASH_GUARD_SOURCE = "poly_trade_executor.requiredBuyCollateralAtomic/v1";
 const EPSILON = 1e-9;
+const HISTORICAL_REJECTION_BATCH_SIZE = 100;
+// Keep these SQL patterns aligned with recoverableHardClobRejectionCode. The
+// decoder remains the final authority; only canonical candidates enter a batch.
+const HISTORICAL_MIN_ERROR = String.raw`invalid amount for a marketable BUY order \(\$[0-9]+(\.[0-9]+)?\), min size: \$[0-9]+(\.[0-9]+)? \(https://clob\.polymarket\.com/order\)`;
+const HISTORICAL_STRUCTURED_BALANCE = String.raw`^PolymarketClobAdapter\.placeOrder: CLOB rejected order \(error_code=(insufficient_allowance, response_keys=\[[^]]*\], reason="insufficient_allowance"|insufficient_balance, response_keys=\[[^]]*\], reason="insufficient_balance"), clob_error="`;
+const HISTORICAL_STRUCTURED_MIN = String.raw`^PolymarketClobAdapter\.placeOrder: CLOB rejected order \(error_code=below_min_order_size, response_keys=\[[^]]*\], reason="below_min_order_size", clob_error="${HISTORICAL_MIN_ERROR}"\)$`;
+const HISTORICAL_LEGACY_ALLOWANCE = String.raw`^not enough balance / allowance: the allowance is not enough -> spender: 0xd91e80cf2e7be2e162c6513ced06f1dd0da35296, allowance: [0-9]+, sum of matched orders: [0-9]+, order amount \(inc\. fees\): [0-9]+ \(https://clob\.polymarket\.com/order\)$`;
 
 export interface PositionGapRuntimeScope {
 	billingAccountId: string;
@@ -820,8 +828,14 @@ export class PositionGapRuntimeStore {
 			.leftJoin(
 				polyAlgorithmInputSnapshots,
 				and(
-					eq(polyAlgorithmInputSnapshots.billingAccountId, polyPositionGapRuns.billingAccountId),
-					eq(polyAlgorithmInputSnapshots.inputSnapshotId, polyPositionGapRuns.inputSnapshotId),
+					eq(
+						polyAlgorithmInputSnapshots.billingAccountId,
+						polyPositionGapRuns.billingAccountId,
+					),
+					eq(
+						polyAlgorithmInputSnapshots.inputSnapshotId,
+						polyPositionGapRuns.inputSnapshotId,
+					),
 				),
 			)
 			.where(
@@ -851,8 +865,11 @@ export class PositionGapRuntimeStore {
 				row.runFacts as unknown as PositionGapRunFactsV1,
 			).snapshot;
 		}
-		return canonical?.snapshot ??
-			((row?.legacySnapshot as TargetBookSnapshotV1 | undefined) ?? null);
+		return (
+			canonical?.snapshot ??
+			(row?.legacySnapshot as TargetBookSnapshotV1 | undefined) ??
+			null
+		);
 	}
 
 	async loadConfirmedCapacity(scope: PositionGapRuntimeScope): Promise<{
@@ -1223,7 +1240,7 @@ export class PositionGapRuntimeStore {
 			if (
 				newBuys.length > 0 &&
 				numberOf(targetReserved?.budget) + newBudget >
-				input.budgetUsdc + EPSILON
+					input.budgetUsdc + EPSILON
 			) {
 				throw new PositionGapReservationConflictError(
 					"budget",
@@ -1235,8 +1252,7 @@ export class PositionGapRuntimeStore {
 			);
 			if (
 				newBuys.length > 0 &&
-				BigInt(accountReserved?.cash ?? "0") + newCashAtomic >
-				walletCashAtomic
+				BigInt(accountReserved?.cash ?? "0") + newCashAtomic > walletCashAtomic
 			) {
 				throw new PositionGapReservationConflictError(
 					"cash",
@@ -1798,10 +1814,7 @@ export class PositionGapRuntimeStore {
 					})
 					.where(
 						and(
-							eq(
-								polyCopyTradeFills.billingAccountId,
-								action.billingAccountId,
-							),
+							eq(polyCopyTradeFills.billingAccountId, action.billingAccountId),
 							eq(polyCopyTradeFills.targetId, action.targetId),
 							eq(polyCopyTradeFills.clientOrderId, action.clientOrderId),
 						),
@@ -1830,10 +1843,7 @@ export class PositionGapRuntimeStore {
 			.from(polyPositionGapActions)
 			.where(
 				and(
-					eq(
-						polyPositionGapActions.billingAccountId,
-						scope.billingAccountId,
-					),
+					eq(polyPositionGapActions.billingAccountId, scope.billingAccountId),
 					eq(polyPositionGapActions.targetId, scope.targetId),
 					eq(polyPositionGapActions.kind, "buy"),
 					eq(polyPositionGapActions.status, "ambiguous"),
@@ -1858,6 +1868,128 @@ export class PositionGapRuntimeStore {
 				});
 			}
 		}
+		// Historical markKnownRejected already released the reservation and cohort.
+		// Lock both sides together and repair only the exact, still-unproved ledger.
+		await this.db.transaction(async (tx) => {
+			const legacy = await tx
+				.select({
+					action: {
+						id: polyPositionGapActions.id,
+						clientOrderId: polyPositionGapActions.clientOrderId,
+						errorDetail: polyPositionGapActions.errorDetail,
+						submitStartedAt: polyPositionGapActions.submitStartedAt,
+					},
+					ledger: {
+						billingAccountId: polyCopyTradeFills.billingAccountId,
+						targetId: polyCopyTradeFills.targetId,
+						fillId: polyCopyTradeFills.fillId,
+						status: polyCopyTradeFills.status,
+						orderId: polyCopyTradeFills.orderId,
+						shares: polyCopyTradeFills.shares,
+						attributes: polyCopyTradeFills.attributes,
+					},
+				})
+				.from(polyPositionGapActions)
+				.innerJoin(
+					polyCopyTradeFills,
+					and(
+						eq(
+							polyCopyTradeFills.billingAccountId,
+							polyPositionGapActions.billingAccountId,
+						),
+						eq(polyCopyTradeFills.targetId, polyPositionGapActions.targetId),
+						eq(
+							polyCopyTradeFills.clientOrderId,
+							polyPositionGapActions.clientOrderId,
+						),
+						eq(polyCopyTradeFills.marketId, polyPositionGapActions.marketId),
+						sql`${polyCopyTradeFills.fillId} = 'position-gap-v3:' || ${polyPositionGapActions.actionKey}`,
+						sql`${polyCopyTradeFills.attributes}->>'token_id' = ${polyPositionGapActions.tokenId}`,
+						sql`${polyCopyTradeFills.attributes}->>'position_gap_cohort_key' = ${polyPositionGapActions.cohortKey}`,
+					),
+				)
+				.where(
+					and(
+						eq(polyPositionGapActions.billingAccountId, scope.billingAccountId),
+						eq(polyPositionGapActions.targetId, scope.targetId),
+						eq(polyPositionGapActions.kind, "buy"),
+						eq(polyPositionGapActions.status, "rejected"),
+						eq(polyPositionGapActions.errorCode, "placement_rejected"),
+						isNull(polyPositionGapActions.orderId),
+						sql`${polyPositionGapActions.filledShares} = 0 AND ${polyPositionGapActions.filledUsdc} = 0`,
+						eq(polyCopyTradeFills.status, "error"),
+						isNull(polyCopyTradeFills.orderId),
+						sql`(${polyCopyTradeFills.shares} IS NULL OR ${polyCopyTradeFills.shares} <= 0)`,
+						// Only ordinary zero representations can pass the shared predicate.
+						// Other representations remain fail-closed rather than filling the batch.
+						sql`(${polyCopyTradeFills.attributes}->'filled_size_usdc' IS NULL
+							OR ${polyCopyTradeFills.attributes}->'filled_size_usdc' = 'null'::jsonb
+							OR ${polyCopyTradeFills.attributes}->'filled_size_usdc' = '0'::jsonb
+							OR (jsonb_typeof(${polyCopyTradeFills.attributes}->'filled_size_usdc') = 'string'
+								AND ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^ *[+-]?0+([.]0+)? *$'))`,
+						sql`(${polyPositionGapActions.errorDetail} ~ ${HISTORICAL_STRUCTURED_BALANCE}
+							OR ${polyPositionGapActions.errorDetail} ~ ${HISTORICAL_STRUCTURED_MIN}
+							OR ${polyPositionGapActions.errorDetail} ~ ${`^${HISTORICAL_MIN_ERROR}$`}
+							OR (${polyPositionGapActions.submitStartedAt} < ${new Date("2026-10-08T18:30:00.000Z")}
+								AND ${polyPositionGapActions.errorDetail} ~* ${HISTORICAL_LEGACY_ALLOWANCE}))`,
+						sql`NOT COALESCE(
+							${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source' IN ('executor_authorize_denied', 'pre_dispatch_retirement', 'venue_explicit_rejection')
+							AND jsonb_typeof(${polyCopyTradeFills.attributes}->'non_execution_proof'->'reason') = 'string'
+							AND length(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'reason') > 0
+							AND jsonb_typeof(${polyCopyTradeFills.attributes}->'non_execution_proof'->'observed_at') = 'string'
+							AND length(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'observed_at') > 0, false)`,
+					),
+				)
+				.orderBy(polyPositionGapActions.id, polyCopyTradeFills.fillId)
+				.limit(HISTORICAL_REJECTION_BATCH_SIZE)
+				.for("update");
+			for (const { action, ledger } of legacy) {
+				const code = recoverableHardClobRejectionCode(
+					action.errorDetail,
+					action.submitStartedAt,
+				);
+				if (!code || !action.clientOrderId) continue;
+				const ledgerRow = {
+					status: ledger.status,
+					order_id: ledger.orderId,
+					attributes: ledger.attributes,
+					...(ledger.shares === null
+						? {}
+						: { executed_shares: Number(ledger.shares) }),
+				};
+				if (ledgerNonExecutionProven(ledgerRow)) continue;
+				const proof: NonExecutionProof = {
+					source: "venue_explicit_rejection",
+					reason: code,
+					observed_at: new Date().toISOString(),
+				};
+				if (
+					!ledgerNonExecutionProven({
+						...ledgerRow,
+						attributes: { ...ledger.attributes, non_execution_proof: proof },
+					})
+				)
+					continue;
+				await tx
+					.update(polyCopyTradeFills)
+					.set({
+						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ non_execution_proof: proof })}::jsonb`,
+						updatedAt: new Date(),
+					})
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, ledger.billingAccountId),
+							eq(polyCopyTradeFills.targetId, ledger.targetId),
+							eq(polyCopyTradeFills.fillId, ledger.fillId),
+						),
+					);
+				recovered.push({
+					id: action.id,
+					clientOrderId: action.clientOrderId,
+					errorCode: code,
+				});
+			}
+		});
 		return recovered;
 	}
 
@@ -1878,10 +2010,7 @@ export class PositionGapRuntimeStore {
 				.from(polyPositionGapActions)
 				.where(eq(polyPositionGapActions.id, actionId))
 				.limit(1);
-			if (
-				!action ||
-				["filled", "canceled", "rejected"].includes(action.status)
-			)
+			if (!action || ["filled", "canceled", "rejected"].includes(action.status))
 				return;
 			const desiredShares = numberOf(action.desiredShares);
 			const filledShares = numberOf(action.filledShares);
@@ -1963,10 +2092,7 @@ export class PositionGapRuntimeStore {
 			)
 			.where(
 				and(
-					eq(
-						polyPositionGapActions.billingAccountId,
-						scope.billingAccountId,
-					),
+					eq(polyPositionGapActions.billingAccountId, scope.billingAccountId),
 					eq(polyPositionGapActions.targetId, scope.targetId),
 					eq(polyPositionGapActions.kind, "buy"),
 					inArray(polyPositionGapActions.status, [
@@ -2026,6 +2152,7 @@ export class PositionGapRuntimeStore {
 	async markPlacementReceipt(
 		actionId: string,
 		receipt: OrderReceipt,
+		observation?: "venue_get_order",
 	): Promise<void> {
 		await this.db.transaction(async (tx) => {
 			await tx.execute(
@@ -2037,6 +2164,36 @@ export class PositionGapRuntimeStore {
 				.where(eq(polyPositionGapActions.id, actionId))
 				.limit(1);
 			if (!before) return;
+			// CLOB getOrder reports its venue ID as client_order_id. Bind that read
+			// through the persisted action, never through the upstream client field.
+			if (
+				!before.clientOrderId ||
+				(observation !== "venue_get_order" &&
+					receipt.client_order_id !== before.clientOrderId) ||
+				(before.orderId !== null && before.orderId !== receipt.order_id)
+			)
+				throw new Error("position_gap_receipt_identity_mismatch");
+			if (receipt.status === "canceled" && observation !== "venue_get_order")
+				throw new Error("position_gap_cancellation_unconfirmed");
+			if (observation === "venue_get_order") {
+				// The shared writer rejects incomplete, stale or contradictory terminal
+				// accounting. Its savepoint and the runtime reservation commit together.
+				await markOrderReceiptOnDb(
+					tx,
+					{
+						client_order_id: before.clientOrderId,
+						receipt,
+						observation,
+					},
+					and(
+						eq(polyCopyTradeFills.billingAccountId, before.billingAccountId),
+						eq(polyCopyTradeFills.createdByUserId, before.createdByUserId),
+						eq(polyCopyTradeFills.targetId, before.targetId),
+						eq(polyCopyTradeFills.clientOrderId, before.clientOrderId),
+					) ?? sql`false`,
+					true,
+				);
+			}
 			const observedFilledUsdc = Math.max(0, receipt.filled_size_usdc ?? 0);
 			const observedFilledShares = Math.max(
 				0,
@@ -2052,29 +2209,42 @@ export class PositionGapRuntimeStore {
 			const authoritativeTradeCost =
 				receipt.attributes?.realizedFillSource === "clob_associated_trades";
 			const priorTradeCostSource =
-				before.plannerAction.realized_fill_source ===
-				"clob_associated_trades";
+				before.plannerAction.realized_fill_source === "clob_associated_trades";
 			const authoritativeObservationIsCurrent =
 				authoritativeTradeCost &&
 				(observedFilledShares > oldFilledShares + EPSILON ||
 					(!priorTradeCostSource &&
 						observedFilledShares + EPSILON >= oldFilledShares));
-			const filledShares = Math.min(
-				desiredShares,
-				Math.max(oldFilledShares, observedFilledShares),
-			);
-			const filledUsdc = Math.min(
-				intendedNotional,
-				authoritativeObservationIsCurrent
-					? observedFilledUsdc
-					: Math.max(oldFilledUsdc, observedFilledUsdc),
-			);
+			const authenticatedTerminal =
+				observation === "venue_get_order" &&
+				["filled", "canceled"].includes(receipt.status);
+			if (
+				authenticatedTerminal &&
+				(observedFilledShares < oldFilledShares - EPSILON ||
+					(priorTradeCostSource &&
+						observedFilledUsdc < oldFilledUsdc - EPSILON))
+			)
+				throw new Error("position_gap_final_accounting_regressed");
+			const filledShares = authenticatedTerminal
+				? observedFilledShares
+				: Math.min(
+						desiredShares,
+						Math.max(oldFilledShares, observedFilledShares),
+					);
+			const filledUsdc = authenticatedTerminal
+				? observedFilledUsdc
+				: Math.min(
+						intendedNotional,
+						authoritativeObservationIsCurrent
+							? observedFilledUsdc
+							: Math.max(oldFilledUsdc, observedFilledUsdc),
+					);
 			const deltaFilledShares = Math.max(0, filledShares - oldFilledShares);
 			const observedStatus = statusFromReceipt(receipt.status);
 			const nextStatus = nextActionStatus(before.status, observedStatus);
 			const correctsTerminalTradeCost =
 				nextStatus === null &&
-				authoritativeObservationIsCurrent &&
+				(authenticatedTerminal || authoritativeObservationIsCurrent) &&
 				["filled", "canceled"].includes(before.status);
 			if (nextStatus === null && !correctsTerminalTradeCost) return;
 			const status = (nextStatus ?? before.status) as
@@ -2102,8 +2272,12 @@ export class PositionGapRuntimeStore {
 								fill_accounting_last_attempt_at: new Date().toISOString(),
 							}
 						: before.plannerAction,
-					errorCode: authoritativeObservationIsCurrent ? null : before.errorCode,
-					errorDetail: authoritativeObservationIsCurrent ? null : before.errorDetail,
+					errorCode: authoritativeObservationIsCurrent
+						? null
+						: before.errorCode,
+					errorDetail: authoritativeObservationIsCurrent
+						? null
+						: before.errorDetail,
 					submittedAt: new Date(),
 					...(status === "filled" || status === "canceled"
 						? { completedAt: new Date() }
@@ -2363,8 +2537,7 @@ export class PositionGapRuntimeStore {
 				ledger.feesUsdc !== null &&
 				Number.isFinite(ledgerFee) &&
 				ledgerFee >= 0;
-			const feesUsdc =
-				hasClobLedgerFee ? ledgerFee : evidence.feesUsdc;
+			const feesUsdc = hasClobLedgerFee ? ledgerFee : evidence.feesUsdc;
 			const grossCashUsdc =
 				source === POSITION_GAP_DATA_API_FILL_SOURCE
 					? evidence.grossCashUsdc
@@ -2488,7 +2661,9 @@ export class PositionGapRuntimeStore {
 					reason: null,
 				};
 			}
-			const attempts = Number(action.plannerAction.fill_accounting_attempts ?? 0);
+			const attempts = Number(
+				action.plannerAction.fill_accounting_attempts ?? 0,
+			);
 			await tx
 				.update(polyPositionGapActions)
 				.set({
@@ -2570,6 +2745,9 @@ export class PositionGapRuntimeStore {
 				.where(eq(polyPositionGapActions.id, cancel.relatedBuyActionId))
 				.limit(1);
 			if (!buy) return;
+			// A cancellation action alone carries no final fill accounting.
+			if (buy.status !== "canceled")
+				throw new Error("position_gap_cancellation_unconfirmed");
 			if (cancel.status === "canceled" && buy.status === "canceled") return;
 			const desiredShares = numberOf(buy.desiredShares);
 			const filledShares = numberOf(buy.filledShares);

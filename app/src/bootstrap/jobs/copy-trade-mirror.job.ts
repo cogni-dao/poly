@@ -384,6 +384,7 @@ export interface MirrorJobDeps {
    * always sets it so SELL fills cancel resting mirror BUYs.
    */
   cancelOrder?: MirrorPipelineDeps["cancelOrder"];
+  getOrder?: MirrorPipelineDeps["getOrder"];
   /** Optional market-constraints fetch; pipes into the pipeline. bug.0342. */
   getMarketConstraints?: MirrorPipelineDeps["getMarketConstraints"];
   /** Optional target-position read; v0 production uses Polymarket Data API. */
@@ -456,6 +457,7 @@ export function startMirrorPoll(deps: MirrorJobDeps): MirrorJobStopFn {
     ...(deps.cancelOrder !== undefined
       ? { cancelOrder: deps.cancelOrder }
       : {}),
+    ...(deps.getOrder !== undefined ? { getOrder: deps.getOrder } : {}),
     getMarketConstraints: deps.getMarketConstraints,
     getTargetConditionPosition: deps.getTargetConditionPosition,
     getTargetPortfolioCurrentValue: deps.getTargetPortfolioCurrentValue,

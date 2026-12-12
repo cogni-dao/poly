@@ -1898,6 +1898,10 @@ function createContainer(): Container {
 									const executor = await getExecutor(mode);
 									return executor.cancelOrder(orderId);
 								},
+								getOrder: async (orderId, mode) => {
+                  const executor = await getExecutor(mode);
+                  return executor.getOrder(orderId);
+                },
 								getMarketConstraints: async (tokenId) => {
 									const executor = await getExecutor();
 									return executor.getMarketConstraints(tokenId);

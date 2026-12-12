@@ -998,11 +998,7 @@ export function startPositionGapActor(
 				throw error;
 			}
 			if ("found" in result) {
-				await deps.store.markPlacementReceipt(action.id, result.found);
-				await deps.ledger.markOrderId({
-					client_order_id: action.clientOrderId,
-					receipt: result.found,
-				});
+				await deps.store.markPlacementReceipt(action.id, result.found, "venue_get_order");
 			} else if (["filled", "canceled"].includes(action.status)) {
 				transitions.push(await repairFromVenueEvidence(action, actionMode));
 			}
@@ -1444,17 +1440,12 @@ export function startPositionGapActor(
 			const execution = deps.executionForMode(mode);
 			await execution.cancelBuy(cancellation.orderId);
 			const observed = await execution.getBuy(cancellation.orderId);
-			if ("found" in observed && observed.found.status === "canceled") {
-				// The terminal receipt can contain a final provisional partial fill.
-				// Persist that quantity into the cohort in the same transaction that
-				// releases the order reservation before acknowledging the cancel row.
-				await deps.store.markPlacementReceipt(active.id, observed.found);
-				await deps.store.markCancelConfirmed(cancellation.id);
-				await deps.ledger.markCanceled({
-					client_order_id: active.clientOrderId,
-					reason: "position_gap_reconciled",
-				});
-			}
+      if (!("found" in observed) || observed.found.order_id !== cancellation.orderId ||
+          !["canceled", "filled"].includes(observed.found.status)) {
+        throw new Error(`position-gap cancellation unconfirmed for ${cancellation.orderId}`);
+      }
+      await deps.store.markPlacementReceipt(active.id, observed.found, "venue_get_order");
+      if (observed.found.status === "canceled") await deps.store.markCancelConfirmed(cancellation.id);
 		}
 
 		let halted = false;
@@ -2234,29 +2225,12 @@ export async function requireConfirmedSafetyCancellation(input: {
 }): Promise<void> {
 	await input.execution.cancelBuy(input.cancellation.orderId);
 	const observed = await input.execution.getBuy(input.cancellation.orderId);
-	if ("found" in observed && observed.found.status === "canceled") {
-		if (input.active) {
-			await input.store.markPlacementReceipt(input.active.id, observed.found);
-		}
-		await input.store.markCancelConfirmed(input.cancellation.id);
-		if (input.active) {
-			await input.ledger.markCanceled({
-				client_order_id: input.active.clientOrderId,
-				reason: "position_gap_runtime_safety",
-			});
-		}
-		return;
-	}
-	if ("found" in observed && observed.found.status === "filled") {
-		if (input.active) {
-			await input.store.markPlacementReceipt(input.active.id, observed.found);
-			await input.ledger.markOrderId({
-				client_order_id: input.active.clientOrderId,
-				receipt: observed.found,
-			});
-		}
-		return;
-	}
+  if ("found" in observed && observed.found.order_id === input.cancellation.orderId &&
+      ["canceled", "filled"].includes(observed.found.status) && input.active) {
+    await input.store.markPlacementReceipt(input.active.id, observed.found, "venue_get_order");
+    if (observed.found.status === "canceled") await input.store.markCancelConfirmed(input.cancellation.id);
+    return;
+  }
 	throw new Error(
 		`position-gap safety cancellation unconfirmed for ${input.cancellation.orderId}`,
 	);
