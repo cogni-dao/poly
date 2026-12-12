@@ -295,6 +295,8 @@ export interface LateSettleTickDeps {
 	/** bug.5129: pre-warm a token's placement metadata (live games). Never awaited by the tick. */
 	readonly warmMarket?: (tokenId: string) => Promise<void>;
 	readonly signal?: AbortSignal;
+	/** Job lifetime, independent of the read deadline. */
+	readonly stopSignal?: AbortSignal;
 	/**
 	 * STOP_WINS — true once the job is stopping: no venue placement starts.
 	 * Separate from `signal` (the read deadline), so a slow first placement
@@ -1102,6 +1104,8 @@ async function placeLevel(
 		if (
 			deps.stopped?.() ||
 			bookObservedAtMs === null ||
+			!Number.isFinite(bookObservedAtMs) ||
+			deps.stopSignal?.aborted ||
 			dispatchNow - bookObservedAtMs > assignment.config.bookMaxAgeSec * 1000 ||
 			dispatchNow < bookObservedAtMs ||
 			!Number.isFinite(fact.observedAtMs) ||
@@ -1128,7 +1132,15 @@ async function placeLevel(
 		}
 		const placeStarted = deps.now();
 		let placementTimedOut = false;
-		const placement = venue.placeBuy(intent);
+		const placement = venue.placeBuy({
+			...intent,
+			dispatch_deadline_at_ms: Math.min(
+				bookObservedAtMs + assignment.config.bookMaxAgeSec * 1000,
+				fact.observedAtMs + assignment.config.resultMaxAgeSec * 1000,
+				fact.publishedAtMs + assignment.config.maxFinalAgeSec * 1000,
+			),
+			...(deps.stopSignal ? { dispatch_signal: deps.stopSignal } : {}),
+		});
 		// A deadline does not cancel the underlying request; own late receipts.
 		let cleanup: Promise<void>;
 		cleanup = placement

@@ -21,9 +21,11 @@ import type {
 	SportsMoneylineCandidate,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
+	PolymarketClobAdapter,
 	PolymarketSportsResultsClient,
 	translateSportsFinals,
 } from "@cogni/poly-market-provider/adapters/polymarket";
+import { buildHmacSignature } from "@polymarket/client";
 import { describe, expect, it, vi } from "vitest";
 import {
 	LATE_SETTLE_LANE_ASSIGNMENTS,
@@ -685,6 +687,25 @@ describe("runLateSettleTick", () => {
 		expect(r.cancelled).toBe(2);
 	});
 
+	it("passes the tightest fact deadline and job stop signal to each dispatch", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const stop = new AbortController();
+		await runLateSettleTick({ ...deps(c, ledger, v), stopSignal: stop.signal });
+		expect(v.placed.length).toBeGreaterThan(0);
+		for (const intent of v.placed) {
+			expect(intent.dispatch_deadline_at_ms).toBe(
+				Math.min(
+					NOW + assignment.config.bookMaxAgeSec * 1000,
+					NOW + assignment.config.resultMaxAgeSec * 1000,
+					NOW - 8000 + assignment.config.maxFinalAgeSec * 1000,
+				),
+			);
+			expect(intent.dispatch_signal).toBe(stop.signal);
+		}
+	});
+
 	it("places nothing once the job is stopping (stop wins)", async () => {
 		const { c } = client(() => [candidate()]);
 		const ledger = memoryLedger();
@@ -1125,5 +1146,165 @@ describe("runLateSettleTick", () => {
 		expect(closed.cancelled).toBe(2);
 		expect(v.cancelled).toEqual(["order-1", "order-2"]);
 		expect(ledger.rows.every((r) => r.status === "canceled")).toBe(true);
+	});
+});
+
+describe("native dispatch fence", () => {
+	it.each([
+		"metadata",
+		"signing",
+		"signing_abort",
+		"aborted",
+		"fresh",
+		"unguarded",
+		"bad_post_only",
+	])("handles %s without a real request", async (scenario) => {
+		vi.useFakeTimers();
+		vi.setSystemTime(NOW);
+		try {
+			const stop = new AbortController();
+			const fetchImpl = vi.fn(
+				async () =>
+					new Response(
+						JSON.stringify({
+							success: true,
+							orderID: "fake",
+							status: "live",
+							makingAmount: "0",
+							takingAmount: "0",
+						}),
+						{ status: 200 },
+					),
+			);
+			const signed = {
+				builder: "0x00",
+				expiration: 0,
+				maker: "0xmaker",
+				makerAmount: "100",
+				metadata: "0x00",
+				salt: "1",
+				side: "BUY" as const,
+				signature: "0xsig",
+				signatureType: 3,
+				signer: "0xsigner",
+				takerAmount: "100",
+				timestamp: "1",
+				tokenId: "111",
+				orderType: "GTC",
+				postOnly: true,
+			};
+			const client = {
+				account: { signer: "0xsigner" },
+				createLimitOrder: vi.fn(async () => {
+					if (scenario === "signing") vi.setSystemTime(NOW + 1001);
+					if (scenario === "signing_abort") stop.abort();
+					return scenario === "bad_post_only"
+						? { ...signed, postOnly: false }
+						: signed;
+				}),
+				placeLimitOrder: vi.fn(async () => ({
+					ok: true as const,
+					orderId: "legacy",
+					status: "live",
+					makingAmount: "0",
+					takingAmount: "0",
+				})),
+				placeMarketOrder: vi.fn(),
+			};
+			const adapter = new PolymarketClobAdapter({
+				signer: {} as never,
+				funderAddress: "0x123" as never,
+				creds: { key: "fake", secret: "ZmFrZQ==", passphrase: "fake" },
+				v2OrderClient: client as never,
+				fetchImpl: fetchImpl as never,
+			});
+			const metadata = {
+				getTickSize: async () => {
+					if (scenario === "metadata") vi.setSystemTime(NOW + 1001);
+					return "0.01";
+				},
+				getNegRisk: async () => false,
+				getFeeRateBps: async () => 0,
+				getOrderBook: async () => ({ min_order_size: "1" }),
+			};
+			Object.assign(
+				(adapter as unknown as { client: object }).client,
+				metadata,
+			);
+			const intent = {
+				client_order_id: "fake",
+				market_id: "fake",
+				side: "BUY" as const,
+				size_usdc: 10,
+				limit_price: 0.99,
+				attributes: { token_id: "111", placement: "limit" },
+				...(scenario === "unguarded"
+					? {}
+					: {
+							dispatch_deadline_at_ms: NOW + 1000,
+							dispatch_signal: stop.signal,
+						}),
+			};
+			if (scenario === "aborted") stop.abort();
+			if (
+				[
+					"metadata",
+					"signing",
+					"signing_abort",
+					"aborted",
+					"bad_post_only",
+				].includes(scenario)
+			) {
+				await expect(adapter.placeOrder(intent as never)).rejects.toThrow();
+				expect(fetchImpl).not.toHaveBeenCalled();
+			} else {
+				await adapter.placeOrder(intent as never);
+				expect(fetchImpl).toHaveBeenCalledTimes(scenario === "fresh" ? 1 : 0);
+				expect(client.placeLimitOrder).toHaveBeenCalledTimes(
+					scenario === "unguarded" ? 1 : 0,
+				);
+				if (scenario === "fresh") {
+					const [url, request] = fetchImpl.mock.calls[0] as unknown as [
+						string,
+						RequestInit,
+					];
+					expect(url).toMatch(/\/order$/);
+					const body = request.body as string;
+					expect(JSON.parse(body)).toEqual({
+						deferExec: false,
+						order: {
+							builder: signed.builder,
+							expiration: "0",
+							maker: signed.maker,
+							makerAmount: signed.makerAmount,
+							metadata: signed.metadata,
+							salt: 1,
+							side: signed.side,
+							signature: signed.signature,
+							signatureType: signed.signatureType,
+							signer: signed.signer,
+							takerAmount: signed.takerAmount,
+							timestamp: signed.timestamp,
+							tokenId: signed.tokenId,
+						},
+						orderType: "GTC",
+						owner: "fake",
+						postOnly: true,
+					});
+					const headers = request.headers as Record<string, string>;
+					expect(headers.POLY_SIGNATURE).toBe(
+						await buildHmacSignature(
+							"ZmFrZQ==",
+							Math.floor(NOW / 1000),
+							"POST",
+							"/order",
+							body,
+						),
+					);
+				}
+			}
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

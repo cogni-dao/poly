@@ -113,6 +113,7 @@ export function startLateSettleJob(
 	const memory = createLateSettleMemory();
 	let running: Promise<void> | null = null;
 	let stopped = false;
+	const stopController = new AbortController();
 	let tickAbort: AbortController | null = null;
 
 	log.info(
@@ -142,6 +143,7 @@ export function startLateSettleJob(
 				now,
 				memory,
 				signal: deadline.signal,
+				stopSignal: stopController.signal,
 				stopped: () => stopped,
 			});
 		} catch (err: unknown) {
@@ -172,6 +174,7 @@ export function startLateSettleJob(
 	return function stop() {
 		stopping ??= (async () => {
 			stopped = true;
+			stopController.abort();
 			clearInterval(handle);
 			// STOP_WINS — `stopped` blocks new placements; abort the running reads.
 			tickAbort?.abort();
