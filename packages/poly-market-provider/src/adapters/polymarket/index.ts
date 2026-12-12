@@ -254,6 +254,8 @@ export {
   type SportsFinalFact,
   type SportsFinalRefusal,
   type SportsEventState,
+  type SportsEventUnavailable,
+  type SportsEventReadObservation,
   type SportsFinalsRead,
   type SportsMoneylineCandidate,
   type SportsObservedState,

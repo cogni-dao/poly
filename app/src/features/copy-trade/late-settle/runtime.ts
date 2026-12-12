@@ -49,6 +49,8 @@ import type {
 import { clientOrderIdFor } from "@cogni/poly-market-provider";
 import type {
 	ClobBookTop,
+	SportsEventReadObservation,
+	SportsEventUnavailable,
 	SportsMoneylineCandidate,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import type {
@@ -119,7 +121,7 @@ export interface LateSettleTriggerClient {
 		eventIds: readonly string[];
 		observedAtMs: () => number;
 		signal?: AbortSignal;
-	}): Promise<readonly SportsMoneylineCandidate[]>;
+	}): Promise<readonly SportsEventReadObservation[]>;
 	getBookTop(
 		tokenId: string,
 		observedAtMs: () => number,
@@ -382,15 +384,41 @@ function strAttr(row: LedgerRow, key: string): string | null {
 	return typeof v === "string" && v.length > 0 ? v : null;
 }
 
-/** Cash a row still commits: reserved while open, held until resolution. */
+/** Cash a row still commits: order reservation and holding value are independent.
+ * Keep the full intent envelope until the order is terminal, even if its holding
+ * was redeemed/closed. A terminal order retains acquired cost until holding close.
+ */
 export function rowCommittedUsdc(row: LedgerRow): number {
+	const amount = (key: string): number | null => {
+		const raw = row.attributes?.[key];
+		if (
+			typeof raw !== "number" &&
+			(typeof raw !== "string" || raw.trim() === "")
+		)
+			return null;
+		const value = Number(raw);
+		return Number.isFinite(value) && value >= 0 ? value : null;
+	};
+	const intended = (): number => {
+		const value = amount("size_usdc");
+		if (value === null || value <= 0)
+			throw new Error("late-settle order commitment unavailable");
+		return value;
+	};
+	const filled = amount("filled_size_usdc");
+	// Redeem/close writers do not terminate an order. An error with a venue ID
+	// likewise cannot prove no execution. Reserve at least every known fill.
+	if (OPEN_STATUSES.has(row.status) || (row.status === "error" && row.order_id))
+		return Math.max(intended(), filled ?? 0);
 	if (row.position_lifecycle && TERMINAL_LIFECYCLE.has(row.position_lifecycle))
 		return 0;
 	if (row.attributes?.closed_at) return 0;
-	const intent = numAttr(row, "size_usdc") ?? 0;
-	if (OPEN_STATUSES.has(row.status) || row.status === "filled") return intent;
-	if (row.status === "canceled") return numAttr(row, "filled_size_usdc") ?? 0;
-	return 0;
+	if (row.status === "filled")
+		return filled !== null && filled > 0 ? filled : intended();
+	if (row.status === "canceled") return filled ?? intended();
+	// Known no-order failures use error without an order ID. Never discard an
+	// acquired holding solely because the order carries that error label.
+	return filled ?? 0;
 }
 
 export interface OwnedBid {
@@ -433,11 +461,7 @@ export function summarizeLateSettleRows(rows: readonly LedgerRow[]): {
 			(heldByCondition.get(id.conditionId) ?? 0) + committed,
 		);
 		filledNotionalUsdc += numAttr(row, "filled_size_usdc") ?? 0;
-		if (
-			OPEN_STATUSES.has(row.status) &&
-			row.order_id &&
-			!row.attributes?.closed_at
-		) {
+		if (OPEN_STATUSES.has(row.status) && row.order_id) {
 			openBids.push({
 				row,
 				eventId: id.eventId,
@@ -850,7 +874,7 @@ export async function runLateSettleTick(
 		0,
 		MAX_EVENT_READS,
 	);
-	const observed =
+	const eventObservations =
 		readIds.length === 0
 			? []
 			: await deps.client.readSportsEvents({
@@ -858,6 +882,13 @@ export async function runLateSettleTick(
 					observedAtMs: now,
 					...(deps.signal ? { signal: deps.signal } : {}),
 				});
+	const observed = eventObservations.filter(
+		(o): o is SportsMoneylineCandidate => "conditionId" in o,
+	);
+	const unavailableEvents = eventObservations.filter(
+		(o): o is SportsEventUnavailable => !("conditionId" in o),
+	);
+	const unavailableIds = new Set(unavailableEvents.map((o) => o.eventId));
 	const observedAtMs = now();
 	const byCondition = new Map(observed.map((c) => [c.conditionId, c]));
 	for (const c of observed) {
@@ -991,6 +1022,43 @@ export async function runLateSettleTick(
 	// These observations never entered the planner. Save their actual source
 	// facts separately, rather than fabricating a book, result or planner row.
 	let refused = 0;
+	// An unavailable event has no market identity. Save its exact source refusal
+	// without manufacturing a candidate or treating the scan as empty success.
+	for (const [index, observation] of unavailableEvents.entries()) {
+		await deps.ledger.recordDecision({
+			target_id: lateSettleTargetId("evaluation"),
+			fill_id: `${evaluation.lineage.correlation_id}:event:${index}`,
+			outcome: "skipped",
+			reason: observation.refusal,
+			intent: {
+				...evaluation.lineage,
+				run_id: evaluation.lineage.correlation_id,
+				run_facts: evaluation.runFacts,
+				decision_status: evaluation.decision.status,
+				decision_reason: evaluation.decision.reason,
+				event_id: observation.eventId,
+				observed_at_ms: observation.observedAtMs,
+				detail: observation.refusal,
+				source_observation: observation,
+			},
+			receipt: null,
+			decided_at: new Date(nowMs),
+			lineage: evaluation.lineage,
+			input_snapshot: evaluation.inputSnapshot,
+		});
+		refused += 1;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+				...evaluation.lineage,
+				event_id: observation.eventId,
+				observed_at_ms: observation.observedAtMs,
+				reason: observation.refusal,
+				detail: observation.refusal,
+			},
+			"late-settle event unavailable before planning",
+		);
+	}
 	for (const [index, { source, reason }] of excluded.entries()) {
 		await deps.ledger.recordDecision({
 			target_id: lateSettleTargetId("evaluation"),
@@ -1033,7 +1101,12 @@ export async function runLateSettleTick(
 			"late-settle candidate refused before planning",
 		);
 	}
-	if (!plan?.rows.length && excluded.length === 0) await recordRefusal();
+	if (
+		!plan?.rows.length &&
+		excluded.length === 0 &&
+		unavailableEvents.length === 0
+	)
+		await recordRefusal();
 	// Save every nonallocated row before any claim or dispatch, including
 	// already_placed bookkeeping. A failed write fails this evaluation closed.
 	for (const [index, r] of (plan?.rows ?? []).entries()) {
@@ -1101,7 +1174,7 @@ export async function runLateSettleTick(
 		bySlug.set(c.eventSlug, [...(bySlug.get(c.eventSlug) ?? []), c]);
 	}
 	for (const id of newEnded) {
-		if (!readSet.has(id)) continue;
+		if (!readSet.has(id) || unavailableIds.has(id)) continue;
 		const cands = bySlug.get(slugByEvent.get(id) ?? "") ?? [];
 		const facts = cands.filter((c) => c.fact !== null);
 		const timedOut =

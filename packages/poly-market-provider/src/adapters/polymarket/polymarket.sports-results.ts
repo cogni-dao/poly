@@ -45,6 +45,8 @@
  *     has no sport object, so the sport allowlist is never claimed for them.
  *   - BAD_REPLY_THROWS — every reply is zod-validated; an unreadable reply
  *     throws, it never becomes "no events" or "no ask".
+ *   - REQUESTED_EVENT_IDENTITY — absent or duplicate requested replies remain
+ *     unavailable observations; unrequested events never supply result facts.
  *   - UNKNOWN_IS_NULL — an unreadable fee schedule is null, never 0.
  * Side-effects: IO (HTTP GET to gamma-api and clob public endpoints).
  * Links: task.1791071059, task.1791071067, story.5038
@@ -125,6 +127,24 @@ export interface SportsMoneylineCandidate {
   /** Gamma market `version` ("v1", "v2"); null when absent. */
   readonly protocolVersion?: string | null;
 }
+
+/** Event-level read failure: no condition, token or result was established. */
+export interface SportsEventUnavailable {
+  readonly kind: "unavailable";
+  readonly sourceId: string;
+  readonly sourceUri: string;
+  readonly eventId: string;
+  readonly observedAtMs: number;
+  readonly refusal:
+    | "event_not_read"
+    | "event_id_duplicate"
+    | "event_not_requested"
+    | "event_read_limit";
+}
+
+export type SportsEventReadObservation =
+  | SportsMoneylineCandidate
+  | SportsEventUnavailable;
 
 export interface SportsObservedState {
   readonly ended: boolean | null;
@@ -805,19 +825,65 @@ export class PolymarketSportsResultsClient {
    * One bounded Gamma /events read for at most MAX_FINISHED_EVENTS ids,
    * translated to moneyline candidates (official-final fact or refusal).
    * Closed markets are included, so an owned bid's market is seen closing.
+   * Missing, duplicate, unrequested and over-limit event IDs remain explicit
+   * unavailable observations, without fabricated market/result identities.
    */
   async readSportsEvents(params: {
     eventIds: readonly string[];
     observedAtMs: () => number;
     signal?: AbortSignal;
-  }): Promise<SportsMoneylineCandidate[]> {
-    const ids = [...new Set(params.eventIds)].slice(0, MAX_FINISHED_EVENTS);
+  }): Promise<SportsEventReadObservation[]> {
+    const requestedIds = [...new Set(params.eventIds)];
+    const ids = requestedIds.slice(0, MAX_FINISHED_EVENTS);
     if (ids.length === 0) return [];
     const url = new URL("/events", this.gammaBaseUrl);
     for (const id of ids) url.searchParams.append("id", id);
     url.searchParams.set("limit", String(ids.length));
-    const events = await this.getJson(url, GammaEventsReplySchema, params.signal);
-    return translateSportsFinals(events, params.observedAtMs(), this.gammaBaseUrl);
+    const events = await this.getJson(
+      url,
+      GammaEventsReplySchema,
+      params.signal,
+    );
+    const observedAtMs = params.observedAtMs();
+    const byId = new Map<string, GammaEvent[]>();
+    for (const event of events) {
+      byId.set(event.id, [...(byId.get(event.id) ?? []), event]);
+    }
+    const unavailable = (
+      eventId: string,
+      refusal: SportsEventUnavailable["refusal"],
+    ): SportsEventUnavailable => ({
+      kind: "unavailable",
+      sourceId: GAMMA_SPORTS_RESULT_SOURCE_ID,
+      sourceUri: url.toString(),
+      eventId,
+      observedAtMs,
+      refusal,
+    });
+    const out: SportsEventReadObservation[] = [];
+    for (const id of ids) {
+      const replies = byId.get(id) ?? [];
+      if (replies.length !== 1) {
+        out.push(
+          unavailable(
+            id,
+            replies.length === 0 ? "event_not_read" : "event_id_duplicate",
+          ),
+        );
+      } else {
+        out.push(
+          ...translateSportsFinals(replies, observedAtMs, this.gammaBaseUrl),
+        );
+      }
+    }
+    const readIds = new Set(ids);
+    for (const id of byId.keys()) {
+      if (!readIds.has(id)) out.push(unavailable(id, "event_not_requested"));
+    }
+    for (const id of requestedIds.slice(MAX_FINISHED_EVENTS)) {
+      out.push(unavailable(id, "event_read_limit"));
+    }
+    return out;
   }
 
   /**
