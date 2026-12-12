@@ -1577,7 +1577,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         // This legacy seam has no authenticated nonterminal provenance.
         // Runtime reservation recovery still needs its own native order read.
         const recoveryWasPending = current.attributes?.order_state_recovery_pending === true;
-        const provenCanceled = ledgerFinalCancellationUsdc({
+        const provenCanceled = current.status === "canceled" && ledgerFinalCancellationUsdc({
           mode: current.mode as LedgerMode, order_id: current.orderId,
           status: current.status, attributes: current.attributes,
           executed_shares: Number(current.shares ?? 0),

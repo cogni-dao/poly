@@ -72,6 +72,24 @@ import { createOrderLedger } from "@/features/trading/order-ledger";
 import { lateSettleTargetId } from "@/shared/util/poly-target-id";
 import { PolymarketSportsResultsClient as SourceSportsResultsClient } from "../../../../../packages/poly-market-provider/src/adapters/polymarket/polymarket.sports-results";
 
+const TEST_ADMISSION = {
+	settlementCost: {
+		fixedUsdc: 0,
+		perShareUsdc: 0,
+		provenance: "test-only cost estimate",
+	},
+	cashReturnForecast: {
+		hours: 2,
+		basis: "reservation_to_confirmed_cash_return" as const,
+		provenance: "test-only cash-return forecast",
+	},
+	pricingLossProvenance: "test-only payout shortfall assumption",
+	verifierProfile: {
+		id: "gamma-sports-moneyline" as const,
+		ruleRevision: "score-final-v1" as const,
+	},
+};
+
 const NOW = 1_800_000_000_000;
 const ACCOUNT = "acct-1";
 
@@ -95,6 +113,7 @@ function candidate(
 		eventSlug: "nba-a-b",
 		conditionId: "0xcond",
 		question: "A vs B",
+		protocolVersion: "v2",
 		winningTokenId: "111",
 		losingTokenId: "222",
 		tickSize: 0.001,
@@ -162,7 +181,9 @@ function memoryLedger() {
 	const ledger: LateSettleLedgerPort & { rows: LedgerRow[] } = {
 		rows,
 		async listRows(targetId) {
-			return rows.filter((r) => r.target_id === targetId);
+			return rows.filter(
+				(r) => targetId === undefined || r.target_id === targetId,
+			);
 		},
 		async claimPending(input) {
 			if (
@@ -330,6 +351,7 @@ function resolveLateSettleLaneConfig() {
 		test: {
 			billingAccountId: ACCOUNT,
 			config: {
+				...TEST_ADMISSION,
 				allocatedCashUsdc: 100,
 				perMarketFraction: 0.1,
 				levels: [0.99, 0.995],
@@ -402,6 +424,7 @@ describe("late-settle lane assignment", () => {
 				config: {
 					diagnosticCanary: true,
 					levels: [0.99],
+					...TEST_ADMISSION,
 					allocatedCashUsdc: 49.5,
 					perMarketFraction: 0.1,
 					tailStopRate: 0.005,
@@ -414,6 +437,7 @@ describe("late-settle lane assignment", () => {
 		expect(lane.config).toMatchObject({
 			diagnosticCanary: true,
 			levels: [0.99],
+			...TEST_ADMISSION,
 			allocatedCashUsdc: 49.5,
 			perMarketFraction: 0.1,
 			tailStopRate: 0.005,
@@ -429,6 +453,7 @@ describe("late-settle lane assignment", () => {
 					config: {
 						diagnosticCanary: true,
 						levels: [0.99],
+						...TEST_ADMISSION,
 						allocatedCashUsdc: 49.5,
 						perMarketFraction: 0.1,
 						tailStopRate: 0.005,
@@ -1185,6 +1210,116 @@ describe("runLateSettleTick", () => {
 		expect(memory.orphans.size).toBe(1);
 		expect(ledger.rows[0]?.status).not.toBe("canceled");
 		expect(v.placed).toHaveLength(1);
+	});
+
+	it("keeps removed-level obligations across a successor restart", async () => {
+		let state = [candidate()];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		await runLateSettleTick(deps(c, ledger, v));
+		const [held, oldBid] = ledger.rows;
+		if (!held || !oldBid) throw new Error("missing predecessor orders");
+		held.status = "partial";
+		held.attributes = { ...held.attributes, filled_size_usdc: 2 };
+		const oldHolding = {
+			...oldBid,
+			fill_id: "late-settle:ev1:other-condition:0.9950",
+			client_order_id: "old-holding",
+			order_id: null,
+			status: "filled" as const,
+			attributes: { ...oldBid.attributes, filled_size_usdc: 3 },
+		};
+		ledger.rows.push(oldHolding);
+		const oldIdentity = {
+			client: oldBid.client_order_id,
+			order: oldBid.order_id,
+			fill: oldBid.fill_id,
+		};
+		const successor = deps(c, ledger, v);
+		successor.assignment = {
+			...assignment,
+			assignmentId: "successor",
+			config: { ...assignment.config, levels: [0.99] },
+		};
+		successor.readTailHistory = async () =>
+			summarizeLateSettleTailFacts([], true, NOW);
+		const list = vi.spyOn(ledger, "listRows");
+		await runLateSettleTick(successor);
+		expect(list).toHaveBeenCalledWith(undefined, 500);
+		const book = summarizeLateSettleRows(await ledger.listRows(undefined, 500));
+		expect(book.committedUsdc).toBeCloseTo(
+			rowCommittedUsdc(held) +
+				rowCommittedUsdc(oldBid) +
+				rowCommittedUsdc(oldHolding),
+		);
+		expect(book.heldByCondition.get("other-condition")).toBe(
+			rowCommittedUsdc(oldHolding),
+		);
+		expect(book.heldByEvent.get("ev1")).toBe(book.committedUsdc);
+		expect(book.openBids.map((b) => b.row.client_order_id)).toContain(
+			oldIdentity.client,
+		);
+		expect(v.placed).toHaveLength(2);
+		state = [candidate({ refusal: "market_closed", fact: null })];
+		await runLateSettleTick(successor);
+		expect(v.cancelled).toContain(oldIdentity.order);
+		expect(oldBid.status).toBe("canceled");
+		expect([oldBid.client_order_id, oldBid.order_id, oldBid.fill_id]).toEqual([
+			oldIdentity.client,
+			oldIdentity.order,
+			oldIdentity.fill,
+		]);
+	});
+
+	it("cancels a removed-level order on successor shutdown", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		await runLateSettleTick(deps(c, ledger, v));
+		const oldBid = ledger.rows[1];
+		if (!oldBid) throw new Error("missing predecessor order");
+		const successor = deps(c, ledger, v);
+		successor.assignment = {
+			...assignment,
+			config: { ...assignment.config, levels: [0.99] },
+		};
+		await cancelAllLateSettleBids(successor);
+		expect(v.cancelled).toContain(oldBid.order_id);
+		expect(oldBid.status).toBe("canceled");
+	});
+
+	it("refuses a saturated tenant page even when saturation is unrelated activity", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		await runLateSettleTick(deps(c, ledger, v));
+		const oldBid = ledger.rows[1];
+		if (!oldBid) throw new Error("missing predecessor order");
+		const foreign = {
+			...oldBid,
+			fill_id: "other-family:fill",
+			client_order_id: "foreign",
+			order_id: "foreign-order",
+		};
+		ledger.listRows = async () => [
+			oldBid,
+			...Array.from({ length: 499 }, () => foreign),
+		];
+		const successor = deps(c, ledger, v);
+		successor.assignment = {
+			...assignment,
+			config: { ...assignment.config, levels: [0.99] },
+		};
+		await expect(runLateSettleTick(successor)).rejects.toThrow(
+			"ledger history saturated",
+		);
+		expect(v.placed).toHaveLength(2);
+		await expect(cancelAllLateSettleBids(successor)).rejects.toThrow(
+			"shutdown unresolved",
+		);
+		expect(v.cancelled).toContain(oldBid.order_id);
+		expect(v.cancelled).not.toContain("foreign-order");
 	});
 
 	it("refuses planning when a ledger page reaches its limit", async () => {
@@ -4876,6 +5011,23 @@ describe("live3 monitor completeness", () => {
 	});
 });
 
+function boundaryMoneylineState(event: ReturnType<typeof boundaryEvent>) {
+	return {
+		eventId: event.id,
+		eventSlug: event.slug,
+		ended: true,
+		live: false,
+		sourceLive: false,
+		sourceEnded: true,
+		eventStartTime: null,
+		marketGameStartTime: null,
+		marketEndDate: null,
+		eventEndDate: null,
+		period: null,
+		tokenIds: [],
+	};
+}
+
 describe("translated final corrections when trading stops", () => {
 	it("never enters an old translated final", async () => {
 		const first = {
@@ -4884,9 +5036,7 @@ describe("translated final corrections when trading stops", () => {
 		};
 		const { provider } = boundaryProvider(() => [first], true);
 		provider.listMoneylineEvents = async () => ({
-			events: [
-				{ eventId: "ev1", eventSlug: first.slug, ended: true, live: false },
-			],
+			events: [boundaryMoneylineState(first)],
 			marketsReturned: 1,
 			pageSaturated: false,
 		});
@@ -4925,28 +5075,8 @@ describe("translated final corrections when trading stops", () => {
 			);
 			provider.listMoneylineEvents = async () => ({
 				events: corrected
-					? [
-							{
-								eventId: "ev1",
-								eventSlug: first.slug,
-								ended: true,
-								live: false,
-							},
-							{
-								eventId: "ev2",
-								eventSlug: other.slug,
-								ended: true,
-								live: false,
-							},
-						]
-					: [
-							{
-								eventId: "ev1",
-								eventSlug: first.slug,
-								ended: true,
-								live: false,
-							},
-						],
+					? [boundaryMoneylineState(first), boundaryMoneylineState(other)]
+					: [boundaryMoneylineState(first)],
 				marketsReturned: corrected ? 2 : 1,
 				pageSaturated: false,
 			});
@@ -5069,4 +5199,34 @@ describe("translated final corrections when trading stops", () => {
 			expect(v.cancelled).toContain("boundary-order");
 		},
 	);
+});
+
+describe("missing admission settings preserve reconciliation", () => {
+	it("scans and cancels owned bids with zero allocation and unavailable estimates", async () => {
+		let state = [candidate()];
+		const { c, calls } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		const d = deps(c, ledger, v);
+		await runLateSettleTick(d);
+		expect(v.placed.length).toBeGreaterThan(0);
+		state = [candidate({ refusal: "market_closed", fact: null })];
+		const result = await runLateSettleTick({
+			...d,
+			assignment: {
+				...assignment,
+				config: {
+					...assignment.config,
+					allocatedCashUsdc: 0,
+					diagnosticCanary: false,
+					settlementCost: null,
+					cashReturnForecast: null,
+					verifierProfile: null,
+				},
+			},
+		});
+		expect(result.placed).toBe(0);
+		expect(result.cancelled).toBeGreaterThan(0);
+		expect(calls.events).toBe(2);
+	});
 });

@@ -34,6 +34,7 @@ import {
 import {
 	type LateSettleConfig,
 	type LateSettlePlan,
+	lateSettleAdmissionConfigIssue,
 	planLateSettle,
 } from "./late-settle/plan";
 import {
@@ -468,6 +469,33 @@ const LateSettleConfigSchema = z
 		tailStopRate: z.number().min(0).lt(1),
 		diagnosticCanary: z.boolean().optional(),
 		pricingLossRate: z.number().min(0).lt(1),
+		pricingLossProvenance: z.string().nullable().optional(),
+		settlementCost: z
+			.object({
+				fixedUsdc: z.number().finite().nonnegative(),
+				perShareUsdc: z.number().finite().nonnegative(),
+				provenance: z.string(),
+			})
+			.strict()
+			.nullable()
+			.optional(),
+		cashReturnForecast: z
+			.object({
+				hours: z.number().finite().positive(),
+				basis: z.literal("reservation_to_confirmed_cash_return"),
+				provenance: z.string(),
+			})
+			.strict()
+			.nullable()
+			.optional(),
+		verifierProfile: z
+			.object({
+				id: z.literal("gamma-sports-moneyline"),
+				ruleRevision: z.literal("score-final-v1"),
+			})
+			.strict()
+			.nullable()
+			.optional(),
 		forecastResolutionHours: z.number().positive(),
 		forecastProvenance: z.string().min(1),
 	})
@@ -478,6 +506,10 @@ const nullableFinite = finiteNumber.nullable();
 
 const LateSettleResultFactSchema = z
 	.object({
+		verifierProfileId: z.string().optional(),
+		ruleRevision: z.string().optional(),
+		sport: z.string().optional(),
+		protocolVersion: z.string().nullable().optional(),
 		sourceId: z.string().min(1),
 		sourceUri: z.string().min(1),
 		eventId: z.string(),
@@ -535,7 +567,8 @@ function lateSettleDecision(
 ): CanonicalAlgorithmDecision {
 	const plan: LateSettlePlan = planLateSettle({ input, config });
 	const unavailableReason =
-		input.assignmentStopped === null
+		lateSettleAdmissionConfigIssue(config) ??
+		(input.assignmentStopped === null
 			? "assignment_stop_unavailable"
 			: input.tailHistory === null
 				? "tail_history_unavailable"
@@ -543,7 +576,7 @@ function lateSettleDecision(
 						input.tailHistory.entered === 0 &&
 						config.diagnosticCanary !== true
 					? "empty_tail_history_requires_canary"
-					: null;
+					: null);
 	const orders: CanonicalAlgorithmOrder[] = plan.rows.flatMap((row) =>
 		row.reason === "allocated" &&
 		row.level !== null &&
@@ -588,9 +621,9 @@ const lateSettleDefinition: AlgorithmDefinition<
 	LateSettleConfig
 > = Object.freeze({
 	algorithmId: "poly.late-settle",
-	codeVersion: "late-settle/ladder-v4",
+	codeVersion: "late-settle/ladder-v5",
 	inputContractVersion: LATE_SETTLE_INPUT_CONTRACT_V1,
-	configSchemaVersion: "late-settle-config-v2",
+	configSchemaVersion: "late-settle-config-v3",
 	parseInput: lateSettleInputParser,
 	parseConfig: schemaParser(
 		LateSettleConfigSchema as z.ZodType<LateSettleConfig>,

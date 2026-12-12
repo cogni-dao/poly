@@ -39,6 +39,21 @@ function config(overrides: Partial<LateSettleConfig> = {}): LateSettleConfig {
 	return {
 		...DEFAULT_LATE_SETTLE_CONFIG,
 		allocatedCashUsdc: 100,
+		settlementCost: {
+			fixedUsdc: 0,
+			perShareUsdc: 0,
+			provenance: "test-only cost estimate",
+		},
+		cashReturnForecast: {
+			hours: 2,
+			basis: "reservation_to_confirmed_cash_return",
+			provenance: "test-only cash-return forecast",
+		},
+		pricingLossProvenance: "test-only payout shortfall assumption",
+		verifierProfile: {
+			id: "gamma-sports-moneyline",
+			ruleRevision: "score-final-v1",
+		},
 		tailStopRate: 0.005,
 		diagnosticCanary: true,
 		...overrides,
@@ -62,6 +77,10 @@ function market(
 		placedLevels: [],
 		heldCostUsdc: 0,
 		resultFact: {
+			verifierProfileId: "gamma-sports-moneyline",
+			ruleRevision: "score-final-v1",
+			sport: "nba",
+			protocolVersion: "v2",
 			sourceId: "polymarket-gamma-sports-events",
 			sourceUri: `https://gamma-api.polymarket.com/events/slug/slug-${id}`,
 			eventId: `event-${id}`,
@@ -652,5 +671,101 @@ describe("assignment stop decision fact", () => {
 				config: config(),
 			}),
 		).toEqual(planLateSettle({ input, config: config() }));
+	});
+});
+
+describe("bounded admission economics", () => {
+	it("settlement costs can remove otherwise eligible edge", () => {
+		const c = market("a", { minOrderShares: 1 });
+		expect(allocated(plan([c]))).toHaveLength(2);
+		const p = plan(
+			[c],
+			config({
+				settlementCost: {
+					fixedUsdc: 0.06,
+					perShareUsdc: 0,
+					provenance: "test estimate",
+				},
+			}),
+		);
+		expect(allocated(p)).toHaveLength(0);
+		expect(
+			p.rows.every(
+				(r) =>
+					r.reason === "edge_too_small" &&
+					(r.economics?.assumedNetUsdc ?? Infinity) < 0,
+			),
+		).toBe(true);
+	});
+	it("rechecks fixed settlement cost after cash reduces size", () => {
+		const cfg = config({
+			levels: [0.99],
+			marginPerShare: 0.002,
+			settlementCost: {
+				fixedUsdc: 0.03,
+				perShareUsdc: 0,
+				provenance: "test estimate",
+			},
+		});
+		const c = market("a", { minOrderShares: 1 });
+		expect(allocated(plan([c], cfg))).toHaveLength(1);
+		expect(allocated(plan([c], cfg, { committedCashUsdc: 97 }))).toHaveLength(
+			0,
+		);
+	});
+	it.each([
+		{ settlementCost: null },
+		{ settlementCost: { fixedUsdc: 0, perShareUsdc: 0, provenance: " " } },
+		{ cashReturnForecast: null },
+		{
+			cashReturnForecast: {
+				hours: 2,
+				basis: "reservation_to_confirmed_cash_return",
+				provenance: " ",
+			},
+		},
+		{ pricingLossProvenance: null },
+	])("refuses unavailable cost, lock or assumption provenance: %j", (patch) => {
+		expect(
+			allocated(
+				plan([market("a")], config(patch as Partial<LateSettleConfig>)),
+			),
+		).toHaveLength(0);
+	});
+	it("ranks return per capital-hour rather than gross dollars", () => {
+		// a has 5 shares at 0.7 cents; b has 3 at 1 cent. Gross favors a.
+		const a = market("a", { makerFeePerShare: 0.003, minOrderShares: 1 });
+		const b = market("b", { heldCostUsdc: 7, minOrderShares: 1 });
+		const rows = allocated(plan([a, b], config({ levels: [0.99] })));
+		expect(rows[0]?.conditionId).toBe("b");
+		expect(rows[0]?.economics?.fillProbability).toBeNull();
+		expect(rows[0]?.economics?.netUsdcPerCapitalHour).toBeGreaterThan(
+			rows[1]?.economics?.netUsdcPerCapitalHour ?? Infinity,
+		);
+	});
+	it.each([
+		{ verifierProfile: { id: "unknown", ruleRevision: "score-final-v1" } },
+		{
+			verifierProfile: {
+				id: "gamma-sports-moneyline",
+				ruleRevision: "changed",
+			},
+		},
+	])("refuses unsupported profile configuration: %j", (patch) => {
+		expect(
+			allocated(
+				plan([market("a")], config(patch as Partial<LateSettleConfig>)),
+			),
+		).toHaveLength(0);
+	});
+	it.each([
+		{ ruleRevision: "changed" },
+		{ protocolVersion: "v3" },
+		{ winnerTokenId: "other" },
+	])("refuses changed evidence or mapping: %j", (patch) => {
+		const c = market("a");
+		expect(
+			allocated(plan([{ ...c, resultFact: { ...c.resultFact!, ...patch } }])),
+		).toHaveLength(0);
 	});
 });

@@ -76,7 +76,9 @@ import {
 	type LateSettleConfig,
 	type LateSettlePlan,
 	type LateSettleRow,
+	lateSettleAdmissionConfigIssue,
 	levelKey,
+	SUPPORTED_LATE_SETTLE_PROFILE,
 } from "./plan";
 
 import { LATE_SETTLE_STOP_TARGET, lateSettleStopFillId } from "./stop-store";
@@ -138,7 +140,10 @@ export interface LateSettleTriggerClient {
 
 /** Port: the tenant's order ledger, closed over the assignment's tenant. */
 export interface LateSettleLedgerPort {
-	listRows(targetId: string, limit: number): Promise<readonly LedgerRow[]>;
+	listRows(
+		targetId: string | undefined,
+		limit: number,
+	): Promise<readonly LedgerRow[]>;
 	claimPending(
 		input: TenantScopedInsertPendingInput,
 	): Promise<{ inserted: boolean; mode: LedgerMode }>;
@@ -539,6 +544,10 @@ function toPlannerCandidate(
 		heldCostUsdc: Number(heldCostUsdc.toFixed(6)),
 		resultFact: c.fact
 			? {
+					verifierProfileId: SUPPORTED_LATE_SETTLE_PROFILE.id,
+					ruleRevision: SUPPORTED_LATE_SETTLE_PROFILE.ruleRevision,
+					sport: c.fact.sport,
+					protocolVersion: c.protocolVersion ?? null,
 					sourceId: c.fact.sourceId,
 					sourceUri: c.fact.sourceUri,
 					eventId: c.fact.eventId,
@@ -668,17 +677,20 @@ export async function runLateSettleTick(
 		assignment_id: assignment.assignmentId,
 	});
 	const config = assignment.config;
-	const levelTargets = config.levels.map((l) =>
-		lateSettleTargetId(levelKey(l)),
-	);
+	const admissionIssue = lateSettleAdmissionConfigIssue(config);
+	if (admissionIssue)
+		log.warn(
+			{ event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED, reason: admissionIssue },
+			"late-settle admission configuration unavailable; reconciliation continues",
+		);
 	await retryOrphanCancels(deps, log);
 	let saturated = false;
 	const readRows = async () => {
-		const batches = await Promise.all(
-			levelTargets.map((t) => deps.ledger.listRows(t, ROW_LIST_LIMIT)),
-		);
-		saturated ||= batches.some((batch) => batch.length >= ROW_LIST_LIMIT);
-		return batches.flat();
+		// Check the tenant-wide page before filtering: unrelated activity can hide
+		// older family obligations just as easily as another late-settle row.
+		const rows = await deps.ledger.listRows(undefined, ROW_LIST_LIMIT);
+		saturated ||= rows.length >= ROW_LIST_LIMIT;
+		return rows.filter((row) => parseLateSettleFillId(row.fill_id) !== null);
 	};
 	const rows0 = await readRows();
 	const reconciled = await reconcileAmbiguousPlacements(deps, rows0, log);
@@ -1427,6 +1439,9 @@ async function placeLevel(
 			post_only: true,
 			// #443 ledger vocabulary: the ladder level of this order.
 			quote_level: levelKey(r.level),
+			admission_economics: r.economics,
+			admission_ranking_score: r.rankingScore,
+			verifier_profile: assignment.config.verifierProfile,
 			position_branch: "late_settle",
 			...lineage,
 		},
@@ -2215,36 +2230,32 @@ export async function cancelAllLateSettleBids(
 	for (const order of deps.memory.ownedOrders.values()) attempt(order);
 	for (const order of deps.memory.orphans.values()) attempt(order);
 	let unreadable = false;
-	await Promise.all(
-		deps.assignment.config.levels.map(async (level) => {
-			try {
-				const rows = await withDeadline(
-					deps.ledger.listRows(
-						lateSettleTargetId(levelKey(level)),
-						ROW_LIST_LIMIT,
-					),
-					"listRows",
-				);
-				if (
-					rows.length >= ROW_LIST_LIMIT ||
-					rows.some((row) => isLedgerRestingOrder(row) && !row.order_id)
-				)
-					unreadable = true;
-				for (const bid of summarizeLateSettleRows(rows).openBids) {
-					if (bid.row.order_id)
-						attempt({
-							orderId: bid.row.order_id,
-							mode: bid.row.mode,
-							clientOrderId: bid.row.client_order_id,
-							conditionId: bid.conditionId,
-							level: bid.level,
-						});
-				}
-			} catch {
-				unreadable = true;
-			}
-		}),
-	);
+	try {
+		const page = await withDeadline(
+			deps.ledger.listRows(undefined, ROW_LIST_LIMIT),
+			"listRows",
+		);
+		const rows = page.filter(
+			(row) => parseLateSettleFillId(row.fill_id) !== null,
+		);
+		if (
+			page.length >= ROW_LIST_LIMIT ||
+			rows.some((row) => isLedgerRestingOrder(row) && !row.order_id)
+		)
+			unreadable = true;
+		for (const bid of summarizeLateSettleRows(rows).openBids) {
+			if (bid.row.order_id)
+				attempt({
+					orderId: bid.row.order_id,
+					mode: bid.row.mode,
+					clientOrderId: bid.row.client_order_id,
+					conditionId: bid.conditionId,
+					level: bid.level,
+				});
+		}
+	} catch {
+		unreadable = true;
+	}
 	const results = await Promise.all(attempts.values());
 	if (unreadable || results.some((confirmed) => !confirmed))
 		throw new Error(

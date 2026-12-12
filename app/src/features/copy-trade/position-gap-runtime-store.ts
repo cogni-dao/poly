@@ -85,6 +85,29 @@ type RuntimeTransaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 const CASH_GUARD_SOURCE = "poly_trade_executor.requiredBuyCollateralAtomic/v1";
 const EPSILON = 1e-9;
+
+// The root ledger stores shares at scale 8; runtime shares use scale 12.
+// Compare execution in shares and accepted pre-fee cost in USDC, never intent
+// or price * rounded shares. JSON cost is rounded to the runtime's scale 8.
+// Keep selection and the account fence identical, including missing cost.
+function ledgerAccountingDisagrees() {
+	return sql`(
+		${polyCopyTradeFills.shares} > round(${polyPositionGapActions.filledShares}, 8)
+		OR (
+			${polyCopyTradeFills.status} IN ('filled', 'canceled')
+			AND ${polyCopyTradeFills.attributes}->>'realized_fill_source'
+				IN ('clob_associated_trades', 'paper_order_receipt')
+			AND (
+				${polyCopyTradeFills.shares} IS DISTINCT FROM round(${polyPositionGapActions.filledShares}, 8)
+				OR CASE WHEN jsonb_typeof(${polyCopyTradeFills.attributes}->'filled_size_usdc') = 'number'
+					THEN round((${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric, 8)
+						IS DISTINCT FROM ${polyPositionGapActions.filledUsdc}
+					ELSE true END
+			)
+		)
+	)`;
+}
+
 const HISTORICAL_REJECTION_BATCH_SIZE = 100;
 // Keep these SQL patterns aligned with recoverableHardClobRejectionCode. The
 // decoder remains the final authority; only canonical candidates enter a batch.
@@ -526,7 +549,7 @@ export class PositionGapRuntimeStore {
 												sql`${polyCopyTradeFills.attributes}->>'order_state_recovery_pending' = 'true'`,
 												// A root writer may resolve order state before the runtime
 												// reads its newly recovered execution.
-												sql`${polyCopyTradeFills.shares} > ${polyPositionGapActions.filledShares}`,
+												ledgerAccountingDisagrees(),
 											),
 										),
 									),
@@ -2912,7 +2935,7 @@ export class PositionGapRuntimeStore {
 		});
 	}
 
-	/** Order-state uncertainty blocks the account even outside the bounded repair selection. */
+	/** Uncertain order state or accounting blocks even outside bounded repair selection. */
 	private async assertNoOrderRecoveryPending(
 		scope: PositionGapRuntimeScope,
 	): Promise<void> {
@@ -2947,7 +2970,7 @@ export class PositionGapRuntimeStore {
 						sql`${polyCopyTradeFills.attributes}->>'order_state_recovery_pending' = 'true'`,
 						and(
 							inArray(polyPositionGapActions.status, ["filled", "canceled"]),
-							sql`${polyCopyTradeFills.shares} > ${polyPositionGapActions.filledShares}`,
+							ledgerAccountingDisagrees(),
 						),
 					),
 				),

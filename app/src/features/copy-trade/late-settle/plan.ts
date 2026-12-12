@@ -25,7 +25,7 @@
  *     (`final_too_old`): the edge lives in the first minutes after the final.
  *   - TAIL_STOP_LATCH — when the tenant's resolved late-settle conditions that
  *     paid zero exceed `tailStopRate` of those entered, every row is `tail_stop`.
- *   - STABLE_ORDER — markets rank by USDC per locked hour desc, ties by conditionId.
+ *   - STABLE_ORDER — markets rank by assumed net USDC per capital-hour desc, ties by conditionId.
  *   - SHARED_CASH — cash = allocation − committed; debited per allocated level.
  * Side-effects: none.
  * Links: https://poly.cognidao.org/knowledge/late-settle-algorithm, story.5038,
@@ -44,8 +44,43 @@ export const LATE_SETTLE_REASONS = [
 
 export type LateSettleReason = (typeof LATE_SETTLE_REASONS)[number];
 
-/** Official-final game result, translated by the market provider. */
+/** Pinned implemented verifier and deliberately bounded score-decides cohort. */
+export const SUPPORTED_LATE_SETTLE_PROFILE = Object.freeze({
+	id: "gamma-sports-moneyline",
+	ruleRevision: "score-final-v1",
+	sourceId: "polymarket-gamma-sports-events",
+	sports: Object.freeze(["nba", "wnba", "cbb", "cwbb", "nhl"]),
+	protocols: Object.freeze(["v1", "v2"]),
+} as const);
+
+export interface SettlementCostEstimate {
+	readonly fixedUsdc: number;
+	readonly perShareUsdc: number;
+	readonly provenance: string;
+}
+export interface CashReturnForecast {
+	readonly hours: number;
+	readonly basis: "reservation_to_confirmed_cash_return";
+	readonly provenance: string;
+}
+export interface AdmissionEconomics {
+	readonly settlementCostUsdc: number;
+	readonly committedUsdc: number;
+	readonly assumedNetUsdc: number;
+	readonly payoutShortfallPerShare: number;
+	readonly payoutShortfallProvenance: string;
+	readonly lockHours: number;
+	readonly lockProvenance: string;
+	readonly settlementCostProvenance: string;
+	readonly netUsdcPerCapitalHour: number;
+	readonly fillProbability: null;
+}
+
 export interface LateSettleResultFact {
+	readonly verifierProfileId?: string;
+	readonly ruleRevision?: string;
+	readonly sport?: string;
+	readonly protocolVersion?: string | null;
 	readonly sourceId: string;
 	readonly sourceUri: string;
 	readonly eventId: string;
@@ -103,7 +138,15 @@ export interface LateSettleConfig {
 	readonly diagnosticCanary?: boolean;
 	/** Pricing loss rate: a level needs (1−r)·net − r·cost > 0 (design review B3). */
 	readonly pricingLossRate: number;
-	/** Forecast hours from final to resolution (ranking input, with provenance). */
+	/** Required admission assumptions. Omission/null permits observation and reconciliation only. */
+	readonly pricingLossProvenance?: string | null;
+	readonly settlementCost?: SettlementCostEstimate | null;
+	readonly cashReturnForecast?: CashReturnForecast | null;
+	readonly verifierProfile?: {
+		readonly id: "gamma-sports-moneyline";
+		readonly ruleRevision: "score-final-v1";
+	} | null;
+	/** Legacy finish-to-resolution observation. Never used as cash-return time. */
 	readonly forecastResolutionHours: number;
 	readonly forecastProvenance: string;
 }
@@ -120,7 +163,11 @@ export const DEFAULT_LATE_SETTLE_CONFIG: Omit<
 	maxFinalAgeSec: 300,
 	// story.5038 design review B3 (wia-ee193695): pricing loss rate 0.001.
 	pricingLossRate: 0.001,
-	// spike.5009: median finish-to-close ~120 min on the closed-moneyline page.
+	pricingLossProvenance: null,
+	settlementCost: null,
+	cashReturnForecast: null,
+	verifierProfile: null,
+	// Legacy observation only; admission never substitutes it for cash return.
 	forecastResolutionHours: 2,
 	forecastProvenance: "spike.5009-finish-to-close-median-2h",
 });
@@ -150,6 +197,9 @@ export interface LateSettleRow {
 	readonly netPerShare: number | null;
 	readonly finalAgeSec: number | null;
 	readonly resultFact: LateSettleResultFact | null;
+	readonly economics: AdmissionEconomics | null;
+	/** Candidate score used for ordering, before the final shared-capacity resize. */
+	readonly rankingScore: number | null;
 }
 
 export interface LateSettlePlan {
@@ -183,6 +233,7 @@ interface LevelPlan {
 	readonly shares: number;
 	readonly unit: number;
 	readonly netPerShare: number;
+	readonly economics: AdmissionEconomics;
 }
 
 type Screened =
@@ -215,8 +266,92 @@ function row(
 		netPerShare: null,
 		finalAgeSec: null,
 		resultFact: c.resultFact,
+		economics: null,
+		rankingScore: null,
 		...extra,
 	};
+}
+
+/** No empirical authority is implied by these explicitly named estimates. */
+export function lateSettleAdmissionConfigIssue(
+	config: LateSettleConfig,
+): string | null {
+	const profile = config.verifierProfile;
+	if (
+		!profile ||
+		profile.id !== SUPPORTED_LATE_SETTLE_PROFILE.id ||
+		profile.ruleRevision !== SUPPORTED_LATE_SETTLE_PROFILE.ruleRevision
+	)
+		return "verifier_profile_unsupported";
+	const cost = config.settlementCost;
+	if (
+		!cost ||
+		!Number.isFinite(cost.fixedUsdc) ||
+		cost.fixedUsdc < 0 ||
+		!Number.isFinite(cost.perShareUsdc) ||
+		cost.perShareUsdc < 0 ||
+		!cost.provenance.trim()
+	)
+		return "settlement_cost_unknown";
+	const lock = config.cashReturnForecast;
+	if (
+		!lock ||
+		!finitePositive(lock.hours) ||
+		lock.basis !== "reservation_to_confirmed_cash_return" ||
+		!lock.provenance.trim()
+	)
+		return "cash_return_forecast_unknown";
+	if (
+		!Number.isFinite(config.pricingLossRate) ||
+		config.pricingLossRate < 0 ||
+		config.pricingLossRate >= 1 ||
+		!config.pricingLossProvenance?.trim()
+	)
+		return "payout_shortfall_unknown";
+	return null;
+}
+
+function economicsAtSize(
+	config: LateSettleConfig,
+	shares: number,
+	unit: number,
+): AdmissionEconomics {
+	const cost = config.settlementCost!;
+	const lock = config.cashReturnForecast!;
+	const settlementCostUsdc = cost.fixedUsdc + shares * cost.perShareUsdc;
+	// Entry reservations commit acquisition and maker fees. Settlement is an
+	// estimated economic charge, not a fabricated venue cash reservation.
+	const committedUsdc = shares * unit;
+	const assumedNetUsdc =
+		shares * (1 - config.pricingLossRate - unit) - settlementCostUsdc;
+	return {
+		settlementCostUsdc,
+		committedUsdc,
+		assumedNetUsdc,
+		payoutShortfallPerShare: config.pricingLossRate,
+		payoutShortfallProvenance: config.pricingLossProvenance!,
+		lockHours: lock.hours,
+		lockProvenance: lock.provenance,
+		settlementCostProvenance: cost.provenance,
+		netUsdcPerCapitalHour: assumedNetUsdc / (committedUsdc * lock.hours),
+		fillProbability: null,
+	};
+}
+function sharesWithin(capacity: number, unit: number): number {
+	return Math.max(0, Math.floor(capacity / unit + EPS));
+}
+function edgeIssue(
+	config: LateSettleConfig,
+	shares: number,
+	unit: number,
+	economics: AdmissionEconomics,
+): string | null {
+	if (
+		1 - unit - economics.settlementCostUsdc / shares <
+		config.marginPerShare - EPS
+	)
+		return "below_margin";
+	return economics.assumedNetUsdc <= EPS ? "loss_adjusted_nonpositive" : null;
 }
 
 function screen(
@@ -246,6 +381,18 @@ function screen(
 	if (fact.winnerTokenId !== c.winningTokenId) {
 		return refuse("invalid_facts", "winner_token_mismatch");
 	}
+	const configIssue = lateSettleAdmissionConfigIssue(config);
+	if (configIssue) return refuse("invalid_facts", configIssue);
+	const profile = SUPPORTED_LATE_SETTLE_PROFILE;
+	if (
+		fact.verifierProfileId !== profile.id ||
+		fact.ruleRevision !== profile.ruleRevision ||
+		fact.sourceId !== profile.sourceId ||
+		!profile.sports.some((s) => s === fact.sport)
+	)
+		return refuse("invalid_facts", "result_profile_mismatch");
+	if (!profile.protocols.some((p) => p === fact.protocolVersion))
+		return refuse("invalid_facts", "protocol_unsupported");
 	const finalAgeSec = (nowMs - fact.publishedAtMs) / 1000;
 	const resultAgeSec = (nowMs - fact.observedAtMs) / 1000;
 	if (
@@ -315,27 +462,29 @@ function screen(
 			continue;
 		}
 		const unit = level + fee;
-		const netPerShare = 1 - unit;
-		if (netPerShare < config.marginPerShare - EPS) {
-			skip("edge_too_small", "below_margin");
-			continue;
-		}
-		const r = config.pricingLossRate;
-		if ((1 - r) * netPerShare - r * unit <= EPS) {
-			skip("edge_too_small", "loss_adjusted_nonpositive");
-			continue;
-		}
-		const shares = Math.floor(Math.min(levelCap, marketLeft) / unit + EPS);
+		const shares = sharesWithin(Math.min(levelCap, marketLeft), unit);
 		if (shares < minShares) {
 			skip("no_capacity", "below_min_size");
 			continue;
 		}
-		marketLeft -= shares * unit;
-		levels.push({ level, shares, unit, netPerShare });
+		const economics = economicsAtSize(config, shares, unit);
+		const issue = edgeIssue(config, shares, unit, economics);
+		if (issue) {
+			skipped.push(
+				row(c, "edge_too_small", issue, { level, finalAgeSec, economics }),
+			);
+			continue;
+		}
+		const netPerShare = 1 - unit - economics.settlementCostUsdc / shares;
+		marketLeft -= economics.committedUsdc;
+		levels.push({ level, shares, unit, netPerShare, economics });
 	}
 	const score =
-		levels.reduce((s, l) => s + l.netPerShare * l.shares, 0) /
-		config.forecastResolutionHours;
+		levels.length === 0
+			? 0
+			: levels.reduce((s, l) => s + l.economics.assumedNetUsdc, 0) /
+				(levels.reduce((s, l) => s + l.economics.committedUsdc, 0) *
+					config.cashReturnForecast!.hours);
 	return {
 		kind: "candidate",
 		candidate: c,
@@ -415,6 +564,7 @@ export function planLateSettle(input: {
 			const base = {
 				level: l.level,
 				netPerShare: l.netPerShare,
+				rankingScore: r.score,
 				finalAgeSec: r.finalAgeSec,
 			};
 			if (tailDetail !== null) {
@@ -441,21 +591,36 @@ export function planLateSettle(input: {
 					(eventAllocated.get(eventId) ?? 0),
 			);
 			const shares = Math.floor(
-				Math.min(l.shares, remaining / l.unit, eventRemaining / l.unit) + EPS,
+				Math.min(
+					l.shares,
+					sharesWithin(Math.min(remaining, eventRemaining), l.unit),
+				) + EPS,
 			);
 			if (shares < (c.minOrderShares ?? Number.POSITIVE_INFINITY)) {
 				rows.push(row(c, "no_capacity", "cash_exhausted", base));
 				continue;
 			}
+			const economics = economicsAtSize(config, shares, l.unit);
+			const issue = edgeIssue(config, shares, l.unit, economics);
+			if (issue) {
+				rows.push(row(c, "edge_too_small", issue, { ...base, economics }));
+				continue;
+			}
 			const notionalUsdc = Number((shares * l.level).toFixed(6));
-			remaining -= shares * l.unit;
+			remaining -= economics.committedUsdc;
 			allocatedUsdc += notionalUsdc;
 			eventAllocated.set(
 				eventId,
-				(eventAllocated.get(eventId) ?? 0) + shares * l.unit,
+				(eventAllocated.get(eventId) ?? 0) + economics.committedUsdc,
 			);
 			rows.push(
-				row(c, "allocated", "allocated", { ...base, shares, notionalUsdc }),
+				row(c, "allocated", "allocated", {
+					...base,
+					shares,
+					notionalUsdc,
+					netPerShare: 1 - l.unit - economics.settlementCostUsdc / shares,
+					economics,
+				}),
 			);
 		}
 	}

@@ -19,6 +19,7 @@ import {
 } from "@tests/_fixtures/db/account-grants";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { eq, inArray, sql } from "drizzle-orm";
+import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Database } from "@/adapters/server/db/client";
@@ -1018,7 +1019,7 @@ describe("position-gap runtime persistence", () => {
 		await store.markPlacementReceipt(buy.id, delayedPartial, "venue_get_order");
 		const sharedLedger = createOrderLedger({
 			db,
-			logger: { debug() {}, info() {}, warn() {}, error() {} } as never,
+			logger: pino({ enabled: false }),
 			resolveExecutionMode: async () => "paper",
 		});
 		await sharedLedger.markOrderId({
@@ -1175,6 +1176,231 @@ describe("position-gap runtime persistence", () => {
 		expect(cohortAfterReplay).toEqual(cohortBeforeReplay);
 		expect(Number(cohortAfterReplay?.remainingShares)).toBe(3);
 		expect(Number(cohortAfterReplay?.openOrderShares)).toBe(3);
+		// Root refresh corrects an already verified terminal row while the actor
+		// is idle. Both correction directions must re-enter native getOrder on
+		// the next tick and after restart, without touching the intervening retry.
+		for (const terminalStatus of ["canceled", "filled"] as const) {
+			const rollback = new Error(`rollback ${terminalStatus} cost corrections`);
+			await expect(
+				db.transaction(async (tx) => {
+					await tx
+						.update(polyCopyTradeFills)
+						.set({ mode: "live" })
+						.where(
+							eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"),
+						);
+					const native = new PositionGapRuntimeStore(tx as never);
+					const root = createOrderLedger({
+						db: tx as never,
+						logger: pino({ enabled: false }),
+						resolveExecutionMode: async () => "live",
+					});
+					const receiptAtCost = (cost: number) => ({
+						...terminalReceipt,
+						status: terminalStatus,
+						filled_size_usdc: cost,
+						fill_price: cost / 4,
+						attributes: { realizedFillSource: "clob_associated_trades" },
+					});
+					await native.markPlacementReceipt(
+						buy.id,
+						receiptAtCost(1.8),
+						"venue_get_order",
+					);
+					for (const cost of [2, 1.8]) {
+						await root.markOrderId({
+							client_order_id: "canceled-receipt-client",
+							receipt: receiptAtCost(cost),
+							observation: "venue_get_order",
+						});
+						for (const reader of [
+							native,
+							new PositionGapRuntimeStore(tx as never),
+						]) {
+							expect(
+								(await reader.loadPlannerState(scope)).activeBuys.map(
+									(row) => row.id,
+								),
+							).toContain(buy.id);
+							await expect(
+								reader.reconcileLedgerTerminals(scope),
+							).rejects.toThrow("position_gap_order_state_recovery_pending");
+						}
+						// Eight older unverified terminal rows fill the repair batch.
+						// They have matching execution and no recovery flag; only the
+						// unselected corrected original can trip the account fence.
+						const boundedRollback = new Error("rollback full repair batch");
+						await expect(
+							tx.transaction(async (batchTx) => {
+								const [original] = await batchTx
+									.select()
+									.from(polyPositionGapActions)
+									.where(eq(polyPositionGapActions.id, buy.id));
+								const [ledger] = await batchTx
+									.select()
+									.from(polyCopyTradeFills)
+									.where(
+										eq(
+											polyCopyTradeFills.clientOrderId,
+											"canceled-receipt-client",
+										),
+									);
+								if (!original || !ledger)
+									throw new Error("batch fixture missing original");
+								for (let index = 0; index < 8; index++) {
+									const identity = randomUUID();
+									await batchTx.insert(polyPositionGapActions).values({
+										...original,
+										id: identity,
+										actionKey: identity,
+										clientOrderId: identity,
+										orderId: identity,
+										plannerAction: {
+											...original.plannerAction,
+											fill_accounting_last_attempt_at: null,
+										},
+									});
+									await batchTx.insert(polyCopyTradeFills).values({
+										...ledger,
+										fillId: identity,
+										clientOrderId: identity,
+										orderId: identity,
+										attributes: {
+											filled_size_usdc: Number(original.filledUsdc),
+										},
+									});
+								}
+								const bounded = new PositionGapRuntimeStore(batchTx as never);
+								const selected = (
+									await bounded.loadPlannerState(scope)
+								).activeBuys.filter((row) =>
+									["canceled", "filled"].includes(row.status),
+								);
+								expect(selected).toHaveLength(8);
+								expect(selected.map((row) => row.id)).not.toContain(buy.id);
+								await expect(
+									bounded.reconcileLedgerTerminals(scope),
+								).rejects.toThrow("position_gap_order_state_recovery_pending");
+								throw boundedRollback;
+							}),
+						).rejects.toBe(boundedRollback);
+						// The account fence also sees a discrepancy outside this target's
+						// bounded repair window. An unavailable read cannot release it.
+						const otherScope = { ...scope, targetId: randomUUID() };
+						expect(
+							(await native.loadPlannerState(otherScope)).activeBuys,
+						).toEqual([]);
+						await expect(
+							native.reconcileLedgerTerminals(otherScope),
+						).rejects.toThrow("position_gap_order_state_recovery_pending");
+						await native.markFillAccountingPending(
+							buy.id,
+							"native getOrder unavailable",
+						);
+						await expect(
+							native.reconcileLedgerTerminals(scope),
+						).rejects.toThrow("position_gap_order_state_recovery_pending");
+						await native.markPlacementReceipt(
+							buy.id,
+							receiptAtCost(cost),
+							"venue_get_order",
+						);
+						await expect(native.reconcileLedgerTerminals(scope)).resolves.toBe(
+							0,
+						);
+						expect(
+							(await native.loadPlannerState(scope)).activeBuys.map(
+								(row) => row.id,
+							),
+						).not.toContain(buy.id);
+						const [saved] = await tx
+							.select()
+							.from(polyPositionGapActions)
+							.where(eq(polyPositionGapActions.id, buy.id));
+						const [reserved] = await tx
+							.select()
+							.from(polyPositionGapReservations)
+							.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+						expect(Number(saved?.filledShares)).toBe(4);
+						expect(Number(saved?.filledUsdc)).toBe(cost);
+						expect(Number(reserved?.filledCostUsdc)).toBe(cost);
+						expect(Number(reserved?.releasedBudgetUsdc)).toBe(5 - cost);
+						expect(
+							(await native.activeReservationTotals(scope)).budgetUsdc,
+						).toBeCloseTo(cost + 1.5);
+						// A replay cannot release twice, move cohort entitlement, or touch retry.
+						await native.markPlacementReceipt(
+							buy.id,
+							receiptAtCost(cost),
+							"venue_get_order",
+						);
+						expect(
+							(
+								await tx
+									.select()
+									.from(polyPositionGapReservations)
+									.where(eq(polyPositionGapReservations.buyActionId, buy.id))
+							)[0],
+						).toMatchObject({
+							filledCostUsdc: reserved?.filledCostUsdc,
+							releasedBudgetUsdc: reserved?.releasedBudgetUsdc,
+							releasedCashGuardAtomic: reserved?.releasedCashGuardAtomic,
+							state: reserved?.state,
+						});
+						expect(
+							(
+								await tx
+									.select()
+									.from(polyPositionGapReservations)
+									.where(eq(polyPositionGapReservations.buyActionId, retry.id))
+							)[0],
+						).toEqual(retryReservationBefore);
+						const [projected] = await tx
+							.select()
+							.from(polyPositionGapCohorts)
+							.where(
+								eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"),
+							);
+						expect(Number(projected?.acquiredShares)).toBe(4);
+						expect(Number(projected?.openOrderShares)).toBe(3);
+						expect(Number(projected?.remainingShares)).toBe(3);
+					}
+					// Native receipts retain more share precision than the root column,
+					// and JSON cost retains more than the action's numeric scale. Equal
+					// stored execution must not become a permanent recovery loop.
+					const precise = {
+						...receiptAtCost(1.800000004),
+						total_shares: 4.000000004,
+						fill_price: 1.800000004 / 4.000000004,
+					};
+					await native.markPlacementReceipt(buy.id, precise, "venue_get_order");
+					await expect(native.reconcileLedgerTerminals(scope)).resolves.toBe(0);
+					expect(
+						(await native.loadPlannerState(scope)).activeBuys.map(
+							(row) => row.id,
+						),
+					).not.toContain(buy.id);
+					// Missing accepted cost is unknown, even with authoritative source.
+					await tx
+						.update(polyCopyTradeFills)
+						.set({
+							attributes: sql`${polyCopyTradeFills.attributes} - 'filled_size_usdc'`,
+						})
+						.where(
+							eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"),
+						);
+					expect(
+						(await native.loadPlannerState(scope)).activeBuys.map(
+							(row) => row.id,
+						),
+					).toContain(buy.id);
+					await expect(native.reconcileLedgerTerminals(scope)).rejects.toThrow(
+						"position_gap_order_state_recovery_pending",
+					);
+					throw rollback;
+				}),
+			).rejects.toBe(rollback);
+		}
 		await db
 			.update(polyCopyTradeFills)
 			.set({
@@ -1518,6 +1744,62 @@ describe("position-gap runtime persistence", () => {
 		await store.markPlacementReceipt(buy.id, lateFill, "venue_get_order");
 		expect(await store.releaseTerminalExposure(scope)).toBe(0);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(1.5);
+		// A root cost correction after redemption repairs accounting without
+		// resurrecting settled capacity or releasing the retry reservation.
+		const settledCostRollback = new Error("rollback settled cost correction");
+		await expect(
+			db.transaction(async (tx) => {
+				const native = new PositionGapRuntimeStore(tx as never);
+				const root = createOrderLedger({
+					db: tx as never,
+					logger: pino({ enabled: false }),
+					resolveExecutionMode: async () => "live",
+				});
+				const corrected = {
+					...lateFill,
+					filled_size_usdc: 3,
+					fill_price: 3 / (lateFill.total_shares ?? 1),
+				};
+				await root.markOrderId({
+					client_order_id: "canceled-receipt-client",
+					receipt: corrected,
+					observation: "venue_get_order",
+				});
+				expect(
+					(await native.loadPlannerState(scope)).activeBuys.map(
+						(row) => row.id,
+					),
+				).toContain(buy.id);
+				await expect(native.reconcileLedgerTerminals(scope)).rejects.toThrow(
+					"position_gap_order_state_recovery_pending",
+				);
+				await native.markPlacementReceipt(buy.id, corrected, "venue_get_order");
+				await expect(native.reconcileLedgerTerminals(scope)).resolves.toBe(0);
+				expect((await native.activeReservationTotals(scope)).budgetUsdc).toBe(
+					1.5,
+				);
+				expect(await native.releaseTerminalExposure(scope)).toBe(0);
+				const [settled] = await tx
+					.select()
+					.from(polyPositionGapReservations)
+					.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+				expect(settled).toMatchObject({
+					state: "released",
+					releaseReason: "winner_redeemed",
+					releasedBudgetUsdc: "5.00000000",
+					filledCostUsdc: "3.00000000",
+				});
+				expect(
+					(
+						await tx
+							.select()
+							.from(polyPositionGapReservations)
+							.where(eq(polyPositionGapReservations.buyActionId, retry.id))
+					)[0],
+				).toEqual(retryReservationBefore);
+				throw settledCostRollback;
+			}),
+		).rejects.toBe(settledCostRollback);
 		const settledContradictionRollback = new Error(
 			"rollback settled order recovery control",
 		);

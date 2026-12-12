@@ -2503,7 +2503,7 @@ function createContainer(): Container {
 					listRows: (targetId, limit) =>
 						orderLedger.listRecent({
 							billing_account_id: resolved.billingAccountId,
-							target_id: targetId,
+							...(targetId === undefined ? {} : { target_id: targetId }),
 							limit,
 						}),
 					claimPending: (input) => tenantLedger.claimPending(input),

@@ -89,6 +89,21 @@ export function resolveLateSettleLane(
 	if (!lane || deployEnvironment === undefined) {
 		return { ok: false, reason: "lane_disabled" };
 	}
+	const merged = { ...DEFAULT_LATE_SETTLE_CONFIG, ...lane.config };
+	// Assignment policy is immutable; absent admission inputs remain unavailable.
+	const config: LateSettleConfig = Object.freeze({
+		...merged,
+		levels: Object.freeze([...merged.levels]),
+		settlementCost: merged.settlementCost
+			? Object.freeze({ ...merged.settlementCost })
+			: null,
+		cashReturnForecast: merged.cashReturnForecast
+			? Object.freeze({ ...merged.cashReturnForecast })
+			: null,
+		verifierProfile: merged.verifierProfile
+			? Object.freeze({ ...merged.verifierProfile })
+			: null,
+	});
 	return {
 		ok: true,
 		lane: deployEnvironment,
@@ -96,7 +111,7 @@ export function resolveLateSettleLane(
 			lane.assignmentId ??
 			`late-settle:${deployEnvironment}:${lane.billingAccountId}:v0`,
 		billingAccountId: lane.billingAccountId,
-		config: { ...DEFAULT_LATE_SETTLE_CONFIG, ...lane.config },
+		config,
 	};
 }
 
