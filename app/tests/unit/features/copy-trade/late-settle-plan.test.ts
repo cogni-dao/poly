@@ -27,6 +27,8 @@ import {
 	planLateSettle,
 } from "@/features/copy-trade/late-settle/plan";
 
+import { type LedgerRow, ledgerCountedIntentUsdc } from "@/features/trading";
+
 const NOW = 1_800_000_000_000;
 
 function config(overrides: Partial<LateSettleConfig> = {}): LateSettleConfig {
@@ -482,4 +484,35 @@ describe("translateSportsFinals", () => {
 			translateSportsFinals([noFee], observed)[0]?.makerFeePerShare,
 		).toBeNull();
 	});
+});
+
+describe("ownership repair planning capacity", () => {
+	it.each(["open", "partial", "canceled", "filled"] as const)(
+		"preserves unresolved %s reservation but excludes a closed finished holding",
+		(status) => {
+			const row: LedgerRow = {
+				target_id: "level",
+				fill_id: "intent",
+				observed_at: new Date(NOW),
+				client_order_id: "attempt",
+				order_id: "exact-order",
+				status,
+				position_lifecycle: "redeemed",
+				attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+				synced_at: null,
+				created_at: new Date(NOW),
+				updated_at: new Date(NOW),
+				billing_account_id: "account",
+				mode: "live",
+			};
+			const committed = ledgerCountedIntentUsdc(row);
+			expect(committed).toBe(status === "filled" ? 0 : 4.95);
+			const output = plan(
+				[market("new", { heldCostUsdc: committed })],
+				config({ allocatedCashUsdc: 50, levels: [0.99] }),
+				{ committedCashUsdc: committed },
+			);
+			expect(output.allocatedUsdc).toBe(status === "filled" ? 4.95 : 0);
+		},
+	);
 });

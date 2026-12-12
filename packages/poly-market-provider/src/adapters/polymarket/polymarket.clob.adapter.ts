@@ -1570,6 +1570,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 				);
 				return { status: "not_found" };
 			}
+      if (open.id !== orderId)
+        throw new FillAccountingPendingError(orderId, "getOrder identity mismatch");
 			const receipt = await this.mapOrderWithRealizedTrades(open);
 			const duration_ms = Date.now() - start;
 			this.metrics.incr(POLY_CLOB_METRICS.getOrderTotal, { result: "ok" });
@@ -1673,13 +1675,21 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		open: ClobOpenOrderLike,
 	): Promise<OrderReceipt> {
 		const matchedShares = Number(open.size_matched);
-		if (!Number.isFinite(matchedShares) || matchedShares < 0) {
+		if (
+      (typeof open.size_matched !== "number" && typeof open.size_matched !== "string") ||
+      (typeof open.size_matched === "string" && open.size_matched.trim() === "") ||
+      !Number.isFinite(matchedShares) || matchedShares < 0
+    ) {
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: invalid matched shares for ${open.id}`,
 			);
 		}
-		if (matchedShares === 0) return mapOpenOrderToReceipt(open);
+    if (matchedShares === 0) {
+      if (normalizePolymarketStatus(open.status) === "filled" || normalizePolymarketStatus(open.status) === "partial")
+        throw new FillAccountingPendingError(open.id, "executed status without matched quantity");
+      return mapOpenOrderToReceipt(open);
+    }
 
 		const tradeIds = [
 			...new Set(
@@ -2473,6 +2483,8 @@ export function aggregateRealizedFillForOrder(
 }
 
 function finitePositive(value: unknown): number | null {
+  if ((typeof value !== "number" && typeof value !== "string") ||
+      (typeof value === "string" && value.trim() === "")) return null;
 	const parsed = Number(value);
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }

@@ -35,6 +35,7 @@ import {
 	resolveLateSettleLane,
 	startLateSettleJob,
 } from "@/bootstrap/jobs/late-settle.job";
+import { runReconcileOnce } from "@/bootstrap/jobs/order-reconciler.job";
 import {
 	ALGORITHM_DEFINITIONS,
 	evaluateAlgorithm,
@@ -52,7 +53,9 @@ import {
 } from "@/features/copy-trade/late-settle/runtime";
 import {
 	finalCancellationObservation,
+	isLedgerRestingOrder,
 	type LedgerRow,
+	ledgerCountedIntentUsdc,
 } from "@/features/trading";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { lateSettleTargetId } from "@/shared/util/poly-target-id";
@@ -182,9 +185,15 @@ function memoryLedger() {
 			const r = rows.find((x) => x.client_order_id === params.client_order_id);
 			if (r) await writeProductionReceipt(r, params);
 		},
-		async markError({ client_order_id }) {
+		async markError({ client_order_id, non_execution_proof }) {
 			const r = rows.find((x) => x.client_order_id === client_order_id);
-			if (r) r.status = "error";
+			if (r) {
+				r.status = "error";
+				r.attributes = {
+					...r.attributes,
+					...(non_execution_proof ? { non_execution_proof } : {}),
+				};
+			}
 		},
 		async markCanceled({ client_order_id }) {
 			const r = rows.find((x) => x.client_order_id === client_order_id);
@@ -197,10 +206,7 @@ function memoryLedger() {
 
 /** Runs the production receipt writer. This captures its UPDATE values, not SQL
  * execution: the JSON parameter is exactly what Postgres would merge. */
-async function writeProductionReceipt(
-	row: LedgerRow,
-	params: Parameters<ReturnType<typeof createOrderLedger>["markOrderId"]>[0],
-) {
+function productionLedger(row: LedgerRow) {
 	const current = () => ({
 		mode: row.mode,
 		orderId: row.order_id,
@@ -244,7 +250,14 @@ async function writeProductionReceipt(
 		>[0]["logger"],
 		resolveExecutionMode: async () => row.mode,
 	});
-	await ledger.markOrderId(params);
+	return ledger;
+}
+
+async function writeProductionReceipt(
+	row: LedgerRow,
+	params: Parameters<ReturnType<typeof createOrderLedger>["markOrderId"]>[0],
+) {
+	await productionLedger(row).markOrderId(params);
 }
 
 function venue() {
@@ -969,6 +982,13 @@ describe("runLateSettleTick", () => {
 						status,
 						filled_size_usdc:
 							status === "partial" || status === "filled" ? 2 : 0,
+						...(status === "partial" || status === "filled"
+							? {
+									total_shares: 2 / 0.99,
+									fill_price: 0.99,
+									attributes: { realizedFillSource: "clob_associated_trades" },
+								}
+							: { attributes: { sizeMatched: "0" } }),
 						submitted_at: new Date(NOW).toISOString(),
 					},
 				};
@@ -1080,7 +1100,7 @@ describe("runLateSettleTick", () => {
 		expect(v.placed).toHaveLength(2);
 	});
 
-	it("reconciles a timed-out placement to the live open order, then cancels it on close", async () => {
+	it("recovers a persisted exact order ID, then cancels it on close", async () => {
 		let state: SportsMoneylineCandidate[] = [candidate()];
 		const { c } = client(() => state);
 		const ledger = memoryLedger();
@@ -1113,6 +1133,9 @@ describe("runLateSettleTick", () => {
 		expect(
 			ledger.rows.every((r) => r.status === "pending" && !r.order_id),
 		).toBe(true);
+		// Only the same attempt's known receipt can provide this durable identity.
+		for (const [index, row] of ledger.rows.entries())
+			row.order_id = `order-${index + 1}`;
 		const lg = logger();
 		await runLateSettleTick({ ...deps(c, ledger, v), logger: lg as never });
 		expect(ledger.rows.map((r) => r.order_id).sort()).toEqual([
@@ -1447,9 +1470,8 @@ describe("native dispatch fence", () => {
 						price: 0.99,
 					});
 					await runLateSettleTick(d);
-					expect(ledger.rows.some((row) => row.order_id === "reconciled")).toBe(
-						true,
-					);
+					expect(ledger.rows.every((row) => row.order_id === null)).toBe(true);
+					expect(v.cancelled).toEqual([]);
 				}
 			} else {
 				await adapter.placeOrder(intent as never);
@@ -2107,6 +2129,9 @@ describe("complete evaluation and recovery lifecycle", () => {
 			side: "BUY",
 			price: 0.99,
 		});
+		const pending = ledger.rows[0];
+		if (!pending) throw new Error("missing attempt");
+		pending.order_id = "recovered";
 		return { ledger, v, d };
 	}
 	const receipt = (
@@ -2128,7 +2153,7 @@ describe("complete evaluation and recovery lifecycle", () => {
 	});
 
 	it.each(["lookup", "write"] as const)(
-		"stop owns a reconciled match during delayed %s and fences late state",
+		"stop owns the durable order during delayed %s and fences late state",
 		async (phase) => {
 			vi.useFakeTimers();
 			try {
@@ -2190,7 +2215,7 @@ describe("complete evaluation and recovery lifecycle", () => {
 		},
 	);
 
-	it("native stop cancels a matched order while its receipt write outlives shutdown", async () => {
+	it("native stop cancels the durable order while its receipt write outlives shutdown", async () => {
 		vi.useFakeTimers();
 		try {
 			const { ledger, v, d } = await recovery();
@@ -2280,7 +2305,7 @@ describe("complete evaluation and recovery lifecycle", () => {
 		},
 	);
 
-	it("restart reattaches once and never resubmits a consumed level", async () => {
+	it("restart recovers the durable order once and never resubmits a consumed level", async () => {
 		const { ledger, v, d } = await recovery();
 		v.port.getOrder = async () => ({ found: receipt("partial", 1.98) });
 		expect(await reconcileAmbiguousPlacements(d, ledger.rows, d.logger)).toBe(
@@ -2625,7 +2650,7 @@ describe("independent order reservation and holding value", () => {
 		},
 	);
 
-	it.each(["filled", "canceled", "error"] as const)(
+	it.each(["filled", "canceled"] as const)(
 		"%s keeps acquired cost until the holding writer reports terminal",
 		(status) => {
 			for (const lifecycle of [
@@ -2639,7 +2664,7 @@ describe("independent order reservation and holding value", () => {
 			] as const) {
 				const row = boundaryRow({
 					status,
-					order_id: status === "error" ? null : "boundary-order",
+					order_id: "boundary-order",
 					position_lifecycle: lifecycle,
 					attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
 				});
@@ -2731,6 +2756,22 @@ describe("independent order reservation and holding value", () => {
 		).toBe(4.95);
 		expect(
 			rowCommittedUsdc(boundaryRow({ status: "error", order_id: null })),
+		).toBe(4.95);
+		expect(
+			rowCommittedUsdc(
+				boundaryRow({
+					status: "error",
+					order_id: null,
+					attributes: {
+						size_usdc: 4.95,
+						non_execution_proof: {
+							source: "executor_authorize_denied",
+							reason: "grant_denied",
+							observed_at: new Date(NOW).toISOString(),
+						},
+					},
+				}),
+			),
 		).toBe(0);
 		expect(
 			rowCommittedUsdc(
@@ -3103,4 +3144,456 @@ describe("returned event applicability at the real HTTP boundary", () => {
 			).rejects.toThrow();
 		},
 	);
+});
+
+describe("ownership repair", () => {
+	const canceled = (matched: unknown = "0"): OrderReceipt =>
+		mapOpenOrderToReceipt({
+			id: "boundary-order",
+			status: "CANCELED",
+			side: "BUY",
+			original_size: "5",
+			size_matched: matched as string,
+			price: "0.99",
+			created_at: NOW / 1000,
+		});
+	function adapterFor(wire: () => unknown) {
+		const adapter = new PolymarketClobAdapter({
+			signer: {} as never,
+			funderAddress: "0x123" as never,
+			creds: { key: "fake", secret: "ZmFrZQ==", passphrase: "fake" },
+		});
+		Object.assign((adapter as unknown as { client: object }).client, {
+			getOrder: async () => wire(),
+		});
+		return adapter;
+	}
+	it.each([null, undefined, "", " ", false, [], -1, "NaN"])(
+		"refuses absent or malformed wire matched quantity %j",
+		async (matched) => {
+			const adapter = adapterFor(() => ({
+				id: "boundary-order",
+				status: "CANCELED",
+				side: "BUY",
+				original_size: "5",
+				size_matched: matched,
+				price: "0.99",
+			}));
+			await expect(adapter.getOrder("boundary-order")).rejects.toThrow();
+		},
+	);
+	it.each([null, "", "bad", "NaN", -1, Number.POSITIVE_INFINITY])(
+		"retains canceled recovery for invalid saved positive cost %j",
+		(cost) => {
+			const row = boundaryRow({
+				status: "canceled",
+				position_lifecycle: "redeemed",
+				attributes: {
+					size_usdc: 4.95,
+					final_order_observation: {
+						source: "venue_get_order",
+						order_id: "boundary-order",
+						status: "canceled",
+						filled_size_usdc: cost,
+						observed_at: new Date(NOW).toISOString(),
+						fill_evidence: "clob_associated_trades",
+					},
+				},
+			});
+			expect(isLedgerRestingOrder(row)).toBe(true);
+			expect(rowCommittedUsdc(row)).toBe(4.95);
+		},
+	);
+
+	it.each(["zero", "partial"] as const)(
+		"recovers malformed cancellation through real wire translation then %s",
+		async (kind) => {
+			let matched: unknown = null;
+			const adapter = adapterFor(() => ({
+				id: "boundary-order",
+				status: "CANCELED",
+				side: "BUY",
+				original_size: "5",
+				size_matched: matched,
+				price: "0.99",
+				associate_trades: ["trade-1"],
+			}));
+			Object.assign((adapter as unknown as { client: object }).client, {
+				getTrades: async () => [
+					{
+						id: "trade-1",
+						status: "CONFIRMED",
+						taker_order_id: "boundary-order",
+						size: "2",
+						price: "0.99",
+						maker_orders: [],
+					},
+				],
+			});
+			const ledger = memoryLedger();
+			const row = boundaryRow();
+			ledger.rows.push(row);
+			const v = venue();
+			v.port.getOrder = (orderId) => adapter.getOrder(orderId);
+			const { c } = client(() => [
+				candidate({ refusal: "market_closed", fact: null }),
+			]);
+			const d = deps(c, ledger, v);
+			expect((await runLateSettleTick(d)).cancelled).toBe(0);
+			expect(row.status).toBe("open");
+			expect(rowCommittedUsdc(row)).toBe(4.95);
+			expect(d.memory.ownedOrders.has("boundary-order")).toBe(true);
+			await expect(cancelAllLateSettleBids(d)).rejects.toThrow(
+				"shutdown unresolved",
+			);
+			matched = kind === "zero" ? "0" : "2";
+			await runLateSettleTick(d);
+			expect(row.status).toBe("canceled");
+			expect(rowCommittedUsdc(row)).toBe(kind === "zero" ? 0 : 1.98);
+			expect(d.memory.orphans.size).toBe(0);
+			expect(v.placed).toEqual([]);
+		},
+	);
+	it("rejects a contradictory saved final zero after accepted positive execution", async () => {
+		const row = boundaryRow();
+		await writeProductionReceipt(row, {
+			client_order_id: row.client_order_id,
+			receipt: {
+				...canceled("2"),
+				status: "partial",
+				filled_size_usdc: 1.98,
+				total_shares: 2,
+				fill_price: 0.99,
+				attributes: { realizedFillSource: "clob_associated_trades" },
+			},
+		});
+		row.status = "canceled";
+		row.attributes = {
+			...row.attributes,
+			final_order_observation: finalCancellationObservation(
+				row,
+				canceled(),
+				new Date(NOW).toISOString(),
+			),
+		};
+		expect(rowCommittedUsdc(row)).toBe(4.95);
+		expect(ledgerCountedIntentUsdc(row)).toBe(4.95);
+		expect(isLedgerRestingOrder(row)).toBe(true);
+	});
+
+	it("rejects a wire response for another order", async () => {
+		const adapter = adapterFor(() => ({
+			id: "another-order",
+			status: "CANCELED",
+			side: "BUY",
+			original_size: "5",
+			size_matched: "0",
+			price: "0.99",
+		}));
+		await expect(adapter.getOrder("boundary-order")).rejects.toThrow();
+	});
+	it.each([undefined, "venue_get_order"] as const)(
+		"keeps durable identity on a different receipt (%s)",
+		async (observation) => {
+			const row = boundaryRow();
+			await expect(
+				writeProductionReceipt(row, {
+					client_order_id: row.client_order_id,
+					receipt: { ...canceled(), order_id: "another-order" },
+					...(observation ? { observation } : {}),
+				}),
+			).rejects.toThrow();
+			expect(row.order_id).toBe("boundary-order");
+			await expect(
+				productionLedger(row).updateStatus({
+					client_order_id: row.client_order_id,
+					order_id: "another-order",
+					status: "open",
+				}),
+			).rejects.toThrow();
+			expect(row.order_id).toBe("boundary-order");
+		},
+	);
+	it.each(["receipt", "update"] as const)(
+		"refuses filled status without final quantity at the %s writer",
+		async (path) => {
+			const row = boundaryRow();
+			const ledger = productionLedger(row);
+			if (path === "receipt")
+				await expect(
+					ledger.markOrderId({
+						client_order_id: row.client_order_id,
+						receipt: { ...canceled(), status: "filled" },
+						observation: "venue_get_order",
+					}),
+				).rejects.toThrow();
+			else
+				await expect(
+					ledger.updateStatus({
+						client_order_id: row.client_order_id,
+						status: "canceled",
+						final_order_observation: {
+							source: "venue_get_order",
+							order_id: "another-order",
+							status: "canceled",
+							filled_size_usdc: 0,
+							observed_at: new Date(NOW).toISOString(),
+							fill_evidence: "explicit_zero_size_matched",
+						},
+					}),
+				).rejects.toThrow();
+			expect(row.status).toBe("open");
+			expect(rowCommittedUsdc(row)).toBe(4.95);
+		},
+	);
+
+	it("accepts explicit wire zero through the actual adapter and writer", async () => {
+		const adapter = adapterFor(() => ({
+			id: "boundary-order",
+			status: "CANCELED",
+			side: "BUY",
+			original_size: "5",
+			size_matched: "0",
+			price: "0.99",
+		}));
+		const result = await adapter.getOrder("boundary-order");
+		expect("found" in result).toBe(true);
+		if (!("found" in result)) throw new Error("expected exact order");
+		const row = boundaryRow({ position_lifecycle: "redeemed" });
+		await writeProductionReceipt(row, {
+			client_order_id: row.client_order_id,
+			receipt: result.found,
+			observation: "venue_get_order",
+		});
+		expect(ledgerCountedIntentUsdc(row)).toBe(0);
+	});
+	it.each(["unknown", "regression", "missing_row"] as const)(
+		"does not acknowledge durable final accounting on %s",
+		async (kind) => {
+			const row = boundaryRow({
+				attributes: {
+					size_usdc: 4.95,
+					...(kind === "regression"
+						? {
+								filled_size_usdc: 1.98,
+								realized_fill_source: "clob_associated_trades",
+							}
+						: {}),
+				},
+				...(kind === "regression" ? { executed_shares: 2 } : {}),
+			});
+			if (kind === "missing_row") {
+				const db = {
+					transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
+					execute: async () => [],
+					select: () => ({
+						from: () => ({ where: () => ({ limit: async () => [] }) }),
+					}),
+				};
+				const ledger = createOrderLedger({
+					db: db as never,
+					logger: logger() as never,
+					resolveExecutionMode: async () => "live",
+				});
+				await expect(
+					ledger.markOrderId({
+						client_order_id: row.client_order_id,
+						receipt: canceled(),
+						observation: "venue_get_order",
+					}),
+				).rejects.toThrow();
+			} else {
+				await expect(
+					writeProductionReceipt(row, {
+						client_order_id: row.client_order_id,
+						receipt: canceled(kind === "unknown" ? null : "0"),
+						observation: "venue_get_order",
+					}),
+				).rejects.toThrow();
+				expect(row.status).toBe("open");
+				expect(rowCommittedUsdc(row)).toBe(4.95);
+			}
+		},
+	);
+	it.each(["native", "shared", "shutdown"] as const)(
+		"keeps canceled-without-proof recoverable through %s then accepts exact zero",
+		async (path) => {
+			const ledger = memoryLedger();
+			const row = boundaryRow({
+				status: "canceled",
+				position_lifecycle: "redeemed",
+			});
+			ledger.rows.push(row);
+			const v = venue();
+			let matched: unknown = null;
+			v.port.getOrder = async () => ({ found: canceled(matched) });
+			const { c } = client(() => []);
+			const d = deps(c, ledger, v);
+			if (path === "native") {
+				await runLateSettleTick(d);
+				expect(d.memory.ownedOrders.has("boundary-order")).toBe(true);
+				matched = "0";
+				await runLateSettleTick(d);
+			} else if (path === "shared") {
+				// Use the real receipt writer for this public job seam; do not emulate final accounting.
+				const run = () =>
+					runReconcileOnce({
+						ledger: {
+							listOpenOrPending: async () => [row],
+							markReconcileAttempted: async () => {},
+							markSynced: async () => {},
+							updateStatus: productionLedger(row).updateStatus,
+						} as never,
+						getOrderForTenant: async () => ({ found: canceled(matched) }),
+						logger: logger() as never,
+						metrics: { incr() {} } as never,
+						notFoundGraceMs: 0,
+					});
+				await run();
+				expect(rowCommittedUsdc(row)).toBe(4.95);
+				matched = "0";
+				await run();
+			} else {
+				await expect(cancelAllLateSettleBids(d)).rejects.toThrow(
+					"shutdown unresolved",
+				);
+				expect(d.memory.orphans.has("boundary-order")).toBe(true);
+				matched = "0";
+				await expect(cancelAllLateSettleBids(d)).resolves.toBe(1);
+			}
+			expect(rowCommittedUsdc(row)).toBe(0);
+			expect(ledgerCountedIntentUsdc(row)).toBe(0);
+			expect(d.memory.orphans.size).toBe(0);
+		},
+	);
+	it.each([1, 2])(
+		"never associates %i matching account orders with an unknown submission",
+		async (count) => {
+			const ledger = memoryLedger();
+			const row = boundaryRow({
+				status: "pending",
+				order_id: null,
+				attributes: { size_usdc: 4.95, token_id: "111", limit_price: 0.99 },
+			});
+			ledger.rows.push(row);
+			const v = venue();
+			for (let i = 0; i < count; i++)
+				v.openOrders.push({
+					orderId: `unrelated-${i}`,
+					tokenId: "111",
+					side: "BUY",
+					price: 0.99,
+				});
+			const { c } = client(() => []);
+			const d = deps(c, ledger, v);
+			expect(await reconcileAmbiguousPlacements(d, ledger.rows, d.logger)).toBe(
+				0,
+			);
+			await runLateSettleTick({ ...d, memory: createLateSettleMemory() });
+			expect(row.order_id).toBeNull();
+			expect(rowCommittedUsdc(row)).toBe(4.95);
+			expect(v.cancelled).toEqual([]);
+			await expect(cancelAllLateSettleBids(d)).rejects.toThrow(
+				"shutdown unresolved",
+			);
+			expect(v.cancelled).toEqual([]);
+		},
+	);
+	it.each(["open", "partial", "error", "canceled"] as const)(
+		"keeps %s order recovery independent of closed holding",
+		(status) => {
+			const row = boundaryRow({
+				status,
+				position_lifecycle: "redeemed",
+				attributes: {
+					size_usdc: 4.95,
+					filled_size_usdc: 1.98,
+					closed_at: "confirmed",
+				},
+			});
+			expect(ledgerCountedIntentUsdc(row)).toBe(4.95);
+			expect(isLedgerRestingOrder(row)).toBe(true);
+			expect(summarizeLateSettleRows([row]).openBids).toHaveLength(1);
+		},
+	);
+	it("uses order predicates in actual shared reads and the atomic cap query", async () => {
+		const selected: {
+			projection: Record<string, unknown> | undefined;
+			predicate: SQL;
+		}[] = [];
+		const db = {
+			transaction: async (run: (tx: unknown) => Promise<unknown>) => run(db),
+			execute: async () => [],
+			select: (projection?: Record<string, unknown>) => ({
+				from: () => ({
+					where: (predicate: SQL) => {
+						selected.push({ projection, predicate });
+						const result = Promise.resolve(
+							projection && "sum" in projection ? [{ sum: "0" }] : [],
+						);
+						return Object.assign(result, {
+							orderBy: () => ({ limit: async () => [] }),
+							limit: async () => [],
+						});
+					},
+				}),
+			}),
+			insert: () => ({
+				values: () => ({
+					onConflictDoNothing: () => ({
+						returning: async () => [{ fillId: "new" }],
+					}),
+				}),
+			}),
+		};
+		const ledger = createOrderLedger({
+			db: db as never,
+			logger: logger() as never,
+			resolveExecutionMode: async () => "live",
+		});
+		await ledger.listOpenOrPending();
+		await ledger.cumulativeIntentForMarketToken(ACCOUNT, "market", "111");
+		await ledger.insertPending({
+			billing_account_id: ACCOUNT,
+			created_by_user_id: "user-1",
+			target_id: lateSettleTargetId("0.9900"),
+			fill_id: "new",
+			observed_at: new Date(NOW),
+			intent: {
+				provider: "polymarket",
+				market_id: "market",
+				outcome: "A",
+				side: "BUY",
+				size_usdc: 4.95,
+				limit_price: 0.99,
+				client_order_id: "new",
+				attributes: { token_id: "111" },
+			},
+			max_market_intent_usdc: 10,
+		});
+		await ledger.hasOpenForMarket({
+			billing_account_id: ACCOUNT,
+			target_id: "target",
+			market_id: "market",
+			token_id: "111",
+		});
+		await ledger.findOpenForMarket({
+			billing_account_id: ACCOUNT,
+			target_id: "target",
+			market_id: "market",
+			token_id: "111",
+		});
+		expect(selected).toHaveLength(5);
+		for (const query of selected) {
+			const sql = new PgDialect().sqlToQuery(query.predicate).sql;
+			expect(sql).not.toContain('"position_lifecycle"');
+			expect(sql).not.toContain("closed_at");
+			if (query.projection && "sum" in query.projection) {
+				const amount = new PgDialect().sqlToQuery(
+					query.projection.sum as SQL,
+				).sql;
+				expect(amount).toContain('"position_lifecycle"');
+			}
+		}
+	});
 });

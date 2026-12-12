@@ -24,15 +24,15 @@
  *   - UNKNOWN_KEEPS_BIDS — an owned bid is cancelled only on a positive
  *     observation (closed, not accepting, UMA resolved, winner changed). An
  *     unread event never cancels.
- *   - CANCEL_CONFIRMED — a cancel frees cash only after the venue reports the
- *     order canceled; an absent order stays open and retries.
+ *   - CANCEL_CONFIRMED — release requires saved exact-order final accounting;
+ *     absent or malformed quantities retain recovery ownership.
  *   - UNKNOWN_IS_UNAVAILABLE — an unreadable ledger blocks the tenant's tick.
  *   - RECORD_EVERY_DECISION — refused and empty evaluations save replay facts;
  *     runtime exclusions save actual source observations and exact reasons
  *     before processing events, without claiming an execution slot.
  *   - RESOLVED_REFUSES_ENTRY — explicit resolution cancels owned bids and
  *     excludes new entries, including unused levels in the same tick.
- *   - OWN_BEFORE_AWAIT — a reconciled match is owned before lookup/persistence;
+ *   - OWN_BEFORE_AWAIT — a durable exact identity is owned before lookup/write;
  *     shutdown and late-write cleanup keep its identity and resolved venue.
  * Side-effects: IO through the injected ports; logs.
  * Links: https://poly.cognidao.org/knowledge/late-settle-algorithm, story.5038,
@@ -56,10 +56,14 @@ import type {
 import type {
 	LedgerMode,
 	LedgerRow,
+	NonExecutionProof,
 	TenantScopedInsertPendingInput,
 	TenantScopedRecordDecisionInput,
 } from "@/features/trading";
-import { ledgerFinalCancellationUsdc } from "@/features/trading";
+import {
+	isLedgerRestingOrder,
+	ledgerCountedIntentUsdc,
+} from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { lateSettleTargetId } from "@/shared/util/poly-target-id";
 import {
@@ -141,7 +145,11 @@ export interface LateSettleLedgerPort {
 		receipt: OrderReceipt;
 		observation?: "venue_get_order";
 	}): Promise<void>;
-	markError(params: { client_order_id: string; error: string }): Promise<void>;
+	markError(params: {
+		client_order_id: string;
+		error: string;
+		non_execution_proof?: NonExecutionProof;
+	}): Promise<void>;
 	markCanceled(params: {
 		client_order_id: string;
 		/** `venue_closed`: the venue dropped the order at market close. */
@@ -155,7 +163,7 @@ export interface LateSettleVenuePort {
 	placeBuy(intent: OrderIntent): Promise<OrderReceipt>;
 	cancelOrder(orderId: string): Promise<void>;
 	getOrder(orderId: string): Promise<GetOrderResult>;
-	/** The account's live open orders (ambiguous-placement reconcile). */
+	/** Account observation only. Token/price matches never prove attempt identity. */
 	listOpenOrders(): Promise<
 		readonly {
 			orderId: string;
@@ -332,14 +340,6 @@ export interface LateSettleTickResult {
 	readonly plan: LateSettlePlan | null;
 }
 
-const OPEN_STATUSES = new Set(["pending", "open", "partial"]);
-const TERMINAL_LIFECYCLE = new Set([
-	"redeemed",
-	"loser",
-	"closed",
-	"dust",
-	"abandoned",
-]);
 const RESOLVED_LIFECYCLE = new Set([
 	"winner",
 	"redeem_pending",
@@ -384,40 +384,20 @@ function strAttr(row: LedgerRow, key: string): string | null {
  * was redeemed/closed. A terminal order retains acquired cost until holding close.
  */
 export function rowCommittedUsdc(row: LedgerRow): number {
-	const amount = (key: string): number | null => {
-		const raw = row.attributes?.[key];
+	if (isLedgerRestingOrder(row)) {
+		const raw = row.attributes?.size_usdc;
 		if (
-			typeof raw !== "number" &&
-			(typeof raw !== "string" || raw.trim() === "")
+			(typeof raw !== "number" && typeof raw !== "string") ||
+			(typeof raw === "string" && raw.trim() === "") ||
+			!Number.isFinite(Number(raw)) ||
+			Number(raw) <= 0
 		)
-			return null;
-		const value = Number(raw);
-		return Number.isFinite(value) && value >= 0 ? value : null;
-	};
-	const intended = (): number => {
-		const value = amount("size_usdc");
-		if (value === null || value <= 0)
 			throw new Error("late-settle order commitment unavailable");
-		return value;
-	};
-	const filled = amount("filled_size_usdc");
-	// Redeem/close writers do not terminate an order. An error with a venue ID
-	// likewise cannot prove no execution. Reserve at least every known fill.
-	if (OPEN_STATUSES.has(row.status) || (row.status === "error" && row.order_id))
-		return Math.max(intended(), filled ?? 0);
-	const terminalCost =
-		row.status === "canceled" ? ledgerFinalCancellationUsdc(row) : null;
-	if (row.status === "canceled" && terminalCost === null)
-		return Math.max(intended(), filled ?? 0);
-	if (row.position_lifecycle && TERMINAL_LIFECYCLE.has(row.position_lifecycle))
-		return 0;
-	if (row.attributes?.closed_at) return 0;
-	if (row.status === "filled")
-		return filled !== null && filled > 0 ? filled : intended();
-	if (row.status === "canceled") return terminalCost ?? intended();
-	// Known no-order failures use error without an order ID. Never discard an
-	// acquired holding solely because the order carries that error label.
-	return filled ?? 0;
+	}
+	const amount = ledgerCountedIntentUsdc(row);
+	if (!Number.isFinite(amount) || (isLedgerRestingOrder(row) && amount <= 0))
+		throw new Error("late-settle order commitment unavailable");
+	return amount;
 }
 
 export interface OwnedBid {
@@ -460,7 +440,7 @@ export function summarizeLateSettleRows(rows: readonly LedgerRow[]): {
 			(heldByCondition.get(id.conditionId) ?? 0) + committed,
 		);
 		filledNotionalUsdc += numAttr(row, "filled_size_usdc") ?? 0;
-		if (OPEN_STATUSES.has(row.status) && row.order_id) {
+		if (isLedgerRestingOrder(row) && row.order_id) {
 			openBids.push({
 				row,
 				eventId: id.eventId,
@@ -695,7 +675,7 @@ export async function runLateSettleTick(
 	for (const row of rows) {
 		if (
 			row.order_id &&
-			!OPEN_STATUSES.has(row.status) &&
+			!isLedgerRestingOrder(row) &&
 			!memory.orphans.has(row.order_id)
 		)
 			memory.ownedOrders.delete(row.order_id);
@@ -1432,6 +1412,11 @@ async function placeLevel(
 				deps.ledger.markError({
 					client_order_id: clientOrderId,
 					error: "tick_aborted",
+					non_execution_proof: {
+						source: "pre_dispatch_retirement",
+						reason: "tick_aborted",
+						observed_at: new Date(deps.now()).toISOString(),
+					},
 				}),
 			).catch(() => undefined);
 			log.info(
@@ -1615,6 +1600,14 @@ async function placeLevel(
 				deps.ledger.markError({
 					client_order_id: clientOrderId,
 					error: detail,
+					non_execution_proof: {
+						source:
+							err instanceof Error && err.name === "ClobRejectionError"
+								? "venue_explicit_rejection"
+								: "executor_authorize_denied",
+						reason: detail,
+						observed_at: new Date(deps.now()).toISOString(),
+					},
 				}),
 			).catch(logWriteFailure("mark_error"));
 		} else {
@@ -1654,11 +1647,10 @@ async function placeLevel(
 }
 
 /**
- * Ambiguous-placement reconcile: a pending late-settle row with no order id
- * (placement timed out or returned unclear) is matched to the account's live
- * open BUY on the same token at the same price, and the order id is attached
- * with `markOrderId`. The normal cancel and fill paths then own it. A row
- * with no match stays pending (slot blocked), logged once.
+ * Recover only a durable exact identity. Missing-ID submissions retain their
+ * reservation: account token/price matches cannot identify the attempt. After
+ * restart, automatic recovery is unavailable without an exact order identity.
+ * The original placement promise still owns its own late receipt.
  */
 export async function reconcileAmbiguousPlacements(
 	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger" | "memory" | "now"> &
@@ -1668,60 +1660,39 @@ export async function reconcileAmbiguousPlacements(
 ): Promise<number> {
 	const pending = rows.filter(
 		(r) =>
-			r.status === "pending" &&
-			!r.order_id &&
+			isLedgerRestingOrder(r) &&
+			(r.status === "pending" ||
+				r.status === "canceled" ||
+				r.status === "error") &&
 			parseLateSettleFillId(r.fill_id) !== null,
 	);
 	if (pending.length === 0) return 0;
-	const known = new Set(rows.flatMap((r) => (r.order_id ? [r.order_id] : [])));
-	const openByMode = new Map<
-		LedgerMode,
-		Awaited<ReturnType<LateSettleVenuePort["listOpenOrders"]>>
-	>();
 	let attached = 0;
 	for (const row of pending) {
 		const id = parseLateSettleFillId(row.fill_id);
-		const tokenId = strAttr(row, "token_id");
-		const price = numAttr(row, "limit_price");
-		if (!id || !tokenId || price === null) continue;
+		if (!id) continue;
+		if (!row.order_id) {
+			if (!deps.memory.unmatchedPending.has(row.client_order_id)) {
+				deps.memory.unmatchedPending.add(row.client_order_id);
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
+						phase: "unmatched",
+						condition_id: id.conditionId,
+						price_level: id.level,
+						client_order_id: row.client_order_id,
+					},
+					"late-settle attempt identity unavailable; reservation retained, automatic recovery unavailable",
+				);
+			}
+			continue;
+		}
+		const orderId = row.order_id;
 		let owned: OrphanOrder | undefined;
 		try {
 			const venue = await withDeadline(deps.venueFor(row.mode), "venueFor");
-			let open = openByMode.get(row.mode);
-			if (!open) {
-				open = await withDeadline(venue.listOpenOrders(), "listOpenOrders");
-				openByMode.set(row.mode, open);
-			}
-			const match = open.find(
-				(o) =>
-					!known.has(o.orderId) &&
-					o.tokenId === tokenId &&
-					o.side === "BUY" &&
-					o.price !== null &&
-					Math.abs(o.price - price) < 1e-9,
-			);
-			if (!match) {
-				if (!deps.memory.unmatchedPending.has(row.client_order_id)) {
-					deps.memory.unmatchedPending.add(row.client_order_id);
-					log.warn(
-						{
-							event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
-							phase: "unmatched",
-							condition_id: id.conditionId,
-							price_level: id.level,
-							client_order_id: row.client_order_id,
-							token_id: tokenId,
-						},
-						"late-settle ambiguous placement has no matching open order; slot stays blocked",
-					);
-				}
-				continue;
-			}
-			// Knowing the identity transfers ownership now, not after lookup or
-			// persistence. Stop must be able to cancel through this resolved venue.
-			known.add(match.orderId);
 			owned = {
-				orderId: match.orderId,
+				orderId: orderId,
 				venue,
 				mode: row.mode,
 				clientOrderId: row.client_order_id,
@@ -1732,15 +1703,15 @@ export async function reconcileAmbiguousPlacements(
 			const cleanupOwns = () =>
 				deps.stopped?.() ||
 				deps.stopSignal?.aborted ||
-				deps.memory.orphans.has(match.orderId) ||
-				!deps.memory.ownedOrders.has(match.orderId);
+				deps.memory.orphans.has(orderId) ||
+				!deps.memory.ownedOrders.has(orderId);
 			const cleanup = async () => {
 				// A completed stop may already have retired the order. Never
 				// re-persist a pre-stop observation after its terminal cleanup.
 				if (
 					owned &&
-					(deps.memory.ownedOrders.has(match.orderId) ||
-						deps.memory.orphans.has(match.orderId))
+					(deps.memory.ownedOrders.has(orderId) ||
+						deps.memory.orphans.has(orderId))
 				)
 					await cancelOrphan(
 						deps,
@@ -1755,10 +1726,7 @@ export async function reconcileAmbiguousPlacements(
 				await cleanup();
 				continue;
 			}
-			const observed = await withDeadline(
-				venue.getOrder(match.orderId),
-				"getOrder",
-			).catch(() => null);
+			const observed = await withDeadline(venue.getOrder(orderId), "getOrder");
 			if (cleanupOwns()) {
 				await cleanup();
 				continue;
@@ -1766,31 +1734,22 @@ export async function reconcileAmbiguousPlacements(
 			if (
 				observed &&
 				"found" in observed &&
-				observed.found.order_id !== match.orderId
+				observed.found.order_id !== orderId
 			)
 				throw new Error("getOrder identity mismatch");
-			const receipt: OrderReceipt =
-				observed && "found" in observed
-					? { ...observed.found, client_order_id: row.client_order_id }
-					: {
-							order_id: match.orderId,
-							client_order_id: row.client_order_id,
-							status:
-								(numAttr(row, "filled_size_usdc") ?? 0) > 0
-									? "partial"
-									: "open",
-							filled_size_usdc: numAttr(row, "filled_size_usdc") ?? 0,
-							submitted_at: new Date(deps.now()).toISOString(),
-						};
+			if (!("found" in observed))
+				throw new Error("exact order observation unavailable");
+			const receipt = {
+				...observed.found,
+				client_order_id: row.client_order_id,
+			};
 			owned = { ...owned, receipt };
 			deps.memory.ownedOrders.set(owned.orderId, owned);
 			await persistOrderWrite(deps, row.client_order_id, () =>
 				deps.ledger.markOrderId({
 					client_order_id: row.client_order_id,
 					receipt,
-					...(observed && "found" in observed
-						? { observation: "venue_get_order" as const }
-						: {}),
+					observation: "venue_get_order",
 				}),
 			);
 			if (cleanupOwns()) {
@@ -1798,7 +1757,7 @@ export async function reconcileAmbiguousPlacements(
 				continue;
 			}
 			if (receipt.status === "canceled" || receipt.status === "filled")
-				deps.memory.ownedOrders.delete(match.orderId);
+				deps.memory.ownedOrders.delete(orderId);
 			attached += 1;
 			deps.memory.unmatchedPending.delete(row.client_order_id);
 			log.info(
@@ -1808,7 +1767,7 @@ export async function reconcileAmbiguousPlacements(
 					condition_id: id.conditionId,
 					price_level: id.level,
 					client_order_id: row.client_order_id,
-					order_id: match.orderId,
+					order_id: orderId,
 					order_status: receipt.status,
 				},
 				"late-settle ambiguous placement reconciled to a live venue order",
@@ -2121,7 +2080,7 @@ export async function cancelAllLateSettleBids(
 				);
 				if (
 					rows.length >= ROW_LIST_LIMIT ||
-					rows.some((row) => row.status === "pending" && !row.order_id)
+					rows.some((row) => isLedgerRestingOrder(row) && !row.order_id)
 				)
 					unreadable = true;
 				for (const bid of summarizeLateSettleRows(rows).openBids) {

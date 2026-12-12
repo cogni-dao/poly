@@ -55,6 +55,7 @@ export {
   type LedgerPositionLifecycle,
   type LedgerRow,
   type LedgerStatus,
+  type NonExecutionProof,
   type ListOpenOrPendingOptions,
   type ListRecentOptions,
   type MarketExposureRow,

@@ -314,6 +314,13 @@ export async function runReconcileOnce(
 					receipt,
 					clock().toISOString(),
 				);
+      if (newStatus === "canceled" && !finalObservation)
+        throw new Error("final_accounting_unconfirmed");
+      if (newStatus === "filled") {
+        const execution = finalCancellationObservation(row, {...receipt, status: "canceled"}, clock().toISOString());
+        if (!execution || execution.filled_size_usdc <= 0)
+          throw new Error("final_accounting_unconfirmed");
+      }
       const filledChanged =
         receipt.filled_size_usdc !== undefined &&
         receipt.filled_size_usdc !== ledgerExecutedUsdc(row);
