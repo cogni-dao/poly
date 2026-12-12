@@ -790,7 +790,9 @@ export const polyAccountRecentAttemptsOperation = {
 /**
  * The two-sided maker's pair accounting over the order ledger, per condition.
  * Definitions are owned by hub atom `market-maker-pricing-engine` §Calibration
- * and match the reference oracle `app/scripts/market-maker-pairs.mjs`:
+ * and match the reference oracle `app/scripts/market-maker-pairs.mjs`, which
+ * reads public Data API `/v2/activity` TRADE rows (`/v2/trades` lists taker
+ * fills only and misses every maker fill):
  *   pairs     = min(shares bought on A, shares bought on B)
  *   pair cost = VWAP A + VWAP B
  *   unmatched = heavier leg's shares minus lighter leg's, costed at the
@@ -801,8 +803,8 @@ export const polyAccountRecentAttemptsOperation = {
  * status: a partly filled resting order is `open` and still holds shares.
  * FEES_UNKNOWN_IS_NULL — live CLOB order responses carry no fee, so live rows
  * hold `fees_usdc` NULL and this read reports `fees_usdc: null` with a
- * `fills_missing_fees` count. Proof of "0 fees" comes from CLOB trades, not
- * from this read.
+ * `fills_missing_fees` count. Proof of "0 fees" comes from the CLOB trades of
+ * our own orders, not from this read.
  * ORDER_TIMES — ledger `observed_at` on a maker row is the quote's placement
  * time; `since`/`until`, `first_order` and `last_order` are order times.
  */

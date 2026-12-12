@@ -47,12 +47,13 @@ function fill(
   };
 }
 
-/** The same fills in the oracle's Data API v2 shape. */
-function asOracleTrades(fills: readonly MarketMakerLedgerFill[]) {
+/** The same fills as the oracle reads them: Data API `/v2/activity` TRADE rows. */
+function asOracleActivity(fills: readonly MarketMakerLedgerFill[]) {
   return fills.map((f) => ({
+    type: "TRADE",
     side: "BUY",
     condition_id: f.condition_id,
-    outcome_index: f.token_id,
+    token_id: f.token_id,
     outcome: f.outcome,
     size: f.shares,
     price: f.price,
@@ -60,11 +61,17 @@ function asOracleTrades(fills: readonly MarketMakerLedgerFill[]) {
   }));
 }
 
-function expectOracleParity(fills: readonly MarketMakerLedgerFill[]) {
+function expectOracleParity(
+  fills: readonly MarketMakerLedgerFill[],
+  extraActivity: readonly Record<string, unknown>[] = [],
+) {
   const ours = pairAccountingFromFills(fills);
   // The oracle assigns `unmatched_share_of_cost` after building its summary,
   // so its inferred type misses that key; read it through a widened shape.
-  const oracle = oraclePairAccounting(asOracleTrades(fills)) as unknown as {
+  const oracle = oraclePairAccounting([
+    ...asOracleActivity(fills),
+    ...extraActivity,
+  ]) as unknown as {
     summary: Record<string, number | null>;
     rows: Array<Record<string, unknown> & { condition_id: string }>;
   };
@@ -192,6 +199,21 @@ describe("pairAccounting (oracle parity on boundary cases)", () => {
     expect(r.summary.median_pair_cost).toBeCloseTo(0.99, 12);
     expect(r.summary.pairs).toBe(10);
     expect(r.summary.fills).toBe(4);
+  });
+
+  it("oracle counts only BUY TRADE activity: SELL, REDEEM and MERGE rows change nothing", () => {
+    const fills = [
+      fill(COND_A, "tA", 0.48, 5, "2026-12-11T01:00:00.000Z"),
+      fill(COND_A, "tB", 0.5, 5, "2026-12-11T01:00:30.000Z"),
+    ];
+    const at = Date.parse("2026-12-11T02:00:00.000Z") / 1000;
+    const r = expectOracleParity(fills, [
+      { type: "TRADE", side: "SELL", condition_id: COND_A, token_id: "tA", size: 5, price: 0.7, timestamp: at },
+      { type: "REDEEM", side: "", condition_id: COND_A, token_id: null, size: 5, price: null, timestamp: at },
+      { type: "MERGE", side: null, condition_id: COND_A, size: 5, timestamp: at },
+    ]);
+    expect(r.conditions[0]?.pairs).toBe(5);
+    expect(r.conditions[0]?.pair_cost).toBeCloseTo(0.98, 12);
   });
 
   it("fees: an unrecorded fee makes the leg, condition and summary fees null, never 0", () => {
