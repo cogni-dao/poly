@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/copy-trade/market-maker/plan`
+ * Purpose: Pure `poly.market-maker.two-sided` planner, version 0 (RN1's floor
+ *   rule): bid one tick under fair on outcome A and `pairSum - bidA` on outcome
+ *   B, as post-only BUY quotes, or refuse with one bounded reason.
+ * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue
+ *   calls. The runtime supplies `nowMs` and every fact. This directory has no
+ *   import outside itself; its git tree hash is the planner digest.
+ * Invariants:
+ *   - BUY_ONLY_POST_ONLY — output is zero to two BUY quotes plus cancel
+ *     directives for owned orders. Never SELL, never a taker flag.
+ *   - PAIR_NEVER_ABOVE_PAIR_SUM — bidA + bidB <= pairSum after tick rounding,
+ *     else `pair_too_dear`.
+ *   - NEVER_CROSS — a bid at or above its own best ask refuses `would_cross`.
+ *   - UNKNOWN_IS_UNAVAILABLE — a missing or stale fact returns `blocked` with
+ *     zero actions, never a guess. A one-sided or crossed book is incomplete
+ *     or incoherent and blocks too.
+ *   - LIVE_GAMES_ONLY — quote only while `startedAt` is past, the period is
+ *     not an explicit not-started marker (`NS`) and `ended` is not true; an ended game or a market that stopped accepting orders cancels
+ *     every owned order (`game_over`).
+ *   - REFUSAL_WITHDRAWS — every refusal cancels every owned order; the desired
+ *     quote set is empty. Only the inventory cap quotes one side.
+ *   - ONE_COMMON_SIZE — both sides rest the same share count (raised to the
+ *     largest side floor), so every fill can pair.
+ *   - SAME_INPUT_SAME_OUTPUT — integer tick arithmetic and sorted output.
+ * Side-effects: none
+ * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf
+ *   (market-maker-pricing-engine), task.1791071054, story.5036
+ * @public
+ */
+
+export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
+
+/** Engine §Inputs: a fact older than this blocks the plan. */
+export const MARKET_MAKER_STALE_AFTER_MS = Object.freeze({
+	book: 5_000,
+	metadata: 10 * 60_000,
+	game: 60_000,
+	/** Ledger holdings/foreign exposure; the runtime refreshes them every 15 s. */
+	account: 60_000,
+});
+
+/**
+ * Explicit not-started periods. A scheduled start in the past does not make a
+ * game live while the source still reports one of these (pre-tip-off quoting
+ * is the loss RN1 took pre-game).
+ */
+export const MARKET_MAKER_NOT_STARTED_PERIODS: ReadonlySet<string> = new Set([
+	"NS",
+	"PRE",
+	"PREGAME",
+	"SCHEDULED",
+	"NOT_STARTED",
+]);
+
+/** An observation stamped further than this in the future is incoherent. */
+const FUTURE_SKEW_MS = 1_000;
+const EPS = 1e-9;
+
+export const MARKET_MAKER_QUOTE_REASONS = ["quoted", "inventory_cap"] as const;
+export const MARKET_MAKER_REFUSAL_REASONS = [
+	"spread_too_wide",
+	"pair_too_dear",
+	"would_cross",
+	"below_floor",
+	"market_cap",
+	"game_over",
+	"pre_game",
+	"other_algorithm_position",
+] as const;
+export const MARKET_MAKER_BLOCK_REASONS = [
+	"invalid_input",
+	"missing_facts",
+	"stale_facts",
+	"one_sided_book",
+	"crossed_book",
+] as const;
+
+export type MarketMakerQuoteReason =
+	(typeof MARKET_MAKER_QUOTE_REASONS)[number];
+export type MarketMakerRefusalReason =
+	(typeof MARKET_MAKER_REFUSAL_REASONS)[number];
+export type MarketMakerBlockReason =
+	(typeof MARKET_MAKER_BLOCK_REASONS)[number];
+export type MarketMakerReason =
+	| MarketMakerQuoteReason
+	| MarketMakerRefusalReason
+	| MarketMakerBlockReason;
+
+/** Best bid/ask of one outcome token. A `null` price is an empty side. */
+export interface MarketMakerBookTop {
+	readonly bestBid: number | null;
+	readonly bestBidShares: number | null;
+	readonly bestAsk: number | null;
+	readonly bestAskShares: number | null;
+	readonly observedAtMs: number;
+}
+
+export interface MarketMakerTokenMetadata {
+	readonly tickSize: number;
+	readonly minOrderShares: number;
+	/**
+	 * Venue minimum order value in USD (the paper sidecar refuses a BUY under
+	 * $1.00); null when the venue sets none. Raises the share count of a cheap side.
+	 */
+	readonly minOrderUsdc: number | null;
+	/** Taker fee rate; version 0 rests as maker and never pays it. null = unknown. */
+	readonly feeRateBps: number | null;
+	readonly negRisk: boolean;
+	readonly acceptingOrders: boolean;
+	readonly observedAtMs: number;
+}
+
+export interface MarketMakerTokenFacts {
+	readonly tokenId: string;
+	readonly outcome: string;
+	/** null = no book fact yet (missing, never an empty book). */
+	readonly book: MarketMakerBookTop | null;
+	/** null = token metadata unknown. */
+	readonly metadata: MarketMakerTokenMetadata | null;
+}
+
+/** Sports game state (`SportsEventState`), translated by the runtime. */
+export interface MarketMakerGameState {
+	readonly startedAtMs: number | null;
+	readonly ended: boolean;
+	readonly period: string | null;
+	readonly observedAtMs: number;
+}
+
+/** An order this family owns and the venue has acknowledged. */
+export interface MarketMakerOwnOrder {
+	readonly orderId: string;
+	readonly tokenId: string;
+	readonly level: number;
+	readonly limitPrice: number;
+	readonly shares: number;
+}
+
+/** Executed shares this family holds in the market (order ledger). */
+export interface MarketMakerHolding {
+	readonly tokenId: string;
+	readonly shares: number;
+	readonly costUsdc: number;
+}
+
+/** A position or open order in this market from another algorithm. */
+export interface MarketMakerForeignExposure {
+	readonly tokenId: string | null;
+	readonly algorithmId: string | null;
+	readonly kind: "position" | "open_order";
+}
+
+export interface MarketMakerAccountFacts {
+	readonly holdings: readonly MarketMakerHolding[];
+	readonly foreignExposure: readonly MarketMakerForeignExposure[];
+	readonly observedAtMs: number;
+}
+
+/** One complete planner input. `tokens[0]` is outcome A, `tokens[1]` outcome B. */
+export interface MarketMakerInput {
+	readonly nowMs: number;
+	readonly conditionId: string;
+	readonly tokens: readonly MarketMakerTokenFacts[];
+	readonly game: MarketMakerGameState | null;
+	readonly account: MarketMakerAccountFacts | null;
+	readonly ownOrders: readonly MarketMakerOwnOrder[];
+}
+
+export interface MarketMakerConfig {
+	/** Most the pair of bids may cost per share pair. */
+	readonly pairSum: number;
+	/** Price levels per side. Version 0 quotes exactly one. */
+	readonly levels: 1;
+	readonly sizeShares: number;
+	/**
+	 * A token whose bid/ask spread is wider than this many cents (price × 100)
+	 * cannot set fair alone. In cents, not ticks, so a 0.001-tick market is
+	 * not held to a 0.4-cent spread.
+	 */
+	readonly maxSpreadCents: number;
+	/** Unmatched held shares on one side above this stop that side's bid. */
+	readonly inventoryCapShares: number;
+	/** Planned cost plus held cost may not exceed this. */
+	readonly marketCapUsd: number;
+}
+
+export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
+	pairSum: 0.99,
+	levels: 1,
+	sizeShares: 5,
+	maxSpreadCents: 10,
+	inventoryCapShares: 10,
+	marketCapUsd: 100,
+});
+
+export interface MarketMakerQuote {
+	readonly tokenId: string;
+	readonly outcome: string;
+	readonly level: number;
+	readonly limitPrice: number;
+	readonly shares: number;
+	readonly sizeUsdc: number;
+}
+
+export interface MarketMakerCancel {
+	readonly orderId: string;
+	readonly tokenId: string;
+	readonly level: number;
+	/** `replaced` when the token is still quoted at another price or size. */
+	readonly reason: "replaced" | MarketMakerReason;
+}
+
+export interface MarketMakerDiagnostics {
+	readonly fairSource: "mid_a" | "complement_b" | null;
+	readonly fairA: number | null;
+	readonly spreadTicks: readonly (number | null)[];
+	readonly bidA: number | null;
+	readonly bidB: number | null;
+	readonly unmatchedShares: readonly number[];
+	readonly plannedCostUsdc: number | null;
+	readonly heldCostUsdc: number | null;
+	/** The side withheld by `inventory_cap`. */
+	readonly withheldTokenId: string | null;
+	/** Common size per side and the effective inventory cap, max(cap, 2 × size). */
+	readonly sizeShares: number | null;
+	readonly inventoryCapShares: number | null;
+}
+
+export interface MarketMakerPlan {
+	readonly status: "ready" | "no_action" | "blocked";
+	readonly reason: MarketMakerReason;
+	/** Which fact or guard decided, for logs. */
+	readonly detail: string | null;
+	/** Resting quotes the plan wants after its actions. */
+	readonly quotes: readonly MarketMakerQuote[];
+	/** New BUY quotes to place, after the cancels. */
+	readonly intents: readonly MarketMakerQuote[];
+	readonly cancels: readonly MarketMakerCancel[];
+	readonly diagnostics: MarketMakerDiagnostics;
+}
+
+const EMPTY_DIAGNOSTICS: MarketMakerDiagnostics = Object.freeze({
+	fairSource: null,
+	fairA: null,
+	spreadTicks: [],
+	bidA: null,
+	bidB: null,
+	unmatchedShares: [],
+	plannedCostUsdc: null,
+	heldCostUsdc: null,
+	withheldTokenId: null,
+	sizeShares: null,
+	inventoryCapShares: null,
+});
+
+function finitePositive(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function finiteNonNegative(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Ticks per unit price, or null when the tick is not 1/integer. */
+function tickScale(tickSize: number): number | null {
+	if (!finitePositive(tickSize) || tickSize >= 1) return null;
+	const scale = Math.round(1 / tickSize);
+	if (scale <= 1 || Math.abs(1 / scale - tickSize) > 1e-12) return null;
+	return scale;
+}
+
+/** Integer ticks of an on-grid price, or null when the price is off the grid. */
+function toTicks(price: number, scale: number): number | null {
+	const ticks = Math.round(price * scale);
+	return Math.abs(ticks / scale - price) <= EPS ? ticks : null;
+}
+
+function fromTicks(ticks: number, scale: number): number {
+	const decimals = Math.max(0, Math.ceil(Math.log10(scale)));
+	return Number((ticks / scale).toFixed(decimals));
+}
+
+function roundUsdc(value: number): number {
+	return Number(value.toFixed(6));
+}
+
+function ageIsFresh(observedAtMs: number, nowMs: number, maxAgeMs: number) {
+	const age = nowMs - observedAtMs;
+	return Number.isFinite(age) && age >= -FUTURE_SKEW_MS && age <= maxAgeMs;
+}
+
+function blocked(
+	reason: MarketMakerBlockReason,
+	detail: string,
+): MarketMakerPlan {
+	return {
+		status: "blocked",
+		reason,
+		detail,
+		quotes: [],
+		intents: [],
+		cancels: [],
+		diagnostics: EMPTY_DIAGNOSTICS,
+	};
+}
+
+function compareCancel(a: MarketMakerCancel, b: MarketMakerCancel): number {
+	if (a.tokenId !== b.tokenId) return a.tokenId < b.tokenId ? -1 : 1;
+	if (a.level !== b.level) return a.level - b.level;
+	if (a.orderId === b.orderId) return 0;
+	return a.orderId < b.orderId ? -1 : 1;
+}
+
+function sameQuote(order: MarketMakerOwnOrder, quote: MarketMakerQuote) {
+	return (
+		order.tokenId === quote.tokenId &&
+		order.level === quote.level &&
+		Math.abs(order.limitPrice - quote.limitPrice) <= EPS &&
+		Math.abs(order.shares - quote.shares) <= EPS
+	);
+}
+
+/**
+ * Diff the desired quote set against owned orders: keep exact matches, cancel
+ * everything else, and place the desired quotes no owned order already holds.
+ */
+function settle(
+	input: MarketMakerInput,
+	reason: MarketMakerReason,
+	detail: string | null,
+	quotes: readonly MarketMakerQuote[],
+	diagnostics: MarketMakerDiagnostics,
+): MarketMakerPlan {
+	const kept = new Set<MarketMakerOwnOrder>();
+	const intents: MarketMakerQuote[] = [];
+	for (const quote of quotes) {
+		const match = input.ownOrders.find(
+			(order) => !kept.has(order) && sameQuote(order, quote),
+		);
+		if (match) kept.add(match);
+		else intents.push(quote);
+	}
+	const quotedTokens = new Set(quotes.map((quote) => quote.tokenId));
+	const cancels: MarketMakerCancel[] = input.ownOrders
+		.filter((order) => !kept.has(order))
+		.map((order) => ({
+			orderId: order.orderId,
+			tokenId: order.tokenId,
+			level: order.level,
+			reason: quotedTokens.has(order.tokenId) ? "replaced" : reason,
+		}));
+	cancels.sort(compareCancel);
+	return {
+		status: intents.length > 0 || cancels.length > 0 ? "ready" : "no_action",
+		reason,
+		detail,
+		quotes,
+		intents,
+		cancels,
+		diagnostics,
+	};
+}
+
+function refuse(
+	input: MarketMakerInput,
+	reason: MarketMakerRefusalReason,
+	detail: string,
+	diagnostics: MarketMakerDiagnostics = EMPTY_DIAGNOSTICS,
+): MarketMakerPlan {
+	return settle(input, reason, detail, [], diagnostics);
+}
+
+function validOwnOrders(orders: readonly MarketMakerOwnOrder[]): boolean {
+	return orders.every(
+		(order) =>
+			typeof order.orderId === "string" &&
+			order.orderId.length > 0 &&
+			typeof order.tokenId === "string" &&
+			Number.isInteger(order.level) &&
+			order.level >= 0 &&
+			finitePositive(order.limitPrice) &&
+			order.limitPrice < 1 &&
+			finitePositive(order.shares),
+	);
+}
+
+function validConfig(config: MarketMakerConfig): boolean {
+	return (
+		finitePositive(config.pairSum) &&
+		config.pairSum < 2 &&
+		config.levels === 1 &&
+		finitePositive(config.sizeShares) &&
+		finitePositive(config.maxSpreadCents) &&
+		finitePositive(config.inventoryCapShares) &&
+		finitePositive(config.marketCapUsd)
+	);
+}
+
+/** Pure version-0 plan. The runtime supplies `nowMs` and every fact. */
+export function planTwoSidedQuotes(
+	input: MarketMakerInput,
+	config: MarketMakerConfig,
+): MarketMakerPlan {
+	if (!validConfig(config)) return blocked("invalid_input", "config");
+	if (
+		!Number.isFinite(input.nowMs) ||
+		typeof input.conditionId !== "string" ||
+		input.conditionId.length === 0 ||
+		!Array.isArray(input.tokens) ||
+		input.tokens.length !== 2 ||
+		!Array.isArray(input.ownOrders) ||
+		!validOwnOrders(input.ownOrders)
+	) {
+		return blocked("invalid_input", "shape");
+	}
+	const tokenA = input.tokens[0] as MarketMakerTokenFacts;
+	const tokenB = input.tokens[1] as MarketMakerTokenFacts;
+	if (!tokenA.tokenId || !tokenB.tokenId || tokenA.tokenId === tokenB.tokenId) {
+		return blocked("invalid_input", "token_identity");
+	}
+	const nowMs = input.nowMs;
+	const metadataFresh = (token: MarketMakerTokenFacts) =>
+		token.metadata !== null &&
+		ageIsFresh(
+			token.metadata.observedAtMs,
+			nowMs,
+			MARKET_MAKER_STALE_AFTER_MS.metadata,
+		);
+	const gameFresh =
+		input.game !== null &&
+		ageIsFresh(
+			input.game.observedAtMs,
+			nowMs,
+			MARKET_MAKER_STALE_AFTER_MS.game,
+		);
+
+	// LIVE_GAMES_ONLY — a fresh "over" observation is a safety fact: cancel
+	// every owned order even when another fact is missing or stale.
+	if (gameFresh && input.game?.ended === true) {
+		return refuse(input, "game_over", "game_ended");
+	}
+	for (const token of input.tokens) {
+		if (metadataFresh(token) && token.metadata?.acceptingOrders === false) {
+			return refuse(input, "game_over", "not_accepting_orders");
+		}
+	}
+
+	if (input.game === null) return blocked("missing_facts", "game_state");
+	if (!gameFresh) return blocked("stale_facts", "game_state");
+	const startedAtMs = input.game.startedAtMs;
+	if (startedAtMs === null || !Number.isFinite(startedAtMs)) {
+		return refuse(input, "pre_game", "start_unknown");
+	}
+	if (startedAtMs > nowMs) return refuse(input, "pre_game", "not_started");
+	const period = input.game.period?.trim().toUpperCase() ?? null;
+	if (period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) {
+		return refuse(input, "pre_game", "period_not_started");
+	}
+
+	for (const token of input.tokens) {
+		if (token.metadata === null) return blocked("missing_facts", "metadata");
+		if (!metadataFresh(token)) return blocked("stale_facts", "metadata");
+	}
+	const metaA = tokenA.metadata as MarketMakerTokenMetadata;
+	const metaB = tokenB.metadata as MarketMakerTokenMetadata;
+	const scale = tickScale(metaA.tickSize);
+	if (scale === null || tickScale(metaB.tickSize) !== scale) {
+		return blocked("invalid_input", "tick_size");
+	}
+	if (
+		!finitePositive(metaA.minOrderShares) ||
+		!finitePositive(metaB.minOrderShares)
+	) {
+		return blocked("invalid_input", "min_order_shares");
+	}
+
+	for (const token of input.tokens) {
+		if (token.book === null) return blocked("missing_facts", "book");
+		if (
+			!ageIsFresh(
+				token.book.observedAtMs,
+				nowMs,
+				MARKET_MAKER_STALE_AFTER_MS.book,
+			)
+		) {
+			return blocked("stale_facts", "book");
+		}
+	}
+
+	if (input.account === null) return blocked("missing_facts", "account");
+	if (
+		!ageIsFresh(
+			input.account.observedAtMs,
+			nowMs,
+			MARKET_MAKER_STALE_AFTER_MS.account,
+		)
+	) {
+		return blocked("stale_facts", "account");
+	}
+	if (
+		!input.account.holdings.every(
+			(holding) =>
+				finiteNonNegative(holding.shares) &&
+				finiteNonNegative(holding.costUsdc),
+		)
+	) {
+		return blocked("invalid_input", "holdings");
+	}
+
+	// Integer ticks of each top; an empty side blocks, a crossed top blocks.
+	const tops: { bid: number; ask: number }[] = [];
+	for (const token of input.tokens) {
+		const book = token.book as MarketMakerBookTop;
+		if (book.bestBid === null || book.bestAsk === null) {
+			return blocked("one_sided_book", token.tokenId);
+		}
+		const bid = toTicks(book.bestBid, scale);
+		const ask = toTicks(book.bestAsk, scale);
+		if (bid === null || ask === null || bid < 1 || ask > scale - 1) {
+			return blocked("invalid_input", "book_price");
+		}
+		if (bid >= ask) return blocked("crossed_book", token.tokenId);
+		tops.push({ bid, ask });
+	}
+	const [topA, topB] = tops as [
+		{ bid: number; ask: number },
+		{ bid: number; ask: number },
+	];
+
+	if (input.account.foreignExposure.length > 0) {
+		return refuse(input, "other_algorithm_position", "foreign_exposure");
+	}
+
+	// Rule 1 — fair for A: own mid when A's spread is tight, else 1 − mid of B.
+	// Mids are kept in half ticks so "round up to the tick" stays exact.
+	const spreadA = topA.ask - topA.bid;
+	const spreadB = topB.ask - topB.bid;
+	const spreadTicks = [spreadA, spreadB];
+	const withinSpread = (ticks: number) =>
+		(ticks * 100) / scale <= config.maxSpreadCents + EPS;
+	let fairATicks: number;
+	let fairSource: "mid_a" | "complement_b";
+	if (withinSpread(spreadA)) {
+		fairATicks = Math.ceil((topA.bid + topA.ask) / 2);
+		fairSource = "mid_a";
+	} else if (withinSpread(spreadB)) {
+		fairATicks = Math.ceil((2 * scale - topB.bid - topB.ask) / 2);
+		fairSource = "complement_b";
+	} else {
+		return refuse(input, "spread_too_wide", "both_spreads", {
+			...EMPTY_DIAGNOSTICS,
+			spreadTicks,
+		});
+	}
+
+	// Rule 2 — bidA one tick under fair; bidB is the pair remainder, on the grid.
+	const bidATicks = fairATicks - 1;
+	const bidBTicks = Math.round(config.pairSum * scale - bidATicks);
+	const priced: MarketMakerDiagnostics = {
+		...EMPTY_DIAGNOSTICS,
+		fairSource,
+		fairA: fromTicks(fairATicks, scale),
+		spreadTicks,
+		bidA: fromTicks(bidATicks, scale),
+		bidB: fromTicks(bidBTicks, scale),
+	};
+	if (
+		bidATicks < 1 ||
+		bidBTicks < 1 ||
+		bidATicks > scale - 1 ||
+		bidBTicks > scale - 1 ||
+		(bidATicks + bidBTicks) / scale > config.pairSum + EPS
+	) {
+		return refuse(input, "pair_too_dear", "pair_sum", priced);
+	}
+
+	// Rule 3 — post-only would reject a cross anyway; refuse it by name.
+	if (bidATicks >= topA.ask || bidBTicks >= topB.ask) {
+		return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
+	}
+
+	// Rule 4 — one common size for both sides: the largest of `sizeShares` and
+	// each side's floor (its minimum shares, and the venue minimum order value
+	// over its bid where the venue sets one), rounded up to whole shares. Equal
+	// sizes keep every fill pairable; `market_cap` below bounds the cost.
+	const priceA = fromTicks(bidATicks, scale);
+	const priceB = fromTicks(bidBTicks, scale);
+	const floorShares = (meta: MarketMakerTokenMetadata, price: number) =>
+		Math.max(
+			meta.minOrderShares,
+			meta.minOrderUsdc !== null && meta.minOrderUsdc > 0
+				? meta.minOrderUsdc / price
+				: 0,
+		);
+	const size = Math.ceil(
+		Math.max(
+			config.sizeShares,
+			floorShares(metaA, priceA),
+			floorShares(metaB, priceB),
+		) - EPS,
+	);
+	for (const [meta, price] of [
+		[metaA, priceA],
+		[metaB, priceB],
+	] as const) {
+		if (size < meta.minOrderShares - EPS) {
+			return refuse(input, "below_floor", "min_order_shares", priced);
+		}
+		if (size * price < (meta.minOrderUsdc ?? 0) - EPS) {
+			return refuse(input, "below_floor", "min_order_usdc", priced);
+		}
+	}
+
+	// Rule 5 — inventory cap on unmatched held shares.
+	const heldShares = input.tokens.map((token) =>
+		(input.account as MarketMakerAccountFacts).holdings
+			.filter((holding) => holding.tokenId === token.tokenId)
+			.reduce((sum, holding) => sum + holding.shares, 0),
+	);
+	const [heldA, heldB] = heldShares as [number, number];
+	const unmatchedShares = [
+		Math.max(0, heldA - heldB),
+		Math.max(0, heldB - heldA),
+	];
+	const heldCostUsdc = roundUsdc(
+		input.account.holdings
+			.filter(
+				(holding) =>
+					holding.tokenId === tokenA.tokenId ||
+					holding.tokenId === tokenB.tokenId,
+			)
+			.reduce((sum, holding) => sum + holding.costUsdc, 0),
+	);
+	const sides: { token: MarketMakerTokenFacts; bidTicks: number }[] = [
+		{ token: tokenA, bidTicks: bidATicks },
+		{ token: tokenB, bidTicks: bidBTicks },
+	];
+	// Rule 5 scales with the common size so one fill of a raised size never
+	// makes the session one-sided: effective cap = max(cap, 2 × size).
+	const inventoryCap = Math.max(config.inventoryCapShares, 2 * size);
+	let withheldTokenId: string | null = null;
+	const quotedSides = sides.filter((side, index) => {
+		const over = (unmatchedShares[index] ?? 0) > inventoryCap + EPS;
+		if (over) withheldTokenId = side.token.tokenId;
+		return !over;
+	});
+	const quotes: MarketMakerQuote[] = quotedSides.map((side) => {
+		const limitPrice = fromTicks(side.bidTicks, scale);
+		return {
+			tokenId: side.token.tokenId,
+			outcome: side.token.outcome,
+			level: 0,
+			limitPrice,
+			shares: size,
+			sizeUsdc: roundUsdc(limitPrice * size),
+		};
+	});
+	const plannedCostUsdc = roundUsdc(
+		quotes.reduce((sum, quote) => sum + quote.sizeUsdc, 0),
+	);
+	const diagnostics: MarketMakerDiagnostics = {
+		...priced,
+		unmatchedShares,
+		plannedCostUsdc,
+		heldCostUsdc,
+		withheldTokenId,
+		sizeShares: size,
+		inventoryCapShares: inventoryCap,
+	};
+
+	// Rule 4 (cap) — planned plus held cost within the market cap.
+	if (plannedCostUsdc + heldCostUsdc > config.marketCapUsd + EPS) {
+		return refuse(input, "market_cap", "planned_plus_held", diagnostics);
+	}
+
+	return settle(
+		input,
+		withheldTokenId === null ? "quoted" : "inventory_cap",
+		withheldTokenId === null ? null : "unmatched_shares",
+		quotes,
+		diagnostics,
+	);
+}

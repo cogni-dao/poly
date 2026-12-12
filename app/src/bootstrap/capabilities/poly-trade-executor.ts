@@ -72,6 +72,7 @@
  */
 
 import type {
+  CancelOrderOutcome,
   GetOrderResult,
   LoggerPort,
   MarketConstraintPlacement,
@@ -235,6 +236,13 @@ export interface PolyTradeExecutor {
    * non-404 error. Dispatch follows `VENUE_RESOLVED_FROM_ACCOUNT`.
    */
   cancelOrder: (orderId: string) => Promise<void>;
+  /**
+   * `cancelOrder` that returns the venue's answer (task.1791071054): the live
+   * CLOB reports `canceled`, `not_canceled` (with its reason, e.g. matched)
+   * or `not_found`; the paper sidecar body names neither, so it reports
+   * `unconfirmed`. Same audit log as `cancelOrder`.
+   */
+  cancelOrderWithOutcome: (orderId: string) => Promise<CancelOrderOutcome>;
   /**
    * Market-constraints fetch — returns market floors + tick for a token id. Used
    * by the mirror pipeline to pre-flight sizing against the market's share
@@ -914,7 +922,9 @@ async function buildExecutor(
     });
   }
 
-  async function cancelOrder(orderId: string): Promise<void> {
+  async function cancelOrderWithOutcome(
+    orderId: string
+  ): Promise<CancelOrderOutcome> {
     deps.logger.info(
       {
         event: "poly.mirror.cancel.tenant",
@@ -924,7 +934,11 @@ async function buildExecutor(
       },
       "poly-trade-executor: cancelOrder (tenant-scoped)"
     );
-    await adapter.cancelOrder(orderId);
+    return adapter.cancelOrderWithOutcome(orderId);
+  }
+
+  async function cancelOrder(orderId: string): Promise<void> {
+    await cancelOrderWithOutcome(orderId);
   }
 
   async function getOrder(orderId: string): Promise<GetOrderResult> {
@@ -953,6 +967,7 @@ async function buildExecutor(
     listPositions: () => dataApiClient.listAllUserPositions(funderAddress),
     getOrder,
     cancelOrder,
+    cancelOrderWithOutcome,
     getMarketConstraints: adapter.getMarketConstraints.bind(adapter),
     listOpenOrders: async () =>
       (await adapter.listOpenOrders()).map(mapOpenOrderSummary),
@@ -1234,6 +1249,11 @@ async function buildPaperOnlyExecutor(
       ),
     getOrder: paperAdapter.getOrder.bind(paperAdapter),
     cancelOrder: paperAdapter.cancelOrder.bind(paperAdapter),
+    // The sidecar's cancel body names no id lists; never claim more than that.
+    cancelOrderWithOutcome: async (orderId: string) => {
+      await paperAdapter.cancelOrder(orderId);
+      return { status: "unconfirmed" } as const;
+    },
     getMarketConstraints: adapter.getMarketConstraints.bind(adapter),
     listOpenOrders: async () =>
       (await paperAdapter.listOpenOrders()).map(mapOpenOrderSummary),

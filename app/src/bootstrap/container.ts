@@ -483,6 +483,9 @@ let _marketDeltaRefreshStop: (() => void) | null = null;
 let _lateSettleScanStop: (() => void) | null = null;
 // Position-gap lineage retention stop fn (task.1791071028). DB only; every lane.
 let _positionGapLineageRetentionStop: (() => void) | null = null;
+// Market-maker quote session stop fn (task.1791071054). Async: it cancels every
+// owned order before it resolves; the resting sweep is the backstop.
+let _marketMakerQuoteStop: (() => Promise<void>) | null = null;
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
@@ -514,6 +517,13 @@ let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
  */
 function stopAllJobHandles(): void {
 	_jobsEpoch += 1;
+	if (_marketMakerQuoteStop) {
+		const stopQuotes = _marketMakerQuoteStop;
+		_marketMakerQuoteStop = null;
+		void stopQuotes().catch(() => {
+			// Best-effort — the resting sweep cancels any survivor after 10 minutes.
+		});
+	}
 	if (_reconcilerHandle) {
 		try {
 			_reconcilerHandle.stop();
@@ -2693,6 +2703,139 @@ function createContainer(): Container {
 			}
 		})();
 	}
+	// task.1791071054 — one market-maker quote session (candidate-a; venue per lane).
+	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
+	// lane assignment in code (the paper tenant's billing account and a market
+	// selector), the account resolving to the lane's venue with one active
+	// connection of that kind (its user id comes from that row), a build SHA, the committed planner
+	// digest and the slice-1a book/rules sources. Every await re-checks the
+	// leadership epoch (task.5016) so a lost leader never starts a session.
+	void (async () => {
+		const current = () => epoch === _jobsEpoch;
+		const skip = (reason: string) =>
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "skipped",
+					reason,
+					lane: env.DEPLOY_ENVIRONMENT ?? "local",
+				},
+				`market-maker quote session not started — ${reason}`,
+			);
+		let sources: { close(): Promise<void> } | null = null;
+		try {
+			const quoteJob = await import("@/bootstrap/jobs/market-maker-quote.job");
+			if (!current()) return;
+			const resolved = quoteJob.resolveMarketMakerLane(env.DEPLOY_ENVIRONMENT);
+			if (!resolved.ok) return skip(resolved.reason);
+			const polygonWssUrl =
+				env.POLYGON_RPC_WSS_URL ??
+				env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
+			if (!polygonWssUrl) return skip("chain_source_disabled");
+			const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+			if (!revision) return skip("implementation_revision_missing");
+			const [
+				digest,
+				feedModule,
+				laneModule,
+				gammaModule,
+				sourcesModule,
+				paperModule,
+			] =
+				await Promise.all([
+					import("@/features/copy-trade/market-maker-planner-digest"),
+					import("@/features/copy-trade/market-maker-lane/facts-feed"),
+					import("@/features/copy-trade/market-maker-lane/lane"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/bootstrap/jobs/market-maker-sources"),
+					import("@/features/paper-accounts"),
+				]);
+			if (!current()) return;
+			const { billingAccountId, venue: laneVenue } = resolved.lane;
+			const venue = await executionVenueResolver(billingAccountId).catch(
+				() => null,
+			);
+			if (!current()) return;
+			if (venue !== laneVenue) return skip("assignment_venue_mismatch");
+			const createdByUserId = await paperModule.createPaperTenantUserResolver({
+				db: serviceDb as unknown as Parameters<
+					typeof paperModule.createPaperTenantUserResolver
+				>[0]["db"],
+				kind: laneVenue === "live" ? paperModule.LIVE_CONNECTION_KIND : "paper",
+			})(billingAccountId);
+			if (!current()) return;
+			if (!createdByUserId) return skip("assignment_connection_missing");
+			const providerLog =
+				log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+			const marketSources = sourcesModule.createMarketMakerSources(
+				providerLog,
+				laneVenue,
+			);
+			if (!marketSources) return skip("facts_feed_unavailable");
+			sources = marketSources;
+			const executor = await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+				billingAccountId,
+				laneVenue,
+			);
+			if (!current()) {
+				await marketSources.close();
+				return;
+			}
+			const gamma = new gammaModule.GammaLiveGameClient();
+			const laneHandle = laneModule.startMarketMakerLane({
+				lane: { ...resolved.lane, createdByUserId },
+				isCurrent: current,
+				listMoneylines: (window) => gamma.listMoneylines(window),
+				readConditionTokens: async (conditionId) =>
+					(await gamma.readMarket(conditionId))?.tokens ?? null,
+				createFeed: (assignment) =>
+					feedModule.createMarketMakerFactsFeed({
+						assignment,
+						books: marketSources.books,
+						readMetadata: marketSources.readMetadata,
+						readGame: async (conditionId) =>
+							(await gamma.readMarket(conditionId))?.state ?? null,
+						wallNow: Date.now,
+						logger: providerLog,
+					}),
+				startJob: (assignment, facts) =>
+					quoteJob.startMarketMakerQuoteJob({
+						assignment,
+						facts,
+						ledger: orderLedger,
+						venue: {
+							placeOrder: (intent) => executor.placeIntent(intent),
+							cancelOrder: (orderId) =>
+								executor.cancelOrderWithOutcome(orderId),
+							getOrder: (orderId) => executor.getOrder(orderId),
+						},
+						implementationRevision: revision,
+						plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+						logger: providerLog,
+					}),
+				logger: providerLog,
+			});
+			const stopLane = async () => {
+				await laneHandle.stop();
+				await marketSources.close();
+			};
+			if (!current()) {
+				await stopLane();
+				return;
+			}
+			_marketMakerQuoteStop = stopLane;
+		} catch (err: unknown) {
+			await sources?.close().catch(() => {});
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "boot_failed",
+					errorCode: err instanceof Error ? err.name : "unknown",
+				},
+				"market-maker quote session boot failed — continuing without it",
+			);
+		}
+	})();
 	}; // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant

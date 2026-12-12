@@ -40,12 +40,16 @@ type ClobSigner = NonNullable<
 >;
 
 import type {
+  CancelOrderOutcome,
   GetOrderResult,
   LimitPriceTickNormalization,
   OrderIntent,
   OrderReceipt,
 } from "../../domain/order.js";
-import { normalizeLimitPriceToTick } from "../../domain/order.js";
+import {
+  cancelOutcomeFromResponse,
+  normalizeLimitPriceToTick,
+} from "../../domain/order.js";
 import type {
   ListMarketsParams,
   NormalizedMarket,
@@ -1081,35 +1085,51 @@ export class PolymarketClobAdapter implements MarketProviderPort {
   }
 
   async cancelOrder(orderId: string): Promise<void> {
+    await this.cancelOrderWithOutcome(orderId);
+  }
+
+  /**
+   * Cancel one order and return the venue's answer (task.1791071054). A
+   * matched order comes back in `not_canceled`; the `poly.clob.cancel` line
+   * then reads `phase: "not_canceled"` with the venue reason, never `ok`.
+   * Callers that write a terminal ledger status read the order on anything
+   * but `canceled` / `unconfirmed`.
+   */
+  async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
     const start = Date.now();
     this.log.info(
       { event: "poly.clob.cancel", phase: "start", order_id: orderId },
       "cancelOrder: start"
     );
     try {
-      if (this.v2OrderClient?.cancelOrder) {
-        await this.v2OrderClient.cancelOrder({ orderId });
-      } else {
-        await withSuppressedClobSdkDiagnostics(() =>
-          this.client.cancelOrder({ orderID: orderId })
-        );
-      }
+      const response: unknown = this.v2OrderClient?.cancelOrder
+        ? await this.v2OrderClient.cancelOrder({ orderId })
+        : await withSuppressedClobSdkDiagnostics(() =>
+            this.client.cancelOrder({ orderID: orderId })
+          );
+      const outcome = cancelOutcomeFromResponse(response, orderId);
+      const result = outcome.status === "not_canceled" ? "not_canceled" : "ok";
       const duration_ms = Date.now() - start;
-      this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "ok" });
+      this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result });
       this.metrics.observeDurationMs(
         POLY_CLOB_METRICS.cancelDurationMs,
         duration_ms,
-        { result: "ok" }
+        { result }
       );
       this.log.info(
         {
           event: "poly.clob.cancel",
-          phase: "ok",
+          phase: result,
           duration_ms,
           order_id: orderId,
+          venue_outcome: outcome.status,
+          ...(outcome.status === "not_canceled"
+            ? { not_canceled_reason: outcome.reason }
+            : {}),
         },
-        "cancelOrder: ok"
+        `cancelOrder: ${outcome.status}`
       );
+      return outcome;
     } catch (err) {
       const duration_ms = Date.now() - start;
       // CLOB 404 → already canceled (or never live); idempotent success.
@@ -1136,10 +1156,11 @@ export class PolymarketClobAdapter implements MarketProviderPort {
             duration_ms,
             order_id: orderId,
             error_code: "not_found",
+            venue_outcome: "not_found",
           },
           "cancelOrder: not_found (idempotent)"
         );
-        return;
+        return { status: "not_found" };
       }
       this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "error" });
       this.metrics.observeDurationMs(
