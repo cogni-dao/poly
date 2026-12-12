@@ -71,6 +71,8 @@
  * @public
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { processSingleton } from "@/shared/util/process-singleton";
 import type {
   CancelOrderOutcome,
   GetOrderResult,
@@ -270,6 +272,45 @@ export interface PolyTradeExecutor {
   getPositionShareBalance: (tokenId: string) => Promise<number>;
   /** The tenant's current EOA address (used for profile URLs + position queries). */
   readonly funderAddress: `0x${string}`;
+  /**
+   * bug.5129 — pre-warm the token's placement metadata and the account's
+   * collateral read so a later `placeIntent` skips cold reads. Never throws.
+   * Absent on venues with nothing to warm.
+   */
+  readonly warmMarket?: (tokenId: string) => Promise<void>;
+}
+
+/**
+ * bug.5129 — per-placement stage timings. `placeIntent` opens a store; the
+ * signer wrapper adds `sign_ms` / `sign_count` from inside the SDK call.
+ */
+const placeStageStore = processSingleton(
+  "poly.trade-executor.place-stage.als",
+  () => new AsyncLocalStorage<Record<string, number>>(),
+  { persistent: true }
+);
+
+/** Wrap an account so each EIP-712 signature adds its duration to the open stage store. */
+function withSignTiming<T>(account: T): T {
+  const base = account as unknown as {
+    signTypedData?: (args: unknown) => Promise<unknown>;
+  };
+  if (!base || typeof base.signTypedData !== "function") return account;
+  const original = base.signTypedData.bind(base);
+  const wrapped = Object.create(base) as typeof base;
+  wrapped.signTypedData = async (args: unknown) => {
+    const started = Date.now();
+    try {
+      return await original(args);
+    } finally {
+      const stage = placeStageStore.getStore();
+      if (stage) {
+        stage.sign_ms = (stage.sign_ms ?? 0) + (Date.now() - started);
+        stage.sign_count = (stage.sign_count ?? 0) + 1;
+      }
+    }
+  };
+  return wrapped as unknown as T;
 }
 
 /**
@@ -583,7 +624,7 @@ async function buildExecutor(
   ]);
 
   // biome-ignore lint/suspicious/noExplicitAny: cross-peerDep viem type drift
-  const accountAny: any = resolved.account;
+  const accountAny: any = withSignTiming(resolved.account);
   const walletClient = createWalletClient({
     account: accountAny,
     chain: polygon,
@@ -659,13 +700,56 @@ async function buildExecutor(
     metrics: deps.metrics,
   });
 
-  const authorizedPlace = async (
-    intent: OrderIntent
+  // bug.5129 — every live placement carries `receipt.attributes.stage_ms`:
+  // authorize, collateral preflight, adapter metadata, signing and the SDK call.
+  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> => {
+    const stage: Record<string, number> = {};
+    return placeStageStore.run(stage, async () => {
+      const started = Date.now();
+      const receipt = await authorizedPlaceTimed(intent, stage);
+      const adapterStages =
+        (receipt.attributes?.stage_ms as Record<string, number> | undefined) ??
+        {};
+      const merged: Record<string, number> = {
+        ...adapterStages,
+        ...stage,
+        executor_total_ms: Date.now() - started,
+      };
+      if (merged.sdk_ms !== undefined && merged.sign_ms !== undefined) {
+        merged.sdk_non_sign_ms = merged.sdk_ms - merged.sign_ms;
+      }
+      return {
+        ...receipt,
+        attributes: { ...(receipt.attributes ?? {}), stage_ms: merged },
+      };
+    });
+  };
+
+  const assertDispatchEligible = (intent: OrderIntent): void => {
+    const reason = intent.dispatch_signal?.aborted
+      ? "dispatch_aborted"
+      : intent.dispatch_deadline_at_ms !== undefined &&
+          (!Number.isFinite(intent.dispatch_deadline_at_ms) ||
+            Date.now() >= intent.dispatch_deadline_at_ms)
+        ? "dispatch_deadline_exceeded"
+        : null;
+    if (reason) throw new PolyTradeExecutorError(
+      "not_authorized", `Order was not dispatched: ${reason}`, reason
+    );
+  };
+
+  const authorizedPlaceTimed = async (
+    intent: OrderIntent,
+    stage: Record<string, number>
   ): Promise<OrderReceipt> => {
+    assertDispatchEligible(intent);
+    const authorizeStarted = Date.now();
     const authz = await walletPort.authorizeIntent(
       billingAccountId,
       toOrderIntentSummary(intent)
     );
+    stage.authorize_ms = Date.now() - authorizeStarted;
+    assertDispatchEligible(intent);
     if (!authz.ok) {
       deps.metrics.incr("poly_authorize_denied_total", {
         reason: authz.reason,
@@ -692,7 +776,10 @@ async function buildExecutor(
           ? intent.attributes.token_id
           : "";
       const requiredAtomic = requiredBuyCollateralAtomic(intent.size_usdc);
+      const collateralStarted = Date.now();
       const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
+      stage.collateral_ms = Date.now() - collateralStarted;
+      assertDispatchEligible(intent);
       const preflightFailure = evaluateClobCollateralPreflight({
         requiredAtomic,
         balanceAtomic: collateral.balanceAtomic,
@@ -756,7 +843,12 @@ async function buildExecutor(
       },
       "poly-trade-executor: authorized → placeOrder"
     );
-    return livePlace(intent);
+    const venueStarted = Date.now();
+    try {
+      return await livePlace(intent);
+    } finally {
+      stage.venue_ms = Date.now() - venueStarted;
+    }
   };
 
   // At this point `resolved` has been null-checked at top of `buildExecutor`;
@@ -973,6 +1065,7 @@ async function buildExecutor(
       (await adapter.listOpenOrders()).map(mapOpenOrderSummary),
     getPositionShareBalance,
     funderAddress,
+    warmMarket: (tokenId: string) => adapter.warmMarketMetadata(tokenId),
   };
 
   return { executor, funderAddress };

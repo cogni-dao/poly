@@ -267,14 +267,25 @@ describe("mapOrderResponseToReceipt", () => {
     expect(receipt.filled_size_usdc).toBe(0.5);
   });
 
-  it("throws ClobRejectionError when the CLOB response omits orderID", () => {
+  it("keeps a response without order identity uncertain", () => {
     expect(() =>
       mapOrderResponseToReceipt(
         { status: "error", errorMsg: "rejected" },
         BASE_INTENT
       )
-    ).toThrow(ClobRejectionError);
+    ).toThrow(
+      /CLOB submission outcome unknown: response missing order identity/
+    );
   });
+
+  it.each([null, {}, { error: "some upstream refusal", status: 403 }])(
+    "keeps an unconfirmed response uncertain: %s",
+    (response) => {
+      expect(() => mapOrderResponseToReceipt(response, BASE_INTENT)).toThrow(
+        /CLOB submission outcome unknown/
+      );
+    }
+  );
 
   it("throws when CLOB returns success=false even with an orderID populated (B2)", () => {
     let caught: unknown;
@@ -350,7 +361,10 @@ describe("classifyClobFailure (bug.0335 diagnostics)", () => {
     // `poly_copy_trade_fills.error`. An operator reading either surface must
     // see the CLOB's own words. bug.5256.
     expect(() =>
-      mapOrderResponseToReceipt({ error: "some upstream refusal", status: 403 }, BASE_INTENT)
+      mapOrderResponseToReceipt(
+        { success: false, error: "some upstream refusal", status: 403 },
+        BASE_INTENT
+      )
     ).toThrow(/clob_error="some upstream refusal"/);
   });
 
@@ -1832,12 +1846,10 @@ describe("PolymarketClobAdapter — observability", () => {
     ).toBe(502);
   });
 
-  it("placeOrder reclassifies FOK empty-response rejects as fok_no_match (bug.0405)", async () => {
+  it("placeOrder keeps an empty FOK response uncertain", async () => {
     const { logger, calls } = makeRecordingLogger();
     const metrics = createRecordingMetrics();
-    // Polymarket CLOB returns `{}` (or `{success:false}` with no orderID) when
-    // FOK can't fully match. Should bucket as `fok_no_match` so the coordinator
-    // can skip cleanly without retry, distinct from real errors.
+    // An empty transport response cannot prove that the FOK was rejected.
     const createAndPostMarketOrder = vi.fn().mockResolvedValue({});
     const adapter = makeAdapter(
       { createAndPostMarketOrder },
@@ -1845,21 +1857,19 @@ describe("PolymarketClobAdapter — observability", () => {
     );
 
     await expect(adapter.placeOrder(BASE_INTENT)).rejects.toThrow(
-      /CLOB rejected order/
+      /CLOB submission outcome unknown/
     );
 
     const rejects = metrics.emissions.filter(
       (e) =>
         e.kind === "counter" &&
         e.name === POLY_CLOB_METRICS.placeTotal &&
-        e.labels.result === "rejected"
+        e.labels.result === "error"
     );
     expect(rejects).toHaveLength(1);
-    expect(rejects[0]?.labels.error_code).toBe(
-      POLY_CLOB_ERROR_CODES.fokNoMatch
-    );
+    expect(rejects[0]?.labels.error_code).toBe(POLY_CLOB_ERROR_CODES.unknown);
     const errLog = calls.find((c) => c.level === "error");
-    expect(errLog?.obj.error_code).toBe(POLY_CLOB_ERROR_CODES.fokNoMatch);
+    expect(errLog?.obj.error_code).toBe(POLY_CLOB_ERROR_CODES.unknown);
   });
 
   it("placeOrder reclassifies FOK success-with-zero-fill as fok_no_match (bug.0420)", async () => {

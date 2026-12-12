@@ -24,7 +24,13 @@
  *     `teams` order. Draws, the draw leg and any ambiguity refuse.
  *   - REVIEW_IS_DERIVED — `pendingReview` is true when any of the event's
  *     moneyline markets shows a UMA dispute, false when a UMA proposal exists
- *     with no dispute, and null (unknown → the planner refuses) otherwise.
+ *     with no dispute, and null when no UMA proposal exists yet. Late-settle
+ *     entry allows null (a proposal arrives ~5 min after the final, past the
+ *     edge) and refuses only true (late-settle-algorithm, inbox 7f522843, B2).
+ *   - PROTOCOL_RECORDED — v1 and v2 (ExchangeV3) markets both map; the Gamma
+ *     `version` rides on the candidate as `protocolVersion` (window 2 allows
+ *     V2; settlement gap: task.1791071016, bug.5099). Missing or unknown
+ *     versions refuse as `protocol_unsupported`, matching the CLOB registry.
  *   - BOUNDED_READS — one Gamma /markets page (moneyline only, ≤100) plus one
  *     /events call for ≤MAX_FINISHED_EVENTS finished games per scan; one /book
  *     per token; one closed-moneyline page (≤100, newest closedTime first) for
@@ -39,6 +45,8 @@
  *     has no sport object, so the sport allowlist is never claimed for them.
  *   - BAD_REPLY_THROWS — every reply is zod-validated; an unreadable reply
  *     throws, it never becomes "no events" or "no ask".
+ *   - REQUESTED_EVENT_IDENTITY — absent or duplicate requested replies remain
+ *     unavailable observations; unrequested events never supply result facts.
  *   - UNKNOWN_IS_NULL — an unreadable fee schedule is null, never 0.
  * Side-effects: IO (HTTP GET to gamma-api and clob public endpoints).
  * Links: task.1791071059, task.1791071067, story.5038
@@ -64,6 +72,8 @@ export const SCORE_DECIDES_SPORTS: ReadonlySet<string> = new Set([
 export const SOCCER_MAX_REGULATION_WALL_MS = 2 * 60 * 60 * 1000 + 15 * 60 * 1000;
 export const MAX_FINISHED_EVENTS = 20;
 export const MONEYLINE_PAGE_LIMIT = 100;
+/** Trigger read bound: at most this many 100-market pages per tick. */
+export const MAX_TRIGGER_PAGES = 5;
 const FINAL_PERIODS: ReadonlySet<string> = new Set(["FT", "VFT"]);
 
 export type SportsFinalRefusal =
@@ -78,7 +88,8 @@ export type SportsFinalRefusal =
   | "token_mapping_invalid"
   | "market_closed"
   | "not_accepting_orders"
-  | "event_not_read";
+  | "event_not_read"
+  | "protocol_unsupported";
 
 export interface SportsFinalFact {
   readonly sourceId: string;
@@ -111,6 +122,38 @@ export interface SportsMoneylineCandidate {
   readonly umaResolutionStatus: string | null;
   readonly fact: SportsFinalFact | null;
   readonly refusal: SportsFinalRefusal | null;
+  /** Source fields as read (events read only), so a refusal can be explained. */
+  readonly observed?: SportsObservedState | null;
+  /** Gamma market `version` ("v1", "v2"); null when absent. */
+  readonly protocolVersion?: string | null;
+}
+
+/** Event-level read failure: no condition, token or result was established. */
+export interface SportsEventUnavailable {
+  readonly kind: "unavailable";
+  readonly sourceId: string;
+  readonly sourceUri: string;
+  readonly eventId: string;
+  readonly observedAtMs: number;
+  readonly refusal:
+    | "event_not_read"
+    | "event_id_duplicate"
+    | "event_not_requested"
+    | "event_read_limit"
+    | "event_markets_empty"
+    | "event_moneyline_unavailable";
+}
+
+export type SportsEventReadObservation =
+  | SportsMoneylineCandidate
+  | SportsEventUnavailable;
+
+export interface SportsObservedState {
+  readonly ended: boolean | null;
+  readonly period: string | null;
+  readonly score: string | null;
+  readonly version: string | null;
+  readonly acceptingOrders: boolean | null;
 }
 
 export interface SportsFinalsRead {
@@ -121,6 +164,29 @@ export interface SportsFinalsRead {
   readonly pageSaturated: boolean;
   readonly finishedEvents: number;
   readonly eventsRead: number;
+}
+
+/** One moneyline game on the unresolved page: the cheap trigger read. */
+export interface MoneylineEventState {
+  readonly eventId: string;
+  readonly eventSlug: string;
+  readonly ended: boolean;
+  readonly live: boolean;
+  readonly sourceLive: boolean | null;
+  readonly sourceEnded: boolean | null;
+  readonly eventStartTime: string | null;
+  readonly marketGameStartTime: string | null;
+  readonly marketEndDate: string | null;
+  readonly eventEndDate: string | null;
+  readonly period: string | null;
+  /** Outcome token ids of the event's moneyline markets (pre-warm input). */
+  readonly tokenIds: readonly string[];
+}
+
+export interface MoneylineEventsRead {
+  readonly events: readonly MoneylineEventState[];
+  readonly marketsReturned: number;
+  readonly pageSaturated: boolean;
 }
 
 export interface ClobBookTop {
@@ -168,6 +234,8 @@ const GammaMarketSchema = z
   .object({
     conditionId: z.string().min(1),
     question: z.string().nullish(),
+    gameStartTime: z.string().nullish(),
+    endDate: z.string().nullish(),
     sportsMarketType: z.string().nullish(),
     outcomes: z.string().nullish(),
     clobTokenIds: z.string().nullish(),
@@ -183,6 +251,8 @@ const GammaMarketSchema = z
       .nullish(),
     umaResolutionStatus: z.string().nullish(),
     umaResolutionStatuses: z.union([z.string(), z.array(z.string())]).nullish(),
+    /** Polymarket protocol version ("v1" UMA, "v2"). */
+    version: z.string().nullish(),
   })
   .passthrough();
 
@@ -193,7 +263,10 @@ const NestedEventSchema = z
     id: idSchema,
     slug: z.string().nullish(),
     ended: z.boolean().nullish(),
+    live: z.boolean().nullish(),
     period: z.string().nullish(),
+    startTime: z.string().nullish(),
+    endDate: z.string().nullish(),
   })
   .passthrough();
 
@@ -311,6 +384,7 @@ function baseOf(market: GammaMarket, eventSlug: string) {
     minOrderShares: num(market.orderMinSize),
     makerFeePerShare: makerFee(market),
     umaResolutionStatus: latestUmaStatus(market),
+    protocolVersion: market.version ?? null,
   };
 }
 
@@ -445,12 +519,25 @@ export function translateSportsFinals(
       if (refusal === null && !sameTeams && !teamLeg) {
         refusal = "not_two_team_moneyline";
       }
+      if (refusal === null && market.version !== "v1" && market.version !== "v2") {
+        refusal = "protocol_unsupported";
+      }
       if (refusal === null && market.closed === true) refusal = "market_closed";
       if (refusal === null && market.acceptingOrders !== true) {
         refusal = "not_accepting_orders";
       }
+      const observed: SportsObservedState = {
+        ended: event.ended ?? null,
+        period: event.period ?? null,
+        score: event.score ?? null,
+        version: market.version ?? null,
+        acceptingOrders: market.acceptingOrders ?? null,
+      };
       if (refusal !== null || winnerName === null || sport === null) {
-        out.push(refusedCandidate(market, eventSlug, refusal ?? "not_final"));
+        out.push({
+          ...refusedCandidate(market, eventSlug, refusal ?? "not_final"),
+          observed,
+        });
         continue;
       }
       const winnerIndex = sameTeams
@@ -465,6 +552,7 @@ export function translateSportsFinals(
         winningTokenId: winnerTokenId,
         losingTokenId: loserTokenId,
         refusal: null,
+        observed,
         fact: {
           sourceId: GAMMA_SPORTS_RESULT_SOURCE_ID,
           sourceUri: `${gammaBaseUrl}/events/slug/${eventSlug}`,
@@ -675,6 +763,131 @@ export class PolymarketSportsResultsClient {
       finishedEvents: finishedIds.length,
       eventsRead: events.length,
     };
+  }
+
+  /**
+   * The trigger read (task.1791071063): one Gamma /markets page of unresolved
+   * moneylines whose endDate (about the start time) is in the window, reduced
+   * to one row per event with its `ended` / `live` flags. No /events call.
+   */
+  async listMoneylineEvents(params: {
+    endDateMin: Date;
+    endDateMax: Date;
+    signal?: AbortSignal;
+  }): Promise<MoneylineEventsRead> {
+    // Pages until a short page, at most MAX_TRIGGER_PAGES: one call when the
+    // window holds fewer than 100 moneylines; saturation is reported, never hidden.
+    const page: z.infer<typeof GammaMoneylinePageSchema> = [];
+    let saturated = false;
+    for (let i = 0; i < MAX_TRIGGER_PAGES; i += 1) {
+      const url = new URL("/markets", this.gammaBaseUrl);
+      url.searchParams.set("sports_market_types", "moneyline");
+      url.searchParams.set("closed", "false");
+      url.searchParams.set("end_date_min", params.endDateMin.toISOString());
+      url.searchParams.set("end_date_max", params.endDateMax.toISOString());
+      url.searchParams.set("limit", String(MONEYLINE_PAGE_LIMIT));
+      url.searchParams.set("offset", String(i * MONEYLINE_PAGE_LIMIT));
+      const chunk = await this.getJson(url, GammaMoneylinePageSchema, params.signal);
+      page.push(...chunk);
+      saturated = chunk.length >= MONEYLINE_PAGE_LIMIT;
+      if (!saturated) break;
+    }
+    const byId = new Map<string, MoneylineEventState>();
+    for (const market of page) {
+      if (market.sportsMarketType !== "moneyline") continue;
+      const event = market.events?.[0];
+      if (!event) continue;
+      const tokens = strings(market.clobTokenIds).filter(
+        (t): t is string => t !== null
+      );
+      const prior = byId.get(event.id);
+      byId.set(event.id, {
+        eventId: event.id,
+        eventSlug: event.slug ?? "",
+        ended: event.ended === true,
+        live: event.live === true,
+        sourceLive: event.live ?? null,
+        sourceEnded: event.ended ?? null,
+        eventStartTime: event.startTime ?? null,
+        marketGameStartTime: market.gameStartTime ?? null,
+        marketEndDate: market.endDate ?? null,
+        eventEndDate: event.endDate ?? null,
+        period: event.period ?? null,
+        tokenIds: [...new Set([...(prior?.tokenIds ?? []), ...tokens])],
+      });
+    }
+    return {
+      events: [...byId.values()],
+      marketsReturned: page.length,
+      pageSaturated: saturated,
+    };
+  }
+
+  /**
+   * One bounded Gamma /events read for at most MAX_FINISHED_EVENTS ids,
+   * translated to moneyline candidates (official-final fact or refusal).
+   * Closed markets are included, so an owned bid's market is seen closing.
+   * Missing, duplicate, unrequested and over-limit event IDs remain explicit
+   * unavailable observations, without fabricated market/result identities.
+   */
+  async readSportsEvents(params: {
+    eventIds: readonly string[];
+    observedAtMs: () => number;
+    signal?: AbortSignal;
+  }): Promise<SportsEventReadObservation[]> {
+    const requestedIds = [...new Set(params.eventIds)];
+    const ids = requestedIds.slice(0, MAX_FINISHED_EVENTS);
+    if (ids.length === 0) return [];
+    const url = new URL("/events", this.gammaBaseUrl);
+    for (const id of ids) url.searchParams.append("id", id);
+    url.searchParams.set("limit", String(ids.length));
+    const events = await this.getJson(
+      url,
+      GammaEventsReplySchema,
+      params.signal,
+    );
+    const observedAtMs = params.observedAtMs();
+    const byId = new Map<string, GammaEvent[]>();
+    for (const event of events) {
+      byId.set(event.id, [...(byId.get(event.id) ?? []), event]);
+    }
+    const unavailable = (
+      eventId: string,
+      refusal: SportsEventUnavailable["refusal"],
+    ): SportsEventUnavailable => ({
+      kind: "unavailable",
+      sourceId: GAMMA_SPORTS_RESULT_SOURCE_ID,
+      sourceUri: url.toString(),
+      eventId,
+      observedAtMs,
+      refusal,
+    });
+    const out: SportsEventReadObservation[] = [];
+    for (const id of ids) {
+      const replies = byId.get(id) ?? [];
+      if (replies.length !== 1) {
+        out.push(
+          unavailable(
+            id,
+            replies.length === 0 ? "event_not_read" : "event_id_duplicate",
+          ),
+        );
+      } else {
+        const candidates = translateSportsFinals(replies, observedAtMs, this.gammaBaseUrl);
+        if (candidates.length === 0) {
+          out.push(unavailable(id, replies[0]?.markets.length === 0
+            ? "event_markets_empty" : "event_moneyline_unavailable"));
+        } else out.push(...candidates);
+      }
+    }
+    const readIds = new Set(ids);
+    for (const id of byId.keys()) {
+      if (!readIds.has(id)) out.push(unavailable(id, "event_not_requested"));
+    }
+    for (const id of requestedIds.slice(MAX_FINISHED_EVENTS)) {
+      out.push(unavailable(id, "event_read_limit"));
+    }
+    return out;
   }
 
   /**

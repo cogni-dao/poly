@@ -83,6 +83,8 @@ import {
   type UpdateStatusInput,
 } from "./order-ledger.types";
 
+import { finalCancellationObservation, ledgerFinalCancellationUsdc } from "./ledger-lifecycle";
+
 /**
  * bug.5023 — `snapshotState.cidRows` (the COID/fill_id dedup arrays) is
  * bounded to fills `created_at` within this many days. Anything older is
@@ -263,13 +265,13 @@ export function monotonicLedgerStatus(
 
 const nonTerminalPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} NOT IN ('closed','redeemed','loser','dust','abandoned'))`;
 const activeRestingPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved','open','closing'))`;
-const notPositionTerminal = sql`${nonTerminalPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
+const notPositionTerminal = nonTerminalPositionLifecycle;
 const activeRestingPosition = sql`${activeRestingPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
 // One reservation amount for the planning read AND the advisory-locked insert.
 // Legacy status/error labels and local cancellation acknowledgements are not
 // evidence that a request never executed. Only authenticated proof releases it.
 const intendedReservation = sql`CASE
-  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric >= 0
+  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric > 0
     THEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric
   ELSE ('invalid_intent_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
 const acceptedReservation = sql`CASE
@@ -281,10 +283,14 @@ const nonExecutionProven = sql`(
   AND COALESCE(${polyCopyTradeFills.shares}, 0) <= 0
   AND ${polyCopyTradeFills.status} IN ('pending','error','canceled')
   AND ${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source'
-    IN ('executor_authorize_denied','pre_dispatch_retirement')
+    IN ('executor_authorize_denied','pre_dispatch_retirement','venue_explicit_rejection')
   AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'observed_at', '') IS NOT NULL
   AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'reason', '') IS NOT NULL
 )`;
+const finalCancellationCost = sql`CASE
+  WHEN ${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+    THEN (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric
+  ELSE NULL END`;
 const finalCancellationProven = sql`(
   ${polyCopyTradeFills.orderId} IS NOT NULL
   AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_get_order'
@@ -294,20 +300,29 @@ const finalCancellationProven = sql`(
     IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt')
   AND (
     (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'explicit_zero_size_matched'
-      AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric = 0)
+      AND ${finalCancellationCost} = 0)
     OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_associated_trades'
-      AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric > 0)
+      AND ${finalCancellationCost} > 0)
     OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'
       AND ${polyCopyTradeFills.mode} = 'paper')
   )
   AND NULLIF(${polyCopyTradeFills.attributes}->'final_order_observation'->>'observed_at', '') IS NOT NULL
-  AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric >= 0
-  AND (COALESCE(${polyCopyTradeFills.shares}, 0) <= 0 OR ${acceptedReservation} > 0)
+  AND ${finalCancellationCost} >= ${acceptedReservation}
+  AND (COALESCE(${polyCopyTradeFills.shares}, 0) <= 0 OR (${acceptedReservation} > 0
+    AND ${finalCancellationCost} > 0))
+)`;
+// These are order predicates: a holding close cannot settle an order.
+const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AND (
+  ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
+  OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
 )`;
 const reservedIntentUsdc = sql<string>`CASE
   WHEN ${nonExecutionProven} THEN 0
+  WHEN ${unresolvedOrder} THEN GREATEST(${intendedReservation}, ${acceptedReservation})
+  WHEN NOT (${notPositionTerminal}) THEN 0
   WHEN ${polyCopyTradeFills.status} = 'canceled' AND ${finalCancellationProven}
-    THEN GREATEST(${acceptedReservation}, (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric)
+    THEN GREATEST(${acceptedReservation}, ${finalCancellationCost})
+  WHEN ${polyCopyTradeFills.status} = 'filled' AND ${acceptedReservation} > 0 THEN ${acceptedReservation}
   ELSE GREATEST(${intendedReservation}, ${acceptedReservation})
 END`;
 const reconcileAttemptAt = sql`GREATEST(${polyCopyTradeFills.updatedAt}, COALESCE(${polyCopyTradeFills.syncedAt}, ${polyCopyTradeFills.createdAt}))`;
@@ -596,7 +611,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
                 "filled",
                 "partial",
               ]),
-							activeRestingPosition,
+							sql`(${unresolvedOrder} OR ${activeRestingPosition})`,
 						),
           )
           .groupBy(
@@ -649,7 +664,6 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.billingAccountId, billing_account_id),
             eq(polyCopyTradeFills.marketId, market_id),
             sql`${polyCopyTradeFills.attributes}->>'token_id' = ${token_id}`,
-						nonTerminalPositionLifecycle,
 					),
         );
 			const total = Number(rows[0]?.sum ?? 0);
@@ -704,8 +718,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.targetId, args.target_id),
             eq(polyCopyTradeFills.marketId, args.market_id),
             sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
-            activeRestingPosition,
-						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
+            unresolvedOrder,
 					),
         )
         .limit(1);
@@ -733,12 +746,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     marketId: string,
   ): Promise<MarketExposureRow[]> {
     const executedUsdc = sql<string>`COALESCE(SUM(CASE
+      WHEN NOT (${notPositionTerminal}) THEN 0
       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
         THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
       ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
     END), 0)`;
-    const executedShares = sql<string>`COALESCE(SUM(COALESCE(${polyCopyTradeFills.shares}, 0)), 0)`;
-    const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${polyCopyTradeFills.status} IN ('pending','open','partial'))`;
+    const executedShares = sql<string>`COALESCE(SUM(CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares}, 0) ELSE 0 END), 0)`;
+    const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${unresolvedOrder})`;
     const tokenId = sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`;
     const rows: Array<{
       targetId: string;
@@ -761,7 +775,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         and(
           eq(polyCopyTradeFills.billingAccountId, billingAccountId),
           eq(polyCopyTradeFills.marketId, marketId),
-          notPositionTerminal,
+          sql`(${notPositionTerminal} OR ${unresolvedOrder})`,
         ),
       )
       .groupBy(
@@ -827,8 +841,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.targetId, args.target_id),
             eq(polyCopyTradeFills.marketId, args.market_id),
             args.token_id === undefined ? undefined : sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
-            activeRestingPosition,
-						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
+            unresolvedOrder,
 					),
         );
     } catch (err: unknown) {
@@ -1096,7 +1109,6 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
                 ),
                 eq(polyCopyTradeFills.marketId, input.intent.market_id),
                 sql`${polyCopyTradeFills.attributes}->>'token_id' = ${lockToken}`,
-								nonTerminalPositionLifecycle,
 							),
             );
           const currentIntent = Number(rows[0]?.sum ?? 0);
@@ -1307,6 +1319,32 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     );
   }
 
+  /** A terminal write must save this cumulative fill or match the saved fill. */
+  function terminalFillAccountingAccepted(
+    current: { shares: string | null; attributes: unknown },
+    observation: {
+      filled_size_usdc?: number | undefined;
+      total_shares?: number | undefined;
+      fill_price?: number | undefined;
+    },
+    accepted: ReturnType<typeof acceptedFillAccounting>,
+  ): boolean {
+    const cost = observation.filled_size_usdc;
+    const shares = observation.total_shares;
+    const price = observation.fill_price;
+    if (
+      typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0 ||
+      typeof shares !== "number" || !Number.isFinite(shares) || shares <= 0 ||
+      typeof price !== "number" || !Number.isFinite(price) || price <= 0 ||
+      Math.abs(shares * price - cost) > Math.max(0.000001, cost * 0.000001)
+    ) return false;
+    if (accepted !== null) return true;
+    const attributes = current.attributes && typeof current.attributes === "object"
+      ? current.attributes as Record<string, unknown> : {};
+    return Number(current.shares) === shares &&
+      Number(attributes.filled_size_usdc) === cost;
+  }
+
   function acceptedFillAccounting(
     current: {
       mode?: string;
@@ -1388,6 +1426,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
   async function markReceiptOnDb(db: AnyDb, params: {
     client_order_id: string;
     receipt: import("@cogni/poly-market-provider").OrderReceipt;
+    observation?: "venue_get_order";
   }, predicate: import("drizzle-orm").SQL, requireVisible = false): Promise<void> {
       const status: LedgerRow["status"] = mapReceiptStatus(
 				params.receipt.status,
@@ -1403,6 +1442,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         );
         const [current] = await tx
           .select({
+            orderId: polyCopyTradeFills.orderId,
             mode: polyCopyTradeFills.mode,
             price: polyCopyTradeFills.price,
             shares: polyCopyTradeFills.shares,
@@ -1414,8 +1454,30 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           .where(predicate)
           .limit(1);
         if (!current) {
-          if (requireVisible) throw new Error("ledger_receipt_not_found");
+          if (requireVisible || params.observation === "venue_get_order") throw new Error("ledger_receipt_not_found");
           return;
+        }
+        if (current.orderId &&
+            current.orderId !== params.receipt.order_id) {
+          throw new Error("ledger_receipt_order_identity_mismatch");
+        }
+        const finalObservation = params.observation === "venue_get_order"
+          ? finalCancellationObservation(
+              { mode: current.mode, order_id: current.orderId ?? params.receipt.order_id },
+              params.receipt, new Date().toISOString())
+          : undefined;
+        const finalSharesRegress = Number(params.receipt.total_shares ?? 0) < Number(current.shares ?? 0);
+        const acceptFinal = finalObservation !== undefined && !finalSharesRegress &&
+          !regressesVerifiedCost(current, finalObservation.filled_size_usdc) &&
+          !(finalObservation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0);
+        if (params.observation === "venue_get_order" && status === "canceled" && !acceptFinal)
+          throw new Error("ledger_final_accounting_unconfirmed");
+        if (params.observation === "venue_get_order" && status === "filled") {
+          const execution = finalCancellationObservation(
+            {mode: current.mode, order_id: current.orderId ?? params.receipt.order_id},
+            {...params.receipt, status: "canceled"}, new Date().toISOString());
+          if (!execution || execution.filled_size_usdc <= 0 || finalSharesRegress || regressesVerifiedCost(current, execution.filled_size_usdc))
+            throw new Error("ledger_final_accounting_unconfirmed");
         }
         const nextStatus = monotonicLedgerStatus(current.status, status);
         const positionLifecycle = lifecycleFromOrderUpdate(
@@ -1441,8 +1503,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               ? { realized_fill_source: "paper_order_receipt" as const }
               : {}),
         });
+        if (status === "filled" && !terminalFillAccountingAccepted(current, params.receipt, fill))
+          throw new Error("ledger_final_accounting_unconfirmed");
         const attributesPatch = {
           submitted_at: params.receipt.submitted_at,
+          ...(acceptFinal ? { final_order_observation: finalObservation } : {}),
           ...(fill?.attributes ?? {}),
         };
         await tx
@@ -1633,10 +1698,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         .from(polyCopyTradeFills)
         .where(
           and(
-						sql`(${polyCopyTradeFills.status} IN ('pending','open','partial','error')
-              OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false)))`,
-						nonTerminalPositionLifecycle,
-						sql`NOT COALESCE(${nonExecutionProven}, false)`,
+						unresolvedOrder,
 						sql`${reconcileAttemptAt} < now() - make_interval(secs => ${olderThanMs} / 1000.0)`,
 					),
         )
@@ -1669,6 +1731,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         );
         const [current] = await tx
           .select({
+            orderId: polyCopyTradeFills.orderId,
             mode: polyCopyTradeFills.mode,
             price: polyCopyTradeFills.price,
             shares: polyCopyTradeFills.shares,
@@ -1679,27 +1742,31 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           .from(polyCopyTradeFills)
           .where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id))
           .limit(1);
-        if (!current) return;
+        if (!current) throw new Error("ledger_receipt_not_found");
+        if (current.orderId && input.order_id !== undefined && input.order_id !== current.orderId)
+          throw new Error("ledger_receipt_order_identity_mismatch");
         const nextStatus = monotonicLedgerStatus(current.status, input.status);
         const positionLifecycle = lifecycleFromOrderUpdate(
           nextStatus,
 					input.filled_size_usdc,
         );
         const fill = acceptedFillAccounting(current, input);
-				if (
-					regressesVerifiedCost(
-						current,
-						input.final_order_observation?.filled_size_usdc,
-					) ||
-					(input.final_order_observation?.filled_size_usdc === 0 &&
-					Number(current.shares ?? 0) > 0 &&
-					Number(
-						(current.attributes as Record<string, unknown> | null)
-							?.filled_size_usdc ?? 0,
-						) <= 0)
-				) {
-					delete patch.final_order_observation;
-				}
+        if (input.status === "filled" && !terminalFillAccountingAccepted(current, input, fill))
+          throw new Error("ledger_final_accounting_unconfirmed");
+        if (input.final_order_observation !== undefined) {
+          const observation = input.final_order_observation;
+          const finalCost = ledgerFinalCancellationUsdc({
+            mode: current.mode as LedgerMode, order_id: current.orderId,
+            status: nextStatus, attributes: {...(current.attributes as Record<string, unknown>),
+              ...(fill?.attributes ?? {}), final_order_observation: observation},
+            executed_shares: Number(fill?.columns.shares ?? current.shares ?? 0),
+          });
+          if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill))
+            throw new Error("ledger_final_accounting_unconfirmed");
+          if (finalCost === null || regressesVerifiedCost(current, observation.filled_size_usdc) ||
+              (observation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0))
+            throw new Error("ledger_final_accounting_unconfirmed");
+        }
 
         const attributesPatch = { ...patch, ...(fill?.attributes ?? {}) };
         await tx
@@ -1897,7 +1964,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           and(
             inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
             sql`COALESCE(${polyCopyTradeFills.attributes}->>'position_gap_version', '') <> '3'`,
-            activeRestingPosition,
+            // task.1791071063: late-settle bids rest until their market closes;
+            // the late-settle runtime owns their cancel, not the 2-minute TTL.
+            sql`${polyCopyTradeFills.algorithmId} IS DISTINCT FROM 'poly.late-settle'`,
+            unresolvedOrder,
             lt(
               polyCopyTradeFills.createdAt,
 							sql`now() - make_interval(mins => ${args.max_age_minutes})`,
