@@ -797,8 +797,14 @@ export const polyAccountRecentAttemptsOperation = {
  *               heavier leg's VWAP
  * SAVED_FACTS_ONLY — the spine is `poly_copy_trade_fills` (realized `price`,
  * `shares`, `fees_usdc`), filtered to `algorithm_id =
- * 'poly.market-maker.two-sided'`. Fees live only in the ledger; the public
- * Data API has none.
+ * 'poly.market-maker.two-sided'`. A row counts by its realized shares, not its
+ * status: a partly filled resting order is `open` and still holds shares.
+ * FEES_UNKNOWN_IS_NULL — live CLOB order responses carry no fee, so live rows
+ * hold `fees_usdc` NULL and this read reports `fees_usdc: null` with a
+ * `fills_missing_fees` count. Proof of "0 fees" comes from CLOB trades, not
+ * from this read.
+ * ORDER_TIMES — ledger `observed_at` on a maker row is the quote's placement
+ * time; `since`/`until`, `first_order` and `last_order` are order times.
  */
 export const POLY_MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
 export const POLY_MARKET_MAKER_PAIRS_DEFAULT_LIMIT = 50;
@@ -812,9 +818,10 @@ export const PolyAccountMarketMakerPairsQuerySchema = z
       .string()
       .regex(/^0x[0-9a-fA-F]{64}$/)
       .optional(),
+    /** Window start on order time. Defaults to 7 days before the read. */
     since: OptionalIsoTimestampSchema,
     until: OptionalIsoTimestampSchema,
-    /** Most recent conditions returned, by last fill. */
+    /** Most recent conditions returned, by last order. */
     limit: z.coerce
       .number()
       .int()
@@ -841,8 +848,8 @@ export const PolyMarketMakerLegSchema = z.object({
   cost: z.number().nonnegative(),
   /** `cost / shares`; `null` when the leg holds no shares. */
   vwap: z.number().nullable(),
-  /** Σ fees the ledger recorded. Rows with no recorded fee are counted below, never as 0. */
-  fees_usdc: z.number().nonnegative(),
+  /** Σ recorded fees; `null` when any row of the leg has no recorded fee. */
+  fees_usdc: z.number().nonnegative().nullable(),
   fills_missing_fees: z.number().int().nonnegative(),
 });
 export type PolyMarketMakerLeg = z.infer<typeof PolyMarketMakerLegSchema>;
@@ -850,8 +857,9 @@ export type PolyMarketMakerLeg = z.infer<typeof PolyMarketMakerLegSchema>;
 export const PolyMarketMakerConditionPairsSchema = z.object({
   condition_id: z.string().min(1),
   market_id: z.string().min(1),
-  first_fill: IsoTimestampSchema,
-  last_fill: IsoTimestampSchema,
+  /** Earliest and latest order time (ledger `observed_at`) among counted rows. */
+  first_order: IsoTimestampSchema,
+  last_order: IsoTimestampSchema,
   /** Heavier leg first. */
   legs: z.array(PolyMarketMakerLegSchema),
   pairs: z.number().nonnegative(),
@@ -864,7 +872,8 @@ export const PolyMarketMakerConditionPairsSchema = z.object({
   unmatched_cost: z.number().nonnegative(),
   /** `unmatched_cost / total_cost`; `null` when nothing was spent. */
   unmatched_share_of_cost: z.number().nullable(),
-  fees_usdc: z.number().nonnegative(),
+  /** `null` when either leg's fees are unknown. */
+  fees_usdc: z.number().nonnegative().nullable(),
   fills_missing_fees: z.number().int().nonnegative(),
   /** Σ leg cost, before fees. */
   total_cost: z.number().nonnegative(),
@@ -886,7 +895,8 @@ export const PolyMarketMakerPairsSummarySchema = z.object({
   total_cost: z.number().nonnegative(),
   unmatched_cost: z.number().nonnegative(),
   unmatched_share_of_cost: z.number().nullable(),
-  fees_usdc: z.number().nonnegative(),
+  /** `null` when any condition's fees are unknown. */
+  fees_usdc: z.number().nonnegative().nullable(),
   fills_missing_fees: z.number().int().nonnegative(),
 });
 export type PolyMarketMakerPairsSummary = z.infer<
@@ -897,10 +907,11 @@ export const PolyAccountMarketMakerPairsResponseSchema = z.object({
   billing_account_id: z.string().uuid(),
   algorithm_id: z.literal(POLY_MARKET_MAKER_ALGORITHM_ID),
   condition_id: z.string().nullable(),
-  since: IsoTimestampSchema.nullable(),
+  /** The window start applied: the caller's, else 7 days before the read. */
+  since: IsoTimestampSchema,
   until: IsoTimestampSchema.nullable(),
   limit: z.number().int().positive(),
-  /** Newest first by first fill. */
+  /** Newest first by first order. */
   conditions: z.array(PolyMarketMakerConditionPairsSchema),
   /** Covers the returned conditions only; narrow the window when truncated. */
   summary: PolyMarketMakerPairsSummarySchema,

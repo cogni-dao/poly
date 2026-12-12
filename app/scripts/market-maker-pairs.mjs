@@ -13,8 +13,9 @@
  * The pass rule on a window: median pair cost ≤ 0.985, unmatched cost < 20% of total.
  *
  * This is the evidence oracle for the in-repo SQL read that slice 2 adds over the
- * order ledger (fees live only in the ledger; the Data API has no fee field). It is
- * read-only and public: no key, no wallet, no order.
+ * order ledger. Neither reports fees: the Data API has no fee field, and live CLOB
+ * order responses carry none, so live ledger rows hold fees_usdc NULL. Prove "0 fees"
+ * from CLOB trades. It is read-only and public: no key, no wallet, no order.
  *
  * Usage (repo root):
  *   node app/scripts/market-maker-pairs.mjs <wallet> [--condition 0x…] [--since <unix s | ISO>] [--json]

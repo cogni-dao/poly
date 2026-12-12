@@ -22,8 +22,13 @@
  *       total_cost      = heavy.cost + light.cost (fees excluded)
  *       median          = sorted pair costs [floor(n / 2)] (upper median)
  *     Definitions are owned by hub atom market-maker-pricing-engine §Calibration.
- *   - FEES_UNKNOWN_IS_NOT_ZERO: a fill whose ledger `fees_usdc` is NULL counts
- *     in `fills_missing_fees`; it never adds 0 to `fees_usdc` silently.
+ *   - FEES_UNKNOWN_IS_NULL: a fill whose ledger `fees_usdc` is NULL makes its
+ *     leg's, its condition's and the summary's `fees_usdc` null and counts in
+ *     `fills_missing_fees`. Unknown is never 0 (NO_FABRICATED_VALUES). Live
+ *     CLOB responses carry no fee, so live legs read null; "0 fees" is proven
+ *     from CLOB trades, not here.
+ *   - ORDER_TIMES: `first_order`/`last_order` are ledger `observed_at` values,
+ *     which for maker rows are quote placement times, not trade times.
  *   - DETERMINISTIC: legs and conditions get a total order (token id and
  *     condition id break ties), so one input yields one output.
  * Side-effects: none
@@ -38,7 +43,11 @@ import type {
   PolyMarketMakerPairsSummary,
 } from "@cogni/poly-node-contracts";
 
-/** One ledger row with realized fill facts. `fees` is null when the venue did not report it. */
+/**
+ * One ledger row with realized fill facts. `condition_id` is the bare,
+ * lower-case grouping key the SQL read uses. `fees` is null when the venue did
+ * not report it.
+ */
 export type MarketMakerLedgerFill = {
   readonly condition_id: string;
   readonly market_id: string;
@@ -60,11 +69,11 @@ export type MarketMakerLegAggregate = {
   readonly shares: number;
   /** Σ price × shares. */
   readonly cost: number;
-  /** Σ known fees. */
-  readonly fees_usdc: number;
+  /** Σ fees; null when any fill of the leg has no recorded fee. */
+  readonly fees_usdc: number | null;
   readonly fills_missing_fees: number;
-  readonly first_fill: string;
-  readonly last_fill: string;
+  readonly first_order: string;
+  readonly last_order: string;
 };
 
 export type MarketMakerPairAccounting = {
@@ -83,7 +92,12 @@ const EMPTY_LEG: PolyMarketMakerLeg = {
   fills_missing_fees: 0,
 };
 
-/** The JS twin of the SQL `GROUP BY market, token`: one aggregate per leg. */
+/** Sum two fee amounts; unknown (null) on either side stays unknown. */
+function addKnown(a: number | null, b: number | null): number | null {
+  return a === null || b === null ? null : a + b;
+}
+
+/** The JS twin of the SQL `GROUP BY condition, token`: one aggregate per leg. */
 export function legsFromFills(
   fills: readonly MarketMakerLedgerFill[],
 ): MarketMakerLegAggregate[] {
@@ -99,16 +113,16 @@ export function legsFromFills(
       fills: (prior?.fills ?? 0) + 1,
       shares: (prior?.shares ?? 0) + fill.shares,
       cost: (prior?.cost ?? 0) + fill.price * fill.shares,
-      fees_usdc: (prior?.fees_usdc ?? 0) + (fill.fees ?? 0),
+      fees_usdc: addKnown(prior === undefined ? 0 : prior.fees_usdc, fill.fees),
       fills_missing_fees:
         (prior?.fills_missing_fees ?? 0) + (fill.fees === null ? 1 : 0),
-      first_fill:
-        prior && prior.first_fill < fill.observed_at
-          ? prior.first_fill
+      first_order:
+        prior && prior.first_order < fill.observed_at
+          ? prior.first_order
           : fill.observed_at,
-      last_fill:
-        prior && prior.last_fill > fill.observed_at
-          ? prior.last_fill
+      last_order:
+        prior && prior.last_order > fill.observed_at
+          ? prior.last_order
           : fill.observed_at,
     });
   }
@@ -166,13 +180,13 @@ export function pairAccounting(
     conditions.push({
       condition_id: conditionId,
       market_id: aggregates[0]?.market_id ?? conditionId,
-      first_fill: aggregates.reduce(
-        (min, leg) => (leg.first_fill < min ? leg.first_fill : min),
-        aggregates[0]?.first_fill ?? "",
+      first_order: aggregates.reduce(
+        (min, leg) => (leg.first_order < min ? leg.first_order : min),
+        aggregates[0]?.first_order ?? "",
       ),
-      last_fill: aggregates.reduce(
-        (max, leg) => (leg.last_fill > max ? leg.last_fill : max),
-        aggregates[0]?.last_fill ?? "",
+      last_order: aggregates.reduce(
+        (max, leg) => (leg.last_order > max ? leg.last_order : max),
+        aggregates[0]?.last_order ?? "",
       ),
       legs,
       pairs,
@@ -181,15 +195,15 @@ export function pairAccounting(
       unmatched_shares: unmatchedShares,
       unmatched_cost: unmatchedCost,
       unmatched_share_of_cost: totalCost > 0 ? unmatchedCost / totalCost : null,
-      fees_usdc: heavy.fees_usdc + light.fees_usdc,
+      fees_usdc: addKnown(heavy.fees_usdc, light.fees_usdc),
       fills_missing_fees: heavy.fills_missing_fees + light.fills_missing_fees,
       total_cost: totalCost,
     });
   }
-  // Newest first by first fill, as the oracle sorts; condition id breaks ties.
+  // Newest first by first order, as the oracle sorts by first fill; condition id breaks ties.
   conditions.sort((a, b) =>
-    a.first_fill !== b.first_fill
-      ? a.first_fill < b.first_fill
+    a.first_order !== b.first_order
+      ? a.first_order < b.first_order
         ? 1
         : -1
       : a.condition_id < b.condition_id
@@ -223,7 +237,10 @@ export function pairAccounting(
       total_cost: totalCost,
       unmatched_cost: unmatchedCost,
       unmatched_share_of_cost: totalCost > 0 ? unmatchedCost / totalCost : null,
-      fees_usdc: conditions.reduce((sum, row) => sum + row.fees_usdc, 0),
+      fees_usdc: conditions.reduce<number | null>(
+        (sum, row) => addKnown(sum, row.fees_usdc),
+        0,
+      ),
       fills_missing_fees: conditions.reduce(
         (sum, row) => sum + row.fills_missing_fees,
         0,

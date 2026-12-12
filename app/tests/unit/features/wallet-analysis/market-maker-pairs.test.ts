@@ -17,8 +17,9 @@ import {
 } from "@/features/wallet-analysis/server/market-maker-pairs";
 import {
   composeMarketMakerLegs,
-  conditionIdOfMarket,
+  DEFAULT_WINDOW_DAYS,
   marketMakerPairLegsSelect,
+  marketMakerPairsWindow,
   type RawMarketMakerLegRow,
 } from "@/features/wallet-analysis/server/market-maker-pairs-read";
 
@@ -101,7 +102,7 @@ function expectOracleParity(fills: readonly MarketMakerLedgerFill[]) {
 }
 
 describe("pairAccounting (oracle parity on boundary cases)", () => {
-  it("zero fills: no conditions, null median and shares, zero totals", () => {
+  it("zero fills: no conditions, null median and shares, zero totals and fees", () => {
     const r = expectOracleParity([]);
     expect(r.conditions).toEqual([]);
     expect(r.summary).toMatchObject({
@@ -193,40 +194,68 @@ describe("pairAccounting (oracle parity on boundary cases)", () => {
     expect(r.summary.fills).toBe(4);
   });
 
-  it("fees: sums recorded fees and counts unrecorded ones instead of adding 0", () => {
+  it("fees: an unrecorded fee makes the leg, condition and summary fees null, never 0", () => {
     const r = pairAccountingFromFills([
       fill(COND_A, "tA", 0.48, 5, "2026-12-11T01:00:00.000Z", 0.01),
       fill(COND_A, "tB", 0.5, 5, "2026-12-11T01:00:00.000Z", null),
+      fill(COND_B, "tC", 0.48, 5, "2026-12-11T02:00:00.000Z", 0),
+      fill(COND_B, "tD", 0.5, 5, "2026-12-11T02:00:00.000Z", 0.02),
     ]);
-    expect(r.conditions[0]?.fees_usdc).toBeCloseTo(0.01, 12);
-    expect(r.conditions[0]?.fills_missing_fees).toBe(1);
+    const a = r.conditions.find((row) => row.condition_id === COND_A);
+    const b = r.conditions.find((row) => row.condition_id === COND_B);
+    expect(a?.legs.find((leg) => leg.token_id === "tA")?.fees_usdc).toBeCloseTo(
+      0.01,
+      12,
+    );
+    expect(a?.legs.find((leg) => leg.token_id === "tB")?.fees_usdc).toBeNull();
+    expect(a?.fees_usdc).toBeNull();
+    expect(a?.fills_missing_fees).toBe(1);
+    // A condition with every fee recorded still sums, including a real 0.
+    expect(b?.fees_usdc).toBeCloseTo(0.02, 12);
+    expect(b?.fills_missing_fees).toBe(0);
+    expect(r.summary.fees_usdc).toBeNull();
     expect(r.summary.fills_missing_fees).toBe(1);
     // Fees never enter pair cost or total cost (oracle parity).
-    expect(r.conditions[0]?.total_cost).toBeCloseTo(4.9, 12);
+    expect(a?.total_cost).toBeCloseTo(4.9, 12);
+  });
+
+  it("fees: every fee recorded sums at every level", () => {
+    const r = pairAccountingFromFills([
+      fill(COND_A, "tA", 0.48, 5, "2026-12-11T01:00:00.000Z", 0),
+      fill(COND_A, "tB", 0.5, 5, "2026-12-11T01:00:00.000Z", 0),
+    ]);
+    expect(r.conditions[0]?.fees_usdc).toBe(0);
+    expect(r.summary.fees_usdc).toBe(0);
+    expect(r.summary.fills_missing_fees).toBe(0);
   });
 });
 
 describe("composeMarketMakerLegs", () => {
-  const raw = (marketId: string, token: string): RawMarketMakerLegRow => ({
-    market_id: marketId,
+  const raw = (
+    condition: string,
+    token: string,
+    fees: string | null = "0",
+  ): RawMarketMakerLegRow => ({
+    condition_id: condition,
+    market_id: market(condition),
     token_id: token,
     outcome: "Yes",
     fills: "2",
     shares: "10.00000000",
     cost: "4.80000000",
-    fees_usdc: "0",
-    fills_missing_fees: 0,
-    first_fill: "2026-12-11T01:00:00.000Z",
-    last_fill: new Date("2026-12-11T01:05:00.000Z"),
+    fees_usdc: fees,
+    fills_missing_fees: fees === null ? 2 : 0,
+    first_order: "2026-12-11T01:00:00.000Z",
+    last_order: new Date("2026-12-11T01:05:00.000Z"),
   });
 
   it("keeps `limit` conditions, drops the probe, and flags truncation", () => {
     const { legs, truncated } = composeMarketMakerLegs(
       [
-        raw(market(COND_B), "tC"),
-        raw(market(COND_B), "tD"),
-        raw(market(COND_A), "tA"),
-        raw(market(COND_A), "tB"),
+        raw(COND_B, "tC"),
+        raw(COND_B, "tD", null),
+        raw(COND_A, "tA"),
+        raw(COND_A, "tB"),
       ],
       1,
     );
@@ -237,19 +266,39 @@ describe("composeMarketMakerLegs", () => {
       fills: 2,
       shares: 10,
       cost: 4.8,
-      last_fill: "2026-12-11T01:05:00.000Z",
+      fees_usdc: 0,
+      last_order: "2026-12-11T01:05:00.000Z",
     });
+    expect(legs[1]).toMatchObject({ fees_usdc: null, fills_missing_fees: 2 });
   });
 
   it("is not truncated when every condition fits", () => {
     expect(
-      composeMarketMakerLegs([raw(market(COND_A), "tA")], 1).truncated,
+      composeMarketMakerLegs([raw(COND_A, "tA")], 1).truncated,
     ).toBe(false);
   });
+});
 
-  it("strips the market prefix and keeps a bare condition id", () => {
-    expect(conditionIdOfMarket(market(COND_A))).toBe(COND_A);
-    expect(conditionIdOfMarket(COND_A)).toBe(COND_A);
+describe("marketMakerPairsWindow", () => {
+  const now = new Date("2026-12-12T00:00:00.000Z");
+
+  it(`defaults since to ${DEFAULT_WINDOW_DAYS} days before the read`, () => {
+    expect(marketMakerPairsWindow({}, now)).toEqual({
+      since: "2026-12-05T00:00:00.000Z",
+      until: undefined,
+    });
+  });
+
+  it("keeps the caller's window", () => {
+    expect(
+      marketMakerPairsWindow(
+        { since: "2026-12-01T00:00:00.000Z", until: "2026-12-02T00:00:00.000Z" },
+        now,
+      ),
+    ).toEqual({
+      since: "2026-12-01T00:00:00.000Z",
+      until: "2026-12-02T00:00:00.000Z",
+    });
   });
 });
 
@@ -257,12 +306,12 @@ describe("marketMakerPairLegsSelect", () => {
   const dialect = new PgDialect();
   const ACCOUNT = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
 
-  it("filters account, algorithm, realized BUY fills, and bounds by condition count", () => {
+  it("filters account, algorithm, realized BUY shares (any status), and bounds by condition count", () => {
     const { sql: text, params } = dialect.sqlToQuery(
       marketMakerPairLegsSelect({
         accountId: ACCOUNT,
         conditionId: undefined,
-        since: undefined,
+        since: "2026-12-05T00:00:00.000Z",
         until: undefined,
         limit: 50,
       }),
@@ -270,18 +319,30 @@ describe("marketMakerPairLegsSelect", () => {
     expect(text).toContain('"poly_copy_trade_fills"."billing_account_id" = $1');
     expect(params[0]).toBe(ACCOUNT);
     expect(params).toContain("poly.market-maker.two-sided");
-    expect(params).toEqual(
-      expect.arrayContaining(["filled", "partial", "canceled"]),
-    );
+    // Realized shares decide, not status: an `open` row can hold a partial fill.
+    expect(text).not.toContain('"poly_copy_trade_fills"."status"');
     expect(text).toContain('"poly_copy_trade_fills"."shares" > 0');
     expect(text).toContain('"poly_copy_trade_fills"."price" IS NOT NULL');
     expect(text).toContain("->>'side' = 'BUY'");
-    expect(text).toMatch(/GROUP BY "poly_copy_trade_fills"\."market_id"/);
-    expect(text).toContain("sum(\"poly_copy_trade_fills\".\"price\" * \"poly_copy_trade_fills\".\"shares\")");
+    // One grouping key: the bare, lower-case condition id.
+    expect(text).toContain(
+      "regexp_replace(lower(\"poly_copy_trade_fills\".\"market_id\"), '^prediction-market:polymarket:', '') AS condition_id",
+    );
+    expect(text).toContain("GROUP BY 1,");
+    expect(text).toContain(
+      'sum("poly_copy_trade_fills"."price" * "poly_copy_trade_fills"."shares")',
+    );
+    // Unknown fees stay unknown in SQL too.
+    expect(text).toContain(
+      'CASE WHEN count(*) FILTER (WHERE "poly_copy_trade_fills"."fees_usdc" IS NULL) > 0 THEN NULL',
+    );
     // limit + 1 probe on conditions, never a LIMIT on raw fills.
     expect(params).toContain(51);
     expect(text.match(/LIMIT/g)).toHaveLength(1);
-    expect(text).not.toContain("observed_at\" >=");
+    // The window start is always bound.
+    expect(text).toContain('"poly_copy_trade_fills"."observed_at" >=');
+    expect(params).toContain("2026-12-05T00:00:00.000Z");
+    expect(text).not.toContain('"poly_copy_trade_fills"."observed_at" <=');
   });
 
   it("adds the condition suffix match and the window only when asked", () => {
@@ -294,9 +355,10 @@ describe("marketMakerPairLegsSelect", () => {
         limit: 1,
       }),
     );
-    expect(text).toContain('right(lower("poly_copy_trade_fills"."market_id")');
+    expect(text).toContain(
+      "regexp_replace(lower(\"poly_copy_trade_fills\".\"market_id\"), '^prediction-market:polymarket:', '') = $",
+    );
     expect(params).toContain(COND_A);
-    expect(params).toContain(66);
     expect(text).toContain('"poly_copy_trade_fills"."observed_at" >=');
     expect(text).toContain('"poly_copy_trade_fills"."observed_at" <=');
     expect(params).toEqual(
