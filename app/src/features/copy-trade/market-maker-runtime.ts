@@ -17,6 +17,11 @@
  *   - ACCOUNT_FACTS_CACHED — the market-exposure read runs at most every
  *     `accountRefreshMs` (15 s) and on every `resync` trigger; the planner
  *     blocks once the cached read is older than 60 s.
+ *   - OWN_FILLS_OVERLAID — the session's own fills not yet in the cached read
+ *     are added to its holdings on every decision (`withSessionFills`), so
+ *     the inventory and market caps see a fill before the ledger read does.
+ *   - STALE_FACT_NAMED — a `stale_facts` decision's detail names the input
+ *     and its age per token at decision time.
  *   - PLANNER_DIGEST_ON_EVERY_DECISION — every decision record carries the
  *     build-time git tree hash of `./market-maker/`.
  *   - SIGNATURE_IS_THE_PLAN — the write-on-change signature covers version,
@@ -31,19 +36,22 @@ import {
 	evaluateAlgorithm,
 	hashCanonical,
 } from "@/features/copy-trade/algorithm-registry";
-import type {
-	MarketMakerAccountFacts,
-	MarketMakerConfig,
-	MarketMakerGameState,
-	MarketMakerInput,
-	MarketMakerPlan,
-	MarketMakerTokenFacts,
+import {
+	MARKET_MAKER_STALE_AFTER_MS,
+	type MarketMakerAccountFacts,
+	type MarketMakerConfig,
+	type MarketMakerGameState,
+	type MarketMakerInput,
+	type MarketMakerPlan,
+	type MarketMakerTokenFacts,
 } from "@/features/copy-trade/market-maker/plan";
 import type {
 	MarketExposureRow,
 	QuoteDecision,
 	QuoteDecisionInput,
 } from "@/features/trading";
+// Direct module import: the pure overlay without the barrel's DB-backed ledger.
+import { withSessionFills } from "@/features/trading/quote-session";
 
 /** The market facts the feed supplies, in the planner's own types. */
 export interface MarketMakerMarketFacts {
@@ -131,6 +139,43 @@ export function marketMakerAccountFacts(
 	return { holdings, foreignExposure, observedAtMs };
 }
 
+/**
+ * The planner's detail, plus each input's age (ms) when a fact is stale:
+ * `book age_ms=6100/1100 stale_after_ms=5000` (tokens in assignment order).
+ */
+export function marketMakerDecisionDetail(
+	input: MarketMakerInput,
+	plan: MarketMakerPlan | null,
+): string | null {
+	const detail = plan?.detail ?? null;
+	if (detail === null || plan?.reason !== "stale_facts") return detail;
+	const age = (observedAtMs: number | undefined) =>
+		observedAtMs === undefined ? "na" : String(Math.round(input.nowMs - observedAtMs));
+	let ages: string[];
+	let limitMs: number;
+	switch (detail) {
+		case "book":
+			ages = input.tokens.map((token) => age(token.book?.observedAtMs));
+			limitMs = MARKET_MAKER_STALE_AFTER_MS.book;
+			break;
+		case "metadata":
+			ages = input.tokens.map((token) => age(token.metadata?.observedAtMs));
+			limitMs = MARKET_MAKER_STALE_AFTER_MS.metadata;
+			break;
+		case "game_state":
+			ages = [age(input.game?.observedAtMs)];
+			limitMs = MARKET_MAKER_STALE_AFTER_MS.game;
+			break;
+		case "account":
+			ages = [age(input.account?.observedAtMs)];
+			limitMs = MARKET_MAKER_STALE_AFTER_MS.account;
+			break;
+		default:
+			return detail;
+	}
+	return `${detail} age_ms=${ages.join("/")} stale_after_ms=${limitMs}`;
+}
+
 /** Planner tokens: feed facts when they match the assignment, else nulls. */
 function plannerTokens(
 	assignment: MarketMakerAssignment,
@@ -154,7 +199,12 @@ export function createMarketMakerDecider(
 	deps: MarketMakerDeciderDeps,
 ): (input: QuoteDecisionInput) => Promise<QuoteDecision> {
 	const refreshMs = deps.accountRefreshMs ?? MARKET_MAKER_ACCOUNT_REFRESH_MS;
-	let account: MarketMakerAccountFacts | null = null;
+	/** Last successful exposure read: rows, when it started and when it returned. */
+	let exposure: {
+		rows: readonly MarketExposureRow[];
+		startedAtMs: number;
+		observedAtMs: number;
+	} | null = null;
 	let accountReadAtMs = Number.NEGATIVE_INFINITY;
 
 	async function refreshAccount(force: boolean): Promise<void> {
@@ -163,7 +213,7 @@ export function createMarketMakerDecider(
 		accountReadAtMs = nowMs;
 		try {
 			const rows = await deps.readMarketExposure();
-			account = marketMakerAccountFacts(rows, deps.targetId, deps.now());
+			exposure = { rows, startedAtMs: nowMs, observedAtMs: deps.now() };
 		} catch {
 			// Keep the last read; the planner blocks once it is older than 60 s.
 		}
@@ -171,6 +221,19 @@ export function createMarketMakerDecider(
 
 	return async (input) => {
 		await refreshAccount(input.trigger.reason === "resync");
+		const account: MarketMakerAccountFacts | null =
+			exposure === null
+				? null
+				: marketMakerAccountFacts(
+						withSessionFills(
+							exposure.rows,
+							input.ownFills ?? [],
+							deps.targetId,
+							exposure.startedAtMs,
+						),
+						deps.targetId,
+						exposure.observedAtMs,
+					);
 		const facts = deps.facts.current();
 		const plannerInput: MarketMakerInput = {
 			nowMs: input.nowMs,
@@ -222,6 +285,7 @@ export function createMarketMakerDecider(
 		return {
 			status: decision.status,
 			reason: decision.reason,
+			detail: marketMakerDecisionDetail(plannerInput, plan),
 			spreadCents,
 			quoting: plan !== null && plan.quotes.length > 0,
 			signature,

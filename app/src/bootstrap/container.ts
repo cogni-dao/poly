@@ -2805,7 +2805,9 @@ function createContainer(): Container {
 						ledger: orderLedger,
 						venue: {
 							placeOrder: (intent) => executor.placeIntent(intent),
-							cancelOrder: (orderId) => executor.cancelOrder(orderId),
+							cancelOrder: (orderId) =>
+								executor.cancelOrderWithOutcome(orderId),
+							getOrder: (orderId) => executor.getOrder(orderId),
 						},
 						implementationRevision: revision,
 						plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,

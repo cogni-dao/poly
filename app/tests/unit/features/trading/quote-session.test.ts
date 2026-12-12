@@ -4,13 +4,21 @@
 /**
  * Quote session (task.1791071054) with fake ledger, venue and decision ports:
  * cancel-then-replace ordering, one unresolved order per side, decision rows
- * only on change, fail-safe withdrawal, restart cleanup and stop.
+ * only on change, fail-safe withdrawal, restart cleanup and stop; truthful
+ * cancel status, own fills in the next plan, and the decision detail on logs.
  */
 
-import type { OrderIntent, OrderReceipt } from "@cogni/poly-market-provider";
+import {
+	type CancelOrderOutcome,
+	cancelOutcomeFromResponse,
+	type GetOrderResult,
+	type OrderIntent,
+	type OrderReceipt,
+} from "@cogni/poly-market-provider";
 import { describe, expect, it } from "vitest";
 
 import type {
+	MarketExposureRow,
 	OpenOrderRow,
 	OrderLedger,
 	TenantOrderLedger,
@@ -20,6 +28,7 @@ import {
 	type QuoteDecisionInput,
 	type QuoteOrderIntent,
 	startQuoteSession,
+	withSessionFills,
 } from "@/features/trading/quote-session";
 
 const A = "1001";
@@ -72,6 +81,10 @@ function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
 	openRows?: OpenOrderRow[];
 	failCancel?: Set<string>;
+	/** Venue cancel answer per order id; default `canceled`. */
+	cancelOutcomes?: Record<string, CancelOrderOutcome>;
+	/** Venue order read per order id; default not found. */
+	orderReads?: Record<string, GetOrderResult>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
@@ -140,6 +153,15 @@ function harness(options: {
 		markError: async (params: { client_order_id: string; error: string }) => {
 			log.push(`error:${params.error}`);
 		},
+		updateStatus: async (params: {
+			status: string;
+			total_shares?: number;
+			reason?: string;
+		}) => {
+			log.push(
+				`updated:${params.status}:${params.total_shares ?? 0}:${params.reason}`,
+			);
+		},
 		markCanceled: async (params: {
 			client_order_id: string;
 			reason: string;
@@ -165,13 +187,18 @@ function harness(options: {
 				submitted_at: new Date(clock).toISOString(),
 			} as OrderReceipt;
 		},
-		cancelOrder: async (orderId: string) => {
+		cancelOrder: async (orderId: string): Promise<CancelOrderOutcome> => {
 			options.hooks?.cancel?.();
 			if (options.failCancel?.has(orderId)) {
 				log.push(`cancel_failed:${orderId}`);
 				throw new Error("venue down");
 			}
 			log.push(`cancel:${orderId}`);
+			return options.cancelOutcomes?.[orderId] ?? { status: "canceled" };
+		},
+		getOrder: async (orderId: string): Promise<GetOrderResult> => {
+			log.push(`get_order:${orderId}`);
+			return options.orderReads?.[orderId] ?? { status: "not_found" };
 		},
 	};
 	const logger = {
@@ -474,6 +501,220 @@ describe("quote session", () => {
 			spread_a_cents: { le_4c: 3, gt_10c: 1 },
 			evaluations: 4,
 		});
+	});
+
+	describe("a cancel the venue does not confirm (task.1791071054 finding 1)", () => {
+		it("reads the venue's cancel body: listed, refused with its reason, or neither", () => {
+			expect(cancelOutcomeFromResponse({ canceled: ["0xABC"] }, "0xabc")).toEqual(
+				{ status: "canceled" },
+			);
+			expect(
+				cancelOutcomeFromResponse(
+					{
+						canceled: [],
+						not_canceled: { "0xabc": "matched orders can't be canceled" },
+					},
+					"0xABC",
+				),
+			).toEqual({
+				status: "not_canceled",
+				reason: "matched orders can't be canceled",
+			});
+			// The V2 client camel-cases the refusal map.
+			expect(
+				cancelOutcomeFromResponse(
+					{ canceled: [], notCanceled: { "0xabc": "" } },
+					"0xabc",
+				),
+			).toEqual({ status: "not_canceled", reason: "unspecified" });
+			expect(cancelOutcomeFromResponse(undefined, "0xabc")).toEqual({
+				status: "unconfirmed",
+			});
+			expect(
+				cancelOutcomeFromResponse({ canceled: ["0xother"] }, "0xabc"),
+			).toEqual({ status: "unconfirmed" });
+		});
+
+		const replan = (input: QuoteDecisionInput) =>
+			input.ownFills?.some((fill) => fill.tokenId === A)
+				? // The inventory cap after the fill: quote only the other side.
+					decision({
+						signature: "capped",
+						reason: "inventory_cap",
+						orders: [quote(B, 0.52)],
+					})
+				: input.trigger.reason === "book_change"
+					? decision({
+							signature: "s2",
+							orders: [quote(A, 0.48), quote(B, 0.52)],
+							cancellations: [
+								{ orderId: "ord-1", tokenId: A, reason: "replaced" },
+							],
+						})
+					: decision({
+							signature: "s1",
+							orders: [quote(A, 0.47), quote(B, 0.52)],
+						});
+
+		it("writes a matched order filled, never canceled, and re-plans with the fill before placing", async () => {
+			const h = harness({
+				decide: replan,
+				cancelOutcomes: {
+					"ord-1": {
+						status: "not_canceled",
+						reason: "matched orders can't be canceled",
+					},
+				},
+				orderReads: {
+					"ord-1": {
+						found: {
+							order_id: "ord-1",
+							client_order_id: "coid-1",
+							status: "filled",
+							filled_size_usdc: 2.35,
+							fill_price: 0.47,
+							total_shares: 5,
+							submitted_at: new Date(0).toISOString(),
+						},
+					},
+				},
+			});
+			await h.session.idle();
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log).toEqual([
+				"decision:quoted:placed",
+				"cancel:ord-1",
+				"get_order:ord-1",
+				"updated:filled:5:quote_replaced",
+				"decision:inventory_cap:placed",
+			]);
+			expect(h.log).not.toContain("marked_canceled:quote_replaced");
+			expect(h.log.some((line) => line.startsWith("place:1001"))).toBe(false);
+			const replanned = h.inputs.at(-1);
+			expect(replanned?.trigger.reason).toBe("own_fill");
+			expect(replanned?.ownFills).toEqual([
+				expect.objectContaining({ tokenId: A, shares: 5, costUsdc: 2.35 }),
+			]);
+			expect(
+				h.lines.find((line) => line.phase === "cancel_settled"),
+			).toMatchObject({
+				order_id: "ord-1",
+				venue_outcome: "not_canceled",
+				not_canceled_reason: "matched orders can't be canceled",
+				venue_status: "filled",
+				filled_shares: 5,
+			});
+			expect(h.session.ownOrders().map((row) => row.orderId)).toEqual([
+				"ord-2",
+			]);
+		});
+
+		it("keeps the order owned when the venue refuses and the order still rests", async () => {
+			const h = harness({
+				decide: replan,
+				cancelOutcomes: {
+					"ord-1": { status: "not_canceled", reason: "busy" },
+				},
+				orderReads: {
+					"ord-1": {
+						found: {
+							order_id: "ord-1",
+							client_order_id: "coid-1",
+							status: "open",
+							filled_size_usdc: 0,
+							submitted_at: new Date(0).toISOString(),
+						},
+					},
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log.some((line) => line.startsWith("updated:"))).toBe(false);
+			expect(h.log).not.toContain("marked_canceled:quote_replaced");
+			expect(h.session.state()).toBe("cancel_pending");
+			expect(h.session.ownOrders().map((row) => row.orderId)).toContain(
+				"ord-1",
+			);
+		});
+	});
+
+	describe("own fills reach the planner input at once (finding 2)", () => {
+		const own = (token: string, shares: number): MarketExposureRow => ({
+			target_id: TARGET,
+			algorithm_id: "poly.market-maker.two-sided",
+			token_id: token,
+			executed_shares: shares,
+			executed_usdc: shares * 0.5,
+			open_orders: 0,
+		});
+		const fill = (
+			token: string,
+			shares: number,
+			recordedAtMs: number | null,
+		) => ({
+			clientOrderId: `coid-${token}-${shares}`,
+			tokenId: token,
+			shares,
+			costUsdc: shares * 0.6,
+			observedAtMs: 900,
+			recordedAtMs,
+		});
+
+		it("adds fills the exposure read cannot contain and skips ones it does", () => {
+			const foreign: MarketExposureRow = {
+				...own(A, 7),
+				target_id: "other-target",
+				algorithm_id: "poly.copy-mirror.position-gap",
+			};
+			const rows = withSessionFills(
+				[own(A, 15), foreign],
+				[
+					fill(A, 5, null), // ledger write not yet committed
+					fill(A, 3, 1_500), // committed after the read started
+					fill(A, 4, 500), // committed before the read: already counted
+					fill(B, 5, null), // no own row yet for this token
+				],
+				TARGET,
+				1_000,
+			);
+			expect(rows).toEqual([
+				{ ...own(A, 15), executed_shares: 23, executed_usdc: 7.5 + 4.8 },
+				foreign,
+				{
+					target_id: TARGET,
+					algorithm_id: null,
+					token_id: B,
+					executed_shares: 5,
+					executed_usdc: 3,
+					open_orders: 0,
+				},
+			]);
+		});
+	});
+
+	it("names the decision detail on the refusal line and the reason summary (finding 3)", async () => {
+		const detail = "book age_ms=6100/1100 stale_after_ms=5000";
+		const h = harness({
+			decide: () =>
+				decision({
+					signature: "b",
+					status: "blocked",
+					reason: "stale_facts",
+					quoting: false,
+					detail,
+				}),
+		});
+		await h.session.idle();
+		await h.session.stop();
+		expect(
+			h.lines.find((line) => line.event === "poly.quote_session.refusal"),
+		).toMatchObject({ reason: "stale_facts", detail });
+		expect(
+			h.lines.find((line) => line.phase === "reason_summary"),
+		).toMatchObject({ reason_details: { stale_facts: detail } });
 	});
 
 	describe("a receipt write that fails after the venue accepted", () => {
