@@ -34,6 +34,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
+import { runReconcileOnce } from "@/bootstrap/jobs/order-reconciler.job";
 import { PositionGapRuntimeStore } from "@/features/copy-trade/position-gap-runtime-store";
 
 // Model the collateral amount without constructing a wallet or service.
@@ -321,28 +322,78 @@ for (const status of ["canceled", "filled"] as const) {
 							},
 						});
 					} else {
-						await ledger.updateStatus({
-							client_order_id: "client",
-							order_id: "venue-order",
-							status,
-							total_shares: shares,
-							filled_size_usdc: cost,
-							fill_price: cost / shares,
-							realized_fill_source: "clob_associated_trades",
-							final_order_observation: {
-								source: "venue_get_order",
-								order_id: "venue-order",
-								status,
-								filled_size_usdc: cost,
-								observed_at: "2026-12-11T00:00:00Z",
-								fill_evidence: "clob_associated_trades",
-							},
+						await runReconcileOnce({
+							ledger: {
+								listOpenOrPending: async () => [
+									{
+										client_order_id: "client",
+										order_id: "venue-order",
+										mode: "live",
+										billing_account_id: LIVE_ACCOUNT,
+										status,
+										executed_shares: Number(persisted),
+										attributes: row.attributes,
+									},
+								],
+								updateStatus: ledger.updateStatus,
+								markSynced: async () => {},
+								markReconcileAttempted: async () => {},
+							} as never,
+							getOrderForTenant: async () => ({
+								found: {
+									...correctedReceipt("live", cost),
+									status,
+									total_shares: shares,
+									fill_price: cost / shares,
+								},
+							}),
+							logger: silentLogger(),
+							metrics: { incr() {} } as never,
+							notFoundGraceMs: 0,
 						});
 					}
 					expect(row.attributes.filled_size_usdc).toBe(cost);
 				}
 				expect(writes).toHaveLength(4);
 			}
+		},
+	);
+	it.each([false, true])(
+		"native reconcile checks the current locked row (stale regression=%s)",
+		async (regression) => {
+			const { ledger, row, writes } = receiptWriter("live", status);
+			row.shares = regression ? "5.00000000" : "4.00000000";
+			await runReconcileOnce({
+				ledger: {
+					listOpenOrPending: async () => [
+						{
+							client_order_id: "client",
+							order_id: "venue-order",
+							mode: "live",
+							billing_account_id: LIVE_ACCOUNT,
+							status,
+							executed_shares: regression ? 4 : 3,
+							attributes: { ...row.attributes },
+						},
+					],
+					updateStatus: ledger.updateStatus,
+					markSynced: async () => {},
+					markReconcileAttempted: async () => {},
+				} as never,
+				getOrderForTenant: async () => ({
+					found: {
+						...correctedReceipt("live", 1.7),
+						status,
+						total_shares: 4.000000004,
+						fill_price: 1.7 / 4.000000004,
+					},
+				}),
+				logger: silentLogger(),
+				metrics: { incr() {} } as never,
+				notFoundGraceMs: 0,
+			});
+			expect(writes).toHaveLength(regression ? 0 : 1);
+			expect(row.attributes.filled_size_usdc).toBe(regression ? 2.25 : 1.7);
 		},
 	);
 	it("accepts unchanged native accounting without replacing accepted fill", async () => {
@@ -379,6 +430,35 @@ for (const status of ["canceled", "filled"] as const) {
 					},
 				}),
 			).rejects.toThrow("ledger_final_accounting_unconfirmed");
+			await runReconcileOnce({
+				ledger: {
+					listOpenOrPending: async () => [
+						{
+							client_order_id: "client",
+							order_id: "venue-order",
+							mode: "live",
+							billing_account_id: LIVE_ACCOUNT,
+							status,
+							executed_shares: 4.000000004,
+							attributes: row.attributes,
+						},
+					],
+					updateStatus: ledger.updateStatus,
+					markSynced: async () => {},
+					markReconcileAttempted: async () => {},
+				} as never,
+				getOrderForTenant: async () => ({
+					found: {
+						...correctedReceipt("live", cost),
+						status,
+						total_shares: shares,
+						fill_price: cost / shares,
+					},
+				}),
+				logger: silentLogger(),
+				metrics: { incr() {} } as never,
+				notFoundGraceMs: 0,
+			});
 			expect(writes).toEqual([]);
 		},
 	);

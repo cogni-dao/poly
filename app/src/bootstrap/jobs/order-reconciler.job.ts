@@ -304,18 +304,8 @@ export async function runReconcileOnce(
           (newStatus === "filled" && (!finalObservation || finalObservation.filled_size_usdc <= 0)))
         throw new Error("final_accounting_unconfirmed");
       reconcileStage = "validate_cumulative_cost";
-      const priorCost = Number(row.attributes?.filled_size_usdc);
-      const sameSharesCorrection = finalObservation !== undefined &&
-        finalObservation.filled_size_usdc > 0 && receipt.total_shares === row.executed_shares;
-      if (!sameSharesCorrection &&
-          (row.attributes?.realized_fill_source === "clob_associated_trades" ||
-           row.attributes?.realized_fill_source === "paper_order_receipt" ||
-           (row.mode === "paper" && row.attributes?.realized_fill_source === undefined &&
-            typeof row.attributes?.submitted_at === "string" && row.attributes.submitted_at.trim() !== "")) &&
-          Number.isFinite(priorCost) && priorCost > 0 &&
-          typeof receipt.filled_size_usdc === "number" && Number.isFinite(receipt.filled_size_usdc) &&
-          receipt.filled_size_usdc < priorCost)
-        throw new Error("verified_cumulative_cost_regression");
+      // Validate cumulative execution against the locked, current ledger row.
+      // This snapshot can be stale and stores fewer decimals than native receipts.
       const filledChanged =
         receipt.filled_size_usdc !== undefined &&
         receipt.filled_size_usdc !== ledgerExecutedUsdc(row);

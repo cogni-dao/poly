@@ -2500,8 +2500,11 @@ function createContainer(): Container {
 				},
 				client: new PolymarketSportsResultsClient(),
 				ledger: {
-					listRows: (targetId, limit) =>
+					listRows: (targetId, limit, family) =>
 						orderLedger.listRecent({
+							...(family
+								? { execution_key_prefix: `${family}:`, unresolved_first: true }
+								: {}),
 							billing_account_id: resolved.billingAccountId,
 							...(targetId === undefined ? {} : { target_id: targetId }),
 							limit,

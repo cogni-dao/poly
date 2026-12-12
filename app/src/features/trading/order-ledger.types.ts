@@ -387,6 +387,11 @@ export interface RecordDecisionInput extends TenantBinding {
  * dedicated cross-tenant ports.
  */
 export interface ListRecentOptions {
+  /** Literal execution-key prefix, applied in SQL before the bounded read. */
+  execution_key_prefix?: string;
+  /** Prioritize unresolved order obligations before finished-order history.
+   * A full page is incomplete; consumers must refuse entries but keep cleanup. */
+  unresolved_first?: boolean;
   billing_account_id: string;
   limit?: number;
   target_id?: string;

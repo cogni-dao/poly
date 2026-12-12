@@ -1246,7 +1246,7 @@ describe("runLateSettleTick", () => {
 			summarizeLateSettleTailFacts([], true, NOW);
 		const list = vi.spyOn(ledger, "listRows");
 		await runLateSettleTick(successor);
-		expect(list).toHaveBeenCalledWith(undefined, 500);
+		expect(list).toHaveBeenCalledWith(undefined, 500, "late-settle");
 		const book = summarizeLateSettleRows(await ledger.listRows(undefined, 500));
 		expect(book.committedUsdc).toBeCloseTo(
 			rowCommittedUsdc(held) +
@@ -1287,6 +1287,70 @@ describe("runLateSettleTick", () => {
 		await cancelAllLateSettleBids(successor);
 		expect(v.cancelled).toContain(oldBid.order_id);
 		expect(oldBid.status).toBe("canceled");
+	});
+
+	it("restart and shutdown recover legacy family bids behind 501 unrelated rows", async () => {
+		const { c } = client(() => [
+			candidate({ refusal: "market_closed", fact: null }),
+		]);
+		for (const shutdown of [false, true]) {
+			const ledger = memoryLedger();
+			const oldBid = boundaryRow({
+				fill_id: "late-settle:ev1:0xcond:0.9950",
+				client_order_id: "old-family",
+				order_id: "old-family-order",
+				status: "open",
+			});
+			const all = [
+				...Array.from({ length: 501 }, (_, i) => ({
+					...oldBid,
+					fill_id: `other-family:${i}`,
+					client_order_id: `foreign-${i}`,
+					order_id: `foreign-order-${i}`,
+				})),
+				oldBid,
+			];
+			ledger.rows.push(oldBid);
+			const read = vi.fn(async (_target, limit, family) =>
+				all
+					.filter((r) =>
+						family === "late-settle"
+							? r.fill_id.startsWith("late-settle:")
+							: true,
+					)
+					.slice(0, limit),
+			);
+			ledger.listRows = read;
+			const v = venue();
+			const d = deps(c, ledger, v);
+			d.assignment = {
+				...assignment,
+				config: { ...assignment.config, levels: [0.99] },
+			};
+			if (shutdown) await cancelAllLateSettleBids(d);
+			else await runLateSettleTick(d);
+			expect(v.cancelled).toContain("old-family-order");
+			expect(v.placed).toHaveLength(0);
+			expect(read).toHaveBeenCalledWith(undefined, 500, "late-settle");
+		}
+	});
+
+	it("failed family reconstruction blocks entry while known cleanup proceeds", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const d = deps(c, ledger, v);
+		await runLateSettleTick(d);
+		const known = v.placed.length;
+		expect(known).toBe(2);
+		ledger.listRows = async () => {
+			throw new Error("family read unavailable");
+		};
+		await expect(runLateSettleTick(d)).rejects.toThrow(
+			"family read unavailable",
+		);
+		expect(v.placed).toHaveLength(known);
+		expect(v.cancelled).toHaveLength(known);
 	});
 
 	it("refuses a saturated tenant page even when saturation is unrelated activity", async () => {
@@ -1489,6 +1553,86 @@ describe("runLateSettleTick", () => {
 		await runLateSettleTick(d);
 		await runLateSettleTick(d);
 		expect(warmed).toEqual(["a", "b"]);
+	});
+
+	it("warms upcoming games from both pages using current-page duplicate facts", async () => {
+		const warmed: string[] = [];
+		const { c } = client(() => []);
+		const kickoff = new Date(NOW + 30 * 60_000).toISOString();
+		const event = (eventId: string, token: string) => ({
+			eventId,
+			eventSlug: eventId,
+			ended: false,
+			live: false,
+			eventStartTime: kickoff,
+			tokenIds: [token],
+		});
+		let reads = 0;
+		c.listMoneylineEvents = async () => ({
+			events:
+				reads++ === 0
+					? [
+							{
+								...event("old-end", "current"),
+								marketEndDate: new Date(NOW - 1).toISOString(),
+							},
+							event("duplicate", "authoritative"),
+							{ ...event("ended", "do-not-warm"), ended: true },
+							{ ...event("missing", "missing"), eventStartTime: undefined },
+						]
+					: [
+							{ ...event("duplicate", "stale"), ended: true },
+							event("ended", "stale-ended"),
+							event("future", "future"),
+						],
+			marketsReturned: 4,
+			pageSaturated: false,
+		});
+		await runLateSettleTick({
+			...deps(c, memoryLedger(), venue()),
+			warmMarket: async (token) => {
+				warmed.push(token);
+			},
+		});
+		expect(warmed).toEqual(["current", "authoritative", "future"]);
+	});
+
+	it("caps upcoming pre-warming at eight tokens and respects kickoff bounds", async () => {
+		const warmed: string[] = [];
+		const { c } = client(() => []);
+		let reads = 0;
+		c.listMoneylineEvents = async () => ({
+			events:
+				reads++ === 0
+					? []
+					: [
+							...[-1, 0, 3_600_001].map((offset) => ({
+								eventId: `outside-${offset}`,
+								eventSlug: "outside",
+								ended: false,
+								live: false,
+								eventStartTime: new Date(NOW + offset).toISOString(),
+								tokenIds: [`outside-${offset}`],
+							})),
+							{
+								eventId: "boundary",
+								eventSlug: "boundary",
+								ended: false,
+								live: false,
+								eventStartTime: new Date(NOW + 3_600_000).toISOString(),
+								tokenIds: Array.from({ length: 10 }, (_, i) => `token-${i}`),
+							},
+						],
+			marketsReturned: 4,
+			pageSaturated: false,
+		});
+		await runLateSettleTick({
+			...deps(c, memoryLedger(), venue()),
+			warmMarket: async (token) => {
+				warmed.push(token);
+			},
+		});
+		expect(warmed).toEqual(Array.from({ length: 8 }, (_, i) => `token-${i}`));
 	});
 
 	it("skips the level that would cross a visible ask", async () => {

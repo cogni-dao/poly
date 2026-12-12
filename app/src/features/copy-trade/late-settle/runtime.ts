@@ -140,9 +140,12 @@ export interface LateSettleTriggerClient {
 
 /** Port: the tenant's order ledger, closed over the assignment's tenant. */
 export interface LateSettleLedgerPort {
+	/** Filter family execution keys before LIMIT, prioritizing unresolved orders.
+	 * A full page is incomplete; absence cannot authorize another entry. */
 	listRows(
 		targetId: string | undefined,
 		limit: number,
+		family?: "late-settle",
 	): Promise<readonly LedgerRow[]>;
 	claimPending(
 		input: TenantScopedInsertPendingInput,
@@ -686,11 +689,30 @@ export async function runLateSettleTick(
 	await retryOrphanCancels(deps, log);
 	let saturated = false;
 	const readRows = async () => {
-		// Check the tenant-wide page before filtering: unrelated activity can hide
-		// older family obligations just as easily as another late-settle row.
-		const rows = await deps.ledger.listRows(undefined, ROW_LIST_LIMIT);
-		saturated ||= rows.length >= ROW_LIST_LIMIT;
-		return rows.filter((row) => parseLateSettleFillId(row.fill_id) !== null);
+		// SQL filters the literal legacy execution-key prefix before LIMIT and
+		// prioritizes unresolved orders. A full family page is incomplete:
+		// retain known cleanup, refuse entries and preserve consumed-key safety.
+		try {
+			const rows = await deps.ledger.listRows(
+				undefined,
+				ROW_LIST_LIMIT,
+				"late-settle",
+			);
+			saturated ||= rows.length >= ROW_LIST_LIMIT;
+			return rows.filter((row) => parseLateSettleFillId(row.fill_id) !== null);
+		} catch (error) {
+			// Clean up remembered identities without retrying the failed read.
+			// This establishes no completeness: the original failure still refuses entry.
+			try {
+				await cancelAllLateSettleBids({
+					...deps,
+					ledger: { ...deps.ledger, listRows: async () => [] },
+				});
+			} catch {
+				/* Retain unconfirmed identities for the next cleanup pass. */
+			}
+			throw error;
+		}
 	};
 	const rows0 = await readRows();
 	const reconciled = await reconcileAmbiguousPlacements(deps, rows0, log);
@@ -941,9 +963,13 @@ export async function runLateSettleTick(
 	// bug.5129 PRE_WARM — fill placement metadata for in-progress games' tokens
 	// so the post after the final pays no cold reads. Fire-and-forget, bounded.
 	if (deps.warmMarket) {
+		const discovered = new Map(page.events.map((e) => [e.eventId, e]));
+		for (const event of future?.events ?? []) {
+			if (!discovered.has(event.eventId)) discovered.set(event.eventId, event);
+		}
 		const toWarm = [
 			...page.events.filter((e) => e.live && !e.ended),
-			...(future?.events ?? []).filter((e) => {
+			...[...discovered.values()].filter((e) => {
 				const start = Date.parse(
 					e.eventStartTime ?? e.marketGameStartTime ?? "",
 				);
@@ -2232,7 +2258,7 @@ export async function cancelAllLateSettleBids(
 	let unreadable = false;
 	try {
 		const page = await withDeadline(
-			deps.ledger.listRows(undefined, ROW_LIST_LIMIT),
+			deps.ledger.listRows(undefined, ROW_LIST_LIMIT, "late-settle"),
 			"listRows",
 		);
 		const rows = page.filter(

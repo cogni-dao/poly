@@ -20,6 +20,7 @@
  */
 
 import type { OrderReceipt } from "@cogni/poly-market-provider";
+import { parseUnits } from "viem";
 
 import type {
   LedgerPositionLifecycle,
@@ -255,4 +256,29 @@ export function finalCancellationObservation(
 		observed_at: observedAt,
 		fill_evidence: evidence,
 	};
+}
+
+/** Match numeric(..., 8) persistence, including decimal half-up rounding.
+ * Compare the decimal sent to PostgreSQL, never a binary epsilon. Native
+ * receipts may stringify in exponent notation, which parseUnits does not take.
+ */
+export function persistedLedgerAmount(value: number | string): bigint {
+	if (!Number.isFinite(Number(value)) || String(value).trim() === "")
+		throw new Error("ledger_amount_not_finite");
+	const text = String(value);
+	const [coefficient = "", exponent] = text.split(/[eE]/);
+	if (exponent === undefined) return parseUnits(text, 8);
+	const negative = coefficient.startsWith("-");
+	const [whole = "", fraction = ""] = (
+		negative ? coefficient.slice(1) : coefficient
+	).split(".");
+	const digits = whole + fraction;
+	const point = whole.length + Number(exponent);
+	const decimal =
+		point <= 0
+			? `0.${"0".repeat(-point)}${digits}`
+			: point >= digits.length
+				? digits + "0".repeat(point - digits.length)
+				: `${digits.slice(0, point)}.${digits.slice(point)}`;
+	return parseUnits((negative ? "-" : "") + decimal, 8);
 }

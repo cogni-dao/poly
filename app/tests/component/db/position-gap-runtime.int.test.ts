@@ -161,6 +161,105 @@ describe("position-gap runtime persistence", () => {
 		});
 	});
 
+	it("family recovery reads old legacy bids before unrelated and finished history", async () => {
+		const rollback = new Error("family recovery rollback");
+		await expect(
+			getSeedDb().transaction(async (tx) => {
+				const base = {
+					billingAccountId: accountA,
+					createdByUserId: ownerA,
+					targetId: randomUUID(),
+					mode: "live",
+					observedAt: new Date("2026-01-01"),
+					attributes: { size_usdc: 5, token_id: "111" },
+				};
+				const old = {
+					...base,
+					fillId: "late-settle:live14-old:old-condition:0.9950",
+					clientOrderId: randomUUID(),
+					orderId: randomUUID(),
+					marketId: "live14-old",
+					status: "open",
+				};
+				await tx.insert(polyCopyTradeFills).values(old);
+				await tx.insert(polyCopyTradeFills).values(
+					Array.from({ length: 501 }, (_, i) => ({
+						...base,
+						observedAt: new Date("2026-12-01"),
+						fillId: `other-family:live14-${i}`,
+						clientOrderId: randomUUID(),
+						marketId: `live14-other-${i}`,
+						status: "filled",
+					})),
+				);
+				// Finished family history must not obscure the remaining order, either.
+				await tx.insert(polyCopyTradeFills).values(
+					Array.from({ length: 501 }, (_, i) => {
+						const orderId = randomUUID();
+						return {
+							...base,
+							observedAt: new Date("2026-12-01"),
+							fillId: `late-settle:live14-${i}:condition-${i}:0.9900`,
+							clientOrderId: randomUUID(),
+							orderId,
+							marketId: `live14-finished-${i}`,
+							status: "canceled",
+							attributes: {
+								size_usdc: 5,
+								filled_size_usdc: 0,
+								final_order_observation: {
+									source: "venue_get_order",
+									order_id: orderId,
+									status: "canceled",
+									fill_evidence: "explicit_zero_size_matched",
+									observed_at: "2026-12-01",
+									filled_size_usdc: 0,
+								},
+							},
+						};
+					}),
+				);
+				await tx.insert(polyCopyTradeFills).values({
+					...old,
+					billingAccountId: accountB,
+					createdByUserId: ownerB,
+					clientOrderId: randomUUID(),
+					orderId: randomUUID(),
+				});
+				const ledger = createOrderLedger({
+					db: tx as never,
+					logger: pino({ enabled: false }),
+					resolveExecutionMode: async () => "live",
+				});
+				expect(
+					(
+						await ledger.listRecent({
+							billing_account_id: accountA,
+							limit: 500,
+						})
+					).some((r) => r.client_order_id === old.clientOrderId),
+				).toBe(false);
+				const recovered = await ledger.listRecent({
+					billing_account_id: accountA,
+					limit: 500,
+					execution_key_prefix: "late-settle:",
+					unresolved_first: true,
+				});
+				expect(recovered).toHaveLength(500); // Explicitly incomplete: entry must stay blocked.
+				expect(recovered[0]?.client_order_id).toBe(old.clientOrderId);
+				expect(
+					recovered.every(
+						(r) =>
+							r.billing_account_id === accountA &&
+							r.fill_id.startsWith("late-settle:"),
+					),
+				).toBe(true);
+				expect(recovered[0]?.attributes?.algorithm_id).toBeUndefined(); // Pre-lineage execution keys remain owned.
+				throw rollback;
+			}),
+		).rejects.toBe(rollback);
+	});
+
 	it("loads complete active BUY exposure across every target in the account", async () => {
 		const db = getSeedDb();
 		const store = new PositionGapRuntimeStore(db);
@@ -1412,7 +1511,7 @@ describe("position-gap runtime persistence", () => {
 						expect(initial.ledger?.shares).toBe(persisted);
 						expect(Number(initial.action?.filledShares)).toBe(shares);
 						let previousCost = 2.25;
-						for (const cost of [1.800000004, 1.7, 1.9, 1.9]) {
+						for (const cost of [1.800000004, 1.800000006, 1.7, 1.9, 1.9]) {
 							await root.markOrderId({
 								client_order_id: "canceled-receipt-client",
 								receipt: preciseAtCost(cost),
@@ -1439,6 +1538,145 @@ describe("position-gap runtime persistence", () => {
 									tx as never,
 								).reconcileLedgerTerminals(scope),
 							).resolves.toBe(0);
+							// Exercise scale-8/scale-12 equality through terminal release.
+							// Isolate each proof so later cost corrections retain the same reservation.
+							const releaseRollback = new Error("precision release rollback");
+							await expect(
+								tx.transaction(async (settlementTx) => {
+									const settled = new PositionGapRuntimeStore(
+										settlementTx as never,
+									);
+									const ledgerKey = eq(
+										polyCopyTradeFills.clientOrderId,
+										"canceled-receipt-client",
+									);
+									const actionKey = eq(polyPositionGapActions.id, buy.id);
+									for (const lifecycle of ["redeemed", "loser"] as const) {
+										const lifecycleRollback = new Error("lifecycle rollback");
+										await expect(
+											settlementTx.transaction(async (proofTx) => {
+												const proof = new PositionGapRuntimeStore(
+													proofTx as never,
+												);
+												// A closed label alone does not prove returned cash.
+												await proofTx
+													.update(polyCopyTradeFills)
+													.set({ positionLifecycle: "closed" })
+													.where(ledgerKey);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													0,
+												);
+												await proofTx
+													.update(polyCopyTradeFills)
+													.set({ positionLifecycle: lifecycle })
+													.where(ledgerKey);
+												const [before] = await proofTx
+													.select()
+													.from(polyPositionGapActions)
+													.where(actionKey);
+												if (!before)
+													throw new Error("missing precision action");
+												// Exact order identity and coverage remain mandatory.
+												await proofTx
+													.update(polyPositionGapActions)
+													.set({ orderId: "unrelated-order" })
+													.where(actionKey);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													0,
+												);
+												await proofTx
+													.update(polyPositionGapActions)
+													.set({
+														orderId: before.orderId,
+														filledShares: String(shares + 0.00000002),
+													})
+													.where(actionKey);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													0,
+												);
+												await proofTx
+													.update(polyPositionGapActions)
+													.set({
+														filledShares: before.filledShares,
+														filledUsdc: String(cost + 0.00000002),
+													})
+													.where(actionKey);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													0,
+												);
+												await proofTx
+													.update(polyPositionGapActions)
+													.set({
+														filledUsdc: before.filledUsdc,
+														plannerAction: {
+															...before.plannerAction,
+															order_state_recovery_pending: true,
+														},
+													})
+													.where(actionKey);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													0,
+												);
+												await proofTx
+													.update(polyPositionGapActions)
+													.set({ plannerAction: before.plannerAction })
+													.where(actionKey);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													1,
+												);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													0,
+												);
+												const [released] = await proofTx
+													.select()
+													.from(polyPositionGapReservations)
+													.where(
+														eq(polyPositionGapReservations.buyActionId, buy.id),
+													);
+												expect(released?.state).toBe("released");
+												await proof.markPlacementReceipt(
+													buy.id,
+													preciseAtCost(cost),
+													"venue_get_order",
+												);
+												expect(await proof.releaseTerminalExposure(scope)).toBe(
+													0,
+												);
+												const [replayed] = await proofTx
+													.select()
+													.from(polyPositionGapReservations)
+													.where(
+														eq(polyPositionGapReservations.buyActionId, buy.id),
+													);
+												expect(replayed?.state).toBe("released");
+												expect(replayed?.releasedBudgetUsdc).toBe(
+													released?.releasedBudgetUsdc,
+												);
+												expect(replayed?.releasedCashGuardAtomic).toBe(
+													released?.releasedCashGuardAtomic,
+												);
+												expect(Number(released?.releasedBudgetUsdc)).toBe(5);
+												expect(
+													(
+														await proofTx
+															.select()
+															.from(polyPositionGapReservations)
+															.where(
+																eq(
+																	polyPositionGapReservations.buyActionId,
+																	retry.id,
+																),
+															)
+													)[0],
+												).toEqual(retryReservationBefore);
+												throw lifecycleRollback;
+											}),
+										).rejects.toBe(lifecycleRollback);
+									}
+									expect(await settled.releaseTerminalExposure(scope)).toBe(0);
+									throw releaseRollback;
+								}),
+							).rejects.toBe(releaseRollback);
 							const saved = await readExecution();
 							expect(saved.ledger?.shares).toBe(persisted);
 							expect(Number(saved.action?.filledShares)).toBe(shares);

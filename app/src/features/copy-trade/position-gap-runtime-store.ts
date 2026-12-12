@@ -73,6 +73,7 @@ import {
 	finalCancellationObservation,
 	ledgerFinalCancellationUsdc,
 	ledgerNonExecutionProven,
+	persistedLedgerAmount,
 } from "@/features/trading/ledger-lifecycle";
 import {
 	markOrderReceiptOnDb,
@@ -3126,14 +3127,27 @@ export class PositionGapRuntimeStore {
 					ledger.status === "canceled"
 						? ledgerFinalCancellationUsdc({ ...saved, status: "canceled" })
 						: null;
+				const ledgerShares = Number(ledger.shares);
+				const ledgerCost = Number(ledger.attributes?.filled_size_usdc);
+				const actionShares = Number(action.filledShares);
+				const actionCost = Number(action.filledUsdc);
 				const accountingCoversAction =
-					Number(ledger.shares ?? 0) >= numberOf(action.filledShares) &&
-					Number(ledger.attributes?.filled_size_usdc ?? 0) >=
-						numberOf(action.filledUsdc);
+					(ledger.shares !== null || actionShares === 0) &&
+					typeof ledger.attributes?.filled_size_usdc === "number" &&
+					action.filledShares != null &&
+					action.filledUsdc != null &&
+					[ledgerShares, ledgerCost, actionShares, actionCost].every(
+						(n) => Number.isFinite(n) && n >= 0,
+					) &&
+					persistedLedgerAmount(ledger.shares ?? "0") >=
+						persistedLedgerAmount(action.filledShares) &&
+					persistedLedgerAmount(ledgerCost) >=
+						persistedLedgerAmount(action.filledUsdc);
 				const confirmedCancel =
 					finalCanceledCost !== null &&
 					accountingCoversAction &&
-					finalCanceledCost >= numberOf(action.filledUsdc);
+					persistedLedgerAmount(finalCanceledCost) >=
+						persistedLedgerAmount(actionCost);
 				const confirmedFill =
 					accountingCoversAction &&
 					ledger.status === "filled" &&

@@ -49,7 +49,6 @@ import {
 } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
-import { parseUnits } from "viem";
 
 import {
   AlreadyRestingError,
@@ -84,7 +83,11 @@ import {
   type UpdateStatusInput,
 } from "./order-ledger.types";
 
-import { finalCancellationObservation, ledgerFinalCancellationUsdc } from "./ledger-lifecycle";
+import {
+	finalCancellationObservation,
+	ledgerFinalCancellationUsdc,
+	persistedLedgerAmount as persistedLedgerShares,
+} from "./ledger-lifecycle";
 
 /**
  * bug.5023 — `snapshotState.cidRows` (the COID/fill_id dedup arrays) is
@@ -1397,19 +1400,23 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       // Tenant clamp is always applied — the adapter runs on the BYPASSRLS
       // service connection, so this WHERE is the only thing keeping the orders
       // route from leaking cross-tenant ledger rows.
-      const whereClause = opts.target_id
-        ? and(
-            eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id),
-						eq(polyCopyTradeFills.targetId, opts.target_id),
-          )
-        : eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id);
+      const whereClause = and(
+        eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id),
+        opts.target_id ? eq(polyCopyTradeFills.targetId, opts.target_id) : undefined,
+        opts.execution_key_prefix !== undefined
+          ? sql`starts_with(${polyCopyTradeFills.fillId}, ${opts.execution_key_prefix})`
+          : undefined,
+      );
 
       // Explicit projection (dashboard floor fix) — see LEDGER_ROW_COLUMNS.
       const rows = await deps.db
         .select(LEDGER_ROW_COLUMNS)
         .from(polyCopyTradeFills)
         .where(whereClause)
-        .orderBy(desc(polyCopyTradeFills.observedAt))
+        .orderBy(
+          ...(opts.unresolved_first ? [sql`case when ${unresolvedOrder} then 0 else 1 end`] : []),
+          desc(polyCopyTradeFills.observedAt), desc(polyCopyTradeFills.clientOrderId),
+        )
         .limit(limit);
 
       return rows.map(mapLedgerRow);
@@ -2034,26 +2041,6 @@ type AnyDb = any;
       incomingCost >= 0 &&
       incomingCost < cost
     );
-  }
-
-  /** Match numeric(..., 8) persistence, including decimal half-up rounding.
-   * Compare the decimal sent to PostgreSQL, never a binary epsilon. Native
-   * receipts may stringify in exponent notation, which parseUnits does not take.
-   */
-  function persistedLedgerShares(value: number | string): bigint {
-    const text = String(value);
-    const [coefficient = "", exponent] = text.split(/[eE]/);
-    if (exponent === undefined) return parseUnits(text, 8);
-    const negative = coefficient.startsWith("-");
-    const [whole = "", fraction = ""] = (negative ? coefficient.slice(1) : coefficient).split(".");
-    const digits = whole + fraction;
-    const point = whole.length + Number(exponent);
-    const decimal = point <= 0
-      ? `0.${"0".repeat(-point)}${digits}`
-      : point >= digits.length
-        ? digits + "0".repeat(point - digits.length)
-        : `${digits.slice(0, point)}.${digits.slice(point)}`;
-    return parseUnits((negative ? "-" : "") + decimal, 8);
   }
 
   /** Filled and positive-fill canceled writes must save or match the cumulative fill. */
