@@ -18,6 +18,7 @@ import {
 	selectCancelLatencySamples,
 	summarizeCancelLatency,
 } from "@/features/trading/cancel-latency";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 const range = (n: number, start = 1) =>
 	Array.from({ length: n }, (_, i) => start + i);
@@ -128,6 +129,7 @@ describe("selectCancelLatencySamples", () => {
 			1_000,
 			CENSORED_CANCEL_MS,
 		]);
+		expect(selection.buildRecords).toHaveLength(4);
 		expect(selection.droppedOtherBuild).toBe(2);
 		expect(selection.droppedOtherAccount).toBe(1);
 	});
@@ -136,5 +138,13 @@ describe("selectCancelLatencySamples", () => {
 		expect(() =>
 			selectCancelLatencySamples([line({})], { buildSha: "d4bc" }),
 		).toThrow(/7 characters/);
+	});
+});
+
+describe("CANCEL_TIMING_EVENT", () => {
+	it("repeats the registered event name", () => {
+		expect(cancelLatency.CANCEL_TIMING_EVENT).toBe(
+			EVENT_NAMES.POLY_QUOTE_SESSION_CANCEL_TIMING,
+		);
 	});
 });

@@ -101,6 +101,8 @@ const SAMPLE_TRIGGER = "book_change";
 export interface CancelLatencySelection<T> {
 	/** Stale-quote cancels of the build, oldest first, with their sample. */
 	readonly samples: ReadonlyArray<{ readonly record: T; readonly ms: number }>;
+	/** Every cancel_timing line of the build and account, sampled or not. */
+	readonly buildRecords: readonly T[];
 	/** cancel_timing lines written by another build, or with no build stamp. */
 	readonly droppedOtherBuild: number;
 	/** cancel_timing lines of another billing account. */
@@ -123,6 +125,7 @@ export function selectCancelLatencySamples<T extends Record<string, unknown>>(
 	let droppedOtherBuild = 0;
 	let droppedOtherAccount = 0;
 	const samples: Array<{ record: T; ms: number }> = [];
+	const buildRecords: T[] = [];
 	for (const record of records) {
 		if (record.event !== CANCEL_TIMING_EVENT) continue;
 		const build = record.implementation_revision;
@@ -137,6 +140,7 @@ export function selectCancelLatencySamples<T extends Record<string, unknown>>(
 			droppedOtherAccount += 1;
 			continue;
 		}
+		buildRecords.push(record);
 		if (!SAMPLE_PATHS.has(record.path)) continue;
 		if (record.trigger_reason !== SAMPLE_TRIGGER) continue;
 		if (record.still_owned === true) {
@@ -148,5 +152,5 @@ export function selectCancelLatencySamples<T extends Record<string, unknown>>(
 			samples.push({ record, ms });
 		}
 	}
-	return { samples, droppedOtherBuild, droppedOtherAccount };
+	return { samples, buildRecords, droppedOtherBuild, droppedOtherAccount };
 }

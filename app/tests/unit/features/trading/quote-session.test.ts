@@ -1126,7 +1126,65 @@ describe("quote session", () => {
 			});
 		});
 
-		it("logs one line per venue cancel on every path, with no frame outside an evaluation", async () => {
+		it("times the withdrawal of an unrecorded order on the venue only", async () => {
+			const h = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+				delays: { cancel: 45 },
+			});
+			await h.session.idle();
+			const lines = cancelTiming(h.lines);
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toMatchObject({
+				path: "withdraw",
+				cancel_reason: "quote_receipt_write_failed",
+				venue_ms: 45,
+				ledger_ms: null,
+				frame_to_ack_ms: null,
+				venue_outcome: "canceled",
+				settled: null,
+				still_owned: false,
+			});
+		});
+
+		it("marks a failed orphan cancel at start as possibly still resting", async () => {
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						quoting: false,
+						reason: "pre_game",
+						status: "skipped",
+					}),
+				openRows: [
+					{
+						client_order_id: "coid-old",
+						order_id: "ord-old",
+						status: "open",
+						billing_account_id: "billing-1",
+						target_id: TARGET,
+						market_id: MARKET,
+						token_id: A,
+						created_at: new Date(0),
+						mode: "paper",
+						limit_price: 0.47,
+					} as OpenOrderRow,
+				],
+				failCancel: new Set(["ord-old"]),
+			});
+			await h.session.idle();
+			expect(
+				cancelTiming(h.lines).find((line) => line.path === "sync"),
+			).toMatchObject({
+				order_id: "ord-old",
+				settled: false,
+				still_owned: true,
+				venue_outcome: "error",
+				frame_to_ack_ms: null,
+			});
+		});
+
+		it("logs one line per venue cancel on the blocked and stop paths, with no frame outside an evaluation", async () => {
 			let blocked = false;
 			const h = harness({
 				decide: () =>

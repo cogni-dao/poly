@@ -209,7 +209,14 @@ async function main(): Promise<void> {
 		cancel_lines: records.length,
 		dropped_other_build: selection.droppedOtherBuild,
 		dropped_other_account: selection.droppedOtherAccount,
-		cancel_lines_by_path: countBy(records, "path"),
+		build_cancel_lines: selection.buildRecords.length,
+		build_cancel_lines_by_path: countBy(selection.buildRecords, "path"),
+		// Ledger cross-check: compare with the session's canceled ledger rows
+		// by cancel reason over the same window, as a coverage ratio.
+		settled_by_cancel_reason: countBy(
+			selection.buildRecords.filter((row) => row.settled === true),
+			"cancel_reason",
+		),
 		stale_quote_samples: selection.samples.length,
 		frame_to_ack: summary,
 		cancelP95Ms: summary.p95Ms,

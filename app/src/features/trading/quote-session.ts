@@ -525,49 +525,54 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		readonly outcome: CancelOrderOutcome | null;
 		readonly span: CancelSpan;
 		readonly settled: boolean | null;
-		/** The withdraw path logs before its bookkeeping: it passes null. */
-		readonly stillOwned?: null;
+		/**
+		 * The quote may still rest at the venue (the cancel failed); null when
+		 * the caller cannot tell yet.
+		 */
+		readonly mayRest: boolean | null;
 	}): void {
 		const { context, outcome, span, ackMs } = input;
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_QUOTE_SESSION_CANCEL_TIMING,
-				path: context.path,
-				cancel_reason: input.reason,
-				trigger_reason: context.trigger?.reason ?? null,
-				// A wake merged into a later evaluation can predate the quote; the
-				// exposure starts when the quote rested, never before.
-				frame_to_ack_ms:
-					ackMs !== null && context.trigger
-						? Math.max(
-								0,
-								ackMs - exposureStartMs(context.trigger, input.target),
-							)
-						: null,
-				frame_clamped:
-					context.trigger !== null &&
-					input.target.placedAtMs !== undefined &&
-					input.target.placedAtMs > context.trigger.observedAtMs,
-				queue_ms: context.queueMs,
-				decide_ms: context.decideMs,
-				decision_write_ms: context.decisionWriteMs,
-				venue_ms: Math.max(0, input.venueEndMs - input.startMs),
-				order_read_ms: span.readMs,
-				ledger_ms: span.ledgerMs,
-				total_ms: Math.max(0, input.endMs - input.startMs),
-				venue_outcome: outcome?.status ?? "error",
-				confirmed: outcome?.status === "canceled",
-				settled: input.settled,
-				/** The quote may still rest: the read counts it as a failed cancel. */
-				still_owned:
-					input.stillOwned === null
-						? null
-						: owned.some((row) => row.orderId === input.target.orderId),
-				order_id: input.target.orderId,
-				token_id: input.target.tokenId,
-			},
-			"quote cancel timing",
-		);
+		// A log failure must never mask the cancel's own result or error.
+		try {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_CANCEL_TIMING,
+					path: context.path,
+					cancel_reason: input.reason,
+					trigger_reason: context.trigger?.reason ?? null,
+					// A wake merged into a later evaluation can predate the quote; the
+					// exposure starts when the quote rested, never before.
+					frame_to_ack_ms:
+						ackMs !== null && context.trigger
+							? Math.max(
+									0,
+									ackMs - exposureStartMs(context.trigger, input.target),
+								)
+							: null,
+					frame_clamped:
+						context.trigger !== null &&
+						input.target.placedAtMs !== undefined &&
+						input.target.placedAtMs > context.trigger.observedAtMs,
+					queue_ms: context.queueMs,
+					decide_ms: context.decideMs,
+					decision_write_ms: context.decisionWriteMs,
+					venue_ms: Math.max(0, input.venueEndMs - input.startMs),
+					order_read_ms: span.readMs,
+					ledger_ms: span.ledgerMs,
+					total_ms: Math.max(0, input.endMs - input.startMs),
+					venue_outcome: outcome?.status ?? "error",
+					confirmed: outcome?.status === "canceled",
+					settled: input.settled,
+					/** The quote may still rest: the read counts it as a failed cancel. */
+					still_owned: input.mayRest,
+					order_id: input.target.orderId,
+					token_id: input.target.tokenId,
+				},
+				"quote cancel timing",
+			);
+		} catch {
+			// Timing is observability only.
+		}
 	}
 
 	/**
@@ -587,6 +592,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let ackMs: number | null = null;
 		let outcome: CancelOrderOutcome | null = null;
 		let settled = false;
+		let mayRest = false;
 		try {
 			try {
 				outcome = await deps.venue.cancelOrder(target.orderId);
@@ -608,6 +614,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 			await settleCancel(target, reason, outcome, span);
 			settled = true;
+		} catch (error) {
+			// CancelFailedError is thrown exactly when the order may still rest;
+			// a ledger error after the venue let go of the order is not that.
+			mayRest = error instanceof CancelFailedError;
+			throw error;
 		} finally {
 			logCancelTiming({
 				target,
@@ -620,6 +631,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				outcome,
 				span,
 				settled,
+				mayRest,
 			});
 		}
 	}
@@ -1093,7 +1105,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					outcome,
 					span: noSpan,
 					settled: null,
-					stillOwned: null,
+					// canceled/unconfirmed: off the book; otherwise the read below decides.
+					mayRest:
+						outcome.status === "canceled" || outcome.status === "unconfirmed"
+							? false
+							: null,
 				});
 			} catch (cancelError) {
 				const failedAtMs = deps.now();
@@ -1108,7 +1124,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					outcome: null,
 					span: noSpan,
 					settled: false,
-					stillOwned: null,
+					mayRest: true,
 				});
 				log.error(
 					{
