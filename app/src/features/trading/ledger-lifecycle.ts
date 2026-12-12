@@ -191,6 +191,7 @@ export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order
 		].includes(String(final.fill_evidence)) &&
 		final.filled_size_usdc !== undefined &&
 		final.filled_size_usdc !== null &&
+    (typeof final.filled_size_usdc !== "string" || /^[0-9]+(?:\.[0-9]+)?$/.test(final.filled_size_usdc)) &&
     Number.isFinite(numeric(final.filled_size_usdc)) && Number.isFinite(filled) &&
     numeric(final.filled_size_usdc) >= filled &&
     ((final.fill_evidence === "explicit_zero_size_matched" && numeric(final.filled_size_usdc) === 0) ||
@@ -217,7 +218,7 @@ export function finalCancellationObservation(
 	const matched = receipt.attributes?.sizeMatched;
 	const explicitZero =
 		(typeof matched === "number" ||
-			(typeof matched === "string" && matched.trim() !== "")) &&
+			(typeof matched === "string" && /^[0-9]+(?:\.[0-9]+)?$/.test(matched))) &&
 		Number.isFinite(Number(matched)) &&
 		Number(matched) === 0;
 	const shares = receipt.total_shares;

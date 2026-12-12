@@ -1677,7 +1677,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		const matchedShares = Number(open.size_matched);
 		if (
       (typeof open.size_matched !== "number" && typeof open.size_matched !== "string") ||
-      (typeof open.size_matched === "string" && open.size_matched.trim() === "") ||
+      (typeof open.size_matched === "string" && !/^[0-9]+(?:\.[0-9]+)?$/.test(open.size_matched)) ||
       !Number.isFinite(matchedShares) || matchedShares < 0
     ) {
 			throw new FillAccountingPendingError(
@@ -2484,7 +2484,7 @@ export function aggregateRealizedFillForOrder(
 
 function finitePositive(value: unknown): number | null {
   if ((typeof value !== "number" && typeof value !== "string") ||
-      (typeof value === "string" && value.trim() === "")) return null;
+      (typeof value === "string" && !/^[0-9]+(?:\.[0-9]+)?$/.test(value))) return null;
 	const parsed = Number(value);
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }

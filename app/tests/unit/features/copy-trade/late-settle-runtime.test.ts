@@ -3168,7 +3168,19 @@ describe("ownership repair", () => {
 		});
 		return adapter;
 	}
-	it.each([null, undefined, "", " ", false, [], -1, "NaN"])(
+	it.each([
+		null,
+		undefined,
+		"",
+		" ",
+		false,
+		[],
+		-1,
+		"NaN",
+		"0x0",
+		"0b0",
+		"0e0",
+	])(
 		"refuses absent or malformed wire matched quantity %j",
 		async (matched) => {
 			const adapter = adapterFor(() => ({
@@ -3182,7 +3194,7 @@ describe("ownership repair", () => {
 			await expect(adapter.getOrder("boundary-order")).rejects.toThrow();
 		},
 	);
-	it.each([null, "", "bad", "NaN", -1, Number.POSITIVE_INFINITY])(
+	it.each([null, "", "bad", "NaN", -1, Number.POSITIVE_INFINITY, "0x1"])(
 		"retains canceled recovery for invalid saved positive cost %j",
 		(cost) => {
 			const row = boundaryRow({
@@ -3367,7 +3379,7 @@ describe("ownership repair", () => {
 		});
 		expect(ledgerCountedIntentUsdc(row)).toBe(0);
 	});
-	it.each(["unknown", "regression", "missing_row"] as const)(
+	it.each(["unknown", "non_decimal", "regression", "missing_row"] as const)(
 		"does not acknowledge durable final accounting on %s",
 		async (kind) => {
 			const row = boundaryRow({
@@ -3406,7 +3418,9 @@ describe("ownership repair", () => {
 				await expect(
 					writeProductionReceipt(row, {
 						client_order_id: row.client_order_id,
-						receipt: canceled(kind === "unknown" ? null : "0"),
+						receipt: canceled(
+							kind === "unknown" ? null : kind === "non_decimal" ? "0x0" : "0",
+						),
 						observation: "venue_get_order",
 					}),
 				).rejects.toThrow();
