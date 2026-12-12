@@ -125,6 +125,7 @@ import {
 } from "viem";
 import { polygon } from "viem/chains";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { recordPlacementStage } from "@/shared/observability/placement-stage";
 
 /** Provider identifier pinned into the AEAD AAD envelope. */
 const CREDENTIAL_PROVIDER = "polymarket_clob";
@@ -1479,12 +1480,18 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         .from(polyCopyTradeFills)
         .where(capWindow("1 hour"));
 
+      const statementStartedAt = performance.now();
       const [row] = await this.hotPathDb
         .select({
           connection: polyWalletConnections,
           grant: polyWalletGrants,
           spent24h: sql<string | number | null>`(${spent24hQuery})`,
           fillsLastHour: sql<string | number | null>`(${fillsLastHourQuery})`,
+          // Server-side execution time, evaluated last in the select list
+          // (approximate: excludes parse and result transfer).
+          dbExecMs: sql<
+            string | number | null
+          >`extract(epoch from (clock_timestamp() - statement_timestamp())) * 1000`,
         })
         .from(polyWalletConnections)
         .leftJoin(
@@ -1506,6 +1513,14 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         // (ONE_ACTIVE_WALLET_PER_TENANT), same as the old `ORDER BY created_at DESC LIMIT 1`.
         .orderBy(desc(polyWalletGrants.createdAt))
         .limit(1);
+      // bug.5129 wait-vs-statement split on the placement's place_timing line:
+      // wall = pool acquire wait + network + execution; exec = execution only.
+      const dbWallMs = performance.now() - statementStartedAt;
+      recordPlacementStage("authorize_db_wall_ms", Math.round(dbWallMs));
+      const dbExecMs = Number(row?.dbExecMs ?? Number.NaN);
+      if (Number.isFinite(dbExecMs)) {
+        recordPlacementStage("authorize_db_exec_ms", Math.round(dbExecMs));
+      }
 
       // APPROVALS_BEFORE_PLACE — `no_connection` (never provisioned) and
       // `trading_not_ready` (provisioned but hasn't run the 6 approvals) are
@@ -1602,10 +1617,24 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         );
       }
 
-      // An unreadable aggregate fails closed (NaN never passes a `>` check).
+      // An unreadable cap aggregate is a read failure, not a cap decision: fail
+      // closed as `backend_unreachable` before either cap is judged.
       const spent24h = Number(row.spent24h ?? Number.NaN);
+      const fillsLastHour = Number(row.fillsLastHour ?? Number.NaN);
+      if (!Number.isFinite(spent24h) || !Number.isFinite(fillsLastHour)) {
+        this.log.warn(
+          { billing_account_id: billingAccountId, grant_id: grant.id },
+          "unreadable cap aggregate on authorize — refusing to authorize"
+        );
+        return this.denyAuthorization(
+          billingAccountId,
+          intent,
+          "backend_unreachable",
+          grant.id
+        );
+      }
       const dailyCap = Number(grant.dailyUsdcCap);
-      if (!Number.isFinite(spent24h) || spent24h + intent.usdcAmount > dailyCap) {
+      if (spent24h + intent.usdcAmount > dailyCap) {
         return this.denyAuthorization(
           billingAccountId,
           intent,
@@ -1614,11 +1643,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         );
       }
 
-      const fillsLastHour = Number(row.fillsLastHour ?? Number.NaN);
-      if (
-        !Number.isFinite(fillsLastHour) ||
-        fillsLastHour >= grant.hourlyFillsCap
-      ) {
+      if (fillsLastHour >= grant.hourlyFillsCap) {
         return this.denyAuthorization(
           billingAccountId,
           intent,

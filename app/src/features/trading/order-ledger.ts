@@ -29,6 +29,7 @@ import { isFixedQualificationReservation } from "@/features/deploy-qualification
 import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { noteLedgerInsertMs } from "./place-timing";
 import {
   polyAlgorithmInputSnapshots,
   polyCopyTradeDecisions,
@@ -347,7 +348,31 @@ function materializeIntentAggregates(
 export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
   const log = deps.logger.child({ component: "order-ledger" });
   // bug.5129 — per-order placement writes go to the trading hot-path pool when wired.
-  const hotDb = deps.hotDb ?? deps.db;
+  // HOT_WRITE_FALLS_BACK: a failed hot-pool write (53300, statement timeout, dead
+  // connection) is retried ONCE on the shared service pool. Each of these writes
+  // is idempotent by client_order_id (markReceipt is monotonic), so a retry after
+  // an ambiguous failure cannot double-apply.
+  const onHotPool = async <T>(
+    op: "mark_order_id" | "mark_error" | "mark_canceled",
+    clientOrderId: string,
+    write: (db: AnyDb) => Promise<T>,
+  ): Promise<T> => {
+    if (!deps.hotDb || deps.hotDb === deps.db) return write(deps.db);
+    try {
+      return await write(deps.hotDb);
+    } catch (err) {
+      log.warn(
+        {
+          event: EVENT_NAMES.POLY_LEDGER_HOT_POOL_FALLBACK,
+          op,
+          client_order_id: clientOrderId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        "trading pool write failed; retrying once on the service pool",
+      );
+      return write(deps.db);
+    }
+  };
 
   // `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
   // transaction around each tenant-scoped read so Postgres RLS on
@@ -416,6 +441,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       // serializing concurrent inserts on the same (billing, market, token)
       // tuple, same semantics as the root path.
       insertPending: async (input: TenantScopedInsertPendingInput) => {
+        // bug.5129: the executor's place_timing line reads this as ledger_insert_ms.
+        const insertStartedAt = performance.now();
         // Venue read first, OUTSIDE the tenant transaction (see the `mode`
         // param docs on `insertPendingOnDb`).
         const mode = await deps.resolveExecutionMode(ctx.billing_account_id);
@@ -431,6 +458,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						true,
 					),
         );
+        noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
         return mode;
       },
       readOperation: (target_id, fill_id) =>
@@ -452,6 +480,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.clientOrderId, receipt.client_order_id),
           ) ?? sql`false`, true)),
       claimPending: async (input: TenantScopedInsertPendingInput) => {
+        const insertStartedAt = performance.now();
         const mode = await deps.resolveExecutionMode(ctx.billing_account_id);
         const inserted = await scoped(async (tx) =>
           insertPendingOnDb(tx, {
@@ -460,6 +489,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             created_by_user_id: ctx.created_by_user_id,
           }, mode, true),
         );
+        noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
         return { inserted, mode };
       },
       recordDecision: async (input: TenantScopedRecordDecisionInput) => {
@@ -1443,12 +1473,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     // running on `deps.db`. `forTenant(ctx).insertPending` is the
     // RLS-enforced canonical surface; both paths share one implementation.
     async insertPending(input: InsertPendingInput): Promise<void> {
+      const insertStartedAt = performance.now();
       const mode = await deps.resolveExecutionMode(input.billing_account_id);
       await insertPendingOnDb(deps.db, input, mode);
+      noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
     },
 
-    markOrderId: (params) => markReceiptOnDb(hotDb, params,
-      eq(polyCopyTradeFills.clientOrderId, params.client_order_id)),
+    markOrderId: (params) =>
+      onHotPool("mark_order_id", params.client_order_id, (db) =>
+        markReceiptOnDb(db, params,
+          eq(polyCopyTradeFills.clientOrderId, params.client_order_id))),
 
     async markError(params: {
       client_order_id: string;
@@ -1461,7 +1495,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         params.error.length > 512
           ? `${params.error.slice(0, 512)}…`
           : params.error;
-      await hotDb
+      await onHotPool("mark_error", params.client_order_id, (db) => db
         .update(polyCopyTradeFills)
         .set({
 					status: sql`CASE WHEN ${polyCopyTradeFills.orderId} IS NOT NULL
@@ -1477,7 +1511,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						},
           )}::jsonb`,
         })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id));
+        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id)));
     },
 
     // bug.5022 — legacy root entry point. Delegates to `recordDecisionOnDb`
@@ -1693,7 +1727,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       client_order_id: string;
       reason: LedgerCancelReason;
     }): Promise<void> {
-      await hotDb
+      await onHotPool("mark_canceled", params.client_order_id, (db) => db
         .update(polyCopyTradeFills)
         .set({
           status: "canceled",
@@ -1702,7 +1736,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						{ reason: params.reason },
           )}::jsonb`,
         })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id));
+        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id)));
     },
 
     async markPositionClosedByAsset(

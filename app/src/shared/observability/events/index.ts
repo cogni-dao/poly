@@ -150,8 +150,11 @@ export const EVENT_NAMES = {
 		"feature.poly_wallet_positions_close.complete",
 
 	// bug.5129 — one info line per executor placeIntent (live and paper, every algorithm):
-	// outcome, authorize_ms, collateral_ms, venue_ms, ledger_insert_ms (when the caller timed it), total_ms.
+	// outcome, reason, authorize_ms, authorize_db_{wall,exec,wait}_ms, collateral_ms, venue_ms,
+	// ledger_insert_ms, event_loop_lag_max_ms, executor_total_ms.
 	POLY_TRADE_EXECUTOR_PLACE_TIMING: "poly.trade.executor.place_timing",
+	// bug.5129 — a trading-pool ledger write failed and was retried once on the service pool (warn).
+	POLY_LEDGER_HOT_POOL_FALLBACK: "poly.ledger.hot_pool_fallback",
 	// Push-on-wake mirror dispatch (task.5017)
 	POLY_MIRROR_ASSIGNMENT_RETIRED: "poly.mirror.assignment_retired",
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",

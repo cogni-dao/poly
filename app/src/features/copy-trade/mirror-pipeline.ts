@@ -37,7 +37,6 @@ import {
 
 import {
   AlreadyRestingError,
-  noteLedgerInsertMs,
   type OpenOrderRow,
   type OrderLedger,
   PositionCapReachedError,
@@ -1944,8 +1943,6 @@ async function executeMirrorOrder(
   let placementMode: "live" | "paper";
   let venueDispatchStarted = false;
   try {
-    // bug.5129 — the executor's place_timing line reports this as ledger_insert_ms.
-    const insertStartedAt = Date.now();
     placementMode = await tenantLedger.insertPending({
       target_id: deps.target.target_id,
       fill_id: fill.fill_id,
@@ -1961,7 +1958,6 @@ async function executeMirrorOrder(
           }
         : {}),
     });
-    noteLedgerInsertMs(intent, Date.now() - insertStartedAt);
   } catch (err: unknown) {
     // DB partial unique index races past the app-level gate → same skip outcome.
     if (err instanceof AlreadyRestingError) {

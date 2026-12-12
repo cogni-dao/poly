@@ -97,7 +97,9 @@ import {
   type PlaceStageTimings,
   type PlaceTimingOutcome,
   placeTimingFields,
+  startEventLoopLagProbe,
 } from "@/features/trading/place-timing";
+import { runInPlacementStage } from "@/shared/observability/placement-stage";
 
 export {
   classifyClobCredentialRotationError,
@@ -111,10 +113,13 @@ const BUY_COLLATERAL_RESERVE_BPS = 1_000;
 const USDC_ATOMIC_SCALE = 1_000_000;
 
 /**
- * bug.5129 — run one `placeIntent` and emit ONE `poly.trade.executor.place_timing`
- * line with its stage split, whatever the outcome. A `not_authorized` refusal
- * (authorize, balance or allowance preflight) logs `denied` with its reason; any
- * other throw logs `error`. The receipt and the thrown error pass through unchanged.
+ * bug.5129 — run one `placeIntent` inside the placement stage record (the ONE
+ * timing seam, `@/shared/observability/placement-stage`) and emit ONE
+ * `poly.trade.executor.place_timing` line with its stage split, whatever the
+ * outcome. Nested code (the authorize statement) adds its own stages to the same
+ * record. A `not_authorized` refusal (authorize, balance or allowance preflight)
+ * logs `denied` with its reason; any other throw logs `error`. The receipt and the
+ * thrown error pass through unchanged.
  */
 export async function runTimedPlacement(
   logger: Pick<Logger, "info">,
@@ -125,10 +130,11 @@ export async function runTimedPlacement(
 ): Promise<OrderReceipt> {
   const stage: PlaceStageTimings = {};
   const startedAtMs = now();
+  const lagProbe = startEventLoopLagProbe();
   let outcome: PlaceTimingOutcome = "error";
   let reason: string | undefined;
   try {
-    const receipt = await run(stage);
+    const receipt = await runInPlacementStage(stage, () => run(stage));
     outcome = "placed";
     return receipt;
   } catch (err) {
@@ -138,6 +144,7 @@ export async function runTimedPlacement(
     }
     throw err;
   } finally {
+    const eventLoopLagMaxMs = lagProbe.stop();
     logger.info(
       {
         ...base,
@@ -150,6 +157,7 @@ export async function runTimedPlacement(
           endedAtMs: now(),
           outcome,
           reason,
+          eventLoopLagMaxMs,
         }),
       },
       "poly-trade-executor: placement stage timing"

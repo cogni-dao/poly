@@ -5,7 +5,8 @@
  * Module: `@tests/unit/bootstrap/placement-hot-path.test`
  * Purpose: bug.5129 placement hot path, unit level:
  *   (1) every executor placeIntent emits ONE `poly.trade.executor.place_timing` line
- *       with authorize_ms / collateral_ms / venue_ms / ledger_insert_ms / total_ms;
+ *       with authorize_ms / authorize_db_{wall,exec,wait}_ms / collateral_ms / venue_ms /
+ *       ledger_insert_ms / event_loop_lag_max_ms / executor_total_ms;
  *   (2) `authorizeIntent` decides from ONE awaited statement on the hot-path pool
  *       (it used to be five on the shared service pool), with the old deny order;
  *   (3) the trading pool size is explicit per DEPLOY_ENVIRONMENT and fits the role.
@@ -31,6 +32,7 @@ import {
   runTimedPlacement,
 } from "@/bootstrap/capabilities/poly-trade-executor";
 import { noteLedgerInsertMs } from "@/features/trading/place-timing";
+import { recordPlacementStage } from "@/shared/observability/placement-stage";
 
 function intent(): OrderIntent {
   return {
@@ -64,6 +66,10 @@ describe("poly.trade.executor.place_timing (one line per placeIntent)", () => {
       placed,
       async (stage) => {
         stage.authorize_ms = 12;
+        // Nested code (the authorize statement) reaches the same record via the seam.
+        await Promise.resolve();
+        recordPlacementStage("authorize_db_wall_ms", 10);
+        recordPlacementStage("authorize_db_exec_ms", 2);
         stage.collateral_ms = 3;
         stage.venue_ms = 250;
         return receipt;
@@ -81,11 +87,17 @@ describe("poly.trade.executor.place_timing (one line per placeIntent)", () => {
       outcome: "placed",
       reason: null,
       authorize_ms: 12,
+      authorize_db_wall_ms: 10,
+      authorize_db_exec_ms: 2,
+      authorize_db_wait_ms: 8,
       collateral_ms: 3,
       venue_ms: 250,
       ledger_insert_ms: 41,
-      total_ms: 270,
+      executor_total_ms: 270,
     });
+    expect(typeof info.mock.calls[0]?.[0].event_loop_lag_max_ms).toBe("number");
+    // Outside a placement, recording is a no-op.
+    expect(() => recordPlacementStage("authorize_db_wall_ms", 1)).not.toThrow();
   });
 
   it("logs a refusal as denied with its reason, null for stages that never ran, and rethrows", async () => {
@@ -113,10 +125,11 @@ describe("poly.trade.executor.place_timing (one line per placeIntent)", () => {
       outcome: "denied",
       reason: "cap_exceeded_daily",
       authorize_ms: 9,
+      authorize_db_wait_ms: null,
       collateral_ms: null,
       venue_ms: null,
       ledger_insert_ms: null,
-      total_ms: 9,
+      executor_total_ms: 9,
     });
   });
 
@@ -232,7 +245,11 @@ function adapterWith(row: unknown) {
   return { adapter, hot, shared };
 }
 
-const BUY = { side: "BUY" as const, usdcAmount: 2 };
+const BUY = {
+  side: "BUY" as const,
+  usdcAmount: 2,
+  marketConditionId: "0xcondition",
+};
 
 describe("authorizeIntent decides from ONE statement on the hot-path pool (bug.5129)", () => {
   it.each([
@@ -258,9 +275,13 @@ describe("authorizeIntent decides from ONE statement on the hot-path pool (bug.5
       { connection: connectionRow(), grant: grantRow(), spent24h: "0", fillsLastHour: "3" },
     ],
     [
-      "cap_exceeded_daily",
-      // An unreadable aggregate fails closed.
+      "backend_unreachable",
+      // An unreadable cap aggregate is a read failure: fail closed.
       { connection: connectionRow(), grant: grantRow(), spent24h: null, fillsLastHour: "0" },
+    ],
+    [
+      "backend_unreachable",
+      { connection: connectionRow(), grant: grantRow(), spent24h: "0", fillsLastHour: "x" },
     ],
   ])("denies %s", async (reason, row) => {
     const { adapter, hot, shared } = adapterWith(row);
@@ -302,7 +323,7 @@ describe("trading pool is explicit per DEPLOY_ENVIRONMENT and fits service_poly"
     env: { DEPLOY_ENVIRONMENT?: string; DB_TRADING_POOL_MAX?: number },
     injected?: { service: number; read: number }
   ) => {
-    const trading = resolveTradingPoolRequest(env);
+    const trading = resolveTradingPoolRequest({ ...env, DB_SERVICE_ROLE_BUDGET: 3 });
     return resolveServiceRoleBudget({
       requestedService: injected?.service ?? 1,
       requestedRead: injected?.read ?? 1,
@@ -312,46 +333,59 @@ describe("trading pool is explicit per DEPLOY_ENVIRONMENT and fits service_poly"
       requestedTrading: trading.requestedTrading,
     });
   };
+  const today = { serviceMax: 1, readMax: 1, tradingMax: 0, podTotal: 3, podBudget: 3 };
 
-  it("candidate-a and preview spend the pod's spare slot: 1 + 1 + 1 + trading 1 = 4", () => {
+  it("candidate-a and preview, knob unset: the pool is ON and takes the spare (1 + 1 + 1 + 1 = 4)", () => {
     for (const DEPLOY_ENVIRONMENT of ["candidate-a", "preview"]) {
       expect(budgetFor({ DEPLOY_ENVIRONMENT })).toMatchObject({
         serviceMax: 1,
         readMax: 1,
         tradingMax: 1,
         podTotal: 4,
+        tradingClamped: false,
       });
     }
   });
 
-  it("production carves trading out of the declared service pool; the role total is unchanged", () => {
+  it("production stays off until the candidate proof passes", () => {
     expect(
       budgetFor({ DEPLOY_ENVIRONMENT: "production" }, { service: 4, read: 2 })
-    ).toMatchObject({ serviceMax: 3, readMax: 2, tradingMax: 1, podTotal: 7 });
+    ).toMatchObject({ serviceMax: 4, readMax: 2, tradingMax: 0, podTotal: 7 });
   });
 
   it("an unlisted environment or DB_TRADING_POOL_MAX=0 keeps today's pools exactly", () => {
-    const today = { serviceMax: 1, readMax: 1, tradingMax: 0, podTotal: 3, podBudget: 3 };
     expect(budgetFor({})).toMatchObject(today);
     expect(budgetFor({ DEPLOY_ENVIRONMENT: "local" })).toMatchObject(today);
     expect(
       budgetFor({ DEPLOY_ENVIRONMENT: "candidate-a", DB_TRADING_POOL_MAX: 0 })
     ).toMatchObject(today);
-    expect(
-      budgetFor({ DEPLOY_ENVIRONMENT: "production", DB_TRADING_POOL_MAX: 0 }, { service: 4, read: 2 })
-    ).toMatchObject({ serviceMax: 4, readMax: 2, tradingMax: 0, podTotal: 7 });
   });
 
-  it("drops the trading pool rather than starve a shared pool", () => {
-    // Declared service 1 cannot be carved; a non-injected pod with no spare cannot host it.
-    expect(
-      budgetFor({ DEPLOY_ENVIRONMENT: "production" }, { service: 1, read: 1 })
-    ).toMatchObject({ serviceMax: 1, tradingMax: 0 });
-    expect(budgetFor({ DB_TRADING_POOL_MAX: 1 })).toMatchObject({
-      serviceMax: 1,
-      readMax: 1,
-      tradingMax: 0,
-      podTotal: 3,
+  it("never lets DB_TRADING_POOL_MAX push a shared-tier pod past the role limit of 4", () => {
+    for (const DB_TRADING_POOL_MAX of [2, 5, 50]) {
+      const b = budgetFor({ DEPLOY_ENVIRONMENT: "candidate-a", DB_TRADING_POOL_MAX });
+      expect(b).toMatchObject({ tradingMax: 1, podTotal: 4, tradingClamped: true });
+    }
+    // An unlisted lane at the default budget 3 has room for 1 under the role limit.
+    expect(budgetFor({ DB_TRADING_POOL_MAX: 3 })).toMatchObject({
+      tradingMax: 1,
+      podTotal: 4,
+      tradingClamped: true,
     });
+    // An operator-raised budget gets no extra slot from the trading knob.
+    const raised = resolveTradingPoolRequest({ DB_TRADING_POOL_MAX: 2, DB_SERVICE_ROLE_BUDGET: 4 });
+    expect(raised).toEqual({ requestedTrading: 2, podBudgetBonus: 0 });
+  });
+
+  it("an injected pod only carves from its declared service pool, keeping service >= 1", () => {
+    expect(
+      budgetFor({ DEPLOY_ENVIRONMENT: "production", DB_TRADING_POOL_MAX: 1 }, { service: 4, read: 2 })
+    ).toMatchObject({ serviceMax: 3, readMax: 2, tradingMax: 1, podTotal: 7 });
+    expect(
+      budgetFor({ DB_TRADING_POOL_MAX: 9 }, { service: 4, read: 2 })
+    ).toMatchObject({ serviceMax: 1, tradingMax: 3, podTotal: 7, tradingClamped: true });
+    expect(
+      budgetFor({ DB_TRADING_POOL_MAX: 1 }, { service: 1, read: 1 })
+    ).toMatchObject({ serviceMax: 1, tradingMax: 0, tradingClamped: true });
   });
 });

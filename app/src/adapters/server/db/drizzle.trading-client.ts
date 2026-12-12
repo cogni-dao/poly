@@ -14,20 +14,24 @@
  *   - NO_NESTED_ACQUIRE: no caller holds a transaction on another pool while it waits
  *     for this one, and no caller nests a second acquisition of this pool inside its
  *     own transaction (one connection would deadlock).
+ *   - BOUNDED_STATEMENTS: every statement carries TRADING_POOL_STATEMENT_TIMEOUT_MS
+ *     (also lock and idle-in-transaction timeouts), so one stuck statement cannot hold
+ *     the only connection. A timeout fails closed: authorize denies
+ *     `backend_unreachable`, the ledger writes fall back to the service pool.
  *   - FITS_THE_ROLE: the size comes from `resolveServiceRoleBudgetFromEnv().tradingMax`
  *     (`service-role-budget.ts`), counted in the same service_poly per-pod total.
- *   - IDENTICAL_WHEN_OFF: `tradingMax` 0 (unlisted DEPLOY_ENVIRONMENT, or
- *     DB_TRADING_POOL_MAX=0) returns the shared service pool itself.
+ *   - IDENTICAL_WHEN_OFF: `tradingMax` 0 returns the shared service pool itself.
+ *   - ANY_POD_MAY_OPEN: the venue lookup also serves two HTTP routes (wallet refresh,
+ *     position close), so a non-leader pod can open the pool briefly; it idles out
+ *     after TRADING_POOL_IDLE_TIMEOUT_SECONDS.
  *   - ONE_PER_PROCESS (bug.5066): held in the process registry.
  * Side-effects: IO (database connections) - only on first query.
  * Links: work/items/bug.5129, hub poly-runtime-budgets
  * @internal
  */
 
-import * as fullSchema from "@cogni/db-schema";
 import type { Database } from "@cogni/db-client";
-import { drizzle } from "drizzle-orm/postgres-js";
-import postgres from "postgres";
+import { createServiceTradingDbClient } from "@cogni/db-client/service";
 
 import { serverEnv } from "@/shared/env";
 import { processSingleton } from "@/shared/util/process-singleton";
@@ -38,22 +42,21 @@ import {
   resolveServiceRoleBudgetFromEnv,
 } from "./drizzle.service-client";
 
-/** Postgres `application_name` of the trading pool, visible in pg_stat_activity. */
-export const TRADING_POOL_APPLICATION_NAME = "cogni_service_trading";
+/** Statement, lock and idle-in-transaction timeout on the trading pool. */
+export const TRADING_POOL_STATEMENT_TIMEOUT_MS = 5_000;
+/** An idle trading connection hands its role slot back after this many seconds. */
+export const TRADING_POOL_IDLE_TIMEOUT_SECONDS = 20;
 
 export function getTradingDb(): Database {
   const budget = resolveServiceRoleBudgetFromEnv();
   if (budget.tradingMax < 1) return getServiceDb();
   return processSingleton("db.service-trading", () => {
     const env = serverEnv();
-    const client = postgres(env.DATABASE_SERVICE_URL, {
+    const db = createServiceTradingDbClient(env.DATABASE_SERVICE_URL, {
       max: budget.tradingMax,
-      // An idle trading connection hands its role slot back after 20 s.
-      idle_timeout: 20,
-      connect_timeout: 10,
-      connection: { application_name: TRADING_POOL_APPLICATION_NAME },
+      idleTimeoutSeconds: TRADING_POOL_IDLE_TIMEOUT_SECONDS,
+      statementTimeoutMs: TRADING_POOL_STATEMENT_TIMEOUT_MS,
     });
-    const db = drizzle(client, { schema: fullSchema }) as unknown as Database;
     logServicePoolConfigured("service_trading", budget.tradingMax, budget);
     return db;
   });

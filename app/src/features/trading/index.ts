@@ -75,4 +75,5 @@ export {
   type PlaceStageTimings,
   type PlaceTimingOutcome,
   placeTimingFields,
+  startEventLoopLagProbe,
 } from "./place-timing";

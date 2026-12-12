@@ -8,6 +8,7 @@ import { eq, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { createAppDbClient } from "@cogni/db-client";
 import { getAppDb } from "@/adapters/server/db/client";
 import { ledgerCountedIntentUsdc } from "@/features/trading/ledger-lifecycle";
 import { createOrderLedger } from "@/features/trading/order-ledger";
@@ -114,7 +115,7 @@ async function harness(mode: "live" | "paper" = "live", fixedQualification = fal
 		});
 		return id;
 	}
-	return { db, account, market, ledger, tenant, intent, seed };
+	return { db, account, userId, market, ledger, tenant, intent, seed };
 }
 
 describe("order exposure reservation (real PostgreSQL)", () => {
@@ -272,6 +273,48 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			await other.tenant.cumulativeIntentForMarketToken(h.market, "101"),
 		).toBe(1);
 	});
+
+	// bug.5129: the tenant path now runs lock → SUM → INSERT on the withTenantScope
+	// transaction itself (no SAVEPOINT). Prove the same serialization through it, on an
+	// app-role pool wide enough that both inserts really reach Postgres at once.
+	it.each(["insertPending", "claimPending"] as const)(
+		"serializes concurrent tenant-path %s inserts under RLS (bug.5129)",
+		async (method) => {
+			const h = await harness();
+			await h.seed("error", {}, `known-${h.account}`);
+			const wideAppDb = createAppDbClient(process.env.DATABASE_URL ?? "", { max: 4 });
+			try {
+				const ledger = createOrderLedger({
+					db: h.db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+					appDb: wideAppDb as unknown as PostgresJsDatabase<Record<string, unknown>>,
+					logger: pino({ enabled: false }),
+					resolveExecutionMode: async () => "live",
+				});
+				const tenant = ledger.forTenant({
+					billing_account_id: h.account,
+					created_by_user_id: h.userId,
+				});
+				const place = (input: InsertPendingInput) =>
+					method === "insertPending"
+						? tenant.insertPending(input)
+						: tenant.claimPending(input);
+				const results = await Promise.allSettled([
+					place(h.intent()),
+					place(h.intent()),
+					place(h.intent()),
+				]);
+				expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+				for (const r of results.filter((r) => r.status === "rejected")) {
+					expect(r.status === "rejected" && r.reason).toBeInstanceOf(
+						PositionCapReachedError,
+					);
+				}
+				expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(5);
+			} finally {
+				await wideAppDb.$client.end({ timeout: 5 });
+			}
+		},
+	);
 
   it("keeps live and paper dispatch within each account's own reservation", async () => {
     const live = await harness("live"); const paper = await harness("paper");

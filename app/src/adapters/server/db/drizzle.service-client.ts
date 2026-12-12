@@ -70,7 +70,13 @@ export function logServicePoolConfigured(
   requestedMax: number,
   budget: ServiceRoleBudget
 ): void {
-  makeLogger({ nodeId: getNodeId() }).info(
+  // bug.5129: a DB_TRADING_POOL_MAX that does not fit the role is clamped, never
+  // honored past the limit; that configuration error logs at warn.
+  const logger = makeLogger({ nodeId: getNodeId() });
+  const emit = budget.tradingClamped
+    ? logger.warn.bind(logger)
+    : logger.info.bind(logger);
+  emit(
     {
       event: EVENT_NAMES.DB_POOL_CONFIGURED,
       role,
@@ -83,6 +89,7 @@ export function logServicePoolConfigured(
             ? budget.readMax
             : budget.tradingMax,
       tradingMax: budget.tradingMax,
+      tradingClamped: budget.tradingClamped,
       leaderConnections: budget.leaderConnections,
       podTotal: budget.podTotal,
       podBudget: budget.podBudget,
