@@ -33,13 +33,21 @@ import {
 	startLateSettleJob,
 } from "@/bootstrap/jobs/late-settle.job";
 import {
+	ALGORITHM_DEFINITIONS,
+	evaluateAlgorithm,
+} from "@/features/copy-trade/algorithm-registry";
+import { joinLateSettleInput } from "@/features/copy-trade/late-settle/input-split";
+import {
+	cancelAllLateSettleBids,
 	createLateSettleMemory,
 	type LateSettleLedgerPort,
 	type LateSettleTriggerClient,
+	reconcileAmbiguousPlacements,
 	rowCommittedUsdc,
 	runLateSettleTick,
 } from "@/features/copy-trade/late-settle/runtime";
 import type { LedgerRow } from "@/features/trading";
+import { lateSettleTargetId } from "@/shared/util/poly-target-id";
 
 const NOW = 1_800_000_000_000;
 const ACCOUNT = "acct-1";
@@ -166,7 +174,11 @@ function memoryLedger() {
 			const r = rows.find((x) => x.client_order_id === client_order_id);
 			if (r) {
 				r.order_id = receipt.order_id;
-				r.status = receipt.status === "filled" ? "filled" : "open";
+				r.status = receipt.status;
+				r.attributes = {
+					...r.attributes,
+					filled_size_usdc: receipt.filled_size_usdc,
+				};
 			}
 		},
 		async markError({ client_order_id }) {
@@ -618,7 +630,7 @@ describe("runLateSettleTick", () => {
 			...deps(c, ledger, v, memory),
 			fills: async ({ price }) => ({ shares: 1, usdc: price }),
 		});
-		expect(ledger.rows.every((row) => row.status === "open")).toBe(true);
+		expect(ledger.rows.every((row) => row.status === "partial")).toBe(true);
 	});
 
 	it("keeps a closed market's order committed when the trade read hits its page cap", async () => {
@@ -992,6 +1004,18 @@ describe("runLateSettleTick", () => {
 				price: intent.limit_price,
 			});
 			throw new Error("venue call timed out: placeBuy");
+		};
+		const get = v.port.getOrder;
+		v.port.getOrder = async (orderId) => {
+			const result = await get(orderId);
+			return "found" in result
+				? {
+						found: {
+							...result.found,
+							status: v.cancelled.includes(orderId) ? "canceled" : "open",
+						},
+					}
+				: result;
 		};
 		const first = await runLateSettleTick(deps(c, ledger, v));
 		expect(first.placed).toBe(0);
@@ -1547,4 +1571,368 @@ it("retains cleanup ownership until a late receipt write cannot overwrite termin
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+describe("complete evaluation and recovery lifecycle", () => {
+	it.each([
+		"capacity",
+		"stale_book",
+		"edge",
+		"crossing",
+		"empty",
+		"invalid",
+	] as const)(
+		"saves replayable refusal-only evaluation without consuming an action slot: %s",
+		async (scenario) => {
+			const { c } = client(
+				() => (scenario === "empty" ? [] : [candidate()]),
+				scenario === "crossing" ? 0.99 : null,
+			);
+			const ledger = memoryLedger();
+			const v = venue();
+			const d = deps(c, ledger, v);
+			const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] =
+				[];
+			ledger.recordDecision = async (input) => {
+				records.push(input);
+			};
+			if (scenario === "capacity")
+				d.assignment = {
+					...assignment,
+					config: { ...assignment.config, allocatedCashUsdc: 1 },
+				};
+			if (scenario === "edge")
+				d.assignment = {
+					...assignment,
+					config: { ...assignment.config, marginPerShare: 0.02 },
+				};
+			if (scenario === "invalid")
+				d.assignment = {
+					...assignment,
+					config: { ...assignment.config, tailStopRate: -1 },
+				};
+			const book = c.getBookTop;
+			if (scenario === "stale_book")
+				c.getBookTop = async (...args) => ({
+					...(await book(...args)),
+					observedAtMs: NOW - 6_000,
+				});
+			const result = await runLateSettleTick(d);
+			expect(result.placed).toBe(0);
+			expect(v.placed).toHaveLength(0);
+			expect(ledger.rows).toHaveLength(0);
+			const expected =
+				scenario === "empty" || scenario === "invalid"
+					? 1
+					: result.plan?.rows.length;
+			expect(records.length).toBe(expected);
+			expect(records.length).toBeGreaterThan(0);
+			for (const record of records) {
+				expect(record.outcome).toBe("skipped");
+				expect(record.receipt).toBeNull();
+				expect(record.mode_override).toBeUndefined(); // tenant writer resolves mode, never a fake live mode
+				expect(record.lineage).toEqual(
+					expect.objectContaining({
+						algorithm_id: "poly.late-settle",
+						assignment_id: assignment.assignmentId,
+						correlation_id: `late-settle:${ACCOUNT}:${NOW}`,
+					}),
+				);
+				expect(record.input_snapshot?.input_snapshot_id).toBe(
+					record.lineage?.input_snapshot_id,
+				);
+				expect(record.intent.run_id).toBe(record.lineage?.correlation_id);
+				if (!record.input_snapshot) throw new Error("missing durable input");
+				if (scenario !== "invalid") {
+					const rebuilt = joinLateSettleInput(
+						record.input_snapshot.canonical_input as Parameters<
+							typeof joinLateSettleInput
+						>[0],
+						record.intent.run_facts as Parameters<
+							typeof joinLateSettleInput
+						>[1],
+					);
+					expect(rebuilt.nowMs).toBe(NOW);
+					const replay = evaluateAlgorithm({
+						definition: ALGORITHM_DEFINITIONS["poly.late-settle"],
+						input: rebuilt,
+						config: d.assignment.config,
+						implementationRevision: d.implementationRevision,
+						assignmentId: assignment.assignmentId,
+						correlationId: record.intent.run_id as string,
+					});
+					expect(replay.inputSnapshot).toEqual(record.input_snapshot);
+					expect(replay.decision.diagnostics.source_plan).toEqual(result.plan);
+				}
+			}
+			if (result.plan?.rows.length)
+				expect(records.map((r) => r.intent.planner_row)).toEqual(
+					result.plan.rows,
+				);
+			// A later valid evaluation can use the same level keys: skips reserve nothing.
+			d.assignment = assignment;
+			c.getBookTop = async (...args) => ({
+				...(await book(...args)),
+				bestAsk: null,
+			});
+			c.readSportsEvents = async () => [candidate()];
+			expect((await runLateSettleTick(d)).placed).toBe(2);
+		},
+	);
+
+	it("saves both refusal and execution meanings in a mixed evaluation", async () => {
+		const { c } = client(() => [candidate()], 0.995);
+		const ledger = memoryLedger();
+		const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+		ledger.recordDecision = async (input) => {
+			records.push(input);
+		};
+		const v = venue();
+		const result = await runLateSettleTick(deps(c, ledger, v));
+		expect(result.placed).toBe(1);
+		expect(result.refused).toBe(1);
+		expect(records.filter((r) => r.reason === "not_eligible")).toEqual([
+			expect.objectContaining({
+				outcome: "skipped",
+				receipt: null,
+				intent: expect.objectContaining({
+					planner_row: expect.objectContaining({
+						level: 0.995,
+						detail: "would_cross",
+					}),
+				}),
+			}),
+		]);
+		expect(records.filter((r) => r.reason === "planned")).toHaveLength(1);
+		expect(records.filter((r) => r.outcome === "placed")).toHaveLength(1);
+		expect(ledger.rows).toHaveLength(1);
+	});
+
+	it("fails closed before claims when a mixed evaluation's refusal cannot be saved", async () => {
+		const { c } = client(() => [candidate()], 0.995);
+		const ledger = memoryLedger();
+		ledger.recordDecision = async (input) => {
+			if (input.reason === "not_eligible")
+				throw new Error("refusal store unavailable");
+		};
+		const v = venue();
+		await expect(runLateSettleTick(deps(c, ledger, v))).rejects.toThrow(
+			"refusal store unavailable",
+		);
+		expect(v.placed).toHaveLength(0);
+		expect(ledger.rows).toHaveLength(0);
+	});
+
+	async function recovery() {
+		const ledger = memoryLedger();
+		const v = venue();
+		const { c } = client(() => []);
+		const d = deps(c, ledger, v);
+		d.assignment = {
+			...assignment,
+			config: { ...assignment.config, levels: [0.99] },
+		};
+		await ledger.claimPending({
+			target_id: lateSettleTargetId("0.9900"),
+			fill_id: "late-settle:ev1:0xcond:0.9900",
+			observed_at: new Date(NOW),
+			intent: {
+				provider: "polymarket",
+				market_id: "prediction-market:polymarket:0xcond",
+				outcome: "A",
+				side: "BUY",
+				size_usdc: 4.95,
+				limit_price: 0.99,
+				client_order_id: "pending-client",
+				attributes: { token_id: "111" },
+			},
+		});
+		v.openOrders.push({
+			orderId: "recovered",
+			tokenId: "111",
+			side: "BUY",
+			price: 0.99,
+		});
+		return { ledger, v, d };
+	}
+	const receipt = (
+		status: OrderReceipt["status"] = "open",
+		filled = 0,
+	): OrderReceipt => ({
+		order_id: "recovered",
+		client_order_id: "pending-client",
+		status,
+		filled_size_usdc: filled,
+		submitted_at: new Date(NOW).toISOString(),
+	});
+
+	it.each(["lookup", "write"] as const)(
+		"stop owns a reconciled match during delayed %s and fences late state",
+		async (phase) => {
+			vi.useFakeTimers();
+			try {
+				const { ledger, v, d } = await recovery();
+				let release = () => {};
+				const gate = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				let entered = false;
+				let stopped = false;
+				let reads = 0;
+				v.port.getOrder = async () => {
+					if (++reads === 1 && phase === "lookup") {
+						entered = true;
+						await gate;
+						return { found: receipt("open") };
+					}
+					return {
+						found: receipt(stopped ? "canceled" : "open", stopped ? 1.98 : 0),
+					};
+				};
+				const write = ledger.markOrderId;
+				let writes = 0;
+				ledger.markOrderId = async (p) => {
+					if (++writes === 1 && phase === "write") {
+						entered = true;
+						await gate;
+					}
+					await write(p);
+				};
+				const tick = runLateSettleTick({ ...d, stopped: () => stopped }).catch(
+					() => undefined,
+				);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(entered).toBe(true);
+				stopped = true;
+				// The resolved venue must survive an unavailable resolver and history.
+				d.venueFor = async () => {
+					throw new Error("resolver unavailable after stop");
+				};
+				ledger.listRows = async () => {
+					throw new Error("ledger unavailable after stop");
+				};
+				const stopping = cancelAllLateSettleBids(d).catch(() => undefined);
+				await vi.advanceTimersByTimeAsync(phase === "write" ? 31_000 : 0);
+				await stopping;
+				expect(v.cancelled).toContain("recovered");
+				release();
+				await vi.advanceTimersByTimeAsync(1);
+				await tick;
+				await Promise.all([...d.memory.pendingPlacements]);
+				expect(ledger.rows[0]?.status).toBe("canceled");
+				expect(ledger.rows[0] && rowCommittedUsdc(ledger.rows[0])).toBe(1.98);
+				expect(d.memory.orphans.size).toBe(0);
+				expect(v.placed).toHaveLength(0);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it("native stop cancels a matched order while its receipt write outlives shutdown", async () => {
+		vi.useFakeTimers();
+		try {
+			const { ledger, v, d } = await recovery();
+			let release = () => {};
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let entered = false;
+			let writes = 0;
+			let stopping = false;
+			const write = ledger.markOrderId;
+			ledger.markOrderId = async (p) => {
+				if (++writes === 1) {
+					entered = true;
+					await gate;
+				}
+				await write(p);
+			};
+			v.port.getOrder = async () => ({
+				found: receipt(stopping ? "canceled" : "partial", 1.98),
+			});
+			const lg = logger();
+			const stop = startLateSettleJob({ ...d, logger: lg as never });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(entered).toBe(true);
+			stopping = true;
+			const stopped = stop();
+			await vi.advanceTimersByTimeAsync(60_000);
+			await stopped;
+			expect(v.cancelled).toContain("recovered");
+			expect(lg.lines).toContainEqual(
+				expect.objectContaining({ phase: "job_stop", unresolved: true }),
+			);
+			expect(rowCommittedUsdc(ledger.rows[0] as LedgerRow)).toBe(4.95);
+			release();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(ledger.rows[0]?.status).toBe("canceled");
+			expect(rowCommittedUsdc(ledger.rows[0] as LedgerRow)).toBe(1.98);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(v.placed).toHaveLength(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([
+		"not_found",
+		"unavailable",
+		"partial",
+		"canceled",
+		"filled",
+	] as const)(
+		"keeps reconciliation ownership and cash until terminal persistence: %s",
+		async (status) => {
+			const { ledger, v, d } = await recovery();
+			const write = ledger.markOrderId;
+			let failed = false;
+			ledger.markOrderId = async (p) => {
+				if (!failed) {
+					failed = true;
+					throw new Error("receipt write failed");
+				}
+				await write(p);
+			};
+			v.port.getOrder = async () => {
+				if (status === "not_found") return { status: "not_found" };
+				if (status === "unavailable") throw new Error("lookup unavailable");
+				return {
+					found: receipt(
+						status,
+						status === "partial" || status === "canceled"
+							? 1.98
+							: status === "filled"
+								? 4.95
+								: 0,
+					),
+				};
+			};
+			await reconcileAmbiguousPlacements(d, ledger.rows, d.logger);
+			expect(v.cancelled).toContain("recovered");
+			const terminal = status === "filled" || status === "canceled";
+			expect(d.memory.orphans.size).toBe(terminal ? 0 : 1);
+			expect(rowCommittedUsdc(ledger.rows[0] as LedgerRow)).toBe(
+				status === "canceled" ? 1.98 : 4.95,
+			);
+			expect(v.placed).toHaveLength(0);
+		},
+	);
+
+	it("restart reattaches once and never resubmits a consumed level", async () => {
+		const { ledger, v, d } = await recovery();
+		v.port.getOrder = async () => ({ found: receipt("partial", 1.98) });
+		expect(await reconcileAmbiguousPlacements(d, ledger.rows, d.logger)).toBe(
+			1,
+		);
+		expect(d.memory.ownedOrders.has("recovered")).toBe(true);
+		const { c } = client(() => [candidate()]);
+		await runLateSettleTick({
+			...d,
+			client: c,
+			memory: createLateSettleMemory(),
+		});
+		expect(v.placed).toHaveLength(0);
+		expect(rowCommittedUsdc(ledger.rows[0] as LedgerRow)).toBe(4.95);
+	});
 });

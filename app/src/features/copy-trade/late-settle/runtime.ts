@@ -27,6 +27,10 @@
  *   - CANCEL_CONFIRMED — a cancel frees cash only after the venue reports the
  *     order canceled; an absent order stays open and retries.
  *   - UNKNOWN_IS_UNAVAILABLE — an unreadable ledger blocks the tenant's tick.
+ *   - RECORD_EVERY_DECISION — refused and empty evaluations save replay facts
+ *     without claiming an execution slot or recording a successful placement.
+ *   - OWN_BEFORE_AWAIT — a reconciled match is owned before lookup/persistence;
+ *     shutdown and late-write cleanup keep its identity and resolved venue.
  * Side-effects: IO through the injected ports; logs.
  * Links: https://poly.cognidao.org/knowledge/late-settle-algorithm, story.5038,
  *   task.1791071063
@@ -934,6 +938,44 @@ export async function runLateSettleTick(
 		null) as LateSettlePlan | null;
 	const byConditionFresh = new Map(fresh.map((c) => [c.conditionId, c]));
 
+	// Decisions append independently of execution slots. Even a blocked or empty
+	// evaluation needs its snapshot and run facts; a skipped row is never a fill.
+	const recordRefusal = (r?: LateSettleRow, index = 0) =>
+		deps.ledger.recordDecision({
+			target_id: lateSettleTargetId(
+				r?.level == null ? "evaluation" : levelKey(r.level),
+			),
+			fill_id: `${evaluation.lineage.correlation_id}:decision:${index}`,
+			outcome: "skipped",
+			reason: r?.reason ?? evaluation.decision.reason,
+			intent: {
+				...evaluation.lineage,
+				run_id: evaluation.lineage.correlation_id,
+				run_facts: evaluation.runFacts,
+				decision_status: evaluation.decision.status,
+				decision_reason: evaluation.decision.reason,
+				...(r
+					? {
+							condition_id: r.conditionId,
+							token_id: r.tokenId,
+							price_level: r.level,
+							detail: r.detail,
+							planner_row: r,
+						}
+					: { diagnostics: evaluation.decision.diagnostics }),
+			},
+			receipt: null,
+			decided_at: new Date(nowMs),
+			lineage: evaluation.lineage,
+			input_snapshot: evaluation.inputSnapshot,
+		});
+	if (!plan?.rows.length) await recordRefusal();
+	// Save every nonallocated row before any claim or dispatch, including
+	// already_placed bookkeeping. A failed write fails this evaluation closed.
+	for (const [index, r] of (plan?.rows ?? []).entries()) {
+		if (r.reason !== "allocated") await recordRefusal(r, index);
+	}
+
 	let placed = 0;
 	let refused = 0;
 	const toPlace: { r: LateSettleRow; source: SportsMoneylineCandidate }[] = [];
@@ -1484,7 +1526,8 @@ async function placeLevel(
  * with no match stays pending (slot blocked), logged once.
  */
 export async function reconcileAmbiguousPlacements(
-	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger" | "memory" | "now">,
+	deps: Pick<LateSettleTickDeps, "venueFor" | "ledger" | "memory" | "now"> &
+		Partial<Pick<LateSettleTickDeps, "stopped" | "stopSignal">>,
 	rows: readonly LedgerRow[],
 	log: LoggerPort,
 ): Promise<number> {
@@ -1506,6 +1549,7 @@ export async function reconcileAmbiguousPlacements(
 		const tokenId = strAttr(row, "token_id");
 		const price = numAttr(row, "limit_price");
 		if (!id || !tokenId || price === null) continue;
+		let owned: OrphanOrder | undefined;
 		try {
 			const venue = await withDeadline(deps.venueFor(row.mode), "venueFor");
 			let open = openByMode.get(row.mode);
@@ -1538,27 +1582,79 @@ export async function reconcileAmbiguousPlacements(
 				}
 				continue;
 			}
+			// Knowing the identity transfers ownership now, not after lookup or
+			// persistence. Stop must be able to cancel through this resolved venue.
+			known.add(match.orderId);
+			owned = {
+				orderId: match.orderId,
+				venue,
+				mode: row.mode,
+				clientOrderId: row.client_order_id,
+				conditionId: id.conditionId,
+				level: id.level,
+			};
+			deps.memory.ownedOrders.set(owned.orderId, owned);
+			const cleanupOwns = () =>
+				deps.stopped?.() ||
+				deps.stopSignal?.aborted ||
+				deps.memory.orphans.has(match.orderId) ||
+				!deps.memory.ownedOrders.has(match.orderId);
+			const cleanup = async () => {
+				// A completed stop may already have retired the order. Never
+				// re-persist a pre-stop observation after its terminal cleanup.
+				if (
+					owned &&
+					(deps.memory.ownedOrders.has(match.orderId) ||
+						deps.memory.orphans.has(match.orderId))
+				)
+					await cancelOrphan(
+						deps,
+						venue,
+						owned,
+						{},
+						"reconciliation stopped",
+						log,
+					);
+			};
+			if (cleanupOwns()) {
+				await cleanup();
+				continue;
+			}
 			const observed = await withDeadline(
 				venue.getOrder(match.orderId),
 				"getOrder",
 			).catch(() => null);
+			if (cleanupOwns()) {
+				await cleanup();
+				continue;
+			}
 			const receipt: OrderReceipt =
 				observed && "found" in observed
 					? { ...observed.found, client_order_id: row.client_order_id }
 					: {
 							order_id: match.orderId,
 							client_order_id: row.client_order_id,
-							status: "open",
-							filled_size_usdc: 0,
+							status:
+								(numAttr(row, "filled_size_usdc") ?? 0) > 0
+									? "partial"
+									: "open",
+							filled_size_usdc: numAttr(row, "filled_size_usdc") ?? 0,
 							submitted_at: new Date(deps.now()).toISOString(),
 						};
+			owned = { ...owned, receipt };
+			deps.memory.ownedOrders.set(owned.orderId, owned);
 			await persistOrderWrite(deps, row.client_order_id, () =>
 				deps.ledger.markOrderId({
 					client_order_id: row.client_order_id,
 					receipt,
 				}),
 			);
-			known.add(match.orderId);
+			if (cleanupOwns()) {
+				await cleanup();
+				continue;
+			}
+			if (receipt.status === "canceled" || receipt.status === "filled")
+				deps.memory.ownedOrders.delete(match.orderId);
 			attached += 1;
 			deps.memory.unmatchedPending.delete(row.client_order_id);
 			log.info(
@@ -1574,6 +1670,10 @@ export async function reconcileAmbiguousPlacements(
 				"late-settle ambiguous placement reconciled to a live venue order",
 			);
 		} catch (err: unknown) {
+			// A failed or late receipt write cannot abandon a known order. Reuse
+			// existing cleanup, including its continuation after outstanding writes.
+			if (owned?.venue)
+				await cancelOrphan(deps, owned.venue, owned, {}, errorDetail(err), log);
 			log.warn(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
