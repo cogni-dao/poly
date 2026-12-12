@@ -22,15 +22,19 @@
  *   - fills: Data API `/v2/activity` (type TRADE, filtered by `condition`). Never
  *     `/v2/trades` for a wallet's fills: it lists taker fills only, so a
  *     post-only maker shows none (see app/scripts/market-maker-pairs.mjs).
- *   - copy guard and planner identity: the wallet also copies RN1, so a copy
- *     order in a maker market would read as a maker fill. With a candidate
- *     agent key in `COGNI_NODE_API_KEY_CANDIDATE`, the read asks the order
- *     ledger (`/api/v1/poly/account/recent-attempts`, candidate-a) for every
- *     copy order placed for the RN1 target since `--since`, and drops each
- *     market that has one from the rules (listed as `copy_contaminated`). It
- *     also reads each market's placed maker decisions and reports their
- *     algorithm version ids: a read with more than one is two planners. Without
- *     the key both are reported `unavailable` and the verdict is not final.
+ *   - writer guard and planner identity: the account also runs copy targets
+ *     and other algorithms, so another writer's order in a maker market would
+ *     read as a maker fill. With a candidate agent key in
+ *     `COGNI_NODE_API_KEY_CANDIDATE`, the read pages the account's order
+ *     ledger (`/api/v1/poly/account/recent-attempts`, candidate-a, every
+ *     placed attempt since `--since`, any target) and drops from the rules
+ *     every market where a target other than that market's maker target placed
+ *     (listed as `other_writer_markets`). It reports each market's maker
+ *     algorithm version ids and config hashes. Version ids change with every
+ *     build, so they identify the build, not only the planner: confirm one
+ *     planner digest from the decision rows' `planner_digest` log field or the
+ *     serving build before citing a read that spans builds. Without the key
+ *     the guard is `unavailable` and both rules print `not_final`.
  *   - markouts: the market's public trade tape, `/v2/trades?condition=…&
  *     taker_only=false`, without our own wallet's prints. The price Δ after a
  *     fill is the VWAP of prints in fill + Δ ± 5 s (strictly after the fill),
@@ -276,26 +280,56 @@ async function fetchClosed(conditions) {
 	return closed;
 }
 
-/** Placed attempts of one ledger target since `sinceIso`, newest first; null without a key. */
-async function fetchPlacedAttempts(targetId, sinceIso, key) {
+/**
+ * Placed attempts on the flagship account since `sinceIso`, of one ledger
+ * target or (targetId null) of every target; null without a key. The
+ * account-wide view omits lineage, so planner identity reads per target.
+ */
+async function fetchPlacedAttempts(sinceIso, key, targetId = null) {
 	if (!key) return null;
 	const out = [];
-	let until;
+	let cursor;
+	let capturedAt;
 	for (let page = 0; page < LEDGER_MAX_PAGES; page++) {
 		const url = new URL("/api/v1/poly/account/recent-attempts", LEDGER_ORIGIN);
 		url.searchParams.set("billing_account_id", FLAGSHIP_BILLING_ACCOUNT);
-		url.searchParams.set("target_id", targetId);
 		url.searchParams.set("outcome", "placed");
 		url.searchParams.set("since", sinceIso);
+		if (targetId) url.searchParams.set("target_id", targetId);
 		url.searchParams.set("limit", String(LEDGER_PAGE));
-		if (until) url.searchParams.set("until", until);
+		if (cursor) {
+			url.searchParams.set("cursor", cursor);
+			url.searchParams.set("captured_at", capturedAt);
+		}
 		const body = await getJson(url, { authorization: `Bearer ${key}` });
-		const rows = body.attempts ?? [];
-		out.push(...rows);
-		if (rows.length < LEDGER_PAGE) break;
-		until = rows[rows.length - 1].decided_at;
+		out.push(...(body.attempts ?? []));
+		capturedAt ??= body.captured_at;
+		if (!body.next_cursor) return out;
+		cursor = body.next_cursor;
 	}
-	return out;
+	throw new Error(`ledger read exceeded ${LEDGER_MAX_PAGES} pages; narrow --since`);
+}
+
+/** The condition id of a ledger `market_id` (`prediction-market:polymarket:<id>`). */
+function conditionOf(marketId) {
+	return (marketId ?? "").replace(/^prediction-market:polymarket:/, "").toLowerCase();
+}
+
+/**
+ * Pure: per condition, the placed attempts split into the maker's and other
+ * writers'. A market with any other writer cannot be read as maker fills.
+ */
+export function splitWriters(attempts) {
+	const byCondition = new Map();
+	for (const a of attempts) {
+		const condition = conditionOf(a.market_id);
+		if (!condition) continue;
+		const entry = byCondition.get(condition) ?? { maker: [], others: [] };
+		if (a.target_id === makerTargetId(condition)) entry.maker.push(a);
+		else entry.others.push(a);
+		byCondition.set(condition, entry);
+	}
+	return byCondition;
 }
 
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop());
@@ -316,26 +350,28 @@ if (isMain) {
 		byCondition.set(k, [...(byCondition.get(k) ?? []), t]);
 	}
 	const closed = await fetchClosed([...byCondition.keys()]);
-	const copies = await fetchPlacedAttempts(copyTargetId(RN1_WALLET), sinceIso, key);
-	const copyMarkets = copies === null
-		? null
-		: new Set(copies.map((a) => (a.market_id ?? "").replace(/^prediction-market:polymarket:/, "").toLowerCase()));
+	const attempts = await fetchPlacedAttempts(sinceIso, key);
+	const writers = attempts === null ? null : splitWriters(attempts);
 	const markets = [];
 	const contaminated = [];
 	const fillLines = [];
 	const versions = new Set();
+	const configs = new Set();
 	for (const [condition, fills] of byCondition) {
 		if (!closed.has(condition)) continue; // finished markets only
 		const slug = fills[0].slug;
-		if (copyMarkets?.has(condition)) {
+		const written = writers?.get(condition);
+		if (written && written.others.length > 0) {
 			contaminated.push(slug);
 			continue;
 		}
-		const makerAttempts = await fetchPlacedAttempts(makerTargetId(condition), sinceIso, key);
+		const makerAttempts =
+			writers === null ? null : await fetchPlacedAttempts(sinceIso, key, makerTargetId(condition));
 		const marketVersions = makerAttempts === null
 			? null
 			: [...new Set(makerAttempts.map((a) => a.algorithm?.algorithm_version_id).filter(Boolean))];
 		for (const v of marketVersions ?? []) versions.add(v);
+		for (const a of makerAttempts ?? []) if (a.algorithm?.config_hash) configs.add(a.algorithm.config_hash);
 		const first = Math.min(...fills.map((f) => f.timestamp));
 		// RN1's in-game fills only: from the game's start (pre-game is out of scope).
 		const startMs = Date.parse(closed.get(condition)?.events?.[0]?.startTime ?? "");
@@ -380,14 +416,16 @@ if (isMain) {
 			tape_truncated: truncated,
 		});
 	}
+	const verdict = canaryVerdict(markets, fillLines);
 	const summary = {
 		wallet,
 		since: sinceIso,
-		...canaryVerdict(markets, fillLines),
-		copy_guard: copies === null ? "unavailable" : "applied",
-		copy_contaminated: contaminated,
-		planner_identity: key ? [...versions] : "unavailable",
-		one_planner: key ? versions.size <= 1 : null,
+		...verdict,
+		...(writers === null ? { rule1_pair_cost: "not_final", rule2_markout: "not_final" } : {}),
+		writer_guard: writers === null ? "unavailable" : "applied",
+		other_writer_markets: contaminated,
+		algorithm_version_ids: writers === null ? "unavailable" : [...versions],
+		config_hashes: writers === null ? "unavailable" : [...configs],
 		truncated_tapes: markets.filter((m) => m.tape_truncated).length,
 	};
 	if (process.argv.includes("--json")) {
@@ -397,7 +435,9 @@ if (isMain) {
 		const cents = (v) => (v === null ? "—" : `${(v * 100).toFixed(2)}c`);
 		const s = summary;
 		console.log(`canary read ${s.wallet} since ${s.since}: ${s.games} games, ${s.finished_markets} finished markets, ${s.fills} fills (first-look floor ${s.first_look_floor_met ? "met" : "not met"}: 10 games, 150 fills)`);
-		console.log(`copy guard ${s.copy_guard}${s.copy_contaminated.length ? `, dropped ${s.copy_contaminated.join(", ")}` : ""}; planner identity ${Array.isArray(s.planner_identity) ? s.planner_identity.join(", ") || "none" : s.planner_identity}${s.one_planner === false ? " (MORE THAN ONE: split the read)" : ""}`);
+		const list = (v) =>
+			Array.isArray(v) ? v.join(", ") || "none with lineage (confirm planner_digest from the serving build)" : v;
+		console.log(`writer guard ${s.writer_guard}${s.other_writer_markets.length ? `, dropped ${s.other_writer_markets.join(", ")}` : ""}; maker algorithm versions ${list(s.algorithm_version_ids)}; config hashes ${list(s.config_hashes)}`);
 		console.log(`pair-weighted pair cost: ours ${c(s.our_pair_weighted_cost)} vs RN1 ${c(s.rn1_pair_weighted_cost)} over ${s.markets_both_two_sided} markets -> rule 1 ${s.rule1_pair_cost}`);
 		console.log(`mean markout: 30 s ${cents(s.mean_markout_30s)}, 60 s ${cents(s.mean_markout_60s)} (t ${s.t_markout_60s?.toFixed(2) ?? "—"}, ${s.markouts_missing_60s} fills with no print) -> rule 2 ${s.rule2_markout}${s.truncated_tapes ? `; ${s.truncated_tapes} truncated tapes` : ""}`);
 		for (const m of markets) {

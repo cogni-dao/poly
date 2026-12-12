@@ -18,6 +18,7 @@ import {
 	makerTargetId,
 	markoutPrice,
 	pairOf,
+	splitWriters,
 } from "../../../scripts/market-maker-canary-read.mjs";
 import {
 	marketMakerTargetId,
@@ -116,6 +117,25 @@ describe("market-maker canary read", () => {
 		const missing = canaryVerdict(markets, [...flat(3, -0.02), ...flat(2, null)]);
 		expect(missing.markouts_missing_60s).toBe(2);
 		expect(missing.mean_markout_60s).toBeCloseTo(-0.02, 2);
+	});
+
+	it("splits each market's placed attempts into the maker's and any other writer's", () => {
+		const maker = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+		const shared = "0x00000000000000000000000000000000000000000000000000000000000000bb";
+		const attempt = (condition: string, target_id: string) => ({
+			market_id: `prediction-market:polymarket:${condition}`,
+			target_id,
+		});
+		const split = splitWriters([
+			attempt(maker, makerTargetId(maker)),
+			attempt(shared, makerTargetId(shared)),
+			// A legacy target with no lineage (not the RN1 copy target) in the same market.
+			attempt(shared, "7f692659-0000-4000-8000-000000000000"),
+			attempt(shared, copyTargetId("0x2005d16a84ceefa912d4e380cd32e7ff827875ea")),
+		]);
+		expect(split.get(maker)).toMatchObject({ others: [] });
+		expect(split.get(maker)?.maker).toHaveLength(1);
+		expect(split.get(shared)?.others).toHaveLength(2);
 	});
 
 	it("derives the same ledger target ids as the app", () => {
