@@ -3,20 +3,33 @@
 
 /**
  * Module: `@features/copy-trade/market-maker-lane/lane`
- * Purpose: The market-maker lane (task.1791071054): select the lane's market
- *   (the first live NBA moneyline, or a fixed condition), start one quote
- *   session on it, watch for the final, then move to the next live market.
+ * Purpose: The market-maker lane (task.1791071054) and its slate
+ *   (task.1791071066): select up to `maxMarkets` live markets (live NBA
+ *   moneylines in the selector's order, or one fixed condition), run one quote
+ *   session per market, watch each for its final, and admit the next live
+ *   market while a slot is free.
  * Scope: Runtime logic behind injected ports (market list, condition tokens,
  *   feed and session factories, clock, timers, logger). Bootstrap only
- *   constructs the ports and starts/stops the lane.
+ *   constructs the ports and starts/stops the lane. `planMarketMakerSlate` is
+ *   the pure admit/refuse rule.
  * Invariants:
  *   - EPOCH_AWARE — `isCurrent` is re-checked after every await; a lane whose
  *     leader lost its epoch starts no feed and no session.
  *   - CANCEL_AT_FINAL_FIRST — the first observation of an ended game leaves the
  *     session one interval to refuse `game_over` and cancel; the second stops it.
  *   - NEXT_MARKET — a finished condition is never selected again by this lane.
+ *   - SLATE_BOUNDED — at most `maxMarkets` sessions run at once (default 1,
+ *     ceiling 10); each session quotes its own market under the lane config,
+ *     so `marketCapUsd` bounds every market separately. A finished market's
+ *     slot frees only after its session's stop (its cancels) resolves.
+ *   - SLATE_FULL_REFUSES — a live market that finds every slot taken starts no
+ *     feed and no session; it gets one `slate_full` line per market per minute.
+ *   - STOP_CANCELS_EVERY_SESSION — `stop()` cancels the timer, then waits for
+ *     every finishing and every running session to stop (each cancels its
+ *     owned orders).
  * Side-effects: one timer; IO through the injected ports.
- * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf
+ * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
+ *   https://poly.cognidao.org/knowledge/market-making-roadmap
  * @public
  */
 
@@ -24,15 +37,18 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 
 import type { MarketMakerConfig } from "@/features/copy-trade/market-maker/plan";
 import {
+	listLiveNbaMoneylines,
 	type MarketMakerFactsFeedHandle,
 	type MarketMakerGameMarket,
-	selectLiveNbaMoneyline,
 } from "@/features/copy-trade/market-maker-lane/facts-feed";
 import type { MarketMakerAssignment } from "@/features/copy-trade/market-maker-runtime";
 import type { QuoteSessionState } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
-/** Which market a lane quotes: one fixed condition, or the first live NBA moneyline. */
+/**
+ * Which markets a lane quotes: one fixed condition, or live NBA moneylines in
+ * start order (the first `maxMarkets` of them; one by default).
+ */
 export type MarketMakerMarketSelector =
 	| { readonly kind: "condition"; readonly conditionId: string }
 	| { readonly kind: "first_live_nba_moneyline" };
@@ -44,6 +60,12 @@ export interface ResolvedMarketMakerLane {
 	readonly venue: "paper" | "live";
 	readonly market: MarketMakerMarketSelector;
 	readonly config: MarketMakerConfig;
+	/**
+	 * Slate size: concurrent quote sessions, one market each. Unset means
+	 * `MARKET_MAKER_SLATE_DEFAULT_MARKETS`; clamped to
+	 * `MARKET_MAKER_SLATE_MAX_MARKETS`.
+	 */
+	readonly maxMarkets?: number;
 }
 
 /** A resolved lane plus the tenant user read from its active connection row. */
@@ -103,12 +125,67 @@ export interface MarketMakerLaneDeps {
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
+/** One quote session per market until an owner raises the lane's slate. */
+export const MARKET_MAKER_SLATE_DEFAULT_MARKETS = 1;
+/** Hard ceiling on concurrent markets per lane (market-making-roadmap slice 3). */
+export const MARKET_MAKER_SLATE_MAX_MARKETS = 10;
+/** A refused market gets at most one `slate_full` line per this window. */
+const SLATE_FULL_LOG_EVERY_MS = 60_000;
+
+/** The lane's slate size: the default when unset, then clamped to 1..10. */
+export function marketMakerSlateSize(maxMarkets: number | undefined): number {
+	if (maxMarkets === undefined || !Number.isFinite(maxMarkets)) {
+		return MARKET_MAKER_SLATE_DEFAULT_MARKETS;
+	}
+	return Math.min(
+		MARKET_MAKER_SLATE_MAX_MARKETS,
+		Math.max(1, Math.floor(maxMarkets)),
+	);
+}
+
+export interface MarketMakerSlatePlan {
+	/** Live markets to start, in selector order, one per free slot. */
+	readonly admit: readonly string[];
+	/** Live markets that found every slot taken: `slate_full`, never a session. */
+	readonly refuse: readonly string[];
+}
+
 /**
- * Select the lane's market (retrying every minute until one is selectable),
- * then start one quote session on it. When that game ends the session first
- * cancels at the final (`game_over`), then the lane stops it and selects the
- * next live market. `stop()` cancels the retry or stops the session, which
- * cancels every owned order.
+ * Pure: split the selector's ordered live markets into the ones that take a
+ * free slot and the ones refused `slate_full`. Running and finished markets
+ * are neither.
+ */
+export function planMarketMakerSlate(input: {
+	readonly live: readonly string[];
+	readonly active: ReadonlySet<string>;
+	readonly finished: ReadonlySet<string>;
+	readonly maxMarkets: number;
+}): MarketMakerSlatePlan {
+	const free = Math.max(
+		0,
+		marketMakerSlateSize(input.maxMarkets) - input.active.size,
+	);
+	const waiting = [...new Set(input.live)].filter(
+		(conditionId) =>
+			!input.active.has(conditionId) && !input.finished.has(conditionId),
+	);
+	return { admit: waiting.slice(0, free), refuse: waiting.slice(free) };
+}
+
+interface SlateSession {
+	readonly job: MarketMakerSessionHandle;
+	readonly facts: MarketMakerFactsFeedHandle;
+	/** Consecutive ticks that saw this market over. */
+	overChecks: number;
+}
+
+/**
+ * Every interval: watch each running session for its final (the first
+ * observation leaves the session one interval to cancel at the final via
+ * `game_over`; the second stops it and frees its slot), then fill free slots
+ * from the selector's live markets in order and refuse the rest `slate_full`.
+ * `stop()` cancels the timer and stops every session, which cancels every
+ * owned order.
  */
 export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	stop(): Promise<void>;
@@ -117,6 +194,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
 	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
 	const everyMs = deps.selectEveryMs ?? 60_000;
+	const maxMarkets = marketMakerSlateSize(deps.lane.maxMarkets);
 	const log = deps.logger.child({
 		component: "market-maker-lane",
 		lane: deps.lane.lane,
@@ -124,149 +202,202 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	});
 	let stopped = false;
 	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
-	let job: MarketMakerSessionHandle | null = null;
-	let jobFacts: MarketMakerFactsFeedHandle | null = null;
-	let jobConditionId: string | null = null;
+	/** Running sessions by condition id; insertion order is admission order. */
+	const sessions = new Map<string, SlateSession>();
+	/** Stops of finished sessions still cancelling; `stop()` waits for them. */
+	const finishing = new Set<Promise<void>>();
 	/** Conditions whose game this lane already quoted to the final. */
 	const finished = new Set<string>();
-	let overChecks = 0;
-	/** The old session's stop while the lane switches markets. */
-	let switching: Promise<void> | null = null;
+	/** When each refused market last got its `slate_full` line. */
+	const refusedAtMs = new Map<string, number>();
 
-	async function selectConditionId(): Promise<string | null> {
+	/** False after stop() or once the leader that started this lane lost its epoch. */
+	const live = () => !stopped && (deps.isCurrent?.() ?? true);
+
+	/** The selector's live markets, in order; running and finished ones included. */
+	async function liveConditionIds(): Promise<readonly string[]> {
 		const market = deps.lane.market;
-		if (market.kind === "condition") {
-			return finished.has(market.conditionId) ? null : market.conditionId;
-		}
+		if (market.kind === "condition") return [market.conditionId];
 		const nowMs = now();
 		const games = await deps.listMoneylines({
 			endDateMin: new Date(nowMs - LIVE_LOOKBACK_MS),
 			endDateMax: new Date(nowMs),
 		});
+		return listLiveNbaMoneylines(games, nowMs).map((game) => game.conditionId);
+	}
+
+	/** A market is over: its game ended or a token stopped accepting orders. */
+	function marketOver(facts: MarketMakerFactsFeedHandle): boolean {
+		const current = facts.current();
+		if (!current) return false;
 		return (
-			selectLiveNbaMoneyline(
-				games.filter((game) => !finished.has(game.conditionId)),
-				nowMs,
-			)?.conditionId ?? null
+			current.game?.ended === true ||
+			current.tokens.some((token) => token.metadata?.acceptingOrders === false)
 		);
 	}
 
-	/** The running market is over: its game ended or a token stopped accepting orders. */
-	function marketOver(): boolean {
-		const facts = jobFacts?.current();
-		if (!facts) return false;
-		return (
-			facts.game?.ended === true ||
-			facts.tokens.some((token) => token.metadata?.acceptingOrders === false)
-		);
-	}
-
-	/**
-	 * While a session runs, check every interval whether its market is over.
-	 * The first observation leaves the session one interval to refuse
-	 * `game_over` and cancel at the final; the second stops it and selects the
-	 * next live market.
-	 */
-	async function watch(): Promise<void> {
-		timer = null;
-		if (!live() || job === null) return;
-		overChecks = marketOver() ? overChecks + 1 : 0;
-		if (overChecks >= 2 && jobConditionId !== null) {
-			const ended = jobConditionId;
-			finished.add(ended);
-			const finishing = job;
-			job = null;
-			jobFacts = null;
-			jobConditionId = null;
-			overChecks = 0;
-			// A lane stop during the switch waits for these cancels too.
-			switching = finishing.stop();
-			await switching;
-			switching = null;
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_finished",
-					condition_id: ended,
-				},
-				"market-maker market finished; selecting the next live market",
-			);
-			return attempt();
-		}
-		if (live()) timer = schedule(() => void watch(), everyMs);
-	}
-
-	/** False after stop() or once the leader that started this lane lost its epoch. */
-	const live = () => !stopped && (deps.isCurrent?.() ?? true);
-
-	async function attempt(): Promise<void> {
-		timer = null;
-		if (!live()) return;
-		let reason = "no_live_nba_moneyline";
-		let facts: MarketMakerFactsFeedHandle | null = null;
+	/** Stop a finished market's session; its slot frees once the cancels land. */
+	async function finish(conditionId: string): Promise<void> {
+		const session = sessions.get(conditionId);
+		if (!session) return;
+		finished.add(conditionId);
+		sessions.delete(conditionId);
+		// A lane stop during the finish waits for these cancels too.
+		const stopping = session.job.stop();
+		finishing.add(stopping);
 		try {
-			const conditionId = await selectConditionId();
-			if (!live()) return;
-			if (conditionId !== null) {
-				const tokens = await deps.readConditionTokens(conditionId);
-				if (!live()) return;
-				if (tokens !== null && tokens.length === 2) {
-					const assignment = marketMakerAssignment(
-						deps.lane,
-						conditionId,
-						tokens,
-					);
-					facts = deps.createFeed(assignment);
-					await facts.refresh();
-					if (!live()) {
-						facts.stop();
-						return;
-					}
-					job = deps.startJob(assignment, facts);
-					jobFacts = facts;
-					jobConditionId = conditionId;
-					overChecks = 0;
-					timer = schedule(() => void watch(), everyMs);
-					log.info(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "market_selected",
-							condition_id: conditionId,
-							token_ids: tokens.map((token) => token.tokenId),
-							outcomes: tokens.map((token) => token.outcome),
-							selector: deps.lane.market.kind,
-						},
-						"market-maker market selected; quote session starting",
-					);
-					return;
-				}
-				reason = "condition_tokens_unavailable";
-			}
-		} catch (error) {
-			facts?.stop();
-			reason = error instanceof Error ? error.name : "unknown";
+			await stopping;
+		} finally {
+			finishing.delete(stopping);
 		}
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-				phase: "market_pending",
-				reason,
-				retry_ms: everyMs,
+				phase: "market_finished",
+				condition_id: conditionId,
+				active_markets: sessions.size,
+				max_markets: maxMarkets,
 			},
-			"market-maker market not selectable yet",
+			"market-maker market finished; selecting the next live market",
 		);
-		if (live()) timer = schedule(() => void attempt(), everyMs);
 	}
 
-	void attempt();
+	/**
+	 * Start one session on a free slot. Resolves null once it runs, else the
+	 * reason it did not start (the lane retries next interval).
+	 */
+	async function admit(conditionId: string): Promise<string | null> {
+		let facts: MarketMakerFactsFeedHandle | null = null;
+		try {
+			const tokens = await deps.readConditionTokens(conditionId);
+			if (!live()) return null;
+			if (tokens === null || tokens.length !== 2) {
+				return "condition_tokens_unavailable";
+			}
+			const assignment = marketMakerAssignment(deps.lane, conditionId, tokens);
+			facts = deps.createFeed(assignment);
+			await facts.refresh();
+			if (!live()) {
+				facts.stop();
+				return null;
+			}
+			const job = deps.startJob(assignment, facts);
+			sessions.set(conditionId, { job, facts, overChecks: 0 });
+			refusedAtMs.delete(conditionId);
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "market_selected",
+					condition_id: conditionId,
+					token_ids: tokens.map((token) => token.tokenId),
+					outcomes: tokens.map((token) => token.outcome),
+					selector: deps.lane.market.kind,
+					active_markets: sessions.size,
+					max_markets: maxMarkets,
+				},
+				"market-maker market selected; quote session starting",
+			);
+			return null;
+		} catch (error) {
+			facts?.stop();
+			throw error;
+		}
+	}
+
+	/** One `slate_full` line per refused market per minute; never a session. */
+	function refuse(conditionIds: readonly string[]): void {
+		const nowMs = now();
+		const refused = new Set(conditionIds);
+		for (const conditionId of refusedAtMs.keys()) {
+			if (!refused.has(conditionId)) refusedAtMs.delete(conditionId);
+		}
+		for (const conditionId of conditionIds) {
+			const lastMs = refusedAtMs.get(conditionId);
+			if (lastMs !== undefined && nowMs - lastMs < SLATE_FULL_LOG_EVERY_MS) {
+				continue;
+			}
+			refusedAtMs.set(conditionId, nowMs);
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "market_refused",
+					reason: "slate_full",
+					condition_id: conditionId,
+					active_markets: sessions.size,
+					max_markets: maxMarkets,
+				},
+				"market-maker market refused; every slate slot is taken",
+			);
+		}
+	}
+
+	/** Fill free slots from the live markets in order; refuse the rest. */
+	async function fill(): Promise<void> {
+		if (!live()) return;
+		let reason: string | null = null;
+		let admitted = 0;
+		try {
+			const plan = planMarketMakerSlate({
+				live: await liveConditionIds(),
+				active: new Set(sessions.keys()),
+				finished,
+				maxMarkets,
+			});
+			if (!live()) return;
+			for (const conditionId of plan.admit) {
+				const refused = await admit(conditionId);
+				if (!live()) return;
+				if (refused !== null) {
+					reason = refused;
+					break;
+				}
+				admitted += 1;
+			}
+			refuse(plan.refuse);
+		} catch (error) {
+			reason = error instanceof Error ? error.name : "unknown";
+		}
+		if (sessions.size < maxMarkets && (reason !== null || admitted === 0)) {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "market_pending",
+					reason: reason ?? "no_live_nba_moneyline",
+					retry_ms: everyMs,
+					active_markets: sessions.size,
+					max_markets: maxMarkets,
+				},
+				"market-maker market not selectable yet",
+			);
+		}
+	}
+
+	async function tick(): Promise<void> {
+		timer = null;
+		if (!live()) return;
+		const over: string[] = [];
+		for (const [conditionId, session] of sessions) {
+			session.overChecks = marketOver(session.facts)
+				? session.overChecks + 1
+				: 0;
+			if (session.overChecks >= 2) over.push(conditionId);
+		}
+		await Promise.all(over.map((conditionId) => finish(conditionId)));
+		await fill();
+		if (live()) timer = schedule(() => void tick(), everyMs);
+	}
+
+	void tick();
 	let stopping: Promise<void> | null = null;
 	return {
 		stop() {
 			stopping ??= (async () => {
 				stopped = true;
 				if (timer) cancel(timer);
-				if (switching) await switching;
-				if (job) await job.stop();
+				await Promise.all([
+					...finishing,
+					...[...sessions.values()].map((session) => session.job.stop()),
+				]);
 			})();
 			return stopping;
 		},

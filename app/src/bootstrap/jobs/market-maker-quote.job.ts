@@ -63,13 +63,20 @@ export interface MarketMakerLaneAssignment {
 	readonly market: MarketMakerMarketSelector;
 	/** Overrides of the version-0 defaults for this lane. */
 	readonly config?: Partial<Omit<MarketMakerConfig, "levels">>;
+	/**
+	 * Slate size (task.1791071066): concurrent quote sessions, one market each,
+	 * each bounded by `marketCapUsd`. Unset = 1; the lane clamps it to 10. An
+	 * owner raises it only with the grant caps to match (roadmap slice 3).
+	 */
+	readonly maxMarkets?: number;
 }
 
 /**
  * Lanes whose leader runs a quote session. Candidate-a: the candidate
  * flagship (live Privy wallet, post-only by default per maker-only-placement,
  * bounded by its own grant caps and a 20 USD market cap), the first live NBA
- * moneyline (re-checked every minute until one is). The flagship still copies
+ * moneyline (re-checked every minute until one is), one market at a time
+ * (`maxMarkets` unset; the slate of task.1791071066). The flagship still copies
  * RN1, so a market where it holds a copy position refuses
  * `other_algorithm_position`. The paper tenant path stays available: set
  * `venue: "paper"` and a paper account (e.g. 7d9d3380-cc6f-4a43-9c68-dc0c4830c900).
@@ -109,6 +116,7 @@ export function resolveMarketMakerLane(
 			venue: lane.venue,
 			market: lane.market,
 			config: { ...DEFAULT_MARKET_MAKER_CONFIG, ...lane.config },
+			...(lane.maxMarkets === undefined ? {} : { maxMarkets: lane.maxMarkets }),
 		},
 	};
 }
