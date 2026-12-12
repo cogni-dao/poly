@@ -1532,7 +1532,23 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           nextStatus,
 					input.filled_size_usdc,
         );
-        const fill = acceptedFillAccounting(current, input);
+        // Reconciler cancellation updates carry the same authenticated final
+        // observation as receipt writes; apply identical same-quantity repair.
+        const final = input.final_order_observation;
+        const authenticatedSameShares = (current.mode === "live" || current.mode === "paper") && final !== undefined &&
+          final.source === "venue_get_order" && final.order_id === current.orderId &&
+          input.order_id === current.orderId &&
+          input.total_shares === Number(current.shares) &&
+          input.filled_size_usdc === final.filled_size_usdc &&
+          finalCancellationObservation(
+            { mode: current.mode, order_id: current.orderId },
+            { order_id: final.order_id, client_order_id: input.client_order_id,
+              status: "canceled", submitted_at: final.observed_at,
+              filled_size_usdc: input.filled_size_usdc,
+              total_shares: input.total_shares, fill_price: input.fill_price,
+              attributes: { realizedFillSource: input.realized_fill_source } },
+            final.observed_at) !== undefined;
+        const fill = acceptedFillAccounting(current, input, authenticatedSameShares);
         if (!terminalFillAccountingAccepted(current, input, fill, input.status))
           throw new Error("ledger_final_accounting_unconfirmed");
         if (input.final_order_observation !== undefined) {
@@ -1545,7 +1561,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           });
           if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill, "filled"))
             throw new Error("ledger_final_accounting_unconfirmed");
-          if (finalCost === null || regressesVerifiedCost(current, observation.filled_size_usdc) ||
+          if (finalCost === null || (!authenticatedSameShares && regressesVerifiedCost(current, observation.filled_size_usdc)) ||
               (observation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0))
             throw new Error("ledger_final_accounting_unconfirmed");
         }
@@ -2033,6 +2049,7 @@ type AnyDb = any;
       attributes: unknown;
     },
 		observation: FillAccountingObservation,
+    authenticatedSameShares = false,
   ): {
     columns: Partial<Record<"price" | "shares" | "feesUsdc", string>>;
     attributes: Record<string, unknown>;
@@ -2040,7 +2057,7 @@ type AnyDb = any;
 		// Cumulative verified spend cannot fall as shares grow. Retain the whole
 		// accepted observation; mixing old cost with new shares would invent a VWAP.
 		// Estimated accounting may still be replaced by an authoritative trade set.
-		if (regressesVerifiedCost(current, observation.filled_size_usdc))
+		if (!authenticatedSameShares && regressesVerifiedCost(current, observation.filled_size_usdc))
 			return null;
     const incomingShares = observation.total_shares;
     const incomingPrice = observation.fill_price;
@@ -2080,7 +2097,7 @@ type AnyDb = any;
       incomingVerified &&
       !hasAuthoritativeFill(current) &&
       incomingShares + 1e-9 >= safeCurrentShares;
-    if (!isHigherAccepted && !isSourceUpgrade) return null;
+    if (!isHigherAccepted && !isSourceUpgrade && !authenticatedSameShares) return null;
 
     return {
       columns: {
@@ -2145,9 +2162,20 @@ type AnyDb = any;
               { mode: current.mode, order_id: current.orderId ?? params.receipt.order_id },
               params.receipt, new Date().toISOString())
           : undefined;
+        // A coherent exact-order read may correct cost in either direction at
+        // unchanged quantity. Growing quantity still cannot lower verified spend.
+        const correctionEvidence = params.observation === "venue_get_order" &&
+          (status === "filled" || status === "canceled")
+          ? finalCancellationObservation(
+              { mode: current.mode, order_id: current.orderId ?? params.receipt.order_id },
+              { ...params.receipt, status: "canceled" }, new Date().toISOString())
+          : undefined;
+        const authenticatedSameShares = correctionEvidence !== undefined &&
+          correctionEvidence.filled_size_usdc > 0 &&
+          params.receipt.total_shares === Number(current.shares);
         const finalSharesRegress = Number(params.receipt.total_shares ?? 0) < Number(current.shares ?? 0);
         const acceptFinal = finalObservation !== undefined && !finalSharesRegress &&
-          !regressesVerifiedCost(current, finalObservation.filled_size_usdc) &&
+          (authenticatedSameShares || !regressesVerifiedCost(current, finalObservation.filled_size_usdc)) &&
           !(finalObservation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0);
         if (params.observation === "venue_get_order" && status === "canceled" && !acceptFinal)
           throw new Error("ledger_final_accounting_unconfirmed");
@@ -2155,7 +2183,7 @@ type AnyDb = any;
           const execution = finalCancellationObservation(
             {mode: current.mode, order_id: current.orderId ?? params.receipt.order_id},
             {...params.receipt, status: "canceled"}, new Date().toISOString());
-          if (!execution || execution.filled_size_usdc <= 0 || finalSharesRegress || regressesVerifiedCost(current, execution.filled_size_usdc))
+          if (!execution || execution.filled_size_usdc <= 0 || finalSharesRegress || (!authenticatedSameShares && regressesVerifiedCost(current, execution.filled_size_usdc)))
             throw new Error("ledger_final_accounting_unconfirmed");
         }
         const nextStatus = monotonicLedgerStatus(current.status, status);
@@ -2181,7 +2209,7 @@ type AnyDb = any;
                   params.receipt.attributes?.realizedFillSource === "paper_order_receipt")
               ? { realized_fill_source: "paper_order_receipt" as const }
               : {}),
-        });
+        }, authenticatedSameShares);
         if (!terminalFillAccountingAccepted(current, params.receipt, fill, status))
           throw new Error("ledger_final_accounting_unconfirmed");
         const attributesPatch = {

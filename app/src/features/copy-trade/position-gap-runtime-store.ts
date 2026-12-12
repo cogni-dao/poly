@@ -73,7 +73,10 @@ import {
 	ledgerFinalCancellationUsdc,
 	ledgerNonExecutionProven,
 } from "@/features/trading/ledger-lifecycle";
-import { markOrderReceiptOnDb } from "@/features/trading/order-ledger";
+import {
+	markOrderReceiptOnDb,
+	monotonicLedgerStatus,
+} from "@/features/trading/order-ledger";
 import type { NonExecutionProof } from "@/features/trading/order-ledger.types";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 
@@ -1936,7 +1939,7 @@ export class PositionGapRuntimeStore {
 						sql`(${polyPositionGapActions.errorDetail} ~ ${HISTORICAL_STRUCTURED_BALANCE}
 							OR ${polyPositionGapActions.errorDetail} ~ ${HISTORICAL_STRUCTURED_MIN}
 							OR ${polyPositionGapActions.errorDetail} ~ ${`^${HISTORICAL_MIN_ERROR}$`}
-							OR (${polyPositionGapActions.submitStartedAt} < ${new Date("2026-10-08T18:30:00.000Z")}
+							OR (${polyPositionGapActions.submitStartedAt} < ${sql.param(new Date("2026-10-08T18:30:00.000Z"), polyPositionGapActions.submitStartedAt)}
 								AND ${polyPositionGapActions.errorDetail} ~* ${HISTORICAL_LEGACY_ALLOWANCE}))`,
 						sql`NOT COALESCE(
 							${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source' IN ('executor_authorize_denied', 'pre_dispatch_retirement', 'venue_explicit_rejection')
@@ -2280,7 +2283,9 @@ export class PositionGapRuntimeStore {
 		if (
 			authenticatedTerminal &&
 			(observedFilledShares < oldFilledShares - EPSILON ||
-				(priorTradeCostSource && observedFilledUsdc < oldFilledUsdc - EPSILON))
+				(priorTradeCostSource &&
+					observedFilledShares > oldFilledShares + EPSILON &&
+					observedFilledUsdc < oldFilledUsdc - EPSILON))
 		)
 			throw new Error("position_gap_final_accounting_regressed");
 		const filledShares = authenticatedTerminal
@@ -2302,7 +2307,14 @@ export class PositionGapRuntimeStore {
 		const nextStatus =
 			authenticatedTerminal && before.status === "ambiguous"
 				? observedStatus
-				: nextActionStatus(before.status, observedStatus);
+				: authenticatedTerminal &&
+						["filled", "canceled"].includes(before.status)
+					? // Match the accepted shared ledger transition, including a late fill
+						// after cancellation, without downgrading an already filled order.
+						statusFromReceipt(
+							monotonicLedgerStatus(before.status, observedStatus),
+						)
+					: nextActionStatus(before.status, observedStatus);
 		const correctsTerminalTradeCost =
 			nextStatus === null &&
 			(authenticatedTerminal || authoritativeObservationIsCurrent) &&
@@ -2424,8 +2436,9 @@ export class PositionGapRuntimeStore {
 				})
 				.where(eq(polyPositionGapReservations.id, reservation.id));
 		}
-		let restoreCanceledEntitlement = status === "canceled";
-		if (status === "canceled") {
+		let restoreCanceledEntitlement =
+			status === "canceled" || before.status === "canceled";
+		if (restoreCanceledEntitlement) {
 			const [requestedCancel] = await tx
 				.select({ plannerAction: polyPositionGapActions.plannerAction })
 				.from(polyPositionGapActions)

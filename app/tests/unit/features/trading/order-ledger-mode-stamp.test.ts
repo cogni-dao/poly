@@ -20,9 +20,24 @@
  * @internal
  */
 
+import { polyCopyTradeFills } from "@cogni/db-schema/copy-trade";
+import {
+	polyPositionGapActions,
+	polyPositionGapCohorts,
+	polyPositionGapReservations,
+} from "@cogni/db-schema/position-gap";
+import type { OrderReceipt } from "@cogni/poly-market-provider";
+import { getTableName, type SQL, type Table } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { PositionGapRuntimeStore } from "@/features/copy-trade/position-gap-runtime-store";
+
+// Terminal orders have no remaining cash guard. No wallet/service is constructed.
+vi.mock("@/bootstrap/capabilities/poly-trade-executor", () => ({
+	requiredBuyCollateralAtomic: () => 0n,
+}));
 
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import type { RecordDecisionInput } from "@/features/trading/order-ledger.types";
@@ -109,4 +124,346 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		// NO_FABRICATED_VALUES: nothing was written with a guessed label.
 		expect(rows).toEqual([]);
 	});
+});
+
+// Exercise the real public receipt writer, including its transaction and saved
+// accounting patch. This capture deliberately makes no claim about SQL/RLS.
+function receiptWriter(mode: "paper" | "live", status = "canceled") {
+	const row = {
+		orderId: "venue-order",
+		mode,
+		status,
+		price: "0.45",
+		shares: "5",
+		feesUsdc: null,
+		attributes: {
+			filled_size_usdc: 2.25,
+			realized_fill_source:
+				mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
+		},
+	};
+	const writes: Array<Record<string, unknown>> = [];
+	const db = {
+		transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
+		execute: async () => [],
+		select: () => ({
+			from: () => ({ where: () => ({ limit: async () => [row] }) }),
+		}),
+		update: () => ({
+			set: (patch: Record<string, unknown>) => ({
+				where: async () => {
+					writes.push(patch);
+				},
+			}),
+		}),
+	} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+	const ledger = createOrderLedger({
+		db,
+		logger: silentLogger(),
+		resolveExecutionMode: async () => mode,
+	});
+	return { ledger, writes };
+}
+function correctedReceipt(mode: "paper" | "live", cost: number): OrderReceipt {
+	return {
+		order_id: "venue-order",
+		client_order_id: "venue-order",
+		status: "canceled",
+		total_shares: 5,
+		filled_size_usdc: cost,
+		fill_price: cost / 5,
+		submitted_at: "2026-12-11T00:00:00.000Z",
+		attributes: {
+			realizedFillSource:
+				mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
+		},
+	};
+}
+function savedAttributes(patch: Record<string, unknown>) {
+	const query = new PgDialect().sqlToQuery(patch.attributes as SQL);
+	return JSON.parse(
+		query.params.find(
+			(value) => typeof value === "string" && value.startsWith("{"),
+		) as string,
+	);
+}
+describe("authenticated cumulative accounting through markOrderId", () => {
+	for (const mode of ["paper", "live"] as const) {
+		for (const status of ["canceled", "filled"] as const) {
+			it.each([2.5, 2])(
+				`${mode} ${status}: corrects unchanged shares to %s USDC`,
+				async (cost) => {
+					const { ledger, writes } = receiptWriter(mode, status);
+					await ledger.markOrderId({
+						client_order_id: "client",
+						receipt: { ...correctedReceipt(mode, cost), status },
+						observation: "venue_get_order",
+					});
+					expect(writes).toHaveLength(1);
+					expect(writes[0]).toMatchObject({
+						status,
+						shares: "5",
+						price: String(cost / 5),
+					});
+					expect(savedAttributes(writes[0] ?? {})).toMatchObject({
+						filled_size_usdc: cost,
+						realized_fill_source:
+							mode === "paper"
+								? "paper_order_receipt"
+								: "clob_associated_trades",
+					});
+				},
+			);
+		}
+	}
+	it.each([
+		["wrong order", { order_id: "other" }],
+		[
+			"share regression",
+			{ total_shares: 4, filled_size_usdc: 2, fill_price: 0.5 },
+		],
+		[
+			"lower cost with more shares",
+			{ total_shares: 6, filled_size_usdc: 2.1, fill_price: 0.35 },
+		],
+		["incoherent cost", { filled_size_usdc: 2.5, fill_price: 0.45 }],
+		["missing quantity", { total_shares: undefined }],
+		["unknown source", { attributes: { realizedFillSource: "unknown" } }],
+		[
+			"zero cannot erase shares",
+			{ total_shares: 0, filled_size_usdc: 0, attributes: { sizeMatched: 0 } },
+		],
+	] as const)("refuses %s without a write", async (_name, patch) => {
+		const { ledger, writes } = receiptWriter("live");
+		await expect(
+			ledger.markOrderId({
+				client_order_id: "client",
+				receipt: { ...correctedReceipt("live", 2.5), ...patch },
+				observation: "venue_get_order",
+			}),
+		).rejects.toThrow();
+		expect(writes).toEqual([]);
+	});
+	it("ordinary acknowledgement cannot lower verified cost", async () => {
+		const { ledger, writes } = receiptWriter("live");
+		await expect(
+			ledger.markOrderId({
+				client_order_id: "client",
+				receipt: correctedReceipt("live", 2),
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		expect(writes).toEqual([]);
+	});
+});
+
+// Small stateful write capture: executes the public runtime and shared writer,
+// but deliberately does not emulate SQL expressions, locking or tenant RLS.
+it("recovers canceled -> filled, then releases redeemed exposure exactly once", async () => {
+	const scope = {
+		billingAccountId: "account",
+		createdByUserId: "owner",
+		targetId: "target",
+	};
+	const action: Record<string, unknown> = {
+		id: "buy",
+		...scope,
+		clientOrderId: "client",
+		orderId: "venue-order",
+		cohortId: "cohort",
+		status: "canceled",
+		desiredShares: "10",
+		notionalUsdc: "5",
+		limitPrice: "0.5",
+		filledShares: "4",
+		filledUsdc: "2",
+		plannerAction: { realized_fill_source: "clob_associated_trades" },
+	};
+	const ledger: Record<string, unknown> = {
+		...scope,
+		clientOrderId: "client",
+		orderId: "venue-order",
+		mode: "live",
+		status: "canceled",
+		price: "0.5",
+		shares: "4",
+		feesUsdc: null,
+		positionLifecycle: "open",
+		updatedAt: new Date("2026-12-11T00:00:00Z"),
+		attributes: {
+			filled_size_usdc: 2,
+			realized_fill_source: "clob_associated_trades",
+		},
+	};
+	const reservation: Record<string, unknown> = {
+		id: "reservation",
+		state: "active",
+		budgetNotionalUsdc: "5",
+		executorCashGuardAtomic: "5000000",
+		releasedCashGuardAtomic: "5000000",
+		releasedBudgetUsdc: "3",
+		filledCostUsdc: "2",
+	};
+	const rows = new Map<string, Record<string, unknown>>([
+		[getTableName(polyPositionGapActions), action],
+		[getTableName(polyCopyTradeFills), ledger],
+		[getTableName(polyPositionGapReservations), reservation],
+		[getTableName(polyPositionGapCohorts), {}],
+	]);
+	const db = {
+		transaction: async (run: (tx: unknown) => Promise<unknown>) => run(db),
+		execute: async () => [],
+		select: () => ({
+			from: (table: unknown) => {
+				const query = {
+					where: () => query,
+					innerJoin: () => query,
+					orderBy: () => query,
+					limit: async () => [rows.get(getTableName(table as Table))],
+					// The test supplies the lifecycle selection; release eligibility is the
+					// real method's identity/accounting/status checks below that SQL boundary.
+					for: async () =>
+						reservation.state === "active" &&
+						ledger.positionLifecycle === "redeemed"
+							? [
+									{
+										ledger,
+										action,
+										reservationId: reservation.id,
+										cohortId: "cohort",
+										budget: "5",
+										lifecycle: "redeemed",
+									},
+								]
+							: [],
+				};
+				return query;
+			},
+		}),
+		update: (table: unknown) => ({
+			set: (patch: Record<string, unknown>) => ({
+				where: async () => {
+					const row = rows.get(getTableName(table as Table));
+					if (!row) throw Error("unexpected update");
+					const attributes = patch.attributes
+						? { ...(row.attributes as object), ...savedAttributes(patch) }
+						: undefined;
+					Object.assign(
+						row,
+						patch,
+						attributes ? { attributes } : {},
+						typeof patch.releasedCashGuardAtomic === "object"
+							? { releasedCashGuardAtomic: row.executorCashGuardAtomic }
+							: {},
+					);
+				},
+			}),
+		}),
+	} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+	const store = new PositionGapRuntimeStore(
+		db as unknown as ConstructorParameters<typeof PositionGapRuntimeStore>[0],
+	);
+	const receipt = {
+		...correctedReceipt("live", 5),
+		status: "filled" as const,
+		total_shares: 10,
+		fill_price: 0.5,
+	};
+	await store.markPlacementReceipt("buy", receipt, "venue_get_order");
+	expect(ledger.status).toBe("filled");
+	expect(action).toMatchObject({
+		status: "filled",
+		filledShares: "10",
+		filledUsdc: "5",
+	});
+	expect(reservation).toMatchObject({
+		state: "active",
+		filledCostUsdc: "5",
+		releasedBudgetUsdc: "0",
+	});
+	expect(await store.releaseTerminalExposure(scope)).toBe(0);
+	ledger.positionLifecycle = "redeemed";
+	expect(await store.releaseTerminalExposure(scope)).toBe(1);
+	expect(reservation).toMatchObject({
+		state: "released",
+		releaseReason: "winner_redeemed",
+		releasedBudgetUsdc: "5",
+	});
+	await store.markPlacementReceipt("buy", receipt, "venue_get_order");
+	expect(await store.releaseTerminalExposure(scope)).toBe(0);
+	expect(reservation.state).toBe("released");
+});
+
+it.each([2.5, 2])(
+	"reconciler updateStatus accepts the same exact-order correction to %s USDC",
+	async (cost) => {
+		const { ledger, writes } = receiptWriter("live");
+		await ledger.updateStatus({
+			client_order_id: "client",
+			order_id: "venue-order",
+			status: "canceled",
+			total_shares: 5,
+			filled_size_usdc: cost,
+			fill_price: cost / 5,
+			realized_fill_source: "clob_associated_trades",
+			final_order_observation: {
+				source: "venue_get_order",
+				order_id: "venue-order",
+				status: "canceled",
+				filled_size_usdc: cost,
+				observed_at: "2026-12-11T00:00:00Z",
+				fill_evidence: "clob_associated_trades",
+			},
+		});
+		expect(writes[0]).toMatchObject({
+			status: "canceled",
+			shares: "5",
+			price: String(cost / 5),
+		});
+		expect(savedAttributes(writes[0] ?? {}).filled_size_usdc).toBe(cost);
+	},
+);
+
+it.each([
+	[
+		"wrong final identity",
+		{
+			final_order_observation: {
+				source: "venue_get_order",
+				order_id: "other",
+				status: "canceled",
+				filled_size_usdc: 2.5,
+				observed_at: "2026-12-11T00:00:00Z",
+				fill_evidence: "clob_associated_trades",
+			},
+		},
+	],
+	[
+		"regressive shares",
+		{ total_shares: 4, filled_size_usdc: 2, fill_price: 0.5 },
+	],
+	["incoherent fill", { fill_price: 0.45 }],
+	["wrong venue source", { realized_fill_source: "paper_order_receipt" }],
+] as const)("reconciler refuses %s", async (_name, patch) => {
+	const { ledger, writes } = receiptWriter("live");
+	await expect(
+		ledger.updateStatus({
+			client_order_id: "client",
+			order_id: "venue-order",
+			status: "canceled",
+			total_shares: 5,
+			filled_size_usdc: 2.5,
+			fill_price: 0.5,
+			realized_fill_source: "clob_associated_trades",
+			final_order_observation: {
+				source: "venue_get_order",
+				order_id: "venue-order",
+				status: "canceled",
+				filled_size_usdc: 2.5,
+				observed_at: "2026-12-11T00:00:00Z",
+				fill_evidence: "clob_associated_trades",
+			},
+			...patch,
+		}),
+	).rejects.toThrow("ledger_final_accounting_unconfirmed");
+	expect(writes).toEqual([]);
 });

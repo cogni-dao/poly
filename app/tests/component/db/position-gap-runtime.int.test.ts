@@ -1085,20 +1085,15 @@ describe("position-gap runtime persistence", () => {
 		expect(cohortAfterReplay).toEqual(cohortBeforeReplay);
 		expect(Number(cohortAfterReplay?.remainingShares)).toBe(3);
 		expect(Number(cohortAfterReplay?.openOrderShares)).toBe(3);
-		await db.insert(polyCopyTradeFills).values({
-			billingAccountId: accountA,
-			createdByUserId: ownerA,
-			targetId: targetCanceledReceipt,
-			fillId: "position-gap-v3:canceled-receipt-buy",
-			marketId: "prediction-market:polymarket:condition-canceled-receipt",
-			observedAt: asOf,
-			clientOrderId: "canceled-receipt-client",
-			orderId: "canceled-receipt-order",
-			status: "canceled",
-			price: "0.45",
-			shares: "4",
-			attributes: { position_gap_version: "3" },
-		});
+		await db
+			.update(polyCopyTradeFills)
+			.set({
+				status: "canceled",
+				price: "0.45",
+				shares: "4",
+				attributes: { position_gap_version: "3", token_id: "1006" },
+			})
+			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
 		const evidence = {
 			status: "verified" as const,
 			source: "data_api_activity_position" as const,
@@ -1173,11 +1168,94 @@ describe("position-gap runtime persistence", () => {
 		expect(retryReservationAfter).toEqual(retryReservationBefore);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(4);
 
+		await store.markPlacementReceipt(
+			buy.id,
+			{
+				...terminalReceipt,
+				total_shares: 5,
+				filled_size_usdc: 2.25,
+				fill_price: 0.45,
+			},
+			"venue_get_order",
+		);
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(3.75);
+		for (const invalid of [
+			{ total_shares: 4, filled_size_usdc: 2, fill_price: 0.5 },
+			{ total_shares: 6, filled_size_usdc: 2.1, fill_price: 0.35 },
+			{ total_shares: 5, filled_size_usdc: 2.5, fill_price: 0.45 },
+			{ total_shares: undefined, filled_size_usdc: 2.5 },
+			{ attributes: { realizedFillSource: "unknown" } },
+		]) {
+			await expect(
+				store.markPlacementReceipt(
+					buy.id,
+					{ ...terminalReceipt, ...invalid },
+					"venue_get_order",
+				),
+			).rejects.toThrow("ledger_final_accounting_unconfirmed");
+			expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(
+				3.75,
+			);
+		}
+		// The same historical canceled action receives a late complete fill.
+		const lateFill = {
+			...terminalReceipt,
+			status: "filled" as const,
+			total_shares: 10,
+			filled_size_usdc: 5,
+			fill_price: 0.5,
+		};
+		await store.markPlacementReceipt(buy.id, lateFill, "venue_get_order");
+		await store.markPlacementReceipt(buy.id, lateFill, "venue_get_order");
+		const [recoveredAction] = await db
+			.select()
+			.from(polyPositionGapActions)
+			.where(eq(polyPositionGapActions.id, buy.id));
+		const [recoveredLedger] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
+		expect(recoveredAction).toMatchObject({
+			status: "filled",
+			filledShares: "10.00000000",
+			filledUsdc: "5.00000000",
+		});
+		expect(recoveredLedger?.status).toBe("filled");
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(6.5);
+		const [fullCohort] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+		expect(Number(fullCohort?.acquiredShares)).toBe(10);
+		expect(Number(fullCohort?.remainingShares)).toBe(0);
+		expect(Number(fullCohort?.openOrderShares)).toBe(3);
+		await store.markPlacementReceipt(
+			buy.id,
+			{ ...lateFill, status: "canceled" },
+			"venue_get_order",
+		);
+		const [stillFilled] = await db
+			.select()
+			.from(polyPositionGapActions)
+			.where(eq(polyPositionGapActions.id, buy.id));
+		expect(stillFilled?.status).toBe("filled");
 		await db
 			.update(polyCopyTradeFills)
-			.set({ positionLifecycle: "loser" })
+			.set({ positionLifecycle: "winner" })
+			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
+		expect(await store.releaseTerminalExposure(scope)).toBe(0);
+		const [retryBeforeRedeem] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, retry.id));
+		expect(retryBeforeRedeem).toEqual(retryReservationBefore);
+
+		await db
+			.update(polyCopyTradeFills)
+			.set({ positionLifecycle: "redeemed" })
 			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
 		expect(await store.releaseTerminalExposure(scope)).toBe(1);
+		await store.markPlacementReceipt(buy.id, lateFill, "venue_get_order");
 		expect(await store.releaseTerminalExposure(scope)).toBe(0);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(1.5);
 		const [cohortWithUnresolvedRetry] = await db
@@ -1194,7 +1272,7 @@ describe("position-gap runtime persistence", () => {
 			.where(eq(polyPositionGapReservations.buyActionId, buy.id));
 		expect(releasedReservation).toMatchObject({
 			state: "released",
-			releaseReason: "loser_terminal",
+			releaseReason: "winner_redeemed",
 		});
 		expect(Number(releasedReservation?.releasedBudgetUsdc)).toBe(5);
 	});
