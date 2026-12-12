@@ -313,6 +313,7 @@ const finalCancellationProven = sql`(
 )`;
 // These are order predicates: a holding close cannot settle an order.
 const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AND (
+  ${polyCopyTradeFills.attributes}->>'order_state_recovery_pending' = 'true' OR
   ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
   OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
 )`;
@@ -1527,7 +1528,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         if (!current) throw new Error("ledger_receipt_not_found");
         if (current.orderId && input.order_id !== undefined && input.order_id !== current.orderId)
           throw new Error("ledger_receipt_order_identity_mismatch");
-        const nextStatus = monotonicLedgerStatus(current.status, input.status);
+        let nextStatus = monotonicLedgerStatus(current.status, input.status);
         const positionLifecycle = lifecycleFromOrderUpdate(
           nextStatus,
 					input.filled_size_usdc,
@@ -1561,7 +1562,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           const finalCost = ledgerFinalCancellationUsdc({
             mode: current.mode as LedgerMode, order_id: current.orderId,
             status: "canceled", attributes: {...(current.attributes as Record<string, unknown>),
-              ...(fill?.attributes ?? {}), final_order_observation: { ...observation, status: "canceled" }},
+              ...(fill?.attributes ?? {}), order_state_recovery_pending: false,
+              final_order_observation: { ...observation, status: "canceled" }},
             executed_shares: Number(fill?.columns.shares ?? current.shares ?? 0),
           });
           if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill, "filled"))
@@ -1572,7 +1574,19 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             throw new Error("ledger_final_accounting_unconfirmed");
         }
 
-        const attributesPatch = { ...patch, ...(fill?.attributes ?? {}) };
+        // This legacy seam has no authenticated nonterminal provenance.
+        // Runtime reservation recovery still needs its own native order read.
+        const recoveryWasPending = current.attributes?.order_state_recovery_pending === true;
+        const provenCanceled = ledgerFinalCancellationUsdc({
+          mode: current.mode as LedgerMode, order_id: current.orderId,
+          status: current.status, attributes: current.attributes,
+          executed_shares: Number(current.shares ?? 0),
+        }) !== null;
+        const recoveryPending = (recoveryWasPending && input.final_order_observation === undefined) ||
+          (provenCanceled && (input.status === "partial" || input.status === "open"));
+        if (recoveryPending) nextStatus = "error";
+        const attributesPatch = { ...patch, ...(fill?.attributes ?? {}),
+          ...((recoveryWasPending || recoveryPending) ? { order_state_recovery_pending: recoveryPending } : {}) };
         await tx
           .update(polyCopyTradeFills)
           .set({
@@ -2208,7 +2222,8 @@ type AnyDb = any;
           if (!execution || execution.filled_size_usdc <= 0 || finalSharesRegress || (!authenticatedSameShares && regressesVerifiedCost(current, execution.filled_size_usdc)))
             throw new Error("ledger_final_accounting_unconfirmed");
         }
-        const nextStatus = monotonicLedgerStatus(current.status, status);
+        const recoveryWasPending = current.attributes?.order_state_recovery_pending === true;
+        let nextStatus = monotonicLedgerStatus(current.status, status);
         const positionLifecycle = lifecycleFromOrderUpdate(
           nextStatus,
 					params.receipt.filled_size_usdc,
@@ -2237,8 +2252,32 @@ type AnyDb = any;
         if (stalePartialAfterFinalCancellation(current, status, fill)) return "canceled";
         if (!terminalFillAccountingAccepted(current, params.receipt, fill, status))
           throw new Error("ledger_final_accounting_unconfirmed");
+        // A larger cumulative execution does not timestamp a fill after cancel.
+        // Save execution but quarantine contradictory order state. Only a coherent
+        // authenticated terminal read can retire that uncertainty.
+        const provenCanceled = ledgerFinalCancellationUsdc({
+          mode: current.mode as LedgerMode, order_id: current.orderId,
+          status: current.status, attributes: current.attributes,
+          executed_shares: Number(current.shares ?? 0),
+        }) !== null;
+        const recoveryPending = recoveryWasPending
+          ? !(params.observation === "venue_get_order" && (status === "filled" || acceptFinal))
+          : params.observation === "venue_get_order" && provenCanceled &&
+            (status === "open" || status === "partial");
+        if (recoveryPending) nextStatus = "error";
         const attributesPatch = {
           submitted_at: params.receipt.submitted_at,
+          ...((recoveryPending || recoveryWasPending) ? {
+            order_state_recovery_pending: recoveryPending,
+            ...(recoveryPending && params.observation === "venue_get_order" ? {
+              order_state_observation: {
+                order_id: params.receipt.order_id, status, source: params.observation,
+                observed_at: new Date().toISOString(),
+                total_shares: params.receipt.total_shares,
+                filled_size_usdc: params.receipt.filled_size_usdc,
+              },
+            } : {}),
+          } : {}),
           ...(acceptFinal ? { final_order_observation: finalObservation } : {}),
           ...(fill?.attributes ?? {}),
         };

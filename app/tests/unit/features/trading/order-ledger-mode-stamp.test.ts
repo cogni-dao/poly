@@ -42,8 +42,15 @@ vi.mock("@/bootstrap/capabilities/poly-trade-executor", () => ({
 		BigInt(Math.ceil(usdc * 1_000_000)),
 }));
 
+import {
+	ledgerCountedIntentUsdc,
+	ledgerFinalCancellationUsdc,
+} from "@/features/trading/ledger-lifecycle";
 import { createOrderLedger } from "@/features/trading/order-ledger";
-import type { RecordDecisionInput } from "@/features/trading/order-ledger.types";
+import type {
+	LedgerRow,
+	RecordDecisionInput,
+} from "@/features/trading/order-ledger.types";
 
 const LIVE_ACCOUNT = "acct-live";
 const PAPER_ACCOUNT = "acct-paper";
@@ -235,7 +242,7 @@ function receiptWriter(mode: "paper" | "live", status = "canceled") {
 			filled_size_usdc: 2.25,
 			realized_fill_source:
 				mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
-		},
+		} as Record<string, unknown>,
 	};
 	const writes: Array<Record<string, unknown>> = [];
 	const db = {
@@ -485,14 +492,35 @@ it("recovers canceled -> filled, then releases redeemed exposure exactly once", 
 		releasedBudgetUsdc: "3",
 		releasedCashGuardAtomic: "5000000",
 	});
-	await store.markPlacementReceipt(
-		"buy",
-		{ ...receipt, status: "partial", total_shares: 6, filled_size_usdc: 3 },
-		"venue_get_order",
-	);
-	expect(ledger.status).toBe("partial");
+	// Contradiction commits accounting and conservative headroom before refusing.
+	await expect(
+		store.markPlacementReceipt(
+			"buy",
+			{ ...cancelReceipt, status: "open" },
+			"venue_get_order",
+		),
+	).rejects.toThrow("position_gap_order_state_recovery_pending");
+	expect(ledger.status).toBe("error");
+	expect(action.status).toBe("canceled");
+	expect(action.plannerAction).toMatchObject({
+		order_state_recovery_pending: true,
+	});
+	expect(reservation).toMatchObject({
+		filledCostUsdc: "2",
+		releasedBudgetUsdc: "0",
+		releasedCashGuardAtomic: "2000000",
+	});
+	await store.markPlacementReceipt("buy", cancelReceipt, "venue_get_order");
+	await expect(
+		store.markPlacementReceipt(
+			"buy",
+			{ ...receipt, status: "partial", total_shares: 6, filled_size_usdc: 3 },
+			"venue_get_order",
+		),
+	).rejects.toThrow("position_gap_order_state_recovery_pending");
+	expect(ledger.status).toBe("error");
 	expect(action).toMatchObject({
-		status: "partial",
+		status: "canceled",
 		filledShares: "6",
 		filledUsdc: "3",
 	});
@@ -500,6 +528,31 @@ it("recovers canceled -> filled, then releases redeemed exposure exactly once", 
 		filledCostUsdc: "3",
 		releasedBudgetUsdc: "0",
 		releasedCashGuardAtomic: "3000000",
+	});
+	// True late fills on an order still reported canceled change acquired
+	// exposure only. Replaying them must not reserve its unfilled shares.
+	await store.markPlacementReceipt(
+		"buy",
+		{ ...cancelReceipt, total_shares: 6, filled_size_usdc: 3 },
+		"venue_get_order",
+	);
+	const lateCanceled = {
+		...cancelReceipt,
+		total_shares: 7,
+		filled_size_usdc: 3.5,
+	};
+	await store.markPlacementReceipt("buy", lateCanceled, "venue_get_order");
+	await store.markPlacementReceipt("buy", lateCanceled, "venue_get_order");
+	expect(ledger.status).toBe("canceled");
+	expect(action).toMatchObject({
+		status: "canceled",
+		filledShares: "7",
+		filledUsdc: "3.5",
+	});
+	expect(reservation).toMatchObject({
+		filledCostUsdc: "3.5",
+		releasedBudgetUsdc: "1.5",
+		releasedCashGuardAtomic: "5000000",
 	});
 	await store.markPlacementReceipt("buy", receipt, "venue_get_order");
 	expect(ledger.status).toBe("filled");
@@ -524,6 +577,39 @@ it("recovers canceled -> filled, then releases redeemed exposure exactly once", 
 	await store.markPlacementReceipt("buy", receipt, "venue_get_order");
 	expect(await store.releaseTerminalExposure(scope)).toBe(0);
 	expect(reservation.state).toBe("released");
+	// Settlement of the holding cannot erase uncertainty about its order.
+	action.status = "canceled";
+	ledger.status = "canceled";
+	await store.markPlacementReceipt(
+		"buy",
+		{ ...receipt, status: "canceled" },
+		"venue_get_order",
+	);
+	await expect(
+		store.markPlacementReceipt(
+			"buy",
+			{ ...receipt, status: "open" },
+			"venue_get_order",
+		),
+	).rejects.toThrow("position_gap_order_state_recovery_pending");
+	expect(reservation).toMatchObject({
+		state: "active",
+		releasedBudgetUsdc: "0",
+	});
+	// This capture does not evaluate preserveTerminalLifecycle SQL; CI checks it.
+	ledger.positionLifecycle = "redeemed";
+	expect(await store.releaseTerminalExposure(scope)).toBe(0);
+	await store.markPlacementReceipt(
+		"buy",
+		{ ...receipt, status: "canceled" },
+		"venue_get_order",
+	);
+	expect(reservation).toMatchObject({
+		state: "released",
+		releaseReason: "winner_redeemed",
+		releasedBudgetUsdc: "5",
+	});
+	expect(await store.releaseTerminalExposure(scope)).toBe(0);
 });
 
 for (const mode of ["live", "paper"] as const) {
@@ -719,7 +805,8 @@ it.each(["live", "paper"] as const)(
 			},
 			observation: "venue_get_order",
 		});
-		expect(row.status).toBe("partial");
+		expect(row.status).toBe("error");
+		expect(row.attributes.order_state_recovery_pending).toBe(true);
 		expect(row.shares).toBe("3");
 		const local = receiptWriter(mode);
 		await local.ledger.markOrderId({
@@ -730,3 +817,106 @@ it.each(["live", "paper"] as const)(
 		expect(local.row.status).toBe("partial");
 	},
 );
+
+// A delayed placement acknowledgement is not an authenticated order-state read.
+it.each(["live", "paper"] as const)(
+	"%s distinguishes a delayed open acknowledgement from authenticated open truth",
+	async (mode) => {
+		const { ledger, row } = receiptWriter(mode);
+		const receipt = correctedReceipt(mode, 2.25);
+		await ledger.markOrderId({
+			client_order_id: "client",
+			receipt,
+			observation: "venue_get_order",
+		});
+		await ledger.markOrderId({
+			client_order_id: "client",
+			receipt: { ...receipt, status: "open" },
+		});
+		expect(row.status).toBe("canceled");
+		await ledger.markOrderId({
+			client_order_id: "client",
+			receipt: { ...receipt, status: "open" },
+			observation: "venue_get_order",
+		});
+		expect(row.status).toBe("error");
+		expect(row.attributes.order_state_recovery_pending).toBe(true);
+		expect(row.shares).toBe("5");
+		expect(row.attributes.filled_size_usdc).toBe(2.25);
+	},
+);
+
+// Same shared accounting contract when an external reconciler reaches the root
+// writer before Position-gap's own next native read. PostgreSQL coverage below
+// the store remains in position-gap-runtime.int.test.ts.
+for (const mode of ["live", "paper"] as const) {
+	it.each(["canceled", "filled"] as const)(
+		`${mode} root recovery retains 6/2.70 and resolves %s without releasing intent early`,
+		async (terminal) => {
+			const { ledger, row } = receiptWriter(mode);
+			row.attributes.size_usdc = 5;
+			const canceled = correctedReceipt(mode, 2.25);
+			await ledger.markOrderId({
+				client_order_id: "client",
+				receipt: canceled,
+				observation: "venue_get_order",
+			});
+			const growing = {
+				...canceled,
+				status: "partial" as const,
+				total_shares: 6,
+				filled_size_usdc: 2.7,
+				fill_price: 0.45,
+			};
+			await ledger.markOrderId({
+				client_order_id: "client",
+				receipt: growing,
+				observation: "venue_get_order",
+			});
+			const saved = () =>
+				({
+					status: row.status,
+					mode,
+					order_id: row.orderId,
+					executed_shares: Number(row.shares),
+					attributes: row.attributes,
+					position_lifecycle: "redeemed",
+				}) as LedgerRow;
+			expect(row.status).toBe("error");
+			expect(row.shares).toBe("6");
+			expect(row.attributes.filled_size_usdc).toBe(2.7);
+			expect(ledgerCountedIntentUsdc(saved())).toBe(5);
+			expect(ledgerFinalCancellationUsdc(saved())).toBeNull();
+			// Simulate a later local cancel status write. Saved uncertainty wins even
+			// though cumulative cost or the holding's lifecycle looks final.
+			row.status = "canceled";
+			expect(ledgerCountedIntentUsdc(saved())).toBe(5);
+			await ledger.markOrderId({ client_order_id: "client", receipt: growing });
+			expect(row.status).toBe("error");
+			expect(row.attributes.order_state_recovery_pending).toBe(true);
+			await ledger.updateStatus({
+				client_order_id: "client",
+				order_id: "venue-order",
+				status: terminal,
+				total_shares: 6,
+				filled_size_usdc: 2.7,
+				fill_price: 0.45,
+				realized_fill_source:
+					mode === "live" ? "clob_associated_trades" : "paper_order_receipt",
+				final_order_observation: {
+					source: "venue_get_order",
+					order_id: "venue-order",
+					status: terminal,
+					filled_size_usdc: 2.7,
+					observed_at: "2026-12-11T00:01:00Z",
+					fill_evidence:
+						mode === "live" ? "clob_associated_trades" : "paper_order_receipt",
+				},
+			});
+			expect(row.status).toBe(terminal);
+			expect(row.attributes.order_state_recovery_pending).toBe(false);
+			// The holding is still settled; only the order reservation was uncertain.
+			expect(ledgerCountedIntentUsdc(saved())).toBe(0);
+		},
+	);
+}

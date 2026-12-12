@@ -84,6 +84,7 @@ export function readLedgerPositionLifecycle(
 
 /** An unresolved request survives every holding lifecycle transition. */
 export function isLedgerRestingOrder(row: LedgerRow): boolean {
+  if (row.attributes?.order_state_recovery_pending === true) return true;
   if (ledgerNonExecutionProven(row)) return false;
   if (row.status === "filled") return false;
   if (row.status === "canceled") return ledgerFinalCancellationUsdc(row) === null;
@@ -169,6 +170,7 @@ export function ledgerCountedIntentUsdc(row: LedgerRow): number {
 
 /** Validated terminal cost only; null means the order reservation is unknown. */
 export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order_id" | "status" | "attributes" | "executed_shares">): number | null {
+  if (row.attributes?.order_state_recovery_pending === true) return null;
   const numeric = reservationNumber;
 	const filled = numeric(row.attributes?.filled_size_usdc, 0);
 	const hasAcceptedShares = row.executed_shares !== undefined &&

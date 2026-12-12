@@ -1071,6 +1071,66 @@ describe("position-gap runtime persistence", () => {
 		expect((await store.loadPlannerState(scope, ["1007"])).cohorts).toEqual([]);
 		expect((await store.loadPlannerState(scope)).cohorts).toEqual([]);
 		expect(runtime.activeBuys.map((entry) => entry.id)).toContain(buy.id);
+		for (const observedStatus of ["partial", "open"] as const) {
+			// A free cohort slot still cannot prove a canceled order reopened.
+			// Use the real store and PostgreSQL, then roll this control back so the
+			// following retry/cancellation/redeem sequence retains its own baseline.
+			const rollbackPartialControl = new Error(
+				`rollback ${observedStatus} control`,
+			);
+			await expect(
+				db.transaction(async (tx) => {
+					const controlStore = new PositionGapRuntimeStore(tx as never);
+					await expect(
+						controlStore.markPlacementReceipt(
+							buy.id,
+							{
+								...terminalReceipt,
+								status: observedStatus,
+								total_shares: 6,
+								filled_size_usdc: 3,
+								fill_price: 0.5,
+							},
+							"venue_get_order",
+						),
+					).rejects.toThrow("position_gap_order_state_recovery_pending");
+					const [reopenedAction] = await tx
+						.select()
+						.from(polyPositionGapActions)
+						.where(eq(polyPositionGapActions.id, buy.id));
+					const [reopenedLedger] = await tx
+						.select()
+						.from(polyCopyTradeFills)
+						.where(
+							eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"),
+						);
+					const [reopenedReservation] = await tx
+						.select()
+						.from(polyPositionGapReservations)
+						.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+					const [reopenedCohort] = await tx
+						.select()
+						.from(polyPositionGapCohorts)
+						.where(
+							eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"),
+						);
+					expect(reopenedAction?.status).toBe("canceled");
+					expect(reopenedLedger?.status).toBe("error");
+					expect(Number(reopenedReservation?.releasedBudgetUsdc)).toBe(0);
+					expect(Number(reopenedReservation?.filledCostUsdc)).toBe(3);
+					expect(
+						BigInt(reopenedReservation?.releasedCashGuardAtomic ?? "0"),
+					).toBeLessThan(BigInt(reservation?.executorCashGuardAtomic ?? "0"));
+					expect(Number(reopenedCohort?.acquiredShares)).toBe(6);
+					expect(Number(reopenedCohort?.openOrderShares)).toBe(0);
+					expect(Number(reopenedCohort?.remainingShares)).toBe(4);
+					expect(
+						(await controlStore.activeReservationTotals(scope)).budgetUsdc,
+					).toBe(5);
+					throw rollbackPartialControl;
+				}),
+			).rejects.toBe(rollbackPartialControl);
+		}
 		const retryPlan = await store.persistPlan({
 			...common,
 			triggerReasons: ["timer"],
@@ -1121,7 +1181,14 @@ describe("position-gap runtime persistence", () => {
 				status: "canceled",
 				price: "0.45",
 				shares: "4",
-				attributes: { position_gap_version: "3", token_id: "1006" },
+				attributes: {
+					position_gap_version: "3",
+					token_id: "1006",
+					side: "BUY",
+					size_usdc: 5,
+					limit_price: 0.5,
+					condition_id: "condition-canceled-receipt",
+				},
 			})
 			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
 		const evidence = {
@@ -1227,47 +1294,169 @@ describe("position-gap runtime persistence", () => {
 				3.75,
 			);
 		}
-		// A genuine additional partial fill restores the unresolved order's
-		// cash guard and budget, without consuming the retry's reservation.
-		await store.markPlacementReceipt(
-			buy.id,
-			{
+		for (const observedStatus of ["partial", "open"] as const) {
+			const contradictory = {
 				...terminalReceipt,
-				status: "partial",
+				status: observedStatus,
 				total_shares: 6,
 				filled_size_usdc: 2.7,
 				fill_price: 0.45,
-			},
-			"venue_get_order",
-		);
-		const [reopenedAction] = await db
-			.select()
-			.from(polyPositionGapActions)
-			.where(eq(polyPositionGapActions.id, buy.id));
-		const [reopenedLedger] = await db
-			.select()
-			.from(polyCopyTradeFills)
-			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
-		const [reopenedReservation] = await db
-			.select()
-			.from(polyPositionGapReservations)
-			.where(eq(polyPositionGapReservations.buyActionId, buy.id));
-		const [reopenedCohort] = await db
-			.select()
-			.from(polyPositionGapCohorts)
-			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
-		expect(reopenedAction?.status).toBe("partial");
-		expect(reopenedLedger?.status).toBe("partial");
-		expect(Number(reopenedReservation?.releasedBudgetUsdc)).toBeCloseTo(0.3);
-		expect(
-			BigInt(reopenedReservation?.releasedCashGuardAtomic ?? "0"),
-		).toBeLessThan(BigInt(reservation?.executorCashGuardAtomic ?? "0"));
-		expect(Number(reopenedCohort?.acquiredShares)).toBe(6);
-		expect(Number(reopenedCohort?.openOrderShares)).toBe(7);
-		expect(Number(reopenedCohort?.remainingShares)).toBe(0);
-		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBeCloseTo(
-			6.2,
-		);
+			};
+			await expect(
+				store.markPlacementReceipt(buy.id, contradictory, "venue_get_order"),
+			).rejects.toThrow("position_gap_order_state_recovery_pending");
+			const restarted = new PositionGapRuntimeStore(db);
+			const [savedLedger] = await db
+				.select()
+				.from(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
+			const [savedAction] = await db
+				.select()
+				.from(polyPositionGapActions)
+				.where(eq(polyPositionGapActions.id, buy.id));
+			expect(savedLedger?.status).toBe("error");
+			expect(Number(savedLedger?.shares)).toBe(6);
+			expect(savedLedger?.attributes?.filled_size_usdc).toBe(2.7);
+			expect(savedLedger?.attributes?.order_state_recovery_pending).toBe(true);
+			expect(await restarted.loadAccountBuyExposure(scope)).toContainEqual(
+				expect.objectContaining({
+					clientOrderId: "canceled-receipt-client",
+					remainingShares: 4,
+				}),
+			);
+			expect(savedAction?.status).toBe("canceled");
+			expect(Number(savedAction?.filledShares)).toBe(6);
+			expect(Number(savedAction?.filledUsdc)).toBe(2.7);
+			expect(savedAction?.plannerAction.order_state_recovery_pending).toBe(
+				true,
+			);
+			expect((await restarted.activeReservationTotals(scope)).budgetUsdc).toBe(
+				6.5,
+			);
+			await expect(restarted.reconcileLedgerTerminals(scope)).rejects.toThrow(
+				"position_gap_order_state_recovery_pending",
+			);
+			// Verified CLOB fill source must not hide order-state recovery on restart.
+			expect(
+				(await restarted.loadPlannerState(scope)).activeBuys.map(
+					(row) => row.id,
+				),
+			).toContain(buy.id);
+			const [uncertainCohort] = await db
+				.select()
+				.from(polyPositionGapCohorts)
+				.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+			expect(Number(uncertainCohort?.acquiredShares)).toBe(6);
+			expect(Number(uncertainCohort?.openOrderShares)).toBe(3);
+			expect(Number(uncertainCohort?.remainingShares)).toBe(1);
+			const [uncertainReservation] = await db
+				.select()
+				.from(polyPositionGapReservations)
+				.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+			expect(Number(uncertainReservation?.filledCostUsdc)).toBe(2.7);
+			expect(Number(uncertainReservation?.releasedBudgetUsdc)).toBe(0);
+			expect(
+				BigInt(uncertainReservation?.releasedCashGuardAtomic ?? "0"),
+			).toBeLessThan(
+				BigInt(uncertainReservation?.executorCashGuardAtomic ?? "0"),
+			);
+			// A failed next read or a Data API cost repair cannot resolve order state.
+			await restarted.markFillAccountingPending(
+				buy.id,
+				"native getOrder unavailable",
+			);
+			await expect(
+				restarted.applyDataApiFillAccounting(scope, buy.id, {
+					...evidence,
+					shares: 6,
+					filledUsdc: 2.7,
+				}),
+			).rejects.toThrow("position_gap_order_state_recovery_pending");
+			await expect(restarted.reconcileLedgerTerminals(scope)).rejects.toThrow(
+				"position_gap_order_state_recovery_pending",
+			);
+			await expect(
+				restarted.markPlacementReceipt(
+					buy.id,
+					contradictory,
+					"venue_get_order",
+				),
+			).rejects.toThrow("position_gap_order_state_recovery_pending");
+			expect((await restarted.activeReservationTotals(scope)).budgetUsdc).toBe(
+				6.5,
+			);
+			if (observedStatus === "open") {
+				const rootOnlyRollback = new Error(
+					"rollback root-only recovery control",
+				);
+				await expect(
+					db.transaction(async (tx) => {
+						await tx
+							.update(polyPositionGapActions)
+							.set({
+								plannerAction: sql`${polyPositionGapActions.plannerAction} - 'order_state_recovery_pending'`,
+							})
+							.where(eq(polyPositionGapActions.id, buy.id));
+						const rootOnly = new PositionGapRuntimeStore(tx as never);
+						expect(
+							(await rootOnly.loadPlannerState(scope)).activeBuys.map(
+								(row) => row.id,
+							),
+						).toContain(buy.id);
+						await expect(
+							rootOnly.reconcileLedgerTerminals(scope),
+						).rejects.toThrow("position_gap_order_state_recovery_pending");
+						throw rootOnlyRollback;
+					}),
+				).rejects.toBe(rootOnlyRollback);
+				// Prove the alternative FILLED recovery, then restore the durable pending baseline.
+				const rollback = new Error("rollback filled resolution control");
+				await expect(
+					db.transaction(async (tx) => {
+						const control = new PositionGapRuntimeStore(tx as never);
+						await control.markPlacementReceipt(
+							buy.id,
+							{ ...contradictory, status: "filled" },
+							"venue_get_order",
+						);
+						await control.reconcileLedgerTerminals(scope);
+						expect(
+							(await control.activeReservationTotals(scope)).budgetUsdc,
+						).toBe(4.2);
+						const [resolved] = await tx
+							.select()
+							.from(polyPositionGapActions)
+							.where(eq(polyPositionGapActions.id, buy.id));
+						expect(resolved?.status).toBe("filled");
+						throw rollback;
+					}),
+				).rejects.toBe(rollback);
+			}
+			await restarted.markPlacementReceipt(
+				buy.id,
+				{ ...contradictory, status: "canceled" },
+				"venue_get_order",
+			);
+			await restarted.markPlacementReceipt(
+				buy.id,
+				{ ...contradictory, status: "canceled" },
+				"venue_get_order",
+			);
+			await restarted.reconcileLedgerTerminals(scope);
+			expect((await restarted.activeReservationTotals(scope)).budgetUsdc).toBe(
+				4.2,
+			);
+			const [retryAfterRecovery] = await db
+				.select()
+				.from(polyPositionGapReservations)
+				.where(eq(polyPositionGapReservations.buyActionId, retry.id));
+			expect(retryAfterRecovery).toEqual(retryReservationBefore);
+			const [retryAction] = await db
+				.select()
+				.from(polyPositionGapActions)
+				.where(eq(polyPositionGapActions.id, retry.id));
+			expect(retryAction?.status).toBe("reserved");
+		}
 		// The same historical canceled action receives a late complete fill.
 		const lateFill = {
 			...terminalReceipt,
@@ -1329,6 +1518,58 @@ describe("position-gap runtime persistence", () => {
 		await store.markPlacementReceipt(buy.id, lateFill, "venue_get_order");
 		expect(await store.releaseTerminalExposure(scope)).toBe(0);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(1.5);
+		const settledContradictionRollback = new Error(
+			"rollback settled order recovery control",
+		);
+		await expect(
+			db.transaction(async (tx) => {
+				const control = new PositionGapRuntimeStore(tx as never);
+				await control.markPlacementReceipt(
+					buy.id,
+					{ ...lateFill, status: "canceled" },
+					"venue_get_order",
+				);
+				// This branch needs a proven canceled original; filled status cannot downgrade.
+				await tx
+					.update(polyPositionGapActions)
+					.set({ status: "canceled" })
+					.where(eq(polyPositionGapActions.id, buy.id));
+				await tx
+					.update(polyCopyTradeFills)
+					.set({ status: "canceled" })
+					.where(
+						eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"),
+					);
+				await expect(
+					control.markPlacementReceipt(
+						buy.id,
+						{ ...lateFill, status: "open" },
+						"venue_get_order",
+					),
+				).rejects.toThrow("position_gap_order_state_recovery_pending");
+				expect((await control.activeReservationTotals(scope)).budgetUsdc).toBe(
+					6.5,
+				);
+				expect(await control.releaseTerminalExposure(scope)).toBe(0);
+				const [held] = await tx
+					.select()
+					.from(polyCopyTradeFills)
+					.where(
+						eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"),
+					);
+				expect(held?.positionLifecycle).toBe("redeemed");
+				await control.markPlacementReceipt(
+					buy.id,
+					{ ...lateFill, status: "canceled" },
+					"venue_get_order",
+				);
+				expect((await control.activeReservationTotals(scope)).budgetUsdc).toBe(
+					1.5,
+				);
+				expect(await control.releaseTerminalExposure(scope)).toBe(0);
+				throw settledContradictionRollback;
+			}),
+		).rejects.toBe(settledContradictionRollback);
 		const [cohortWithUnresolvedRetry] = await db
 			.select()
 			.from(polyPositionGapCohorts)
