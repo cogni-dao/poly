@@ -251,7 +251,7 @@ describe("mapOrderResponseToReceipt", () => {
     // Polymarket returns decimal USDC on the placement response
     // (e.g. "4.98473" — NOT atomic 4984730). Observed live 2026-04-17.
     const receipt = mapOrderResponseToReceipt(
-      { orderID: "0xorder2", status: "matched", makingAmount: "4.98473" },
+      { orderID: "0xorder2", status: "matched", makingAmount: "4.98473", takingAmount: "10" },
       BASE_INTENT
     );
     expect(receipt.filled_size_usdc).toBeCloseTo(4.98473, 6);
@@ -261,7 +261,7 @@ describe("mapOrderResponseToReceipt", () => {
   it("treats SELL takingAmount as decimal USDC dollars (B6)", () => {
     const sellIntent: OrderIntent = { ...BASE_INTENT, side: "SELL" };
     const receipt = mapOrderResponseToReceipt(
-      { orderID: "0xorder3", status: "matched", takingAmount: "0.5" },
+      { orderID: "0xorder3", status: "matched", makingAmount: "1", takingAmount: "0.5" },
       sellIntent
     );
     expect(receipt.filled_size_usdc).toBe(0.5);
@@ -859,6 +859,7 @@ describe("PolymarketClobAdapter", () => {
       orderID: "0xresp",
       status: "matched",
       makingAmount: "1",
+      takingAmount: "2",
     });
     const adapter = makeAdapter({ createAndPostMarketOrder });
 
@@ -1168,6 +1169,7 @@ describe("PolymarketClobAdapter", () => {
     const createAndPostMarketOrder = vi.fn().mockResolvedValue({
       orderID: "0xmarket",
       status: "matched",
+      makingAmount: "5",
       takingAmount: "1.25",
     });
     const getTickSize = vi.fn().mockResolvedValue("0.001");
@@ -1872,14 +1874,10 @@ describe("PolymarketClobAdapter — observability", () => {
     expect(errLog?.obj.error_code).toBe(POLY_CLOB_ERROR_CODES.unknown);
   });
 
-  it("placeOrder reclassifies FOK success-with-zero-fill as fok_no_match (bug.0420)", async () => {
+  it("keeps accepted FOK with incomplete zero-fill accounting pending", async () => {
     const { logger, calls } = makeRecordingLogger();
     const metrics = createRecordingMetrics();
-    // Observed live 2026-04-29 (PR #1118 follow-up): CLOB can return
-    // `{success:true, orderID:"0x..", makingAmount:"0"}` when FOK accepts the
-    // order shape but no liquidity matches at limit_price. Without this
-    // reclassification the mirror logged outcome=placed for a fill that
-    // acquired zero shares.
+    // A zero makingAmount alone does not establish the matched share quantity.
     const createAndPostMarketOrder = vi.fn().mockResolvedValue({
       success: true,
       orderID: "0x220cd5d9",
@@ -1891,23 +1889,19 @@ describe("PolymarketClobAdapter — observability", () => {
       { logger, metrics }
     );
 
-    await expect(adapter.placeOrder(BASE_INTENT)).rejects.toThrow(
-      /FOK matched zero shares/
-    );
-
-    const rejects = metrics.emissions.filter(
-      (e) =>
-        e.kind === "counter" &&
-        e.name === POLY_CLOB_METRICS.placeTotal &&
-        e.labels.result === "rejected"
-    );
-    expect(rejects).toHaveLength(1);
-    expect(rejects[0]?.labels.error_code).toBe(
-      POLY_CLOB_ERROR_CODES.fokNoMatch
-    );
-    const errLog = calls.find((c) => c.level === "error");
-    expect(errLog?.obj.error_code).toBe(POLY_CLOB_ERROR_CODES.fokNoMatch);
-    expect(errLog?.obj.reason).toBe("fok_zero_fill");
+    const receipt = await adapter.placeOrder(BASE_INTENT);
+    expect(receipt).toMatchObject({
+      order_id: "0x220cd5d9",
+      status: "open",
+      filled_size_usdc: 0,
+      attributes: { fillAccountingPending: true },
+    });
+    expect(receipt.fill_price).toBeUndefined();
+    expect(receipt.total_shares).toBeUndefined();
+    expect(metrics.emissions.filter(
+      (e) => e.kind === "counter" && e.name === POLY_CLOB_METRICS.placeTotal && e.labels.result === "rejected"
+    )).toHaveLength(0);
+    expect(calls.some((c) => c.level === "error")).toBe(false);
   });
 
   it("placeOrder with missing token_id emits error metric and log before throwing", async () => {
