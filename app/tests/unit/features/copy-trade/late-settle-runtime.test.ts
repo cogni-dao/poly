@@ -326,8 +326,18 @@ const assignment = {
 };
 
 function resolveLateSettleLaneConfig() {
-	const r = resolveLateSettleLane("candidate-a");
-	if (!r.ok) throw new Error("candidate-a must carry the v0 assignment");
+	const r = resolveLateSettleLane("test", {
+		test: {
+			billingAccountId: ACCOUNT,
+			config: {
+				allocatedCashUsdc: 100,
+				perMarketFraction: 0.1,
+				levels: [0.99, 0.995],
+				tailStopRate: 0.005,
+			},
+		},
+	});
+	if (!r.ok) throw new Error("test assignment missing");
 	return r.config;
 }
 
@@ -377,18 +387,73 @@ function deps(
 }
 
 describe("late-settle lane assignment", () => {
-	it("runs only where an in-code assignment exists (no assignment → nothing)", () => {
-		expect(resolveLateSettleLane("preview")).toEqual({
-			ok: false,
-			reason: "lane_disabled",
+	it("ships no automatic lane and accepts an explicit diagnostic assignment", () => {
+		expect(Object.keys(LATE_SETTLE_LANE_ASSIGNMENTS)).toEqual([]);
+		for (const lane of ["candidate-a", "preview", "production", undefined]) {
+			expect(resolveLateSettleLane(lane)).toEqual({
+				ok: false,
+				reason: "lane_disabled",
+			});
+		}
+		const lane = resolveLateSettleLane("test", {
+			test: {
+				assignmentId: "explicit-canary",
+				billingAccountId: ACCOUNT,
+				config: {
+					diagnosticCanary: true,
+					levels: [0.99],
+					allocatedCashUsdc: 49.5,
+					perMarketFraction: 0.1,
+					tailStopRate: 0.005,
+				},
+			},
 		});
-		expect(resolveLateSettleLane("production").ok).toBe(false);
-		expect(resolveLateSettleLane(undefined).ok).toBe(false);
-		expect(Object.keys(LATE_SETTLE_LANE_ASSIGNMENTS)).toEqual(["candidate-a"]);
-		const lane = resolveLateSettleLane("candidate-a");
-		expect(lane.ok && lane.config.levels).toEqual([0.99, 0.995]);
-		expect(lane.ok && lane.config.allocatedCashUsdc).toBe(100);
+		expect(lane.ok).toBe(true);
+		if (!lane.ok) throw new Error("explicit lane disabled");
+		expect(lane.assignmentId).toBe("explicit-canary");
+		expect(lane.config).toMatchObject({
+			diagnosticCanary: true,
+			levels: [0.99],
+			allocatedCashUsdc: 49.5,
+			perMarketFraction: 0.1,
+			tailStopRate: 0.005,
+		});
 	});
+	it.each([true, false])(
+		"explicit canary enters only with complete empty history: %s",
+		async (complete) => {
+			const resolved = resolveLateSettleLane("test", {
+				test: {
+					assignmentId: "explicit-canary",
+					billingAccountId: ACCOUNT,
+					config: {
+						diagnosticCanary: true,
+						levels: [0.99],
+						allocatedCashUsdc: 49.5,
+						perMarketFraction: 0.1,
+						tailStopRate: 0.005,
+					},
+				},
+			});
+			if (!resolved.ok) throw new Error("explicit lane disabled");
+			const { c } = client(() => [candidate()]);
+			const ledger = memoryLedger();
+			const v = venue();
+			const d = deps(c, ledger, v);
+			const result = await runLateSettleTick({
+				...d,
+				assignment: {
+					...assignment,
+					assignmentId: resolved.assignmentId,
+					config: resolved.config,
+				},
+				readTailHistory: async () =>
+					complete ? { entered: 0, toZero: 0 } : null,
+			});
+			expect(result.placed).toBe(complete ? 1 : 0);
+			expect(v.placed).toHaveLength(complete ? 1 : 0);
+		},
+	);
 });
 
 describe("runLateSettleTick", () => {
@@ -4020,7 +4085,12 @@ it.each([false, true])(
 
 describe("assignment stop storage boundary", () => {
 	it("preserves native identity and requires an explicit configured successor", () => {
-		const native = resolveLateSettleLane("candidate-a");
+		const native = resolveLateSettleLane("candidate-a", {
+			"candidate-a": {
+				billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+				config: { allocatedCashUsdc: 100, tailStopRate: 0.005 },
+			},
+		});
 		expect(native.ok && native.assignmentId).toBe(
 			"late-settle:candidate-a:cbc751e0-e86f-48bb-9655-891e2be67ba5:v0",
 		);

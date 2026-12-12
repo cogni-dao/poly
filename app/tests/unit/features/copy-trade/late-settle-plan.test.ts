@@ -16,6 +16,10 @@ import {
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it } from "vitest";
 import {
+	ALGORITHM_DEFINITIONS,
+	evaluateAlgorithm,
+} from "@/features/copy-trade/algorithm-registry";
+import {
 	joinLateSettleInput,
 	splitLateSettleInput,
 } from "@/features/copy-trade/late-settle/input-split";
@@ -91,6 +95,72 @@ function plan(
 
 const allocated = (p: ReturnType<typeof plan>) =>
 	p.rows.filter((r) => r.reason === "allocated");
+
+describe("late-settle registry safety status", () => {
+	const definition = ALGORITHM_DEFINITIONS["poly.late-settle"];
+	const base = {
+		nowMs: NOW,
+		candidates: [],
+		committedCashUsdc: 0,
+		assignmentStopped: false,
+		tailHistory: { entered: 1, toZero: 0 },
+	};
+	function evaluate(input: unknown) {
+		return evaluateAlgorithm({
+			definition,
+			input,
+			config: config(),
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			assignmentId: "assignment-1",
+			correlationId: "correlation-1",
+		});
+	}
+	it.each([
+		[{ ...base, assignmentStopped: null }, "assignment_stop_unavailable"],
+		[{ ...base, tailHistory: null }, "tail_history_unavailable"],
+		[
+			{ ...base, assignmentStopped: true, tailHistory: null },
+			"tail_history_unavailable",
+		],
+		[
+			{ ...base, candidates: [market("a")], tailHistory: null },
+			"tail_history_unavailable",
+		],
+	])(
+		"blocks unavailable safety facts even with no diagnostics",
+		(input, reason) => {
+			const result = evaluate(input);
+			expect(result.decision).toMatchObject({
+				status: "blocked",
+				reason,
+				orders: [],
+				cancellations: [],
+			});
+			if (!definition.joinInput) throw new Error("missing replay join");
+			const replayInput = definition.joinInput(
+				result.inputSnapshot.canonical_input,
+				result.runFacts,
+			);
+			expect(evaluate(replayInput)).toEqual(result);
+		},
+	);
+	it("distinguishes a missing tail fact, an empty scan and a latched stop", () => {
+		const { tailHistory: _missing, ...missing } = base;
+		expect(evaluate(missing).decision).toMatchObject({
+			status: "blocked",
+			reason: "invalid_input",
+			orders: [],
+		});
+		expect(evaluate(base).decision).toMatchObject({
+			status: "skipped",
+			reason: "no_eligible_market",
+			orders: [],
+		});
+		expect(
+			evaluate({ ...base, assignmentStopped: true }).decision,
+		).toMatchObject({ status: "skipped", reason: "tail_stop", orders: [] });
+	});
+});
 
 describe("planLateSettle (ladder)", () => {
 	it("rests one bid per level at 0.990 and 0.995, about 5 USD each, with no ask required", () => {

@@ -48,23 +48,25 @@ export interface LateSettleLaneAssignment {
 }
 
 /**
- * Lanes whose leader runs late-settle. v0 (CEO budget 2026-12-11, 100 USD):
- * candidate-a's live flagship, 10% per market, two levels at about 5 USD each.
- * preview and production have no entry, so nothing runs there.
+ * No lane runs without an explicitly approved assignment. Example only:
+ *
+ * "<approved-lane>": {
+ *   assignmentId: "<new-explicit-assignment-id>",
+ *   billingAccountId: "<approved-billing-account-id>",
+ *   config: {
+ *     diagnosticCanary: true,
+ *     levels: [0.99],
+ *     allocatedCashUsdc: 49.5,
+ *     perMarketFraction: 0.1,
+ *     tailStopRate: 0.005,
+ *   },
+ * }
+ *
+ * The diagnostic canary permits first entry only with complete empty history.
  */
 export const LATE_SETTLE_LANE_ASSIGNMENTS: Readonly<
 	Record<string, LateSettleLaneAssignment>
-> = Object.freeze({
-	"candidate-a": {
-		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
-		config: {
-			allocatedCashUsdc: 100,
-			perMarketFraction: 0.1,
-			levels: [0.99, 0.995],
-			tailStopRate: 0.005,
-		},
-	},
-});
+> = Object.freeze({});
 
 export type LateSettleLaneResolution =
 	| {

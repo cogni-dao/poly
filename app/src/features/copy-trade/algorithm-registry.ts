@@ -534,6 +534,12 @@ function lateSettleDecision(
 	config: LateSettleConfig,
 ): CanonicalAlgorithmDecision {
 	const plan: LateSettlePlan = planLateSettle({ input, config });
+	const unavailableReason =
+		input.assignmentStopped === null
+			? "assignment_stop_unavailable"
+			: input.tailHistory === null
+				? "tail_history_unavailable"
+				: null;
 	const orders: CanonicalAlgorithmOrder[] = plan.rows.flatMap((row) =>
 		row.reason === "allocated" &&
 		row.level !== null &&
@@ -555,13 +561,18 @@ function lateSettleDecision(
 			: [],
 	);
 	return {
-		status: orders.length > 0 ? "ready" : "skipped",
+		status: unavailableReason
+			? "blocked"
+			: orders.length > 0
+				? "ready"
+				: "skipped",
 		reason:
-			orders.length > 0
+			unavailableReason ??
+			(orders.length > 0
 				? "allocated"
 				: input.assignmentStopped === true || plan.reasonCounts.tail_stop > 0
 					? "tail_stop"
-					: "no_eligible_market",
+					: "no_eligible_market"),
 		orders,
 		cancellations: [],
 		diagnostics: { source_plan: plan },
