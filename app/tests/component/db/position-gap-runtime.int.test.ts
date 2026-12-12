@@ -1368,18 +1368,132 @@ describe("position-gap runtime persistence", () => {
 					// Native receipts retain more share precision than the root column,
 					// and JSON cost retains more than the action's numeric scale. Equal
 					// stored execution must not become a permanent recovery loop.
-					const precise = {
-						...receiptAtCost(1.800000004),
-						total_shares: 4.000000004,
-						fill_price: 1.800000004 / 4.000000004,
-					};
-					await native.markPlacementReceipt(buy.id, precise, "venue_get_order");
-					await expect(native.reconcileLedgerTerminals(scope)).resolves.toBe(0);
-					expect(
-						(await native.loadPlannerState(scope)).activeBuys.map(
-							(row) => row.id,
-						),
-					).not.toContain(buy.id);
+					for (const [shares, persisted] of [
+						[4.000000004, "4.00000000"],
+						[4.000000006, "4.00000001"],
+					] as const) {
+						const preciseAtCost = (cost: number) => ({
+							...receiptAtCost(cost),
+							total_shares: shares,
+							fill_price: cost / shares,
+						});
+						await native.markPlacementReceipt(
+							buy.id,
+							preciseAtCost(2.25),
+							"venue_get_order",
+						);
+						// These reads cross actual PG numeric(20,8) and numeric(30,12).
+						const readExecution = async () => ({
+							ledger: (
+								await tx
+									.select()
+									.from(polyCopyTradeFills)
+									.where(
+										eq(
+											polyCopyTradeFills.clientOrderId,
+											"canceled-receipt-client",
+										),
+									)
+							)[0],
+							action: (
+								await tx
+									.select()
+									.from(polyPositionGapActions)
+									.where(eq(polyPositionGapActions.id, buy.id))
+							)[0],
+							reservation: (
+								await tx
+									.select()
+									.from(polyPositionGapReservations)
+									.where(eq(polyPositionGapReservations.buyActionId, buy.id))
+							)[0],
+						});
+						const initial = await readExecution();
+						expect(initial.ledger?.shares).toBe(persisted);
+						expect(Number(initial.action?.filledShares)).toBe(shares);
+						let previousCost = 2.25;
+						for (const cost of [1.800000004, 1.7, 1.9, 1.9]) {
+							await root.markOrderId({
+								client_order_id: "canceled-receipt-client",
+								receipt: preciseAtCost(cost),
+								observation: "venue_get_order",
+							});
+							if (cost !== previousCost) {
+								expect(
+									(await native.loadPlannerState(scope)).activeBuys.map(
+										(row) => row.id,
+									),
+								).toContain(buy.id);
+								await expect(
+									native.reconcileLedgerTerminals(scope),
+								).rejects.toThrow("position_gap_order_state_recovery_pending");
+							}
+							previousCost = cost;
+							await native.markPlacementReceipt(
+								buy.id,
+								preciseAtCost(cost),
+								"venue_get_order",
+							);
+							await expect(
+								new PositionGapRuntimeStore(
+									tx as never,
+								).reconcileLedgerTerminals(scope),
+							).resolves.toBe(0);
+							const saved = await readExecution();
+							expect(saved.ledger?.shares).toBe(persisted);
+							expect(Number(saved.action?.filledShares)).toBe(shares);
+							expect(Number(saved.action?.filledUsdc)).toBeCloseTo(cost, 8);
+							expect(Number(saved.reservation?.filledCostUsdc)).toBeCloseTo(
+								cost,
+								8,
+							);
+							expect(Number(saved.reservation?.releasedBudgetUsdc)).toBeCloseTo(
+								5 - cost,
+								8,
+							);
+						}
+						const accepted = await readExecution();
+						for (const invalid of [
+							{
+								total_shares: Number(persisted) - 0.00000001,
+								filled_size_usdc: 2,
+							},
+							{
+								total_shares: Number(persisted) + 0.00000001,
+								filled_size_usdc: 1.8,
+							},
+							{ total_shares: 0, filled_size_usdc: 0 },
+							{ total_shares: undefined, filled_size_usdc: 1.9 },
+						]) {
+							await expect(
+								native.markPlacementReceipt(
+									buy.id,
+									{
+										...preciseAtCost(invalid.filled_size_usdc),
+										...invalid,
+										fill_price: invalid.total_shares
+											? invalid.filled_size_usdc / invalid.total_shares
+											: undefined,
+									},
+									"venue_get_order",
+								),
+							).rejects.toThrow("ledger_final_accounting_unconfirmed");
+							expect(await readExecution()).toEqual(accepted);
+						}
+						expect(
+							(await native.loadPlannerState(scope)).activeBuys.map(
+								(row) => row.id,
+							),
+						).not.toContain(buy.id);
+						expect(
+							(
+								await tx
+									.select()
+									.from(polyPositionGapReservations)
+									.where(eq(polyPositionGapReservations.buyActionId, retry.id))
+							)[0],
+						).toEqual(retryReservationBefore);
+					}
 					// Missing accepted cost is unknown, even with authoritative source.
 					await tx
 						.update(polyCopyTradeFills)

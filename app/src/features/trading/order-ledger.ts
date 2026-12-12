@@ -49,6 +49,7 @@ import {
 } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
+import { parseUnits } from "viem";
 
 import {
   AlreadyRestingError,
@@ -1541,7 +1542,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           final.status === input.status && (input.status === "filled" || input.status === "canceled") &&
           typeof final.observed_at === "string" && final.observed_at.trim() !== "" &&
           input.order_id === current.orderId &&
-          input.total_shares === Number(current.shares) &&
+          input.total_shares !== undefined &&
+          persistedLedgerShares(input.total_shares) === persistedLedgerShares(current.shares ?? 0) &&
           input.filled_size_usdc === final.filled_size_usdc &&
           finalCancellationObservation(
             { mode: current.mode, order_id: current.orderId },
@@ -2034,6 +2036,26 @@ type AnyDb = any;
     );
   }
 
+  /** Match numeric(..., 8) persistence, including decimal half-up rounding.
+   * Compare the decimal sent to PostgreSQL, never a binary epsilon. Native
+   * receipts may stringify in exponent notation, which parseUnits does not take.
+   */
+  function persistedLedgerShares(value: number | string): bigint {
+    const text = String(value);
+    const [coefficient = "", exponent] = text.split(/[eE]/);
+    if (exponent === undefined) return parseUnits(text, 8);
+    const negative = coefficient.startsWith("-");
+    const [whole = "", fraction = ""] = (negative ? coefficient.slice(1) : coefficient).split(".");
+    const digits = whole + fraction;
+    const point = whole.length + Number(exponent);
+    const decimal = point <= 0
+      ? `0.${"0".repeat(-point)}${digits}`
+      : point >= digits.length
+        ? digits + "0".repeat(point - digits.length)
+        : `${digits.slice(0, point)}.${digits.slice(point)}`;
+    return parseUnits((negative ? "-" : "") + decimal, 8);
+  }
+
   /** Filled and positive-fill canceled writes must save or match the cumulative fill. */
   function terminalFillAccountingAccepted(
     current: { shares: string | null; attributes: unknown },
@@ -2060,7 +2082,7 @@ type AnyDb = any;
     if (accepted !== null) return true;
     const attributes = current.attributes && typeof current.attributes === "object"
       ? current.attributes as Record<string, unknown> : {};
-    return Number(current.shares) === shares &&
+    return current.shares !== null && persistedLedgerShares(current.shares) === persistedLedgerShares(shares) &&
       Number(attributes.filled_size_usdc) === cost;
   }
 
@@ -2073,7 +2095,7 @@ type AnyDb = any;
       mode: current.mode as LedgerMode, order_id: current.orderId,
       status: current.status as LedgerStatus, attributes: current.attributes,
       executed_shares: Number(current.shares ?? 0),
-    }) !== null && !(Number(fill?.columns.shares ?? current.shares ?? 0) > Number(current.shares ?? 0));
+    }) !== null && !(persistedLedgerShares(fill?.columns.shares ?? current.shares ?? 0) > persistedLedgerShares(current.shares ?? 0));
   }
 
   function acceptedFillAccounting(
@@ -2116,10 +2138,9 @@ type AnyDb = any;
       current.attributes && typeof current.attributes === "object"
         ? (current.attributes as Record<string, unknown>)
         : {};
-    const currentShares = Number(current.shares ?? 0);
-		const safeCurrentShares = Number.isFinite(currentShares)
-			? currentShares
-			: 0;
+    const safeCurrentShares = Number.isFinite(Number(current.shares ?? 0))
+      ? current.shares ?? 0
+      : 0;
     const currentSource = attributes.realized_fill_source;
     const currentVerified =
       hasAuthoritativeFill(current) ||
@@ -2127,12 +2148,14 @@ type AnyDb = any;
     const incomingVerified =
       observation.realized_fill_source === "clob_associated_trades" ||
       observation.realized_fill_source === "paper_order_receipt";
-    const isHigher = incomingShares > safeCurrentShares + 1e-9;
+    const incomingQuantity = persistedLedgerShares(incomingShares);
+    const currentQuantity = persistedLedgerShares(safeCurrentShares);
+    const isHigher = incomingQuantity > currentQuantity;
     const isHigherAccepted = isHigher && (incomingVerified || !currentVerified);
     const isSourceUpgrade =
       incomingVerified &&
       !hasAuthoritativeFill(current) &&
-      incomingShares + 1e-9 >= safeCurrentShares;
+      incomingQuantity >= currentQuantity;
     if (!isHigherAccepted && !isSourceUpgrade && !authenticatedSameShares) return null;
 
     return {
@@ -2208,8 +2231,9 @@ type AnyDb = any;
           : undefined;
         const authenticatedSameShares = correctionEvidence !== undefined &&
           correctionEvidence.filled_size_usdc > 0 &&
-          params.receipt.total_shares === Number(current.shares);
-        const finalSharesRegress = Number(params.receipt.total_shares ?? 0) < Number(current.shares ?? 0);
+          params.receipt.total_shares !== undefined &&
+          persistedLedgerShares(params.receipt.total_shares) === persistedLedgerShares(current.shares ?? 0);
+        const finalSharesRegress = persistedLedgerShares(params.receipt.total_shares ?? 0) < persistedLedgerShares(current.shares ?? 0);
         const acceptFinal = finalObservation !== undefined && !finalSharesRegress &&
           (authenticatedSameShares || !regressesVerifiedCost(current, finalObservation.filled_size_usdc)) &&
           !(finalObservation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0);

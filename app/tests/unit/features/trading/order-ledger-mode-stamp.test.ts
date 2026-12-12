@@ -292,6 +292,98 @@ function savedAttributes(patch: Record<string, unknown>) {
 		) as string,
 	);
 }
+// Fixed persisted values model the scale-8 DB read; native receipts stay unrounded.
+for (const status of ["canceled", "filled"] as const) {
+	it.each([
+		[4.000000004, "4.00000000"],
+		[4.000000006, "4.00000001"],
+		[4.000000005, "4.00000001"],
+		[0.1 + 0.2, "0.30000000"],
+		[5e-9, "0.00000001"],
+	] as const)(
+		`scale-8 ${status} replays and corrects native %s shares`,
+		async (shares, persisted) => {
+			for (const seam of ["receipt", "reconciler"] as const) {
+				const { ledger, row, writes } = receiptWriter("live", status);
+				row.shares = persisted;
+				for (const cost of [2.25, 2, 2.5, 2.5]) {
+					// Simulate the read after each numeric persistence round-trip.
+					row.shares = persisted;
+					if (seam === "receipt") {
+						await ledger.markOrderId({
+							client_order_id: "client",
+							observation: "venue_get_order",
+							receipt: {
+								...correctedReceipt("live", cost),
+								status,
+								total_shares: shares,
+								fill_price: cost / shares,
+							},
+						});
+					} else {
+						await ledger.updateStatus({
+							client_order_id: "client",
+							order_id: "venue-order",
+							status,
+							total_shares: shares,
+							filled_size_usdc: cost,
+							fill_price: cost / shares,
+							realized_fill_source: "clob_associated_trades",
+							final_order_observation: {
+								source: "venue_get_order",
+								order_id: "venue-order",
+								status,
+								filled_size_usdc: cost,
+								observed_at: "2026-12-11T00:00:00Z",
+								fill_evidence: "clob_associated_trades",
+							},
+						});
+					}
+					expect(row.attributes.filled_size_usdc).toBe(cost);
+				}
+				expect(writes).toHaveLength(4);
+			}
+		},
+	);
+	it("accepts unchanged native accounting without replacing accepted fill", async () => {
+		const { ledger, row } = receiptWriter("live", status);
+		row.shares = "4.00000000";
+		await ledger.markOrderId({
+			client_order_id: "client",
+			receipt: {
+				...correctedReceipt("live", 2.25),
+				status,
+				total_shares: 4.000000004,
+				fill_price: 2.25 / 4.000000004,
+			},
+		});
+		expect(row.shares).toBe("4.00000000");
+	});
+	it.each([
+		[4, 2.5],
+		[4.00000002, 2],
+	] as const)(
+		"refuses distinct persisted quantity %s at cost %s",
+		async (shares, cost) => {
+			const { ledger, row, writes } = receiptWriter("live", status);
+			row.shares = "4.00000001";
+			await expect(
+				ledger.markOrderId({
+					client_order_id: "client",
+					observation: "venue_get_order",
+					receipt: {
+						...correctedReceipt("live", cost),
+						status,
+						total_shares: shares,
+						fill_price: cost / shares,
+					},
+				}),
+			).rejects.toThrow("ledger_final_accounting_unconfirmed");
+			expect(writes).toEqual([]);
+		},
+	);
+}
+
 describe("authenticated cumulative accounting through markOrderId", () => {
 	for (const mode of ["paper", "live"] as const) {
 		for (const status of ["canceled", "filled"] as const) {
