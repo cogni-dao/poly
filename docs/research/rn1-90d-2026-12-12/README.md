@@ -35,6 +35,8 @@ Run: `python3 -I scripts/reduce.py --activity raw/activity-trade.jsonl.gz --gamm
 2. A condition with any fill before the window start is excluded, in addition to the 24 h guard. Both guard against truncated campaigns.
 3. `out/robustness.md` is not pre-registered: event-clustered t and the edge per 30-day third. These are two more trials.
 4. `out/spot-check-redeem.md` is not pre-registered: on 8 random two-sided markets (2 each in NBA moneyline, soccer moneyline, NBA total, tennis moneyline), the payout from Gamma's final prices equals RN1's REDEEM cash to the cent, and the fill counts equal the per-condition `/v2/activity` read.
+5. The tables report 30 cells: 24 type x league cells, 4 pooled types, and the league and all-sports pools. The pre-registration counted 24 + 4.
+6. The pre-registration text says 05:40Z; revision 4 is stamped 05:38:01Z. The pull started at 05:40:32Z.
 
 ## Results
 
@@ -54,6 +56,10 @@ Kept 91,577 of 96,341 conditions: 40,749 two-sided and 50,828 one-sided. Exclude
 | tennis moneyline | 4,533 | 1.0142 | -1.42 | 1.7 | -463,599 | +707,871 | +244,273 | fail |
 
 All 30 cells: `out/results.md`. USD, before rebates and rewards.
+
+- STRONG uses t_pair. On the checklist's significance row (t >= 3 on per-market net return), no cell passes. t_net is -2.3 for all sports and -3.2 for soccer moneyline. The cause is the 50,828 one-sided markets (55% of kept): they lost 280K at a -8.5% mean return (t -3.0). On two-sided markets only (not pre-registered), t_net is +6.0 for all sports, +2.5 for soccer moneyline and +3.0 for soccer spread.
+- t_pair weights each market equally; the edge is pair-weighted. So tennis moneyline shows t_pair +1.7 against a -1.42 c edge.
+- NBA moneyline per game (226 games): mean pair cost 1.004, sd 8.1 c, 34% at or under 0.985. A 1.5 c edge needs about 117 games for t = 2 and 263 for t = 3.
 
 - Pre-registration vs result: pooled edge >= +1 c held (+2.10 c). NBA moneyline near 0 held (-0.64 c, t -0.7, 226 games). "NBA total or spread passes" failed: NBA total pairs earn +1.63 c, but its unmatched legs lose more, so the cell nets -25K.
 - Decision rule: every NBA market type fails, so the rule drops NBA moneyline, spread and total from the canary.
