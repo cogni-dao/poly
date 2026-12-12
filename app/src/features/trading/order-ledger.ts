@@ -1372,7 +1372,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     );
   }
 
-  /** A terminal write must save this cumulative fill or match the saved fill. */
+  /** Filled and positive-fill canceled writes must save or match the cumulative fill. */
   function terminalFillAccountingAccepted(
     current: { shares: string | null; attributes: unknown },
     observation: {
@@ -1381,8 +1381,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       fill_price?: number | undefined;
     },
     accepted: ReturnType<typeof acceptedFillAccounting>,
+    status: LedgerRow["status"],
   ): boolean {
     const cost = observation.filled_size_usdc;
+    // Zero/unknown cancellation still needs its separate exact-order proof.
+    if (status !== "filled" && !(status === "canceled" && typeof cost === "number" && cost > 0))
+      return true;
     const shares = observation.total_shares;
     const price = observation.fill_price;
     if (
@@ -1556,7 +1560,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               ? { realized_fill_source: "paper_order_receipt" as const }
               : {}),
         });
-        if (status === "filled" && !terminalFillAccountingAccepted(current, params.receipt, fill))
+        if (!terminalFillAccountingAccepted(current, params.receipt, fill, status))
           throw new Error("ledger_final_accounting_unconfirmed");
         const attributesPatch = {
           submitted_at: params.receipt.submitted_at,
@@ -1808,7 +1812,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					input.filled_size_usdc,
         );
         const fill = acceptedFillAccounting(current, input);
-        if (input.status === "filled" && !terminalFillAccountingAccepted(current, input, fill))
+        if (!terminalFillAccountingAccepted(current, input, fill, input.status))
           throw new Error("ledger_final_accounting_unconfirmed");
         if (input.final_order_observation !== undefined) {
           const observation = input.final_order_observation;
@@ -1818,7 +1822,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               ...(fill?.attributes ?? {}), final_order_observation: observation},
             executed_shares: Number(fill?.columns.shares ?? current.shares ?? 0),
           });
-          if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill))
+          if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill, "filled"))
             throw new Error("ledger_final_accounting_unconfirmed");
           if (finalCost === null || regressesVerifiedCost(current, observation.filled_size_usdc) ||
               (observation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0))

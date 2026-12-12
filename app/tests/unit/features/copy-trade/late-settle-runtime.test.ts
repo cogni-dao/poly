@@ -3708,18 +3708,26 @@ describe("terminal authority regression controls", () => {
 			expect(ledgerCountedIntentUsdc(row)).toBe(filled ? 1.98 : 4.95);
 		},
 	);
-	it.each([
-		["filled", "decreasing"],
-		["filled", "missing"],
-		["filled", "incoherent"],
-		["filled", "identical"],
-		["filled", "increasing"],
-		["canceled", "decreasing"],
-		["canceled", "identical"],
-		["canceled", "increasing"],
-	] as const)(
-		"validates locked %s accounting through shared reconciler: %s",
-		async (status, kind) => {
+	it.each(
+		(["filled", "canceled"] as const).flatMap((status) =>
+			(["shared", "native", "shutdown"] as const).flatMap((path) =>
+				(
+					[
+						"decreasing",
+						"missing",
+						"incoherent",
+						"corrected_spend",
+						"zero",
+						"unknown",
+						"identical",
+						"increasing",
+					] as const
+				).map((kind) => ({ status, path, kind })),
+			),
+		),
+	)(
+		"validates locked $status accounting through $path: $kind",
+		async ({ status, path, kind }) => {
 			const row = boundaryRow({
 				status: "partial",
 				executed_shares: 2,
@@ -3730,25 +3738,54 @@ describe("terminal authority regression controls", () => {
 				},
 			});
 			const accepted = kind === "identical" || kind === "increasing";
-			const shares = kind === "decreasing" ? 1 : kind === "increasing" ? 3 : 2;
+			const shares =
+				kind === "zero"
+					? 0
+					: kind === "decreasing"
+						? 1
+						: kind === "increasing"
+							? 3
+							: 2;
 			const cost =
-				kind === "identical" ? 0.98 : kind === "increasing" ? 1.47 : 0.99;
+				kind === "zero" || kind === "unknown"
+					? 0
+					: kind === "identical"
+						? 0.98
+						: kind === "increasing"
+							? 1.47
+							: 0.99;
 			const receipt: OrderReceipt = {
 				order_id: "boundary-order",
 				client_order_id: row.client_order_id,
 				status,
 				filled_size_usdc: cost,
-				...(kind === "missing"
+				...(kind === "missing" || kind === "unknown"
 					? {}
 					: {
 							total_shares: shares,
-							fill_price: kind === "incoherent" ? 0.1 : cost / shares,
+							fill_price:
+								kind === "zero"
+									? 0.49
+									: kind === "incoherent"
+										? 0.1
+										: cost / shares,
 						}),
 				submitted_at: new Date(NOW).toISOString(),
-				attributes: { realizedFillSource: "clob_associated_trades" },
+				attributes: {
+					realizedFillSource: "clob_associated_trades",
+					...(kind === "zero" ? { sizeMatched: "0" } : {}),
+				},
 			};
-			const run = () =>
-				runReconcileOnce({
+			const ledger = memoryLedger();
+			ledger.rows.push(row);
+			const v = venue();
+			v.port.getOrder = async () => ({ found: receipt });
+			const { c } = client(() => [
+				candidate({ refusal: "market_closed", fact: null }),
+			]);
+			const d = deps(c, ledger, v);
+			if (path === "shared") {
+				await runReconcileOnce({
 					ledger: {
 						listOpenOrPending: async () => [row],
 						markReconcileAttempted: async () => {},
@@ -3760,10 +3797,26 @@ describe("terminal authority regression controls", () => {
 					metrics: { incr() {} } as never,
 					notFoundGraceMs: 0,
 				});
-			await run();
+			} else if (path === "native") {
+				await runLateSettleTick(d);
+				await runLateSettleTick(d);
+				expect(d.memory.ownedOrders.has("boundary-order")).toBe(!accepted);
+			} else {
+				if (accepted) await expect(cancelAllLateSettleBids(d)).resolves.toBe(1);
+				else
+					await expect(cancelAllLateSettleBids(d)).rejects.toThrow(
+						"shutdown unresolved",
+					);
+				expect(d.memory.orphans.has("boundary-order")).toBe(!accepted);
+			}
+			expect(row.order_id).toBe("boundary-order");
 			expect(row.status).toBe(accepted ? status : "partial");
 			expect(row.executed_shares).toBe(accepted ? shares : 2);
+			expect(row.attributes?.filled_size_usdc).toBe(accepted ? cost : 0.98);
 			expect(ledgerCountedIntentUsdc(row)).toBe(accepted ? cost : 4.95);
+			expect(isLedgerRestingOrder(row)).toBe(!accepted);
+			if (!accepted)
+				expect(row.attributes?.final_order_observation).toBeUndefined();
 		},
 	);
 	it("refuses an unaccounted filled update at the public writer", async () => {

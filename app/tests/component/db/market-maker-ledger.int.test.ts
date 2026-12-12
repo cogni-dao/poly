@@ -145,17 +145,86 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			h.ledger.insertPending(h.quote("101", "0")),
 		).rejects.toBeInstanceOf(AlreadyRestingError);
 		await h.ledger.insertPending(h.quote("202", "0"));
+		const orderId = `quote-${first.intent.client_order_id}`;
+		await h.ledger.markOrderId({
+			client_order_id: first.intent.client_order_id,
+			receipt: {
+				order_id: orderId,
+				client_order_id: first.intent.client_order_id,
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: new Date().toISOString(),
+			},
+		});
 		await h.ledger.markCanceled({
 			client_order_id: first.intent.client_order_id,
 			reason: "quote_replaced",
 		});
-		await h.ledger.insertPending(h.quote("101", "0"));
+		// A cancel acknowledgement still owns the slot until exact venue proof.
+		expect(
+			await h.tenant.findOpenForMarket({
+				target_id: h.target,
+				market_id: h.market,
+				token_id: "101",
+			}),
+		).toMatchObject([
+			{
+				client_order_id: first.intent.client_order_id,
+				order_id: orderId,
+				status: "canceled",
+			},
+		]);
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			2.35,
+		);
+		await h.ledger.markOrderId({
+			client_order_id: first.intent.client_order_id,
+			observation: "venue_get_order",
+			receipt: {
+				order_id: orderId,
+				client_order_id: first.intent.client_order_id,
+				status: "canceled",
+				filled_size_usdc: 0,
+				submitted_at: new Date().toISOString(),
+				attributes: { sizeMatched: 0 },
+			},
+		});
+		expect(
+			await h.tenant.findOpenForMarket({
+				target_id: h.target,
+				market_id: h.market,
+				token_id: "101",
+			}),
+		).toEqual([]);
+		const canceled = (
+			await h.ledger.listRecent({ billing_account_id: h.account })
+		).find((row) => row.client_order_id === first.intent.client_order_id);
+		expect(canceled).toMatchObject({
+			order_id: orderId,
+			status: "canceled",
+			attributes: {
+				final_order_observation: {
+					source: "venue_get_order",
+					order_id: orderId,
+					status: "canceled",
+					filled_size_usdc: 0,
+					fill_evidence: "paper_order_receipt",
+				},
+			},
+		});
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			0,
+		);
+		const replacement = h.quote("101", "0");
+		await h.ledger.insertPending(replacement);
 		const open = await h.tenant.findOpenForMarket({
 			target_id: h.target,
 			market_id: h.market,
 			token_id: "101",
 		});
-		expect(open).toHaveLength(1);
+		expect(open).toMatchObject([
+			{ client_order_id: replacement.intent.client_order_id },
+		]);
 	});
 
 	it("sweeps the family's open rows only after 10 minutes; other rows keep the 2-minute TTL", async () => {
