@@ -36,9 +36,10 @@ import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
 import { PositionGapRuntimeStore } from "@/features/copy-trade/position-gap-runtime-store";
 
-// Terminal orders have no remaining cash guard. No wallet/service is constructed.
+// Model the collateral amount without constructing a wallet or service.
 vi.mock("@/bootstrap/capabilities/poly-trade-executor", () => ({
-	requiredBuyCollateralAtomic: () => 0n,
+	requiredBuyCollateralAtomic: (usdc: number) =>
+		BigInt(Math.ceil(usdc * 1_000_000)),
 }));
 
 import { createOrderLedger } from "@/features/trading/order-ledger";
@@ -247,6 +248,9 @@ function receiptWriter(mode: "paper" | "live", status = "canceled") {
 			set: (patch: Record<string, unknown>) => ({
 				where: async () => {
 					writes.push(patch);
+					Object.assign(row, patch, {
+						attributes: { ...row.attributes, ...savedAttributes(patch) },
+					});
 				},
 			}),
 		}),
@@ -256,7 +260,7 @@ function receiptWriter(mode: "paper" | "live", status = "canceled") {
 		logger: silentLogger(),
 		resolveExecutionMode: async () => mode,
 	});
-	return { ledger, writes };
+	return { ledger, writes, row };
 }
 function correctedReceipt(mode: "paper" | "live", cost: number): OrderReceipt {
 	return {
@@ -462,6 +466,41 @@ it("recovers canceled -> filled, then releases redeemed exposure exactly once", 
 		total_shares: 10,
 		fill_price: 0.5,
 	};
+	const cancelReceipt = {
+		...receipt,
+		status: "canceled" as const,
+		total_shares: 4,
+		filled_size_usdc: 2,
+	};
+	await store.markPlacementReceipt("buy", cancelReceipt, "venue_get_order");
+	await store.markPlacementReceipt(
+		"buy",
+		{ ...cancelReceipt, status: "partial" },
+		"venue_get_order",
+	);
+	expect(ledger.status).toBe("canceled");
+	expect(action.status).toBe("canceled");
+	expect(reservation).toMatchObject({
+		filledCostUsdc: "2",
+		releasedBudgetUsdc: "3",
+		releasedCashGuardAtomic: "5000000",
+	});
+	await store.markPlacementReceipt(
+		"buy",
+		{ ...receipt, status: "partial", total_shares: 6, filled_size_usdc: 3 },
+		"venue_get_order",
+	);
+	expect(ledger.status).toBe("partial");
+	expect(action).toMatchObject({
+		status: "partial",
+		filledShares: "6",
+		filledUsdc: "3",
+	});
+	expect(reservation).toMatchObject({
+		filledCostUsdc: "3",
+		releasedBudgetUsdc: "0",
+		releasedCashGuardAtomic: "3000000",
+	});
 	await store.markPlacementReceipt("buy", receipt, "venue_get_order");
 	expect(ledger.status).toBe("filled");
 	expect(action).toMatchObject({
@@ -628,3 +667,66 @@ for (const status of ["filled", "canceled"] as const) {
 		},
 	);
 }
+
+// Ordered observations at the real shared writer seam. Captures JS accounting,
+// not PostgreSQL locks, jsonb or RLS (covered in the component suite).
+it.each(["live", "paper"] as const)(
+	"%s preserves final cancellation on a delayed partial, but recovers local acknowledgements and added fills",
+	async (mode) => {
+		const { ledger, row } = receiptWriter(mode, "partial");
+		row.shares = "2";
+		row.price = "0.99";
+		row.attributes.filled_size_usdc = 1.98;
+		const cancel = {
+			...correctedReceipt(mode, 1.98),
+			total_shares: 2,
+			fill_price: 0.99,
+		};
+		await ledger.markOrderId({
+			client_order_id: "client",
+			receipt: cancel,
+			observation: "venue_get_order",
+		});
+		const final = row.attributes;
+		await ledger.markOrderId({
+			client_order_id: "client",
+			receipt: { ...cancel, status: "partial" },
+			observation: "venue_get_order",
+		});
+		expect(row.status).toBe("canceled");
+		expect(row.shares).toBe("2");
+		expect(row.attributes).toEqual(final);
+		await ledger.updateStatus({
+			client_order_id: "client",
+			order_id: "venue-order",
+			status: "partial",
+			total_shares: 2,
+			filled_size_usdc: 1.98,
+			fill_price: 0.99,
+			realized_fill_source:
+				mode === "live" ? "clob_associated_trades" : "paper_order_receipt",
+		});
+		expect(row.status).toBe("canceled");
+		expect(row.attributes).toEqual(final);
+		// New execution may contradict the prior cancellation accounting.
+		await ledger.markOrderId({
+			client_order_id: "client",
+			receipt: {
+				...cancel,
+				status: "partial",
+				total_shares: 3,
+				filled_size_usdc: 2.97,
+			},
+			observation: "venue_get_order",
+		});
+		expect(row.status).toBe("partial");
+		expect(row.shares).toBe("3");
+		const local = receiptWriter(mode);
+		await local.ledger.markOrderId({
+			client_order_id: "client",
+			receipt: { ...correctedReceipt(mode, 2.25), status: "partial" },
+			observation: "venue_get_order",
+		});
+		expect(local.row.status).toBe("partial");
+	},
+);

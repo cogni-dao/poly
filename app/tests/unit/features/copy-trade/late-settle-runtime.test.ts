@@ -70,6 +70,7 @@ import {
 } from "@/features/trading";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { lateSettleTargetId } from "@/shared/util/poly-target-id";
+import { PolymarketSportsResultsClient as SourceSportsResultsClient } from "../../../../../packages/poly-market-provider/src/adapters/polymarket/polymarket.sports-results";
 
 const NOW = 1_800_000_000_000;
 const ACCOUNT = "acct-1";
@@ -2443,11 +2444,14 @@ function boundaryEvent(id = "ev1", conditionId = "0xcond", tokenId = "111") {
 }
 
 // The actual HTTP adapter, including schema validation and event translation.
-function boundaryProvider(reply: () => unknown) {
+function boundaryProvider(reply: () => unknown, source = false) {
 	const one = boundaryEvent();
 	const two = boundaryEvent("ev2", "0xsecond", "333");
 	const requested: string[][] = [];
-	const provider = new PolymarketSportsResultsClient({
+	const Provider = source
+		? SourceSportsResultsClient
+		: PolymarketSportsResultsClient;
+	const provider = new Provider({
 		fetchImpl: async (input) => {
 			const url = new URL(String(input));
 			let body: unknown;
@@ -4784,4 +4788,199 @@ describe("live3 monitor completeness", () => {
 		expect(requested).toHaveLength(20);
 		expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(false); // Unavailable monitoring is a refusal, not a fabricated breach.
 	});
+});
+
+describe("translated final corrections when trading stops", () => {
+	it("never enters an old translated final", async () => {
+		const first = {
+			...boundaryEvent(),
+			finishedTimestamp: new Date(NOW - 86_400_000).toISOString(),
+		};
+		const { provider } = boundaryProvider(() => [first], true);
+		provider.listMoneylineEvents = async () => ({
+			events: [
+				{ eventId: "ev1", eventSlug: first.slug, ended: true, live: false },
+			],
+			marketsReturned: 1,
+			pageSaturated: false,
+		});
+		const ledger = memoryLedger();
+		const v = venue();
+		expect((await runLateSettleTick(deps(provider, ledger, v))).placed).toBe(0);
+		expect(v.placed).toHaveLength(0);
+	});
+
+	it.each(["closed", "suspended"] as const)(
+		"stops after actual entry and zero-fill release on %s",
+		async (stop) => {
+			let corrected = false;
+			const first = boundaryEvent();
+			const other = boundaryEvent("ev2", "0xsecond", "333");
+			const { provider } = boundaryProvider(
+				() =>
+					corrected
+						? [
+								{
+									...first,
+									score: "90-100",
+									markets: [
+										{
+											...first.markets[0],
+											...(stop === "closed"
+												? { closed: true }
+												: { acceptingOrders: false }),
+										},
+									],
+								},
+								other,
+							]
+						: [first],
+				true,
+			);
+			provider.listMoneylineEvents = async () => ({
+				events: corrected
+					? [
+							{
+								eventId: "ev1",
+								eventSlug: first.slug,
+								ended: true,
+								live: false,
+							},
+							{
+								eventId: "ev2",
+								eventSlug: other.slug,
+								ended: true,
+								live: false,
+							},
+						]
+					: [
+							{
+								eventId: "ev1",
+								eventSlug: first.slug,
+								ended: true,
+								live: false,
+							},
+						],
+				marketsReturned: corrected ? 2 : 1,
+				pageSaturated: false,
+			});
+			const ledger = memoryLedger();
+			const v = venue();
+			const d = deps(provider, ledger, v);
+			d.readTailHistory = async () => ({ entered: 0, toZero: 0 });
+			expect((await runLateSettleTick(d)).placed).toBe(2);
+			corrected = true;
+			const next = await runLateSettleTick(d);
+			expect(next.cancelled).toBe(2);
+			expect(next.placed).toBe(0);
+			expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(true);
+			expect(
+				(await runLateSettleTick({ ...d, memory: createLateSettleMemory() }))
+					.placed,
+			).toBe(0);
+		},
+	);
+	it.each([
+		["unsupported protocol", { version: "unknown" }, {}],
+		["ambiguous teams", {}, { teams: [{ name: "A" }, { name: "A" }] }],
+		["malformed score", {}, { score: "bad" }],
+		["unsupported sport", {}, { sport: { sport: "unknown" } }],
+		["invalid mapping", { clobTokenIds: '["111","111"]' }, {}],
+	] as const)(
+		"does not manufacture a fact for %s",
+		async (_name, marketChange, eventChange) => {
+			const first = boundaryEvent();
+			const { provider } = boundaryProvider(
+				() => [
+					{
+						...first,
+						...eventChange,
+						markets: [{ ...first.markets[0], closed: true, ...marketChange }],
+					},
+				],
+				true,
+			);
+			const [observation] = await provider.readSportsEvents({
+				eventIds: ["ev1"],
+				observedAtMs: () => NOW,
+			});
+			expect(observation).toMatchObject({ fact: null, winningTokenId: null });
+		},
+	);
+
+	it.each(["closed", "suspended"] as const)(
+		"latches %s corrections across fills and restart",
+		async (stop) => {
+			for (const status of ["open", "partial", "filled"] as const) {
+				const first = boundaryEvent();
+				const other = boundaryEvent("ev2", "0xsecond", "333");
+				const corrected = {
+					...first,
+					score: "90-100",
+					markets: [
+						{
+							...first.markets[0],
+							...(stop === "closed"
+								? { closed: true }
+								: { acceptingOrders: false }),
+						},
+					],
+				};
+				const { provider } = boundaryProvider(() => [corrected, other], true);
+				const ledger = memoryLedger();
+				ledger.rows.push(
+					boundaryRow({
+						status,
+						position_lifecycle: status === "open" ? null : "open",
+						attributes: {
+							size_usdc: 4.95,
+							token_id: "111",
+							...(status === "open"
+								? {}
+								: { filled_size_usdc: status === "partial" ? 1.98 : 4.95 }),
+						},
+					}),
+				);
+				const v = venue();
+				const d = deps(provider, ledger, v);
+				const result = await runLateSettleTick(d);
+				expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(true);
+				expect(result.placed).toBe(0);
+				if (status !== "filled")
+					expect(v.cancelled).toContain("boundary-order");
+				expect(
+					(await runLateSettleTick({ ...d, memory: createLateSettleMemory() }))
+						.placed,
+				).toBe(0);
+			}
+		},
+	);
+	it.each(["closed", "suspended"] as const)(
+		"does not latch an unchanged %s winner",
+		async (stop) => {
+			const first = boundaryEvent();
+			const unchanged = {
+				...first,
+				markets: [
+					{
+						...first.markets[0],
+						...(stop === "closed"
+							? { closed: true }
+							: { acceptingOrders: false }),
+					},
+				],
+			};
+			const { provider } = boundaryProvider(
+				() => [unchanged, boundaryEvent("ev2", "0xsecond", "333")],
+				true,
+			);
+			const ledger = memoryLedger();
+			ledger.rows.push(boundaryRow());
+			const v = venue();
+			const d = deps(provider, ledger, v);
+			await runLateSettleTick(d);
+			expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(false);
+			expect(v.cancelled).toContain("boundary-order");
+		},
+	);
 });

@@ -522,10 +522,6 @@ export function translateSportsFinals(
       if (refusal === null && market.version !== "v1" && market.version !== "v2") {
         refusal = "protocol_unsupported";
       }
-      if (refusal === null && market.closed === true) refusal = "market_closed";
-      if (refusal === null && market.acceptingOrders !== true) {
-        refusal = "not_accepting_orders";
-      }
       const observed: SportsObservedState = {
         ended: event.ended ?? null,
         period: event.period ?? null,
@@ -547,11 +543,17 @@ export function translateSportsFinals(
           : 1;
       const winnerTokenId = tokens[winnerIndex] as string;
       const loserTokenId = tokens[1 - winnerIndex] as string;
+      // Trading eligibility must not erase a verified final used to detect corrections.
+      const entryRefusal = market.closed === true
+        ? "market_closed"
+        : market.acceptingOrders !== true
+          ? "not_accepting_orders"
+          : null;
       out.push({
         ...baseOf(market, eventSlug),
-        winningTokenId: winnerTokenId,
-        losingTokenId: loserTokenId,
-        refusal: null,
+        winningTokenId: entryRefusal === null ? winnerTokenId : null,
+        losingTokenId: entryRefusal === null ? loserTokenId : null,
+        refusal: entryRefusal,
         observed,
         fact: {
           sourceId: GAMMA_SPORTS_RESULT_SOURCE_ID,

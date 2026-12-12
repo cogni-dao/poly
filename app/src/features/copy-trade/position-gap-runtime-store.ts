@@ -2237,10 +2237,11 @@ export class PositionGapRuntimeStore {
 			throw new Error("position_gap_receipt_identity_mismatch");
 		if (receipt.status === "canceled" && observation !== "venue_get_order")
 			throw new Error("position_gap_cancellation_unconfirmed");
+		let acceptedLedgerStatus: Awaited<ReturnType<typeof markOrderReceiptOnDb>>;
 		if (observation === "venue_get_order") {
 			// The shared writer rejects incomplete, stale or contradictory terminal
 			// accounting. Its savepoint and the runtime reservation commit together.
-			await markOrderReceiptOnDb(
+			acceptedLedgerStatus = await markOrderReceiptOnDb(
 				tx,
 				{
 					client_order_id: before.clientOrderId,
@@ -2256,6 +2257,10 @@ export class PositionGapRuntimeStore {
 				true,
 			);
 		}
+		// The ledger made this decision under its row lock, after any competing
+		// cancellation. Keep all projections unchanged for the refused observation.
+		if (receipt.status === "partial" && acceptedLedgerStatus === "canceled")
+			return;
 		const observedFilledUsdc = Math.max(0, receipt.filled_size_usdc ?? 0);
 		const observedFilledShares = Math.max(
 			0,
@@ -2304,8 +2309,11 @@ export class PositionGapRuntimeStore {
 				);
 		const deltaFilledShares = Math.max(0, filledShares - oldFilledShares);
 		const observedStatus = statusFromReceipt(receipt.status);
-		const nextStatus =
-			authenticatedTerminal && before.status === "ambiguous"
+		const reopensCanceled =
+			before.status === "canceled" && acceptedLedgerStatus === "partial";
+		const nextStatus = reopensCanceled
+			? "partial"
+			: authenticatedTerminal && before.status === "ambiguous"
 				? observedStatus
 				: authenticatedTerminal &&
 						["filled", "canceled"].includes(before.status)
@@ -2391,8 +2399,9 @@ export class PositionGapRuntimeStore {
 				originalGuard > desiredCashGuard
 					? originalGuard - desiredCashGuard
 					: 0n;
-			const releasedGuard =
-				releasedGuardNow > BigInt(reservation.releasedCashGuardAtomic)
+			const releasedGuard = reopensCanceled
+				? releasedGuardNow
+				: releasedGuardNow > BigInt(reservation.releasedCashGuardAtomic)
 					? releasedGuardNow
 					: BigInt(reservation.releasedCashGuardAtomic);
 			const activeBudget = Math.min(
@@ -2406,7 +2415,7 @@ export class PositionGapRuntimeStore {
 				);
 			const releasedBudget = holdingSettled
 				? intendedNotional
-				: authenticatedTerminal
+				: authenticatedTerminal || reopensCanceled
 					? Math.max(0, intendedNotional - activeBudget)
 					: Math.max(
 							numberOf(reservation.releasedBudgetUsdc),
@@ -2462,17 +2471,22 @@ export class PositionGapRuntimeStore {
 		}
 		const wasTerminal = ["filled", "canceled"].includes(before.status);
 		const firstCancellation = status === "canceled" && !wasTerminal;
-		const openSharesDelta = wasTerminal
-			? 0
-			: deltaFilledShares + (firstCancellation ? unfilledShares : 0);
-		const entitlementDelta = restoreCanceledEntitlement
-			? firstCancellation
-				? unfilledShares
-				: before.status === "canceled"
-					? -deltaFilledShares
-					: 0
-			: 0;
-		if (deltaFilledShares > EPSILON || firstCancellation) {
+		const openSharesDelta = reopensCanceled
+			? -unfilledShares
+			: wasTerminal
+				? 0
+				: deltaFilledShares + (firstCancellation ? unfilledShares : 0);
+		const entitlementDelta =
+			reopensCanceled && restoreCanceledEntitlement
+				? -(unfilledShares + deltaFilledShares)
+				: restoreCanceledEntitlement
+					? firstCancellation
+						? unfilledShares
+						: before.status === "canceled"
+							? -deltaFilledShares
+							: 0
+					: 0;
+		if (deltaFilledShares > EPSILON || firstCancellation || reopensCanceled) {
 			await tx
 				.update(polyPositionGapCohorts)
 				.set({
@@ -2483,15 +2497,17 @@ export class PositionGapRuntimeStore {
 								remainingShares: sql`LEAST(GREATEST(0, ${polyPositionGapCohorts.allowedMirrorShares} - ${polyPositionGapCohorts.acquiredShares} - ${deltaFilledShares}), GREATEST(0, ${polyPositionGapCohorts.remainingShares} + ${entitlementDelta}))`,
 							}
 						: {}),
-					status: wasTerminal
-						? polyPositionGapCohorts.status
-						: status === "filled"
-							? "exhausted"
-							: status === "canceled"
-								? filledShares > EPSILON
-									? "exhausted"
-									: "available"
-								: "resting",
+					status: reopensCanceled
+						? "resting"
+						: wasTerminal
+							? polyPositionGapCohorts.status
+							: status === "filled"
+								? sql`CASE WHEN GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${openSharesDelta}) > 0 THEN 'resting' ELSE 'exhausted' END`
+								: status === "canceled"
+									? filledShares > EPSILON
+										? "exhausted"
+										: "available"
+									: "resting",
 					updatedAt: new Date(),
 				})
 				.where(eq(polyPositionGapCohorts.id, before.cohortId));

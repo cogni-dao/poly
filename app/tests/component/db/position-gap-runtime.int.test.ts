@@ -1007,6 +1007,36 @@ describe("position-gap runtime persistence", () => {
 			},
 		});
 
+		// A refresh may have fetched this partial before cancellation committed.
+		// Observe it afterwards through BOTH production entrypoints. The durable
+		// terminal row, action and released reservation must remain identical.
+		const canceledRows = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+		const delayedPartial = { ...terminalReceipt, status: "partial" as const };
+		await store.markPlacementReceipt(buy.id, delayedPartial, "venue_get_order");
+		const sharedLedger = createOrderLedger({
+			db,
+			logger: { debug() {}, info() {}, warn() {}, error() {} } as never,
+			resolveExecutionMode: async () => "paper",
+		});
+		await sharedLedger.markOrderId({
+			client_order_id: "canceled-receipt-client",
+			receipt: delayedPartial,
+			observation: "venue_get_order",
+		});
+		const [afterDelayed] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
+		expect(afterDelayed).toEqual(sharedCanceled);
+		expect(
+			await db
+				.select()
+				.from(polyPositionGapReservations)
+				.where(eq(polyPositionGapReservations.buyActionId, buy.id)),
+		).toEqual(canceledRows);
 		const [action] = await db
 			.select()
 			.from(polyPositionGapActions)
@@ -1197,6 +1227,47 @@ describe("position-gap runtime persistence", () => {
 				3.75,
 			);
 		}
+		// A genuine additional partial fill restores the unresolved order's
+		// cash guard and budget, without consuming the retry's reservation.
+		await store.markPlacementReceipt(
+			buy.id,
+			{
+				...terminalReceipt,
+				status: "partial",
+				total_shares: 6,
+				filled_size_usdc: 2.7,
+				fill_price: 0.45,
+			},
+			"venue_get_order",
+		);
+		const [reopenedAction] = await db
+			.select()
+			.from(polyPositionGapActions)
+			.where(eq(polyPositionGapActions.id, buy.id));
+		const [reopenedLedger] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
+		const [reopenedReservation] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+		const [reopenedCohort] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+		expect(reopenedAction?.status).toBe("partial");
+		expect(reopenedLedger?.status).toBe("partial");
+		expect(Number(reopenedReservation?.releasedBudgetUsdc)).toBeCloseTo(0.3);
+		expect(
+			BigInt(reopenedReservation?.releasedCashGuardAtomic ?? "0"),
+		).toBeLessThan(BigInt(reservation?.executorCashGuardAtomic ?? "0"));
+		expect(Number(reopenedCohort?.acquiredShares)).toBe(6);
+		expect(Number(reopenedCohort?.openOrderShares)).toBe(7);
+		expect(Number(reopenedCohort?.remainingShares)).toBe(0);
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBeCloseTo(
+			6.2,
+		);
 		// The same historical canceled action receives a late complete fill.
 		const lateFill = {
 			...terminalReceipt,

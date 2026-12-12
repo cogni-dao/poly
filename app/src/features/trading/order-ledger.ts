@@ -472,7 +472,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.targetId, target_id),
             eq(polyCopyTradeFills.fillId, fill_id),
             eq(polyCopyTradeFills.clientOrderId, receipt.client_order_id),
-          ) ?? sql`false`, true)),
+          ) ?? sql`false`, true).then(() => {})),
       claimPending: async (input: TenantScopedInsertPendingInput) => {
         const mode = await deps.resolveExecutionMode(ctx.billing_account_id);
         const inserted = await scoped(async (tx) =>
@@ -1349,8 +1349,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       await insertPendingOnDb(deps.db, input, mode);
     },
 
-    markOrderId: (params) => markOrderReceiptOnDb(deps.db, params,
-      eq(polyCopyTradeFills.clientOrderId, params.client_order_id)),
+    markOrderId: async (params) => { await markOrderReceiptOnDb(deps.db, params,
+      eq(polyCopyTradeFills.clientOrderId, params.client_order_id)); },
 
     async markError(params: {
       client_order_id: string;
@@ -1551,6 +1551,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               attributes: { realizedFillSource: input.realized_fill_source } },
             final.observed_at)?.fill_evidence === final.fill_evidence;
         const fill = acceptedFillAccounting(current, input, authenticatedSameShares);
+        if (stalePartialAfterFinalCancellation(current, input.status, fill)) return;
         if (!terminalFillAccountingAccepted(current, input, fill, input.status))
           throw new Error("ledger_final_accounting_unconfirmed");
         if (input.final_order_observation !== undefined) {
@@ -2049,6 +2050,18 @@ type AnyDb = any;
       Number(attributes.filled_size_usdc) === cost;
   }
 
+  function stalePartialAfterFinalCancellation(
+    current: { mode: string; orderId: string | null; status: string; shares: string | null; attributes: Record<string, unknown> | null },
+    observed: LedgerStatus,
+    fill: ReturnType<typeof acceptedFillAccounting>,
+  ): boolean {
+    return observed === "partial" && ledgerFinalCancellationUsdc({
+      mode: current.mode as LedgerMode, order_id: current.orderId,
+      status: current.status as LedgerStatus, attributes: current.attributes,
+      executed_shares: Number(current.shares ?? 0),
+    }) !== null && !(Number(fill?.columns.shares ?? current.shares ?? 0) > Number(current.shares ?? 0));
+  }
+
   function acceptedFillAccounting(
     current: {
       mode?: string;
@@ -2132,7 +2145,7 @@ type AnyDb = any;
     client_order_id: string;
     receipt: import("@cogni/poly-market-provider").OrderReceipt;
     observation?: "venue_get_order";
-  }, predicate: import("drizzle-orm").SQL, requireVisible = false): Promise<void> {
+  }, predicate: import("drizzle-orm").SQL, requireVisible = false): Promise<LedgerStatus | undefined> {
       const status: LedgerRow["status"] = mapReceiptStatus(
 				params.receipt.status,
       );
@@ -2141,7 +2154,7 @@ type AnyDb = any;
         "clob_associated_trades"
           ? "clob_associated_trades"
           : undefined;
-      await db.transaction(async (tx: AnyDb) => {
+      return db.transaction(async (tx: AnyDb) => {
         await tx.execute(
 					sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${predicate} FOR UPDATE`,
         );
@@ -2219,6 +2232,9 @@ type AnyDb = any;
               ? { realized_fill_source: "paper_order_receipt" as const }
               : {}),
         }, authenticatedSameShares);
+        // A final cancellation is durable order evidence. A delayed partial
+        // without newly accepted shares cannot resurrect its unfilled intent.
+        if (stalePartialAfterFinalCancellation(current, status, fill)) return "canceled";
         if (!terminalFillAccountingAccepted(current, params.receipt, fill, status))
           throw new Error("ledger_final_accounting_unconfirmed");
         const attributesPatch = {
@@ -2242,5 +2258,6 @@ type AnyDb = any;
             attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
           })
           .where(predicate);
+        return nextStatus;
       });
   }
