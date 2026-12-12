@@ -4,7 +4,8 @@
 
 /**
  * market-maker broad canary read (task.1791071078, story.5036).
- * For every finished NBA moneyline or total market our wallet filled in since
+ * For every finished canary market (soccer team-wins and spreads, NBA
+ * moneylines and totals) our wallet filled in since
  * `--since`, compare our fills with RN1's fills in the same market and mark
  * each of our fills 30 s and 60 s later. Rules and terms come from hub atom
  * market-maker-pricing-engine §Calibration:
@@ -96,11 +97,27 @@ export function makerTargetId(conditionId) {
 	return uuidV5(`poly.market-maker:${conditionId.toLowerCase()}`, TARGET_NAMESPACE);
 }
 
-/** NBA moneylines and totals: the canary's universe. */
+/**
+ * The canary's universe: soccer "team wins" moneylines (never the draw) and
+ * soccer spreads, then NBA moneylines and totals. Soccer reads from the slug
+ * shape: a team-win slug is its event slug plus a team code with a "Will … win"
+ * title; a spread sits under the event's `-more-markets` slug.
+ */
 export function isCanaryMarket(t) {
 	const slug = t.slug ?? "";
-	if (!slug.startsWith("nba-")) return false;
-	return slug === t.event_slug || /-total-\d/.test(slug);
+	const event = t.event_slug ?? "";
+	if (slug.startsWith("nba-")) return slug === event || /-total-\d/.test(slug);
+	if (event.endsWith("-more-markets")) return /-spread-(home|away)-\d/.test(slug);
+	return (
+		slug.startsWith(`${event}-`) &&
+		!slug.endsWith("-draw") &&
+		/^Will .+ win/.test(t.title ?? "")
+	);
+}
+
+/** The game a market belongs to (a soccer spread's `-more-markets` event is its game's). */
+export function gameOf(eventSlug) {
+	return (eventSlug ?? "").replace(/-more-markets$/, "");
 }
 
 /** Pair accounting over BUY fills of one market. */
@@ -402,7 +419,7 @@ if (isMain) {
 		markets.push({
 			condition_id: condition,
 			slug,
-			event_slug: fills[0].event_slug,
+			event_slug: gameOf(fills[0].event_slug),
 			algorithm_version_ids: marketVersions,
 			our_fills: lines.length,
 			our_sells: fills.filter((f) => f.side === "SELL").length,

@@ -6,8 +6,8 @@
  * Purpose: The market-maker lane (task.1791071054), its slate
  *   (task.1791071066) and the broad canary's money limits (task.1791071078):
  *   select up to `maxMarkets` live markets (live NBA moneylines in start
- *   order, every live NBA game's moneyline and busiest total by volume, or one
- *   fixed condition), run one quote session per market, watch each for its
+ *   order, every live NBA game's moneyline and busiest total by volume, the
+ *   canary's soccer-then-NBA order, or one fixed condition), run one quote session per market, watch each for its
  *   final, admit the next live market while a slot is free, and halt every
  *   session when a loss stop, the loss budget or the open-cost cap is reached.
  * Scope: Runtime logic behind injected ports (market list, condition tokens,
@@ -56,6 +56,7 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 
 import type { MarketMakerConfig } from "@/features/copy-trade/market-maker/plan";
 import {
+	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
 	listLiveNbaMoneylinesAndTotals,
 	type MarketMakerFactsFeedHandle,
@@ -73,14 +74,16 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 
 /**
  * Which markets a lane quotes: one fixed condition, live NBA moneylines in
- * start order, or every live NBA game's moneyline and busiest total, games by
- * volume (task.1791071078). The slate takes the first `maxMarkets` (one by
- * default).
+ * start order, every live NBA game's moneyline and busiest total, games by
+ * volume, or the canary order (task.1791071078): live soccer team-wins and
+ * spreads by volume first, then those NBA markets. The slate takes the first
+ * `maxMarkets` (one by default).
  */
 export type MarketMakerMarketSelector =
 	| { readonly kind: "condition"; readonly conditionId: string }
 	| { readonly kind: "first_live_nba_moneyline" }
-	| { readonly kind: "live_nba_moneyline_and_total" };
+	| { readonly kind: "live_nba_moneyline_and_total" }
+	| { readonly kind: "live_soccer_then_nba" };
 
 export interface ResolvedMarketMakerLane {
 	readonly lane: string;
@@ -287,9 +290,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			endDateMax: new Date(nowMs),
 		});
 		const live =
-			market.kind === "live_nba_moneyline_and_total"
-				? listLiveNbaMoneylinesAndTotals(games, nowMs)
-				: listLiveNbaMoneylines(games, nowMs);
+			market.kind === "live_soccer_then_nba"
+				? listLiveCanaryMarkets(games, nowMs)
+				: market.kind === "live_nba_moneyline_and_total"
+					? listLiveNbaMoneylinesAndTotals(games, nowMs)
+					: listLiveNbaMoneylines(games, nowMs);
 		return live.map((game) => game.conditionId);
 	}
 
@@ -630,9 +635,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				[...skipped.values()][0] ??
 				(liveIds.some((id) => sessions.has(id))
 					? "all_live_markets_running"
-					: deps.lane.market.kind === "live_nba_moneyline_and_total"
-						? "no_live_nba_market"
-						: "no_live_nba_moneyline");
+					: deps.lane.market.kind === "live_soccer_then_nba"
+						? "no_live_canary_market"
+						: deps.lane.market.kind === "live_nba_moneyline_and_total"
+							? "no_live_nba_market"
+							: "no_live_nba_moneyline");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

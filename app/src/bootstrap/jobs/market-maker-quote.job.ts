@@ -92,8 +92,10 @@ export const MARKET_MAKER_CANARY_RISK: MarketMakerRiskLimits = Object.freeze({
 /**
  * Lanes whose leader runs a quote session. Candidate-a runs the broad canary
  * (task.1791071078): the candidate flagship (live Privy wallet, post-only by
- * default per maker-only-placement, bounded by its own grant caps), every live
- * NBA game's moneyline and busiest total line, games by volume, up to ten
+ * default per maker-only-placement, bounded by its own grant caps), live soccer
+ * "team wins" moneylines and spreads first (any league, tick 0.01, by volume;
+ * RN1's measured pair edge, task.1791071077), then every live NBA game's
+ * moneyline and busiest total line, games by volume, up to ten
  * markets at once, 5 shares a side and a 20 USD cap per market, under the
  * canary's loss stop, loss budget and open-cost cap. The flagship still copies
  * RN1, so a market where it holds a copy position refuses
@@ -106,7 +108,7 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 	"candidate-a": {
 		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 		venue: "live",
-		market: { kind: "live_nba_moneyline_and_total" },
+		market: { kind: "live_soccer_then_nba" },
 		// story.5036 (2026-12-12): realized-leg cap withdrawn as a rule; PR #455 stays draft.
 		config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
 		maxMarkets: 10,

@@ -9,7 +9,8 @@
  *   shared `SportsEventState`, plus each market's volume and outcome prices.
  * Scope: Public HTTP reads plus a pure zod parse. No env, no logging, no DB.
  *   One condition read is about 6 KB; the moneyline list is one bounded page;
- *   the NBA totals list is at most four pages, highest volume first.
+ *   the NBA totals list is at most four pages and each soccer list (moneylines,
+ *   spreads) at most three, highest volume first.
  * Invariants:
  *   - UNKNOWN_IS_UNAVAILABLE — a failed or malformed read throws; a market
  *     without a nested event has `state: null`, never a guessed start.
@@ -32,6 +33,10 @@ const PAGE_LIMIT = 100;
 export const GAMMA_NBA_TAG_ID = "745";
 /** Totals pages read per list, highest volume first (about 30 lines per game). */
 const TOTALS_MAX_PAGES = 4;
+/** Gamma's soccer tag: every league's games carry it. */
+export const GAMMA_SOCCER_TAG_ID = "100350";
+/** Soccer pages read per market type, highest volume first. */
+const SOCCER_MAX_PAGES = 3;
 
 const GammaGameMarketSchema = z
 	.object({
@@ -44,6 +49,7 @@ const GammaGameMarketSchema = z
 		acceptingOrders: z.boolean().nullish(),
 		closed: z.boolean().nullish(),
 		volumeNum: z.number().nullish(),
+		orderPriceMinTickSize: z.number().nullish(),
 		/** JSON-encoded string array of prices, index-aligned with the outcomes. */
 		outcomePrices: z.string().nullish(),
 		events: z
@@ -81,6 +87,10 @@ export interface GammaMarketGame {
 	readonly state: SportsEventState | null;
 	/** Lifetime traded volume, USD; null when Gamma omits it. */
 	readonly volumeUsd: number | null;
+	/** Gamma's minimum price tick; null when omitted. */
+	readonly tickSize: number | null;
+	/** The sport tag the list read it under (`soccer`, `nba`); null on a condition read. */
+	readonly sportTag: string | null;
 	/**
 	 * Gamma's outcome prices in token order (a resolved market reads 1 and 0);
 	 * null when missing, misaligned with the tokens or not numbers in [0, 1].
@@ -144,6 +154,8 @@ export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 			eventSlug,
 			tokens,
 			volumeUsd: market.volumeNum ?? null,
+			tickSize: market.orderPriceMinTickSize ?? null,
+			sportTag: null,
 			outcomePrices: outcomePriceList(market.outcomePrices, tokens),
 			state: event
 				? {
@@ -238,23 +250,7 @@ export class GammaLiveGameClient {
 		endDateMin: Date;
 		endDateMax: Date;
 	}): Promise<GammaMarketGame[]> {
-		const out: GammaMarketGame[] = [];
-		for (let page = 0; page < TOTALS_MAX_PAGES; page++) {
-			const url = new URL("/markets", this.baseUrl);
-			url.searchParams.set("sports_market_types", "totals");
-			url.searchParams.set("tag_id", GAMMA_NBA_TAG_ID);
-			url.searchParams.set("closed", "false");
-			url.searchParams.set("end_date_min", window.endDateMin.toISOString());
-			url.searchParams.set("end_date_max", window.endDateMax.toISOString());
-			url.searchParams.set("order", "volumeNum");
-			url.searchParams.set("ascending", "false");
-			url.searchParams.set("limit", String(PAGE_LIMIT));
-			url.searchParams.set("offset", String(page * PAGE_LIMIT));
-			const rows = await this.read(url);
-			out.push(...rows);
-			if (rows.length < PAGE_LIMIT) break;
-		}
-		return out;
+		return this.listTagged(window, GAMMA_NBA_TAG_ID, "totals", TOTALS_MAX_PAGES);
 	}
 
 	/**
@@ -271,6 +267,58 @@ export class GammaLiveGameClient {
 			this.listNbaTotals(window),
 		]);
 		return [...moneylines, ...totals];
+	}
+
+	/**
+	 * Open markets of one Gamma tag and sports market type whose end date (the
+	 * game start) falls in the window, highest volume first, up to `maxPages`.
+	 */
+	private async listTagged(
+		window: { endDateMin: Date; endDateMax: Date },
+		tagId: string,
+		sportsMarketType: string,
+		maxPages: number,
+	): Promise<GammaMarketGame[]> {
+		const out: GammaMarketGame[] = [];
+		for (let page = 0; page < maxPages; page++) {
+			const url = new URL("/markets", this.baseUrl);
+			url.searchParams.set("sports_market_types", sportsMarketType);
+			url.searchParams.set("tag_id", tagId);
+			url.searchParams.set("closed", "false");
+			url.searchParams.set("end_date_min", window.endDateMin.toISOString());
+			url.searchParams.set("end_date_max", window.endDateMax.toISOString());
+			url.searchParams.set("order", "volumeNum");
+			url.searchParams.set("ascending", "false");
+			url.searchParams.set("limit", String(PAGE_LIMIT));
+			url.searchParams.set("offset", String(page * PAGE_LIMIT));
+			const rows = await this.read(url);
+			out.push(...rows);
+			if (rows.length < PAGE_LIMIT) break;
+		}
+		return out;
+	}
+
+	/**
+	 * The canary's list (task.1791071078): open soccer moneylines and spreads
+	 * (every league, by the soccer tag, highest volume first, three pages each)
+	 * plus NBA moneylines and totals, each row stamped with its sport tag.
+	 */
+	async listCanaryMarkets(window: {
+		endDateMin: Date;
+		endDateMax: Date;
+	}): Promise<GammaMarketGame[]> {
+		const [soccerMoneylines, soccerSpreads, nba] = await Promise.all([
+			this.listTagged(window, GAMMA_SOCCER_TAG_ID, "moneyline", SOCCER_MAX_PAGES),
+			this.listTagged(window, GAMMA_SOCCER_TAG_ID, "spreads", SOCCER_MAX_PAGES),
+			this.listMoneylinesAndNbaTotals(window),
+		]);
+		return [
+			...[...soccerMoneylines, ...soccerSpreads].map((game) => ({
+				...game,
+				sportTag: "soccer",
+			})),
+			...nba.map((game) => ({ ...game, sportTag: "nba" })),
+		];
 	}
 
 	/**

@@ -19,8 +19,10 @@ import { resolveMarketMakerLane } from "@/bootstrap/jobs/market-maker-quote.job"
 import {
 	createMarketMakerFactsFeed,
 	gameFromState,
+	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
 	listLiveNbaMoneylinesAndTotals,
+	listLiveSoccerTeamWinsAndSpreads,
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	selectLiveNbaMoneyline,
@@ -361,7 +363,7 @@ describe("market-maker lane", () => {
 				lane: "candidate-a",
 				billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 				venue: "live",
-				market: { kind: "live_nba_moneyline_and_total" },
+				market: { kind: "live_soccer_then_nba" },
 				config: {
 					...DEFAULT_MARKET_MAKER_CONFIG,
 					marketCapUsd: 20,
@@ -790,6 +792,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		stopRejects?: ReadonlySet<string>;
 		risk?: MarketMakerRiskLimits;
 		readRisk?: () => Promise<MarketMakerRiskReading>;
+		market?: typeof LANE.market | { kind: "live_soccer_then_nba" };
 	}) {
 		const nowRef = { ms: SLATE_NOW };
 		const timers: Array<() => void> = [];
@@ -816,6 +819,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			lane: {
 				...LANE,
 				maxMarkets: opts.maxMarkets,
+				...(opts.market ? { market: opts.market } : {}),
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
 			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
@@ -1119,6 +1123,38 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
+		it("the canary selector admits live soccer markets before a busier live NBA game and refuses the rest slate_full", async () => {
+			const r = riskState();
+			const soccerGame = (id: string, slug: string, volumeUsd: number) => ({
+				...games[0],
+				conditionId: id,
+				eventSlug: "epl-ips-new-2026-12-10",
+				marketSlug: slug,
+				sportsMarketType: "moneyline",
+				sportTag: "soccer",
+				tickSize: 0.01,
+				volumeUsd,
+			});
+			const h = slateLane({
+				maxMarkets: 2,
+				live: [
+					{ ...games[0], volumeUsd: 900_000 } as MarketMakerGameMarket,
+					soccerGame("0xsoc-a", "epl-ips-new-2026-12-10-ips", 2_000),
+					soccerGame("0xsoc-b", "epl-ips-new-2026-12-10-new", 7_000),
+					soccerGame("0xsoc-d", "epl-ips-new-2026-12-10-draw", 9_000),
+				] as MarketMakerGameMarket[],
+				market: { kind: "live_soccer_then_nba" },
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await tick();
+			expect(h.started).toEqual(["0xsoc-b", "0xsoc-a"]);
+			expect(h.phase("market_refused")).toEqual([
+				expect.objectContaining({ reason: "slate_full", condition_id: ids[0] }),
+			]);
+			await h.lane.stop();
+		});
+
 		it("a lane with limits and no reader admits nothing", async () => {
 			const h = slateLane({ maxMarkets: 10, live: games.slice(0, 2), risk: LIMITS });
 			await tick();
@@ -1200,6 +1236,65 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		expect(
 			listLiveNbaMoneylines(games, NOW_CANARY).map((g) => g.conditionId),
 		).toEqual(["0xa-ml", "0xb-ml"]);
+	});
+
+	function soccer(
+		conditionId: string,
+		marketSlug: string,
+		sportsMarketType: string,
+		volumeUsd: number,
+		options: {
+			eventSlug?: string;
+			startedAt?: string;
+			period?: string;
+			tickSize?: number;
+		} = {},
+	): MarketMakerGameMarket {
+		const event = options.eventSlug ?? marketSlug.replace(/-[a-z0-9]+$/, "");
+		return {
+			...market(conditionId, event, sportsMarketType, volumeUsd, {
+				startedAt: options.startedAt ?? "2026-12-13T01:00:00Z",
+				period: options.period ?? "2H",
+			}),
+			marketSlug,
+			tickSize: options.tickSize ?? 0.01,
+			sportTag: "soccer",
+		};
+	}
+
+	it("lists live soccer team-wins and each game's busiest spread by volume, never the draw, a 0.001 tick, a postponed game or pre-game", () => {
+		const games = [
+			soccer("0xs-ips", "epl-ips-new-2026-12-12-ips", "moneyline", 2_000),
+			soccer("0xs-new", "epl-ips-new-2026-12-12-new", "moneyline", 7_000),
+			soccer("0xs-draw", "epl-ips-new-2026-12-12-draw", "moneyline", 9_000),
+			soccer("0xs-sp15", "epl-ips-new-2026-12-12-spread-home-1pt5", "spreads", 4_000, {
+				eventSlug: "epl-ips-new-2026-12-12-more-markets",
+			}),
+			soccer("0xs-sp25", "epl-ips-new-2026-12-12-spread-home-2pt5", "spreads", 1_000, {
+				eventSlug: "epl-ips-new-2026-12-12-more-markets",
+			}),
+			soccer("0xu-liv", "ukr1-liv-dyn-2026-12-12-liv", "moneyline", 50_000, {
+				tickSize: 0.001,
+			}),
+			soccer("0xp-aaa", "isr-aaa-bbb-2026-12-12-aaa", "moneyline", 40_000, {
+				period: "POST",
+			}),
+			soccer("0xf-ccc", "bun-ccc-ddd-2026-12-12-ccc", "moneyline", 30_000, {
+				startedAt: "2026-12-13T03:00:00Z",
+				period: "NS",
+			}),
+			// An NBA moneyline with more volume still comes after soccer.
+			market("0xn-ml", "nba-cha-was-2026-12-12", "moneyline", 900_000),
+			market("0xn-t", "nba-cha-was-2026-12-12", "totals", 5_000),
+		];
+		expect(
+			listLiveSoccerTeamWinsAndSpreads(games, NOW_CANARY).map(
+				(g) => g.conditionId,
+			),
+		).toEqual(["0xs-new", "0xs-sp15", "0xs-ips"]);
+		expect(
+			listLiveCanaryMarkets(games, NOW_CANARY).map((g) => g.conditionId),
+		).toEqual(["0xs-new", "0xs-sp15", "0xs-ips", "0xn-ml", "0xn-t"]);
 	});
 
 	it("starts each night at 12:00Z", () => {

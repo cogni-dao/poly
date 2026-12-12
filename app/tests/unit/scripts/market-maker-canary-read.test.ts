@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest";
 import {
 	canaryVerdict,
 	copyTargetId,
+	gameOf,
 	isCanaryMarket,
 	makerTargetId,
 	markoutPrice,
@@ -35,8 +36,18 @@ const buy = (token: string, size: number, price: number) => ({
 });
 
 describe("market-maker canary read", () => {
-	it("keeps NBA moneylines and totals only", () => {
-		const row = (slug: string, event_slug: string) => ({ slug, event_slug });
+	it("keeps soccer team-wins and spreads and NBA moneylines and totals only", () => {
+		const row = (slug: string, event_slug: string, title = "") => ({
+			slug,
+			event_slug,
+			title,
+		});
+		expect(isCanaryMarket(row("epl-ips-new-2026-12-12-ips", "epl-ips-new-2026-12-12", "Will Ipswich Town FC win on 2026-12-12?"))).toBe(true);
+		expect(isCanaryMarket(row("epl-ips-new-2026-12-12-draw", "epl-ips-new-2026-12-12", "Will Ipswich Town FC vs. Newcastle United FC end in a draw?"))).toBe(false);
+		expect(isCanaryMarket(row("epl-ips-new-2026-12-12-spread-home-1pt5", "epl-ips-new-2026-12-12-more-markets", "Spread: Ipswich Town FC (-1.5)"))).toBe(true);
+		expect(isCanaryMarket(row("epl-ips-new-2026-12-12-total-2pt5", "epl-ips-new-2026-12-12-more-markets"))).toBe(false);
+		expect(isCanaryMarket(row("atp-dellave-hoole-2026-12-11", "atp-dellave-hoole-2026-12-11", "Nonthaburi 3: Matthew Dellavedova vs Casey Hoole"))).toBe(false);
+		expect(gameOf("epl-ips-new-2026-12-12-more-markets")).toBe("epl-ips-new-2026-12-12");
 		expect(isCanaryMarket(row("nba-sas-bos-2026-12-11", "nba-sas-bos-2026-12-11"))).toBe(true);
 		expect(isCanaryMarket(row("nba-sas-bos-2026-12-11-total-213pt5", "nba-sas-bos-2026-12-11"))).toBe(true);
 		expect(isCanaryMarket(row("nba-sas-bos-2026-12-11-spread-away-2pt5", "nba-sas-bos-2026-12-11"))).toBe(false);
