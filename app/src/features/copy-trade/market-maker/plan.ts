@@ -16,10 +16,15 @@
  *   - PAIR_NEVER_ABOVE_PAIR_SUM — bidA + bidB <= pairSum after tick rounding,
  *     else `pair_too_dear`.
  *   - REALIZED_LEG_CAP (version 1, `config.realizedLegCap`) — when the
- *     opposite leg holds unmatched shares, a leg's bid is at most `pairSum`
- *     minus that leg's realized VWAP (held cost / held shares, the pair read's
- *     `heavy.vwap`), rounded down to the tick. The cap only lowers a bid; a cap
- *     under one tick refuses `pair_too_dear`. Off, the plan is version 0's.
+ *     opposite (heavy) leg holds unmatched shares, the light leg's bid is at
+ *     most `pairSum` minus the realized VWAP of those unmatched shares,
+ *     rounded down to the tick. Holdings carry no lot order, so that VWAP is
+ *     the larger of the heavy leg's held average and the residual cost of the
+ *     unmatched shares once every matched pair is charged `pairSum`:
+ *     cap = min(pairSum − heavyCost/heavyShares,
+ *               (pairSum × heavyShares − heavyCost − lightCost) / unmatched).
+ *     The cap only lowers a bid; a cap under one tick refuses `pair_too_dear`.
+ *     Off, the quotes and cancels are version 0's.
  *   - NEVER_CROSS — a bid at or above its own best ask refuses `would_cross`.
  *   - UNKNOWN_IS_UNAVAILABLE — a missing or stale fact returns `blocked` with
  *     zero actions, never a guess. A one-sided or crossed book is incomplete
@@ -605,14 +610,21 @@ export function planTwoSidedQuotes(
 
 	// Version 1 — realized-leg cap. A leg bids at most `pairSum` minus the
 	// realized VWAP of the opposite leg's unmatched shares, floored to the tick.
-	// The cap only lowers a bid; each leg is checked against its opposite.
+	// That VWAP is the larger of the heavy leg's held average and the residual
+	// cost of its unmatched shares after each matched pair is charged `pairSum`
+	// (the budget term), so the pair read `heavy.vwap + light.vwap` stays at or
+	// under `pairSum` once the light leg catches up. The cap only lowers a bid;
+	// each leg is checked against its opposite.
 	const capTicks: (number | null)[] = [0, 1].map((index) => {
-		const opposite = held[1 - index] as Held;
-		if (!config.realizedLegCap || !((unmatchedShares[1 - index] ?? 0) > EPS)) {
-			return null;
-		}
-		const vwap = opposite.costUsdc / opposite.shares;
-		return Math.floor((config.pairSum - vwap) * scale + TICK_EPS);
+		const heavy = held[1 - index] as Held;
+		const light = held[index] as Held;
+		const unmatched = unmatchedShares[1 - index] ?? 0;
+		if (!config.realizedLegCap || !(unmatched > EPS)) return null;
+		const averageCap = config.pairSum - heavy.costUsdc / heavy.shares;
+		const budgetCap =
+			(config.pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) /
+			unmatched;
+		return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
 	});
 	const [bidATicks, bidBTicks] = baseBidTicks.map((ticks, index) => {
 		const cap = capTicks[index];

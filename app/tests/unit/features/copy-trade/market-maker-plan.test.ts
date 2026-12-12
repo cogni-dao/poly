@@ -769,7 +769,8 @@ describe("poly.market-maker.two-sided version 1 realized-leg cap (task.179107107
 	});
 
 	it("checks each leg against its opposite when both legs hold fills", () => {
-		// A heavy (20 @ 0.6225 vs 15 @ 0.41): B is capped, A keeps rule 2.
+		// A heavy (20 @ 0.6225 vs 15 @ 0.41, tonight's live state): B is capped
+		// by the budget term (19.8 - 12.45 - 6.15) / 5 = 0.24, A keeps rule 2.
 		const aHeavy = plan(
 			input({
 				tokens: movedBooks(),
@@ -781,10 +782,13 @@ describe("poly.market-maker.two-sided version 1 realized-leg cap (task.179107107
 		);
 		expect(prices(aHeavy)).toEqual([
 			[A, 0.58],
-			[B, 0.36],
+			[B, 0.24],
 		]);
-		expect(aHeavy.diagnostics.realizedLegCaps).toEqual([null, 0.36]);
-		// B heavy (20 @ 0.45 vs 15 @ 0.58): A is capped at 0.54, B keeps rule 2.
+		expect(aHeavy.diagnostics.realizedLegCaps).toEqual([null, 0.24]);
+		// A B fill at the cap lands the pair read at pairSum: 0.6225 + 0.3675.
+		expect(0.6225 + (6.15 + 5 * 0.24) / 20).toBeLessThanOrEqual(0.99 + 1e-9);
+		// B heavy (20 @ 0.45 vs 15 @ 0.58): A is capped at
+		// min(0.99 - 0.45, (19.8 - 9 - 8.7) / 5) = 0.42, B keeps rule 2.
 		const bHeavy = plan(
 			input({
 				tokens: movedBooks(),
@@ -795,10 +799,10 @@ describe("poly.market-maker.two-sided version 1 realized-leg cap (task.179107107
 			}),
 		);
 		expect(prices(bHeavy)).toEqual([
-			[A, 0.54],
+			[A, 0.42],
 			[B, 0.41],
 		]);
-		expect(bHeavy.diagnostics.realizedLegCaps).toEqual([0.54, null]);
+		expect(bHeavy.diagnostics.realizedLegCaps).toEqual([0.42, null]);
 		// A cap above the rule-2 bid never raises it (0.99 - 0.30 = 0.69 > 0.41).
 		const loose = plan(
 			input({
@@ -812,7 +816,58 @@ describe("poly.market-maker.two-sided version 1 realized-leg cap (task.179107107
 		]);
 	});
 
-	it("equals version 0 byte for byte with no fills or fully matched fills", () => {
+	it("four steps: a balanced book, a fair move and a new A fill cap B at the unmatched VWAP (0.29), not the held average (0.34)", () => {
+		const fills = new Map<string, { shares: number; costUsdc: number }>();
+		const fill = (result: MarketMakerPlan, tokenId: string) => {
+			const quote = result.quotes.find((row) => row.tokenId === tokenId);
+			if (!quote) throw new Error(`no quote on ${tokenId}`);
+			const prior = fills.get(tokenId) ?? { shares: 0, costUsdc: 0 };
+			fills.set(tokenId, {
+				shares: prior.shares + quote.shares,
+				costUsdc: prior.costUsdc + quote.sizeUsdc,
+			});
+			return quote.limitPrice;
+		};
+		const at = (aBid: number, aAsk: number) =>
+			plan(
+				input({
+					tokens: [
+						token(A, "Spurs", aBid, aAsk),
+						token(
+							B,
+							"Celtics",
+							Number((1 - aAsk).toFixed(2)),
+							Number((1 - aBid).toFixed(2)),
+						),
+					],
+					account: holdings(
+						[...fills].map(([tokenId, row]) => ({ tokenId, ...row })),
+					),
+				}),
+			);
+		// 1. A fills 5 @ 0.60.
+		expect(fill(at(0.6, 0.62), A)).toBe(0.6);
+		// 2. B is capped at 0.39 and fills 5 @ 0.39: one pair at 0.99.
+		expect(fill(at(0.6, 0.62), B)).toBe(0.39);
+		// 3. The fair moves to A; the book is balanced, so no cap. A fills 5 @ 0.70.
+		const moved = at(0.7, 0.72);
+		expect(moved.diagnostics.realizedLegCaps).toEqual([null, null]);
+		expect(fill(moved, A)).toBe(0.7);
+		// 4. The fair moves back: rule 2 bids B 0.39, the held average would
+		// allow 0.34, the unmatched shares' VWAP (0.70) allows 0.29.
+		const back = at(0.6, 0.62);
+		expect(back.diagnostics.realizedLegCaps).toEqual([null, 0.29]);
+		expect(fill(back, B)).toBe(0.29);
+		const a = fills.get(A) as { shares: number; costUsdc: number };
+		const b = fills.get(B) as { shares: number; costUsdc: number };
+		expect(a.shares).toBe(b.shares);
+		// Pair read heavy.vwap + light.vwap: 0.65 + 0.34 = 0.99.
+		expect(a.costUsdc / a.shares + b.costUsdc / b.shares).toBeLessThanOrEqual(
+			DEFAULT_MARKET_MAKER_CONFIG.pairSum + 1e-9,
+		);
+	});
+
+	it("with no fills or matched fills, version 1 equals the flag-off plan byte for byte; flag off keeps version 0's quotes and cancels and gains only the realizedLegCaps diagnostics field", () => {
 		for (const value of [
 			input(),
 			input({ tokens: movedBooks() }),
@@ -828,6 +883,19 @@ describe("poly.market-maker.two-sided version 1 realized-leg cap (task.179107107
 				JSON.stringify(plan(value, VERSION_0)),
 			);
 		}
+		// Flag off with an unmatched leg: version 0's quotes, caps reported null.
+		const off = plan(
+			input({
+				tokens: movedBooks(),
+				account: holdings([{ tokenId: A, shares: 5, costUsdc: 3.1125 }]),
+			}),
+			VERSION_0,
+		);
+		expect(prices(off)).toEqual([
+			[A, 0.58],
+			[B, 0.41],
+		]);
+		expect(off.diagnostics.realizedLegCaps).toEqual([null, null]);
 	});
 
 	it("refuses pair_too_dear when the cap falls below one tick, withdrawing every quote", () => {
