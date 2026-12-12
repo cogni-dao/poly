@@ -57,6 +57,12 @@ import {
 	lateSettleStopExistsStatement,
 } from "@/features/copy-trade/late-settle/stop-store";
 import {
+	createLateSettleTailHistoryReader,
+	lateSettleTailHistoryStatement,
+	summarizeLateSettleTailFacts,
+	TAIL_WINDOW_MS,
+} from "@/features/copy-trade/late-settle/tail-history";
+import {
 	finalCancellationObservation,
 	isLedgerRestingOrder,
 	type LedgerRow,
@@ -315,7 +321,7 @@ const assignment = {
 	assignmentId: "late-settle:test:acct-1:v0",
 	billingAccountId: ACCOUNT,
 	createdByUserId: "user-1",
-	config: resolveLateSettleLaneConfig(),
+	config: { ...resolveLateSettleLaneConfig(), diagnosticCanary: true },
 };
 
 function resolveLateSettleLaneConfig() {
@@ -337,6 +343,23 @@ function deps(
 		decisions.push(input);
 	};
 	return {
+		// An explicitly complete authoritative execution/outcome cohort supplied by
+		// the test port, independent of lifecycle labels on the execution fixtures.
+		readTailHistory: async (_now: number) =>
+			summarizeLateSettleTailFacts(
+				[
+					{
+						conditionId: "historical-control",
+						tokenId: "historical-token",
+						payout: 1,
+						resolvedAtMs: NOW - 1000,
+						authoritative: true,
+						protocol: "ctf",
+					},
+				],
+				true,
+				NOW,
+			),
 		readAssignmentStop: async (id: string) =>
 			decisions.some(
 				(d) => d.lineage?.assignment_id === id && d.reason === "tail_stop",
@@ -2501,7 +2524,9 @@ describe("provider reply completeness at the runtime boundary", () => {
 			expect(requested[0]).toEqual(["ev1", "ev2"]);
 			expect(v.cancelled).toEqual([]);
 			expect(ledger.rows[0]?.status).toBe("open");
-			expect(result.placed).toBe(kind === "empty" ? 0 : 1);
+			expect(result.placed).toBe(
+				kind === "complete" || kind === "unrequested" ? 1 : 0,
+			);
 			const missing = records.filter((r) => r.reason === "event_not_read");
 			const expectedMissing =
 				kind === "empty"
@@ -2548,7 +2573,10 @@ describe("provider reply completeness at the runtime boundary", () => {
 					r.lineage?.input_snapshot_id,
 				);
 			}
-			expect(result.refused).toBe(unavailable.length);
+			expect(result.refused).toBe(
+				unavailable.length +
+					(["partial", "wrong", "duplicate"].includes(kind) ? 1 : 0),
+			);
 			if (
 				kind === "empty" ||
 				kind === "partial" ||
@@ -3949,14 +3977,18 @@ it.each([false, true])(
 				status: "filled",
 				position_lifecycle: i === 0 ? "loser" : "redeemed",
 				attributes: {
-					size_usdc: 0,
-					filled_size_usdc: 0,
+					size_usdc: 4.95,
+					filled_size_usdc: 4.95,
 					token_id: `old-token-${i}`,
 				},
 			});
 		for (let i = 0; i < 199; i++) ledger.rows.push(resolvedRow(i));
 		const v = venue();
 		const d = deps(c, ledger, v);
+		d.readTailHistory = async () => ({
+			entered: ledger.rows.length,
+			toZero: 1,
+		});
 		const first = await runLateSettleTick(d);
 		expect(first.placed).toBe(0);
 		expect(first.plan?.rows.some((r) => r.reason === "tail_stop")).toBe(true);
@@ -4043,8 +4075,8 @@ describe("durable assignment entry stop", () => {
 					status: "filled",
 					position_lifecycle: i === 0 ? "loser" : "redeemed",
 					attributes: {
-						size_usdc: 0,
-						filled_size_usdc: 0,
+						size_usdc: 4.95,
+						filled_size_usdc: 4.95,
 						token_id: `history-token-${i}`,
 					},
 				}),
@@ -4062,6 +4094,10 @@ describe("durable assignment entry stop", () => {
 		};
 		const v = venue();
 		const d = deps(c, ledger, v);
+		d.readTailHistory = async () => ({
+			entered: ledger.rows.length,
+			toZero: 1,
+		});
 		await runLateSettleTick(d);
 		const marker = records.find(
 			(r) => r.fill_id === `late-settle:tail-stop:${assignment.assignmentId}`,
@@ -4134,6 +4170,10 @@ describe("durable assignment entry stop", () => {
 		};
 		const v = venue();
 		const d = deps(c, ledger, v);
+		d.readTailHistory = async () => ({
+			entered: ledger.rows.length,
+			toZero: 1,
+		});
 		expect((await runLateSettleTick(d)).placed).toBe(0);
 		expect(d.memory.pendingAssignmentStops.has(assignment.assignmentId)).toBe(
 			true,
@@ -4240,6 +4280,7 @@ describe("durable assignment entry stop", () => {
 		history(risky, 199);
 		const riskVenue = venue();
 		const riskDeps = deps(c, risky, riskVenue);
+		riskDeps.readTailHistory = async () => ({ entered: 199, toZero: 1 });
 		expect(
 			(
 				await runLateSettleTick({
@@ -4265,5 +4306,482 @@ describe("durable assignment entry stop", () => {
 		expect(deniedVenue.placed).toHaveLength(0);
 		expect(authorizationCalls).toBe(2);
 		// Identity independence is runtime proof only; this test cannot approve a deployment.
+	});
+});
+
+describe("live3 causal tail repair", () => {
+	it.each([false, true])(
+		"filled disagreement survives processed event and restart=%s",
+		async (restart) => {
+			const source = candidate();
+			const other = candidate({
+				conditionId: "other",
+				fact: { ...source.fact!, eventId: "other-event", winnerTokenId: "333" },
+				winningTokenId: "333",
+			});
+			let changed = false;
+			const { c } = client(() =>
+				changed
+					? [
+							{ ...source, fact: { ...source.fact!, winnerTokenId: "222" } },
+							other,
+						]
+					: [source],
+			);
+			const reads: string[][] = [];
+			const read = c.readSportsEvents;
+			c.readSportsEvents = async (p) => {
+				reads.push([...p.eventIds]);
+				return (await read(p)).filter(
+					(o) =>
+						"fact" in o &&
+						o.fact !== null &&
+						p.eventIds.includes(o.fact.eventId),
+				);
+			};
+			c.listMoneylineEvents = async () => ({
+				events: [
+					{ eventId: "ev1", eventSlug: "nba-a-b", ended: true, live: false },
+					{
+						eventId: "other-event",
+						eventSlug: "other",
+						ended: true,
+						live: false,
+					},
+				],
+				marketsReturned: 2,
+				pageSaturated: false,
+			});
+			const ledger = memoryLedger();
+			ledger.rows.push(
+				boundaryRow({
+					target_id: lateSettleTargetId("0.9900"),
+					fill_id: "late-settle:ev1:0xcond:0.9900",
+					status: "filled",
+					position_lifecycle: "open",
+					attributes: {
+						size_usdc: 4.95,
+						filled_size_usdc: 4.95,
+						token_id: "111",
+					},
+				}),
+			);
+			const v = venue();
+			const d = deps(c, ledger, v);
+			d.memory.processedEvents.add("ev1");
+			changed = true;
+			const result = await runLateSettleTick({
+				...d,
+				memory: restart ? createLateSettleMemory() : d.memory,
+			});
+			expect(reads[0]).toContain("ev1");
+			expect(result.placed).toBe(0);
+			expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(true);
+		},
+	);
+	it.each([0, 1])(
+		"200 old wins cannot dilute today's payout=%s (matched control)",
+		async (payout) => {
+			const { c } = client(() => [candidate()]);
+			const ledger = memoryLedger();
+			for (let i = 0; i < 201; i++)
+				ledger.rows.push(
+					boundaryRow({
+						target_id: lateSettleTargetId("0.9900"),
+						fill_id: `late-settle:old-${i}:condition-${i}:0.9900`,
+						status: "filled",
+						position_lifecycle: i === 200 ? "loser" : "redeemed",
+						attributes: {
+							size_usdc: 4.95,
+							filled_size_usdc: 4.95,
+							token_id: `token-${i}`,
+						},
+					}),
+				);
+			const v = venue();
+			const d = deps(c, ledger, v);
+			const result = await runLateSettleTick({
+				...d,
+				readTailHistory: async () =>
+					summarizeLateSettleTailFacts(
+						Array.from({ length: 201 }, (_, i) => ({
+							conditionId: `condition-${i}`,
+							tokenId: `token-${i}`,
+							payout: i === 200 ? payout : 1,
+							resolvedAtMs: i === 200 ? NOW - 1000 : NOW - TAIL_WINDOW_MS - 1,
+							authoritative: true,
+							protocol: "ctf",
+						})),
+						true,
+						NOW,
+					),
+			});
+			expect(result.placed).toBe(payout === 0 ? 0 : 2);
+			expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(
+				payout === 0,
+			);
+		},
+	);
+});
+
+describe("live3 complete trailing history", () => {
+	const fact = (
+		overrides: Partial<
+			Parameters<typeof summarizeLateSettleTailFacts>[0][number]
+		> = {},
+	) => ({
+		conditionId: "condition",
+		tokenId: "token",
+		payout: 1,
+		resolvedAtMs: NOW - 1000,
+		authoritative: true,
+		protocol: "ctf" as const,
+		...overrides,
+	});
+	it("deduplicates duplicate executions and two levels; old wins do not dilute today's loss", () => {
+		const old = Array.from({ length: 200 }, (_, i) =>
+			fact({ conditionId: `old-${i}`, resolvedAtMs: NOW - TAIL_WINDOW_MS - 1 }),
+		);
+		const loss = fact({ payout: 0 });
+		expect(
+			summarizeLateSettleTailFacts([...old, loss, loss], true, NOW),
+		).toEqual({ entered: 1, toZero: 1 });
+		expect(summarizeLateSettleTailFacts([fact(), fact()], true, NOW)).toEqual({
+			entered: 1,
+			toZero: 0,
+		});
+		expect(
+			summarizeLateSettleTailFacts(
+				[fact(), fact({ tokenId: "other", payout: 0.5 })],
+				true,
+				NOW,
+			),
+		).toEqual({ entered: 1, toZero: 1 });
+	});
+	it.each([
+		[-1, 0],
+		[0, 1],
+		[1, 1],
+	])("30-day lower boundary offset %s ms counts %s", (offset, count) => {
+		expect(
+			summarizeLateSettleTailFacts(
+				[fact({ resolvedAtMs: NOW - TAIL_WINDOW_MS + offset })],
+				true,
+				NOW,
+			),
+		).toEqual({ entered: count, toZero: 0 });
+	});
+	it.each([0, 0.5, 1])(
+		"actual payout %s controls loss, not lifecycle",
+		(payout) => {
+			expect(
+				summarizeLateSettleTailFacts([fact({ payout })], true, NOW),
+			).toEqual({ entered: 1, toZero: payout < 1 ? 1 : 0 });
+		},
+	);
+	it.each([
+		{ payout: null },
+		{ resolvedAtMs: null },
+		{ resolvedAtMs: NOW + 1 },
+		{ resolvedAtMs: NaN },
+		{ payout: NaN },
+		{ payout: -1 },
+		{ payout: 1.1 },
+		{ authoritative: false },
+		{ protocol: null },
+	])("unknown or unsupported outcome refuses: %j", (override) => {
+		expect(
+			summarizeLateSettleTailFacts([fact(override)], true, NOW),
+		).toBeNull();
+		expect(summarizeLateSettleTailFacts([fact()], true, NOW)).toEqual({
+			entered: 1,
+			toZero: 0,
+		});
+	});
+	it("refuses incomplete, saturated and conflicting history", () => {
+		expect(summarizeLateSettleTailFacts([], false, NOW)).toBeNull();
+		expect(
+			summarizeLateSettleTailFacts(
+				Array.from({ length: 1001 }, () => fact()),
+				true,
+				NOW,
+			),
+		).toBeNull();
+		expect(
+			summarizeLateSettleTailFacts([fact(), fact({ payout: 0 })], true, NOW),
+		).toBeNull();
+		expect(
+			summarizeLateSettleTailFacts(
+				[fact(), fact({ tokenId: "other", resolvedAtMs: NOW - 1 })],
+				true,
+				NOW,
+			),
+		).toBeNull();
+	});
+	it("SQL clamps actual execution history to account, owner and family across assignments", () => {
+		const query = new PgDialect().sqlToQuery(
+			lateSettleTailHistoryStatement({
+				billingAccountId: ACCOUNT,
+				createdByUserId: "user-1",
+			}),
+		);
+		expect(query.params).toContain(ACCOUNT);
+		expect(query.params).toContain("user-1");
+		expect(query.sql).toContain("algorithm_id = 'poly.late-settle'");
+		expect(query.sql).toContain("shares,0) > 0");
+		expect(query.sql).not.toContain("position_lifecycle");
+		expect(query.sql).not.toContain("assignment_id");
+		expect(query.sql).toContain("GROUP BY");
+		expect(query.params).toContain(1001);
+	});
+	it("production translation never promotes cached observation time or lifecycle to payout history", async () => {
+		let returned: unknown[] = [];
+		const statements: string[] = [];
+		const db = {
+			transaction: async (run: (tx: unknown) => unknown) =>
+				run({
+					execute: async (statement: SQL) => {
+						statements.push(new PgDialect().sqlToQuery(statement).sql);
+						return returned;
+					},
+				}),
+		};
+		const read = createLateSettleTailHistoryReader(db as never, {
+			billingAccountId: ACCOUNT,
+			createdByUserId: "user-1",
+		});
+		expect(await read(NOW)).toEqual({ entered: 0, toZero: 0 });
+		returned = [
+			{
+				condition_id: "condition",
+				token_id: "token",
+				payout: "1",
+				physical_rows: 1,
+				resolved_at: new Date(NOW - 1),
+			},
+		];
+		expect(await read(NOW)).toBeNull();
+		returned = [
+			{
+				condition_id: "condition",
+				token_id: "token",
+				payout: "0.5",
+				physical_rows: 2,
+			},
+		];
+		expect(await read(NOW)).toBeNull();
+		expect(statements[0]).toContain("1000ms");
+	});
+	it.each([
+		"missing",
+		"failed",
+		"incomplete",
+		"malformed",
+		"empty-noncanary",
+		"empty-canary",
+		"healthy",
+	])("runtime history %s retains reconciliation", async (kind) => {
+		const source = candidate();
+		const { c } = client(() => [
+			{ ...source, refusal: "market_closed" },
+			candidate({
+				conditionId: "other",
+				winningTokenId: "333",
+				fact: { ...source.fact!, eventId: "other-event", winnerTokenId: "333" },
+			}),
+		]);
+		const ledger = memoryLedger();
+		ledger.rows.push(
+			boundaryRow({
+				target_id: lateSettleTargetId("0.9900"),
+				fill_id: "late-settle:ev1:0xcond:0.9900",
+				status: "open",
+				order_id: "boundary-order",
+				attributes: { size_usdc: 4.95, token_id: "111", limit_price: 0.99 },
+			}),
+		);
+		const v = venue();
+		const d = deps(c, ledger, v);
+		const { readTailHistory: _, ...without } = d;
+		const result = await runLateSettleTick({
+			...without,
+			assignment: {
+				...assignment,
+				config: {
+					...assignment.config,
+					diagnosticCanary: kind === "empty-canary",
+				},
+			},
+			...(kind === "missing"
+				? {}
+				: {
+						readTailHistory: async () => {
+							if (kind === "failed") throw new Error("history down");
+							if (kind === "incomplete") return null;
+							if (kind === "malformed") return { entered: 1, toZero: 2 };
+							return kind.startsWith("empty")
+								? { entered: 0, toZero: 0 }
+								: { entered: 1, toZero: 0 };
+						},
+					}),
+		});
+		expect(v.cancelled).toContain("boundary-order");
+		expect(result.cancelled).toBe(1);
+		expect(result.placed).toBe(
+			kind === "healthy" || kind === "empty-canary" ? 2 : 0,
+		);
+	});
+	it.each(["filled", "partial", "canceled"] as const)(
+		"durable %s execution monitors changed winner before unrelated entry",
+		async (status) => {
+			const source = candidate();
+			const changed = {
+				...source,
+				winningTokenId: "222",
+				fact: { ...source.fact!, winnerTokenId: "222" },
+			};
+			const { c } = client(() => [
+				changed,
+				candidate({
+					conditionId: "other",
+					winningTokenId: "333",
+					fact: {
+						...source.fact!,
+						eventId: "other-event",
+						winnerTokenId: "333",
+					},
+				}),
+			]);
+			const ledger = memoryLedger();
+			const row = boundaryRow({
+				target_id: lateSettleTargetId("0.9900"),
+				fill_id: "late-settle:ev1:0xcond:0.9900",
+				status,
+				position_lifecycle: "open",
+				attributes: {
+					size_usdc: 4.95,
+					filled_size_usdc: 1.98,
+					token_id: "111",
+				},
+			});
+			if (status === "canceled")
+				row.attributes = {
+					...row.attributes,
+					final_order_observation: finalCancellationObservation(
+						row,
+						{
+							order_id: row.order_id!,
+							client_order_id: row.client_order_id,
+							status: "canceled",
+							filled_size_usdc: 1.98,
+							total_shares: 2,
+							fill_price: 0.99,
+							attributes: { realizedFillSource: "clob_associated_trades" },
+							submitted_at: new Date(NOW).toISOString(),
+						},
+						new Date(NOW).toISOString(),
+					),
+				};
+			ledger.rows.push(row);
+			const v = venue();
+			const d = deps(c, ledger, v);
+			d.memory.processedEvents.add("ev1");
+			expect((await runLateSettleTick(d)).placed).toBe(0);
+			expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(true);
+			expect(
+				(await runLateSettleTick({ ...d, memory: createLateSettleMemory() }))
+					.placed,
+			).toBe(0);
+		},
+	);
+	it("rejected non-entry is not an entered identity; healthy filled identity still admits unrelated entry", async () => {
+		for (const entered of [false, true]) {
+			const source = candidate();
+			const { c } = client(() => [
+				source,
+				candidate({
+					conditionId: "other",
+					winningTokenId: "333",
+					fact: {
+						...source.fact!,
+						eventId: "other-event",
+						winnerTokenId: "333",
+					},
+				}),
+			]);
+			const ledger = memoryLedger();
+			ledger.rows.push(
+				boundaryRow({
+					target_id: lateSettleTargetId("0.9900"),
+					fill_id: "late-settle:ev1:0xcond:0.9900",
+					status: entered ? "filled" : "error",
+					order_id: entered ? "boundary-order" : null,
+					position_lifecycle: entered ? "open" : null,
+					attributes: {
+						size_usdc: 4.95,
+						filled_size_usdc: entered ? 1.98 : 0,
+						token_id: entered ? "111" : "222",
+						...(!entered
+							? {
+									non_execution_proof: {
+										source: "venue_explicit_rejection",
+										observed_at: new Date(NOW).toISOString(),
+										reason: "rejected",
+									},
+								}
+							: {}),
+					},
+				}),
+			);
+			const v = venue();
+			const d = deps(c, ledger, v);
+			expect(summarizeLateSettleRows(ledger.rows).monitored.length).toBe(
+				entered ? 1 : 0,
+			);
+			expect((await runLateSettleTick(d)).placed).toBeGreaterThan(0);
+			expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(false);
+		}
+	});
+});
+
+describe("live3 monitor completeness", () => {
+	it("bounds durable monitoring and refuses incomplete coverage before other entry", async () => {
+		const source = candidate();
+		const { c } = client(() => []);
+		const ledger = memoryLedger();
+		for (let i = 0; i < 21; i++)
+			ledger.rows.push(
+				boundaryRow({
+					target_id: lateSettleTargetId("0.9900"),
+					fill_id: `late-settle:owned-${i}:condition-${i}:0.9900`,
+					status: "filled",
+					position_lifecycle: "open",
+					attributes: {
+						size_usdc: 0.99,
+						filled_size_usdc: 0.99,
+						token_id: `token-${i}`,
+					},
+				}),
+			);
+		let requested: readonly string[] = [];
+		c.readSportsEvents = async (p) => {
+			requested = p.eventIds;
+			return p.eventIds.map((eventId) => {
+				if (eventId.startsWith("owned-")) {
+					const i = eventId.slice(6);
+					return candidate({
+						conditionId: `condition-${i}`,
+						winningTokenId: `token-${i}`,
+						fact: { ...source.fact!, eventId, winnerTokenId: `token-${i}` },
+					});
+				}
+				return source;
+			});
+		};
+		const v = venue();
+		const d = deps(c, ledger, v);
+		expect((await runLateSettleTick(d)).placed).toBe(0);
+		expect(requested).toHaveLength(20);
+		expect(await d.readAssignmentStop(assignment.assignmentId)).toBe(false); // Unavailable monitoring is a refusal, not a fabricated breach.
 	});
 });

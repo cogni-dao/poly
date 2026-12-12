@@ -36,6 +36,7 @@ function config(overrides: Partial<LateSettleConfig> = {}): LateSettleConfig {
 		...DEFAULT_LATE_SETTLE_CONFIG,
 		allocatedCashUsdc: 100,
 		tailStopRate: 0.005,
+		diagnosticCanary: true,
 		...overrides,
 	};
 }

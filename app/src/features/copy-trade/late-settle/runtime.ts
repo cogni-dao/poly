@@ -192,7 +192,7 @@ export type LateSettleFillLookup = (params: {
 
 /** Process memory across ticks (lost on restart; the ledger is the truth). */
 export interface LateSettleMemory {
-	/** Ended events already evaluated: never re-read unless a bid is owned. */
+	/** Ended events already evaluated; durable entered/order identities still re-read. */
 	readonly processedEvents: Set<string>;
 	/** Failed stop writes remain closed and retry under the exact assignment. */
 	readonly pendingAssignmentStops: Set<string>;
@@ -319,6 +319,10 @@ export interface LateSettleTickDeps {
 	readonly ledger: LateSettleLedgerPort;
 	/** Composition closes this durable existence read over tenant and owner. */
 	readonly readAssignmentStop?: (assignmentId: string) => Promise<boolean>;
+	/** Complete account/family history, across assignments; absent/failed closes entry. */
+	readonly readTailHistory?: (
+		nowMs: number,
+	) => Promise<{ entered: number; toZero: number } | null>;
 	readonly venueFor: (mode: LedgerMode) => Promise<LateSettleVenuePort>;
 	readonly logger: LoggerPort;
 	readonly implementationRevision: string;
@@ -347,12 +351,14 @@ export interface LateSettleTickResult {
 	readonly plan: LateSettlePlan | null;
 }
 
-const RESOLVED_LIFECYCLE = new Set([
-	"winner",
-	"redeem_pending",
-	"redeemed",
-	"loser",
-]);
+/** Actual execution, independent of order/position state. Requested size is
+ * never evidence that entry occurred. Ambiguous rows are refused by history. */
+export function lateSettleEntered(row: LedgerRow): boolean {
+	return (
+		(row.executed_shares ?? 0) > 0 ||
+		(numAttr(row, "filled_size_usdc") ?? 0) > 0
+	);
+}
 
 export function lateSettleFillId(
 	eventId: string,
@@ -422,14 +428,14 @@ export function summarizeLateSettleRows(rows: readonly LedgerRow[]): {
 	heldByCondition: Map<string, number>;
 	heldByEvent: Map<string, number>;
 	openBids: OwnedBid[];
-	tail: { entered: number; toZero: number };
+	monitored: OwnedBid[];
 	filledNotionalUsdc: number;
 } {
 	const placed = new Map<string, number[]>();
 	const heldByCondition = new Map<string, number>();
 	const heldByEvent = new Map<string, number>();
 	const openBids: OwnedBid[] = [];
-	const resolved = new Map<string, boolean>();
+	const monitored: OwnedBid[] = [];
 	let committedUsdc = 0;
 	let filledNotionalUsdc = 0;
 	for (const row of rows) {
@@ -457,27 +463,26 @@ export function summarizeLateSettleRows(rows: readonly LedgerRow[]): {
 			});
 		}
 		if (
-			row.position_lifecycle &&
-			RESOLVED_LIFECYCLE.has(row.position_lifecycle)
+			(lateSettleEntered(row) && committed > 0) ||
+			isLedgerRestingOrder(row)
 		) {
-			const zero = row.position_lifecycle === "loser";
-			resolved.set(
-				id.conditionId,
-				(resolved.get(id.conditionId) ?? false) || zero,
-			);
+			monitored.push({
+				row,
+				eventId: id.eventId,
+				conditionId: id.conditionId,
+				tokenId: strAttr(row, "token_id"),
+				level: id.level,
+			});
 		}
 	}
-	const tail = {
-		entered: resolved.size,
-		toZero: [...resolved.values()].filter(Boolean).length,
-	};
+
 	return {
 		committedUsdc: Number(committedUsdc.toFixed(6)),
 		placed,
 		heldByCondition,
 		heldByEvent,
 		openBids,
-		tail,
+		monitored,
 		filledNotionalUsdc: Number(filledNotionalUsdc.toFixed(6)),
 	};
 }
@@ -755,6 +760,32 @@ export async function runLateSettleTick(
 			"late-settle stop read unavailable; entries closed",
 		);
 	}
+	let tailHistory: { entered: number; toZero: number } | null = null;
+	try {
+		const read = deps.readTailHistory;
+		const facts = read
+			? await tickCall(() => read(started), "readTailHistory")
+			: null;
+		if (
+			facts &&
+			Number.isSafeInteger(facts.entered) &&
+			facts.entered >= 0 &&
+			Number.isSafeInteger(facts.toZero) &&
+			facts.toZero >= 0 &&
+			facts.toZero <= facts.entered &&
+			(facts.entered > 0 || config.diagnosticCanary === true)
+		)
+			tailHistory = facts;
+	} catch (err) {
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+				reason: "tail_history_unavailable",
+				detail: errorDetail(err),
+			},
+			"late-settle history unavailable; entries closed",
+		);
+	}
 	const persistStop = async () => {
 		assignmentStopped = true;
 		memory.pendingAssignmentStops.add(assignment.assignmentId);
@@ -764,7 +795,7 @@ export async function runLateSettleTick(
 				nowMs: now(),
 				candidates: [],
 				committedCashUsdc: book0.committedUsdc,
-				tailHistory: book0.tail,
+				tailHistory,
 				assignmentStopped: true,
 			},
 			config,
@@ -804,8 +835,12 @@ export async function runLateSettleTick(
 	if (
 		memory.pendingAssignmentStops.has(assignment.assignmentId) ||
 		(assignmentStopped !== true &&
-			book0.tail.entered > 0 &&
-			book0.tail.toZero / book0.tail.entered > config.tailStopRate)
+			Number.isFinite(config.tailStopRate) &&
+			config.tailStopRate >= 0 &&
+			config.tailStopRate < 1 &&
+			tailHistory !== null &&
+			tailHistory.entered > 0 &&
+			tailHistory.toZero / tailHistory.entered > config.tailStopRate)
 	) {
 		await persistStop();
 	}
@@ -933,7 +968,7 @@ export async function runLateSettleTick(
 				(memory.firstSeenEndedMs.get(b) ?? 0) -
 				(memory.firstSeenEndedMs.get(a) ?? 0),
 		);
-	const ownedEvents = [...new Set(book0.openBids.map((b) => b.eventId))];
+	const ownedEvents = [...new Set(book0.monitored.map((b) => b.eventId))];
 	const readIds = [...new Set([...ownedEvents, ...newEnded])].slice(
 		0,
 		MAX_EVENT_READS,
@@ -963,7 +998,7 @@ export async function runLateSettleTick(
 
 	if (
 		assignmentStopped !== true &&
-		book0.openBids.some((bid) => {
+		book0.monitored.some((bid) => {
 			const c = byCondition.get(bid.conditionId);
 			return (
 				c?.fact != null &&
@@ -973,6 +1008,20 @@ export async function runLateSettleTick(
 		})
 	)
 		await persistStop();
+
+	// Every relevant identity must be monitored before unrelated entry. The
+	// bounded read prioritizes durable identities even after processedEvents and
+	// restart; saturation or unavailable evidence closes entry, never cleanup.
+	if (
+		ownedEvents.length > MAX_EVENT_READS ||
+		book0.monitored.some(
+			(bid) =>
+				bid.tokenId === null ||
+				!byCondition.has(bid.conditionId) ||
+				unavailableIds.has(bid.eventId),
+		)
+	)
+		tailHistory = null;
 
 	// Cancels first: they free cash for this tick's plan once confirmed.
 	let cancelled = 0;
@@ -1043,7 +1092,7 @@ export async function runLateSettleTick(
 		input: {
 			nowMs,
 			committedCashUsdc: book1.committedUsdc,
-			tailHistory: book1.tail,
+			tailHistory,
 			assignmentStopped,
 			candidates: fresh.map((c) =>
 				toPlannerCandidate(
@@ -1324,8 +1373,8 @@ export async function runLateSettleTick(
 			filled_notional_usdc: book1.filledNotionalUsdc,
 			committed_usdc: book1.committedUsdc,
 			allocated_cash_usdc: config.allocatedCashUsdc,
-			tail_entered: book1.tail.entered,
-			tail_to_zero: book1.tail.toZero,
+			tail_entered: tailHistory?.entered ?? null,
+			tail_to_zero: tailHistory?.toZero ?? null,
 			reasons: plan?.reasonCounts ?? null,
 			decision_status: evaluation.decision.status,
 			decision_reason: evaluation.decision.reason,

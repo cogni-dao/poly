@@ -23,7 +23,7 @@ import type {
 	LateSettleTailHistory,
 } from "./plan";
 
-export const LATE_SETTLE_INPUT_CONTRACT_V1 = "late-settle-facts-v3";
+export const LATE_SETTLE_INPUT_CONTRACT_V1 = "late-settle-facts-v4";
 
 export type LateSettleInput = LateSettlePlanInput;
 

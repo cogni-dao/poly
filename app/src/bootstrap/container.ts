@@ -2480,7 +2480,14 @@ function createContainer(): Container {
 			const { createLateSettleStopReader } = await import(
 				"@/features/copy-trade/late-settle/stop-store"
 			);
+			const { createLateSettleTailHistoryReader } = await import(
+				"@/features/copy-trade/late-settle/tail-history"
+			);
 			const stopLateSettle = job.startLateSettleJob({
+				readTailHistory: createLateSettleTailHistoryReader(serviceDb, {
+					billingAccountId: resolved.billingAccountId,
+					createdByUserId: owner.ownerUserId,
+				}),
 				readAssignmentStop: createLateSettleStopReader(serviceDb, {
 					billingAccountId: resolved.billingAccountId,
 					createdByUserId: owner.ownerUserId,

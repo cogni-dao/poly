@@ -99,6 +99,8 @@ export interface LateSettleConfig {
 	readonly maxFinalAgeSec: number;
 	/** Latch: entry stops when toZero / entered exceeds this. */
 	readonly tailStopRate: number;
+	/** Explicit diagnostic canary only; permits complete empty history, never unavailable history. */
+	readonly diagnosticCanary?: boolean;
 	/** Pricing loss rate: a level needs (1−r)·net − r·cost > 0 (design review B3). */
 	readonly pricingLossRate: number;
 	/** Forecast hours from final to resolution (ranking input, with provenance). */
@@ -384,10 +386,12 @@ export function planLateSettle(input: {
 				? "assignment_stop_unavailable"
 				: tailHistory === null
 					? "tail_history_unavailable"
-					: tailHistory.entered > 0 &&
-							tailHistory.toZero / tailHistory.entered > config.tailStopRate
-						? "tail_stop_latched"
-						: null;
+					: tailHistory.entered === 0 && config.diagnosticCanary !== true
+						? "empty_tail_history_requires_canary"
+						: tailHistory.entered > 0 &&
+								tailHistory.toZero / tailHistory.entered > config.tailStopRate
+							? "tail_stop_latched"
+							: null;
 	let remaining = Math.max(0, config.allocatedCashUsdc - committedCashUsdc);
 	let allocatedUsdc = 0;
 	const eventAllocated = new Map<string, number>();
@@ -418,7 +422,9 @@ export function planLateSettle(input: {
 					row(
 						c,
 						input.input.assignmentStopped !== true &&
-							(tailHistory === null || input.input.assignmentStopped === null)
+							(tailHistory === null ||
+								input.input.assignmentStopped === null ||
+								(tailHistory.entered === 0 && config.diagnosticCanary !== true))
 							? "invalid_facts"
 							: "tail_stop",
 						tailDetail,

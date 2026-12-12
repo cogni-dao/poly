@@ -466,6 +466,7 @@ const LateSettleConfigSchema = z
 		bookMaxAgeSec: z.number().positive(),
 		maxFinalAgeSec: z.number().positive(),
 		tailStopRate: z.number().min(0).lt(1),
+		diagnosticCanary: z.boolean().optional(),
 		pricingLossRate: z.number().min(0).lt(1),
 		forecastResolutionHours: z.number().positive(),
 		forecastProvenance: z.string().min(1),
