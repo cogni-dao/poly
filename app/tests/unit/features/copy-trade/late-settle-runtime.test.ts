@@ -22,6 +22,7 @@ import type {
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
 	mapOpenOrderToReceipt,
+	mapOrderResponseToReceipt,
 	PolymarketClobAdapter,
 	PolymarketSportsResultsClient,
 	translateSportsFinals,
@@ -1302,6 +1303,9 @@ describe("native dispatch fence", () => {
 		"malformed_response",
 		"transport_unknown",
 		"explicit_refusal",
+		"invalid_post_quantity",
+		"missing_post_quantity",
+		"filled_post",
 	])("handles %s without a real request", async (scenario) => {
 		vi.useFakeTimers();
 		vi.setSystemTime(NOW);
@@ -1329,9 +1333,22 @@ describe("native dispatch fence", () => {
 					JSON.stringify({
 						success: true,
 						orderID: "fake",
-						status: "live",
-						makingAmount: "0",
-						takingAmount: "0",
+						status:
+							scenario.endsWith("post_quantity") || scenario === "filled_post"
+								? "matched"
+								: "live",
+						makingAmount:
+							scenario === "invalid_post_quantity"
+								? "0x1"
+								: scenario === "missing_post_quantity"
+									? undefined
+									: scenario === "filled_post"
+										? "1.98"
+										: "0",
+						takingAmount:
+							scenario.endsWith("post_quantity") || scenario === "filled_post"
+								? "2"
+								: "0",
 					}),
 					{ status: 200 },
 				);
@@ -1474,8 +1491,25 @@ describe("native dispatch fence", () => {
 					expect(v.cancelled).toEqual([]);
 				}
 			} else {
-				await adapter.placeOrder(intent as never);
-				expect(fetchImpl).toHaveBeenCalledTimes(scenario === "fresh" ? 1 : 0);
+				const posted = await adapter.placeOrder(intent as never);
+				if (scenario.endsWith("post_quantity") || scenario === "filled_post") {
+					const row = boundaryRow({ order_id: null });
+					await writeProductionReceipt(row, {
+						client_order_id: row.client_order_id,
+						receipt: posted,
+					});
+					expect(row.order_id).toBe("fake");
+					expect(row.status).toBe(
+						scenario === "filled_post" ? "filled" : "open",
+					);
+					expect(ledgerCountedIntentUsdc(row)).toBe(
+						scenario === "filled_post" ? 1.98 : 4.95,
+					);
+					expect(isLedgerRestingOrder(row)).toBe(scenario !== "filled_post");
+				}
+				expect(fetchImpl).toHaveBeenCalledTimes(
+					scenario === "unguarded" ? 0 : 1,
+				);
 				expect(signingClient.placeLimitOrder).toHaveBeenCalledTimes(
 					scenario === "unguarded" ? 1 : 0,
 				);
@@ -2706,7 +2740,7 @@ describe("independent order reservation and holding value", () => {
 							closed_at: new Date(NOW).toISOString(),
 						},
 					}),
-				).toBe(0);
+				).toBe(1.98);
 			}
 		},
 	);
@@ -3607,7 +3641,141 @@ describe("ownership repair", () => {
 					query.projection.sum as SQL,
 				).sql;
 				expect(amount).toContain('"position_lifecycle"');
+				expect(amount).not.toContain("closed_at");
 			}
 		}
+	});
+});
+
+describe("terminal authority regression controls", () => {
+	it.each([
+		undefined,
+		null,
+		"",
+		" ",
+		"0x1",
+		"1e0",
+		"NaN",
+		"Infinity",
+		-1,
+		{},
+		"0",
+	])(
+		"keeps malformed matched POST accounting recoverable: %s",
+		async (makingAmount) => {
+			const row = boundaryRow({ order_id: null });
+			const receipt = mapOrderResponseToReceipt(
+				{
+					success: true,
+					orderID: "boundary-order",
+					status: "matched",
+					makingAmount,
+					takingAmount: "2",
+				},
+				{ client_order_id: row.client_order_id, side: "BUY" } as OrderIntent,
+			);
+			expect(receipt.order_id).toBe("boundary-order");
+			expect(receipt.status).toBe("open");
+			expect(receipt.filled_size_usdc).toBe(0);
+			await writeProductionReceipt(row, {
+				client_order_id: row.client_order_id,
+				receipt,
+			});
+			expect(row.order_id).toBe("boundary-order");
+			expect(isLedgerRestingOrder(row)).toBe(true);
+			expect(ledgerCountedIntentUsdc(row)).toBe(4.95);
+		},
+	);
+	it.each([false, true])(
+		"accepts coherent POST accounting; filled=%s",
+		async (filled) => {
+			const row = boundaryRow({ order_id: null });
+			const receipt = mapOrderResponseToReceipt(
+				{
+					success: true,
+					orderID: "boundary-order",
+					status: filled ? "matched" : "live",
+					makingAmount: filled ? "1.98" : "0",
+					takingAmount: filled ? "2" : "0",
+				},
+				{ client_order_id: row.client_order_id, side: "BUY" } as OrderIntent,
+			);
+			await writeProductionReceipt(row, {
+				client_order_id: row.client_order_id,
+				receipt,
+			});
+			expect(row.status).toBe(filled ? "filled" : "open");
+			expect(ledgerCountedIntentUsdc(row)).toBe(filled ? 1.98 : 4.95);
+		},
+	);
+	it.each([
+		["filled", "decreasing"],
+		["filled", "missing"],
+		["filled", "incoherent"],
+		["filled", "identical"],
+		["filled", "increasing"],
+		["canceled", "decreasing"],
+		["canceled", "identical"],
+		["canceled", "increasing"],
+	] as const)(
+		"validates locked %s accounting through shared reconciler: %s",
+		async (status, kind) => {
+			const row = boundaryRow({
+				status: "partial",
+				executed_shares: 2,
+				attributes: {
+					size_usdc: 4.95,
+					filled_size_usdc: 0.98,
+					realized_fill_source: "clob_associated_trades",
+				},
+			});
+			const accepted = kind === "identical" || kind === "increasing";
+			const shares = kind === "decreasing" ? 1 : kind === "increasing" ? 3 : 2;
+			const cost =
+				kind === "identical" ? 0.98 : kind === "increasing" ? 1.47 : 0.99;
+			const receipt: OrderReceipt = {
+				order_id: "boundary-order",
+				client_order_id: row.client_order_id,
+				status,
+				filled_size_usdc: cost,
+				...(kind === "missing"
+					? {}
+					: {
+							total_shares: shares,
+							fill_price: kind === "incoherent" ? 0.1 : cost / shares,
+						}),
+				submitted_at: new Date(NOW).toISOString(),
+				attributes: { realizedFillSource: "clob_associated_trades" },
+			};
+			const run = () =>
+				runReconcileOnce({
+					ledger: {
+						listOpenOrPending: async () => [row],
+						markReconcileAttempted: async () => {},
+						markSynced: async () => {},
+						updateStatus: productionLedger(row).updateStatus,
+					} as never,
+					getOrderForTenant: async () => ({ found: receipt }),
+					logger: logger() as never,
+					metrics: { incr() {} } as never,
+					notFoundGraceMs: 0,
+				});
+			await run();
+			expect(row.status).toBe(accepted ? status : "partial");
+			expect(row.executed_shares).toBe(accepted ? shares : 2);
+			expect(ledgerCountedIntentUsdc(row)).toBe(accepted ? cost : 4.95);
+		},
+	);
+	it("refuses an unaccounted filled update at the public writer", async () => {
+		const row = boundaryRow();
+		await expect(
+			productionLedger(row).updateStatus({
+				client_order_id: row.client_order_id,
+				order_id: "boundary-order",
+				status: "filled",
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		expect(row.status).toBe("open");
+		expect(ledgerCountedIntentUsdc(row)).toBe(4.95);
 	});
 });

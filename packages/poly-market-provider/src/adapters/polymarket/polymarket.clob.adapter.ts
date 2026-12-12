@@ -1160,7 +1160,11 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			// the FOK price cap. Without this throw, mirror pipeline records
 			// `outcome=placed` for a fill that acquired zero shares, masking
 			// bug.0405's documented divergence-vs-dust trade-off in dashboards.
-			if (orderTypeUsed === OrderType.FOK && receipt.filled_size_usdc === 0) {
+			if (
+                orderTypeUsed === OrderType.FOK &&
+                receipt.filled_size_usdc === 0 &&
+                !receipt.attributes?.fillAccountingPending
+            ) {
 				throw new ClobRejectionError(
 					"PolymarketClobAdapter.placeOrder: FOK matched zero shares (no liquidity at limit_price).",
 					{
@@ -2356,7 +2360,7 @@ export function mapOrderResponseToReceipt(
 	if (!placedOrderId) throw new ClobSubmissionUnknownError();
 
 	const rawStatus = r.status ?? "pending";
-	const status = normalizePolymarketStatus(rawStatus);
+	const observedStatus = normalizePolymarketStatus(rawStatus);
 
 	// B6 — Polymarket CLOB OrderResponse returns makingAmount/takingAmount as
 	// DECIMAL USDC strings (e.g. "4.98473"), not atomic 1e6 units. An earlier
@@ -2366,12 +2370,19 @@ export function mapOrderResponseToReceipt(
 	// For SELL, makingAmount is shares given; takingAmount is USDC received.
 	const usdcRaw = intent.side === "BUY" ? r.makingAmount : r.takingAmount;
 	const sharesRaw = intent.side === "BUY" ? r.takingAmount : r.makingAmount;
-	const filled_size_usdc = usdcRaw ? Number(usdcRaw) : 0;
+	const cost = finiteNonNegative(usdcRaw);
+	const shares = finiteNonNegative(sharesRaw);
+	// Preserve accepted identity and recovery ownership when POST accounting is unknown.
+	const fillAccountingPending =
+		cost === null || shares === null ||
+		((cost === 0) !== (shares === 0)) || (observedStatus === "filled" && cost === 0);
+	const status = fillAccountingPending ? "open" : observedStatus;
+	const filled_size_usdc = fillAccountingPending ? 0 : (cost ?? 0);
 
 	// bug.5018 — surface realized fill data on the wire (was: dropped).
 	// fill_price is VWAP (USDC / shares); only populated when a real match
 	// occurred. Otherwise (status pending / no fill yet) leave undefined.
-	const sharesNum = sharesRaw ? Number(sharesRaw) : 0;
+	const sharesNum = fillAccountingPending ? 0 : (shares ?? 0);
 	const isRealizedFill =
 		filled_size_usdc > 0 && Number.isFinite(sharesNum) && sharesNum > 0;
 	const fill_price = isRealizedFill ? filled_size_usdc / sharesNum : undefined;
@@ -2392,6 +2403,7 @@ export function mapOrderResponseToReceipt(
 		submitted_at: new Date().toISOString(),
 		attributes: {
 			rawStatus,
+			...(fillAccountingPending ? { fillAccountingPending: true } : {}),
 			success: r.success,
 			transactionsHashes: r.transactionsHashes ?? [],
 		},
@@ -2482,11 +2494,18 @@ export function aggregateRealizedFillForOrder(
 	};
 }
 
-function finitePositive(value: unknown): number | null {
-  if ((typeof value !== "number" && typeof value !== "string") ||
-      (typeof value === "string" && !/^[0-9]+(?:\.[0-9]+)?$/.test(value))) return null;
+function finiteNonNegative(value: unknown): number | null {
+	if (
+		(typeof value !== "number" && typeof value !== "string") ||
+		(typeof value === "string" && !/^[0-9]+(?:\.[0-9]+)?$/.test(value))
+	) return null;
 	const parsed = Number(value);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function finitePositive(value: unknown): number | null {
+	const parsed = finiteNonNegative(value);
+	return parsed !== null && parsed > 0 ? parsed : null;
 }
 
 export function mapOpenOrderToReceipt(

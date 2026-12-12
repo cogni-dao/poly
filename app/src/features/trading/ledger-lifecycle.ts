@@ -128,7 +128,7 @@ export function shouldCountLedgerTrade(row: LedgerRow): boolean {
 }
 
 export function shouldCountLedgerMarketIntent(row: LedgerRow): boolean {
-  return isLedgerRestingOrder(row) || (!isLedgerPositionClosed(row) && !row.attributes?.closed_at);
+  return isLedgerRestingOrder(row) || !isLedgerPositionClosed(row);
 }
 
 function reservationNumber(value: unknown, fallback?: number): number {

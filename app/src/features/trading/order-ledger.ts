@@ -265,7 +265,7 @@ export function monotonicLedgerStatus(
 
 const nonTerminalPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} NOT IN ('closed','redeemed','loser','dust','abandoned'))`;
 const activeRestingPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved','open','closing'))`;
-const notPositionTerminal = sql`${nonTerminalPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
+const notPositionTerminal = nonTerminalPositionLifecycle;
 const activeRestingPosition = sql`${activeRestingPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
 // One reservation amount for the planning read AND the advisory-locked insert.
 // Legacy status/error labels and local cancellation acknowledgements are not
@@ -1319,6 +1319,32 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     );
   }
 
+  /** A terminal write must save this cumulative fill or match the saved fill. */
+  function terminalFillAccountingAccepted(
+    current: { shares: string | null; attributes: unknown },
+    observation: {
+      filled_size_usdc?: number | undefined;
+      total_shares?: number | undefined;
+      fill_price?: number | undefined;
+    },
+    accepted: ReturnType<typeof acceptedFillAccounting>,
+  ): boolean {
+    const cost = observation.filled_size_usdc;
+    const shares = observation.total_shares;
+    const price = observation.fill_price;
+    if (
+      typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0 ||
+      typeof shares !== "number" || !Number.isFinite(shares) || shares <= 0 ||
+      typeof price !== "number" || !Number.isFinite(price) || price <= 0 ||
+      Math.abs(shares * price - cost) > Math.max(0.000001, cost * 0.000001)
+    ) return false;
+    if (accepted !== null) return true;
+    const attributes = current.attributes && typeof current.attributes === "object"
+      ? current.attributes as Record<string, unknown> : {};
+    return Number(current.shares) === shares &&
+      Number(attributes.filled_size_usdc) === cost;
+  }
+
   function acceptedFillAccounting(
     current: {
       mode?: string;
@@ -1477,6 +1503,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               ? { realized_fill_source: "paper_order_receipt" as const }
               : {}),
         });
+        if (status === "filled" && !terminalFillAccountingAccepted(current, params.receipt, fill))
+          throw new Error("ledger_final_accounting_unconfirmed");
         const attributesPatch = {
           submitted_at: params.receipt.submitted_at,
           ...(acceptFinal ? { final_order_observation: finalObservation } : {}),
@@ -1723,6 +1751,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					input.filled_size_usdc,
         );
         const fill = acceptedFillAccounting(current, input);
+        if (input.status === "filled" && !terminalFillAccountingAccepted(current, input, fill))
+          throw new Error("ledger_final_accounting_unconfirmed");
         if (input.final_order_observation !== undefined) {
           const observation = input.final_order_observation;
           const finalCost = ledgerFinalCancellationUsdc({
@@ -1731,6 +1761,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               ...(fill?.attributes ?? {}), final_order_observation: observation},
             executed_shares: Number(fill?.columns.shares ?? current.shares ?? 0),
           });
+          if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill))
+            throw new Error("ledger_final_accounting_unconfirmed");
           if (finalCost === null || regressesVerifiedCost(current, observation.filled_size_usdc) ||
               (observation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0))
             throw new Error("ledger_final_accounting_unconfirmed");
