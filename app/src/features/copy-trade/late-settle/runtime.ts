@@ -27,8 +27,11 @@
  *   - CANCEL_CONFIRMED — a cancel frees cash only after the venue reports the
  *     order canceled; an absent order stays open and retries.
  *   - UNKNOWN_IS_UNAVAILABLE — an unreadable ledger blocks the tenant's tick.
- *   - RECORD_EVERY_DECISION — refused and empty evaluations save replay facts
- *     without claiming an execution slot or recording a successful placement.
+ *   - RECORD_EVERY_DECISION — refused and empty evaluations save replay facts;
+ *     runtime exclusions save actual source observations and exact reasons
+ *     before processing events, without claiming an execution slot.
+ *   - RESOLVED_REFUSES_ENTRY — explicit resolution cancels owned bids and
+ *     excludes new entries, including unused levels in the same tick.
  *   - OWN_BEFORE_AWAIT — a reconciled match is owned before lookup/persistence;
  *     shutdown and late-write cleanup keep its identity and resolved venue.
  * Side-effects: IO through the injected ports; logs.
@@ -469,6 +472,10 @@ export function summarizeLateSettleRows(rows: readonly LedgerRow[]): {
 	};
 }
 
+function explicitlyResolved(c: SportsMoneylineCandidate): boolean {
+	return (c.umaResolutionStatus ?? "").toLowerCase() === "resolved";
+}
+
 /**
  * Pure: why an owned bid must be cancelled, or null to keep it. Only a positive
  * observation cancels (UNKNOWN_KEEPS_BIDS).
@@ -483,8 +490,7 @@ export function cancelReasonFor(
 		return "not_accepting_orders";
 	if (observed.refusal === "protocol_unsupported")
 		return "protocol_unsupported";
-	if ((observed.umaResolutionStatus ?? "").toLowerCase() === "resolved")
-		return "uma_resolved";
+	if (explicitlyResolved(observed)) return "uma_resolved";
 	if (observed.fact === null) {
 		// The event was read and no longer maps a final (score/period change,
 		// draw, mapping refusal): the winner mapping changed.
@@ -852,6 +858,7 @@ export async function runLateSettleTick(
 					observedAtMs: now,
 					...(deps.signal ? { signal: deps.signal } : {}),
 				});
+	const observedAtMs = now();
 	const byCondition = new Map(observed.map((c) => [c.conditionId, c]));
 	for (const c of observed) {
 		if (c.fact !== null && !memory.firstFinalReadMs.has(c.conditionId)) {
@@ -877,14 +884,26 @@ export async function runLateSettleTick(
 	const placedFor = (conditionId: string) =>
 		book0.placed.get(conditionId) ?? [];
 	const nowForAge = now();
+	const excluded: { source: SportsMoneylineCandidate; reason: string }[] = [];
 	const fresh = observed.filter((c) => {
-		if (c.fact === null || !c.winningTokenId) return false;
-		if ((nowForAge - c.fact.publishedAtMs) / 1000 > config.maxFinalAgeSec)
+		const exclude = (reason: string) => {
+			excluded.push({ source: c, reason });
 			return false;
+		};
+		if (c.refusal !== null) return exclude(c.refusal);
+		if (explicitlyResolved(c)) return exclude("uma_resolved");
+		if (c.fact === null) return exclude("no_official_final");
+		if (!c.winningTokenId) return exclude("token_mapping_invalid");
+		if ((nowForAge - c.fact.publishedAtMs) / 1000 > config.maxFinalAgeSec)
+			return exclude("final_too_old");
 		const placed = placedFor(c.conditionId);
-		return config.levels.some(
-			(l) => !placed.some((p) => levelKey(p) === levelKey(l)),
-		);
+		if (
+			!config.levels.some(
+				(l) => !placed.some((p) => levelKey(p) === levelKey(l)),
+			)
+		)
+			return exclude("already_placed");
+		return true;
 	});
 	const books = new Map<string, ClobBookTop>();
 	let bookErrors = 0;
@@ -969,7 +988,52 @@ export async function runLateSettleTick(
 			lineage: evaluation.lineage,
 			input_snapshot: evaluation.inputSnapshot,
 		});
-	if (!plan?.rows.length) await recordRefusal();
+	// These observations never entered the planner. Save their actual source
+	// facts separately, rather than fabricating a book, result or planner row.
+	let refused = 0;
+	for (const [index, { source, reason }] of excluded.entries()) {
+		await deps.ledger.recordDecision({
+			target_id: lateSettleTargetId("evaluation"),
+			fill_id: `${evaluation.lineage.correlation_id}:candidate:${index}`,
+			outcome: "skipped",
+			reason,
+			intent: {
+				...evaluation.lineage,
+				run_id: evaluation.lineage.correlation_id,
+				run_facts: evaluation.runFacts,
+				decision_status: evaluation.decision.status,
+				decision_reason: evaluation.decision.reason,
+				condition_id: source.conditionId,
+				token_id: source.winningTokenId,
+				event_slug: source.eventSlug,
+				observed_at_ms: source.fact?.observedAtMs ?? observedAtMs,
+				detail: reason,
+				source_candidate: source,
+			},
+			receipt: null,
+			decided_at: new Date(nowMs),
+			lineage: evaluation.lineage,
+			input_snapshot: evaluation.inputSnapshot,
+		});
+		// Consumed levels are bookkeeping; skips never burn another slot.
+		if (reason === "already_placed") continue;
+		refused += 1;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+				...evaluation.lineage,
+				condition_id: source.conditionId,
+				event_slug: source.eventSlug,
+				token_id: source.winningTokenId,
+				observed_at_ms: source.fact?.observedAtMs ?? observedAtMs,
+				reason,
+				detail: reason,
+				uma_resolution_status: source.umaResolutionStatus,
+			},
+			"late-settle candidate refused before planning",
+		);
+	}
+	if (!plan?.rows.length && excluded.length === 0) await recordRefusal();
 	// Save every nonallocated row before any claim or dispatch, including
 	// already_placed bookkeeping. A failed write fails this evaluation closed.
 	for (const [index, r] of (plan?.rows ?? []).entries()) {
@@ -977,7 +1041,6 @@ export async function runLateSettleTick(
 	}
 
 	let placed = 0;
-	let refused = 0;
 	const toPlace: { r: LateSettleRow; source: SportsMoneylineCandidate }[] = [];
 	for (const r of plan?.rows ?? []) {
 		const source = byConditionFresh.get(r.conditionId);

@@ -314,6 +314,9 @@ describe("runLateSettleTick", () => {
 		};
 		for (const [version, status, expected] of [
 			["v1", "proposed", 2],
+			["v1", undefined, 2],
+			["v1", "resolved", 0],
+			["v2", "resolved", 0],
 			["v2", undefined, 2],
 			[undefined, undefined, 0],
 			["v3", undefined, 0],
@@ -340,8 +343,37 @@ describe("runLateSettleTick", () => {
 			}
 			const { c } = client(() => translated);
 			const v = venue();
-			const result = await runLateSettleTick(deps(c, memoryLedger(), v));
+			const ledger = memoryLedger();
+			const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] =
+				[];
+			ledger.recordDecision = async (input) => {
+				records.push(input);
+			};
+			const result = await runLateSettleTick(deps(c, ledger, v));
 			expect(result.placed, `${version} ${status}`).toBe(expected);
+			if (status === "resolved") {
+				expect(ledger.rows).toHaveLength(0);
+				expect(records).toContainEqual(
+					expect.objectContaining({
+						reason: "uma_resolved",
+						outcome: "skipped",
+						receipt: null,
+						intent: expect.objectContaining({
+							condition_id: "0xcond",
+							token_id: "111",
+							observed_at_ms: NOW,
+							source_candidate: translated[0],
+						}),
+					}),
+				);
+			}
+			if (status === "disputed")
+				expect(records).toContainEqual(
+					expect.objectContaining({
+						reason: "not_eligible",
+						intent: expect.objectContaining({ detail: "final_not_cleared" }),
+					}),
+				);
 		}
 	});
 	it("reports source schedule and unknowns while future games remain ineligible", async () => {
@@ -1571,6 +1603,269 @@ it("retains cleanup ownership until a late receipt write cannot overwrite termin
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+describe("runtime eligibility evidence", () => {
+	it("saves an excluded old final before processing it, without reading a book or consuming slots", async () => {
+		const old = candidate();
+		const fact = old.fact;
+		if (!fact) throw new Error("fixture needs final");
+		const source = candidate({
+			fact: { ...fact, publishedAtMs: NOW - 301_000 },
+		});
+		const { c, calls } = client(() => [source]);
+		const ledger = memoryLedger();
+		const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+		const v = venue();
+		const d = deps(c, ledger, v);
+		ledger.recordDecision = async (input) => {
+			expect(d.memory.processedEvents.has("ev1")).toBe(false);
+			records.push(input);
+		};
+		const result = await runLateSettleTick(d);
+		expect(calls.books).toBe(0);
+		expect(v.placed).toHaveLength(0);
+		expect(ledger.rows).toHaveLength(0);
+		expect(result.refused).toBe(1);
+		expect(records).toContainEqual(
+			expect.objectContaining({
+				reason: "final_too_old",
+				outcome: "skipped",
+				receipt: null,
+				intent: expect.objectContaining({
+					condition_id: "0xcond",
+					token_id: "111",
+					event_slug: "nba-a-b",
+					observed_at_ms: NOW,
+					detail: "final_too_old",
+					source_candidate: source,
+				}),
+			}),
+		);
+		const saved = records.find((r) => r.reason === "final_too_old");
+		expect(saved?.input_snapshot?.input_snapshot_id).toBe(
+			saved?.lineage?.input_snapshot_id,
+		);
+		expect(saved?.intent.planner_row).toBeUndefined();
+		expect(d.memory.processedEvents.has("ev1")).toBe(true);
+		// Fresh memory reuses the untouched durable level keys at the inclusive age boundary.
+		ledger.recordDecision = async (input) => {
+			records.push(input);
+		};
+		c.readSportsEvents = async () => [
+			candidate({ fact: { ...fact, publishedAtMs: NOW - 300_000 } }),
+		];
+		expect((await runLateSettleTick(deps(c, ledger, v))).placed).toBe(2);
+		expect(ledger.rows.map((r) => r.fill_id)).toEqual([
+			"late-settle:ev1:0xcond:0.9900",
+			"late-settle:ev1:0xcond:0.9950",
+		]);
+	});
+
+	it("retries an old final when saving its refusal fails before processed marking", async () => {
+		const fact = candidate().fact;
+		if (!fact) throw new Error("fixture needs final");
+		const source = candidate({
+			fact: { ...fact, publishedAtMs: NOW - 301_000 },
+		});
+		const { c } = client(() => [source]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const d = deps(c, ledger, v);
+		ledger.recordDecision = async () => {
+			throw new Error("exclusion store unavailable");
+		};
+		await expect(runLateSettleTick(d)).rejects.toThrow(
+			"exclusion store unavailable",
+		);
+		expect(d.memory.processedEvents.has("ev1")).toBe(false);
+		expect(ledger.rows).toHaveLength(0);
+		expect(v.placed).toHaveLength(0);
+		const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+		ledger.recordDecision = async (input) => {
+			records.push(input);
+		};
+		expect((await runLateSettleTick(d)).refused).toBe(1);
+		expect(records).toContainEqual(
+			expect.objectContaining({ reason: "final_too_old" }),
+		);
+		expect(d.memory.processedEvents.has("ev1")).toBe(true);
+	});
+
+	it.each(["resolved", "ReSoLvEd"])(
+		"cancels the owned level without entering the unused level on %s",
+		async (status) => {
+			let state = [candidate()];
+			const { c, calls } = client(() => state);
+			const ledger = memoryLedger();
+			const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] =
+				[];
+			ledger.recordDecision = async (input) => {
+				records.push(input);
+			};
+			const v = venue();
+			const d = deps(c, ledger, v);
+			d.assignment = {
+				...assignment,
+				config: { ...assignment.config, levels: [0.99] },
+			};
+			expect((await runLateSettleTick(d)).placed).toBe(1);
+			const prior = ledger.rows[0];
+			if (!prior) throw new Error("missing owned order");
+			d.assignment = assignment;
+			state = [
+				candidate({
+					umaResolutionStatus: status,
+					observed: {
+						ended: true,
+						period: "FT",
+						score: "100-90",
+						version: "v2",
+						acceptingOrders: true,
+					},
+				}),
+			];
+			records.length = 0;
+			const result = await runLateSettleTick(d);
+			expect(v.cancelled).toEqual([prior.order_id]);
+			expect(prior.status).toBe("canceled");
+			expect(result.cancelled).toBe(1);
+			expect(result.placed).toBe(0);
+			expect(v.placed).toHaveLength(1);
+			expect(ledger.rows).toHaveLength(1);
+			expect(calls.books).toBe(1); // only the earlier unresolved observation
+			expect(result.refused).toBe(1);
+			expect(records).toContainEqual(
+				expect.objectContaining({
+					reason: "uma_resolved",
+					intent: expect.objectContaining({ source_candidate: state[0] }),
+				}),
+			);
+		},
+	);
+
+	it.each([
+		"market_closed",
+		"not_accepting_orders",
+		"protocol_unsupported",
+		"event_not_read",
+	] as const)(
+		"preserves the provider's %s refusal rather than an anonymous empty scan",
+		async (reason) => {
+			const source = candidate({
+				fact: null,
+				refusal: reason,
+				winningTokenId: null,
+				losingTokenId: null,
+			});
+			const { c, calls } = client(() => [source]);
+			const ledger = memoryLedger();
+			const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] =
+				[];
+			ledger.recordDecision = async (input) => {
+				records.push(input);
+			};
+			const v = venue();
+			const result = await runLateSettleTick(deps(c, ledger, v));
+			expect(result.refused).toBe(1);
+			expect(calls.books).toBe(0);
+			expect(ledger.rows).toHaveLength(0);
+			expect(v.placed).toHaveLength(0);
+			expect(records).toContainEqual(
+				expect.objectContaining({
+					reason,
+					intent: expect.objectContaining({
+						condition_id: "0xcond",
+						token_id: null,
+						observed_at_ms: NOW,
+						source_candidate: source,
+					}),
+				}),
+			);
+		},
+	);
+
+	it("retains missing-winner exclusion and consumed-level bookkeeping without counting it as a new refusal", async () => {
+		let state = [candidate({ winningTokenId: null })];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+		ledger.recordDecision = async (input) => {
+			records.push(input);
+		};
+		const v = venue();
+		const d = deps(c, ledger, v);
+		expect((await runLateSettleTick(d)).refused).toBe(1);
+		expect(records).toContainEqual(
+			expect.objectContaining({ reason: "token_mapping_invalid" }),
+		);
+		expect(ledger.rows).toHaveLength(0);
+		state = [candidate()];
+		expect((await runLateSettleTick(d)).placed).toBe(2);
+		records.length = 0;
+		const repeat = await runLateSettleTick(d);
+		expect(repeat.placed).toBe(0);
+		expect(repeat.refused).toBe(0);
+		expect(ledger.rows).toHaveLength(2);
+		expect(records).toContainEqual(
+			expect.objectContaining({ reason: "already_placed" }),
+		);
+	});
+
+	it("persists exclusions beside real fresh planner inputs and fails closed if exclusion saving fails", async () => {
+		const fresh = candidate();
+		if (!fresh.fact) throw new Error("fixture needs final");
+		const old = candidate({
+			conditionId: "old",
+			winningTokenId: "333",
+			losingTokenId: "444",
+			fact: {
+				...fresh.fact,
+				winnerTokenId: "333",
+				publishedAtMs: NOW - 301_000,
+			},
+		});
+		for (const failWrite of [true, false]) {
+			const { c, calls } = client(() => [old, fresh]);
+			const ledger = memoryLedger();
+			const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] =
+				[];
+			ledger.recordDecision = async (input) => {
+				if (failWrite && input.reason === "final_too_old")
+					throw new Error("exclusion store unavailable");
+				records.push(input);
+			};
+			const v = venue();
+			const d = deps(c, ledger, v);
+			if (failWrite) {
+				await expect(runLateSettleTick(d)).rejects.toThrow(
+					"exclusion store unavailable",
+				);
+				expect(v.placed).toHaveLength(0);
+				expect(ledger.rows).toHaveLength(0);
+				expect(d.memory.processedEvents.has("ev1")).toBe(false);
+			} else {
+				const result = await runLateSettleTick(d);
+				expect(result.placed).toBe(2);
+				expect(result.refused).toBe(1);
+				const saved = records.find((r) => r.reason === "final_too_old");
+				if (!saved?.input_snapshot)
+					throw new Error("missing excluded source evidence");
+				const rebuilt = joinLateSettleInput(
+					saved.input_snapshot.canonical_input as Parameters<
+						typeof joinLateSettleInput
+					>[0],
+					saved.intent.run_facts as Parameters<typeof joinLateSettleInput>[1],
+				);
+				expect(rebuilt.candidates.map((c) => c.conditionId)).toEqual([
+					"0xcond",
+				]);
+				expect(saved.intent.source_candidate).toEqual(old);
+				expect(saved.intent.planner_row).toBeUndefined();
+			}
+			expect(calls.books).toBe(1);
+		}
+	});
 });
 
 describe("complete evaluation and recovery lifecycle", () => {
