@@ -813,6 +813,36 @@ describe("position-gap runtime persistence", () => {
 				attributes: { position_gap_version: "3" },
 			})),
 		);
+		// Holding loss cannot prove that the historical orders stopped executing.
+		expect(await store.releaseTerminalExposure(scope)).toBe(0);
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBeCloseTo(
+			74.92378,
+			5,
+		);
+		await db
+			.update(polyCopyTradeFills)
+			.set({
+				attributes: {
+					position_gap_version: "3",
+					filled_size_usdc: 0.1,
+					final_order_observation: {
+						source: "venue_get_order",
+						status: "canceled",
+						observed_at: asOf.toISOString(),
+						fill_evidence: "clob_associated_trades",
+						filled_size_usdc: 0.1,
+					},
+				},
+			})
+			.where(eq(polyCopyTradeFills.targetId, targetReservationCatchup));
+		// Each exact order ID must bind its own evidence; a shared/wrong ID refuses.
+		expect(await store.releaseTerminalExposure(scope)).toBe(0);
+		await db
+			.update(polyCopyTradeFills)
+			.set({
+				attributes: sql`jsonb_set(${polyCopyTradeFills.attributes}, '{final_order_observation,order_id}', to_jsonb(${polyCopyTradeFills.orderId}))`,
+			})
+			.where(eq(polyCopyTradeFills.targetId, targetReservationCatchup));
 		expect(await store.releaseTerminalExposure(scope)).toBe(50);
 		expect(await store.releaseTerminalExposure(scope)).toBe(0);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(0);
@@ -1011,6 +1041,50 @@ describe("position-gap runtime persistence", () => {
 		expect((await store.loadPlannerState(scope, ["1007"])).cohorts).toEqual([]);
 		expect((await store.loadPlannerState(scope)).cohorts).toEqual([]);
 		expect(runtime.activeBuys.map((entry) => entry.id)).toContain(buy.id);
+		const retryPlan = await store.persistPlan({
+			...common,
+			triggerReasons: ["timer"],
+			cohortCreations: [],
+			cancellations: [],
+			buys: [
+				{
+					actionKey: "canceled-receipt-retry",
+					cohortKey: "canceled-receipt-cohort",
+					conditionId: "condition-canceled-receipt",
+					tokenId: "1006",
+					marketId: "prediction-market:polymarket:condition-canceled-receipt",
+					outcome: "0",
+					shares: 3,
+					notionalUsdc: 1.5,
+					limitPrice: 0.5,
+					clientOrderId: "canceled-receipt-retry-client",
+					plannerAction: { side: "BUY" },
+				},
+			],
+		});
+		const retry = retryPlan.buys[0];
+		if (!retry) throw new Error("intervening BUY missing");
+		const [cohortBeforeReplay] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+		const [retryReservationBefore] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, retry.id));
+		await store.markPlacementReceipt(
+			buy.id,
+			terminalReceipt,
+			"venue_get_order",
+		);
+		await store.markCancelConfirmed(cancel.id);
+		const [cohortAfterReplay] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+		expect(cohortAfterReplay).toEqual(cohortBeforeReplay);
+		expect(Number(cohortAfterReplay?.remainingShares)).toBe(3);
+		expect(Number(cohortAfterReplay?.openOrderShares)).toBe(3);
 		await db.insert(polyCopyTradeFills).values({
 			billingAccountId: accountA,
 			createdByUserId: ownerA,
@@ -1051,8 +1125,53 @@ describe("position-gap runtime persistence", () => {
 		expect(verifiedReservation?.state).toBe("active");
 		expect(Number(verifiedReservation?.releasedBudgetUsdc)).toBe(3.19);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBeCloseTo(
-			1.81,
+			3.31,
 		);
+		await store.markPlacementReceipt(
+			buy.id,
+			{
+				...terminalReceipt,
+				total_shares: 5,
+				filled_size_usdc: 2.25,
+				fill_price: 0.45,
+			},
+			"venue_get_order",
+		);
+		const [lateCohort] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+		expect(Number(lateCohort?.acquiredShares)).toBe(5);
+		expect(Number(lateCohort?.openOrderShares)).toBe(3);
+		expect(Number(lateCohort?.remainingShares)).toBe(2);
+		expect(lateCohort?.status).toBe(cohortBeforeReplay?.status);
+		const [lateReservation] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, buy.id));
+		expect(Number(lateReservation?.releasedBudgetUsdc)).toBe(2.75);
+		// Correct the same shares' cost, without moving cohort entitlement again.
+		await store.markPlacementReceipt(
+			buy.id,
+			{
+				...terminalReceipt,
+				total_shares: 5,
+				filled_size_usdc: 2.5,
+				fill_price: 0.5,
+			},
+			"venue_get_order",
+		);
+		const [correctedCohort] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+		expect(correctedCohort).toEqual(lateCohort);
+		const [retryReservationAfter] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, retry.id));
+		expect(retryReservationAfter).toEqual(retryReservationBefore);
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(4);
 
 		await db
 			.update(polyCopyTradeFills)
@@ -1060,6 +1179,14 @@ describe("position-gap runtime persistence", () => {
 			.where(eq(polyCopyTradeFills.clientOrderId, "canceled-receipt-client"));
 		expect(await store.releaseTerminalExposure(scope)).toBe(1);
 		expect(await store.releaseTerminalExposure(scope)).toBe(0);
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(1.5);
+		const [cohortWithUnresolvedRetry] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.cohortKey, "canceled-receipt-cohort"));
+		expect(cohortWithUnresolvedRetry?.status).toBe(cohortBeforeReplay?.status);
+		expect(Number(cohortWithUnresolvedRetry?.openOrderShares)).toBe(3);
+		await store.markKnownRejected(retry.id, "pre-dispatch test cleanup");
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(0);
 		const [releasedReservation] = await db
 			.select()
@@ -2076,6 +2203,24 @@ describe("position-gap runtime persistence", () => {
 		// this narrow transition; it must retire the action and release its
 		// reservation so a replacement generation can start safely.
 		await store.markVenueNotFoundCanceled(transportBuy.id);
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(2);
+		await db
+			.update(polyCopyTradeFills)
+			.set({
+				attributes: {
+					size_usdc: 2,
+					non_execution_proof: {
+						source: "pre_dispatch_retirement",
+						reason: "never_dispatched",
+						observed_at: asOf.toISOString(),
+					},
+				},
+			})
+			.where(
+				eq(polyCopyTradeFills.clientOrderId, "ambiguous-client-transport"),
+			);
+		await store.markVenueNotFoundCanceled(transportBuy.id);
+		await store.markVenueNotFoundCanceled(transportBuy.id);
 		const [retiredTransportAction] = await db
 			.select()
 			.from(polyPositionGapActions)
@@ -2086,11 +2231,11 @@ describe("position-gap runtime persistence", () => {
 			.where(eq(polyPositionGapReservations.buyActionId, transportBuy.id));
 		expect(retiredTransportAction).toMatchObject({
 			status: "canceled",
-			errorCode: "clob_not_found",
+			errorCode: "never_placed",
 		});
 		expect(retiredTransportReservation).toMatchObject({
 			state: "released",
-			releaseReason: "clob_not_found",
+			releaseReason: "non_execution_proven",
 		});
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(0);
 	});
@@ -2560,7 +2705,7 @@ describe("position-gap runtime persistence", () => {
 		);
 	});
 
-	it("consumes durable CLOB not_found before a stop retry and releases only unfilled", async () => {
+	it("retains unresolved not_found through holding settlement until exact final evidence", async () => {
 		const db = getSeedDb();
 		const store = new PositionGapRuntimeStore(db);
 		const runId = randomUUID();
@@ -2649,6 +2794,55 @@ describe("position-gap runtime persistence", () => {
 			attributes: { reason: "clob_not_found" },
 		});
 
+		const scope = {
+			billingAccountId: accountA,
+			createdByUserId: ownerA,
+			targetId: targetNotFound,
+		};
+		expect(await store.reconcileLedgerTerminals(scope)).toBe(0);
+		await store.markVenueNotFoundCanceled(actionId);
+		for (const positionLifecycle of ["redeemed", "loser"] as const) {
+			await db
+				.update(polyCopyTradeFills)
+				.set({ positionLifecycle })
+				.where(eq(polyCopyTradeFills.clientOrderId, "not-found-client"));
+			expect(await store.releaseTerminalExposure(scope)).toBe(0);
+		}
+		const [unresolvedReservation] = await db
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, actionId));
+		expect(Number(unresolvedReservation?.releasedBudgetUsdc)).toBe(0);
+		expect(unresolvedReservation?.releasedCashGuardAtomic).toBe("0");
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(5);
+		const [unresolvedCohort] = await db
+			.select()
+			.from(polyPositionGapCohorts)
+			.where(eq(polyPositionGapCohorts.id, cohortId));
+		expect(Number(unresolvedCohort?.openOrderShares)).toBe(6);
+		expect(Number(unresolvedCohort?.remainingShares)).toBe(0);
+		await db
+			.update(polyCopyTradeFills)
+			.set({
+				price: "0.5",
+				shares: "4",
+				attributes: {
+					reason: "clob_not_found",
+					size_usdc: 5,
+					filled_size_usdc: 2,
+					realized_fill_source: "clob_associated_trades",
+					final_order_observation: {
+						source: "venue_get_order",
+						status: "canceled",
+						order_id: "not-found-order",
+						observed_at: asOf.toISOString(),
+						fill_evidence: "clob_associated_trades",
+						filled_size_usdc: 2,
+					},
+				},
+			})
+			.where(eq(polyCopyTradeFills.clientOrderId, "not-found-client"));
+
 		expect(
 			await store.reconcileLedgerTerminals({
 				billingAccountId: accountA,
@@ -2685,5 +2879,12 @@ describe("position-gap runtime persistence", () => {
 		expect(Number(cohort?.acquiredShares)).toBe(4);
 		expect(Number(cohort?.openOrderShares)).toBe(0);
 		expect(Number(cohort?.remainingShares)).toBe(6);
+		await db
+			.update(polyCopyTradeFills)
+			.set({ positionLifecycle: "redeemed" })
+			.where(eq(polyCopyTradeFills.clientOrderId, "not-found-client"));
+		expect(await store.releaseTerminalExposure(scope)).toBe(1);
+		expect(await store.releaseTerminalExposure(scope)).toBe(0);
+		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(0);
 	});
 });

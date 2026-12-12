@@ -103,6 +103,8 @@ describe("bug.5060 (b) resting sweep reads fill state before canceling", () => {
 	function sweepHarness(read: () => Promise<unknown>) {
 		const markCanceled = vi.fn(async () => {});
 		const updateStatus = vi.fn(async () => {});
+		const markOrderId = vi.fn(async () => {});
+		const log = logger();
 		const cancel = vi.fn(async () => {});
 		const deps = {
 			ledger: {
@@ -121,61 +123,119 @@ describe("bug.5060 (b) resting sweep reads fill state before canceling", () => {
 				],
 				markCanceled,
 				updateStatus,
+				markOrderId,
 			},
 			cancelOrderFor: async () => cancel,
 			getOrderFor: async () => read,
-			logger: logger(),
+			logger: log,
 			metrics: { incr: vi.fn(), observeDurationMs: vi.fn() },
 			intervalMs: 60_000,
 		} as unknown as Parameters<typeof startRestingSweep>[0];
-		return { deps, markCanceled, updateStatus, cancel };
+		return { deps, markCanceled, updateStatus, markOrderId, cancel, log };
 	}
 
 	it("filled order: records the fill, never cancels or marks canceled", async () => {
-		const h = sweepHarness(async () => ({ found: filledReceipt() }));
+		const receipt = filledReceipt();
+		const h = sweepHarness(async () => ({ found: receipt }));
 		stops.push(startRestingSweep(h.deps));
-		await vi.waitFor(() => expect(h.updateStatus).toHaveBeenCalled());
-		expect(h.updateStatus).toHaveBeenCalledWith(
-			expect.objectContaining({
-				client_order_id: "coid-1",
-				status: "filled",
-				filled_size_usdc: 1.034,
-				realized_fill_source: "clob_associated_trades",
-			}),
+		await vi.waitFor(() => expect(h.markOrderId).toHaveBeenCalledOnce());
+		expect(h.markOrderId).toHaveBeenCalledWith({
+			client_order_id: "coid-1",
+			receipt,
+			observation: "venue_get_order",
+		});
+		expect(receipt.total_shares! * receipt.fill_price!).toBeCloseTo(
+			receipt.filled_size_usdc!,
 		);
 		expect(h.cancel).not.toHaveBeenCalled();
 		expect(h.markCanceled).not.toHaveBeenCalled();
 	});
 
-	it("unfilled resting order: still canceled and marked ttl_expired", async () => {
+	it("unfilled resting order: cancels and records authenticated zero", async () => {
+		const open = {
+			...filledReceipt(),
+			status: "open",
+			filled_size_usdc: 0,
+			total_shares: 0,
+			attributes: { sizeMatched: "0" },
+		};
+		const terminal = { ...open, status: "canceled" };
+		let reads = 0;
 		const h = sweepHarness(async () => ({
-			found: { ...filledReceipt(), status: "open", filled_size_usdc: 0 },
+			found: reads++ === 0 ? open : terminal,
 		}));
 		stops.push(startRestingSweep(h.deps));
-		await vi.waitFor(() => expect(h.markCanceled).toHaveBeenCalled());
+		await vi.waitFor(() => expect(h.markOrderId).toHaveBeenCalledTimes(2));
 		expect(h.cancel).toHaveBeenCalledWith(ORDER_ID);
-		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(h.markOrderId).toHaveBeenNthCalledWith(1, {
+			client_order_id: "coid-1",
+			receipt: open,
+			observation: "venue_get_order",
+		});
+		expect(h.markOrderId).toHaveBeenNthCalledWith(2, {
+			client_order_id: "coid-1",
+			receipt: terminal,
+			observation: "venue_get_order",
+		});
+		expect(h.markCanceled).not.toHaveBeenCalled();
 	});
 
 	it("partial fill: records the fill, cancels only the remainder", async () => {
+		const partial = { ...filledReceipt(), status: "partial" };
+		const terminal = { ...partial, status: "canceled" };
+		let reads = 0;
 		const h = sweepHarness(async () => ({
-			found: { ...filledReceipt(), status: "partial" },
+			found: reads++ === 0 ? partial : terminal,
 		}));
 		stops.push(startRestingSweep(h.deps));
-		await vi.waitFor(() => expect(h.markCanceled).toHaveBeenCalled());
-		expect(h.updateStatus).toHaveBeenCalledWith(
-			expect.objectContaining({ status: "partial" }),
+		await vi.waitFor(() => expect(h.markOrderId).toHaveBeenCalledTimes(2));
+		expect(h.markOrderId).toHaveBeenNthCalledWith(1, {
+			client_order_id: "coid-1",
+			receipt: partial,
+			observation: "venue_get_order",
+		});
+		expect(h.markOrderId).toHaveBeenNthCalledWith(2, {
+			client_order_id: "coid-1",
+			receipt: terminal,
+			observation: "venue_get_order",
+		});
+		expect(h.markOrderId.mock.invocationCallOrder[0]).toBeLessThan(
+			h.cancel.mock.invocationCallOrder[0]!,
+		);
+		expect(h.cancel.mock.invocationCallOrder[0]).toBeLessThan(
+			h.markOrderId.mock.invocationCallOrder[1]!,
+		);
+		expect(terminal.total_shares! * terminal.fill_price!).toBeCloseTo(
+			terminal.filled_size_usdc!,
 		);
 		expect(h.cancel).toHaveBeenCalledWith(ORDER_ID);
+		expect(h.markCanceled).not.toHaveBeenCalled();
 	});
 
-	it("read failure: falls back to cancel-and-mark (reconciler recovers later)", async () => {
+	it("transient final read failure refuses to release capacity", async () => {
+		const open = {
+			...filledReceipt(),
+			status: "open",
+			filled_size_usdc: 0,
+			total_shares: 0,
+			attributes: { sizeMatched: "0" },
+		};
+		let reads = 0;
 		const h = sweepHarness(async () => {
-			throw new Error("clob unavailable");
+			if (reads++ === 0) return { found: open };
+			throw new Error("transient clob failure");
 		});
 		stops.push(startRestingSweep(h.deps));
-		await vi.waitFor(() => expect(h.markCanceled).toHaveBeenCalled());
+		await vi.waitFor(() => expect(h.log.error).toHaveBeenCalled());
 		expect(h.cancel).toHaveBeenCalledWith(ORDER_ID);
+		expect(h.markOrderId).toHaveBeenCalledOnce();
+		expect(h.markOrderId).toHaveBeenCalledWith({
+			client_order_id: "coid-1",
+			receipt: open,
+			observation: "venue_get_order",
+		});
+		expect(h.markCanceled).not.toHaveBeenCalled();
+		expect(h.updateStatus).not.toHaveBeenCalled();
 	});
 });
 

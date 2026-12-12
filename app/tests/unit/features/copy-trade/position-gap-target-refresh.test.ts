@@ -370,16 +370,20 @@ describe("buildPositionGapBuyIntent", () => {
 					order_id: "order",
 					client_order_id: "client",
 					status: "canceled",
+					filled_size_usdc: 0,
+					total_shares: 0,
+					attributes: { sizeMatched: "0" },
 					submitted_at: "2026-10-08T00:00:00.000Z",
 				},
 			});
 		const markCancelConfirmed = vi.fn(async () => undefined);
 		const ledgerMarkCanceled = vi.fn(async () => undefined);
+		const markPlacementReceipt = vi.fn(async () => undefined);
 		const input = {
 			execution: { cancelBuy, getBuy },
 			store: {
 				markCancelConfirmed,
-				markPlacementReceipt: vi.fn(async () => undefined),
+				markPlacementReceipt,
 			},
 			ledger: {
 				markCanceled: ledgerMarkCanceled,
@@ -408,11 +412,26 @@ describe("buildPositionGapBuyIntent", () => {
 			"unconfirmed",
 		);
 		expect(markCancelConfirmed).not.toHaveBeenCalled();
+		expect(markPlacementReceipt).not.toHaveBeenCalled();
+		expect(ledgerMarkCanceled).not.toHaveBeenCalled();
 		await expect(
 			requireConfirmedSafetyCancellation(input),
 		).resolves.toBeUndefined();
 		expect(markCancelConfirmed).toHaveBeenCalledOnce();
-		expect(ledgerMarkCanceled).toHaveBeenCalledOnce();
+		expect(markPlacementReceipt).toHaveBeenCalledWith(
+			"buy",
+			{
+				order_id: "order",
+				client_order_id: "client",
+				status: "canceled",
+				filled_size_usdc: 0,
+				total_shares: 0,
+				attributes: { sizeMatched: "0" },
+				submitted_at: "2026-10-08T00:00:00.000Z",
+			},
+			"venue_get_order",
+		);
+		expect(ledgerMarkCanceled).not.toHaveBeenCalled();
 	});
 
 	it("recovers a hard rejection before disable cancels an accepted BUY", async () => {
