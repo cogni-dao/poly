@@ -97,6 +97,7 @@ async function harness() {
 		ageMinutes: number;
 		token?: string;
 		shares?: string;
+		positionLifecycle?: string;
 	}) {
 		const id = randomUUID();
 		const createdAt = new Date(Date.now() - row.ageMinutes * 60_000);
@@ -118,6 +119,9 @@ async function harness() {
 				quote_level: "0",
 			},
 			...(row.shares ? { shares: row.shares, price: "0.47" } : {}),
+			...(row.positionLifecycle
+				? { positionLifecycle: row.positionLifecycle }
+				: {}),
 			...(row.family === false
 				? {}
 				: {
@@ -207,7 +211,14 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 	it("reads one algorithm's executed fills since a time, by market and token (task.1791071078)", async () => {
 		const h = await harness();
 		await h.seed({ status: "filled", ageMinutes: 60, shares: "5" });
-		await h.seed({ status: "filled", ageMinutes: 10, token: "202", shares: "4" });
+		// A redeemed position still carries its cost.
+		await h.seed({
+			status: "filled",
+			ageMinutes: 10,
+			token: "202",
+			shares: "4",
+			positionLifecycle: "redeemed",
+		});
 		await h.seed({ status: "open", ageMinutes: 5, token: "202" });
 		await h.seed({
 			status: "filled",

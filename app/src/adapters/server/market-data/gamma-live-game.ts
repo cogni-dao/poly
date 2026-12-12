@@ -257,25 +257,36 @@ export class GammaLiveGameClient {
 		return out;
 	}
 
-	/** Open moneylines and NBA total lines in the window (the canary's list). */
+	/**
+	 * Open NBA moneylines and NBA total lines in the window (the canary's
+	 * list). Both reads carry the NBA tag, so a busy multi-sport window cannot
+	 * push an NBA game out of the 100-row moneyline page.
+	 */
 	async listMoneylinesAndNbaTotals(window: {
 		endDateMin: Date;
 		endDateMax: Date;
 	}): Promise<GammaMarketGame[]> {
 		const [moneylines, totals] = await Promise.all([
-			this.listMoneylines(window),
+			this.listMoneylines(window, { tagId: GAMMA_NBA_TAG_ID }),
 			this.listNbaTotals(window),
 		]);
 		return [...moneylines, ...totals];
 	}
 
-	/** Open moneylines whose end date (the game start) falls in the window. */
-	async listMoneylines(window: {
-		endDateMin: Date;
-		endDateMax: Date;
-	}): Promise<GammaMarketGame[]> {
+	/**
+	 * Open moneylines whose end date (the game start) falls in the window,
+	 * optionally only one Gamma tag's (one bounded page either way).
+	 */
+	async listMoneylines(
+		window: {
+			endDateMin: Date;
+			endDateMax: Date;
+		},
+		options: { tagId?: string } = {},
+	): Promise<GammaMarketGame[]> {
 		const url = new URL("/markets", this.baseUrl);
 		url.searchParams.set("sports_market_types", "moneyline");
+		if (options.tagId) url.searchParams.set("tag_id", options.tagId);
 		url.searchParams.set("closed", "false");
 		url.searchParams.set("end_date_min", window.endDateMin.toISOString());
 		url.searchParams.set("end_date_max", window.endDateMax.toISOString());

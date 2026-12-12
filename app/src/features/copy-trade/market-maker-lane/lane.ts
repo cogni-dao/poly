@@ -36,8 +36,11 @@
  *     every finishing and every running session to stop (each cancels its
  *     owned orders).
  *   - RISK_GATES_ADMISSION — a lane with `risk` limits admits a market only
- *     after a risk reading this interval holds every limit; a failed reading
- *     admits nothing, and three failed readings in a row halt the lane.
+ *     at or after the canary start and after a risk reading this interval
+ *     holds every limit; a failed reading admits nothing, and three failed
+ *     readings in a row halt the lane. The reading logs once per 10 minutes.
+ *   - HALT_IS_RECOMPUTED — a halt lives in memory; after a restart the first
+ *     reading recomputes it from the ledger (durable fills) and Gamma marks.
  *   - HALT_CANCELS_EVERYTHING — a reached limit stops every running session
  *     (each cancels its owned orders) and logs one `risk_stop` line with the
  *     reason. The night stop holds until the next night (12:00Z), the loss
@@ -165,6 +168,8 @@ export const MARKET_MAKER_SLATE_DEFAULT_MARKETS = 1;
 export const MARKET_MAKER_SLATE_MAX_MARKETS = 10;
 /** A refused or skipped market, or a list failure, logs at most once per window. */
 const PER_MARKET_LOG_EVERY_MS = 60_000;
+/** The risk reading (and a pre-start refusal) logs at most once per window. */
+const RISK_READING_LOG_EVERY_MS = 10 * 60_000;
 /** Consecutive failed risk readings that halt the lane. */
 export const MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER = 3;
 
@@ -266,6 +271,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let riskFailures = 0;
 	/** When a failed risk reading last got its line. */
 	const riskFailedAtMs = new Map<string, number>();
+	/** When the risk reading and the pre-start refusal last got their lines. */
+	const riskLoggedAtMs = new Map<string, number>();
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
@@ -386,11 +393,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	}
 
-	/** True when `key` already logged within the last minute; else stamps it. */
-	function throttled(lastAtMs: Map<string, number>, key: string): boolean {
+	/** True when `key` already logged within the window (default a minute); else stamps it. */
+	function throttled(
+		lastAtMs: Map<string, number>,
+		key: string,
+		everyMs = PER_MARKET_LOG_EVERY_MS,
+	): boolean {
 		const nowMs = now();
 		const last = lastAtMs.get(key);
-		if (last !== undefined && nowMs - last < PER_MARKET_LOG_EVERY_MS) {
+		if (last !== undefined && nowMs - last < everyMs) {
 			return true;
 		}
 		lastAtMs.set(key, nowMs);
@@ -448,6 +459,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const limits = deps.lane.risk;
 		if (!limits) return true;
 		if (halt?.reason === "loss_budget_spent") return false;
+		// The budget counts fills from the canary start: before it, no limit
+		// could read a loss, so nothing is admitted.
+		if (now() < limits.canaryStartMs) {
+			if (!throttled(riskLoggedAtMs, "before_start", RISK_READING_LOG_EVERY_MS)) {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "market_pending",
+						reason: "canary_not_started",
+						canary_start_ms: limits.canaryStartMs,
+						active_markets: sessions.size,
+					},
+					"market-maker canary not started; admitting no market",
+				);
+			}
+			return false;
+		}
 		let reading: MarketMakerRiskReading;
 		try {
 			if (!deps.readRisk) throw new Error("risk_reader_missing");
@@ -475,6 +503,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		riskFailures = 0;
 		riskFailedAtMs.clear();
 		if (!live()) return false;
+		if (!throttled(riskLoggedAtMs, "reading", RISK_READING_LOG_EVERY_MS)) {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "risk_reading",
+					night_start_ms: reading.nightStartMs,
+					night_loss_usd: reading.nightLossUsd,
+					total_loss_usd: reading.totalLossUsd,
+					open_cost_usd: reading.openCostUsd,
+					unmarked_shares: reading.unmarkedShares,
+					halt_reason: halt?.reason ?? null,
+					active_markets: sessions.size,
+				},
+				"market-maker canary risk reading",
+			);
+		}
 		if (
 			halt?.reason === "night_loss_stop" &&
 			halt.nightStartMs === reading.nightStartMs
@@ -586,7 +630,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				[...skipped.values()][0] ??
 				(liveIds.some((id) => sessions.has(id))
 					? "all_live_markets_running"
-					: "no_live_nba_moneyline");
+					: deps.lane.market.kind === "live_nba_moneyline_and_total"
+						? "no_live_nba_market"
+						: "no_live_nba_moneyline");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

@@ -1095,6 +1095,29 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
+		it("admits nothing before the canary start, then quotes once it passes", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 2),
+				risk: { ...LIMITS, canaryStartMs: SLATE_NOW + 60_000 },
+				readRisk: r.readRisk,
+			});
+			await tick();
+			expect(h.started).toEqual([]);
+			expect(r.calls.value).toBe(0);
+			expect(h.phase("market_pending")).toEqual([
+				expect.objectContaining({ reason: "canary_not_started" }),
+			]);
+			h.nowRef.ms += 60_000;
+			await h.run();
+			expect(h.started).toEqual(ids.slice(0, 2));
+			expect(h.phase("risk_reading")).toEqual([
+				expect.objectContaining({ night_loss_usd: 0, open_cost_usd: 0 }),
+			]);
+			await h.lane.stop();
+		});
+
 		it("a lane with limits and no reader admits nothing", async () => {
 			const h = slateLane({ maxMarkets: 10, live: games.slice(0, 2), risk: LIMITS });
 			await tick();
