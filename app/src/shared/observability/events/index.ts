@@ -140,6 +140,9 @@ export const EVENT_NAMES = {
 		"feature.poly_research.target_positions.complete",
 	POLY_ACCOUNT_MARKET_DELTAS_COMPLETE:
 		"feature.poly_account.market_deltas.complete",
+	// task.1791071065 — two-sided market-maker pair accounting over the order ledger.
+	POLY_ACCOUNT_MARKET_MAKER_PAIRS_COMPLETE:
+		"feature.poly_account.market_maker_pairs.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
 		"feature.poly_account.copy_setup_apply.complete",

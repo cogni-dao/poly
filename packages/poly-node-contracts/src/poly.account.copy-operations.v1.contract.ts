@@ -14,6 +14,8 @@
  *                            intended vs executed size, mode, mark/outcome
  *                            availability, freshness, completeness, and explicit
  *                            truncation.
+ *     3. `market-maker-pairs` — the two-sided maker's pair accounting per
+ *                            condition over the order ledger (task.1791071065).
  * Scope: Pure metadata — zod schemas and plain literals. No handler, no DB, no
  *   env, no container. Transport coordinates and `requiredScope` are attached in
  *   `poly.capability-plane.v1.contract` so this module stays scope-agnostic.
@@ -779,4 +781,142 @@ export const polyAccountRecentAttemptsOperation = {
     "Frozen, cursor-paginated, account-wide tape of recent copy-trade mirror attempts including skip reasons, with intended vs executed size",
   input: PolyAccountRecentAttemptsQuerySchema,
   output: PolyAccountRecentAttemptsResponseSchema,
+} as const;
+
+// ---------------------------------------------------------------------------
+// Capability 3 — market-maker pair accounting (task.1791071065)
+// ---------------------------------------------------------------------------
+
+/**
+ * The two-sided maker's pair accounting over the order ledger, per condition.
+ * Definitions are owned by hub atom `market-maker-pricing-engine` §Calibration
+ * and match the reference oracle `app/scripts/market-maker-pairs.mjs`:
+ *   pairs     = min(shares bought on A, shares bought on B)
+ *   pair cost = VWAP A + VWAP B
+ *   unmatched = heavier leg's shares minus lighter leg's, costed at the
+ *               heavier leg's VWAP
+ * SAVED_FACTS_ONLY — the spine is `poly_copy_trade_fills` (realized `price`,
+ * `shares`, `fees_usdc`), filtered to `algorithm_id =
+ * 'poly.market-maker.two-sided'`. Fees live only in the ledger; the public
+ * Data API has none.
+ */
+export const POLY_MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
+export const POLY_MARKET_MAKER_PAIRS_DEFAULT_LIMIT = 50;
+export const POLY_MARKET_MAKER_PAIRS_MAX_LIMIT = 200;
+
+export const PolyAccountMarketMakerPairsQuerySchema = z
+  .object({
+    billing_account_id: z.string().uuid(),
+    /** One Polymarket condition. Matched against the end of `market_id`. */
+    condition_id: z
+      .string()
+      .regex(/^0x[0-9a-fA-F]{64}$/)
+      .optional(),
+    since: OptionalIsoTimestampSchema,
+    until: OptionalIsoTimestampSchema,
+    /** Most recent conditions returned, by last fill. */
+    limit: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(POLY_MARKET_MAKER_PAIRS_MAX_LIMIT)
+      .default(POLY_MARKET_MAKER_PAIRS_DEFAULT_LIMIT),
+  })
+  .refine(orderedAttemptWindow, {
+    message: "`since` must be ≤ `until`",
+    path: ["since"],
+  });
+export type PolyAccountMarketMakerPairsQuery = z.infer<
+  typeof PolyAccountMarketMakerPairsQuerySchema
+>;
+
+/** One outcome token's BUY fills on a condition, aggregated in SQL. */
+export const PolyMarketMakerLegSchema = z.object({
+  token_id: z.string().min(1),
+  outcome: z.string().nullable(),
+  /** Ledger rows with realized shares on this leg. */
+  fills: z.number().int().nonnegative(),
+  shares: z.number().nonnegative(),
+  /** Σ price × shares, USDC, before fees. */
+  cost: z.number().nonnegative(),
+  /** `cost / shares`; `null` when the leg holds no shares. */
+  vwap: z.number().nullable(),
+  /** Σ fees the ledger recorded. Rows with no recorded fee are counted below, never as 0. */
+  fees_usdc: z.number().nonnegative(),
+  fills_missing_fees: z.number().int().nonnegative(),
+});
+export type PolyMarketMakerLeg = z.infer<typeof PolyMarketMakerLegSchema>;
+
+export const PolyMarketMakerConditionPairsSchema = z.object({
+  condition_id: z.string().min(1),
+  market_id: z.string().min(1),
+  first_fill: IsoTimestampSchema,
+  last_fill: IsoTimestampSchema,
+  /** Heavier leg first. */
+  legs: z.array(PolyMarketMakerLegSchema),
+  pairs: z.number().nonnegative(),
+  /** VWAP A + VWAP B; `null` until both legs hold shares. */
+  pair_cost: z.number().nullable(),
+  /** `(1 − pair_cost) × 100`; `null` with `pair_cost`. */
+  pair_edge_cents: z.number().nullable(),
+  unmatched_shares: z.number().nonnegative(),
+  /** Unmatched shares at the heavier leg's VWAP. */
+  unmatched_cost: z.number().nonnegative(),
+  /** `unmatched_cost / total_cost`; `null` when nothing was spent. */
+  unmatched_share_of_cost: z.number().nullable(),
+  fees_usdc: z.number().nonnegative(),
+  fills_missing_fees: z.number().int().nonnegative(),
+  /** Σ leg cost, before fees. */
+  total_cost: z.number().nonnegative(),
+});
+export type PolyMarketMakerConditionPairs = z.infer<
+  typeof PolyMarketMakerConditionPairsSchema
+>;
+
+export const PolyMarketMakerPairsSummarySchema = z.object({
+  conditions: z.number().int().nonnegative(),
+  conditions_with_both_legs: z.number().int().nonnegative(),
+  fills: z.number().int().nonnegative(),
+  pairs: z.number().nonnegative(),
+  /**
+   * Upper median of per-condition pair cost (`sorted[floor(n / 2)]`), the
+   * oracle's method. `null` when no condition has both legs.
+   */
+  median_pair_cost: z.number().nullable(),
+  total_cost: z.number().nonnegative(),
+  unmatched_cost: z.number().nonnegative(),
+  unmatched_share_of_cost: z.number().nullable(),
+  fees_usdc: z.number().nonnegative(),
+  fills_missing_fees: z.number().int().nonnegative(),
+});
+export type PolyMarketMakerPairsSummary = z.infer<
+  typeof PolyMarketMakerPairsSummarySchema
+>;
+
+export const PolyAccountMarketMakerPairsResponseSchema = z.object({
+  billing_account_id: z.string().uuid(),
+  algorithm_id: z.literal(POLY_MARKET_MAKER_ALGORITHM_ID),
+  condition_id: z.string().nullable(),
+  since: IsoTimestampSchema.nullable(),
+  until: IsoTimestampSchema.nullable(),
+  limit: z.number().int().positive(),
+  /** Newest first by first fill. */
+  conditions: z.array(PolyMarketMakerConditionPairsSchema),
+  /** Covers the returned conditions only; narrow the window when truncated. */
+  summary: PolyMarketMakerPairsSummarySchema,
+  /** True when more conditions matched than `limit`. */
+  truncated: z.boolean(),
+  /** Named so nobody mistakes the spine for the public Data API. */
+  spine: z.literal("poly_copy_trade_fills"),
+});
+export type PolyAccountMarketMakerPairsResponse = z.infer<
+  typeof PolyAccountMarketMakerPairsResponseSchema
+>;
+
+export const polyAccountMarketMakerPairsOperation = {
+  id: "poly.account.market-maker-pairs.v1",
+  summary:
+    "Two-sided market-maker pair accounting for one authorized account from the order ledger: per condition legs, matched pairs, pair cost, unmatched shares and cost, fees, and a median pair cost",
+  input: PolyAccountMarketMakerPairsQuerySchema,
+  output: PolyAccountMarketMakerPairsResponseSchema,
 } as const;

@@ -37,6 +37,7 @@ export const POLY_ACCOUNT_READ_ROUTE_IDS = [
   "poly.account.portfolio-snapshot",
   "poly.account.target_positions",
   "poly.account.market_deltas",
+  "poly.account.market_maker_pairs",
 ] as const;
 
 const ACCOUNT_READ_REQUIRES = accountCreditsReadContract.requires;

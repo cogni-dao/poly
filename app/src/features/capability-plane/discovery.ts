@@ -94,6 +94,11 @@ const DISCOVERY_NAMES: Record<
     action: "readMarketDeltas",
     endpoint: "marketDeltas",
   },
+  // task.1791071065 — two-sided market-maker pair accounting.
+  "poly.account.market-maker-pairs.v1": {
+    action: "readMarketMakerPairs",
+    endpoint: "marketMakerPairs",
+  },
 };
 
 export type AccountReadDiscoveryAction = {

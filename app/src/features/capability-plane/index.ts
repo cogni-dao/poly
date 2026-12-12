@@ -56,6 +56,8 @@ export {
   copyTradeInvestigationExtra,
   copyTradePnlAccountReadHandler,
   copyTradePnlExtra,
+  marketMakerPairsAccountReadHandler,
+  marketMakerPairsExtra,
 } from "./handlers";
 export {
   classifyTargetPositionsError,
