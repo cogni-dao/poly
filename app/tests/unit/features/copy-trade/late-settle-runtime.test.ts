@@ -11,7 +11,11 @@
  * @internal
  */
 
-import type { OrderIntent, OrderReceipt } from "@cogni/poly-market-provider";
+import type {
+	GetOrderResult,
+	OrderIntent,
+	OrderReceipt,
+} from "@cogni/poly-market-provider";
 import type {
 	ClobBookTop,
 	SportsMoneylineCandidate,
@@ -205,7 +209,7 @@ function venue() {
 			async listOpenOrders() {
 				return openOrders;
 			},
-			async getOrder(orderId: string) {
+			async getOrder(orderId: string): Promise<GetOrderResult> {
 				return {
 					found: {
 						order_id: orderId,
@@ -514,10 +518,12 @@ describe("runLateSettleTick", () => {
 			throw new Error("db down");
 		};
 		const v = venue();
-		const first = await runLateSettleTick(deps(c, ledger, v));
+		const memory = createLateSettleMemory();
+		const first = await runLateSettleTick(deps(c, ledger, v, memory));
 		expect(first.placed).toBe(0);
 		expect(v.placed).toHaveLength(2);
 		expect(v.cancelled).toEqual(["order-1", "order-2"]);
+		expect(memory.orphans.size).toBe(2);
 		// Pending rows keep both slots: a later tick places nothing new.
 		expect(ledger.rows.every((r) => r.status === "pending")).toBe(true);
 		await runLateSettleTick(deps(c, ledger, v));
@@ -527,6 +533,7 @@ describe("runLateSettleTick", () => {
 	it("keeps an orphan whose first cancel failed and retries its cancel on the next tick", async () => {
 		const { c } = client(() => [candidate()]);
 		const ledger = memoryLedger();
+		const markOrderId = ledger.markOrderId;
 		ledger.markOrderId = async () => {
 			throw new Error("db down");
 		};
@@ -542,6 +549,7 @@ describe("runLateSettleTick", () => {
 		expect([...memory.orphans.keys()]).toEqual(["order-1", "order-2"]);
 		expect(v.cancelled).toEqual([]);
 		failCancels = false;
+		ledger.markOrderId = markOrderId;
 		await runLateSettleTick(deps(c, ledger, v, memory));
 		expect(v.cancelled).toEqual(["order-1", "order-2"]);
 		expect(memory.orphans.size).toBe(0);
@@ -745,6 +753,124 @@ describe("runLateSettleTick", () => {
 		}
 	});
 
+	it.each(["placement", "claim", "venue", "ledger", "list"] as const)(
+		"bounds stop despite hung %s and attempts known cancellation",
+		async (hung) => {
+			vi.useFakeTimers();
+			try {
+				const { c } = client(() => [candidate()]);
+				const ledger = memoryLedger();
+				const v = venue();
+				const d = deps(c, ledger, v);
+				let entered = false;
+				let calls = 0;
+				let claims = 0;
+				let resolutions = 0;
+				let writes = 0;
+				let stoppingNow = false;
+				const never = () => {
+					entered = true;
+					return new Promise<never>(() => {});
+				};
+				const place = v.port.placeBuy;
+				v.port.placeBuy = (intent) =>
+					++calls === 2 && hung === "placement" ? never() : place(intent);
+				const claim = ledger.claimPending;
+				ledger.claimPending = (input) =>
+					++claims === 2 && hung === "claim" ? never() : claim(input);
+				const venueFor = d.venueFor;
+				d.venueFor = () =>
+					++resolutions >= 2 && hung === "venue" ? never() : venueFor();
+				const write = ledger.markOrderId;
+				ledger.markOrderId = (input) =>
+					++writes === 2 && hung === "ledger" ? never() : write(input);
+				const list = ledger.listRows;
+				ledger.listRows = (target, limit) =>
+					stoppingNow && hung === "list" ? never() : list(target, limit);
+				const lg = logger();
+				const stop = startLateSettleJob({ ...d, logger: lg as never });
+				for (let i = 0; i < 300; i++) await Promise.resolve();
+				expect(v.placed.length).toBeGreaterThan(0);
+				if (hung !== "list") expect(entered).toBe(true);
+				stoppingNow = true;
+				let returned = false;
+				const stopping = stop().then(() => {
+					returned = true;
+				});
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(returned).toBe(true);
+				await stopping;
+				expect(v.cancelled).toContain("order-1");
+				expect(lg.lines).toContainEqual(
+					expect.objectContaining({ phase: "job_stop", unresolved: true }),
+				);
+				const count = calls;
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(calls).toBe(count);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it.each([
+		"open",
+		"partial",
+		"filled",
+		"canceled",
+		"not_found",
+		"unavailable",
+	] as const)(
+		"retains late receipt until terminal persistence: %s",
+		async (status) => {
+			const { c } = client(() => [candidate()]);
+			const ledger = memoryLedger();
+			const v = venue();
+			const memory = createLateSettleMemory();
+			let stopped = false;
+			const place = v.port.placeBuy;
+			v.port.placeBuy = async (intent) => {
+				stopped = true;
+				return place(intent);
+			};
+			const observed = vi.spyOn(ledger, "markOrderId");
+			v.port.getOrder = async (orderId) => {
+				if (status === "unavailable") throw new Error("venue unavailable");
+				if (status === "not_found") return { status: "not_found" };
+				return {
+					found: {
+						order_id: orderId,
+						client_order_id: "venue-id",
+						status,
+						filled_size_usdc:
+							status === "partial" || status === "filled" ? 2 : 0,
+						submitted_at: new Date(NOW).toISOString(),
+					},
+				};
+			};
+			await runLateSettleTick({
+				...deps(c, ledger, v, memory),
+				stopped: () => stopped,
+			});
+			expect(v.cancelled).toHaveLength(1);
+			expect(memory.orphans.size).toBe(
+				status === "filled" || status === "canceled" ? 0 : 1,
+			);
+			if (status !== "not_found" && status !== "unavailable")
+				expect(observed).toHaveBeenCalledWith(
+					expect.objectContaining({
+						receipt: expect.objectContaining({
+							status,
+							filled_size_usdc:
+								status === "partial" || status === "filled" ? 2 : 0,
+						}),
+					}),
+				);
+			expect(ledger.rows[0]?.status === "canceled").toBe(status === "canceled");
+			expect(v.placed).toHaveLength(1);
+		},
+	);
+
 	it("owns and cancels receipts arriving after the placement timeout", async () => {
 		vi.useFakeTimers();
 		try {
@@ -776,6 +902,40 @@ describe("runLateSettleTick", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("persists known partial fills even when late-receipt confirmation is unavailable", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const memory = createLateSettleMemory();
+		let stopped = false;
+		const place = v.port.placeBuy;
+		v.port.placeBuy = async (intent) => {
+			stopped = true;
+			return {
+				...(await place(intent)),
+				status: "partial",
+				filled_size_usdc: 2,
+			};
+		};
+		v.port.getOrder = async () => ({ status: "not_found" });
+		const observed = vi.spyOn(ledger, "markOrderId");
+		await runLateSettleTick({
+			...deps(c, ledger, v, memory),
+			stopped: () => stopped,
+		});
+		expect(observed).toHaveBeenCalledWith(
+			expect.objectContaining({
+				receipt: expect.objectContaining({
+					status: "partial",
+					filled_size_usdc: 2,
+				}),
+			}),
+		);
+		expect(memory.orphans.size).toBe(1);
+		expect(ledger.rows[0]?.status).not.toBe("canceled");
+		expect(v.placed).toHaveLength(1);
 	});
 
 	it("refuses planning when a ledger page reaches its limit", async () => {

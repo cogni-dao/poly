@@ -5,7 +5,7 @@
  * Module: `@bootstrap/jobs/late-settle.job`
  * Purpose: Leader-only 5 s loop of the `poly.late-settle` trading runtime
  *   (task.1791071063): lane assignment in code, one tick per interval, and a
- *   stop handle that cancels every owned bid.
+ *   bounded stop handle that attempts every known owned bid.
  * Scope: Wiring + cadence only. The tick body is `late-settle/runtime.ts`.
  * Invariants:
  *   - ASSIGNMENT_IN_CODE — a lane runs late-settle only with an entry in
@@ -14,8 +14,8 @@
  *     logs once that it has 0 assignments.
  *   - NO_OVERLAP — an overlapping tick is skipped.
  *   - TICK_IS_SELF_HEALING — escaped errors are logged; the interval continues.
- *   - STOP_CANCELS_EVERYTHING — `stop()` stops the interval, waits for the
- *     running tick, then cancels every owned open bid.
+ *   - STOP_OWNS_CLEANUP — `stop()` blocks dispatch and bounds cancellation
+ *     independently of the tick; unresolved receipts retain cleanup ownership.
  * Side-effects: one timer; IO through the injected ports.
  * Links: https://poly.cognidao.org/knowledge/late-settle-algorithm, task.1791071063
  * @internal
@@ -31,6 +31,7 @@ import {
 	type LateSettleAssignment,
 	type LateSettleTickDeps,
 	runLateSettleTick,
+	withDeadline,
 } from "@/features/copy-trade/late-settle/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
@@ -174,39 +175,55 @@ export function startLateSettleJob(
 			clearInterval(handle);
 			// STOP_WINS — `stopped` blocks new placements; abort the running reads.
 			tickAbort?.abort();
-			// A timed-out placement may still be accepted by the venue. Do not
-			// finish shutdown until its receipt and cleanup have been handled.
-			if (running) await running;
-			const cancelOwned = () =>
+			// Cancellation starts independently of the tick and pending receipts.
+			// Their callbacks retain ownership after this bounded stop returns.
+			const cancellation = withDeadline(
 				cancelAllLateSettleBids({
 					...deps,
 					memory,
 					logger: log,
-				}).catch((err: unknown) => {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
-							phase: "stop_cancel_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"late-settle stop could not cancel owned bids",
-					);
-					return -1;
-				});
-			const firstCancelled = await cancelOwned();
-			await Promise.allSettled([...memory.pendingPlacements]);
-			const finalCancelled = await cancelOwned();
-			const cancelled =
-				firstCancelled < 0 || finalCancelled < 0
-					? -1
-					: firstCancelled + finalCancelled;
+				}),
+				"stop cancellation",
+				50_000,
+			);
+			const settled = await Promise.allSettled([
+				cancellation,
+				withDeadline(running ?? Promise.resolve(), "stop tick", 1_000),
+				withDeadline(
+					Promise.allSettled([...memory.pendingPlacements]),
+					"stop receipts",
+					1_000,
+				),
+			]);
+			const confirmedTerminal =
+				settled[0]?.status === "fulfilled" ? settled[0].value : -1;
+			const unresolved =
+				settled.some((result) => result.status === "rejected") ||
+				memory.orphans.size > 0 ||
+				memory.pendingPlacements.size > 0;
+
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
 					phase: "job_stop",
-					cancelled,
+					confirmed_terminal: confirmedTerminal,
+					unresolved,
+					unresolved_phases: settled.flatMap((result, index) =>
+						result.status === "rejected"
+							? [
+									{
+										phase: ["cancellation", "tick", "receipts"][index],
+										detail: String(result.reason),
+									},
+								]
+							: [],
+					),
+					pending_receipts: memory.pendingPlacements.size,
+					unconfirmed_orders: memory.orphans.size,
 				},
-				"late-settle job stopped",
+				unresolved
+					? "late-settle job stopped with unresolved cleanup"
+					: "late-settle job stopped",
 			);
 		})();
 		return stopping;
