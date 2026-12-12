@@ -177,11 +177,11 @@ function harness(options: {
 	const logger = {
 		debug: () => {},
 		info: (obj: Record<string, unknown>) =>
-			lines.push({ level: "info", ...obj }),
+			lines.push({ ...obj, logLevel: "info" }),
 		warn: (obj: Record<string, unknown>) =>
-			lines.push({ level: "warn", ...obj }),
+			lines.push({ ...obj, logLevel: "warn" }),
 		error: (obj: Record<string, unknown>) =>
-			lines.push({ level: "error", ...obj }),
+			lines.push({ ...obj, logLevel: "error" }),
 		child() {
 			return logger;
 		},
@@ -364,6 +364,19 @@ describe("quote session", () => {
 		expect(latency).toMatchObject({ latency_ms: 40, rests: true, token_id: A });
 	});
 
+	it("never logs a top-level `level` field (pino's level), so failures stay filterable", async () => {
+		const h = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			failCancel: new Set(),
+		});
+		await h.session.idle();
+		const sample = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(sample).toMatchObject({ quote_level: 0 });
+		for (const line of h.lines) expect(line).not.toHaveProperty("level");
+	});
+
 	it("reports per-stage spans on every latency sample, timed to the venue ack", async () => {
 		const h = harness({
 			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
@@ -445,7 +458,7 @@ describe("quote session", () => {
 			expect(
 				h.lines.some(
 					(line) =>
-						line.phase === "receipt_write_failed" && line.level === "error",
+						line.phase === "receipt_write_failed" && line.logLevel === "error",
 				),
 			).toBe(true);
 		});
