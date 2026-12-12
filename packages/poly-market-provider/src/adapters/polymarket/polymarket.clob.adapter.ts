@@ -1212,7 +1212,10 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			// no-order: surface it as a `ClobRejectionError` so callers (e.g.
 			// Position-gap's `knownNoOrder`) skip cleanly instead of halting.
 			const takerRefused =
-				details.error_code === POLY_CLOB_ERROR_CODES.takerRefused;
+				details.error_code === POLY_CLOB_ERROR_CODES.takerRefused &&
+				details.http_status !== undefined &&
+				details.http_status >= 400 &&
+				details.http_status < 500;
 			// bug.5129: a tick/price rejection may mean the cached tick moved.
 			if (details.error_code === POLY_CLOB_ERROR_CODES.invalidPriceOrTick) {
 				this.dropTokenMeta(tokenId);
@@ -2083,6 +2086,14 @@ export interface ClobFailureDetails {
 	error_text?: string;
 }
 
+/** A POST may have succeeded; only reconciliation can release its reservation. */
+class ClobSubmissionUnknownError extends Error {
+	constructor() {
+		super("CLOB submission outcome unknown: response missing order identity");
+		this.name = "ClobSubmissionUnknownError";
+	}
+}
+
 export class ClobRejectionError extends Error {
 	readonly details: ClobFailureDetails;
 	constructor(message: string, details: ClobFailureDetails) {
@@ -2310,12 +2321,14 @@ export function mapOrderResponseToReceipt(
 	response: unknown,
 	intent: OrderIntent,
 ): OrderReceipt {
-	const r = response as ClobOrderResponseLike;
+	const r = (
+		response && typeof response === "object" ? response : {}
+	) as ClobOrderResponseLike;
 	const placedOrderId = extractClobPlacedOrderId(response);
 	// B2 — Polymarket returns `{success: false, errorMsg, orderID: "..."}` for
 	// rejections (orderID can be populated even when the order was not accepted).
 	// Treat an explicit `success === false` as a hard failure regardless of orderID.
-	if (r.success === false || !placedOrderId) {
+	if (r.success === false) {
 		const details = classifyClobFailure(response);
 		throw new ClobRejectionError(
 			// RAW_TEXT_RIDES_THE_MESSAGE (bug.5256) — `error_text` is appended to the
@@ -2329,6 +2342,8 @@ export function mapOrderResponseToReceipt(
 			details,
 		);
 	}
+
+	if (!placedOrderId) throw new ClobSubmissionUnknownError();
 
 	const rawStatus = r.status ?? "pending";
 	const status = normalizePolymarketStatus(rawStatus);

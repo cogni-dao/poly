@@ -185,6 +185,12 @@ export interface LateSettleMemory {
 	readonly ownedOrders: Map<string, OrphanOrder>;
 	/** Submissions remain owned until the underlying venue promise settles. */
 	readonly pendingPlacements: Set<Promise<void>>;
+	/** A timed-out insert may still commit. Block new plans until it settles. */
+	readonly pendingClaims: Set<Promise<void>>;
+	/** In-flight row writes must settle before terminal cleanup can supersede them. */
+	readonly pendingLedgerWrites: Map<string, Promise<void>>;
+	/** One retained cleanup continuation per row with an unresolved write. */
+	readonly pendingWriteCleanup: Set<string>;
 	/** Ambiguous pending rows already logged as unmatched (log once). */
 	readonly unmatchedPending: Set<string>;
 	/** eventId → when the trigger page first showed it ended (ms epoch). */
@@ -248,17 +254,23 @@ export async function withDeadline<T>(
 	call: Promise<T>,
 	label: string,
 	ms: number = VENUE_CALL_DEADLINE_MS,
+	signal?: AbortSignal,
 ): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
 	try {
 		return await Promise.race([
 			call,
 			new Promise<never>((_, reject) => {
+				onAbort = () => reject(new VenueDeadlineError(label));
+				if (signal?.aborted) onAbort();
+				else signal?.addEventListener("abort", onAbort, { once: true });
 				timer = setTimeout(() => reject(new VenueDeadlineError(label)), ms);
 			}),
 		]);
 	} finally {
 		if (timer) clearTimeout(timer);
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -271,6 +283,9 @@ export function createLateSettleMemory(): LateSettleMemory {
 		orphans: new Map(),
 		ownedOrders: new Map(),
 		pendingPlacements: new Set(),
+		pendingClaims: new Set(),
+		pendingLedgerWrites: new Map(),
+		pendingWriteCleanup: new Set(),
 		unmatchedPending: new Set(),
 		firstSeenEndedMs: new Map(),
 		cancelLogged: new Set(),
@@ -523,17 +538,103 @@ function knownNoOrder(err: unknown): boolean {
 	const name = err.name;
 	return (
 		name === "ClobRejectionError" ||
-		name === "PolyTradeExecutorError" ||
-		/insufficient|below market floor|invalid price|not_authorized|cap_exceeded|no_active_grant|post.?only|cross/i.test(
-			err.message,
-		)
+		(name === "PolyTradeExecutorError" &&
+			(err as Error & { code?: string }).code === "not_authorized")
 	);
+}
+
+/** Never let a delayed receipt overwrite a later terminal write. A timeout
+ * ends this continuation; the underlying write remains owned until it settles.
+ * Cleanup retries after it, rather than queueing stale writes in the background.
+ */
+async function persistOrderWrite(
+	deps: { memory?: LateSettleMemory },
+	clientOrderId: string,
+	write: () => Promise<void>,
+): Promise<void> {
+	const writes = deps.memory?.pendingLedgerWrites;
+	let previous = writes?.get(clientOrderId);
+	while (previous) {
+		await withDeadline(previous, "prior ledger write");
+		previous = writes?.get(clientOrderId);
+	}
+	const pending = write();
+	writes?.set(clientOrderId, pending);
+	// Observe both outcomes without creating an unhandled rejected promise.
+	void pending.then(
+		() => {
+			if (writes?.get(clientOrderId) === pending) writes.delete(clientOrderId);
+		},
+		() => {
+			if (writes?.get(clientOrderId) === pending) writes.delete(clientOrderId);
+		},
+	);
+	await withDeadline(pending, "ledger write");
 }
 
 /** One trading tick for one assignment. Throws only on an unreadable ledger. */
 export async function runLateSettleTick(
 	deps: LateSettleTickDeps,
 ): Promise<LateSettleTickResult> {
+	// Bound the await at each port. A late dependency completion has no
+	// continuation into a later dispatch. Cleanup keeps its independent budget.
+	if (deps.stopped?.() || deps.signal?.aborted)
+		return {
+			placed: 0,
+			refused: 0,
+			cancelled: 0,
+			fillsObserved: 0,
+			plan: null,
+		};
+	const original = deps;
+	const tickCall = <T>(call: () => Promise<T>, label: string): Promise<T> => {
+		if (original.signal?.aborted || original.stopped?.())
+			return Promise.reject(new VenueDeadlineError(label));
+		return withDeadline(call(), label, VENUE_CALL_DEADLINE_MS, original.signal);
+	};
+	deps = {
+		...original,
+		client: {
+			listMoneylineEvents: (p) =>
+				tickCall(
+					() => original.client.listMoneylineEvents(p),
+					"listMoneylineEvents",
+				),
+			readSportsEvents: (p) =>
+				tickCall(() => original.client.readSportsEvents(p), "readSportsEvents"),
+			getBookTop: (...args) =>
+				tickCall(() => original.client.getBookTop(...args), "getBookTop"),
+		},
+		venueFor: (mode) => tickCall(() => original.venueFor(mode), "venueFor"),
+		ledger: {
+			listRows: (...args) =>
+				tickCall(() => original.ledger.listRows(...args), "listRows"),
+			claimPending: (input) => {
+				// Own the underlying claim, not just its bounded wait. An
+				// unknown insert cannot be treated as available capacity.
+				let owned: Promise<void>;
+				const claim = original.ledger.claimPending(input);
+				owned = claim
+					.then(
+						() => undefined,
+						() => undefined,
+					)
+					.finally(() => original.memory.pendingClaims.delete(owned));
+				original.memory.pendingClaims.add(owned);
+				return withDeadline(
+					claim,
+					"claimPending",
+					VENUE_CALL_DEADLINE_MS,
+					original.signal,
+				);
+			},
+			markOrderId: (p) => original.ledger.markOrderId(p),
+			markError: (p) => original.ledger.markError(p),
+			markCanceled: (p) => original.ledger.markCanceled(p),
+			recordDecision: (p) =>
+				withDeadline(original.ledger.recordDecision(p), "recordDecision"),
+		},
+	};
 	const { assignment, now, memory } = deps;
 	const started = now();
 	const log = deps.logger.child({
@@ -762,6 +863,11 @@ export async function runLateSettleTick(
 		const outcome = await cancelOwnedBid(deps, bid, reason, log);
 		if (outcome) cancelled += 1;
 	}
+
+	// An unresolved insert owns unknown capacity. Continue observing and
+	// canceling existing bids above, but never allocate against that capacity.
+	if (memory.pendingClaims.size > 0)
+		throw new Error("late-settle claim unresolved; planning refused");
 
 	// Plan only on new finals with an unplaced level inside the age window.
 	const placedFor = (conditionId: string) =>
@@ -1068,7 +1174,7 @@ async function placeLevel(
 		input_snapshot: evaluation.inputSnapshot,
 	};
 	// STOP_WINS — a tick that outlives stop() or its deadline places nothing.
-	if (deps.stopped?.()) return "refused";
+	if (deps.stopped?.() || deps.signal?.aborted) return "refused";
 	let mode: LedgerMode;
 	try {
 		const claim = await deps.ledger.claimPending({
@@ -1099,10 +1205,38 @@ async function placeLevel(
 		return "refused";
 	}
 	try {
+		// A planned decision is not a completed placement. Its immutable run
+		// facts must be durable before any venue dispatch can start.
+		await withDeadline(
+			deps.ledger.recordDecision({
+				...decisionBase,
+				outcome: "skipped",
+				reason: "planned",
+				receipt: null,
+				mode_override: mode,
+			}),
+			"planned decision",
+			VENUE_CALL_DEADLINE_MS,
+			deps.signal,
+		);
+	} catch (err) {
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+				...common,
+				reason: "decision_write_failed",
+				detail: errorDetail(err),
+			},
+			"late-settle decision not durable; no dispatch",
+		);
+		return "refused";
+	}
+	try {
 		const venue = await deps.venueFor(mode);
 		const dispatchNow = deps.now();
 		if (
 			deps.stopped?.() ||
+			deps.signal?.aborted ||
 			bookObservedAtMs === null ||
 			!Number.isFinite(bookObservedAtMs) ||
 			deps.stopSignal?.aborted ||
@@ -1117,9 +1251,12 @@ async function placeLevel(
 			dispatchNow - fact.publishedAtMs > assignment.config.maxFinalAgeSec * 1000
 		) {
 			// No venue call happened: the row is a known non-order.
-			await deps.ledger
-				.markError({ client_order_id: clientOrderId, error: "tick_aborted" })
-				.catch(() => undefined);
+			await persistOrderWrite(deps, clientOrderId, () =>
+				deps.ledger.markError({
+					client_order_id: clientOrderId,
+					error: "tick_aborted",
+				}),
+			).catch(() => undefined);
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
@@ -1211,12 +1348,11 @@ async function placeLevel(
 			return "refused";
 		}
 		try {
-			await withDeadline(
+			await persistOrderWrite(deps, clientOrderId, () =>
 				deps.ledger.markOrderId({
 					client_order_id: clientOrderId,
 					receipt,
 				}),
-				"markOrderId",
 			);
 		} catch (writeErr: unknown) {
 			// The slot stays reserved even if terminal persistence also fails.
@@ -1298,9 +1434,12 @@ async function placeLevel(
 				`late-settle ${step} failed after a venue refusal`,
 			);
 		if (noOrder) {
-			await deps.ledger
-				.markError({ client_order_id: clientOrderId, error: detail })
-				.catch(logWriteFailure("mark_error"));
+			await persistOrderWrite(deps, clientOrderId, () =>
+				deps.ledger.markError({
+					client_order_id: clientOrderId,
+					error: detail,
+				}),
+			).catch(logWriteFailure("mark_error"));
 		} else {
 			// Ambiguous (timeout or unknown venue error): the row stays pending,
 			// the slot stays blocked, exposure is bounded by this level's size.
@@ -1368,7 +1507,7 @@ export async function reconcileAmbiguousPlacements(
 		const price = numAttr(row, "limit_price");
 		if (!id || !tokenId || price === null) continue;
 		try {
-			const venue = await deps.venueFor(row.mode);
+			const venue = await withDeadline(deps.venueFor(row.mode), "venueFor");
 			let open = openByMode.get(row.mode);
 			if (!open) {
 				open = await withDeadline(venue.listOpenOrders(), "listOpenOrders");
@@ -1413,10 +1552,12 @@ export async function reconcileAmbiguousPlacements(
 							filled_size_usdc: 0,
 							submitted_at: new Date(deps.now()).toISOString(),
 						};
-			await deps.ledger.markOrderId({
-				client_order_id: row.client_order_id,
-				receipt,
-			});
+			await persistOrderWrite(deps, row.client_order_id, () =>
+				deps.ledger.markOrderId({
+					client_order_id: row.client_order_id,
+					receipt,
+				}),
+			);
 			known.add(match.orderId);
 			attached += 1;
 			deps.memory.unmatchedPending.delete(row.client_order_id);
@@ -1480,15 +1621,15 @@ async function cancelOrphan(
 	try {
 		// Dispatch cancel before a receipt write can stall. Preserve known fills
 		// even when the subsequent authoritative lookup is unavailable.
+		const receipt = orphan.receipt;
 		const [cancel] = await Promise.allSettled([
 			withDeadline(venue.cancelOrder(orphan.orderId), "cancelOrder"),
-			orphan.receipt
-				? withDeadline(
+			receipt
+				? persistOrderWrite(deps, orphan.clientOrderId, () =>
 						deps.ledger.markOrderId({
 							client_order_id: orphan.clientOrderId,
-							receipt: orphan.receipt,
+							receipt,
 						}),
-						"receipt persistence",
 					)
 				: Promise.resolve(),
 		]);
@@ -1498,22 +1639,20 @@ async function cancelOrphan(
 			"getOrder",
 		);
 		if (!("found" in after)) throw new Error("cancel unconfirmed: not_found");
-		await withDeadline(
+		await persistOrderWrite(deps, orphan.clientOrderId, () =>
 			deps.ledger.markOrderId({
 				client_order_id: orphan.clientOrderId,
 				receipt: after.found,
 			}),
-			"markOrderId",
 		);
 		if (after.found.status !== "canceled" && after.found.status !== "filled")
 			throw new Error(`cancel unconfirmed: ${after.found.status}`);
 		if (after.found.status === "canceled")
-			await withDeadline(
+			await persistOrderWrite(deps, orphan.clientOrderId, () =>
 				deps.ledger.markCanceled({
 					client_order_id: orphan.clientOrderId,
 					reason: "ineligible",
 				}),
-				"markCanceled",
 			);
 		deps.memory.orphans.delete(orphan.orderId);
 		deps.memory.ownedOrders.delete(orphan.orderId);
@@ -1529,6 +1668,30 @@ async function cancelOrphan(
 		);
 		return true;
 	} catch (cancelErr: unknown) {
+		// A stopped job has no next tick. Retain one continuation so a late
+		// write is followed by authoritative terminal cleanup, never a stale
+		// receipt left as the final ledger state.
+		const pending = deps.memory.pendingLedgerWrites.get(orphan.clientOrderId);
+		if (pending && !deps.memory.pendingWriteCleanup.has(orphan.clientOrderId)) {
+			deps.memory.pendingWriteCleanup.add(orphan.clientOrderId);
+			const retry = async () => {
+				deps.memory.pendingWriteCleanup.delete(orphan.clientOrderId);
+				if (deps.memory.orphans.has(orphan.orderId))
+					await cancelOrphan(
+						deps,
+						venue,
+						orphan,
+						common,
+						"late ledger write",
+						log,
+					);
+			};
+			let cleanup: Promise<void>;
+			cleanup = pending
+				.then(retry, retry)
+				.finally(() => deps.memory.pendingPlacements.delete(cleanup));
+			deps.memory.pendingPlacements.add(cleanup);
+		}
 		log.error(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
@@ -1587,16 +1750,18 @@ export async function cancelOwnedBid(
 	const orderId = bid.row.order_id;
 	if (!orderId) return false;
 	try {
-		const venue = await deps.venueFor(bid.row.mode);
+		const venue = await withDeadline(deps.venueFor(bid.row.mode), "venueFor");
 		await withDeadline(venue.cancelOrder(orderId), "cancelOrder");
 		const after = await withDeadline(venue.getOrder(orderId), "getOrder");
 		// J5: the venue's view (status, filled size) lands in the ledger even when
 		// the order reconciler is not running.
 		if ("found" in after) {
-			await deps.ledger.markOrderId({
-				client_order_id: bid.row.client_order_id,
-				receipt: after.found,
-			});
+			await persistOrderWrite(deps, bid.row.client_order_id, () =>
+				deps.ledger.markOrderId({
+					client_order_id: bid.row.client_order_id,
+					receipt: after.found,
+				}),
+			);
 		}
 		if ("found" in after && after.found.status === "filled") {
 			log.info(
@@ -1639,10 +1804,12 @@ export async function cancelOwnedBid(
 			);
 			return false;
 		}
-		await deps.ledger.markCanceled({
-			client_order_id: bid.row.client_order_id,
-			reason: "ineligible",
-		});
+		await persistOrderWrite(deps, bid.row.client_order_id, () =>
+			deps.ledger.markCanceled({
+				client_order_id: bid.row.client_order_id,
+				reason: "ineligible",
+			}),
+		);
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
@@ -1732,18 +1899,20 @@ async function settleVenueClosed(
 	if (shares > 1e-9) {
 		const full = intendedShares > 0 && shares >= intendedShares - 1e-6;
 		const usdc = Number(fill.usdc.toFixed(6));
-		await deps.ledger.markOrderId({
-			client_order_id: coid,
-			receipt: {
-				order_id: orderId,
+		await persistOrderWrite(deps, coid, () =>
+			deps.ledger.markOrderId({
 				client_order_id: coid,
-				status: full ? "filled" : "partial",
-				filled_size_usdc: usdc,
-				fill_price: usdc / shares,
-				total_shares: shares,
-				submitted_at: bid.row.created_at.toISOString(),
-			},
-		});
+				receipt: {
+					order_id: orderId,
+					client_order_id: coid,
+					status: full ? "filled" : "partial",
+					filled_size_usdc: usdc,
+					fill_price: usdc / shares,
+					total_shares: shares,
+					submitted_at: bid.row.created_at.toISOString(),
+				},
+			}),
+		);
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_LATE_SETTLE_FILLED,
@@ -1800,7 +1969,11 @@ export async function cancelAllLateSettleBids(
 					),
 					"listRows",
 				);
-				if (rows.length >= ROW_LIST_LIMIT) unreadable = true;
+				if (
+					rows.length >= ROW_LIST_LIMIT ||
+					rows.some((row) => row.status === "pending" && !row.order_id)
+				)
+					unreadable = true;
 				for (const bid of summarizeLateSettleRows(rows).openBids) {
 					if (bid.row.order_id)
 						attempt({

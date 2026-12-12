@@ -203,7 +203,9 @@ export function startLateSettleJob(
 			const unresolved =
 				settled.some((result) => result.status === "rejected") ||
 				memory.orphans.size > 0 ||
-				memory.pendingPlacements.size > 0;
+				memory.pendingPlacements.size > 0 ||
+				memory.pendingClaims.size > 0 ||
+				memory.pendingLedgerWrites.size > 0;
 
 			log.info(
 				{
@@ -222,6 +224,8 @@ export function startLateSettleJob(
 							: [],
 					),
 					pending_receipts: memory.pendingPlacements.size,
+					pending_claims: memory.pendingClaims.size,
+					pending_ledger_writes: memory.pendingLedgerWrites.size,
 					unconfirmed_orders: memory.orphans.size,
 				},
 				unresolved

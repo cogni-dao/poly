@@ -36,6 +36,7 @@ import {
 	createLateSettleMemory,
 	type LateSettleLedgerPort,
 	type LateSettleTriggerClient,
+	rowCommittedUsdc,
 	runLateSettleTick,
 } from "@/features/copy-trade/late-settle/runtime";
 import type { LedgerRow } from "@/features/trading";
@@ -1158,24 +1159,45 @@ describe("native dispatch fence", () => {
 		"fresh",
 		"unguarded",
 		"bad_post_only",
+		"missing_id",
+		"null_response",
+		"malformed_response",
+		"transport_unknown",
+		"explicit_refusal",
 	])("handles %s without a real request", async (scenario) => {
 		vi.useFakeTimers();
 		vi.setSystemTime(NOW);
 		try {
 			const stop = new AbortController();
-			const fetchImpl = vi.fn(
-				async () =>
-					new Response(
+			const fetchImpl = vi.fn(async () => {
+				if (scenario === "transport_unknown")
+					throw new Error("post-only connection lost after POST");
+				if (scenario === "malformed_response")
+					return new Response("broken JSON", { status: 200 });
+				if (scenario === "missing_id")
+					return new Response("{}", { status: 200 });
+				if (scenario === "null_response")
+					return new Response("null", { status: 200 });
+				if (scenario === "explicit_refusal")
+					return new Response(
 						JSON.stringify({
-							success: true,
-							orderID: "fake",
-							status: "live",
-							makingAmount: "0",
-							takingAmount: "0",
+							success: false,
+							orderID: "rejected-id",
+							errorMsg: "post only would cross",
 						}),
 						{ status: 200 },
-					),
-			);
+					);
+				return new Response(
+					JSON.stringify({
+						success: true,
+						orderID: "fake",
+						status: "live",
+						makingAmount: "0",
+						takingAmount: "0",
+					}),
+					{ status: 200 },
+				);
+			});
 			const signed = {
 				builder: "0x00",
 				expiration: 0,
@@ -1193,7 +1215,7 @@ describe("native dispatch fence", () => {
 				orderType: "GTC",
 				postOnly: true,
 			};
-			const client = {
+			const signingClient = {
 				account: { signer: "0xsigner" },
 				createLimitOrder: vi.fn(async () => {
 					if (scenario === "signing") vi.setSystemTime(NOW + 1001);
@@ -1215,7 +1237,7 @@ describe("native dispatch fence", () => {
 				signer: {} as never,
 				funderAddress: "0x123" as never,
 				creds: { key: "fake", secret: "ZmFrZQ==", passphrase: "fake" },
-				v2OrderClient: client as never,
+				v2OrderClient: signingClient as never,
 				fetchImpl: fetchImpl as never,
 			});
 			const metadata = {
@@ -1257,10 +1279,67 @@ describe("native dispatch fence", () => {
 			) {
 				await expect(adapter.placeOrder(intent as never)).rejects.toThrow();
 				expect(fetchImpl).not.toHaveBeenCalled();
+			} else if (
+				[
+					"missing_id",
+					"null_response",
+					"malformed_response",
+					"transport_unknown",
+					"explicit_refusal",
+				].includes(scenario)
+			) {
+				const error = await adapter
+					.placeOrder(intent as never)
+					.catch((err: Error) => err);
+				expect(error).toBeInstanceOf(Error);
+				expect((error as Error).name).toBe(
+					scenario === "explicit_refusal"
+						? "ClobRejectionError"
+						: scenario === "missing_id" || scenario === "null_response"
+							? "ClobSubmissionUnknownError"
+							: scenario === "malformed_response"
+								? "SyntaxError"
+								: "Error",
+				);
+				expect(fetchImpl).toHaveBeenCalledTimes(1);
+				const { c } = client(() => [candidate()]);
+				const ledger = memoryLedger();
+				const v = venue();
+				v.port.placeBuy = async () => {
+					throw error;
+				};
+				const d = deps(c, ledger, v);
+				await runLateSettleTick(d);
+				expect(ledger.rows).toHaveLength(2);
+				expect(
+					ledger.rows.every(
+						(row) =>
+							row.status ===
+							(scenario === "explicit_refusal" ? "error" : "pending"),
+					),
+				).toBe(true);
+				const reserved = ledger.rows.reduce(
+					(sum, row) => sum + rowCommittedUsdc(row),
+					0,
+				);
+				if (scenario === "explicit_refusal") expect(reserved).toBe(0);
+				else expect(reserved).toBeGreaterThan(9);
+				if (scenario !== "explicit_refusal") {
+					v.openOrders.push({
+						orderId: "reconciled",
+						tokenId: "111",
+						side: "BUY",
+						price: 0.99,
+					});
+					await runLateSettleTick(d);
+					expect(ledger.rows.some((row) => row.order_id === "reconciled")).toBe(
+						true,
+					);
+				}
 			} else {
 				await adapter.placeOrder(intent as never);
 				expect(fetchImpl).toHaveBeenCalledTimes(scenario === "fresh" ? 1 : 0);
-				expect(client.placeLimitOrder).toHaveBeenCalledTimes(
+				expect(signingClient.placeLimitOrder).toHaveBeenCalledTimes(
 					scenario === "unguarded" ? 1 : 0,
 				);
 				if (scenario === "fresh") {
@@ -1307,4 +1386,165 @@ describe("native dispatch fence", () => {
 			vi.useRealTimers();
 		}
 	});
+});
+
+describe("causal lifecycle fences", () => {
+	it("durably records replay plan and pending intent before dispatch", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const facts = new Set<string>();
+		const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+		ledger.recordDecision = async (input) => {
+			records.push(input);
+			if (input.reason === "planned") {
+				expect(input.outcome).toBe("skipped");
+				expect(input.receipt).toBeNull();
+				expect(input.intent?.run_facts).toBeDefined();
+				expect(input.input_snapshot).toBeDefined();
+				facts.add(input.fill_id);
+			}
+		};
+		const original = v.port.placeBuy;
+		v.port.placeBuy = async (intent) => {
+			const row = ledger.rows.find(
+				(row) => row.client_order_id === intent.client_order_id,
+			);
+			expect(row?.status).toBe("pending");
+			expect(facts.has(row?.fill_id ?? "")).toBe(true);
+			expect(
+				records.filter(
+					(record) =>
+						record.fill_id === row?.fill_id && record.outcome === "placed",
+				),
+			).toHaveLength(0);
+			return original(intent);
+		};
+		expect((await runLateSettleTick(deps(c, ledger, v))).placed).toBe(2);
+		expect(
+			records.filter((record) => record.outcome === "placed"),
+		).toHaveLength(2);
+	});
+
+	it("refuses every POST when immutable decision persistence fails", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		ledger.recordDecision = async () => {
+			throw new Error("write unavailable");
+		};
+		await runLateSettleTick(deps(c, ledger, v));
+		expect(v.placed).toHaveLength(0);
+	});
+
+	it.each(["claim", "venue", "decision"])(
+		"fences late %s completion after its wait expired",
+		async (phase) => {
+			vi.useFakeTimers();
+			try {
+				const { c } = client(() => [candidate()]);
+				const ledger = memoryLedger();
+				const v = venue();
+				const d = deps(c, ledger, v);
+				let release = () => {};
+				const gate = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				if (phase === "claim") {
+					const original = ledger.claimPending;
+					ledger.claimPending = async (input) => {
+						await gate;
+						return original(input);
+					};
+				} else if (phase === "venue")
+					d.venueFor = async () => {
+						await gate;
+						return v.port;
+					};
+				else
+					ledger.recordDecision = async () => {
+						await gate;
+					};
+				let finished = false;
+				const tick = runLateSettleTick(d).finally(() => {
+					finished = true;
+				});
+				await vi.advanceTimersByTimeAsync(10_001);
+				expect(finished).toBe(true);
+				await tick;
+				if (phase === "claim") {
+					expect(d.memory.pendingClaims.size).toBe(2);
+					await expect(runLateSettleTick(d)).rejects.toThrow(
+						"claim unresolved",
+					);
+				}
+				release();
+				await vi.advanceTimersByTimeAsync(1);
+				expect(d.memory.pendingClaims.size).toBe(0);
+				await runLateSettleTick(d);
+				expect(v.placed).toHaveLength(0);
+				expect(ledger.rows.every((row) => row.status === "pending")).toBe(true);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it("native job recovers after a permanently pending ledger read", async () => {
+		vi.useFakeTimers();
+		try {
+			const { c } = client(() => [candidate()]);
+			const ledger = memoryLedger();
+			const original = ledger.listRows;
+			let hung = true;
+			ledger.listRows = async (...args) =>
+				hung ? new Promise(() => {}) : original(...args);
+			const v = venue();
+			const stop = startLateSettleJob(deps(c, ledger, v));
+			await vi.advanceTimersByTimeAsync(20_001);
+			expect(v.placed).toHaveLength(0);
+			hung = false;
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(v.placed).toHaveLength(2);
+			await stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
+it("retains cleanup ownership until a late receipt write cannot overwrite terminal state", async () => {
+	vi.useFakeTimers();
+	try {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const d = deps(c, ledger, v);
+		d.assignment = {
+			...assignment,
+			config: { ...assignment.config, levels: [0.99] },
+		};
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const original = ledger.markOrderId;
+		let writes = 0;
+		ledger.markOrderId = async (p) => {
+			if (++writes === 1) await gate;
+			await original(p);
+		};
+		const tick = runLateSettleTick(d);
+		await vi.advanceTimersByTimeAsync(31_000);
+		await tick;
+		expect(d.memory.orphans.size).toBe(1);
+		release();
+		await vi.advanceTimersByTimeAsync(1);
+		await Promise.all([...d.memory.pendingPlacements]);
+		expect(ledger.rows[0]?.status).toBe("canceled");
+		expect(d.memory.orphans.size).toBe(0);
+		expect(v.placed).toHaveLength(1);
+	} finally {
+		vi.useRealTimers();
+	}
 });
