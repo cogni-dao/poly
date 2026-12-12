@@ -79,12 +79,14 @@ export {
   type QuoteDecisionInput,
   type QuoteOrderIntent,
   type QuoteSessionDeps,
+  type QuoteSessionFill,
   type QuoteSessionHandle,
   type QuoteSessionOrder,
   type QuoteSessionState,
   type QuoteTrigger,
   type QuoteVenuePort,
   startQuoteSession,
+  withSessionFills,
 } from "./quote-session";
 export {
   type ClassifyPositionActionabilityParams,

@@ -22,7 +22,7 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 
-import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/copy-trade/market-maker/plan";
+import type { MarketMakerConfig } from "@/features/copy-trade/market-maker/plan";
 import {
 	type MarketMakerFactsFeedHandle,
 	type MarketMakerGameMarket,
@@ -40,10 +40,13 @@ export type MarketMakerMarketSelector =
 export interface ResolvedMarketMakerLane {
 	readonly lane: string;
 	readonly billingAccountId: string;
+	/** The venue the account must resolve to; the boot refuses a mismatch. */
+	readonly venue: "paper" | "live";
 	readonly market: MarketMakerMarketSelector;
+	readonly config: MarketMakerConfig;
 }
 
-/** A resolved lane plus the tenant user read from the paper connection row. */
+/** A resolved lane plus the tenant user read from its active connection row. */
 export interface MarketMakerTenantLane extends ResolvedMarketMakerLane {
 	readonly createdByUserId: string;
 }
@@ -66,7 +69,7 @@ export function marketMakerAssignment(
 		createdByUserId: lane.createdByUserId,
 		conditionId,
 		tokens,
-		config: DEFAULT_MARKET_MAKER_CONFIG,
+		config: lane.config,
 	};
 }
 

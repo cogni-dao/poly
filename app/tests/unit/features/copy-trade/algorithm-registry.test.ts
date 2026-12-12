@@ -3,6 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import type { Fill, TargetBookSnapshotV1 } from "@cogni/poly-market-provider";
+import { PolyAlgorithmIdSchema } from "@cogni/poly-node-contracts";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -13,7 +14,12 @@ import {
 	POLY_ALGORITHM_IDS,
 	type PolyAlgorithmId,
 } from "@/features/copy-trade/algorithm-registry";
-import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/copy-trade/market-maker/plan";
+import {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	type MarketMakerInput,
+	planTwoSidedQuotes,
+} from "@/features/copy-trade/market-maker/plan";
+import { marketMakerDecisionDetail } from "@/features/copy-trade/market-maker-runtime";
 import type { PositionGapBookInputV1 } from "@/features/copy-trade/position-gap-v3/model";
 
 const TARGET = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
@@ -494,5 +500,78 @@ describe("Poly AlgorithmDefinition conformance", () => {
 			reason: "invalid_input",
 			orders: [],
 		});
+	});
+});
+
+describe("account read contract lists the families that write decision rows", () => {
+	it("projects maker rows with their algorithm id, not as legacy (task.1791071054)", () => {
+		expect(PolyAlgorithmIdSchema.options).toEqual([
+			"poly.copy-mirror.min-bet",
+			"poly.copy-mirror.target-percentile",
+			"poly.copy-mirror.target-percentile-scaled",
+			"poly.copy-mirror.fill-exact",
+			"poly.copy-mirror.position-gap",
+			"poly.market-maker.two-sided",
+		]);
+		for (const id of PolyAlgorithmIdSchema.options) {
+			expect(POLY_ALGORITHM_IDS).toContain(id);
+		}
+	});
+});
+
+describe("market-maker decision detail names the stale fact (task.1791071054)", () => {
+	const NOW_MS = Date.parse("2026-12-12T01:23:53.000Z");
+	const tokenFacts = (tokenId: string, bookAgeMs: number) => ({
+		tokenId,
+		outcome: tokenId,
+		book: {
+			bestBid: 0.47,
+			bestBidShares: 100,
+			bestAsk: 0.49,
+			bestAskShares: 100,
+			observedAtMs: NOW_MS - bookAgeMs,
+		},
+		metadata: {
+			tickSize: 0.01,
+			minOrderShares: 5,
+			minOrderUsdc: null,
+			feeRateBps: 0,
+			negRisk: false,
+			acceptingOrders: true,
+			observedAtMs: NOW_MS - 30_000,
+		},
+	});
+	const makerInput = (bookAgesMs: [number, number]): MarketMakerInput => ({
+		nowMs: NOW_MS,
+		conditionId: "0xc0ffee",
+		tokens: [
+			tokenFacts("1001", bookAgesMs[0]),
+			tokenFacts("1002", bookAgesMs[1]),
+		],
+		game: {
+			startedAtMs: NOW_MS - 10 * 60_000,
+			ended: false,
+			period: "Q1",
+			observedAtMs: NOW_MS - 2_000,
+		},
+		account: { holdings: [], foreignExposure: [], observedAtMs: NOW_MS - 3_000 },
+		ownOrders: [],
+	});
+
+	it("adds each token's book age and the limit to a stale_facts detail", () => {
+		const input = makerInput([1_100, 6_100]);
+		const plan = planTwoSidedQuotes(input, DEFAULT_MARKET_MAKER_CONFIG);
+		expect(plan).toMatchObject({ reason: "stale_facts", detail: "book" });
+		expect(marketMakerDecisionDetail(input, plan)).toBe(
+			"book age_ms=1100/6100 stale_after_ms=5000",
+		);
+	});
+
+	it("passes any other detail through unchanged", () => {
+		const input = makerInput([200, 200]);
+		const plan = planTwoSidedQuotes(input, DEFAULT_MARKET_MAKER_CONFIG);
+		expect(plan.reason).not.toBe("stale_facts");
+		expect(marketMakerDecisionDetail(input, plan)).toBe(plan.detail);
+		expect(marketMakerDecisionDetail(input, null)).toBeNull();
 	});
 });

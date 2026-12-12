@@ -221,3 +221,68 @@ export type Fill = z.infer<typeof FillSchema>;
  *   const receipt = result.found;
  */
 export type GetOrderResult = { found: OrderReceipt } | { status: "not_found" };
+
+/**
+ * The venue's answer to one cancel request (task.1791071054). A cancel that
+ * returns without an error is not proof the order was cancelled: Polymarket
+ * answers `{ canceled: [...], not_canceled: { id: reason } }`, and a matched
+ * order lands in `not_canceled`.
+ *   - `canceled`: the venue listed the id as cancelled.
+ *   - `not_canceled`: the venue refused, with its reason (matched, or already
+ *     cancelled; ambiguous, so the caller reads the order before writing a
+ *     terminal status).
+ *   - `not_found`: the venue answered 404 for the id.
+ *   - `unconfirmed`: the call succeeded but the body named the id in neither
+ *     list (older clients, paper sidecar).
+ */
+export type CancelOrderOutcome =
+  | { readonly status: "canceled" }
+  | { readonly status: "not_canceled"; readonly reason: string }
+  | { readonly status: "not_found" }
+  | { readonly status: "unconfirmed" };
+
+/** Venue reasons are free text; logs and ledger rows keep a bounded prefix. */
+const CANCEL_REASON_MAX_CHARS = 160;
+
+/**
+ * Classify a cancel response body for one order id. Accepts the CLOB REST
+ * shape (`not_canceled`) and the V2 client's camel-cased `notCanceled`; ids
+ * compare case-insensitively. Pure.
+ */
+export function cancelOutcomeFromResponse(
+  body: unknown,
+  orderId: string
+): CancelOrderOutcome {
+  if (!body || typeof body !== "object") return { status: "unconfirmed" };
+  const id = orderId.toLowerCase();
+  const record = body as {
+    canceled?: unknown;
+    not_canceled?: unknown;
+    notCanceled?: unknown;
+  };
+  const refused = record.not_canceled ?? record.notCanceled;
+  if (refused && typeof refused === "object") {
+    for (const [key, reason] of Object.entries(
+      refused as Record<string, unknown>
+    )) {
+      if (key.toLowerCase() !== id) continue;
+      const text =
+        typeof reason === "string" && reason.trim().length > 0
+          ? reason.trim()
+          : "unspecified";
+      return {
+        status: "not_canceled",
+        reason: text.slice(0, CANCEL_REASON_MAX_CHARS),
+      };
+    }
+  }
+  if (
+    Array.isArray(record.canceled) &&
+    record.canceled.some(
+      (entry) => typeof entry === "string" && entry.toLowerCase() === id
+    )
+  ) {
+    return { status: "canceled" };
+  }
+  return { status: "unconfirmed" };
+}

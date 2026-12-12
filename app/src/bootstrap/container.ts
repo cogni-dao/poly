@@ -2800,11 +2800,11 @@ function createContainer(): Container {
 			}
 		})();
 	}
-	// task.1791071054 — one market-maker quote session (paper, candidate-a).
+	// task.1791071054 — one market-maker quote session (candidate-a; venue per lane).
 	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
 	// lane assignment in code (the paper tenant's billing account and a market
-	// selector), the account resolving paper with one active paper connection
-	// (its user id comes from that row), a build SHA, the committed planner
+	// selector), the account resolving to the lane's venue with one active
+	// connection of that kind (its user id comes from that row), a build SHA, the committed planner
 	// digest and the slice-1a book/rules sources. Every await re-checks the
 	// leadership epoch (task.5016) so a lost leader never starts a session.
 	void (async () => {
@@ -2848,30 +2848,31 @@ function createContainer(): Container {
 					import("@/features/paper-accounts"),
 				]);
 			if (!current()) return;
-			const { billingAccountId } = resolved.lane;
+			const { billingAccountId, venue: laneVenue } = resolved.lane;
 			const venue = await executionVenueResolver(billingAccountId).catch(
 				() => null,
 			);
 			if (!current()) return;
-			if (venue !== "paper") return skip("assignment_not_paper");
+			if (venue !== laneVenue) return skip("assignment_venue_mismatch");
 			const createdByUserId = await paperModule.createPaperTenantUserResolver({
 				db: serviceDb as unknown as Parameters<
 					typeof paperModule.createPaperTenantUserResolver
 				>[0]["db"],
+				kind: laneVenue === "live" ? paperModule.LIVE_CONNECTION_KIND : "paper",
 			})(billingAccountId);
 			if (!current()) return;
-			if (!createdByUserId) return skip("paper_connection_missing");
+			if (!createdByUserId) return skip("assignment_connection_missing");
 			const providerLog =
 				log as unknown as import("@cogni/poly-market-provider").LoggerPort;
 			const marketSources = sourcesModule.createMarketMakerSources(
 				providerLog,
-				"paper",
+				laneVenue,
 			);
 			if (!marketSources) return skip("facts_feed_unavailable");
 			sources = marketSources;
 			const executor = await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
 				billingAccountId,
-				"paper",
+				laneVenue,
 			);
 			if (!current()) {
 				await marketSources.close();
@@ -2901,7 +2902,9 @@ function createContainer(): Container {
 						ledger: orderLedger,
 						venue: {
 							placeOrder: (intent) => executor.placeIntent(intent),
-							cancelOrder: (orderId) => executor.cancelOrder(orderId),
+							cancelOrder: (orderId) =>
+								executor.cancelOrderWithOutcome(orderId),
+							getOrder: (orderId) => executor.getOrder(orderId),
 						},
 						implementationRevision: revision,
 						plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,

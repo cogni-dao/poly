@@ -42,12 +42,13 @@ type ClobSigner = NonNullable<
 >;
 
 import type {
+	CancelOrderOutcome,
 	GetOrderResult,
 	LimitPriceTickNormalization,
 	OrderIntent,
 	OrderReceipt,
 } from "../../domain/order.js";
-import { normalizeLimitPriceToTick } from "../../domain/order.js";
+import { cancelOutcomeFromResponse, normalizeLimitPriceToTick } from "../../domain/order.js";
 import type {
 	ListMarketsParams,
 	NormalizedMarket,
@@ -1434,86 +1435,103 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		}
 	}
 
-	async cancelOrder(orderId: string): Promise<void> {
-		const start = Date.now();
-		this.log.info(
-			{ event: "poly.clob.cancel", phase: "start", order_id: orderId },
-			"cancelOrder: start",
-		);
-		try {
-			if (this.v2OrderClient?.cancelOrder) {
-				await this.v2OrderClient.cancelOrder({ orderId });
-			} else {
-				await withSuppressedClobSdkDiagnostics(() =>
-					this.client.cancelOrder({ orderID: orderId }),
-				);
-			}
-			const duration_ms = Date.now() - start;
-			this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "ok" });
-			this.metrics.observeDurationMs(
-				POLY_CLOB_METRICS.cancelDurationMs,
-				duration_ms,
-				{ result: "ok" },
-			);
-			this.log.info(
-				{
-					event: "poly.clob.cancel",
-					phase: "ok",
-					duration_ms,
-					order_id: orderId,
-				},
-				"cancelOrder: ok",
-			);
-		} catch (err) {
-			const duration_ms = Date.now() - start;
-			// CLOB 404 → already canceled (or never live); idempotent success.
-			// Mirrors the existing `getOrder` 404 handling. task.5001.
-			const errMsg =
-				err instanceof Error ? err.message.toLowerCase() : String(err);
-			if (
-				errMsg.includes("not found") ||
-				errMsg.includes("404") ||
-				errMsg.includes("order does not exist")
-			) {
-				this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, {
-					result: "not_found",
-				});
-				this.metrics.observeDurationMs(
-					POLY_CLOB_METRICS.cancelDurationMs,
-					duration_ms,
-					{ result: "not_found" },
-				);
-				this.log.info(
-					{
-						event: "poly.clob.cancel",
-						phase: "not_found",
-						duration_ms,
-						order_id: orderId,
-						error_code: "not_found",
-					},
-					"cancelOrder: not_found (idempotent)",
-				);
-				return;
-			}
-			this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "error" });
-			this.metrics.observeDurationMs(
-				POLY_CLOB_METRICS.cancelDurationMs,
-				duration_ms,
-				{ result: "error" },
-			);
-			this.log.error(
-				{
-					event: "poly.clob.cancel",
-					phase: "error",
-					duration_ms,
-					order_id: orderId,
-					error_code: classifyClientError(err).error_code,
-				},
-				"cancelOrder: error",
-			);
-			throw err;
-		}
-	}
+  async cancelOrder(orderId: string): Promise<void> {
+    await this.cancelOrderWithOutcome(orderId);
+  }
+
+  /**
+   * Cancel one order and return the venue's answer (task.1791071054). A
+   * matched order comes back in `not_canceled`; the `poly.clob.cancel` line
+   * then reads `phase: "not_canceled"` with the venue reason, never `ok`.
+   * Callers that write a terminal ledger status read the order on anything
+   * but `canceled` / `unconfirmed`.
+   */
+  async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
+    const start = Date.now();
+    this.log.info(
+      { event: "poly.clob.cancel", phase: "start", order_id: orderId },
+      "cancelOrder: start"
+    );
+    try {
+      const response: unknown = this.v2OrderClient?.cancelOrder
+        ? await this.v2OrderClient.cancelOrder({ orderId })
+        : await withSuppressedClobSdkDiagnostics(() =>
+            this.client.cancelOrder({ orderID: orderId })
+          );
+      const outcome = cancelOutcomeFromResponse(response, orderId);
+      const result = outcome.status === "not_canceled" ? "not_canceled" : "ok";
+      const duration_ms = Date.now() - start;
+      this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result });
+      this.metrics.observeDurationMs(
+        POLY_CLOB_METRICS.cancelDurationMs,
+        duration_ms,
+        { result }
+      );
+      this.log.info(
+        {
+          event: "poly.clob.cancel",
+          phase: result,
+          duration_ms,
+          order_id: orderId,
+          venue_outcome: outcome.status,
+          ...(outcome.status === "not_canceled"
+            ? { not_canceled_reason: outcome.reason }
+            : {}),
+        },
+        `cancelOrder: ${outcome.status}`
+      );
+      return outcome;
+    } catch (err) {
+      const duration_ms = Date.now() - start;
+      // CLOB 404 → already canceled (or never live); idempotent success.
+      // Mirrors the existing `getOrder` 404 handling. task.5001.
+      const errMsg =
+        err instanceof Error ? err.message.toLowerCase() : String(err);
+      if (
+        errMsg.includes("not found") ||
+        errMsg.includes("404") ||
+        errMsg.includes("order does not exist")
+      ) {
+        this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, {
+          result: "not_found",
+        });
+        this.metrics.observeDurationMs(
+          POLY_CLOB_METRICS.cancelDurationMs,
+          duration_ms,
+          { result: "not_found" }
+        );
+        this.log.info(
+          {
+            event: "poly.clob.cancel",
+            phase: "not_found",
+            duration_ms,
+            order_id: orderId,
+            error_code: "not_found",
+            venue_outcome: "not_found",
+          },
+          "cancelOrder: not_found (idempotent)"
+        );
+        return { status: "not_found" };
+      }
+      this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "error" });
+      this.metrics.observeDurationMs(
+        POLY_CLOB_METRICS.cancelDurationMs,
+        duration_ms,
+        { result: "error" }
+      );
+      this.log.error(
+        {
+          event: "poly.clob.cancel",
+          phase: "error",
+          duration_ms,
+          order_id: orderId,
+          error_code: classifyClientError(err).error_code,
+        },
+        "cancelOrder: error"
+      );
+      throw err;
+    }
+  }
 
 	async getOrder(orderId: string): Promise<GetOrderResult> {
 		const start = Date.now();

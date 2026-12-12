@@ -143,6 +143,8 @@ export type PaperTenantUserResolver = (
 /** @public */
 export function createPaperTenantUserResolver(deps: {
   db: PostgresJsDatabase<Record<string, unknown>>;
+  /** Connection kind to read; default `paper`, `privy_live` for a live lane. */
+  kind?: "paper" | typeof LIVE_CONNECTION_KIND;
 }): PaperTenantUserResolver {
   return async function resolvePaperTenantUser(
     billingAccountId: string
@@ -153,7 +155,7 @@ export function createPaperTenantUserResolver(deps: {
       .where(
         and(
           eq(polyWalletConnections.billingAccountId, billingAccountId),
-          eq(polyWalletConnections.kind, "paper"),
+          eq(polyWalletConnections.kind, deps.kind ?? "paper"),
           isNull(polyWalletConnections.revokedAt)
         )
       )

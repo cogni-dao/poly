@@ -593,7 +593,7 @@ const MarketMakerConfigSchema = z
 		pairSum: z.number().gt(0).lt(2),
 		levels: z.literal(1),
 		sizeShares: z.number().positive(),
-		maxSpreadTicks: z.number().int().positive(),
+		maxSpreadCents: z.number().positive(),
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
 	})
@@ -654,9 +654,9 @@ const marketMakerDefinition: AlgorithmDefinition<
 	MarketMakerConfig
 > = Object.freeze({
 	algorithmId: "poly.market-maker.two-sided",
-	codeVersion: "market-maker/two-sided-v0",
+	codeVersion: "market-maker/two-sided-v0.1",
 	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V1,
-	configSchemaVersion: "market-maker-config-v1",
+	configSchemaVersion: "market-maker-config-v2",
 	nativeTrigger: "book_change",
 	parseInput: marketMakerInputParser,
 	parseConfig: schemaParser(

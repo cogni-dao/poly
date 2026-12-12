@@ -212,7 +212,7 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		],
 		[
 			"wide",
-			[token(A, "Lakers", 0.4, 0.5), token(B, "Celtics", 0.5, 0.6)],
+			[token(A, "Lakers", 0.38, 0.5), token(B, "Celtics", 0.5, 0.62)],
 			"no_action",
 			"spread_too_wide",
 		],
@@ -271,10 +271,41 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		});
 	});
 
+	it("gates fair on outcome A's spread in cents: 10c sets fair, 11c falls back to 1 - mid B", () => {
+		const at10 = plan(
+			input({
+				tokens: [token(A, "Lakers", 0.4, 0.5), token(B, "Celtics", 0.53, 0.55)],
+			}),
+		);
+		expect(at10.diagnostics.fairSource).toBe("mid_a");
+		const at11 = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.39, 0.5),
+					token(B, "Celtics", 0.53, 0.55),
+				],
+			}),
+		);
+		expect(at11.diagnostics.fairSource).toBe("complement_b");
+		// On a 0.001 tick, 9.9 cents is 99 ticks and still sets fair.
+		const fine = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.401, 0.5, 0.001),
+					token(B, "Celtics", 0.5, 0.599, 0.001),
+				],
+			}),
+		);
+		expect(fine.diagnostics.fairSource).toBe("mid_a");
+	});
+
 	it("uses 1 - mid of B when A's spread is too wide", () => {
 		const result = plan(
 			input({
-				tokens: [token(A, "Lakers", 0.4, 0.5), token(B, "Celtics", 0.53, 0.55)],
+				tokens: [
+					token(A, "Lakers", 0.38, 0.5),
+					token(B, "Celtics", 0.53, 0.55),
+				],
 			}),
 		);
 		expect(result.diagnostics.fairSource).toBe("complement_b");
@@ -560,8 +591,8 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 					input({
 						ownOrders: owned,
 						tokens: [
-							token(A, "Lakers", 0.4, 0.5),
-							token(B, "Celtics", 0.5, 0.6),
+							token(A, "Lakers", 0.38, 0.5),
+							token(B, "Celtics", 0.5, 0.62),
 						],
 					}),
 				),
