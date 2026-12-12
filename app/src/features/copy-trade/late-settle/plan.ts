@@ -280,7 +280,11 @@ function screen(
 	const minShares = c.minOrderShares;
 	const marketCap = Math.max(
 		0,
-		config.allocatedCashUsdc * config.perMarketFraction - c.heldCostUsdc,
+		Math.min(
+			10,
+			config.allocatedCashUsdc * 0.1,
+			config.allocatedCashUsdc * config.perMarketFraction,
+		) - c.heldCostUsdc,
 	);
 	const levelCap = Math.min(
 		5,
@@ -381,6 +385,19 @@ export function planLateSettle(input: {
 	let remaining = Math.max(0, config.allocatedCashUsdc - committedCashUsdc);
 	let allocatedUsdc = 0;
 	const eventAllocated = new Map<string, number>();
+	const eventHeld = new Map<string, number>();
+	for (const c of candidates) {
+		const eventId = c.resultFact?.eventId ?? c.conditionId;
+		eventHeld.set(
+			eventId,
+			Math.max(eventHeld.get(eventId) ?? 0, c.heldCostUsdc),
+		);
+	}
+	const eventCap = Math.min(
+		10,
+		config.allocatedCashUsdc * 0.1,
+		config.allocatedCashUsdc * config.perMarketFraction,
+	);
 	const rows: LateSettleRow[] = [];
 	for (const r of ranked) {
 		const c = r.candidate;
@@ -404,7 +421,9 @@ export function planLateSettle(input: {
 			const eventId = c.resultFact?.eventId ?? c.conditionId;
 			const eventRemaining = Math.max(
 				0,
-				10 - c.heldCostUsdc - (eventAllocated.get(eventId) ?? 0),
+				eventCap -
+					(eventHeld.get(eventId) ?? 0) -
+					(eventAllocated.get(eventId) ?? 0),
 			);
 			const shares = Math.floor(
 				Math.min(l.shares, remaining / l.unit, eventRemaining / l.unit) + EPS,

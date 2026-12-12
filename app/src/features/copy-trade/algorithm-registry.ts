@@ -571,7 +571,7 @@ const lateSettleDefinition: AlgorithmDefinition<
 	LateSettleConfig
 > = Object.freeze({
 	algorithmId: "poly.late-settle",
-	codeVersion: "late-settle/ladder-v3",
+	codeVersion: "late-settle/ladder-v4",
 	inputContractVersion: LATE_SETTLE_INPUT_CONTRACT_V1,
 	configSchemaVersion: "late-settle-config-v2",
 	parseInput: lateSettleInputParser,

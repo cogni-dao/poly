@@ -1072,11 +1072,19 @@ async function placeLevel(
 	}
 	try {
 		const venue = await deps.venueFor(mode);
+		const dispatchNow = deps.now();
 		if (
 			deps.stopped?.() ||
 			bookObservedAtMs === null ||
-			deps.now() - bookObservedAtMs > assignment.config.bookMaxAgeSec * 1000 ||
-			deps.now() < bookObservedAtMs
+			dispatchNow - bookObservedAtMs > assignment.config.bookMaxAgeSec * 1000 ||
+			dispatchNow < bookObservedAtMs ||
+			!Number.isFinite(fact.observedAtMs) ||
+			!Number.isFinite(fact.publishedAtMs) ||
+			fact.publishedAtMs > fact.observedAtMs ||
+			dispatchNow < fact.observedAtMs ||
+			dispatchNow - fact.observedAtMs >
+				assignment.config.resultMaxAgeSec * 1000 ||
+			dispatchNow - fact.publishedAtMs > assignment.config.maxFinalAgeSec * 1000
 		) {
 			// No venue call happened: the row is a known non-order.
 			await deps.ledger

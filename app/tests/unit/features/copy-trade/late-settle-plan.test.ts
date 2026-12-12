@@ -120,6 +120,38 @@ describe("planLateSettle (ladder)", () => {
 		expect(p.allocatedUsdc).toBeLessThanOrEqual(10);
 	});
 
+	it("bounds correlated allocations and commitments by the fractional event cap", () => {
+		const first = market("a");
+		const second = market("b", {
+			resultFact: {
+				...market("b").resultFact!,
+				eventId: first.resultFact!.eventId,
+			},
+		});
+		const cfg = config({ allocatedCashUsdc: 50, levels: [0.99] });
+		expect(plan([first, second], cfg).allocatedUsdc).toBeLessThanOrEqual(5);
+		expect(
+			plan(
+				[first, second],
+				config({
+					allocatedCashUsdc: 100,
+					perMarketFraction: 0.05,
+					levels: [0.99],
+				}),
+			).allocatedUsdc,
+		).toBeLessThanOrEqual(5);
+		expect(
+			plan(
+				[
+					market("a", { heldCostUsdc: 1 }),
+					market("b", { ...second, heldCostUsdc: 1 }),
+				],
+				cfg,
+				{ committedCashUsdc: 1 },
+			).allocatedUsdc,
+		).toBe(0);
+	});
+
 	it("refuses a book-only market; the same market with an official final allocates", () => {
 		expect(allocated(plan([market("a", { resultFact: null })]))).toHaveLength(
 			0,

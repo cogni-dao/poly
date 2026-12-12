@@ -452,6 +452,36 @@ describe("runLateSettleTick", () => {
 		expect(ledger.rows).toHaveLength(2);
 	});
 
+	it("rechecks result and final age after asynchronous waits before dispatch", async () => {
+		for (const expired of ["observation", "final", "neither"] as const) {
+			let now = NOW;
+			const fact = candidate().fact!;
+			const observedAtMs = expired === "observation" ? NOW - 59_000 : NOW;
+			const publishedAtMs = expired === "final" ? NOW - 299_000 : observedAtMs;
+			const { c } = client(() => [
+				candidate({ fact: { ...fact, observedAtMs, publishedAtMs } }),
+			]);
+			const ledger = memoryLedger();
+			const v = venue();
+			const d = {
+				...deps(c, ledger, v),
+				now: () => now,
+				venueFor: async () => {
+					now = NOW + 2_000;
+					return v.port;
+				},
+			};
+			await runLateSettleTick(d);
+			if (expired === "neither") {
+				expect(v.placed.length).toBeGreaterThan(0);
+			} else {
+				expect(v.placed).toHaveLength(0);
+				expect(ledger.rows.length).toBeGreaterThan(0);
+				expect(ledger.rows.every((row) => row.status === "error")).toBe(true);
+			}
+		}
+	});
+
 	it("logs read_to_post_ms, finish_to_read_ms, warm_final and best_bid_at_post on every placed line", async () => {
 		const { c } = client(() => [candidate()]);
 		const memory = createLateSettleMemory();
