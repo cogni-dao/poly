@@ -24,6 +24,12 @@
  *     slot frees only after its session's stop (its cancels) resolves.
  *   - SLATE_FULL_REFUSES — a live market that finds every slot taken starts no
  *     feed and no session; it gets one `slate_full` line per market per minute.
+ *   - SKIP_NOT_BLOCK — a market that fails to start (tokens unreadable, feed
+ *     error) takes no slot; the next waiting market tries it, and the skipped
+ *     one gets one line per minute and retries next interval.
+ *   - TICK_ALWAYS_RESCHEDULES — a failed finish, list read or admission is
+ *     logged and the next tick is scheduled in `finally`; one rejected stop
+ *     never halts the lane.
  *   - STOP_CANCELS_EVERY_SESSION — `stop()` cancels the timer, then waits for
  *     every finishing and every running session to stop (each cancels its
  *     owned orders).
@@ -129,8 +135,12 @@ const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 export const MARKET_MAKER_SLATE_DEFAULT_MARKETS = 1;
 /** Hard ceiling on concurrent markets per lane (market-making-roadmap slice 3). */
 export const MARKET_MAKER_SLATE_MAX_MARKETS = 10;
-/** A refused market gets at most one `slate_full` line per this window. */
-const SLATE_FULL_LOG_EVERY_MS = 60_000;
+/** A refused or skipped market, or a list failure, logs at most once per window. */
+const PER_MARKET_LOG_EVERY_MS = 60_000;
+
+function errorName(error: unknown): string {
+	return error instanceof Error ? error.name : "unknown";
+}
 
 /** The lane's slate size: the default when unset, then clamped to 1..10. */
 export function marketMakerSlateSize(maxMarkets: number | undefined): number {
@@ -210,6 +220,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const finished = new Set<string>();
 	/** When each refused market last got its `slate_full` line. */
 	const refusedAtMs = new Map<string, number>();
+	/** When each market that failed to start last got its line. */
+	const skippedAtMs = new Map<string, number>();
+	/** When the live market list last failed with a logged line. */
+	const listFailedAtMs = new Map<string, number>();
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
@@ -236,7 +250,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		);
 	}
 
-	/** Stop a finished market's session; its slot frees once the cancels land. */
+	/**
+	 * Stop a finished market's session; its slot frees once the stop settles.
+	 * A rejected stop is logged and never halts the lane: the market stays
+	 * finished and the resting sweep cancels any order it left after 10 minutes.
+	 */
 	async function finish(conditionId: string): Promise<void> {
 		const session = sessions.get(conditionId);
 		if (!session) return;
@@ -244,11 +262,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		sessions.delete(conditionId);
 		// A lane stop during the finish waits for these cancels too.
 		const stopping = session.job.stop();
-		finishing.add(stopping);
+		const settled = stopping.catch(() => {});
+		finishing.add(settled);
 		try {
 			await stopping;
+		} catch (error) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "market_finish_failed",
+					condition_id: conditionId,
+					errorCode: errorName(error),
+				},
+				"market-maker session stop failed at the final; the resting sweep cancels its orders after 10 minutes",
+			);
+			return;
 		} finally {
-			finishing.delete(stopping);
+			finishing.delete(settled);
 		}
 		log.info(
 			{
@@ -263,8 +293,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 
 	/**
-	 * Start one session on a free slot. Resolves null once it runs, else the
-	 * reason it did not start (the lane retries next interval).
+	 * Start one session on a free slot. Resolves null once it runs (or once the
+	 * lane stopped), else the reason this market did not start.
 	 */
 	async function admit(conditionId: string): Promise<string | null> {
 		let facts: MarketMakerFactsFeedHandle | null = null;
@@ -283,7 +313,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 			const job = deps.startJob(assignment, facts);
 			sessions.set(conditionId, { job, facts, overChecks: 0 });
-			refusedAtMs.delete(conditionId);
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -300,23 +329,94 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return null;
 		} catch (error) {
 			facts?.stop();
-			throw error;
+			return errorName(error);
 		}
 	}
 
-	/** One `slate_full` line per refused market per minute; never a session. */
-	function refuse(conditionIds: readonly string[]): void {
-		const nowMs = now();
-		const refused = new Set(conditionIds);
-		for (const conditionId of refusedAtMs.keys()) {
-			if (!refused.has(conditionId)) refusedAtMs.delete(conditionId);
+	/** Forget keys that did not recur this tick, so a market that returns logs again. */
+	function prune(lastAtMs: Map<string, number>, seen: ReadonlySet<string>) {
+		for (const known of lastAtMs.keys()) {
+			if (!seen.has(known)) lastAtMs.delete(known);
 		}
-		for (const conditionId of conditionIds) {
-			const lastMs = refusedAtMs.get(conditionId);
-			if (lastMs !== undefined && nowMs - lastMs < SLATE_FULL_LOG_EVERY_MS) {
+	}
+
+	/** True when `key` already logged within the last minute; else stamps it. */
+	function throttled(lastAtMs: Map<string, number>, key: string): boolean {
+		const nowMs = now();
+		const last = lastAtMs.get(key);
+		if (last !== undefined && nowMs - last < PER_MARKET_LOG_EVERY_MS) {
+			return true;
+		}
+		lastAtMs.set(key, nowMs);
+		return false;
+	}
+
+	/** Fill free slots from the live markets in order; refuse the rest. */
+	async function fill(): Promise<void> {
+		if (!live()) return;
+		let liveIds: readonly string[];
+		try {
+			liveIds = await liveConditionIds();
+		} catch (error) {
+			// Logged even when the slate is full, at most once a minute.
+			const code = errorName(error);
+			if (!throttled(listFailedAtMs, "list")) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "market_list_failed",
+						reason: code,
+						retry_ms: everyMs,
+						active_markets: sessions.size,
+						max_markets: maxMarkets,
+					},
+					"market-maker live market list unavailable",
+				);
+			}
+			return;
+		}
+		listFailedAtMs.clear();
+		if (!live()) return;
+		const plan = planMarketMakerSlate({
+			live: liveIds,
+			active: new Set(sessions.keys()),
+			finished,
+			maxMarkets,
+		});
+		// A market that fails to start does not take a slot: the next waiting
+		// market tries it. Whatever is left once every slot is taken is refused.
+		const waiting = [...plan.admit, ...plan.refuse];
+		const skipped = new Map<string, string>();
+		const refused: string[] = [];
+		let admitted = 0;
+		for (const conditionId of waiting) {
+			if (sessions.size >= maxMarkets) {
+				refused.push(conditionId);
 				continue;
 			}
-			refusedAtMs.set(conditionId, nowMs);
+			const reason = await admit(conditionId);
+			if (!live()) return;
+			if (reason === null) admitted += 1;
+			else skipped.set(conditionId, reason);
+		}
+		prune(skippedAtMs, new Set(skipped.keys()));
+		for (const [conditionId, reason] of skipped) {
+			if (throttled(skippedAtMs, conditionId)) continue;
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "market_skipped",
+					reason,
+					condition_id: conditionId,
+					active_markets: sessions.size,
+					max_markets: maxMarkets,
+				},
+				"market-maker market could not start; retrying next interval",
+			);
+		}
+		prune(refusedAtMs, new Set(refused));
+		for (const conditionId of refused) {
+			if (throttled(refusedAtMs, conditionId)) continue;
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -329,40 +429,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker market refused; every slate slot is taken",
 			);
 		}
-	}
-
-	/** Fill free slots from the live markets in order; refuse the rest. */
-	async function fill(): Promise<void> {
-		if (!live()) return;
-		let reason: string | null = null;
-		let admitted = 0;
-		try {
-			const plan = planMarketMakerSlate({
-				live: await liveConditionIds(),
-				active: new Set(sessions.keys()),
-				finished,
-				maxMarkets,
-			});
-			if (!live()) return;
-			for (const conditionId of plan.admit) {
-				const refused = await admit(conditionId);
-				if (!live()) return;
-				if (refused !== null) {
-					reason = refused;
-					break;
-				}
-				admitted += 1;
-			}
-			refuse(plan.refuse);
-		} catch (error) {
-			reason = error instanceof Error ? error.name : "unknown";
-		}
-		if (sessions.size < maxMarkets && (reason !== null || admitted === 0)) {
+		if (sessions.size < maxMarkets && admitted === 0) {
+			const reason =
+				[...skipped.values()][0] ??
+				(liveIds.some((id) => sessions.has(id))
+					? "all_live_markets_running"
+					: "no_live_nba_moneyline");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "market_pending",
-					reason: reason ?? "no_live_nba_moneyline",
+					reason,
 					retry_ms: everyMs,
 					active_markets: sessions.size,
 					max_markets: maxMarkets,
@@ -372,19 +449,32 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	}
 
+	/** One interval: finals first, then free slots. Always reschedules while live. */
 	async function tick(): Promise<void> {
 		timer = null;
 		if (!live()) return;
-		const over: string[] = [];
-		for (const [conditionId, session] of sessions) {
-			session.overChecks = marketOver(session.facts)
-				? session.overChecks + 1
-				: 0;
-			if (session.overChecks >= 2) over.push(conditionId);
+		try {
+			const over: string[] = [];
+			for (const [conditionId, session] of sessions) {
+				session.overChecks = marketOver(session.facts)
+					? session.overChecks + 1
+					: 0;
+				if (session.overChecks >= 2) over.push(conditionId);
+			}
+			await Promise.all(over.map((conditionId) => finish(conditionId)));
+			await fill();
+		} catch (error) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "lane_tick_failed",
+					errorCode: errorName(error),
+				},
+				"market-maker lane tick failed; retrying next interval",
+			);
+		} finally {
+			if (live()) timer = schedule(() => void tick(), everyMs);
 		}
-		await Promise.all(over.map((conditionId) => finish(conditionId)));
-		await fill();
-		if (live()) timer = schedule(() => void tick(), everyMs);
 	}
 
 	void tick();
@@ -394,10 +484,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			stopping ??= (async () => {
 				stopped = true;
 				if (timer) cancel(timer);
-				await Promise.all([
+				// Every session gets its stop even when another one rejects.
+				const results = await Promise.allSettled([
 					...finishing,
 					...[...sessions.values()].map((session) => session.job.stop()),
 				]);
+				const failed = results.find((result) => result.status === "rejected");
+				if (failed) throw failed.reason;
 			})();
 			return stopping;
 		},

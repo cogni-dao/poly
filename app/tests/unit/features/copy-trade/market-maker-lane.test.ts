@@ -762,4 +762,167 @@ describe("market-maker slate (task.1791071066)", () => {
 		await lane.stop();
 		expect([...stopped].sort()).toEqual([...ids].sort());
 	});
+
+	/** A slate lane over fake ports; every knob a review finding needs. */
+	function slateLane(opts: {
+		maxMarkets: number;
+		live: readonly MarketMakerGameMarket[];
+		listFails?: { value: boolean };
+		tokensUnreadable?: ReadonlySet<string>;
+		stopRejects?: ReadonlySet<string>;
+	}) {
+		const nowRef = { ms: SLATE_NOW };
+		const timers: Array<() => void> = [];
+		const started: string[] = [];
+		const stopped: string[] = [];
+		const ended = new Set<string>();
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const lane = startMarketMakerLane({
+			lane: { ...LANE, maxMarkets: opts.maxMarkets },
+			listMoneylines: async () => {
+				if (opts.listFails?.value) throw new TypeError("gamma down");
+				return opts.live;
+			},
+			readConditionTokens: async (conditionId) =>
+				opts.tokensUnreadable?.has(conditionId)
+					? null
+					: [
+							{ tokenId: TOKEN_A, outcome: "A" },
+							{ tokenId: TOKEN_B, outcome: "B" },
+						],
+			createFeed: (assignment) => ({
+				current: () => ({
+					conditionId: assignment.conditionId,
+					tokens: [],
+					game: {
+						startedAtMs: 0,
+						ended: ended.has(assignment.conditionId),
+						period: "Q4",
+						observedAtMs: nowRef.ms,
+					},
+				}),
+				subscribe: () => () => {},
+				stop() {},
+				refresh: async () => {},
+				bookQuality: () => ({}),
+			}),
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return {
+					state: () => "resting",
+					stop: async () => {
+						stopped.push(assignment.conditionId);
+						if (opts.stopRejects?.has(assignment.conditionId)) {
+							throw new Error("cancel failed");
+						}
+					},
+				};
+			},
+			logger: capture,
+			now: () => nowRef.ms,
+			setTimeout: ((fn: () => void) => {
+				timers.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const run = async () => {
+			timers.shift()?.();
+			await tick();
+		};
+		const phase = (name: string) => lines.filter((l) => l.phase === name);
+		return { lane, nowRef, timers, started, stopped, ended, lines, run, phase };
+	}
+
+	it("skips a market whose tokens are unreadable and fills its slot with the next one, logging the skip once a minute", async () => {
+		const h = slateLane({
+			maxMarkets: 2,
+			live: games.slice(0, 4),
+			tokensUnreadable: new Set([ids[0] as string]),
+		});
+		await tick();
+		expect(h.started).toEqual([ids[1], ids[2]]);
+		expect(h.phase("market_skipped")).toEqual([
+			expect.objectContaining({
+				reason: "condition_tokens_unavailable",
+				condition_id: ids[0],
+			}),
+		]);
+		expect(h.phase("market_refused")).toEqual([
+			expect.objectContaining({ reason: "slate_full", condition_id: ids[3] }),
+		]);
+		expect(h.phase("market_pending")).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("logs a failed live list once a minute even when the slate is full", async () => {
+		const listFails = { value: false };
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 2), listFails });
+		await tick();
+		expect(h.started).toEqual([ids[0]]);
+		listFails.value = true;
+		await h.run();
+		await h.run(); // same minute: no second line
+		expect(h.phase("market_list_failed")).toEqual([
+			expect.objectContaining({ reason: "TypeError", active_markets: 1 }),
+		]);
+		h.nowRef.ms += 60_000;
+		await h.run();
+		expect(h.phase("market_list_failed")).toHaveLength(2);
+		expect(h.timers).toHaveLength(1);
+		await h.lane.stop();
+	});
+
+	it("says all_live_markets_running when slots are free but every live market already runs", async () => {
+		const h = slateLane({ maxMarkets: 10, live: games.slice(0, 2) });
+		await tick();
+		expect(h.started).toEqual([ids[0], ids[1]]);
+		await h.run();
+		expect(h.phase("market_pending").at(-1)).toMatchObject({
+			reason: "all_live_markets_running",
+			active_markets: 2,
+		});
+		expect(
+			h.phase("market_pending").some((l) => l.reason === "no_live_nba_moneyline"),
+		).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("keeps ticking after a session stop rejects at the final, and admits the next market", async () => {
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 2),
+			stopRejects: new Set([ids[0] as string]),
+		});
+		await tick();
+		expect(h.started).toEqual([ids[0]]);
+		h.ended.add(ids[0] as string);
+		await h.run(); // first sight of the final
+		await h.run(); // second sight: the stop rejects
+		expect(h.stopped).toEqual([ids[0]]);
+		expect(h.phase("market_finish_failed")).toEqual([
+			expect.objectContaining({ condition_id: ids[0], errorCode: "Error" }),
+		]);
+		expect(h.started).toEqual([ids[0], ids[1]]);
+		expect(h.timers).toHaveLength(1);
+		await h.run(); // the lane is still alive
+		expect(h.timers).toHaveLength(1);
+		await h.lane.stop();
+		expect(h.stopped).toEqual([ids[0], ids[1]]);
+	});
 });
