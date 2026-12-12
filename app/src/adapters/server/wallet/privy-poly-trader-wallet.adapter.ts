@@ -103,7 +103,6 @@ import {
   desc,
   eq,
   gte,
-  inArray,
   isNull,
   sql,
   sum,
@@ -376,17 +375,63 @@ const DEFAULT_GRANT_SCOPES = ["poly:trade:buy", "poly:trade:sell"] as const;
 const DEFAULT_GRANT_HOURLY_FILLS_CAP = 10_000;
 
 /**
- * Fill statuses that commit (or already committed) USDC to the exchange. Used
- * by the authorize-intent daily / hourly cap windows so two concurrent pending
- * orders cannot race past the cap (the canonical bug that "count only filled"
- * exhibits). `canceled` + `error` are excluded — no USDC attached.
+ * Grant commitment projection over the shared ledger proof/receipt model.
+ * Keep unresolved intent unavailable, including error and canceled labels.
+ * Mirrors order-ledger's proof checks, but grant spend survives terminal
+ * holdings (redeem/close cannot erase spend from its rolling intent window).
+ * All amounts are decimal USDC; cumulative fills replace, never add to, intent.
  */
-const IN_FLIGHT_FILL_STATUSES = [
-  "pending",
-  "open",
-  "filled",
-  "partial",
-] as const;
+const grantIntendedUsdc = sql`CASE
+  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric > 0
+    THEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric
+  ELSE ('invalid_intent_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
+const grantFilledUsdc = sql`CASE
+  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric >= 0
+    THEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric
+  ELSE ('invalid_fill_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
+const grantNonExecutionProven = sql`(
+  ${polyCopyTradeFills.orderId} IS NULL AND ${grantFilledUsdc} = 0
+  AND COALESCE(${polyCopyTradeFills.shares}, 0) <= 0
+  AND ${polyCopyTradeFills.status} IN ('pending','error','canceled')
+  AND ${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source'
+    IN ('executor_authorize_denied','pre_dispatch_retirement','venue_explicit_rejection')
+  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'observed_at', '') IS NOT NULL
+  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'reason', '') IS NOT NULL
+)`;
+const grantFinalCancellationUsdc = sql`CASE
+  WHEN ${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+    THEN (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric
+  ELSE NULL END`;
+const grantFinalCancellationProven = sql`(
+  ${polyCopyTradeFills.orderId} IS NOT NULL
+  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_get_order'
+  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'order_id' = ${polyCopyTradeFills.orderId}
+  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'status' = 'canceled'
+  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'
+    IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt')
+  AND (
+    (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'explicit_zero_size_matched'
+      AND ${grantFinalCancellationUsdc} = 0)
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_associated_trades'
+      AND ${grantFinalCancellationUsdc} > 0)
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'
+      AND ${polyCopyTradeFills.mode} = 'paper')
+  )
+  AND NULLIF(${polyCopyTradeFills.attributes}->'final_order_observation'->>'observed_at', '') IS NOT NULL
+  AND ${grantFinalCancellationUsdc} >= ${grantFilledUsdc}
+  AND (COALESCE(${polyCopyTradeFills.shares}, 0) <= 0 OR (${grantFilledUsdc} > 0
+    AND ${grantFinalCancellationUsdc} > 0))
+)`;
+const grantCommittedUsdc = sql<string>`CASE
+  WHEN ${grantNonExecutionProven} THEN 0
+  WHEN ${polyCopyTradeFills.status} = 'canceled' AND ${grantFinalCancellationProven}
+    THEN GREATEST(${grantFilledUsdc}, ${grantFinalCancellationUsdc})
+  WHEN ${polyCopyTradeFills.status} = 'filled' AND ${grantFilledUsdc} > 0
+    AND ${polyCopyTradeFills.orderId} IS NOT NULL
+    AND ${polyCopyTradeFills.attributes}->>'realized_fill_source' = 'clob_associated_trades'
+    THEN ${grantFilledUsdc}
+  ELSE GREATEST(${grantIntendedUsdc}, ${grantFilledUsdc})
+END`;
 
 /**
  * Grant caps the consent UI collects. The HTTP contract validates bounds
@@ -1411,9 +1456,8 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
    * executor cannot bypass a revoke that landed after the executor was
    * constructed.
    *
-   * Cap windows count any fill status that currently commits or has
-   * committed USDC (pending / open / filled / partial). Counting only
-   * `filled` would let two concurrent pending orders race past the cap.
+   * Cap windows count unresolved commitments and actual final spend. Only
+   * affirmative no-order/final accounting can release unfilled intent.
    */
   async authorizeIntent(
     billingAccountId: string,
@@ -1548,8 +1592,8 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         );
       }
 
-      // Cap windows — include every status that has USDC attached (pending /
-      // open / filled / partial). CAPS_COUNT_INTENTS: filter by createdAt
+      // Cap windows preserve unknown outcomes, regardless of status labels.
+      // CAPS_COUNT_INTENTS: filter by createdAt
       // (intent insertion time) NOT observedAt (upstream fill time) so
       // historical target activity doesn't artificially backdate caps.
       //
@@ -1566,17 +1610,14 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
       // filter (`mode = 'paper'`), so the two budgets are disjoint.
       const [spendRow] = await this.serviceDb
         .select({
-          spent: sum(
-            sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`
-          ),
+          spent: sum(grantCommittedUsdc),
         })
         .from(polyCopyTradeFills)
         .where(
           and(
             eq(polyCopyTradeFills.billingAccountId, billingAccountId),
             eq(polyCopyTradeFills.mode, "live"),
-            gte(polyCopyTradeFills.createdAt, sql`now() - interval '24 hours'`),
-            inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES])
+            gte(polyCopyTradeFills.createdAt, sql`now() - interval '24 hours'`)
           )
         );
 
@@ -1600,7 +1641,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
             eq(polyCopyTradeFills.billingAccountId, billingAccountId),
             eq(polyCopyTradeFills.mode, "live"),
             gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
-            inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES])
+            sql`${grantCommittedUsdc} > 0`
           )
         );
       const fillsLastHour = Number(rateRow?.n ?? 0);

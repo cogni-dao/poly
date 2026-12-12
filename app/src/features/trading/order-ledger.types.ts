@@ -168,7 +168,11 @@ export type LedgerCancelReason =
   | "quote_replaced"
   | "quote_facts_blocked"
   | "quote_session_stopped"
-  | "quote_receipt_write_failed";
+  | "quote_receipt_write_failed"
+  /** task.1791071063: late-settle bid whose market closed, resolved or changed winner, or the job stopped. */
+  | "late_settle_ineligible"
+  /** task.1791071063: the venue dropped a late-settle bid at market close (no fill). */
+  | "late_settle_venue_closed";
 
 /**
  * Algorithm family whose quote session owns and cancels its own resting
@@ -383,6 +387,11 @@ export interface RecordDecisionInput extends TenantBinding {
  * dedicated cross-tenant ports.
  */
 export interface ListRecentOptions {
+  /** Literal execution-key prefix, applied in SQL before the bounded read. */
+  execution_key_prefix?: string;
+  /** Prioritize unresolved order obligations before finished-order history.
+   * A full page is incomplete; consumers must refuse entries but keep cleanup. */
+  unresolved_first?: boolean;
   billing_account_id: string;
   limit?: number;
   target_id?: string;
@@ -403,9 +412,9 @@ export interface ListOpenOrPendingOptions {
   limit?: number;
 }
 
-/** Evidence recorded only before venue dispatch. Absence remains ambiguous. */
+/** Affirmative no-order evidence; absence and transport failure remain ambiguous. */
 export interface NonExecutionProof {
-	source: "executor_authorize_denied" | "pre_dispatch_retirement";
+	source: "executor_authorize_denied" | "pre_dispatch_retirement" | "venue_explicit_rejection";
 	reason: string;
 	observed_at: string;
 }
@@ -414,7 +423,7 @@ export interface NonExecutionProof {
 export interface FinalOrderObservation {
 	source: "venue_get_order";
 	order_id: string;
-	status: "canceled";
+	status: "canceled" | "filled";
 	filled_size_usdc: number;
 	observed_at: string;
 	fill_evidence:
@@ -652,7 +661,7 @@ export interface OrderLedger {
 	 * no order ID. Cancellation releases only its unexecuted remainder after
 	 * authenticated exact-order final execution proof; explicit pre-dispatch
 	 * denial can release only in the absence of contradictory execution.
-	 * Typed terminal lifecycle is authority; JSON closed_at alone is not.
+	 * Holding closure excludes only finished holdings, never unresolved orders.
    *
    * Cross-target by design (the cap is on the tenant's exposure to a market×
    * token, not per-target). Fail-closed: returns `Infinity` on DB error so
@@ -681,6 +690,8 @@ export interface OrderLedger {
   markOrderId(params: {
     client_order_id: string;
     receipt: OrderReceipt;
+    /** Authenticated exact-order read. Invalid final cancellation accounting rejects the write. */
+    observation?: "venue_get_order";
   }): Promise<void>;
 
   /** Transition pending → error. `error` is stored in `attributes.error`. */

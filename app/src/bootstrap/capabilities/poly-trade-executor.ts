@@ -71,6 +71,8 @@
  * @public
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { processSingleton } from "@/shared/util/process-singleton";
 import type {
   CancelOrderOutcome,
   GetOrderResult,
@@ -93,6 +95,7 @@ import type {
 import {
   type ClobExecutor,
   createClobExecutor,
+  PlacementPreDispatchError,
 } from "@/features/trading/clob-executor";
 
 export {
@@ -270,6 +273,45 @@ export interface PolyTradeExecutor {
   getPositionShareBalance: (tokenId: string) => Promise<number>;
   /** The tenant's current EOA address (used for profile URLs + position queries). */
   readonly funderAddress: `0x${string}`;
+  /**
+   * bug.5129 — pre-warm the token's placement metadata and the account's
+   * collateral read so a later `placeIntent` skips cold reads. Never throws.
+   * Absent on venues with nothing to warm.
+   */
+  readonly warmMarket?: (tokenId: string) => Promise<void>;
+}
+
+/**
+ * bug.5129 — per-placement stage timings. `placeIntent` opens a store; the
+ * signer wrapper adds `sign_ms` / `sign_count` from inside the SDK call.
+ */
+const placeStageStore = processSingleton(
+  "poly.trade-executor.place-stage.als",
+  () => new AsyncLocalStorage<Record<string, number>>(),
+  { persistent: true }
+);
+
+/** Wrap an account so each EIP-712 signature adds its duration to the open stage store. */
+function withSignTiming<T>(account: T): T {
+  const base = account as unknown as {
+    signTypedData?: (args: unknown) => Promise<unknown>;
+  };
+  if (!base || typeof base.signTypedData !== "function") return account;
+  const original = base.signTypedData.bind(base);
+  const wrapped = Object.create(base) as typeof base;
+  wrapped.signTypedData = async (args: unknown) => {
+    const started = Date.now();
+    try {
+      return await original(args);
+    } finally {
+      const stage = placeStageStore.getStore();
+      if (stage) {
+        stage.sign_ms = (stage.sign_ms ?? 0) + (Date.now() - started);
+        stage.sign_count = (stage.sign_count ?? 0) + 1;
+      }
+    }
+  };
+  return wrapped as unknown as T;
 }
 
 /**
@@ -583,7 +625,7 @@ async function buildExecutor(
   ]);
 
   // biome-ignore lint/suspicious/noExplicitAny: cross-peerDep viem type drift
-  const accountAny: any = resolved.account;
+  const accountAny: any = withSignTiming(resolved.account);
   const walletClient = createWalletClient({
     account: accountAny,
     chain: polygon,
@@ -659,104 +701,162 @@ async function buildExecutor(
     metrics: deps.metrics,
   });
 
-  const authorizedPlace = async (
-    intent: OrderIntent
-  ): Promise<OrderReceipt> => {
-    const authz = await walletPort.authorizeIntent(
-      billingAccountId,
-      toOrderIntentSummary(intent)
+  // bug.5129 — every live placement carries `receipt.attributes.stage_ms`:
+  // authorize, collateral preflight, adapter metadata, signing and the SDK call.
+  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> => {
+    const stage: Record<string, number> = {};
+    return placeStageStore.run(stage, async () => {
+      const started = Date.now();
+      const receipt = await authorizedPlaceTimed(intent, stage);
+      const adapterStages =
+        (receipt.attributes?.stage_ms as Record<string, number> | undefined) ??
+        {};
+      const merged: Record<string, number> = {
+        ...adapterStages,
+        ...stage,
+        executor_total_ms: Date.now() - started,
+      };
+      if (merged.sdk_ms !== undefined && merged.sign_ms !== undefined) {
+        merged.sdk_non_sign_ms = merged.sdk_ms - merged.sign_ms;
+      }
+      return {
+        ...receipt,
+        attributes: { ...(receipt.attributes ?? {}), stage_ms: merged },
+      };
+    });
+  };
+
+  const assertDispatchEligible = (intent: OrderIntent): void => {
+    const reason = intent.dispatch_signal?.aborted
+      ? "dispatch_aborted"
+      : intent.dispatch_deadline_at_ms !== undefined &&
+          (!Number.isFinite(intent.dispatch_deadline_at_ms) ||
+            Date.now() >= intent.dispatch_deadline_at_ms)
+        ? "dispatch_deadline_exceeded"
+        : null;
+    if (reason) throw new PolyTradeExecutorError(
+      "not_authorized", `Order was not dispatched: ${reason}`, reason
     );
-    if (!authz.ok) {
-      deps.metrics.incr("poly_authorize_denied_total", {
-        reason: authz.reason,
-      });
-      deps.logger.warn(
+  };
+
+  const authorizedPlaceTimed = async (
+    intent: OrderIntent,
+    stage: Record<string, number>
+  ): Promise<OrderReceipt> => {
+    // Before the venue call, every failure proves this placement was not sent.
+    // Includes grant and collateral reads (and their neg-risk metadata awaits).
+    try {
+      assertDispatchEligible(intent);
+      const authorizeStarted = Date.now();
+      const authz = await walletPort.authorizeIntent(
+        billingAccountId,
+        toOrderIntentSummary(intent)
+      );
+      stage.authorize_ms = Date.now() - authorizeStarted;
+      assertDispatchEligible(intent);
+      if (!authz.ok) {
+        deps.metrics.incr("poly_authorize_denied_total", {
+          reason: authz.reason,
+        });
+        deps.logger.warn(
+          {
+            event: "poly.trade.executor.authorize_denied",
+            billing_account_id: billingAccountId,
+            intent_side: intent.side,
+            intent_usdc: intent.size_usdc,
+            reason: authz.reason,
+          },
+          "poly-trade-executor: authorize denied; refusing placeOrder"
+        );
+        throw new PolyTradeExecutorError(
+          "not_authorized",
+          `poly-trade-executor: authorize denied (${authz.reason})`,
+          authz.reason
+        );
+      }
+      if (intent.side === "BUY") {
+        const tokenId =
+          typeof intent.attributes?.token_id === "string"
+            ? intent.attributes.token_id
+            : "";
+        const requiredAtomic = requiredBuyCollateralAtomic(intent.size_usdc);
+        const collateralStarted = Date.now();
+        const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
+        stage.collateral_ms = Date.now() - collateralStarted;
+        assertDispatchEligible(intent);
+        const preflightFailure = evaluateClobCollateralPreflight({
+          requiredAtomic,
+          balanceAtomic: collateral.balanceAtomic,
+          allowanceAtomic: collateral.allowanceAtomic,
+        });
+        if (preflightFailure === "insufficient_balance") {
+          deps.metrics.incr("poly_authorize_denied_total", {
+            reason: "insufficient_balance",
+          });
+          deps.logger.warn(
+            {
+              event: "poly.trade.executor.balance_preflight_denied",
+              billing_account_id: billingAccountId,
+              client_order_id: intent.client_order_id,
+              intent_usdc: intent.size_usdc,
+              required_atomic: requiredAtomic.toString(),
+              available_atomic: collateral.balanceAtomic.toString(),
+            },
+            "poly-trade-executor: CLOB balance preflight denied; refusing placeOrder"
+          );
+          throw new PolyTradeExecutorError(
+            "not_authorized",
+            "poly-trade-executor: balance preflight denied (insufficient_balance)",
+            "insufficient_balance"
+          );
+        }
+        if (preflightFailure === "insufficient_allowance") {
+          deps.metrics.incr("poly_authorize_denied_total", {
+            reason: "insufficient_allowance",
+          });
+          deps.logger.warn(
+            {
+              event: "poly.trade.executor.allowance_preflight_denied",
+              billing_account_id: billingAccountId,
+              client_order_id: intent.client_order_id,
+              intent_usdc: intent.size_usdc,
+              required_atomic: requiredAtomic.toString(),
+              allowance_atomic: collateral.allowanceAtomic.toString(),
+              spender: collateral.spender,
+            },
+            "poly-trade-executor: CLOB allowance preflight denied; refusing placeOrder"
+          );
+          throw new PolyTradeExecutorError(
+            "not_authorized",
+            "poly-trade-executor: collateral preflight denied (insufficient_allowance)",
+            "insufficient_allowance"
+          );
+        }
+      }
+      deps.logger.info(
         {
-          event: "poly.trade.executor.authorize_denied",
+          event: "poly.mirror.place.tenant",
           billing_account_id: billingAccountId,
+          grant_id: authz.context.grantId,
           intent_side: intent.side,
           intent_usdc: intent.size_usdc,
-          reason: authz.reason,
+          market_id: intent.market_id,
+          client_order_id: intent.client_order_id,
+          execution_mode: "live",
+          paper_enforced: false,
         },
-        "poly-trade-executor: authorize denied; refusing placeOrder"
+        "poly-trade-executor: authorized → placeOrder"
       );
-      throw new PolyTradeExecutorError(
-        "not_authorized",
-        `poly-trade-executor: authorize denied (${authz.reason})`,
-        authz.reason
-      );
+    } catch (error) {
+      if (error instanceof PolyTradeExecutorError) throw error;
+      throw new PlacementPreDispatchError(error);
     }
-    if (intent.side === "BUY") {
-      const tokenId =
-        typeof intent.attributes?.token_id === "string"
-          ? intent.attributes.token_id
-          : "";
-      const requiredAtomic = requiredBuyCollateralAtomic(intent.size_usdc);
-      const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
-      const preflightFailure = evaluateClobCollateralPreflight({
-        requiredAtomic,
-        balanceAtomic: collateral.balanceAtomic,
-        allowanceAtomic: collateral.allowanceAtomic,
-      });
-      if (preflightFailure === "insufficient_balance") {
-        deps.metrics.incr("poly_authorize_denied_total", {
-          reason: "insufficient_balance",
-        });
-        deps.logger.warn(
-          {
-            event: "poly.trade.executor.balance_preflight_denied",
-            billing_account_id: billingAccountId,
-            client_order_id: intent.client_order_id,
-            intent_usdc: intent.size_usdc,
-            required_atomic: requiredAtomic.toString(),
-            available_atomic: collateral.balanceAtomic.toString(),
-          },
-          "poly-trade-executor: CLOB balance preflight denied; refusing placeOrder"
-        );
-        throw new PolyTradeExecutorError(
-          "not_authorized",
-          "poly-trade-executor: balance preflight denied (insufficient_balance)",
-          "insufficient_balance"
-        );
-      }
-      if (preflightFailure === "insufficient_allowance") {
-        deps.metrics.incr("poly_authorize_denied_total", {
-          reason: "insufficient_allowance",
-        });
-        deps.logger.warn(
-          {
-            event: "poly.trade.executor.allowance_preflight_denied",
-            billing_account_id: billingAccountId,
-            client_order_id: intent.client_order_id,
-            intent_usdc: intent.size_usdc,
-            required_atomic: requiredAtomic.toString(),
-            allowance_atomic: collateral.allowanceAtomic.toString(),
-            spender: collateral.spender,
-          },
-          "poly-trade-executor: CLOB allowance preflight denied; refusing placeOrder"
-        );
-        throw new PolyTradeExecutorError(
-          "not_authorized",
-          "poly-trade-executor: collateral preflight denied (insufficient_allowance)",
-          "insufficient_allowance"
-        );
-      }
+    const venueStarted = Date.now();
+    try {
+      return await livePlace(intent);
+    } finally {
+      stage.venue_ms = Date.now() - venueStarted;
     }
-    deps.logger.info(
-      {
-        event: "poly.mirror.place.tenant",
-        billing_account_id: billingAccountId,
-        grant_id: authz.context.grantId,
-        intent_side: intent.side,
-        intent_usdc: intent.size_usdc,
-        market_id: intent.market_id,
-        client_order_id: intent.client_order_id,
-        execution_mode: "live",
-        paper_enforced: false,
-      },
-      "poly-trade-executor: authorized → placeOrder"
-    );
-    return livePlace(intent);
   };
 
   // At this point `resolved` has been null-checked at top of `buildExecutor`;
@@ -973,6 +1073,7 @@ async function buildExecutor(
       (await adapter.listOpenOrders()).map(mapOpenOrderSummary),
     getPositionShareBalance,
     funderAddress,
+    warmMarket: (tokenId: string) => adapter.warmMarketMetadata(tokenId),
   };
 
   return { executor, funderAddress };
@@ -1112,49 +1213,55 @@ async function buildPaperOnlyExecutor(
   const authorizedPlace = async (
     intent: OrderIntent
   ): Promise<OrderReceipt> => {
-    // AUTHORIZED_PLACE_ONLY applies to paper exactly as it does to live: the
-    // grant row, its scopes, and its per-order / daily / hourly caps decide.
-    // Read fresh on every call, so a revoke that lands after this executor was
-    // cached still denies (CACHE_INVALIDATED_BY_AUTHORIZE).
-    const authz = await paperVenue.authorizeIntent(
-      billingAccountId,
-      toOrderIntentSummary(intent)
-    );
-    if (!authz.ok) {
-      deps.metrics.incr("poly_authorize_denied_total", {
-        reason: authz.reason,
-      });
-      deps.logger.warn(
+    // Only the preflight region can prove no placement dispatch.
+    try {
+      // AUTHORIZED_PLACE_ONLY applies to paper exactly as it does to live: the
+      // grant row, its scopes, and its per-order / daily / hourly caps decide.
+      // Read fresh on every call, so a revoke that lands after this executor was
+      // cached still denies (CACHE_INVALIDATED_BY_AUTHORIZE).
+      const authz = await paperVenue.authorizeIntent(
+        billingAccountId,
+        toOrderIntentSummary(intent)
+      );
+      if (!authz.ok) {
+        deps.metrics.incr("poly_authorize_denied_total", {
+          reason: authz.reason,
+        });
+        deps.logger.warn(
+          {
+            event: "poly.trade.executor.authorize_denied",
+            billing_account_id: billingAccountId,
+            intent_side: intent.side,
+            intent_usdc: intent.size_usdc,
+            reason: authz.reason,
+            execution_mode: "paper",
+          },
+          "poly-trade-executor: authorize denied; refusing paper placeOrder"
+        );
+        throw new PolyTradeExecutorError(
+          "not_authorized",
+          `poly-trade-executor: authorize denied (${authz.reason})`,
+          authz.reason
+        );
+      }
+      deps.logger.info(
         {
-          event: "poly.trade.executor.authorize_denied",
+          event: "poly.mirror.place.tenant",
           billing_account_id: billingAccountId,
           intent_side: intent.side,
           intent_usdc: intent.size_usdc,
-          reason: authz.reason,
+          market_id: intent.market_id,
+          client_order_id: intent.client_order_id,
           execution_mode: "paper",
+          grant_id: authz.grantId,
         },
-        "poly-trade-executor: authorize denied; refusing paper placeOrder"
+        "poly-trade-executor (paper): authorized → placeOrder"
       );
-      throw new PolyTradeExecutorError(
-        "not_authorized",
-        `poly-trade-executor: authorize denied (${authz.reason})`,
-        authz.reason
-      );
+      deps.paperAbortSignal?.throwIfAborted();
+    } catch (error) {
+      if (error instanceof PolyTradeExecutorError) throw error;
+      throw new PlacementPreDispatchError(error);
     }
-    deps.logger.info(
-      {
-        event: "poly.mirror.place.tenant",
-        billing_account_id: billingAccountId,
-        intent_side: intent.side,
-        intent_usdc: intent.size_usdc,
-        market_id: intent.market_id,
-        client_order_id: intent.client_order_id,
-        execution_mode: "paper",
-        grant_id: authz.grantId,
-      },
-      "poly-trade-executor (paper): authorized → placeOrder"
-    );
-    deps.paperAbortSignal?.throwIfAborted();
     return paperPlace(intent);
   };
 

@@ -19,10 +19,14 @@
  * @public
  */
 
+import type { OrderReceipt } from "@cogni/poly-market-provider";
+import { parseUnits } from "viem";
+
 import type {
   LedgerPositionLifecycle,
   LedgerRow,
   LedgerStatus,
+  UpdateStatusInput,
 } from "./order-ledger.types";
 
 export const RESTING_LEDGER_STATUSES = [
@@ -45,16 +49,8 @@ export const TERMINAL_LEDGER_POSITION_LIFECYCLES = [
   "abandoned",
 ] as const satisfies readonly LedgerPositionLifecycle[];
 
-const restingStatuses = new Set<LedgerStatus>(RESTING_LEDGER_STATUSES);
 const positionStatuses = new Set<LedgerStatus>(POSITION_LEDGER_STATUSES);
-const terminalPositionLifecycles = new Set<LedgerPositionLifecycle>(
-	TERMINAL_LEDGER_POSITION_LIFECYCLES,
-);
-const activeOrderPositionLifecycles = new Set<LedgerPositionLifecycle>([
-  "unresolved",
-  "open",
-  "closing",
-]);
+const terminalPositionLifecycles = new Set<LedgerPositionLifecycle>(TERMINAL_LEDGER_POSITION_LIFECYCLES);
 
 export function readLedgerString(row: LedgerRow, key: string): string {
   const value = row.attributes?.[key];
@@ -87,11 +83,13 @@ export function readLedgerPositionLifecycle(
   return row.position_lifecycle;
 }
 
+/** An unresolved request survives every holding lifecycle transition. */
 export function isLedgerRestingOrder(row: LedgerRow): boolean {
-  const lifecycle = readLedgerPositionLifecycle(row);
-  const orderLifecycleActive =
-    lifecycle === null || activeOrderPositionLifecycles.has(lifecycle);
-  return orderLifecycleActive && restingStatuses.has(row.status);
+  if (row.attributes?.order_state_recovery_pending === true) return true;
+  if (ledgerNonExecutionProven(row)) return false;
+  if (row.status === "filled") return false;
+  if (row.status === "canceled") return ledgerFinalCancellationUsdc(row) === null;
+  return true;
 }
 
 export function isLedgerPositionStatus(row: LedgerRow): boolean {
@@ -132,52 +130,58 @@ export function shouldCountLedgerTrade(row: LedgerRow): boolean {
 }
 
 export function shouldCountLedgerMarketIntent(row: LedgerRow): boolean {
-  const lifecycle = readLedgerPositionLifecycle(row);
-	return lifecycle === null || !terminalPositionLifecycles.has(lifecycle);
+  return isLedgerRestingOrder(row) || !isLedgerPositionClosed(row);
 }
 
-/** Conservative capacity reservation; never a claim of held shares. Mirrors
- * reservedIntentUsdc in order-ledger.ts, including authenticated proof only. */
+function reservationNumber(value: unknown, fallback?: number): number {
+  if (value === undefined || value === null) return fallback ?? Number.POSITIVE_INFINITY;
+  if ((typeof value !== "number" && typeof value !== "string") ||
+      (typeof value === "string" && value.trim() === "")) return Number.POSITIVE_INFINITY;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
+}
+
+export function ledgerNonExecutionProven(
+  row: Pick<LedgerRow, "order_id" | "executed_shares" | "attributes"> & { status: string },
+): boolean {
+  const proof = row.attributes?.non_execution_proof as Record<string, unknown> | undefined;
+  return !row.order_id && !(row.executed_shares !== undefined &&
+      (!Number.isFinite(row.executed_shares) || row.executed_shares > 0)) &&
+    reservationNumber(row.attributes?.filled_size_usdc, 0) === 0 &&
+    ["pending", "error", "canceled"].includes(row.status) && !!proof &&
+    ["executor_authorize_denied", "pre_dispatch_retirement", "venue_explicit_rejection"].includes(String(proof.source)) &&
+    typeof proof.observed_at === "string" && proof.observed_at.length > 0 &&
+    typeof proof.reason === "string" && proof.reason.length > 0;
+}
+
+/** Conservative order envelope until final accounting; a finished order counts
+ * only its still-held execution. Mirrors reservedIntentUsdc in order-ledger.ts. */
 export function ledgerCountedIntentUsdc(row: LedgerRow): number {
-	if (!shouldCountLedgerMarketIntent(row)) return 0;
-	const numeric = (value: unknown, fallback?: number): number => {
-		if (value === undefined || value === null)
-			return fallback ?? Number.POSITIVE_INFINITY;
-		if (
-			(typeof value !== "number" && typeof value !== "string") ||
-			(typeof value === "string" && value.trim() === "")
-		)
-			return Number.POSITIVE_INFINITY;
-		const n = Number(value);
-		return Number.isFinite(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
-	};
+  if (ledgerNonExecutionProven(row)) return 0;
+  const filled = reservationNumber(row.attributes?.filled_size_usdc, 0);
+  if (isLedgerRestingOrder(row)) {
+    const intended = reservationNumber(row.attributes?.size_usdc);
+    return intended > 0 ? Math.max(filled, intended) : Number.POSITIVE_INFINITY;
+  }
+  if (!shouldCountLedgerMarketIntent(row)) return 0;
+  const final = ledgerFinalCancellationUsdc(row);
+  if (final !== null) return final;
+  return filled > 0 ? filled : reservationNumber(row.attributes?.size_usdc);
+}
+
+/** Validated terminal cost only; null means the order reservation is unknown. */
+export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order_id" | "status" | "attributes" | "executed_shares">): number | null {
+  if (row.attributes?.order_state_recovery_pending === true) return null;
+  const numeric = reservationNumber;
 	const filled = numeric(row.attributes?.filled_size_usdc, 0);
-	const hasAcceptedShares =
-		row.executed_shares !== undefined &&
+	const hasAcceptedShares = row.executed_shares !== undefined &&
 		(!Number.isFinite(row.executed_shares) || row.executed_shares > 0);
-	const proof = row.attributes?.non_execution_proof as
-		| Record<string, unknown>
-		| undefined;
-	if (
-		!row.order_id &&
-		!hasAcceptedShares &&
-		filled === 0 &&
-		["pending", "error", "canceled"].includes(row.status) &&
-		proof &&
-		(proof.source === "executor_authorize_denied" ||
-			proof.source === "pre_dispatch_retirement") &&
-		typeof proof.observed_at === "string" &&
-		proof.observed_at.length > 0 &&
-		typeof proof.reason === "string" &&
-		proof.reason.length > 0
-	)
-		return 0;
 	const final = row.attributes?.final_order_observation as
 		| Record<string, unknown>
 		| undefined;
 	if (
 		row.status === "canceled" &&
-		(!hasAcceptedShares || filled > 0) &&
+    (!hasAcceptedShares || (filled > 0 && numeric(final?.filled_size_usdc) > 0)) &&
 		row.order_id &&
 		final &&
 		final.source === "venue_get_order" &&
@@ -192,11 +196,89 @@ export function ledgerCountedIntentUsdc(row: LedgerRow): number {
 		].includes(String(final.fill_evidence)) &&
 		final.filled_size_usdc !== undefined &&
 		final.filled_size_usdc !== null &&
+    (typeof final.filled_size_usdc !== "string" || /^[0-9]+(?:\.[0-9]+)?$/.test(final.filled_size_usdc)) &&
+    Number.isFinite(numeric(final.filled_size_usdc)) && Number.isFinite(filled) &&
+    numeric(final.filled_size_usdc) >= filled &&
     ((final.fill_evidence === "explicit_zero_size_matched" && numeric(final.filled_size_usdc) === 0) ||
       (final.fill_evidence === "clob_associated_trades" && numeric(final.filled_size_usdc) > 0) ||
       (final.fill_evidence === "paper_order_receipt" && row.mode === "paper"))
 	) {
 		return Math.max(filled, numeric(final.filled_size_usdc));
   }
-	return Math.max(filled, numeric(row.attributes?.size_usdc));
+	return null;
+}
+
+/** A local cancellation acknowledgement is insufficient: use the exact
+ * authenticated order's final cumulative observation, with explicit evidence. */
+export function finalCancellationObservation(
+	row: Pick<LedgerRow, "mode" | "order_id">,
+	receipt: OrderReceipt,
+	observedAt: string,
+): UpdateStatusInput["final_order_observation"] {
+	if (receipt.status !== "canceled" || receipt.order_id !== row.order_id)
+		return undefined;
+	const cost = receipt.filled_size_usdc;
+	if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0)
+		return undefined;
+	const matched = receipt.attributes?.sizeMatched;
+	const explicitZero =
+		(typeof matched === "number" ||
+			(typeof matched === "string" && /^[0-9]+(?:\.[0-9]+)?$/.test(matched))) &&
+		Number.isFinite(Number(matched)) &&
+		Number(matched) === 0;
+	const shares = receipt.total_shares;
+  if (cost === 0 && shares !== undefined && shares !== 0) return undefined;
+	const price = receipt.fill_price;
+	const coherentFill =
+		typeof shares === "number" &&
+		Number.isFinite(shares) &&
+		shares > 0 &&
+		typeof price === "number" &&
+		Number.isFinite(price) &&
+		price > 0 &&
+		cost > 0 &&
+		Math.abs(shares * price - cost) <= Math.max(0.000001, cost * 0.000001);
+	const evidence =
+		(row.mode === "paper" && (receipt.attributes?.realizedFillSource === undefined || receipt.attributes?.realizedFillSource === "paper_order_receipt")) && (cost === 0 || coherentFill)
+			? ("paper_order_receipt" as const)
+			: cost === 0 && explicitZero
+				? ("explicit_zero_size_matched" as const)
+				: coherentFill &&
+						receipt.attributes?.realizedFillSource === "clob_associated_trades"
+					? ("clob_associated_trades" as const)
+					: undefined;
+	if (!evidence) return undefined;
+	return {
+		source: "venue_get_order",
+		order_id: receipt.order_id,
+		status: "canceled",
+		filled_size_usdc: cost,
+		observed_at: observedAt,
+		fill_evidence: evidence,
+	};
+}
+
+/** Match numeric(..., 8) persistence, including decimal half-up rounding.
+ * Compare the decimal sent to PostgreSQL, never a binary epsilon. Native
+ * receipts may stringify in exponent notation, which parseUnits does not take.
+ */
+export function persistedLedgerAmount(value: number | string): bigint {
+	if (!Number.isFinite(Number(value)) || String(value).trim() === "")
+		throw new Error("ledger_amount_not_finite");
+	const text = String(value);
+	const [coefficient = "", exponent] = text.split(/[eE]/);
+	if (exponent === undefined) return parseUnits(text, 8);
+	const negative = coefficient.startsWith("-");
+	const [whole = "", fraction = ""] = (
+		negative ? coefficient.slice(1) : coefficient
+	).split(".");
+	const digits = whole + fraction;
+	const point = whole.length + Number(exponent);
+	const decimal =
+		point <= 0
+			? `0.${"0".repeat(-point)}${digits}`
+			: point >= digits.length
+				? digits + "0".repeat(point - digits.length)
+				: `${digits.slice(0, point)}.${digits.slice(point)}`;
+	return parseUnits((negative ? "-" : "") + decimal, 8);
 }

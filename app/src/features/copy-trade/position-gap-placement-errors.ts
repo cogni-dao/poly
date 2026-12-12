@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { POLY_CLOB_ERROR_CODES } from "@cogni/poly-market-provider/adapters/polymarket";
-
-const CLOB_ERROR_CODES = new Set<string>(Object.values(POLY_CLOB_ERROR_CODES));
+export { isStructuredClobRejection } from "@/features/trading/clob-executor";
 
 export type RecoverableHardClobRejectionCode =
 	| "below_min_order_size"
@@ -12,42 +10,6 @@ export type RecoverableHardClobRejectionCode =
 
 const CANONICAL_BELOW_MIN_ORDER_SIZE =
 	/^invalid amount for a marketable BUY order \(\$\d+(?:\.\d+)?\), min size: \$\d+(?:\.\d+)? \(https:\/\/clob\.polymarket\.com\/order\)$/;
-
-/**
- * Production bundles may load two copies of the provider package, so
- * `instanceof ClobRejectionError` is not a stable boundary. The error name and
- * complete structured details are the cross-bundle contract. The one generic
- * client error accepted here must carry both the adapter's below-min code and
- * the CLOB's canonical pre-acceptance rejection; transport errors fail closed.
- */
-export function isStructuredClobRejection(error: unknown): boolean {
-	if (!error || typeof error !== "object") return false;
-	const candidate = error as {
-		name?: unknown;
-		message?: unknown;
-		details?: {
-			error_code?: unknown;
-			reason?: unknown;
-			response_keys?: unknown;
-		};
-	};
-	const hasStructuredDetails =
-		candidate.details !== null &&
-		typeof candidate.details === "object" &&
-		typeof candidate.details.error_code === "string" &&
-		CLOB_ERROR_CODES.has(candidate.details.error_code) &&
-		Array.isArray(candidate.details.response_keys) &&
-		candidate.details.response_keys.every((key) => typeof key === "string");
-	if (!hasStructuredDetails) return false;
-	if (candidate.name === "ClobRejectionError") return true;
-	return (
-		candidate.details?.error_code ===
-			POLY_CLOB_ERROR_CODES.belowMinOrderSize &&
-		candidate.details?.reason === POLY_CLOB_ERROR_CODES.belowMinOrderSize &&
-		typeof candidate.message === "string" &&
-		CANONICAL_BELOW_MIN_ORDER_SIZE.test(candidate.message)
-	);
-}
 
 /**
  * Only the adapter's stable explicit-rejection message or the CLOB's canonical

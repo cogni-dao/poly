@@ -20,7 +20,7 @@
  */
 
 import { toUserId } from "@cogni/ids";
-import { noopMetrics, type OrderStatus } from "@cogni/poly-market-provider";
+import { noopMetrics } from "@cogni/poly-market-provider";
 import { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
   type PolyWalletRefreshOutput,
@@ -47,13 +47,13 @@ import {
   type LedgerStatus,
   type PositionActionability,
 } from "@/features/trading";
-import { refreshCurrentPositionsForWallet } from "@/features/wallet-analysis/server/trader-observation-service";
 import { createPolygonPositionBalanceBatchReader } from "@/features/wallet-analysis/server/position-balance-authority";
-import { persistWalletBalanceFact } from "@/features/wallet-analysis/server/wallet-balance-snapshot-service";
+import { refreshCurrentPositionsForWallet } from "@/features/wallet-analysis/server/trader-observation-service";
 import {
   getExecutionSlice,
   invalidateWalletAnalysisCaches,
 } from "@/features/wallet-analysis/server/wallet-analysis-service";
+import { persistWalletBalanceFact } from "@/features/wallet-analysis/server/wallet-balance-snapshot-service";
 import { serverEnv } from "@/shared/env/server-env";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
 import { invalidateDashboardRouteCaches } from "../_lib/dashboard-route-cache";
@@ -75,28 +75,9 @@ const REFRESH_LEDGER_STATUSES = [
 ] satisfies LedgerStatus[];
 const REFRESH_CONCURRENCY = 8;
 
-function mapReceiptStatus(s: OrderStatus): LedgerStatus {
-  switch (s) {
-    case "filled":
-      return "filled";
-    case "partial":
-      return "partial";
-    case "canceled":
-      return "canceled";
-    case "open":
-      return "open";
-    default:
-      return "open";
-  }
-}
-
 function readTokenId(row: LedgerRow): string | null {
   const value = row.attributes?.token_id;
   return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function roundToCents(value: number): number {
-  return Math.round(value * 100) / 100;
 }
 
 export const POST = wrapRouteHandlerWithLogging(
@@ -288,11 +269,10 @@ export const POST = wrapRouteHandlerWithLogging(
             const result = await executor.getOrder(row.order_id);
             syncedIds.add(row.client_order_id);
             if (!("found" in result)) return 0;
-            await container.orderLedger.updateStatus({
+            await container.orderLedger.markOrderId({
               client_order_id: row.client_order_id,
-              status: mapReceiptStatus(result.found.status),
-              filled_size_usdc: result.found.filled_size_usdc,
-              order_id: result.found.order_id,
+              receipt: result.found,
+              observation: "venue_get_order",
             });
             return 1;
           } catch (err) {
@@ -365,12 +345,9 @@ export const POST = wrapRouteHandlerWithLogging(
             const actionability = await classifyAsset(tokenId);
             if (actionability.kind === "data_api_current") {
               dataApiCurrentCount += 1;
-              await container.orderLedger.updateStatus({
-                client_order_id: row.client_order_id,
-                status: row.status,
-                filled_size_usdc: roundToCents(actionability.currentValueUsdc),
-              });
-              return 1;
+              // Holdings were refreshed by their owning observer above. A
+              // current market value cannot replace authenticated fill cost.
+              return 0;
             }
             if (actionability.kind === "onchain_zero") {
               onchainZeroCount += 1;

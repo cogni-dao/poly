@@ -34,6 +34,7 @@ import {
 import {
 	type LateSettleConfig,
 	type LateSettlePlan,
+	lateSettleAdmissionConfigIssue,
 	planLateSettle,
 } from "./late-settle/plan";
 import {
@@ -457,25 +458,58 @@ export type LateSettleAlgorithmInput = LateSettleInput;
 
 const LateSettleConfigSchema = z
 	.object({
-		askMin: z.number().gt(0).lt(1),
-		askMax: z.number().gt(0).lt(1),
+		// MAKER_ONLY: never 0.999 or above.
+		levels: z.array(z.number().gt(0).lt(0.999)).min(1).max(5),
 		marginPerShare: z.number().nonnegative(),
 		perMarketFraction: z.number().gt(0).max(1),
 		allocatedCashUsdc: z.number().nonnegative(),
 		resultMaxAgeSec: z.number().positive(),
 		bookMaxAgeSec: z.number().positive(),
-		tailStopRate: z.number().min(0).lt(1).nullable(),
+		maxFinalAgeSec: z.number().positive(),
+		tailStopRate: z.number().min(0).lt(1),
+		diagnosticCanary: z.boolean().optional(),
+		pricingLossRate: z.number().min(0).lt(1),
+		pricingLossProvenance: z.string().nullable().optional(),
+		settlementCost: z
+			.object({
+				fixedUsdc: z.number().finite().nonnegative(),
+				perShareUsdc: z.number().finite().nonnegative(),
+				provenance: z.string(),
+			})
+			.strict()
+			.nullable()
+			.optional(),
+		cashReturnForecast: z
+			.object({
+				hours: z.number().finite().positive(),
+				basis: z.literal("reservation_to_confirmed_cash_return"),
+				provenance: z.string(),
+			})
+			.strict()
+			.nullable()
+			.optional(),
+		verifierProfile: z
+			.object({
+				id: z.literal("gamma-sports-moneyline"),
+				ruleRevision: z.literal("score-final-v1"),
+			})
+			.strict()
+			.nullable()
+			.optional(),
 		forecastResolutionHours: z.number().positive(),
 		forecastProvenance: z.string().min(1),
 	})
-	.strict()
-	.refine((c) => c.askMin <= c.askMax);
+	.strict();
 
 const finiteNumber = z.number().finite();
 const nullableFinite = finiteNumber.nullable();
 
 const LateSettleResultFactSchema = z
 	.object({
+		verifierProfileId: z.string().optional(),
+		ruleRevision: z.string().optional(),
+		sport: z.string().optional(),
+		protocolVersion: z.string().nullable().optional(),
 		sourceId: z.string().min(1),
 		sourceUri: z.string().min(1),
 		eventId: z.string(),
@@ -492,6 +526,15 @@ const LateSettleResultFactSchema = z
 const LateSettleInputSchema = z
 	.object({
 		nowMs: finiteNumber,
+		assignmentStopped: z.boolean().nullable().optional(),
+		committedCashUsdc: finiteNumber.nonnegative(),
+		tailHistory: z
+			.object({
+				entered: z.number().int().nonnegative(),
+				toZero: z.number().int().nonnegative(),
+			})
+			.strict()
+			.nullable(),
 		candidates: z.array(
 			z
 				.object({
@@ -501,12 +544,13 @@ const LateSettleInputSchema = z
 					winningTokenId: z.string(),
 					losingTokenId: z.string(),
 					bestAsk: nullableFinite,
-					opportunityDepthShares: nullableFinite,
 					tickSize: nullableFinite,
 					minOrderShares: nullableFinite,
 					makerFeePerShare: nullableFinite,
 					bookObservedAtMs: nullableFinite,
 					resultFact: LateSettleResultFactSchema.nullable(),
+					placedLevels: z.array(finiteNumber),
+					heldCostUsdc: finiteNumber.nonnegative(),
 				})
 				.strict(),
 		),
@@ -521,13 +565,23 @@ function lateSettleDecision(
 	input: LateSettleAlgorithmInput,
 	config: LateSettleConfig,
 ): CanonicalAlgorithmDecision {
-	const plan: LateSettlePlan = planLateSettle({
-		nowMs: input.nowMs,
-		candidates: input.candidates,
-		config,
-	});
+	const plan: LateSettlePlan = planLateSettle({ input, config });
+	const unavailableReason =
+		lateSettleAdmissionConfigIssue(config) ??
+		(input.assignmentStopped === null
+			? "assignment_stop_unavailable"
+			: input.tailHistory === null
+				? "tail_history_unavailable"
+				: input.assignmentStopped !== true &&
+						input.tailHistory.entered === 0 &&
+						config.diagnosticCanary !== true
+					? "empty_tail_history_requires_canary"
+					: null);
 	const orders: CanonicalAlgorithmOrder[] = plan.rows.flatMap((row) =>
-		row.reason === "allocated" && row.allocation && row.limit !== null
+		row.reason === "allocated" &&
+		row.level !== null &&
+		row.shares !== null &&
+		row.notionalUsdc !== null
 			? [
 					{
 						market_id: `prediction-market:polymarket:${row.conditionId}`,
@@ -535,22 +589,27 @@ function lateSettleDecision(
 						token_id: row.tokenId,
 						outcome: null,
 						side: "BUY" as const,
-						size_usdc: row.allocation.notionalUsdc,
-						shares: row.allocation.shares,
-						limit_price: row.limit,
+						size_usdc: row.notionalUsdc,
+						shares: row.shares,
+						limit_price: row.level,
 						position_branch: "late_settle",
 					},
 				]
 			: [],
 	);
 	return {
-		status: orders.length > 0 ? "ready" : "skipped",
+		status: unavailableReason
+			? "blocked"
+			: orders.length > 0
+				? "ready"
+				: "skipped",
 		reason:
-			orders.length > 0
+			unavailableReason ??
+			(orders.length > 0
 				? "allocated"
-				: plan.reasonCounts.tail_stop > 0
+				: input.assignmentStopped === true || plan.reasonCounts.tail_stop > 0
 					? "tail_stop"
-					: "no_eligible_market",
+					: "no_eligible_market"),
 		orders,
 		cancellations: [],
 		diagnostics: { source_plan: plan },
@@ -562,9 +621,9 @@ const lateSettleDefinition: AlgorithmDefinition<
 	LateSettleConfig
 > = Object.freeze({
 	algorithmId: "poly.late-settle",
-	codeVersion: "late-settle/plan-v1",
+	codeVersion: "late-settle/ladder-v5",
 	inputContractVersion: LATE_SETTLE_INPUT_CONTRACT_V1,
-	configSchemaVersion: "late-settle-config-v1",
+	configSchemaVersion: "late-settle-config-v3",
 	parseInput: lateSettleInputParser,
 	parseConfig: schemaParser(
 		LateSettleConfigSchema as z.ZodType<LateSettleConfig>,

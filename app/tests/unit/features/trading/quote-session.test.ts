@@ -15,7 +15,9 @@ import {
 	type OrderIntent,
 	type OrderReceipt,
 } from "@cogni/poly-market-provider";
+import { ClobRejectionError } from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it } from "vitest";
+import { finalCancellationObservation } from "@/features/trading/ledger-lifecycle";
 
 import type {
 	MarketExposureRow,
@@ -83,10 +85,15 @@ function harness(options: {
 	failCancel?: Set<string>;
 	/** Venue cancel answer per order id; default `canceled`. */
 	cancelOutcomes?: Record<string, CancelOrderOutcome>;
-	/** Venue order read per order id; default not found. */
+	/** Authenticated order read; default is a proved zero cancellation. */
 	orderReads?: Record<string, GetOrderResult>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
+	terminalError?: boolean;
+	readError?: boolean;
+	placeError?: Error;
+	terminalGate?: Promise<void>;
+	terminalStarted?: () => void;
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
 	hooks?: {
 		decide?: () => void;
@@ -118,17 +125,34 @@ function harness(options: {
 	const intents: OrderIntent[] = [];
 	const markFailures = { left: options.markOrderIdFailures ?? 0 };
 	const openRows = [...(options.openRows ?? [])];
+	const receipts: OrderReceipt[] = [];
+	const errors: Parameters<OrderLedger["markError"]>[0][] = [];
+	const placedRows = new Map<string, OpenOrderRow>();
 	const tenant = {
 		insertPending: async (input: { intent: OrderIntent }) => {
+			placedRows.set(input.intent.client_order_id, {
+				client_order_id: input.intent.client_order_id,
+				order_id: null,
+				status: "pending",
+				billing_account_id: "billing-1",
+				target_id: TARGET,
+				market_id: MARKET,
+				token_id: String(input.intent.attributes?.token_id),
+				created_at: new Date(clock),
+				mode: "live",
+				limit_price: input.intent.limit_price,
+			});
 			clock += delays.insert;
 			options.hooks?.insert?.();
 			log.push(
 				`insert:${input.intent.attributes?.token_id}@${input.intent.limit_price}`,
 			);
-			return "paper" as const;
+			return "live" as const;
 		},
 		findOpenForMarket: async (args: { token_id: string }) =>
-			openRows.filter((row) => row.token_id === args.token_id),
+			[...openRows, ...placedRows.values()].filter(
+				(row) => row.token_id === args.token_id,
+			),
 		recordDecision: async (input: {
 			reason: string | null;
 			outcome: string;
@@ -141,16 +165,50 @@ function harness(options: {
 	} as unknown as TenantOrderLedger;
 	const ledger = {
 		forTenant: () => tenant,
-		markOrderId: async (params: { receipt: OrderReceipt }) => {
+		markOrderId: async (params: {
+			receipt: OrderReceipt;
+			observation?: "venue_get_order";
+		}) => {
+			if (params.observation) {
+				options.terminalStarted?.();
+				await options.terminalGate;
+				if (options.terminalError) throw new Error("terminal write failed");
+				if (
+					params.receipt.status === "canceled" &&
+					!finalCancellationObservation(
+						{ mode: "live", order_id: params.receipt.order_id },
+						params.receipt,
+						new Date(clock).toISOString(),
+					)
+				)
+					throw new Error("unproved cancel");
+			}
 			clock += delays.mark;
 			if ((markFailures.left ?? 0) > 0) {
 				markFailures.left -= 1;
 				log.push(`ack_failed:${params.receipt.order_id}`);
 				throw new Error("statement timeout");
 			}
+			if (params.observation) {
+				receipts.push(params.receipt);
+				if (
+					params.receipt.status === "filled" ||
+					params.receipt.status === "canceled"
+				)
+					placedRows.delete(params.receipt.client_order_id);
+			} else {
+				const row = placedRows.get(params.receipt.client_order_id);
+				if (row)
+					placedRows.set(params.receipt.client_order_id, {
+						...row,
+						order_id: params.receipt.order_id,
+						status: "open",
+					});
+			}
 			log.push(`ack:${params.receipt.order_id}`);
 		},
-		markError: async (params: { client_order_id: string; error: string }) => {
+		markError: async (params: Parameters<OrderLedger["markError"]>[0]) => {
+			errors.push(params);
 			log.push(`error:${params.error}`);
 		},
 		updateStatus: async (params: {
@@ -175,6 +233,7 @@ function harness(options: {
 	} as unknown as OrderLedger;
 	const venue = {
 		placeOrder: async (intent: OrderIntent): Promise<OrderReceipt> => {
+			if (options.placeError) throw options.placeError;
 			placed += 1;
 			clock += delays.venue;
 			intents.push(intent);
@@ -198,7 +257,29 @@ function harness(options: {
 		},
 		getOrder: async (orderId: string): Promise<GetOrderResult> => {
 			log.push(`get_order:${orderId}`);
-			return options.orderReads?.[orderId] ?? { status: "not_found" };
+			if (options.readError) throw new Error("read failed");
+			const read = options.orderReads?.[orderId] ?? {
+				found: {
+					order_id: orderId,
+					client_order_id: "coid",
+					status: "canceled",
+					filled_size_usdc: 0,
+					attributes: { sizeMatched: 0 },
+					submitted_at: new Date(clock).toISOString(),
+				},
+			};
+			if ("found" in read) {
+				const client = intents.find(
+					(_intent, index) => `ord-${index + 1}` === orderId,
+				)?.client_order_id;
+				return {
+					found: {
+						...read.found,
+						client_order_id: client ?? read.found.client_order_id,
+					},
+				};
+			}
+			return read;
 		},
 	};
 	const logger = {
@@ -241,6 +322,8 @@ function harness(options: {
 		inputs,
 		intents,
 		openRows,
+		receipts,
+		errors,
 		tick(ms: number) {
 			clock += ms;
 		},
@@ -249,6 +332,184 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	describe("durable terminal cancellation compatibility", () => {
+		const replace = (input: QuoteDecisionInput) =>
+			decision({
+				signature: input.trigger.reason,
+				orders: [
+					quote(A, input.trigger.reason === "session_start" ? 0.47 : 0.48),
+				],
+				cancellations: input.ownOrders.map((o) => ({
+					orderId: o.orderId,
+					tokenId: o.tokenId,
+					reason: "replaced",
+				})),
+			});
+		it.each([
+			"unconfirmed",
+			"not_found",
+			"read_error",
+			"write_error",
+			"unknown_cancel",
+			"wrong_order",
+			"error_status",
+		])("keeps %s owned without a replacement POST", async (kind) => {
+			const h = harness({
+				decide: replace,
+				terminalError: kind === "write_error",
+				readError: kind === "read_error",
+				cancelOutcomes: { "ord-1": { status: "unconfirmed" } },
+				orderReads: {
+					"ord-1":
+						kind === "not_found"
+							? { status: "not_found" }
+							: {
+									found: {
+										order_id: kind === "wrong_order" ? "other" : "ord-1",
+										client_order_id: "coid",
+										status:
+											kind === "unconfirmed"
+												? "open"
+												: kind === "error_status"
+													? "error"
+													: "canceled",
+										filled_size_usdc: 0,
+										attributes:
+											kind === "unknown_cancel" ? {} : { sizeMatched: 0 },
+										submitted_at: new Date(0).toISOString(),
+									},
+								},
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.session.ownOrders().map((o) => o.orderId)).toEqual(["ord-1"]);
+			expect(h.intents.map((i) => i.limit_price)).toEqual([0.47]);
+			expect(h.receipts).toEqual([]);
+			h.session.wake({ reason: "retry", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.session.ownOrders().map((o) => o.orderId)).toEqual(["ord-1"]);
+			expect(h.intents).toHaveLength(1);
+		});
+
+		it("retries terminal persistence successfully on a later wake", async () => {
+			const options = { decide: replace, terminalError: true };
+			const h = harness(options);
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.session.ownOrders().map((o) => o.orderId)).toEqual(["ord-1"]);
+			expect(h.intents).toHaveLength(1);
+			options.terminalError = false;
+			h.session.wake({ reason: "retry", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.intents.map((i) => i.limit_price)).toEqual([0.47, 0.48]);
+			expect(h.receipts).toHaveLength(1);
+		});
+		it.each([false, true])(
+			"keeps positive fills immediate when terminal persistence fails (%s)",
+			async (terminal) => {
+				const h = harness({
+					decide: replace,
+					terminalError: true,
+					orderReads: {
+						"ord-1": {
+							found: {
+								order_id: "ord-1",
+								client_order_id: "coid",
+								status: terminal ? "canceled" : "partial",
+								filled_size_usdc: 0.94,
+								fill_price: 0.47,
+								total_shares: 2,
+								attributes: { realizedFillSource: "clob_associated_trades" },
+								submitted_at: new Date(0).toISOString(),
+							},
+						},
+					},
+				});
+				await h.session.idle();
+				h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+				await h.session.idle();
+				h.session.wake({ reason: "retry", observedAtMs: h.now() });
+				await h.session.idle();
+				expect(h.inputs.at(-1)?.ownFills).toMatchObject([
+					{ shares: 2, costUsdc: 0.94, recordedAtMs: null },
+				]);
+				expect(h.session.ownOrders().map((o) => o.orderId)).toEqual(["ord-1"]);
+				expect(h.intents).toHaveLength(1);
+				expect(h.receipts).toEqual([]);
+			},
+		);
+		it("releases a proved zero cancellation and permits replacement", async () => {
+			const h = harness({ decide: replace });
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.intents.map((i) => i.limit_price)).toEqual([0.47, 0.48]);
+			expect(h.receipts).toMatchObject([
+				{
+					status: "canceled",
+					filled_size_usdc: 0,
+					attributes: { sizeMatched: 0 },
+				},
+			]);
+		});
+		it("keeps ownership while terminal persistence is pending", async () => {
+			let finish: () => void = () => {};
+			const gate = new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			let started: () => void = () => {};
+			const pending = new Promise<void>((resolve) => {
+				started = resolve;
+			});
+			const h = harness({
+				decide: replace,
+				terminalGate: gate,
+				terminalStarted: started,
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await Promise.race([pending, h.session.idle()]);
+			expect(h.session.ownOrders().map((o) => o.orderId)).toEqual(["ord-1"]);
+			expect(h.intents).toHaveLength(1);
+			finish();
+			await h.session.idle();
+			expect(h.intents).toHaveLength(2);
+		});
+		it("preserves a partial canceled fill in inventory and its exact durable receipt", async () => {
+			const receipt: OrderReceipt = {
+				order_id: "ord-1",
+				client_order_id: "coid",
+				status: "canceled",
+				filled_size_usdc: 0.94,
+				fill_price: 0.47,
+				total_shares: 2,
+				attributes: { realizedFillSource: "clob_associated_trades" },
+				submitted_at: new Date(0).toISOString(),
+			};
+			const h = harness({
+				decide: (input) =>
+					input.ownFills?.length
+						? decision({ signature: "inventory", orders: [] })
+						: replace(input),
+				orderReads: { "ord-1": { found: receipt } },
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.inputs.at(-1)?.ownFills).toMatchObject([
+				{ shares: 2, costUsdc: 0.94 },
+			]);
+			expect(h.receipts).toMatchObject([
+				{ ...receipt, client_order_id: h.intents[0]?.client_order_id },
+			]);
+			expect(h.session.ownOrders()).toEqual([]);
+			expect(h.intents).toHaveLength(1);
+		});
+	});
+
 	it("cancels before it replaces, and records the changed decision first", async () => {
 		const plans = [
 			decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
@@ -270,6 +531,8 @@ describe("quote session", () => {
 		expect(h.log).toEqual([
 			"decision:quoted:placed",
 			"cancel:ord-1",
+			"get_order:ord-1",
+			"ack:ord-1",
 			"marked_canceled:quote_replaced",
 			"insert:1001@0.48",
 			"place:1001@0.48",
@@ -505,9 +768,9 @@ describe("quote session", () => {
 
 	describe("a cancel the venue does not confirm (task.1791071054 finding 1)", () => {
 		it("reads the venue's cancel body: listed, refused with its reason, or neither", () => {
-			expect(cancelOutcomeFromResponse({ canceled: ["0xABC"] }, "0xabc")).toEqual(
-				{ status: "canceled" },
-			);
+			expect(
+				cancelOutcomeFromResponse({ canceled: ["0xABC"] }, "0xabc"),
+			).toEqual({ status: "canceled" });
 			expect(
 				cancelOutcomeFromResponse(
 					{
@@ -572,6 +835,7 @@ describe("quote session", () => {
 							client_order_id: "coid-1",
 							status: "filled",
 							filled_size_usdc: 2.35,
+							attributes: { realizedFillSource: "clob_associated_trades" },
 							fill_price: 0.47,
 							total_shares: 5,
 							submitted_at: new Date(0).toISOString(),
@@ -587,7 +851,7 @@ describe("quote session", () => {
 				"decision:quoted:placed",
 				"cancel:ord-1",
 				"get_order:ord-1",
-				"updated:filled:5:quote_replaced",
+				"ack:ord-1",
 				"decision:inventory_cap:placed",
 			]);
 			expect(h.log).not.toContain("marked_canceled:quote_replaced");
@@ -742,14 +1006,16 @@ describe("quote session", () => {
 			).toBe(true);
 		});
 
-		it("still cancels at the venue when the ledger stays unreachable", async () => {
+		it("retains ownership after cancelling when terminal persistence still fails", async () => {
 			const h = harness({
 				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
 				markOrderIdFailures: 2,
 			});
 			await h.session.idle();
 			expect(h.log).toContain("cancel:ord-1");
-			expect(h.session.ownOrders()).toEqual([]);
+			expect(h.session.ownOrders().map((row) => row.orderId)).toEqual([
+				"ord-1",
+			]);
 			expect(
 				h.lines.some((line) => line.phase === "receipt_write_retry_failed"),
 			).toBe(true);
@@ -897,8 +1163,10 @@ describe("quote session", () => {
 			openRows: [row("coid-old", "ord-old"), row("coid-unacked", null)],
 		});
 		await h.session.idle();
-		expect(h.log.slice(0, 3)).toEqual([
+		expect(h.log.slice(0, 5)).toEqual([
 			"cancel:ord-old",
+			"get_order:ord-old",
+			"ack:ord-old",
 			"marked_canceled:quote_session_stopped",
 			"error:quote_session_unacked_at_restart",
 		]);
@@ -997,4 +1265,80 @@ describe("quote session", () => {
 			new Set(h.intents.map((intent) => intent.client_order_id)).size,
 		).toBe(2);
 	});
+});
+
+describe("quote refusal evidence", () => {
+	it.each([
+		[
+			"venue rejection",
+			new ClobRejectionError("post-only refused", {
+				error_code: "taker_refused",
+				response_keys: ["error"],
+			}),
+			"venue_explicit_rejection",
+		],
+		[
+			"authorization denial",
+			Object.assign(new Error("denied"), {
+				name: "PolyTradeExecutorError",
+				code: "not_authorized",
+			}),
+			"executor_authorize_denied",
+		],
+		[
+			"pre-dispatch stop",
+			new ClobRejectionError("stopped", {
+				error_code: "dispatch_aborted",
+				response_keys: [],
+			}),
+			"pre_dispatch_retirement",
+		],
+		[
+			"below minimum before dispatch",
+			Object.assign(new Error("below minimum"), { code: "BELOW_MARKET_MIN" }),
+			"pre_dispatch_retirement",
+		],
+		[
+			"cross-bundle rejection",
+			Object.assign(new Error("explicit rejection"), {
+				name: "ClobRejectionError",
+				details: { error_code: "taker_refused", response_keys: ["error"] },
+			}),
+			"venue_explicit_rejection",
+		],
+		[
+			"classified transport error",
+			Object.assign(new Error("timeout"), {
+				details: { error_code: "http_error", response_keys: [] },
+			}),
+			undefined,
+		],
+		[
+			"structured executor denial",
+			Object.assign(new Error("denied"), {
+				details: { error_class: "PolyTradeExecutorError", error_code: "authorize_denied", reason: "scope_missing" },
+			}),
+			"executor_authorize_denied",
+		],
+		["transport timeout", new Error("transport timeout"), undefined],
+		["generic rejection text", new Error("CLOB rejected order"), undefined],
+	] as const)(
+		"persists only typed no-order evidence: %s",
+		async (_label, error, source) => {
+			const h = harness({
+				placeError: error,
+				decide: () =>
+					decision({ signature: "refusal", orders: [quote(A, 0.47)] }),
+			});
+			h.session.wake({ reason: "book", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.errors).toHaveLength(1);
+			expect(h.errors[0]?.non_execution_proof?.source).toBe(source);
+			if (source)
+				expect(
+					Date.parse(h.errors[0]?.non_execution_proof?.observed_at ?? ""),
+				).toBe(h.now());
+			await h.session.stop();
+		},
+	);
 });

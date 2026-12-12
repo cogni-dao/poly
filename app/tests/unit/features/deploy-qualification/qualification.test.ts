@@ -1695,7 +1695,8 @@ describe("exported request bounds actual lazy qualification module initializatio
 it("does not invoke native fetch when authorization logging crosses the deadline before placement", async () => {
   const { PaperAdapter } = await import("../../../../../packages/poly-market-provider/src/adapters/paper/paper.adapter");
   vi.doMock("@cogni/poly-market-provider/adapters/paper", () => ({ PaperAdapter }));
-  vi.doMock("@cogni/poly-market-provider/adapters/polymarket", () => ({
+  vi.doMock("@cogni/poly-market-provider/adapters/polymarket", async (importOriginal) => ({
+    ...await importOriginal<typeof import("@cogni/poly-market-provider/adapters/polymarket")>(),
     PolymarketClobAdapter: class { async getMarketConstraints() { throw new Error("unused read-only source"); } },
   }));
   const { createPolyTradeExecutorFactory } = await import("@/bootstrap/capabilities/poly-trade-executor");

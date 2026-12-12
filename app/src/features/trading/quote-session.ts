@@ -31,9 +31,9 @@
  *     cancel fails, stays owned (resting until a price change, the refresh, a
  *     block or stop) with its receipt write retried; never resting unowned.
  *   - POST_ONLY — intents carry `placement: "limit"` and never `allow_taker`.
- *   - CANCEL_IS_VENUE_TRUTH — a cancel the venue did not confirm (refused,
- *     e.g. matched, or not found) reads the order before any terminal ledger
- *     write; a filled order is written filled with its fill, never canceled.
+ *   - CANCEL_IS_VENUE_TRUTH — every cancel reads the exact order and persists
+ *     accepted terminal accounting before releasing ownership; a filled order
+ *     is written filled with its fill, never canceled.
  *   - OWN_FILLS_IMMEDIATE — a fill the session sees itself (cancel read,
  *     place ack) reaches the next decision as `ownFills` at once; a fill
  *     discovered by this evaluation's cancels re-plans before any placement.
@@ -53,6 +53,7 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { placementNonExecutionProof } from "./clob-executor";
 
 import {
 	AlreadyRestingError,
@@ -156,7 +157,7 @@ export interface QuoteVenuePort {
 	placeOrder(intent: OrderIntent): Promise<OrderReceipt>;
 	/** Cancel and report the venue's answer; a returned call is not a cancel. */
 	cancelOrder(orderId: string): Promise<CancelOrderOutcome>;
-	/** Authenticated order read, used when a cancel was not confirmed. */
+	/** Authenticated order read, required after every cancel acknowledgement. */
 	getOrder(orderId: string): Promise<GetOrderResult>;
 }
 
@@ -457,16 +458,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const release = () => {
 			owned = owned.filter((row) => row.orderId !== target.orderId);
 		};
-		if (outcome.status === "canceled" || outcome.status === "unconfirmed") {
-			release();
-			await deps.ledger.markCanceled({
-				client_order_id: target.clientOrderId,
-				reason,
-			});
-			return;
-		}
-		// Refused (matched or already cancelled) or unknown to the venue: read
-		// the order before any terminal write (poly-order-lifecycle).
+		// Every acknowledgement needs an exact authenticated terminal read.
 		const venueReason =
 			outcome.status === "not_canceled" ? outcome.reason : null;
 		let read: GetOrderResult;
@@ -487,29 +479,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			);
 			throw new CancelFailedError(target.orderId);
 		}
-		if (!("found" in read)) {
-			// Unknown to the venue at both calls: nothing rests. The reconciler
-			// re-reads canceled rows without a final observation.
-			release();
-			await deps.ledger.markCanceled({
-				client_order_id: target.clientOrderId,
-				reason,
-			});
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "cancel_settled",
-					order_id: target.orderId,
-					token_id: target.tokenId,
-					venue_outcome: outcome.status,
-					not_canceled_reason: venueReason,
-					venue_status: "not_found",
-				},
-				"quote cancel settled: the venue does not know the order",
-			);
-			return;
+		if (!("found" in read) || read.found.order_id !== target.orderId) {
+			throw new CancelFailedError(target.orderId);
 		}
 		const receipt = read.found;
+		// Inventory sees positive fills even while the order remains unresolved.
+		if (noteFill(target, receipt, "cancel_read")) fillSeen = true;
 		if (RESTING_STATUSES.has(receipt.status)) {
 			log.warn(
 				{
@@ -526,29 +501,27 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			);
 			throw new CancelFailedError(target.orderId);
 		}
+		if (receipt.status !== "filled" && receipt.status !== "canceled") {
+			throw new CancelFailedError(target.orderId);
+		}
+		try {
+			// The shared writer validates exact-order proof and accepted accounting
+			// against durable state, under its row lock, before committing.
+			await deps.ledger.markOrderId({
+				client_order_id: target.clientOrderId,
+				receipt,
+				observation: "venue_get_order",
+			});
+			if (receipt.status === "canceled") {
+				await deps.ledger.markCanceled({
+					client_order_id: target.clientOrderId,
+					reason,
+				});
+			}
+		} catch {
+			throw new CancelFailedError(target.orderId);
+		}
 		release();
-		if (noteFill(target, receipt, "cancel_read")) fillSeen = true;
-		const fillSource = receipt.attributes?.realizedFillSource;
-		await deps.ledger.updateStatus({
-			client_order_id: target.clientOrderId,
-			order_id: target.orderId,
-			status: receipt.status,
-			filled_size_usdc: receipt.filled_size_usdc,
-			...(receipt.fill_price !== undefined
-				? { fill_price: receipt.fill_price }
-				: {}),
-			...(receipt.total_shares !== undefined
-				? { total_shares: receipt.total_shares }
-				: {}),
-			...(receipt.fees_usdc !== undefined
-				? { fees_usdc: receipt.fees_usdc }
-				: {}),
-			...(fillSource === "clob_associated_trades" ||
-			fillSource === "paper_order_receipt"
-				? { realized_fill_source: fillSource }
-				: {}),
-			reason,
-		});
 		markFillRecorded(target.clientOrderId);
 		log.info(
 			{
@@ -604,7 +577,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/**
 	 * A fresh session owns nothing yet: every open row of this identity is an
 	 * orphan of an earlier process. Acknowledged ones are cancelled; unacked
-	 * pending rows cannot be cancelled and are marked error so the slot frees.
+	 * pending rows have unknown submission state: mark error but retain the slot.
 	 */
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
@@ -768,9 +741,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				`${order.tokenId}:${order.level}`,
 				deps.now() + placeRetryMs,
 			);
+			const proof = placementNonExecutionProof(
+				error,
+				new Date(deps.now()).toISOString(),
+			);
 			await deps.ledger.markError({
 				client_order_id: clientOrderId,
 				error: code,
+				...(proof ? { non_execution_proof: proof } : {}),
 			});
 			log.warn(
 				{
@@ -912,55 +890,25 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				return;
 			}
 		}
-		if (outcome.status !== "canceled" && outcome.status !== "unconfirmed") {
-			// CANCEL_IS_VENUE_TRUTH — the venue did not confirm the withdrawal:
-			// read the order and write what it reports (status and order id).
-			// While it may still rest it stays owned; resync retries the row.
-			try {
-				await settleCancel(
-					{
-						orderId: receipt.order_id,
-						clientOrderId,
-						tokenId: ownedOrder?.tokenId ?? "",
-					},
-					"quote_receipt_write_failed",
-					outcome,
-				);
-			} catch (settleError) {
-				if (settleError instanceof CancelFailedError) return;
-				log.error(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "receipt_write_retry_failed",
-						order_id: receipt.order_id,
-						errorCode: errorCode(settleError),
-					},
-					"quote receipt still unrecorded; the venue order no longer rests, the row waits for resync",
-				);
-			}
-			return;
-		}
-		if (ownedOrder) {
-			owned = owned.filter((row) => row.clientOrderId !== clientOrderId);
-		}
 		try {
-			await deps.ledger.markOrderId({
-				client_order_id: clientOrderId,
-				receipt,
-			});
-			await deps.ledger.markCanceled({
-				client_order_id: clientOrderId,
-				reason: "quote_receipt_write_failed",
-			});
-		} catch (retryError) {
+			await settleCancel(
+				{
+					orderId: receipt.order_id,
+					clientOrderId,
+					tokenId: ownedOrder?.tokenId ?? "",
+				},
+				"quote_receipt_write_failed",
+				outcome,
+			);
+		} catch (settleError) {
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "receipt_write_retry_failed",
 					order_id: receipt.order_id,
-					errorCode: errorCode(retryError),
+					errorCode: errorCode(settleError),
 				},
-				"quote receipt still unrecorded; the venue order is cancelled, the row waits for resync",
+				"quote withdrawal unresolved; order stays owned for retry",
 			);
 		}
 	}

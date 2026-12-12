@@ -9,7 +9,10 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
-import { ledgerCountedIntentUsdc } from "@/features/trading/ledger-lifecycle";
+import {
+	ledgerCountedIntentUsdc,
+	ledgerFinalCancellationUsdc,
+} from "@/features/trading/ledger-lifecycle";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import {
 	type InsertPendingInput,
@@ -174,7 +177,7 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			0,
 		],
 		[
-			"zero cannot erase positive fill",
+			"contradictory zero keeps full intent",
 			"canceled",
 			{
 				filled_size_usdc: 2,
@@ -182,7 +185,7 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			},
 			"cancel-order",
 			null,
-			2,
+			4,
 		],
 		[
 			"wrong order proof",
@@ -208,9 +211,23 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			"winner",
 			4,
 		],
-		["resolving remains reserved", "filled", {}, "resolving-order", "resolving", 4],
-    ["redemption pending remains reserved", "filled", {}, "redeem-pending-order", "redeem_pending", 4],
-    ["terminal lifecycle", "filled", {}, "filled-order", "redeemed", 0],
+		[
+			"resolving remains reserved",
+			"filled",
+			{},
+			"resolving-order",
+			"resolving",
+			4,
+		],
+		[
+			"redemption pending remains reserved",
+			"filled",
+			{},
+			"redeem-pending-order",
+			"redeem_pending",
+			4,
+		],
+		["terminal lifecycle", "filled", {}, "filled-order", "redeemed", 0],
 	] as const)(
 		"%s: planning and atomic guards agree",
 		async (_, status, attrs, orderId, lifecycle, amount) => {
@@ -234,6 +251,25 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 				billing_account_id: h.account,
 			});
 			expect(ledgerCountedIntentUsdc(row as LedgerRow)).toBe(amount);
+			if (uniqueAttrs.filled_size_usdc === 2) {
+				expect(row).toMatchObject({
+					order_id: uniqueOrder,
+					status: "canceled",
+				});
+				expect(row?.attributes?.filled_size_usdc).toBe(2);
+				expect(ledgerFinalCancellationUsdc(row as LedgerRow)).toBeNull();
+				const recovery = await h.ledger.listOpenOrPending({
+					olderThanMs: 0,
+					limit: 10000,
+				});
+				expect(
+					recovery.find((r) => r.client_order_id === row?.client_order_id),
+				).toMatchObject({
+					client_order_id: row?.client_order_id,
+					order_id: uniqueOrder,
+					status: "canceled",
+				});
+			}
 			const input = h.intent(1);
 			input.max_market_intent_usdc = amount;
 			await expect(h.ledger.insertPending(input)).rejects.toMatchObject({
@@ -310,18 +346,18 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 	);
 
 	it.each([
-    ["live", "clob_associated_trades", true, 8, 10, 0.8],
-    ["live", "estimated", true, 6, 12, 0.5],
-    ["live", "data_api_activity_position", true, 6, 12, 0.5],
-    ["paper", undefined, true, 8, 10, 0.8],
-    ["paper", "paper_order_receipt", true, 8, 10, 0.8],
-    ["paper", "estimated", true, 6, 12, 0.5],
-    ["paper", "data_api_activity_position", true, 6, 12, 0.5],
-    ["paper", undefined, false, 6, 12, 0.5],
+		["live", "clob_associated_trades", true, 8, 10, 0.8],
+		["live", "estimated", true, 6, 12, 0.5],
+		["live", "data_api_activity_position", true, 6, 12, 0.5],
+		["paper", undefined, true, 8, 10, 0.8],
+		["paper", "paper_order_receipt", true, 8, 10, 0.8],
+		["paper", "estimated", true, 6, 12, 0.5],
+		["paper", "data_api_activity_position", true, 6, 12, 0.5],
+		["paper", undefined, false, 6, 12, 0.5],
 	] as const)(
 		"canceled recovery preserves %s source=%s receiptStamp=%s cost=%s",
 		async (mode, source, receiptStamp, cost, shares, price) => {
-      const h = await harness(mode);
+			const h = await harness(mode);
 			const order = `cost-floor-${h.account}`;
 			const id = await h.seed(
 				"partial",
@@ -329,7 +365,7 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 					size_usdc: 8,
 					filled_size_usdc: 8,
 					...(source ? { realized_fill_source: source } : {}),
-          ...(receiptStamp ? { submitted_at: observed.toISOString() } : {}),
+					...(receiptStamp ? { submitted_at: observed.toISOString() } : {}),
 				},
 				order,
 			);
@@ -337,21 +373,34 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 				.update(polyCopyTradeFills)
 				.set({ shares: "10", price: "0.8" })
 				.where(eq(polyCopyTradeFills.clientOrderId, id));
+			const [prior] = await h.db
+				.select()
+				.from(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, id));
 			// Each observation is internally coherent, but 12 * .5 = 6 cannot
 			// replace an already verified cumulative spend of 10 * .8 = 8.
-			await h.ledger.updateStatus({
+			const update = h.ledger.updateStatus({
 				client_order_id: id,
 				order_id: order,
 				status: "canceled",
 				total_shares: 12,
 				fill_price: 0.5,
 				filled_size_usdc: 6,
-				realized_fill_source: mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
-        final_order_observation: {
-          ...final(order, 6),
-          fill_evidence: mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
-        },
+				realized_fill_source:
+					mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
+				final_order_observation: {
+					...final(order, 6),
+					fill_evidence:
+						mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
+				},
 			});
+			if (cost === 8) {
+				await expect(update).rejects.toThrow(
+					"ledger_final_accounting_unconfirmed",
+				);
+			} else {
+				await expect(update).resolves.toBeUndefined();
+			}
 			const [stored] = await h.db
 				.select()
 				.from(polyCopyTradeFills)
@@ -360,12 +409,24 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			expect(Number(stored?.shares)).toBe(shares);
 			expect(Number(stored?.price)).toBe(price);
 			if (cost === 8) {
+				expect(stored).toEqual(prior);
+				expect(stored).toMatchObject({
+					clientOrderId: id,
+					orderId: order,
+					status: "partial",
+				});
+				expect(stored?.attributes?.realized_fill_source).toBe(source);
 				expect(stored?.attributes?.final_order_observation).toBeUndefined();
 				const recovery = await h.ledger.listOpenOrPending({
 					olderThanMs: 0,
 					limit: 10000,
 				});
-				expect(recovery.some((r) => r.client_order_id === id)).toBe(true);
+				expect(recovery.find((r) => r.client_order_id === id)).toMatchObject({
+					client_order_id: id,
+					order_id: order,
+					status: "partial",
+					executed_shares: 10,
+				});
 			} else {
 				expect(stored?.attributes?.final_order_observation).toMatchObject({
 					filled_size_usdc: 6,
@@ -446,27 +507,50 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 				error: "secondary audit failed",
 				non_execution_proof: deny,
 			});
-			await h.ledger.updateStatus({
-				client_order_id: id,
-				order_id: order,
-				status: "canceled",
-				filled_size_usdc: 0,
-				final_order_observation: final(order, 0),
-			});
+			const [prior] = await h.db
+				.select()
+				.from(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, id));
+			await expect(
+				h.ledger.updateStatus({
+					client_order_id: id,
+					order_id: order,
+					status: "canceled",
+					filled_size_usdc: 0,
+					final_order_observation: final(order, 0),
+				}),
+			).rejects.toThrow("ledger_final_accounting_unconfirmed");
 			const [row] = await h.db
 				.select()
 				.from(polyCopyTradeFills)
 				.where(eq(polyCopyTradeFills.clientOrderId, id));
 			expect(row?.orderId).toBe(order);
-			expect(row?.status).toBe("canceled");
+			expect(row).toEqual(prior);
+			expect(row?.status).toBe("partial");
+			expect(Number(row?.price)).toBe(0.5);
+			const recovery = await h.ledger.listOpenOrPending({
+				olderThanMs: 0,
+				limit: 10000,
+			});
+			expect(recovery.find((r) => r.client_order_id === id)).toMatchObject({
+				client_order_id: id,
+				order_id: order,
+				status: "partial",
+				executed_shares: 2,
+			});
+			const input = h.intent(1);
+			input.max_market_intent_usdc = 4 * (errorFirst ? 2 : 1);
+			await expect(h.ledger.insertPending(input)).rejects.toMatchObject({
+				current_intent_usdc: input.max_market_intent_usdc,
+			});
 			expect(Number(row?.shares)).toBe(2);
 			expect(row?.attributes?.filled_size_usdc).toBe(1);
-      expect(row?.attributes?.final_order_observation).toBeUndefined();
+			expect(row?.attributes?.final_order_observation).toBeUndefined();
 		}
-    // Contradictory zero proof retains each full intent until coherent recovery.
-		expect(
-			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
-		).toBe(8);
+		// Contradictory zero proof retains each full intent until coherent recovery.
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			8,
+		);
 	});
 
 	it("positive legacy shares with missing cumulative cost conflict with zero-fill proof", async () => {

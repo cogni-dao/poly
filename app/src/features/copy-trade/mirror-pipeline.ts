@@ -25,7 +25,6 @@
  * @public
  */
 
-import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
 import {
   clientOrderIdFor,
   type LoggerPort,
@@ -37,14 +36,20 @@ import {
 
 import {
   AlreadyRestingError,
+  finalCancellationObservation,
   type OpenOrderRow,
   type OrderLedger,
   PositionCapReachedError,
 } from "@/features/trading";
-import { isCanonicalTokenId } from "@/shared/util/token-identity";
+import { placementNonExecutionProof } from "@/features/trading/clob-executor";
 import type { WalletActivitySource } from "@/features/wallet-watch";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
+import {
+	diagnosticTokenId,
+	summarizeOrderTokens,
+} from "@/shared/util/order-token-diagnostics";
+import { isCanonicalTokenId } from "@/shared/util/token-identity";
 
 import {
 	ALGORITHM_DEFINITIONS,
@@ -56,11 +61,11 @@ import {
 	fillAlgorithmConfig,
 } from "./algorithm-registry";
 import { targetVwapForToken } from "./plan-mirror";
-import { TargetFallbackReadError } from "./target-book-reads";
 import {
   type EffectivePositionGapBudget,
   effectivePositionGapBudget,
 } from "./position-gap-budget";
+import { TargetFallbackReadError } from "./target-book-reads";
 import type {
   MirrorPositionView,
   MirrorReason,
@@ -210,11 +215,12 @@ export interface MirrorPipelineDeps {
    * SELL cancel pre-step when the target exits a market we still have a
    * resting BUY on. CANCEL_GOES_THROUGH_TENANT_EXECUTOR.
    *
-   * Optional with a no-op fallback for tests that don't exercise the SELL
-   * cancel pre-step. Production bootstrap (`copy-trade-mirror.job` →
-   * `container.ts`) always wires it.
+   * Optional for tests with no resting orders. An occupied slot requires both
+   * cancel and authenticated getOrder; production bootstrap wires both.
    */
 	cancelOrder?: (order_id: string, mode: "live" | "paper") => Promise<void>;
+  /** Authenticated tenant order read, bound to the persisted row venue. */
+  getOrder?: (order_id: string, mode: "live" | "paper") => Promise<import("@cogni/poly-market-provider").GetOrderResult>;
   /**
    * Market-constraint fetch seam — returns `{ minShares }` for a token id so
    * the sizing policy can avoid sub-min submissions (bug.0342). Optional.
@@ -1789,10 +1795,10 @@ async function recordSellSkip(args: {
  * fill pre-step (target exited the market) AND the BUY-side stale-resting
  * cancel-and-replace path (bug.5035: target layered up at higher prices and
  * our resting bid is too low to fill). Idempotent: pending rows (no
- * `order_id` yet) are skipped; the adapter swallows CLOB 404 so concurrent
+ * `order_id` yet) retain their reservation and block continuation; the adapter swallows CLOB 404 so concurrent
  * cancels from the TTL sweeper are harmless. Normal cancellations are exact-token;
- * only unsupported multi-target cleanup has explicit market-wide scope. `cancelOrder` is optional;
- * tests omit it and the loop no-ops.
+ * only unsupported multi-target cleanup has explicit market-wide scope.
+ * Continue only after authenticated terminal accounting commits for every row.
  */
 async function cancelOpenMirrorOrders(args: {
   deps: MirrorPipelineDeps;
@@ -1806,7 +1812,7 @@ async function cancelOpenMirrorOrders(args: {
   const { deps, fill, log, reason, assignmentGuard } = args;
   if (!(await assignmentGuard.check(log, `cancel_${reason}`))) return false;
   const cancelOrder = deps.cancelOrder;
-  if (!cancelOrder) return true;
+
   const tenantLedger = deps.ledger.forTenant({
     billing_account_id: deps.target.billing_account_id,
     created_by_user_id: deps.target.created_by_user_id,
@@ -1823,16 +1829,30 @@ async function cancelOpenMirrorOrders(args: {
     requested_token_id: diagnosticTokenId(args.token_id),
     ...summarizeOrderTokens(open, row => row.token_id),
   }, "mirror pipeline: cancellation lookup completed");
+  let confirmed = true;
   for (const row of open) {
-    if (row.order_id === null) continue;
+    if (row.order_id === null || !cancelOrder || !deps.getOrder) {
+      confirmed = false;
+      log.warn({ event: EVENT_NAMES.POLY_MIRROR_DECISION, phase: "cancel_unconfirmed",
+        client_order_id: row.client_order_id, order_id: row.order_id, reason },
+        "mirror pipeline: pending order or missing authenticated cancellation seam");
+      continue;
+    }
     if (!(await assignmentGuard.check(log, `cancel_dispatch_${reason}`))) {
       return false;
     }
     try {
       await cancelOrder(row.order_id, row.mode);
-      await deps.ledger.markCanceled({
+      const observed = await deps.getOrder(row.order_id, row.mode);
+      if (!("found" in observed) || observed.found.order_id !== row.order_id ||
+          !["canceled", "filled"].includes(observed.found.status) ||
+          !finalCancellationObservation(row, { ...observed.found, status: "canceled" }, new Date().toISOString())) {
+        throw new Error("mirror_cancellation_unconfirmed");
+      }
+      await deps.ledger.markOrderId({
         client_order_id: row.client_order_id,
-        reason,
+        receipt: observed.found,
+        observation: "venue_get_order",
       });
       log.info(
         {
@@ -1857,6 +1877,7 @@ async function cancelOpenMirrorOrders(args: {
 						: "mirror pipeline: canceled resting BUY on target SELL",
       );
     } catch (err: unknown) {
+      confirmed = false;
       log.error(
         {
           event: EVENT_NAMES.POLY_MIRROR_DECISION,
@@ -1869,7 +1890,7 @@ async function cancelOpenMirrorOrders(args: {
       );
     }
   }
-  return true;
+  return confirmed;
 }
 
 /**
@@ -2117,24 +2138,17 @@ async function executeMirrorOrder(
           ? err.name
           : null;
     deps.metrics.incr(MIRROR_PIPELINE_METRICS.placementErrorsTotal, {});
+		const proof = !venueDispatchStarted
+			? {
+					source: "pre_dispatch_retirement" as const,
+					reason: "venue_changed_before_dispatch",
+					observed_at: new Date().toISOString(),
+				}
+			: placementNonExecutionProof(err, new Date().toISOString());
 		await deps.ledger.markError({
 			client_order_id,
 			error: msg,
-			...(!venueDispatchStarted ||
-			(detailsObj.error_class === "PolyTradeExecutorError" &&
-				adapterErrorCode === "authorize_denied")
-				? {
-						non_execution_proof: {
-							source: !venueDispatchStarted
-								? ("pre_dispatch_retirement" as const)
-								: ("executor_authorize_denied" as const),
-							reason: !venueDispatchStarted
-								? "venue_changed_before_dispatch"
-								: "authorize_denied",
-							observed_at: new Date().toISOString(),
-						},
-					}
-				: {}),
+			...(proof ? { non_execution_proof: proof } : {}),
 		});
     emitDecisionMetric(
       deps.metrics,

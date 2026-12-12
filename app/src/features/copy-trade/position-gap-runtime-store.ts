@@ -34,6 +34,7 @@ import {
 	count,
 	desc,
 	eq,
+	exists,
 	gte,
 	inArray,
 	isNull,
@@ -68,10 +69,53 @@ import type {
 	PositionGapOpenBuyOrderV1,
 	PositionGapPriceCohortV1,
 } from "@/features/copy-trade/position-gap-v3/model";
+import {
+	finalCancellationObservation,
+	ledgerFinalCancellationUsdc,
+	ledgerNonExecutionProven,
+	persistedLedgerAmount,
+} from "@/features/trading/ledger-lifecycle";
+import {
+	markOrderReceiptOnDb,
+	monotonicLedgerStatus,
+} from "@/features/trading/order-ledger";
+import type { NonExecutionProof } from "@/features/trading/order-ledger.types";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
+
+type RuntimeTransaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 const CASH_GUARD_SOURCE = "poly_trade_executor.requiredBuyCollateralAtomic/v1";
 const EPSILON = 1e-9;
+
+// The root ledger stores shares at scale 8; runtime shares use scale 12.
+// Compare execution in shares and accepted pre-fee cost in USDC, never intent
+// or price * rounded shares. JSON cost is rounded to the runtime's scale 8.
+// Keep selection and the account fence identical, including missing cost.
+function ledgerAccountingDisagrees() {
+	return sql`(
+		${polyCopyTradeFills.shares} > round(${polyPositionGapActions.filledShares}, 8)
+		OR (
+			${polyCopyTradeFills.status} IN ('filled', 'canceled')
+			AND ${polyCopyTradeFills.attributes}->>'realized_fill_source'
+				IN ('clob_associated_trades', 'paper_order_receipt')
+			AND (
+				${polyCopyTradeFills.shares} IS DISTINCT FROM round(${polyPositionGapActions.filledShares}, 8)
+				OR CASE WHEN jsonb_typeof(${polyCopyTradeFills.attributes}->'filled_size_usdc') = 'number'
+					THEN round((${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric, 8)
+						IS DISTINCT FROM ${polyPositionGapActions.filledUsdc}
+					ELSE true END
+			)
+		)
+	)`;
+}
+
+const HISTORICAL_REJECTION_BATCH_SIZE = 100;
+// Keep these SQL patterns aligned with recoverableHardClobRejectionCode. The
+// decoder remains the final authority; only canonical candidates enter a batch.
+const HISTORICAL_MIN_ERROR = String.raw`invalid amount for a marketable BUY order \(\$[0-9]+(\.[0-9]+)?\), min size: \$[0-9]+(\.[0-9]+)? \(https://clob\.polymarket\.com/order\)`;
+const HISTORICAL_STRUCTURED_BALANCE = String.raw`^PolymarketClobAdapter\.placeOrder: CLOB rejected order \(error_code=(insufficient_allowance, response_keys=\[[^]]*\], reason="insufficient_allowance"|insufficient_balance, response_keys=\[[^]]*\], reason="insufficient_balance"), clob_error="`;
+const HISTORICAL_STRUCTURED_MIN = String.raw`^PolymarketClobAdapter\.placeOrder: CLOB rejected order \(error_code=below_min_order_size, response_keys=\[[^]]*\], reason="below_min_order_size", clob_error="${HISTORICAL_MIN_ERROR}"\)$`;
+const HISTORICAL_LEGACY_ALLOWANCE = String.raw`^not enough balance / allowance: the allowance is not enough -> spender: 0xd91e80cf2e7be2e162c6513ced06f1dd0da35296, allowance: [0-9]+, sum of matched orders: [0-9]+, order amount \(inc\. fees\): [0-9]+ \(https://clob\.polymarket\.com/order\)$`;
 
 export interface PositionGapRuntimeScope {
 	billingAccountId: string;
@@ -477,28 +521,65 @@ export class PositionGapRuntimeStore {
 						eq(polyPositionGapActions.targetId, scope.targetId),
 						eq(polyPositionGapActions.kind, "buy"),
 						inArray(polyPositionGapActions.status, ["filled", "canceled"]),
-						sql`${polyPositionGapActions.filledShares} > 0`,
-						notExists(
-							this.db
-								.select({ one: sql`1` })
-								.from(polyCopyTradeFills)
-								.where(
-									and(
-										eq(
-											polyCopyTradeFills.clientOrderId,
-											polyPositionGapActions.clientOrderId,
-										),
-										eq(
-											polyCopyTradeFills.billingAccountId,
-											scope.billingAccountId,
-										),
-										eq(polyCopyTradeFills.targetId, scope.targetId),
-										or(
-											sql`${polyCopyTradeFills.attributes}->>'realized_fill_source' = 'clob_associated_trades'`,
-											sql`${polyCopyTradeFills.attributes}->>'realized_fill_source' = ${POSITION_GAP_DATA_API_FILL_SOURCE}`,
+						or(
+							sql`${polyPositionGapActions.plannerAction}->>'order_state_recovery_pending' = 'true'`,
+							exists(
+								this.db
+									.select({ one: sql`1` })
+									.from(polyCopyTradeFills)
+									.where(
+										and(
+											eq(
+												polyCopyTradeFills.billingAccountId,
+												scope.billingAccountId,
+											),
+											eq(
+												polyCopyTradeFills.createdByUserId,
+												scope.createdByUserId,
+											),
+											eq(polyCopyTradeFills.targetId, scope.targetId),
+											eq(
+												polyCopyTradeFills.clientOrderId,
+												polyPositionGapActions.clientOrderId,
+											),
+											eq(
+												polyCopyTradeFills.orderId,
+												polyPositionGapActions.orderId,
+											),
+											or(
+												sql`${polyCopyTradeFills.attributes}->>'order_state_recovery_pending' = 'true'`,
+												// A root writer may resolve order state before the runtime
+												// reads its newly recovered execution.
+												ledgerAccountingDisagrees(),
+											),
 										),
 									),
+							),
+							and(
+								sql`${polyPositionGapActions.filledShares} > 0`,
+								notExists(
+									this.db
+										.select({ one: sql`1` })
+										.from(polyCopyTradeFills)
+										.where(
+											and(
+												eq(
+													polyCopyTradeFills.clientOrderId,
+													polyPositionGapActions.clientOrderId,
+												),
+												eq(
+													polyCopyTradeFills.billingAccountId,
+													scope.billingAccountId,
+												),
+												eq(polyCopyTradeFills.targetId, scope.targetId),
+												or(
+													sql`${polyCopyTradeFills.attributes}->>'realized_fill_source' = 'clob_associated_trades'`,
+													sql`${polyCopyTradeFills.attributes}->>'realized_fill_source' = ${POSITION_GAP_DATA_API_FILL_SOURCE}`,
+												),
+											),
+										),
 								),
+							),
 						),
 					),
 				)
@@ -651,9 +732,18 @@ export class PositionGapRuntimeStore {
 			.where(
 				and(
 					eq(polyCopyTradeFills.billingAccountId, scope.billingAccountId),
-					inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
+					or(
+						and(
+							inArray(polyCopyTradeFills.status, [
+								"pending",
+								"open",
+								"partial",
+							]),
+							sql`${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`,
+						),
+						sql`${polyCopyTradeFills.attributes}->>'order_state_recovery_pending' = 'true'`,
+					),
 					sql`${polyCopyTradeFills.attributes}->>'side' = 'BUY'`,
-					sql`${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`,
 				),
 			);
 		return rows.map((row) => {
@@ -699,7 +789,14 @@ export class PositionGapRuntimeStore {
 		scope: PositionGapRuntimeScope,
 		clientOrderIds: readonly string[],
 	): Promise<
-		ReadonlyMap<string, { mode: "live" | "paper"; status: string }>
+		ReadonlyMap<
+			string,
+			{
+				mode: "live" | "paper";
+				status: string;
+				nonExecutionProof: NonExecutionProof | null;
+			}
+		>
 	> {
 		if (clientOrderIds.length === 0) return new Map();
 		const rows = await this.db
@@ -707,6 +804,9 @@ export class PositionGapRuntimeStore {
 				clientOrderId: polyCopyTradeFills.clientOrderId,
 				mode: polyCopyTradeFills.mode,
 				status: polyCopyTradeFills.status,
+				order_id: polyCopyTradeFills.orderId,
+				executedShares: polyCopyTradeFills.shares,
+				attributes: polyCopyTradeFills.attributes,
 			})
 			.from(polyCopyTradeFills)
 			.where(
@@ -725,7 +825,18 @@ export class PositionGapRuntimeStore {
 				}
 				return [
 					row.clientOrderId,
-					{ mode: row.mode, status: row.status },
+					{
+						mode: row.mode,
+						status: row.status,
+						nonExecutionProof: ledgerNonExecutionProven({
+							...row,
+							...(row.executedShares === null
+								? {}
+								: { executed_shares: Number(row.executedShares) }),
+						})
+							? (row.attributes?.non_execution_proof as NonExecutionProof)
+							: null,
+					},
 				] as const;
 			}),
 		);
@@ -797,8 +908,14 @@ export class PositionGapRuntimeStore {
 			.leftJoin(
 				polyAlgorithmInputSnapshots,
 				and(
-					eq(polyAlgorithmInputSnapshots.billingAccountId, polyPositionGapRuns.billingAccountId),
-					eq(polyAlgorithmInputSnapshots.inputSnapshotId, polyPositionGapRuns.inputSnapshotId),
+					eq(
+						polyAlgorithmInputSnapshots.billingAccountId,
+						polyPositionGapRuns.billingAccountId,
+					),
+					eq(
+						polyAlgorithmInputSnapshots.inputSnapshotId,
+						polyPositionGapRuns.inputSnapshotId,
+					),
 				),
 			)
 			.where(
@@ -828,8 +945,11 @@ export class PositionGapRuntimeStore {
 				row.runFacts as unknown as PositionGapRunFactsV1,
 			).snapshot;
 		}
-		return canonical?.snapshot ??
-			((row?.legacySnapshot as TargetBookSnapshotV1 | undefined) ?? null);
+		return (
+			canonical?.snapshot ??
+			(row?.legacySnapshot as TargetBookSnapshotV1 | undefined) ??
+			null
+		);
 	}
 
 	async loadConfirmedCapacity(scope: PositionGapRuntimeScope): Promise<{
@@ -1200,7 +1320,7 @@ export class PositionGapRuntimeStore {
 			if (
 				newBuys.length > 0 &&
 				numberOf(targetReserved?.budget) + newBudget >
-				input.budgetUsdc + EPSILON
+					input.budgetUsdc + EPSILON
 			) {
 				throw new PositionGapReservationConflictError(
 					"budget",
@@ -1212,8 +1332,7 @@ export class PositionGapRuntimeStore {
 			);
 			if (
 				newBuys.length > 0 &&
-				BigInt(accountReserved?.cash ?? "0") + newCashAtomic >
-				walletCashAtomic
+				BigInt(accountReserved?.cash ?? "0") + newCashAtomic > walletCashAtomic
 			) {
 				throw new PositionGapReservationConflictError(
 					"cash",
@@ -1669,7 +1788,11 @@ export class PositionGapRuntimeStore {
 		});
 	}
 
-	async markKnownRejected(actionId: string, detail: string): Promise<boolean> {
+	async markKnownRejected(
+		actionId: string,
+		detail: string,
+		nonExecutionProof?: NonExecutionProof,
+	): Promise<boolean> {
 		return this.db.transaction(async (tx) => {
 			await tx.execute(
 				sql`SELECT 1 FROM ${polyPositionGapActions} WHERE ${polyPositionGapActions.id} = ${actionId} FOR UPDATE`,
@@ -1688,9 +1811,11 @@ export class PositionGapRuntimeStore {
 				) !== null;
 			if (
 				!["reserved", "ledgered", "submitting"].includes(before.status) &&
-				!recoverableAmbiguity
+				!recoverableAmbiguity &&
+				!(before.status === "ambiguous" && nonExecutionProof)
 			)
 				return false;
+			if (before.status === "submitting" && !nonExecutionProof) return false;
 			const durableDetail = recoverableAmbiguity
 				? (before.errorDetail ?? detail)
 				: detail;
@@ -1731,7 +1856,29 @@ export class PositionGapRuntimeStore {
 					updatedAt: new Date(),
 				})
 				.where(eq(polyPositionGapCohorts.id, action.cohortId));
-			if (recoverableAmbiguity && action.clientOrderId) {
+			// This writer owns the phase and the existing narrow historical decoder.
+			// A submitting/ambiguous action needs affirmative evidence; no-ID and
+			// arbitrary stored error strings never release the shared ledger.
+			const proof: NonExecutionProof | undefined =
+				nonExecutionProof ??
+				(recoverableAmbiguity
+					? {
+							source: "venue_explicit_rejection",
+							reason:
+								recoverableHardClobRejectionCode(
+									before.errorDetail,
+									before.submitStartedAt,
+								) ?? "known_rejection",
+							observed_at: new Date().toISOString(),
+						}
+					: before.status === "reserved" || before.status === "ledgered"
+						? {
+								source: "pre_dispatch_retirement",
+								reason: detail || "known_rejected_before_dispatch",
+								observed_at: new Date().toISOString(),
+							}
+						: undefined);
+			if (proof && action.clientOrderId) {
 				const ledgerError =
 					durableDetail.length > 512
 						? `${durableDetail.slice(0, 512)}…`
@@ -1739,18 +1886,15 @@ export class PositionGapRuntimeStore {
 				await tx
 					.update(polyCopyTradeFills)
 					.set({
-						status: "error",
+						status: sql`CASE WHEN ${polyCopyTradeFills.orderId} IS NOT NULL OR ${polyCopyTradeFills.status} IN ('open','partial','filled','canceled') THEN ${polyCopyTradeFills.status} ELSE 'error' END`,
 						updatedAt: new Date(),
 						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
-							{ error: ledgerError },
+							{ error: ledgerError, non_execution_proof: proof },
 						)}::jsonb`,
 					})
 					.where(
 						and(
-							eq(
-								polyCopyTradeFills.billingAccountId,
-								action.billingAccountId,
-							),
+							eq(polyCopyTradeFills.billingAccountId, action.billingAccountId),
 							eq(polyCopyTradeFills.targetId, action.targetId),
 							eq(polyCopyTradeFills.clientOrderId, action.clientOrderId),
 						),
@@ -1779,10 +1923,7 @@ export class PositionGapRuntimeStore {
 			.from(polyPositionGapActions)
 			.where(
 				and(
-					eq(
-						polyPositionGapActions.billingAccountId,
-						scope.billingAccountId,
-					),
+					eq(polyPositionGapActions.billingAccountId, scope.billingAccountId),
 					eq(polyPositionGapActions.targetId, scope.targetId),
 					eq(polyPositionGapActions.kind, "buy"),
 					eq(polyPositionGapActions.status, "ambiguous"),
@@ -1807,81 +1948,239 @@ export class PositionGapRuntimeStore {
 				});
 			}
 		}
+		// Historical markKnownRejected already released the reservation and cohort.
+		// Lock both sides together and repair only the exact, still-unproved ledger.
+		await this.db.transaction(async (tx) => {
+			const legacy = await tx
+				.select({
+					action: {
+						id: polyPositionGapActions.id,
+						clientOrderId: polyPositionGapActions.clientOrderId,
+						errorDetail: polyPositionGapActions.errorDetail,
+						submitStartedAt: polyPositionGapActions.submitStartedAt,
+					},
+					ledger: {
+						billingAccountId: polyCopyTradeFills.billingAccountId,
+						targetId: polyCopyTradeFills.targetId,
+						fillId: polyCopyTradeFills.fillId,
+						status: polyCopyTradeFills.status,
+						orderId: polyCopyTradeFills.orderId,
+						shares: polyCopyTradeFills.shares,
+						attributes: polyCopyTradeFills.attributes,
+					},
+				})
+				.from(polyPositionGapActions)
+				.innerJoin(
+					polyCopyTradeFills,
+					and(
+						eq(
+							polyCopyTradeFills.billingAccountId,
+							polyPositionGapActions.billingAccountId,
+						),
+						eq(polyCopyTradeFills.targetId, polyPositionGapActions.targetId),
+						eq(
+							polyCopyTradeFills.clientOrderId,
+							polyPositionGapActions.clientOrderId,
+						),
+						eq(polyCopyTradeFills.marketId, polyPositionGapActions.marketId),
+						sql`${polyCopyTradeFills.fillId} = 'position-gap-v3:' || ${polyPositionGapActions.actionKey}`,
+						sql`${polyCopyTradeFills.attributes}->>'token_id' = ${polyPositionGapActions.tokenId}`,
+						sql`${polyCopyTradeFills.attributes}->>'position_gap_cohort_key' = ${polyPositionGapActions.cohortKey}`,
+					),
+				)
+				.where(
+					and(
+						eq(polyPositionGapActions.billingAccountId, scope.billingAccountId),
+						eq(polyPositionGapActions.targetId, scope.targetId),
+						eq(polyPositionGapActions.kind, "buy"),
+						eq(polyPositionGapActions.status, "rejected"),
+						eq(polyPositionGapActions.errorCode, "placement_rejected"),
+						isNull(polyPositionGapActions.orderId),
+						sql`${polyPositionGapActions.filledShares} = 0 AND ${polyPositionGapActions.filledUsdc} = 0`,
+						eq(polyCopyTradeFills.status, "error"),
+						isNull(polyCopyTradeFills.orderId),
+						sql`(${polyCopyTradeFills.shares} IS NULL OR ${polyCopyTradeFills.shares} <= 0)`,
+						// Only ordinary zero representations can pass the shared predicate.
+						// Other representations remain fail-closed rather than filling the batch.
+						sql`(${polyCopyTradeFills.attributes}->'filled_size_usdc' IS NULL
+							OR ${polyCopyTradeFills.attributes}->'filled_size_usdc' = 'null'::jsonb
+							OR ${polyCopyTradeFills.attributes}->'filled_size_usdc' = '0'::jsonb
+							OR (jsonb_typeof(${polyCopyTradeFills.attributes}->'filled_size_usdc') = 'string'
+								AND ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^ *[+-]?0+([.]0+)? *$'))`,
+						sql`(${polyPositionGapActions.errorDetail} ~ ${HISTORICAL_STRUCTURED_BALANCE}
+							OR ${polyPositionGapActions.errorDetail} ~ ${HISTORICAL_STRUCTURED_MIN}
+							OR ${polyPositionGapActions.errorDetail} ~ ${`^${HISTORICAL_MIN_ERROR}$`}
+							OR (${polyPositionGapActions.submitStartedAt} < ${sql.param(new Date("2026-10-08T18:30:00.000Z"), polyPositionGapActions.submitStartedAt)}
+								AND ${polyPositionGapActions.errorDetail} ~* ${HISTORICAL_LEGACY_ALLOWANCE}))`,
+						sql`NOT COALESCE(
+							${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source' IN ('executor_authorize_denied', 'pre_dispatch_retirement', 'venue_explicit_rejection')
+							AND jsonb_typeof(${polyCopyTradeFills.attributes}->'non_execution_proof'->'reason') = 'string'
+							AND length(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'reason') > 0
+							AND jsonb_typeof(${polyCopyTradeFills.attributes}->'non_execution_proof'->'observed_at') = 'string'
+							AND length(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'observed_at') > 0, false)`,
+					),
+				)
+				.orderBy(polyPositionGapActions.id, polyCopyTradeFills.fillId)
+				.limit(HISTORICAL_REJECTION_BATCH_SIZE)
+				.for("update");
+			for (const { action, ledger } of legacy) {
+				const code = recoverableHardClobRejectionCode(
+					action.errorDetail,
+					action.submitStartedAt,
+				);
+				if (!code || !action.clientOrderId) continue;
+				const ledgerRow = {
+					status: ledger.status,
+					order_id: ledger.orderId,
+					attributes: ledger.attributes,
+					...(ledger.shares === null
+						? {}
+						: { executed_shares: Number(ledger.shares) }),
+				};
+				if (ledgerNonExecutionProven(ledgerRow)) continue;
+				const proof: NonExecutionProof = {
+					source: "venue_explicit_rejection",
+					reason: code,
+					observed_at: new Date().toISOString(),
+				};
+				if (
+					!ledgerNonExecutionProven({
+						...ledgerRow,
+						attributes: { ...ledger.attributes, non_execution_proof: proof },
+					})
+				)
+					continue;
+				await tx
+					.update(polyCopyTradeFills)
+					.set({
+						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ non_execution_proof: proof })}::jsonb`,
+						updatedAt: new Date(),
+					})
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, ledger.billingAccountId),
+							eq(polyCopyTradeFills.targetId, ledger.targetId),
+							eq(polyCopyTradeFills.fillId, ledger.fillId),
+						),
+					);
+				recovered.push({
+					id: action.id,
+					clientOrderId: action.clientOrderId,
+					errorCode: code,
+				});
+			}
+		});
 		return recovered;
 	}
 
-	/**
-	 * Release a runtime BUY only after the shared ledger reconciler has observed
-	 * typed CLOB `not_found` beyond its configured grace window, or the actor has
-	 * matched a no-order-id ambiguity to durable `never_placed` ledger evidence.
-	 * The evidence check remains outside this transition; admitting `ambiguous`
-	 * here is what lets that already-proven terminal state retire durably.
-	 */
-	async markVenueNotFoundCanceled(actionId: string): Promise<void> {
-		await this.db.transaction(async (tx) => {
-			await tx.execute(
-				sql`SELECT 1 FROM ${polyPositionGapActions} WHERE ${polyPositionGapActions.id} = ${actionId} FOR UPDATE`,
-			);
-			const [action] = await tx
-				.select()
+	/** A historical not-found label is only a lookup hint, never release proof. */
+	async markVenueNotFoundCanceled(actionId: string): Promise<boolean> {
+		return this.db.transaction(async (tx) => {
+			const [row] = await tx
+				.select({ action: polyPositionGapActions, ledger: polyCopyTradeFills })
 				.from(polyPositionGapActions)
+				.innerJoin(
+					polyCopyTradeFills,
+					and(
+						eq(
+							polyCopyTradeFills.clientOrderId,
+							polyPositionGapActions.clientOrderId,
+						),
+						eq(
+							polyCopyTradeFills.billingAccountId,
+							polyPositionGapActions.billingAccountId,
+						),
+						eq(
+							polyCopyTradeFills.createdByUserId,
+							polyPositionGapActions.createdByUserId,
+						),
+						eq(polyCopyTradeFills.targetId, polyPositionGapActions.targetId),
+					),
+				)
 				.where(eq(polyPositionGapActions.id, actionId))
-				.limit(1);
+				.limit(1)
+				.for("update");
+			if (!row) return false;
+			const { action, ledger } = row;
+			if (ledger.mode !== "live" && ledger.mode !== "paper") return false;
+			const evidence = {
+				mode: ledger.mode === "paper" ? ("paper" as const) : ("live" as const),
+				status: ledger.status,
+				order_id: ledger.orderId,
+				attributes: ledger.attributes,
+				...(ledger.shares === null
+					? {}
+					: { executed_shares: Number(ledger.shares) }),
+			};
+			const cost =
+				ledger.status === "canceled"
+					? ledgerFinalCancellationUsdc({ ...evidence, status: "canceled" })
+					: null;
 			if (
-				!action ||
+				cost !== null &&
+				ledger.orderId &&
+				(!action.orderId || action.orderId === ledger.orderId)
+			) {
+				await this.applyPlacementReceipt(
+					tx,
+					actionId,
+					{
+						order_id: ledger.orderId,
+						client_order_id: ledger.orderId,
+						status: "canceled",
+						filled_size_usdc: cost,
+						total_shares: Number(ledger.shares ?? 0),
+						fill_price: Number(ledger.price ?? 0),
+						submitted_at: ledger.updatedAt.toISOString(),
+						attributes: {
+							realizedFillSource: ledger.attributes?.realized_fill_source,
+							sizeMatched: Number(ledger.shares ?? 0),
+						},
+					},
+					"venue_get_order",
+				);
+				return !["filled", "canceled", "rejected"].includes(action.status);
+			}
+			if (
+				!ledgerNonExecutionProven(evidence) ||
+				action.orderId ||
+				numberOf(action.filledShares) > 0 ||
+				numberOf(action.filledUsdc) > 0 ||
 				["filled", "canceled", "rejected"].includes(action.status)
 			)
-				return;
-			const desiredShares = numberOf(action.desiredShares);
-			const filledShares = numberOf(action.filledShares);
-			const unfilledShares = Math.max(0, desiredShares - filledShares);
-			const intended = numberOf(action.notionalUsdc);
-			const filled = numberOf(action.filledUsdc);
+				return false;
 			await tx
 				.update(polyPositionGapActions)
 				.set({
 					status: "canceled",
-					venueStatus: "not_found_after_grace",
-					errorCode: "clob_not_found",
+					venueStatus: "never_placed",
+					errorCode: "never_placed",
 					completedAt: new Date(),
 					updatedAt: new Date(),
 				})
 				.where(eq(polyPositionGapActions.id, action.id));
 			await tx
-				.update(polyPositionGapActions)
-				.set({
-					status: "canceled",
-					errorCode: "clob_not_found",
-					completedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.where(
-					and(
-						eq(polyPositionGapActions.relatedBuyActionId, action.id),
-						eq(polyPositionGapActions.status, "cancel_requested"),
-					),
-				);
-			await tx
 				.update(polyPositionGapReservations)
 				.set({
-					releasedBudgetUsdc: Math.max(0, intended - filled).toString(),
+					releasedBudgetUsdc: polyPositionGapReservations.budgetNotionalUsdc,
 					releasedCashGuardAtomic:
 						polyPositionGapReservations.executorCashGuardAtomic,
-					state: filled > EPSILON ? "active" : "released",
-					releaseReason: "clob_not_found",
-					...(filled > EPSILON ? {} : { releasedAt: new Date() }),
+					state: "released",
+					releaseReason: "non_execution_proven",
+					releasedAt: new Date(),
 					updatedAt: new Date(),
 				})
 				.where(eq(polyPositionGapReservations.buyActionId, action.id));
 			await tx
 				.update(polyPositionGapCohorts)
 				.set({
-					openOrderShares: sql`GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${unfilledShares})`,
-					remainingShares: sql`LEAST(GREATEST(0, ${polyPositionGapCohorts.allowedMirrorShares} - ${polyPositionGapCohorts.acquiredShares}), ${polyPositionGapCohorts.remainingShares} + ${unfilledShares})`,
-					status: filled > EPSILON ? "exhausted" : "available",
+					openOrderShares: sql`GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${action.desiredShares ?? "0"})`,
+					remainingShares: sql`LEAST(GREATEST(0, ${polyPositionGapCohorts.allowedMirrorShares} - ${polyPositionGapCohorts.acquiredShares}), ${polyPositionGapCohorts.remainingShares} + ${action.desiredShares ?? "0"})`,
+					status: "available",
 					updatedAt: new Date(),
 				})
 				.where(eq(polyPositionGapCohorts.id, action.cohortId));
+			return true;
 		});
 	}
 
@@ -1892,7 +2191,14 @@ export class PositionGapRuntimeStore {
 		const rows = await this.db
 			.select({
 				actionId: polyPositionGapActions.id,
-				ledgerStatus: polyCopyTradeFills.status,
+				clientOrderId: polyPositionGapActions.clientOrderId,
+				ledgerBillingAccountId: polyCopyTradeFills.billingAccountId,
+				ledgerTargetId: polyCopyTradeFills.targetId,
+				mode: polyCopyTradeFills.mode,
+				status: polyCopyTradeFills.status,
+				order_id: polyCopyTradeFills.orderId,
+				executedShares: polyCopyTradeFills.shares,
+				attributes: polyCopyTradeFills.attributes,
 				reason: sql<string | null>`${polyCopyTradeFills.attributes}->>'reason'`,
 			})
 			.from(polyPositionGapActions)
@@ -1905,10 +2211,7 @@ export class PositionGapRuntimeStore {
 			)
 			.where(
 				and(
-					eq(
-						polyPositionGapActions.billingAccountId,
-						scope.billingAccountId,
-					),
+					eq(polyPositionGapActions.billingAccountId, scope.billingAccountId),
 					eq(polyPositionGapActions.targetId, scope.targetId),
 					eq(polyPositionGapActions.kind, "buy"),
 					inArray(polyPositionGapActions.status, [
@@ -1931,219 +2234,410 @@ export class PositionGapRuntimeStore {
 					),
 				),
 			);
+		let recovered = 0;
 		for (const row of rows) {
-			if (row.ledgerStatus === "canceled" && row.reason === "clob_not_found") {
-				await this.markVenueNotFoundCanceled(row.actionId);
-			} else if (row.ledgerStatus === "error" && row.reason === "never_placed") {
-				await this.markKnownRejected(row.actionId, "never_placed");
+			if (row.status === "canceled" && row.reason === "clob_not_found") {
+				if (await this.markVenueNotFoundCanceled(row.actionId)) recovered++;
+			} else if (
+				row.status === "error" &&
+				row.reason === "never_placed" &&
+				row.clientOrderId &&
+				row.ledgerBillingAccountId === scope.billingAccountId &&
+				row.ledgerTargetId === scope.targetId
+			) {
+				if (row.mode !== "live" && row.mode !== "paper") {
+					throw new Error(
+						`position-gap ledger row has invalid venue binding: ${row.clientOrderId}`,
+					);
+				}
+				if (
+					ledgerNonExecutionProven({
+						...row,
+						...(row.executedShares === null
+							? {}
+							: { executed_shares: Number(row.executedShares) }),
+					})
+				)
+					if (
+						await this.markKnownRejected(
+							row.actionId,
+							"never_placed",
+							row.attributes?.non_execution_proof as NonExecutionProof,
+						)
+					)
+						recovered++;
 			}
 		}
-		return rows.length;
+
+		// The actor already calls this after its bounded native order reads and
+		// before planning. Missing reads or unselected repairs cannot permit dispatch.
+		await this.assertNoOrderRecoveryPending(scope);
+		return recovered;
 	}
 
 	async markPlacementReceipt(
 		actionId: string,
 		receipt: OrderReceipt,
+		observation?: "venue_get_order",
 	): Promise<void> {
-		await this.db.transaction(async (tx) => {
-			await tx.execute(
-				sql`SELECT 1 FROM ${polyPositionGapActions} WHERE ${polyPositionGapActions.id} = ${actionId} FOR UPDATE`,
+		const recoveryPending = await this.db.transaction((tx) =>
+			this.applyPlacementReceipt(tx, actionId, receipt, observation),
+		);
+		// The observation and restored headroom must survive this refusal.
+		if (recoveryPending)
+			throw new Error("position_gap_order_state_recovery_pending");
+	}
+
+	private async applyPlacementReceipt(
+		tx: RuntimeTransaction,
+		actionId: string,
+		receipt: OrderReceipt,
+		observation?: "venue_get_order",
+	): Promise<boolean | undefined> {
+		await tx.execute(
+			sql`SELECT 1 FROM ${polyPositionGapActions} WHERE ${polyPositionGapActions.id} = ${actionId} FOR UPDATE`,
+		);
+		const [before] = await tx
+			.select()
+			.from(polyPositionGapActions)
+			.where(eq(polyPositionGapActions.id, actionId))
+			.limit(1);
+		if (!before) return;
+		// CLOB getOrder reports its venue ID as client_order_id. Bind that read
+		// through the persisted action, never through the upstream client field.
+		if (
+			!before.clientOrderId ||
+			(observation !== "venue_get_order" &&
+				receipt.client_order_id !== before.clientOrderId) ||
+			(before.orderId !== null && before.orderId !== receipt.order_id)
+		)
+			throw new Error("position_gap_receipt_identity_mismatch");
+		if (receipt.status === "canceled" && observation !== "venue_get_order")
+			throw new Error("position_gap_cancellation_unconfirmed");
+		let acceptedLedgerStatus: Awaited<ReturnType<typeof markOrderReceiptOnDb>>;
+		if (observation === "venue_get_order") {
+			// The shared writer rejects incomplete, stale or contradictory terminal
+			// accounting. Its savepoint and the runtime reservation commit together.
+			acceptedLedgerStatus = await markOrderReceiptOnDb(
+				tx,
+				{
+					client_order_id: before.clientOrderId,
+					receipt,
+					observation,
+				},
+				and(
+					eq(polyCopyTradeFills.billingAccountId, before.billingAccountId),
+					eq(polyCopyTradeFills.createdByUserId, before.createdByUserId),
+					eq(polyCopyTradeFills.targetId, before.targetId),
+					eq(polyCopyTradeFills.clientOrderId, before.clientOrderId),
+				) ?? sql`false`,
+				true,
 			);
-			const [before] = await tx
-				.select()
-				.from(polyPositionGapActions)
-				.where(eq(polyPositionGapActions.id, actionId))
-				.limit(1);
-			if (!before) return;
-			const observedFilledUsdc = Math.max(0, receipt.filled_size_usdc ?? 0);
-			const observedFilledShares = Math.max(
-				0,
-				receipt.total_shares ??
-					(receipt.fill_price && receipt.fill_price > 0
-						? observedFilledUsdc / receipt.fill_price
-						: 0),
-			);
-			const oldFilledShares = numberOf(before.filledShares);
-			const oldFilledUsdc = numberOf(before.filledUsdc);
-			const desiredShares = numberOf(before.desiredShares);
-			const intendedNotional = numberOf(before.notionalUsdc);
-			const authoritativeTradeCost =
-				receipt.attributes?.realizedFillSource === "clob_associated_trades";
-			const priorTradeCostSource =
-				before.plannerAction.realized_fill_source ===
-				"clob_associated_trades";
-			const authoritativeObservationIsCurrent =
-				authoritativeTradeCost &&
-				(observedFilledShares > oldFilledShares + EPSILON ||
-					(!priorTradeCostSource &&
-						observedFilledShares + EPSILON >= oldFilledShares));
-			const filledShares = Math.min(
-				desiredShares,
-				Math.max(oldFilledShares, observedFilledShares),
-			);
-			const filledUsdc = Math.min(
-				intendedNotional,
-				authoritativeObservationIsCurrent
-					? observedFilledUsdc
-					: Math.max(oldFilledUsdc, observedFilledUsdc),
-			);
-			const deltaFilledShares = Math.max(0, filledShares - oldFilledShares);
-			const observedStatus = statusFromReceipt(receipt.status);
-			const nextStatus = nextActionStatus(before.status, observedStatus);
-			const correctsTerminalTradeCost =
-				nextStatus === null &&
-				authoritativeObservationIsCurrent &&
-				["filled", "canceled"].includes(before.status);
-			if (nextStatus === null && !correctsTerminalTradeCost) return;
-			const status = (nextStatus ?? before.status) as
-				| "open"
-				| "partial"
-				| "filled"
-				| "cancel_requested"
-				| "canceled";
-			const limitPrice = numberOf(before.limitPrice);
-			const unfilledShares = Math.max(0, desiredShares - filledShares);
-			await tx
-				.update(polyPositionGapActions)
-				.set({
-					orderId: receipt.order_id,
-					status,
-					venueStatus: receipt.status,
-					venueObservedAt: new Date(),
-					filledShares: filledShares.toString(),
-					filledUsdc: filledUsdc.toString(),
-					plannerAction: authoritativeObservationIsCurrent
+		}
+		// The ledger made this decision under its row lock, after any competing
+		// cancellation. Keep all projections unchanged for the refused observation.
+		if (
+			receipt.status === "partial" &&
+			acceptedLedgerStatus === "canceled" &&
+			before.plannerAction.order_state_recovery_pending !== true
+		)
+			return;
+		const observedFilledUsdc = Math.max(0, receipt.filled_size_usdc ?? 0);
+		const observedFilledShares = Math.max(
+			0,
+			receipt.total_shares ??
+				(receipt.fill_price && receipt.fill_price > 0
+					? observedFilledUsdc / receipt.fill_price
+					: 0),
+		);
+		const oldFilledShares = numberOf(before.filledShares);
+		const oldFilledUsdc = numberOf(before.filledUsdc);
+		const desiredShares = numberOf(before.desiredShares);
+		const intendedNotional = numberOf(before.notionalUsdc);
+		const authoritativeTradeCost =
+			receipt.attributes?.realizedFillSource === "clob_associated_trades";
+		const priorTradeCostSource =
+			before.plannerAction.realized_fill_source === "clob_associated_trades";
+		const authoritativeObservationIsCurrent =
+			authoritativeTradeCost &&
+			(observedFilledShares > oldFilledShares + EPSILON ||
+				(!priorTradeCostSource &&
+					observedFilledShares + EPSILON >= oldFilledShares));
+		const authenticatedTerminal =
+			observation === "venue_get_order" &&
+			["filled", "canceled"].includes(receipt.status);
+		if (
+			authenticatedTerminal &&
+			(observedFilledShares < oldFilledShares - EPSILON ||
+				(priorTradeCostSource &&
+					observedFilledShares > oldFilledShares + EPSILON &&
+					observedFilledUsdc < oldFilledUsdc - EPSILON))
+		)
+			throw new Error("position_gap_final_accounting_regressed");
+		const filledShares = authenticatedTerminal
+			? observedFilledShares
+			: Math.min(
+					desiredShares,
+					Math.max(oldFilledShares, observedFilledShares),
+				);
+		const filledUsdc = authenticatedTerminal
+			? observedFilledUsdc
+			: Math.min(
+					intendedNotional,
+					authoritativeObservationIsCurrent
+						? observedFilledUsdc
+						: Math.max(oldFilledUsdc, observedFilledUsdc),
+				);
+		const deltaFilledShares = Math.max(0, filledShares - oldFilledShares);
+		const recoveryWasPending =
+			before.plannerAction.order_state_recovery_pending === true;
+		const recoveryPending =
+			acceptedLedgerStatus === "error" ||
+			(recoveryWasPending && !authenticatedTerminal);
+		const observedStatus = statusFromReceipt(receipt.status);
+
+		const nextStatus = recoveryPending
+			? before.status
+			: authenticatedTerminal && before.status === "ambiguous"
+				? observedStatus
+				: authenticatedTerminal &&
+						["filled", "canceled"].includes(before.status)
+					? // Match the accepted shared ledger transition, including a late fill
+						// after cancellation, without downgrading an already filled order.
+						statusFromReceipt(
+							monotonicLedgerStatus(before.status, observedStatus),
+						)
+					: nextActionStatus(before.status, observedStatus);
+		const correctsTerminalTradeCost =
+			nextStatus === null &&
+			(authenticatedTerminal || authoritativeObservationIsCurrent) &&
+			["filled", "canceled"].includes(before.status);
+		if (nextStatus === null && !correctsTerminalTradeCost) return;
+		const status = (nextStatus ?? before.status) as
+			| "open"
+			| "partial"
+			| "filled"
+			| "cancel_requested"
+			| "canceled";
+		const limitPrice = numberOf(before.limitPrice);
+		const unfilledShares = Math.max(0, desiredShares - filledShares);
+		const [reservation] = await tx
+			.select()
+			.from(polyPositionGapReservations)
+			.where(eq(polyPositionGapReservations.buyActionId, actionId))
+			.limit(1);
+		const priorSettlement =
+			reservation?.state === "released" &&
+			["winner_redeemed", "loser_terminal"].includes(
+				reservation.releaseReason ?? "",
+			)
+				? {
+						reason: reservation.releaseReason,
+						released_at: reservation.releasedAt?.toISOString() ?? null,
+					}
+				: (before.plannerAction.order_state_recovery_prior_settlement as
+						| { reason: string; released_at: string | null }
+						| undefined);
+		await tx
+			.update(polyPositionGapActions)
+			.set({
+				orderId: receipt.order_id,
+				status,
+				venueStatus: receipt.status,
+				venueObservedAt: new Date(),
+				filledShares: filledShares.toString(),
+				filledUsdc: filledUsdc.toString(),
+				plannerAction: {
+					...before.plannerAction,
+					...(recoveryPending || recoveryWasPending
 						? {
-								...before.plannerAction,
+								order_state_recovery_prior_settlement: recoveryPending
+									? (priorSettlement ?? null)
+									: null,
+							}
+						: {}),
+					...(recoveryPending || recoveryWasPending
+						? {
+								order_state_recovery_pending: recoveryPending,
+							}
+						: {}),
+					...(observation === "venue_get_order"
+						? {
+								fill_accounting_last_attempt_at: new Date().toISOString(),
+							}
+						: {}),
+					...(authoritativeObservationIsCurrent ||
+					(authenticatedTerminal && authoritativeTradeCost)
+						? {
 								realized_fill_source: "clob_associated_trades",
 								fill_accounting_status: "verified",
 								fill_accounting_last_attempt_at: new Date().toISOString(),
 							}
-						: before.plannerAction,
-					errorCode: authoritativeObservationIsCurrent ? null : before.errorCode,
-					errorDetail: authoritativeObservationIsCurrent ? null : before.errorDetail,
-					submittedAt: new Date(),
-					...(status === "filled" || status === "canceled"
-						? { completedAt: new Date() }
+						: {}),
+				},
+				errorCode: recoveryPending
+					? "order_state_recovery_pending"
+					: authenticatedTerminal || authoritativeObservationIsCurrent
+						? null
+						: before.errorCode,
+				errorDetail: recoveryPending
+					? "Authenticated nonterminal state contradicts final cancellation; exact-order reconciliation required"
+					: authenticatedTerminal || authoritativeObservationIsCurrent
+						? null
+						: before.errorDetail,
+				submittedAt: new Date(),
+				...(status === "filled" || status === "canceled"
+					? { completedAt: new Date() }
+					: {}),
+				updatedAt: new Date(),
+			})
+			.where(eq(polyPositionGapActions.id, actionId));
+		if (status === "canceled") {
+			await tx
+				.update(polyPositionGapActions)
+				.set({
+					status: "canceled",
+					completedAt: new Date(),
+					updatedAt: new Date(),
+				})
+				.where(
+					and(
+						eq(polyPositionGapActions.kind, "cancel"),
+						eq(polyPositionGapActions.relatedBuyActionId, actionId),
+						eq(polyPositionGapActions.status, "cancel_requested"),
+					),
+				);
+		}
+
+		const remainingWorstCaseNotional =
+			!recoveryPending && (status === "filled" || status === "canceled")
+				? 0
+				: unfilledShares * limitPrice;
+		const desiredCashGuard = requiredBuyCollateralAtomic(
+			remainingWorstCaseNotional,
+		);
+
+		if (reservation) {
+			const originalGuard = BigInt(reservation.executorCashGuardAtomic);
+			const releasedGuardNow =
+				originalGuard > desiredCashGuard
+					? originalGuard - desiredCashGuard
+					: 0n;
+			const releasedGuard = recoveryPending
+				? releasedGuardNow
+				: releasedGuardNow > BigInt(reservation.releasedCashGuardAtomic)
+					? releasedGuardNow
+					: BigInt(reservation.releasedCashGuardAtomic);
+			const activeBudget = recoveryPending
+				? Math.max(intendedNotional, filledUsdc + remainingWorstCaseNotional)
+				: Math.min(intendedNotional, filledUsdc + remainingWorstCaseNotional);
+			const holdingSettled = priorSettlement != null;
+			// A settled holding is separate from this order's uncertain remainder.
+			const releasedBudget = recoveryPending
+				? 0
+				: holdingSettled
+					? intendedNotional
+					: authenticatedTerminal
+						? Math.max(0, intendedNotional - activeBudget)
+						: Math.max(
+								numberOf(reservation.releasedBudgetUsdc),
+								intendedNotional - activeBudget,
+							);
+			await tx
+				.update(polyPositionGapReservations)
+				.set({
+					filledCostUsdc: filledUsdc.toString(),
+					...((recoveryPending || !holdingSettled) &&
+					(filledUsdc > EPSILON || recoveryPending)
+						? {
+								state: "active" as const,
+								releasedAt: null,
+								releaseReason: null,
+							}
+						: {}),
+					releasedBudgetUsdc: releasedBudget.toString(),
+					releasedCashGuardAtomic: releasedGuard.toString(),
+					...(!recoveryPending && priorSettlement
+						? {
+								state: "released" as const,
+								releaseReason: priorSettlement.reason,
+								releasedAt: priorSettlement.released_at
+									? new Date(priorSettlement.released_at)
+									: new Date(),
+							}
+						: {}),
+					...(!recoveryPending && status === "canceled" && filledUsdc <= EPSILON
+						? {
+								state: "released" as const,
+								releaseReason: "venue_cancel_confirmed",
+								releasedAt: new Date(),
+							}
 						: {}),
 					updatedAt: new Date(),
 				})
-				.where(eq(polyPositionGapActions.id, actionId));
-			if (status === "canceled") {
-				await tx
-					.update(polyPositionGapActions)
-					.set({
-						status: "canceled",
-						completedAt: new Date(),
-						updatedAt: new Date(),
-					})
-					.where(
-						and(
-							eq(polyPositionGapActions.kind, "cancel"),
-							eq(polyPositionGapActions.relatedBuyActionId, actionId),
-							eq(polyPositionGapActions.status, "cancel_requested"),
-						),
-					);
-			}
-
-			const remainingWorstCaseNotional =
-				status === "filled" || status === "canceled"
-					? 0
-					: unfilledShares * limitPrice;
-			const desiredCashGuard = requiredBuyCollateralAtomic(
-				remainingWorstCaseNotional,
-			);
-			const [reservation] = await tx
-				.select()
-				.from(polyPositionGapReservations)
-				.where(eq(polyPositionGapReservations.buyActionId, actionId))
+				.where(eq(polyPositionGapReservations.id, reservation.id));
+		}
+		let restoreCanceledEntitlement =
+			status === "canceled" || before.status === "canceled";
+		if (restoreCanceledEntitlement) {
+			const [requestedCancel] = await tx
+				.select({ plannerAction: polyPositionGapActions.plannerAction })
+				.from(polyPositionGapActions)
+				.where(
+					and(
+						eq(polyPositionGapActions.kind, "cancel"),
+						eq(polyPositionGapActions.relatedBuyActionId, before.id),
+					),
+				)
+				.orderBy(desc(polyPositionGapActions.createdAt))
 				.limit(1);
-			if (reservation) {
-				const originalGuard = BigInt(reservation.executorCashGuardAtomic);
-				const releasedGuardNow =
-					originalGuard > desiredCashGuard
-						? originalGuard - desiredCashGuard
-						: 0n;
-				const releasedGuard =
-					releasedGuardNow > BigInt(reservation.releasedCashGuardAtomic)
-						? releasedGuardNow
-						: BigInt(reservation.releasedCashGuardAtomic);
-				const activeBudget = Math.min(
-					intendedNotional,
-					filledUsdc + remainingWorstCaseNotional,
-				);
-				const releasedBudget = Math.max(
-					numberOf(reservation.releasedBudgetUsdc),
-					intendedNotional - activeBudget,
-				);
-				await tx
-					.update(polyPositionGapReservations)
-					.set({
-						filledCostUsdc: filledUsdc.toString(),
-						releasedBudgetUsdc: releasedBudget.toString(),
-						releasedCashGuardAtomic: releasedGuard.toString(),
-						...(status === "canceled" && filledUsdc <= EPSILON
-							? {
-									state: "released" as const,
-									releaseReason: "venue_cancel_confirmed",
-									releasedAt: new Date(),
-								}
-							: {}),
-						updatedAt: new Date(),
-					})
-					.where(eq(polyPositionGapReservations.id, reservation.id));
-			}
-			let restoreCanceledEntitlement = status === "canceled";
-			if (status === "canceled") {
-				const [requestedCancel] = await tx
-					.select({ plannerAction: polyPositionGapActions.plannerAction })
-					.from(polyPositionGapActions)
-					.where(
-						and(
-							eq(polyPositionGapActions.kind, "cancel"),
-							eq(polyPositionGapActions.relatedBuyActionId, before.id),
-						),
-					)
-					.orderBy(desc(polyPositionGapActions.createdAt))
-					.limit(1);
-				const reason = String(
-					requestedCancel?.plannerAction.reason ?? "venue_canceled",
-				);
-				restoreCanceledEntitlement = [
-					"venue_canceled",
-					"price_cap_lowered",
-					"opposite_hold",
-					"runtime_safety",
-				].includes(reason);
-			}
-			if (deltaFilledShares > EPSILON || status === "canceled") {
-				await tx
-					.update(polyPositionGapCohorts)
-					.set({
-						acquiredShares: sql`${polyPositionGapCohorts.acquiredShares} + ${deltaFilledShares}`,
-						openOrderShares: sql`GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${
-							status === "canceled"
-								? deltaFilledShares + unfilledShares
-								: deltaFilledShares
-						})`,
-						...(status === "canceled" && restoreCanceledEntitlement
-							? {
-									remainingShares: sql`LEAST(GREATEST(0, ${polyPositionGapCohorts.allowedMirrorShares} - ${polyPositionGapCohorts.acquiredShares} - ${deltaFilledShares}), ${polyPositionGapCohorts.remainingShares} + ${unfilledShares})`,
-								}
-							: {}),
-						status:
-							status === "filled"
-								? "exhausted"
-								: status === "canceled"
-									? filledShares > EPSILON
-										? "exhausted"
-										: "available"
-									: "resting",
-						updatedAt: new Date(),
-					})
-					.where(eq(polyPositionGapCohorts.id, before.cohortId));
-			}
-		});
+			const reason = String(
+				requestedCancel?.plannerAction.reason ?? "venue_canceled",
+			);
+			restoreCanceledEntitlement = [
+				"venue_canceled",
+				"price_cap_lowered",
+				"opposite_hold",
+				"runtime_safety",
+			].includes(reason);
+		}
+		const wasTerminal = ["filled", "canceled"].includes(before.status);
+		const firstCancellation = status === "canceled" && !wasTerminal;
+		const openSharesDelta = wasTerminal
+			? 0
+			: deltaFilledShares + (firstCancellation ? unfilledShares : 0);
+		const entitlementDelta = restoreCanceledEntitlement
+			? firstCancellation
+				? unfilledShares
+				: before.status === "canceled"
+					? -deltaFilledShares
+					: 0
+			: 0;
+		if (deltaFilledShares > EPSILON || firstCancellation) {
+			await tx
+				.update(polyPositionGapCohorts)
+				.set({
+					acquiredShares: sql`${polyPositionGapCohorts.acquiredShares} + ${deltaFilledShares}`,
+					openOrderShares: sql`GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${openSharesDelta})`,
+					...(entitlementDelta !== 0
+						? {
+								remainingShares: sql`LEAST(GREATEST(0, ${polyPositionGapCohorts.allowedMirrorShares} - ${polyPositionGapCohorts.acquiredShares} - ${deltaFilledShares}), GREATEST(0, ${polyPositionGapCohorts.remainingShares} + ${entitlementDelta}))`,
+							}
+						: {}),
+					status: wasTerminal
+						? polyPositionGapCohorts.status
+						: status === "filled"
+							? "exhausted"
+							: status === "canceled"
+								? filledShares > EPSILON
+									? "exhausted"
+									: "available"
+								: "resting",
+					updatedAt: new Date(),
+				})
+				.where(eq(polyPositionGapCohorts.id, before.cohortId));
+		}
+		return recoveryPending;
 	}
 
 	async hasOverlappingFillEvidenceOrder(
@@ -2226,6 +2720,8 @@ export class PositionGapRuntimeStore {
 			if (!ledger || ledger.orderId !== action.orderId) {
 				throw new Error("position-gap fill repair ledger attribution changed");
 			}
+			if (action.plannerAction.order_state_recovery_pending === true)
+				throw new Error("position_gap_order_state_recovery_pending");
 			const ledgerAttributes =
 				ledger.attributes && typeof ledger.attributes === "object"
 					? (ledger.attributes as Record<string, unknown>)
@@ -2281,8 +2777,7 @@ export class PositionGapRuntimeStore {
 				ledger.feesUsdc !== null &&
 				Number.isFinite(ledgerFee) &&
 				ledgerFee >= 0;
-			const feesUsdc =
-				hasClobLedgerFee ? ledgerFee : evidence.feesUsdc;
+			const feesUsdc = hasClobLedgerFee ? ledgerFee : evidence.feesUsdc;
 			const grossCashUsdc =
 				source === POSITION_GAP_DATA_API_FILL_SOURCE
 					? evidence.grossCashUsdc
@@ -2406,7 +2901,9 @@ export class PositionGapRuntimeStore {
 					reason: null,
 				};
 			}
-			const attempts = Number(action.plannerAction.fill_accounting_attempts ?? 0);
+			const attempts = Number(
+				action.plannerAction.fill_accounting_attempts ?? 0,
+			);
 			await tx
 				.update(polyPositionGapActions)
 				.set({
@@ -2437,6 +2934,50 @@ export class PositionGapRuntimeStore {
 				reason,
 			};
 		});
+	}
+
+	/** Uncertain order state or accounting blocks even outside bounded repair selection. */
+	private async assertNoOrderRecoveryPending(
+		scope: PositionGapRuntimeScope,
+	): Promise<void> {
+		const [pending] = await this.db
+			.select({ id: polyPositionGapActions.id })
+			.from(polyPositionGapActions)
+			.leftJoin(
+				polyCopyTradeFills,
+				and(
+					eq(
+						polyCopyTradeFills.billingAccountId,
+						polyPositionGapActions.billingAccountId,
+					),
+					eq(
+						polyCopyTradeFills.createdByUserId,
+						polyPositionGapActions.createdByUserId,
+					),
+					eq(polyCopyTradeFills.targetId, polyPositionGapActions.targetId),
+					eq(
+						polyCopyTradeFills.clientOrderId,
+						polyPositionGapActions.clientOrderId,
+					),
+					eq(polyCopyTradeFills.orderId, polyPositionGapActions.orderId),
+				),
+			)
+			.where(
+				and(
+					eq(polyPositionGapActions.billingAccountId, scope.billingAccountId),
+					eq(polyPositionGapActions.createdByUserId, scope.createdByUserId),
+					or(
+						sql`${polyPositionGapActions.plannerAction}->>'order_state_recovery_pending' = 'true'`,
+						sql`${polyCopyTradeFills.attributes}->>'order_state_recovery_pending' = 'true'`,
+						and(
+							inArray(polyPositionGapActions.status, ["filled", "canceled"]),
+							ledgerAccountingDisagrees(),
+						),
+					),
+				),
+			)
+			.limit(1);
+		if (pending) throw new Error("position_gap_order_state_recovery_pending");
 	}
 
 	async markFillAccountingPending(
@@ -2482,21 +3023,18 @@ export class PositionGapRuntimeStore {
 				.where(eq(polyPositionGapActions.id, cancelActionId))
 				.limit(1);
 			if (!cancel?.relatedBuyActionId) return;
+			await tx.execute(
+				sql`SELECT 1 FROM ${polyPositionGapActions} WHERE ${polyPositionGapActions.id} = ${cancel.relatedBuyActionId} FOR UPDATE`,
+			);
 			const [buy] = await tx
 				.select()
 				.from(polyPositionGapActions)
 				.where(eq(polyPositionGapActions.id, cancel.relatedBuyActionId))
 				.limit(1);
 			if (!buy) return;
-			if (cancel.status === "canceled" && buy.status === "canceled") return;
-			const desiredShares = numberOf(buy.desiredShares);
-			const filledShares = numberOf(buy.filledShares);
-			const unfilledShares = Math.max(0, desiredShares - filledShares);
-			const intended = numberOf(buy.notionalUsdc);
-			const filled = numberOf(buy.filledUsdc);
-			const unfilledUsdc = Math.max(0, intended - filled);
-			const reason = String(cancel.plannerAction.reason ?? "target_reduced");
-
+			if (buy.status !== "canceled")
+				throw new Error("position_gap_cancellation_unconfirmed");
+			// applyPlacementReceipt owns all reservation and cohort effects once.
 			await tx
 				.update(polyPositionGapActions)
 				.set({
@@ -2504,34 +3042,13 @@ export class PositionGapRuntimeStore {
 					completedAt: new Date(),
 					updatedAt: new Date(),
 				})
-				.where(inArray(polyPositionGapActions.id, [cancel.id, buy.id]));
-			await tx
-				.update(polyPositionGapReservations)
-				.set({
-					releasedBudgetUsdc: unfilledUsdc.toString(),
-					releasedCashGuardAtomic:
-						polyPositionGapReservations.executorCashGuardAtomic,
-					state: filled > EPSILON ? "active" : "released",
-					releaseReason: "cancel_confirmed",
-					...(filled > EPSILON ? {} : { releasedAt: new Date() }),
-					updatedAt: new Date(),
-				})
-				.where(eq(polyPositionGapReservations.buyActionId, buy.id));
-			await tx
-				.update(polyPositionGapCohorts)
-				.set({
-					openOrderShares: sql`GREATEST(0, ${polyPositionGapCohorts.openOrderShares} - ${unfilledShares})`,
-					...(reason === "price_cap_lowered" ||
-					reason === "opposite_hold" ||
-					reason === "runtime_safety"
-						? {
-								remainingShares: sql`LEAST(GREATEST(0, ${polyPositionGapCohorts.allowedMirrorShares} - ${polyPositionGapCohorts.acquiredShares}), ${polyPositionGapCohorts.remainingShares} + ${unfilledShares})`,
-							}
-						: {}),
-					status: filled > EPSILON ? "exhausted" : "reduced",
-					updatedAt: new Date(),
-				})
-				.where(eq(polyPositionGapCohorts.id, buy.cohortId));
+				.where(
+					and(
+						eq(polyPositionGapActions.id, cancel.id),
+						eq(polyPositionGapActions.billingAccountId, buy.billingAccountId),
+						eq(polyPositionGapActions.targetId, buy.targetId),
+					),
+				);
 		});
 	}
 
@@ -2541,6 +3058,8 @@ export class PositionGapRuntimeStore {
 		return this.db.transaction(async (tx) => {
 			const rows = await tx
 				.select({
+					ledger: polyCopyTradeFills,
+					action: polyPositionGapActions,
 					reservationId: polyPositionGapReservations.id,
 					cohortId: polyPositionGapReservations.cohortId,
 					budget: polyPositionGapReservations.budgetNotionalUsdc,
@@ -2574,8 +3093,96 @@ export class PositionGapRuntimeStore {
 							"loser",
 						]),
 					),
-				);
+				)
+				.for("update");
+			let released = 0;
+			const releasedIds = new Set<string>();
 			for (const row of rows) {
+				if (releasedIds.has(row.reservationId)) continue;
+				const { ledger, action } = row;
+				if (action.plannerAction.order_state_recovery_pending === true)
+					continue;
+				if (ledger.mode !== "live" && ledger.mode !== "paper") continue;
+				if (
+					ledger.billingAccountId !== scope.billingAccountId ||
+					ledger.createdByUserId !== scope.createdByUserId ||
+					ledger.targetId !== scope.targetId ||
+					action.billingAccountId !== scope.billingAccountId ||
+					action.createdByUserId !== scope.createdByUserId ||
+					action.targetId !== scope.targetId ||
+					ledger.orderId !== action.orderId
+				)
+					continue;
+				const saved = {
+					mode:
+						ledger.mode === "paper" ? ("paper" as const) : ("live" as const),
+					status: ledger.status,
+					order_id: ledger.orderId,
+					attributes: ledger.attributes,
+					...(ledger.shares === null
+						? {}
+						: { executed_shares: Number(ledger.shares) }),
+				};
+				const finalCanceledCost =
+					ledger.status === "canceled"
+						? ledgerFinalCancellationUsdc({ ...saved, status: "canceled" })
+						: null;
+				const ledgerShares = Number(ledger.shares);
+				const ledgerCost = Number(ledger.attributes?.filled_size_usdc);
+				const actionShares = Number(action.filledShares);
+				const actionCost = Number(action.filledUsdc);
+				const accountingCoversAction =
+					(ledger.shares !== null || actionShares === 0) &&
+					typeof ledger.attributes?.filled_size_usdc === "number" &&
+					action.filledShares != null &&
+					action.filledUsdc != null &&
+					[ledgerShares, ledgerCost, actionShares, actionCost].every(
+						(n) => Number.isFinite(n) && n >= 0,
+					) &&
+					persistedLedgerAmount(ledger.shares ?? "0") >=
+						persistedLedgerAmount(action.filledShares) &&
+					persistedLedgerAmount(ledgerCost) >=
+						persistedLedgerAmount(action.filledUsdc);
+				const confirmedCancel =
+					finalCanceledCost !== null &&
+					accountingCoversAction &&
+					persistedLedgerAmount(finalCanceledCost) >=
+						persistedLedgerAmount(actionCost);
+				const confirmedFill =
+					accountingCoversAction &&
+					ledger.status === "filled" &&
+					action.status === "filled" &&
+					Number(ledger.attributes?.filled_size_usdc) > 0 &&
+					!!ledger.orderId &&
+					finalCancellationObservation(
+						saved,
+						{
+							order_id: ledger.orderId,
+							client_order_id: ledger.clientOrderId,
+							status: "canceled",
+							submitted_at: ledger.updatedAt.toISOString(),
+							filled_size_usdc: Number(ledger.attributes?.filled_size_usdc),
+							total_shares: Number(ledger.shares),
+							fill_price: Number(ledger.price),
+							attributes: {
+								realizedFillSource: ledger.attributes?.realized_fill_source,
+							},
+						},
+						ledger.updatedAt.toISOString(),
+					) !== undefined;
+				if (
+					!(confirmedCancel && action.status === "canceled") &&
+					!confirmedFill &&
+					!(
+						ledgerNonExecutionProven(saved) &&
+						numberOf(action.filledShares) === 0 &&
+						numberOf(action.filledUsdc) === 0 &&
+						["canceled", "rejected"].includes(action.status)
+					)
+				)
+					continue;
+				released++;
+				releasedIds.add(row.reservationId);
 				await tx
 					.update(polyPositionGapReservations)
 					.set({
@@ -2597,9 +3204,24 @@ export class PositionGapRuntimeStore {
 						resolvedAt: new Date(),
 						updatedAt: new Date(),
 					})
-					.where(eq(polyPositionGapCohorts.id, row.cohortId));
+					.where(
+						and(
+							eq(polyPositionGapCohorts.id, row.cohortId),
+							notExists(
+								tx
+									.select({ id: polyPositionGapReservations.id })
+									.from(polyPositionGapReservations)
+									.where(
+										and(
+											eq(polyPositionGapReservations.cohortId, row.cohortId),
+											eq(polyPositionGapReservations.state, "active"),
+										),
+									),
+							),
+						),
+					);
 			}
-			return rows.length;
+			return released;
 		});
 	}
 

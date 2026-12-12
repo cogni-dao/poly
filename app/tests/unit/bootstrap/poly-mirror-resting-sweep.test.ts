@@ -83,4 +83,75 @@ describe("startRestingSweep singleton (bug.5057)", () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(slow.find.mock.calls.length).toBe(2);
 	});
+	it.each([true, false])(
+		"keeps partial fills and confirms TTL cancellation only with a final receipt (%s)",
+		async (confirmed) => {
+			vi.useFakeTimers();
+			const saved: Array<{ status: string; filled_size_usdc: number }> = [];
+			let canceled = false;
+			const stop = startRestingSweep({
+				ledger: {
+					findStaleOpen: async () => [
+						{
+							billing_account_id: "tenant-a",
+							mode: "live",
+							order_id: "resting-a",
+							client_order_id: "client-a",
+							market_id: "market-a",
+						},
+					],
+					markOrderId: async ({ receipt, observation }) => {
+						expect(observation).toBe("venue_get_order");
+						saved.push(receipt);
+					},
+				} as Parameters<typeof startRestingSweep>[0]["ledger"],
+				cancelOrderFor: async (account, mode) => {
+					expect([account, mode]).toEqual(["tenant-a", "live"]);
+					return async () => {
+						canceled = true;
+					};
+				},
+				getOrderFor: async (account, mode) => {
+					expect([account, mode]).toEqual(["tenant-a", "live"]);
+					return async () => ({
+						found: {
+							order_id: "resting-a",
+							client_order_id: "resting-a",
+							status: canceled && confirmed ? "canceled" : "partial",
+							filled_size_usdc: 2,
+							total_shares: 4,
+							fill_price: 0.5,
+							attributes: { realizedFillSource: "clob_associated_trades" },
+							submitted_at: "2026-10-07T00:00:00.000Z",
+						},
+					});
+				},
+				logger: fakeLogger(),
+				metrics: { incr: vi.fn(), observeDurationMs: vi.fn() },
+				intervalMs: 1000,
+			});
+			stops.push(stop);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(canceled).toBe(true);
+			expect(saved).toEqual(
+				confirmed
+					? [
+							expect.objectContaining({
+								status: "partial",
+								filled_size_usdc: 2,
+							}),
+							expect.objectContaining({
+								status: "canceled",
+								filled_size_usdc: 2,
+							}),
+						]
+					: [
+							expect.objectContaining({
+								status: "partial",
+								filled_size_usdc: 2,
+							}),
+						],
+			);
+		},
+	);
 });

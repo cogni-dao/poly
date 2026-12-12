@@ -21,6 +21,27 @@ import type {
   OrderIntent,
   OrderReceipt,
 } from "@cogni/poly-market-provider";
+import { BELOW_MARKET_MIN_CODE } from "@cogni/poly-market-provider";
+import {
+	ClobRejectionError,
+	POLY_CLOB_ERROR_CODES,
+} from "@cogni/poly-market-provider/adapters/polymarket";
+import type { NonExecutionProof } from "./order-ledger.types";
+
+/** Affirmative phase evidence, minted only outside the venue placement call.
+ * Keep the original error (including its stack, details and cause) as cause.
+ */
+export class PlacementPreDispatchError extends Error {
+	public readonly details = {
+		error_class: "PlacementPreDispatchError",
+		phase: "placement_dispatch_not_started",
+	} as const;
+
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "PlacementPreDispatchError";
+	}
+}
 
 /**
  * Metric names emitted by the executor. Dashboards reference these.
@@ -131,4 +152,112 @@ export function createClobExecutor(deps: ClobExecutorDeps): ClobExecutor {
       throw err;
     }
   };
+}
+
+const CLOB_ERROR_CODES = new Set<string>(Object.values(POLY_CLOB_ERROR_CODES));
+const CANONICAL_BELOW_MIN_ORDER_SIZE =
+	/^invalid amount for a marketable BUY order \(\$\d+(?:\.\d+)?\), min size: \$\d+(?:\.\d+)? \(https:\/\/clob\.polymarket\.com\/order\)$/;
+
+/**
+ * Production bundles may load two copies of the provider package, so
+ * `instanceof ClobRejectionError` is not a stable boundary. The error name and
+ * complete structured details are the cross-bundle contract. The one generic
+ * client error accepted here must carry both the adapter's below-min code and
+ * the CLOB's canonical pre-acceptance rejection; transport errors fail closed.
+ */
+export function isStructuredClobRejection(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const candidate = error as {
+		name?: unknown;
+		message?: unknown;
+		details?: {
+			error_code?: unknown;
+			reason?: unknown;
+			response_keys?: unknown;
+		};
+	};
+	const hasStructuredDetails =
+		candidate.details !== null &&
+		typeof candidate.details === "object" &&
+		typeof candidate.details.error_code === "string" &&
+		CLOB_ERROR_CODES.has(candidate.details.error_code) &&
+		Array.isArray(candidate.details.response_keys) &&
+		candidate.details.response_keys.every((key) => typeof key === "string");
+	if (!hasStructuredDetails) return false;
+	if (candidate.name === "ClobRejectionError") return true;
+	return (
+		candidate.details?.error_code === POLY_CLOB_ERROR_CODES.belowMinOrderSize &&
+		candidate.details?.reason === POLY_CLOB_ERROR_CODES.belowMinOrderSize &&
+		typeof candidate.message === "string" &&
+		CANONICAL_BELOW_MIN_ORDER_SIZE.test(candidate.message)
+	);
+}
+
+/** Preserve affirmative placement evidence across shared callers. Transport errors,
+ * missing IDs and free-form text never establish nonexecution. The timestamp is
+ * supplied by the runtime; no clock or IO belongs to this translation.
+ */
+export function placementNonExecutionProof(
+	error: unknown,
+	observedAt: string,
+): NonExecutionProof | undefined {
+	// The mirror executor also publishes a bundler-stable denial contract.
+	const details = error && typeof error === "object" && "details" in error
+		? error.details as { error_class?: unknown; error_code?: unknown; reason?: unknown; phase?: unknown } | null
+		: null;
+	if (
+		details?.error_class === "PlacementPreDispatchError" &&
+		details.phase === "placement_dispatch_not_started"
+	) {
+		const message =
+			error && typeof error === "object" && "message" in error
+				? error.message
+				: undefined;
+		return {
+			source: "pre_dispatch_retirement",
+			reason:
+				typeof message === "string" && message.length > 0
+					? message.slice(0, 512)
+					: "placement_dispatch_not_started",
+			observed_at: observedAt,
+		};
+	}
+	if (details?.error_class === "PolyTradeExecutorError" && details.error_code === "authorize_denied") {
+		return {
+			source: "executor_authorize_denied",
+			reason: typeof details.reason === "string" && details.reason.length > 0
+				? details.reason.slice(0, 512) : "authorize_denied",
+			observed_at: observedAt,
+		};
+	}
+	if (!(error instanceof Error)) return undefined;
+	const typed = error as Error & {
+		code?: unknown;
+		details?: { error_code?: unknown };
+	};
+	let source: NonExecutionProof["source"];
+	if (
+		error.name === "PolyTradeExecutorError" &&
+		typed.code === "not_authorized"
+	) {
+		source = "executor_authorize_denied";
+	} else if (typed.code === BELOW_MARKET_MIN_CODE) {
+		source = "pre_dispatch_retirement";
+	} else if (
+		error instanceof ClobRejectionError ||
+		isStructuredClobRejection(error)
+	) {
+		source = [
+			"dispatch_aborted",
+			"dispatch_deadline_exceeded",
+			"dispatch_guard_unavailable",
+		].includes(String(typed.details?.error_code))
+			? "pre_dispatch_retirement"
+			: "venue_explicit_rejection";
+	} else return undefined;
+	return {
+		source,
+		reason: (error.message || error.name).slice(0, 512),
+		observed_at: observedAt,
+	};
 }

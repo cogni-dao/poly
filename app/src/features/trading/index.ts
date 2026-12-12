@@ -21,6 +21,8 @@ export {
   createClobExecutor,
 } from "./clob-executor";
 export {
+  finalCancellationObservation,
+  ledgerFinalCancellationUsdc,
   isLedgerPositionClosed,
   isLedgerPositionStatus,
   isLedgerRestingOrder,
@@ -49,9 +51,11 @@ export {
   AlreadyRestingError,
   type InsertPendingInput,
   type LedgerCancelReason,
+  type LedgerMode,
   type LedgerPositionLifecycle,
   type LedgerRow,
   type LedgerStatus,
+  type NonExecutionProof,
   type ListOpenOrPendingOptions,
   type ListRecentOptions,
   type MarketExposureRow,
@@ -64,6 +68,8 @@ export {
   SELF_MANAGED_SWEEP_AFTER_MINUTES,
   type StateSnapshot,
   type SyncHealthSummary,
+  type TenantScopedInsertPendingInput,
+  type TenantScopedRecordDecisionInput,
   type UpdateStatusInput,
 } from "./order-ledger.types";
 export {
