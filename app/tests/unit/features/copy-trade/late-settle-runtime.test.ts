@@ -16,7 +16,10 @@ import type {
 	ClobBookTop,
 	SportsMoneylineCandidate,
 } from "@cogni/poly-market-provider/adapters/polymarket";
-import { PolymarketSportsResultsClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+	PolymarketSportsResultsClient,
+	translateSportsFinals,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it, vi } from "vitest";
 import {
 	LATE_SETTLE_LANE_ASSIGNMENTS,
@@ -264,6 +267,64 @@ describe("late-settle lane assignment", () => {
 });
 
 describe("runLateSettleTick", () => {
+	it("only places translated supported protocols and refuses disputes", async () => {
+		const event = {
+			id: "ev1",
+			slug: "nba-a-b",
+			gameId: "g1",
+			ended: true,
+			period: "FT",
+			score: "100-90",
+			finishedTimestamp: new Date(NOW - 8_000).toISOString(),
+			sport: { sport: "nba" },
+			teams: [{ name: "A" }, { name: "B" }],
+			markets: [
+				{
+					conditionId: "0xcond",
+					question: "A vs B",
+					sportsMarketType: "moneyline",
+					outcomes: '["A","B"]',
+					clobTokenIds: '["111","222"]',
+					acceptingOrders: true,
+					closed: false,
+					orderPriceMinTickSize: 0.001,
+					orderMinSize: 5,
+					feesEnabled: false,
+				},
+			] as const,
+		};
+		for (const [version, status, expected] of [
+			["v1", "proposed", 2],
+			["v2", undefined, 2],
+			[undefined, undefined, 0],
+			["v3", undefined, 0],
+			["v2", "disputed", 0],
+		] as const) {
+			const translated = translateSportsFinals(
+				[
+					{
+						...event,
+						markets: [
+							{ ...event.markets[0], version, umaResolutionStatus: status },
+						],
+					},
+				],
+				NOW,
+			);
+			if (version === undefined || version === "v3") {
+				expect(translated[0]).toMatchObject({
+					refusal: "protocol_unsupported",
+					fact: null,
+				});
+			} else {
+				expect(translated[0]?.refusal).toBeNull();
+			}
+			const { c } = client(() => translated);
+			const v = venue();
+			const result = await runLateSettleTick(deps(c, memoryLedger(), v));
+			expect(result.placed, `${version} ${status}`).toBe(expected);
+		}
+	});
 	it("reports source schedule and unknowns while future games remain ineligible", async () => {
 		const futureStart = new Date(NOW + 30 * 60_000).toISOString();
 		const requests: string[] = [];

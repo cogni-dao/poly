@@ -29,7 +29,8 @@
  *     edge) and refuses only true (late-settle-algorithm, inbox 7f522843, B2).
  *   - PROTOCOL_RECORDED — v1 and v2 (ExchangeV3) markets both map; the Gamma
  *     `version` rides on the candidate as `protocolVersion` (window 2 allows
- *     V2; settlement gap: task.1791071016, bug.5099).
+ *     V2; settlement gap: task.1791071016, bug.5099). Missing or unknown
+ *     versions refuse as `protocol_unsupported`, matching the CLOB registry.
  *   - BOUNDED_READS — one Gamma /markets page (moneyline only, ≤100) plus one
  *     /events call for ≤MAX_FINISHED_EVENTS finished games per scan; one /book
  *     per token; one closed-moneyline page (≤100, newest closedTime first) for
@@ -495,6 +496,9 @@ export function translateSportsFinals(
         (market.question ?? "").startsWith(`Will ${legTeam} win`);
       if (refusal === null && !sameTeams && !teamLeg) {
         refusal = "not_two_team_moneyline";
+      }
+      if (refusal === null && market.version !== "v1" && market.version !== "v2") {
+        refusal = "protocol_unsupported";
       }
       if (refusal === null && market.closed === true) refusal = "market_closed";
       if (refusal === null && market.acceptingOrders !== true) {
