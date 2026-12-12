@@ -7,9 +7,10 @@
  *   (task.1791071066) and the broad canary's money limits (task.1791071078):
  *   select up to `maxMarkets` live markets (live NBA moneylines in start
  *   order, every live NBA game's moneyline and busiest total by volume, the
- *   canary's soccer-then-NBA order, or one fixed condition), run one quote session per market, watch each for its
- *   final, admit the next live market while a slot is free, and halt every
- *   session when a loss stop, the loss budget or the open-cost cap is reached.
+ *   canary's soccer-then-NBA order, or one fixed condition), run one quote
+ *   session per market, watch each for its final, admit the next live market
+ *   while a slot is free, and halt every session when a loss stop, the loss
+ *   budget or the open-cost cap is reached.
  * Scope: Runtime logic behind injected ports (market list, condition tokens,
  *   feed and session factories, clock, timers, logger). Bootstrap only
  *   constructs the ports and starts/stops the lane. `planMarketMakerSlate` is

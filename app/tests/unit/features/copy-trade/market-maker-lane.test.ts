@@ -1134,6 +1134,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				sportTag: "soccer",
 				tickSize: 0.01,
 				volumeUsd,
+				state: { ...games[0]?.state, period: "2H", ended: false },
 			});
 			const h = slateLane({
 				maxMarkets: 2,
@@ -1142,6 +1143,8 @@ describe("market-maker slate (task.1791071066)", () => {
 					soccerGame("0xsoc-a", "epl-ips-new-2026-12-10-ips", 2_000),
 					soccerGame("0xsoc-b", "epl-ips-new-2026-12-10-new", 7_000),
 					soccerGame("0xsoc-d", "epl-ips-new-2026-12-10-draw", 9_000),
+			// A market a paged list returned twice starts once.
+			soccerGame("0xsoc-b", "epl-ips-new-2026-12-10-new", 7_000),
 				] as MarketMakerGameMarket[],
 				market: { kind: "live_soccer_then_nba" },
 				risk: LIMITS,
@@ -1283,6 +1286,19 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 				startedAt: "2026-12-13T03:00:00Z",
 				period: "NS",
 			}),
+			// Kicked off, but Gamma states no period and no `ended` (ja3, 2026-12-12).
+			{
+				...soccer("0xj-osa", "ja3-osa-sag-2026-12-12-osa", "moneyline", 60_000),
+				state: {
+					teams: [],
+					period: null,
+					ended: null,
+					score: null,
+					startedAt: "2026-12-13T01:00:00Z",
+					finishedAt: null,
+					sport: "ja3",
+				},
+			},
 			// An NBA moneyline with more volume still comes after soccer.
 			market("0xn-ml", "nba-cha-was-2026-12-12", "moneyline", 900_000),
 			market("0xn-t", "nba-cha-was-2026-12-12", "totals", 5_000),
