@@ -105,11 +105,11 @@ describe("late-settle registry safety status", () => {
 		assignmentStopped: false,
 		tailHistory: { entered: 1, toZero: 0 },
 	};
-	function evaluate(input: unknown) {
+	function evaluate(input: unknown, diagnosticCanary = true) {
 		return evaluateAlgorithm({
 			definition,
 			input,
-			config: config(),
+			config: config({ diagnosticCanary }),
 			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
 			assignmentId: "assignment-1",
 			correlationId: "correlation-1",
@@ -144,6 +144,26 @@ describe("late-settle registry safety status", () => {
 			expect(evaluate(replayInput)).toEqual(result);
 		},
 	);
+	it("preserves empty history safety with and without a canary", () => {
+		const empty = { ...base, tailHistory: { entered: 0, toZero: 0 } };
+		for (const candidates of [[], [market("a")]]) {
+			expect(evaluate({ ...empty, candidates }, false).decision).toMatchObject({
+				status: "blocked",
+				reason: "empty_tail_history_requires_canary",
+				orders: [],
+			});
+		}
+		expect(evaluate(empty, true).decision).toMatchObject({
+			status: "skipped",
+			reason: "no_eligible_market",
+		});
+		expect(
+			evaluate({ ...empty, candidates: [market("a")] }, true).decision.status,
+		).toBe("ready");
+		expect(
+			evaluate({ ...empty, assignmentStopped: true }, false).decision,
+		).toMatchObject({ status: "skipped", reason: "tail_stop" });
+	});
 	it("distinguishes a missing tail fact, an empty scan and a latched stop", () => {
 		const { tailHistory: _missing, ...missing } = base;
 		expect(evaluate(missing).decision).toMatchObject({

@@ -539,7 +539,11 @@ function lateSettleDecision(
 			? "assignment_stop_unavailable"
 			: input.tailHistory === null
 				? "tail_history_unavailable"
-				: null;
+				: input.assignmentStopped !== true &&
+						input.tailHistory.entered === 0 &&
+						config.diagnosticCanary !== true
+					? "empty_tail_history_requires_canary"
+					: null;
 	const orders: CanonicalAlgorithmOrder[] = plan.rows.flatMap((row) =>
 		row.reason === "allocated" &&
 		row.level !== null &&

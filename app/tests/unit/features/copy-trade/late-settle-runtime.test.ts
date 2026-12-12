@@ -4676,9 +4676,11 @@ describe("live3 complete trailing history", () => {
 		);
 		const v = venue();
 		const d = deps(c, ledger, v);
+		const lg = logger();
 		const { readTailHistory: _, ...without } = d;
 		const result = await runLateSettleTick({
 			...without,
+			logger: lg as never,
 			assignment: {
 				...assignment,
 				config: {
@@ -4699,6 +4701,20 @@ describe("live3 complete trailing history", () => {
 						},
 					}),
 		});
+		const tick = lg.lines.find((line) => "tail_entered" in line);
+		expect(tick).toMatchObject({
+			tail_entered: kind.startsWith("empty")
+				? 0
+				: kind === "healthy"
+					? 1
+					: null,
+			tail_to_zero: kind.startsWith("empty") || kind === "healthy" ? 0 : null,
+		});
+		if (kind === "empty-noncanary")
+			expect(tick).toMatchObject({
+				decision_status: "blocked",
+				decision_reason: "empty_tail_history_requires_canary",
+			});
 		expect(v.cancelled).toContain("boundary-order");
 		expect(result.cancelled).toBe(1);
 		expect(result.placed).toBe(

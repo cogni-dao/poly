@@ -772,8 +772,7 @@ export async function runLateSettleTick(
 			facts.entered >= 0 &&
 			Number.isSafeInteger(facts.toZero) &&
 			facts.toZero >= 0 &&
-			facts.toZero <= facts.entered &&
-			(facts.entered > 0 || config.diagnosticCanary === true)
+			facts.toZero <= facts.entered
 		)
 			tailHistory = facts;
 	} catch (err) {
