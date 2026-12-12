@@ -18,4 +18,4 @@
  */
 
 export const MARKET_MAKER_PLANNER_DIGEST =
-	"c3fcfe8e6ff599d2eec75a7c90e6ad96a22d5171";
+	"da029cb5630dc973a4a53bd80d50ea3cbc0d83b6";

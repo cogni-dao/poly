@@ -61,7 +61,7 @@ export interface MarketMakerLaneAssignment {
 	/** The venue the account must resolve to (paper sidecar or the live CLOB). */
 	readonly venue: "paper" | "live";
 	readonly market: MarketMakerMarketSelector;
-	/** Overrides of the version-0 defaults for this lane. */
+	/** Overrides of the planner defaults (version 1: realizedLegCap true) for this lane. */
 	readonly config?: Partial<Omit<MarketMakerConfig, "levels">>;
 }
 
