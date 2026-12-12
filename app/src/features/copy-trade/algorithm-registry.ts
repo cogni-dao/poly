@@ -596,6 +596,8 @@ const MarketMakerConfigSchema = z
 		maxSpreadCents: z.number().positive(),
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
+		// Engine version 1 (task.1791071074): the realized-leg cap; false = version 0.
+		realizedLegCap: z.boolean(),
 	})
 	.strict();
 
@@ -654,9 +656,10 @@ const marketMakerDefinition: AlgorithmDefinition<
 	MarketMakerConfig
 > = Object.freeze({
 	algorithmId: "poly.market-maker.two-sided",
-	codeVersion: "market-maker/two-sided-v0.1",
+	// Engine version 1: the realized-leg cap (market-maker-pricing-engine §Versions).
+	codeVersion: "market-maker/two-sided-v1",
 	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V1,
-	configSchemaVersion: "market-maker-config-v2",
+	configSchemaVersion: "market-maker-config-v3",
 	nativeTrigger: "book_change",
 	parseInput: marketMakerInputParser,
 	parseConfig: schemaParser(

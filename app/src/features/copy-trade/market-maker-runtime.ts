@@ -19,7 +19,8 @@
  *     blocks once the cached read is older than 60 s.
  *   - OWN_FILLS_OVERLAID — the session's own fills not yet in the cached read
  *     are added to its holdings on every decision (`withSessionFills`), so
- *     the inventory and market caps see a fill before the ledger read does.
+ *     the inventory cap, the market cap and the version-1 realized-leg cap
+ *     see a fill before the ledger read does.
  *   - STALE_FACT_NAMED — a `stale_facts` decision's detail names the input
  *     and its age per token at decision time.
  *   - PLANNER_DIGEST_ON_EVERY_DECISION — every decision record carries the
