@@ -1123,7 +1123,9 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			INSERT INTO poly_position_gap_runs
 			  (id, billing_account_id, created_by_user_id, target_id, budget_usdc,
 			   wallet_cash_usdc_at_start, status, started_at, created_at, completed_at)
-			SELECT gen_random_uuid(), ${account}, ${owner}, ${target}::uuid, 10, 10, 'skipped',
+			SELECT gen_random_uuid(), ${account}, ${owner},
+			  CASE WHEN g % 100 = 0 THEN ${target}::uuid ELSE md5((g % 100)::text)::uuid END,
+			  10, 10, 'skipped',
 			  now() - make_interval(mins => g) - interval '49 hours',
 			  now() - make_interval(mins => g) - interval '49 hours',
 			  now() - make_interval(mins => g) - interval '49 hours'

@@ -2140,7 +2140,16 @@ describe("position-gap runtime persistence", () => {
 				observed_at: asOf,
 				intent: { ...legacyIntent, client_order_id: "legacy-retry" },
 			}),
-		).resolves.toBeDefined();
+		).resolves.toBeUndefined();
+		const [legacyRetry] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, "legacy-retry"));
+		expect(legacyRetry).toMatchObject({
+			billingAccountId: accountA,
+			targetId: targetAmbiguousRejection,
+			status: "pending",
+		});
 
 		const unknown = await persistBuy("legacy-unknown");
 		const unknownBuy = unknown.buys[0];
