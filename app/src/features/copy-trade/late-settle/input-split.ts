@@ -23,7 +23,7 @@ import type {
 	LateSettleTailHistory,
 } from "./plan";
 
-export const LATE_SETTLE_INPUT_CONTRACT_V1 = "late-settle-facts-v2";
+export const LATE_SETTLE_INPUT_CONTRACT_V1 = "late-settle-facts-v3";
 
 export type LateSettleInput = LateSettlePlanInput;
 
@@ -38,6 +38,7 @@ export type LateSettleFactsV1 = Readonly<{
 	candidates: readonly FactCandidate[];
 	committedCashUsdc: number;
 	tailHistory: LateSettleTailHistory | null;
+	assignmentStopped?: boolean | null;
 }>;
 
 export type LateSettleQuoteRunFact = Readonly<{
@@ -74,6 +75,9 @@ export function splitLateSettleInput(input: LateSettleInput): {
 			candidates,
 			committedCashUsdc: input.committedCashUsdc,
 			tailHistory: input.tailHistory,
+			...(input.assignmentStopped === undefined
+				? {}
+				: { assignmentStopped: input.assignmentStopped }),
 		},
 		runFacts: { nowMs: input.nowMs, quotes },
 	};
@@ -91,6 +95,9 @@ export function joinLateSettleInput(
 		nowMs: runFacts.nowMs,
 		committedCashUsdc: facts.committedCashUsdc,
 		tailHistory: facts.tailHistory,
+		...(facts.assignmentStopped === undefined
+			? {}
+			: { assignmentStopped: facts.assignmentStopped }),
 		candidates: facts.candidates.map((c, i) => {
 			const q = runFacts.quotes[i] as LateSettleQuoteRunFact;
 			const resultFact: LateSettleResultFact | null =

@@ -526,3 +526,40 @@ describe("ownership repair planning capacity", () => {
 		},
 	);
 });
+
+describe("assignment stop decision fact", () => {
+	it("refuses a stopped/unreadable assignment and accepts the explicit clear control", () => {
+		for (const assignmentStopped of [true, null]) {
+			expect(
+				allocated(plan([market("a")], config(), { assignmentStopped })),
+			).toHaveLength(0);
+		}
+		expect(
+			allocated(plan([market("a")], config(), { assignmentStopped: false })),
+		).toHaveLength(2);
+	});
+	it("replays the stop fact exactly and hashes it separately from run observations", () => {
+		const input: LateSettlePlanInput = {
+			nowMs: NOW,
+			candidates: [market("a")],
+			committedCashUsdc: 0,
+			tailHistory: { entered: 201, toZero: 1 },
+			assignmentStopped: true,
+		};
+		const parts = splitLateSettleInput(input);
+		expect(joinLateSettleInput(parts.facts, parts.runFacts)).toEqual(input);
+		expect(parts.facts.assignmentStopped).toBe(true);
+		expect(splitLateSettleInput({ ...input, nowMs: NOW + 1 }).facts).toEqual(
+			parts.facts,
+		);
+		expect(
+			splitLateSettleInput({ ...input, assignmentStopped: false }).facts,
+		).not.toEqual(parts.facts);
+		expect(
+			planLateSettle({
+				input: joinLateSettleInput(parts.facts, parts.runFacts),
+				config: config(),
+			}),
+		).toEqual(planLateSettle({ input, config: config() }));
+	});
+});

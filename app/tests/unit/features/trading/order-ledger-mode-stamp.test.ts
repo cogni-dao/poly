@@ -8,18 +8,20 @@
  *   accounts writing through one ledger instance get different labels. The dep
  *   this replaces (`paperEnforceMode`) was read once at construction, which made
  *   every row on a pod carry the same mode no matter who produced it.
- * Scope: Unit. The injected `db` is an insert-capture, not a database: the
- *   assertion is about WHICH value the writer is handed, not about SQL. The SQL
- *   side of this change (the venue predicate itself) is proven in
- *   `tests/component/db/execution-venue.int.test.ts` against real Postgres.
+ * Scope: Unit. Mode stamping uses an insert capture. Cancellation executes the
+ *   public writer's generated status SQL in in-memory SQLite. Receipt tests
+ *   capture accounting patches; none proves PostgreSQL locking, jsonb or RLS.
+ *   Account-mode SQL is covered by `tests/component/db/execution-venue.int.test.ts`.
  * Invariants:
  *   - mode comes from the account, per write
  *   - an unresolvable account fails the write rather than guessing `'live'`
+ *   - cancellation reasons cannot downgrade a durable fill or touch another order
  * Side-effects: none
  * Links: src/features/trading/order-ledger.ts
  * @internal
  */
 
+import { DatabaseSync } from "node:sqlite";
 import { polyCopyTradeFills } from "@cogni/db-schema/copy-trade";
 import {
 	polyPositionGapActions,
@@ -29,7 +31,7 @@ import {
 import type { OrderReceipt } from "@cogni/poly-market-provider";
 import { getTableName, type SQL, type Table } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
 import { PositionGapRuntimeStore } from "@/features/copy-trade/position-gap-runtime-store";
@@ -44,6 +46,98 @@ import type { RecordDecisionInput } from "@/features/trading/order-ledger.types"
 
 const LIVE_ACCOUNT = "acct-live";
 const PAPER_ACCOUNT = "acct-paper";
+
+// Execute the actual writer's portable status expression and identity predicate.
+// SQLite is in memory only. This proves SQL value semantics, not PG row locks,
+// RLS or jsonb concatenation (those still require the component lane).
+it.each([
+	"pending",
+	"open",
+	"partial",
+	"error",
+	"canceled",
+	"filled",
+	"concurrent fill",
+])(
+	"cancellation attaches its reason without regressing durable %s",
+	async (status) => {
+		const sqlDb = new DatabaseSync(":memory:");
+		try {
+			sqlDb.exec(`CREATE TABLE poly_copy_trade_fills (
+				client_order_id TEXT, status TEXT, order_id TEXT, shares TEXT);
+				INSERT INTO poly_copy_trade_fills VALUES
+				('client', '${status === "concurrent fill" ? "canceled" : status}', 'venue-order', '5'),
+				('unrelated', 'open', 'other-order', '7')`);
+			let attributes: Record<string, unknown> = {};
+			const db = {
+				update: () => ({
+					set: (patch: Record<string, unknown>) => ({
+						where: async (predicate: SQL) => {
+							// Deterministically land the competing writer after this call
+							// starts, before its UPDATE evaluates the durable row.
+							if (status === "concurrent fill")
+								sqlDb.exec(
+									"UPDATE poly_copy_trade_fills SET status = 'filled' WHERE client_order_id = 'client'",
+								);
+							expect(Object.keys(patch).sort()).toEqual([
+								"attributes",
+								"status",
+								"updatedAt",
+							]);
+							// Use Drizzle's actual SQL generation, including the writer's
+							// predicate; do not reimplement terminal transitions in the fake.
+							const query = drizzle
+								.mock()
+								.update(polyCopyTradeFills)
+								.set({ status: patch.status as string | SQL })
+								.where(predicate)
+								.toSQL();
+							sqlDb
+								.prepare(query.sql.replace(/\$\d+/g, "?"))
+								.run(...(query.params as string[]));
+							attributes = savedAttributes(patch);
+						},
+					}),
+				}),
+			} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+			const ledger = createOrderLedger({
+				db,
+				logger: silentLogger(),
+				resolveExecutionMode: async () => "live",
+			});
+			// These are the durable states immediately before the final reason write
+			// in quote-session / late-settle; a competing fill may already have won.
+			await ledger.markCanceled({
+				client_order_id: "client",
+				reason: "late_settle_ineligible",
+			});
+			expect(
+				sqlDb
+					.prepare(
+						"SELECT * FROM poly_copy_trade_fills WHERE client_order_id = 'client'",
+					)
+					.get(),
+			).toMatchObject({
+				status:
+					status === "filled" || status === "concurrent fill"
+						? "filled"
+						: "canceled",
+				order_id: "venue-order",
+				shares: "5",
+			});
+			expect(attributes).toEqual({ reason: "late_settle_ineligible" });
+			expect(
+				sqlDb
+					.prepare(
+						"SELECT * FROM poly_copy_trade_fills WHERE client_order_id = 'unrelated'",
+					)
+					.get(),
+			).toMatchObject({ status: "open", order_id: "other-order", shares: "7" });
+		} finally {
+			sqlDb.close();
+		}
+	},
+);
 
 function silentLogger(): Logger {
 	const logger = {

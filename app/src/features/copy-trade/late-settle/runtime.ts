@@ -79,6 +79,8 @@ import {
 	levelKey,
 } from "./plan";
 
+import { LATE_SETTLE_STOP_TARGET, lateSettleStopFillId } from "./stop-store";
+
 export const LATE_SETTLE_LOOKBACK_MS = 12 * 60 * 60 * 1000;
 export const MAX_BOOK_READS = 10;
 export const MAX_EVENT_READS = 20;
@@ -192,6 +194,8 @@ export type LateSettleFillLookup = (params: {
 export interface LateSettleMemory {
 	/** Ended events already evaluated: never re-read unless a bid is owned. */
 	readonly processedEvents: Set<string>;
+	/** Failed stop writes remain closed and retry under the exact assignment. */
+	readonly pendingAssignmentStops: Set<string>;
 	/** client_order_id → last logged fill state, so `.filled` logs once per change. */
 	readonly fillsLogged: Map<string, string>;
 	/** conditionId → when we first read its official final (ms epoch). */
@@ -289,6 +293,7 @@ export async function withDeadline<T>(
 export function createLateSettleMemory(): LateSettleMemory {
 	return {
 		processedEvents: new Set(),
+		pendingAssignmentStops: new Set(),
 		fillsLogged: new Map(),
 		firstFinalReadMs: new Map(),
 		seenLiveEvents: new Set(),
@@ -312,6 +317,8 @@ export interface LateSettleTickDeps {
 	readonly assignment: LateSettleAssignment;
 	readonly client: LateSettleTriggerClient;
 	readonly ledger: LateSettleLedgerPort;
+	/** Composition closes this durable existence read over tenant and owner. */
+	readonly readAssignmentStop?: (assignmentId: string) => Promise<boolean>;
 	readonly venueFor: (mode: LedgerMode) => Promise<LateSettleVenuePort>;
 	readonly logger: LoggerPort;
 	readonly implementationRevision: string;
@@ -725,6 +732,84 @@ export async function runLateSettleTick(
 		);
 	}
 
+	// This is live assignment state, independent of expiring observation windows.
+	// Read failures close only entry; owned-order reconciliation stays available.
+	let assignmentStopped: boolean | null = null;
+	try {
+		const readStop = deps.readAssignmentStop;
+		if (readStop) {
+			const read = await tickCall(
+				() => readStop(assignment.assignmentId),
+				"readAssignmentStop",
+			);
+			if (typeof read !== "boolean") throw new Error("tail_stop_read_invalid");
+			assignmentStopped = read;
+		}
+	} catch (err) {
+		log.warn(
+			{
+				event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+				reason: "assignment_stop_unavailable",
+				detail: errorDetail(err),
+			},
+			"late-settle stop read unavailable; entries closed",
+		);
+	}
+	const persistStop = async () => {
+		assignmentStopped = true;
+		memory.pendingAssignmentStops.add(assignment.assignmentId);
+		const stopEvaluation = evaluateAlgorithm({
+			definition: ALGORITHM_DEFINITIONS["poly.late-settle"],
+			input: {
+				nowMs: now(),
+				candidates: [],
+				committedCashUsdc: book0.committedUsdc,
+				tailHistory: book0.tail,
+				assignmentStopped: true,
+			},
+			config,
+			implementationRevision: deps.implementationRevision,
+			assignmentId: assignment.assignmentId,
+			correlationId: `late-settle:${assignment.billingAccountId}:${now()}:tail-stop`,
+		});
+		try {
+			await deps.ledger.recordDecision({
+				target_id: LATE_SETTLE_STOP_TARGET,
+				fill_id: lateSettleStopFillId(assignment.assignmentId),
+				outcome: "skipped",
+				reason: "tail_stop",
+				intent: {
+					...stopEvaluation.lineage,
+					run_facts: stopEvaluation.runFacts,
+					assignment_stopped: true,
+				},
+				receipt: null,
+				decided_at: new Date(now()),
+				lineage: stopEvaluation.lineage,
+				input_snapshot: stopEvaluation.inputSnapshot,
+			});
+			memory.pendingAssignmentStops.delete(assignment.assignmentId);
+		} catch (err) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_REFUSED,
+					reason: "tail_stop",
+					phase: "stop_write_failed",
+					detail: errorDetail(err),
+				},
+				"late-settle stop write failed; entries closed and write retried",
+			);
+		}
+	};
+	if (
+		memory.pendingAssignmentStops.has(assignment.assignmentId) ||
+		(assignmentStopped !== true &&
+			book0.tail.entered > 0 &&
+			book0.tail.toZero / book0.tail.entered > config.tailStopRate)
+	) {
+		await persistStop();
+	}
+
 	// Trigger read: which games ended, which are live.
 	const page = await deps.client.listMoneylineEvents({
 		endDateMin: new Date(started - LATE_SETTLE_LOOKBACK_MS),
@@ -876,6 +961,19 @@ export async function runLateSettleTick(
 		}
 	}
 
+	if (
+		assignmentStopped !== true &&
+		book0.openBids.some((bid) => {
+			const c = byCondition.get(bid.conditionId);
+			return (
+				c?.fact != null &&
+				bid.tokenId !== null &&
+				c.fact.winnerTokenId !== bid.tokenId
+			);
+		})
+	)
+		await persistStop();
+
 	// Cancels first: they free cash for this tick's plan once confirmed.
 	let cancelled = 0;
 	for (const bid of book0.openBids) {
@@ -946,6 +1044,7 @@ export async function runLateSettleTick(
 			nowMs,
 			committedCashUsdc: book1.committedUsdc,
 			tailHistory: book1.tail,
+			assignmentStopped,
 			candidates: fresh.map((c) =>
 				toPlannerCandidate(
 					c,

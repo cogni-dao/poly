@@ -1621,7 +1621,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       await deps.db
         .update(polyCopyTradeFills)
         .set({
-          status: "canceled",
+          // A receipt/reconciler may commit a fill before this reason write.
+          // Evaluate against the locked UPDATE row, as monotonicLedgerStatus
+          // does for receipts; a prior SELECT would reopen the same race.
+          status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled'
+            THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
           updatedAt: new Date(),
           attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
 						{ reason: params.reason },

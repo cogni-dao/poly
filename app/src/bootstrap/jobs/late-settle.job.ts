@@ -40,6 +40,8 @@ export const LATE_SETTLE_POLL_MS = 5_000;
 export const LATE_SETTLE_TICK_DEADLINE_MS = 20_000;
 
 export interface LateSettleLaneAssignment {
+	/** Explicit reviewed successor only; omission preserves the original v0 identity. */
+	readonly assignmentId?: string;
 	readonly billingAccountId: string;
 	readonly config: Partial<LateSettleConfig> &
 		Pick<LateSettleConfig, "allocatedCashUsdc" | "tailStopRate">;
@@ -68,6 +70,7 @@ export type LateSettleLaneResolution =
 	| {
 			ok: true;
 			lane: string;
+			assignmentId: string;
 			billingAccountId: string;
 			config: LateSettleConfig;
 	  }
@@ -87,6 +90,9 @@ export function resolveLateSettleLane(
 	return {
 		ok: true,
 		lane: deployEnvironment,
+		assignmentId:
+			lane.assignmentId ??
+			`late-settle:${deployEnvironment}:${lane.billingAccountId}:v0`,
 		billingAccountId: lane.billingAccountId,
 		config: { ...DEFAULT_LATE_SETTLE_CONFIG, ...lane.config },
 	};

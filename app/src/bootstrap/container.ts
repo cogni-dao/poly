@@ -2477,9 +2477,16 @@ function createContainer(): Container {
 				created_by_user_id: owner.ownerUserId,
 			};
 			const tenantLedger = orderLedger.forTenant(tenant);
+			const { createLateSettleStopReader } = await import(
+				"@/features/copy-trade/late-settle/stop-store"
+			);
 			const stopLateSettle = job.startLateSettleJob({
+				readAssignmentStop: createLateSettleStopReader(serviceDb, {
+					billingAccountId: resolved.billingAccountId,
+					createdByUserId: owner.ownerUserId,
+				}),
 				assignment: {
-					assignmentId: `late-settle:${resolved.lane}:${resolved.billingAccountId}:v0`,
+					assignmentId: resolved.assignmentId,
 					billingAccountId: resolved.billingAccountId,
 					createdByUserId: owner.ownerUserId,
 					config: resolved.config,

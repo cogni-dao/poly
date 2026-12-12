@@ -53,6 +53,10 @@ import {
 	summarizeLateSettleRows,
 } from "@/features/copy-trade/late-settle/runtime";
 import {
+	createLateSettleStopReader,
+	lateSettleStopExistsStatement,
+} from "@/features/copy-trade/late-settle/stop-store";
+import {
 	finalCancellationObservation,
 	isLedgerRestingOrder,
 	type LedgerRow,
@@ -326,7 +330,17 @@ function deps(
 	v: ReturnType<typeof venue>,
 	memory = createLateSettleMemory(),
 ) {
+	const decisions: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+	const write = ledger.recordDecision.bind(ledger);
+	ledger.recordDecision = async (input) => {
+		await write(input);
+		decisions.push(input);
+	};
 	return {
+		readAssignmentStop: async (id: string) =>
+			decisions.some(
+				(d) => d.lineage?.assignment_id === id && d.reason === "tail_stop",
+			),
 		assignment,
 		client: c,
 		ledger,
@@ -3913,5 +3927,343 @@ describe("terminal authority regression controls", () => {
 		).rejects.toThrow("ledger_final_accounting_unconfirmed");
 		expect(row.status).toBe("open");
 		expect(ledgerCountedIntentUsdc(row)).toBe(4.95);
+	});
+});
+
+// Preserved causal regression: stop state survives a recovering outcome ratio.
+it.each([false, true])(
+	"cont-tail-latch-required restart=%s",
+	async (restart) => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const decisions: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] =
+			[];
+		ledger.recordDecision = async (input) => {
+			decisions.push(input);
+		};
+		const resolvedRow = (i: number) =>
+			boundaryRow({
+				fill_id: `late-settle:old-${i}:condition-${i}:0.9900`,
+				client_order_id: `old-client-${i}`,
+				order_id: `old-order-${i}`,
+				status: "filled",
+				position_lifecycle: i === 0 ? "loser" : "redeemed",
+				attributes: {
+					size_usdc: 0,
+					filled_size_usdc: 0,
+					token_id: `old-token-${i}`,
+				},
+			});
+		for (let i = 0; i < 199; i++) ledger.rows.push(resolvedRow(i));
+		const v = venue();
+		const d = deps(c, ledger, v);
+		const first = await runLateSettleTick(d);
+		expect(first.placed).toBe(0);
+		expect(first.plan?.rows.some((r) => r.reason === "tail_stop")).toBe(true);
+		ledger.rows.push(resolvedRow(199), resolvedRow(200));
+		const next = await runLateSettleTick({
+			...d,
+			memory: restart ? createLateSettleMemory() : d.memory,
+		});
+		console.log(
+			"CONT_TAIL_OBSERVED",
+			JSON.stringify({
+				restart,
+				assignment: d.assignment.assignmentId,
+				firstPlaced: first.placed,
+				ratioBefore: 1 / 199,
+				ratioAfter: 1 / 201,
+				secondPlaced: next.placed,
+				durableTailDecisions: decisions.filter((r) => r.reason === "tail_stop")
+					.length,
+			}),
+		);
+		expect(next.placed).toBe(0);
+	},
+);
+
+describe("assignment stop storage boundary", () => {
+	it("preserves native identity and requires an explicit configured successor", () => {
+		const native = resolveLateSettleLane("candidate-a");
+		expect(native.ok && native.assignmentId).toBe(
+			"late-settle:candidate-a:cbc751e0-e86f-48bb-9655-891e2be67ba5:v0",
+		);
+		const next = resolveLateSettleLane("test", {
+			test: {
+				billingAccountId: ACCOUNT,
+				assignmentId: "explicit-successor",
+				config: { allocatedCashUsdc: 100, tailStopRate: 0.005 },
+			},
+		});
+		expect(next.ok && next.assignmentId).toBe("explicit-successor");
+		// This proves identity selection, not human deployment approval.
+	});
+
+	it("bounds storage and clamps historical evidence to tenant, owner, algorithm and assignment", async () => {
+		const query = new PgDialect().sqlToQuery(
+			lateSettleStopExistsStatement(
+				{ billingAccountId: ACCOUNT, createdByUserId: "user-1" },
+				"assignment-1",
+			),
+		);
+		expect(query.sql).toContain("EXISTS");
+		expect(query.sql).not.toContain("decided_at");
+		expect(query.sql).not.toContain("canonical_input");
+		expect(query.params).toContain(ACCOUNT);
+		expect(query.params).toContain("user-1");
+		expect(query.params).toContain("assignment-1");
+		const calls: string[] = [];
+		const db = {
+			transaction: async (run: (tx: unknown) => unknown) =>
+				run({
+					execute: async (statement: SQL) => {
+						calls.push(new PgDialect().sqlToQuery(statement).sql);
+						return [{ stopped: true }];
+					},
+				}),
+		};
+		const read = createLateSettleStopReader(db as never, {
+			billingAccountId: ACCOUNT,
+			createdByUserId: "user-1",
+		});
+		expect(await read("assignment-1")).toBe(true);
+		expect(calls).toHaveLength(2);
+		expect(calls[0]).toContain("1000ms");
+	});
+});
+
+describe("durable assignment entry stop", () => {
+	function history(ledger: ReturnType<typeof memoryLedger>, count: number) {
+		for (let i = 0; i < count; i++)
+			ledger.rows.push(
+				boundaryRow({
+					fill_id: `late-settle:history-${i}:condition-${i}:0.9900`,
+					client_order_id: `history-${i}`,
+					order_id: `history-order-${i}`,
+					status: "filled",
+					position_lifecycle: i === 0 ? "loser" : "redeemed",
+					attributes: {
+						size_usdc: 0,
+						filled_size_usdc: 0,
+						token_id: `history-token-${i}`,
+					},
+				}),
+			);
+	}
+
+	it("latches an empty scan with full lineage, then refuses after restart and ratio recovery", async () => {
+		let found = false;
+		const { c } = client(() => (found ? [candidate()] : []));
+		const ledger = memoryLedger();
+		history(ledger, 199);
+		const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+		ledger.recordDecision = async (input) => {
+			records.push(input);
+		};
+		const v = venue();
+		const d = deps(c, ledger, v);
+		await runLateSettleTick(d);
+		const marker = records.find(
+			(r) => r.fill_id === `late-settle:tail-stop:${assignment.assignmentId}`,
+		);
+		expect(marker?.reason).toBe("tail_stop");
+		expect(marker?.lineage?.assignment_id).toBe(assignment.assignmentId);
+		expect(marker?.input_snapshot).toBeDefined();
+		expect(marker?.intent?.run_facts).toBeDefined();
+		ledger.rows.push(
+			...[199, 200].map((i) =>
+				boundaryRow({
+					fill_id: `late-settle:history-${i}:condition-${i}:0.9900`,
+					client_order_id: `history-${i}`,
+					status: "filled",
+					position_lifecycle: "redeemed",
+					attributes: { size_usdc: 0, filled_size_usdc: 0 },
+				}),
+			),
+		);
+		found = true;
+		expect(
+			(await runLateSettleTick({ ...d, memory: createLateSettleMemory() }))
+				.placed,
+		).toBe(0);
+		expect(v.placed).toHaveLength(0);
+	});
+
+	it.each(["missing", "failed", "malformed"])(
+		"holds entries closed on %s read and keeps fill observation",
+		async (kind) => {
+			const { c } = client(() => [candidate()]);
+			const ledger = memoryLedger();
+			ledger.rows.push(
+				boundaryRow({
+					status: "filled",
+					position_lifecycle: "redeemed",
+					attributes: { size_usdc: 0, filled_size_usdc: 0 },
+				}),
+			);
+			const v = venue();
+			const d = deps(c, ledger, v);
+			const readAssignmentStop =
+				kind === "missing"
+					? undefined
+					: async () => {
+							if (kind === "failed") throw new Error("read down");
+							return undefined as unknown as boolean;
+						};
+			const { readAssignmentStop: _read, ...withoutRead } = d;
+			const result = await runLateSettleTick({
+				...withoutRead,
+				...(readAssignmentStop ? { readAssignmentStop } : {}),
+			});
+			expect(result.placed).toBe(0);
+			expect(result.fillsObserved).toBeGreaterThan(0);
+			expect(v.placed).toHaveLength(0);
+		},
+	);
+
+	it("retries a failed first marker even when the ratio later falls, then survives restart", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		history(ledger, 199);
+		let fail = true;
+		const records: Parameters<LateSettleLedgerPort["recordDecision"]>[0][] = [];
+		ledger.recordDecision = async (input) => {
+			if (fail && input.fill_id.includes(":tail-stop:"))
+				throw new Error("write down");
+			records.push(input);
+		};
+		const v = venue();
+		const d = deps(c, ledger, v);
+		expect((await runLateSettleTick(d)).placed).toBe(0);
+		expect(d.memory.pendingAssignmentStops.has(assignment.assignmentId)).toBe(
+			true,
+		);
+		// These are real extra resolved conditions in the port's ledger, not invented counts.
+		ledger.rows.push(
+			...[199, 200].map((i) =>
+				boundaryRow({
+					fill_id: `late-settle:history-${i}:condition-${i}:0.9900`,
+					client_order_id: `history-${i}`,
+					status: "filled",
+					position_lifecycle: "redeemed",
+					attributes: { size_usdc: 0, filled_size_usdc: 0 },
+				}),
+			),
+		);
+		fail = false;
+		expect((await runLateSettleTick(d)).placed).toBe(0);
+		expect(
+			records.some(
+				(r) => r.fill_id.includes(":tail-stop:") && r.reason === "tail_stop",
+			),
+		).toBe(true);
+		expect(
+			(await runLateSettleTick({ ...d, memory: createLateSettleMemory() }))
+				.placed,
+		).toBe(0);
+	});
+
+	it("a historical non-marker stop blocks entry and still reconciles an owned order", async () => {
+		const source = candidate();
+		const { c } = client(() => [{ ...source, refusal: "market_closed" }]);
+		const ledger = memoryLedger();
+		ledger.rows.push(
+			boundaryRow({
+				target_id: lateSettleTargetId("0.9900"),
+				fill_id: "late-settle:ev1:0xcond:0.9900",
+				status: "open",
+				order_id: "old-order",
+				attributes: {
+					size_usdc: 4.95,
+					token_id: source.winningTokenId,
+					limit_price: 0.99,
+				},
+			}),
+		);
+		const v = venue();
+		const d = deps(c, ledger, v);
+		await ledger.recordDecision({
+			target_id: lateSettleTargetId("evaluation"),
+			fill_id: "historical-decision",
+			reason: "tail_stop",
+			outcome: "skipped",
+			intent: {},
+			receipt: null,
+			decided_at: new Date(NOW),
+			lineage: { assignment_id: assignment.assignmentId } as never,
+		});
+		v.port.getOrder = async () => ({
+			found: {
+				order_id: "old-order",
+				client_order_id: ledger.rows[0]?.client_order_id ?? "old-client",
+				status: "canceled",
+				total_shares: 0,
+				filled_size_usdc: 0,
+				submitted_at: new Date(NOW).toISOString(),
+				attributes: { sizeMatched: "0" },
+			},
+		});
+		const result = await runLateSettleTick({
+			...d,
+			memory: createLateSettleMemory(),
+		});
+		expect(result.placed).toBe(0);
+		expect(v.cancelled).toContain("old-order");
+		expect(result.cancelled).toBe(1);
+	});
+
+	it("successor identity clears only predecessor scope, keeps current risk and executor grants", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const v = venue();
+		const d = deps(c, ledger, v);
+		const readAssignmentStop = async (id: string) =>
+			id === assignment.assignmentId;
+		expect((await runLateSettleTick({ ...d, readAssignmentStop })).placed).toBe(
+			0,
+		);
+		const successor = {
+			...assignment,
+			assignmentId: "explicit-reviewed-config-successor",
+		};
+		expect(
+			(
+				await runLateSettleTick({
+					...d,
+					readAssignmentStop,
+					assignment: successor,
+					memory: createLateSettleMemory(),
+				})
+			).placed,
+		).toBe(2);
+		const risky = memoryLedger();
+		history(risky, 199);
+		const riskVenue = venue();
+		const riskDeps = deps(c, risky, riskVenue);
+		expect(
+			(
+				await runLateSettleTick({
+					...riskDeps,
+					assignment: successor,
+					readAssignmentStop: async () => false,
+				})
+			).placed,
+		).toBe(0);
+		const deniedLedger = memoryLedger();
+		const deniedVenue = venue();
+		let authorizationCalls = 0;
+		deniedVenue.port.placeBuy = async () => {
+			authorizationCalls += 1;
+			const error = new Error("scope_missing");
+			error.name = "TradeAuthorizationError";
+			throw error;
+		};
+		const denied = deps(c, deniedLedger, deniedVenue);
+		expect(
+			(await runLateSettleTick({ ...denied, assignment: successor })).placed,
+		).toBe(0);
+		expect(deniedVenue.placed).toHaveLength(0);
+		expect(authorizationCalls).toBe(2);
+		// Identity independence is runtime proof only; this test cannot approve a deployment.
 	});
 });

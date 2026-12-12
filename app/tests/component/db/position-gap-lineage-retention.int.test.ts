@@ -41,6 +41,7 @@ import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { getAppDb } from "@/adapters/server/db/client";
 import {
 	createLineageRetentionStore,
 	dryRunRunsStatement,
@@ -1145,8 +1146,23 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 			  'poly.copy-mirror.position-gap', 'test', '{"bulk":true}'::jsonb, '{}'::jsonb,
 			  now() - make_interval(mins => g) - interval '49 hours'
 			FROM generate_series(1, 20000) g`);
-		await db.execute(sql`ANALYZE poly_position_gap_runs`);
-		await db.execute(sql`ANALYZE poly_algorithm_input_snapshots`);
+		// Migrations run as the app role. BYPASSRLS permits seeding and EXPLAIN,
+		// but does not let the service role ANALYZE tables it does not own.
+		const ownerDb = getAppDb();
+		await ownerDb.execute(sql`ANALYZE poly_position_gap_runs`);
+		await ownerDb.execute(sql`ANALYZE poly_algorithm_input_snapshots`);
+		// Fail at setup if ANALYZE was skipped instead of testing a stale plan.
+		for (const [relation, minimumRows] of [
+			["poly_position_gap_runs", 22_000],
+			["poly_algorithm_input_snapshots", 20_000],
+		] as const) {
+			const stats = await db.execute(sql`
+				SELECT reltuples FROM pg_class WHERE oid = ${relation}::regclass`);
+			expect(
+				Number(stats[0]?.reltuples),
+				`${relation} analyzed rows`,
+			).toBeGreaterThanOrEqual(minimumRows);
+		}
 		const plan = async (statement: ReturnType<typeof pruneRunsStatement>) =>
 			await db.transaction(async (tx) => {
 				await tx.execute(sql`SET LOCAL enable_seqscan = off`);

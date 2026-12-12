@@ -493,6 +493,7 @@ const LateSettleResultFactSchema = z
 const LateSettleInputSchema = z
 	.object({
 		nowMs: finiteNumber,
+		assignmentStopped: z.boolean().nullable().optional(),
 		committedCashUsdc: finiteNumber.nonnegative(),
 		tailHistory: z
 			.object({
@@ -557,7 +558,7 @@ function lateSettleDecision(
 		reason:
 			orders.length > 0
 				? "allocated"
-				: plan.reasonCounts.tail_stop > 0
+				: input.assignmentStopped === true || plan.reasonCounts.tail_stop > 0
 					? "tail_stop"
 					: "no_eligible_market",
 		orders,

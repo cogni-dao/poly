@@ -129,6 +129,8 @@ export interface LateSettlePlanInput {
 	/** Cash committed by every open or held late-settle position of the tenant. */
 	readonly committedCashUsdc: number;
 	readonly tailHistory: LateSettleTailHistory | null;
+	/** Durable assignment fact; null means the required read was unavailable. */
+	readonly assignmentStopped?: boolean | null;
 }
 
 export interface LateSettleRow {
@@ -376,12 +378,16 @@ export function planLateSettle(input: {
 	});
 	// UNKNOWN_IS_UNAVAILABLE + TAIL_STOP_LATCH.
 	const tailDetail =
-		tailHistory === null
-			? "tail_history_unavailable"
-			: tailHistory.entered > 0 &&
-					tailHistory.toZero / tailHistory.entered > config.tailStopRate
-				? "tail_stop_latched"
-				: null;
+		input.input.assignmentStopped === true
+			? "assignment_tail_stop"
+			: input.input.assignmentStopped === null
+				? "assignment_stop_unavailable"
+				: tailHistory === null
+					? "tail_history_unavailable"
+					: tailHistory.entered > 0 &&
+							tailHistory.toZero / tailHistory.entered > config.tailStopRate
+						? "tail_stop_latched"
+						: null;
 	let remaining = Math.max(0, config.allocatedCashUsdc - committedCashUsdc);
 	let allocatedUsdc = 0;
 	const eventAllocated = new Map<string, number>();
@@ -411,7 +417,10 @@ export function planLateSettle(input: {
 				rows.push(
 					row(
 						c,
-						tailHistory === null ? "invalid_facts" : "tail_stop",
+						input.input.assignmentStopped !== true &&
+							(tailHistory === null || input.input.assignmentStopped === null)
+							? "invalid_facts"
+							: "tail_stop",
 						tailDetail,
 						base,
 					),
