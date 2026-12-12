@@ -7,7 +7,8 @@
  *   market (task.1791071054): book tops and token rules from injected sources
  *   (the slice-1a stream and CLOB reader, mapped in
  *   `bootstrap/jobs/market-maker-sources.ts`)
- *   and game state from `SportsEventState`, plus the pure live-NBA selector.
+ *   and game state from `SportsEventState`, plus the pure live-NBA selector
+ *   (the ordered live list the lane's slate fills from, task.1791071066).
  * Scope: Feature logic behind injected ports, in planner types only.
  * Invariants:
  *   - PLANNER_OWNS_ITS_TYPES — the planner and the session see only
@@ -23,7 +24,7 @@
  *     period is not `NS` (or another not-started marker) and `ended !== true`;
  *     `ended === true` is game over.
  * Side-effects: one source subscription, two poll timers.
- * Links: task.1791071054, task.1791071064
+ * Links: task.1791071054, task.1791071064, task.1791071066
  * @public
  */
 
@@ -99,14 +100,15 @@ export function gameFromState(
 }
 
 /**
- * Pure: the earliest-started live NBA moneyline still accepting orders, ties
- * by condition id. NBA is the event slug prefix `nba-`; live as the planner
- * defines it (started, period not `NS`, not ended).
+ * Pure: every live NBA moneyline still accepting orders, earliest start first,
+ * ties by condition id. NBA is the event slug prefix `nba-`; live as the
+ * planner defines it (started, period not `NS`, not ended). The lane's slate
+ * fills its free slots from the head of this list.
  */
-export function selectLiveNbaMoneyline(
+export function listLiveNbaMoneylines(
 	games: readonly MarketMakerGameMarket[],
 	nowMs: number,
-): MarketMakerGameMarket | null {
+): readonly MarketMakerGameMarket[] {
 	const live = games
 		.filter((game) => {
 			if (game.sportsMarketType !== "moneyline") return false;
@@ -132,7 +134,15 @@ export function selectLiveNbaMoneyline(
 				? -1
 				: 1,
 	);
-	return live[0]?.game ?? null;
+	return live.map((entry) => entry.game);
+}
+
+/** Pure: the head of `listLiveNbaMoneylines`, or null when no game is live. */
+export function selectLiveNbaMoneyline(
+	games: readonly MarketMakerGameMarket[],
+	nowMs: number,
+): MarketMakerGameMarket | null {
+	return listLiveNbaMoneylines(games, nowMs)[0] ?? null;
 }
 
 /** The quoting rule a metadata read carries, without its read stamp. */

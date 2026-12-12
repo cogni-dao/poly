@@ -2703,7 +2703,8 @@ function createContainer(): Container {
 			}
 		})();
 	}
-	// task.1791071054 — one market-maker quote session (candidate-a; venue per lane).
+	// task.1791071054 — the market-maker lane (candidate-a; venue per lane): a
+	// slate of quote sessions, one market each, one by default (task.1791071066).
 	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
 	// lane assignment in code (the paper tenant's billing account and a market
 	// selector), the account resolving to the lane's venue with one active
