@@ -3,9 +3,10 @@
 
 /**
  * Module: `@features/copy-trade/market-maker/plan`
- * Purpose: Pure `poly.market-maker.two-sided` planner, version 0 (RN1's floor
- *   rule): bid one tick under fair on outcome A and `pairSum - bidA` on outcome
- *   B, as post-only BUY quotes, or refuse with one bounded reason.
+ * Purpose: Pure `poly.market-maker.two-sided` planner, version 1: RN1's floor
+ *   rule (version 0: bid one tick under fair on outcome A and `pairSum - bidA`
+ *   on outcome B) plus the realized-leg cap, as post-only BUY quotes, or refuse
+ *   with one bounded reason.
  * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue
  *   calls. The runtime supplies `nowMs` and every fact. This directory has no
  *   import outside itself; its git tree hash is the planner digest.
@@ -14,6 +15,16 @@
  *     directives for owned orders. Never SELL, never a taker flag.
  *   - PAIR_NEVER_ABOVE_PAIR_SUM — bidA + bidB <= pairSum after tick rounding,
  *     else `pair_too_dear`.
+ *   - REALIZED_LEG_CAP (version 1, `config.realizedLegCap`) — when the
+ *     opposite (heavy) leg holds unmatched shares, the light leg's bid is at
+ *     most `pairSum` minus the realized VWAP of those unmatched shares,
+ *     rounded down to the tick. Holdings carry no lot order, so that VWAP is
+ *     the larger of the heavy leg's held average and the residual cost of the
+ *     unmatched shares once every matched pair is charged `pairSum`:
+ *     cap = min(pairSum − heavyCost/heavyShares,
+ *               (pairSum × heavyShares − heavyCost − lightCost) / unmatched).
+ *     The cap only lowers a bid; a cap under one tick refuses `pair_too_dear`.
+ *     Off, the quotes and cancels are version 0's.
  *   - NEVER_CROSS — a bid at or above its own best ask refuses `would_cross`.
  *   - UNKNOWN_IS_UNAVAILABLE — a missing or stale fact returns `blocked` with
  *     zero actions, never a guess. A one-sided or crossed book is incomplete
@@ -27,8 +38,8 @@
  *     largest side floor), so every fill can pair.
  *   - SAME_INPUT_SAME_OUTPUT — integer tick arithmetic and sorted output.
  * Side-effects: none
- * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf
- *   (market-maker-pricing-engine), task.1791071054, story.5036
+ * Links: https://poly.cognidao.org/knowledge/market-maker-pricing-engine
+ *   (§Rule, §Versions), task.1791071054, task.1791071074, story.5036
  * @public
  */
 
@@ -59,6 +70,8 @@ export const MARKET_MAKER_NOT_STARTED_PERIODS: ReadonlySet<string> = new Set([
 /** An observation stamped further than this in the future is incoherent. */
 const FUTURE_SKEW_MS = 1_000;
 const EPS = 1e-9;
+/** Tolerance in ticks when flooring a cap: 0.99 - 0.62 is 37 ticks, not 36. */
+const TICK_EPS = 1e-6;
 
 export const MARKET_MAKER_QUOTE_REASONS = ["quoted", "inventory_cap"] as const;
 export const MARKET_MAKER_REFUSAL_REASONS = [
@@ -186,6 +199,12 @@ export interface MarketMakerConfig {
 	readonly inventoryCapShares: number;
 	/** Planned cost plus held cost may not exceed this. */
 	readonly marketCapUsd: number;
+	/**
+	 * Version 1 realized-leg cap: a leg bids at most `pairSum` minus the
+	 * realized VWAP of the opposite leg's unmatched held shares. false = the
+	 * version-0 rule.
+	 */
+	readonly realizedLegCap: boolean;
 }
 
 export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
@@ -195,6 +214,7 @@ export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
 	maxSpreadCents: 10,
 	inventoryCapShares: 10,
 	marketCapUsd: 100,
+	realizedLegCap: true,
 });
 
 export interface MarketMakerQuote {
@@ -218,8 +238,14 @@ export interface MarketMakerDiagnostics {
 	readonly fairSource: "mid_a" | "complement_b" | null;
 	readonly fairA: number | null;
 	readonly spreadTicks: readonly (number | null)[];
+	/** Final bids, after the realized-leg cap. */
 	readonly bidA: number | null;
 	readonly bidB: number | null;
+	/**
+	 * Realized-leg cap per side `[A, B]` (version 1); null where the opposite
+	 * leg holds no unmatched shares or the cap is off.
+	 */
+	readonly realizedLegCaps: readonly (number | null)[];
 	readonly unmatchedShares: readonly number[];
 	readonly plannedCostUsdc: number | null;
 	readonly heldCostUsdc: number | null;
@@ -249,6 +275,7 @@ const EMPTY_DIAGNOSTICS: MarketMakerDiagnostics = Object.freeze({
 	spreadTicks: [],
 	bidA: null,
 	bidB: null,
+	realizedLegCaps: [],
 	unmatchedShares: [],
 	plannedCostUsdc: null,
 	heldCostUsdc: null,
@@ -396,11 +423,12 @@ function validConfig(config: MarketMakerConfig): boolean {
 		finitePositive(config.sizeShares) &&
 		finitePositive(config.maxSpreadCents) &&
 		finitePositive(config.inventoryCapShares) &&
-		finitePositive(config.marketCapUsd)
+		finitePositive(config.marketCapUsd) &&
+		typeof config.realizedLegCap === "boolean"
 	);
 }
 
-/** Pure version-0 plan. The runtime supplies `nowMs` and every fact. */
+/** Pure version-1 plan. The runtime supplies `nowMs` and every fact. */
 export function planTwoSidedQuotes(
 	input: MarketMakerInput,
 	config: MarketMakerConfig,
@@ -557,9 +585,51 @@ export function planTwoSidedQuotes(
 		});
 	}
 
+	// Held shares and cost per side, from the ledger read plus the session's
+	// own-fill overlay (rule 5 and the version-1 cap read the same numbers).
+	type Held = { shares: number; costUsdc: number };
+	const held = input.tokens.map((token): Held => {
+		const rows = (input.account as MarketMakerAccountFacts).holdings.filter(
+			(holding) => holding.tokenId === token.tokenId,
+		);
+		return {
+			shares: rows.reduce((sum, holding) => sum + holding.shares, 0),
+			costUsdc: rows.reduce((sum, holding) => sum + holding.costUsdc, 0),
+		};
+	}) as [Held, Held];
+	const unmatchedShares = [
+		Math.max(0, held[0].shares - held[1].shares),
+		Math.max(0, held[1].shares - held[0].shares),
+	];
+
 	// Rule 2 — bidA one tick under fair; bidB is the pair remainder, on the grid.
-	const bidATicks = fairATicks - 1;
-	const bidBTicks = Math.round(config.pairSum * scale - bidATicks);
+	const baseBidTicks = [
+		fairATicks - 1,
+		Math.round(config.pairSum * scale - (fairATicks - 1)),
+	];
+
+	// Version 1 — realized-leg cap. A leg bids at most `pairSum` minus the
+	// realized VWAP of the opposite leg's unmatched shares, floored to the tick.
+	// That VWAP is the larger of the heavy leg's held average and the residual
+	// cost of its unmatched shares after each matched pair is charged `pairSum`
+	// (the budget term), so the pair read `heavy.vwap + light.vwap` stays at or
+	// under `pairSum` once the light leg catches up. The cap only lowers a bid;
+	// each leg is checked against its opposite.
+	const capTicks: (number | null)[] = [0, 1].map((index) => {
+		const heavy = held[1 - index] as Held;
+		const light = held[index] as Held;
+		const unmatched = unmatchedShares[1 - index] ?? 0;
+		if (!config.realizedLegCap || !(unmatched > EPS)) return null;
+		const averageCap = config.pairSum - heavy.costUsdc / heavy.shares;
+		const budgetCap =
+			(config.pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) /
+			unmatched;
+		return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
+	});
+	const [bidATicks, bidBTicks] = baseBidTicks.map((ticks, index) => {
+		const cap = capTicks[index];
+		return cap === null || cap === undefined ? ticks : Math.min(ticks, cap);
+	}) as [number, number];
 	const priced: MarketMakerDiagnostics = {
 		...EMPTY_DIAGNOSTICS,
 		fairSource,
@@ -567,7 +637,13 @@ export function planTwoSidedQuotes(
 		spreadTicks,
 		bidA: fromTicks(bidATicks, scale),
 		bidB: fromTicks(bidBTicks, scale),
+		realizedLegCaps: capTicks.map((ticks) =>
+			ticks === null ? null : fromTicks(ticks, scale),
+		),
 	};
+	if (capTicks.some((ticks) => ticks !== null && ticks < 1)) {
+		return refuse(input, "pair_too_dear", "realized_leg_cap", priced);
+	}
 	if (
 		bidATicks < 1 ||
 		bidBTicks < 1 ||
@@ -616,16 +692,6 @@ export function planTwoSidedQuotes(
 	}
 
 	// Rule 5 — inventory cap on unmatched held shares.
-	const heldShares = input.tokens.map((token) =>
-		(input.account as MarketMakerAccountFacts).holdings
-			.filter((holding) => holding.tokenId === token.tokenId)
-			.reduce((sum, holding) => sum + holding.shares, 0),
-	);
-	const [heldA, heldB] = heldShares as [number, number];
-	const unmatchedShares = [
-		Math.max(0, heldA - heldB),
-		Math.max(0, heldB - heldA),
-	];
 	const heldCostUsdc = roundUsdc(
 		input.account.holdings
 			.filter(
