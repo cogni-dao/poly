@@ -81,7 +81,8 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 		venue: "live",
 		market: { kind: "first_live_nba_moneyline" },
-		config: { marketCapUsd: 20, sizeShares: 5 },
+		// story.5036 (2026-12-12): realized-leg cap withdrawn as a rule; PR #455 stays draft.
+		config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
 	},
 });
 

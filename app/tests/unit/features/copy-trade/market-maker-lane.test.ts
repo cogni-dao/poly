@@ -337,7 +337,7 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
-	it("resolves candidate-a to the live flagship at a 20 USD market cap; production starts nothing", () => {
+	it("resolves candidate-a to the live flagship at a 20 USD market cap with the realized-leg cap off; production starts nothing", () => {
 		expect(resolveMarketMakerLane("candidate-a")).toEqual({
 			ok: true,
 			lane: {
@@ -349,6 +349,7 @@ describe("market-maker lane", () => {
 					...DEFAULT_MARKET_MAKER_CONFIG,
 					marketCapUsd: 20,
 					sizeShares: 5,
+					realizedLegCap: false,
 				},
 			},
 		});
