@@ -6,7 +6,8 @@
  * and rule sources plus Gamma game state (a recorded `/markets` reply,
  * 2026-12-10), the live-NBA selector and the lane's market selection loop;
  * the slate of concurrent sessions and its `slate_full` refusal
- * (task.1791071066).
+ * (task.1791071066); the broad canary's moneyline-and-totals selector, its
+ * loss stop, loss budget and open-cost cap (task.1791071078).
  */
 
 import { readFileSync } from "node:fs";
@@ -19,6 +20,7 @@ import {
 	createMarketMakerFactsFeed,
 	gameFromState,
 	listLiveNbaMoneylines,
+	listLiveNbaMoneylinesAndTotals,
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	selectLiveNbaMoneyline,
@@ -34,6 +36,14 @@ import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerTokenMetadata,
 } from "@/features/copy-trade/market-maker/plan";
+import {
+	createMarketMakerRiskReader,
+	type MarketMakerRiskLimits,
+	type MarketMakerRiskReading,
+	marketMakerNightStartMs,
+	marketMakerRiskStop,
+	measureMarketMakerRisk,
+} from "@/features/copy-trade/market-maker-lane/risk";
 import { createMarketMakerDecider } from "@/features/copy-trade/market-maker-runtime";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
@@ -344,18 +354,25 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
-	it("resolves candidate-a to the live flagship at a 20 USD market cap; production starts nothing", () => {
+	it("resolves candidate-a to the broad canary on the live flagship (20 USD per market, ten markets, the canary limits); production starts nothing", () => {
 		expect(resolveMarketMakerLane("candidate-a")).toEqual({
 			ok: true,
 			lane: {
 				lane: "candidate-a",
 				billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 				venue: "live",
-				market: { kind: "first_live_nba_moneyline" },
+				market: { kind: "live_nba_moneyline_and_total" },
 				config: {
 					...DEFAULT_MARKET_MAKER_CONFIG,
 					marketCapUsd: 20,
 					sizeShares: 5,
+				},
+				maxMarkets: 10,
+				risk: {
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 100,
+					canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
 				},
 			},
 		});
@@ -394,7 +411,7 @@ describe("market-maker lane", () => {
 		const lane = startMarketMakerLane({
 			lane: LANE,
 			isCurrent: () => current.value,
-			listMoneylines: async () =>
+			listGameMarkets: async () =>
 				parseGammaMarketGames(gamma.moneylines).map((game) =>
 					game.state
 						? { ...game, state: { ...game.state, period: "Q1" } }
@@ -449,7 +466,7 @@ describe("market-maker lane", () => {
 		const ended = new Set<string>();
 		const lane = startMarketMakerLane({
 			lane: LANE,
-			listMoneylines: async () =>
+			listGameMarkets: async () =>
 				parseGammaMarketGames(gamma.moneylines).map((game) =>
 					game.state
 						? { ...game, state: { ...game.state, period: "Q1" } }
@@ -521,7 +538,7 @@ describe("market-maker lane", () => {
 		let ended = false;
 		const lane = startMarketMakerLane({
 			lane: LANE,
-			listMoneylines: async () =>
+			listGameMarkets: async () =>
 				parseGammaMarketGames(gamma.moneylines).map((game) =>
 					game.state
 						? { ...game, state: { ...game.state, period: "Q1" } }
@@ -691,7 +708,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		};
 		const lane = startMarketMakerLane({
 			lane: { ...LANE, maxMarkets: 10 },
-			listMoneylines: async () => games,
+			listGameMarkets: async () => games,
 			readConditionTokens: async () => [
 				{ tokenId: TOKEN_A, outcome: "A" },
 				{ tokenId: TOKEN_B, outcome: "B" },
@@ -770,6 +787,8 @@ describe("market-maker slate (task.1791071066)", () => {
 		listFails?: { value: boolean };
 		tokensUnreadable?: ReadonlySet<string>;
 		stopRejects?: ReadonlySet<string>;
+		risk?: MarketMakerRiskLimits;
+		readRisk?: () => Promise<MarketMakerRiskReading>;
 	}) {
 		const nowRef = { ms: SLATE_NOW };
 		const timers: Array<() => void> = [];
@@ -793,8 +812,13 @@ describe("market-maker slate (task.1791071066)", () => {
 			},
 		};
 		const lane = startMarketMakerLane({
-			lane: { ...LANE, maxMarkets: opts.maxMarkets },
-			listMoneylines: async () => {
+			lane: {
+				...LANE,
+				maxMarkets: opts.maxMarkets,
+				...(opts.risk ? { risk: opts.risk } : {}),
+			},
+			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
+			listGameMarkets: async () => {
 				if (opts.listFails?.value) throw new TypeError("gamma down");
 				return opts.live;
 			},
@@ -924,5 +948,391 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.timers).toHaveLength(1);
 		await h.lane.stop();
 		expect(h.stopped).toEqual([ids[0], ids[1]]);
+	});
+	describe("broad canary money limits (task.1791071078)", () => {
+		const LIMITS: MarketMakerRiskLimits = {
+			nightLossStopUsd: 30,
+			lossBudgetUsd: 100,
+			maxOpenCostUsd: 100,
+			canaryStartMs: Date.parse("2026-12-10T12:00:00Z"),
+		};
+		const NIGHT = marketMakerNightStartMs(SLATE_NOW);
+		function riskState() {
+			const reading = {
+				nightStartMs: NIGHT,
+				nightLossUsd: 0,
+				totalLossUsd: 0,
+				openCostUsd: 0,
+				unmarkedShares: 0,
+			};
+			const fails = { value: false };
+			const calls = { value: 0 };
+			return {
+				reading,
+				fails,
+				calls,
+				readRisk: async (): Promise<MarketMakerRiskReading> => {
+					calls.value += 1;
+					if (fails.value) throw new TypeError("ledger down");
+					return { ...reading };
+				},
+			};
+		}
+
+		it("halts every session with one risk_stop line at a 30 USD night loss and holds it until the next night", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 3),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await tick();
+			expect(h.started).toEqual(ids.slice(0, 3));
+			r.reading.nightLossUsd = 29.99;
+			await h.run();
+			expect(h.stopped).toEqual([]);
+			r.reading.nightLossUsd = 30;
+			await h.run();
+			expect(h.stopped).toEqual(ids.slice(0, 3));
+			expect(h.phase("risk_stop")).toEqual([
+				expect.objectContaining({
+					reason: "night_loss_stop",
+					night_loss_usd: 30,
+					night_loss_stop_usd: 30,
+					stopped_markets: ids.slice(0, 3),
+				}),
+			]);
+			// The loss recovers on marks: the night stop still holds tonight.
+			r.reading.nightLossUsd = 5;
+			await h.run();
+			expect(h.started).toHaveLength(3);
+			expect(h.phase("risk_stop")).toHaveLength(1);
+			// The next night starts fresh.
+			h.nowRef.ms += 24 * 60 * 60_000;
+			r.reading.nightStartMs = NIGHT + 24 * 60 * 60_000;
+			r.reading.nightLossUsd = 0;
+			await h.run();
+			expect(h.phase("risk_resumed")).toEqual([
+				expect.objectContaining({ previous_reason: "night_loss_stop" }),
+			]);
+			expect(h.started).toEqual([...ids.slice(0, 3), ...ids.slice(0, 3)]);
+			await h.lane.stop();
+		});
+
+		it("halts for good once the total loss reaches the 100 USD budget", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await tick();
+			r.reading.totalLossUsd = 100;
+			await h.run();
+			expect(h.stopped).toEqual(ids.slice(0, 2));
+			expect(h.phase("risk_stop")).toEqual([
+				expect.objectContaining({ reason: "loss_budget_spent", total_loss_usd: 100 }),
+			]);
+			h.nowRef.ms += 24 * 60 * 60_000;
+			r.reading.nightStartMs = NIGHT + 24 * 60 * 60_000;
+			r.reading.totalLossUsd = 0;
+			const callsBefore = r.calls.value;
+			await h.run();
+			expect(h.started).toHaveLength(2);
+			expect(r.calls.value).toBe(callsBefore);
+			await h.lane.stop();
+		});
+
+		it("halts at a 100 USD open cost and admits again once a reading holds", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await tick();
+			r.reading.openCostUsd = 100;
+			await h.run();
+			await h.run();
+			expect(h.stopped).toEqual(ids.slice(0, 2));
+			expect(h.phase("risk_stop")).toEqual([
+				expect.objectContaining({ reason: "open_cost_cap", open_cost_usd: 100 }),
+			]);
+			r.reading.openCostUsd = 60;
+			await h.run();
+			expect(h.started).toEqual([...ids.slice(0, 2), ...ids.slice(0, 2)]);
+			await h.lane.stop();
+		});
+
+		it("admits nothing on a failed reading and halts after three in a row", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 3),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await tick();
+			expect(h.started).toEqual(ids.slice(0, 3));
+			r.fails.value = true;
+			await h.run();
+			await h.run();
+			expect(h.stopped).toEqual([]);
+			expect(h.phase("risk_read_failed")).toEqual([
+				expect.objectContaining({ reason: "TypeError", consecutive_failures: 1 }),
+			]);
+			await h.run();
+			expect(h.stopped).toEqual(ids.slice(0, 3));
+			expect(h.phase("risk_stop")).toEqual([
+				expect.objectContaining({ reason: "risk_unreadable" }),
+			]);
+			r.fails.value = false;
+			await h.run();
+			expect(h.started).toHaveLength(6);
+			await h.lane.stop();
+		});
+
+		it("a lane with limits and no reader admits nothing", async () => {
+			const h = slateLane({ maxMarkets: 10, live: games.slice(0, 2), risk: LIMITS });
+			await tick();
+			expect(h.started).toEqual([]);
+			expect(h.phase("risk_read_failed")).toEqual([
+				expect.objectContaining({ reason: "Error" }),
+			]);
+			await h.lane.stop();
+		});
+	});
+});
+
+describe("broad canary selector and risk read (task.1791071078)", () => {
+	const NOW_CANARY = Date.parse("2026-12-13T02:00:00Z");
+	function market(
+		conditionId: string,
+		eventSlug: string,
+		sportsMarketType: string,
+		volumeUsd: number | null,
+		options: { startedAt?: string; period?: string; accepting?: boolean } = {},
+	): MarketMakerGameMarket {
+		return {
+			conditionId,
+			sportsMarketType,
+			acceptingOrders: options.accepting ?? true,
+			closed: false,
+			eventSlug,
+			volumeUsd,
+			state: {
+				teams: [],
+				period: options.period ?? "Q3",
+				ended: false,
+				score: null,
+				startedAt: options.startedAt ?? "2026-12-13T00:00:00Z",
+				finishedAt: null,
+				sport: eventSlug.split("-")[0] ?? null,
+			},
+		};
+	}
+
+	it("lists every live NBA game's moneyline then its busiest total, games by moneyline volume", () => {
+		const games = [
+			market("0xa-ml", "nba-cha-was-2026-12-12", "moneyline", 100_000),
+			market("0xa-t215", "nba-cha-was-2026-12-12", "totals", 5_000),
+			market("0xa-t217", "nba-cha-was-2026-12-12", "totals", 9_000),
+			market("0xa-t219", "nba-cha-was-2026-12-12", "totals", null),
+			market("0xa-t221", "nba-cha-was-2026-12-12", "totals", 50_000, {
+				accepting: false,
+			}),
+			market("0xb-ml", "nba-den-uta-2026-12-12", "moneyline", 300_000, {
+				startedAt: "2026-12-13T01:30:00Z",
+			}),
+			market("0xb-t230", "nba-den-uta-2026-12-12", "totals", 2_000, {
+				startedAt: "2026-12-13T01:30:00Z",
+			}),
+			market("0xb-sp", "nba-den-uta-2026-12-12", "spreads", 90_000, {
+				startedAt: "2026-12-13T01:30:00Z",
+			}),
+			// Pre-game: tips at 03:00Z.
+			market("0xc-ml", "nba-atl-por-2026-12-12", "moneyline", 900_000, {
+				startedAt: "2026-12-13T03:00:00Z",
+			}),
+			market("0xc-t", "nba-atl-por-2026-12-12", "totals", 9_000, {
+				startedAt: "2026-12-13T03:00:00Z",
+			}),
+			// Start time passed but Gamma still says not started.
+			market("0xd-ml", "nba-gsw-cle-2026-12-12", "moneyline", 500_000, {
+				period: "NS",
+			}),
+			// Not NBA.
+			market("0xe-ml", "cbb-kan-uconn-2026-12-12", "moneyline", 800_000),
+		];
+		expect(
+			listLiveNbaMoneylinesAndTotals(games, NOW_CANARY).map(
+				(g) => g.conditionId,
+			),
+		).toEqual(["0xb-ml", "0xb-t230", "0xa-ml", "0xa-t217"]);
+		// The moneyline-only selector is unchanged by totals in the list.
+		expect(
+			listLiveNbaMoneylines(games, NOW_CANARY).map((g) => g.conditionId),
+		).toEqual(["0xa-ml", "0xb-ml"]);
+	});
+
+	it("starts each night at 12:00Z", () => {
+		expect(marketMakerNightStartMs(Date.parse("2026-12-13T02:00:00Z"))).toBe(
+			Date.parse("2026-12-12T12:00:00Z"),
+		);
+		expect(marketMakerNightStartMs(Date.parse("2026-12-12T11:59:59Z"))).toBe(
+			Date.parse("2026-12-11T12:00:00Z"),
+		);
+		expect(marketMakerNightStartMs(Date.parse("2026-12-12T12:00:00Z"))).toBe(
+			Date.parse("2026-12-12T12:00:00Z"),
+		);
+	});
+
+	const M1 = "0x1111";
+	const M2 = "0x2222";
+	const M3 = "0x3333";
+	const row = (
+		condition: string,
+		token: string,
+		shares: number,
+		usdc: number,
+	) => ({
+		market_id: `prediction-market:polymarket:${condition}`,
+		token_id: token,
+		executed_shares: shares,
+		executed_usdc: usdc,
+	});
+	const marks = [
+		{
+			conditionId: M1,
+			closed: false,
+			tokens: [{ tokenId: "t1" }, { tokenId: "t2" }],
+			outcomePrices: [0.6, 0.4],
+		},
+		{
+			conditionId: M2,
+			closed: true,
+			tokens: [{ tokenId: "t3" }, { tokenId: "t4" }],
+			outcomePrices: [0, 1],
+		},
+	];
+
+	it("measures loss as cost minus shares at Gamma's price, an unknown mark at 0, and open cost over unresolved markets", () => {
+		// Tonight: M1 both legs (cost 9.9, worth 10) and M3 with no mark (cost 2).
+		const night = [
+			row(M1, "t1", 10, 6.2),
+			row(M1, "t2", 10, 3.7),
+			row(M3, "t5", 4, 2),
+		];
+		// Earlier: M2 resolved against our heavy leg (cost 14.5, worth 5).
+		const total = [...night, row(M2, "t3", 20, 12), row(M2, "t4", 5, 2.5)];
+		const reading = measureMarketMakerRisk({
+			nightStartMs: 7,
+			night,
+			total,
+			marks,
+		});
+		expect(reading.nightStartMs).toBe(7);
+		expect(reading.nightLossUsd).toBeCloseTo(1.9, 9);
+		expect(reading.totalLossUsd).toBeCloseTo(11.4, 9);
+		expect(reading.openCostUsd).toBeCloseTo(11.9, 9);
+		expect(reading.unmarkedShares).toBe(4);
+	});
+
+	it("stops at the first limit reached: budget, then night, then open cost", () => {
+		const limits = {
+			nightLossStopUsd: 30,
+			lossBudgetUsd: 100,
+			maxOpenCostUsd: 100,
+			canaryStartMs: 0,
+		};
+		const base = {
+			nightStartMs: 0,
+			nightLossUsd: 29.99,
+			totalLossUsd: 99.99,
+			openCostUsd: 99.99,
+			unmarkedShares: 0,
+		};
+		expect(marketMakerRiskStop(base, limits)).toBeNull();
+		expect(marketMakerRiskStop({ ...base, nightLossUsd: 30 }, limits)).toBe(
+			"night_loss_stop",
+		);
+		expect(
+			marketMakerRiskStop({ ...base, nightLossUsd: 30, totalLossUsd: 100 }, limits),
+		).toBe("loss_budget_spent");
+		expect(marketMakerRiskStop({ ...base, openCostUsd: 100 }, limits)).toBe(
+			"open_cost_cap",
+		);
+		// A profit is never a stop.
+		expect(
+			marketMakerRiskStop({ ...base, nightLossUsd: -50, totalLossUsd: -50 }, limits),
+		).toBeNull();
+	});
+
+	it("reads tonight and the canary since its start from the ledger, and marks each condition once", async () => {
+		const sinces: Array<[string, string]> = [];
+		const marked: string[][] = [];
+		const read = createMarketMakerRiskReader({
+			limits: {
+				nightLossStopUsd: 30,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 100,
+				canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
+			},
+			algorithmId: "poly.market-maker.two-sided",
+			exposureSince: async (args) => {
+				sinces.push([args.algorithm_id, args.since.toISOString()]);
+				return args.since.toISOString() === "2026-12-13T12:00:00.000Z"
+					? [row(M1, "t1", 10, 6.2)]
+					: [row(M1, "t1", 10, 6.2), row(M2, "t3", 20, 12), row(M2, "t4", 5, 2.5)];
+			},
+			readMarks: async (conditionIds) => {
+				marked.push([...conditionIds]);
+				return marks;
+			},
+			now: () => Date.parse("2026-12-14T01:00:00Z"),
+		});
+		const reading = await read();
+		expect(sinces.sort()).toEqual([
+			["poly.market-maker.two-sided", "2026-12-12T12:00:00.000Z"],
+			["poly.market-maker.two-sided", "2026-12-13T12:00:00.000Z"],
+		]);
+		expect(marked).toEqual([[M1, M2]]);
+		expect(reading.nightStartMs).toBe(Date.parse("2026-12-13T12:00:00Z"));
+		expect(reading.nightLossUsd).toBeCloseTo(6.2 - 6, 9);
+		expect(reading.totalLossUsd).toBeCloseTo(6.2 - 6 + 14.5 - 5, 9);
+	});
+
+	it("parses Gamma volume and index-aligned outcome prices", () => {
+		const [parsed] = parseGammaMarketGames([
+			{
+				conditionId: "0xabc",
+				sportsMarketType: "totals",
+				outcomes: '["Over", "Under"]',
+				clobTokenIds: '["11", "12"]',
+				outcomePrices: '["0.515", "0.485"]',
+				volumeNum: 1234.5,
+			},
+		]);
+		expect(parsed).toMatchObject({
+			volumeUsd: 1234.5,
+			outcomePrices: [0.515, 0.485],
+			tokens: [
+				{ tokenId: "11", outcome: "Over" },
+				{ tokenId: "12", outcome: "Under" },
+			],
+		});
+		const [misaligned] = parseGammaMarketGames([
+			{
+				conditionId: "0xdef",
+				outcomes: '["Over", "Under"]',
+				clobTokenIds: '["11", "12"]',
+				outcomePrices: '["1"]',
+			},
+		]);
+		expect(misaligned?.outcomePrices).toBeNull();
+		expect(misaligned?.volumeUsd).toBeNull();
 	});
 });

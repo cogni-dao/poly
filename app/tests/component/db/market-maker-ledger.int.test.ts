@@ -204,4 +204,33 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			executed_shares: 3,
 		});
 	});
+	it("reads one algorithm's executed fills since a time, by market and token (task.1791071078)", async () => {
+		const h = await harness();
+		await h.seed({ status: "filled", ageMinutes: 60, shares: "5" });
+		await h.seed({ status: "filled", ageMinutes: 10, token: "202", shares: "4" });
+		await h.seed({ status: "open", ageMinutes: 5, token: "202" });
+		await h.seed({
+			status: "filled",
+			ageMinutes: 5,
+			family: false,
+			target: randomUUID(),
+			shares: "3",
+		});
+		const recent = await h.tenant.algorithmExposureSince({
+			algorithm_id: FAMILY,
+			since: new Date(Date.now() - 30 * 60_000),
+		});
+		expect(recent).toHaveLength(1);
+		expect(recent[0]).toMatchObject({
+			market_id: h.market,
+			token_id: "202",
+			executed_shares: 4,
+		});
+		expect(recent[0]?.executed_usdc).toBeCloseTo(1.88, 6);
+		const all = await h.tenant.algorithmExposureSince({
+			algorithm_id: FAMILY,
+			since: new Date(Date.now() - 2 * 60 * 60_000),
+		});
+		expect(all.map((row) => row.token_id).sort()).toEqual(["101", "202"]);
+	});
 });

@@ -46,6 +46,7 @@ export {
   SNAPSHOT_DEDUP_WINDOW_DAYS,
 } from "./order-ledger";
 export {
+  type AlgorithmExposureRow,
   AlreadyRestingError,
   type InsertPendingInput,
   type LedgerCancelReason,
