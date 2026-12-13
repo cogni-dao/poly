@@ -1125,6 +1125,7 @@ function createContainer(): Container {
 					POLYGON_PUSD,
 					POLYGON_USDC_E,
 					PolymarketDataApiClient,
+					PolymarketClobPublicClient: ReconcilerClobPublicClient,
 					createPolymarketTargetBookProviderV1,
 					setPolyDataApiRowRejectionSink,
 				} = await import(
@@ -1249,6 +1250,7 @@ function createContainer(): Container {
 				// per-tenant `PolyTradeExecutor` so we hit the right CLOB API creds
 				// (each tenant's creds are derived from their Privy signer). One
 				// reconciler runs on the pod; per-tenant dispatch is internal.
+				const reconcilerClobPublic = new ReconcilerClobPublicClient();
 				const reconcilerHandle = startOrderReconciler({
 					ledger: orderLedger,
 					getOrderForTenant: async (billingAccountId, orderId, mode) => {
@@ -1258,6 +1260,25 @@ function createContainer(): Container {
 								mode,
 							);
 						return executor.getOrder(orderId);
+					},
+					// bug.5135: a not_found order on a closed market is resolved from
+					// the CLOB's market state plus the order's authenticated trades.
+					readMarketClosed: async (conditionId) => {
+						const read =
+							await reconcilerClobPublic.getConditionMetadata(conditionId);
+						return read.ok
+							? read.value.closed || !read.value.acceptingOrders
+							: null;
+					},
+					getOrderTradesForTenant: async (billingAccountId, orderId, query) => {
+						const executor =
+							await executorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						if (!executor.getOrderFillsFromTrades)
+							throw new Error("order_trades_unavailable");
+						return executor.getOrderFillsFromTrades(orderId, query);
 					},
 					logger: mirrorLogger,
 					metrics: noopMetrics,

@@ -427,7 +427,12 @@ export interface NonExecutionProof {
 }
 
 /** Authenticated final cumulative execution observation for this exact order. */
-export interface FinalOrderObservation {
+export type FinalOrderObservation =
+	| VenueGetOrderFinalObservation
+	| VenueTradeHistoryFinalObservation;
+
+/** The exact order read (`getOrder`) reported it canceled with this cumulative fill. */
+export interface VenueGetOrderFinalObservation {
 	source: "venue_get_order";
 	order_id: string;
 	status: "canceled";
@@ -437,6 +442,20 @@ export interface FinalOrderObservation {
 		| "explicit_zero_size_matched"
 		| "clob_associated_trades"
 		| "paper_order_receipt";
+}
+
+/**
+ * bug.5135 — the venue answered not_found for this exact order (cancel and
+ * `getOrder`), and a complete authenticated CLOB trade-history read since its
+ * placement attributed zero trades to its order id. Zero execution only.
+ */
+export interface VenueTradeHistoryFinalObservation {
+	source: "venue_trade_history";
+	order_id: string;
+	status: "canceled";
+	filled_size_usdc: 0;
+	observed_at: string;
+	fill_evidence: "clob_order_trades_zero";
 }
 
 /** Input to `updateStatus` — reconciler writes new CLOB-derived status. */

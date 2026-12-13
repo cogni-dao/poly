@@ -54,6 +54,8 @@ export {
   OrderSideSchema,
   type OrderStatus,
   OrderStatusSchema,
+  type OrderTradeFills,
+  type OrderTradeFillsQuery,
 } from "./domain/order.js";
 // Domain types
 export {

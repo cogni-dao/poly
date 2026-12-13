@@ -27,6 +27,16 @@
  *   - ABSENCE_IS_NOT_NONEXECUTION — neither age nor not_found releases a
  *     reservation. Historical accepted errors and partial orders recover by
  *     authenticated reads only; no PLACE or cancel is issued by this job.
+ *   - NOT_FOUND_RESOLVED_FROM_TRADES (bug.5135, poly-order-lifecycle rule 3) —
+ *     a live row whose order the CLOB answers not_found, on a market the CLOB
+ *     reports closed or not accepting orders, is resolved by an exhaustive
+ *     authenticated trade-history read attributed by exact order id: zero
+ *     trades → canceled with final evidence `clob_order_trades_zero`; trades →
+ *     filled receipt with `clob_associated_trades`. Any unreadable input keeps
+ *     the reservation. Paper rows have no CLOB trade history: the paper
+ *     sidecar's own order read answering not_found resolves them at their saved
+ *     paper fill (`paper_order_receipt`). Bounded per tick
+ *     (MAX_NOT_FOUND_RESOLUTIONS_PER_TICK).
  *   - FAIR_RECOVERY — every attempted row rotates through a timestamp-only
  *     scheduling write, including no-ID, not_found and exception outcomes.
  *   - SYNCED_AT_WRITTEN_ON_EVERY_SYNC — `markSynced` is called for every row
@@ -55,14 +65,18 @@ import type {
   MetricsPort,
 	OrderReceipt,
   OrderStatus,
+  OrderTradeFills,
+  OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
 
 import {
   finalCancellationObservation,
   type LedgerRow,
   type LedgerStatus,
+  ledgerCountedIntentUsdc,
   ledgerExecutedUsdc,
   type OrderLedger,
+  tradeHistoryZeroObservation,
 } from "@/features/trading";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -89,6 +103,13 @@ export const ORDER_RECONCILER_METRICS = {
 } as const;
 
 const RECONCILE_POLL_MS = 60_000;
+/** bug.5135 — at most this many not_found trade-history resolutions per tick. */
+export const MAX_NOT_FOUND_RESOLUTIONS_PER_TICK = 20;
+/** Trades are read from before the ledger row's insert, to absorb clock skew. */
+const TRADE_READ_SLACK_SEC = 300;
+/** Attribution on the releasing write; the night read sums released USD by it. */
+export const NOT_FOUND_CLOSED_MARKET_REASON = "not_found_closed_market";
+const POLYMARKET_MARKET_PREFIX = "prediction-market:polymarket:";
 const DEFAULT_OLDER_THAN_MS = 30_000;
 const DEFAULT_LIMIT = 200;
 
@@ -114,6 +135,22 @@ export interface OrderReconcilerDeps {
     order_id: string,
 		mode: "live" | "paper",
   ) => Promise<GetOrderResult>;
+  /**
+   * bug.5135 — the CLOB's market state for a condition: `true` when the market
+   * is closed or no longer accepts orders, `false` when it still trades,
+   * `null` when unreadable. Absent → not_found rows are never resolved.
+   */
+  readMarketClosed?: (conditionId: string) => Promise<boolean | null>;
+  /**
+   * bug.5135 — exhaustive authenticated CLOB trade-history read for one live
+   * order, attributed by exact order id (`getOrderFillsFromTrades`). Throws
+   * when the read is incomplete. Absent → not_found rows are never resolved.
+   */
+  getOrderTradesForTenant?: (
+    billing_account_id: string,
+    order_id: string,
+    query: OrderTradeFillsQuery,
+  ) => Promise<OrderTradeFills>;
   logger: LoggerPort;
   metrics: MetricsPort;
   /**
@@ -191,6 +228,18 @@ function mapReceiptStatus(s: OrderStatus): LedgerStatus {
   }
 }
 
+/** Exact condition id of a row's market, from its attributes; null when unknown. */
+function rowConditionId(row: LedgerRow): string | null {
+  const direct = row.attributes?.condition_id;
+  if (typeof direct === "string" && /^0x[0-9a-fA-F]{64}$/.test(direct)) return direct;
+  const market = row.attributes?.market_id;
+  if (typeof market === "string" && market.startsWith(POLYMARKET_MARKET_PREFIX)) {
+    const id = market.slice(POLYMARKET_MARKET_PREFIX.length);
+    if (/^0x[0-9a-fA-F]{64}$/.test(id)) return id;
+  }
+  return null;
+}
+
 /** Paper getOrder returns direct sidecar receipts without a source marker. */
 function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
   if (receipt.attributes?.realizedFillSource === "clob_associated_trades")
@@ -237,6 +286,248 @@ export async function runReconcileOnce(
 		string,
 		{ billing_account_id: string; mode: string; reason: string; rows: number }
 	>();
+	// bug.5135 — per-tick caches and budget for not_found resolution.
+	const marketClosedByCondition = new Map<string, Promise<boolean | null>>();
+	let notFoundBudget = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
+	/**
+	 * poly-order-lifecycle rule 3: resolve a not_found order only on a market
+	 * that can no longer match it, from an exhaustive authenticated trade-history
+	 * read by exact order id. Never throws; any unknown keeps the reservation.
+	 */
+	async function resolveNotFound(
+		row: LedgerRow,
+		orderId: string,
+	): Promise<
+		| "released"
+		| "filled"
+		| "unsupported"
+		| "condition_unknown"
+		| "budget_exhausted"
+		| "market_unreadable"
+		| "market_open"
+		| "trades_unreadable"
+		| "paper_fill_unknown"
+		| "write_failed"
+	> {
+		const paper = row.mode === "paper";
+		if (
+			(row.mode !== "live" && !paper) ||
+			!deps.readMarketClosed ||
+			(!paper && !deps.getOrderTradesForTenant)
+		)
+			return "unsupported";
+		const conditionId = rowConditionId(row);
+		if (!conditionId) return "condition_unknown";
+		if (notFoundBudget <= 0) return "budget_exhausted";
+		notFoundBudget--;
+		let closedRead = marketClosedByCondition.get(conditionId);
+		if (!closedRead) {
+			closedRead = deps.readMarketClosed(conditionId).catch(() => null);
+			marketClosedByCondition.set(conditionId, closedRead);
+		}
+		const closed = await closedRead;
+		if (closed === null) return "market_unreadable";
+		if (!closed) return "market_open";
+		if (paper) return resolvePaperNotFound(row, orderId, conditionId);
+		const tokenId =
+			typeof row.attributes?.token_id === "string" &&
+			row.attributes.token_id.length > 0
+				? row.attributes.token_id
+				: undefined;
+		const createdAtMs = row.created_at.getTime();
+		let fills: OrderTradeFills;
+		try {
+			// biome-ignore lint/style/noNonNullAssertion: checked above for live rows
+			fills = await deps.getOrderTradesForTenant!(row.billing_account_id, orderId, {
+				market: conditionId,
+				...(tokenId ? { assetId: tokenId } : {}),
+				...(Number.isFinite(createdAtMs)
+					? { afterSec: Math.floor(createdAtMs / 1000) - TRADE_READ_SLACK_SEC }
+					: {}),
+			});
+			if (fills.orderId !== orderId) throw new Error("order_trades_identity_mismatch");
+		} catch {
+			return "trades_unreadable";
+		}
+		const reservedBefore = ledgerCountedIntentUsdc(row);
+		const observedAt = clock().toISOString();
+		const filled = fills.filledShares > 0;
+		try {
+			if (filled) {
+				await deps.ledger.updateStatus({
+					client_order_id: row.client_order_id,
+					order_id: orderId,
+					status: "filled",
+					filled_size_usdc: fills.filledUsdc,
+					...(fills.fillPrice !== null ? { fill_price: fills.fillPrice } : {}),
+					total_shares: fills.filledShares,
+					realized_fill_source: "clob_associated_trades",
+					reason: NOT_FOUND_CLOSED_MARKET_REASON,
+				});
+			} else {
+				await deps.ledger.updateStatus({
+					client_order_id: row.client_order_id,
+					order_id: orderId,
+					status: "canceled",
+					filled_size_usdc: 0,
+					reason: NOT_FOUND_CLOSED_MARKET_REASON,
+					final_order_observation: tradeHistoryZeroObservation(
+						orderId,
+						observedAt,
+					),
+				});
+			}
+		} catch (err: unknown) {
+			const { err_class, err_code } = safeErrorDimensions(err);
+			deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
+					errorCode: "not_found_resolution_write_failed",
+					client_order_id: row.client_order_id,
+					order_id: orderId,
+					billing_account_id: row.billing_account_id,
+					err_class,
+					err_code,
+				},
+				"reconciler: not_found resolution write failed; reservation retained",
+			);
+			return "write_failed";
+		}
+		const status: LedgerStatus = filled ? "filled" : "canceled";
+		const released = Number.isFinite(reservedBefore)
+			? Number(Math.max(0, reservedBefore - (filled ? fills.filledUsdc : 0)).toFixed(6))
+			: null;
+		try {
+			deps.onOrderChanged?.(row, { status, reason: NOT_FOUND_CLOSED_MARKET_REASON });
+		} catch {
+			// The write is durable; a wake failure cannot undo it.
+		}
+		deps.metrics.incr(ORDER_RECONCILER_METRICS.notFoundUpgradesTotal, { to: status });
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_RECONCILER_NOT_FOUND_RESOLVED,
+				client_order_id: row.client_order_id,
+				order_id: orderId,
+				billing_account_id: row.billing_account_id,
+				condition_id: conditionId,
+				mode: "live",
+				from: row.status,
+				to: status,
+				reason: NOT_FOUND_CLOSED_MARKET_REASON,
+				evidence: filled ? "clob_associated_trades" : "clob_order_trades_zero",
+				trades_n: fills.tradeIds.length,
+				filled_shares: fills.filledShares,
+				filled_usdc: fills.filledUsdc,
+				released_usdc: released,
+			},
+			filled
+				? "reconciler: not_found order filled per CLOB trade history"
+				: "reconciler: not_found order released: closed market, zero CLOB trades",
+		);
+		return filled ? "filled" : "released";
+	}
+
+	/**
+	 * Paper rows have no CLOB trade history: the paper sidecar is their venue.
+	 * Its order read (getOrder) answering not_found means the sidecar that held
+	 * the order is gone (per-boot order ids); nothing beyond the fill already
+	 * saved from its receipts can execute. Final evidence `paper_order_receipt`
+	 * at the saved cumulative cost; an incoherent saved fill keeps the row.
+	 */
+	async function resolvePaperNotFound(
+		row: LedgerRow,
+		orderId: string,
+		conditionId: string,
+	): Promise<"released" | "paper_fill_unknown" | "write_failed"> {
+		const rawCost = row.attributes?.filled_size_usdc;
+		const cost =
+			rawCost === undefined || rawCost === null ? 0 : Number(rawCost);
+		const shares = row.executed_shares ?? 0;
+		if (
+			!Number.isFinite(cost) ||
+			cost < 0 ||
+			!Number.isFinite(shares) ||
+			shares < 0 ||
+			(cost > 0) !== (shares > 0)
+		)
+			return "paper_fill_unknown";
+		const reservedBefore = ledgerCountedIntentUsdc(row);
+		try {
+			await deps.ledger.updateStatus({
+				client_order_id: row.client_order_id,
+				order_id: orderId,
+				status: "canceled",
+				filled_size_usdc: cost,
+				...(cost > 0
+					? {
+							total_shares: shares,
+							fill_price: cost / shares,
+							realized_fill_source: "paper_order_receipt" as const,
+						}
+					: {}),
+				reason: NOT_FOUND_CLOSED_MARKET_REASON,
+				final_order_observation: {
+					source: "venue_get_order",
+					order_id: orderId,
+					status: "canceled",
+					filled_size_usdc: cost,
+					observed_at: clock().toISOString(),
+					fill_evidence: "paper_order_receipt",
+				},
+			});
+		} catch (err: unknown) {
+			const { err_class, err_code } = safeErrorDimensions(err);
+			deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
+					errorCode: "not_found_resolution_write_failed",
+					client_order_id: row.client_order_id,
+					order_id: orderId,
+					billing_account_id: row.billing_account_id,
+					err_class,
+					err_code,
+				},
+				"reconciler: not_found resolution write failed; reservation retained",
+			);
+			return "write_failed";
+		}
+		try {
+			deps.onOrderChanged?.(row, {
+				status: "canceled",
+				reason: NOT_FOUND_CLOSED_MARKET_REASON,
+			});
+		} catch {
+			// The write is durable; a wake failure cannot undo it.
+		}
+		deps.metrics.incr(ORDER_RECONCILER_METRICS.notFoundUpgradesTotal, {
+			to: "canceled",
+		});
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_RECONCILER_NOT_FOUND_RESOLVED,
+				client_order_id: row.client_order_id,
+				order_id: orderId,
+				billing_account_id: row.billing_account_id,
+				condition_id: conditionId,
+				mode: "paper",
+				from: row.status,
+				to: "canceled",
+				reason: NOT_FOUND_CLOSED_MARKET_REASON,
+				evidence: "paper_order_receipt",
+				trades_n: 0,
+				filled_shares: shares,
+				filled_usdc: cost,
+				released_usdc: Number.isFinite(reservedBefore)
+					? Number(Math.max(0, reservedBefore - cost).toFixed(6))
+					: null,
+			},
+			"reconciler: paper not_found order released at its saved paper fill",
+		);
+		return "released";
+	}
+
 	try {
   for (const row of rows) {
 			attemptedIds.push(row.client_order_id);
@@ -276,14 +567,19 @@ export async function runReconcileOnce(
       }
       if (!("found" in result)) {
         syncedIds.push(row.client_order_id);
-          log.debug(
+        const resolution = await resolveNotFound(row, row.order_id);
+        if (resolution !== "released" && resolution !== "filled")
+          log.info(
             {
               event: EVENT_NAMES.POLY_RECONCILER_NOT_FOUND,
               client_order_id: row.client_order_id,
-							errorCode: "order_absence_unresolved",
+              order_id: row.order_id,
+              billing_account_id: row.billing_account_id,
+              errorCode: "order_absence_unresolved",
+              resolution,
             },
-						"reconciler: order not found; reservation retained",
-        );
+            "reconciler: order not found; reservation retained",
+          );
         continue;
       }
       const receipt = result.found;

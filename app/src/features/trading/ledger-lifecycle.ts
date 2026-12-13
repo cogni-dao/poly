@@ -26,6 +26,7 @@ import type {
   LedgerRow,
   LedgerStatus,
   UpdateStatusInput,
+  VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 
 export const RESTING_LEDGER_STATUSES = [
@@ -179,22 +180,25 @@ export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order
     (!hasAcceptedShares || (filled > 0 && numeric(final?.filled_size_usdc) > 0)) &&
 		row.order_id &&
 		final &&
-		final.source === "venue_get_order" &&
+		((final.source === "venue_get_order" &&
+			[
+				"explicit_zero_size_matched",
+				"clob_associated_trades",
+				"paper_order_receipt",
+			].includes(String(final.fill_evidence))) ||
+			(final.source === "venue_trade_history" &&
+				final.fill_evidence === "clob_order_trades_zero")) &&
 		final.order_id === row.order_id &&
 		final.status === "canceled" &&
 		typeof final.observed_at === "string" &&
 		final.observed_at.length > 0 &&
-		[
-			"explicit_zero_size_matched",
-			"clob_associated_trades",
-			"paper_order_receipt",
-		].includes(String(final.fill_evidence)) &&
 		final.filled_size_usdc !== undefined &&
 		final.filled_size_usdc !== null &&
     (typeof final.filled_size_usdc !== "string" || /^[0-9]+(?:\.[0-9]+)?$/.test(final.filled_size_usdc)) &&
     Number.isFinite(numeric(final.filled_size_usdc)) && Number.isFinite(filled) &&
     numeric(final.filled_size_usdc) >= filled &&
     ((final.fill_evidence === "explicit_zero_size_matched" && numeric(final.filled_size_usdc) === 0) ||
+      (final.fill_evidence === "clob_order_trades_zero" && numeric(final.filled_size_usdc) === 0) ||
       (final.fill_evidence === "clob_associated_trades" && numeric(final.filled_size_usdc) > 0) ||
       (final.fill_evidence === "paper_order_receipt" && row.mode === "paper"))
 	) {
@@ -250,5 +254,25 @@ export function finalCancellationObservation(
 		filled_size_usdc: cost,
 		observed_at: observedAt,
 		fill_evidence: evidence,
+	};
+}
+
+/**
+ * bug.5135 (poly-order-lifecycle) — final zero-execution observation for an
+ * order the venue answered not_found, after a complete authenticated CLOB
+ * trade-history read attributed no trade to its exact order id. The caller
+ * owns those two preconditions; this only shapes the saved evidence.
+ */
+export function tradeHistoryZeroObservation(
+	orderId: string,
+	observedAt: string,
+): VenueTradeHistoryFinalObservation {
+	return {
+		source: "venue_trade_history",
+		order_id: orderId,
+		status: "canceled",
+		filled_size_usdc: 0,
+		observed_at: observedAt,
+		fill_evidence: "clob_order_trades_zero",
 	};
 }

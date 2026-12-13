@@ -794,6 +794,45 @@ describe("runLateSettleTick", () => {
 		).toHaveLength(2);
 	});
 
+	it("never re-cancels an owned bid once the venue answered not_found (bug.5135)", async () => {
+		let state: SportsMoneylineCandidate[] = [candidate()];
+		const { c } = client(() => state);
+		const ledger = memoryLedger();
+		const v = venue();
+		const memory = createLateSettleMemory();
+		await runLateSettleTick(deps(c, ledger, v, memory));
+		v.port.getOrder = async () => ({ status: "not_found" as const });
+		state = [candidate({ refusal: "market_closed", fact: null })];
+		for (let i = 0; i < 6; i += 1)
+			await runLateSettleTick(deps(c, ledger, v, memory));
+		// The not_found cancel plus at most 3 more per bid, then none: the order
+		// reconciler owns the resolution.
+		for (const id of ["order-1", "order-2"])
+			expect(v.cancelled.filter((o) => o === id)).toHaveLength(4);
+		expect(memory.firstVenueNotFoundMs.size).toBe(2);
+		// The row stays reserved here; only the reconciler's proof releases it.
+		expect(ledger.rows.every((row) => row.status === "open")).toBe(true);
+	});
+
+	it("never re-cancels an orphan once the venue answered not_found (bug.5135)", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		ledger.markOrderId = async () => {
+			throw new Error("db down");
+		};
+		const v = venue();
+		v.port.getOrder = async () => ({ status: "not_found" as const });
+		const memory = createLateSettleMemory();
+		await runLateSettleTick(deps(c, ledger, v, memory));
+		expect(v.cancelled).toEqual(["order-1", "order-2"]);
+		for (let i = 0; i < 6; i += 1)
+			await runLateSettleTick(deps(c, ledger, v, memory));
+		for (const id of ["order-1", "order-2"])
+			expect(v.cancelled.filter((o) => o === id)).toHaveLength(4);
+		// Ownership is retained: the order is not proven terminal.
+		expect(memory.orphans.size).toBe(2);
+	});
+
 	it("cancels an owned bid when its market now reads Protocol V2", async () => {
 		let state: SportsMoneylineCandidate[] = [candidate()];
 		const { c } = client(() => state);

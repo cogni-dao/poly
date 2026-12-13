@@ -223,6 +223,31 @@ export type Fill = z.infer<typeof FillSchema>;
 export type GetOrderResult = { found: OrderReceipt } | { status: "not_found" };
 
 /**
+ * One order's executions read from the authenticated CLOB trade history
+ * (bug.5135). Trades are attributed by exact order id (taker_order_id or
+ * maker_orders[].order_id), never by token or price. A complete read with no
+ * attributed trade answers zero; an incomplete or malformed read throws.
+ */
+export interface OrderTradeFills {
+  readonly orderId: string;
+  readonly filledShares: number;
+  readonly filledUsdc: number;
+  /** Volume-weighted execution price; null when nothing executed. */
+  readonly fillPrice: number | null;
+  readonly tradeIds: readonly string[];
+}
+
+/** Scope of the trade-history read: the order's market, asset and placement time. */
+export interface OrderTradeFillsQuery {
+  /** Condition id of the order's market. */
+  readonly market: string;
+  /** Outcome token id, when known. */
+  readonly assetId?: string;
+  /** Unix seconds; must be at or before the order's placement. Absent = whole history. */
+  readonly afterSec?: number;
+}
+
+/**
  * The venue's answer to one cancel request (task.1791071054). A cancel that
  * returns without an error is not proof the order was cancelled: Polymarket
  * answers `{ canceled: [...], not_canceled: { id: reason } }`, and a matched
