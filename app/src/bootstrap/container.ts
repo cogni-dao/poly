@@ -143,6 +143,7 @@ import {
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { createSelectorConnectionScope } from "@/adapters/server/db/selector-timing";
 import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
+import { holdAppPoolWarm } from "@/adapters/server/db/drizzle.client";
 import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
@@ -2984,8 +2985,11 @@ function createContainer(): Container {
 									wallNow: Date.now,
 									logger: providerLog,
 								}),
+							// task.1791071082 — the leader's app connection stays open while
+							// a session quotes, so no ledger or decision write pays a reconnect.
 							startJob: (assignment, facts) =>
-								quoteJob.startMarketMakerQuoteJob({
+								withAppPoolWarm(() =>
+									quoteJob.startMarketMakerQuoteJob({
 									assignment,
 									facts,
 									ledger: orderLedger,
@@ -3001,6 +3005,7 @@ function createContainer(): Container {
 									plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
 									logger: providerLog,
 								}),
+								),
 							logger: providerLog,
 							plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
 						});
@@ -3723,4 +3728,30 @@ export function resolveServiceDb(): Database {
  */
 export function resolveServiceReadDb(): Database {
 	return getServiceReadDb();
+}
+
+/**
+ * Run `start` while holding the app pool warm (task.1791071082); the hold is
+ * released when the returned handle stops, or at once if `start` throws.
+ */
+function withAppPoolWarm<H extends { stop(): Promise<void> }>(
+	start: () => H,
+): H {
+	const release = holdAppPoolWarm();
+	try {
+		const handle = start();
+		return {
+			...handle,
+			stop: async () => {
+				try {
+					await handle.stop();
+				} finally {
+					release();
+				}
+			},
+		};
+	} catch (error) {
+		release();
+		throw error;
+	}
 }

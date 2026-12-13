@@ -13,6 +13,7 @@
  */
 
 import { createAppDbClient, type Database } from "@cogni/db-client";
+import { sql } from "drizzle-orm";
 
 import { getNodeId } from "@/shared/config/repoSpec.server";
 import { serverEnv } from "@/shared/env";
@@ -71,3 +72,108 @@ function createDb(): Database {
 
 // Export lazy database getter to avoid top-level runtime env access
 export const getAppDb = createDb;
+
+/**
+ * Refcounted keep-warm for one idle-closing pool (task.1791071082). While at
+ * least one holder is active, `ping` runs every `intervalMs` so the pool's idle
+ * timer never fires and no write pays a reconnect; the last release stops it.
+ * A failed ping is reported and ignored: the next query reconnects as before.
+ */
+export function createPoolKeepWarm(deps: {
+  readonly ping: () => Promise<unknown>;
+  readonly intervalMs: number;
+  readonly onChange?: (active: boolean) => void;
+  readonly onPingError?: (error: unknown) => void;
+  readonly setInterval?: typeof globalThis.setInterval;
+  readonly clearInterval?: typeof globalThis.clearInterval;
+}): { hold(): () => void; holders(): number } {
+  const schedule = deps.setInterval ?? globalThis.setInterval;
+  const cancel = deps.clearInterval ?? globalThis.clearInterval;
+  let holders = 0;
+  let timer: ReturnType<typeof globalThis.setInterval> | null = null;
+  let inFlight = false;
+  const tick = () => {
+    // Never stack pings behind a busy connection; one is enough to stay warm.
+    if (inFlight) return;
+    inFlight = true;
+    deps
+      .ping()
+      .catch((error: unknown) => deps.onPingError?.(error))
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+  return {
+    hold() {
+      holders += 1;
+      if (holders === 1) {
+        timer = schedule(tick, deps.intervalMs);
+        (timer as { unref?: () => void }).unref?.();
+        deps.onChange?.(true);
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        holders -= 1;
+        if (holders === 0 && timer !== null) {
+          cancel(timer);
+          timer = null;
+          deps.onChange?.(false);
+        }
+      };
+    },
+    holders: () => holders,
+  };
+}
+
+/**
+ * KEEP_WARM_ONLY_WHILE_QUOTING (task.1791071082) — hold the app pool's one
+ * connection open while a market-maker quote session runs. Only the job leader
+ * runs quote sessions, and bug.5093's role budget already counts the leader's
+ * app pool as one held connection (blue 1 + green's qualification client 1 =
+ * the candidate/preview app role limit 2). A non-leader (green) never holds,
+ * so its pool still hands its slot back after 2 s. Where the app pool does not
+ * idle-close (production), holding is a no-op. Returns the release function.
+ */
+export function holdAppPoolWarm(): () => void {
+  const idleTimeoutSeconds = appPoolIdleTimeoutSeconds(serverEnv());
+  if (idleTimeoutSeconds === undefined) return () => {};
+  const keeper = processSingleton("db.app.keep_warm", () => {
+    const log = makeLogger({ nodeId: getNodeId() });
+    let pingFailureLogged = false;
+    return createPoolKeepWarm({
+      ping: () => getAppDb().execute(sql`select 1`),
+      // Half the idle timeout: one late timer tick still lands before it fires.
+      intervalMs: Math.max(250, (idleTimeoutSeconds * 1000) / 2),
+      onChange: (active) => {
+        pingFailureLogged = false;
+        log.info(
+          {
+            event: EVENT_NAMES.DB_POOL_KEEP_WARM,
+            role: "app",
+            active,
+            idleTimeoutSeconds,
+          },
+          active
+            ? "app pool kept warm while a quote session runs"
+            : "app pool keep-warm released; idle close applies again",
+        );
+      },
+      onPingError: (error) => {
+        if (pingFailureLogged) return;
+        pingFailureLogged = true;
+        log.warn(
+          {
+            event: EVENT_NAMES.DB_POOL_KEEP_WARM,
+            role: "app",
+            phase: "ping_failed",
+            errorCode: error instanceof Error ? error.name : "unknown",
+          },
+          "app pool keep-warm ping failed; the next query reconnects",
+        );
+      },
+    });
+  });
+  return keeper.hold();
+}
