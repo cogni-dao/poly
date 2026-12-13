@@ -87,6 +87,8 @@ function harness(options: {
 	orderReads?: Record<string, GetOrderResult>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
+	/** recordDecision rejects on these calls (1-based). */
+	decisionFailAt?: readonly number[];
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
 	hooks?: {
 		decide?: () => void;
@@ -126,6 +128,7 @@ function harness(options: {
 	let placed = 0;
 	const intents: OrderIntent[] = [];
 	const markFailures = { left: options.markOrderIdFailures ?? 0 };
+	let decisionCalls = 0;
 	const openRows = [...(options.openRows ?? [])];
 	const tenant = {
 		insertPending: async (input: { intent: OrderIntent }) => {
@@ -142,9 +145,17 @@ function harness(options: {
 			reason: string | null;
 			outcome: string;
 		}) => {
-			clock += delays.decision;
 			options.hooks?.decision?.();
 			log.push(`decision:${input.reason}:${input.outcome}`);
+			// A DB write completes later: work dispatched alongside it (venue
+			// cancels) finishes first on the fake clock.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			clock += delays.decision;
+			decisionCalls += 1;
+			if (options.decisionFailAt?.includes(decisionCalls)) {
+				log.push("decision_failed");
+				throw new Error("statement timeout");
+			}
 		},
 		marketExposure: async () => [],
 	} as unknown as TenantOrderLedger;
@@ -261,7 +272,7 @@ function harness(options: {
 }
 
 describe("quote session", () => {
-	it("cancels before it replaces, and records the changed decision first", async () => {
+	it("cancels first, writes the changed decision alongside, and replaces after both", async () => {
 		const plans = [
 			decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
 			decision({
@@ -280,8 +291,8 @@ describe("quote session", () => {
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
 		expect(h.log).toEqual([
-			"decision:quoted:placed",
 			"cancel:ord-1",
+			"decision:quoted:placed",
 			"marked_canceled:quote_replaced",
 			"insert:1001@0.48",
 			"place:1001@0.48",
@@ -390,6 +401,112 @@ describe("quote session", () => {
 		]);
 		expect(h.session.state()).toBe("blocked");
 		expect(h.session.ownOrders()).toEqual([]);
+	});
+
+	describe("cancel before the decision write (story.5036)", () => {
+		const replaceThenPlace = () => {
+			const plans = [
+				decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+				decision({
+					signature: "s2",
+					orders: [quote(A, 0.48)],
+					cancellations: [{ orderId: "ord-1", tokenId: A, reason: "stale" }],
+				}),
+			];
+			let call = 0;
+			return () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision;
+		};
+
+		it("acks a stale quote's cancel without waiting for a slow decision write; the placement still waits for it", async () => {
+			const h = harness({
+				decide: replaceThenPlace(),
+				delays: { decision: 5_000, cancel: 60, venue: 40 },
+			});
+			await h.session.idle();
+			const frameAtMs = h.now();
+			h.session.wake({ reason: "book_change", observedAtMs: frameAtMs });
+			await h.session.idle();
+			const cancel = h.lines.find(
+				(line) => line.event === "poly.quote_session.cancel_timing",
+			);
+			expect(cancel).toMatchObject({
+				path: "replace",
+				decision_write_ms: 0,
+				venue_ms: 60,
+				frame_to_ack_ms: 60,
+				// Joins the cancel to the decision row that issued it.
+				correlation_id: "session-1:1",
+			});
+			// The changed plan still has its row, and the replacement waited for it.
+			expect(h.log.filter((line) => line.startsWith("decision:"))).toEqual([
+				"decision:quoted:placed",
+				"decision:quoted:placed",
+			]);
+			const replacement = h.lines.filter(
+				(line) => line.event === "poly.quote_session.latency",
+			)[2];
+			expect(replacement).toMatchObject({
+				limit_price: 0.48,
+				stage_decision_write_ms: 5_000,
+			});
+			expect(replacement?.latency_ms).toBeGreaterThanOrEqual(5_000 + 40);
+		});
+
+		it("a blocked plan dispatches every cancel before its decision row, and still records the row", async () => {
+			let blocked = false;
+			const h = harness({
+				decide: () =>
+					blocked
+						? decision({
+								signature: "b",
+								status: "blocked",
+								reason: "stale_facts",
+								quoting: false,
+							})
+						: decision({
+								signature: "s1",
+								orders: [quote(A, 0.47), quote(B, 0.52)],
+							}),
+			});
+			await h.session.idle();
+			blocked = true;
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			// Both venue cancels leave before the decision write and before any
+			// cancel's ledger write: one order's cancel never waits on another's.
+			expect(h.log.slice(0, 3)).toEqual([
+				"cancel:ord-1",
+				"cancel:ord-2",
+				"decision:stale_facts:skipped",
+			]);
+			expect(
+				h.log.filter((line) => line.startsWith("marked_canceled")),
+			).toHaveLength(2);
+			expect(h.session.state()).toBe("blocked");
+			expect(h.session.ownOrders()).toEqual([]);
+		});
+
+		it("FAIL_SAFE: a decision write that fails alongside the cancel withdraws every owned order and places nothing; the next evaluation writes the row and places", async () => {
+			const h = harness({ decide: replaceThenPlace(), decisionFailAt: [2] });
+			await h.session.idle();
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log).toContain("cancel:ord-1");
+			expect(h.log).toContain("decision_failed");
+			expect(h.log).toContain("cancel:ord-2");
+			expect(h.log.filter((line) => line.startsWith("insert:"))).toEqual([]);
+			expect(h.session.ownOrders()).toEqual([]);
+			expect(h.session.state()).toBe("blocked");
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log.filter((line) => line.startsWith("decision:"))).toEqual([
+				"decision:quoted:placed",
+			]);
+			expect(h.log).toContain("place:1001@0.48");
+		});
 	});
 
 	it("samples latency from the book change to the resting ack", async () => {
@@ -596,8 +713,8 @@ describe("quote session", () => {
 			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 			await h.session.idle();
 			expect(h.log).toEqual([
-				"decision:quoted:placed",
 				"cancel:ord-1",
+				"decision:quoted:placed",
 				"get_order:ord-1",
 				"updated:filled:5:quote_replaced",
 				"decision:inventory_cap:placed",
@@ -1043,9 +1160,10 @@ describe("quote session", () => {
 				trigger_reason: "book_change",
 				queue_ms: 100,
 				decide_ms: 10,
-				decision_write_ms: 30,
+				// The decision row is written alongside the cancel, never before it.
+				decision_write_ms: 0,
 				venue_ms: 60,
-				frame_to_ack_ms: 100 + 10 + 30 + 60,
+				frame_to_ack_ms: 100 + 10 + 60,
 				order_read_ms: null,
 				ledger_ms: 500,
 				total_ms: 560,

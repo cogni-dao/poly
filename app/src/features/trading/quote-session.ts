@@ -13,8 +13,14 @@
  * Invariants:
  *   - SERIAL — one drain loop per session; wakes coalesce while it runs, and the
  *     earliest unprocessed trigger stamp is kept for the latency sample.
- *   - DECISION_BEFORE_ACTION — a changed decision row lands before any cancel
- *     or placement of that evaluation; an unchanged plan writes no row.
+ *   - CANCEL_BEFORE_DECISION_WRITE (story.5036) — an owned-order cancel may
+ *     run before its decision row; the row must still land in the same
+ *     evaluation or the session fails safe (cancel-all + blocked). An
+ *     evaluation dispatches its venue cancels first and writes its changed
+ *     decision row alongside them; a `replace` cancel's `cancel_timing` line
+ *     carries the decision's `correlation_id`.
+ *   - DECISION_BEFORE_PLACE — a changed decision row lands before any
+ *     placement of that evaluation; an unchanged plan writes no row.
  *   - CANCEL_THEN_REPLACE — every cancel of an evaluation resolves (venue
  *     cancel + ledger mark) before its first placement; a failed cancel stops
  *     the evaluation in `cancel_pending`.
@@ -36,7 +42,8 @@
  *     write; a filled order is written filled with its fill, never canceled.
  *   - CANCEL_TIMING — every venue cancel logs one `poly.quote_session.cancel_timing`
  *     line (task.1791071079): book frame to cancel ack (`frame_to_ack_ms`), with
- *     the queue, decision, venue, order-read and ledger split, and `still_owned`
+ *     the queue, decision, venue, order-read and ledger split (decision write
+ *     0: it no longer precedes a cancel), and `still_owned`
  *     when the quote may still rest. Timing only; it changes no cancel and no
  *     ledger write.
  *   - OWN_FILLS_IMMEDIATE — a fill the session sees itself (cancel read,
@@ -287,6 +294,11 @@ interface CancelContext {
 	readonly queueMs: number | null;
 	readonly decideMs: number | null;
 	readonly decisionWriteMs: number | null;
+	/**
+	 * The deciding evaluation's correlation id, joining the line to its
+	 * decision row; null when no decision issued the cancel.
+	 */
+	readonly correlationId: string | null;
 }
 
 /** Time a cancel spent after the venue ack (ms); null when the call did not run. */
@@ -302,6 +314,7 @@ function outsideEvaluation(path: QuoteCancelPath): CancelContext {
 		queueMs: null,
 		decideMs: null,
 		decisionWriteMs: null,
+		correlationId: null,
 	};
 }
 
@@ -309,6 +322,18 @@ class CancelFailedError extends Error {
 	constructor(readonly orderId: string) {
 		super("quote cancel failed");
 		this.name = "CancelFailedError";
+	}
+}
+
+/** Resolve to null on success or to the rejection, so siblings can finish first. */
+async function settledError(
+	work: Promise<unknown>,
+): Promise<{ readonly error: unknown } | null> {
+	try {
+		await work;
+		return null;
+	} catch (error) {
+		return { error };
 	}
 }
 
@@ -479,18 +504,24 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			: Math.max(trigger.observedAtMs, target.placedAtMs);
 	}
 
-	/** Cancels issued after this evaluation's decision (and its row) landed. */
+	/**
+	 * Cancels issued by this evaluation's decision. They are dispatched before
+	 * its decision row is written (CANCEL_BEFORE_DECISION_WRITE), so no decision
+	 * write time precedes them: `decision_write_ms` is 0 on these lines.
+	 */
 	function evaluationContext(
 		path: "replace" | "blocked",
 		trigger: QuoteTrigger,
 		timing: EvaluationTiming,
+		correlationId: string,
 	): CancelContext {
 		return {
 			path,
 			trigger,
 			queueMs: timing.queueMs,
 			decideMs: timing.decideMs,
-			decisionWriteMs: timing.decisionWriteMs,
+			decisionWriteMs: 0,
+			correlationId,
 		};
 	}
 
@@ -567,6 +598,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					still_owned: input.mayRest,
 					order_id: input.target.orderId,
 					token_id: input.target.tokenId,
+					correlation_id: context.correlationId,
 				},
 				"quote cancel timing",
 			);
@@ -770,20 +802,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		await cancelAndSettle(order, reason, context);
 	}
 
-	/** Best effort: cancel every owned order; failures stay owned and logged. */
+	/**
+	 * Best effort: cancel every owned order at once (each order's cancel is
+	 * independent, so none waits behind another's ledger write); failures stay
+	 * owned and logged. Returns the number that failed.
+	 */
 	async function cancelAll(
 		reason: LedgerCancelReason,
 		context: CancelContext,
 	): Promise<number> {
-		let failed = 0;
-		for (const order of [...owned]) {
-			try {
-				await cancelOne(order, reason, context);
-			} catch {
-				failed += 1;
-			}
-		}
-		return failed;
+		const results = await Promise.allSettled(
+			[...owned].map((order) => cancelOne(order, reason, context)),
+		);
+		return results.filter((result) => result.status === "rejected").length;
 	}
 
 	/** Open ledger rows of this session's identity, across its tokens. */
@@ -1276,6 +1307,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					queueMs: timing.queueMs,
 					decideMs: null,
 					decisionWriteMs: null,
+					correlationId: null,
 				});
 			}
 		}
@@ -1300,19 +1332,33 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (detail !== null) reasonDetails[decision.reason] = detail;
 		const bucket = spreadBucket(decision.spreadCents);
 		spreadCounts[bucket] = (spreadCounts[bucket] ?? 0) + 1;
-		if (decision.signature !== lastSignature) {
+		// CANCEL_BEFORE_DECISION_WRITE (story.5036): the venue cancels of this
+		// evaluation are dispatched first and the changed decision row is written
+		// alongside them, so a stale quote never waits for the decision write.
+		// Placements still wait for the row (DECISION_BEFORE_PLACE).
+		const recordChanged = async (): Promise<void> => {
+			if (decision.signature === lastSignature) return;
 			const writeStartMs = deps.now();
 			await recordDecision(decision, nowMs);
 			timing.decisionWriteMs = deps.now() - writeStartMs;
 			timing.snapshotPersisted = true;
 			lastSignature = decision.signature;
-			if (stopping) return;
-		}
+		};
 		if (decision.status === "blocked") {
-			const failed = await cancelAll(
-				"quote_facts_blocked",
-				evaluationContext("blocked", trigger, timing),
-			);
+			// FAIL_SAFE: every owned order is withdrawn; the cancels go first.
+			const [failed, written] = await Promise.all([
+				cancelAll(
+					"quote_facts_blocked",
+					evaluationContext(
+						"blocked",
+						trigger,
+						timing,
+						decision.lineage.correlation_id,
+					),
+				),
+				settledError(recordChanged()),
+			]);
+			if (written !== null) throw written.error;
 			setState(failed > 0 ? "cancel_pending" : "blocked", {
 				reason: decision.reason,
 			});
@@ -1331,16 +1377,27 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			setState("cancel_pending");
 			fillSeen = false;
 			const cancelStartMs = deps.now();
-			const settled = await Promise.allSettled(
-				cancels.map((order) =>
-					cancelOne(
-						order,
-						"quote_replaced",
-						evaluationContext("replace", trigger, timing),
+			const [settled, written] = await Promise.all([
+				Promise.allSettled(
+					cancels.map((order) =>
+						cancelOne(
+							order,
+							"quote_replaced",
+							evaluationContext(
+								"replace",
+								trigger,
+								timing,
+								decision.lineage.correlation_id,
+							),
+						),
 					),
 				),
-			);
+				settledError(recordChanged()),
+			]);
 			timing.cancelMs = deps.now() - cancelStartMs;
+			// A failed decision write is not a failed cancel: the drain withdraws
+			// every owned order (FAIL_SAFE) and the next evaluation re-writes it.
+			if (written !== null) throw written.error;
 			const failed = settled.find((result) => result.status === "rejected");
 			if (failed && failed.status === "rejected") throw failed.reason;
 			if (stopping) return;
@@ -1365,6 +1422,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				});
 				return;
 			}
+		} else {
+			await recordChanged();
+			if (stopping) return;
 		}
 		const sides = new Set<string>();
 		const placements = decision.orders.filter((order) => {
