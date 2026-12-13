@@ -211,6 +211,9 @@ export const EVENT_NAMES = {
 	// hysteresis rule, the chosen markets with their inputs, released markets, and the first
 	// excluded markets with reasons. Carries planner_digest (the ranker lives in the planner dir).
 	POLY_MARKET_MAKER_RANK: "poly.market_maker.rank",
+	// One line per minute per lane: venue frame time minus local receipt time (p50/max/min, n) of
+	// the maker's book frames, so a provider clock drift is visible. Ages never use the venue clock.
+	POLY_MARKET_MAKER_CLOCK_SKEW: "poly.market_maker.clock_skew",
 	// Market-data facts (task.1791071064, `@cogni/poly-market-provider` POLYMARKET_BOOK_EVENTS and
 	// POLYMARKET_TOKEN_METADATA_EVENTS): the names repeat the package's values. One book `summary` per
 	// subscribed token per minute, `refused` the first time per interval a token enters a refusal

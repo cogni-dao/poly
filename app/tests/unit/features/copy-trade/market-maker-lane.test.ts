@@ -17,6 +17,10 @@ import { describe, expect, it } from "vitest";
 import { parseGammaMarketGames } from "@/adapters/server/market-data/gamma-live-game";
 import { resolveMarketMakerLane } from "@/bootstrap/jobs/market-maker-quote.job";
 import {
+	bookUpdateFromRead,
+	createClockSkewMeter,
+} from "@/bootstrap/jobs/market-maker-sources";
+import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerTokenMetadata,
 } from "@/features/copy-trade/market-maker/plan";
@@ -179,6 +183,116 @@ const decideInput = {
 };
 
 describe("market-maker facts feed", () => {
+	it("plans against the clock read with the facts: a frame that landed during a 9 s account read is not stale (2026-12-13 negative ages)", async () => {
+		let clock = NOW;
+		const books = bookSource();
+		const feed = createMarketMakerFactsFeed({
+			assignment: ASSIGNMENT,
+			books,
+			readMetadata: async () => RULES,
+			readGame: async () => recordedGame("2026-12-11T00:30:00Z", "Q2"),
+			wallNow: () => clock,
+			logger: silent,
+			...noTimers,
+		});
+		const decide = createMarketMakerDecider({
+			assignment: ASSIGNMENT,
+			targetId: marketMakerTargetId(CONDITION),
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: "f".repeat(40),
+			facts: feed,
+			// The session took nowMs = NOW; the account read takes 9 s, and one
+			// frame (both tokens, one receipt stamp) and the game read land in it.
+			readMarketExposure: async () => {
+				clock = NOW + 9_000;
+				const landed = (tokenId: string, bid: number, ask: number) => {
+					const update = top(tokenId, bid, ask);
+					return {
+						...update,
+						book: update.book && { ...update.book, observedAtMs: clock },
+						observedAtMs: clock,
+						// The venue's own clock reads 9 s further ahead: never an age.
+						sourceTsMs: clock + 9_000,
+					};
+				};
+				books.emit(landed(TOKEN_A, 0.45, 0.46));
+				books.emit(landed(TOKEN_B, 0.54, 0.55));
+				await feed.refresh();
+				clock = NOW + 9_500;
+				return [];
+			},
+			now: () => clock,
+		});
+		const decision = await decide({ ...decideInput, nowMs: NOW });
+		expect(decision.reason).toBe("quoted");
+		expect(decision.reason).not.toBe("stale_facts");
+	});
+
+	it("stamps a book update with the local receipt time and keeps the venue time apart", () => {
+		const update = bookUpdateFromRead({
+			status: "available",
+			top: {
+				tokenId: TOKEN_A,
+				conditionId: CONDITION,
+				bestBid: 0.45,
+				bestBidSize: 10,
+				bestAsk: 0.46,
+				bestAskSize: 10,
+				tickSize: 0.01,
+				sourceTimestampMs: NOW + 9_000,
+				receivedAtMonoMs: 1,
+				receivedAtWallMs: NOW,
+				trigger: "book",
+				connectionEpoch: 1,
+				venueEpoch: null,
+				venueSeq: null,
+				quality: "fresh",
+			},
+		} as unknown as Parameters<typeof bookUpdateFromRead>[0]);
+		expect(update.observedAtMs).toBe(NOW);
+		expect(update.book?.observedAtMs).toBe(NOW);
+		expect(update.sourceTsMs).toBe(NOW + 9_000);
+	});
+
+	it("logs one clock-skew line per window with venue-minus-local p50, min and max", () => {
+		let clock = NOW;
+		const lines: Array<Record<string, unknown>> = [];
+		const meter = createClockSkewMeter({
+			logger: {
+				...silent,
+				info(fields: Record<string, unknown>) {
+					lines.push(fields);
+				},
+			} as unknown as Parameters<typeof createClockSkewMeter>[0]["logger"],
+			lane: "candidate-a",
+			wallNow: () => clock,
+		});
+		for (const skew of [8_000, 9_000, 6_000]) {
+			meter({
+				...top(TOKEN_A, 0.45, 0.46),
+				observedAtMs: NOW,
+				sourceTsMs: NOW + skew,
+			});
+		}
+		expect(lines).toEqual([]);
+		clock = NOW + 60_000;
+		meter({
+			...top(TOKEN_A, 0.45, 0.46),
+			observedAtMs: NOW,
+			sourceTsMs: NOW + 7_000,
+		});
+		expect(lines).toEqual([
+			expect.objectContaining({
+				event: "poly.market_maker.clock_skew",
+				lane: "candidate-a",
+				samples: 4,
+				source_minus_local_ms_p50: 7_000,
+				source_minus_local_ms_min: 6_000,
+				source_minus_local_ms_max: 9_000,
+			}),
+		]);
+	});
+
 	it("quotes both outcomes from source books, rules and a live recorded game", async () => {
 		const { books, feed } = feedWith(
 			recordedGame("2026-12-11T00:30:00Z", "Q2"),
