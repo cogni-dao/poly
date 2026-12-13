@@ -435,7 +435,6 @@ function validConfig(config: MarketMakerConfig): boolean {
 	);
 }
 
-/** Pure version-1 plan. The runtime supplies `nowMs` and every fact. */
 /** A two-sided, uncrossed book top in integer ticks. */
 export interface TickTop {
 	readonly bid: number;
@@ -483,6 +482,7 @@ export function legBidTicks(
 	};
 }
 
+/** Pure version-1 plan. The runtime supplies `nowMs` and every fact. */
 export function planTwoSidedQuotes(
 	input: MarketMakerInput,
 	config: MarketMakerConfig,

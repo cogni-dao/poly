@@ -138,7 +138,9 @@ export function createPoolKeepWarm(deps: {
  */
 export function holdAppPoolWarm(): () => void {
   const idleTimeoutSeconds = appPoolIdleTimeoutSeconds(serverEnv());
-  if (idleTimeoutSeconds === undefined) return () => {};
+  // No idle close (production), or a non-positive override: nothing to keep warm.
+  if (idleTimeoutSeconds === undefined || !(idleTimeoutSeconds > 0))
+    return () => {};
   const keeper = processSingleton("db.app.keep_warm", () => {
     const log = makeLogger({ nodeId: getNodeId() });
     let pingFailureLogged = false;
