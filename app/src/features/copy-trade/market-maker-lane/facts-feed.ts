@@ -339,8 +339,9 @@ const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * `not_accepting_orders`, `no_game_state`, `ended`, `pre_game` (start in the
  * future or a not-started period), `no_live_period` (soccer without a named
  * live period and `ended: false`), `tick_not_001`, `unsupported_shape` (not
- * exactly two outcome tokens), `soccer_draw` (the draw of a soccer 3-way;
- * story.5036 architect decision 2026-12-12), `no_book` (no two-sided top of
+ * exactly two outcome tokens), `soccer_draw` (the draw of a 3-way, any
+ * moneyline whose slug ends in `-draw`, tagged soccer or not; story.5036
+ * architect decision 2026-12-12), `no_book` (no two-sided top of
  * book), `secondary_line` (a spread or total line other than its event's
  * busiest). Neg-risk markets (one outcome of a multi-outcome event) are
  * eligible like binary ones. Output order is by condition id.
@@ -401,9 +402,8 @@ export function buildMarketMakerUniverse(
 			exclude(game, "tick_not_001");
 		else if (game.outcomeCount !== 2) exclude(game, "unsupported_shape");
 		else if (
-			soccer &&
-			!isSoccerTeamWin(game) &&
-			game.sportsMarketType === "moneyline"
+			game.sportsMarketType === "moneyline" &&
+			(game.marketSlug ?? "").endsWith("-draw")
 		)
 			exclude(game, "soccer_draw");
 		else if (

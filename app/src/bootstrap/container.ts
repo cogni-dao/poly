@@ -2920,9 +2920,13 @@ function createContainer(): Container {
 						const laneHandle = laneModule.startMarketMakerLane({
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
+							// task.1791071081 — the ranked universe, with truncation reported.
+							listUniverse: (window) => gamma.readSportsUniverse(window),
 							listGameMarkets: (window) =>
 								resolvedLane.market.kind === "ranked_universe"
-									? gamma.listSportsUniverse(window)
+									? gamma
+											.readSportsUniverse(window)
+											.then((read) => read.markets)
 									: resolvedLane.market.kind === "live_soccer_then_nba"
 										? gamma.listCanaryMarkets(window)
 										: resolvedLane.market.kind === "live_nba_moneyline_and_total"

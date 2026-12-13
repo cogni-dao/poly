@@ -9,6 +9,12 @@
  */
 
 import { describe, expect, it } from "vitest";
+
+import {
+	GAMMA_SOCCER_TAG_ID,
+	GAMMA_UNIVERSE_PAGE_CAP_ROWS,
+	GammaLiveGameClient,
+} from "@/adapters/server/market-data/gamma-live-game";
 import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/copy-trade/market-maker/plan";
 import {
 	MARKET_RANKER_CONFIG,
@@ -153,6 +159,16 @@ describe("buildMarketMakerUniverse", () => {
 		// The duplicate keeps its soccer-tagged row.
 		expect(universe.eligible).toEqual([
 			expect.objectContaining({ conditionId: cid(6), sport: "soccer" }),
+		]);
+	});
+
+	it("excludes a draw moneyline even when it was read without the soccer tag", () => {
+		const universe = buildMarketMakerUniverse(
+			[game(1, { sportTag: "epl", marketSlug: "epl-ars-che-2026-12-13-draw" })],
+			NOW,
+		);
+		expect(universe.excluded).toEqual([
+			expect.objectContaining({ conditionId: cid(1), reason: "soccer_draw" }),
 		]);
 	});
 
@@ -418,6 +434,163 @@ describe("ranked_universe lane selector", () => {
 		);
 		expect(started).toEqual([6, 5, 4, 3].map(cid));
 		expect(rankLines()).toHaveLength(4);
+		await lane.stop();
+	});
+});
+
+describe("GammaLiveGameClient.readSportsUniverse", () => {
+	function row(id: string, event: string, type: string) {
+		return {
+			conditionId: id,
+			slug: `${event}-${type}`,
+			sportsMarketType: type,
+			outcomes: '["A", "B"]',
+			clobTokenIds: '["1", "2"]',
+			acceptingOrders: true,
+			closed: false,
+			events: [{ id: 1, slug: event, startTime: STARTED, period: "2H" }],
+		};
+	}
+
+	it("pages every list until Gamma runs out, reports a list that hits the bound, and carries the soccer tag to the event's other rows", async () => {
+		const urls: URL[] = [];
+		const fetchImpl = (async (input: string) => {
+			const url = new URL(input);
+			urls.push(url);
+			const tag = url.searchParams.get("tag_id");
+			const type = url.searchParams.get("sports_market_types");
+			const offset = Number(url.searchParams.get("offset"));
+			let body: unknown[] = [];
+			if (tag === GAMMA_SOCCER_TAG_ID && type === "moneyline" && offset === 0) {
+				body = [row("0xs1", "epl-ars-che-2026-12-13", "moneyline")];
+			} else if (tag === null && type === "totals" && offset === 0) {
+				body = [
+					row("0xs2", "epl-ars-che-2026-12-13", "totals"),
+					row("0xn1", "nba-bos-nyk-2026-12-13", "totals"),
+				];
+			} else if (tag === null && type === "spreads") {
+				// Never runs out: the safety bound stops it.
+				body = Array.from({ length: 100 }, (_, i) =>
+					row(`0xsp${offset + i}`, `nhl-g${offset + i}`, "spreads"),
+				);
+			}
+			return new Response(JSON.stringify(body), { status: 200 });
+		}) as unknown as typeof fetch;
+		const read = await new GammaLiveGameClient({
+			fetchImpl,
+		}).readSportsUniverse({
+			endDateMin: new Date(NOW - 1),
+			endDateMax: new Date(NOW),
+		});
+		expect(read.truncatedByType).toEqual({
+			"all:spreads": GAMMA_UNIVERSE_PAGE_CAP_ROWS,
+		});
+		expect(read.pageCapRows).toBe(2_500);
+		const tags = Object.fromEntries(
+			read.markets.map((m) => [m.conditionId, m.sportTag]),
+		);
+		expect(tags["0xs1"]).toBe("soccer");
+		expect(tags["0xs2"]).toBe("soccer");
+		expect(tags["0xn1"]).toBe("nba");
+		expect(
+			urls.filter(
+				(u) =>
+					u.searchParams.get("sports_market_types") === "spreads" &&
+					u.searchParams.get("tag_id") === null,
+			),
+		).toHaveLength(25);
+	});
+});
+
+describe("ranked_universe lane idle reason and truncation", () => {
+	it("reports truncated lists on the rank line and all_live_markets_running when every planned market is held", async () => {
+		const timers: Array<() => void> = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const lane = startMarketMakerLane({
+			lane: {
+				lane: "candidate-a",
+				billingAccountId: "acct",
+				createdByUserId: "user",
+				venue: "live",
+				market: { kind: "ranked_universe", liveSlots: 3, paperSlots: 0 },
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+				maxMarkets: 20,
+			},
+			listUniverse: async () => ({
+				markets: [
+					game(1, { sportTag: "soccer" }),
+					game(2, { sportTag: "soccer" }),
+				],
+				truncatedByType: { "all:totals": 2_500 },
+				pageCapRows: 2_500,
+			}),
+			listGameMarkets: async () => {
+				throw new Error("the ranked selector reads listUniverse");
+			},
+			readConditionTokens: async () => [
+				{ tokenId: "1", outcome: "A" },
+				{ tokenId: "2", outcome: "B" },
+			],
+			createFeed: (assignment) => ({
+				current: () => ({
+					conditionId: assignment.conditionId,
+					tokens: [],
+					game: {
+						startedAtMs: 0,
+						ended: false,
+						period: "2H",
+						observedAtMs: NOW,
+					},
+				}),
+				subscribe: () => () => {},
+				stop() {},
+				refresh: async () => {},
+				bookQuality: () => ({}),
+			}),
+			startJob: () => ({
+				state: () => "resting",
+				stop: async () => {},
+			}),
+			logger: capture,
+			now: () => NOW,
+			setTimeout: ((fn: () => void) => {
+				timers.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = async () => {
+			for (let i = 0; i < 3; i++) {
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+		};
+		await settle();
+		timers.shift()?.();
+		await settle();
+		const rank = lines.filter((l) => l.event === "poly.market_maker.rank");
+		expect(rank[0]).toMatchObject({
+			truncated_by_type: { "all:totals": 2_500 },
+			page_cap_rows: 2_500,
+		});
+		const pending = lines.filter((l) => l.phase === "market_pending");
+		expect(pending.at(-1)).toMatchObject({
+			reason: "all_live_markets_running",
+		});
 		await lane.stop();
 	});
 });

@@ -183,6 +183,19 @@ export interface MarketMakerLaneDeps {
 	 */
 	readonly readRisk?: () => Promise<MarketMakerRiskReading>;
 	readonly logger: LoggerPort;
+	/**
+	 * The ranked selector's universe read (task.1791071081): every listed
+	 * market plus the lists that hit their page bound. Unset = `listGameMarkets`
+	 * with nothing reported truncated.
+	 */
+	readonly listUniverse?: (window: {
+		endDateMin: Date;
+		endDateMax: Date;
+	}) => Promise<{
+		readonly markets: readonly MarketMakerGameMarket[];
+		readonly truncatedByType: Readonly<Record<string, number>>;
+		readonly pageCapRows: number | null;
+	}>;
 	/** Stamped on the rank line (the ranker's bytes are in the planner digest). */
 	readonly plannerDigest?: string;
 	readonly now?: () => number;
@@ -339,6 +352,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 */
 	async function liveConditionIds(): Promise<{
 		readonly ids: readonly string[];
+		/** The planned live set (held plus admits); `ids` for other selectors. */
+		readonly planned: readonly string[];
 		readonly release: readonly {
 			conditionId: string;
 			rank: number | null;
@@ -347,15 +362,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}> {
 		const market = deps.lane.market;
 		if (market.kind === "condition") {
-			return { ids: [market.conditionId], release: [] };
+			return {
+				ids: [market.conditionId],
+				planned: [market.conditionId],
+				release: [],
+			};
 		}
 		const nowMs = now();
-		const games = await deps.listGameMarkets({
+		const window = {
 			endDateMin: new Date(nowMs - LIVE_LOOKBACK_MS),
 			endDateMax: new Date(nowMs),
-		});
+		};
 		if (market.kind === "ranked_universe") {
-			const universe = buildMarketMakerUniverse(games, nowMs);
+			const read = deps.listUniverse
+				? await deps.listUniverse(window)
+				: {
+						markets: await deps.listGameMarkets(window),
+						truncatedByType: {},
+						pageCapRows: null,
+					};
+			const universe = buildMarketMakerUniverse(read.markets, nowMs);
 			const result = rankMarkets({
 				markets: universe.eligible,
 				nowMs,
@@ -370,16 +396,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			for (const kept of result.keep) {
 				rankStrikes.set(kept.conditionId, kept.strikes);
 			}
-			logRank(universe, result, market.paperSlots);
-			return { ids: result.admit, release: result.release };
+			logRank(universe, result, market.paperSlots, read);
+			return {
+				ids: result.admit,
+				planned: result.live,
+				release: result.release,
+			};
 		}
+		const games = await deps.listGameMarkets(window);
 		const live =
 			market.kind === "live_soccer_then_nba"
 				? listLiveCanaryMarkets(games, nowMs)
 				: market.kind === "live_nba_moneyline_and_total"
 					? listLiveNbaMoneylinesAndTotals(games, nowMs)
 					: listLiveNbaMoneylines(games, nowMs);
-		return { ids: live.map((game) => game.conditionId), release: [] };
+		const ids = live.map((game) => game.conditionId);
+		return { ids, planned: ids, release: [] };
 	}
 
 	/** One `poly.market_maker.rank` line per re-rank (task.1791071081). */
@@ -387,6 +419,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		universe: MarketMakerUniverse,
 		result: MarketRankResult,
 		paperSlots: number,
+		read: {
+			readonly truncatedByType: Readonly<Record<string, number>>;
+			readonly pageCapRows: number | null;
+		},
 	): void {
 		const byId = new Map(result.ranked.map((m) => [m.conditionId, m]));
 		const held = new Set(sessions.keys());
@@ -405,6 +441,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				universe_size: universe.eligible.length + universe.excluded.length,
 				eligible: universe.eligible.length,
 				excluded_count: universe.excluded.length,
+				// Lists that hit the page bound: markets past it are not seen.
+				truncated_by_type: read.truncatedByType,
+				page_cap_rows: read.pageCapRows,
 				excluded_by_reason: excludedByReason,
 				excluded_head: universe.excluded.slice(0, 5).map((ex) => ({
 					condition_id: ex.conditionId,
@@ -755,9 +794,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	async function fill(): Promise<void> {
 		if (!live()) return;
 		let liveIds: readonly string[];
+		let plannedIds: readonly string[];
 		let releases: Awaited<ReturnType<typeof liveConditionIds>>["release"];
 		try {
-			({ ids: liveIds, release: releases } = await liveConditionIds());
+			({
+				ids: liveIds,
+				planned: plannedIds,
+				release: releases,
+			} = await liveConditionIds());
 		} catch (error) {
 			// Logged even when the slate is full, at most once a minute.
 			const code = errorName(error);
@@ -835,7 +879,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		if (sessions.size < maxMarkets && admitted === 0) {
 			const reason =
 				[...skipped.values()][0] ??
-				(liveIds.some((id) => sessions.has(id))
+				(plannedIds.some((id) => sessions.has(id))
 					? "all_live_markets_running"
 					: deps.lane.market.kind === "ranked_universe"
 						? "no_ranked_market"

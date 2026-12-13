@@ -38,14 +38,24 @@ export const GAMMA_SOCCER_TAG_ID = "100350";
 /** Soccer pages read per market type, highest volume first. */
 const SOCCER_MAX_PAGES = 3;
 /**
- * Untagged pages per market type for the ranked universe (task.1791071081):
- * every sport's moneylines, spreads and totals, highest volume first.
+ * The ranked universe (task.1791071081) pages each list until Gamma runs out
+ * of rows; this is only a safety bound (2,500 rows per list). A list that
+ * reaches it is reported as truncated, never silently cut.
  */
-const UNIVERSE_MAX_PAGES = Object.freeze({
-	moneyline: 3,
-	spreads: 2,
-	totals: 4,
-});
+export const GAMMA_UNIVERSE_MAX_PAGES = 25;
+/** Rows one list can return before it counts as truncated. */
+export const GAMMA_UNIVERSE_PAGE_CAP_ROWS =
+	GAMMA_UNIVERSE_MAX_PAGES * PAGE_LIMIT;
+/** The market types the ranked universe lists for every sport. */
+const UNIVERSE_MARKET_TYPES = Object.freeze(["moneyline", "spreads", "totals"]);
+
+/** The ranked universe's read: every row, and which lists hit the bound. */
+export interface GammaSportsUniverse {
+	readonly markets: GammaMarketGame[];
+	/** `<soccer|all>:<type>` → rows read, for each list that hit the page bound. */
+	readonly truncatedByType: Readonly<Record<string, number>>;
+	readonly pageCapRows: number;
+}
 
 const GammaGameMarketSchema = z
 	.object({
@@ -312,7 +322,22 @@ export class GammaLiveGameClient {
 		sportsMarketType: string,
 		maxPages: number,
 	): Promise<GammaMarketGame[]> {
+		return (await this.pageTagged(window, tagId, sportsMarketType, maxPages))
+			.rows;
+	}
+
+	/**
+	 * `listTagged` plus whether the list reached `maxPages` with a full last
+	 * page (more rows may exist past the bound).
+	 */
+	private async pageTagged(
+		window: { endDateMin: Date; endDateMax: Date },
+		tagId: string | null,
+		sportsMarketType: string,
+		maxPages: number,
+	): Promise<{ rows: GammaMarketGame[]; truncated: boolean }> {
 		const out: GammaMarketGame[] = [];
+		let truncated = false;
 		for (let page = 0; page < maxPages; page++) {
 			const url = new URL("/markets", this.baseUrl);
 			url.searchParams.set("sports_market_types", sportsMarketType);
@@ -327,8 +352,9 @@ export class GammaLiveGameClient {
 			const rows = await this.read(url);
 			out.push(...rows);
 			if (rows.length < PAGE_LIMIT) break;
+			if (page === maxPages - 1) truncated = true;
 		}
-		return out;
+		return { rows: out, truncated };
 	}
 
 	/**
@@ -360,41 +386,70 @@ export class GammaLiveGameClient {
 	}
 
 	/**
-	 * The ranked universe's list (task.1791071081): every sport's open
-	 * moneylines, spreads and totals in the window (untagged, highest volume
-	 * first, bounded pages per type), plus the soccer-tagged moneylines and
-	 * spreads. A soccer-tagged row carries `sportTag: "soccer"`; every other
-	 * row carries its event slug's league prefix (`nba`, `nhl`, ...). A
-	 * condition read twice keeps its soccer-tagged row.
+	 * The ranked universe's read (task.1791071081): every sport's open
+	 * moneylines, spreads and totals in the window (untagged), plus the
+	 * soccer-tagged moneylines and spreads, each list paged until Gamma runs
+	 * out of rows or the safety bound (reported in `truncatedByType`).
+	 * A soccer-tagged row carries `sportTag: "soccer"`, and so does every row
+	 * of an event that has a soccer-tagged row (a soccer total, or a soccer
+	 * market past the tagged list); every other row carries its event slug's
+	 * league prefix (`nba`, `nhl`, ...). A condition read twice keeps its
+	 * soccer-tagged row.
 	 */
-	async listSportsUniverse(window: {
+	async readSportsUniverse(window: {
 		endDateMin: Date;
 		endDateMax: Date;
-	}): Promise<GammaMarketGame[]> {
-		const [soccerMoneylines, soccerSpreads, ...untagged] = await Promise.all([
-			this.listTagged(
-				window,
-				GAMMA_SOCCER_TAG_ID,
-				"moneyline",
-				SOCCER_MAX_PAGES,
+	}): Promise<GammaSportsUniverse> {
+		const lists = [
+			{ key: "soccer:moneyline", tag: GAMMA_SOCCER_TAG_ID, type: "moneyline" },
+			{ key: "soccer:spreads", tag: GAMMA_SOCCER_TAG_ID, type: "spreads" },
+			...UNIVERSE_MARKET_TYPES.map((type) => ({
+				key: `all:${type}`,
+				tag: null,
+				type,
+			})),
+		];
+		const reads = await Promise.all(
+			lists.map((list) =>
+				this.pageTagged(window, list.tag, list.type, GAMMA_UNIVERSE_MAX_PAGES),
 			),
-			this.listTagged(window, GAMMA_SOCCER_TAG_ID, "spreads", SOCCER_MAX_PAGES),
-			...Object.entries(UNIVERSE_MAX_PAGES).map(([type, pages]) =>
-				this.listTagged(window, null, type, pages),
-			),
-		]);
+		);
+		const truncatedByType: Record<string, number> = {};
+		reads.forEach((read, index) => {
+			if (read.truncated) {
+				truncatedByType[(lists[index] as { key: string }).key] =
+					read.rows.length;
+			}
+		});
+		const soccerRows = reads
+			.filter((_, index) => lists[index]?.tag === GAMMA_SOCCER_TAG_ID)
+			.flatMap((read) => read.rows);
+		const soccerEvents = new Set(
+			soccerRows
+				.map((game) => game.eventSlug)
+				.filter((slug): slug is string => slug !== null),
+		);
 		const out = new Map<string, GammaMarketGame>();
-		for (const game of [...soccerMoneylines, ...soccerSpreads]) {
+		for (const game of soccerRows) {
 			out.set(game.conditionId, { ...game, sportTag: "soccer" });
 		}
-		for (const game of untagged.flat()) {
-			if (out.has(game.conditionId)) continue;
-			out.set(game.conditionId, {
-				...game,
-				sportTag: game.eventSlug?.split("-")[0] ?? null,
-			});
+		for (const read of reads.filter((_, index) => lists[index]?.tag === null)) {
+			for (const game of read.rows) {
+				if (out.has(game.conditionId)) continue;
+				out.set(game.conditionId, {
+					...game,
+					sportTag:
+						game.eventSlug !== null && soccerEvents.has(game.eventSlug)
+							? "soccer"
+							: (game.eventSlug?.split("-")[0] ?? null),
+				});
+			}
 		}
-		return [...out.values()];
+		return {
+			markets: [...out.values()],
+			truncatedByType,
+			pageCapRows: GAMMA_UNIVERSE_PAGE_CAP_ROWS,
+		};
 	}
 
 	/**
