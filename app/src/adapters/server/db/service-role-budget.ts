@@ -142,7 +142,10 @@ export const SHARED_TIER_SERVICE_ROLE_LIMIT = 4;
  *   with DB_TRADING_POOL_MAX unset the pool is ON at 1 connection. It takes the
  *   pod's former spare slot, so one pod holds service 1 + read 1 + leader 1 +
  *   trading 1 = 4 of 4 while the trading connection is open (lazy; idle 20 s).
- * - production: 0 until the candidate-a proof passes (bug.5129 falsifier).
+ * - production: 1 (story.5039, the maker on production). Production injects
+ *   `runtimePoolLimits` (service 4 + read 2 + leader 1 = 7 of 8), so the trading
+ *   connection is carved out of the declared service pool (service 3 + trading 1),
+ *   never added: the pod still holds 7.
  * - any other environment (local, test, unset): 0 — no pool, today's behavior.
  *
  * DB_TRADING_POOL_MAX overrides the table on any lane; 0 turns the pool off. The
@@ -152,7 +155,7 @@ export const SHARED_TIER_SERVICE_ROLE_LIMIT = 4;
 export const TRADING_POOL_BY_DEPLOY_ENV: Readonly<Record<string, number>> = {
   "candidate-a": 1,
   preview: 1,
-  production: 0,
+  production: 1,
 };
 
 /**

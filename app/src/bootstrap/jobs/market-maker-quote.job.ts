@@ -120,6 +120,17 @@ export const MARKET_MAKER_CANARY_RISK: MarketMakerRiskLimits = Object.freeze({
  * needs a `name` (lane label `<env>:<name>`), e.g. the paper tenant
  * 7d9d3380-cc6f-4a43-9c68-dc0c4830c900 with `venue: "paper"`.
  */
+/**
+ * Production's money limits (story.5039, CEO authorization 2026-12-13): the
+ * canary's 30 USD night stop, 100 USD loss budget and 100 USD open-cost cap,
+ * with the budget clock starting at production enablement.
+ */
+export const MARKET_MAKER_PRODUCTION_RISK: MarketMakerRiskLimits =
+	Object.freeze({
+		...MARKET_MAKER_CANARY_RISK,
+		canaryStartMs: Date.parse("2026-12-13T08:00:00Z"),
+	});
+
 export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 	Record<string, readonly MarketMakerLaneAssignment[]>
 > = Object.freeze({
@@ -132,6 +143,21 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 			config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
 			maxMarkets: 20,
 			risk: MARKET_MAKER_CANARY_RISK,
+		},
+	]),
+	// story.5039 — the maker on production, CEO authorization 2026-12-13: the
+	// production flagship (live wallet 0x41a7ec25), post-only, the ranked
+	// universe's top 8, 5 shares a side, 20 USD per market, under the production
+	// limits above and the account's own grant caps. Off switch: remove this
+	// entry (the lane logs lane_disabled) or revoke the account's trading grant.
+	production: Object.freeze<MarketMakerLaneAssignment[]>([
+		{
+			billingAccountId: "2aa53f4c-65bd-40af-8b53-b41722e39d4f",
+			venue: "live",
+			market: { kind: "ranked_universe", liveSlots: 8, paperSlots: 0 },
+			config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
+			maxMarkets: 20,
+			risk: MARKET_MAKER_PRODUCTION_RISK,
 		},
 	]),
 });
