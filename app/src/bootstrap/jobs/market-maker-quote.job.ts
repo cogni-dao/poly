@@ -148,8 +148,12 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 	// story.5039 — the maker on production, CEO authorization 2026-12-13: the
 	// production flagship (live wallet 0x41a7ec25), post-only, the ranked
 	// universe's top 8, 5 shares a side, 20 USD per market, under the production
-	// limits above and the account's own grant caps. Off switch: remove this
-	// entry (the lane logs lane_disabled) or revoke the account's trading grant.
+	// limits above and the account's own grant caps.
+	// Fast stop (under a minute): on the Money page set the account's per-order
+	// and daily caps to 0.01 via PUT /api/v1/poly/wallet/grants — every new
+	// order is refused; resting quotes drain within 5 minutes (refresh) or on
+	// the next price change. Full stop: remove this entry and redeploy (the
+	// lane then logs lane_disabled).
 	production: Object.freeze<MarketMakerLaneAssignment[]>([
 		{
 			billingAccountId: "2aa53f4c-65bd-40af-8b53-b41722e39d4f",
