@@ -2,6 +2,7 @@
 -- The new lists are a strict superset of the old ones, so every existing row already
 -- satisfies them: NOT VALID skips the full-table re-scan under ACCESS EXCLUSIVE
 -- (poly_copy_trade_decisions is the largest append-only ledger) and still checks new rows.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 ALTER TABLE "poly_copy_trade_decisions" DROP CONSTRAINT "poly_copy_trade_decisions_algorithm_lineage_valid";--> statement-breakpoint
 ALTER TABLE "poly_copy_trade_fills" DROP CONSTRAINT "poly_copy_trade_fills_algorithm_lineage_valid";--> statement-breakpoint
 ALTER TABLE "poly_copy_trade_decisions" ADD CONSTRAINT "poly_copy_trade_decisions_algorithm_lineage_valid" CHECK ("poly_copy_trade_decisions"."algorithm_id" IS NULL OR (
