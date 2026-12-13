@@ -47,6 +47,7 @@ import {
 import { polygon } from "viem/chains";
 import { getAppDb } from "@/adapters/server/db/drizzle.client";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
+import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import {
   DrizzlePolyWalletResetStateAdapter,
   PrivyPolyTraderWalletAdapter,
@@ -647,6 +648,8 @@ export function getPolyTraderWalletAdapter(
     privyClient,
     privySigningKey: signingKey,
     serviceDb: getServiceDb(),
+    // bug.5129 — authorizeIntent's one statement runs on the trading hot-path pool.
+    hotPathDb: getTradingDb(),
     encryptionKey,
     encryptionKeyId: aeadKeyId,
     clobCredsFactory: clobCreds.derive,
