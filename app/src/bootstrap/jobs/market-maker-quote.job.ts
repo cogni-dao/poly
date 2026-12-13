@@ -102,12 +102,13 @@ export const MARKET_MAKER_CANARY_RISK: MarketMakerRiskLimits = Object.freeze({
  *
  * 1. The broad canary (task.1791071078): the candidate flagship (live Privy
  *    wallet, post-only by default per maker-only-placement, bounded by its own
- *    grant caps), live soccer "team wins" moneylines and spreads first (any
- *    league, tick 0.01, by volume; RN1's measured pair edge,
- *    task.1791071077), then every live NBA game's moneyline and busiest total
- *    line, games by volume, up to twenty markets at once, 5 shares a side and
+ *    grant caps) on the ranked universe (task.1791071081): every live
+ *    two-outcome sports market, any league, tick 0.01, ranked by the v0
+ *    ranker (league prior, volume, spread, liquidity, minutes left); the top
+ *    twenty quote at once under the ranker's hysteresis, 5 shares a side and
  *    a 20 USD cap per market, under the canary's loss stop, loss budget and
- *    open-cost cap. The flagship still copies RN1, so a market where it holds
+ *    open-cost cap. Paper slots are built and set to 0 until the manager
+ *    raises them (task.1791071082 gates paper load). The flagship still copies RN1, so a market where it holds
  *    a copy position refuses `other_algorithm_position`.
  *
  * No paper assignment runs beside it: 20 live plus 50 paper sessions on one
@@ -123,7 +124,7 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 		{
 			billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 			venue: "live",
-			market: { kind: "live_soccer_then_nba" },
+			market: { kind: "ranked_universe", liveSlots: 20, paperSlots: 0 },
 			// story.5036 (2026-12-12): realized-leg cap withdrawn as a rule; PR #455 stays draft.
 			config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
 			maxMarkets: 20,

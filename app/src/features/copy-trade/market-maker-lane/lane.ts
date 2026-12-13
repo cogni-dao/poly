@@ -7,7 +7,8 @@
  *   (task.1791071066) and the broad canary's money limits (task.1791071078):
  *   select up to `maxMarkets` live markets (live NBA moneylines in start
  *   order, every live NBA game's moneyline and busiest total by volume, the
- *   canary's soccer-then-NBA order, or one fixed condition), run one quote
+ *   canary's soccer-then-NBA order, the ranked universe of task.1791071081,
+ *   or one fixed condition), run one quote
  *   session per market, watch each for its final, admit the next live market
  *   while a slot is free, and halt every session when a loss stop, the loss
  *   budget or the open-cost cap is reached.
@@ -36,6 +37,11 @@
  *   - STOP_CANCELS_EVERY_SESSION — `stop()` cancels the timer, then waits for
  *     every finishing and every running session to stop (each cancels its
  *     owned orders).
+ *   - RANK_HYSTERESIS — under `ranked_universe` the lane admits only the
+ *     ranker's top X; a held market keeps its slot until its final or until
+ *     the ranker releases it (below rank X+5, or out of the universe, on 3
+ *     consecutive re-ranks): its session stops (cancels) and it is not marked
+ *     finished. One `poly.market_maker.rank` line per re-rank.
  *   - RISK_GATES_ADMISSION — a lane with `risk` limits admits a market only
  *     at or after the canary start and after a risk reading this interval
  *     holds every limit; a failed reading admits nothing, and three failed
@@ -57,11 +63,19 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 
 import type { MarketMakerConfig } from "@/features/copy-trade/market-maker/plan";
 import {
+	MARKET_RANKER_CONFIG,
+	type MarketRankResult,
+	marketRankerHysteresisRule,
+	rankMarkets,
+} from "@/features/copy-trade/market-maker/rank-markets";
+import {
+	buildMarketMakerUniverse,
 	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
 	listLiveNbaMoneylinesAndTotals,
 	type MarketMakerFactsFeedHandle,
 	type MarketMakerGameMarket,
+	type MarketMakerUniverse,
 } from "@/features/copy-trade/market-maker-lane/facts-feed";
 import {
 	type MarketMakerRiskLimits,
@@ -84,7 +98,19 @@ export type MarketMakerMarketSelector =
 	| { readonly kind: "condition"; readonly conditionId: string }
 	| { readonly kind: "first_live_nba_moneyline" }
 	| { readonly kind: "live_nba_moneyline_and_total" }
-	| { readonly kind: "live_soccer_then_nba" };
+	| { readonly kind: "live_soccer_then_nba" }
+	/**
+	 * task.1791071081: every live two-outcome sports market, ranked by the v0
+	 * ranker (`market-maker/rank-markets.ts`); the live slate quotes the top
+	 * `liveSlots` (clamped by the slate ceiling) under the ranker's hysteresis,
+	 * and the next `paperSlots` are the paper slate's (logged; no paper lane
+	 * consumes them until task.1791071082).
+	 */
+	| {
+			readonly kind: "ranked_universe";
+			readonly liveSlots: number;
+			readonly paperSlots: number;
+	  };
 
 export interface ResolvedMarketMakerLane {
 	readonly lane: string;
@@ -157,8 +183,10 @@ export interface MarketMakerLaneDeps {
 	 */
 	readonly readRisk?: () => Promise<MarketMakerRiskReading>;
 	readonly logger: LoggerPort;
+	/** Stamped on the rank line (the ranker's bytes are in the planner digest). */
+	readonly plannerDigest?: string;
 	readonly now?: () => number;
-	/** Retry cadence while no market is selectable. Default 60 s. */
+	/** Retry cadence while no market is selectable, and the re-rank cadence. Default 60 s. */
 	readonly selectEveryMs?: number;
 	readonly setTimeout?: typeof globalThis.setTimeout;
 	readonly clearTimeout?: typeof globalThis.clearTimeout;
@@ -262,8 +290,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
 	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
 	const everyMs = deps.selectEveryMs ?? 60_000;
+	const selector = deps.lane.market;
 	const maxMarkets = marketMakerSlateSize(
-		deps.lane.maxMarkets,
+		selector.kind === "ranked_universe"
+			? Math.min(selector.liveSlots, deps.lane.maxMarkets ?? selector.liveSlots)
+			: deps.lane.maxMarkets,
 		deps.lane.venue,
 	);
 	const log = deps.logger.child({
@@ -292,6 +323,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	} | null = null;
 	/** Consecutive failed risk readings. */
 	let riskFailures = 0;
+	/** Ranked selector: each held market's consecutive re-ranks below the band. */
+	const rankStrikes = new Map<string, number>();
 	/** When a failed risk reading last got its line. */
 	const riskFailedAtMs = new Map<string, number>();
 	/** When the risk reading and the pre-start refusal last got their lines. */
@@ -300,22 +333,167 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
 
-	/** The selector's live markets, in order; running and finished ones included. */
-	async function liveConditionIds(): Promise<readonly string[]> {
+	/**
+	 * The selector's live markets, in order; running and finished ones
+	 * included. The ranked selector also names held markets to release.
+	 */
+	async function liveConditionIds(): Promise<{
+		readonly ids: readonly string[];
+		readonly release: readonly {
+			conditionId: string;
+			rank: number | null;
+			strikes: number;
+		}[];
+	}> {
 		const market = deps.lane.market;
-		if (market.kind === "condition") return [market.conditionId];
+		if (market.kind === "condition") {
+			return { ids: [market.conditionId], release: [] };
+		}
 		const nowMs = now();
 		const games = await deps.listGameMarkets({
 			endDateMin: new Date(nowMs - LIVE_LOOKBACK_MS),
 			endDateMax: new Date(nowMs),
 		});
+		if (market.kind === "ranked_universe") {
+			const universe = buildMarketMakerUniverse(games, nowMs);
+			const result = rankMarkets({
+				markets: universe.eligible,
+				nowMs,
+				liveSlots: maxMarkets,
+				paperSlots: market.paperSlots,
+				held: [...sessions.keys()].map((conditionId) => ({
+					conditionId,
+					strikes: rankStrikes.get(conditionId) ?? 0,
+				})),
+			});
+			rankStrikes.clear();
+			for (const kept of result.keep) {
+				rankStrikes.set(kept.conditionId, kept.strikes);
+			}
+			logRank(universe, result, market.paperSlots);
+			return { ids: result.admit, release: result.release };
+		}
 		const live =
 			market.kind === "live_soccer_then_nba"
 				? listLiveCanaryMarkets(games, nowMs)
 				: market.kind === "live_nba_moneyline_and_total"
 					? listLiveNbaMoneylinesAndTotals(games, nowMs)
 					: listLiveNbaMoneylines(games, nowMs);
-		return live.map((game) => game.conditionId);
+		return { ids: live.map((game) => game.conditionId), release: [] };
+	}
+
+	/** One `poly.market_maker.rank` line per re-rank (task.1791071081). */
+	function logRank(
+		universe: MarketMakerUniverse,
+		result: MarketRankResult,
+		paperSlots: number,
+	): void {
+		const byId = new Map(result.ranked.map((m) => [m.conditionId, m]));
+		const held = new Set(sessions.keys());
+		const excludedByReason: Record<string, number> = {};
+		for (const ex of universe.excluded) {
+			excludedByReason[ex.reason] = (excludedByReason[ex.reason] ?? 0) + 1;
+		}
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
+				ranker_version: result.version,
+				planner_digest: deps.plannerDigest ?? null,
+				x: maxMarkets,
+				y: paperSlots,
+				hysteresis: marketRankerHysteresisRule(MARKET_RANKER_CONFIG),
+				universe_size: universe.eligible.length + universe.excluded.length,
+				eligible: universe.eligible.length,
+				excluded_count: universe.excluded.length,
+				excluded_by_reason: excludedByReason,
+				excluded_head: universe.excluded.slice(0, 5).map((ex) => ({
+					condition_id: ex.conditionId,
+					event_slug: ex.eventSlug,
+					market_type: ex.marketType,
+					reason: ex.reason,
+				})),
+				chosen: result.live.map((conditionId) => {
+					const m = byId.get(conditionId);
+					return {
+						condition_id: conditionId,
+						held: held.has(conditionId),
+						rank: m?.rank ?? null,
+						score: m?.score ?? null,
+						event_slug: m?.eventSlug ?? null,
+						sport: m?.sport ?? null,
+						market_type: m?.marketType ?? null,
+						prior_cents: m?.priorCents ?? null,
+						volume_usd: m?.volumeUsd ?? null,
+						spread_cents: m?.spreadCents ?? null,
+						liquidity_usd: m?.liquidityUsd ?? null,
+						minutes_remaining: m?.minutesRemaining ?? null,
+						neg_risk: m?.negRisk ?? null,
+					};
+				}),
+				released: result.release.map((r) => ({
+					condition_id: r.conditionId,
+					rank: r.rank,
+					strikes: r.strikes,
+				})),
+				struck: result.keep
+					.filter((k) => k.strikes > 0)
+					.map((k) => ({
+						condition_id: k.conditionId,
+						rank: k.rank,
+						strikes: k.strikes,
+					})),
+				paper: result.paper,
+				active_markets: sessions.size,
+			},
+			"market-maker ranked the live universe",
+		);
+	}
+
+	/**
+	 * Release a held market the ranker dropped (hysteresis): stop its session
+	 * (its cancels) and free the slot. Not finished: it may return later.
+	 */
+	async function release(verdict: {
+		conditionId: string;
+		rank: number | null;
+		strikes: number;
+	}): Promise<void> {
+		const session = sessions.get(verdict.conditionId);
+		if (!session) return;
+		sessions.delete(verdict.conditionId);
+		rankStrikes.delete(verdict.conditionId);
+		const stopping = session.job.stop();
+		const settled = stopping.catch(() => {});
+		finishing.add(settled);
+		try {
+			await stopping;
+		} catch (error) {
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "market_release_failed",
+					condition_id: verdict.conditionId,
+					errorCode: errorName(error),
+				},
+				"market-maker session stop failed at a rank release; the resting sweep cancels its orders after 10 minutes",
+			);
+			return;
+		} finally {
+			finishing.delete(settled);
+		}
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "market_released",
+				reason: "rank_hysteresis",
+				condition_id: verdict.conditionId,
+				rank: verdict.rank,
+				strikes: verdict.strikes,
+				active_markets: sessions.size,
+				max_markets: maxMarkets,
+			},
+			"market-maker market released: ranked below the band on consecutive re-ranks",
+		);
 	}
 
 	/** A market is over: its game ended or a token stopped accepting orders. */
@@ -577,8 +755,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	async function fill(): Promise<void> {
 		if (!live()) return;
 		let liveIds: readonly string[];
+		let releases: Awaited<ReturnType<typeof liveConditionIds>>["release"];
 		try {
-			liveIds = await liveConditionIds();
+			({ ids: liveIds, release: releases } = await liveConditionIds());
 		} catch (error) {
 			// Logged even when the slate is full, at most once a minute.
 			const code = errorName(error);
@@ -598,6 +777,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return;
 		}
 		listFailedAtMs.clear();
+		if (!live()) return;
+		await Promise.all(releases.map((verdict) => release(verdict)));
 		if (!live()) return;
 		const plan = planMarketMakerSlate({
 			live: liveIds,
@@ -656,11 +837,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				[...skipped.values()][0] ??
 				(liveIds.some((id) => sessions.has(id))
 					? "all_live_markets_running"
-					: deps.lane.market.kind === "live_soccer_then_nba"
-						? "no_live_canary_market"
-						: deps.lane.market.kind === "live_nba_moneyline_and_total"
-							? "no_live_nba_market"
-							: "no_live_nba_moneyline");
+					: deps.lane.market.kind === "ranked_universe"
+						? "no_ranked_market"
+						: deps.lane.market.kind === "live_soccer_then_nba"
+							? "no_live_canary_market"
+							: deps.lane.market.kind === "live_nba_moneyline_and_total"
+								? "no_live_nba_market"
+								: "no_live_nba_moneyline");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

@@ -202,6 +202,10 @@ export const EVENT_NAMES = {
 	// (`frame_to_ack_ms`), with the queue, decision, venue and ledger split. The cancel-latency read
 	// (`features/trading/cancel-latency.ts`, `scripts/quant/cancel-latency-read.ts`) takes its p95.
 	POLY_QUOTE_SESSION_CANCEL_TIMING: "poly.quote_session.cancel_timing",
+	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
+	// hysteresis rule, the chosen markets with their inputs, released markets, and the first
+	// excluded markets with reasons. Carries planner_digest (the ranker lives in the planner dir).
+	POLY_MARKET_MAKER_RANK: "poly.market_maker.rank",
 	// Market-data facts (task.1791071064, `@cogni/poly-market-provider` POLYMARKET_BOOK_EVENTS and
 	// POLYMARKET_TOKEN_METADATA_EVENTS): the names repeat the package's values. One book `summary` per
 	// subscribed token per minute, `refused` the first time per interval a token enters a refusal
