@@ -488,11 +488,27 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         // Venue read first, OUTSIDE the tenant transaction (see the `mode`
         // param docs on `insertPendingOnDb`), unless the caller's executor
         // already fixed it (task.1791071082).
-        const { mode_override: modeOverride, ...pendingInput } = input;
+        const {
+          mode_override: modeOverride,
+          with_decision: withDecision,
+          ...pendingInput
+        } = input;
         const mode =
           modeOverride ?? (await deps.resolveExecutionMode(ctx.billing_account_id));
-        await scoped(async (tx) =>
-          insertPendingOnDb(
+        await scoped(async (tx) => {
+          // DECISION_IN_FIRST_INSERT: the decision row first, same transaction.
+          if (withDecision) {
+            await recordDecisionOnDb(
+              tx,
+              {
+                ...withDecision,
+                billing_account_id: ctx.billing_account_id,
+                created_by_user_id: ctx.created_by_user_id,
+              },
+              mode,
+            );
+          }
+          return insertPendingOnDb(
             tx,
             {
               ...pendingInput,
@@ -501,8 +517,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             },
 						mode,
 						true,
-					),
-        );
+					);
+        });
         noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
         return mode;
       },
@@ -526,7 +542,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           ) ?? sql`false`, true)),
       claimPending: async (input: TenantScopedInsertPendingInput) => {
         const insertStartedAt = performance.now();
-        const { mode_override: modeOverride, ...pendingInput } = input;
+        const {
+          mode_override: modeOverride,
+          with_decision: withDecision,
+          ...pendingInput
+        } = input;
+        if (withDecision) {
+          throw new Error("claimPending does not carry a decision row");
+        }
         const mode =
           modeOverride ?? (await deps.resolveExecutionMode(ctx.billing_account_id));
         const inserted = await scoped(async (tx) =>

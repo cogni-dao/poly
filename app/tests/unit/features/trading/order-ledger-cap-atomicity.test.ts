@@ -88,6 +88,11 @@ function recordingDb(reservedUsdc: string) {
               return [{ fillId: "fill-1" }];
             },
           }),
+          // A bare awaited insert (the decision row) records itself.
+          then: (resolve: (value: unknown) => void) => {
+            log.push({ tx: id, stmt: "DECISION_INSERT" });
+            resolve(undefined);
+          },
         }),
       }),
       transaction: async (fn: (inner: unknown) => Promise<unknown>) => {
@@ -229,5 +234,47 @@ describe("a fixed execution mode skips the per-write venue read (task.1791071082
 
     await expect(ledger.insertPending(input)).resolves.toBe("live");
     expect(resolved).toBe(1);
+  });
+});
+
+describe("a decision row can ride in the pending-row transaction (task.1791071082)", () => {
+  const decisionRow = {
+    target_id: "11111111-1111-4111-8111-111111111111",
+    fill_id: "session:decision:1",
+    outcome: "placed",
+    reason: "quoted",
+    intent: { market_id: MARKET },
+    receipt: null,
+    decided_at: new Date("2026-12-11T00:00:00.000Z"),
+  };
+
+  it("writes the decision row first, then lock → cap SUM → INSERT, in ONE transaction", async () => {
+    const { db, log } = recordingDb("0");
+    const { billing_account_id: _b, created_by_user_id: _u, ...input } =
+      pending(1);
+
+    await tenantLedger(db).insertPending({ ...input, with_decision: decisionRow });
+
+    expect(log.map((entry) => entry.stmt)).toEqual([
+      "BEGIN",
+      "SET_TENANT",
+      "DECISION_INSERT",
+      "LOCK",
+      "CAP_SUM",
+      "INSERT",
+      "COMMIT",
+    ]);
+    expect(new Set(log.map((entry) => entry.tx))).toEqual(new Set([1]));
+  });
+
+  it("rolls the decision row back with a refused pending row", async () => {
+    const { db, log } = recordingDb("4.5");
+    const { billing_account_id: _b, created_by_user_id: _u, ...input } =
+      pending(1);
+
+    await expect(
+      tenantLedger(db).insertPending({ ...input, with_decision: decisionRow })
+    ).rejects.toBeInstanceOf(PositionCapReachedError);
+    expect(log.map((entry) => entry.stmt).at(-1)).toBe("ROLLBACK");
   });
 });

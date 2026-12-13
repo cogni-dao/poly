@@ -17,11 +17,12 @@ import {
 } from "@cogni/poly-market-provider";
 import { describe, expect, it } from "vitest";
 
-import type {
-	MarketExposureRow,
-	OpenOrderRow,
-	OrderLedger,
-	TenantOrderLedger,
+import {
+	AlreadyRestingError,
+	type MarketExposureRow,
+	type OpenOrderRow,
+	type OrderLedger,
+	type TenantOrderLedger,
 } from "@/features/trading/order-ledger.types";
 import {
 	type QuoteDecision,
@@ -92,6 +93,8 @@ function harness(options: {
 	decisionFailAt?: readonly number[];
 	/** The session's fixed execution mode (MODE_FIXED_PER_SESSION). */
 	executionMode?: "live" | "paper";
+	/** insertPending finds the slot of these token ids occupied. */
+	restingTokens?: ReadonlySet<string>;
 	/** EAGER_CANCEL stale check. */
 	eagerCancel?: (input: QuoteEagerInput) => QuoteDecision | null;
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
@@ -141,8 +144,31 @@ function harness(options: {
 		insertPending: async (input: {
 			intent: OrderIntent;
 			mode_override?: string;
+			with_decision?: { reason: string | null; outcome: string };
 		}) => {
-			writeModes.push(`insert:${input.mode_override ?? "resolve"}`);
+			const row = input.with_decision;
+			writeModes.push(
+				`${row ? "insert+decision" : "insert"}:${input.mode_override ?? "resolve"}`,
+			);
+			if (row) {
+				// DECISION_IN_FIRST_INSERT: one transaction, decision row first.
+				options.hooks?.decision?.();
+				log.push(`decision:${row.reason}:${row.outcome}`);
+				clock += delays.decision;
+				decisionCalls += 1;
+				if (options.decisionFailAt?.includes(decisionCalls)) {
+					log.push("decision_failed");
+					throw new Error("statement timeout");
+				}
+			}
+			if (
+				options.restingTokens?.has(String(input.intent.attributes?.token_id))
+			) {
+				// The transaction rolls back, with any decision row it carried.
+				if (row) log.pop();
+				log.push(`resting:${input.intent.attributes?.token_id}`);
+				throw new AlreadyRestingError("billing-1", TARGET, MARKET);
+			}
 			clock += delays.insert;
 			options.hooks?.insert?.();
 			log.push(
@@ -547,9 +573,10 @@ describe("quote session", () => {
 		fixed.session.wake({ reason: "book_change", observedAtMs: fixed.now() });
 		await fixed.session.idle();
 		expect(fixed.writeModes).toEqual([
-			"decision:live",
+			// First quotes: the row rides in the first pending-row transaction.
+			"insert+decision:live",
 			"insert:live",
-			"insert:live",
+			// Re-quote: the row is written alongside the cancel.
 			"decision:live",
 			"insert:live",
 		]);
@@ -558,10 +585,7 @@ describe("quote session", () => {
 			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
 		});
 		await resolving.session.idle();
-		expect(resolving.writeModes).toEqual([
-			"decision:resolve",
-			"insert:resolve",
-		]);
+		expect(resolving.writeModes).toEqual(["insert+decision:resolve"]);
 	});
 
 	describe("eager cancel on the book frame (task.1791071082)", () => {
@@ -594,7 +618,10 @@ describe("quote session", () => {
 			const armed = { on: false, orderIds: ["ord-1"] };
 			const h = harness({
 				decide: () =>
-					decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
 				eagerCancel: eagerOf(armed),
 			});
 			await h.session.idle();
@@ -652,7 +679,9 @@ describe("quote session", () => {
 				"cancel:ord-1",
 			]);
 			expect(
-				h.lines.filter((row) => row.event === "poly.quote_session.cancel_timing"),
+				h.lines.filter(
+					(row) => row.event === "poly.quote_session.cancel_timing",
+				),
 			).toHaveLength(1);
 		});
 
@@ -660,7 +689,10 @@ describe("quote session", () => {
 			const armed = { on: false, orderIds: ["ord-1"] };
 			const h = harness({
 				decide: () =>
-					decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
 				eagerCancel: eagerOf(armed),
 				// Call 1 is the plan's row; call 2 is the eager row.
 				decisionFailAt: [2],
@@ -673,9 +705,9 @@ describe("quote session", () => {
 				h.lines.some((row) => row.phase === "eager_decision_write_failed"),
 			).toBe(true);
 			// Fail safe: the evaluation fails and withdraws every owned order.
-			expect(
-				h.lines.some((row) => row.phase === "evaluation_failed"),
-			).toBe(true);
+			expect(h.lines.some((row) => row.phase === "evaluation_failed")).toBe(
+				true,
+			);
 			const failSafe = h.log.indexOf("decision_failed");
 			expect(h.log.slice(failSafe)).toContain("cancel:ord-2");
 			expect(h.log.slice(failSafe)).toContain(
@@ -723,6 +755,47 @@ describe("quote session", () => {
 		});
 	});
 
+	describe("the decision row rides in the first pending-row transaction (task.1791071082)", () => {
+		it("an occupied first slot rolls its row back; the row is written alone before the other side places", async () => {
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+				restingTokens: new Set([A]),
+			});
+			await h.session.idle();
+			expect(h.log).toEqual([
+				"resting:1001",
+				"decision:quoted:placed",
+				"insert:1002@0.52",
+				"place:1002@0.52",
+				"ack:ord-1",
+			]);
+		});
+
+		it("a failed batched transaction places nothing and fails safe; the next evaluation writes the row and places", async () => {
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+				decisionFailAt: [1],
+			});
+			await h.session.idle();
+			expect(h.intents).toEqual([]);
+			expect(h.session.state()).toBe("blocked");
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log.filter((line) => line.startsWith("decision:"))).toHaveLength(
+				2,
+			);
+			expect(h.intents).toHaveLength(2);
+		});
+	});
+
 	it("samples latency from the book change to the resting ack", async () => {
 		const h = harness({
 			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
@@ -759,8 +832,10 @@ describe("quote session", () => {
 		expect(sample).toMatchObject({
 			stage_queue_ms: 0,
 			stage_decide_ms: 12,
-			stage_decision_write_ms: 30,
-			stage_insert_ms: 25,
+			// DECISION_IN_FIRST_INSERT: the row is part of the insert transaction.
+			stage_decision_write_ms: 0,
+			decision_batched: true,
+			stage_insert_ms: 30 + 25,
 			stage_venue_ms: 80,
 			stage_mark_ms: 15,
 			latency_ms: 12 + 30 + 25 + 80,
@@ -779,8 +854,14 @@ describe("quote session", () => {
 			(line) => line.event === "poly.quote_session.latency",
 		);
 		expect(samples).toHaveLength(2);
-		// Both inserts are issued before either venue call returns.
-		expect(h.log.slice(1, 3)).toEqual(["insert:1001@0.47", "insert:1002@0.52"]);
+		// The decision row rides in the first insert; the second side's insert
+		// waits for that commit, not for the first side's venue call.
+		expect(h.log[0]).toBe("decision:quoted:placed");
+		const firstAck = h.log.findIndex((line) => line.startsWith("ack:"));
+		expect(h.log.indexOf("insert:1001@0.47")).toBeLessThan(
+			h.log.indexOf("insert:1002@0.52"),
+		);
+		expect(h.log.indexOf("insert:1002@0.52")).toBeLessThan(firstAck);
 	});
 
 	it("coalesces wakes behind a running evaluation into one, keeping the earliest stamp", async () => {
@@ -1162,9 +1243,15 @@ describe("quote session", () => {
 				expect(stopped).toBeDefined();
 				await stopped;
 				expect(h.intents).toEqual([]);
-				expect(h.log.filter((line) => line.startsWith("insert:"))).toEqual([]);
-				// Stopped in decide: no decision row. Stopped in the decision write:
-				// only that in-flight row, and nothing after it.
+				// Stopped in decide: nothing written. Stopped in the decision write
+				// (it rides in the first pending-row transaction): that one row is
+				// retired unsent, and the other side never inserts.
+				expect(h.log.filter((line) => line.startsWith("insert:"))).toEqual(
+					port === "decision" ? ["insert:1001@0.47"] : [],
+				);
+				if (port === "decision") {
+					expect(h.log).toContain("error:quote_session_stopped_before_place");
+				}
 				expect(
 					h.log.filter((line) => line.startsWith("decision:")).length,
 				).toBe(decisionsBefore + (port === "decision" ? 1 : 0));

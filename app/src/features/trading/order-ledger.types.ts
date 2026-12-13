@@ -643,6 +643,13 @@ export type TenantScopedInsertPendingInput = Omit<
    * per-write venue read; omit to resolve from the account as before.
    */
   mode_override?: LedgerMode;
+  /**
+   * DECISION_IN_FIRST_INSERT (task.1791071082) — write this decision row (and
+   * its input snapshot) in the SAME tenant transaction, before the pending
+   * row. Both commit or neither does, so the decision still lands before the
+   * venue call and one transaction replaces two on the app connection.
+   */
+  with_decision?: Omit<TenantScopedRecordDecisionInput, "mode_override">;
 };
 
 /** Tenant-scoped variant of `RecordDecisionInput` (bug.5022). */

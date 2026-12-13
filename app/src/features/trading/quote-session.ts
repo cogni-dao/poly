@@ -20,7 +20,10 @@
  *     decision row alongside them; a `replace` cancel's `cancel_timing` line
  *     carries the decision's `correlation_id`.
  *   - DECISION_BEFORE_PLACE — a changed decision row lands before any
- *     placement of that evaluation; an unchanged plan writes no row.
+ *     placement of that evaluation; an unchanged plan writes no row. With no
+ *     cancels to overlap, the row rides in the first placement's pending-row
+ *     transaction (DECISION_IN_FIRST_INSERT): both commit before any venue
+ *     call, and the other side's insert waits for that commit.
  *   - EAGER_CANCEL (task.1791071082) — on a book frame, an injected pure stale
  *     check (the planner directory's `staleOwnedBids`, engine version 1 rule
  *     6) names owned bids the book made stale; their venue cancels leave at
@@ -83,6 +86,7 @@ import {
 	type OrderLedgerAlgorithmInputSnapshot,
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
+	type TenantScopedRecordDecisionInput,
 } from "./order-ledger.types";
 
 export type QuoteSessionState =
@@ -1058,6 +1062,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		snapshotPersisted: boolean;
 		/** Wakes coalesced into this evaluation's trigger (the queue holds one). */
 		coalescedWakes: number;
+		/** The decision row rode in the first pending-row transaction. */
+		decisionBatched: boolean;
+	}
+
+	/**
+	 * DECISION_IN_FIRST_INSERT — the first placement carries the decision row
+	 * and opens the gate once it committed (or was written alone); the other
+	 * placements wait on the gate before their own insert.
+	 */
+	interface DecisionBatch {
+		readonly carry: boolean;
+		readonly gate: Promise<void>;
+		readonly open: () => void;
+		readonly fail: (error: unknown) => void;
 	}
 
 	async function place(
@@ -1066,7 +1084,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		trigger: QuoteTrigger,
 		nowMs: number,
 		timing: EvaluationTiming,
+		batch: DecisionBatch | null = null,
 	): Promise<void> {
+		if (batch !== null && !batch.carry) {
+			await batch.gate;
+			// STOP_WINS — a stop while the first side's row committed places nothing here.
+			if (stopping) return;
+		}
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
 		const clientOrderId = clientOrderIdFor(
@@ -1093,7 +1117,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		};
 		// The snapshot row is content-addressed: when this evaluation's decision
 		// row already wrote it, orders skip the insert-and-verify round trip.
-		const carrySnapshot = !timing.snapshotPersisted;
+		const carryDecision = batch?.carry === true;
+		const carrySnapshot = !carryDecision && !timing.snapshotPersisted;
 		const insertStartMs = deps.now();
 		try {
 			await tenantLedger.insertPending({
@@ -1102,9 +1127,35 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				observed_at: new Date(nowMs),
 				intent,
 				...(carrySnapshot ? { input_snapshot: decision.inputSnapshot } : {}),
+				...(carryDecision
+					? { with_decision: decisionRow(decision, nowMs) }
+					: {}),
 				...modeOverride,
 			});
+			if (carryDecision) {
+				lastSignature = decision.signature;
+				timing.snapshotPersisted = true;
+				timing.decisionBatched = true;
+				logDecision(decision);
+				batch?.open();
+			}
 		} catch (error) {
+			if (carryDecision) {
+				// The transaction rolled back with its decision row. An occupied
+				// slot still leaves a decided plan: write the row alone before the
+				// other side may place. Any other error fails the evaluation.
+				if (error instanceof AlreadyRestingError) {
+					try {
+						await recordChangedRow(decision, nowMs, timing);
+						batch?.open();
+					} catch (writeError) {
+						batch?.fail(writeError);
+						throw writeError;
+					}
+				} else {
+					batch?.fail(error);
+				}
+			}
 			if (error instanceof AlreadyRestingError) {
 				resyncDue = true;
 				placeCooldown.set(
@@ -1214,6 +1265,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				stage_queue_ms: timing.queueMs,
 				stage_decide_ms: timing.decideMs,
 				stage_decision_write_ms: timing.decisionWriteMs,
+				decision_batched: timing.decisionBatched,
 				stage_cancel_ms: timing.cancelMs,
 				stage_insert_ms: sentAtMs - insertStartMs,
 				stage_venue_ms: venueAckMs - sentAtMs,
@@ -1386,13 +1438,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
-	async function recordDecision(
+	/** The decision row of `decision`; takes the next decision sequence number. */
+	function decisionRow(
 		decision: QuoteDecision,
 		nowMs: number,
-		kind: "plan" | "eager" = "plan",
-	): Promise<void> {
+	): Omit<TenantScopedRecordDecisionInput, "mode_override"> {
 		decisionSeq += 1;
-		await tenantLedger.recordDecision({
+		return {
 			target_id: deps.targetId,
 			fill_id: `${deps.sessionId}:decision:${decisionSeq}`,
 			outcome: decision.orders.length > 0 ? "placed" : "skipped",
@@ -1408,8 +1460,38 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			decided_at: new Date(nowMs),
 			lineage: decision.lineage,
 			input_snapshot: decision.inputSnapshot,
+		};
+	}
+
+	/** Write a changed plan's row alone and mark the plan recorded. */
+	async function recordChangedRow(
+		decision: QuoteDecision,
+		nowMs: number,
+		timing: EvaluationTiming,
+	): Promise<void> {
+		const writeStartMs = deps.now();
+		await recordDecision(decision, nowMs);
+		timing.decisionWriteMs = deps.now() - writeStartMs;
+		timing.snapshotPersisted = true;
+		lastSignature = decision.signature;
+	}
+
+	async function recordDecision(
+		decision: QuoteDecision,
+		nowMs: number,
+		kind: "plan" | "eager" = "plan",
+	): Promise<void> {
+		await tenantLedger.recordDecision({
+			...decisionRow(decision, nowMs),
 			...modeOverride,
 		});
+		logDecision(decision, kind);
+	}
+
+	function logDecision(
+		decision: QuoteDecision,
+		kind: "plan" | "eager" = "plan",
+	): void {
 		if (kind === "eager") {
 			log.info(
 				{
@@ -1462,6 +1544,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			cancelMs: 0,
 			snapshotPersisted: false,
 			coalescedWakes: mergedWakes,
+			decisionBatched: false,
 		};
 		// Re-place aged orders so a live session never reaches the sweep's age.
 		for (const order of [...owned]) {
@@ -1506,12 +1589,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// Placements still wait for the row (DECISION_BEFORE_PLACE).
 		const recordChanged = async (): Promise<void> => {
 			if (decision.signature === lastSignature) return;
-			const writeStartMs = deps.now();
-			await recordDecision(decision, nowMs);
-			timing.decisionWriteMs = deps.now() - writeStartMs;
-			timing.snapshotPersisted = true;
-			lastSignature = decision.signature;
+			await recordChangedRow(decision, nowMs, timing);
 		};
+		// DECISION_IN_FIRST_INSERT: with no cancel to overlap, a changed plan
+		// that will place rides in the first pending-row transaction.
+		let deferRow = false;
 		if (decision.status === "blocked") {
 			// FAIL_SAFE: every owned order is withdrawn; the cancels go first.
 			const [failed, written] = await Promise.all([
@@ -1567,6 +1649,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (written !== null) throw written.error;
 			const failed = settled.find((result) => result.status === "rejected");
 			if (failed && failed.status === "rejected") throw failed.reason;
+		} else if (
+			decision.signature !== lastSignature &&
+			decision.orders.length > 0
+		) {
+			deferRow = true;
 		} else {
 			await recordChanged();
 		}
@@ -1608,8 +1695,33 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			const coolingUntil = placeCooldown.get(`${order.tokenId}:${order.level}`);
 			return coolingUntil === undefined || nowMs >= coolingUntil;
 		});
+		if (deferRow && placements.length === 0) {
+			// Nothing to place after all: the changed plan's row is written alone.
+			await recordChanged();
+			if (stopping) return;
+		}
+		let gateOpen: () => void = () => {};
+		let gateFail: (error: unknown) => void = () => {};
+		const gate = new Promise<void>((resolve, reject) => {
+			gateOpen = resolve;
+			gateFail = reject;
+		});
+		// A failed gate is reported by the carrying placement; never unhandled.
+		gate.catch(() => {});
+		const batched = deferRow && placements.length > 0;
 		const placed = await Promise.allSettled(
-			placements.map((order) => place(order, decision, trigger, nowMs, timing)),
+			placements.map((order, index) =>
+				place(
+					order,
+					decision,
+					trigger,
+					nowMs,
+					timing,
+					batched
+						? { carry: index === 0, gate, open: gateOpen, fail: gateFail }
+						: null,
+				),
+			),
 		);
 		const placeFailure = placed.find((result) => result.status === "rejected");
 		if (placeFailure && placeFailure.status === "rejected") {
