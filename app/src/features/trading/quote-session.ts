@@ -34,7 +34,11 @@
  *     fails, the session fails safe (cancel-all + blocked). Placements stay
  *     queued, wait for every in-flight cancel, and re-plan when a frame cancel
  *     landed after their decide (CANCEL_EPOCH); one order is never cancelled
- *     twice.
+ *     twice. A frame cancel that fails or is refused is not retried by the
+ *     frame path for `cancelRetryMs` (CANCEL_RETRY_COOLDOWN), and a frame whose
+ *     plan equals the last frame row's writes no new row
+ *     (ONE_ROW_PER_FRAME_PLAN), so a venue outage cannot flood the venue or
+ *     the app connection.
  *   - CANCEL_THEN_REPLACE — every cancel of an evaluation resolves (venue
  *     cancel + ledger mark) before its first placement; a failed cancel stops
  *     the evaluation in `cancel_pending`.
@@ -233,6 +237,11 @@ export interface QuoteSessionDeps {
 	readonly resyncMs?: number;
 	/** After a failed placement, leave that side unquoted this long. Default 5 s. */
 	readonly placeRetryMs?: number;
+	/**
+	 * After a failed or refused frame cancel, the frame path leaves that order
+	 * alone this long (CANCEL_RETRY_COOLDOWN). Default 5 s.
+	 */
+	readonly cancelRetryMs?: number;
 	/** Keep an own fill in decision inputs this long. Default 2 min. */
 	readonly fillMemoryMs?: number;
 	readonly setInterval?: typeof globalThis.setInterval;
@@ -252,6 +261,7 @@ export const QUOTE_SESSION_DEFAULTS = Object.freeze({
 	orderRefreshMs: 5 * 60_000,
 	resyncMs: 15_000,
 	placeRetryMs: 5_000,
+	cancelRetryMs: 5_000,
 	/** Longer than the 15 s exposure refresh and the reconciler's 60 s tick. */
 	fillMemoryMs: 2 * 60_000,
 });
@@ -408,6 +418,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		deps.orderRefreshMs ?? QUOTE_SESSION_DEFAULTS.orderRefreshMs;
 	const resyncMs = deps.resyncMs ?? QUOTE_SESSION_DEFAULTS.resyncMs;
 	const placeRetryMs = deps.placeRetryMs ?? QUOTE_SESSION_DEFAULTS.placeRetryMs;
+	const cancelRetryMs =
+		deps.cancelRetryMs ?? QUOTE_SESSION_DEFAULTS.cancelRetryMs;
 	const fillMemoryMs = deps.fillMemoryMs ?? QUOTE_SESSION_DEFAULTS.fillMemoryMs;
 	/** Own fills by client order id (OWN_FILLS_IMMEDIATE). */
 	const fills = new Map<string, QuoteSessionFill>();
@@ -424,6 +436,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let cancelEpoch = 0;
 	/** Side key -> earliest retry time after a failed placement. */
 	const placeCooldown = new Map<string, number>();
+	/**
+	 * CANCEL_RETRY_COOLDOWN — order id -> earliest frame retry after a cancel
+	 * that failed or was refused while the order may still rest. Bounds venue
+	 * retries and frame rows during a venue outage or refusal loop.
+	 */
+	const cancelCooldown = new Map<string, number>();
+	/** The last frame decision row (written or in flight): one row per plan. */
+	let lastFrameRow: { signature: string; correlationId: string } | null = null;
 	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
 	const cancelInterval = deps.clearInterval ?? globalThis.clearInterval;
 
@@ -858,11 +878,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	): Promise<void> {
 		const running = inflightCancels.get(order.orderId);
 		if (running) return running;
-		const work = cancelAndSettle(order, reason, context).finally(() => {
-			if (inflightCancels.get(order.orderId) === work) {
-				inflightCancels.delete(order.orderId);
-			}
-		});
+		const work = cancelAndSettle(order, reason, context)
+			.then(
+				() => {
+					cancelCooldown.delete(order.orderId);
+				},
+				(error: unknown) => {
+					if (error instanceof CancelFailedError) {
+						cancelCooldown.set(order.orderId, deps.now() + cancelRetryMs);
+					}
+					throw error;
+				},
+			)
+			.finally(() => {
+				if (inflightCancels.get(order.orderId) === work) {
+					inflightCancels.delete(order.orderId);
+				}
+			});
 		inflightCancels.set(order.orderId, work);
 		return work;
 	}
@@ -879,11 +911,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 */
 	function runFrameCancels(trigger: QuoteTrigger): void {
 		if (!deps.frameCancels || stopping || needsSync) return;
+		const startMs = deps.now();
 		const candidates = owned.filter(
-			(order) => !inflightCancels.has(order.orderId),
+			(order) =>
+				!inflightCancels.has(order.orderId) &&
+				!((cancelCooldown.get(order.orderId) ?? 0) > startMs),
 		);
 		if (candidates.length === 0) return;
-		const startMs = deps.now();
 		frameSeq += 1;
 		let decision: QuoteDecision | null;
 		try {
@@ -920,8 +954,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		});
 		const sends: Promise<void>[] = [];
 		const named = new Set<string>();
+		// ONE_ROW_PER_FRAME_PLAN — a frame whose plan equals the last frame row's
+		// writes no new row; its cancels join that row's correlation id.
+		const reuseRow =
+			decision !== null &&
+			lastFrameRow !== null &&
+			lastFrameRow.signature === decision.signature
+				? lastFrameRow
+				: null;
 		if (decision !== null) {
-			const correlationId = decision.lineage.correlation_id;
+			const correlationId =
+				reuseRow?.correlationId ?? decision.lineage.correlation_id;
 			if (decision.status === "blocked") {
 				// FAIL_SAFE — a blocked plan withdraws every owned order.
 				for (const order of candidates) {
@@ -965,7 +1008,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// A queued plan decided before these cancels must re-plan (CANCEL_EPOCH).
 		cancelEpoch += 1;
 		const cancelled = Promise.allSettled(sends);
-		const frameDecision = decision !== null && named.size > 0 ? decision : null;
+		const frameDecision =
+			decision !== null && named.size > 0 && reuseRow === null
+				? decision
+				: null;
+		if (frameDecision !== null) {
+			lastFrameRow = {
+				signature: frameDecision.signature,
+				correlationId: frameDecision.lineage.correlation_id,
+			};
+		}
 		const written =
 			frameDecision === null
 				? Promise.resolve(null)
@@ -973,6 +1025,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const work = (async () => {
 			const [, writeFailure] = await Promise.all([cancelled, written]);
 			if (writeFailure === null || frameDecision === null) return;
+			if (
+				lastFrameRow?.correlationId === frameDecision.lineage.correlation_id
+			) {
+				lastFrameRow = null;
+			}
 			eagerFailure ??= writeFailure;
 			log.error(
 				{

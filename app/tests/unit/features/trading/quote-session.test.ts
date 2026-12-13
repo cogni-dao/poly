@@ -808,6 +808,54 @@ describe("quote session", () => {
 			).toBe(true);
 		});
 
+		it("CANCEL_RETRY_COOLDOWN: a cancel that keeps failing across frames sends at most one venue retry and one row per cooldown", async () => {
+			const armed = { on: false, orderIds: ["ord-1"] };
+			const stale = eagerOf(armed);
+			const h = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				// Same plan on every frame: one signature.
+				frameCancels: (input) => {
+					const plan = stale(input);
+					return plan === null ? null : { ...plan, signature: "frame-plan" };
+				},
+				failCancel: new Set(["ord-1"]),
+			});
+			await h.session.idle();
+			armed.on = true;
+			h.log.length = 0;
+			const frames = async (count: number) => {
+				for (let i = 0; i < count; i += 1) {
+					h.tick(100);
+					h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+					await h.session.idle();
+				}
+			};
+			await frames(10);
+			const attempts = () =>
+				h.log.filter((line) => line === "cancel_failed:ord-1").length;
+			const rows = () =>
+				h.log.filter((line) => line === "decision:stale_bid:skipped").length;
+			expect(attempts()).toBe(1);
+			expect(rows()).toBe(1);
+			expect(h.session.ownOrders().map((order) => order.orderId)).toEqual([
+				"ord-1",
+			]);
+			// After the cooldown: one retry, joined to the same row, no new row.
+			h.tick(5_000);
+			await frames(10);
+			expect(attempts()).toBe(2);
+			expect(rows()).toBe(1);
+			const lines = h.lines.filter(
+				(row) =>
+					row.event === "poly.quote_session.cancel_timing" &&
+					row.path === "eager",
+			);
+			expect(lines.map((row) => row.correlation_id)).toEqual([
+				"session-1:frame:1",
+				"session-1:frame:1",
+			]);
+		});
+
 		it("never cancels one order twice when the planner also names it", async () => {
 			const armed = { on: false, orderIds: ["ord-1"] };
 			let call = 0;
