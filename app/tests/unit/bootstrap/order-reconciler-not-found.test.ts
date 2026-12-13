@@ -15,6 +15,7 @@
 import type { OrderTradeFills } from "@cogni/poly-market-provider";
 import { describe, expect, it, vi } from "vitest";
 import {
+	MAX_NOT_FOUND_MARKET_READS_PER_TICK,
 	MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
 	type OrderReconcilerDeps,
 	runReconcileOnce,
@@ -308,6 +309,57 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		expect(h.updateStatus).toHaveBeenCalledTimes(
 			MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
 		);
+	});
+
+	it("open-market rows spend no resolution budget; closed-market rows behind them still resolve this tick", async () => {
+		const OPEN = `0x${"cd".repeat(32)}`;
+		const openRows = Array.from({ length: 124 }, (_, i) =>
+			row({
+				client_order_id: `open-${i}`,
+				attributes: { size_usdc: 1, condition_id: OPEN },
+			}),
+		);
+		const closedRows = Array.from({ length: 3 }, (_, i) =>
+			row({ client_order_id: `closed-${i}` }),
+		);
+		const h = harness([...openRows, ...closedRows]);
+		h.readMarketClosed.mockImplementation(async (c: string) => c !== OPEN);
+		await runReconcileOnce(h.deps);
+		// One market read per distinct condition, cached for every row.
+		expect(h.readMarketClosed).toHaveBeenCalledTimes(2);
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledTimes(3);
+		expect(h.updateStatus).toHaveBeenCalledTimes(3);
+		const resolutions = h.leaf.info.mock.calls
+			.map(([o]) => o as Record<string, unknown>)
+			.filter((o) => o.event === "poly.reconciler.not_found")
+			.map((o) => o.resolution);
+		expect(resolutions.filter((r) => r === "market_open")).toHaveLength(124);
+		expect(resolutions).not.toContain("budget_exhausted");
+	});
+
+	it("bounds distinct market-state reads per tick", async () => {
+		const rows = Array.from(
+			{ length: MAX_NOT_FOUND_MARKET_READS_PER_TICK + 2 },
+			(_, i) =>
+				row({
+					client_order_id: `m-${i}`,
+					attributes: {
+						size_usdc: 1,
+						condition_id: `0x${i.toString(16).padStart(64, "0")}`,
+					},
+				}),
+		);
+		const h = harness(rows, { closed: false });
+		await runReconcileOnce(h.deps);
+		expect(h.readMarketClosed).toHaveBeenCalledTimes(
+			MAX_NOT_FOUND_MARKET_READS_PER_TICK,
+		);
+		const resolutions = h.leaf.info.mock.calls
+			.map(([o]) => o as Record<string, unknown>)
+			.map((o) => o.resolution);
+		expect(
+			resolutions.filter((r) => r === "market_budget_exhausted"),
+		).toHaveLength(2);
 	});
 });
 

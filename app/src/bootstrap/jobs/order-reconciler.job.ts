@@ -36,7 +36,8 @@
  *     the reservation. Paper rows have no CLOB trade history: the paper
  *     sidecar's own order read answering not_found resolves them at their saved
  *     paper fill (`paper_order_receipt`). Bounded per tick
- *     (MAX_NOT_FOUND_RESOLUTIONS_PER_TICK).
+ *     (MAX_NOT_FOUND_RESOLUTIONS_PER_TICK for closed-market resolutions,
+ *     MAX_NOT_FOUND_MARKET_READS_PER_TICK for distinct market-state reads).
  *   - FAIR_RECOVERY — every attempted row rotates through a timestamp-only
  *     scheduling write, including no-ID, not_found and exception outcomes.
  *   - SYNCED_AT_WRITTEN_ON_EVERY_SYNC — `markSynced` is called for every row
@@ -103,8 +104,17 @@ export const ORDER_RECONCILER_METRICS = {
 } as const;
 
 const RECONCILE_POLL_MS = 60_000;
-/** bug.5135 — at most this many not_found trade-history resolutions per tick. */
+/**
+ * bug.5135 — at most this many not_found resolutions (trade-history read or
+ * paper resolution) per tick. Only rows on a closed market consume it.
+ */
 export const MAX_NOT_FOUND_RESOLUTIONS_PER_TICK = 20;
+/**
+ * bug.5135 — at most this many distinct market-state reads per tick for
+ * not_found rows. Cached per condition, so rows on a market already read this
+ * tick (open or closed) cost nothing; an open-market backlog clears in one tick.
+ */
+export const MAX_NOT_FOUND_MARKET_READS_PER_TICK = 100;
 /** Trades are read from before the ledger row's insert, to absorb clock skew. */
 const TRADE_READ_SLACK_SEC = 300;
 /** Attribution on the releasing write; the night read sums released USD by it. */
@@ -289,6 +299,7 @@ export async function runReconcileOnce(
 	// bug.5135 — per-tick caches and budget for not_found resolution.
 	const marketClosedByCondition = new Map<string, Promise<boolean | null>>();
 	let notFoundBudget = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
+	let marketReadBudget = MAX_NOT_FOUND_MARKET_READS_PER_TICK;
 	/**
 	 * poly-order-lifecycle rule 3: resolve a not_found order only on a market
 	 * that can no longer match it, from an exhaustive authenticated trade-history
@@ -303,6 +314,7 @@ export async function runReconcileOnce(
 		| "unsupported"
 		| "condition_unknown"
 		| "budget_exhausted"
+		| "market_budget_exhausted"
 		| "market_unreadable"
 		| "market_open"
 		| "trades_unreadable"
@@ -318,16 +330,19 @@ export async function runReconcileOnce(
 			return "unsupported";
 		const conditionId = rowConditionId(row);
 		if (!conditionId) return "condition_unknown";
-		if (notFoundBudget <= 0) return "budget_exhausted";
-		notFoundBudget--;
 		let closedRead = marketClosedByCondition.get(conditionId);
 		if (!closedRead) {
+			if (marketReadBudget <= 0) return "market_budget_exhausted";
+			marketReadBudget--;
 			closedRead = deps.readMarketClosed(conditionId).catch(() => null);
 			marketClosedByCondition.set(conditionId, closedRead);
 		}
 		const closed = await closedRead;
 		if (closed === null) return "market_unreadable";
 		if (!closed) return "market_open";
+		// Only a resolution attempt on a closed market spends the budget.
+		if (notFoundBudget <= 0) return "budget_exhausted";
+		notFoundBudget--;
 		if (paper) return resolvePaperNotFound(row, orderId, conditionId);
 		const createdAtMs = row.created_at.getTime();
 		let fills: OrderTradeFills;
