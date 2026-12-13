@@ -22,7 +22,11 @@
  * @public
  */
 
-import type { MetricCalculator, MetricSample } from "@cogni-dao/metrics";
+import {
+	type MetricCalculator,
+	type MetricSample,
+	parseStoredMetricSpec,
+} from "@cogni-dao/metrics";
 import { z } from "zod";
 import type {
 	MarketDeltaAggregateReader,
@@ -172,3 +176,101 @@ export function createMarketDeltaV2Calculator(deps: {
 
 /** The default faithful-market bound of @2, in percent; equals the capability default. */
 const MARKET_DELTA_THRESHOLD_PCT_V2 = 10;
+
+/** One (our wallet, target) pair a registered `poly.market-delta@2` definition reads. */
+export interface MarketDeltaDeclaredPair {
+	readonly ourWallet: string;
+	readonly targetWallet: string;
+	/** Ids of the definitions that declare this pair, sorted. */
+	readonly metricIds: readonly string[];
+}
+
+/**
+ * bug.5137 — the pairs the registered market-delta KPIs read, so the hourly writer refreshes
+ * exactly what they measure. Only `poly.market-delta@2` specs whose params pass the calculator's
+ * own schema count; any other spec is ignored. Pure.
+ */
+export function marketDeltaPairsFromDefinitions(
+	definitions: readonly {
+		readonly id: string;
+		readonly spec: { readonly calculatorId: string; readonly params: unknown };
+	}[],
+): MarketDeltaDeclaredPair[] {
+	const byKey = new Map<string, { ourWallet: string; targetWallet: string; ids: Set<string> }>();
+	for (const d of definitions) {
+		if (d.spec.calculatorId !== MARKET_DELTA_V2_CALCULATOR_ID) continue;
+		const parsed = MarketDeltaV2ParamsSchema.safeParse(d.spec.params);
+		if (!parsed.success) continue;
+		const key = `${parsed.data.wallet}|${parsed.data.target}`;
+		const entry = byKey.get(key) ?? {
+			ourWallet: parsed.data.wallet,
+			targetWallet: parsed.data.target,
+			ids: new Set<string>(),
+		};
+		entry.ids.add(d.id);
+		byKey.set(key, entry);
+	}
+	return [...byKey.values()]
+		.map((e) => ({
+			ourWallet: e.ourWallet,
+			targetWallet: e.targetWallet,
+			metricIds: [...e.ids].sort(),
+		}))
+		.sort((a, b) =>
+			`${a.ourWallet}|${a.targetWallet}`.localeCompare(`${b.ourWallet}|${b.targetWallet}`),
+		);
+}
+
+/** Rows read for declared pairs; more means the read is incomplete and refuses. */
+export const MARKET_DELTA_SPEC_ROW_CAP = 500;
+
+/** A failed declared-pairs read, with a stable reason code for the writer's log. */
+export class MarketDeltaDeclaredPairsError extends Error {
+	constructor(
+		readonly code:
+			| "metrics_unavailable"
+			| "metric_definitions_row_cap"
+			| "doltgres_error",
+	) {
+		super(code);
+		this.name = "MarketDeltaDeclaredPairsError";
+	}
+}
+
+/**
+ * bug.5137 — the declared pairs from ONE definitions-only read of the knowledge store: no metric
+ * view, observation or history read. An hourly Doltgres read on the writer's tick
+ * (poly-runtime-budgets rule 2: bounded, one statement). A row whose stored spec fails the
+ * package parser is skipped, as the metrics service skips it.
+ */
+export function createMarketDeltaDeclaredPairsReader(
+	sql: { unsafe(query: string): PromiseLike<readonly Record<string, unknown>[]> } | undefined,
+): () => Promise<MarketDeltaDeclaredPair[]> {
+	return async () => {
+		if (!sql) throw new MarketDeltaDeclaredPairsError("metrics_unavailable");
+		let rows: readonly Record<string, unknown>[];
+		try {
+			rows = await sql.unsafe(
+				`SELECT id, metric_spec FROM knowledge WHERE metric_spec IS NOT NULL AND status <> 'deprecated' ORDER BY id LIMIT ${MARKET_DELTA_SPEC_ROW_CAP + 1}`,
+			);
+		} catch {
+			throw new MarketDeltaDeclaredPairsError("doltgres_error");
+		}
+		if (rows.length > MARKET_DELTA_SPEC_ROW_CAP)
+			throw new MarketDeltaDeclaredPairsError("metric_definitions_row_cap");
+		const definitions: { id: string; spec: { calculatorId: string; params: unknown } }[] = [];
+		for (const row of rows) {
+			try {
+				const raw =
+					typeof row.metric_spec === "string"
+						? JSON.parse(row.metric_spec)
+						: row.metric_spec;
+				definitions.push({ id: String(row.id), spec: parseStoredMetricSpec(raw).spec });
+			} catch {
+				// Unparseable stored spec: the metrics service skips it too.
+			}
+		}
+		return marketDeltaPairsFromDefinitions(definitions);
+	};
+}
+

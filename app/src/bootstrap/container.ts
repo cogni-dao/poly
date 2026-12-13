@@ -2444,6 +2444,15 @@ function createContainer(): Container {
 					dataApiClient: new MarketDeltaDataApiClient(),
 					logger:
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					// bug.5137: refresh the pairs the registered market-delta KPIs read, whether
+					// or not they copy now. One definitions-only Doltgres read per hourly tick
+					// (no metric view, observation or history read); assigned later, read at tick time.
+					declaredPairs: async () => {
+						const { createMarketDeltaDeclaredPairsReader } = await import(
+							"@/bootstrap/capabilities/market-delta-calculator"
+						);
+						return createMarketDeltaDeclaredPairsReader(metricSpecSql)();
+					},
 				});
 				// task.5016 — leadership was lost while this boot was in flight.
 				if (epoch !== _jobsEpoch) {
@@ -3162,6 +3171,8 @@ function createContainer(): Container {
 
 	// KnowledgeCapability + EdoCapability for AI tools (require DOLTGRES_URL)
 	let goalMetrics: MetricService | undefined;
+	/** bug.5137: the knowledge Doltgres client, for the market-delta writer's spec read. */
+	let metricSpecSql: import("postgres").Sql | undefined;
 	let knowledgeCapability: KnowledgeCapability;
 	let edoCapability: EdoWriteCapability;
 	let knowledgeContributionService: ContributionService | undefined;
@@ -3256,6 +3267,7 @@ function createContainer(): Container {
 			sql: doltClient, writerSession: knowledgeWriter,
 		});
 		knowledgeStorePort = knowledgePort;
+		metricSpecSql = doltClient;
 		goalMetrics = createGoalMetrics({
 			knowledgeSql: doltClient,
 			observationsSql: serviceDb.$client,

@@ -112,6 +112,17 @@ Work items live in the Poly node hub (`https://poly.cognidao.org/api/v1/work/ite
 - Active poly items: `GET https://poly.cognidao.org/api/v1/work/items?node=poly&statuses=needs_implement,needs_design,in_review`
 - Specific item: `GET https://poly.cognidao.org/api/v1/work/items/{id}` (e.g. `task.5012`, `task.0322`, `bug.5012`, `spike.5024`)
 
+## Candidate-a usage (one lane, many proofs)
+
+Candidate-a (`https://poly-test.cognidao.org`) is the only pre-merge lane and the scarcest resource in a sprint. Rules learned 2026-12-13 (story.5036 sprint; hub: `market-making-roadmap` proof lane, `poly-local-dev`):
+
+- **One build at a time, 15–30 minutes each.** A flight takes about 6 minutes to activate after a ~13 minute image build (`PR Build` on the lane PR). Plan a queue of builds and give each one a proof window of 15–30 minutes, then move on. Nothing parks the lane for hours.
+- **Batch per window.** Put every change that is ready into the next lane build (`stack/*` branch + lane PR) instead of one flight per PR. Each PR is still validated at its own head before merge.
+- **Local first, lane second.** Prove the native trigger on the single local stack (`local-dev` skill) before a flight; the lane proves only what local cannot: Privy signing, the pod's DB pools, egress, Loki.
+- **Boot check before you fly.** A boot-crashing build strikes the lane for 24 hours. `pnpm typecheck` + the touched test files + a local boot are the floor.
+- **Read the lane, not the workflow.** `/version.buildSha` is the only ground truth; then read Loki for the feature's own event names in the proof window.
+- **Record the window.** Write the build SHA, window and the read on the owning work item before the next flight replaces the build.
+
 ## Anti-patterns that bite everywhere (regardless of specialty)
 
 - **Placing a test trade from a wallet you control and calling it "mirror validation."** The mirror copies the TARGET. If the target didn't trade, the mirror has nothing to copy. True of shared operator, true of your own per-tenant wallet, true of raw-PK test wallets.

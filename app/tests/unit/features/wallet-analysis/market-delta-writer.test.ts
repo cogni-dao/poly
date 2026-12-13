@@ -166,6 +166,23 @@ class FakeStore implements MarketDeltaStore {
 	listPairs() {
 		return this.call(() => this.pairs);
 	}
+	/** Unrevoked live connections by funder, for declared KPI pairs (bug.5137). */
+	connections: { billingAccountId: string; funder: string }[] = [];
+	resolveDeclaredPairs(
+		declared: readonly { ourWallet: string; targetWallet: string }[],
+	) {
+		return this.call(() =>
+			declared.flatMap((d) =>
+				this.connections
+					.filter((c) => c.funder === d.ourWallet)
+					.map((c) => ({
+						billingAccountId: c.billingAccountId,
+						ourWallet: d.ourWallet,
+						targetWallet: d.targetWallet,
+					})),
+			),
+		);
+	}
 	newestRunStartedAtMs() {
 		return this.call(() =>
 			this.runs.length
@@ -427,7 +444,11 @@ const logger = () => {
 	return { log: base as never, lines };
 };
 
-function setup() {
+function setup(
+	declaredPairs?: () => Promise<
+		readonly { ourWallet: string; targetWallet: string }[]
+	>,
+) {
 	const store = new FakeStore();
 	const dataApi = new FakeDataApi(store);
 	const gamma = new FakeGamma(store);
@@ -447,6 +468,7 @@ function setup() {
 			},
 			randomId: () => `00000000-0000-4000-8000-${String(++idCounter).padStart(12, "0")}`,
 			limits,
+			...(declaredPairs ? { declaredPairs } : {}),
 		});
 	return {
 		store,
@@ -1340,6 +1362,105 @@ describe("market-delta writer tick", () => {
 			expect(s.sleeps.filter((ms) => ms >= 1_000)).toHaveLength(3 * 2);
 			expect(result.wallets.every((w) => w.reason === "rate_limited")).toBe(true);
 			expect(s.store.rows.size).toBe(0);
+		});
+	});
+});
+
+describe("market-delta writer tracks the pairs the KPIs declare (bug.5137)", () => {
+	const pairsLine = (s: ReturnType<typeof setup>) =>
+		s.lines.find((l) => l.phase === "pairs");
+
+	it("refreshes a declared KPI pair that no longer copies, under its owner's account", async () => {
+		const s = setup(async () => [{ ourWallet: O, targetWallet: T }]);
+		s.store.pairs = [];
+		s.store.connections = [{ billingAccountId: "acct-flagship", funder: O }];
+		seedBooks(s);
+		const result = await s.tick();
+		expect(result.skipped).toBeNull();
+		expect(result.wallets.map((w) => w.wallet).sort()).toEqual([O, T].sort());
+		const rows = [...s.store.rows.values()];
+		expect(rows.length).toBeGreaterThan(0);
+		expect(rows.every((r) => r.billingAccountId === "acct-flagship")).toBe(true);
+		expect(pairsLine(s)).toMatchObject({
+			event: "poly.market_delta.refresh",
+			pairs: [`${O}|${T}:kpi_spec`],
+			copy_pairs: 0,
+			kpi_pairs: 1,
+			kpi_pairs_unresolved: [],
+		});
+	});
+
+	it("walks a pair that is both copied and declared once, under the copy tenant", async () => {
+		const s = setup(async () => [{ ourWallet: O, targetWallet: T }]);
+		s.store.connections = [{ billingAccountId: "acct-other", funder: O }];
+		seedBooks(s);
+		const result = await s.tick();
+		expect(result.wallets).toHaveLength(2);
+		expect(
+			[...s.store.rows.values()].every((r) => r.billingAccountId === "acct-1"),
+		).toBe(true);
+		expect(pairsLine(s)?.pairs).toEqual([`${O}|${T}:copy_target+kpi_spec`]);
+	});
+
+	it("logs a declared pair with no live connection as unresolved and keeps the copy pairs", async () => {
+		const other = `0x${"c".repeat(40)}`;
+		const s = setup(async () => [{ ourWallet: other, targetWallet: T }]);
+		seedBooks(s);
+		const result = await s.tick();
+		expect(result.wallets.map((w) => w.wallet).sort()).toEqual([O, T].sort());
+		expect(pairsLine(s)).toMatchObject({
+			pairs: [`${O}|${T}:copy_target`],
+			kpi_pairs_unresolved: [`${other}|${T}`],
+		});
+	});
+
+	it("an unreadable spec list never stops the copy pairs", async () => {
+		const s = setup(async () => {
+			throw new Error("metrics_unavailable");
+		});
+		seedBooks(s);
+		const result = await s.tick();
+		expect(result.wallets).toHaveLength(2);
+		expect(pairsLine(s)).toMatchObject({
+			pairs: [`${O}|${T}:copy_target`],
+			kpi_pairs_error: "declared_pairs_failed",
+		});
+	});
+
+	it("logs the reader's stable reason code", async () => {
+		const s = setup(async () => {
+			throw Object.assign(new Error("x"), { code: "doltgres_error" });
+		});
+		seedBooks(s);
+		await s.tick();
+		expect(pairsLine(s)).toMatchObject({ kpi_pairs_error: "doltgres_error" });
+	});
+
+	it("a spec read that never resolves times out and keeps the copy pairs; the tick finishes", async () => {
+		const s = setup(() => new Promise(() => undefined));
+		seedBooks(s);
+		const result = await s.tick({ declaredPairsTimeoutMs: 20 });
+		expect(result.skipped).toBeNull();
+		expect(result.wallets).toHaveLength(2);
+		expect(pairsLine(s)).toMatchObject({
+			pairs: [`${O}|${T}:copy_target`],
+			kpi_pairs_error: "declared_pairs_timeout",
+		});
+	});
+
+	it("skips and logs a declared wallet with two live owners instead of guessing one", async () => {
+		const s = setup(async () => [{ ourWallet: O, targetWallet: T }]);
+		s.store.pairs = [];
+		s.store.connections = [
+			{ billingAccountId: "acct-a", funder: O },
+			{ billingAccountId: "acct-b", funder: O },
+		];
+		seedBooks(s);
+		const result = await s.tick();
+		expect(result.skipped).toBe("no_pairs");
+		expect(pairsLine(s)).toMatchObject({
+			pairs: [],
+			kpi_pairs_ambiguous: [`${O}|${T}`],
 		});
 	});
 });

@@ -62,6 +62,13 @@ export interface MarketDeltaRefreshJobDeps {
 	intervalMs?: number;
 	firstTickDelayMs?: number;
 	tickLimitMs?: number;
+	/**
+	 * bug.5137 — the (our wallet, target) pairs the registered `poly.market-delta@2` KPIs read.
+	 * Refreshed beside the active copy pairs; every tick logs the tracked set (phase `pairs`).
+	 */
+	declaredPairs?: () => Promise<
+		readonly { ourWallet: string; targetWallet: string }[]
+	>;
 }
 
 /**
@@ -133,6 +140,9 @@ export function startMarketDeltaRefreshJob(
 			event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
 			phase: "job_start",
 			interval_ms: intervalMs,
+			pair_sources: deps.declaredPairs
+				? ["copy_target", "kpi_spec"]
+				: ["copy_target"],
 		},
 		"market-delta refresh job starting",
 	);
@@ -151,6 +161,7 @@ export function startMarketDeltaRefreshJob(
 				logger: deps.logger,
 				signal: controller.signal,
 				limits: { tickLimitMs },
+				...(deps.declaredPairs ? { declaredPairs: deps.declaredPairs } : {}),
 			});
 			if (result.skipped) {
 				log.info(
