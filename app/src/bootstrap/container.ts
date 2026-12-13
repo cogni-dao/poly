@@ -2409,6 +2409,30 @@ function createContainer(): Container {
 					dataApiClient: new MarketDeltaDataApiClient(),
 					logger:
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					// bug.5137: refresh the pairs the registered market-delta KPIs read, whether
+					// or not they copy now. Read at tick time (goalMetrics is assigned later).
+					declaredPairs: async () => {
+						const metrics = goalMetrics;
+						if (!metrics) throw new Error("metrics_unavailable");
+						const { marketDeltaPairsFromDefinitions } = await import(
+							"@/bootstrap/capabilities/market-delta-calculator"
+						);
+						const definitions: {
+							id: string;
+							spec: { calculatorId: string; params: unknown };
+						}[] = [];
+						let after: string | undefined;
+						for (let page = 0; page < 20; page++) {
+							const listed = await metrics.list(100, after);
+							for (const item of listed.items)
+								definitions.push(item.definition);
+							if (!listed.nextCursor) {
+								return marketDeltaPairsFromDefinitions(definitions);
+							}
+							after = listed.nextCursor;
+						}
+						throw new Error("metric_definitions_page_cap");
+					},
 				});
 				// task.5016 — leadership was lost while this boot was in flight.
 				if (epoch !== _jobsEpoch) {

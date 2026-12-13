@@ -13,6 +13,7 @@ import {
 	createMarketDeltaV2Calculator,
 	MARKET_DELTA_V2_CALCULATOR_ID,
 	MarketDeltaV2ParamsSchema,
+	marketDeltaPairsFromDefinitions,
 } from "@/bootstrap/capabilities/market-delta-calculator";
 import type {
 	MarketDeltaAggregateReader,
@@ -268,3 +269,52 @@ describe("poly.market-delta@2", () => {
 		expect(read).toHaveBeenCalledTimes(1);
 	});
 });
+
+describe("marketDeltaPairsFromDefinitions (bug.5137): the writer tracks what the KPIs read", () => {
+	const RN1 = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
+	const FLAGSHIP = "0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296";
+	const spec = (id: string, params: Record<string, unknown>, calculatorId = MARKET_DELTA_V2_CALCULATOR_ID) => ({
+		id,
+		spec: { calculatorId, params },
+	});
+	// The production flagship fidelity definitions as registered 2026-12-09.
+	const FLAGSHIP_SPECS = [
+		spec("flagship-delta-within10-7d", { days: 7, output: "within_threshold_share", target: RN1, wallet: FLAGSHIP, threshold_pct: 10 }),
+		spec("flagship-delta-within1-7d", { days: 7, output: "within_threshold_share", target: RN1, wallet: FLAGSHIP, threshold_pct: 1 }),
+		spec("flagship-delta-median-7d", { days: 7, output: "median_abs_gap", target: RN1, wallet: FLAGSHIP }),
+		spec("flagship-follow-rate-7d", { days: 7, output: "follow_rate", target: RN1, wallet: FLAGSHIP }),
+		spec("flagship-fees-7d", { days: 7, output: "fees_usdc", target: RN1, wallet: FLAGSHIP }),
+	];
+
+	it("pins the tracked pair to the registered flagship specs", () => {
+		expect(marketDeltaPairsFromDefinitions(FLAGSHIP_SPECS)).toEqual([
+			{
+				ourWallet: FLAGSHIP,
+				targetWallet: RN1,
+				metricIds: [
+					"flagship-delta-median-7d",
+					"flagship-delta-within1-7d",
+					"flagship-delta-within10-7d",
+					"flagship-fees-7d",
+					"flagship-follow-rate-7d",
+				],
+			},
+		]);
+	});
+
+	it("ignores other calculators and specs the calculator itself would refuse", () => {
+		const other = "0x8ca45685c5827f7acfdd890214180c4ea9d0bf58";
+		expect(
+			marketDeltaPairsFromDefinitions([
+				...FLAGSHIP_SPECS,
+				spec("flagship-pnl-7d", { days: 7, output: "net_pnl", wallet: FLAGSHIP }, "poly.wallet-pnl@1"),
+				spec("bad-checksum", { days: 7, output: "follow_rate", target: RN1, wallet: "0x8CA45685c5827f7acfdd890214180c4ea9d0bf58" }),
+				spec("second-pair", { days: 7, output: "follow_rate", target: RN1, wallet: other }),
+			]).map((p) => [p.ourWallet, p.targetWallet]),
+		).toEqual([
+			[FLAGSHIP, RN1],
+			[other, RN1],
+		]);
+	});
+});
+

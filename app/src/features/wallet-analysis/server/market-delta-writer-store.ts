@@ -220,6 +220,15 @@ export interface OutcomePayout {
 /** The store port of the writer. */
 export interface MarketDeltaStore {
 	listPairs(): Promise<readonly MarketDeltaPair[]>;
+	/**
+	 * bug.5137 — the owning tenant of each declared (our wallet, target) pair a registered KPI
+	 * reads: an unrevoked `privy_live` connection whose funder is that wallet. No copy, grant or
+	 * balance condition: a KPI measures its pair whether or not it is copying now. A wallet with
+	 * no such connection yields no pair.
+	 */
+	resolveDeclaredPairs(
+		declared: readonly { ourWallet: string; targetWallet: string }[],
+	): Promise<readonly MarketDeltaPair[]>;
 	/** Start time of the newest run of any wallet; null when there is none. */
 	newestRunStartedAtMs(): Promise<number | null>;
 	/** Write the run row before the walk: complete=false, reason `running`, no end time. */
@@ -771,6 +780,52 @@ export function createDrizzleMarketDeltaStore(deps: {
 					targetWallet,
 				});
 			}
+			return pairs;
+		},
+
+		async resolveDeclaredPairs(declared) {
+			const shaped = /^0x[0-9a-f]{40}$/;
+			const wanted = declared.filter(
+				(d) => shaped.test(d.ourWallet) && shaped.test(d.targetWallet),
+			);
+			const ours = [...new Set(wanted.map((d) => d.ourWallet))];
+			if (ours.length === 0) return [];
+			const rows = await inTx((tx) =>
+				tx
+					.select({
+						billingAccountId: polyWalletConnections.billingAccountId,
+						funder: polyWalletConnections.funderAddress,
+					})
+					.from(polyWalletConnections)
+					.where(
+						and(
+							eq(polyWalletConnections.kind, "privy_live"),
+							isNull(polyWalletConnections.revokedAt),
+							sql`lower(${polyWalletConnections.funderAddress}) IN (${sql.join(
+								ours.map((w) => sql`${w}`),
+								sql`, `,
+							)})`,
+						),
+					),
+			);
+			const accountsByWallet = new Map<string, string[]>();
+			for (const row of rows) {
+				const wallet = (row.funder ?? "").toLowerCase();
+				accountsByWallet.set(wallet, [
+					...(accountsByWallet.get(wallet) ?? []),
+					row.billingAccountId,
+				]);
+			}
+			const pairs: MarketDeltaPair[] = [];
+			for (const d of wanted)
+				for (const billingAccountId of [
+					...new Set(accountsByWallet.get(d.ourWallet) ?? []),
+				].sort())
+					pairs.push({
+						billingAccountId,
+						ourWallet: d.ourWallet,
+						targetWallet: d.targetWallet,
+					});
 			return pairs;
 		},
 

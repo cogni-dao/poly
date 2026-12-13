@@ -172,3 +172,47 @@ export function createMarketDeltaV2Calculator(deps: {
 
 /** The default faithful-market bound of @2, in percent; equals the capability default. */
 const MARKET_DELTA_THRESHOLD_PCT_V2 = 10;
+
+/** One (our wallet, target) pair a registered `poly.market-delta@2` definition reads. */
+export interface MarketDeltaDeclaredPair {
+	readonly ourWallet: string;
+	readonly targetWallet: string;
+	/** Ids of the definitions that declare this pair, sorted. */
+	readonly metricIds: readonly string[];
+}
+
+/**
+ * bug.5137 — the pairs the registered market-delta KPIs read, so the hourly writer refreshes
+ * exactly what they measure. Only `poly.market-delta@2` specs whose params pass the calculator's
+ * own schema count; any other spec is ignored. Pure.
+ */
+export function marketDeltaPairsFromDefinitions(
+	definitions: readonly {
+		readonly id: string;
+		readonly spec: { readonly calculatorId: string; readonly params: unknown };
+	}[],
+): MarketDeltaDeclaredPair[] {
+	const byKey = new Map<string, { ourWallet: string; targetWallet: string; ids: Set<string> }>();
+	for (const d of definitions) {
+		if (d.spec.calculatorId !== MARKET_DELTA_V2_CALCULATOR_ID) continue;
+		const parsed = MarketDeltaV2ParamsSchema.safeParse(d.spec.params);
+		if (!parsed.success) continue;
+		const key = `${parsed.data.wallet}|${parsed.data.target}`;
+		const entry = byKey.get(key) ?? {
+			ourWallet: parsed.data.wallet,
+			targetWallet: parsed.data.target,
+			ids: new Set<string>(),
+		};
+		entry.ids.add(d.id);
+		byKey.set(key, entry);
+	}
+	return [...byKey.values()]
+		.map((e) => ({
+			ourWallet: e.ourWallet,
+			targetWallet: e.targetWallet,
+			metricIds: [...e.ids].sort(),
+		}))
+		.sort((a, b) =>
+			`${a.ourWallet}|${a.targetWallet}`.localeCompare(`${b.ourWallet}|${b.targetWallet}`),
+		);
+}

@@ -260,6 +260,14 @@ export interface MarketDeltaWriterDeps {
 	signal?: AbortSignal | undefined;
 	limits?: Partial<MarketDeltaWriterLimits>;
 	randomId?: () => string;
+	/**
+	 * bug.5137 — the (our wallet, target) pairs the registered market-delta KPIs read. They are
+	 * refreshed beside the active copy pairs, whether or not they copy now. Absent or throwing →
+	 * copy pairs only, logged.
+	 */
+	declaredPairs?: () => Promise<
+		readonly { ourWallet: string; targetWallet: string }[]
+	>;
 }
 
 export interface WalletRefreshResult {
@@ -608,6 +616,71 @@ function eventsOf(
 	return events;
 }
 
+// ── the tracked pairs ────────────────────────────────────────────────────────
+
+/**
+ * bug.5137 — active copy pairs plus the pairs the registered KPIs declare, resolved to their
+ * owning tenant. Logs one `pairs` line naming every tracked pair and its source.
+ */
+async function trackedPairs(
+	deps: Pick<MarketDeltaWriterDeps, "store" | "declaredPairs">,
+	log: LoggerPort,
+): Promise<MarketDeltaPair[]> {
+	const copyPairs = await deps.store.listPairs();
+	let declared: readonly { ourWallet: string; targetWallet: string }[] = [];
+	let declaredError: string | null = null;
+	let resolved: readonly MarketDeltaPair[] = [];
+	if (deps.declaredPairs) {
+		try {
+			declared = (await deps.declaredPairs()).map((d) => ({
+				ourWallet: d.ourWallet.toLowerCase(),
+				targetWallet: d.targetWallet.toLowerCase(),
+			}));
+			resolved =
+				declared.length > 0
+					? await deps.store.resolveDeclaredPairs(declared)
+					: [];
+		} catch (err) {
+			declaredError = safeErrorDimensions(err).err_class ?? "error";
+			resolved = [];
+		}
+	}
+	const key = (p: { ourWallet: string; targetWallet: string }) =>
+		`${p.ourWallet}|${p.targetWallet}`;
+	const sources = new Map<string, Set<"copy_target" | "kpi_spec">>();
+	const pairs: MarketDeltaPair[] = [];
+	const seen = new Set<string>();
+	for (const [pair, source] of [
+		...copyPairs.map((p) => [p, "copy_target"] as const),
+		...resolved.map((p) => [p, "kpi_spec"] as const),
+	]) {
+		const k = key(pair);
+		sources.set(k, (sources.get(k) ?? new Set()).add(source));
+		// One pair per (ours, target), as listPairs: the copy pair's tenant wins.
+		if (seen.has(k)) continue;
+		seen.add(k);
+		pairs.push(pair);
+	}
+	const resolvedKeys = new Set(resolved.map(key));
+	log.info(
+		{
+			event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+			phase: "pairs",
+			pairs: [...sources.entries()]
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([k, s]) => `${k}:${[...s].sort().join("+")}`),
+			copy_pairs: copyPairs.length,
+			kpi_pairs: declared.length,
+			kpi_pairs_unresolved: declared
+				.filter((d) => !resolvedKeys.has(key(d)))
+				.map(key),
+			...(declaredError ? { kpi_pairs_error: declaredError } : {}),
+		},
+		"market-delta tracked pairs",
+	);
+	return pairs;
+}
+
 // ── the tick ─────────────────────────────────────────────────────────────────
 
 export async function runMarketDeltaRefreshTick(
@@ -631,7 +704,7 @@ export async function runMarketDeltaRefreshTick(
 	if (newest !== null && startedAtMs - newest < limits.minTickGapMs) {
 		return { skipped: "ran_recently", wallets: [], gammaCalls: 0 };
 	}
-	const pairs = await deps.store.listPairs();
+	const pairs = await trackedPairs(deps, log);
 	if (pairs.length === 0)
 		return { skipped: "no_pairs", wallets: [], gammaCalls: 0 };
 
