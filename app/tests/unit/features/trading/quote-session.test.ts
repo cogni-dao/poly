@@ -27,7 +27,7 @@ import {
 import {
 	type QuoteDecision,
 	type QuoteDecisionInput,
-	type QuoteEagerInput,
+	type QuoteFrameInput,
 	type QuoteOrderIntent,
 	startQuoteSession,
 	withSessionFills,
@@ -95,8 +95,8 @@ function harness(options: {
 	executionMode?: "live" | "paper";
 	/** insertPending finds the slot of these token ids occupied. */
 	restingTokens?: ReadonlySet<string>;
-	/** EAGER_CANCEL stale check. */
-	eagerCancel?: (input: QuoteEagerInput) => QuoteDecision | null;
+	/** FRAME_CANCELS per-frame planner. */
+	frameCancels?: (input: QuoteFrameInput) => QuoteDecision | null;
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
 	hooks?: {
 		decide?: () => void;
@@ -296,9 +296,9 @@ function harness(options: {
 		...(options.executionMode === undefined
 			? {}
 			: { executionMode: options.executionMode }),
-		...(options.eagerCancel === undefined
+		...(options.frameCancels === undefined
 			? {}
-			: { eagerCancel: options.eagerCancel }),
+			: { frameCancels: options.frameCancels }),
 		setInterval: (() => 0) as unknown as typeof globalThis.setInterval,
 		clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
 	});
@@ -588,10 +588,10 @@ describe("quote session", () => {
 		expect(resolving.writeModes).toEqual(["insert+decision:resolve"]);
 	});
 
-	describe("eager cancel on the book frame (task.1791071082)", () => {
+	describe("every cancel leaves on its frame (task.1791071082)", () => {
 		const eagerOf =
 			(armed: { on: boolean; orderIds: string[] }) =>
-			(input: QuoteEagerInput): QuoteDecision | null => {
+			(input: QuoteFrameInput): QuoteDecision | null => {
 				if (!armed.on) return null;
 				const stale = input.ownOrders.filter((order) =>
 					armed.orderIds.includes(order.orderId),
@@ -606,6 +606,7 @@ describe("quote session", () => {
 						orderId: order.orderId,
 						tokenId: order.tokenId,
 						reason: "stale_bid",
+						stale: true,
 					})),
 					lineage: {
 						...decision({ signature: "x" }).lineage,
@@ -622,7 +623,7 @@ describe("quote session", () => {
 						signature: "s1",
 						orders: [quote(A, 0.47), quote(B, 0.52)],
 					}),
-				eagerCancel: eagerOf(armed),
+				frameCancels: eagerOf(armed),
 			});
 			await h.session.idle();
 			armed.on = true;
@@ -640,7 +641,7 @@ describe("quote session", () => {
 			);
 			expect(line).toMatchObject({
 				cancel_reason: "quote_stale",
-				correlation_id: "session-1:eager:1",
+				correlation_id: "session-1:frame:1",
 				queue_ms: 0,
 				decision_write_ms: 0,
 				frame_to_ack_ms: 0,
@@ -655,6 +656,158 @@ describe("quote session", () => {
 			]);
 		});
 
+		const timingLines = (lines: Record<string, unknown>[]) =>
+			lines.filter((row) => row.event === "poly.quote_session.cancel_timing");
+		const twoSides = () =>
+			decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] });
+
+		it("a changed price that is not adverse is a `replace` cancel, sent in the wake", async () => {
+			let armed = false;
+			const h = harness({
+				decide: twoSides,
+				frameCancels: (input) =>
+					armed
+						? decision({
+								signature: "f",
+								cancellations: [
+									{ orderId: "ord-2", tokenId: B, reason: "replaced" },
+								],
+								lineage: {
+									...decision({ signature: "x" }).lineage,
+									correlation_id: input.correlationId,
+								},
+							})
+						: null,
+			});
+			await h.session.idle();
+			armed = true;
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			expect(h.log[0]).toBe("cancel:ord-2");
+			await h.session.idle();
+			expect(timingLines(h.lines)[0]).toMatchObject({
+				path: "replace",
+				cancel_reason: "quote_replaced",
+				queue_ms: 0,
+				correlation_id: "session-1:frame:1",
+			});
+		});
+
+		it("a blocked frame withdraws every owned order in the wake (`blocked`) and records its row", async () => {
+			let armed = false;
+			const h = harness({
+				decide: () =>
+					armed
+						? decision({
+								signature: "b",
+								status: "blocked",
+								reason: "stale_facts",
+								quoting: false,
+							})
+						: twoSides(),
+				frameCancels: (input) =>
+					armed
+						? decision({
+								signature: "b",
+								status: "blocked",
+								reason: "stale_facts",
+								quoting: false,
+								lineage: {
+									...decision({ signature: "x" }).lineage,
+									correlation_id: input.correlationId,
+								},
+							})
+						: null,
+			});
+			await h.session.idle();
+			armed = true;
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			expect(h.log.slice(0, 3)).toEqual([
+				"cancel:ord-1",
+				"cancel:ord-2",
+				"decision:stale_facts:skipped",
+			]);
+			await h.session.idle();
+			expect(timingLines(h.lines).map((row) => row.path)).toEqual([
+				"blocked",
+				"blocked",
+			]);
+			expect(h.session.ownOrders()).toEqual([]);
+		});
+
+		it("an aged quote's refresh cancel also leaves on the frame (`refresh`)", async () => {
+			const h = harness({ decide: twoSides, frameCancels: () => null });
+			await h.session.idle();
+			h.tick(5 * 60_000);
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			expect(h.log.slice(0, 2)).toEqual(["cancel:ord-1", "cancel:ord-2"]);
+			await h.session.idle();
+			expect(timingLines(h.lines).map((row) => row.path)).toEqual([
+				"refresh",
+				"refresh",
+			]);
+			expect(timingLines(h.lines)[0]?.frame_to_ack_ms).toBe(0);
+		});
+
+		it("CANCEL_EPOCH: a frame cancel during decide makes the queued plan re-plan, never re-place at the stale price", async () => {
+			const ref: { wake?: () => void } = {};
+			let stage = 0;
+			const h = harness({
+				decide: () => {
+					if (stage === 0)
+						return decision({ signature: "s1", orders: [quote(A, 0.47)] });
+					if (stage === 1) {
+						// Decided on the old book: keeps ord-1 and adds B at 0.52.
+						stage = 2;
+						ref.wake?.();
+						return decision({ signature: "s2", orders: [quote(B, 0.52)] });
+					}
+					// The re-plan sees the frame cancel: both sides at the new prices.
+					return decision({
+						signature: "s3",
+						orders: [quote(A, 0.46), quote(B, 0.51)],
+					});
+				},
+				frameCancels: (input) =>
+					stage === 2 &&
+					input.ownOrders.some((order) => order.orderId === "ord-1")
+						? decision({
+								signature: "f",
+								cancellations: [
+									{
+										orderId: "ord-1",
+										tokenId: A,
+										reason: "stale_bid",
+										stale: true,
+									},
+								],
+								lineage: {
+									...decision({ signature: "x" }).lineage,
+									correlation_id: input.correlationId,
+								},
+							})
+						: null,
+			});
+			ref.wake = () =>
+				h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			stage = 1;
+			h.log.length = 0;
+			h.session.wake({ reason: "resync", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log).toContain("cancel:ord-1");
+			expect(h.log).not.toContain("place:1002@0.52");
+			expect(h.log.filter((line) => line.startsWith("place:"))).toEqual([
+				"place:1001@0.46",
+				"place:1002@0.51",
+			]);
+			expect(
+				h.lines.some((row) => row.phase === "replan_after_frame_cancel"),
+			).toBe(true);
+		});
+
 		it("never cancels one order twice when the planner also names it", async () => {
 			const armed = { on: false, orderIds: ["ord-1"] };
 			let call = 0;
@@ -667,7 +820,7 @@ describe("quote session", () => {
 			];
 			const h = harness({
 				decide: () => plans[Math.min(call++, 1)] as QuoteDecision,
-				eagerCancel: eagerOf(armed),
+				frameCancels: eagerOf(armed),
 				delays: { cancelMark: 50 },
 			});
 			await h.session.idle();
@@ -693,7 +846,7 @@ describe("quote session", () => {
 						signature: "s1",
 						orders: [quote(A, 0.47), quote(B, 0.52)],
 					}),
-				eagerCancel: eagerOf(armed),
+				frameCancels: eagerOf(armed),
 				// Call 1 is the plan's row; call 2 is the eager row.
 				decisionFailAt: [2],
 			});
@@ -702,7 +855,7 @@ describe("quote session", () => {
 			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 			await h.session.idle();
 			expect(
-				h.lines.some((row) => row.phase === "eager_decision_write_failed"),
+				h.lines.some((row) => row.phase === "frame_decision_write_failed"),
 			).toBe(true);
 			// Fail safe: the evaluation fails and withdraws every owned order.
 			expect(h.lines.some((row) => row.phase === "evaluation_failed")).toBe(
@@ -724,7 +877,7 @@ describe("quote session", () => {
 			const armed = { on: false, orderIds: ["ord-1"] };
 			const h = harness({
 				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
-				eagerCancel: eagerOf(armed),
+				frameCancels: eagerOf(armed),
 				cancelOutcomes: {
 					"ord-1": { status: "not_canceled", reason: "matched" },
 				},

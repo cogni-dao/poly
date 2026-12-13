@@ -30,6 +30,7 @@ import {
 } from "@/features/copy-trade/market-maker/plan";
 import { staleOwnedBids } from "@/features/copy-trade/market-maker/stale-bids";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/copy-trade/market-maker-planner-digest";
+import { createMarketMakerRuntime } from "@/features/copy-trade/market-maker-runtime";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
 const A = "1001";
@@ -1232,5 +1233,101 @@ describe("eager stale check, engine version 1 rule 6 (task.1791071082)", () => {
 		const orders = [own("z", A, 0.47), own("a", A, 0.47)];
 		expect(check(crash, orders).map((c) => c.orderId)).toEqual(["a", "z"]);
 		expect(check(crash, orders)).toEqual(check(crash, [...orders].reverse()));
+	});
+});
+
+describe("per-frame cancels from the pure planner (task.1791071082)", () => {
+	const order = (orderId: string, tokenId: string, limitPrice: number) => ({
+		clientOrderId: `c-${orderId}`,
+		fillId: `f-${orderId}`,
+		orderId,
+		tokenId,
+		level: 0,
+		limitPrice,
+		shares: 5,
+		placedAtMs: NOW - 1_000,
+	});
+	function runtimeOn(tokens: { current: MarketMakerTokenFacts[] }) {
+		const base = input();
+		return createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "assignment-1",
+				billingAccountId: "billing-1",
+				createdByUserId: "user-1",
+				conditionId: CONDITION,
+				tokens: [
+					{ tokenId: A, outcome: "Lakers" },
+					{ tokenId: B, outcome: "Celtics" },
+				],
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			},
+			targetId: "7e0c3c2e-6a43-5f51-9d3a-0b8f3c1d2e4f",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: {
+				current: () => ({
+					conditionId: CONDITION,
+					tokens: tokens.current,
+					game: base.game,
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [],
+			now: () => NOW,
+		});
+	}
+	const frame = (ownOrders: ReturnType<typeof order>[]) => ({
+		nowMs: NOW,
+		correlationId: "session-1:frame:1",
+		trigger: { reason: "book_change", observedAtMs: NOW },
+		ownOrders,
+	});
+	const resting = [order("o-a", A, 0.47), order("o-b", B, 0.52)];
+
+	it("yields nothing while the resting quotes match the plan; no lineage is built", async () => {
+		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
+		const runtime = runtimeOn(tokens);
+		await runtime.decide({ ...frame([]), correlationId: "session-1:1" });
+		expect(runtime.frameCancels(frame(resting))).toBeNull();
+		expect(runtime.frameCancels(frame([]))).toBeNull();
+	});
+
+	it("an adverse move cancels the stale leg (`stale`) and re-prices the other (`replace`), with lineage", async () => {
+		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
+		const runtime = runtimeOn(tokens);
+		await runtime.decide({ ...frame([]), correlationId: "session-1:1" });
+		tokens.current = [
+			token(A, "Lakers", 0.46, 0.48),
+			token(B, "Celtics", 0.52, 0.54),
+		];
+		const decision = runtime.frameCancels(frame(resting));
+		expect(decision?.cancellations).toEqual([
+			{ orderId: "o-a", tokenId: A, reason: "replaced", stale: true },
+			{ orderId: "o-b", tokenId: B, reason: "replaced" },
+		]);
+		expect(decision?.lineage.correlation_id).toBe("session-1:frame:1");
+		expect(decision?.record).toMatchObject({
+			frame_cancel: true,
+			stale_order_ids: ["o-a"],
+		});
+	});
+
+	it("a stale book blocks: the session withdraws every owned order", async () => {
+		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
+		const runtime = runtimeOn(tokens);
+		await runtime.decide({ ...frame([]), correlationId: "session-1:1" });
+		const old = token(A, "Lakers", 0.47, 0.49);
+		tokens.current = [
+			{
+				...old,
+				book: {
+					...(old.book as NonNullable<typeof old.book>),
+					observedAtMs: NOW - 6_000,
+				},
+			},
+			token(B, "Celtics", 0.51, 0.53),
+		];
+		expect(runtime.frameCancels(frame(resting))?.status).toBe("blocked");
 	});
 });

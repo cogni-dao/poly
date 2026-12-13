@@ -24,13 +24,17 @@
  *     cancels to overlap, the row rides in the first placement's pending-row
  *     transaction (DECISION_IN_FIRST_INSERT): both commit before any venue
  *     call, and the other side's insert waits for that commit.
- *   - EAGER_CANCEL (task.1791071082) — on a book frame, an injected pure stale
- *     check (the planner directory's `staleOwnedBids`, engine version 1 rule
- *     6) names owned bids the book made stale; their venue cancels leave at
- *     once, ahead of the queued evaluation, and their own decision row
- *     (`eager`, joined by `correlation_id`) is written right after. If that
- *     row fails, the session fails safe (cancel-all + blocked). Placements
- *     wait for every in-flight cancel; one order is never cancelled twice.
+ *   - FRAME_CANCELS (task.1791071082) — on every feed frame (book, metadata or
+ *     game state) the injected pure planner runs synchronously on the latest
+ *     facts, and every cancel it yields leaves at once, never behind the queued
+ *     evaluation: `blocked` (a block or refusal withdraws every owned order),
+ *     `eager` (a rule-6 stale bid, `staleOwnedBids`), `replace` (any other
+ *     changed price or size), `refresh` (past the refresh age). The frame's
+ *     decision row (joined by `correlation_id`) is written right after; if it
+ *     fails, the session fails safe (cancel-all + blocked). Placements stay
+ *     queued, wait for every in-flight cancel, and re-plan when a frame cancel
+ *     landed after their decide (CANCEL_EPOCH); one order is never cancelled
+ *     twice.
  *   - CANCEL_THEN_REPLACE — every cancel of an evaluation resolves (venue
  *     cancel + ledger mark) before its first placement; a failed cancel stops
  *     the evaluation in `cancel_pending`.
@@ -140,15 +144,8 @@ export interface QuoteDecisionInput {
 	readonly ownFills?: readonly QuoteSessionFill[];
 }
 
-/** What the eager stale check reads (EAGER_CANCEL). */
-export interface QuoteEagerInput {
-	readonly nowMs: number;
-	/** Correlation id of the eager decision; its row and cancel lines carry it. */
-	readonly correlationId: string;
-	readonly trigger: QuoteTrigger;
-	/** Owned orders without a cancel in flight. */
-	readonly ownOrders: readonly QuoteSessionOrder[];
-}
+/** What the per-frame cancel check reads (FRAME_CANCELS): a decision input. */
+export type QuoteFrameInput = QuoteDecisionInput;
 
 export interface QuoteOrderIntent {
 	readonly tokenId: string;
@@ -163,6 +160,8 @@ export interface QuoteCancelDirective {
 	readonly orderId: string;
 	readonly tokenId: string;
 	readonly reason: string;
+	/** Rule 6 named it: fair moved within the bid's offset or through it (`eager`). */
+	readonly stale?: boolean;
 }
 
 export interface QuoteDecision {
@@ -220,11 +219,12 @@ export interface QuoteSessionDeps {
 	readonly executionMode?: LedgerMode;
 	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
 	/**
-	 * EAGER_CANCEL — synchronous, pure: the owned orders the latest book made
-	 * stale, as a decision with cancellations only (no orders), or null when
-	 * none is stale. Runs on every `book_change` wake. Absent = no eager path.
+	 * FRAME_CANCELS — synchronous, no I/O: the pure planner on the latest facts.
+	 * Returns a decision when it would cancel an owned order (cancellations,
+	 * `stale` on rule-6 bids, or `blocked`), else null. Runs on every feed
+	 * frame. Absent = cancels wait for the queued evaluation, as before.
 	 */
-	eagerCancel?(input: QuoteEagerInput): QuoteDecision | null;
+	frameCancels?(input: QuoteFrameInput): QuoteDecision | null;
 	readonly now: () => number;
 	readonly logger: LoggerPort;
 	/** Re-place an owned order older than this. Default 5 min (sweep skips < 10). */
@@ -312,8 +312,9 @@ export function withSessionFills(
 
 /**
  * Where a venue cancel came from (task.1791071079). `eager`, `replace` and
- * `blocked` cancel a quote the latest book frame made stale or unsafe; the
- * cancel-latency read takes its samples from those three.
+ * `blocked` cancel a quote the latest frame made stale, changed or unsafe;
+ * `refresh` re-places an aged quote. With FRAME_CANCELS all four leave on the
+ * frame itself.
  */
 export type QuoteCancelPath =
 	| "eager"
@@ -418,7 +419,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	const eagerWork = new Set<Promise<void>>();
 	/** EAGER_CANCEL: an eager decision row that failed; the drain fails safe. */
 	let eagerFailure: { readonly error: unknown } | null = null;
-	let eagerSeq = 0;
+	let frameSeq = 0;
+	/** Bumped when the frame path sends cancels; a change since decide re-plans. */
+	let cancelEpoch = 0;
 	/** Side key -> earliest retry time after a failed placement. */
 	const placeCooldown = new Map<string, number>();
 	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
@@ -865,73 +868,122 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	}
 
 	/**
-	 * EAGER_CANCEL — run the pure stale check on the latest book and cancel
-	 * what it names at once, then write its decision row (same correlation id).
-	 * Never places; never waits behind the serial drain.
+	 * FRAME_CANCELS — on every feed frame, run the injected pure planner on the
+	 * latest facts and send every cancel it yields at once, never behind the
+	 * serial drain: a block or refusal cancels every owned order (`blocked`),
+	 * a rule-6 stale bid is `eager`, any other changed price or size is
+	 * `replace`, and an order past the refresh age is `refresh`. The frame's
+	 * decision row (same `correlation_id`) is written right after; if it fails
+	 * the session fails safe. Never places: placements stay queued and re-plan
+	 * when this bumps `cancelEpoch` after their decide.
 	 */
-	function runEager(trigger: QuoteTrigger): void {
-		if (!deps.eagerCancel || stopping || needsSync) return;
+	function runFrameCancels(trigger: QuoteTrigger): void {
+		if (!deps.frameCancels || stopping || needsSync) return;
 		const candidates = owned.filter(
 			(order) => !inflightCancels.has(order.orderId),
 		);
 		if (candidates.length === 0) return;
 		const startMs = deps.now();
-		eagerSeq += 1;
+		frameSeq += 1;
 		let decision: QuoteDecision | null;
 		try {
-			decision = deps.eagerCancel({
+			decision = deps.frameCancels({
 				nowMs: startMs,
-				correlationId: `${deps.sessionId}:eager:${eagerSeq}`,
+				correlationId: `${deps.sessionId}:frame:${frameSeq}`,
 				trigger,
 				ownOrders: candidates,
+				ownFills: [...fills.values()],
 			});
 		} catch (error) {
 			log.warn(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "eager_check_failed",
+					phase: "frame_check_failed",
 					errorCode: errorCode(error),
 				},
-				"eager stale check failed; the queued evaluation decides",
+				"per-frame cancel check failed; the queued evaluation decides",
 			);
-			return;
+			decision = null;
 		}
-		if (decision === null) return;
-		const eagerDecision = decision;
-		const targets = eagerDecision.cancellations.flatMap((directive) => {
-			const order = candidates.find((row) => row.orderId === directive.orderId);
-			return order ? [order] : [];
-		});
-		if (targets.length === 0) return;
-		const context: CancelContext = {
-			path: "eager",
+		const decideMs = Math.max(0, deps.now() - startMs);
+		const queueMs = Math.max(0, startMs - trigger.observedAtMs);
+		const contextFor = (
+			path: QuoteCancelPath,
+			correlationId: string | null,
+		): CancelContext => ({
+			path,
 			trigger,
-			queueMs: Math.max(0, startMs - trigger.observedAtMs),
-			decideMs: Math.max(0, deps.now() - startMs),
+			queueMs,
+			decideMs,
 			decisionWriteMs: 0,
-			correlationId: eagerDecision.lineage.correlation_id,
-		};
-		// Cancels are dispatched first (synchronously); the row follows.
-		const cancelled = Promise.allSettled(
-			targets.map((order) => cancelOne(order, "quote_stale", context)),
-		);
-		const written = settledError(
-			recordDecision(eagerDecision, startMs, "eager"),
-		);
+			correlationId,
+		});
+		const sends: Promise<void>[] = [];
+		const named = new Set<string>();
+		if (decision !== null) {
+			const correlationId = decision.lineage.correlation_id;
+			if (decision.status === "blocked") {
+				// FAIL_SAFE — a blocked plan withdraws every owned order.
+				for (const order of candidates) {
+					named.add(order.orderId);
+					sends.push(
+						cancelOne(
+							order,
+							"quote_facts_blocked",
+							contextFor("blocked", correlationId),
+						),
+					);
+				}
+			} else {
+				for (const directive of decision.cancellations) {
+					const order = candidates.find(
+						(row) => row.orderId === directive.orderId,
+					);
+					if (!order || named.has(order.orderId)) continue;
+					named.add(order.orderId);
+					const stale = directive.stale === true;
+					sends.push(
+						cancelOne(
+							order,
+							stale ? "quote_stale" : "quote_replaced",
+							contextFor(stale ? "eager" : "replace", correlationId),
+						),
+					);
+				}
+			}
+		}
+		// Aged quotes are re-placed before the sweep's age, also without the queue.
+		for (const order of candidates) {
+			if (named.has(order.orderId)) continue;
+			if (startMs - order.placedAtMs < refreshMs) continue;
+			named.add(order.orderId);
+			sends.push(
+				cancelOne(order, "quote_replaced", contextFor("refresh", null)),
+			);
+		}
+		if (sends.length === 0) return;
+		// A queued plan decided before these cancels must re-plan (CANCEL_EPOCH).
+		cancelEpoch += 1;
+		const cancelled = Promise.allSettled(sends);
+		const frameDecision = decision !== null && named.size > 0 ? decision : null;
+		const written =
+			frameDecision === null
+				? Promise.resolve(null)
+				: settledError(recordDecision(frameDecision, startMs, "frame"));
 		const work = (async () => {
 			const [, writeFailure] = await Promise.all([cancelled, written]);
-			if (writeFailure === null) return;
+			if (writeFailure === null || frameDecision === null) return;
 			eagerFailure ??= writeFailure;
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "eager_decision_write_failed",
-					correlation_id: eagerDecision.lineage.correlation_id,
+					phase: "frame_decision_write_failed",
+					correlation_id: frameDecision.lineage.correlation_id,
 					errorCode: errorCode(writeFailure.error),
 				},
-				"eager cancel's decision row failed; the session fails safe",
+				"a frame cancel's decision row failed; the session fails safe",
 			);
-			wake({ reason: "eager_fail_safe", observedAtMs: deps.now() });
+			wake({ reason: "frame_fail_safe", observedAtMs: deps.now() });
 		})();
 		eagerWork.add(work);
 		void work.finally(() => eagerWork.delete(work));
@@ -1479,7 +1531,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function recordDecision(
 		decision: QuoteDecision,
 		nowMs: number,
-		kind: "plan" | "eager" = "plan",
+		kind: "plan" | "frame" = "plan",
 	): Promise<void> {
 		await tenantLedger.recordDecision({
 			...decisionRow(decision, nowMs),
@@ -1490,13 +1542,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	function logDecision(
 		decision: QuoteDecision,
-		kind: "plan" | "eager" = "plan",
+		kind: "plan" | "frame" = "plan",
 	): void {
-		if (kind === "eager") {
+		if (kind === "frame") {
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "eager_cancel",
+					phase: "frame_cancel",
 					reason: decision.reason,
 					detail: boundedDetail(decision.detail),
 					cancelled_orders: decision.cancellations.map(
@@ -1504,7 +1556,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					),
 					...decision.lineage,
 				},
-				"eager cancel recorded",
+				"frame cancel decision recorded",
 			);
 			return;
 		}
@@ -1566,6 +1618,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		throwEagerFailure();
 		evaluationSeq += 1;
 		const fillEpochAtDecide = fillEpoch;
+		const cancelEpochAtDecide = cancelEpoch;
 		const decideStartMs = deps.now();
 		const decision = await deps.decide({
 			nowMs,
@@ -1660,24 +1713,27 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// EAGER_CANCEL — placements wait for every eager cancel and its row.
 		await settleEager();
 		if (stopping) return;
-		if (fillEpoch !== fillEpochAtDecide) {
-			// OWN_FILLS_IMMEDIATE — this plan predates a fill a cancel just found;
-			// re-plan with it before placing. The re-plan keeps this trigger's
-			// stamp so its latency sample stays honest.
+		const fillMoved = fillEpoch !== fillEpochAtDecide;
+		if (fillMoved || cancelEpoch !== cancelEpochAtDecide) {
+			// OWN_FILLS_IMMEDIATE / CANCEL_EPOCH — this plan predates a fill a
+			// cancel found, or a frame cancel of an order it kept: placing it could
+			// re-place that order at the stale price. Re-plan first; the re-plan
+			// keeps this trigger's stamp so its latency sample stays honest.
+			const reason = fillMoved ? "own_fill" : "frame_cancel";
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "replan_after_fill",
+					phase: fillMoved ? "replan_after_fill" : "replan_after_frame_cancel",
 					skipped_placements: decision.orders.length,
 				},
-				"quote cancel found a fill; re-planning before any placement",
+				fillMoved
+					? "quote cancel found a fill; re-planning before any placement"
+					: "a frame cancel landed after this plan; re-planning before any placement",
 			);
 			if (pending === null || trigger.observedAtMs < pending.observedAtMs) {
-				pending = { reason: "own_fill", observedAtMs: trigger.observedAtMs };
+				pending = { reason, observedAtMs: trigger.observedAtMs };
 			}
-			setState(owned.length > 0 ? "resting" : "ready", {
-				reason: "own_fill",
-			});
+			setState(owned.length > 0 ? "resting" : "ready", { reason });
 			return;
 		}
 		const sides = new Set<string>();
@@ -1786,7 +1842,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				? { reason: trigger.reason, observedAtMs: trigger.observedAtMs }
 				: pending;
 		// EAGER_CANCEL — a stale bid's venue cancel leaves before the queue.
-		if (trigger.reason === "book_change") runEager(trigger);
+		if (trigger.reason === "book_change") runFrameCancels(trigger);
 		void drain();
 	}
 
