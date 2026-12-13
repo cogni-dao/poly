@@ -181,6 +181,8 @@ export interface MarketDeltaWriterLimits {
 	retentionBandDays: number;
 	/** A leg with no resolution row is released when its last trade is this many days old. */
 	unresolvedLegDays: number;
+	/** bug.5137: bound on reading and resolving the declared KPI pairs. */
+	declaredPairsTimeoutMs: number;
 	unresolvedBandDays: number;
 	/** A leg that a finished row names drops on absence only after this long, besides 3 runs. */
 	absentNamedLegMs: number;
@@ -223,6 +225,7 @@ export const DEFAULT_MARKET_DELTA_LIMITS: MarketDeltaWriterLimits = {
 	unreferencedLegGraceDays: 7,
 	retentionBandDays: 14,
 	unresolvedLegDays: 180,
+	declaredPairsTimeoutMs: 30_000,
 	unresolvedBandDays: 30,
 	absentNamedLegMs: DAY_MS,
 	disagreementSampleLimit: 20,
@@ -623,36 +626,60 @@ function eventsOf(
  * owning tenant. Logs one `pairs` line naming every tracked pair and its source.
  */
 async function trackedPairs(
-	deps: Pick<MarketDeltaWriterDeps, "store" | "declaredPairs">,
+	deps: Pick<MarketDeltaWriterDeps, "store" | "declaredPairs" | "signal">,
 	log: LoggerPort,
+	timeoutMs: number,
 ): Promise<MarketDeltaPair[]> {
 	const copyPairs = await deps.store.listPairs();
 	let declared: readonly { ourWallet: string; targetWallet: string }[] = [];
 	let declaredError: string | null = null;
 	let resolved: readonly MarketDeltaPair[] = [];
 	if (deps.declaredPairs) {
+		const declaredPairs = deps.declaredPairs;
 		try {
-			declared = (await deps.declaredPairs()).map((d) => ({
-				ourWallet: d.ourWallet.toLowerCase(),
-				targetWallet: d.targetWallet.toLowerCase(),
-			}));
-			resolved =
-				declared.length > 0
-					? await deps.store.resolveDeclaredPairs(declared)
-					: [];
+			// Bounded: a hanging spec or connection read must never hold the tick (and with it
+			// the job's `running` flag) open. Timeout or abort keeps the copy pairs.
+			const read = async () => {
+				const listed = (await declaredPairs()).map((d) => ({
+					ourWallet: d.ourWallet.toLowerCase(),
+					targetWallet: d.targetWallet.toLowerCase(),
+				}));
+				return {
+					listed,
+					resolved:
+						listed.length > 0
+							? await deps.store.resolveDeclaredPairs(listed)
+							: [],
+				};
+			};
+			const out = await boundedRead(read(), timeoutMs, deps.signal);
+			declared = out.listed;
+			resolved = out.resolved;
 		} catch (err) {
-			declaredError = safeErrorDimensions(err).err_class ?? "error";
+			declaredError = declaredPairsErrorCode(err);
+			declared = [];
 			resolved = [];
 		}
 	}
 	const key = (p: { ourWallet: string; targetWallet: string }) =>
 		`${p.ourWallet}|${p.targetWallet}`;
+	const copyKeys = new Set(copyPairs.map(key));
+	// A declared wallet with two live owners is ambiguous: saving under either is a guess.
+	const owners = new Map<string, Set<string>>();
+	for (const p of resolved)
+		owners.set(key(p), (owners.get(key(p)) ?? new Set()).add(p.billingAccountId));
+	const ambiguous = [...owners.entries()]
+		.filter(([k, accounts]) => accounts.size > 1 && !copyKeys.has(k))
+		.map(([k]) => k)
+		.sort();
 	const sources = new Map<string, Set<"copy_target" | "kpi_spec">>();
 	const pairs: MarketDeltaPair[] = [];
 	const seen = new Set<string>();
 	for (const [pair, source] of [
 		...copyPairs.map((p) => [p, "copy_target"] as const),
-		...resolved.map((p) => [p, "kpi_spec"] as const),
+		...resolved
+			.filter((p) => !ambiguous.includes(key(p)))
+			.map((p) => [p, "kpi_spec"] as const),
 	]) {
 		const k = key(pair);
 		sources.set(k, (sources.get(k) ?? new Set()).add(source));
@@ -674,11 +701,55 @@ async function trackedPairs(
 			kpi_pairs_unresolved: declared
 				.filter((d) => !resolvedKeys.has(key(d)))
 				.map(key),
+			kpi_pairs_ambiguous: ambiguous,
 			...(declaredError ? { kpi_pairs_error: declaredError } : {}),
 		},
 		"market-delta tracked pairs",
 	);
 	return pairs;
+}
+
+/** Stable reason code of a failed declared-pairs read; never free text. */
+function declaredPairsErrorCode(err: unknown): string {
+	const code = (err as { code?: unknown } | null)?.code;
+	return typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code)
+		? code
+		: "declared_pairs_failed";
+}
+
+class DeclaredPairsBoundError extends Error {
+	constructor(readonly code: "declared_pairs_timeout" | "tick_aborted") {
+		super(code);
+	}
+}
+
+/** Race a read against a timeout and the tick's abort signal. */
+async function boundedRead<T>(
+	read: Promise<T>,
+	timeoutMs: number,
+	signal: AbortSignal | undefined,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
+	try {
+		return await Promise.race([
+			read,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() => reject(new DeclaredPairsBoundError("declared_pairs_timeout")),
+					timeoutMs,
+				);
+				onAbort = () => reject(new DeclaredPairsBoundError("tick_aborted"));
+				if (signal?.aborted) onAbort();
+				else signal?.addEventListener("abort", onAbort, { once: true });
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
+		// The losing read may still settle later; observe it so it never rejects unhandled.
+		read.catch(() => undefined);
+	}
 }
 
 // ── the tick ─────────────────────────────────────────────────────────────────
@@ -704,7 +775,7 @@ export async function runMarketDeltaRefreshTick(
 	if (newest !== null && startedAtMs - newest < limits.minTickGapMs) {
 		return { skipped: "ran_recently", wallets: [], gammaCalls: 0 };
 	}
-	const pairs = await trackedPairs(deps, log);
+	const pairs = await trackedPairs(deps, log, limits.declaredPairsTimeoutMs);
 	if (pairs.length === 0)
 		return { skipped: "no_pairs", wallets: [], gammaCalls: 0 };
 

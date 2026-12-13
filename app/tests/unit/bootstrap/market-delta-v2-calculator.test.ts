@@ -13,6 +13,8 @@ import {
 	createMarketDeltaV2Calculator,
 	MARKET_DELTA_V2_CALCULATOR_ID,
 	MarketDeltaV2ParamsSchema,
+	createMarketDeltaDeclaredPairsReader,
+	MARKET_DELTA_SPEC_ROW_CAP,
 	marketDeltaPairsFromDefinitions,
 } from "@/bootstrap/capabilities/market-delta-calculator";
 import type {
@@ -315,6 +317,52 @@ describe("marketDeltaPairsFromDefinitions (bug.5137): the writer tracks what the
 			[FLAGSHIP, RN1],
 			[other, RN1],
 		]);
+	});
+});
+
+describe("createMarketDeltaDeclaredPairsReader (bug.5137): one definitions-only read", () => {
+	const RN1 = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
+	const FLAGSHIP = "0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296";
+	const stored = (params: Record<string, unknown>, calculatorId = MARKET_DELTA_V2_CALCULATOR_ID) => ({
+		calculatorId,
+		params,
+		cadenceSeconds: 3600,
+		maxAgeSeconds: 7200,
+	});
+
+	it("reads id and metric_spec only, once, and returns the declared pairs", async () => {
+		const unsafe = vi.fn(async () => [
+			{ id: "flagship-follow-rate-7d", metric_spec: JSON.stringify(stored({ days: 7, output: "follow_rate", target: RN1, wallet: FLAGSHIP })) },
+			{ id: "flagship-delta-median-7d", metric_spec: stored({ days: 7, output: "median_abs_gap", target: RN1, wallet: FLAGSHIP }) },
+			{ id: "flagship-pnl-7d", metric_spec: stored({ days: 7, output: "net_pnl", wallet: FLAGSHIP }, "poly.wallet-pnl@1") },
+			{ id: "broken", metric_spec: "{not json" },
+		]);
+		const pairs = await createMarketDeltaDeclaredPairsReader({ unsafe })();
+		expect(unsafe).toHaveBeenCalledOnce();
+		expect(String((unsafe.mock.calls[0] as unknown[])[0])).toMatch(
+			/^SELECT id, metric_spec FROM knowledge WHERE metric_spec IS NOT NULL AND status <> 'deprecated'/,
+		);
+		expect(pairs).toEqual([
+			{
+				ourWallet: FLAGSHIP,
+				targetWallet: RN1,
+				metricIds: ["flagship-delta-median-7d", "flagship-follow-rate-7d"],
+			},
+		]);
+	});
+
+	it.each([
+		["no knowledge store", undefined, "metrics_unavailable"],
+		["a failed read", { unsafe: async () => { throw new Error("conn"); } }, "doltgres_error"],
+		[
+			"more rows than the cap",
+			{ unsafe: async () => Array.from({ length: MARKET_DELTA_SPEC_ROW_CAP + 1 }, (_, i) => ({ id: `m${i}`, metric_spec: {} })) },
+			"metric_definitions_row_cap",
+		],
+	] as const)("refuses %s with a stable code", async (_case, sql, code) => {
+		await expect(
+			createMarketDeltaDeclaredPairsReader(sql as never)(),
+		).rejects.toMatchObject({ code });
 	});
 });
 

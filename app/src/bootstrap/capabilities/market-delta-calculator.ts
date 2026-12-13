@@ -22,7 +22,11 @@
  * @public
  */
 
-import type { MetricCalculator, MetricSample } from "@cogni-dao/metrics";
+import {
+	type MetricCalculator,
+	type MetricSample,
+	parseStoredMetricSpec,
+} from "@cogni-dao/metrics";
 import { z } from "zod";
 import type {
 	MarketDeltaAggregateReader,
@@ -216,3 +220,57 @@ export function marketDeltaPairsFromDefinitions(
 			`${a.ourWallet}|${a.targetWallet}`.localeCompare(`${b.ourWallet}|${b.targetWallet}`),
 		);
 }
+
+/** Rows read for declared pairs; more means the read is incomplete and refuses. */
+export const MARKET_DELTA_SPEC_ROW_CAP = 500;
+
+/** A failed declared-pairs read, with a stable reason code for the writer's log. */
+export class MarketDeltaDeclaredPairsError extends Error {
+	constructor(
+		readonly code:
+			| "metrics_unavailable"
+			| "metric_definitions_row_cap"
+			| "doltgres_error",
+	) {
+		super(code);
+		this.name = "MarketDeltaDeclaredPairsError";
+	}
+}
+
+/**
+ * bug.5137 — the declared pairs from ONE definitions-only read of the knowledge store: no metric
+ * view, observation or history read. An hourly Doltgres read on the writer's tick
+ * (poly-runtime-budgets rule 2: bounded, one statement). A row whose stored spec fails the
+ * package parser is skipped, as the metrics service skips it.
+ */
+export function createMarketDeltaDeclaredPairsReader(
+	sql: { unsafe(query: string): PromiseLike<readonly Record<string, unknown>[]> } | undefined,
+): () => Promise<MarketDeltaDeclaredPair[]> {
+	return async () => {
+		if (!sql) throw new MarketDeltaDeclaredPairsError("metrics_unavailable");
+		let rows: readonly Record<string, unknown>[];
+		try {
+			rows = await sql.unsafe(
+				`SELECT id, metric_spec FROM knowledge WHERE metric_spec IS NOT NULL AND status <> 'deprecated' ORDER BY id LIMIT ${MARKET_DELTA_SPEC_ROW_CAP + 1}`,
+			);
+		} catch {
+			throw new MarketDeltaDeclaredPairsError("doltgres_error");
+		}
+		if (rows.length > MARKET_DELTA_SPEC_ROW_CAP)
+			throw new MarketDeltaDeclaredPairsError("metric_definitions_row_cap");
+		const definitions: { id: string; spec: { calculatorId: string; params: unknown } }[] = [];
+		for (const row of rows) {
+			try {
+				const raw =
+					typeof row.metric_spec === "string"
+						? JSON.parse(row.metric_spec)
+						: row.metric_spec;
+				definitions.push({ id: String(row.id), spec: parseStoredMetricSpec(raw).spec });
+			} catch {
+				// Unparseable stored spec: the metrics service skips it too.
+			}
+		}
+		return marketDeltaPairsFromDefinitions(definitions);
+	};
+}
+
