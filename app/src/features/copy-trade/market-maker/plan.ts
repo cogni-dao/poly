@@ -45,6 +45,15 @@
 
 export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
 
+/**
+ * The venue's minimum order value, USD, on every leg (candidate-a F4,
+ * 2026-12-13: 9 of 26 placements refused "invalid amount for a marketable BUY
+ * order ($0.3), min size: $1" — 5 shares at a 0.06 bid). Rule 4 raises the
+ * common size to at least ceil(1 / bid) shares on each leg; a venue that
+ * states a higher minimum (`minOrderUsdc`) raises it further.
+ */
+export const MARKET_MAKER_VENUE_MIN_ORDER_USDC = 1;
+
 /** Engine §Inputs: a fact older than this blocks the plan. */
 export const MARKET_MAKER_STALE_AFTER_MS = Object.freeze({
 	book: 5_000,
@@ -700,18 +709,17 @@ export function planTwoSidedQuotes(
 	}
 
 	// Rule 4 — one common size for both sides: the largest of `sizeShares` and
-	// each side's floor (its minimum shares, and the venue minimum order value
-	// over its bid where the venue sets one), rounded up to whole shares. Equal
-	// sizes keep every fill pairable; `market_cap` below bounds the cost.
+	// each side's floor (its minimum shares, and the minimum order value over
+	// its bid: at least the venue's $1, more where the metadata states more),
+	// rounded up to whole shares. Equal sizes keep every fill pairable;
+	// `market_cap` below refuses a floor-raised pair that, with what is held,
+	// costs more than `marketCapUsd`.
 	const priceA = fromTicks(bidATicks, scale);
 	const priceB = fromTicks(bidBTicks, scale);
+	const minOrderUsdc = (meta: MarketMakerTokenMetadata) =>
+		Math.max(MARKET_MAKER_VENUE_MIN_ORDER_USDC, meta.minOrderUsdc ?? 0);
 	const floorShares = (meta: MarketMakerTokenMetadata, price: number) =>
-		Math.max(
-			meta.minOrderShares,
-			meta.minOrderUsdc !== null && meta.minOrderUsdc > 0
-				? meta.minOrderUsdc / price
-				: 0,
-		);
+		Math.max(meta.minOrderShares, minOrderUsdc(meta) / price);
 	const size = Math.ceil(
 		Math.max(
 			config.sizeShares,
@@ -726,7 +734,7 @@ export function planTwoSidedQuotes(
 		if (size < meta.minOrderShares - EPS) {
 			return refuse(input, "below_floor", "min_order_shares", priced);
 		}
-		if (size * price < (meta.minOrderUsdc ?? 0) - EPS) {
+		if (size * price < minOrderUsdc(meta) - EPS) {
 			return refuse(input, "below_floor", "min_order_usdc", priced);
 		}
 	}
