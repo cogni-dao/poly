@@ -14,7 +14,7 @@
  *   - CAP_IS_PER_TOKEN_ID (bug.5004) — `cumulativeIntentForMarketToken` and the atomic SELECT inside `insertPending` both filter by `attributes->>'token_id'`. YES + NO outcome tokens of the same conditionId have independent budgets. The advisory lock key includes token_id so concurrent placements on different tokens do not serialize unnecessarily.
  *   - TENANT_FILTER_IN_EVERY_SNAPSHOT_QUERY (bug.5022) — all four `snapshotState` reads (spend, rate, COID dedup, position aggregates) filter on both `targetId` AND `billingAccountId`. Pre-bug.5022 the billing_account_id arg was accepted but ignored, causing cross-tenant `position_aggregates` pollution under shared targets.
  *   - DEDUP_WINDOW_IS_BOUNDED (bug.5023) — the COID/fill_id dedup query is bounded to fills `created_at >= now() - SNAPSHOT_DEDUP_WINDOW_DAYS` AND `LIMIT SNAPSHOT_DEDUP_ROW_CAP` rows ordered by `created_at DESC`. Older COIDs/fill_ids that escape the window are caught by the PK `(target_id, fill_id)` ON CONFLICT DO NOTHING backstop in `insertPending` — collisions become silent no-ops, never duplicate placements. Pre-bug.5023 the dedup query was unbounded, returning every fill the tenant had ever placed on this target and gunking the Node event loop on every chain event.
- *   - FORTENANT_RUNS_UNDER_RLS (bug.5022) — every method on the `TenantOrderLedger` returned by `OrderLedger.forTenant(ctx)` — both reads (`snapshotState`, `cumulativeIntentForMarketToken`, `hasOpenForMarket`, `findOpenForMarket`) AND writes (`insertPending`, `recordDecision`) — runs inside `withTenantScope(appDb, ctx.created_by_user_id, ...)`. Postgres RLS on `poly_copy_trade_{fills,decisions}` is the runtime backstop: even if a query forgets the explicit `billingAccountId` filter, the DB strips rows owned by another user. The `insertPending` advisory_xact_lock holds for the lifetime of the outer withTenantScope tx (the inner `db.transaction(...)` becomes a SAVEPOINT) — same atomicity as the legacy root path.
+ *   - FORTENANT_RUNS_UNDER_RLS (bug.5022) — every method on the `TenantOrderLedger` returned by `OrderLedger.forTenant(ctx)` — both reads (`snapshotState`, `cumulativeIntentForMarketToken`, `hasOpenForMarket`, `findOpenForMarket`) AND writes (`insertPending`, `recordDecision`) — runs inside `withTenantScope(appDb, ctx.created_by_user_id, ...)`. Postgres RLS on `poly_copy_trade_{fills,decisions}` is the runtime backstop: even if a query forgets the explicit `billingAccountId` filter, the DB strips rows owned by another user. The `insertPending` advisory_xact_lock holds for the lifetime of the outer withTenantScope tx (the inner `db.transaction(...)` becomes a SAVEPOINT) — same atomicity as the legacy root path. AMENDED for ONE family (task.1791071088, maker-ledger-lane decision 2): the self-managed quote family (`SELF_MANAGED_QUOTE_ALGORITHM_ID`) writes its pending rows through root `insertQuotePending` and its decision rows and input snapshots through root `writeDecisionBatch`, on the trading pool (service role) with the explicit tenant of its own quote session; `insertQuotePending` refuses every other family. RLS stays on every request path and every other writer.
  *   - MODE_STAMPED_FROM_ACCOUNT — `poly_copy_trade_{fills,decisions}.mode` is resolved per write from the WRITING ROW'S OWN billing account (`deps.resolveExecutionMode` → `poly_wallet_connections.kind`), never from a process-wide env read at construction. Two accounts writing through one ledger instance get different labels, and an account whose venue cannot be resolved fails the write instead of landing a guessed label. The resolution happens BEFORE any transaction is opened (see the `mode` param on `insertPendingOnDb`) so the venue read never sits inside the RLS critical section. A caller whose executor is bound to one venue for its lifetime (the quote session, task.1791071082) passes that venue as `mode_override` on `insertPending`/`claimPending`/`recordDecision`, so the stamp is the venue the order actually went to and no per-write read runs. Pair invariant: `VENUE_RESOLVED_FROM_ACCOUNT` (poly-trade-executor.ts) consumes the same resolver, so dispatch and audit cannot disagree.
  *   - SYNCED_AT_WRITTEN_ON_EVERY_SYNC — `markSynced` sets `synced_at = now()` for every row for which the reconciler received a typed CLOB response (found OR not_found). Rows never checked show `synced_at IS NULL`. (task.0328 CP3)
  *   - REALIZED_COLUMNS_WRITTEN (bug.5018) — `markOrderId` and `updateStatus` write `price` / `shares` / `fees_usdc` directly into first-class columns (NOT JSONB) when the receipt carries them. Fields are skipped (column left NULL) when the upstream did not surface a realized value — distinct from "wrote 0". JSONB `attributes` carries only adapter-specific metadata (rawStatus, transactionsHashes, sidecar diagnostics) — no double-write.
@@ -61,6 +61,7 @@ import {
 import {
   type AlgorithmExposureRow,
   AlreadyRestingError,
+  type DecisionBatchRow,
   type InsertPendingInput,
   type LedgerCancelReason,
   type LedgerMode,
@@ -74,12 +75,13 @@ import {
   type MarkPositionClosedByAssetInput,
   type MarkPositionLifecycleByAssetInput,
   type MarkPositionLifecycleByConditionIdInput,
-	type NonExecutionProof,
+  type NonExecutionProof,
   type OpenOrderRow,
   type OrderLedger,
   type OrderLedgerAlgorithmInputSnapshot,
   PositionCapReachedError,
   type PositionIntentAggregate,
+  type QuotePendingInput,
   type RecordDecisionInput,
   SELF_MANAGED_QUOTE_ALGORITHM_ID,
   SELF_MANAGED_SWEEP_AFTER_MINUTES,
@@ -612,6 +614,131 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     };
   };
 
+  /**
+   * maker-ledger-lane decision 3 — one billing account's snapshots and decision
+   * rows in ONE statement on the trading pool (service pool where none is
+   * configured). Snapshots are content-addressed (ON CONFLICT DO NOTHING); a
+   * snapshot id already stored with different content writes no decision row
+   * and throws `algorithm_input_snapshot_collision`, as the per-row path does.
+   */
+  async function writeDecisionBatchOnDb(
+    rows: readonly DecisionBatchRow[],
+  ): Promise<void> {
+    const first = rows[0];
+    if (!first) return;
+    const billingAccountId = first.tenant.billing_account_id;
+    const createdByUserId = first.tenant.created_by_user_id;
+    const snapshots = new Map<string, OrderLedgerAlgorithmInputSnapshot>();
+    const decisions: Array<Record<string, unknown>> = [];
+    for (const row of rows) {
+      if (
+        row.tenant.billing_account_id !== billingAccountId ||
+        row.tenant.created_by_user_id !== createdByUserId
+      ) {
+        throw new Error("decision_batch_mixed_tenants");
+      }
+      if (row.input_snapshot) {
+        snapshots.set(row.input_snapshot.input_snapshot_id, row.input_snapshot);
+      }
+      if (!row.decision) continue;
+      const decision = row.decision;
+      const lineage = readAlgorithmLineage(decision.lineage ?? decision.intent);
+      assertSnapshotIdentity(lineage, row.input_snapshot ?? undefined, decision.intent);
+      decisions.push({
+        target_id: decision.target_id,
+        fill_id: decision.fill_id,
+        outcome: decision.outcome,
+        reason: decision.reason,
+        intent: decision.intent,
+        receipt: decision.receipt,
+        decided_at: decision.decided_at.toISOString(),
+        mode: row.mode,
+        algorithm_id: lineage?.algorithm_id ?? null,
+        algorithm_version_id: lineage?.algorithm_version_id ?? null,
+        config_hash: lineage?.config_hash ?? null,
+        input_snapshot_id: lineage?.input_snapshot_id ?? null,
+        assignment_id: lineage?.assignment_id ?? null,
+        correlation_id: lineage?.correlation_id ?? null,
+      });
+    }
+    const snapshotJson = JSON.stringify(
+      [...snapshots.values()].map((snapshot) => ({
+        input_snapshot_id: snapshot.input_snapshot_id,
+        algorithm_id: snapshot.algorithm_id,
+        input_contract_version: snapshot.input_contract_version,
+        canonical_input: snapshot.canonical_input,
+        quality: snapshot.quality,
+      })),
+    );
+    const decisionJson = JSON.stringify(decisions);
+    const hot = deps.hotDb && deps.hotDb !== deps.db ? deps.hotDb : null;
+    const result = await timeDbOnPool(hot ? "trading" : "service", async (marks) => {
+      const out = await (hot ?? deps.db).execute(sql`
+        WITH snap_in AS (
+          SELECT * FROM jsonb_to_recordset(${snapshotJson}::jsonb) AS s(
+            input_snapshot_id text, algorithm_id text, input_contract_version text,
+            canonical_input jsonb, quality jsonb)
+        ),
+        collide AS (
+          SELECT s.input_snapshot_id FROM snap_in s
+          JOIN ${polyAlgorithmInputSnapshots} e
+            ON e.billing_account_id = ${billingAccountId}
+           AND e.input_snapshot_id = s.input_snapshot_id
+          WHERE e.algorithm_id IS DISTINCT FROM s.algorithm_id
+             OR e.input_contract_version IS DISTINCT FROM s.input_contract_version
+             OR e.canonical_input IS DISTINCT FROM s.canonical_input
+             OR e.quality IS DISTINCT FROM s.quality
+        ),
+        snap_ins AS (
+          INSERT INTO ${polyAlgorithmInputSnapshots}
+            (billing_account_id, created_by_user_id, input_snapshot_id, algorithm_id,
+             input_contract_version, canonical_input, quality)
+          SELECT ${billingAccountId}, ${createdByUserId}, s.input_snapshot_id, s.algorithm_id,
+                 s.input_contract_version, s.canonical_input, s.quality
+          FROM snap_in s
+          WHERE NOT EXISTS (SELECT 1 FROM collide)
+          ON CONFLICT (billing_account_id, input_snapshot_id) DO NOTHING
+          RETURNING 1
+        ),
+        dec_ins AS (
+          INSERT INTO ${polyCopyTradeDecisions}
+            (billing_account_id, created_by_user_id, target_id, fill_id, outcome, reason,
+             intent, receipt, decided_at, mode, algorithm_id, algorithm_version_id,
+             config_hash, input_snapshot_id, assignment_id, correlation_id)
+          SELECT ${billingAccountId}, ${createdByUserId}, d.target_id::uuid, d.fill_id,
+                 d.outcome, d.reason, d.intent, d.receipt, d.decided_at::timestamptz,
+                 d.mode, d.algorithm_id, d.algorithm_version_id, d.config_hash,
+                 d.input_snapshot_id, d.assignment_id, d.correlation_id
+          FROM jsonb_to_recordset(${decisionJson}::jsonb) AS d(
+            target_id text, fill_id text, outcome text, reason text, intent jsonb,
+            receipt jsonb, decided_at text, mode text, algorithm_id text,
+            algorithm_version_id text, config_hash text, input_snapshot_id text,
+            assignment_id text, correlation_id text)
+          WHERE NOT EXISTS (SELECT 1 FROM collide)
+          RETURNING 1
+        )
+        SELECT
+          (SELECT count(*) FROM dec_ins)::int AS written,
+          (SELECT count(*) FROM snap_ins)::int AS snapshots_written,
+          (SELECT count(*) FROM collide)::int AS collisions,
+          ${STATEMENT_EXEC_MS_SQL} AS exec_ms
+      `);
+      const [row] = out as unknown as Array<{
+        written: number;
+        collisions: number;
+        exec_ms: unknown;
+      }>;
+      marks.exec(row?.exec_ms);
+      return row;
+    });
+    if (Number(result?.collisions ?? 0) > 0) {
+      throw new Error("algorithm_input_snapshot_collision");
+    }
+    if (Number(result?.written ?? -1) !== decisions.length) {
+      throw new Error("decision_batch_incomplete");
+    }
+  }
+
   // Loose `db` type for shared impl helpers — accepts both a
   // `PostgresJsDatabase` (the legacy root path, `deps.db`) and the `tx`
   // handed to us by `withTenantScope` (forTenant path), which is a
@@ -1071,6 +1198,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     input: InsertPendingInput,
 		mode: LedgerMode,
 		inTenantTransaction = false,
+		marks?: DbTimingMarks,
   ): Promise<boolean> {
     if (!isCanonicalTokenId(input.intent.attributes?.token_id) && !(input.intent.attributes?.token_id === undefined && isFixedQualificationReservation({
       billing_account_id: input.billing_account_id,
@@ -1194,7 +1322,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             polyCopyTradeFills.targetId,
             polyCopyTradeFills.fillId,
           ],
-        }).returning({ fillId: polyCopyTradeFills.fillId });
+        }).returning({
+          fillId: polyCopyTradeFills.fillId,
+          execMs: STATEMENT_EXEC_MS_SQL,
+        });
+      if (rows[0]) marks?.exec(rows[0].execMs);
       return rows.length === 1;
     };
 
@@ -1762,6 +1894,25 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       const mode = await deps.resolveExecutionMode(input.billing_account_id);
       await insertPendingOnDb(deps.db, input, mode);
       noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
+    },
+
+    async insertQuotePending(input: QuotePendingInput): Promise<void> {
+      // FORTENANT_RUNS_UNDER_RLS amendment: this family only.
+      const lineage = readAlgorithmLineage(input.intent.attributes);
+      if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+        throw new Error("quote_pending_family_only");
+      }
+      const insertStartedAt = performance.now();
+      const { mode, ...pending } = input;
+      const hot = deps.hotDb && deps.hotDb !== deps.db ? deps.hotDb : null;
+      await timeDbOnPool(hot ? "trading" : "service", (marks) =>
+        insertPendingOnDb(hot ?? deps.db, pending, mode, false, marks),
+      );
+      noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
+    },
+
+    async writeDecisionBatch(rows: readonly DecisionBatchRow[]): Promise<void> {
+      await writeDecisionBatchOnDb(rows);
     },
 
     markOrderId: (params) =>

@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/trading/decision-batch-writer`
+ * Purpose: maker-ledger-lane decision 3 (task.1791071088) — ONE writer per
+ *   process collects the decision rows (evaluation and frame) and input
+ *   snapshots of every quote session and flushes them on the trading pool,
+ *   so a quote no longer pays its own decision transaction on the shared app
+ *   connection.
+ * Scope: Queueing, flush cadence, per-account grouping and failure isolation.
+ *   The statement is the injected `flush` (`OrderLedger.writeDecisionBatch`);
+ *   this module does no DB access of its own.
+ * Invariants:
+ *   - FLUSH_CADENCE — a flush runs `flushMs` (100 ms) after the first waiting
+ *     row, or at once when `maxRows` (50) rows wait; it runs only when rows
+ *     wait. Flushes run one at a time.
+ *   - ONE_STATEMENT_PER_ACCOUNT — a flush groups its rows by billing account
+ *     and hands each group to `flush` once.
+ *   - AWAIT_YOUR_FLUSH — `write` resolves when the flush holding the row
+ *     committed and rejects when it failed. A placement awaits its row's
+ *     promise before its venue call (record-before-place).
+ *   - FAILURE_IS_ISOLATED — a failed account statement rejects only the rows
+ *     it held; the other accounts' rows and later flushes are unaffected.
+ *   - ONE_PER_PROCESS — bootstrap builds it through `processSingleton`.
+ * Side-effects: one timer while rows wait; logs one `ledger_timing` line per
+ *   account statement (op `decision_flush`).
+ * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-6765d263
+ * @public
+ */
+
+import type { LoggerPort } from "@cogni/poly-market-provider";
+
+import { EVENT_NAMES } from "@/shared/observability/events";
+
+import { timedLedgerOp } from "./ledger-timing";
+import type { DecisionBatchRow } from "./order-ledger.types";
+
+/** The session-side port: queue one entry and await the flush that holds it. */
+export interface DecisionRowWriter {
+	write(row: DecisionBatchRow): Promise<void>;
+}
+
+export interface DecisionBatchWriter extends DecisionRowWriter {
+	/** Flush what waits now; resolves when that flush (and earlier ones) ended. */
+	flushNow(): Promise<void>;
+	/** Rows waiting for the next flush. */
+	waiting(): number;
+}
+
+export interface DecisionBatchWriterDeps {
+	/** One statement for one billing account's rows (`OrderLedger.writeDecisionBatch`). */
+	flush(rows: readonly DecisionBatchRow[]): Promise<void>;
+	readonly logger: LoggerPort;
+	readonly flushMs?: number;
+	readonly maxRows?: number;
+	readonly setTimeout?: typeof globalThis.setTimeout;
+	readonly clearTimeout?: typeof globalThis.clearTimeout;
+}
+
+export const DECISION_BATCH_DEFAULTS = Object.freeze({
+	flushMs: 100,
+	maxRows: 50,
+});
+
+interface Waiting {
+	readonly row: DecisionBatchRow;
+	readonly resolve: () => void;
+	readonly reject: (error: unknown) => void;
+}
+
+function errorCode(error: unknown): string {
+	if (error && typeof error === "object") {
+		const code = (error as { code?: unknown }).code;
+		if (typeof code === "string" && code.length > 0) return code;
+		const message = (error as { message?: unknown }).message;
+		if (typeof message === "string" && /^[a-z_]+$/.test(message)) {
+			return message;
+		}
+		const name = (error as { name?: unknown }).name;
+		if (typeof name === "string" && name.length > 0) return name;
+	}
+	return "unknown";
+}
+
+export function createDecisionBatchWriter(
+	deps: DecisionBatchWriterDeps,
+): DecisionBatchWriter {
+	const flushMs = deps.flushMs ?? DECISION_BATCH_DEFAULTS.flushMs;
+	const maxRows = deps.maxRows ?? DECISION_BATCH_DEFAULTS.maxRows;
+	const schedule = deps.setTimeout ?? globalThis.setTimeout;
+	const unschedule = deps.clearTimeout ?? globalThis.clearTimeout;
+	const log = deps.logger.child({ component: "decision-batch-writer" });
+	let queue: Waiting[] = [];
+	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+	let chain: Promise<void> = Promise.resolve();
+
+	async function runFlush(batch: readonly Waiting[]): Promise<void> {
+		const byAccount = new Map<string, Waiting[]>();
+		for (const entry of batch) {
+			const key = entry.row.tenant.billing_account_id;
+			const group = byAccount.get(key);
+			if (group) group.push(entry);
+			else byAccount.set(key, [entry]);
+		}
+		await Promise.all(
+			[...byAccount.entries()].map(async ([billingAccountId, group]) => {
+				const rows = group.map((entry) => entry.row);
+				try {
+					await timedLedgerOp(
+						"decision_flush",
+						() => deps.flush(rows),
+						(fields) =>
+							log.info(
+								{
+									event: EVENT_NAMES.POLY_QUOTE_SESSION_LEDGER_TIMING,
+									...fields,
+									billing_account_id: billingAccountId,
+									rows: rows.length,
+									decision_rows: rows.filter((row) => row.decision !== null)
+										.length,
+								},
+								"decision batch flush timing",
+							),
+					);
+				} catch (error) {
+					log.error(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "decision_flush_failed",
+							billing_account_id: billingAccountId,
+							rows: rows.length,
+							errorCode: errorCode(error),
+						},
+						"decision batch flush failed; the sessions with rows in it fail safe",
+					);
+					for (const entry of group) entry.reject(error);
+					return;
+				}
+				for (const entry of group) entry.resolve();
+			}),
+		);
+	}
+
+	function flushNow(): Promise<void> {
+		if (timer !== null) {
+			unschedule(timer);
+			timer = null;
+		}
+		const batch = queue;
+		queue = [];
+		if (batch.length === 0) return chain;
+		// One flush at a time; runFlush never rejects, so the chain never breaks.
+		chain = chain.then(() => runFlush(batch));
+		return chain;
+	}
+
+	return {
+		write(row) {
+			return new Promise<void>((resolve, reject) => {
+				queue.push({ row, resolve, reject });
+				if (queue.length >= maxRows) {
+					void flushNow();
+					return;
+				}
+				if (timer === null) {
+					timer = schedule(() => {
+						timer = null;
+						void flushNow();
+					}, flushMs);
+					(timer as { unref?: () => void }).unref?.();
+				}
+			});
+		},
+		flushNow,
+		waiting: () => queue.length,
+	};
+}

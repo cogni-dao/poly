@@ -224,6 +224,7 @@ import {
 	dbTargetSource,
 } from "@/features/algorithms/copy-trade/runtime";
 import {
+	createDecisionBatchWriter,
 	createOrderLedger,
 	type OrderLedger,
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
@@ -3115,6 +3116,16 @@ function createContainer(): Container {
 										facts,
 										initialBatch,
 										ledger: orderLedger,
+										// task.1791071088 — ONE batched decision-row writer per
+										// process, on the trading pool, shared by every session.
+										decisionWriter: processSingleton(
+											"poly.trading.decision-batch-writer",
+											() =>
+												createDecisionBatchWriter({
+													flush: (rows) => orderLedger.writeDecisionBatch(rows),
+													logger: providerLog,
+												}),
+										),
 										venue: {
 											placeOrder: (intent, dispatchFence) => {
 												return controlRuntime.place(

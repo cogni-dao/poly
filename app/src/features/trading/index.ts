@@ -48,6 +48,13 @@ export {
   tradeHistoryZeroObservation,
 } from "./ledger-lifecycle";
 export {
+  createDecisionBatchWriter,
+  DECISION_BATCH_DEFAULTS,
+  type DecisionBatchWriter,
+  type DecisionBatchWriterDeps,
+  type DecisionRowWriter,
+} from "./decision-batch-writer";
+export {
   type DbTimingMarks,
   type LedgerPool,
   recordLedgerDbTime,
@@ -63,6 +70,7 @@ export {
 export {
   type AlgorithmExposureRow,
   AlreadyRestingError,
+  type DecisionBatchRow,
   type FinalOrderObservation,
   type InsertPendingInput,
   type LedgerCancelReason,
@@ -78,6 +86,7 @@ export {
   type OrderLedger,
   PositionCapReachedError,
   type PositionIntentAggregate,
+  type QuotePendingInput,
   type RecordDecisionInput,
   SELF_MANAGED_QUOTE_ALGORITHM_ID,
   SELF_MANAGED_SWEEP_AFTER_MINUTES,

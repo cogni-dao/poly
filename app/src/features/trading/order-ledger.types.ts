@@ -652,6 +652,37 @@ export type TenantScopedInsertPendingInput = Omit<
   with_decision?: Omit<TenantScopedRecordDecisionInput, "mode_override">;
 };
 
+/**
+ * maker-ledger-lane decision 2 (task.1791071088) — the self-managed quote
+ * family's pending row, written by `OrderLedger.insertQuotePending` as ONE
+ * INSERT on the trading pool. The tenant is explicit (`billing_account_id`,
+ * `created_by_user_id` from the session's own tenant) and the mode is the
+ * session's fixed venue. No input snapshot and no cap ride with it: the
+ * snapshot is written by the decision-row flush the placement awaits.
+ */
+export type QuotePendingInput = Omit<
+  InsertPendingInput,
+  "input_snapshot" | "max_market_intent_usdc"
+> & { mode: LedgerMode };
+
+/**
+ * maker-ledger-lane decision 3 (task.1791071088) — one entry of a batched
+ * decision-row flush: a decision row, an input snapshot, or both, of ONE
+ * tenant. `OrderLedger.writeDecisionBatch` writes a billing account's entries
+ * in one statement.
+ */
+export interface DecisionBatchRow {
+  readonly tenant: TenantContext;
+  readonly mode: LedgerMode;
+  /** The decision row; null for a snapshot-only entry. */
+  readonly decision: Omit<
+    TenantScopedRecordDecisionInput,
+    "mode_override" | "input_snapshot"
+  > | null;
+  /** The evaluation's input snapshot (content-addressed); null when already written. */
+  readonly input_snapshot: OrderLedgerAlgorithmInputSnapshot | null;
+}
+
 /** Tenant-scoped variant of `RecordDecisionInput` (bug.5022). */
 export type TenantScopedRecordDecisionInput = Omit<
   RecordDecisionInput,
@@ -826,6 +857,25 @@ export interface OrderLedger {
    * has a complete record independent of what landed in the fills ledger.
    */
   recordDecision(input: RecordDecisionInput): Promise<void>;
+
+  /**
+   * maker-ledger-lane decision 2 (task.1791071088) — the self-managed quote
+   * family's pending row: one INSERT on the trading pool (service role, the
+   * service pool where no trading pool is configured) with the explicit tenant
+   * and mode of `input`. Refuses any other algorithm family; RLS stays on every
+   * other writer. Commits before the caller's venue call; the partial unique
+   * index still raises `AlreadyRestingError`. No fallback: a failure throws.
+   */
+  insertQuotePending(input: QuotePendingInput): Promise<void>;
+
+  /**
+   * maker-ledger-lane decision 3 (task.1791071088) — write every entry of ONE
+   * billing account (snapshots and decision rows) in ONE statement on the
+   * trading pool. Rejects entries of mixed tenants; throws on failure or on an
+   * input-snapshot content collision, in which case nothing of the batch's
+   * decision rows is written.
+   */
+  writeDecisionBatch(rows: readonly DecisionBatchRow[]): Promise<void>;
 
   /**
    * Read the N most recent rows for the caller's tenant — primary surface for
