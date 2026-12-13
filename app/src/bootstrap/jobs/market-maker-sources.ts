@@ -32,13 +32,13 @@ import {
 	PolymarketClobPublicClient,
 	type PolymarketWsClientHandle,
 } from "@cogni/poly-market-provider/adapters/polymarket";
-
+import type { MarketMakerTokenMetadata } from "@/features/copy-trade/market-maker/plan";
 import type {
 	MarketMakerBookSource,
 	MarketMakerBookUpdate,
 	MarketMakerMetadataReader,
 } from "@/features/copy-trade/market-maker-lane/facts-feed";
-import type { MarketMakerTokenMetadata } from "@/features/copy-trade/market-maker/plan";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 export interface MarketMakerSources {
 	readonly books: MarketMakerBookSource;
@@ -74,6 +74,7 @@ export function bookUpdateFromRead(read: BookTopRead): MarketMakerBookUpdate {
 			unavailableReason: null,
 			tickSize: top.tickSize,
 			observedAtMs: top.receivedAtWallMs,
+			sourceTsMs: top.sourceTimestampMs,
 		};
 	}
 	return {
@@ -82,6 +83,57 @@ export function bookUpdateFromRead(read: BookTopRead): MarketMakerBookUpdate {
 		unavailableReason: read.reason,
 		tickSize: null,
 		observedAtMs: read.receivedAtWallMs,
+		sourceTsMs: read.sourceTimestampMs,
+	};
+}
+
+/** Window of one `poly.market_maker.clock_skew` line. */
+const CLOCK_SKEW_LOG_EVERY_MS = 60_000;
+
+/**
+ * Collects venue-minus-local skew samples of book updates and logs one
+ * `poly.market_maker.clock_skew` line per window (p50, min, max, n). No timer:
+ * the line goes out on the first update after the window closes.
+ */
+export function createClockSkewMeter(deps: {
+	readonly logger: LoggerPort;
+	readonly lane: string;
+	readonly wallNow?: () => number;
+	readonly everyMs?: number;
+}): (update: MarketMakerBookUpdate) => void {
+	const wallNow = deps.wallNow ?? Date.now;
+	const everyMs = deps.everyMs ?? CLOCK_SKEW_LOG_EVERY_MS;
+	let windowStartMs: number | null = null;
+	let samples: number[] = [];
+	return (update) => {
+		const nowMs = wallNow();
+		windowStartMs ??= nowMs;
+		if (
+			typeof update.sourceTsMs === "number" &&
+			Number.isFinite(update.sourceTsMs)
+		) {
+			samples.push(update.sourceTsMs - update.observedAtMs);
+		}
+		if (nowMs - windowStartMs < everyMs) return;
+		if (samples.length > 0) {
+			const sorted = [...samples].sort((a, b) => a - b);
+			deps.logger.info(
+				{
+					event: EVENT_NAMES.POLY_MARKET_MAKER_CLOCK_SKEW,
+					lane: deps.lane,
+					samples: sorted.length,
+					source_minus_local_ms_p50: Math.round(
+						sorted[Math.floor((sorted.length - 1) / 2)] as number,
+					),
+					source_minus_local_ms_min: Math.round(sorted[0] as number),
+					source_minus_local_ms_max: Math.round(sorted.at(-1) as number),
+					window_ms: nowMs - windowStartMs,
+				},
+				"market-maker book clock skew (venue frame time minus local receipt)",
+			);
+		}
+		windowStartMs = nowMs;
+		samples = [];
 	};
 }
 
@@ -110,11 +162,13 @@ export function bookSourceFromStream(
 		PolymarketWsClientHandle,
 		"subscribeAsset" | "unsubscribeAsset" | "onBook"
 	>,
+	onSkew?: (update: MarketMakerBookUpdate) => void,
 ): MarketMakerBookSource {
 	return {
 		subscribe(tokenIds, onUpdate) {
 			const off = stream.onBook((read) => {
 				const update = bookUpdateFromRead(read);
+				if (tokenIds.includes(update.tokenId)) onSkew?.(update);
 				if (tokenIds.includes(update.tokenId)) onUpdate(update);
 			});
 			for (const tokenId of tokenIds) stream.subscribeAsset(tokenId);
@@ -130,6 +184,7 @@ export function bookSourceFromStream(
 export function createMarketMakerSources(
 	logger: LoggerPort,
 	venueKind: "paper" | "live",
+	lane = "unknown",
 ): MarketMakerSources | null {
 	const minOrderUsdc =
 		venueKind === "paper" ? PAPER_VENUE_MIN_ORDER_USDC : null;
@@ -140,7 +195,7 @@ export function createMarketMakerSources(
 		logger,
 	});
 	return {
-		books: bookSourceFromStream(stream),
+		books: bookSourceFromStream(stream, createClockSkewMeter({ logger, lane })),
 		readMetadata: async (conditionId, tokenId) =>
 			metadataFromRead(await reader.read(conditionId, tokenId), minOrderUsdc),
 		close: () => stream.close(),

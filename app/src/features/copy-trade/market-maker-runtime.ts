@@ -250,7 +250,15 @@ export function createMarketMakerRuntime(
 		}
 	}
 
-	/** The planner input from the latest facts and the last account read. Pure. */
+	/**
+	 * The planner input from the latest facts and the last account read.
+	 * SNAPSHOT_CLOCK — the snapshot's `nowMs` is read with the facts, never
+	 * earlier: the session's `input.nowMs` is taken before the account read
+	 * awaits, and facts that land during that await carry later local stamps.
+	 * Planning them against the earlier clock gave negative ages and blocked
+	 * 208 of 211 candidate-a plans `stale_facts` (2026-12-13 02:02–02:19Z,
+	 * `book age_ms=-8859/-8859`).
+	 */
 	function plannerInputFor(input: QuoteDecisionInput): {
 		plannerInput: MarketMakerInput;
 		facts: MarketMakerMarketFacts | null;
@@ -269,10 +277,11 @@ export function createMarketMakerRuntime(
 						exposure.observedAtMs,
 					);
 		const facts = deps.facts.current();
+		const snapshotNowMs = Math.max(input.nowMs, deps.now());
 		return {
 			facts,
 			plannerInput: {
-				nowMs: input.nowMs,
+				nowMs: snapshotNowMs,
 				conditionId: deps.assignment.conditionId,
 				tokens: plannerTokens(deps.assignment, facts),
 				game:

@@ -58,7 +58,10 @@ export interface MarketMakerBookUpdate {
 	readonly unavailableReason: string | null;
 	/** Venue tick from the stream, when it stated one. */
 	readonly tickSize: number | null;
+	/** Local receipt time (pod wall clock): the only clock any age is read on. */
 	readonly observedAtMs: number;
+	/** The venue frame's own timestamp; clock-skew reads only, never an age. */
+	readonly sourceTsMs?: number | null;
 }
 
 /** Port: book updates for a set of tokens. Returns an unsubscribe fn. */

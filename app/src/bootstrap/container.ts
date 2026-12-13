@@ -2925,6 +2925,7 @@ function createContainer(): Container {
 						const marketSources = sourcesModule.createMarketMakerSources(
 							providerLog,
 							laneVenue,
+							resolvedLane.lane,
 						);
 						if (!marketSources)
 							return skip(resolvedLane.lane, "facts_feed_unavailable");
