@@ -212,6 +212,7 @@ describe("market-maker slice-1a sources on the recorded NBA capture", () => {
 			unavailableReason: "disconnected",
 			tickSize: null,
 			observedAtMs: LAST_MS + 10,
+			sourceTsMs: null,
 		});
 		expect(metadataFromRead(rules(TOKEN_A, true), 1)?.acceptingOrders).toBe(
 			false,
