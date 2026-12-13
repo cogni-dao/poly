@@ -121,6 +121,8 @@ Candidate-a (`https://poly-test.cognidao.org`) is the only pre-merge lane and th
 - **Local first, lane second.** Prove the native trigger on the single local stack (`local-dev` skill) before a flight; the lane proves only what local cannot: Privy signing, the pod's DB pools, egress, Loki.
 - **Boot check before you fly.** A boot-crashing build strikes the lane for 24 hours. `pnpm typecheck` + the touched test files + a local boot are the floor.
 - **Read the lane, not the workflow.** `/version.buildSha` is the only ground truth; then read Loki for the feature's own event names in the proof window.
+- **Count the leader lag.** Maker and late-settle lanes run inside `startBackgroundJobs`, which only the pod holding the `poly:job-runner` advisory lock executes. A new candidate build serves HTTP at once but logs `jobs.leader_standby` until the old lease retires (13–20 minutes on 2026-12-13). Start the proof window at `jobs.leader_acquired`, or at the lane's first `poly.market_maker.rank` line, not at `/version`.
+- **If no build starts, dispatch it.** Pushes to the lane stack branch did not trigger `PR Build` on 2026-12-13. Run `gh workflow run pr-build.yml -f head_repo=cogni-dao/poly -f head_sha=<40-hex> -f pr_number=<lane PR>` and poll that run id (its `headSha` is main, not the input), then `POST deploy/workloads` with the operator key.
 - **Record the window.** Write the build SHA, window and the read on the owning work item before the next flight replaces the build.
 
 ## Anti-patterns that bite everywhere (regardless of specialty)
