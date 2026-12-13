@@ -497,4 +497,52 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		});
 		expect(writes).toHaveLength(1);
 	});
+
+	// b5b43c1bb (task.1791071063), ported for story.5039: quantities compare at the
+	// numeric(…, 8) precision the column persists, never as raw binary floats.
+	it("accepts an authenticated replay whose native shares round to the persisted value", async () => {
+		const { ledger, writes } = productionLedger({
+			shares: "4.00000001",
+			status: "filled",
+			attributes: {
+				size_usdc: 5,
+				filled_size_usdc: 2.25,
+				realized_fill_source: "clob_associated_trades",
+			},
+		});
+		await ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "filled",
+			total_shares: 4.000000006,
+			filled_size_usdc: 2.25,
+			fill_price: 2.25 / 4.000000006,
+			realized_fill_source: "clob_associated_trades",
+		});
+		expect(writes).toHaveLength(1);
+	});
+
+	it("still refuses a replay whose shares differ at the persisted precision", async () => {
+		const { ledger, writes } = productionLedger({
+			shares: "4.00000001",
+			status: "filled",
+			attributes: {
+				size_usdc: 5,
+				filled_size_usdc: 2.25,
+				realized_fill_source: "clob_associated_trades",
+			},
+		});
+		await expect(
+			ledger.updateStatus({
+				client_order_id: "coid-1",
+				order_id: "0xorder",
+				status: "filled",
+				total_shares: 4,
+				filled_size_usdc: 2.25,
+				fill_price: 2.25 / 4,
+				realized_fill_source: "clob_associated_trades",
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		expect(writes).toHaveLength(0);
+	});
 });

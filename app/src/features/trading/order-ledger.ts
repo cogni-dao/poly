@@ -50,6 +50,7 @@ import {
 } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
+import { parseUnits } from "viem";
 
 import {
   AlreadyRestingError,
@@ -1478,8 +1479,29 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     if (accepted !== null) return true;
     const attributes = current.attributes && typeof current.attributes === "object"
       ? current.attributes as Record<string, unknown> : {};
-    return Number(current.shares) === shares &&
+    return current.shares !== null && persistedLedgerShares(current.shares) === persistedLedgerShares(shares) &&
       Number(attributes.filled_size_usdc) === cost;
+  }
+
+  /** Match numeric(..., 8) persistence, including decimal half-up rounding.
+   * Compare the decimal sent to PostgreSQL, never a binary epsilon. Native
+   * receipts may stringify in exponent notation, which parseUnits does not take.
+   * Ported from b5b43c1bb (task.1791071063) for the release (story.5039).
+   */
+  function persistedLedgerShares(value: number | string): bigint {
+    const text = String(value);
+    const [coefficient = "", exponent] = text.split(/[eE]/);
+    if (exponent === undefined) return parseUnits(text, 8);
+    const negative = coefficient.startsWith("-");
+    const [whole = "", fraction = ""] = (negative ? coefficient.slice(1) : coefficient).split(".");
+    const digits = whole + fraction;
+    const point = whole.length + Number(exponent);
+    const decimal = point <= 0
+      ? `0.${"0".repeat(-point)}${digits}`
+      : point >= digits.length
+        ? digits + "0".repeat(point - digits.length)
+        : `${digits.slice(0, point)}.${digits.slice(point)}`;
+    return parseUnits((negative ? "-" : "") + decimal, 8);
   }
 
   function acceptedFillAccounting(
@@ -1521,10 +1543,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       current.attributes && typeof current.attributes === "object"
         ? (current.attributes as Record<string, unknown>)
         : {};
-    const currentShares = Number(current.shares ?? 0);
-		const safeCurrentShares = Number.isFinite(currentShares)
-			? currentShares
-			: 0;
+    const safeCurrentShares = Number.isFinite(Number(current.shares ?? 0))
+      ? current.shares ?? 0
+      : 0;
     const currentSource = attributes.realized_fill_source;
     const currentVerified =
       hasAuthoritativeFill(current) ||
@@ -1532,12 +1553,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     const incomingVerified =
       observation.realized_fill_source === "clob_associated_trades" ||
       observation.realized_fill_source === "paper_order_receipt";
-    const isHigher = incomingShares > safeCurrentShares + 1e-9;
+    const incomingQuantity = persistedLedgerShares(incomingShares);
+    const currentQuantity = persistedLedgerShares(safeCurrentShares);
+    const isHigher = incomingQuantity > currentQuantity;
     const isHigherAccepted = isHigher && (incomingVerified || !currentVerified);
     const isSourceUpgrade =
       incomingVerified &&
       !hasAuthoritativeFill(current) &&
-      incomingShares + 1e-9 >= safeCurrentShares;
+      incomingQuantity >= currentQuantity;
     if (!isHigherAccepted && !isSourceUpgrade) return null;
 
     return {
@@ -1603,7 +1626,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               { mode: current.mode, order_id: current.orderId ?? params.receipt.order_id },
               params.receipt, new Date().toISOString())
           : undefined;
-        const finalSharesRegress = Number(params.receipt.total_shares ?? 0) < Number(current.shares ?? 0);
+        const finalSharesRegress = persistedLedgerShares(params.receipt.total_shares ?? 0) < persistedLedgerShares(current.shares ?? 0);
         const acceptFinal = finalObservation !== undefined && !finalSharesRegress &&
           !regressesVerifiedCost(current, finalObservation.filled_size_usdc) &&
           !(finalObservation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0);
