@@ -237,12 +237,15 @@ export interface OrderTradeFills {
   readonly tradeIds: readonly string[];
 }
 
-/** Scope of the trade-history read: the order's market, asset and placement time. */
+/**
+ * Scope of the trade-history read: the order's market and placement time.
+ * Never filtered by outcome token: a maker order matched against a buyer of
+ * the other outcome (mint/merge match) sits in a trade whose top-level
+ * `asset_id` is the other token; only order-id attribution is exact.
+ */
 export interface OrderTradeFillsQuery {
   /** Condition id of the order's market. */
   readonly market: string;
-  /** Outcome token id, when known. */
-  readonly assetId?: string;
   /** Unix seconds; must be at or before the order's placement. Absent = whole history. */
   readonly afterSec?: number;
 }

@@ -329,18 +329,13 @@ export async function runReconcileOnce(
 		if (closed === null) return "market_unreadable";
 		if (!closed) return "market_open";
 		if (paper) return resolvePaperNotFound(row, orderId, conditionId);
-		const tokenId =
-			typeof row.attributes?.token_id === "string" &&
-			row.attributes.token_id.length > 0
-				? row.attributes.token_id
-				: undefined;
 		const createdAtMs = row.created_at.getTime();
 		let fills: OrderTradeFills;
 		try {
 			// biome-ignore lint/style/noNonNullAssertion: checked above for live rows
 			fills = await deps.getOrderTradesForTenant!(row.billing_account_id, orderId, {
+				// Whole market, never one token: attribution is by order id only.
 				market: conditionId,
-				...(tokenId ? { assetId: tokenId } : {}),
 				...(Number.isFinite(createdAtMs)
 					? { afterSec: Math.floor(createdAtMs / 1000) - TRADE_READ_SLACK_SEC }
 					: {}),

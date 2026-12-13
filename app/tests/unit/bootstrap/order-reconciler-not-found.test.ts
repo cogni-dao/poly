@@ -124,7 +124,6 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		expect(h.readMarketClosed).toHaveBeenCalledWith(COND);
 		expect(h.getOrderTradesForTenant).toHaveBeenCalledWith("acct-1", "0xorder", {
 			market: COND,
-			assetId: "111",
 			afterSec: Math.floor(Date.parse("2026-12-12T22:00:00Z") / 1000) - 300,
 		});
 		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith({

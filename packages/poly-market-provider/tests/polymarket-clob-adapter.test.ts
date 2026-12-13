@@ -1371,22 +1371,55 @@ describe("PolymarketClobAdapter", () => {
       const adapter = makeAdapter({ getTradesPaginated });
       const fills = await adapter.getOrderFillsFromTrades("0xours", {
         market: "0xcond",
-        assetId: "token-1",
         afterSec: 1_800_000_000,
       });
       expect(getTradesPaginated).toHaveBeenNthCalledWith(
         1,
-        { market: "0xcond", asset_id: "token-1", after: "1800000000" },
+        { market: "0xcond", after: "1800000000" },
         undefined
       );
       expect(getTradesPaginated).toHaveBeenNthCalledWith(
         2,
-        { market: "0xcond", asset_id: "token-1", after: "1800000000" },
+        { market: "0xcond", after: "1800000000" },
         "MTAw"
       );
       expect(fills.filledShares).toBe(5);
       expect(fills.filledUsdc).toBeCloseTo(4 * 0.97 + 0.98, 10);
       expect(fills.tradeIds).toEqual(["t-1", "t-2"]);
+    });
+
+    it("attributes a cross-outcome (mint/merge) match whose top-level asset is the other token", async () => {
+      const getTradesPaginated = vi.fn().mockResolvedValue(
+        page(
+          [
+            tradeRow({
+              id: "t-mint",
+              asset_id: "token-OTHER",
+              outcome: "NO",
+              taker_order_id: "their-buy-of-no",
+              maker_orders: [
+                {
+                  order_id: "0xours",
+                  asset_id: "token-1",
+                  outcome: "YES",
+                  matched_amount: "5",
+                  price: "0.99",
+                },
+              ],
+            }),
+          ],
+          "LTE="
+        )
+      );
+      const adapter = makeAdapter({ getTradesPaginated });
+      const fills = await adapter.getOrderFillsFromTrades("0xours", {
+        market: "0xcond",
+      });
+      // The read is by market only; an asset filter would have hidden this trade.
+      expect(getTradesPaginated).toHaveBeenCalledWith({ market: "0xcond" }, undefined);
+      expect(fills.filledShares).toBe(5);
+      expect(fills.filledUsdc).toBeCloseTo(4.95, 10);
+      expect(fills.tradeIds).toEqual(["t-mint"]);
     });
 
     it("answers zero when a complete history names no trade for the order", async () => {

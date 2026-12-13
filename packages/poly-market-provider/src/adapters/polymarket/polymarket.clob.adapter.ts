@@ -1703,7 +1703,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 	/**
 	 * bug.5135 — one order's executions from the authenticated CLOB trade
 	 * history, for an order the venue no longer reports (`getOrder` not_found).
-	 * Pages `/data/trades` for the order's market (and asset) since its
+	 * Pages `/data/trades` for the order's whole market (never one token) since its
 	 * placement and keeps only trades that name this exact order id as taker or
 	 * maker (`aggregateRealizedFillForOrder`). A complete read with no such trade
 	 * answers zero. An incomplete read (page cap, malformed page, failed or
@@ -1714,10 +1714,11 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		query: OrderTradeFillsQuery,
 	): Promise<OrderTradeFills> {
 		const start = Date.now();
-		const params: { market: string; asset_id?: string; after?: string } = {
+		// Market only, never asset_id: a cross-outcome (mint/merge) match lists
+		// our maker order under a trade whose top-level asset is the other token.
+		const params: { market: string; after?: string } = {
 			market: query.market,
 		};
-		if (query.assetId) params.asset_id = query.assetId;
 		if (query.afterSec !== undefined)
 			params.after = String(Math.max(0, Math.floor(query.afterSec)));
 		try {
@@ -1739,12 +1740,16 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 					next_cursor?: unknown;
 					count?: unknown;
 				};
+				// The SDK maps a missing `data` to `[]`; a positive `count` on an
+				// empty page is that malformed body. (`count` is not compared to the
+				// page length, so a total-count reading cannot stall a long history.)
 				if (
 					!body ||
 					!Array.isArray(body.trades) ||
 					typeof body.next_cursor !== "string" ||
-					(typeof body.count === "number" &&
-						body.count !== body.trades.length)
+					(body.trades.length === 0 &&
+						typeof body.count === "number" &&
+						body.count > 0)
 				)
 					throw new FillAccountingPendingError(
 						orderId,

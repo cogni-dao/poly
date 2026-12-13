@@ -687,6 +687,8 @@ export async function runLateSettleTick(
 			!memory.orphans.has(row.order_id)
 		)
 			memory.ownedOrders.delete(row.order_id);
+		// bug.5135: a resolved row needs no not_found memory.
+		if (!isLedgerRestingOrder(row)) forgetNotFound(memory, row.client_order_id);
 	}
 	for (const bid of book0.openBids) {
 		if (bid.row.order_id)
@@ -1837,6 +1839,15 @@ function claimCancelAttempt(
 	return true;
 }
 
+/** The venue found the order again: its not_found memory no longer applies. */
+function forgetNotFound(
+	memory: LateSettleMemory | undefined,
+	clientOrderId: string,
+): void {
+	memory?.firstVenueNotFoundMs.delete(clientOrderId);
+	memory?.notFoundCancelAttempts.delete(clientOrderId);
+}
+
 /** Own and confirm cleanup of a late, stopped or unpersisted order. */
 async function cancelOrphan(
 	deps: Pick<LateSettleTickDeps, "ledger" | "memory"> &
@@ -1886,6 +1897,7 @@ async function cancelOrphan(
 		}
 		if (after.found.order_id !== orphan.orderId)
 			throw new Error("getOrder identity mismatch");
+		forgetNotFound(deps.memory, orphan.clientOrderId);
 		await persistOrderWrite(deps, orphan.clientOrderId, () =>
 			deps.ledger.markOrderId({
 				client_order_id: orphan.clientOrderId,
@@ -2017,6 +2029,7 @@ export async function cancelOwnedBid(
 		// the order reconciler is not running.
 		if ("found" in after && after.found.order_id !== orderId)
 			throw new Error("getOrder identity mismatch");
+		if ("found" in after) forgetNotFound(deps.memory, bid.row.client_order_id);
 		if ("found" in after) {
 			await persistOrderWrite(deps, bid.row.client_order_id, () =>
 				deps.ledger.markOrderId({
