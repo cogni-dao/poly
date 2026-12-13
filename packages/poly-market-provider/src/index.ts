@@ -37,6 +37,8 @@ export {
 } from "./domain/token-metadata.js";
 // Order domain (Run phase — added task.0315 Phase 1)
 export {
+  type CancelOrderOutcome,
+  cancelOutcomeFromResponse,
   type Fill,
   FillSchema,
   type FillSource,
@@ -52,6 +54,8 @@ export {
   OrderSideSchema,
   type OrderStatus,
   OrderStatusSchema,
+  type OrderTradeFills,
+  type OrderTradeFillsQuery,
 } from "./domain/order.js";
 // Domain types
 export {

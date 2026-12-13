@@ -21,6 +21,8 @@ export {
   createClobExecutor,
 } from "./clob-executor";
 export {
+  finalCancellationObservation,
+  ledgerFinalCancellationUsdc,
   isLedgerPositionClosed,
   isLedgerPositionStatus,
   isLedgerRestingOrder,
@@ -38,6 +40,7 @@ export {
   shouldCountLedgerMarketIntent,
   shouldCountLedgerTrade,
   TERMINAL_LEDGER_POSITION_LIFECYCLES,
+  tradeHistoryZeroObservation,
 } from "./ledger-lifecycle";
 export {
   createOrderLedger,
@@ -46,23 +49,50 @@ export {
   SNAPSHOT_DEDUP_WINDOW_DAYS,
 } from "./order-ledger";
 export {
+  type AlgorithmExposureRow,
   AlreadyRestingError,
+  type FinalOrderObservation,
   type InsertPendingInput,
   type LedgerCancelReason,
+  type LedgerMode,
   type LedgerPositionLifecycle,
   type LedgerRow,
   type LedgerStatus,
+  type NonExecutionProof,
   type ListOpenOrPendingOptions,
   type ListRecentOptions,
+  type MarketExposureRow,
   type OpenOrderRow,
   type OrderLedger,
   PositionCapReachedError,
   type PositionIntentAggregate,
   type RecordDecisionInput,
+  SELF_MANAGED_QUOTE_ALGORITHM_ID,
+  SELF_MANAGED_SWEEP_AFTER_MINUTES,
   type StateSnapshot,
   type SyncHealthSummary,
+  type TenantScopedInsertPendingInput,
+  type TenantScopedRecordDecisionInput,
   type UpdateStatusInput,
+  type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
+export {
+  QUOTE_SESSION_DEFAULTS,
+  type QuoteCancelDirective,
+  type QuoteDecision,
+  type QuoteDecisionInput,
+  type QuoteFrameInput,
+  type QuoteOrderIntent,
+  type QuoteSessionDeps,
+  type QuoteSessionFill,
+  type QuoteSessionHandle,
+  type QuoteSessionOrder,
+  type QuoteSessionState,
+  type QuoteTrigger,
+  type QuoteVenuePort,
+  startQuoteSession,
+  withSessionFills,
+} from "./quote-session";
 export {
   type ClassifyPositionActionabilityParams,
   classifyPositionActionability,

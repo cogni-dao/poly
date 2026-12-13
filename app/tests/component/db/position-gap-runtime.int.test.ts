@@ -2026,18 +2026,24 @@ describe("position-gap runtime persistence", () => {
 			// rather than leaning on a default production deliberately does not have.
 			resolveExecutionMode: async () => "live" as const,
 		});
-		await ledgerPort.markOrderId({
-			client_order_id: clientOrderId,
-			receipt: {
-				order_id: orderId,
+		const [verifiedLedger] = await db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.clientOrderId, clientOrderId));
+		await expect(
+			ledgerPort.markOrderId({
 				client_order_id: clientOrderId,
-				status: "filled",
-				filled_size_usdc: 1,
-				fill_price: 0.1,
-				total_shares: 10,
-				submitted_at: "2026-10-08T04:47:47.865Z",
-			},
-		});
+				receipt: {
+					order_id: orderId,
+					client_order_id: clientOrderId,
+					status: "filled",
+					filled_size_usdc: 1,
+					fill_price: 0.1,
+					total_shares: 10,
+					submitted_at: "2026-10-08T04:47:47.865Z",
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
 		await expect(
 			store.applyDataApiFillAccounting(
 				{ ...scope, targetId: targetB },
@@ -2062,7 +2068,8 @@ describe("position-gap runtime persistence", () => {
 		expect(action?.plannerAction.realized_fill_source).toBe(
 			"data_api_activity_position",
 		);
-		expect(ledger?.status).toBe("filled");
+		expect(ledger).toEqual(verifiedLedger);
+		expect(ledger).toMatchObject({ clientOrderId, orderId, status: "filled" });
 		expect(Number(ledger?.price)).toBeCloseTo(0.009295 / 9.3, 8);
 		expect(Number(ledger?.shares)).toBe(9.3);
 		expect(Number(ledger?.feesUsdc)).toBe(0.00046);

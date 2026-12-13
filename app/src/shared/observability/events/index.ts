@@ -21,6 +21,8 @@ export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
 	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
+	// task.1791071082: the leader keeps its one app connection open while a quote session runs (start, stop, ping failure).
+	DB_POOL_KEEP_WARM: "adapter.db_pool.keep_warm",
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.
 	ADAPTER_SANDBOX_PUSH_TOKEN: "adapter.sandbox.push_token",
 	ADAPTER_SANDBOX_TICK: "adapter.sandbox.tick",
@@ -172,6 +174,9 @@ export const EVENT_NAMES = {
 	POLY_WALLET_WATCH_CHAIN_STOPPED: "poly.wallet_watch.chain.stopped",
 
 	POLY_RECONCILER_STATUS_UPDATED: "poly.reconciler.status_updated",
+	// bug.5135: a not_found order resolved from authenticated CLOB trade history
+	// on a closed market (released zero-trade cancel, or a recorded fill).
+	POLY_RECONCILER_NOT_FOUND_RESOLVED: "poly.reconciler.not_found_resolved",
 	// Paper-account fact projection (story.5016). Background work has no HTTP
 	// reqId, so these registry-backed terminal events are the correlation seam.
 	POLY_PAPER_ACCOUNT_ADDRESS_MISMATCH: "poly.paper.account_address_mismatch",
@@ -190,6 +195,35 @@ export const EVENT_NAMES = {
 	// complete, reason, pages, changed legs/rows, stuck events, duration) and one `tick` line.
 	POLY_MARKET_DELTA_REFRESH: "poly.market_delta.refresh",
 	POLY_ALGORITHM_ATTEMPT_COMPLETE: "feature.poly_algorithm.attempt.complete",
+	// Quote session (task.1791071054, poly.market-maker.two-sided): `state` on every session
+	// transition, start, sync and failure (errorCode, never a message); `quote` when the plan's
+	// quotes change; `refusal` when a refusal or block reason changes; `latency` per venue ack
+	// (latency_ms = book change observed -> resting ack, the p95 < 1 s proof read).
+	POLY_QUOTE_SESSION_STATE: "poly.quote_session.state",
+	POLY_QUOTE_SESSION_QUOTE: "poly.quote_session.quote",
+	POLY_QUOTE_SESSION_REFUSAL: "poly.quote_session.refusal",
+	POLY_QUOTE_SESSION_LATENCY: "poly.quote_session.latency",
+	// task.1791071079: one line per venue cancel of a quote session — book frame to cancel ack
+	// (`frame_to_ack_ms`), with the queue, decision, venue and ledger split. The cancel-latency read
+	// (`features/trading/cancel-latency.ts`, `scripts/quant/cancel-latency-read.ts`) takes its p95.
+	POLY_QUOTE_SESSION_CANCEL_TIMING: "poly.quote_session.cancel_timing",
+	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
+	// hysteresis rule, the chosen markets with their inputs, released markets, and the first
+	// excluded markets with reasons. Carries planner_digest (the ranker lives in the planner dir).
+	POLY_MARKET_MAKER_RANK: "poly.market_maker.rank",
+	// One line per minute per lane: venue frame time minus local receipt time (p50/max/min, n) of
+	// the maker's book frames, so a provider clock drift is visible. Ages never use the venue clock.
+	POLY_MARKET_MAKER_CLOCK_SKEW: "poly.market_maker.clock_skew",
+	// Market-data facts (task.1791071064, `@cogni/poly-market-provider` POLYMARKET_BOOK_EVENTS and
+	// POLYMARKET_TOKEN_METADATA_EVENTS): the names repeat the package's values. One book `summary` per
+	// subscribed token per minute, `refused` the first time per interval a token enters a refusal
+	// reason, `listener_error` for a throwing BookTop listener; `token_metadata.unavailable` per
+	// condition and reason at most once a minute.
+	POLY_MARKET_DATA_BOOK_SUMMARY: "poly.market_data.book.summary",
+	POLY_MARKET_DATA_BOOK_REFUSED: "poly.market_data.book.refused",
+	POLY_MARKET_DATA_BOOK_LISTENER_ERROR: "poly.market_data.book.listener_error",
+	POLY_MARKET_DATA_TOKEN_METADATA_UNAVAILABLE:
+		"poly.market_data.token_metadata.unavailable",
 	// Late-settle dry-run scan (task.1791071059): one `scan` tick line (evaluated, eligible,
 	// would-allocate count, reasons histogram) and one `decision` line per moneyline market.
 	POLY_LATE_SETTLE_SCAN: "poly.late_settle.scan",
@@ -197,6 +231,21 @@ export const EVENT_NAMES = {
 	// UMA wait (task.1791071067), info: one line per closed moneyline newer than the in-memory
 	// closedTime high-water mark (finished_at, closed_at, wait_minutes, uma_end_date, series_slug).
 	POLY_LATE_SETTLE_RESOLUTION: "poly.late_settle.resolution",
+	// task.1791071063 — late-settle trading runtime (assignment-gated, live).
+	POLY_LATE_SETTLE_PLACED: "poly.late_settle.placed",
+	POLY_LATE_SETTLE_REFUSED: "poly.late_settle.refused",
+	POLY_LATE_SETTLE_FILLED: "poly.late_settle.filled",
+	POLY_LATE_SETTLE_CANCELLED: "poly.late_settle.cancelled",
+	POLY_LATE_SETTLE_TICK: "poly.late_settle.tick",
+	POLY_LATE_SETTLE_JOB: "poly.late_settle.job",
+	// A venue order whose ledger write failed was cancelled (warn) or could not be (error).
+	POLY_LATE_SETTLE_ORPHAN_CANCEL: "poly.late_settle.orphan_cancel",
+	// A cancel the venue did not confirm as canceled (not_found or still open): the bid stays committed.
+	POLY_LATE_SETTLE_CANCEL_UNCONFIRMED: "poly.late_settle.cancel_unconfirmed",
+	// A placement whose venue outcome is unknown (timeout/unknown error): slot blocked, error level.
+	POLY_LATE_SETTLE_PLACEMENT_UNKNOWN: "poly.late_settle.placement_unknown",
+	// An ambiguous placement matched to a live venue order (attached) or not (unmatched, once).
+	POLY_LATE_SETTLE_PLACEMENT_RECONCILED: "poly.late_settle.placement_reconciled",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 

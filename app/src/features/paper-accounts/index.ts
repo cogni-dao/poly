@@ -14,11 +14,13 @@
 export { derivePaperAccountAddress } from "./paper-account-address";
 export {
   createExecutionVenueResolver,
+  createPaperTenantUserResolver,
   type ExecutionVenue,
   type ExecutionVenueResolver,
   ExecutionVenueUnresolvedError,
   type ExecutionVenueUnresolvedReason,
   LIVE_CONNECTION_KIND,
+  type PaperTenantUserResolver,
 } from "./server/execution-venue";
 export {
   createPaperVenue,

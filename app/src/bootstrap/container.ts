@@ -143,6 +143,7 @@ import {
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { createSelectorConnectionScope } from "@/adapters/server/db/selector-timing";
 import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
+import { holdAppPoolWarm } from "@/adapters/server/db/drizzle.client";
 import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
@@ -225,6 +226,7 @@ import {
 import {
 	createOrderLedger,
 	type OrderLedger,
+	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 } from "@/features/trading";
 import type {
 	AccountService,
@@ -480,10 +482,14 @@ let _topWalletStatsStop: (() => void) | null = null;
 // Hourly market-delta writer stop fn (story.5031). Public Data API + Gamma, service pool.
 let _marketDeltaRefreshStop: (() => void) | null = null;
 
-// Late-settle dry-run scan stop fn (task.1791071059). Public reads only; no orders.
-let _lateSettleScanStop: (() => void) | null = null;
+// Late-settle trading stop fn (task.1791071063). Async: cancels every owned bid.
+let _lateSettleStop: (() => Promise<void>) | null = null;
 // Position-gap lineage retention stop fn (task.1791071028). DB only; every lane.
 let _positionGapLineageRetentionStop: (() => void) | null = null;
+// Market-maker quote session stop fn (task.1791071054). Async: it cancels every
+// owned order before it resolves; the resting sweep is the backstop.
+// One stop per lane (task.1791071081: an environment can run several lanes).
+let _marketMakerQuoteStops: Array<() => Promise<void>> = [];
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
@@ -515,6 +521,15 @@ let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
  */
 function stopAllJobHandles(): void {
 	_jobsEpoch += 1;
+	if (_marketMakerQuoteStops.length > 0) {
+		const stopQuotes = _marketMakerQuoteStops;
+		_marketMakerQuoteStops = [];
+		for (const stopQuote of stopQuotes) {
+			void stopQuote().catch(() => {
+				// Best-effort — the resting sweep cancels any survivor after 10 minutes.
+			});
+		}
+	}
 	if (_reconcilerHandle) {
 		try {
 			_reconcilerHandle.stop();
@@ -587,13 +602,12 @@ function stopAllJobHandles(): void {
 		}
 		_topWalletStatsStop = null;
 	}
-	if (_lateSettleScanStop) {
-		try {
-			_lateSettleScanStop();
-		} catch {
-			// Best-effort.
-		}
-		_lateSettleScanStop = null;
+	if (_lateSettleStop) {
+		const stopLateSettle = _lateSettleStop;
+		_lateSettleStop = null;
+		void stopLateSettle().catch(() => {
+			// Best-effort: an uncancelled bid rests until its market closes.
+		});
 	}
 	if (_marketDeltaRefreshStop) {
 		try {
@@ -1115,6 +1129,7 @@ function createContainer(): Container {
 					POLYGON_PUSD,
 					POLYGON_USDC_E,
 					PolymarketDataApiClient,
+					PolymarketClobPublicClient: ReconcilerClobPublicClient,
 					createPolymarketTargetBookProviderV1,
 					setPolyDataApiRowRejectionSink,
 				} = await import(
@@ -1239,6 +1254,7 @@ function createContainer(): Container {
 				// per-tenant `PolyTradeExecutor` so we hit the right CLOB API creds
 				// (each tenant's creds are derived from their Privy signer). One
 				// reconciler runs on the pod; per-tenant dispatch is internal.
+				const reconcilerClobPublic = new ReconcilerClobPublicClient();
 				const reconcilerHandle = startOrderReconciler({
 					ledger: orderLedger,
 					getOrderForTenant: async (billingAccountId, orderId, mode) => {
@@ -1248,6 +1264,25 @@ function createContainer(): Container {
 								mode,
 							);
 						return executor.getOrder(orderId);
+					},
+					// bug.5135: a not_found order on a closed market is resolved from
+					// the CLOB's market state plus the order's authenticated trades.
+					readMarketClosed: async (conditionId) => {
+						const read =
+							await reconcilerClobPublic.getConditionMetadata(conditionId);
+						return read.ok
+							? read.value.closed || !read.value.acceptingOrders
+							: null;
+					},
+					getOrderTradesForTenant: async (billingAccountId, orderId, query) => {
+						const executor =
+							await executorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						if (!executor.getOrderFillsFromTrades)
+							throw new Error("order_trades_unavailable");
+						return executor.getOrderFillsFromTrades(orderId, query);
 					},
 					logger: mirrorLogger,
 					metrics: noopMetrics,
@@ -2437,61 +2472,159 @@ function createContainer(): Container {
 			}
 		})();
 
-	// task.1791071059 — late-settle dry-run scan. Leader only, public Gamma + CLOB
-	// reads, logs poly.late_settle.* and places nothing. Lanes are code
-	// (LATE_SETTLE_SCAN_LANES), not a secret.
+	// task.1791071063 — late-settle trading runtime. Leader only. Runs ONLY on a
+	// lane with an in-code assignment (LATE_SETTLE_LANE_ASSIGNMENTS); every other
+	// lane logs 0 assignments and reads nothing. Places post-only maker bids
+	// through the tenant executor (authorizeIntent → venue), ledger first.
 	void (async () => {
+		const current = () => epoch === _jobsEpoch;
+		const skip = (reason: string) =>
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
+					phase: "skipped",
+					reason,
+					assignments: 0,
+					lane: env.DEPLOY_ENVIRONMENT ?? "local",
+				},
+				`late-settle not started — ${reason}`,
+			);
 		try {
-			const { isLateSettleScanLane, startLateSettleScanJob } = await import(
-				"@/bootstrap/jobs/late-settle-scan.job"
-			);
-			if (!isLateSettleScanLane(env.DEPLOY_ENVIRONMENT)) {
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
-						phase: "skipped",
-						reason: "lane_disabled",
-						lane: env.DEPLOY_ENVIRONMENT ?? "local",
-					},
-					"late-settle scan skipped — lane_disabled",
-				);
-				return;
-			}
-			const lateSettleRevision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
-			if (!lateSettleRevision) {
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
-						phase: "skipped",
-						reason: "implementation_revision_missing",
-					},
-					"late-settle scan skipped — no build SHA for algorithm lineage",
-				);
-				return;
-			}
-			const { PolymarketSportsResultsClient } = await import(
-				"@cogni/poly-market-provider/adapters/polymarket"
-			);
-			const lateSettleStop = startLateSettleScanJob({
+			const job = await import("@/bootstrap/jobs/late-settle.job");
+			if (!current()) return;
+			const resolved = job.resolveLateSettleLane(env.DEPLOY_ENVIRONMENT);
+			if (!resolved.ok) return skip(resolved.reason);
+			const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+			if (!revision) return skip("implementation_revision_missing");
+			const { billingAccounts } = await import("@cogni/db-schema");
+			const { eq } = await import("drizzle-orm");
+			const [owner] = await serviceDb
+				.select({ ownerUserId: billingAccounts.ownerUserId })
+				.from(billingAccounts)
+				.where(eq(billingAccounts.id, resolved.billingAccountId))
+				.limit(1);
+			if (!current()) return;
+			if (!owner?.ownerUserId) return skip("assignment_account_missing");
+			const { PolymarketSportsResultsClient, PolymarketDataApiClient } =
+				await import("@cogni/poly-market-provider/adapters/polymarket");
+			const lateSettleDataApi = new PolymarketDataApiClient();
+			const tenant = {
+				billing_account_id: resolved.billingAccountId,
+				created_by_user_id: owner.ownerUserId,
+			};
+			const tenantLedger = orderLedger.forTenant(tenant);
+			const stopLateSettle = job.startLateSettleJob({
+				assignment: {
+					assignmentId: `late-settle:${resolved.lane}:${resolved.billingAccountId}:v0`,
+					billingAccountId: resolved.billingAccountId,
+					createdByUserId: owner.ownerUserId,
+					config: resolved.config,
+				},
 				client: new PolymarketSportsResultsClient(),
+				ledger: {
+					listRows: (targetId, limit) =>
+						orderLedger.listRecent({
+							billing_account_id: resolved.billingAccountId,
+							target_id: targetId,
+							limit,
+						}),
+					claimPending: (input) => tenantLedger.claimPending(input),
+					markOrderId: (params) => orderLedger.markOrderId(params),
+					markError: (params) => orderLedger.markError(params),
+					markCanceled: ({ client_order_id, reason }) =>
+						orderLedger.markCanceled({
+							client_order_id,
+							reason:
+								reason === "venue_closed"
+									? "late_settle_venue_closed"
+									: "late_settle_ineligible",
+						}),
+					recordDecision: (input) => tenantLedger.recordDecision(input),
+				},
+				venueFor: async (mode) => {
+					const executor =
+						await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							resolved.billingAccountId,
+							mode,
+						);
+					return {
+						placeBuy: (intent) => executor.placeIntent(intent),
+						cancelOrder: (orderId) => executor.cancelOrder(orderId),
+						getOrder: (orderId) => executor.getOrder(orderId),
+						listOpenOrders: () => executor.listOpenOrders(),
+					};
+				},
+				// bug.5129: pre-warm a live game's token metadata on the account's venue.
+				warmMarket: async (tokenId) => {
+					const venue = await executionVenueResolver(resolved.billingAccountId);
+					const executor =
+						await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							resolved.billingAccountId,
+							venue,
+						);
+					await executor.warmMarket?.(tokenId);
+				},
+				// Our fills on a token at a price since the post: Data API v2
+				// /v2/trades for the account's funder (maker fills included).
+				fills: async ({ mode, tokenId, price, sinceMs }) => {
+					const executor =
+						await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							resolved.billingAccountId,
+							mode,
+						);
+					const trades = await lateSettleDataApi.listUserTrades(
+						executor.funderAddress,
+						{
+							takerOnly: false,
+							sinceTs: Math.floor(sinceMs / 1000),
+							limit: 200,
+							maxPages: 3,
+						},
+					);
+					// 3 pages x 200 rows: a full read may have missed older trades.
+					const capped = trades.length >= 600;
+					let shares = 0;
+					let usdc = 0;
+					for (const t of trades) {
+						if (
+							t.asset === tokenId &&
+							t.side === "BUY" &&
+							Math.abs(t.price - price) < 1e-9
+						) {
+							shares += t.size;
+							usdc += t.size * t.price;
+						}
+					}
+					return { shares, usdc, capped };
+				},
 				logger:
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-				implementationRevision: lateSettleRevision,
+				implementationRevision: revision,
 			});
 			// task.5016 — leadership was lost while this boot was in flight.
-			if (epoch !== _jobsEpoch) {
-				lateSettleStop();
+			if (!current()) {
+				await stopLateSettle();
 				return;
 			}
-			_lateSettleScanStop = lateSettleStop;
+			_lateSettleStop = stopLateSettle;
+			// bug.5129: build the account's executor (Privy resolve, SDK client)
+			// at boot so the first post after a final does not pay for it.
+			void executionVenueResolver(resolved.billingAccountId)
+				.then((venue) =>
+					polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+						resolved.billingAccountId,
+						venue,
+					),
+				)
+				.catch(() => undefined);
 		} catch (err: unknown) {
 			log.error(
 				{
-					event: EVENT_NAMES.POLY_LATE_SETTLE_SCAN,
+					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
 					phase: "boot_failed",
 					err: err instanceof Error ? err.message : String(err),
 				},
-				"late-settle scan boot failed — continuing without dry-run scan",
+				"late-settle boot failed — continuing without it",
 			);
 		}
 	})();
@@ -2707,6 +2840,219 @@ function createContainer(): Container {
 			}
 		})();
 	}
+	// task.1791071054 — the market-maker lane (candidate-a; venue per lane): a
+	// slate of quote sessions, one market each, one by default (task.1791071066).
+	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
+	// lane assignment in code (the paper tenant's billing account and a market
+	// selector), the account resolving to the lane's venue with one active
+	// connection of that kind (its user id comes from that row), a build SHA, the committed planner
+	// digest and the slice-1a book/rules sources. Every await re-checks the
+	// leadership epoch (task.5016) so a lost leader never starts a session.
+		void (async () => {
+			const current = () => epoch === _jobsEpoch;
+			const skip = (lane: string, reason: string) =>
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "skipped",
+						reason,
+						lane,
+					},
+					`market-maker quote session not started — ${reason}`,
+				);
+			try {
+				const quoteJob = await import(
+					"@/bootstrap/jobs/market-maker-quote.job"
+				);
+				if (!current()) return;
+				// task.1791071081 — one resolution per assignment of this environment.
+				const lanes: import("@/features/copy-trade/market-maker-lane/lane").ResolvedMarketMakerLane[] =
+					[];
+				for (const resolved of quoteJob.resolveMarketMakerLane(
+					env.DEPLOY_ENVIRONMENT,
+				)) {
+					if (resolved.ok) lanes.push(resolved.lane);
+					else skip(resolved.lane, resolved.reason);
+				}
+				if (lanes.length === 0) return;
+				const skipAll = (reason: string) => {
+					for (const lane of lanes) skip(lane.lane, reason);
+				};
+				const polygonWssUrl =
+					env.POLYGON_RPC_WSS_URL ??
+					env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
+				if (!polygonWssUrl) return skipAll("chain_source_disabled");
+				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+				if (!revision) return skipAll("implementation_revision_missing");
+				const [
+					digest,
+					feedModule,
+					laneModule,
+					gammaModule,
+					sourcesModule,
+					paperModule,
+					riskModule,
+				] = await Promise.all([
+					import("@/features/copy-trade/market-maker-planner-digest"),
+					import("@/features/copy-trade/market-maker-lane/facts-feed"),
+					import("@/features/copy-trade/market-maker-lane/lane"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/bootstrap/jobs/market-maker-sources"),
+					import("@/features/paper-accounts"),
+					import("@/features/copy-trade/market-maker-lane/risk"),
+				]);
+				if (!current()) return;
+				// Each lane boots on its own: one lane's refusal or failure never
+				// blocks another.
+				const bootLane = async (
+					resolvedLane: (typeof lanes)[number],
+				): Promise<void> => {
+					let sources: { close(): Promise<void> } | null = null;
+					try {
+						const { billingAccountId, venue: laneVenue } = resolvedLane;
+						const venue = await executionVenueResolver(billingAccountId).catch(
+							() => null,
+						);
+						if (!current()) return;
+						if (venue !== laneVenue)
+							return skip(resolvedLane.lane, "assignment_venue_mismatch");
+						const createdByUserId =
+							await paperModule.createPaperTenantUserResolver({
+								db: serviceDb as unknown as Parameters<
+									typeof paperModule.createPaperTenantUserResolver
+								>[0]["db"],
+								kind:
+									laneVenue === "live"
+										? paperModule.LIVE_CONNECTION_KIND
+										: "paper",
+							})(billingAccountId);
+						if (!current()) return;
+						if (!createdByUserId)
+							return skip(resolvedLane.lane, "assignment_connection_missing");
+						const providerLog =
+							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+						const marketSources = sourcesModule.createMarketMakerSources(
+							providerLog,
+							laneVenue,
+							resolvedLane.lane,
+						);
+						if (!marketSources)
+							return skip(resolvedLane.lane, "facts_feed_unavailable");
+						sources = marketSources;
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								laneVenue,
+							);
+						if (!current()) {
+							await marketSources.close();
+							return;
+						}
+						const gamma = new gammaModule.GammaLiveGameClient();
+						const laneHandle = laneModule.startMarketMakerLane({
+							lane: { ...resolvedLane, createdByUserId },
+							isCurrent: current,
+							// task.1791071081 — the ranked universe, with truncation reported.
+							listUniverse: (window) => gamma.readSportsUniverse(window),
+							listGameMarkets: (window) =>
+								resolvedLane.market.kind === "ranked_universe"
+									? gamma
+											.readSportsUniverse(window)
+											.then((read) => read.markets)
+									: resolvedLane.market.kind === "live_soccer_then_nba"
+										? gamma.listCanaryMarkets(window)
+										: resolvedLane.market.kind === "live_nba_moneyline_and_total"
+											? gamma.listMoneylinesAndNbaTotals(window)
+											: gamma.listMoneylines(window),
+							// task.1791071078 — the canary's loss stop, budget and open-cost
+							// cap: the maker's own fills in the ledger, marked at Gamma prices.
+							...(resolvedLane.risk === undefined
+								? {}
+								: {
+										readRisk: riskModule.createMarketMakerRiskReader({
+											limits: resolvedLane.risk,
+											algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+											exposureSince: (args) =>
+												orderLedger
+													.forTenant({
+														billing_account_id: billingAccountId,
+														created_by_user_id: createdByUserId,
+													})
+													.algorithmExposureSince(args),
+											readMarks: (conditionIds) =>
+												gamma.readMarkets(conditionIds),
+										}),
+									}),
+							readConditionTokens: async (conditionId) =>
+								(await gamma.readMarket(conditionId))?.tokens ?? null,
+							createFeed: (assignment) =>
+								feedModule.createMarketMakerFactsFeed({
+									assignment,
+									books: marketSources.books,
+									readMetadata: marketSources.readMetadata,
+									readGame: async (conditionId) =>
+										(await gamma.readMarket(conditionId))?.state ?? null,
+									wallNow: Date.now,
+									logger: providerLog,
+								}),
+							// task.1791071082 — the leader's app connection stays open while
+							// a session quotes, so no ledger or decision write pays a reconnect.
+							startJob: (assignment, facts) =>
+								withAppPoolWarm(() =>
+									quoteJob.startMarketMakerQuoteJob({
+									assignment,
+									facts,
+									ledger: orderLedger,
+									venue: {
+										placeOrder: (intent) => executor.placeIntent(intent),
+										cancelOrder: (orderId) =>
+											executor.cancelOrderWithOutcome(orderId),
+										getOrder: (orderId) => executor.getOrder(orderId),
+									},
+									// task.1791071082 — the executor above is bound to laneVenue.
+									executionMode: laneVenue,
+									implementationRevision: revision,
+									plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+									logger: providerLog,
+								}),
+								),
+							logger: providerLog,
+							plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+						});
+						const stopLane = async () => {
+							await laneHandle.stop();
+							await marketSources.close();
+						};
+						if (!current()) {
+							await stopLane();
+							return;
+						}
+						_marketMakerQuoteStops.push(stopLane);
+					} catch (err: unknown) {
+						await sources?.close().catch(() => {});
+						log.error(
+							{
+								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+								phase: "boot_failed",
+								lane: resolvedLane.lane,
+								errorCode: err instanceof Error ? err.name : "unknown",
+							},
+							"market-maker quote session boot failed — continuing without it",
+						);
+					}
+				};
+				await Promise.all(lanes.map((lane) => bootLane(lane)));
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "boot_failed",
+						errorCode: err instanceof Error ? err.name : "unknown",
+					},
+					"market-maker quote session boot failed — continuing without it",
+				);
+			}
+		})();
 	}; // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant
@@ -3395,4 +3741,30 @@ export function resolveServiceDb(): Database {
  */
 export function resolveServiceReadDb(): Database {
 	return getServiceReadDb();
+}
+
+/**
+ * Run `start` while holding the app pool warm (task.1791071082); the hold is
+ * released when the returned handle stops, or at once if `start` throws.
+ */
+function withAppPoolWarm<H extends { stop(): Promise<void> }>(
+	start: () => H,
+): H {
+	const release = holdAppPoolWarm();
+	try {
+		const handle = start();
+		return {
+			...handle,
+			stop: async () => {
+				try {
+					await handle.stop();
+				} finally {
+					release();
+				}
+			},
+		};
+	} catch (error) {
+		release();
+		throw error;
+	}
 }

@@ -3,25 +3,33 @@
 
 /**
  * Module: `@features/copy-trade/late-settle/plan`
- * Purpose: Pure `poly.late-settle` planner. Ranks unresolved sports markets whose
- *   official final is already known and sizes one maker BUY per market.
+ * Purpose: Pure `poly.late-settle` planner. On an official final, rests one
+ *   post-only maker BUY on the winning token at each configured ladder level
+ *   (default 0.990 / 0.995), sized from the assignment's allocated cash.
  * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue calls.
  *   The runtime supplies `nowMs` and every fact.
  * Invariants:
- *   - OFFICIAL_FINAL_REQUIRED — every allocated (and would-allocate) row carries a
- *     fresh official-final result fact whose winner is the row's token. Book
- *     prices never qualify a market on their own.
- *   - UNKNOWN_IS_UNAVAILABLE — an unknown review state, fee, tick, min size, book or forecast
- *     refuses the row (`invalid_facts`); it is never read as zero.
- *   - MAKER_ONLY — the limit is best ask minus one tick, strictly below the ask,
- *     so the bid never crosses. No taker path exists here.
- *   - TAIL_STOP_FAIL_CLOSED — without an approved tail-stop rate (spike.5009)
- *     every candidate row is `tail_stop`; `wouldAllocate` records the ranking.
- *   - STABLE_ORDER — rank by USDC per locked hour desc, ties by conditionId asc.
- *   - SHARED_CASH — cash is debited after each allocated row in rank order.
+ *   - OFFICIAL_FINAL_REQUIRED — every allocated row carries a fresh official-final
+ *     result fact whose winner is the row's token. Book prices never qualify a
+ *     market on their own; a book-only market is refused before any book matters.
+ *   - UNKNOWN_IS_UNAVAILABLE — an unknown fee, tick, min size, book or tail
+ *     history refuses the row (`invalid_facts`); it is never read as zero.
+ *   - REVIEW_TRUE_REFUSES — `pendingReview` true (Gamma review/dispute) refuses;
+ *     null (no UMA proposal yet) is allowed for entry (late-settle-algorithm,
+ *     inbox 7f522843, decision B2).
+ *   - MAKER_ONLY — a level at or above a visible best ask is skipped
+ *     (`would_cross`). No ask is required. Levels are < 0.999 by schema.
+ *   - ONE_PLACEMENT_PER_LEVEL — a level already placed on a condition (any
+ *     status) is never planned again (`already_placed`).
+ *   - FRESH_FINAL_ONLY — a final older than `maxFinalAgeSec` is refused
+ *     (`final_too_old`): the edge lives in the first minutes after the final.
+ *   - TAIL_STOP_LATCH — when the tenant's resolved late-settle conditions that
+ *     paid zero exceed `tailStopRate` of those entered, every row is `tail_stop`.
+ *   - STABLE_ORDER — markets rank by USDC per locked hour desc, ties by conditionId.
+ *   - SHARED_CASH — cash = allocation − committed; debited per allocated level.
  * Side-effects: none.
- * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-murmur-3a0837b4
- *   (late-settle-algorithm), task.1791071059, story.5038
+ * Links: https://poly.cognidao.org/knowledge/late-settle-algorithm, story.5038,
+ *   task.1791071063
  * @public
  */
 
@@ -44,9 +52,9 @@ export interface LateSettleResultFact {
 	readonly gameId: string;
 	readonly winnerTokenId: string;
 	readonly status: "final";
-	/** Review/protest pending at the source; null = unknowable. Only false allows. */
+	/** Review/dispute at the source: true refuses; false and null (no UMA proposal yet) allow (B2). */
 	readonly pendingReview: boolean | null;
-	/** When the source announced the final (ms epoch). */
+	/** When the source finished the game (Gamma finishedTimestamp, ms epoch). */
 	readonly publishedAtMs: number;
 	/** When the runtime last observed the final at the source (ms epoch). */
 	readonly observedAtMs: number;
@@ -60,83 +68,89 @@ export interface LateSettleCandidate {
 	readonly losingTokenId: string;
 	/** Best ask for the winning token; null = empty ask side. */
 	readonly bestAsk: number | null;
-	/** Visible best-ask depth: an opportunity bound, never a fill guarantee. */
-	readonly opportunityDepthShares: number | null;
 	readonly tickSize: number | null;
 	readonly minOrderShares: number | null;
 	/** Maker fee in USDC per share. null = fee policy unknown → refused. */
 	readonly makerFeePerShare: number | null;
 	readonly bookObservedAtMs: number | null;
 	readonly resultFact: LateSettleResultFact | null;
+	/** Ladder levels already placed on this condition (any status). */
+	readonly placedLevels: readonly number[];
+	/** Late-settle cash still committed on this condition (reserved + held). */
+	readonly heldCostUsdc: number;
+}
+
+/** Resolved late-settle conditions of this tenant; null = unreadable → blocks. */
+export interface LateSettleTailHistory {
+	readonly entered: number;
+	readonly toZero: number;
 }
 
 export interface LateSettleConfig {
-	readonly askMin: number;
-	readonly askMax: number;
-	/** Minimum 1 − limit − fee per share, USDC. */
+	/** Bid ladder, walked in this order. Each level is < 0.999. */
+	readonly levels: readonly number[];
+	/** Minimum 1 − level − fee per share, USDC. */
 	readonly marginPerShare: number;
 	readonly perMarketFraction: number;
 	readonly allocatedCashUsdc: number;
 	readonly resultMaxAgeSec: number;
 	readonly bookMaxAgeSec: number;
-	/** spike.5009 approved resolution-to-zero rate; null = not approved. */
-	readonly tailStopRate: number | null;
-	/** Forecast hours from final to resolution (model input, with provenance). */
+	/** A final older than this (now − finishedTimestamp) is refused. */
+	readonly maxFinalAgeSec: number;
+	/** Latch: entry stops when toZero / entered exceeds this. */
+	readonly tailStopRate: number;
+	/** Pricing loss rate: a level needs (1−r)·net − r·cost > 0 (design review B3). */
+	readonly pricingLossRate: number;
+	/** Forecast hours from final to resolution (ranking input, with provenance). */
 	readonly forecastResolutionHours: number;
 	readonly forecastProvenance: string;
 }
 
 export const DEFAULT_LATE_SETTLE_CONFIG: Omit<
 	LateSettleConfig,
-	"allocatedCashUsdc"
+	"allocatedCashUsdc" | "tailStopRate"
 > = Object.freeze({
-	askMin: 0.95,
-	askMax: 0.995,
-	marginPerShare: 0.005,
+	levels: [0.99, 0.995],
+	marginPerShare: 0.002,
 	perMarketFraction: 0.1,
 	resultMaxAgeSec: 60,
 	bookMaxAgeSec: 5,
-	tailStopRate: null,
+	maxFinalAgeSec: 300,
+	// story.5038 design review B3 (wia-ee193695): pricing loss rate 0.001.
+	pricingLossRate: 0.001,
+	// spike.5009: median finish-to-close ~120 min on the closed-moneyline page.
 	forecastResolutionHours: 2,
-	forecastProvenance: "uncalibrated-default-2h",
+	forecastProvenance: "spike.5009-finish-to-close-median-2h",
 });
 
-export interface LateSettleScore {
-	readonly netPerShare: number;
-	/** null when no approved tail rate prices the zero-payout loss. */
-	readonly lossAdjustedPerShare: number | null;
-	readonly plannedShares: number;
-	readonly forecastResolutionHours: number;
-	readonly usdcPerLockedHour: number;
-}
-
-export interface LateSettleSizing {
-	readonly shares: number;
-	readonly notionalUsdc: number;
+export interface LateSettlePlanInput {
+	readonly nowMs: number;
+	readonly candidates: readonly LateSettleCandidate[];
+	/** Cash committed by every open or held late-settle position of the tenant. */
+	readonly committedCashUsdc: number;
+	readonly tailHistory: LateSettleTailHistory | null;
 }
 
 export interface LateSettleRow {
 	readonly conditionId: string;
 	readonly slug: string;
 	readonly tokenId: string;
+	/** Ladder level; null on a market-level refusal. */
+	readonly level: number | null;
 	readonly reason: LateSettleReason;
 	/** Sub-reason for logs: which guard refused. */
 	readonly detail: string;
 	readonly ask: number | null;
-	readonly limit: number | null;
-	readonly score: LateSettleScore | null;
-	/** Set only when reason=allocated. */
-	readonly allocation: LateSettleSizing | null;
-	/** What allocation would size with the tail stop lifted (dry-run evidence). */
-	readonly wouldAllocate: LateSettleSizing | null;
+	readonly shares: number | null;
+	readonly notionalUsdc: number | null;
+	readonly netPerShare: number | null;
+	readonly finalAgeSec: number | null;
 	readonly resultFact: LateSettleResultFact | null;
-	readonly resultAgeSec: number | null;
 }
 
 export interface LateSettlePlan {
 	readonly rows: readonly LateSettleRow[];
 	readonly allocatedUsdc: number;
-	readonly wouldAllocateUsdc: number;
 	readonly remainingCashUsdc: number;
 	readonly reasonCounts: Readonly<Record<LateSettleReason, number>>;
 }
@@ -147,46 +161,57 @@ function finitePositive(value: number | null): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
-function roundToTick(price: number, tick: number): number {
-	const decimals = Math.max(0, Math.ceil(-Math.log10(tick)) + 1);
-	return Number((Math.round(price / tick) * tick).toFixed(decimals));
+function onTick(price: number, tick: number): boolean {
+	const steps = price / tick;
+	return Math.abs(steps - Math.round(steps)) < 1e-6;
+}
+
+export function levelKey(level: number): string {
+	return level.toFixed(4);
+}
+
+function hasLevel(levels: readonly number[], level: number): boolean {
+	return levels.some((l) => levelKey(l) === levelKey(level));
+}
+
+interface LevelPlan {
+	readonly level: number;
+	readonly shares: number;
+	readonly unit: number;
+	readonly netPerShare: number;
 }
 
 type Screened =
-	| { kind: "refused"; row: LateSettleRow }
+	| { kind: "refused"; rows: LateSettleRow[] }
 	| {
 			kind: "candidate";
 			candidate: LateSettleCandidate;
-			ask: number;
-			limit: number;
-			fee: number;
-			score: LateSettleScore;
-			resultAgeSec: number;
+			levels: LevelPlan[];
+			skipped: LateSettleRow[];
+			score: number;
+			finalAgeSec: number;
 	  };
 
-function refused(
+function row(
 	c: LateSettleCandidate,
 	reason: LateSettleReason,
 	detail: string,
 	extra: Partial<LateSettleRow> = {},
-): Screened {
+): LateSettleRow {
 	return {
-		kind: "refused",
-		row: {
-			conditionId: c.conditionId,
-			slug: c.slug,
-			tokenId: c.winningTokenId,
-			reason,
-			detail,
-			ask: c.bestAsk,
-			limit: null,
-			score: null,
-			allocation: null,
-			wouldAllocate: null,
-			resultFact: c.resultFact,
-			resultAgeSec: null,
-			...extra,
-		},
+		conditionId: c.conditionId,
+		slug: c.slug,
+		tokenId: c.winningTokenId,
+		level: null,
+		reason,
+		detail,
+		ask: c.bestAsk,
+		shares: null,
+		notionalUsdc: null,
+		netPerShare: null,
+		finalAgeSec: null,
+		resultFact: c.resultFact,
+		...extra,
 	};
 }
 
@@ -194,139 +219,154 @@ function screen(
 	c: LateSettleCandidate,
 	config: LateSettleConfig,
 	nowMs: number,
-	perMarketCapUsdc: number,
 ): Screened {
-	// OFFICIAL_FINAL_REQUIRED — checked first, before token or book facts, so a
-	// book-only market is always refused, whatever its price.
+	const refuse = (
+		reason: LateSettleReason,
+		detail: string,
+		extra: Partial<LateSettleRow> = {},
+	): Screened => ({ kind: "refused", rows: [row(c, reason, detail, extra)] });
+	// OFFICIAL_FINAL_REQUIRED — first, so a book-only market is always refused.
 	const fact = c.resultFact;
-	if (fact === null) return refused(c, "not_eligible", "no_official_final");
+	if (fact === null) return refuse("not_eligible", "no_official_final");
 	if (
 		!c.conditionId ||
 		!c.winningTokenId ||
 		!c.losingTokenId ||
 		c.winningTokenId === c.losingTokenId
 	) {
-		return refused(c, "invalid_facts", "token_mapping_invalid");
+		return refuse("invalid_facts", "token_mapping_invalid");
 	}
-	if (fact.status !== "final" || fact.pendingReview !== false) {
-		return refused(
-			c,
-			"not_eligible",
-			fact.pendingReview === null ? "review_unknown" : "final_not_cleared",
-		);
+	if (fact.status !== "final" || fact.pendingReview === true) {
+		return refuse("not_eligible", "final_not_cleared");
 	}
 	if (fact.winnerTokenId !== c.winningTokenId) {
-		return refused(c, "invalid_facts", "winner_token_mismatch");
+		return refuse("invalid_facts", "winner_token_mismatch");
 	}
+	const finalAgeSec = (nowMs - fact.publishedAtMs) / 1000;
 	const resultAgeSec = (nowMs - fact.observedAtMs) / 1000;
 	if (
 		!Number.isFinite(resultAgeSec) ||
 		resultAgeSec < 0 ||
 		resultAgeSec > config.resultMaxAgeSec ||
+		!Number.isFinite(finalAgeSec) ||
 		fact.publishedAtMs > fact.observedAtMs
 	) {
-		return refused(c, "invalid_facts", "result_stale", { resultAgeSec });
+		return refuse("invalid_facts", "result_stale", { finalAgeSec });
+	}
+	if (finalAgeSec > config.maxFinalAgeSec) {
+		return refuse("not_eligible", "final_too_old", { finalAgeSec });
 	}
 	if (
 		c.bookObservedAtMs === null ||
 		(nowMs - c.bookObservedAtMs) / 1000 > config.bookMaxAgeSec ||
 		nowMs < c.bookObservedAtMs
 	) {
-		return refused(c, "invalid_facts", "book_stale", { resultAgeSec });
+		return refuse("invalid_facts", "book_stale", { finalAgeSec });
 	}
 	if (!finitePositive(c.tickSize) || !finitePositive(c.minOrderShares)) {
-		return refused(c, "invalid_facts", "market_constraints_unknown", {
-			resultAgeSec,
+		return refuse("invalid_facts", "market_constraints_unknown", {
+			finalAgeSec,
 		});
 	}
-	// UNKNOWN_IS_UNAVAILABLE — never read an unknown fee as zero.
 	if (
 		c.makerFeePerShare === null ||
 		!Number.isFinite(c.makerFeePerShare) ||
 		c.makerFeePerShare < 0
 	) {
-		return refused(c, "invalid_facts", "fee_unknown", { resultAgeSec });
-	}
-	if (
-		!Number.isFinite(config.forecastResolutionHours) ||
-		config.forecastResolutionHours <= 0
-	) {
-		return refused(c, "invalid_facts", "forecast_unavailable", {
-			resultAgeSec,
-		});
-	}
-	const ask = c.bestAsk;
-	if (ask === null || !Number.isFinite(ask)) {
-		return refused(c, "not_eligible", "no_ask", { resultAgeSec });
-	}
-	if (ask < config.askMin - EPS || ask > config.askMax + EPS) {
-		return refused(c, "not_eligible", "ask_out_of_band", { resultAgeSec });
-	}
-	// MAKER_ONLY — one tick below the ask never crosses it.
-	const limit = roundToTick(ask - c.tickSize, c.tickSize);
-	if (!(limit > 0 && limit < ask)) {
-		return refused(c, "invalid_facts", "limit_unrepresentable", {
-			resultAgeSec,
-		});
+		return refuse("invalid_facts", "fee_unknown", { finalAgeSec });
 	}
 	const fee = c.makerFeePerShare;
-	const netPerShare = 1 - limit - fee;
-	if (netPerShare < config.marginPerShare - EPS) {
-		return refused(c, "edge_too_small", "below_margin", {
-			resultAgeSec,
-			limit,
-		});
-	}
-	const tail = config.tailStopRate;
-	const lossAdjustedPerShare =
-		tail === null ? null : (1 - tail) * netPerShare - tail * (limit + fee);
-	if (lossAdjustedPerShare !== null && lossAdjustedPerShare <= 0) {
-		return refused(c, "edge_too_small", "loss_adjusted_nonpositive", {
-			resultAgeSec,
-			limit,
-		});
-	}
-	const depth = finitePositive(c.opportunityDepthShares) ? c.opportunityDepthShares : 0;
-	const plannedShares = Math.floor(
-		Math.min(depth, perMarketCapUsdc / (limit + fee)) + EPS,
+	const tick = c.tickSize;
+	const minShares = c.minOrderShares;
+	const marketCap = Math.max(
+		0,
+		Math.min(
+			10,
+			config.allocatedCashUsdc * 0.1,
+			config.allocatedCashUsdc * config.perMarketFraction,
+		) - c.heldCostUsdc,
 	);
-	const perShare = lossAdjustedPerShare ?? netPerShare;
+	const levelCap = Math.min(
+		5,
+		(config.allocatedCashUsdc * config.perMarketFraction) /
+			Math.max(1, config.levels.length),
+	);
+	let marketLeft = marketCap;
+	const levels: LevelPlan[] = [];
+	const skipped: LateSettleRow[] = [];
+	for (const level of config.levels) {
+		const skip = (reason: LateSettleReason, detail: string) =>
+			skipped.push(row(c, reason, detail, { level, finalAgeSec }));
+		if (hasLevel(c.placedLevels, level)) {
+			skip("not_eligible", "already_placed");
+			continue;
+		}
+		if (!(level > 0 && level < 0.999) || !onTick(level, tick)) {
+			skip("invalid_facts", "level_unrepresentable");
+			continue;
+		}
+		// MAKER_ONLY — never at or through a visible ask.
+		if (c.bestAsk !== null && level >= c.bestAsk - EPS) {
+			skip("not_eligible", "would_cross");
+			continue;
+		}
+		const unit = level + fee;
+		const netPerShare = 1 - unit;
+		if (netPerShare < config.marginPerShare - EPS) {
+			skip("edge_too_small", "below_margin");
+			continue;
+		}
+		const r = config.pricingLossRate;
+		if ((1 - r) * netPerShare - r * unit <= EPS) {
+			skip("edge_too_small", "loss_adjusted_nonpositive");
+			continue;
+		}
+		const shares = Math.floor(Math.min(levelCap, marketLeft) / unit + EPS);
+		if (shares < minShares) {
+			skip("no_capacity", "below_min_size");
+			continue;
+		}
+		marketLeft -= shares * unit;
+		levels.push({ level, shares, unit, netPerShare });
+	}
+	const score =
+		levels.reduce((s, l) => s + l.netPerShare * l.shares, 0) /
+		config.forecastResolutionHours;
 	return {
 		kind: "candidate",
 		candidate: c,
-		ask,
-		limit,
-		fee,
-		resultAgeSec,
-		score: {
-			netPerShare,
-			lossAdjustedPerShare,
-			plannedShares,
-			forecastResolutionHours: config.forecastResolutionHours,
-			usdcPerLockedHour:
-				(perShare * plannedShares) / config.forecastResolutionHours,
-		},
+		levels,
+		skipped,
+		score,
+		finalAgeSec,
 	};
 }
 
 /** Pure late-settle plan. `nowMs` is supplied by the runtime. */
 export function planLateSettle(input: {
-	readonly nowMs: number;
-	readonly candidates: readonly LateSettleCandidate[];
+	readonly input: LateSettlePlanInput;
 	readonly config: LateSettleConfig;
 }): LateSettlePlan {
-	const { config, nowMs } = input;
-	const cash = Math.max(0, config.allocatedCashUsdc);
-	const perMarketCapUsdc = cash * config.perMarketFraction;
+	const { config } = input;
+	const { nowMs, candidates, committedCashUsdc, tailHistory } = input.input;
 	const refusedRows: LateSettleRow[] = [];
 	const ranked: Extract<Screened, { kind: "candidate" }>[] = [];
-	for (const c of input.candidates) {
-		const s = screen(c, config, nowMs, perMarketCapUsdc);
-		if (s.kind === "refused") refusedRows.push(s.row);
-		else ranked.push(s);
+	for (const c of candidates) {
+		const s =
+			config.allocatedCashUsdc * config.perMarketFraction > 10 + EPS
+				? {
+						kind: "refused" as const,
+						rows: [row(c, "invalid_facts", "market_cap_exceeds_10")],
+					}
+				: screen(c, config, nowMs);
+		if (s.kind === "refused") refusedRows.push(...s.rows);
+		else {
+			ranked.push(s);
+			refusedRows.push(...s.skipped);
+		}
 	}
 	ranked.sort((a, b) => {
-		const d = b.score.usdcPerLockedHour - a.score.usdcPerLockedHour;
+		const d = b.score - a.score;
 		if (Math.abs(d) > EPS) return d;
 		return a.candidate.conditionId < b.candidate.conditionId
 			? -1
@@ -334,61 +374,74 @@ export function planLateSettle(input: {
 				? 1
 				: 0;
 	});
-
-	const tailStopped = config.tailStopRate === null;
-	let remaining = cash;
+	// UNKNOWN_IS_UNAVAILABLE + TAIL_STOP_LATCH.
+	const tailDetail =
+		tailHistory === null
+			? "tail_history_unavailable"
+			: tailHistory.entered > 0 &&
+					tailHistory.toZero / tailHistory.entered > config.tailStopRate
+				? "tail_stop_latched"
+				: null;
+	let remaining = Math.max(0, config.allocatedCashUsdc - committedCashUsdc);
 	let allocatedUsdc = 0;
-	let wouldAllocateUsdc = 0;
+	const eventAllocated = new Map<string, number>();
+	const eventHeld = new Map<string, number>();
+	for (const c of candidates) {
+		const eventId = c.resultFact?.eventId ?? c.conditionId;
+		eventHeld.set(
+			eventId,
+			Math.max(eventHeld.get(eventId) ?? 0, c.heldCostUsdc),
+		);
+	}
+	const eventCap = Math.min(
+		10,
+		config.allocatedCashUsdc * 0.1,
+		config.allocatedCashUsdc * config.perMarketFraction,
+	);
 	const rows: LateSettleRow[] = [];
 	for (const r of ranked) {
 		const c = r.candidate;
-		const unit = r.limit + r.fee;
-		const shares = Math.floor(
-			Math.min(r.score.plannedShares, remaining / unit) + EPS,
-		);
-		const base = {
-			conditionId: c.conditionId,
-			slug: c.slug,
-			tokenId: c.winningTokenId,
-			ask: r.ask,
-			limit: r.limit,
-			score: r.score,
-			resultFact: c.resultFact,
-			resultAgeSec: r.resultAgeSec,
-		};
-		if (shares < (c.minOrderShares ?? Number.POSITIVE_INFINITY)) {
-			rows.push({
-				...base,
-				reason: "no_capacity",
-				detail: r.score.plannedShares <= 0 ? "no_depth" : "below_min_size",
-				allocation: null,
-				wouldAllocate: null,
-			});
-			continue;
-		}
-		const sizing: LateSettleSizing = {
-			shares,
-			notionalUsdc: Number((shares * unit).toFixed(6)),
-		};
-		remaining -= sizing.notionalUsdc;
-		if (tailStopped) {
-			wouldAllocateUsdc += sizing.notionalUsdc;
-			rows.push({
-				...base,
-				reason: "tail_stop",
-				detail: "tail_stop_rate_unapproved",
-				allocation: null,
-				wouldAllocate: sizing,
-			});
-		} else {
-			allocatedUsdc += sizing.notionalUsdc;
-			rows.push({
-				...base,
-				reason: "allocated",
-				detail: "allocated",
-				allocation: sizing,
-				wouldAllocate: sizing,
-			});
+		for (const l of r.levels) {
+			const base = {
+				level: l.level,
+				netPerShare: l.netPerShare,
+				finalAgeSec: r.finalAgeSec,
+			};
+			if (tailDetail !== null) {
+				rows.push(
+					row(
+						c,
+						tailHistory === null ? "invalid_facts" : "tail_stop",
+						tailDetail,
+						base,
+					),
+				);
+				continue;
+			}
+			const eventId = c.resultFact?.eventId ?? c.conditionId;
+			const eventRemaining = Math.max(
+				0,
+				eventCap -
+					(eventHeld.get(eventId) ?? 0) -
+					(eventAllocated.get(eventId) ?? 0),
+			);
+			const shares = Math.floor(
+				Math.min(l.shares, remaining / l.unit, eventRemaining / l.unit) + EPS,
+			);
+			if (shares < (c.minOrderShares ?? Number.POSITIVE_INFINITY)) {
+				rows.push(row(c, "no_capacity", "cash_exhausted", base));
+				continue;
+			}
+			const notionalUsdc = Number((shares * l.level).toFixed(6));
+			remaining -= shares * l.unit;
+			allocatedUsdc += notionalUsdc;
+			eventAllocated.set(
+				eventId,
+				(eventAllocated.get(eventId) ?? 0) + shares * l.unit,
+			);
+			rows.push(
+				row(c, "allocated", "allocated", { ...base, shares, notionalUsdc }),
+			);
 		}
 	}
 	refusedRows.sort((a, b) =>
@@ -398,11 +451,10 @@ export function planLateSettle(input: {
 	const reasonCounts = Object.fromEntries(
 		LATE_SETTLE_REASONS.map((r) => [r, 0]),
 	) as Record<LateSettleReason, number>;
-	for (const row of all) reasonCounts[row.reason] += 1;
+	for (const r of all) reasonCounts[r.reason] += 1;
 	return {
 		rows: all,
 		allocatedUsdc: Number(allocatedUsdc.toFixed(6)),
-		wouldAllocateUsdc: Number(wouldAllocateUsdc.toFixed(6)),
 		remainingCashUsdc: Number(Math.max(0, remaining).toFixed(6)),
 		reasonCounts,
 	};

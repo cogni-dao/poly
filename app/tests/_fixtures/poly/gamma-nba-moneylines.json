@@ -1,0 +1,146 @@
+{
+ "source": "gamma-api.polymarket.com /markets",
+ "capturedAt": "2026-12-10T23:58:00Z",
+ "market": [
+  {
+   "conditionId": "0xe5452abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718",
+   "slug": "nba-cle-mia-2026-12-10",
+   "question": "Cavaliers vs. Heat",
+   "sportsMarketType": "moneyline",
+   "acceptingOrders": true,
+   "closed": false,
+   "outcomes": "[\"Cavaliers\", \"Heat\"]",
+   "clobTokenIds": "[\"55951334742819832417908353635504101585649649532376881575066367742283377976964\", \"56700973662201434601100837432812513130261736688561775112734939251238504188637\"]",
+   "gameStartTime": "2026-12-11 00:30:00+00",
+   "endDate": "2026-12-11T00:30:00Z",
+   "events": [
+    {
+     "id": "1472348",
+     "slug": "nba-cle-mia-2026-12-10",
+     "startTime": "2026-12-11T00:30:00Z",
+     "period": "NS"
+    }
+   ]
+  }
+ ],
+ "moneylines": [
+  {
+   "conditionId": "0x14c495f621539a7b547303386f55b5c272cd3a90682bd9e05dc1ad6c291c332f",
+   "slug": "nba-nyk-cha-2026-12-10",
+   "question": "Knicks vs. Hornets",
+   "sportsMarketType": "moneyline",
+   "acceptingOrders": true,
+   "closed": false,
+   "outcomes": "[\"Knicks\", \"Hornets\"]",
+   "clobTokenIds": "[\"105251303980849798823879251353262233729326321558401680141414306797553250075509\", \"40544681312501601367346305915136428280874655169280623595073815154267317306976\"]",
+   "gameStartTime": "2026-12-11 00:00:00+00",
+   "endDate": "2026-12-11T00:00:00Z",
+   "events": [
+    {
+     "id": "1472344",
+     "slug": "nba-nyk-cha-2026-12-10",
+     "startTime": "2026-12-11T00:00:00Z",
+     "period": "NS"
+    }
+   ]
+  },
+  {
+   "conditionId": "0x422aea37a7efc981706dc8fa0393c84cb33840375db4cbede7d4d6051882e307",
+   "slug": "nba-chi-orl-2026-12-10",
+   "question": "Bulls vs. Magic",
+   "sportsMarketType": "moneyline",
+   "acceptingOrders": true,
+   "closed": false,
+   "outcomes": "[\"Bulls\", \"Magic\"]",
+   "clobTokenIds": "[\"92387432842425815184985199952744444402554843736040980818914698642921506465770\", \"5159615384860592230290835849961424918513816523309588052859660462561258506544\"]",
+   "gameStartTime": "2026-12-11 00:00:00+00",
+   "endDate": "2026-12-11T00:00:00Z",
+   "events": [
+    {
+     "id": "1472345",
+     "slug": "nba-chi-orl-2026-12-10",
+     "startTime": "2026-12-11T00:00:00Z",
+     "period": "NS"
+    }
+   ]
+  },
+  {
+   "conditionId": "0x6b6498e383cd73bd549a39bd6dd9645e1761991e33d449e9db195475e19f651a",
+   "slug": "nba-ind-was-2026-12-10",
+   "question": "Pacers vs. Wizards",
+   "sportsMarketType": "moneyline",
+   "acceptingOrders": true,
+   "closed": false,
+   "outcomes": "[\"Pacers\", \"Wizards\"]",
+   "clobTokenIds": "[\"15151896071012683235385226506307560692913558086430822286426375152114935867224\", \"66885552952438731187921107129636584663003985590162848079770935384586235433630\"]",
+   "gameStartTime": "2026-12-11 00:00:00+00",
+   "endDate": "2026-12-11T00:00:00Z",
+   "events": [
+    {
+     "id": "1472346",
+     "slug": "nba-ind-was-2026-12-10",
+     "startTime": "2026-12-11T00:00:00Z",
+     "period": "NS"
+    }
+   ]
+  },
+  {
+   "conditionId": "0xc99c9fe2fb1715e7d5295853682e8565640262424c7e7d93a31ad10530fa4800",
+   "slug": "nba-nop-bkn-2026-12-10",
+   "question": "Pelicans vs. Nets",
+   "sportsMarketType": "moneyline",
+   "acceptingOrders": true,
+   "closed": false,
+   "outcomes": "[\"Pelicans\", \"Nets\"]",
+   "clobTokenIds": "[\"46115006596899770617209595255328073517266445585898807402333190326171945911497\", \"101097930726301023392901886346339576632699541998068471912257365020141323320303\"]",
+   "gameStartTime": "2026-12-11 00:30:00+00",
+   "endDate": "2026-12-11T00:30:00Z",
+   "events": [
+    {
+     "id": "1472347",
+     "slug": "nba-nop-bkn-2026-12-10",
+     "startTime": "2026-12-11T00:30:00Z",
+     "period": "NS"
+    }
+   ]
+  },
+  {
+   "conditionId": "0xedbc688ebab5f09de47a2dc6e8f71fc2b5a0765080e790f5058fc90c91f9737b",
+   "slug": "cbb-wm-del-2026-12-10",
+   "question": "William & Mary Tribe vs. Delaware Fightin' Blue Hens",
+   "sportsMarketType": "moneyline",
+   "acceptingOrders": true,
+   "closed": false,
+   "outcomes": "[\"William & Mary Tribe\", \"Delaware Fightin' Blue Hens\"]",
+   "clobTokenIds": "[\"1772638554861956448390091511513416395625207070735122308583013970739071364314\", \"18538787075068716614724504414536068406846917410288079216270442039981379452631\"]",
+   "gameStartTime": "2026-12-11 00:00:00+00",
+   "endDate": "2026-12-11T00:00:00Z",
+   "events": [
+    {
+     "id": "1462012",
+     "slug": "cbb-wm-del-2026-12-10",
+     "startTime": "2026-12-11T00:00:00Z"
+    }
+   ]
+  },
+  {
+   "conditionId": "0xa82351ee0e13ad64f9518e0ba33798f882e462b87574100d8db62aeaee10002e",
+   "slug": "cbb-selou-cah-2026-12-10",
+   "question": "Southeastern Louisiana Lions vs. California Golden Bears",
+   "sportsMarketType": "moneyline",
+   "acceptingOrders": true,
+   "closed": false,
+   "outcomes": "[\"Southeastern Louisiana Lions\", \"California Golden Bears\"]",
+   "clobTokenIds": "[\"71593547601831525796329652924707248930590792383685624508977490698364002296160\", \"109252641752217764654806395754431335126694319271736402240074760329956826569363\"]",
+   "gameStartTime": "2026-12-11 03:00:00+00",
+   "endDate": "2026-12-11T03:00:00Z",
+   "events": [
+    {
+     "id": "1462013",
+     "slug": "cbb-selou-cah-2026-12-10",
+     "startTime": "2026-12-11T03:00:00Z"
+    }
+   ]
+  }
+ ]
+}

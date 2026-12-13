@@ -667,6 +667,9 @@ export const PolyAlgorithmIdSchema = z.enum([
   "poly.copy-mirror.target-percentile-scaled",
   "poly.copy-mirror.fill-exact",
   "poly.copy-mirror.position-gap",
+  // task.1791071054 — quote-session decision rows; without it recent-attempts
+  // reads them as legacy_attempt_without_lineage.
+  "poly.market-maker.two-sided",
 ]);
 
 export const PolyCopyTradeAttemptSchema = z.object({

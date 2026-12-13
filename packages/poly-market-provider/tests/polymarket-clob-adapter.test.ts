@@ -251,7 +251,7 @@ describe("mapOrderResponseToReceipt", () => {
     // Polymarket returns decimal USDC on the placement response
     // (e.g. "4.98473" — NOT atomic 4984730). Observed live 2026-04-17.
     const receipt = mapOrderResponseToReceipt(
-      { orderID: "0xorder2", status: "matched", makingAmount: "4.98473" },
+      { orderID: "0xorder2", status: "matched", makingAmount: "4.98473", takingAmount: "10" },
       BASE_INTENT
     );
     expect(receipt.filled_size_usdc).toBeCloseTo(4.98473, 6);
@@ -261,20 +261,31 @@ describe("mapOrderResponseToReceipt", () => {
   it("treats SELL takingAmount as decimal USDC dollars (B6)", () => {
     const sellIntent: OrderIntent = { ...BASE_INTENT, side: "SELL" };
     const receipt = mapOrderResponseToReceipt(
-      { orderID: "0xorder3", status: "matched", takingAmount: "0.5" },
+      { orderID: "0xorder3", status: "matched", makingAmount: "1", takingAmount: "0.5" },
       sellIntent
     );
     expect(receipt.filled_size_usdc).toBe(0.5);
   });
 
-  it("throws ClobRejectionError when the CLOB response omits orderID", () => {
+  it("keeps a response without order identity uncertain", () => {
     expect(() =>
       mapOrderResponseToReceipt(
         { status: "error", errorMsg: "rejected" },
         BASE_INTENT
       )
-    ).toThrow(ClobRejectionError);
+    ).toThrow(
+      /CLOB submission outcome unknown: response missing order identity/
+    );
   });
+
+  it.each([null, {}, { error: "some upstream refusal", status: 403 }])(
+    "keeps an unconfirmed response uncertain: %s",
+    (response) => {
+      expect(() => mapOrderResponseToReceipt(response, BASE_INTENT)).toThrow(
+        /CLOB submission outcome unknown/
+      );
+    }
+  );
 
   it("throws when CLOB returns success=false even with an orderID populated (B2)", () => {
     let caught: unknown;
@@ -350,7 +361,10 @@ describe("classifyClobFailure (bug.0335 diagnostics)", () => {
     // `poly_copy_trade_fills.error`. An operator reading either surface must
     // see the CLOB's own words. bug.5256.
     expect(() =>
-      mapOrderResponseToReceipt({ error: "some upstream refusal", status: 403 }, BASE_INTENT)
+      mapOrderResponseToReceipt(
+        { success: false, error: "some upstream refusal", status: 403 },
+        BASE_INTENT
+      )
     ).toThrow(/clob_error="some upstream refusal"/);
   });
 
@@ -562,6 +576,7 @@ describe("PolymarketClobAdapter", () => {
       cancelOrder?: ReturnType<typeof vi.fn>;
       getOrder?: ReturnType<typeof vi.fn>;
       getTrades?: ReturnType<typeof vi.fn>;
+      getTradesPaginated?: ReturnType<typeof vi.fn>;
       getBalanceAllowance?: ReturnType<typeof vi.fn>;
       getTickSize?: ReturnType<typeof vi.fn>;
       getNegRisk?: ReturnType<typeof vi.fn>;
@@ -845,6 +860,7 @@ describe("PolymarketClobAdapter", () => {
       orderID: "0xresp",
       status: "matched",
       makingAmount: "1",
+      takingAmount: "2",
     });
     const adapter = makeAdapter({ createAndPostMarketOrder });
 
@@ -1154,6 +1170,7 @@ describe("PolymarketClobAdapter", () => {
     const createAndPostMarketOrder = vi.fn().mockResolvedValue({
       orderID: "0xmarket",
       status: "matched",
+      makingAmount: "5",
       takingAmount: "1.25",
     });
     const getTickSize = vi.fn().mockResolvedValue("0.001");
@@ -1301,6 +1318,142 @@ describe("PolymarketClobAdapter", () => {
     await expect(adapter.getOrder("0xmatched")).rejects.toBeInstanceOf(
       FillAccountingPendingError
     );
+  });
+
+  describe("getOrderFillsFromTrades (bug.5135)", () => {
+    const tradeRow = (overrides: Record<string, unknown>) => ({
+      id: "trade-x",
+      taker_order_id: "other-taker",
+      market: "0xcond",
+      asset_id: "token-1",
+      side: "BUY",
+      size: "10",
+      fee_rate_bps: "0",
+      price: "0.97",
+      status: "CONFIRMED",
+      match_time: "0",
+      last_update: "0",
+      outcome: "YES",
+      bucket_index: 0,
+      owner: "owner",
+      maker_address: "maker",
+      maker_orders: [],
+      trader_side: "MAKER",
+      ...overrides,
+    });
+    const page = (trades: unknown[], next_cursor: string) => ({
+      trades,
+      next_cursor,
+      limit: 100,
+      count: trades.length,
+    });
+
+    it("pages to the end cursor and attributes only trades naming the exact order id", async () => {
+      const getTradesPaginated = vi
+        .fn()
+        .mockResolvedValueOnce(
+          page(
+            [
+              tradeRow({ id: "t-other", taker_order_id: "someone" }),
+              tradeRow({
+                id: "t-1",
+                maker_orders: [
+                  { order_id: "0xours", matched_amount: "4", price: "0.97" },
+                ],
+              }),
+            ],
+            "MTAw"
+          )
+        )
+        .mockResolvedValueOnce(
+          page([tradeRow({ id: "t-2", taker_order_id: "0xours", size: "1", price: "0.98" })], "LTE=")
+        );
+      const adapter = makeAdapter({ getTradesPaginated });
+      const fills = await adapter.getOrderFillsFromTrades("0xours", {
+        market: "0xcond",
+        afterSec: 1_800_000_000,
+      });
+      expect(getTradesPaginated).toHaveBeenNthCalledWith(
+        1,
+        { market: "0xcond", after: "1800000000" },
+        undefined
+      );
+      expect(getTradesPaginated).toHaveBeenNthCalledWith(
+        2,
+        { market: "0xcond", after: "1800000000" },
+        "MTAw"
+      );
+      expect(fills.filledShares).toBe(5);
+      expect(fills.filledUsdc).toBeCloseTo(4 * 0.97 + 0.98, 10);
+      expect(fills.tradeIds).toEqual(["t-1", "t-2"]);
+    });
+
+    it("attributes a cross-outcome (mint/merge) match whose top-level asset is the other token", async () => {
+      const getTradesPaginated = vi.fn().mockResolvedValue(
+        page(
+          [
+            tradeRow({
+              id: "t-mint",
+              asset_id: "token-OTHER",
+              outcome: "NO",
+              taker_order_id: "their-buy-of-no",
+              maker_orders: [
+                {
+                  order_id: "0xours",
+                  asset_id: "token-1",
+                  outcome: "YES",
+                  matched_amount: "5",
+                  price: "0.99",
+                },
+              ],
+            }),
+          ],
+          "LTE="
+        )
+      );
+      const adapter = makeAdapter({ getTradesPaginated });
+      const fills = await adapter.getOrderFillsFromTrades("0xours", {
+        market: "0xcond",
+      });
+      // The read is by market only; an asset filter would have hidden this trade.
+      expect(getTradesPaginated).toHaveBeenCalledWith({ market: "0xcond" }, undefined);
+      expect(fills.filledShares).toBe(5);
+      expect(fills.filledUsdc).toBeCloseTo(4.95, 10);
+      expect(fills.tradeIds).toEqual(["t-mint"]);
+    });
+
+    it("answers zero when a complete history names no trade for the order", async () => {
+      const getTradesPaginated = vi
+        .fn()
+        .mockResolvedValue(page([tradeRow({ taker_order_id: "someone" })], "LTE="));
+      const adapter = makeAdapter({ getTradesPaginated });
+      await expect(
+        adapter.getOrderFillsFromTrades("0xours", { market: "0xcond" })
+      ).resolves.toEqual({
+        orderId: "0xours",
+        filledShares: 0,
+        filledUsdc: 0,
+        fillPrice: null,
+        tradeIds: [],
+      });
+    });
+
+    it.each([
+      ["a malformed page", vi.fn().mockResolvedValue({ next_cursor: "LTE=", count: 3, trades: [] })],
+      ["a page without a cursor", vi.fn().mockResolvedValue({ trades: [] })],
+      ["a cursor that never ends", vi.fn().mockResolvedValue(page([], "MTAw"))],
+      ["the page cap", vi.fn().mockImplementation(async (_p: unknown, c?: string) => page([], `${c ?? ""}x`))],
+      [
+        "a failed attributed trade",
+        vi.fn().mockResolvedValue(page([tradeRow({ taker_order_id: "0xours", status: "FAILED" })], "LTE=")),
+      ],
+      ["a transport error", vi.fn().mockRejectedValue(new Error("socket hang up"))],
+    ])("never answers zero from %s", async (_case, getTradesPaginated) => {
+      const adapter = makeAdapter({ getTradesPaginated });
+      await expect(
+        adapter.getOrderFillsFromTrades("0xours", { market: "0xcond" })
+      ).rejects.toThrow();
+    });
   });
 
   it("does not collapse an invalid nonzero matched size to authoritative zero", async () => {
@@ -1832,12 +1985,10 @@ describe("PolymarketClobAdapter — observability", () => {
     ).toBe(502);
   });
 
-  it("placeOrder reclassifies FOK empty-response rejects as fok_no_match (bug.0405)", async () => {
+  it("placeOrder keeps an empty FOK response uncertain", async () => {
     const { logger, calls } = makeRecordingLogger();
     const metrics = createRecordingMetrics();
-    // Polymarket CLOB returns `{}` (or `{success:false}` with no orderID) when
-    // FOK can't fully match. Should bucket as `fok_no_match` so the coordinator
-    // can skip cleanly without retry, distinct from real errors.
+    // An empty transport response cannot prove that the FOK was rejected.
     const createAndPostMarketOrder = vi.fn().mockResolvedValue({});
     const adapter = makeAdapter(
       { createAndPostMarketOrder },
@@ -1845,31 +1996,25 @@ describe("PolymarketClobAdapter — observability", () => {
     );
 
     await expect(adapter.placeOrder(BASE_INTENT)).rejects.toThrow(
-      /CLOB rejected order/
+      /CLOB submission outcome unknown/
     );
 
     const rejects = metrics.emissions.filter(
       (e) =>
         e.kind === "counter" &&
         e.name === POLY_CLOB_METRICS.placeTotal &&
-        e.labels.result === "rejected"
+        e.labels.result === "error"
     );
     expect(rejects).toHaveLength(1);
-    expect(rejects[0]?.labels.error_code).toBe(
-      POLY_CLOB_ERROR_CODES.fokNoMatch
-    );
+    expect(rejects[0]?.labels.error_code).toBe(POLY_CLOB_ERROR_CODES.unknown);
     const errLog = calls.find((c) => c.level === "error");
-    expect(errLog?.obj.error_code).toBe(POLY_CLOB_ERROR_CODES.fokNoMatch);
+    expect(errLog?.obj.error_code).toBe(POLY_CLOB_ERROR_CODES.unknown);
   });
 
-  it("placeOrder reclassifies FOK success-with-zero-fill as fok_no_match (bug.0420)", async () => {
+  it("keeps accepted FOK with incomplete zero-fill accounting pending", async () => {
     const { logger, calls } = makeRecordingLogger();
     const metrics = createRecordingMetrics();
-    // Observed live 2026-04-29 (PR #1118 follow-up): CLOB can return
-    // `{success:true, orderID:"0x..", makingAmount:"0"}` when FOK accepts the
-    // order shape but no liquidity matches at limit_price. Without this
-    // reclassification the mirror logged outcome=placed for a fill that
-    // acquired zero shares.
+    // A zero makingAmount alone does not establish the matched share quantity.
     const createAndPostMarketOrder = vi.fn().mockResolvedValue({
       success: true,
       orderID: "0x220cd5d9",
@@ -1881,23 +2026,19 @@ describe("PolymarketClobAdapter — observability", () => {
       { logger, metrics }
     );
 
-    await expect(adapter.placeOrder(BASE_INTENT)).rejects.toThrow(
-      /FOK matched zero shares/
-    );
-
-    const rejects = metrics.emissions.filter(
-      (e) =>
-        e.kind === "counter" &&
-        e.name === POLY_CLOB_METRICS.placeTotal &&
-        e.labels.result === "rejected"
-    );
-    expect(rejects).toHaveLength(1);
-    expect(rejects[0]?.labels.error_code).toBe(
-      POLY_CLOB_ERROR_CODES.fokNoMatch
-    );
-    const errLog = calls.find((c) => c.level === "error");
-    expect(errLog?.obj.error_code).toBe(POLY_CLOB_ERROR_CODES.fokNoMatch);
-    expect(errLog?.obj.reason).toBe("fok_zero_fill");
+    const receipt = await adapter.placeOrder(BASE_INTENT);
+    expect(receipt).toMatchObject({
+      order_id: "0x220cd5d9",
+      status: "open",
+      filled_size_usdc: 0,
+      attributes: { fillAccountingPending: true },
+    });
+    expect(receipt.fill_price).toBeUndefined();
+    expect(receipt.total_shares).toBeUndefined();
+    expect(metrics.emissions.filter(
+      (e) => e.kind === "counter" && e.name === POLY_CLOB_METRICS.placeTotal && e.labels.result === "rejected"
+    )).toHaveLength(0);
+    expect(calls.some((c) => c.level === "error")).toBe(false);
   });
 
   it("placeOrder with missing token_id emits error metric and log before throwing", async () => {

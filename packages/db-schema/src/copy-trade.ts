@@ -480,6 +480,10 @@ export const polyCopyTradeFills = pgTable(
           AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved','open','closing'))
           AND ${table.attributes}->>'closed_at' IS NULL`
       ),
+    // task.1791071054 — version 0 quotes one level, so the market-token index
+    // above already keeps one open quote per (tenant, market target, token).
+    // A multi-level version adds a per-(token, quote_level) index and excludes
+    // poly.market-maker.two-sided from that index in the same migration.
     index("poly_copy_trade_fills_position_lifecycle_idx").on(
       table.billingAccountId,
       table.positionLifecycle
@@ -557,7 +561,9 @@ export const polyCopyTradeFills = pgTable(
           'poly.copy-mirror.target-percentile',
           'poly.copy-mirror.target-percentile-scaled',
           'poly.copy-mirror.fill-exact',
-          'poly.copy-mirror.position-gap'
+          'poly.copy-mirror.position-gap',
+          'poly.market-maker.two-sided',
+          'poly.late-settle'
         ) AND
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND
@@ -682,7 +688,9 @@ export const polyCopyTradeDecisions = pgTable(
           'poly.copy-mirror.target-percentile',
           'poly.copy-mirror.target-percentile-scaled',
           'poly.copy-mirror.fill-exact',
-          'poly.copy-mirror.position-gap'
+          'poly.copy-mirror.position-gap',
+          'poly.market-maker.two-sided',
+          'poly.late-settle'
         ) AND
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND
