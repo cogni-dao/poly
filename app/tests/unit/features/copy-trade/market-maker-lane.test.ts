@@ -471,7 +471,7 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
-	it("resolves candidate-a to the broad canary on the live flagship (ranked universe, 20 USD per market, twenty markets, no paper slots, the canary limits, the realized-leg cap off) and no paper twin; production starts nothing", () => {
+	it("resolves candidate-a to the broad canary on the live flagship (ranked universe, 20 USD per market, twenty markets, no paper slots; production on its flagship; the canary limits, the realized-leg cap off) and no paper twin; preview starts nothing", () => {
 		const config = {
 			...DEFAULT_MARKET_MAKER_CONFIG,
 			marketCapUsd: 20,
@@ -497,8 +497,29 @@ describe("market-maker lane", () => {
 				},
 			},
 		]);
+		// story.5039: production quotes on its flagship, top 8, with the canary
+		// limits on a budget clock that starts at production enablement.
 		expect(resolveMarketMakerLane("production")).toEqual([
-			{ ok: false, lane: "production", reason: "lane_disabled" },
+			{
+				ok: true,
+				lane: {
+					lane: "production",
+					billingAccountId: "2aa53f4c-65bd-40af-8b53-b41722e39d4f",
+					venue: "live",
+					market: { kind: "ranked_universe", liveSlots: 8, paperSlots: 0 },
+					config,
+					maxMarkets: 20,
+					risk: {
+						nightLossStopUsd: 30,
+						lossBudgetUsd: 100,
+						maxOpenCostUsd: 100,
+						canaryStartMs: Date.parse("2026-12-13T08:00:00Z"),
+					},
+				},
+			},
+		]);
+		expect(resolveMarketMakerLane("preview")).toEqual([
+			{ ok: false, lane: "preview", reason: "lane_disabled" },
 		]);
 		expect(resolveMarketMakerLane(undefined)).toEqual([
 			{ ok: false, lane: "local", reason: "lane_disabled" },
