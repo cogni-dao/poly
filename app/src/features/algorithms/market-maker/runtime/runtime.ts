@@ -14,9 +14,14 @@
  *     `evaluateAlgorithm(ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"])`.
  *   - UNKNOWN_IS_UNAVAILABLE — a missing feed snapshot, token fact or account
  *     read reaches the planner as null and blocks; nothing is defaulted.
- *   - ACCOUNT_FACTS_CACHED — the market-exposure read runs at most every
- *     `accountRefreshMs` (15 s) and on every `resync` trigger; the planner
- *     blocks once the cached read is older than 60 s.
+ *   - ACCOUNT_READ_OFF_THE_DECISION (task.1791071087, maker-ledger-lane
+ *     decision 1) — `decide` and `frameCancels` never await a database read:
+ *     they plan on the latest market-exposure read in memory. The read runs
+ *     only through `refreshAccount`, which the quote session calls on its
+ *     15 s timer off the serial drain (concurrent calls join one read). A
+ *     failed read keeps the last one; the planner blocks once it is older
+ *     than 60 s, and before the first read lands the account is unknown, so
+ *     the planner blocks (the session admits the market only after it).
  *   - OWN_FILLS_OVERLAID — the session's own fills not yet in the cached read
  *     are added to its holdings on every decision (`withSessionFills`), so
  *     the inventory cap, the market cap and the version-1 realized-leg cap
@@ -101,10 +106,7 @@ export interface MarketMakerDeciderDeps {
 	readonly facts: MarketMakerFactsFeed;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
 	readonly now: () => number;
-	readonly accountRefreshMs?: number;
 }
-
-export const MARKET_MAKER_ACCOUNT_REFRESH_MS = 15_000;
 
 const DEFINITION = ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"];
 
@@ -210,7 +212,14 @@ function plannerTokens(
  * the quote session's per-frame cancel path (task.1791071082).
  */
 export interface MarketMakerRuntime {
+	/** Plans on the latest account read; awaits no I/O (ACCOUNT_READ_OFF_THE_DECISION). */
 	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
+	/**
+	 * Read the market exposure once and keep it for the next decisions. A call
+	 * while a read runs joins it. Rejects when the read fails; the last read
+	 * is kept.
+	 */
+	refreshAccount(): Promise<void>;
 	/**
 	 * FRAME_CANCELS — synchronous, no I/O: run the pure planner on the latest
 	 * facts and the last account read. Returns the decision when it would cancel
@@ -220,41 +229,56 @@ export interface MarketMakerRuntime {
 	frameCancels(input: QuoteFrameInput): QuoteDecision | null;
 }
 
+/**
+ * One-shot composition: one account read, then decide. For callers that
+ * decide once (tests, research reads); the quote session never uses it, it
+ * reads on its timer and decides on the latest read.
+ */
 export function createMarketMakerDecider(
 	deps: MarketMakerDeciderDeps,
 ): (input: QuoteDecisionInput) => Promise<QuoteDecision> {
-	return createMarketMakerRuntime(deps).decide;
+	const runtime = createMarketMakerRuntime(deps);
+	return async (input) => {
+		await runtime.refreshAccount().catch(() => {});
+		return runtime.decide(input);
+	};
 }
 
 export function createMarketMakerRuntime(
 	deps: MarketMakerDeciderDeps,
 ): MarketMakerRuntime {
-	const refreshMs = deps.accountRefreshMs ?? MARKET_MAKER_ACCOUNT_REFRESH_MS;
 	/** Last successful exposure read: rows, when it started and when it returned. */
 	let exposure: {
 		rows: readonly MarketExposureRow[];
 		startedAtMs: number;
 		observedAtMs: number;
 	} | null = null;
-	let accountReadAtMs = Number.NEGATIVE_INFINITY;
+	/** The read in flight; a second caller joins it. */
+	let reading: Promise<void> | null = null;
 
-	async function refreshAccount(force: boolean): Promise<void> {
-		const nowMs = deps.now();
-		if (!force && nowMs - accountReadAtMs < refreshMs) return;
-		accountReadAtMs = nowMs;
-		try {
+	function refreshAccount(): Promise<void> {
+		if (reading) return reading;
+		const startedAtMs = deps.now();
+		// A failed read keeps the last one; the planner blocks once it is older
+		// than 60 s.
+		const work = (async () => {
 			const rows = await deps.readMarketExposure();
-			exposure = { rows, startedAtMs: nowMs, observedAtMs: deps.now() };
-		} catch {
-			// Keep the last read; the planner blocks once it is older than 60 s.
-		}
+			exposure = { rows, startedAtMs, observedAtMs: deps.now() };
+		})();
+		reading = work;
+		work
+			.finally(() => {
+				if (reading === work) reading = null;
+			})
+			.catch(() => {});
+		return work;
 	}
 
 	/**
 	 * The planner input from the latest facts and the last account read.
 	 * SNAPSHOT_CLOCK — the snapshot's `nowMs` is read with the facts, never
-	 * earlier: the session's `input.nowMs` is taken before the account read
-	 * awaits, and facts that land during that await carry later local stamps.
+	 * earlier: the session's `input.nowMs` is taken at evaluation start, and
+	 * facts that land after it carry later local stamps.
 	 * Planning them against the earlier clock gave negative ages and blocked
 	 * 208 of 211 candidate-a plans `stale_facts` (2026-12-13 02:02–02:19Z,
 	 * `book age_ms=-8859/-8859`).
@@ -391,8 +415,8 @@ export function createMarketMakerRuntime(
 	}
 
 	return {
+		refreshAccount,
 		async decide(input) {
-			await refreshAccount(input.trigger.reason === "resync");
 			const { plannerInput, facts } = plannerInputFor(input);
 			return buildDecision(input, plannerInput, facts, new Set(), "evaluation");
 		},

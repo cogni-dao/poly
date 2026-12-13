@@ -215,6 +215,11 @@ export const EVENT_NAMES = {
 	// (`frame_to_ack_ms`), with the queue, decision, venue and ledger split. The cancel-latency read
 	// (`features/trading/cancel-latency.ts`, `scripts/quant/cancel-latency-read.ts`) takes its p95.
 	POLY_QUOTE_SESSION_CANCEL_TIMING: "poly.quote_session.cancel_timing",
+	// task.1791071087 (maker-ledger-lane decision 0): one line per maker ledger operation — `op`,
+	// `outcome`, `ledger_ms`, and per pool `<pool>_db_wall_ms` / `<pool>_db_wait_ms` /
+	// `<pool>_db_exec_ms` (pool = app | trading | service), so a before/after read names the
+	// connection that waited (`features/trading/ledger-timing.ts`).
+	POLY_QUOTE_SESSION_LEDGER_TIMING: "poly.quote_session.ledger_timing",
 	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
 	// hysteresis rule, the chosen markets with their inputs, released markets, and the first
 	// excluded markets with reasons. Carries planner_digest (the ranker lives in the planner dir).

@@ -137,6 +137,9 @@ export function startMarketMakerQuoteJob(
 		venue: deps.venue,
 		executionMode: deps.executionMode,
 		decide: runtime.decide,
+		// task.1791071087 — the exposure read runs on the session's 15 s timer,
+		// off the serial drain; the market is admitted after its first read.
+		refreshAccount: runtime.refreshAccount,
 		// task.1791071082 — every cancel the planner yields leaves on its frame.
 		frameCancels: runtime.frameCancels,
 		now,
