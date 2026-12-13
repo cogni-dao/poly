@@ -2995,6 +2995,8 @@ function createContainer(): Container {
 											executor.cancelOrderWithOutcome(orderId),
 										getOrder: (orderId) => executor.getOrder(orderId),
 									},
+									// task.1791071082 — the executor above is bound to laneVenue.
+									executionMode: laneVenue,
 									implementationRevision: revision,
 									plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
 									logger: providerLog,

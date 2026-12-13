@@ -89,6 +89,8 @@ function harness(options: {
 	markOrderIdFailures?: number;
 	/** recordDecision rejects on these calls (1-based). */
 	decisionFailAt?: readonly number[];
+	/** The session's fixed execution mode (MODE_FIXED_PER_SESSION). */
+	executionMode?: "live" | "paper";
 	/** Called inside the named port call (e.g. to stop the session mid-await). */
 	hooks?: {
 		decide?: () => void;
@@ -129,9 +131,15 @@ function harness(options: {
 	const intents: OrderIntent[] = [];
 	const markFailures = { left: options.markOrderIdFailures ?? 0 };
 	let decisionCalls = 0;
+	/** `mode_override` of every tenant ledger write, in call order. */
+	const writeModes: string[] = [];
 	const openRows = [...(options.openRows ?? [])];
 	const tenant = {
-		insertPending: async (input: { intent: OrderIntent }) => {
+		insertPending: async (input: {
+			intent: OrderIntent;
+			mode_override?: string;
+		}) => {
+			writeModes.push(`insert:${input.mode_override ?? "resolve"}`);
 			clock += delays.insert;
 			options.hooks?.insert?.();
 			log.push(
@@ -144,7 +152,9 @@ function harness(options: {
 		recordDecision: async (input: {
 			reason: string | null;
 			outcome: string;
+			mode_override?: string;
 		}) => {
+			writeModes.push(`decision:${input.mode_override ?? "resolve"}`);
 			options.hooks?.decision?.();
 			log.push(`decision:${input.reason}:${input.outcome}`);
 			// A DB write completes later: work dispatched alongside it (venue
@@ -254,6 +264,9 @@ function harness(options: {
 		},
 		now: () => clock,
 		logger,
+		...(options.executionMode === undefined
+			? {}
+			: { executionMode: options.executionMode }),
 		setInterval: (() => 0) as unknown as typeof globalThis.setInterval,
 		clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
 	});
@@ -264,6 +277,7 @@ function harness(options: {
 		inputs,
 		intents,
 		openRows,
+		writeModes,
 		tick(ms: number) {
 			clock += ms;
 		},
@@ -507,6 +521,38 @@ describe("quote session", () => {
 			]);
 			expect(h.log).toContain("place:1001@0.48");
 		});
+	});
+
+	it("stamps the session's fixed execution mode on every ledger and decision write (no per-write venue read)", async () => {
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+			decision({
+				signature: "s2",
+				orders: [quote(A, 0.48)],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "stale" }],
+			}),
+		];
+		let call = 0;
+		const fixed = harness({
+			decide: () => plans[Math.min(call++, 1)] as QuoteDecision,
+			executionMode: "live",
+		});
+		await fixed.session.idle();
+		fixed.session.wake({ reason: "book_change", observedAtMs: fixed.now() });
+		await fixed.session.idle();
+		expect(fixed.writeModes).toEqual([
+			"decision:live",
+			"insert:live",
+			"insert:live",
+			"decision:live",
+			"insert:live",
+		]);
+		// Without a fixed mode the ledger resolves it per write, as before.
+		const resolving = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+		});
+		await resolving.session.idle();
+		expect(resolving.writeModes).toEqual(["decision:resolve", "insert:resolve"]);
 	});
 
 	it("samples latency from the book change to the resting ack", async () => {

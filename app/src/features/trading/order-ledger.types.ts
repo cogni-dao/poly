@@ -634,7 +634,14 @@ export interface TenantOrderLedger {
 export type TenantScopedInsertPendingInput = Omit<
   InsertPendingInput,
   keyof TenantBinding
->;
+> & {
+  /**
+   * The venue the caller's executor already dispatches to, resolved once for
+   * its lifetime (task.1791071082: the quote session's lane venue). Skips the
+   * per-write venue read; omit to resolve from the account as before.
+   */
+  mode_override?: LedgerMode;
+};
 
 /** Tenant-scoped variant of `RecordDecisionInput` (bug.5022). */
 export type TenantScopedRecordDecisionInput = Omit<

@@ -202,3 +202,32 @@ describe("tenant pending insert keeps the per-token cap atomic (bug.5004, bug.51
     ]);
   });
 });
+
+describe("a fixed execution mode skips the per-write venue read (task.1791071082)", () => {
+  it("stamps mode_override without resolving; omitted, it resolves as before", async () => {
+    const { db } = recordingDb("0");
+    let resolved = 0;
+    const ledger = createOrderLedger({
+      db: {} as PostgresJsDatabase<Record<string, unknown>>,
+      appDb: db,
+      logger: silentLogger(),
+      resolveExecutionMode: async () => {
+        resolved += 1;
+        return "live";
+      },
+    }).forTenant({ billing_account_id: ACCOUNT, created_by_user_id: USER });
+    const { billing_account_id: _b, created_by_user_id: _u, ...input } =
+      pending(1);
+
+    await expect(
+      ledger.insertPending({ ...input, mode_override: "paper" })
+    ).resolves.toBe("paper");
+    await expect(
+      ledger.claimPending({ ...input, mode_override: "paper" })
+    ).resolves.toEqual({ inserted: true, mode: "paper" });
+    expect(resolved).toBe(0);
+
+    await expect(ledger.insertPending(input)).resolves.toBe("live");
+    expect(resolved).toBe(1);
+  });
+});

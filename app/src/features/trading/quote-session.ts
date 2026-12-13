@@ -72,6 +72,7 @@ import {
 	type MarketExposureRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
+	type LedgerMode,
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
 } from "./order-ledger.types";
@@ -185,6 +186,16 @@ export interface QuoteSessionDeps {
 		"forTenant" | "markOrderId" | "markError" | "markCanceled" | "updateStatus"
 	>;
 	readonly venue: QuoteVenuePort;
+	/**
+	 * MODE_FIXED_PER_SESSION (task.1791071082) — the venue `venue` dispatches
+	 * to, resolved once when the lane started and stamped on every ledger and
+	 * decision row of this session without a per-write venue read. The lane
+	 * builds its executor for this venue and never re-resolves it, so the stamp
+	 * is where the order went. A paper/live switch is a lane change (code,
+	 * ASSIGNMENT_IN_CODE), so it arrives with a new process and new sessions;
+	 * nothing invalidates it mid-session. Omit to resolve per write.
+	 */
+	readonly executionMode?: LedgerMode;
 	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
 	readonly now: () => number;
 	readonly logger: LoggerPort;
@@ -358,6 +369,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		condition_id: deps.conditionId,
 	});
 	const tenantLedger = deps.ledger.forTenant(deps.tenant);
+	/** MODE_FIXED_PER_SESSION: spread into every tenant ledger write. */
+	const modeOverride =
+		deps.executionMode === undefined
+			? {}
+			: { mode_override: deps.executionMode };
 	const refreshMs =
 		deps.orderRefreshMs ?? QUOTE_SESSION_DEFAULTS.orderRefreshMs;
 	const resyncMs = deps.resyncMs ?? QUOTE_SESSION_DEFAULTS.resyncMs;
@@ -955,6 +971,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				observed_at: new Date(nowMs),
 				intent,
 				...(carrySnapshot ? { input_snapshot: decision.inputSnapshot } : {}),
+				...modeOverride,
 			});
 		} catch (error) {
 			if (error instanceof AlreadyRestingError) {
@@ -1259,6 +1276,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			decided_at: new Date(nowMs),
 			lineage: decision.lineage,
 			input_snapshot: decision.inputSnapshot,
+			...modeOverride,
 		});
 		const quoting = decision.status !== "blocked" && decision.quoting;
 		log.info(

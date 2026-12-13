@@ -193,6 +193,12 @@ export interface MarketMakerQuoteJobDeps {
 	readonly facts: MarketMakerFactsFeed;
 	readonly ledger: OrderLedger;
 	readonly venue: QuoteVenuePort;
+	/**
+	 * The lane's venue, resolved and checked against the account at lane boot
+	 * (VENUE_MATCHES_LANE); the executor behind `venue` is built for it.
+	 * Every session stamps it on its rows without a per-write venue read.
+	 */
+	readonly executionMode: "live" | "paper";
 	readonly implementationRevision: string;
 	readonly plannerDigest: string;
 	readonly logger: LoggerPort;
@@ -234,6 +240,7 @@ export function startMarketMakerQuoteJob(
 		tokenIds: assignment.tokens.map((token) => token.tokenId),
 		ledger: deps.ledger,
 		venue: deps.venue,
+		executionMode: deps.executionMode,
 		decide,
 		now,
 		logger: deps.logger.child({
