@@ -2941,12 +2941,18 @@ function createContainer(): Container {
 						const laneHandle = laneModule.startMarketMakerLane({
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
+							// task.1791071081 — the ranked universe, with truncation reported.
+							listUniverse: (window) => gamma.readSportsUniverse(window),
 							listGameMarkets: (window) =>
-								resolvedLane.market.kind === "live_soccer_then_nba"
-									? gamma.listCanaryMarkets(window)
-									: resolvedLane.market.kind === "live_nba_moneyline_and_total"
-										? gamma.listMoneylinesAndNbaTotals(window)
-										: gamma.listMoneylines(window),
+								resolvedLane.market.kind === "ranked_universe"
+									? gamma
+											.readSportsUniverse(window)
+											.then((read) => read.markets)
+									: resolvedLane.market.kind === "live_soccer_then_nba"
+										? gamma.listCanaryMarkets(window)
+										: resolvedLane.market.kind === "live_nba_moneyline_and_total"
+											? gamma.listMoneylinesAndNbaTotals(window)
+											: gamma.listMoneylines(window),
 							// task.1791071078 — the canary's loss stop, budget and open-cost
 							// cap: the maker's own fills in the ledger, marked at Gamma prices.
 							...(resolvedLane.risk === undefined
@@ -2994,6 +3000,7 @@ function createContainer(): Container {
 									logger: providerLog,
 								}),
 							logger: providerLog,
+							plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
 						});
 						const stopLane = async () => {
 							await laneHandle.stop();

@@ -357,7 +357,7 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
-	it("resolves candidate-a to the broad canary on the live flagship (20 USD per market, twenty markets, the canary limits, the realized-leg cap off) and no paper twin; production starts nothing", () => {
+	it("resolves candidate-a to the broad canary on the live flagship (ranked universe, 20 USD per market, twenty markets, no paper slots, the canary limits, the realized-leg cap off) and no paper twin; production starts nothing", () => {
 		const config = {
 			...DEFAULT_MARKET_MAKER_CONFIG,
 			marketCapUsd: 20,
@@ -371,7 +371,7 @@ describe("market-maker lane", () => {
 					lane: "candidate-a",
 					billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 					venue: "live",
-					market: { kind: "live_soccer_then_nba" },
+					market: { kind: "ranked_universe", liveSlots: 20, paperSlots: 0 },
 					config,
 					maxMarkets: 20,
 					risk: {

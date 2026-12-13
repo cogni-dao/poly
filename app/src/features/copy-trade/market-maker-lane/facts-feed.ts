@@ -10,7 +10,10 @@
  *   and game state from `SportsEventState`, plus the pure live-NBA selectors
  *   (the ordered live lists the lane's slate fills from: moneylines,
  *   task.1791071066; moneylines and each game's highest-volume total ranked by
- *   volume, task.1791071078).
+ *   volume, task.1791071078), and the ranked universe (task.1791071081):
+ *   every live sports market with two outcome tokens, binary or one outcome
+ *   of a neg-risk event, any league, tick 0.01, with one exclusion reason per
+ *   dropped market.
  * Scope: Feature logic behind injected ports, in planner types only.
  * Invariants:
  *   - PLANNER_OWNS_ITS_TYPES — the planner and the session see only
@@ -39,6 +42,7 @@ import {
 	type MarketMakerGameState,
 	type MarketMakerTokenMetadata,
 } from "@/features/copy-trade/market-maker/plan";
+import type { MarketRankInput } from "@/features/copy-trade/market-maker/rank-markets";
 import type {
 	MarketMakerAssignment,
 	MarketMakerFactsFeed,
@@ -91,6 +95,15 @@ export interface MarketMakerGameMarket {
 	readonly tickSize?: number | null;
 	/** The sport tag the list read it under (`soccer`, `nba`). */
 	readonly sportTag?: string | null;
+	/** Gamma's best bid and ask of the first outcome (task.1791071081). */
+	readonly bestBid?: number | null;
+	readonly bestAsk?: number | null;
+	/** Resting book liquidity, USD. */
+	readonly liquidityUsd?: number | null;
+	/** One outcome of a neg-risk (multi-outcome) event. */
+	readonly negRisk?: boolean | null;
+	/** Outcome tokens the list reports; null when unreadable. */
+	readonly outcomeCount?: number | null;
 }
 
 /** Planner game state; `ended` is true only when the source says so. */
@@ -277,7 +290,177 @@ export function listLiveSoccerTeamWinsAndSpreads(
 	const seen = new Set<string>();
 	return [...teamWins, ...busiestSpread.values()]
 		.sort(byVolume)
-		.filter((game) => !seen.has(game.conditionId) && seen.add(game.conditionId));
+		.filter(
+			(game) => !seen.has(game.conditionId) && seen.add(game.conditionId),
+		);
+}
+
+/** Why the universe dropped a listed market (task.1791071081). */
+export type MarketMakerUniverseExclusion =
+	| "duplicate"
+	| "closed"
+	| "not_accepting_orders"
+	| "no_game_state"
+	| "ended"
+	| "pre_game"
+	| "no_live_period"
+	| "tick_not_001"
+	| "unsupported_shape"
+	| "soccer_draw"
+	| "no_book"
+	| "secondary_line";
+
+export interface MarketMakerUniverseExcluded {
+	readonly conditionId: string;
+	readonly eventSlug: string | null;
+	readonly marketType: string | null;
+	readonly reason: MarketMakerUniverseExclusion;
+}
+
+export interface MarketMakerUniverse {
+	/** Eligible live markets, by condition id. */
+	readonly eligible: readonly MarketRankInput[];
+	/** Every other listed market with its reason, by condition id. */
+	readonly excluded: readonly MarketMakerUniverseExcluded[];
+}
+
+/** Game lines of which each event quotes only its busiest (by volume). */
+const ONE_LINE_PER_EVENT_TYPES: ReadonlySet<string> = new Set([
+	"spreads",
+	MARKET_MAKER_TOTALS_MARKET_TYPE,
+]);
+
+const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * Pure (task.1791071081): the ranked universe. Every listed market is either
+ * eligible or excluded with one reason, checked in this order: `duplicate`
+ * (a condition listed twice keeps its soccer-tagged row), `closed`,
+ * `not_accepting_orders`, `no_game_state`, `ended`, `pre_game` (start in the
+ * future or a not-started period), `no_live_period` (soccer without a named
+ * live period and `ended: false`), `tick_not_001`, `unsupported_shape` (not
+ * exactly two outcome tokens), `soccer_draw` (the draw of a 3-way, any
+ * moneyline whose slug ends in `-draw`, tagged soccer or not; story.5036
+ * architect decision 2026-12-12), `no_book` (no two-sided top of
+ * book), `secondary_line` (a spread or total line other than its event's
+ * busiest). Neg-risk markets (one outcome of a multi-outcome event) are
+ * eligible like binary ones. Output order is by condition id.
+ */
+export function buildMarketMakerUniverse(
+	games: readonly MarketMakerGameMarket[],
+	nowMs: number,
+): MarketMakerUniverse {
+	const excluded: MarketMakerUniverseExcluded[] = [];
+	const exclude = (
+		game: MarketMakerGameMarket,
+		reason: MarketMakerUniverseExclusion,
+	) =>
+		excluded.push({
+			conditionId: game.conditionId,
+			eventSlug: game.eventSlug,
+			marketType: game.sportsMarketType,
+			reason,
+		});
+	const ordered = [...games].sort(
+		(a, b) =>
+			compareIds(a.conditionId, b.conditionId) ||
+			Number(b.sportTag === "soccer") - Number(a.sportTag === "soccer") ||
+			compareIds(JSON.stringify(a), JSON.stringify(b)),
+	);
+	const seen = new Set<string>();
+	const live: MarketMakerGameMarket[] = [];
+	for (const game of ordered) {
+		if (seen.has(game.conditionId)) {
+			exclude(game, "duplicate");
+			continue;
+		}
+		seen.add(game.conditionId);
+		const period = game.state?.period?.trim().toUpperCase() ?? null;
+		const startedAtMs = Date.parse(game.state?.startedAt ?? "");
+		const soccer = game.sportTag === "soccer";
+		if (game.closed === true) exclude(game, "closed");
+		else if (game.acceptingOrders !== true)
+			exclude(game, "not_accepting_orders");
+		else if (game.state === null || game.eventSlug === null)
+			exclude(game, "no_game_state");
+		else if (game.state.ended === true) exclude(game, "ended");
+		else if (
+			!Number.isFinite(startedAtMs) ||
+			startedAtMs > nowMs ||
+			(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period))
+		)
+			exclude(game, "pre_game");
+		else if (
+			soccer &&
+			!(
+				MARKET_MAKER_SOCCER_LIVE_PERIODS.has(period ?? "") &&
+				game.state.ended === false
+			)
+		)
+			exclude(game, "no_live_period");
+		else if (game.tickSize !== MARKET_MAKER_SOCCER_TICK)
+			exclude(game, "tick_not_001");
+		else if (game.outcomeCount !== 2) exclude(game, "unsupported_shape");
+		else if (
+			game.sportsMarketType === "moneyline" &&
+			(game.marketSlug ?? "").endsWith("-draw")
+		)
+			exclude(game, "soccer_draw");
+		else if (
+			typeof game.bestBid !== "number" ||
+			typeof game.bestAsk !== "number" ||
+			!(game.bestBid > 0 && game.bestAsk > game.bestBid && game.bestAsk < 1)
+		)
+			exclude(game, "no_book");
+		else live.push(game);
+	}
+	const volume = (game: MarketMakerGameMarket) =>
+		game.volumeUsd ?? Number.NEGATIVE_INFINITY;
+	const busiest = new Map<string, MarketMakerGameMarket>();
+	for (const game of live) {
+		const type = game.sportsMarketType ?? "";
+		if (!ONE_LINE_PER_EVENT_TYPES.has(type)) continue;
+		const key = `${game.eventSlug}|${type}`;
+		const best = busiest.get(key);
+		if (
+			best === undefined ||
+			volume(game) > volume(best) ||
+			(volume(game) === volume(best) &&
+				compareIds(game.conditionId, best.conditionId) < 0)
+		) {
+			busiest.set(key, game);
+		}
+	}
+	const eligible: MarketRankInput[] = [];
+	for (const game of live) {
+		const type = game.sportsMarketType ?? "";
+		if (
+			ONE_LINE_PER_EVENT_TYPES.has(type) &&
+			busiest.get(`${game.eventSlug}|${type}`) !== game
+		) {
+			exclude(game, "secondary_line");
+			continue;
+		}
+		const eventSlug = game.eventSlug as string;
+		eligible.push({
+			conditionId: game.conditionId,
+			eventSlug,
+			sport: game.sportTag ?? eventSlug.split("-")[0] ?? "unknown",
+			marketType: type,
+			negRisk: game.negRisk === true,
+			volumeUsd: game.volumeUsd ?? null,
+			bestBid: game.bestBid ?? null,
+			bestAsk: game.bestAsk ?? null,
+			liquidityUsd: game.liquidityUsd ?? null,
+			startedAtMs: Date.parse(game.state?.startedAt ?? ""),
+		});
+	}
+	excluded.sort(
+		(a, b) =>
+			compareIds(a.conditionId, b.conditionId) ||
+			compareIds(a.reason, b.reason),
+	);
+	return { eligible, excluded };
 }
 
 /**
