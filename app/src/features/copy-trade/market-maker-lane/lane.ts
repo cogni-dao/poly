@@ -22,7 +22,7 @@
  *     session one interval to refuse `game_over` and cancel; the second stops it.
  *   - NEXT_MARKET — a finished condition is never selected again by this lane.
  *   - SLATE_BOUNDED — at most `maxMarkets` sessions run at once (default 1,
- *     ceiling 10); each session quotes its own market under the lane config,
+ *     ceiling 20 on the live venue, 50 on paper); each session quotes its own market under the lane config,
  *     so `marketCapUsd` bounds every market separately. A finished market's
  *     slot frees only after its session's stop (its cancels) resolves.
  *   - SLATE_FULL_REFUSES — a live market that finds every slot taken starts no
@@ -96,7 +96,8 @@ export interface ResolvedMarketMakerLane {
 	/**
 	 * Slate size: concurrent quote sessions, one market each. Unset means
 	 * `MARKET_MAKER_SLATE_DEFAULT_MARKETS`; clamped to
-	 * `MARKET_MAKER_SLATE_MAX_MARKETS`.
+	 * `MARKET_MAKER_LIVE_SLATE_MAX_MARKETS` (live) or
+	 * `MARKET_MAKER_SLATE_MAX_MARKETS` (paper).
 	 */
 	readonly maxMarkets?: number;
 	/** The canary's money limits (task.1791071078); unset = no lane-level limits. */
@@ -168,8 +169,13 @@ const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
 /** One quote session per market until an owner raises the lane's slate. */
 export const MARKET_MAKER_SLATE_DEFAULT_MARKETS = 1;
-/** Hard ceiling on concurrent markets per lane (market-making-roadmap slice 3). */
-export const MARKET_MAKER_SLATE_MAX_MARKETS = 10;
+/**
+ * Hard ceiling on concurrent markets per lane (market-making-roadmap slice 3;
+ * task.1791071081 raised it so a paper lane can quote 50).
+ */
+export const MARKET_MAKER_SLATE_MAX_MARKETS = 50;
+/** Hard ceiling for a live-venue lane (task.1791071081: 10 → 20). */
+export const MARKET_MAKER_LIVE_SLATE_MAX_MARKETS = 20;
 /** A refused or skipped market, or a list failure, logs at most once per window. */
 const PER_MARKET_LOG_EVERY_MS = 60_000;
 /** The risk reading (and a pre-start refusal) logs at most once per window. */
@@ -178,19 +184,29 @@ const RISK_READING_LOG_EVERY_MS = 10 * 60_000;
 export const MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER = 3;
 
 /** Why a lane halted: a reached limit, or risk it could not read. */
-export type MarketMakerHaltReason = MarketMakerRiskStopReason | "risk_unreadable";
+export type MarketMakerHaltReason =
+	| MarketMakerRiskStopReason
+	| "risk_unreadable";
 
 function errorName(error: unknown): string {
 	return error instanceof Error ? error.name : "unknown";
 }
 
-/** The lane's slate size: the default when unset, then clamped to 1..10. */
-export function marketMakerSlateSize(maxMarkets: number | undefined): number {
+/**
+ * The lane's slate size: the default when unset, then clamped to 1..20 for a
+ * live lane and 1..50 otherwise.
+ */
+export function marketMakerSlateSize(
+	maxMarkets: number | undefined,
+	venue: "paper" | "live" = "paper",
+): number {
 	if (maxMarkets === undefined || !Number.isFinite(maxMarkets)) {
 		return MARKET_MAKER_SLATE_DEFAULT_MARKETS;
 	}
 	return Math.min(
-		MARKET_MAKER_SLATE_MAX_MARKETS,
+		venue === "live"
+			? MARKET_MAKER_LIVE_SLATE_MAX_MARKETS
+			: MARKET_MAKER_SLATE_MAX_MARKETS,
 		Math.max(1, Math.floor(maxMarkets)),
 	);
 }
@@ -246,7 +262,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
 	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
 	const everyMs = deps.selectEveryMs ?? 60_000;
-	const maxMarkets = marketMakerSlateSize(deps.lane.maxMarkets);
+	const maxMarkets = marketMakerSlateSize(
+		deps.lane.maxMarkets,
+		deps.lane.venue,
+	);
 	const log = deps.logger.child({
 		component: "market-maker-lane",
 		lane: deps.lane.lane,
@@ -447,8 +466,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					loss_budget_usd: limits?.lossBudgetUsd ?? null,
 					max_open_cost_usd: limits?.maxOpenCostUsd ?? null,
 					stopped_markets: running.map(([conditionId]) => conditionId),
-					stop_failures: results.filter((r) => r.status === "rejected")
-						.length,
+					stop_failures: results.filter((r) => r.status === "rejected").length,
 				},
 				"market-maker lane halted: every session stopped and its orders cancelled",
 			);
@@ -468,7 +486,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		// The budget counts fills from the canary start: before it, no limit
 		// could read a loss, so nothing is admitted.
 		if (now() < limits.canaryStartMs) {
-			if (!throttled(riskLoggedAtMs, "before_start", RISK_READING_LOG_EVERY_MS)) {
+			if (
+				!throttled(riskLoggedAtMs, "before_start", RISK_READING_LOG_EVERY_MS)
+			) {
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

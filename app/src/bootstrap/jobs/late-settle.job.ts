@@ -46,23 +46,15 @@ export interface LateSettleLaneAssignment {
 }
 
 /**
- * Lanes whose leader runs late-settle. v0 (CEO budget 2026-12-11, 100 USD):
- * candidate-a's live flagship, 10% per market, two levels at about 5 USD each.
- * preview and production have no entry, so nothing runs there.
+ * Lanes whose leader runs late-settle. Empty: story.5038 paused late-settle on
+ * candidate-a 2026-12-13 (task.1791071081 F1), so every lane logs
+ * `lane_disabled`. The v0 assignment it ran (candidate-a's live flagship
+ * cbc751e0-e86f-48bb-9655-891e2be67ba5, 100 USD, 10% per market, levels
+ * 0.99/0.995, tail stop 0.005) returns as an entry here when it resumes.
  */
 export const LATE_SETTLE_LANE_ASSIGNMENTS: Readonly<
 	Record<string, LateSettleLaneAssignment>
-> = Object.freeze({
-	"candidate-a": {
-		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
-		config: {
-			allocatedCashUsdc: 100,
-			perMarketFraction: 0.1,
-			levels: [0.99, 0.995],
-			tailStopRate: 0.005,
-		},
-	},
-});
+> = Object.freeze({});
 
 export type LateSettleLaneResolution =
 	| {

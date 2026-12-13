@@ -32,12 +32,12 @@ import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerConfig,
 } from "@/features/copy-trade/market-maker/plan";
-import type { MarketMakerRiskLimits } from "@/features/copy-trade/market-maker-lane/risk";
 import type {
 	MarketMakerMarketSelector,
 	MarketMakerSessionHandle,
 	ResolvedMarketMakerLane,
 } from "@/features/copy-trade/market-maker-lane/lane";
+import type { MarketMakerRiskLimits } from "@/features/copy-trade/market-maker-lane/risk";
 import {
 	createMarketMakerDecider,
 	type MarketMakerAssignment,
@@ -53,6 +53,12 @@ import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 /** One lane's assignment, keyed by the quoting account's billing account only. */
 export interface MarketMakerLaneAssignment {
 	/**
+	 * Distinguishes a second assignment in the same environment
+	 * (task.1791071081): its lane label is `<env>:<name>`, which keys its
+	 * assignment ids and log lines. Unset = the environment's name.
+	 */
+	readonly name?: string;
+	/**
 	 * The quoting account. Its owner user id is never configured: it is read at
 	 * boot from the account's one active `poly_wallet_connections` row of the
 	 * lane's venue kind, and the lane refuses to start without one.
@@ -65,8 +71,9 @@ export interface MarketMakerLaneAssignment {
 	readonly config?: Partial<Omit<MarketMakerConfig, "levels">>;
 	/**
 	 * Slate size (task.1791071066): concurrent quote sessions, one market each,
-	 * each bounded by `marketCapUsd`. Unset = 1; the lane clamps it to 10. An
-	 * owner raises it only with the grant caps to match (roadmap slice 3).
+	 * each bounded by `marketCapUsd`. Unset = 1; the lane clamps it to 20 on
+	 * the live venue and 50 on paper. An owner raises it only with the grant
+	 * caps to match (roadmap slice 3).
 	 */
 	readonly maxMarkets?: number;
 	/**
@@ -90,60 +97,94 @@ export const MARKET_MAKER_CANARY_RISK: MarketMakerRiskLimits = Object.freeze({
 });
 
 /**
- * Lanes whose leader runs a quote session. Candidate-a runs the broad canary
- * (task.1791071078): the candidate flagship (live Privy wallet, post-only by
- * default per maker-only-placement, bounded by its own grant caps), live soccer
- * "team wins" moneylines and spreads first (any league, tick 0.01, by volume;
- * RN1's measured pair edge, task.1791071077), then every live NBA game's
- * moneyline and busiest total line, games by volume, up to ten
- * markets at once, 5 shares a side and a 20 USD cap per market, under the
- * canary's loss stop, loss budget and open-cost cap. The flagship still copies
- * RN1, so a market where it holds a copy position refuses
- * `other_algorithm_position`. The paper tenant path stays available: set
- * `venue: "paper"` and a paper account (e.g. 7d9d3380-cc6f-4a43-9c68-dc0c4830c900).
+ * Lanes whose leader runs quote sessions, one or more assignments per
+ * environment (task.1791071081). Candidate-a runs one:
+ *
+ * 1. The broad canary (task.1791071078): the candidate flagship (live Privy
+ *    wallet, post-only by default per maker-only-placement, bounded by its own
+ *    grant caps), live soccer "team wins" moneylines and spreads first (any
+ *    league, tick 0.01, by volume; RN1's measured pair edge,
+ *    task.1791071077), then every live NBA game's moneyline and busiest total
+ *    line, games by volume, up to twenty markets at once, 5 shares a side and
+ *    a 20 USD cap per market, under the canary's loss stop, loss budget and
+ *    open-cost cap. The flagship still copies RN1, so a market where it holds
+ *    a copy position refuses `other_algorithm_position`.
+ *
+ * No paper assignment runs beside it: 20 live plus 50 paper sessions on one
+ * app DB connection would defeat the 2 s cancel gate (design review
+ * 2026-12-13); paper coverage returns after task.1791071082. A second entry
+ * needs a `name` (lane label `<env>:<name>`), e.g. the paper tenant
+ * 7d9d3380-cc6f-4a43-9c68-dc0c4830c900 with `venue: "paper"`.
  */
 export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
-	Record<string, MarketMakerLaneAssignment>
+	Record<string, readonly MarketMakerLaneAssignment[]>
 > = Object.freeze({
-	"candidate-a": {
-		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
-		venue: "live",
-		market: { kind: "live_soccer_then_nba" },
-		// story.5036 (2026-12-12): realized-leg cap withdrawn as a rule; PR #455 stays draft.
-		config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
-		maxMarkets: 10,
-		risk: MARKET_MAKER_CANARY_RISK,
-	},
+	"candidate-a": Object.freeze<MarketMakerLaneAssignment[]>([
+		{
+			billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+			venue: "live",
+			market: { kind: "live_soccer_then_nba" },
+			// story.5036 (2026-12-12): realized-leg cap withdrawn as a rule; PR #455 stays draft.
+			config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
+			maxMarkets: 20,
+			risk: MARKET_MAKER_CANARY_RISK,
+		},
+	]),
 });
 
 export type MarketMakerLaneResolution =
 	| { ok: true; lane: ResolvedMarketMakerLane }
-	| { ok: false; reason: "lane_disabled" | "assignment_unset" };
+	| {
+			ok: false;
+			/** The lane label the refusal belongs to (the environment when none). */
+			lane: string;
+			reason: "lane_disabled" | "assignment_unset";
+	  };
 
+/**
+ * One resolution per assignment of the environment, in table order; an
+ * environment without assignments resolves to one `lane_disabled`.
+ */
 export function resolveMarketMakerLane(
 	deployEnvironment: string | undefined,
 	lanes: Readonly<
-		Record<string, MarketMakerLaneAssignment>
+		Record<string, readonly MarketMakerLaneAssignment[]>
 	> = MARKET_MAKER_LANE_ASSIGNMENTS,
-): MarketMakerLaneResolution {
-	const lane =
+): readonly MarketMakerLaneResolution[] {
+	const assignments =
 		deployEnvironment === undefined ? undefined : lanes[deployEnvironment];
-	if (!lane || deployEnvironment === undefined) {
-		return { ok: false, reason: "lane_disabled" };
+	if (!assignments?.length || deployEnvironment === undefined) {
+		return [
+			{
+				ok: false,
+				lane: deployEnvironment ?? "local",
+				reason: "lane_disabled",
+			},
+		];
 	}
-	if (!lane.billingAccountId) return { ok: false, reason: "assignment_unset" };
-	return {
-		ok: true,
-		lane: {
-			lane: deployEnvironment,
-			billingAccountId: lane.billingAccountId,
-			venue: lane.venue,
-			market: lane.market,
-			config: { ...DEFAULT_MARKET_MAKER_CONFIG, ...lane.config },
-			...(lane.maxMarkets === undefined ? {} : { maxMarkets: lane.maxMarkets }),
-			...(lane.risk === undefined ? {} : { risk: lane.risk }),
-		},
-	};
+	return assignments.map((lane): MarketMakerLaneResolution => {
+		const label =
+			lane.name === undefined
+				? deployEnvironment
+				: `${deployEnvironment}:${lane.name}`;
+		if (!lane.billingAccountId) {
+			return { ok: false, lane: label, reason: "assignment_unset" };
+		}
+		return {
+			ok: true,
+			lane: {
+				lane: label,
+				billingAccountId: lane.billingAccountId,
+				venue: lane.venue,
+				market: lane.market,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, ...lane.config },
+				...(lane.maxMarkets === undefined
+					? {}
+					: { maxMarkets: lane.maxMarkets }),
+				...(lane.risk === undefined ? {} : { risk: lane.risk }),
+			},
+		};
+	});
 }
 
 export interface MarketMakerQuoteJobDeps {

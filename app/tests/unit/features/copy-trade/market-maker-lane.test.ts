@@ -17,6 +17,10 @@ import { describe, expect, it } from "vitest";
 import { parseGammaMarketGames } from "@/adapters/server/market-data/gamma-live-game";
 import { resolveMarketMakerLane } from "@/bootstrap/jobs/market-maker-quote.job";
 import {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	type MarketMakerTokenMetadata,
+} from "@/features/copy-trade/market-maker/plan";
+import {
 	createMarketMakerFactsFeed,
 	gameFromState,
 	listLiveCanaryMarkets,
@@ -28,16 +32,13 @@ import {
 	selectLiveNbaMoneyline,
 } from "@/features/copy-trade/market-maker-lane/facts-feed";
 import {
+	MARKET_MAKER_LIVE_SLATE_MAX_MARKETS,
 	MARKET_MAKER_SLATE_MAX_MARKETS,
 	marketMakerAssignment,
 	marketMakerSlateSize,
 	planMarketMakerSlate,
 	startMarketMakerLane,
 } from "@/features/copy-trade/market-maker-lane/lane";
-import {
-	DEFAULT_MARKET_MAKER_CONFIG,
-	type MarketMakerTokenMetadata,
-} from "@/features/copy-trade/market-maker/plan";
 import {
 	createMarketMakerRiskReader,
 	type MarketMakerRiskLimits,
@@ -356,55 +357,84 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
-	it("resolves candidate-a to the broad canary on the live flagship (20 USD per market, ten markets, the canary limits, the realized-leg cap off); production starts nothing", () => {
-		expect(resolveMarketMakerLane("candidate-a")).toEqual({
-			ok: true,
-			lane: {
-				lane: "candidate-a",
-				billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
-				venue: "live",
-				market: { kind: "live_soccer_then_nba" },
-				config: {
-					...DEFAULT_MARKET_MAKER_CONFIG,
-					marketCapUsd: 20,
-					sizeShares: 5,
-					realizedLegCap: false,
-				},
-				maxMarkets: 10,
-				risk: {
-					nightLossStopUsd: 30,
-					lossBudgetUsd: 100,
-					maxOpenCostUsd: 100,
-					canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
+	it("resolves candidate-a to the broad canary on the live flagship (20 USD per market, twenty markets, the canary limits, the realized-leg cap off) and no paper twin; production starts nothing", () => {
+		const config = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			marketCapUsd: 20,
+			sizeShares: 5,
+			realizedLegCap: false,
+		};
+		expect(resolveMarketMakerLane("candidate-a")).toEqual([
+			{
+				ok: true,
+				lane: {
+					lane: "candidate-a",
+					billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+					venue: "live",
+					market: { kind: "live_soccer_then_nba" },
+					config,
+					maxMarkets: 20,
+					risk: {
+						nightLossStopUsd: 30,
+						lossBudgetUsd: 100,
+						maxOpenCostUsd: 100,
+						canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
+					},
 				},
 			},
-		});
-		expect(resolveMarketMakerLane("production")).toEqual({
-			ok: false,
-			reason: "lane_disabled",
-		});
+		]);
+		expect(resolveMarketMakerLane("production")).toEqual([
+			{ ok: false, lane: "production", reason: "lane_disabled" },
+		]);
+		expect(resolveMarketMakerLane(undefined)).toEqual([
+			{ ok: false, lane: "local", reason: "lane_disabled" },
+		]);
 		expect(
 			resolveMarketMakerLane("candidate-a", {
-				"candidate-a": {
-					billingAccountId: null,
-					venue: "live",
-					market: LANE.market,
-				},
+				"candidate-a": [
+					{
+						billingAccountId: null,
+						venue: "live",
+						market: LANE.market,
+					},
+				],
 			}),
-		).toEqual({ ok: false, reason: "assignment_unset" });
+		).toEqual([{ ok: false, lane: "candidate-a", reason: "assignment_unset" }]);
+		// A second, named assignment resolves to its own lane label.
+		expect(
+			resolveMarketMakerLane("candidate-a", {
+				"candidate-a": [
+					{ billingAccountId: "live-1", venue: "live", market: LANE.market },
+					{
+						name: "paper",
+						billingAccountId: LANE.billingAccountId,
+						venue: "paper",
+						market: LANE.market,
+						maxMarkets: 50,
+					},
+				],
+			}).map((r) => (r.ok ? [r.lane.lane, r.lane.maxMarkets] : r.reason)),
+		).toEqual([
+			["candidate-a", undefined],
+			["candidate-a:paper", 50],
+		]);
 		// The paper path stays available by config.
 		expect(
 			resolveMarketMakerLane("candidate-a", {
-				"candidate-a": {
-					billingAccountId: LANE.billingAccountId,
-					venue: "paper",
-					market: LANE.market,
-				},
+				"candidate-a": [
+					{
+						billingAccountId: LANE.billingAccountId,
+						venue: "paper",
+						market: LANE.market,
+					},
+				],
 			}),
-		).toMatchObject({
-			ok: true,
-			lane: { venue: "paper", config: DEFAULT_MARKET_MAKER_CONFIG },
-		});
+		).toMatchObject([
+			{
+				ok: true,
+				lane: { venue: "paper", config: DEFAULT_MARKET_MAKER_CONFIG },
+			},
+		]);
 	});
 
 	function startLane(nowRef: { ms: number }, current: { value: boolean }) {
@@ -677,18 +707,29 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(freed).toEqual({ admit: [ids[10]], refuse: [] });
 	});
 
-	it("defaults to one market and never exceeds ten", () => {
+	it("defaults to one market and never exceeds twenty live or fifty paper", () => {
 		expect(marketMakerSlateSize(undefined)).toBe(1);
 		expect(marketMakerSlateSize(0)).toBe(1);
-		expect(marketMakerSlateSize(50)).toBe(MARKET_MAKER_SLATE_MAX_MARKETS);
+		expect(marketMakerSlateSize(50, "live")).toBe(
+			MARKET_MAKER_LIVE_SLATE_MAX_MARKETS,
+		);
+		expect(MARKET_MAKER_LIVE_SLATE_MAX_MARKETS).toBe(20);
+		expect(marketMakerSlateSize(500, "paper")).toBe(
+			MARKET_MAKER_SLATE_MAX_MARKETS,
+		);
+		expect(MARKET_MAKER_SLATE_MAX_MARKETS).toBe(50);
+		const many = Array.from(
+			{ length: 60 },
+			(_, i) => `0x${(i + 1).toString(16).padStart(64, "0")}`,
+		);
 		expect(
 			planMarketMakerSlate({
-				live: ids,
+				live: many,
 				active: new Set(),
 				finished: new Set(),
-				maxMarkets: 50,
+				maxMarkets: 500,
 			}).admit,
-		).toHaveLength(10);
+		).toHaveLength(50);
 	});
 
 	it("runs ten sessions, refuses the eleventh once a minute, admits it after a final, and stops all", async () => {
@@ -749,8 +790,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			}) as unknown as typeof globalThis.setTimeout,
 			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
 		});
-		const refusals = () =>
-			lines.filter((line) => line.reason === "slate_full");
+		const refusals = () => lines.filter((line) => line.reason === "slate_full");
 		const run = async () => {
 			timers.shift()?.();
 			await tick();
@@ -927,7 +967,9 @@ describe("market-maker slate (task.1791071066)", () => {
 			active_markets: 2,
 		});
 		expect(
-			h.phase("market_pending").some((l) => l.reason === "no_live_nba_moneyline"),
+			h
+				.phase("market_pending")
+				.some((l) => l.reason === "no_live_nba_moneyline"),
 		).toBe(false);
 		await h.lane.stop();
 	});
@@ -1038,7 +1080,10 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.run();
 			expect(h.stopped).toEqual(ids.slice(0, 2));
 			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({ reason: "loss_budget_spent", total_loss_usd: 100 }),
+				expect.objectContaining({
+					reason: "loss_budget_spent",
+					total_loss_usd: 100,
+				}),
 			]);
 			h.nowRef.ms += 24 * 60 * 60_000;
 			r.reading.nightStartMs = NIGHT + 24 * 60 * 60_000;
@@ -1064,7 +1109,10 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.run();
 			expect(h.stopped).toEqual(ids.slice(0, 2));
 			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({ reason: "open_cost_cap", open_cost_usd: 100 }),
+				expect.objectContaining({
+					reason: "open_cost_cap",
+					open_cost_usd: 100,
+				}),
 			]);
 			r.reading.openCostUsd = 60;
 			await h.run();
@@ -1087,7 +1135,10 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.run();
 			expect(h.stopped).toEqual([]);
 			expect(h.phase("risk_read_failed")).toEqual([
-				expect.objectContaining({ reason: "TypeError", consecutive_failures: 1 }),
+				expect.objectContaining({
+					reason: "TypeError",
+					consecutive_failures: 1,
+				}),
 			]);
 			await h.run();
 			expect(h.stopped).toEqual(ids.slice(0, 3));
@@ -1143,8 +1194,8 @@ describe("market-maker slate (task.1791071066)", () => {
 					soccerGame("0xsoc-a", "epl-ips-new-2026-12-10-ips", 2_000),
 					soccerGame("0xsoc-b", "epl-ips-new-2026-12-10-new", 7_000),
 					soccerGame("0xsoc-d", "epl-ips-new-2026-12-10-draw", 9_000),
-			// A market a paged list returned twice starts once.
-			soccerGame("0xsoc-b", "epl-ips-new-2026-12-10-new", 7_000),
+					// A market a paged list returned twice starts once.
+					soccerGame("0xsoc-b", "epl-ips-new-2026-12-10-new", 7_000),
 				] as MarketMakerGameMarket[],
 				market: { kind: "live_soccer_then_nba" },
 				risk: LIMITS,
@@ -1159,7 +1210,11 @@ describe("market-maker slate (task.1791071066)", () => {
 		});
 
 		it("a lane with limits and no reader admits nothing", async () => {
-			const h = slateLane({ maxMarkets: 10, live: games.slice(0, 2), risk: LIMITS });
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+			});
 			await tick();
 			expect(h.started).toEqual([]);
 			expect(h.phase("risk_read_failed")).toEqual([
@@ -1270,12 +1325,24 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 			soccer("0xs-ips", "epl-ips-new-2026-12-12-ips", "moneyline", 2_000),
 			soccer("0xs-new", "epl-ips-new-2026-12-12-new", "moneyline", 7_000),
 			soccer("0xs-draw", "epl-ips-new-2026-12-12-draw", "moneyline", 9_000),
-			soccer("0xs-sp15", "epl-ips-new-2026-12-12-spread-home-1pt5", "spreads", 4_000, {
-				eventSlug: "epl-ips-new-2026-12-12-more-markets",
-			}),
-			soccer("0xs-sp25", "epl-ips-new-2026-12-12-spread-home-2pt5", "spreads", 1_000, {
-				eventSlug: "epl-ips-new-2026-12-12-more-markets",
-			}),
+			soccer(
+				"0xs-sp15",
+				"epl-ips-new-2026-12-12-spread-home-1pt5",
+				"spreads",
+				4_000,
+				{
+					eventSlug: "epl-ips-new-2026-12-12-more-markets",
+				},
+			),
+			soccer(
+				"0xs-sp25",
+				"epl-ips-new-2026-12-12-spread-home-2pt5",
+				"spreads",
+				1_000,
+				{
+					eventSlug: "epl-ips-new-2026-12-12-more-markets",
+				},
+			),
 			soccer("0xu-liv", "ukr1-liv-dyn-2026-12-12-liv", "moneyline", 50_000, {
 				tickSize: 0.001,
 			}),
@@ -1395,14 +1462,20 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 			"night_loss_stop",
 		);
 		expect(
-			marketMakerRiskStop({ ...base, nightLossUsd: 30, totalLossUsd: 100 }, limits),
+			marketMakerRiskStop(
+				{ ...base, nightLossUsd: 30, totalLossUsd: 100 },
+				limits,
+			),
 		).toBe("loss_budget_spent");
 		expect(marketMakerRiskStop({ ...base, openCostUsd: 100 }, limits)).toBe(
 			"open_cost_cap",
 		);
 		// A profit is never a stop.
 		expect(
-			marketMakerRiskStop({ ...base, nightLossUsd: -50, totalLossUsd: -50 }, limits),
+			marketMakerRiskStop(
+				{ ...base, nightLossUsd: -50, totalLossUsd: -50 },
+				limits,
+			),
 		).toBeNull();
 	});
 
@@ -1421,7 +1494,11 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 				sinces.push([args.algorithm_id, args.since.toISOString()]);
 				return args.since.toISOString() === "2026-12-13T12:00:00.000Z"
 					? [row(M1, "t1", 10, 6.2)]
-					: [row(M1, "t1", 10, 6.2), row(M2, "t3", 20, 12), row(M2, "t4", 5, 2.5)];
+					: [
+							row(M1, "t1", 10, 6.2),
+							row(M2, "t3", 20, 12),
+							row(M2, "t4", 5, 2.5),
+						];
 			},
 			readMarks: async (conditionIds) => {
 				marked.push([...conditionIds]);
