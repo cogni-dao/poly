@@ -98,6 +98,8 @@ async function harness() {
 		token?: string;
 		shares?: string;
 		positionLifecycle?: string;
+		/** `null` = a row that never got a venue order id (e.g. a CLOB rejection). */
+		orderId?: string | null;
 	}) {
 		const id = randomUUID();
 		const createdAt = new Date(Date.now() - row.ageMinutes * 60_000);
@@ -109,7 +111,7 @@ async function harness() {
 			marketId: market,
 			observedAt: createdAt,
 			clientOrderId: id,
-			orderId: `ord-${id}`,
+			orderId: row.orderId === undefined ? `ord-${id}` : row.orderId,
 			status: row.status,
 			mode: "paper",
 			attributes: {
@@ -164,23 +166,28 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			client_order_id: first.intent.client_order_id,
 			reason: "quote_replaced",
 		});
-		// A cancel acknowledgement still owns the slot until exact venue proof.
-		expect(
-			await h.tenant.findOpenForMarket({
-				target_id: h.target,
-				market_id: h.market,
-				token_id: "101",
-			}),
-		).toMatchObject([
-			{
-				client_order_id: first.intent.client_order_id,
-				order_id: orderId,
-				status: "canceled",
-			},
-		]);
+		// story.5039: a cancel acknowledgement without exact venue proof no longer RESTS
+		// (no already_resting skip, no repeated cancel) but its cash stays reserved.
+		const token101 = {
+			target_id: h.target,
+			market_id: h.market,
+			token_id: "101",
+		};
+		expect(await h.tenant.findOpenForMarket(token101)).toEqual([]);
+		expect(await h.tenant.hasOpenForMarket(token101)).toBe(false);
 		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
 			2.35,
 		);
+		// The slot is free: a replacement quote on the same token inserts.
+		const replacement = h.quote("101", "0");
+		await h.ledger.insertPending(replacement);
+		expect(await h.tenant.findOpenForMarket(token101)).toMatchObject([
+			{ client_order_id: replacement.intent.client_order_id },
+		]);
+		expect(
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
+		).toBeCloseTo(4.7, 6);
+		// Exact venue proof of the cancel releases only the canceled row's reservation.
 		await h.ledger.markOrderId({
 			client_order_id: first.intent.client_order_id,
 			observation: "venue_get_order",
@@ -193,13 +200,6 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 				attributes: { sizeMatched: 0 },
 			},
 		});
-		expect(
-			await h.tenant.findOpenForMarket({
-				target_id: h.target,
-				market_id: h.market,
-				token_id: "101",
-			}),
-		).toEqual([]);
 		const canceled = (
 			await h.ledger.listRecent({ billing_account_id: h.account })
 		).find((row) => row.client_order_id === first.intent.client_order_id);
@@ -216,19 +216,37 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 				},
 			},
 		});
-		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
-			0,
-		);
-		const replacement = h.quote("101", "0");
-		await h.ledger.insertPending(replacement);
-		const open = await h.tenant.findOpenForMarket({
-			target_id: h.target,
-			market_id: h.market,
-			token_id: "101",
-		});
-		expect(open).toMatchObject([
+		expect(
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
+		).toBeCloseTo(2.35, 6);
+		expect(await h.tenant.findOpenForMarket(token101)).toMatchObject([
 			{ client_order_id: replacement.intent.client_order_id },
 		]);
+	});
+
+	it("an error row with no order id is reserved but never resting (story.5039)", async () => {
+		const h = await harness();
+		await h.seed({ status: "error", ageMinutes: 1, token: "303", orderId: null });
+		const token303 = {
+			target_id: h.target,
+			market_id: h.market,
+			token_id: "303",
+		};
+		// A rejected placement never resolves on its own: it must not skip its token
+		// as already_resting, yet its cash stays reserved until recovery proves it.
+		expect(await h.tenant.findOpenForMarket(token303)).toEqual([]);
+		expect(await h.tenant.hasOpenForMarket(token303)).toBe(false);
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "303")).toBe(
+			2.35,
+		);
+		const next = h.quote("303", "0");
+		await h.ledger.insertPending(next);
+		expect(await h.tenant.findOpenForMarket(token303)).toMatchObject([
+			{ client_order_id: next.intent.client_order_id },
+		]);
+		expect(
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "303"),
+		).toBeCloseTo(4.7, 6);
 	});
 
 	it("sweeps the family's open rows only after 10 minutes; other rows keep the 2-minute TTL", async () => {
