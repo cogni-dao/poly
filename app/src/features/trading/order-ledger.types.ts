@@ -166,6 +166,8 @@ export type LedgerCancelReason =
   // Quote session (task.1791071054): a planned re-quote, a blocked plan's
   // safety withdrawal, and the stop handle / restart cleanup.
   | "quote_replaced"
+  // task.1791071082: an eager cancel of a bid the latest book made stale.
+  | "quote_stale"
   | "quote_facts_blocked"
   | "quote_session_stopped"
   | "quote_receipt_write_failed"

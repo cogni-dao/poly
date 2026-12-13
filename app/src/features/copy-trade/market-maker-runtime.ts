@@ -46,10 +46,15 @@ import {
 	type MarketMakerPlan,
 	type MarketMakerTokenFacts,
 } from "@/features/copy-trade/market-maker/plan";
+import {
+	MARKET_MAKER_STALE_CHECK_VERSION,
+	staleOwnedBids,
+} from "@/features/copy-trade/market-maker/stale-bids";
 import type {
 	MarketExposureRow,
 	QuoteDecision,
 	QuoteDecisionInput,
+	QuoteEagerInput,
 } from "@/features/trading";
 // Direct module import: the pure overlay without the barrel's DB-backed ledger.
 import { withSessionFills } from "@/features/trading/quote-session";
@@ -151,7 +156,9 @@ export function marketMakerDecisionDetail(
 	const detail = plan?.detail ?? null;
 	if (detail === null || plan?.reason !== "stale_facts") return detail;
 	const age = (observedAtMs: number | undefined) =>
-		observedAtMs === undefined ? "na" : String(Math.round(input.nowMs - observedAtMs));
+		observedAtMs === undefined
+			? "na"
+			: String(Math.round(input.nowMs - observedAtMs));
 	let ages: string[];
 	let limitMs: number;
 	switch (detail) {
@@ -324,6 +331,82 @@ export function createMarketMakerDecider(
 							},
 				run_facts: evaluation.runFacts,
 				book_quality: deps.facts.bookQuality?.() ?? null,
+			},
+		};
+	};
+}
+
+/**
+ * EAGER_CANCEL (task.1791071082) — the quote session's synchronous stale
+ * check. It runs the planner directory's pure `staleOwnedBids` (engine version
+ * 1 rule 6) on the feed's latest book and returns a cancel-only decision with
+ * full lineage (same algorithm version and config; the input snapshot is what
+ * the check read, account omitted), or null when no owned bid is stale.
+ */
+export function createMarketMakerEagerCancel(
+	deps: Pick<
+		MarketMakerDeciderDeps,
+		"assignment" | "implementationRevision" | "plannerDigest" | "facts"
+	>,
+): (input: QuoteEagerInput) => QuoteDecision | null {
+	return (input) => {
+		const facts = deps.facts.current();
+		const tokens = plannerTokens(deps.assignment, facts);
+		const ownOrders = input.ownOrders.map((order) => ({
+			orderId: order.orderId,
+			tokenId: order.tokenId,
+			level: order.level,
+			limitPrice: order.limitPrice,
+			shares: order.shares,
+		}));
+		const stale = staleOwnedBids(
+			{ nowMs: input.nowMs, tokens, ownOrders },
+			deps.assignment.config,
+		);
+		if (stale.length === 0) return null;
+		const plannerInput: MarketMakerInput = {
+			nowMs: input.nowMs,
+			conditionId: deps.assignment.conditionId,
+			tokens,
+			game:
+				facts !== null && facts.conditionId === deps.assignment.conditionId
+					? facts.game
+					: null,
+			account: null,
+			ownOrders,
+		};
+		const evaluation = evaluateAlgorithm({
+			definition: DEFINITION,
+			input: plannerInput,
+			config: deps.assignment.config,
+			implementationRevision: deps.implementationRevision,
+			assignmentId: deps.assignment.assignmentId,
+			correlationId: input.correlationId,
+		});
+		return {
+			status: "ready",
+			reason: "stale_bid",
+			detail: `stale_bid orders=${stale.map((cancel) => cancel.orderId).join(",")}`,
+			quoting: false,
+			signature: `eager:${input.correlationId}`,
+			orders: [],
+			cancellations: stale.map((cancel) => ({
+				orderId: cancel.orderId,
+				tokenId: cancel.tokenId,
+				reason: cancel.reason,
+			})),
+			lineage: evaluation.lineage,
+			inputSnapshot: evaluation.inputSnapshot,
+			record: {
+				planner_digest: deps.plannerDigest,
+				code_version: DEFINITION.codeVersion,
+				stale_check: MARKET_MAKER_STALE_CHECK_VERSION,
+				trigger_kind: DEFINITION.nativeTrigger,
+				trigger_reason: input.trigger.reason,
+				trigger_observed_at_ms: input.trigger.observedAtMs,
+				eager: true,
+				cancels: stale,
+				run_facts: evaluation.runFacts,
 			},
 		};
 	};

@@ -28,6 +28,7 @@ import {
 	type MarketMakerTokenFacts,
 	planTwoSidedQuotes,
 } from "@/features/copy-trade/market-maker/plan";
+import { staleOwnedBids } from "@/features/copy-trade/market-maker/stale-bids";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/copy-trade/market-maker-planner-digest";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
@@ -739,9 +740,9 @@ describe("poly.market-maker.two-sided version 1 realized-leg cap (task.179107107
 
 	it("is on by default and bumps the algorithm version", () => {
 		expect(DEFAULT_MARKET_MAKER_CONFIG.realizedLegCap).toBe(true);
-		expect(ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"].codeVersion).toBe(
-			"market-maker/two-sided-v1",
-		);
+		expect(
+			ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"].codeVersion,
+		).toBe("market-maker/two-sided-v1");
 	});
 
 	it("replays 2026-12-12: A fills 5 at 0.6225, fair moves, B bids 0.36 (floor of 0.3675), not 0.41", () => {
@@ -765,7 +766,9 @@ describe("poly.market-maker.two-sided version 1 realized-leg cap (task.179107107
 			realizedLegCaps: [null, 0.36],
 		});
 		// The realized pair if B fills: 0.6225 + 0.36 = 0.9825 <= pairSum.
-		expect(0.6225 + 0.36).toBeLessThanOrEqual(DEFAULT_MARKET_MAKER_CONFIG.pairSum);
+		expect(0.6225 + 0.36).toBeLessThanOrEqual(
+			DEFAULT_MARKET_MAKER_CONFIG.pairSum,
+		);
 	});
 
 	it("checks each leg against its opposite when both legs hold fills", () => {
@@ -1101,11 +1104,13 @@ describe("market-maker planner boundary and digest", () => {
 
 	it("the planner directory imports nothing outside itself and does no I/O", () => {
 		const files = readdirSync(PLANNER_DIR);
-		// task.1791071081: the v0 ranker lives here so the planner digest covers it.
+		// task.1791071081: the v0 ranker lives here so the planner digest covers it;
+		// task.1791071082: so does the eager stale check.
 		expect(files.sort()).toEqual([
 			"input-split.ts",
 			"plan.ts",
 			"rank-markets.ts",
+			"stale-bids.ts",
 		]);
 		for (const file of files) {
 			expect(
@@ -1119,5 +1124,113 @@ describe("market-maker planner boundary and digest", () => {
 	it("the committed planner digest is the git tree hash of the planner directory", () => {
 		// On drift, paste this value into market-maker-planner-digest.ts.
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(gitTreeHash(PLANNER_DIR));
+	});
+});
+
+describe("eager stale check, engine version 1 rule 6 (task.1791071082)", () => {
+	const own = (orderId: string, tokenId: string, limitPrice: number) => ({
+		orderId,
+		tokenId,
+		level: 0,
+		limitPrice,
+		shares: 5,
+	});
+	const check = (
+		tokens: MarketMakerTokenFacts[],
+		ownOrders: ReturnType<typeof own>[],
+	) =>
+		staleOwnedBids(
+			{ nowMs: NOW, tokens, ownOrders },
+			DEFAULT_MARKET_MAKER_CONFIG,
+		);
+	const planned = [own("o-a", A, 0.47), own("o-b", B, 0.52)];
+
+	it("never names a bid the planner places on the same book (no churn), including a half-tick mid", () => {
+		const book = [
+			token(A, "Lakers", 0.47, 0.49),
+			token(B, "Celtics", 0.51, 0.53),
+		];
+		const plan = planTwoSidedQuotes(
+			input({ tokens: book }),
+			DEFAULT_MARKET_MAKER_CONFIG,
+		);
+		expect(plan.quotes.map((quote) => quote.limitPrice)).toEqual([0.47, 0.52]);
+		expect(check(book, planned)).toEqual([]);
+		// One-tick spread: mid 0.475 rounds up to 0.48, bid 0.47 = best bid.
+		const tight = [
+			token(A, "Lakers", 0.47, 0.48),
+			token(B, "Celtics", 0.52, 0.53),
+		];
+		const tightPlan = planTwoSidedQuotes(
+			input({ tokens: tight }),
+			DEFAULT_MARKET_MAKER_CONFIG,
+		);
+		expect(
+			check(
+				tight,
+				tightPlan.quotes.map((quote, i) =>
+					own(`t${i}`, quote.tokenId, quote.limitPrice),
+				),
+			),
+		).toEqual([]);
+	});
+
+	it("names a bid once fair falls within its offset or through it; a rise names nothing", () => {
+		// A's mid drops one tick: fair 0.47, A now prices 0.46 < owned 0.47.
+		const down = [
+			token(A, "Lakers", 0.46, 0.48),
+			token(B, "Celtics", 0.52, 0.54),
+		];
+		expect(check(down, planned)).toEqual([
+			{ orderId: "o-a", tokenId: A, level: 0, reason: "stale_bid" },
+		]);
+		// A rises: A's bid is just less competitive; B prices 0.51 < owned 0.52.
+		const up = [token(A, "Lakers", 0.48, 0.5), token(B, "Celtics", 0.5, 0.52)];
+		expect(check(up, planned)).toEqual([
+			{ orderId: "o-b", tokenId: B, level: 0, reason: "stale_bid" },
+		]);
+	});
+
+	it("names a bid whose best ask is at or under it", () => {
+		const through = [
+			token(A, "Lakers", 0.45, 0.47),
+			token(B, "Celtics", 0.53, 0.55),
+		];
+		expect(check(through, [own("o-a", A, 0.47)]).map((c) => c.orderId)).toEqual(
+			["o-a"],
+		);
+	});
+
+	it("names nothing on a missing, stale, one-sided, crossed or too-wide book (the evaluation withdraws)", () => {
+		const stale = token(A, "Lakers", 0.4, 0.42);
+		const staleBook = {
+			...stale,
+			book: {
+				...(stale.book as NonNullable<typeof stale.book>),
+				observedAtMs: NOW - 6_000,
+			},
+		};
+		for (const tokens of [
+			[
+				{ ...token(A, "Lakers", 0.4, 0.42), book: null },
+				token(B, "Celtics", 0.58, 0.6),
+			],
+			[staleBook, token(B, "Celtics", 0.58, 0.6)],
+			[token(A, "Lakers", null, 0.42), token(B, "Celtics", 0.58, 0.6)],
+			[token(A, "Lakers", 0.42, 0.42), token(B, "Celtics", 0.58, 0.6)],
+			[token(A, "Lakers", 0.2, 0.6), token(B, "Celtics", 0.2, 0.6)],
+		]) {
+			expect(check(tokens, planned)).toEqual([]);
+		}
+	});
+
+	it("is deterministic and sorted by order id", () => {
+		const crash = [
+			token(A, "Lakers", 0.3, 0.32),
+			token(B, "Celtics", 0.3, 0.32),
+		];
+		const orders = [own("z", A, 0.47), own("a", A, 0.47)];
+		expect(check(crash, orders).map((c) => c.orderId)).toEqual(["a", "z"]);
+		expect(check(crash, orders)).toEqual(check(crash, [...orders].reverse()));
 	});
 });

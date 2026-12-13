@@ -40,6 +40,7 @@ import type {
 import type { MarketMakerRiskLimits } from "@/features/copy-trade/market-maker-lane/risk";
 import {
 	createMarketMakerDecider,
+	createMarketMakerEagerCancel,
 	type MarketMakerAssignment,
 	type MarketMakerFactsFeed,
 } from "@/features/copy-trade/market-maker-runtime";
@@ -242,6 +243,13 @@ export function startMarketMakerQuoteJob(
 		venue: deps.venue,
 		executionMode: deps.executionMode,
 		decide,
+		// task.1791071082 — a stale bid is cancelled on its book frame.
+		eagerCancel: createMarketMakerEagerCancel({
+			assignment,
+			implementationRevision: deps.implementationRevision,
+			plannerDigest: deps.plannerDigest,
+			facts: deps.facts,
+		}),
 		now,
 		logger: deps.logger.child({
 			algorithm_id: "poly.market-maker.two-sided",
