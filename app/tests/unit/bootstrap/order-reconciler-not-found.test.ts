@@ -545,4 +545,28 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		).rejects.toThrow("ledger_final_accounting_unconfirmed");
 		expect(writes).toHaveLength(0);
 	});
+
+	it("accepts a replay whose cost differs from the saved cost only in its last bits (story.5039)", async () => {
+		const { ledger, writes } = productionLedger({
+			shares: "4.00000000",
+			status: "filled",
+			attributes: {
+				size_usdc: 5,
+				filled_size_usdc: 2.25,
+				realized_fill_source: "clob_associated_trades",
+			},
+		});
+		const cost = 2.2500000000000004; // the same fills summed in another order
+		await ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "filled",
+			total_shares: 4,
+			filled_size_usdc: cost,
+			fill_price: cost / 4,
+			realized_fill_source: "clob_associated_trades",
+		});
+		expect(writes).toHaveLength(1);
+	});
 });
+

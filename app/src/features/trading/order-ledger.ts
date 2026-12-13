@@ -331,6 +331,13 @@ const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AND (
   ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
   OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
 )`;
+// story.5039: the dedup / cancel-target read. Only an order that can still rest on the
+// book (pending, open, partial) blocks a placement or receives a cancel. `error` rows
+// and canceled rows without a proven final cancellation stay RESERVED (reservedIntentUsdc,
+// unresolvedOrder) and reconciled, but never read as resting: a rejected placement with no
+// order id would otherwise skip its token as already_resting forever, and a canceled row
+// would be re-cancelled every tick.
+const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
 const reservedIntentUsdc = sql<string>`CASE
   WHEN ${nonExecutionProven} THEN 0
   WHEN ${unresolvedOrder} THEN GREATEST(${intendedReservation}, ${acceptedReservation})
@@ -797,7 +804,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.targetId, args.target_id),
             eq(polyCopyTradeFills.marketId, args.market_id),
             sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
-            unresolvedOrder,
+            restingOrder,
 					),
         )
         .limit(1);
@@ -963,7 +970,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             eq(polyCopyTradeFills.targetId, args.target_id),
             eq(polyCopyTradeFills.marketId, args.market_id),
             args.token_id === undefined ? undefined : sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
-            unresolvedOrder,
+            restingOrder,
 					),
         );
     } catch (err: unknown) {
@@ -1479,8 +1486,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     if (accepted !== null) return true;
     const attributes = current.attributes && typeof current.attributes === "object"
       ? current.attributes as Record<string, unknown> : {};
+    // The saved cost may differ from a replay in its last bits (trade order changes the
+    // float sum): same tolerance as the shares×price check above (story.5039).
+    const savedCost = Number(attributes.filled_size_usdc);
     return current.shares !== null && persistedLedgerShares(current.shares) === persistedLedgerShares(shares) &&
-      Number(attributes.filled_size_usdc) === cost;
+      Number.isFinite(savedCost) &&
+      Math.abs(savedCost - cost) <= Math.max(0.000001, cost * 0.000001);
   }
 
   /** Match numeric(..., 8) persistence, including decimal half-up rounding.

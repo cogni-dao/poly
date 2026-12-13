@@ -278,3 +278,69 @@ describe("a decision row can ride in the pending-row transaction (task.179107108
     expect(log.map((entry) => entry.stmt).at(-1)).toBe("ROLLBACK");
   });
 });
+
+/**
+ * story.5039 — the dedup read that drives `already_resting` and the cancel-target read return only
+ * orders that can still rest on the book. An `error` row (e.g. a CLOB rejection written by
+ * markError with no order id) and a canceled row without a proven final cancellation still
+ * RESERVE cash in the cap SUM, but never read as resting. Structural: the db records the SQL each
+ * read sends; the predicate semantics run against Postgres in the component suite.
+ */
+describe("resting reads vs reservations (story.5039)", () => {
+  function sqlRecorder() {
+    const where: string[] = [];
+    const selections: string[] = [];
+    const render = (q: unknown) =>
+      dialect.sqlToQuery(q as Parameters<PgDialect["sqlToQuery"]>[0]).sql;
+    const db = {
+      select: (cols?: Record<string, unknown>) => {
+        for (const v of Object.values(cols ?? {}))
+          if (v && typeof v === "object" && "queryChunks" in v)
+            selections.push(render(v));
+        const tail = (cond: unknown) => {
+          where.push(render(cond));
+          const rows = [{ sum: "0" }];
+          return Object.assign(Promise.resolve(rows), {
+            limit: async () => [],
+          });
+        };
+        return { from: () => ({ where: tail }) };
+      },
+    } as unknown as PostgresJsDatabase<Record<string, unknown>>;
+    return { db, where, selections };
+  }
+  const ledgerOn = (db: PostgresJsDatabase<Record<string, unknown>>) =>
+    createOrderLedger({
+      db,
+      logger: silentLogger(),
+      resolveExecutionMode: async () => "live",
+    });
+  const args = {
+    billing_account_id: ACCOUNT,
+    target_id: "11111111-1111-4111-8111-111111111111",
+    market_id: MARKET,
+    token_id: TOKEN,
+  };
+  const RESTING = `"poly_copy_trade_fills"."status" IN ('pending','open','partial') AND NOT COALESCE(`;
+
+  it("hasOpenForMarket and findOpenForMarket read only pending/open/partial unresolved orders", async () => {
+    const { db, where } = sqlRecorder();
+    await ledgerOn(db).hasOpenForMarket(args);
+    await ledgerOn(db).findOpenForMarket(args);
+    expect(where).toHaveLength(2);
+    for (const clause of where) {
+      // The status gate is ANDed with unresolvedOrder: an `error` row or a canceled row
+      // cannot satisfy it, so neither produces an already_resting skip or a repeated cancel.
+      expect(clause).toContain(RESTING);
+    }
+  });
+
+  it("the cap SUM still reserves error rows and canceled rows without a proven final cancellation", async () => {
+    const { db, selections } = sqlRecorder();
+    await ledgerOn(db).cumulativeIntentForMarketToken(ACCOUNT, MARKET, TOKEN);
+    const reservation = selections.join("\n");
+    expect(reservation).toContain(`"poly_copy_trade_fills"."status" IN ('pending','open','partial','error')`);
+    expect(reservation).toMatch(/"poly_copy_trade_fills"\."status" = 'canceled' AND NOT COALESCE\(/);
+    expect(reservation).not.toContain(RESTING);
+  });
+});
