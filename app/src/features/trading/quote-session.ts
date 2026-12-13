@@ -69,10 +69,10 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	AlreadyRestingError,
 	type LedgerCancelReason,
+	type LedgerMode,
 	type MarketExposureRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
-	type LedgerMode,
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
 } from "./order-ledger.types";

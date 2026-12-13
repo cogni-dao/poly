@@ -552,7 +552,10 @@ describe("quote session", () => {
 			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
 		});
 		await resolving.session.idle();
-		expect(resolving.writeModes).toEqual(["decision:resolve", "insert:resolve"]);
+		expect(resolving.writeModes).toEqual([
+			"decision:resolve",
+			"insert:resolve",
+		]);
 	});
 
 	it("samples latency from the book change to the resting ack", async () => {
