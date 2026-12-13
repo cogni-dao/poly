@@ -39,7 +39,7 @@ import type {
 } from "@/features/copy-trade/market-maker-lane/lane";
 import type { MarketMakerRiskLimits } from "@/features/copy-trade/market-maker-lane/risk";
 import {
-	createMarketMakerDecider,
+	createMarketMakerRuntime,
 	type MarketMakerAssignment,
 	type MarketMakerFactsFeed,
 } from "@/features/copy-trade/market-maker-runtime";
@@ -193,6 +193,12 @@ export interface MarketMakerQuoteJobDeps {
 	readonly facts: MarketMakerFactsFeed;
 	readonly ledger: OrderLedger;
 	readonly venue: QuoteVenuePort;
+	/**
+	 * The lane's venue, resolved and checked against the account at lane boot
+	 * (VENUE_MATCHES_LANE); the executor behind `venue` is built for it.
+	 * Every session stamps it on its rows without a per-write venue read.
+	 */
+	readonly executionMode: "live" | "paper";
 	readonly implementationRevision: string;
 	readonly plannerDigest: string;
 	readonly logger: LoggerPort;
@@ -211,7 +217,7 @@ export function startMarketMakerQuoteJob(
 		billing_account_id: assignment.billingAccountId,
 		created_by_user_id: assignment.createdByUserId,
 	};
-	const decide = createMarketMakerDecider({
+	const runtime = createMarketMakerRuntime({
 		assignment,
 		targetId,
 		implementationRevision: deps.implementationRevision,
@@ -234,7 +240,10 @@ export function startMarketMakerQuoteJob(
 		tokenIds: assignment.tokens.map((token) => token.tokenId),
 		ledger: deps.ledger,
 		venue: deps.venue,
-		decide,
+		executionMode: deps.executionMode,
+		decide: runtime.decide,
+		// task.1791071082 — every cancel the planner yields leaves on its frame.
+		frameCancels: runtime.frameCancels,
 		now,
 		logger: deps.logger.child({
 			algorithm_id: "poly.market-maker.two-sided",

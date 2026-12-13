@@ -13,8 +13,32 @@
  * Invariants:
  *   - SERIAL — one drain loop per session; wakes coalesce while it runs, and the
  *     earliest unprocessed trigger stamp is kept for the latency sample.
- *   - DECISION_BEFORE_ACTION — a changed decision row lands before any cancel
- *     or placement of that evaluation; an unchanged plan writes no row.
+ *   - CANCEL_BEFORE_DECISION_WRITE (story.5036) — an owned-order cancel may
+ *     run before its decision row; the row must still land in the same
+ *     evaluation or the session fails safe (cancel-all + blocked). An
+ *     evaluation dispatches its venue cancels first and writes its changed
+ *     decision row alongside them; a `replace` cancel's `cancel_timing` line
+ *     carries the decision's `correlation_id`.
+ *   - DECISION_BEFORE_PLACE — a changed decision row lands before any
+ *     placement of that evaluation; an unchanged plan writes no row. With no
+ *     cancels to overlap, the row rides in the first placement's pending-row
+ *     transaction (DECISION_IN_FIRST_INSERT): both commit before any venue
+ *     call, and the other side's insert waits for that commit.
+ *   - FRAME_CANCELS (task.1791071082) — on every feed frame (book, metadata or
+ *     game state) the injected pure planner runs synchronously on the latest
+ *     facts, and every cancel it yields leaves at once, never behind the queued
+ *     evaluation: `blocked` (a block or refusal withdraws every owned order),
+ *     `eager` (a rule-6 stale bid, `staleOwnedBids`), `replace` (any other
+ *     changed price or size), `refresh` (past the refresh age). The frame's
+ *     decision row (joined by `correlation_id`) is written right after; if it
+ *     fails, the session fails safe (cancel-all + blocked). Placements stay
+ *     queued, wait for every in-flight cancel, and re-plan when a frame cancel
+ *     landed after their decide (CANCEL_EPOCH); one order is never cancelled
+ *     twice. A frame cancel that fails or is refused is not retried by the
+ *     frame path for `cancelRetryMs` (CANCEL_RETRY_COOLDOWN), and a frame whose
+ *     plan equals the last frame row's writes no new row
+ *     (ONE_ROW_PER_FRAME_PLAN), so a venue outage cannot flood the venue or
+ *     the app connection.
  *   - CANCEL_THEN_REPLACE — every cancel of an evaluation resolves (venue
  *     cancel + ledger mark) before its first placement; a failed cancel stops
  *     the evaluation in `cancel_pending`.
@@ -36,12 +60,14 @@
  *     write; a filled order is written filled with its fill, never canceled.
  *   - CANCEL_TIMING — every venue cancel logs one `poly.quote_session.cancel_timing`
  *     line (task.1791071079): book frame to cancel ack (`frame_to_ack_ms`), with
- *     the queue, decision, venue, order-read and ledger split, and `still_owned`
+ *     the queue, decision, venue, order-read and ledger split (decision write
+ *     0: it no longer precedes a cancel), and `still_owned`
  *     when the quote may still rest. Timing only; it changes no cancel and no
  *     ledger write.
  *   - OWN_FILLS_IMMEDIATE — a fill the session sees itself (cancel read,
  *     place ack) reaches the next decision as `ownFills` at once; a fill
- *     discovered by this evaluation's cancels re-plans before any placement.
+ *     discovered by this evaluation's cancels or an eager cancel re-plans
+ *     before any placement.
  * Side-effects: ledger writes, venue calls, logs, one resync timer.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
  *   https://poly.cognidao.org/knowledge/poly-order-lifecycle
@@ -62,11 +88,13 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	AlreadyRestingError,
 	type LedgerCancelReason,
+	type LedgerMode,
 	type MarketExposureRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
+	type TenantScopedRecordDecisionInput,
 } from "./order-ledger.types";
 
 export type QuoteSessionState =
@@ -120,6 +148,9 @@ export interface QuoteDecisionInput {
 	readonly ownFills?: readonly QuoteSessionFill[];
 }
 
+/** What the per-frame cancel check reads (FRAME_CANCELS): a decision input. */
+export type QuoteFrameInput = QuoteDecisionInput;
+
 export interface QuoteOrderIntent {
 	readonly tokenId: string;
 	readonly level: number;
@@ -133,6 +164,8 @@ export interface QuoteCancelDirective {
 	readonly orderId: string;
 	readonly tokenId: string;
 	readonly reason: string;
+	/** Rule 6 named it: fair moved within the bid's offset or through it (`eager`). */
+	readonly stale?: boolean;
 }
 
 export interface QuoteDecision {
@@ -178,7 +211,24 @@ export interface QuoteSessionDeps {
 		"forTenant" | "markOrderId" | "markError" | "markCanceled" | "updateStatus"
 	>;
 	readonly venue: QuoteVenuePort;
+	/**
+	 * MODE_FIXED_PER_SESSION (task.1791071082) — the venue `venue` dispatches
+	 * to, resolved once when the lane started and stamped on every ledger and
+	 * decision row of this session without a per-write venue read. The lane
+	 * builds its executor for this venue and never re-resolves it, so the stamp
+	 * is where the order went. A paper/live switch is a lane change (code,
+	 * ASSIGNMENT_IN_CODE), so it arrives with a new process and new sessions;
+	 * nothing invalidates it mid-session. Omit to resolve per write.
+	 */
+	readonly executionMode?: LedgerMode;
 	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
+	/**
+	 * FRAME_CANCELS — synchronous, no I/O: the pure planner on the latest facts.
+	 * Returns a decision when it would cancel an owned order (cancellations,
+	 * `stale` on rule-6 bids, or `blocked`), else null. Runs on every feed
+	 * frame. Absent = cancels wait for the queued evaluation, as before.
+	 */
+	frameCancels?(input: QuoteFrameInput): QuoteDecision | null;
 	readonly now: () => number;
 	readonly logger: LoggerPort;
 	/** Re-place an owned order older than this. Default 5 min (sweep skips < 10). */
@@ -187,6 +237,11 @@ export interface QuoteSessionDeps {
 	readonly resyncMs?: number;
 	/** After a failed placement, leave that side unquoted this long. Default 5 s. */
 	readonly placeRetryMs?: number;
+	/**
+	 * After a failed or refused frame cancel, the frame path leaves that order
+	 * alone this long (CANCEL_RETRY_COOLDOWN). Default 5 s.
+	 */
+	readonly cancelRetryMs?: number;
 	/** Keep an own fill in decision inputs this long. Default 2 min. */
 	readonly fillMemoryMs?: number;
 	readonly setInterval?: typeof globalThis.setInterval;
@@ -206,6 +261,7 @@ export const QUOTE_SESSION_DEFAULTS = Object.freeze({
 	orderRefreshMs: 5 * 60_000,
 	resyncMs: 15_000,
 	placeRetryMs: 5_000,
+	cancelRetryMs: 5_000,
 	/** Longer than the 15 s exposure refresh and the reconciler's 60 s tick. */
 	fillMemoryMs: 2 * 60_000,
 });
@@ -265,11 +321,13 @@ export function withSessionFills(
 }
 
 /**
- * Where a venue cancel came from (task.1791071079). `replace` and `blocked`
- * cancel a quote the latest book frame made stale or unsafe; the
- * cancel-latency read takes its samples from those two.
+ * Where a venue cancel came from (task.1791071079). `eager`, `replace` and
+ * `blocked` cancel a quote the latest frame made stale, changed or unsafe;
+ * `refresh` re-places an aged quote. With FRAME_CANCELS all four leave on the
+ * frame itself.
  */
 export type QuoteCancelPath =
+	| "eager"
 	| "replace"
 	| "blocked"
 	| "refresh"
@@ -287,6 +345,11 @@ interface CancelContext {
 	readonly queueMs: number | null;
 	readonly decideMs: number | null;
 	readonly decisionWriteMs: number | null;
+	/**
+	 * The deciding evaluation's correlation id, joining the line to its
+	 * decision row; null when no decision issued the cancel.
+	 */
+	readonly correlationId: string | null;
 }
 
 /** Time a cancel spent after the venue ack (ms); null when the call did not run. */
@@ -302,6 +365,7 @@ function outsideEvaluation(path: QuoteCancelPath): CancelContext {
 		queueMs: null,
 		decideMs: null,
 		decisionWriteMs: null,
+		correlationId: null,
 	};
 }
 
@@ -309,6 +373,18 @@ class CancelFailedError extends Error {
 	constructor(readonly orderId: string) {
 		super("quote cancel failed");
 		this.name = "CancelFailedError";
+	}
+}
+
+/** Resolve to null on success or to the rejection, so siblings can finish first. */
+async function settledError(
+	work: Promise<unknown>,
+): Promise<{ readonly error: unknown } | null> {
+	try {
+		await work;
+		return null;
+	} catch (error) {
+		return { error };
 	}
 }
 
@@ -333,17 +409,41 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		condition_id: deps.conditionId,
 	});
 	const tenantLedger = deps.ledger.forTenant(deps.tenant);
+	/** MODE_FIXED_PER_SESSION: spread into every tenant ledger write. */
+	const modeOverride =
+		deps.executionMode === undefined
+			? {}
+			: { mode_override: deps.executionMode };
 	const refreshMs =
 		deps.orderRefreshMs ?? QUOTE_SESSION_DEFAULTS.orderRefreshMs;
 	const resyncMs = deps.resyncMs ?? QUOTE_SESSION_DEFAULTS.resyncMs;
 	const placeRetryMs = deps.placeRetryMs ?? QUOTE_SESSION_DEFAULTS.placeRetryMs;
+	const cancelRetryMs =
+		deps.cancelRetryMs ?? QUOTE_SESSION_DEFAULTS.cancelRetryMs;
 	const fillMemoryMs = deps.fillMemoryMs ?? QUOTE_SESSION_DEFAULTS.fillMemoryMs;
 	/** Own fills by client order id (OWN_FILLS_IMMEDIATE). */
 	const fills = new Map<string, QuoteSessionFill>();
-	/** A cancel in the current phase found a fill: re-plan before placing. */
-	let fillSeen = false;
+	/** Bumped on every new or grown own fill; a change since decide re-plans. */
+	let fillEpoch = 0;
+	/** EAGER_CANCEL: one cancel per order id at a time, shared by every path. */
+	const inflightCancels = new Map<string, Promise<void>>();
+	/** EAGER_CANCEL: eager cancel-and-record work still running. */
+	const eagerWork = new Set<Promise<void>>();
+	/** EAGER_CANCEL: an eager decision row that failed; the drain fails safe. */
+	let eagerFailure: { readonly error: unknown } | null = null;
+	let frameSeq = 0;
+	/** Bumped when the frame path sends cancels; a change since decide re-plans. */
+	let cancelEpoch = 0;
 	/** Side key -> earliest retry time after a failed placement. */
 	const placeCooldown = new Map<string, number>();
+	/**
+	 * CANCEL_RETRY_COOLDOWN — order id -> earliest frame retry after a cancel
+	 * that failed or was refused while the order may still rest. Bounds venue
+	 * retries and frame rows during a venue outage or refusal loop.
+	 */
+	const cancelCooldown = new Map<string, number>();
+	/** The last frame decision row (written or in flight): one row per plan. */
+	let lastFrameRow: { signature: string; correlationId: string } | null = null;
 	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
 	const cancelInterval = deps.clearInterval ?? globalThis.clearInterval;
 
@@ -432,6 +532,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (!(shares > 0) || target.tokenId.length === 0) return false;
 		const known = fills.get(target.clientOrderId);
 		if (known && known.shares >= shares) return false;
+		fillEpoch += 1;
 		fills.set(target.clientOrderId, {
 			clientOrderId: target.clientOrderId,
 			tokenId: target.tokenId,
@@ -479,18 +580,24 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			: Math.max(trigger.observedAtMs, target.placedAtMs);
 	}
 
-	/** Cancels issued after this evaluation's decision (and its row) landed. */
+	/**
+	 * Cancels issued by this evaluation's decision. They are dispatched before
+	 * its decision row is written (CANCEL_BEFORE_DECISION_WRITE), so no decision
+	 * write time precedes them: `decision_write_ms` is 0 on these lines.
+	 */
 	function evaluationContext(
 		path: "replace" | "blocked",
 		trigger: QuoteTrigger,
 		timing: EvaluationTiming,
+		correlationId: string,
 	): CancelContext {
 		return {
 			path,
 			trigger,
 			queueMs: timing.queueMs,
 			decideMs: timing.decideMs,
-			decisionWriteMs: timing.decisionWriteMs,
+			decisionWriteMs: 0,
+			correlationId,
 		};
 	}
 
@@ -567,6 +674,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					still_owned: input.mayRest,
 					order_id: input.target.orderId,
 					token_id: input.target.tokenId,
+					correlation_id: context.correlationId,
 				},
 				"quote cancel timing",
 			);
@@ -721,7 +829,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			throw new CancelFailedError(target.orderId);
 		}
 		release();
-		if (noteFill(target, receipt, "cancel_read")) fillSeen = true;
+		noteFill(target, receipt, "cancel_read");
 		const fillSource = receipt.attributes?.realizedFillSource;
 		await timed(span, "ledgerMs", () =>
 			deps.ledger.updateStatus({
@@ -762,28 +870,211 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 	}
 
-	async function cancelOne(
+	/** One cancel per order at a time: a second caller joins the running one. */
+	function cancelOne(
 		order: QuoteSessionOrder,
 		reason: LedgerCancelReason,
 		context: CancelContext,
 	): Promise<void> {
-		await cancelAndSettle(order, reason, context);
+		const running = inflightCancels.get(order.orderId);
+		if (running) return running;
+		const work = cancelAndSettle(order, reason, context)
+			.then(
+				() => {
+					cancelCooldown.delete(order.orderId);
+				},
+				(error: unknown) => {
+					if (error instanceof CancelFailedError) {
+						cancelCooldown.set(order.orderId, deps.now() + cancelRetryMs);
+					}
+					throw error;
+				},
+			)
+			.finally(() => {
+				if (inflightCancels.get(order.orderId) === work) {
+					inflightCancels.delete(order.orderId);
+				}
+			});
+		inflightCancels.set(order.orderId, work);
+		return work;
 	}
 
-	/** Best effort: cancel every owned order; failures stay owned and logged. */
+	/**
+	 * FRAME_CANCELS — on every feed frame, run the injected pure planner on the
+	 * latest facts and send every cancel it yields at once, never behind the
+	 * serial drain: a block or refusal cancels every owned order (`blocked`),
+	 * a rule-6 stale bid is `eager`, any other changed price or size is
+	 * `replace`, and an order past the refresh age is `refresh`. The frame's
+	 * decision row (same `correlation_id`) is written right after; if it fails
+	 * the session fails safe. Never places: placements stay queued and re-plan
+	 * when this bumps `cancelEpoch` after their decide.
+	 */
+	function runFrameCancels(trigger: QuoteTrigger): void {
+		if (!deps.frameCancels || stopping || needsSync) return;
+		const startMs = deps.now();
+		const candidates = owned.filter(
+			(order) =>
+				!inflightCancels.has(order.orderId) &&
+				!((cancelCooldown.get(order.orderId) ?? 0) > startMs),
+		);
+		if (candidates.length === 0) return;
+		frameSeq += 1;
+		let decision: QuoteDecision | null;
+		try {
+			decision = deps.frameCancels({
+				nowMs: startMs,
+				correlationId: `${deps.sessionId}:frame:${frameSeq}`,
+				trigger,
+				ownOrders: candidates,
+				ownFills: [...fills.values()],
+			});
+		} catch (error) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "frame_check_failed",
+					errorCode: errorCode(error),
+				},
+				"per-frame cancel check failed; the queued evaluation decides",
+			);
+			decision = null;
+		}
+		const decideMs = Math.max(0, deps.now() - startMs);
+		const queueMs = Math.max(0, startMs - trigger.observedAtMs);
+		const contextFor = (
+			path: QuoteCancelPath,
+			correlationId: string | null,
+		): CancelContext => ({
+			path,
+			trigger,
+			queueMs,
+			decideMs,
+			decisionWriteMs: 0,
+			correlationId,
+		});
+		const sends: Promise<void>[] = [];
+		const named = new Set<string>();
+		// ONE_ROW_PER_FRAME_PLAN — a frame whose plan equals the last frame row's
+		// writes no new row; its cancels join that row's correlation id.
+		const reuseRow =
+			decision !== null &&
+			lastFrameRow !== null &&
+			lastFrameRow.signature === decision.signature
+				? lastFrameRow
+				: null;
+		if (decision !== null) {
+			const correlationId =
+				reuseRow?.correlationId ?? decision.lineage.correlation_id;
+			if (decision.status === "blocked") {
+				// FAIL_SAFE — a blocked plan withdraws every owned order.
+				for (const order of candidates) {
+					named.add(order.orderId);
+					sends.push(
+						cancelOne(
+							order,
+							"quote_facts_blocked",
+							contextFor("blocked", correlationId),
+						),
+					);
+				}
+			} else {
+				for (const directive of decision.cancellations) {
+					const order = candidates.find(
+						(row) => row.orderId === directive.orderId,
+					);
+					if (!order || named.has(order.orderId)) continue;
+					named.add(order.orderId);
+					const stale = directive.stale === true;
+					sends.push(
+						cancelOne(
+							order,
+							stale ? "quote_stale" : "quote_replaced",
+							contextFor(stale ? "eager" : "replace", correlationId),
+						),
+					);
+				}
+			}
+		}
+		// Aged quotes are re-placed before the sweep's age, also without the queue.
+		for (const order of candidates) {
+			if (named.has(order.orderId)) continue;
+			if (startMs - order.placedAtMs < refreshMs) continue;
+			named.add(order.orderId);
+			sends.push(
+				cancelOne(order, "quote_replaced", contextFor("refresh", null)),
+			);
+		}
+		if (sends.length === 0) return;
+		// A queued plan decided before these cancels must re-plan (CANCEL_EPOCH).
+		cancelEpoch += 1;
+		const cancelled = Promise.allSettled(sends);
+		const frameDecision =
+			decision !== null && named.size > 0 && reuseRow === null
+				? decision
+				: null;
+		if (frameDecision !== null) {
+			lastFrameRow = {
+				signature: frameDecision.signature,
+				correlationId: frameDecision.lineage.correlation_id,
+			};
+		}
+		const written =
+			frameDecision === null
+				? Promise.resolve(null)
+				: settledError(recordDecision(frameDecision, startMs, "frame"));
+		const work = (async () => {
+			const [, writeFailure] = await Promise.all([cancelled, written]);
+			if (writeFailure === null || frameDecision === null) return;
+			if (
+				lastFrameRow?.correlationId === frameDecision.lineage.correlation_id
+			) {
+				lastFrameRow = null;
+			}
+			eagerFailure ??= writeFailure;
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "frame_decision_write_failed",
+					correlation_id: frameDecision.lineage.correlation_id,
+					errorCode: errorCode(writeFailure.error),
+				},
+				"a frame cancel's decision row failed; the session fails safe",
+			);
+			wake({ reason: "frame_fail_safe", observedAtMs: deps.now() });
+		})();
+		eagerWork.add(work);
+		void work.finally(() => eagerWork.delete(work));
+	}
+
+	/**
+	 * Wait for every eager cancel and its row; a failed eager row throws so the
+	 * drain fails safe (cancel-all + blocked).
+	 */
+	async function settleEager(): Promise<void> {
+		while (eagerWork.size > 0) await Promise.allSettled([...eagerWork]);
+		throwEagerFailure();
+	}
+
+	function throwEagerFailure(): void {
+		if (eagerFailure === null) return;
+		const failure = eagerFailure;
+		eagerFailure = null;
+		throw failure.error;
+	}
+
+	/**
+	 * Best effort: cancel every owned order at once (each order's cancel is
+	 * independent, so none waits behind another's ledger write); failures stay
+	 * owned and logged. Returns the number that failed.
+	 */
 	async function cancelAll(
 		reason: LedgerCancelReason,
 		context: CancelContext,
 	): Promise<number> {
-		let failed = 0;
-		for (const order of [...owned]) {
-			try {
-				await cancelOne(order, reason, context);
-			} catch {
-				failed += 1;
-			}
-		}
-		return failed;
+		const results = await Promise.allSettled(
+			[...owned].map((order) => cancelOne(order, reason, context)),
+		);
+		return results.filter((result) => result.status === "rejected").length;
 	}
 
 	/** Open ledger rows of this session's identity, across its tokens. */
@@ -880,6 +1171,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		snapshotPersisted: boolean;
 		/** Wakes coalesced into this evaluation's trigger (the queue holds one). */
 		coalescedWakes: number;
+		/** The decision row rode in the first pending-row transaction. */
+		decisionBatched: boolean;
+	}
+
+	/**
+	 * DECISION_IN_FIRST_INSERT — the first placement carries the decision row
+	 * and opens the gate once it committed (or was written alone); the other
+	 * placements wait on the gate before their own insert.
+	 */
+	interface DecisionBatch {
+		readonly carry: boolean;
+		readonly gate: Promise<void>;
+		readonly open: () => void;
+		readonly fail: (error: unknown) => void;
 	}
 
 	async function place(
@@ -888,7 +1193,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		trigger: QuoteTrigger,
 		nowMs: number,
 		timing: EvaluationTiming,
+		batch: DecisionBatch | null = null,
 	): Promise<void> {
+		if (batch !== null && !batch.carry) {
+			await batch.gate;
+			// STOP_WINS — a stop while the first side's row committed places nothing here.
+			if (stopping) return;
+		}
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
 		const clientOrderId = clientOrderIdFor(
@@ -915,7 +1226,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		};
 		// The snapshot row is content-addressed: when this evaluation's decision
 		// row already wrote it, orders skip the insert-and-verify round trip.
-		const carrySnapshot = !timing.snapshotPersisted;
+		const carryDecision = batch?.carry === true;
+		const carrySnapshot = !carryDecision && !timing.snapshotPersisted;
 		const insertStartMs = deps.now();
 		try {
 			await tenantLedger.insertPending({
@@ -924,8 +1236,35 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				observed_at: new Date(nowMs),
 				intent,
 				...(carrySnapshot ? { input_snapshot: decision.inputSnapshot } : {}),
+				...(carryDecision
+					? { with_decision: decisionRow(decision, nowMs) }
+					: {}),
+				...modeOverride,
 			});
+			if (carryDecision) {
+				lastSignature = decision.signature;
+				timing.snapshotPersisted = true;
+				timing.decisionBatched = true;
+				logDecision(decision);
+				batch?.open();
+			}
 		} catch (error) {
+			if (carryDecision) {
+				// The transaction rolled back with its decision row. An occupied
+				// slot still leaves a decided plan: write the row alone before the
+				// other side may place. Any other error fails the evaluation.
+				if (error instanceof AlreadyRestingError) {
+					try {
+						await recordChangedRow(decision, nowMs, timing);
+						batch?.open();
+					} catch (writeError) {
+						batch?.fail(writeError);
+						throw writeError;
+					}
+				} else {
+					batch?.fail(error);
+				}
+			}
 			if (error instanceof AlreadyRestingError) {
 				resyncDue = true;
 				placeCooldown.set(
@@ -1035,6 +1374,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				stage_queue_ms: timing.queueMs,
 				stage_decide_ms: timing.decideMs,
 				stage_decision_write_ms: timing.decisionWriteMs,
+				decision_batched: timing.decisionBatched,
 				stage_cancel_ms: timing.cancelMs,
 				stage_insert_ms: sentAtMs - insertStartMs,
 				stage_venue_ms: venueAckMs - sentAtMs,
@@ -1207,12 +1547,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
-	async function recordDecision(
+	/** The decision row of `decision`; takes the next decision sequence number. */
+	function decisionRow(
 		decision: QuoteDecision,
 		nowMs: number,
-	): Promise<void> {
+	): Omit<TenantScopedRecordDecisionInput, "mode_override"> {
 		decisionSeq += 1;
-		await tenantLedger.recordDecision({
+		return {
 			target_id: deps.targetId,
 			fill_id: `${deps.sessionId}:decision:${decisionSeq}`,
 			outcome: decision.orders.length > 0 ? "placed" : "skipped",
@@ -1228,7 +1569,54 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			decided_at: new Date(nowMs),
 			lineage: decision.lineage,
 			input_snapshot: decision.inputSnapshot,
+		};
+	}
+
+	/** Write a changed plan's row alone and mark the plan recorded. */
+	async function recordChangedRow(
+		decision: QuoteDecision,
+		nowMs: number,
+		timing: EvaluationTiming,
+	): Promise<void> {
+		const writeStartMs = deps.now();
+		await recordDecision(decision, nowMs);
+		timing.decisionWriteMs = deps.now() - writeStartMs;
+		timing.snapshotPersisted = true;
+		lastSignature = decision.signature;
+	}
+
+	async function recordDecision(
+		decision: QuoteDecision,
+		nowMs: number,
+		kind: "plan" | "frame" = "plan",
+	): Promise<void> {
+		await tenantLedger.recordDecision({
+			...decisionRow(decision, nowMs),
+			...modeOverride,
 		});
+		logDecision(decision, kind);
+	}
+
+	function logDecision(
+		decision: QuoteDecision,
+		kind: "plan" | "frame" = "plan",
+	): void {
+		if (kind === "frame") {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "frame_cancel",
+					reason: decision.reason,
+					detail: boundedDetail(decision.detail),
+					cancelled_orders: decision.cancellations.map(
+						(cancel) => cancel.orderId,
+					),
+					...decision.lineage,
+				},
+				"frame cancel decision recorded",
+			);
+			return;
+		}
 		const quoting = decision.status !== "blocked" && decision.quoting;
 		log.info(
 			{
@@ -1265,6 +1653,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			cancelMs: 0,
 			snapshotPersisted: false,
 			coalescedWakes: mergedWakes,
+			decisionBatched: false,
 		};
 		// Re-place aged orders so a live session never reaches the sweep's age.
 		for (const order of [...owned]) {
@@ -1276,13 +1665,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					queueMs: timing.queueMs,
 					decideMs: null,
 					decisionWriteMs: null,
+					correlationId: null,
 				});
 			}
 		}
 		for (const [key, fill] of fills) {
 			if (nowMs - fill.observedAtMs > fillMemoryMs) fills.delete(key);
 		}
+		throwEagerFailure();
 		evaluationSeq += 1;
+		const fillEpochAtDecide = fillEpoch;
+		const cancelEpochAtDecide = cancelEpoch;
 		const decideStartMs = deps.now();
 		const decision = await deps.decide({
 			nowMs,
@@ -1300,19 +1693,32 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (detail !== null) reasonDetails[decision.reason] = detail;
 		const bucket = spreadBucket(decision.spreadCents);
 		spreadCounts[bucket] = (spreadCounts[bucket] ?? 0) + 1;
-		if (decision.signature !== lastSignature) {
-			const writeStartMs = deps.now();
-			await recordDecision(decision, nowMs);
-			timing.decisionWriteMs = deps.now() - writeStartMs;
-			timing.snapshotPersisted = true;
-			lastSignature = decision.signature;
-			if (stopping) return;
-		}
+		// CANCEL_BEFORE_DECISION_WRITE (story.5036): the venue cancels of this
+		// evaluation are dispatched first and the changed decision row is written
+		// alongside them, so a stale quote never waits for the decision write.
+		// Placements still wait for the row (DECISION_BEFORE_PLACE).
+		const recordChanged = async (): Promise<void> => {
+			if (decision.signature === lastSignature) return;
+			await recordChangedRow(decision, nowMs, timing);
+		};
+		// DECISION_IN_FIRST_INSERT: with no cancel to overlap, a changed plan
+		// that will place rides in the first pending-row transaction.
+		let deferRow = false;
 		if (decision.status === "blocked") {
-			const failed = await cancelAll(
-				"quote_facts_blocked",
-				evaluationContext("blocked", trigger, timing),
-			);
+			// FAIL_SAFE: every owned order is withdrawn; the cancels go first.
+			const [failed, written] = await Promise.all([
+				cancelAll(
+					"quote_facts_blocked",
+					evaluationContext(
+						"blocked",
+						trigger,
+						timing,
+						decision.lineage.correlation_id,
+					),
+				),
+				settledError(recordChanged()),
+			]);
+			if (written !== null) throw written.error;
 			setState(failed > 0 ? "cancel_pending" : "blocked", {
 				reason: decision.reason,
 			});
@@ -1329,42 +1735,63 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		});
 		if (cancels.length > 0) {
 			setState("cancel_pending");
-			fillSeen = false;
 			const cancelStartMs = deps.now();
-			const settled = await Promise.allSettled(
-				cancels.map((order) =>
-					cancelOne(
-						order,
-						"quote_replaced",
-						evaluationContext("replace", trigger, timing),
+			const [settled, written] = await Promise.all([
+				Promise.allSettled(
+					cancels.map((order) =>
+						cancelOne(
+							order,
+							"quote_replaced",
+							evaluationContext(
+								"replace",
+								trigger,
+								timing,
+								decision.lineage.correlation_id,
+							),
+						),
 					),
 				),
-			);
+				settledError(recordChanged()),
+			]);
 			timing.cancelMs = deps.now() - cancelStartMs;
+			// A failed decision write is not a failed cancel: the drain withdraws
+			// every owned order (FAIL_SAFE) and the next evaluation re-writes it.
+			if (written !== null) throw written.error;
 			const failed = settled.find((result) => result.status === "rejected");
 			if (failed && failed.status === "rejected") throw failed.reason;
-			if (stopping) return;
-			if (fillSeen) {
-				// OWN_FILLS_IMMEDIATE — this plan predates the fill a cancel just
-				// found; re-plan with it before placing. The re-plan keeps this
-				// trigger's stamp so its latency sample stays honest.
-				fillSeen = false;
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "replan_after_fill",
-						skipped_placements: decision.orders.length,
-					},
-					"quote cancel found a fill; re-planning before any placement",
-				);
-				if (pending === null || trigger.observedAtMs < pending.observedAtMs) {
-					pending = { reason: "own_fill", observedAtMs: trigger.observedAtMs };
-				}
-				setState(owned.length > 0 ? "resting" : "ready", {
-					reason: "own_fill",
-				});
-				return;
+		} else if (
+			decision.signature !== lastSignature &&
+			decision.orders.length > 0
+		) {
+			deferRow = true;
+		} else {
+			await recordChanged();
+		}
+		// EAGER_CANCEL — placements wait for every eager cancel and its row.
+		await settleEager();
+		if (stopping) return;
+		const fillMoved = fillEpoch !== fillEpochAtDecide;
+		if (fillMoved || cancelEpoch !== cancelEpochAtDecide) {
+			// OWN_FILLS_IMMEDIATE / CANCEL_EPOCH — this plan predates a fill a
+			// cancel found, or a frame cancel of an order it kept: placing it could
+			// re-place that order at the stale price. Re-plan first; the re-plan
+			// keeps this trigger's stamp so its latency sample stays honest.
+			const reason = fillMoved ? "own_fill" : "frame_cancel";
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: fillMoved ? "replan_after_fill" : "replan_after_frame_cancel",
+					skipped_placements: decision.orders.length,
+				},
+				fillMoved
+					? "quote cancel found a fill; re-planning before any placement"
+					: "a frame cancel landed after this plan; re-planning before any placement",
+			);
+			if (pending === null || trigger.observedAtMs < pending.observedAtMs) {
+				pending = { reason, observedAtMs: trigger.observedAtMs };
 			}
+			setState(owned.length > 0 ? "resting" : "ready", { reason });
+			return;
 		}
 		const sides = new Set<string>();
 		const placements = decision.orders.filter((order) => {
@@ -1381,8 +1808,33 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			const coolingUntil = placeCooldown.get(`${order.tokenId}:${order.level}`);
 			return coolingUntil === undefined || nowMs >= coolingUntil;
 		});
+		if (deferRow && placements.length === 0) {
+			// Nothing to place after all: the changed plan's row is written alone.
+			await recordChanged();
+			if (stopping) return;
+		}
+		let gateOpen: () => void = () => {};
+		let gateFail: (error: unknown) => void = () => {};
+		const gate = new Promise<void>((resolve, reject) => {
+			gateOpen = resolve;
+			gateFail = reject;
+		});
+		// A failed gate is reported by the carrying placement; never unhandled.
+		gate.catch(() => {});
+		const batched = deferRow && placements.length > 0;
 		const placed = await Promise.allSettled(
-			placements.map((order) => place(order, decision, trigger, nowMs, timing)),
+			placements.map((order, index) =>
+				place(
+					order,
+					decision,
+					trigger,
+					nowMs,
+					timing,
+					batched
+						? { carry: index === 0, gate, open: gateOpen, fail: gateFail }
+						: null,
+				),
+			),
 		);
 		const placeFailure = placed.find((result) => result.status === "rejected");
 		if (placeFailure && placeFailure.status === "rejected") {
@@ -1446,6 +1898,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			pending === null || trigger.observedAtMs < pending.observedAtMs
 				? { reason: trigger.reason, observedAtMs: trigger.observedAtMs }
 				: pending;
+		// EAGER_CANCEL — a stale bid's venue cancel leaves before the queue.
+		if (trigger.reason === "book_change") runFrameCancels(trigger);
 		void drain();
 	}
 
@@ -1486,6 +1940,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		cancelInterval(resyncTimer);
 		pending = null;
 		while (draining) await draining;
+		while (eagerWork.size > 0) await Promise.allSettled([...eagerWork]);
+		eagerFailure = null;
 		logReasonSummary();
 		const failed = await cancelAll(
 			"quote_session_stopped",

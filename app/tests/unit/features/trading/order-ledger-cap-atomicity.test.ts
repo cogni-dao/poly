@@ -88,6 +88,11 @@ function recordingDb(reservedUsdc: string) {
               return [{ fillId: "fill-1" }];
             },
           }),
+          // A bare awaited insert (the decision row) records itself.
+          then: (resolve: (value: unknown) => void) => {
+            log.push({ tx: id, stmt: "DECISION_INSERT" });
+            resolve(undefined);
+          },
         }),
       }),
       transaction: async (fn: (inner: unknown) => Promise<unknown>) => {
@@ -200,5 +205,76 @@ describe("tenant pending insert keeps the per-token cap atomic (bug.5004, bug.51
       "INSERT",
       "COMMIT",
     ]);
+  });
+});
+
+describe("a fixed execution mode skips the per-write venue read (task.1791071082)", () => {
+  it("stamps mode_override without resolving; omitted, it resolves as before", async () => {
+    const { db } = recordingDb("0");
+    let resolved = 0;
+    const ledger = createOrderLedger({
+      db: {} as PostgresJsDatabase<Record<string, unknown>>,
+      appDb: db,
+      logger: silentLogger(),
+      resolveExecutionMode: async () => {
+        resolved += 1;
+        return "live";
+      },
+    }).forTenant({ billing_account_id: ACCOUNT, created_by_user_id: USER });
+    const { billing_account_id: _b, created_by_user_id: _u, ...input } =
+      pending(1);
+
+    await expect(
+      ledger.insertPending({ ...input, mode_override: "paper" })
+    ).resolves.toBe("paper");
+    await expect(
+      ledger.claimPending({ ...input, mode_override: "paper" })
+    ).resolves.toEqual({ inserted: true, mode: "paper" });
+    expect(resolved).toBe(0);
+
+    await expect(ledger.insertPending(input)).resolves.toBe("live");
+    expect(resolved).toBe(1);
+  });
+});
+
+describe("a decision row can ride in the pending-row transaction (task.1791071082)", () => {
+  const decisionRow = {
+    target_id: "11111111-1111-4111-8111-111111111111",
+    fill_id: "session:decision:1",
+    outcome: "placed",
+    reason: "quoted",
+    intent: { market_id: MARKET },
+    receipt: null,
+    decided_at: new Date("2026-12-11T00:00:00.000Z"),
+  };
+
+  it("writes the decision row first, then lock → cap SUM → INSERT, in ONE transaction", async () => {
+    const { db, log } = recordingDb("0");
+    const { billing_account_id: _b, created_by_user_id: _u, ...input } =
+      pending(1);
+
+    await tenantLedger(db).insertPending({ ...input, with_decision: decisionRow });
+
+    expect(log.map((entry) => entry.stmt)).toEqual([
+      "BEGIN",
+      "SET_TENANT",
+      "DECISION_INSERT",
+      "LOCK",
+      "CAP_SUM",
+      "INSERT",
+      "COMMIT",
+    ]);
+    expect(new Set(log.map((entry) => entry.tx))).toEqual(new Set([1]));
+  });
+
+  it("rolls the decision row back with a refused pending row", async () => {
+    const { db, log } = recordingDb("4.5");
+    const { billing_account_id: _b, created_by_user_id: _u, ...input } =
+      pending(1);
+
+    await expect(
+      tenantLedger(db).insertPending({ ...input, with_decision: decisionRow })
+    ).rejects.toBeInstanceOf(PositionCapReachedError);
+    expect(log.map((entry) => entry.stmt).at(-1)).toBe("ROLLBACK");
   });
 });

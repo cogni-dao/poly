@@ -230,8 +230,11 @@ export interface MarketMakerCancel {
 	readonly orderId: string;
 	readonly tokenId: string;
 	readonly level: number;
-	/** `replaced` when the token is still quoted at another price or size. */
-	readonly reason: "replaced" | MarketMakerReason;
+	/**
+	 * `replaced` when the token is still quoted at another price or size;
+	 * `stale_bid` from the eager check (`stale-bids.ts`, rule 6).
+	 */
+	readonly reason: "replaced" | "stale_bid" | MarketMakerReason;
 }
 
 export interface MarketMakerDiagnostics {
@@ -293,7 +296,7 @@ function finiteNonNegative(value: unknown): value is number {
 }
 
 /** Ticks per unit price, or null when the tick is not 1/integer. */
-function tickScale(tickSize: number): number | null {
+export function tickScale(tickSize: number): number | null {
 	if (!finitePositive(tickSize) || tickSize >= 1) return null;
 	const scale = Math.round(1 / tickSize);
 	if (scale <= 1 || Math.abs(1 / scale - tickSize) > 1e-12) return null;
@@ -301,7 +304,7 @@ function tickScale(tickSize: number): number | null {
 }
 
 /** Integer ticks of an on-grid price, or null when the price is off the grid. */
-function toTicks(price: number, scale: number): number | null {
+export function toTicks(price: number, scale: number): number | null {
 	const ticks = Math.round(price * scale);
 	return Math.abs(ticks / scale - price) <= EPS ? ticks : null;
 }
@@ -315,7 +318,11 @@ function roundUsdc(value: number): number {
 	return Number(value.toFixed(6));
 }
 
-function ageIsFresh(observedAtMs: number, nowMs: number, maxAgeMs: number) {
+export function ageIsFresh(
+	observedAtMs: number,
+	nowMs: number,
+	maxAgeMs: number,
+) {
 	const age = nowMs - observedAtMs;
 	return Number.isFinite(age) && age >= -FUTURE_SKEW_MS && age <= maxAgeMs;
 }
@@ -426,6 +433,53 @@ function validConfig(config: MarketMakerConfig): boolean {
 		finitePositive(config.marketCapUsd) &&
 		typeof config.realizedLegCap === "boolean"
 	);
+}
+
+/** A two-sided, uncrossed book top in integer ticks. */
+export interface TickTop {
+	readonly bid: number;
+	readonly ask: number;
+}
+
+/**
+ * Rules 1 and 2 (version 0): fair for A from its own mid when A's spread is
+ * tight, else from 1 − mid of B, rounded up to the tick; bidA one tick under
+ * fair; bidB the pair remainder. Null when both spreads are too wide. The
+ * planner and the eager stale check (`stale-bids.ts`) share it, so a resting
+ * bid is judged by the exact rule that placed it.
+ */
+export function legBidTicks(
+	topA: TickTop,
+	topB: TickTop,
+	scale: number,
+	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents">,
+): {
+	readonly fairATicks: number;
+	readonly fairSource: "mid_a" | "complement_b";
+	readonly bidTicks: readonly [number, number];
+} | null {
+	// Mids are kept in half ticks so "round up to the tick" stays exact.
+	const withinSpread = (ticks: number) =>
+		(ticks * 100) / scale <= config.maxSpreadCents + EPS;
+	let fairATicks: number;
+	let fairSource: "mid_a" | "complement_b";
+	if (withinSpread(topA.ask - topA.bid)) {
+		fairATicks = Math.ceil((topA.bid + topA.ask) / 2);
+		fairSource = "mid_a";
+	} else if (withinSpread(topB.ask - topB.bid)) {
+		fairATicks = Math.ceil((2 * scale - topB.bid - topB.ask) / 2);
+		fairSource = "complement_b";
+	} else {
+		return null;
+	}
+	return {
+		fairATicks,
+		fairSource,
+		bidTicks: [
+			fairATicks - 1,
+			Math.round(config.pairSum * scale - (fairATicks - 1)),
+		],
+	};
 }
 
 /** Pure version-1 plan. The runtime supplies `nowMs` and every fact. */
@@ -564,26 +618,15 @@ export function planTwoSidedQuotes(
 	}
 
 	// Rule 1 — fair for A: own mid when A's spread is tight, else 1 − mid of B.
-	// Mids are kept in half ticks so "round up to the tick" stays exact.
-	const spreadA = topA.ask - topA.bid;
-	const spreadB = topB.ask - topB.bid;
-	const spreadTicks = [spreadA, spreadB];
-	const withinSpread = (ticks: number) =>
-		(ticks * 100) / scale <= config.maxSpreadCents + EPS;
-	let fairATicks: number;
-	let fairSource: "mid_a" | "complement_b";
-	if (withinSpread(spreadA)) {
-		fairATicks = Math.ceil((topA.bid + topA.ask) / 2);
-		fairSource = "mid_a";
-	} else if (withinSpread(spreadB)) {
-		fairATicks = Math.ceil((2 * scale - topB.bid - topB.ask) / 2);
-		fairSource = "complement_b";
-	} else {
+	const spreadTicks = [topA.ask - topA.bid, topB.ask - topB.bid];
+	const legs = legBidTicks(topA, topB, scale, config);
+	if (legs === null) {
 		return refuse(input, "spread_too_wide", "both_spreads", {
 			...EMPTY_DIAGNOSTICS,
 			spreadTicks,
 		});
 	}
+	const { fairATicks, fairSource } = legs;
 
 	// Held shares and cost per side, from the ledger read plus the session's
 	// own-fill overlay (rule 5 and the version-1 cap read the same numbers).
@@ -603,10 +646,7 @@ export function planTwoSidedQuotes(
 	];
 
 	// Rule 2 — bidA one tick under fair; bidB is the pair remainder, on the grid.
-	const baseBidTicks = [
-		fairATicks - 1,
-		Math.round(config.pairSum * scale - (fairATicks - 1)),
-	];
+	const baseBidTicks = legs.bidTicks;
 
 	// Version 1 — realized-leg cap. A leg bids at most `pairSum` minus the
 	// realized VWAP of the opposite leg's unmatched shares, floored to the tick.

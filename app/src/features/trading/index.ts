@@ -81,6 +81,7 @@ export {
   type QuoteCancelDirective,
   type QuoteDecision,
   type QuoteDecisionInput,
+  type QuoteFrameInput,
   type QuoteOrderIntent,
   type QuoteSessionDeps,
   type QuoteSessionFill,
