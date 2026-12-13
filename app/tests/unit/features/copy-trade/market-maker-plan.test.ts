@@ -1101,7 +1101,12 @@ describe("market-maker planner boundary and digest", () => {
 
 	it("the planner directory imports nothing outside itself and does no I/O", () => {
 		const files = readdirSync(PLANNER_DIR);
-		expect(files.sort()).toEqual(["input-split.ts", "plan.ts"]);
+		// task.1791071081: the v0 ranker lives here so the planner digest covers it.
+		expect(files.sort()).toEqual([
+			"input-split.ts",
+			"plan.ts",
+			"rank-markets.ts",
+		]);
 		for (const file of files) {
 			expect(
 				forbiddenPlannerUses(
