@@ -2258,12 +2258,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				const mergedWakes = coalescedWakes;
 				coalescedWakes = 0;
 				try {
+					const admittedBefore = admitted;
 					if (needsSync) await synchronize();
 					if (!admitted) {
 						// Keep the wake; admission re-stamps it.
 						pending ??= trigger;
 						break;
 					}
+					// Admitted during the sync: the admission wake re-stamped the
+					// queue, so this older stamp is dropped for it.
+					if (!admittedBefore && pending !== null) continue;
 					await evaluate(trigger, mergedWakes);
 				} catch (error) {
 					const cancelFailed = error instanceof CancelFailedError;

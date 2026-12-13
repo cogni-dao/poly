@@ -637,12 +637,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       ) {
         throw new Error("decision_batch_mixed_tenants");
       }
+      // FORTENANT_RUNS_UNDER_RLS amendment: the quote family only.
+      if (
+        row.input_snapshot &&
+        row.input_snapshot.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID
+      ) {
+        throw new Error("decision_batch_family_only");
+      }
       if (row.input_snapshot) {
         snapshots.set(row.input_snapshot.input_snapshot_id, row.input_snapshot);
       }
       if (!row.decision) continue;
       const decision = row.decision;
       const lineage = readAlgorithmLineage(decision.lineage ?? decision.intent);
+      if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+        throw new Error("decision_batch_family_only");
+      }
       assertSnapshotIdentity(lineage, row.input_snapshot ?? undefined, decision.intent);
       decisions.push({
         target_id: decision.target_id,

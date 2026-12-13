@@ -96,16 +96,18 @@ export function createDecisionBatchWriter(
 	let chain: Promise<void> = Promise.resolve();
 
 	async function runFlush(batch: readonly Waiting[]): Promise<void> {
+		// One statement per tenant (billing account and its owner user).
 		const byAccount = new Map<string, Waiting[]>();
 		for (const entry of batch) {
-			const key = entry.row.tenant.billing_account_id;
+			const key = `${entry.row.tenant.billing_account_id}\u0000${entry.row.tenant.created_by_user_id}`;
 			const group = byAccount.get(key);
 			if (group) group.push(entry);
 			else byAccount.set(key, [entry]);
 		}
 		await Promise.all(
-			[...byAccount.entries()].map(async ([billingAccountId, group]) => {
+			[...byAccount.values()].map(async (group) => {
 				const rows = group.map((entry) => entry.row);
+				const billingAccountId = rows[0]?.tenant.billing_account_id ?? null;
 				try {
 					await timedLedgerOp(
 						"decision_flush",
@@ -124,17 +126,22 @@ export function createDecisionBatchWriter(
 							),
 					);
 				} catch (error) {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "decision_flush_failed",
-							billing_account_id: billingAccountId,
-							rows: rows.length,
-							errorCode: errorCode(error),
-						},
-						"decision batch flush failed; the sessions with rows in it fail safe",
-					);
+					// Reject first: a logger failure must never leave rows waiting.
 					for (const entry of group) entry.reject(error);
+					try {
+						log.error(
+							{
+								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+								phase: "decision_flush_failed",
+								billing_account_id: billingAccountId,
+								rows: rows.length,
+								errorCode: errorCode(error),
+							},
+							"decision batch flush failed; the sessions with rows in it fail safe",
+						);
+					} catch {
+						// Observability only.
+					}
 					return;
 				}
 				for (const entry of group) entry.resolve();
@@ -150,8 +157,8 @@ export function createDecisionBatchWriter(
 		const batch = queue;
 		queue = [];
 		if (batch.length === 0) return chain;
-		// One flush at a time; runFlush never rejects, so the chain never breaks.
-		chain = chain.then(() => runFlush(batch));
+		// One flush at a time; a flush never breaks the chain for later ones.
+		chain = chain.then(() => runFlush(batch)).catch(() => {});
 		return chain;
 	}
 

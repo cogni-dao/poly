@@ -42,6 +42,14 @@ function row(billing: string, n: number): DecisionBatchRow {
 			intent: {},
 			receipt: null,
 			decided_at: new Date(0),
+			lineage: {
+				algorithm_id: "poly.market-maker.two-sided",
+				algorithm_version_id: `sha256:${"b".repeat(64)}`,
+				config_hash: `sha256:${"c".repeat(64)}`,
+				input_snapshot_id: `sha256:${"a".repeat(64)}`,
+				assignment_id: "assignment-1",
+				correlation_id: `session-${billing}:${n}`,
+			},
 		},
 		input_snapshot: null,
 	};
@@ -144,6 +152,34 @@ describe("decision batch writer", () => {
 		await expect(a).rejects.toThrow("statement timeout");
 		await expect(b).resolves.toBeUndefined();
 		failAccount = null;
+		const later = writer.write(row("acct-a", 2));
+		timers.fire();
+		await expect(later).resolves.toBeUndefined();
+	});
+
+	it("a logger that throws on a failed flush never strands rows or breaks later flushes", async () => {
+		const timers = fakeTimers();
+		let fail = true;
+		const throwing = {
+			...silent,
+			error: () => {
+				throw new Error("logger down");
+			},
+			child() {
+				return throwing;
+			},
+		};
+		const writer = createDecisionBatchWriter({
+			flush: async () => {
+				if (fail) throw new Error("statement timeout");
+			},
+			logger: throwing,
+			...timers,
+		});
+		const first = writer.write(row("acct-a", 1));
+		timers.fire();
+		await expect(first).rejects.toThrow("statement timeout");
+		fail = false;
 		const later = writer.write(row("acct-a", 2));
 		timers.fire();
 		await expect(later).resolves.toBeUndefined();
@@ -284,6 +320,34 @@ describe("quote family ledger writes on the trading pool", () => {
 		expect(statements).toBe(0);
 		await ledgerOn(hot).writeDecisionBatch([row("acct-a", 1), row("acct-a", 2)]);
 		expect(statements).toBe(1);
+	});
+
+	it("refuses a decision row of any other algorithm family", async () => {
+		let statements = 0;
+		const hot = {
+			execute: async () => {
+				statements += 1;
+				return [{ written: 1, collisions: 0, exec_ms: 1 }];
+			},
+		} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		const other = row("acct-a", 1);
+		await expect(
+			ledgerOn(hot).writeDecisionBatch([
+				{
+					...other,
+					decision: other.decision && {
+						...other.decision,
+						lineage: {
+							...(other.decision.lineage as NonNullable<
+								NonNullable<DecisionBatchRow["decision"]>["lineage"]
+							>),
+							algorithm_id: "poly.position-gap",
+						},
+					},
+				},
+			]),
+		).rejects.toThrow("decision_batch_family_only");
+		expect(statements).toBe(0);
 	});
 
 	it("a stored snapshot with other content fails the batch (no decision row written)", async () => {
