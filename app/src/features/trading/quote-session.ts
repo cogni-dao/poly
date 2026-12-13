@@ -19,8 +19,9 @@
  *     awaits a database read. The timer wakes one evaluation after its reads.
  *     A resync another path asks for (slot occupied, failed evaluation,
  *     unrecorded receipt) runs off the drain too.
- *   - FIRST_READ_ADMITS — with `refreshAccount` injected, nothing is decided,
- *     placed or synchronized until its first read lands; wakes wait.
+ *   - FIRST_READ_ADMITS — with `refreshAccount` injected, nothing is decided
+ *     or placed until its first read lands; wakes wait and admission
+ *     re-stamps them. The restart orphan sync runs before admission.
  *   - RESYNC_DROP_RULE — a resync read drops an owned order the ledger no
  *     longer shows open only if the venue acknowledged it before the read
  *     started (`placedAtMs` < read start); an order acknowledged during the
@@ -1442,6 +1443,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (stopping) return;
 			if (accountRead && !admitted) {
 				admitted = true;
+				// The first sample's queue starts at admission, not at the
+				// session start before the first read and the orphan sync.
+				pending = null;
+				coalescedWakes = 0;
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -2245,14 +2250,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// this drain instead of starting a second one.
 		draining = (async () => {
 			await Promise.resolve();
-			// FIRST_READ_ADMITS — a wake before the first account read waits.
-			while (pending && !stopping && admitted) {
+			// FIRST_READ_ADMITS — a wake before the first account read waits; the
+			// restart orphan sync does not.
+			while (pending && !stopping && (admitted || needsSync)) {
 				const trigger = pending;
 				pending = null;
 				const mergedWakes = coalescedWakes;
 				coalescedWakes = 0;
 				try {
 					if (needsSync) await synchronize();
+					if (!admitted) {
+						// Keep the wake; admission re-stamps it.
+						pending ??= trigger;
+						break;
+					}
 					await evaluate(trigger, mergedWakes);
 				} catch (error) {
 					const cancelFailed = error instanceof CancelFailedError;

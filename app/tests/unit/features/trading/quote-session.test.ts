@@ -2290,6 +2290,44 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		);
 	});
 
+	it("the restart orphan sync runs before admission; the first sample's queue starts at admission", async () => {
+		const reads: Array<ReturnType<typeof deferred>> = [];
+		const h = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			openRows: [
+				{
+					client_order_id: "coid-old",
+					order_id: "ord-old",
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(0),
+					mode: "paper",
+					limit_price: 0.47,
+				},
+			],
+			refreshAccount: () => {
+				const read = deferred();
+				reads.push(read);
+				return read.promise;
+			},
+		});
+		await h.session.idle();
+		// The orphan is cancelled while the first read is still open.
+		expect(h.log).toEqual(["cancel:ord-old", "marked_canceled:quote_session_stopped"]);
+		expect(h.inputs).toHaveLength(0);
+		h.tick(9_000);
+		reads[0]?.resolve();
+		await flush();
+		await h.session.idle();
+		const sample = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(sample).toMatchObject({ stage_queue_ms: 0 });
+	});
+
 	it("no evaluation awaits a database read: decide runs while the account and resync reads are open", async () => {
 		const reads: Array<ReturnType<typeof deferred>> = [];
 		let rowsHeld = false;
