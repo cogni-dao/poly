@@ -47,6 +47,8 @@ import type {
 	LimitPriceTickNormalization,
 	OrderIntent,
 	OrderReceipt,
+	OrderTradeFills,
+	OrderTradeFillsQuery,
 } from "../../domain/order.js";
 import { cancelOutcomeFromResponse, normalizeLimitPriceToTick } from "../../domain/order.js";
 import type {
@@ -242,6 +244,11 @@ export class ClobServiceUnavailableError extends Error {
 		this.name = "ClobServiceUnavailableError";
 	}
 }
+
+/** bug.5135 — bound on one order's trade-history read; past it the read is incomplete. */
+export const ORDER_TRADES_MAX_PAGES = 10;
+/** CLOB pagination sentinel for the last page (clob-client `END_CURSOR`). */
+const ORDER_TRADES_END_CURSOR = "LTE=";
 
 /**
  * The venue reports matched shares, but the associated trade tape is not yet
@@ -1688,6 +1695,134 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 					error_code: classifyClientError(err).error_code,
 				},
 				"getOrder: error",
+			);
+			throw err;
+		}
+	}
+
+	/**
+	 * bug.5135 — one order's executions from the authenticated CLOB trade
+	 * history, for an order the venue no longer reports (`getOrder` not_found).
+	 * Pages `/data/trades` for the order's whole market (never one token) since its
+	 * placement and keeps only trades that name this exact order id as taker or
+	 * maker (`aggregateRealizedFillForOrder`). A complete read with no such trade
+	 * answers zero. An incomplete read (page cap, malformed page, failed or
+	 * unattributable trade) throws: absence is never inferred from a partial read.
+	 */
+	async getOrderFillsFromTrades(
+		orderId: string,
+		query: OrderTradeFillsQuery,
+	): Promise<OrderTradeFills> {
+		const start = Date.now();
+		// Market only, never asset_id: a cross-outcome (mint/merge) match lists
+		// our maker order under a trade whose top-level asset is the other token.
+		const params: { market: string; after?: string } = {
+			market: query.market,
+		};
+		if (query.afterSec !== undefined)
+			params.after = String(Math.max(0, Math.floor(query.afterSec)));
+		try {
+			const attributed: Trade[] = [];
+			let cursor: string | undefined;
+			let pages = 0;
+			for (;;) {
+				if (pages >= ORDER_TRADES_MAX_PAGES)
+					throw new FillAccountingPendingError(
+						orderId,
+						`PolymarketClobAdapter.getOrderFillsFromTrades: page cap ${ORDER_TRADES_MAX_PAGES} reached for ${orderId}`,
+					);
+				const page: unknown = await withSuppressedClobSdkDiagnostics(() =>
+					this.client.getTradesPaginated(params, cursor),
+				);
+				pages += 1;
+				const body = page as {
+					trades?: unknown;
+					next_cursor?: unknown;
+					count?: unknown;
+				};
+				// The SDK maps a missing `data` to `[]`; a positive `count` on an
+				// empty page is that malformed body. (`count` is not compared to the
+				// page length, so a total-count reading cannot stall a long history.)
+				if (
+					!body ||
+					!Array.isArray(body.trades) ||
+					typeof body.next_cursor !== "string" ||
+					(body.trades.length === 0 &&
+						typeof body.count === "number" &&
+						body.count > 0)
+				)
+					throw new FillAccountingPendingError(
+						orderId,
+						`PolymarketClobAdapter.getOrderFillsFromTrades: malformed trades page for ${orderId}`,
+					);
+				for (const trade of body.trades as Trade[]) {
+					if (
+						trade?.taker_order_id === orderId ||
+						(Array.isArray(trade?.maker_orders) &&
+							trade.maker_orders.some((m) => m?.order_id === orderId))
+					)
+						attributed.push(trade);
+				}
+				if (body.next_cursor === ORDER_TRADES_END_CURSOR) break;
+				if (body.next_cursor === cursor || body.next_cursor === "")
+					throw new FillAccountingPendingError(
+						orderId,
+						`PolymarketClobAdapter.getOrderFillsFromTrades: cursor did not advance for ${orderId}`,
+					);
+				cursor = body.next_cursor;
+			}
+			let result: OrderTradeFills;
+			if (attributed.length === 0) {
+				result = {
+					orderId,
+					filledShares: 0,
+					filledUsdc: 0,
+					fillPrice: null,
+					tradeIds: [],
+				};
+			} else {
+				const realized = aggregateRealizedFillForOrder(orderId, attributed);
+				if (!realized)
+					throw new FillAccountingPendingError(
+						orderId,
+						`PolymarketClobAdapter.getOrderFillsFromTrades: unattributable or failed trades for ${orderId}`,
+					);
+				result = {
+					orderId,
+					filledShares: realized.totalShares,
+					filledUsdc: realized.filledSizeUsdc,
+					fillPrice: realized.fillPrice,
+					tradeIds: realized.tradeIds,
+				};
+			}
+			this.log.info(
+				{
+					event: "poly.clob.order_trades",
+					phase: "ok",
+					duration_ms: Date.now() - start,
+					order_id: orderId,
+					pages,
+					trade_count: result.tradeIds.length,
+					filled_shares: result.filledShares,
+					filled_usdc: result.filledUsdc,
+				},
+				"getOrderFillsFromTrades: ok",
+			);
+			return result;
+		} catch (err) {
+			this.log.warn(
+				{
+					event: "poly.clob.order_trades",
+					phase: "error",
+					duration_ms: Date.now() - start,
+					order_id: orderId,
+					error_code:
+						err instanceof FillAccountingPendingError
+							? err.code
+							: classifyClientError(err).error_code,
+					reason: err instanceof Error ? err.message.slice(0, 200) : String(err),
+				},
+				"getOrderFillsFromTrades: unavailable",
 			);
 			throw err;
 		}

@@ -303,13 +303,17 @@ const finalCancellationCost = sql`CASE
   ELSE NULL END`;
 const finalCancellationProven = sql`(
   ${polyCopyTradeFills.orderId} IS NOT NULL
-  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_get_order'
+  AND ((${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_get_order'
+      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'
+        IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt'))
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_trade_history'
+      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero'))
   AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'order_id' = ${polyCopyTradeFills.orderId}
   AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'status' = 'canceled'
-  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'
-    IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt')
   AND (
     (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'explicit_zero_size_matched'
+      AND ${finalCancellationCost} = 0)
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero'
       AND ${finalCancellationCost} = 0)
     OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_associated_trades'
       AND ${finalCancellationCost} > 0)

@@ -40,6 +40,7 @@ export {
   shouldCountLedgerMarketIntent,
   shouldCountLedgerTrade,
   TERMINAL_LEDGER_POSITION_LIFECYCLES,
+  tradeHistoryZeroObservation,
 } from "./ledger-lifecycle";
 export {
   createOrderLedger,
@@ -50,6 +51,7 @@ export {
 export {
   type AlgorithmExposureRow,
   AlreadyRestingError,
+  type FinalOrderObservation,
   type InsertPendingInput,
   type LedgerCancelReason,
   type LedgerMode,
@@ -72,6 +74,7 @@ export {
   type TenantScopedInsertPendingInput,
   type TenantScopedRecordDecisionInput,
   type UpdateStatusInput,
+  type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 export {
   QUOTE_SESSION_DEFAULTS,

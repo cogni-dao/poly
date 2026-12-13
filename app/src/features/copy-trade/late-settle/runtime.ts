@@ -216,8 +216,15 @@ export interface LateSettleMemory {
 	readonly firstSeenEndedMs: Map<string, number>;
 	/** client_order_id of cancel outcomes already logged (log once per order). */
 	readonly cancelLogged: Set<string>;
-	/** client_order_id → first not_found on a closed market (ms epoch). */
+	/**
+	 * client_order_id → first not_found answer after a cancel (ms epoch).
+	 * bug.5135: such an order gets at most NOT_FOUND_CANCEL_ATTEMPT_CAP more
+	 * cancels; the shared order reconciler resolves it from authenticated CLOB
+	 * trade history.
+	 */
 	readonly firstVenueNotFoundMs: Map<string, number>;
+	/** client_order_id → cancels sent after the first not_found answer. */
+	readonly notFoundCancelAttempts: Map<string, number>;
 	/** Tokens whose placement metadata was pre-warmed (bug.5129). */
 	readonly warmedTokens: Set<string>;
 	lastLookaheadMs: number | null;
@@ -302,6 +309,7 @@ export function createLateSettleMemory(): LateSettleMemory {
 		firstSeenEndedMs: new Map(),
 		cancelLogged: new Set(),
 		firstVenueNotFoundMs: new Map(),
+		notFoundCancelAttempts: new Map(),
 		warmedTokens: new Set(),
 		lastLookaheadMs: null,
 		protocolByCondition: new Map(),
@@ -679,6 +687,8 @@ export async function runLateSettleTick(
 			!memory.orphans.has(row.order_id)
 		)
 			memory.ownedOrders.delete(row.order_id);
+		// bug.5135: a resolved row needs no not_found memory.
+		if (!isLedgerRestingOrder(row)) forgetNotFound(memory, row.client_order_id);
 	}
 	for (const bid of book0.openBids) {
 		if (bid.row.order_id)
@@ -1810,9 +1820,38 @@ function placementTiming(
 	};
 }
 
+/** bug.5135 — cancels allowed per order after the venue first answered not_found. */
+export const NOT_FOUND_CANCEL_ATTEMPT_CAP = 3;
+
+/**
+ * bug.5135: true while this order may still be sent a cancel. After a
+ * not_found answer, at most NOT_FOUND_CANCEL_ATTEMPT_CAP more cancels go out;
+ * each answer is the same, and the order reconciler owns the resolution.
+ */
+function claimCancelAttempt(
+	memory: LateSettleMemory | undefined,
+	clientOrderId: string,
+): boolean {
+	if (!memory?.firstVenueNotFoundMs.has(clientOrderId)) return true;
+	const sent = memory.notFoundCancelAttempts.get(clientOrderId) ?? 0;
+	if (sent >= NOT_FOUND_CANCEL_ATTEMPT_CAP) return false;
+	memory.notFoundCancelAttempts.set(clientOrderId, sent + 1);
+	return true;
+}
+
+/** The venue found the order again: its not_found memory no longer applies. */
+function forgetNotFound(
+	memory: LateSettleMemory | undefined,
+	clientOrderId: string,
+): void {
+	memory?.firstVenueNotFoundMs.delete(clientOrderId);
+	memory?.notFoundCancelAttempts.delete(clientOrderId);
+}
+
 /** Own and confirm cleanup of a late, stopped or unpersisted order. */
 async function cancelOrphan(
-	deps: Pick<LateSettleTickDeps, "ledger" | "memory">,
+	deps: Pick<LateSettleTickDeps, "ledger" | "memory"> &
+		Partial<Pick<LateSettleTickDeps, "now">>,
 	venue: LateSettleVenuePort,
 	orphan: OrphanOrder,
 	common: Record<string, unknown>,
@@ -1825,8 +1864,15 @@ async function cancelOrphan(
 		// Dispatch cancel before a receipt write can stall. Preserve known fills
 		// even when the subsequent authoritative lookup is unavailable.
 		const receipt = orphan.receipt;
+		// bug.5135: a venue that answered not_found gets a capped number of cancels.
+		const knownNotFound = deps.memory.firstVenueNotFoundMs.has(
+			orphan.clientOrderId,
+		);
+		const sendCancel = claimCancelAttempt(deps.memory, orphan.clientOrderId);
 		const [cancel] = await Promise.allSettled([
-			withDeadline(venue.cancelOrder(orphan.orderId), "cancelOrder"),
+			!sendCancel
+				? Promise.resolve()
+				: withDeadline(venue.cancelOrder(orphan.orderId), "cancelOrder"),
 			receipt
 				? persistOrderWrite(deps, orphan.clientOrderId, () =>
 						deps.ledger.markOrderId({
@@ -1841,9 +1887,17 @@ async function cancelOrphan(
 			venue.getOrder(orphan.orderId),
 			"getOrder",
 		);
-		if (!("found" in after)) throw new Error("cancel unconfirmed: not_found");
+		if (!("found" in after)) {
+			if (!knownNotFound)
+				deps.memory.firstVenueNotFoundMs.set(
+					orphan.clientOrderId,
+					deps.now?.() ?? Date.now(),
+				);
+			throw new Error("cancel unconfirmed: not_found");
+		}
 		if (after.found.order_id !== orphan.orderId)
 			throw new Error("getOrder identity mismatch");
+		forgetNotFound(deps.memory, orphan.clientOrderId);
 		await persistOrderWrite(deps, orphan.clientOrderId, () =>
 			deps.ledger.markOrderId({
 				client_order_id: orphan.clientOrderId,
@@ -1955,14 +2009,27 @@ export async function cancelOwnedBid(
 ): Promise<boolean> {
 	const orderId = bid.row.order_id;
 	if (!orderId) return false;
+	// bug.5135: the venue already answered not_found for this order. Past the
+	// attempt cap another cancel gets the same answer; the shared order
+	// reconciler resolves the row from authenticated CLOB trade history.
+	if (!claimCancelAttempt(deps.memory, bid.row.client_order_id)) return false;
 	try {
 		const venue = await withDeadline(deps.venueFor(bid.row.mode), "venueFor");
 		await withDeadline(venue.cancelOrder(orderId), "cancelOrder");
 		const after = await withDeadline(venue.getOrder(orderId), "getOrder");
+		if (
+			!("found" in after) &&
+			!deps.memory?.firstVenueNotFoundMs.has(bid.row.client_order_id)
+		)
+			deps.memory?.firstVenueNotFoundMs.set(
+				bid.row.client_order_id,
+				deps.now?.() ?? Date.now(),
+			);
 		// J5: the venue's view (status, filled size) lands in the ledger even when
 		// the order reconciler is not running.
 		if ("found" in after && after.found.order_id !== orderId)
 			throw new Error("getOrder identity mismatch");
+		if ("found" in after) forgetNotFound(deps.memory, bid.row.client_order_id);
 		if ("found" in after) {
 			await persistOrderWrite(deps, bid.row.client_order_id, () =>
 				deps.ledger.markOrderId({
@@ -1987,7 +2054,8 @@ export async function cancelOwnedBid(
 			);
 			return false;
 		}
-		// H2: only an observed `canceled` confirms; not_found keeps the row committed.
+		// H2: only an observed `canceled` confirms; not_found keeps the row
+		// committed until the order reconciler proves its final execution.
 		if (!("found" in after) || after.found.status !== "canceled") {
 			if (deps.memory?.cancelLogged.has(bid.row.client_order_id)) return false;
 			deps.memory?.cancelLogged.add(bid.row.client_order_id);

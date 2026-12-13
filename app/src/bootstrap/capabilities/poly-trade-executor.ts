@@ -79,6 +79,8 @@ import type {
   MetricsPort,
   OrderIntent,
   OrderReceipt,
+  OrderTradeFills,
+  OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
 import type { PolymarketUserPosition } from "@cogni/poly-market-provider/adapters/polymarket";
 import type {
@@ -291,6 +293,16 @@ export interface PolyTradeExecutor {
    * sidecar, a live account's reads the CLOB.
    */
   getOrder: (orderId: string) => Promise<GetOrderResult>;
+  /**
+   * bug.5135 — one order's executions from the authenticated CLOB trade
+   * history, attributed by exact order id. Used only after `getOrder` answers
+   * not_found. Throws when the read is incomplete. Absent on the paper venue,
+   * whose `getOrder` keeps answering for its own orders.
+   */
+  getOrderFillsFromTrades?: (
+    orderId: string,
+    query: OrderTradeFillsQuery
+  ) => Promise<OrderTradeFills>;
   /**
    * Per-tenant cancel seam (task.5001). Wraps the underlying adapter's
    * `cancelOrder` with an audit log so the cancel boundary is tenant-
@@ -1116,6 +1128,8 @@ async function buildExecutor(
     // cache miss.
     listPositions: () => dataApiClient.listAllUserPositions(funderAddress),
     getOrder,
+    getOrderFillsFromTrades: (orderId, query) =>
+      adapter.getOrderFillsFromTrades(orderId, query),
     cancelOrder,
     cancelOrderWithOutcome,
     getMarketConstraints: adapter.getMarketConstraints.bind(adapter),

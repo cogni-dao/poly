@@ -576,6 +576,7 @@ describe("PolymarketClobAdapter", () => {
       cancelOrder?: ReturnType<typeof vi.fn>;
       getOrder?: ReturnType<typeof vi.fn>;
       getTrades?: ReturnType<typeof vi.fn>;
+      getTradesPaginated?: ReturnType<typeof vi.fn>;
       getBalanceAllowance?: ReturnType<typeof vi.fn>;
       getTickSize?: ReturnType<typeof vi.fn>;
       getNegRisk?: ReturnType<typeof vi.fn>;
@@ -1317,6 +1318,142 @@ describe("PolymarketClobAdapter", () => {
     await expect(adapter.getOrder("0xmatched")).rejects.toBeInstanceOf(
       FillAccountingPendingError
     );
+  });
+
+  describe("getOrderFillsFromTrades (bug.5135)", () => {
+    const tradeRow = (overrides: Record<string, unknown>) => ({
+      id: "trade-x",
+      taker_order_id: "other-taker",
+      market: "0xcond",
+      asset_id: "token-1",
+      side: "BUY",
+      size: "10",
+      fee_rate_bps: "0",
+      price: "0.97",
+      status: "CONFIRMED",
+      match_time: "0",
+      last_update: "0",
+      outcome: "YES",
+      bucket_index: 0,
+      owner: "owner",
+      maker_address: "maker",
+      maker_orders: [],
+      trader_side: "MAKER",
+      ...overrides,
+    });
+    const page = (trades: unknown[], next_cursor: string) => ({
+      trades,
+      next_cursor,
+      limit: 100,
+      count: trades.length,
+    });
+
+    it("pages to the end cursor and attributes only trades naming the exact order id", async () => {
+      const getTradesPaginated = vi
+        .fn()
+        .mockResolvedValueOnce(
+          page(
+            [
+              tradeRow({ id: "t-other", taker_order_id: "someone" }),
+              tradeRow({
+                id: "t-1",
+                maker_orders: [
+                  { order_id: "0xours", matched_amount: "4", price: "0.97" },
+                ],
+              }),
+            ],
+            "MTAw"
+          )
+        )
+        .mockResolvedValueOnce(
+          page([tradeRow({ id: "t-2", taker_order_id: "0xours", size: "1", price: "0.98" })], "LTE=")
+        );
+      const adapter = makeAdapter({ getTradesPaginated });
+      const fills = await adapter.getOrderFillsFromTrades("0xours", {
+        market: "0xcond",
+        afterSec: 1_800_000_000,
+      });
+      expect(getTradesPaginated).toHaveBeenNthCalledWith(
+        1,
+        { market: "0xcond", after: "1800000000" },
+        undefined
+      );
+      expect(getTradesPaginated).toHaveBeenNthCalledWith(
+        2,
+        { market: "0xcond", after: "1800000000" },
+        "MTAw"
+      );
+      expect(fills.filledShares).toBe(5);
+      expect(fills.filledUsdc).toBeCloseTo(4 * 0.97 + 0.98, 10);
+      expect(fills.tradeIds).toEqual(["t-1", "t-2"]);
+    });
+
+    it("attributes a cross-outcome (mint/merge) match whose top-level asset is the other token", async () => {
+      const getTradesPaginated = vi.fn().mockResolvedValue(
+        page(
+          [
+            tradeRow({
+              id: "t-mint",
+              asset_id: "token-OTHER",
+              outcome: "NO",
+              taker_order_id: "their-buy-of-no",
+              maker_orders: [
+                {
+                  order_id: "0xours",
+                  asset_id: "token-1",
+                  outcome: "YES",
+                  matched_amount: "5",
+                  price: "0.99",
+                },
+              ],
+            }),
+          ],
+          "LTE="
+        )
+      );
+      const adapter = makeAdapter({ getTradesPaginated });
+      const fills = await adapter.getOrderFillsFromTrades("0xours", {
+        market: "0xcond",
+      });
+      // The read is by market only; an asset filter would have hidden this trade.
+      expect(getTradesPaginated).toHaveBeenCalledWith({ market: "0xcond" }, undefined);
+      expect(fills.filledShares).toBe(5);
+      expect(fills.filledUsdc).toBeCloseTo(4.95, 10);
+      expect(fills.tradeIds).toEqual(["t-mint"]);
+    });
+
+    it("answers zero when a complete history names no trade for the order", async () => {
+      const getTradesPaginated = vi
+        .fn()
+        .mockResolvedValue(page([tradeRow({ taker_order_id: "someone" })], "LTE="));
+      const adapter = makeAdapter({ getTradesPaginated });
+      await expect(
+        adapter.getOrderFillsFromTrades("0xours", { market: "0xcond" })
+      ).resolves.toEqual({
+        orderId: "0xours",
+        filledShares: 0,
+        filledUsdc: 0,
+        fillPrice: null,
+        tradeIds: [],
+      });
+    });
+
+    it.each([
+      ["a malformed page", vi.fn().mockResolvedValue({ next_cursor: "LTE=", count: 3, trades: [] })],
+      ["a page without a cursor", vi.fn().mockResolvedValue({ trades: [] })],
+      ["a cursor that never ends", vi.fn().mockResolvedValue(page([], "MTAw"))],
+      ["the page cap", vi.fn().mockImplementation(async (_p: unknown, c?: string) => page([], `${c ?? ""}x`))],
+      [
+        "a failed attributed trade",
+        vi.fn().mockResolvedValue(page([tradeRow({ taker_order_id: "0xours", status: "FAILED" })], "LTE=")),
+      ],
+      ["a transport error", vi.fn().mockRejectedValue(new Error("socket hang up"))],
+    ])("never answers zero from %s", async (_case, getTradesPaginated) => {
+      const adapter = makeAdapter({ getTradesPaginated });
+      await expect(
+        adapter.getOrderFillsFromTrades("0xours", { market: "0xcond" })
+      ).rejects.toThrow();
+    });
   });
 
   it("does not collapse an invalid nonzero matched size to authoritative zero", async () => {

@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `tests/unit/bootstrap/order-reconciler-not-found`
+ * Purpose: bug.5135 — the shared order reconciler resolves a venue not_found
+ *   order only on a closed market, from an exhaustive authenticated CLOB
+ *   trade-history read attributed by exact order id (poly-order-lifecycle
+ *   rule 3), and the ledger accepts exactly that zero-trade evidence.
+ * Side-effects: none
+ * Links: bug.5135, poly-order-lifecycle
+ * @internal
+ */
+
+import type { OrderTradeFills } from "@cogni/poly-market-provider";
+import { describe, expect, it, vi } from "vitest";
+import {
+	MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
+	type OrderReconcilerDeps,
+	runReconcileOnce,
+} from "@/bootstrap/jobs/order-reconciler.job";
+import {
+	isLedgerRestingOrder,
+	ledgerCountedIntentUsdc,
+	ledgerFinalCancellationUsdc,
+	tradeHistoryZeroObservation,
+} from "@/features/trading";
+import { createOrderLedger } from "@/features/trading/order-ledger";
+import type { LedgerRow } from "@/features/trading/order-ledger.types";
+
+const NOW = new Date("2026-12-13T00:20:00Z");
+const COND = `0x${"ab".repeat(32)}`;
+
+function row(overrides: Partial<LedgerRow> = {}): LedgerRow {
+	return {
+		target_id: "target",
+		fill_id: "fill",
+		observed_at: NOW,
+		client_order_id: "coid-1",
+		billing_account_id: "acct-1",
+		order_id: "0xorder",
+		status: "open",
+		position_lifecycle: null,
+		mode: "live",
+		created_at: new Date("2026-12-12T22:00:00Z"),
+		updated_at: new Date("2026-12-12T22:00:00Z"),
+		synced_at: null,
+		attributes: {
+			size_usdc: 4.95,
+			limit_price: 0.99,
+			token_id: "111",
+			condition_id: COND,
+		},
+		...overrides,
+	};
+}
+
+function fills(over: Partial<OrderTradeFills> = {}): OrderTradeFills {
+	return {
+		orderId: "0xorder",
+		filledShares: 0,
+		filledUsdc: 0,
+		fillPrice: null,
+		tradeIds: [],
+		...over,
+	};
+}
+
+function harness(
+	rows: LedgerRow[],
+	opts: {
+		closed?: boolean | null;
+		trades?: () => Promise<OrderTradeFills>;
+		wired?: boolean;
+	} = {},
+) {
+	const updateStatus = vi.fn(async (_input: Record<string, unknown>) => {});
+	const leaf = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+	const readMarketClosed = vi.fn(async () =>
+		opts.closed === undefined ? true : opts.closed,
+	);
+	const getOrderTradesForTenant = vi.fn(opts.trades ?? (async () => fills()));
+	const getOrderForTenant = vi.fn(async () => ({ status: "not_found" as const }));
+	const onOrderChanged = vi.fn();
+	const deps = {
+		ledger: {
+			listOpenOrPending: async () => rows,
+			updateStatus,
+			markSynced: vi.fn(async () => {}),
+			markReconcileAttempted: vi.fn(async () => {}),
+		},
+		getOrderForTenant,
+		...(opts.wired === false ? {} : { readMarketClosed, getOrderTradesForTenant }),
+		onOrderChanged,
+		logger: { ...leaf, child: () => leaf },
+		metrics: { incr: vi.fn(), observe: vi.fn() },
+		notFoundGraceMs: 1,
+		clock: () => NOW,
+	} as unknown as OrderReconcilerDeps;
+	return {
+		deps,
+		leaf,
+		updateStatus,
+		readMarketClosed,
+		getOrderTradesForTenant,
+		getOrderForTenant,
+		onOrderChanged,
+	};
+}
+
+const resolvedLine = (h: ReturnType<typeof harness>) =>
+	h.leaf.info.mock.calls
+		.map(([o]) => o as Record<string, unknown>)
+		.find((o) => o.event === "poly.reconciler.not_found_resolved");
+const notFoundLine = (h: ReturnType<typeof harness>) =>
+	h.leaf.info.mock.calls
+		.map(([o]) => o as Record<string, unknown>)
+		.find((o) => o.event === "poly.reconciler.not_found");
+
+describe("order reconciler: not_found on a closed market (bug.5135)", () => {
+	it("zero attributed trades → canceled with clob_order_trades_zero; the reservation releases", async () => {
+		const h = harness([row()]);
+		await runReconcileOnce(h.deps);
+		expect(h.readMarketClosed).toHaveBeenCalledWith(COND);
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledWith("acct-1", "0xorder", {
+			market: COND,
+			afterSec: Math.floor(Date.parse("2026-12-12T22:00:00Z") / 1000) - 300,
+		});
+		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "canceled",
+			filled_size_usdc: 0,
+			reason: "not_found_closed_market",
+			final_order_observation: tradeHistoryZeroObservation(
+				"0xorder",
+				NOW.toISOString(),
+			),
+		});
+		expect(resolvedLine(h)).toMatchObject({
+			order_id: "0xorder",
+			to: "canceled",
+			reason: "not_found_closed_market",
+			evidence: "clob_order_trades_zero",
+			trades_n: 0,
+			filled_shares: 0,
+			released_usdc: 4.95,
+		});
+		expect(h.onOrderChanged).toHaveBeenCalledWith(expect.anything(), {
+			status: "canceled",
+			reason: "not_found_closed_market",
+		});
+	});
+
+	it("attributed trades → filled receipt with clob_associated_trades, never a release of the fill", async () => {
+		const h = harness([row()], {
+			trades: async () =>
+				fills({
+					filledShares: 5,
+					filledUsdc: 4.95,
+					fillPrice: 0.99,
+					tradeIds: ["t-1"],
+				}),
+		});
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "filled",
+			filled_size_usdc: 4.95,
+			fill_price: 0.99,
+			total_shares: 5,
+			realized_fill_source: "clob_associated_trades",
+			reason: "not_found_closed_market",
+		});
+		expect(resolvedLine(h)).toMatchObject({
+			to: "filled",
+			evidence: "clob_associated_trades",
+			trades_n: 1,
+			filled_shares: 5,
+			released_usdc: 0,
+		});
+	});
+
+	it.each([
+		["the market still trades", { closed: false }, "market_open"],
+		["the market state is unreadable", { closed: null }, "market_unreadable"],
+		[
+			"the trade history is unreadable",
+			{
+				trades: async () => {
+					throw new Error("page cap");
+				},
+			},
+			"trades_unreadable",
+		],
+		[
+			"the trade read names another order",
+			{ trades: async () => fills({ orderId: "0xother" }) },
+			"trades_unreadable",
+		],
+		["no resolver is wired", { wired: false }, "unsupported"],
+	] as const)("keeps the reservation when %s", async (_case, opts, resolution) => {
+		const h = harness([row()], opts);
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(resolvedLine(h)).toBeUndefined();
+		expect(notFoundLine(h)).toMatchObject({ order_id: "0xorder", resolution });
+	});
+
+	it("keeps a row without a condition id reserved and never reads its trades", async () => {
+		const h = harness([row({ attributes: { size_usdc: 1 } })]);
+		await runReconcileOnce(h.deps);
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(notFoundLine(h)).toMatchObject({ resolution: "condition_unknown" });
+	});
+
+	it("paper: resolves from the paper sidecar's not_found order read (paper_order_receipt), never CLOB trades", async () => {
+		const h = harness([row({ mode: "paper" })]);
+		await runReconcileOnce(h.deps);
+		expect(h.getOrderForTenant).toHaveBeenCalledWith("acct-1", "0xorder", "paper");
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+		const update = h.updateStatus.mock.calls[0]?.[0] as Record<string, unknown>;
+		expect(update).toMatchObject({
+			status: "canceled",
+			filled_size_usdc: 0,
+			reason: "not_found_closed_market",
+			final_order_observation: {
+				source: "venue_get_order",
+				order_id: "0xorder",
+				status: "canceled",
+				filled_size_usdc: 0,
+				fill_evidence: "paper_order_receipt",
+			},
+		});
+		const released = row({
+			mode: "paper",
+			status: "canceled",
+			attributes: {
+				size_usdc: 4.95,
+				final_order_observation: update.final_order_observation,
+			},
+		});
+		expect(isLedgerRestingOrder(released)).toBe(false);
+		expect(ledgerCountedIntentUsdc(released)).toBe(0);
+		expect(resolvedLine(h)).toMatchObject({
+			mode: "paper",
+			evidence: "paper_order_receipt",
+			trades_n: 0,
+			released_usdc: 4.95,
+		});
+	});
+
+	it("paper: a saved partial fill stays counted; only the unfilled remainder releases", async () => {
+		const h = harness([
+			row({
+				mode: "paper",
+				executed_shares: 2,
+				attributes: {
+					size_usdc: 4.95,
+					filled_size_usdc: 1.98,
+					condition_id: COND,
+				},
+			}),
+		]);
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: "canceled",
+				filled_size_usdc: 1.98,
+				total_shares: 2,
+				fill_price: 0.99,
+				realized_fill_source: "paper_order_receipt",
+				final_order_observation: expect.objectContaining({
+					filled_size_usdc: 1.98,
+					fill_evidence: "paper_order_receipt",
+				}),
+			}),
+		);
+		expect(resolvedLine(h)).toMatchObject({ released_usdc: 2.97 });
+	});
+
+	it("paper: an incoherent saved fill keeps the reservation", async () => {
+		const h = harness([
+			row({
+				mode: "paper",
+				attributes: { size_usdc: 4.95, filled_size_usdc: 1, condition_id: COND },
+			}),
+		]);
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(notFoundLine(h)).toMatchObject({ resolution: "paper_fill_unknown" });
+	});
+
+	it("resolves canceled-unproven rows (e.g. a quote session's not_found cancel) and bounds work per tick", async () => {
+		const rows = Array.from(
+			{ length: MAX_NOT_FOUND_RESOLUTIONS_PER_TICK + 3 },
+			(_, i) =>
+				row({ client_order_id: `coid-${i}`, status: "canceled" }),
+		);
+		const h = harness(rows);
+		await runReconcileOnce(h.deps);
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledTimes(
+			MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
+		);
+		expect(h.readMarketClosed).toHaveBeenCalledOnce();
+		expect(h.updateStatus).toHaveBeenCalledTimes(
+			MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
+		);
+	});
+});
+
+describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
+	const canceled = (
+		final: Record<string, unknown>,
+		over: Partial<LedgerRow> = {},
+	): LedgerRow =>
+		row({
+			status: "canceled",
+			attributes: {
+				size_usdc: 4.95,
+				final_order_observation: final,
+			},
+			...over,
+		});
+	const zero = tradeHistoryZeroObservation("0xorder", NOW.toISOString());
+
+	it("releases a canceled order with exact-order zero-trade evidence", () => {
+		const r = canceled(zero as unknown as Record<string, unknown>);
+		expect(ledgerFinalCancellationUsdc(r)).toBe(0);
+		expect(isLedgerRestingOrder(r)).toBe(false);
+		expect(ledgerCountedIntentUsdc(r)).toBe(0);
+	});
+
+	it.each([
+		["a nonzero cost", { ...zero, filled_size_usdc: 1 }, {}],
+		["another order id", { ...zero, order_id: "0xother" }, {}],
+		["the get-order source", { ...zero, source: "venue_get_order" }, {}],
+		["the trade-history source with fill evidence", { ...zero, fill_evidence: "clob_associated_trades" }, {}],
+		["a row with accepted shares", zero, { executed_shares: 5 }],
+		["a row with a recorded fill", zero, { attributes: { size_usdc: 4.95, filled_size_usdc: 2, final_order_observation: zero } }],
+	])("keeps the reservation for %s", (_case, final, over) => {
+		const r = canceled(final as unknown as Record<string, unknown>, over as Partial<LedgerRow>);
+		expect(ledgerFinalCancellationUsdc(r)).toBeNull();
+		expect(isLedgerRestingOrder(r)).toBe(true);
+		expect(ledgerCountedIntentUsdc(r)).toBeGreaterThan(0);
+	});
+
+	function productionLedger(current: {
+		shares: string | null;
+		status: string;
+		mode?: "live" | "paper";
+		attributes?: Record<string, unknown>;
+	}) {
+		const writes: Record<string, unknown>[] = [];
+		const db = {
+			transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
+			execute: async () => [],
+			select: () => ({
+				from: () => ({
+					where: () => ({
+						limit: async () => [
+							{
+								orderId: "0xorder",
+								mode: current.mode ?? "live",
+								price: null,
+								shares: current.shares,
+								feesUsdc: null,
+								attributes: current.attributes ?? { size_usdc: 4.95 },
+								status: current.status,
+							},
+						],
+					}),
+				}),
+			}),
+			update: () => ({
+				set: (patch: Record<string, unknown>) => ({
+					where: async () => {
+						writes.push(patch);
+					},
+				}),
+			}),
+		};
+		const ledger = createOrderLedger({
+			db: db as unknown as Parameters<typeof createOrderLedger>[0]["db"],
+			logger: { info() {}, warn() {}, error() {}, debug() {}, child() { return this; } } as never,
+			resolveExecutionMode: async () => "live",
+		});
+		return { ledger, writes };
+	}
+
+	it("updateStatus persists the zero-trade final observation", async () => {
+		const { ledger, writes } = productionLedger({ shares: null, status: "open" });
+		await ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "canceled",
+			filled_size_usdc: 0,
+			reason: "not_found_closed_market",
+			final_order_observation: zero,
+		});
+		expect(writes).toHaveLength(1);
+		expect(writes[0]?.status).toBe("canceled");
+	});
+
+	it("updateStatus refuses zero-trade evidence over accepted shares", async () => {
+		const { ledger, writes } = productionLedger({ shares: "5", status: "partial" });
+		await expect(
+			ledger.updateStatus({
+				client_order_id: "coid-1",
+				order_id: "0xorder",
+				status: "canceled",
+				filled_size_usdc: 0,
+				final_order_observation: zero,
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		expect(writes).toHaveLength(0);
+	});
+
+	it("updateStatus accepts a paper not_found resolution at the saved partial fill", async () => {
+		const { ledger, writes } = productionLedger({
+			shares: "2",
+			status: "partial",
+			mode: "paper",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+		});
+		await ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "canceled",
+			filled_size_usdc: 1.98,
+			total_shares: 2,
+			fill_price: 0.99,
+			realized_fill_source: "paper_order_receipt",
+			reason: "not_found_closed_market",
+			final_order_observation: {
+				source: "venue_get_order",
+				order_id: "0xorder",
+				status: "canceled",
+				filled_size_usdc: 1.98,
+				observed_at: NOW.toISOString(),
+				fill_evidence: "paper_order_receipt",
+			},
+		});
+		expect(writes).toHaveLength(1);
+	});
+});
