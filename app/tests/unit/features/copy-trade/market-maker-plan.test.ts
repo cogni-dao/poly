@@ -21,6 +21,7 @@ import {
 } from "@/features/copy-trade/market-maker/input-split";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
+	MARKET_MAKER_VENUE_MIN_ORDER_USDC,
 	type MarketMakerConfig,
 	type MarketMakerInput,
 	type MarketMakerOwnOrder,
@@ -561,6 +562,27 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		]);
 		for (const quote of result.quotes)
 			expect(quote.sizeUsdc).toBeGreaterThanOrEqual(1);
+	});
+
+	it("raises the common size to the venue's $1 minimum on a cheap leg even when the metadata states none (bid 0.06 → 17 shares; bid 0.50 → 5)", () => {
+		const live = (tokens: MarketMakerTokenFacts[]) =>
+			tokens.map((t) => ({
+				...t,
+				metadata: t.metadata && { ...t.metadata, minOrderUsdc: null },
+			}));
+		const cheap = plan(input({ tokens: live(complementary(6, 8)) }));
+		expect(cheap.reason).toBe("quoted");
+		expect(cheap.quotes.map((q) => [q.limitPrice, q.shares])).toEqual([
+			[0.06, 17],
+			[0.93, 17],
+		]);
+		for (const quote of cheap.quotes) {
+			expect(quote.limitPrice * quote.shares).toBeGreaterThanOrEqual(1);
+		}
+		const even = plan(input({ tokens: live(complementary(50, 52)) }));
+		expect(even.reason).toBe("quoted");
+		expect(even.quotes.map((q) => q.shares)).toEqual([5, 5]);
+		expect(MARKET_MAKER_VENUE_MIN_ORDER_USDC).toBe(1);
 	});
 
 	it("refuses market_cap when the common size makes the pair too dear for the cap (0.001)", () => {

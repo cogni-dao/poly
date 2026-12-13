@@ -485,7 +485,7 @@ describe("market-maker lane", () => {
 					lane: "candidate-a",
 					billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 					venue: "live",
-					market: { kind: "ranked_universe", liveSlots: 20, paperSlots: 0 },
+					market: { kind: "ranked_universe", liveSlots: 12, paperSlots: 0 },
 					config,
 					maxMarkets: 20,
 					risk: {

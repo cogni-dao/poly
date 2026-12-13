@@ -105,7 +105,10 @@ export const MARKET_MAKER_CANARY_RISK: MarketMakerRiskLimits = Object.freeze({
  *    grant caps) on the ranked universe (task.1791071081): every live
  *    two-outcome sports market, any league, tick 0.01, ranked by the v0
  *    ranker (league prior, volume, spread, liquidity, minutes left); the top
- *    twenty quote at once under the ranker's hysteresis, 5 shares a side and
+ *    twelve quote at once under the ranker's hysteresis (F4 2026-12-13: 21
+ *    sessions saturated the one app DB connection, quote ack p50 123 s; the
+ *    live ceiling stays 20), 5 shares a side (more where a cheap leg needs the
+ *    venue's $1 minimum) and
  *    a 20 USD cap per market, under the canary's loss stop, loss budget and
  *    open-cost cap. Paper slots are built and set to 0 until the manager
  *    raises them (task.1791071082 gates paper load). The flagship still copies RN1, so a market where it holds
@@ -124,7 +127,7 @@ export const MARKET_MAKER_LANE_ASSIGNMENTS: Readonly<
 		{
 			billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 			venue: "live",
-			market: { kind: "ranked_universe", liveSlots: 20, paperSlots: 0 },
+			market: { kind: "ranked_universe", liveSlots: 12, paperSlots: 0 },
 			// story.5036 (2026-12-12): realized-leg cap withdrawn as a rule; PR #455 stays draft.
 			config: { marketCapUsd: 20, sizeShares: 5, realizedLegCap: false },
 			maxMarkets: 20,
