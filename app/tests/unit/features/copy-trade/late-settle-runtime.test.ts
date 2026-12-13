@@ -307,6 +307,19 @@ function venue() {
 	};
 }
 
+/** The v0 assignment candidate-a ran until the story.5038 pause (2026-12-13). */
+const V0_LANES = {
+	"candidate-a": {
+		billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+		config: {
+			allocatedCashUsdc: 100,
+			perMarketFraction: 0.1,
+			levels: [0.99, 0.995],
+			tailStopRate: 0.005,
+		},
+	},
+};
+
 const assignment = {
 	assignmentId: "late-settle:test:acct-1:v0",
 	billingAccountId: ACCOUNT,
@@ -315,8 +328,8 @@ const assignment = {
 };
 
 function resolveLateSettleLaneConfig() {
-	const r = resolveLateSettleLane("candidate-a");
-	if (!r.ok) throw new Error("candidate-a must carry the v0 assignment");
+	const r = resolveLateSettleLane("candidate-a", V0_LANES);
+	if (!r.ok) throw new Error("the v0 table must resolve candidate-a");
 	return r.config;
 }
 
@@ -346,8 +359,13 @@ describe("late-settle lane assignment", () => {
 		});
 		expect(resolveLateSettleLane("production").ok).toBe(false);
 		expect(resolveLateSettleLane(undefined).ok).toBe(false);
-		expect(Object.keys(LATE_SETTLE_LANE_ASSIGNMENTS)).toEqual(["candidate-a"]);
-		const lane = resolveLateSettleLane("candidate-a");
+		// story.5038 paused late-settle on candidate-a (2026-12-13): no lane runs it.
+		expect(Object.keys(LATE_SETTLE_LANE_ASSIGNMENTS)).toEqual([]);
+		expect(resolveLateSettleLane("candidate-a")).toEqual({
+			ok: false,
+			reason: "lane_disabled",
+		});
+		const lane = resolveLateSettleLane("candidate-a", V0_LANES);
 		expect(lane.ok && lane.config.levels).toEqual([0.99, 0.995]);
 		expect(lane.ok && lane.config.allocatedCashUsdc).toBe(100);
 	});
