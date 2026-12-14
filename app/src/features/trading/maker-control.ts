@@ -12,9 +12,13 @@ export function createMakerControlFence(
 	return {
 		update(
 			accountId: string,
-			value: { enabled: boolean; revision: number },
+			value: { enabled: boolean; revision: number; readAt?: number },
 		): void {
-			snapshots.set(accountId, { ...value, readAt: now() });
+			snapshots.set(accountId, {
+				enabled: value.enabled,
+				revision: value.revision,
+				readAt: value.readAt ?? now(),
+			});
 		},
 		revision(accountId: string): number | undefined {
 			return snapshots.get(accountId)?.revision;

@@ -467,6 +467,7 @@ export function startMakerControlRuntime(deps: {
 					fence.update(row.billingAccountId, {
 						enabled: row.desiredEnabled,
 						revision: row.revision,
+						readAt: readStarted,
 					});
 				}
 				reconcile();
