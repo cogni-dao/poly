@@ -994,6 +994,43 @@ describe("maker control timestamp projection", () => {
 	});
 });
 
+describe("maker control query cancellation", () => {
+	it("handles cancellation failure while still awaiting the original query", async () => {
+		vi.useFakeTimers();
+		try {
+			const { createMakerControlStore } = await import(
+				"@/features/capability-plane/maker-control-store"
+			);
+			let resolveQuery!: (rows: never[]) => void;
+			const query = new Promise<never[]>((resolve) => {
+				resolveQuery = resolve;
+			});
+			let rejectCancellation!: (error: Error) => void;
+			const cancellation = new Promise<void>((_resolve, reject) => {
+				rejectCancellation = reject;
+			});
+			const catchCancellation = vi.spyOn(cancellation, "catch");
+			const cancel = vi.fn(() => {
+				rejectCancellation(new Error("cancel connection failed"));
+				return cancellation;
+			});
+			const client = () => Object.assign(query, { cancel });
+			const result = createMakerControlStore({
+				$client: client,
+			} as never).listMakerControls("local", ["acct"]);
+			await vi.advanceTimersByTimeAsync(499);
+			expect(cancel).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(cancel).toHaveBeenCalledOnce();
+			expect(catchCancellation).toHaveBeenCalledOnce();
+			resolveQuery([]);
+			await expect(result).resolves.toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
 describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 	"local postgres maker control",
 	() => {
