@@ -17,6 +17,13 @@ export type MakerControlObservation = {
 	observedAt: Date;
 };
 
+function controlTimestamp(value: string | Date): Date {
+	const date = value instanceof Date ? value : new Date(value);
+	if (!Number.isFinite(date.getTime()))
+		throw new Error("Invalid maker control timestamp");
+	return date;
+}
+
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
 export function createMakerControlStore(db: Database) {
 	return {
@@ -67,7 +74,7 @@ export function createMakerControlStore(db: Database) {
 			if (billingAccountIds.length > 100)
 				throw new Error("Too many maker accounts");
 			if (billingAccountIds.length === 0) return [];
-			const pending = db.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} and billing_account_id = any(${db.$client.array([...billingAccountIds])}::text[]) limit 100`;
+			const pending = db.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} and billing_account_id = any(array(select jsonb_array_elements_text(${JSON.stringify(billingAccountIds)}::jsonb))) limit 100`;
 			// postgres.js 3.4.9 cancel removes a queued query or sends a native cancel request for an active one (src/index.js cancel).
 			const timer = setTimeout(() => {
 				void pending.cancel();
@@ -85,7 +92,7 @@ export function createMakerControlStore(db: Database) {
 					algorithm_id: string;
 					desired_enabled: number;
 					revision: number;
-					updated_at: Date;
+					updated_at: string | Date;
 				}>
 			).map((row) => ({
 				billingAccountId: row.billing_account_id,
@@ -93,7 +100,7 @@ export function createMakerControlStore(db: Database) {
 				algorithmId: row.algorithm_id,
 				desiredEnabled: row.desired_enabled === 1,
 				revision: row.revision,
-				updatedAt: row.updated_at,
+				updatedAt: controlTimestamp(row.updated_at),
 			}));
 		},
 		async setObservation(

@@ -943,3 +943,124 @@ describe("maker observation availability", () => {
 		},
 	);
 });
+
+describe("maker control timestamp projection", () => {
+	it.each(["2026-12-14T18:15:22.000Z", new Date("2026-12-14T18:15:22.000Z")])(
+		"normalizes driver timestamp %s",
+		async (updatedAt) => {
+			const { createMakerControlStore } = await import(
+				"@/features/capability-plane/maker-control-store"
+			);
+			const client = Object.assign(
+				() =>
+					Object.assign(
+						Promise.resolve([
+							{
+								billing_account_id: "acct",
+								environment: "production",
+								algorithm_id: "poly.market-maker.two-sided",
+								desired_enabled: 0,
+								revision: 2,
+								updated_at: updatedAt,
+							},
+						]),
+						{ cancel: vi.fn() },
+					),
+				{ array: vi.fn() },
+			);
+			const rows = await createMakerControlStore({
+				$client: client,
+			} as never).listMakerControls("production", ["acct"]);
+			expect(rows[0]?.updatedAt).toEqual(new Date("2026-12-14T18:15:22.000Z"));
+		},
+	);
+	it("rejects an invalid timestamp", async () => {
+		const { createMakerControlStore } = await import(
+			"@/features/capability-plane/maker-control-store"
+		);
+		const client = Object.assign(
+			() =>
+				Object.assign(Promise.resolve([{ updated_at: "invalid" }]), {
+					cancel: vi.fn(),
+				}),
+			{ array: vi.fn() },
+		);
+		await expect(
+			createMakerControlStore({ $client: client } as never).listMakerControls(
+				"production",
+				["acct"],
+			),
+		).rejects.toThrow("Invalid maker control timestamp");
+	});
+});
+
+describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
+	"local postgres maker control",
+	() => {
+		it("reads the native driver timestamp and acknowledges Off after recovery", async () => {
+			const { createServiceDbClient } = await import(
+				"@cogni/db-client/service"
+			);
+			const { createMakerControlStore } = await import(
+				"@/features/capability-plane/maker-control-store"
+			);
+			const { startMakerControlRuntime } = await import(
+				"@/features/trading/maker-control-runtime"
+			);
+			const url = process.env.MAKER_CONTROL_LOCAL_DB_URL;
+			if (
+				!url ||
+				!/^postgres(?:ql)?:\/\/(?:localhost|127\.0\.0\.1):55489\/[^/?]+$/.test(
+					url,
+				)
+			)
+				throw new Error("Expected isolated local postgres on port 55489");
+			const db = createServiceDbClient(url);
+			const account = `maker-control-test-${crypto.randomUUID()}`;
+			await db.$client`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${account}, 'local', 'poly.market-maker.two-sided', 0, 2, '{}'::jsonb, now())`;
+			const store = createMakerControlStore(db);
+			const rows = await store.listMakerControls("local", [account]);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]?.updatedAt).toBeInstanceOf(Date);
+			expect(rows[0]?.desiredEnabled).toBe(false);
+			const emit = vi.fn();
+			const runtime = startMakerControlRuntime({
+				environment: "local",
+				leaderEpoch: 1,
+				buildSha: "local-timestamp-proof",
+				lanes: [{ billingAccountId: account, venue: "paper" }],
+				current: () => true,
+				emit,
+				store,
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+						placeIntent: vi.fn(),
+					}) as never,
+			});
+			try {
+				await vi.waitFor(
+					async () => {
+						const observations =
+							await db.$client`select observed_revision, stop_status from poly_algorithm_observations where billing_account_id = ${account} and environment = 'local' and algorithm_id = 'poly.market-maker.two-sided' and build_sha = 'local-timestamp-proof'`;
+						expect(observations[0]).toMatchObject({
+							observed_revision: rows[0]?.revision,
+							stop_status: "STOPPED",
+						});
+					},
+					{ timeout: 5000, interval: 50 },
+				);
+				expect(
+					emit.mock.calls.some(([fields]) => fields.phase === "read_failed"),
+				).toBe(false);
+			} finally {
+				await runtime.stop();
+				await db.$client`delete from poly_algorithm_observations where billing_account_id = ${account}`;
+				await db.$client`delete from poly_algorithm_controls where billing_account_id = ${account}`;
+				await db.$client.end();
+			}
+		});
+	},
+);
