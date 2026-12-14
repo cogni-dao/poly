@@ -10,14 +10,31 @@ export type AccountAlgorithm = {
 	effectiveConfig: Record<string, unknown> | null;
 	stopStatus: "accepted" | "confirming" | "confirmed" | "unavailable" | null;
 	stopObservedAt: string | null;
+	observation: {
+		observedRevision: number | null;
+		leaderEpoch: number | null;
+		buildSha: string | null;
+		status: string | null;
+		observedAt: string | null;
+		freshUntil: string | null;
+		availabilityReason:
+			| "missing"
+			| "revision_mismatch"
+			| "future_timestamp"
+			| "stale"
+			| "unconfirmed"
+			| null;
+	} | null;
 };
 
-export async function fetchAccountAlgorithms(): Promise<{
+export type AccountAlgorithms = {
 	billing_account_id: string;
 	environment: string;
 	algorithms: AccountAlgorithm[];
 	complete: boolean;
-}> {
+};
+
+export async function fetchAccountAlgorithms(): Promise<AccountAlgorithms> {
 	const response = await fetch("/api/v1/poly/account/algorithms", {
 		credentials: "include",
 		cache: "no-store",

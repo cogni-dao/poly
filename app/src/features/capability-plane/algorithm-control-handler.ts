@@ -43,7 +43,7 @@ export const algorithmInventoryHandler =
 			approval: "existing-lane-v1",
 		});
 		const rows = await tx.execute(
-			sql`select c.*, (c.config = ${expected}::jsonb and c.risk_start = ${(policy?.riskStart ?? new Date(0)).toISOString()}::timestamptz) as policy_valid, o.observed_revision, o.stop_status, o.observed_at from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} limit 100`,
+			sql`select c.*, (c.config = ${expected}::jsonb and c.risk_start = ${(policy?.riskStart ?? new Date(0)).toISOString()}::timestamptz) as policy_valid, o.observed_revision, o.leader_epoch, o.build_sha, o.stop_status, o.observed_at from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} limit 100`,
 		);
 		const algorithms = (
 			rows as unknown as Array<{
@@ -54,44 +54,79 @@ export const algorithmInventoryHandler =
 				config: Record<string, unknown>;
 				policy_valid: boolean;
 				observed_revision: number | null;
+				leader_epoch: number | null;
+				build_sha: string | null;
 				stop_status: string | null;
 				observed_at: Date | null;
 			}>
-		).map((row) => ({
-			assignmentId: `market-maker:${row.environment}`,
-			algorithmId: row.algorithm_id,
-			desiredEnabled:
-				row.desired_enabled === 1
-					? true
-					: row.desired_enabled === 0
-						? false
+		).map((row) => {
+			const time = row.observed_at ? new Date(row.observed_at).getTime() : NaN;
+			const now = Date.now();
+			const reason: NonNullable<
+				ReadOutput["algorithms"][number]["observation"]
+			>["availabilityReason"] =
+				row.observed_revision === null ||
+				row.leader_epoch === null ||
+				row.build_sha === null ||
+				!Number.isFinite(time) ||
+				row.stop_status === null
+					? "missing"
+					: row.observed_revision !== row.revision
+						? "revision_mismatch"
+						: time > now
+							? "future_timestamp"
+							: now - time >= 10_000
+								? "stale"
+								: row.stop_status !== "STOPPED" &&
+										row.stop_status !== "STOPPING"
+									? "unconfirmed"
+									: null;
+			return {
+				assignmentId: `market-maker:${row.environment}`,
+				algorithmId: row.algorithm_id,
+				desiredEnabled:
+					row.desired_enabled === 1
+						? true
+						: row.desired_enabled === 0
+							? false
+							: null,
+				revision: row.revision,
+				configStatus: row.policy_valid
+					? ("available" as const)
+					: ("unavailable" as const),
+				effectiveConfig: row.policy_valid ? row.config : null,
+				observation: {
+					observedRevision: row.observed_revision,
+					leaderEpoch: row.leader_epoch,
+					buildSha: row.build_sha,
+					status: row.stop_status,
+					observedAt: Number.isFinite(time)
+						? new Date(time).toISOString()
 						: null,
-			revision: row.revision,
-			configStatus: row.policy_valid
-				? ("available" as const)
-				: ("unavailable" as const),
-			effectiveConfig: row.policy_valid ? row.config : null,
-			stopObservedAt:
-				row.observed_at && Number.isFinite(new Date(row.observed_at).getTime())
-					? new Date(row.observed_at).toISOString()
-					: null,
-			stopStatus:
-				row.desired_enabled === 1
-					? null
-					: row.desired_enabled !== 0
-						? ("unavailable" as const)
-						: row.observed_revision !== row.revision ||
-								!row.observed_at ||
-								!Number.isFinite(new Date(row.observed_at).getTime()) ||
-								new Date(row.observed_at).getTime() > Date.now() ||
-								Date.now() - new Date(row.observed_at).getTime() > 10000
+					freshUntil: Number.isFinite(time)
+						? new Date(time + 10_000).toISOString()
+						: null,
+					availabilityReason: reason,
+				},
+				stopObservedAt:
+					row.observed_at &&
+					Number.isFinite(new Date(row.observed_at).getTime())
+						? new Date(row.observed_at).toISOString()
+						: null,
+				stopStatus:
+					row.desired_enabled === 1
+						? null
+						: row.desired_enabled !== 0
 							? ("unavailable" as const)
-							: row.stop_status === "STOPPED"
-								? ("confirmed" as const)
-								: row.stop_status === "STOPPING"
-									? ("confirming" as const)
-									: ("unavailable" as const),
-		}));
+							: reason !== null
+								? ("unavailable" as const)
+								: row.stop_status === "STOPPED"
+									? ("confirmed" as const)
+									: row.stop_status === "STOPPING"
+										? ("confirming" as const)
+										: ("unavailable" as const),
+			};
+		});
 		const copy = await getCopySetupForAccount(tx, accountId, binding);
 		const copies: ReadOutput["algorithms"] = (copy?.targets ?? []).map(
 			(target) => ({
@@ -103,6 +138,7 @@ export const algorithmInventoryHandler =
 				effectiveConfig: target.policy,
 				stopStatus: null,
 				stopObservedAt: null,
+				observation: null,
 			}),
 		);
 		// Source coverage is separate from runtime health and wallet-grant availability.

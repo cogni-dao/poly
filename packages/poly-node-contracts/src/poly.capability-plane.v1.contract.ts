@@ -377,6 +377,15 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 					.enum(["accepted", "confirming", "confirmed", "unavailable"])
 					.nullable(),
 				stopObservedAt: z.string().nullable(),
+				observation: z.object({
+					observedRevision: z.number().int().nullable(),
+					leaderEpoch: z.number().int().nullable(),
+					buildSha: z.string().nullable(),
+					status: z.string().nullable(),
+					observedAt: z.string().nullable(),
+					freshUntil: z.string().nullable(),
+					availabilityReason: z.enum(["missing", "revision_mismatch", "future_timestamp", "stale", "unconfirmed"]).nullable(),
+				}).nullable(),
 			}),
 		),
 		complete: z.boolean(),

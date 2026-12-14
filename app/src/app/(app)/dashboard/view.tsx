@@ -196,7 +196,7 @@ async function fetchOpenWorkPage(
 
 /* ─── main view ─── */
 
-export function DashboardView(): ReactElement {
+export function DashboardView({ principalId }: { principalId: string }): ReactElement {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("user");
   const [activityRange, setActivityRange] = useState<TimeRange>("1d");
@@ -355,7 +355,7 @@ export function DashboardView(): ReactElement {
       </div>
 
       {/* Polymarket primary section (top of fold) */}
-      <MakerControlPanel />
+      <MakerControlPanel principalId={principalId} />
       <CopyTargetControlPanel />
       <WalletDashboardProvider>
         <TradingWalletCard />

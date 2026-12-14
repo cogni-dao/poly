@@ -20,6 +20,26 @@ function configurationFields(
 	path: string[] = [],
 ): Array<{ label: string; value: string }> {
 	return Object.entries(value).flatMap(([key, entry]) => {
+		if (path.join("/") === "risk" && key === "maxOpenCostUsd") {
+			return [
+				{
+					label: "Observed open-cost stop threshold",
+					value: entry == null ? "Unavailable" : `$${String(entry)}`,
+				},
+			];
+		}
+		if (path.join("/") === "risk" && key === "canaryStartMs") {
+			const time = typeof entry === "number" ? new Date(entry) : null;
+			return [
+				{
+					label: "Risk window starts",
+					value:
+						time && Number.isFinite(time.getTime())
+							? time.toISOString()
+							: "Unavailable",
+				},
+			];
+		}
 		const next = [
 			...path,
 			key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/_/g, " "),
@@ -41,11 +61,11 @@ function configurationFields(
 	});
 }
 
-export function MakerControlPanel() {
+export function MakerControlPanel({ principalId }: { principalId: string }) {
 	const queryClient = useQueryClient();
 	const [stopRequestedAt, setStopRequestedAt] = useState<number | null>(null);
 	const inventory = useQuery({
-		queryKey: ["account-algorithms", "owner"],
+		queryKey: ["account-algorithms", "owner", principalId],
 		queryFn: fetchAccountAlgorithms,
 		staleTime: 5_000,
 		refetchInterval: (query) => {
@@ -64,12 +84,12 @@ export function MakerControlPanel() {
 		onSuccess: (_data, input) => {
 			setStopRequestedAt(input.action === "disable" ? Date.now() : null);
 			void queryClient.invalidateQueries({
-				queryKey: ["account-algorithms", "owner"],
+				queryKey: ["account-algorithms", "owner", principalId],
 			});
 		},
 		onError: () => {
 			void queryClient.invalidateQueries({
-				queryKey: ["account-algorithms", "owner"],
+				queryKey: ["account-algorithms", "owner", principalId],
 			});
 		},
 	});
@@ -211,6 +231,16 @@ export function MakerControlPanel() {
 										</div>
 									))}
 								</dl>
+								{item.algorithmId === MAKER && (
+									<p className="mt-2 text-sm text-muted-foreground">
+										Open cost is the cost of maker fills since the risk window
+										started in markets not reported closed. The current
+										measurement and its observation time are unavailable. Fills
+										and resting orders may cross the threshold before the next
+										check; market closure does not confirm redemption or
+										returned collateral.
+									</p>
+								)}
 							</details>
 						)}
 						{item.algorithmId === MAKER && stopMessage && (
