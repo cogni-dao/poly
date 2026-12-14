@@ -1874,13 +1874,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
     // Visit exact venue IDs first; cursor carries the identity class across pages.
     async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]> {
+      const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
       const rows = await deps.db.transaction(async (tx) => {
         await tx.execute(sql`set local statement_timeout = '500ms'`);
         return tx.select().from(polyCopyTradeFills).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
         eq(polyCopyTradeFills.mode, opts.mode),
         sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
-        sql`(${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))`,
+        recoverableRow,
         unresolvedOrder,
         ...(opts.after ? [opts.proof ? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}` : opts.afterHasOrderId
           ? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
@@ -1903,6 +1904,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             and(
               sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
               inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
+              sql`(${polyCopyTradeFills.orderId} IS NOT NULL OR (${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`,
               unresolvedOrder,
             ),
           )

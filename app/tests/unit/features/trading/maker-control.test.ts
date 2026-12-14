@@ -319,42 +319,55 @@ describe("maker configure, enable, disable and idempotency", () => {
 		});
 		expect(params).toContain(originalRiskStart.toISOString());
 	});
-	it("permits enable uniformly across local, candidate-a, and production when configured and freshly STOPPED", async () => {
+	it("permits enable uniformly across local, candidate-a, and production without historical/stale lockouts", async () => {
 		const { createAlgorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
 		for (const environment of ["local", "candidate-a", "production"] as const) {
-			const execute = vi
-				.fn()
-				.mockResolvedValueOnce([])
-				.mockResolvedValueOnce([
-					{
-						environment,
-						revision: 2,
-						desired_enabled: 0,
-						config: VALID_POLICY,
-						risk_start: new Date(0),
-						observed_revision: 2,
-						stop_status: "STOPPED",
-						observation_fresh: true,
-						has_wallet_connection: true,
-					},
-				])
-				.mockResolvedValue([]);
-			expect(
-				await createAlgorithmApplyHandler(environment)(
-					{ execute } as never,
-					enableInput,
-					context,
-				),
-			).toEqual({ status: "ok", data: { revision: 3, status: "accepted" } });
+			for (const obsPatch of [
+				{},
+				{
+					stop_status: "UNCONFIRMED",
+					observed_revision: 1,
+					observation_fresh: false,
+				},
+				{ stop_status: "STOPPING", observation_fresh: false },
+				{ stop_status: null, observed_revision: null, observation_fresh: null },
+			]) {
+				const execute = vi
+					.fn()
+					.mockResolvedValueOnce([])
+					.mockResolvedValueOnce([
+						{
+							environment,
+							revision: 2,
+							desired_enabled: 0,
+							config: VALID_POLICY,
+							risk_start: new Date(0),
+							observed_revision: 2,
+							stop_status: "STOPPED",
+							observation_fresh: true,
+							has_wallet_connection: true,
+							...obsPatch,
+						},
+					])
+					.mockResolvedValue([]);
+				expect(
+					await createAlgorithmApplyHandler(environment)(
+						{ execute } as never,
+						enableInput,
+						context,
+					),
+				).toEqual({ status: "ok", data: { revision: 3, status: "accepted" } });
+			}
 		}
 		for (const [patch, expectedCode] of [
 			[{ has_wallet_connection: false }, "wallet_connection_missing"],
 			[{ config: {} }, "config_invalid"],
-			[{ stop_status: "STOPPING" }, "stop_unconfirmed"],
-			[{ observed_revision: 1 }, "stop_unconfirmed"],
-			[{ observation_fresh: false }, "observation_stale"],
+			[
+				{ stop_status: "STOPPING", observation_fresh: true },
+				"stop_unconfirmed",
+			],
 			[{ desired_enabled: 1 }, "already_enabled"],
 		] as const) {
 			const execute = vi

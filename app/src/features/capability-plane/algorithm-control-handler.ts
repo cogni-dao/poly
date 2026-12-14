@@ -244,16 +244,6 @@ export const createAlgorithmApplyHandler =
 					code: "already_enabled",
 					message: "Disable the algorithm before updating configuration",
 				};
-			if (
-				control.observed_revision !== null &&
-				(control.observed_revision !== control.revision ||
-					control.stop_status !== "STOPPED")
-			)
-				return {
-					status: "conflict",
-					code: "stop_unconfirmed",
-					message: "Wait for confirmed stop before updating configuration",
-				};
 			const wasConfigured = MarketMakerControlPolicySchema.safeParse(
 				control.config,
 			).success;
@@ -350,20 +340,11 @@ export const createAlgorithmApplyHandler =
 				code: "config_invalid",
 				message: "Configure a valid policy before enabling",
 			};
-		if (
-			control.observed_revision !== control.revision ||
-			control.stop_status !== "STOPPED"
-		)
+		if (control.stop_status === "STOPPING" && control.observation_fresh)
 			return {
 				status: "conflict",
 				code: "stop_unconfirmed",
-				message: "Wait for confirmed stop before enabling",
-			};
-		if (!control.observation_fresh)
-			return {
-				status: "conflict",
-				code: "observation_stale",
-				message: "Stop observation is stale; wait for leader heartbeat",
+				message: "Wait for active stop cancellation to finish before enabling",
 			};
 		const revision = control.revision + 1;
 		await tx.execute(

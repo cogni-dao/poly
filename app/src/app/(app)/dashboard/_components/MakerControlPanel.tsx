@@ -181,10 +181,8 @@ export function MakerControlPanel({ principalId }: { principalId: string }) {
 										item.revision === null ||
 										!inventory.data?.billing_account_id ||
 										(!item.desiredEnabled &&
-											(inventory.isStale ||
-												item.configStatus !== "available" ||
-												item.stopStatus !== "confirmed" ||
-												!observationFresh))
+											(item.configStatus !== "available" ||
+												stop === "confirming"))
 									}
 									onClick={() => {
 										if (
