@@ -63,13 +63,13 @@ const explicitGet = accountReadGetHandler({
 	resolveDb: resolveAppDb,
 	operation: polyAccountReadAlgorithmsOperation,
 	eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_COMPLETE,
-	handler: binding(),
+	handler: (...args) => binding()(...args),
 });
 const ownerGet = accountReadGetHandler({
 	resolveDb: resolveAppDb,
 	operation: polyAccountReadAlgorithmsOwnerOperation,
 	eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_COMPLETE,
-	handler: binding(),
+	handler: (...args) => binding()(...args),
 });
 export const GET = wrapRouteHandlerWithLogging(
 	{
@@ -90,14 +90,14 @@ export const POST = wrapRouteHandlerWithLogging(
 		resolveDb: resolveAppDb,
 		operation: polyAccountWriteAlgorithmsOperation,
 		eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
-		handler: (() => {
+		handler: (...args) => {
 			const resolved = resolveMarketMakerLane("candidate-a").find(
 				(item) => item.ok,
 			);
 			const lane = resolved?.ok ? resolved.lane : undefined;
 			const environment = serverEnv().DEPLOY_ENVIRONMENT ?? "unavailable";
 			if (!lane?.billingAccountId || !lane.risk)
-				return createAlgorithmApplyHandler(undefined, environment);
+				return createAlgorithmApplyHandler(undefined, environment)(...args);
 			return createAlgorithmApplyHandler(
 				{
 					accountId: lane.billingAccountId,
@@ -111,7 +111,7 @@ export const POST = wrapRouteHandlerWithLogging(
 					riskStart: new Date(lane.risk.canaryStartMs),
 				},
 				environment,
-			);
-		})(),
+			)(...args);
+		},
 	}),
 );
