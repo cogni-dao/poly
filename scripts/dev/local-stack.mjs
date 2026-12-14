@@ -154,6 +154,8 @@ if (
 const migrationUrl = env.DATABASE_MIGRATION_URL;
 // Migration authority stays out of both runtime child processes.
 delete env.DATABASE_MIGRATION_URL;
+// The inference gateway owns its provider credential. App/graph use its local token.
+delete env.OPENROUTER_API_KEY;
 env.NODE_ENV = "development";
 env.COGNI_REPO_PATH = root;
 env.MCP_CONFIG_PATH = resolve(root, "config/mcp.servers.json");

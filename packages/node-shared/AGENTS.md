@@ -36,6 +36,7 @@ Shared pure utilities, constants, observability helpers, and domain types for al
 
 ## Public Surface
 
+- **Local browser root (`src/browser.ts`):** Selected by `development` then `browser`; excludes Node-only auth storage, encryption and hashing. Production and server imports retain `src/index.ts`. Independent builds preserve the production entry.
 - **Exports (via `src/index.ts`):**
   - **AI:** content scrubbing, prompt hashing, citation guard, tool catalog
   - **Analytics:** PostHog capture helper, event name registry

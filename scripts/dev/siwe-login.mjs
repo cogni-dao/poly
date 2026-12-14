@@ -19,13 +19,14 @@
  *     /api/auth/callback/credentials (form-encoded message+signature+csrfToken).
  * Side-effects: IO (HTTPS to target env; writes one JSON file under .local-auth/).
  * Usage:
- *   node scripts/dev/siwe-login.mjs <base-url> [--slug name] [--pk 0x...] [--chain-id 8453]
+ *   node scripts/dev/siwe-login.mjs <base-url> [--slug name] [--pk 0x... | --pk-env NAME] [--chain-id 8453]
+ *   node --env-file=.env.cogni scripts/dev/siwe-login.mjs http://127.0.0.1:3200 --slug local-owner --pk-env POLY_LOCAL_OWNER_PK
  *   node scripts/dev/siwe-login.mjs https://poly-test.cognidao.org --slug candidate-a-poly
  * Links: https://poly.cognidao.org/knowledge/poly-candidate-siwe-login, https://cognidao.org/knowledge/candidate-auth-bootstrap, app/src/auth.ts
  * @internal
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -48,7 +49,7 @@ for (let i = 0; i < argv.length; i++) {
 const baseUrl = positional[0];
 if (!baseUrl) {
   console.error(
-    "Usage: node scripts/dev/siwe-login.mjs <base-url> [--slug name] [--pk 0x...] [--chain-id 8453]"
+    "Usage: node scripts/dev/siwe-login.mjs <base-url> [--slug name] [--pk 0x... | --pk-env NAME] [--chain-id 8453]"
   );
   process.exit(1);
 }
@@ -141,8 +142,15 @@ function buildSiweMessage({ domain, address, statement, uri, chainId, nonce, iss
 // ---------------------------------------------------------------------------
 const { generatePrivateKey, privateKeyToAccount } = await loadViemAccounts();
 
-const pk = flags.pk ?? generatePrivateKey();
-if (!flags.pk) {
+if (flags.pk && flags["pk-env"]) {
+  throw new Error("Choose --pk or --pk-env, not both");
+}
+const envKey = flags["pk-env"] ? process.env[flags["pk-env"]] : undefined;
+if (flags["pk-env"] && !envKey) {
+  throw new Error(`Missing ${flags["pk-env"]}; refusing a throwaway login`);
+}
+const pk = flags.pk ?? envKey ?? generatePrivateKey();
+if (!flags.pk && !envKey) {
   console.log("Generated THROWAWAY key (not persisted anywhere). Fresh empty user.");
 }
 const account = privateKeyToAccount(pk);
@@ -234,8 +242,9 @@ const cookies = [...jar.entries()].map(([name, c]) => ({
 }));
 const outDir = path.join(process.cwd(), ".local-auth");
 const outFile = path.join(outDir, `${slug}.storageState.json`);
-await mkdir(outDir, { recursive: true });
-await writeFile(outFile, JSON.stringify({ cookies, origins: [] }, null, 2));
+await mkdir(outDir, { recursive: true, mode: 0o700 });
+await writeFile(outFile, JSON.stringify({ cookies, origins: [] }, null, 2), { mode: 0o600 });
+await chmod(outFile, 0o600);
 console.log(`Saved:    ${outFile}`);
 console.log(
   `Cookies:  ${cookies.length} (${cookies.filter((c) => c.httpOnly).length} httpOnly, session=${sessionCookieName})`
