@@ -470,6 +470,111 @@ describe("maker recovery", () => {
 });
 
 describe("leader maker control runtime", () => {
+	it("logs a bounded read failure class without error details", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const emit = vi.fn();
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [],
+			current: () => true,
+			emit,
+			store: {
+				listMakerControls: vi
+					.fn()
+					.mockRejectedValue({ code: "57014", message: "secret SQL" }),
+				setObservation: vi.fn(),
+			},
+			ledger: {} as never,
+			executor: vi.fn(),
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(emit).toHaveBeenCalledWith(
+				expect.objectContaining({
+					phase: "read_failed",
+					error_class: "cancelled",
+					elapsed_ms: expect.any(Number),
+				}),
+				expect.any(String),
+			);
+			expect(JSON.stringify(emit.mock.calls)).not.toContain("secret SQL");
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+	it("acknowledges a newer Off revision while prior recovery is blocked", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: false,
+			revision: 2,
+			updatedAt: new Date(),
+		};
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const setObservation = vi.fn(async () => {});
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [{ ...row }]),
+				setObservation,
+			},
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async () => {
+					await gate;
+					return [{ client_order_id: "unknown", order_id: null }];
+				}),
+			} as never,
+			executor: async () => ({}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			row.revision = 3;
+			row.updatedAt = new Date();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(
+				setObservation.mock.calls.some(
+					([, value]) =>
+						value.observedRevision === 3 && value.stopStatus === "STOPPING",
+				),
+			).toBe(true);
+			await vi.advanceTimersByTimeAsync(61_000);
+			expect(
+				setObservation.mock.calls.some(
+					([, value]) =>
+						value.observedRevision === 3 && value.stopStatus === "UNCONFIRMED",
+				),
+			).toBe(true);
+			expect(
+				setObservation.mock.calls.some(
+					([, value]) =>
+						value.observedRevision === 3 && value.stopStatus === "STOPPED",
+				),
+			).toBe(false);
+		} finally {
+			release();
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
 	it.each(["known", "unknown", "leader", "revision"] as const)(
 		"gates enabled startup on prior-session recovery: %s",
 		async (scenario) => {

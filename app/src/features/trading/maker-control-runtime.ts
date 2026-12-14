@@ -21,6 +21,23 @@ type Control = {
 	updatedAt: Date;
 };
 type Lane = { billingAccountId: string; venue: LedgerMode };
+function readFailureClass(error: unknown): string {
+	const code =
+		typeof error === "object" && error !== null && "code" in error
+			? error.code
+			: undefined;
+	if (code === "57014" || code === "QUERY_CANCELLED") return "cancelled";
+	if (code === "53300" || code === "53000" || code === "53400")
+		return "capacity";
+	if (
+		code === "CONNECT_TIMEOUT" ||
+		code === "CONNECTION_CLOSED" ||
+		code === "CONNECTION_ENDED" ||
+		code === "CONNECTION_DESTROYED"
+	)
+		return "connection";
+	return "other";
+}
 type Executor = {
 	placeIntent(
 		intent: OrderIntent,
@@ -75,7 +92,8 @@ export function startMakerControlRuntime(deps: {
 	const fence = createMakerControlFence();
 	const stops = new Map<string, () => Promise<void>>();
 	const busy = new Set<string>();
-	const recovering = new Set<string>();
+	const recovering = new Map<string, number>();
+	const acknowledging = new Set<string>();
 	const inflight = new Map<string, number>();
 	// Recovery belongs to this leader instance and the exact durable revision.
 	const admitted = new Map<string, number>();
@@ -165,7 +183,7 @@ export function startMakerControlRuntime(deps: {
 					const lane = deps.lanes.find(
 						(candidate) => candidate.billingAccountId === account,
 					);
-					if (!lane || recovering.has(account)) continue;
+					if (!lane) continue;
 					let state = started.get(account);
 					if (!state || state.revision !== row.revision) {
 						state = {
@@ -178,7 +196,46 @@ export function startMakerControlRuntime(deps: {
 						};
 						started.set(account, state);
 					}
-					recovering.add(account);
+					if (recovering.has(account)) {
+						const snapshot = state;
+						if (
+							recovering.get(account) !== row.revision &&
+							!row.desiredEnabled &&
+							!acknowledging.has(account) &&
+							(snapshot.observedAt === 0 ||
+								performance.now() - snapshot.observedAt >= 5_000)
+						) {
+							acknowledging.add(account);
+							const status =
+								performance.now() - snapshot.at >= 60_000
+									? "UNCONFIRMED"
+									: "STOPPING";
+							void observe(row, {
+								observedRevision: row.revision,
+								stopStatus: status,
+								observedAt: new Date(),
+							})
+								.then(() => {
+									snapshot.observedAt = performance.now();
+									snapshot.status = status;
+								})
+								.catch(() =>
+									deps.emit(
+										{
+											event: EVENT_NAMES.POLY_MAKER_CONTROL,
+											billing_account_id: account,
+											revision: row.revision,
+											phase: "recovery_failed",
+										},
+										"maker recovery failed",
+									),
+								)
+								.finally(() => acknowledging.delete(account));
+						}
+						continue;
+					}
+					if (acknowledging.has(account)) continue;
+					recovering.set(account, row.revision);
 					const snapshot = state;
 					void (async () => {
 						const stillCurrent = () =>
@@ -325,9 +382,14 @@ export function startMakerControlRuntime(deps: {
 						.finally(() => recovering.delete(account));
 				}
 			})
-			.catch(() => {
+			.catch((error: unknown) => {
 				deps.emit(
-					{ event: EVENT_NAMES.POLY_MAKER_CONTROL, phase: "read_failed" },
+					{
+						event: EVENT_NAMES.POLY_MAKER_CONTROL,
+						phase: "read_failed",
+						elapsed_ms: Math.round(performance.now() - readStarted),
+						error_class: readFailureClass(error),
+					},
 					"maker control read failed",
 				);
 			})
