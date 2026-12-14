@@ -12,6 +12,7 @@
  * @public
  */
 
+import { timedMarketMakerRiskExposure } from "@/bootstrap/market-maker-risk-timing";
 import { hostname } from "node:os";
 import type { ToolSourcePort } from "@cogni/ai-core";
 import type {
@@ -3071,13 +3072,22 @@ function createContainer(): Container {
 										readRisk: riskModule.createMarketMakerRiskReader({
 											limits: resolvedLane.risk,
 											algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-											exposureSince: (args) =>
-												orderLedger
-													.forTenant({
-														billing_account_id: billingAccountId,
-														created_by_user_id: createdByUserId,
-													})
-													.algorithmExposureSince(args),
+											exposureSince: timedMarketMakerRiskExposure(
+												(args) =>
+													orderLedger
+														.forTenant({
+															billing_account_id: billingAccountId,
+															created_by_user_id: createdByUserId,
+														})
+														.algorithmExposureSince(args),
+												{
+													lane: resolvedLane.lane,
+													billingAccountId,
+													implementationRevision: revision,
+													emit: (fields) =>
+														providerLog.info(fields, "maker risk ledger op timing"),
+												},
+											),
 											readMarks: (conditionIds) =>
 												gamma.readMarkets(conditionIds),
 										}),
