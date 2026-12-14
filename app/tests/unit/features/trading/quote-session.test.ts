@@ -92,6 +92,7 @@ function harness(options: {
 	orderReads?: Record<string, GetOrderResult>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
+	failPlace?: boolean;
 	/** recordDecision rejects on these calls (1-based). */
 	decisionFailAt?: readonly number[];
 	/** The session's fixed execution mode (MODE_FIXED_PER_SESSION). */
@@ -289,6 +290,7 @@ function harness(options: {
 			clock += delays.venue;
 			intents.push(intent);
 			log.push(`place:${intent.attributes?.token_id}@${intent.limit_price}`);
+			if (options.failPlace) throw new Error("authorize_denied");
 			return {
 				order_id: `ord-${placed}`,
 				client_order_id: intent.client_order_id,
@@ -467,6 +469,116 @@ describe("quote session", () => {
 		expect(h.session.state()).toBe("stopped");
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+	});
+
+	it("summarizes denied evaluations independently of venue acknowledgment", async () => {
+		const h = harness({
+			decide: () => decision({ orders: [quote(A, 0.47)] }),
+			failPlace: true,
+			delays: { decide: 100 },
+		});
+		await h.session.idle();
+		await h.session.stop();
+		const summaries = h.lines.filter(
+			(line) => line.phase === "evaluation_timing_summary",
+		);
+		expect(summaries).toHaveLength(1);
+		expect(summaries[0]).toMatchObject({
+			evaluations: 1,
+			decide_samples: 1,
+			decide_le_100_ms: 1,
+			placement_failed: 1,
+		});
+		expect(
+			h.lines.filter((line) => line.event === "poly.quote_session.latency"),
+		).toHaveLength(0);
+	});
+
+	it("accounts for no-action and decision errors without inventing timing samples", async () => {
+		let call = 0;
+		const h = harness({
+			delays: { decide: 101 },
+			decide: () => {
+				call++;
+				if (call === 2) throw new Error("decision_failed");
+				return decision({ quoting: false, orders: [] });
+			},
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() - 150 });
+		await h.session.idle();
+		await h.session.stop();
+		const summaries = h.lines.filter(
+			(line) => line.phase === "evaluation_timing_summary",
+		);
+		expect(summaries).toHaveLength(1);
+		expect(summaries[0]).toMatchObject({
+			evaluations: 2,
+			decide_samples: 1,
+			decide_le_100_ms: 0,
+			decide_gt_100_ms: 1,
+			no_action: 1,
+			pre_decision: 1,
+			error: 1,
+			queue_le_100_ms: 1,
+			queue_le_1000_ms: 1,
+			queue_max_ms: 150,
+		});
+	});
+
+	it("flushes each interval once and preserves acknowledged placement latency", async () => {
+		const h = harness({
+			delays: { decide: 100 },
+			decide: () => decision({ orders: [quote(A, 0.47)] }),
+		});
+		await h.session.idle();
+		h.fireTimer();
+		await h.session.idle();
+		await h.session.stop();
+		const countAtStop = h.lines.filter(
+			(line) => line.phase === "evaluation_timing_summary",
+		).length;
+		h.fireTimer(); // a callback queued before clearInterval cannot flush twice
+		const summaries = h.lines.filter(
+			(line) => line.phase === "evaluation_timing_summary",
+		);
+		expect(summaries).toHaveLength(countAtStop);
+		expect(summaries.reduce((n, row) => n + Number(row.evaluations), 0)).toBe(
+			h.inputs.length,
+		);
+		expect(summaries[0]).toMatchObject({
+			decide_samples: 1,
+			decide_le_100_ms: 1,
+			completed: 1,
+		});
+		expect(
+			h.lines.filter((line) => line.event === "poly.quote_session.latency"),
+		).toHaveLength(1);
+	});
+
+	it("counts a blocked decision as measured but does not place", async () => {
+		const h = harness({
+			delays: { decide: 101 },
+			decide: () =>
+				decision({
+					status: "blocked",
+					reason: "stale_facts",
+					quoting: false,
+					orders: [],
+				}),
+		});
+		await h.session.idle();
+		await h.session.stop();
+		expect(h.lines).toContainEqual(
+			expect.objectContaining({
+				phase: "evaluation_timing_summary",
+				evaluations: 1,
+				decide_samples: 1,
+				decide_gt_100_ms: 1,
+				blocked: 1,
+			}),
+		);
 		expect(h.intents).toHaveLength(0);
 	});
 
@@ -2132,6 +2244,13 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
 		expect(h.inputs.length).toBe(before + 1);
+		h.fireTimer();
+		expect(h.lines).toContainEqual(
+			expect.objectContaining({
+				phase: "evaluation_timing_summary",
+				overlap: 1,
+			}),
+		);
 		const latency = h.lines.filter(
 			(line) => line.event === "poly.quote_session.latency",
 		);

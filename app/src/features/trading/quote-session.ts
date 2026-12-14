@@ -542,6 +542,66 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let reasonDetails: Record<string, string> = {};
 	/** Wakes merged into the pending trigger since the last evaluation began. */
 	let coalescedWakes = 0;
+	// Bounded completion-window counts, flushed once per timer interval and at
+	// stop. An evaluation with no returned decision has no decide sample. The
+	// <=100 ms count proves the threshold, not a numeric percentile. Overlap
+	// means a timer/account or open-row read overlapped the evaluation, not that
+	// it caused queue time. In-flight reads at stop are reported but not counted
+	// as completed later. Existing per-placement latency events remain unchanged.
+	const freshTiming = () => ({
+		evaluations: 0,
+		decide_samples: 0,
+		decide_le_100_ms: 0,
+		decide_gt_100_ms: 0,
+		pre_decision: 0,
+		blocked: 0,
+		no_action: 0,
+		placement_failed: 0,
+		completed: 0,
+		error: 0,
+		overlap: 0,
+		queue_le_100_ms: 0,
+		queue_le_1000_ms: 0,
+		queue_gt_1000_ms: 0,
+		queue_max_ms: 0,
+		overlap_queue_max_ms: 0,
+		resync_completed: 0,
+		resync_failed: 0,
+		resync_max_ms: 0,
+	});
+	let evaluationTiming = freshTiming();
+	let timingWindowStartMs = deps.now();
+	let activeEvaluation: { overlap: boolean } | null = null;
+
+	function flushEvaluationTiming(): void {
+		const endMs = deps.now();
+		const snapshot = evaluationTiming;
+		evaluationTiming = freshTiming();
+		const startMs = timingWindowStartMs;
+		timingWindowStartMs = endMs;
+		if (
+			snapshot.evaluations === 0 &&
+			snapshot.resync_completed === 0 &&
+			snapshot.resync_failed === 0
+		)
+			return;
+		try {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "evaluation_timing_summary",
+					window_start_ms: startMs,
+					window_end_ms: endMs,
+					resync_inflight: resyncing !== null,
+					account_tick_inflight: ticking !== null,
+					...snapshot,
+				},
+				"quote session evaluation timing summary",
+			);
+		} catch {
+			// Observability must not affect the trading loop.
+		}
+	}
 
 	function spreadBucket(cents: number | null | undefined): string {
 		if (cents === null || cents === undefined || !Number.isFinite(cents)) {
@@ -1279,13 +1339,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			resyncAgain = true;
 			return resyncing;
 		}
+		if (activeEvaluation) activeEvaluation.overlap = true;
 		const work = (async () => {
 			do {
 				resyncAgain = false;
 				if (stopping || needsSync) return;
+				const resyncStartedAt = deps.now();
 				try {
 					await resync();
+					if (!stopping) evaluationTiming.resync_completed += 1;
 				} catch (error) {
+					if (!stopping) evaluationTiming.resync_failed += 1;
 					log.warn(
 						{
 							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1294,6 +1358,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						},
 						"quote session resync read failed; owned orders kept until the next read",
 					);
+				} finally {
+					if (!stopping)
+						evaluationTiming.resync_max_ms = Math.max(
+							evaluationTiming.resync_max_ms,
+							deps.now() - resyncStartedAt,
+						);
 				}
 			} while (resyncAgain && !stopping);
 		})();
@@ -1334,6 +1404,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 */
 	function tick(): Promise<void> {
 		if (ticking || stopping) return ticking ?? Promise.resolve();
+		if (activeEvaluation) activeEvaluation.overlap = true;
 		const work = (async () => {
 			const [accountRead] = await Promise.all([readAccount(), requestResync()]);
 			if (stopping) return;
@@ -1363,6 +1434,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 * resync run off the drain (READS_OFF_THE_DRAIN), so no stage waits on them.
 	 */
 	interface EvaluationTiming {
+		placementFailed: boolean;
 		/** Trigger observed -> evaluation start: time spent queued behind earlier work. */
 		queueMs: number;
 		decideMs: number;
@@ -1506,6 +1578,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			receipt = await deps.venue.placeOrder(intent, dispatchFence);
 		} catch (error) {
 			const code = errorCode(error);
+			timing.placementFailed = true;
 			placeCooldown.set(
 				`${order.tokenId}:${order.level}`,
 				deps.now() + placeRetryMs,
@@ -1869,13 +1942,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 	}
 
+	type EvaluationOutcome =
+		| "pre_decision"
+		| "blocked"
+		| "no_action"
+		| "completed"
+		| "error";
 	async function evaluate(
 		trigger: QuoteTrigger,
 		mergedWakes: number,
 	): Promise<void> {
 		const startMs = deps.now();
-		const nowMs = startMs;
 		const timing: EvaluationTiming = {
+			placementFailed: false,
 			queueMs: Math.max(0, startMs - trigger.observedAtMs),
 			decideMs: 0,
 			decisionWriteMs: 0,
@@ -1884,6 +1963,53 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			coalescedWakes: mergedWakes,
 			decisionBatched: false,
 		};
+		const activity = { overlap: ticking !== null || resyncing !== null };
+		activeEvaluation = activity;
+		const tracking: { decided: boolean; outcome: EvaluationOutcome } = {
+			decided: false,
+			outcome: "pre_decision",
+		};
+		try {
+			await evaluateBody(trigger, startMs, timing, tracking);
+		} catch (error) {
+			tracking.outcome = "error";
+			throw error;
+		} finally {
+			if (activeEvaluation === activity) activeEvaluation = null;
+			const stats = evaluationTiming;
+			stats.evaluations += 1;
+			if (tracking.decided) {
+				stats.decide_samples += 1;
+				if (timing.decideMs <= 100) stats.decide_le_100_ms += 1;
+				else stats.decide_gt_100_ms += 1;
+			} else stats.pre_decision += 1;
+			if (tracking.outcome === "error") stats.error += 1;
+			else if (tracking.outcome === "blocked") stats.blocked += 1;
+			else if (tracking.outcome === "no_action") stats.no_action += 1;
+			else if (tracking.outcome === "completed") {
+				if (timing.placementFailed) stats.placement_failed += 1;
+				else stats.completed += 1;
+			}
+			if (timing.queueMs <= 100) stats.queue_le_100_ms += 1;
+			else if (timing.queueMs <= 1000) stats.queue_le_1000_ms += 1;
+			else stats.queue_gt_1000_ms += 1;
+			stats.queue_max_ms = Math.max(stats.queue_max_ms, timing.queueMs);
+			if (activity.overlap) {
+				stats.overlap += 1;
+				stats.overlap_queue_max_ms = Math.max(
+					stats.overlap_queue_max_ms,
+					timing.queueMs,
+				);
+			}
+		}
+	}
+
+	async function evaluateBody(
+		trigger: QuoteTrigger,
+		nowMs: number,
+		timing: EvaluationTiming,
+		tracking: { decided: boolean; outcome: EvaluationOutcome },
+	): Promise<void> {
 		// Re-place aged orders so a live session never reaches the sweep's age.
 		for (const order of [...owned]) {
 			if (nowMs - order.placedAtMs >= refreshMs) {
@@ -1914,6 +2040,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			ownFills: [...fills.values()],
 		});
 		timing.decideMs = deps.now() - decideStartMs;
+		tracking.decided = true;
+		tracking.outcome =
+			decision.status === "blocked"
+				? "blocked"
+				: decision.orders.length === 0
+					? "no_action"
+					: "completed";
 		// STOP_WINS — a stop that lands during any await of an evaluation ends it
 		// before the next action; stopSession then cancels what is owned.
 		if (stopping) return;
@@ -2189,6 +2322,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	// READS_OFF_THE_DRAIN: the timer runs the reads, then wakes one evaluation.
 	const resyncTimer = scheduleInterval(() => {
+		if (stopping) return;
+		flushEvaluationTiming();
 		logReasonSummary();
 		void tick();
 	}, resyncMs);
@@ -2228,6 +2363,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		while (draining) await draining;
 		while (eagerWork.size > 0) await Promise.allSettled([...eagerWork]);
 		eagerFailure = null;
+		flushEvaluationTiming();
 		logReasonSummary();
 		const failed = await cancelAll(
 			"quote_session_stopped",
