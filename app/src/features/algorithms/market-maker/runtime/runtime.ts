@@ -263,7 +263,9 @@ export function createMarketMakerRuntime(
 		// than 60 s.
 		const work = (async () => {
 			const rows = await deps.readMarketExposure();
-			exposure = { rows, startedAtMs, observedAtMs: deps.now() };
+			// The snapshot cannot be newer than the beginning of its read for
+			// freshness purposes; a slow read must not reset its age on completion.
+			exposure = { rows, startedAtMs, observedAtMs: startedAtMs };
 		})();
 		reading = work;
 		work

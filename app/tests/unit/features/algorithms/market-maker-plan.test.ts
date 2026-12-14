@@ -1377,6 +1377,68 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 		expect(after.reason).toBe("quoted");
 	});
 
+	it("ages account snapshots from read start, including slow first and pending reads", async () => {
+		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
+		let now = NOW;
+		const game = input().game;
+		if (!game) throw new Error("test requires a game");
+		let land: (rows: []) => void = () => {};
+		const base = runtimeDeps(tokens);
+		const runtime = createMarketMakerRuntime({
+			...base,
+			now: () => now,
+			facts: {
+				...base.facts,
+				current: () => ({
+					conditionId: CONDITION,
+					tokens: tokens.current.map((t) => ({
+						...t,
+						book: t.book && { ...t.book, observedAtMs: now },
+						metadata: t.metadata && { ...t.metadata, observedAtMs: now },
+					})),
+					game: { ...game, observedAtMs: now },
+				}),
+			},
+			readMarketExposure: () =>
+				new Promise<[]>((resolve) => {
+					land = resolve;
+				}),
+		});
+		const decide = () =>
+			runtime.decide({
+				...frame([]),
+				nowMs: now,
+				correlationId: "freshness-test",
+			});
+
+		const first = runtime.refreshAccount();
+		now += 60_001;
+		land([]);
+		await first;
+		expect(await decide()).toMatchObject({
+			status: "blocked",
+			reason: "stale_facts",
+		});
+
+		const timely = runtime.refreshAccount();
+		now += 1_000;
+		land([]);
+		await timely;
+		expect((await decide()).reason).toBe("quoted");
+
+		const pending = runtime.refreshAccount();
+		now += 59_000;
+		expect((await decide()).reason).toBe("quoted");
+		now += 1;
+		expect(await decide()).toMatchObject({
+			status: "blocked",
+			reason: "stale_facts",
+		});
+		land([]);
+		await pending;
+		expect((await decide()).reason).toBe("quoted");
+	});
+
 	it("a failed refresh rejects and keeps the last read", async () => {
 		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
 		let fail = false;
