@@ -1876,7 +1876,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]> {
       const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
       const rows = await deps.db.transaction(async (tx) => {
-        await tx.execute(sql`set local statement_timeout = '500ms'`);
+        await tx.execute(sql`set local statement_timeout = '2500ms'`);
         return tx.select().from(polyCopyTradeFills).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
         eq(polyCopyTradeFills.mode, opts.mode),
@@ -1893,7 +1893,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
     async listUnresolvedMakerAccounts(): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>> {
       const rows = await deps.db.transaction(async (tx) => {
-        await tx.execute(sql`set local statement_timeout = '500ms'`);
+        await tx.execute(sql`set local statement_timeout = '2500ms'`);
         return tx
           .selectDistinct({
             billingAccountId: polyCopyTradeFills.billingAccountId,

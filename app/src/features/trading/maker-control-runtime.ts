@@ -458,7 +458,7 @@ export function startMakerControlRuntime(deps: {
 		void deps.store
 			.listMakerControls(deps.environment)
 			.then((rows) => {
-				if (!active() || performance.now() - readStarted > 500) return;
+				if (!active() || performance.now() - readStarted > 2_500) return;
 				controlsByAccount.clear();
 				fence.clear();
 				for (const row of rows) {

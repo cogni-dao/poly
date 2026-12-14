@@ -2870,7 +2870,11 @@ function createContainer(): Container {
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
-				const controlStore = createMakerControlStore(serviceDb);
+				const controlStore = createMakerControlStore(
+					getTradingDb() as unknown as Parameters<
+						typeof createMakerControlStore
+					>[0],
+				);
 				const controlRuntime = startMakerControlRuntime({
 					environment: deployEnvironment,
 					leaderEpoch: epoch,

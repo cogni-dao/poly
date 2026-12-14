@@ -61,7 +61,7 @@ export function createMakerControlStore(db: Database) {
 			// postgres.js 3.4.9 cancel removes a queued query or sends a native cancel request for an active one (src/index.js cancel).
 			const timer = setTimeout(() => {
 				void Promise.resolve(pending.cancel()).catch(() => {});
-			}, 500);
+			}, 2_500);
 			let rows: Awaited<typeof pending>;
 			try {
 				rows = await pending;

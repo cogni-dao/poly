@@ -1905,7 +1905,7 @@ describe("maker control query cancellation", () => {
 			const result = createMakerControlStore({
 				$client: client,
 			} as never).listMakerControls("local");
-			await vi.advanceTimersByTimeAsync(499);
+			await vi.advanceTimersByTimeAsync(2_499);
 			expect(cancel).not.toHaveBeenCalled();
 			await vi.advanceTimersByTimeAsync(1);
 			expect(cancel).toHaveBeenCalledOnce();
