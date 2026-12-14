@@ -19,9 +19,12 @@
  * @public
  */
 
-import { z } from "zod";
-
+import type { z } from "zod";
 import { polyAccountCopySetupApplyOperation } from "./poly.account.copy-setup-apply.v1.contract";
+import {
+	PolyAccountAlgorithmsApplyInputSchema,
+	PolyAccountAlgorithmsApplyOutputSchema,
+} from "./poly.account-algorithms.v1.contract";
 
 /** "Change your account settings": the write peer of `account:read`, approved by the account owner on `/profile`, until Off. */
 export const POLY_ACCOUNT_WRITE_SCOPE = "poly.account:write" as const;
@@ -34,61 +37,55 @@ export type AccountWriteMethod = "POST";
 
 /** A single account-write capability, defined once. Pure metadata; the handler is bound app-locally. */
 export type AccountWriteOperation<
-  TInput extends z.ZodTypeAny = z.ZodTypeAny,
-  TOutput extends z.ZodTypeAny = z.ZodTypeAny,
+	TInput extends z.ZodTypeAny = z.ZodTypeAny,
+	TOutput extends z.ZodTypeAny = z.ZodTypeAny,
 > = {
-  /** Stable, versioned capability id. Also keys the terminal feature event. */
-  readonly id: string;
-  /** One-line human/agent description published through discovery. */
-  readonly summary: string;
-  /** Request schema. Parsed before authorization; never trusted raw. */
-  readonly input: TInput;
-  /** Response schema. Validated after the handler, before the response. */
-  readonly output: TOutput;
-  /** The write scope a delegated principal must hold, beside `account:read`. */
-  readonly requiredScope: AccountWriteScope;
-  readonly method: AccountWriteMethod;
-  readonly path: string;
-  /** Always false: a write runs in a read-write transaction. */
-  readonly readOnly: false;
-  /** Writes always name the account on the wire. */
-  readonly accountFrom: "input";
+	/** Stable, versioned capability id. Also keys the terminal feature event. */
+	readonly id: string;
+	/** One-line human/agent description published through discovery. */
+	readonly summary: string;
+	/** Request schema. Parsed before authorization; never trusted raw. */
+	readonly input: TInput;
+	/** Response schema. Validated after the handler, before the response. */
+	readonly output: TOutput;
+	/** The write scope a delegated principal must hold, beside `account:read`. */
+	readonly requiredScope: AccountWriteScope;
+	readonly method: AccountWriteMethod;
+	readonly path: string;
+	/** Always false: a write runs in a read-write transaction. */
+	readonly readOnly: false;
+	/** Writes always name the account on the wire. */
+	readonly accountFrom: "input";
 };
 
 /** Identity helper that pins a descriptor to {@link AccountWriteOperation} while preserving its literal types. */
 export function defineAccountWriteOperation<
-  const TOperation extends AccountWriteOperation,
+	const TOperation extends AccountWriteOperation,
 >(operation: TOperation): TOperation {
-  return operation;
+	return operation;
 }
 
-/** `POST /api/v1/poly/account/copy-setup`: create, tune or disable one copy target (capability A, task.1791071047). */
+/**
+ * `POST /api/v1/poly/account/copy-setup`: create, tune or disable one copy target (capability A, task.1791071047).
+ * @deprecated Legacy copy-target write endpoint; will fold into `/api/v1/poly/account/algorithms` in a follow-up.
+ */
 export const polyAccountWriteCopySetupApplyOperation =
-  defineAccountWriteOperation({
-    ...polyAccountCopySetupApplyOperation,
-    requiredScope: POLY_ACCOUNT_WRITE_SCOPE,
-    method: "POST",
-    path: "/api/v1/poly/account/copy-setup",
-    readOnly: false,
-    accountFrom: "input",
-  });
+	defineAccountWriteOperation({
+		...polyAccountCopySetupApplyOperation,
+		summary: `[DEPRECATED] ${polyAccountCopySetupApplyOperation.summary} (planned migration to /api/v1/poly/account/algorithms)`,
+		requiredScope: POLY_ACCOUNT_WRITE_SCOPE,
+		method: "POST",
+		path: "/api/v1/poly/account/copy-setup",
+		readOnly: false,
+		accountFrom: "input",
+	});
 
 export const polyAccountWriteAlgorithmsOperation = defineAccountWriteOperation({
 	id: "poly.account.algorithms-apply.v1",
-	summary: "Change a maker assignment's desired state",
-	input: z
-		.object({
-			billing_account_id: z.string().min(1).max(128),
-			algorithm_id: z.literal("poly.market-maker.two-sided"),
-			action: z.enum(["enable", "disable"]),
-			expected_revision: z.number().int().positive(),
-			idempotency_key: z.string().min(1).max(128),
-		})
-		.strict(),
-	output: z.object({
-		revision: z.number().int().positive(),
-		status: z.enum(["accepted", "confirming", "confirmed", "unavailable"]),
-	}),
+	summary:
+		"Configure, enable, or disable an account algorithm assignment (default disabled)",
+	input: PolyAccountAlgorithmsApplyInputSchema,
+	output: PolyAccountAlgorithmsApplyOutputSchema,
 	requiredScope: POLY_ACCOUNT_WRITE_SCOPE,
 	method: "POST",
 	path: "/api/v1/poly/account/algorithms",
@@ -101,11 +98,11 @@ export const polyAccountWriteAlgorithmsOperation = defineAccountWriteOperation({
  * wiring every surface is a type error.
  */
 export const POLY_ACCOUNT_WRITE_OPERATIONS = [
-  polyAccountWriteCopySetupApplyOperation,
+	polyAccountWriteCopySetupApplyOperation,
 	polyAccountWriteAlgorithmsOperation,
 ] as const;
 
 export type PolyAccountWriteOperation =
-  (typeof POLY_ACCOUNT_WRITE_OPERATIONS)[number];
+	(typeof POLY_ACCOUNT_WRITE_OPERATIONS)[number];
 
 export type PolyAccountWriteOperationId = PolyAccountWriteOperation["id"];

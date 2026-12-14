@@ -373,6 +373,7 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 				revision: z.number().int().nullable(),
 				configStatus: z.enum(["available", "unavailable"]),
 				effectiveConfig: z.record(z.string(), z.unknown()).nullable(),
+				riskStartMs: z.number().nullable(),
 				stopStatus: z
 					.enum(["accepted", "confirming", "confirmed", "unavailable"])
 					.nullable(),

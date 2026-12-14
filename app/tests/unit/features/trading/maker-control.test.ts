@@ -22,18 +22,54 @@ describe("maker control dispatch fence", () => {
 	});
 });
 
+const VALID_POLICY = {
+	market: { kind: "ranked_universe" as const, liveSlots: 1, paperSlots: 0 },
+	config: {
+		pairSum: 0.99,
+		levels: 1 as const,
+		sizeShares: 5,
+		maxSpreadCents: 10,
+		inventoryCapShares: 10,
+		marketCapUsd: 20,
+		realizedLegCap: false,
+	},
+	maxMarkets: 1,
+	risk: {
+		nightLossStopUsd: 30,
+		lossBudgetUsd: 100,
+		maxOpenCostUsd: 100,
+	},
+};
+
 describe("algorithm control command", () => {
+	it("projects poly.account.algorithms-apply.v1 cleanly via z.toJSONSchema", async () => {
+		const { z } = await import("zod");
+		const { polyAccountWriteAlgorithmsOperation } = await import(
+			"@cogni/poly-node-contracts"
+		);
+		const { accountWriteDiscoveryActions } = await import(
+			"@/features/capability-plane/discovery"
+		);
+		const schema = z.toJSONSchema(polyAccountWriteAlgorithmsOperation.input);
+		expect(schema).toHaveProperty("oneOf");
+		expect(JSON.stringify(schema)).toContain("configure");
+		expect(JSON.stringify(schema)).toContain("enable");
+		expect(JSON.stringify(schema)).toContain("disable");
+		const actions = accountWriteDiscoveryActions("https://poly.example.com");
+		expect(actions.applyAlgorithm?.inputSchema).toBeDefined();
+		expect(actions.applyCopySetup?.summary).toContain("DEPRECATED");
+	});
 	it("refuses stale revisions before writing", async () => {
-		const { algorithmApplyHandler } = await import(
+		const { createAlgorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
 		const execute = vi
 			.fn()
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([
 				{ environment: "candidate-a", revision: 3, desired_enabled: 1 },
-			])
-			.mockResolvedValueOnce([]);
-		const result = await algorithmApplyHandler(
+			]);
+		const result = await createAlgorithmApplyHandler("candidate-a")(
 			{ execute } as never,
 			{
 				billing_account_id: "account",
@@ -48,11 +84,15 @@ describe("algorithm control command", () => {
 				access: { accessKind: "owner", grantId: null },
 			},
 		);
-		expect(result.status).toBe("conflict");
+		expect(result).toEqual({
+			status: "conflict",
+			code: "revision_conflict",
+			message: "Refresh the algorithm settings before changing them",
+		});
 		expect(execute).toHaveBeenCalledTimes(2);
 	});
 	it("replays the original command regardless of jsonb key ordering", async () => {
-		const { algorithmApplyHandler } = await import(
+		const { createAlgorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
 		const input = {
@@ -62,212 +102,286 @@ describe("algorithm control command", () => {
 			expected_revision: 2,
 			idempotency_key: "key",
 		};
-		const execute = vi
-			.fn()
-			.mockResolvedValueOnce([
-				{ environment: "candidate-a", revision: 3, desired_enabled: 0 },
-			])
-			.mockResolvedValueOnce([
-				{
-					request: {
-						action: "disable",
-						idempotency_key: "key",
-						expected_revision: 2,
-						algorithm_id: input.algorithm_id,
-						billing_account_id: "account",
-					},
-					result: { revision: 3, status: "accepted" },
+		const execute = vi.fn().mockResolvedValueOnce([
+			{
+				request: {
+					action: "disable",
+					idempotency_key: "key",
+					expected_revision: 2,
+					algorithm_id: input.algorithm_id,
+					billing_account_id: "account",
 				},
-			]);
-		const result = await algorithmApplyHandler({ execute } as never, input, {
-			accountId: "account",
-			principalId: "actor",
-			access: { accessKind: "owner", grantId: null },
-		});
+				result: { revision: 3, status: "accepted" },
+			},
+		]);
+		const result = await createAlgorithmApplyHandler("candidate-a")(
+			{ execute } as never,
+			input,
+			{
+				accountId: "account",
+				principalId: "actor",
+				access: { accessKind: "owner", grantId: null },
+			},
+		);
 		expect(result).toEqual({
 			status: "ok",
 			data: { revision: 3, status: "accepted" },
 		});
-		expect(execute).toHaveBeenCalledTimes(2);
+		expect(execute).toHaveBeenCalledTimes(1);
 	});
 });
 
-describe("maker enable policy and idempotency", () => {
+describe("maker configure, enable, disable and idempotency", () => {
 	const context = {
 		accountId: "account",
 		principalId: "actor",
 		access: { accessKind: "owner" as const, grantId: null },
 	};
-	const input = {
+	const enableInput = {
 		billing_account_id: "account",
 		algorithm_id: "poly.market-maker.two-sided" as const,
 		action: "enable" as const,
 		expected_revision: 2,
 		idempotency_key: "k",
 	};
-	it("uses a distinct local policy marker in seed, inventory and enable checks", async () => {
-		const { PgDialect } = await import("drizzle-orm/pg-core");
-		const { createMakerControlStore } = await import(
-			"@/features/capability-plane/maker-control-store"
-		);
-		const { createAlgorithmApplyHandler, algorithmInventoryHandler } =
-			await import("@/features/capability-plane/algorithm-control-handler");
-		const dialect = new PgDialect();
-		const statements: unknown[] = [];
-		const execute = vi.fn(
-			async (query: Parameters<typeof dialect.sqlToQuery>[0]) => {
-				statements.push(...dialect.sqlToQuery(query).params);
-				return [{ matches: true, approved: true }];
-			},
-		);
-		await createMakerControlStore({
-			transaction: async (fn: (tx: unknown) => unknown) => fn({ execute }),
-		} as never).seedControl({
-			billingAccountId: "account",
-			environment: "local",
-			algorithmId: input.algorithm_id,
-			desiredEnabled: false,
-			config: {},
-			riskStart: new Date(0),
-		});
-		expect(
-			statements.some(
-				(value) =>
-					typeof value === "string" &&
-					value.includes('"approval":"local-policy-v1"'),
-			),
-		).toBe(true);
-		statements.length = 0;
-		const handlerExecute = vi
-			.fn()
-			.mockResolvedValueOnce([
-				{ environment: "local", revision: 2, desired_enabled: 0 },
-			])
-			.mockResolvedValueOnce([])
-			.mockImplementation(execute);
-		await createAlgorithmApplyHandler(
-			{ accountId: "account", config: {}, riskStart: new Date(0) },
-			"local",
-		)({ execute: handlerExecute } as never, input, context);
-		expect(
-			statements.some(
-				(value) =>
-					typeof value === "string" &&
-					value.includes('"approval":"local-policy-v1"'),
-			),
-		).toBe(true);
-		statements.length = 0;
-		await algorithmInventoryHandler(
-			{ resolveEffectiveKind: vi.fn() } as never,
-			"local",
-			{
-				known: true,
-				makerPolicies: [
-					{ accountId: "account", config: {}, riskStart: new Date(0) },
-				],
-				lateSettleAccount: null,
-			},
-		)(
-			{
-				execute: vi.fn(async (query) => {
-					statements.push(...dialect.sqlToQuery(query).params);
-					return [];
-				}),
-			} as never,
-			{},
-			"account",
-		);
-		expect(
-			statements.some(
-				(value) =>
-					typeof value === "string" &&
-					value.includes('"approval":"local-policy-v1"'),
-			),
-		).toBe(true);
-	});
-	it("permits local enable only with matching policy and stop proof, never production", async () => {
+	it("refuses a reused idempotency key with changed config payload before touching controls", async () => {
 		const { createAlgorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
-		const policy = { accountId: "account", config: {}, riskStart: new Date(0) };
-		for (const [environment, approved, expected] of [
-			["local", true, "ok"],
-			["local", false, "conflict"],
-			["production", true, "conflict"],
+		const input = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "configure" as const,
+			expected_revision: 1,
+			idempotency_key: "k-cfg",
+			config: VALID_POLICY,
+		};
+		const execute = vi.fn().mockResolvedValueOnce([
+			{
+				request: {
+					...input,
+					config: {
+						...VALID_POLICY,
+						config: { ...VALID_POLICY.config, marketCapUsd: 10 },
+					},
+				},
+				result: { revision: 2, status: "accepted" },
+			},
+		]);
+		const res = await createAlgorithmApplyHandler("local")(
+			{ execute } as never,
+			input,
+			context,
+		);
+		expect(res).toMatchObject({
+			status: "conflict",
+			code: "idempotency_conflict",
+		});
+		expect(execute).toHaveBeenCalledTimes(1);
+	});
+	it("handles expected_revision=0 configure and disable safely on concurrent insert race", async () => {
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const handler = createAlgorithmApplyHandler("production");
+		const cfgInput = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "configure" as const,
+			expected_revision: 0,
+			idempotency_key: "k-create",
+			config: VALID_POLICY,
+		};
+		const okExec = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([{ revision: 1 }])
+			.mockResolvedValueOnce([]);
+		expect(
+			await handler({ execute: okExec } as never, cfgInput, context),
+		).toEqual({
+			status: "ok",
+			data: { revision: 1, status: "accepted" },
+		});
+
+		const raceExec = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([]);
+		expect(
+			await handler({ execute: raceExec } as never, cfgInput, context),
+		).toMatchObject({ status: "conflict", code: "revision_conflict" });
+
+		const disInput = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "disable" as const,
+			expected_revision: 0,
+			idempotency_key: "k-disable-0",
+		};
+		const disExec = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([{ revision: 1 }])
+			.mockResolvedValueOnce([]);
+		expect(
+			await handler({ execute: disExec } as never, disInput, context),
+		).toEqual({
+			status: "ok",
+			data: { revision: 1, status: "accepted" },
+		});
+	});
+	it("preserves risk_start on subsequent configure and initializes on unconfigured row", async () => {
+		const { PgDialect } = await import("drizzle-orm/pg-core");
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const dialect = new PgDialect();
+		const originalRiskStart = new Date("2026-12-10T00:00:00Z");
+		const params: unknown[] = [];
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([
+				{
+					environment: "local",
+					revision: 1,
+					desired_enabled: 0,
+					config: VALID_POLICY,
+					risk_start: originalRiskStart,
+					observed_revision: 1,
+					stop_status: "STOPPED",
+					observation_fresh: true,
+				},
+			])
+			.mockImplementation(
+				async (q: Parameters<typeof dialect.sqlToQuery>[0]) => {
+					params.push(...dialect.sqlToQuery(q).params);
+					return [];
+				},
+			);
+		expect(
+			await createAlgorithmApplyHandler("local")(
+				{ execute } as never,
+				{
+					billing_account_id: "account",
+					algorithm_id: "poly.market-maker.two-sided",
+					action: "configure",
+					expected_revision: 1,
+					idempotency_key: "k-reset",
+					config: VALID_POLICY,
+					canary_start_ms: Date.parse("2026-12-14T00:00:00Z"),
+				},
+				context,
+			),
+		).toMatchObject({ status: "conflict", code: "risk_start_immutable" });
+
+		params.length = 0;
+		const executeOk = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([
+				{
+					environment: "local",
+					revision: 1,
+					desired_enabled: 0,
+					config: VALID_POLICY,
+					risk_start: originalRiskStart,
+					observed_revision: 1,
+					stop_status: "STOPPED",
+					observation_fresh: true,
+				},
+			])
+			.mockImplementation(
+				async (q: Parameters<typeof dialect.sqlToQuery>[0]) => {
+					params.push(...dialect.sqlToQuery(q).params);
+					return [];
+				},
+			);
+		const updated = await createAlgorithmApplyHandler("local")(
+			{ execute: executeOk } as never,
+			{
+				billing_account_id: "account",
+				algorithm_id: "poly.market-maker.two-sided",
+				action: "configure",
+				expected_revision: 1,
+				idempotency_key: "k-upd",
+				config: VALID_POLICY,
+			},
+			context,
+		);
+		expect(updated).toEqual({
+			status: "ok",
+			data: { revision: 2, status: "accepted" },
+		});
+		expect(params).toContain(originalRiskStart.toISOString());
+	});
+	it("permits enable uniformly across local, candidate-a, and production when configured and freshly STOPPED", async () => {
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		for (const environment of ["local", "candidate-a", "production"] as const) {
+			const execute = vi
+				.fn()
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([
+					{
+						environment,
+						revision: 2,
+						desired_enabled: 0,
+						config: VALID_POLICY,
+						risk_start: new Date(0),
+						observed_revision: 2,
+						stop_status: "STOPPED",
+						observation_fresh: true,
+						has_wallet_connection: true,
+					},
+				])
+				.mockResolvedValue([]);
+			expect(
+				await createAlgorithmApplyHandler(environment)(
+					{ execute } as never,
+					enableInput,
+					context,
+				),
+			).toEqual({ status: "ok", data: { revision: 3, status: "accepted" } });
+		}
+		for (const [patch, expectedCode] of [
+			[{ has_wallet_connection: false }, "wallet_connection_missing"],
+			[{ config: {} }, "config_invalid"],
+			[{ stop_status: "STOPPING" }, "stop_unconfirmed"],
+			[{ observed_revision: 1 }, "stop_unconfirmed"],
+			[{ observation_fresh: false }, "observation_stale"],
+			[{ desired_enabled: 1 }, "already_enabled"],
 		] as const) {
 			const execute = vi
 				.fn()
-				.mockResolvedValueOnce([
-					{ environment, revision: 2, desired_enabled: 0 },
-				])
 				.mockResolvedValueOnce([])
-				.mockResolvedValueOnce([{ approved }])
-				.mockResolvedValue([]);
+				.mockResolvedValueOnce([
+					{
+						environment: "production",
+						revision: 2,
+						desired_enabled: 0,
+						config: VALID_POLICY,
+						risk_start: new Date(0),
+						observed_revision: 2,
+						stop_status: "STOPPED",
+						observation_fresh: true,
+						has_wallet_connection: true,
+						...patch,
+					},
+				]);
 			expect(
-				(
-					await createAlgorithmApplyHandler(policy, environment)(
-						{ execute } as never,
-						input,
-						context,
-					)
-				).status,
-			).toBe(expected);
+				await createAlgorithmApplyHandler("production")(
+					{ execute } as never,
+					enableInput,
+					context,
+				),
+			).toMatchObject({ status: "conflict", code: expectedCode });
 		}
-	});
-	it("refuses a reused key with a different payload", async () => {
-		const { algorithmApplyHandler } = await import(
-			"@/features/capability-plane/algorithm-control-handler"
-		);
-		const execute = vi
-			.fn()
-			.mockResolvedValueOnce([
-				{ environment: "candidate-a", revision: 2, desired_enabled: 0 },
-			])
-			.mockResolvedValueOnce([
-				{
-					request: { ...input, action: "disable" },
-					result: { revision: 2, status: "accepted" },
-				},
-			]);
-		expect(
-			(await algorithmApplyHandler({ execute } as never, input, context))
-				.status,
-		).toBe("conflict");
-		expect(execute).toHaveBeenCalledTimes(2);
-	});
-	it("allows an approved candidate only after the saved-policy and stop proof check", async () => {
-		const { createAlgorithmApplyHandler } = await import(
-			"@/features/capability-plane/algorithm-control-handler"
-		);
-		const handler = createAlgorithmApplyHandler({
-			accountId: "account",
-			config: {},
-			riskStart: new Date(0),
-		});
-		const execute = vi
-			.fn()
-			.mockResolvedValueOnce([
-				{ environment: "candidate-a", revision: 2, desired_enabled: 0 },
-			])
-			.mockResolvedValueOnce([])
-			.mockResolvedValueOnce([{ approved: true }])
-			.mockResolvedValue([]);
-		expect(await handler({ execute } as never, input, context)).toEqual({
-			status: "ok",
-			data: { revision: 3, status: "accepted" },
-		});
-		expect(execute).toHaveBeenCalledTimes(5);
-		const denied = vi
-			.fn()
-			.mockResolvedValueOnce([
-				{ environment: "candidate-a", revision: 2, desired_enabled: 0 },
-			])
-			.mockResolvedValueOnce([])
-			.mockResolvedValueOnce([{ approved: false }]);
-		expect(
-			(await handler({ execute: denied } as never, input, context)).status,
-		).toBe("conflict");
-		expect(denied).toHaveBeenCalledTimes(3);
 	});
 });
 
@@ -576,6 +690,197 @@ describe("maker recovery", () => {
 			}),
 		).toBe(false);
 	});
+	it("persists final_order_observation on canceled terminal reads", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const updateStatus = vi.fn();
+		const ledger = {
+			listMakerRecoveryPage: vi
+				.fn()
+				.mockResolvedValue([
+					{ client_order_id: "c1", order_id: "venue-c1", mode: "live" },
+				]),
+			recordMakerCancelAck: vi.fn(),
+			updateStatus,
+		} as never;
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn(async () => ({ status: "canceled" as const })),
+				read: vi.fn(async () => ({
+					found: {
+						order_id: "venue-c1",
+						status: "canceled" as const,
+						filled_size_usdc: 0,
+						attributes: { sizeMatched: "0" },
+					},
+				})) as never,
+			}),
+		).toBe(true);
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "venue-c1",
+				status: "canceled",
+				final_order_observation: expect.objectContaining({
+					source: "venue_get_order",
+					order_id: "venue-c1",
+					status: "canceled",
+					filled_size_usdc: 0,
+					fill_evidence: "explicit_zero_size_matched",
+				}),
+			}),
+		);
+	});
+	it("resolves matched orders missing associate_trades via trade history once absent from open orders", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const cond = `0x${"a".repeat(64)}`;
+		const updateStatus = vi.fn();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn().mockResolvedValue([
+				{
+					client_order_id: "c2",
+					order_id: "venue-c2",
+					mode: "live",
+					created_at: new Date("2026-12-14T00:00:00Z"),
+					updated_at: new Date("2026-12-14T00:00:00Z"),
+					attributes: { condition_id: cond },
+				},
+			]),
+			updateStatus,
+		} as never;
+		const pendingErr = Object.assign(new Error("has no associated trades"), {
+			name: "FillAccountingPendingError",
+			code: "fill_accounting_pending",
+		});
+		const readTrades = vi.fn().mockResolvedValue({
+			orderId: "venue-c2",
+			filledShares: 5,
+			filledUsdc: 3.5,
+			fillPrice: 0.7,
+			tradeIds: ["t1"],
+		});
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn(async () => ({
+					status: "not_canceled" as const,
+					reason: "already matched",
+				})),
+				read: vi.fn().mockRejectedValue(pendingErr),
+				listOpenOrders: vi.fn(async () => []),
+				readTrades,
+			}),
+		).toBe(true);
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				client_order_id: "c2",
+				order_id: "venue-c2",
+				status: "filled",
+				filled_size_usdc: 3.5,
+				fill_price: 0.7,
+				total_shares: 5,
+				realized_fill_source: "clob_associated_trades",
+			}),
+		);
+
+		updateStatus.mockClear();
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn(async () => ({
+					status: "not_canceled" as const,
+					reason: "already matched",
+				})),
+				read: vi.fn().mockRejectedValue(pendingErr),
+				listOpenOrders: vi.fn(async () => []),
+				readTrades: vi.fn().mockResolvedValue({
+					orderId: "venue-c2",
+					filledShares: 0,
+					filledUsdc: 0,
+					fillPrice: null,
+					tradeIds: [],
+				}),
+			}),
+		).toBe(false);
+		expect(updateStatus).not.toHaveBeenCalled();
+	});
+	it("resolves not_found orders using tradeHistoryZeroObservation only when not open", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const cond = `0x${"b".repeat(64)}`;
+		const updateStatus = vi.fn();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn().mockResolvedValue([
+				{
+					client_order_id: "c3",
+					order_id: "venue-c3",
+					mode: "live",
+					created_at: new Date("2026-12-14T00:00:00Z"),
+					updated_at: new Date("2026-12-14T00:00:00Z"),
+					attributes: { condition_id: cond },
+				},
+			]),
+			recordMakerCancelAck: vi.fn(),
+			updateStatus,
+		} as never;
+		const readTrades = vi.fn().mockResolvedValue({
+			orderId: "venue-c3",
+			filledShares: 0,
+			filledUsdc: 0,
+			fillPrice: null,
+			tradeIds: [],
+		});
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn(async () => ({ status: "canceled" as const })),
+				read: vi.fn(async () => ({ status: "not_found" as const })),
+				listOpenOrders: vi.fn(async () => [{ orderId: "venue-c3" }]),
+				readTrades,
+			}),
+		).toBe(true);
+		expect(updateStatus).not.toHaveBeenCalled();
+
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn(async () => ({ status: "canceled" as const })),
+				read: vi.fn(async () => ({ status: "not_found" as const })),
+				listOpenOrders: vi.fn(async () => []),
+				readTrades,
+			}),
+		).toBe(true);
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "venue-c3",
+				status: "canceled",
+				filled_size_usdc: 0,
+				final_order_observation: expect.objectContaining({
+					source: "venue_trade_history",
+					fill_evidence: "clob_order_trades_zero",
+				}),
+			}),
+		);
+	});
 });
 
 describe("leader maker control runtime", () => {
@@ -590,6 +895,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
 			revision: 2,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		const observations: { observedRevision: number; stopStatus: string }[] = [];
@@ -597,7 +904,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => true,
 			emit: vi.fn(),
 			store: {
@@ -645,6 +951,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
 			revision: 2,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		const setObservation = vi
@@ -655,7 +963,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => leader,
 			emit: vi.fn(),
 			store: { listMakerControls: vi.fn(async () => [row]), setObservation },
@@ -683,7 +990,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [],
 			current: () => true,
 			emit,
 			store: {
@@ -722,6 +1028,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: false,
 			revision: 2,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		let release!: () => void;
@@ -733,7 +1041,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => true,
 			emit: vi.fn(),
 			store: {
@@ -791,6 +1098,8 @@ describe("leader maker control runtime", () => {
 				algorithmId: "poly.market-maker.two-sided",
 				desiredEnabled: true,
 				revision: 1,
+				config: VALID_POLICY,
+				riskStart: new Date(0),
 				updatedAt: new Date(),
 			};
 			let leader = true;
@@ -825,7 +1134,6 @@ describe("leader maker control runtime", () => {
 				environment: "candidate-a",
 				leaderEpoch: 2,
 				buildSha: "sha",
-				lanes: [{ billingAccountId: "acct", venue: "live" }],
 				current: () => leader,
 				emit: vi.fn(),
 				store: {
@@ -887,6 +1195,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
 			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		const observations: string[] = [];
@@ -909,7 +1219,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => true,
 			emit: vi.fn(),
 			store: {
@@ -951,6 +1260,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: false,
 			revision: 2,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		let orderId: string | null = null;
@@ -972,7 +1283,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => true,
 			emit: vi.fn(),
 			store: {
@@ -982,9 +1292,11 @@ describe("leader maker control runtime", () => {
 				}),
 			},
 			ledger: {
-				listMakerRecoveryPage: vi.fn(async () => [
-					{ client_order_id: "late", order_id: orderId },
-				]),
+				listMakerRecoveryPage: vi.fn(async (opts: { mode: string }) =>
+					opts.mode === "live"
+						? [{ client_order_id: "late", order_id: orderId }]
+						: [],
+				),
 				updateStatus: vi.fn(),
 			} as never,
 			executor: async () => executor as never,
@@ -1012,6 +1324,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
 			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		const listMakerControls = vi
@@ -1032,7 +1346,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => true,
 			emit: vi.fn(),
 			store: { listMakerControls, setObservation: vi.fn() },
@@ -1062,6 +1375,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
 			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		let leader = true;
@@ -1084,7 +1399,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => leader,
 			emit: vi.fn(),
 			store: {
@@ -1116,6 +1430,8 @@ describe("leader maker control runtime", () => {
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: false,
 			revision: 4,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
 		let leader = true;
@@ -1141,7 +1457,6 @@ describe("leader maker control runtime", () => {
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			lanes: [{ billingAccountId: "acct", venue: "live" }],
 			current: () => leader,
 			emit: vi.fn(),
 			store: { listMakerControls, setObservation },
@@ -1290,11 +1605,11 @@ describe("maker observation availability", () => {
 		const { algorithmInventoryHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
-		const result = await algorithmInventoryHandler({} as never, "candidate-a", {
-			known: true,
-			makerPolicies: [],
-			lateSettleAccount: null,
-		})({ execute: vi.fn(async () => []) } as never, {}, "acct");
+		const result = await algorithmInventoryHandler({} as never, "candidate-a")(
+			{ execute: vi.fn(async () => []) } as never,
+			{},
+			"acct",
+		);
 		expect(result.algorithms).toEqual([
 			expect.objectContaining({
 				assignmentId: "copy:target",
@@ -1319,8 +1634,8 @@ describe("maker observation availability", () => {
 				algorithm_id: "poly.market-maker.two-sided",
 				desired_enabled: desired,
 				revision: 4,
-				config: {},
-				policy_valid: true,
+				config: VALID_POLICY,
+				risk_start: new Date(0),
 				observed_revision: 4,
 				leader_epoch: 7,
 				build_sha: "sha",
@@ -1330,13 +1645,6 @@ describe("maker observation availability", () => {
 			const result = await algorithmInventoryHandler(
 				{} as never,
 				"candidate-a",
-				{
-					known: true,
-					makerPolicies: [
-						{ accountId: "acct", config: {}, riskStart: new Date(0) },
-					],
-					lateSettleAccount: null,
-				},
 			)({ execute: vi.fn(async () => [row]) } as never, {}, "acct");
 			expect(result.algorithms[0]?.observation?.availabilityReason).toBe(
 				reason,
@@ -1373,8 +1681,8 @@ describe("maker observation availability", () => {
 				algorithm_id: "poly.market-maker.two-sided",
 				desired_enabled: 0,
 				revision: 4,
-				config: {},
-				policy_valid: true,
+				config: VALID_POLICY,
+				risk_start: new Date(0),
 				observed_revision: reason === "revision_mismatch" ? 3 : 4,
 				leader_epoch: reason === "missing" ? null : 7,
 				build_sha: "sha",
@@ -1384,18 +1692,14 @@ describe("maker observation availability", () => {
 			const result = await algorithmInventoryHandler(
 				{} as never,
 				"candidate-a",
-				{
-					known: true,
-					makerPolicies: [
-						{ accountId: "acct", config: {}, riskStart: new Date(0) },
-					],
-					lateSettleAccount: null,
-				},
 			)({ execute: vi.fn(async () => [row]) } as never, {}, "acct");
 			const maker = result.algorithms[0];
 			expect(maker?.stopStatus).toBe(
 				reason === null ? "confirmed" : "unavailable",
 			);
+			expect(maker?.configStatus).toBe("available");
+			expect(maker?.effectiveConfig).toEqual(VALID_POLICY);
+			expect(maker?.riskStartMs).toBe(0);
 			expect(maker?.observation).toEqual({
 				observedRevision: row.observed_revision,
 				leaderEpoch: row.leader_epoch,
@@ -1407,6 +1711,109 @@ describe("maker observation availability", () => {
 			});
 		},
 	);
+});
+
+describe("orphan 27a13983 recovery and boot failure handling", () => {
+	it("sweeps unresolved orphan maker rows with no control row and skips executor when empty", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const cancelOrderWithOutcome = vi.fn(async () => ({
+			status: "canceled" as const,
+		}));
+		const getOrder = vi.fn(async (id: string) => ({
+			found: {
+				order_id: id,
+				status: "canceled" as const,
+				filled_size_usdc: 0,
+			},
+		}));
+		const executorFn = vi.fn(async () => ({
+			placeIntent: vi.fn(),
+			cancelOrderWithOutcome,
+			getOrder,
+		}));
+		const setObservation = vi.fn();
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => []),
+				setObservation,
+			},
+			ledger: {
+				listUnresolvedMakerAccounts: vi.fn(async () => [
+					{ billingAccountId: "legacy-acct", mode: "live" },
+				]),
+				listMakerRecoveryPage: vi
+					.fn()
+					.mockResolvedValueOnce([
+						{ client_order_id: "c1", order_id: "venue-1" },
+					])
+					.mockResolvedValueOnce([]),
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			executor: executorFn as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(100);
+			expect(cancelOrderWithOutcome).toHaveBeenCalledWith("venue-1");
+			expect(setObservation).not.toHaveBeenCalled();
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+	it("does not report ENABLED when boot fails and backs off retries", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const setObservation = vi.fn();
+		const boot = vi.fn(async () => undefined);
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [row]),
+				setObservation,
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: vi.fn(),
+		});
+		runtime.setBoot(boot);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(boot).toHaveBeenCalledTimes(1);
+			expect(setObservation).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1_500);
+			expect(boot).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(boot).toHaveBeenCalledTimes(2);
+			expect(setObservation).not.toHaveBeenCalled();
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("maker control timestamp projection", () => {
@@ -1426,6 +1833,8 @@ describe("maker control timestamp projection", () => {
 								algorithm_id: "poly.market-maker.two-sided",
 								desired_enabled: 0,
 								revision: 2,
+								config: VALID_POLICY,
+								risk_start: updatedAt,
 								updated_at: updatedAt,
 							},
 						]),
@@ -1435,7 +1844,7 @@ describe("maker control timestamp projection", () => {
 			);
 			const rows = await createMakerControlStore({
 				$client: client,
-			} as never).listMakerControls("production", ["acct"]);
+			} as never).listMakerControls("production");
 			expect(rows[0]?.updatedAt).toEqual(new Date("2026-12-14T18:15:22.000Z"));
 		},
 	);
@@ -1445,15 +1854,15 @@ describe("maker control timestamp projection", () => {
 		);
 		const client = Object.assign(
 			() =>
-				Object.assign(Promise.resolve([{ updated_at: "invalid" }]), {
-					cancel: vi.fn(),
-				}),
+				Object.assign(
+					Promise.resolve([{ risk_start: "invalid", updated_at: "invalid" }]),
+					{ cancel: vi.fn() },
+				),
 			{ array: vi.fn() },
 		);
 		await expect(
 			createMakerControlStore({ $client: client } as never).listMakerControls(
 				"production",
-				["acct"],
 			),
 		).rejects.toThrow("Invalid maker control timestamp");
 	});
@@ -1482,7 +1891,7 @@ describe("maker control query cancellation", () => {
 			const client = () => Object.assign(query, { cancel });
 			const result = createMakerControlStore({
 				$client: client,
-			} as never).listMakerControls("local", ["acct"]);
+			} as never).listMakerControls("local");
 			await vi.advanceTimersByTimeAsync(499);
 			expect(cancel).not.toHaveBeenCalled();
 			await vi.advanceTimersByTimeAsync(1);
@@ -1521,16 +1930,16 @@ describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 			const account = `maker-control-test-${crypto.randomUUID()}`;
 			await db.$client`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${account}, 'local', 'poly.market-maker.two-sided', 0, 2, '{}'::jsonb, now())`;
 			const store = createMakerControlStore(db);
-			const rows = await store.listMakerControls("local", [account]);
-			expect(rows).toHaveLength(1);
-			expect(rows[0]?.updatedAt).toBeInstanceOf(Date);
-			expect(rows[0]?.desiredEnabled).toBe(false);
+			const rows = await store.listMakerControls("local");
+			expect(rows.some((r) => r.billingAccountId === account)).toBe(true);
+			const row = rows.find((r) => r.billingAccountId === account);
+			expect(row?.updatedAt).toBeInstanceOf(Date);
+			expect(row?.desiredEnabled).toBe(false);
 			const emit = vi.fn();
 			const runtime = startMakerControlRuntime({
 				environment: "local",
 				leaderEpoch: 1,
 				buildSha: "local-timestamp-proof",
-				lanes: [{ billingAccountId: account, venue: "paper" }],
 				current: () => true,
 				emit,
 				store,
@@ -1548,7 +1957,7 @@ describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 						const observations =
 							await db.$client`select observed_revision, stop_status from poly_algorithm_observations where billing_account_id = ${account} and environment = 'local' and algorithm_id = 'poly.market-maker.two-sided' and build_sha = 'local-timestamp-proof'`;
 						expect(observations[0]).toMatchObject({
-							observed_revision: rows[0]?.revision,
+							observed_revision: row?.revision,
 							stop_status: "STOPPED",
 						});
 					},

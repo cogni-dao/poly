@@ -2840,14 +2840,11 @@ function createContainer(): Container {
 			}
 		})();
 	}
-	// task.1791071054 — the market-maker lane (candidate-a; venue per lane): a
-	// slate of quote sessions, one market each, one by default (task.1791071066).
-	// Leader only. Gated like the other writer jobs on a Polygon WSS URL, plus a
-	// lane assignment in code (the paper tenant's billing account and a market
-	// selector), the account resolving to the lane's venue with one active
-	// connection of that kind (its user id comes from that row), a build SHA, the committed planner
-	// digest and the slice-1a book/rules sources. Every await re-checks the
-	// leadership epoch (task.5016) so a lost leader never starts a session.
+	// task.1791071054 / task.1791071091 — DB-driven, default-disabled
+	// market-maker control runtime. Leader only. Starts unconditionally so
+	// disabled accounts and legacy orders can always confirm STOPPED; quoting
+	// requires an enabled, schema-valid poly_algorithm_controls row, an active
+	// account wallet connection, Polygon WSS, and a build SHA.
 		void (async () => {
 			const current = () => epoch === _jobsEpoch;
 			const skip = (lane: string, reason: string) =>
@@ -2861,46 +2858,50 @@ function createContainer(): Container {
 					`market-maker quote session not started — ${reason}`,
 				);
 			try {
-				const quoteJob = await import(
-					"@/bootstrap/jobs/market-maker-quote.job"
-				);
-				if (!current()) return;
-				// task.1791071081 — one resolution per assignment of this environment.
-				const lanes: import("@/features/copy-trade/market-maker-lane/lane").ResolvedMarketMakerLane[] =
-					[];
-				for (const resolved of quoteJob.resolveMarketMakerLane(
-					env.DEPLOY_ENVIRONMENT,
-					undefined,
-					env.POLY_LOCAL_MAKER_ACCOUNT_ID,
-				)) {
-					if (resolved.ok) lanes.push(resolved.lane);
-					else skip(resolved.lane, resolved.reason);
-				}
-				if (lanes.length === 0) return;
-				const [{ startMakerControlRuntime }, { createMakerControlStore }] = await Promise.all([
+				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
+				const deployEnvironment = env.DEPLOY_ENVIRONMENT;
+				const [
+					{ startMakerControlRuntime },
+					{ createMakerControlStore },
+					{ MarketMakerControlPolicySchema },
+				] = await Promise.all([
 					import("@/features/trading/maker-control-runtime"),
 					import("@/features/capability-plane/maker-control-store"),
+					import("@cogni/poly-node-contracts"),
 				]);
-				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
-				const controlStore = createMakerControlStore(serviceDb);
-				for (const lane of lanes) {
-					if (!lane.risk) continue;
-					const parity = await controlStore.seedControl({ billingAccountId: lane.billingAccountId, environment: env.DEPLOY_ENVIRONMENT, algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID, desiredEnabled: env.DEPLOY_ENVIRONMENT === "candidate-a", config: { venue: lane.venue, market: lane.market, config: lane.config, maxMarkets: lane.maxMarkets, risk: lane.risk }, riskStart: new Date(lane.risk.canaryStartMs) });
-					if (!parity) throw new Error("maker_control_seed_mismatch");
-				}
 				if (!current()) return;
-				const controlRuntime = startMakerControlRuntime({ environment: env.DEPLOY_ENVIRONMENT, leaderEpoch: epoch, buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA, lanes, current, emit: (fields, message) => log.info(fields, message), store: controlStore, ledger: orderLedger, executor: (account, venue) => polyTradeExecutorFactory.getPolyTradeExecutorForVenue(account, venue) });
+				const controlStore = createMakerControlStore(serviceDb);
+				const controlRuntime = startMakerControlRuntime({
+					environment: deployEnvironment,
+					leaderEpoch: epoch,
+					buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
+					current,
+					emit: (fields, message) => log.info(fields, message),
+					store: controlStore,
+					ledger: orderLedger,
+					resolveVenue: (account) =>
+						executionVenueResolver(account).catch(() => null),
+					executor: (account, venue) =>
+						polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							account,
+							venue,
+						),
+				});
 				_marketMakerQuoteStops.push(() => controlRuntime.stop());
-				const skipAll = (reason: string) => {
-					for (const lane of lanes) skip(lane.lane, reason);
-				};
 				const polygonWssUrl =
 					env.POLYGON_RPC_WSS_URL ??
 					env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
-				if (!polygonWssUrl) return skipAll("chain_source_disabled");
+				if (!polygonWssUrl) {
+					skip(deployEnvironment, "chain_source_disabled");
+					return;
+				}
 				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
-				if (!revision) return skipAll("implementation_revision_missing");
+				if (!revision) {
+					skip(deployEnvironment, "implementation_revision_missing");
+					return;
+				}
 				const [
+					quoteJob,
 					digest,
 					feedModule,
 					laneModule,
@@ -2909,6 +2910,7 @@ function createContainer(): Container {
 					paperModule,
 					riskModule,
 				] = await Promise.all([
+					import("@/bootstrap/jobs/market-maker-quote.job"),
 					import("@/features/copy-trade/market-maker-planner-digest"),
 					import("@/features/copy-trade/market-maker-lane/facts-feed"),
 					import("@/features/copy-trade/market-maker-lane/lane"),
@@ -2918,20 +2920,42 @@ function createContainer(): Container {
 					import("@/features/copy-trade/market-maker-lane/risk"),
 				]);
 				if (!current()) return;
-				// Each lane boots on its own: one lane's refusal or failure never
-				// blocks another.
 				const bootLane = async (
-					resolvedLane: (typeof lanes)[number],
+					control: import("@/features/trading/maker-control-runtime").MakerRuntimeControl,
 				): Promise<(() => Promise<void>) | undefined> => {
+					const laneLabel = `${deployEnvironment}:r${control.revision}`;
 					let sources: { close(): Promise<void> } | null = null;
 					try {
-						const { billingAccountId, venue: laneVenue } = resolvedLane;
-						const venue = await executionVenueResolver(billingAccountId).catch(
-							() => null,
+						const parsedPolicy = MarketMakerControlPolicySchema.safeParse(
+							control.config,
 						);
+						if (!parsedPolicy.success) {
+							skip(laneLabel, "config_invalid");
+							return;
+						}
+						const policy = parsedPolicy.data;
+						const { billingAccountId } = control;
+						const laneVenue = await executionVenueResolver(
+							billingAccountId,
+						).catch(() => null);
 						if (!current()) return;
-						if (venue !== laneVenue)
-							{ skip(resolvedLane.lane, "assignment_venue_mismatch"); return; }
+						if (!laneVenue) {
+							skip(laneLabel, "assignment_connection_missing");
+							return;
+						}
+						const resolvedLane: import("@/features/copy-trade/market-maker-lane/lane").ResolvedMarketMakerLane =
+							{
+								lane: laneLabel,
+								billingAccountId,
+								venue: laneVenue,
+								market: policy.market,
+								config: policy.config,
+								maxMarkets: policy.maxMarkets,
+								risk: {
+									...policy.risk,
+									canaryStartMs: control.riskStart.getTime(),
+								},
+							};
 						const createdByUserId =
 							await paperModule.createPaperTenantUserResolver({
 								db: serviceDb as unknown as Parameters<
@@ -3052,14 +3076,14 @@ function createContainer(): Container {
 							{
 								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 								phase: "boot_failed",
-								lane: resolvedLane.lane,
+								lane: laneLabel,
 								errorCode: err instanceof Error ? err.name : "unknown",
 							},
 							"market-maker quote session boot failed — continuing without it",
 						);
 					}
 				};
-				controlRuntime.setBoot((lane) => bootLane(lane as (typeof lanes)[number]));
+				controlRuntime.setBoot(bootLane);
 			} catch (err: unknown) {
 				log.error(
 					{

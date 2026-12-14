@@ -8,6 +8,7 @@ export type AccountAlgorithm = {
 	revision: number | null;
 	configStatus: "available" | "unavailable";
 	effectiveConfig: Record<string, unknown> | null;
+	riskStartMs: number | null;
 	stopStatus: "accepted" | "confirming" | "confirmed" | "unavailable" | null;
 	stopObservedAt: string | null;
 	observation: {

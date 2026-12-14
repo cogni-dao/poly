@@ -83,8 +83,6 @@ export const serverSchema = z.object({
 
   // Deployment environment (for observability labels and analytics filtering)
   DEPLOY_ENVIRONMENT: z.string().optional(),
-  // Optional local-only maker binding; validated by the lane resolver.
-  POLY_LOCAL_MAKER_ACCOUNT_ID: z.string().optional(),
 
   // Build SHA for observability (canonical source for /metrics, /readyz, agent.json)
   APP_BUILD_SHA: z.string().optional(),

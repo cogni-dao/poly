@@ -1879,7 +1879,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         return tx.select().from(polyCopyTradeFills).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
         eq(polyCopyTradeFills.mode, opts.mode),
-        eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+        sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+        sql`(${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))`,
         unresolvedOrder,
         ...(opts.after ? [opts.proof ? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}` : opts.afterHasOrderId
           ? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
@@ -1887,6 +1888,30 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       )).orderBy(...(opts.proof ? [polyCopyTradeFills.clientOrderId] : [sql`(${polyCopyTradeFills.orderId} IS NULL)`, polyCopyTradeFills.clientOrderId])).limit(100);
       });
       return rows.map(mapLedgerRow);
+    },
+
+    async listUnresolvedMakerAccounts(): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>> {
+      const rows = await deps.db.transaction(async (tx) => {
+        await tx.execute(sql`set local statement_timeout = '500ms'`);
+        return tx
+          .selectDistinct({
+            billingAccountId: polyCopyTradeFills.billingAccountId,
+            mode: polyCopyTradeFills.mode,
+          })
+          .from(polyCopyTradeFills)
+          .where(
+            and(
+              sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+              inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
+              unresolvedOrder,
+            ),
+          )
+          .limit(100);
+      });
+      return rows.map((row) => ({
+        billingAccountId: row.billingAccountId,
+        mode: row.mode === "paper" ? "paper" : "live",
+      }));
     },
 
     async listOpenOrPending(

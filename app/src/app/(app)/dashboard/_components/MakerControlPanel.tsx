@@ -182,7 +182,6 @@ export function MakerControlPanel({ principalId }: { principalId: string }) {
 										!inventory.data?.billing_account_id ||
 										(!item.desiredEnabled &&
 											(inventory.isStale ||
-												inventory.data.environment !== "candidate-a" ||
 												item.configStatus !== "available" ||
 												item.stopStatus !== "confirmed" ||
 												!observationFresh))
@@ -213,23 +212,20 @@ export function MakerControlPanel({ principalId }: { principalId: string }) {
 									View configuration
 								</summary>
 								<dl className="mt-2 space-y-2">
-									{configurationFields(
-										item.algorithmId === MAKER
-											? item.effectiveConfig.policy &&
-												typeof item.effectiveConfig.policy === "object" &&
-												!Array.isArray(item.effectiveConfig.policy)
-												? (item.effectiveConfig.policy as Record<
-														string,
-														unknown
-													>)
-												: {}
-											: item.effectiveConfig,
-									).map(({ label, value }) => (
-										<div key={label} className="break-words">
-											<dt>{label}</dt>
-											<dd>{value}</dd>
+									{configurationFields(item.effectiveConfig).map(
+										({ label, value }) => (
+											<div key={label} className="break-words">
+												<dt>{label}</dt>
+												<dd>{value}</dd>
+											</div>
+										),
+									)}
+									{item.algorithmId === MAKER && item.riskStartMs !== null && (
+										<div className="break-words">
+											<dt>Risk window starts</dt>
+											<dd>{new Date(item.riskStartMs).toISOString()}</dd>
 										</div>
-									))}
+									)}
 								</dl>
 								{item.algorithmId === MAKER && (
 									<p className="mt-2 text-sm text-muted-foreground">

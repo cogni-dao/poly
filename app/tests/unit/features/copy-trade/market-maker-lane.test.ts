@@ -12,14 +12,14 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { MarketMakerPlannerConfigSchema } from "@cogni/poly-node-contracts";
 import { describe, expect, it } from "vitest";
-
 import { parseGammaMarketGames } from "@/adapters/server/market-data/gamma-live-game";
-import { resolveMarketMakerLane } from "@/bootstrap/jobs/market-maker-quote.job";
 import {
 	bookUpdateFromRead,
 	createClockSkewMeter,
 } from "@/bootstrap/jobs/market-maker-sources";
+import { MarketMakerConfigSchema } from "@/features/copy-trade/algorithm-registry";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerTokenMetadata,
@@ -471,137 +471,25 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
-	it("binds a validated local account to the fixed conservative policy only locally", () => {
-		const account = "11111111-1111-4111-8111-111111111111";
-		expect(resolveMarketMakerLane("local", undefined, account)).toEqual([
-			expect.objectContaining({
-				ok: true,
-				lane: expect.objectContaining({
-					billingAccountId: account,
-					venue: "live",
-					maxMarkets: 1,
-					config: expect.objectContaining({ marketCapUsd: 5, sizeShares: 5 }),
-					risk: {
-						nightLossStopUsd: 5,
-						lossBudgetUsd: 5,
-						maxOpenCostUsd: 5,
-						canaryStartMs: 0,
-					},
-				}),
-			}),
-		]);
-		expect(resolveMarketMakerLane("local", undefined, "bad")).toEqual([
-			{ ok: false, lane: "local", reason: "lane_disabled" },
-		]);
-		expect(resolveMarketMakerLane("preview", undefined, account)).toEqual([
-			{ ok: false, lane: "preview", reason: "lane_disabled" },
-		]);
-		expect(resolveMarketMakerLane("production", undefined, account)).toEqual(
-			resolveMarketMakerLane("production"),
-		);
-		expect(resolveMarketMakerLane("production", undefined, "bad")).toEqual(
-			resolveMarketMakerLane("production"),
-		);
-	});
-	it("resolves candidate-a to the broad canary on the live flagship (ranked universe, 20 USD per market, twenty markets, no paper slots; production on its flagship; the canary limits, the realized-leg cap off) and no paper twin; preview starts nothing", () => {
-		const config = {
+	it("keeps contract MarketMakerPlannerConfigSchema identical to registry MarketMakerConfigSchema", () => {
+		const valid = {
 			...DEFAULT_MARKET_MAKER_CONFIG,
 			marketCapUsd: 20,
 			sizeShares: 5,
 			realizedLegCap: false,
 		};
-		expect(resolveMarketMakerLane("candidate-a")).toEqual([
-			{
-				ok: true,
-				lane: {
-					lane: "candidate-a",
-					billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
-					venue: "live",
-					market: { kind: "ranked_universe", liveSlots: 12, paperSlots: 0 },
-					config,
-					maxMarkets: 20,
-					risk: {
-						nightLossStopUsd: 30,
-						lossBudgetUsd: 100,
-						maxOpenCostUsd: 100,
-						canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
-					},
-				},
-			},
-		]);
-		// story.5039: production quotes on its flagship, top 8, with the canary
-		// limits on a budget clock that starts at production enablement.
-		expect(resolveMarketMakerLane("production")).toEqual([
-			{
-				ok: true,
-				lane: {
-					lane: "production",
-					billingAccountId: "2aa53f4c-65bd-40af-8b53-b41722e39d4f",
-					venue: "live",
-					market: { kind: "ranked_universe", liveSlots: 8, paperSlots: 0 },
-					config,
-					maxMarkets: 20,
-					risk: {
-						nightLossStopUsd: 30,
-						lossBudgetUsd: 100,
-						maxOpenCostUsd: 100,
-						canaryStartMs: Date.parse("2026-12-13T08:00:00Z"),
-					},
-				},
-			},
-		]);
-		expect(resolveMarketMakerLane("preview")).toEqual([
-			{ ok: false, lane: "preview", reason: "lane_disabled" },
-		]);
-		expect(resolveMarketMakerLane(undefined)).toEqual([
-			{ ok: false, lane: "local", reason: "lane_disabled" },
-		]);
-		expect(
-			resolveMarketMakerLane("candidate-a", {
-				"candidate-a": [
-					{
-						billingAccountId: null,
-						venue: "live",
-						market: LANE.market,
-					},
-				],
-			}),
-		).toEqual([{ ok: false, lane: "candidate-a", reason: "assignment_unset" }]);
-		// A second, named assignment resolves to its own lane label.
-		expect(
-			resolveMarketMakerLane("candidate-a", {
-				"candidate-a": [
-					{ billingAccountId: "live-1", venue: "live", market: LANE.market },
-					{
-						name: "paper",
-						billingAccountId: LANE.billingAccountId,
-						venue: "paper",
-						market: LANE.market,
-						maxMarkets: 50,
-					},
-				],
-			}).map((r) => (r.ok ? [r.lane.lane, r.lane.maxMarkets] : r.reason)),
-		).toEqual([
-			["candidate-a", undefined],
-			["candidate-a:paper", 50],
-		]);
-		// The paper path stays available by config.
-		expect(
-			resolveMarketMakerLane("candidate-a", {
-				"candidate-a": [
-					{
-						billingAccountId: LANE.billingAccountId,
-						venue: "paper",
-						market: LANE.market,
-					},
-				],
-			}),
-		).toMatchObject([
-			{
-				ok: true,
-				lane: { venue: "paper", config: DEFAULT_MARKET_MAKER_CONFIG },
-			},
-		]);
+		expect(MarketMakerPlannerConfigSchema.safeParse(valid)).toEqual(
+			MarketMakerConfigSchema.safeParse(valid),
+		);
+		for (const bad of [
+			{ ...valid, levels: 2 },
+			{ ...valid, pairSum: 2 },
+			{ ...valid, marketCapUsd: 0 },
+			{ ...valid, extra: 1 },
+		]) {
+			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
+			expect(MarketMakerConfigSchema.safeParse(bad).success).toBe(false);
+		}
 	});
 
 	function startLane(nowRef: { ms: number }, current: { value: boolean }) {

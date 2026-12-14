@@ -6,21 +6,25 @@ import type {
 	GetOrderResult,
 	OrderIntent,
 	OrderReceipt,
+	OrderTradeFills,
+	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { createMakerControlFence } from "./maker-control";
 import { recoverMakerOrders } from "./maker-stop-recovery";
 import type { LedgerMode, OrderLedger } from "./order-ledger.types";
 
-type Control = {
+export type MakerRuntimeControl = {
 	billingAccountId: string;
 	environment: string;
 	algorithmId: string;
 	desiredEnabled: boolean;
 	revision: number;
+	config: unknown;
+	riskStart: Date;
 	updatedAt: Date;
 };
-type Lane = { billingAccountId: string; venue: LedgerMode };
+
 function readFailureClass(error: unknown): string {
 	const code =
 		typeof error === "object" && error !== null && "code" in error
@@ -38,6 +42,7 @@ function readFailureClass(error: unknown): string {
 		return "connection";
 	return "other";
 }
+
 type Executor = {
 	placeIntent(
 		intent: OrderIntent,
@@ -45,23 +50,31 @@ type Executor = {
 	): Promise<OrderReceipt>;
 	cancelOrderWithOutcome(id: string): Promise<CancelOrderOutcome>;
 	getOrder(id: string): Promise<GetOrderResult>;
+	listOpenOrders?: () => Promise<Array<{ orderId: string }>>;
+	getOrderFillsFromTrades?: (
+		orderId: string,
+		query: OrderTradeFillsQuery,
+	) => Promise<OrderTradeFills>;
 };
 
-/** Leader-only control loop; all admission and observation decisions fail closed. */
+const ORPHAN_SWEEP_INTERVAL_MS = 60_000;
+const BOOT_BACKOFF_MAX_MS = 60_000;
+
+/** Leader-only control loop; default disabled, all admission and observation decisions fail closed. */
 export function startMakerControlRuntime(deps: {
 	environment: string;
 	leaderEpoch: number;
 	buildSha: string | undefined;
-	lanes: readonly Lane[];
 	current(): boolean;
 	emit(fields: Record<string, unknown>, message: string): void;
 	store: {
-		listMakerControls(
-			environment: string,
-			accounts: readonly string[],
-		): Promise<Control[]>;
+		listMakerControls(environment: string): Promise<MakerRuntimeControl[]>;
 		setObservation(
-			key: Control,
+			key: {
+				billingAccountId: string;
+				environment: string;
+				algorithmId: string;
+			},
 			value: {
 				observedRevision: number;
 				leaderEpoch: number;
@@ -72,10 +85,14 @@ export function startMakerControlRuntime(deps: {
 		): Promise<void>;
 	};
 	ledger: OrderLedger;
+	resolveVenue?: (account: string) => Promise<LedgerMode | null>;
 	executor(account: string, venue: LedgerMode): Promise<Executor>;
 }) {
 	const observe = (
-		row: Control,
+		row: Pick<
+			MakerRuntimeControl,
+			"billingAccountId" | "environment" | "algorithmId"
+		>,
 		value: {
 			observedRevision: number;
 			stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
@@ -83,25 +100,144 @@ export function startMakerControlRuntime(deps: {
 		},
 	) =>
 		deps.buildSha
-			? deps.store.setObservation(row, {
-					...value,
-					leaderEpoch: deps.leaderEpoch,
-					buildSha: deps.buildSha,
-				})
+			? deps.store.setObservation(
+					{
+						billingAccountId: row.billingAccountId,
+						environment: row.environment,
+						algorithmId: row.algorithmId,
+					},
+					{
+						...value,
+						leaderEpoch: deps.leaderEpoch,
+						buildSha: deps.buildSha,
+					},
+				)
 			: Promise.resolve();
 	const fence = createMakerControlFence();
-	const stops = new Map<string, () => Promise<void>>();
+	const stops = new Map<
+		string,
+		{ revision: number; stop: () => Promise<void> }
+	>();
 	const busy = new Set<string>();
 	const recovering = new Map<string, number>();
+	const orphanRecovering = new Set<string>();
 	const acknowledging = new Set<string>();
 	const inflight = new Map<string, number>();
 	// Recovery belongs to this leader instance and the exact durable revision.
 	const admitted = new Map<string, number>();
+	const controlsByAccount = new Map<string, MakerRuntimeControl>();
+	const bootBackoff = new Map<
+		string,
+		{ revision: number; failures: number; retryAt: number }
+	>();
 	const enabledObservations = new Map<
 		string,
 		{ revision: number; at: number; pending: boolean }
 	>();
-	const acknowledgeEnabled = (row: Control) => {
+
+	const lazyExecutor = (account: string, mode: LedgerMode) => {
+		let pending: Promise<Executor> | null = null;
+		return () => {
+			pending ??= deps.executor(account, mode);
+			return pending;
+		};
+	};
+
+	const recoverAccountModes = async (opts: {
+		account: string;
+		modes: readonly LedgerMode[];
+		scanMap: Map<
+			LedgerMode,
+			{
+				after?: string;
+				afterHasOrderId?: boolean;
+				proof?: boolean;
+				needsProof?: boolean;
+				complete: boolean;
+			}
+		>;
+		stillCurrent: () => boolean;
+		emitContext: Record<string, unknown>;
+	}): Promise<boolean> => {
+		let allComplete = true;
+		for (const mode of opts.modes) {
+			if (!opts.stillCurrent()) return false;
+			let scan = opts.scanMap.get(mode);
+			if (!scan) {
+				scan = { complete: true };
+				opts.scanMap.set(mode, scan);
+			}
+			const getExecutor = lazyExecutor(opts.account, mode);
+			const complete = await recoverMakerOrders({
+				ledger: deps.ledger,
+				scan,
+				billingAccountId: opts.account,
+				mode,
+				cancel: async (id) => {
+					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
+					const executor = await getExecutor();
+					const result = await executor.cancelOrderWithOutcome(id);
+					deps.emit(
+						{
+							event: EVENT_NAMES.POLY_MAKER_CONTROL_CANCEL,
+							billing_account_id: opts.account,
+							mode,
+							order_id: id,
+							observed_at: new Date().toISOString(),
+							...opts.emitContext,
+						},
+						"maker cancellation answered",
+					);
+					return result;
+				},
+				read: async (id) => {
+					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
+					const executor = await getExecutor();
+					return executor.getOrder(id);
+				},
+				...(mode === "live"
+					? {
+							listOpenOrders: async () => {
+								if (!opts.stillCurrent()) {
+									throw new Error("maker_stop_superseded");
+								}
+								const executor = await getExecutor();
+								if (!executor.listOpenOrders) {
+									throw new Error("open_orders_unavailable");
+								}
+								return executor.listOpenOrders();
+							},
+							readTrades: async (id, query) => {
+								if (!opts.stillCurrent()) {
+									throw new Error("maker_stop_superseded");
+								}
+								const executor = await getExecutor();
+								if (!executor.getOrderFillsFromTrades) {
+									throw new Error("order_trades_unavailable");
+								}
+								return executor.getOrderFillsFromTrades(id, query);
+							},
+						}
+					: {}),
+				report: (fields) =>
+					deps.emit(
+						{
+							event: EVENT_NAMES.POLY_MAKER_CONTROL,
+							billing_account_id: opts.account,
+							mode,
+							observed_at: new Date().toISOString(),
+							...opts.emitContext,
+							...fields,
+						},
+						"maker recovery observation",
+					),
+			});
+			if (!complete) allComplete = false;
+		}
+		return allComplete;
+	};
+
+	const acknowledgeEnabled = (row: MakerRuntimeControl) => {
 		const account = row.billingAccountId;
 		if (
 			!active() ||
@@ -109,6 +245,7 @@ export function startMakerControlRuntime(deps: {
 			!fence.allows(account, row.revision)
 		)
 			return;
+		if (boot && stops.get(account)?.revision !== row.revision) return;
 		let state = enabledObservations.get(account);
 		if (!state || state.revision !== row.revision) {
 			state = {
@@ -146,6 +283,7 @@ export function startMakerControlRuntime(deps: {
 				snapshot.pending = false;
 			});
 	};
+
 	const started = new Map<
 		string,
 		{
@@ -153,31 +291,47 @@ export function startMakerControlRuntime(deps: {
 			at: number;
 			observedAt: number;
 			status?: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
-			scan: { after?: string; complete: boolean };
+			scans: Map<LedgerMode, { after?: string; complete: boolean }>;
 		}
 	>();
 	let boot:
-		| ((lane: Lane) => Promise<(() => Promise<void>) | undefined>)
+		| ((
+				control: MakerRuntimeControl,
+		  ) => Promise<(() => Promise<void>) | undefined>)
 		| undefined;
 	let reading = false;
+	let orphanSweeping = false;
+	let lastOrphanSweepAt = Number.NEGATIVE_INFINITY;
 	let closed = false;
 	const active = () => !closed && deps.current();
+
 	const reconcile = () => {
-		for (const lane of deps.lanes) {
-			const account = lane.billingAccountId;
+		const accounts = new Set<string>([
+			...controlsByAccount.keys(),
+			...stops.keys(),
+		]);
+		for (const account of accounts) {
+			const row = controlsByAccount.get(account);
 			const rev = fence.revision(account);
 			const permitted =
-				active() && rev !== undefined && fence.allows(account, rev);
+				active() &&
+				row?.desiredEnabled &&
+				rev !== undefined &&
+				rev === row.revision &&
+				fence.allows(account, rev);
 			if (!permitted && admitted.has(account)) {
 				admitted.delete(account);
 				started.delete(account);
 			}
 			const enabled = permitted && admitted.get(account) === rev;
-			const stop = stops.get(account);
-			if (!enabled && stop && !busy.has(account)) {
+			const running = stops.get(account);
+			const revisionChanged =
+				running !== undefined && row !== undefined && running.revision !== rev;
+			if ((!enabled || revisionChanged) && running && !busy.has(account)) {
 				stops.delete(account);
 				busy.add(account);
-				void stop()
+				void running
+					.stop()
 					.catch(() => {
 						deps.emit(
 							{
@@ -189,40 +343,134 @@ export function startMakerControlRuntime(deps: {
 						);
 					})
 					.finally(() => busy.delete(account));
-			} else if (enabled && !stop && !busy.has(account) && boot) {
+			} else if (enabled && !running && !busy.has(account) && boot && row) {
+				const backoff = bootBackoff.get(account);
+				if (
+					backoff &&
+					backoff.revision === row.revision &&
+					performance.now() < backoff.retryAt
+				)
+					continue;
 				busy.add(account);
-				void boot(lane)
+				void boot(row)
 					.then(async (handle) => {
-						if (!handle) return;
-						if (!active() || !fence.allows(account, rev)) await handle();
-						else stops.set(account, handle);
+						if (!handle) {
+							const failures =
+								backoff?.revision === row.revision ? backoff.failures + 1 : 1;
+							const delayMs = Math.min(
+								BOOT_BACKOFF_MAX_MS,
+								2_000 * 2 ** (failures - 1),
+							);
+							bootBackoff.set(account, {
+								revision: row.revision,
+								failures,
+								retryAt: performance.now() + delayMs,
+							});
+							return;
+						}
+						bootBackoff.delete(account);
+						if (
+							!active() ||
+							!fence.allows(account, row.revision) ||
+							controlsByAccount.get(account)?.revision !== row.revision
+						) {
+							await handle();
+						} else {
+							stops.set(account, { revision: row.revision, stop: handle });
+							acknowledgeEnabled(row);
+						}
 					})
-					.catch(() => {})
+					.catch(() => {
+						const failures =
+							backoff?.revision === row.revision ? backoff.failures + 1 : 1;
+						const delayMs = Math.min(
+							BOOT_BACKOFF_MAX_MS,
+							2_000 * 2 ** (failures - 1),
+						);
+						bootBackoff.set(account, {
+							revision: row.revision,
+							failures,
+							retryAt: performance.now() + delayMs,
+						});
+					})
 					.finally(() => busy.delete(account));
 			}
 		}
 	};
+
+	const sweepOrphans = () => {
+		if (
+			orphanSweeping ||
+			!active() ||
+			!deps.ledger.listUnresolvedMakerAccounts ||
+			performance.now() - lastOrphanSweepAt < ORPHAN_SWEEP_INTERVAL_MS
+		)
+			return;
+		orphanSweeping = true;
+		lastOrphanSweepAt = performance.now();
+		void deps.ledger
+			.listUnresolvedMakerAccounts()
+			.then(async (accounts) => {
+				for (const item of accounts) {
+					if (!active()) break;
+					const control = controlsByAccount.get(item.billingAccountId);
+					if (control) continue;
+					const key = `${item.billingAccountId}:${item.mode}`;
+					if (orphanRecovering.has(key)) continue;
+					orphanRecovering.add(key);
+					const scanMap = new Map<
+						LedgerMode,
+						{ after?: string; complete: boolean }
+					>();
+					void recoverAccountModes({
+						account: item.billingAccountId,
+						modes: [item.mode],
+						scanMap,
+						stillCurrent: () =>
+							active() && !controlsByAccount.has(item.billingAccountId),
+						emitContext: { phase: "orphan_recovery" },
+					})
+						.catch(() => {
+							deps.emit(
+								{
+									event: EVENT_NAMES.POLY_MAKER_CONTROL,
+									billing_account_id: item.billingAccountId,
+									mode: item.mode,
+									phase: "orphan_recovery_failed",
+								},
+								"maker orphan recovery failed",
+							);
+						})
+						.finally(() => orphanRecovering.delete(key));
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				orphanSweeping = false;
+			});
+	};
+
 	const poll = () => {
 		reconcile();
 		if (reading || !active()) return;
 		reading = true;
 		const readStarted = performance.now();
 		void deps.store
-			.listMakerControls(
-				deps.environment,
-				deps.lanes.map((lane) => lane.billingAccountId),
-			)
+			.listMakerControls(deps.environment)
 			.then((rows) => {
 				if (!active() || performance.now() - readStarted > 500) return;
+				controlsByAccount.clear();
 				fence.clear();
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
+					controlsByAccount.set(row.billingAccountId, row);
 					fence.update(row.billingAccountId, {
 						enabled: row.desiredEnabled,
 						revision: row.revision,
 					});
 				}
 				reconcile();
+				sweepOrphans();
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
@@ -231,10 +479,6 @@ export function startMakerControlRuntime(deps: {
 						continue;
 					}
 					admitted.delete(account);
-					const lane = deps.lanes.find(
-						(candidate) => candidate.billingAccountId === account,
-					);
-					if (!lane) continue;
 					let state = started.get(account);
 					if (!state || state.revision !== row.revision) {
 						state = {
@@ -243,7 +487,7 @@ export function startMakerControlRuntime(deps: {
 								performance.now() -
 								Math.max(0, Date.now() - row.updatedAt.getTime()),
 							observedAt: 0,
-							scan: { complete: true },
+							scans: new Map(),
 						};
 						started.set(account, state);
 					}
@@ -314,43 +558,21 @@ export function startMakerControlRuntime(deps: {
 							!busy.has(account) &&
 							!stops.has(account) &&
 							(inflight.get(account) ?? 0) === 0;
-						if (!quietAtStart) snapshot.scan = { complete: true };
-						const executor = await deps.executor(account, lane.venue);
-						const complete = await recoverMakerOrders({
-							ledger: deps.ledger,
-							scan: snapshot.scan,
-							billingAccountId: account,
-							mode: lane.venue,
-							cancel: async (id) => {
-								if (!stillCurrent()) throw new Error("maker_stop_superseded");
-								const result = await executor.cancelOrderWithOutcome(id);
-								deps.emit(
-									{
-										event: EVENT_NAMES.POLY_MAKER_CONTROL_CANCEL,
-										billing_account_id: account,
-										revision: row.revision,
-										order_id: id,
-										observed_at: new Date().toISOString(),
-									},
-									"maker cancellation answered",
-								);
-								return result;
-							},
-							read: (id) =>
-								stillCurrent()
-									? executor.getOrder(id)
-									: Promise.reject(new Error("maker_stop_superseded")),
-							report: (fields) =>
-								deps.emit(
-									{
-										event: EVENT_NAMES.POLY_MAKER_CONTROL,
-										billing_account_id: account,
-										revision: row.revision,
-										observed_at: new Date().toISOString(),
-										...fields,
-									},
-									"maker recovery observation",
-								),
+						if (!quietAtStart) snapshot.scans.clear();
+						const resolvedVenue = deps.resolveVenue
+							? await deps.resolveVenue(account).catch(() => null)
+							: null;
+						const modes: readonly LedgerMode[] = row.desiredEnabled
+							? resolvedVenue
+								? [resolvedVenue]
+								: ["live"]
+							: ["live", "paper"];
+						const complete = await recoverAccountModes({
+							account,
+							modes,
+							scanMap: snapshot.scans,
+							stillCurrent,
+							emitContext: { revision: row.revision },
 						});
 						if (!stillCurrent()) return;
 						if (
@@ -359,7 +581,7 @@ export function startMakerControlRuntime(deps: {
 							stops.has(account) ||
 							(inflight.get(account) ?? 0) !== 0
 						)
-							snapshot.scan = { complete: true };
+							snapshot.scans.clear();
 						const confirmed =
 							quietAtStart &&
 							complete &&
@@ -487,7 +709,7 @@ export function startMakerControlRuntime(deps: {
 			clearInterval(timer);
 			fence.clear();
 			await Promise.all(
-				[...stops.values()].map((stop) => stop().catch(() => {})),
+				[...stops.values()].map((entry) => entry.stop().catch(() => {})),
 			);
 			stops.clear();
 		},
