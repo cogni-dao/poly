@@ -203,7 +203,7 @@ export function MirrorAttemptsCard(): ReactElement {
 							: "No algorithm activity available."}
           </p>
         ) : (
-          <Table>
+          <Table className="table-fixed md:table-auto">
             <TableHeader>
               <TableRow>
 								<TableHead className="hidden md:table-cell">When</TableHead>
@@ -227,7 +227,7 @@ export function MirrorAttemptsCard(): ReactElement {
                       {formatAttemptTime(r.decided_at)}
                     </time>
                   </TableCell>
-                  <TableCell className="max-w-[18rem] truncate text-sm">
+                  <TableCell className="break-all text-sm md:max-w-[18rem] md:truncate">
                     {attemptMarketLabel(r)}
                   </TableCell>
 									<TableCell className="hidden max-w-[16rem] truncate text-xs md:table-cell">
@@ -241,7 +241,7 @@ export function MirrorAttemptsCard(): ReactElement {
                   </TableCell>
                   <TableCell
                     className={cn(
-                      "text-sm",
+                      "break-all text-sm md:break-normal",
                       r.decision.outcome === "placed"
                         ? statusTone("filled")
                         : r.decision.outcome === "error"
@@ -252,7 +252,7 @@ export function MirrorAttemptsCard(): ReactElement {
                     {r.decision.outcome}
                     {r.decision.reason ? ` · ${r.decision.reason}` : ""}
                   </TableCell>
-                  <TableCell className="max-w-[22rem] text-muted-foreground text-xs">
+                  <TableCell className="break-all text-muted-foreground text-xs md:max-w-[22rem] md:break-normal">
                     {executionLabel(r)}
                   </TableCell>
                 </TableRow>
