@@ -15,6 +15,32 @@ import {
 
 const MAKER = "poly.market-maker.two-sided";
 
+function configurationFields(
+	value: Record<string, unknown>,
+	path: string[] = [],
+): Array<{ label: string; value: string }> {
+	return Object.entries(value).flatMap(([key, entry]) => {
+		const next = [
+			...path,
+			key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/_/g, " "),
+		];
+		if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+			return configurationFields(entry as Record<string, unknown>, next);
+		}
+		return [
+			{
+				label: next.join(" / "),
+				value:
+					entry == null
+						? "Unavailable"
+						: Array.isArray(entry)
+							? JSON.stringify(entry)
+							: String(entry),
+			},
+		];
+	});
+}
+
 export function MakerControlPanel() {
 	const queryClient = useQueryClient();
 	const [stopRequestedAt, setStopRequestedAt] = useState<number | null>(null);
@@ -140,29 +166,25 @@ export function MakerControlPanel() {
 						</div>
 						{item.effectiveConfig && (
 							<details>
-								<summary className="cursor-pointer text-sm">
+								<summary className="min-h-6 cursor-pointer text-sm">
 									View configuration
 								</summary>
 								<dl className="mt-2 space-y-2">
-									{Object.entries(item.effectiveConfig).map(([key, value]) => (
-										<div key={key} className="break-words">
-											<dt>
-												{key
-													.replace(/([a-z])([A-Z])/g, "$1 $2")
-													.replace(/_/g, " ")}
-											</dt>
-											<dd>
-												{value == null
-													? "Unavailable"
-													: typeof value === "object"
-														? Object.entries(value)
-																.map(
-																	([name, entry]) =>
-																		`${name}: ${String(entry)}`,
-																)
-																.join(", ")
-														: String(value)}
-											</dd>
+									{configurationFields(
+										item.algorithmId === MAKER
+											? item.effectiveConfig.policy &&
+												typeof item.effectiveConfig.policy === "object" &&
+												!Array.isArray(item.effectiveConfig.policy)
+												? (item.effectiveConfig.policy as Record<
+														string,
+														unknown
+													>)
+												: {}
+											: item.effectiveConfig,
+									).map(({ label, value }) => (
+										<div key={label} className="break-words">
+											<dt>{label}</dt>
+											<dd>{value}</dd>
 										</div>
 									))}
 								</dl>
