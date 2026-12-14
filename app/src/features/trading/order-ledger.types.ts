@@ -863,7 +863,7 @@ export interface OrderLedger {
 
   /** Exhaustive keyset pages for recovery, scoped to one maker account and venue. */
   recordMakerCancelAck?(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void>;
-  listMakerRecoveryPage?(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean }): Promise<LedgerRow[]>;
+  listMakerRecoveryPage?(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]>;
 
   /**
    * Overwrite `status` (and optionally `filled_size_usdc` / `order_id`) on

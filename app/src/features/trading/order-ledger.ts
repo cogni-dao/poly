@@ -1873,7 +1873,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     },
 
     // Visit exact venue IDs first; cursor carries the identity class across pages.
-    async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean }): Promise<LedgerRow[]> {
+    async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]> {
       const rows = await deps.db.transaction(async (tx) => {
         await tx.execute(sql`set local statement_timeout = '500ms'`);
         return tx.select().from(polyCopyTradeFills).where(and(
@@ -1881,10 +1881,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         eq(polyCopyTradeFills.mode, opts.mode),
         eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
         unresolvedOrder,
-        ...(opts.after ? [opts.afterHasOrderId
+        ...(opts.after ? [opts.proof ? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}` : opts.afterHasOrderId
           ? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
           : sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`] : []),
-      )).orderBy(sql`(${polyCopyTradeFills.orderId} IS NULL)`, polyCopyTradeFills.clientOrderId).limit(100);
+      )).orderBy(...(opts.proof ? [polyCopyTradeFills.clientOrderId] : [sql`(${polyCopyTradeFills.orderId} IS NULL)`, polyCopyTradeFills.clientOrderId])).limit(100);
       });
       return rows.map(mapLedgerRow);
     },

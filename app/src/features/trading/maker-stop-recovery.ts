@@ -10,7 +10,13 @@ import type { LedgerMode, OrderLedger } from "./order-ledger.types";
 /** Process at most one page per pass; only exact venue identities may be canceled. */
 export async function recoverMakerOrders(deps: {
 	ledger: OrderLedger;
-	scan?: { after?: string; afterHasOrderId?: boolean; complete: boolean };
+	scan?: {
+		after?: string;
+		afterHasOrderId?: boolean;
+		proof?: boolean;
+		needsProof?: boolean;
+		complete: boolean;
+	};
 	billingAccountId: string;
 	mode: LedgerMode;
 	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
@@ -26,6 +32,7 @@ export async function recoverMakerOrders(deps: {
 		const rows = await deps.ledger.listMakerRecoveryPage({
 			billingAccountId: deps.billingAccountId,
 			mode: deps.mode,
+			...(scan.proof ? { proof: true } : {}),
 			...(after ? { after, afterHasOrderId: scan.afterHasOrderId } : {}),
 		});
 		let next = 0;
@@ -133,12 +140,20 @@ export async function recoverMakerOrders(deps: {
 		if (rows.length < 100) {
 			delete scan.after;
 			delete scan.afterHasOrderId;
+			if (!scan.proof && scan.needsProof) {
+				scan.proof = true;
+				delete scan.needsProof;
+				scan.complete = true;
+				return false;
+			}
+			delete scan.proof;
 			scan.complete = true;
 			return complete;
 		}
 		after = rows[rows.length - 1]?.client_order_id;
 		if (!after) throw new Error("maker_recovery_cursor_missing");
 		scan.after = after;
+		if (!scan.proof) scan.needsProof = true;
 		scan.afterHasOrderId = Boolean(rows[rows.length - 1]?.order_id);
 		scan.complete = complete;
 		return false;

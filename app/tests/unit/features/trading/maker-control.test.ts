@@ -238,6 +238,69 @@ describe("maker recovery", () => {
 			expect.objectContaining({ afterHasOrderId: false }),
 		);
 	});
+	it("does not confirm when a late venue ID moves behind the priority cursor", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const late = { client_order_id: "a", order_id: null as string | null };
+		const known = Array.from({ length: 100 }, (_, i) => ({
+			client_order_id: `m${String(i).padStart(3, "0")}`,
+			order_id: `venue-${i}` as string | null,
+		}));
+		const rows = [late, ...known];
+		const listMakerRecoveryPage = vi.fn(
+			async (opts: {
+				after?: string;
+				afterHasOrderId?: boolean;
+				proof?: boolean;
+			}) => {
+				const sorted = [...rows].sort((a, b) =>
+					opts.proof
+						? a.client_order_id.localeCompare(b.client_order_id)
+						: Number(!a.order_id) - Number(!b.order_id) ||
+							a.client_order_id.localeCompare(b.client_order_id),
+				);
+				const after = opts.after;
+				return sorted
+					.filter(
+						(row) =>
+							after === undefined ||
+							(opts.proof
+								? row.client_order_id > after
+								: Number(!row.order_id) > Number(!opts.afterHasOrderId) ||
+									(Boolean(row.order_id) === opts.afterHasOrderId &&
+										row.client_order_id > after)),
+					)
+					.slice(0, 100);
+			},
+		);
+		const scan = { complete: true };
+		const cancel = vi.fn(async () => ({ status: "unconfirmed" as const }));
+		const args = {
+			scan,
+			ledger: { listMakerRecoveryPage, updateStatus: vi.fn() } as never,
+			billingAccountId: "account",
+			mode: "live" as const,
+			report: vi.fn(),
+			cancel,
+			read: vi.fn(async (id: string) =>
+				id === "late-venue"
+					? { status: "not_found" as const }
+					: {
+							found: {
+								order_id: id,
+								status: "filled" as const,
+								filled_size_usdc: 1,
+							},
+						},
+			) as never,
+		};
+		expect(await recoverMakerOrders(args)).toBe(false);
+		late.order_id = "late-venue";
+		expect(await recoverMakerOrders(args)).toBe(false);
+		expect(await recoverMakerOrders(args)).toBe(false);
+		expect(cancel).toHaveBeenCalledWith("late-venue");
+	});
 	it("bounds recovery concurrency and advances through full pages", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/trading/maker-stop-recovery"
@@ -249,6 +312,7 @@ describe("maker recovery", () => {
 		const listMakerRecoveryPage = vi
 			.fn()
 			.mockResolvedValueOnce(rows)
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([]);
 		let active = 0,
 			maximum = 0;
@@ -273,6 +337,7 @@ describe("maker recovery", () => {
 		} as const;
 		expect(await recoverMakerOrders(args)).toBe(false);
 		expect(listMakerRecoveryPage).toHaveBeenCalledTimes(1);
+		expect(await recoverMakerOrders(args)).toBe(false);
 		expect(await recoverMakerOrders(args)).toBe(true);
 		expect(maximum).toBeLessThanOrEqual(4);
 		expect(listMakerRecoveryPage).toHaveBeenNthCalledWith(
