@@ -77,6 +77,8 @@ export function startMakerControlRuntime(deps: {
 	const busy = new Set<string>();
 	const recovering = new Set<string>();
 	const inflight = new Map<string, number>();
+	// Recovery belongs to this leader instance and the exact durable revision.
+	const admitted = new Map<string, number>();
 	const started = new Map<
 		string,
 		{
@@ -97,8 +99,13 @@ export function startMakerControlRuntime(deps: {
 		for (const lane of deps.lanes) {
 			const account = lane.billingAccountId;
 			const rev = fence.revision(account);
-			const enabled =
+			const permitted =
 				active() && rev !== undefined && fence.allows(account, rev);
+			if (!permitted && admitted.has(account)) {
+				admitted.delete(account);
+				started.delete(account);
+			}
+			const enabled = permitted && admitted.get(account) === rev;
 			const stop = stops.get(account);
 			if (!enabled && stop && !busy.has(account)) {
 				stops.delete(account);
@@ -152,10 +159,9 @@ export function startMakerControlRuntime(deps: {
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
-					if (row.desiredEnabled) {
-						started.delete(account);
+					if (row.desiredEnabled && admitted.get(account) === row.revision)
 						continue;
-					}
+					admitted.delete(account);
 					const lane = deps.lanes.find(
 						(candidate) => candidate.billingAccountId === account,
 					);
@@ -175,9 +181,12 @@ export function startMakerControlRuntime(deps: {
 					recovering.add(account);
 					const snapshot = state;
 					void (async () => {
-						const stillOff = () =>
-							active() && fence.isOff(account, row.revision);
-						if (snapshot.observedAt === 0) {
+						const stillCurrent = () =>
+							active() &&
+							(row.desiredEnabled
+								? fence.allows(account, row.revision)
+								: fence.isOff(account, row.revision));
+						if (!row.desiredEnabled && snapshot.observedAt === 0) {
 							await observe(row, {
 								observedRevision: row.revision,
 								stopStatus:
@@ -192,7 +201,7 @@ export function startMakerControlRuntime(deps: {
 									? "UNCONFIRMED"
 									: "STOPPING";
 						}
-						if (!stillOff()) return;
+						if (!stillCurrent()) return;
 						const quietAtStart =
 							!busy.has(account) &&
 							!stops.has(account) &&
@@ -205,7 +214,7 @@ export function startMakerControlRuntime(deps: {
 							billingAccountId: account,
 							mode: lane.venue,
 							cancel: async (id) => {
-								if (!stillOff()) throw new Error("maker_stop_superseded");
+								if (!stillCurrent()) throw new Error("maker_stop_superseded");
 								const result = await executor.cancelOrderWithOutcome(id);
 								deps.emit(
 									{
@@ -220,7 +229,7 @@ export function startMakerControlRuntime(deps: {
 								return result;
 							},
 							read: (id) =>
-								stillOff()
+								stillCurrent()
 									? executor.getOrder(id)
 									: Promise.reject(new Error("maker_stop_superseded")),
 							report: (fields) =>
@@ -235,7 +244,7 @@ export function startMakerControlRuntime(deps: {
 									"maker recovery observation",
 								),
 						});
-						if (!stillOff()) return;
+						if (!stillCurrent()) return;
 						if (
 							!quietAtStart ||
 							busy.has(account) ||
@@ -249,6 +258,14 @@ export function startMakerControlRuntime(deps: {
 							!busy.has(account) &&
 							!stops.has(account) &&
 							(inflight.get(account) ?? 0) === 0;
+						if (row.desiredEnabled) {
+							if (confirmed) {
+								admitted.set(account, row.revision);
+								started.delete(account);
+								reconcile();
+							}
+							return;
+						}
 						if (
 							confirmed &&
 							(snapshot.status !== "STOPPED" ||
@@ -331,7 +348,10 @@ export function startMakerControlRuntime(deps: {
 			try {
 				return await executor.placeIntent(intent, () => {
 					const allowed =
-						active() && rev !== undefined && fence.allows(account, rev);
+						active() &&
+						rev !== undefined &&
+						admitted.get(account) === rev &&
+						fence.allows(account, rev);
 					if (allowed)
 						deps.emit(
 							{

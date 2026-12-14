@@ -208,7 +208,12 @@ export interface QuoteSessionDeps {
 	readonly tokenIds: readonly string[];
 	readonly ledger: Pick<
 		OrderLedger,
-		"forTenant" | "markOrderId" | "markError" | "markCanceled" | "updateStatus" | "recordMakerCancelAck"
+		| "forTenant"
+		| "markOrderId"
+		| "markError"
+		| "markCanceled"
+		| "updateStatus"
+		| "recordMakerCancelAck"
 	>;
 	readonly venue: QuoteVenuePort;
 	/**
@@ -753,11 +758,29 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const release = () => {
 			owned = owned.filter((row) => row.orderId !== target.orderId);
 		};
-		if (outcome.status === "canceled" && deps.executionMode && deps.ledger.recordMakerCancelAck) {
+		if (
+			outcome.status === "canceled" &&
+			deps.executionMode &&
+			deps.ledger.recordMakerCancelAck
+		) {
 			try {
-				await deps.ledger.recordMakerCancelAck({ billingAccountId: deps.tenant.billing_account_id, mode: deps.executionMode, clientOrderId: target.clientOrderId, orderId: target.orderId, observedAt: new Date(deps.now()).toISOString() });
+				await deps.ledger.recordMakerCancelAck({
+					billingAccountId: deps.tenant.billing_account_id,
+					mode: deps.executionMode,
+					clientOrderId: target.clientOrderId,
+					orderId: target.orderId,
+					observedAt: new Date(deps.now()).toISOString(),
+				});
 			} catch (error) {
-				log.warn({ event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE, phase: "cancel_ack_persist_failed", order_id: target.orderId, errorCode: errorCode(error) }, "quote cancel acknowledgment could not be persisted");
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "cancel_ack_persist_failed",
+						order_id: target.orderId,
+						errorCode: errorCode(error),
+					},
+					"quote cancel acknowledgment could not be persisted",
+				);
 			}
 		}
 		if (outcome.status === "canceled" || outcome.status === "unconfirmed") {
@@ -1315,15 +1338,33 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				`${order.tokenId}:${order.level}`,
 				deps.now() + placeRetryMs,
 			);
-			const fenceRefusal = error instanceof Error && error.name === "PolyTradeExecutorError" && "reason" in error && error.reason === "dispatch_fence";
+			// The injected executor emits not_authorized only before submission.
+			// Adapter/network errors remain uncertain even if their label looks similar.
+			const refusalReason =
+				error instanceof Error &&
+				error.name === "PolyTradeExecutorError" &&
+				"code" in error &&
+				error.code === "not_authorized" &&
+				"reason" in error &&
+				typeof error.reason === "string" &&
+				error.reason.length > 0
+					? error.reason
+					: null;
 			await deps.ledger.markError({
 				client_order_id: clientOrderId,
 				error: code,
-				...(fenceRefusal ? { non_execution_proof: {
-					source: "pre_dispatch_retirement" as const,
-					reason: "dispatch_fence",
-					observed_at: new Date(deps.now()).toISOString(),
-				} } : {}),
+				...(refusalReason
+					? {
+							non_execution_proof: {
+								source:
+									refusalReason === "dispatch_fence"
+										? ("pre_dispatch_retirement" as const)
+										: ("executor_authorize_denied" as const),
+								reason: refusalReason,
+								observed_at: new Date(deps.now()).toISOString(),
+							},
+						}
+					: {}),
 			});
 			log.warn(
 				{
