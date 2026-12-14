@@ -77,7 +77,7 @@ export function createMakerControlStore(db: Database) {
 			const pending = db.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} and billing_account_id = any(array(select jsonb_array_elements_text(${JSON.stringify(billingAccountIds)}::jsonb))) limit 100`;
 			// postgres.js 3.4.9 cancel removes a queued query or sends a native cancel request for an active one (src/index.js cancel).
 			const timer = setTimeout(() => {
-				void pending.cancel().catch(() => {});
+				void Promise.resolve(pending.cancel()).catch(() => {});
 			}, 500);
 			let rows: Awaited<typeof pending>;
 			try {
