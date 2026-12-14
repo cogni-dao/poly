@@ -4,9 +4,7 @@
 import { describe, expect, it } from "vitest";
 
 import { toExecuted } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
-import {
-  toContractRow,
-} from "@/features/wallet-analysis/server/copy-trade-orders-read";
+import { toContractRow } from "@/features/wallet-analysis/server/copy-trade-orders-read";
 
 const date = new Date("2026-10-07T00:00:00.000Z");
 
@@ -67,6 +65,36 @@ function attemptRow(overrides: Record<string, unknown> = {}) {
 }
 
 describe("Position-gap public fill accounting", () => {
+	it("keeps unmatched maker correlation unknown without changing copy or skip semantics", () => {
+		const missing = { exec_status: null, exec_observed_at: null };
+		expect(
+			toExecuted(
+				attemptRow({ ...missing, algorithm_id: "poly.market-maker.two-sided" }),
+			),
+		).toEqual({
+			availability: "legacy_correlation_unavailable",
+			reason: "decision_order_link_unavailable",
+		});
+		expect(
+			toExecuted(
+				attemptRow({ ...missing, algorithm_id: "poly.copy-mirror.min-bet" }),
+			).availability,
+		).toBe("ledger_row_missing");
+		expect(
+			toExecuted(
+				attemptRow({
+					...missing,
+					outcome: "skipped",
+					algorithm_id: "poly.market-maker.two-sided",
+				}),
+			).availability,
+		).toBe("no_order_placed");
+		expect(
+			toExecuted(attemptRow({ algorithm_id: "poly.market-maker.two-sided" }))
+				.availability,
+		).toBe("observed");
+	});
+
   // Orders metadata is proved with real PostgreSQL in position-metadata-read.int.test.ts.
   // The removed SQL-string/mock-row cases certified the old unscoped target lookup and numeric indexes.
   it("prefers canonical market metadata over the numeric outcome label", () => {

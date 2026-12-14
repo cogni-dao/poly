@@ -43,7 +43,7 @@ export function MarketDeltaHistogram({
 						)
 					: null
 			}
-			subtitle={`finished markets · ${interval}`}
+			subtitle={`Copy tracking · finished markets · ${interval}`}
 		/>
 	);
 }

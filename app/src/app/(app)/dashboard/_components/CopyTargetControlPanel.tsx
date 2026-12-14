@@ -175,6 +175,7 @@ export function CopyTargetControlPanel(): ReactElement {
             className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-[var(--ring-width-sm)] focus-visible:ring-ring"
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">Copy strategies</span>
               {targetStates.map((targetState) => (
                 <CollapsedTargetSignal
                   key={targetState.label}

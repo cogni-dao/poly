@@ -127,7 +127,12 @@ function executionLabel(row: PolyCopyTradeAttempt): string {
   if (row.executed.availability === "ledger_row_missing") {
     return "inconsistent · ledger missing";
   }
-  return "no order";
+  if (row.executed.availability === "legacy_correlation_unavailable") {
+    return "Order link unavailable";
+  }
+  if (row.executed.availability === "no_order_placed") return "no order";
+  const exhaustive: never = row.executed;
+  return exhaustive;
 }
 
 export function MirrorAttemptsCard(): ReactElement {
@@ -150,18 +155,18 @@ export function MirrorAttemptsCard(): ReactElement {
     <Card>
       <CardHeader className="flex flex-row items-center justify-between px-5 py-3">
         <CardTitle className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
-          Mirror attempts
+					Algorithm activity
         </CardTitle>
         {failures > 0 ? (
           <span className="text-destructive text-xs">
-            {failures} of {rows.length} rejected
+						{failures} of {rows.length} issues
           </span>
         ) : null}
       </CardHeader>
       <CardContent className="p-0">
         {isError && rows.length > 0 ? (
           <p className="px-5 pb-3 text-destructive text-sm">
-            Could not refresh mirror attempts. Showing previously loaded
+						Could not refresh algorithm activity. Showing previously loaded
             decisions.
           </p>
         ) : null}
@@ -189,23 +194,27 @@ export function MirrorAttemptsCard(): ReactElement {
           </div>
         ) : isError && rows.length === 0 ? (
           <p className="px-5 pb-4 text-muted-foreground text-sm">
-            Could not load mirror attempts.
+						Could not load algorithm activity.
           </p>
         ) : rows.length === 0 ? (
           <p className="px-5 pb-4 text-muted-foreground text-sm">
             {freshness?.status === "never_attempted"
-              ? "No algorithm decisions yet. A tracked wallet or reconciliation must produce eligible facts before an attempt appears."
-              : "No mirror attempts available."}
+							? "No algorithm decisions yet."
+							: "No algorithm activity available."}
           </p>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>When</TableHead>
+								<TableHead className="hidden md:table-cell">When</TableHead>
                 <TableHead>Market</TableHead>
-                <TableHead>Algorithm</TableHead>
-                <TableHead>Side</TableHead>
-                <TableHead className="text-right">Intended</TableHead>
+								<TableHead className="hidden md:table-cell">
+									Algorithm
+								</TableHead>
+								<TableHead className="hidden md:table-cell">Side</TableHead>
+								<TableHead className="hidden text-right md:table-cell">
+									Intended
+								</TableHead>
                 <TableHead>Decision</TableHead>
                 <TableHead>Execution</TableHead>
               </TableRow>
@@ -213,7 +222,7 @@ export function MirrorAttemptsCard(): ReactElement {
             <TableBody>
               {rows.map((r) => (
                 <TableRow key={r.attempt_id}>
-                  <TableCell className="whitespace-nowrap text-muted-foreground text-xs">
+									<TableCell className="hidden whitespace-nowrap text-muted-foreground text-xs md:table-cell">
                     <time dateTime={r.decided_at}>
                       {formatAttemptTime(r.decided_at)}
                     </time>
@@ -221,13 +230,13 @@ export function MirrorAttemptsCard(): ReactElement {
                   <TableCell className="max-w-[18rem] truncate text-sm">
                     {attemptMarketLabel(r)}
                   </TableCell>
-                  <TableCell className="max-w-[16rem] truncate text-xs">
+									<TableCell className="hidden max-w-[16rem] truncate text-xs md:table-cell">
                     {algorithmLabel(r)}
                   </TableCell>
-                  <TableCell className="text-sm">
+									<TableCell className="hidden text-sm md:table-cell">
                     {r.intended.side ?? "--"}
                   </TableCell>
-                  <TableCell className="text-right text-sm">
+									<TableCell className="hidden text-right text-sm md:table-cell">
                     {fmtUsdc(r.intended.size_usdc)}
                   </TableCell>
                   <TableCell

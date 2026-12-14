@@ -411,7 +411,13 @@ export function toExecuted(row: AttemptRow): PolyCopyTradeAttempt["executed"] {
     };
   }
   if (row.outcome === "placed") {
-    // Decision says placed, ledger has nothing. A real inconsistency.
+    if (row.algorithm_id === "poly.market-maker.two-sided") {
+      return {
+        availability: "legacy_correlation_unavailable",
+        reason: "decision_order_link_unavailable",
+      };
+    }
+    // Copy decisions use the same ledger key.
     return {
       availability: "ledger_row_missing",
       reason: "placed_decision_without_ledger_row",
@@ -606,6 +612,9 @@ export async function getRecentAttemptsForAccount(
   const missingLedgerRow = attempts.filter(
     (attempt) => attempt.executed.availability === "ledger_row_missing"
   ).length;
+  const unavailableCorrelation = attempts.filter(
+    (attempt) => attempt.executed.availability === "legacy_correlation_unavailable"
+  ).length;
   const missingMark = attempts.filter(
     (attempt) => attempt.mark.availability === "unavailable"
   ).length;
@@ -634,9 +643,10 @@ export async function getRecentAttemptsForAccount(
       status: freshnessStatus,
     },
     completeness: {
-      complete: !truncated && missingLedgerRow === 0,
+      complete: !truncated && missingLedgerRow === 0 && unavailableCorrelation === 0,
       truncated,
       attempts_missing_ledger_row: missingLedgerRow,
+      attempts_legacy_correlation_unavailable: unavailableCorrelation,
       attempts_missing_mark: missingMark,
       spine: "poly_copy_trade_decisions",
     },

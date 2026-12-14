@@ -618,6 +618,11 @@ export const PolyAttemptExecutedSchema = z.discriminatedUnion("availability", [
     reason: z.enum(["decision_skipped", "decision_errored"]),
   }),
   z.object({
+    /** Legacy maker decisions did not retain an explicit order link. */
+    availability: z.literal("legacy_correlation_unavailable"),
+    reason: z.literal("decision_order_link_unavailable"),
+  }),
+  z.object({
     /**
      * The decision says `placed`, but no correlated ledger row exists. This is
      * a genuine INCONSISTENCY, not an expected absence, and it is called out
@@ -754,6 +759,8 @@ export const PolyAccountRecentAttemptsResponseSchema = z.object({
     truncated: z.boolean(),
     /** Attempts on this page whose `placed` decision has no ledger row. */
     attempts_missing_ledger_row: z.number().int().nonnegative(),
+    /** Attempts whose legacy decision-to-order link cannot be established. */
+    attempts_legacy_correlation_unavailable: z.number().int().nonnegative().optional(),
     /** Attempts on this page with no mark price on file. */
     attempts_missing_mark: z.number().int().nonnegative(),
     /** Named so nobody mistakes the spine for the fills ledger. */

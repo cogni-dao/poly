@@ -75,6 +75,21 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("MirrorAttemptsCard freshness", () => {
+	it("shows unavailable maker correlation without claiming a rejection or no order", () => {
+		query.mockReturnValue(
+			result("fresh", [
+				{
+					...attempt,
+					decision: { outcome: "placed", reason: null },
+					executed: { availability: "legacy_correlation_unavailable" },
+				},
+			]),
+		);
+		render(<MirrorAttemptsCard />);
+		expect(screen.getByText("Order link unavailable")).toBeInTheDocument();
+		expect(screen.queryByText("no order")).not.toBeInTheDocument();
+		expect(screen.queryByText(/issues/)).not.toBeInTheDocument();
+	});
 	it("shows the historical date, local timezone and canonical stale age", () => {
 		render(<MirrorAttemptsCard />);
 
@@ -89,7 +104,7 @@ describe("MirrorAttemptsCard freshness", () => {
 		expect(
 			screen.getByText("error · lineage_identity_ambiguous"),
 		).toBeInTheDocument();
-		expect(screen.getByText("1 of 1 rejected")).toBeInTheDocument();
+		expect(screen.getByText("1 of 1 issues")).toBeInTheDocument();
 	});
 
 	it("uses the API's fresh status and age without deriving them from fetch time", () => {
@@ -118,7 +133,7 @@ describe("MirrorAttemptsCard freshness", () => {
 		render(<MirrorAttemptsCard />);
 
 		expect(
-			screen.getByText(/Could not refresh mirror attempts/),
+			screen.getByText(/Could not refresh algorithm activity/),
 		).toBeInTheDocument();
 		expect(screen.getByText("Historical rejected market")).toBeInTheDocument();
 		expect(
@@ -131,7 +146,7 @@ describe("MirrorAttemptsCard freshness", () => {
 		render(<MirrorAttemptsCard />);
 
 		expect(
-			screen.getByText("Could not load mirror attempts."),
+			screen.getByText("Could not load algorithm activity."),
 		).toBeInTheDocument();
 		expect(
 			screen.queryByText(/No algorithm decisions yet/),
