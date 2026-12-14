@@ -6,7 +6,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, Card, CardContent, CardHeader, CardTitle } from "@/components";
 import {
 	fetchAccountAlgorithms,
@@ -76,9 +76,27 @@ export function MakerControlPanel() {
 	const maker = inventory.data?.algorithms.find(
 		(item) => item.algorithmId === MAKER,
 	);
+	const observedAt = maker?.stopObservedAt
+		? Date.parse(maker.stopObservedAt)
+		: NaN;
+	const [clock, setClock] = useState(() => Date.now());
+	useEffect(() => {
+		setClock(Date.now());
+		if (!Number.isFinite(observedAt)) return;
+		const delay = observedAt + 10_000 - Date.now();
+		if (delay <= 0) return;
+		const timer = setTimeout(() => setClock(Date.now()), delay);
+		return () => clearTimeout(timer);
+	}, [observedAt]);
+	const observationFresh =
+		Number.isFinite(observedAt) &&
+		observedAt <= clock &&
+		clock - observedAt < 10_000;
 	const stop =
 		inventory.dataUpdatedAt >= (stopRequestedAt ?? Infinity)
-			? maker?.stopStatus
+			? maker?.stopStatus === "confirmed" && !observationFresh
+				? "unavailable"
+				: maker?.stopStatus
 			: null;
 	const stopMessage =
 		stopRequestedAt !== null
@@ -89,7 +107,11 @@ export function MakerControlPanel() {
 					: stop === "accepted"
 						? "Stop accepted; confirming cancellation."
 						: "Confirming cancellation of owned orders."
-			: null;
+			: maker?.desiredEnabled === false &&
+					maker.stopStatus === "confirmed" &&
+					!observationFresh
+				? "Stop confirmation unavailable."
+				: null;
 
 	return (
 		<Card>
@@ -142,7 +164,8 @@ export function MakerControlPanel() {
 											(inventory.isStale ||
 												inventory.data.environment !== "candidate-a" ||
 												item.configStatus !== "available" ||
-												item.stopStatus !== "confirmed"))
+												item.stopStatus !== "confirmed" ||
+												!observationFresh))
 									}
 									onClick={() => {
 										if (

@@ -71,6 +71,10 @@ export const algorithmInventoryHandler =
 				? ("available" as const)
 				: ("unavailable" as const),
 			effectiveConfig: row.policy_valid ? row.config : null,
+			stopObservedAt:
+				row.observed_at && Number.isFinite(new Date(row.observed_at).getTime())
+					? new Date(row.observed_at).toISOString()
+					: null,
 			stopStatus:
 				row.desired_enabled === 1
 					? null
@@ -98,6 +102,7 @@ export const algorithmInventoryHandler =
 				configStatus: "available",
 				effectiveConfig: target.policy,
 				stopStatus: null,
+				stopObservedAt: null,
 			}),
 		);
 		// Source coverage is separate from runtime health and wallet-grant availability.

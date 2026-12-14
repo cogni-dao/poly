@@ -376,6 +376,7 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 				stopStatus: z
 					.enum(["accepted", "confirming", "confirmed", "unavailable"])
 					.nullable(),
+				stopObservedAt: z.string().nullable(),
 			}),
 		),
 		complete: z.boolean(),

@@ -9,6 +9,7 @@ export type AccountAlgorithm = {
 	configStatus: "available" | "unavailable";
 	effectiveConfig: Record<string, unknown> | null;
 	stopStatus: "accepted" | "confirming" | "confirmed" | "unavailable" | null;
+	stopObservedAt: string | null;
 };
 
 export async function fetchAccountAlgorithms(): Promise<{
