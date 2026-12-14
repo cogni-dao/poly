@@ -918,7 +918,7 @@ async function buildExecutor(
     if (dispatchFence && !dispatchFence()) throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
     const venueStartedAt = Date.now();
     try {
-      return await livePlace(intent);
+      return await livePlace(dispatchFence ? { ...intent, dispatch_fence: dispatchFence } as OrderIntent : intent);
     } finally {
       stage.venue_ms = Date.now() - venueStartedAt;
     }
@@ -1338,7 +1338,7 @@ async function buildPaperOnlyExecutor(
     if (dispatchFence && !dispatchFence()) throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
     const venueStartedAt = Date.now();
     try {
-      return await paperPlace(intent);
+      return await paperPlace(dispatchFence ? { ...intent, dispatch_fence: dispatchFence } as OrderIntent : intent);
     } finally {
       stage.venue_ms = Date.now() - venueStartedAt;
     }

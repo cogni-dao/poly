@@ -89,7 +89,7 @@ function harness(
 	const factory = createPolyTradeExecutorFactory({
 		...(options.withWalletPort === false ? {} : { walletPort }),
 		logger: silentLogger(),
-		metrics: { incr: () => {}, observe: () => {} } as never,
+		metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
 		resolveExecutionVenue,
 		paperVenue,
 	});
@@ -176,7 +176,7 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 			const factory = createPolyTradeExecutorFactory({
 				walletPort,
 				logger: silentLogger(),
-				metrics: { incr: () => {}, observe: () => {} } as never,
+				metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
 				resolveExecutionVenue: async () => "live",
 			});
 			const executor = await factory.getPolyTradeExecutorFor(LIVE_ACCOUNT);
@@ -204,6 +204,77 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 			preflight.mockRestore();
 			submit.mockRestore();
 		}
+	});
+
+	it("rechecks the paper fence at the sidecar POST", async () => {
+		const { factory } = harness({ paperBuildSucceeds: true });
+		const send = vi.fn();
+		vi.stubGlobal("fetch", send);
+		try {
+			const executor = await factory.getPolyTradeExecutorFor(PAPER_ACCOUNT);
+			const fence = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+			await expect(executor.placeIntent({
+				provider: "polymarket", market_id: "prediction-market:polymarket:1", outcome: "YES",
+				side: "BUY", size_usdc: 1, limit_price: 0.5, client_order_id: "paper-final-fence",
+			}, fence)).rejects.toThrow("dispatch_fence");
+			expect(fence).toHaveBeenCalledTimes(2);
+			expect(send).not.toHaveBeenCalled();
+		} finally { vi.unstubAllGlobals(); }
+	});
+
+	it("refuses the final live POST when control turns off during signing", async () => {
+		const { PolymarketClobAdapter } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		let release!: () => void;
+		let started!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const signing = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		const send = vi.fn();
+		const adapter = new PolymarketClobAdapter({
+			signer: {} as never,
+			creds: { key: "key", secret: "c2VjcmV0", passphrase: "pass" },
+			funderAddress: "0x1111111111111111111111111111111111111111",
+			fetchImpl: send,
+			v2OrderClient: {
+				account: { signer: "0x1111111111111111111111111111111111111111" },
+				createLimitOrder: async () => {
+					started();
+					await gate;
+					return { salt: "1", orderType: "GTC", postOnly: true };
+				},
+			} as never,
+		});
+		vi.spyOn(adapter as never, "placementMetadata" as never).mockResolvedValue({
+			tickSize: "0.01",
+			negRisk: false,
+			feeRateBps: 0,
+			minOrderSize: 1,
+			hits: 0,
+		} as never);
+		let enabled = true;
+		const placement = adapter.placeOrder({
+			provider: "polymarket",
+			market_id: "m",
+			outcome: "YES",
+			side: "BUY",
+			size_usdc: 2,
+			limit_price: 0.5,
+			client_order_id: "signing-fence",
+			attributes: { token_id: "1", post_only: true },
+			dispatch_fence: () => enabled,
+		} as never);
+		await signing;
+		enabled = false;
+		release();
+		await expect(placement).rejects.toMatchObject({
+			details: { error_code: "dispatch_fence" },
+		});
+		expect(send).not.toHaveBeenCalled();
 	});
 
 	it("routes a paper account and a live account differently in ONE factory", async () => {

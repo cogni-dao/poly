@@ -88,6 +88,11 @@ const SIDECAR_TIMEOUT_MS = 10_000;
  * classifies CLOB failures — instead of falling back to the generic
  * `placement_failed` bucket with no `errorReason` (bug.5060).
  */
+class PaperDispatchFenceError extends Error {
+  readonly reason = "dispatch_fence";
+  constructor() { super("Order was not dispatched: dispatch_fence"); }
+}
+
 export class PaperAdapterError extends Error {
   readonly details: {
     error_code:
@@ -219,9 +224,11 @@ export class PaperAdapter implements MarketProviderPort {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
-        }
+        },
+        (intent as OrderIntent & { dispatch_fence?: () => boolean }).dispatch_fence
       );
     } catch (err) {
+      if (err instanceof PaperDispatchFenceError) throw err;
       const reason = err instanceof Error ? err.message : String(err);
       throw new PaperAdapterError(
         `paper sidecar unreachable: ${reason}`,
@@ -377,7 +384,8 @@ export class PaperAdapter implements MarketProviderPort {
 
   private async fetchWithTimeout(
     url: string,
-    init: RequestInit
+    init: RequestInit,
+    dispatchFence?: () => boolean
   ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), SIDECAR_TIMEOUT_MS);
@@ -387,6 +395,8 @@ export class PaperAdapter implements MarketProviderPort {
       // independently of the deadline forwarded to native helper admission.
       if (this.actionDeadlineAt !== undefined && Date.now() >= this.actionDeadlineAt)
         throw new DOMException("paper action deadline exceeded", "TimeoutError");
+      if (dispatchFence && !dispatchFence())
+        throw new PaperDispatchFenceError();
       return await this.fetchImpl(url, request);
     } finally {
       clearTimeout(timer);
