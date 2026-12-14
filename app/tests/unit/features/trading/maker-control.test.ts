@@ -1,0 +1,641 @@
+import { describe, expect, it, vi } from "vitest";
+import { createMakerControlFence } from "@/features/trading/maker-control";
+
+describe("maker control dispatch fence", () => {
+	it("fails closed before a read, after Off, and when the snapshot becomes stale", () => {
+		let now = 1000;
+		const fence = createMakerControlFence(() => now);
+		expect(fence.allows("account", 1)).toBe(false);
+		fence.update("account", { enabled: true, revision: 1 });
+		expect(fence.allows("account", 1)).toBe(true);
+		expect(fence.allows("other", 1)).toBe(false);
+		expect(fence.allows("account", 2)).toBe(false);
+		now = 6001;
+		expect(fence.allows("account", 1)).toBe(false);
+		fence.update("account", { enabled: false, revision: 2 });
+		expect(fence.allows("account", 2)).toBe(false);
+	});
+});
+
+describe("algorithm control command", () => {
+	it("refuses stale revisions before writing", async () => {
+		const { algorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([
+				{ environment: "candidate-a", revision: 3, desired_enabled: 1 },
+			])
+			.mockResolvedValueOnce([]);
+		const result = await algorithmApplyHandler(
+			{ execute } as never,
+			{
+				billing_account_id: "account",
+				algorithm_id: "poly.market-maker.two-sided",
+				action: "disable",
+				expected_revision: 2,
+				idempotency_key: "key",
+			},
+			{
+				accountId: "account",
+				principalId: "actor",
+				access: { accessKind: "owner", grantId: null },
+			},
+		);
+		expect(result.status).toBe("conflict");
+		expect(execute).toHaveBeenCalledTimes(2);
+	});
+	it("replays the original command regardless of jsonb key ordering", async () => {
+		const { algorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const input = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "disable" as const,
+			expected_revision: 2,
+			idempotency_key: "key",
+		};
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([
+				{ environment: "candidate-a", revision: 3, desired_enabled: 0 },
+			])
+			.mockResolvedValueOnce([
+				{
+					request: {
+						action: "disable",
+						idempotency_key: "key",
+						expected_revision: 2,
+						algorithm_id: input.algorithm_id,
+						billing_account_id: "account",
+					},
+					result: { revision: 3, status: "accepted" },
+				},
+			]);
+		const result = await algorithmApplyHandler({ execute } as never, input, {
+			accountId: "account",
+			principalId: "actor",
+			access: { accessKind: "owner", grantId: null },
+		});
+		expect(result).toEqual({
+			status: "ok",
+			data: { revision: 3, status: "accepted" },
+		});
+		expect(execute).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe("maker enable policy and idempotency", () => {
+	const context = {
+		accountId: "account",
+		principalId: "actor",
+		access: { accessKind: "owner" as const, grantId: null },
+	};
+	const input = {
+		billing_account_id: "account",
+		algorithm_id: "poly.market-maker.two-sided" as const,
+		action: "enable" as const,
+		expected_revision: 2,
+		idempotency_key: "k",
+	};
+	it("refuses a reused key with a different payload", async () => {
+		const { algorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([
+				{ environment: "candidate-a", revision: 2, desired_enabled: 0 },
+			])
+			.mockResolvedValueOnce([
+				{
+					request: { ...input, action: "disable" },
+					result: { revision: 2, status: "accepted" },
+				},
+			]);
+		expect(
+			(await algorithmApplyHandler({ execute } as never, input, context))
+				.status,
+		).toBe("conflict");
+		expect(execute).toHaveBeenCalledTimes(2);
+	});
+	it("allows an approved candidate only after the saved-policy and stop proof check", async () => {
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const handler = createAlgorithmApplyHandler({
+			accountId: "account",
+			config: {},
+			riskStart: new Date(0),
+		});
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([
+				{ environment: "candidate-a", revision: 2, desired_enabled: 0 },
+			])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([{ approved: true }])
+			.mockResolvedValue([]);
+		expect(await handler({ execute } as never, input, context)).toEqual({
+			status: "ok",
+			data: { revision: 3, status: "accepted" },
+		});
+		expect(execute).toHaveBeenCalledTimes(5);
+		const denied = vi
+			.fn()
+			.mockResolvedValueOnce([
+				{ environment: "candidate-a", revision: 2, desired_enabled: 0 },
+			])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([{ approved: false }]);
+		expect(
+			(await handler({ execute: denied } as never, input, context)).status,
+		).toBe("conflict");
+		expect(denied).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe("maker recovery", () => {
+	it("requires an exact terminal venue read and leaves unknown identities unconfirmed", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const updateStatus = vi.fn();
+		const listMakerRecoveryPage = vi.fn().mockResolvedValue([
+			{ client_order_id: "a", order_id: "venue-a" },
+			{ client_order_id: "b", order_id: null },
+		]);
+		const cancel = vi.fn().mockResolvedValue(undefined);
+		const read = vi.fn().mockResolvedValue({
+			found: { order_id: "venue-a", status: "canceled", filled_size_usdc: 0 },
+		});
+		const ok = await recoverMakerOrders({
+			ledger: { listMakerRecoveryPage, updateStatus } as never,
+			billingAccountId: "account",
+			mode: "live",
+			report: vi.fn(),
+			cancel,
+			read,
+		});
+		expect(ok).toBe(false);
+		expect(cancel).toHaveBeenCalledTimes(1);
+		expect(updateStatus).toHaveBeenCalledTimes(1);
+	});
+	it("bounds recovery concurrency and advances through full pages", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const rows = Array.from({ length: 100 }, (_, i) => ({
+			client_order_id: `${i}`.padStart(3, "0"),
+			order_id: `order-${i}`,
+		}));
+		const listMakerRecoveryPage = vi
+			.fn()
+			.mockResolvedValueOnce(rows)
+			.mockResolvedValueOnce([]);
+		let active = 0,
+			maximum = 0;
+		const cancel = vi.fn(async () => {
+			active++;
+			maximum = Math.max(maximum, active);
+			await Promise.resolve();
+			active--;
+			return { status: "unconfirmed" as const };
+		});
+		const ok = await recoverMakerOrders({
+			ledger: { listMakerRecoveryPage, updateStatus: vi.fn() } as never,
+			billingAccountId: "account",
+			mode: "live",
+			report: vi.fn(),
+			cancel,
+			read: vi.fn(async (id: string) => ({
+				found: { order_id: id, status: "filled" as const, filled_size_usdc: 1 },
+			})) as never,
+		});
+		expect(ok).toBe(true);
+		expect(maximum).toBeLessThanOrEqual(4);
+		expect(listMakerRecoveryPage).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({ after: "099" }),
+		);
+	});
+	it("persists an exact cancel acknowledgment and never invents fill evidence", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const recordMakerCancelAck = vi.fn();
+		const updateStatus = vi.fn();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async () => [
+				{ client_order_id: "client", order_id: "venue" },
+			]),
+			recordMakerCancelAck,
+			updateStatus,
+		} as never;
+		const args = {
+			ledger,
+			billingAccountId: "acct",
+			mode: "live" as const,
+			report: vi.fn(),
+			cancel: vi.fn(async () => ({ status: "canceled" as const })),
+			read: vi.fn(async () => ({ status: "not_found" as const })),
+		};
+		expect(await recoverMakerOrders(args)).toBe(true);
+		expect(recordMakerCancelAck).toHaveBeenCalledWith(
+			expect.objectContaining({
+				billingAccountId: "acct",
+				mode: "live",
+				clientOrderId: "client",
+				orderId: "venue",
+			}),
+		);
+		expect(updateStatus).not.toHaveBeenCalled();
+	});
+	it("uses only an exact persisted acknowledgment after restart", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const ack = {
+			source: "venue_cancel_ack",
+			billing_account_id: "acct",
+			mode: "live",
+			order_id: "venue",
+			observed_at: new Date().toISOString(),
+		};
+		const row = {
+			client_order_id: "client",
+			order_id: "venue",
+			attributes: { maker_cancel_ack: ack },
+		};
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async () => [row]),
+			updateStatus: vi.fn(),
+		} as never;
+		const cancel = vi.fn(async () => ({ status: "not_found" as const }));
+		const args = {
+			ledger,
+			billingAccountId: "acct",
+			mode: "live" as const,
+			report: vi.fn(),
+			cancel,
+			read: vi.fn(async () => ({ status: "not_found" as const })),
+		};
+		expect(await recoverMakerOrders(args)).toBe(true);
+		expect(cancel).not.toHaveBeenCalled();
+		ack.order_id = "other";
+		expect(await recoverMakerOrders(args)).toBe(false);
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+	it("rejects a venue read for a different order even after a cancel acknowledgment", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const updateStatus = vi.fn();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async () => [
+				{ client_order_id: "client", order_id: "venue" },
+			]),
+			recordMakerCancelAck: vi.fn(),
+			updateStatus,
+		} as never;
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn(async () => ({ status: "canceled" as const })),
+				read: vi.fn(async () => ({
+					found: { order_id: "other", status: "canceled", filled_size_usdc: 0 },
+				})) as never,
+			}),
+		).toBe(false);
+		expect(updateStatus).not.toHaveBeenCalled();
+	});
+	it("keeps failure unconfirmed when cancellation or venue read fails", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const listMakerRecoveryPage = vi
+			.fn()
+			.mockResolvedValue([{ client_order_id: "a", order_id: "venue-a" }]);
+		const ledger = { listMakerRecoveryPage, updateStatus: vi.fn() } as never;
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "account",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn().mockRejectedValue(new Error("down")),
+				read: vi.fn(),
+			}),
+		).toBe(false);
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "account",
+				mode: "live",
+				report: vi.fn(),
+				cancel: vi.fn(),
+				read: vi.fn().mockRejectedValue(new Error("down")),
+			}),
+		).toBe(false);
+	});
+});
+
+describe("leader maker control runtime", () => {
+	it("fences an in-flight authorization after Off and does not confirm until it settles", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 1,
+			updatedAt: new Date(),
+		};
+		const observations: string[] = [];
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const sent = vi.fn();
+		const executor = {
+			placeIntent: vi.fn(async (_intent: unknown, fence: () => boolean) => {
+				await gate;
+				if (!fence()) throw new Error("fenced");
+				sent();
+				return {};
+			}),
+			cancelOrderWithOutcome: vi.fn(),
+			getOrder: vi.fn(),
+		};
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [{ ...row }]),
+				setObservation: vi.fn(async (_key, value) => {
+					observations.push(value.stopStatus);
+				}),
+			},
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async () => []),
+				updateStatus: vi.fn(),
+			} as never,
+			executor: async () => executor as never,
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		const placement = runtime.place("acct", executor as never, {} as never);
+		row.desiredEnabled = false;
+		row.revision = 2;
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(observations).not.toContain("STOPPED");
+		const rejected = expect(placement).rejects.toThrow("fenced");
+		release();
+		await rejected;
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(sent).not.toHaveBeenCalled();
+		expect(observations).toContain("STOPPED");
+		await runtime.stop();
+		vi.useRealTimers();
+	});
+
+	it("does not confirm a late submission until its venue identity is recovered and terminal", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: false,
+			revision: 2,
+			updatedAt: new Date(),
+		};
+		let orderId: string | null = null;
+		const observations: string[] = [];
+		const executor = {
+			placeIntent: vi.fn(),
+			cancelOrderWithOutcome: vi.fn(async () => ({
+				status: "unconfirmed" as const,
+			})),
+			getOrder: vi.fn(async () => ({
+				found: {
+					order_id: "venue-id",
+					status: "canceled",
+					filled_size_usdc: 0,
+				},
+			})),
+		};
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [row]),
+				setObservation: vi.fn(async (_key, value) => {
+					observations.push(value.stopStatus);
+				}),
+			},
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async () => [
+					{ client_order_id: "late", order_id: orderId },
+				]),
+				updateStatus: vi.fn(),
+			} as never,
+			executor: async () => executor as never,
+		});
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(observations).not.toContain("STOPPED");
+		expect(executor.cancelOrderWithOutcome).not.toHaveBeenCalled();
+		orderId = "venue-id";
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(executor.cancelOrderWithOutcome).toHaveBeenCalledWith("venue-id");
+		expect(executor.getOrder).toHaveBeenCalledWith("venue-id");
+		expect(observations).toContain("STOPPED");
+		await runtime.stop();
+		vi.useRealTimers();
+	});
+
+	it("expires a hung control read and never overlaps it", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 1,
+			updatedAt: new Date(),
+		};
+		const listMakerControls = vi
+			.fn()
+			.mockResolvedValueOnce([row])
+			.mockImplementation(() => new Promise(() => {}));
+		const sent = vi.fn();
+		const executor = {
+			placeIntent: vi.fn(async (_i: unknown, fence: () => boolean) => {
+				if (!fence()) throw new Error("fenced");
+				sent();
+				return {};
+			}),
+			cancelOrderWithOutcome: vi.fn(),
+			getOrder: vi.fn(),
+		};
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => true,
+			emit: vi.fn(),
+			store: { listMakerControls, setObservation: vi.fn() },
+			ledger: {} as never,
+			executor: async () => executor as never,
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		await runtime.place("acct", executor as never, {} as never);
+		await vi.advanceTimersByTimeAsync(6000);
+		await expect(
+			runtime.place("acct", executor as never, {} as never),
+		).rejects.toThrow("fenced");
+		expect(sent).toHaveBeenCalledTimes(1);
+		expect(listMakerControls).toHaveBeenCalledTimes(2);
+		await runtime.stop();
+		vi.useRealTimers();
+	});
+
+	it("fences an already-authorizing placement immediately on leadership loss", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 1,
+			updatedAt: new Date(),
+		};
+		let leader = true;
+		let release!: () => void;
+		const authorization = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const sent = vi.fn();
+		const executor = {
+			placeIntent: vi.fn(async (_i: unknown, fence: () => boolean) => {
+				await authorization;
+				if (!fence()) throw new Error("fenced");
+				sent();
+				return {};
+			}),
+			cancelOrderWithOutcome: vi.fn(),
+			getOrder: vi.fn(),
+		};
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => leader,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [row]),
+				setObservation: vi.fn(),
+			},
+			ledger: {} as never,
+			executor: async () => executor as never,
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		const placement = runtime.place("acct", executor as never, {} as never);
+		const rejected = expect(placement).rejects.toThrow("fenced");
+		leader = false;
+		release();
+		await rejected;
+		expect(sent).not.toHaveBeenCalled();
+		await runtime.stop();
+		vi.useRealTimers();
+	});
+
+	it("starts Off after restart, and leadership loss fences later dispatch and observation", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: false,
+			revision: 4,
+			updatedAt: new Date(),
+		};
+		let leader = true;
+		let finishRead!: (value: never[]) => void;
+		const pending = new Promise<never[]>((resolve) => {
+			finishRead = resolve;
+		});
+		const setObservation = vi.fn();
+		const listMakerControls = vi
+			.fn()
+			.mockResolvedValueOnce([row])
+			.mockReturnValueOnce(pending);
+		const boot = vi.fn();
+		const executor = {
+			placeIntent: vi.fn(async (_i: unknown, fence: () => boolean) => {
+				if (!fence()) throw new Error("fenced");
+				return {};
+			}),
+			cancelOrderWithOutcome: vi.fn(),
+			getOrder: vi.fn(),
+		};
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => leader,
+			emit: vi.fn(),
+			store: { listMakerControls, setObservation },
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async () => [
+					{ client_order_id: "unknown", order_id: null },
+				]),
+				updateStatus: vi.fn(),
+			} as never,
+			executor: async () => executor as never,
+		});
+		runtime.setBoot(boot);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(boot).not.toHaveBeenCalled();
+		await expect(
+			runtime.place("acct", executor as never, {} as never),
+		).rejects.toThrow("fenced");
+		const count = setObservation.mock.calls.length;
+		leader = false;
+		finishRead([]);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(setObservation).toHaveBeenCalledTimes(count);
+		expect(boot).not.toHaveBeenCalled();
+		await runtime.stop();
+		vi.useRealTimers();
+	});
+});

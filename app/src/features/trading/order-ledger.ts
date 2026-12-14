@@ -23,13 +23,8 @@
  * @public
  */
 
-import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
-import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-identity";
-import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
 import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
-import { EVENT_NAMES } from "@/shared/observability/events";
-import { noteLedgerInsertMs } from "./place-timing";
 import {
   polyAlgorithmInputSnapshots,
   polyCopyTradeDecisions,
@@ -51,8 +46,14 @@ import {
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { parseUnits } from "viem";
+import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
+import { EVENT_NAMES } from "@/shared/observability/events";
+import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
+import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-identity";
+import { finalCancellationObservation, ledgerFinalCancellationUsdc } from "./ledger-lifecycle";
 
 import {
+  type AlgorithmExposureRow,
   AlreadyRestingError,
   type InsertPendingInput,
   type LedgerCancelReason,
@@ -63,11 +64,10 @@ import {
   type ListOpenOrPendingOptions,
   type ListRecentOptions,
   type ListTenantPositionsOptions,
+  type MarketExposureRow,
   type MarkPositionClosedByAssetInput,
   type MarkPositionLifecycleByAssetInput,
   type MarkPositionLifecycleByConditionIdInput,
-  type AlgorithmExposureRow,
-  type MarketExposureRow,
 	type NonExecutionProof,
   type OpenOrderRow,
   type OrderLedger,
@@ -85,8 +85,7 @@ import {
   type TenantScopedRecordDecisionInput,
   type UpdateStatusInput,
 } from "./order-ledger.types";
-
-import { finalCancellationObservation, ledgerFinalCancellationUsdc } from "./ledger-lifecycle";
+import { noteLedgerInsertMs } from "./place-timing";
 
 /**
  * bug.5023 — `snapshotState.cidRows` (the COID/fill_id dedup arrays) is
@@ -1860,6 +1859,25 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         day,
         n: byDay.get(day) ?? 0,
       }));
+    },
+
+    async recordMakerCancelAck(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void> {
+      const ack = { source: "venue_cancel_ack", billing_account_id: opts.billingAccountId, mode: opts.mode, order_id: opts.orderId, observed_at: opts.observedAt };
+      const rows = await deps.db.update(polyCopyTradeFills).set({ attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb` }).where(and(
+        eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId), eq(polyCopyTradeFills.mode, opts.mode), eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID), eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId), eq(polyCopyTradeFills.orderId, opts.orderId)
+      )).returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
+      if (rows.length !== 1) throw new Error("maker_cancel_ack_identity_mismatch");
+    },
+
+    async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string }): Promise<LedgerRow[]> {
+      const rows = await deps.db.select().from(polyCopyTradeFills).where(and(
+        eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
+        eq(polyCopyTradeFills.mode, opts.mode),
+        eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+        unresolvedOrder,
+        ...(opts.after ? [sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}`] : []),
+      )).orderBy(polyCopyTradeFills.clientOrderId).limit(100);
+      return rows.map(mapLedgerRow);
     },
 
     async listOpenOrPending(

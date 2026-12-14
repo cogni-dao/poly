@@ -31,6 +31,7 @@ export const POLY_ACCOUNT_READ_ROUTE_IDS = [
   "poly.research-copy-trade-pnl",
   "poly.research-copy-trade-investigation",
   "poly.research-copy-trade-investigation-evidence",
+	"poly.account.algorithms",
   "poly.account.copy_setup",
   "poly.account.recent_attempts",
   "poly.copy_trade.orders",
@@ -42,7 +43,9 @@ export const POLY_ACCOUNT_READ_ROUTE_IDS = [
 const ACCOUNT_READ_REQUIRES = accountCreditsReadContract.requires;
 if (!ACCOUNT_READ_REQUIRES || ACCOUNT_READ_REQUIRES.scope !== "account:read") {
   // Fail loudly: a release that moved the baseline declaration must break the build, never degrade to an undeclared scope.
-  throw new Error("node-extensions: core__account_credits_read no longer declares the account:read scope");
+	throw new Error(
+		"node-extensions: core__account_credits_read no longer declares the account:read scope",
+	);
 }
 
 /** The capability id of Poly's account reads. */
@@ -53,6 +56,7 @@ export const POLY_ACCOUNT_READ_CAPABILITY = "poly.account_read" as const;
  * the owner's legacy target routes call the same handler, so all four carry the same write scope (ONE_DOOR).
  */
 export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
+	"poly.account.algorithms_apply",
   "poly.account.copy_setup_apply",
   "poly.copy_trade.targets.create",
   "poly.copy_trade.targets.update",

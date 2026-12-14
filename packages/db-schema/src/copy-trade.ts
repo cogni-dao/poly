@@ -32,8 +32,8 @@ import { sql } from "drizzle-orm";
 import {
   check,
   index,
-  jsonb,
   integer,
+  jsonb,
   numeric,
   pgTable,
   primaryKey,
@@ -749,3 +749,69 @@ export type PolyCopyTargetConditionBaseline =
   typeof polyCopyTargetConditionBaseline.$inferSelect;
 export type NewPolyCopyTargetConditionBaseline =
   typeof polyCopyTargetConditionBaseline.$inferInsert;
+
+/** Durable account-scoped maker assignment control. */
+export const polyAlgorithmControls = pgTable(
+	"poly_algorithm_controls",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		desiredEnabled: integer("desired_enabled").notNull().default(0),
+		revision: integer("revision").notNull().default(1),
+		config: jsonb("config").notNull(),
+		riskStart: timestamp("risk_start", { withTimezone: true }).notNull(),
+		updatedAt: timestamp("updated_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.billingAccountId, t.environment, t.algorithmId] }),
+	],
+);
+
+/** Last leader observation, overwritten rather than appended on heartbeat. */
+export const polyAlgorithmObservations = pgTable(
+	"poly_algorithm_observations",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		observedRevision: integer("observed_revision").notNull(),
+		leaderEpoch: integer("leader_epoch").notNull(),
+		buildSha: text("build_sha").notNull(),
+		stopStatus: text("stop_status").notNull(),
+		observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.billingAccountId, t.environment, t.algorithmId] }),
+	],
+);
+
+/** Append-only actor audit and idempotent command receipt. */
+export const polyAlgorithmCommands = pgTable(
+	"poly_algorithm_commands",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		idempotencyKey: text("idempotency_key").notNull(),
+		actorId: text("actor_id").notNull(),
+		grantId: text("grant_id"),
+		request: jsonb("request").notNull(),
+		result: jsonb("result").notNull(),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(t) => [
+		primaryKey({
+			columns: [
+				t.billingAccountId,
+				t.environment,
+				t.algorithmId,
+				t.idempotencyKey,
+			],
+		}),
+	],
+);

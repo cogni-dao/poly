@@ -13,8 +13,6 @@
  */
 
 import { hostname } from "node:os";
-import type { ScheduleRunReader } from "@cogni/scheduling";
-import { PostgresScheduleRunReader } from "@cogni/scheduling/adapters/postgres";
 import type { ToolSourcePort } from "@cogni/ai-core";
 import type {
 	EdoCapability,
@@ -23,16 +21,6 @@ import type {
 	RepoCapability,
 	WebSearchCapability,
 } from "@cogni/ai-tools";
-import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
-import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
-import { KpiBindingsSchema } from "@cogni-dao/metrics/contracts";
-import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
-import {
-	createGoalMetricTools,
-	createGoalMetrics,
-	createGoalProgressReader,
-} from "@/bootstrap/capabilities/goal-metrics";
-import { createNodeAiMarketDeltaReader } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
 import type { AttributionStore } from "@cogni/attribution-ledger";
 import {
 	createDefaultRegistries,
@@ -52,9 +40,9 @@ import { createTigerBeetleAdapter } from "@cogni/financial-ledger/adapters";
 import type { UserId } from "@cogni/ids";
 import { toUserId, userActor } from "@cogni/ids";
 import {
+	bindEdoToolCapability,
 	type ContributionService,
 	createContributionService,
-	bindEdoToolCapability,
 	createEdoCapability,
 	createKnowledgeCapability,
 	type EdoCapability as EdoWriteCapability,
@@ -63,12 +51,12 @@ import {
 } from "@cogni/knowledge-store";
 import {
 	buildDoltgresClient,
-	createDoltgresInboxStates,
 	createDoltgresEntryResolver,
+	createDoltgresInboxStates,
 	createDoltgresPusher,
+  DoltBranchSessionRunner,
 	DoltgresEdoResolverAdapter,
 	DoltgresKnowledgeContributionAdapter,
-  DoltBranchSessionRunner,
 	DoltgresKnowledgeStoreAdapter,
 	wrapPushSafe,
 } from "@cogni/knowledge-store/adapters/doltgres";
@@ -83,6 +71,8 @@ import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
 import { noopMetrics as noopMetricsForExecutor } from "@cogni/poly-market-provider";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
+import type { ScheduleRunReader } from "@cogni/scheduling";
+import { PostgresScheduleRunReader } from "@cogni/scheduling/adapters/postgres";
 import {
 	createWorkItemWriters,
 	type WorkItemArtifactDeps,
@@ -90,14 +80,13 @@ import {
 	type WorkItemQueryPort,
 } from "@cogni/work-items";
 import { PostgresWorkItemLeaseAdapter } from "@cogni/work-items/adapters/postgres";
+import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
+import { KpiBindingsSchema } from "@cogni-dao/metrics/contracts";
 import {
 	Client as TemporalClient,
 	Connection as TemporalConnection,
 	type WorkflowClient,
 } from "@temporalio/client";
-import { getCurrentTraceId } from "@/bootstrap/otel";
-import { runAttribution } from "@/bootstrap/run-attribution";
-import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
 import type { Logger } from "pino";
 import {
 	ALCHEMY_ADAPTER_VERSION,
@@ -128,25 +117,25 @@ import {
 	ViemEvmOnchainClient,
 	ViemTreasuryAdapter,
 } from "@/adapters/server";
-import { getExecutionScope } from "@/adapters/server/ai/execution-scope";
 import { ServiceDrizzleAccountService } from "@/adapters/server/accounts/drizzle.adapter";
 import {
 	AggregatingModelCatalog,
 	ProviderResolver,
 } from "@/adapters/server/ai/catalog";
 import { mcpServersToCodexConfig } from "@/adapters/server/ai/codex/codex-mcp-config";
+import { getExecutionScope } from "@/adapters/server/ai/execution-scope";
 import {
 	CodexModelProvider,
 	OpenAiCompatibleModelProvider,
 	PlatformModelProvider,
 } from "@/adapters/server/ai/providers";
-import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
-import { createSelectorConnectionScope } from "@/adapters/server/db/selector-timing";
-import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
-import { holdAppPoolWarm } from "@/adapters/server/db/drizzle.client";
-import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
+import { holdAppPoolWarm } from "@/adapters/server/db/drizzle.client";
+import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
+import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
+import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
+import { createSelectorConnectionScope } from "@/adapters/server/db/selector-timing";
 import { ServiceDrizzlePaymentAttemptRepository } from "@/adapters/server/payments/drizzle-payment-attempt.adapter";
 import { SplitTreasurySettlementAdapter } from "@/adapters/server/treasury/split-treasury-settlement.adapter";
 import {
@@ -155,47 +144,43 @@ import {
 	getTestOnChainVerifier,
 	getTestOperatorWallet,
 } from "@/adapters/test";
-import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
-import { createSandboxShellCapability } from "@/bootstrap/capabilities/sandbox-workspace";
-import {
-	startGovernanceSyncOnBoot,
-	startMetricsSyncOnBoot,
-} from "@/bootstrap/startup-reconcile";
-import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
-import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
-import {
-	createPolyTradeExecutorFactory,
-	type PolyTradeExecutor,
-} from "@/bootstrap/capabilities/poly-trade-executor";
-import {
-	createMetricsCapability,
-	derivePrometheusQueryUrl,
-} from "@/bootstrap/capabilities/metrics";
-import { createRepoCapability } from "@/bootstrap/capabilities/repo";
-import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import {
 	type AgentAuthoritySql,
 	type AgentToolAuthority,
 	createAgentToolAuthority,
 } from "@/bootstrap/agent-authority";
+import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
+import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
+import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
+import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import {
-	createAdminCheckNodeAdminAuthority,
-	createApproversNodeAdminAuthority,
-} from "@/bootstrap/node-admin-gate";
-import { createNodeAdminPort } from "@/bootstrap/node-admin-port";
-import type { NodeAdminPort } from "@/ports";
+	createGoalMetrics,
+	createGoalMetricTools,
+	createGoalProgressReader,
+} from "@/bootstrap/capabilities/goal-metrics";
+import { createNodeAiMarketDeltaReader } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
+import {
+	createMetricsCapability,
+	derivePrometheusQueryUrl,
+} from "@/bootstrap/capabilities/metrics";
+import {
+	createPolyTradeExecutorFactory,
+	type PolyTradeExecutor,
+} from "@/bootstrap/capabilities/poly-trade-executor";
+import { createRepoCapability } from "@/bootstrap/capabilities/repo";
+import { createSandboxShellCapability } from "@/bootstrap/capabilities/sandbox-workspace";
+import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import {
 	createGithubReadVcsCapability,
 	stubVcsCapability,
 } from "@/bootstrap/capabilities/vcs";
+import { createWebSearchCapability } from "@/bootstrap/capabilities/web-search";
+import { createWorkItemCapability } from "@/bootstrap/capabilities/work-item";
+import { createMoveMetricPorts } from "@/bootstrap/capabilities/work-item-moves";
 import {
 	createPrFactsPort,
 	resolveWorkItemsPrRepos,
 } from "@/bootstrap/capabilities/work-item-pr-facts";
-import { createWebSearchCapability } from "@/bootstrap/capabilities/web-search";
-import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
-import { createWorkItemCapability } from "@/bootstrap/capabilities/work-item";
-import { createMoveMetricPorts } from "@/bootstrap/capabilities/work-item-moves";
 import type { RateLimitBypassConfig } from "@/bootstrap/http/wrapPublicRoute";
 import {
 	type AutoWrapJobHandle,
@@ -203,10 +188,18 @@ import {
 } from "@/bootstrap/jobs/auto-wrap.job";
 import { startMirrorPoll } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { startJobLeaderElector } from "@/bootstrap/jobs/job-leader-elector";
+import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
 import {
 	type OrderReconcilerHandle,
 	startOrderReconciler,
 } from "@/bootstrap/jobs/order-reconciler.job";
+import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
+import {
+	createAdminCheckNodeAdminAuthority,
+	createApproversNodeAdminAuthority,
+} from "@/bootstrap/node-admin-gate";
+import { createNodeAdminPort } from "@/bootstrap/node-admin-port";
+import { getCurrentTraceId } from "@/bootstrap/otel";
 import {
 	getExecutionVenueResolver,
 	getPaperPortfolio,
@@ -219,6 +212,12 @@ import {
 } from "@/bootstrap/poly-trader-wallet";
 import { startProcessHealthPublisher } from "@/bootstrap/publishers";
 import type { RedeemPipelineHandles } from "@/bootstrap/redeem-pipeline";
+import { runAttribution } from "@/bootstrap/run-attribution";
+import {
+	startGovernanceSyncOnBoot,
+	startMetricsSyncOnBoot,
+} from "@/bootstrap/startup-reconcile";
+import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
 import {
 	type CopyTradeTargetSource,
 	dbTargetSource,
@@ -240,6 +239,7 @@ import type {
 	MetricsQueryPort,
 	ModelCatalogPort,
 	ModelProviderResolverPort,
+	NodeAdminPort,
 	OnChainVerifier,
 	OperatorWalletPort,
 	PaymentAttemptServiceRepository,
@@ -2875,6 +2875,20 @@ function createContainer(): Container {
 					else skip(resolved.lane, resolved.reason);
 				}
 				if (lanes.length === 0) return;
+				const [{ startMakerControlRuntime }, { createMakerControlStore }] = await Promise.all([
+					import("@/features/trading/maker-control-runtime"),
+					import("@/features/capability-plane/maker-control-store"),
+				]);
+				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
+				const controlStore = createMakerControlStore(serviceDb);
+				for (const lane of lanes) {
+					if (!lane.risk) continue;
+					const parity = await controlStore.seedControl({ billingAccountId: lane.billingAccountId, environment: env.DEPLOY_ENVIRONMENT, algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID, desiredEnabled: env.DEPLOY_ENVIRONMENT !== "production", config: { venue: lane.venue, market: lane.market, config: lane.config, maxMarkets: lane.maxMarkets, risk: lane.risk }, riskStart: new Date(lane.risk.canaryStartMs) });
+					if (!parity) throw new Error("maker_control_seed_mismatch");
+				}
+				if (!current()) return;
+				const controlRuntime = startMakerControlRuntime({ environment: env.DEPLOY_ENVIRONMENT, leaderEpoch: epoch, buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA, lanes, current, emit: (fields, message) => log.info(fields, message), store: controlStore, ledger: orderLedger, executor: (account, venue) => polyTradeExecutorFactory.getPolyTradeExecutorForVenue(account, venue) });
+				_marketMakerQuoteStops.push(() => controlRuntime.stop());
 				const skipAll = (reason: string) => {
 					for (const lane of lanes) skip(lane.lane, reason);
 				};
@@ -2906,7 +2920,7 @@ function createContainer(): Container {
 				// blocks another.
 				const bootLane = async (
 					resolvedLane: (typeof lanes)[number],
-				): Promise<void> => {
+				): Promise<(() => Promise<void>) | undefined> => {
 					let sources: { close(): Promise<void> } | null = null;
 					try {
 						const { billingAccountId, venue: laneVenue } = resolvedLane;
@@ -2915,7 +2929,7 @@ function createContainer(): Container {
 						);
 						if (!current()) return;
 						if (venue !== laneVenue)
-							return skip(resolvedLane.lane, "assignment_venue_mismatch");
+							{ skip(resolvedLane.lane, "assignment_venue_mismatch"); return; }
 						const createdByUserId =
 							await paperModule.createPaperTenantUserResolver({
 								db: serviceDb as unknown as Parameters<
@@ -2928,7 +2942,7 @@ function createContainer(): Container {
 							})(billingAccountId);
 						if (!current()) return;
 						if (!createdByUserId)
-							return skip(resolvedLane.lane, "assignment_connection_missing");
+							{ skip(resolvedLane.lane, "assignment_connection_missing"); return; }
 						const providerLog =
 							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
 						const marketSources = sourcesModule.createMarketMakerSources(
@@ -2937,7 +2951,7 @@ function createContainer(): Container {
 							resolvedLane.lane,
 						);
 						if (!marketSources)
-							return skip(resolvedLane.lane, "facts_feed_unavailable");
+							{ skip(resolvedLane.lane, "facts_feed_unavailable"); return; }
 						sources = marketSources;
 						const executor =
 							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
@@ -3004,7 +3018,9 @@ function createContainer(): Container {
 									facts,
 									ledger: orderLedger,
 									venue: {
-										placeOrder: (intent) => executor.placeIntent(intent),
+										placeOrder: (intent) => {
+											return controlRuntime.place(billingAccountId, executor, intent);
+										},
 										cancelOrder: (orderId) =>
 											executor.cancelOrderWithOutcome(orderId),
 										getOrder: (orderId) => executor.getOrder(orderId),
@@ -3027,7 +3043,7 @@ function createContainer(): Container {
 							await stopLane();
 							return;
 						}
-						_marketMakerQuoteStops.push(stopLane);
+						return stopLane;
 					} catch (err: unknown) {
 						await sources?.close().catch(() => {});
 						log.error(
@@ -3041,7 +3057,7 @@ function createContainer(): Container {
 						);
 					}
 				};
-				await Promise.all(lanes.map((lane) => bootLane(lane)));
+				controlRuntime.setBoot((lane) => bootLane(lane as (typeof lanes)[number]));
 			} catch (err: unknown) {
 				log.error(
 					{
