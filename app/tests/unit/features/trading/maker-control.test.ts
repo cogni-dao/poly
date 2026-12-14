@@ -204,7 +204,9 @@ describe("maker recovery", () => {
 			active--;
 			return { status: "unconfirmed" as const };
 		});
-		const ok = await recoverMakerOrders({
+		const scan = { complete: true };
+		const args = {
+			scan,
 			ledger: { listMakerRecoveryPage, updateStatus: vi.fn() } as never,
 			billingAccountId: "account",
 			mode: "live",
@@ -213,8 +215,10 @@ describe("maker recovery", () => {
 			read: vi.fn(async (id: string) => ({
 				found: { order_id: id, status: "filled" as const, filled_size_usdc: 1 },
 			})) as never,
-		});
-		expect(ok).toBe(true);
+		} as const;
+		expect(await recoverMakerOrders(args)).toBe(false);
+		expect(listMakerRecoveryPage).toHaveBeenCalledTimes(1);
+		expect(await recoverMakerOrders(args)).toBe(true);
 		expect(maximum).toBeLessThanOrEqual(4);
 		expect(listMakerRecoveryPage).toHaveBeenNthCalledWith(
 			2,

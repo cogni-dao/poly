@@ -7,9 +7,10 @@ import type {
 } from "@cogni/poly-market-provider";
 import type { LedgerMode, OrderLedger } from "./order-ledger.types";
 
-/** Read every unresolved maker row; only exact venue identities may be canceled. */
+/** Process at most one page per pass; only exact venue identities may be canceled. */
 export async function recoverMakerOrders(deps: {
 	ledger: OrderLedger;
+	scan?: { after?: string; complete: boolean };
 	billingAccountId: string;
 	mode: LedgerMode;
 	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
@@ -18,9 +19,10 @@ export async function recoverMakerOrders(deps: {
 }): Promise<boolean> {
 	if (!deps.ledger.listMakerRecoveryPage)
 		throw new Error("maker_recovery_unavailable");
-	let after: string | undefined;
-	let complete = true;
-	for (;;) {
+	const scan = deps.scan ?? { complete: true };
+	let after = scan.after;
+	let complete = scan.complete;
+	{
 		const rows = await deps.ledger.listMakerRecoveryPage({
 			billingAccountId: deps.billingAccountId,
 			mode: deps.mode,
@@ -128,8 +130,15 @@ export async function recoverMakerOrders(deps: {
 				}
 			}),
 		);
-		if (rows.length < 100) return complete;
+		if (rows.length < 100) {
+			delete scan.after;
+			scan.complete = true;
+			return complete;
+		}
 		after = rows[rows.length - 1]?.client_order_id;
 		if (!after) throw new Error("maker_recovery_cursor_missing");
+		scan.after = after;
+		scan.complete = complete;
+		return false;
 	}
 }

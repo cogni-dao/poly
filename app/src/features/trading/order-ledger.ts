@@ -1863,20 +1863,26 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
     async recordMakerCancelAck(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void> {
       const ack = { source: "venue_cancel_ack", billing_account_id: opts.billingAccountId, mode: opts.mode, order_id: opts.orderId, observed_at: opts.observedAt };
-      const rows = await deps.db.update(polyCopyTradeFills).set({ attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb` }).where(and(
+      const rows = await deps.db.transaction(async (tx) => {
+      await tx.execute(sql`set local statement_timeout = '500ms'`);
+      return tx.update(polyCopyTradeFills).set({ attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb` }).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId), eq(polyCopyTradeFills.mode, opts.mode), eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID), eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId), eq(polyCopyTradeFills.orderId, opts.orderId)
       )).returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
+      });
       if (rows.length !== 1) throw new Error("maker_cancel_ack_identity_mismatch");
     },
 
     async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string }): Promise<LedgerRow[]> {
-      const rows = await deps.db.select().from(polyCopyTradeFills).where(and(
+      const rows = await deps.db.transaction(async (tx) => {
+        await tx.execute(sql`set local statement_timeout = '500ms'`);
+        return tx.select().from(polyCopyTradeFills).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
         eq(polyCopyTradeFills.mode, opts.mode),
         eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
         unresolvedOrder,
         ...(opts.after ? [sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}`] : []),
       )).orderBy(polyCopyTradeFills.clientOrderId).limit(100);
+      });
       return rows.map(mapLedgerRow);
     },
 

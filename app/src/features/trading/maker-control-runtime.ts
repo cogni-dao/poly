@@ -79,7 +79,13 @@ export function startMakerControlRuntime(deps: {
 	const inflight = new Map<string, number>();
 	const started = new Map<
 		string,
-		{ revision: number; at: number; observedAt: number }
+		{
+			revision: number;
+			at: number;
+			observedAt: number;
+			status?: "STOPPING" | "STOPPED" | "UNCONFIRMED";
+			scan: { after?: string; complete: boolean };
+		}
 	>();
 	let boot:
 		| ((lane: Lane) => Promise<(() => Promise<void>) | undefined>)
@@ -162,6 +168,7 @@ export function startMakerControlRuntime(deps: {
 								performance.now() -
 								Math.max(0, Date.now() - row.updatedAt.getTime()),
 							observedAt: 0,
+							scan: { complete: true },
 						};
 						started.set(account, state);
 					}
@@ -170,10 +177,7 @@ export function startMakerControlRuntime(deps: {
 					void (async () => {
 						const stillOff = () =>
 							active() && fence.isOff(account, row.revision);
-						if (
-							snapshot.observedAt === 0 ||
-							performance.now() - snapshot.observedAt >= 5_000
-						) {
+						if (snapshot.observedAt === 0) {
 							await observe(row, {
 								observedRevision: row.revision,
 								stopStatus:
@@ -183,15 +187,21 @@ export function startMakerControlRuntime(deps: {
 								observedAt: new Date(),
 							});
 							snapshot.observedAt = performance.now();
+							snapshot.status =
+								performance.now() - snapshot.at >= 60_000
+									? "UNCONFIRMED"
+									: "STOPPING";
 						}
 						if (!stillOff()) return;
 						const quietAtStart =
 							!busy.has(account) &&
 							!stops.has(account) &&
 							(inflight.get(account) ?? 0) === 0;
+						if (!quietAtStart) snapshot.scan = { complete: true };
 						const executor = await deps.executor(account, lane.venue);
 						const complete = await recoverMakerOrders({
 							ledger: deps.ledger,
+							scan: snapshot.scan,
 							billingAccountId: account,
 							mode: lane.venue,
 							cancel: async (id) => {
@@ -226,13 +236,24 @@ export function startMakerControlRuntime(deps: {
 								),
 						});
 						if (!stillOff()) return;
+						if (
+							!quietAtStart ||
+							busy.has(account) ||
+							stops.has(account) ||
+							(inflight.get(account) ?? 0) !== 0
+						)
+							snapshot.scan = { complete: true };
 						const confirmed =
 							quietAtStart &&
 							complete &&
 							!busy.has(account) &&
 							!stops.has(account) &&
 							(inflight.get(account) ?? 0) === 0;
-						if (confirmed) {
+						if (
+							confirmed &&
+							(snapshot.status !== "STOPPED" ||
+								performance.now() - snapshot.observedAt >= 5_000)
+						) {
 							deps.emit(
 								{
 									event: EVENT_NAMES.POLY_MAKER_CONTROL,
@@ -250,9 +271,12 @@ export function startMakerControlRuntime(deps: {
 								observedAt: new Date(),
 							});
 							snapshot.observedAt = performance.now();
+							snapshot.status = "STOPPED";
 						} else if (
-							performance.now() - snapshot.observedAt >= 5_000 ||
-							snapshot.observedAt === 0
+							!confirmed &&
+							(snapshot.status === "STOPPED" ||
+								performance.now() - snapshot.observedAt >= 5_000 ||
+								snapshot.observedAt === 0)
 						) {
 							await observe(row, {
 								observedRevision: row.revision,
@@ -264,6 +288,10 @@ export function startMakerControlRuntime(deps: {
 								observedAt: new Date(),
 							});
 							snapshot.observedAt = performance.now();
+							snapshot.status =
+								performance.now() - snapshot.at >= 60_000
+									? "UNCONFIRMED"
+									: "STOPPING";
 						}
 					})()
 						.catch(() => {

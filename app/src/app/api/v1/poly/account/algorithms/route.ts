@@ -12,7 +12,7 @@ import { resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { LATE_SETTLE_LANE_ASSIGNMENTS } from "@/bootstrap/jobs/late-settle.job";
-import { MARKET_MAKER_LANE_ASSIGNMENTS } from "@/bootstrap/jobs/market-maker-quote.job";
+import { resolveMarketMakerLane } from "@/bootstrap/jobs/market-maker-quote.job";
 import { algorithmImplementationRevision } from "@/features/capability-plane";
 import {
 	algorithmInventoryHandler,
@@ -33,26 +33,25 @@ const binding = () => {
 		environment ?? "unavailable",
 		{
 			known: Boolean(environment),
-			makerPolicies: (environment
-				? (MARKET_MAKER_LANE_ASSIGNMENTS[environment] ?? [])
-				: []
-			).flatMap((lane) =>
-				lane.billingAccountId && lane.risk
-					? [
-							{
-								accountId: lane.billingAccountId,
-								config: {
-									venue: lane.venue,
-									market: lane.market,
-									config: lane.config,
-									maxMarkets: lane.maxMarkets,
-									risk: lane.risk,
-								},
-								riskStart: new Date(lane.risk.canaryStartMs),
-							},
-						]
-					: [],
-			),
+			makerPolicies: resolveMarketMakerLane(environment).flatMap((resolved) => {
+				if (!resolved.ok || !resolved.lane.risk) return [];
+				const lane = resolved.lane;
+				const risk = lane.risk;
+				if (!risk) return [];
+				return [
+					{
+						accountId: lane.billingAccountId,
+						config: {
+							venue: lane.venue,
+							market: lane.market,
+							config: lane.config,
+							maxMarkets: lane.maxMarkets,
+							risk: lane.risk,
+						},
+						riskStart: new Date(risk.canaryStartMs),
+					},
+				];
+			}),
 			lateSettleAccount:
 				(environment
 					? LATE_SETTLE_LANE_ASSIGNMENTS[environment]?.billingAccountId
@@ -92,7 +91,10 @@ export const POST = wrapRouteHandlerWithLogging(
 		operation: polyAccountWriteAlgorithmsOperation,
 		eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
 		handler: (() => {
-			const lane = MARKET_MAKER_LANE_ASSIGNMENTS["candidate-a"]?.[0];
+			const resolved = resolveMarketMakerLane("candidate-a").find(
+				(item) => item.ok,
+			);
+			const lane = resolved?.ok ? resolved.lane : undefined;
 			const environment = serverEnv().DEPLOY_ENVIRONMENT ?? "unavailable";
 			if (!lane?.billingAccountId || !lane.risk)
 				return createAlgorithmApplyHandler(undefined, environment);
