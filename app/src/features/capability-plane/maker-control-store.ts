@@ -37,10 +37,10 @@ export function createMakerControlStore(db: Database) {
 					sql`select pg_advisory_xact_lock(hashtextextended(${`${input.billingAccountId}:${input.environment}:${input.algorithmId}`}, 0))`,
 				);
 				await tx.execute(sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start)
-          values (${input.billingAccountId}, ${input.environment}, ${input.algorithmId}, ${input.desiredEnabled ? 1 : 0}, 1, ${savedConfig}::jsonb, ${input.riskStart})
+          values (${input.billingAccountId}, ${input.environment}, ${input.algorithmId}, ${input.desiredEnabled ? 1 : 0}, 1, ${savedConfig}::jsonb, ${input.riskStart.toISOString()}::timestamptz)
           on conflict (billing_account_id, environment, algorithm_id) do nothing`);
 				const rows = await tx.execute(
-					sql`select (config = ${savedConfig}::jsonb and risk_start = ${input.riskStart}) as matches from poly_algorithm_controls where billing_account_id = ${input.billingAccountId} and environment = ${input.environment} and algorithm_id = ${input.algorithmId}`,
+					sql`select (config = ${savedConfig}::jsonb and risk_start = ${input.riskStart.toISOString()}::timestamptz) as matches from poly_algorithm_controls where billing_account_id = ${input.billingAccountId} and environment = ${input.environment} and algorithm_id = ${input.algorithmId}`,
 				);
 				return (rows[0] as { matches: boolean } | undefined)?.matches === true;
 			});
@@ -103,13 +103,13 @@ export function createMakerControlStore(db: Database) {
 			await db.transaction(async (tx) => {
 				await tx.execute(sql`set local statement_timeout = '500ms'`);
 				const heartbeat =
-					await tx.execute(sql`update poly_algorithm_observations o set observed_at = ${observation.observedAt}
+					await tx.execute(sql`update poly_algorithm_observations o set observed_at = ${observation.observedAt.toISOString()}::timestamptz
                     where o.billing_account_id = ${key.billingAccountId} and o.environment = ${key.environment} and o.algorithm_id = ${key.algorithmId}
-                    and o.observed_revision = ${observation.observedRevision} and o.leader_epoch = ${observation.leaderEpoch} and o.build_sha = ${observation.buildSha} and o.stop_status = ${observation.stopStatus} and o.observed_at <= ${observation.observedAt}
+                    and o.observed_revision = ${observation.observedRevision} and o.leader_epoch = ${observation.leaderEpoch} and o.build_sha = ${observation.buildSha} and o.stop_status = ${observation.stopStatus} and o.observed_at <= ${observation.observedAt.toISOString()}::timestamptz
                     and exists (select 1 from poly_algorithm_controls c where c.billing_account_id=o.billing_account_id and c.environment=o.environment and c.algorithm_id=o.algorithm_id and c.revision=${observation.observedRevision}) returning o.billing_account_id`);
 				if (heartbeat.length) return;
 				await tx.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, stop_status, observed_at)
-        select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.stopStatus}, ${observation.observedAt}
+        select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.stopStatus}, ${observation.observedAt.toISOString()}::timestamptz
         from poly_algorithm_controls where billing_account_id = ${key.billingAccountId} and environment = ${key.environment} and algorithm_id = ${key.algorithmId} and revision = ${observation.observedRevision}
         on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, stop_status = excluded.stop_status, observed_at = excluded.observed_at
         where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`);

@@ -43,7 +43,7 @@ export const algorithmInventoryHandler =
 			approval: "existing-lane-v1",
 		});
 		const rows = await tx.execute(
-			sql`select c.*, (c.config = ${expected}::jsonb and c.risk_start = ${policy?.riskStart ?? new Date(0)}) as policy_valid, o.observed_revision, o.stop_status, o.observed_at from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} limit 100`,
+			sql`select c.*, (c.config = ${expected}::jsonb and c.risk_start = ${(policy?.riskStart ?? new Date(0)).toISOString()}::timestamptz) as policy_valid, o.observed_revision, o.stop_status, o.observed_at from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} limit 100`,
 		);
 		const algorithms = (
 			rows as unknown as Array<{
@@ -108,7 +108,7 @@ export const algorithmInventoryHandler =
 		const lateSettleComplete = coverage.lateSettleAccount !== accountId;
 		return {
 			billing_account_id: accountId,
-            environment,
+			environment,
 			algorithms: [...algorithms, ...copies],
 			complete:
 				coverage.known &&
@@ -184,7 +184,7 @@ export const createAlgorithmApplyHandler =
 				approval: "existing-lane-v1",
 			});
 			const checks = await tx.execute(
-				sql`select (config = ${expected}::jsonb and risk_start = ${approved.riskStart} and desired_enabled = 0 and exists (select 1 from poly_algorithm_observations o where o.billing_account_id=poly_algorithm_controls.billing_account_id and o.environment=poly_algorithm_controls.environment and o.algorithm_id=poly_algorithm_controls.algorithm_id and o.observed_revision=poly_algorithm_controls.revision and o.stop_status='STOPPED' and o.observed_at >= now() - interval '10 seconds' and o.observed_at <= now())) as approved from poly_algorithm_controls where billing_account_id=${accountId} and environment=${control.environment} and algorithm_id=${input.algorithm_id}`,
+				sql`select (config = ${expected}::jsonb and risk_start = ${approved.riskStart.toISOString()}::timestamptz and desired_enabled = 0 and exists (select 1 from poly_algorithm_observations o where o.billing_account_id=poly_algorithm_controls.billing_account_id and o.environment=poly_algorithm_controls.environment and o.algorithm_id=poly_algorithm_controls.algorithm_id and o.observed_revision=poly_algorithm_controls.revision and o.stop_status='STOPPED' and o.observed_at >= now() - interval '10 seconds' and o.observed_at <= now())) as approved from poly_algorithm_controls where billing_account_id=${accountId} and environment=${control.environment} and algorithm_id=${input.algorithm_id}`,
 			);
 			if (!(checks[0] as { approved: boolean } | undefined)?.approved)
 				return {
