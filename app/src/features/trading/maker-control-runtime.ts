@@ -66,7 +66,7 @@ export function startMakerControlRuntime(deps: {
 				observedRevision: number;
 				leaderEpoch: number;
 				buildSha: string;
-				stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED";
+				stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 				observedAt: Date;
 			},
 		): Promise<void>;
@@ -78,7 +78,7 @@ export function startMakerControlRuntime(deps: {
 		row: Control,
 		value: {
 			observedRevision: number;
-			stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED";
+			stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 			observedAt: Date;
 		},
 	) =>
@@ -97,13 +97,62 @@ export function startMakerControlRuntime(deps: {
 	const inflight = new Map<string, number>();
 	// Recovery belongs to this leader instance and the exact durable revision.
 	const admitted = new Map<string, number>();
+	const enabledObservations = new Map<
+		string,
+		{ revision: number; at: number; pending: boolean }
+	>();
+	const acknowledgeEnabled = (row: Control) => {
+		const account = row.billingAccountId;
+		if (
+			!active() ||
+			admitted.get(account) !== row.revision ||
+			!fence.allows(account, row.revision)
+		)
+			return;
+		let state = enabledObservations.get(account);
+		if (!state || state.revision !== row.revision) {
+			state = {
+				revision: row.revision,
+				at: Number.NEGATIVE_INFINITY,
+				pending: false,
+			};
+			enabledObservations.set(account, state);
+		}
+		if (state.pending || performance.now() - state.at < 5_000) return;
+		state.pending = true;
+		const snapshot = state;
+		void Promise.resolve(
+			observe(row, {
+				observedRevision: row.revision,
+				stopStatus: "ENABLED",
+				observedAt: new Date(),
+			}),
+		)
+			.then(() => {
+				snapshot.at = performance.now();
+			})
+			.catch(() =>
+				deps.emit(
+					{
+						event: EVENT_NAMES.POLY_MAKER_CONTROL,
+						billing_account_id: account,
+						revision: row.revision,
+						phase: "observation_failed",
+					},
+					"maker observation failed",
+				),
+			)
+			.finally(() => {
+				snapshot.pending = false;
+			});
+	};
 	const started = new Map<
 		string,
 		{
 			revision: number;
 			at: number;
 			observedAt: number;
-			status?: "STOPPING" | "STOPPED" | "UNCONFIRMED";
+			status?: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 			scan: { after?: string; complete: boolean };
 		}
 	>();
@@ -177,8 +226,10 @@ export function startMakerControlRuntime(deps: {
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
-					if (row.desiredEnabled && admitted.get(account) === row.revision)
+					if (row.desiredEnabled && admitted.get(account) === row.revision) {
+						acknowledgeEnabled(row);
 						continue;
+					}
 					admitted.delete(account);
 					const lane = deps.lanes.find(
 						(candidate) => candidate.billingAccountId === account,
@@ -318,6 +369,7 @@ export function startMakerControlRuntime(deps: {
 						if (row.desiredEnabled) {
 							if (confirmed) {
 								admitted.set(account, row.revision);
+								acknowledgeEnabled(row);
 								started.delete(account);
 								reconcile();
 							}

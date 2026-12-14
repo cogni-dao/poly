@@ -14,7 +14,7 @@ export type MakerControlObservation = {
 	observedRevision: number;
 	leaderEpoch: number;
 	buildSha: string;
-	stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED";
+	stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 	observedAt: Date;
 };
 

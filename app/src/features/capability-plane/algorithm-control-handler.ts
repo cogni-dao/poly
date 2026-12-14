@@ -78,8 +78,11 @@ export const algorithmInventoryHandler =
 							? "future_timestamp"
 							: now - time >= 10_000
 								? "stale"
-								: row.stop_status !== "STOPPED" &&
-										row.stop_status !== "STOPPING"
+								: !(row.desired_enabled === 1
+											? row.stop_status === "ENABLED"
+											: row.desired_enabled === 0 &&
+												(row.stop_status === "STOPPED" ||
+													row.stop_status === "STOPPING"))
 									? "unconfirmed"
 									: null;
 			return {

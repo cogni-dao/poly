@@ -579,6 +579,100 @@ describe("maker recovery", () => {
 });
 
 describe("leader maker control runtime", () => {
+	it("acknowledges and refreshes an admitted On revision, then observes Off", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 2,
+			updatedAt: new Date(),
+		};
+		const observations: { observedRevision: number; stopStatus: string }[] = [];
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [{ ...row }]),
+				setObservation: vi.fn(async (_key, value) => {
+					observations.push(value);
+				}),
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () => ({}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(
+				observations.filter((o) => o.stopStatus === "ENABLED"),
+			).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(
+				observations.filter((o) => o.stopStatus === "ENABLED"),
+			).toHaveLength(2);
+			row.desiredEnabled = false;
+			row.revision = 3;
+			row.updatedAt = new Date();
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(
+				observations.filter((o) => o.stopStatus === "ENABLED"),
+			).toHaveLength(2);
+			expect(observations).toContainEqual(
+				expect.objectContaining({ observedRevision: 3, stopStatus: "STOPPED" }),
+			);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+	it("retries a failed enabled observation and stops heartbeats on leader loss", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		let leader = true;
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 2,
+			updatedAt: new Date(),
+		};
+		const setObservation = vi
+			.fn()
+			.mockRejectedValueOnce(new Error("unavailable"))
+			.mockResolvedValue(undefined);
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			lanes: [{ billingAccountId: "acct", venue: "live" }],
+			current: () => leader,
+			emit: vi.fn(),
+			store: { listMakerControls: vi.fn(async () => [row]), setObservation },
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () => ({}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(setObservation).toHaveBeenCalledTimes(2);
+			leader = false;
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(setObservation).toHaveBeenCalledTimes(2);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
 	it("logs a bounded read failure class without error details", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(
@@ -1210,6 +1304,48 @@ describe("maker observation availability", () => {
 			}),
 		]);
 	});
+	it.each([
+		[1, "ENABLED", null],
+		[0, "ENABLED", "unconfirmed"],
+		[1, "STOPPED", "unconfirmed"],
+	] as const)(
+		"validates observation status against desired state",
+		async (desired, status, reason) => {
+			const { algorithmInventoryHandler } = await import(
+				"@/features/capability-plane/algorithm-control-handler"
+			);
+			const row = {
+				environment: "candidate-a",
+				algorithm_id: "poly.market-maker.two-sided",
+				desired_enabled: desired,
+				revision: 4,
+				config: {},
+				policy_valid: true,
+				observed_revision: 4,
+				leader_epoch: 7,
+				build_sha: "sha",
+				stop_status: status,
+				observed_at: new Date(),
+			};
+			const result = await algorithmInventoryHandler(
+				{} as never,
+				"candidate-a",
+				{
+					known: true,
+					makerPolicies: [
+						{ accountId: "acct", config: {}, riskStart: new Date(0) },
+					],
+					lateSettleAccount: null,
+				},
+			)({ execute: vi.fn(async () => [row]) } as never, {}, "acct");
+			expect(result.algorithms[0]?.observation?.availabilityReason).toBe(
+				reason,
+			);
+			expect(result.algorithms[0]?.stopStatus).toBe(
+				desired === 1 ? null : "unavailable",
+			);
+		},
+	);
 	it.each([
 		"missing",
 		"revision_mismatch",
