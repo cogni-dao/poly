@@ -13,11 +13,20 @@
 
 import { defineConfig } from "tsup";
 
-export default defineConfig({
-  entry: ["src/index.ts", "src/browser.ts"],
+export default defineConfig([{
+  entry: ["src/index.ts"],
   format: ["esm"],
   dts: false,
   clean: false,
   sourcemap: true,
   platform: "neutral",
-});
+}, {
+  // Keep the production entry's build independent of the local browser entry.
+  entry: ["src/browser.ts"],
+  format: ["esm"],
+  dts: false,
+  clean: false,
+  sourcemap: true,
+  platform: "neutral",
+  splitting: false,
+}]);
