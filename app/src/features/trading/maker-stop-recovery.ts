@@ -10,7 +10,7 @@ import type { LedgerMode, OrderLedger } from "./order-ledger.types";
 /** Process at most one page per pass; only exact venue identities may be canceled. */
 export async function recoverMakerOrders(deps: {
 	ledger: OrderLedger;
-	scan?: { after?: string; complete: boolean };
+	scan?: { after?: string; afterHasOrderId?: boolean; complete: boolean };
 	billingAccountId: string;
 	mode: LedgerMode;
 	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
@@ -26,7 +26,7 @@ export async function recoverMakerOrders(deps: {
 		const rows = await deps.ledger.listMakerRecoveryPage({
 			billingAccountId: deps.billingAccountId,
 			mode: deps.mode,
-			...(after ? { after } : {}),
+			...(after ? { after, afterHasOrderId: scan.afterHasOrderId } : {}),
 		});
 		let next = 0;
 		await Promise.all(
@@ -132,12 +132,14 @@ export async function recoverMakerOrders(deps: {
 		);
 		if (rows.length < 100) {
 			delete scan.after;
+			delete scan.afterHasOrderId;
 			scan.complete = true;
 			return complete;
 		}
 		after = rows[rows.length - 1]?.client_order_id;
 		if (!after) throw new Error("maker_recovery_cursor_missing");
 		scan.after = after;
+		scan.afterHasOrderId = Boolean(rows[rows.length - 1]?.order_id);
 		scan.complete = complete;
 		return false;
 	}

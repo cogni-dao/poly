@@ -188,6 +188,56 @@ describe("maker recovery", () => {
 		expect(cancel).toHaveBeenCalledTimes(1);
 		expect(updateStatus).toHaveBeenCalledTimes(1);
 	});
+	it("cancels known maker orders before a backlog of unidentified submissions", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/trading/maker-stop-recovery"
+		);
+		const unknown = Array.from({ length: 150 }, (_, i) => ({
+			client_order_id: `a${String(i).padStart(3, "0")}`,
+			order_id: null,
+		}));
+		const known = { client_order_id: "z-known", order_id: "venue-known" };
+		const listMakerRecoveryPage = vi.fn(
+			async (opts: { after?: string; afterHasOrderId?: boolean }) => {
+				const rows = [...unknown, known].sort(
+					(a, b) =>
+						Number(!a.order_id) - Number(!b.order_id) ||
+						a.client_order_id.localeCompare(b.client_order_id),
+				);
+				const after = opts.after;
+				const filtered =
+					after === undefined
+						? rows
+						: rows.filter(
+								(row) =>
+									Number(!row.order_id) > Number(!opts.afterHasOrderId) ||
+									(Boolean(row.order_id) === opts.afterHasOrderId &&
+										row.client_order_id > after),
+							);
+				return filtered.slice(0, 100);
+			},
+		);
+		const cancel = vi.fn(async () => ({ status: "unconfirmed" as const }));
+		const scan = { complete: true };
+		const args = {
+			scan,
+			ledger: { listMakerRecoveryPage, updateStatus: vi.fn() } as never,
+			billingAccountId: "account",
+			mode: "live" as const,
+			report: vi.fn(),
+			cancel,
+			read: vi.fn(async (id: string) => ({
+				found: { order_id: id, status: "filled" as const, filled_size_usdc: 1 },
+			})) as never,
+		};
+		expect(await recoverMakerOrders(args)).toBe(false);
+		expect(cancel).toHaveBeenCalledWith("venue-known");
+		expect(await recoverMakerOrders(args)).toBe(false);
+		expect(listMakerRecoveryPage).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({ afterHasOrderId: false }),
+		);
+	});
 	it("bounds recovery concurrency and advances through full pages", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/trading/maker-stop-recovery"
@@ -227,7 +277,7 @@ describe("maker recovery", () => {
 		expect(maximum).toBeLessThanOrEqual(4);
 		expect(listMakerRecoveryPage).toHaveBeenNthCalledWith(
 			2,
-			expect.objectContaining({ after: "099" }),
+			expect.objectContaining({ after: "099", afterHasOrderId: true }),
 		);
 	});
 	it("persists an exact cancel acknowledgment and never invents fill evidence", async () => {
