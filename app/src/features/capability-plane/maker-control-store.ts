@@ -102,6 +102,12 @@ export function createMakerControlStore(db: Database) {
 		) {
 			await db.transaction(async (tx) => {
 				await tx.execute(sql`set local statement_timeout = '500ms'`);
+				const heartbeat =
+					await tx.execute(sql`update poly_algorithm_observations o set observed_at = ${observation.observedAt}
+                    where o.billing_account_id = ${key.billingAccountId} and o.environment = ${key.environment} and o.algorithm_id = ${key.algorithmId}
+                    and o.observed_revision = ${observation.observedRevision} and o.leader_epoch = ${observation.leaderEpoch} and o.build_sha = ${observation.buildSha} and o.stop_status = ${observation.stopStatus} and o.observed_at <= ${observation.observedAt}
+                    and exists (select 1 from poly_algorithm_controls c where c.billing_account_id=o.billing_account_id and c.environment=o.environment and c.algorithm_id=o.algorithm_id and c.revision=${observation.observedRevision}) returning o.billing_account_id`);
+				if (heartbeat.length) return;
 				await tx.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, stop_status, observed_at)
         select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.stopStatus}, ${observation.observedAt}
         from poly_algorithm_controls where billing_account_id = ${key.billingAccountId} and environment = ${key.environment} and algorithm_id = ${key.algorithmId} and revision = ${observation.observedRevision}
