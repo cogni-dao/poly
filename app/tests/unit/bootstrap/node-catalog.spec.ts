@@ -110,6 +110,17 @@ describe("this node's langgraph catalog", () => {
     }
   });
 
+  it("binds every tool offered by the shared Cogni coordinator", () => {
+    const resolvable = new Set(
+      [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map(
+        (bound) => bound.contract.name
+      )
+    );
+    for (const toolId of POLY_NODE_LANGGRAPH_CATALOG.cogni.toolIds) {
+      expect(resolvable.has(toolId), toolId).toBe(true);
+    }
+  });
+
   it("grants exactly one bounded write and no trade or policy capability", () => {
     const byId = new Map(
       [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map((bound) => [

@@ -4,7 +4,7 @@
 /**
  * Module: `@bootstrap/ai/node-catalog`
  * Purpose: THIS node's ONE LangGraph catalog: the published catalog (`@cogni-dao/langgraph-graphs`) composed with
- *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`), one narrowing (`work-prioritizer` read-only) and
+ *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`), node-specific tool narrowings and
  *   one omission (`work-closeout`).
  * Scope: Catalog composition only. Declares no graph, holds no tool implementation, and performs no IO. It lives in `bootstrap`,
  *   the composition root, and feeds every consumer: the in-process provider, agent discovery, the dev providers, the access table
@@ -183,6 +183,12 @@ export const POLY_NODE_LANGGRAPH_CATALOG: LangGraphCatalog = createNodeCatalog(
   {
     add: POLY_GRAPHS,
     narrow: {
+      // The released coordinator offers this tool, but Poly has no binding.
+      // Never advertise an unbound tool or let it break graph construction.
+      cogni: {
+        removeToolIds: ["core__account_credits_read"],
+        appendPrompt: "Account credit reads are unavailable on this node; do not call core__account_credits_read.",
+      },
       "work-prioritizer": {
         removeToolIds: [
           "core__work_item_update",

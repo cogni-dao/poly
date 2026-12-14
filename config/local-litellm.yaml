@@ -1,0 +1,17 @@
+model_list:
+  - model_name: local-dev-mini
+    litellm_params:
+      model: openrouter/openai/gpt-4o-mini
+      api_key: os.environ/OPENROUTER_API_KEY
+      max_tokens: 512
+    model_info:
+      display_name: Local development mini
+      mode: chat
+      is_free: true
+      metadata:
+        cogni:
+          default_preferred: true
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+litellm_settings:
+  drop_params: true
