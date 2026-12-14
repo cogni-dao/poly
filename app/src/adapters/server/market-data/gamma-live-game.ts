@@ -67,6 +67,7 @@ const GammaGameMarketSchema = z
 		clobTokenIds: z.string().nullish(),
 		acceptingOrders: z.boolean().nullish(),
 		closed: z.boolean().nullish(),
+		endDate: z.string().nullish(),
 		volumeNum: z.number().nullish(),
 		orderPriceMinTickSize: z.number().nullish(),
 		/** JSON-encoded string array of prices, index-aligned with the outcomes. */
@@ -103,6 +104,7 @@ export interface GammaMarketGame {
 	readonly sportsMarketType: string | null;
 	readonly acceptingOrders: boolean | null;
 	readonly closed: boolean | null;
+	readonly endDate: string | null;
 	readonly eventId: string | null;
 	readonly eventSlug: string | null;
 	/** Outcome tokens in venue order; null when Gamma's arrays are missing or misaligned. */
@@ -183,6 +185,7 @@ export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 			sportsMarketType: market.sportsMarketType ?? null,
 			acceptingOrders: market.acceptingOrders ?? null,
 			closed: market.closed ?? null,
+			endDate: market.endDate ?? null,
 			eventId: event?.id ?? null,
 			eventSlug,
 			tokens,
@@ -312,9 +315,59 @@ export class GammaLiveGameClient {
 		return [...moneylines, ...totals];
 	}
 
+	/** Preserve each specialized selector's existing lists and report saturation. */
+	async readSelectedUniverse(
+		window: { endDateMin: Date; endDateMax: Date },
+		kind:
+			| "first_live_nba_moneyline"
+			| "live_nba_moneyline_and_total"
+			| "live_soccer_then_nba",
+	): Promise<GammaSportsUniverse> {
+		const truncatedByType: Record<string, number> = {};
+		const moneylines = await this.listMoneylines(
+			window,
+			kind === "first_live_nba_moneyline" ? {} : { tagId: GAMMA_NBA_TAG_ID },
+		);
+		if (moneylines.length >= MONEYLINE_PAGE_LIMIT)
+			truncatedByType["nba:moneyline"] = moneylines.length;
+		const markets = moneylines.map((market) =>
+			kind === "first_live_nba_moneyline"
+				? market
+				: { ...market, sportTag: "nba" },
+		);
+		if (kind !== "first_live_nba_moneyline") {
+			const totals = await this.pageTagged(
+				window,
+				GAMMA_NBA_TAG_ID,
+				"totals",
+				TOTALS_MAX_PAGES,
+			);
+			if (totals.truncated) truncatedByType["nba:totals"] = totals.rows.length;
+			markets.push(
+				...totals.rows.map((market) => ({ ...market, sportTag: "nba" })),
+			);
+		}
+		if (kind === "live_soccer_then_nba") {
+			for (const type of ["moneyline", "spreads"]) {
+				const read = await this.pageTagged(
+					window,
+					GAMMA_SOCCER_TAG_ID,
+					type,
+					SOCCER_MAX_PAGES,
+				);
+				if (read.truncated)
+					truncatedByType[`soccer:${type}`] = read.rows.length;
+				markets.push(
+					...read.rows.map((market) => ({ ...market, sportTag: "soccer" })),
+				);
+			}
+		}
+		return { markets, truncatedByType, pageCapRows: PAGE_LIMIT };
+	}
+
 	/**
-	 * Open markets of one Gamma tag and sports market type whose end date (the
-	 * game start) falls in the window, highest volume first, up to `maxPages`.
+	 * Open markets of one Gamma tag and sports market type whose market end date
+	 * falls in the window, highest volume first, up to `maxPages`.
 	 */
 	private async listTagged(
 		window: { endDateMin: Date; endDateMax: Date },

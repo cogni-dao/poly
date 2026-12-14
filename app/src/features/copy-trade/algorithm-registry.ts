@@ -590,6 +590,9 @@ const lateSettleDefinition: AlgorithmDefinition<
 
 export const MarketMakerConfigSchema = z
 	.object({
+		observationSlots: z.number().int().min(1).max(50).optional(),
+		lookaheadMs: z.number().int().min(60_000).max(86_400_000).optional(),
+		firstEntryWindowMs: z.number().int().min(1_000).max(60_000).optional(),
 		pairSum: z.number().gt(0).lt(2),
 		levels: z.literal(1),
 		sizeShares: z.number().positive(),

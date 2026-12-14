@@ -191,7 +191,10 @@ export interface QuoteDecision {
 }
 
 export interface QuoteVenuePort {
-	placeOrder(intent: OrderIntent): Promise<OrderReceipt>;
+	placeOrder(
+		intent: OrderIntent,
+		dispatchFence?: () => boolean,
+	): Promise<OrderReceipt>;
 	/** Cancel and report the venue's answer; a returned call is not a cancel. */
 	cancelOrder(orderId: string): Promise<CancelOrderOutcome>;
 	/** Authenticated order read, used when a cancel was not confirmed. */
@@ -216,6 +219,8 @@ export interface QuoteSessionDeps {
 		| "recordMakerCancelAck"
 	>;
 	readonly venue: QuoteVenuePort;
+	/** One immutable authorization shared by all legs of the first batch. */
+	readonly initialBatch?: { allowsDispatch(): boolean };
 	/**
 	 * MODE_FIXED_PER_SESSION (task.1791071082) — the venue `venue` dispatches
 	 * to, resolved once when the lane started and stamped on every ledger and
@@ -452,6 +457,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
 	const cancelInterval = deps.clearInterval ?? globalThis.clearInterval;
 
+	let firstBatch: "pending" | "claimed" | "accepted" | "uncertain" = "pending";
 	let state: QuoteSessionState = "synchronizing";
 	let owned: QuoteSessionOrder[] = [];
 	let pending: QuoteTrigger | null = null;
@@ -1224,11 +1230,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		timing: EvaluationTiming,
 		batch: DecisionBatch | null = null,
-	): Promise<void> {
+		dispatchFence?: () => boolean,
+	): Promise<"unsent" | "accepted" | "uncertain"> {
 		if (batch !== null && !batch.carry) {
 			await batch.gate;
 			// STOP_WINS — a stop while the first side's row committed places nothing here.
-			if (stopping) return;
+			if (stopping) return "unsent";
 		}
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
@@ -1310,7 +1317,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					},
 					"quote slot already holds an open ledger row; resyncing",
 				);
-				return;
+				return "unsent";
 			}
 			throw error;
 		}
@@ -1326,12 +1333,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					observed_at: new Date(deps.now()).toISOString(),
 				},
 			});
-			return;
+			return "unsent";
 		}
 		const sentAtMs = deps.now();
 		let receipt: OrderReceipt;
 		try {
-			receipt = await deps.venue.placeOrder(intent);
+			receipt = await deps.venue.placeOrder(intent, dispatchFence);
 		} catch (error) {
 			const code = errorCode(error);
 			placeCooldown.set(
@@ -1379,7 +1386,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				},
 				"quote placement failed",
 			);
-			return;
+			return refusalReason ? "unsent" : "uncertain";
 		}
 		// The order rests once the venue acknowledges it; the ledger receipt
 		// write below is bookkeeping, timed separately.
@@ -1413,7 +1420,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			});
 		} catch (error) {
 			await withdrawUnrecorded(clientOrderId, receipt, ownedOrder, error);
-			return;
+			return "uncertain";
 		}
 		markFillRecorded(clientOrderId);
 		const recordedAtMs = deps.now();
@@ -1446,6 +1453,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			},
 			"quote acknowledged by the venue",
 		);
+		return receipt.order_id && receipt.status !== "error"
+			? "accepted"
+			: "uncertain";
 	}
 
 	/**
@@ -1867,6 +1877,27 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			await recordChanged();
 			if (stopping) return;
 		}
+		if (deps.initialBatch && firstBatch === "uncertain") {
+			setState("blocked", { reason: "initial_batch_uncertain" });
+			return;
+		}
+		if (
+			deps.initialBatch &&
+			firstBatch === "pending" &&
+			!deps.initialBatch.allowsDispatch()
+		) {
+			stopping = true;
+			cancelInterval(resyncTimer);
+			pending = null;
+			setState("stopped", { reason: "initial_batch_expired" });
+			return;
+		}
+		const initial =
+			deps.initialBatch && firstBatch === "pending" && placements.length > 0
+				? deps.initialBatch
+				: undefined;
+		if (initial) firstBatch = "claimed";
+		const dispatchFence = initial ? () => initial.allowsDispatch() : undefined;
 		let gateOpen: () => void = () => {};
 		let gateFail: (error: unknown) => void = () => {};
 		const gate = new Promise<void>((resolve, reject) => {
@@ -1887,16 +1918,50 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					batched
 						? { carry: index === 0, gate, open: gateOpen, fail: gateFail }
 						: null,
+					dispatchFence,
 				),
 			),
 		);
+		if (initial) {
+			if (
+				placed.some(
+					(result) =>
+						result.status === "rejected" || result.value === "uncertain",
+				)
+			) {
+				firstBatch = "uncertain";
+			} else if (
+				placed.some(
+					(result) =>
+						result.status === "fulfilled" && result.value === "accepted",
+				)
+			) {
+				firstBatch = "accepted";
+			} else {
+				stopping = true;
+				cancelInterval(resyncTimer);
+				pending = null;
+				setState("stopped", { reason: "initial_batch_unsent" });
+				return;
+			}
+		}
 		const placeFailure = placed.find((result) => result.status === "rejected");
 		if (placeFailure && placeFailure.status === "rejected") {
 			throw placeFailure.reason;
 		}
-		setState(owned.length > 0 ? "resting" : "ready", {
-			reason: decision.reason,
-		});
+		setState(
+			firstBatch === "uncertain"
+				? "blocked"
+				: owned.length > 0
+					? "resting"
+					: "ready",
+			{
+				reason:
+					firstBatch === "uncertain"
+						? "initial_batch_uncertain"
+						: decision.reason,
+			},
+		);
 	}
 
 	function drain(): Promise<void> {

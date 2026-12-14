@@ -306,6 +306,95 @@ describe("rankMarkets", () => {
 	});
 });
 
+/** Prepare explicit NS witnesses while keeping the live ranking fixture independent. */
+function entryFixture(
+	markets: readonly MarketMakerGameMarket[],
+	clock: { ms: number },
+) {
+	const tokens = [
+		{ tokenId: "1", outcome: "A" },
+		{ tokenId: "2", outcome: "B" },
+	];
+	const witnesses = new Map(
+		markets.map((market) => [
+			market.conditionId,
+			{
+				...market,
+				eventId: `event-${market.conditionId}`,
+				endDate: new Date(NOW + 7_200_000).toISOString(),
+				tokens,
+				state: {
+					...market.state,
+					teams: [],
+					period: "NS",
+					ended: false,
+					score: null,
+					startedAt: new Date(NOW + 120_000).toISOString(),
+					finishedAt: null,
+					sport: "soccer",
+				},
+			},
+		]),
+	);
+	const callbacks = new Map<string, () => void>();
+	const createFeed: Parameters<typeof startMarketMakerLane>[0]["createFeed"] = (
+		assignment,
+	) => {
+		const market = witnesses.get(assignment.conditionId);
+		if (!market) throw new Error("missing entry market fixture");
+		return {
+			current: () => ({
+				conditionId: assignment.conditionId,
+				tokens: tokens.map((token) => ({
+					...token,
+					book: {
+						bestBid: 0.48,
+						bestAsk: 0.49,
+						bestBidShares: 100,
+						bestAskShares: 100,
+						observedAtMs: clock.ms,
+					},
+					metadata: {
+						tickSize: 0.01,
+						minOrderShares: 5,
+						minOrderUsdc: 1,
+						feeRateBps: 0,
+						negRisk: false,
+						acceptingOrders: true,
+						observedAtMs: clock.ms,
+					},
+				})),
+				game: {
+					startedAtMs: NOW + 120_000,
+					ended: false,
+					period: market.state.period,
+					observedAtMs: clock.ms,
+				},
+			}),
+			gameObservation: () => ({ market, observedAtMs: clock.ms }),
+			subscribe: () => () => {},
+			subscribeGame: (callback) => {
+				callbacks.set(assignment.conditionId, callback);
+				return () => callbacks.delete(assignment.conditionId);
+			},
+			stop() {},
+			refresh: async () => {},
+			bookQuality: () => ({}),
+		};
+	};
+	return {
+		tokens,
+		witnesses,
+		createFeed,
+		transition(id: string) {
+			const market = witnesses.get(id);
+			if (!market) throw new Error("missing witness");
+			market.state.period = "1H";
+			callbacks.get(id)?.();
+		},
+	};
+}
+
 describe("ranked_universe lane selector", () => {
 	it("admits the top X, logs one rank line per re-rank, and releases a market after three re-ranks below the band", async () => {
 		const timers: Array<() => void> = [];
@@ -327,7 +416,12 @@ describe("ranked_universe lane selector", () => {
 				return capture;
 			},
 		};
-		let listed = fixture30();
+		const clock = { ms: NOW };
+		const live = fixture30();
+		const entry = entryFixture(live.slice(0, 6), clock);
+		let listed = live.map(
+			(market) => entry.witnesses.get(market.conditionId) ?? market,
+		);
 		const lane = startMarketMakerLane({
 			lane: {
 				lane: "candidate-a",
@@ -335,31 +429,19 @@ describe("ranked_universe lane selector", () => {
 				createdByUserId: "user",
 				venue: "live",
 				market: { kind: "ranked_universe", liveSlots: 3, paperSlots: 2 },
-				config: DEFAULT_MARKET_MAKER_CONFIG,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 6 },
 				maxMarkets: 20,
 			},
 			plannerDigest: "digest-1",
 			listGameMarkets: async () => listed,
-			readConditionTokens: async () => [
-				{ tokenId: "1", outcome: "A" },
-				{ tokenId: "2", outcome: "B" },
-			],
-			createFeed: (assignment) => ({
-				current: () => ({
-					conditionId: assignment.conditionId,
-					tokens: [],
-					game: {
-						startedAtMs: 0,
-						ended: false,
-						period: "2H",
-						observedAtMs: NOW,
-					},
-				}),
-				subscribe: () => () => {},
-				stop() {},
-				refresh: async () => {},
-				bookQuality: () => ({}),
+			listUniverse: async () => ({
+				markets: listed,
+				truncatedByType: {},
+				pageCapRows: 2500,
 			}),
+			readConditionTokens: async () => entry.tokens,
+			createFeed: entry.createFeed,
+			captureExecution: () => () => true,
 			startJob: (assignment) => {
 				started.push(assignment.conditionId);
 				return {
@@ -370,7 +452,7 @@ describe("ranked_universe lane selector", () => {
 				};
 			},
 			logger: capture,
-			now: () => NOW,
+			now: () => clock.ms,
 			setTimeout: ((fn: () => void) => {
 				timers.push(fn);
 				return 0;
@@ -387,8 +469,18 @@ describe("ranked_universe lane selector", () => {
 			await settle();
 		};
 		const rankLines = () =>
-			lines.filter((l) => l.event === "poly.market_maker.rank");
+			lines.filter(
+				(l) =>
+					l.event === "poly.market_maker.rank" &&
+					l.ranker_version === "market-ranker/v0",
+			);
+		await lane.setExecution(true);
 		await settle();
+		clock.ms += 1_000;
+		for (const n of [6, 5, 4]) entry.transition(cid(n));
+		listed = live;
+		lines.length = 0;
+		await run();
 		expect(started).toEqual([6, 5, 4].map(cid));
 		expect(rankLines()).toHaveLength(1);
 		expect(rankLines()[0]).toMatchObject({
@@ -406,7 +498,7 @@ describe("ranked_universe lane selector", () => {
 		const chosen = rankLines()[0]?.chosen as Array<Record<string, unknown>>;
 		expect(chosen[0]).toMatchObject({
 			condition_id: cid(6),
-			held: false,
+			held: true,
 			rank: 1,
 			sport: "soccer",
 			market_type: "moneyline",
@@ -432,6 +524,7 @@ describe("ranked_universe lane selector", () => {
 				strikes: 3,
 			}),
 		);
+		entry.transition(cid(3));
 		expect(started).toEqual([6, 5, 4, 3].map(cid));
 		expect(rankLines()).toHaveLength(4);
 		await lane.stop();
@@ -503,7 +596,9 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 });
 
 describe("ranked_universe lane idle reason and truncation", () => {
-	it("reports truncated lists on the rank line and all_live_markets_running when every planned market is held", async () => {
+	it("reports truncation and keeps all previously admitted markets held", async () => {
+		const started: string[] = [];
+		const stopped: string[] = [];
 		const timers: Array<() => void> = [];
 		const lines: Array<Record<string, unknown>> = [];
 		const capture = {
@@ -521,6 +616,14 @@ describe("ranked_universe lane idle reason and truncation", () => {
 				return capture;
 			},
 		};
+		const clock = { ms: NOW };
+		const live = [
+			game(1, { sportTag: "soccer" }),
+			game(2, { sportTag: "soccer" }),
+		];
+		const entry = entryFixture(live, clock);
+		let truncated = false;
+		let listed = [...entry.witnesses.values()];
 		const lane = startMarketMakerLane({
 			lane: {
 				lane: "candidate-a",
@@ -528,46 +631,31 @@ describe("ranked_universe lane idle reason and truncation", () => {
 				createdByUserId: "user",
 				venue: "live",
 				market: { kind: "ranked_universe", liveSlots: 3, paperSlots: 0 },
-				config: DEFAULT_MARKET_MAKER_CONFIG,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 3 },
 				maxMarkets: 20,
 			},
 			listUniverse: async () => ({
-				markets: [
-					game(1, { sportTag: "soccer" }),
-					game(2, { sportTag: "soccer" }),
-				],
-				truncatedByType: { "all:totals": 2_500 },
+				markets: listed,
+				truncatedByType: truncated ? { "all:totals": 2_500 } : {},
 				pageCapRows: 2_500,
 			}),
 			listGameMarkets: async () => {
 				throw new Error("the ranked selector reads listUniverse");
 			},
-			readConditionTokens: async () => [
-				{ tokenId: "1", outcome: "A" },
-				{ tokenId: "2", outcome: "B" },
-			],
-			createFeed: (assignment) => ({
-				current: () => ({
-					conditionId: assignment.conditionId,
-					tokens: [],
-					game: {
-						startedAtMs: 0,
-						ended: false,
-						period: "2H",
-						observedAtMs: NOW,
+			readConditionTokens: async () => entry.tokens,
+			createFeed: entry.createFeed,
+			captureExecution: () => () => true,
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return {
+					state: () => "resting",
+					stop: async () => {
+						stopped.push(assignment.conditionId);
 					},
-				}),
-				subscribe: () => () => {},
-				stop() {},
-				refresh: async () => {},
-				bookQuality: () => ({}),
-			}),
-			startJob: () => ({
-				state: () => "resting",
-				stop: async () => {},
-			}),
+				};
+			},
 			logger: capture,
-			now: () => NOW,
+			now: () => clock.ms,
 			setTimeout: ((fn: () => void) => {
 				timers.push(fn);
 				return 0;
@@ -579,18 +667,45 @@ describe("ranked_universe lane idle reason and truncation", () => {
 				await new Promise((resolve) => setImmediate(resolve));
 			}
 		};
+		await lane.setExecution(true);
 		await settle();
+		clock.ms += 1_000;
+		entry.transition(cid(2));
+		entry.transition(cid(1));
+		listed = live.map((market) => ({
+			...market,
+			eventId: `event-${market.conditionId}`,
+			endDate: new Date(NOW + 7_200_000).toISOString(),
+			tokens: entry.tokens,
+			state: {
+				...market.state,
+				teams: [],
+				period: "1H",
+				ended: false,
+				score: null,
+				startedAt: new Date(NOW - 1_000).toISOString(),
+				finishedAt: null,
+				sport: "soccer",
+			},
+		}));
+		truncated = true;
+		lines.length = 0;
 		timers.shift()?.();
 		await settle();
-		const rank = lines.filter((l) => l.event === "poly.market_maker.rank");
+		const rank = lines.filter(
+			(l) =>
+				l.event === "poly.market_maker.rank" &&
+				l.ranker_version === "market-ranker/v0",
+		);
 		expect(rank[0]).toMatchObject({
 			truncated_by_type: { "all:totals": 2_500 },
 			page_cap_rows: 2_500,
 		});
-		const pending = lines.filter((l) => l.phase === "market_pending");
-		expect(pending.at(-1)).toMatchObject({
-			reason: "all_live_markets_running",
-		});
+		expect(started).toEqual([cid(2), cid(1)]);
+		expect(stopped).toEqual([]);
+		expect(lines).toContainEqual(
+			expect.objectContaining({ phase: "entry_scan_incomplete" }),
+		);
 		await lane.stop();
 	});
 });

@@ -85,9 +85,12 @@ export type MarketMakerMetadataReader = (
  */
 export interface MarketMakerGameMarket {
 	readonly conditionId: string;
+	readonly eventId?: string | null;
+	readonly tokens?: readonly { tokenId: string; outcome: string }[] | null;
 	readonly sportsMarketType: string | null;
 	readonly acceptingOrders: boolean | null;
 	readonly closed: boolean | null;
+	readonly endDate?: string | null;
 	readonly eventSlug: string | null;
 	readonly state: SportsEventState | null;
 	/** Lifetime traded volume, USD; absent or null when the list does not say. */
@@ -531,7 +534,9 @@ export interface MarketMakerFactsFeedDeps {
 	readonly assignment: MarketMakerAssignment;
 	readonly books: MarketMakerBookSource;
 	readonly readMetadata: MarketMakerMetadataReader;
-	readonly readGame: (conditionId: string) => Promise<SportsEventState | null>;
+	readonly readGame: (
+		conditionId: string,
+	) => Promise<SportsEventState | MarketMakerGameMarket | null>;
 	readonly wallNow: () => number;
 	readonly logger: LoggerPort;
 	readonly metadataRefreshMs?: number;
@@ -546,6 +551,14 @@ export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
 });
 
 export interface MarketMakerFactsFeedHandle extends MarketMakerFactsFeed {
+	subscribeMetadata?(onObservation: () => void): () => void;
+	readonly gameGapLimitMs?: number;
+	subscribeGame?(onObservation: () => void): () => void;
+	gameObservation?(): {
+		readonly market: MarketMakerGameMarket | null;
+		readonly observedAtMs: number;
+		readonly sequence?: number;
+	} | null;
 	/** Run both polls once now; resolves when both reads settle. */
 	refresh(): Promise<void>;
 	bookQuality(): Readonly<Record<string, string | null>>;
@@ -567,7 +580,15 @@ export function createMarketMakerFactsFeed(
 	const metadata = new Map<string, MarketMakerTokenMetadata | null>();
 	let game: MarketMakerGameState | null = null;
 	let gameSignature: string | null = null;
+	let observation: {
+		market: MarketMakerGameMarket | null;
+		observedAtMs: number;
+		sequence: number;
+	} | null = null;
+	let gameReadSequence = 0;
 	const listeners = new Set<(observedAtMs: number) => void>();
+	const gameListeners = new Set<() => void>();
+	const metadataListeners = new Set<() => void>();
 	let stopped = false;
 
 	const notify = (observedAtMs: number) => {
@@ -595,12 +616,18 @@ export function createMarketMakerFactsFeed(
 			}
 		}
 		if (changed && !stopped) notify(deps.wallNow());
+		if (!stopped) for (const listener of metadataListeners) listener();
 	}
 
 	async function refreshGame(): Promise<void> {
+		const sequence = ++gameReadSequence;
 		try {
-			const state = await deps.readGame(assignment.conditionId);
+			const read = await deps.readGame(assignment.conditionId);
+			if (stopped || sequence !== gameReadSequence) return;
 			const observedAtMs = deps.wallNow();
+			const market = read !== null && "conditionId" in read ? read : null;
+			const state = market ? market.state : (read as SportsEventState | null);
+			observation = { market, observedAtMs, sequence };
 			game = gameFromState(state, observedAtMs);
 			const signature = JSON.stringify(
 				game && { s: game.startedAtMs, e: game.ended, p: game.period },
@@ -619,8 +646,11 @@ export function createMarketMakerFactsFeed(
 				);
 				if (!stopped) notify(observedAtMs);
 			}
+			for (const listener of gameListeners) listener();
 		} catch {
-			// Keep the last read; the planner blocks once it is 60 s old.
+			if (stopped || sequence !== gameReadSequence) return;
+			observation = { market: null, observedAtMs: deps.wallNow(), sequence };
+			for (const listener of gameListeners) listener();
 		}
 	}
 
@@ -636,6 +666,19 @@ export function createMarketMakerFactsFeed(
 	(gameTimer as { unref?: () => void }).unref?.();
 
 	return {
+		subscribeMetadata(onObservation) {
+			metadataListeners.add(onObservation);
+			return () => metadataListeners.delete(onObservation);
+		},
+		gameGapLimitMs: Math.min(
+			60_000,
+			2 * (deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs),
+		),
+		gameObservation: () => observation,
+		subscribeGame(onObservation) {
+			gameListeners.add(onObservation);
+			return () => gameListeners.delete(onObservation);
+		},
 		current(): MarketMakerMarketFacts | null {
 			return {
 				conditionId: assignment.conditionId,
@@ -662,7 +705,9 @@ export function createMarketMakerFactsFeed(
 			return () => listeners.delete(onChange);
 		},
 		async refresh() {
-			await Promise.all([refreshMetadata(), refreshGame()]);
+			// Populate metadata first so the initial game observation sees full facts.
+			await refreshMetadata();
+			await refreshGame();
 		},
 		bookQuality() {
 			return Object.fromEntries(
@@ -686,6 +731,8 @@ export function createMarketMakerFactsFeed(
 			cancelInterval(gameTimer);
 			unsubscribeBooks();
 			listeners.clear();
+			gameListeners.clear();
+			metadataListeners.clear();
 		},
 	};
 }

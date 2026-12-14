@@ -193,6 +193,9 @@ export interface MarketMakerInput {
 }
 
 export interface MarketMakerConfig {
+	readonly observationSlots: number;
+	readonly lookaheadMs: number;
+	readonly firstEntryWindowMs: number;
 	/** Most the pair of bids may cost per share pair. */
 	readonly pairSum: number;
 	/** Price levels per side. Version 0 quotes exactly one. */
@@ -217,6 +220,9 @@ export interface MarketMakerConfig {
 }
 
 export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
+	observationSlots: 1,
+	lookaheadMs: 14_400_000,
+	firstEntryWindowMs: 30_000,
 	pairSum: 0.99,
 	levels: 1,
 	sizeShares: 5,

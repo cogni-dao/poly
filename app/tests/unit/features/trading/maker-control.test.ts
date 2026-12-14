@@ -1496,6 +1496,138 @@ describe("leader maker control runtime", () => {
 		await runtime.stop();
 		vi.useRealTimers();
 	});
+	it("keeps observers running across Off/On/Off and only restarts on policy change", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/trading/maker-control-runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: false,
+			revision: 1,
+			config: { ...VALID_POLICY, maxMarkets: 2 },
+			riskStart: new Date(1000),
+			updatedAt: new Date(),
+		};
+		const events: string[] = [];
+		const executor = {
+			placeIntent: vi.fn(async (_i: unknown, fence: () => boolean) => {
+				if (!fence()) throw new Error("fenced");
+				return { ok: true };
+			}),
+			cancelOrderWithOutcome: vi.fn(),
+			getOrder: vi.fn(),
+		};
+		const runtime = startMakerControlRuntime({
+			environment: "candidate-a",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [{ ...row }]),
+				setObservation: vi.fn(async () => {}),
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () => executor as never,
+		});
+		runtime.setObserver(async (control) => {
+			events.push(`boot:r${control.revision}`);
+			return {
+				enable: async () => {
+					events.push(`enable:r${control.revision}`);
+				},
+				disable: async () => {
+					events.push(`disable:r${control.revision}`);
+				},
+				stop: async () => {
+					events.push(`stop:r${control.revision}`);
+				},
+			};
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(events).toEqual(["boot:r1"]);
+			expect(runtime.capture("acct")).toBeNull();
+
+			row.desiredEnabled = true;
+			row.revision = 2;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(events).toEqual(["boot:r1", "enable:r1"]);
+			const captured = runtime.capture("acct");
+			expect(captured?.()).toBe(true);
+			await expect(
+				runtime.place("acct", executor as never, {} as never, () => false),
+			).rejects.toThrow("fenced");
+			await expect(
+				runtime.place("acct", executor as never, {} as never, () => true),
+			).resolves.toEqual({ ok: true });
+
+			row.desiredEnabled = false;
+			row.revision = 3;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(events).toEqual(["boot:r1", "enable:r1", "disable:r1"]);
+			expect(captured?.()).toBe(false);
+
+			row.revision = 4;
+			row.config = { ...VALID_POLICY, maxMarkets: 3 };
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(events).toEqual([
+				"boot:r1",
+				"enable:r1",
+				"disable:r1",
+				"stop:r1",
+				"boot:r4",
+			]);
+		} finally {
+			await runtime.stop();
+			expect(events.at(-1)).toBe("stop:r4");
+			vi.useRealTimers();
+		}
+	});
+	it("resolves and validates entry config defaults from account control policy", async () => {
+		const { resolveMarketMakerEntryConfig } = await import(
+			"@/bootstrap/jobs/market-maker-quote.job"
+		);
+		const baseConfig = {
+			pairSum: 0.98,
+			levels: 1 as const,
+			sizeShares: 5,
+			maxSpreadCents: 6,
+			inventoryCapShares: 20,
+			marketCapUsd: 20,
+			realizedLegCap: false,
+		};
+		const resolved = resolveMarketMakerEntryConfig(
+			baseConfig,
+			{ kind: "ranked_universe", liveSlots: 12, paperSlots: 0 },
+			20,
+			"live",
+		);
+		expect(resolved).toMatchObject({
+			observationSlots: 20,
+			lookaheadMs: 14_400_000,
+			firstEntryWindowMs: 30_000,
+		});
+		expect(
+			resolveMarketMakerEntryConfig(
+				{ ...baseConfig, observationSlots: 21 },
+				{ kind: "ranked_universe", liveSlots: 12, paperSlots: 0 },
+				20,
+				"live",
+			),
+		).toBeNull();
+		expect(
+			resolveMarketMakerEntryConfig(
+				{ ...baseConfig, observationSlots: 21 },
+				{ kind: "ranked_universe", liveSlots: 12, paperSlots: 0 },
+				20,
+				"paper",
+			),
+		).toMatchObject({ observationSlots: 21 });
+	});
 });
 
 describe("maker non-execution proof", () => {
