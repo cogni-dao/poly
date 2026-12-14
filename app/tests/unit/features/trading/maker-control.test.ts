@@ -105,6 +105,115 @@ describe("maker enable policy and idempotency", () => {
 		expected_revision: 2,
 		idempotency_key: "k",
 	};
+	it("uses a distinct local policy marker in seed, inventory and enable checks", async () => {
+		const { PgDialect } = await import("drizzle-orm/pg-core");
+		const { createMakerControlStore } = await import(
+			"@/features/capability-plane/maker-control-store"
+		);
+		const { createAlgorithmApplyHandler, algorithmInventoryHandler } =
+			await import("@/features/capability-plane/algorithm-control-handler");
+		const dialect = new PgDialect();
+		const statements: unknown[] = [];
+		const execute = vi.fn(
+			async (query: Parameters<typeof dialect.sqlToQuery>[0]) => {
+				statements.push(...dialect.sqlToQuery(query).params);
+				return [{ matches: true, approved: true }];
+			},
+		);
+		await createMakerControlStore({
+			transaction: async (fn: (tx: unknown) => unknown) => fn({ execute }),
+		} as never).seedControl({
+			billingAccountId: "account",
+			environment: "local",
+			algorithmId: input.algorithm_id,
+			desiredEnabled: false,
+			config: {},
+			riskStart: new Date(0),
+		});
+		expect(
+			statements.some(
+				(value) =>
+					typeof value === "string" &&
+					value.includes('"approval":"local-policy-v1"'),
+			),
+		).toBe(true);
+		statements.length = 0;
+		const handlerExecute = vi
+			.fn()
+			.mockResolvedValueOnce([
+				{ environment: "local", revision: 2, desired_enabled: 0 },
+			])
+			.mockResolvedValueOnce([])
+			.mockImplementation(execute);
+		await createAlgorithmApplyHandler(
+			{ accountId: "account", config: {}, riskStart: new Date(0) },
+			"local",
+		)({ execute: handlerExecute } as never, input, context);
+		expect(
+			statements.some(
+				(value) =>
+					typeof value === "string" &&
+					value.includes('"approval":"local-policy-v1"'),
+			),
+		).toBe(true);
+		statements.length = 0;
+		await algorithmInventoryHandler(
+			{ resolveEffectiveKind: vi.fn() } as never,
+			"local",
+			{
+				known: true,
+				makerPolicies: [
+					{ accountId: "account", config: {}, riskStart: new Date(0) },
+				],
+				lateSettleAccount: null,
+			},
+		)(
+			{
+				execute: vi.fn(async (query) => {
+					statements.push(...dialect.sqlToQuery(query).params);
+					return [];
+				}),
+			} as never,
+			{},
+			"account",
+		);
+		expect(
+			statements.some(
+				(value) =>
+					typeof value === "string" &&
+					value.includes('"approval":"local-policy-v1"'),
+			),
+		).toBe(true);
+	});
+	it("permits local enable only with matching policy and stop proof, never production", async () => {
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const policy = { accountId: "account", config: {}, riskStart: new Date(0) };
+		for (const [environment, approved, expected] of [
+			["local", true, "ok"],
+			["local", false, "conflict"],
+			["production", true, "conflict"],
+		] as const) {
+			const execute = vi
+				.fn()
+				.mockResolvedValueOnce([
+					{ environment, revision: 2, desired_enabled: 0 },
+				])
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([{ approved }])
+				.mockResolvedValue([]);
+			expect(
+				(
+					await createAlgorithmApplyHandler(policy, environment)(
+						{ execute } as never,
+						input,
+						context,
+					)
+				).status,
+			).toBe(expected);
+		}
+	});
 	it("refuses a reused key with a different payload", async () => {
 		const { algorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"

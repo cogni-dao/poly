@@ -27,13 +27,17 @@ const binding = () => {
 		{
 			resolveEffectiveKind: sizingPolicyKindForTargetWallet,
 			implementationRevision: algorithmImplementationRevision(
-				serverEnv().APP_BUILD_SHA,
+				serverEnv().APP_BUILD_SHA ?? serverEnv().COGNI_REPO_SHA,
 			),
 		},
 		environment ?? "unavailable",
 		{
 			known: Boolean(environment),
-			makerPolicies: resolveMarketMakerLane(environment).flatMap((resolved) => {
+			makerPolicies: resolveMarketMakerLane(
+				environment,
+				undefined,
+				serverEnv().POLY_LOCAL_MAKER_ACCOUNT_ID,
+			).flatMap((resolved) => {
 				if (!resolved.ok || !resolved.lane.risk) return [];
 				const lane = resolved.lane;
 				const risk = lane.risk;
@@ -91,11 +95,13 @@ export const POST = wrapRouteHandlerWithLogging(
 		operation: polyAccountWriteAlgorithmsOperation,
 		eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
 		handler: (...args) => {
-			const resolved = resolveMarketMakerLane("candidate-a").find(
-				(item) => item.ok,
-			);
-			const lane = resolved?.ok ? resolved.lane : undefined;
 			const environment = serverEnv().DEPLOY_ENVIRONMENT ?? "unavailable";
+			const resolved = resolveMarketMakerLane(
+				environment,
+				undefined,
+				serverEnv().POLY_LOCAL_MAKER_ACCOUNT_ID,
+			).find((item) => item.ok);
+			const lane = resolved?.ok ? resolved.lane : undefined;
 			if (!lane?.billingAccountId || !lane.risk)
 				return createAlgorithmApplyHandler(undefined, environment)(...args);
 			return createAlgorithmApplyHandler(

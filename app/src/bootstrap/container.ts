@@ -2870,6 +2870,8 @@ function createContainer(): Container {
 					[];
 				for (const resolved of quoteJob.resolveMarketMakerLane(
 					env.DEPLOY_ENVIRONMENT,
+					undefined,
+					env.POLY_LOCAL_MAKER_ACCOUNT_ID,
 				)) {
 					if (resolved.ok) lanes.push(resolved.lane);
 					else skip(resolved.lane, resolved.reason);
@@ -2883,7 +2885,7 @@ function createContainer(): Container {
 				const controlStore = createMakerControlStore(serviceDb);
 				for (const lane of lanes) {
 					if (!lane.risk) continue;
-					const parity = await controlStore.seedControl({ billingAccountId: lane.billingAccountId, environment: env.DEPLOY_ENVIRONMENT, algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID, desiredEnabled: env.DEPLOY_ENVIRONMENT !== "production", config: { venue: lane.venue, market: lane.market, config: lane.config, maxMarkets: lane.maxMarkets, risk: lane.risk }, riskStart: new Date(lane.risk.canaryStartMs) });
+					const parity = await controlStore.seedControl({ billingAccountId: lane.billingAccountId, environment: env.DEPLOY_ENVIRONMENT, algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID, desiredEnabled: env.DEPLOY_ENVIRONMENT === "candidate-a", config: { venue: lane.venue, market: lane.market, config: lane.config, maxMarkets: lane.maxMarkets, risk: lane.risk }, riskStart: new Date(lane.risk.canaryStartMs) });
 					if (!parity) throw new Error("maker_control_seed_mismatch");
 				}
 				if (!current()) return;

@@ -13,8 +13,8 @@
  *   `features/copy-trade/market-maker-lane/`, and the serial session in
  *   `features/trading/quote-session.ts`.
  * Invariants:
- *   - ASSIGNMENT_IN_CODE — the lane, tenant, market and config are code, not
- *     an env var or secret (feature switches are not secrets). A lane without
+ *   - ASSIGNMENT_IN_CODE — lane policy is code; only local may bind an account
+ *     through an explicit private environment value. A lane without
  *     a complete assignment starts nothing and logs why.
  *   - VENUE_MATCHES_LANE — the account must resolve to the lane's venue and
  *     hold one active connection of that kind; otherwise nothing starts.
@@ -181,9 +181,36 @@ export function resolveMarketMakerLane(
 	lanes: Readonly<
 		Record<string, readonly MarketMakerLaneAssignment[]>
 	> = MARKET_MAKER_LANE_ASSIGNMENTS,
+	localAccountId?: string,
 ): readonly MarketMakerLaneResolution[] {
 	const assignments =
-		deployEnvironment === undefined ? undefined : lanes[deployEnvironment];
+		deployEnvironment === "local" &&
+		localAccountId &&
+		/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+			localAccountId,
+		)
+			? [
+					{
+						billingAccountId: localAccountId,
+						venue: "live" as const,
+						market: {
+							kind: "ranked_universe" as const,
+							liveSlots: 1,
+							paperSlots: 0,
+						},
+						config: { marketCapUsd: 5, sizeShares: 5, realizedLegCap: false },
+						maxMarkets: 1,
+						risk: {
+							nightLossStopUsd: 5,
+							lossBudgetUsd: 5,
+							maxOpenCostUsd: 5,
+							canaryStartMs: 0,
+						},
+					},
+				]
+			: deployEnvironment === undefined
+				? undefined
+				: lanes[deployEnvironment];
 	if (!assignments?.length || deployEnvironment === undefined) {
 		return [
 			{

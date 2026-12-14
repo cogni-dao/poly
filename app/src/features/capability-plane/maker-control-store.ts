@@ -3,6 +3,7 @@
 
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
+import { makerPolicyApproval } from "./maker-policy-approval";
 
 export type MakerControlKey = {
 	billingAccountId: string;
@@ -37,7 +38,7 @@ export function createMakerControlStore(db: Database) {
 			const savedConfig = JSON.stringify({
 				policy: input.config,
 				seedVersion: 1,
-				approval: "existing-lane-v1",
+				approval: makerPolicyApproval(input.environment),
 			});
 			return db.transaction(async (tx) => {
 				await tx.execute(

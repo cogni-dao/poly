@@ -471,6 +471,38 @@ describe("live NBA selection on the recorded Gamma list", () => {
 });
 
 describe("market-maker lane", () => {
+	it("binds a validated local account to the fixed conservative policy only locally", () => {
+		const account = "11111111-1111-4111-8111-111111111111";
+		expect(resolveMarketMakerLane("local", undefined, account)).toEqual([
+			expect.objectContaining({
+				ok: true,
+				lane: expect.objectContaining({
+					billingAccountId: account,
+					venue: "live",
+					maxMarkets: 1,
+					config: expect.objectContaining({ marketCapUsd: 5, sizeShares: 5 }),
+					risk: {
+						nightLossStopUsd: 5,
+						lossBudgetUsd: 5,
+						maxOpenCostUsd: 5,
+						canaryStartMs: 0,
+					},
+				}),
+			}),
+		]);
+		expect(resolveMarketMakerLane("local", undefined, "bad")).toEqual([
+			{ ok: false, lane: "local", reason: "lane_disabled" },
+		]);
+		expect(resolveMarketMakerLane("preview", undefined, account)).toEqual([
+			{ ok: false, lane: "preview", reason: "lane_disabled" },
+		]);
+		expect(resolveMarketMakerLane("production", undefined, account)).toEqual(
+			resolveMarketMakerLane("production"),
+		);
+		expect(resolveMarketMakerLane("production", undefined, "bad")).toEqual(
+			resolveMarketMakerLane("production"),
+		);
+	});
 	it("resolves candidate-a to the broad canary on the live flagship (ranked universe, 20 USD per market, twenty markets, no paper slots; production on its flagship; the canary limits, the realized-leg cap off) and no paper twin; preview starts nothing", () => {
 		const config = {
 			...DEFAULT_MARKET_MAKER_CONFIG,
