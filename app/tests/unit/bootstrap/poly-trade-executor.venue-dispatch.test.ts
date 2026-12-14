@@ -222,6 +222,45 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 		} finally { vi.unstubAllGlobals(); }
 	});
 
+	it("refuses live dispatch when control turns off during metadata", async () => {
+		const { PolymarketClobAdapter } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		let release!: () => void;
+		let started!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const metadataStarted = new Promise<void>((resolve) => { started = resolve; });
+		const send = vi.fn();
+		const sign = vi.fn();
+		const adapter = new PolymarketClobAdapter({
+			signer: {} as never,
+			creds: { key: "key", secret: "c2VjcmV0", passphrase: "pass" },
+			funderAddress: "0x1111111111111111111111111111111111111111",
+			fetchImpl: send,
+			v2OrderClient: {
+				account: { signer: "0x1111111111111111111111111111111111111111" },
+				createLimitOrder: sign,
+			} as never,
+		});
+		vi.spyOn(adapter as never, "placementMetadata" as never).mockImplementation(async () => {
+			started();
+			await gate;
+			return { tickSize: "0.01", negRisk: false, feeRateBps: 0, minOrderSize: 1, hits: 0 } as never;
+		});
+		let enabled = true;
+		const placement = adapter.placeOrder({
+			provider: "polymarket", market_id: "m", outcome: "YES", side: "BUY",
+			size_usdc: 2, limit_price: 0.5, client_order_id: "metadata-fence",
+			attributes: { token_id: "1", post_only: true }, dispatch_fence: () => enabled,
+		} as never);
+		await metadataStarted;
+		enabled = false;
+		release();
+		await expect(placement).rejects.toMatchObject({ details: { error_code: "dispatch_fence" } });
+		expect(sign).not.toHaveBeenCalled();
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it("refuses the final live POST when control turns off during signing", async () => {
 		const { PolymarketClobAdapter } = await import(
 			"@cogni/poly-market-provider/adapters/polymarket"
