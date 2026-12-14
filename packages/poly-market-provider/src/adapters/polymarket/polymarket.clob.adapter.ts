@@ -643,9 +643,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 
 	private assertDispatchEligible(intent: OrderIntent): void {
 		const fence = (intent as OrderIntent & { dispatch_fence?: () => boolean }).dispatch_fence;
-		const code = fence && !fence()
-			? "dispatch_fence"
-			: intent.dispatch_signal?.aborted
+		if (fence && !fence()) throw new ClobDispatchFenceError();
+		const code = intent.dispatch_signal?.aborted
 			? "dispatch_aborted"
 			: intent.dispatch_deadline_at_ms !== undefined &&
 					(!Number.isFinite(intent.dispatch_deadline_at_ms) ||
@@ -2272,6 +2271,14 @@ export class ClobRejectionError extends Error {
 		super(message);
 		this.name = "ClobRejectionError";
 		this.details = details;
+	}
+}
+
+export class ClobDispatchFenceError extends ClobRejectionError {
+	constructor() {
+		super("Order was not dispatched: dispatch_fence", {
+			error_code: "dispatch_fence", reason: "dispatch_fence", response_keys: [],
+		});
 	}
 }
 

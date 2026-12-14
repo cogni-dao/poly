@@ -88,7 +88,7 @@ const SIDECAR_TIMEOUT_MS = 10_000;
  * classifies CLOB failures — instead of falling back to the generic
  * `placement_failed` bucket with no `errorReason` (bug.5060).
  */
-class PaperDispatchFenceError extends Error {
+export class PaperDispatchFenceError extends Error {
   readonly reason = "dispatch_fence";
   constructor() { super("Order was not dispatched: dispatch_fence"); }
 }

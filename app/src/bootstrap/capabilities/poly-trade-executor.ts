@@ -665,6 +665,7 @@ async function buildExecutor(
 
   const {
     POLYGON_CONDITIONAL_TOKENS,
+    ClobDispatchFenceError,
     PolymarketClobAdapter,
     PolymarketDataApiClient,
   } = await import("@cogni/poly-market-provider/adapters/polymarket");
@@ -919,6 +920,10 @@ async function buildExecutor(
     const venueStartedAt = Date.now();
     try {
       return await livePlace(dispatchFence ? { ...intent, dispatch_fence: dispatchFence } as OrderIntent : intent);
+    } catch (error) {
+      if (error instanceof ClobDispatchFenceError)
+        throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
+      throw error;
     } finally {
       stage.venue_ms = Date.now() - venueStartedAt;
     }
@@ -1203,7 +1208,7 @@ async function buildPaperOnlyExecutor(
   const { PolymarketClobAdapter } = await import(
     "@cogni/poly-market-provider/adapters/polymarket"
   );
-  const { PaperAdapter } = await import(
+  const { PaperAdapter, PaperDispatchFenceError } = await import(
     "@cogni/poly-market-provider/adapters/paper"
   );
   const { createWalletClient, http } = await import("viem");
@@ -1339,6 +1344,10 @@ async function buildPaperOnlyExecutor(
     const venueStartedAt = Date.now();
     try {
       return await paperPlace(dispatchFence ? { ...intent, dispatch_fence: dispatchFence } as OrderIntent : intent);
+    } catch (error) {
+      if (error instanceof PaperDispatchFenceError)
+        throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
+      throw error;
     } finally {
       stage.venue_ms = Date.now() - venueStartedAt;
     }

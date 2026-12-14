@@ -139,7 +139,7 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 
 	it("rechecks the live fence after collateral preflight and before venue submission", async () => {
 		const { privateKeyToAccount } = await import("viem/accounts");
-		const { PolymarketClobAdapter } = await import(
+		const { PolymarketClobAdapter, ClobDispatchFenceError } = await import(
 			"@cogni/poly-market-provider/adapters/polymarket"
 		);
 		const account = privateKeyToAccount(
@@ -200,6 +200,11 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 			});
 			expect(preflight).toHaveBeenCalledOnce();
 			expect(submit).not.toHaveBeenCalled();
+			submit.mockRejectedValueOnce(new ClobDispatchFenceError());
+			await expect(executor.placeIntent(intent, () => true)).rejects.toMatchObject({ name: "PolyTradeExecutorError", reason: "dispatch_fence" });
+			const networkError = new Error("network after POST");
+			submit.mockRejectedValueOnce(networkError);
+			await expect(executor.placeIntent(intent, () => true)).rejects.toBe(networkError);
 		} finally {
 			preflight.mockRestore();
 			submit.mockRestore();
@@ -314,6 +319,51 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 			details: { error_code: "dispatch_fence" },
 		});
 		expect(send).not.toHaveBeenCalled();
+	});
+
+	it("records only a trusted adapter fence as non-execution for stop recovery", async () => {
+		const { startQuoteSession } = await import("@/features/trading/quote-session");
+		const { recoverMakerOrders } = await import("@/features/trading/maker-stop-recovery");
+		const { ledgerCountedIntentUsdc } = await import("@/features/trading/ledger-lifecycle");
+		for (const refused of [true, false]) {
+			const send = vi.fn().mockRejectedValue(new Error("network lost after send"));
+			vi.stubGlobal("fetch", send);
+			const { factory } = harness({ paperBuildSucceeds: true });
+			const executor = await factory.getPolyTradeExecutorFor(PAPER_ACCOUNT);
+			let record: Record<string, unknown> | undefined;
+			const tenant = { insertPending: async () => "paper", findOpenForMarket: async () => [], recordDecision: async () => {}, marketExposure: async () => [] };
+			const ledger = {
+				forTenant: () => tenant,
+				markError: async (input: Record<string, unknown>) => { record = input; },
+				listMakerRecoveryPage: async () => {
+					if (!record) throw new Error("no ledger write");
+					const row = { client_order_id: record.client_order_id, order_id: null, status: "error", attributes: { size_usdc: 2, non_execution_proof: record.non_execution_proof } };
+					return ledgerCountedIntentUsdc(row as never) === 0 ? [] : [row];
+				},
+			};
+			const fence = refused ? vi.fn().mockReturnValueOnce(true).mockReturnValue(false) : () => true;
+			const session = startQuoteSession({
+				sessionId: "s", tenant: { billing_account_id: PAPER_ACCOUNT, created_by_user_id: "user" },
+				targetId: "7e0c3c2e-6a43-5f51-9d3a-0b8f3c1d2e4f", marketId: "prediction-market:polymarket:0xc0ffee",
+				conditionId: "0xc0ffee", tokenIds: ["1", "2"], ledger: ledger as never,
+				venue: { placeOrder: (intent) => executor.placeIntent(intent, fence), cancelOrder: vi.fn(), getOrder: vi.fn() } as never,
+				decide: async () => ({ status: "ready", reason: "quoted", quoting: true, signature: "s1", orders: [{ tokenId: "1", level: 0, outcome: "YES", limitPrice: 0.5, shares: 4, sizeUsdc: 2 }], cancellations: [], lineage: { algorithm_id: "poly.market-maker.two-sided", algorithm_version_id: `sha256:${"b".repeat(64)}`, config_hash: `sha256:${"c".repeat(64)}`, input_snapshot_id: `sha256:${"a".repeat(64)}`, assignment_id: "assignment-1", correlation_id: "s:1" }, inputSnapshot: { input_snapshot_id: `sha256:${"a".repeat(64)}`, algorithm_id: "poly.market-maker.two-sided", input_contract_version: "market-maker-facts-v1", canonical_input: {}, quality: { validation: "validated" } }, record: { planner_digest: "d".repeat(40) } }) as never,
+				now: () => 1000000, logger: silentLogger() as never,
+				setInterval: (() => 0) as never, clearInterval: (() => {}) as never,
+			});
+			try {
+				await session.idle();
+				expect(record).toBeDefined();
+				if (refused) {
+					expect(record?.non_execution_proof).toMatchObject({ source: "pre_dispatch_retirement", reason: "dispatch_fence" });
+					expect(send).not.toHaveBeenCalled();
+				} else {
+					expect(record?.non_execution_proof).toBeUndefined();
+					expect(send).toHaveBeenCalledOnce();
+				}
+				expect(await recoverMakerOrders({ ledger: ledger as never, billingAccountId: PAPER_ACCOUNT, mode: "paper", report: vi.fn(), cancel: vi.fn(), read: vi.fn() })).toBe(refused);
+			} finally { vi.unstubAllGlobals(); }
+		}
 	});
 
 	it("routes a paper account and a live account differently in ONE factory", async () => {
