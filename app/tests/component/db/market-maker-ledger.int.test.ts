@@ -449,13 +449,29 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 				input_snapshot: snapshot({ n: 1 }),
 			},
 		]);
-		// Same id, other content: nothing of the batch is written.
+		// Same id, other content across calls or within one batch: nothing of the batch is written.
 		await expect(
 			ledger.writeDecisionBatch([
 				{
 					tenant,
 					mode: "live",
 					decision: decision(4),
+					input_snapshot: snapshot({ n: 2 }),
+				},
+			]),
+		).rejects.toThrow("algorithm_input_snapshot_collision");
+		await expect(
+			ledger.writeDecisionBatch([
+				{
+					tenant,
+					mode: "live",
+					decision: decision(4),
+					input_snapshot: snapshot({ n: 1 }),
+				},
+				{
+					tenant,
+					mode: "live",
+					decision: decision(5),
 					input_snapshot: snapshot({ n: 2 }),
 				},
 			]),

@@ -22,6 +22,11 @@
  *     promise before its venue call (record-before-place).
  *   - FAILURE_IS_ISOLATED — a failed account statement rejects only the rows
  *     it held; the other accounts' rows and later flushes are unaffected.
+ *   - BOUNDED_BACKLOG — queued plus in-flight rows cannot exceed
+ *     `maxPendingRows` (500); beyond that, `write` rejects with
+ *     `decision_batch_backpressure` without extending the flush chain. `stop()`
+ *     rejects subsequent writes with `decision_batch_stopped`, clears the
+ *     timer, flushes queued rows, and awaits all in-flight flushes.
  *   - ONE_PER_PROCESS — bootstrap builds it through `processSingleton`.
  * Side-effects: one timer while rows wait; logs one `ledger_timing` line per
  *   account statement (op `decision_flush`).
@@ -44,7 +49,9 @@ export interface DecisionRowWriter {
 export interface DecisionBatchWriter extends DecisionRowWriter {
 	/** Flush what waits now; resolves when that flush (and earlier ones) ended. */
 	flushNow(): Promise<void>;
-	/** Rows waiting for the next flush. */
+	/** Stop accepting writes, cancel any timer, flush queued rows, and await in-flight flushes. */
+	stop(): Promise<void>;
+	/** Queued plus in-flight rows waiting to settle. */
 	waiting(): number;
 }
 
@@ -54,6 +61,7 @@ export interface DecisionBatchWriterDeps {
 	readonly logger: LoggerPort;
 	readonly flushMs?: number;
 	readonly maxRows?: number;
+	readonly maxPendingRows?: number;
 	readonly setTimeout?: typeof globalThis.setTimeout;
 	readonly clearTimeout?: typeof globalThis.clearTimeout;
 }
@@ -61,6 +69,7 @@ export interface DecisionBatchWriterDeps {
 export const DECISION_BATCH_DEFAULTS = Object.freeze({
 	flushMs: 100,
 	maxRows: 50,
+	maxPendingRows: 500,
 });
 
 interface Waiting {
@@ -88,14 +97,20 @@ export function createDecisionBatchWriter(
 ): DecisionBatchWriter {
 	const flushMs = deps.flushMs ?? DECISION_BATCH_DEFAULTS.flushMs;
 	const maxRows = deps.maxRows ?? DECISION_BATCH_DEFAULTS.maxRows;
+	const maxPendingRows =
+		deps.maxPendingRows ?? DECISION_BATCH_DEFAULTS.maxPendingRows;
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
 	const unschedule = deps.clearTimeout ?? globalThis.clearTimeout;
 	const log = deps.logger.child({ component: "decision-batch-writer" });
 	let queue: Waiting[] = [];
+	let inflightRows = 0;
 	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
 	let chain: Promise<void> = Promise.resolve();
+	let stopped = false;
+	let stopPromise: Promise<void> | null = null;
 
 	async function runFlush(batch: readonly Waiting[]): Promise<void> {
+		let remaining = batch.length;
 		// One statement per tenant (billing account and its owner user).
 		const byAccount = new Map<string, Waiting[]>();
 		for (const entry of batch) {
@@ -104,49 +119,57 @@ export function createDecisionBatchWriter(
 			if (group) group.push(entry);
 			else byAccount.set(key, [entry]);
 		}
-		await Promise.all(
-			[...byAccount.values()].map(async (group) => {
-				const rows = group.map((entry) => entry.row);
-				const billingAccountId = rows[0]?.tenant.billing_account_id ?? null;
-				try {
-					await timedLedgerOp(
-						"decision_flush",
-						() => deps.flush(rows),
-						(fields) =>
-							log.info(
+		try {
+			await Promise.all(
+				[...byAccount.values()].map(async (group) => {
+					const rows = group.map((entry) => entry.row);
+					const billingAccountId = rows[0]?.tenant.billing_account_id ?? null;
+					try {
+						await timedLedgerOp(
+							"decision_flush",
+							() => deps.flush(rows),
+							(fields) =>
+								log.info(
+									{
+										event: EVENT_NAMES.POLY_QUOTE_SESSION_LEDGER_TIMING,
+										...fields,
+										billing_account_id: billingAccountId,
+										rows: rows.length,
+										decision_rows: rows.filter((row) => row.decision !== null)
+											.length,
+									},
+									"decision batch flush timing",
+								),
+						);
+					} catch (error) {
+						remaining -= group.length;
+						inflightRows -= group.length;
+						// Reject first: a logger failure must never leave rows waiting.
+						for (const entry of group) entry.reject(error);
+						try {
+							log.error(
 								{
-									event: EVENT_NAMES.POLY_QUOTE_SESSION_LEDGER_TIMING,
-									...fields,
+									event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+									phase: "decision_flush_failed",
 									billing_account_id: billingAccountId,
 									rows: rows.length,
-									decision_rows: rows.filter((row) => row.decision !== null)
-										.length,
+									errorCode: errorCode(error),
 								},
-								"decision batch flush timing",
-							),
-					);
-				} catch (error) {
-					// Reject first: a logger failure must never leave rows waiting.
-					for (const entry of group) entry.reject(error);
-					try {
-						log.error(
-							{
-								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-								phase: "decision_flush_failed",
-								billing_account_id: billingAccountId,
-								rows: rows.length,
-								errorCode: errorCode(error),
-							},
-							"decision batch flush failed; the sessions with rows in it fail safe",
-						);
-					} catch {
-						// Observability only.
+								"decision batch flush failed; the sessions with rows in it fail safe",
+							);
+						} catch {
+							// Observability only.
+						}
+						return;
 					}
-					return;
-				}
-				for (const entry of group) entry.resolve();
-			}),
-		);
+					remaining -= group.length;
+					inflightRows -= group.length;
+					for (const entry of group) entry.resolve();
+				}),
+			);
+		} finally {
+			if (remaining > 0) inflightRows -= remaining;
+		}
 	}
 
 	function flushNow(): Promise<void> {
@@ -157,6 +180,7 @@ export function createDecisionBatchWriter(
 		const batch = queue;
 		queue = [];
 		if (batch.length === 0) return chain;
+		inflightRows += batch.length;
 		// One flush at a time; a flush never breaks the chain for later ones.
 		chain = chain.then(() => runFlush(batch)).catch(() => {});
 		return chain;
@@ -164,6 +188,12 @@ export function createDecisionBatchWriter(
 
 	return {
 		write(row) {
+			if (stopped) {
+				return Promise.reject(new Error("decision_batch_stopped"));
+			}
+			if (queue.length + inflightRows >= maxPendingRows) {
+				return Promise.reject(new Error("decision_batch_backpressure"));
+			}
 			return new Promise<void>((resolve, reject) => {
 				queue.push({ row, resolve, reject });
 				if (queue.length >= maxRows) {
@@ -180,6 +210,12 @@ export function createDecisionBatchWriter(
 			});
 		},
 		flushNow,
-		waiting: () => queue.length,
+		stop() {
+			if (stopPromise) return stopPromise;
+			stopped = true;
+			stopPromise = flushNow();
+			return stopPromise;
+		},
+		waiting: () => queue.length + inflightRows,
 	};
 }

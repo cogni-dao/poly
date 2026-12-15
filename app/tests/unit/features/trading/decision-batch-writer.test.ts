@@ -205,6 +205,93 @@ describe("decision batch writer", () => {
 		await Promise.all(writes);
 		expect(statements).toBe(4);
 	});
+
+	it("rejects with decision_batch_backpressure when queued + in-flight rows reach maxPendingRows, and recovers once flushed", async () => {
+		const timers = fakeTimers();
+		let release: () => void = () => {};
+		const stalled = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let flushes = 0;
+		const writer = createDecisionBatchWriter({
+			flush: async () => {
+				flushes += 1;
+				if (flushes === 1) await stalled;
+			},
+			logger: silent,
+			maxRows: 2,
+			maxPendingRows: 4,
+			...timers,
+		});
+		// 2 rows trigger flush #1 (in-flight = 2), 2 more queue behind it (queued = 2 -> total = 4).
+		const w1 = writer.write(row("acct-a", 1));
+		const w2 = writer.write(row("acct-a", 2));
+		const w3 = writer.write(row("acct-a", 3));
+		const w4 = writer.write(row("acct-a", 4));
+		expect(writer.waiting()).toBe(4);
+		// While flush #1 is stalled, the 5th write is rejected without extending the flush chain.
+		await expect(writer.write(row("acct-a", 5))).rejects.toThrow(
+			"decision_batch_backpressure",
+		);
+		expect(writer.waiting()).toBe(4);
+		release();
+		await Promise.all([w1, w2, w3, w4]);
+		expect(writer.waiting()).toBe(0);
+		// Capacity is restored after recovery.
+		const w6 = writer.write(row("acct-a", 6));
+		timers.fire();
+		await expect(w6).resolves.toBeUndefined();
+		expect(writer.waiting()).toBe(0);
+	});
+
+	it("stop() rejects subsequent writes immediately, clears any timer, and drains queued + in-flight rows", async () => {
+		const timers = fakeTimers();
+		let release: () => void = () => {};
+		const inflight = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const flushedIds: string[] = [];
+		let call = 0;
+		const writer = createDecisionBatchWriter({
+			flush: async (rows) => {
+				call += 1;
+				if (call === 1) await inflight;
+				for (const entry of rows) {
+					if (entry.decision) flushedIds.push(entry.decision.fill_id);
+				}
+			},
+			logger: silent,
+			maxRows: 2,
+			...timers,
+		});
+		const w1 = writer.write(row("acct-a", 1));
+		const w2 = writer.write(row("acct-a", 2)); // triggers in-flight flush #1
+		const w3 = writer.write(row("acct-a", 3)); // queued with timer armed
+		expect(timers.armed()).toBe(1);
+
+		const stopPromise = writer.stop();
+		expect(timers.armed()).toBe(0);
+		await expect(writer.write(row("acct-a", 4))).rejects.toThrow(
+			"decision_batch_stopped",
+		);
+		let stoppedDone = false;
+		void stopPromise.then(() => {
+			stoppedDone = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(stoppedDone).toBe(false);
+
+		release();
+		await Promise.all([w1, w2, w3, stopPromise]);
+		// Idempotent second stop().
+		await writer.stop();
+		expect(flushedIds).toEqual([
+			"session-acct-a:decision:1",
+			"session-acct-a:decision:2",
+			"session-acct-a:decision:3",
+		]);
+		expect(writer.waiting()).toBe(0);
+	});
 });
 
 const LINEAGE = {
@@ -369,5 +456,39 @@ describe("quote family ledger writes on the trading pool", () => {
 		await expect(
 			ledgerOn(hot).writeDecisionBatch([row("acct-a", 1)]),
 		).rejects.toThrow("algorithm_input_snapshot_collision");
+	});
+
+	it("refuses an in-batch input_snapshot_id collision before issuing any statement, while allowing equivalent key-order duplicates", async () => {
+		let statements = 0;
+		const hot = {
+			execute: async () => {
+				statements += 1;
+				return [{ written: 2, collisions: 0, exec_ms: 1 }];
+			},
+		} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		const snap = (
+			canonical: Record<string, unknown>,
+			quality: Record<string, unknown> = { validation: "validated" },
+		) => ({
+			input_snapshot_id: LINEAGE.input_snapshot_id,
+			algorithm_id: "poly.market-maker.two-sided",
+			input_contract_version: "market-maker-facts-v1",
+			canonical_input: canonical,
+			quality,
+		});
+		await expect(
+			ledgerOn(hot).writeDecisionBatch([
+				{ ...row("acct-a", 1), input_snapshot: snap({ a: 1 }) },
+				{ ...row("acct-a", 2), input_snapshot: snap({ a: 2 }) },
+			]),
+		).rejects.toThrow("algorithm_input_snapshot_collision");
+		expect(statements).toBe(0);
+
+		// Equivalent JSONB content with reversed key order is accepted in one statement.
+		await ledgerOn(hot).writeDecisionBatch([
+			{ ...row("acct-a", 1), input_snapshot: snap({ a: 1, b: 2 }) },
+			{ ...row("acct-a", 2), input_snapshot: snap({ b: 2, a: 1 }) },
+		]);
+		expect(statements).toBe(1);
 	});
 });

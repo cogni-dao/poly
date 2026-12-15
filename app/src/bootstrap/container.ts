@@ -226,6 +226,7 @@ import {
 import {
 	createDecisionBatchWriter,
 	createOrderLedger,
+	type DecisionBatchWriter,
 	type OrderLedger,
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 } from "@/features/trading";
@@ -457,6 +458,8 @@ function createUnavailableWorkItemCommand(): WorkItemCommandPort {
 // Process-wide singleton (bug.5066): the instance lives in the `globalThis`
 // registry (see shared/util/process-singleton.ts), not in a module variable.
 const CONTAINER_KEY = "bootstrap.container";
+export const DECISION_BATCH_WRITER_KEY = "poly.trading.decision-batch-writer";
+let _decisionWriter: DecisionBatchWriter | null = null;
 let _temporalConnection: TemporalConnection | null = null;
 let _workflowClient: WorkflowClient | null = null;
 let _workflowClientPromise: Promise<{
@@ -678,6 +681,7 @@ export function getContainer(): Container {
  */
 export function resetContainer(): void {
 	clearProcessSingleton(CONTAINER_KEY);
+	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
 	// fire-and-forget: tests re-create containers; nothing blocks here), then
@@ -697,6 +701,11 @@ export function resetContainer(): void {
 		_stopBackgroundJobs = null;
 	} else {
 		stopAllJobHandles();
+		if (_decisionWriter) {
+			const writer = _decisionWriter;
+			_decisionWriter = null;
+			void writer.stop().catch(() => {});
+		}
 	}
 	if (_temporalConnection) {
 		void _temporalConnection.close();
@@ -3118,14 +3127,19 @@ function createContainer(): Container {
 										ledger: orderLedger,
 										// task.1791071088 — ONE batched decision-row writer per
 										// process, on the trading pool, shared by every session.
-										decisionWriter: processSingleton(
-											"poly.trading.decision-batch-writer",
-											() =>
-												createDecisionBatchWriter({
-													flush: (rows) => orderLedger.writeDecisionBatch(rows),
-													logger: providerLog,
-												}),
-										),
+										decisionWriter: (() => {
+											const writer = processSingleton(
+												DECISION_BATCH_WRITER_KEY,
+												() =>
+													createDecisionBatchWriter({
+														flush: (rows) =>
+															orderLedger.writeDecisionBatch(rows),
+														logger: providerLog,
+													}),
+											);
+											_decisionWriter = writer;
+											return writer;
+										})(),
 										venue: {
 											placeOrder: (intent, dispatchFence) => {
 												return controlRuntime.place(
@@ -3194,6 +3208,12 @@ function createContainer(): Container {
 	// bumps _jobsEpoch first, so any job boot still in flight self-cancels.
 	const stopBackgroundJobs = (): void => {
 		stopAllJobHandles();
+		if (_decisionWriter) {
+			const writer = _decisionWriter;
+			_decisionWriter = null;
+			clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
+			void writer.stop().catch(() => {});
+		}
 		for (const handles of redeemPipelines.values()) {
 			try {
 				handles.stop();

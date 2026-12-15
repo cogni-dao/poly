@@ -615,6 +615,37 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
   };
 
   /**
+   * Key-order-independent JSONB equality so in-batch snapshot checks match
+   * Postgres `IS DISTINCT FROM` semantics before issuing any DB statement.
+   */
+  function jsonValueEquals(a: unknown, b: unknown): boolean {
+    if (Object.is(a, b)) return true;
+    if (typeof a !== typeof b || a === null || b === null) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return (
+        Array.isArray(a) &&
+        Array.isArray(b) &&
+        a.length === b.length &&
+        a.every((item, index) => jsonValueEquals(item, b[index]))
+      );
+    }
+    if (typeof a === "object") {
+      const recA = a as Record<string, unknown>;
+      const recB = b as Record<string, unknown>;
+      const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+      const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+      if (keysA.length !== keysB.length) return false;
+      return keysA.every(
+        (k) =>
+          Object.hasOwn(recB, k) &&
+          recB[k] !== undefined &&
+          jsonValueEquals(recA[k], recB[k]),
+      );
+    }
+    return false;
+  }
+
+  /**
    * maker-ledger-lane decision 3 — one billing account's snapshots and decision
    * rows in ONE statement on the trading pool (service pool where none is
    * configured). Snapshots are content-addressed (ON CONFLICT DO NOTHING); a
@@ -645,7 +676,23 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         throw new Error("decision_batch_family_only");
       }
       if (row.input_snapshot) {
-        snapshots.set(row.input_snapshot.input_snapshot_id, row.input_snapshot);
+        const existing = snapshots.get(row.input_snapshot.input_snapshot_id);
+        if (existing) {
+          if (
+            existing.algorithm_id !== row.input_snapshot.algorithm_id ||
+            existing.input_contract_version !==
+              row.input_snapshot.input_contract_version ||
+            !jsonValueEquals(
+              existing.canonical_input,
+              row.input_snapshot.canonical_input,
+            ) ||
+            !jsonValueEquals(existing.quality, row.input_snapshot.quality)
+          ) {
+            throw new Error("algorithm_input_snapshot_collision");
+          }
+        } else {
+          snapshots.set(row.input_snapshot.input_snapshot_id, row.input_snapshot);
+        }
       }
       if (!row.decision) continue;
       const decision = row.decision;
