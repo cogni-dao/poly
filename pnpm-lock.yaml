@@ -29,6 +29,9 @@ importers:
         specifier: workspace:*
         version: link:packages/ai-tools
     devDependencies:
+      '@cogni/local-dev':
+        specifier: https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.0/cogni-dao-local-dev-0.1.0.tgz
+        version: '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.0/cogni-dao-local-dev-0.1.0.tgz'
       '@cogni/node-declarations':
         specifier: https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz
         version: '@cogni-dao/node-declarations@https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz'
@@ -1615,6 +1618,11 @@ packages:
     peerDependenciesMeta:
       react:
         optional: true
+
+  '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.0/cogni-dao-local-dev-0.1.0.tgz':
+    resolution: {integrity: sha512-Xesl5n7LEtBuzvBVoDLLGFu4YxBPUzHH3POCwlOOtXvzrGmExnBCsKrybQfcbXc+lQAuUjnGmziGwGTIy/hQ4g==, tarball: https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.0/cogni-dao-local-dev-0.1.0.tgz}
+    version: 0.1.0
+    hasBin: true
 
   '@cogni-dao/node-declarations@https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz':
     resolution: {tarball: https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz}
@@ -10352,6 +10360,12 @@ snapshots:
   '@cogni-dao/money-plane@https://github.com/cogni-dao/node-template/releases/download/money-plane-v0.2.0/cogni-dao-money-plane-0.2.0.tgz(react@19.0.0)':
     optionalDependencies:
       react: 19.0.0
+
+  '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.0/cogni-dao-local-dev-0.1.0.tgz':
+    dependencies:
+      esbuild: 0.25.12
+      postgres: 3.4.9(patch_hash=fux5zxnjvcl5durhcguouaxpzi)
+      yaml: 2.9.0
 
   '@cogni-dao/node-declarations@https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz':
     dependencies:
