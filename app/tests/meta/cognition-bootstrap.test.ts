@@ -32,6 +32,10 @@ const INSTALLER = path.join(
 	REPO_ROOT,
 	"scripts/agent/install-codex-cognition-hook.sh",
 );
+const AGY_INSTALLER = path.join(
+	REPO_ROOT,
+	"scripts/agent/install-agy-cognition-hook.sh",
+);
 const CONDUCTOR_SETUP = path.join(
 	REPO_ROOT,
 	"scripts/conductor-worktree-setup.sh",
@@ -149,6 +153,14 @@ describe("session cognition hook", () => {
 			"utf8",
 		);
 		expect(plugin).toContain("scripts/agent/session-cognition.sh --refresh");
+		const agyHooks = JSON.parse(
+			readFileSync(path.join(REPO_ROOT, ".agents/hooks.json"), "utf8"),
+		) as {
+			"cogni-cognition": { SessionStart: { command: string }[] };
+		};
+		expect(agyHooks["cogni-cognition"].SessionStart[0]?.command).toContain(
+			'scripts/agent/session-cognition.sh" --agy',
+		);
 	});
 
 	it("installs the stable user presenter during local Conductor setup", () => {
@@ -156,6 +168,7 @@ describe("session cognition hook", () => {
 		const guardedInstall = [
 			`if [[ "\${CONDUCTOR_IS_LOCAL:-1}" == "1" ]]; then`,
 			"  bash scripts/agent/install-codex-cognition-hook.sh",
+			"  bash scripts/agent/install-agy-cognition-hook.sh",
 			"fi",
 		].join("\n");
 		expect(setup).toContain(guardedInstall);
@@ -566,5 +579,63 @@ describe("session cognition hook", () => {
 		});
 		expect(output).toBe(`${LIVE}\n`);
 		expect(readFileSync(cache, "utf8")).toBe(`${LIVE}\n`);
+	});
+
+	it("delivers Antigravity SessionStart injectSteps via --agy and user hook installer", () => {
+		const root = fixture();
+		const repo = path.join(root, "repo");
+		mkdirSync(path.join(repo, ".cogni"), { recursive: true });
+		writeFileSync(
+			path.join(repo, ".cogni/repo-spec.yaml"),
+			"intent:\n  name: node-template\n",
+		);
+		execFileSync("git", ["init", "-q"], { cwd: repo });
+		const bin = path.join(root, "bin");
+		mkdirSync(bin);
+		const curl = path.join(bin, "curl");
+		writeFileSync(
+			curl,
+			`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`,
+		);
+		chmodSync(curl, 0o755);
+
+		const env = {
+			...process.env,
+			COGNI_NODE_API_KEY: "test-key",
+			PATH: `${bin}:${process.env.PATH ?? ""}`,
+			TMPDIR: root,
+		};
+		const agyOut = execFileSync("bash", [LOADER, "--agy"], {
+			cwd: repo,
+			env,
+			input: JSON.stringify({
+				conversationId: "agy-conv-1",
+				cwd: repo,
+				hookEventName: "SessionStart",
+			}),
+			encoding: "utf8",
+		});
+		expect(JSON.parse(agyOut)).toEqual({
+			injectSteps: [{ systemMessage: { systemMessage: `${LIVE}\n` } }],
+		});
+
+		const geminiHome = path.join(root, "gemini-home");
+		execFileSync("bash", [AGY_INSTALLER], {
+			env: { ...env, GEMINI_HOME: geminiHome },
+		});
+		const userHook = path.join(geminiHome, "hooks/cogni-session-cognition.sh");
+		const userHooksJson = JSON.parse(
+			readFileSync(path.join(geminiHome, "config/hooks.json"), "utf8"),
+		) as Record<string, unknown>;
+		expect(userHooksJson["cogni-cognition"]).toBeDefined();
+
+		const userOut = execFileSync("bash", [userHook], {
+			env,
+			input: JSON.stringify({ conversationId: "agy-conv-2", cwd: repo }),
+			encoding: "utf8",
+		});
+		expect(JSON.parse(userOut)).toEqual({
+			injectSteps: [{ systemMessage: { systemMessage: `${LIVE}\n` } }],
+		});
 	});
 });
