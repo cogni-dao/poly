@@ -30,8 +30,8 @@ importers:
         version: link:packages/ai-tools
     devDependencies:
       '@cogni/local-dev':
-        specifier: https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.1/cogni-dao-local-dev-0.1.1.tgz
-        version: '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.1/cogni-dao-local-dev-0.1.1.tgz'
+        specifier: https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.2/cogni-dao-local-dev-0.1.2.tgz
+        version: '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.2/cogni-dao-local-dev-0.1.2.tgz'
       '@cogni/node-declarations':
         specifier: https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz
         version: '@cogni-dao/node-declarations@https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz'
@@ -1619,9 +1619,9 @@ packages:
       react:
         optional: true
 
-  '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.1/cogni-dao-local-dev-0.1.1.tgz':
-    resolution: {integrity: sha512-0Vwn+0uebi0LYxSNetp76bIrTzXt4orhfOj7zrHlVxqILG0ePjT5jto0/DIrJQGBVfj6NI1e4EFyyBPV0bHKfg==, tarball: https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.1/cogni-dao-local-dev-0.1.1.tgz}
-    version: 0.1.1
+  '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.2/cogni-dao-local-dev-0.1.2.tgz':
+    resolution: {integrity: sha512-xvCr4nH7a2w0JWOaV0rA9ns5s33gMWlTgF/bAKorPLExxlP/VcZzkuknU5JwNRBn4PkC1hx68shau9flwBqpvg==, tarball: https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.2/cogni-dao-local-dev-0.1.2.tgz}
+    version: 0.1.2
     hasBin: true
 
   '@cogni-dao/node-declarations@https://github.com/cogni-dao/node-template/releases/download/node-declarations-v0.1.0/cogni-dao-node-declarations-0.1.0.tgz':
@@ -10361,7 +10361,7 @@ snapshots:
     optionalDependencies:
       react: 19.0.0
 
-  '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.1/cogni-dao-local-dev-0.1.1.tgz':
+  '@cogni-dao/local-dev@https://github.com/cogni-dao/node-template/releases/download/local-dev-v0.1.2/cogni-dao-local-dev-0.1.2.tgz':
     dependencies:
       esbuild: 0.25.12
       postgres: 3.4.9(patch_hash=fux5zxnjvcl5durhcguouaxpzi)
