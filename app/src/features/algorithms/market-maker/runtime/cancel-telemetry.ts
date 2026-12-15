@@ -248,7 +248,8 @@ export function createMakerCancelTelemetryAggregator(deps: {
 		const buf = accounts.get(billingAccountId);
 		if (!buf || buf.inFlight) return;
 
-		const run = (async () => {
+		let run: Promise<void> | null = null;
+		run = (async () => {
 			try {
 				while (buf.dirty && !stopped) {
 					buf.dirty = false;
