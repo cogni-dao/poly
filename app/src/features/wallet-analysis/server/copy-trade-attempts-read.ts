@@ -604,23 +604,77 @@ function foldIntended(row: AttemptRow): PolyCopyTradeAttempt["intended"] {
 }
 
 const CONDITION_HEX_RE = /^0x[0-9a-f]{64}$/;
-const FILL_STATUS_ORDER = ["filled", "partial", "open", "pending", "canceled", "error"] as const;
+const PLACEHOLDER_TITLE_RE =
+  /^(UNKNOWN|Polymarket|Market 0x[0-9a-f]+([.][.][.])?)$/i;
 
-type CorrelatedFillRow = {
+function isMissingOrPlaceholderTitle(title: string | null | undefined): boolean {
+  const trimmed = title?.trim() ?? "";
+  return trimmed.length === 0 || PLACEHOLDER_TITLE_RE.test(trimmed);
+}
+
+export function foldCorrelatedFillStatus(
+  statuses: readonly string[],
+  hasFilledShares: boolean
+): string {
+  if (statuses.length > 0 && statuses.every((s) => s === "filled")) {
+    return "filled";
+  }
+  if (
+    statuses.includes("partial") ||
+    hasFilledShares ||
+    (statuses.includes("filled") && !statuses.includes("error"))
+  ) {
+    return "partial";
+  }
+  return (
+    ["error", "open", "pending", "canceled"].find((candidate) =>
+      statuses.includes(candidate)
+    ) ??
+    statuses[0] ??
+    "error"
+  );
+}
+
+type CorrelatedFillAggregateRow = {
   correlation_id: string;
-  mode?: string;
-  status: string;
+  mode: string;
+  fill_count: number | string;
+  statuses: unknown;
+  any_positive_filled_shares: boolean | null;
   order_id: string | null;
   observed_at: Date | string;
-  position_lifecycle: string | null;
-  token_id: string | null;
-  price: string | number | null;
-  shares: string | number | null;
-  fees_usdc: string | number | null;
-  filled_size_usdc: string | number | null;
   synced_at: Date | string | null;
+  position_lifecycle: string | null;
+  shares: string | number | null;
+  filled_size_usdc: string | number | null;
+  fees_usdc: string | number | null;
+  single_token_id: string | null;
+  token_count: number | string;
+  null_token_count: number | string;
+  single_price: string | number | null;
   terminal_reason: string | null;
 };
+
+function parseStatuses(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((v): v is string => typeof v === "string" && v.length > 0);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return Array.isArray(parsed)
+          ? parsed.filter((v): v is string => typeof v === "string" && v.length > 0)
+          : [];
+      } catch {
+        return [];
+      }
+    }
+    return trimmed.replace(/^\{|\}$/g, "").split(",").filter(Boolean);
+  }
+  return [];
+}
 
 async function hydrateMissingConditionTitles(
   tx: AgentGrantTransaction,
@@ -630,7 +684,7 @@ async function hydrateMissingConditionTitles(
   const missingCids = [
     ...new Set(
       page
-        .filter((row) => !row.market_title || row.market_title.trim().length === 0)
+        .filter((row) => isMissingOrPlaceholderTitle(row.market_title))
         .map((row) => (row.market_id ?? "").replace(/^prediction-market:polymarket:/, "").trim().toLowerCase())
         .filter((cid) => CONDITION_HEX_RE.test(cid))
     ),
@@ -649,19 +703,19 @@ async function hydrateMissingConditionTitles(
           AND nullif(btrim(m.market_title), '') IS NOT NULL
           AND btrim(m.market_title) !~* '^(UNKNOWN|Polymarket|Market 0x[0-9a-f]+([.][.][.])?)$'
           AND m.fetched_at <= ${capturedAt}::timestamptz
-        ORDER BY m.fetched_at DESC NULLS LAST, m.condition_id
+        ORDER BY m.fetched_at DESC, m.condition_id
         LIMIT 1
       ) meta
     `)
   );
   const titleByCid = new Map<string, string>();
   for (const r of titleRows) {
-    if (r.market_title && r.market_title.trim().length > 0) {
+    if (r.market_title && !isMissingOrPlaceholderTitle(r.market_title)) {
       titleByCid.set(r.condition_id_lower.toLowerCase(), r.market_title.trim());
     }
   }
   for (const row of page) {
-    if (row.market_title && row.market_title.trim().length > 0) continue;
+    if (!isMissingOrPlaceholderTitle(row.market_title)) continue;
     const cid = (row.market_id ?? "").replace(/^prediction-market:polymarket:/, "").trim().toLowerCase();
     const resolved = titleByCid.get(cid);
     if (resolved) row.market_title = resolved;
@@ -677,115 +731,127 @@ async function hydrateCorrelatedMakerFills(
   const unmatched = page.filter(
     (row) => row.outcome === "placed" && row.exec_status === null && Boolean(row.correlation_id)
   );
-  const correlationIds = [
-    ...new Set(unmatched.flatMap((r) => (r.correlation_id ? [r.correlation_id] : []))),
-  ];
-  if (correlationIds.length === 0) return;
+  const uniquePairs = new Map<string, { cid: string; mode: string }>();
+  for (const r of unmatched) {
+    if (!r.correlation_id) continue;
+    const key = `${r.correlation_id}\u0000${r.mode}`;
+    if (!uniquePairs.has(key)) {
+      uniquePairs.set(key, { cid: r.correlation_id, mode: r.mode });
+    }
+  }
+  if (uniquePairs.size === 0) return;
 
-  const corrValues = sql.join(correlationIds.map((c) => sql`${c}`), sql`, `);
-  const fillRows = rowsOf<CorrelatedFillRow>(
+  const pairValues = sql.join(
+    [...uniquePairs.values()].map((p) => sql`(${p.cid}::text, ${p.mode}::text)`),
+    sql`, `
+  );
+  const aggRows = rowsOf<CorrelatedFillAggregateRow>(
     await tx.execute(sql`
       SELECT
-        f.correlation_id,
-        f.mode,
-        f.status,
-        f.order_id,
-        f.observed_at,
-        f.position_lifecycle,
-        NULLIF(f.attributes->>'token_id', '') AS token_id,
-        f.price,
-        f.shares,
-        f.fees_usdc,
-        CASE WHEN COALESCE(f.attributes->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-          THEN (f.attributes->>'filled_size_usdc')::numeric
-          WHEN f.price IS NOT NULL AND f.shares IS NOT NULL THEN f.price * f.shares
-        END AS filled_size_usdc,
-        f.synced_at,
-        CASE
-          WHEN f.status = 'canceled' THEN NULLIF(f.attributes->>'reason', '')
-          WHEN f.status = 'error' THEN NULLIF(f.attributes->>'error', '')
-          ELSE NULL
-        END AS terminal_reason
-      FROM poly_copy_trade_fills f
-      WHERE f.billing_account_id = ${accountId}
-        AND f.correlation_id IN (${corrValues})
-        AND f.observed_at <= ${capturedAt}::timestamptz
-      ORDER BY f.observed_at DESC, f.fill_id DESC
-      LIMIT ${correlationIds.length * 10}
+        k.cid AS correlation_id,
+        k.mode AS mode,
+        agg.fill_count,
+        agg.statuses,
+        agg.any_positive_filled_shares,
+        agg.order_id,
+        agg.observed_at,
+        agg.synced_at,
+        agg.position_lifecycle,
+        agg.shares,
+        agg.filled_size_usdc,
+        agg.fees_usdc,
+        agg.single_token_id,
+        agg.token_count,
+        agg.null_token_count,
+        agg.single_price,
+        agg.terminal_reason
+      FROM (VALUES ${pairValues}) AS k(cid, mode)
+      CROSS JOIN LATERAL (
+        SELECT
+          count(*)::int AS fill_count,
+          json_agg(DISTINCT f.status) AS statuses,
+          bool_or(f.shares IS NOT NULL AND f.shares > 0) AS any_positive_filled_shares,
+          CASE WHEN count(*) = 1 THEN min(f.order_id) ELSE NULL END AS order_id,
+          max(f.observed_at) AS observed_at,
+          max(f.synced_at) AS synced_at,
+          CASE
+            WHEN count(DISTINCT f.position_lifecycle) FILTER (WHERE f.position_lifecycle IS NOT NULL) = 1
+            THEN min(f.position_lifecycle) FILTER (WHERE f.position_lifecycle IS NOT NULL)
+            ELSE NULL
+          END AS position_lifecycle,
+          sum(f.shares) AS shares,
+          sum(
+            CASE
+              WHEN COALESCE(f.attributes->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+                THEN (f.attributes->>'filled_size_usdc')::numeric
+              WHEN f.price IS NOT NULL AND f.shares IS NOT NULL
+                THEN f.price * f.shares
+              ELSE NULL
+            END
+          ) AS filled_size_usdc,
+          sum(f.fees_usdc) AS fees_usdc,
+          min(NULLIF(f.attributes->>'token_id', '')) AS single_token_id,
+          count(DISTINCT NULLIF(f.attributes->>'token_id', ''))::int AS token_count,
+          count(*) FILTER (WHERE NULLIF(f.attributes->>'token_id', '') IS NULL)::int AS null_token_count,
+          CASE WHEN count(*) = 1 THEN min(f.price) ELSE NULL END AS single_price,
+          (array_agg(
+            CASE
+              WHEN f.status = 'canceled' THEN NULLIF(f.attributes->>'reason', '')
+              WHEN f.status = 'error' THEN NULLIF(f.attributes->>'error', '')
+              ELSE NULL
+            END
+            ORDER BY
+              CASE WHEN f.status = 'error' THEN 0 WHEN f.status = 'canceled' THEN 1 ELSE 2 END,
+              f.observed_at DESC,
+              f.fill_id DESC
+          ))[1] AS terminal_reason
+        FROM poly_copy_trade_fills f
+        WHERE f.billing_account_id = ${accountId}
+          AND f.correlation_id = k.cid
+          AND f.mode = k.mode
+          AND f.observed_at <= ${capturedAt}::timestamptz
+      ) agg
+      WHERE agg.fill_count > 0
     `)
   );
 
+  const byKey = new Map<string, CorrelatedFillAggregateRow>();
+  for (const agg of aggRows) {
+    byKey.set(`${agg.correlation_id}\u0000${agg.mode}`, agg);
+  }
+
   for (const row of unmatched) {
-    const fills = fillRows.filter(
-      (f) => f.correlation_id === row.correlation_id && (!f.mode || f.mode === row.mode)
-    );
-    const firstFill = fills[0];
-    if (!firstFill) continue;
+    const agg = byKey.get(`${row.correlation_id}\u0000${row.mode}`);
+    if (!agg) continue;
 
-    let sharesSum = 0;
-    let hasShares = false;
-    let notionalSum = 0;
-    let hasNotional = false;
-    let feesSum = 0;
-    let hasFees = false;
-    const tokenIds = new Set<string>();
-    const lifecycles = new Set<string>();
-    let latestObserved = "";
-    let latestSynced = "";
-    let terminalReason: string | null = null;
+    const fillCount = Number(agg.fill_count);
+    const statuses = parseStatuses(agg.statuses);
+    const shares = nullableNumber(agg.shares);
+    const notional = nullableNumber(agg.filled_size_usdc);
+    const fees = nullableNumber(agg.fees_usdc);
+    const tokenCount = Number(agg.token_count);
+    const nullTokenCount = Number(agg.null_token_count);
+    const hasFilledShares =
+      agg.any_positive_filled_shares === true || (shares !== null && shares > 0);
 
-    for (const f of fills) {
-      if (f.token_id) tokenIds.add(f.token_id);
-      if (f.position_lifecycle) lifecycles.add(f.position_lifecycle);
-      const obsIso = toIso(f.observed_at);
-      if (obsIso && obsIso > latestObserved) latestObserved = obsIso;
-      const syncIso = toIso(f.synced_at);
-      if (syncIso && syncIso > latestSynced) latestSynced = syncIso;
-      if (terminalReason === null && f.terminal_reason) terminalReason = f.terminal_reason;
-
-      const s = nullableNumber(f.shares);
-      if (s !== null && Number.isFinite(s)) {
-        sharesSum += s;
-        hasShares = true;
-      }
-      const p = nullableNumber(f.price);
-      const n = nullableNumber(f.filled_size_usdc) ?? (p !== null && s !== null ? p * s : null);
-      if (n !== null && Number.isFinite(n)) {
-        notionalSum += n;
-        hasNotional = true;
-      }
-      const fee = nullableNumber(f.fees_usdc);
-      if (fee !== null && Number.isFinite(fee)) {
-        feesSum += fee;
-        hasFees = true;
-      }
-    }
-
-    const allFilled = fills.every((f) => f.status === "filled");
-    const status = allFilled
-      ? "filled"
-      : fills.some((f) => f.status === "partial") ||
-          (hasShares && sharesSum > 0 && fills.some((f) => f.status === "open" || f.status === "pending"))
-        ? "partial"
-        : FILL_STATUS_ORDER.find((candidate) => fills.some((f) => f.status === candidate)) ??
-          firstFill.status;
-
-    row.exec_status = status;
-    row.exec_fill_count = fills.length;
-    row.exec_order_id = fills.length === 1 ? firstFill.order_id : null;
-    row.exec_observed_at = latestObserved || firstFill.observed_at;
-    row.exec_synced_at = latestSynced || null;
-    row.exec_position_lifecycle = lifecycles.size === 1 ? ([...lifecycles][0] ?? null) : null;
-    row.exec_shares = hasShares ? sharesSum : null;
-    row.exec_filled_size_usdc = hasNotional ? Math.round(notionalSum * 1_000_000) / 1_000_000 : null;
-    row.exec_fees_usdc = hasFees ? Math.round(feesSum * 1_000_000) / 1_000_000 : null;
+    row.exec_status = foldCorrelatedFillStatus(statuses, hasFilledShares);
+    row.exec_fill_count = fillCount;
+    row.exec_order_id = fillCount === 1 ? agg.order_id : null;
+    row.exec_observed_at = agg.observed_at;
+    row.exec_synced_at = agg.synced_at;
+    row.exec_position_lifecycle = agg.position_lifecycle;
+    row.exec_shares = shares;
+    row.exec_filled_size_usdc =
+      notional !== null ? Math.round(notional * 1_000_000) / 1_000_000 : null;
+    row.exec_fees_usdc =
+      fees !== null ? Math.round(fees * 1_000_000) / 1_000_000 : null;
     row.exec_price =
-      tokenIds.size <= 1 && hasShares && sharesSum > 0 && hasNotional
-        ? Math.round((notionalSum / sharesSum) * 1_000_000) / 1_000_000
-        : fills.length === 1
-          ? firstFill.price
+      tokenCount === 1 && nullTokenCount === 0 && shares !== null && shares > 0 && notional !== null
+        ? Math.round((notional / shares) * 1_000_000) / 1_000_000
+        : fillCount === 1
+          ? agg.single_price
           : null;
-    row.exec_terminal_reason = terminalReason;
+    row.exec_terminal_reason = agg.terminal_reason;
   }
 }
 

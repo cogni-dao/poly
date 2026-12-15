@@ -438,6 +438,87 @@ describe("current quantity authority and whole-position cost", () => {
         .where(eq(polyTraderWallets.id, wallet.id));
     }
   });
+
+  it("keeps a full SELL exit closed rather than redeemable even after the market resolves winner (bug.5147)", async () => {
+    const address = `0x${"ef".repeat(20)}`;
+    const conditionId = `0x${"d9".repeat(32)}`;
+    const tokenId = "99100";
+    const [wallet] = await db
+      .insert(polyTraderWallets)
+      .values({ walletAddress: address, kind: "cogni_wallet", label: "sold-out-winner" })
+      .returning();
+    if (!wallet) throw new Error("wallet seed failed");
+    const observed = new Date("2026-10-12T11:55:00Z");
+    try {
+      await db.insert(polyTraderIngestionCursors).values([
+        { traderWalletId: wallet.id, source: "data-api-trades", lastSeenAt: observed, lastSuccessAt: observed, status: "ok" },
+        { traderWalletId: wallet.id, source: "data-api-positions", lastSuccessAt: observed, status: "ok" },
+      ]);
+      await db.insert(polyTraderCurrentPositions).values({
+        traderWalletId: wallet.id,
+        conditionId,
+        tokenId,
+        shares: "0",
+        costBasisUsdc: "0",
+        currentValueUsdc: "0",
+        avgPrice: "0.4",
+        active: false,
+        contentHash: "sold-out-winner",
+        lastObservedAt: observed,
+        raw: {
+          economicObservationV1: {
+            version: 1,
+            wallet: address,
+            conditionId,
+            tokenId,
+            fetchedAt: observed.toISOString(),
+            windowStart: "2026-10-01T00:00:00Z",
+            windowEnd: observed.toISOString(),
+            coverage: "complete",
+            reasons: [],
+            closedPosition: { current_price: 1, current_size: 0, total_size: 20 },
+            lifetimeBuyUsdc: 8,
+            lifetimeBuyShares: 20,
+            lifetimeSellUsdc: 11.5,
+            lifetimePnlUsdc: 3.5,
+            redeemUsdc: 0,
+            constituents: [],
+            settlements: [],
+          },
+        },
+      });
+      await db.insert(polyTraderFills).values([
+        { traderWalletId: wallet.id, source: "data-api", nativeId: "sow-buy", conditionId, tokenId, side: "BUY", shares: "20", sizeUsdc: "8", price: "0.4", observedAt: new Date("2026-10-12T10:00:00Z") },
+        { traderWalletId: wallet.id, source: "data-api", nativeId: "sow-sell", conditionId, tokenId, side: "SELL", shares: "20", sizeUsdc: "11.5", price: "0.575", observedAt: new Date("2026-10-12T10:30:00Z") },
+      ]);
+      await db.insert(polyMarketOutcomes).values({
+        conditionId,
+        tokenId,
+        outcome: "winner",
+        payout: "1",
+        resolvedAt: new Date("2026-10-12T11:00:00Z"),
+        updatedAt: new Date("2026-10-12T11:01:00Z"),
+      });
+
+      const res = await readEconomicPositionProjection({
+        db,
+        billingAccountId: "no-execution-lineage",
+        walletAddress: address,
+        connectionKind: "privy_live",
+        capturedAt: CAPTURED,
+        interval: "ALL",
+      });
+      const exited = res.closedPositions.find((p) => p.asset === tokenId);
+      expect(exited).toMatchObject({
+        status: "closed",
+        pnlUsd: 3.5,
+      });
+      expect(exited?.lifecycleState).not.toBe("winner");
+    } finally {
+      await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, conditionId));
+      await db.delete(polyTraderWallets).where(eq(polyTraderWallets.id, wallet.id));
+    }
+  });
 });
 
 describe("paper lifetime economics from complete ledger projection", () => {

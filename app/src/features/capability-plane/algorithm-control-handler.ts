@@ -137,12 +137,7 @@ export const algorithmInventoryHandler =
 							? new Date(time).toISOString()
 							: null,
 						freshUntil:
-							Number.isFinite(time) &&
-							!(
-								reason === null &&
-								row.desired_enabled === 0 &&
-								row.stop_status === "STOPPED"
-							)
+							Number.isFinite(time) && !(isConfirmedStopped && reason === null)
 								? new Date(time + 10_000).toISOString()
 								: null,
 						availabilityReason: reason,

@@ -382,7 +382,7 @@ describe("MakerActivityCard", () => {
 						freshness: {
 							most_recent_attempt_at: "2026-12-15T00:00:00.000Z",
 							staleness_seconds: 5,
-							status: "ok",
+							status: "fresh",
 						},
 						completeness: {
 							complete: true,

@@ -747,6 +747,10 @@ export function buildEconomicPositionProjectionQuery(
       COALESCE(p.terminal_outcome, CASE WHEN p.history_complete
         THEN CASE (CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->'closedPosition'->>'current_price' WHEN '1' THEN 'winner' WHEN '0' THEN 'loser' END END) AS market_outcome,
       CASE
+        WHEN COALESCE(p.total_buy_shares, 0) > 0
+          AND COALESCE(p.total_buy_shares - p.total_sell_shares, 0) <= 0
+          AND COALESCE(p.current_shares, 0) = 0
+          THEN COALESCE(r.lifecycle_state, lc.position_lifecycle)
         WHEN p.terminal_outcome = 'winner' AND COALESCE(r.lifecycle_state, '')
           NOT IN ('winner', 'redeem_pending', 'redeemed', 'abandoned') THEN 'winner'
         WHEN p.terminal_outcome = 'loser' AND COALESCE(r.lifecycle_state, '')
@@ -1046,10 +1050,14 @@ function toPosition(row: EconomicRow, capturedAt: Date, mode: "live" | "paper"):
   const openedAt = iso(row.opened_at) ?? capturedAt.toISOString();
   const closedAt = row.economic_bucket === "closed" ? iso(row.closed_at) : null;
   const lifecycle = normalizeLifecycle(row.lifecycle_state);
+  const fullyExited =
+    buyShares > 0 &&
+    numberOf(row.net_shares) <= 0 &&
+    numberOf(row.current_shares) <= 0;
   const isUnredeemedWinner =
     row.market_outcome === "winner" &&
     lifecycle !== "redeemed" &&
-    row.closed_reason !== "fully_exited" &&
+    !fullyExited &&
     !(row.history_complete && numberOf(row.economic_observation?.redeemUsdc) > 0);
   const status =
     row.economic_bucket === "live"

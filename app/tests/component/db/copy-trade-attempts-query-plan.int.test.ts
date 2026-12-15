@@ -38,12 +38,16 @@
 import { randomUUID } from "node:crypto";
 import { toUserId, userActor } from "@cogni/ids";
 import type { PolyAccountRecentAttemptsQuery } from "@cogni/poly-node-contracts";
+import { polyMarketMetadata } from "@cogni/poly-db-schema/trader-activity";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { inArray, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { copyTradeAttemptsSelect } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
-import { billingAccounts, users } from "@/shared/db/schema";
+import {
+  copyTradeAttemptsSelect,
+  getRecentAttemptsForAccount,
+} from "@/features/wallet-analysis/server/copy-trade-attempts-read";
+import { billingAccounts, polyCopyTradeDecisions, polyCopyTradeFills, users } from "@/shared/db/schema";
 
 const TAPE_INDEX = "poly_copy_trade_decisions_account_tape_idx";
 const ALGO_TAPE_INDEX =
@@ -295,5 +299,235 @@ describe("copy-trade attempt tape query plan", () => {
     expect(hasDecisionsSeqScan(nodes)).toBe(false);
     expect(largestSortRows(nodes)).toBeLessThan(LARGE_SORT_ROWS);
     expect(document["Execution Time"]).toBeLessThan(PLAN_EXECUTION_BUDGET_MS);
+  }, 60_000);
+
+  it("hydrates condition titles and aggregates >10 correlated maker fills per (correlation_id, mode) without starving siblings (bug.5146)", async () => {
+    const cidOne = `0x${"f1".repeat(32)}`;
+    const cidTwo = `0x${"f2".repeat(32)}`;
+    const decOne = randomUUID();
+    const decTwo = randomUUID();
+    const algoVer = `sha256:${"a".repeat(64)}`;
+    const cfgHash = `sha256:${"b".repeat(64)}`;
+    const snapId = `sha256:${"c".repeat(64)}`;
+
+    try {
+      await seedDb
+        .insert(polyMarketMetadata)
+        .values([
+          {
+            conditionId: cidOne,
+            marketTitle: "Celtics vs Heat (maker title)",
+            fetchedAt: new Date("2026-10-15T10:00:00Z"),
+          },
+          {
+            conditionId: cidTwo,
+            marketTitle: "Knicks vs Pacers (maker title)",
+            fetchedAt: new Date("2026-10-15T10:00:00Z"),
+          },
+        ])
+        .onConflictDoNothing();
+
+      await seedDb.insert(polyCopyTradeDecisions).values([
+        {
+          id: decOne,
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "maker-sess:decision:1",
+          outcome: "placed",
+          reason: "quoted",
+          mode: "paper",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-crowd",
+          decidedAt: new Date("2026-10-15T11:02:00Z"),
+          intent: {
+            market_id: `prediction-market:polymarket:${cidOne}`,
+            condition_id: cidOne,
+            plan: {
+              detail: "2 quotes @ 98c",
+              quotes: [
+                { tokenId: "1001", outcome: "Yes", level: 0, limitPrice: 0.48, shares: 10, sizeUsdc: 4.8 },
+                { tokenId: "1002", outcome: "No", level: 0, limitPrice: 0.5, shares: 10, sizeUsdc: 5.0 },
+              ],
+              cancels: [],
+            },
+          },
+        },
+        {
+          id: decTwo,
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "maker-sess:decision:2",
+          outcome: "placed",
+          reason: "quoted",
+          mode: "paper",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-sibling",
+          decidedAt: new Date("2026-10-15T11:01:00Z"),
+          intent: {
+            market_id: `prediction-market:polymarket:${cidTwo}`,
+            condition_id: cidTwo,
+            plan: {
+              detail: "partial cancel pair",
+              quotes: [
+                { tokenId: "2001", outcome: "Yes", level: 0, limitPrice: 0.45, shares: 10, sizeUsdc: 4.5 },
+              ],
+              cancels: [{ orderId: "old-ord" }],
+            },
+          },
+        },
+      ]);
+
+      await seedDb.insert(polyCopyTradeFills).values([
+        // 12 child fills under corr-crowd (proving >10 fills do not evict corr-sibling or truncate)
+        ...Array.from({ length: 12 }, (_, idx) => ({
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: `maker-sess:1001:${idx}`,
+          clientOrderId: `maker-sess:1001:${idx}`,
+          marketId: `prediction-market:polymarket:${cidOne}`,
+          observedAt: new Date(`2026-10-15T11:02:${String(idx + 1).padStart(2, "0")}Z`),
+          status: "filled" as const,
+          mode: "paper" as const,
+          price: "0.5",
+          shares: "1",
+          feesUsdc: "0",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-crowd",
+          attributes: { token_id: idx % 2 === 0 ? "1001" : "1002", filled_size_usdc: "0.5" },
+        })),
+        // Cross-mode decoy with same correlationId in live mode (must be ignored for paper decision)
+        {
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "maker-sess:live-decoy:0",
+          clientOrderId: "maker-sess:live-decoy:0",
+          marketId: `prediction-market:polymarket:${cidOne}`,
+          observedAt: new Date("2026-10-15T11:02:30Z"),
+          status: "error" as const,
+          mode: "live" as const,
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-crowd",
+          attributes: { token_id: "1001", error: "wrong mode decoy" },
+        },
+        // Sibling decision: 1 filled + 1 canceled leg -> status "partial"
+        {
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "maker-sess:2001:0",
+          clientOrderId: "maker-sess:2001:0",
+          marketId: `prediction-market:polymarket:${cidTwo}`,
+          observedAt: new Date("2026-10-15T11:01:05Z"),
+          status: "filled" as const,
+          mode: "paper" as const,
+          price: "0.45",
+          shares: "10",
+          feesUsdc: "0",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-sibling",
+          attributes: { token_id: "2001", filled_size_usdc: "4.5" },
+        },
+        {
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "maker-sess:2002:0",
+          clientOrderId: "maker-sess:2002:0",
+          marketId: `prediction-market:polymarket:${cidTwo}`,
+          observedAt: new Date("2026-10-15T11:01:06Z"),
+          status: "canceled" as const,
+          mode: "paper" as const,
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-sibling",
+          attributes: { token_id: "2002", reason: "stale_bid" },
+        },
+      ]);
+
+      const page = await withTenantScope(
+        appDb,
+        userActor(toUserId(targetUserId)),
+        (tx) =>
+          getRecentAttemptsForAccount(
+            tx,
+            {
+              billing_account_id: targetAccountId,
+              mode: "paper",
+              outcome: "all",
+              algorithm_id: "poly.market-maker.two-sided",
+              limit: 2,
+            },
+            targetAccountId
+          )
+      );
+
+      expect(page?.attempts).toHaveLength(2);
+      expect(page?.attempts[0]).toMatchObject({
+        market_title: "Celtics vs Heat (maker title)",
+        intended: {
+          side: "BUY",
+          limit_price: null,
+          size_usdc: 9.8,
+          detail: "2 quotes @ 98c",
+        },
+        executed: {
+          availability: "observed",
+          status: "filled",
+          fill_count: 12,
+          shares: 12,
+          filled_size_usdc: 6,
+          terminal_reason: null,
+        },
+      });
+      expect(page?.attempts[1]).toMatchObject({
+        market_title: "Knicks vs Pacers (maker title)",
+        intended: { cancel_count: 1, detail: "partial cancel pair" },
+        executed: {
+          availability: "observed",
+          status: "partial",
+          fill_count: 2,
+          shares: 10,
+          filled_size_usdc: 4.5,
+          terminal_reason: "stale_bid",
+        },
+      });
+    } finally {
+      await seedDb
+        .delete(polyCopyTradeFills)
+        .where(eq(polyCopyTradeFills.billingAccountId, targetAccountId));
+      await seedDb
+        .delete(polyCopyTradeDecisions)
+        .where(inArray(polyCopyTradeDecisions.id, [decOne, decTwo]));
+      await seedDb
+        .delete(polyMarketMetadata)
+        .where(inArray(polyMarketMetadata.conditionId, [cidOne, cidTwo]));
+    }
   }, 60_000);
 });
