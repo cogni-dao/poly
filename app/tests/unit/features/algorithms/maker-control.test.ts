@@ -91,9 +91,60 @@ describe("algorithm control command", () => {
 		expect(JSON.stringify(schema)).toContain("configure");
 		expect(JSON.stringify(schema)).toContain("enable");
 		expect(JSON.stringify(schema)).toContain("disable");
+		expect(JSON.stringify(schema)).toContain("sports");
 		const actions = accountWriteDiscoveryActions("https://poly.example.com");
 		expect(actions.applyAlgorithm?.inputSchema).toBeDefined();
 		expect(actions.applyCopySetup?.summary).toContain("DEPRECATED");
+	});
+	it("accepts ranked_universe with optional sports allowlist and preserves omitted compatibility", async () => {
+		const { MarketMakerControlPolicySchema } = await import(
+			"@cogni/poly-node-contracts"
+		);
+		expect(MarketMakerControlPolicySchema.safeParse(VALID_POLICY).success).toBe(
+			true,
+		);
+		const withSports = MarketMakerControlPolicySchema.safeParse({
+			...VALID_POLICY,
+			market: {
+				kind: "ranked_universe",
+				liveSlots: 5,
+				paperSlots: 0,
+				sports: ["dota2", " itf ", "cricbbl"],
+			},
+		});
+		expect(withSports.success).toBe(true);
+		if (
+			withSports.success &&
+			withSports.data.market.kind === "ranked_universe"
+		) {
+			expect(withSports.data.market.sports).toEqual([
+				"dota2",
+				"itf",
+				"cricbbl",
+			]);
+		}
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...VALID_POLICY,
+				market: {
+					kind: "ranked_universe",
+					liveSlots: 5,
+					paperSlots: 0,
+					sports: [],
+				},
+			}).success,
+		).toBe(false);
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...VALID_POLICY,
+				market: {
+					kind: "ranked_universe",
+					liveSlots: 5,
+					paperSlots: 0,
+					sports: ["   "],
+				},
+			}).success,
+		).toBe(false);
 	});
 	it("refuses stale revisions before writing", async () => {
 		const { createAlgorithmApplyHandler } = await import(
