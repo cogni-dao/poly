@@ -56,6 +56,7 @@ import {
 	intendedReservation,
 	nonExecutionProven,
 	notPositionTerminal,
+	pendingCutoffSql,
 	restingOrder,
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
@@ -2325,7 +2326,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 									"open",
 									"partial",
 								]),
-								sql`(${polyCopyTradeFills.orderId} IS NOT NULL OR (${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`,
+								pendingCutoffSql,
 								unresolvedOrder,
 							),
 						)

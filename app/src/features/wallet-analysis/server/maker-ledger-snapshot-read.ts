@@ -35,6 +35,7 @@ import {
 
 export const MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
 export const MAKER_LEDGER_SNAPSHOT_MAX_ROWS = 2_000;
+const STATEMENT_TIMEOUT_MS = 5_000;
 
 function rowsOf<T>(result: unknown): T[] {
 	return Array.isArray(result)
@@ -77,6 +78,9 @@ export async function getMakerLedgerSnapshotForAccount(
 	environment: string,
 	input: Omit<PolyAccountMakerLedgerSnapshotQuery, "billing_account_id">,
 ): Promise<PolyAccountMakerLedgerSnapshotResponse> {
+	await tx.execute(
+		sql.raw(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`),
+	);
 	const sinceIso = input.since;
 	const untilIso = input.until ?? null;
 
