@@ -26,6 +26,7 @@ import {
 } from "@cogni/agent-grants/host";
 import { runSameDoorParity } from "@cogni/agent-grants/same-door-parity";
 import { POLY_ACCOUNT_READ_OPERATIONS } from "@cogni/poly-node-contracts";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
@@ -40,6 +41,41 @@ import {
 const apiRoot = path.resolve(import.meta.dirname, "../../../src/app");
 const contracts = POLY_CORE_TOOL_BUNDLE.map((tool) => tool.contract);
 const routes = composeAgentRoutes(nodeExtensions.routes);
+
+// Follow the exported GET binding to its wrapper, including a named facade
+// import. A routeId elsewhere in either file is not evidence that GET uses it.
+function getRouteId(source: string, readFacade: (specifier: string) => string | undefined): string | undefined {
+  const parse = (text: string) => ts.createSourceFile("route.ts", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const route = parse(source);
+  const exportedInitializer = (file: ts.SourceFile, name: string) => {
+    for (const statement of file.statements) {
+      if (!ts.isVariableStatement(statement) || !statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+      const declaration = statement.declarationList.declarations.find((d) => ts.isIdentifier(d.name) && d.name.text === name);
+      if (declaration) return declaration.initializer;
+    }
+    return undefined;
+  };
+  let handler = exportedInitializer(route, "GET");
+  if (handler && ts.isIdentifier(handler)) {
+    const localName = handler.text;
+    for (const statement of route.statements) {
+      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      const bindings = statement.importClause?.namedBindings;
+      if (!bindings || !ts.isNamedImports(bindings)) continue;
+      const binding = bindings.elements.find((element) => element.name.text === localName);
+      if (!binding) continue;
+      const facade = readFacade(statement.moduleSpecifier.text);
+      if (!facade) return undefined;
+      handler = exportedInitializer(parse(facade), (binding.propertyName ?? binding.name).text);
+      break;
+    }
+  }
+  if (!handler || !ts.isCallExpression(handler) || !ts.isIdentifier(handler.expression) || handler.expression.text !== "wrapRouteHandlerWithLogging") return undefined;
+  const options = handler.arguments[0];
+  if (!options || !ts.isObjectLiteralExpression(options)) return undefined;
+  const routeId = options.properties.find((p) => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "routeId");
+  return routeId && ts.isPropertyAssignment(routeId) && ts.isStringLiteral(routeId.initializer) ? routeId.initializer.text : undefined;
+}
 
 describe("poly node extensions: the quant read is the shared account:read grant", () => {
   it("declares the read and write route-only capabilities, prefixed poly.; the only own scope is poly.account:write", () => {
@@ -121,13 +157,26 @@ describe("poly node extensions: the quant read is the shared account:read grant"
     for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
       const file = path.join(apiRoot, operation.path.replace(/^\/api\//, "api/"), "route.ts");
       const source = readFileSync(file, "utf8");
-      const ids = [...source.matchAll(/routeId:\s*"([^"]+)"/g)].map((match) => match[1]);
+      const routeId = getRouteId(source, (specifier) => {
+        if (!specifier.startsWith("@/app/_facades/")) return undefined;
+        return readFileSync(path.resolve(apiRoot, "..", `${specifier.slice(2)}.ts`), "utf8");
+      });
       expect(
-        ids.filter((id) => (POLY_ACCOUNT_READ_ROUTE_IDS as readonly string[]).includes(id)),
-        `${operation.path} must list one of its routeIds`
-      ).toHaveLength(1);
+        POLY_ACCOUNT_READ_ROUTE_IDS as readonly string[],
+        `${operation.path} GET must use a registered routeId`
+      ).toContain(routeId);
     }
     expect(POLY_ACCOUNT_READ_ROUTE_IDS).toHaveLength(POLY_ACCOUNT_READ_OPERATIONS.length);
+  });
+
+  it("follows GET to its named wrapper, rejecting unrelated or disconnected routeIds", () => {
+    const facade = `export const actual = wrapRouteHandlerWithLogging({ routeId: "correct" }, handler);\nexport const decoy = wrapRouteHandlerWithLogging({ routeId: "wrong" }, handler);`;
+    const read = (specifier: string) => specifier === "facade" ? facade : undefined;
+    expect(getRouteId(`export const GET = wrapRouteHandlerWithLogging({ routeId: "direct" }, handler);`, read)).toBe("direct");
+    expect(getRouteId(`import { actual as get } from "facade"; export const GET = get;`, read)).toBe("correct");
+    expect(getRouteId(`import { decoy as get } from "facade"; export const GET = get;`, read)).toBe("wrong");
+    expect(getRouteId(`import { missing as get } from "facade"; export const GET = get;`, read)).toBeUndefined();
+    expect(getRouteId(`const routeId = "correct"; export const GET = other;`, read)).toBeUndefined();
   });
 });
 

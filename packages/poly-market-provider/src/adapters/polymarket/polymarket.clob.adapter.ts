@@ -50,7 +50,10 @@ import type {
 	OrderTradeFills,
 	OrderTradeFillsQuery,
 } from "../../domain/order.js";
-import { cancelOutcomeFromResponse, normalizeLimitPriceToTick } from "../../domain/order.js";
+import {
+	cancelOutcomeFromResponse,
+	normalizeLimitPriceToTick,
+} from "../../domain/order.js";
 import type {
 	ListMarketsParams,
 	NormalizedMarket,
@@ -345,6 +348,19 @@ export function readPolyPlacement(intent: OrderIntent): PolyPlacement {
 	const v = intent.attributes?.placement;
 	if (v === "limit" || v === "market_fok") return v;
 	return intent.attributes?.post_only === true ? "limit" : "market_fok";
+}
+
+/**
+ * MAKER_ONLY_PLACEMENT (#427): the one post-only rule. `post_only: true` always rests
+ * post-only. A `limit` placement rests post-only unless the intent opts in to taking.
+ * Any other placement can take liquidity. `placeOrder` and the signed-order guard both
+ * read this rule, and the receipt returns its value as `post_only`, which the order
+ * ledger stores as the row's maker evidence (task.1791071044).
+ */
+export function isPostOnlyIntent(intent: OrderIntent): boolean {
+	const attributes = intent.attributes;
+	if (attributes?.post_only === true) return true;
+	return attributes?.placement === "limit" && attributes?.allow_taker !== true;
 }
 
 export interface PolymarketClobAdapterConfig {
@@ -689,10 +705,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			readPolyPlacement(intent) === "limit"
 				? "GTC"
 				: "FOK";
-		const expectedPostOnly =
-			expectedType === "GTC" &&
-			(intent.attributes?.post_only === true ||
-				intent.attributes?.allow_taker !== true);
+		const expectedPostOnly = isPostOnlyIntent(intent);
 		if (
 			salt < 0n ||
 			salt > BigInt(Number.MAX_SAFE_INTEGER) ||
@@ -896,9 +909,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			intent.attributes?.post_only === true
 				? "limit"
 				: readPolyPlacement(intent);
-		const postOnly =
-			placement === "limit" &&
-			(intent.attributes?.post_only === true || !allowTaker);
+		const postOnly = isPostOnlyIntent(intent);
 		const baseFields = {
 			event: "poly.clob.place",
 			market_id: intent.market_id,
@@ -1164,7 +1175,13 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			const mapped = mapOrderResponseToReceipt(response, intent);
 			const receipt: OrderReceipt = {
 				...mapped,
-				attributes: { ...(mapped.attributes ?? {}), stage_ms: { ...stageMs } },
+				attributes: {
+					...(mapped.attributes ?? {}),
+					stage_ms: { ...stageMs },
+					// task.1791071044 — the post-only flag this venue order carried; the
+					// order ledger stores it as the row's maker evidence.
+					post_only: postOnly,
+				},
 			};
 			// FOK success-with-0-fill is semantically a no-match — CLOB returns
 			// `{success: true, orderID, makingAmount: "0"}` when no liquidity matched

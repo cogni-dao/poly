@@ -3,6 +3,7 @@
 
 /** Real-Postgres proof for lineage-scoped copy-target V2 hydration. */
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
 	polyTraderCurrentPositions,
@@ -580,6 +581,158 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 			}
 		}
 	}, 60_000);
+	it("builds and verifies P&L completeness indexes through the concurrent preflight", async () => {
+		const client = await getAppDb().$client.reserve();
+		const folder = fileURLToPath(
+			new URL("../../../src/adapters/server/db/migrations", import.meta.url),
+		);
+		const entries: Array<{
+			name: string;
+			definition: string;
+			ddlHash: string;
+		}> = JSON.parse(
+			readFileSync(`${folder}/0122_hydration-indexes.json`, "utf8"),
+		);
+		const statements = readFileSync(
+			`${folder}/0122_clean_whiplash.sql`,
+			"utf8",
+		).split("--> statement-breakpoint");
+		try {
+			for (const entry of entries) {
+				await client.unsafe(`DROP INDEX CONCURRENTLY public."${entry.name}"`);
+			}
+			// Missing/disabled Stage A trigger must refuse before creating indexes.
+			await client.unsafe(
+				"ALTER TABLE poly_copy_trade_fills DISABLE TRIGGER poly_copy_trade_fills_pnl_digest_trg",
+			);
+			try {
+				await expect(prepareHydrationIndexes(client, folder)).rejects.toThrow(
+					"stage A prerequisite missing or disabled trigger",
+				);
+			} finally {
+				await client.unsafe(
+					"ALTER TABLE poly_copy_trade_fills ENABLE TRIGGER poly_copy_trade_fills_pnl_digest_trg",
+				);
+			}
+			await prepareHydrationIndexes(client, folder);
+			for (const entry of entries) {
+				const [state] =
+					await client`SELECT i.indisvalid, i.indisready, i.indislive,
+					pg_get_indexdef(i.indexrelid) AS definition,
+					obj_description(i.indexrelid, 'pg_class') AS marker
+					FROM pg_index i WHERE i.indexrelid = to_regclass(${`public.${entry.name}`})`;
+				expect(state).toMatchObject({
+					indisvalid: true,
+					indisready: true,
+					indislive: true,
+					definition: entry.definition,
+					marker: `poly-murmur:task.1791071044:${entry.ddlHash}`,
+				});
+			}
+			await prepareHydrationIndexes(client, folder);
+		} finally {
+			// Restore the disposable test DB even when a manifest assertion fails.
+			await client.unsafe(
+				"ALTER TABLE poly_copy_trade_fills ENABLE TRIGGER poly_copy_trade_fills_pnl_digest_trg",
+			);
+			for (const statement of statements) await client.unsafe(statement);
+			await client`RESET lock_timeout`;
+			await client`RESET statement_timeout`;
+			client.release();
+		}
+	}, 60_000);
+
+	it("preserves oversized ledger identities across insert, predicate transitions and index build", async () => {
+		const client = await getAppDb().$client.reserve();
+		const folder = fileURLToPath(
+			new URL("../../../src/adapters/server/db/migrations", import.meta.url),
+		);
+		const identity = `large-${"x".repeat(40000)}`;
+		const ids = ["paper", "legacy", "status", "shares", "indexed"].map(
+			(x) => `pnl-large-${x}-${suffix}`,
+		);
+		const [paperId, legacyId, statusId, sharesId, indexedId] = ids;
+		if (!paperId || !legacyId || !statusId || !sharesId || !indexedId)
+			throw new Error("missing fixture IDs");
+		try {
+			const [original] = await db
+				.select()
+				.from(polyCopyTradeFills)
+				.where(eq(polyCopyTradeFills.clientOrderId, `hydration-${suffix}`));
+			if (!original) throw new Error("missing fixture");
+			await client.unsafe(
+				'DROP INDEX CONCURRENTLY "poly_copy_trade_fills_pnl_completeness_idx"',
+			);
+			for (const [i, id] of ids.slice(0, 4).entries()) {
+				await db.insert(polyCopyTradeFills).values({
+					...original,
+					fillId: id,
+					clientOrderId: id,
+					orderId: null,
+					positionLifecycle: "closed",
+					...(i === 1
+						? {}
+						: {
+								algorithmId: "poly.market-maker.two-sided",
+								algorithmVersionId: `sha256:${"a".repeat(64)}`,
+								configHash: `sha256:${"b".repeat(64)}`,
+								inputSnapshotId: `sha256:${"c".repeat(64)}`,
+								assignmentId: id,
+								correlationId: id,
+							}),
+					mode: i === 0 ? "paper" : "live",
+					status: i < 2 ? "filled" : "canceled",
+					shares: null,
+					attributes: { ...original.attributes, condition_id: identity },
+				});
+			}
+			await prepareHydrationIndexes(client, folder);
+			await db.insert(polyCopyTradeFills).values({
+				...original,
+				fillId: indexedId,
+				clientOrderId: indexedId,
+				orderId: null,
+				status: "filled",
+				shares: null,
+				attributes: { ...original.attributes, condition_id: identity },
+			});
+			await db
+				.update(polyCopyTradeFills)
+				.set({ status: "partial" })
+				.where(eq(polyCopyTradeFills.fillId, statusId));
+			await db
+				.update(polyCopyTradeFills)
+				.set({ shares: "1" })
+				.where(eq(polyCopyTradeFills.fillId, sharesId));
+			const rows = await db
+				.select({ attributes: polyCopyTradeFills.attributes })
+				.from(polyCopyTradeFills)
+				.where(
+					sql`${polyCopyTradeFills.fillId} IN (${sql.join(
+						ids.map((id) => sql`${id}`),
+						sql`, `,
+					)})`,
+				);
+			expect(rows).toHaveLength(5);
+			expect(
+				rows.every((row) => row.attributes?.condition_id === identity),
+			).toBe(true);
+		} finally {
+			await db.delete(polyCopyTradeFills).where(
+				sql`${polyCopyTradeFills.fillId} IN (${sql.join(
+					ids.map((id) => sql`${id}`),
+					sql`, `,
+				)})`,
+			);
+			try {
+				await prepareHydrationIndexes(client, folder);
+			} finally {
+				await client`RESET lock_timeout`;
+				await client`RESET statement_timeout`;
+				client.release();
+			}
+		}
+	}, 60_000);
 
 	it("selects indexed observable lineage without ranking unrelated fill history", async () => {
 		const background = `hydration-background-${suffix}`;
@@ -847,6 +1000,9 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 				${prefix} || k || '-' || h, ${prefix} || 'order-' || k || '-' || h,
 				'filled','closed',1,jsonb_build_object('target_wallet',${TARGET_WALLET}::text,'condition_id','0x' || lpad(to_hex(k),64,'0'),'token_id',k::text)
 				FROM generate_series(1,${keys}::int) k CROSS JOIN generate_series(1,4) h`);
+				// Refresh table statistics after bulk fixture insert so prior-test cleanup
+				// ANALYZE (reltuples ~= 2) does not force correlation_idx at keys=100.
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
 				const samples: number[] = [];
 				let stopped = false;
 				let writes = 0;
@@ -965,58 +1121,48 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 			.where(eq(polyCopyTradeTargets.billingAccountId, BILLING_ID));
 		if (!fill || !connection || !grant || !target)
 			throw new Error("missing tenant fixtures");
-		await db
-			.insert(users)
-			.values({
-				id: other,
-				name: other,
-				walletAddress:
-					"0x" + randomUUID().replaceAll("-", "") + suffix.slice(0, 8),
-			});
+		await db.insert(users).values({
+			id: other,
+			name: other,
+			walletAddress:
+				"0x" + randomUUID().replaceAll("-", "") + suffix.slice(0, 8),
+		});
 		await db
 			.insert(billingAccounts)
 			.values({ id: other, ownerUserId: other, balanceCredits: 0n });
 		try {
 			const connectionId = randomUUID();
-			await db
-				.insert(polyWalletConnections)
-				.values({
-					...connection,
-					id: connectionId,
-					billingAccountId: other,
-					createdByUserId: other,
-					privyWalletId: other,
-					// Distinct signer, same funder: two active connections cannot share an address.
-					address: `0x${randomUUID().replaceAll("-", "")}${suffix.slice(0, 8)}`,
-				});
-			await db
-				.insert(polyWalletGrants)
-				.values({
-					...grant,
-					id: randomUUID(),
-					billingAccountId: other,
-					createdByUserId: other,
-					walletConnectionId: connectionId,
-				});
-			await db
-				.insert(polyCopyTradeTargets)
-				.values({
-					...target,
-					id: randomUUID(),
-					billingAccountId: other,
-					createdByUserId: other,
-				});
-			await db
-				.insert(polyCopyTradeFills)
-				.values({
-					...fill,
-					billingAccountId: other,
-					createdByUserId: other,
-					fillId: other,
-					clientOrderId: other,
-					orderId: other,
-					positionLifecycle: "closed",
-				});
+			await db.insert(polyWalletConnections).values({
+				...connection,
+				id: connectionId,
+				billingAccountId: other,
+				createdByUserId: other,
+				privyWalletId: other,
+				// Distinct signer, same funder: two active connections cannot share an address.
+				address: `0x${randomUUID().replaceAll("-", "")}${suffix.slice(0, 8)}`,
+			});
+			await db.insert(polyWalletGrants).values({
+				...grant,
+				id: randomUUID(),
+				billingAccountId: other,
+				createdByUserId: other,
+				walletConnectionId: connectionId,
+			});
+			await db.insert(polyCopyTradeTargets).values({
+				...target,
+				id: randomUUID(),
+				billingAccountId: other,
+				createdByUserId: other,
+			});
+			await db.insert(polyCopyTradeFills).values({
+				...fill,
+				billingAccountId: other,
+				createdByUserId: other,
+				fillId: other,
+				clientOrderId: other,
+				orderId: other,
+				positionLifecycle: "closed",
+			});
 			await db
 				.update(polyCopyTradeFills)
 				.set({ attributes: { ...fill.attributes, target_wallet: OUR_WALLET } })
@@ -1917,5 +2063,4 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 				.where(eq(polyTraderWallets.id, wallet.id));
 		}
 	});
-
 });

@@ -6,6 +6,7 @@
 
 - **Owners:** @derekg1729
 - **Status:** draft
+- **Last reviewed:** 2026-12-14
 
 ## Purpose
 
@@ -35,7 +36,7 @@ Thin app-layer wrappers that resolve dependencies, bind request context, map DTO
 
 ## Public Surface
 
-- **Exports:** `authenticateQualification / qualifyDeployment` (service-authenticated release qualification); feature facade functions for use-case coordination, including operator-attested identity nonce creation and redemption
+- **Exports:** `authenticateQualification / qualifyDeployment` (service-authenticated release qualification); feature facade functions for use-case coordination, including operator-attested identity nonce creation and redemption; `algorithmNetPnlGet` (authenticated app-role account-read transport)
 - **Files considered API:** \*_/_.server.ts
 
 ## Ports (optional)
@@ -59,7 +60,7 @@ pnpm typecheck
 ## Standards
 
 - File naming: `<feature>/<usecase>.server.ts` (Node-only code)
-- Create when ≥2 endpoints share wiring; otherwise compose inline in routes
+- Create when ≥2 endpoints share wiring; otherwise compose inline in routes. A single-endpoint facade is allowed when needed to satisfy the API resource boundary, which forbids routes from resolving native resources directly.
 - Unit tests with mocked containers required
 
 ## Dependencies

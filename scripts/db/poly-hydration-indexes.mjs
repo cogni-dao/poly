@@ -160,6 +160,23 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 				const { name, table } = expected;
 				if (!/^[a-z0-9_]+$/.test(name) || !/^[a-z0-9_]+$/.test(table))
 					throw new Error("invalid index identity");
+				if (expected.requiresStageA) {
+					const { column, columnType, trigger } = expected.requiresStageA;
+					const [col] = await execute(
+						client`SELECT format_type(a.atttypid, a.atttypmod) AS typ FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = ${table} AND a.attname = ${column} AND NOT a.attisdropped`,
+					);
+					if (!col || col.typ !== columnType)
+						throw new Error(
+							`stage A prerequisite missing: ${table}.${column} (${columnType})`,
+						);
+					const [trg] = await execute(
+						client`SELECT t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = ${table} AND t.tgname = ${trigger} AND NOT t.tgisinternal`,
+					);
+					if (!trg || (trg.tgenabled !== "O" && trg.tgenabled !== "A"))
+						throw new Error(
+							`stage A prerequisite missing or disabled trigger: ${trigger}`,
+						);
+				}
 				const marker = `poly-murmur:${expected.owner ?? "bug.5052"}:${expected.ddlHash}`;
 				const inspect = async () => {
 					await checkSession();

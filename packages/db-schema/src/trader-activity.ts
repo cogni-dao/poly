@@ -559,6 +559,10 @@ export const polyMarketOutcomes = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.conditionId, table.tokenId] }),
+    // Drive the P&L completeness probe from terminal resolutions in its window.
+    index("poly_market_outcomes_pnl_resolution_idx")
+      .on(table.resolvedAt)
+      .where(sql`${table.resolvedAt} IS NOT NULL AND ${table.outcome} IN ('winner', 'loser')`),
     check(
       "poly_market_outcomes_outcome_check",
       sql`${table.outcome} IN ('winner','loser','unknown')`

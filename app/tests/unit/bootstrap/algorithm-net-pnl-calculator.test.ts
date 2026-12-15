@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import type { PolyAccountAlgorithmNetPnlResponse } from "@cogni/poly-node-contracts";
+/**
+ * `poly.algorithm-net-pnl@1` (task.1791071044): params strictness, the composer's net P&L,
+ * each refusal row of the design atom `independent-paper-pnl-design`, a valid control per
+ * output, and fresh capability authorization for every output. No database.
+ */
+import type { CalculatorContext } from "@cogni-dao/metrics";
+import { describe, expect, it, vi } from "vitest";
+import {
+	ALGORITHM_NET_PNL_BUDGET,
+	AlgorithmNetPnlParamsSchema,
+	type AlgorithmNetPnlResult,
+	createAlgorithmNetPnlCalculator,
+} from "@/bootstrap/capabilities/algorithm-net-pnl-calculator";
+import {
+	composeAlgorithmNetPnl,
+	type RawAlgorithmNetPnlRow,
+} from "@/features/wallet-analysis/server/algorithm-net-pnl-read";
+
+const ACCOUNT = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
+const MAKER = "poly.market-maker.two-sided";
+const START = "2026-12-06T00:00:00.000Z";
+const END = "2026-12-13T00:00:00.000Z";
+
+const ctx: CalculatorContext = {
+	window: { start: START, end: END },
+	signal: new AbortController().signal,
+	budget: ALGORITHM_NET_PNL_BUDGET,
+	read: (source) =>
+		source(new AbortController().signal, ALGORITHM_NET_PNL_BUDGET),
+};
+
+function row(over: Partial<RawAlgorithmNetPnlRow> = {}): RawAlgorithmNetPnlRow {
+	return {
+		read_at: "2026-12-13T00:00:01.000Z",
+		outcomes_as_of: "2026-12-12T23:00:00.000Z",
+		modes: ["live"],
+		settled_markets: "2",
+		outcome_conflicts: "0",
+		lookback_truncated: "0",
+		lookback_complete: true,
+		settled_fills: "4",
+		buy_cost: "12.50000000",
+		sell_proceeds: "1.40000000",
+		settlement: "10.00000000",
+		fees: "0",
+		maker_fills: "4",
+		recorded_fee_fills: "0",
+		unknown_fee_fills: "0",
+		fill_size_unknown: "0",
+		net_short_tokens: "0",
+		open_markets: "2",
+		open_cost: "3.5",
+		orders_placed: "9",
+		orders_taker: "1",
+		orders_unproven: "0",
+		...over,
+	};
+}
+
+const compose = (over: Partial<RawAlgorithmNetPnlRow> = {}) =>
+	composeAlgorithmNetPnl({
+		accountId: ACCOUNT,
+		query: { algorithm_id: MAKER, window_start: START, window_end: END },
+		lookbackStart: "2026-11-06T00:00:00.000Z",
+		row: row(over),
+	});
+
+const params = (output: string, extra: Record<string, unknown> = {}) => ({
+	algorithm_id: MAKER,
+	billing_account_id: ACCOUNT,
+	days: 7,
+	output,
+	...extra,
+});
+
+function calculatorFor(result: AlgorithmNetPnlResult) {
+	const read = vi.fn(async () => result);
+	return { calculator: createAlgorithmNetPnlCalculator({ read }), read };
+}
+
+const ok = (
+	aggregate: PolyAccountAlgorithmNetPnlResponse,
+): AlgorithmNetPnlResult => ({
+	status: "ok",
+	aggregate,
+});
+
+describe("poly.algorithm-net-pnl@1", () => {
+	it("keeps database timeout distinct from other source failures", async () => {
+		const timeout = calculatorFor({ status: "timeout" }).calculator;
+		expect(await timeout.compute(params("net_pnl"), ctx)).toMatchObject({
+			complete: false,
+			reason: "source_timeout",
+		});
+		const failed = calculatorFor({ status: "failed" }).calculator;
+		await expect(failed.compute(params("net_pnl"), ctx)).rejects.toThrow(
+			"algorithm_net_pnl_read_failed",
+		);
+	});
+
+	it("accepts the strict params and rejects anything else", () => {
+		expect(AlgorithmNetPnlParamsSchema.parse(params("net_pnl"))).toBeTruthy();
+		for (const bad of [
+			params("net_pnl", { days: 0 }),
+			params("net_pnl", { days: 31 }),
+			params("pnl"),
+			params("net_pnl", { billing_account_id: "flagship" }),
+			params("net_pnl", { algorithm_id: "Maker" }),
+			params("net_pnl", { wallet: "0xabc" }),
+		]) {
+			expect(AlgorithmNetPnlParamsSchema.safeParse(bad).success).toBe(false);
+		}
+	});
+
+	it("composes net P&L = settlement + sells − buys − fees, and nulls it on any unknown", () => {
+		expect(compose().settled.net_pnl_usdc).toBe(-1.1);
+		expect(compose({ fees: "0.25" }).settled.net_pnl_usdc).toBe(-1.35);
+		expect(compose({ unknown_fee_fills: "1" }).settled.net_pnl_usdc).toBeNull();
+		expect(compose({ fill_size_unknown: "1" }).settled.net_pnl_usdc).toBeNull();
+		expect(compose({ net_short_tokens: "1" }).settled.net_pnl_usdc).toBeNull();
+		expect(compose({ settled_markets: "0" }).settled.net_pnl_usdc).toBeNull();
+		expect(compose({ outcome_conflicts: "1" }).settled.net_pnl_usdc).toBeNull();
+		expect(
+			compose({ lookback_truncated: "1" }).settled.net_pnl_usdc,
+		).toBeNull();
+		expect(
+			compose({ modes: ["live", "paper"] }).settled.net_pnl_usdc,
+		).toBeNull();
+	});
+
+	it("reads each output through the capability (valid control)", async () => {
+		const { calculator, read } = calculatorFor(ok(compose()));
+		const net = await calculator.compute(params("net_pnl"), ctx);
+		const fills = await calculator.compute(params("fills_count"), ctx);
+		const takers = await calculator.compute(params("taker_order_count"), ctx);
+		expect(net).toMatchObject({ value: -1.1, unit: "usdc", complete: true });
+		expect(fills).toMatchObject({ value: 4, unit: "fills", complete: true });
+		expect(takers).toMatchObject({ value: 1, unit: "orders", complete: true });
+		expect(read).toHaveBeenCalledTimes(3);
+		expect(net.evidenceRefs.join(" ")).toContain("unrealized=refused");
+		expect(net.sourceWatermarks).toEqual([
+			{ source: "poly_copy_trade_fills", asOf: "2026-12-13T00:00:01.000Z" },
+		]);
+	});
+
+	it("rechecks authority on every output and recovers after a grant", async () => {
+		let allowed = true;
+		const read = vi.fn(
+			async (): Promise<AlgorithmNetPnlResult> =>
+				allowed ? ok(compose()) : { status: "authority_unavailable" },
+		);
+		const calculator = createAlgorithmNetPnlCalculator({ read });
+		expect(await calculator.compute(params("net_pnl"), ctx)).toMatchObject({
+			complete: true,
+		});
+		allowed = false;
+		expect(await calculator.compute(params("fills_count"), ctx)).toMatchObject({
+			complete: false,
+			reason: "metric_authority_unavailable",
+		});
+		allowed = true;
+		expect(await calculator.compute(params("fills_count"), ctx)).toMatchObject({
+			complete: true,
+			value: 4,
+		});
+	});
+
+	it.each([
+		[
+			"net_pnl",
+			{ unknown_fee_fills: "2" },
+			"incomplete_or_invalid_source",
+			"fee_basis_unavailable:2",
+		],
+		[
+			"net_pnl",
+			{ fill_size_unknown: "1" },
+			"incomplete_or_invalid_source",
+			"fill_size_unavailable:1",
+		],
+		[
+			"fills_count",
+			{ fill_size_unknown: "1" },
+			"incomplete_or_invalid_source",
+			"fill_size_unavailable:1",
+		],
+		[
+			"net_pnl",
+			{ net_short_tokens: "1" },
+			"incomplete_or_invalid_source",
+			"net_short_token:1",
+		],
+		[
+			"net_pnl",
+			{ outcome_conflicts: "1" },
+			"incomplete_or_invalid_source",
+			"outcome_conflict:1",
+		],
+		[
+			"net_pnl",
+			{ lookback_truncated: "2", lookback_complete: false },
+			"insufficient_history",
+			"cohort_completeness_unproven",
+		],
+		[
+			"net_pnl",
+			{ modes: ["live", "paper"] },
+			"incomplete_or_invalid_source",
+			"mixed_modes",
+		],
+		[
+			"net_pnl",
+			{ settled_markets: "0", settled_fills: "0" },
+			"zero_denominator",
+			"no_resolved_markets",
+		],
+		[
+			"taker_order_count",
+			{ orders_unproven: "3" },
+			"incomplete_or_invalid_source",
+			"order_placement_unproven:3",
+		],
+	] as const)("%s refuses %j as %s", async (output, over, reason, detail) => {
+		const { calculator } = calculatorFor(ok(compose(over)));
+		const sample = await calculator.compute(params(output), ctx);
+		expect(sample).toMatchObject({ complete: false, reason });
+		expect(sample.evidenceRefs).toContain(`detail=${detail}`);
+	});
+
+	it("refuses both cohort outputs when old-only history is possible, but preserves taker count", async () => {
+		const { calculator } = calculatorFor(
+			ok(compose({ lookback_complete: false, lookback_truncated: "0" })),
+		);
+		for (const output of ["net_pnl", "fills_count"]) {
+			const sample = await calculator.compute(params(output), ctx);
+			expect(sample).toMatchObject({
+				complete: false,
+				reason: "insufficient_history",
+			});
+			expect(sample.evidenceRefs).toContain(
+				"detail=cohort_completeness_unproven",
+			);
+		}
+		expect(
+			await calculator.compute(params("taker_order_count"), ctx),
+		).toMatchObject({ complete: true, value: 1 });
+	});
+
+	it("counts are valid at zero; an unknown fee does not block the fill count", async () => {
+		const { calculator } = calculatorFor(
+			ok(
+				compose({
+					settled_fills: "0",
+					settled_markets: "0",
+					orders_taker: "0",
+					unknown_fee_fills: "0",
+				}),
+			),
+		);
+		expect(await calculator.compute(params("fills_count"), ctx)).toMatchObject({
+			value: 0,
+			complete: true,
+		});
+		expect(
+			await calculator.compute(params("taker_order_count"), ctx),
+		).toMatchObject({ value: 0, complete: true });
+		const fee = calculatorFor(ok(compose({ unknown_fee_fills: "1" })));
+		expect(
+			await fee.calculator.compute(params("fills_count"), ctx),
+		).toMatchObject({ value: 4, complete: true });
+	});
+
+	it("no node-ai grant is metric_authority_unavailable; a failed read throws", async () => {
+		const denied = calculatorFor({ status: "authority_unavailable" });
+		expect(
+			await denied.calculator.compute(params("net_pnl"), ctx),
+		).toMatchObject({
+			complete: false,
+			reason: "metric_authority_unavailable",
+			sourceWatermarks: [{ source: "poly_copy_trade_fills", asOf: null }],
+		});
+		const failed = calculatorFor({ status: "failed" });
+		await expect(
+			failed.calculator.compute(params("net_pnl"), ctx),
+		).rejects.toThrow("algorithm_net_pnl_read_failed");
+	});
+});

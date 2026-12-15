@@ -98,6 +98,11 @@ const DISCOVERY_NAMES: Record<
     action: "readMarketDeltas",
     endpoint: "marketDeltas",
   },
+  // task.1791071044 — net P&L after fees of one algorithm over the order ledger.
+  "poly.account.algorithm-net-pnl.v1": {
+    action: "readAlgorithmNetPnl",
+    endpoint: "algorithmNetPnl",
+  },
 };
 
 export type AccountReadDiscoveryAction = {

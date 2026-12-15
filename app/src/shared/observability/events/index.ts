@@ -151,6 +151,9 @@ export const EVENT_NAMES = {
 	POLY_PNL_DIGEST_BACKFILL_COMPLETE: "poly.pnl_digest.backfill_complete",
 	POLY_PNL_DIGEST_BACKFILL_STOPPED: "poly.pnl_digest.backfill_stopped",
 	POLY_PNL_DIGEST_BACKFILL_FAILED: "poly.pnl_digest.backfill_failed",
+	// task.1791071044 — net P&L after fees of one algorithm over the order ledger.
+	POLY_ACCOUNT_ALGORITHM_NET_PNL_COMPLETE:
+		"feature.poly_account.algorithm_net_pnl.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
 		"feature.poly_account.copy_setup_apply.complete",

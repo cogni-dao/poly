@@ -358,6 +358,19 @@ export const polyCopyTradeFills = pgTable(
     }),
     // Dashboard card query: `SELECT ... ORDER BY observed_at DESC LIMIT 50`.
     index("poly_copy_trade_fills_observed_at_idx").on(table.observedAt),
+    // task.1791071044 — APP/FORCE-RLS-compatible completeness probe over maintained digest.
+    index("poly_copy_trade_fills_pnl_completeness_idx")
+      .on(
+        table.billingAccountId,
+        table.algorithmId,
+        table.pnlConditionDigest,
+        table.observedAt
+      )
+      .where(sql`${table.shares} > 0 OR ${table.status} IN ('filled', 'partial')`),
+    // task.1791071044 — O(1) empty-check partial index for unbackfilled NULL digests.
+    index("poly_copy_trade_fills_pnl_digest_null_idx")
+      .on(table.billingAccountId, table.targetId, table.fillId)
+      .where(sql`${table.pnlConditionDigest} IS NULL`),
     // `client_order_id` is unique-by-construction across all rows (deterministic
     // from the PK pair); index lets the executor detect repeat submits.
     index("poly_copy_trade_fills_client_order_id_idx").on(table.clientOrderId),

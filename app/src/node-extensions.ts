@@ -28,21 +28,22 @@ import { accountCreditsReadContract } from "@cogni-dao/ai-tools";
 
 /** The `routeId` of every Poly route that serves an account's data under `account:read` (the published account-read operations). */
 export const POLY_ACCOUNT_READ_ROUTE_IDS = [
-  "poly.research-copy-trade-pnl",
-  "poly.research-copy-trade-investigation",
-  "poly.research-copy-trade-investigation-evidence",
+	"poly.research-copy-trade-pnl",
+	"poly.research-copy-trade-investigation",
+	"poly.research-copy-trade-investigation-evidence",
 	"poly.account.algorithms",
-  "poly.account.copy_setup",
-  "poly.account.recent_attempts",
-  "poly.copy_trade.orders",
-  "poly.account.portfolio-snapshot",
-  "poly.account.target_positions",
-  "poly.account.market_deltas",
+	"poly.account.copy_setup",
+	"poly.account.recent_attempts",
+	"poly.copy_trade.orders",
+	"poly.account.portfolio-snapshot",
+	"poly.account.target_positions",
+	"poly.account.market_deltas",
+	"poly.account.algorithm_net_pnl",
 ] as const;
 
 const ACCOUNT_READ_REQUIRES = accountCreditsReadContract.requires;
 if (!ACCOUNT_READ_REQUIRES || ACCOUNT_READ_REQUIRES.scope !== "account:read") {
-  // Fail loudly: a release that moved the baseline declaration must break the build, never degrade to an undeclared scope.
+	// Fail loudly: a release that moved the baseline declaration must break the build, never degrade to an undeclared scope.
 	throw new Error(
 		"node-extensions: core__account_credits_read no longer declares the account:read scope",
 	);
@@ -57,10 +58,10 @@ export const POLY_ACCOUNT_READ_CAPABILITY = "poly.account_read" as const;
  */
 export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
 	"poly.account.algorithms_apply",
-  "poly.account.copy_setup_apply",
-  "poly.copy_trade.targets.create",
-  "poly.copy_trade.targets.update",
-  "poly.copy_trade.targets.delete",
+	"poly.account.copy_setup_apply",
+	"poly.copy_trade.targets.create",
+	"poly.copy_trade.targets.update",
+	"poly.copy_trade.targets.delete",
 ] as const;
 
 /** The capability id of Poly's account writes (story.5037). */
@@ -73,25 +74,25 @@ export const POLY_ACCOUNT_WRITE_CAPABILITY = "poly.account_write" as const;
  * A delegate also needs `account:read`. When node-template carries a shared `account:write`, Poly adopts that name.
  */
 export const POLY_ACCOUNT_WRITE_REQUIRES = {
-  scope: POLY_ACCOUNT_WRITE_SCOPE,
-  kind: "account",
-  subject: "member",
-  label: "Change your account settings",
-  description:
-    "Change copy targets and trading settings on this account, like you can.",
+	scope: POLY_ACCOUNT_WRITE_SCOPE,
+	kind: "account",
+	subject: "member",
+	label: "Change your account settings",
+	description:
+		"Change copy targets and trading settings on this account, like you can.",
 } as const;
 
 export const nodeExtensions = defineNodeExtensions({
-  routes: {
-    routeOnlyCapabilities: {
-      [POLY_ACCOUNT_READ_CAPABILITY]: {
-        requires: ACCOUNT_READ_REQUIRES,
-        routes: POLY_ACCOUNT_READ_ROUTE_IDS,
-      },
-      [POLY_ACCOUNT_WRITE_CAPABILITY]: {
-        requires: POLY_ACCOUNT_WRITE_REQUIRES,
-        routes: POLY_ACCOUNT_WRITE_ROUTE_IDS,
-      },
-    },
-  },
+	routes: {
+		routeOnlyCapabilities: {
+			[POLY_ACCOUNT_READ_CAPABILITY]: {
+				requires: ACCOUNT_READ_REQUIRES,
+				routes: POLY_ACCOUNT_READ_ROUTE_IDS,
+			},
+			[POLY_ACCOUNT_WRITE_CAPABILITY]: {
+				requires: POLY_ACCOUNT_WRITE_REQUIRES,
+				routes: POLY_ACCOUNT_WRITE_ROUTE_IDS,
+			},
+		},
+	},
 });
