@@ -241,7 +241,17 @@ export async function readAlgorithmOriginProjection(params: {
       ) book_target ON TRUE
     ), classified_events AS MATERIALIZED (
       SELECT
-        d.*,
+        d.condition_id,
+        d.token_id,
+        d.algorithm_id,
+        d.algorithm_version_id,
+        d.config_hash,
+        d.input_snapshot_id,
+        d.assignment_id,
+        d.correlation_id,
+        d.observed_at,
+        d.client_order_id,
+        d.target_wallet,
         CASE
           WHEN d.condition_id IS NULL OR d.token_id IS NULL
             OR d.algorithm_id IS NULL OR d.algorithm_version_id IS NULL

@@ -118,12 +118,14 @@ describe("economic read diagnostics", () => {
 		expect(result.closedPositions).toEqual([]);
 	});
 
-	it("keeps projection CTEs scalar-only without carrying current_raw or raw constituents", () => {
-		const sqlText = new PgDialect().sqlToQuery(
-			buildEconomicPositionProjectionQuery(input),
-		).sql;
-		expect(sqlText).not.toContain("AS current_raw");
-		expect(sqlText).toContain("- 'constituents'");
-		expect(sqlText).toContain("WHERE metadata_rank = 1");
-	});
+  it("keeps projection CTEs scalar-only without carrying current_raw or raw constituents", () => {
+    const sqlText = new PgDialect().sqlToQuery(
+      buildEconomicPositionProjectionQuery(input),
+    ).sql;
+    expect(sqlText).not.toContain("AS current_raw");
+    expect(sqlText).toContain("- 'constituents'");
+    expect(sqlText).toContain("WHERE metadata_rank = 1");
+    expect(sqlText).toContain("wallet_fill_groups");
+    expect(sqlText).not.toContain("driven_fill_identities");
+  });
 });

@@ -281,7 +281,7 @@ export function AlgorithmControlsPanel({
 	const inventory = useQuery({
 		queryKey: ["account-algorithms", "owner", principalId],
 		queryFn: fetchAccountAlgorithms,
-		staleTime: 5_000,
+		staleTime: 4_000,
 		refetchInterval: (query) => {
 			const maker = query.state.data?.algorithms.find(
 				(item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID,
@@ -290,9 +290,11 @@ export function AlgorithmControlsPanel({
 			const pollingWindow =
 				transitionUntilMs !== null && Date.now() < transitionUntilMs;
 			if (derived.transitioning || pollingWindow) return 2_000;
-			// Match polling inside the 10s backend freshUntil TTL so ENABLED does
-			// not flip to UNCONFIRMED between 30s intervals.
-			return maker?.observation?.freshUntil ? 8_000 : 30_000;
+			// Match polling to the 5s runtime heartbeat while desiredEnabled so ENABLED
+			// does not flip to UNCONFIRMED inside the 10s backend freshUntil TTL.
+			return maker?.desiredEnabled && maker.observation?.freshUntil
+				? 5_000
+				: 30_000;
 		},
 	});
 

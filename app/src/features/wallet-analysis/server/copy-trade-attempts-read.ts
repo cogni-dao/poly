@@ -348,7 +348,7 @@ export function copyTradeAttemptsSelect(
     ) mark ON TRUE
     -- Resolution availability. Match poly_market_outcomes_condition_token_latest_lower_idx.
     LEFT JOIN LATERAL (
-      SELECT o.outcome
+      SELECT o.outcome, o.payout, o.resolved_at
       FROM poly_market_outcomes o
       WHERE lower(o.condition_id) = lower(regexp_replace(
             COALESCE(NULLIF(d.intent->>'market_id', ''), f.market_id, ''),

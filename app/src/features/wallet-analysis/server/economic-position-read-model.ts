@@ -361,44 +361,13 @@ export function buildEconomicPositionProjectionQuery(
        AND k.token_id = p.token_id
       WHERE target.billing_account_id = ${params.billingAccountId}
         AND target.disabled_at IS NULL
-    ), driven_fill_identities AS MATERIALIZED (
-      SELECT DISTINCT f.source, f.native_id
-      FROM poly_trader_fills f
-      JOIN wallet_identity w ON w.id = f.trader_wallet_id
-      JOIN driven_keys k
-        ON k.condition_id = lower(f.condition_id)
-       AND k.token_id = f.token_id
-      WHERE f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
-    ), fill_groups AS MATERIALIZED (
+    ), wallet_fill_candidates AS (
+      -- Single wallet-scoped scan of poly_trader_fills via (trader_wallet_id, observed_at)
+      -- replaces 4 separate self-joins and array_agg/count(DISTINCT) temp spills.
       SELECT
+        f.id,
         f.source,
         f.native_id,
-        (array_agg(f.id ORDER BY w.updated_at DESC, w.created_at DESC, w.id, f.id))[1] AS chosen_id,
-        count(DISTINCT md5(concat_ws('|',
-          lower(f.condition_id), f.token_id, f.side, f.price::text,
-          f.shares::text, f.size_usdc::text, f.observed_at::text
-        )))::int AS fact_variants
-      FROM poly_trader_fills f
-      JOIN wallet_identity w ON w.id = f.trader_wallet_id
-      JOIN driven_fill_identities identity
-        ON identity.source = f.source
-       AND identity.native_id = f.native_id
-      WHERE f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
-      GROUP BY f.source, f.native_id
-    ), fill_conflicted_keys AS MATERIALIZED (
-      SELECT DISTINCT lower(f.condition_id) AS condition_id, f.token_id
-      FROM poly_trader_fills f
-      JOIN wallet_identity w ON w.id = f.trader_wallet_id
-      JOIN fill_groups g
-        ON g.source = f.source
-       AND g.native_id = f.native_id
-       AND g.fact_variants > 1
-      JOIN driven_keys k
-        ON k.condition_id = lower(f.condition_id)
-       AND k.token_id = f.token_id
-      WHERE f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
-    ), canonical_fills AS MATERIALIZED (
-      SELECT
         lower(f.condition_id) AS condition_id,
         f.token_id,
         f.side,
@@ -406,9 +375,55 @@ export function buildEconomicPositionProjectionQuery(
         f.shares,
         f.size_usdc,
         f.observed_at,
-        g.fact_variants
-      FROM fill_groups g
-      JOIN poly_trader_fills f ON f.id = g.chosen_id
+        md5(concat_ws('|',
+          lower(f.condition_id), f.token_id, f.side, f.price::text,
+          f.shares::text, f.size_usdc::text, f.observed_at::text
+        )) AS fact_hash,
+        EXISTS (
+          SELECT 1
+          FROM driven_keys k
+          WHERE k.condition_id = lower(f.condition_id)
+            AND k.token_id = f.token_id
+        ) AS is_driven,
+        row_number() OVER (
+          PARTITION BY f.source, f.native_id
+          ORDER BY w.updated_at DESC, w.created_at DESC, w.id, f.id
+        ) AS fill_rank
+      FROM wallet_identity w
+      JOIN poly_trader_fills f
+        ON f.trader_wallet_id = w.id
+       AND f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
+    ), wallet_fill_groups AS MATERIALIZED (
+      SELECT
+        condition_id,
+        token_id,
+        side,
+        price,
+        shares,
+        size_usdc,
+        observed_at,
+        is_driven,
+        fill_rank,
+        bool_or(is_driven) OVER grp AS group_is_driven,
+        (min(fact_hash) OVER grp <> max(fact_hash) OVER grp) AS has_conflict
+      FROM wallet_fill_candidates
+      WINDOW grp AS (PARTITION BY source, native_id)
+    ), fill_conflicted_keys AS (
+      SELECT DISTINCT condition_id, token_id
+      FROM wallet_fill_groups
+      WHERE is_driven AND has_conflict
+    ), canonical_fills AS (
+      SELECT
+        condition_id,
+        token_id,
+        side,
+        price,
+        shares,
+        size_usdc,
+        observed_at,
+        has_conflict
+      FROM wallet_fill_groups
+      WHERE group_is_driven AND fill_rank = 1
     ), position_flows AS MATERIALIZED (
       SELECT
         condition_id,
@@ -420,7 +435,7 @@ export function buildEconomicPositionProjectionQuery(
         MIN(observed_at) FILTER (WHERE side = 'BUY') AS first_buy_at,
         MAX(observed_at) AS last_flow_at,
         (array_agg(price ORDER BY observed_at DESC))[1]::numeric AS last_price,
-        bool_or(fact_variants > 1) AS fill_identity_conflict
+        bool_or(has_conflict) AS fill_identity_conflict
       FROM canonical_fills
       GROUP BY condition_id, token_id
     ), outcome_consensus AS MATERIALIZED (
@@ -498,10 +513,10 @@ export function buildEconomicPositionProjectionQuery(
           THEN cf.observation->'closedPosition'->>'last_event_at'
           ELSE hf.observation->'closedPosition'->>'last_event_at' END AS obs_last_event_at,
         CASE WHEN cf.observation->>'fetchedAt' >= COALESCE(hf.observation->>'fetchedAt', '')
-          THEN jsonb_typeof(cf.observation->'settlements') = 'array'
-            AND jsonb_array_length(cf.observation->'settlements') > 0
-          ELSE jsonb_typeof(hf.observation->'settlements') = 'array'
-            AND jsonb_array_length(hf.observation->'settlements') > 0
+          THEN CASE WHEN jsonb_typeof(cf.observation->'settlements') = 'array'
+            THEN jsonb_array_length(cf.observation->'settlements') > 0 ELSE false END
+          ELSE CASE WHEN jsonb_typeof(hf.observation->'settlements') = 'array'
+            THEN jsonb_array_length(hf.observation->'settlements') > 0 ELSE false END
         END AS obs_has_settlements,
         CASE WHEN cf.observation->>'fetchedAt' >= COALESCE(hf.observation->>'fetchedAt', '')
           THEN cf.observation->>'coverage' ELSE hf.observation->>'coverage' END AS obs_coverage,
@@ -732,9 +747,9 @@ export function buildEconomicPositionProjectionQuery(
       COALESCE(p.terminal_outcome, CASE WHEN p.history_complete
         THEN CASE (CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->'closedPosition'->>'current_price' WHEN '1' THEN 'winner' WHEN '0' THEN 'loser' END END) AS market_outcome,
       CASE
-        WHEN p.terminal_outcome = 'winner' AND COALESCE(r.lifecycle_state, lc.position_lifecycle, '')
+        WHEN p.terminal_outcome = 'winner' AND COALESCE(r.lifecycle_state, '')
           NOT IN ('winner', 'redeem_pending', 'redeemed', 'abandoned') THEN 'winner'
-        WHEN p.terminal_outcome = 'loser' AND COALESCE(r.lifecycle_state, lc.position_lifecycle, '')
+        WHEN p.terminal_outcome = 'loser' AND COALESCE(r.lifecycle_state, '')
           NOT IN ('loser', 'redeemed', 'dust', 'closed') THEN 'loser'
         ELSE COALESCE(r.lifecycle_state, lc.position_lifecycle)
       END AS lifecycle_state,
