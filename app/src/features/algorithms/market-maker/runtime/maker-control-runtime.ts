@@ -154,6 +154,15 @@ export function startMakerControlRuntime(deps: {
 	// Recovery belongs to this leader instance and the exact durable revision.
 	const admitted = new Map<string, number>();
 	const controlsByAccount = new Map<string, MakerRuntimeControl>();
+	const recoveryBackoff = new Map<
+		string,
+		{
+			revision: number;
+			desiredEnabled: boolean;
+			attempts: number;
+			retryAt: number;
+		}
+	>();
 	const bootBackoff = new Map<
 		string,
 		{ revision: number; failures: number; retryAt: number }
@@ -173,6 +182,31 @@ export function startMakerControlRuntime(deps: {
 			pending ??= deps.executor(account, mode);
 			return pending;
 		};
+	};
+
+	const recordRecoveryBackoff = (
+		account: string,
+		revision: number,
+		desiredEnabled: boolean,
+	) => {
+		const prev = recoveryBackoff.get(account);
+		const attempts =
+			prev &&
+			prev.revision === revision &&
+			prev.desiredEnabled === desiredEnabled
+				? prev.attempts + 1
+				: 1;
+		// Permit 3 fast scans (1s poll interval) before exponential backoff.
+		const retryAt =
+			attempts >= 4
+				? performance.now() + Math.min(30_000, 2_000 * 2 ** (attempts - 4))
+				: 0;
+		recoveryBackoff.set(account, {
+			revision,
+			desiredEnabled,
+			attempts,
+			retryAt,
+		});
 	};
 
 	const ledgerOp = <T>(
@@ -779,6 +813,15 @@ export function startMakerControlRuntime(deps: {
 						continue;
 					}
 					if (acknowledging.has(account)) continue;
+					const existingBackoff = recoveryBackoff.get(account);
+					if (
+						existingBackoff &&
+						existingBackoff.revision === row.revision &&
+						existingBackoff.desiredEnabled === row.desiredEnabled &&
+						performance.now() < existingBackoff.retryAt
+					) {
+						continue;
+					}
 					recovering.set(account, row.revision);
 					const snapshot = state;
 					void (async () => {
@@ -839,12 +882,20 @@ export function startMakerControlRuntime(deps: {
 							(inflight.get(account) ?? 0) === 0;
 						if (row.desiredEnabled) {
 							if (confirmed) {
+								recoveryBackoff.delete(account);
 								admitted.set(account, row.revision);
 								acknowledgeEnabled(row);
 								started.delete(account);
 								reconcile();
+							} else {
+								recordRecoveryBackoff(account, row.revision, true);
 							}
 							return;
+						}
+						if (confirmed) {
+							recoveryBackoff.delete(account);
+						} else {
+							recordRecoveryBackoff(account, row.revision, false);
 						}
 						if (confirmed && snapshot.status !== "STOPPED") {
 							deps.emit(

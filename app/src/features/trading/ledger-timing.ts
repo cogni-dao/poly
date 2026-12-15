@@ -43,7 +43,7 @@ import {
 	runInPlacementStage,
 } from "@/shared/observability/placement-stage";
 
-export type LedgerPool = "app" | "trading" | "service";
+export type LedgerPool = "app" | "trading" | "service" | "service_read";
 
 /**
  * Server-side execution time of the statement that selects or returns it, in
@@ -129,7 +129,7 @@ export function ledgerTimingFields(input: {
 	ledgerMs: number;
 	outcome: LedgerOpOutcome;
 }): Record<string, unknown> {
-	const pools = (["app", "trading", "service"] as const).filter(
+	const pools = (["app", "trading", "service", "service_read"] as const).filter(
 		(pool) => input.record[`${pool}_db_wall_ms`] !== undefined,
 	);
 	return {

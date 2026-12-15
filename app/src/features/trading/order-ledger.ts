@@ -113,7 +113,6 @@ import {
 	type TenantScopedInsertPendingInput,
 	type TenantScopedRecordDecisionInput,
 	type UpdateStatusInput,
-	type VenueCancelFinalObservation,
 } from "./order-ledger.types";
 import { noteLedgerInsertMs } from "./place-timing";
 
@@ -172,6 +171,13 @@ export interface OrderLedgerDeps {
 	 * real driver split.
 	 */
 	db: PostgresJsDatabase<Record<string, unknown>>;
+	/**
+	 * story.5041 — service-role READ pool (`resolveServiceReadDb()`) for
+	 * periodic maker read scans (`findOpenForMakerMarket`, exposure reads,
+	 * recovery pages) so they stay off `appDb` and off `serviceDb` (`/readyz`).
+	 * Absent = `db` in unit-test harnesses.
+	 */
+	readDb?: PostgresJsDatabase<Record<string, unknown>>;
 	/**
 	 * bug.5129 — the trading hot-path pool (service role, BYPASSRLS, same
 	 * credentials as `db`) for the per-order writes on the placement path:
@@ -361,7 +367,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	// task.1791071087 (LEDGER_TIMING): each attempt records its pool's wait and exec
 	// time into the caller's open ledger-op record (`ledger-timing.ts`).
 	const onHotPool = async <T>(
-		op: "mark_order_id" | "mark_error" | "mark_canceled",
+		op:
+			| "mark_order_id"
+			| "mark_error"
+			| "mark_canceled"
+			| "record_maker_cancel_ack"
+			| "update_status",
 		clientOrderId: string,
 		write: (db: AnyDb, marks: DbTimingMarks) => Promise<T>,
 	): Promise<T> => {
@@ -383,6 +394,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 			return timeDbOnPool("service", (marks) => write(deps.db, marks));
 		}
+	};
+
+	const onReadPool = <T>(
+		fn: (db: PostgresJsDatabase<Record<string, unknown>>) => Promise<T>,
+	): Promise<T> => {
+		const readDb = deps.readDb;
+		if (!readDb || readDb === deps.db) {
+			return timeDbOnPool("service", () => fn(deps.db));
+		}
+		return timeDbOnPool("service_read", () => fn(readDb));
 	};
 
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
@@ -1040,6 +1061,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		db: AnyDb,
 		billingAccountId: string,
 		marketId: string,
+		createdByUserId?: string,
 	): Promise<MarketExposureRow[]> {
 		const executedUsdc = sql<string>`COALESCE(SUM(CASE
       WHEN NOT (${notPositionTerminal}) THEN 0
@@ -1072,6 +1094,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			.where(
 				and(
 					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					...(createdByUserId
+						? [eq(polyCopyTradeFills.createdByUserId, createdByUserId)]
+						: []),
 					eq(polyCopyTradeFills.marketId, marketId),
 					sql`(${notPositionTerminal} OR ${unresolvedOrder})`,
 				),
@@ -1096,7 +1121,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	async function algorithmExposureSinceImpl(
 		db: AnyDb,
 		billingAccountId: string,
-		args: { algorithm_id: string; since: Date },
+		args: { algorithm_id: string; since: Date; created_by_user_id?: string },
 	): Promise<AlgorithmExposureRow[]> {
 		const executedUsdc = sql<string>`COALESCE(SUM(CASE
       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
@@ -1123,6 +1148,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			.where(
 				and(
 					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					...(args.created_by_user_id
+						? [eq(polyCopyTradeFills.createdByUserId, args.created_by_user_id)]
+						: []),
 					eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
 					gte(polyCopyTradeFills.createdAt, args.since),
 				),
@@ -1141,6 +1169,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		db: AnyDb,
 		args: {
 			billing_account_id: string;
+			created_by_user_id?: string;
+			algorithm_id?: string;
 			target_id: string;
 			market_id: string;
 			token_id?: string;
@@ -1183,6 +1213,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				.where(
 					and(
 						eq(polyCopyTradeFills.billingAccountId, args.billing_account_id),
+						...(args.created_by_user_id
+							? [
+									eq(
+										polyCopyTradeFills.createdByUserId,
+										args.created_by_user_id,
+									),
+								]
+							: []),
+						...(args.algorithm_id
+							? [eq(polyCopyTradeFills.algorithmId, args.algorithm_id)]
+							: []),
 						eq(polyCopyTradeFills.targetId, args.target_id),
 						eq(polyCopyTradeFills.marketId, args.market_id),
 						args.token_id === undefined
@@ -1880,6 +1921,67 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			params.receipt.attributes?.realizedFillSource === "clob_associated_trades"
 				? "clob_associated_trades"
 				: undefined;
+		// story.5041 — initial GTC resting acks carry zero realized fill/cost.
+		// Collapsing them into ONE atomic UPDATE avoids 5 serial RTTs holding the
+		// 1-connection trading pool while keeping fill/getOrder verification intact.
+		const isSimpleRestingAck =
+			params.observation !== "venue_get_order" &&
+			status !== "filled" &&
+			(params.receipt.total_shares === undefined ||
+				params.receipt.total_shares === 0) &&
+			params.receipt.filled_size_usdc === 0;
+		if (isSimpleRestingAck) {
+			const fastPatch = {
+				submitted_at: params.receipt.submitted_at,
+				...(typeof params.receipt.attributes?.post_only === "boolean"
+					? { post_only: params.receipt.attributes.post_only }
+					: {}),
+			};
+			const fastRows = await db
+				.update(polyCopyTradeFills)
+				.set({
+					orderId: params.receipt.order_id,
+					status: sql`CASE
+            WHEN ${polyCopyTradeFills.status} = 'filled' THEN ${polyCopyTradeFills.status}
+            WHEN ${polyCopyTradeFills.status} = 'canceled' THEN (CASE WHEN ${status} IN ('filled', 'partial') THEN ${status} ELSE ${polyCopyTradeFills.status} END)
+            ELSE ${status}
+          END`,
+					...(status === "partial"
+						? {
+								positionLifecycle: sql`CASE
+                  WHEN ${polyCopyTradeFills.status} = 'filled' THEN ${polyCopyTradeFills.positionLifecycle}
+                  ELSE ${preserveTerminalLifecycle("open")}
+                END`,
+							}
+						: {}),
+					updatedAt: new Date(),
+					attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(fastPatch)}::jsonb`,
+				})
+				.where(
+					and(
+						predicate,
+						sql`(${polyCopyTradeFills.orderId} IS NULL OR ${polyCopyTradeFills.orderId} = ${params.receipt.order_id})`,
+					),
+				)
+				.returning({ execMs: STATEMENT_EXEC_MS_SQL });
+			if (fastRows[0]) {
+				marks?.exec(fastRows[0].execMs);
+				return;
+			}
+			const [existing] = await db
+				.select({ orderId: polyCopyTradeFills.orderId })
+				.from(polyCopyTradeFills)
+				.where(predicate)
+				.limit(1);
+			if (!existing) {
+				if (requireVisible) throw new Error("ledger_receipt_not_found");
+				return;
+			}
+			if (existing.orderId && existing.orderId !== params.receipt.order_id) {
+				throw new Error("ledger_receipt_order_identity_mismatch");
+			}
+			return;
+		}
 		await db.transaction(async (tx: AnyDb) => {
 			marks?.held();
 			await tx.execute(
@@ -2229,11 +2331,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				order_id: opts.orderId,
 				observed_at: opts.observedAt,
 			};
-			const rows = await timeDbOnPool("service", (marks) =>
-				deps.db.transaction(async (tx) => {
-					marks.held();
-					await tx.execute(sql`set local statement_timeout = '500ms'`);
-					return tx
+			const rows = await onHotPool(
+				"record_maker_cancel_ack",
+				opts.clientOrderId,
+				async (db, marks) => {
+					const updated = await db
 						.update(polyCopyTradeFills)
 						.set({
 							attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb`,
@@ -2250,11 +2352,69 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								eq(polyCopyTradeFills.orderId, opts.orderId),
 							),
 						)
-						.returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
-				}),
+						.returning({
+							clientOrderId: polyCopyTradeFills.clientOrderId,
+							execMs: STATEMENT_EXEC_MS_SQL,
+						});
+					if (updated[0]) marks.exec(updated[0].execMs);
+					return updated;
+				},
 			);
 			if (rows.length !== 1)
 				throw new Error("maker_cancel_ack_identity_mismatch");
+		},
+
+		findOpenForMakerMarket(args: {
+			billing_account_id: string;
+			created_by_user_id: string;
+			target_id: string;
+			market_id: string;
+			token_id: string;
+		}): Promise<OpenOrderRow[]> {
+			assertCanonicalTokenId(args.token_id);
+			return onReadPool((db) =>
+				findOpenForMarketImpl(db, {
+					billing_account_id: args.billing_account_id,
+					created_by_user_id: args.created_by_user_id,
+					algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+					target_id: args.target_id,
+					market_id: args.market_id,
+					token_id: args.token_id,
+				}),
+			);
+		},
+
+		readMakerMarketExposure(args: {
+			billing_account_id: string;
+			created_by_user_id: string;
+			market_id: string;
+		}): Promise<MarketExposureRow[]> {
+			return onReadPool((db) =>
+				marketExposureImpl(
+					db,
+					args.billing_account_id,
+					args.market_id,
+					args.created_by_user_id,
+				),
+			);
+		},
+
+		readMakerAlgorithmExposureSince(args: {
+			billing_account_id: string;
+			created_by_user_id: string;
+			algorithm_id: string;
+			since: Date;
+		}): Promise<AlgorithmExposureRow[]> {
+			if (args.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+				throw new Error("maker_exposure_family_only");
+			}
+			return onReadPool((db) =>
+				algorithmExposureSinceImpl(db, args.billing_account_id, {
+					algorithm_id: args.algorithm_id,
+					created_by_user_id: args.created_by_user_id,
+					since: args.since,
+				}),
+			);
 		},
 
 		// Visit exact venue IDs first; cursor carries the identity class across pages.
@@ -2266,41 +2426,37 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			proof?: boolean;
 		}): Promise<LedgerRow[]> {
 			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
-			const rows = await timeDbOnPool("service", (marks) =>
-				deps.db.transaction(async (tx) => {
-					marks.held();
-					await tx.execute(sql`set local statement_timeout = '2500ms'`);
-					return tx
-						.select()
-						.from(polyCopyTradeFills)
-						.where(
-							and(
-								eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
-								eq(polyCopyTradeFills.mode, opts.mode),
-								sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
-								recoverableRow,
-								unresolvedOrder,
-								...(opts.after
-									? [
-											opts.proof
-												? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}`
-												: opts.afterHasOrderId
-													? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
-													: sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`,
-										]
-									: []),
-							),
-						)
-						.orderBy(
-							...(opts.proof
-								? [polyCopyTradeFills.clientOrderId]
-								: [
-										sql`(${polyCopyTradeFills.orderId} IS NULL)`,
-										polyCopyTradeFills.clientOrderId,
-									]),
-						)
-						.limit(100);
-				}),
+			const rows = await onReadPool((db) =>
+				db
+					.select()
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
+							eq(polyCopyTradeFills.mode, opts.mode),
+							sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+							recoverableRow,
+							unresolvedOrder,
+							...(opts.after
+								? [
+										opts.proof
+											? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}`
+											: opts.afterHasOrderId
+												? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
+												: sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`,
+									]
+								: []),
+						),
+					)
+					.orderBy(
+						...(opts.proof
+							? [polyCopyTradeFills.clientOrderId]
+							: [
+									sql`(${polyCopyTradeFills.orderId} IS NULL)`,
+									polyCopyTradeFills.clientOrderId,
+								]),
+					)
+					.limit(100),
 			);
 			return rows.map(mapLedgerRow);
 		},
@@ -2308,30 +2464,26 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async listUnresolvedMakerAccounts(): Promise<
 			Array<{ billingAccountId: string; mode: LedgerMode }>
 		> {
-			const rows = await timeDbOnPool("service", (marks) =>
-				deps.db.transaction(async (tx) => {
-					marks.held();
-					await tx.execute(sql`set local statement_timeout = '2500ms'`);
-					return tx
-						.selectDistinct({
-							billingAccountId: polyCopyTradeFills.billingAccountId,
-							mode: polyCopyTradeFills.mode,
-						})
-						.from(polyCopyTradeFills)
-						.where(
-							and(
-								sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
-								inArray(polyCopyTradeFills.status, [
-									"pending",
-									"open",
-									"partial",
-								]),
-								pendingCutoffSql,
-								unresolvedOrder,
-							),
-						)
-						.limit(100);
-				}),
+			const rows = await onReadPool((db) =>
+				db
+					.selectDistinct({
+						billingAccountId: polyCopyTradeFills.billingAccountId,
+						mode: polyCopyTradeFills.mode,
+					})
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+							inArray(polyCopyTradeFills.status, [
+								"pending",
+								"open",
+								"partial",
+							]),
+							pendingCutoffSql,
+							unresolvedOrder,
+						),
+					)
+					.limit(100),
 			);
 			return rows.map((row) => ({
 				billingAccountId: row.billingAccountId,
@@ -2377,8 +2529,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (input.reason !== undefined) {
 				patch.reason = input.reason;
 			}
-			await timeDbOnPool("service", (marks) =>
-				deps.db.transaction(async (tx) => {
+			const runUpdateStatus = (db: AnyDb, marks: DbTimingMarks) =>
+				db.transaction(async (tx: AnyDb) => {
 					marks.held();
 					await tx.execute(
 						sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${input.client_order_id} FOR UPDATE`,
@@ -2468,8 +2620,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								: {}),
 						})
 						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id));
-				}),
-			);
+				});
+			if (input.hot) {
+				await onHotPool(
+					"update_status",
+					input.client_order_id,
+					runUpdateStatus,
+				);
+			} else {
+				await timeDbOnPool("service", (marks) =>
+					runUpdateStatus(deps.db, marks),
+				);
+			}
 		},
 
 		async markReconcileAttempted(client_order_ids: string[]): Promise<void> {
@@ -2493,6 +2655,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			client_order_id: string;
 			reason: LedgerCancelReason;
 			confirmed_cancel?: { order_id: string; observed_at: string };
+			maker_cancel_ack?: {
+				billingAccountId: string;
+				mode: LedgerMode;
+				orderId: string;
+				observedAt: string;
+			};
 		}): Promise<void> {
 			const confirmed = params.confirmed_cancel;
 			if (!confirmed) {
@@ -2518,99 +2686,120 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				);
 				return;
 			}
+			const ack = params.maker_cancel_ack;
+			const basePatch: Record<string, unknown> = {
+				reason: params.reason,
+				...(ack
+					? {
+							maker_cancel_ack: {
+								source: "venue_cancel_ack",
+								billing_account_id: ack.billingAccountId,
+								mode: ack.mode,
+								order_id: ack.orderId,
+								observed_at: ack.observedAt,
+							},
+						}
+					: {}),
+			};
+			const validObservedAt =
+				typeof confirmed.observed_at === "string" &&
+				confirmed.observed_at.length > 0;
+			const numericFilledExpr = sql`CASE
+        WHEN (${polyCopyTradeFills.attributes}->'filled_size_usdc') IS NULL
+          OR jsonb_typeof(${polyCopyTradeFills.attributes}->'filled_size_usdc') = 'null'
+          THEN 0::numeric
+        WHEN jsonb_typeof(${polyCopyTradeFills.attributes}->'filled_size_usdc') = 'number'
+          THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+        WHEN jsonb_typeof(${polyCopyTradeFills.attributes}->'filled_size_usdc') = 'string'
+          AND (${polyCopyTradeFills.attributes}->>'filled_size_usdc') ~ '^[0-9]+(\\.[0-9]+)?$'
+          THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+        ELSE NULL
+      END`;
+			const coherentPaperExpr = validObservedAt
+				? sql`(${polyCopyTradeFills.mode} = 'paper'
+          AND ${polyCopyTradeFills.status} <> 'filled'
+          AND ${polyCopyTradeFills.orderId} = ${confirmed.order_id}
+          AND (${numericFilledExpr}) IS NOT NULL
+          AND (${numericFilledExpr}) >= 0
+          AND COALESCE(${polyCopyTradeFills.shares}, 0) >= 0
+          AND (((${numericFilledExpr}) > 0) = (COALESCE(${polyCopyTradeFills.shares}, 0) > 0)))`
+				: sql`false`;
 			await onHotPool(
 				"mark_canceled",
 				params.client_order_id,
-				async (db, marks) =>
-					db.transaction(async (tx: AnyDb) => {
-						marks.held();
-						await tx.execute(
-							sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${params.client_order_id} FOR UPDATE`,
-						);
-						const [current] = await tx
-							.select({
-								orderId: polyCopyTradeFills.orderId,
-								mode: polyCopyTradeFills.mode,
-								shares: polyCopyTradeFills.shares,
-								attributes: polyCopyTradeFills.attributes,
-								status: polyCopyTradeFills.status,
-							})
-							.from(polyCopyTradeFills)
-							.where(
+				async (db, marks) => {
+					const updatedRows: Array<{
+						mode: string;
+						status: string;
+						shares: string | null;
+						rawFilled: unknown;
+						finalSet: boolean;
+						execMs: unknown;
+					}> = await db
+						.update(polyCopyTradeFills)
+						.set({
+							status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled' THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
+							updatedAt: new Date(),
+							attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(basePatch)}::jsonb || CASE
+                WHEN ${coherentPaperExpr}
+                  THEN jsonb_build_object(
+                    'final_order_observation',
+                    jsonb_build_object(
+                      'source', 'venue_cancel',
+                      'order_id', ${confirmed.order_id}::text,
+                      'status', 'canceled',
+                      'filled_size_usdc', (${numericFilledExpr})::float8,
+                      'observed_at', ${confirmed.observed_at}::text,
+                      'fill_evidence', 'paper_order_receipt'
+                    )
+                  )
+                ELSE '{}'::jsonb
+              END`,
+						})
+						.where(
+							and(
 								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
-							)
-							.limit(1);
-						if (!current) return;
-						if (current.orderId && current.orderId !== confirmed.order_id) {
-							throw new Error("ledger_receipt_order_identity_mismatch");
-						}
-						const nextStatus = monotonicLedgerStatus(
-							current.status,
-							"canceled",
-						);
-						const attrs = (current.attributes ?? {}) as Record<string, unknown>;
-						const rawFilled = attrs.filled_size_usdc;
-						const savedFilled =
-							rawFilled === undefined || rawFilled === null
-								? 0
-								: typeof rawFilled === "number"
-									? rawFilled
-									: typeof rawFilled === "string" &&
-											/^[0-9]+(?:\.[0-9]+)?$/.test(rawFilled)
-										? Number(rawFilled)
-										: Number.NaN;
-						const shares = Number(current.shares ?? 0);
-						const validObservedAt =
-							typeof confirmed.observed_at === "string" &&
-							confirmed.observed_at.length > 0;
-						const coherentPaperCancel =
-							current.mode === "paper" &&
-							nextStatus === "canceled" &&
-							current.orderId === confirmed.order_id &&
-							validObservedAt &&
-							Number.isFinite(savedFilled) &&
-							savedFilled >= 0 &&
-							Number.isFinite(shares) &&
-							shares >= 0 &&
-							savedFilled > 0 === shares > 0;
+								sql`(${polyCopyTradeFills.orderId} IS NULL OR ${polyCopyTradeFills.orderId} = ${confirmed.order_id})`,
+							),
+						)
+						.returning({
+							mode: polyCopyTradeFills.mode,
+							status: polyCopyTradeFills.status,
+							shares: polyCopyTradeFills.shares,
+							rawFilled: sql<unknown>`${polyCopyTradeFills.attributes}->'filled_size_usdc'`,
+							finalSet: sql<boolean>`(${polyCopyTradeFills.attributes}->'final_order_observation'->>'source') = 'venue_cancel'`,
+							execMs: STATEMENT_EXEC_MS_SQL,
+						});
+					const updated = updatedRows[0];
+					if (updated) {
+						marks.exec(updated.execMs);
 						if (
-							current.mode === "paper" &&
-							nextStatus === "canceled" &&
-							!coherentPaperCancel
+							updated.mode === "paper" &&
+							updated.status === "canceled" &&
+							!updated.finalSet
 						) {
 							deps.logger.warn(
 								{
 									event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
 									client_order_id: params.client_order_id,
 									order_id: confirmed.order_id,
-									shares,
-									filled_size_usdc: rawFilled ?? null,
+									shares: Number(updated.shares ?? 0),
+									filled_size_usdc: updated.rawFilled ?? null,
 								},
 								"markCanceled: paper cancel final observation skipped due to incoherent fill state",
 							);
 						}
-						const patch: Record<string, unknown> = { reason: params.reason };
-						if (coherentPaperCancel) {
-							patch.final_order_observation = {
-								source: "venue_cancel",
-								order_id: confirmed.order_id,
-								status: "canceled",
-								filled_size_usdc: savedFilled,
-								observed_at: confirmed.observed_at,
-								fill_evidence: "paper_order_receipt",
-							} satisfies VenueCancelFinalObservation;
-						}
-						await tx
-							.update(polyCopyTradeFills)
-							.set({
-								status: nextStatus,
-								updatedAt: new Date(),
-								attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
-							})
-							.where(
-								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
-							);
-					}),
+						return;
+					}
+					const [existing] = await db
+						.select({ orderId: polyCopyTradeFills.orderId })
+						.from(polyCopyTradeFills)
+						.where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+						.limit(1);
+					if (existing?.orderId && existing.orderId !== confirmed.order_id) {
+						throw new Error("ledger_receipt_order_identity_mismatch");
+					}
+				},
 			);
 		},
 

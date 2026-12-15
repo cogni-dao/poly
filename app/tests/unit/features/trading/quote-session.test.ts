@@ -93,6 +93,7 @@ function harness(options: {
 		client_order_id: string;
 		reason: string;
 		confirmed_cancel?: { order_id: string; observed_at: string };
+		maker_cancel_ack?: Record<string, unknown>;
 	}>;
 	updateStatus?: Array<Record<string, unknown>>;
 	failCancel?: Set<string>;
@@ -100,6 +101,18 @@ function harness(options: {
 	cancelOutcomes?: Record<string, CancelOrderOutcome>;
 	/** Venue order read per order id; default not found. */
 	orderReads?: Record<string, GetOrderResult>;
+	/** Optional dynamic venue `getOrder` override (e.g., to throw FillAccountingPendingError first, then return filled). */
+	getOrder?: (orderId: string) => Promise<GetOrderResult>;
+	/** Optional authenticated trade-history fill lookup (`bug.5135`). */
+	getOrderFillsFromTrades?: (
+		orderId: string,
+		query: { market?: string; afterSec?: number },
+	) => Promise<{
+		orderId: string;
+		filledShares: number;
+		filledUsdc: number;
+		fillPrice: number | null;
+	}>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
 	failPlace?: boolean;
@@ -169,6 +182,7 @@ function harness(options: {
 		client_order_id: string;
 		reason: string;
 		confirmed_cancel?: { order_id: string; observed_at: string };
+		maker_cancel_ack?: Record<string, unknown>;
 	}> = [];
 	const updateStatusCalls: Array<Record<string, unknown>> = [];
 	const openRows = [...(options.openRows ?? [])];
@@ -273,6 +287,7 @@ function harness(options: {
 			client_order_id: string;
 			reason: string;
 			confirmed_cancel?: { order_id: string; observed_at: string };
+			maker_cancel_ack?: Record<string, unknown>;
 		}) => {
 			clock += delays.cancelMark;
 			markCanceledCalls.push(params);
@@ -329,8 +344,12 @@ function harness(options: {
 		getOrder: async (orderId: string): Promise<GetOrderResult> => {
 			clock += delays.read;
 			log.push(`get_order:${orderId}`);
+			if (options.getOrder) return options.getOrder(orderId);
 			return options.orderReads?.[orderId] ?? { status: "not_found" };
 		},
+		...(options.getOrderFillsFromTrades
+			? { getOrderFillsFromTrades: options.getOrderFillsFromTrades }
+			: {}),
 	};
 	const logger = {
 		debug: () => {},
@@ -2282,7 +2301,7 @@ describe("quote session", () => {
 			});
 		});
 
-		it("passes confirmed_cancel to markCanceled and persists recordMakerCancelAck (bug.5136)", async () => {
+		it("passes confirmed_cancel and coalesced maker_cancel_ack to markCanceled (bug.5136, story.5041)", async () => {
 			const paper = harness({
 				decide: replacePlans(),
 				executionMode: "paper",
@@ -2295,6 +2314,10 @@ describe("quote session", () => {
 				confirmed_cancel: {
 					order_id: "ord-1",
 				},
+				maker_cancel_ack: {
+					mode: "paper",
+					orderId: "ord-1",
+				},
 			});
 
 			const live = harness({
@@ -2304,10 +2327,16 @@ describe("quote session", () => {
 			await live.session.idle();
 			live.session.wake({ reason: "book_change", observedAtMs: live.now() });
 			await live.session.idle();
-			expect(live.recordMakerCancelAckCalls).toHaveLength(1);
-			expect(live.recordMakerCancelAckCalls[0]).toMatchObject({
-				mode: "live",
-				orderId: "ord-1",
+			expect(live.recordMakerCancelAckCalls).toHaveLength(0);
+			expect(live.markCanceledCalls[0]).toMatchObject({
+				reason: "quote_replaced",
+				confirmed_cancel: {
+					order_id: "ord-1",
+				},
+				maker_cancel_ack: {
+					mode: "live",
+					orderId: "ord-1",
+				},
 			});
 		});
 
@@ -2675,7 +2704,6 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 
 	it("LEDGER_TIMING: every ledger operation logs one ledger_timing line with its op and outcome", async () => {
 		let call = 0;
-		let acks = 0;
 		const plans = [
 			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
 			decision({
@@ -2688,15 +2716,15 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			executionMode: "paper",
 			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
 			refreshAccount: async () => {},
-			recordMakerCancelAck: async () => {
-				acks += 1;
-			},
 		});
 		await flush();
 		await h.session.idle();
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
-		expect(acks).toBe(1);
+		expect(h.markCanceledCalls[0]?.maker_cancel_ack).toMatchObject({
+			mode: "paper",
+			orderId: "ord-1",
+		});
 		const ops = h.lines
 			.filter((line) => line.event === "poly.quote_session.ledger_timing")
 			.map((line) => `${line.op}:${line.outcome}`);
@@ -2706,7 +2734,6 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 				"find_open_rows:ok",
 				"insert_pending:ok",
 				"mark_order_id:ok",
-				"record_maker_cancel_ack:ok",
 				"mark_canceled:ok",
 			]),
 		);
@@ -2716,5 +2743,114 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			expect(line.ledger_ms).toEqual(expect.any(Number));
 			expect(line.pools).toEqual(expect.any(Array));
 		}
+	});
+
+	it("keeps session alive on not_canceled FillAccountingPendingError and settles filled on tick", async () => {
+		let call = 0;
+		let readCount = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
+		const h = harness({
+			executionMode: "live",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			cancelOutcomes: {
+				"ord-1": {
+					status: "not_canceled",
+					reason: "order can't be found - already canceled or matched",
+				},
+			},
+			getOrder: async (orderId) => {
+				readCount += 1;
+				if (readCount === 1) {
+					throw Object.assign(new Error("clob matched trade pending"), {
+						code: "fill_accounting_pending",
+					});
+				}
+				return {
+					found: {
+						order_id: orderId,
+						client_order_id: "coid-1",
+						status: "filled",
+						filled_size_usdc: 2.35,
+						fill_price: 0.47,
+						total_shares: 5,
+						submitted_at: new Date(0).toISOString(),
+					},
+				};
+			},
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.session.state()).not.toBe("blocked");
+		expect(
+			h.lines.some((line) => line.phase === "cancel_pending_fill_accounting"),
+		).toBe(true);
+		expect(h.markCanceledCalls[0]).toMatchObject({ reason: "quote_replaced" });
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			order_id: "ord-1",
+			status: "filled",
+			total_shares: 5,
+			hot: true,
+		});
+		await h.session.stop();
+	});
+
+	it("reconciles live not_found cancel via getOrderFillsFromTrades on background tick (bug.5135)", async () => {
+		let call = 0;
+		let tradeLookups = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
+		const h = harness({
+			executionMode: "live",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "already canceled" },
+			},
+			orderReads: { "ord-1": { status: "not_found" } },
+			getOrderFillsFromTrades: async (orderId) => {
+				tradeLookups += 1;
+				return {
+					orderId,
+					filledShares: 0,
+					filledUsdc: 0,
+					fillPrice: null,
+				};
+			},
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(tradeLookups).toBe(0);
+		expect(h.markCanceledCalls[0]).toMatchObject({ reason: "quote_replaced" });
+		h.tick(5_500);
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
+		expect(tradeLookups).toBe(1);
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			order_id: "ord-1",
+			status: "canceled",
+			hot: true,
+			final_order_observation: {
+				source: "venue_trade_history",
+			},
+		});
+		await h.session.stop();
 	});
 });
