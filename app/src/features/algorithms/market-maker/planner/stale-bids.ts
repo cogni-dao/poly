@@ -30,11 +30,11 @@
 
 import {
 	ageIsFresh,
-	legBidTicks,
 	MARKET_MAKER_STALE_AFTER_MS,
 	type MarketMakerCancel,
 	type MarketMakerConfig,
 	type MarketMakerInput,
+	pricePairBids,
 	type TickTop,
 	tickScale,
 	toTicks,
@@ -49,8 +49,15 @@ export const MARKET_MAKER_STALE_CHECK_VERSION = "market-maker/stale-bids-v1";
  * game and account facts are not needed to withdraw a bid.
  */
 export function staleOwnedBids(
-	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders">,
-	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents">,
+	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders"> &
+		Partial<Pick<MarketMakerInput, "account">>,
+	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
+		Partial<
+			Pick<
+				MarketMakerConfig,
+				"inventoryCapShares" | "realizedLegCap" | "maxSkewTicks"
+			>
+		>,
 ): MarketMakerCancel[] {
 	if (input.ownOrders.length === 0 || input.tokens.length !== 2) return [];
 	const [tokenA, tokenB] = input.tokens;
@@ -80,7 +87,23 @@ export function staleOwnedBids(
 		tops.push({ bid, ask });
 	}
 	const [topA, topB] = tops as [TickTop, TickTop];
-	const legs = legBidTicks(topA, topB, scale, config);
+	const freshAccount =
+		input.account &&
+		ageIsFresh(
+			input.account.observedAtMs,
+			input.nowMs,
+			MARKET_MAKER_STALE_AFTER_MS.account,
+		)
+			? input.account
+			: null;
+	const legs = pricePairBids(
+		[tokenA, tokenB],
+		topA,
+		topB,
+		scale,
+		freshAccount,
+		config,
+	);
 	if (legs === null) return [];
 	const stale: MarketMakerCancel[] = [];
 	for (const order of input.ownOrders) {
