@@ -299,7 +299,7 @@ export interface MarketMakerDiagnostics {
 	readonly fairSource: "mid_a" | "complement_b" | null;
 	readonly fairA: number | null;
 	readonly spreadTicks: readonly (number | null)[];
-	/** Final bids, after the realized-leg cap. */
+	/** Final target bids, after inventory skew, realized-leg cap, and post-only clamp. */
 	readonly bidA: number | null;
 	readonly bidB: number | null;
 	/**
@@ -670,7 +670,12 @@ export function pricePairBids(
 	const skewedBids: [number, number] = [legs.bidTicks[0], legs.bidTicks[1]];
 	const heavyIdx: 0 | 1 | null =
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-	if (heavyIdx !== null && maxSkewTicks > 0) {
+	if (
+		heavyIdx !== null &&
+		maxSkewTicks > 0 &&
+		legs.bidTicks[0] >= 1 &&
+		legs.bidTicks[1] >= 1
+	) {
 		const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
 		const denom =
 			config.inventoryCapShares ??
