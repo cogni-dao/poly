@@ -139,6 +139,48 @@ describe("selectCancelLatencySamples", () => {
 			selectCancelLatencySamples([line({})], { buildSha: "d4bc" }),
 		).toThrow(/7 characters/);
 	});
+
+	it("filters path with includePaths while default keeps replace and blocked only", () => {
+		const buildSha = "abcdef1234567";
+		const records = [
+			{
+				event: cancelLatency.CANCEL_TIMING_EVENT,
+				implementation_revision: buildSha,
+				path: "replace",
+				trigger_reason: "book_change",
+				still_owned: false,
+				frame_to_ack_ms: 150,
+			},
+			{
+				event: cancelLatency.CANCEL_TIMING_EVENT,
+				implementation_revision: buildSha,
+				path: "blocked",
+				trigger_reason: "book_change",
+				still_owned: false,
+				frame_to_ack_ms: 250,
+			},
+			{
+				event: cancelLatency.CANCEL_TIMING_EVENT,
+				implementation_revision: buildSha,
+				path: "eager",
+				trigger_reason: "book_change",
+				still_owned: false,
+				frame_to_ack_ms: 350,
+			},
+		];
+
+		const defaultSelection = selectCancelLatencySamples(records, {
+			buildSha,
+		});
+		expect(defaultSelection.samples.map((row) => row.ms)).toEqual([150, 250]);
+
+		const withEager = selectCancelLatencySamples(records, {
+			buildSha,
+			includePaths: ["replace", "blocked", "eager"],
+		});
+		expect(withEager.samples.map((row) => row.ms)).toEqual([150, 250, 350]);
+		expect(withEager.buildRecords).toHaveLength(3);
+	});
 });
 
 describe("CANCEL_TIMING_EVENT", () => {
