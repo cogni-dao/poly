@@ -35,7 +35,9 @@ import {
 	listLiveSoccerTeamWinsAndSpreads,
 	MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS,
 	MARKET_MAKER_LIVE_SLATE_MAX_MARKETS,
+	MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS,
 	MARKET_MAKER_SLATE_MAX_MARKETS,
+	MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS,
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	type MarketMakerRiskLimits,
@@ -1180,7 +1182,9 @@ describe("market-maker slate (task.1791071066)", () => {
 					{ tokenId: TOKEN_B, outcome: "B" },
 				];
 			else if (failure === "changed schedule")
-				market.state.startedAt = new Date(h.nowRef.ms + 180_000).toISOString();
+				market.state.startedAt = new Date(
+					h.nowRef.ms + 3 * 3_600_000,
+				).toISOString();
 			else if (failure === "disconnected book") {
 				h.scenario.book = "disconnected";
 				h.scenario.bookQuality = {
@@ -4050,5 +4054,691 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 		await settle();
 		expect(started).toEqual([]);
 		await lane.stop();
+	});
+});
+
+describe("kickoff transient book grace and bounded startedAt schedule drift (bug.5151)", () => {
+	function kickoffHarness(opts: {
+		readonly startMs?: number;
+		readonly markets: ReadonlyArray<{
+			readonly conditionId: string;
+			readonly eventSlug: string;
+			readonly sportTag: string;
+			readonly startMs?: number;
+			readonly period: string | null;
+			readonly ended?: boolean | null;
+			readonly acceptingOrders?: boolean;
+		}>;
+	}) {
+		const baseStartMs = opts.startMs ?? BASE_NOW + 30_000;
+		const clock = { ms: BASE_NOW };
+		const callbacks = new Map<string, () => void>();
+		const bookCallbacks = new Map<string, () => void>();
+		const qualityByCondition = new Map<string, Record<string, string | null>>();
+		const tokenOverrides = new Map<
+			string,
+			Array<{
+				readonly tokenId: string;
+				readonly outcome: string;
+				readonly book: ReturnType<typeof top>["book"] | null;
+				readonly metadata: MarketMakerTokenMetadata | null;
+			}>
+		>();
+		const started: string[] = [];
+		const fences = new Map<string, () => boolean>();
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const candidates = opts.markets.map((m) => {
+			const sMs = m.startMs ?? baseStartMs;
+			return {
+				conditionId: m.conditionId,
+				eventId: `evt-${m.conditionId}`,
+				eventSlug: m.eventSlug,
+				marketSlug: `${m.eventSlug}-ml`,
+				sportTag: m.sportTag,
+				sportsMarketType: "moneyline",
+				acceptingOrders: m.acceptingOrders ?? true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.45,
+				bestAsk: 0.5,
+				volumeUsd: 10_000,
+				endDate: new Date(sMs + 6 * 3_600_000).toISOString(),
+				state: {
+					teams: [],
+					period: m.period,
+					ended: m.ended ?? false,
+					score: null,
+					startedAt: new Date(sMs).toISOString(),
+					finishedAt: null,
+					sport: m.sportTag,
+				},
+			};
+		});
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: {
+					kind: "ranked_universe",
+					liveSlots: candidates.length,
+					paperSlots: 0,
+				},
+				maxMarkets: candidates.length,
+				config: {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					observationSlots: candidates.length,
+				},
+			},
+			listGameMarkets: async () => candidates,
+			listUniverse: async () => ({
+				markets: candidates,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => {
+				const market = required(
+					candidates.find((c) => c.conditionId === assignment.conditionId),
+				);
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						game: null,
+						tokens:
+							tokenOverrides.get(assignment.conditionId) ??
+							TOKENS.map((token) => ({
+								...token,
+								book: {
+									...required(top(token.tokenId, 0.45, 0.5).book),
+									observedAtMs: clock.ms,
+								},
+								metadata: { ...RULES, observedAtMs: clock.ms },
+							})),
+					}),
+					gameObservation: () => ({ market, observedAtMs: clock.ms }),
+					subscribe: (callback) => {
+						bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
+						return () => bookCallbacks.delete(assignment.conditionId);
+					},
+					subscribeGame: (callback) => {
+						callbacks.set(assignment.conditionId, callback);
+						return () => callbacks.delete(assignment.conditionId);
+					},
+					stop() {},
+					refresh: async () => {},
+					bookQuality: () =>
+						qualityByCondition.get(assignment.conditionId) ?? {},
+				};
+			},
+			startJob: (assignment, _facts, initialBatch) => {
+				started.push(assignment.conditionId);
+				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: capture,
+			now: () => clock.ms,
+			monotonicNow: () => clock.ms,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+		const pollEvery10sTo = async (
+			targetMs: number,
+			ids: readonly string[] = candidates.map((c) => c.conditionId),
+		) => {
+			while (clock.ms < targetMs) {
+				clock.ms = Math.min(clock.ms + 10_000, targetMs);
+				for (const id of ids) {
+					bookCallbacks.get(id)?.();
+					callbacks.get(id)?.();
+				}
+				await settle();
+			}
+		};
+		return {
+			lane,
+			clock,
+			candidates,
+			callbacks,
+			bookCallbacks,
+			qualityByCondition,
+			tokenOverrides,
+			started,
+			fences,
+			lines,
+			settle,
+			pollEvery10sTo,
+		};
+	}
+
+	it("exports MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS and MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS", () => {
+		expect([...MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS].sort()).toEqual([
+			"book_empty",
+			"book_missing",
+			"book_no_snapshot",
+			"book_one_sided",
+			"book_unavailable",
+		]);
+		expect(MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS).toBe(2 * 60 * 60_000);
+	});
+
+	it("preserves armed witnesses across kickoff book_one_sided and book_no_snapshot flushes and enters cleanly on two-sided return", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const h = kickoffHarness({
+			startMs,
+			markets: [
+				{
+					conditionId: "0xatp-flush",
+					eventSlug: "atp-lor-ganesan-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsoc-flush",
+					eventSlug: "epl-ars-che-2026-12-15",
+					sportTag: "soccer",
+					period: "NS",
+					ended: false,
+				},
+				{
+					conditionId: "0xitf-nosnap",
+					eventSlug: "itf-a-b-2026-12-15",
+					sportTag: "itf",
+					period: null,
+					ended: false,
+				},
+			],
+		});
+		await h.lane.setExecution(true);
+		await h.settle();
+		expect(h.lines.filter((l) => l.phase === "entry_ready")).toHaveLength(3);
+
+		// Poll up to startMs - 10s so gameGapLimitMs (20s) stays healthy across kickoff.
+		await h.pollEvery10sTo(startMs - 10_000);
+
+		// At kickoff, books flush one-sided / no_snapshot and game flips live (S1 / 1H).
+		h.clock.ms = startMs;
+		h.qualityByCondition.set("0xatp-flush", { [TOKEN_A]: "one_sided" });
+		h.qualityByCondition.set("0xsoc-flush", { [TOKEN_A]: "one_sided" });
+		h.qualityByCondition.set("0xitf-nosnap", { [TOKEN_B]: "no_snapshot" });
+		required(h.candidates[0]).state.period = "S1";
+		required(h.candidates[1]).state.period = "1H";
+		required(h.candidates[2]).state.period = "S1";
+
+		// Fire both WS book callbacks (unsubFacts) and game poll (observe).
+		for (const id of ["0xatp-flush", "0xsoc-flush", "0xitf-nosnap"]) {
+			h.bookCallbacks.get(id)?.();
+			h.callbacks.get(id)?.();
+		}
+		await h.settle();
+
+		// Must NOT lose readiness and must NOT enter while books are one-sided / no_snapshot.
+		expect(h.started).toEqual([]);
+		expect(h.lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual(
+			[],
+		);
+
+		// Additional 10s poll while still flushed still refuses entry and preserves readiness.
+		h.clock.ms += 10_000;
+		for (const id of ["0xatp-flush", "0xsoc-flush", "0xitf-nosnap"]) {
+			h.callbacks.get(id)?.();
+		}
+		await h.settle();
+		expect(h.started).toEqual([]);
+		expect(h.lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual(
+			[],
+		);
+
+		// Coherent two-sided books return -> next game observation transitions all three cleanly.
+		h.clock.ms += 10_000;
+		h.qualityByCondition.set("0xatp-flush", {});
+		h.qualityByCondition.set("0xsoc-flush", {});
+		h.qualityByCondition.set("0xitf-nosnap", {});
+		for (const id of ["0xatp-flush", "0xsoc-flush", "0xitf-nosnap"]) {
+			h.bookCallbacks.get(id)?.();
+			h.callbacks.get(id)?.();
+		}
+		await h.settle();
+		expect(h.started.sort()).toEqual([
+			"0xatp-flush",
+			"0xitf-nosnap",
+			"0xsoc-flush",
+		]);
+		for (const id of h.started) {
+			expect(h.fences.get(id)?.()).toBe(true);
+		}
+		await h.lane.stop();
+	});
+
+	it("never arms pre-start on one-sided/missing book and drops transient flush past 30m or immediately on structural/safety failures", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const h = kickoffHarness({
+			startMs,
+			markets: [
+				{
+					conditionId: "0xpre-onesided",
+					eventSlug: "atp-pre-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xover-30m-flush",
+					eventSlug: "atp-over30-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xcrossed-drop",
+					eventSlug: "atp-crossed-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xskew-drop",
+					eventSlug: "atp-skew-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xnotaccept-drop",
+					eventSlug: "atp-notaccept-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xmeta-stale-drop",
+					eventSlug: "atp-metastale-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsym-tok1-crossed",
+					eventSlug: "atp-sym-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xtoken-mismatch",
+					eventSlug: "atp-tokmis-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xtick-mismatch",
+					eventSlug: "atp-tickmis-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+			],
+		});
+		// Pre-start 0xpre-onesided has one_sided book at initial prepare() -> must NOT arm.
+		h.qualityByCondition.set("0xpre-onesided", { [TOKEN_A]: "one_sided" });
+		await h.lane.setExecution(true);
+		await h.settle();
+		expect(
+			h.lines
+				.filter((l) => l.phase === "entry_ready")
+				.map((l) => l.condition_id),
+		).not.toContain("0xpre-onesided");
+
+		// Poll pre-start to startMs - 10s, then enter kickoff with transient book_one_sided flush on all armed markets.
+		const armedIds = [
+			"0xover-30m-flush",
+			"0xcrossed-drop",
+			"0xskew-drop",
+			"0xnotaccept-drop",
+			"0xmeta-stale-drop",
+			"0xsym-tok1-crossed",
+			"0xtoken-mismatch",
+			"0xtick-mismatch",
+		] as const;
+		await h.pollEvery10sTo(startMs - 10_000, armedIds);
+		h.clock.ms = startMs;
+		h.qualityByCondition.set("0xpre-onesided", {});
+		required(h.candidates[0]).state.period = "S1";
+		h.bookCallbacks.get("0xpre-onesided")?.();
+		h.callbacks.get("0xpre-onesided")?.();
+		for (const id of armedIds) {
+			h.qualityByCondition.set(id, { [TOKEN_A]: "one_sided" });
+			h.bookCallbacks.get(id)?.();
+			h.callbacks.get(id)?.();
+		}
+		await h.settle();
+		expect(h.started).not.toContain("0xpre-onesided");
+		expect(h.started).toEqual([]);
+
+		// Clear transient flush on the 7 drop-test candidates and inject each structural/safety failure at startMs + 10s.
+		h.clock.ms = startMs + 10_000;
+		for (const id of armedIds) {
+			if (id !== "0xover-30m-flush") h.qualityByCondition.set(id, {});
+		}
+		h.tokenOverrides.set("0xcrossed-drop", [
+			{
+				...TOKENS[0],
+				book: {
+					...required(top(TOKEN_A, 0.55, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms },
+			},
+			{
+				...TOKENS[1],
+				book: {
+					...required(top(TOKEN_B, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms },
+			},
+		]);
+		h.tokenOverrides.set("0xskew-drop", [
+			{
+				...TOKENS[0],
+				book: {
+					...required(top(TOKEN_A, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms + 5_000,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms },
+			},
+			{
+				...TOKENS[1],
+				book: {
+					...required(top(TOKEN_B, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms },
+			},
+		]);
+		required(h.candidates[4]).acceptingOrders = false;
+		h.tokenOverrides.set("0xmeta-stale-drop", [
+			{
+				...TOKENS[0],
+				book: {
+					...required(top(TOKEN_A, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms - 600_001 },
+			},
+			{
+				...TOKENS[1],
+				book: {
+					...required(top(TOKEN_B, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms },
+			},
+		]);
+		h.qualityByCondition.set("0xsym-tok1-crossed", {
+			[TOKEN_A]: "one_sided",
+			[TOKEN_B]: "crossed",
+		});
+		h.tokenOverrides.set("0xtoken-mismatch", [
+			{
+				tokenId: "9999",
+				outcome: "TeamA",
+				book: {
+					...required(top(TOKEN_A, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms },
+			},
+			{
+				...TOKENS[1],
+				book: {
+					...required(top(TOKEN_B, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, observedAtMs: h.clock.ms },
+			},
+		]);
+		h.tokenOverrides.set("0xtick-mismatch", [
+			{
+				...TOKENS[0],
+				book: {
+					...required(top(TOKEN_A, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, tickSize: 0.01, observedAtMs: h.clock.ms },
+			},
+			{
+				...TOKENS[1],
+				book: {
+					...required(top(TOKEN_B, 0.45, 0.5).book),
+					observedAtMs: h.clock.ms,
+				},
+				metadata: { ...RULES, tickSize: 0.001, observedAtMs: h.clock.ms },
+			},
+		]);
+		h.qualityByCondition.set("0xover-30m-flush", { [TOKEN_A]: "one_sided" });
+		for (const id of [
+			"0xover-30m-flush",
+			"0xcrossed-drop",
+			"0xskew-drop",
+			"0xnotaccept-drop",
+			"0xmeta-stale-drop",
+			"0xsym-tok1-crossed",
+			"0xtoken-mismatch",
+			"0xtick-mismatch",
+		]) {
+			h.callbacks.get(id)?.();
+		}
+		await h.settle();
+
+		expect(h.lines).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xcrossed-drop",
+					reason: "book_crossed",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xskew-drop",
+					reason: "book_clock_skew",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xnotaccept-drop",
+					reason: "not_accepting_orders",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xmeta-stale-drop",
+					reason: "metadata_stale",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xsym-tok1-crossed",
+					reason: "book_crossed",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xtoken-mismatch",
+					reason: "token_mismatch",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xtick-mismatch",
+					reason: "tick_size_mismatch",
+				}),
+			]),
+		);
+
+		// 0xover-30m-flush stays ready up to +30m, then drops with book_one_sided once >30m.
+		await h.pollEvery10sTo(startMs + 30 * 60_000, ["0xover-30m-flush"]);
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xover-30m-flush",
+			),
+		).toEqual([]);
+
+		h.clock.ms = startMs + 30 * 60_000 + 1_000;
+		h.callbacks.get("0xover-30m-flush")?.();
+		await h.settle();
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xover-30m-flush",
+			),
+		).toEqual([
+			expect.objectContaining({
+				phase: "entry_readiness_lost",
+				condition_id: "0xover-30m-flush",
+				reason: "book_one_sided",
+			}),
+		]);
+
+		// Recovery after >30m drop cannot enter.
+		h.clock.ms += 5_000;
+		h.qualityByCondition.set("0xover-30m-flush", {});
+		required(h.candidates[1]).state.period = "S1";
+		h.bookCallbacks.get("0xover-30m-flush")?.();
+		h.callbacks.get("0xover-30m-flush")?.();
+		await h.settle();
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("tolerates +4m/-2m startedAt drift when identity/tokens match and rejects >2h, non-finite startedAt, or token mismatch", async () => {
+		const startMs = BASE_NOW + 5 * 60_000;
+		const h = kickoffHarness({
+			startMs,
+			markets: [
+				{
+					conditionId: "0xdrift-plus4m",
+					eventSlug: "atp-plus4m-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xdrift-minus2m",
+					eventSlug: "atp-minus2m-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xdrift-over2h",
+					eventSlug: "atp-over2h-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xdrift-invalid",
+					eventSlug: "atp-invalid-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xdrift-tokmismatch",
+					eventSlug: "atp-tokmismatch-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+			],
+		});
+		await h.lane.setExecution(true);
+		await h.settle();
+		expect(h.lines.filter((l) => l.phase === "entry_ready")).toHaveLength(5);
+
+		// Apply +4m, -2m, >2h (+2h + 1ms), invalid startedAt, and token mismatch.
+		h.clock.ms += 10_000;
+		required(h.candidates[0]).state.startedAt = new Date(
+			startMs + 4 * 60_000,
+		).toISOString();
+		required(h.candidates[1]).state.startedAt = new Date(
+			startMs - 2 * 60_000,
+		).toISOString();
+		required(h.candidates[2]).state.startedAt = new Date(
+			startMs + MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS + 1,
+		).toISOString();
+		required(h.candidates[3]).state.startedAt = "not-a-timestamp";
+		required(h.candidates[4]).state.startedAt = new Date(
+			startMs + 60_000,
+		).toISOString();
+		required(h.candidates[4]).tokens = [
+			{ tokenId: "9999", outcome: "TeamA" },
+			TOKENS[1],
+		];
+
+		for (const c of h.candidates) {
+			h.callbacks.get(c.conditionId)?.();
+		}
+		await h.settle();
+
+		expect(h.lines).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xdrift-over2h",
+					reason: "market_identity_or_schedule_changed",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xdrift-invalid",
+					reason: "market_identity_or_schedule_changed",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xdrift-tokmismatch",
+					reason: "market_identity_or_schedule_changed",
+				}),
+			]),
+		);
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					(l.condition_id === "0xdrift-plus4m" ||
+						l.condition_id === "0xdrift-minus2m"),
+			),
+		).toEqual([]);
+
+		// Advance to -2m (3m from BASE_NOW): 0xdrift-minus2m enters at updated startMs, while 0xdrift-plus4m waits until +4m.
+		await h.pollEvery10sTo(startMs - 2 * 60_000, [
+			"0xdrift-plus4m",
+			"0xdrift-minus2m",
+		]);
+		expect(h.started).toEqual(["0xdrift-minus2m"]);
+		expect(h.fences.get("0xdrift-minus2m")?.()).toBe(true);
+
+		// Advance to +4m (9m from BASE_NOW): 0xdrift-plus4m enters cleanly at updated startMs.
+		await h.pollEvery10sTo(startMs + 4 * 60_000, ["0xdrift-plus4m"]);
+		expect(h.started).toEqual(["0xdrift-minus2m", "0xdrift-plus4m"]);
+		expect(h.fences.get("0xdrift-plus4m")?.()).toBe(true);
+		await h.lane.stop();
 	});
 });

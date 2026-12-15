@@ -227,6 +227,27 @@ const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 export const MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS = 30 * 60_000;
 
 /**
+ * Transient kickoff CLOB flush reasons that preserve an already-armed
+ * (`candidate.ready`) witness inside `candidate.startMs + 30m` without
+ * admitting entry until coherent two-sided books return (`factsReady()`).
+ */
+export const MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS: ReadonlySet<string> =
+	new Set([
+		"book_one_sided",
+		"book_empty",
+		"book_missing",
+		"book_no_snapshot",
+		"book_unavailable",
+	]);
+
+/**
+ * Maximum bounded `startedAt` schedule drift (`2 hours`) tolerated for an armed
+ * or pre-start candidate when `conditionId`, `eventId`, `eventSlug`, and aligned
+ * `tokens` match identically.
+ */
+export const MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS = 2 * 60 * 60_000;
+
+/**
  * Pre-start observation horizon bucket width (15 minutes). Grouping upcoming
  * candidates into chronological buckets before quality ranking keeps distant
  * high-prior games from starving or evicting imminent tipoffs while preserving
@@ -530,6 +551,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return { reason: "tick_size_mismatch" };
 		}
 		const quality = feed.bookQuality?.();
+		let transientFailure: ReadinessFailure | null = null;
 		for (let index = 0; index < facts.tokens.length; index++) {
 			const token = facts.tokens[index];
 			const expected = assignment.tokens[index];
@@ -558,13 +580,20 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const book = token.book;
 			const qualityReason = quality?.[token.tokenId] ?? null;
 			if (qualityReason !== null) {
-				return {
-					reason: `book_${qualityReason}`,
+				const reason = `book_${qualityReason}`;
+				const failure: ReadinessFailure = {
+					reason,
 					...(book ? { bookAgeMs: Math.round(at - book.observedAtMs) } : {}),
 				};
+				if (MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS.has(reason)) {
+					transientFailure ??= failure;
+					continue;
+				}
+				return failure;
 			}
 			if (!book) {
-				return { reason: "book_missing" };
+				transientFailure ??= { reason: "book_missing" };
+				continue;
 			}
 			const bookAgeMs = Math.round(at - book.observedAtMs);
 			if (at < book.observedAtMs) {
@@ -596,7 +625,20 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				return { reason: "book_invalid", bookAgeMs };
 			}
 		}
-		return null;
+		return transientFailure;
+	}
+
+	function isTransientBookGraceActive(
+		candidate: { readonly startMs: number; readonly ready: boolean },
+		failure: ReadinessFailure,
+		atMs: number,
+	): boolean {
+		return (
+			candidate.ready &&
+			MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS.has(failure.reason) &&
+			atMs <=
+				candidate.startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
+		);
 	}
 
 	function factsReady(
@@ -654,6 +696,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			});
 			return;
 		}
+		const identityMismatch =
+			!market ||
+			market.conditionId !== conditionId ||
+			market.eventId !== candidate.eventId ||
+			market.eventSlug !== candidate.eventSlug ||
+			JSON.stringify(market.tokens) !==
+				JSON.stringify(candidate.assignment.tokens);
+		const nextStartMs = market
+			? Date.parse(market.state?.startedAt ?? "")
+			: Number.NaN;
+		const canAcceptScheduleDrift =
+			!identityMismatch &&
+			Number.isFinite(nextStartMs) &&
+			(candidate.ready || read.observedAtMs < candidate.startMs) &&
+			Math.abs(nextStartMs - candidate.startMs) <=
+				MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS;
 		const sameFailure = !market
 			? "game_read_unavailable"
 			: market.state?.ended === true
@@ -662,15 +720,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					? "market_closed"
 					: market.acceptingOrders !== true
 						? "not_accepting_orders"
-						: market.conditionId !== conditionId ||
-								market.eventId !== candidate.eventId ||
-								market.eventSlug !== candidate.eventSlug ||
-								Date.parse(market.state?.startedAt ?? "") !==
-									candidate.startMs ||
-								JSON.stringify(market.tokens) !==
-									JSON.stringify(candidate.assignment.tokens)
+						: identityMismatch || !canAcceptScheduleDrift
 							? "market_identity_or_schedule_changed"
 							: null;
+		if (sameFailure === null && nextStartMs !== candidate.startMs) {
+			candidate.startMs = nextStartMs;
+		}
 		const gameGapLimitMs = candidate.facts.gameGapLimitMs ?? 20_000;
 		const gameGapFailure =
 			previous !== null
@@ -685,14 +740,27 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			candidate.facts,
 			read.observedAtMs,
 		);
-		const failure =
-			sameFailure !== null
-				? { reason: sameFailure }
-				: gameGapFailure !== null
-					? { reason: gameGapFailure }
-					: factsFailure;
-		if (failure !== null) {
-			loseReadiness(conditionId, candidate, read.observedAtMs, failure);
+		if (sameFailure !== null) {
+			loseReadiness(conditionId, candidate, read.observedAtMs, {
+				reason: sameFailure,
+			});
+			return;
+		}
+		if (gameGapFailure !== null) {
+			loseReadiness(conditionId, candidate, read.observedAtMs, {
+				reason: gameGapFailure,
+			});
+			return;
+		}
+		if (factsFailure !== null) {
+			if (
+				isTransientBookGraceActive(candidate, factsFailure, read.observedAtMs)
+			) {
+				// Preserve an armed witness across transient kickoff book flushes
+				// within startMs + 30m without entering until coherent books return.
+				return;
+			}
+			loseReadiness(conditionId, candidate, read.observedAtMs, factsFailure);
 			return;
 		}
 		const liveTransition =
@@ -1204,7 +1272,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					}
 					const at = now();
 					const failure = factsReadinessFailure(assignment, facts, at);
-					if (failure !== null) {
+					if (
+						failure !== null &&
+						!isTransientBookGraceActive(candidate, failure, at)
+					) {
 						loseReadiness(id, candidate, at, failure);
 					}
 				});
