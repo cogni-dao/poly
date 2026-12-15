@@ -30,7 +30,13 @@ CLAUDE_PARTS=8
 
 # Hooks may start from a subdirectory. Resolve every repo-relative path from the
 # git root so credentials, repo-spec, and the durable cache never depend on cwd.
-REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd))"
+if REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+  :
+elif [ "$(basename "$PWD")" = ".agents" ] && [ -f ../scripts/agent/session-cognition.sh ]; then
+  REPO_ROOT="$(cd .. && pwd)"
+else
+  REPO_ROOT="$PWD"
+fi
 cd "$REPO_ROOT" || exit 0
 
 
