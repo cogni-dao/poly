@@ -3017,7 +3017,7 @@ function createContainer(): Container {
 							log.warn(
 								{
 									err: err instanceof Error ? err.message : String(err),
-									event: "poly.maker_quant_telemetry.flush_failed",
+									event: EVENT_NAMES.POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED,
 								},
 								"maker cancel telemetry flush failed",
 							);

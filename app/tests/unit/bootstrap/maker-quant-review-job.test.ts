@@ -233,14 +233,15 @@ describe("handleMakerQuantReviewTick", () => {
 			writerGuardStatus: "applied",
 			writerGuardReason: null,
 			control: {
+				algorithmsEndpointStatus: "available",
 				desiredEnabled: false,
-				desiredRevision: 1,
-				observedRevision: 1,
-				observationStatus: "DISABLED",
-				observationFresh: true,
-				observedBuildSha: BUILD_SHA,
+				stopStatus: "confirmed",
+				observationStatus: "STOPPED",
 				resolvedBuildSha: BUILD_SHA,
+				buildShaSource: "observation",
 				makerOpenOrders: 2,
+				makerOpenOrdersStatus: "available",
+				accountWideOpenOrders: null,
 			},
 			cancel: {
 				status: "available",
@@ -709,6 +710,8 @@ describe("runMakerQuantReviewWithDeps", () => {
 
 			expect(res.ok, scenario.name).toBe(true);
 			if (!res.ok) continue;
+			expect(res.report.cohort.markedMarkets, scenario.name).toBe(1);
+			expect(res.report.cohort.unmarkedMarkets, scenario.name).toBe(0);
 			expect(res.report.markoutPartial, scenario.name).toBe(
 				scenario.expectedPartial,
 			);
@@ -717,6 +720,144 @@ describe("runMakerQuantReviewWithDeps", () => {
 				upsertMarkoutBreachTelemetry,
 				scenario.name,
 			).not.toHaveBeenCalled();
+		}
+	});
+
+	it("preserves Gamma outcomePrices when snapshot outcomes report unknown, while identity_ambiguous=true still nulls the mark", async () => {
+		const nowMs = Date.parse("2026-12-15T15:00:00.000Z");
+		const cid = `0x${"b".repeat(64)}`;
+		const tokenA = "2001";
+		for (const scenario of [
+			{
+				name: "unknown_preserves_gamma_prices",
+				identityAmbiguous: false,
+				expectedMarked: 1,
+				expectedUnmarked: 0,
+			},
+			{
+				name: "identity_ambiguous_nulls_mark",
+				identityAmbiguous: true,
+				expectedMarked: 0,
+				expectedUnmarked: 1,
+			},
+		]) {
+			const res = await runMakerQuantReviewWithDeps({
+				environment: "production",
+				buildSha: BUILD_SHA,
+				now: () => nowMs,
+				reader: async () => ({
+					status: "ok",
+					accountId: ACCOUNT_ID,
+					funderAddress: FUNDER,
+					algorithmsStatus: "available",
+					algorithmsReason: null,
+					algorithms: {
+						billing_account_id: ACCOUNT_ID,
+						environment: "production",
+						complete: true,
+						algorithms: [
+							{
+								assignmentId: "market-maker:production",
+								algorithmId: "poly.market-maker.two-sided",
+								desiredEnabled: true,
+								revision: 1,
+								configStatus: "available",
+								effectiveConfig: {},
+								riskStartMs: nowMs - 3_600_000,
+								stopStatus: null,
+								stopObservedAt: null,
+								observation: {
+									observedRevision: 1,
+									leaderEpoch: 1,
+									buildSha: BUILD_SHA,
+									status: "ENABLED",
+									observedAt: new Date(nowMs).toISOString(),
+									freshUntil: new Date(nowMs + 10_000).toISOString(),
+									availabilityReason: null,
+								},
+							},
+						],
+					},
+					snapshot: {
+						billing_account_id: ACCOUNT_ID,
+						environment: "production",
+						algorithm_id: "poly.market-maker.two-sided",
+						mode: "live",
+						since: new Date(nowMs - 3 * 3_600_000).toISOString(),
+						until: new Date(nowMs).toISOString(),
+						fills_truncated: false,
+						legs: [
+							{
+								condition_id: cid,
+								token_id: tokenA,
+								side: "BUY",
+								fills_count: 2,
+								shares: 20,
+								notional_usd: 10,
+								vwap: 0.5,
+							},
+						],
+						outcomes: [
+							{
+								condition_id: cid,
+								token_id: tokenA,
+								outcome: "unknown",
+								identity_ambiguous: scenario.identityAmbiguous,
+							},
+						],
+						maker_open_orders: 0,
+						writer_guard: {
+							status: "applied",
+							reason: null,
+							non_maker_fill_conditions: [],
+							non_maker_decision_conditions: [],
+						},
+						telemetry: null,
+						pr453_composition: "not_deployed",
+					},
+				}),
+				dataApi: {
+					listActivity: async () => ({ rows: [], nextCursor: null }),
+					listMarketTrades: async () => ({ rows: [], nextCursor: null }),
+				},
+				gamma: {
+					readMarkets: async () => [
+						{
+							conditionId: cid,
+							marketSlug: "game",
+							sportsMarketType: "moneyline",
+							acceptingOrders: true,
+							closed: false,
+							endDate: null,
+							eventId: null,
+							eventSlug: null,
+							tokens: [{ tokenId: tokenA, outcome: "Yes" }],
+							state: null,
+							volumeUsd: 1000,
+							tickSize: 0.01,
+							sportTag: null,
+							outcomePrices: [0.55, 0.45],
+							bestBid: 0.54,
+							bestAsk: 0.56,
+							liquidityUsd: 100,
+							negRisk: false,
+							outcomeCount: 2,
+						},
+					],
+				},
+				telemetryStore: {
+					upsertMarkoutBreachTelemetry: vi.fn().mockResolvedValue(undefined),
+				},
+			});
+
+			expect(res.ok, scenario.name).toBe(true);
+			if (!res.ok) continue;
+			expect(res.report.cohort.markedMarkets, scenario.name).toBe(
+				scenario.expectedMarked,
+			);
+			expect(res.report.cohort.unmarkedMarkets, scenario.name).toBe(
+				scenario.expectedUnmarked,
+			);
 		}
 	});
 });

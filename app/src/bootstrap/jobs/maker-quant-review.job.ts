@@ -301,11 +301,23 @@ function buildMarksFromGammaAndOutcomes(
 				tokenPrices[row.token_id] = row.outcome === "winner" ? 1 : 0;
 			}
 		}
+		const hasFiniteTokenPrice = Object.values(tokenPrices).some(
+			(price) => typeof price === "number" && Number.isFinite(price),
+		);
+		const nextOutcome = row.identity_ambiguous
+			? "unknown"
+			: row.outcome !== "unknown"
+				? row.outcome
+				: existing?.outcome && existing.outcome !== "unknown"
+					? existing.outcome
+					: hasFiniteTokenPrice
+						? null
+						: "unknown";
 		marks[cid] = {
 			closed:
 				existing?.closed ??
 				(row.outcome === "winner" || row.outcome === "loser" ? true : null),
-			outcome: row.identity_ambiguous ? "unknown" : row.outcome,
+			outcome: nextOutcome,
 			identityAmbiguous:
 				Boolean(existing?.identityAmbiguous) || row.identity_ambiguous,
 			tokenPrices,

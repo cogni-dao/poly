@@ -229,6 +229,8 @@ export const EVENT_NAMES = {
 		"feature.poly_account.maker_ledger_snapshot.complete",
 	POLY_MAKER_QUANT_REPORT: "poly.maker_quant.report",
 	POLY_MAKER_QUANT_BREACH: "poly.maker_quant.breach",
+	POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED:
+		"poly.maker_quant_telemetry.flush_failed",
 	// task.1791071087 (maker-ledger-lane decision 0): one line per maker ledger operation — `op`,
 	// `outcome`, `ledger_ms`, and per pool `<pool>_db_wall_ms` / `<pool>_db_wait_ms` /
 	// `<pool>_db_exec_ms` (pool = app | trading | service), so a before/after read names the

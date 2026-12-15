@@ -296,6 +296,11 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 			decidedAt: baseObs,
 			mode: "live",
 			algorithmId: "poly.late-settle",
+			algorithmVersionId: hash("a"),
+			configHash: hash("b"),
+			inputSnapshotId: hash("c"),
+			assignmentId: "late-settle:1",
+			correlationId: "corr-8",
 		});
 
 		await seed.insert(polyMarketOutcomes).values([
@@ -322,7 +327,7 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 
 	afterAll(async () => {
 		const seed = getSeedDb();
-		await deleteAccountGrants(seed, ACCOUNT_A);
+		await deleteAccountGrants(seed, [ACCOUNT_A, ACCOUNT_B]);
 		await seed
 			.delete(polyMakerQuantTelemetry)
 			.where(eq(polyMakerQuantTelemetry.billingAccountId, ACCOUNT_A));
