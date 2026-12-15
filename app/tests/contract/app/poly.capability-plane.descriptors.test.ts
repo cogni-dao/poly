@@ -27,6 +27,7 @@ import {
   polyAccountReadCopyTradeInvestigationEvidenceOperation,
   polyAccountReadCopyTradeInvestigationOperation,
   polyAccountReadCopyTradePnlOperation,
+  polyAccountReadAlgorithmNetPnlOperation,
   polyAccountReadMarketDeltasOperation,
   polyAccountReadMarketDeltasOwnerOperation,
   polyAccountReadTargetPositionsOperation,
@@ -175,6 +176,37 @@ describe("account-read descriptors", () => {
     expect(JSON.stringify(action?.inputSchema)).toContain("threshold_pct");
     expect(JSON.stringify(action?.outputSchema)).toContain("abs_gap_pct");
     expect(JSON.stringify(action?.outputSchema)).toContain("histogram");
+  });
+
+  it("publishes algorithm net P&L as a delegable account read with a strict window (task.1791071044)", () => {
+    const op = polyAccountReadAlgorithmNetPnlOperation;
+    expect(op.id).toBe("poly.account.algorithm-net-pnl.v1");
+    expect(op.accountFrom).toBe("input");
+    expect(op.requiredScope).toBe("account:read");
+    expect(POLY_ACCOUNT_READ_OPERATIONS.map((entry) => entry.id)).toContain(op.id);
+    expect(ACCOUNT_READ_TERMINAL_EVENTS[op.id]).toBe(
+      "feature.poly_account.algorithm_net_pnl.complete",
+    );
+    const action = accountReadDiscoveryActions(ORIGIN).readAlgorithmNetPnl;
+    expect(action?.endpoint).toBe(`${ORIGIN}/api/v1/poly/account/algorithm-net-pnl`);
+    expect(JSON.stringify(action?.inputSchema)).toContain("algorithm_id");
+    expect(JSON.stringify(action?.outputSchema)).toContain("net_pnl_usdc");
+    const account = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
+    const valid = {
+      billing_account_id: account,
+      algorithm_id: "poly.market-maker.two-sided",
+      window_start: "2026-12-06T00:00:00.000Z",
+      window_end: "2026-12-13T00:00:00.000Z",
+    };
+    expect(op.input.safeParse(valid).success).toBe(true);
+    for (const bad of [
+      { window_start: "2026-12-13T00:00:00.000Z" },
+      { window_start: "2026-11-01T00:00:00.000Z" },
+      { algorithm_id: "Maker" },
+      { window_end: undefined },
+    ]) {
+      expect(op.input.safeParse({ ...valid, ...bad }).success).toBe(false);
+    }
   });
 
   it("publishes a read-only, account-scoped, single-scope catalog", () => {

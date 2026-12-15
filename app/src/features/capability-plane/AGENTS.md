@@ -41,6 +41,11 @@ the principal it carries.
   median, both within-threshold shares, follow rate, fee share) and run
   freshness. The dashboard Closed view and the KPI `poly.market-delta@2`
   (as `node-ai`) are its clients; it calls no data API.
+- `algorithmNetPnlAccountReadHandler` (`algorithm-net-pnl-handler.ts`) —
+  `poly.account.algorithm-net-pnl.v1` (task.1791071044): realized net P&L after
+  fees of one algorithm in one account over a window, from the order ledger and
+  saved payouts, in one SQL aggregate. The KPI `poly.algorithm-net-pnl@1` (as
+  `node-ai`) is its client; it calls no data API.
 - `accountReadDiscoveryActions`, `accountReadDiscoveryEndpoints` — pure
   projection of the catalog into `.well-known/agent.json`.
 

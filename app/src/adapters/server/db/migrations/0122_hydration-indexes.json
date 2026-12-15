@@ -1,0 +1,33 @@
+[
+  {
+    "name": "poly_copy_trade_fills_pnl_completeness_idx",
+    "owner": "task.1791071044",
+    "table": "poly_copy_trade_fills",
+    "requiresStageA": {
+      "column": "pnl_condition_digest",
+      "columnType": "text",
+      "trigger": "poly_copy_trade_fills_pnl_digest_trg"
+    },
+    "definition": "CREATE INDEX poly_copy_trade_fills_pnl_completeness_idx ON public.poly_copy_trade_fills USING btree (billing_account_id, algorithm_id, pnl_condition_digest, observed_at) WHERE ((shares > (0)::numeric) OR (status = ANY (ARRAY['filled'::text, 'partial'::text])))",
+    "ddlHash": "20640c40fa766c1a5b7df2c21ddf205aa8ced2439d5358d8183ff005f06fc960"
+  },
+  {
+    "name": "poly_copy_trade_fills_pnl_digest_null_idx",
+    "owner": "task.1791071044",
+    "table": "poly_copy_trade_fills",
+    "requiresStageA": {
+      "column": "pnl_condition_digest",
+      "columnType": "text",
+      "trigger": "poly_copy_trade_fills_pnl_digest_trg"
+    },
+    "definition": "CREATE INDEX poly_copy_trade_fills_pnl_digest_null_idx ON public.poly_copy_trade_fills USING btree (billing_account_id, target_id, fill_id) WHERE (pnl_condition_digest IS NULL)",
+    "ddlHash": "3aad7dc97e441fbfd1c2408a4a8330467c17b7aaec431ae54d6f4a184f3c45a9"
+  },
+  {
+    "name": "poly_market_outcomes_pnl_resolution_idx",
+    "owner": "task.1791071044",
+    "table": "poly_market_outcomes",
+    "definition": "CREATE INDEX poly_market_outcomes_pnl_resolution_idx ON public.poly_market_outcomes USING btree (resolved_at) WHERE ((resolved_at IS NOT NULL) AND (outcome = ANY (ARRAY['winner'::text, 'loser'::text])))",
+    "ddlHash": "c80995c438e3d5ac01699cdc99b94f95dd40e648c7c3b2dc088e32f8304ccb66"
+  }
+]

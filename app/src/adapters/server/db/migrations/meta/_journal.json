@@ -848,6 +848,13 @@
       "when": 1797318577287,
       "tag": "0121_reflective_ricochet",
       "breakpoints": true
+    },
+    {
+      "idx": 122,
+      "version": "7",
+      "when": 1797318685129,
+      "tag": "0122_clean_whiplash",
+      "breakpoints": true
     }
   ]
 }

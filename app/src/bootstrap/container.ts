@@ -152,6 +152,7 @@ import {
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
+import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import {
 	createGoalMetrics,
@@ -3476,6 +3477,11 @@ function createContainer(): Container {
 			metricsQuery,
 			// story.5031 S4b: poly.market-delta@2 reads the saved-rows capability as node-ai (app role).
 			marketDeltaReader: createNodeAiMarketDeltaReader({
+				db: getAppDb,
+				log,
+			}),
+			// task.1791071044: poly.algorithm-net-pnl@1 reads the ledger capability as node-ai (app role).
+			algorithmNetPnlReader: createNodeAiAlgorithmNetPnlReader({
 				db: getAppDb,
 				log,
 			}),

@@ -35,6 +35,7 @@ import {
   polyAccountCopySetupOperation,
   polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
+import { polyAccountAlgorithmNetPnlOperation } from "./poly.account.algorithm-net-pnl.v1.contract";
 import {
   PolyAccountMarketDeltasOwnerQuerySchema,
   polyAccountMarketDeltasOperation,
@@ -406,6 +407,21 @@ export const polyAccountReadAlgorithmsOwnerOperation =
 	});
 
 /**
+ * Net P&L after fees of one algorithm in one account (task.1791071044). The delegable
+ * agent transport; the KPI calculator `poly.algorithm-net-pnl@1` is a client of it as
+ * `node-ai`.
+ */
+export const polyAccountReadAlgorithmNetPnlOperation =
+  defineAccountReadOperation({
+    ...polyAccountAlgorithmNetPnlOperation,
+    requiredScope: ACCOUNT_READ_SCOPE,
+    method: "GET",
+    path: "/api/v1/poly/account/algorithm-net-pnl",
+    readOnly: true,
+    accountFrom: "input",
+  });
+
+/**
  * The account-read catalog. Discovery, handler binding, and terminal-event
  * maps all derive from this one array, so adding a capability without wiring
  * every surface is a type error rather than a silent gap.
@@ -421,6 +437,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
   polyAccountReadTargetPositionsOperation,
   polyAccountReadMarketDeltasOperation,
 	polyAccountReadAlgorithmsOperation,
+  polyAccountReadAlgorithmNetPnlOperation,
 ] as const;
 
 export type PolyAccountReadOperation =

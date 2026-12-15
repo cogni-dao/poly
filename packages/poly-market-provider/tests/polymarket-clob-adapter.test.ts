@@ -20,6 +20,7 @@ import {
   classifyClobFailure,
   coerceNegRiskApiValue,
   extractClobPlacedOrderId,
+  isPostOnlyIntent,
   mapOpenOrderToReceipt,
   mapOrderResponseToReceipt,
   normalizePolymarketStatus,
@@ -1026,7 +1027,7 @@ describe("PolymarketClobAdapter", () => {
       });
       const adapter = makeAdapter({ createAndPostOrder });
 
-      await adapter.placeOrder({
+      const receipt = await adapter.placeOrder({
         ...BASE_INTENT,
         attributes: { ...MAKER_ATTRIBUTES, placement: "limit" },
       });
@@ -1034,6 +1035,20 @@ describe("PolymarketClobAdapter", () => {
       const call = createAndPostOrder.mock.calls[0] as unknown[];
       expect(call[2]).toBe("GTC");
       expect(call[3]).toBe(true);
+      // task.1791071044 — the receipt carries the flag the venue order was sent with.
+      expect(receipt.attributes?.post_only).toBe(true);
+    });
+
+    it("isPostOnlyIntent is the one post-only rule (task.1791071044)", () => {
+      const intent = (attributes: Record<string, unknown>): OrderIntent => ({
+        ...BASE_INTENT,
+        attributes,
+      });
+      expect(isPostOnlyIntent(intent({ placement: "limit" }))).toBe(true);
+      expect(isPostOnlyIntent(intent({ post_only: true, allow_taker: true }))).toBe(true);
+      expect(isPostOnlyIntent(intent({ placement: "limit", allow_taker: true }))).toBe(false);
+      expect(isPostOnlyIntent(intent({ placement: "market_fok" }))).toBe(false);
+      expect(isPostOnlyIntent(intent({}))).toBe(false);
     });
 
     it("posts a V2 limit order post-only when allow_taker is absent", async () => {

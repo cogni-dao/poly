@@ -1894,6 +1894,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           throw new Error("ledger_final_accounting_unconfirmed");
         const attributesPatch = {
           submitted_at: params.receipt.submitted_at,
+          // task.1791071044 — the venue order's post-only flag, as the adapter sent it.
+          // Only a placement receipt carries it; a later status read never overwrites it.
+          ...(typeof params.receipt.attributes?.post_only === "boolean"
+            ? { post_only: params.receipt.attributes.post_only }
+            : {}),
           ...(acceptFinal ? { final_order_observation: finalObservation } : {}),
           ...(fill?.attributes ?? {}),
         };
