@@ -932,7 +932,8 @@ describe("market-maker slate (task.1791071066)", () => {
 		let controlEpoch = 0;
 		const scenario = {
 			nullGame: false,
-			book: "fresh" as "fresh" | "stale" | "crossed",
+			book: "fresh" as "fresh" | "disconnected" | "crossed",
+			bookQuality: {} as Record<string, string | null>,
 			observationAt: null as number | null,
 			truncated: false,
 			empty: false,
@@ -1033,18 +1034,20 @@ describe("market-maker slate (task.1791071066)", () => {
 						conditionId: assignment.conditionId,
 						tokens: tokens.map((token) => ({
 							...token,
-							book: {
-								...required(
-									top(
-										token.tokenId,
-										scenario.book === "crossed" ? 0.6 : 0.4,
-										0.5,
-									).book,
-								),
-								observedAtMs:
-									scenario.bookAt.get(token.tokenId) ??
-									nowRef.ms - (scenario.book === "stale" ? 6_000 : 0),
-							},
+							book:
+								scenario.book === "disconnected"
+									? null
+									: {
+											...required(
+												top(
+													token.tokenId,
+													scenario.book === "crossed" ? 0.6 : 0.4,
+													0.5,
+												).book,
+											),
+											observedAtMs:
+												scenario.bookAt.get(token.tokenId) ?? nowRef.ms,
+										},
 							metadata: {
 								...RULES,
 								observedAtMs:
@@ -1068,7 +1071,7 @@ describe("market-maker slate (task.1791071066)", () => {
 					},
 					stop() {},
 					refresh: async () => {},
-					bookQuality: () => ({}),
+					bookQuality: () => scenario.bookQuality,
 				};
 			},
 			startJob: (assignment, _facts, initialBatch) => {
@@ -1153,7 +1156,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		"changed event",
 		"changed tokens",
 		"changed schedule",
-		"stale book",
+		"disconnected book",
 		"crossed book",
 	] as const)(
 		"refuses live entry after %s invalidates the pregame witness",
@@ -1177,8 +1180,13 @@ describe("market-maker slate (task.1791071066)", () => {
 				];
 			else if (failure === "changed schedule")
 				market.state.startedAt = new Date(h.nowRef.ms + 180_000).toISOString();
-			else if (failure === "stale book") h.scenario.book = "stale";
-			else h.scenario.book = "crossed";
+			else if (failure === "disconnected book") {
+				h.scenario.book = "disconnected";
+				h.scenario.bookQuality = {
+					[TOKEN_A]: "disconnected",
+					[TOKEN_B]: "disconnected",
+				};
+			} else h.scenario.book = "crossed";
 			await h.transition();
 			expect(h.started).toEqual([]);
 			await h.lane.stop();
@@ -1242,7 +1250,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.lane.stop();
 	});
 
-	it("permanently refuses an admitted permission when a book refresh hides a stale interval", async () => {
+	it("permanently refuses an admitted permission when book stream health drops and later recovers", async () => {
 		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
 		await h.begin();
 		const transition = h.nowRef.ms;
@@ -1252,10 +1260,12 @@ describe("market-maker slate (task.1791071066)", () => {
 		h.nowRef.ms = transition + 4_000;
 		await h.poll();
 		expect(h.fences[0]?.()).toBe(true);
-		h.scenario.bookAt.set(TOKEN_A, transition + 6_000);
+		h.scenario.bookQuality = { [TOKEN_A]: "disconnected", [TOKEN_B]: null };
 		h.nowRef.ms = transition + 6_000;
 		await h.poll();
 		expect(h.fences[0]?.()).toBe(false);
+		h.scenario.bookQuality = {};
+		h.scenario.bookAt.set(TOKEN_A, h.nowRef.ms);
 		h.scenario.bookAt.set(TOKEN_B, h.nowRef.ms);
 		await h.poll();
 		expect(h.fences[0]?.()).toBe(false);
@@ -2579,9 +2589,26 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		h.clock.ms += 10_000;
 		required(h.candidates[0]).state.period = "POST";
 		await h.poll("0xsoc-post");
+		await h.poll("0xsoc-dead-null");
+
+		h.clock.ms += 10_000;
+		await h.poll("0xsoc-dead-null");
 
 		h.clock.ms = startMs + 1_000;
 		await h.poll("0xsoc-dead-null");
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xsoc-dead-null",
+			),
+		).toEqual([
+			expect.objectContaining({
+				phase: "entry_readiness_lost",
+				condition_id: "0xsoc-dead-null",
+				reason: "soccer_period_missing_at_start",
+			}),
+		]);
 
 		// Even if 1H arrives later, ready was cleared and cannot re-arm past startMs.
 		h.clock.ms += 5_000;
@@ -2751,5 +2778,569 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		await allSports.prepare();
 		expect(allSports.observed()).toEqual(["0xitf-soon"]);
 		await allSports.lane.stop();
+	});
+
+	it("preserves readiness on quiet healthy books >20s and across liveTransition, drops on unhealthy bookQuality with structured reason (bug.5144)", async () => {
+		const startMs = BASE_NOW + 60_000;
+		const clock = { ms: BASE_NOW };
+		const bookObservedAt = { ms: BASE_NOW };
+		const qualityByCondition = new Map<string, Record<string, string | null>>();
+		const callbacks = new Map<string, () => void>();
+		const bookCallbacks = new Map<string, () => void>();
+		const started: Array<{ id: string; soccer: boolean | undefined }> = [];
+		const fences = new Map<string, () => boolean>();
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const candidates: MarketMakerGameMarket[] = [
+			{
+				conditionId: "0xcric-early",
+				eventId: "evt-cric",
+				eventSlug: "cricbbl-brh-sys-2026-12-15",
+				marketSlug: "cricbbl-brh-sys-ml",
+				sportTag: "cricbbl",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.45,
+				bestAsk: 0.46,
+				volumeUsd: 80_000,
+				endDate: new Date(startMs + 7 * 86_400_000).toISOString(),
+				state: {
+					teams: [],
+					period: "Scheduled",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "cricbbl",
+				},
+			},
+			{
+				conditionId: "0xdota-wait",
+				eventId: "evt-dota",
+				eventSlug: "dota2-a-b-2026-12-15",
+				marketSlug: "dota2-a-b-ml",
+				sportTag: "dota2",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.48,
+				bestAsk: 0.49,
+				volumeUsd: 50_000,
+				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
+				state: {
+					teams: [],
+					period: "Scheduled",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "dota2",
+				},
+			},
+			{
+				conditionId: "0xatp-drop",
+				eventId: "evt-atp",
+				eventSlug: "atp-a-b-2026-12-15",
+				marketSlug: "atp-a-b-ml",
+				sportTag: "atp",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.48,
+				bestAsk: 0.49,
+				volumeUsd: 40_000,
+				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
+				state: {
+					teams: [],
+					period: "Scheduled",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "atp",
+				},
+			},
+		];
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 10, paperSlots: 0 },
+				maxMarkets: 10,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 10 },
+			},
+			listGameMarkets: async () => candidates,
+			listUniverse: async () => ({
+				markets: candidates,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => {
+				const market = required(
+					candidates.find((c) => c.conditionId === assignment.conditionId),
+				);
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						game: null,
+						tokens: TOKENS.map((token) => ({
+							...token,
+							book: {
+								...required(top(token.tokenId, 0.45, 0.46).book),
+								observedAtMs: bookObservedAt.ms,
+							},
+							metadata: { ...RULES, observedAtMs: clock.ms },
+						})),
+					}),
+					gameObservation: () => ({ market, observedAtMs: clock.ms }),
+					subscribe: (callback) => {
+						bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
+						return () => bookCallbacks.delete(assignment.conditionId);
+					},
+					subscribeGame: (callback) => {
+						callbacks.set(assignment.conditionId, callback);
+						return () => callbacks.delete(assignment.conditionId);
+					},
+					stop() {},
+					refresh: async () => {},
+					bookQuality: () =>
+						qualityByCondition.get(assignment.conditionId) ?? {
+							[TOKEN_A]: null,
+							[TOKEN_B]: null,
+						},
+				};
+			},
+			startJob: (assignment, _facts, initialBatch) => {
+				started.push({ id: assignment.conditionId, soccer: assignment.soccer });
+				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: capture,
+			now: () => clock.ms,
+			monotonicNow: () => clock.ms,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+		await lane.setExecution(true);
+		await settle();
+		expect(lines.filter((l) => l.phase === "entry_ready")).toHaveLength(3);
+
+		// Quiet healthy books for 10s, 20s, and 35s (>20s!) across game polls and single-token subscribe wakes: zero entry_readiness_lost!
+		for (const delta of [10_000, 10_000, 15_000]) {
+			clock.ms += delta;
+			bookCallbacks.get("0xcric-early")?.();
+			bookCallbacks.get("0xdota-wait")?.();
+			callbacks.get("0xcric-early")?.();
+			callbacks.get("0xdota-wait")?.();
+			callbacks.get("0xatp-drop")?.();
+			await settle();
+		}
+		expect(lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual([]);
+
+		// Stream disconnect on 0xatp-drop logs structured reason + book_age_ms once.
+		qualityByCondition.set("0xatp-drop", {
+			[TOKEN_A]: "disconnected",
+			[TOKEN_B]: null,
+		});
+		bookCallbacks.get("0xatp-drop")?.();
+		await settle();
+		expect(
+			lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" && l.condition_id === "0xatp-drop",
+			),
+		).toEqual([
+			expect.objectContaining({
+				phase: "entry_readiness_lost",
+				condition_id: "0xatp-drop",
+				reason: "book_disconnected",
+				book_age_ms: 35_000,
+			}),
+		]);
+
+		// Early period="Live" with ended=null preserves readiness even with quiet 35s book; "1/3" before startMs preserves readiness too.
+		required(candidates[0].state).period = "Live";
+		required(candidates[0].state).ended = null;
+		required(candidates[1].state).period = "1/3";
+		callbacks.get("0xcric-early")?.();
+		callbacks.get("0xdota-wait")?.();
+		await settle();
+		expect(started).toEqual([]);
+
+		// Exact liveTransition === true tick with book STILL quiet (37s old!): must NOT wipe candidate.ready!
+		clock.ms += 2_000;
+		required(candidates[0].state).ended = false;
+		callbacks.get("0xcric-early")?.();
+		await settle();
+		expect(started.map((s) => s.id)).toEqual(["0xcric-early"]);
+		expect(fences.get("0xcric-early")?.()).toBe(true);
+		expect(
+			lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					(l.condition_id === "0xcric-early" ||
+						l.condition_id === "0xdota-wait"),
+			),
+		).toEqual([]);
+
+		// Quiet book across remaining 10s game polls through startMs (book now 60s old): dota2 enters cleanly at startMs!
+		for (const nextMs of [BASE_NOW + 45_000, BASE_NOW + 55_000, startMs]) {
+			clock.ms = nextMs;
+			callbacks.get("0xdota-wait")?.();
+			await settle();
+		}
+		expect(started.map((s) => s.id)).toEqual(["0xcric-early", "0xdota-wait"]);
+		expect(fences.get("0xdota-wait")?.()).toBe(true);
+		await lane.stop();
+	});
+
+	it("gates actual quoting on 5s book freshness in planner while keeping lane readiness across quiet >20s books and liveTransition (bug.5144)", async () => {
+		const startMs = BASE_NOW + 60_000;
+		const clock = { ms: BASE_NOW };
+		const books = bookSource();
+		const market: MarketMakerGameMarket = {
+			conditionId: "0xquiet-live",
+			eventId: "evt-quiet-live",
+			eventSlug: "cricbbl-a-b-2026-12-15",
+			marketSlug: "cricbbl-a-b-ml",
+			sportTag: "cricbbl",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			tokens: TOKENS,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			bestBid: 0.45,
+			bestAsk: 0.46,
+			volumeUsd: 80_000,
+			endDate: new Date(startMs + 7 * 86_400_000).toISOString(),
+			state: {
+				teams: [],
+				period: "Scheduled",
+				ended: false,
+				score: null,
+				startedAt: new Date(startMs).toISOString(),
+				finishedAt: null,
+				sport: "cricbbl",
+			},
+		};
+		let feedRef: MarketMakerFactsFeedHandle | null = null;
+		let admittedFence: (() => boolean) | null = null;
+		const started: string[] = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+				maxMarkets: 1,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 1 },
+			},
+			listGameMarkets: async () => [market],
+			listUniverse: async () => ({
+				markets: [market],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => {
+				const feed = createMarketMakerFactsFeed({
+					assignment,
+					books,
+					readMetadata: async () => ({ ...RULES, observedAtMs: clock.ms }),
+					readGame: async () => market,
+					wallNow: () => clock.ms,
+					logger: silent,
+					...noTimers,
+				});
+				feedRef = feed;
+				books.emit({
+					...top(TOKEN_A, 0.45, 0.46),
+					book: {
+						...required(top(TOKEN_A, 0.45, 0.46).book),
+						observedAtMs: clock.ms,
+					},
+					observedAtMs: clock.ms,
+				});
+				books.emit({
+					...top(TOKEN_B, 0.54, 0.55),
+					book: {
+						...required(top(TOKEN_B, 0.54, 0.55).book),
+						observedAtMs: clock.ms,
+					},
+					observedAtMs: clock.ms,
+				});
+				return feed;
+			},
+			startJob: (assignment, _facts, initialBatch) => {
+				started.push(assignment.conditionId);
+				admittedFence = () => initialBatch.allowsDispatch();
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: capture,
+			now: () => clock.ms,
+			monotonicNow: () => clock.ms,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+		await lane.setExecution(true);
+		await settle();
+		expect(lines.filter((l) => l.phase === "entry_ready")).toHaveLength(1);
+
+		// Two 12s game polls (24s total) with zero WS book frames: stays ready.
+		for (const nextMs of [BASE_NOW + 12_000, BASE_NOW + 24_000]) {
+			clock.ms = nextMs;
+			await feedRef?.refresh();
+		}
+		expect(lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual([]);
+
+		// At t+30s (still before startMs), Gamma flips period="Live", ended=false while WS book is 30s quiet.
+		clock.ms = BASE_NOW + 30_000;
+		required(market.state).period = "Live";
+		required(market.state).ended = false;
+		await feedRef?.refresh();
+		expect(started).toEqual(["0xquiet-live"]);
+		expect(admittedFence?.()).toBe(true);
+		expect(lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual([]);
+
+		// Planner still refuses quoting on the 30s-old quiet book until fresh WS frames arrive.
+		const decide = createMarketMakerDecider({
+			assignment: marketMakerAssignment(LANE, "0xquiet-live", TOKENS, false),
+			targetId: marketMakerTargetId("0xquiet-live"),
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: "f".repeat(40),
+			facts: required(feedRef),
+			readMarketExposure: async () => [],
+			now: () => clock.ms,
+		});
+		const blockedPlan = await decide({
+			nowMs: clock.ms,
+			correlationId: "session-quiet:1",
+			trigger: { reason: "session_start", observedAtMs: clock.ms },
+			ownOrders: [],
+		});
+		expect(blockedPlan).toMatchObject({
+			status: "blocked",
+			reason: "stale_facts",
+			detail: "book age_ms=30000/30000 stale_after_ms=5000",
+		});
+
+		// Once live WS book ticks arrive within firstEntryWindowMs, planner quotes cleanly and fence stays open.
+		clock.ms += 2_000;
+		for (const [tokenId, bid, ask] of [
+			[TOKEN_A, 0.45, 0.46],
+			[TOKEN_B, 0.54, 0.55],
+		] as const) {
+			books.emit({
+				...top(tokenId, bid, ask),
+				book: {
+					...required(top(tokenId, bid, ask).book),
+					observedAtMs: clock.ms,
+				},
+				observedAtMs: clock.ms,
+			});
+		}
+		expect(admittedFence?.()).toBe(true);
+		const quotedPlan = await decide({
+			nowMs: clock.ms,
+			correlationId: "session-quiet:2",
+			trigger: { reason: "book_change", observedAtMs: clock.ms },
+			ownOrders: [],
+		});
+		expect(quotedPlan.reason).toBe("quoted");
+		expect(quotedPlan.orders).toHaveLength(2);
+		await lane.stop();
+	});
+
+	it("propagates assignment.soccer and endedConfirmed through createMarketMakerFactsFeed when readGame returns sportTag=null (bug.5144)", async () => {
+		const startMs = NOW + 10 * 60_000;
+		const books = bookSource();
+		const soccerAssignment = marketMakerAssignment(
+			{
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+			},
+			"0xsoc-early-feed",
+			[
+				{ tokenId: TOKEN_A, outcome: "TeamA" },
+				{ tokenId: TOKEN_B, outcome: "TeamB" },
+			],
+			true,
+		);
+		const feed = createMarketMakerFactsFeed({
+			assignment: soccerAssignment,
+			books,
+			readMetadata: async () => RULES,
+			readGame: async (conditionId) => ({
+				conditionId,
+				marketSlug: "epl-ars-che-ml",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				endDate: new Date(startMs + 7_200_000).toISOString(),
+				eventId: "evt-soc",
+				eventSlug: "epl-ars-che-2026-12-15",
+				tokens: soccerAssignment.tokens,
+				volumeUsd: 50_000,
+				tickSize: 0.01,
+				sportTag: null,
+				outcomePrices: [0.45, 0.55],
+				bestBid: 0.45,
+				bestAsk: 0.46,
+				liquidityUsd: 10_000,
+				negRisk: false,
+				outcomeCount: 2,
+				state: {
+					teams: [],
+					period: "1H",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "epl",
+				},
+			}),
+			wallNow: () => NOW - 500,
+			logger: silent,
+			...noTimers,
+		});
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		const facts = feed.current();
+		expect(facts?.game).toMatchObject({
+			period: "1H",
+			ended: false,
+			endedConfirmed: true,
+			soccer: true,
+		});
+		const decider = createMarketMakerDecider({
+			assignment: soccerAssignment,
+			targetId: marketMakerTargetId(soccerAssignment.conditionId),
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: "f".repeat(40),
+			facts: feed,
+			readMarketExposure: async () => [],
+			now: () => NOW,
+		});
+		const decision = await decider(decideInput);
+		expect(decision.reason).toBe("quoted");
+		expect(decision.orders).toHaveLength(2);
+		feed.stop();
+	});
+
+	it("wakes facts subscribers and logs ended_confirmed when ended transitions null to false with unchanged startedAt and period (bug.5144)", async () => {
+		const startMs = NOW + 10 * 60_000;
+		let ended: boolean | null = null;
+		let nowMs = NOW - 500;
+		const books = bookSource();
+		const infos: Array<Record<string, unknown>> = [];
+		const logger = {
+			...silent,
+			info(fields: unknown) {
+				if (fields && typeof fields === "object") {
+					infos.push(fields as Record<string, unknown>);
+				}
+			},
+			child() {
+				return logger;
+			},
+		};
+		const feed = createMarketMakerFactsFeed({
+			assignment: marketMakerAssignment(
+				{
+					...LANE,
+					market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+				},
+				"0xcric-ended-confirm",
+				[
+					{ tokenId: TOKEN_A, outcome: "TeamA" },
+					{ tokenId: TOKEN_B, outcome: "TeamB" },
+				],
+			),
+			books,
+			readMetadata: async () => RULES,
+			readGame: async () => ({
+				teams: [],
+				period: "Live",
+				ended,
+				score: null,
+				startedAt: new Date(startMs).toISOString(),
+				finishedAt: null,
+				sport: "cric",
+			}),
+			wallNow: () => nowMs,
+			logger,
+			...noTimers,
+		});
+		const wakes: number[] = [];
+		const unsub = feed.subscribe((at) => wakes.push(at));
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		expect(feed.current()?.game).toMatchObject({
+			period: "Live",
+			ended: false,
+		});
+		expect(feed.current()?.game?.endedConfirmed).toBeUndefined();
+		const wakesBefore = wakes.length;
+
+		ended = false;
+		nowMs = NOW;
+		await feed.refresh();
+		expect(wakes.slice(wakesBefore)).toEqual([NOW]);
+		expect(feed.current()?.game?.endedConfirmed).toBe(true);
+		expect(
+			infos.filter((entry) => entry.phase === "game_state").at(-1),
+		).toMatchObject({
+			phase: "game_state",
+			ended: false,
+			ended_confirmed: true,
+			period: "Live",
+		});
+		unsub();
+		feed.stop();
 	});
 });

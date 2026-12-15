@@ -95,6 +95,8 @@ export interface MarketMakerAssignment {
 	readonly conditionId: string;
 	readonly tokens: readonly { tokenId: string; outcome: string }[];
 	readonly config: MarketMakerConfig;
+	/** True when discovery tagged the market `soccer`; preserved across condition-only game reads. */
+	readonly soccer?: boolean;
 }
 
 export interface MarketMakerDeciderDeps {

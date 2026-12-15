@@ -35,9 +35,11 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { SportsEventState } from "@cogni/poly-market-provider/adapters/polymarket";
-
+import { EVENT_NAMES } from "@/shared/observability/events";
 import {
+	isMarketMakerEarlyLive,
 	MARKET_MAKER_NOT_STARTED_PERIODS,
+	MARKET_MAKER_SOCCER_LIVE_PERIODS,
 	type MarketMakerBookTop,
 	type MarketMakerGameState,
 	type MarketMakerTokenMetadata,
@@ -48,7 +50,6 @@ import type {
 	MarketMakerFactsFeed,
 	MarketMakerMarketFacts,
 } from "../runtime";
-import { EVENT_NAMES } from "@/shared/observability/events";
 
 /** One book update for one token, already in planner types. */
 export interface MarketMakerBookUpdate {
@@ -116,6 +117,7 @@ export interface MarketMakerGameMarket {
 export function gameFromState(
 	state: SportsEventState | null,
 	observedAtMs: number,
+	soccer?: boolean,
 ): MarketMakerGameState | null {
 	if (state === null) return null;
 	const startedAtMs =
@@ -123,6 +125,8 @@ export function gameFromState(
 	return {
 		startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : null,
 		ended: state.ended === true,
+		...(state.ended === false ? { endedConfirmed: true } : {}),
+		...(soccer === undefined ? {} : { soccer }),
 		period: state.period,
 		observedAtMs,
 	};
@@ -134,17 +138,24 @@ function isLiveNbaMarket(game: MarketMakerGameMarket, nowMs: number): boolean {
 	return isLiveMarket(game, nowMs);
 }
 
+function isSoccerSportTag(sportTag: string | null | undefined): boolean {
+	return sportTag?.trim().toLowerCase() === "soccer";
+}
+
 /**
  * Pure: a market still accepting orders whose game is live now (started,
- * period not a not-started marker, not ended), any sport.
+ * or confirmed non-ended early LIVE/soccer live period, not ended), any sport.
  */
 function isLiveMarket(game: MarketMakerGameMarket, nowMs: number): boolean {
 	if (game.acceptingOrders !== true || game.closed === true) return false;
 	const startedAtMs = Date.parse(game.state?.startedAt ?? "");
 	const period = game.state?.period?.trim().toUpperCase() ?? null;
+	const soccer = isSoccerSportTag(game.sportTag);
+	const confirmedNotEnded = game.state?.ended === false;
 	return (
 		Number.isFinite(startedAtMs) &&
-		startedAtMs <= nowMs &&
+		(startedAtMs <= nowMs ||
+			isMarketMakerEarlyLive(period, soccer, confirmedNotEnded)) &&
 		!(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) &&
 		game.state?.ended !== true
 	);
@@ -235,14 +246,7 @@ export const MARKET_MAKER_SOCCER_TICK = 0.01;
  * reads `POST` after its start time. Gamma's soccer periods over
  * 2026-12-09..12 were 1H, 2H and VFT (final).
  */
-export const MARKET_MAKER_SOCCER_LIVE_PERIODS: ReadonlySet<string> = new Set([
-	"1H",
-	"HT",
-	"2H",
-	"ET",
-	"BT",
-	"PEN",
-]);
+export { MARKET_MAKER_SOCCER_LIVE_PERIODS };
 
 /** Pure: a soccer "team wins" market: a moneyline that is not the draw. */
 function isSoccerTeamWin(game: MarketMakerGameMarket): boolean {
@@ -274,7 +278,7 @@ export function listLiveSoccerTeamWinsAndSpreads(
 				: 1;
 	const eligible = games.filter(
 		(game) =>
-			game.sportTag === "soccer" &&
+			isSoccerSportTag(game.sportTag) &&
 			game.tickSize === MARKET_MAKER_SOCCER_TICK &&
 			game.eventSlug !== null &&
 			MARKET_MAKER_SOCCER_LIVE_PERIODS.has(
@@ -370,7 +374,8 @@ export function buildMarketMakerUniverse(
 	const ordered = [...games].sort(
 		(a, b) =>
 			compareIds(a.conditionId, b.conditionId) ||
-			Number(b.sportTag === "soccer") - Number(a.sportTag === "soccer") ||
+			Number(isSoccerSportTag(b.sportTag)) -
+				Number(isSoccerSportTag(a.sportTag)) ||
 			compareIds(JSON.stringify(a), JSON.stringify(b)),
 	);
 	const seen = new Set<string>();
@@ -383,7 +388,7 @@ export function buildMarketMakerUniverse(
 		seen.add(game.conditionId);
 		const period = game.state?.period?.trim().toUpperCase() ?? null;
 		const startedAtMs = Date.parse(game.state?.startedAt ?? "");
-		const soccer = game.sportTag === "soccer";
+		const soccer = isSoccerSportTag(game.sportTag);
 		if (game.closed === true) exclude(game, "closed");
 		else if (game.acceptingOrders !== true)
 			exclude(game, "not_accepting_orders");
@@ -392,7 +397,8 @@ export function buildMarketMakerUniverse(
 		else if (game.state.ended === true) exclude(game, "ended");
 		else if (
 			!Number.isFinite(startedAtMs) ||
-			startedAtMs > nowMs ||
+			(startedAtMs > nowMs &&
+				!isMarketMakerEarlyLive(period, soccer, game.state.ended === false)) ||
 			(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period))
 		)
 			exclude(game, "pre_game");
@@ -627,10 +633,18 @@ export function createMarketMakerFactsFeed(
 			const observedAtMs = deps.wallNow();
 			const market = read !== null && "conditionId" in read ? read : null;
 			const state = market ? market.state : (read as SportsEventState | null);
+			const soccer =
+				isSoccerSportTag(market?.sportTag) || assignment.soccer === true;
 			observation = { market, observedAtMs, sequence };
-			game = gameFromState(state, observedAtMs);
+			game = gameFromState(state, observedAtMs, soccer);
 			const signature = JSON.stringify(
-				game && { s: game.startedAtMs, e: game.ended, p: game.period },
+				game && {
+					s: game.startedAtMs,
+					e: game.ended,
+					ec: game.endedConfirmed ?? false,
+					p: game.period,
+					soc: game.soccer ?? null,
+				},
 			);
 			if (signature !== gameSignature) {
 				gameSignature = signature;
@@ -640,6 +654,7 @@ export function createMarketMakerFactsFeed(
 						phase: "game_state",
 						started_at_ms: game?.startedAtMs ?? null,
 						ended: game?.ended ?? null,
+						ended_confirmed: game?.endedConfirmed ?? null,
 						period: game?.period ?? null,
 					},
 					"market-maker game state changed",
