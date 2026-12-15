@@ -1000,6 +1000,9 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 				${prefix} || k || '-' || h, ${prefix} || 'order-' || k || '-' || h,
 				'filled','closed',1,jsonb_build_object('target_wallet',${TARGET_WALLET}::text,'condition_id','0x' || lpad(to_hex(k),64,'0'),'token_id',k::text)
 				FROM generate_series(1,${keys}::int) k CROSS JOIN generate_series(1,4) h`);
+				// Refresh table statistics after bulk fixture insert so prior-test cleanup
+				// ANALYZE (reltuples ~= 2) does not force correlation_idx at keys=100.
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
 				const samples: number[] = [];
 				let stopped = false;
 				let writes = 0;
