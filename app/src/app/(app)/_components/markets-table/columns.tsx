@@ -47,10 +47,12 @@ import {
 import { cn } from "@/shared/util/cn";
 import { formatMarketUsd } from "./format";
 import {
-  formatSharesVwap,
+  formatSharesCell,
   formatStartsLabel,
+  formatVwapCents,
   type MarketSlateRowStage,
   type MarketsTableRowGroup,
+  summarizeGroupVwap,
   summarizeOurPosition,
 } from "./mergeSlate";
 
@@ -180,6 +182,9 @@ function stageBadgeSpec(
   label: string;
   variant: "success-light" | "warning-light" | "secondary" | "outline";
 } {
+  if (status === "closed") {
+    return { label: "Closed", variant: "secondary" };
+  }
   switch (stage) {
     case "quoting":
       return { label: "Quoting", variant: "success-light" };
@@ -190,10 +195,26 @@ function stageBadgeSpec(
     case "eligible":
       return { label: "Eligible", variant: "outline" };
     default:
-      return status === "live"
-        ? { label: "Live", variant: "success-light" }
-        : { label: "Closed", variant: "secondary" };
+      return { label: "Live", variant: "success-light" };
   }
+}
+
+function formatResolvesLabel(
+  resolvesAt: string | null | undefined,
+  mounted: boolean
+): string {
+  if (!resolvesAt) return "—";
+  const ms = Date.parse(resolvesAt);
+  if (!Number.isFinite(ms)) return "—";
+  const date = new Date(ms);
+  return mounted
+    ? date.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : `${date.toISOString().slice(0, 10)} ${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")} UTC`;
 }
 
 export function makeColumns(): AnyCol[] {
@@ -318,8 +339,12 @@ export function makeColumns(): AnyCol[] {
     }),
     col.accessor(
       (row) => {
-        if (!row.slate?.startsAt) return Number.POSITIVE_INFINITY;
-        const ms = Date.parse(row.slate.startsAt);
+        const ts =
+          row.status === "closed"
+            ? (row.lines[0]?.resolvesAt ?? row.slate?.startsAt)
+            : row.slate?.startsAt;
+        if (!ts) return Number.POSITIVE_INFINITY;
+        const ms = Date.parse(ts);
         return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
       },
       {
@@ -330,16 +355,22 @@ export function makeColumns(): AnyCol[] {
         size: 130,
         cell: ({ row, table }) => {
           const meta = table.options.meta as MarketsTableMeta | undefined;
+          const isClosed = row.original.status === "closed";
           return (
             <span
               className="whitespace-nowrap font-mono text-muted-foreground text-xs tabular-nums"
               suppressHydrationWarning
             >
-              {formatStartsLabel(
-                row.original.slate?.startsAt ?? null,
-                meta?.nowMs ?? null,
-                meta?.mounted ?? false
-              )}
+              {isClosed
+                ? formatResolvesLabel(
+                    row.original.lines[0]?.resolvesAt ?? null,
+                    meta?.mounted ?? false
+                  )
+                : formatStartsLabel(
+                    row.original.slate?.startsAt ?? null,
+                    meta?.nowMs ?? null,
+                    meta?.mounted ?? false
+                  )}
             </span>
           );
         },
@@ -350,45 +381,71 @@ export function makeColumns(): AnyCol[] {
       }
     ),
     col.accessor((row) => summarizeOurPosition(row)?.shares ?? -1, {
-      id: "position",
+      id: "size",
       header: ({ column }) =>
         rightHeader(
-          <DataGridColumnHeader column={column} title="Size · VWAP" visibility />
+          <DataGridColumnHeader column={column} title="Size" visibility />
         ),
-      size: 130,
+      size: 85,
       cell: ({ row }) => {
-        const summary = summarizeOurPosition(row.original);
+        const shares = summarizeOurPosition(row.original)?.shares ?? null;
         return (
           <div className="whitespace-nowrap text-right font-mono text-xs tabular-nums">
-            {formatSharesVwap(summary)}
+            {formatSharesCell(shares)}
           </div>
         );
       },
       meta: {
-        headerTitle: "Size · VWAP",
-        skeleton: <Skeleton className="ms-auto h-3.5 w-20" />,
-      },
-    }),
-    col.accessor((row) => row.ourEntryValueUsdc, {
-      id: "ourEntry",
-      header: ({ column }) =>
-        rightHeader(
-          <DataGridColumnHeader column={column} title="Our entry" visibility />
-        ),
-      size: 100,
-      cell: (info) => (
-        <div
-          className="text-right text-sm tabular-nums"
-          title="Σ BUY notional from fills (preserved after exit)"
-        >
-          {formatUsd(info.getValue())}
-        </div>
-      ),
-      meta: {
-        headerTitle: "Our entry",
+        headerTitle: "Size",
         skeleton: <Skeleton className="ms-auto h-3.5 w-14" />,
       },
     }),
+    col.accessor((row) => summarizeGroupVwap(row) ?? -1, {
+      id: "vwap",
+      header: ({ column }) =>
+        rightHeader(
+          <DataGridColumnHeader column={column} title="VWAP" visibility />
+        ),
+      size: 80,
+      cell: ({ row }) => {
+        const vwap = summarizeGroupVwap(row.original);
+        return (
+          <div className="whitespace-nowrap text-right font-mono text-xs tabular-nums">
+            {formatVwapCents(vwap)}
+          </div>
+        );
+      },
+      meta: {
+        headerTitle: "VWAP",
+        skeleton: <Skeleton className="ms-auto h-3.5 w-12" />,
+      },
+    }),
+    col.accessor(
+      (row) =>
+        row.status === "closed" && row.ourGrossBuyNotionalUsdc > 0
+          ? row.ourGrossBuyNotionalUsdc
+          : row.ourEntryValueUsdc,
+      {
+        id: "ourEntry",
+        header: ({ column }) =>
+          rightHeader(
+            <DataGridColumnHeader column={column} title="Our entry" visibility />
+          ),
+        size: 100,
+        cell: (info) => (
+          <div
+            className="text-right text-sm tabular-nums"
+            title="Σ BUY notional from fills (preserved after exit)"
+          >
+            {formatUsd(info.getValue())}
+          </div>
+        ),
+        meta: {
+          headerTitle: "Our entry",
+          skeleton: <Skeleton className="ms-auto h-3.5 w-14" />,
+        },
+      }
+    ),
     col.accessor((row) => row.ourValueUsdc, {
       id: "ourValue",
       header: ({ column }) =>

@@ -248,12 +248,38 @@ export function formatStartsLabel(
 		: `${timeStr} · in ${hours}h`;
 }
 
-export function formatSharesVwap(summary: OurPositionSummary | null): string {
-	if (!summary) return "—";
-	const sh = summary.shares.toLocaleString(undefined, {
-		maximumFractionDigits: 1,
-	});
-	if (summary.vwap === null) return `${sh} sh`;
-	const cents = (summary.vwap * 100).toFixed(1);
-	return `${sh} sh @ ${cents}¢`;
+export function summarizeGroupVwap(
+	group: WalletExecutionMarketGroup,
+): number | null {
+	const openVwap = summarizeOurPosition(group)?.vwap ?? null;
+	if (openVwap !== null) return openVwap;
+	let weighted = 0;
+	let totalWeight = 0;
+	for (const line of group.lines) {
+		if (line.ourVwap === null || !Number.isFinite(line.ourVwap)) continue;
+		const weight =
+			line.ourGrossBuyNotionalUsdc > 0 ? line.ourGrossBuyNotionalUsdc : 1;
+		weighted += line.ourVwap * weight;
+		totalWeight += weight;
+	}
+	return totalWeight > 0 ? weighted / totalWeight : null;
+}
+
+export function formatSharesCell(shares: number | null | undefined): string {
+	if (
+		shares === null ||
+		shares === undefined ||
+		!Number.isFinite(shares) ||
+		shares <= 0
+	) {
+		return "—";
+	}
+	return `${shares.toLocaleString(undefined, { maximumFractionDigits: 1 })} sh`;
+}
+
+export function formatVwapCents(vwap: number | null | undefined): string {
+	if (vwap === null || vwap === undefined || !Number.isFinite(vwap)) {
+		return "—";
+	}
+	return `${(vwap * 100).toFixed(1)}¢`;
 }

@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	MarketsTable,
 	mergeMarketsWithSlate,
+	summarizeGroupVwap,
 	summarizeOurPosition,
 } from "@/app/(app)/_components/markets-table";
 
@@ -235,7 +236,7 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		).toEqual(["Arsenal vs Chelsea", "Lakers vs Nuggets"]);
 	});
 
-	it("renders unified Stage, Starts, Size · VWAP, Entry, Value, and P/L inside MarketsTable", () => {
+	it("renders unified Stage, Starts, Size, VWAP, Entry, Value, and P/L inside MarketsTable", () => {
 		const rows = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all");
 		const { rerender } = render(
 			<MarketsTable groups={rows} showCopyColumns={false} showSlateColumns />,
@@ -243,14 +244,16 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 
 		expect(screen.getByText("Stage")).toBeInTheDocument();
 		expect(screen.getByText("Starts")).toBeInTheDocument();
-		expect(screen.getByText("Size · VWAP")).toBeInTheDocument();
+		expect(screen.getByText("Size")).toBeInTheDocument();
+		expect(screen.getByText("VWAP")).toBeInTheDocument();
 		expect(screen.getByText("Knicks vs Celtics")).toBeInTheDocument();
 		expect(screen.getByText("Arsenal vs Chelsea")).toBeInTheDocument();
 		expect(screen.getByText("Lakers vs Nuggets")).toBeInTheDocument();
 		expect(screen.getByText("Quoting")).toBeInTheDocument();
 		expect(screen.getByText("Prepared")).toBeInTheDocument();
 		expect(screen.getByText("Eligible")).toBeInTheDocument();
-		expect(screen.getByText("12 sh @ 48.0¢")).toBeInTheDocument();
+		expect(screen.getByText("12 sh")).toBeInTheDocument();
+		expect(screen.getByText("48.0¢")).toBeInTheDocument();
 		expect(screen.getByText("+$0.36")).toBeInTheDocument();
 		// Only the DB-backed row (with lines) gets an expand chevron; slate-only rows do not.
 		expect(screen.getAllByRole("button", { name: /market$/i })).toHaveLength(1);
@@ -278,5 +281,49 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		expect(
 			GridContext.table?.getRowModel().rows.some((row) => row.getIsExpanded()),
 		).toBe(false);
+	});
+
+	it("renders closed market_groups inside the same standardized MarketsTable with lifetime entry and line VWAP", () => {
+		const baseLine = LIVE_QUOTING_GROUP.lines[0];
+		if (!baseLine) throw new Error("missing base line fixture");
+		const closedGroup: WalletExecutionMarketGroup = {
+			...LIVE_QUOTING_GROUP,
+			groupKey: "closed-group-1",
+			eventTitle: "Sevilla vs Getafe",
+			eventSlug: "laliga-sev-get-2026-12-14",
+			status: "closed",
+			ourValueUsdc: 0,
+			ourEntryValueUsdc: 0,
+			ourGrossBuyNotionalUsdc: 5.35,
+			pnlUsd: 0.65,
+			lines: [
+				{
+					...baseLine,
+					status: "closed",
+					resolvesAt: "2026-12-14T20:00:00.000Z",
+					ourValueUsdc: 0,
+					ourEntryValueUsdc: 0,
+					ourGrossBuyNotionalUsdc: 5.35,
+					ourVwap: 0.281,
+					participants: [],
+				},
+			],
+		};
+		expect(summarizeGroupVwap(closedGroup)).toBeCloseTo(0.281, 4);
+
+		render(
+			<MarketsTable
+				groups={[closedGroup]}
+				statusFilter="closed"
+				showCopyColumns={false}
+				showSlateColumns
+			/>,
+		);
+
+		expect(screen.getByText("Sevilla vs Getafe")).toBeInTheDocument();
+		expect(screen.getByText("Closed")).toBeInTheDocument();
+		expect(screen.getByText("28.1¢")).toBeInTheDocument();
+		expect(screen.getByText("$5.35")).toBeInTheDocument();
+		expect(screen.getByText("+$0.65")).toBeInTheDocument();
 	});
 });

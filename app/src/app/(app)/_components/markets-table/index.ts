@@ -23,8 +23,10 @@ export type {
 	OurPositionSummary,
 } from "./mergeSlate";
 export {
-	formatSharesVwap,
+	formatSharesCell,
 	formatStartsLabel,
+	formatVwapCents,
 	mergeMarketsWithSlate,
+	summarizeGroupVwap,
 	summarizeOurPosition,
 } from "./mergeSlate";

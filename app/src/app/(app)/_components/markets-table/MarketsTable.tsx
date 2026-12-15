@@ -54,6 +54,8 @@ export type MarketsTableProps = {
   isLoading?: boolean | undefined;
   showCopyColumns?: boolean | undefined;
   showSlateColumns?: boolean | undefined;
+  statusFilter?: StatusFilter | undefined;
+  emptyMessage?: string | undefined;
 };
 
 function defaultVisibility(
@@ -65,7 +67,8 @@ function defaultVisibility(
     market: true,
     stage: showSlateColumns,
     starts: showSlateColumns,
-    position: showSlateColumns,
+    size: showSlateColumns,
+    vwap: showSlateColumns,
     ourEntry: true,
     ourValue: true,
     targetEntry: showCopyColumns,
@@ -85,10 +88,12 @@ export function MarketsTable({
   isLoading = false,
   showCopyColumns = true,
   showSlateColumns = false,
+  statusFilter = "live",
+  emptyMessage,
 }: MarketsTableProps): ReactElement {
   const data = useMemo(
-    () => (groups ? groups.filter((g) => g.status === "live") : []),
-    [groups]
+    () => (groups ? groups.filter((g) => g.status === statusFilter) : []),
+    [groups, statusFilter]
   );
 
   const columns = useMemo(() => makeColumns(), []);
@@ -112,7 +117,8 @@ export function MarketsTable({
       ...prev,
       stage: showSlateColumns,
       starts: showSlateColumns,
-      position: showSlateColumns,
+      size: showSlateColumns,
+      vwap: showSlateColumns,
       targetEntry: showCopyColumns,
       targetValue: showCopyColumns,
       hedges: showCopyColumns,
@@ -185,7 +191,12 @@ export function MarketsTable({
           dense: true,
           columnsVisibility: true,
         }}
-        emptyMessage="No live markets."
+        emptyMessage={
+          emptyMessage ??
+          (statusFilter === "closed"
+            ? "No closed markets in this window."
+            : "No live markets.")
+        }
       >
         <DataGridContainer className="overflow-x-auto">
           <DataGridTable />
