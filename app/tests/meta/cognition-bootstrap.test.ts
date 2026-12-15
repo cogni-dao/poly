@@ -616,9 +616,54 @@ describe("session cognition hook", () => {
 			encoding: "utf8",
 		});
 		expect(JSON.parse(agyOut)).toEqual({
-			injectSteps: [{ systemMessage: { systemMessage: `${LIVE}\n` } }],
+			injectSteps: [{ systemMessage: { systemMessage: LIVE } }],
 		});
+		expect(readFileSync(path.join(repo, CACHE_PATH), "utf8")).toBe(`${LIVE}\n`);
 
+		const lockDir = path.join(root, "cogni-cognition-agy-agy-conv-1.lock");
+		mkdirSync(lockDir);
+		expect(
+			JSON.parse(
+				execFileSync("bash", [LOADER, "--agy"], {
+					cwd: repo,
+					env,
+					input: JSON.stringify({ conversationId: "agy-conv-1", cwd: repo }),
+					encoding: "utf8",
+				}),
+			),
+		).toEqual({});
+		rmSync(lockDir, { force: true, recursive: true });
+
+		writeFileSync(curl, "#!/bin/sh\nexit 7\n");
+		expect(
+			JSON.parse(
+				execFileSync("bash", [LOADER, "--agy"], {
+					cwd: repo,
+					env,
+					input: JSON.stringify({ conversationId: "agy-conv-1b", cwd: repo }),
+					encoding: "utf8",
+				}),
+			),
+		).toEqual({
+			injectSteps: [{ systemMessage: { systemMessage: LIVE } }],
+		});
+		rmSync(path.join(repo, CACHE_PATH), { force: true });
+		const noticeOut = JSON.parse(
+			execFileSync("bash", [LOADER, "--agy"], {
+				cwd: repo,
+				env,
+				input: JSON.stringify({ conversationId: "agy-conv-1c", cwd: repo }),
+				encoding: "utf8",
+			}),
+		) as { injectSteps: [{ systemMessage: { systemMessage: string } }] };
+		expect(noticeOut.injectSteps[0].systemMessage.systemMessage).toContain(
+			"could not load bundle",
+		);
+
+		writeFileSync(
+			curl,
+			`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`,
+		);
 		const geminiHome = path.join(root, "gemini-home");
 		execFileSync("bash", [AGY_INSTALLER], {
 			env: { ...env, GEMINI_HOME: geminiHome },
@@ -635,7 +680,32 @@ describe("session cognition hook", () => {
 			encoding: "utf8",
 		});
 		expect(JSON.parse(userOut)).toEqual({
-			injectSteps: [{ systemMessage: { systemMessage: `${LIVE}\n` } }],
+			injectSteps: [{ systemMessage: { systemMessage: LIVE } }],
 		});
+
+		const repoWithProjectHook = path.join(root, "repo-with-hook");
+		mkdirSync(path.join(repoWithProjectHook, ".cogni"), { recursive: true });
+		mkdirSync(path.join(repoWithProjectHook, ".agents"), { recursive: true });
+		writeFileSync(
+			path.join(repoWithProjectHook, ".cogni/repo-spec.yaml"),
+			"intent:\n  name: node-template\n",
+		);
+		writeFileSync(
+			path.join(repoWithProjectHook, ".agents/hooks.json"),
+			readFileSync(path.join(REPO_ROOT, ".agents/hooks.json"), "utf8"),
+		);
+		execFileSync("git", ["init", "-q"], { cwd: repoWithProjectHook });
+		expect(
+			JSON.parse(
+				execFileSync("bash", [userHook], {
+					env,
+					input: JSON.stringify({
+						conversationId: "agy-conv-3",
+						cwd: repoWithProjectHook,
+					}),
+					encoding: "utf8",
+				}),
+			),
+		).toEqual({});
 	});
 });
