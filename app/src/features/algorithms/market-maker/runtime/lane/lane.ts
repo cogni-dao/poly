@@ -219,6 +219,34 @@ export interface MarketMakerLaneDeps {
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
+/**
+ * Pre-start observation horizon bucket width (15 minutes). Grouping upcoming
+ * candidates into chronological buckets before quality ranking keeps distant
+ * high-prior games from starving or evicting imminent tipoffs while preserving
+ * `rankMarkets()` quality order within each tipoff wave.
+ */
+export const MARKET_MAKER_PREPARE_HORIZON_BUCKET_MS = 15 * 60_000;
+
+/**
+ * Map a candidate's scheduled start time to its 15-minute chronological horizon
+ * bucket relative to `nowMs`. Already-prepared delayed markets
+ * (`startedAtMs <= nowMs`) share bucket `0` with `[nowMs, nowMs + 15m)`.
+ */
+export function marketMakerPrepareHorizonBucket(
+	startedAtMs: number,
+	nowMs: number,
+	bucketMs: number = MARKET_MAKER_PREPARE_HORIZON_BUCKET_MS,
+): number {
+	if (!Number.isFinite(startedAtMs) || !Number.isFinite(nowMs)) {
+		return Number.POSITIVE_INFINITY;
+	}
+	const width =
+		Number.isFinite(bucketMs) && bucketMs > 0
+			? bucketMs
+			: MARKET_MAKER_PREPARE_HORIZON_BUCKET_MS;
+	return Math.floor(Math.max(0, startedAtMs - nowMs) / width);
+}
+
 /** Explicit terminal or postponed periods that never admit a market. */
 const TERMINAL_OR_POSTPONED_PERIODS: ReadonlySet<string> = new Set([
 	"POST",
@@ -1004,6 +1032,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				!spent.has(m.conditionId)
 			);
 		});
+		const startMsById = new Map<string, number>();
+		for (const m of eligible) {
+			const start = Date.parse(m.state?.startedAt ?? "");
+			if (!startMsById.has(m.conditionId) || m.sportTag === "soccer") {
+				startMsById.set(m.conditionId, start);
+			}
+		}
 		// Reuse the live universe structural gates while projecting the pregame phase.
 		const projected = eligible.map((m) => ({
 			...m,
@@ -1019,13 +1054,31 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			...m,
 			startedAtMs: time,
 		}));
-		const rankedUniverse = rankMarkets({
+		const qualityOrder = rankMarkets({
 			markets: inputs,
 			nowMs: time,
 			liveSlots: deps.lane.config.observationSlots,
 			paperSlots: 0,
 			held: [],
 		}).ranked.map((m) => m.conditionId);
+		const qualityIndex = new Map(
+			qualityOrder.map((conditionId, index) => [conditionId, index]),
+		);
+		const rankedUniverse = [...qualityOrder].sort((a, b) => {
+			const bucketA = marketMakerPrepareHorizonBucket(
+				startMsById.get(a) ?? Number.POSITIVE_INFINITY,
+				time,
+			);
+			const bucketB = marketMakerPrepareHorizonBucket(
+				startMsById.get(b) ?? Number.POSITIVE_INFINITY,
+				time,
+			);
+			return (
+				bucketA - bucketB ||
+				(qualityIndex.get(a) ?? Number.POSITIVE_INFINITY) -
+					(qualityIndex.get(b) ?? Number.POSITIVE_INFINITY)
+			);
+		});
 		const specialized = eligible.map((m) => ({
 			...m,
 			state: m.state && { ...m.state, period: "1H", ended: false },

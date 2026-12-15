@@ -2325,182 +2325,198 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 	});
 });
 
-describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)", () => {
-	const BASE_NOW = Date.parse("2026-12-15T07:00:00Z");
-	const TOKENS = [
-		{ tokenId: TOKEN_A, outcome: "TeamA" },
-		{ tokenId: TOKEN_B, outcome: "TeamB" },
-	];
+const BASE_NOW = Date.parse("2026-12-15T07:00:00Z");
+const TOKENS = [
+	{ tokenId: TOKEN_A, outcome: "TeamA" },
+	{ tokenId: TOKEN_B, outcome: "TeamB" },
+];
 
-	function allSportsHarness(opts: {
-		readonly markets: Array<{
-			readonly conditionId: string;
-			readonly eventSlug: string;
-			readonly sportTag: string | null;
-			readonly startMs: number;
-			readonly endMs?: number;
-			readonly period: string | null;
-			readonly ended?: boolean | null;
-			readonly volumeUsd?: number;
-		}>;
-		readonly sports?: readonly string[];
-		readonly startOffsetMs?: number;
-	}) {
-		const clock = { ms: BASE_NOW + (opts.startOffsetMs ?? 0) };
-		const timers: Array<() => void> = [];
-		const callbacks = new Map<string, () => void>();
-		const bookCallbacks = new Map<string, () => void>();
-		const started: string[] = [];
-		const fences = new Map<string, () => boolean>();
-		const lines: Array<Record<string, unknown>> = [];
-		const capture = {
-			debug() {},
-			info(fields: Record<string, unknown>) {
-				lines.push(fields);
+function allSportsHarness(opts: {
+	readonly markets: Array<{
+		readonly conditionId: string;
+		readonly eventSlug: string;
+		readonly sportTag: string | null;
+		readonly sportsMarketType?: string;
+		readonly startMs: number;
+		readonly endMs?: number;
+		readonly period: string | null;
+		readonly ended?: boolean | null;
+		readonly volumeUsd?: number;
+	}>;
+	readonly sports?: readonly string[];
+	readonly startOffsetMs?: number;
+	readonly nowMs?: number;
+	readonly observationSlots?: number;
+	readonly liveSlots?: number;
+	readonly lookaheadMs?: number;
+	readonly visibleIds?: Set<string> | null;
+}) {
+	const clock = { ms: (opts.nowMs ?? BASE_NOW) + (opts.startOffsetMs ?? 0) };
+	const timers: Array<() => void> = [];
+	const callbacks = new Map<string, () => void>();
+	const bookCallbacks = new Map<string, () => void>();
+	const started: string[] = [];
+	const fences = new Map<string, () => boolean>();
+	const lines: Array<Record<string, unknown>> = [];
+	const capture = {
+		debug() {},
+		info(fields: Record<string, unknown>) {
+			lines.push(fields);
+		},
+		warn(fields: Record<string, unknown>) {
+			lines.push(fields);
+		},
+		error(fields: Record<string, unknown>) {
+			lines.push(fields);
+		},
+		child() {
+			return capture;
+		},
+	};
+	const candidates = opts.markets.map((m) => ({
+		conditionId: m.conditionId,
+		eventId: `evt-${m.conditionId}`,
+		eventSlug: m.eventSlug,
+		marketSlug: `${m.eventSlug}-ml`,
+		sportTag: m.sportTag,
+		sportsMarketType: m.sportsMarketType ?? "moneyline",
+		acceptingOrders: true,
+		closed: false,
+		tokens: TOKENS,
+		tickSize: 0.01,
+		outcomeCount: 2,
+		bestBid: 0.45,
+		bestAsk: 0.5,
+		volumeUsd: m.volumeUsd ?? 10_000,
+		endDate: new Date(m.endMs ?? m.startMs + 6 * 3_600_000).toISOString(),
+		state: {
+			teams: [],
+			period: m.period,
+			ended: m.ended ?? false,
+			score: null,
+			startedAt: new Date(m.startMs).toISOString(),
+			finishedAt: null,
+			sport: m.sportTag ?? m.eventSlug.split("-")[0] ?? null,
+		},
+	}));
+	const observationSlots = opts.observationSlots ?? 10;
+	const liveSlots = opts.liveSlots ?? observationSlots;
+	const lane = startMarketMakerLane({
+		lane: {
+			...LANE,
+			market: {
+				kind: "ranked_universe",
+				liveSlots,
+				paperSlots: 0,
+				...(opts.sports !== undefined ? { sports: opts.sports } : {}),
 			},
-			warn(fields: Record<string, unknown>) {
-				lines.push(fields);
+			maxMarkets: liveSlots,
+			config: {
+				...DEFAULT_MARKET_MAKER_CONFIG,
+				observationSlots,
+				...(opts.lookaheadMs !== undefined
+					? { lookaheadMs: opts.lookaheadMs }
+					: {}),
 			},
-			error(fields: Record<string, unknown>) {
-				lines.push(fields);
-			},
-			child() {
-				return capture;
-			},
-		};
-		const candidates = opts.markets.map((m) => ({
-			conditionId: m.conditionId,
-			eventId: `evt-${m.conditionId}`,
-			eventSlug: m.eventSlug,
-			marketSlug: `${m.eventSlug}-ml`,
-			sportTag: m.sportTag,
-			sportsMarketType: "moneyline",
-			acceptingOrders: true,
-			closed: false,
-			tokens: TOKENS,
-			tickSize: 0.01,
-			outcomeCount: 2,
-			bestBid: 0.45,
-			bestAsk: 0.5,
-			volumeUsd: m.volumeUsd ?? 10_000,
-			endDate: new Date(m.endMs ?? m.startMs + 6 * 3_600_000).toISOString(),
-			state: {
-				teams: [],
-				period: m.period,
-				ended: m.ended ?? false,
-				score: null,
-				startedAt: new Date(m.startMs).toISOString(),
-				finishedAt: null,
-				sport: m.sportTag ?? m.eventSlug.split("-")[0] ?? null,
-			},
-		}));
-		const lane = startMarketMakerLane({
-			lane: {
-				...LANE,
-				market: {
-					kind: "ranked_universe",
-					liveSlots: 10,
-					paperSlots: 0,
-					...(opts.sports !== undefined ? { sports: opts.sports } : {}),
+		},
+		listGameMarkets: async () => candidates,
+		listUniverse: async () => ({
+			markets: opts.visibleIds
+				? candidates.filter((c) => opts.visibleIds?.has(c.conditionId))
+				: candidates,
+			truncatedByType: {},
+			pageCapRows: 2500,
+		}),
+		readConditionTokens: async () => TOKENS,
+		createFeed: (assignment) => {
+			const market = required(
+				candidates.find((c) => c.conditionId === assignment.conditionId),
+			);
+			return {
+				current: () => ({
+					conditionId: assignment.conditionId,
+					game: null,
+					tokens: TOKENS.map((token) => ({
+						...token,
+						book: {
+							...required(top(token.tokenId, 0.45, 0.5).book),
+							observedAtMs: clock.ms,
+						},
+						metadata: { ...RULES, observedAtMs: clock.ms },
+					})),
+				}),
+				gameObservation: () => ({ market, observedAtMs: clock.ms }),
+				subscribe: (callback) => {
+					bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
+					return () => bookCallbacks.delete(assignment.conditionId);
 				},
-				maxMarkets: 10,
-				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 10 },
-			},
-			listGameMarkets: async () => candidates,
-			listUniverse: async () => ({
-				markets: candidates,
-				truncatedByType: {},
-				pageCapRows: 2500,
-			}),
-			readConditionTokens: async () => TOKENS,
-			createFeed: (assignment) => {
-				const market = required(
-					candidates.find((c) => c.conditionId === assignment.conditionId),
-				);
-				return {
-					current: () => ({
-						conditionId: assignment.conditionId,
-						game: null,
-						tokens: TOKENS.map((token) => ({
-							...token,
-							book: {
-								...required(top(token.tokenId, 0.45, 0.5).book),
-								observedAtMs: clock.ms,
-							},
-							metadata: { ...RULES, observedAtMs: clock.ms },
-						})),
-					}),
-					gameObservation: () => ({ market, observedAtMs: clock.ms }),
-					subscribe: (callback) => {
-						bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
-						return () => bookCallbacks.delete(assignment.conditionId);
-					},
-					subscribeGame: (callback) => {
-						callbacks.set(assignment.conditionId, callback);
-						return () => callbacks.delete(assignment.conditionId);
-					},
-					stop() {},
-					refresh: async () => {},
-					bookQuality: () => ({}),
-				};
-			},
-			startJob: (assignment, _facts, initialBatch) => {
-				started.push(assignment.conditionId);
-				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
-				return { state: () => "resting", stop: async () => {} };
-			},
-			captureExecution: () => () => true,
-			logger: capture,
-			now: () => clock.ms,
-			monotonicNow: () => clock.ms,
-			setTimeout: ((fn: () => void) => {
-				timers.push(fn);
-				return 0;
-			}) as unknown as typeof globalThis.setTimeout,
-			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
-		});
-		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
-		const prepare = async () => {
-			await lane.setExecution(true);
-			await settle();
-		};
-		const poll = async (id?: string) => {
-			if (id) {
-				bookCallbacks.get(id)?.();
-				callbacks.get(id)?.();
-			} else {
-				for (const cb of [...bookCallbacks.values()]) cb();
-				for (const cb of [...callbacks.values()]) cb();
-			}
-			await settle();
-		};
-		const run = async () => {
-			timers.shift()?.();
-			await settle();
-		};
-		const advanceTo = (targetMs: number) => {
-			while (clock.ms + 4_000 < targetMs) {
-				clock.ms += 4_000;
-				for (const cb of [...bookCallbacks.values()]) cb();
-			}
-			clock.ms = targetMs;
+				subscribeGame: (callback) => {
+					callbacks.set(assignment.conditionId, callback);
+					return () => callbacks.delete(assignment.conditionId);
+				},
+				stop() {},
+				refresh: async () => {},
+				bookQuality: () => ({}),
+			};
+		},
+		startJob: (assignment, _facts, initialBatch) => {
+			started.push(assignment.conditionId);
+			fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+			return { state: () => "resting", stop: async () => {} };
+		},
+		captureExecution: () => () => true,
+		logger: capture,
+		now: () => clock.ms,
+		monotonicNow: () => clock.ms,
+		setTimeout: ((fn: () => void) => {
+			timers.push(fn);
+			return 0;
+		}) as unknown as typeof globalThis.setTimeout,
+		clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+	});
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+	const prepare = async () => {
+		await lane.setExecution(true);
+		await settle();
+	};
+	const poll = async (id?: string) => {
+		if (id) {
+			bookCallbacks.get(id)?.();
+			callbacks.get(id)?.();
+		} else {
 			for (const cb of [...bookCallbacks.values()]) cb();
-		};
-		return {
-			lane,
-			clock,
-			candidates,
-			started,
-			fences,
-			lines,
-			observed: () => [...callbacks.keys()],
-			prepare,
-			poll,
-			run,
-			advanceTo,
-		};
-	}
+			for (const cb of [...callbacks.values()]) cb();
+		}
+		await settle();
+	};
+	const run = async () => {
+		timers.shift()?.();
+		await settle();
+	};
+	const advanceTo = (targetMs: number) => {
+		while (clock.ms + 4_000 < targetMs) {
+			clock.ms += 4_000;
+			for (const cb of [...bookCallbacks.values()]) cb();
+		}
+		clock.ms = targetMs;
+		for (const cb of [...bookCallbacks.values()]) cb();
+	};
+	return {
+		lane,
+		clock,
+		candidates,
+		started,
+		fences,
+		lines,
+		observed: () => [...callbacks.keys()],
+		prepare,
+		poll,
+		run,
+		advanceTo,
+	};
+}
 
+describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)", () => {
 	it("admits soccer pre-start null -> 1H and NS -> 1H (preserving ready across brief NS delay past startMs)", async () => {
 		const startMs = BASE_NOW + 10_000;
 		const h = allSportsHarness({
@@ -3342,5 +3358,242 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		});
 		unsub();
 		feed.stop();
+	});
+});
+
+describe("prepare() start-time horizon ordering (bug.5145)", () => {
+	const PROD_NOW = Date.parse("2026-12-15T10:00:30Z");
+	const NINE_HOURS_MS = 9 * 3_600_000;
+
+	const advanceWithPolls = async (
+		h: ReturnType<typeof allSportsHarness>,
+		targetMs: number,
+	) => {
+		while (h.clock.ms + 10_000 < targetMs) {
+			h.advanceTo(h.clock.ms + 10_000);
+			await h.poll();
+		}
+		h.advanceTo(targetMs);
+	};
+
+	it("prioritizes imminent non-soccer games ahead of 20 distant hours-away soccer markets and enters at tipoff", async () => {
+		const imminent = [
+			{
+				conditionId: "0xatp-imminent",
+				eventSlug: "atp-sinner-alc-2026-12-15",
+				sportTag: "atp",
+				startMs: Date.parse("2026-12-15T10:15:00Z"),
+				endMs: Date.parse("2026-12-15T10:15:00Z") + 7 * 86_400_000,
+				period: null,
+				volumeUsd: 1_000,
+			},
+			{
+				conditionId: "0xcs2-imminent",
+				eventSlug: "cs2-navi-faze-2026-12-15",
+				sportTag: "cs2",
+				startMs: Date.parse("2026-12-15T10:15:00Z"),
+				period: null,
+				volumeUsd: 1_000,
+			},
+			{
+				conditionId: "0xdota2-soon",
+				eventSlug: "dota2-ts-gg-2026-12-15",
+				sportTag: "dota2",
+				startMs: Date.parse("2026-12-15T10:30:00Z"),
+				period: null,
+				volumeUsd: 1_000,
+			},
+			{
+				conditionId: "0xcricbbl-soon",
+				eventSlug: "cricbbl-sys-mel-2026-12-15",
+				sportTag: "cricbbl",
+				startMs: Date.parse("2026-12-15T11:00:00Z"),
+				endMs: Date.parse("2026-12-15T11:00:00Z") + 7 * 86_400_000,
+				period: "Scheduled",
+				volumeUsd: 1_000,
+			},
+			{
+				conditionId: "0xbkkbl-soon",
+				eventSlug: "bkkbl-kt-sk-2026-12-15",
+				sportTag: "bkkbl",
+				startMs: Date.parse("2026-12-15T11:30:00Z"),
+				endMs: Date.parse("2026-12-15T11:30:00Z") + 7 * 86_400_000,
+				period: null,
+				volumeUsd: 1_000,
+			},
+		];
+		const distantSoccer = Array.from({ length: 20 }, (_, i) => ({
+			conditionId: `0xsoc-far-${String(i).padStart(2, "0")}`,
+			eventSlug: `epl-team${i}-opp${i}-2026-12-15`,
+			sportTag: "soccer",
+			sportsMarketType: i % 2 === 0 ? "moneyline" : "spreads",
+			startMs: Date.parse("2026-12-15T14:50:00Z") + i * 10 * 60_000,
+			period: "NS",
+			volumeUsd: 50_000 + i * 1_000,
+		}));
+
+		const h = allSportsHarness({
+			nowMs: PROD_NOW,
+			observationSlots: 20,
+			liveSlots: 20,
+			lookaheadMs: NINE_HOURS_MS,
+			markets: [...distantSoccer, ...imminent],
+		});
+		await h.prepare();
+
+		const observed = new Set(h.observed());
+		expect(observed.size).toBe(20);
+		for (const item of imminent) {
+			expect(observed.has(item.conditionId)).toBe(true);
+		}
+		// Spare 15 observation slots fill with the top-ranked distant soccer markets.
+		expect(
+			[...observed].filter((id) => id.startsWith("0xsoc-far-")),
+		).toHaveLength(15);
+
+		// Imminent ATP and CS2 games stay armed across 10s game polls and enter live at 10:15:00Z.
+		await advanceWithPolls(h, Date.parse("2026-12-15T10:15:00Z"));
+		required(
+			h.candidates.find((c) => c.conditionId === "0xatp-imminent"),
+		).state.period = "S1";
+		await h.poll("0xatp-imminent");
+		await h.poll("0xcs2-imminent");
+		expect(h.started).toEqual(["0xatp-imminent", "0xcs2-imminent"]);
+		await h.lane.stop();
+	});
+
+	it("never evicts already-prepared imminent or delayed candidates when distant higher-prior games appear, while new imminent games evict distant ones", async () => {
+		const visibleIds = new Set(["0xatp-delayed", "0xcs2-near", "0xdota-mid"]);
+		const markets = [
+			{
+				conditionId: "0xatp-delayed",
+				eventSlug: "atp-a-b-2026-12-15",
+				sportTag: "atp",
+				startMs: Date.parse("2026-12-15T10:02:00Z"),
+				period: "Scheduled",
+				volumeUsd: 500,
+			},
+			{
+				conditionId: "0xcs2-near",
+				eventSlug: "cs2-a-b-2026-12-15",
+				sportTag: "cs2",
+				startMs: Date.parse("2026-12-15T10:10:00Z"),
+				period: null,
+				volumeUsd: 500,
+			},
+			{
+				conditionId: "0xdota-mid",
+				eventSlug: "dota2-a-b-2026-12-15",
+				sportTag: "dota2",
+				startMs: Date.parse("2026-12-15T10:20:00Z"),
+				period: null,
+				volumeUsd: 500,
+			},
+			{
+				conditionId: "0xwta-new-imminent",
+				eventSlug: "wta-a-b-2026-12-15",
+				sportTag: "wta",
+				startMs: Date.parse("2026-12-15T10:12:00Z"),
+				period: null,
+				volumeUsd: 500,
+			},
+			...Array.from({ length: 5 }, (_, i) => ({
+				conditionId: `0xsoc-8h-${i}`,
+				eventSlug: `ucl-team${i}-opp${i}-2026-12-15`,
+				sportTag: "soccer",
+				sportsMarketType: "moneyline",
+				startMs: Date.parse("2026-12-15T18:00:00Z") + i * 60_000,
+				period: "NS",
+				volumeUsd: 100_000 + i * 1_000,
+			})),
+		];
+		const h = allSportsHarness({
+			nowMs: Date.parse("2026-12-15T10:00:00Z"),
+			observationSlots: 4,
+			liveSlots: 4,
+			lookaheadMs: NINE_HOURS_MS,
+			visibleIds,
+			markets,
+		});
+		await h.prepare();
+		expect(h.observed().sort()).toEqual([
+			"0xatp-delayed",
+			"0xcs2-near",
+			"0xdota-mid",
+		]);
+
+		// Advance past 0xatp-delayed scheduled start (kept armed in bucket 0) and reveal distant soccer.
+		h.advanceTo(Date.parse("2026-12-15T10:02:30Z"));
+		for (let i = 0; i < 5; i++) visibleIds.add(`0xsoc-8h-${i}`);
+		await h.run();
+		expect(h.observed()).toEqual(
+			expect.arrayContaining(["0xatp-delayed", "0xcs2-near", "0xdota-mid"]),
+		);
+		expect(h.observed()).toHaveLength(4);
+		expect(h.lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual(
+			[],
+		);
+
+		// New imminent WTA market in bucket 0 evicts the distant 18:00Z soccer candidate.
+		visibleIds.add("0xwta-new-imminent");
+		await h.run();
+		expect(h.observed().sort()).toEqual([
+			"0xatp-delayed",
+			"0xcs2-near",
+			"0xdota-mid",
+			"0xwta-new-imminent",
+		]);
+		await h.lane.stop();
+	});
+
+	it("keeps rankMarkets quality order inside the same 15m wave, enforces Option B, and preserves live rank telemetry", async () => {
+		const h = allSportsHarness({
+			nowMs: PROD_NOW,
+			observationSlots: 1,
+			liveSlots: 1,
+			lookaheadMs: NINE_HOURS_MS,
+			markets: [
+				{
+					conditionId: "0xalready-live-atp",
+					eventSlug: "atp-live-2026-12-15",
+					sportTag: "atp",
+					startMs: PROD_NOW - 60_000,
+					period: "S1",
+					volumeUsd: 5_000,
+				},
+				{
+					conditionId: "0xwave-atp",
+					eventSlug: "atp-wave-2026-12-15",
+					sportTag: "atp",
+					startMs: PROD_NOW + 5 * 60_000,
+					period: null,
+					volumeUsd: 5_000,
+				},
+				{
+					conditionId: "0xwave-soccer",
+					eventSlug: "epl-wave-2026-12-15",
+					sportTag: "soccer",
+					sportsMarketType: "moneyline",
+					startMs: PROD_NOW + 10 * 60_000,
+					period: "NS",
+					volumeUsd: 5_000,
+				},
+			],
+		});
+		await h.prepare();
+		// Same 15m bucket: soccer (+6.43) beats atp (-1.00); already-live market is never prepared (Option B).
+		expect(h.observed()).toEqual(["0xwave-soccer"]);
+		expect(h.observed()).not.toContain("0xalready-live-atp");
+		const rankLines = h.lines.filter(
+			(l) =>
+				l.event === "poly.market_maker.rank" &&
+				l.ranker_version === "market-ranker/v0",
+		);
+		expect(rankLines).toHaveLength(1);
+		expect(rankLines[0]).toMatchObject({
+			eligible: 1,
+			chosen: [expect.objectContaining({ condition_id: "0xalready-live-atp" })],
+		});
+		await h.lane.stop();
 	});
 });
