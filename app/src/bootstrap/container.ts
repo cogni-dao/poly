@@ -3013,6 +3013,15 @@ function createContainer(): Container {
 						buildSha: revision,
 						store:
 							cancelTelemetryModule.createMakerQuantTelemetryStore(serviceDb),
+						onError: (err) => {
+							log.warn(
+								{
+									err: err instanceof Error ? err.message : String(err),
+									event: "poly.maker_quant_telemetry.flush_failed",
+								},
+								"maker cancel telemetry flush failed",
+							);
+						},
 					});
 				_marketMakerQuoteStops.push(() => cancelAggregator.stop());
 				const bootLane = async (

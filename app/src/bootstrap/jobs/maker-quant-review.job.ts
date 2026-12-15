@@ -24,6 +24,7 @@ import { SYSTEM_ACTOR } from "@cogni/ids/system";
 import {
 	COGNI_SYSTEM_BILLING_ACCOUNT_ID,
 	COGNI_SYSTEM_PRINCIPAL_USER_ID,
+	verifySchedulerBearer,
 } from "@cogni/node-shared";
 import { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
 import type {
@@ -626,10 +627,10 @@ export async function handleMakerQuantReviewTick(
 		readonly routeId: string;
 	},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-	const bearerToken = input.authorizationHeader?.startsWith("Bearer ")
-		? input.authorizationHeader.slice("Bearer ".length)
-		: null;
-	if (!deps.schedulerToken || bearerToken !== deps.schedulerToken) {
+	if (
+		!deps.schedulerToken ||
+		!verifySchedulerBearer(input.authorizationHeader, deps.schedulerToken)
+	) {
 		return { status: 401, body: { error: "unauthorized" } };
 	}
 

@@ -11,6 +11,7 @@ import {
 	readMakerQuantMetricsSummary,
 	runMakerQuantReviewWithDeps,
 } from "@/bootstrap/jobs/maker-quant-review.job";
+import { evaluateMakerQuantHealth } from "@/features/algorithms/market-maker";
 import { EVENT_NAMES } from "@/shared/observability";
 
 const NODE_ID = "4b06359a-a859-4399-888e-a8c7a6696f7e";
@@ -176,6 +177,151 @@ describe("handleMakerQuantReviewTick", () => {
 				scenario.name,
 			).toBe(true);
 		}
+	});
+
+	it("returns 401 without Bearer verification when scheduler token is invalid", async () => {
+		const { log, events } = createTestLogger();
+		const createPendingRequest = vi.fn();
+		const finalizeRequest = vi.fn();
+
+		const res = await handleMakerQuantReviewTick(
+			{
+				environment: "production",
+				nodeId: NODE_ID,
+				schedulerToken: "secret-token",
+				executionGrantWorkerPort: { validateGrantForScope: vi.fn() },
+				executionRequestPort: {
+					checkIdempotency: vi.fn(),
+					createPendingRequest,
+					finalizeRequest,
+				},
+				runReview: vi.fn(),
+			},
+			{
+				authorizationHeader: "Bearer wrong-token",
+				idempotencyKey: validKey,
+				readBody: async () => ({ executionGrantId: GRANT_ID }),
+				log,
+				reqId: "req-unauth",
+				routeId: "quant.maker_review.internal",
+			},
+		);
+
+		expect(res).toEqual({ status: 401, body: { error: "unauthorized" } });
+		expect(createPendingRequest).not.toHaveBeenCalled();
+		expect(finalizeRequest).not.toHaveBeenCalled();
+		expect(events).toHaveLength(0);
+	});
+
+	it("finalizes executionRequestPort ok and emits POLY_MAKER_QUANT_REPORT (info) + POLY_MAKER_QUANT_BREACH (warn) on haltReasons", async () => {
+		const { log, events } = createTestLogger();
+		const createPendingRequest = vi.fn().mockResolvedValue(undefined);
+		const finalizeRequest = vi.fn().mockResolvedValue(undefined);
+
+		const nowMs = Date.parse("2026-12-15T15:00:00.000Z");
+		const baseReport = evaluateMakerQuantHealth({
+			nowMs,
+			sinceMs: nowMs - 2 * 3_600_000,
+			untilMs: nowMs,
+			nightStartMs: Date.parse("2026-12-15T12:00:00.000Z"),
+			fills: [],
+			nightFills: [],
+			marks: {},
+			tradesByCondition: {},
+			truncatedTradeConditions: new Set(),
+			contaminatedConditions: new Set(),
+			writerGuardStatus: "applied",
+			writerGuardReason: null,
+			control: {
+				desiredEnabled: false,
+				desiredRevision: 1,
+				observedRevision: 1,
+				observationStatus: "DISABLED",
+				observationFresh: true,
+				observedBuildSha: BUILD_SHA,
+				resolvedBuildSha: BUILD_SHA,
+				makerOpenOrders: 2,
+			},
+			cancel: {
+				status: "available",
+				reason: null,
+				buildSha: BUILD_SHA,
+				expectedBuildSha: BUILD_SHA,
+				observedAtMs: nowMs,
+				n: 0,
+				censored: 0,
+				p50Ms: null,
+				p95Ms: null,
+				source: "telemetry_table",
+			},
+		});
+
+		const res = await handleMakerQuantReviewTick(
+			{
+				environment: "production",
+				nodeId: NODE_ID,
+				schedulerToken: "secret-token",
+				executionGrantWorkerPort: {
+					validateGrantForScope: vi.fn().mockResolvedValue(undefined),
+				},
+				executionRequestPort: {
+					checkIdempotency: vi.fn().mockResolvedValue({ status: "new" }),
+					createPendingRequest,
+					finalizeRequest,
+				},
+				runReview: vi.fn().mockResolvedValue({
+					ok: true,
+					accountId: ACCOUNT_ID,
+					markoutBreachPersisted: true,
+					metrics: {
+						algoNetPnl: {
+							status: "available",
+							reason: null,
+							metricId: "maker-net-pnl",
+							value: 12.5,
+							measuredAt: new Date(nowMs).toISOString(),
+						},
+						makerWalletPnl7d: -14.39,
+						dbRunwayDays: null,
+						dbGrowth24h: null,
+					},
+					report: {
+						...baseReport,
+						haltReasons: ["adverse_markout_60s"],
+					},
+				}),
+			},
+			{
+				authorizationHeader: "Bearer secret-token",
+				idempotencyKey: validKey,
+				readBody: async () => ({ executionGrantId: GRANT_ID }),
+				log,
+				reqId: "req-ok",
+				routeId: "quant.maker_review.internal",
+			},
+		);
+
+		expect(res.status).toBe(200);
+		expect(createPendingRequest).toHaveBeenCalledOnce();
+		expect(finalizeRequest).toHaveBeenCalledWith(validKey, {
+			ok: true,
+			errorCode: null,
+		});
+		expect(
+			events.some(
+				(e) =>
+					e.level === "info" &&
+					e.fields.event === EVENT_NAMES.POLY_MAKER_QUANT_REPORT &&
+					e.fields.status === "ok",
+			),
+		).toBe(true);
+		expect(
+			events.some(
+				(e) =>
+					e.level === "warn" &&
+					e.fields.event === EVENT_NAMES.POLY_MAKER_QUANT_BREACH,
+			),
+		).toBe(true);
 	});
 });
 
@@ -394,5 +540,183 @@ describe("runMakerQuantReviewWithDeps", () => {
 				nightStartMs: Date.parse("2026-12-15T12:00:00.000Z"),
 			}),
 		);
+	});
+
+	it("skips upsertMarkoutBreachTelemetry when market trades truncate (markoutPartial=true) or writer_guard is unavailable", async () => {
+		const nowMs = Date.parse("2026-12-15T15:00:00.000Z");
+		const cid = `0x${"a".repeat(64)}`;
+		const tokenA = "1001";
+		const activityRows = Array.from({ length: 32 }, (_, i) => ({
+			proxyWallet: FUNDER,
+			type: "TRADE",
+			timestamp: Math.floor((nowMs - (70 - i) * 60_000) / 1000),
+			conditionId: cid,
+			asset: tokenA,
+			side: "BUY" as const,
+			size: 10,
+			usdcSize: 5,
+			price: 0.5,
+			outcome: "Yes",
+			title: "Game",
+			slug: "game",
+			eventSlug: "game",
+			transactionHash: `0x${String(i).padStart(64, "0")}`,
+		}));
+		const marketTrades = activityRows.map((a, idx) => ({
+			proxyWallet: "0x9999999999999999999999999999999999999999",
+			side: "SELL" as const,
+			asset: tokenA,
+			conditionId: cid,
+			size: 5,
+			price: idx % 2 === 0 ? 0.45 : 0.46,
+			timestamp: a.timestamp + 60,
+			title: "Game",
+			slug: "game",
+			eventSlug: "game",
+			icon: "",
+			outcome: "Yes",
+			outcomeIndex: 0,
+			transactionHash: `0x${String(100 + idx).padStart(64, "1")}`,
+		}));
+
+		for (const scenario of [
+			{
+				name: "markout_partial_truncated_trades",
+				writerGuardStatus: "applied" as const,
+				nextCursor: "still-more-pages",
+				expectedPartial: true,
+			},
+			{
+				name: "writer_guard_unavailable",
+				writerGuardStatus: "unavailable" as const,
+				nextCursor: null,
+				expectedPartial: false,
+			},
+		]) {
+			const upsertMarkoutBreachTelemetry = vi.fn().mockResolvedValue(undefined);
+			const res = await runMakerQuantReviewWithDeps({
+				environment: "production",
+				buildSha: BUILD_SHA,
+				now: () => nowMs,
+				reader: async () => ({
+					status: "ok",
+					accountId: ACCOUNT_ID,
+					funderAddress: FUNDER,
+					algorithmsStatus: "available",
+					algorithmsReason: null,
+					algorithms: {
+						billing_account_id: ACCOUNT_ID,
+						environment: "production",
+						complete: true,
+						algorithms: [
+							{
+								assignmentId: "market-maker:production",
+								algorithmId: "poly.market-maker.two-sided",
+								desiredEnabled: true,
+								revision: 1,
+								configStatus: "available",
+								effectiveConfig: {},
+								riskStartMs: nowMs - 3_600_000,
+								stopStatus: null,
+								stopObservedAt: null,
+								observation: {
+									observedRevision: 1,
+									leaderEpoch: 1,
+									buildSha: BUILD_SHA,
+									status: "ENABLED",
+									observedAt: new Date(nowMs).toISOString(),
+									freshUntil: new Date(nowMs + 10_000).toISOString(),
+									availabilityReason: null,
+								},
+							},
+						],
+					},
+					snapshot: {
+						billing_account_id: ACCOUNT_ID,
+						environment: "production",
+						algorithm_id: "poly.market-maker.two-sided",
+						mode: "live",
+						since: new Date(nowMs - 3 * 3_600_000).toISOString(),
+						until: new Date(nowMs).toISOString(),
+						fills_truncated: false,
+						legs: [
+							{
+								condition_id: cid,
+								token_id: tokenA,
+								side: "BUY",
+								fills_count: 32,
+								shares: 320,
+								notional_usd: 160,
+								vwap: 0.5,
+							},
+						],
+						outcomes: [
+							{
+								condition_id: cid,
+								token_id: tokenA,
+								outcome: "unknown",
+								identity_ambiguous: false,
+							},
+						],
+						maker_open_orders: 0,
+						writer_guard: {
+							status: scenario.writerGuardStatus,
+							reason:
+								scenario.writerGuardStatus === "unavailable"
+									? "query_failed"
+									: null,
+							non_maker_fill_conditions: [],
+							non_maker_decision_conditions: [],
+						},
+						telemetry: null,
+						pr453_composition: "not_deployed",
+					},
+				}),
+				dataApi: {
+					listActivity: async () => ({ rows: activityRows, nextCursor: null }),
+					listMarketTrades: async () => ({
+						rows: marketTrades,
+						nextCursor: scenario.nextCursor,
+					}),
+				},
+				gamma: {
+					readMarkets: async () => [
+						{
+							conditionId: cid,
+							marketSlug: "game",
+							sportsMarketType: "moneyline",
+							acceptingOrders: true,
+							closed: false,
+							endDate: null,
+							eventId: null,
+							eventSlug: null,
+							tokens: [{ tokenId: tokenA, outcome: "Yes" }],
+							state: null,
+							volumeUsd: 1000,
+							tickSize: 0.01,
+							sportTag: null,
+							outcomePrices: [0.46, 0.54],
+							bestBid: 0.45,
+							bestAsk: 0.47,
+							liquidityUsd: 100,
+							negRisk: false,
+							outcomeCount: 2,
+						},
+					],
+				},
+				telemetryStore: { upsertMarkoutBreachTelemetry },
+			});
+
+			expect(res.ok, scenario.name).toBe(true);
+			if (!res.ok) continue;
+			expect(res.report.markoutPartial, scenario.name).toBe(
+				scenario.expectedPartial,
+			);
+			expect(res.markoutBreachPersisted, scenario.name).toBe(false);
+			expect(
+				upsertMarkoutBreachTelemetry,
+				scenario.name,
+			).not.toHaveBeenCalled();
+		}
 	});
 });
