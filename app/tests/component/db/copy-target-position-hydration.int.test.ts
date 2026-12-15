@@ -591,10 +591,10 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 			definition: string;
 			ddlHash: string;
 		}> = JSON.parse(
-			readFileSync(`${folder}/0121_hydration-indexes.json`, "utf8"),
+			readFileSync(`${folder}/0122_hydration-indexes.json`, "utf8"),
 		);
 		const statements = readFileSync(
-			`${folder}/0121_clean_whiplash.sql`,
+			`${folder}/0122_clean_whiplash.sql`,
 			"utf8",
 		).split("--> statement-breakpoint");
 		try {

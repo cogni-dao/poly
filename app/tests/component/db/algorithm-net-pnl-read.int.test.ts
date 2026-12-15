@@ -961,7 +961,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			const manifest = JSON.parse(
 				readFileSync(
 					new URL(
-						"../../../src/adapters/server/db/migrations/0121_hydration-indexes.json",
+						"../../../src/adapters/server/db/migrations/0122_hydration-indexes.json",
 						import.meta.url,
 					),
 					"utf8",
@@ -973,6 +973,8 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					await tx`SELECT c.relname AS name, i.indisvalid, i.indisready, i.indislive, pg_get_indexdef(i.indexrelid) AS definition FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('poly_copy_trade_fills_pnl_completeness_idx', 'poly_copy_trade_fills_pnl_digest_null_idx', 'poly_market_outcomes_pnl_resolution_idx') ORDER BY c.relname`;
 				const roleAndRls =
 					await tx`SELECT current_user AS role, c.relname, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c WHERE c.oid IN ('poly_copy_trade_fills'::regclass, 'poly_market_outcomes'::regclass) ORDER BY c.relname`;
+				const stageA =
+					await tx`SELECT (SELECT count(*)::int FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = 'poly_copy_trade_fills'::regclass AND a.attname = 'pnl_condition_digest' AND NOT a.attisdropped AND t.typname = 'text') AS column_ready, (SELECT count(*)::int FROM pg_trigger g WHERE g.tgrelid = 'poly_copy_trade_fills'::regclass AND g.tgname = 'poly_copy_trade_fills_pnl_digest_trg' AND NOT g.tgisinternal AND g.tgenabled IN ('O', 'A')) AS trigger_ready`;
 				const counts =
 					await tx`SELECT (SELECT count(*) FROM poly_copy_trade_fills WHERE billing_account_id = ${account}) AS account_fills, (SELECT count(*) FROM poly_copy_trade_fills WHERE fill_id LIKE ${`${fillPrefix}%`}) AS fixture_fills, (SELECT count(*) FROM poly_market_outcomes WHERE condition_id LIKE ${`${outcomePrefix}%`}) AS fixture_outcomes, (SELECT count(*) FROM poly_market_outcomes WHERE condition_id LIKE ${`${outcomePrefix}%`} AND resolved_at >= ${WINDOW_START}::timestamptz AND resolved_at < ${WINDOW_END}::timestamptz) AS fixture_window_outcomes`;
 				const server =
@@ -981,7 +983,15 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					await tx`SELECT p.oid::regprocedure::text AS signature, p.provolatile, p.proparallel, p.proisstrict, p.proleakproof FROM pg_proc p WHERE p.oid IN (to_regprocedure('lower(text)'), to_regprocedure('regexp_replace(text,text,text)'), to_regprocedure('jsonb_object_field_text(jsonb,text)'), to_regprocedure('md5(text)'), to_regprocedure('texteq(text,text)')) ORDER BY signature`;
 				const stats =
 					await tx`SELECT c.relname, c.reltuples, s.n_live_tup, s.last_analyze, s.last_autoanalyze FROM pg_class c LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid WHERE c.oid IN ('poly_copy_trade_fills'::regclass, 'poly_market_outcomes'::regclass) ORDER BY c.relname`;
-				return { indexes, roleAndRls, counts, server, functions, stats };
+				return {
+					indexes,
+					roleAndRls,
+					stageA,
+					counts,
+					server,
+					functions,
+					stats,
+				};
 			});
 			console.info(
 				"P&L fixture index and role diagnostics:",
@@ -998,12 +1008,72 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					definition: expected?.definition,
 				});
 			}
+			expect(diagnostics.server[0]).toMatchObject({
+				role: "app_apptest",
+				rolbypassrls: false,
+			});
+			expect(diagnostics.roleAndRls).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						relname: "poly_copy_trade_fills",
+						relrowsecurity: true,
+						relforcerowsecurity: true,
+					}),
+					expect.objectContaining({
+						relname: "poly_market_outcomes",
+						relrowsecurity: false,
+					}),
+				]),
+			);
+			expect(diagnostics.stageA[0]).toMatchObject({
+				column_ready: 1,
+				trigger_ready: 1,
+			});
+			const scenarios = [
+				{
+					label: "late-match",
+					algorithm: MAKER,
+					expectedComplete: false,
+					nonEmpty: true,
+					minCoverageLoops: 1,
+					moveOldMatchOutOfWindow: false,
+				},
+				{
+					label: "no-match",
+					algorithm: MAKER,
+					expectedComplete: true,
+					nonEmpty: true,
+					minCoverageLoops: 200,
+					moveOldMatchOutOfWindow: true,
+				},
+				{
+					label: "empty-partition",
+					algorithm: LATE,
+					expectedComplete: true,
+					nonEmpty: false,
+					minCoverageLoops: 0,
+					moveOldMatchOutOfWindow: false,
+				},
+			] as const;
 			const planFailures: string[] = [];
-			for (const [algorithm, expectedComplete] of [
-				[MAKER, false],
-				[LATE, true],
-			] as const) {
+			for (const scenario of scenarios) {
+				const {
+					label,
+					algorithm,
+					expectedComplete,
+					nonEmpty,
+					minCoverageLoops,
+					moveOldMatchOutOfWindow,
+				} = scenario;
 				try {
+					if (moveOldMatchOutOfWindow) {
+						await seed.execute(sql`
+							UPDATE poly_market_outcomes
+							SET resolved_at = ${new Date(NOW - 90 * DAY).toISOString()}::timestamptz
+							WHERE condition_id = ${condition(12)}
+						`);
+						await getAppDb().execute(sql`ANALYZE poly_market_outcomes`);
+					}
 					const compiled = new PgDialect().sqlToQuery(
 						algorithmNetPnlSelect({
 							accountId: account,
@@ -1096,18 +1166,21 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 						const probes = completenessScans.filter((node) =>
 							/pnl_condition_digest\s*=/.test(node["Index Cond"] ?? ""),
 						);
-						if (!expectedComplete) {
-							// When the algorithm partition has historical fills, both completeness checks must probe by digest.
+						if (nonEmpty) {
+							// Non-empty 15k-row history (both late-match and no-match) must probe by digest on both completeness branches.
 							expect(probes.length).toBeGreaterThanOrEqual(2);
 							expect(
 								probes.filter((node) => node["Actual Loops"] > 0).length,
 							).toBeGreaterThanOrEqual(2);
+							expect(
+								probes.some((node) => node["Actual Loops"] >= minCoverageLoops),
+							).toBe(true);
 							for (const probe of probes) {
 								expect(probe.Filter ?? "").toMatch(/condition_id/);
 								expect(probe.Filter ?? "").toMatch(/lower/);
 							}
 						} else {
-							// An empty algorithm partition (e.g. poly.late-settle) may Hash/Merge-Join the 0-row completeness scan.
+							// Separate empty-partition fast path (e.g. poly.late-settle) may Hash/Merge-Join the 0-row scan.
 							expect(probes.length).toBeGreaterThanOrEqual(1);
 							expect(
 								completenessScans.some((node) => node["Actual Loops"] > 0),
@@ -1181,12 +1254,12 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 							...(node.Plans ?? []).flatMap(summarize),
 						];
 						console.error(
-							`P&L fixture plan (${algorithm}):`,
+							`P&L fixture plan (${label}:${algorithm}):`,
 							JSON.stringify(summarize(root)).slice(0, 24_000),
 						);
-						planFailures.push(`${algorithm}: ${String(error)}`);
+						planFailures.push(`${label}(${algorithm}): ${String(error)}`);
 					}
-					if (legitimatePassed && !expectedComplete) {
+					if (legitimatePassed && nonEmpty) {
 						// Mutate only one digest equality at a time; the exact equality remains.
 						const digest =
 							/AND old\.pnl_condition_digest = (md5\(c\.condition_id\)|cand\.condition_digest)/g;
@@ -1213,7 +1286,16 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 						throw new Error("plan fixture read failed");
 					expect(result.data.settled.lookback_complete).toBe(expectedComplete);
 				} catch (error) {
-					planFailures.push(`${algorithm}: ${String(error)}`);
+					planFailures.push(`${label}(${algorithm}): ${String(error)}`);
+				} finally {
+					if (moveOldMatchOutOfWindow) {
+						await seed.execute(sql`
+							UPDATE poly_market_outcomes
+							SET resolved_at = ${new Date(NOW - DAY).toISOString()}::timestamptz
+							WHERE condition_id = ${condition(12)}
+						`);
+						await getAppDb().execute(sql`ANALYZE poly_market_outcomes`);
+					}
 				}
 			}
 			if (planFailures.length)
