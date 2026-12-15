@@ -35,87 +35,92 @@
  */
 
 import {
-  type AccountReadOperation,
-  type AccountWriteOperation,
-  POLY_ACCOUNT_READ_OPERATIONS,
-  POLY_ACCOUNT_WRITE_OPERATIONS,
-  type PolyAccountReadOperationId,
-  type PolyAccountWriteOperationId,
+	type AccountReadOperation,
+	type AccountWriteOperation,
+	POLY_ACCOUNT_READ_OPERATIONS,
+	POLY_ACCOUNT_WRITE_OPERATIONS,
+	type PolyAccountReadOperationId,
+	type PolyAccountWriteOperationId,
 } from "@cogni/poly-node-contracts";
 import { z } from "zod";
 
 /** Stable public names for each capability in the discovery document. */
 const DISCOVERY_NAMES: Record<
-  PolyAccountReadOperationId,
-  { action: string; endpoint: string }
+	PolyAccountReadOperationId,
+	{ action: string; endpoint: string }
 > = {
-  "poly.research-copy-trade-pnl.v1": {
-    action: "readCopyTradePnl",
-    endpoint: "copyTradePnl",
-  },
-  "poly.research-copy-trade-investigation.v1": {
-    action: "readCopyTradeInvestigation",
-    endpoint: "copyTradeInvestigation",
-  },
-  "poly.research-copy-trade-investigation-evidence.v1": {
-    action: "readCopyTradeInvestigationEvidence",
-    endpoint: "copyTradeInvestigationEvidence",
-  },
-  // task.1791070959 — copy-operations reads. These entries are REQUIRED, not
-  // optional: `DISCOVERY_NAMES` is keyed by the catalog's id union, so adding a
-  // descriptor without naming it here is a compile error. That is the
-  // GENERATED_DISCOVERY invariant doing its job — a capability cannot ship
-  // unpublished.
+	"poly.research-copy-trade-pnl.v1": {
+		action: "readCopyTradePnl",
+		endpoint: "copyTradePnl",
+	},
+	"poly.research-copy-trade-investigation.v1": {
+		action: "readCopyTradeInvestigation",
+		endpoint: "copyTradeInvestigation",
+	},
+	"poly.research-copy-trade-investigation-evidence.v1": {
+		action: "readCopyTradeInvestigationEvidence",
+		endpoint: "copyTradeInvestigationEvidence",
+	},
+	// task.1791070959 — copy-operations reads. These entries are REQUIRED, not
+	// optional: `DISCOVERY_NAMES` is keyed by the catalog's id union, so adding a
+	// descriptor without naming it here is a compile error. That is the
+	// GENERATED_DISCOVERY invariant doing its job — a capability cannot ship
+	// unpublished.
 	"poly.account.algorithms.v1": {
 		action: "readAlgorithms",
 		endpoint: "algorithms",
 	},
-  "poly.account.copy-setup.v1": {
-    action: "readCopySetup",
-    endpoint: "copySetup",
-  },
-  "poly.account.recent-attempts.v1": {
-    action: "readRecentAttempts",
-    endpoint: "recentAttempts",
-  },
-  "poly.copy-trade.orders.v1": {
-    action: "readCopyTradeOrders",
-    endpoint: "copyTradeOrders",
-  },
-  // task.1791070962 — the portfolio snapshot, the capability the parity
-  // inventory calls the flagship read. Published now that an unprojectable
-  // output degrades instead of blanking the document.
-  "poly.account.portfolio-snapshot.v1": {
-    action: "readPortfolioSnapshot",
-    endpoint: "portfolioSnapshot",
-  },
-  "poly.account.target-positions.v1": {
-    action: "readTargetPositions",
-    endpoint: "targetPositions",
-  },
-  // story.5031 S3 — saved market-delta rows, aggregates and run freshness.
-  "poly.account.market-deltas.v1": {
-    action: "readMarketDeltas",
-    endpoint: "marketDeltas",
-  },
-  // task.1791071044 — net P&L after fees of one algorithm over the order ledger.
-  "poly.account.algorithm-net-pnl.v1": {
-    action: "readAlgorithmNetPnl",
-    endpoint: "algorithmNetPnl",
-  },
+	"poly.account.copy-setup.v1": {
+		action: "readCopySetup",
+		endpoint: "copySetup",
+	},
+	"poly.account.recent-attempts.v1": {
+		action: "readRecentAttempts",
+		endpoint: "recentAttempts",
+	},
+	"poly.copy-trade.orders.v1": {
+		action: "readCopyTradeOrders",
+		endpoint: "copyTradeOrders",
+	},
+	// task.1791070962 — the portfolio snapshot, the capability the parity
+	// inventory calls the flagship read. Published now that an unprojectable
+	// output degrades instead of blanking the document.
+	"poly.account.portfolio-snapshot.v1": {
+		action: "readPortfolioSnapshot",
+		endpoint: "portfolioSnapshot",
+	},
+	"poly.account.target-positions.v1": {
+		action: "readTargetPositions",
+		endpoint: "targetPositions",
+	},
+	// story.5031 S3 — saved market-delta rows, aggregates and run freshness.
+	"poly.account.market-deltas.v1": {
+		action: "readMarketDeltas",
+		endpoint: "marketDeltas",
+	},
+	// task.1791071044 — net P&L after fees of one algorithm over the order ledger.
+	"poly.account.algorithm-net-pnl.v1": {
+		action: "readAlgorithmNetPnl",
+		endpoint: "algorithmNetPnl",
+	},
+	// story.5043 Task B — saved live maker fill legs, open orders, outcomes, and telemetry.
+	"poly.account.maker-ledger-snapshot.v1": {
+		action: "readMakerLedgerSnapshot",
+		endpoint: "makerLedgerSnapshot",
+	},
 };
 
 export type AccountReadDiscoveryAction = {
-  method: AccountReadOperation["method"];
-  endpoint: string;
-  summary: string;
+	method: AccountReadOperation["method"];
+	endpoint: string;
+	summary: string;
 	auth: {
 		type: "bearer";
 		requiredScope: AccountReadOperation["requiredScope"];
 	};
-  /** Omitted only when neither projection mode can represent the schema. */
-  inputSchema?: unknown;
-  outputSchema?: unknown;
+	/** Omitted only when neither projection mode can represent the schema. */
+	inputSchema?: unknown;
+	outputSchema?: unknown;
 };
 
 /**
@@ -129,49 +134,49 @@ export type AccountReadDiscoveryAction = {
  * masquerading as a complete one.
  */
 export function projectSchema(schema: AccountReadOperation["input"]): unknown {
-  try {
-    return z.toJSONSchema(schema);
-  } catch {
-    try {
-      return z.toJSONSchema(schema, { io: "input" });
-    } catch {
-      return undefined;
-    }
-  }
+	try {
+		return z.toJSONSchema(schema);
+	} catch {
+		try {
+			return z.toJSONSchema(schema, { io: "input" });
+		} catch {
+			return undefined;
+		}
+	}
 }
 
 /** `actions` entries for every account read, projected from the descriptors. */
 export function accountReadDiscoveryActions(
 	origin: string,
 ): Record<string, AccountReadDiscoveryAction> {
-  const actions: Record<string, AccountReadDiscoveryAction> = {};
-  for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
-    // PROJECTION_FAILURE_IS_ISOLATED: a descriptor that cannot be projected
-    // loses only its own schemas, never the whole document.
-    const inputSchema = projectSchema(operation.input);
-    const outputSchema = projectSchema(operation.output);
-    actions[DISCOVERY_NAMES[operation.id].action] = {
-      method: operation.method,
-      endpoint: `${origin}${operation.path}`,
-      summary: operation.summary,
-      auth: { type: "bearer", requiredScope: operation.requiredScope },
-      ...(inputSchema === undefined ? {} : { inputSchema }),
-      ...(outputSchema === undefined ? {} : { outputSchema }),
-    };
-  }
-  return actions;
+	const actions: Record<string, AccountReadDiscoveryAction> = {};
+	for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
+		// PROJECTION_FAILURE_IS_ISOLATED: a descriptor that cannot be projected
+		// loses only its own schemas, never the whole document.
+		const inputSchema = projectSchema(operation.input);
+		const outputSchema = projectSchema(operation.output);
+		actions[DISCOVERY_NAMES[operation.id].action] = {
+			method: operation.method,
+			endpoint: `${origin}${operation.path}`,
+			summary: operation.summary,
+			auth: { type: "bearer", requiredScope: operation.requiredScope },
+			...(inputSchema === undefined ? {} : { inputSchema }),
+			...(outputSchema === undefined ? {} : { outputSchema }),
+		};
+	}
+	return actions;
 }
 
 /** `endpoints` entries for every account read, projected from the descriptors. */
 export function accountReadDiscoveryEndpoints(
 	origin: string,
 ): Record<string, string> {
-  const endpoints: Record<string, string> = {};
-  for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
-    endpoints[DISCOVERY_NAMES[operation.id].endpoint] =
-      `${origin}${operation.path}`;
-  }
-  return endpoints;
+	const endpoints: Record<string, string> = {};
+	for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
+		endpoints[DISCOVERY_NAMES[operation.id].endpoint] =
+			`${origin}${operation.path}`;
+	}
+	return endpoints;
 }
 
 /**
@@ -179,71 +184,71 @@ export function accountReadDiscoveryEndpoints(
  * unpublished. A write is reachable only with its `poly.`-prefixed scope plus `account:read`.
  */
 const WRITE_DISCOVERY_NAMES: Record<
-  PolyAccountWriteOperationId,
-  { action: string; endpoint: string }
+	PolyAccountWriteOperationId,
+	{ action: string; endpoint: string }
 > = {
 	"poly.account.algorithms-apply.v1": {
 		action: "applyAlgorithm",
 		endpoint: "algorithmApply",
 	},
-  "poly.account.copy-setup-apply.v1": {
-    action: "applyCopySetup",
-    endpoint: "copySetupApply",
-  },
+	"poly.account.copy-setup-apply.v1": {
+		action: "applyCopySetup",
+		endpoint: "copySetupApply",
+	},
 };
 
 export type AccountWriteDiscoveryAction = {
-  method: AccountWriteOperation["method"];
-  endpoint: string;
-  summary: string;
-  auth: {
-    type: "bearer";
-    requiredScope: AccountWriteOperation["requiredScope"];
-    /** A delegate also needs `account:read` on the same account. */
-    alsoRequires: "account:read";
-  };
-  inputSchema?: unknown;
-  outputSchema?: unknown;
+	method: AccountWriteOperation["method"];
+	endpoint: string;
+	summary: string;
+	auth: {
+		type: "bearer";
+		requiredScope: AccountWriteOperation["requiredScope"];
+		/** A delegate also needs `account:read` on the same account. */
+		alsoRequires: "account:read";
+	};
+	inputSchema?: unknown;
+	outputSchema?: unknown;
 };
 
 type CatalogWriteOperation = AccountWriteOperation & {
-  id: PolyAccountWriteOperationId;
+	id: PolyAccountWriteOperationId;
 };
 const WRITE_OPERATIONS =
-  POLY_ACCOUNT_WRITE_OPERATIONS as readonly CatalogWriteOperation[];
+	POLY_ACCOUNT_WRITE_OPERATIONS as readonly CatalogWriteOperation[];
 
 /** `actions` entries for every account write, projected from the descriptors (PROJECTION_FAILURE_IS_ISOLATED applies). */
 export function accountWriteDiscoveryActions(
 	origin: string,
 ): Record<string, AccountWriteDiscoveryAction> {
-  const actions: Record<string, AccountWriteDiscoveryAction> = {};
-  for (const operation of WRITE_OPERATIONS) {
-    const inputSchema = projectSchema(operation.input);
-    const outputSchema = projectSchema(operation.output);
-    actions[WRITE_DISCOVERY_NAMES[operation.id].action] = {
-      method: operation.method,
-      endpoint: `${origin}${operation.path}`,
-      summary: operation.summary,
-      auth: {
-        type: "bearer",
-        requiredScope: operation.requiredScope,
-        alsoRequires: "account:read",
-      },
-      ...(inputSchema === undefined ? {} : { inputSchema }),
-      ...(outputSchema === undefined ? {} : { outputSchema }),
-    };
-  }
-  return actions;
+	const actions: Record<string, AccountWriteDiscoveryAction> = {};
+	for (const operation of WRITE_OPERATIONS) {
+		const inputSchema = projectSchema(operation.input);
+		const outputSchema = projectSchema(operation.output);
+		actions[WRITE_DISCOVERY_NAMES[operation.id].action] = {
+			method: operation.method,
+			endpoint: `${origin}${operation.path}`,
+			summary: operation.summary,
+			auth: {
+				type: "bearer",
+				requiredScope: operation.requiredScope,
+				alsoRequires: "account:read",
+			},
+			...(inputSchema === undefined ? {} : { inputSchema }),
+			...(outputSchema === undefined ? {} : { outputSchema }),
+		};
+	}
+	return actions;
 }
 
 /** `endpoints` entries for every account write, projected from the descriptors. */
 export function accountWriteDiscoveryEndpoints(
 	origin: string,
 ): Record<string, string> {
-  const endpoints: Record<string, string> = {};
-  for (const operation of WRITE_OPERATIONS) {
-    endpoints[WRITE_DISCOVERY_NAMES[operation.id].endpoint] =
-      `${origin}${operation.path}`;
-  }
-  return endpoints;
+	const endpoints: Record<string, string> = {};
+	for (const operation of WRITE_OPERATIONS) {
+		endpoints[WRITE_DISCOVERY_NAMES[operation.id].endpoint] =
+			`${origin}${operation.path}`;
+	}
+	return endpoints;
 }

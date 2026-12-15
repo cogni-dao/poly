@@ -30,28 +30,29 @@
 import { z } from "zod";
 
 import {
-  PolyAccountCopySetupOwnerQuerySchema,
+	PolyAccountCopySetupOwnerQuerySchema,
 	PolyAccountRecentAttemptsOwnerQuerySchema,
-  polyAccountCopySetupOperation,
-  polyAccountRecentAttemptsOperation,
+	polyAccountCopySetupOperation,
+	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
 import { polyAccountAlgorithmNetPnlOperation } from "./poly.account.algorithm-net-pnl.v1.contract";
+import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
 import {
-  PolyAccountMarketDeltasOwnerQuerySchema,
-  polyAccountMarketDeltasOperation,
+	PolyAccountMarketDeltasOwnerQuerySchema,
+	polyAccountMarketDeltasOperation,
 } from "./poly.account.market-deltas.v1.contract";
 import {
-  PolyAccountPortfolioSnapshotOwnerQuerySchema,
-  polyAccountPortfolioSnapshotOperation,
+	PolyAccountPortfolioSnapshotOwnerQuerySchema,
+	polyAccountPortfolioSnapshotOperation,
 } from "./poly.account.portfolio-snapshot.v1.contract";
 import {
-  PolyAccountTargetPositionsOwnerQuerySchema,
-  polyAccountTargetPositionsOperation,
+	PolyAccountTargetPositionsOwnerQuerySchema,
+	polyAccountTargetPositionsOperation,
 } from "./poly.account.target-positions.v1.contract";
 import { polyCopyTradeOrdersOperation } from "./poly.copy-trade.orders.v1.contract";
 import {
-  polyResearchCopyTradeInvestigationEvidenceOperation,
-  polyResearchCopyTradeInvestigationOperation,
+	polyResearchCopyTradeInvestigationEvidenceOperation,
+	polyResearchCopyTradeInvestigationOperation,
 } from "./poly.research-copy-trade-investigation.v1.contract";
 import { polyResearchCopyTradePnlOperation } from "./poly.research-copy-trade-pnl.v1.contract";
 
@@ -79,31 +80,31 @@ export type AccountReadAccountSource = "input" | "principal";
  * container dependency.
  */
 export type AccountReadOperation<
-  TInput extends z.ZodTypeAny = z.ZodTypeAny,
-  TOutput extends z.ZodTypeAny = z.ZodTypeAny,
+	TInput extends z.ZodTypeAny = z.ZodTypeAny,
+	TOutput extends z.ZodTypeAny = z.ZodTypeAny,
 > = {
-  /** Stable, versioned capability id. Also keys the terminal feature event. */
-  readonly id: string;
-  /** One-line human/agent description published through discovery. */
-  readonly summary: string;
-  /** Request schema. Parsed before authorization; never trusted raw. */
-  readonly input: TInput;
-  /** Response schema. Validated after the handler, before the response. */
-  readonly output: TOutput;
-  /** Delegable scope a non-owner principal must hold. */
-  readonly requiredScope: typeof ACCOUNT_READ_SCOPE;
-  /** Published HTTP method. */
-  readonly method: AccountReadMethod;
-  /** Published HTTP path. */
-  readonly path: string;
-  /**
-   * `true` when the whole operation can run in a `REPEATABLE READ READ ONLY`
-   * transaction. The executor sets that isolation level as the first statement
-   * after the tenant context, which makes writes impossible at the DB level.
-   */
-  readonly readOnly: boolean;
-  /** Where the account id under authorization comes from. */
-  readonly accountFrom: AccountReadAccountSource;
+	/** Stable, versioned capability id. Also keys the terminal feature event. */
+	readonly id: string;
+	/** One-line human/agent description published through discovery. */
+	readonly summary: string;
+	/** Request schema. Parsed before authorization; never trusted raw. */
+	readonly input: TInput;
+	/** Response schema. Validated after the handler, before the response. */
+	readonly output: TOutput;
+	/** Delegable scope a non-owner principal must hold. */
+	readonly requiredScope: typeof ACCOUNT_READ_SCOPE;
+	/** Published HTTP method. */
+	readonly method: AccountReadMethod;
+	/** Published HTTP path. */
+	readonly path: string;
+	/**
+	 * `true` when the whole operation can run in a `REPEATABLE READ READ ONLY`
+	 * transaction. The executor sets that isolation level as the first statement
+	 * after the tenant context, which makes writes impossible at the DB level.
+	 */
+	readonly readOnly: boolean;
+	/** Where the account id under authorization comes from. */
+	readonly accountFrom: AccountReadAccountSource;
 };
 
 /**
@@ -112,39 +113,39 @@ export type AccountReadOperation<
  * exhaustively checked). Pure — it only returns its argument.
  */
 export function defineAccountReadOperation<
-  const TOperation extends AccountReadOperation,
+	const TOperation extends AccountReadOperation,
 >(operation: TOperation): TOperation {
-  return operation;
+	return operation;
 }
 
 export const polyAccountReadCopyTradePnlOperation = defineAccountReadOperation({
-  ...polyResearchCopyTradePnlOperation,
-  requiredScope: ACCOUNT_READ_SCOPE,
-  method: "GET",
-  path: "/api/v1/poly/research/copy-trade-pnl",
-  readOnly: true,
-  accountFrom: "input",
+	...polyResearchCopyTradePnlOperation,
+	requiredScope: ACCOUNT_READ_SCOPE,
+	method: "GET",
+	path: "/api/v1/poly/research/copy-trade-pnl",
+	readOnly: true,
+	accountFrom: "input",
 });
 
 export const polyAccountReadCopyTradeInvestigationOperation =
-  defineAccountReadOperation({
-    ...polyResearchCopyTradeInvestigationOperation,
-    requiredScope: ACCOUNT_READ_SCOPE,
-    method: "GET",
-    path: "/api/v1/poly/research/copy-trade-investigation",
-    readOnly: true,
-    accountFrom: "input",
-  });
+	defineAccountReadOperation({
+		...polyResearchCopyTradeInvestigationOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/research/copy-trade-investigation",
+		readOnly: true,
+		accountFrom: "input",
+	});
 
 export const polyAccountReadCopyTradeInvestigationEvidenceOperation =
-  defineAccountReadOperation({
-    ...polyResearchCopyTradeInvestigationEvidenceOperation,
-    requiredScope: ACCOUNT_READ_SCOPE,
-    method: "GET",
-    path: "/api/v1/poly/research/copy-trade-investigation/evidence",
-    readOnly: true,
-    accountFrom: "input",
-  });
+	defineAccountReadOperation({
+		...polyResearchCopyTradeInvestigationEvidenceOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/research/copy-trade-investigation/evidence",
+		readOnly: true,
+		accountFrom: "input",
+	});
 
 /**
  * Copy-trade setup for the calling principal's own account (task.1791070959).
@@ -158,12 +159,12 @@ export const polyAccountReadCopyTradeInvestigationEvidenceOperation =
  * failure mode unreachable, and no GET on this plane can create an account.
  */
 export const polyAccountReadCopySetupOperation = defineAccountReadOperation({
-  ...polyAccountCopySetupOperation,
-  requiredScope: ACCOUNT_READ_SCOPE,
-  method: "GET",
-  path: "/api/v1/poly/account/copy-setup",
-  readOnly: true,
-  accountFrom: "input",
+	...polyAccountCopySetupOperation,
+	requiredScope: ACCOUNT_READ_SCOPE,
+	method: "GET",
+	path: "/api/v1/poly/account/copy-setup",
+	readOnly: true,
+	accountFrom: "input",
 });
 
 /**
@@ -172,12 +173,12 @@ export const polyAccountReadCopySetupOperation = defineAccountReadOperation({
  * only its empty input, path, and principal-derived account differ.
  */
 export const polyAccountReadCopySetupOwnerOperation =
-  defineAccountReadOperation({
-    ...polyAccountReadCopySetupOperation,
-    input: PolyAccountCopySetupOwnerQuerySchema,
-    path: "/api/v1/poly/copy-trade/targets",
-    accountFrom: "principal",
-  });
+	defineAccountReadOperation({
+		...polyAccountReadCopySetupOperation,
+		input: PolyAccountCopySetupOwnerQuerySchema,
+		path: "/api/v1/poly/copy-trade/targets",
+		accountFrom: "principal",
+	});
 
 /**
  * Account-wide, cross-market mirror-attempt tape (task.1791070959). Spine is
@@ -185,23 +186,23 @@ export const polyAccountReadCopySetupOwnerOperation =
  * activity — are visible for the first time.
  */
 export const polyAccountReadRecentAttemptsOperation =
-  defineAccountReadOperation({
-    ...polyAccountRecentAttemptsOperation,
-    requiredScope: ACCOUNT_READ_SCOPE,
-    method: "GET",
-    path: "/api/v1/poly/account/recent-attempts",
-    readOnly: true,
-    accountFrom: "input",
-  });
+	defineAccountReadOperation({
+		...polyAccountRecentAttemptsOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/recent-attempts",
+		readOnly: true,
+		accountFrom: "input",
+	});
 
 /** Owner-session transport for the same canonical attempt tape. */
 export const polyAccountReadRecentAttemptsOwnerOperation =
-  defineAccountReadOperation({
-    ...polyAccountReadRecentAttemptsOperation,
-    input: PolyAccountRecentAttemptsOwnerQuerySchema,
-    path: "/api/v1/poly/copy-trade/attempts",
-    accountFrom: "principal",
-  });
+	defineAccountReadOperation({
+		...polyAccountReadRecentAttemptsOperation,
+		input: PolyAccountRecentAttemptsOwnerQuerySchema,
+		path: "/api/v1/poly/copy-trade/attempts",
+		accountFrom: "principal",
+	});
 
 /**
  * The legacy mirror-orders list, inverted into a plane client (task.1791070959).
@@ -232,28 +233,28 @@ export const polyAccountReadRecentAttemptsOwnerOperation =
  * because its spine is the decisions table rather than the fills ledger.
  */
 export const polyAccountReadCopyTradeOrdersOperation =
-  defineAccountReadOperation({
-    ...polyCopyTradeOrdersOperation,
-    summary:
-      "Recent mirror order-ledger rows for the calling principal's own account",
-    /**
-     * COMPOSED, not mutated. The frozen contract declares `limit: z.number()`,
-     * and the old hand-written route coerced it with `Number(limitRaw)` before
-     * parsing. The plane's REST transport hands the descriptor raw query-string
-     * values, so a bare `z.number()` would reject every `?limit=10` as a 400.
-     * `.extend()` produces a coercing variant of the SAME shape — the inferred
-     * TypeScript type is unchanged — while the frozen literal is untouched, per
-     * COMPOSE_NEVER_MUTATE.
-     */
-    input: polyCopyTradeOrdersOperation.input.extend({
-      limit: z.coerce.number().int().positive().max(200).optional(),
-    }),
-    requiredScope: ACCOUNT_READ_SCOPE,
-    method: "GET",
-    path: "/api/v1/poly/copy-trade/orders",
-    readOnly: true,
-    accountFrom: "principal",
-  });
+	defineAccountReadOperation({
+		...polyCopyTradeOrdersOperation,
+		summary:
+			"Recent mirror order-ledger rows for the calling principal's own account",
+		/**
+		 * COMPOSED, not mutated. The frozen contract declares `limit: z.number()`,
+		 * and the old hand-written route coerced it with `Number(limitRaw)` before
+		 * parsing. The plane's REST transport hands the descriptor raw query-string
+		 * values, so a bare `z.number()` would reject every `?limit=10` as a 400.
+		 * `.extend()` produces a coercing variant of the SAME shape — the inferred
+		 * TypeScript type is unchanged — while the frozen literal is untouched, per
+		 * COMPOSE_NEVER_MUTATE.
+		 */
+		input: polyCopyTradeOrdersOperation.input.extend({
+			limit: z.coerce.number().int().positive().max(200).optional(),
+		}),
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/copy-trade/orders",
+		readOnly: true,
+		accountFrom: "principal",
+	});
 
 /**
  * The portfolio snapshot — the delegable agent transport (task.1791070962).
@@ -284,14 +285,14 @@ export const polyAccountReadCopyTradeOrdersOperation =
  * principal naming an account that does not exist.
  */
 export const polyAccountReadPortfolioSnapshotOperation =
-  defineAccountReadOperation({
-    ...polyAccountPortfolioSnapshotOperation,
-    requiredScope: ACCOUNT_READ_SCOPE,
-    method: "GET",
-    path: "/api/v1/poly/account/portfolio-snapshot",
-    readOnly: true,
-    accountFrom: "input",
-  });
+	defineAccountReadOperation({
+		...polyAccountPortfolioSnapshotOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/portfolio-snapshot",
+		readOnly: true,
+		accountFrom: "input",
+	});
 
 /**
  * The SAME capability over the owner-session transport: identical `id`,
@@ -310,54 +311,54 @@ export const polyAccountReadPortfolioSnapshotOperation =
  * principals are served by the catalog entry above.
  */
 export const polyAccountReadPortfolioSnapshotOwnerOperation =
-  defineAccountReadOperation({
-    ...polyAccountReadPortfolioSnapshotOperation,
-    input: PolyAccountPortfolioSnapshotOwnerQuerySchema,
-    path: "/api/v1/poly/wallet/dashboard",
-    accountFrom: "principal",
-  });
+	defineAccountReadOperation({
+		...polyAccountReadPortfolioSnapshotOperation,
+		input: PolyAccountPortfolioSnapshotOwnerQuerySchema,
+		path: "/api/v1/poly/wallet/dashboard",
+		accountFrom: "principal",
+	});
 
 /** Delegable saved-facts view of every active copy-target portfolio. */
 export const polyAccountReadTargetPositionsOperation =
-  defineAccountReadOperation({
-    ...polyAccountTargetPositionsOperation,
-    requiredScope: ACCOUNT_READ_SCOPE,
-    method: "GET",
-    path: "/api/v1/poly/account/target-positions",
-    readOnly: true,
-    accountFrom: "input",
-  });
+	defineAccountReadOperation({
+		...polyAccountTargetPositionsOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/target-positions",
+		readOnly: true,
+		accountFrom: "input",
+	});
 
 /** Owner-session transport for the identical capability and output contract. */
 export const polyAccountReadTargetPositionsOwnerOperation =
-  defineAccountReadOperation({
-    ...polyAccountReadTargetPositionsOperation,
-    input: PolyAccountTargetPositionsOwnerQuerySchema,
-    path: "/api/v1/poly/research/target-positions",
-    accountFrom: "principal",
-  });
+	defineAccountReadOperation({
+		...polyAccountReadTargetPositionsOperation,
+		input: PolyAccountTargetPositionsOwnerQuerySchema,
+		path: "/api/v1/poly/research/target-positions",
+		accountFrom: "principal",
+	});
 
 /**
  * Saved market-delta rows and their SQL aggregates (story.5031 S3). The delegable agent
  * transport; the KPI calculator `poly.market-delta@2` is a client of it as `node-ai`.
  */
 export const polyAccountReadMarketDeltasOperation = defineAccountReadOperation({
-  ...polyAccountMarketDeltasOperation,
-  requiredScope: ACCOUNT_READ_SCOPE,
-  method: "GET",
-  path: "/api/v1/poly/account/market-deltas",
-  readOnly: true,
-  accountFrom: "input",
+	...polyAccountMarketDeltasOperation,
+	requiredScope: ACCOUNT_READ_SCOPE,
+	method: "GET",
+	path: "/api/v1/poly/account/market-deltas",
+	readOnly: true,
+	accountFrom: "input",
 });
 
 /** Owner-session transport for the identical capability and output contract. */
 export const polyAccountReadMarketDeltasOwnerOperation =
-  defineAccountReadOperation({
-    ...polyAccountReadMarketDeltasOperation,
-    input: PolyAccountMarketDeltasOwnerQuerySchema,
-    path: "/api/v1/poly/wallet/market-deltas",
-    accountFrom: "principal",
-  });
+	defineAccountReadOperation({
+		...polyAccountReadMarketDeltasOperation,
+		input: PolyAccountMarketDeltasOwnerQuerySchema,
+		path: "/api/v1/poly/wallet/market-deltas",
+		accountFrom: "principal",
+	});
 
 export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 	id: "poly.account.algorithms.v1",
@@ -365,7 +366,7 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 	input: z.object({ billing_account_id: z.string().min(1).max(128) }),
 	output: z.object({
 		billing_account_id: z.string(),
-        environment: z.string(),
+		environment: z.string(),
 		algorithms: z.array(
 			z.object({
 				assignmentId: z.string(),
@@ -379,15 +380,25 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 					.enum(["accepted", "confirming", "confirmed", "unavailable"])
 					.nullable(),
 				stopObservedAt: z.string().nullable(),
-				observation: z.object({
-					observedRevision: z.number().int().nullable(),
-					leaderEpoch: z.number().int().nullable(),
-					buildSha: z.string().nullable(),
-					status: z.string().nullable(),
-					observedAt: z.string().nullable(),
-					freshUntil: z.string().nullable(),
-					availabilityReason: z.enum(["missing", "revision_mismatch", "future_timestamp", "stale", "unconfirmed"]).nullable(),
-				}).nullable(),
+				observation: z
+					.object({
+						observedRevision: z.number().int().nullable(),
+						leaderEpoch: z.number().int().nullable(),
+						buildSha: z.string().nullable(),
+						status: z.string().nullable(),
+						observedAt: z.string().nullable(),
+						freshUntil: z.string().nullable(),
+						availabilityReason: z
+							.enum([
+								"missing",
+								"revision_mismatch",
+								"future_timestamp",
+								"stale",
+								"unconfirmed",
+							])
+							.nullable(),
+					})
+					.nullable(),
 			}),
 		),
 		complete: z.boolean(),
@@ -404,6 +415,21 @@ export const polyAccountReadAlgorithmsOwnerOperation =
 		...polyAccountReadAlgorithmsOperation,
 		input: z.object({}),
 		accountFrom: "principal",
+	});
+
+export type PolyAccountAlgorithmsResponse = z.infer<
+	typeof polyAccountReadAlgorithmsOperation.output
+>;
+
+/** Saved-facts live market-maker ledger snapshot (`story.5043` Task B). */
+export const polyAccountReadMakerLedgerSnapshotOperation =
+	defineAccountReadOperation({
+		...polyAccountMakerLedgerSnapshotOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/maker-ledger-snapshot",
+		readOnly: true,
+		accountFrom: "input",
 	});
 
 /**
@@ -427,20 +453,21 @@ export const polyAccountReadAlgorithmNetPnlOperation =
  * every surface is a type error rather than a silent gap.
  */
 export const POLY_ACCOUNT_READ_OPERATIONS = [
-  polyAccountReadCopyTradePnlOperation,
-  polyAccountReadCopyTradeInvestigationOperation,
-  polyAccountReadCopyTradeInvestigationEvidenceOperation,
-  polyAccountReadCopySetupOperation,
-  polyAccountReadRecentAttemptsOperation,
-  polyAccountReadCopyTradeOrdersOperation,
-  polyAccountReadPortfolioSnapshotOperation,
-  polyAccountReadTargetPositionsOperation,
-  polyAccountReadMarketDeltasOperation,
+	polyAccountReadCopyTradePnlOperation,
+	polyAccountReadCopyTradeInvestigationOperation,
+	polyAccountReadCopyTradeInvestigationEvidenceOperation,
+	polyAccountReadCopySetupOperation,
+	polyAccountReadRecentAttemptsOperation,
+	polyAccountReadCopyTradeOrdersOperation,
+	polyAccountReadPortfolioSnapshotOperation,
+	polyAccountReadTargetPositionsOperation,
+	polyAccountReadMarketDeltasOperation,
 	polyAccountReadAlgorithmsOperation,
-  polyAccountReadAlgorithmNetPnlOperation,
+	polyAccountReadAlgorithmNetPnlOperation,
+	polyAccountReadMakerLedgerSnapshotOperation,
 ] as const;
 
 export type PolyAccountReadOperation =
-  (typeof POLY_ACCOUNT_READ_OPERATIONS)[number];
+	(typeof POLY_ACCOUNT_READ_OPERATIONS)[number];
 
 export type PolyAccountReadOperationId = PolyAccountReadOperation["id"];

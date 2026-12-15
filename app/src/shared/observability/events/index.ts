@@ -223,6 +223,12 @@ export const EVENT_NAMES = {
 	// (`frame_to_ack_ms`), with the queue, decision, venue and ledger split. The cancel-latency read
 	// (`features/trading/cancel-latency.ts`, `scripts/quant/cancel-latency-read.ts`) takes its p95.
 	POLY_QUOTE_SESSION_CANCEL_TIMING: "poly.quote_session.cancel_timing",
+	// task.1791071099 (story.5043 Task B): saved-facts capability terminal event and
+	// scheduled 1-2h production maker quant/health review loop outputs.
+	POLY_ACCOUNT_MAKER_LEDGER_SNAPSHOT_COMPLETE:
+		"feature.poly_account.maker_ledger_snapshot.complete",
+	POLY_MAKER_QUANT_REPORT: "poly.maker_quant.report",
+	POLY_MAKER_QUANT_BREACH: "poly.maker_quant.breach",
 	// task.1791071087 (maker-ledger-lane decision 0): one line per maker ledger operation — `op`,
 	// `outcome`, `ledger_ms`, and per pool `<pool>_db_wall_ms` / `<pool>_db_wait_ms` /
 	// `<pool>_db_exec_ms` (pool = app | trading | service), so a before/after read names the

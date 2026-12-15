@@ -217,6 +217,7 @@ import type { RedeemPipelineHandles } from "@/bootstrap/redeem-pipeline";
 import { runAttribution } from "@/bootstrap/run-attribution";
 import {
 	startGovernanceSyncOnBoot,
+	startMakerQuantReviewSyncOnBoot,
 	startMetricsSyncOnBoot,
 } from "@/bootstrap/startup-reconcile";
 import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
@@ -682,6 +683,7 @@ export function getContainer(): Container {
 		const container = createContainer();
 		startGovernanceSyncOnBoot(container.log);
 		if (container.goalMetrics) startMetricsSyncOnBoot(container.log);
+		startMakerQuantReviewSyncOnBoot(container.log);
 		return container;
 	});
 }
@@ -2992,6 +2994,7 @@ function createContainer(): Container {
 					sourcesModule,
 					paperModule,
 					riskModule,
+					cancelTelemetryModule,
 				] = await Promise.all([
 					import("@/bootstrap/jobs/market-maker-quote.job"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -3001,8 +3004,17 @@ function createContainer(): Container {
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
 					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/algorithms/market-maker/runtime"),
 				]);
 				if (!current()) return;
+				const cancelAggregator =
+					cancelTelemetryModule.createMakerCancelTelemetryAggregator({
+						environment: deployEnvironment,
+						buildSha: revision,
+						store:
+							cancelTelemetryModule.createMakerQuantTelemetryStore(serviceDb),
+					});
+				_marketMakerQuoteStops.push(() => cancelAggregator.stop());
 				const bootLane = async (
 					control: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl,
 				): Promise<
@@ -3197,6 +3209,7 @@ function createContainer(): Container {
 										implementationRevision: revision,
 										plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
 										logger: providerLog,
+										cancelAggregator,
 									}),
 								),
 							logger: providerLog,

@@ -48,6 +48,17 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { parseUnits } from "viem";
 import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
+import {
+  acceptedReservation,
+  activeRestingPosition,
+  finalCancellationCost,
+  finalCancellationProven,
+  intendedReservation,
+  nonExecutionProven,
+  notPositionTerminal,
+  restingOrder,
+  unresolvedOrder,
+} from "@/shared/db/order-ledger-predicates";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
 import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-identity";
@@ -282,72 +293,7 @@ export function monotonicLedgerStatus(
     return observed;
   }
 
-const nonTerminalPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} NOT IN ('closed','redeemed','loser','dust','abandoned'))`;
-const activeRestingPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved','open','closing'))`;
-const notPositionTerminal = nonTerminalPositionLifecycle;
-const activeRestingPosition = sql`${activeRestingPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
-// One reservation amount for the planning read AND the advisory-locked insert.
-// Legacy status/error labels and local cancellation acknowledgements are not
-// evidence that a request never executed. Only authenticated proof releases it.
-const intendedReservation = sql`CASE
-  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric > 0
-    THEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric
-  ELSE ('invalid_intent_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
-const acceptedReservation = sql`CASE
-  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric >= 0
-    THEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric
-  ELSE ('invalid_fill_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
-const nonExecutionProven = sql`(
-  ${polyCopyTradeFills.orderId} IS NULL AND ${acceptedReservation} = 0
-  AND COALESCE(${polyCopyTradeFills.shares}, 0) <= 0
-  AND ${polyCopyTradeFills.status} IN ('pending','error','canceled')
-  AND ${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source'
-    IN ('executor_authorize_denied','pre_dispatch_retirement','venue_explicit_rejection')
-  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'observed_at', '') IS NOT NULL
-  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'reason', '') IS NOT NULL
-)`;
-const finalCancellationCost = sql`CASE
-  WHEN ${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-    THEN (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric
-  ELSE NULL END`;
-const finalCancellationProven = sql`(
-  ${polyCopyTradeFills.orderId} IS NOT NULL
-  AND ((${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_get_order'
-      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'
-        IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt'))
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_trade_history'
-      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero')
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_cancel'
-      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'))
-  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'order_id' = ${polyCopyTradeFills.orderId}
-  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'status' = 'canceled'
-  AND (
-    (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'explicit_zero_size_matched'
-      AND ${finalCancellationCost} = 0)
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero'
-      AND ${finalCancellationCost} = 0)
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_associated_trades'
-      AND ${finalCancellationCost} > 0)
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'
-      AND ${polyCopyTradeFills.mode} = 'paper')
-  )
-  AND NULLIF(${polyCopyTradeFills.attributes}->'final_order_observation'->>'observed_at', '') IS NOT NULL
-  AND ${finalCancellationCost} >= ${acceptedReservation}
-  AND (COALESCE(${polyCopyTradeFills.shares}, 0) <= 0 OR (${acceptedReservation} > 0
-    AND ${finalCancellationCost} > 0))
-)`;
-// These are order predicates: a holding close cannot settle an order.
-const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AND (
-  ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
-  OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
-)`;
-// story.5039: the dedup / cancel-target read. Only an order that can still rest on the
-// book (pending, open, partial) blocks a placement or receives a cancel. `error` rows
-// and canceled rows without a proven final cancellation stay RESERVED (reservedIntentUsdc,
-// unresolvedOrder) and reconciled, but never read as resting: a rejected placement with no
-// order id would otherwise skip its token as already_resting forever, and a canceled row
-// would be re-cancelled every tick.
-const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
+// Predicates (`nonExecutionProven`, `unresolvedOrder`, `restingOrder`, etc.) live in `@/shared/db/order-ledger-predicates`.
 const reservedIntentUsdc = sql<string>`CASE
   WHEN ${nonExecutionProven} THEN 0
   WHEN ${unresolvedOrder} THEN GREATEST(${intendedReservation}, ${acceptedReservation})

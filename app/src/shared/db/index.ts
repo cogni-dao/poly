@@ -14,4 +14,5 @@
  * @public
  */
 
+export * from "./order-ledger-predicates";
 export * from "./schema";

@@ -80,6 +80,40 @@ export function resolveMarketMakerEntryConfig(
 		return null;
 	return resolved;
 }
+export interface MakerCancelTelemetrySink {
+	record(record: Record<string, unknown>): void;
+}
+
+/**
+ * Recursively wraps `LoggerPort` so `.child(...)` bindings (such as
+ * `implementation_revision` and `billing_account_id`) flow into the
+ * account-level cancel-telemetry sink on every `cancel_timing` event.
+ */
+export function wrapLoggerWithCancelTelemetry(
+	logger: LoggerPort,
+	sink: MakerCancelTelemetrySink,
+	bindings: Record<string, unknown> = {},
+): LoggerPort {
+	return {
+		debug: (obj, msg) => logger.debug(obj, msg),
+		info: (obj, msg) => {
+			logger.info(obj, msg);
+			try {
+				sink.record({ ...bindings, ...obj });
+			} catch {
+				// Telemetry never interrupts logging or quoting.
+			}
+		},
+		warn: (obj, msg) => logger.warn(obj, msg),
+		error: (obj, msg) => logger.error(obj, msg),
+		child: (childBindings) =>
+			wrapLoggerWithCancelTelemetry(logger.child(childBindings), sink, {
+				...bindings,
+				...childBindings,
+			}),
+	};
+}
+
 export interface MarketMakerQuoteJobDeps {
 	readonly initialBatch?: { allowsDispatch(): boolean };
 	readonly assignment: MarketMakerAssignment;
@@ -100,6 +134,7 @@ export interface MarketMakerQuoteJobDeps {
 	readonly implementationRevision: string;
 	readonly plannerDigest: string;
 	readonly logger: LoggerPort;
+	readonly cancelAggregator?: MakerCancelTelemetrySink;
 	readonly now?: () => number;
 }
 
@@ -129,6 +164,12 @@ export function startMarketMakerQuoteJob(
 				),
 		now,
 	});
+	const baseLogger = deps.cancelAggregator
+		? wrapLoggerWithCancelTelemetry(deps.logger, deps.cancelAggregator, {
+				billing_account_id: assignment.billingAccountId,
+				implementation_revision: deps.implementationRevision,
+			})
+		: deps.logger;
 	const session = startQuoteSession({
 		...(deps.initialBatch === undefined
 			? {}
@@ -150,7 +191,7 @@ export function startMarketMakerQuoteJob(
 		// task.1791071082 — every cancel the planner yields leaves on its frame.
 		frameCancels: runtime.frameCancels,
 		now,
-		logger: deps.logger.child({
+		logger: baseLogger.child({
 			algorithm_id: "poly.market-maker.two-sided",
 			assignment_id: assignment.assignmentId,
 			planner_digest: deps.plannerDigest,

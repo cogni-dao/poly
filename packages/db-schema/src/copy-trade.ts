@@ -30,7 +30,9 @@
 
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   check,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -864,3 +866,45 @@ export const polyAlgorithmCommands = pgTable(
 		}),
 	],
 );
+
+/**
+ * Data class: State (poly-database-expert rule 1).
+ * One row per `(billing_account_id, environment, algorithm_id)` holding the
+ * latest cancel-latency summary and sticky night markout-breach state for the
+ * production maker review loop (`story.5043`).
+ * Retention: overwritten in place by two disjoint `serviceDb` writers (never
+ * appended); bounded by active maker accounts (~tens of rows, ~1 KB/row), kept
+ * indefinitely as current state. SELECT RLS grants owner and `account:read`.
+ */
+export const polyMakerQuantTelemetry = pgTable(
+	"poly_maker_quant_telemetry",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		cancelBuildSha: text("cancel_build_sha"),
+		cancelSampleCount: integer("cancel_sample_count"),
+		cancelCensoredCount: integer("cancel_censored_count"),
+		cancelP50Ms: doublePrecision("cancel_p50_ms"),
+		cancelP95Ms: doublePrecision("cancel_p95_ms"),
+		cancelObservedAt: timestamp("cancel_observed_at", { withTimezone: true }),
+		markoutBreachNightStartMs: bigint("markout_breach_night_start_ms", {
+			mode: "number",
+		}),
+		markoutBreachBuildSha: text("markout_breach_build_sha"),
+		markoutBreachReason: text("markout_breach_reason"),
+		markoutBreachObservedAt: timestamp("markout_breach_observed_at", {
+			withTimezone: true,
+		}),
+	},
+	(t) => [
+		primaryKey({
+			columns: [t.billingAccountId, t.environment, t.algorithmId],
+		}),
+	],
+);
+
+export type PolyMakerQuantTelemetry =
+	typeof polyMakerQuantTelemetry.$inferSelect;
+export type NewPolyMakerQuantTelemetry =
+	typeof polyMakerQuantTelemetry.$inferInsert;
