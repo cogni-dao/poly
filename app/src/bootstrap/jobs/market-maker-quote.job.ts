@@ -29,7 +29,17 @@
 
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
-import type { MarketMakerSessionHandle } from "@/features/copy-trade/market-maker-lane/lane";
+import type { MarketMakerPlannerConfig } from "@cogni/poly-node-contracts";
+import { MarketMakerConfigSchema } from "@/features/copy-trade/algorithm-registry";
+import {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	type MarketMakerConfig,
+} from "@/features/copy-trade/market-maker/plan";
+import {
+	type MarketMakerMarketSelector,
+	type MarketMakerSessionHandle,
+	marketMakerSlateSize,
+} from "@/features/copy-trade/market-maker-lane/lane";
 import {
 	createMarketMakerRuntime,
 	type MarketMakerAssignment,
@@ -42,7 +52,37 @@ import {
 } from "@/features/trading";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
+/** Resolve entry defaults from the account control policy and validate venue bounds. */
+export function resolveMarketMakerEntryConfig(
+	policyConfig: MarketMakerPlannerConfig,
+	market: MarketMakerMarketSelector,
+	maxMarkets: number | undefined,
+	venue: "live" | "paper",
+): MarketMakerConfig | null {
+	const observationDefault = marketMakerSlateSize(
+		maxMarkets ??
+			(market.kind === "ranked_universe" ? market.liveSlots : undefined),
+		venue,
+	);
+	const resolved: MarketMakerConfig = {
+		...DEFAULT_MARKET_MAKER_CONFIG,
+		...policyConfig,
+		observationSlots: policyConfig.observationSlots ?? observationDefault,
+		lookaheadMs:
+			policyConfig.lookaheadMs ?? DEFAULT_MARKET_MAKER_CONFIG.lookaheadMs,
+		firstEntryWindowMs:
+			policyConfig.firstEntryWindowMs ??
+			DEFAULT_MARKET_MAKER_CONFIG.firstEntryWindowMs,
+	};
+	if (
+		!MarketMakerConfigSchema.safeParse(resolved).success ||
+		resolved.observationSlots > (venue === "live" ? 20 : 50)
+	)
+		return null;
+	return resolved;
+}
 export interface MarketMakerQuoteJobDeps {
+	readonly initialBatch?: { allowsDispatch(): boolean };
 	readonly assignment: MarketMakerAssignment;
 	readonly facts: MarketMakerFactsFeed;
 	readonly ledger: OrderLedger;
@@ -86,6 +126,9 @@ export function startMarketMakerQuoteJob(
 		now,
 	});
 	const session = startQuoteSession({
+		...(deps.initialBatch === undefined
+			? {}
+			: { initialBatch: deps.initialBatch }),
 		sessionId: randomUUID(),
 		tenant,
 		targetId,

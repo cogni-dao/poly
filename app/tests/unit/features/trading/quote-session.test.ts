@@ -81,6 +81,9 @@ function decision(
 
 function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
+	initialBatch?: { allowsDispatch(): boolean };
+	placeFailureToken?: string;
+	beforeDispatch?: (token: string) => void;
 	openRows?: OpenOrderRow[];
 	failCancel?: Set<string>;
 	/** Venue cancel answer per order id; default `canceled`. */
@@ -234,7 +237,22 @@ function harness(options: {
 		},
 	} as unknown as OrderLedger;
 	const venue = {
-		placeOrder: async (intent: OrderIntent): Promise<OrderReceipt> => {
+		placeOrder: async (
+			intent: OrderIntent,
+			fence?: () => boolean,
+		): Promise<OrderReceipt> => {
+			const token = String(intent.attributes?.token_id);
+			options.beforeDispatch?.(token);
+			if (options.placeFailureToken === token)
+				throw new Error("network uncertainty");
+			if (fence && !fence()) {
+				const error = Object.assign(new Error("fenced"), {
+					name: "PolyTradeExecutorError",
+					code: "not_authorized",
+					reason: "dispatch_fence",
+				});
+				throw error;
+			}
 			placed += 1;
 			clock += delays.venue;
 			intents.push(intent);
@@ -285,6 +303,7 @@ function harness(options: {
 		tokenIds: [A, B],
 		ledger,
 		venue,
+		...(options.initialBatch ? { initialBatch: options.initialBatch } : {}),
 		decide: async (input) => {
 			clock += delays.decide;
 			options.hooks?.decide?.();
@@ -318,6 +337,96 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	it("permits both initial legs and ordinary quoting after acceptance", async () => {
+		let checks = 0;
+		let replace = false;
+		const h = harness({
+			initialBatch: {
+				allowsDispatch: () => {
+					checks += 1;
+					return true;
+				},
+			},
+			decide: () =>
+				replace
+					? decision({
+							signature: "replacement",
+							orders: [quote(A, 0.48)],
+							cancellations: [
+								{ orderId: "ord-1", tokenId: A, reason: "replace" },
+							],
+						})
+					: decision({
+							signature: "first",
+							orders: [quote(A, 0.47), quote(B, 0.52)],
+						}),
+		});
+		await h.session.idle();
+		expect(h.intents).toHaveLength(2);
+		expect(checks).toBe(3);
+		replace = true;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.intents).toHaveLength(3);
+		expect(checks).toBe(3);
+		expect(h.session.state()).toBe("resting");
+	});
+
+	it("keeps the first batch fence on both legs after one is accepted", async () => {
+		let allowed = true;
+		const h = harness({
+			initialBatch: { allowsDispatch: () => allowed },
+			beforeDispatch: (token) => {
+				if (token === B) allowed = false;
+			},
+			decide: () =>
+				decision({
+					signature: "first",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+		});
+		await h.session.idle();
+		expect(h.intents.map((intent) => intent.attributes?.token_id)).toEqual([A]);
+		expect(h.session.state()).toBe("resting");
+	});
+
+	it("blocks further placements when an initial leg has an uncertain outcome", async () => {
+		const h = harness({
+			initialBatch: { allowsDispatch: () => true },
+			placeFailureToken: B,
+			decide: () =>
+				decision({
+					signature: "first",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+		});
+		await h.session.idle();
+		expect(h.session.state()).toBe("blocked");
+		h.tick(10_000);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.intents).toHaveLength(1);
+		expect(h.session.state()).toBe("blocked");
+	});
+
+	it("stops after the first batch is refused at dispatch and never retries", async () => {
+		let checks = 0;
+		const h = harness({
+			initialBatch: { allowsDispatch: () => ++checks === 1 },
+			decide: () =>
+				decision({
+					signature: "first",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+		});
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+		expect(h.session.state()).toBe("stopped");
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+	});
+
 	it("cancels first, writes the changed decision alongside, and replaces after both", async () => {
 		const plans = [
 			decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),

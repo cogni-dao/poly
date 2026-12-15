@@ -61,7 +61,11 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 
-import type { MarketMakerConfig } from "@/features/copy-trade/market-maker/plan";
+import {
+	type MarketMakerConfig,
+	tickScale,
+	toTicks,
+} from "@/features/copy-trade/market-maker/plan";
 import {
 	MARKET_RANKER_CONFIG,
 	type MarketRankResult,
@@ -176,7 +180,11 @@ export interface MarketMakerLaneDeps {
 	readonly startJob: (
 		assignment: MarketMakerAssignment,
 		facts: MarketMakerFactsFeedHandle,
+		initialBatch: { allowsDispatch(): boolean },
 	) => MarketMakerSessionHandle;
+	/** Captures the admitted leader/control revision at the transition. */
+	readonly captureExecution?: () => (() => boolean) | null;
+	readonly monotonicNow?: () => number;
 	/**
 	 * One risk reading (task.1791071078). Required when the lane has `risk`
 	 * limits: without it such a lane admits nothing.
@@ -284,6 +292,7 @@ export function planMarketMakerSlate(input: {
 interface SlateSession {
 	readonly job: MarketMakerSessionHandle;
 	readonly facts: MarketMakerFactsFeedHandle;
+	stopPromise?: Promise<void>;
 	/** Consecutive ticks that saw this market over. */
 	overChecks: number;
 }
@@ -297,6 +306,7 @@ interface SlateSession {
  * owned order.
  */
 export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
+	setExecution(enabled: boolean): Promise<void>;
 	stop(): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
@@ -316,6 +326,30 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		billing_account_id: deps.lane.billingAccountId,
 	});
 	let stopped = false;
+	let executionEnabled = false;
+	let riskClear = false;
+	let scanEpoch = 0;
+	const monotonicNow = deps.monotonicNow ?? (() => performance.now());
+	const prepared = new Map<
+		string,
+		{
+			assignment: MarketMakerAssignment;
+			facts: MarketMakerFactsFeedHandle;
+			unsubscribe: () => void;
+			eventId: string;
+			eventSlug: string;
+			soccer: boolean;
+			startMs: number;
+			endMs: number;
+			ready: boolean;
+			lastReadMs: number | null;
+			lastSequence: number | null;
+			lastBookTimes: Map<string, number>;
+		}
+	>();
+	const spent = new Map<string, number>();
+	const MAX_SPENT = 100_000;
+	let retentionOverflowUntil = 0;
 	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
 	/** Running sessions by condition id; insertion order is admission order. */
 	const sessions = new Map<string, SlateSession>();
@@ -323,12 +357,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const finishing = new Set<Promise<void>>();
 	/** Conditions whose game this lane already quoted to the final. */
 	const finished = new Set<string>();
-	/** When each refused market last got its `slate_full` line. */
-	const refusedAtMs = new Map<string, number>();
-	/** When each market that failed to start last got its line. */
-	const skippedAtMs = new Map<string, number>();
 	/** When the live market list last failed with a logged line. */
 	const listFailedAtMs = new Map<string, number>();
+	const skippedAtMs = new Map<string, number>();
 	/** The current halt, if any, and the night it began in. */
 	let halt: {
 		reason: MarketMakerHaltReason;
@@ -345,12 +376,309 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
+	function stopSession(session: SlateSession): Promise<void> {
+		session.stopPromise ??= Promise.resolve().then(() => session.job.stop());
+		return session.stopPromise;
+	}
+
+	function discard(conditionId: string) {
+		const candidate = prepared.get(conditionId);
+		if (!candidate) return;
+		prepared.delete(conditionId);
+		candidate.unsubscribe();
+		candidate.facts.stop();
+	}
+
+	function factsReady(
+		assignment: MarketMakerAssignment,
+		feed: MarketMakerFactsFeedHandle,
+		at: number,
+	): boolean {
+		const facts = feed.current();
+		if (
+			!facts ||
+			facts.conditionId !== assignment.conditionId ||
+			facts.tokens.length !== 2 ||
+			facts.tokens[0]?.metadata?.tickSize !==
+				facts.tokens[1]?.metadata?.tickSize
+		)
+			return false;
+		return facts.tokens.every((token, index) => {
+			const book = token.book,
+				meta = token.metadata,
+				expected = assignment.tokens[index];
+			const scale = meta ? tickScale(meta.tickSize) : null;
+			return (
+				!!book &&
+				!!meta &&
+				scale !== null &&
+				token.tokenId === expected?.tokenId &&
+				token.outcome === expected.outcome &&
+				meta.acceptingOrders &&
+				Number.isFinite(meta.minOrderShares) &&
+				meta.minOrderShares > 0 &&
+				at >= book.observedAtMs &&
+				at - book.observedAtMs <= 5_000 &&
+				at >= meta.observedAtMs &&
+				at - meta.observedAtMs <= 600_000 &&
+				book.bestBid !== null &&
+				book.bestAsk !== null &&
+				book.bestBidShares !== null &&
+				Number.isFinite(book.bestBidShares) &&
+				book.bestBidShares > 0 &&
+				book.bestAskShares !== null &&
+				Number.isFinite(book.bestAskShares) &&
+				book.bestAskShares > 0 &&
+				Number.isFinite(book.bestBid) &&
+				Number.isFinite(book.bestAsk) &&
+				toTicks(book.bestBid, scale) !== null &&
+				toTicks(book.bestAsk, scale) !== null &&
+				book.bestBid > 0 &&
+				book.bestAsk < 1 &&
+				book.bestBid < book.bestAsk
+			);
+		});
+	}
+
+	function observe(conditionId: string) {
+		const candidate = prepared.get(conditionId);
+		if (!candidate || !live()) return;
+		const read = candidate.facts.gameObservation?.();
+		if (
+			!read ||
+			(read.sequence === undefined
+				? read.observedAtMs === candidate.lastReadMs
+				: read.sequence === candidate.lastSequence)
+		)
+			return;
+		const previous = candidate.lastReadMs;
+		candidate.lastReadMs = read.observedAtMs;
+		candidate.lastSequence = read.sequence ?? null;
+		const market = read.market;
+		const same =
+			market &&
+			market.conditionId === conditionId &&
+			market.eventId === candidate.eventId &&
+			market.eventSlug === candidate.eventSlug &&
+			Date.parse(market.state?.startedAt ?? "") === candidate.startMs &&
+			market.acceptingOrders === true &&
+			market.closed !== true &&
+			market.state?.ended !== true &&
+			JSON.stringify(market.tokens) ===
+				JSON.stringify(candidate.assignment.tokens);
+		const fresh = factsReady(
+			candidate.assignment,
+			candidate.facts,
+			read.observedAtMs,
+		);
+		if (
+			!same ||
+			!fresh ||
+			(previous !== null &&
+				(read.observedAtMs < previous ||
+					read.observedAtMs - previous >
+						(candidate.facts.gameGapLimitMs ?? 20_000)))
+		) {
+			if (candidate.ready)
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "entry_readiness_lost",
+						condition_id: conditionId,
+						event_id: candidate.eventId,
+						observed_at_ms: read.observedAtMs,
+					},
+					"maker entry readiness lost",
+				);
+			candidate.ready = false;
+			return;
+		}
+		const period = market.state?.period?.trim().toUpperCase();
+		if (candidate.soccer && period === "NS") {
+			if (read.observedAtMs < candidate.startMs && !candidate.ready) {
+				candidate.ready = true;
+				for (const token of candidate.facts.current()?.tokens ?? [])
+					if (token.book)
+						candidate.lastBookTimes.set(token.tokenId, token.book.observedAtMs);
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "entry_ready",
+						condition_id: conditionId,
+						event_id: candidate.eventId,
+						observed_at_ms: read.observedAtMs,
+					},
+					"maker pregame witness ready",
+				);
+			}
+			return;
+		}
+		if (
+			!candidate.soccer ||
+			period !== "1H" ||
+			market.state?.ended !== false ||
+			!candidate.ready
+		) {
+			candidate.ready = false;
+			return;
+		}
+		candidate.ready = false;
+		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
+			retentionOverflowUntil = Math.max(
+				retentionOverflowUntil,
+				candidate.endMs + LIVE_LOOKBACK_MS,
+				candidate.startMs + LIVE_LOOKBACK_MS,
+			);
+			discard(conditionId);
+			return;
+		}
+		spent.set(
+			conditionId,
+			Math.max(candidate.startMs, candidate.endMs) + LIVE_LOOKBACK_MS,
+		);
+		const control =
+			executionEnabled && riskClear && sessions.size < maxMarkets
+				? deps.captureExecution?.()
+				: null;
+		if (!control) {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_discarded",
+					condition_id: conditionId,
+					event_id: candidate.eventId,
+					reason: !executionEnabled
+						? "control_off"
+						: !riskClear
+							? "risk_unavailable"
+							: sessions.size >= maxMarkets
+								? "slate_full"
+								: "control_unavailable",
+					observed_at_ms: read.observedAtMs,
+				},
+				"maker entry opportunity discarded",
+			);
+			discard(conditionId);
+			return;
+		}
+		const expires = monotonicNow() + deps.lane.config.firstEntryWindowMs;
+		const admittedScan = scanEpoch;
+		let permissionValid = true;
+		const lastMetadataTimes = new Map(
+			(candidate.facts.current()?.tokens ?? []).flatMap((token) =>
+				token.metadata
+					? [[token.tokenId, token.metadata.observedAtMs] as const]
+					: [],
+			),
+		);
+		const initialBatch = {
+			allowsDispatch: () => {
+				const last = candidate.facts.gameObservation?.();
+				const current = last?.market;
+				const at = now();
+				if (last) {
+					const previous = candidate.lastReadMs;
+					const isNew =
+						last.sequence === undefined
+							? last.observedAtMs !== previous
+							: last.sequence !== candidate.lastSequence;
+					if (isNew) {
+						if (
+							(last.sequence !== undefined &&
+								candidate.lastSequence !== null &&
+								last.sequence < candidate.lastSequence) ||
+							(previous !== null &&
+								(last.observedAtMs < previous ||
+									last.observedAtMs - previous >
+										(candidate.facts.gameGapLimitMs ?? 20_000)))
+						)
+							permissionValid = false;
+						candidate.lastReadMs = last.observedAtMs;
+						candidate.lastSequence = last.sequence ?? null;
+					}
+				}
+				if (
+					[...candidate.lastBookTimes.values()].some(
+						(lastAt) => at - lastAt > 5_000,
+					) ||
+					[...lastMetadataTimes.values()].some(
+						(lastAt) => at - lastAt > 600_000,
+					)
+				)
+					permissionValid = false;
+				for (const token of candidate.facts.current()?.tokens ?? []) {
+					if (token.book)
+						candidate.lastBookTimes.set(token.tokenId, token.book.observedAtMs);
+					if (token.metadata)
+						lastMetadataTimes.set(token.tokenId, token.metadata.observedAtMs);
+				}
+				permissionValid =
+					permissionValid &&
+					live() &&
+					executionEnabled &&
+					riskClear &&
+					control() &&
+					scanEpoch === admittedScan &&
+					monotonicNow() < expires &&
+					!!last &&
+					at >= last.observedAtMs &&
+					at - last.observedAtMs <=
+						(candidate.facts.gameGapLimitMs ?? 20_000) &&
+					current?.conditionId === conditionId &&
+					current.eventId === candidate.eventId &&
+					current.eventSlug === candidate.eventSlug &&
+					Date.parse(current.state?.startedAt ?? "") === candidate.startMs &&
+					current.acceptingOrders === true &&
+					current.closed !== true &&
+					current.state?.period?.trim().toUpperCase() === "1H" &&
+					current.state.ended === false &&
+					JSON.stringify(current.tokens) ===
+						JSON.stringify(candidate.assignment.tokens) &&
+					factsReady(candidate.assignment, candidate.facts, at);
+				return permissionValid;
+			},
+		};
+		candidate.unsubscribe();
+		candidate.facts.subscribeGame?.(() => {
+			initialBatch.allowsDispatch();
+		});
+		candidate.facts.subscribeMetadata?.(() => {
+			initialBatch.allowsDispatch();
+		});
+		candidate.facts.subscribe(() => {
+			initialBatch.allowsDispatch();
+		});
+		prepared.delete(conditionId);
+		try {
+			const job = deps.startJob(
+				candidate.assignment,
+				candidate.facts,
+				initialBatch,
+			);
+			sessions.set(conditionId, { job, facts: candidate.facts, overChecks: 0 });
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_transition",
+					condition_id: conditionId,
+					event_id: candidate.eventId,
+					observed_at_ms: read.observedAtMs,
+					window_ms: deps.lane.config.firstEntryWindowMs,
+				},
+				"maker observed first live transition",
+			);
+		} catch {
+			candidate.facts.stop();
+		}
+	}
 
 	/**
 	 * The selector's live markets, in order; running and finished ones
 	 * included. The ranked selector also names held markets to release.
 	 */
 	async function liveConditionIds(): Promise<{
+		readonly candidates: readonly MarketMakerGameMarket[];
+		readonly complete: boolean;
 		readonly ids: readonly string[];
 		/** The planned live set (held plus admits); `ids` for other selectors. */
 		readonly planned: readonly string[];
@@ -362,7 +690,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}> {
 		const market = deps.lane.market;
 		if (market.kind === "condition") {
+			const time = now();
+			const read = await deps.listUniverse?.({
+				endDateMin: new Date(time - LIVE_LOOKBACK_MS),
+				endDateMax: new Date(time + deps.lane.config.lookaheadMs),
+			});
 			return {
+				candidates:
+					read?.markets.filter(
+						(candidate) => candidate.conditionId === market.conditionId,
+					) ?? [],
+				complete:
+					read !== undefined && Object.keys(read.truncatedByType).length === 0,
 				ids: [market.conditionId],
 				planned: [market.conditionId],
 				release: [],
@@ -371,7 +710,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const nowMs = now();
 		const window = {
 			endDateMin: new Date(nowMs - LIVE_LOOKBACK_MS),
-			endDateMax: new Date(nowMs),
+			endDateMax: new Date(nowMs + deps.lane.config.lookaheadMs),
 		};
 		if (market.kind === "ranked_universe") {
 			const read = deps.listUniverse
@@ -392,18 +731,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					strikes: rankStrikes.get(conditionId) ?? 0,
 				})),
 			});
-			rankStrikes.clear();
-			for (const kept of result.keep) {
-				rankStrikes.set(kept.conditionId, kept.strikes);
+			const complete =
+				deps.listUniverse !== undefined &&
+				Object.keys(read.truncatedByType).length === 0;
+			if (complete) {
+				rankStrikes.clear();
+				for (const kept of result.keep) {
+					rankStrikes.set(kept.conditionId, kept.strikes);
+				}
 			}
 			logRank(universe, result, market.paperSlots, read);
 			return {
+				candidates: read.markets,
+				complete,
 				ids: result.admit,
 				planned: result.live,
-				release: result.release,
+				release: complete ? result.release : [],
 			};
 		}
-		const games = await deps.listGameMarkets(window);
+		const read = deps.listUniverse ? await deps.listUniverse(window) : null;
+		const games = read?.markets ?? (await deps.listGameMarkets(window));
 		const live =
 			market.kind === "live_soccer_then_nba"
 				? listLiveCanaryMarkets(games, nowMs)
@@ -411,7 +758,235 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					? listLiveNbaMoneylinesAndTotals(games, nowMs)
 					: listLiveNbaMoneylines(games, nowMs);
 		const ids = live.map((game) => game.conditionId);
-		return { ids, planned: ids, release: [] };
+		return {
+			ids,
+			planned: ids,
+			release: [],
+			candidates: games,
+			complete: read !== null && Object.keys(read.truncatedByType).length === 0,
+		};
+	}
+
+	async function prepare(
+		markets: readonly MarketMakerGameMarket[],
+		complete: boolean,
+	): Promise<void> {
+		if (!complete) {
+			scanEpoch++;
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
+					phase: "entry_scan_incomplete",
+					prepared: prepared.size,
+				},
+				"maker entry scan incomplete",
+			);
+			for (const id of prepared.keys()) discard(id);
+			return;
+		}
+		const time = now();
+		for (const [key, loggedAt] of skippedAtMs)
+			if (time - loggedAt >= PER_MARKET_LOG_EVERY_MS) skippedAtMs.delete(key);
+		for (const [key, expiresAt] of spent)
+			if (time > expiresAt) spent.delete(key);
+		if (time <= retentionOverflowUntil) {
+			for (const id of prepared.keys()) discard(id);
+			return;
+		}
+		const byId = new Map(markets.map((m) => [m.conditionId, m]));
+		const eligible = markets.filter((m) => {
+			const start = Date.parse(m.state?.startedAt ?? "");
+			return (
+				m.state?.ended !== true &&
+				Number.isFinite(start) &&
+				start <= time + deps.lane.config.lookaheadMs &&
+				(start > time ||
+					(prepared.has(m.conditionId) && start >= time - LIVE_LOOKBACK_MS)) &&
+				!spent.has(m.conditionId)
+			);
+		});
+		// Reuse the live universe structural gates while projecting the pregame phase.
+		const projected = eligible.map((m) => ({
+			...m,
+			state: m.state && {
+				...m.state,
+				startedAt: new Date(time).toISOString(),
+				period: "1H",
+				ended: false,
+			},
+		}));
+		const universe = buildMarketMakerUniverse(projected, time);
+		const inputs = universe.eligible.map((m) => ({
+			...m,
+			startedAtMs: time,
+		}));
+		const rankedUniverse = rankMarkets({
+			markets: inputs,
+			nowMs: time,
+			liveSlots: deps.lane.config.observationSlots,
+			paperSlots: 0,
+			held: [],
+		}).ranked.map((m) => m.conditionId);
+		const specialized = eligible.map((m) => ({
+			...m,
+			state: m.state && { ...m.state, period: "1H", ended: false },
+		}));
+		const selectionTime = time + deps.lane.config.lookaheadMs;
+		const ranked =
+			selector.kind === "ranked_universe"
+				? rankedUniverse
+				: selector.kind === "live_soccer_then_nba"
+					? listLiveCanaryMarkets(specialized, selectionTime).map(
+							(m) => m.conditionId,
+						)
+					: selector.kind === "live_nba_moneyline_and_total"
+						? listLiveNbaMoneylinesAndTotals(specialized, selectionTime).map(
+								(m) => m.conditionId,
+							)
+						: selector.kind === "first_live_nba_moneyline"
+							? listLiveNbaMoneylines(specialized, selectionTime).map(
+									(m) => m.conditionId,
+								)
+							: rankedUniverse.filter((id) => id === selector.conditionId);
+		const rankIndex = new Map(
+			ranked.map((rankedId, index) => [rankedId, index]),
+		);
+		const selected = new Set<string>();
+		for (const id of ranked) {
+			if (
+				selected.size >= deps.lane.config.observationSlots - sessions.size ||
+				!live()
+			)
+				break;
+			if (sessions.has(id)) continue;
+			if (prepared.has(id)) {
+				selected.add(id);
+				continue;
+			}
+			const market = byId.get(id);
+			if (
+				!market?.eventId?.trim() ||
+				!market.eventSlug?.trim() ||
+				!market.state?.startedAt ||
+				!market.endDate ||
+				!Number.isFinite(Date.parse(market.endDate)) ||
+				Date.parse(market.state.startedAt) <= time
+			)
+				continue;
+			try {
+				const tokens = await deps.readConditionTokens(id);
+				if (
+					!live() ||
+					!tokens ||
+					tokens.length !== 2 ||
+					!tokens.every((t) => t.tokenId.trim() && t.outcome.trim()) ||
+					tokens[0]?.tokenId === tokens[1]?.tokenId
+				) {
+					if (!throttled(skippedAtMs, id))
+						log.info(
+							{
+								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+								phase: "market_skipped",
+								condition_id: id,
+								reason: "condition_tokens_unavailable",
+							},
+							"maker entry candidate skipped",
+						);
+					continue;
+				}
+				const capacity = deps.lane.config.observationSlots - sessions.size;
+				if (selected.size >= capacity) break;
+				if (prepared.size >= capacity) {
+					// Evict the lowest-ranked (or unranked) prepared candidate outside `selected`.
+					let victim: string | undefined;
+					let worstRank = -1;
+					for (const key of prepared.keys()) {
+						if (selected.has(key)) continue;
+						const keyRank = rankIndex.get(key) ?? Number.POSITIVE_INFINITY;
+						if (keyRank >= worstRank) {
+							worstRank = keyRank;
+							victim = key;
+						}
+					}
+					if (!victim) continue;
+					discard(victim);
+				}
+				const assignment = marketMakerAssignment(deps.lane, id, tokens);
+				const facts = deps.createFeed(assignment);
+				const candidate = {
+					assignment,
+					facts,
+					unsubscribe: () => {},
+					eventId: market.eventId,
+					eventSlug: market.eventSlug,
+					soccer: market.sportTag === "soccer",
+					startMs: Date.parse(market.state.startedAt),
+					endMs: Date.parse(market.endDate),
+					ready: false,
+					lastReadMs: null as number | null,
+					lastSequence: null as number | null,
+					lastBookTimes: new Map<string, number>(),
+				};
+				prepared.set(id, candidate);
+				const unsubGame = facts.subscribeGame?.(() => observe(id));
+				const unsubFacts = facts.subscribe(() => {
+					if (!unsubGame) {
+						observe(id);
+						return;
+					}
+					const at = now();
+					if (
+						[...candidate.lastBookTimes.values()].some(
+							(last) => at - last > 5_000,
+						) ||
+						!factsReady(assignment, facts, at)
+					)
+						candidate.ready = false;
+					for (const token of facts.current()?.tokens ?? [])
+						if (token.book)
+							candidate.lastBookTimes.set(
+								token.tokenId,
+								token.book.observedAtMs,
+							);
+				});
+				candidate.unsubscribe = () => {
+					unsubGame?.();
+					unsubFacts();
+				};
+				await facts.refresh();
+				if (!live()) {
+					discard(id);
+					return;
+				}
+				observe(id);
+				if (prepared.has(id)) selected.add(id);
+			} catch (error) {
+				discard(id);
+				if (!throttled(skippedAtMs, id))
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "market_skipped",
+							condition_id: id,
+							reason: errorName(error),
+						},
+						"maker entry candidate skipped",
+					);
+			}
+		}
+		for (const id of prepared.keys()) if (!selected.has(id)) discard(id);
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
+				phase: "entry_scan",
+				candidates: markets.length,
+				eligible: ranked.length,
+				prepared: prepared.size,
+				active_markets: sessions.size,
+				observation_slots: deps.lane.config.observationSlots,
+			},
+			"maker entry observation cohort selected",
+		);
 	}
 
 	/** One `poly.market_maker.rank` line per re-rank (task.1791071081). */
@@ -501,7 +1076,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		if (!session) return;
 		sessions.delete(verdict.conditionId);
 		rankStrikes.delete(verdict.conditionId);
-		const stopping = session.job.stop();
+		const stopping = stopSession(session);
 		const settled = stopping.catch(() => {});
 		finishing.add(settled);
 		try {
@@ -556,7 +1131,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		finished.add(conditionId);
 		sessions.delete(conditionId);
 		// A lane stop during the finish waits for these cancels too.
-		const stopping = session.job.stop();
+		const stopping = stopSession(session);
 		const settled = stopping.catch(() => {});
 		finishing.add(settled);
 		try {
@@ -587,54 +1162,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		);
 	}
 
-	/**
-	 * Start one session on a free slot. Resolves null once it runs (or once the
-	 * lane stopped), else the reason this market did not start.
-	 */
-	async function admit(conditionId: string): Promise<string | null> {
-		let facts: MarketMakerFactsFeedHandle | null = null;
-		try {
-			const tokens = await deps.readConditionTokens(conditionId);
-			if (!live()) return null;
-			if (tokens === null || tokens.length !== 2) {
-				return "condition_tokens_unavailable";
-			}
-			const assignment = marketMakerAssignment(deps.lane, conditionId, tokens);
-			facts = deps.createFeed(assignment);
-			await facts.refresh();
-			if (!live()) {
-				facts.stop();
-				return null;
-			}
-			const job = deps.startJob(assignment, facts);
-			sessions.set(conditionId, { job, facts, overChecks: 0 });
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_selected",
-					condition_id: conditionId,
-					token_ids: tokens.map((token) => token.tokenId),
-					outcomes: tokens.map((token) => token.outcome),
-					selector: deps.lane.market.kind,
-					active_markets: sessions.size,
-					max_markets: maxMarkets,
-				},
-				"market-maker market selected; quote session starting",
-			);
-			return null;
-		} catch (error) {
-			facts?.stop();
-			return errorName(error);
-		}
-	}
-
-	/** Forget keys that did not recur this tick, so a market that returns logs again. */
-	function prune(lastAtMs: Map<string, number>, seen: ReadonlySet<string>) {
-		for (const known of lastAtMs.keys()) {
-			if (!seen.has(known)) lastAtMs.delete(known);
-		}
-	}
-
 	/** True when `key` already logged within the window (default a minute); else stamps it. */
 	function throttled(
 		lastAtMs: Map<string, number>,
@@ -659,11 +1186,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		reason: MarketMakerHaltReason,
 		reading: MarketMakerRiskReading | null,
 	): Promise<void> {
+		riskClear = false;
 		const changed = halt?.reason !== reason;
 		halt = { reason, nightStartMs: reading?.nightStartMs ?? null };
 		const running = [...sessions.entries()];
 		sessions.clear();
-		const stops = running.map(([, session]) => session.job.stop());
+		const stops = running.map(([, session]) => stopSession(session));
 		const settled = Promise.allSettled(stops).then(() => {});
 		finishing.add(settled);
 		try {
@@ -790,115 +1318,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return true;
 	}
 
-	/** Fill free slots from the live markets in order; refuse the rest. */
+	/** Scan continuously; a failed or incomplete scan invalidates witnesses. */
 	async function fill(): Promise<void> {
-		if (!live()) return;
-		let liveIds: readonly string[];
-		let plannedIds: readonly string[];
-		let releases: Awaited<ReturnType<typeof liveConditionIds>>["release"];
 		try {
-			({
-				ids: liveIds,
-				planned: plannedIds,
-				release: releases,
-			} = await liveConditionIds());
+			const read = await liveConditionIds();
+			if (!live()) return;
+			await Promise.all(read.release.map((verdict) => release(verdict)));
+			await prepare(read.candidates, read.complete);
 		} catch (error) {
-			// Logged even when the slate is full, at most once a minute.
-			const code = errorName(error);
-			if (!throttled(listFailedAtMs, "list")) {
+			scanEpoch++;
+			for (const id of prepared.keys()) discard(id);
+			if (!throttled(listFailedAtMs, "list"))
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 						phase: "market_list_failed",
-						reason: code,
-						retry_ms: everyMs,
+						reason: errorName(error),
 						active_markets: sessions.size,
-						max_markets: maxMarkets,
 					},
-					"market-maker live market list unavailable",
+					"market-maker market list unavailable",
 				);
-			}
-			return;
-		}
-		listFailedAtMs.clear();
-		if (!live()) return;
-		await Promise.all(releases.map((verdict) => release(verdict)));
-		if (!live()) return;
-		const plan = planMarketMakerSlate({
-			live: liveIds,
-			active: new Set(sessions.keys()),
-			finished,
-			maxMarkets,
-		});
-		// A market that fails to start does not take a slot: the next waiting
-		// market tries it. Whatever is left once every slot is taken is refused.
-		const waiting = [...plan.admit, ...plan.refuse];
-		const skipped = new Map<string, string>();
-		const refused: string[] = [];
-		let admitted = 0;
-		for (const conditionId of waiting) {
-			if (sessions.size >= maxMarkets) {
-				refused.push(conditionId);
-				continue;
-			}
-			const reason = await admit(conditionId);
-			if (!live()) return;
-			if (reason === null) admitted += 1;
-			else skipped.set(conditionId, reason);
-		}
-		prune(skippedAtMs, new Set(skipped.keys()));
-		for (const [conditionId, reason] of skipped) {
-			if (throttled(skippedAtMs, conditionId)) continue;
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_skipped",
-					reason,
-					condition_id: conditionId,
-					active_markets: sessions.size,
-					max_markets: maxMarkets,
-				},
-				"market-maker market could not start; retrying next interval",
-			);
-		}
-		prune(refusedAtMs, new Set(refused));
-		for (const conditionId of refused) {
-			if (throttled(refusedAtMs, conditionId)) continue;
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_refused",
-					reason: "slate_full",
-					condition_id: conditionId,
-					active_markets: sessions.size,
-					max_markets: maxMarkets,
-				},
-				"market-maker market refused; every slate slot is taken",
-			);
-		}
-		if (sessions.size < maxMarkets && admitted === 0) {
-			const reason =
-				[...skipped.values()][0] ??
-				(plannedIds.some((id) => sessions.has(id))
-					? "all_live_markets_running"
-					: deps.lane.market.kind === "ranked_universe"
-						? "no_ranked_market"
-						: deps.lane.market.kind === "live_soccer_then_nba"
-							? "no_live_canary_market"
-							: deps.lane.market.kind === "live_nba_moneyline_and_total"
-								? "no_live_nba_market"
-								: "no_live_nba_moneyline");
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_pending",
-					reason,
-					retry_ms: everyMs,
-					active_markets: sessions.size,
-					max_markets: maxMarkets,
-				},
-				"market-maker market not selectable yet",
-			);
 		}
 	}
 
@@ -909,14 +1348,39 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
+				if (session.job.state() === "stopped") {
+					const cleanup = stopSession(session);
+					const settled = cleanup.catch(() => {});
+					finishing.add(settled);
+					try {
+						await cleanup;
+					} catch (error) {
+						log.error(
+							{
+								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+								phase: "market_stop_failed",
+								condition_id: conditionId,
+								errorCode: errorName(error),
+							},
+							"market-maker stopped session cleanup failed",
+						);
+					} finally {
+						finishing.delete(settled);
+						if (sessions.get(conditionId) === session)
+							sessions.delete(conditionId);
+					}
+					continue;
+				}
 				session.overChecks = marketOver(session.facts)
 					? session.overChecks + 1
 					: 0;
 				if (session.overChecks >= 2) over.push(conditionId);
 			}
 			await Promise.all(over.map((conditionId) => finish(conditionId)));
-			if (await riskAllowsAdmission()) await fill();
+			riskClear = await riskAllowsAdmission();
+			await fill();
 		} catch (error) {
+			riskClear = false;
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -933,14 +1397,32 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	void tick();
 	let stopping: Promise<void> | null = null;
 	return {
+		async setExecution(enabled: boolean) {
+			executionEnabled = enabled;
+			if (!enabled) {
+				const running = [...sessions.values()];
+				sessions.clear();
+				const stops = running.map((session) => stopSession(session));
+				const settled = Promise.allSettled(stops).then(() => {});
+				finishing.add(settled);
+				try {
+					const results = await Promise.allSettled(stops);
+					const failed = results.find((result) => result.status === "rejected");
+					if (failed) throw failed.reason;
+				} finally {
+					finishing.delete(settled);
+				}
+			}
+		},
 		stop() {
 			stopping ??= (async () => {
 				stopped = true;
+				for (const id of prepared.keys()) discard(id);
 				if (timer) cancel(timer);
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
 					...finishing,
-					...[...sessions.values()].map((session) => session.job.stop()),
+					...[...sessions.values()].map((session) => stopSession(session)),
 				]);
 				const failed = results.find((result) => result.status === "rejected");
 				if (failed) throw failed.reason;

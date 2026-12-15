@@ -182,7 +182,41 @@ const decideInput = {
 	ownOrders: [],
 };
 
+function required<T>(value: T | null | undefined): T {
+	if (value == null) throw new Error("fixture is missing a required value");
+	return value;
+}
+
 describe("market-maker facts feed", () => {
+	it("reports failed game reads and ignores an older overlapping poll", async () => {
+		const market = required(parseGammaMarketGames(gamma.market)[0]);
+		let resolveOld: (value: MarketMakerGameMarket | null) => void = () => {};
+		let call = 0;
+		const feed = createMarketMakerFactsFeed({
+			assignment: ASSIGNMENT,
+			books: bookSource(),
+			readMetadata: async () => RULES,
+			readGame: () => {
+				call += 1;
+				return call === 1
+					? new Promise((resolve) => {
+							resolveOld = resolve;
+						})
+					: Promise.reject(new Error("unavailable"));
+			},
+			wallNow: () => NOW,
+			logger: silent,
+			...noTimers,
+		});
+		const old = feed.refresh();
+		await feed.refresh();
+		expect(feed.gameObservation?.()?.market).toBeNull();
+		resolveOld(market);
+		await old;
+		expect(feed.gameObservation?.()?.market).toBeNull();
+		feed.stop();
+	});
+
 	it("plans against the clock read with the facts: a frame that landed during a 9 s account read is not stale (2026-12-13 negative ages)", async () => {
 		let clock = NOW;
 		const books = bookSource();
@@ -355,6 +389,24 @@ describe("market-maker facts feed", () => {
 		});
 	});
 
+	it("reports unchanged metadata refreshes to continuity listeners without quote wakes", async () => {
+		const wakes: number[] = [];
+		const { feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "Q2"),
+			wakes,
+		);
+		let observations = 0;
+		feed.subscribeMetadata?.(() => {
+			observations++;
+		});
+		await feed.refresh();
+		const previous = wakes.length;
+		await feed.refresh();
+		expect(observations).toBe(2);
+		expect(wakes).toHaveLength(previous);
+		feed.stop();
+	});
+
 	it("lets a stream tick change override the cached rule tick", async () => {
 		const { books, feed } = feedWith(
 			recordedGame("2026-12-11T00:30:00Z", "Q2"),
@@ -481,10 +533,23 @@ describe("market-maker lane", () => {
 		expect(MarketMakerPlannerConfigSchema.safeParse(valid)).toEqual(
 			MarketMakerConfigSchema.safeParse(valid),
 		);
+		const withoutEntry: Record<string, unknown> = { ...valid };
+		delete withoutEntry.observationSlots;
+		delete withoutEntry.lookaheadMs;
+		delete withoutEntry.firstEntryWindowMs;
+		expect(MarketMakerPlannerConfigSchema.safeParse(withoutEntry)).toEqual(
+			MarketMakerConfigSchema.safeParse(withoutEntry),
+		);
 		for (const bad of [
 			{ ...valid, levels: 2 },
 			{ ...valid, pairSum: 2 },
 			{ ...valid, marketCapUsd: 0 },
+			{ ...valid, observationSlots: 0 },
+			{ ...valid, observationSlots: 51 },
+			{ ...valid, lookaheadMs: 59_999 },
+			{ ...valid, lookaheadMs: 86_400_001 },
+			{ ...valid, firstEntryWindowMs: 999 },
+			{ ...valid, firstEntryWindowMs: 60_001 },
 			{ ...valid, extra: 1 },
 		]) {
 			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
@@ -533,7 +598,206 @@ describe("market-maker lane", () => {
 
 	const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-	it("retries selection until a live NBA game exists, then starts one session", async () => {
+	it("admits distinct markets of the same event after witnessed transitions", async () => {
+		let nowMs = NOW;
+		const start = NOW + 60_000;
+		const tokens = [
+			{ tokenId: TOKEN_A, outcome: "A" },
+			{ tokenId: TOKEN_B, outcome: "B" },
+		];
+		const candidates = ["one", "two"].map((id) => ({
+			conditionId: id,
+			eventId: "same-event",
+			eventSlug: "soccer-same-event",
+			marketSlug: id,
+			sportTag: "soccer",
+			sportsMarketType: id === "one" ? "moneyline" : "spreads",
+			acceptingOrders: true,
+			closed: false,
+			tokens,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			bestBid: 0.4,
+			bestAsk: 0.5,
+			endDate: new Date(start + 7_200_000).toISOString(),
+			state: {
+				...required(recordedGame(new Date(start).toISOString(), "NS")),
+				ended: false,
+			},
+		}));
+		const callbacks = new Map<string, () => void>();
+		const started: string[] = [];
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 2, paperSlots: 0 },
+				maxMarkets: 2,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 2 },
+			},
+			listGameMarkets: async () => candidates,
+			listUniverse: async () => ({
+				markets: candidates,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => tokens,
+			createFeed: (assignment) => {
+				const market = required(
+					candidates.find(
+						(candidate) => candidate.conditionId === assignment.conditionId,
+					),
+				);
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						game: null,
+						tokens: tokens.map((token) => ({
+							...token,
+							book: {
+								...required(top(token.tokenId, 0.4, 0.5).book),
+								observedAtMs: nowMs,
+							},
+							metadata: { ...RULES, observedAtMs: nowMs },
+						})),
+					}),
+					gameObservation: () => ({ market, observedAtMs: nowMs }),
+					subscribe: (callback) => {
+						callbacks.set(assignment.conditionId, () => callback(nowMs));
+						return () => callbacks.delete(assignment.conditionId);
+					},
+					refresh: async () => {},
+					stop() {},
+					bookQuality: () => ({}),
+				};
+			},
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return { state: () => "ready", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: silent,
+			now: () => nowMs,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		await lane.setExecution(true);
+		await tick();
+		expect(callbacks.size).toBe(2);
+		nowMs += 1_000;
+		for (const candidate of candidates) candidate.state.period = "1H";
+		for (const callback of [...callbacks.values()]) callback();
+		expect(started).toEqual(["one", "two"]);
+		await lane.stop();
+	});
+
+	it("arms readiness on initial refresh when metadata resolves asynchronously before game", async () => {
+		let nowMs = NOW;
+		const start = NOW + 60_000;
+		const tokens = [
+			{ tokenId: TOKEN_A, outcome: "A" },
+			{ tokenId: TOKEN_B, outcome: "B" },
+		];
+		const candidate = {
+			conditionId: CONDITION,
+			eventId: "event-1",
+			eventSlug: "soccer-event-1",
+			marketSlug: "soccer-event-1-home",
+			sportTag: "soccer",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			tokens,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			bestBid: 0.4,
+			bestAsk: 0.5,
+			endDate: new Date(start + 7_200_000).toISOString(),
+			state: {
+				...required(recordedGame(new Date(start).toISOString(), "NS")),
+				ended: false,
+			},
+		};
+		const books = bookSource();
+		const started: string[] = [];
+		let feedRef: MarketMakerFactsFeedHandle | null = null;
+		let resolveMeta: ((value: typeof RULES) => void) | null = null;
+		let metaReads = 0;
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+				maxMarkets: 1,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 1 },
+			},
+			listGameMarkets: async () => [candidate],
+			listUniverse: async () => ({
+				markets: [candidate],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => tokens,
+			createFeed: (assignment) => {
+				const feed = createMarketMakerFactsFeed({
+					assignment,
+					books,
+					readMetadata: () => {
+						metaReads += 1;
+						if (metaReads === 1) {
+							return new Promise((resolve) => {
+								resolveMeta = resolve;
+							});
+						}
+						return Promise.resolve(RULES);
+					},
+					readGame: async () => candidate,
+					wallNow: () => nowMs,
+					logger: silent,
+					...noTimers,
+				});
+				feedRef = feed;
+				books.emit({
+					...top(TOKEN_A, 0.4, 0.5),
+					book: {
+						...required(top(TOKEN_A, 0.4, 0.5).book),
+						observedAtMs: nowMs,
+					},
+					observedAtMs: nowMs,
+				});
+				books.emit({
+					...top(TOKEN_B, 0.4, 0.5),
+					book: {
+						...required(top(TOKEN_B, 0.4, 0.5).book),
+						observedAtMs: nowMs,
+					},
+					observedAtMs: nowMs,
+				});
+				return feed;
+			},
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return { state: () => "ready", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: silent,
+			now: () => nowMs,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		await lane.setExecution(true);
+		await vi.waitFor(() => expect(resolveMeta).not.toBeNull());
+		nowMs += 1;
+		resolveMeta?.(RULES);
+		await vi.waitFor(() =>
+			expect(feedRef?.gameObservation?.()?.market).toBeTruthy(),
+		);
+		nowMs += 1_000;
+		candidate.state.period = "1H";
+		await feedRef?.refresh();
+		expect(started).toEqual([CONDITION]);
+		await lane.stop();
+	});
+
+	it("refuses an unwitnessed first-live NBA snapshot", async () => {
 		const nowRef = { ms: Date.parse("2026-12-10T23:58:00Z") };
 		const h = startLane(nowRef, { value: true });
 		await tick();
@@ -542,150 +806,8 @@ describe("market-maker lane", () => {
 		nowRef.ms = Date.parse("2026-12-11T00:10:00Z");
 		h.retries[0]?.();
 		await tick();
-		expect(h.started).toHaveLength(1);
+		expect(h.started).toHaveLength(0);
 		await h.lane.stop();
-	});
-
-	it("after the final, cancels through the session, then quotes the next live game", async () => {
-		const nowRef = { ms: Date.parse("2026-12-11T00:10:00Z") };
-		const retries: Array<() => void> = [];
-		const started: string[] = [];
-		const stopped: string[] = [];
-		const ended = new Set<string>();
-		const lane = startMarketMakerLane({
-			lane: LANE,
-			listGameMarkets: async () =>
-				parseGammaMarketGames(gamma.moneylines).map((game) =>
-					game.state
-						? { ...game, state: { ...game.state, period: "Q1" } }
-						: game,
-				),
-			readConditionTokens: async () => [
-				{ tokenId: TOKEN_A, outcome: "A" },
-				{ tokenId: TOKEN_B, outcome: "B" },
-			],
-			createFeed: (assignment) => ({
-				current: () => ({
-					conditionId: assignment.conditionId,
-					tokens: [],
-					game: {
-						startedAtMs: 0,
-						ended: ended.has(assignment.conditionId),
-						period: "Q4",
-						observedAtMs: nowRef.ms,
-					},
-				}),
-				subscribe: () => () => {},
-				stop() {},
-				refresh: async () => {},
-				bookQuality: () => ({}),
-			}),
-			startJob: (assignment) => {
-				started.push(assignment.conditionId);
-				return {
-					state: () => "resting",
-					stop: async () => {
-						stopped.push(assignment.conditionId);
-					},
-				};
-			},
-			logger: silent,
-			now: () => nowRef.ms,
-			setTimeout: ((fn: () => void) => {
-				retries.push(fn);
-				return 0;
-			}) as unknown as typeof globalThis.setTimeout,
-			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
-		});
-		const run = async () => {
-			const next = retries.shift();
-			next?.();
-			await tick();
-		};
-		await tick();
-		expect(started).toHaveLength(1);
-		const first = started[0] as string;
-		await run(); // still live: keep quoting
-		expect(stopped).toEqual([]);
-		ended.add(first);
-		await run(); // first sight of the final: the session cancels via game_over
-		expect(stopped).toEqual([]);
-		await run(); // second sight: stop it and pick the next live game
-		expect(stopped).toEqual([first]);
-		expect(started).toHaveLength(2);
-		expect(started[1]).not.toBe(first);
-		await lane.stop();
-		expect(stopped).toEqual([first, started[1]]);
-	});
-
-	it("a lane stop during a market switch waits for the old session's cancels", async () => {
-		const nowRef = { ms: Date.parse("2026-12-11T00:10:00Z") };
-		const retries: Array<() => void> = [];
-		let releaseOldStop: () => void = () => {};
-		let oldStopDone = false;
-		let ended = false;
-		const lane = startMarketMakerLane({
-			lane: LANE,
-			listGameMarkets: async () =>
-				parseGammaMarketGames(gamma.moneylines).map((game) =>
-					game.state
-						? { ...game, state: { ...game.state, period: "Q1" } }
-						: game,
-				),
-			readConditionTokens: async () => [
-				{ tokenId: TOKEN_A, outcome: "A" },
-				{ tokenId: TOKEN_B, outcome: "B" },
-			],
-			createFeed: (assignment) => ({
-				current: () => ({
-					conditionId: assignment.conditionId,
-					tokens: [],
-					game: {
-						startedAtMs: 0,
-						ended,
-						period: "Q4",
-						observedAtMs: nowRef.ms,
-					},
-				}),
-				subscribe: () => () => {},
-				stop() {},
-				refresh: async () => {},
-				bookQuality: () => ({}),
-			}),
-			startJob: () => ({
-				state: () => "resting",
-				stop: () =>
-					new Promise<void>((resolve) => {
-						releaseOldStop = () => {
-							oldStopDone = true;
-							resolve();
-						};
-					}),
-			}),
-			logger: silent,
-			now: () => nowRef.ms,
-			setTimeout: ((fn: () => void) => {
-				retries.push(fn);
-				return 0;
-			}) as unknown as typeof globalThis.setTimeout,
-			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
-		});
-		await tick();
-		ended = true;
-		retries.shift()?.();
-		await tick();
-		retries.shift()?.(); // second sight of the final: the switch starts
-		await tick();
-		let laneStopped = false;
-		const stopping = lane.stop().then(() => {
-			laneStopped = true;
-		});
-		await tick();
-		expect(laneStopped).toBe(false);
-		releaseOldStop();
-		await stopping;
-		expect(oldStopDone).toBe(true);
-		expect(laneStopped).toBe(true);
 	});
 
 	it("starts no session once the leader that started the lane lost its epoch", async () => {
@@ -787,97 +909,6 @@ describe("market-maker slate (task.1791071066)", () => {
 		).toHaveLength(50);
 	});
 
-	it("runs ten sessions, refuses the eleventh once a minute, admits it after a final, and stops all", async () => {
-		const nowRef = { ms: SLATE_NOW };
-		const timers: Array<() => void> = [];
-		const started: string[] = [];
-		const stopped: string[] = [];
-		const ended = new Set<string>();
-		const lines: Array<Record<string, unknown>> = [];
-		const capture = {
-			debug() {},
-			info(fields: Record<string, unknown>) {
-				lines.push(fields);
-			},
-			warn() {},
-			error() {},
-			child() {
-				return capture;
-			},
-		};
-		const lane = startMarketMakerLane({
-			lane: { ...LANE, maxMarkets: 10 },
-			listGameMarkets: async () => games,
-			readConditionTokens: async () => [
-				{ tokenId: TOKEN_A, outcome: "A" },
-				{ tokenId: TOKEN_B, outcome: "B" },
-			],
-			createFeed: (assignment) => ({
-				current: () => ({
-					conditionId: assignment.conditionId,
-					tokens: [],
-					game: {
-						startedAtMs: 0,
-						ended: ended.has(assignment.conditionId),
-						period: "Q4",
-						observedAtMs: nowRef.ms,
-					},
-				}),
-				subscribe: () => () => {},
-				stop() {},
-				refresh: async () => {},
-				bookQuality: () => ({}),
-			}),
-			startJob: (assignment) => {
-				started.push(assignment.conditionId);
-				return {
-					state: () => "resting",
-					stop: async () => {
-						stopped.push(assignment.conditionId);
-					},
-				};
-			},
-			logger: capture,
-			now: () => nowRef.ms,
-			setTimeout: ((fn: () => void) => {
-				timers.push(fn);
-				return 0;
-			}) as unknown as typeof globalThis.setTimeout,
-			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
-		});
-		const refusals = () => lines.filter((line) => line.reason === "slate_full");
-		const run = async () => {
-			timers.shift()?.();
-			await tick();
-		};
-		await tick();
-		expect(started).toEqual(ids.slice(0, 10));
-		expect(refusals()).toEqual([
-			expect.objectContaining({
-				phase: "market_refused",
-				condition_id: ids[10],
-				active_markets: 10,
-				max_markets: 10,
-			}),
-		]);
-		expect(timers).toHaveLength(1);
-		await run(); // same minute: no second line for the same market
-		expect(refusals()).toHaveLength(1);
-		nowRef.ms += 60_000;
-		await run(); // a minute later: one more line, still never a session
-		expect(refusals()).toHaveLength(2);
-		expect(started).toHaveLength(10);
-		ended.add(ids[3] as string);
-		await run(); // first sight of the final: the session cancels via game_over
-		expect(stopped).toEqual([]);
-		await run(); // second sight: stop it; its slot admits the eleventh
-		expect(stopped).toEqual([ids[3]]);
-		expect(started).toEqual([...ids.slice(0, 10), ids[10]]);
-		expect(refusals()).toHaveLength(2);
-		await lane.stop();
-		expect([...stopped].sort()).toEqual([...ids].sort());
-	});
-
 	/** A slate lane over fake ports; every knob a review finding needs. */
 	function slateLane(opts: {
 		maxMarkets: number;
@@ -885,9 +916,14 @@ describe("market-maker slate (task.1791071066)", () => {
 		listFails?: { value: boolean };
 		tokensUnreadable?: ReadonlySet<string>;
 		stopRejects?: ReadonlySet<string>;
+		onStop?: (id: string) => Promise<void>;
+		startLive?: boolean;
 		risk?: MarketMakerRiskLimits;
 		readRisk?: () => Promise<MarketMakerRiskReading>;
-		market?: typeof LANE.market | { kind: "live_soccer_then_nba" };
+		market?:
+			| typeof LANE.market
+			| { kind: "live_soccer_then_nba" }
+			| { kind: "live_nba_moneyline_and_total" };
 	}) {
 		const nowRef = { ms: SLATE_NOW };
 		const timers: Array<() => void> = [];
@@ -895,6 +931,50 @@ describe("market-maker slate (task.1791071066)", () => {
 		const stopped: string[] = [];
 		const ended = new Set<string>();
 		const lines: Array<Record<string, unknown>> = [];
+		const callbacks = new Map<string, () => void>();
+		const fences: Array<() => boolean> = [];
+		let controlEpoch = 0;
+		const scenario = {
+			nullGame: false,
+			book: "fresh" as "fresh" | "stale" | "crossed",
+			observationAt: null as number | null,
+			truncated: false,
+			empty: false,
+			visibleIds: null as Set<string> | null,
+			bookAt: new Map<string, number>(),
+			metadataAt: new Map<string, number>(),
+			jobStopped: false,
+			gameGapLimitMs: 20_000,
+		};
+		const tokens = [
+			{ tokenId: TOKEN_A, outcome: "A" },
+			{ tokenId: TOKEN_B, outcome: "B" },
+		];
+		const candidates = opts.live.map((game, i) => ({
+			...game,
+			eventId: `event-${game.conditionId}`,
+			eventSlug: opts.market
+				? game.eventSlug
+				: `soccer-team${i}-other${i}-2026-12-11`,
+			marketSlug: opts.market ? game.marketSlug : `soccer-${i}`,
+			sportTag: opts.market ? game.sportTag : "soccer",
+			sportsMarketType: "moneyline",
+			tickSize: 0.01,
+			outcomeCount: 2,
+			bestBid: 0.4,
+			bestAsk: 0.5,
+			endDate: new Date(SLATE_NOW + 7_200_000).toISOString(),
+			tokens,
+			state: {
+				...required(
+					recordedGame(
+						new Date(SLATE_NOW + 120_000).toISOString(),
+						opts.startLive ? "1H" : "NS",
+					),
+				),
+				ended: false,
+			},
+		}));
 		const capture = {
 			debug() {},
 			info(fields: Record<string, unknown>) {
@@ -913,65 +993,667 @@ describe("market-maker slate (task.1791071066)", () => {
 		const lane = startMarketMakerLane({
 			lane: {
 				...LANE,
+				market: opts.market ?? {
+					kind: "ranked_universe",
+					liveSlots: opts.maxMarkets,
+					paperSlots: 0,
+				},
 				maxMarkets: opts.maxMarkets,
-				...(opts.market ? { market: opts.market } : {}),
+				config: {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					observationSlots: opts.maxMarkets,
+				},
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
 			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
-			listGameMarkets: async () => {
+			listGameMarkets: async () => candidates,
+			listUniverse: async () => {
 				if (opts.listFails?.value) throw new TypeError("gamma down");
-				return opts.live;
-			},
-			readConditionTokens: async (conditionId) =>
-				opts.tokensUnreadable?.has(conditionId)
-					? null
-					: [
-							{ tokenId: TOKEN_A, outcome: "A" },
-							{ tokenId: TOKEN_B, outcome: "B" },
-						],
-			createFeed: (assignment) => ({
-				current: () => ({
-					conditionId: assignment.conditionId,
-					tokens: [],
-					game: {
-						startedAtMs: 0,
-						ended: ended.has(assignment.conditionId),
-						period: "Q4",
-						observedAtMs: nowRef.ms,
-					},
-				}),
-				subscribe: () => () => {},
-				stop() {},
-				refresh: async () => {},
-				bookQuality: () => ({}),
-			}),
-			startJob: (assignment) => {
-				started.push(assignment.conditionId);
 				return {
-					state: () => "resting",
+					get gameGapLimitMs() {
+						return scenario.gameGapLimitMs;
+					},
+					markets: scenario.empty
+						? []
+						: candidates.filter(
+								(market) =>
+									scenario.visibleIds === null ||
+									scenario.visibleIds.has(market.conditionId),
+							),
+					truncatedByType: scenario.truncated ? { moneyline: 2500 } : {},
+					pageCapRows: 2500,
+				};
+			},
+			readConditionTokens: async (id) =>
+				opts.tokensUnreadable?.has(id) ? null : tokens,
+			createFeed: (assignment) => {
+				const market = required(
+					candidates.find(
+						(candidate) => candidate.conditionId === assignment.conditionId,
+					),
+				);
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						tokens: tokens.map((token) => ({
+							...token,
+							book: {
+								...required(
+									top(
+										token.tokenId,
+										scenario.book === "crossed" ? 0.6 : 0.4,
+										0.5,
+									).book,
+								),
+								observedAtMs:
+									scenario.bookAt.get(token.tokenId) ??
+									nowRef.ms - (scenario.book === "stale" ? 6_000 : 0),
+							},
+							metadata: {
+								...RULES,
+								observedAtMs:
+									scenario.metadataAt.get(token.tokenId) ?? nowRef.ms,
+							},
+						})),
+						game: {
+							startedAtMs: SLATE_NOW + 120_000,
+							ended: ended.has(assignment.conditionId),
+							period: "1H",
+							observedAtMs: nowRef.ms,
+						},
+					}),
+					gameObservation: () => ({
+						market: scenario.nullGame ? null : market,
+						observedAtMs: scenario.observationAt ?? nowRef.ms,
+					}),
+					subscribe: (callback) => {
+						callbacks.set(assignment.conditionId, () => callback(nowRef.ms));
+						return () => callbacks.delete(assignment.conditionId);
+					},
+					stop() {},
+					refresh: async () => {},
+					bookQuality: () => ({}),
+				};
+			},
+			startJob: (assignment, _facts, initialBatch) => {
+				started.push(assignment.conditionId);
+				if (initialBatch) fences.push(() => initialBatch.allowsDispatch());
+				return {
+					state: () => (scenario.jobStopped ? "stopped" : "resting"),
 					stop: async () => {
 						stopped.push(assignment.conditionId);
-						if (opts.stopRejects?.has(assignment.conditionId)) {
+						if (opts.stopRejects?.has(assignment.conditionId))
 							throw new Error("cancel failed");
-						}
+						await opts.onStop?.(assignment.conditionId);
 					},
 				};
 			},
+			captureExecution: () => {
+				const captured = controlEpoch;
+				return () => captured === controlEpoch;
+			},
 			logger: capture,
 			now: () => nowRef.ms,
+			monotonicNow: () => nowRef.ms,
 			setTimeout: ((fn: () => void) => {
 				timers.push(fn);
 				return 0;
 			}) as unknown as typeof globalThis.setTimeout,
 			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
 		});
+		const prepare = async () => {
+			await lane.setExecution(true);
+			await tick();
+		};
+		const transition = async () => {
+			nowRef.ms += 1_000;
+			for (const candidate of candidates) candidate.state.period = "1H";
+			for (const callback of [...callbacks.values()]) callback();
+			await tick();
+		};
+		const poll = async () => {
+			for (const callback of [...callbacks.values()]) callback();
+			await tick();
+		};
+		const begin = async () => {
+			await prepare();
+			await transition();
+		};
+		const control = async (enabled: boolean) => {
+			controlEpoch += 1;
+			await lane.setExecution(enabled);
+		};
 		const run = async () => {
 			timers.shift()?.();
 			await tick();
 		};
 		const phase = (name: string) => lines.filter((l) => l.phase === name);
-		return { lane, nowRef, timers, started, stopped, ended, lines, run, phase };
+		return {
+			lane,
+			nowRef,
+			timers,
+			started,
+			stopped,
+			ended,
+			lines,
+			run,
+			phase,
+			begin,
+			prepare,
+			transition,
+			control,
+			fences,
+			candidates,
+			scenario,
+			poll,
+			observed: () => [...callbacks.keys()],
+		};
 	}
+
+	it.each([
+		"null poll",
+		"source gap",
+		"out of order",
+		"changed event",
+		"changed tokens",
+		"changed schedule",
+		"stale book",
+		"crossed book",
+	] as const)(
+		"refuses live entry after %s invalidates the pregame witness",
+		async (failure) => {
+			const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+			await h.prepare();
+			const market = required(h.candidates[0]);
+			if (failure === "null poll") {
+				h.nowRef.ms += 1_000;
+				h.scenario.nullGame = true;
+				await h.poll();
+				h.scenario.nullGame = false;
+			} else if (failure === "source gap") h.nowRef.ms += 21_000;
+			else if (failure === "out of order")
+				h.scenario.observationAt = h.nowRef.ms - 1;
+			else if (failure === "changed event") market.eventId = "other-event";
+			else if (failure === "changed tokens")
+				market.tokens = [
+					{ tokenId: "changed", outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				];
+			else if (failure === "changed schedule")
+				market.state.startedAt = new Date(h.nowRef.ms + 180_000).toISOString();
+			else if (failure === "stale book") h.scenario.book = "stale";
+			else h.scenario.book = "crossed";
+			await h.transition();
+			expect(h.started).toEqual([]);
+			await h.lane.stop();
+		},
+	);
+
+	it("refuses a first-seen live soccer snapshot after restart", async () => {
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			startLive: true,
+		});
+		await h.prepare();
+		await h.run();
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("cannot arm a new pregame witness after scheduled start", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.prepare();
+		h.scenario.nullGame = true;
+		h.nowRef.ms += 1_000;
+		await h.poll();
+		h.scenario.nullGame = false;
+		h.nowRef.ms += 120_000;
+		await h.poll();
+		await h.transition();
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("invalidates an initial permission when a subsequent scan is truncated", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.begin();
+		expect(h.fences[0]?.()).toBe(true);
+		h.scenario.truncated = true;
+		await h.run();
+		expect(h.fences[0]?.()).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("permanently refuses an admitted permission after a game poll gap", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.begin();
+		const transition = h.nowRef.ms;
+		h.scenario.observationAt = transition;
+		for (let seconds = 4; seconds <= 20; seconds += 4) {
+			h.nowRef.ms = transition + seconds * 1_000;
+			await h.poll();
+			expect(h.fences[0]?.()).toBe(true);
+		}
+		h.nowRef.ms = transition + 21_000;
+		h.scenario.observationAt = h.nowRef.ms;
+		await h.poll();
+		expect(h.fences[0]?.()).toBe(false);
+		h.nowRef.ms += 1_000;
+		h.scenario.observationAt = h.nowRef.ms;
+		await h.poll();
+		expect(h.fences[0]?.()).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("permanently refuses an admitted permission when a book refresh hides a stale interval", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.begin();
+		const transition = h.nowRef.ms;
+		h.scenario.observationAt = transition;
+		h.scenario.bookAt.set(TOKEN_A, transition);
+		h.scenario.bookAt.set(TOKEN_B, transition + 4_000);
+		h.nowRef.ms = transition + 4_000;
+		await h.poll();
+		expect(h.fences[0]?.()).toBe(true);
+		h.scenario.bookAt.set(TOKEN_A, transition + 6_000);
+		h.nowRef.ms = transition + 6_000;
+		await h.poll();
+		expect(h.fences[0]?.()).toBe(false);
+		h.scenario.bookAt.set(TOKEN_B, h.nowRef.ms);
+		await h.poll();
+		expect(h.fences[0]?.()).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("keeps continuous observations eligible until the original strict deadline", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		h.scenario.gameGapLimitMs = 8_000;
+		await h.begin();
+		const transition = h.nowRef.ms;
+		h.scenario.observationAt = transition;
+		for (let seconds = 4; seconds <= 28; seconds += 4) {
+			h.nowRef.ms = transition + seconds * 1_000;
+			if (seconds % 8 === 0) h.scenario.observationAt = h.nowRef.ms;
+			await h.poll();
+			expect(h.fences[0]?.()).toBe(true);
+			expect(h.fences[0]?.()).toBe(true);
+		}
+		h.nowRef.ms = transition + 30_000;
+		expect(h.fences[0]?.()).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("does not revive an admitted permission when a metadata refresh follows expiry", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		h.scenario.metadataAt.set(TOKEN_A, h.nowRef.ms - 599_000);
+		await h.begin();
+		const transition = h.nowRef.ms;
+		h.scenario.observationAt = transition;
+		h.nowRef.ms = transition + 2_000;
+		h.scenario.metadataAt.set(TOKEN_A, h.nowRef.ms);
+		await h.poll();
+		expect(h.fences[0]?.()).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("keeps permission when metadata refreshes before its prior expiry", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		h.scenario.metadataAt.set(TOKEN_A, h.nowRef.ms - 598_000);
+		await h.begin();
+		h.scenario.observationAt = h.nowRef.ms;
+		h.nowRef.ms += 500;
+		h.scenario.metadataAt.set(TOKEN_A, h.nowRef.ms);
+		await h.poll();
+		h.nowRef.ms += 1_000;
+		await h.poll();
+		expect(h.fences[0]?.()).toBe(true);
+		await h.lane.stop();
+	});
+
+	it("awaits one self-stopped job finalizer across concurrent lane shutdown", async () => {
+		let release = () => {};
+		const stopped = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			onStop: () => stopped,
+		});
+		await h.begin();
+		h.scenario.jobStopped = true;
+		const ticking = h.run();
+		await tick();
+		let complete = false;
+		const shutdown = h.lane.stop().then(() => {
+			complete = true;
+		});
+		await tick();
+		expect(h.stopped).toEqual([ids[0]]);
+		expect(complete).toBe(false);
+		release();
+		await Promise.all([ticking, shutdown]);
+		expect(h.stopped).toEqual([ids[0]]);
+	});
+
+	it("drops pregame readiness after a truncated scan", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.prepare();
+		h.scenario.truncated = true;
+		await h.run();
+		await h.transition();
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("keeps a witnessed delayed start prepared through the scheduled boundary", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.prepare();
+		for (let i = 0; i < 13; i += 1) {
+			h.nowRef.ms += 10_000;
+			await h.poll();
+		}
+		await h.run();
+		await h.transition();
+		expect(h.started).toEqual([ids[0]]);
+		await h.lane.stop();
+	});
+
+	it("prepares a real-Gamma pregame market with ended: null and admits only when 1H reports ended: false", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		required(h.candidates[0]).state.ended = null;
+		await h.prepare();
+		expect(h.observed()).toEqual([ids[0]]);
+		h.nowRef.ms += 1_000;
+		required(h.candidates[0]).state.period = "1H";
+		await h.poll();
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+
+		const h2 = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		required(h2.candidates[0]).state.ended = null;
+		await h2.prepare();
+		expect(h2.observed()).toEqual([ids[0]]);
+		h2.nowRef.ms += 1_000;
+		required(h2.candidates[0]).state.period = "1H";
+		required(h2.candidates[0]).state.ended = false;
+		await h2.poll();
+		expect(h2.started).toEqual([ids[0]]);
+		await h2.lane.stop();
+	});
+
+	it("prepares live_soccer_then_nba soccer candidates with ended: null and admits on 1H ended: false", async () => {
+		const soccerGame = {
+			...required(games[0]),
+			sportTag: "soccer" as const,
+		};
+		const nbaFallback = {
+			...required(games[1]),
+			sportTag: "nba" as const,
+		};
+		const h = slateLane({
+			maxMarkets: 1,
+			live: [nbaFallback, soccerGame],
+			market: { kind: "live_soccer_then_nba" },
+		});
+		required(h.candidates[0]).state.ended = null;
+		required(h.candidates[1]).state.ended = null;
+		await h.prepare();
+		expect(h.observed()).toEqual([ids[0]]);
+		h.nowRef.ms += 1_000;
+		required(h.candidates[1]).state.period = "1H";
+		await h.poll();
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+
+		const h2 = slateLane({
+			maxMarkets: 1,
+			live: [nbaFallback, soccerGame],
+			market: { kind: "live_soccer_then_nba" },
+		});
+		required(h2.candidates[0]).state.ended = null;
+		required(h2.candidates[1]).state.ended = null;
+		await h2.prepare();
+		expect(h2.observed()).toEqual([ids[0]]);
+		h2.nowRef.ms += 1_000;
+		required(h2.candidates[1]).state.period = "1H";
+		required(h2.candidates[1]).state.ended = false;
+		await h2.poll();
+		expect(h2.started).toEqual([ids[0]]);
+		await h2.lane.stop();
+	});
+
+	it("ranks a delayed prepared market at the pregame boundary", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 2) });
+		h.scenario.visibleIds = new Set([ids[0] as string]);
+		await h.prepare();
+		for (let i = 0; i < 380; i += 1) {
+			h.nowRef.ms += 10_000;
+			await h.poll();
+		}
+		required(h.candidates[1]).state.startedAt = new Date(
+			h.nowRef.ms + 120_000,
+		).toISOString();
+		h.scenario.visibleIds = null;
+		await h.run();
+		await h.transition();
+		expect(h.started).toEqual([ids[0]]);
+		await h.lane.stop();
+	});
+
+	it("keeps specialized NBA observation in scheduled-start order", async () => {
+		const candidates = [
+			{ ...required(games[0]), conditionId: "z" },
+			{ ...required(games[1]), conditionId: "a" },
+		];
+		const h = slateLane({
+			maxMarkets: 1,
+			live: candidates,
+			market: { kind: "first_live_nba_moneyline" },
+		});
+		required(h.candidates[0]).state.startedAt = new Date(
+			h.nowRef.ms + 60_000,
+		).toISOString();
+		required(h.candidates[1]).state.startedAt = new Date(
+			h.nowRef.ms + 1_800_000,
+		).toISOString();
+		await h.prepare();
+		expect(h.observed()).toEqual(["z"]);
+		for (let seconds = 0; seconds < 70; seconds += 10) {
+			h.nowRef.ms += 10_000;
+			await h.poll();
+		}
+		await h.run();
+		expect(h.observed()).toEqual(["z"]);
+		await h.lane.stop();
+	});
+
+	it("keeps NBA volume ties in scheduled-start order", async () => {
+		const candidates = [
+			{ ...required(games[0]), conditionId: "z", volumeUsd: 1_000 },
+			{ ...required(games[1]), conditionId: "a", volumeUsd: 1_000 },
+		];
+		const h = slateLane({
+			maxMarkets: 1,
+			live: candidates,
+			market: { kind: "live_nba_moneyline_and_total" },
+		});
+		required(h.candidates[0]).state.startedAt = new Date(
+			h.nowRef.ms + 60_000,
+		).toISOString();
+		required(h.candidates[1]).state.startedAt = new Date(
+			h.nowRef.ms + 1_800_000,
+		).toISOString();
+		await h.prepare();
+		expect(h.observed()).toEqual(["z"]);
+		await h.lane.stop();
+	});
+
+	it("evicts the lowest-ranked prepared market rather than insertion order when rank 1 arrives", async () => {
+		const candidates = [
+			{ ...required(games[0]), volumeUsd: 3_000 },
+			{ ...required(games[1]), volumeUsd: 2_000 },
+			{ ...required(games[2]), volumeUsd: 1_000 },
+		];
+		const h = slateLane({ maxMarkets: 2, live: candidates });
+		required(h.candidates[0]).state.startedAt = new Date(
+			h.nowRef.ms + 300_000,
+		).toISOString();
+		h.scenario.visibleIds = new Set([ids[2] as string]);
+		await h.prepare();
+		h.scenario.visibleIds = new Set([ids[1] as string, ids[2] as string]);
+		await h.run();
+		expect([...h.observed()].sort()).toEqual(
+			[ids[1] as string, ids[2] as string].sort(),
+		);
+		for (let i = 0; i < 13; i += 1) {
+			h.nowRef.ms += 10_000;
+			await h.poll();
+		}
+		h.scenario.visibleIds = null;
+		await h.run();
+		expect([...h.observed()].sort()).toEqual(
+			[ids[0] as string, ids[1] as string].sort(),
+		);
+		h.nowRef.ms += 1_000;
+		required(h.candidates[1]).state.period = "1H";
+		await h.poll();
+		expect(h.started).toEqual([ids[1]]);
+		await h.lane.stop();
+	});
+
+	it("waits on disabled session stops during concurrent lane stop and settles every stop", async () => {
+		let releaseSecond = () => {};
+		const h = slateLane({
+			maxMarkets: 2,
+			live: games.slice(0, 2),
+			stopRejects: new Set([ids[0] as string]),
+			onStop: (id) =>
+				id === ids[1]
+					? new Promise<void>((resolve) => {
+							releaseSecond = resolve;
+						})
+					: Promise.resolve(),
+		});
+		await h.begin();
+		expect(h.started).toEqual([ids[0], ids[1]]);
+		let disableError: unknown = null;
+		const disabling = h.lane.setExecution(false).catch((error) => {
+			disableError = error;
+		});
+		let stopDone = false;
+		const stopping = h.lane.stop().then(() => {
+			stopDone = true;
+		});
+		await tick();
+		expect(stopDone).toBe(false);
+		releaseSecond();
+		await Promise.all([disabling, stopping]);
+		expect(disableError).toBeInstanceOf(Error);
+		expect(stopDone).toBe(true);
+		expect([...h.stopped].sort()).toEqual(
+			[ids[0] as string, ids[1] as string].sort(),
+		);
+	});
+
+	it("retains a consumed condition across an empty scan and refuses a reranked replay", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.begin();
+		expect(h.started).toEqual([ids[0]]);
+		h.ended.add(ids[0] as string);
+		await h.run();
+		await h.run();
+		h.scenario.empty = true;
+		await h.run();
+		h.scenario.empty = false;
+		h.ended.clear();
+		required(h.candidates[0]).state.period = "NS";
+		await h.run();
+		await h.transition();
+		expect(h.started).toEqual([ids[0]]);
+		await h.lane.stop();
+	});
+
+	it("discards a witnessed transition while execution is Off", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.prepare();
+		await h.control(false);
+		await h.transition();
+		await h.control(true);
+		await h.run();
+		expect(h.started).toEqual([]);
+		expect(h.phase("entry_discarded")).toHaveLength(1);
+		await h.lane.stop();
+	});
+
+	it("invalidates an initial dispatch permission across Off and On", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.begin();
+		expect(h.fences).toHaveLength(1);
+		expect(h.fences[0]?.()).toBe(true);
+		await h.control(false);
+		await h.control(true);
+		expect(h.fences[0]?.()).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("finishes an active session and does not admit a previously unobserved live market", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 2) });
+		await h.begin();
+		expect(h.started).toEqual([ids[0]]);
+		h.ended.add(ids[0] as string);
+		await h.run();
+		expect(h.stopped).toEqual([]);
+		await h.run();
+		expect(h.stopped).toEqual([ids[0]]);
+		expect(h.started).toEqual([ids[0]]);
+		await h.lane.stop();
+	});
+
+	it("a lane stop during a final waits for the active session's cancels", async () => {
+		let release = () => {};
+		let cancelled = false;
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			onStop: () =>
+				new Promise<void>((resolve) => {
+					release = () => {
+						cancelled = true;
+						resolve();
+					};
+				}),
+		});
+		await h.begin();
+		expect(h.started).toEqual([ids[0]]);
+		h.ended.add(ids[0] as string);
+		await h.run();
+		h.timers.shift()?.();
+		await tick();
+		let done = false;
+		const stopping = h.lane.stop().then(() => {
+			done = true;
+		});
+		await tick();
+		expect(done).toBe(false);
+		release();
+		await stopping;
+		expect(cancelled).toBe(true);
+	});
+
+	it("runs ten prepared sessions and does not admit the eleventh after a slot frees", async () => {
+		const h = slateLane({ maxMarkets: 10, live: games });
+		await h.begin();
+		expect(h.started).toEqual(ids.slice(0, 10));
+		h.ended.add(ids[3] as string);
+		await h.run();
+		await h.run();
+		expect(h.stopped).toEqual([ids[3]]);
+		expect(h.started).toEqual(ids.slice(0, 10));
+		await h.lane.stop();
+		expect([...h.stopped].sort()).toEqual(ids.slice(0, 10).sort());
+	});
 
 	it("skips a market whose tokens are unreadable and fills its slot with the next one, logging the skip once a minute", async () => {
 		const h = slateLane({
@@ -979,7 +1661,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			live: games.slice(0, 4),
 			tokensUnreadable: new Set([ids[0] as string]),
 		});
-		await tick();
+		await h.begin();
 		expect(h.started).toEqual([ids[1], ids[2]]);
 		expect(h.phase("market_skipped")).toEqual([
 			expect.objectContaining({
@@ -987,17 +1669,14 @@ describe("market-maker slate (task.1791071066)", () => {
 				condition_id: ids[0],
 			}),
 		]);
-		expect(h.phase("market_refused")).toEqual([
-			expect.objectContaining({ reason: "slate_full", condition_id: ids[3] }),
-		]);
-		expect(h.phase("market_pending")).toEqual([]);
+		expect(h.started).not.toContain(ids[3]);
 		await h.lane.stop();
 	});
 
 	it("logs a failed live list once a minute even when the slate is full", async () => {
 		const listFails = { value: false };
 		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 2), listFails });
-		await tick();
+		await h.begin();
 		expect(h.started).toEqual([ids[0]]);
 		listFails.value = true;
 		await h.run();
@@ -1012,20 +1691,13 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.lane.stop();
 	});
 
-	it("says all_live_markets_running when slots are free but every live market already runs", async () => {
+	it("keeps active sessions when there are spare observation slots", async () => {
 		const h = slateLane({ maxMarkets: 10, live: games.slice(0, 2) });
-		await tick();
+		await h.begin();
 		expect(h.started).toEqual([ids[0], ids[1]]);
 		await h.run();
-		expect(h.phase("market_pending").at(-1)).toMatchObject({
-			reason: "all_live_markets_running",
-			active_markets: 2,
-		});
-		expect(
-			h
-				.phase("market_pending")
-				.some((l) => l.reason === "no_live_nba_moneyline"),
-		).toBe(false);
+		expect(h.started).toEqual([ids[0], ids[1]]);
+		expect(h.stopped).toEqual([]);
 		await h.lane.stop();
 	});
 
@@ -1035,7 +1707,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			live: games.slice(0, 2),
 			stopRejects: new Set([ids[0] as string]),
 		});
-		await tick();
+		await h.begin();
 		expect(h.started).toEqual([ids[0]]);
 		h.ended.add(ids[0] as string);
 		await h.run(); // first sight of the final
@@ -1044,12 +1716,12 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.phase("market_finish_failed")).toEqual([
 			expect.objectContaining({ condition_id: ids[0], errorCode: "Error" }),
 		]);
-		expect(h.started).toEqual([ids[0], ids[1]]);
+		expect(h.started).toEqual([ids[0]]);
 		expect(h.timers).toHaveLength(1);
 		await h.run(); // the lane is still alive
 		expect(h.timers).toHaveLength(1);
 		await h.lane.stop();
-		expect(h.stopped).toEqual([ids[0], ids[1]]);
+		expect(h.stopped).toEqual([ids[0]]);
 	});
 	describe("broad canary money limits (task.1791071078)", () => {
 		const LIMITS: MarketMakerRiskLimits = {
@@ -1089,7 +1761,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				risk: LIMITS,
 				readRisk: r.readRisk,
 			});
-			await tick();
+			await h.begin();
 			expect(h.started).toEqual(ids.slice(0, 3));
 			r.reading.nightLossUsd = 29.99;
 			await h.run();
@@ -1118,7 +1790,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(h.phase("risk_resumed")).toEqual([
 				expect.objectContaining({ previous_reason: "night_loss_stop" }),
 			]);
-			expect(h.started).toEqual([...ids.slice(0, 3), ...ids.slice(0, 3)]);
+			expect(h.started).toEqual(ids.slice(0, 3));
 			await h.lane.stop();
 		});
 
@@ -1130,7 +1802,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				risk: LIMITS,
 				readRisk: r.readRisk,
 			});
-			await tick();
+			await h.begin();
 			r.reading.totalLossUsd = 100;
 			await h.run();
 			expect(h.stopped).toEqual(ids.slice(0, 2));
@@ -1158,7 +1830,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				risk: LIMITS,
 				readRisk: r.readRisk,
 			});
-			await tick();
+			await h.begin();
 			r.reading.openCostUsd = 100;
 			await h.run();
 			await h.run();
@@ -1171,7 +1843,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			]);
 			r.reading.openCostUsd = 60;
 			await h.run();
-			expect(h.started).toEqual([...ids.slice(0, 2), ...ids.slice(0, 2)]);
+			expect(h.started).toEqual(ids.slice(0, 2));
 			await h.lane.stop();
 		});
 
@@ -1183,7 +1855,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				risk: LIMITS,
 				readRisk: r.readRisk,
 			});
-			await tick();
+			await h.begin();
 			expect(h.started).toEqual(ids.slice(0, 3));
 			r.fails.value = true;
 			await h.run();
@@ -1202,11 +1874,11 @@ describe("market-maker slate (task.1791071066)", () => {
 			]);
 			r.fails.value = false;
 			await h.run();
-			expect(h.started).toHaveLength(6);
+			expect(h.started).toHaveLength(3);
 			await h.lane.stop();
 		});
 
-		it("admits nothing before the canary start, then quotes once it passes", async () => {
+		it("discards a transition before the canary starts instead of banking it", async () => {
 			const r = riskState();
 			const h = slateLane({
 				maxMarkets: 10,
@@ -1214,7 +1886,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				risk: { ...LIMITS, canaryStartMs: SLATE_NOW + 60_000 },
 				readRisk: r.readRisk,
 			});
-			await tick();
+			await h.begin();
 			expect(h.started).toEqual([]);
 			expect(r.calls.value).toBe(0);
 			expect(h.phase("market_pending")).toEqual([
@@ -1222,10 +1894,55 @@ describe("market-maker slate (task.1791071066)", () => {
 			]);
 			h.nowRef.ms += 60_000;
 			await h.run();
-			expect(h.started).toEqual(ids.slice(0, 2));
+			expect(h.started).toEqual([]);
 			expect(h.phase("risk_reading")).toEqual([
 				expect.objectContaining({ night_loss_usd: 0, open_cost_usd: 0 }),
 			]);
+			await h.lane.stop();
+		});
+
+		it("preserves riskClear while a healthy risk refresh is pending, then drops it on failure", async () => {
+			let calls = 0;
+			let rejectPending = (_error: Error) => {};
+			const h = slateLane({
+				maxMarkets: 2,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: () => {
+					calls += 1;
+					if (calls === 1) {
+						return Promise.resolve({
+							nightStartMs: NIGHT,
+							nightLossUsd: 0,
+							totalLossUsd: 0,
+							openCostUsd: 0,
+							unmarkedShares: 0,
+						});
+					}
+					return new Promise((_resolve, reject) => {
+						rejectPending = reject;
+					});
+				},
+			});
+			await h.prepare();
+			h.nowRef.ms += 1_000;
+			required(h.candidates[0]).state.period = "1H";
+			await h.poll();
+			expect(h.started).toEqual([ids[0]]);
+			expect(h.fences[0]?.()).toBe(true);
+
+			const pendingTick = h.run();
+			await tick();
+			expect(h.fences[0]?.()).toBe(true);
+			h.nowRef.ms += 1_000;
+			required(h.candidates[1]).state.period = "1H";
+			await h.poll();
+			expect(h.started).toEqual([ids[0], ids[1]]);
+
+			rejectPending(new Error("risk temporarily down"));
+			await pendingTick;
+			await tick();
+			expect(h.fences[0]?.()).toBe(false);
 			await h.lane.stop();
 		});
 
@@ -1256,11 +1973,9 @@ describe("market-maker slate (task.1791071066)", () => {
 				risk: LIMITS,
 				readRisk: r.readRisk,
 			});
-			await tick();
+			await h.begin();
 			expect(h.started).toEqual(["0xsoc-b", "0xsoc-a"]);
-			expect(h.phase("market_refused")).toEqual([
-				expect.objectContaining({ reason: "slate_full", condition_id: ids[0] }),
-			]);
+			expect(h.started).not.toContain(ids[0]);
 			await h.lane.stop();
 		});
 
@@ -1270,7 +1985,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				live: games.slice(0, 2),
 				risk: LIMITS,
 			});
-			await tick();
+			await h.begin();
 			expect(h.started).toEqual([]);
 			expect(h.phase("risk_read_failed")).toEqual([
 				expect.objectContaining({ reason: "Error" }),

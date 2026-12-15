@@ -57,6 +57,24 @@ type Executor = {
 	) => Promise<OrderTradeFills>;
 };
 
+export type MakerObserverHandle = {
+	enable(): Promise<void>;
+	disable(): Promise<void>;
+	stop(): Promise<void>;
+};
+
+function canonicalPolicyKey(value: unknown): string {
+	if (Array.isArray(value))
+		return `[${value.map(canonicalPolicyKey).join(",")}]`;
+	if (value && typeof value === "object") {
+		const entries = Object.entries(value as Record<string, unknown>)
+			.filter(([, v]) => v !== undefined)
+			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+		return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalPolicyKey(v)}`).join(",")}}`;
+	}
+	return JSON.stringify(value) ?? "null";
+}
+
 const ORPHAN_SWEEP_INTERVAL_MS = 60_000;
 const BOOT_BACKOFF_MAX_MS = 60_000;
 
@@ -118,7 +136,12 @@ export function startMakerControlRuntime(deps: {
 		string,
 		{ revision: number; stop: () => Promise<void> }
 	>();
+	const observers = new Map<
+		string,
+		{ policyKey: string; handle: MakerObserverHandle }
+	>();
 	const busy = new Set<string>();
+	const observerBusy = new Set<string>();
 	const recovering = new Map<string, number>();
 	const orphanRecovering = new Set<string>();
 	const acknowledging = new Set<string>();
@@ -129,6 +152,10 @@ export function startMakerControlRuntime(deps: {
 	const bootBackoff = new Map<
 		string,
 		{ revision: number; failures: number; retryAt: number }
+	>();
+	const observerBackoff = new Map<
+		string,
+		{ policyKey: string; failures: number; retryAt: number }
 	>();
 	const enabledObservations = new Map<
 		string,
@@ -245,7 +272,8 @@ export function startMakerControlRuntime(deps: {
 			!fence.allows(account, row.revision)
 		)
 			return;
-		if (boot && stops.get(account)?.revision !== row.revision) return;
+		if ((boot || observeBoot) && stops.get(account)?.revision !== row.revision)
+			return;
 		let state = enabledObservations.get(account);
 		if (!state || state.revision !== row.revision) {
 			state = {
@@ -299,6 +327,11 @@ export function startMakerControlRuntime(deps: {
 				control: MakerRuntimeControl,
 		  ) => Promise<(() => Promise<void>) | undefined>)
 		| undefined;
+	let observeBoot:
+		| ((
+				control: MakerRuntimeControl,
+		  ) => Promise<MakerObserverHandle | undefined>)
+		| undefined;
 	let reading = false;
 	let orphanSweeping = false;
 	let lastOrphanSweepAt = Number.NEGATIVE_INFINITY;
@@ -309,10 +342,21 @@ export function startMakerControlRuntime(deps: {
 		const accounts = new Set<string>([
 			...controlsByAccount.keys(),
 			...stops.keys(),
+			...observers.keys(),
 		]);
 		for (const account of accounts) {
 			const row = controlsByAccount.get(account);
 			const rev = fence.revision(account);
+			const desiredKey = row
+				? canonicalPolicyKey({
+						config: row.config,
+						riskStart: row.riskStart.toISOString(),
+					})
+				: null;
+			const existingObserver = observers.get(account);
+			const observerPolicyChanged =
+				existingObserver !== undefined &&
+				desiredKey !== existingObserver.policyKey;
 			const permitted =
 				active() &&
 				row?.desiredEnabled &&
@@ -327,7 +371,11 @@ export function startMakerControlRuntime(deps: {
 			const running = stops.get(account);
 			const revisionChanged =
 				running !== undefined && row !== undefined && running.revision !== rev;
-			if ((!enabled || revisionChanged) && running && !busy.has(account)) {
+			if (
+				(!enabled || revisionChanged || observerPolicyChanged) &&
+				running &&
+				!busy.has(account)
+			) {
 				stops.delete(account);
 				busy.add(account);
 				void running
@@ -342,8 +390,117 @@ export function startMakerControlRuntime(deps: {
 							"maker lane stop failed",
 						);
 					})
-					.finally(() => busy.delete(account));
-			} else if (enabled && !running && !busy.has(account) && boot && row) {
+					.finally(() => {
+						busy.delete(account);
+						reconcile();
+					});
+			}
+			if (
+				observeBoot &&
+				existingObserver &&
+				(!active() || observerPolicyChanged) &&
+				!stops.has(account) &&
+				!busy.has(account) &&
+				!observerBusy.has(account)
+			) {
+				observers.delete(account);
+				observerBusy.add(account);
+				void existingObserver.handle
+					.stop()
+					.catch(() => {
+						deps.emit(
+							{
+								event: EVENT_NAMES.POLY_MAKER_CONTROL,
+								billing_account_id: account,
+								phase: "lane_stop_failed",
+							},
+							"maker observer stop failed",
+						);
+					})
+					.finally(() => {
+						observerBusy.delete(account);
+						reconcile();
+					});
+				continue;
+			}
+			if (
+				observeBoot &&
+				active() &&
+				row &&
+				desiredKey &&
+				!observers.has(account) &&
+				!observerBusy.has(account) &&
+				!busy.has(account)
+			) {
+				const backoff = observerBackoff.get(account);
+				if (
+					backoff &&
+					backoff.policyKey === desiredKey &&
+					performance.now() < backoff.retryAt
+				) {
+					continue;
+				}
+				observerBusy.add(account);
+				void observeBoot(row)
+					.then(async (handle) => {
+						if (!handle) {
+							const failures =
+								backoff?.policyKey === desiredKey ? backoff.failures + 1 : 1;
+							const delayMs = Math.min(
+								BOOT_BACKOFF_MAX_MS,
+								2_000 * 2 ** (failures - 1),
+							);
+							observerBackoff.set(account, {
+								policyKey: desiredKey,
+								failures,
+								retryAt: performance.now() + delayMs,
+							});
+							return;
+						}
+						observerBackoff.delete(account);
+						const currentRow = controlsByAccount.get(account);
+						const currentKey = currentRow
+							? canonicalPolicyKey({
+									config: currentRow.config,
+									riskStart: currentRow.riskStart.toISOString(),
+								})
+							: null;
+						if (!active() || currentKey !== desiredKey) {
+							await handle.stop().catch(() => {});
+						} else {
+							observers.set(account, { policyKey: desiredKey, handle });
+						}
+					})
+					.catch(() => {
+						const failures =
+							backoff?.policyKey === desiredKey ? backoff.failures + 1 : 1;
+						const delayMs = Math.min(
+							BOOT_BACKOFF_MAX_MS,
+							2_000 * 2 ** (failures - 1),
+						);
+						observerBackoff.set(account, {
+							policyKey: desiredKey,
+							failures,
+							retryAt: performance.now() + delayMs,
+						});
+					})
+					.finally(() => {
+						observerBusy.delete(account);
+						reconcile();
+					});
+				continue;
+			}
+			if (
+				enabled &&
+				!running &&
+				!busy.has(account) &&
+				row &&
+				(observeBoot
+					? existingObserver !== undefined &&
+						!observerBusy.has(account) &&
+						desiredKey === existingObserver.policyKey
+					: boot !== undefined)
+			) {
 				const backoff = bootBackoff.get(account);
 				if (
 					backoff &&
@@ -352,7 +509,16 @@ export function startMakerControlRuntime(deps: {
 				)
 					continue;
 				busy.add(account);
-				void boot(row)
+				const startExecution = observeBoot
+					? existingObserver
+						? existingObserver.handle
+								.enable()
+								.then(() => () => existingObserver.handle.disable())
+						: Promise.resolve(undefined)
+					: boot
+						? boot(row)
+						: Promise.resolve(undefined);
+				void startExecution
 					.then(async (handle) => {
 						if (!handle) {
 							const failures =
@@ -675,11 +841,32 @@ export function startMakerControlRuntime(deps: {
 	poll();
 	const timer = setInterval(poll, 1_000);
 	return {
+		capture(account: string): (() => boolean) | null {
+			const rev = fence.revision(account);
+			if (
+				rev === undefined ||
+				!active() ||
+				admitted.get(account) !== rev ||
+				!fence.allows(account, rev)
+			)
+				return null;
+			return () =>
+				active() && admitted.get(account) === rev && fence.allows(account, rev);
+		},
 		setBoot(fn: typeof boot) {
 			boot = fn;
 			reconcile();
 		},
-		async place(account: string, executor: Executor, intent: OrderIntent) {
+		setObserver(fn: typeof observeBoot) {
+			observeBoot = fn;
+			reconcile();
+		},
+		async place(
+			account: string,
+			executor: Executor,
+			intent: OrderIntent,
+			dispatchFence?: () => boolean,
+		) {
 			const rev = fence.revision(account);
 			inflight.set(account, (inflight.get(account) ?? 0) + 1);
 			try {
@@ -688,7 +875,8 @@ export function startMakerControlRuntime(deps: {
 						active() &&
 						rev !== undefined &&
 						admitted.get(account) === rev &&
-						fence.allows(account, rev);
+						fence.allows(account, rev) &&
+						(dispatchFence?.() ?? true);
 					if (allowed)
 						deps.emit(
 							{
@@ -713,6 +901,12 @@ export function startMakerControlRuntime(deps: {
 				[...stops.values()].map((entry) => entry.stop().catch(() => {})),
 			);
 			stops.clear();
+			await Promise.all(
+				[...observers.values()].map((entry) =>
+					entry.handle.stop().catch(() => {}),
+				),
+			);
+			observers.clear();
 		},
 	};
 }

@@ -2959,7 +2959,10 @@ function createContainer(): Container {
 				if (!current()) return;
 				const bootLane = async (
 					control: import("@/features/trading/maker-control-runtime").MakerRuntimeControl,
-				): Promise<(() => Promise<void>) | undefined> => {
+				): Promise<
+					| import("@/features/trading/maker-control-runtime").MakerObserverHandle
+					| undefined
+				> => {
 					const laneLabel = `${deployEnvironment}:r${control.revision}`;
 					let sources: { close(): Promise<void> } | null = null;
 					try {
@@ -2980,13 +2983,23 @@ function createContainer(): Container {
 							skip(laneLabel, "assignment_connection_missing");
 							return;
 						}
+						const entryConfig = quoteJob.resolveMarketMakerEntryConfig(
+							policy.config,
+							policy.market,
+							policy.maxMarkets,
+							laneVenue,
+						);
+						if (!entryConfig) {
+							skip(laneLabel, "invalid_entry_config");
+							return;
+						}
 						const resolvedLane: import("@/features/copy-trade/market-maker-lane/lane").ResolvedMarketMakerLane =
 							{
 								lane: laneLabel,
 								billingAccountId,
 								venue: laneVenue,
 								market: policy.market,
-								config: policy.config,
+								config: entryConfig,
 								maxMarkets: policy.maxMarkets,
 								risk: {
 									...policy.risk,
@@ -3033,8 +3046,16 @@ function createContainer(): Container {
 						const laneHandle = laneModule.startMarketMakerLane({
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
+							captureExecution: () => controlRuntime.capture(billingAccountId),
 							// task.1791071081 — the ranked universe, with truncation reported.
-							listUniverse: (window) => gamma.readSportsUniverse(window),
+							listUniverse: (window) =>
+								resolvedLane.market.kind === "ranked_universe" ||
+								resolvedLane.market.kind === "condition"
+									? gamma.readSportsUniverse(window)
+									: gamma.readSelectedUniverse(
+											window,
+											resolvedLane.market.kind,
+										),
 							listGameMarkets: (window) =>
 								resolvedLane.market.kind === "ranked_universe"
 									? gamma
@@ -3072,25 +3093,26 @@ function createContainer(): Container {
 									assignment,
 									books: marketSources.books,
 									readMetadata: marketSources.readMetadata,
-									readGame: async (conditionId) =>
-										(await gamma.readMarket(conditionId))?.state ?? null,
+									readGame: (conditionId) => gamma.readMarket(conditionId),
 									wallNow: Date.now,
 									logger: providerLog,
 								}),
 							// task.1791071082 — the leader's app connection stays open while
 							// a session quotes, so no ledger or decision write pays a reconnect.
-							startJob: (assignment, facts) =>
+							startJob: (assignment, facts, initialBatch) =>
 								withAppPoolWarm(() =>
 									quoteJob.startMarketMakerQuoteJob({
 										assignment,
 										facts,
+										initialBatch,
 										ledger: orderLedger,
 										venue: {
-											placeOrder: (intent) => {
+											placeOrder: (intent, dispatchFence) => {
 												return controlRuntime.place(
 													billingAccountId,
 													executor,
 													intent,
+													dispatchFence,
 												);
 											},
 											cancelOrder: (orderId) =>
@@ -3115,7 +3137,11 @@ function createContainer(): Container {
 							await stopLane();
 							return;
 						}
-						return stopLane;
+						return {
+							enable: () => laneHandle.setExecution(true),
+							disable: () => laneHandle.setExecution(false),
+							stop: stopLane,
+						};
 					} catch (err: unknown) {
 						await sources?.close().catch(() => {});
 						log.error(
@@ -3129,7 +3155,7 @@ function createContainer(): Container {
 						);
 					}
 				};
-				controlRuntime.setBoot(bootLane);
+				controlRuntime.setObserver(bootLane);
 			} catch (err: unknown) {
 				log.error(
 					{
