@@ -440,6 +440,7 @@ describe("current quantity authority and whole-position cost", () => {
   });
 
   it("keeps a full SELL exit closed rather than redeemable even after the market resolves winner (bug.5147)", async () => {
+    const db = getSeedDb();
     const address = `0x${"ef".repeat(20)}`;
     const conditionId = `0x${"d9".repeat(32)}`;
     const tokenId = "99100";

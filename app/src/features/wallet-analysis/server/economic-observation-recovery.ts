@@ -403,13 +403,11 @@ export function buildEconomicObservations(input: {
       payout === 0n;
     const fullSellExit =
       noSettlements &&
-      winners.length === 0 &&
       bought > 0n &&
       bought === sold &&
       (position?.current_size ?? 0) === 0;
     const resolvedLoser =
       noSettlements &&
-      winners.length === 0 &&
       bought > sold &&
       position?.current_price === 0 &&
       input.resolvedOutcomes?.get(tokenId) === "loser";
@@ -588,7 +586,7 @@ export async function recoverEconomicObservations(input: {
     }
   }
   let resolvedOutcomes: Map<string, "winner" | "loser"> | undefined;
-  if (winners.length === 0 && redeems.length === 0) {
+  if (redeems.length === 0) {
     const outcomeRows = rows<{
       token_id: string;
       terminal_outcome: string | null;

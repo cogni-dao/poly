@@ -331,6 +331,59 @@ describe("independent native economic recovery oracle", () => {
       lifetimePnlUsdc: -10,
     });
   });
+
+  it("certifies a sold-out winner (current_price=1, current_size=0) alongside a held resolved loser without settlement proof (bug.5147)", () => {
+    const cond = `0x${"e3".repeat(32)}`;
+    const winTok = "5003";
+    const loseTok = "5004";
+    const rowsOut = buildEconomicObservations({
+      walletAddress: wallet,
+      conditionId: cond,
+      fetchedAt: new Date("2026-10-16T07:00:00Z"),
+      windowStart: new Date("2026-09-11T07:00:00Z"),
+      settlements: [],
+      resolvedOutcomes: new Map([
+        [winTok, "winner" as const],
+        [loseTok, "loser" as const],
+      ]),
+      positions: [
+        {
+          condition_id: cond,
+          token_id: winTok,
+          current_price: 1,
+          total_size: 20,
+          current_size: 0,
+          first_entry_at: Math.floor(Date.parse("2026-10-10T00:00:00Z") / 1000),
+          last_event_at: Math.floor(Date.parse("2026-10-12T00:00:00Z") / 1000),
+        } as unknown as PolymarketUserPositionV2,
+        {
+          condition_id: cond,
+          token_id: loseTok,
+          current_price: 0,
+          total_size: 10,
+          current_size: 0,
+          first_entry_at: Math.floor(Date.parse("2026-10-10T00:00:00Z") / 1000),
+          last_event_at: Math.floor(Date.parse("2026-10-12T00:00:00Z") / 1000),
+        } as unknown as PolymarketUserPositionV2,
+      ],
+      activity: [
+        { type: "TRADE", id: "b-w", token_id: winTok, side: "BUY", size: 20, usdc_size: 8 } as unknown as PolymarketActivityV2,
+        { type: "TRADE", id: "s-w", token_id: winTok, side: "SELL", size: 20, usdc_size: 11 } as unknown as PolymarketActivityV2,
+        { type: "TRADE", id: "b-l", token_id: loseTok, side: "BUY", size: 10, usdc_size: 4 } as unknown as PolymarketActivityV2,
+      ],
+    });
+    expect(rowsOut).toHaveLength(2);
+    expect(rowsOut.find((r) => r.tokenId === winTok)).toMatchObject({
+      coverage: "complete",
+      lifetimePnlUsdc: 3,
+      redeemUsdc: 0,
+    });
+    expect(rowsOut.find((r) => r.tokenId === loseTok)).toMatchObject({
+      coverage: "complete",
+      lifetimePnlUsdc: -4,
+      redeemUsdc: 0,
+    });
+  });
 });
 
 describe("bounded settlement transport", () => {

@@ -363,7 +363,7 @@ describe("native economic observation persistence", () => {
                 {
                   condition_id: exitCond,
                   token_id: exitTok,
-                  current_price: 0.45,
+                  current_price: 1,
                   total_size: 20,
                   current_size: 0,
                   first_entry_at: Math.floor(Date.parse("2026-10-15T11:00:00Z") / 1000),
