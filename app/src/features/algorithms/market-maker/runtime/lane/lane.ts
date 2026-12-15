@@ -60,8 +60,10 @@
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
-
+import type { QuoteSessionState } from "@/features/trading";
+import { EVENT_NAMES } from "@/shared/observability/events";
 import {
+	MARKET_MAKER_NOT_STARTED_PERIODS,
 	type MarketMakerConfig,
 	tickScale,
 	toTicks,
@@ -72,6 +74,7 @@ import {
 	marketRankerHysteresisRule,
 	rankMarkets,
 } from "../../planner/rank-markets";
+import type { MarketMakerAssignment } from "../runtime";
 import {
 	buildMarketMakerUniverse,
 	listLiveCanaryMarkets,
@@ -87,9 +90,6 @@ import {
 	type MarketMakerRiskStopReason,
 	marketMakerRiskStop,
 } from "./risk";
-import type { MarketMakerAssignment } from "../runtime";
-import type { QuoteSessionState } from "@/features/trading";
-import { EVENT_NAMES } from "@/shared/observability/events";
 
 /**
  * Which markets a lane quotes: one fixed condition, live NBA moneylines in
@@ -114,6 +114,7 @@ export type MarketMakerMarketSelector =
 			readonly kind: "ranked_universe";
 			readonly liveSlots: number;
 			readonly paperSlots: number;
+			readonly sports?: readonly string[] | undefined;
 	  };
 
 export interface ResolvedMarketMakerLane {
@@ -216,6 +217,69 @@ export interface MarketMakerLaneDeps {
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
+/** Explicit terminal or postponed periods that never admit a market. */
+const TERMINAL_OR_POSTPONED_PERIODS: ReadonlySet<string> = new Set([
+	"POST",
+	"PPD",
+	"CAN",
+	"CANC",
+	"CANCELLED",
+	"DELAYED",
+	"ABD",
+	"SUSP",
+	"FT",
+	"VFT",
+	"FINAL",
+	"AOT",
+	"AET",
+	"WO",
+	"RET",
+]);
+
+function normalizedPeriod(period: string | null | undefined): string | null {
+	const trimmed = period?.trim().toUpperCase();
+	return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function isPreStartPeriod(period: string | null): boolean {
+	return period === null || MARKET_MAKER_NOT_STARTED_PERIODS.has(period);
+}
+
+function marketSport(market: {
+	readonly sportTag?: string | null;
+	readonly eventSlug?: string | null;
+}): string | null {
+	const raw = market.sportTag ?? market.eventSlug?.split("-")[0] ?? null;
+	const normalized = raw?.trim().toLowerCase();
+	return normalized && normalized.length > 0 ? normalized : null;
+}
+
+function isEntryTransitionLive(input: {
+	readonly soccer: boolean;
+	readonly period: string | null;
+	readonly ended: boolean | null | undefined;
+	readonly observedAtMs: number;
+	readonly startMs: number;
+}): boolean {
+	if (input.ended === true) return false;
+	if (
+		input.period !== null &&
+		TERMINAL_OR_POSTPONED_PERIODS.has(input.period)
+	) {
+		return false;
+	}
+	if (input.soccer) {
+		return input.period === "1H" && input.ended === false;
+	}
+	if (input.period !== null) {
+		return (
+			!MARKET_MAKER_NOT_STARTED_PERIODS.has(input.period) &&
+			input.ended === false
+		);
+	}
+	return input.observedAtMs >= input.startMs;
+}
+
 /** One quote session per market until an owner raises the lane's slate. */
 export const MARKET_MAKER_SLATE_DEFAULT_MARKETS = 1;
 /**
@@ -314,6 +378,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
 	const everyMs = deps.selectEveryMs ?? 60_000;
 	const selector = deps.lane.market;
+	const sportAllowlist =
+		selector.kind === "ranked_universe" &&
+		selector.sports !== undefined &&
+		selector.sports.length > 0
+			? new Set(selector.sports.map((s) => s.trim().toLowerCase()))
+			: null;
+	const sportAllowed = (market: MarketMakerGameMarket): boolean => {
+		if (!sportAllowlist) return true;
+		const sport = marketSport(market);
+		return sport !== null && sportAllowlist.has(sport);
+	};
 	const maxMarkets = marketMakerSlateSize(
 		selector.kind === "ranked_universe"
 			? Math.min(selector.liveSlots, deps.lane.maxMarkets ?? selector.liveSlots)
@@ -338,6 +413,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			unsubscribe: () => void;
 			eventId: string;
 			eventSlug: string;
+			sport: string;
 			soccer: boolean;
 			startMs: number;
 			endMs: number;
@@ -493,9 +569,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			candidate.ready = false;
 			return;
 		}
-		const period = market.state?.period?.trim().toUpperCase();
-		if (candidate.soccer && period === "NS") {
-			if (read.observedAtMs < candidate.startMs && !candidate.ready) {
+		const period = normalizedPeriod(market.state?.period);
+		if (period !== null && TERMINAL_OR_POSTPONED_PERIODS.has(period)) {
+			candidate.ready = false;
+			return;
+		}
+		if (read.observedAtMs < candidate.startMs && isPreStartPeriod(period)) {
+			if (!candidate.ready) {
 				candidate.ready = true;
 				for (const token of candidate.facts.current()?.tokens ?? [])
 					if (token.book)
@@ -506,6 +586,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						phase: "entry_ready",
 						condition_id: conditionId,
 						event_id: candidate.eventId,
+						event_slug: candidate.eventSlug,
+						sport: candidate.sport,
 						observed_at_ms: read.observedAtMs,
 					},
 					"maker pregame witness ready",
@@ -514,10 +596,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return;
 		}
 		if (
-			!candidate.soccer ||
-			period !== "1H" ||
-			market.state?.ended !== false ||
-			!candidate.ready
+			candidate.ready &&
+			period !== null &&
+			MARKET_MAKER_NOT_STARTED_PERIODS.has(period)
+		) {
+			return;
+		}
+		if (
+			!candidate.ready ||
+			!isEntryTransitionLive({
+				soccer: candidate.soccer,
+				period,
+				ended: market.state?.ended,
+				observedAtMs: read.observedAtMs,
+				startMs: candidate.startMs,
+			})
 		) {
 			candidate.ready = false;
 			return;
@@ -630,8 +723,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					Date.parse(current.state?.startedAt ?? "") === candidate.startMs &&
 					current.acceptingOrders === true &&
 					current.closed !== true &&
-					current.state?.period?.trim().toUpperCase() === "1H" &&
-					current.state.ended === false &&
+					isEntryTransitionLive({
+						soccer: candidate.soccer,
+						period: normalizedPeriod(current.state?.period),
+						ended: current.state?.ended,
+						observedAtMs: last.observedAtMs,
+						startMs: candidate.startMs,
+					}) &&
 					JSON.stringify(current.tokens) ===
 						JSON.stringify(candidate.assignment.tokens) &&
 					factsReady(candidate.assignment, candidate.facts, at);
@@ -662,6 +760,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					phase: "entry_transition",
 					condition_id: conditionId,
 					event_id: candidate.eventId,
+					event_slug: candidate.eventSlug,
+					sport: candidate.sport,
 					observed_at_ms: read.observedAtMs,
 					window_ms: deps.lane.config.firstEntryWindowMs,
 				},
@@ -720,7 +820,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						truncatedByType: {},
 						pageCapRows: null,
 					};
-			const universe = buildMarketMakerUniverse(read.markets, nowMs);
+			const scopedMarkets = sportAllowlist
+				? read.markets.filter(sportAllowed)
+				: read.markets;
+			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
 			const result = rankMarkets({
 				markets: universe.eligible,
 				nowMs,
@@ -742,7 +845,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 			logRank(universe, result, market.paperSlots, read);
 			return {
-				candidates: read.markets,
+				candidates: scopedMarkets,
 				complete,
 				ids: result.admit,
 				planned: result.live,
@@ -796,8 +899,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const byId = new Map(markets.map((m) => [m.conditionId, m]));
 		const eligible = markets.filter((m) => {
 			const start = Date.parse(m.state?.startedAt ?? "");
+			const period = normalizedPeriod(m.state?.period);
 			return (
+				sportAllowed(m) &&
 				m.state?.ended !== true &&
+				!(period !== null && TERMINAL_OR_POSTPONED_PERIODS.has(period)) &&
 				Number.isFinite(start) &&
 				start <= time + deps.lane.config.lookaheadMs &&
 				(start > time ||
@@ -919,7 +1025,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					unsubscribe: () => {},
 					eventId: market.eventId,
 					eventSlug: market.eventSlug,
-					soccer: market.sportTag === "soccer",
+					sport: marketSport(market) ?? "unknown",
+					soccer: market.sportTag?.trim().toLowerCase() === "soccer",
 					startMs: Date.parse(market.state.startedAt),
 					endMs: Date.parse(market.endDate),
 					ready: false,

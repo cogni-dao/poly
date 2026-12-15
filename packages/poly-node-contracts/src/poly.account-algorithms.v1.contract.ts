@@ -57,6 +57,11 @@ export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 			kind: z.literal("ranked_universe"),
 			liveSlots: z.number().int().min(0).max(20),
 			paperSlots: z.number().int().min(0).max(50),
+			sports: z
+				.array(z.string().trim().min(1).max(32))
+				.min(1)
+				.max(50)
+				.optional(),
 		})
 		.strict(),
 ]);

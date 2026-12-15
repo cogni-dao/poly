@@ -15,8 +15,8 @@ import {
 	GAMMA_UNIVERSE_PAGE_CAP_ROWS,
 	GammaLiveGameClient,
 } from "@/adapters/server/market-data/gamma-live-game";
-import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
 import {
+	DEFAULT_MARKET_MAKER_CONFIG,
 	MARKET_RANKER_CONFIG,
 	type MarketRankInput,
 	rankMarkets,
@@ -24,8 +24,8 @@ import {
 import {
 	buildMarketMakerUniverse,
 	type MarketMakerGameMarket,
+	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
-import { startMarketMakerLane } from "@/features/algorithms/market-maker/runtime";
 
 const NOW = Date.parse("2026-12-13T03:00:00Z");
 const STARTED = "2026-12-13T02:30:00Z";
@@ -592,6 +592,86 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 					u.searchParams.get("tag_id") === null,
 			),
 		).toHaveLength(25);
+	});
+
+	it("pads Band 1 endDateMax to now+12h, reads Band 2 +7d moneylines, deduplicates by conditionId with soccer precedence, and reports Band 2 truncation", async () => {
+		const seen: Array<{
+			tag: string | null;
+			type: string | null;
+			min: string | null;
+			max: string | null;
+		}> = [];
+		const fetchImpl = (async (input: string) => {
+			const url = new URL(input);
+			const tag = url.searchParams.get("tag_id");
+			const type = url.searchParams.get("sports_market_types");
+			const min = url.searchParams.get("end_date_min");
+			const max = url.searchParams.get("end_date_max");
+			const offset = Number(url.searchParams.get("offset"));
+			if (offset === 0) seen.push({ tag, type, min, max });
+			const isBand2 =
+				min === new Date(NOW - 3_600_000 + 6 * 86_400_000).toISOString();
+			let body: unknown[] = [];
+			if (tag === GAMMA_SOCCER_TAG_ID && type === "moneyline" && offset === 0) {
+				body = [row("0xshared-soc", "epl-a-b-2026-12-13", "moneyline")];
+			} else if (
+				tag === null &&
+				type === "moneyline" &&
+				!isBand2 &&
+				offset === 0
+			) {
+				body = [
+					row("0xshared-soc", "epl-a-b-2026-12-13", "moneyline"),
+					row("0xband1-dota", "dota2-a-b-2026-12-13", "moneyline"),
+				];
+			} else if (tag === null && type === "moneyline" && isBand2) {
+				if (offset === 0) {
+					body = [
+						row("0xband1-dota", "dota2-a-b-2026-12-13", "moneyline"),
+						row("0xband2-itf", "itf-a-b-2026-12-13", "moneyline"),
+						...Array.from({ length: 98 }, (_, i) =>
+							row(`0xb2-${i}`, `atp-g${i}`, "moneyline"),
+						),
+					];
+				} else {
+					body = Array.from({ length: 100 }, (_, i) =>
+						row(`0xb2-${offset + i}`, `atp-g${offset + i}`, "moneyline"),
+					);
+				}
+			}
+			return new Response(JSON.stringify(body), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const read = await new GammaLiveGameClient({
+			fetchImpl,
+			now: () => NOW,
+		}).readSportsUniverse({
+			endDateMin: new Date(NOW - 3_600_000),
+			endDateMax: new Date(NOW + 4 * 3_600_000),
+		});
+
+		expect(seen).toContainEqual({
+			tag: null,
+			type: "moneyline",
+			min: new Date(NOW - 3_600_000).toISOString(),
+			max: new Date(NOW + 12 * 3_600_000).toISOString(),
+		});
+		expect(seen).toContainEqual({
+			tag: null,
+			type: "moneyline",
+			min: new Date(NOW - 3_600_000 + 6 * 86_400_000).toISOString(),
+			max: new Date(NOW + 4 * 3_600_000 + 7 * 86_400_000).toISOString(),
+		});
+		expect(read.truncatedByType).toEqual({
+			"all:moneyline:buffer7d": GAMMA_UNIVERSE_PAGE_CAP_ROWS,
+		});
+		const byId = new Map(read.markets.map((m) => [m.conditionId, m]));
+		expect(byId.get("0xshared-soc")?.sportTag).toBe("soccer");
+		expect(byId.get("0xband1-dota")?.sportTag).toBe("dota2");
+		expect(byId.get("0xband2-itf")?.sportTag).toBe("itf");
+		expect(
+			read.markets.filter((m) => m.conditionId === "0xband1-dota"),
+		).toHaveLength(1);
 	});
 });
 

@@ -46,6 +46,11 @@ export const GAMMA_UNIVERSE_MAX_PAGES = 25;
 /** Rows one list can return before it counts as truncated. */
 export const GAMMA_UNIVERSE_PAGE_CAP_ROWS =
 	GAMMA_UNIVERSE_MAX_PAGES * PAGE_LIMIT;
+/** Band 1 minimum future horizon for esports/mid-window `endDate` (start + 6 h). */
+const GAMMA_UNIVERSE_BAND1_MIN_PAD_MS = 12 * 3_600_000;
+/** Band 2 offset bounds for sports whose `endDate` is `startTime + 7 d` (tennis, cricket, KBL). */
+const GAMMA_UNIVERSE_BAND2_OFFSET_MIN_MS = 6 * 86_400_000;
+const GAMMA_UNIVERSE_BAND2_OFFSET_MAX_MS = 7 * 86_400_000;
 /** The market types the ranked universe lists for every sport. */
 const UNIVERSE_MARKET_TYPES = Object.freeze(["moneyline", "spreads", "totals"]);
 
@@ -217,17 +222,20 @@ export interface GammaLiveGameClientConfig {
 	readonly baseUrl?: string;
 	readonly timeoutMs?: number;
 	readonly fetchImpl?: typeof fetch;
+	readonly now?: () => number;
 }
 
 export class GammaLiveGameClient {
 	private readonly baseUrl: string;
 	private readonly timeoutMs: number;
 	private readonly fetchImpl: typeof fetch;
+	private readonly now: () => number;
 
 	constructor(config?: GammaLiveGameClientConfig) {
 		this.baseUrl = config?.baseUrl ?? DEFAULT_GAMMA_BASE_URL;
 		this.timeoutMs = config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.fetchImpl = config?.fetchImpl ?? fetch;
+		this.now = config?.now ?? Date.now;
 	}
 
 	private async read(url: URL): Promise<GammaMarketGame[]> {
@@ -453,18 +461,57 @@ export class GammaLiveGameClient {
 		endDateMin: Date;
 		endDateMax: Date;
 	}): Promise<GammaSportsUniverse> {
+		const band1Window = {
+			endDateMin: window.endDateMin,
+			endDateMax: new Date(
+				Math.max(
+					window.endDateMax.getTime(),
+					this.now() + GAMMA_UNIVERSE_BAND1_MIN_PAD_MS,
+				),
+			),
+		};
+		const band2Window = {
+			endDateMin: new Date(
+				window.endDateMin.getTime() + GAMMA_UNIVERSE_BAND2_OFFSET_MIN_MS,
+			),
+			endDateMax: new Date(
+				window.endDateMax.getTime() + GAMMA_UNIVERSE_BAND2_OFFSET_MAX_MS,
+			),
+		};
 		const lists = [
-			{ key: "soccer:moneyline", tag: GAMMA_SOCCER_TAG_ID, type: "moneyline" },
-			{ key: "soccer:spreads", tag: GAMMA_SOCCER_TAG_ID, type: "spreads" },
+			{
+				key: "soccer:moneyline",
+				tag: GAMMA_SOCCER_TAG_ID,
+				type: "moneyline",
+				window: band1Window,
+			},
+			{
+				key: "soccer:spreads",
+				tag: GAMMA_SOCCER_TAG_ID,
+				type: "spreads",
+				window: band1Window,
+			},
 			...UNIVERSE_MARKET_TYPES.map((type) => ({
 				key: `all:${type}`,
 				tag: null,
 				type,
+				window: band1Window,
 			})),
+			{
+				key: "all:moneyline:buffer7d",
+				tag: null,
+				type: "moneyline",
+				window: band2Window,
+			},
 		];
 		const reads = await Promise.all(
 			lists.map((list) =>
-				this.pageTagged(window, list.tag, list.type, GAMMA_UNIVERSE_MAX_PAGES),
+				this.pageTagged(
+					list.window,
+					list.tag,
+					list.type,
+					GAMMA_UNIVERSE_MAX_PAGES,
+				),
 			),
 		);
 		const truncatedByType: Record<string, number> = {};

@@ -25,33 +25,29 @@ import {
 	type MarketMakerTokenMetadata,
 } from "@/features/algorithms/market-maker";
 import {
+	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
+	createMarketMakerRiskReader,
 	gameFromState,
 	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
 	listLiveNbaMoneylinesAndTotals,
 	listLiveSoccerTeamWinsAndSpreads,
-	type MarketMakerBookUpdate,
-	type MarketMakerGameMarket,
-	selectLiveNbaMoneyline,
-} from "@/features/algorithms/market-maker/runtime";
-import {
 	MARKET_MAKER_LIVE_SLATE_MAX_MARKETS,
 	MARKET_MAKER_SLATE_MAX_MARKETS,
-	marketMakerAssignment,
-	marketMakerSlateSize,
-	planMarketMakerSlate,
-	startMarketMakerLane,
-} from "@/features/algorithms/market-maker/runtime";
-import {
-	createMarketMakerRiskReader,
+	type MarketMakerBookUpdate,
+	type MarketMakerGameMarket,
 	type MarketMakerRiskLimits,
 	type MarketMakerRiskReading,
+	marketMakerAssignment,
 	marketMakerNightStartMs,
 	marketMakerRiskStop,
+	marketMakerSlateSize,
 	measureMarketMakerRisk,
+	planMarketMakerSlate,
+	selectLiveNbaMoneyline,
+	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
-import { createMarketMakerDecider } from "@/features/algorithms/market-maker/runtime";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 const gamma = JSON.parse(
@@ -2316,5 +2312,444 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		]);
 		expect(misaligned?.outcomePrices).toBeNull();
 		expect(misaligned?.volumeUsd).toBeNull();
+	});
+});
+
+describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)", () => {
+	const BASE_NOW = Date.parse("2026-12-15T07:00:00Z");
+	const TOKENS = [
+		{ tokenId: TOKEN_A, outcome: "TeamA" },
+		{ tokenId: TOKEN_B, outcome: "TeamB" },
+	];
+
+	function allSportsHarness(opts: {
+		readonly markets: Array<{
+			readonly conditionId: string;
+			readonly eventSlug: string;
+			readonly sportTag: string | null;
+			readonly startMs: number;
+			readonly endMs?: number;
+			readonly period: string | null;
+			readonly ended?: boolean | null;
+			readonly volumeUsd?: number;
+		}>;
+		readonly sports?: readonly string[];
+		readonly startOffsetMs?: number;
+	}) {
+		const clock = { ms: BASE_NOW + (opts.startOffsetMs ?? 0) };
+		const timers: Array<() => void> = [];
+		const callbacks = new Map<string, () => void>();
+		const bookCallbacks = new Map<string, () => void>();
+		const started: string[] = [];
+		const fences = new Map<string, () => boolean>();
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const candidates = opts.markets.map((m) => ({
+			conditionId: m.conditionId,
+			eventId: `evt-${m.conditionId}`,
+			eventSlug: m.eventSlug,
+			marketSlug: `${m.eventSlug}-ml`,
+			sportTag: m.sportTag,
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			tokens: TOKENS,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			bestBid: 0.45,
+			bestAsk: 0.5,
+			volumeUsd: m.volumeUsd ?? 10_000,
+			endDate: new Date(m.endMs ?? m.startMs + 6 * 3_600_000).toISOString(),
+			state: {
+				teams: [],
+				period: m.period,
+				ended: m.ended ?? false,
+				score: null,
+				startedAt: new Date(m.startMs).toISOString(),
+				finishedAt: null,
+				sport: m.sportTag ?? m.eventSlug.split("-")[0] ?? null,
+			},
+		}));
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: {
+					kind: "ranked_universe",
+					liveSlots: 10,
+					paperSlots: 0,
+					...(opts.sports !== undefined ? { sports: opts.sports } : {}),
+				},
+				maxMarkets: 10,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 10 },
+			},
+			listGameMarkets: async () => candidates,
+			listUniverse: async () => ({
+				markets: candidates,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => {
+				const market = required(
+					candidates.find((c) => c.conditionId === assignment.conditionId),
+				);
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						game: null,
+						tokens: TOKENS.map((token) => ({
+							...token,
+							book: {
+								...required(top(token.tokenId, 0.45, 0.5).book),
+								observedAtMs: clock.ms,
+							},
+							metadata: { ...RULES, observedAtMs: clock.ms },
+						})),
+					}),
+					gameObservation: () => ({ market, observedAtMs: clock.ms }),
+					subscribe: (callback) => {
+						bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
+						return () => bookCallbacks.delete(assignment.conditionId);
+					},
+					subscribeGame: (callback) => {
+						callbacks.set(assignment.conditionId, callback);
+						return () => callbacks.delete(assignment.conditionId);
+					},
+					stop() {},
+					refresh: async () => {},
+					bookQuality: () => ({}),
+				};
+			},
+			startJob: (assignment, _facts, initialBatch) => {
+				started.push(assignment.conditionId);
+				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: capture,
+			now: () => clock.ms,
+			monotonicNow: () => clock.ms,
+			setTimeout: ((fn: () => void) => {
+				timers.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+		const prepare = async () => {
+			await lane.setExecution(true);
+			await settle();
+		};
+		const poll = async (id?: string) => {
+			if (id) {
+				bookCallbacks.get(id)?.();
+				callbacks.get(id)?.();
+			} else {
+				for (const cb of [...bookCallbacks.values()]) cb();
+				for (const cb of [...callbacks.values()]) cb();
+			}
+			await settle();
+		};
+		const run = async () => {
+			timers.shift()?.();
+			await settle();
+		};
+		const advanceTo = (targetMs: number) => {
+			while (clock.ms + 4_000 < targetMs) {
+				clock.ms += 4_000;
+				for (const cb of [...bookCallbacks.values()]) cb();
+			}
+			clock.ms = targetMs;
+			for (const cb of [...bookCallbacks.values()]) cb();
+		};
+		return {
+			lane,
+			clock,
+			candidates,
+			started,
+			fences,
+			lines,
+			observed: () => [...callbacks.keys()],
+			prepare,
+			poll,
+			run,
+			advanceTo,
+		};
+	}
+
+	it("admits soccer pre-start null -> 1H and NS -> 1H (preserving ready across brief NS delay past startMs)", async () => {
+		const startMs = BASE_NOW + 10_000;
+		const h = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xsoc-null",
+					eventSlug: "aus-ade-bri-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+				},
+				{
+					conditionId: "0xsoc-ns",
+					eventSlug: "epl-ars-che-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: "NS",
+				},
+			],
+		});
+		await h.prepare();
+		expect(h.observed().sort()).toEqual(["0xsoc-ns", "0xsoc-null"]);
+		expect(h.lines.filter((l) => l.phase === "entry_ready")).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					condition_id: "0xsoc-null",
+					event_slug: "aus-ade-bri-2026-12-15",
+					sport: "soccer",
+				}),
+				expect.objectContaining({
+					condition_id: "0xsoc-ns",
+					event_slug: "epl-ars-che-2026-12-15",
+					sport: "soccer",
+				}),
+			]),
+		);
+
+		h.advanceTo(startMs + 1_000);
+		// NS survives past startMs; null -> 1H transitions immediately.
+		required(h.candidates[0]).state.period = "1H";
+		await h.poll("0xsoc-null");
+		await h.poll("0xsoc-ns");
+		expect(h.started).toEqual(["0xsoc-null"]);
+		expect(h.fences.get("0xsoc-null")?.()).toBe(true);
+
+		// Delayed NS transitions to 1H on the next poll.
+		h.clock.ms += 2_000;
+		required(h.candidates[1]).state.period = "1H";
+		await h.poll("0xsoc-ns");
+		expect(h.started).toEqual(["0xsoc-null", "0xsoc-ns"]);
+		expect(h.fences.get("0xsoc-ns")?.()).toBe(true);
+		await h.lane.stop();
+	});
+
+	it("rejects soccer POST and soccer null crossing startMs without entering even on later 1H", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const h = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xsoc-post",
+					eventSlug: "epl-post-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: "NS",
+				},
+				{
+					conditionId: "0xsoc-dead-null",
+					eventSlug: "ja3-dead-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+				},
+				{
+					conditionId: "0xsoc-already-post",
+					eventSlug: "epl-pre-post-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: "POST",
+				},
+			],
+		});
+		await h.prepare();
+		// POST in initial list is excluded from preparation.
+		expect(h.observed().sort()).toEqual(["0xsoc-dead-null", "0xsoc-post"]);
+
+		h.clock.ms += 10_000;
+		required(h.candidates[0]).state.period = "POST";
+		await h.poll("0xsoc-post");
+
+		h.clock.ms = startMs + 1_000;
+		await h.poll("0xsoc-dead-null");
+
+		// Even if 1H arrives later, ready was cleared and cannot re-arm past startMs.
+		h.clock.ms += 5_000;
+		required(h.candidates[0]).state.period = "1H";
+		required(h.candidates[1]).state.period = "1H";
+		await h.poll();
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("admits non-soccer Scheduled -> live, null -> S1, and null crossing startMs with allowsDispatch true", async () => {
+		const startMs = BASE_NOW + 10_000;
+		const h = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xbbl",
+					eventSlug: "cricbbl-sys-mel-2026-12-15",
+					sportTag: "cricbbl",
+					startMs,
+					endMs: startMs + 7 * 86_400_000,
+					period: "Scheduled",
+				},
+				{
+					conditionId: "0xitf",
+					eventSlug: "itf-a-b-2026-12-15",
+					sportTag: "itf",
+					startMs,
+					endMs: startMs + 7 * 86_400_000,
+					period: null,
+				},
+				{
+					conditionId: "0xdota",
+					eventSlug: "dota2-ts-fal-2026-12-15",
+					sportTag: "dota2",
+					startMs,
+					endMs: startMs + 6 * 3_600_000,
+					period: null,
+					ended: null,
+				},
+			],
+		});
+		await h.prepare();
+		expect(h.observed().sort()).toEqual(["0xbbl", "0xdota", "0xitf"]);
+
+		h.advanceTo(startMs);
+		await h.poll("0xbbl");
+		expect(h.started).toEqual([]);
+		await h.poll("0xdota");
+		expect(h.started).toEqual(["0xdota"]);
+		expect(h.fences.get("0xdota")?.()).toBe(true);
+
+		// Cricket flips Scheduled -> LIVE; tennis flips null -> S1.
+		h.advanceTo(startMs + 2_000);
+		required(h.candidates[0]).state.period = "LIVE";
+		required(h.candidates[1]).state.period = "S1";
+		await h.poll("0xbbl");
+		await h.poll("0xitf");
+		expect(h.started).toEqual(["0xdota", "0xbbl", "0xitf"]);
+		expect(h.fences.get("0xbbl")?.()).toBe(true);
+		expect(h.fences.get("0xitf")?.()).toBe(true);
+
+		// Terminal transition during firstEntryWindowMs immediately closes allowsDispatch().
+		required(h.candidates[1]).state.period = "FT";
+		expect(h.fences.get("0xitf")?.()).toBe(false);
+		await h.lane.stop();
+	});
+
+	it("refuses late admission without a pre-start witness for both soccer and non-soccer", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const h = allSportsHarness({
+			startOffsetMs: 30_000, // Already at startMs on first scan.
+			markets: [
+				{
+					conditionId: "0xlate-soc",
+					eventSlug: "epl-late-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: "1H",
+				},
+				{
+					conditionId: "0xlate-itf",
+					eventSlug: "itf-late-2026-12-15",
+					sportTag: "itf",
+					startMs,
+					period: "S1",
+				},
+				{
+					conditionId: "0xlate-dota",
+					eventSlug: "dota2-late-2026-12-15",
+					sportTag: "dota2",
+					startMs,
+					period: null,
+				},
+			],
+		});
+		await h.prepare();
+		await h.run();
+		expect(h.observed()).toEqual([]);
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("filters ranked_universe by optional case-insensitive sports allowlist and bounds prepare by startedAt", async () => {
+		const startSoon = BASE_NOW + 10_000;
+		const startFar = BASE_NOW + 3 * 86_400_000; // Outside 4h lookahead even if returned in +7d band.
+		const filtered = allSportsHarness({
+			sports: ["Dota2", "SOCCER"],
+			markets: [
+				{
+					conditionId: "0xdota-ok",
+					eventSlug: "dota2-a-b-2026-12-15",
+					sportTag: "dota2",
+					startMs: startSoon,
+					period: null,
+				},
+				{
+					conditionId: "0xsoc-ok",
+					eventSlug: "epl-a-b-2026-12-15",
+					sportTag: "soccer",
+					startMs: startSoon,
+					period: "NS",
+				},
+				{
+					conditionId: "0xnba-out",
+					eventSlug: "nba-a-b-2026-12-15",
+					sportTag: null,
+					startMs: startSoon,
+					period: "NS",
+				},
+				{
+					conditionId: "0xitf-out",
+					eventSlug: "itf-a-b-2026-12-15",
+					sportTag: "itf",
+					startMs: startSoon,
+					period: null,
+				},
+			],
+		});
+		await filtered.prepare();
+		expect(filtered.observed().sort()).toEqual(["0xdota-ok", "0xsoc-ok"]);
+		filtered.advanceTo(startSoon);
+		required(filtered.candidates[1]).state.period = "1H";
+		await filtered.poll();
+		expect(filtered.started.sort()).toEqual(["0xdota-ok", "0xsoc-ok"]);
+		await filtered.lane.stop();
+
+		const allSports = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xitf-soon",
+					eventSlug: "itf-soon-2026-12-15",
+					sportTag: "itf",
+					startMs: startSoon,
+					endMs: startSoon + 7 * 86_400_000,
+					period: null,
+				},
+				{
+					conditionId: "0xitf-far",
+					eventSlug: "itf-far-2026-12-18",
+					sportTag: "itf",
+					startMs: startFar,
+					endMs: startFar + 7 * 86_400_000,
+					period: null,
+				},
+			],
+		});
+		await allSports.prepare();
+		expect(allSports.observed()).toEqual(["0xitf-soon"]);
+		await allSports.lane.stop();
 	});
 });
