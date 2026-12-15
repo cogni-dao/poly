@@ -510,6 +510,18 @@ export const PolyAttemptOutcomeFilterSchema = z.enum([
   "all",
 ]);
 
+export const PolyAlgorithmIdSchema = z.enum([
+  "poly.copy-mirror.min-bet",
+  "poly.copy-mirror.target-percentile",
+  "poly.copy-mirror.target-percentile-scaled",
+  "poly.copy-mirror.fill-exact",
+  "poly.copy-mirror.position-gap",
+  // task.1791071054 — quote-session decision rows; without it recent-attempts
+  // reads them as legacy_attempt_without_lineage.
+  "poly.market-maker.two-sided",
+  "poly.late-settle",
+]);
+
 const PolyAccountRecentAttemptsQueryFields = {
     mode: PolyCopyOperationsModeFilterSchema.default("all"),
     /**
@@ -520,6 +532,7 @@ const PolyAccountRecentAttemptsQueryFields = {
      */
     outcome: PolyAttemptOutcomeFilterSchema.default("all"),
     target_id: z.string().uuid().optional(),
+    algorithm_id: PolyAlgorithmIdSchema.optional(),
     since: OptionalIsoTimestampSchema,
     until: OptionalIsoTimestampSchema,
     /**
@@ -660,17 +673,6 @@ export const PolyAttemptOutcomeResolutionSchema = z.discriminatedUnion(
     }),
   ],
 );
-
-export const PolyAlgorithmIdSchema = z.enum([
-  "poly.copy-mirror.min-bet",
-  "poly.copy-mirror.target-percentile",
-  "poly.copy-mirror.target-percentile-scaled",
-  "poly.copy-mirror.fill-exact",
-  "poly.copy-mirror.position-gap",
-  // task.1791071054 — quote-session decision rows; without it recent-attempts
-  // reads them as legacy_attempt_without_lineage.
-  "poly.market-maker.two-sided",
-]);
 
 export const PolyCopyTradeAttemptSchema = z.object({
   /** The decision row's uuid. Stable, and half of the keyset cursor. */

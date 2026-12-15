@@ -224,7 +224,7 @@ export function TradingWalletCard(): ReactElement {
           </p>
         ) : !isPaper && statusData?.connected && !statusData.trading_ready ? (
           <OnboardingCta
-            message="Trading not enabled — finish approvals to copy-trade."
+            message="Trading not enabled — finish approvals to start trading."
             ctaLabel="Enable trading →"
             href="/credits"
           />

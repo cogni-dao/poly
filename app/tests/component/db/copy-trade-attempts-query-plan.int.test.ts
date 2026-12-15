@@ -46,6 +46,8 @@ import { copyTradeAttemptsSelect } from "@/features/wallet-analysis/server/copy-
 import { billingAccounts, users } from "@/shared/db/schema";
 
 const TAPE_INDEX = "poly_copy_trade_decisions_account_tape_idx";
+const ALGO_TAPE_INDEX =
+  "poly_copy_trade_decisions_account_algorithm_tape_idx";
 /**
  * The TARGET account is the large one on purpose. The tape index earns its
  * keep by letting `LIMIT` stop early instead of sorting the account; with only
@@ -146,7 +148,9 @@ describe("copy-trade attempt tape query plan", () => {
     await seedDb.execute(sql`
       INSERT INTO poly_copy_trade_decisions (
         billing_account_id, created_by_user_id, target_id, fill_id,
-        outcome, reason, intent, decided_at, mode
+        outcome, reason, intent, decided_at, mode,
+        algorithm_id, algorithm_version_id, config_hash,
+        input_snapshot_id, assignment_id, correlation_id
       )
       SELECT
         ${backgroundAccountId},
@@ -157,7 +161,8 @@ describe("copy-trade attempt tape query plan", () => {
         'plan-background-reason',
         jsonb_build_object('market_id', 'plan-market-' || (n % 200), 'side', 'BUY'),
         TIMESTAMPTZ '2026-10-01 00:00:00+00' + n * INTERVAL '1 second',
-        'paper'
+        'paper',
+        NULL, NULL, NULL, NULL, NULL, NULL
       FROM generate_series(1, ${BACKGROUND_DECISIONS}) AS n  -- second tenant
       UNION ALL
       SELECT
@@ -169,7 +174,13 @@ describe("copy-trade attempt tape query plan", () => {
         'plan-target-reason',
         jsonb_build_object('market_id', 'target-market-' || (n % 20), 'side', 'BUY'),
         TIMESTAMPTZ '2025-01-01 00:00:00+00' + n * INTERVAL '1 second',
-        'paper'
+        'paper',
+        CASE WHEN n <= 5 THEN 'poly.market-maker.two-sided' ELSE NULL END,
+        CASE WHEN n <= 5 THEN 'sha256:' || repeat('a', 64) ELSE NULL END,
+        CASE WHEN n <= 5 THEN 'sha256:' || repeat('b', 64) ELSE NULL END,
+        CASE WHEN n <= 5 THEN 'sha256:' || repeat('c', 64) ELSE NULL END,
+        CASE WHEN n <= 5 THEN 'market-maker:local' ELSE NULL END,
+        CASE WHEN n <= 5 THEN 'plan-corr-' || n ELSE NULL END
       FROM generate_series(1, ${TARGET_DECISIONS}) AS n  -- account under test
     `);
 
@@ -263,5 +274,26 @@ describe("copy-trade attempt tape query plan", () => {
     expect(hasDecisionsSeqScan(nodes)).toBe(false);
     expect(largestSortRows(nodes)).toBeLessThan(LARGE_SORT_ROWS);
     expect(document.Plan["Actual Rows"]).toBeLessThanOrEqual(PAGE_LIMIT + 1);
+  }, 60_000);
+
+  it("seeks the algorithm tape index when filtering by algorithm_id", async () => {
+    const document = readExplainDocument(
+      await explain(
+        copyTradeAttemptsSelect(
+          { ...baseQuery, algorithm_id: "poly.market-maker.two-sided" },
+          CAPTURED_AT,
+          null,
+          PAGE_LIMIT
+        )
+      )
+    );
+    const nodes = flattenPlan(document.Plan);
+
+    expect(
+      nodes.find((node) => node["Index Name"] === ALGO_TAPE_INDEX)
+    ).toBeDefined();
+    expect(hasDecisionsSeqScan(nodes)).toBe(false);
+    expect(largestSortRows(nodes)).toBeLessThan(LARGE_SORT_ROWS);
+    expect(document["Execution Time"]).toBeLessThan(PLAN_EXECUTION_BUDGET_MS);
   }, 60_000);
 });

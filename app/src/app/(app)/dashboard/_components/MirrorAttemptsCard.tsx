@@ -42,19 +42,12 @@ import {
 } from "@/components";
 import { cn } from "@/shared/util/cn";
 import { fetchCopyTradeAttempts } from "../_api/fetchCopyTradeAttempts";
+import { summarizeLedgerError } from "./summarizeLedgerError";
 
 const REFETCH_MS = 30_000;
 const ROW_LIMIT = 25;
 
-/** Compress the adapter's message to the operative clause. */
-export function summarizeLedgerError(error: string | null): string | null {
-  if (!error) return null;
-  const clob = /clob_error="([^"]+)"/.exec(error);
-  if (clob?.[1]) return clob[1];
-  const reason = /reason="([^"]+)"/.exec(error);
-  if (reason?.[1]) return reason[1];
-  return error.length > 160 ? `${error.slice(0, 160)}…` : error;
-}
+export { summarizeLedgerError };
 
 /** Prefer a human title and never present a binary outcome index as a market. */
 export function marketLabel(row: PolyCopyTradeOrderRow): string {

@@ -68,7 +68,7 @@ const STATEMENT_TIMEOUT_MS = 10_000;
 const POLYMARKET_LEDGER_PREFIX = "prediction-market:polymarket:";
 /** Anchored prefix pattern for `regexp_replace`. Precomputed so the SQL
  * template below contains no nested template literal. */
-const LEDGER_PREFIX_PATTERN = "^" + POLYMARKET_LEDGER_PREFIX;
+const LEDGER_PREFIX_PATTERN = `^${POLYMARKET_LEDGER_PREFIX}`;
 
 /**
  * A tape older than this is reported `stale`. Chosen to be a few mirror poll
@@ -222,6 +222,14 @@ function targetFilter(targetId: string | undefined): SQL {
     : sql`d.target_id = ${targetId}::uuid`;
 }
 
+function algorithmFilter(
+  algorithmId: PolyAccountRecentAttemptsQuery["algorithm_id"]
+): SQL {
+  return algorithmId === undefined
+    ? sql`TRUE`
+    : sql`d.algorithm_id = ${algorithmId}`;
+}
+
 /**
  * The exact production query, exported so a real-Postgres test can `EXPLAIN` it
  * and assert the keyset index is used rather than a sort over the account.
@@ -335,6 +343,7 @@ export function copyTradeAttemptsSelect(
       AND ${modeFilter(query.mode)}
       AND ${outcomeFilter(query.outcome)}
       AND ${targetFilter(query.target_id)}
+      AND ${algorithmFilter(query.algorithm_id)}
       AND ${windowFilter(query)}
       AND ${cursorFilter(cursor)}
     ORDER BY d.decided_at DESC, d.id DESC
@@ -551,26 +560,35 @@ export async function getRecentAttemptsForAccount(
   const cursor = query.cursor ? decodeAttemptCursor(query.cursor) : null;
   const limit = Math.min(query.limit, POLY_COPY_ATTEMPTS_MAX_LIMIT);
 
-  // Freshness probe: the newest attempt at or before the cutoff, ignoring every
-  // other filter so "stale" describes the TAPE, not the current slice.
+  // Freshness probe: single-row index seek on `poly_copy_trade_decisions_account_tape_idx`
+  // (or `poly_copy_trade_decisions_account_algorithm_tape_idx` when `algorithm_id` is set).
   const freshnessRows = rowsOf<{ most_recent: Date | string | null }>(
     await tx.execute(sql`
-      SELECT max(d.decided_at) AS most_recent
+      SELECT d.decided_at AS most_recent
       FROM poly_copy_trade_decisions d
       WHERE d.billing_account_id = ${query.billing_account_id}
         AND d.decided_at <= ${capturedAt}::timestamptz
+        AND ${algorithmFilter(query.algorithm_id)}
+      ORDER BY d.decided_at DESC, d.id DESC
+      LIMIT 1
     `)
   );
   const mostRecentAttemptAt = toIso(freshnessRows[0]?.most_recent ?? null);
 
-  // No tape at all and no cursor -> indistinguishable not-found.
-  if (mostRecentAttemptAt === null && cursor === null) return null;
+  // No tape at all and no cursor -> indistinguishable not-found (unless scoped
+  // to an algorithm filter, which legitimately reports never_attempted).
+  if (mostRecentAttemptAt === null && cursor === null && !query.algorithm_id) {
+    return null;
+  }
 
-  const rawRows = rowsOf<AttemptRow>(
-    await tx.execute(
-      copyTradeAttemptsSelect(query, capturedAt, cursor, limit)
-    )
-  );
+  const rawRows =
+    mostRecentAttemptAt === null && cursor === null
+      ? []
+      : rowsOf<AttemptRow>(
+          await tx.execute(
+            copyTradeAttemptsSelect(query, capturedAt, cursor, limit)
+          )
+        );
 
   // limit+1 was fetched, so truncation is OBSERVED rather than inferred.
   const truncated = rawRows.length > limit;

@@ -520,6 +520,7 @@ describe("account read contract lists the families that write decision rows", ()
 			"poly.copy-mirror.fill-exact",
 			"poly.copy-mirror.position-gap",
 			"poly.market-maker.two-sided",
+			"poly.late-settle",
 		]);
 		for (const id of PolyAlgorithmIdSchema.options) {
 			expect(POLY_ALGORITHM_IDS).toContain(id);

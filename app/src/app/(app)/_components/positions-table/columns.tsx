@@ -98,6 +98,8 @@ function pnlClass(value: number | null): string {
 }
 
 function algorithmLabel(value: string): string {
+  if (value === "poly.market-maker.two-sided") return "market maker";
+  if (value === "poly.late-settle") return "late settle";
   return value.replace("poly.copy-mirror.", "").replaceAll("-", " ");
 }
 

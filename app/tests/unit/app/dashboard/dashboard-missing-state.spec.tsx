@@ -15,7 +15,7 @@
 
 import { fireEvent, render, screen } from "@testing-library/react";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   overview: undefined as unknown,
@@ -175,6 +175,10 @@ import { OperatorWalletChartsRow } from "@/app/(app)/dashboard/_components/Opera
 import { TradingWalletCard } from "@/app/(app)/dashboard/_components/TradingWalletCard";
 
 describe("dashboard missing read-model states", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+
   it("shows known cash but withholds Total and the empty-wallet CTA", () => {
     state.overview = {
       configured: true,
@@ -369,7 +373,7 @@ describe("dashboard missing read-model states", () => {
 
     render(<ExecutionActivityCard />);
     expect(
-      screen.getByText("Trading-wallet execution is unavailable on this deployment.")
+      screen.getByText("Execution unavailable here.")
     ).toBeInTheDocument();
     expect(screen.queryByText("position rows")).not.toBeInTheDocument();
     expect(screen.queryByText(/actions are paused/i)).not.toBeInTheDocument();
@@ -436,7 +440,7 @@ describe("dashboard missing read-model states", () => {
     expect(screen.queryByText("No P/L history yet.")).not.toBeInTheDocument();
   });
 
-  it("renders one |Δ| histogram above the tabs: in the default Positions view and still after switching to Markets", () => {
+  it("defaults to Our markets without rendering the deprecated |Δ| histogram", () => {
     state.execution = {
       address: "0x1111111111111111111111111111111111111111",
       freshness: "live",
@@ -448,11 +452,11 @@ describe("dashboard missing read-model states", () => {
       warnings: [],
     };
     render(<ExecutionActivityCard />);
-    // Default view is Positions.
+    expect(screen.getByText("markets table")).toBeInTheDocument();
+    expect(screen.queryByTestId("delta-histogram")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
     expect(screen.getByText("Positions", { selector: "h2, h3, span, div" })).toBeInTheDocument();
-    expect(screen.getAllByTestId("delta-histogram")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Markets" }));
-    expect(screen.getAllByTestId("delta-histogram")).toHaveLength(1);
+    expect(screen.queryByTestId("delta-histogram")).not.toBeInTheDocument();
   });
 
   it("renders never-observed live positions as unavailable, not Live(0) or empty", () => {
@@ -468,6 +472,7 @@ describe("dashboard missing read-model states", () => {
       };
 
       render(<ExecutionActivityCard />);
+      fireEvent.click(screen.getByRole("button", { name: "Positions" }));
 
       expect(
         screen.getByRole("button", { name: /Live.*—/i })
@@ -496,6 +501,7 @@ describe("dashboard missing read-model states", () => {
     };
 
     render(<ExecutionActivityCard />);
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
 
     expect(screen.getByRole("button", { name: /Live.*3/i })).toBeInTheDocument();
     expect(screen.getByText(/actions are paused/i)).toBeInTheDocument();
@@ -528,6 +534,7 @@ describe("dashboard missing read-model states", () => {
     };
 
     render(<ExecutionActivityCard />);
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
 
     expect(screen.getByText("position rows")).toBeInTheDocument();
     expect(
@@ -543,7 +550,7 @@ describe("dashboard missing read-model states", () => {
     state.execution = previousExecution;
   });
 
-  it("keeps the position histogram without rendering preview disclaimers", () => {
+  it("preserves exact live position count without rendering preview disclaimers", () => {
     state.execution = {
       address: "0x1111111111111111111111111111111111111111",
       freshness: "read_model",
@@ -562,6 +569,7 @@ describe("dashboard missing read-model states", () => {
     };
 
     render(<ExecutionActivityCard />);
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
 
     expect(
       screen.getByRole("button", { name: /Live.*501/i }),
@@ -576,9 +584,9 @@ describe("dashboard missing read-model states", () => {
   it.each([
     [
       "wallet_adapter_unconfigured",
-      /execution is unavailable on this deployment/i,
+      /Execution unavailable here/i,
     ],
-    ["no_trading_wallet", /Connect a trading wallet from Money/i],
+    ["no_trading_wallet", /Connect a wallet on Money/i],
   ])("renders %s as unavailable instead of empty execution", (code, copy) => {
     state.execution = {
       address: "0x0000000000000000000000000000000000000000",
@@ -613,6 +621,7 @@ describe("dashboard missing read-model states", () => {
     };
 
     render(<ExecutionActivityCard />);
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
     fireEvent.click(screen.getByRole("button", { name: /Closed/i }));
 
     expect(screen.getByRole("button", { name: /Closed.*—/i })).toBeInTheDocument();
@@ -646,13 +655,13 @@ describe("dashboard missing read-model states", () => {
     fireEvent.click(screen.getByRole("button", { name: "1D" }));
     expect(state.setInterval).toHaveBeenCalledWith("1D");
 
-    fireEvent.click(screen.getByRole("button", { name: "Markets" }));
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
     expect(screen.queryByTestId("time-window")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Closed" }));
+    fireEvent.click(screen.getByRole("button", { name: /Closed.*0/i }));
     expect(screen.getByTestId("time-window")).toBeInTheDocument();
   });
 
-  it("keeps the market histogram mounted when exposure is unavailable", () => {
+  it("renders unavailable live markets without falling back to empty and still shows closed history", () => {
     state.execution = {
       address: "0x1111111111111111111111111111111111111111",
       freshness: "read_model",
@@ -661,26 +670,25 @@ describe("dashboard missing read-model states", () => {
       live_positions: [],
       live_position_count: 0,
       market_groups: [],
-      closed_positions: [],
+      closed_positions: [{ positionId: "closed-1" }],
+      closed_position_count: 1,
       warnings: [
         { code: "market_exposure_unavailable", message: "read failed" },
       ],
     };
 
     render(<ExecutionActivityCard />);
-    fireEvent.click(screen.getByRole("button", { name: "Markets" }));
 
     expect(
-      screen.getByText("Market exposure temporarily unavailable.")
+      screen.getByText("Live markets temporarily unavailable.")
     ).toBeInTheDocument();
     expect(screen.queryByText(/not a zero-exposure/i)).not.toBeInTheDocument();
     expect(screen.queryByText("markets table")).not.toBeInTheDocument();
-    // The Closed view does not depend on the snapshot's exposure read.
     fireEvent.click(screen.getByRole("button", { name: /Closed/ }));
-    expect(screen.getByText("closed markets 1W")).toBeInTheDocument();
+    expect(screen.getByText("position rows")).toBeInTheDocument();
   });
 
-  it("the Closed view mounts the saved-rows list without rendering preview disclaimers", () => {
+  it("keeps Our markets closed view free of copy-delta preview disclaimers", () => {
     state.execution = {
       address: "0x1111111111111111111111111111111111111111",
       freshness: "read_model",
@@ -697,11 +705,10 @@ describe("dashboard missing read-model states", () => {
     };
 
     render(<ExecutionActivityCard />);
-    fireEvent.click(screen.getByRole("button", { name: "Markets" }));
 
     expect(screen.getByText("markets table")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Closed/ }));
-    expect(screen.getByText("closed markets 1W")).toBeInTheDocument();
+    expect(screen.getByText("No closed markets in this window.")).toBeInTheDocument();
     expect(
       screen.queryByText("Showing a bounded market-comparison preview.")
     ).not.toBeInTheDocument();
@@ -738,7 +745,6 @@ describe("dashboard missing read-model states", () => {
     };
 
     render(<ExecutionActivityCard />);
-    fireEvent.click(screen.getByRole("button", { name: "Markets" }));
 
     expect(screen.getByText("markets table")).toBeInTheDocument();
     expect(screen.queryByText(/alpha leak/i)).not.toBeInTheDocument();

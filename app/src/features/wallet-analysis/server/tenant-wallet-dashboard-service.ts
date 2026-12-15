@@ -910,16 +910,14 @@ export async function readOrderSummary(
   billingAccountId: string,
   _capturedAt: string
 ) {
-  const rows = normalizeRows<OrderSummaryRow>(await db.execute(sql`
+  // Query 1 seeks `poly_copy_trade_fills_account_open_orders_idx` so open
+  // order count + locked USDC never scan settled history; Query 2 seeks the
+  // newest row via `poly_copy_trade_fills_account_recent_idx`.
+  const openRows = normalizeRows<OrderSummaryRow>(await db.execute(sql`
     SELECT
-      COUNT(*) FILTER (
-        WHERE f.status IN ('pending', 'open', 'partial')
-          AND (f.position_lifecycle IS NULL OR f.position_lifecycle IN ('unresolved', 'open', 'closing'))
-      )::int AS open_orders,
+      COUNT(*)::int AS open_orders,
       CASE WHEN COUNT(*) FILTER (
-        WHERE f.status IN ('pending', 'open', 'partial')
-          AND (f.position_lifecycle IS NULL OR f.position_lifecycle IN ('unresolved', 'open', 'closing'))
-          AND f.attributes->>'side' = 'BUY'
+        WHERE f.attributes->>'side' = 'BUY'
           AND (
             COALESCE(f.attributes->>'size_usdc', '') !~ '^[0-9]+(\\.[0-9]+)?$'
             OR (
@@ -934,9 +932,7 @@ export async function readOrderSummary(
           )
       ) > 0 THEN NULL ELSE COALESCE(SUM(
         CASE
-          WHEN f.status IN ('pending', 'open', 'partial')
-            AND (f.position_lifecycle IS NULL OR f.position_lifecycle IN ('unresolved', 'open', 'closing'))
-            AND f.attributes->>'side' = 'BUY'
+          WHEN f.attributes->>'side' = 'BUY'
           THEN GREATEST(
             CASE WHEN f.attributes->>'size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
               THEN (f.attributes->>'size_usdc')::numeric ELSE 0 END
@@ -952,9 +948,7 @@ export async function readOrderSummary(
       ), 0) END AS locked_usdc,
       MAX(f.synced_at) AS observed_at,
       COUNT(*) FILTER (
-        WHERE f.status IN ('pending', 'open', 'partial')
-          AND (f.position_lifecycle IS NULL OR f.position_lifecycle IN ('unresolved', 'open', 'closing'))
-          AND f.attributes->>'side' = 'BUY'
+        WHERE f.attributes->>'side' = 'BUY'
           AND (
             COALESCE(f.attributes->>'size_usdc', '') !~ '^[0-9]+(\\.[0-9]+)?$'
             OR (
@@ -970,8 +964,27 @@ export async function readOrderSummary(
       )::int AS malformed_buy_rows
     FROM poly_copy_trade_fills f
     WHERE f.billing_account_id = ${billingAccountId}
+      AND f.status IN ('pending', 'open', 'partial')
+      AND (f.position_lifecycle IS NULL OR f.position_lifecycle IN ('unresolved', 'open', 'closing'))
   `));
-  const row = rows[0];
+  const latestRows = normalizeRows<{ observed_at: Date | string | null }>(
+    await db.execute(sql`
+      SELECT f.synced_at AS observed_at
+      FROM poly_copy_trade_fills f
+      WHERE f.billing_account_id = ${billingAccountId}
+      ORDER BY f.observed_at DESC, f.target_id DESC, f.fill_id DESC
+      LIMIT 1
+    `),
+  );
+  const row = openRows[0];
+  const openObservedAt = toIso(row?.observed_at);
+  const latestObservedAt = toIso(latestRows[0]?.observed_at);
+  const observedAt =
+    openObservedAt && latestObservedAt
+      ? Date.parse(openObservedAt) >= Date.parse(latestObservedAt)
+        ? openObservedAt
+        : latestObservedAt
+      : (openObservedAt ?? latestObservedAt);
   const openOrders = nonnegativeInt(row?.open_orders);
   const malformedBuyRows = nonnegativeInt(row?.malformed_buy_rows);
   return {
@@ -980,7 +993,7 @@ export async function readOrderSummary(
       malformedBuyRows > 0 || row?.locked_usdc === null
         ? null
         : toNumber(row?.locked_usdc),
-    observedAt: toIso(row?.observed_at),
+    observedAt,
     malformedBuyRows,
   };
 }
