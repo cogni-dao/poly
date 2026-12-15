@@ -133,6 +133,9 @@ function recordingPool(label: string, hits: string[]) {
 							status: "open",
 						},
 					],
+					orderBy: () => ({
+						limit: async () => [],
+					}),
 				}),
 			}),
 		}),
@@ -210,7 +213,7 @@ describe("order ledger pool isolation (story.5041)", () => {
 			algorithm_id: "poly.market-maker.two-sided",
 			since: new Date(0),
 		});
-		await ledger.listMakerRecoveryPage({
+		await ledger.listMakerRecoveryPage?.({
 			billingAccountId: "acct-1",
 			mode: "live",
 		});
@@ -236,7 +239,7 @@ describe("order ledger pool isolation (story.5041)", () => {
 			fill_price: 0.47,
 			total_shares: 5,
 			reason: "quote_replaced",
-			realized_fill_source: "clob_order",
+			realized_fill_source: "clob_associated_trades",
 			hot: true,
 		});
 
@@ -244,7 +247,7 @@ describe("order ledger pool isolation (story.5041)", () => {
 			"service_read:select",
 			"service_read:select",
 			"service_read:select",
-			"service_read:select",
+			"service_read:transaction",
 			"trading:update_returning",
 			"trading:transaction",
 		]);

@@ -91,7 +91,7 @@ describe("execution venue resolution", () => {
 		hits.length = 0;
 		await expect(
 			venue.authorizeIntent("acct-1", {
-				sizeUsdc: 5,
+				usdcAmount: 5,
 				scope: "poly.market_maker:trade",
 			}),
 		).resolves.toEqual({ ok: false, reason: "no_connection" });

@@ -112,6 +112,7 @@ function harness(options: {
 		filledShares: number;
 		filledUsdc: number;
 		fillPrice: number | null;
+		tradeIds: readonly string[];
 	}>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
@@ -2805,9 +2806,10 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		await h.session.stop();
 	});
 
-	it("reconciles live not_found cancel via getOrderFillsFromTrades on background tick (bug.5135)", async () => {
+	it("reconciles live not_found cancel via getOrderFillsFromTrades on background tick and never fabricates zero-fill observation on empty trades (bug.5135)", async () => {
 		let call = 0;
-		let tradeLookups = 0;
+		const tradeQueries: Array<{ orderId: string; afterSec?: number }> = [];
+		let nextShares = 0;
 		const plans = [
 			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
 			decision({
@@ -2823,33 +2825,46 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 				"ord-1": { status: "not_canceled", reason: "already canceled" },
 			},
 			orderReads: { "ord-1": { status: "not_found" } },
-			getOrderFillsFromTrades: async (orderId) => {
-				tradeLookups += 1;
+			getOrderFillsFromTrades: async (orderId, query) => {
+				tradeQueries.push({ orderId, afterSec: query.afterSec });
 				return {
 					orderId,
-					filledShares: 0,
-					filledUsdc: 0,
-					fillPrice: null,
+					filledShares: nextShares,
+					filledUsdc: nextShares > 0 ? 2.35 : 0,
+					fillPrice: nextShares > 0 ? 0.47 : null,
+					tradeIds: nextShares > 0 ? ["t-1"] : [],
 				};
 			},
 		});
 		await h.session.idle();
+		const placedAtMs = h.now();
+		h.tick(200_000);
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
-		expect(tradeLookups).toBe(0);
+		expect(tradeQueries).toHaveLength(0);
 		expect(h.markCanceledCalls[0]).toMatchObject({ reason: "quote_replaced" });
-		h.tick(5_500);
+
+		// First background tick finds 0 trades: must NOT certify clob_order_trades_zero (reconciler owns zero-fill proof).
+		h.tick(15_000);
 		h.fireTimer();
 		await flush();
 		await h.session.idle();
-		expect(tradeLookups).toBe(1);
+		expect(tradeQueries).toHaveLength(1);
+		expect(tradeQueries[0]?.afterSec).toBe(Math.floor(placedAtMs / 1000) - 300);
+		expect(h.updateStatusCalls).toHaveLength(0);
+
+		// Late-indexed trade arrives on next tick -> promotes to filled on hot pool.
+		nextShares = 5;
+		h.tick(15_000);
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
 		expect(h.updateStatusCalls[0]).toMatchObject({
 			order_id: "ord-1",
-			status: "canceled",
+			status: "filled",
+			total_shares: 5,
+			realized_fill_source: "clob_associated_trades",
 			hot: true,
-			final_order_observation: {
-				source: "venue_trade_history",
-			},
 		});
 		await h.session.stop();
 	});

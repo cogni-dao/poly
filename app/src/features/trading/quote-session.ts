@@ -110,10 +110,7 @@ import {
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 import type { DecisionRowWriter } from "./decision-batch-writer";
-import {
-	finalCancellationObservation,
-	tradeHistoryZeroObservation,
-} from "./ledger-lifecycle";
+import { finalCancellationObservation } from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
 import {
 	AlreadyRestingError,
@@ -480,17 +477,26 @@ type CancelReadFailureAction =
 	| "confirmed_not_resting_pending_fill"
 	| "retry_owned";
 
+const TERMINAL_CANCEL_REFUSAL_PATTERN =
+	/\b(?:matched|already canceled|already cancelled|can't be found|not found|done|filled)\b/i;
+
 function classifyCancelReadFailure(
 	outcome: CancelOrderOutcome,
 	error: unknown,
 ): CancelReadFailureAction {
+	if (!isFillAccountingPendingError(error)) return "retry_owned";
 	if (
-		(outcome.status === "not_canceled" || outcome.status === "not_found") &&
-		isFillAccountingPendingError(error) &&
-		!(
-			error instanceof Error &&
-			error.message.includes("getOrder identity mismatch")
-		)
+		error instanceof Error &&
+		error.message.includes("getOrder identity mismatch")
+	) {
+		return "retry_owned";
+	}
+	if (outcome.status === "not_found") {
+		return "confirmed_not_resting_pending_fill";
+	}
+	if (
+		outcome.status === "not_canceled" &&
+		TERMINAL_CANCEL_REFUSAL_PATTERN.test(outcome.reason)
 	) {
 		return "confirmed_not_resting_pending_fill";
 	}
@@ -620,6 +626,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			target: CancelTarget;
 			reason: LedgerCancelReason;
 			kind: "fill_accounting_pending" | "not_found_live";
+			knownMatchedPendingFill: boolean;
 			enqueuedAtMs: number;
 			attempts: number;
 		}
@@ -819,6 +826,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		readonly level?: number;
 		/** Venue ack time of an owned quote; absent for ledger-only rows. */
 		readonly placedAtMs?: number;
+		/** Creation timestamp of an adopted ledger row for trade-history queries. */
+		readonly createdAtMs?: number;
 	}
 
 	/** The later of the trigger frame and the quote's own ack. */
@@ -1061,6 +1070,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					target,
 					reason,
 					kind: "fill_accounting_pending",
+					knownMatchedPendingFill: true,
 					enqueuedAtMs: deps.now(),
 					attempts: 0,
 				});
@@ -1108,6 +1118,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					target,
 					reason,
 					kind: "not_found_live",
+					knownMatchedPendingFill: false,
 					enqueuedAtMs: deps.now(),
 					attempts: 0,
 				});
@@ -1235,6 +1246,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (stopping) return;
 			if (entry.attempts >= 10) {
 				pendingSettlements.delete(key);
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "pending_settlement_dropped",
+						order_id: entry.target.orderId,
+						client_order_id: entry.target.clientOrderId,
+						kind: entry.kind,
+						attempts: entry.attempts,
+					},
+					"quote session stopped polling pending fill settlement after retry budget; reconciler remains backstop",
+				);
 				continue;
 			}
 			entry.attempts += 1;
@@ -1243,13 +1265,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					const read = await deps.venue.getOrder(entry.target.orderId);
 					if ("found" in read) {
 						const receipt = read.found;
-						if (
-							receipt.order_id === entry.target.orderId &&
-							!RESTING_STATUSES.has(receipt.status)
-						) {
-							await applyTerminalReceipt(entry.target, receipt, entry.reason);
-							pendingSettlements.delete(key);
-							continue;
+						if (receipt.order_id === entry.target.orderId) {
+							if (!RESTING_STATUSES.has(receipt.status)) {
+								await applyTerminalReceipt(entry.target, receipt, entry.reason);
+								pendingSettlements.delete(key);
+								continue;
+							}
+							if (
+								receipt.status === "partial" &&
+								(receipt.total_shares ?? 0) > 0
+							) {
+								await applyTerminalReceipt(entry.target, receipt, entry.reason);
+								continue;
+							}
 						}
 					} else {
 						entry.kind = "not_found_live";
@@ -1259,11 +1287,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					entry.kind === "not_found_live" &&
 					deps.venue.getOrderFillsFromTrades
 				) {
+					const originMs = entry.target.placedAtMs ?? entry.target.createdAtMs;
 					const fills = await deps.venue.getOrderFillsFromTrades(
 						entry.target.orderId,
 						{
 							market: deps.conditionId,
-							afterSec: Math.floor(entry.enqueuedAtMs / 1000) - 120,
+							...(originMs !== undefined
+								? { afterSec: Math.floor(originMs / 1000) - 300 }
+								: {}),
 						},
 					);
 					if (fills.orderId !== entry.target.orderId) continue;
@@ -1277,7 +1308,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							...(fills.fillPrice !== null
 								? { fill_price: fills.fillPrice }
 								: {}),
-							submitted_at: new Date(entry.enqueuedAtMs).toISOString(),
+							submitted_at: new Date(
+								originMs ?? entry.enqueuedAtMs,
+							).toISOString(),
 							attributes: { realizedFillSource: "clob_associated_trades" },
 						};
 						noteFill(entry.target, syntheticReceipt, "cancel_read");
@@ -1296,24 +1329,22 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						});
 						markFillRecorded(entry.target.clientOrderId);
 						pendingSettlements.delete(key);
-					} else if (deps.now() - entry.enqueuedAtMs >= 5_000) {
-						await ledger.updateStatus({
-							client_order_id: entry.target.clientOrderId,
-							order_id: entry.target.orderId,
-							status: "canceled",
-							filled_size_usdc: 0,
-							final_order_observation: tradeHistoryZeroObservation(
-								entry.target.orderId,
-								new Date(deps.now()).toISOString(),
-							),
-							reason: entry.reason,
-							hot: true,
-						});
-						pendingSettlements.delete(key);
 					}
+					// ABSENCE_IS_NOT_NONEXECUTION / bug.5135: never write clob_order_trades_zero
+					// from quote-session without order-reconciler's closed/open-orders proof.
 				}
-			} catch {
-				// Retry on next resync tick; reconciler remains authoritative backstop.
+			} catch (error) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "pending_settlement_retry_error",
+						order_id: entry.target.orderId,
+						kind: entry.kind,
+						attempts: entry.attempts,
+						errorCode: errorCode(error),
+					},
+					"quote session deferred fill settlement retry failed; reconciler remains backstop",
+				);
 			}
 		}
 	}
@@ -1564,6 +1595,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					orderId: row.order_id,
 					clientOrderId: row.client_order_id,
 					tokenId: row.token_id ?? "",
+					createdAtMs: row.created_at.getTime(),
 				},
 				"quote_session_stopped",
 				outsideEvaluation("sync"),
@@ -2657,6 +2689,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							orderId: row.order_id,
 							clientOrderId: row.client_order_id,
 							tokenId: row.token_id ?? "",
+							createdAtMs: row.created_at.getTime(),
 						},
 						"quote_session_stopped",
 						outsideEvaluation("stop"),

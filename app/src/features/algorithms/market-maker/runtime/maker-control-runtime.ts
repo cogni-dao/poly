@@ -939,6 +939,7 @@ export function startMakerControlRuntime(deps: {
 						}
 					})()
 						.catch(() => {
+							recordRecoveryBackoff(account, row.revision, row.desiredEnabled);
 							deps.emit(
 								{
 									event: EVENT_NAMES.POLY_MAKER_CONTROL,
