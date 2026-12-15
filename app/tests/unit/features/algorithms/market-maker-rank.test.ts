@@ -560,6 +560,7 @@ describe("ranked_universe lane selector", () => {
 		for (const witness of entry.witnesses.values()) {
 			witness.state.startedAt = new Date(NOW + 500).toISOString();
 		}
+		let truncated = false;
 		let listed = live.map(
 			(market) => entry.witnesses.get(market.conditionId) ?? market,
 		);
@@ -575,7 +576,7 @@ describe("ranked_universe lane selector", () => {
 			},
 			listUniverse: async () => ({
 				markets: listed,
-				truncatedByType: {},
+				truncatedByType: truncated ? { "all:totals": 2_500 } : {},
 				pageCapRows: 2500,
 			}),
 			listGameMarkets: async () => {
@@ -629,7 +630,28 @@ describe("ranked_universe lane selector", () => {
 			active_markets: 4,
 			struck: [],
 			released: [],
+			chosen: expect.arrayContaining(
+				targetIds.map((condition_id) =>
+					expect.objectContaining({ condition_id, held: true }),
+				),
+			),
 		});
+
+		// Missing a held session during a truncated scan logs no phantom strike or release.
+		truncated = true;
+		listed = live.filter((g) => g.conditionId !== cid(24));
+		await run();
+		expect(stopped).toEqual([]);
+		expect(
+			lines
+				.filter(
+					(l) =>
+						l.event === "poly.market_maker.rank" &&
+						l.ranker_version === "market-ranker/v0",
+				)
+				.at(-1),
+		).toMatchObject({ struck: [], released: [], active_markets: 4 });
+		truncated = false;
 
 		// Removing a held session from the live universe still releases it after 3 strikes.
 		listed = listed.filter((g) => g.conditionId !== cid(24));

@@ -1346,13 +1346,35 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					rankStrikes.set(kept.conditionId, kept.strikes);
 				}
 			}
-			logRank(universe, result, hysteresisResult, market.paperSlots, read);
+			const released = complete ? hysteresisResult.release : [];
+			const keptIds = new Set(hysteresisResult.keep.map((k) => k.conditionId));
+			const planned = [
+				...hysteresisResult.keep.map((k) => k.conditionId),
+				...result.admit.filter((id) => !keptIds.has(id)),
+			].slice(0, maxMarkets);
+			logRank(universe, result, {
+				complete,
+				planned,
+				released,
+				struck: (complete
+					? hysteresisResult.keep
+					: [...rankStrikes.entries()].map(([conditionId, strikes]) => ({
+							conditionId,
+							rank:
+								result.ranked.find((m) => m.conditionId === conditionId)
+									?.rank ?? null,
+							strikes,
+						}))
+				).filter((k) => k.strikes > 0),
+				paperSlots: market.paperSlots,
+				read,
+			});
 			return {
 				candidates: scopedMarkets,
 				complete,
 				ids: result.admit,
-				planned: result.live,
-				release: complete ? hysteresisResult.release : [],
+				planned,
+				release: released,
 			};
 		}
 		const read = deps.listUniverse ? await deps.listUniverse(window) : null;
@@ -1622,13 +1644,20 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	function logRank(
 		universe: MarketMakerUniverse,
 		result: MarketRankResult,
-		hysteresisResult: MarketRankResult,
-		paperSlots: number,
-		read: {
-			readonly truncatedByType: Readonly<Record<string, number>>;
-			readonly pageCapRows: number | null;
+		hysteresis: {
+			readonly complete: boolean;
+			readonly planned: readonly string[];
+			readonly released: MarketRankResult["release"];
+			readonly struck: MarketRankResult["keep"];
+			readonly paperSlots: number;
+			readonly read: {
+				readonly truncatedByType: Readonly<Record<string, number>>;
+				readonly pageCapRows: number | null;
+			};
 		},
 	): void {
+		const { complete, planned, released, struck, paperSlots, read } =
+			hysteresis;
 		const byId = new Map(result.ranked.map((m) => [m.conditionId, m]));
 		const held = new Set(sessions.keys());
 		const excludedByReason: Record<string, number> = {};
@@ -1656,7 +1685,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					market_type: ex.marketType,
 					reason: ex.reason,
 				})),
-				chosen: result.live.map((conditionId) => {
+				chosen: planned.map((conditionId) => {
 					const m = byId.get(conditionId);
 					return {
 						condition_id: conditionId,
@@ -1674,18 +1703,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						neg_risk: m?.negRisk ?? null,
 					};
 				}),
-				released: hysteresisResult.release.map((r) => ({
-					condition_id: r.conditionId,
-					rank: r.rank,
-					strikes: r.strikes,
+				released: complete
+					? released.map((r) => ({
+							condition_id: r.conditionId,
+							rank: r.rank,
+							strikes: r.strikes,
+						}))
+					: [],
+				struck: struck.map((k) => ({
+					condition_id: k.conditionId,
+					rank: k.rank,
+					strikes: k.strikes,
 				})),
-				struck: hysteresisResult.keep
-					.filter((k) => k.strikes > 0)
-					.map((k) => ({
-						condition_id: k.conditionId,
-						rank: k.rank,
-						strikes: k.strikes,
-					})),
 				paper: result.paper,
 				active_markets: sessions.size,
 			},
