@@ -1454,7 +1454,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
    * matched order comes back in `not_canceled`; the `poly.clob.cancel` line
    * then reads `phase: "not_canceled"` with the venue reason, never `ok`.
    * Callers that write a terminal ledger status read the order on anything
-   * but `canceled` / `unconfirmed`.
+   * other than an affirmative `canceled` outcome.
    */
   async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
     const start = Date.now();
@@ -1468,6 +1468,50 @@ export class PolymarketClobAdapter implements MarketProviderPort {
         : await withSuppressedClobSdkDiagnostics(() =>
             this.client.cancelOrder({ orderID: orderId })
           );
+      if (response && typeof response === "object" && !Array.isArray(response)) {
+        const resObj = response as {
+          canceled?: unknown;
+          not_canceled?: unknown;
+          notCanceled?: unknown;
+          error?: unknown;
+          status?: unknown;
+        };
+        if (
+          !Array.isArray(resObj.canceled) &&
+          resObj.not_canceled === undefined &&
+          resObj.notCanceled === undefined &&
+          (resObj.error !== undefined || typeof resObj.status === "number")
+        ) {
+          const text =
+            typeof resObj.error === "string"
+              ? resObj.error
+              : resObj.error instanceof Error
+                ? resObj.error.message
+                : resObj.error && typeof resObj.error === "object"
+                  ? JSON.stringify(resObj.error)
+                  : String(resObj.error ?? "");
+          const httpStatus =
+            typeof resObj.status === "number" ? resObj.status : undefined;
+          const lower = text.toLowerCase();
+          if (
+            httpStatus === 404 ||
+            (httpStatus === undefined &&
+              (lower.includes("not found") ||
+                lower.includes("404") ||
+                lower.includes("order does not exist")))
+          ) {
+            throw Object.assign(new Error(text || "order not found"), {
+              status: 404,
+            });
+          }
+          throw Object.assign(
+            new Error(
+              `PolymarketClobAdapter.cancelOrder: CLOB cancel failed (http_status=${httpStatus ?? "unknown"})${text ? `: ${text}` : ""}`
+            ),
+            httpStatus !== undefined ? { status: httpStatus } : {}
+          );
+        }
+      }
       const outcome = cancelOutcomeFromResponse(response, orderId);
       const result = outcome.status === "not_canceled" ? "not_canceled" : "ok";
       const duration_ms = Date.now() - start;
@@ -1497,10 +1541,22 @@ export class PolymarketClobAdapter implements MarketProviderPort {
       // Mirrors the existing `getOrder` 404 handling. task.5001.
       const errMsg =
         err instanceof Error ? err.message.toLowerCase() : String(err);
+      const errObj =
+        typeof err === "object" && err !== null
+          ? (err as { status?: unknown; response?: { status?: unknown } })
+          : undefined;
+      const errStatus =
+        typeof errObj?.status === "number"
+          ? errObj.status
+          : typeof errObj?.response?.status === "number"
+            ? errObj.response.status
+            : undefined;
       if (
-        errMsg.includes("not found") ||
-        errMsg.includes("404") ||
-        errMsg.includes("order does not exist")
+        errStatus === 404 ||
+        (errStatus === undefined &&
+          (errMsg.includes("not found") ||
+            errMsg.includes("404") ||
+            errMsg.includes("order does not exist")))
       ) {
         this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, {
           result: "not_found",

@@ -230,7 +230,11 @@ async function main(): Promise<void> {
 		// Refused by the venue (matched or gone) yet settled: the quote was taken
 		// or already off the book when the cancel arrived.
 		refused_then_settled: newestRecords.filter(
-			(row) => row.venue_outcome === "not_canceled" && row.settled === true,
+			(row) =>
+				(row.venue_outcome === "not_canceled" ||
+					(typeof row.venue_outcome === "string" &&
+						row.venue_outcome.startsWith("not_canceled:"))) &&
+				row.settled === true,
 		).length,
 		frame_clamped: newestRecords.filter((row) => row.frame_clamped === true)
 			.length,

@@ -106,7 +106,9 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+
 import type { DecisionRowWriter } from "./decision-batch-writer";
+import { finalCancellationObservation } from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
 import {
 	AlreadyRestingError,
@@ -119,6 +121,13 @@ import {
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
 } from "./order-ledger.types";
+
+function formatCancelTimingOutcome(outcome: CancelOrderOutcome | null): string {
+	if (!outcome) return "error";
+	return outcome.status === "not_canceled"
+		? `not_canceled:${outcome.reason}`
+		: outcome.status;
+}
 
 export type QuoteSessionState =
 	| "stopped"
@@ -835,7 +844,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					order_read_ms: span.readMs,
 					ledger_ms: span.ledgerMs,
 					total_ms: Math.max(0, input.endMs - input.startMs),
-					venue_outcome: outcome?.status ?? "error",
+					venue_outcome: formatCancelTimingOutcome(outcome),
 					confirmed: outcome?.status === "canceled",
 					settled: input.settled,
 					/** The quote may still rest: the read counts it as a failed cancel. */
@@ -921,37 +930,38 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const release = () => {
 			owned = owned.filter((row) => row.orderId !== target.orderId);
 		};
-		if (
-			outcome.status === "canceled" &&
-			deps.executionMode &&
-			ledger.recordMakerCancelAck
-		) {
-			try {
-				await ledger.recordMakerCancelAck({
-					billingAccountId: deps.tenant.billing_account_id,
-					mode: deps.executionMode,
-					clientOrderId: target.clientOrderId,
-					orderId: target.orderId,
-					observedAt: new Date(deps.now()).toISOString(),
-				});
-			} catch (error) {
-				log.warn(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "cancel_ack_persist_failed",
-						order_id: target.orderId,
-						errorCode: errorCode(error),
-					},
-					"quote cancel acknowledgment could not be persisted",
-				);
-			}
-		}
-		if (outcome.status === "canceled" || outcome.status === "unconfirmed") {
+		if (outcome.status === "canceled") {
 			release();
+			if (deps.executionMode && ledger.recordMakerCancelAck) {
+				try {
+					await ledger.recordMakerCancelAck({
+						billingAccountId: deps.tenant.billing_account_id,
+						mode: deps.executionMode,
+						clientOrderId: target.clientOrderId,
+						orderId: target.orderId,
+						observedAt: new Date(deps.now()).toISOString(),
+					});
+				} catch (error) {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "cancel_ack_persist_failed",
+							order_id: target.orderId,
+							errorCode: errorCode(error),
+						},
+						"quote cancel acknowledgment could not be persisted",
+					);
+				}
+			}
+			const observedAt = new Date(deps.now()).toISOString();
 			await timed(span, "ledgerMs", () =>
 				ledger.markCanceled({
 					client_order_id: target.clientOrderId,
 					reason,
+					confirmed_cancel: {
+						order_id: target.orderId,
+						observed_at: observedAt,
+					},
 				}),
 			);
 			return;
@@ -1005,6 +1015,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			return;
 		}
 		const receipt = read.found;
+		if (receipt.order_id !== target.orderId) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "cancel_failed",
+					order_id: target.orderId,
+					receipt_order_id: receipt.order_id,
+					token_id: target.tokenId,
+					errorCode: "order_identity_mismatch",
+				},
+				"quote order read returned mismatched order id; order stays owned",
+			);
+			throw new CancelFailedError(target.orderId);
+		}
 		if (RESTING_STATUSES.has(receipt.status)) {
 			log.warn(
 				{
@@ -1024,6 +1048,24 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		release();
 		noteFill(target, receipt, "cancel_read");
 		const fillSource = receipt.attributes?.realizedFillSource;
+		const resolvedFillSource =
+			fillSource === "clob_associated_trades" ||
+			fillSource === "paper_order_receipt"
+				? fillSource
+				: deps.executionMode === "paper" && fillSource === undefined
+					? ("paper_order_receipt" as const)
+					: undefined;
+		const finalObservation =
+			receipt.status === "canceled"
+				? finalCancellationObservation(
+						{
+							mode: deps.executionMode ?? "live",
+							order_id: target.orderId,
+						},
+						receipt,
+						new Date(deps.now()).toISOString(),
+					)
+				: undefined;
 		await timed(span, "ledgerMs", () =>
 			ledger.updateStatus({
 				client_order_id: target.clientOrderId,
@@ -1039,9 +1081,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...(receipt.fees_usdc !== undefined
 					? { fees_usdc: receipt.fees_usdc }
 					: {}),
-				...(fillSource === "clob_associated_trades" ||
-				fillSource === "paper_order_receipt"
-					? { realized_fill_source: fillSource }
+				...(resolvedFillSource
+					? { realized_fill_source: resolvedFillSource }
+					: {}),
+				...(finalObservation
+					? { final_order_observation: finalObservation }
 					: {}),
 				reason,
 			}),
@@ -1712,7 +1756,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 		void requestResync();
 		let outcome: CancelOrderOutcome = { status: "unconfirmed" };
-		if (typeof receipt.order_id === "string" && receipt.order_id.length > 0) {
+		const hasOrderId =
+			typeof receipt.order_id === "string" && receipt.order_id.length > 0;
+		if (hasOrderId) {
 			// The withdrawal's ledger work is receipt repair, not a cancel
 			// settle: its timing line carries the venue split only.
 			const withdrawTarget: CancelTarget = {
@@ -1736,11 +1782,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					outcome,
 					span: noSpan,
 					settled: null,
-					// canceled/unconfirmed: off the book; otherwise the read below decides.
-					mayRest:
-						outcome.status === "canceled" || outcome.status === "unconfirmed"
-							? false
-							: null,
+					// Only an affirmative `canceled` outcome guarantees off-book; otherwise read below.
+					mayRest: outcome.status === "canceled" ? false : null,
 				});
 			} catch (cancelError) {
 				const failedAtMs = deps.now();
@@ -1785,10 +1828,18 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				return;
 			}
 		}
-		if (outcome.status !== "canceled" && outcome.status !== "unconfirmed") {
+		if (hasOrderId && outcome.status !== "canceled") {
 			// CANCEL_IS_VENUE_TRUTH — the venue did not confirm the withdrawal:
-			// read the order and write what it reports (status and order id).
-			// While it may still rest it stays owned; resync retries the row.
+			// record the order_id when possible, read the order and write what
+			// it reports. While it may still rest it stays owned.
+			try {
+				await ledger.markOrderId({
+					client_order_id: clientOrderId,
+					receipt,
+				});
+			} catch {
+				// Best effort before settleCancel; settleCancel / resync handles remaining state.
+			}
 			try {
 				await settleCancel(
 					{
@@ -1821,9 +1872,43 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				client_order_id: clientOrderId,
 				receipt,
 			});
+			if (
+				hasOrderId &&
+				outcome.status === "canceled" &&
+				deps.executionMode &&
+				ledger.recordMakerCancelAck
+			) {
+				try {
+					await ledger.recordMakerCancelAck({
+						billingAccountId: deps.tenant.billing_account_id,
+						mode: deps.executionMode,
+						clientOrderId,
+						orderId: receipt.order_id,
+						observedAt: new Date(deps.now()).toISOString(),
+					});
+				} catch (ackError) {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "cancel_ack_persist_failed",
+							order_id: receipt.order_id,
+							errorCode: errorCode(ackError),
+						},
+						"quote cancel acknowledgment could not be persisted",
+					);
+				}
+			}
 			await ledger.markCanceled({
 				client_order_id: clientOrderId,
 				reason: "quote_receipt_write_failed",
+				...(hasOrderId && outcome.status === "canceled"
+					? {
+							confirmed_cancel: {
+								order_id: receipt.order_id,
+								observed_at: new Date(deps.now()).toISOString(),
+							},
+						}
+					: {}),
 			});
 		} catch (retryError) {
 			log.error(

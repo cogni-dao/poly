@@ -303,10 +303,10 @@ export interface PolyTradeExecutor {
    */
   cancelOrder: (orderId: string) => Promise<void>;
   /**
-   * `cancelOrder` that returns the venue's answer (task.1791071054): the live
-   * CLOB reports `canceled`, `not_canceled` (with its reason, e.g. matched)
-   * or `not_found`; the paper sidecar body names neither, so it reports
-   * `unconfirmed`. Same audit log as `cancelOrder`.
+   * `cancelOrder` that returns the venue's answer (task.1791071054, bug.5136):
+   * live CLOB reports `canceled`, `not_canceled` (with its reason) or
+   * `not_found`; the paper sidecar returns `canceled` on HTTP 204 and
+   * `not_found` on 404. Same audit log as `cancelOrder`.
    */
   cancelOrderWithOutcome: (orderId: string) => Promise<CancelOrderOutcome>;
   /**
@@ -1407,6 +1407,21 @@ async function buildPaperOnlyExecutor(
     return authorizedPlace(intent);
   }
 
+  async function paperCancelOrderWithOutcome(
+    orderId: string
+  ): Promise<CancelOrderOutcome> {
+    deps.logger.info(
+      {
+        event: "poly.mirror.cancel.tenant",
+        billing_account_id: billingAccountId,
+        order_id: orderId,
+        execution_mode: "paper",
+      },
+      "poly-trade-executor: cancelOrder (tenant-scoped)"
+    );
+    return paperAdapter.cancelOrderWithOutcome(orderId);
+  }
+
   const executor: PolyTradeExecutor = {
     billingAccountId,
     placeIntent: authorizedPlace,
@@ -1434,12 +1449,10 @@ async function buildPaperOnlyExecutor(
         "the Data-API position shape cannot be produced from paper facts; use the paper portfolio snapshot"
       ),
     getOrder: paperAdapter.getOrder.bind(paperAdapter),
-    cancelOrder: paperAdapter.cancelOrder.bind(paperAdapter),
-    // The sidecar's cancel body names no id lists; never claim more than that.
-    cancelOrderWithOutcome: async (orderId: string) => {
-      await paperAdapter.cancelOrder(orderId);
-      return { status: "unconfirmed" } as const;
+    cancelOrder: async (orderId: string) => {
+      await paperCancelOrderWithOutcome(orderId);
     },
+    cancelOrderWithOutcome: paperCancelOrderWithOutcome,
     getMarketConstraints: adapter.getMarketConstraints.bind(adapter),
     listOpenOrders: async () =>
       (await paperAdapter.listOpenOrders()).map(mapOpenOrderSummary),

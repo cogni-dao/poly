@@ -13,6 +13,8 @@
  */
 
 import type { OrderTradeFills } from "@cogni/poly-market-provider";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import {
 	MAX_NOT_FOUND_MARKET_READS_PER_TICK,
@@ -428,8 +430,11 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			}),
 			update: () => ({
 				set: (patch: Record<string, unknown>) => ({
-					where: async () => {
+					where: () => {
 						writes.push(patch);
+						return Object.assign(Promise.resolve(undefined), {
+							returning: async () => [{ execMs: 1 }],
+						});
 					},
 				}),
 			}),
@@ -567,6 +572,179 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			realized_fill_source: "clob_associated_trades",
 		});
 		expect(writes).toHaveLength(1);
+	});
+
+	function serializedAttributes(patch: Record<string, unknown> | undefined): Record<string, unknown> {
+		if (!patch?.attributes) return {};
+		const query = new PgDialect().sqlToQuery(patch.attributes as SQL);
+		const jsonParam = query.params.find(
+			(p): p is string => typeof p === "string" && p.startsWith("{"),
+		);
+		return jsonParam ? (JSON.parse(jsonParam) as Record<string, unknown>) : {};
+	}
+
+	it("markCanceled records VenueCancelFinalObservation for paper confirmed_cancel only, guarding mismatch/filled/incoherent/live (bug.5136)", async () => {
+		const observedAt = NOW.toISOString();
+		const paper = productionLedger({
+			shares: null,
+			status: "open",
+			mode: "paper",
+		});
+		await paper.ledger.markCanceled({
+			client_order_id: "coid-1",
+			reason: "quote_replaced",
+			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
+		});
+		expect(paper.writes).toHaveLength(1);
+		expect(paper.writes[0]?.status).toBe("canceled");
+		expect(serializedAttributes(paper.writes[0])).toEqual({
+			reason: "quote_replaced",
+			final_order_observation: {
+				source: "venue_cancel",
+				order_id: "0xorder",
+				status: "canceled",
+				filled_size_usdc: 0,
+				observed_at: observedAt,
+				fill_evidence: "paper_order_receipt",
+			},
+		});
+
+		const paperRow = row({
+			mode: "paper",
+			status: "canceled",
+			executed_shares: 0,
+			attributes: {
+				size_usdc: 4.95,
+				...serializedAttributes(paper.writes[0]),
+			},
+		});
+		expect(isLedgerRestingOrder(paperRow)).toBe(false);
+		expect(ledgerFinalCancellationUsdc(paperRow)).toBe(0);
+		expect(ledgerCountedIntentUsdc(paperRow)).toBe(0);
+
+		await expect(
+			paper.ledger.markCanceled({
+				client_order_id: "coid-1",
+				reason: "quote_replaced",
+				confirmed_cancel: { order_id: "0xother", observed_at: observedAt },
+			}),
+		).rejects.toThrow("ledger_receipt_order_identity_mismatch");
+
+		// Incoherent paper state (shares > 0 with filled_size_usdc = 0) skips final_order_observation
+		const incoherent = productionLedger({
+			shares: "5",
+			status: "partial",
+			mode: "paper",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 0 },
+		});
+		await incoherent.ledger.markCanceled({
+			client_order_id: "coid-1",
+			reason: "quote_replaced",
+			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
+		});
+		expect(incoherent.writes[0]?.status).toBe("canceled");
+		expect(serializedAttributes(incoherent.writes[0])).toEqual({
+			reason: "quote_replaced",
+		});
+
+		const live = productionLedger({ shares: null, status: "open", mode: "live" });
+		await live.ledger.markCanceled({
+			client_order_id: "coid-1",
+			reason: "quote_replaced",
+			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
+		});
+		expect(live.writes[0]?.status).toBe("canceled");
+		expect(serializedAttributes(live.writes[0])).toEqual({
+			reason: "quote_replaced",
+		});
+		expect(
+			isLedgerRestingOrder(
+				row({
+					mode: "live",
+					status: "canceled",
+					attributes: {
+						size_usdc: 4.95,
+						final_order_observation: {
+							source: "venue_cancel",
+							order_id: "0xorder",
+							status: "canceled",
+							filled_size_usdc: 0,
+							observed_at: observedAt,
+							fill_evidence: "paper_order_receipt",
+						},
+					},
+				}),
+			),
+		).toBe(true);
+
+		const filled = productionLedger({
+			shares: "5",
+			status: "filled",
+			mode: "paper",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 4.95 },
+		});
+		await filled.ledger.markCanceled({
+			client_order_id: "coid-1",
+			reason: "quote_replaced",
+			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
+		});
+		expect(filled.writes[0]?.status).toBe("filled");
+		expect(serializedAttributes(filled.writes[0])).toEqual({
+			reason: "quote_replaced",
+		});
+	});
+
+	it("runReconcileOnce resolves live canceled rows with settled maker_cancel_ack even while market is open (bug.5136)", async () => {
+		const settledAckAt = new Date(NOW.getTime() - 45_000).toISOString();
+		const settledRow = row({
+			status: "canceled",
+			updated_at: new Date(NOW.getTime() - 45_000),
+			attributes: {
+				size_usdc: 4.95,
+				condition_id: COND,
+				maker_cancel_ack: {
+					source: "venue_cancel_ack",
+					billing_account_id: "acct-1",
+					mode: "live",
+					order_id: "0xorder",
+					observed_at: settledAckAt,
+				},
+			},
+		});
+		const hOpen = harness([settledRow], { closed: false });
+		await runReconcileOnce(hOpen.deps);
+		expect(hOpen.readMarketClosed).not.toHaveBeenCalled();
+		expect(hOpen.updateStatus).toHaveBeenCalledExactlyOnceWith({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "canceled",
+			filled_size_usdc: 0,
+			reason: "not_found_cancel_ack_settled",
+			final_order_observation: tradeHistoryZeroObservation(
+				"0xorder",
+				NOW.toISOString(),
+			),
+		});
+
+		const freshAckRow = row({
+			status: "canceled",
+			updated_at: new Date(NOW.getTime() - 5_000),
+			attributes: {
+				size_usdc: 4.95,
+				condition_id: COND,
+				maker_cancel_ack: {
+					source: "venue_cancel_ack",
+					billing_account_id: "acct-1",
+					mode: "live",
+					order_id: "0xorder",
+					observed_at: new Date(NOW.getTime() - 5_000).toISOString(),
+				},
+			},
+		});
+		const hFresh = harness([freshAckRow], { closed: false });
+		await runReconcileOnce(hFresh.deps);
+		expect(hFresh.readMarketClosed).toHaveBeenCalledWith(COND);
+		expect(hFresh.updateStatus).not.toHaveBeenCalled();
 	});
 });
 

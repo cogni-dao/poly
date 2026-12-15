@@ -1166,6 +1166,62 @@ describe("PolymarketClobAdapter", () => {
     expect(legacyCancel).not.toHaveBeenCalled();
   });
 
+  it("cancelOrderWithOutcome maps V2 canceled, notCanceled, RequestRejectedError 404, and legacy {error,status} (bug.5136)", async () => {
+    const legacyCancel = vi.fn();
+    const v2Cancel = vi
+      .fn()
+      .mockResolvedValueOnce({ canceled: ["0xok"], notCanceled: {} })
+      .mockResolvedValueOnce({
+        canceled: [],
+        notCanceled: { "0xmatched": "already matched" },
+      })
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Request rejected (POST /order)"), {
+          name: "RequestRejectedError",
+          status: 404,
+        })
+      );
+    const v2Adapter = makeAdapter({ cancelOrder: legacyCancel }, undefined, {
+      cancelOrder: v2Cancel,
+      placeLimitOrder: vi.fn(),
+      placeMarketOrder: vi.fn(),
+    });
+
+    await expect(v2Adapter.cancelOrderWithOutcome("0xok")).resolves.toEqual({
+      status: "canceled",
+    });
+    await expect(
+      v2Adapter.cancelOrderWithOutcome("0xmatched")
+    ).resolves.toEqual({
+      status: "not_canceled",
+      reason: "already matched",
+    });
+    await expect(
+      v2Adapter.cancelOrderWithOutcome("0xmissing")
+    ).resolves.toEqual({
+      status: "not_found",
+    });
+
+    const legacyObjCancel = vi
+      .fn()
+      .mockResolvedValueOnce({ error: "order missing", status: 404 })
+      .mockResolvedValueOnce({ error: "engine down", status: 500 })
+      .mockResolvedValueOnce({ error: "route 404 on upstream", status: 502 });
+    const legacyAdapter = makeAdapter({ cancelOrder: legacyObjCancel });
+
+    await expect(
+      legacyAdapter.cancelOrderWithOutcome("0xlegacy-404")
+    ).resolves.toEqual({
+      status: "not_found",
+    });
+    await expect(
+      legacyAdapter.cancelOrderWithOutcome("0xlegacy-500")
+    ).rejects.toThrow(/http_status=500.*engine down/);
+    await expect(
+      legacyAdapter.cancelOrderWithOutcome("0xlegacy-502")
+    ).rejects.toThrow(/http_status=502.*route 404/);
+  });
+
   it("sellPositionAtMarket posts a market SELL using the exact share balance", async () => {
     const createAndPostMarketOrder = vi.fn().mockResolvedValue({
       orderID: "0xmarket",

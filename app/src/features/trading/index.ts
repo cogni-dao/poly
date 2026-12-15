@@ -94,6 +94,7 @@ export {
   type SyncHealthSummary,
   type TenantScopedInsertPendingInput,
   type TenantScopedRecordDecisionInput,
+  type VenueCancelFinalObservation,
   type UpdateStatusInput,
   type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";

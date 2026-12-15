@@ -29,6 +29,7 @@
 import { z } from "zod";
 
 import {
+  type CancelOrderOutcome,
   type GetOrderResult,
   type OrderIntent,
   OrderReceiptSchema,
@@ -259,6 +260,16 @@ export class PaperAdapter implements MarketProviderPort {
   }
 
   async cancelOrder(orderId: string): Promise<void> {
+    await this.cancelOrderWithOutcome(orderId);
+  }
+
+  /**
+   * Cancel a resting paper order and map the sidecar's HTTP receipt:
+   *   - 2xx (`204 No Content`) → `{ status: "canceled" }`
+   *   - 404 → `{ status: "not_found" }`
+   *   - non-2xx → throws `PaperAdapterError`
+   */
+  async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
     const account = this.requirePaperAccount("cancelOrder");
     const response = await this.fetchWithTimeout(
       `${this.sidecarBaseUrl}/orders/${encodeURIComponent(orderId)}/cancel?account_id=${encodeURIComponent(account.accountId)}&starting_balance_usdc=${encodeURIComponent(String(account.startingBalanceUsdc))}${this.actionDeadlineQuery()}`,
@@ -266,8 +277,8 @@ export class PaperAdapter implements MarketProviderPort {
     );
 
     // 404 on cancel is idempotent — already-cancelled or never-existed orders
-    // should not raise per the port contract.
-    if (response.status === 404) return;
+    // return `not_found` without throwing so callers can inspect getOrder.
+    if (response.status === 404) return { status: "not_found" };
     if (!response.ok) {
       const text = await this.safeReadText(response);
       throw new PaperAdapterError(
@@ -281,6 +292,7 @@ export class PaperAdapter implements MarketProviderPort {
         }
       );
     }
+    return { status: "canceled" };
   }
 
   async getMarketConstraints(

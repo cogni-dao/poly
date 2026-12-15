@@ -92,6 +92,7 @@ import {
   type TenantScopedInsertPendingInput,
   type TenantScopedRecordDecisionInput,
   type UpdateStatusInput,
+  type VenueCancelFinalObservation,
 } from "./order-ledger.types";
 import { noteLedgerInsertMs } from "./place-timing";
 
@@ -315,7 +316,9 @@ const finalCancellationProven = sql`(
       AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'
         IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt'))
     OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_trade_history'
-      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero'))
+      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero')
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_cancel'
+      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'))
   AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'order_id' = ${polyCopyTradeFills.orderId}
   AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'status' = 'canceled'
   AND (
@@ -2226,7 +2229,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         if (input.final_order_observation !== undefined) {
           const observation = input.final_order_observation;
           const finalCost = ledgerFinalCancellationUsdc({
-            mode: current.mode as LedgerMode, order_id: current.orderId,
+            mode: current.mode as LedgerMode, order_id: current.orderId ?? input.order_id ?? null,
             status: nextStatus, attributes: {...(current.attributes as Record<string, unknown>),
               ...(fill?.attributes ?? {}), final_order_observation: observation},
             executed_shares: Number(fill?.columns.shares ?? current.shares ?? 0),
@@ -2284,21 +2287,110 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     async markCanceled(params: {
       client_order_id: string;
       reason: LedgerCancelReason;
+      confirmed_cancel?: { order_id: string; observed_at: string };
     }): Promise<void> {
-      await onHotPool("mark_canceled", params.client_order_id, async (db, marks) => {
-        const [row] = await db
-        .update(polyCopyTradeFills)
-        .set({
-          status: "canceled",
-          updatedAt: new Date(),
-          attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
-						{ reason: params.reason },
-          )}::jsonb`,
-        })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
-        .returning({ execMs: STATEMENT_EXEC_MS_SQL });
-        if (row) marks.exec(row.execMs);
-      });
+      const confirmed = params.confirmed_cancel;
+      if (!confirmed) {
+        await onHotPool("mark_canceled", params.client_order_id, async (db, marks) => {
+          const [row] = await db
+            .update(polyCopyTradeFills)
+            .set({
+              status: "canceled",
+              updatedAt: new Date(),
+              attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
+                { reason: params.reason },
+              )}::jsonb`,
+            })
+            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+            .returning({ execMs: STATEMENT_EXEC_MS_SQL });
+          if (row) marks.exec(row.execMs);
+        });
+        return;
+      }
+      await onHotPool("mark_canceled", params.client_order_id, async (db, marks) =>
+        db.transaction(async (tx: AnyDb) => {
+          marks.held();
+          await tx.execute(
+            sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${params.client_order_id} FOR UPDATE`,
+          );
+          const [current] = await tx
+            .select({
+              orderId: polyCopyTradeFills.orderId,
+              mode: polyCopyTradeFills.mode,
+              shares: polyCopyTradeFills.shares,
+              attributes: polyCopyTradeFills.attributes,
+              status: polyCopyTradeFills.status,
+            })
+            .from(polyCopyTradeFills)
+            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+            .limit(1);
+          if (!current) return;
+          if (current.orderId && current.orderId !== confirmed.order_id) {
+            throw new Error("ledger_receipt_order_identity_mismatch");
+          }
+          const nextStatus = monotonicLedgerStatus(current.status, "canceled");
+          const attrs = (current.attributes ?? {}) as Record<string, unknown>;
+          const rawFilled = attrs.filled_size_usdc;
+          const savedFilled =
+            rawFilled === undefined || rawFilled === null
+              ? 0
+              : typeof rawFilled === "number"
+                ? rawFilled
+                : typeof rawFilled === "string" &&
+                    /^[0-9]+(?:\.[0-9]+)?$/.test(rawFilled)
+                  ? Number(rawFilled)
+                  : Number.NaN;
+          const shares = Number(current.shares ?? 0);
+          const validObservedAt =
+            typeof confirmed.observed_at === "string" &&
+            confirmed.observed_at.length > 0;
+          const coherentPaperCancel =
+            current.mode === "paper" &&
+            nextStatus === "canceled" &&
+            current.orderId === confirmed.order_id &&
+            validObservedAt &&
+            Number.isFinite(savedFilled) &&
+            savedFilled >= 0 &&
+            Number.isFinite(shares) &&
+            shares >= 0 &&
+            (savedFilled > 0) === (shares > 0);
+          if (
+            current.mode === "paper" &&
+            nextStatus === "canceled" &&
+            !coherentPaperCancel
+          ) {
+            deps.logger.warn(
+              {
+                event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+                client_order_id: params.client_order_id,
+                order_id: confirmed.order_id,
+                shares,
+                filled_size_usdc: rawFilled ?? null,
+              },
+              "markCanceled: paper cancel final observation skipped due to incoherent fill state",
+            );
+          }
+          const patch: Record<string, unknown> = { reason: params.reason };
+          if (coherentPaperCancel) {
+            patch.final_order_observation = {
+              source: "venue_cancel",
+              order_id: confirmed.order_id,
+              status: "canceled",
+              filled_size_usdc: savedFilled,
+              observed_at: confirmed.observed_at,
+              fill_evidence: "paper_order_receipt",
+            } satisfies VenueCancelFinalObservation;
+          }
+          await tx
+            .update(polyCopyTradeFills)
+            .set({
+              status: nextStatus,
+              updatedAt: new Date(),
+              attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
+            })
+            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id));
+        }),
+      );
     },
 
     async markPositionClosedByAsset(

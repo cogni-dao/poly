@@ -27,16 +27,17 @@
  *   - ABSENCE_IS_NOT_NONEXECUTION — neither age nor not_found releases a
  *     reservation. Historical accepted errors and partial orders recover by
  *     authenticated reads only; no PLACE or cancel is issued by this job.
- *   - NOT_FOUND_RESOLVED_FROM_TRADES (bug.5135, poly-order-lifecycle rule 3) —
- *     a live row whose order the CLOB answers not_found, on a market the CLOB
- *     reports closed or not accepting orders, is resolved by an exhaustive
- *     authenticated trade-history read attributed by exact order id: zero
- *     trades → canceled with final evidence `clob_order_trades_zero`; trades →
+ *   - NOT_FOUND_RESOLVED_FROM_TRADES (bug.5135, bug.5136, poly-order-lifecycle rule 3) —
+ *     a live row whose order the CLOB answers not_found resolves by an
+ *     exhaustive authenticated trade-history read attributed by exact order id
+ *     either when the market is closed/not accepting orders OR when a canceled
+ *     row carries a settled (>= 30s) `maker_cancel_ack` (`venue_cancel_ack`):
+ *     zero trades → canceled with final evidence `clob_order_trades_zero`; trades →
  *     filled receipt with `clob_associated_trades`. Any unreadable input keeps
  *     the reservation. Paper rows have no CLOB trade history: the paper
  *     sidecar's own order read answering not_found resolves them at their saved
  *     paper fill (`paper_order_receipt`). Bounded per tick
- *     (MAX_NOT_FOUND_RESOLUTIONS_PER_TICK for closed-market resolutions,
+ *     (MAX_NOT_FOUND_RESOLUTIONS_PER_TICK for trade/paper resolutions,
  *     MAX_NOT_FOUND_MARKET_READS_PER_TICK for distinct market-state reads).
  *   - FAIR_RECOVERY — every attempted row rotates through a timestamp-only
  *     scheduling write, including no-ID, not_found and exception outcomes.
@@ -119,6 +120,44 @@ export const MAX_NOT_FOUND_MARKET_READS_PER_TICK = 100;
 const TRADE_READ_SLACK_SEC = 300;
 /** Attribution on the releasing write; the night read sums released USD by it. */
 export const NOT_FOUND_CLOSED_MARKET_REASON = "not_found_closed_market";
+/** Attribution when a live canceled row resolves via settled `maker_cancel_ack`. */
+export const NOT_FOUND_CANCEL_ACK_SETTLED_REASON = "not_found_cancel_ack_settled";
+/** Wait before reading CLOB trade history after an affirmative cancel ack (matches maker-stop-recovery). */
+const MAKER_CANCEL_ACK_SETTLE_MS = 30_000;
+
+function hasSettledMakerCancelAck(
+	row: LedgerRow,
+	orderId: string,
+	nowMs: number,
+): boolean {
+	if (row.status !== "canceled") return false;
+	const rawAck = row.attributes?.maker_cancel_ack;
+	const ack =
+		rawAck && typeof rawAck === "object"
+			? (rawAck as Record<string, unknown>)
+			: null;
+	if (
+		ack?.source !== "venue_cancel_ack" ||
+		ack.billing_account_id !== row.billing_account_id ||
+		ack.mode !== row.mode ||
+		ack.order_id !== orderId ||
+		typeof ack.observed_at !== "string"
+	) {
+		return false;
+	}
+	const ackMs = Date.parse(ack.observed_at);
+	if (!Number.isFinite(ackMs) || nowMs - ackMs < MAKER_CANCEL_ACK_SETTLE_MS) {
+		return false;
+	}
+	if (
+		!(row.updated_at instanceof Date) ||
+		!Number.isFinite(row.updated_at.getTime()) ||
+		nowMs - row.updated_at.getTime() < MAKER_CANCEL_ACK_SETTLE_MS
+	) {
+		return false;
+	}
+	return true;
+}
 const POLYMARKET_MARKET_PREFIX = "prediction-market:polymarket:";
 const DEFAULT_OLDER_THAN_MS = 30_000;
 const DEFAULT_LIMIT = 200;
@@ -302,8 +341,9 @@ export async function runReconcileOnce(
 	let marketReadBudget = MAX_NOT_FOUND_MARKET_READS_PER_TICK;
 	/**
 	 * poly-order-lifecycle rule 3: resolve a not_found order only on a market
-	 * that can no longer match it, from an exhaustive authenticated trade-history
-	 * read by exact order id. Never throws; any unknown keeps the reservation.
+	 * that can no longer match it (or on a live canceled row carrying a settled
+	 * `maker_cancel_ack`), from an exhaustive authenticated trade-history read
+	 * by exact order id. Never throws; any unknown keeps the reservation.
 	 */
 	async function resolveNotFound(
 		row: LedgerRow,
@@ -322,25 +362,30 @@ export async function runReconcileOnce(
 		| "write_failed"
 	> {
 		const paper = row.mode === "paper";
+		const nowMs = clock().getTime();
+		const settledCancelAck = !paper && hasSettledMakerCancelAck(row, orderId, nowMs);
 		if (
 			(row.mode !== "live" && !paper) ||
-			!deps.readMarketClosed ||
+			(!settledCancelAck && !deps.readMarketClosed) ||
 			(!paper && !deps.getOrderTradesForTenant)
 		)
 			return "unsupported";
 		const conditionId = rowConditionId(row);
 		if (!conditionId) return "condition_unknown";
-		let closedRead = marketClosedByCondition.get(conditionId);
-		if (!closedRead) {
-			if (marketReadBudget <= 0) return "market_budget_exhausted";
-			marketReadBudget--;
-			closedRead = deps.readMarketClosed(conditionId).catch(() => null);
-			marketClosedByCondition.set(conditionId, closedRead);
+		if (!settledCancelAck) {
+			let closedRead = marketClosedByCondition.get(conditionId);
+			if (!closedRead) {
+				if (marketReadBudget <= 0) return "market_budget_exhausted";
+				marketReadBudget--;
+				// biome-ignore lint/style/noNonNullAssertion: checked above when !settledCancelAck
+				closedRead = deps.readMarketClosed!(conditionId).catch(() => null);
+				marketClosedByCondition.set(conditionId, closedRead);
+			}
+			const closed = await closedRead;
+			if (closed === null) return "market_unreadable";
+			if (!closed) return "market_open";
 		}
-		const closed = await closedRead;
-		if (closed === null) return "market_unreadable";
-		if (!closed) return "market_open";
-		// Only a resolution attempt on a closed market spends the budget.
+		// Only a trade-history / paper resolution spends the resolution budget.
 		if (notFoundBudget <= 0) return "budget_exhausted";
 		notFoundBudget--;
 		if (paper) return resolvePaperNotFound(row, orderId, conditionId);
@@ -360,7 +405,10 @@ export async function runReconcileOnce(
 			return "trades_unreadable";
 		}
 		const reservedBefore = ledgerCountedIntentUsdc(row);
-		const observedAt = clock().toISOString();
+		const observedAt = new Date(nowMs).toISOString();
+		const resolutionReason = settledCancelAck
+			? NOT_FOUND_CANCEL_ACK_SETTLED_REASON
+			: NOT_FOUND_CLOSED_MARKET_REASON;
 		const filled = fills.filledShares > 0;
 		try {
 			if (filled) {
@@ -372,7 +420,7 @@ export async function runReconcileOnce(
 					...(fills.fillPrice !== null ? { fill_price: fills.fillPrice } : {}),
 					total_shares: fills.filledShares,
 					realized_fill_source: "clob_associated_trades",
-					reason: NOT_FOUND_CLOSED_MARKET_REASON,
+					reason: resolutionReason,
 				});
 			} else {
 				await deps.ledger.updateStatus({
@@ -380,7 +428,7 @@ export async function runReconcileOnce(
 					order_id: orderId,
 					status: "canceled",
 					filled_size_usdc: 0,
-					reason: NOT_FOUND_CLOSED_MARKET_REASON,
+					reason: resolutionReason,
 					final_order_observation: tradeHistoryZeroObservation(
 						orderId,
 						observedAt,
@@ -409,7 +457,7 @@ export async function runReconcileOnce(
 			? Number(Math.max(0, reservedBefore - (filled ? fills.filledUsdc : 0)).toFixed(6))
 			: null;
 		try {
-			deps.onOrderChanged?.(row, { status, reason: NOT_FOUND_CLOSED_MARKET_REASON });
+			deps.onOrderChanged?.(row, { status, reason: resolutionReason });
 		} catch {
 			// The write is durable; a wake failure cannot undo it.
 		}
@@ -424,7 +472,7 @@ export async function runReconcileOnce(
 				mode: "live",
 				from: row.status,
 				to: status,
-				reason: NOT_FOUND_CLOSED_MARKET_REASON,
+				reason: resolutionReason,
 				evidence: filled ? "clob_associated_trades" : "clob_order_trades_zero",
 				trades_n: fills.tradeIds.length,
 				filled_shares: fills.filledShares,
@@ -433,7 +481,9 @@ export async function runReconcileOnce(
 			},
 			filled
 				? "reconciler: not_found order filled per CLOB trade history"
-				: "reconciler: not_found order released: closed market, zero CLOB trades",
+				: settledCancelAck
+					? "reconciler: not_found order released: cancel_ack settled, zero CLOB trades"
+					: "reconciler: not_found order released: closed market, zero CLOB trades",
 		);
 		return filled ? "filled" : "released";
 	}

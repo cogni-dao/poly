@@ -464,6 +464,65 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 		expect(resolveExecutionVenue).not.toHaveBeenCalled();
 		expect(resolve).not.toHaveBeenCalled();
 	});
+
+	it("delegates paper cancelOrderWithOutcome to PaperAdapter (204→canceled, 404→not_found) and logs poly.mirror.cancel.tenant (bug.5136)", async () => {
+		const logs: Record<string, unknown>[] = [];
+		const logger = {
+			debug: () => {},
+			info: (obj: Record<string, unknown>) => logs.push(obj),
+			warn: () => {},
+			error: () => {},
+			child() {
+				return logger;
+			},
+		} as unknown as Logger;
+		const factory = createPolyTradeExecutorFactory({
+			logger,
+			metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
+			resolveExecutionVenue: async () => "paper",
+			paperSidecarUrl: "http://sidecar:9100",
+			paperVenue: {
+				resolveAccount: async () => ({
+					connectionId: "paper-conn",
+					funderAddress: "0x1111111111111111111111111111111111111111",
+					seedUsdc: "1000",
+				}),
+				authorizeIntent: async () => ({ ok: true, grantId: "g1" }),
+			},
+		});
+		const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+			if (url.includes("/orders/missing/cancel")) {
+				return new Response(null, { status: 404 });
+			}
+			return new Response(null, { status: 204 });
+		});
+		vi.stubGlobal("fetch", fetchMock);
+		try {
+			const executor = await factory.getPolyTradeExecutorFor(PAPER_ACCOUNT);
+			await expect(executor.cancelOrderWithOutcome("ord-204")).resolves.toEqual({
+				status: "canceled",
+			});
+			await expect(executor.cancelOrderWithOutcome("missing")).resolves.toEqual({
+				status: "not_found",
+			});
+			expect(
+				logs.filter((l) => l.event === "poly.mirror.cancel.tenant"),
+			).toEqual([
+				expect.objectContaining({
+					billing_account_id: PAPER_ACCOUNT,
+					order_id: "ord-204",
+					execution_mode: "paper",
+				}),
+				expect.objectContaining({
+					billing_account_id: PAPER_ACCOUNT,
+					order_id: "missing",
+					execution_mode: "paper",
+				}),
+			]);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
 });
 
 describe("paper SELL-close sizing (planPaperCloseIntent)", () => {
