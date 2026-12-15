@@ -40,16 +40,16 @@ type Db =
   | NodePgDatabase<Record<string, unknown>>
   | PostgresJsDatabase<Record<string, unknown>>;
 
-const OBSERVATION_POLL_MS = 30_000;
+const OBSERVATION_POLL_MS = 120_000;
 // Cancel the in-flight tick after this many ms: abort the tick's AbortSignal
 // (task.5015) so per-wallet work and in-flight Polymarket fetches stop, then
 // await the tick's cooperative settle before releasing the `running` lock.
-const TICK_TIMEOUT_MS = 120_000;
+const TICK_TIMEOUT_MS = 90_000;
 // After aborting, wait at most this long for the tick promise to settle.
 // Cooperative cancellation stops between pages/wallets and aborts in-flight
 // fetches, so settle is normally near-instant; this bounds a pathological
 // stall (e.g. a wedged DB write) so `running` still releases well before the
-// next 30s tick.
+// next tick.
 const TICK_ABORT_SETTLE_GRACE_MS = 5_000;
 // RETENTION_PRUNE_INTERVAL_MS (prod EXPLAIN 2026-10-01) — the two retention prunes run at most
 // this often, NOT every OBSERVATION_POLL_MS tick. A 35-day retention window is

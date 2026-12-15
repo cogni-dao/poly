@@ -2172,6 +2172,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
     async findStaleOpen(args: {
       max_age_minutes: number;
+      excludeCopyMirror?: boolean;
     }): Promise<OpenOrderRow[]> {
       const rows = await deps.db
         .select({
@@ -2196,6 +2197,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             // task.1791071063: late-settle bids rest until their market closes;
             // the late-settle runtime owns their cancel, not the 2-minute TTL.
             sql`${polyCopyTradeFills.algorithmId} IS DISTINCT FROM 'poly.late-settle'`,
+            ...(args.excludeCopyMirror
+              ? [
+                  sql`${polyCopyTradeFills.algorithmId} IS NOT NULL AND ${polyCopyTradeFills.algorithmId} NOT LIKE 'poly.copy-mirror.%'`,
+                ]
+              : []),
             unresolvedOrder,
             lt(
               polyCopyTradeFills.createdAt,

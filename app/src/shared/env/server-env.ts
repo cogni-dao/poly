@@ -382,6 +382,20 @@ export const serverSchema = z.object({
     .default("false")
     .transform((v) => v === "true"),
 
+  // Paper-account projection writer (bug.5141). Gated OFF by default so idle
+  // shared-tier pods do not saturate service_poly when paper trading is unused.
+  POLY_PAPER_PROJECTION_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  // Copy-mirror background workers (bug.5138 / task.1791071095). Default ON;
+  // set false on maker-only lanes to skip mirror reconcilers and copy sweeps.
+  POLY_COPY_MIRROR_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v === "true"),
+
   // Live-forward trader observation writer (bug.5297). Default ON so
   // production keeps collecting; set false on NON-PROD lanes to stop them
   // spending production's IO headroom.

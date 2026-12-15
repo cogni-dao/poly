@@ -1129,15 +1129,22 @@ function createContainer(): Container {
 					const { createPolymarketChainActivitySource } = await import(
 						"@/features/wallet-watch"
 					);
+					const { noopMetrics } = await import("@cogni/poly-market-provider");
 					const {
-						POLYGON_CONDITIONAL_TOKENS,
-						POLYGON_PUSD,
-						POLYGON_USDC_E,
 						PolymarketDataApiClient,
 						PolymarketClobPublicClient: ReconcilerClobPublicClient,
 						createPolymarketTargetBookProviderV1,
 						setPolyDataApiRowRejectionSink,
 					} = await import("@cogni/poly-market-provider/adapters/polymarket");
+					const { startPositionGapActor } = await import(
+						"@/features/algorithms/copy-trade/runtime"
+					);
+					const positionGapActors = new Map<
+						string,
+						ReturnType<typeof startPositionGapActor>
+					>();
+					const mirrorLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
 					// bug.5049: a malformed non-identity Data API row is dropped, not
 					// fatal; surface the running count so it is visible in Loki.
 					setPolyDataApiRowRejectionSink((rejection) =>
@@ -1152,114 +1159,9 @@ function createContainer(): Container {
 							"Data API rows rejected by per-row validation",
 						),
 					);
-					// task.5043 / bug.5049 — Polygon `OrderFilled` chain logs are the
-					// wallet-watch source. bug.5051: use a WebSocket transport so viem's
-					// `watchContractEvent` uses `eth_subscribe` (push, server-side
-					// filter). HTTP transport falls back to `eth_newFilter` +
-					// `eth_getFilterChanges` polling — Alchemy GCs the filter and viem
-					// 2.39 does not recreate it, costing ~98% of events.
-					const polygonWssUrl =
-						env.POLYGON_RPC_WSS_URL ??
-						// `https://…` → `wss://…`, `http://…` → `ws://…`, anything else
-						// (already `ws://` or `wss://`) passes through.
-						env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
-					if (!polygonWssUrl) {
-						log.warn(
-							{
-								event: "poly.mirror.chain_source.disabled",
-								reason:
-									"POLYGON_RPC_WSS_URL (or derivable POLYGON_RPC_URL) missing",
-							},
-							"copy-trade mirror not started — Polygon WSS endpoint required for the chain fill source",
-						);
-						return;
-					}
-					const { createPublicClient, parseAbi, webSocket } = await import(
-						"viem"
-					);
-					const { polygon } = await import("viem/chains");
-					const chainPublicClient = createPublicClient({
-						chain: polygon,
-						transport: webSocket(polygonWssUrl),
-					});
-					// noopMetrics for v0 — real prom-client wiring folds into a follow-up
-					// once the `poly_mirror_*` series has a Grafana dashboard to back it.
-					const { noopMetrics } = await import("@cogni/poly-market-provider");
-					const {
-						buildMirrorTargetConfig,
-						targetConditionPositionFromDataApiPositions,
-					} = await import("@/bootstrap/jobs/copy-trade-mirror.job");
-					const { startCopyTradeReconciler } = await import(
-						"@/bootstrap/copy-trade-reconciler"
-					);
-					const { bookRowFromPosition, createTargetFillBook } = await import(
-						"@/features/algorithms/copy-trade/runtime"
-					);
-					const { applyBookOnFetch, createBookFirstTargetReads } = await import(
-						"@/features/algorithms/copy-trade/runtime"
-					);
-					const dataApiClient = new PolymarketDataApiClient();
-					const targetBookProvider = createPolymarketTargetBookProviderV1({
-						dataSource: dataApiClient,
-					});
-					const { PositionGapTargetRefreshCoordinator } = await import(
-						"@/features/algorithms/copy-trade/runtime"
-					);
-					const { PositionGapRuntimeStore } = await import(
-						"@/features/algorithms/copy-trade/runtime"
-					);
-					const { startPositionGapActor } = await import(
-						"@/features/algorithms/copy-trade/runtime"
-					);
-					const { persistPositionGapTargetSnapshot } = await import(
-						"@/features/wallet-analysis/server/copy-target-position-hydration-service"
-					);
-					const positionGapRefresh = new PositionGapTargetRefreshCoordinator(
-						targetBookProvider,
-					);
-					const positionGapStore = new PositionGapRuntimeStore(serviceDb);
-					const positionGapActors = new Map<
-						string,
-						ReturnType<typeof startPositionGapActor>
-					>();
-					const ctfBalanceAbi = parseAbi([
-						"function balanceOfBatch(address[] accounts, uint256[] ids) view returns (uint256[])",
-					]);
-					const erc20BalanceAbi = parseAbi([
-						"function balanceOf(address account) view returns (uint256)",
-					]);
-					// Only used for the position_gap NAV denominator (free pUSD on the
-					// live trading wallet). A paper-only deployment has no Privy / AEAD
-					// config, and since the paper-unusable Proxy stub is gone this throws
-					// there — so tolerate its absence rather than taking the whole mirror
-					// poll down with it. `getMirrorPortfolioSnapshot` is left unwired in
-					// that case, which makes position_gap decline to size instead of
-					// sizing against an invented NAV.
-					const mirrorWalletPort = (() => {
-						try {
-							return getPolyTraderWalletAdapter(log);
-						} catch (err) {
-							if (err instanceof WalletAdapterUnconfiguredError) {
-								log.info(
-									{ missing: err.message },
-									"mirror poll: live wallet adapter unconfigured — position_gap NAV reads disabled on this deployment",
-								);
-								return undefined;
-							}
-							throw err;
-						}
-					})();
-					// pino's Logger is structurally compatible with LoggerPort's subset
-					// (debug/info/warn/error/child with object + optional msg).
-					const mirrorLogger =
-						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
 
 					// Ledger reconciler — syncs open/pending rows from CLOB getOrder,
-					// dispatched per tenant. Each ledger row carries its
-					// `billing_account_id`; the reconciler routes `getOrder` through the
-					// per-tenant `PolyTradeExecutor` so we hit the right CLOB API creds
-					// (each tenant's creds are derived from their Privy signer). One
-					// reconciler runs on the pod; per-tenant dispatch is internal.
+					// dispatched per tenant independent of Polygon WSS URL.
 					const reconcilerClobPublic = new ReconcilerClobPublicClient();
 					const reconcilerHandle = startOrderReconciler({
 						ledger: orderLedger,
@@ -1320,6 +1222,207 @@ function createContainer(): Container {
 						return;
 					}
 					_reconcilerHandle = reconcilerHandle;
+
+					// task.5001 — TTL sweep for resting orders (bug.5138 / task.1791071095).
+					try {
+						const { startRestingSweep } = await import(
+							"@/bootstrap/jobs/poly-mirror-resting-sweep.job"
+						);
+						const restingSweepStop = startRestingSweep({
+							ledger: orderLedger,
+							excludeCopyMirror: !env.POLY_COPY_MIRROR_ENABLED,
+							cancelOrderFor: async (billing_account_id, mode) => {
+								const exec = await executorFactory.getPolyTradeExecutorForVenue(
+									billing_account_id,
+									mode,
+								);
+								return exec.cancelOrder.bind(exec);
+							},
+							getOrderFor: async (billing_account_id, mode) => {
+								const exec = await executorFactory.getPolyTradeExecutorForVenue(
+									billing_account_id,
+									mode,
+								);
+								return exec.getOrder.bind(exec);
+							},
+							logger: mirrorLogger,
+							metrics: noopMetrics,
+						});
+						if (epoch !== _jobsEpoch) {
+							restingSweepStop();
+							return;
+						}
+						try {
+							_restingSweepStop?.();
+						} catch {
+							// Best-effort.
+						}
+						_restingSweepStop = restingSweepStop;
+					} catch (err: unknown) {
+						log.error(
+							{
+								event: EVENT_NAMES.POLY_MIRROR_POLL_BOOT_FAILED,
+								errorCode: "resting_sweep_boot_failed",
+								err: err instanceof Error ? err.message : String(err),
+							},
+							"mirror resting-sweep boot failed — continuing without TTL cleanup",
+						);
+					}
+
+					// task.0429 — auto-wrap consent loop (POLYGON_RPC_URL gated).
+					if (!env.POLYGON_RPC_URL) {
+						log.info(
+							{ reason: "polygon_rpc_unconfigured" },
+							"auto-wrap job not started (POLYGON_RPC_URL missing)",
+						);
+					} else {
+						try {
+							const { polyWalletConnections } = await import(
+								"@cogni/poly-db-schema"
+							);
+							const { and, eq, isNotNull, isNull } = await import(
+								"drizzle-orm"
+							);
+							const autoWrapHandle = startAutoWrap({
+								walletPort: getPolyTraderWalletAdapter(log),
+								listEligible: async (limit) => {
+									const rows = await serviceDb
+										.select({
+											billingAccountId: polyWalletConnections.billingAccountId,
+										})
+										.from(polyWalletConnections)
+										.where(
+											and(
+												eq(polyWalletConnections.kind, "privy_live"),
+												isNull(polyWalletConnections.revokedAt),
+												isNull(polyWalletConnections.autoWrapRevokedAt),
+												isNotNull(polyWalletConnections.autoWrapConsentAt),
+											),
+										)
+										.limit(limit);
+									return rows.map((r) => ({
+										billingAccountId: r.billingAccountId,
+									}));
+								},
+								logger: mirrorLogger,
+								metrics: noopMetrics,
+							});
+							if (epoch !== _jobsEpoch) {
+								autoWrapHandle.stop();
+								return;
+							}
+							_autoWrapHandle = autoWrapHandle;
+						} catch (err: unknown) {
+							log.error(
+								{
+									errorCode: "auto_wrap_boot_failed",
+									err: err instanceof Error ? err.message : String(err),
+								},
+								"auto-wrap job boot failed — continuing without auto-wrap",
+							);
+						}
+					}
+
+					if (!env.POLY_COPY_MIRROR_ENABLED) {
+						log.info(
+							{
+								event: EVENT_NAMES.POLY_MIRROR_POLL_SKIPPED,
+								reason: "POLY_COPY_MIRROR_ENABLED=false",
+							},
+							"copy-trade mirror jobs disabled (POLY_COPY_MIRROR_ENABLED=false)",
+						);
+						return;
+					}
+
+					// task.5043 / bug.5049 — Polygon `OrderFilled` chain logs are the
+					// wallet-watch source. bug.5051: use a WebSocket transport so viem's
+					// `watchContractEvent` uses `eth_subscribe` (push, server-side
+					// filter). HTTP transport falls back to `eth_newFilter` +
+					// `eth_getFilterChanges` polling — Alchemy GCs the filter and viem
+					// 2.39 does not recreate it, costing ~98% of events.
+					const polygonWssUrl =
+						env.POLYGON_RPC_WSS_URL ??
+						// `https://…` → `wss://…`, `http://…` → `ws://…`, anything else
+						// (already `ws://` or `wss://`) passes through.
+						env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
+					if (!polygonWssUrl) {
+						log.warn(
+							{
+								event: "poly.mirror.chain_source.disabled",
+								reason:
+									"POLYGON_RPC_WSS_URL (or derivable POLYGON_RPC_URL) missing",
+							},
+							"copy-trade mirror not started — Polygon WSS endpoint required for the chain fill source",
+						);
+						return;
+					}
+					const { createPublicClient, parseAbi, webSocket } = await import(
+						"viem"
+					);
+					const { polygon } = await import("viem/chains");
+					const chainPublicClient = createPublicClient({
+						chain: polygon,
+						transport: webSocket(polygonWssUrl),
+					});
+					const { POLYGON_CONDITIONAL_TOKENS, POLYGON_PUSD, POLYGON_USDC_E } =
+						await import("@cogni/poly-market-provider/adapters/polymarket");
+					const {
+						buildMirrorTargetConfig,
+						targetConditionPositionFromDataApiPositions,
+					} = await import("@/bootstrap/jobs/copy-trade-mirror.job");
+					const { startCopyTradeReconciler } = await import(
+						"@/bootstrap/copy-trade-reconciler"
+					);
+					const { bookRowFromPosition, createTargetFillBook } = await import(
+						"@/features/algorithms/copy-trade/runtime"
+					);
+					const { applyBookOnFetch, createBookFirstTargetReads } = await import(
+						"@/features/algorithms/copy-trade/runtime"
+					);
+					const dataApiClient = new PolymarketDataApiClient();
+					const targetBookProvider = createPolymarketTargetBookProviderV1({
+						dataSource: dataApiClient,
+					});
+					const { PositionGapTargetRefreshCoordinator } = await import(
+						"@/features/algorithms/copy-trade/runtime"
+					);
+					const { PositionGapRuntimeStore } = await import(
+						"@/features/algorithms/copy-trade/runtime"
+					);
+					const { persistPositionGapTargetSnapshot } = await import(
+						"@/features/wallet-analysis/server/copy-target-position-hydration-service"
+					);
+					const positionGapRefresh = new PositionGapTargetRefreshCoordinator(
+						targetBookProvider,
+					);
+					const positionGapStore = new PositionGapRuntimeStore(serviceDb);
+					const ctfBalanceAbi = parseAbi([
+						"function balanceOfBatch(address[] accounts, uint256[] ids) view returns (uint256[])",
+					]);
+					const erc20BalanceAbi = parseAbi([
+						"function balanceOf(address account) view returns (uint256)",
+					]);
+					// Only used for the position_gap NAV denominator (free pUSD on the
+					// live trading wallet). A paper-only deployment has no Privy / AEAD
+					// config, and since the paper-unusable Proxy stub is gone this throws
+					// there — so tolerate its absence rather than taking the whole mirror
+					// poll down with it. `getMirrorPortfolioSnapshot` is left unwired in
+					// that case, which makes position_gap decline to size instead of
+					// sizing against an invented NAV.
+					const mirrorWalletPort = (() => {
+						try {
+							return getPolyTraderWalletAdapter(log);
+						} catch (err) {
+							if (err instanceof WalletAdapterUnconfiguredError) {
+								log.info(
+									{ missing: err.message },
+									"mirror poll: live wallet adapter unconfigured — position_gap NAV reads disabled on this deployment",
+								);
+								return undefined;
+							}
+							throw err;
+						}
+					})();
 
 					// Target-set reconciler — ticks listAllActive every 30s, starts/stops
 					// per-wallet polls to match. First tick fires immediately. See
@@ -2010,127 +2113,6 @@ function createContainer(): Container {
 						"mirror poll boot failed — continuing without autonomous mirror",
 					);
 				}
-
-				// task.5001 — TTL sweep for resting `mirror_limit` orders. One job
-				// process-wide. Cancels rows whose `created_at < now() - 20m` and whose
-				// `status IN ('pending','open','partial')`. Independent of the mirror
-				// tick — covers the case the target never sends a SELL signal.
-				try {
-					const { startRestingSweep } = await import(
-						"@/bootstrap/jobs/poly-mirror-resting-sweep.job"
-					);
-					const { noopMetrics: noopMetricsForSweep } = await import(
-						"@cogni/poly-market-provider"
-					);
-					const sweepLogger =
-						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-					const restingSweepStop = startRestingSweep({
-						ledger: orderLedger,
-						cancelOrderFor: async (billing_account_id, mode) => {
-							const exec = await executorFactory.getPolyTradeExecutorForVenue(
-								billing_account_id,
-								mode,
-							);
-							return exec.cancelOrder.bind(exec);
-						},
-						getOrderFor: async (billing_account_id, mode) => {
-							const exec = await executorFactory.getPolyTradeExecutorForVenue(
-								billing_account_id,
-								mode,
-							);
-							return exec.getOrder.bind(exec);
-						},
-						logger: sweepLogger,
-						metrics: noopMetricsForSweep,
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (epoch !== _jobsEpoch) {
-						restingSweepStop();
-						return;
-					}
-					// bug.5057 — never leave a previous handle running un-stopped.
-					try {
-						_restingSweepStop?.();
-					} catch {
-						// Best-effort.
-					}
-					_restingSweepStop = restingSweepStop;
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_MIRROR_POLL_BOOT_FAILED,
-							errorCode: "resting_sweep_boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"mirror resting-sweep boot failed — continuing without TTL cleanup",
-					);
-				}
-
-				// task.0429 — auto-wrap consent loop. One job process-wide, gated on
-				// Privy + AEAD (executor factory existence) AND POLYGON_RPC_URL — the
-				// adapter's `wrapIdleUsdcE` needs RPC to read balances and submit txs.
-				// Without RPC, every tick would throw; cleaner to skip startup entirely.
-				if (!env.POLYGON_RPC_URL) {
-					log.info(
-						{ reason: "polygon_rpc_unconfigured" },
-						"auto-wrap job not started (POLYGON_RPC_URL missing)",
-					);
-				} else {
-					try {
-						const { polyWalletConnections } = await import(
-							"@cogni/poly-db-schema"
-						);
-						const { and, eq, isNotNull, isNull } = await import("drizzle-orm");
-						const { noopMetrics: noopMetricsForAutoWrap } = await import(
-							"@cogni/poly-market-provider"
-						);
-						// Same pino-as-LoggerPort cast as the mirror block above; that
-						// declaration is scoped to its own try/catch so we re-cast here.
-						const autoWrapLogger =
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-						const autoWrapHandle = startAutoWrap({
-							walletPort: getPolyTraderWalletAdapter(log),
-							listEligible: async (limit) => {
-								const rows = await serviceDb
-									.select({
-										billingAccountId: polyWalletConnections.billingAccountId,
-									})
-									.from(polyWalletConnections)
-									.where(
-										and(
-											// Auto-wrap is an on-chain USDC.e -> pUSD swap; paper
-											// accounts have no chain presence, and a duplicate
-											// account would burn the `limit` budget twice.
-											eq(polyWalletConnections.kind, "privy_live"),
-											isNull(polyWalletConnections.revokedAt),
-											isNull(polyWalletConnections.autoWrapRevokedAt),
-											isNotNull(polyWalletConnections.autoWrapConsentAt),
-										),
-									)
-									.limit(limit);
-								return rows.map((r) => ({
-									billingAccountId: r.billingAccountId,
-								}));
-							},
-							logger: autoWrapLogger,
-							metrics: noopMetricsForAutoWrap,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							autoWrapHandle.stop();
-							return;
-						}
-						_autoWrapHandle = autoWrapHandle;
-					} catch (err: unknown) {
-						log.error(
-							{
-								errorCode: "auto_wrap_boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"auto-wrap job boot failed — continuing without auto-wrap",
-						);
-					}
-				}
 			})();
 		} else {
 			log.info(
@@ -2240,47 +2222,58 @@ function createContainer(): Container {
 		// means one indexed SELECT and an `idle_no_paper_accounts` log. Gating it on
 		// the observation flag left a paper tenant's dashboard structurally
 		// unrenderable on exactly the lanes paper trading runs on.
-		void (async () => {
-			try {
-				const { startPaperProjectionJob } = await import(
-					"@/bootstrap/jobs/paper-projection.job"
-				);
-				const { PolymarketClobPublicClient: PaperClobPublicClient } =
-					await import("@cogni/poly-market-provider/adapters/polymarket");
-				const paperLogger =
-					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-				const paperClobClient = new PaperClobPublicClient();
-				const paperProjectionStop = startPaperProjectionJob({
-					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-						Record<string, unknown>
-					>,
-					// Open positions mark at the live midpoint, then a real last trade if
-					// the book is temporarily absent. Settled positions use the CLOB's
-					// unique winner fact (1/0). Unknown remains null — the client's
-					// documented synthetic no-trades default is rejected.
-					readPaperMidPrice: (tokenId, signal, conditionId) =>
-						conditionId === undefined
-							? paperClobClient.getMidpoint(tokenId, signal)
-							: paperClobClient.getMarkPrice(conditionId, tokenId, signal),
-					logger: paperLogger,
-				});
-				// task.5016 — leadership was lost while this boot was in flight.
-				if (epoch !== _jobsEpoch) {
-					paperProjectionStop();
-					return;
+		if (!env.POLY_PAPER_PROJECTION_ENABLED) {
+			log.info(
+				{
+					event: "poly.paper.project",
+					phase: "writer_disabled",
+					reason: "POLY_PAPER_PROJECTION_ENABLED=false",
+				},
+				"paper projection job disabled (POLY_PAPER_PROJECTION_ENABLED=false)",
+			);
+		} else {
+			void (async () => {
+				try {
+					const { startPaperProjectionJob } = await import(
+						"@/bootstrap/jobs/paper-projection.job"
+					);
+					const { PolymarketClobPublicClient: PaperClobPublicClient } =
+						await import("@cogni/poly-market-provider/adapters/polymarket");
+					const paperLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+					const paperClobClient = new PaperClobPublicClient();
+					const paperProjectionStop = startPaperProjectionJob({
+						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+							Record<string, unknown>
+						>,
+						// Open positions mark at the live midpoint, then a real last trade if
+						// the book is temporarily absent. Settled positions use the CLOB's
+						// unique winner fact (1/0). Unknown remains null — the client's
+						// documented synthetic no-trades default is rejected.
+						readPaperMidPrice: (tokenId, signal, conditionId) =>
+							conditionId === undefined
+								? paperClobClient.getMidpoint(tokenId, signal)
+								: paperClobClient.getMarkPrice(conditionId, tokenId, signal),
+						logger: paperLogger,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						paperProjectionStop();
+						return;
+					}
+					_paperProjectionStop = paperProjectionStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.paper.project",
+							phase: "boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"paper projection job boot failed — continuing without paper facts",
+					);
 				}
-				_paperProjectionStop = paperProjectionStop;
-			} catch (err: unknown) {
-				log.error(
-					{
-						event: "poly.paper.project",
-						phase: "boot_failed",
-						err: err instanceof Error ? err.message : String(err),
-					},
-					"paper projection job boot failed — continuing without paper facts",
-				);
-			}
-		})();
+			})();
+		}
 
 		// task.5016 — sibling condition-iterating writer. Polls Polymarket CLOB
 		// `/markets/{conditionId}` for resolution outcomes and upserts into
@@ -2907,7 +2900,10 @@ function createContainer(): Container {
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
-				const controlStore = createMakerControlStore(serviceDb);
+				const controlStore = createMakerControlStore(
+					serviceDb,
+					getServiceReadDb(),
+				);
 				const controlRuntime = startMakerControlRuntime({
 					environment: deployEnvironment,
 					leaderEpoch: epoch,

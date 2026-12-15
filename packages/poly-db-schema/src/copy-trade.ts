@@ -624,6 +624,13 @@ export const polyCopyTradeDecisions = pgTable(
     index("poly_copy_trade_decisions_snapshot_target_idx")
       .on(table.billingAccountId, table.inputSnapshotId)
       .where(sql`${table.inputSnapshotId} IS NOT NULL`),
+    // bug.5075: mode-keyed recent-attempts keyset index, built CONCURRENTLY via 0119_hydration-indexes.json.
+    index("poly_copy_trade_decisions_account_mode_tape_idx").on(
+      table.billingAccountId,
+      table.mode,
+      table.decidedAt.desc().nullsFirst(),
+      table.id.desc().nullsFirst()
+    ),
     check(
       "poly_copy_trade_decisions_outcome_check",
       sql`${table.outcome} IN ('placed','skipped','error')`

@@ -1,10 +1,46 @@
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("@/features/wallet-analysis/server/copy-setup-read", () => ({
-	getCopySetupForAccount: vi.fn(async () => ({ targets: [] })),
-}));
+import {
+	createMakerControlFence,
+	createMakerControlStore,
+} from "@/features/algorithms/market-maker/runtime";
 
-import { createMakerControlFence } from "@/features/algorithms/market-maker/runtime";
+describe("maker control store readDb isolation (bug.5141)", () => {
+	it("routes listMakerControls and getControl to readDb.$client instead of writer db", async () => {
+		const writerExecute = vi.fn();
+		const writerClient = Object.assign(vi.fn(), {});
+		const readClient = Object.assign(
+			vi.fn(async () => [
+				{
+					billing_account_id: "acct",
+					environment: "candidate-a",
+					algorithm_id: "poly.market-maker.two-sided",
+					desired_enabled: 1,
+					revision: 2,
+					config: VALID_POLICY,
+					risk_start: new Date(0),
+					updated_at: new Date(0),
+				},
+			]),
+			{},
+		);
+		const store = createMakerControlStore(
+			{ execute: writerExecute, $client: writerClient } as never,
+			{ $client: readClient } as never,
+		);
+		const list = await store.listMakerControls("candidate-a");
+		expect(list).toHaveLength(1);
+		const single = await store.getControl(
+			"acct",
+			"candidate-a",
+			"poly.market-maker.two-sided",
+		);
+		expect(single).toEqual({ desiredEnabled: true, revision: 2 });
+		expect(readClient).toHaveBeenCalledTimes(2);
+		expect(writerClient).not.toHaveBeenCalled();
+		expect(writerExecute).not.toHaveBeenCalled();
+	});
+});
 
 describe("maker control dispatch fence", () => {
 	it("fails closed before a read, after Off, and when the snapshot becomes stale", () => {
@@ -1734,35 +1770,43 @@ describe("maker non-execution proof", () => {
 });
 
 describe("maker observation availability", () => {
-	it("keeps copy runtime observation unavailable while preserving configured enablement", async () => {
-		const { getCopySetupForAccount } = await import(
-			"@/features/wallet-analysis/server/copy-setup-read"
-		);
-		vi.mocked(getCopySetupForAccount).mockResolvedValueOnce({
-			targets: [
-				{
-					target_id: "target",
-					active: true,
-					policy: { effective_kind: "min_bet" },
-				},
-			],
-		} as never);
+	it("reads copy targets directly without getCopySetupForAccount while preserving enablement", async () => {
 		const { algorithmInventoryHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
-		const result = await algorithmInventoryHandler({} as never, "candidate-a")(
-			{ execute: vi.fn(async () => []) } as never,
-			{},
-			"acct",
-		);
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([
+				{
+					id: "target",
+					target_wallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+					mirror_filter_percentile: 75,
+					mirror_max_usdc_per_trade: "5.00",
+					sizing_policy_kind: "auto",
+					min_entry_price: null,
+					mirror_capital_budget_usdc: null,
+					mirror_activated_at: new Date("2026-12-14T00:00:00Z"),
+					disabled_at: null,
+				},
+			]);
+		const result = await algorithmInventoryHandler(
+			{
+				implementationRevision: "rev-1",
+				resolveEffectiveKind: () => "min_bet",
+			},
+			"candidate-a",
+		)({ execute } as never, {}, "acct");
 		expect(result.algorithms).toEqual([
 			expect.objectContaining({
 				assignmentId: "copy:target",
+				algorithmId: "poly.copy-mirror.min-bet",
 				desiredEnabled: true,
 				observation: null,
 				stopStatus: null,
 			}),
 		]);
+		expect(execute).toHaveBeenCalledTimes(2);
 	});
 	it.each([
 		[1, "ENABLED", null],
@@ -1788,9 +1832,18 @@ describe("maker observation availability", () => {
 				observed_at: new Date(),
 			};
 			const result = await algorithmInventoryHandler(
-				{} as never,
+				{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
 				"candidate-a",
-			)({ execute: vi.fn(async () => [row]) } as never, {}, "acct");
+			)(
+				{
+					execute: vi
+						.fn()
+						.mockResolvedValueOnce([row])
+						.mockResolvedValueOnce([]),
+				} as never,
+				{},
+				"acct",
+			);
 			expect(result.algorithms[0]?.observation?.availabilityReason).toBe(
 				reason,
 			);
@@ -1835,9 +1888,18 @@ describe("maker observation availability", () => {
 				observed_at: observedAt,
 			};
 			const result = await algorithmInventoryHandler(
-				{} as never,
+				{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
 				"candidate-a",
-			)({ execute: vi.fn(async () => [row]) } as never, {}, "acct");
+			)(
+				{
+					execute: vi
+						.fn()
+						.mockResolvedValueOnce([row])
+						.mockResolvedValueOnce([]),
+				} as never,
+				{},
+				"acct",
+			);
 			const maker = result.algorithms[0];
 			expect(maker?.stopStatus).toBe(
 				reason === null ? "confirmed" : "unavailable",
@@ -2037,7 +2099,7 @@ describe("maker control query cancellation", () => {
 			const result = createMakerControlStore({
 				$client: client,
 			} as never).listMakerControls("local");
-			await vi.advanceTimersByTimeAsync(2_499);
+			await vi.advanceTimersByTimeAsync(799);
 			expect(cancel).not.toHaveBeenCalled();
 			await vi.advanceTimersByTimeAsync(1);
 			expect(cancel).toHaveBeenCalledOnce();

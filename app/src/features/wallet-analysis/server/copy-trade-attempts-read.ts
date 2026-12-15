@@ -245,18 +245,14 @@ export function copyTradeAttemptsSelect(
       )                                                 AS target_wallet,
       d.fill_id,
       COALESCE(NULLIF(d.intent->>'market_id', ''), f.market_id) AS market_id,
-      COALESCE(NULLIF(metadata.market_title, ''), NULLIF(d.intent->>'title', ''), NULLIF(d.intent->'attributes'->>'title', ''), NULLIF(f.attributes->>'title', '')) AS market_title,
+      COALESCE(NULLIF(d.intent->>'title', ''), NULLIF(d.intent->'attributes'->>'title', ''), NULLIF(f.attributes->>'title', '')) AS market_title,
       COALESCE(NULLIF(d.intent->>'outcome', ''), NULLIF(f.attributes->>'outcome', '')) AS outcome_label,
       d.mode,
       d.algorithm_id,
       d.algorithm_version_id,
       d.config_hash,
       d.input_snapshot_id,
-      EXISTS (
-        SELECT 1 FROM poly_algorithm_input_snapshots snap
-        WHERE snap.billing_account_id = d.billing_account_id
-          AND snap.input_snapshot_id = d.input_snapshot_id
-      )                                                 AS input_snapshot_present,
+      COALESCE(snap.present, FALSE)                        AS input_snapshot_present,
       d.assignment_id,
       d.correlation_id,
       d.outcome,
@@ -307,13 +303,14 @@ export function copyTradeAttemptsSelect(
      AND f.target_id = d.target_id
      AND f.fill_id = d.fill_id
      AND f.observed_at <= ${capturedAt}::timestamptz
-    LEFT JOIN LATERAL (SELECT market_title FROM poly_market_metadata metadata
-      WHERE metadata.fetched_at <= ${capturedAt}::timestamptz
-        AND lower(metadata.condition_id) = lower(regexp_replace(
-           COALESCE(NULLIF(d.intent->>'market_id', ''), f.market_id, ''),
-           ${LEDGER_PREFIX_PATTERN},
-           ''
-         )) ORDER BY metadata.fetched_at DESC, metadata.condition_id LIMIT 1) metadata ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT TRUE AS present
+      FROM poly_algorithm_input_snapshots snap
+      WHERE d.input_snapshot_id IS NOT NULL
+        AND snap.billing_account_id = ${query.billing_account_id}
+        AND snap.input_snapshot_id = d.input_snapshot_id
+      LIMIT 1
+    ) snap ON TRUE
     -- Mark availability: newest price at or before the cutoff for the intended
     -- token. One index probe per row, bounded by the page size.
     LEFT JOIN LATERAL (

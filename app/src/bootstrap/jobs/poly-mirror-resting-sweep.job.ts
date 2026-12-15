@@ -28,7 +28,6 @@
  * @public
  */
 
-import { EVENT_NAMES } from "@cogni/node-shared/observability/events";
 import type {
   GetOrderResult,
   LoggerPort,
@@ -37,6 +36,7 @@ import type {
 } from "@cogni/poly-market-provider";
 
 import type { OrderLedger } from "@/features/trading";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 export const MIRROR_RESTING_SWEEP_METRICS = {
   /** Counter — one increment per row whose CLOB cancel + ledger mark succeeded. */
@@ -63,10 +63,12 @@ export interface RestingSweepDeps {
   ) => Promise<(order_id: string) => Promise<GetOrderResult>>;
   logger: LoggerPort;
   metrics: MetricsPort;
-  /** Sweep cadence (ms). Default 60_000 (1 min). */
+  /** sweep cadence (ms). Default 60_000 (1 min). */
   intervalMs?: number;
   /** Max age (minutes) for an open mirror order. Default 2. */
   ttlMinutes?: number;
+  /** Exclude copy-mirror (`poly.copy-mirror.%` & legacy NULL) rows when copy-mirror jobs are paused. */
+  excludeCopyMirror?: boolean;
 }
 
 export type RestingSweepStopFn = () => void;
@@ -136,6 +138,34 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 
   let stopped = false;
   let ticking = false;
+  const loggedUnavailableAccounts = new Set<string>();
+
+  function unavailableReason(err: unknown): "no_connection" | null {
+    if (!err || typeof err !== "object") return null;
+    const record = err as { code?: unknown; reason?: unknown };
+    if (record.code !== "not_authorized" || record.reason !== "no_connection")
+      return null;
+    return "no_connection";
+  }
+
+  function logAccountUnavailableOnce(
+    billingAccountId: string,
+    mode: "live" | "paper",
+    reason: "no_connection"
+  ): void {
+    const key = `${billingAccountId}\u0000${mode}`;
+    if (loggedUnavailableAccounts.has(key)) return;
+    loggedUnavailableAccounts.add(key);
+    log.info(
+      {
+        event: EVENT_NAMES.POLY_MIRROR_SWEEP_UNAVAILABLE,
+        billing_account_id: billingAccountId,
+        execution_mode: mode,
+        reason,
+      },
+      "mirror resting-sweep: account executor unavailable; skipping tenant for this boot"
+    );
+  }
 
   async function tick(): Promise<void> {
     if (stopped || ticking) return;
@@ -150,7 +180,10 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
   async function runTick(): Promise<void> {
     let rows: Awaited<ReturnType<typeof deps.ledger.findStaleOpen>>;
     try {
-      rows = await deps.ledger.findStaleOpen({ max_age_minutes: ttlMinutes });
+      rows = await deps.ledger.findStaleOpen({
+        max_age_minutes: ttlMinutes,
+        ...(deps.excludeCopyMirror ? { excludeCopyMirror: true } : {}),
+      });
     } catch (err: unknown) {
       log.error(
         {
@@ -162,17 +195,18 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
       );
       return;
     }
-    if (rows.length === 0) return;
+    const cancelableRows = rows.filter((r) => r.order_id !== null);
+    if (cancelableRows.length === 0) return;
 
     const byTenantVenue = new Map<
       string,
       {
         billingAccountId: string;
         mode: "live" | "paper";
-        rows: typeof rows;
+        rows: typeof cancelableRows;
       }
     >();
-    for (const r of rows) {
+    for (const r of cancelableRows) {
       const key = `${r.billing_account_id}\u0000${r.mode}`;
       const group = byTenantVenue.get(key) ?? {
         billingAccountId: r.billing_account_id,
@@ -192,6 +226,11 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
       try {
         cancel = await deps.cancelOrderFor(billingAccountId, mode);
       } catch (err: unknown) {
+        const unavailable = unavailableReason(err);
+        if (unavailable) {
+          logAccountUnavailableOnce(billingAccountId, mode, unavailable);
+          continue;
+        }
         log.error(
           {
             event: EVENT_NAMES.POLY_MIRROR_DECISION,
@@ -210,6 +249,11 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
         try {
           readOrder = await deps.getOrderFor(billingAccountId, mode);
         } catch (err: unknown) {
+          const unavailable = unavailableReason(err);
+          if (unavailable) {
+            logAccountUnavailableOnce(billingAccountId, mode, unavailable);
+            continue;
+          }
           log.warn(
             {
               event: EVENT_NAMES.POLY_MIRROR_DECISION,
@@ -330,6 +374,7 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
   const stop = (): void => {
     stopped = true;
     clearInterval(handle);
+    loggedUnavailableAccounts.clear();
     if (slot.current === active) slot.current = null;
   };
   const active: ActiveSweep = { stop };

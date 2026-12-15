@@ -48,6 +48,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
+import { polyCopyTradeTargets } from "@cogni/poly-db-schema/copy-trade";
 import {
   type PolyTraderWallet,
   polyMarketOutcomes,
@@ -68,7 +69,7 @@ import {
   type PolymarketUserPnlClient,
   type PolymarketUserPosition,
 } from "@cogni/poly-market-provider/adapters/polymarket";
-import { and, eq, exists, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pLimit from "p-limit";
@@ -489,6 +490,81 @@ export async function runTraderObservationTick(
       "trader observation: tenant wallet enrollment failed; observing the already-enrolled set"
     );
   }
+  const scope = deps.scope ?? "all";
+  const MAX_EXTERNAL_RESEARCH_WALLETS = 10;
+  const CORE_RESEARCH_ADDRESSES = [
+    "0x2005d16a84ceefa912d4e380cd32e7ff827875ea", // RN1
+    "0x204f72f35326db932158cba6adff0b9a1da95e14", // swisstony
+  ] as const;
+
+  let prioritizedExternalAddresses: string[] = [...CORE_RESEARCH_ADDRESSES];
+  if (scope === "all") {
+    try {
+      const activeTargetRows = await withStatementTimeout(
+        deps.db,
+        OBSERVATION_STATEMENT_TIMEOUT_MS,
+        async (tx) =>
+          await tx
+            .select({ targetWallet: polyCopyTradeTargets.targetWallet })
+            .from(polyCopyTradeTargets)
+            .where(isNull(polyCopyTradeTargets.disabledAt))
+            .orderBy(
+              asc(polyCopyTradeTargets.createdAt),
+              asc(polyCopyTradeTargets.id)
+            )
+            .limit(MAX_EXTERNAL_RESEARCH_WALLETS)
+      );
+      const seen = new Set<string>(CORE_RESEARCH_ADDRESSES);
+      for (const row of activeTargetRows) {
+        const addr = row.targetWallet.toLowerCase();
+        if (!seen.has(addr)) {
+          seen.add(addr);
+          prioritizedExternalAddresses.push(addr);
+        }
+        if (prioritizedExternalAddresses.length >= MAX_EXTERNAL_RESEARCH_WALLETS)
+          break;
+      }
+      prioritizedExternalAddresses = prioritizedExternalAddresses.slice(
+        0,
+        MAX_EXTERNAL_RESEARCH_WALLETS
+      );
+      if (prioritizedExternalAddresses.length > 0) {
+        await withStatementTimeout(
+          deps.db,
+          OBSERVATION_STATEMENT_TIMEOUT_MS,
+          async (tx) => {
+            await tx
+              .insert(polyTraderWallets)
+              .values(
+                prioritizedExternalAddresses.map((walletAddress) => ({
+                  walletAddress,
+                  kind: "copy_target",
+                  label:
+                    walletAddress === CORE_RESEARCH_ADDRESSES[0]
+                      ? "RN1"
+                      : walletAddress === CORE_RESEARCH_ADDRESSES[1]
+                        ? "swisstony"
+                        : "copy_target",
+                  activeForResearch: true,
+                  disabledAt: null,
+                }))
+              )
+              .onConflictDoNothing({ target: polyTraderWallets.walletAddress });
+          }
+        );
+      }
+    } catch (err: unknown) {
+      log.warn(
+        {
+          event: "poly.trader.observe",
+          phase: "core_research_wallet_sync_error",
+          err: err instanceof Error ? err.message : String(err),
+        },
+        "trader observation: core research wallet resolution failed; using existing enrolled set"
+      );
+    }
+  }
+
   stage("select_wallets");
   const selectedWallets = await withStatementTimeout(
     deps.db,
@@ -505,11 +581,39 @@ export async function runTraderObservationTick(
         )
         .orderBy(polyTraderWallets.kind, polyTraderWallets.label)
   );
-  const scope = deps.scope ?? "all";
-  const wallets =
-    scope === "tenant_only"
-      ? selectedWallets.filter((wallet) => wallet.kind === TENANT_WALLET_KIND)
-      : selectedWallets;
+  const wallets = (() => {
+    if (scope === "tenant_only") {
+      return selectedWallets.filter(
+        (wallet) => wallet.kind === TENANT_WALLET_KIND
+      );
+    }
+    const allowedExternal = new Set<string>(prioritizedExternalAddresses);
+    const byAddr = new Map<string, PolyTraderWallet>();
+    const tenantWallets: PolyTraderWallet[] = [];
+    const fallbackExternal: PolyTraderWallet[] = [];
+    for (const wallet of selectedWallets) {
+      if (
+        wallet.kind === TENANT_WALLET_KIND ||
+        wallet.kind === PAPER_WALLET_KIND
+      ) {
+        tenantWallets.push(wallet);
+        continue;
+      }
+      const lower = wallet.walletAddress.toLowerCase();
+      byAddr.set(lower, wallet);
+      if (!allowedExternal.has(lower)) fallbackExternal.push(wallet);
+    }
+    const cappedExternal: PolyTraderWallet[] = [];
+    for (const addr of prioritizedExternalAddresses) {
+      const match = byAddr.get(addr);
+      if (match) cappedExternal.push(match);
+    }
+    for (const wallet of fallbackExternal) {
+      if (cappedExternal.length >= MAX_EXTERNAL_RESEARCH_WALLETS) break;
+      cappedExternal.push(wallet);
+    }
+    return [...tenantWallets, ...cappedExternal];
+  })();
 
   let fills = 0;
   let positions = 0;
@@ -736,7 +840,7 @@ export async function runTraderObservationTick(
   // readers JOIN one canonical typed row per market instead of scraping
   // `poly_trader_current_positions.raw->>'endDate'`. Pure SQL — no HTTP.
   // Soft-failures so a projection error never aborts the wallet tick.
-  if (!deps.signal?.aborted) {
+  if (!deps.signal?.aborted && scope === "all") {
     stage("refresh_market_metadata");
     try {
       // bug.5297 — named as a hang site (2x) by the same telemetry.
@@ -2904,21 +3008,21 @@ export function hashPosition(position: PolymarketUserPosition): string {
  * showed those same tables wedged — `poly_trader_position_snapshots` INSERTs at
  * 729s and autovacuum on `poly_trader_current_positions` blocked 1240s.
  *
- * Well under TICK_TIMEOUT_MS (120s) so the statement dies before the tick does:
+ * Well under TICK_TIMEOUT_MS (90s) so the statement dies before the tick does:
  * a killed statement is a logged, bounded failure the next tick retries, while
  * a wedged one holds locks and stacks writes until the box swaps.
  */
-export const OBSERVATION_STATEMENT_TIMEOUT_MS = 30_000;
+export const OBSERVATION_STATEMENT_TIMEOUT_MS = 20_000;
 
 /**
  * Wall-clock budget for ONE maintenance stage (bug.5297). Sized so that even a
- * stage that uses its whole budget leaves the 120s tick room to finish the
- * others: 3 maintenance stages x 30s = 90s < TICK_TIMEOUT_MS.
+ * stage that uses its whole budget leaves the 90s tick room to finish the
+ * others: 3 maintenance stages x 20s = 60s < TICK_TIMEOUT_MS.
  *
  * This is the bound `statement_timeout` could not provide — see
  * OBSERVATION_STATEMENT_TIMEOUT_MS.
  */
-export const OBSERVATION_STAGE_DEADLINE_MS = 30_000;
+export const OBSERVATION_STAGE_DEADLINE_MS = 20_000;
 
 /**
  * Run `fn` with a session-local `statement_timeout`. SET LOCAL is

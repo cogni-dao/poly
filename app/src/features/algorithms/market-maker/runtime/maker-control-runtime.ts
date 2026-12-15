@@ -9,10 +9,10 @@ import type {
 	OrderTradeFills,
 	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
+import type { LedgerMode, OrderLedger } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { createMakerControlFence } from "./maker-control";
 import { recoverMakerOrders } from "./maker-stop-recovery";
-import type { LedgerMode, OrderLedger } from "@/features/trading";
 
 export type MakerRuntimeControl = {
 	billingAccountId: string;
@@ -624,7 +624,7 @@ export function startMakerControlRuntime(deps: {
 		void deps.store
 			.listMakerControls(deps.environment)
 			.then((rows) => {
-				if (!active() || performance.now() - readStarted > 2_500) return;
+				if (!active() || performance.now() - readStarted > 800) return;
 				controlsByAccount.clear();
 				fence.clear();
 				for (const row of rows) {

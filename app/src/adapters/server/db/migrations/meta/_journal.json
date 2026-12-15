@@ -827,6 +827,13 @@
       "when": 1797284974996,
       "tag": "0118_unwrap_seed_policy",
       "breakpoints": true
+    },
+    {
+      "idx": 119,
+      "version": "7",
+      "when": 1797307007195,
+      "tag": "0119_copy_trade_decisions_account_mode_tape",
+      "breakpoints": true
     }
   ]
 }

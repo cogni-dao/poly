@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS "poly_copy_trade_decisions_account_mode_tape_idx" ON "poly_copy_trade_decisions" USING btree ("billing_account_id","mode","decided_at" DESC NULLS FIRST,"id" DESC NULLS FIRST);
