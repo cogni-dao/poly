@@ -582,6 +582,16 @@ export type PolyAccountRecentAttemptsOwnerQuery = z.infer<
   typeof PolyAccountRecentAttemptsOwnerQuerySchema
 >;
 
+export const PolyAttemptQuoteLegSchema = z.object({
+  token_id: z.string(),
+  outcome: z.string().nullable(),
+  side: z.enum(["BUY", "SELL"]),
+  limit_price: z.number().nonnegative(),
+  shares: z.number().nonnegative(),
+  size_usdc: z.number().nonnegative(),
+});
+export type PolyAttemptQuoteLeg = z.infer<typeof PolyAttemptQuoteLegSchema>;
+
 /**
  * What the mirror MEANT to do, straight from the decision's `intent` JSONB.
  * Present for every attempt including skips — a skip still has a sizing intent,
@@ -595,6 +605,9 @@ export const PolyAttemptIntendedSchema = z.object({
   size_usdc: z.number().nonnegative().nullable(),
   position_branch: z.string().nullable(),
   target_position_usdc: z.number().nonnegative().nullable(),
+  detail: z.string().nullable().optional(),
+  cancel_count: z.number().int().nonnegative().optional(),
+  quotes: z.array(PolyAttemptQuoteLegSchema).optional(),
 });
 
 /**
@@ -609,6 +622,7 @@ export const PolyAttemptExecutedSchema = z.discriminatedUnion("availability", [
   z.object({
     availability: z.literal("observed"),
     status: z.string(),
+    fill_count: z.number().int().min(1).optional(),
     order_id: z.string().nullable(),
     observed_at: IsoTimestampSchema,
     position_lifecycle: z.string().nullable(),

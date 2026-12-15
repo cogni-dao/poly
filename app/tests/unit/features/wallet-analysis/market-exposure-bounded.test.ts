@@ -243,6 +243,54 @@ describe("bounded market exposure", () => {
     });
   });
 
+  it("surfaces closed group pnlUsd and preserves ourVwap when closed leg has complete lifetimePnlUsdc without open current_positions (bug.5147)", async () => {
+    const conditionId = `0x${"fa".repeat(32)}`;
+    const ownClosed = {
+      ...position(),
+      conditionId,
+      asset: "111",
+      positionId: `${conditionId}:111`,
+      status: "closed" as const,
+      size: 20,
+      entryPrice: 0.4,
+      currentPrice: 0,
+      currentValue: 0,
+      pnlUsd: -8,
+      pnlPct: -100,
+    };
+    const read = await buildBoundedMarketExposureGroups({
+      db: fakeDb([]),
+      billingAccountId: "tenant-a",
+      walletAddress: OUR,
+      mode: "live",
+      livePositions: [],
+      closedPositions: [ownClosed],
+      positionFacts: [
+        {
+          mode: "live",
+          conditionId,
+          tokenId: "111",
+          heldShares: null,
+          currentValueUsdc: null,
+          remainingBasisUsdc: null,
+          unrealizedPnlUsdc: null,
+          lifetimePnlUsdc: -8,
+          inventoryCoverage: "unavailable",
+          economicsCoverage: "complete",
+        },
+      ],
+    });
+    const group = read.groups[0];
+    expect(group?.status).toBe("closed");
+    expect(group?.pnlUsd).toBe(-8);
+    expect(group?.lines[0]?.ourVwap).toBe(0.4);
+    expect(group?.lines[0]?.participants[0]?.primary).toMatchObject({
+      shares: 20,
+      vwap: 0.4,
+      pnlUsdc: -8,
+    });
+  });
+
   describe("no copy gap is computed here (story.5031: the gap is a saved market-delta row)", () => {
     const closedOwn = (conditionId: string, asset: string, pnlPct: number | null) => ({
       ...position(),

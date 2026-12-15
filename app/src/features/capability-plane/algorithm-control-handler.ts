@@ -85,6 +85,10 @@ export const algorithmInventoryHandler =
 					? new Date(row.risk_start).getTime()
 					: Number.NaN;
 				const now = Date.now();
+				const isConfirmedStopped =
+					row.desired_enabled === 0 &&
+					row.stop_status === "STOPPED" &&
+					row.observed_revision === row.revision;
 				const reason: NonNullable<
 					ReadOutput["algorithms"][number]["observation"]
 				>["availabilityReason"] =
@@ -98,7 +102,7 @@ export const algorithmInventoryHandler =
 							? "revision_mismatch"
 							: time > now
 								? "future_timestamp"
-								: now - time >= 10_000
+								: now - time >= 10_000 && !isConfirmedStopped
 									? "stale"
 									: !(row.desired_enabled === 1
 												? row.stop_status === "ENABLED"
@@ -132,9 +136,15 @@ export const algorithmInventoryHandler =
 						observedAt: Number.isFinite(time)
 							? new Date(time).toISOString()
 							: null,
-						freshUntil: Number.isFinite(time)
-							? new Date(time + 10_000).toISOString()
-							: null,
+						freshUntil:
+							Number.isFinite(time) &&
+							!(
+								reason === null &&
+								row.desired_enabled === 0 &&
+								row.stop_status === "STOPPED"
+							)
+								? new Date(time + 10_000).toISOString()
+								: null,
 						availabilityReason: reason,
 					},
 					stopObservedAt: Number.isFinite(time)

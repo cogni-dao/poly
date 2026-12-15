@@ -144,8 +144,13 @@ export function deriveAlgorithmState(
 		? Date.parse(obs.freshUntil)
 		: Number.NaN;
 	const clientStale = Number.isFinite(freshUntilMs) && freshUntilMs < nowMs;
-	const effectiveReason =
-		obs?.availabilityReason ?? (clientStale ? "stale" : null);
+	const confirmedStopped =
+		item.stopStatus === "confirmed" &&
+		obs?.status === "STOPPED" &&
+		obs.availabilityReason === null;
+	const effectiveReason = confirmedStopped
+		? null
+		: (obs?.availabilityReason ?? (clientStale ? "stale" : null));
 
 	if (item.desiredEnabled === true) {
 		if (obs?.status === "ENABLED" && effectiveReason === null) {

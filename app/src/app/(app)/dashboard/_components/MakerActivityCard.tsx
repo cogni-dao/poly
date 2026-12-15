@@ -86,12 +86,33 @@ function outcomeLabel(row: PolyCopyTradeAttempt): string {
 
 function detailLabel(row: PolyCopyTradeAttempt): string {
 	const parts: string[] = [];
-	if (row.intended.side) parts.push(row.intended.side);
-	if (row.intended.limit_price !== null) {
-		parts.push(`@${row.intended.limit_price.toFixed(3)}`);
+	const quotes = row.intended.quotes;
+	if (quotes && quotes.length > 0) {
+		const quoteSummary = quotes
+			.map(
+				(q) =>
+					`${q.outcome ?? q.side} @${q.limit_price.toFixed(3)} ×${q.shares}`,
+			)
+			.join(" · ");
+		parts.push(
+			row.intended.size_usdc !== null
+				? `${quoteSummary} ($${row.intended.size_usdc.toFixed(2)})`
+				: quoteSummary,
+		);
+	} else {
+		if (row.intended.side) parts.push(row.intended.side);
+		if (row.intended.limit_price !== null) {
+			parts.push(`@${row.intended.limit_price.toFixed(3)}`);
+		}
+		if (row.intended.size_usdc !== null) {
+			parts.push(`$${row.intended.size_usdc.toFixed(2)}`);
+		}
 	}
-	if (row.intended.size_usdc !== null) {
-		parts.push(`$${row.intended.size_usdc.toFixed(2)}`);
+	if (row.intended.cancel_count && row.intended.cancel_count > 0) {
+		parts.push(`cancel ×${row.intended.cancel_count}`);
+	}
+	if ((!quotes || quotes.length === 0) && row.intended.detail) {
+		parts.push(row.intended.detail);
 	}
 	if (row.executed.availability === "observed") {
 		const sizeSuffix =
@@ -102,13 +123,10 @@ function detailLabel(row: PolyCopyTradeAttempt): string {
 			? ` · ${summarizeLedgerError(row.executed.terminal_reason)}`
 			: "";
 		parts.push(`${row.executed.status}${sizeSuffix}${err}`);
-	} else if (
-		row.executed.availability === "ledger_row_missing" &&
-		row.decision.reason !== "quoted"
-	) {
+	} else if (row.executed.availability === "ledger_row_missing") {
 		parts.push("ledger missing");
 	}
-	return parts.length > 0 ? parts.join(" ") : "—";
+	return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
 export function MakerActivityCard(): ReactElement {
@@ -226,14 +244,14 @@ export function MakerActivityCard(): ReactElement {
 								<TableRow>
 									<TableHead>Market</TableHead>
 									<TableHead>Outcome</TableHead>
-									<TableHead className="hidden md:table-cell">Detail</TableHead>
-									<TableHead className="hidden sm:table-cell">When</TableHead>
+									<TableHead>Detail</TableHead>
+									<TableHead>When</TableHead>
 								</TableRow>
 							</TableHeader>
 							<TableBody>
 								{rows.map((r) => (
 									<TableRow key={r.attempt_id}>
-										<TableCell className="max-w-64 truncate text-sm sm:max-w-80">
+										<TableCell className="max-w-44 truncate text-sm sm:max-w-80">
 											<span>{attemptMarketLabel(r)}</span>
 											{r.outcome_label ? (
 												<span className="ml-2 text-muted-foreground text-xs">
@@ -243,7 +261,7 @@ export function MakerActivityCard(): ReactElement {
 										</TableCell>
 										<TableCell
 											className={cn(
-												"text-sm",
+												"whitespace-nowrap text-sm",
 												r.decision.outcome === "placed"
 													? "text-success"
 													: r.decision.outcome === "error"
@@ -253,10 +271,10 @@ export function MakerActivityCard(): ReactElement {
 										>
 											{outcomeLabel(r)}
 										</TableCell>
-										<TableCell className="hidden max-w-80 truncate font-mono text-muted-foreground text-xs md:table-cell">
+										<TableCell className="max-w-60 truncate font-mono text-muted-foreground text-xs sm:max-w-80">
 											{detailLabel(r)}
 										</TableCell>
-										<TableCell className="hidden whitespace-nowrap text-muted-foreground text-xs sm:table-cell">
+										<TableCell className="whitespace-nowrap text-muted-foreground text-xs">
 											<time dateTime={r.decided_at} suppressHydrationWarning>
 												{formatAttemptTime(r.decided_at)}
 											</time>

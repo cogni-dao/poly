@@ -1046,7 +1046,10 @@ function toPosition(row: EconomicRow, capturedAt: Date, mode: "live" | "paper"):
   const openedAt = iso(row.opened_at) ?? capturedAt.toISOString();
   const closedAt = row.economic_bucket === "closed" ? iso(row.closed_at) : null;
   const lifecycle = normalizeLifecycle(row.lifecycle_state);
-  const isUnredeemedWinner = row.market_outcome === "winner" && lifecycle !== "redeemed" &&
+  const isUnredeemedWinner =
+    row.market_outcome === "winner" &&
+    lifecycle !== "redeemed" &&
+    row.closed_reason !== "fully_exited" &&
     !(row.history_complete && numberOf(row.economic_observation?.redeemUsdc) > 0);
   const status =
     row.economic_bucket === "live"

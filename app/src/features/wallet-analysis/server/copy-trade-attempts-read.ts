@@ -52,6 +52,7 @@ import {
   type PolyAccountRecentAttemptsQuery,
   type PolyAccountRecentAttemptsResponse,
   PolyAlgorithmIdSchema,
+  type PolyAttemptQuoteLeg,
   type PolyCopyTradeAttempt,
 } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
@@ -144,9 +145,13 @@ type AttemptRow = {
   intended_token_id: string | null;
   intended_limit_price: string | number | null;
   intended_size_usdc: string | number | null;
+  intended_detail?: string | null;
+  intended_quotes?: unknown;
+  intended_cancels?: unknown;
   position_branch: string | null;
   target_position_usdc: string | number | null;
   exec_status: string | null;
+  exec_fill_count?: number | null;
   exec_order_id: string | null;
   exec_observed_at: Date | string | null;
   exec_position_lifecycle: string | null;
@@ -239,6 +244,14 @@ export function copyTradeAttemptsSelect(
   cursor: AttemptCursor | null,
   limit: number
 ): SQL {
+  const resolvedIntendedToken = sql`COALESCE(
+    NULLIF(d.intent->>'token_id', ''),
+    CASE
+      WHEN jsonb_typeof(d.intent->'plan'->'quotes') = 'array'
+       AND jsonb_array_length(d.intent->'plan'->'quotes') = 1
+      THEN NULLIF(d.intent->'plan'->'quotes'->0->>'tokenId', '')
+    END
+  )`;
   return sql`
     SELECT
       d.id::text                                        AS attempt_id,
@@ -266,9 +279,12 @@ export function copyTradeAttemptsSelect(
       d.reason,
       CASE WHEN d.intent->>'side' IN ('BUY','SELL')
            THEN d.intent->>'side' END                   AS intended_side,
-      NULLIF(d.intent->>'token_id', '')                 AS intended_token_id,
+      ${resolvedIntendedToken}                          AS intended_token_id,
       NULLIF(d.intent->>'limit_price', '')::numeric     AS intended_limit_price,
       NULLIF(d.intent->>'size_usdc', '')::numeric       AS intended_size_usdc,
+      NULLIF(btrim(d.intent->'plan'->>'detail'), '')    AS intended_detail,
+      d.intent->'plan'->'quotes'                        AS intended_quotes,
+      d.intent->'plan'->'cancels'                       AS intended_cancels,
       NULLIF(d.intent->>'position_branch', '')          AS position_branch,
       NULLIF(d.intent->>'target_position_usdc', '')::numeric AS target_position_usdc,
       f.status                                          AS exec_status,
@@ -326,7 +342,7 @@ export function copyTradeAttemptsSelect(
         (
           SELECT p.price, p.ts
           FROM poly_market_price_history p
-          WHERE p.asset = NULLIF(d.intent->>'token_id', '')
+          WHERE p.asset = ${resolvedIntendedToken}
             AND p.fidelity = '1h'
             AND p.ts <= ${capturedAt}::timestamptz
           ORDER BY p.ts DESC
@@ -336,7 +352,7 @@ export function copyTradeAttemptsSelect(
         (
           SELECT p.price, p.ts
           FROM poly_market_price_history p
-          WHERE p.asset = NULLIF(d.intent->>'token_id', '')
+          WHERE p.asset = ${resolvedIntendedToken}
             AND p.fidelity = '1d'
             AND p.ts <= ${capturedAt}::timestamptz
           ORDER BY p.ts DESC
@@ -354,7 +370,7 @@ export function copyTradeAttemptsSelect(
             COALESCE(NULLIF(d.intent->>'market_id', ''), f.market_id, ''),
             ${LEDGER_PREFIX_PATTERN}, ''
           ))
-        AND o.token_id = NULLIF(d.intent->>'token_id', '')
+        AND o.token_id = ${resolvedIntendedToken}
         AND o.updated_at <= ${capturedAt}::timestamptz
       ORDER BY o.updated_at DESC, o.condition_id
       LIMIT 1
@@ -414,6 +430,9 @@ export function toExecuted(row: AttemptRow): PolyCopyTradeAttempt["executed"] {
     return {
       availability: "observed",
       status: row.exec_status,
+      ...(typeof row.exec_fill_count === "number" && row.exec_fill_count >= 1
+        ? { fill_count: row.exec_fill_count }
+        : {}),
       order_id: row.exec_order_id,
       observed_at: observedAt,
       position_lifecycle: row.exec_position_lifecycle,
@@ -423,15 +442,14 @@ export function toExecuted(row: AttemptRow): PolyCopyTradeAttempt["executed"] {
         positionGapV3 && !verifiedPositionGapFill
           ? null
           : nullableNumber(row.exec_fees_usdc),
-      // Executed notional is only knowable once BOTH legs are realized.
-      // Deriving it from one of them would fabricate a value.
+      // Executed notional is only knowable once realized fills land. For mixed-token
+      // multi-fill maker rows, price is null while summed notional remains exact.
       filled_size_usdc: positionGapV3
         ? verifiedPositionGapFill
           ? rawNotional
           : null
-        : price !== null && shares !== null
-          ? price * shares
-          : null,
+        : rawNotional ??
+          (price !== null && shares !== null ? price * shares : null),
       fill_accounting: fillAccounting,
       terminal_reason: row.exec_terminal_reason,
       synced_at: toIso(row.exec_synced_at),
@@ -483,6 +501,294 @@ function toResolution(
   };
 }
 
+function normalizeMakerQuotes(raw: unknown): PolyAttemptQuoteLeg[] {
+  const parsed =
+    typeof raw === "string"
+      ? (() => {
+          try {
+            return JSON.parse(raw) as unknown;
+          } catch {
+            return null;
+          }
+        })()
+      : raw;
+  if (!Array.isArray(parsed)) return [];
+  const legs: PolyAttemptQuoteLeg[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const tokenId = typeof record.tokenId === "string" ? record.tokenId.trim() : "";
+    const limitPrice = Number(record.limitPrice);
+    const shares = Number(record.shares);
+    if (
+      tokenId.length === 0 ||
+      !Number.isFinite(limitPrice) ||
+      limitPrice < 0 ||
+      !Number.isFinite(shares) ||
+      shares < 0
+    ) {
+      continue;
+    }
+    const rawNotional = Number(record.sizeUsdc);
+    const sizeUsdc =
+      Number.isFinite(rawNotional) && rawNotional >= 0
+        ? rawNotional
+        : Math.round(limitPrice * shares * 1_000_000) / 1_000_000;
+    const quoteSide = record.side === "SELL" ? "SELL" : "BUY";
+    const outcome =
+      typeof record.outcome === "string" && record.outcome.trim().length > 0
+        ? record.outcome.trim()
+        : null;
+    legs.push({
+      token_id: tokenId,
+      outcome,
+      side: quoteSide,
+      limit_price: limitPrice,
+      shares,
+      size_usdc: sizeUsdc,
+    });
+  }
+  return legs;
+}
+
+function foldIntended(row: AttemptRow): PolyCopyTradeAttempt["intended"] {
+  const quotes = normalizeMakerQuotes(row.intended_quotes);
+  const cancelsParsed =
+    typeof row.intended_cancels === "string"
+      ? (() => {
+          try {
+            return JSON.parse(row.intended_cancels) as unknown;
+          } catch {
+            return null;
+          }
+        })()
+      : row.intended_cancels;
+  const cancelCount = Array.isArray(cancelsParsed) ? cancelsParsed.length : undefined;
+  const detail =
+    typeof row.intended_detail === "string" && row.intended_detail.trim().length > 0
+      ? row.intended_detail.trim().slice(0, 160)
+      : undefined;
+
+  let foldedSide = side(row.intended_side);
+  let tokenId = row.intended_token_id;
+  let limitPrice = nullableNumber(row.intended_limit_price);
+  let sizeUsdc = nullableNumber(row.intended_size_usdc);
+
+  const firstQuote = quotes[0];
+  if (quotes.length === 1 && firstQuote) {
+    foldedSide = foldedSide ?? firstQuote.side;
+    tokenId = tokenId ?? firstQuote.token_id;
+    limitPrice = limitPrice ?? firstQuote.limit_price;
+    sizeUsdc = sizeUsdc ?? firstQuote.size_usdc;
+  } else if (quotes.length >= 2) {
+    const uniqueSides = new Set(quotes.map((q) => q.side));
+    foldedSide =
+      foldedSide ?? (uniqueSides.size === 1 ? (firstQuote?.side ?? null) : null);
+    sizeUsdc =
+      sizeUsdc ??
+      Math.round(quotes.reduce((sum, q) => sum + q.size_usdc, 0) * 1_000_000) /
+        1_000_000;
+  }
+
+  return {
+    side: foldedSide,
+    token_id: tokenId,
+    limit_price: limitPrice,
+    size_usdc: sizeUsdc,
+    position_branch: row.position_branch,
+    target_position_usdc: nullableNumber(row.target_position_usdc),
+    ...(detail !== undefined ? { detail } : {}),
+    ...(cancelCount !== undefined ? { cancel_count: cancelCount } : {}),
+    ...(quotes.length > 0 ? { quotes } : {}),
+  };
+}
+
+const CONDITION_HEX_RE = /^0x[0-9a-f]{64}$/;
+const FILL_STATUS_ORDER = ["filled", "partial", "open", "pending", "canceled", "error"] as const;
+
+type CorrelatedFillRow = {
+  correlation_id: string;
+  mode?: string;
+  status: string;
+  order_id: string | null;
+  observed_at: Date | string;
+  position_lifecycle: string | null;
+  token_id: string | null;
+  price: string | number | null;
+  shares: string | number | null;
+  fees_usdc: string | number | null;
+  filled_size_usdc: string | number | null;
+  synced_at: Date | string | null;
+  terminal_reason: string | null;
+};
+
+async function hydrateMissingConditionTitles(
+  tx: AgentGrantTransaction,
+  page: AttemptRow[],
+  capturedAt: string
+): Promise<void> {
+  const missingCids = [
+    ...new Set(
+      page
+        .filter((row) => !row.market_title || row.market_title.trim().length === 0)
+        .map((row) => (row.market_id ?? "").replace(/^prediction-market:polymarket:/, "").trim().toLowerCase())
+        .filter((cid) => CONDITION_HEX_RE.test(cid))
+    ),
+  ];
+  if (missingCids.length === 0) return;
+
+  const cidValues = sql.join(missingCids.map((cid) => sql`(${cid}::text)`), sql`, `);
+  const titleRows = rowsOf<{ condition_id_lower: string; market_title: string | null }>(
+    await tx.execute(sql`
+      SELECT k.cid AS condition_id_lower, meta.market_title
+      FROM (VALUES ${cidValues}) AS k(cid)
+      CROSS JOIN LATERAL (
+        SELECT m.market_title
+        FROM poly_market_metadata m
+        WHERE lower(m.condition_id) = k.cid
+          AND nullif(btrim(m.market_title), '') IS NOT NULL
+          AND btrim(m.market_title) !~* '^(UNKNOWN|Polymarket|Market 0x[0-9a-f]+([.][.][.])?)$'
+          AND m.fetched_at <= ${capturedAt}::timestamptz
+        ORDER BY m.fetched_at DESC NULLS LAST, m.condition_id
+        LIMIT 1
+      ) meta
+    `)
+  );
+  const titleByCid = new Map<string, string>();
+  for (const r of titleRows) {
+    if (r.market_title && r.market_title.trim().length > 0) {
+      titleByCid.set(r.condition_id_lower.toLowerCase(), r.market_title.trim());
+    }
+  }
+  for (const row of page) {
+    if (row.market_title && row.market_title.trim().length > 0) continue;
+    const cid = (row.market_id ?? "").replace(/^prediction-market:polymarket:/, "").trim().toLowerCase();
+    const resolved = titleByCid.get(cid);
+    if (resolved) row.market_title = resolved;
+  }
+}
+
+async function hydrateCorrelatedMakerFills(
+  tx: AgentGrantTransaction,
+  accountId: string,
+  page: AttemptRow[],
+  capturedAt: string
+): Promise<void> {
+  const unmatched = page.filter(
+    (row) => row.outcome === "placed" && row.exec_status === null && Boolean(row.correlation_id)
+  );
+  const correlationIds = [
+    ...new Set(unmatched.flatMap((r) => (r.correlation_id ? [r.correlation_id] : []))),
+  ];
+  if (correlationIds.length === 0) return;
+
+  const corrValues = sql.join(correlationIds.map((c) => sql`${c}`), sql`, `);
+  const fillRows = rowsOf<CorrelatedFillRow>(
+    await tx.execute(sql`
+      SELECT
+        f.correlation_id,
+        f.mode,
+        f.status,
+        f.order_id,
+        f.observed_at,
+        f.position_lifecycle,
+        NULLIF(f.attributes->>'token_id', '') AS token_id,
+        f.price,
+        f.shares,
+        f.fees_usdc,
+        CASE WHEN COALESCE(f.attributes->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+          THEN (f.attributes->>'filled_size_usdc')::numeric
+          WHEN f.price IS NOT NULL AND f.shares IS NOT NULL THEN f.price * f.shares
+        END AS filled_size_usdc,
+        f.synced_at,
+        CASE
+          WHEN f.status = 'canceled' THEN NULLIF(f.attributes->>'reason', '')
+          WHEN f.status = 'error' THEN NULLIF(f.attributes->>'error', '')
+          ELSE NULL
+        END AS terminal_reason
+      FROM poly_copy_trade_fills f
+      WHERE f.billing_account_id = ${accountId}
+        AND f.correlation_id IN (${corrValues})
+        AND f.observed_at <= ${capturedAt}::timestamptz
+      ORDER BY f.observed_at DESC, f.fill_id DESC
+      LIMIT ${correlationIds.length * 10}
+    `)
+  );
+
+  for (const row of unmatched) {
+    const fills = fillRows.filter(
+      (f) => f.correlation_id === row.correlation_id && (!f.mode || f.mode === row.mode)
+    );
+    const firstFill = fills[0];
+    if (!firstFill) continue;
+
+    let sharesSum = 0;
+    let hasShares = false;
+    let notionalSum = 0;
+    let hasNotional = false;
+    let feesSum = 0;
+    let hasFees = false;
+    const tokenIds = new Set<string>();
+    const lifecycles = new Set<string>();
+    let latestObserved = "";
+    let latestSynced = "";
+    let terminalReason: string | null = null;
+
+    for (const f of fills) {
+      if (f.token_id) tokenIds.add(f.token_id);
+      if (f.position_lifecycle) lifecycles.add(f.position_lifecycle);
+      const obsIso = toIso(f.observed_at);
+      if (obsIso && obsIso > latestObserved) latestObserved = obsIso;
+      const syncIso = toIso(f.synced_at);
+      if (syncIso && syncIso > latestSynced) latestSynced = syncIso;
+      if (terminalReason === null && f.terminal_reason) terminalReason = f.terminal_reason;
+
+      const s = nullableNumber(f.shares);
+      if (s !== null && Number.isFinite(s)) {
+        sharesSum += s;
+        hasShares = true;
+      }
+      const p = nullableNumber(f.price);
+      const n = nullableNumber(f.filled_size_usdc) ?? (p !== null && s !== null ? p * s : null);
+      if (n !== null && Number.isFinite(n)) {
+        notionalSum += n;
+        hasNotional = true;
+      }
+      const fee = nullableNumber(f.fees_usdc);
+      if (fee !== null && Number.isFinite(fee)) {
+        feesSum += fee;
+        hasFees = true;
+      }
+    }
+
+    const allFilled = fills.every((f) => f.status === "filled");
+    const status = allFilled
+      ? "filled"
+      : fills.some((f) => f.status === "partial") ||
+          (hasShares && sharesSum > 0 && fills.some((f) => f.status === "open" || f.status === "pending"))
+        ? "partial"
+        : FILL_STATUS_ORDER.find((candidate) => fills.some((f) => f.status === candidate)) ??
+          firstFill.status;
+
+    row.exec_status = status;
+    row.exec_fill_count = fills.length;
+    row.exec_order_id = fills.length === 1 ? firstFill.order_id : null;
+    row.exec_observed_at = latestObserved || firstFill.observed_at;
+    row.exec_synced_at = latestSynced || null;
+    row.exec_position_lifecycle = lifecycles.size === 1 ? ([...lifecycles][0] ?? null) : null;
+    row.exec_shares = hasShares ? sharesSum : null;
+    row.exec_filled_size_usdc = hasNotional ? Math.round(notionalSum * 1_000_000) / 1_000_000 : null;
+    row.exec_fees_usdc = hasFees ? Math.round(feesSum * 1_000_000) / 1_000_000 : null;
+    row.exec_price =
+      tokenIds.size <= 1 && hasShares && sharesSum > 0 && hasNotional
+        ? Math.round((notionalSum / sharesSum) * 1_000_000) / 1_000_000
+        : fills.length === 1
+          ? firstFill.price
+          : null;
+    row.exec_terminal_reason = terminalReason;
+  }
+}
+
 function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
   const parsedAlgorithmId = PolyAlgorithmIdSchema.safeParse(row.algorithm_id);
   const algorithm =
@@ -524,14 +830,7 @@ function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
         } as const)
       : algorithm,
     decision: { outcome: row.outcome, reason: row.reason },
-    intended: {
-      side: side(row.intended_side),
-      token_id: row.intended_token_id,
-      limit_price: nullableNumber(row.intended_limit_price),
-      size_usdc: nullableNumber(row.intended_size_usdc),
-      position_branch: row.position_branch,
-      target_position_usdc: nullableNumber(row.target_position_usdc),
-    },
+    intended: foldIntended(row),
     executed: toExecuted(row),
     mark: toMark(row),
     outcome_resolution: toResolution(row),
@@ -619,6 +918,10 @@ export async function getRecentAttemptsForAccount(
     const saved = metadata.get(positionMetadataRequestKey({ conditionId: (row.market_id ?? "").replace(/^prediction-market:polymarket:/, ""), tokenId: row.intended_token_id, walletAddress: row.target_wallet }) ?? "");
     if (saved) { row.market_title = saved.marketTitle ?? row.market_title; row.outcome_label = saved.availability === "conflict" ? null : saved.outcome ?? row.outcome_label; }
   }
+  await Promise.all([
+    hydrateMissingConditionTitles(tx, page, capturedAt),
+    hydrateCorrelatedMakerFills(tx, query.billing_account_id, page, capturedAt),
+  ]);
   const attempts = page.map((row) => toAttempt(row, capturedAt));
   const last = page.at(-1);
 

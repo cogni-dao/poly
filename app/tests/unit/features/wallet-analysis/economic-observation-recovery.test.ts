@@ -228,6 +228,109 @@ describe("independent native economic recovery oracle", () => {
     ])
       expect(verifyEconomicSettlement(bad)).toBeNull();
   });
+
+  it("certifies full SELL exits without settlements as complete (bug.5147)", () => {
+    const exitCondition = `0x${"e1".repeat(32)}`;
+    const tokenId = "5001";
+    const exited = buildEconomicObservations({
+      walletAddress: wallet,
+      conditionId: exitCondition,
+      fetchedAt: new Date("2026-10-16T07:00:00Z"),
+      windowStart: new Date("2026-09-11T07:00:00Z"),
+      settlements: [],
+      positions: [
+        {
+          condition_id: exitCondition,
+          token_id: tokenId,
+          current_price: 0.45,
+          total_size: 20,
+          current_size: 0,
+          first_entry_at: Math.floor(Date.parse("2026-10-10T00:00:00Z") / 1000),
+          last_event_at: Math.floor(Date.parse("2026-10-11T00:00:00Z") / 1000),
+        } as unknown as PolymarketUserPositionV2,
+      ],
+      activity: [
+        {
+          type: "TRADE",
+          id: "buy-1",
+          token_id: tokenId,
+          side: "BUY",
+          size: 20,
+          usdc_size: 8,
+        } as unknown as PolymarketActivityV2,
+        {
+          type: "TRADE",
+          id: "sell-1",
+          token_id: tokenId,
+          side: "SELL",
+          size: 20,
+          usdc_size: 11.5,
+        } as unknown as PolymarketActivityV2,
+      ],
+    });
+    expect(exited).toHaveLength(1);
+    expect(exited[0]).toMatchObject({
+      coverage: "complete",
+      reasons: [],
+      lifetimeBuyUsdc: 8,
+      lifetimeSellUsdc: 11.5,
+      redeemUsdc: 0,
+      lifetimePnlUsdc: 3.5,
+    });
+  });
+
+  it("certifies zero-redeem resolved losers only when saved poly_market_outcomes confirms loser (bug.5147)", () => {
+    const loserCondition = `0x${"e2".repeat(32)}`;
+    const tokenId = "5002";
+    const baseInput = {
+      walletAddress: wallet,
+      conditionId: loserCondition,
+      fetchedAt: new Date("2026-10-16T07:00:00Z"),
+      windowStart: new Date("2026-09-11T07:00:00Z"),
+      settlements: [],
+      positions: [
+        {
+          condition_id: loserCondition,
+          token_id: tokenId,
+          current_price: 0,
+          total_size: 25,
+          current_size: 0,
+          first_entry_at: Math.floor(Date.parse("2026-10-10T00:00:00Z") / 1000),
+          last_event_at: Math.floor(Date.parse("2026-10-12T00:00:00Z") / 1000),
+        } as unknown as PolymarketUserPositionV2,
+      ],
+      activity: [
+        {
+          type: "TRADE",
+          id: "buy-loser",
+          token_id: tokenId,
+          side: "BUY",
+          size: 25,
+          usdc_size: 10,
+        } as unknown as PolymarketActivityV2,
+      ],
+    };
+
+    // Data API current_price === 0 alone must fail closed.
+    const uncorroborated = buildEconomicObservations(baseInput);
+    expect(uncorroborated[0]).toMatchObject({
+      coverage: "partial",
+      lifetimePnlUsdc: null,
+    });
+
+    const corroborated = buildEconomicObservations({
+      ...baseInput,
+      resolvedOutcomes: new Map([[tokenId, "loser" as const]]),
+    });
+    expect(corroborated[0]).toMatchObject({
+      coverage: "complete",
+      reasons: [],
+      lifetimeBuyUsdc: 10,
+      lifetimeSellUsdc: 0,
+      redeemUsdc: 0,
+      lifetimePnlUsdc: -10,
+    });
+  });
 });
 
 describe("bounded settlement transport", () => {

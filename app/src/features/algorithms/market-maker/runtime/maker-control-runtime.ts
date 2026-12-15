@@ -732,6 +732,14 @@ export function startMakerControlRuntime(deps: {
 						};
 						started.set(account, state);
 					}
+					if (
+						state.status === "STOPPED" &&
+						!busy.has(account) &&
+						!stops.has(account) &&
+						(inflight.get(account) ?? 0) === 0
+					) {
+						continue;
+					}
 					if (recovering.has(account)) {
 						const snapshot = state;
 						if (
@@ -838,11 +846,7 @@ export function startMakerControlRuntime(deps: {
 							}
 							return;
 						}
-						if (
-							confirmed &&
-							(snapshot.status !== "STOPPED" ||
-								performance.now() - snapshot.observedAt >= 5_000)
-						) {
+						if (confirmed && snapshot.status !== "STOPPED") {
 							deps.emit(
 								{
 									event: EVENT_NAMES.POLY_MAKER_CONTROL,
