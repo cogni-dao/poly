@@ -360,6 +360,12 @@ export const polyCopyTradeFills = pgTable(
      * fill observed.
      */
     feesUsdc: numeric("fees_usdc", { precision: 20, scale: 8 }),
+    /**
+     * Leakproof-searchable MD5 digest of the normalized condition_id, maintained
+     * by `poly_copy_trade_fills_pnl_digest_trg` and backfilled by `service_poly`
+     * (task.1791071044). Nullable metadata-only addition (no table rewrite).
+     */
+    pnlConditionDigest: text("pnl_condition_digest"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

@@ -146,6 +146,11 @@ export const EVENT_NAMES = {
 		"feature.poly_research.target_positions.complete",
 	POLY_ACCOUNT_MARKET_DELTAS_COMPLETE:
 		"feature.poly_account.market_deltas.complete",
+	// task.1791071044 — Stage A service-role backfill for pnl_condition_digest.
+	POLY_PNL_DIGEST_BACKFILL_START: "poly.pnl_digest.backfill_start",
+	POLY_PNL_DIGEST_BACKFILL_COMPLETE: "poly.pnl_digest.backfill_complete",
+	POLY_PNL_DIGEST_BACKFILL_STOPPED: "poly.pnl_digest.backfill_stopped",
+	POLY_PNL_DIGEST_BACKFILL_FAILED: "poly.pnl_digest.backfill_failed",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
 		"feature.poly_account.copy_setup_apply.complete",

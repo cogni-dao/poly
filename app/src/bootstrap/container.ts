@@ -503,6 +503,8 @@ let _marketMakerQuoteStops: Array<() => Promise<void>> = [];
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
 let _fillRollupBackfillStop: (() => void) | null = null;
+// One-shot pnl_condition_digest backfill walker (task.1791071044). DB only.
+let _pnlDigestBackfillStop: (() => void) | null = null;
 // Database storage telemetry sampler (task.1791071027). Catalog reads only.
 let _dbStorageTelemetryStop: (() => void) | null = null;
 
@@ -649,6 +651,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_fillRollupBackfillStop = null;
+	}
+	if (_pnlDigestBackfillStop) {
+		try {
+			_pnlDigestBackfillStop();
+		} catch {
+			// Best-effort.
+		}
+		_pnlDigestBackfillStop = null;
 	}
 	if (_dbStorageTelemetryStop) {
 		try {
@@ -2798,6 +2808,34 @@ function createContainer(): Container {
 					);
 				}
 			})();
+
+		// task.1791071044 — Stage A service-role backfill for pnl_condition_digest.
+		void (async () => {
+			try {
+				const { startPnlDigestBackfill } = await import(
+					"@/bootstrap/jobs/pnl-condition-digest-backfill.job"
+				);
+				const pnlDigestStop = startPnlDigestBackfill({
+					db: serviceDb as unknown as import("@/features/wallet-analysis/server/pnl-condition-digest-backfill").PnlDigestBackfillDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					shouldRetry: () => epoch === _jobsEpoch,
+				});
+				if (epoch !== _jobsEpoch) {
+					pnlDigestStop();
+					return;
+				}
+				_pnlDigestBackfillStop = pnlDigestStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.pnl_digest.backfill_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"pnl_condition_digest backfill boot failed — resumable on next leader boot",
+				);
+			}
+		})();
 
 		// task.1791071027 — Poly publishes its own database storage telemetry. The
 		// operator cannot read node databases, so the job leader samples the Postgres
