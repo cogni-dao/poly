@@ -1025,11 +1025,13 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 						});
 					type PlanNode = {
 						"Node Type": string;
+						"Relation Name"?: string;
 						Output?: string[];
 						Alias?: string;
 						"Subplan Name"?: string;
 						"Join Filter"?: string;
 						"Hash Cond"?: string;
+						"Merge Cond"?: string;
 						"Rows Removed by Filter"?: number;
 						"Rows Removed by Join Filter"?: number;
 						"Startup Cost"?: number;
@@ -1057,6 +1059,13 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 						];
 						const nodes = walk(root);
 						expect(root["Actual Rows"]).toBe(1);
+						const seqScans = nodes.filter(
+							(node) =>
+								node["Node Type"] === "Seq Scan" &&
+								(node["Relation Name"] === "poly_copy_trade_fills" ||
+									node["Relation Name"] === "poly_market_outcomes"),
+						);
+						expect(seqScans).toHaveLength(0);
 						const resolution = nodes.filter(
 							(node) =>
 								node["Index Name"] ===
@@ -1070,30 +1079,56 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 									/resolved_at.*</.test(node["Index Cond"] ?? ""),
 							),
 						).toBe(true);
-						const probes = nodes.filter(
+						const completenessScans = nodes.filter(
 							(node) =>
 								node["Index Name"] ===
 									"poly_copy_trade_fills_pnl_completeness_idx" &&
-								/pnl_condition_digest\s*=/.test(node["Index Cond"] ?? ""),
+								/observed_at\s*</.test(node["Index Cond"] ?? "") &&
+								!/observed_at\s*>=/.test(node["Index Cond"] ?? ""),
 						);
-						expect(probes.length).toBeGreaterThanOrEqual(2);
-						// The matching scenario has both recent and old fills, so both probes must run.
-						if (!expectedComplete)
+						expect(completenessScans.length).toBeGreaterThanOrEqual(2);
+						for (const scan of completenessScans) {
+							const access = scan["Index Cond"] ?? "";
+							expect(access).toMatch(/billing_account_id/);
+							expect(access).toMatch(/algorithm_id/);
+							expect(access).toMatch(/observed_at.*</);
+						}
+						const probes = completenessScans.filter((node) =>
+							/pnl_condition_digest\s*=/.test(node["Index Cond"] ?? ""),
+						);
+						if (!expectedComplete) {
+							// When the algorithm partition has historical fills, both completeness checks must probe by digest.
+							expect(probes.length).toBeGreaterThanOrEqual(2);
 							expect(
 								probes.filter((node) => node["Actual Loops"] > 0).length,
 							).toBeGreaterThanOrEqual(2);
-						else
-							expect(probes.some((node) => node["Actual Loops"] > 0)).toBe(
-								true,
-							);
-						for (const probe of probes) {
-							const access = probe["Index Cond"] ?? "";
-							expect(access).toMatch(/billing_account_id/);
-							expect(access).toMatch(/algorithm_id/);
-							expect(access).toMatch(/pnl_condition_digest/);
-							expect(access).toMatch(/observed_at.*</);
-							expect(probe.Filter ?? "").toMatch(/condition_id/);
-							expect(probe.Filter ?? "").toMatch(/lower/);
+							for (const probe of probes) {
+								expect(probe.Filter ?? "").toMatch(/condition_id/);
+								expect(probe.Filter ?? "").toMatch(/lower/);
+							}
+						} else {
+							// An empty algorithm partition (e.g. poly.late-settle) may Hash/Merge-Join the 0-row completeness scan.
+							expect(probes.length).toBeGreaterThanOrEqual(1);
+							expect(
+								completenessScans.some((node) => node["Actual Loops"] > 0),
+							).toBe(true);
+							const joinConds = nodes
+								.filter((node) =>
+									["Hash Join", "Merge Join"].includes(node["Node Type"]),
+								)
+								.map(
+									(node) =>
+										`${node["Hash Cond"] ?? ""} ${node["Merge Cond"] ?? ""} ${node["Join Filter"] ?? ""}`,
+								);
+							expect(
+								probes.length >= 2 ||
+									joinConds.some(
+										(cond) =>
+											/pnl_condition_digest/.test(cond) &&
+											/lower/.test(cond) &&
+											/condition_id/.test(cond),
+									),
+							).toBe(true);
 						}
 						const nullCheck = nodes.filter(
 							(node) =>
