@@ -303,6 +303,374 @@ function isPreStartPeriod(period: string | null): boolean {
 	return period === null || MARKET_MAKER_NOT_STARTED_PERIODS.has(period);
 }
 
+function tokensMatch(
+	actual:
+		| readonly { readonly tokenId: string; readonly outcome: string }[]
+		| null
+		| undefined,
+	expected:
+		| readonly { readonly tokenId: string; readonly outcome: string }[]
+		| null
+		| undefined,
+): boolean {
+	if (!actual || !expected || actual.length !== expected.length) return false;
+	return actual.every(
+		(token, index) =>
+			token.tokenId === expected[index]?.tokenId &&
+			token.outcome === expected[index]?.outcome,
+	);
+}
+
+function isEarlyUnconfirmedLivePeriod(
+	soccer: boolean,
+	period: string | null,
+): boolean {
+	if (period === "LIVE") return true;
+	if (soccer) return period === "1H";
+	return period !== null && !MARKET_MAKER_NOT_STARTED_PERIODS.has(period);
+}
+
+function shouldPreserveArmedWitness(input: {
+	readonly soccer: boolean;
+	readonly period: string | null;
+	readonly ended: boolean | null | undefined;
+	readonly observedAtMs: number;
+	readonly startMs: number;
+}): boolean {
+	if (input.observedAtMs < input.startMs) return true;
+	if (
+		input.period !== null &&
+		MARKET_MAKER_NOT_STARTED_PERIODS.has(input.period)
+	) {
+		return true;
+	}
+	if (
+		input.soccer &&
+		input.period === null &&
+		input.ended === false &&
+		input.observedAtMs - input.startMs <=
+			MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
+	) {
+		return true;
+	}
+	return (
+		input.ended == null &&
+		isEarlyUnconfirmedLivePeriod(input.soccer, input.period)
+	);
+}
+
+export interface ReadinessFailure {
+	readonly reason: string;
+	readonly bookAgeMs?: number;
+}
+
+/** Explicit witness lifecycle state for a single candidate observation tick. */
+export type CandidateWitnessLifecycle =
+	| "pre_start"
+	| "delayed_start_grace"
+	| "ready_to_enter"
+	| "dropped";
+
+/** Typed severity class produced by pure candidate observation classifiers. */
+export type ObservationCondition =
+	| { readonly kind: "ok" }
+	| {
+			readonly kind: "schedule_reconcile";
+			readonly nextStartMs: number;
+	  }
+	| {
+			readonly kind: "transient_book";
+			readonly reason: string;
+			readonly bookAgeMs?: number;
+			readonly nextStartMs?: number;
+	  }
+	| {
+			readonly kind: "fatal";
+			readonly reason: string;
+			readonly bookAgeMs?: number;
+	  };
+
+/** Pure state-machine output for one `observe()` tick. */
+export type CandidateObservationDecision =
+	| {
+			readonly lifecycle: "pre_start";
+			readonly armWitness: boolean;
+			readonly nextStartMs?: number;
+	  }
+	| {
+			readonly lifecycle: "delayed_start_grace";
+			readonly nextStartMs?: number;
+	  }
+	| {
+			readonly lifecycle: "ready_to_enter";
+			readonly nextStartMs?: number;
+	  }
+	| {
+			readonly lifecycle: "dropped";
+			readonly reason: string;
+			readonly bookAgeMs?: number;
+	  };
+
+function isTransientBookGraceActive(
+	candidate: { readonly startMs: number; readonly ready: boolean },
+	failure: ReadinessFailure,
+	atMs: number,
+): boolean {
+	return (
+		candidate.ready &&
+		MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS.has(failure.reason) &&
+		atMs <= candidate.startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
+	);
+}
+
+function classifyMarketScheduleAndState(input: {
+	readonly conditionId: string;
+	readonly candidate: {
+		readonly eventId: string;
+		readonly eventSlug: string;
+		readonly startMs: number;
+		readonly ready: boolean;
+		readonly tokens: readonly {
+			readonly tokenId: string;
+			readonly outcome: string;
+		}[];
+	};
+	readonly market: MarketMakerGameMarket | null | undefined;
+	readonly period: string | null;
+	readonly observedAtMs: number;
+}): ObservationCondition {
+	if (
+		input.period !== null &&
+		TERMINAL_OR_POSTPONED_PERIODS.has(input.period)
+	) {
+		return { kind: "fatal", reason: "terminal_period" };
+	}
+	const { market, candidate } = input;
+	if (!market) return { kind: "fatal", reason: "game_read_unavailable" };
+	if (market.state?.ended === true) {
+		return { kind: "fatal", reason: "game_ended" };
+	}
+	if (market.closed === true) {
+		return { kind: "fatal", reason: "market_closed" };
+	}
+	if (market.acceptingOrders !== true) {
+		return { kind: "fatal", reason: "not_accepting_orders" };
+	}
+	const identityMatches =
+		market.conditionId === input.conditionId &&
+		market.eventId === candidate.eventId &&
+		market.eventSlug === candidate.eventSlug &&
+		tokensMatch(market.tokens, candidate.tokens);
+	if (!identityMatches) {
+		return { kind: "fatal", reason: "market_identity_or_schedule_changed" };
+	}
+	const nextStartMs = Date.parse(market.state?.startedAt ?? "");
+	if (!Number.isFinite(nextStartMs)) {
+		return { kind: "fatal", reason: "market_identity_or_schedule_changed" };
+	}
+	if (
+		Math.abs(nextStartMs - candidate.startMs) >
+		MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS
+	) {
+		return { kind: "fatal", reason: "market_identity_or_schedule_changed" };
+	}
+	if (nextStartMs === candidate.startMs) {
+		return { kind: "ok" };
+	}
+	if (!candidate.ready && input.observedAtMs >= candidate.startMs) {
+		return { kind: "fatal", reason: "market_identity_or_schedule_changed" };
+	}
+	return { kind: "schedule_reconcile", nextStartMs };
+}
+
+function classifyGamePollGap(
+	previousReadMs: number | null,
+	observedAtMs: number,
+	gameGapLimitMs: number,
+): ObservationCondition {
+	if (previousReadMs === null) return { kind: "ok" };
+	if (observedAtMs < previousReadMs) {
+		return { kind: "fatal", reason: "game_poll_out_of_order" };
+	}
+	if (observedAtMs - previousReadMs > gameGapLimitMs) {
+		return { kind: "fatal", reason: "game_poll_gap" };
+	}
+	return { kind: "ok" };
+}
+
+/**
+ * Classify market state, schedule reconciliation, poll-gap continuity, and book/metadata
+ * readiness into one typed severity condition for `evaluateCandidateObservation`.
+ */
+export function classifyObservationCondition(input: {
+	readonly conditionId: string;
+	readonly candidate: {
+		readonly eventId: string;
+		readonly eventSlug: string;
+		readonly startMs: number;
+		readonly ready: boolean;
+		readonly tokens: readonly {
+			readonly tokenId: string;
+			readonly outcome: string;
+		}[];
+	};
+	readonly market: MarketMakerGameMarket | null | undefined;
+	readonly period: string | null;
+	readonly observedAtMs: number;
+	readonly previousReadMs: number | null;
+	readonly gameGapLimitMs: number;
+	readonly factsFailure: ReadinessFailure | null;
+}): ObservationCondition {
+	const stateCondition = classifyMarketScheduleAndState(input);
+	if (stateCondition.kind === "fatal") return stateCondition;
+	const reconciledStartMs =
+		stateCondition.kind === "schedule_reconcile"
+			? stateCondition.nextStartMs
+			: input.candidate.startMs;
+
+	const gapCondition = classifyGamePollGap(
+		input.previousReadMs,
+		input.observedAtMs,
+		input.gameGapLimitMs,
+	);
+	if (gapCondition.kind === "fatal") return gapCondition;
+
+	if (input.factsFailure !== null) {
+		const bookAgeField =
+			input.factsFailure.bookAgeMs === undefined
+				? {}
+				: { bookAgeMs: input.factsFailure.bookAgeMs };
+		if (
+			isTransientBookGraceActive(
+				{ startMs: reconciledStartMs, ready: input.candidate.ready },
+				input.factsFailure,
+				input.observedAtMs,
+			)
+		) {
+			return {
+				kind: "transient_book",
+				reason: input.factsFailure.reason,
+				...bookAgeField,
+				...(stateCondition.kind === "schedule_reconcile"
+					? { nextStartMs: stateCondition.nextStartMs }
+					: {}),
+			};
+		}
+		return {
+			kind: "fatal",
+			reason: input.factsFailure.reason,
+			...bookAgeField,
+		};
+	}
+
+	return stateCondition;
+}
+
+/**
+ * Pure witness lifecycle state machine for one candidate observation tick:
+ * separates fatal drops, bounded schedule reconciliation, transient kickoff book
+ * grace, pre-start arming, delayed-start grace, and live entry readiness.
+ */
+export function evaluateCandidateObservation(input: {
+	readonly conditionId: string;
+	readonly candidate: {
+		readonly eventId: string;
+		readonly eventSlug: string;
+		readonly soccer: boolean;
+		readonly startMs: number;
+		readonly ready: boolean;
+		readonly tokens: readonly {
+			readonly tokenId: string;
+			readonly outcome: string;
+		}[];
+	};
+	readonly market: MarketMakerGameMarket | null | undefined;
+	readonly observedAtMs: number;
+	readonly previousReadMs: number | null;
+	readonly gameGapLimitMs: number;
+	readonly factsFailure: ReadinessFailure | null;
+}): CandidateObservationDecision {
+	const period = normalizedPeriod(input.market?.state?.period);
+	const condition = classifyObservationCondition({
+		conditionId: input.conditionId,
+		candidate: input.candidate,
+		market: input.market,
+		period,
+		observedAtMs: input.observedAtMs,
+		previousReadMs: input.previousReadMs,
+		gameGapLimitMs: input.gameGapLimitMs,
+		factsFailure: input.factsFailure,
+	});
+	if (condition.kind === "fatal") {
+		return {
+			lifecycle: "dropped",
+			reason: condition.reason,
+			...(condition.bookAgeMs === undefined
+				? {}
+				: { bookAgeMs: condition.bookAgeMs }),
+		};
+	}
+
+	const nextStartMs =
+		condition.kind === "schedule_reconcile" ||
+		condition.kind === "transient_book"
+			? condition.nextStartMs
+			: undefined;
+	const nextStartField = nextStartMs === undefined ? {} : { nextStartMs };
+	const effectiveStartMs = nextStartMs ?? input.candidate.startMs;
+
+	if (condition.kind === "transient_book") {
+		return { lifecycle: "delayed_start_grace", ...nextStartField };
+	}
+
+	if (input.observedAtMs < effectiveStartMs && isPreStartPeriod(period)) {
+		return {
+			lifecycle: "pre_start",
+			armWitness: !input.candidate.ready,
+			...nextStartField,
+		};
+	}
+
+	if (!input.candidate.ready) {
+		return { lifecycle: "dropped", reason: "not_live_at_start" };
+	}
+
+	const ended = input.market?.state?.ended;
+	if (
+		isEntryTransitionLive({
+			soccer: input.candidate.soccer,
+			period,
+			ended,
+			observedAtMs: input.observedAtMs,
+			startMs: effectiveStartMs,
+		})
+	) {
+		return { lifecycle: "ready_to_enter", ...nextStartField };
+	}
+
+	if (
+		shouldPreserveArmedWitness({
+			soccer: input.candidate.soccer,
+			period,
+			ended,
+			observedAtMs: input.observedAtMs,
+			startMs: effectiveStartMs,
+		})
+	) {
+		return { lifecycle: "delayed_start_grace", ...nextStartField };
+	}
+
+	const reason =
+		input.candidate.soccer &&
+		period === null &&
+		ended === false &&
+		input.observedAtMs - effectiveStartMs >
+			MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
+			? "soccer_period_missing_at_start"
+			: "not_live_at_start";
+	return { lifecycle: "dropped", reason };
+}
+
 function marketSport(market: {
 	readonly sportTag?: string | null;
 	readonly eventSlug?: string | null;
@@ -628,19 +996,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return transientFailure;
 	}
 
-	function isTransientBookGraceActive(
-		candidate: { readonly startMs: number; readonly ready: boolean },
-		failure: ReadinessFailure,
-		atMs: number,
-	): boolean {
-		return (
-			candidate.ready &&
-			MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS.has(failure.reason) &&
-			atMs <=
-				candidate.startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
-		);
-	}
-
 	function factsReady(
 		assignment: MarketMakerAssignment,
 		feed: MarketMakerFactsFeedHandle,
@@ -688,141 +1043,71 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const previous = candidate.lastReadMs;
 		candidate.lastReadMs = read.observedAtMs;
 		candidate.lastSequence = read.sequence ?? null;
-		const market = read.market;
-		const period = normalizedPeriod(market?.state?.period);
-		if (period !== null && TERMINAL_OR_POSTPONED_PERIODS.has(period)) {
-			loseReadiness(conditionId, candidate, read.observedAtMs, {
-				reason: "terminal_period",
-			});
-			return;
-		}
-		const identityMismatch =
-			!market ||
-			market.conditionId !== conditionId ||
-			market.eventId !== candidate.eventId ||
-			market.eventSlug !== candidate.eventSlug ||
-			JSON.stringify(market.tokens) !==
-				JSON.stringify(candidate.assignment.tokens);
-		const nextStartMs = market
-			? Date.parse(market.state?.startedAt ?? "")
-			: Number.NaN;
-		const canAcceptScheduleDrift =
-			!identityMismatch &&
-			Number.isFinite(nextStartMs) &&
-			(candidate.ready || read.observedAtMs < candidate.startMs) &&
-			Math.abs(nextStartMs - candidate.startMs) <=
-				MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS;
-		const sameFailure = !market
-			? "game_read_unavailable"
-			: market.state?.ended === true
-				? "game_ended"
-				: market.closed === true
-					? "market_closed"
-					: market.acceptingOrders !== true
-						? "not_accepting_orders"
-						: identityMismatch || !canAcceptScheduleDrift
-							? "market_identity_or_schedule_changed"
-							: null;
-		if (sameFailure === null && nextStartMs !== candidate.startMs) {
-			candidate.startMs = nextStartMs;
-		}
-		const gameGapLimitMs = candidate.facts.gameGapLimitMs ?? 20_000;
-		const gameGapFailure =
-			previous !== null
-				? read.observedAtMs < previous
-					? "game_poll_out_of_order"
-					: read.observedAtMs - previous > gameGapLimitMs
-						? "game_poll_gap"
-						: null
-				: null;
-		const factsFailure = factsReadinessFailure(
-			candidate.assignment,
-			candidate.facts,
-			read.observedAtMs,
-		);
-		if (sameFailure !== null) {
-			loseReadiness(conditionId, candidate, read.observedAtMs, {
-				reason: sameFailure,
-			});
-			return;
-		}
-		if (gameGapFailure !== null) {
-			loseReadiness(conditionId, candidate, read.observedAtMs, {
-				reason: gameGapFailure,
-			});
-			return;
-		}
-		if (factsFailure !== null) {
-			if (
-				isTransientBookGraceActive(candidate, factsFailure, read.observedAtMs)
-			) {
-				// Preserve an armed witness across transient kickoff book flushes
-				// within startMs + 30m without entering until coherent books return.
-				return;
-			}
-			loseReadiness(conditionId, candidate, read.observedAtMs, factsFailure);
-			return;
-		}
-		const liveTransition =
-			!!market &&
-			isEntryTransitionLive({
+		const decision = evaluateCandidateObservation({
+			conditionId,
+			candidate: {
+				eventId: candidate.eventId,
+				eventSlug: candidate.eventSlug,
 				soccer: candidate.soccer,
-				period,
-				ended: market.state?.ended,
-				observedAtMs: read.observedAtMs,
 				startMs: candidate.startMs,
-			});
-		if (read.observedAtMs < candidate.startMs && isPreStartPeriod(period)) {
-			if (!candidate.ready) {
-				candidate.ready = true;
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "entry_ready",
-						condition_id: conditionId,
-						event_id: candidate.eventId,
-						event_slug: candidate.eventSlug,
-						sport: candidate.sport,
-						observed_at_ms: read.observedAtMs,
-					},
-					"maker pregame witness ready",
-				);
-			}
-			return;
+				ready: candidate.ready,
+				tokens: candidate.assignment.tokens,
+			},
+			market: read.market,
+			observedAtMs: read.observedAtMs,
+			previousReadMs: previous,
+			gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
+			factsFailure: factsReadinessFailure(
+				candidate.assignment,
+				candidate.facts,
+				read.observedAtMs,
+			),
+		});
+		if (
+			decision.lifecycle !== "dropped" &&
+			decision.nextStartMs !== undefined
+		) {
+			candidate.startMs = decision.nextStartMs;
 		}
-		const preserveWaitingWitness =
-			read.observedAtMs < candidate.startMs ||
-			(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) ||
-			(candidate.soccer &&
-				period === null &&
-				market?.state?.ended === false &&
-				read.observedAtMs - candidate.startMs <=
-					MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS) ||
-			(market?.state?.ended == null &&
-				(period === "LIVE" ||
-					(candidate.soccer
-						? period === "1H"
-						: period !== null &&
-							!MARKET_MAKER_NOT_STARTED_PERIODS.has(period))));
-		if (candidate.ready && !liveTransition && preserveWaitingWitness) {
-			// Preserve an armed pregame witness across delayed starts, non-LIVE
-			// periods before startTime, delayed soccer period=null (ended=false)
-			// within the 30m grace window, or early LIVE/1H snapshots with ended=null.
-			return;
+		switch (decision.lifecycle) {
+			case "dropped":
+				loseReadiness(conditionId, candidate, read.observedAtMs, {
+					reason: decision.reason,
+					...(decision.bookAgeMs === undefined
+						? {}
+						: { bookAgeMs: decision.bookAgeMs }),
+				});
+				return;
+			case "pre_start":
+				if (decision.armWitness) {
+					candidate.ready = true;
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "entry_ready",
+							condition_id: conditionId,
+							event_id: candidate.eventId,
+							event_slug: candidate.eventSlug,
+							sport: candidate.sport,
+							observed_at_ms: read.observedAtMs,
+						},
+						"maker pregame witness ready",
+					);
+				}
+				return;
+			case "delayed_start_grace":
+				return;
+			case "ready_to_enter":
+				admitEntryOpportunity(conditionId, candidate, read.observedAtMs);
+				return;
 		}
-		if (!candidate.ready || !liveTransition) {
-			loseReadiness(conditionId, candidate, read.observedAtMs, {
-				reason:
-					candidate.soccer &&
-					period === null &&
-					market?.state?.ended === false &&
-					read.observedAtMs - candidate.startMs >
-						MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
-						? "soccer_period_missing_at_start"
-						: "not_live_at_start",
-			});
-			return;
-		}
+	}
+
+	function admitEntryOpportunity(
+		conditionId: string,
+		candidate: NonNullable<ReturnType<typeof prepared.get>>,
+		observedAtMs: number,
+	) {
 		candidate.ready = false;
 		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
 			retentionOverflowUntil = Math.max(
@@ -855,7 +1140,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							: sessions.size >= maxMarkets
 								? "slate_full"
 								: "control_unavailable",
-					observed_at_ms: read.observedAtMs,
+					observed_at_ms: observedAtMs,
 				},
 				"maker entry opportunity discarded",
 			);
@@ -934,8 +1219,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						observedAtMs: last.observedAtMs,
 						startMs: candidate.startMs,
 					}) &&
-					JSON.stringify(current.tokens) ===
-						JSON.stringify(candidate.assignment.tokens) &&
+					tokensMatch(current.tokens, candidate.assignment.tokens) &&
 					factsReady(candidate.assignment, candidate.facts, at);
 				return permissionValid;
 			},
@@ -966,7 +1250,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					event_id: candidate.eventId,
 					event_slug: candidate.eventSlug,
 					sport: candidate.sport,
-					observed_at_ms: read.observedAtMs,
+					observed_at_ms: observedAtMs,
 					window_ms: deps.lane.config.firstEntryWindowMs,
 				},
 				"maker observed first live transition",

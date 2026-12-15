@@ -25,9 +25,11 @@ import {
 	type MarketMakerTokenMetadata,
 } from "@/features/algorithms/market-maker";
 import {
+	classifyObservationCondition,
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
 	createMarketMakerRiskReader,
+	evaluateCandidateObservation,
 	gameFromState,
 	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
@@ -4740,5 +4742,210 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 		expect(h.started).toEqual(["0xdrift-minus2m", "0xdrift-plus4m"]);
 		expect(h.fences.get("0xdrift-plus4m")?.()).toBe(true);
 		await h.lane.stop();
+	});
+
+	it("evaluates witness lifecycle transitions cleanly via pure classifier and state machine", () => {
+		const startMs = BASE_NOW + 60_000;
+		const tokens = [
+			{ tokenId: "tok-a", outcome: "Yes" },
+			{ tokenId: "tok-b", outcome: "No" },
+		] as const;
+		const baseCandidate = {
+			eventId: "evt-sm",
+			eventSlug: "epl-a-b-2026-12-15",
+			soccer: true,
+			startMs,
+			ready: false,
+			tokens,
+		};
+		const makeMarket = (overrides?: {
+			startedAt?: string;
+			period?: string | null;
+			ended?: boolean | null;
+		}): MarketMakerGameMarket => ({
+			conditionId: "0xsm",
+			question: "A vs B",
+			slug: "a-b",
+			eventId: "evt-sm",
+			eventSlug: "epl-a-b-2026-12-15",
+			sportTag: "soccer",
+			closed: false,
+			acceptingOrders: true,
+			tokens: [...tokens],
+			state: {
+				id: "g-sm",
+				startedAt: overrides?.startedAt ?? new Date(startMs).toISOString(),
+				live: false,
+				ended: overrides?.ended === undefined ? false : overrides.ended,
+				period: overrides?.period === undefined ? "NS" : overrides.period,
+				elapsed: null,
+			},
+		});
+
+		// 1. Pre-start healthy unarmed -> armWitness=true; already-armed pre-start -> armWitness=false; unarmed one-sided -> dropped.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: baseCandidate,
+				market: makeMarket({ period: "NS" }),
+				observedAtMs: BASE_NOW,
+				previousReadMs: null,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({ lifecycle: "pre_start", armWitness: true });
+
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: { ...baseCandidate, ready: true },
+				market: makeMarket({ period: "NS" }),
+				observedAtMs: BASE_NOW + 10_000,
+				previousReadMs: BASE_NOW,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({ lifecycle: "pre_start", armWitness: false });
+
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: baseCandidate,
+				market: makeMarket({ period: "NS" }),
+				observedAtMs: BASE_NOW,
+				previousReadMs: null,
+				gameGapLimitMs: 120_000,
+				factsFailure: { reason: "book_one_sided" },
+			}),
+		).toEqual({ lifecycle: "dropped", reason: "book_one_sided" });
+
+		// 2. Armed witness + transient_book at kickoff + bounded schedule reconciliation -> delayed_start_grace with nextStartMs.
+		const armedCandidate = { ...baseCandidate, ready: true };
+		const shiftedStartMs = startMs + 5 * 60_000;
+		const transientCondition = classifyObservationCondition({
+			conditionId: "0xsm",
+			candidate: armedCandidate,
+			market: makeMarket({
+				startedAt: new Date(shiftedStartMs).toISOString(),
+				period: "1H",
+			}),
+			period: "1H",
+			observedAtMs: startMs + 6 * 60_000,
+			previousReadMs: startMs + 5 * 60_000 + 30_000,
+			gameGapLimitMs: 120_000,
+			factsFailure: { reason: "book_one_sided" },
+		});
+		expect(transientCondition).toEqual({
+			kind: "transient_book",
+			reason: "book_one_sided",
+			nextStartMs: shiftedStartMs,
+		});
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: armedCandidate,
+				market: makeMarket({
+					startedAt: new Date(shiftedStartMs).toISOString(),
+					period: "1H",
+				}),
+				observedAtMs: startMs + 6 * 60_000,
+				previousReadMs: startMs + 5 * 60_000 + 30_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: { reason: "book_one_sided" },
+			}),
+		).toEqual({
+			lifecycle: "delayed_start_grace",
+			nextStartMs: shiftedStartMs,
+		});
+
+		// 3. Armed soccer witness with period=null within 30m grace -> delayed_start_grace.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: armedCandidate,
+				market: makeMarket({ period: null, ended: false }),
+				observedAtMs: startMs + 2 * 60_000,
+				previousReadMs: startMs + 90_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({ lifecycle: "delayed_start_grace" });
+
+		// 4. Armed soccer witness transitions to live 1H with healthy books -> ready_to_enter.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: armedCandidate,
+				market: makeMarket({ period: "1H", ended: false }),
+				observedAtMs: startMs + 2 * 60_000,
+				previousReadMs: startMs + 90_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({ lifecycle: "ready_to_enter" });
+
+		// 5. Fatal drops: >30m transient book, >2h schedule drift, book_crossed, >30m period=null.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: armedCandidate,
+				market: makeMarket({ period: "1H", ended: false }),
+				observedAtMs:
+					startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS + 1,
+				previousReadMs:
+					startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS - 10_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: { reason: "book_one_sided" },
+			}),
+		).toEqual({ lifecycle: "dropped", reason: "book_one_sided" });
+
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: armedCandidate,
+				market: makeMarket({
+					startedAt: new Date(
+						startMs + MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS + 60_000,
+					).toISOString(),
+					period: "NS",
+				}),
+				observedAtMs: BASE_NOW + 10_000,
+				previousReadMs: BASE_NOW,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({
+			lifecycle: "dropped",
+			reason: "market_identity_or_schedule_changed",
+		});
+
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: armedCandidate,
+				market: makeMarket({ period: "1H", ended: false }),
+				observedAtMs: startMs + 10_000,
+				previousReadMs: startMs,
+				gameGapLimitMs: 120_000,
+				factsFailure: { reason: "book_crossed" },
+			}),
+		).toEqual({ lifecycle: "dropped", reason: "book_crossed" });
+
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xsm",
+				candidate: armedCandidate,
+				market: makeMarket({ period: null, ended: false }),
+				observedAtMs:
+					startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS + 1,
+				previousReadMs:
+					startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS - 10_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({
+			lifecycle: "dropped",
+			reason: "soccer_period_missing_at_start",
+		});
 	});
 });
