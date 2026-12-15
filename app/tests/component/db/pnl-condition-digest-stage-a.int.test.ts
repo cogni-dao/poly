@@ -3,23 +3,24 @@
 
 /**
  * Module: `@tests/component/db/pnl-condition-digest-stage-a`
- * Purpose: Prove Stage A (`0120`) metadata-only `pnl_condition_digest`
+ * Purpose: Prove Stage A (`0121`) metadata-only `pnl_condition_digest`
  *   column + `BEFORE` trigger safety and `service_poly` (`BYPASSRLS`)
  *   resumable backfill across multi-user `FORCE RLS` rows (task.1791071044).
  * Scope: Real PostgreSQL 15 via Testcontainers.
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
+import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import { sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { getAppDb } from "@/adapters/server/db/client";
+import { backfillPnlConditionDigest } from "@/features/wallet-analysis/server/pnl-condition-digest-backfill";
 import {
 	billingAccounts,
 	polyCopyTradeTargets,
 	users,
-} from "@cogni/poly-db-schema";
-import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
-import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { backfillPnlConditionDigest } from "@/features/wallet-analysis/server/pnl-condition-digest-backfill";
-import { getAppDb, getSeedDb } from "./_db";
+} from "@/shared/db/schema";
 
 const md5Hex = (value: string) =>
 	createHash("md5").update(value.toLowerCase()).digest("hex");
@@ -176,6 +177,8 @@ describe("Stage A pnl_condition_digest trigger, snapshot safety, and FORCE RLS b
 				ALTER TABLE "${schema}".fills_clone ENABLE ROW LEVEL SECURITY;
 				ALTER TABLE "${schema}".fills_clone FORCE ROW LEVEL SECURITY;
 				CREATE POLICY clone_sel ON "${schema}".fills_clone FOR SELECT USING (true);
+				GRANT USAGE ON SCHEMA "${schema}" TO PUBLIC;
+				GRANT SELECT ON "${schema}".fills_clone TO PUBLIC;
 			`);
 
 			// Session 1 mimics executeAccountRead: REPEATABLE READ snapshot + query on another table BEFORE touching fills.
