@@ -220,6 +220,13 @@ export interface MarketMakerLaneDeps {
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
 /**
+ * Bounded grace window past scheduled `startMs` during which an already-armed
+ * period-gated (`candidate.soccer`) witness preserves readiness while Gamma
+ * keeps `period: null` and `ended: false` before reporting `1H`.
+ */
+export const MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS = 30 * 60_000;
+
+/**
  * Pre-start observation horizon bucket width (15 minutes). Grouping upcoming
  * candidates into chronological buckets before quality ranking keeps distant
  * high-prior games from starving or evicting imminent tipoffs while preserving
@@ -718,6 +725,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const preserveWaitingWitness =
 			read.observedAtMs < candidate.startMs ||
 			(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) ||
+			(candidate.soccer &&
+				period === null &&
+				market?.state?.ended === false &&
+				read.observedAtMs - candidate.startMs <=
+					MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS) ||
 			(market?.state?.ended == null &&
 				(period === "LIVE" ||
 					(candidate.soccer
@@ -726,7 +738,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							!MARKET_MAKER_NOT_STARTED_PERIODS.has(period))));
 		if (candidate.ready && !liveTransition && preserveWaitingWitness) {
 			// Preserve an armed pregame witness across delayed starts, non-LIVE
-			// periods before startTime, or early LIVE/1H snapshots with ended=null.
+			// periods before startTime, delayed soccer period=null (ended=false)
+			// within the 30m grace window, or early LIVE/1H snapshots with ended=null.
 			return;
 		}
 		if (!candidate.ready || !liveTransition) {
@@ -734,7 +747,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				reason:
 					candidate.soccer &&
 					period === null &&
-					read.observedAtMs >= candidate.startMs
+					market?.state?.ended === false &&
+					read.observedAtMs - candidate.startMs >
+						MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
 						? "soccer_period_missing_at_start"
 						: "not_live_at_start",
 			});

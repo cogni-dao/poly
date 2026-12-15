@@ -33,6 +33,7 @@ import {
 	listLiveNbaMoneylines,
 	listLiveNbaMoneylinesAndTotals,
 	listLiveSoccerTeamWinsAndSpreads,
+	MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS,
 	MARKET_MAKER_LIVE_SLATE_MAX_MARKETS,
 	MARKET_MAKER_SLATE_MAX_MARKETS,
 	type MarketMakerBookUpdate,
@@ -2571,7 +2572,7 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		await h.lane.stop();
 	});
 
-	it("rejects soccer POST and soccer null crossing startMs without entering even on later 1H", async () => {
+	it("rejects soccer POST and soccer null exceeding the 30m grace window without entering even on later 1H", async () => {
 		const startMs = BASE_NOW + 30_000;
 		const h = allSportsHarness({
 			markets: [
@@ -2610,8 +2611,11 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		h.clock.ms += 10_000;
 		await h.poll("0xsoc-dead-null");
 
-		h.clock.ms = startMs + 1_000;
-		await h.poll("0xsoc-dead-null");
+		// Healthy 10s polls across startMs until past the 30m grace window.
+		while (h.clock.ms < startMs + 30 * 60_000 + 1_000) {
+			h.clock.ms = Math.min(h.clock.ms + 10_000, startMs + 30 * 60_000 + 1_000);
+			await h.poll("0xsoc-dead-null");
+		}
 		expect(
 			h.lines.filter(
 				(l) =>
@@ -3595,5 +3599,456 @@ describe("prepare() start-time horizon ordering (bug.5145)", () => {
 			chosen: [expect.objectContaining({ condition_id: "0xalready-live-atp" })],
 		});
 		await h.lane.stop();
+	});
+});
+
+describe("delayed-start period=null grace window for period-gated sports (bug.5149)", () => {
+	const pollEvery10sTo = async (
+		h: ReturnType<typeof allSportsHarness>,
+		targetMs: number,
+		ids?: readonly string[],
+	) => {
+		while (h.clock.ms < targetMs) {
+			h.clock.ms = Math.min(h.clock.ms + 10_000, targetMs);
+			if (ids) {
+				for (const id of ids) await h.poll(id);
+			} else {
+				await h.poll();
+			}
+		}
+	};
+
+	it("exports the 30-minute delayed-start null-period grace constant", () => {
+		expect(MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS).toBe(30 * 60_000);
+	});
+
+	it("preserves armed period-gated readiness across delayed period=null -> 1H at +2m and +29m while refusing entry on period=null", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const h = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xsoc-delay-2m",
+					eventSlug: "egy1-wds-ccc-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsoc-delay-29m",
+					eventSlug: "cdr-car-sev-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+			],
+		});
+		await h.prepare();
+		expect(h.observed().sort()).toEqual(["0xsoc-delay-29m", "0xsoc-delay-2m"]);
+		expect(h.lines.filter((l) => l.phase === "entry_ready")).toHaveLength(2);
+
+		// Poll through +2m past startMs with period=null: must NOT enter on null, must NOT lose readiness.
+		await pollEvery10sTo(h, startMs + 2 * 60_000);
+		expect(h.started).toEqual([]);
+		expect(h.lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual(
+			[],
+		);
+
+		// First match flips null -> 1H (ended=false) at +2m (+10s poll) and enters cleanly.
+		h.clock.ms += 10_000;
+		required(h.candidates[0]).state.period = "1H";
+		await h.poll("0xsoc-delay-2m");
+		expect(h.started).toEqual(["0xsoc-delay-2m"]);
+		expect(h.fences.get("0xsoc-delay-2m")?.()).toBe(true);
+
+		// Second match remains period=null, ended=false through +29m without losing readiness.
+		await pollEvery10sTo(h, startMs + 29 * 60_000, ["0xsoc-delay-29m"]);
+		expect(h.started).toEqual(["0xsoc-delay-2m"]);
+		expect(h.lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual(
+			[],
+		);
+
+		// Second match flips null -> 1H (ended=false) at +29m and enters cleanly.
+		h.clock.ms += 10_000;
+		required(h.candidates[1]).state.period = "1H";
+		await h.poll("0xsoc-delay-29m");
+		expect(h.started).toEqual(["0xsoc-delay-2m", "0xsoc-delay-29m"]);
+		expect(h.fences.get("0xsoc-delay-29m")?.()).toBe(true);
+		expect(h.lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual(
+			[],
+		);
+		await h.lane.stop();
+	});
+
+	it("never arms or re-arms at >= startMs and drops readiness immediately on HT/2H, ended=null/true, and >30m period=null", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const visibleIds = new Set([
+			"0xsoc-ht-drop",
+			"0xsoc-2h-drop",
+			"0xsoc-ended-null",
+			"0xsoc-ended-true",
+			"0xsoc-over-30m",
+		]);
+		const h = allSportsHarness({
+			visibleIds,
+			markets: [
+				{
+					conditionId: "0xsoc-ht-drop",
+					eventSlug: "epl-ht-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsoc-2h-drop",
+					eventSlug: "epl-2h-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsoc-ended-null",
+					eventSlug: "epl-endnull-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsoc-ended-true",
+					eventSlug: "epl-endtrue-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsoc-over-30m",
+					eventSlug: "epl-over30-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xsoc-unarmed-post",
+					eventSlug: "epl-late-null-2026-12-15",
+					sportTag: "soccer",
+					startMs,
+					period: null,
+					ended: false,
+				},
+			],
+		});
+		await h.prepare();
+		expect(h.observed().sort()).toEqual([
+			"0xsoc-2h-drop",
+			"0xsoc-ended-null",
+			"0xsoc-ended-true",
+			"0xsoc-ht-drop",
+			"0xsoc-over-30m",
+		]);
+
+		// Advance to +60s inside grace and verify each refusal trigger drops readiness immediately.
+		await pollEvery10sTo(h, startMs + 60_000, [
+			"0xsoc-ht-drop",
+			"0xsoc-2h-drop",
+			"0xsoc-ended-null",
+			"0xsoc-ended-true",
+			"0xsoc-over-30m",
+		]);
+		// Reveal 0xsoc-unarmed-post only at >= startMs: prepare() cannot arm it.
+		visibleIds.add("0xsoc-unarmed-post");
+		await h.run();
+		expect(h.observed()).not.toContain("0xsoc-unarmed-post");
+
+		h.clock.ms += 10_000;
+		required(h.candidates[0]).state.period = "HT";
+		required(h.candidates[1]).state.period = "2H";
+		required(h.candidates[2]).state.ended = null;
+		required(h.candidates[3]).state.ended = true;
+		for (const id of [
+			"0xsoc-ht-drop",
+			"0xsoc-2h-drop",
+			"0xsoc-ended-null",
+			"0xsoc-ended-true",
+			"0xsoc-over-30m",
+		]) {
+			await h.poll(id);
+		}
+		expect(h.lines).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xsoc-ht-drop",
+					reason: "not_live_at_start",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xsoc-2h-drop",
+					reason: "not_live_at_start",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xsoc-ended-null",
+					reason: "not_live_at_start",
+				}),
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xsoc-ended-true",
+					reason: "game_ended",
+				}),
+			]),
+		);
+
+		// Even if those 4 recover to 1H with ended=false, cleared witnesses never re-arm >= startMs.
+		h.clock.ms += 10_000;
+		required(h.candidates[0]).state.period = "1H";
+		required(h.candidates[1]).state.period = "1H";
+		required(h.candidates[2]).state.ended = false;
+		required(h.candidates[2]).state.period = "1H";
+		required(h.candidates[3]).state.ended = false;
+		required(h.candidates[3]).state.period = "1H";
+		for (const id of [
+			"0xsoc-ht-drop",
+			"0xsoc-2h-drop",
+			"0xsoc-ended-null",
+			"0xsoc-ended-true",
+			"0xsoc-over-30m",
+		]) {
+			await h.poll(id);
+		}
+		expect(h.started).toEqual([]);
+
+		// 0xsoc-over-30m survives exactly up to +30m, then drops at +30m+1s with soccer_period_missing_at_start.
+		await pollEvery10sTo(h, startMs + 30 * 60_000, ["0xsoc-over-30m"]);
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xsoc-over-30m",
+			),
+		).toEqual([]);
+
+		h.clock.ms = startMs + 30 * 60_000 + 1_000;
+		await h.poll("0xsoc-over-30m");
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xsoc-over-30m",
+			),
+		).toEqual([
+			expect.objectContaining({
+				phase: "entry_readiness_lost",
+				condition_id: "0xsoc-over-30m",
+				reason: "soccer_period_missing_at_start",
+			}),
+		]);
+
+		h.clock.ms += 5_000;
+		required(h.candidates[4]).state.period = "1H";
+		await h.poll("0xsoc-over-30m");
+		expect(h.started).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("drops readiness immediately during the 30m grace window on unhealthy books or >2x poll gap", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const clock = { ms: BASE_NOW };
+		const callbacks = new Map<string, () => void>();
+		const bookCallbacks = new Map<string, () => void>();
+		const qualityByCondition = new Map<
+			string,
+			Record<string, "disconnected" | null>
+		>();
+		const started: string[] = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const candidates: MarketMakerGameMarket[] = [
+			{
+				conditionId: "0xsoc-bad-book",
+				eventId: "evt-bad-book",
+				eventSlug: "epl-badbook-2026-12-15",
+				marketSlug: "epl-badbook-ml",
+				sportTag: "soccer",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.45,
+				bestAsk: 0.5,
+				volumeUsd: 10_000,
+				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
+				state: {
+					teams: [],
+					period: null,
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "soccer",
+				},
+			},
+			{
+				conditionId: "0xsoc-poll-gap",
+				eventId: "evt-poll-gap",
+				eventSlug: "epl-pollgap-2026-12-15",
+				marketSlug: "epl-pollgap-ml",
+				sportTag: "soccer",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.45,
+				bestAsk: 0.5,
+				volumeUsd: 10_000,
+				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
+				state: {
+					teams: [],
+					period: null,
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "soccer",
+				},
+			},
+		];
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 2, paperSlots: 0 },
+				maxMarkets: 2,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 2 },
+			},
+			listGameMarkets: async () => candidates,
+			listUniverse: async () => ({
+				markets: candidates,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => {
+				const market = required(
+					candidates.find((c) => c.conditionId === assignment.conditionId),
+				);
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						game: null,
+						tokens: TOKENS.map((token) => ({
+							...token,
+							book: {
+								...required(top(token.tokenId, 0.45, 0.5).book),
+								observedAtMs: clock.ms,
+							},
+							metadata: { ...RULES, observedAtMs: clock.ms },
+						})),
+					}),
+					gameObservation: () => ({ market, observedAtMs: clock.ms }),
+					subscribe: (callback) => {
+						bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
+						return () => bookCallbacks.delete(assignment.conditionId);
+					},
+					subscribeGame: (callback) => {
+						callbacks.set(assignment.conditionId, callback);
+						return () => callbacks.delete(assignment.conditionId);
+					},
+					stop() {},
+					refresh: async () => {},
+					bookQuality: () =>
+						qualityByCondition.get(assignment.conditionId) ?? {},
+				};
+			},
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: capture,
+			now: () => clock.ms,
+			monotonicNow: () => clock.ms,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+		await lane.setExecution(true);
+		await settle();
+		expect(lines.filter((l) => l.phase === "entry_ready")).toHaveLength(2);
+
+		// Poll every 10s up to +60s inside grace.
+		while (clock.ms < startMs + 60_000) {
+			clock.ms = Math.min(clock.ms + 10_000, startMs + 60_000);
+			bookCallbacks.get("0xsoc-bad-book")?.();
+			bookCallbacks.get("0xsoc-poll-gap")?.();
+			callbacks.get("0xsoc-bad-book")?.();
+			callbacks.get("0xsoc-poll-gap")?.();
+			await settle();
+		}
+
+		// 1) Disconnected book drops readiness immediately during grace.
+		qualityByCondition.set("0xsoc-bad-book", {
+			[TOKEN_A]: "disconnected",
+			[TOKEN_B]: null,
+		});
+		clock.ms += 5_000;
+		bookCallbacks.get("0xsoc-bad-book")?.();
+		await settle();
+		expect(lines).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xsoc-bad-book",
+					reason: "book_disconnected",
+				}),
+			]),
+		);
+
+		// 2) >2x poll gap (>20_000ms) drops readiness immediately during grace.
+		clock.ms += 25_000;
+		callbacks.get("0xsoc-poll-gap")?.();
+		await settle();
+		expect(lines).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xsoc-poll-gap",
+					reason: "game_poll_gap",
+				}),
+			]),
+		);
+
+		// Even if 1H arrives and books reconnect, neither can re-arm or enter.
+		qualityByCondition.set("0xsoc-bad-book", {});
+		required(candidates[0]?.state).period = "1H";
+		required(candidates[1]?.state).period = "1H";
+		clock.ms += 5_000;
+		callbacks.get("0xsoc-bad-book")?.();
+		callbacks.get("0xsoc-poll-gap")?.();
+		await settle();
+		expect(started).toEqual([]);
+		await lane.stop();
 	});
 });
