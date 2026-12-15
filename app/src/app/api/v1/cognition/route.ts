@@ -30,12 +30,14 @@ import {
 	type CognitionDomainPointer,
 	type CognitionSkillPointer,
 } from "@cogni/node-contracts";
+import { rankScore } from "@cogni/work-items";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
+import { EVENT_NAMES, logEvent } from "@/shared/observability";
 import {
 	isCognitionEntry,
 	type OrientationEntry,
@@ -43,6 +45,16 @@ import {
 	resolveOrientation,
 	SESSION_BOOTSTRAP_INVARIANTS,
 } from "./_bundle";
+import {
+	OPEN_WORK_ITEM_STATUSES,
+	parseRoadmapPhases,
+	parseTopStrategyRows,
+	type QueueItemSummary,
+	renderPolyFoundationalSnapshot,
+	SNAPSHOT_READ_BUDGET_MS,
+	type SnapshotSlice,
+	type StrategyRowSummary,
+} from "./_snapshot";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -63,6 +75,42 @@ function publicOrigin(request: Request): string {
 	const proto =
 		request.headers.get("x-forwarded-proto") ?? url.protocol.replace(":", "");
 	return `${proto}://${host}`;
+}
+
+function safeErrorReason(error: unknown): string {
+	if (error instanceof Error && error.name) {
+		return error.name.slice(0, 64);
+	}
+	return "read_failed";
+}
+
+/**
+ * Bound a supplemental cognition read to `deadlineMs` so slow hub or DB
+ * backends degrade explicitly to `unavailable` without tripping the loader timeout.
+ */
+async function readBoundedSlice<T>(
+	run: () => Promise<SnapshotSlice<T>>,
+	deadlineMs: number,
+	onTimeout?: () => void,
+): Promise<SnapshotSlice<T>> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const work = run().catch(
+		(error): SnapshotSlice<T> => ({
+			status: "unavailable",
+			reason: safeErrorReason(error),
+		}),
+	);
+	const timeout = new Promise<SnapshotSlice<T>>((resolve) => {
+		timer = setTimeout(() => {
+			onTimeout?.();
+			resolve({ status: "unavailable", reason: "timeout" });
+		}, deadlineMs);
+	});
+	try {
+		return await Promise.race([work, timeout]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
 }
 
 export const GET = wrapRouteHandlerWithLogging(
@@ -125,17 +173,99 @@ export const GET = wrapRouteHandlerWithLogging(
 			}
 		}
 
+		const queueAbort = new AbortController();
+
 		// Direct lookup, not scan-dependent: the scan above is capped at
 		// PER_DOMAIN_LIMIT rows per domain and misses older entries (bug.5280).
-		const orientation: OrientationEntry | null = port
-			? await resolveOrientation(port, exactOrientationId, orientationId)
-			: null;
+		// Supplemental Poly context reads run concurrently within a single bounded
+		// budget (inside session-cognition.sh's 4 s fetch timeout).
+		const [
+			orientation,
+			goals,
+			strategySlice,
+			goalProgressSlice,
+			roadmapSlice,
+			queueSlice,
+		] = await Promise.all([
+			port
+				? resolveOrientation(port, exactOrientationId, orientationId)
+				: Promise.resolve<OrientationEntry | null>(null),
+			resolveGoals(port),
+			readBoundedSlice<readonly StrategyRowSummary[]>(async () => {
+				if (!port) return { status: "unavailable", reason: "hub_unconfigured" };
+				const entry = await port.getKnowledge("poly-strategy-index");
+				if (!entry?.content) {
+					return { status: "unavailable", reason: "strategy_index_missing" };
+				}
+				const rows = parseTopStrategyRows(entry.content, 3);
+				return rows.length > 0
+					? { status: "ok", data: rows }
+					: { status: "unavailable", reason: "strategy_table_unparseable" };
+			}, SNAPSHOT_READ_BUDGET_MS),
+			readBoundedSlice(async () => {
+				if (!container.goalProgress) {
+					return { status: "unavailable", reason: "goal_progress_unconfigured" };
+				}
+				const progress = await container.goalProgress();
+				return { status: "ok", data: progress };
+			}, SNAPSHOT_READ_BUDGET_MS),
+			readBoundedSlice<readonly string[]>(async () => {
+				if (!port) return { status: "unavailable", reason: "hub_unconfigured" };
+				const entry = await port.getKnowledge("poly-profitability-roadmap");
+				if (!entry?.content) {
+					return { status: "unavailable", reason: "roadmap_missing" };
+				}
+				const phases = parseRoadmapPhases(entry.content, 4);
+				return phases.length > 0
+					? { status: "ok", data: phases }
+					: { status: "unavailable", reason: "roadmap_phases_missing" };
+			}, SNAPSHOT_READ_BUDGET_MS),
+			readBoundedSlice<readonly QueueItemSummary[]>(
+				async () => {
+					const workStore = container.doltgresWorkItems;
+					if (!workStore?.listSummaries) {
+						return { status: "unavailable", reason: "work_store_unconfigured" };
+					}
+					const page = await workStore.listSummaries(
+						{
+							statuses: [...OPEN_WORK_ITEM_STATUSES],
+							sortBy: "rankScore",
+							sortDirection: "desc",
+							limit: 8,
+						},
+						{ signal: queueAbort.signal },
+					);
+					return {
+						status: "ok",
+						data: page.items.map((item) => ({
+							id: item.id,
+							status: item.status,
+							rankScore: item.scores ? (rankScore(item.scores) ?? null) : null,
+							title: item.title,
+						})),
+					};
+				},
+				SNAPSHOT_READ_BUDGET_MS,
+				() => queueAbort.abort(),
+			),
+		]);
 
-		// Approved goals: one direct read, never the domain scan. A failure is
-		// rendered visibly in the bundle and logged, never silently omitted.
-		const goals = await resolveGoals(port);
 		if (goals.status === "unavailable") {
 			ctx.log.warn({ reason: goals.reason }, "cognition.goals_unavailable");
+		}
+		for (const [slice, result] of [
+			["strategy", strategySlice],
+			["goalProgress", goalProgressSlice],
+			["roadmap", roadmapSlice],
+			["queue", queueSlice],
+		] as const) {
+			if (result.status === "unavailable") {
+				logEvent(ctx.log, EVENT_NAMES.COGNITION_SNAPSHOT_DEGRADED, {
+					reqId: ctx.reqId,
+					slice,
+					reason: result.reason,
+				});
+			}
 		}
 
 		const toolingInvariants = [...SESSION_BOOTSTRAP_INVARIANTS];
@@ -144,7 +274,7 @@ export const GET = wrapRouteHandlerWithLogging(
 			`and your open contribution branch via GET ${origin}/api/v1/knowledge/contributions/{id}/diff. ` +
 			"Refine in place over writing new (REFINE_OVER_EXTEND).";
 
-		const markdown = renderBundleMarkdown({
+		const baseMarkdown = renderBundleMarkdown({
 			node,
 			name,
 			mission,
@@ -157,6 +287,13 @@ export const GET = wrapRouteHandlerWithLogging(
 			orientation,
 			goals,
 		});
+		const snapshot = renderPolyFoundationalSnapshot({
+			strategy: strategySlice,
+			goalProgress: goalProgressSlice,
+			roadmapPhases: roadmapSlice,
+			queue: queueSlice,
+		});
+		const markdown = `${baseMarkdown.trimEnd()}\n\n${snapshot.markdown}`;
 
 		ctx.log.info(
 			{
@@ -167,6 +304,12 @@ export const GET = wrapRouteHandlerWithLogging(
 				orientation: orientation?.id ?? null,
 				goalsStatus: goals.status,
 				goals: goals.status === "ok" ? goals.goals.map((g) => g.id) : [],
+				strategyStatus: strategySlice.status,
+				goalProgressStatus: goalProgressSlice.status,
+				roadmapStatus: roadmapSlice.status,
+				queueStatus: queueSlice.status,
+				snapshotBytes: snapshot.bytes,
+				snapshotTruncated: snapshot.truncated,
 				hub: Boolean(port),
 			},
 			"cognition.bundle_success",
