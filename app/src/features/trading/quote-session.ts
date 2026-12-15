@@ -106,10 +106,8 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
-
-import { timedLedgerOp } from "./ledger-timing";
-
 import type { DecisionRowWriter } from "./decision-batch-writer";
+import { timedLedgerOp } from "./ledger-timing";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
@@ -507,12 +505,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function writeDecisionRow(
 		row: Pick<DecisionBatchRow, "decision" | "input_snapshot">,
 	): Promise<void> {
-		return ledgerOp(row.decision === null ? "write_snapshot" : "record_decision", () =>
-			deps.decisionWriter.write({
-				tenant: deps.tenant,
-				mode: deps.executionMode,
-				...row,
-			}),
+		return ledgerOp(
+			row.decision === null ? "write_snapshot" : "record_decision",
+			() =>
+				deps.decisionWriter.write({
+					tenant: deps.tenant,
+					mode: deps.executionMode,
+					...row,
+				}),
 		);
 	}
 	const refreshMs =

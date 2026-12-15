@@ -9,6 +9,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import { and, eq } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { describe, expect, it, vi } from "vitest";
@@ -18,7 +19,6 @@ import {
 	AlreadyRestingError,
 	type InsertPendingInput,
 } from "@/features/trading/order-ledger.types";
-import { and, eq } from "drizzle-orm";
 import {
 	billingAccounts,
 	polyAlgorithmInputSnapshots,
@@ -233,7 +233,12 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 
 	it("an error row with no order id is reserved but never resting (story.5039)", async () => {
 		const h = await harness();
-		await h.seed({ status: "error", ageMinutes: 1, token: "303", orderId: null });
+		await h.seed({
+			status: "error",
+			ageMinutes: 1,
+			token: "303",
+			orderId: null,
+		});
 		const token303 = {
 			target_id: h.target,
 			market_id: h.market,
@@ -369,7 +374,9 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 					eq(polyCopyTradeFills.targetId, target),
 				),
 			);
-		expect(rows).toEqual([{ billing: account, mode: "live", status: "pending" }]);
+		expect(rows).toEqual([
+			{ billing: account, mode: "live", status: "pending" },
+		]);
 	});
 
 	it("writes one account's snapshot and decision rows in one statement, idempotent on the snapshot, and refuses a colliding snapshot", async () => {
@@ -393,9 +400,24 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			lineage: lineage(`session-1:${n}`),
 		});
 		await ledger.writeDecisionBatch([
-			{ tenant, mode: "live", decision: decision(1), input_snapshot: snapshot({ n: 1 }) },
-			{ tenant, mode: "live", decision: decision(2), input_snapshot: snapshot({ n: 1 }) },
-			{ tenant, mode: "live", decision: null, input_snapshot: snapshot({ n: 1 }) },
+			{
+				tenant,
+				mode: "live",
+				decision: decision(1),
+				input_snapshot: snapshot({ n: 1 }),
+			},
+			{
+				tenant,
+				mode: "live",
+				decision: decision(2),
+				input_snapshot: snapshot({ n: 1 }),
+			},
+			{
+				tenant,
+				mode: "live",
+				decision: null,
+				input_snapshot: snapshot({ n: 1 }),
+			},
 		]);
 		const written = await db
 			.select({
@@ -407,7 +429,11 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			.where(eq(polyCopyTradeDecisions.billingAccountId, account));
 		expect(written).toHaveLength(2);
 		for (const row of written) {
-			expect(row).toEqual({ billing: account, mode: "live", snapshot: hash("c") });
+			expect(row).toEqual({
+				billing: account,
+				mode: "live",
+				snapshot: hash("c"),
+			});
 		}
 		const snapshots = await db
 			.select({ id: polyAlgorithmInputSnapshots.inputSnapshotId })
@@ -416,12 +442,22 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 		expect(snapshots).toHaveLength(1);
 		// Same id, same content: a no-op snapshot, one more decision row.
 		await ledger.writeDecisionBatch([
-			{ tenant, mode: "live", decision: decision(3), input_snapshot: snapshot({ n: 1 }) },
+			{
+				tenant,
+				mode: "live",
+				decision: decision(3),
+				input_snapshot: snapshot({ n: 1 }),
+			},
 		]);
 		// Same id, other content: nothing of the batch is written.
 		await expect(
 			ledger.writeDecisionBatch([
-				{ tenant, mode: "live", decision: decision(4), input_snapshot: snapshot({ n: 2 }) },
+				{
+					tenant,
+					mode: "live",
+					decision: decision(4),
+					input_snapshot: snapshot({ n: 2 }),
+				},
 			]),
 		).rejects.toThrow("algorithm_input_snapshot_collision");
 		const after = await db

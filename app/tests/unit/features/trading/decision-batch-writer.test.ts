@@ -32,7 +32,10 @@ const silent = {
 
 function row(billing: string, n: number): DecisionBatchRow {
 	return {
-		tenant: { billing_account_id: billing, created_by_user_id: `user-${billing}` },
+		tenant: {
+			billing_account_id: billing,
+			created_by_user_id: `user-${billing}`,
+		},
 		mode: "live",
 		decision: {
 			target_id: "7e0c3c2e-6a43-5f51-9d3a-0b8f3c1d2e4f",
@@ -196,7 +199,8 @@ describe("decision batch writer", () => {
 			...timers,
 		});
 		const writes: Promise<void>[] = [];
-		for (let n = 0; n < 200; n += 1) writes.push(writer.write(row("acct-a", n)));
+		for (let n = 0; n < 200; n += 1)
+			writes.push(writer.write(row("acct-a", n)));
 		timers.fire();
 		await Promise.all(writes);
 		expect(statements).toBe(4);
@@ -212,7 +216,9 @@ const LINEAGE = {
 	correlation_id: "session-1:1",
 };
 
-function pendingInput(overrides: Partial<QuotePendingInput> = {}): QuotePendingInput {
+function pendingInput(
+	overrides: Partial<QuotePendingInput> = {},
+): QuotePendingInput {
 	return {
 		billing_account_id: "acct-a",
 		created_by_user_id: "user-a",
@@ -292,7 +298,10 @@ describe("quote family ledger writes on the trading pool", () => {
 				...input,
 				intent: {
 					...input.intent,
-					attributes: { ...input.intent.attributes, algorithm_id: "poly.position-gap" },
+					attributes: {
+						...input.intent.attributes,
+						algorithm_id: "poly.position-gap",
+					},
 				},
 			}),
 		).rejects.toThrow("quote_pending_family_only");
@@ -301,9 +310,9 @@ describe("quote family ledger writes on the trading pool", () => {
 
 	it("the (token, level) backstop still raises AlreadyRestingError", async () => {
 		const hot = insertCapture({ cause: { code: "23505" } });
-		await expect(ledgerOn(hot.db).insertQuotePending(pendingInput())).rejects.toBeInstanceOf(
-			AlreadyRestingError,
-		);
+		await expect(
+			ledgerOn(hot.db).insertQuotePending(pendingInput()),
+		).rejects.toBeInstanceOf(AlreadyRestingError);
 	});
 
 	it("a decision batch of mixed tenants is refused before any statement", async () => {
@@ -318,7 +327,10 @@ describe("quote family ledger writes on the trading pool", () => {
 			ledgerOn(hot).writeDecisionBatch([row("acct-a", 1), row("acct-b", 1)]),
 		).rejects.toThrow("decision_batch_mixed_tenants");
 		expect(statements).toBe(0);
-		await ledgerOn(hot).writeDecisionBatch([row("acct-a", 1), row("acct-a", 2)]);
+		await ledgerOn(hot).writeDecisionBatch([
+			row("acct-a", 1),
+			row("acct-a", 2),
+		]);
 		expect(statements).toBe(1);
 	});
 

@@ -12,11 +12,6 @@
  */
 
 export {
-  BUY_COLLATERAL_RESERVE_BPS,
-  requiredBuyCollateralAtomic,
-  USDC_ATOMIC_SCALE,
-} from "./collateral";
-export {
   CLOB_EXECUTOR_METRICS,
   type ClobExecutor,
   type ClobExecutorDeps,
@@ -26,14 +21,26 @@ export {
   createClobExecutor,
 } from "./clob-executor";
 export {
+  BUY_COLLATERAL_RESERVE_BPS,
+  requiredBuyCollateralAtomic,
+  USDC_ATOMIC_SCALE,
+} from "./collateral";
+export {
+  createDecisionBatchWriter,
+  DECISION_BATCH_DEFAULTS,
+  type DecisionBatchWriter,
+  type DecisionBatchWriterDeps,
+  type DecisionRowWriter,
+} from "./decision-batch-writer";
+export {
   finalCancellationObservation,
-  ledgerFinalCancellationUsdc,
   isLedgerPositionClosed,
   isLedgerPositionStatus,
   isLedgerRestingOrder,
   ledgerCountedIntentUsdc,
   ledgerCurrentValue,
   ledgerExecutedUsdc,
+  ledgerFinalCancellationUsdc,
   ledgerHasPositionExposure,
   ledgerRemainingUsdc,
   POSITION_LEDGER_STATUSES,
@@ -47,13 +54,6 @@ export {
   TERMINAL_LEDGER_POSITION_LIFECYCLES,
   tradeHistoryZeroObservation,
 } from "./ledger-lifecycle";
-export {
-  createDecisionBatchWriter,
-  DECISION_BATCH_DEFAULTS,
-  type DecisionBatchWriter,
-  type DecisionBatchWriterDeps,
-  type DecisionRowWriter,
-} from "./decision-batch-writer";
 export {
   type DbTimingMarks,
   type LedgerPool,
@@ -78,10 +78,10 @@ export {
   type LedgerPositionLifecycle,
   type LedgerRow,
   type LedgerStatus,
-  type NonExecutionProof,
   type ListOpenOrPendingOptions,
   type ListRecentOptions,
   type MarketExposureRow,
+  type NonExecutionProof,
   type OpenOrderRow,
   type OrderLedger,
   PositionCapReachedError,
@@ -97,6 +97,20 @@ export {
   type UpdateStatusInput,
   type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
+export {
+  ledgerInsertMsFor,
+  noteLedgerInsertMs,
+  type PlaceStageTimings,
+  type PlaceTimingOutcome,
+  placeTimingFields,
+  startEventLoopLagProbe,
+} from "./place-timing";
+export {
+  type ClassifyPositionActionabilityParams,
+  classifyPositionActionability,
+  type PositionActionability,
+  type PositionActionabilityDataApiPosition,
+} from "./position-actionability";
 export {
   QUOTE_SESSION_DEFAULTS,
   type QuoteCancelDirective,
@@ -114,17 +128,3 @@ export {
   startQuoteSession,
   withSessionFills,
 } from "./quote-session";
-export {
-  type ClassifyPositionActionabilityParams,
-  classifyPositionActionability,
-  type PositionActionability,
-  type PositionActionabilityDataApiPosition,
-} from "./position-actionability";
-export {
-  ledgerInsertMsFor,
-  noteLedgerInsertMs,
-  type PlaceStageTimings,
-  type PlaceTimingOutcome,
-  placeTimingFields,
-  startEventLoopLagProbe,
-} from "./place-timing";

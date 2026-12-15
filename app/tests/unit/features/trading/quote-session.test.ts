@@ -1260,7 +1260,10 @@ describe("quote session", () => {
 			});
 			const h = harness({
 				decide: () =>
-					decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
 			});
 			// Hold every flush until released.
 			const write = h.decisionWriter.write;
@@ -1295,7 +1298,9 @@ describe("quote session", () => {
 			expect(h.sequence).toEqual(["row", "insert", "snapshot", "insert"]);
 			expect(h.batchRows[1]).toMatchObject({
 				decision: null,
-				input_snapshot: expect.objectContaining({ input_snapshot_id: SNAPSHOT }),
+				input_snapshot: expect.objectContaining({
+					input_snapshot_id: SNAPSHOT,
+				}),
 			});
 		});
 
@@ -2316,7 +2321,10 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		});
 		await h.session.idle();
 		// The orphan is cancelled while the first read is still open.
-		expect(h.log).toEqual(["cancel:ord-old", "marked_canceled:quote_session_stopped"]);
+		expect(h.log).toEqual([
+			"cancel:ord-old",
+			"marked_canceled:quote_session_stopped",
+		]);
 		expect(h.inputs).toHaveLength(0);
 		h.tick(9_000);
 		reads[0]?.resolve();
