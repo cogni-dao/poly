@@ -1416,6 +1416,74 @@ describe("leader maker control runtime", () => {
 		vi.useRealTimers();
 	});
 
+	it("writes STOPPED observation once per confirmed revision and emits zero idle 5s DB heartbeats (bug.5147)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		let desiredEnabled = false;
+		let revision = 1;
+		const observations: Array<{ revision: number; status: string }> = [];
+		const listMakerControls = vi.fn(async () => [
+			{
+				billingAccountId: "acct",
+				environment: "production",
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled,
+				revision,
+				config: VALID_POLICY,
+				riskStart: new Date(0),
+				updatedAt: new Date(),
+			},
+		]);
+		const listMakerRecoveryPage = vi.fn(async () => []);
+		const setObservation = vi.fn(
+			async (
+				_key: unknown,
+				obs: { observedRevision: number; stopStatus: string },
+			) => {
+				observations.push({
+					revision: obs.observedRevision,
+					status: obs.stopStatus,
+				});
+			},
+		);
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: { listMakerControls, setObservation },
+			ledger: { listMakerRecoveryPage } as never,
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(observations.at(-1)).toEqual({ revision: 1, status: "STOPPED" });
+		const writesAtRev1 = setObservation.mock.calls.length;
+		const scansAtRev1 = listMakerRecoveryPage.mock.calls.length;
+
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(setObservation).toHaveBeenCalledTimes(writesAtRev1);
+		expect(listMakerRecoveryPage).toHaveBeenCalledTimes(scansAtRev1);
+
+		revision = 2;
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(observations.at(-1)).toEqual({ revision: 2, status: "STOPPED" });
+		const writesAtRev2 = setObservation.mock.calls.length;
+		const scansAtRev2 = listMakerRecoveryPage.mock.calls.length;
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(setObservation).toHaveBeenCalledTimes(writesAtRev2);
+		expect(listMakerRecoveryPage).toHaveBeenCalledTimes(scansAtRev2);
+		desiredEnabled = false;
+		await runtime.stop();
+		vi.useRealTimers();
+	});
+
 	it("expires a hung control read and never overlaps it", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(
@@ -1930,6 +1998,12 @@ describe("maker observation availability", () => {
 							? 60_000
 							: -1_000),
 			);
+			const stopStatus =
+				reason === "unconfirmed"
+					? "UNCONFIRMED"
+					: reason === "stale"
+						? "STOPPING"
+						: "STOPPED";
 			const row = {
 				environment: "candidate-a",
 				algorithm_id: "poly.market-maker.two-sided",
@@ -1940,7 +2014,7 @@ describe("maker observation availability", () => {
 				observed_revision: reason === "revision_mismatch" ? 3 : 4,
 				leader_epoch: reason === "missing" ? null : 7,
 				build_sha: "sha",
-				stop_status: reason === "unconfirmed" ? "UNCONFIRMED" : "STOPPED",
+				stop_status: stopStatus,
 				observed_at: observedAt,
 			};
 			const result = await algorithmInventoryHandler(
@@ -1969,11 +2043,55 @@ describe("maker observation availability", () => {
 				buildSha: "sha",
 				status: row.stop_status,
 				observedAt: observedAt.toISOString(),
-				freshUntil: new Date(observedAt.getTime() + 10_000).toISOString(),
+				freshUntil:
+					stopStatus === "STOPPED" && reason === null
+						? null
+						: new Date(observedAt.getTime() + 10_000).toISOString(),
 				availabilityReason: reason,
 			});
 		},
 	);
+
+	it("keeps confirmed STOPPED valid indefinitely past 10s without freshUntil expiry (bug.5147)", async () => {
+		const { algorithmInventoryHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const observedAt = new Date(Date.now() - 3_600_000);
+		const row = {
+			environment: "candidate-a",
+			algorithm_id: "poly.market-maker.two-sided",
+			desired_enabled: 0,
+			revision: 4,
+			config: VALID_POLICY,
+			risk_start: new Date(0),
+			observed_revision: 4,
+			leader_epoch: 7,
+			build_sha: "sha",
+			stop_status: "STOPPED",
+			observed_at: observedAt,
+		};
+		const result = await algorithmInventoryHandler(
+			{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
+			"candidate-a",
+		)(
+			{
+				execute: vi.fn().mockResolvedValueOnce([row]).mockResolvedValueOnce([]),
+			} as never,
+			{},
+			"acct",
+		);
+		const maker = result.algorithms[0];
+		expect(maker?.stopStatus).toBe("confirmed");
+		expect(maker?.observation).toEqual({
+			observedRevision: 4,
+			leaderEpoch: 7,
+			buildSha: "sha",
+			status: "STOPPED",
+			observedAt: observedAt.toISOString(),
+			freshUntil: null,
+			availabilityReason: null,
+		});
+	});
 });
 
 describe("orphan 27a13983 recovery and boot failure handling", () => {

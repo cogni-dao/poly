@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
+  polyMarketOutcomes,
   polyTraderCurrentPositions,
   polyTraderFills,
   polyTraderIngestionCursors,
@@ -265,6 +266,170 @@ describe("native economic observation persistence", () => {
       await db
         .delete(polyWalletConnections)
         .where(eq(polyWalletConnections.billingAccountId, account));
+      await db.delete(billingAccounts).where(eq(billingAccounts.id, account));
+      await db.delete(users).where(eq(users.id, userId));
+    }
+  });
+
+  it("recovers zero-redeem resolved losers via poly_market_outcomes consensus and full SELL exits without settlements (bug.5147)", async () => {
+    const db = getSeedDb();
+    const suffix = randomUUID();
+    const userId = `loser-exit-user-${suffix}`;
+    const account = `loser-exit-account-${suffix}`;
+    const address = `0x${suffix.replaceAll("-", "").padStart(40, "0")}`;
+    const loserCond = `0x${`a${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
+    const exitCond = `0x${`b${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
+    const loserTok = "71001";
+    const exitTok = "72001";
+    const now = new Date("2026-10-16T12:00:00Z");
+
+    await db.insert(users).values({ id: userId, name: "loser/exit recovery test" });
+    await db.insert(billingAccounts).values({ id: account, ownerUserId: userId, balanceCredits: 0n });
+    await db.insert(polyWalletConnections).values({
+      billingAccountId: account,
+      createdByUserId: userId,
+      address,
+      funderAddress: address,
+      privyWalletId: suffix,
+      clobApiKeyCiphertext: Buffer.from("test"),
+      encryptionKeyId: "test",
+      custodialConsentAcceptedAt: new Date(),
+      custodialConsentActorKind: "user",
+      custodialConsentActorId: userId,
+    });
+    const [wallet] = await db
+      .insert(polyTraderWallets)
+      .values({ walletAddress: address, kind: "cogni_wallet", label: suffix })
+      .returning();
+    if (!wallet) throw new Error("wallet seed failed");
+
+    try {
+      await db.insert(polyTraderIngestionCursors).values([
+        { traderWalletId: wallet.id, source: "data-api-trades", lastSeenAt: now, lastSuccessAt: now, status: "ok" },
+        { traderWalletId: wallet.id, source: "data-api-positions", lastSuccessAt: now, status: "ok" },
+      ]);
+      await db.insert(polyMarketOutcomes).values([
+        {
+          conditionId: loserCond,
+          tokenId: loserTok,
+          outcome: "loser",
+          payout: null,
+          resolvedAt: new Date("2026-10-15T20:00:00Z"),
+          updatedAt: new Date("2026-10-15T20:05:00Z"),
+        },
+        {
+          conditionId: exitCond,
+          tokenId: exitTok,
+          outcome: "winner",
+          payout: "1",
+          resolvedAt: new Date("2026-10-15T20:00:00Z"),
+          updatedAt: new Date("2026-10-15T20:05:00Z"),
+        },
+      ]);
+      await db.insert(polyCopyTradeFills).values([
+        {
+          billingAccountId: account,
+          createdByUserId: userId,
+          targetId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          fillId: `loser-${suffix}`,
+          clientOrderId: `loser-${suffix}`,
+          marketId: `prediction-market:polymarket:${loserCond}`,
+          observedAt: new Date("2026-10-15T10:00:00Z"),
+          status: "filled",
+          mode: "live",
+          attributes: { condition_id: loserCond, token_id: loserTok, size_usdc: "25" },
+        },
+        {
+          billingAccountId: account,
+          createdByUserId: userId,
+          targetId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          fillId: `exit-${suffix}`,
+          clientOrderId: `exit-${suffix}`,
+          marketId: `prediction-market:polymarket:${exitCond}`,
+          observedAt: new Date("2026-10-15T11:00:00Z"),
+          status: "filled",
+          mode: "live",
+          attributes: { condition_id: exitCond, token_id: exitTok, size_usdc: "10" },
+        },
+      ]);
+
+      const readSettlement = vi.fn();
+      const client = {
+        listUserPositionsV2Raw: vi.fn(async (_w: string, opts: { conditions?: string[] }) => ({
+          requestCount: 1,
+          positions: opts.conditions?.[0] === loserCond
+            ? [
+                {
+                  condition_id: loserCond,
+                  token_id: loserTok,
+                  current_price: 0,
+                  total_size: 25,
+                  current_size: 0,
+                  first_entry_at: Math.floor(Date.parse("2026-10-15T10:00:00Z") / 1000),
+                  last_event_at: Math.floor(Date.parse("2026-10-15T20:00:00Z") / 1000),
+                },
+              ]
+            : [
+                {
+                  condition_id: exitCond,
+                  token_id: exitTok,
+                  current_price: 1,
+                  total_size: 20,
+                  current_size: 0,
+                  first_entry_at: Math.floor(Date.parse("2026-10-15T11:00:00Z") / 1000),
+                  last_event_at: Math.floor(Date.parse("2026-10-15T12:00:00Z") / 1000),
+                },
+              ],
+        })),
+        listConditionActivityV2: vi.fn(async (_w: string, opts: { conditionId: string }) => ({
+          requestCount: 1,
+          activity: opts.conditionId === loserCond
+            ? [{ type: "TRADE", id: `buy-l-${suffix}`, token_id: loserTok, side: "BUY", size: 25, usdc_size: 10 }]
+            : [
+                { type: "TRADE", id: `buy-e-${suffix}`, token_id: exitTok, side: "BUY", size: 20, usdc_size: 8 },
+                { type: "TRADE", id: `sell-e-${suffix}`, token_id: exitTok, side: "SELL", size: 20, usdc_size: 11.5 },
+              ],
+        })),
+      } as unknown as PolymarketDataApiClient;
+
+      const recoverInput = {
+        db,
+        client,
+        readSettlement,
+        logger: { info: vi.fn() } as unknown as LoggerPort,
+        now,
+      };
+      // Recover first (loser, $25 materiality) then second (full exit, $10 materiality)
+      await recoverEconomicObservations(recoverInput);
+      await recoverEconomicObservations(recoverInput);
+      expect(readSettlement).not.toHaveBeenCalled();
+
+      const projection = await readEconomicPositionProjection({
+        db,
+        billingAccountId: account,
+        walletAddress: address,
+        connectionKind: "privy_live",
+        capturedAt: new Date(now.getTime() + 1000),
+        interval: "1W",
+      });
+      expect(projection.closedPositions.find((p) => p.asset === loserTok)).toMatchObject({
+        status: "closed",
+        pnlUsd: -10,
+        economicProof: expect.objectContaining({ coverage: "complete", lifetimePnlUsdc: -10 }),
+      });
+      const soldExit = projection.closedPositions.find((p) => p.asset === exitTok);
+      expect(soldExit).toMatchObject({
+        status: "closed",
+        pnlUsd: 3.5,
+        economicProof: expect.objectContaining({ coverage: "complete", lifetimePnlUsdc: 3.5 }),
+      });
+      expect(soldExit?.lifecycleState).not.toBe("winner");
+    } finally {
+      await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, loserCond));
+      await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, exitCond));
+      await db.delete(polyCopyTradeFills).where(eq(polyCopyTradeFills.billingAccountId, account));
+      await db.delete(polyTraderWallets).where(eq(polyTraderWallets.id, wallet.id));
+      await db.delete(polyWalletConnections).where(eq(polyWalletConnections.billingAccountId, account));
       await db.delete(billingAccounts).where(eq(billingAccounts.id, account));
       await db.delete(users).where(eq(users.id, userId));
     }

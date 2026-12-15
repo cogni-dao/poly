@@ -134,7 +134,36 @@ describe("deriveAlgorithmState", () => {
 			).badgeLabel,
 		).toBe("UNCONFIRMED");
 
-		// Client-side freshUntil expiry also degrades to UNCONFIRMED.
+		expect(
+			deriveAlgorithmState(
+				{
+					...base,
+					desiredEnabled: false,
+					stopStatus: "confirmed",
+					observation: {
+						...observation,
+						status: "STOPPED",
+						freshUntil: null,
+					},
+				},
+				Date.parse("2026-12-15T06:00:00.000Z"),
+			).badgeLabel,
+		).toBe("STOPPED");
+
+		// Even if an older server payload included freshUntil on confirmed STOPPED, UI stays STOPPED.
+		expect(
+			deriveAlgorithmState(
+				{
+					...base,
+					desiredEnabled: false,
+					stopStatus: "confirmed",
+					observation: { ...observation, status: "STOPPED" },
+				},
+				Date.parse("2026-12-15T06:00:00.000Z"),
+			).badgeLabel,
+		).toBe("STOPPED");
+
+		// Client-side freshUntil expiry still degrades ENABLED / STOPPING to UNCONFIRMED.
 		expect(
 			deriveAlgorithmState(base, Date.parse("2026-12-15T00:00:10.000Z"))
 				.badgeLabel,
@@ -332,5 +361,158 @@ describe("MakerActivityCard", () => {
 				expect.any(Object),
 			);
 		});
+	});
+
+	it("renders resolved market titles, multi-leg quote detail, skip detail, and keeps Detail/When visible on mobile (bug.5146)", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				return new Response(
+					JSON.stringify({
+						billing_account_id: "acct-1",
+						mode: "live",
+						outcome: "all",
+						target_id: null,
+						since: null,
+						until: null,
+						captured_at: "2026-12-15T00:00:00.000Z",
+						limit: 20,
+						next_cursor: null,
+						truncated: false,
+						freshness: {
+							most_recent_attempt_at: "2026-12-15T00:00:00.000Z",
+							staleness_seconds: 5,
+							status: "fresh",
+						},
+						completeness: {
+							complete: true,
+							truncated: false,
+							attempts_missing_ledger_row: 0,
+							attempts_missing_mark: 0,
+							spine: "poly_copy_trade_decisions",
+						},
+						attempts: [
+							{
+								attempt_id: "a1",
+								decided_at: "2026-12-15T00:00:00.000Z",
+								target_id: "00000000-0000-0000-0000-000000000000",
+								fill_id: "s:decision:1",
+								market_id: `prediction-market:polymarket:0x${"a1".repeat(32)}`,
+								market_title: "Celtics vs Heat",
+								outcome_label: null,
+								mode: "live",
+								algorithm: {
+									availability: "unavailable",
+									reason: "not_captured",
+								},
+								decision: { outcome: "placed", reason: "quoted" },
+								intended: {
+									side: "BUY",
+									token_id: null,
+									limit_price: null,
+									size_usdc: 9.8,
+									position_branch: null,
+									target_position_usdc: null,
+									detail: "2 quotes @ 99c",
+									cancel_count: 1,
+									quotes: [
+										{
+											token_id: "y",
+											outcome: "Yes",
+											side: "BUY",
+											limit_price: 0.48,
+											shares: 10,
+											size_usdc: 4.8,
+										},
+										{
+											token_id: "n",
+											outcome: "No",
+											side: "BUY",
+											limit_price: 0.5,
+											shares: 10,
+											size_usdc: 5,
+										},
+									],
+								},
+								executed: {
+									availability: "observed",
+									status: "filled",
+									fill_count: 2,
+									order_id: null,
+									observed_at: "2026-12-15T00:00:01.000Z",
+									position_lifecycle: "open",
+									price: null,
+									shares: 20,
+									fees_usdc: 0,
+									filled_size_usdc: 9.8,
+									fill_accounting: null,
+									terminal_reason: null,
+									synced_at: null,
+								},
+								mark: {
+									availability: "unavailable",
+									reason: "no_token_id_on_attempt",
+								},
+								outcome_resolution: {
+									availability: "unavailable",
+									reason: "no_token_id_on_attempt",
+								},
+							},
+							{
+								attempt_id: "a2",
+								decided_at: "2026-12-15T00:00:00.000Z",
+								target_id: "00000000-0000-0000-0000-000000000000",
+								fill_id: "s:decision:0",
+								market_id: `prediction-market:polymarket:0x${"b2".repeat(32)}`,
+								market_title: "Lakers vs Nuggets",
+								outcome_label: null,
+								mode: "live",
+								algorithm: {
+									availability: "unavailable",
+									reason: "not_captured",
+								},
+								decision: { outcome: "skipped", reason: "spread_too_wide" },
+								intended: {
+									side: null,
+									token_id: null,
+									limit_price: null,
+									size_usdc: null,
+									position_branch: null,
+									target_position_usdc: null,
+									detail: "spread 18c > 10c",
+								},
+								executed: {
+									availability: "no_order_placed",
+									reason: "decision_skipped",
+								},
+								mark: {
+									availability: "unavailable",
+									reason: "no_token_id_on_attempt",
+								},
+								outcome_resolution: {
+									availability: "unavailable",
+									reason: "no_token_id_on_attempt",
+								},
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}),
+		);
+
+		renderWithQuery(<MakerActivityCard />);
+
+		expect(await screen.findByText("Celtics vs Heat")).toBeInTheDocument();
+		expect(screen.getByText("Lakers vs Nuggets")).toBeInTheDocument();
+		expect(screen.getByText(/Yes @0\.480.*No @0\.500/)).toBeInTheDocument();
+		expect(screen.getByText(/spread 18c > 10c/)).toBeInTheDocument();
+		expect(screen.queryByText("—")).not.toBeInTheDocument();
+		expect(
+			screen.getByRole("columnheader", { name: "Detail" }).className,
+		).not.toContain("hidden");
+		expect(
+			screen.getByRole("columnheader", { name: "When" }).className,
+		).not.toContain("hidden");
 	});
 });

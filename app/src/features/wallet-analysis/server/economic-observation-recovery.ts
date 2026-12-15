@@ -337,6 +337,8 @@ export function buildEconomicObservations(input: {
   fetchedAt: Date;
   windowStart: Date;
   settlements: readonly EconomicSettlementProof[];
+  /** Corroborated saved outcomes from poly_market_outcomes for zero-redeem resolution checks. */
+  resolvedOutcomes?: ReadonlyMap<string, "winner" | "loser">;
 }): EconomicObservationV1[] {
   const ids = new Map<string, PolymarketActivityV2>();
   const source: PolymarketActivityV2[] = [];
@@ -395,11 +397,27 @@ export function buildEconomicObservations(input: {
       position?.first_entry_at != null &&
       position?.first_entry_at * 1000 >= input.windowStart.getTime();
     const quantityMatches = bought === atoms(position?.total_size ?? 0) && bought >= sold;
+    const noSettlements =
+      redemptions.length === 0 &&
+      input.settlements.length === 0 &&
+      payout === 0n;
+    const fullSellExit =
+      noSettlements &&
+      bought > 0n &&
+      bought === sold &&
+      (position?.current_size ?? 0) === 0;
+    const resolvedLoser =
+      noSettlements &&
+      bought > sold &&
+      position?.current_price === 0 &&
+      input.resolvedOutcomes?.get(tokenId) === "loser";
     const terminalCorroborated =
-      winners.length === 1 &&
-      payout > 0n &&
-      input.settlements.length === 1 &&
-      (isWinner ? proved === payout && proved === bought - sold : position?.current_price === 0);
+      fullSellExit ||
+      resolvedLoser ||
+      (winners.length === 1 &&
+        payout > 0n &&
+        input.settlements.length === 1 &&
+        (isWinner ? proved === payout && proved === bought - sold : position?.current_price === 0));
     const reasons = [
       ...(membershipConflict ? ["native_token_membership_incomplete"] : []),
       ...(unidentifiedTrade ? ["native_token_identity_missing"] : []),
@@ -567,6 +585,49 @@ export async function recoverEconomicObservations(input: {
       if (proof) settlements.push(proof);
     }
   }
+  let resolvedOutcomes: Map<string, "winner" | "loser"> | undefined;
+  if (redeems.length === 0) {
+    const outcomeRows = rows<{
+      token_id: string;
+      terminal_outcome: string | null;
+      terminal_variants: number | string;
+      payout_variants: number | string;
+      payout_consistent: boolean | null;
+      resolved_at: Date | string | null;
+    }>(
+      await input.db.execute(sql`
+        SELECT
+          o.token_id,
+          max(o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS terminal_outcome,
+          count(DISTINCT o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS terminal_variants,
+          count(DISTINCT CASE
+            WHEN o.outcome = 'loser' THEN COALESCE(o.payout, 0)
+            WHEN o.outcome = 'winner' THEN o.payout
+          END) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS payout_variants,
+          bool_and(
+            (o.outcome = 'loser' AND COALESCE(o.payout, 0) = 0) OR
+            (o.outcome = 'winner' AND o.payout = 1)
+          ) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS payout_consistent,
+          min(o.resolved_at) FILTER (WHERE o.outcome IN ('winner', 'loser') AND o.resolved_at IS NOT NULL) AS resolved_at
+        FROM poly_market_outcomes o
+        WHERE lower(o.condition_id) = ${candidate.condition_id.toLowerCase()}
+          AND (o.resolved_at IS NULL OR o.resolved_at <= ${input.now.toISOString()}::timestamptz)
+        GROUP BY o.token_id
+      `),
+    );
+    resolvedOutcomes = new Map();
+    for (const outcomeRow of outcomeRows) {
+      if (
+        Number(outcomeRow.terminal_variants) === 1 &&
+        Number(outcomeRow.payout_variants) === 1 &&
+        outcomeRow.payout_consistent === true &&
+        outcomeRow.resolved_at !== null &&
+        (outcomeRow.terminal_outcome === "winner" || outcomeRow.terminal_outcome === "loser")
+      ) {
+        resolvedOutcomes.set(outcomeRow.token_id, outcomeRow.terminal_outcome);
+      }
+    }
+  }
   const observations = buildEconomicObservations({
     walletAddress: candidate.wallet_address,
     conditionId: candidate.condition_id,
@@ -575,6 +636,7 @@ export async function recoverEconomicObservations(input: {
     fetchedAt: input.now,
     windowStart,
     settlements,
+    ...(resolvedOutcomes ? { resolvedOutcomes } : {}),
   });
   input.signal?.throwIfAborted();
   if (observations.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;

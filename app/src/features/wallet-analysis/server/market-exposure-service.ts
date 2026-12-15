@@ -1674,7 +1674,17 @@ function buildOurLegs(
     const basis = authoritative ? economicFact?.remainingBasisUsdc ?? null : position.currentValue === null || position.pnlUsd === null ? null : costBasisFromExecutionPosition(position);
     const value = authoritative ? economicFact?.currentValueUsdc ?? null : position.currentValue;
     const costBasisUsdc = basis ?? 0;
-    const vwap = authoritative ? basis !== null && economicFact?.heldShares && economicFact.heldShares > 0 ? basis / economicFact.heldShares : null : position.entryPrice > 0 ? position.entryPrice : null;
+    const vwap = authoritative
+      ? basis !== null && economicFact?.heldShares && economicFact.heldShares > 0
+        ? basis / economicFact.heldShares
+        : ourPositionStatus === "closed" &&
+            economicFact?.economicsCoverage === "complete" &&
+            position.entryPrice > 0
+          ? position.entryPrice
+          : null
+      : position.entryPrice > 0
+        ? position.entryPrice
+        : null;
     return {
       economicFact,
       valuationUnavailable: value === null,
@@ -2702,8 +2712,18 @@ function costBasisFromExecutionPosition(
   return roundMoney(Math.max(0, position.entryPrice * position.size));
 }
 
+function hasUnavailableExposureBasis(leg: RawLeg): boolean {
+  return (
+    leg.basisUnavailable === true &&
+    !(
+      leg.ourPositionStatus === "closed" &&
+      leg.economicFact?.economicsCoverage === "complete"
+    )
+  );
+}
+
 function weightedVwap(legs: readonly RawLeg[]): number | null {
-  if (legs.some(leg => leg.basisUnavailable)) return null;
+  if (legs.some(hasUnavailableExposureBasis)) return null;
   const withVwap = legs.filter((leg) => leg.vwap !== null && leg.shares > 0);
   const shares = withVwap.reduce((sum, leg) => sum + leg.shares, 0);
   if (shares <= 0) return null;
