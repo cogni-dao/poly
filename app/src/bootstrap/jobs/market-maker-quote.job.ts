@@ -44,6 +44,7 @@ import {
 	marketMakerSlateSize,
 } from "@/features/algorithms/market-maker/runtime";
 import {
+	type DecisionRowWriter,
 	type OrderLedger,
 	type QuoteVenuePort,
 	startQuoteSession,
@@ -84,6 +85,11 @@ export interface MarketMakerQuoteJobDeps {
 	readonly assignment: MarketMakerAssignment;
 	readonly facts: MarketMakerFactsFeed;
 	readonly ledger: OrderLedger;
+	/**
+	 * The process's batched decision-row writer (task.1791071088): one per
+	 * process, shared by every session of every lane.
+	 */
+	readonly decisionWriter: DecisionRowWriter;
 	readonly venue: QuoteVenuePort;
 	/**
 	 * The lane's venue, resolved and checked against the account at lane boot
@@ -134,6 +140,7 @@ export function startMarketMakerQuoteJob(
 		conditionId: assignment.conditionId,
 		tokenIds: assignment.tokens.map((token) => token.tokenId),
 		ledger: deps.ledger,
+		decisionWriter: deps.decisionWriter,
 		venue: deps.venue,
 		executionMode: deps.executionMode,
 		decide: runtime.decide,

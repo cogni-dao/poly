@@ -334,6 +334,7 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 			const tenant = { insertPending: async () => "paper", findOpenForMarket: async () => [], recordDecision: async () => {}, marketExposure: async () => [] };
 			const ledger = {
 				forTenant: () => tenant,
+				insertQuotePending: async () => {},
 				markError: async (input: Record<string, unknown>) => { record = input; },
 				listMakerRecoveryPage: async () => {
 					if (!record) throw new Error("no ledger write");
@@ -346,6 +347,8 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 				sessionId: "s", tenant: { billing_account_id: PAPER_ACCOUNT, created_by_user_id: "user" },
 				targetId: "7e0c3c2e-6a43-5f51-9d3a-0b8f3c1d2e4f", marketId: "prediction-market:polymarket:0xc0ffee",
 				conditionId: "0xc0ffee", tokenIds: ["1", "2"], ledger: ledger as never,
+				decisionWriter: { write: async () => {} },
+				executionMode: "paper",
 				venue: { placeOrder: (intent) => executor.placeIntent(intent, fence), cancelOrder: vi.fn(), getOrder: vi.fn() } as never,
 				decide: async () => ({ status: "ready", reason: "quoted", quoting: true, signature: "s1", orders: [{ tokenId: "1", level: 0, outcome: "YES", limitPrice: 0.5, shares: 4, sizeUsdc: 2 }], cancellations: [], lineage: { algorithm_id: "poly.market-maker.two-sided", algorithm_version_id: `sha256:${"b".repeat(64)}`, config_hash: `sha256:${"c".repeat(64)}`, input_snapshot_id: `sha256:${"a".repeat(64)}`, assignment_id: "assignment-1", correlation_id: "s:1" }, inputSnapshot: { input_snapshot_id: `sha256:${"a".repeat(64)}`, algorithm_id: "poly.market-maker.two-sided", input_contract_version: "market-maker-facts-v1", canonical_input: {}, quality: { validation: "validated" } }, record: { planner_digest: "d".repeat(40) } }) as never,
 				now: () => 1000000, logger: silentLogger() as never,

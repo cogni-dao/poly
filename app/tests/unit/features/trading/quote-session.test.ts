@@ -19,9 +19,11 @@ import { describe, expect, it } from "vitest";
 
 import {
 	AlreadyRestingError,
+	type DecisionBatchRow,
 	type MarketExposureRow,
 	type OpenOrderRow,
 	type OrderLedger,
+	type QuotePendingInput,
 	type TenantOrderLedger,
 } from "@/features/trading/order-ledger.types";
 import {
@@ -155,42 +157,45 @@ function harness(options: {
 	/** `mode_override` of every tenant ledger write, in call order. */
 	const writeModes: string[] = [];
 	const openRows = [...(options.openRows ?? [])];
-	const tenant = {
-		insertPending: async (input: {
-			intent: OrderIntent;
-			mode_override?: string;
-			with_decision?: { reason: string | null; outcome: string };
-		}) => {
-			const row = input.with_decision;
-			writeModes.push(
-				`${row ? "insert+decision" : "insert"}:${input.mode_override ?? "resolve"}`,
-			);
-			if (row) {
-				// DECISION_IN_FIRST_INSERT: one transaction, decision row first.
-				options.hooks?.decision?.();
-				log.push(`decision:${row.reason}:${row.outcome}`);
-				clock += delays.decision;
-				decisionCalls += 1;
-				if (options.decisionFailAt?.includes(decisionCalls)) {
-					log.push("decision_failed");
-					throw new Error("statement timeout");
-				}
+	/** Every pending row and decision-batch entry, with the tenant it carried. */
+	const pendingRows: QuotePendingInput[] = [];
+	const batchRows: DecisionBatchRow[] = [];
+	/** Write order: `row` (decision flush), `snapshot` (snapshot-only flush), `insert`. */
+	const sequence: string[] = [];
+	const insertQuotePending = async (input: QuotePendingInput) => {
+		pendingRows.push(input);
+		sequence.push("insert");
+		writeModes.push(`insert:${input.mode}`);
+		if (options.restingTokens?.has(String(input.intent.attributes?.token_id))) {
+			log.push(`resting:${input.intent.attributes?.token_id}`);
+			throw new AlreadyRestingError("billing-1", TARGET, MARKET);
+		}
+		clock += delays.insert;
+		options.hooks?.insert?.();
+		log.push(
+			`insert:${input.intent.attributes?.token_id}@${input.intent.limit_price}`,
+		);
+	};
+	const decisionWriter = {
+		write: async (row: DecisionBatchRow) => {
+			batchRows.push(row);
+			sequence.push(row.decision === null ? "snapshot" : "row");
+			if (row.decision === null) return;
+			writeModes.push(`decision:${row.mode}`);
+			options.hooks?.decision?.();
+			log.push(`decision:${row.decision.reason}:${row.decision.outcome}`);
+			// A flush commits later: work dispatched alongside it (venue cancels)
+			// finishes first on the fake clock.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			clock += delays.decision;
+			decisionCalls += 1;
+			if (options.decisionFailAt?.includes(decisionCalls)) {
+				log.push("decision_failed");
+				throw new Error("statement timeout");
 			}
-			if (
-				options.restingTokens?.has(String(input.intent.attributes?.token_id))
-			) {
-				// The transaction rolls back, with any decision row it carried.
-				if (row) log.pop();
-				log.push(`resting:${input.intent.attributes?.token_id}`);
-				throw new AlreadyRestingError("billing-1", TARGET, MARKET);
-			}
-			clock += delays.insert;
-			options.hooks?.insert?.();
-			log.push(
-				`insert:${input.intent.attributes?.token_id}@${input.intent.limit_price}`,
-			);
-			return "paper" as const;
 		},
+	};
+	const tenant = {
 		findOpenForMarket: async (args: { token_id: string }) => {
 			if (options.findOpen) return options.findOpen(args.token_id);
 			const rows = openRows.filter((row) => row.token_id === args.token_id);
@@ -216,28 +221,11 @@ function harness(options: {
 					),
 			];
 		},
-		recordDecision: async (input: {
-			reason: string | null;
-			outcome: string;
-			mode_override?: string;
-		}) => {
-			writeModes.push(`decision:${input.mode_override ?? "resolve"}`);
-			options.hooks?.decision?.();
-			log.push(`decision:${input.reason}:${input.outcome}`);
-			// A DB write completes later: work dispatched alongside it (venue
-			// cancels) finishes first on the fake clock.
-			await new Promise((resolve) => setTimeout(resolve, 0));
-			clock += delays.decision;
-			decisionCalls += 1;
-			if (options.decisionFailAt?.includes(decisionCalls)) {
-				log.push("decision_failed");
-				throw new Error("statement timeout");
-			}
-		},
 		marketExposure: async () => [],
 	} as unknown as TenantOrderLedger;
 	const ledger = {
 		forTenant: () => tenant,
+		insertQuotePending,
 		markOrderId: async (params: { receipt: OrderReceipt }) => {
 			clock += delays.mark;
 			if ((markFailures.left ?? 0) > 0) {
@@ -342,8 +330,10 @@ function harness(options: {
 		conditionId: "0xc0ffee",
 		tokenIds: [A, B],
 		ledger,
+		decisionWriter,
 		venue,
 		...(options.initialBatch ? { initialBatch: options.initialBatch } : {}),
+		executionMode: options.executionMode ?? "paper",
 		decide: async (input) => {
 			clock += delays.decide;
 			options.hooks?.decide?.();
@@ -352,9 +342,6 @@ function harness(options: {
 		},
 		now: () => clock,
 		logger,
-		...(options.executionMode === undefined
-			? {}
-			: { executionMode: options.executionMode }),
 		...(options.frameCancels === undefined
 			? {}
 			: { frameCancels: options.frameCancels }),
@@ -375,6 +362,10 @@ function harness(options: {
 		intents,
 		openRows,
 		writeModes,
+		pendingRows,
+		batchRows,
+		sequence,
+		decisionWriter,
 		tick(ms: number) {
 			clock += ms;
 		},
@@ -842,19 +833,55 @@ describe("quote session", () => {
 		fixed.session.wake({ reason: "book_change", observedAtMs: fixed.now() });
 		await fixed.session.idle();
 		expect(fixed.writeModes).toEqual([
-			// First quotes: the row rides in the first pending-row transaction.
-			"insert+decision:live",
+			// First quotes: the row's flush commits before either pending row.
+			"decision:live",
+			"insert:live",
 			"insert:live",
 			// Re-quote: the row is written alongside the cancel.
 			"decision:live",
 			"insert:live",
 		]);
-		// Without a fixed mode the ledger resolves it per write, as before.
-		const resolving = harness({
-			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+	});
+
+	it("QUOTE_PENDING_ON_THE_TRADING_POOL: every pending row and batched entry carries the session's own tenant (task.1791071088)", async () => {
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47), quote(B, 0.52)] }),
+			decision({
+				signature: "s2",
+				orders: [quote(A, 0.48)],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "stale" }],
+			}),
+			// Same plan again after the fill memory: an unchanged plan that places
+			// writes its snapshot, never a row.
+		];
+		let call = 0;
+		const h = harness({
+			decide: () => plans[Math.min(call++, 1)] as QuoteDecision,
+			executionMode: "live",
 		});
-		await resolving.session.idle();
-		expect(resolving.writeModes).toEqual(["insert+decision:resolve"]);
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.pendingRows.length).toBeGreaterThanOrEqual(3);
+		for (const row of h.pendingRows) {
+			expect(row).toMatchObject({
+				billing_account_id: "billing-1",
+				created_by_user_id: "user-1",
+				target_id: TARGET,
+				mode: "live",
+			});
+			expect(row.intent.attributes?.algorithm_id).toBe(
+				"poly.market-maker.two-sided",
+			);
+		}
+		expect(h.batchRows.length).toBeGreaterThan(0);
+		for (const row of h.batchRows) {
+			expect(row.tenant).toEqual({
+				billing_account_id: "billing-1",
+				created_by_user_id: "user-1",
+			});
+			expect(row.mode).toBe("live");
+		}
 	});
 
 	describe("every cancel leaves on its frame (task.1791071082)", () => {
@@ -1225,8 +1252,59 @@ describe("quote session", () => {
 		});
 	});
 
-	describe("the decision row rides in the first pending-row transaction (task.1791071082)", () => {
-		it("an occupied first slot rolls its row back; the row is written alone before the other side places", async () => {
+	describe("decision rows go through the batched writer (task.1791071088)", () => {
+		it("commits the row before any venue call: placements wait for the flush that holds it", async () => {
+			let release: () => void = () => {};
+			const flushed = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+			});
+			// Hold every flush until released.
+			const write = h.decisionWriter.write;
+			h.decisionWriter.write = async (row) => {
+				await flushed;
+				return write(row);
+			};
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(h.intents).toEqual([]);
+			expect(h.log.filter((line) => line.startsWith("insert:"))).toEqual([]);
+			release();
+			await h.session.idle();
+			const firstPlace = h.log.findIndex((line) => line.startsWith("place:"));
+			const row = h.log.indexOf("decision:quoted:placed");
+			expect(row).toBeGreaterThanOrEqual(0);
+			expect(firstPlace).toBeGreaterThan(row);
+			expect(h.intents).toHaveLength(2);
+		});
+
+		it("an evaluation that places without a changed row still writes its snapshot before the insert", async () => {
+			const h = harness({
+				// One plan throughout: the refresh re-places A under the same row.
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			});
+			await h.session.idle();
+			expect(h.sequence).toEqual(["row", "insert"]);
+			h.tick(5 * 60_000);
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log).toContain("marked_canceled:quote_replaced");
+			expect(h.sequence).toEqual(["row", "insert", "snapshot", "insert"]);
+			expect(h.batchRows[1]).toMatchObject({
+				decision: null,
+				input_snapshot: expect.objectContaining({
+					input_snapshot_id: SNAPSHOT,
+				}),
+			});
+		});
+
+		it("an occupied first slot: the row was written first, and the other side still places", async () => {
 			const h = harness({
 				decide: () =>
 					decision({
@@ -1237,15 +1315,15 @@ describe("quote session", () => {
 			});
 			await h.session.idle();
 			expect(h.log).toEqual([
-				"resting:1001",
 				"decision:quoted:placed",
+				"resting:1001",
 				"insert:1002@0.52",
 				"place:1002@0.52",
 				"ack:ord-1",
 			]);
 		});
 
-		it("a failed batched transaction places nothing and fails safe; the next evaluation writes the row and places", async () => {
+		it("a failed flush places nothing and fails safe; the next evaluation writes the row and places", async () => {
 			const h = harness({
 				decide: () =>
 					decision({
@@ -1302,10 +1380,9 @@ describe("quote session", () => {
 		expect(sample).toMatchObject({
 			stage_queue_ms: 0,
 			stage_decide_ms: 12,
-			// DECISION_IN_FIRST_INSERT: the row is part of the insert transaction.
-			stage_decision_write_ms: 0,
-			decision_batched: true,
-			stage_insert_ms: 30 + 25,
+			// The row's flush, then one pending insert.
+			stage_decision_write_ms: 30,
+			stage_insert_ms: 25,
 			stage_venue_ms: 80,
 			stage_mark_ms: 15,
 			latency_ms: 12 + 30 + 25 + 80,
@@ -1714,15 +1791,10 @@ describe("quote session", () => {
 				expect(stopped).toBeDefined();
 				await stopped;
 				expect(h.intents).toEqual([]);
-				// Stopped in decide: nothing written. Stopped in the decision write
-				// (it rides in the first pending-row transaction): that one row is
-				// retired unsent, and the other side never inserts.
-				expect(h.log.filter((line) => line.startsWith("insert:"))).toEqual(
-					port === "decision" ? ["insert:1001@0.47"] : [],
-				);
-				if (port === "decision") {
-					expect(h.log).toContain("error:quote_session_stopped_before_place");
-				}
+				// Stopped in decide: nothing written. Stopped while the decision
+				// row's flush commits (task.1791071088): the row lands, and no
+				// pending row is inserted.
+				expect(h.log.filter((line) => line.startsWith("insert:"))).toEqual([]);
 				expect(
 					h.log.filter((line) => line.startsWith("decision:")).length,
 				).toBe(decisionsBefore + (port === "decision" ? 1 : 0));
@@ -2221,6 +2293,86 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		expect(h.lines).toContainEqual(
 			expect.objectContaining({ phase: "admitted" }),
 		);
+	});
+
+	it("the restart orphan sync runs before admission; the first sample's queue starts at admission", async () => {
+		const reads: Array<ReturnType<typeof deferred>> = [];
+		const h = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			openRows: [
+				{
+					client_order_id: "coid-old",
+					order_id: "ord-old",
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(0),
+					mode: "paper",
+					limit_price: 0.47,
+				},
+			],
+			refreshAccount: () => {
+				const read = deferred();
+				reads.push(read);
+				return read.promise;
+			},
+		});
+		await h.session.idle();
+		// The orphan is cancelled while the first read is still open.
+		expect(h.log).toEqual([
+			"cancel:ord-old",
+			"marked_canceled:quote_session_stopped",
+		]);
+		expect(h.inputs).toHaveLength(0);
+		h.tick(9_000);
+		reads[0]?.resolve();
+		await flush();
+		await h.session.idle();
+		const sample = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(sample).toMatchObject({ stage_queue_ms: 0 });
+	});
+
+	it("admitted while the orphan sync runs: the first sample's queue still starts at admission", async () => {
+		const read = deferred();
+		let clockRef: { tick(ms: number): void } | null = null;
+		const h = harness({
+			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			openRows: [
+				{
+					client_order_id: "coid-old",
+					order_id: "ord-old",
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(0),
+					mode: "paper",
+					limit_price: 0.47,
+				},
+			],
+			refreshAccount: () => read.promise,
+			hooks: {
+				// The first read lands while the sync cancels the orphan, 9 s in.
+				cancel: () => {
+					clockRef?.tick(9_000);
+					read.resolve();
+				},
+			},
+		});
+		clockRef = h;
+		await flush();
+		await h.session.idle();
+		await flush();
+		await h.session.idle();
+		const sample = h.lines.find(
+			(line) => line.event === "poly.quote_session.latency",
+		);
+		expect(sample).toMatchObject({ stage_queue_ms: 0 });
 	});
 
 	it("no evaluation awaits a database read: decide runs while the account and resync reads are open", async () => {

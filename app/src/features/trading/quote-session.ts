@@ -19,8 +19,9 @@
  *     awaits a database read. The timer wakes one evaluation after its reads.
  *     A resync another path asks for (slot occupied, failed evaluation,
  *     unrecorded receipt) runs off the drain too.
- *   - FIRST_READ_ADMITS — with `refreshAccount` injected, nothing is decided,
- *     placed or synchronized until its first read lands; wakes wait.
+ *   - FIRST_READ_ADMITS — with `refreshAccount` injected, nothing is decided
+ *     or placed until its first read lands; wakes wait and admission
+ *     re-stamps them. The restart orphan sync runs before admission.
  *   - RESYNC_DROP_RULE — a resync read drops an owned order the ledger no
  *     longer shows open only if the venue acknowledged it before the read
  *     started (`placedAtMs` < read start); an order acknowledged during the
@@ -35,18 +36,24 @@
  *     decision row alongside them; a `replace` cancel's `cancel_timing` line
  *     carries the decision's `correlation_id`.
  *   - DECISION_BEFORE_PLACE — a changed decision row lands before any
- *     placement of that evaluation; an unchanged plan writes no row. With no
- *     cancels to overlap, the row rides in the first placement's pending-row
- *     transaction (DECISION_IN_FIRST_INSERT): both commit before any venue
- *     call, and the other side's insert waits for that commit.
+ *     placement of that evaluation; an unchanged plan writes no row. Rows and
+ *     the evaluation's input snapshot go through the process's batched
+ *     decision writer (task.1791071088, maker-ledger-lane decision 3; it
+ *     replaces DECISION_IN_FIRST_INSERT): a placement awaits the flush that
+ *     holds its evaluation's row or snapshot before its pending insert, so
+ *     both commit before the venue call. A failed flush fails this session
+ *     safe only if it held one of this session's rows.
+ *   - QUOTE_PENDING_ON_THE_TRADING_POOL (decision 2) — the pending row is one
+ *     INSERT through `ledger.insertQuotePending` with this session's own
+ *     tenant and fixed mode; never another tenant's billing id.
  *   - FRAME_CANCELS (task.1791071082) — on every feed frame (book, metadata or
  *     game state) the injected pure planner runs synchronously on the latest
  *     facts, and every cancel it yields leaves at once, never behind the queued
  *     evaluation: `blocked` (a block or refusal withdraws every owned order),
  *     `eager` (a rule-6 stale bid, `staleOwnedBids`), `replace` (any other
  *     changed price or size), `refresh` (past the refresh age). The frame's
- *     decision row (joined by `correlation_id`) is written right after; if it
- *     fails, the session fails safe (cancel-all + blocked). Placements stay
+ *     decision row (joined by `correlation_id`) lands in the next decision
+ *     flush; if that flush fails, the session fails safe (cancel-all + blocked). Placements stay
  *     queued, wait for every in-flight cancel, and re-plan when a frame cancel
  *     landed after their decide (CANCEL_EPOCH); one order is never cancelled
  *     twice. A frame cancel that fails or is refused is not retried by the
@@ -99,11 +106,11 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
-
+import type { DecisionRowWriter } from "./decision-batch-writer";
 import { timedLedgerOp } from "./ledger-timing";
-
 import {
 	AlreadyRestingError,
+	type DecisionBatchRow,
 	type LedgerCancelReason,
 	type LedgerMode,
 	type MarketExposureRow,
@@ -111,7 +118,6 @@ import {
 	type OrderLedgerAlgorithmInputSnapshot,
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
-	type TenantScopedRecordDecisionInput,
 } from "./order-ledger.types";
 
 export type QuoteSessionState =
@@ -229,12 +235,18 @@ export interface QuoteSessionDeps {
 	readonly ledger: Pick<
 		OrderLedger,
 		| "forTenant"
+		| "insertQuotePending"
 		| "markOrderId"
 		| "markError"
 		| "markCanceled"
 		| "updateStatus"
 		| "recordMakerCancelAck"
 	>;
+	/**
+	 * The process's batched decision-row writer (DECISION_BEFORE_PLACE): every
+	 * decision row and input snapshot of this session goes through it.
+	 */
+	readonly decisionWriter: DecisionRowWriter;
 	readonly venue: QuoteVenuePort;
 	/** One immutable authorization shared by all legs of the first batch. */
 	readonly initialBatch?: { allowsDispatch(): boolean };
@@ -245,9 +257,9 @@ export interface QuoteSessionDeps {
 	 * builds its executor for this venue and never re-resolves it, so the stamp
 	 * is where the order went. A paper/live switch is a lane change (code,
 	 * ASSIGNMENT_IN_CODE), so it arrives with a new process and new sessions;
-	 * nothing invalidates it mid-session. Omit to resolve per write.
+	 * nothing invalidates it mid-session.
 	 */
-	readonly executionMode?: LedgerMode;
+	readonly executionMode: LedgerMode;
 	/** Plans on facts already in memory; must not await a database read (READS_OFF_THE_DRAIN). */
 	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
 	/**
@@ -453,25 +465,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 	}
 	const rawTenantLedger = deps.ledger.forTenant(deps.tenant);
-	const tenantLedger: Pick<
-		typeof rawTenantLedger,
-		"findOpenForMarket" | "insertPending" | "recordDecision"
-	> = {
+	const tenantLedger: Pick<typeof rawTenantLedger, "findOpenForMarket"> = {
 		findOpenForMarket: (args) =>
 			ledgerOp("find_open_rows", () => rawTenantLedger.findOpenForMarket(args)),
-		insertPending: (input) =>
-			ledgerOp("insert_pending", () => rawTenantLedger.insertPending(input)),
-		recordDecision: (input) =>
-			ledgerOp("record_decision", () => rawTenantLedger.recordDecision(input)),
 	};
 	const ledger: Pick<
 		QuoteSessionDeps["ledger"],
+		| "insertQuotePending"
 		| "markOrderId"
 		| "markError"
 		| "markCanceled"
 		| "updateStatus"
 		| "recordMakerCancelAck"
 	> = {
+		insertQuotePending: (input) =>
+			ledgerOp("insert_pending", () => deps.ledger.insertQuotePending(input)),
 		markOrderId: (params) =>
 			ledgerOp("mark_order_id", () => deps.ledger.markOrderId(params)),
 		markError: (params) =>
@@ -490,11 +498,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}
 			: {}),
 	};
-	/** MODE_FIXED_PER_SESSION: spread into every tenant ledger write. */
-	const modeOverride =
-		deps.executionMode === undefined
-			? {}
-			: { mode_override: deps.executionMode };
+	/**
+	 * DECISION_BEFORE_PLACE: queue one decision row and/or snapshot of this
+	 * session's tenant and fixed mode; resolves when its flush committed.
+	 */
+	function writeDecisionRow(
+		row: Pick<DecisionBatchRow, "decision" | "input_snapshot">,
+	): Promise<void> {
+		return ledgerOp(
+			row.decision === null ? "write_snapshot" : "record_decision",
+			() =>
+				deps.decisionWriter.write({
+					tenant: deps.tenant,
+					mode: deps.executionMode,
+					...row,
+				}),
+		);
+	}
 	const refreshMs =
 		deps.orderRefreshMs ?? QUOTE_SESSION_DEFAULTS.orderRefreshMs;
 	const resyncMs = deps.resyncMs ?? QUOTE_SESSION_DEFAULTS.resyncMs;
@@ -1423,6 +1443,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (stopping) return;
 			if (accountRead && !admitted) {
 				admitted = true;
+				// The first sample's queue starts at admission, not at the
+				// session start before the first read and the orphan sync.
+				pending = null;
+				coalescedWakes = 0;
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1457,20 +1481,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		snapshotPersisted: boolean;
 		/** Wakes coalesced into this evaluation's trigger (the queue holds one). */
 		coalescedWakes: number;
-		/** The decision row rode in the first pending-row transaction. */
-		decisionBatched: boolean;
-	}
-
-	/**
-	 * DECISION_IN_FIRST_INSERT — the first placement carries the decision row
-	 * and opens the gate once it committed (or was written alone); the other
-	 * placements wait on the gate before their own insert.
-	 */
-	interface DecisionBatch {
-		readonly carry: boolean;
-		readonly gate: Promise<void>;
-		readonly open: () => void;
-		readonly fail: (error: unknown) => void;
 	}
 
 	async function place(
@@ -1479,14 +1489,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		trigger: QuoteTrigger,
 		nowMs: number,
 		timing: EvaluationTiming,
-		batch: DecisionBatch | null = null,
 		dispatchFence?: () => boolean,
 	): Promise<"unsent" | "accepted" | "uncertain"> {
-		if (batch !== null && !batch.carry) {
-			await batch.gate;
-			// STOP_WINS — a stop while the first side's row committed places nothing here.
-			if (stopping) return "unsent";
-		}
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
 		const clientOrderId = clientOrderIdFor(
@@ -1511,47 +1515,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...decision.lineage,
 			},
 		};
-		// The snapshot row is content-addressed: when this evaluation's decision
-		// row already wrote it, orders skip the insert-and-verify round trip.
-		const carryDecision = batch?.carry === true;
-		const carrySnapshot = !carryDecision && !timing.snapshotPersisted;
+		// QUOTE_PENDING_ON_THE_TRADING_POOL — one INSERT, this session's tenant
+		// and mode; the evaluation's row and snapshot already committed.
 		const insertStartMs = deps.now();
 		try {
-			await tenantLedger.insertPending({
+			await ledger.insertQuotePending({
+				billing_account_id: deps.tenant.billing_account_id,
+				created_by_user_id: deps.tenant.created_by_user_id,
 				target_id: deps.targetId,
 				fill_id: fillId,
 				observed_at: new Date(nowMs),
 				intent,
-				...(carrySnapshot ? { input_snapshot: decision.inputSnapshot } : {}),
-				...(carryDecision
-					? { with_decision: decisionRow(decision, nowMs) }
-					: {}),
-				...modeOverride,
+				mode: deps.executionMode,
 			});
-			if (carryDecision) {
-				lastSignature = decision.signature;
-				timing.snapshotPersisted = true;
-				timing.decisionBatched = true;
-				logDecision(decision);
-				batch?.open();
-			}
 		} catch (error) {
-			if (carryDecision) {
-				// The transaction rolled back with its decision row. An occupied
-				// slot still leaves a decided plan: write the row alone before the
-				// other side may place. Any other error fails the evaluation.
-				if (error instanceof AlreadyRestingError) {
-					try {
-						await recordChangedRow(decision, nowMs, timing);
-						batch?.open();
-					} catch (writeError) {
-						batch?.fail(writeError);
-						throw writeError;
-					}
-				} else {
-					batch?.fail(error);
-				}
-			}
 			if (error instanceof AlreadyRestingError) {
 				void requestResync();
 				placeCooldown.set(
@@ -1686,7 +1663,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				stage_queue_ms: timing.queueMs,
 				stage_decide_ms: timing.decideMs,
 				stage_decision_write_ms: timing.decisionWriteMs,
-				decision_batched: timing.decisionBatched,
 				stage_cancel_ms: timing.cancelMs,
 				stage_insert_ms: sentAtMs - insertStartMs,
 				stage_venue_ms: venueAckMs - sentAtMs,
@@ -1866,7 +1842,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function decisionRow(
 		decision: QuoteDecision,
 		nowMs: number,
-	): Omit<TenantScopedRecordDecisionInput, "mode_override"> {
+	): NonNullable<DecisionBatchRow["decision"]> {
 		decisionSeq += 1;
 		return {
 			target_id: deps.targetId,
@@ -1883,7 +1859,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			receipt: null,
 			decided_at: new Date(nowMs),
 			lineage: decision.lineage,
-			input_snapshot: decision.inputSnapshot,
 		};
 	}
 
@@ -1905,11 +1880,29 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		kind: "plan" | "frame" = "plan",
 	): Promise<void> {
-		await tenantLedger.recordDecision({
-			...decisionRow(decision, nowMs),
-			...modeOverride,
+		await writeDecisionRow({
+			decision: decisionRow(decision, nowMs),
+			input_snapshot: decision.inputSnapshot,
 		});
 		logDecision(decision, kind);
+	}
+
+	/**
+	 * An evaluation that places without a changed row still writes its input
+	 * snapshot (the pending rows carry its id) before the venue call.
+	 */
+	async function persistSnapshot(
+		decision: QuoteDecision,
+		timing: EvaluationTiming,
+	): Promise<void> {
+		if (timing.snapshotPersisted) return;
+		const writeStartMs = deps.now();
+		await writeDecisionRow({
+			decision: null,
+			input_snapshot: decision.inputSnapshot,
+		});
+		timing.decisionWriteMs += deps.now() - writeStartMs;
+		timing.snapshotPersisted = true;
 	}
 
 	function logDecision(
@@ -1974,7 +1967,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			cancelMs: 0,
 			snapshotPersisted: false,
 			coalescedWakes: mergedWakes,
-			decisionBatched: false,
 		};
 		const activity = { overlap: ticking !== null || resyncing !== null };
 		activeEvaluation = activity;
@@ -2076,9 +2068,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (decision.signature === lastSignature) return;
 			await recordChangedRow(decision, nowMs, timing);
 		};
-		// DECISION_IN_FIRST_INSERT: with no cancel to overlap, a changed plan
-		// that will place rides in the first pending-row transaction.
-		let deferRow = false;
 		if (decision.status === "blocked") {
 			// FAIL_SAFE: every owned order is withdrawn; the cancels go first.
 			const [failed, written] = await Promise.all([
@@ -2134,12 +2123,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (written !== null) throw written.error;
 			const failed = settled.find((result) => result.status === "rejected");
 			if (failed && failed.status === "rejected") throw failed.reason;
-		} else if (
-			decision.signature !== lastSignature &&
-			decision.orders.length > 0
-		) {
-			deferRow = true;
 		} else {
+			// DECISION_BEFORE_PLACE: awaits the flush that holds the row.
 			await recordChanged();
 		}
 		// EAGER_CANCEL — placements wait for every eager cancel and its row.
@@ -2183,11 +2168,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			const coolingUntil = placeCooldown.get(`${order.tokenId}:${order.level}`);
 			return coolingUntil === undefined || nowMs >= coolingUntil;
 		});
-		if (deferRow && placements.length === 0) {
-			// Nothing to place after all: the changed plan's row is written alone.
-			await recordChanged();
-			if (stopping) return;
-		}
 		if (deps.initialBatch && firstBatch === "uncertain") {
 			setState("blocked", { reason: "initial_batch_uncertain" });
 			return;
@@ -2203,34 +2183,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			setState("stopped", { reason: "initial_batch_expired" });
 			return;
 		}
+		if (placements.length > 0) {
+			// The pending rows carry this evaluation's snapshot id.
+			await persistSnapshot(decision, timing);
+			// STOP_WINS — a stop during the flush places nothing.
+			if (stopping) return;
+		}
 		const initial =
 			deps.initialBatch && firstBatch === "pending" && placements.length > 0
 				? deps.initialBatch
 				: undefined;
 		if (initial) firstBatch = "claimed";
 		const dispatchFence = initial ? () => initial.allowsDispatch() : undefined;
-		let gateOpen: () => void = () => {};
-		let gateFail: (error: unknown) => void = () => {};
-		const gate = new Promise<void>((resolve, reject) => {
-			gateOpen = resolve;
-			gateFail = reject;
-		});
-		// A failed gate is reported by the carrying placement; never unhandled.
-		gate.catch(() => {});
-		const batched = deferRow && placements.length > 0;
 		const placed = await Promise.allSettled(
-			placements.map((order, index) =>
-				place(
-					order,
-					decision,
-					trigger,
-					nowMs,
-					timing,
-					batched
-						? { carry: index === 0, gate, open: gateOpen, fail: gateFail }
-						: null,
-					dispatchFence,
-				),
+			placements.map((order) =>
+				place(order, decision, trigger, nowMs, timing, dispatchFence),
 			),
 		);
 		if (initial) {
@@ -2283,14 +2250,24 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// this drain instead of starting a second one.
 		draining = (async () => {
 			await Promise.resolve();
-			// FIRST_READ_ADMITS — a wake before the first account read waits.
-			while (pending && !stopping && admitted) {
+			// FIRST_READ_ADMITS — a wake before the first account read waits; the
+			// restart orphan sync does not.
+			while (pending && !stopping && (admitted || needsSync)) {
 				const trigger = pending;
 				pending = null;
 				const mergedWakes = coalescedWakes;
 				coalescedWakes = 0;
 				try {
+					const admittedBefore = admitted;
 					if (needsSync) await synchronize();
+					if (!admitted) {
+						// Keep the wake; admission re-stamps it.
+						pending ??= trigger;
+						break;
+					}
+					// Admitted during the sync: the admission wake re-stamped the
+					// queue, so this older stamp is dropped for it.
+					if (!admittedBefore && pending !== null) continue;
 					await evaluate(trigger, mergedWakes);
 				} catch (error) {
 					const cancelFailed = error instanceof CancelFailedError;

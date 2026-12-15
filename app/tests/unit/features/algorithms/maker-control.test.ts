@@ -1702,8 +1702,10 @@ describe("maker non-execution proof", () => {
 						recordDecision: vi.fn(),
 						marketExposure: async () => [],
 					}),
+					insertQuotePending: async () => {},
 					markError,
 				} as never,
+				decisionWriter: { write: async () => {} },
 				venue: {
 					placeOrder: async () => {
 						throw error;

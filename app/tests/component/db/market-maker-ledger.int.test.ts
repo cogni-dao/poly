@@ -9,6 +9,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import { and, eq } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { describe, expect, it, vi } from "vitest";
@@ -18,7 +19,13 @@ import {
 	AlreadyRestingError,
 	type InsertPendingInput,
 } from "@/features/trading/order-ledger.types";
-import { billingAccounts, polyCopyTradeFills, users } from "@/shared/db/schema";
+import {
+	billingAccounts,
+	polyAlgorithmInputSnapshots,
+	polyCopyTradeDecisions,
+	polyCopyTradeFills,
+	users,
+} from "@/shared/db/schema";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 vi.mock("@/bootstrap/container", () => ({
@@ -226,7 +233,12 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 
 	it("an error row with no order id is reserved but never resting (story.5039)", async () => {
 		const h = await harness();
-		await h.seed({ status: "error", ageMinutes: 1, token: "303", orderId: null });
+		await h.seed({
+			status: "error",
+			ageMinutes: 1,
+			token: "303",
+			orderId: null,
+		});
 		const token303 = {
 			target_id: h.target,
 			market_id: h.market,
@@ -330,5 +342,148 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			since: new Date(Date.now() - 2 * 60 * 60_000),
 		});
 		expect(all.map((row) => row.token_id).sort()).toEqual(["101", "202"]);
+	});
+});
+
+describe("quote family writes on the trading pool (task.1791071088, real PostgreSQL)", () => {
+	const snapshot = (canonical: Record<string, unknown>) => ({
+		input_snapshot_id: hash("c"),
+		algorithm_id: FAMILY,
+		input_contract_version: "market-maker-facts-v1",
+		canonical_input: canonical,
+		quality: { validation: "validated" },
+	});
+
+	it("one pending INSERT with the explicit tenant and mode; the (token, level) slot still raises AlreadyRestingError", async () => {
+		const { db, account, target, ledger, quote } = await harness();
+		const first = quote("101", "0");
+		await ledger.insertQuotePending({ ...first, mode: "live" });
+		await expect(
+			ledger.insertQuotePending({ ...quote("101", "0"), mode: "live" }),
+		).rejects.toBeInstanceOf(AlreadyRestingError);
+		const rows = await db
+			.select({
+				billing: polyCopyTradeFills.billingAccountId,
+				mode: polyCopyTradeFills.mode,
+				status: polyCopyTradeFills.status,
+			})
+			.from(polyCopyTradeFills)
+			.where(
+				and(
+					eq(polyCopyTradeFills.billingAccountId, account),
+					eq(polyCopyTradeFills.targetId, target),
+				),
+			);
+		expect(rows).toEqual([
+			{ billing: account, mode: "live", status: "pending" },
+		]);
+	});
+
+	it("writes one account's snapshot and decision rows in one statement, idempotent on the snapshot, and refuses a colliding snapshot", async () => {
+		const { db, account, target, ledger } = await harness();
+		const [owner] = await db
+			.select({ id: billingAccounts.ownerUserId })
+			.from(billingAccounts)
+			.where(eq(billingAccounts.id, account));
+		const tenant = {
+			billing_account_id: account,
+			created_by_user_id: owner?.id as string,
+		};
+		const decision = (n: number) => ({
+			target_id: target,
+			fill_id: `session-1:decision:${n}`,
+			outcome: "placed" as const,
+			reason: "quoted",
+			intent: { session_id: "session-1" },
+			receipt: null,
+			decided_at: new Date(),
+			lineage: lineage(`session-1:${n}`),
+		});
+		await ledger.writeDecisionBatch([
+			{
+				tenant,
+				mode: "live",
+				decision: decision(1),
+				input_snapshot: snapshot({ n: 1 }),
+			},
+			{
+				tenant,
+				mode: "live",
+				decision: decision(2),
+				input_snapshot: snapshot({ n: 1 }),
+			},
+			{
+				tenant,
+				mode: "live",
+				decision: null,
+				input_snapshot: snapshot({ n: 1 }),
+			},
+		]);
+		const written = await db
+			.select({
+				billing: polyCopyTradeDecisions.billingAccountId,
+				mode: polyCopyTradeDecisions.mode,
+				snapshot: polyCopyTradeDecisions.inputSnapshotId,
+			})
+			.from(polyCopyTradeDecisions)
+			.where(eq(polyCopyTradeDecisions.billingAccountId, account));
+		expect(written).toHaveLength(2);
+		for (const row of written) {
+			expect(row).toEqual({
+				billing: account,
+				mode: "live",
+				snapshot: hash("c"),
+			});
+		}
+		const snapshots = await db
+			.select({ id: polyAlgorithmInputSnapshots.inputSnapshotId })
+			.from(polyAlgorithmInputSnapshots)
+			.where(eq(polyAlgorithmInputSnapshots.billingAccountId, account));
+		expect(snapshots).toHaveLength(1);
+		// Same id, same content: a no-op snapshot, one more decision row.
+		await ledger.writeDecisionBatch([
+			{
+				tenant,
+				mode: "live",
+				decision: decision(3),
+				input_snapshot: snapshot({ n: 1 }),
+			},
+		]);
+		// Same id, other content across calls or within one batch: nothing of the batch is written.
+		await expect(
+			ledger.writeDecisionBatch([
+				{
+					tenant,
+					mode: "live",
+					decision: decision(4),
+					input_snapshot: snapshot({ n: 2 }),
+				},
+			]),
+		).rejects.toThrow("algorithm_input_snapshot_collision");
+		await expect(
+			ledger.writeDecisionBatch([
+				{
+					tenant,
+					mode: "live",
+					decision: decision(4),
+					input_snapshot: snapshot({ n: 1 }),
+				},
+				{
+					tenant,
+					mode: "live",
+					decision: decision(5),
+					input_snapshot: snapshot({ n: 2 }),
+				},
+			]),
+		).rejects.toThrow("algorithm_input_snapshot_collision");
+		const after = await db
+			.select({ fill: polyCopyTradeDecisions.fillId })
+			.from(polyCopyTradeDecisions)
+			.where(eq(polyCopyTradeDecisions.billingAccountId, account));
+		expect(after.map((row) => row.fill).sort()).toEqual([
+			"session-1:decision:1",
+			"session-1:decision:2",
+			"session-1:decision:3",
+		]);
 	});
 });
