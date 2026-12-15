@@ -30,7 +30,7 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { getAppDb } from "@/adapters/server/db/client";
-import { dbTargetSource } from "@/features/copy-trade/target-source";
+import { dbTargetSource } from "@/features/algorithms/copy-trade/runtime";
 import {
   createExecutionVenueResolver,
   createPaperVenue,

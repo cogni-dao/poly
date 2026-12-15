@@ -67,7 +67,7 @@ import type { AgentGrantTransaction } from "@/features/agent-grants/authorizatio
 import {
   effectivePositionGapBudget,
   summarizePositionGapBudgetGroup,
-} from "@/features/copy-trade/position-gap-budget";
+} from "@/features/algorithms/copy-trade";
 import { readPositionGapRuntimeByWallet } from "@/features/wallet-analysis/server/position-gap-runtime-read";
 
 /** Statement timeout for this capability, matching the investigation service. */

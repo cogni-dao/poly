@@ -92,6 +92,7 @@ import type {
   ExecutionVenueResolver,
   PaperVenuePort,
 } from "@/features/paper-accounts";
+import { requiredBuyCollateralAtomic } from "@/features/trading";
 import {
   type ClobExecutor,
   createClobExecutor,
@@ -115,8 +116,6 @@ export {
 } from "./poly-clob-creds";
 
 const DEFAULT_CLOB_HOST = "https://clob.polymarket.com";
-const BUY_COLLATERAL_RESERVE_BPS = 1_000;
-const USDC_ATOMIC_SCALE = 1_000_000;
 
 /**
  * bug.5129 — run one `placeIntent` inside the placement stage record (the ONE
@@ -171,15 +170,7 @@ export async function runTimedPlacement(
   }
 }
 
-/** Conservative CLOB fee/rounding reserve; never resizes the algorithm intent. */
-export function requiredBuyCollateralAtomic(usdcAmount: number): bigint {
-  if (!Number.isFinite(usdcAmount) || usdcAmount <= 0) return 0n;
-  return BigInt(
-    Math.ceil(
-      usdcAmount * USDC_ATOMIC_SCALE * (1 + BUY_COLLATERAL_RESERVE_BPS / 10_000)
-    )
-  );
-}
+export { requiredBuyCollateralAtomic };
 
 export function evaluateClobCollateralPreflight(input: {
   requiredAtomic: bigint;

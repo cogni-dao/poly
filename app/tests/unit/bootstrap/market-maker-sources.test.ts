@@ -26,10 +26,10 @@ import {
 	bookUpdateFromRead,
 	metadataFromRead,
 } from "@/bootstrap/jobs/market-maker-sources";
-import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/copy-trade/market-maker/plan";
-import { createMarketMakerFactsFeed } from "@/features/copy-trade/market-maker-lane/facts-feed";
-import { marketMakerAssignment } from "@/features/copy-trade/market-maker-lane/lane";
-import { createMarketMakerDecider } from "@/features/copy-trade/market-maker-runtime";
+import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
+import { createMarketMakerFactsFeed } from "@/features/algorithms/market-maker/runtime";
+import { marketMakerAssignment } from "@/features/algorithms/market-maker/runtime";
+import { createMarketMakerDecider } from "@/features/algorithms/market-maker/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 

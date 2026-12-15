@@ -52,13 +52,13 @@ import {
 	sampleHourPlanStatement,
 	pruneUnreferencedPositionGapLineage,
 	REQUIRED_RETENTION_INDEXES,
-} from "@/features/copy-trade/position-gap-lineage-retention";
+} from "@/features/algorithms/copy-trade/runtime";
 import {
 	advanceDryRunWalk,
 	newDryRunWalk,
 	startDryRunWalk,
 	summarizeDryRunWalk,
-} from "@/features/copy-trade/position-gap-lineage-dry-run";
+} from "@/features/algorithms/copy-trade/runtime";
 import { getRecentAttemptsForAccount } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
 import { billingAccounts, users } from "@/shared/db/schema";
 

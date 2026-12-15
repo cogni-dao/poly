@@ -23,12 +23,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Database } from "@/adapters/server/db/client";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { buildPositionGapBuyIntent } from "@/features/copy-trade/position-gap-actor";
-import { projectPositionGapCohorts } from "@/features/copy-trade/position-gap-cohorts";
+import { buildPositionGapBuyIntent } from "@/features/algorithms/copy-trade/runtime";
+import { projectPositionGapCohorts } from "@/features/algorithms/copy-trade";
 import {
 	PositionGapReservationConflictError,
 	PositionGapRuntimeStore,
-} from "@/features/copy-trade/position-gap-runtime-store";
+} from "@/features/algorithms/copy-trade/runtime";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { billingAccounts, users } from "@/shared/db/schema";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";

@@ -94,7 +94,7 @@ import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { PATCH as updateCopyTarget } from "@/app/api/v1/poly/copy-trade/targets/[id]/route";
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
-import { targetIdFromWallet } from "@/features/copy-trade/target-id";
+import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 import { getCopySetupForAccount } from "@/features/wallet-analysis/server/copy-setup-read";
 import { getRecentAttemptsForAccount } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
 import { listCopyTradeOrdersForAccount } from "@/features/wallet-analysis/server/copy-trade-orders-read";

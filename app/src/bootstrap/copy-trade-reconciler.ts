@@ -46,7 +46,7 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 import type {
   CopyTradeTargetSource,
   EnumeratedTarget,
-} from "@/features/copy-trade/target-source";
+} from "@/features/algorithms/copy-trade/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 /** Stop handle returned by `startMirrorPoll`. Re-declared here to avoid the

@@ -221,7 +221,7 @@ import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
 import {
 	type CopyTradeTargetSource,
 	dbTargetSource,
-} from "@/features/copy-trade/target-source";
+} from "@/features/algorithms/copy-trade/runtime";
 import {
 	createOrderLedger,
 	type OrderLedger,
@@ -1193,23 +1193,23 @@ function createContainer(): Container {
 						"@/bootstrap/copy-trade-reconciler"
 					);
 					const { bookRowFromPosition, createTargetFillBook } = await import(
-						"@/features/copy-trade/target-fill-book"
+						"@/features/algorithms/copy-trade/runtime"
 					);
 					const { applyBookOnFetch, createBookFirstTargetReads } = await import(
-						"@/features/copy-trade/target-book-reads"
+						"@/features/algorithms/copy-trade/runtime"
 					);
 					const dataApiClient = new PolymarketDataApiClient();
 					const targetBookProvider = createPolymarketTargetBookProviderV1({
 						dataSource: dataApiClient,
 					});
 					const { PositionGapTargetRefreshCoordinator } = await import(
-						"@/features/copy-trade/position-gap-target-refresh"
+						"@/features/algorithms/copy-trade/runtime"
 					);
 					const { PositionGapRuntimeStore } = await import(
-						"@/features/copy-trade/position-gap-runtime-store"
+						"@/features/algorithms/copy-trade/runtime"
 					);
 					const { startPositionGapActor } = await import(
-						"@/features/copy-trade/position-gap-actor"
+						"@/features/algorithms/copy-trade/runtime"
 					);
 					const { persistPositionGapTargetSnapshot } = await import(
 						"@/features/wallet-analysis/server/copy-target-position-hydration-service"
@@ -2676,7 +2676,7 @@ function createContainer(): Container {
 					"@/bootstrap/jobs/position-gap-lineage-retention.job"
 				);
 				const { retentionModeFor } = await import(
-					"@/features/copy-trade/position-gap-lineage-retention"
+					"@/features/algorithms/copy-trade/runtime"
 				);
 				const lineageRetentionStop = startPositionGapLineageRetentionJob({
 					db: serviceDb,
@@ -2902,8 +2902,8 @@ function createContainer(): Container {
 					{ createMakerControlStore },
 					{ MarketMakerControlPolicySchema },
 				] = await Promise.all([
-					import("@/features/trading/maker-control-runtime"),
-					import("@/features/capability-plane/maker-control-store"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/algorithms/market-maker/runtime"),
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
@@ -2948,19 +2948,19 @@ function createContainer(): Container {
 					riskModule,
 				] = await Promise.all([
 					import("@/bootstrap/jobs/market-maker-quote.job"),
-					import("@/features/copy-trade/market-maker-planner-digest"),
-					import("@/features/copy-trade/market-maker-lane/facts-feed"),
-					import("@/features/copy-trade/market-maker-lane/lane"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/algorithms/market-maker/runtime"),
 					import("@/adapters/server/market-data/gamma-live-game"),
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
-					import("@/features/copy-trade/market-maker-lane/risk"),
+					import("@/features/algorithms/market-maker/runtime"),
 				]);
 				if (!current()) return;
 				const bootLane = async (
-					control: import("@/features/trading/maker-control-runtime").MakerRuntimeControl,
+					control: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl,
 				): Promise<
-					| import("@/features/trading/maker-control-runtime").MakerObserverHandle
+					| import("@/features/algorithms/market-maker/runtime").MakerObserverHandle
 					| undefined
 				> => {
 					const laneLabel = `${deployEnvironment}:r${control.revision}`;
@@ -2993,7 +2993,7 @@ function createContainer(): Container {
 							skip(laneLabel, "invalid_entry_config");
 							return;
 						}
-						const resolvedLane: import("@/features/copy-trade/market-maker-lane/lane").ResolvedMarketMakerLane =
+						const resolvedLane: import("@/features/algorithms/market-maker/runtime").ResolvedMarketMakerLane =
 							{
 								lane: laneLabel,
 								billingAccountId,

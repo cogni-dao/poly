@@ -42,7 +42,7 @@ import {
 import { and, eq, isNull, sql } from "drizzle-orm";
 
 import { resolveSubjectAccountId } from "@/features/agent-grants/authorization";
-import { targetIdFromWallet } from "@/features/copy-trade/target-id";
+import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 
 import type {
   AccountWriteHandler,

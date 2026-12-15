@@ -15,7 +15,7 @@ Generic Polymarket wallet observation primitive. Emits normalized `Fill[]` for a
 
 - [Phase 1 spec](https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md)
 - [Root poly node AGENTS.md](../AGENTS.md)
-- Sibling layers: [../copy-trade/AGENTS.md](../copy-trade/AGENTS.md), [../trading/AGENTS.md](../trading/AGENTS.md)
+- Sibling layers: [../algorithms/AGENTS.md](../algorithms/AGENTS.md), [../trading/AGENTS.md](../trading/AGENTS.md)
 
 ## Boundaries
 
@@ -45,7 +45,7 @@ Generic Polymarket wallet observation primitive. Emits normalized `Fill[]` for a
 
 ## Invariants
 
-- **WALLET_WATCH_IS_GENERIC** — files in this slice MUST NOT import `features/copy-trade/` or `features/trading/`. Emits the neutral `Fill` shape from `@cogni/poly-market-provider/domain/order`.
+- **WALLET_WATCH_IS_GENERIC** — files in this slice MUST NOT import `features/algorithms/` or `features/trading/`. Emits the neutral `Fill` shape from `@cogni/poly-market-provider/domain/order`.
 - **ONE_SUBSCRIPTION_PER_TARGET** (bug.5079) — one `watchContractEvent` per target with `address: POLYMARKET_ORDER_FILLED_EMITTERS` and `args: { maker: [target] }` = one `eth_subscribe`; heartbeat `subscriptions` is 1. A new exchange is a registry entry, never another subscription. No `getLogs` polling; no per-fill RPC beyond the memoized `getBlock`.
 - **FILL_CARRIES_EXCHANGE_AND_PROTOCOL** (bug.5079) — `attributes.exchange` = `log.address` (lowercase), `attributes.protocol` = `protocolFromEmitter(log.address)`, a registry lookup with no call. An emitter outside the registry is skipped (`skip_total{reason="unknown_exchange"}`), never defaulted. Placement consumers read the tag; this slice does not import copy-trade.
 - **FILL_ID_SHAPE_CHAIN** — `fill_id = "chain:" + txHash + ":" + logIndex + ":" + side`. `(txHash, logIndex)` is a globally unique log coordinate on Polygon, so the id is fully deterministic from chain state. Cross-source collision with `data-api:` is impossible (different prefix). `(target_id, fill_id)` unique-index dedupes replays + multi-pod cleanly.
@@ -72,4 +72,4 @@ Generic Polymarket wallet observation primitive. Emits normalized `Fill[]` for a
 - **Reorg policy** (`CHAIN_REORG_POLICY_V0`): no confirmations buffer in v0. `removed:true` retractions are dropped + counted; orders placed on a reorged log rely on the downstream status-sync reconciler to expire/refund. The prior implicit "data-api 5-min reconciliation backstop" no longer exists — the drain was removed.
 - **Liveness**: each per-wallet source emits `event:"poly.wallet_watch.ws.heartbeat"` (name reused from the WS source for Loki absence-alert continuity) every `heartbeatIntervalMs` (default 5min) carrying `logs_received_window`, `fills_emitted_window`, `buffer_size`, `cached_tokens`, `last_log_at`, `subscriptions`. The `component:"polymarket-chain-source"` label in the line body disambiguates from any legacy WS heartbeats still in Loki retention. Source bring-up + teardown additionally emit `POLY_WALLET_WATCH_CHAIN_STARTED` / `_STOPPED`.
 - **Hard requirement**: `POLYGON_RPC_URL` must be set. Absent → mirror not started (single WARN log at bootstrap). Same posture as the existing Privy/AEAD missing-creds gate.
-- **Not in this slice:** scheduler tick + cadence (lives in `bootstrap/jobs/copy-trade-mirror.job.ts`); the DB cursor persistence (kept on the coordinator's `runOnce` deps); the decision / policy (lives in `features/copy-trade/`).
+- **Not in this slice:** scheduler tick + cadence (lives in `bootstrap/jobs/copy-trade-mirror.job.ts`); the DB cursor persistence (kept on the coordinator's `runOnce` deps); the decision / policy (lives in `features/algorithms/copy-trade/`).

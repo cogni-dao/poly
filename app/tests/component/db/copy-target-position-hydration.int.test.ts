@@ -21,7 +21,7 @@ import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { and, eq, type SQL, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
-import { dbTargetSource } from "@/features/copy-trade/target-source";
+import { dbTargetSource } from "@/features/algorithms/copy-trade/runtime";
 import {
 	hydrateCopyTargetPositions,
 	persistPositionGapTargetSnapshot,

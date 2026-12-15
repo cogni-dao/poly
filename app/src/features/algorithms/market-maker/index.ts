@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/algorithms/market-maker`
+ * Purpose: Strictly pure public barrel for the `market-maker` algorithm family.
+ * Scope: Re-exports pure control descriptors, definition, schemas, defaults,
+ *   and types only. Runtime modules live under `./runtime`.
+ * @public
+ */
+
+export { MARKET_MAKER_CONTROL } from "./control";
+export {
+	MarketMakerConfigSchema,
+	marketMakerDefinition,
+	marketMakerPlugin,
+} from "./definition";
+export {
+	joinMarketMakerInput,
+	MARKET_MAKER_INPUT_CONTRACT_V1,
+	type MarketMakerFactsV1,
+	type MarketMakerRunFactsV1,
+	type MarketMakerTokenRunFactV1,
+	splitMarketMakerInput,
+} from "./planner/input-split";
+export {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	MARKET_MAKER_ALGORITHM_ID,
+	MARKET_MAKER_BLOCK_REASONS,
+	MARKET_MAKER_NOT_STARTED_PERIODS,
+	MARKET_MAKER_QUOTE_REASONS,
+	MARKET_MAKER_REFUSAL_REASONS,
+	MARKET_MAKER_STALE_AFTER_MS,
+	MARKET_MAKER_VENUE_MIN_ORDER_USDC,
+	type MarketMakerAccountFacts,
+	type MarketMakerBlockReason,
+	type MarketMakerBookTop,
+	type MarketMakerCancel,
+	type MarketMakerConfig,
+	type MarketMakerDiagnostics,
+	type MarketMakerForeignExposure,
+	type MarketMakerGameState,
+	type MarketMakerHolding,
+	type MarketMakerInput,
+	type MarketMakerOwnOrder,
+	type MarketMakerPlan,
+	type MarketMakerQuote,
+	type MarketMakerQuoteReason,
+	type MarketMakerReason,
+	type MarketMakerRefusalReason,
+	type MarketMakerTokenFacts,
+	type MarketMakerTokenMetadata,
+} from "./planner/plan";
+export {
+	type HeldMarket,
+	type HeldMarketVerdict,
+	MARKET_RANKER_CONFIG,
+	MARKET_RANKER_VERSION,
+	type MarketRankerConfig,
+	type MarketRankInput,
+	type MarketRankRequest,
+	type MarketRankResult,
+	marketRankerHysteresisRule,
+	type RankedMarket,
+	rankMarkets,
+	scoreMarket,
+} from "./planner/rank-markets";
+export {
+	MARKET_MAKER_STALE_CHECK_VERSION,
+	staleOwnedBids,
+} from "./planner/stale-bids";

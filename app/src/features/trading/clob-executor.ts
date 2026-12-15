@@ -9,7 +9,7 @@
  *   - EXECUTOR_SEAM_IS_PLACE_ORDER_FN — callers inject `placeOrder`, not the adapter instance. Stack tests substitute without monkey-patching.
  *   - NO_STATIC_CLOB_IMPORT — this module MUST NOT import `@polymarket/clob-client`; Biome `noRestrictedImports` enforces at review.
  *   - BOUNDED_METRIC_RESULT — the `result` label is one of {ok, rejected, error}.
- *   - TRADING_IS_GENERIC — MUST NOT import from `features/copy-trade/` or `features/wallet-watch/`.
+ *   - TRADING_IS_GENERIC — MUST NOT import from `features/algorithms/` or `features/wallet-watch/`.
  * Side-effects: logger + metrics calls only (both are caller-supplied sinks; default no-op).
  * @public
  */

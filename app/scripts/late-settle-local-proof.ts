@@ -22,7 +22,7 @@ import {
 	createLateSettleMemory,
 	type LateSettleLedgerPort,
 	runLateSettleTick,
-} from "../src/features/copy-trade/late-settle/runtime";
+} from "../src/features/algorithms/late-settle/runtime";
 import type { LedgerRow } from "../src/features/trading";
 
 const ticks = Number(process.argv[2] ?? 1);
