@@ -21,28 +21,28 @@
  */
 
 import type {
-  PolyAccountReadOperationId,
-  PolyResearchCopyTradeInvestigationEvidenceQuery,
-  PolyResearchCopyTradeInvestigationEvidenceResponse,
-  PolyResearchCopyTradeInvestigationQuery,
-  PolyResearchCopyTradeInvestigationResponse,
-  PolyResearchCopyTradePnlQuery,
-  PolyResearchCopyTradePnlResponse,
+	PolyAccountReadOperationId,
+	PolyResearchCopyTradeInvestigationEvidenceQuery,
+	PolyResearchCopyTradeInvestigationEvidenceResponse,
+	PolyResearchCopyTradeInvestigationQuery,
+	PolyResearchCopyTradeInvestigationResponse,
+	PolyResearchCopyTradePnlQuery,
+	PolyResearchCopyTradePnlResponse,
 } from "@cogni/poly-node-contracts";
 
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
 import {
-  getCopyTradeInvestigationEvidence,
-  getCopyTradeInvestigationSummary,
-  InvalidInvestigationCapturedAtError,
-  InvalidInvestigationCursorError,
+	getCopyTradeInvestigationEvidence,
+	getCopyTradeInvestigationSummary,
+	InvalidInvestigationCapturedAtError,
+	InvalidInvestigationCursorError,
 } from "@/features/wallet-analysis/server/copy-trade-investigation-service";
 import { getCopyTradePnlForTenant } from "@/features/wallet-analysis/server/copy-trade-pnl-service";
 import { EVENT_NAMES, type EventName } from "@/shared/observability";
 
 import type {
-  AccountReadHandler,
-  AccountReadStatus,
+	AccountReadHandler,
+	AccountReadStatus,
 } from "./execute-account-read";
 
 /**
@@ -52,37 +52,39 @@ import type {
  * Loki contract, and the `operationId` field now disambiguates them.
  */
 export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
-  PolyAccountReadOperationId,
-  EventName
+	PolyAccountReadOperationId,
+	EventName
 > = {
-  "poly.research-copy-trade-pnl.v1":
-    EVENT_NAMES.POLY_RESEARCH_COPY_TRADE_PNL_COMPLETE,
-  "poly.research-copy-trade-investigation.v1":
-    EVENT_NAMES.POLY_RESEARCH_COPY_TRADE_INVESTIGATION_COMPLETE,
-  "poly.research-copy-trade-investigation-evidence.v1":
-    EVENT_NAMES.POLY_RESEARCH_COPY_TRADE_INVESTIGATION_COMPLETE,
-  // task.1791070959 — copy-operations reads. Each gets its OWN terminal event;
-  // the two new capabilities are separate Loki streams because they have
-  // different cardinality and are alerted on differently.
+	"poly.research-copy-trade-pnl.v1":
+		EVENT_NAMES.POLY_RESEARCH_COPY_TRADE_PNL_COMPLETE,
+	"poly.research-copy-trade-investigation.v1":
+		EVENT_NAMES.POLY_RESEARCH_COPY_TRADE_INVESTIGATION_COMPLETE,
+	"poly.research-copy-trade-investigation-evidence.v1":
+		EVENT_NAMES.POLY_RESEARCH_COPY_TRADE_INVESTIGATION_COMPLETE,
+	// task.1791070959 — copy-operations reads. Each gets its OWN terminal event;
+	// the two new capabilities are separate Loki streams because they have
+	// different cardinality and are alerted on differently.
 	"poly.account.algorithms.v1": EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_COMPLETE,
-  "poly.account.copy-setup.v1": EVENT_NAMES.POLY_ACCOUNT_COPY_SETUP_COMPLETE,
-  "poly.account.recent-attempts.v1":
-    EVENT_NAMES.POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE,
-  "poly.account.target-positions.v1":
-    EVENT_NAMES.POLY_ACCOUNT_TARGET_POSITIONS_COMPLETE,
-  // story.5031 S3 — saved market-delta rows and their SQL aggregates.
-  "poly.account.market-deltas.v1":
-    EVENT_NAMES.POLY_ACCOUNT_MARKET_DELTAS_COMPLETE,
-  // task.1791071044 — algorithm net P&L over the order ledger and saved payouts.
-  "poly.account.algorithm-net-pnl.v1":
-    EVENT_NAMES.POLY_ACCOUNT_ALGORITHM_NET_PNL_COMPLETE,
-  "poly.copy-trade.orders.v1": EVENT_NAMES.POLY_COPY_TRADE_ORDERS_COMPLETE,
-  // task.1791070962 — the portfolio snapshot. Both of its transports (the
-  // owner dashboard and the delegated agent route) share this one event, so
-  // `operationId` identifies the capability and parity assertions compare one
-  // stream rather than two (CAPABILITY_DEFINED_ONCE).
-  "poly.account.portfolio-snapshot.v1":
-    EVENT_NAMES.POLY_WALLET_DASHBOARD_COMPLETE,
+	"poly.account.copy-setup.v1": EVENT_NAMES.POLY_ACCOUNT_COPY_SETUP_COMPLETE,
+	"poly.account.recent-attempts.v1":
+		EVENT_NAMES.POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE,
+	"poly.account.target-positions.v1":
+		EVENT_NAMES.POLY_ACCOUNT_TARGET_POSITIONS_COMPLETE,
+	// story.5031 S3 — saved market-delta rows and their SQL aggregates.
+	"poly.account.market-deltas.v1":
+		EVENT_NAMES.POLY_ACCOUNT_MARKET_DELTAS_COMPLETE,
+	// task.1791071044 — algorithm net P&L over the order ledger and saved payouts.
+	"poly.account.algorithm-net-pnl.v1":
+		EVENT_NAMES.POLY_ACCOUNT_ALGORITHM_NET_PNL_COMPLETE,
+	"poly.copy-trade.orders.v1": EVENT_NAMES.POLY_COPY_TRADE_ORDERS_COMPLETE,
+	// task.1791070962 — the portfolio snapshot. Both of its transports (the
+	// owner dashboard and the delegated agent route) share this one event, so
+	// `operationId` identifies the capability and parity assertions compare one
+	// stream rather than two (CAPABILITY_DEFINED_ONCE).
+	"poly.account.portfolio-snapshot.v1":
+		EVENT_NAMES.POLY_WALLET_DASHBOARD_COMPLETE,
+	"poly.account.maker-ledger-snapshot.v1":
+		EVENT_NAMES.POLY_ACCOUNT_MAKER_LEDGER_SNAPSHOT_COMPLETE,
 };
 
 /**
@@ -98,60 +100,60 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 function asPnlServiceDb(
 	tx: AgentGrantTransaction,
 ): Parameters<typeof getCopyTradePnlForTenant>[0] {
-  return tx as unknown as Parameters<typeof getCopyTradePnlForTenant>[0];
+	return tx as unknown as Parameters<typeof getCopyTradePnlForTenant>[0];
 }
 
 /** Per-market copy-trade execution rollup. Arity adapted; query unchanged. */
 export const copyTradePnlAccountReadHandler: AccountReadHandler<
-  PolyResearchCopyTradePnlQuery,
-  PolyResearchCopyTradePnlResponse
+	PolyResearchCopyTradePnlQuery,
+	PolyResearchCopyTradePnlResponse
 > = (tx, input) =>
-  getCopyTradePnlForTenant(
-    asPnlServiceDb(tx),
-    input.billing_account_id,
-    input.mode,
-    {
-      ...(input.since !== undefined ? { since: input.since } : {}),
-      ...(input.until !== undefined ? { until: input.until } : {}),
+	getCopyTradePnlForTenant(
+		asPnlServiceDb(tx),
+		input.billing_account_id,
+		input.mode,
+		{
+			...(input.since !== undefined ? { since: input.since } : {}),
+			...(input.until !== undefined ? { until: input.until } : {}),
 		},
-  );
+	);
 
 /** Terminal-event counts for the P/L rollup. */
 export function copyTradePnlExtra(context: {
-  data: PolyResearchCopyTradePnlResponse | null;
+	data: PolyResearchCopyTradePnlResponse | null;
 }): Record<string, unknown> {
-  return {
-    marketsCount: context.data?.markets.length ?? 0,
-    fillsCount: context.data?.summary.fills_count ?? 0,
-  };
+	return {
+		marketsCount: context.data?.markets.length ?? 0,
+		fillsCount: context.data?.summary.fills_count ?? 0,
+	};
 }
 
 /** Bounded saved-facts snapshot for one market. Already `(tx, query)`. */
 export const copyTradeInvestigationAccountReadHandler: AccountReadHandler<
-  PolyResearchCopyTradeInvestigationQuery,
-  PolyResearchCopyTradeInvestigationResponse
+	PolyResearchCopyTradeInvestigationQuery,
+	PolyResearchCopyTradeInvestigationResponse
 > = (tx, input) => getCopyTradeInvestigationSummary(tx, input);
 
 /** Terminal-event counts for the investigation snapshot. */
 export function copyTradeInvestigationExtra(context: {
-  status: AccountReadStatus;
-  data: PolyResearchCopyTradeInvestigationResponse | null;
+	status: AccountReadStatus;
+	data: PolyResearchCopyTradeInvestigationResponse | null;
 }): Record<string, unknown> {
-  const data = context.data;
-  return {
-    evidenceCount: data
-      ? data.aggregates.fills.count + data.aggregates.decisions.count
-      : 0,
-    ...(context.status === "ok" && data
-      ? { complete: data.completeness.complete }
-      : {}),
-  };
+	const data = context.data;
+	return {
+		evidenceCount: data
+			? data.aggregates.fills.count + data.aggregates.decisions.count
+			: 0,
+		...(context.status === "ok" && data
+			? { complete: data.completeness.complete }
+			: {}),
+	};
 }
 
 /** One cursor-paginated evidence page. Already `(tx, query)`. */
 export const copyTradeInvestigationEvidenceAccountReadHandler: AccountReadHandler<
-  PolyResearchCopyTradeInvestigationEvidenceQuery,
-  PolyResearchCopyTradeInvestigationEvidenceResponse
+	PolyResearchCopyTradeInvestigationEvidenceQuery,
+	PolyResearchCopyTradeInvestigationEvidenceResponse
 > = (tx, input) => getCopyTradeInvestigationEvidence(tx, input);
 
 /**
@@ -161,22 +163,22 @@ export const copyTradeInvestigationEvidenceAccountReadHandler: AccountReadHandle
 export function classifyInvestigationEvidenceError(
 	error: unknown,
 ): "invalid_input" | undefined {
-  return error instanceof InvalidInvestigationCursorError ||
-    error instanceof InvalidInvestigationCapturedAtError
-    ? "invalid_input"
-    : undefined;
+	return error instanceof InvalidInvestigationCursorError ||
+		error instanceof InvalidInvestigationCapturedAtError
+		? "invalid_input"
+		: undefined;
 }
 
 /** Terminal-event counts for one evidence page. */
 export function copyTradeInvestigationEvidenceExtra(context: {
-  status: AccountReadStatus;
-  input: PolyResearchCopyTradeInvestigationEvidenceQuery | null;
-  data: PolyResearchCopyTradeInvestigationEvidenceResponse | null;
+	status: AccountReadStatus;
+	input: PolyResearchCopyTradeInvestigationEvidenceQuery | null;
+	data: PolyResearchCopyTradeInvestigationEvidenceResponse | null;
 }): Record<string, unknown> {
-  const data = context.data;
-  return {
-    ...(context.input ? { evidenceKind: context.input.kind } : {}),
-    evidenceCount: context.status === "ok" && data ? data.items.length : 0,
-    ...(context.status === "ok" && data ? { truncated: data.truncated } : {}),
-  };
+	const data = context.data;
+	return {
+		...(context.input ? { evidenceKind: context.input.kind } : {}),
+		evidenceCount: context.status === "ok" && data ? data.items.length : 0,
+		...(context.status === "ok" && data ? { truncated: data.truncated } : {}),
+	};
 }

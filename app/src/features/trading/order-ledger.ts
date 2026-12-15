@@ -27,72 +27,93 @@
 import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
 import {
-  polyAlgorithmInputSnapshots,
-  polyCopyTradeDecisions,
-  polyCopyTradeFills,
+	polyAlgorithmInputSnapshots,
+	polyCopyTradeDecisions,
+	polyCopyTradeFills,
 } from "@cogni/poly-db-schema/copy-trade";
 import type { OrderIntent } from "@cogni/poly-market-provider";
 import {
-  and,
-  count,
-  desc,
-  eq,
-  gte,
-  inArray,
-  lt,
-  or,
-  sql,
-  sum,
+	and,
+	count,
+	desc,
+	eq,
+	gte,
+	inArray,
+	lt,
+	or,
+	sql,
+	sum,
 } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { parseUnits } from "viem";
 import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
-import { EVENT_NAMES } from "@/shared/observability/events";
-import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
-import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-identity";
-import { finalCancellationObservation, ledgerFinalCancellationUsdc } from "./ledger-lifecycle";
 import {
-  type DbTimingMarks,
-  STATEMENT_EXEC_MS_SQL,
-  timeDbOnPool,
+	acceptedReservation,
+	activeRestingPosition,
+	finalCancellationCost,
+	finalCancellationProven,
+	intendedReservation,
+	nonExecutionProven,
+	notPositionTerminal,
+	pendingCutoffSql,
+	restingOrder,
+	unresolvedOrder,
+} from "@/shared/db/order-ledger-predicates";
+import { EVENT_NAMES } from "@/shared/observability/events";
+import {
+	diagnosticTokenId,
+	summarizeOrderTokens,
+} from "@/shared/util/order-token-diagnostics";
+import {
+	assertCanonicalTokenId,
+	isCanonicalTokenId,
+} from "@/shared/util/token-identity";
+import {
+	finalCancellationObservation,
+	ledgerFinalCancellationUsdc,
+} from "./ledger-lifecycle";
+import {
+	type DbTimingMarks,
+	STATEMENT_EXEC_MS_SQL,
+	timeDbOnPool,
 } from "./ledger-timing";
 
 import {
-  type AlgorithmExposureRow,
-  AlreadyRestingError,
-  type DecisionBatchRow,
-  type InsertPendingInput,
-  type LedgerCancelReason,
-  type LedgerMode,
-  type LedgerPositionLifecycle,
-  type LedgerRow,
-  type LedgerStatus,
-  type ListOpenOrPendingOptions,
-  type ListRecentOptions,
-  type ListTenantPositionsOptions,
-  type MarketExposureRow,
-  type MarkPositionClosedByAssetInput,
-  type MarkPositionLifecycleByAssetInput,
-  type MarkPositionLifecycleByConditionIdInput,
-  type NonExecutionProof,
-  type OpenOrderRow,
-  type OrderLedger,
-  type OrderLedgerAlgorithmInputSnapshot,
-  PositionCapReachedError,
-  type PositionIntentAggregate,
-  type QuotePendingInput,
-  type RecordDecisionInput,
-  SELF_MANAGED_QUOTE_ALGORITHM_ID,
-  SELF_MANAGED_SWEEP_AFTER_MINUTES,
-  type StateSnapshot,
-  type SyncHealthSummary,
-  type TenantContext,
-  type TenantOrderLedger,
-  type TenantScopedInsertPendingInput,
-  type TenantScopedRecordDecisionInput,
-  type UpdateStatusInput,
-  type VenueCancelFinalObservation,
+	type AlgorithmExposureRow,
+	AlreadyRestingError,
+	type DecisionBatchRow,
+	type InsertPendingInput,
+	type LedgerCancelReason,
+	type LedgerMode,
+	type LedgerPositionLifecycle,
+	type LedgerRow,
+	type LedgerStatus,
+	type ListOpenOrPendingOptions,
+	type ListRecentOptions,
+	type ListTenantPositionsOptions,
+	type MarketExposureRow,
+	type MarkPositionClosedByAssetInput,
+	type MarkPositionLifecycleByAssetInput,
+	type MarkPositionLifecycleByConditionIdInput,
+	type NonExecutionProof,
+	type OpenOrderRow,
+	type OrderLedger,
+	type OrderLedgerAlgorithmInputSnapshot,
+	PositionCapReachedError,
+	type PositionIntentAggregate,
+	type QuotePendingInput,
+	type RecordDecisionInput,
+	SELF_MANAGED_QUOTE_ALGORITHM_ID,
+	SELF_MANAGED_SWEEP_AFTER_MINUTES,
+	type StateSnapshot,
+	type SyncHealthSummary,
+	type TenantContext,
+	type TenantOrderLedger,
+	type TenantScopedInsertPendingInput,
+	type TenantScopedRecordDecisionInput,
+	type UpdateStatusInput,
+	type VenueCancelFinalObservation,
 } from "./order-ledger.types";
 import { noteLedgerInsertMs } from "./place-timing";
 
@@ -126,73 +147,73 @@ export const SNAPSHOT_DEDUP_ROW_CAP = 5000;
 
 /** Dependencies injected at the `bootstrap/container.ts` boundary. */
 export interface OrderLedgerDeps {
-  /** Optional common action deadline; the caller owns/cancels the injected DB client. */
-  tenantLifetime?: { signal: AbortSignal; deadlineAt: number };
-  /**
-   * Drizzle client used by the LEGACY root surface — `serviceDb` (BYPASSRLS).
-   * Every per-tenant op carries an explicit `billing_account_id` filter
-   * inside the query (bug.5022). Used by:
-   *   - the legacy `snapshotState(target_id, billing_account_id)` form
-   *     (back-compat for non-mirror-pipeline callers; task.5012 migrates),
-   *   - the COID-keyed mutations (`markOrderId`, `markError`, `markCanceled`,
-   *     `updateStatus`, `markSynced`) — looked up by client_order_id which
-   *     is tenant-unique by hash; called from cross-tenant contexts
-   *     (the reconciler iterating all rows),
-   *   - the explicitly cross-tenant ops (`findStaleOpen`,
-   *     `listOpenOrPending`, `syncHealthSummary`) — documented as such on
-   *     the root `OrderLedger` interface (`CROSS_TENANT_OPS_NAMED_EXPLICITLY`).
-   * Per-tenant callers MUST use `OrderLedger.forTenant(ctx)` — that path
-   * routes through `appDb` + `withTenantScope` for both reads and writes.
-   *
-   * Driver: `PostgresJsDatabase`. The bootstrap container exposes both
-   * `serviceDb` and `appDb` as postgres-js clients (see
-   * `packages/db-client/src/build-client.ts`); the historical
-   * `NodePgDatabase` cast on this field was a TypeScript fiction, not a
-   * real driver split.
-   */
-  db: PostgresJsDatabase<Record<string, unknown>>;
-  /**
-   * bug.5129 — the trading hot-path pool (service role, BYPASSRLS, same
-   * credentials as `db`) for the per-order writes on the placement path:
-   * `markOrderId`, `markError`, `markCanceled`. Single-row statements keyed by
-   * `client_order_id`, so they never queue behind job scans on `db`.
-   * Absent = `db`, identical to before.
-   */
-  hotDb?: PostgresJsDatabase<Record<string, unknown>>;
-  /**
-   * Drizzle client wired to the RLS-enforced `app_user` role. Used by every
-   * read on the `TenantOrderLedger` returned by `forTenant(ctx)` — wrapped
-   * in `withTenantScope(appDb, ctx.created_by_user_id, ...)` so the
-   * row-level security policy on `poly_copy_trade_{fills,decisions}`
-   * (keyed on `current_setting('app.current_user_id', true)`) becomes the
-   * runtime DB-layer backstop even if an explicit `eq(billingAccountId, ...)`
-   * filter is forgotten. See bug.5022.
-   *
-   * Optional only to keep unit-test setups that don't exercise the
-   * `forTenant(...)` surface from having to wire it; calling `forTenant(ctx)`
-   * without `appDb` throws at runtime with a clear error.
-   */
-  appDb?: PostgresJsDatabase<Record<string, unknown>>;
-  /** Pino logger. Bind `component: "order-ledger"` at the caller if desired. */
-  logger: Logger;
-  /**
-   * MODE_STAMPED_FROM_ACCOUNT — the ledger is the single write authority for
-   * `poly_copy_trade_{fills,decisions}.mode`, and the mode of a row is a
-   * property of the account that produced it. Resolved per write from the
-   * account's `poly_wallet_connections.kind`, NOT from a process-wide env var
-   * read once at construction (the pre-0082 `paperEnforceMode` dep, which made
-   * every row on a pod carry the same label).
-   *
-   * Required, and deliberately so: there is no honest fallback. Defaulting to
-   * `'live'` is how a simulated fill gets filed as real money, and defaulting
-   * to `'paper'` hides a real one. Bootstrap wires the SAME resolver the
-   * executor factory dispatches on (`VENUE_RESOLVED_FROM_ACCOUNT`), so the
-   * stamped mode and the venue that produced the row cannot disagree.
-   *
-   * A resolver failure propagates: the write fails loudly rather than landing a
-   * row whose mode is a guess.
-   */
-  resolveExecutionMode: (billingAccountId: string) => Promise<LedgerMode>;
+	/** Optional common action deadline; the caller owns/cancels the injected DB client. */
+	tenantLifetime?: { signal: AbortSignal; deadlineAt: number };
+	/**
+	 * Drizzle client used by the LEGACY root surface — `serviceDb` (BYPASSRLS).
+	 * Every per-tenant op carries an explicit `billing_account_id` filter
+	 * inside the query (bug.5022). Used by:
+	 *   - the legacy `snapshotState(target_id, billing_account_id)` form
+	 *     (back-compat for non-mirror-pipeline callers; task.5012 migrates),
+	 *   - the COID-keyed mutations (`markOrderId`, `markError`, `markCanceled`,
+	 *     `updateStatus`, `markSynced`) — looked up by client_order_id which
+	 *     is tenant-unique by hash; called from cross-tenant contexts
+	 *     (the reconciler iterating all rows),
+	 *   - the explicitly cross-tenant ops (`findStaleOpen`,
+	 *     `listOpenOrPending`, `syncHealthSummary`) — documented as such on
+	 *     the root `OrderLedger` interface (`CROSS_TENANT_OPS_NAMED_EXPLICITLY`).
+	 * Per-tenant callers MUST use `OrderLedger.forTenant(ctx)` — that path
+	 * routes through `appDb` + `withTenantScope` for both reads and writes.
+	 *
+	 * Driver: `PostgresJsDatabase`. The bootstrap container exposes both
+	 * `serviceDb` and `appDb` as postgres-js clients (see
+	 * `packages/db-client/src/build-client.ts`); the historical
+	 * `NodePgDatabase` cast on this field was a TypeScript fiction, not a
+	 * real driver split.
+	 */
+	db: PostgresJsDatabase<Record<string, unknown>>;
+	/**
+	 * bug.5129 — the trading hot-path pool (service role, BYPASSRLS, same
+	 * credentials as `db`) for the per-order writes on the placement path:
+	 * `markOrderId`, `markError`, `markCanceled`. Single-row statements keyed by
+	 * `client_order_id`, so they never queue behind job scans on `db`.
+	 * Absent = `db`, identical to before.
+	 */
+	hotDb?: PostgresJsDatabase<Record<string, unknown>>;
+	/**
+	 * Drizzle client wired to the RLS-enforced `app_user` role. Used by every
+	 * read on the `TenantOrderLedger` returned by `forTenant(ctx)` — wrapped
+	 * in `withTenantScope(appDb, ctx.created_by_user_id, ...)` so the
+	 * row-level security policy on `poly_copy_trade_{fills,decisions}`
+	 * (keyed on `current_setting('app.current_user_id', true)`) becomes the
+	 * runtime DB-layer backstop even if an explicit `eq(billingAccountId, ...)`
+	 * filter is forgotten. See bug.5022.
+	 *
+	 * Optional only to keep unit-test setups that don't exercise the
+	 * `forTenant(...)` surface from having to wire it; calling `forTenant(ctx)`
+	 * without `appDb` throws at runtime with a clear error.
+	 */
+	appDb?: PostgresJsDatabase<Record<string, unknown>>;
+	/** Pino logger. Bind `component: "order-ledger"` at the caller if desired. */
+	logger: Logger;
+	/**
+	 * MODE_STAMPED_FROM_ACCOUNT — the ledger is the single write authority for
+	 * `poly_copy_trade_{fills,decisions}.mode`, and the mode of a row is a
+	 * property of the account that produced it. Resolved per write from the
+	 * account's `poly_wallet_connections.kind`, NOT from a process-wide env var
+	 * read once at construction (the pre-0082 `paperEnforceMode` dep, which made
+	 * every row on a pod carry the same label).
+	 *
+	 * Required, and deliberately so: there is no honest fallback. Defaulting to
+	 * `'live'` is how a simulated fill gets filed as real money, and defaulting
+	 * to `'paper'` hides a real one. Bootstrap wires the SAME resolver the
+	 * executor factory dispatches on (`VENUE_RESOLVED_FROM_ACCOUNT`), so the
+	 * stamped mode and the venue that produced the row cannot disagree.
+	 *
+	 * A resolver failure propagates: the write fails loudly rather than landing a
+	 * row whose mode is a guess.
+	 */
+	resolveExecutionMode: (billingAccountId: string) => Promise<LedgerMode>;
 }
 
 /** Postgres unique-violation SQLSTATE — partial unique index rejection. */
@@ -200,19 +221,19 @@ const PG_UNIQUE_VIOLATION = "23505";
 
 /** SQLSTATE of a driver error, or of the driver error a query wrapper carries as `cause`. */
 function sqlState(err: unknown): unknown {
-  if (typeof err !== "object" || err === null) return undefined;
-  const own = (err as { code?: unknown }).code;
-  if (own !== undefined) return own;
-  const cause = (err as { cause?: unknown }).cause;
-  return typeof cause === "object" && cause !== null
-    ? (cause as { code?: unknown }).code
-    : undefined;
+	if (typeof err !== "object" || err === null) return undefined;
+	const own = (err as { code?: unknown }).code;
+	if (own !== undefined) return own;
+	const cause = (err as { cause?: unknown }).cause;
+	return typeof cause === "object" && cause !== null
+		? (cause as { code?: unknown }).code
+		: undefined;
 }
 
 function parseLimitPrice(raw: string | null): number | null {
-  if (raw === null) return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
+	if (raw === null) return null;
+	const n = Number(raw);
+	return Number.isFinite(n) ? n : null;
 }
 
 const DEFAULT_LIST_LIMIT = 50;
@@ -253,101 +274,34 @@ function readAlgorithmLineage(value: unknown): StoredAlgorithmLineage | null {
 
 /** Fixed-width UTC day window ending at `capturedAt`, oldest → newest. */
 function buildUtcDayWindow(capturedAt: Date, windowDays: number): string[] {
-  const todayUtc = Date.UTC(
-    capturedAt.getUTCFullYear(),
-    capturedAt.getUTCMonth(),
+	const todayUtc = Date.UTC(
+		capturedAt.getUTCFullYear(),
+		capturedAt.getUTCMonth(),
 		capturedAt.getUTCDate(),
-  );
-  const days: string[] = [];
-  for (let i = windowDays - 1; i >= 0; i--) {
-    days.push(new Date(todayUtc - i * MS_PER_DAY).toISOString().slice(0, 10));
-  }
-  return days;
+	);
+	const days: string[] = [];
+	for (let i = windowDays - 1; i >= 0; i--) {
+		days.push(new Date(todayUtc - i * MS_PER_DAY).toISOString().slice(0, 10));
+	}
+	return days;
 }
-  /** @internal exported for unit tests (bug.5060). */
+/** @internal exported for unit tests (bug.5060). */
 export function monotonicLedgerStatus(
-    current: string,
-		observed: LedgerStatus,
-  ): LedgerStatus {
-    if (current === "filled") return current;
-    // bug.5060 — a local cancel acknowledgement (resting-sweep `markCanceled`)
-    // is not venue truth: an order matched before/while the cancel landed.
-    // Authenticated fill observations beat the cancel; other statuses cannot
-    // resurrect a canceled row.
-    if (current === "canceled") {
-      return observed === "filled" || observed === "partial"
-        ? observed
-        : current;
-    }
-    return observed;
-  }
+	current: string,
+	observed: LedgerStatus,
+): LedgerStatus {
+	if (current === "filled") return current;
+	// bug.5060 — a local cancel acknowledgement (resting-sweep `markCanceled`)
+	// is not venue truth: an order matched before/while the cancel landed.
+	// Authenticated fill observations beat the cancel; other statuses cannot
+	// resurrect a canceled row.
+	if (current === "canceled") {
+		return observed === "filled" || observed === "partial" ? observed : current;
+	}
+	return observed;
+}
 
-const nonTerminalPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} NOT IN ('closed','redeemed','loser','dust','abandoned'))`;
-const activeRestingPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved','open','closing'))`;
-const notPositionTerminal = nonTerminalPositionLifecycle;
-const activeRestingPosition = sql`${activeRestingPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
-// One reservation amount for the planning read AND the advisory-locked insert.
-// Legacy status/error labels and local cancellation acknowledgements are not
-// evidence that a request never executed. Only authenticated proof releases it.
-const intendedReservation = sql`CASE
-  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric > 0
-    THEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric
-  ELSE ('invalid_intent_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
-const acceptedReservation = sql`CASE
-  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric >= 0
-    THEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric
-  ELSE ('invalid_fill_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
-const nonExecutionProven = sql`(
-  ${polyCopyTradeFills.orderId} IS NULL AND ${acceptedReservation} = 0
-  AND COALESCE(${polyCopyTradeFills.shares}, 0) <= 0
-  AND ${polyCopyTradeFills.status} IN ('pending','error','canceled')
-  AND ${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source'
-    IN ('executor_authorize_denied','pre_dispatch_retirement','venue_explicit_rejection')
-  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'observed_at', '') IS NOT NULL
-  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'reason', '') IS NOT NULL
-)`;
-const finalCancellationCost = sql`CASE
-  WHEN ${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-    THEN (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric
-  ELSE NULL END`;
-const finalCancellationProven = sql`(
-  ${polyCopyTradeFills.orderId} IS NOT NULL
-  AND ((${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_get_order'
-      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'
-        IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt'))
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_trade_history'
-      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero')
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_cancel'
-      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'))
-  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'order_id' = ${polyCopyTradeFills.orderId}
-  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'status' = 'canceled'
-  AND (
-    (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'explicit_zero_size_matched'
-      AND ${finalCancellationCost} = 0)
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero'
-      AND ${finalCancellationCost} = 0)
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_associated_trades'
-      AND ${finalCancellationCost} > 0)
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'
-      AND ${polyCopyTradeFills.mode} = 'paper')
-  )
-  AND NULLIF(${polyCopyTradeFills.attributes}->'final_order_observation'->>'observed_at', '') IS NOT NULL
-  AND ${finalCancellationCost} >= ${acceptedReservation}
-  AND (COALESCE(${polyCopyTradeFills.shares}, 0) <= 0 OR (${acceptedReservation} > 0
-    AND ${finalCancellationCost} > 0))
-)`;
-// These are order predicates: a holding close cannot settle an order.
-const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AND (
-  ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
-  OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
-)`;
-// story.5039: the dedup / cancel-target read. Only an order that can still rest on the
-// book (pending, open, partial) blocks a placement or receives a cancel. `error` rows
-// and canceled rows without a proven final cancellation stay RESERVED (reservedIntentUsdc,
-// unresolvedOrder) and reconciled, but never read as resting: a rejected placement with no
-// order id would otherwise skip its token as already_resting forever, and a canceled row
-// would be re-cancelled every tick.
-const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
+// Predicates (`nonExecutionProven`, `unresolvedOrder`, `restingOrder`, etc.) live in `@/shared/db/order-ledger-predicates`.
 const reservedIntentUsdc = sql<string>`CASE
   WHEN ${nonExecutionProven} THEN 0
   WHEN ${unresolvedOrder} THEN GREATEST(${intendedReservation}, ${acceptedReservation})
@@ -375,365 +329,411 @@ const hasPositionLifecycleOrExecution = sql`(
  * null. Pure — testable in isolation.
  */
 function materializeIntentAggregates(
-  rows: Array<{
-    market_id: string;
-    token_id: string | null;
-    net_shares: string;
-    gross_usdc_in: string;
-    gross_shares_in: string;
+	rows: Array<{
+		market_id: string;
+		token_id: string | null;
+		net_shares: string;
+		gross_usdc_in: string;
+		gross_shares_in: string;
 	}>,
 ): PositionIntentAggregate[] {
-  const out: PositionIntentAggregate[] = [];
-  for (const row of rows) {
-    if (row.token_id === null) continue;
-    out.push({
-      market_id: row.market_id,
-      token_id: row.token_id,
-      net_shares: Number(row.net_shares),
-      gross_usdc_in: Number(row.gross_usdc_in),
-      gross_shares_in: Number(row.gross_shares_in),
-    });
-  }
-  return out;
+	const out: PositionIntentAggregate[] = [];
+	for (const row of rows) {
+		if (row.token_id === null) continue;
+		out.push({
+			market_id: row.market_id,
+			token_id: row.token_id,
+			net_shares: Number(row.net_shares),
+			gross_usdc_in: Number(row.gross_usdc_in),
+			gross_shares_in: Number(row.gross_shares_in),
+		});
+	}
+	return out;
 }
 
 export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
-  const log = deps.logger.child({ component: "order-ledger" });
-  // bug.5129 — per-order placement writes go to the trading hot-path pool when wired.
-  // HOT_WRITE_FALLS_BACK: a failed hot-pool write (53300, statement timeout, dead
-  // connection) is retried ONCE on the shared service pool. Each of these writes
-  // is idempotent by client_order_id (markReceipt is monotonic), so a retry after
-  // an ambiguous failure cannot double-apply.
-  // task.1791071087 (LEDGER_TIMING): each attempt records its pool's wait and exec
-  // time into the caller's open ledger-op record (`ledger-timing.ts`).
-  const onHotPool = async <T>(
-    op: "mark_order_id" | "mark_error" | "mark_canceled",
-    clientOrderId: string,
-    write: (db: AnyDb, marks: DbTimingMarks) => Promise<T>,
-  ): Promise<T> => {
-    if (!deps.hotDb || deps.hotDb === deps.db) {
-      return timeDbOnPool("service", (marks) => write(deps.db, marks));
-    }
-    const hotDb = deps.hotDb;
-    try {
-      return await timeDbOnPool("trading", (marks) => write(hotDb, marks));
-    } catch (err) {
-      log.warn(
-        {
-          event: EVENT_NAMES.POLY_LEDGER_HOT_POOL_FALLBACK,
-          op,
-          client_order_id: clientOrderId,
-          err: err instanceof Error ? err.message : String(err),
-        },
-        "trading pool write failed; retrying once on the service pool",
-      );
-      return timeDbOnPool("service", (marks) => write(deps.db, marks));
-    }
-  };
+	const log = deps.logger.child({ component: "order-ledger" });
+	// bug.5129 — per-order placement writes go to the trading hot-path pool when wired.
+	// HOT_WRITE_FALLS_BACK: a failed hot-pool write (53300, statement timeout, dead
+	// connection) is retried ONCE on the shared service pool. Each of these writes
+	// is idempotent by client_order_id (markReceipt is monotonic), so a retry after
+	// an ambiguous failure cannot double-apply.
+	// task.1791071087 (LEDGER_TIMING): each attempt records its pool's wait and exec
+	// time into the caller's open ledger-op record (`ledger-timing.ts`).
+	const onHotPool = async <T>(
+		op: "mark_order_id" | "mark_error" | "mark_canceled",
+		clientOrderId: string,
+		write: (db: AnyDb, marks: DbTimingMarks) => Promise<T>,
+	): Promise<T> => {
+		if (!deps.hotDb || deps.hotDb === deps.db) {
+			return timeDbOnPool("service", (marks) => write(deps.db, marks));
+		}
+		const hotDb = deps.hotDb;
+		try {
+			return await timeDbOnPool("trading", (marks) => write(hotDb, marks));
+		} catch (err) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LEDGER_HOT_POOL_FALLBACK,
+					op,
+					client_order_id: clientOrderId,
+					err: err instanceof Error ? err.message : String(err),
+				},
+				"trading pool write failed; retrying once on the service pool",
+			);
+			return timeDbOnPool("service", (marks) => write(deps.db, marks));
+		}
+	};
 
-  // `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
-  // transaction around each tenant-scoped read so Postgres RLS on
-  // `poly_copy_trade_{fills,decisions}` (keyed on `current_setting('app.current_user_id',
-  // true)`) becomes the runtime backstop — even if a future query forgets the
-  // explicit `eq(billingAccountId, ...)` filter, RLS will still strip rows
-  // owned by another user. The four read methods (snapshotState,
-  // cumulativeIntentForMarketToken, hasOpenForMarket, findOpenForMarket) all
-  // go through this path. The two writes (insertPending, recordDecision)
-  // continue to use `deps.db` (serviceDb) and stamp `billing_account_id` /
-  // `created_by_user_id` explicitly in the row values — they were never the
-  // bug.5022 leak surface; task.5012 migrates them onto withTenantScope too.
-  // `root` is referenced lazily; the arrow bodies execute after init.
-  const buildTenantSurface = (ctx: TenantContext): TenantOrderLedger => {
-    const appDb = deps.appDb;
-    if (!appDb) {
-      throw new Error(
+	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
+	// transaction around each tenant-scoped read so Postgres RLS on
+	// `poly_copy_trade_{fills,decisions}` (keyed on `current_setting('app.current_user_id',
+	// true)`) becomes the runtime backstop — even if a future query forgets the
+	// explicit `eq(billingAccountId, ...)` filter, RLS will still strip rows
+	// owned by another user. The four read methods (snapshotState,
+	// cumulativeIntentForMarketToken, hasOpenForMarket, findOpenForMarket) all
+	// go through this path. The two writes (insertPending, recordDecision)
+	// continue to use `deps.db` (serviceDb) and stamp `billing_account_id` /
+	// `created_by_user_id` explicitly in the row values — they were never the
+	// bug.5022 leak surface; task.5012 migrates them onto withTenantScope too.
+	// `root` is referenced lazily; the arrow bodies execute after init.
+	const buildTenantSurface = (ctx: TenantContext): TenantOrderLedger => {
+		const appDb = deps.appDb;
+		if (!appDb) {
+			throw new Error(
 				"OrderLedger.forTenant(ctx) requires deps.appDb to be wired (RLS-enforced app_user role). Pass appDb when constructing the ledger — see nodes/poly/app/src/bootstrap/container.ts.",
-      );
-    }
-    const actor = userActor(toUserId(ctx.created_by_user_id));
-    // LEDGER_TIMING: wait = until the RLS transaction runs its first ledger
-    // statement (pool acquire, BEGIN, SET LOCAL); exec = the rest.
-    const scoped = <T>(fn: Parameters<typeof withTenantScope<T, Record<string, unknown>>>[2]) =>
-      timeDbOnPool("app", (marks) =>
-        withTenantScope(
-          appDb,
-          actor,
-          (tx) => {
-            marks.held();
-            return fn(tx);
-          },
-          deps.tenantLifetime,
-        ),
-      );
-    return {
-      snapshotState: (target_id) =>
-        scoped(async (tx) =>
+			);
+		}
+		const actor = userActor(toUserId(ctx.created_by_user_id));
+		// LEDGER_TIMING: wait = until the RLS transaction runs its first ledger
+		// statement (pool acquire, BEGIN, SET LOCAL); exec = the rest.
+		const scoped = <T>(
+			fn: Parameters<typeof withTenantScope<T, Record<string, unknown>>>[2],
+		) =>
+			timeDbOnPool("app", (marks) =>
+				withTenantScope(
+					appDb,
+					actor,
+					(tx) => {
+						marks.held();
+						return fn(tx);
+					},
+					deps.tenantLifetime,
+				),
+			);
+		return {
+			snapshotState: (target_id) =>
+				scoped(async (tx) =>
 					snapshotStateOnDb(tx, target_id, ctx.billing_account_id),
-        ),
-      cumulativeIntentForMarketToken: (market_id, token_id) =>
-        cumulativeIntentFailClosed(
-          () => scoped(async (tx) =>
-            cumulativeIntentImpl(tx, ctx.billing_account_id, market_id, token_id),
-          ),
-          ctx.billing_account_id,
-          market_id,
-          token_id,
-        ),
-      hasOpenForMarket: (args) =>
-        scoped(async (tx) =>
-          hasOpenForMarketImpl(tx, {
-            billing_account_id: ctx.billing_account_id,
-            target_id: args.target_id,
-            market_id: args.market_id,
-            token_id: args.token_id,
+				),
+			cumulativeIntentForMarketToken: (market_id, token_id) =>
+				cumulativeIntentFailClosed(
+					() =>
+						scoped(async (tx) =>
+							cumulativeIntentImpl(
+								tx,
+								ctx.billing_account_id,
+								market_id,
+								token_id,
+							),
+						),
+					ctx.billing_account_id,
+					market_id,
+					token_id,
+				),
+			hasOpenForMarket: (args) =>
+				scoped(async (tx) =>
+					hasOpenForMarketImpl(tx, {
+						billing_account_id: ctx.billing_account_id,
+						target_id: args.target_id,
+						market_id: args.market_id,
+						token_id: args.token_id,
 					}),
-        ),
-      findOpenForMarket: (args) => {
-        assertCanonicalTokenId(args.token_id);
-        return scoped(async (tx) =>
-          findOpenForMarketImpl(tx, {
-            billing_account_id: ctx.billing_account_id,
-            target_id: args.target_id,
-            market_id: args.market_id,
-            token_id: args.token_id,
+				),
+			findOpenForMarket: (args) => {
+				assertCanonicalTokenId(args.token_id);
+				return scoped(async (tx) =>
+					findOpenForMarketImpl(tx, {
+						billing_account_id: ctx.billing_account_id,
+						target_id: args.target_id,
+						market_id: args.market_id,
+						token_id: args.token_id,
 					}),
-        );
-      },
-      findOpenForMarketSafetyCancellation: (args) => scoped(async (tx) =>
-        findOpenForMarketImpl(tx, { ...args, billing_account_id: ctx.billing_account_id })),
-      marketExposure: (market_id) =>
-        scoped(async (tx) =>
-          marketExposureImpl(tx, ctx.billing_account_id, market_id),
-        ),
-      algorithmExposureSince: (args) =>
-        scoped(async (tx) =>
-          algorithmExposureSinceImpl(tx, ctx.billing_account_id, args),
-        ),
-      // bug.5022 — writes also run inside `withTenantScope(appDb, ...)` so
-      // RLS on `poly_copy_trade_{fills,decisions}` enforces tenant isolation
-      // at the DB layer for inserts too, not just reads. The
-      // advisory_xact_lock inside `insertPendingOnDb`'s cap path holds for
-      // the lifetime of the outer withTenantScope tx (the inner
-      // `db.transaction(...)` becomes a SAVEPOINT under the outer tx) —
-      // serializing concurrent inserts on the same (billing, market, token)
-      // tuple, same semantics as the root path.
-      insertPending: async (input: TenantScopedInsertPendingInput) => {
-        // bug.5129: the executor's place_timing line reads this as ledger_insert_ms.
-        const insertStartedAt = performance.now();
-        // Venue read first, OUTSIDE the tenant transaction (see the `mode`
-        // param docs on `insertPendingOnDb`), unless the caller's executor
-        // already fixed it (task.1791071082).
-        const {
-          mode_override: modeOverride,
-          with_decision: withDecision,
-          ...pendingInput
-        } = input;
-        const mode =
-          modeOverride ?? (await deps.resolveExecutionMode(ctx.billing_account_id));
-        await scoped(async (tx) => {
-          // DECISION_IN_FIRST_INSERT: the decision row first, same transaction.
-          if (withDecision) {
-            await recordDecisionOnDb(
-              tx,
-              {
-                ...withDecision,
-                billing_account_id: ctx.billing_account_id,
-                created_by_user_id: ctx.created_by_user_id,
-              },
-              mode,
-            );
-          }
-          return insertPendingOnDb(
-            tx,
-            {
-              ...pendingInput,
-              billing_account_id: ctx.billing_account_id,
-              created_by_user_id: ctx.created_by_user_id,
-            },
+				);
+			},
+			findOpenForMarketSafetyCancellation: (args) =>
+				scoped(async (tx) =>
+					findOpenForMarketImpl(tx, {
+						...args,
+						billing_account_id: ctx.billing_account_id,
+					}),
+				),
+			marketExposure: (market_id) =>
+				scoped(async (tx) =>
+					marketExposureImpl(tx, ctx.billing_account_id, market_id),
+				),
+			algorithmExposureSince: (args) =>
+				scoped(async (tx) =>
+					algorithmExposureSinceImpl(tx, ctx.billing_account_id, args),
+				),
+			// bug.5022 — writes also run inside `withTenantScope(appDb, ...)` so
+			// RLS on `poly_copy_trade_{fills,decisions}` enforces tenant isolation
+			// at the DB layer for inserts too, not just reads. The
+			// advisory_xact_lock inside `insertPendingOnDb`'s cap path holds for
+			// the lifetime of the outer withTenantScope tx (the inner
+			// `db.transaction(...)` becomes a SAVEPOINT under the outer tx) —
+			// serializing concurrent inserts on the same (billing, market, token)
+			// tuple, same semantics as the root path.
+			insertPending: async (input: TenantScopedInsertPendingInput) => {
+				// bug.5129: the executor's place_timing line reads this as ledger_insert_ms.
+				const insertStartedAt = performance.now();
+				// Venue read first, OUTSIDE the tenant transaction (see the `mode`
+				// param docs on `insertPendingOnDb`), unless the caller's executor
+				// already fixed it (task.1791071082).
+				const {
+					mode_override: modeOverride,
+					with_decision: withDecision,
+					...pendingInput
+				} = input;
+				const mode =
+					modeOverride ??
+					(await deps.resolveExecutionMode(ctx.billing_account_id));
+				await scoped(async (tx) => {
+					// DECISION_IN_FIRST_INSERT: the decision row first, same transaction.
+					if (withDecision) {
+						await recordDecisionOnDb(
+							tx,
+							{
+								...withDecision,
+								billing_account_id: ctx.billing_account_id,
+								created_by_user_id: ctx.created_by_user_id,
+							},
+							mode,
+						);
+					}
+					return insertPendingOnDb(
+						tx,
+						{
+							...pendingInput,
+							billing_account_id: ctx.billing_account_id,
+							created_by_user_id: ctx.created_by_user_id,
+						},
 						mode,
 						true,
 					);
-        });
-        noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
-        return mode;
-      },
-      readOperation: (target_id, fill_id) =>
-        scoped(async (tx) => {
-          const [row] = await tx.select(LEDGER_ROW_COLUMNS).from(polyCopyTradeFills).where(and(
-            eq(polyCopyTradeFills.billingAccountId, ctx.billing_account_id),
-            eq(polyCopyTradeFills.targetId, target_id),
-            eq(polyCopyTradeFills.fillId, fill_id),
-          )).limit(1);
-          return row ? mapLedgerRow(row) : null;
-        }),
-      markReceipt: (target_id, fill_id, receipt) =>
-        scoped((tx) => markReceiptOnDb(tx,
-          { client_order_id: receipt.client_order_id, receipt },
-          and(
-            eq(polyCopyTradeFills.billingAccountId, ctx.billing_account_id),
-            eq(polyCopyTradeFills.targetId, target_id),
-            eq(polyCopyTradeFills.fillId, fill_id),
-            eq(polyCopyTradeFills.clientOrderId, receipt.client_order_id),
-          ) ?? sql`false`, true)),
-      claimPending: async (input: TenantScopedInsertPendingInput) => {
-        const insertStartedAt = performance.now();
-        const {
-          mode_override: modeOverride,
-          with_decision: withDecision,
-          ...pendingInput
-        } = input;
-        if (withDecision) {
-          throw new Error("claimPending does not carry a decision row");
-        }
-        const mode =
-          modeOverride ?? (await deps.resolveExecutionMode(ctx.billing_account_id));
-        const inserted = await scoped(async (tx) =>
-          insertPendingOnDb(tx, {
-            ...pendingInput,
-            billing_account_id: ctx.billing_account_id,
-            created_by_user_id: ctx.created_by_user_id,
-          }, mode, true),
-        );
-        noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
-        return { inserted, mode };
-      },
-      recordDecision: async (input: TenantScopedRecordDecisionInput) => {
-        const mode =
-          input.mode_override ??
-          (await deps.resolveExecutionMode(ctx.billing_account_id));
-        const { mode_override: _modeOverride, ...decision } = input;
-        return scoped(async (tx) =>
-          recordDecisionOnDb(
-            tx,
-            {
-              ...decision,
-              billing_account_id: ctx.billing_account_id,
-              created_by_user_id: ctx.created_by_user_id,
-            },
+				});
+				noteLedgerInsertMs(
+					input.intent,
+					Math.round(performance.now() - insertStartedAt),
+				);
+				return mode;
+			},
+			readOperation: (target_id, fill_id) =>
+				scoped(async (tx) => {
+					const [row] = await tx
+						.select(LEDGER_ROW_COLUMNS)
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								eq(polyCopyTradeFills.billingAccountId, ctx.billing_account_id),
+								eq(polyCopyTradeFills.targetId, target_id),
+								eq(polyCopyTradeFills.fillId, fill_id),
+							),
+						)
+						.limit(1);
+					return row ? mapLedgerRow(row) : null;
+				}),
+			markReceipt: (target_id, fill_id, receipt) =>
+				scoped((tx) =>
+					markReceiptOnDb(
+						tx,
+						{ client_order_id: receipt.client_order_id, receipt },
+						and(
+							eq(polyCopyTradeFills.billingAccountId, ctx.billing_account_id),
+							eq(polyCopyTradeFills.targetId, target_id),
+							eq(polyCopyTradeFills.fillId, fill_id),
+							eq(polyCopyTradeFills.clientOrderId, receipt.client_order_id),
+						) ?? sql`false`,
+						true,
+					),
+				),
+			claimPending: async (input: TenantScopedInsertPendingInput) => {
+				const insertStartedAt = performance.now();
+				const {
+					mode_override: modeOverride,
+					with_decision: withDecision,
+					...pendingInput
+				} = input;
+				if (withDecision) {
+					throw new Error("claimPending does not carry a decision row");
+				}
+				const mode =
+					modeOverride ??
+					(await deps.resolveExecutionMode(ctx.billing_account_id));
+				const inserted = await scoped(async (tx) =>
+					insertPendingOnDb(
+						tx,
+						{
+							...pendingInput,
+							billing_account_id: ctx.billing_account_id,
+							created_by_user_id: ctx.created_by_user_id,
+						},
+						mode,
+						true,
+					),
+				);
+				noteLedgerInsertMs(
+					input.intent,
+					Math.round(performance.now() - insertStartedAt),
+				);
+				return { inserted, mode };
+			},
+			recordDecision: async (input: TenantScopedRecordDecisionInput) => {
+				const mode =
+					input.mode_override ??
+					(await deps.resolveExecutionMode(ctx.billing_account_id));
+				const { mode_override: _modeOverride, ...decision } = input;
+				return scoped(async (tx) =>
+					recordDecisionOnDb(
+						tx,
+						{
+							...decision,
+							billing_account_id: ctx.billing_account_id,
+							created_by_user_id: ctx.created_by_user_id,
+						},
 						mode,
 					),
-        );
-      },
-    };
-  };
+				);
+			},
+		};
+	};
 
-  /**
-   * Key-order-independent JSONB equality so in-batch snapshot checks match
-   * Postgres `IS DISTINCT FROM` semantics before issuing any DB statement.
-   */
-  function jsonValueEquals(a: unknown, b: unknown): boolean {
-    if (Object.is(a, b)) return true;
-    if (typeof a !== typeof b || a === null || b === null) return false;
-    if (Array.isArray(a) || Array.isArray(b)) {
-      return (
-        Array.isArray(a) &&
-        Array.isArray(b) &&
-        a.length === b.length &&
-        a.every((item, index) => jsonValueEquals(item, b[index]))
-      );
-    }
-    if (typeof a === "object") {
-      const recA = a as Record<string, unknown>;
-      const recB = b as Record<string, unknown>;
-      const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
-      const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
-      if (keysA.length !== keysB.length) return false;
-      return keysA.every(
-        (k) =>
-          Object.hasOwn(recB, k) &&
-          recB[k] !== undefined &&
-          jsonValueEquals(recA[k], recB[k]),
-      );
-    }
-    return false;
-  }
+	/**
+	 * Key-order-independent JSONB equality so in-batch snapshot checks match
+	 * Postgres `IS DISTINCT FROM` semantics before issuing any DB statement.
+	 */
+	function jsonValueEquals(a: unknown, b: unknown): boolean {
+		if (Object.is(a, b)) return true;
+		if (typeof a !== typeof b || a === null || b === null) return false;
+		if (Array.isArray(a) || Array.isArray(b)) {
+			return (
+				Array.isArray(a) &&
+				Array.isArray(b) &&
+				a.length === b.length &&
+				a.every((item, index) => jsonValueEquals(item, b[index]))
+			);
+		}
+		if (typeof a === "object") {
+			const recA = a as Record<string, unknown>;
+			const recB = b as Record<string, unknown>;
+			const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+			const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+			if (keysA.length !== keysB.length) return false;
+			return keysA.every(
+				(k) =>
+					Object.hasOwn(recB, k) &&
+					recB[k] !== undefined &&
+					jsonValueEquals(recA[k], recB[k]),
+			);
+		}
+		return false;
+	}
 
-  /**
-   * maker-ledger-lane decision 3 — one billing account's snapshots and decision
-   * rows in ONE statement on the trading pool (service pool where none is
-   * configured). Snapshots are content-addressed (ON CONFLICT DO NOTHING); a
-   * snapshot id already stored with different content writes no decision row
-   * and throws `algorithm_input_snapshot_collision`, as the per-row path does.
-   */
-  async function writeDecisionBatchOnDb(
-    rows: readonly DecisionBatchRow[],
-  ): Promise<void> {
-    const first = rows[0];
-    if (!first) return;
-    const billingAccountId = first.tenant.billing_account_id;
-    const createdByUserId = first.tenant.created_by_user_id;
-    const snapshots = new Map<string, OrderLedgerAlgorithmInputSnapshot>();
-    const decisions: Array<Record<string, unknown>> = [];
-    for (const row of rows) {
-      if (
-        row.tenant.billing_account_id !== billingAccountId ||
-        row.tenant.created_by_user_id !== createdByUserId
-      ) {
-        throw new Error("decision_batch_mixed_tenants");
-      }
-      // FORTENANT_RUNS_UNDER_RLS amendment: the quote family only.
-      if (
-        row.input_snapshot &&
-        row.input_snapshot.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID
-      ) {
-        throw new Error("decision_batch_family_only");
-      }
-      if (row.input_snapshot) {
-        const existing = snapshots.get(row.input_snapshot.input_snapshot_id);
-        if (existing) {
-          if (
-            existing.algorithm_id !== row.input_snapshot.algorithm_id ||
-            existing.input_contract_version !==
-              row.input_snapshot.input_contract_version ||
-            !jsonValueEquals(
-              existing.canonical_input,
-              row.input_snapshot.canonical_input,
-            ) ||
-            !jsonValueEquals(existing.quality, row.input_snapshot.quality)
-          ) {
-            throw new Error("algorithm_input_snapshot_collision");
-          }
-        } else {
-          snapshots.set(row.input_snapshot.input_snapshot_id, row.input_snapshot);
-        }
-      }
-      if (!row.decision) continue;
-      const decision = row.decision;
-      const lineage = readAlgorithmLineage(decision.lineage ?? decision.intent);
-      if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
-        throw new Error("decision_batch_family_only");
-      }
-      assertSnapshotIdentity(lineage, row.input_snapshot ?? undefined, decision.intent);
-      decisions.push({
-        target_id: decision.target_id,
-        fill_id: decision.fill_id,
-        outcome: decision.outcome,
-        reason: decision.reason,
-        intent: decision.intent,
-        receipt: decision.receipt,
-        decided_at: decision.decided_at.toISOString(),
-        mode: row.mode,
-        algorithm_id: lineage?.algorithm_id ?? null,
-        algorithm_version_id: lineage?.algorithm_version_id ?? null,
-        config_hash: lineage?.config_hash ?? null,
-        input_snapshot_id: lineage?.input_snapshot_id ?? null,
-        assignment_id: lineage?.assignment_id ?? null,
-        correlation_id: lineage?.correlation_id ?? null,
-      });
-    }
-    const snapshotJson = JSON.stringify(
-      [...snapshots.values()].map((snapshot) => ({
-        input_snapshot_id: snapshot.input_snapshot_id,
-        algorithm_id: snapshot.algorithm_id,
-        input_contract_version: snapshot.input_contract_version,
-        canonical_input: snapshot.canonical_input,
-        quality: snapshot.quality,
-      })),
-    );
-    const decisionJson = JSON.stringify(decisions);
-    const hot = deps.hotDb && deps.hotDb !== deps.db ? deps.hotDb : null;
-    const result = await timeDbOnPool(hot ? "trading" : "service", async (marks) => {
-      const out = await (hot ?? deps.db).execute(sql`
+	/**
+	 * maker-ledger-lane decision 3 — one billing account's snapshots and decision
+	 * rows in ONE statement on the trading pool (service pool where none is
+	 * configured). Snapshots are content-addressed (ON CONFLICT DO NOTHING); a
+	 * snapshot id already stored with different content writes no decision row
+	 * and throws `algorithm_input_snapshot_collision`, as the per-row path does.
+	 */
+	async function writeDecisionBatchOnDb(
+		rows: readonly DecisionBatchRow[],
+	): Promise<void> {
+		const first = rows[0];
+		if (!first) return;
+		const billingAccountId = first.tenant.billing_account_id;
+		const createdByUserId = first.tenant.created_by_user_id;
+		const snapshots = new Map<string, OrderLedgerAlgorithmInputSnapshot>();
+		const decisions: Array<Record<string, unknown>> = [];
+		for (const row of rows) {
+			if (
+				row.tenant.billing_account_id !== billingAccountId ||
+				row.tenant.created_by_user_id !== createdByUserId
+			) {
+				throw new Error("decision_batch_mixed_tenants");
+			}
+			// FORTENANT_RUNS_UNDER_RLS amendment: the quote family only.
+			if (
+				row.input_snapshot &&
+				row.input_snapshot.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID
+			) {
+				throw new Error("decision_batch_family_only");
+			}
+			if (row.input_snapshot) {
+				const existing = snapshots.get(row.input_snapshot.input_snapshot_id);
+				if (existing) {
+					if (
+						existing.algorithm_id !== row.input_snapshot.algorithm_id ||
+						existing.input_contract_version !==
+							row.input_snapshot.input_contract_version ||
+						!jsonValueEquals(
+							existing.canonical_input,
+							row.input_snapshot.canonical_input,
+						) ||
+						!jsonValueEquals(existing.quality, row.input_snapshot.quality)
+					) {
+						throw new Error("algorithm_input_snapshot_collision");
+					}
+				} else {
+					snapshots.set(
+						row.input_snapshot.input_snapshot_id,
+						row.input_snapshot,
+					);
+				}
+			}
+			if (!row.decision) continue;
+			const decision = row.decision;
+			const lineage = readAlgorithmLineage(decision.lineage ?? decision.intent);
+			if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+				throw new Error("decision_batch_family_only");
+			}
+			assertSnapshotIdentity(
+				lineage,
+				row.input_snapshot ?? undefined,
+				decision.intent,
+			);
+			decisions.push({
+				target_id: decision.target_id,
+				fill_id: decision.fill_id,
+				outcome: decision.outcome,
+				reason: decision.reason,
+				intent: decision.intent,
+				receipt: decision.receipt,
+				decided_at: decision.decided_at.toISOString(),
+				mode: row.mode,
+				algorithm_id: lineage?.algorithm_id ?? null,
+				algorithm_version_id: lineage?.algorithm_version_id ?? null,
+				config_hash: lineage?.config_hash ?? null,
+				input_snapshot_id: lineage?.input_snapshot_id ?? null,
+				assignment_id: lineage?.assignment_id ?? null,
+				correlation_id: lineage?.correlation_id ?? null,
+			});
+		}
+		const snapshotJson = JSON.stringify(
+			[...snapshots.values()].map((snapshot) => ({
+				input_snapshot_id: snapshot.input_snapshot_id,
+				algorithm_id: snapshot.algorithm_id,
+				input_contract_version: snapshot.input_contract_version,
+				canonical_input: snapshot.canonical_input,
+				quality: snapshot.quality,
+			})),
+		);
+		const decisionJson = JSON.stringify(decisions);
+		const hot = deps.hotDb && deps.hotDb !== deps.db ? deps.hotDb : null;
+		const result = await timeDbOnPool(
+			hot ? "trading" : "service",
+			async (marks) => {
+				const out = await (hot ?? deps.db).execute(sql`
         WITH snap_in AS (
           SELECT * FROM jsonb_to_recordset(${snapshotJson}::jsonb) AS s(
             input_snapshot_id text, algorithm_id text, input_contract_version text,
@@ -783,589 +783,618 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           (SELECT count(*) FROM collide)::int AS collisions,
           ${STATEMENT_EXEC_MS_SQL} AS exec_ms
       `);
-      const [row] = out as unknown as Array<{
-        written: number;
-        collisions: number;
-        exec_ms: unknown;
-      }>;
-      marks.exec(row?.exec_ms);
-      return row;
-    });
-    if (Number(result?.collisions ?? 0) > 0) {
-      throw new Error("algorithm_input_snapshot_collision");
-    }
-    if (Number(result?.written ?? -1) !== decisions.length) {
-      throw new Error("decision_batch_incomplete");
-    }
-  }
+				const [row] = out as unknown as Array<{
+					written: number;
+					collisions: number;
+					exec_ms: unknown;
+				}>;
+				marks.exec(row?.exec_ms);
+				return row;
+			},
+		);
+		if (Number(result?.collisions ?? 0) > 0) {
+			throw new Error("algorithm_input_snapshot_collision");
+		}
+		if (Number(result?.written ?? -1) !== decisions.length) {
+			throw new Error("decision_batch_incomplete");
+		}
+	}
 
-  // Loose `db` type for shared impl helpers — accepts both a
-  // `PostgresJsDatabase` (the legacy root path, `deps.db`) and the `tx`
-  // handed to us by `withTenantScope` (forTenant path), which is a
-  // postgres-js `PgTransaction`. Same driver, slightly different generic
-  // shapes; carrying the union through every helper signature isn't worth
-  // it. Internal — not exposed.
-  // biome-ignore lint/suspicious/noExplicitAny: structural widening between PgDatabase + PgTransaction
-  type AnyDb = any;
+	// Loose `db` type for shared impl helpers — accepts both a
+	// `PostgresJsDatabase` (the legacy root path, `deps.db`) and the `tx`
+	// handed to us by `withTenantScope` (forTenant path), which is a
+	// postgres-js `PgTransaction`. Same driver, slightly different generic
+	// shapes; carrying the union through every helper signature isn't worth
+	// it. Internal — not exposed.
+	// biome-ignore lint/suspicious/noExplicitAny: structural widening between PgDatabase + PgTransaction
+	type AnyDb = any;
 
-  async function snapshotStateOnDb(
-    db: AnyDb,
-    target_id: string,
+	async function snapshotStateOnDb(
+		db: AnyDb,
+		target_id: string,
 		billing_account_id: string,
-  ): Promise<StateSnapshot> {
-    try {
-      const [spendRows, rateRows, cidRows, positionRows] = await Promise.all([
-        db
-          .select({
-            spent: sum(
+	): Promise<StateSnapshot> {
+		try {
+			const [spendRows, rateRows, cidRows, positionRows] = await Promise.all([
+				db
+					.select({
+						spent: sum(
 							sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`,
-            ),
-          })
-          .from(polyCopyTradeFills)
-          .where(
-            and(
-              eq(polyCopyTradeFills.billingAccountId, billing_account_id),
-              eq(polyCopyTradeFills.targetId, target_id),
-              gte(
-                polyCopyTradeFills.createdAt,
+						),
+					})
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, billing_account_id),
+							eq(polyCopyTradeFills.targetId, target_id),
+							gte(
+								polyCopyTradeFills.createdAt,
 								sql`date_trunc('day', now() at time zone 'utc') at time zone 'utc'`,
 							),
 						),
-          ),
-        db
-          .select({ n: count() })
-          .from(polyCopyTradeFills)
-          .where(
-            and(
-              eq(polyCopyTradeFills.billingAccountId, billing_account_id),
-              eq(polyCopyTradeFills.targetId, target_id),
+					),
+				db
+					.select({ n: count() })
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, billing_account_id),
+							eq(polyCopyTradeFills.targetId, target_id),
 							gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
 						),
-          ),
-        // bug.5023: bound the COID/fill_id dedup window to the last
-        // SNAPSHOT_DEDUP_WINDOW_DAYS days + cap at SNAPSHOT_DEDUP_ROW_CAP.
-        // Pre-bug.5023 this query was unbounded — it returned every fill row
-        // this tenant had ever written for this target, hydrated into JS heap
-        // as two parallel string[]s on every fill processed by mirror-pipeline.
-        // The DEDUP_WINDOW_IS_BOUNDED invariant + the PK `(target_id, fill_id)`
-        // ON CONFLICT DO NOTHING backstop together guarantee correctness: any
-        // older COID/fill_id that escapes the window collides on insert and
-        // is a silent no-op. ORDER BY ... DESC + LIMIT keeps the most-recent
-        // rows, which are the ones the cursor-bounded fill stream could
-        // plausibly replay.
-        db
-          .select({
-            cid: polyCopyTradeFills.clientOrderId,
-            fill_id: polyCopyTradeFills.fillId,
-          })
-          .from(polyCopyTradeFills)
-          .where(
-            and(
-              eq(polyCopyTradeFills.billingAccountId, billing_account_id),
-              eq(polyCopyTradeFills.targetId, target_id),
-              gte(
-                polyCopyTradeFills.createdAt,
+					),
+				// bug.5023: bound the COID/fill_id dedup window to the last
+				// SNAPSHOT_DEDUP_WINDOW_DAYS days + cap at SNAPSHOT_DEDUP_ROW_CAP.
+				// Pre-bug.5023 this query was unbounded — it returned every fill row
+				// this tenant had ever written for this target, hydrated into JS heap
+				// as two parallel string[]s on every fill processed by mirror-pipeline.
+				// The DEDUP_WINDOW_IS_BOUNDED invariant + the PK `(target_id, fill_id)`
+				// ON CONFLICT DO NOTHING backstop together guarantee correctness: any
+				// older COID/fill_id that escapes the window collides on insert and
+				// is a silent no-op. ORDER BY ... DESC + LIMIT keeps the most-recent
+				// rows, which are the ones the cursor-bounded fill stream could
+				// plausibly replay.
+				db
+					.select({
+						cid: polyCopyTradeFills.clientOrderId,
+						fill_id: polyCopyTradeFills.fillId,
+					})
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, billing_account_id),
+							eq(polyCopyTradeFills.targetId, target_id),
+							gte(
+								polyCopyTradeFills.createdAt,
 								sql`now() - interval '${sql.raw(String(SNAPSHOT_DEDUP_WINDOW_DAYS))} days'`,
 							),
 						),
-          )
-          .orderBy(desc(polyCopyTradeFills.createdAt))
-          .limit(SNAPSHOT_DEDUP_ROW_CAP),
-        db
-          .select({
-            market_id: polyCopyTradeFills.marketId,
-            token_id: sql<
-              string | null
-            >`${polyCopyTradeFills.attributes}->>'token_id'`,
-            net_shares: sql<string>`COALESCE(SUM(
+					)
+					.orderBy(desc(polyCopyTradeFills.createdAt))
+					.limit(SNAPSHOT_DEDUP_ROW_CAP),
+				db
+					.select({
+						market_id: polyCopyTradeFills.marketId,
+						token_id: sql<
+							string | null
+						>`${polyCopyTradeFills.attributes}->>'token_id'`,
+						net_shares: sql<string>`COALESCE(SUM(
                 CASE WHEN ${polyCopyTradeFills.attributes}->>'side' = 'BUY'
                        THEN  (${polyCopyTradeFills.attributes}->>'size_usdc')::numeric / NULLIF((${polyCopyTradeFills.attributes}->>'limit_price')::numeric, 0)
                      WHEN ${polyCopyTradeFills.attributes}->>'side' = 'SELL'
                        THEN -((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric / NULLIF((${polyCopyTradeFills.attributes}->>'limit_price')::numeric, 0))
                      ELSE 0 END
               ), 0)`,
-            gross_usdc_in: sql<string>`COALESCE(SUM(
+						gross_usdc_in: sql<string>`COALESCE(SUM(
                 CASE WHEN ${polyCopyTradeFills.attributes}->>'side' = 'BUY'
                        THEN (${polyCopyTradeFills.attributes}->>'size_usdc')::numeric
                      ELSE 0 END
               ), 0)`,
-            gross_shares_in: sql<string>`COALESCE(SUM(
+						gross_shares_in: sql<string>`COALESCE(SUM(
                 CASE WHEN ${polyCopyTradeFills.attributes}->>'side' = 'BUY'
                        THEN (${polyCopyTradeFills.attributes}->>'size_usdc')::numeric / NULLIF((${polyCopyTradeFills.attributes}->>'limit_price')::numeric, 0)
                      ELSE 0 END
               ), 0)`,
-          })
-          .from(polyCopyTradeFills)
-          .where(
-            and(
-              eq(polyCopyTradeFills.billingAccountId, billing_account_id),
-              eq(polyCopyTradeFills.targetId, target_id),
-              inArray(polyCopyTradeFills.status, [
-                "pending",
-                "open",
-                "filled",
-                "partial",
-              ]),
+					})
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, billing_account_id),
+							eq(polyCopyTradeFills.targetId, target_id),
+							inArray(polyCopyTradeFills.status, [
+								"pending",
+								"open",
+								"filled",
+								"partial",
+							]),
 							sql`(${unresolvedOrder} OR ${activeRestingPosition})`,
 						),
-          )
-          .groupBy(
-            polyCopyTradeFills.marketId,
+					)
+					.groupBy(
+						polyCopyTradeFills.marketId,
 						sql`${polyCopyTradeFills.attributes}->>'token_id'`,
-          ),
-      ]);
-
-      return {
-        today_spent_usdc: Number(spendRows[0]?.spent ?? 0),
-        fills_last_hour: Number(rateRows[0]?.n ?? 0),
-        already_placed_ids: cidRows.map((r: { cid: string }) => r.cid),
-        placed_fill_ids: cidRows.map((r: { fill_id: string }) => r.fill_id),
-        position_aggregates: materializeIntentAggregates(positionRows),
-      };
-    } catch (err: unknown) {
-      log.warn(
-        {
-          event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
-          errorCode: "snapshot_fail_closed",
-          target_id,
-          billing_account_id,
-          err: err instanceof Error ? err.message : String(err),
-        },
-				"order-ledger snapshot failed; returning zeroes",
-      );
-      return {
-        today_spent_usdc: 0,
-        fills_last_hour: 0,
-        already_placed_ids: [],
-        placed_fill_ids: [],
-        position_aggregates: [],
-      };
-    }
-  }
-
-  async function cumulativeIntentImpl(
-    db: AnyDb,
-    billing_account_id: string,
-    market_id: string,
-		token_id: string,
-  ): Promise<number> {
-      const rows = await db
-        .select({
-					sum: sum(reservedIntentUsdc),
-        })
-        .from(polyCopyTradeFills)
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, billing_account_id),
-            eq(polyCopyTradeFills.marketId, market_id),
-            sql`${polyCopyTradeFills.attributes}->>'token_id' = ${token_id}`,
 					),
-        );
-			const total = Number(rows[0]?.sum ?? 0);
-			if (!Number.isFinite(total) || total < 0)
-				throw new Error("invalid_reservation");
-			return total;
+			]);
+
+			return {
+				today_spent_usdc: Number(spendRows[0]?.spent ?? 0),
+				fills_last_hour: Number(rateRows[0]?.n ?? 0),
+				already_placed_ids: cidRows.map((r: { cid: string }) => r.cid),
+				placed_fill_ids: cidRows.map((r: { fill_id: string }) => r.fill_id),
+				position_aggregates: materializeIntentAggregates(positionRows),
+			};
+		} catch (err: unknown) {
+			log.warn(
+				{
+					event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+					errorCode: "snapshot_fail_closed",
+					target_id,
+					billing_account_id,
+					err: err instanceof Error ? err.message : String(err),
+				},
+				"order-ledger snapshot failed; returning zeroes",
+			);
+			return {
+				today_spent_usdc: 0,
+				fills_last_hour: 0,
+				already_placed_ids: [],
+				placed_fill_ids: [],
+				position_aggregates: [],
+			};
+		}
 	}
 
-  // Catch outside the entire tenant transaction: an SQL error aborts PostgreSQL's
-  // transaction even when an inner callback catches it and returns Infinity.
-  async function cumulativeIntentFailClosed(
-    read: () => Promise<number>,
-    billing_account_id: string,
-    market_id: string,
-    token_id: string,
-  ): Promise<number> {
-    try {
-      return await read();
-    } catch (err: unknown) {
-      log.warn(
-        {
-          event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
-          errorCode: "cumulative_intent_fail_closed",
-          billing_account_id,
-          market_id,
-          token_id,
-          err: err instanceof Error ? err.message : String(err),
-        },
+	async function cumulativeIntentImpl(
+		db: AnyDb,
+		billing_account_id: string,
+		market_id: string,
+		token_id: string,
+	): Promise<number> {
+		const rows = await db
+			.select({
+				sum: sum(reservedIntentUsdc),
+			})
+			.from(polyCopyTradeFills)
+			.where(
+				and(
+					eq(polyCopyTradeFills.billingAccountId, billing_account_id),
+					eq(polyCopyTradeFills.marketId, market_id),
+					sql`${polyCopyTradeFills.attributes}->>'token_id' = ${token_id}`,
+				),
+			);
+		const total = Number(rows[0]?.sum ?? 0);
+		if (!Number.isFinite(total) || total < 0)
+			throw new Error("invalid_reservation");
+		return total;
+	}
+
+	// Catch outside the entire tenant transaction: an SQL error aborts PostgreSQL's
+	// transaction even when an inner callback catches it and returns Infinity.
+	async function cumulativeIntentFailClosed(
+		read: () => Promise<number>,
+		billing_account_id: string,
+		market_id: string,
+		token_id: string,
+	): Promise<number> {
+		try {
+			return await read();
+		} catch (err: unknown) {
+			log.warn(
+				{
+					event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+					errorCode: "cumulative_intent_fail_closed",
+					billing_account_id,
+					market_id,
+					token_id,
+					err: err instanceof Error ? err.message : String(err),
+				},
 				"order-ledger cumulativeIntentForMarketToken failed; returning Infinity (skip placement)",
-      );
-      return Number.POSITIVE_INFINITY;
-    }
-  }
+			);
+			return Number.POSITIVE_INFINITY;
+		}
+	}
 
-  async function hasOpenForMarketImpl(
-    db: AnyDb,
-    args: {
-      billing_account_id: string;
-      target_id: string;
-      market_id: string;
-      token_id: string;
+	async function hasOpenForMarketImpl(
+		db: AnyDb,
+		args: {
+			billing_account_id: string;
+			target_id: string;
+			market_id: string;
+			token_id: string;
 		},
-  ): Promise<boolean> {
-    try {
-      assertCanonicalTokenId(args.token_id);
-      const rows = await db
-        .select({ cid: polyCopyTradeFills.clientOrderId })
-        .from(polyCopyTradeFills)
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, args.billing_account_id),
-            eq(polyCopyTradeFills.targetId, args.target_id),
-            eq(polyCopyTradeFills.marketId, args.market_id),
-            sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
-            restingOrder,
+	): Promise<boolean> {
+		try {
+			assertCanonicalTokenId(args.token_id);
+			const rows = await db
+				.select({ cid: polyCopyTradeFills.clientOrderId })
+				.from(polyCopyTradeFills)
+				.where(
+					and(
+						eq(polyCopyTradeFills.billingAccountId, args.billing_account_id),
+						eq(polyCopyTradeFills.targetId, args.target_id),
+						eq(polyCopyTradeFills.marketId, args.market_id),
+						sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
+						restingOrder,
 					),
-        )
-        .limit(1);
-      return rows.length > 0;
-    } catch (err: unknown) {
-      log.warn(
-        {
-          event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
-          errorCode: "has_open_for_market_fail_closed",
-          billing_account_id: args.billing_account_id,
-          target_id: args.target_id,
-          market_id: args.market_id,
-          err: err instanceof Error ? err.message : String(err),
-        },
+				)
+				.limit(1);
+			return rows.length > 0;
+		} catch (err: unknown) {
+			log.warn(
+				{
+					event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+					errorCode: "has_open_for_market_fail_closed",
+					billing_account_id: args.billing_account_id,
+					target_id: args.target_id,
+					market_id: args.market_id,
+					err: err instanceof Error ? err.message : String(err),
+				},
 				"order-ledger hasOpenForMarket failed; returning true (skip placement)",
-      );
-      return true;
-    }
-  }
+			);
+			return true;
+		}
+	}
 
-  /** task.1791071054 — bounded per-(tenant, market) grouped read. */
-  async function marketExposureImpl(
-    db: AnyDb,
-    billingAccountId: string,
-    marketId: string,
-  ): Promise<MarketExposureRow[]> {
-    const executedUsdc = sql<string>`COALESCE(SUM(CASE
+	/** task.1791071054 — bounded per-(tenant, market) grouped read. */
+	async function marketExposureImpl(
+		db: AnyDb,
+		billingAccountId: string,
+		marketId: string,
+	): Promise<MarketExposureRow[]> {
+		const executedUsdc = sql<string>`COALESCE(SUM(CASE
       WHEN NOT (${notPositionTerminal}) THEN 0
       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
         THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
       ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
     END), 0)`;
-    const executedShares = sql<string>`COALESCE(SUM(CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares}, 0) ELSE 0 END), 0)`;
-    const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${unresolvedOrder})`;
-    const tokenId = sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`;
-    const rows: Array<{
-      targetId: string;
-      algorithmId: string | null;
-      tokenId: string | null;
-      executedShares: string;
-      executedUsdc: string;
-      openOrders: string;
-    }> = await db
-      .select({
-        targetId: polyCopyTradeFills.targetId,
-        algorithmId: polyCopyTradeFills.algorithmId,
-        tokenId,
-        executedShares,
-        executedUsdc,
-        openOrders,
-      })
-      .from(polyCopyTradeFills)
-      .where(
-        and(
-          eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-          eq(polyCopyTradeFills.marketId, marketId),
-          sql`(${notPositionTerminal} OR ${unresolvedOrder})`,
-        ),
-      )
-      .groupBy(
-        polyCopyTradeFills.targetId,
-        polyCopyTradeFills.algorithmId,
-        tokenId,
-      )
-      .having(sql`${executedShares} > 0 OR ${openOrders} > 0`);
-    return rows.map((row) => ({
-      target_id: row.targetId,
-      algorithm_id: row.algorithmId,
-      token_id: row.tokenId,
-      executed_shares: Number(row.executedShares),
-      executed_usdc: Number(row.executedUsdc),
-      open_orders: Number(row.openOrders),
-    }));
-  }
+		const executedShares = sql<string>`COALESCE(SUM(CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares}, 0) ELSE 0 END), 0)`;
+		const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${unresolvedOrder})`;
+		const tokenId = sql<
+			string | null
+		>`${polyCopyTradeFills.attributes}->>'token_id'`;
+		const rows: Array<{
+			targetId: string;
+			algorithmId: string | null;
+			tokenId: string | null;
+			executedShares: string;
+			executedUsdc: string;
+			openOrders: string;
+		}> = await db
+			.select({
+				targetId: polyCopyTradeFills.targetId,
+				algorithmId: polyCopyTradeFills.algorithmId,
+				tokenId,
+				executedShares,
+				executedUsdc,
+				openOrders,
+			})
+			.from(polyCopyTradeFills)
+			.where(
+				and(
+					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					eq(polyCopyTradeFills.marketId, marketId),
+					sql`(${notPositionTerminal} OR ${unresolvedOrder})`,
+				),
+			)
+			.groupBy(
+				polyCopyTradeFills.targetId,
+				polyCopyTradeFills.algorithmId,
+				tokenId,
+			)
+			.having(sql`${executedShares} > 0 OR ${openOrders} > 0`);
+		return rows.map((row) => ({
+			target_id: row.targetId,
+			algorithm_id: row.algorithmId,
+			token_id: row.tokenId,
+			executed_shares: Number(row.executedShares),
+			executed_usdc: Number(row.executedUsdc),
+			open_orders: Number(row.openOrders),
+		}));
+	}
 
-  /** task.1791071078 — one algorithm's executed fills since a time, by (market, token). */
-  async function algorithmExposureSinceImpl(
-    db: AnyDb,
-    billingAccountId: string,
-    args: { algorithm_id: string; since: Date },
-  ): Promise<AlgorithmExposureRow[]> {
-    const executedUsdc = sql<string>`COALESCE(SUM(CASE
+	/** task.1791071078 — one algorithm's executed fills since a time, by (market, token). */
+	async function algorithmExposureSinceImpl(
+		db: AnyDb,
+		billingAccountId: string,
+		args: { algorithm_id: string; since: Date },
+	): Promise<AlgorithmExposureRow[]> {
+		const executedUsdc = sql<string>`COALESCE(SUM(CASE
       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
         THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
       ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
     END), 0)`;
-    const executedShares = sql<string>`COALESCE(SUM(COALESCE(${polyCopyTradeFills.shares}, 0)), 0)`;
-    const tokenId = sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`;
-    const rows: Array<{
-      marketId: string;
-      tokenId: string | null;
-      executedShares: string;
-      executedUsdc: string;
-    }> = await db
-      .select({
-        marketId: polyCopyTradeFills.marketId,
-        tokenId,
-        executedShares,
-        executedUsdc,
-      })
-      .from(polyCopyTradeFills)
-      .where(
-        and(
-          eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-          eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
-          gte(polyCopyTradeFills.createdAt, args.since),
-        ),
-      )
-      .groupBy(polyCopyTradeFills.marketId, tokenId)
-      .having(sql`${executedShares} > 0`);
-    return rows.map((row) => ({
-      market_id: row.marketId,
-      token_id: row.tokenId,
-      executed_shares: Number(row.executedShares),
-      executed_usdc: Number(row.executedUsdc),
-    }));
-  }
+		const executedShares = sql<string>`COALESCE(SUM(COALESCE(${polyCopyTradeFills.shares}, 0)), 0)`;
+		const tokenId = sql<
+			string | null
+		>`${polyCopyTradeFills.attributes}->>'token_id'`;
+		const rows: Array<{
+			marketId: string;
+			tokenId: string | null;
+			executedShares: string;
+			executedUsdc: string;
+		}> = await db
+			.select({
+				marketId: polyCopyTradeFills.marketId,
+				tokenId,
+				executedShares,
+				executedUsdc,
+			})
+			.from(polyCopyTradeFills)
+			.where(
+				and(
+					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
+					gte(polyCopyTradeFills.createdAt, args.since),
+				),
+			)
+			.groupBy(polyCopyTradeFills.marketId, tokenId)
+			.having(sql`${executedShares} > 0`);
+		return rows.map((row) => ({
+			market_id: row.marketId,
+			token_id: row.tokenId,
+			executed_shares: Number(row.executedShares),
+			executed_usdc: Number(row.executedUsdc),
+		}));
+	}
 
-  async function findOpenForMarketImpl(
-    db: AnyDb,
-    args: {
-      billing_account_id: string;
-      target_id: string;
-      market_id: string;
-      token_id?: string;
+	async function findOpenForMarketImpl(
+		db: AnyDb,
+		args: {
+			billing_account_id: string;
+			target_id: string;
+			market_id: string;
+			token_id?: string;
 		},
-  ): Promise<OpenOrderRow[]> {
-    if (args.token_id !== undefined) assertCanonicalTokenId(args.token_id);
-    let rows: Array<{
-      clientOrderId: string;
-      fillId: string;
-      orderId: string | null;
-      status: string;
-      billingAccountId: string;
-      targetId: string;
-      marketId: string;
-      createdAt: Date;
-      mode: string;
-      limitPrice: string | null;
-      tokenId: string | null;
-    }>;
-    try {
-      rows = await db
-        .select({
-          clientOrderId: polyCopyTradeFills.clientOrderId,
-          fillId: polyCopyTradeFills.fillId,
-          orderId: polyCopyTradeFills.orderId,
-          status: polyCopyTradeFills.status,
-          billingAccountId: polyCopyTradeFills.billingAccountId,
-          targetId: polyCopyTradeFills.targetId,
-          marketId: polyCopyTradeFills.marketId,
-          createdAt: polyCopyTradeFills.createdAt,
-          mode: polyCopyTradeFills.mode,
-          tokenId: sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`,
-          limitPrice: sql<
-            string | null
-          >`${polyCopyTradeFills.attributes}->>'limit_price'`,
-        })
-        .from(polyCopyTradeFills)
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, args.billing_account_id),
-            eq(polyCopyTradeFills.targetId, args.target_id),
-            eq(polyCopyTradeFills.marketId, args.market_id),
-            args.token_id === undefined ? undefined : sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
-            restingOrder,
+	): Promise<OpenOrderRow[]> {
+		if (args.token_id !== undefined) assertCanonicalTokenId(args.token_id);
+		let rows: Array<{
+			clientOrderId: string;
+			fillId: string;
+			orderId: string | null;
+			status: string;
+			billingAccountId: string;
+			targetId: string;
+			marketId: string;
+			createdAt: Date;
+			mode: string;
+			limitPrice: string | null;
+			tokenId: string | null;
+		}>;
+		try {
+			rows = await db
+				.select({
+					clientOrderId: polyCopyTradeFills.clientOrderId,
+					fillId: polyCopyTradeFills.fillId,
+					orderId: polyCopyTradeFills.orderId,
+					status: polyCopyTradeFills.status,
+					billingAccountId: polyCopyTradeFills.billingAccountId,
+					targetId: polyCopyTradeFills.targetId,
+					marketId: polyCopyTradeFills.marketId,
+					createdAt: polyCopyTradeFills.createdAt,
+					mode: polyCopyTradeFills.mode,
+					tokenId: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'token_id'`,
+					limitPrice: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'limit_price'`,
+				})
+				.from(polyCopyTradeFills)
+				.where(
+					and(
+						eq(polyCopyTradeFills.billingAccountId, args.billing_account_id),
+						eq(polyCopyTradeFills.targetId, args.target_id),
+						eq(polyCopyTradeFills.marketId, args.market_id),
+						args.token_id === undefined
+							? undefined
+							: sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
+						restingOrder,
 					),
-        );
-    } catch (err: unknown) {
-      // Observability sibling to `snapshotStateOnDb` / `hasOpenForMarketImpl`.
-      // Re-throw (don't return `[]`) — the caller would otherwise treat the
-      // empty result as "no resting order" and proceed to place, racing
-      // through the application-level dedup. The DB partial unique index is
-      // the structural backstop, but skipping the tick is the safer mode
-      // when our read of the truth fails.
-      log.warn(
-        {
-          event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
-          errorCode: "find_open_for_market_fail_closed",
-          billing_account_id: args.billing_account_id,
-          target_id: args.target_id,
-          market_id: args.market_id,
-          err: err instanceof Error ? err.message : String(err),
-        },
+				);
+		} catch (err: unknown) {
+			// Observability sibling to `snapshotStateOnDb` / `hasOpenForMarketImpl`.
+			// Re-throw (don't return `[]`) — the caller would otherwise treat the
+			// empty result as "no resting order" and proceed to place, racing
+			// through the application-level dedup. The DB partial unique index is
+			// the structural backstop, but skipping the tick is the safer mode
+			// when our read of the truth fails.
+			log.warn(
+				{
+					event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+					errorCode: "find_open_for_market_fail_closed",
+					billing_account_id: args.billing_account_id,
+					target_id: args.target_id,
+					market_id: args.market_id,
+					err: err instanceof Error ? err.message : String(err),
+				},
 				"order-ledger findOpenForMarket failed; rethrowing so caller skips this tick",
-      );
-      throw err;
-    }
-    log.info({
-      event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE, phase: "ledger_lookup_completed",
-      billing_account_id: args.billing_account_id, target_id: args.target_id, market_id: args.market_id,
-      token_scope: args.token_id === undefined ? "market_safety_cleanup" : "exact_token",
-      requested_token_id: diagnosticTokenId(args.token_id), ...summarizeOrderTokens(rows, row => row.tokenId),
-    }, "order-ledger: active resting identity lookup completed");
-    return rows.map(
-      (r: {
-        clientOrderId: string;
-        fillId: string;
-        orderId: string | null;
-        status: string;
-        billingAccountId: string;
-        targetId: string;
-        marketId: string;
-        createdAt: Date;
-        mode: string;
-        limitPrice: string | null;
-        tokenId: string | null;
-      }) => ({
-        client_order_id: r.clientOrderId,
-        fill_id: r.fillId,
-        order_id: r.orderId,
-        status: r.status as LedgerRow["status"],
-        billing_account_id: r.billingAccountId,
-        target_id: r.targetId,
-        market_id: r.marketId,
-        token_id: r.tokenId,
-        created_at: r.createdAt,
-        mode: r.mode as LedgerRow["mode"],
-        limit_price: parseLimitPrice(r.limitPrice),
+			);
+			throw err;
+		}
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE,
+				phase: "ledger_lookup_completed",
+				billing_account_id: args.billing_account_id,
+				target_id: args.target_id,
+				market_id: args.market_id,
+				token_scope:
+					args.token_id === undefined ? "market_safety_cleanup" : "exact_token",
+				requested_token_id: diagnosticTokenId(args.token_id),
+				...summarizeOrderTokens(rows, (row) => row.tokenId),
+			},
+			"order-ledger: active resting identity lookup completed",
+		);
+		return rows.map(
+			(r: {
+				clientOrderId: string;
+				fillId: string;
+				orderId: string | null;
+				status: string;
+				billingAccountId: string;
+				targetId: string;
+				marketId: string;
+				createdAt: Date;
+				mode: string;
+				limitPrice: string | null;
+				tokenId: string | null;
+			}) => ({
+				client_order_id: r.clientOrderId,
+				fill_id: r.fillId,
+				order_id: r.orderId,
+				status: r.status as LedgerRow["status"],
+				billing_account_id: r.billingAccountId,
+				target_id: r.targetId,
+				market_id: r.marketId,
+				token_id: r.tokenId,
+				created_at: r.createdAt,
+				mode: r.mode as LedgerRow["mode"],
+				limit_price: parseLimitPrice(r.limitPrice),
 			}),
-    );
-  }
+		);
+	}
 
-  /**
-   * @param mode - MODE_STAMPED_FROM_ACCOUNT, resolved by the caller BEFORE any
-   *   transaction is opened. Passing it in (rather than resolving here) keeps
-   *   the venue read off the critical section: the `forTenant` path already
-   *   holds an `appDb` transaction when it calls this, and awaiting a second
-   *   pool's connection from inside an open transaction is how a saturated pool
-   *   turns a cheap SELECT into a stall.
-   * @param inTenantTransaction - true when `db` is already the `withTenantScope`
-   *   transaction (bug.5129). The capped path then runs lock → cap SUM → INSERT
-   *   directly on that transaction instead of opening a SAVEPOINT (two fewer
-   *   round trips on the app connection). Atomicity is unchanged: the
-   *   `pg_advisory_xact_lock` is held until the outer COMMIT either way, and the
-   *   SUM is a LATER statement than the lock, so under READ COMMITTED its
-   *   snapshot includes every competitor that committed before the lock was
-   *   granted. Any throw still aborts the whole tenant transaction.
-   */
-  async function insertPendingOnDb(
-    db: AnyDb,
-    input: InsertPendingInput,
+	/**
+	 * @param mode - MODE_STAMPED_FROM_ACCOUNT, resolved by the caller BEFORE any
+	 *   transaction is opened. Passing it in (rather than resolving here) keeps
+	 *   the venue read off the critical section: the `forTenant` path already
+	 *   holds an `appDb` transaction when it calls this, and awaiting a second
+	 *   pool's connection from inside an open transaction is how a saturated pool
+	 *   turns a cheap SELECT into a stall.
+	 * @param inTenantTransaction - true when `db` is already the `withTenantScope`
+	 *   transaction (bug.5129). The capped path then runs lock → cap SUM → INSERT
+	 *   directly on that transaction instead of opening a SAVEPOINT (two fewer
+	 *   round trips on the app connection). Atomicity is unchanged: the
+	 *   `pg_advisory_xact_lock` is held until the outer COMMIT either way, and the
+	 *   SUM is a LATER statement than the lock, so under READ COMMITTED its
+	 *   snapshot includes every competitor that committed before the lock was
+	 *   granted. Any throw still aborts the whole tenant transaction.
+	 */
+	async function insertPendingOnDb(
+		db: AnyDb,
+		input: InsertPendingInput,
 		mode: LedgerMode,
 		inTenantTransaction = false,
 		marks?: DbTimingMarks,
-  ): Promise<boolean> {
-    if (!isCanonicalTokenId(input.intent.attributes?.token_id) && !(input.intent.attributes?.token_id === undefined && isFixedQualificationReservation({
-      billing_account_id: input.billing_account_id,
-      created_by_user_id: input.created_by_user_id, mode,
-      reservation: input.intent.attributes?.release_qualification,
-    }))) throw new Error("Invalid order token identity");
-    // Stash placement-display fields in `attributes` so the read API +
-    // dashboard don't need to re-derive from the intent blob.
+	): Promise<boolean> {
+		if (
+			!isCanonicalTokenId(input.intent.attributes?.token_id) &&
+			!(
+				input.intent.attributes?.token_id === undefined &&
+				isFixedQualificationReservation({
+					billing_account_id: input.billing_account_id,
+					created_by_user_id: input.created_by_user_id,
+					mode,
+					reservation: input.intent.attributes?.release_qualification,
+				})
+			)
+		)
+			throw new Error("Invalid order token identity");
+		// Stash placement-display fields in `attributes` so the read API +
+		// dashboard don't need to re-derive from the intent blob.
 		const lineage = readAlgorithmLineage(input.intent.attributes);
 		assertSnapshotIdentity(lineage, input.input_snapshot, input.intent);
-    const attrs = {
-      ...(input.intent.attributes?.release_qualification !== undefined
-        ? { release_qualification: input.intent.attributes.release_qualification } : {}),
-      size_usdc: input.intent.size_usdc,
-      limit_price: input.intent.limit_price,
-      market_id: input.intent.market_id,
-      outcome: input.intent.outcome,
-      side: input.intent.side,
-      placement:
-        typeof input.intent.attributes?.placement === "string"
-          ? input.intent.attributes.placement
-          : undefined,
-      token_id:
-        typeof input.intent.attributes?.token_id === "string"
-          ? input.intent.attributes.token_id
-          : undefined,
-      condition_id:
-        typeof input.intent.attributes?.condition_id === "string"
-          ? input.intent.attributes.condition_id
-          : undefined,
-      position_gap_version:
-        typeof input.intent.attributes?.position_gap_version === "string"
-          ? input.intent.attributes.position_gap_version
-          : undefined,
-      position_gap_cohort_key:
-        typeof input.intent.attributes?.position_gap_cohort_key === "string"
-          ? input.intent.attributes.position_gap_cohort_key
-          : undefined,
-      // task.1791071054 — quote level; one open order per (target, token, level).
-      quote_level:
-        typeof input.intent.attributes?.quote_level === "string"
-          ? input.intent.attributes.quote_level
-          : undefined,
-      target_wallet:
-        typeof input.intent.attributes?.target_wallet === "string"
-          ? input.intent.attributes.target_wallet
-          : undefined,
-      source_fill_id:
-        typeof input.intent.attributes?.source_fill_id === "string"
-          ? input.intent.attributes.source_fill_id
-          : undefined,
-      title:
-        typeof input.intent.attributes?.title === "string"
-          ? input.intent.attributes.title
-          : undefined,
-      slug:
-        typeof input.intent.attributes?.slug === "string"
-          ? input.intent.attributes.slug
-          : undefined,
-      event_slug:
-        typeof input.intent.attributes?.event_slug === "string"
-          ? input.intent.attributes.event_slug
-          : undefined,
-      event_title:
-        typeof input.intent.attributes?.event_title === "string"
-          ? input.intent.attributes.event_title
-          : undefined,
-      end_date:
-        typeof input.intent.attributes?.end_date === "string"
-          ? input.intent.attributes.end_date
-          : undefined,
-      game_start_time:
-        typeof input.intent.attributes?.game_start_time === "string"
-          ? input.intent.attributes.game_start_time
-          : undefined,
-      transaction_hash:
-        typeof input.intent.attributes?.transaction_hash === "string"
-          ? input.intent.attributes.transaction_hash
-          : undefined,
+		const attrs = {
+			...(input.intent.attributes?.release_qualification !== undefined
+				? {
+						release_qualification:
+							input.intent.attributes.release_qualification,
+					}
+				: {}),
+			size_usdc: input.intent.size_usdc,
+			limit_price: input.intent.limit_price,
+			market_id: input.intent.market_id,
+			outcome: input.intent.outcome,
+			side: input.intent.side,
+			placement:
+				typeof input.intent.attributes?.placement === "string"
+					? input.intent.attributes.placement
+					: undefined,
+			token_id:
+				typeof input.intent.attributes?.token_id === "string"
+					? input.intent.attributes.token_id
+					: undefined,
+			condition_id:
+				typeof input.intent.attributes?.condition_id === "string"
+					? input.intent.attributes.condition_id
+					: undefined,
+			position_gap_version:
+				typeof input.intent.attributes?.position_gap_version === "string"
+					? input.intent.attributes.position_gap_version
+					: undefined,
+			position_gap_cohort_key:
+				typeof input.intent.attributes?.position_gap_cohort_key === "string"
+					? input.intent.attributes.position_gap_cohort_key
+					: undefined,
+			// task.1791071054 — quote level; one open order per (target, token, level).
+			quote_level:
+				typeof input.intent.attributes?.quote_level === "string"
+					? input.intent.attributes.quote_level
+					: undefined,
+			target_wallet:
+				typeof input.intent.attributes?.target_wallet === "string"
+					? input.intent.attributes.target_wallet
+					: undefined,
+			source_fill_id:
+				typeof input.intent.attributes?.source_fill_id === "string"
+					? input.intent.attributes.source_fill_id
+					: undefined,
+			title:
+				typeof input.intent.attributes?.title === "string"
+					? input.intent.attributes.title
+					: undefined,
+			slug:
+				typeof input.intent.attributes?.slug === "string"
+					? input.intent.attributes.slug
+					: undefined,
+			event_slug:
+				typeof input.intent.attributes?.event_slug === "string"
+					? input.intent.attributes.event_slug
+					: undefined,
+			event_title:
+				typeof input.intent.attributes?.event_title === "string"
+					? input.intent.attributes.event_title
+					: undefined,
+			end_date:
+				typeof input.intent.attributes?.end_date === "string"
+					? input.intent.attributes.end_date
+					: undefined,
+			game_start_time:
+				typeof input.intent.attributes?.game_start_time === "string"
+					? input.intent.attributes.game_start_time
+					: undefined,
+			transaction_hash:
+				typeof input.intent.attributes?.transaction_hash === "string"
+					? input.intent.attributes.transaction_hash
+					: undefined,
 			...(lineage ?? {}),
-    };
+		};
 
-    const values = {
-      billingAccountId: input.billing_account_id,
-      createdByUserId: input.created_by_user_id,
-      targetId: input.target_id,
-      fillId: input.fill_id,
-      marketId: input.intent.market_id,
-      observedAt: input.observed_at,
-      clientOrderId: input.intent.client_order_id,
-      orderId: null,
-      status: "pending" as const,
-      positionLifecycle: null,
-      attributes: attrs,
-      // MODE_STAMPED_FROM_ACCOUNT — resolved per write from this row's own
-      // billing account, so two accounts inserting in the same process get
-      // their own modes.
-      mode,
+		const values = {
+			billingAccountId: input.billing_account_id,
+			createdByUserId: input.created_by_user_id,
+			targetId: input.target_id,
+			fillId: input.fill_id,
+			marketId: input.intent.market_id,
+			observedAt: input.observed_at,
+			clientOrderId: input.intent.client_order_id,
+			orderId: null,
+			status: "pending" as const,
+			positionLifecycle: null,
+			attributes: attrs,
+			// MODE_STAMPED_FROM_ACCOUNT — resolved per write from this row's own
+			// billing account, so two accounts inserting in the same process get
+			// their own modes.
+			mode,
 			algorithmId: lineage?.algorithm_id ?? null,
 			algorithmVersionId: lineage?.algorithm_version_id ?? null,
 			configHash: lineage?.config_hash ?? null,
 			inputSnapshotId: lineage?.input_snapshot_id ?? null,
 			assignmentId: lineage?.assignment_id ?? null,
 			correlationId: lineage?.correlation_id ?? null,
-    };
+		};
 
-    const insert = async (insertDb: AnyDb) => {
+		const insert = async (insertDb: AnyDb) => {
 			if (input.input_snapshot) {
 				await persistAlgorithmInputSnapshot(
 					insertDb,
@@ -1373,37 +1402,38 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					input.input_snapshot,
 				);
 			}
-      const rows = await insertDb
-        .insert(polyCopyTradeFills)
-        .values(values)
-        .onConflictDoNothing({
-          target: [
-            polyCopyTradeFills.billingAccountId,
-            polyCopyTradeFills.targetId,
-            polyCopyTradeFills.fillId,
-          ],
-        }).returning({
-          fillId: polyCopyTradeFills.fillId,
-          execMs: STATEMENT_EXEC_MS_SQL,
-        });
-      if (rows[0]) marks?.exec(rows[0].execMs);
-      return rows.length === 1;
-    };
+			const rows = await insertDb
+				.insert(polyCopyTradeFills)
+				.values(values)
+				.onConflictDoNothing({
+					target: [
+						polyCopyTradeFills.billingAccountId,
+						polyCopyTradeFills.targetId,
+						polyCopyTradeFills.fillId,
+					],
+				})
+				.returning({
+					fillId: polyCopyTradeFills.fillId,
+					execMs: STATEMENT_EXEC_MS_SQL,
+				});
+			if (rows[0]) marks?.exec(rows[0].execMs);
+			return rows.length === 1;
+		};
 
-    try {
-      // CAP_IS_PER_TOKEN_ID (bug.5004): the atomic check requires a real
-      // token_id. `plan-mirror.ts::buildIntent` falls back to `""` when
-      // `fill.attributes.asset` is non-string (defensive); treat that as
+		try {
+			// CAP_IS_PER_TOKEN_ID (bug.5004): the atomic check requires a real
+			// token_id. `plan-mirror.ts::buildIntent` falls back to `""` when
+			// `fill.attributes.asset` is non-string (defensive); treat that as
 			// invalid capped BUY rather than scoping to an empty-string token
 			// (which would silently match no rows and bypass the cap).
-      const rawTokenId =
-        typeof input.intent.attributes?.token_id === "string"
-          ? input.intent.attributes.token_id
-          : undefined;
-      const intentTokenId =
-        rawTokenId !== undefined && rawTokenId.length > 0
-          ? rawTokenId
-          : undefined;
+			const rawTokenId =
+				typeof input.intent.attributes?.token_id === "string"
+					? input.intent.attributes.token_id
+					: undefined;
+			const intentTokenId =
+				rawTokenId !== undefined && rawTokenId.length > 0
+					? rawTokenId
+					: undefined;
 			if (
 				input.max_market_intent_usdc !== undefined &&
 				input.intent.side === "BUY" &&
@@ -1415,120 +1445,120 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			) {
 				throw new Error("invalid_cap_intent");
 			}
-      if (
-        input.max_market_intent_usdc !== undefined &&
-        input.intent.side === "BUY" &&
-        intentTokenId !== undefined
-      ) {
-        const maxMarketIntentUsdc = input.max_market_intent_usdc;
-        const lockToken = intentTokenId;
-        // `db.transaction()` opens a top-level tx when `db` is `deps.db` and
-        // a SAVEPOINT when `db` is already a tx (withTenantScope path). The
-        // advisory_xact_lock holds for the lifetime of the enclosing tx,
-        // which is correct in both cases — under withTenantScope it holds
-        // for the entire RLS-scoped tx, serializing concurrent inserts on
-        // the same (billing, market, token) tuple as intended.
-        //
-        // ADVISORY_KEYSPACE (task.5016): session-level and xact-level
-        // advisory locks share ONE keyspace, so these hashtext(int4) keys
-        // coexist with the repo's long-lived session locks:
-        //   - hashtext('poly:job-runner')  — job-runner leader election,
-        //     held for the leader pod's whole lifetime
-        //     (bootstrap/jobs/job-leader-elector.ts)
-        //   - hashtext('governance_sync')  — transient, per sync run
-        //     (bootstrap/jobs/syncGovernanceSchedules.job.ts)
-        // If hashtext('poly:job-runner') ever collided with a
-        // `billing:market:token` key here, this xact lock would block for
-        // the leader's entire session. Accepted: probability is ~2^-32 per
-        // distinct tuple (hashtext → int4) and the blast radius is one
-        // tuple's cap-check serialization, not correctness. The two fixed
-        // string keys are asserted non-colliding in
-        // tests/component/jobs/job-leader-election.int.test.ts.
-        const cappedInsert = async (tx: AnyDb) => {
-          await tx.execute(
+			if (
+				input.max_market_intent_usdc !== undefined &&
+				input.intent.side === "BUY" &&
+				intentTokenId !== undefined
+			) {
+				const maxMarketIntentUsdc = input.max_market_intent_usdc;
+				const lockToken = intentTokenId;
+				// `db.transaction()` opens a top-level tx when `db` is `deps.db` and
+				// a SAVEPOINT when `db` is already a tx (withTenantScope path). The
+				// advisory_xact_lock holds for the lifetime of the enclosing tx,
+				// which is correct in both cases — under withTenantScope it holds
+				// for the entire RLS-scoped tx, serializing concurrent inserts on
+				// the same (billing, market, token) tuple as intended.
+				//
+				// ADVISORY_KEYSPACE (task.5016): session-level and xact-level
+				// advisory locks share ONE keyspace, so these hashtext(int4) keys
+				// coexist with the repo's long-lived session locks:
+				//   - hashtext('poly:job-runner')  — job-runner leader election,
+				//     held for the leader pod's whole lifetime
+				//     (bootstrap/jobs/job-leader-elector.ts)
+				//   - hashtext('governance_sync')  — transient, per sync run
+				//     (bootstrap/jobs/syncGovernanceSchedules.job.ts)
+				// If hashtext('poly:job-runner') ever collided with a
+				// `billing:market:token` key here, this xact lock would block for
+				// the leader's entire session. Accepted: probability is ~2^-32 per
+				// distinct tuple (hashtext → int4) and the blast radius is one
+				// tuple's cap-check serialization, not correctness. The two fixed
+				// string keys are asserted non-colliding in
+				// tests/component/jobs/job-leader-election.int.test.ts.
+				const cappedInsert = async (tx: AnyDb) => {
+					await tx.execute(
 						sql`SELECT pg_advisory_xact_lock(hashtext(${`${input.billing_account_id}:${input.intent.market_id}:${lockToken}`}))`,
-          );
-          const rows = await tx
-            .select({
+					);
+					const rows = await tx
+						.select({
 							sum: sum(reservedIntentUsdc),
-            })
-            .from(polyCopyTradeFills)
-            .where(
-              and(
-                eq(
-                  polyCopyTradeFills.billingAccountId,
+						})
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								eq(
+									polyCopyTradeFills.billingAccountId,
 									input.billing_account_id,
-                ),
-                eq(polyCopyTradeFills.marketId, input.intent.market_id),
-                sql`${polyCopyTradeFills.attributes}->>'token_id' = ${lockToken}`,
+								),
+								eq(polyCopyTradeFills.marketId, input.intent.market_id),
+								sql`${polyCopyTradeFills.attributes}->>'token_id' = ${lockToken}`,
 							),
-            );
-          const currentIntent = Number(rows[0]?.sum ?? 0);
+						);
+					const currentIntent = Number(rows[0]?.sum ?? 0);
 					if (!Number.isFinite(currentIntent) || currentIntent < 0)
 						throw new Error("invalid_reservation");
-          if (currentIntent + input.intent.size_usdc > maxMarketIntentUsdc) {
-            throw new PositionCapReachedError(
-              input.billing_account_id,
-              input.intent.market_id,
-              lockToken,
-              currentIntent,
-              input.intent.size_usdc,
+					if (currentIntent + input.intent.size_usdc > maxMarketIntentUsdc) {
+						throw new PositionCapReachedError(
+							input.billing_account_id,
+							input.intent.market_id,
+							lockToken,
+							currentIntent,
+							input.intent.size_usdc,
 							maxMarketIntentUsdc,
-            );
-          }
-          return insert(tx);
-        };
-        return inTenantTransaction
-          ? await cappedInsert(db)
-          : await db.transaction(cappedInsert);
-      } else {
-        return await insert(db);
-      }
-    } catch (err: unknown) {
-      // Partial unique index rejection → typed AlreadyRestingError. task.5001.
-      // drizzle-orm wraps driver errors (`DrizzleQueryError`), so the SQLSTATE
-      // sits on `cause`; read both (task.1791071054 component proof).
-      if (sqlState(err) === PG_UNIQUE_VIOLATION) {
-        throw new AlreadyRestingError(
-          input.billing_account_id,
-          input.target_id,
+						);
+					}
+					return insert(tx);
+				};
+				return inTenantTransaction
+					? await cappedInsert(db)
+					: await db.transaction(cappedInsert);
+			} else {
+				return await insert(db);
+			}
+		} catch (err: unknown) {
+			// Partial unique index rejection → typed AlreadyRestingError. task.5001.
+			// drizzle-orm wraps driver errors (`DrizzleQueryError`), so the SQLSTATE
+			// sits on `cause`; read both (task.1791071054 component proof).
+			if (sqlState(err) === PG_UNIQUE_VIOLATION) {
+				throw new AlreadyRestingError(
+					input.billing_account_id,
+					input.target_id,
 					input.intent.market_id,
-        );
-      }
-      throw err;
-    }
-  }
+				);
+			}
+			throw err;
+		}
+	}
 
-  /** @param mode - see `insertPendingOnDb`. */
-  async function recordDecisionOnDb(
-    db: AnyDb,
-    input: RecordDecisionInput,
+	/** @param mode - see `insertPendingOnDb`. */
+	async function recordDecisionOnDb(
+		db: AnyDb,
+		input: RecordDecisionInput,
 		mode: LedgerMode,
-  ): Promise<void> {
+	): Promise<void> {
 		const lineage = readAlgorithmLineage(input.lineage ?? input.intent);
 		assertSnapshotIdentity(lineage, input.input_snapshot, input.intent);
 		if (input.input_snapshot) {
 			await persistAlgorithmInputSnapshot(db, input, input.input_snapshot);
 		}
-    await db.insert(polyCopyTradeDecisions).values({
-      billingAccountId: input.billing_account_id,
-      createdByUserId: input.created_by_user_id,
-      targetId: input.target_id,
-      fillId: input.fill_id,
-      outcome: input.outcome,
-      reason: input.reason,
-      intent: input.intent,
-      receipt: input.receipt,
-      decidedAt: input.decided_at,
-      mode,
+		await db.insert(polyCopyTradeDecisions).values({
+			billingAccountId: input.billing_account_id,
+			createdByUserId: input.created_by_user_id,
+			targetId: input.target_id,
+			fillId: input.fill_id,
+			outcome: input.outcome,
+			reason: input.reason,
+			intent: input.intent,
+			receipt: input.receipt,
+			decidedAt: input.decided_at,
+			mode,
 			algorithmId: lineage?.algorithm_id ?? null,
 			algorithmVersionId: lineage?.algorithm_version_id ?? null,
 			configHash: lineage?.config_hash ?? null,
 			inputSnapshotId: lineage?.input_snapshot_id ?? null,
 			assignmentId: lineage?.assignment_id ?? null,
 			correlationId: lineage?.correlation_id ?? null,
-    });
-  }
+		});
+	}
 
 	async function persistAlgorithmInputSnapshot(
 		db: AnyDb,
@@ -1636,448 +1666,527 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		}
 	}
 
-  type FillAccountingObservation = {
-    filled_size_usdc?: number;
-    fill_price?: number;
-    total_shares?: number;
-    fees_usdc?: number;
-    realized_fill_source?: "clob_associated_trades" | "paper_order_receipt";
-  };
+	type FillAccountingObservation = {
+		filled_size_usdc?: number;
+		fill_price?: number;
+		total_shares?: number;
+		fees_usdc?: number;
+		realized_fill_source?: "clob_associated_trades" | "paper_order_receipt";
+	};
 
-  // Historical paper receipts predate the explicit source. Only markOrderId
-  // stamps submitted_at; paper mode alone also covers unexecuted intent estimates.
-  function hasAuthoritativeFill(current: { mode?: string; attributes: unknown }): boolean {
-    const attributes = current.attributes as Record<string, unknown> | null;
-    const source = attributes?.realized_fill_source;
-    return source === "clob_associated_trades" || source === "paper_order_receipt" ||
-      (current.mode === "paper" && source === undefined &&
-        typeof attributes?.submitted_at === "string" && attributes.submitted_at.trim() !== "");
-  }
+	// Historical paper receipts predate the explicit source. Only markOrderId
+	// stamps submitted_at; paper mode alone also covers unexecuted intent estimates.
+	function hasAuthoritativeFill(current: {
+		mode?: string;
+		attributes: unknown;
+	}): boolean {
+		const attributes = current.attributes as Record<string, unknown> | null;
+		const source = attributes?.realized_fill_source;
+		return (
+			source === "clob_associated_trades" ||
+			source === "paper_order_receipt" ||
+			(current.mode === "paper" &&
+				source === undefined &&
+				typeof attributes?.submitted_at === "string" &&
+				attributes.submitted_at.trim() !== "")
+		);
+	}
 
-  function regressesVerifiedCost(
-    row: { mode?: string; attributes: unknown },
-    incomingCost: number | undefined,
-  ): boolean {
-    const current =
-      row.attributes && typeof row.attributes === "object"
-        ? (row.attributes as Record<string, unknown>)
-        : {};
-    const cost = Number(current.filled_size_usdc);
-    return (
-      hasAuthoritativeFill(row) &&
-      Number.isFinite(cost) &&
-      cost > 0 &&
-      typeof incomingCost === "number" &&
-      Number.isFinite(incomingCost) &&
-      incomingCost >= 0 &&
-      incomingCost < cost
-    );
-  }
+	function regressesVerifiedCost(
+		row: { mode?: string; attributes: unknown },
+		incomingCost: number | undefined,
+	): boolean {
+		const current =
+			row.attributes && typeof row.attributes === "object"
+				? (row.attributes as Record<string, unknown>)
+				: {};
+		const cost = Number(current.filled_size_usdc);
+		return (
+			hasAuthoritativeFill(row) &&
+			Number.isFinite(cost) &&
+			cost > 0 &&
+			typeof incomingCost === "number" &&
+			Number.isFinite(incomingCost) &&
+			incomingCost >= 0 &&
+			incomingCost < cost
+		);
+	}
 
-  /** Filled and positive-fill canceled writes must save or match the cumulative fill. */
-  function terminalFillAccountingAccepted(
-    current: { shares: string | null; attributes: unknown },
-    observation: {
-      filled_size_usdc?: number | undefined;
-      total_shares?: number | undefined;
-      fill_price?: number | undefined;
-    },
-    accepted: ReturnType<typeof acceptedFillAccounting>,
-    status: LedgerRow["status"],
-  ): boolean {
-    const cost = observation.filled_size_usdc;
-    // Zero/unknown cancellation still needs its separate exact-order proof.
-    if (status !== "filled" && !(status === "canceled" && typeof cost === "number" && cost > 0))
-      return true;
-    const shares = observation.total_shares;
-    const price = observation.fill_price;
-    if (
-      typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0 ||
-      typeof shares !== "number" || !Number.isFinite(shares) || shares <= 0 ||
-      typeof price !== "number" || !Number.isFinite(price) || price <= 0 ||
-      Math.abs(shares * price - cost) > Math.max(0.000001, cost * 0.000001)
-    ) return false;
-    if (accepted !== null) return true;
-    const attributes = current.attributes && typeof current.attributes === "object"
-      ? current.attributes as Record<string, unknown> : {};
-    // The saved cost may differ from a replay in its last bits (trade order changes the
-    // float sum): same tolerance as the shares×price check above (story.5039).
-    const savedCost = Number(attributes.filled_size_usdc);
-    return current.shares !== null && persistedLedgerShares(current.shares) === persistedLedgerShares(shares) &&
-      Number.isFinite(savedCost) &&
-      Math.abs(savedCost - cost) <= Math.max(0.000001, cost * 0.000001);
-  }
+	/** Filled and positive-fill canceled writes must save or match the cumulative fill. */
+	function terminalFillAccountingAccepted(
+		current: { shares: string | null; attributes: unknown },
+		observation: {
+			filled_size_usdc?: number | undefined;
+			total_shares?: number | undefined;
+			fill_price?: number | undefined;
+		},
+		accepted: ReturnType<typeof acceptedFillAccounting>,
+		status: LedgerRow["status"],
+	): boolean {
+		const cost = observation.filled_size_usdc;
+		// Zero/unknown cancellation still needs its separate exact-order proof.
+		if (
+			status !== "filled" &&
+			!(status === "canceled" && typeof cost === "number" && cost > 0)
+		)
+			return true;
+		const shares = observation.total_shares;
+		const price = observation.fill_price;
+		if (
+			typeof cost !== "number" ||
+			!Number.isFinite(cost) ||
+			cost <= 0 ||
+			typeof shares !== "number" ||
+			!Number.isFinite(shares) ||
+			shares <= 0 ||
+			typeof price !== "number" ||
+			!Number.isFinite(price) ||
+			price <= 0 ||
+			Math.abs(shares * price - cost) > Math.max(0.000001, cost * 0.000001)
+		)
+			return false;
+		if (accepted !== null) return true;
+		const attributes =
+			current.attributes && typeof current.attributes === "object"
+				? (current.attributes as Record<string, unknown>)
+				: {};
+		// The saved cost may differ from a replay in its last bits (trade order changes the
+		// float sum): same tolerance as the shares×price check above (story.5039).
+		const savedCost = Number(attributes.filled_size_usdc);
+		return (
+			current.shares !== null &&
+			persistedLedgerShares(current.shares) === persistedLedgerShares(shares) &&
+			Number.isFinite(savedCost) &&
+			Math.abs(savedCost - cost) <= Math.max(0.000001, cost * 0.000001)
+		);
+	}
 
-  /** Match numeric(..., 8) persistence, including decimal half-up rounding.
-   * Compare the decimal sent to PostgreSQL, never a binary epsilon. Native
-   * receipts may stringify in exponent notation, which parseUnits does not take.
-   * Ported from b5b43c1bb (task.1791071063) for the release (story.5039).
-   */
-  function persistedLedgerShares(value: number | string): bigint {
-    const text = String(value);
-    const [coefficient = "", exponent] = text.split(/[eE]/);
-    if (exponent === undefined) return parseUnits(text, 8);
-    const negative = coefficient.startsWith("-");
-    const [whole = "", fraction = ""] = (negative ? coefficient.slice(1) : coefficient).split(".");
-    const digits = whole + fraction;
-    const point = whole.length + Number(exponent);
-    const decimal = point <= 0
-      ? `0.${"0".repeat(-point)}${digits}`
-      : point >= digits.length
-        ? digits + "0".repeat(point - digits.length)
-        : `${digits.slice(0, point)}.${digits.slice(point)}`;
-    return parseUnits((negative ? "-" : "") + decimal, 8);
-  }
+	/** Match numeric(..., 8) persistence, including decimal half-up rounding.
+	 * Compare the decimal sent to PostgreSQL, never a binary epsilon. Native
+	 * receipts may stringify in exponent notation, which parseUnits does not take.
+	 * Ported from b5b43c1bb (task.1791071063) for the release (story.5039).
+	 */
+	function persistedLedgerShares(value: number | string): bigint {
+		const text = String(value);
+		const [coefficient = "", exponent] = text.split(/[eE]/);
+		if (exponent === undefined) return parseUnits(text, 8);
+		const negative = coefficient.startsWith("-");
+		const [whole = "", fraction = ""] = (
+			negative ? coefficient.slice(1) : coefficient
+		).split(".");
+		const digits = whole + fraction;
+		const point = whole.length + Number(exponent);
+		const decimal =
+			point <= 0
+				? `0.${"0".repeat(-point)}${digits}`
+				: point >= digits.length
+					? digits + "0".repeat(point - digits.length)
+					: `${digits.slice(0, point)}.${digits.slice(point)}`;
+		return parseUnits((negative ? "-" : "") + decimal, 8);
+	}
 
-  function acceptedFillAccounting(
-    current: {
-      mode?: string;
-      price: string | null;
-      shares: string | null;
-      feesUsdc: string | null;
-      attributes: unknown;
-    },
+	function acceptedFillAccounting(
+		current: {
+			mode?: string;
+			price: string | null;
+			shares: string | null;
+			feesUsdc: string | null;
+			attributes: unknown;
+		},
 		observation: FillAccountingObservation,
-  ): {
-    columns: Partial<Record<"price" | "shares" | "feesUsdc", string>>;
-    attributes: Record<string, unknown>;
-  } | null {
+	): {
+		columns: Partial<Record<"price" | "shares" | "feesUsdc", string>>;
+		attributes: Record<string, unknown>;
+	} | null {
 		// Cumulative verified spend cannot fall as shares grow. Retain the whole
 		// accepted observation; mixing old cost with new shares would invent a VWAP.
 		// Estimated accounting may still be replaced by an authoritative trade set.
 		if (regressesVerifiedCost(current, observation.filled_size_usdc))
 			return null;
-    const incomingShares = observation.total_shares;
-    const incomingPrice = observation.fill_price;
-    const incomingCost = observation.filled_size_usdc;
-    if (
-      typeof incomingShares !== "number" ||
-      !Number.isFinite(incomingShares) ||
-      incomingShares <= 0 ||
-      typeof incomingPrice !== "number" ||
-      !Number.isFinite(incomingPrice) ||
-      incomingPrice <= 0 ||
-      typeof incomingCost !== "number" ||
-      !Number.isFinite(incomingCost) ||
-      incomingCost <= 0
-    ) {
-      return null;
-    }
+		const incomingShares = observation.total_shares;
+		const incomingPrice = observation.fill_price;
+		const incomingCost = observation.filled_size_usdc;
+		if (
+			typeof incomingShares !== "number" ||
+			!Number.isFinite(incomingShares) ||
+			incomingShares <= 0 ||
+			typeof incomingPrice !== "number" ||
+			!Number.isFinite(incomingPrice) ||
+			incomingPrice <= 0 ||
+			typeof incomingCost !== "number" ||
+			!Number.isFinite(incomingCost) ||
+			incomingCost <= 0
+		) {
+			return null;
+		}
 
-    const attributes =
-      current.attributes && typeof current.attributes === "object"
-        ? (current.attributes as Record<string, unknown>)
-        : {};
-    const safeCurrentShares = Number.isFinite(Number(current.shares ?? 0))
-      ? current.shares ?? 0
-      : 0;
-    const currentSource = attributes.realized_fill_source;
-    const currentVerified =
-      hasAuthoritativeFill(current) ||
-      currentSource === "data_api_activity_position";
-    const incomingVerified =
-      observation.realized_fill_source === "clob_associated_trades" ||
-      observation.realized_fill_source === "paper_order_receipt";
-    const incomingQuantity = persistedLedgerShares(incomingShares);
-    const currentQuantity = persistedLedgerShares(safeCurrentShares);
-    const isHigher = incomingQuantity > currentQuantity;
-    const isHigherAccepted = isHigher && (incomingVerified || !currentVerified);
-    const isSourceUpgrade =
-      incomingVerified &&
-      !hasAuthoritativeFill(current) &&
-      incomingQuantity >= currentQuantity;
-    if (!isHigherAccepted && !isSourceUpgrade) return null;
+		const attributes =
+			current.attributes && typeof current.attributes === "object"
+				? (current.attributes as Record<string, unknown>)
+				: {};
+		const safeCurrentShares = Number.isFinite(Number(current.shares ?? 0))
+			? (current.shares ?? 0)
+			: 0;
+		const currentSource = attributes.realized_fill_source;
+		const currentVerified =
+			hasAuthoritativeFill(current) ||
+			currentSource === "data_api_activity_position";
+		const incomingVerified =
+			observation.realized_fill_source === "clob_associated_trades" ||
+			observation.realized_fill_source === "paper_order_receipt";
+		const incomingQuantity = persistedLedgerShares(incomingShares);
+		const currentQuantity = persistedLedgerShares(safeCurrentShares);
+		const isHigher = incomingQuantity > currentQuantity;
+		const isHigherAccepted = isHigher && (incomingVerified || !currentVerified);
+		const isSourceUpgrade =
+			incomingVerified &&
+			!hasAuthoritativeFill(current) &&
+			incomingQuantity >= currentQuantity;
+		if (!isHigherAccepted && !isSourceUpgrade) return null;
 
-    return {
-      columns: {
-        price: incomingPrice.toString(),
-        shares: incomingShares.toString(),
-        ...(typeof observation.fees_usdc === "number" &&
-        Number.isFinite(observation.fees_usdc)
-          ? { feesUsdc: observation.fees_usdc.toString() }
-          : {}),
-      },
-      attributes: {
-        filled_size_usdc: incomingCost,
-        ...(incomingVerified
-          ? { realized_fill_source: observation.realized_fill_source }
-          : {}),
-      },
-    };
-  }
+		return {
+			columns: {
+				price: incomingPrice.toString(),
+				shares: incomingShares.toString(),
+				...(typeof observation.fees_usdc === "number" &&
+				Number.isFinite(observation.fees_usdc)
+					? { feesUsdc: observation.fees_usdc.toString() }
+					: {}),
+			},
+			attributes: {
+				filled_size_usdc: incomingCost,
+				...(incomingVerified
+					? { realized_fill_source: observation.realized_fill_source }
+					: {}),
+			},
+		};
+	}
 
-  // Shared normal receipt accounting. Legacy COID callers retain their behavior;
-  // tenant callers supply the complete ledger PK plus the expected client id.
-  async function markReceiptOnDb(db: AnyDb, params: {
-    client_order_id: string;
-    receipt: import("@cogni/poly-market-provider").OrderReceipt;
-    observation?: "venue_get_order";
-  }, predicate: import("drizzle-orm").SQL, requireVisible = false,
-    marks?: DbTimingMarks): Promise<void> {
-      const status: LedgerRow["status"] = mapReceiptStatus(
-				params.receipt.status,
-      );
-      const realizedFillSource =
-        params.receipt.attributes?.realizedFillSource ===
-        "clob_associated_trades"
-          ? "clob_associated_trades"
-          : undefined;
-      await db.transaction(async (tx: AnyDb) => {
-        marks?.held();
-        await tx.execute(
-					sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${predicate} FOR UPDATE`,
-        );
-        const [current] = await tx
-          .select({
-            orderId: polyCopyTradeFills.orderId,
-            mode: polyCopyTradeFills.mode,
-            price: polyCopyTradeFills.price,
-            shares: polyCopyTradeFills.shares,
-            feesUsdc: polyCopyTradeFills.feesUsdc,
-            attributes: polyCopyTradeFills.attributes,
-            status: polyCopyTradeFills.status,
-          })
-          .from(polyCopyTradeFills)
-          .where(predicate)
-          .limit(1);
-        if (!current) {
-          if (requireVisible || params.observation === "venue_get_order") throw new Error("ledger_receipt_not_found");
-          return;
-        }
-        if (current.orderId &&
-            current.orderId !== params.receipt.order_id) {
-          throw new Error("ledger_receipt_order_identity_mismatch");
-        }
-        const finalObservation = params.observation === "venue_get_order"
-          ? finalCancellationObservation(
-              { mode: current.mode, order_id: current.orderId ?? params.receipt.order_id },
-              params.receipt, new Date().toISOString())
-          : undefined;
-        const finalSharesRegress = persistedLedgerShares(params.receipt.total_shares ?? 0) < persistedLedgerShares(current.shares ?? 0);
-        const acceptFinal = finalObservation !== undefined && !finalSharesRegress &&
-          !regressesVerifiedCost(current, finalObservation.filled_size_usdc) &&
-          !(finalObservation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0);
-        if (params.observation === "venue_get_order" && status === "canceled" && !acceptFinal)
-          throw new Error("ledger_final_accounting_unconfirmed");
-        if (params.observation === "venue_get_order" && status === "filled") {
-          const execution = finalCancellationObservation(
-            {mode: current.mode, order_id: current.orderId ?? params.receipt.order_id},
-            {...params.receipt, status: "canceled"}, new Date().toISOString());
-          if (!execution || execution.filled_size_usdc <= 0 || finalSharesRegress || regressesVerifiedCost(current, execution.filled_size_usdc))
-            throw new Error("ledger_final_accounting_unconfirmed");
-        }
-        const nextStatus = monotonicLedgerStatus(current.status, status);
-        const positionLifecycle = lifecycleFromOrderUpdate(
-          nextStatus,
-					params.receipt.filled_size_usdc,
-        );
-        const fill = acceptedFillAccounting(current, {
-          filled_size_usdc: params.receipt.filled_size_usdc,
-          ...(params.receipt.fill_price !== undefined
-            ? { fill_price: params.receipt.fill_price }
-            : {}),
-          ...(params.receipt.total_shares !== undefined
-            ? { total_shares: params.receipt.total_shares }
-            : {}),
-          ...(params.receipt.fees_usdc !== undefined
-            ? { fees_usdc: params.receipt.fees_usdc }
-            : {}),
-          ...(realizedFillSource
-            ? { realized_fill_source: realizedFillSource }
-            : current.mode === "paper" &&
-                (params.receipt.attributes?.realizedFillSource === undefined ||
-                  params.receipt.attributes?.realizedFillSource === "paper_order_receipt")
-              ? { realized_fill_source: "paper_order_receipt" as const }
-              : {}),
-        });
-        if (!terminalFillAccountingAccepted(current, params.receipt, fill, status))
-          throw new Error("ledger_final_accounting_unconfirmed");
-        const attributesPatch = {
-          submitted_at: params.receipt.submitted_at,
-          // task.1791071044 — the venue order's post-only flag, as the adapter sent it.
-          // Only a placement receipt carries it; a later status read never overwrites it.
-          ...(typeof params.receipt.attributes?.post_only === "boolean"
-            ? { post_only: params.receipt.attributes.post_only }
-            : {}),
-          ...(acceptFinal ? { final_order_observation: finalObservation } : {}),
-          ...(fill?.attributes ?? {}),
-        };
-        await tx
-          .update(polyCopyTradeFills)
-          .set({
-            orderId: params.receipt.order_id,
-            status: nextStatus,
-            ...(positionLifecycle !== null
-              ? {
-                  positionLifecycle:
-                    preserveTerminalLifecycle(positionLifecycle),
-                }
-              : {}),
-            ...(fill?.columns ?? {}),
-            updatedAt: new Date(),
-            attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
-          })
-          .where(predicate);
-      });
-  }
+	// Shared normal receipt accounting. Legacy COID callers retain their behavior;
+	// tenant callers supply the complete ledger PK plus the expected client id.
+	async function markReceiptOnDb(
+		db: AnyDb,
+		params: {
+			client_order_id: string;
+			receipt: import("@cogni/poly-market-provider").OrderReceipt;
+			observation?: "venue_get_order";
+		},
+		predicate: import("drizzle-orm").SQL,
+		requireVisible = false,
+		marks?: DbTimingMarks,
+	): Promise<void> {
+		const status: LedgerRow["status"] = mapReceiptStatus(params.receipt.status);
+		const realizedFillSource =
+			params.receipt.attributes?.realizedFillSource === "clob_associated_trades"
+				? "clob_associated_trades"
+				: undefined;
+		await db.transaction(async (tx: AnyDb) => {
+			marks?.held();
+			await tx.execute(
+				sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${predicate} FOR UPDATE`,
+			);
+			const [current] = await tx
+				.select({
+					orderId: polyCopyTradeFills.orderId,
+					mode: polyCopyTradeFills.mode,
+					price: polyCopyTradeFills.price,
+					shares: polyCopyTradeFills.shares,
+					feesUsdc: polyCopyTradeFills.feesUsdc,
+					attributes: polyCopyTradeFills.attributes,
+					status: polyCopyTradeFills.status,
+				})
+				.from(polyCopyTradeFills)
+				.where(predicate)
+				.limit(1);
+			if (!current) {
+				if (requireVisible || params.observation === "venue_get_order")
+					throw new Error("ledger_receipt_not_found");
+				return;
+			}
+			if (current.orderId && current.orderId !== params.receipt.order_id) {
+				throw new Error("ledger_receipt_order_identity_mismatch");
+			}
+			const finalObservation =
+				params.observation === "venue_get_order"
+					? finalCancellationObservation(
+							{
+								mode: current.mode,
+								order_id: current.orderId ?? params.receipt.order_id,
+							},
+							params.receipt,
+							new Date().toISOString(),
+						)
+					: undefined;
+			const finalSharesRegress =
+				persistedLedgerShares(params.receipt.total_shares ?? 0) <
+				persistedLedgerShares(current.shares ?? 0);
+			const acceptFinal =
+				finalObservation !== undefined &&
+				!finalSharesRegress &&
+				!regressesVerifiedCost(current, finalObservation.filled_size_usdc) &&
+				!(
+					finalObservation.filled_size_usdc === 0 &&
+					Number(current.shares ?? 0) > 0
+				);
+			if (
+				params.observation === "venue_get_order" &&
+				status === "canceled" &&
+				!acceptFinal
+			)
+				throw new Error("ledger_final_accounting_unconfirmed");
+			if (params.observation === "venue_get_order" && status === "filled") {
+				const execution = finalCancellationObservation(
+					{
+						mode: current.mode,
+						order_id: current.orderId ?? params.receipt.order_id,
+					},
+					{ ...params.receipt, status: "canceled" },
+					new Date().toISOString(),
+				);
+				if (
+					!execution ||
+					execution.filled_size_usdc <= 0 ||
+					finalSharesRegress ||
+					regressesVerifiedCost(current, execution.filled_size_usdc)
+				)
+					throw new Error("ledger_final_accounting_unconfirmed");
+			}
+			const nextStatus = monotonicLedgerStatus(current.status, status);
+			const positionLifecycle = lifecycleFromOrderUpdate(
+				nextStatus,
+				params.receipt.filled_size_usdc,
+			);
+			const fill = acceptedFillAccounting(current, {
+				filled_size_usdc: params.receipt.filled_size_usdc,
+				...(params.receipt.fill_price !== undefined
+					? { fill_price: params.receipt.fill_price }
+					: {}),
+				...(params.receipt.total_shares !== undefined
+					? { total_shares: params.receipt.total_shares }
+					: {}),
+				...(params.receipt.fees_usdc !== undefined
+					? { fees_usdc: params.receipt.fees_usdc }
+					: {}),
+				...(realizedFillSource
+					? { realized_fill_source: realizedFillSource }
+					: current.mode === "paper" &&
+							(params.receipt.attributes?.realizedFillSource === undefined ||
+								params.receipt.attributes?.realizedFillSource ===
+									"paper_order_receipt")
+						? { realized_fill_source: "paper_order_receipt" as const }
+						: {}),
+			});
+			if (
+				!terminalFillAccountingAccepted(current, params.receipt, fill, status)
+			)
+				throw new Error("ledger_final_accounting_unconfirmed");
+			const attributesPatch = {
+				submitted_at: params.receipt.submitted_at,
+				// task.1791071044 — the venue order's post-only flag, as the adapter sent it.
+				// Only a placement receipt carries it; a later status read never overwrites it.
+				...(typeof params.receipt.attributes?.post_only === "boolean"
+					? { post_only: params.receipt.attributes.post_only }
+					: {}),
+				...(acceptFinal ? { final_order_observation: finalObservation } : {}),
+				...(fill?.attributes ?? {}),
+			};
+			await tx
+				.update(polyCopyTradeFills)
+				.set({
+					orderId: params.receipt.order_id,
+					status: nextStatus,
+					...(positionLifecycle !== null
+						? {
+								positionLifecycle: preserveTerminalLifecycle(positionLifecycle),
+							}
+						: {}),
+					...(fill?.columns ?? {}),
+					updatedAt: new Date(),
+					attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
+				})
+				.where(predicate);
+		});
+	}
 
-  const root: OrderLedger = {
-    forTenant: buildTenantSurface,
+	const root: OrderLedger = {
+		forTenant: buildTenantSurface,
 
-    // bug.5022 — legacy root entry point. Delegates to `snapshotStateOnDb`
-    // running on `deps.db` (serviceDb / BYPASSRLS). `forTenant(ctx).snapshotState`
-    // is the RLS-enforced canonical surface. Marked `@deprecated` in the
-    // OrderLedger interface; task.5012 migrates the remaining callers.
-    snapshotState(
-      target_id: string,
+		// bug.5022 — legacy root entry point. Delegates to `snapshotStateOnDb`
+		// running on `deps.db` (serviceDb / BYPASSRLS). `forTenant(ctx).snapshotState`
+		// is the RLS-enforced canonical surface. Marked `@deprecated` in the
+		// OrderLedger interface; task.5012 migrates the remaining callers.
+		snapshotState(
+			target_id: string,
 			billing_account_id: string,
-    ): Promise<StateSnapshot> {
-      return snapshotStateOnDb(deps.db, target_id, billing_account_id);
-    },
+		): Promise<StateSnapshot> {
+			return snapshotStateOnDb(deps.db, target_id, billing_account_id);
+		},
 
-    // bug.5022 — legacy root entry point. Delegates to `cumulativeIntentImpl`
-    // running on `deps.db`. `forTenant(ctx).cumulativeIntentForMarketToken`
-    // is the RLS-enforced canonical surface.
-    cumulativeIntentForMarketToken(
-      billing_account_id: string,
-      market_id: string,
-      token_id: string,
-    ): Promise<number> {
-      return cumulativeIntentFailClosed(
-        () => cumulativeIntentImpl(deps.db, billing_account_id, market_id, token_id),
-        billing_account_id,
-        market_id,
-        token_id,
-      );
-    },
+		// bug.5022 — legacy root entry point. Delegates to `cumulativeIntentImpl`
+		// running on `deps.db`. `forTenant(ctx).cumulativeIntentForMarketToken`
+		// is the RLS-enforced canonical surface.
+		cumulativeIntentForMarketToken(
+			billing_account_id: string,
+			market_id: string,
+			token_id: string,
+		): Promise<number> {
+			return cumulativeIntentFailClosed(
+				() =>
+					cumulativeIntentImpl(
+						deps.db,
+						billing_account_id,
+						market_id,
+						token_id,
+					),
+				billing_account_id,
+				market_id,
+				token_id,
+			);
+		},
 
-    // bug.5022 — legacy root entry point. Delegates to `insertPendingOnDb`
-    // running on `deps.db`. `forTenant(ctx).insertPending` is the
-    // RLS-enforced canonical surface; both paths share one implementation.
-    async insertPending(input: InsertPendingInput): Promise<void> {
-      const insertStartedAt = performance.now();
-      const mode = await deps.resolveExecutionMode(input.billing_account_id);
-      await insertPendingOnDb(deps.db, input, mode);
-      noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
-    },
+		// bug.5022 — legacy root entry point. Delegates to `insertPendingOnDb`
+		// running on `deps.db`. `forTenant(ctx).insertPending` is the
+		// RLS-enforced canonical surface; both paths share one implementation.
+		async insertPending(input: InsertPendingInput): Promise<void> {
+			const insertStartedAt = performance.now();
+			const mode = await deps.resolveExecutionMode(input.billing_account_id);
+			await insertPendingOnDb(deps.db, input, mode);
+			noteLedgerInsertMs(
+				input.intent,
+				Math.round(performance.now() - insertStartedAt),
+			);
+		},
 
-    async insertQuotePending(input: QuotePendingInput): Promise<void> {
-      // FORTENANT_RUNS_UNDER_RLS amendment: this family only.
-      const lineage = readAlgorithmLineage(input.intent.attributes);
-      if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
-        throw new Error("quote_pending_family_only");
-      }
-      const insertStartedAt = performance.now();
-      const { mode, ...pending } = input;
-      const hot = deps.hotDb && deps.hotDb !== deps.db ? deps.hotDb : null;
-      await timeDbOnPool(hot ? "trading" : "service", (marks) =>
-        insertPendingOnDb(hot ?? deps.db, pending, mode, false, marks),
-      );
-      noteLedgerInsertMs(input.intent, Math.round(performance.now() - insertStartedAt));
-    },
+		async insertQuotePending(input: QuotePendingInput): Promise<void> {
+			// FORTENANT_RUNS_UNDER_RLS amendment: this family only.
+			const lineage = readAlgorithmLineage(input.intent.attributes);
+			if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+				throw new Error("quote_pending_family_only");
+			}
+			const insertStartedAt = performance.now();
+			const { mode, ...pending } = input;
+			const hot = deps.hotDb && deps.hotDb !== deps.db ? deps.hotDb : null;
+			await timeDbOnPool(hot ? "trading" : "service", (marks) =>
+				insertPendingOnDb(hot ?? deps.db, pending, mode, false, marks),
+			);
+			noteLedgerInsertMs(
+				input.intent,
+				Math.round(performance.now() - insertStartedAt),
+			);
+		},
 
-    async writeDecisionBatch(rows: readonly DecisionBatchRow[]): Promise<void> {
-      await writeDecisionBatchOnDb(rows);
-    },
+		async writeDecisionBatch(rows: readonly DecisionBatchRow[]): Promise<void> {
+			await writeDecisionBatchOnDb(rows);
+		},
 
-    markOrderId: (params) =>
-      onHotPool("mark_order_id", params.client_order_id, (db, marks) =>
-        markReceiptOnDb(db, params,
-          eq(polyCopyTradeFills.clientOrderId, params.client_order_id), false, marks)),
+		markOrderId: (params) =>
+			onHotPool("mark_order_id", params.client_order_id, (db, marks) =>
+				markReceiptOnDb(
+					db,
+					params,
+					eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+					false,
+					marks,
+				),
+			),
 
-    async markError(params: {
-      client_order_id: string;
-      error: string;
+		async markError(params: {
+			client_order_id: string;
+			error: string;
 			non_execution_proof?: NonExecutionProof;
-    }): Promise<void> {
-      // Cap error string at 512 chars — matches executor log truncation to
-      // keep jsonb bounded for grafana / dashboard rendering.
-      const truncated =
-        params.error.length > 512
-          ? `${params.error.slice(0, 512)}…`
-          : params.error;
-      await onHotPool("mark_error", params.client_order_id, async (db, marks) => {
-        const [row] = await db
-        .update(polyCopyTradeFills)
-        .set({
-					status: sql`CASE WHEN ${polyCopyTradeFills.orderId} IS NOT NULL
+		}): Promise<void> {
+			// Cap error string at 512 chars — matches executor log truncation to
+			// keep jsonb bounded for grafana / dashboard rendering.
+			const truncated =
+				params.error.length > 512
+					? `${params.error.slice(0, 512)}…`
+					: params.error;
+			await onHotPool(
+				"mark_error",
+				params.client_order_id,
+				async (db, marks) => {
+					const [row] = await db
+						.update(polyCopyTradeFills)
+						.set({
+							status: sql`CASE WHEN ${polyCopyTradeFills.orderId} IS NOT NULL
             OR ${polyCopyTradeFills.status} IN ('open','partial','filled','canceled')
             THEN ${polyCopyTradeFills.status} ELSE 'error' END`,
-          updatedAt: new Date(),
-          attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
-						{
-							error: truncated,
-							...(params.non_execution_proof
-								? { non_execution_proof: params.non_execution_proof }
-								: {}),
-						},
-          )}::jsonb`,
-        })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
-        .returning({ execMs: STATEMENT_EXEC_MS_SQL });
-        if (row) marks.exec(row.execMs);
-      });
-    },
+							updatedAt: new Date(),
+							attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
+								{
+									error: truncated,
+									...(params.non_execution_proof
+										? { non_execution_proof: params.non_execution_proof }
+										: {}),
+								},
+							)}::jsonb`,
+						})
+						.where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+						.returning({ execMs: STATEMENT_EXEC_MS_SQL });
+					if (row) marks.exec(row.execMs);
+				},
+			);
+		},
 
-    // bug.5022 — legacy root entry point. Delegates to `recordDecisionOnDb`
-    // running on `deps.db`. `forTenant(ctx).recordDecision` is the
-    // RLS-enforced canonical surface.
-    async recordDecision(input: RecordDecisionInput): Promise<void> {
-      const mode = await deps.resolveExecutionMode(input.billing_account_id);
-      return recordDecisionOnDb(deps.db, input, mode);
-    },
+		// bug.5022 — legacy root entry point. Delegates to `recordDecisionOnDb`
+		// running on `deps.db`. `forTenant(ctx).recordDecision` is the
+		// RLS-enforced canonical surface.
+		async recordDecision(input: RecordDecisionInput): Promise<void> {
+			const mode = await deps.resolveExecutionMode(input.billing_account_id);
+			return recordDecisionOnDb(deps.db, input, mode);
+		},
 
-    async listRecent(opts: ListRecentOptions): Promise<LedgerRow[]> {
-      const limit = opts.limit ?? DEFAULT_LIST_LIMIT;
-      // Tenant clamp is always applied — the adapter runs on the BYPASSRLS
-      // service connection, so this WHERE is the only thing keeping the orders
-      // route from leaking cross-tenant ledger rows.
-      const whereClause = opts.target_id
-        ? and(
-            eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id),
+		async listRecent(opts: ListRecentOptions): Promise<LedgerRow[]> {
+			const limit = opts.limit ?? DEFAULT_LIST_LIMIT;
+			// Tenant clamp is always applied — the adapter runs on the BYPASSRLS
+			// service connection, so this WHERE is the only thing keeping the orders
+			// route from leaking cross-tenant ledger rows.
+			const whereClause = opts.target_id
+				? and(
+						eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id),
 						eq(polyCopyTradeFills.targetId, opts.target_id),
-          )
-        : eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id);
+					)
+				: eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id);
 
-      // Explicit projection (dashboard floor fix) — see LEDGER_ROW_COLUMNS.
-      const rows = await deps.db
-        .select(LEDGER_ROW_COLUMNS)
-        .from(polyCopyTradeFills)
-        .where(whereClause)
-        .orderBy(desc(polyCopyTradeFills.observedAt))
-        .limit(limit);
+			// Explicit projection (dashboard floor fix) — see LEDGER_ROW_COLUMNS.
+			const rows = await deps.db
+				.select(LEDGER_ROW_COLUMNS)
+				.from(polyCopyTradeFills)
+				.where(whereClause)
+				.orderBy(desc(polyCopyTradeFills.observedAt))
+				.limit(limit);
 
-      return rows.map(mapLedgerRow);
-    },
+			return rows.map(mapLedgerRow);
+		},
 
-    async listTenantPositions(
+		async listTenantPositions(
 			opts: ListTenantPositionsOptions,
-    ): Promise<LedgerRow[]> {
-      const limit = opts.limit ?? DEFAULT_LIST_LIMIT;
-      const statuses = opts.statuses ?? ["open", "filled", "partial"];
+		): Promise<LedgerRow[]> {
+			const limit = opts.limit ?? DEFAULT_LIST_LIMIT;
+			const statuses = opts.statuses ?? ["open", "filled", "partial"];
 
-      // Explicit projection (dashboard floor fix) — see LEDGER_ROW_COLUMNS.
-      const rows = await deps.db
-        .select(LEDGER_ROW_COLUMNS)
-        .from(polyCopyTradeFills)
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id),
+			// Explicit projection (dashboard floor fix) — see LEDGER_ROW_COLUMNS.
+			const rows = await deps.db
+				.select(LEDGER_ROW_COLUMNS)
+				.from(polyCopyTradeFills)
+				.where(
+					and(
+						eq(polyCopyTradeFills.billingAccountId, opts.billing_account_id),
 						inArray(polyCopyTradeFills.status, statuses),
 					),
-        )
-        .orderBy(desc(polyCopyTradeFills.observedAt))
-        .limit(limit);
+				)
+				.orderBy(desc(polyCopyTradeFills.observedAt))
+				.limit(limit);
 
-      return rows.map(mapLedgerRow);
-    },
+			return rows.map(mapLedgerRow);
+		},
 
-    async dailyTradeCounts(opts: {
-      billing_account_id: string;
-      capturedAt: Date;
-      windowDays: number;
-    }): Promise<Array<{ day: string; n: number }>> {
-      const rows = (await deps.db.execute(sql`
+		async dailyTradeCounts(opts: {
+			billing_account_id: string;
+			capturedAt: Date;
+			windowDays: number;
+		}): Promise<Array<{ day: string; n: number }>> {
+			const rows = (await deps.db.execute(sql`
         SELECT
           to_char(date_trunc('day', ${polyCopyTradeFills.observedAt} AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
           COUNT(*)::int AS n
@@ -2094,91 +2203,157 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         GROUP BY 1
         ORDER BY 1
       `)) as unknown as { rows?: Array<Record<string, unknown>> };
-      const list =
-        rows.rows ?? (rows as unknown as Array<Record<string, unknown>>);
-      const byDay = new Map<string, number>();
-      for (const r of list as Array<Record<string, unknown>>) {
-        byDay.set(String(r.day ?? ""), Number(r.n ?? 0));
-      }
-      return buildUtcDayWindow(opts.capturedAt, opts.windowDays).map((day) => ({
-        day,
-        n: byDay.get(day) ?? 0,
-      }));
-    },
+			const list =
+				rows.rows ?? (rows as unknown as Array<Record<string, unknown>>);
+			const byDay = new Map<string, number>();
+			for (const r of list as Array<Record<string, unknown>>) {
+				byDay.set(String(r.day ?? ""), Number(r.n ?? 0));
+			}
+			return buildUtcDayWindow(opts.capturedAt, opts.windowDays).map((day) => ({
+				day,
+				n: byDay.get(day) ?? 0,
+			}));
+		},
 
-    async recordMakerCancelAck(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void> {
-      const ack = { source: "venue_cancel_ack", billing_account_id: opts.billingAccountId, mode: opts.mode, order_id: opts.orderId, observed_at: opts.observedAt };
-      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
-      marks.held();
-      await tx.execute(sql`set local statement_timeout = '500ms'`);
-      return tx.update(polyCopyTradeFills).set({ attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb` }).where(and(
-        eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId), eq(polyCopyTradeFills.mode, opts.mode), eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID), eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId), eq(polyCopyTradeFills.orderId, opts.orderId)
-      )).returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
-      }));
-      if (rows.length !== 1) throw new Error("maker_cancel_ack_identity_mismatch");
-    },
+		async recordMakerCancelAck(opts: {
+			billingAccountId: string;
+			mode: LedgerMode;
+			clientOrderId: string;
+			orderId: string;
+			observedAt: string;
+		}): Promise<void> {
+			const ack = {
+				source: "venue_cancel_ack",
+				billing_account_id: opts.billingAccountId,
+				mode: opts.mode,
+				order_id: opts.orderId,
+				observed_at: opts.observedAt,
+			};
+			const rows = await timeDbOnPool("service", (marks) =>
+				deps.db.transaction(async (tx) => {
+					marks.held();
+					await tx.execute(sql`set local statement_timeout = '500ms'`);
+					return tx
+						.update(polyCopyTradeFills)
+						.set({
+							attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb`,
+						})
+						.where(
+							and(
+								eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
+								eq(polyCopyTradeFills.mode, opts.mode),
+								eq(
+									polyCopyTradeFills.algorithmId,
+									SELF_MANAGED_QUOTE_ALGORITHM_ID,
+								),
+								eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId),
+								eq(polyCopyTradeFills.orderId, opts.orderId),
+							),
+						)
+						.returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
+				}),
+			);
+			if (rows.length !== 1)
+				throw new Error("maker_cancel_ack_identity_mismatch");
+		},
 
-    // Visit exact venue IDs first; cursor carries the identity class across pages.
-    async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]> {
-      const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
-      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
-        marks.held();
-        await tx.execute(sql`set local statement_timeout = '2500ms'`);
-        return tx.select().from(polyCopyTradeFills).where(and(
-        eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
-        eq(polyCopyTradeFills.mode, opts.mode),
-        sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
-        recoverableRow,
-        unresolvedOrder,
-        ...(opts.after ? [opts.proof ? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}` : opts.afterHasOrderId
-          ? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
-          : sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`] : []),
-      )).orderBy(...(opts.proof ? [polyCopyTradeFills.clientOrderId] : [sql`(${polyCopyTradeFills.orderId} IS NULL)`, polyCopyTradeFills.clientOrderId])).limit(100);
-      }));
-      return rows.map(mapLedgerRow);
-    },
+		// Visit exact venue IDs first; cursor carries the identity class across pages.
+		async listMakerRecoveryPage(opts: {
+			billingAccountId: string;
+			mode: LedgerMode;
+			after?: string;
+			afterHasOrderId?: boolean;
+			proof?: boolean;
+		}): Promise<LedgerRow[]> {
+			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
+			const rows = await timeDbOnPool("service", (marks) =>
+				deps.db.transaction(async (tx) => {
+					marks.held();
+					await tx.execute(sql`set local statement_timeout = '2500ms'`);
+					return tx
+						.select()
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
+								eq(polyCopyTradeFills.mode, opts.mode),
+								sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+								recoverableRow,
+								unresolvedOrder,
+								...(opts.after
+									? [
+											opts.proof
+												? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}`
+												: opts.afterHasOrderId
+													? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
+													: sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`,
+										]
+									: []),
+							),
+						)
+						.orderBy(
+							...(opts.proof
+								? [polyCopyTradeFills.clientOrderId]
+								: [
+										sql`(${polyCopyTradeFills.orderId} IS NULL)`,
+										polyCopyTradeFills.clientOrderId,
+									]),
+						)
+						.limit(100);
+				}),
+			);
+			return rows.map(mapLedgerRow);
+		},
 
-    async listUnresolvedMakerAccounts(): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>> {
-      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
-        marks.held();
-        await tx.execute(sql`set local statement_timeout = '2500ms'`);
-        return tx
-          .selectDistinct({
-            billingAccountId: polyCopyTradeFills.billingAccountId,
-            mode: polyCopyTradeFills.mode,
-          })
-          .from(polyCopyTradeFills)
-          .where(
-            and(
-              sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
-              inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
-              sql`(${polyCopyTradeFills.orderId} IS NOT NULL OR (${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`,
-              unresolvedOrder,
-            ),
-          )
-          .limit(100);
-      }));
-      return rows.map((row) => ({
-        billingAccountId: row.billingAccountId,
-        mode: row.mode === "paper" ? "paper" : "live",
-      }));
-    },
+		async listUnresolvedMakerAccounts(): Promise<
+			Array<{ billingAccountId: string; mode: LedgerMode }>
+		> {
+			const rows = await timeDbOnPool("service", (marks) =>
+				deps.db.transaction(async (tx) => {
+					marks.held();
+					await tx.execute(sql`set local statement_timeout = '2500ms'`);
+					return tx
+						.selectDistinct({
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+							mode: polyCopyTradeFills.mode,
+						})
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+								inArray(polyCopyTradeFills.status, [
+									"pending",
+									"open",
+									"partial",
+								]),
+								pendingCutoffSql,
+								unresolvedOrder,
+							),
+						)
+						.limit(100);
+				}),
+			);
+			return rows.map((row) => ({
+				billingAccountId: row.billingAccountId,
+				mode: row.mode === "paper" ? "paper" : "live",
+			}));
+		},
 
-    async listOpenOrPending(
+		async listOpenOrPending(
 			opts?: ListOpenOrPendingOptions,
-    ): Promise<LedgerRow[]> {
-      const olderThanMs = opts?.olderThanMs ?? 30_000;
-      const limit = opts?.limit ?? 200;
+		): Promise<LedgerRow[]> {
+			const olderThanMs = opts?.olderThanMs ?? 30_000;
+			const limit = opts?.limit ?? 200;
 
-      const rows = await deps.db
-        .select()
-        .from(polyCopyTradeFills)
-        .where(
-          and(
+			const rows = await deps.db
+				.select()
+				.from(polyCopyTradeFills)
+				.where(
+					and(
 						unresolvedOrder,
 						sql`${reconcileAttemptAt} < now() - make_interval(secs => ${olderThanMs} / 1000.0)`,
 					),
-        )
+				)
 				.orderBy(
 					// bug.5060 — rows with an exact venue order id are the only ones the
 					// reconciler can resolve; never let permanently-unidentified rows
@@ -2188,88 +2363,113 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					polyCopyTradeFills.createdAt,
 					polyCopyTradeFills.clientOrderId,
 				)
-        .limit(limit);
+				.limit(limit);
 
-      return rows.map(mapLedgerRow);
-    },
+			return rows.map(mapLedgerRow);
+		},
 
-    async updateStatus(input: UpdateStatusInput): Promise<void> {
-      // Build the attributes patch only for the fields actually provided.
-      const patch: Record<string, unknown> = {};
+		async updateStatus(input: UpdateStatusInput): Promise<void> {
+			// Build the attributes patch only for the fields actually provided.
+			const patch: Record<string, unknown> = {};
 			if (input.final_order_observation !== undefined) {
 				patch.final_order_observation = input.final_order_observation;
 			}
-      if (input.reason !== undefined) {
-        patch.reason = input.reason;
-      }
-      await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
-        marks.held();
-        await tx.execute(
-					sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${input.client_order_id} FOR UPDATE`,
-        );
-        const [current] = await tx
-          .select({
-            orderId: polyCopyTradeFills.orderId,
-            mode: polyCopyTradeFills.mode,
-            price: polyCopyTradeFills.price,
-            shares: polyCopyTradeFills.shares,
-            feesUsdc: polyCopyTradeFills.feesUsdc,
-            attributes: polyCopyTradeFills.attributes,
-            status: polyCopyTradeFills.status,
-          })
-          .from(polyCopyTradeFills)
-          .where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id))
-          .limit(1);
-        if (!current) throw new Error("ledger_receipt_not_found");
-        if (current.orderId && input.order_id !== undefined && input.order_id !== current.orderId)
-          throw new Error("ledger_receipt_order_identity_mismatch");
-        const nextStatus = monotonicLedgerStatus(current.status, input.status);
-        const positionLifecycle = lifecycleFromOrderUpdate(
-          nextStatus,
-					input.filled_size_usdc,
-        );
-        const fill = acceptedFillAccounting(current, input);
-        if (!terminalFillAccountingAccepted(current, input, fill, input.status))
-          throw new Error("ledger_final_accounting_unconfirmed");
-        if (input.final_order_observation !== undefined) {
-          const observation = input.final_order_observation;
-          const finalCost = ledgerFinalCancellationUsdc({
-            mode: current.mode as LedgerMode, order_id: current.orderId ?? input.order_id ?? null,
-            status: nextStatus, attributes: {...(current.attributes as Record<string, unknown>),
-              ...(fill?.attributes ?? {}), final_order_observation: observation},
-            executed_shares: Number(fill?.columns.shares ?? current.shares ?? 0),
-          });
-          if (observation.filled_size_usdc > 0 && !terminalFillAccountingAccepted(current, input, fill, "filled"))
-            throw new Error("ledger_final_accounting_unconfirmed");
-          if (finalCost === null || regressesVerifiedCost(current, observation.filled_size_usdc) ||
-              (observation.filled_size_usdc === 0 && Number(current.shares ?? 0) > 0))
-            throw new Error("ledger_final_accounting_unconfirmed");
-        }
+			if (input.reason !== undefined) {
+				patch.reason = input.reason;
+			}
+			await timeDbOnPool("service", (marks) =>
+				deps.db.transaction(async (tx) => {
+					marks.held();
+					await tx.execute(
+						sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${input.client_order_id} FOR UPDATE`,
+					);
+					const [current] = await tx
+						.select({
+							orderId: polyCopyTradeFills.orderId,
+							mode: polyCopyTradeFills.mode,
+							price: polyCopyTradeFills.price,
+							shares: polyCopyTradeFills.shares,
+							feesUsdc: polyCopyTradeFills.feesUsdc,
+							attributes: polyCopyTradeFills.attributes,
+							status: polyCopyTradeFills.status,
+						})
+						.from(polyCopyTradeFills)
+						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id))
+						.limit(1);
+					if (!current) throw new Error("ledger_receipt_not_found");
+					if (
+						current.orderId &&
+						input.order_id !== undefined &&
+						input.order_id !== current.orderId
+					)
+						throw new Error("ledger_receipt_order_identity_mismatch");
+					const nextStatus = monotonicLedgerStatus(
+						current.status,
+						input.status,
+					);
+					const positionLifecycle = lifecycleFromOrderUpdate(
+						nextStatus,
+						input.filled_size_usdc,
+					);
+					const fill = acceptedFillAccounting(current, input);
+					if (
+						!terminalFillAccountingAccepted(current, input, fill, input.status)
+					)
+						throw new Error("ledger_final_accounting_unconfirmed");
+					if (input.final_order_observation !== undefined) {
+						const observation = input.final_order_observation;
+						const finalCost = ledgerFinalCancellationUsdc({
+							mode: current.mode as LedgerMode,
+							order_id: current.orderId ?? input.order_id ?? null,
+							status: nextStatus,
+							attributes: {
+								...(current.attributes as Record<string, unknown>),
+								...(fill?.attributes ?? {}),
+								final_order_observation: observation,
+							},
+							executed_shares: Number(
+								fill?.columns.shares ?? current.shares ?? 0,
+							),
+						});
+						if (
+							observation.filled_size_usdc > 0 &&
+							!terminalFillAccountingAccepted(current, input, fill, "filled")
+						)
+							throw new Error("ledger_final_accounting_unconfirmed");
+						if (
+							finalCost === null ||
+							regressesVerifiedCost(current, observation.filled_size_usdc) ||
+							(observation.filled_size_usdc === 0 &&
+								Number(current.shares ?? 0) > 0)
+						)
+							throw new Error("ledger_final_accounting_unconfirmed");
+					}
 
-        const attributesPatch = { ...patch, ...(fill?.attributes ?? {}) };
-        await tx
-          .update(polyCopyTradeFills)
-          .set({
-            status: nextStatus,
-            ...(input.order_id !== undefined
-              ? { orderId: input.order_id }
-              : {}),
-            ...(positionLifecycle !== null
-              ? {
-                  positionLifecycle:
-                    preserveTerminalLifecycle(positionLifecycle),
-                }
-              : {}),
-            ...(fill?.columns ?? {}),
-            updatedAt: new Date(),
-            ...(Object.keys(attributesPatch).length > 0
-              ? {
-                  attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
-                }
-              : {}),
-          })
-          .where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id));
-      }));
+					const attributesPatch = { ...patch, ...(fill?.attributes ?? {}) };
+					await tx
+						.update(polyCopyTradeFills)
+						.set({
+							status: nextStatus,
+							...(input.order_id !== undefined
+								? { orderId: input.order_id }
+								: {}),
+							...(positionLifecycle !== null
+								? {
+										positionLifecycle:
+											preserveTerminalLifecycle(positionLifecycle),
+									}
+								: {}),
+							...(fill?.columns ?? {}),
+							updatedAt: new Date(),
+							...(Object.keys(attributesPatch).length > 0
+								? {
+										attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
+									}
+								: {}),
+						})
+						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id));
+				}),
+			);
 		},
 
 		async markReconcileAttempted(client_order_ids: string[]): Promise<void> {
@@ -2278,310 +2478,328 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				.update(polyCopyTradeFills)
 				.set({ updatedAt: sql`now()` })
 				.where(inArray(polyCopyTradeFills.clientOrderId, client_order_ids));
-    },
+		},
 
-    async markSynced(client_order_ids: string[]): Promise<void> {
-      // No-op on empty array — avoids a vacuous UPDATE that touches no rows.
-      if (client_order_ids.length === 0) return;
-      await deps.db
-        .update(polyCopyTradeFills)
-        .set({ syncedAt: sql`now()` })
-        .where(inArray(polyCopyTradeFills.clientOrderId, client_order_ids));
-    },
+		async markSynced(client_order_ids: string[]): Promise<void> {
+			// No-op on empty array — avoids a vacuous UPDATE that touches no rows.
+			if (client_order_ids.length === 0) return;
+			await deps.db
+				.update(polyCopyTradeFills)
+				.set({ syncedAt: sql`now()` })
+				.where(inArray(polyCopyTradeFills.clientOrderId, client_order_ids));
+		},
 
-    async markCanceled(params: {
-      client_order_id: string;
-      reason: LedgerCancelReason;
-      confirmed_cancel?: { order_id: string; observed_at: string };
-    }): Promise<void> {
-      const confirmed = params.confirmed_cancel;
-      if (!confirmed) {
-        await onHotPool("mark_canceled", params.client_order_id, async (db, marks) => {
-          const [row] = await db
-            .update(polyCopyTradeFills)
-            .set({
-              status: "canceled",
-              updatedAt: new Date(),
-              attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
-                { reason: params.reason },
-              )}::jsonb`,
-            })
-            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
-            .returning({ execMs: STATEMENT_EXEC_MS_SQL });
-          if (row) marks.exec(row.execMs);
-        });
-        return;
-      }
-      await onHotPool("mark_canceled", params.client_order_id, async (db, marks) =>
-        db.transaction(async (tx: AnyDb) => {
-          marks.held();
-          await tx.execute(
-            sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${params.client_order_id} FOR UPDATE`,
-          );
-          const [current] = await tx
-            .select({
-              orderId: polyCopyTradeFills.orderId,
-              mode: polyCopyTradeFills.mode,
-              shares: polyCopyTradeFills.shares,
-              attributes: polyCopyTradeFills.attributes,
-              status: polyCopyTradeFills.status,
-            })
-            .from(polyCopyTradeFills)
-            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
-            .limit(1);
-          if (!current) return;
-          if (current.orderId && current.orderId !== confirmed.order_id) {
-            throw new Error("ledger_receipt_order_identity_mismatch");
-          }
-          const nextStatus = monotonicLedgerStatus(current.status, "canceled");
-          const attrs = (current.attributes ?? {}) as Record<string, unknown>;
-          const rawFilled = attrs.filled_size_usdc;
-          const savedFilled =
-            rawFilled === undefined || rawFilled === null
-              ? 0
-              : typeof rawFilled === "number"
-                ? rawFilled
-                : typeof rawFilled === "string" &&
-                    /^[0-9]+(?:\.[0-9]+)?$/.test(rawFilled)
-                  ? Number(rawFilled)
-                  : Number.NaN;
-          const shares = Number(current.shares ?? 0);
-          const validObservedAt =
-            typeof confirmed.observed_at === "string" &&
-            confirmed.observed_at.length > 0;
-          const coherentPaperCancel =
-            current.mode === "paper" &&
-            nextStatus === "canceled" &&
-            current.orderId === confirmed.order_id &&
-            validObservedAt &&
-            Number.isFinite(savedFilled) &&
-            savedFilled >= 0 &&
-            Number.isFinite(shares) &&
-            shares >= 0 &&
-            (savedFilled > 0) === (shares > 0);
-          if (
-            current.mode === "paper" &&
-            nextStatus === "canceled" &&
-            !coherentPaperCancel
-          ) {
-            deps.logger.warn(
-              {
-                event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
-                client_order_id: params.client_order_id,
-                order_id: confirmed.order_id,
-                shares,
-                filled_size_usdc: rawFilled ?? null,
-              },
-              "markCanceled: paper cancel final observation skipped due to incoherent fill state",
-            );
-          }
-          const patch: Record<string, unknown> = { reason: params.reason };
-          if (coherentPaperCancel) {
-            patch.final_order_observation = {
-              source: "venue_cancel",
-              order_id: confirmed.order_id,
-              status: "canceled",
-              filled_size_usdc: savedFilled,
-              observed_at: confirmed.observed_at,
-              fill_evidence: "paper_order_receipt",
-            } satisfies VenueCancelFinalObservation;
-          }
-          await tx
-            .update(polyCopyTradeFills)
-            .set({
-              status: nextStatus,
-              updatedAt: new Date(),
-              attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
-            })
-            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id));
-        }),
-      );
-    },
+		async markCanceled(params: {
+			client_order_id: string;
+			reason: LedgerCancelReason;
+			confirmed_cancel?: { order_id: string; observed_at: string };
+		}): Promise<void> {
+			const confirmed = params.confirmed_cancel;
+			if (!confirmed) {
+				await onHotPool(
+					"mark_canceled",
+					params.client_order_id,
+					async (db, marks) => {
+						const [row] = await db
+							.update(polyCopyTradeFills)
+							.set({
+								status: "canceled",
+								updatedAt: new Date(),
+								attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
+									{ reason: params.reason },
+								)}::jsonb`,
+							})
+							.where(
+								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+							)
+							.returning({ execMs: STATEMENT_EXEC_MS_SQL });
+						if (row) marks.exec(row.execMs);
+					},
+				);
+				return;
+			}
+			await onHotPool(
+				"mark_canceled",
+				params.client_order_id,
+				async (db, marks) =>
+					db.transaction(async (tx: AnyDb) => {
+						marks.held();
+						await tx.execute(
+							sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${params.client_order_id} FOR UPDATE`,
+						);
+						const [current] = await tx
+							.select({
+								orderId: polyCopyTradeFills.orderId,
+								mode: polyCopyTradeFills.mode,
+								shares: polyCopyTradeFills.shares,
+								attributes: polyCopyTradeFills.attributes,
+								status: polyCopyTradeFills.status,
+							})
+							.from(polyCopyTradeFills)
+							.where(
+								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+							)
+							.limit(1);
+						if (!current) return;
+						if (current.orderId && current.orderId !== confirmed.order_id) {
+							throw new Error("ledger_receipt_order_identity_mismatch");
+						}
+						const nextStatus = monotonicLedgerStatus(
+							current.status,
+							"canceled",
+						);
+						const attrs = (current.attributes ?? {}) as Record<string, unknown>;
+						const rawFilled = attrs.filled_size_usdc;
+						const savedFilled =
+							rawFilled === undefined || rawFilled === null
+								? 0
+								: typeof rawFilled === "number"
+									? rawFilled
+									: typeof rawFilled === "string" &&
+											/^[0-9]+(?:\.[0-9]+)?$/.test(rawFilled)
+										? Number(rawFilled)
+										: Number.NaN;
+						const shares = Number(current.shares ?? 0);
+						const validObservedAt =
+							typeof confirmed.observed_at === "string" &&
+							confirmed.observed_at.length > 0;
+						const coherentPaperCancel =
+							current.mode === "paper" &&
+							nextStatus === "canceled" &&
+							current.orderId === confirmed.order_id &&
+							validObservedAt &&
+							Number.isFinite(savedFilled) &&
+							savedFilled >= 0 &&
+							Number.isFinite(shares) &&
+							shares >= 0 &&
+							savedFilled > 0 === shares > 0;
+						if (
+							current.mode === "paper" &&
+							nextStatus === "canceled" &&
+							!coherentPaperCancel
+						) {
+							deps.logger.warn(
+								{
+									event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+									client_order_id: params.client_order_id,
+									order_id: confirmed.order_id,
+									shares,
+									filled_size_usdc: rawFilled ?? null,
+								},
+								"markCanceled: paper cancel final observation skipped due to incoherent fill state",
+							);
+						}
+						const patch: Record<string, unknown> = { reason: params.reason };
+						if (coherentPaperCancel) {
+							patch.final_order_observation = {
+								source: "venue_cancel",
+								order_id: confirmed.order_id,
+								status: "canceled",
+								filled_size_usdc: savedFilled,
+								observed_at: confirmed.observed_at,
+								fill_evidence: "paper_order_receipt",
+							} satisfies VenueCancelFinalObservation;
+						}
+						await tx
+							.update(polyCopyTradeFills)
+							.set({
+								status: nextStatus,
+								updatedAt: new Date(),
+								attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
+							})
+							.where(
+								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+							);
+					}),
+			);
+		},
 
-    async markPositionClosedByAsset(
+		async markPositionClosedByAsset(
 			input: MarkPositionClosedByAssetInput,
-    ): Promise<number> {
-      const rows = await deps.db
-        .update(polyCopyTradeFills)
-        .set({
-          positionLifecycle: "closed",
-          updatedAt: input.closed_at,
-          attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
-            {
-              closed_at: input.closed_at.toISOString(),
-              close_order_id: input.close_order_id,
-              close_client_order_id: input.close_client_order_id,
-              close_reason: input.reason,
+		): Promise<number> {
+			const rows = await deps.db
+				.update(polyCopyTradeFills)
+				.set({
+					positionLifecycle: "closed",
+					updatedAt: input.closed_at,
+					attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
+						{
+							closed_at: input.closed_at.toISOString(),
+							close_order_id: input.close_order_id,
+							close_client_order_id: input.close_client_order_id,
+							close_reason: input.reason,
 						},
-          )}::jsonb`,
-        })
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
-            sql`${polyCopyTradeFills.attributes}->>'token_id' = ${input.token_id}`,
-            notPositionTerminal,
+					)}::jsonb`,
+				})
+				.where(
+					and(
+						eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
+						sql`${polyCopyTradeFills.attributes}->>'token_id' = ${input.token_id}`,
+						notPositionTerminal,
 						hasPositionLifecycleOrExecution,
 					),
-        )
-        .returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
-      return rows.length;
-    },
+				)
+				.returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
+			return rows.length;
+		},
 
-    async markPositionLifecycleByAsset(
+		async markPositionLifecycleByAsset(
 			input: MarkPositionLifecycleByAssetInput,
-    ): Promise<number> {
-      const incomingLifecycleIsTerminal = [
-        "closed",
-        "redeemed",
-        "loser",
-        "dust",
-        "abandoned",
-      ].includes(input.lifecycle);
-      const terminalCorrectionGuard =
-        input.terminal_correction === "redeem_reorg" &&
-        input.lifecycle === "redeem_pending"
-          ? sql`(${notPositionTerminal} OR ${polyCopyTradeFills.positionLifecycle} = 'redeemed')`
-          : notPositionTerminal;
-      const rows = await deps.db
-        .update(polyCopyTradeFills)
-        .set({
-          positionLifecycle: input.lifecycle,
-          updatedAt: input.updated_at,
-        })
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
-            sql`${polyCopyTradeFills.attributes}->>'token_id' = ${input.token_id}`,
-            incomingLifecycleIsTerminal ? undefined : terminalCorrectionGuard,
+		): Promise<number> {
+			const incomingLifecycleIsTerminal = [
+				"closed",
+				"redeemed",
+				"loser",
+				"dust",
+				"abandoned",
+			].includes(input.lifecycle);
+			const terminalCorrectionGuard =
+				input.terminal_correction === "redeem_reorg" &&
+				input.lifecycle === "redeem_pending"
+					? sql`(${notPositionTerminal} OR ${polyCopyTradeFills.positionLifecycle} = 'redeemed')`
+					: notPositionTerminal;
+			const rows = await deps.db
+				.update(polyCopyTradeFills)
+				.set({
+					positionLifecycle: input.lifecycle,
+					updatedAt: input.updated_at,
+				})
+				.where(
+					and(
+						eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
+						sql`${polyCopyTradeFills.attributes}->>'token_id' = ${input.token_id}`,
+						incomingLifecycleIsTerminal ? undefined : terminalCorrectionGuard,
 						hasPositionLifecycleOrExecution,
 					),
-        )
-        .returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
-      return rows.length;
-    },
+				)
+				.returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
+			return rows.length;
+		},
 
-    async markPositionLifecycleByConditionId(
+		async markPositionLifecycleByConditionId(
 			input: MarkPositionLifecycleByConditionIdInput,
-    ): Promise<number> {
-      const normalizedMarketId = `prediction-market:polymarket:${input.condition_id}`;
-      const incomingLifecycleIsTerminal = [
-        "closed",
-        "redeemed",
-        "loser",
-        "dust",
-        "abandoned",
-      ].includes(input.lifecycle);
-      const rows = await deps.db
-        .update(polyCopyTradeFills)
-        .set({
-          positionLifecycle: input.lifecycle,
-          updatedAt: input.updated_at,
-        })
-        .where(
-          and(
-            eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
-            or(
-              sql`${polyCopyTradeFills.attributes}->>'condition_id' = ${input.condition_id}`,
-              eq(polyCopyTradeFills.marketId, input.condition_id),
+		): Promise<number> {
+			const normalizedMarketId = `prediction-market:polymarket:${input.condition_id}`;
+			const incomingLifecycleIsTerminal = [
+				"closed",
+				"redeemed",
+				"loser",
+				"dust",
+				"abandoned",
+			].includes(input.lifecycle);
+			const rows = await deps.db
+				.update(polyCopyTradeFills)
+				.set({
+					positionLifecycle: input.lifecycle,
+					updatedAt: input.updated_at,
+				})
+				.where(
+					and(
+						eq(polyCopyTradeFills.billingAccountId, input.billing_account_id),
+						or(
+							sql`${polyCopyTradeFills.attributes}->>'condition_id' = ${input.condition_id}`,
+							eq(polyCopyTradeFills.marketId, input.condition_id),
 							eq(polyCopyTradeFills.marketId, normalizedMarketId),
-            ),
-            incomingLifecycleIsTerminal ? undefined : notPositionTerminal,
+						),
+						incomingLifecycleIsTerminal ? undefined : notPositionTerminal,
 						hasPositionLifecycleOrExecution,
 					),
-        )
-        .returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
-      return rows.length;
-    },
+				)
+				.returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
+			return rows.length;
+		},
 
-    hasOpenForMarket(args: {
-      billing_account_id: string;
-      target_id: string;
-      market_id: string;
-      token_id: string;
-    }): Promise<boolean> {
-      return hasOpenForMarketImpl(deps.db, args);
-    },
+		hasOpenForMarket(args: {
+			billing_account_id: string;
+			target_id: string;
+			market_id: string;
+			token_id: string;
+		}): Promise<boolean> {
+			return hasOpenForMarketImpl(deps.db, args);
+		},
 
-    findOpenForMarket(args: {
-      billing_account_id: string;
-      target_id: string;
-      market_id: string;
-      token_id: string;
-    }): Promise<OpenOrderRow[]> {
-      assertCanonicalTokenId(args.token_id);
-      return findOpenForMarketImpl(deps.db, args);
-    },
+		findOpenForMarket(args: {
+			billing_account_id: string;
+			target_id: string;
+			market_id: string;
+			token_id: string;
+		}): Promise<OpenOrderRow[]> {
+			assertCanonicalTokenId(args.token_id);
+			return findOpenForMarketImpl(deps.db, args);
+		},
 
-    async findStaleOpen(args: {
-      max_age_minutes: number;
-      excludeCopyMirror?: boolean;
-    }): Promise<OpenOrderRow[]> {
-      const rows = await deps.db
-        .select({
-          clientOrderId: polyCopyTradeFills.clientOrderId,
-          orderId: polyCopyTradeFills.orderId,
-          status: polyCopyTradeFills.status,
-          billingAccountId: polyCopyTradeFills.billingAccountId,
-          targetId: polyCopyTradeFills.targetId,
-          marketId: polyCopyTradeFills.marketId,
-          createdAt: polyCopyTradeFills.createdAt,
-          mode: polyCopyTradeFills.mode,
-          tokenId: sql<string | null>`${polyCopyTradeFills.attributes}->>'token_id'`,
-          limitPrice: sql<
-            string | null
-          >`${polyCopyTradeFills.attributes}->>'limit_price'`,
-        })
-        .from(polyCopyTradeFills)
-        .where(
-          and(
-            inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
-            sql`COALESCE(${polyCopyTradeFills.attributes}->>'position_gap_version', '') <> '3'`,
-            // task.1791071063: late-settle bids rest until their market closes;
-            // the late-settle runtime owns their cancel, not the 2-minute TTL.
-            sql`${polyCopyTradeFills.algorithmId} IS DISTINCT FROM 'poly.late-settle'`,
-            ...(args.excludeCopyMirror
-              ? [
-                  sql`${polyCopyTradeFills.algorithmId} IS NOT NULL AND ${polyCopyTradeFills.algorithmId} NOT LIKE 'poly.copy-mirror.%'`,
-                ]
-              : []),
-            unresolvedOrder,
-            lt(
-              polyCopyTradeFills.createdAt,
+		async findStaleOpen(args: {
+			max_age_minutes: number;
+			excludeCopyMirror?: boolean;
+		}): Promise<OpenOrderRow[]> {
+			const rows = await deps.db
+				.select({
+					clientOrderId: polyCopyTradeFills.clientOrderId,
+					orderId: polyCopyTradeFills.orderId,
+					status: polyCopyTradeFills.status,
+					billingAccountId: polyCopyTradeFills.billingAccountId,
+					targetId: polyCopyTradeFills.targetId,
+					marketId: polyCopyTradeFills.marketId,
+					createdAt: polyCopyTradeFills.createdAt,
+					mode: polyCopyTradeFills.mode,
+					tokenId: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'token_id'`,
+					limitPrice: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'limit_price'`,
+				})
+				.from(polyCopyTradeFills)
+				.where(
+					and(
+						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
+						sql`COALESCE(${polyCopyTradeFills.attributes}->>'position_gap_version', '') <> '3'`,
+						// task.1791071063: late-settle bids rest until their market closes;
+						// the late-settle runtime owns their cancel, not the 2-minute TTL.
+						sql`${polyCopyTradeFills.algorithmId} IS DISTINCT FROM 'poly.late-settle'`,
+						...(args.excludeCopyMirror
+							? [
+									sql`${polyCopyTradeFills.algorithmId} IS NOT NULL AND ${polyCopyTradeFills.algorithmId} NOT LIKE 'poly.copy-mirror.%'`,
+								]
+							: []),
+						unresolvedOrder,
+						lt(
+							polyCopyTradeFills.createdAt,
 							sql`now() - make_interval(mins => ${args.max_age_minutes})`,
 						),
-            // task.1791071054 — a quote session cancels its own orders; only an
-            // open row older than the grace means its session is gone.
-            sql`(${polyCopyTradeFills.algorithmId} IS DISTINCT FROM ${SELF_MANAGED_QUOTE_ALGORITHM_ID}
+						// task.1791071054 — a quote session cancels its own orders; only an
+						// open row older than the grace means its session is gone.
+						sql`(${polyCopyTradeFills.algorithmId} IS DISTINCT FROM ${SELF_MANAGED_QUOTE_ALGORITHM_ID}
               OR ${polyCopyTradeFills.createdAt} < now() - make_interval(mins => ${SELF_MANAGED_SWEEP_AFTER_MINUTES}))`,
 					),
-        );
-      return rows.map((r) => ({
-        client_order_id: r.clientOrderId,
-        order_id: r.orderId,
-        status: r.status as LedgerRow["status"],
-        billing_account_id: r.billingAccountId,
-        target_id: r.targetId,
-        market_id: r.marketId,
-        token_id: r.tokenId,
-        created_at: r.createdAt,
-        mode: r.mode as LedgerRow["mode"],
-        limit_price: parseLimitPrice(r.limitPrice),
-      }));
-    },
+				);
+			return rows.map((r) => ({
+				client_order_id: r.clientOrderId,
+				order_id: r.orderId,
+				status: r.status as LedgerRow["status"],
+				billing_account_id: r.billingAccountId,
+				target_id: r.targetId,
+				market_id: r.marketId,
+				token_id: r.tokenId,
+				created_at: r.createdAt,
+				mode: r.mode as LedgerRow["mode"],
+				limit_price: parseLimitPrice(r.limitPrice),
+			}));
+		},
 
-    async syncHealthSummary(): Promise<SyncHealthSummary> {
-      // Single round-trip: three filtered aggregates in one SELECT.
-      // oldest_ms — age of least-recently-synced row that HAS synced_at.
-      //   Only rows with non-null synced_at qualify; never-synced rows are
-      //   counted separately in never_synced.
-      // stale_60s — rows whose synced_at is older than 60 seconds.
-      // never_synced — rows with NULL synced_at.
-      const rows = await deps.db.execute(
-        sql<{
-          oldest_ms: string | null;
-          stale_60s: string;
-          never_synced: string;
-        }>`
+		async syncHealthSummary(): Promise<SyncHealthSummary> {
+			// Single round-trip: three filtered aggregates in one SELECT.
+			// oldest_ms — age of least-recently-synced row that HAS synced_at.
+			//   Only rows with non-null synced_at qualify; never-synced rows are
+			//   counted separately in never_synced.
+			// stale_60s — rows whose synced_at is older than 60 seconds.
+			// never_synced — rows with NULL synced_at.
+			const rows = await deps.db.execute(
+				sql<{
+					oldest_ms: string | null;
+					stale_60s: string;
+					never_synced: string;
+				}>`
           SELECT
             CAST(
               EXTRACT(EPOCH FROM (now() - MIN(${polyCopyTradeFills.syncedAt})))
@@ -2597,33 +2815,33 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             ) AS never_synced
           FROM ${polyCopyTradeFills}
         `,
-      );
+			);
 
-      // postgres-js Drizzle returns the rows as an array-like `RowList`
-      // directly (no `.rows` wrapper). The pre-bug.5022 NodePgDatabase
-      // cast made TypeScript think this was a node-postgres `QueryResult`
-      // with a `.rows` field — but the underlying client was always
-      // postgres-js, so `rows.rows[0]` quietly evaluated to `undefined`
-      // at runtime and this method's `oldest_synced_row_age_ms` always
-      // returned `null`. Now indexing the array directly.
-      const row = (
-        rows as unknown as Array<{
-          oldest_ms: string | null;
-          stale_60s: string;
-          never_synced: string;
-        }>
-      )[0];
+			// postgres-js Drizzle returns the rows as an array-like `RowList`
+			// directly (no `.rows` wrapper). The pre-bug.5022 NodePgDatabase
+			// cast made TypeScript think this was a node-postgres `QueryResult`
+			// with a `.rows` field — but the underlying client was always
+			// postgres-js, so `rows.rows[0]` quietly evaluated to `undefined`
+			// at runtime and this method's `oldest_synced_row_age_ms` always
+			// returned `null`. Now indexing the array directly.
+			const row = (
+				rows as unknown as Array<{
+					oldest_ms: string | null;
+					stale_60s: string;
+					never_synced: string;
+				}>
+			)[0];
 
-      return {
-        oldest_synced_row_age_ms:
-          row?.oldest_ms != null ? Number(row.oldest_ms) : null,
-        rows_stale_over_60s: Number(row?.stale_60s ?? 0),
-        rows_never_synced: Number(row?.never_synced ?? 0),
-      };
-    },
-  };
+			return {
+				oldest_synced_row_age_ms:
+					row?.oldest_ms != null ? Number(row.oldest_ms) : null,
+				rows_stale_over_60s: Number(row?.stale_60s ?? 0),
+				rows_never_synced: Number(row?.never_synced ?? 0),
+			};
+		},
+	};
 
-  return root;
+	return root;
 }
 
 /**
@@ -2641,19 +2859,19 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
  */
 const LEDGER_ROW_COLUMNS = {
 	shares: polyCopyTradeFills.shares,
-  targetId: polyCopyTradeFills.targetId,
-  fillId: polyCopyTradeFills.fillId,
-  observedAt: polyCopyTradeFills.observedAt,
-  clientOrderId: polyCopyTradeFills.clientOrderId,
-  orderId: polyCopyTradeFills.orderId,
-  status: polyCopyTradeFills.status,
-  positionLifecycle: polyCopyTradeFills.positionLifecycle,
-  attributes: polyCopyTradeFills.attributes,
-  syncedAt: polyCopyTradeFills.syncedAt,
-  createdAt: polyCopyTradeFills.createdAt,
-  updatedAt: polyCopyTradeFills.updatedAt,
-  billingAccountId: polyCopyTradeFills.billingAccountId,
-  mode: polyCopyTradeFills.mode,
+	targetId: polyCopyTradeFills.targetId,
+	fillId: polyCopyTradeFills.fillId,
+	observedAt: polyCopyTradeFills.observedAt,
+	clientOrderId: polyCopyTradeFills.clientOrderId,
+	orderId: polyCopyTradeFills.orderId,
+	status: polyCopyTradeFills.status,
+	positionLifecycle: polyCopyTradeFills.positionLifecycle,
+	attributes: polyCopyTradeFills.attributes,
+	syncedAt: polyCopyTradeFills.syncedAt,
+	createdAt: polyCopyTradeFills.createdAt,
+	updatedAt: polyCopyTradeFills.updatedAt,
+	billingAccountId: polyCopyTradeFills.billingAccountId,
+	mode: polyCopyTradeFills.mode,
 	algorithmId: polyCopyTradeFills.algorithmId,
 	algorithmVersionId: polyCopyTradeFills.algorithmVersionId,
 	configHash: polyCopyTradeFills.configHash,
@@ -2669,8 +2887,8 @@ const LEDGER_ROW_COLUMNS = {
  * @internal
  */
 export type LedgerSelectedRow = Pick<
-  typeof polyCopyTradeFills.$inferSelect,
-  keyof typeof LEDGER_ROW_COLUMNS
+	typeof polyCopyTradeFills.$inferSelect,
+	keyof typeof LEDGER_ROW_COLUMNS
 >;
 
 export function mapLedgerRow(r: LedgerSelectedRow): LedgerRow {
@@ -2687,25 +2905,25 @@ export function mapLedgerRow(r: LedgerSelectedRow): LedgerRow {
 				correlation_id: r.correlationId,
 			}
 		: persistedAttributes;
-  return {
-    target_id: r.targetId,
-    fill_id: r.fillId,
-    observed_at: r.observedAt,
-    client_order_id: r.clientOrderId,
-    order_id: r.orderId,
+	return {
+		target_id: r.targetId,
+		fill_id: r.fillId,
+		observed_at: r.observedAt,
+		client_order_id: r.clientOrderId,
+		order_id: r.orderId,
 		...(r.shares !== null ? { executed_shares: Number(r.shares) } : {}),
-    // Schema CHECK enforces the set; cast is safe at the type boundary.
-    status: r.status as LedgerRow["status"],
-    position_lifecycle:
-      (r.positionLifecycle as LedgerPositionLifecycle | null) ?? null,
+		// Schema CHECK enforces the set; cast is safe at the type boundary.
+		status: r.status as LedgerRow["status"],
+		position_lifecycle:
+			(r.positionLifecycle as LedgerPositionLifecycle | null) ?? null,
 		attributes,
-    synced_at: r.syncedAt,
-    created_at: r.createdAt,
-    updated_at: r.updatedAt,
-    billing_account_id: r.billingAccountId,
-    // Schema CHECK enforces ('live','paper'); cast is safe at the type boundary.
-    mode: r.mode as LedgerRow["mode"],
-  };
+		synced_at: r.syncedAt,
+		created_at: r.createdAt,
+		updated_at: r.updatedAt,
+		billing_account_id: r.billingAccountId,
+		// Schema CHECK enforces ('live','paper'); cast is safe at the type boundary.
+		mode: r.mode as LedgerRow["mode"],
+	};
 }
 
 /**
@@ -2715,33 +2933,33 @@ export function mapLedgerRow(r: LedgerSelectedRow): LedgerRow {
 function mapReceiptStatus(
 	receiptStatus: import("@cogni/poly-market-provider").OrderReceipt["status"],
 ): LedgerRow["status"] {
-  switch (receiptStatus) {
-    case "filled":
-      return "filled";
-    case "partial":
-      return "partial";
-    case "canceled":
-      return "canceled";
-    case "open":
-      return "open";
-    default:
-      // `unknown` / future additions fall through to `open` — CLOB accepted
-      // it; surface it as live in the ledger until further state arrives.
-      return "open";
-  }
+	switch (receiptStatus) {
+		case "filled":
+			return "filled";
+		case "partial":
+			return "partial";
+		case "canceled":
+			return "canceled";
+		case "open":
+			return "open";
+		default:
+			// `unknown` / future additions fall through to `open` — CLOB accepted
+			// it; surface it as live in the ledger until further state arrives.
+			return "open";
+	}
 }
 
 function lifecycleFromOrderUpdate(
-  status: LedgerRow["status"],
+	status: LedgerRow["status"],
 	filledSizeUsdc: number | undefined,
 ): LedgerPositionLifecycle | null {
-  if (status === "filled" || status === "partial") return "open";
-  if (filledSizeUsdc !== undefined && filledSizeUsdc > 0) return "open";
-  return null;
+	if (status === "filled" || status === "partial") return "open";
+	if (filledSizeUsdc !== undefined && filledSizeUsdc > 0) return "open";
+	return null;
 }
 
 function preserveTerminalLifecycle(next: LedgerPositionLifecycle) {
-  return sql`CASE
+	return sql`CASE
     WHEN ${polyCopyTradeFills.positionLifecycle} IN ('closed','redeemed','loser','dust','abandoned')
       THEN ${polyCopyTradeFills.positionLifecycle}
     ELSE ${next}

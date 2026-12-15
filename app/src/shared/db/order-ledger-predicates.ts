@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@shared/db/order-ledger-predicates`
+ * Purpose: Canonical SQL order-reservation and resting-order predicates over
+ *   `poly_copy_trade_fills`, shared by `@features/trading/order-ledger` and
+ *   `@features/wallet-analysis/server/maker-ledger-snapshot-read` without
+ *   cross-feature imports.
+ * Scope: Pure Drizzle SQL expression fragments over `@cogni/db-schema/copy-trade`.
+ *   No DB queries, no IO.
+ * @public
+ */
+
+import { polyCopyTradeFills } from "@cogni/db-schema/copy-trade";
+import { sql } from "drizzle-orm";
+
+export const nonTerminalPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} NOT IN ('closed','redeemed','loser','dust','abandoned'))`;
+export const activeRestingPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved','open','closing'))`;
+export const notPositionTerminal = nonTerminalPositionLifecycle;
+export const activeRestingPosition = sql`${activeRestingPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
+
+export const intendedReservation = sql`CASE
+  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric > 0
+    THEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric
+  ELSE ('invalid_intent_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
+
+export const acceptedReservation = sql`CASE
+  WHEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric >= 0
+    THEN COALESCE(${polyCopyTradeFills.attributes}->>'filled_size_usdc', '0')::numeric
+  ELSE ('invalid_fill_' || ${polyCopyTradeFills.clientOrderId})::numeric END`;
+
+export const nonExecutionProven = sql`(
+  ${polyCopyTradeFills.orderId} IS NULL AND ${acceptedReservation} = 0
+  AND COALESCE(${polyCopyTradeFills.shares}, 0) <= 0
+  AND ${polyCopyTradeFills.status} IN ('pending','error','canceled')
+  AND ${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source'
+    IN ('executor_authorize_denied','pre_dispatch_retirement','venue_explicit_rejection')
+  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'observed_at', '') IS NOT NULL
+  AND NULLIF(${polyCopyTradeFills.attributes}->'non_execution_proof'->>'reason', '') IS NOT NULL
+)`;
+
+export const finalCancellationCost = sql`CASE
+  WHEN ${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+    THEN (${polyCopyTradeFills.attributes}->'final_order_observation'->>'filled_size_usdc')::numeric
+  ELSE NULL END`;
+
+export const finalCancellationProven = sql`(
+  ${polyCopyTradeFills.orderId} IS NOT NULL
+  AND ((${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_get_order'
+      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'
+        IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt'))
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_trade_history'
+      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero')
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_cancel'
+      AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'))
+  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'order_id' = ${polyCopyTradeFills.orderId}
+  AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'status' = 'canceled'
+  AND (
+    (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'explicit_zero_size_matched'
+      AND ${finalCancellationCost} = 0)
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero'
+      AND ${finalCancellationCost} = 0)
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_associated_trades'
+      AND ${finalCancellationCost} > 0)
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'
+      AND ${polyCopyTradeFills.mode} = 'paper')
+  )
+  AND NULLIF(${polyCopyTradeFills.attributes}->'final_order_observation'->>'observed_at', '') IS NOT NULL
+  AND ${finalCancellationCost} >= ${acceptedReservation}
+  AND (COALESCE(${polyCopyTradeFills.shares}, 0) <= 0 OR (${acceptedReservation} > 0
+    AND ${finalCancellationCost} > 0))
+)`;
+
+export const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AND (
+  ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
+  OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
+)`;
+
+export const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
+
+export const pendingCutoffSql = sql`(${polyCopyTradeFills.orderId} IS NOT NULL OR (${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
