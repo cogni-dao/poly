@@ -426,7 +426,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			ready: boolean;
 			lastReadMs: number | null;
 			lastSequence: number | null;
-			lastBookTimes: Map<string, number>;
 		}
 	>();
 	const spent = new Map<string, number>();
@@ -471,62 +470,113 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		candidate.facts.stop();
 	}
 
-	function factsReady(
+	interface ReadinessFailure {
+		readonly reason: string;
+		readonly bookAgeMs?: number;
+	}
+
+	function factsReadinessFailure(
 		assignment: MarketMakerAssignment,
 		feed: MarketMakerFactsFeedHandle,
 		at: number,
-		maxBookAgeMs = 5_000,
-	): boolean {
+	): ReadinessFailure | null {
 		const facts = feed.current();
 		if (
 			!facts ||
 			facts.conditionId !== assignment.conditionId ||
-			facts.tokens.length !== 2 ||
+			facts.tokens.length !== 2
+		) {
+			return { reason: "facts_unavailable" };
+		}
+		if (
 			facts.tokens[0]?.metadata?.tickSize !==
-				facts.tokens[1]?.metadata?.tickSize
-		)
-			return false;
-		return facts.tokens.every((token, index) => {
-			const book = token.book,
-				meta = token.metadata,
-				expected = assignment.tokens[index];
-			const scale = meta ? tickScale(meta.tickSize) : null;
-			return (
-				!!book &&
-				!!meta &&
-				scale !== null &&
-				token.tokenId === expected?.tokenId &&
-				token.outcome === expected.outcome &&
-				meta.acceptingOrders &&
-				Number.isFinite(meta.minOrderShares) &&
-				meta.minOrderShares > 0 &&
-				at >= book.observedAtMs &&
-				at - book.observedAtMs <= maxBookAgeMs &&
-				at >= meta.observedAtMs &&
-				at - meta.observedAtMs <= 600_000 &&
-				book.bestBid !== null &&
-				book.bestAsk !== null &&
-				book.bestBidShares !== null &&
-				Number.isFinite(book.bestBidShares) &&
-				book.bestBidShares > 0 &&
-				book.bestAskShares !== null &&
-				Number.isFinite(book.bestAskShares) &&
-				book.bestAskShares > 0 &&
-				Number.isFinite(book.bestBid) &&
-				Number.isFinite(book.bestAsk) &&
-				toTicks(book.bestBid, scale) !== null &&
-				toTicks(book.bestAsk, scale) !== null &&
-				book.bestBid > 0 &&
-				book.bestAsk < 1 &&
-				book.bestBid < book.bestAsk
-			);
-		});
+			facts.tokens[1]?.metadata?.tickSize
+		) {
+			return { reason: "tick_size_mismatch" };
+		}
+		const quality = feed.bookQuality?.();
+		for (let index = 0; index < facts.tokens.length; index++) {
+			const token = facts.tokens[index];
+			const expected = assignment.tokens[index];
+			if (
+				!token ||
+				!expected ||
+				token.tokenId !== expected.tokenId ||
+				token.outcome !== expected.outcome
+			) {
+				return { reason: "token_mismatch" };
+			}
+			const meta = token.metadata;
+			if (!meta) return { reason: "metadata_unavailable" };
+			const scale = tickScale(meta.tickSize);
+			if (!meta.acceptingOrders) return { reason: "not_accepting_orders" };
+			if (
+				scale === null ||
+				!Number.isFinite(meta.minOrderShares) ||
+				meta.minOrderShares <= 0
+			) {
+				return { reason: "metadata_invalid" };
+			}
+			if (at < meta.observedAtMs || at - meta.observedAtMs > 600_000) {
+				return { reason: "metadata_stale" };
+			}
+			const book = token.book;
+			const qualityReason = quality?.[token.tokenId] ?? null;
+			if (qualityReason !== null) {
+				return {
+					reason: `book_${qualityReason}`,
+					...(book ? { bookAgeMs: Math.round(at - book.observedAtMs) } : {}),
+				};
+			}
+			if (!book) {
+				return { reason: "book_missing" };
+			}
+			const bookAgeMs = Math.round(at - book.observedAtMs);
+			if (at < book.observedAtMs) {
+				return { reason: "book_clock_skew", bookAgeMs };
+			}
+			if (
+				book.bestBid === null ||
+				book.bestAsk === null ||
+				book.bestBidShares === null ||
+				book.bestAskShares === null ||
+				!Number.isFinite(book.bestBidShares) ||
+				book.bestBidShares <= 0 ||
+				!Number.isFinite(book.bestAskShares) ||
+				book.bestAskShares <= 0 ||
+				!Number.isFinite(book.bestBid) ||
+				!Number.isFinite(book.bestAsk)
+			) {
+				return { reason: "book_invalid", bookAgeMs };
+			}
+			if (book.bestBid >= book.bestAsk) {
+				return { reason: "book_crossed", bookAgeMs };
+			}
+			if (
+				book.bestBid <= 0 ||
+				book.bestAsk >= 1 ||
+				toTicks(book.bestBid, scale) === null ||
+				toTicks(book.bestAsk, scale) === null
+			) {
+				return { reason: "book_invalid", bookAgeMs };
+			}
+		}
+		return null;
+	}
+
+	function factsReady(
+		assignment: MarketMakerAssignment,
+		feed: MarketMakerFactsFeedHandle,
+		at: number,
+	): boolean {
+		return factsReadinessFailure(assignment, feed, at) === null;
 	}
 
 	function loseReadiness(
 		conditionId: string,
 		candidate: { eventId: string; ready: boolean },
 		observedAtMs: number,
+		failure: ReadinessFailure,
 	): void {
 		if (candidate.ready) {
 			log.info(
@@ -535,6 +585,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					phase: "entry_readiness_lost",
 					condition_id: conditionId,
 					event_id: candidate.eventId,
+					reason: failure.reason,
+					...(failure.bookAgeMs === undefined
+						? {}
+						: { book_age_ms: failure.bookAgeMs }),
 					observed_at_ms: observedAtMs,
 				},
 				"maker entry readiness lost",
@@ -558,20 +612,52 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		candidate.lastReadMs = read.observedAtMs;
 		candidate.lastSequence = read.sequence ?? null;
 		const market = read.market;
-		const same =
-			market &&
-			market.conditionId === conditionId &&
-			market.eventId === candidate.eventId &&
-			market.eventSlug === candidate.eventSlug &&
-			Date.parse(market.state?.startedAt ?? "") === candidate.startMs &&
-			market.acceptingOrders === true &&
-			market.closed !== true &&
-			market.state?.ended !== true &&
-			JSON.stringify(market.tokens) ===
-				JSON.stringify(candidate.assignment.tokens);
 		const period = normalizedPeriod(market?.state?.period);
 		if (period !== null && TERMINAL_OR_POSTPONED_PERIODS.has(period)) {
-			loseReadiness(conditionId, candidate, read.observedAtMs);
+			loseReadiness(conditionId, candidate, read.observedAtMs, {
+				reason: "terminal_period",
+			});
+			return;
+		}
+		const sameFailure = !market
+			? "game_read_unavailable"
+			: market.state?.ended === true
+				? "game_ended"
+				: market.closed === true
+					? "market_closed"
+					: market.acceptingOrders !== true
+						? "not_accepting_orders"
+						: market.conditionId !== conditionId ||
+								market.eventId !== candidate.eventId ||
+								market.eventSlug !== candidate.eventSlug ||
+								Date.parse(market.state?.startedAt ?? "") !==
+									candidate.startMs ||
+								JSON.stringify(market.tokens) !==
+									JSON.stringify(candidate.assignment.tokens)
+							? "market_identity_or_schedule_changed"
+							: null;
+		const gameGapLimitMs = candidate.facts.gameGapLimitMs ?? 20_000;
+		const gameGapFailure =
+			previous !== null
+				? read.observedAtMs < previous
+					? "game_poll_out_of_order"
+					: read.observedAtMs - previous > gameGapLimitMs
+						? "game_poll_gap"
+						: null
+				: null;
+		const factsFailure = factsReadinessFailure(
+			candidate.assignment,
+			candidate.facts,
+			read.observedAtMs,
+		);
+		const failure =
+			sameFailure !== null
+				? { reason: sameFailure }
+				: gameGapFailure !== null
+					? { reason: gameGapFailure }
+					: factsFailure;
+		if (failure !== null) {
+			loseReadiness(conditionId, candidate, read.observedAtMs, failure);
 			return;
 		}
 		const liveTransition =
@@ -583,31 +669,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				observedAtMs: read.observedAtMs,
 				startMs: candidate.startMs,
 			});
-		const pregameBookLimitMs = candidate.facts.gameGapLimitMs ?? 20_000;
-		const bookFreshMs =
-			candidate.ready && !liveTransition ? pregameBookLimitMs : 5_000;
-		const fresh = factsReady(
-			candidate.assignment,
-			candidate.facts,
-			read.observedAtMs,
-			bookFreshMs,
-		);
-		if (
-			!same ||
-			!fresh ||
-			(previous !== null &&
-				(read.observedAtMs < previous ||
-					read.observedAtMs - previous > pregameBookLimitMs))
-		) {
-			loseReadiness(conditionId, candidate, read.observedAtMs);
-			return;
-		}
 		if (read.observedAtMs < candidate.startMs && isPreStartPeriod(period)) {
 			if (!candidate.ready) {
 				candidate.ready = true;
-				for (const token of candidate.facts.current()?.tokens ?? [])
-					if (token.book)
-						candidate.lastBookTimes.set(token.tokenId, token.book.observedAtMs);
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -708,17 +772,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					}
 				}
 				if (
-					[...candidate.lastBookTimes.values()].some(
-						(lastAt) => at - lastAt > 5_000,
-					) ||
 					[...lastMetadataTimes.values()].some(
 						(lastAt) => at - lastAt > 600_000,
 					)
 				)
 					permissionValid = false;
 				for (const token of candidate.facts.current()?.tokens ?? []) {
-					if (token.book)
-						candidate.lastBookTimes.set(token.tokenId, token.book.observedAtMs);
 					if (token.metadata)
 						lastMetadataTimes.set(token.tokenId, token.metadata.observedAtMs);
 				}
@@ -1050,7 +1109,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					ready: false,
 					lastReadMs: null as number | null,
 					lastSequence: null as number | null,
-					lastBookTimes: new Map<string, number>(),
 				};
 				prepared.set(id, candidate);
 				const unsubGame = facts.subscribeGame?.(() => observe(id));
@@ -1060,20 +1118,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						return;
 					}
 					const at = now();
-					for (const token of facts.current()?.tokens ?? [])
-						if (token.book)
-							candidate.lastBookTimes.set(
-								token.tokenId,
-								token.book.observedAtMs,
-							);
-					const pregameBookLimitMs = facts.gameGapLimitMs ?? 20_000;
-					if (
-						[...candidate.lastBookTimes.values()].some(
-							(last) => at - last > pregameBookLimitMs,
-						) ||
-						!factsReady(assignment, facts, at, pregameBookLimitMs)
-					) {
-						loseReadiness(id, candidate, at);
+					const failure = factsReadinessFailure(assignment, facts, at);
+					if (failure !== null) {
+						loseReadiness(id, candidate, at, failure);
 					}
 				});
 				candidate.unsubscribe = () => {
