@@ -18,6 +18,7 @@
  *   - MODE_STAMPED_FROM_ACCOUNT — `poly_copy_trade_{fills,decisions}.mode` is resolved per write from the WRITING ROW'S OWN billing account (`deps.resolveExecutionMode` → `poly_wallet_connections.kind`), never from a process-wide env read at construction. Two accounts writing through one ledger instance get different labels, and an account whose venue cannot be resolved fails the write instead of landing a guessed label. The resolution happens BEFORE any transaction is opened (see the `mode` param on `insertPendingOnDb`) so the venue read never sits inside the RLS critical section. A caller whose executor is bound to one venue for its lifetime (the quote session, task.1791071082) passes that venue as `mode_override` on `insertPending`/`claimPending`/`recordDecision`, so the stamp is the venue the order actually went to and no per-write read runs. Pair invariant: `VENUE_RESOLVED_FROM_ACCOUNT` (poly-trade-executor.ts) consumes the same resolver, so dispatch and audit cannot disagree.
  *   - SYNCED_AT_WRITTEN_ON_EVERY_SYNC — `markSynced` sets `synced_at = now()` for every row for which the reconciler received a typed CLOB response (found OR not_found). Rows never checked show `synced_at IS NULL`. (task.0328 CP3)
  *   - REALIZED_COLUMNS_WRITTEN (bug.5018) — `markOrderId` and `updateStatus` write `price` / `shares` / `fees_usdc` directly into first-class columns (NOT JSONB) when the receipt carries them. Fields are skipped (column left NULL) when the upstream did not surface a realized value — distinct from "wrote 0". JSONB `attributes` carries only adapter-specific metadata (rawStatus, transactionsHashes, sidecar diagnostics) — no double-write.
+ *   - LEDGER_TIMING (task.1791071087, maker-ledger-lane decision 0) — every `forTenant` transaction, every hot-pool write (each attempt, fallback included) and `updateStatus` record `<pool>_db_{wall,wait,exec}_ms` into the caller's open ledger-op record (`./ledger-timing.ts`); outside one it is a no-op. Single statements read their server time in-band (`RETURNING`), never with an extra round trip.
  * Side-effects: IO (Postgres reads + writes).
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md, https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md
  * @public
@@ -51,6 +52,11 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
 import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-identity";
 import { finalCancellationObservation, ledgerFinalCancellationUsdc } from "./ledger-lifecycle";
+import {
+  type DbTimingMarks,
+  STATEMENT_EXEC_MS_SQL,
+  timeDbOnPool,
+} from "./ledger-timing";
 
 import {
   type AlgorithmExposureRow,
@@ -393,14 +399,19 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
   // connection) is retried ONCE on the shared service pool. Each of these writes
   // is idempotent by client_order_id (markReceipt is monotonic), so a retry after
   // an ambiguous failure cannot double-apply.
+  // task.1791071087 (LEDGER_TIMING): each attempt records its pool's wait and exec
+  // time into the caller's open ledger-op record (`ledger-timing.ts`).
   const onHotPool = async <T>(
     op: "mark_order_id" | "mark_error" | "mark_canceled",
     clientOrderId: string,
-    write: (db: AnyDb) => Promise<T>,
+    write: (db: AnyDb, marks: DbTimingMarks) => Promise<T>,
   ): Promise<T> => {
-    if (!deps.hotDb || deps.hotDb === deps.db) return write(deps.db);
+    if (!deps.hotDb || deps.hotDb === deps.db) {
+      return timeDbOnPool("service", (marks) => write(deps.db, marks));
+    }
+    const hotDb = deps.hotDb;
     try {
-      return await write(deps.hotDb);
+      return await timeDbOnPool("trading", (marks) => write(hotDb, marks));
     } catch (err) {
       log.warn(
         {
@@ -411,7 +422,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         },
         "trading pool write failed; retrying once on the service pool",
       );
-      return write(deps.db);
+      return timeDbOnPool("service", (marks) => write(deps.db, marks));
     }
   };
 
@@ -435,8 +446,20 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       );
     }
     const actor = userActor(toUserId(ctx.created_by_user_id));
+    // LEDGER_TIMING: wait = until the RLS transaction runs its first ledger
+    // statement (pool acquire, BEGIN, SET LOCAL); exec = the rest.
     const scoped = <T>(fn: Parameters<typeof withTenantScope<T, Record<string, unknown>>>[2]) =>
-      withTenantScope(appDb, actor, fn, deps.tenantLifetime);
+      timeDbOnPool("app", (marks) =>
+        withTenantScope(
+          appDb,
+          actor,
+          (tx) => {
+            marks.held();
+            return fn(tx);
+          },
+          deps.tenantLifetime,
+        ),
+      );
     return {
       snapshotState: (target_id) =>
         scoped(async (tx) =>
@@ -1597,7 +1620,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     client_order_id: string;
     receipt: import("@cogni/poly-market-provider").OrderReceipt;
     observation?: "venue_get_order";
-  }, predicate: import("drizzle-orm").SQL, requireVisible = false): Promise<void> {
+  }, predicate: import("drizzle-orm").SQL, requireVisible = false,
+    marks?: DbTimingMarks): Promise<void> {
       const status: LedgerRow["status"] = mapReceiptStatus(
 				params.receipt.status,
       );
@@ -1607,6 +1631,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           ? "clob_associated_trades"
           : undefined;
       await db.transaction(async (tx: AnyDb) => {
+        marks?.held();
         await tx.execute(
 					sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${predicate} FOR UPDATE`,
         );
@@ -1740,9 +1765,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     },
 
     markOrderId: (params) =>
-      onHotPool("mark_order_id", params.client_order_id, (db) =>
+      onHotPool("mark_order_id", params.client_order_id, (db, marks) =>
         markReceiptOnDb(db, params,
-          eq(polyCopyTradeFills.clientOrderId, params.client_order_id))),
+          eq(polyCopyTradeFills.clientOrderId, params.client_order_id), false, marks)),
 
     async markError(params: {
       client_order_id: string;
@@ -1755,7 +1780,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         params.error.length > 512
           ? `${params.error.slice(0, 512)}…`
           : params.error;
-      await onHotPool("mark_error", params.client_order_id, (db) => db
+      await onHotPool("mark_error", params.client_order_id, async (db, marks) => {
+        const [row] = await db
         .update(polyCopyTradeFills)
         .set({
 					status: sql`CASE WHEN ${polyCopyTradeFills.orderId} IS NOT NULL
@@ -1771,7 +1797,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						},
           )}::jsonb`,
         })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id)));
+        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+        .returning({ execMs: STATEMENT_EXEC_MS_SQL });
+        if (row) marks.exec(row.execMs);
+      });
     },
 
     // bug.5022 — legacy root entry point. Delegates to `recordDecisionOnDb`
@@ -1863,19 +1892,21 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
     async recordMakerCancelAck(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void> {
       const ack = { source: "venue_cancel_ack", billing_account_id: opts.billingAccountId, mode: opts.mode, order_id: opts.orderId, observed_at: opts.observedAt };
-      const rows = await deps.db.transaction(async (tx) => {
+      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
+      marks.held();
       await tx.execute(sql`set local statement_timeout = '500ms'`);
       return tx.update(polyCopyTradeFills).set({ attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb` }).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId), eq(polyCopyTradeFills.mode, opts.mode), eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID), eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId), eq(polyCopyTradeFills.orderId, opts.orderId)
       )).returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
-      });
+      }));
       if (rows.length !== 1) throw new Error("maker_cancel_ack_identity_mismatch");
     },
 
     // Visit exact venue IDs first; cursor carries the identity class across pages.
     async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]> {
       const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
-      const rows = await deps.db.transaction(async (tx) => {
+      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
+        marks.held();
         await tx.execute(sql`set local statement_timeout = '2500ms'`);
         return tx.select().from(polyCopyTradeFills).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
@@ -1887,12 +1918,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           ? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
           : sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`] : []),
       )).orderBy(...(opts.proof ? [polyCopyTradeFills.clientOrderId] : [sql`(${polyCopyTradeFills.orderId} IS NULL)`, polyCopyTradeFills.clientOrderId])).limit(100);
-      });
+      }));
       return rows.map(mapLedgerRow);
     },
 
     async listUnresolvedMakerAccounts(): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>> {
-      const rows = await deps.db.transaction(async (tx) => {
+      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
+        marks.held();
         await tx.execute(sql`set local statement_timeout = '2500ms'`);
         return tx
           .selectDistinct({
@@ -1909,7 +1941,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             ),
           )
           .limit(100);
-      });
+      }));
       return rows.map((row) => ({
         billingAccountId: row.billingAccountId,
         mode: row.mode === "paper" ? "paper" : "live",
@@ -1954,7 +1986,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       if (input.reason !== undefined) {
         patch.reason = input.reason;
       }
-      await deps.db.transaction(async (tx) => {
+      await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
+        marks.held();
         await tx.execute(
 					sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${input.client_order_id} FOR UPDATE`,
         );
@@ -2020,7 +2053,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               : {}),
           })
           .where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id));
-      });
+      }));
 		},
 
 		async markReconcileAttempted(client_order_ids: string[]): Promise<void> {
@@ -2044,7 +2077,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       client_order_id: string;
       reason: LedgerCancelReason;
     }): Promise<void> {
-      await onHotPool("mark_canceled", params.client_order_id, (db) => db
+      await onHotPool("mark_canceled", params.client_order_id, async (db, marks) => {
+        const [row] = await db
         .update(polyCopyTradeFills)
         .set({
           status: "canceled",
@@ -2053,7 +2087,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						{ reason: params.reason },
           )}::jsonb`,
         })
-        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id)));
+        .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+        .returning({ execMs: STATEMENT_EXEC_MS_SQL });
+        if (row) marks.exec(row.execMs);
+      });
     },
 
     async markPositionClosedByAsset(

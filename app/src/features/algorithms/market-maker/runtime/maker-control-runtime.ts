@@ -9,7 +9,11 @@ import type {
 	OrderTradeFills,
 	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
-import type { LedgerMode, OrderLedger } from "@/features/trading";
+import {
+	type LedgerMode,
+	type OrderLedger,
+	timedLedgerOp,
+} from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { createMakerControlFence } from "./maker-control";
 import { recoverMakerOrders } from "./maker-stop-recovery";
@@ -170,6 +174,23 @@ export function startMakerControlRuntime(deps: {
 		};
 	};
 
+	const ledgerOp = <T>(
+		op: string,
+		fn: () => Promise<T>,
+		context: Record<string, unknown> = {},
+	): Promise<T> =>
+		timedLedgerOp(op, fn, (fields) =>
+			deps.emit(
+				{
+					...fields,
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_LEDGER_TIMING,
+					...(deps.buildSha ? { implementation_revision: deps.buildSha } : {}),
+					...context,
+				},
+				"maker control ledger op timing",
+			),
+		);
+
 	const recoverAccountModes = async (opts: {
 		account: string;
 		modes: readonly LedgerMode[];
@@ -195,8 +216,56 @@ export function startMakerControlRuntime(deps: {
 				opts.scanMap.set(mode, scan);
 			}
 			const getExecutor = lazyExecutor(opts.account, mode);
+			const timingContext = {
+				billing_account_id: opts.account,
+				mode,
+				...opts.emitContext,
+			};
+			const timedLedger = {
+				...deps.ledger,
+				...(deps.ledger.listMakerRecoveryPage
+					? {
+							listMakerRecoveryPage: (
+								args: Parameters<
+									NonNullable<OrderLedger["listMakerRecoveryPage"]>
+								>[0],
+							) => {
+								const listPage = deps.ledger.listMakerRecoveryPage;
+								if (!listPage) return Promise.resolve([]);
+								return ledgerOp(
+									"maker_recovery_page",
+									() => listPage(args),
+									timingContext,
+								);
+							},
+						}
+					: {}),
+				...(deps.ledger.recordMakerCancelAck
+					? {
+							recordMakerCancelAck: (
+								args: Parameters<
+									NonNullable<OrderLedger["recordMakerCancelAck"]>
+								>[0],
+							) => {
+								const recordAck = deps.ledger.recordMakerCancelAck;
+								if (!recordAck) return Promise.resolve();
+								return ledgerOp(
+									"record_maker_cancel_ack",
+									() => recordAck(args),
+									timingContext,
+								);
+							},
+						}
+					: {}),
+				updateStatus: (args: Parameters<OrderLedger["updateStatus"]>[0]) =>
+					ledgerOp(
+						"update_status",
+						() => deps.ledger.updateStatus(args),
+						timingContext,
+					),
+			} as OrderLedger;
 			const complete = await recoverMakerOrders({
-				ledger: deps.ledger,
+				ledger: timedLedger,
 				scan,
 				billingAccountId: opts.account,
 				mode,
@@ -565,17 +634,17 @@ export function startMakerControlRuntime(deps: {
 	};
 
 	const sweepOrphans = () => {
+		const listUnresolved = deps.ledger.listUnresolvedMakerAccounts;
 		if (
 			orphanSweeping ||
 			!active() ||
-			!deps.ledger.listUnresolvedMakerAccounts ||
+			!listUnresolved ||
 			performance.now() - lastOrphanSweepAt < ORPHAN_SWEEP_INTERVAL_MS
 		)
 			return;
 		orphanSweeping = true;
 		lastOrphanSweepAt = performance.now();
-		void deps.ledger
-			.listUnresolvedMakerAccounts()
+		void ledgerOp("unresolved_maker_accounts", () => listUnresolved())
 			.then(async (accounts) => {
 				for (const item of accounts) {
 					if (!active()) break;

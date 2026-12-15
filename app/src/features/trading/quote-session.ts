@@ -13,6 +13,21 @@
  * Invariants:
  *   - SERIAL — one drain loop per session; wakes coalesce while it runs, and the
  *     earliest unprocessed trigger stamp is kept for the latency sample.
+ *   - READS_OFF_THE_DRAIN (task.1791071087, maker-ledger-lane decision 1) — the
+ *     account read (`refreshAccount`) and the open-row resync run on the
+ *     session's `resyncMs` timer, never inside an evaluation; no evaluation
+ *     awaits a database read. The timer wakes one evaluation after its reads.
+ *     A resync another path asks for (slot occupied, failed evaluation,
+ *     unrecorded receipt) runs off the drain too.
+ *   - FIRST_READ_ADMITS — with `refreshAccount` injected, nothing is decided,
+ *     placed or synchronized until its first read lands; wakes wait.
+ *   - RESYNC_DROP_RULE — a resync read drops an owned order the ledger no
+ *     longer shows open only if the venue acknowledged it before the read
+ *     started (`placedAtMs` < read start); an order acknowledged during the
+ *     read stays owned and the next read checks it.
+ *   - LEDGER_TIMING (decision 0) — every ledger operation logs one
+ *     `poly.quote_session.ledger_timing` line: `op`, `outcome`, `ledger_ms` and
+ *     per pool `<pool>_db_{wall,wait,exec}_ms` (`./ledger-timing.ts`).
  *   - CANCEL_BEFORE_DECISION_WRITE (story.5036) — an owned-order cancel may
  *     run before its decision row; the row must still land in the same
  *     evaluation or the session fails safe (cancel-all + blocked). An
@@ -68,7 +83,7 @@
  *     place ack) reaches the next decision as `ownFills` at once; a fill
  *     discovered by this evaluation's cancels or an eager cancel re-plans
  *     before any placement.
- * Side-effects: ledger writes, venue calls, logs, one resync timer.
+ * Side-effects: ledger reads and writes, venue calls, logs, one resync timer.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
  *   https://poly.cognidao.org/knowledge/poly-order-lifecycle
  * @public
@@ -84,6 +99,8 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+
+import { timedLedgerOp } from "./ledger-timing";
 
 import {
 	AlreadyRestingError,
@@ -231,7 +248,15 @@ export interface QuoteSessionDeps {
 	 * nothing invalidates it mid-session. Omit to resolve per write.
 	 */
 	readonly executionMode?: LedgerMode;
+	/** Plans on facts already in memory; must not await a database read (READS_OFF_THE_DRAIN). */
 	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
+	/**
+	 * The decision's account read (the ledger's market exposure), run on the
+	 * resync timer off the drain; rejects when the read fails. With it, the
+	 * session is admitted only after its first read lands (FIRST_READ_ADMITS).
+	 * Absent = admitted at start.
+	 */
+	refreshAccount?(): Promise<void>;
 	/**
 	 * FRAME_CANCELS — synchronous, no I/O: the pure planner on the latest facts.
 	 * Returns a decision when it would cancel an owned order (cancellations,
@@ -243,7 +268,7 @@ export interface QuoteSessionDeps {
 	readonly logger: LoggerPort;
 	/** Re-place an owned order older than this. Default 5 min (sweep skips < 10). */
 	readonly orderRefreshMs?: number;
-	/** Re-read owned open rows from the ledger this often. Default 15 s. */
+	/** Run the account read and re-read owned open rows this often. Default 15 s. */
 	readonly resyncMs?: number;
 	/** After a failed placement, leave that side unquoted this long. Default 5 s. */
 	readonly placeRetryMs?: number;
@@ -418,7 +443,53 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		target_id: deps.targetId,
 		condition_id: deps.conditionId,
 	});
-	const tenantLedger = deps.ledger.forTenant(deps.tenant);
+	/** LEDGER_TIMING: one `ledger_timing` line per ledger operation. */
+	function ledgerOp<T>(op: string, fn: () => Promise<T>): Promise<T> {
+		return timedLedgerOp(op, fn, (fields) =>
+			log.info(
+				{ event: EVENT_NAMES.POLY_QUOTE_SESSION_LEDGER_TIMING, ...fields },
+				"quote ledger op timing",
+			),
+		);
+	}
+	const rawTenantLedger = deps.ledger.forTenant(deps.tenant);
+	const tenantLedger: Pick<
+		typeof rawTenantLedger,
+		"findOpenForMarket" | "insertPending" | "recordDecision"
+	> = {
+		findOpenForMarket: (args) =>
+			ledgerOp("find_open_rows", () => rawTenantLedger.findOpenForMarket(args)),
+		insertPending: (input) =>
+			ledgerOp("insert_pending", () => rawTenantLedger.insertPending(input)),
+		recordDecision: (input) =>
+			ledgerOp("record_decision", () => rawTenantLedger.recordDecision(input)),
+	};
+	const ledger: Pick<
+		QuoteSessionDeps["ledger"],
+		| "markOrderId"
+		| "markError"
+		| "markCanceled"
+		| "updateStatus"
+		| "recordMakerCancelAck"
+	> = {
+		markOrderId: (params) =>
+			ledgerOp("mark_order_id", () => deps.ledger.markOrderId(params)),
+		markError: (params) =>
+			ledgerOp("mark_error", () => deps.ledger.markError(params)),
+		markCanceled: (params) =>
+			ledgerOp("mark_canceled", () => deps.ledger.markCanceled(params)),
+		updateStatus: (params) =>
+			ledgerOp("update_status", () => deps.ledger.updateStatus(params)),
+		...(deps.ledger.recordMakerCancelAck
+			? {
+					recordMakerCancelAck: (opts) => {
+						const write = deps.ledger.recordMakerCancelAck;
+						if (!write) return Promise.resolve();
+						return ledgerOp("record_maker_cancel_ack", () => write(opts));
+					},
+				}
+			: {}),
+	};
 	/** MODE_FIXED_PER_SESSION: spread into every tenant ledger write. */
 	const modeOverride =
 		deps.executionMode === undefined
@@ -463,7 +534,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let pending: QuoteTrigger | null = null;
 	let draining: Promise<void> | null = null;
 	let needsSync = true;
-	let resyncDue = false;
+	/** FIRST_READ_ADMITS: false until the first account read lands. */
+	let admitted = deps.refreshAccount === undefined;
+	/** The timer's reads in flight; a tick while they run is skipped. */
+	let ticking: Promise<void> | null = null;
+	/** The resync read in flight, and whether another was asked for meanwhile. */
+	let resyncing: Promise<void> | null = null;
+	let resyncAgain = false;
 	let stopping = false;
 	let orderRevision = 0;
 	let evaluationSeq = 0;
@@ -478,6 +555,66 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let reasonDetails: Record<string, string> = {};
 	/** Wakes merged into the pending trigger since the last evaluation began. */
 	let coalescedWakes = 0;
+	// Bounded completion-window counts, flushed once per timer interval and at
+	// stop. An evaluation with no returned decision has no decide sample. The
+	// <=100 ms count proves the threshold, not a numeric percentile. Overlap
+	// means a timer/account or open-row read overlapped the evaluation, not that
+	// it caused queue time. In-flight reads at stop are reported but not counted
+	// as completed later. Existing per-placement latency events remain unchanged.
+	const freshTiming = () => ({
+		evaluations: 0,
+		decide_samples: 0,
+		decide_le_100_ms: 0,
+		decide_gt_100_ms: 0,
+		pre_decision: 0,
+		blocked: 0,
+		no_action: 0,
+		placement_failed: 0,
+		completed: 0,
+		error: 0,
+		overlap: 0,
+		queue_le_100_ms: 0,
+		queue_le_1000_ms: 0,
+		queue_gt_1000_ms: 0,
+		queue_max_ms: 0,
+		overlap_queue_max_ms: 0,
+		resync_completed: 0,
+		resync_failed: 0,
+		resync_max_ms: 0,
+	});
+	let evaluationTiming = freshTiming();
+	let timingWindowStartMs = deps.now();
+	let activeEvaluation: { overlap: boolean } | null = null;
+
+	function flushEvaluationTiming(): void {
+		const endMs = deps.now();
+		const snapshot = evaluationTiming;
+		evaluationTiming = freshTiming();
+		const startMs = timingWindowStartMs;
+		timingWindowStartMs = endMs;
+		if (
+			snapshot.evaluations === 0 &&
+			snapshot.resync_completed === 0 &&
+			snapshot.resync_failed === 0
+		)
+			return;
+		try {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "evaluation_timing_summary",
+					window_start_ms: startMs,
+					window_end_ms: endMs,
+					resync_inflight: resyncing !== null,
+					account_tick_inflight: ticking !== null,
+					...snapshot,
+				},
+				"quote session evaluation timing summary",
+			);
+		} catch {
+			// Observability must not affect the trading loop.
+		}
+	}
 
 	function spreadBucket(cents: number | null | undefined): string {
 		if (cents === null || cents === undefined || !Number.isFinite(cents)) {
@@ -767,10 +904,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (
 			outcome.status === "canceled" &&
 			deps.executionMode &&
-			deps.ledger.recordMakerCancelAck
+			ledger.recordMakerCancelAck
 		) {
 			try {
-				await deps.ledger.recordMakerCancelAck({
+				await ledger.recordMakerCancelAck({
 					billingAccountId: deps.tenant.billing_account_id,
 					mode: deps.executionMode,
 					clientOrderId: target.clientOrderId,
@@ -792,7 +929,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (outcome.status === "canceled" || outcome.status === "unconfirmed") {
 			release();
 			await timed(span, "ledgerMs", () =>
-				deps.ledger.markCanceled({
+				ledger.markCanceled({
 					client_order_id: target.clientOrderId,
 					reason,
 				}),
@@ -828,7 +965,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			// re-reads canceled rows without a final observation.
 			release();
 			await timed(span, "ledgerMs", () =>
-				deps.ledger.markCanceled({
+				ledger.markCanceled({
 					client_order_id: target.clientOrderId,
 					reason,
 				}),
@@ -868,7 +1005,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		noteFill(target, receipt, "cancel_read");
 		const fillSource = receipt.attributes?.realizedFillSource;
 		await timed(span, "ledgerMs", () =>
-			deps.ledger.updateStatus({
+			ledger.updateStatus({
 				client_order_id: target.clientOrderId,
 				order_id: target.orderId,
 				status: receipt.status,
@@ -1140,7 +1277,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let unacked = 0;
 		for (const row of rows) {
 			if (row.order_id === null) {
-				await deps.ledger.markError({
+				await ledger.markError({
 					client_order_id: row.client_order_id,
 					error: "quote_session_unacked_at_restart",
 				});
@@ -1172,20 +1309,34 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		setState("ready");
 	}
 
-	/** Drop owned orders the ledger no longer shows open (filled or swept). */
+	/**
+	 * Drop owned orders the ledger no longer shows open (filled or swept).
+	 * RESYNC_DROP_RULE — only orders acknowledged before this read started; one
+	 * acknowledged during the read may be missing from it and stays owned.
+	 */
 	async function resync(): Promise<void> {
-		resyncDue = false;
+		const readStartedAtMs = deps.now();
 		const open = new Set(
 			(await readOpenRows()).map((row) => row.client_order_id),
 		);
+		if (stopping || needsSync) return;
 		const before = owned.length;
-		owned = owned.filter((order) => open.has(order.clientOrderId));
-		if (owned.length !== before) {
+		let keptAckedDuringRead = 0;
+		owned = owned.filter((order) => {
+			if (open.has(order.clientOrderId)) return true;
+			if (order.placedAtMs >= readStartedAtMs) {
+				keptAckedDuringRead += 1;
+				return true;
+			}
+			return false;
+		});
+		if (owned.length !== before || keptAckedDuringRead > 0) {
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "resynced",
 					dropped_orders: before - owned.length,
+					kept_acked_during_read: keptAckedDuringRead,
 				},
 				"quote session dropped orders the ledger no longer shows open",
 			);
@@ -1193,11 +1344,110 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	}
 
 	/**
+	 * READS_OFF_THE_DRAIN — run one resync read beside the drain; a request
+	 * while one runs queues exactly one more. Never throws.
+	 */
+	function requestResync(): Promise<void> {
+		if (resyncing) {
+			resyncAgain = true;
+			return resyncing;
+		}
+		if (activeEvaluation) activeEvaluation.overlap = true;
+		const work = (async () => {
+			do {
+				resyncAgain = false;
+				if (stopping || needsSync) return;
+				const resyncStartedAt = deps.now();
+				try {
+					await resync();
+					if (!stopping) evaluationTiming.resync_completed += 1;
+				} catch (error) {
+					if (!stopping) evaluationTiming.resync_failed += 1;
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "resync_failed",
+							errorCode: errorCode(error),
+						},
+						"quote session resync read failed; owned orders kept until the next read",
+					);
+				} finally {
+					if (!stopping)
+						evaluationTiming.resync_max_ms = Math.max(
+							evaluationTiming.resync_max_ms,
+							deps.now() - resyncStartedAt,
+						);
+				}
+			} while (resyncAgain && !stopping);
+		})();
+		resyncing = work;
+		void work.finally(() => {
+			if (resyncing === work) resyncing = null;
+		});
+		return work;
+	}
+
+	/** The account read; true when it landed. Never throws. */
+	async function readAccount(): Promise<boolean> {
+		if (!deps.refreshAccount) return true;
+		const refresh = deps.refreshAccount;
+		try {
+			await ledgerOp("account_read", () => refresh());
+			return true;
+		} catch (error) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "account_read_failed",
+					admitted,
+					errorCode: errorCode(error),
+				},
+				admitted
+					? "account read failed; decisions use the last read until it is 60 s old"
+					: "account read failed; the market waits for its first read",
+			);
+			return false;
+		}
+	}
+
+	/**
+	 * The resync timer's tick (READS_OFF_THE_DRAIN): the account read and the
+	 * open-row resync run beside the drain, then one evaluation is woken. The
+	 * first landed account read admits the session (FIRST_READ_ADMITS).
+	 */
+	function tick(): Promise<void> {
+		if (ticking || stopping) return ticking ?? Promise.resolve();
+		if (activeEvaluation) activeEvaluation.overlap = true;
+		const work = (async () => {
+			const [accountRead] = await Promise.all([readAccount(), requestResync()]);
+			if (stopping) return;
+			if (accountRead && !admitted) {
+				admitted = true;
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "admitted",
+					},
+					"quote session admitted after its first account read",
+				);
+			}
+			if (admitted) wake({ reason: "resync", observedAtMs: deps.now() });
+		})();
+		ticking = work;
+		void work.finally(() => {
+			if (ticking === work) ticking = null;
+		});
+		return work;
+	}
+
+	/**
 	 * Per-evaluation stage timings (ms) carried onto every latency sample. They
-	 * exclude the aged-order refresh cancels and the 15 s ledger resync, which
-	 * run before the decision; `stage_queue_ms` absorbs waiting behind them.
+	 * exclude the aged-order refresh cancels, which run before the decision;
+	 * `stage_queue_ms` absorbs waiting behind them. The account read and the
+	 * resync run off the drain (READS_OFF_THE_DRAIN), so no stage waits on them.
 	 */
 	interface EvaluationTiming {
+		placementFailed: boolean;
 		/** Trigger observed -> evaluation start: time spent queued behind earlier work. */
 		queueMs: number;
 		decideMs: number;
@@ -1303,7 +1553,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}
 			}
 			if (error instanceof AlreadyRestingError) {
-				resyncDue = true;
+				void requestResync();
 				placeCooldown.set(
 					`${order.tokenId}:${order.level}`,
 					deps.now() + placeRetryMs,
@@ -1324,7 +1574,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (stopping) {
 			// Stopped while the pending row was written: never dispatch, and never
 			// leave an unowned open row behind. The row carries proof it was not sent.
-			await deps.ledger.markError({
+			await ledger.markError({
 				client_order_id: clientOrderId,
 				error: "quote_session_stopped_before_place",
 				non_execution_proof: {
@@ -1341,6 +1591,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			receipt = await deps.venue.placeOrder(intent, dispatchFence);
 		} catch (error) {
 			const code = errorCode(error);
+			timing.placementFailed = true;
 			placeCooldown.set(
 				`${order.tokenId}:${order.level}`,
 				deps.now() + placeRetryMs,
@@ -1357,7 +1608,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				error.reason.length > 0
 					? error.reason
 					: null;
-			await deps.ledger.markError({
+			await ledger.markError({
 				client_order_id: clientOrderId,
 				error: code,
 				...(refusalReason
@@ -1414,7 +1665,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (ownedOrder) owned.push(ownedOrder);
 		noteFill({ clientOrderId, tokenId: order.tokenId }, receipt, "place_ack");
 		try {
-			await deps.ledger.markOrderId({
+			await ledger.markOrderId({
 				client_order_id: clientOrderId,
 				receipt,
 			});
@@ -1483,7 +1734,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			},
 			"quote receipt write failed; withdrawing the venue order",
 		);
-		resyncDue = true;
+		void requestResync();
 		let outcome: CancelOrderOutcome = { status: "unconfirmed" };
 		if (typeof receipt.order_id === "string" && receipt.order_id.length > 0) {
 			// The withdrawal's ledger work is receipt repair, not a cancel
@@ -1540,7 +1791,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					"quote venue cancel failed after a receipt write failure; the order stays owned",
 				);
 				try {
-					await deps.ledger.markOrderId({
+					await ledger.markOrderId({
 						client_order_id: clientOrderId,
 						receipt,
 					});
@@ -1590,11 +1841,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			owned = owned.filter((row) => row.clientOrderId !== clientOrderId);
 		}
 		try {
-			await deps.ledger.markOrderId({
+			await ledger.markOrderId({
 				client_order_id: clientOrderId,
 				receipt,
 			});
-			await deps.ledger.markCanceled({
+			await ledger.markCanceled({
 				client_order_id: clientOrderId,
 				reason: "quote_receipt_write_failed",
 			});
@@ -1704,13 +1955,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 	}
 
+	type EvaluationOutcome =
+		| "pre_decision"
+		| "blocked"
+		| "no_action"
+		| "completed"
+		| "error";
 	async function evaluate(
 		trigger: QuoteTrigger,
 		mergedWakes: number,
 	): Promise<void> {
 		const startMs = deps.now();
-		const nowMs = startMs;
 		const timing: EvaluationTiming = {
+			placementFailed: false,
 			queueMs: Math.max(0, startMs - trigger.observedAtMs),
 			decideMs: 0,
 			decisionWriteMs: 0,
@@ -1719,6 +1976,53 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			coalescedWakes: mergedWakes,
 			decisionBatched: false,
 		};
+		const activity = { overlap: ticking !== null || resyncing !== null };
+		activeEvaluation = activity;
+		const tracking: { decided: boolean; outcome: EvaluationOutcome } = {
+			decided: false,
+			outcome: "pre_decision",
+		};
+		try {
+			await evaluateBody(trigger, startMs, timing, tracking);
+		} catch (error) {
+			tracking.outcome = "error";
+			throw error;
+		} finally {
+			if (activeEvaluation === activity) activeEvaluation = null;
+			const stats = evaluationTiming;
+			stats.evaluations += 1;
+			if (tracking.decided) {
+				stats.decide_samples += 1;
+				if (timing.decideMs <= 100) stats.decide_le_100_ms += 1;
+				else stats.decide_gt_100_ms += 1;
+			} else stats.pre_decision += 1;
+			if (tracking.outcome === "error") stats.error += 1;
+			else if (tracking.outcome === "blocked") stats.blocked += 1;
+			else if (tracking.outcome === "no_action") stats.no_action += 1;
+			else if (tracking.outcome === "completed") {
+				if (timing.placementFailed) stats.placement_failed += 1;
+				else stats.completed += 1;
+			}
+			if (timing.queueMs <= 100) stats.queue_le_100_ms += 1;
+			else if (timing.queueMs <= 1000) stats.queue_le_1000_ms += 1;
+			else stats.queue_gt_1000_ms += 1;
+			stats.queue_max_ms = Math.max(stats.queue_max_ms, timing.queueMs);
+			if (activity.overlap) {
+				stats.overlap += 1;
+				stats.overlap_queue_max_ms = Math.max(
+					stats.overlap_queue_max_ms,
+					timing.queueMs,
+				);
+			}
+		}
+	}
+
+	async function evaluateBody(
+		trigger: QuoteTrigger,
+		nowMs: number,
+		timing: EvaluationTiming,
+		tracking: { decided: boolean; outcome: EvaluationOutcome },
+	): Promise<void> {
 		// Re-place aged orders so a live session never reaches the sweep's age.
 		for (const order of [...owned]) {
 			if (nowMs - order.placedAtMs >= refreshMs) {
@@ -1749,6 +2053,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			ownFills: [...fills.values()],
 		});
 		timing.decideMs = deps.now() - decideStartMs;
+		tracking.decided = true;
+		tracking.outcome =
+			decision.status === "blocked"
+				? "blocked"
+				: decision.orders.length === 0
+					? "no_action"
+					: "completed";
 		// STOP_WINS — a stop that lands during any await of an evaluation ends it
 		// before the next action; stopSession then cancels what is owned.
 		if (stopping) return;
@@ -1972,14 +2283,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// this drain instead of starting a second one.
 		draining = (async () => {
 			await Promise.resolve();
-			while (pending && !stopping) {
+			// FIRST_READ_ADMITS — a wake before the first account read waits.
+			while (pending && !stopping && admitted) {
 				const trigger = pending;
 				pending = null;
 				const mergedWakes = coalescedWakes;
 				coalescedWakes = 0;
 				try {
 					if (needsSync) await synchronize();
-					else if (resyncDue) await resync();
 					await evaluate(trigger, mergedWakes);
 				} catch (error) {
 					const cancelFailed = error instanceof CancelFailedError;
@@ -1997,13 +2308,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							trigger,
 						});
 					}
-					resyncDue = true;
+					void requestResync();
 					setState(owned.length > 0 ? "cancel_pending" : "blocked");
 				}
 			}
 		})().finally(() => {
 			draining = null;
-			if (pending && !stopping) void drain();
+			if (pending && !stopping && admitted) void drain();
 		});
 		return draining;
 	}
@@ -2022,10 +2333,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		void drain();
 	}
 
+	// READS_OFF_THE_DRAIN: the timer runs the reads, then wakes one evaluation.
 	const resyncTimer = scheduleInterval(() => {
+		if (stopping) return;
+		flushEvaluationTiming();
 		logReasonSummary();
-		resyncDue = true;
-		wake({ reason: "resync", observedAtMs: deps.now() });
+		void tick();
 	}, resyncMs);
 	(resyncTimer as { unref?: () => void }).unref?.();
 
@@ -2040,6 +2353,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		"quote session starting",
 	);
 	wake({ reason: "session_start", observedAtMs: deps.now() });
+	// FIRST_READ_ADMITS: the first account read starts now, not one period later.
+	if (!admitted) void tick();
 
 	return {
 		wake,
@@ -2061,6 +2376,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		while (draining) await draining;
 		while (eagerWork.size > 0) await Promise.allSettled([...eagerWork]);
 		eagerFailure = null;
+		flushEvaluationTiming();
 		logReasonSummary();
 		const failed = await cancelAll(
 			"quote_session_stopped",

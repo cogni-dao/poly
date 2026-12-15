@@ -16,29 +16,31 @@ import {
 	evaluateAlgorithm,
 } from "@/features/algorithms";
 import {
-	joinMarketMakerInput,
-	splitMarketMakerInput,
-} from "@/features/algorithms/market-maker";
-import {
 	DEFAULT_MARKET_MAKER_CONFIG,
+	joinMarketMakerInput,
 	MARKET_MAKER_VENUE_MIN_ORDER_USDC,
 	type MarketMakerConfig,
 	type MarketMakerInput,
 	type MarketMakerOwnOrder,
 	type MarketMakerPlan,
 	type MarketMakerTokenFacts,
+	splitMarketMakerInput,
+	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
 import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
-import { staleOwnedBids } from "@/features/algorithms/market-maker";
-import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime";
-import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
+import {
+	createMarketMakerRuntime,
+	MARKET_MAKER_PLANNER_DIGEST,
+} from "@/features/algorithms/market-maker/runtime";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
 const A = "1001";
 const B = "1002";
 const CONDITION = "0xc0ffee";
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
-const PLANNER_DIR = path.resolve("src/features/algorithms/market-maker/planner");
+const PLANNER_DIR = path.resolve(
+	"src/features/algorithms/market-maker/planner",
+);
 
 function token(
 	tokenId: string,
@@ -1270,8 +1272,11 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 		placedAtMs: NOW - 1_000,
 	});
 	function runtimeOn(tokens: { current: MarketMakerTokenFacts[] }) {
+		return createMarketMakerRuntime(runtimeDeps(tokens));
+	}
+	function runtimeDeps(tokens: { current: MarketMakerTokenFacts[] }) {
 		const base = input();
-		return createMarketMakerRuntime({
+		return {
 			assignment: {
 				assignmentId: "assignment-1",
 				billingAccountId: "billing-1",
@@ -1295,9 +1300,9 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 				subscribe: () => () => {},
 				stop: () => {},
 			},
-			readMarketExposure: async () => [],
+			readMarketExposure: async (): Promise<[]> => [],
 			now: () => NOW,
-		});
+		};
 	}
 	const frame = (ownOrders: ReturnType<typeof order>[]) => ({
 		nowMs: NOW,
@@ -1310,7 +1315,7 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 	it("yields nothing while the resting quotes match the plan; no lineage is built", async () => {
 		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
 		const runtime = runtimeOn(tokens);
-		await runtime.decide({ ...frame([]), correlationId: "session-1:1" });
+		await runtime.refreshAccount();
 		expect(runtime.frameCancels(frame(resting))).toBeNull();
 		expect(runtime.frameCancels(frame([]))).toBeNull();
 	});
@@ -1318,7 +1323,7 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 	it("an adverse move cancels the stale leg (`stale`) and re-prices the other (`replace`), with lineage", async () => {
 		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
 		const runtime = runtimeOn(tokens);
-		await runtime.decide({ ...frame([]), correlationId: "session-1:1" });
+		await runtime.refreshAccount();
 		tokens.current = [
 			token(A, "Lakers", 0.46, 0.48),
 			token(B, "Celtics", 0.52, 0.54),
@@ -1335,10 +1340,131 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 		});
 	});
 
+	it("decide awaits no database read: it plans on the latest read while a refresh is still open (task.1791071087)", async () => {
+		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
+		let reads = 0;
+		let land: (rows: []) => void = () => {};
+		const runtime = createMarketMakerRuntime({
+			...runtimeDeps(tokens),
+			readMarketExposure: () => {
+				reads += 1;
+				return new Promise((resolve) => {
+					land = resolve;
+				});
+			},
+		});
+		// Before the first read the account is unknown: the planner blocks.
+		const unread = await runtime.decide({
+			...frame([]),
+			correlationId: "session-1:1",
+		});
+		expect(reads).toBe(0);
+		expect(unread.status).toBe("blocked");
+		// A read opens; a second caller joins it (one read, not two).
+		const first = runtime.refreshAccount();
+		const joined = runtime.refreshAccount();
+		expect(reads).toBe(1);
+		const during = await runtime.decide({
+			...frame([]),
+			correlationId: "session-1:2",
+		});
+		expect(during.status).toBe("blocked");
+		land([]);
+		await Promise.all([first, joined]);
+		const after = await runtime.decide({
+			...frame([]),
+			correlationId: "session-1:3",
+		});
+		expect(reads).toBe(1);
+		expect(after.reason).toBe("quoted");
+	});
+
+	it("ages account snapshots from read start, including slow first and pending reads", async () => {
+		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
+		let now = NOW;
+		const game = input().game;
+		if (!game) throw new Error("test requires a game");
+		let land: (rows: []) => void = () => {};
+		const base = runtimeDeps(tokens);
+		const runtime = createMarketMakerRuntime({
+			...base,
+			now: () => now,
+			facts: {
+				...base.facts,
+				current: () => ({
+					conditionId: CONDITION,
+					tokens: tokens.current.map((t) => ({
+						...t,
+						book: t.book && { ...t.book, observedAtMs: now },
+						metadata: t.metadata && { ...t.metadata, observedAtMs: now },
+					})),
+					game: { ...game, observedAtMs: now },
+				}),
+			},
+			readMarketExposure: () =>
+				new Promise<[]>((resolve) => {
+					land = resolve;
+				}),
+		});
+		const decide = () =>
+			runtime.decide({
+				...frame([]),
+				nowMs: now,
+				correlationId: "freshness-test",
+			});
+
+		const first = runtime.refreshAccount();
+		now += 60_001;
+		land([]);
+		await first;
+		expect(await decide()).toMatchObject({
+			status: "blocked",
+			reason: "stale_facts",
+		});
+
+		const timely = runtime.refreshAccount();
+		now += 1_000;
+		land([]);
+		await timely;
+		expect((await decide()).reason).toBe("quoted");
+
+		const pending = runtime.refreshAccount();
+		now += 59_000;
+		expect((await decide()).reason).toBe("quoted");
+		now += 1;
+		expect(await decide()).toMatchObject({
+			status: "blocked",
+			reason: "stale_facts",
+		});
+		land([]);
+		await pending;
+		expect((await decide()).reason).toBe("quoted");
+	});
+
+	it("a failed refresh rejects and keeps the last read", async () => {
+		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
+		let fail = false;
+		const runtime = createMarketMakerRuntime({
+			...runtimeDeps(tokens),
+			readMarketExposure: async () => {
+				if (fail) throw new Error("statement timeout");
+				return [];
+			},
+		});
+		await runtime.refreshAccount();
+		fail = true;
+		await expect(runtime.refreshAccount()).rejects.toThrow("statement timeout");
+		const decision = await runtime.decide({
+			...frame([]),
+			correlationId: "session-1:1",
+		});
+		expect(decision.reason).toBe("quoted");
+	});
+
 	it("a stale book blocks: the session withdraws every owned order", async () => {
 		const tokens = { current: input().tokens as MarketMakerTokenFacts[] };
 		const runtime = runtimeOn(tokens);
-		await runtime.decide({ ...frame([]), correlationId: "session-1:1" });
+		await runtime.refreshAccount();
 		const old = token(A, "Lakers", 0.47, 0.49);
 		tokens.current = [
 			{

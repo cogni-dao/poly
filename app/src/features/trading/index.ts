@@ -48,6 +48,13 @@ export {
   tradeHistoryZeroObservation,
 } from "./ledger-lifecycle";
 export {
+  type DbTimingMarks,
+  type LedgerPool,
+  recordLedgerDbTime,
+  timeDbOnPool,
+  timedLedgerOp,
+} from "./ledger-timing";
+export {
   createOrderLedger,
   type OrderLedgerDeps,
   SNAPSHOT_DEDUP_ROW_CAP,
