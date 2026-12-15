@@ -1154,7 +1154,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			case "delayed_start_grace":
 				return;
 			case "ready_to_enter":
-				admitEntryOpportunity(conditionId, candidate, read.observedAtMs);
+				admitEntryOpportunity(
+					conditionId,
+					candidate,
+					read.observedAtMs,
+					read.market,
+				);
 				return;
 		}
 	}
@@ -1163,6 +1168,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		conditionId: string,
 		candidate: NonNullable<ReturnType<typeof prepared.get>>,
 		observedAtMs: number,
+		activeGame: MarketMakerGameMarket | null | undefined,
 	) {
 		candidate.ready = false;
 		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
@@ -1297,7 +1303,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				candidate.facts,
 				initialBatch,
 			);
-			const activeGame = read.market;
 			if (activeGame) activeMarketsById.set(conditionId, activeGame);
 			activeStartMsById.set(conditionId, candidate.startMs);
 			sessions.set(conditionId, { job, facts: candidate.facts, overChecks: 0 });
