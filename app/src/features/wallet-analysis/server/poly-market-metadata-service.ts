@@ -48,6 +48,94 @@ export type RefreshMarketMetadataResult = {
   written: number;
 };
 
+const PLACEHOLDER_TITLE_RE = /^(Polymarket|UNKNOWN|Market 0x)/i;
+
+export type GammaMarketMetadataInput = {
+  readonly conditionId: string;
+  readonly marketTitle?: string | null;
+  readonly marketSlug?: string | null;
+  readonly eventTitle?: string | null;
+  readonly eventSlug?: string | null;
+  readonly endDate?: string | null;
+};
+
+function cleanMetadataText(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function cleanMetadataTitle(value: string | null | undefined): string | null {
+  const trimmed = cleanMetadataText(value);
+  return trimmed !== null && !PLACEHOLDER_TITLE_RE.test(trimmed) ? trimmed : null;
+}
+
+function cleanMetadataIsoDate(value: string | null | undefined): string | null {
+  const trimmed = cleanMetadataText(value);
+  if (trimmed === null) return null;
+  const parsedMs = Date.parse(trimmed);
+  return Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString() : null;
+}
+
+async function executeUpsertFromCandidates(
+  db: Db,
+  candidatesCte: ReturnType<typeof sql>
+): Promise<RefreshMarketMetadataResult> {
+  const result = await db.execute<{
+    scanned: number | string;
+    written: number | string;
+  }>(sql`
+    WITH ${candidatesCte},
+    upserted AS (
+      INSERT INTO poly_market_metadata (
+        condition_id,
+        market_title,
+        market_slug,
+        event_title,
+        event_slug,
+        end_date,
+        raw,
+        fetched_at
+      )
+      SELECT
+        condition_id,
+        market_title,
+        market_slug,
+        event_title,
+        event_slug,
+        end_date,
+        raw,
+        now()
+      FROM candidates
+      ON CONFLICT (condition_id) DO UPDATE SET
+        market_title = COALESCE(EXCLUDED.market_title, poly_market_metadata.market_title),
+        market_slug = COALESCE(EXCLUDED.market_slug, poly_market_metadata.market_slug),
+        event_title = COALESCE(EXCLUDED.event_title, poly_market_metadata.event_title),
+        event_slug = COALESCE(EXCLUDED.event_slug, poly_market_metadata.event_slug),
+        end_date = COALESCE(EXCLUDED.end_date, poly_market_metadata.end_date),
+        raw          = EXCLUDED.raw,
+        fetched_at   = EXCLUDED.fetched_at
+      WHERE ROW(
+        poly_market_metadata.market_title,
+        poly_market_metadata.market_slug,
+        poly_market_metadata.event_title,
+        poly_market_metadata.event_slug,
+        poly_market_metadata.end_date
+      ) IS DISTINCT FROM ROW(
+        COALESCE(EXCLUDED.market_title, poly_market_metadata.market_title),
+        COALESCE(EXCLUDED.market_slug, poly_market_metadata.market_slug),
+        COALESCE(EXCLUDED.event_title, poly_market_metadata.event_title),
+        COALESCE(EXCLUDED.event_slug, poly_market_metadata.event_slug),
+        COALESCE(EXCLUDED.end_date, poly_market_metadata.end_date)
+      )
+      RETURNING 1
+    )
+    SELECT
+      (SELECT COUNT(*)::int FROM candidates) AS scanned,
+      (SELECT COUNT(*)::int FROM upserted) AS written
+  `);
+  return extractCounts(result);
+}
+
 /**
  * Refresh `poly_market_metadata` by projecting position-raw JSONB into typed
  * columns. Single-statement upsert; unchanged metadata performs zero writes.
@@ -57,11 +145,9 @@ export async function refreshMarketMetadata(deps: {
   logger: LoggerPort;
 }): Promise<RefreshMarketMetadataResult> {
   try {
-    const result = await deps.db.execute<{
-      scanned: number | string;
-      written: number | string;
-    }>(sql`
-      WITH candidates AS MATERIALIZED (
+    const counts = await executeUpsertFromCandidates(
+      deps.db,
+      sql`candidates AS MATERIALIZED (
         SELECT lower(condition_id) AS condition_id,
           (array_agg(CASE WHEN raw->>'title' !~* '^(Polymarket|UNKNOWN|Market 0x)' THEN NULLIF(raw->>'title', '') END ORDER BY last_observed_at DESC, trader_wallet_id) FILTER (WHERE CASE WHEN raw->>'title' !~* '^(Polymarket|UNKNOWN|Market 0x)' THEN NULLIF(raw->>'title', '') END IS NOT NULL))[1] AS market_title,
           (array_agg(NULLIF(raw->>'slug', '') ORDER BY last_observed_at DESC, trader_wallet_id) FILTER (WHERE NULLIF(raw->>'slug', '') IS NOT NULL))[1] AS market_slug,
@@ -72,56 +158,8 @@ export async function refreshMarketMetadata(deps: {
         FROM poly_trader_current_positions
         WHERE active = true AND raw IS NOT NULL AND condition_id <> ''
         GROUP BY lower(condition_id)
-      ),
-      upserted AS (
-        INSERT INTO poly_market_metadata (
-          condition_id,
-          market_title,
-          market_slug,
-          event_title,
-          event_slug,
-          end_date,
-          raw,
-          fetched_at
-        )
-        SELECT
-          condition_id,
-          market_title,
-          market_slug,
-          event_title,
-          event_slug,
-          end_date,
-          raw,
-          now()
-        FROM candidates
-        ON CONFLICT (condition_id) DO UPDATE SET
-          market_title = COALESCE(EXCLUDED.market_title, poly_market_metadata.market_title),
-          market_slug = COALESCE(EXCLUDED.market_slug, poly_market_metadata.market_slug),
-          event_title = COALESCE(EXCLUDED.event_title, poly_market_metadata.event_title),
-          event_slug = COALESCE(EXCLUDED.event_slug, poly_market_metadata.event_slug),
-          end_date = COALESCE(EXCLUDED.end_date, poly_market_metadata.end_date),
-          raw          = EXCLUDED.raw,
-          fetched_at   = EXCLUDED.fetched_at
-        WHERE ROW(
-          poly_market_metadata.market_title,
-          poly_market_metadata.market_slug,
-          poly_market_metadata.event_title,
-          poly_market_metadata.event_slug,
-          poly_market_metadata.end_date
-        ) IS DISTINCT FROM ROW(
-          COALESCE(EXCLUDED.market_title, poly_market_metadata.market_title),
-          COALESCE(EXCLUDED.market_slug, poly_market_metadata.market_slug),
-          COALESCE(EXCLUDED.event_title, poly_market_metadata.event_title),
-          COALESCE(EXCLUDED.event_slug, poly_market_metadata.event_slug),
-          COALESCE(EXCLUDED.end_date, poly_market_metadata.end_date)
-        )
-        RETURNING 1
-      )
-      SELECT
-        (SELECT COUNT(*)::int FROM candidates) AS scanned,
-        (SELECT COUNT(*)::int FROM upserted) AS written
-    `);
-    const counts = extractCounts(result);
+      )`
+    );
     deps.logger.info(
       {
         event: "poly.market_metadata.refresh",
@@ -143,6 +181,172 @@ export async function refreshMarketMetadata(deps: {
     );
     return { scanned: 0, written: 0 };
   }
+}
+
+/**
+ * Upsert canonical Gamma market metadata into `poly_market_metadata` before any
+ * positions/fills exist so makers and all dashboard readers share one source.
+ */
+export async function upsertGammaMarketMetadata(deps: {
+  db: Db;
+  logger: LoggerPort;
+  markets: readonly GammaMarketMetadataInput[];
+}): Promise<RefreshMarketMetadataResult> {
+  const byCid = new Map<
+    string,
+    {
+      condition_id: string;
+      market_title: string | null;
+      market_slug: string | null;
+      event_title: string | null;
+      event_slug: string | null;
+      end_date: string | null;
+      raw: Record<string, unknown>;
+    }
+  >();
+  for (const m of deps.markets) {
+    const cid = m.conditionId.trim().toLowerCase();
+    if (!cid) continue;
+    const marketTitle = cleanMetadataTitle(m.marketTitle);
+    const marketSlug = cleanMetadataText(m.marketSlug);
+    const eventTitle = cleanMetadataTitle(m.eventTitle);
+    const eventSlug = cleanMetadataText(m.eventSlug);
+    const endDate = cleanMetadataIsoDate(m.endDate);
+    if (
+      marketTitle === null &&
+      marketSlug === null &&
+      eventTitle === null &&
+      eventSlug === null &&
+      endDate === null
+    ) {
+      continue;
+    }
+    byCid.set(cid, {
+      condition_id: cid,
+      market_title: marketTitle,
+      market_slug: marketSlug,
+      event_title: eventTitle,
+      event_slug: eventSlug,
+      end_date: endDate,
+      raw: {
+        source: "gamma",
+        conditionId: cid,
+        ...(marketTitle ? { question: marketTitle } : {}),
+        ...(marketSlug ? { slug: marketSlug } : {}),
+        ...(eventTitle ? { eventTitle } : {}),
+        ...(eventSlug ? { eventSlug } : {}),
+        ...(endDate ? { endDate } : {}),
+      },
+    });
+  }
+  const rows = [...byCid.values()];
+  if (rows.length === 0) return { scanned: 0, written: 0 };
+
+  try {
+    const payload = JSON.stringify(rows);
+    return await executeUpsertFromCandidates(
+      deps.db,
+      sql`candidates AS MATERIALIZED (
+        SELECT
+          r.condition_id,
+          NULLIF(r.market_title, '') AS market_title,
+          NULLIF(r.market_slug, '') AS market_slug,
+          NULLIF(r.event_title, '') AS event_title,
+          NULLIF(r.event_slug, '') AS event_slug,
+          CASE WHEN r.end_date IS NOT NULL THEN r.end_date::timestamptz ELSE NULL END AS end_date,
+          r.raw
+        FROM jsonb_to_recordset(${payload}::jsonb) AS r(
+          condition_id text,
+          market_title text,
+          market_slug text,
+          event_title text,
+          event_slug text,
+          end_date text,
+          raw jsonb
+        )
+      )`
+    );
+  } catch (err: unknown) {
+    deps.logger.warn(
+      {
+        event: "poly.market_metadata.refresh",
+        phase: "gamma_upsert_error",
+        err: err instanceof Error ? err.message : String(err),
+      },
+      "gamma market metadata upsert failed"
+    );
+    return { scanned: 0, written: 0 };
+  }
+}
+
+/**
+ * Bounded per-process deduplicator over `upsertGammaMarketMetadata` so repeated
+ * game-state polls perform zero DB writes for unchanged conditions.
+ */
+export function createGammaMetadataRecorder(deps: {
+  db: Db;
+  logger: LoggerPort;
+  maxEntries?: number;
+}): {
+  record: (
+    markets: readonly GammaMarketMetadataInput[]
+  ) => Promise<RefreshMarketMetadataResult>;
+} {
+  const maxEntries = Math.max(1, deps.maxEntries ?? 10_000);
+  const seen = new Map<string, string>();
+  return {
+    async record(markets) {
+      const pending: Array<{
+        input: GammaMarketMetadataInput;
+        cid: string;
+        sig: string;
+      }> = [];
+      for (const m of markets) {
+        const cid = m.conditionId.trim().toLowerCase();
+        if (!cid) continue;
+        const marketTitle = cleanMetadataTitle(m.marketTitle);
+        const marketSlug = cleanMetadataText(m.marketSlug);
+        const eventTitle = cleanMetadataTitle(m.eventTitle);
+        const eventSlug = cleanMetadataText(m.eventSlug);
+        const endDate = cleanMetadataIsoDate(m.endDate);
+        if (
+          marketTitle === null &&
+          marketSlug === null &&
+          eventTitle === null &&
+          eventSlug === null &&
+          endDate === null
+        ) {
+          continue;
+        }
+        const sig = JSON.stringify([
+          marketTitle,
+          marketSlug,
+          eventTitle,
+          eventSlug,
+          endDate,
+        ]);
+        if (seen.get(cid) === sig) continue;
+        pending.push({ input: m, cid, sig });
+      }
+      if (pending.length === 0) return { scanned: 0, written: 0 };
+      const result = await upsertGammaMarketMetadata({
+        db: deps.db,
+        logger: deps.logger,
+        markets: pending.map((entry) => entry.input),
+      });
+      if (result.scanned > 0) {
+        for (const entry of pending) {
+          if (seen.has(entry.cid)) seen.delete(entry.cid);
+          seen.set(entry.cid, entry.sig);
+          if (seen.size > maxEntries) {
+            const oldest = seen.keys().next().value;
+            if (oldest !== undefined) seen.delete(oldest);
+          }
+        }
+      }
+      return result;
+    },
+  };
 }
 
 /**
