@@ -431,7 +431,8 @@ export interface NonExecutionProof {
 /** Authenticated final cumulative execution observation for this exact order. */
 export type FinalOrderObservation =
 	| VenueGetOrderFinalObservation
-	| VenueTradeHistoryFinalObservation;
+	| VenueTradeHistoryFinalObservation
+	| VenueCancelFinalObservation;
 
 /** The exact order read (`getOrder`) reported it canceled with this cumulative fill. */
 export interface VenueGetOrderFinalObservation {
@@ -458,6 +459,19 @@ export interface VenueTradeHistoryFinalObservation {
 	filled_size_usdc: 0;
 	observed_at: string;
 	fill_evidence: "clob_order_trades_zero";
+}
+
+/**
+ * bug.5136 — paper cancel (`POST /orders/{id}/cancel -> 204`) proves under the
+ * sidecar lock that the resting order was pending with zero fills and canceled.
+ */
+export interface VenueCancelFinalObservation {
+	source: "venue_cancel";
+	order_id: string;
+	status: "canceled";
+	filled_size_usdc: number;
+	observed_at: string;
+	fill_evidence: "paper_order_receipt";
 }
 
 /** Input to `updateStatus` — reconciler writes new CLOB-derived status. */
@@ -786,10 +800,12 @@ export interface OrderLedger {
 		non_execution_proof?: NonExecutionProof;
 	}): Promise<void>;
 
-  /** Transition any → canceled. Writes `attributes.reason`. task.5001. */
+  /** Transition any → canceled. Writes `attributes.reason`. task.5001, bug.5136. */
   markCanceled(params: {
     client_order_id: string;
     reason: LedgerCancelReason;
+    /** Explicit venue `canceled` ack; paper rows record `VenueCancelFinalObservation`. */
+    confirmed_cancel?: { order_id: string; observed_at: string };
   }): Promise<void>;
 
   /**

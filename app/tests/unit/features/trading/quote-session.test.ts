@@ -87,6 +87,14 @@ function harness(options: {
 	placeFailureToken?: string;
 	beforeDispatch?: (token: string) => void;
 	openRows?: OpenOrderRow[];
+	placeReceiptOrderId?: string;
+	onUpdateStatus?: (params: Record<string, unknown>) => Promise<void>;
+	markCanceled?: Array<{
+		client_order_id: string;
+		reason: string;
+		confirmed_cancel?: { order_id: string; observed_at: string };
+	}>;
+	updateStatus?: Array<Record<string, unknown>>;
 	failCancel?: Set<string>;
 	/** Venue cancel answer per order id; default `canceled`. */
 	cancelOutcomes?: Record<string, CancelOrderOutcome>;
@@ -156,6 +164,13 @@ function harness(options: {
 	let decisionCalls = 0;
 	/** `mode_override` of every tenant ledger write, in call order. */
 	const writeModes: string[] = [];
+	const recordMakerCancelAckCalls: Array<Record<string, unknown>> = [];
+	const markCanceledCalls: Array<{
+		client_order_id: string;
+		reason: string;
+		confirmed_cancel?: { order_id: string; observed_at: string };
+	}> = [];
+	const updateStatusCalls: Array<Record<string, unknown>> = [];
 	const openRows = [...(options.openRows ?? [])];
 	/** Every pending row and decision-batch entry, with the tenant it carried. */
 	const pendingRows: QuotePendingInput[] = [];
@@ -243,15 +258,24 @@ function harness(options: {
 			total_shares?: number;
 			reason?: string;
 		}) => {
+			updateStatusCalls.push(params as Record<string, unknown>);
+			if (options.onUpdateStatus) {
+				await options.onUpdateStatus(params as Record<string, unknown>);
+			}
 			log.push(
 				`updated:${params.status}:${params.total_shares ?? 0}:${params.reason}`,
 			);
 		},
+		recordMakerCancelAck: async (params: Record<string, unknown>) => {
+			recordMakerCancelAckCalls.push(params);
+		},
 		markCanceled: async (params: {
 			client_order_id: string;
 			reason: string;
+			confirmed_cancel?: { order_id: string; observed_at: string };
 		}) => {
 			clock += delays.cancelMark;
+			markCanceledCalls.push(params);
 			log.push(`marked_canceled:${params.reason}`);
 			const index = openRows.findIndex(
 				(row) => row.client_order_id === params.client_order_id,
@@ -285,7 +309,7 @@ function harness(options: {
 			log.push(`place:${intent.attributes?.token_id}@${intent.limit_price}`);
 			if (options.failPlace) throw new Error("authorize_denied");
 			return {
-				order_id: `ord-${placed}`,
+				order_id: options.placeReceiptOrderId ?? `ord-${placed}`,
 				client_order_id: intent.client_order_id,
 				status: "open",
 				filled_size_usdc: 0,
@@ -366,6 +390,9 @@ function harness(options: {
 		batchRows,
 		sequence,
 		decisionWriter,
+		markCanceledCalls,
+		updateStatusCalls,
+		recordMakerCancelAckCalls,
 		tick(ms: number) {
 			clock += ms;
 		},
@@ -2191,6 +2218,238 @@ describe("quote session", () => {
 			for (const line of lines.filter((row) => row.path === "blocked")) {
 				expect(line.frame_to_ack_ms).toEqual(expect.any(Number));
 			}
+		});
+
+		it("formats not_canceled:<reason> on cancel_timing and routes unconfirmed cancels through getOrder (bug.5136)", async () => {
+			const h = harness({
+				decide: replacePlans(),
+				cancelOutcomes: {
+					"ord-1": { status: "not_canceled", reason: "too_late" },
+				},
+				orderReads: {
+					"ord-1": {
+						found: {
+							order_id: "ord-1",
+							client_order_id: "coid-1",
+							status: "canceled",
+							filled_size_usdc: 0,
+							submitted_at: new Date(0).toISOString(),
+							attributes: { sizeMatched: "0" },
+						},
+					},
+				},
+				executionMode: "live",
+				delays: { cancel: 25, read: 40, cancelMark: 10 },
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+
+			const line = cancelTiming(h.lines)[0];
+			expect(line).toMatchObject({
+				venue_outcome: "not_canceled:too_late",
+				confirmed: false,
+				order_read_ms: 40,
+				settled: true,
+			});
+			expect(h.updateStatusCalls[0]).toMatchObject({
+				order_id: "ord-1",
+				status: "canceled",
+				final_order_observation: expect.objectContaining({
+					source: "venue_get_order",
+					order_id: "ord-1",
+					status: "canceled",
+					fill_evidence: "explicit_zero_size_matched",
+				}),
+			});
+
+			const unconfirmed = harness({
+				decide: replacePlans(),
+				cancelOutcomes: { "ord-1": { status: "unconfirmed" } },
+				delays: { cancel: 15, read: 55, cancelMark: 10 },
+			});
+			await unconfirmed.session.idle();
+			unconfirmed.session.wake({
+				reason: "book_change",
+				observedAtMs: unconfirmed.now(),
+			});
+			await unconfirmed.session.idle();
+			expect(unconfirmed.log).toContain("get_order:ord-1");
+			expect(cancelTiming(unconfirmed.lines)[0]).toMatchObject({
+				venue_outcome: "unconfirmed",
+				confirmed: false,
+				order_read_ms: 55,
+			});
+		});
+
+		it("passes confirmed_cancel to markCanceled and persists recordMakerCancelAck (bug.5136)", async () => {
+			const paper = harness({
+				decide: replacePlans(),
+				executionMode: "paper",
+			});
+			await paper.session.idle();
+			paper.session.wake({ reason: "book_change", observedAtMs: paper.now() });
+			await paper.session.idle();
+			expect(paper.markCanceledCalls[0]).toMatchObject({
+				reason: "quote_replaced",
+				confirmed_cancel: {
+					order_id: "ord-1",
+				},
+			});
+
+			const live = harness({
+				decide: replacePlans(),
+				executionMode: "live",
+			});
+			await live.session.idle();
+			live.session.wake({ reason: "book_change", observedAtMs: live.now() });
+			await live.session.idle();
+			expect(live.recordMakerCancelAckCalls).toHaveLength(1);
+			expect(live.recordMakerCancelAckCalls[0]).toMatchObject({
+				mode: "live",
+				orderId: "ord-1",
+			});
+		});
+
+		it("keeps order owned on mismatched getOrder id and guards empty order_id in withdraw (bug.5136)", async () => {
+			const h = harness({
+				decide: replacePlans(),
+				cancelOutcomes: { "ord-1": { status: "unconfirmed" } },
+				orderReads: {
+					"ord-1": {
+						found: {
+							order_id: "ord-other",
+							client_order_id: "coid-1",
+							status: "canceled",
+							filled_size_usdc: 0,
+							submitted_at: new Date(0).toISOString(),
+						},
+					},
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.session.ownOrders().map((o) => o.orderId)).toEqual(["ord-1"]);
+			expect(cancelTiming(h.lines)[0]).toMatchObject({
+				settled: false,
+				still_owned: true,
+			});
+
+			const withdrawPaper = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+				executionMode: "paper",
+			});
+			await withdrawPaper.session.idle();
+			expect(withdrawPaper.markCanceledCalls[0]).toMatchObject({
+				reason: "quote_receipt_write_failed",
+				confirmed_cancel: { order_id: "ord-1" },
+			});
+			expect(withdrawPaper.log.some((l) => l.startsWith("get_order:"))).toBe(
+				false,
+			);
+			const emptyWithdraw = harness({
+				decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+				placeReceiptOrderId: "",
+				executionMode: "paper",
+			});
+			await emptyWithdraw.session.idle();
+			expect(emptyWithdraw.log.some((l) => l.startsWith("cancel:"))).toBe(
+				false,
+			);
+			expect(emptyWithdraw.log.some((l) => l.startsWith("get_order:"))).toBe(
+				false,
+			);
+			expect(emptyWithdraw.markCanceledCalls[0]).toEqual({
+				client_order_id: expect.any(String),
+				reason: "quote_receipt_write_failed",
+			});
+
+			// Paper 404 cancel -> getOrder -> found filled synthesizes paper_order_receipt for real OrderLedger
+			const { createOrderLedger } = await import(
+				"@/features/trading/order-ledger"
+			);
+			const writtenUpdates: Record<string, unknown>[] = [];
+			const fakeDb = {
+				transaction: async (run: (tx: unknown) => Promise<void>) => run(fakeDb),
+				execute: async () => [],
+				select: () => ({
+					from: () => ({
+						where: () => ({
+							limit: async () => [
+								{
+									orderId: "ord-1",
+									mode: "paper",
+									price: null,
+									shares: null,
+									feesUsdc: null,
+									attributes: {
+										size_usdc: 2.35,
+										submitted_at: "2026-12-15T00:00:00.000Z",
+									},
+									status: "open",
+								},
+							],
+						}),
+					}),
+				}),
+				update: () => ({
+					set: (patch: Record<string, unknown>) => ({
+						where: () => {
+							writtenUpdates.push(patch);
+							return Object.assign(Promise.resolve(undefined), {
+								returning: async () => [{ execMs: 1 }],
+							});
+						},
+					}),
+				}),
+			};
+			const realLedger = createOrderLedger({
+				db: fakeDb as never,
+				logger: {
+					info() {},
+					warn() {},
+					error() {},
+					debug() {},
+					child() {
+						return this;
+					},
+				} as never,
+				resolveExecutionMode: async () => "paper",
+			});
+			const filledPaper = harness({
+				decide: replacePlans(),
+				executionMode: "paper",
+				cancelOutcomes: { "ord-1": { status: "not_found" } },
+				orderReads: {
+					"ord-1": {
+						found: {
+							order_id: "ord-1",
+							client_order_id: "coid-1",
+							status: "filled",
+							filled_size_usdc: 2.35,
+							fill_price: 0.47,
+							total_shares: 5,
+							submitted_at: new Date(0).toISOString(),
+						},
+					},
+				},
+				onUpdateStatus: (params) => realLedger.updateStatus(params as never),
+			});
+			await filledPaper.session.idle();
+			filledPaper.session.wake({
+				reason: "book_change",
+				observedAtMs: filledPaper.now(),
+			});
+			await filledPaper.session.idle();
+			expect(filledPaper.updateStatusCalls[0]).toMatchObject({
+				order_id: "ord-1",
+				status: "filled",
+				realized_fill_source: "paper_order_receipt",
+			});
+			expect(writtenUpdates[0]).toMatchObject({ status: "filled" });
 		});
 	});
 });

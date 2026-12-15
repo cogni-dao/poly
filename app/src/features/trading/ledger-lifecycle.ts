@@ -187,7 +187,10 @@ export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order
 				"paper_order_receipt",
 			].includes(String(final.fill_evidence))) ||
 			(final.source === "venue_trade_history" &&
-				final.fill_evidence === "clob_order_trades_zero")) &&
+				final.fill_evidence === "clob_order_trades_zero") ||
+			(final.source === "venue_cancel" &&
+				final.fill_evidence === "paper_order_receipt" &&
+				row.mode === "paper")) &&
 		final.order_id === row.order_id &&
 		final.status === "canceled" &&
 		typeof final.observed_at === "string" &&

@@ -237,6 +237,32 @@ describe("PaperAdapter — sidecar IPC", () => {
       /cancel-order failed: 500/
     );
   });
+
+  it("cancelOrderWithOutcome maps 204 to canceled, 404 to not_found, and throws on 500 (bug.5136)", async () => {
+    const fetchImpl = vi.fn().mockImplementation(async (url) => {
+      const u = url as string;
+      if (u.includes("/orders/missing/cancel"))
+        return new Response(null, { status: 404 });
+      if (u.includes("/orders/broken/cancel"))
+        return new Response("boom", { status: 500 });
+      return new Response(null, { status: 204 });
+    });
+    const adapter = new PaperAdapter({
+      sidecarBaseUrl: "http://sidecar:9100",
+      ...PAPER_ACCOUNT_CONFIG,
+      fetchImpl,
+    });
+
+    await expect(adapter.cancelOrderWithOutcome("paper-1")).resolves.toEqual({
+      status: "canceled",
+    });
+    await expect(adapter.cancelOrderWithOutcome("missing")).resolves.toEqual({
+      status: "not_found",
+    });
+    await expect(adapter.cancelOrderWithOutcome("broken")).rejects.toThrow(
+      /cancel-order failed: 500/
+    );
+  });
 });
 
 describe("PaperAdapter — readSource delegation", () => {
