@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import type { MarketMakerControlPolicy } from "@cogni/poly-node-contracts";
+import type {
+	MarketMakerControlPolicy,
+	PolyAlgorithmSlate,
+} from "@cogni/poly-node-contracts";
+
+export function accountAlgorithmsQueryKey(principalId: string) {
+	return ["account-algorithms", "owner", principalId] as const;
+}
 
 export type AccountAlgorithmObservation = {
 	observedRevision: number | null;
@@ -17,6 +24,7 @@ export type AccountAlgorithmObservation = {
 		| "stale"
 		| "unconfirmed"
 		| null;
+	slate?: PolyAlgorithmSlate | null;
 };
 
 export type AccountAlgorithm = {

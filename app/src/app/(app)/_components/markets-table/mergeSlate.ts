@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@app/(app)/_components/markets-table/mergeSlate`
+ * Purpose: Pure client join uniting `portfolio-snapshot` (`WalletExecutionMarketGroup[]`)
+ *   with `account:algorithms` (`observation.slate`) inside the single `Our markets`
+ *   table (`MarketsTable`), sorting active held/quoting rows seamlessly into
+ *   upcoming `prepared` -> `eligible` candidates by ascending `startsAt`.
+ * Scope: Pure data-shaping helpers. Zero I/O, zero mutations, zero clocks.
+ * Invariants:
+ *   - ONE_TABLE_JOIN: matches slate items against live market groups by `conditionId`
+ *     first, then normalized `eventSlug`, avoiding duplicate rows for the same event.
+ *   - UNKNOWN_STAYS_NULL: slate-only markets keep null `ourEntryValueUsdc`,
+ *     `ourValueUsdc`, and `pnlUsd` instead of fabricating zeros.
+ * @public
+ */
+
+import type {
+	PolyAlgorithmSlate,
+	PolyAlgorithmSlateStage,
+	WalletExecutionMarketGroup,
+	WalletExecutionMarketLeg,
+} from "@cogni/poly-node-contracts";
+
+export type MarketSlateRowStage = PolyAlgorithmSlateStage | "held";
+export type OurMarketsStageFilter = "all" | "active" | "upcoming" | "closed";
+
+export type MarketSlateRowMeta = {
+	stage: MarketSlateRowStage;
+	startsAt: string | null;
+	sport: string | null;
+	rank: number | null;
+	spreadCents: number | null;
+	liquidityUsd: number | null;
+	conditionId: string;
+};
+
+export type MarketsTableRowGroup = WalletExecutionMarketGroup & {
+	slate?: MarketSlateRowMeta;
+};
+
+export type OurPositionSummary = {
+	shares: number;
+	vwap: number | null;
+};
+
+const STAGE_RANK: Readonly<Record<MarketSlateRowStage, number>> = {
+	held: 0,
+	quoting: 0,
+	prepared: 1,
+	eligible: 2,
+};
+
+function parseStartsMs(startsAt: string | null | undefined): number {
+	if (!startsAt) return Number.POSITIVE_INFINITY;
+	const ms = Date.parse(startsAt);
+	return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+}
+
+function collectOurLegs(group: WalletExecutionMarketGroup): Array<{
+	leg: WalletExecutionMarketLeg;
+	fallbackVwap: number | null;
+}> {
+	const collected: Array<{
+		leg: WalletExecutionMarketLeg;
+		fallbackVwap: number | null;
+	}> = [];
+	for (const line of group.lines) {
+		for (const participant of line.participants) {
+			if (participant.side !== "our_wallet") continue;
+			const legs =
+				participant.legs ??
+				[participant.primary, participant.hedge].filter(
+					(item): item is WalletExecutionMarketLeg => item !== null,
+				);
+			for (const leg of legs) {
+				collected.push({ leg, fallbackVwap: line.ourVwap });
+			}
+		}
+	}
+	return collected;
+}
+
+export function summarizeOurPosition(
+	group: WalletExecutionMarketGroup,
+): OurPositionSummary | null {
+	const legs = collectOurLegs(group);
+	if (legs.length === 0) return null;
+	let totalShares = 0;
+	let weightedPrice = 0;
+	let pricedShares = 0;
+	for (const { leg, fallbackVwap } of legs) {
+		if (!Number.isFinite(leg.shares) || leg.shares <= 0) continue;
+		totalShares += leg.shares;
+		const px = leg.vwap ?? fallbackVwap;
+		if (px !== null && Number.isFinite(px)) {
+			weightedPrice += leg.shares * px;
+			pricedShares += leg.shares;
+		}
+	}
+	if (totalShares <= 0) return null;
+	return {
+		shares: totalShares,
+		vwap: pricedShares > 0 ? weightedPrice / pricedShares : null,
+	};
+}
+
+export function mergeMarketsWithSlate(
+	groups: readonly WalletExecutionMarketGroup[],
+	slate: PolyAlgorithmSlate | null | undefined,
+	filter: Exclude<OurMarketsStageFilter, "closed"> = "all",
+): MarketsTableRowGroup[] {
+	const liveGroups = groups.filter((group) => group.status === "live");
+	const slateItems = slate?.items ?? [];
+
+	const byConditionId = new Map<string, (typeof slateItems)[number]>();
+	const byEventSlug = new Map<string, (typeof slateItems)[number]>();
+	for (const item of slateItems) {
+		byConditionId.set(item.conditionId, item);
+		if (item.eventSlug) {
+			const normalized = item.eventSlug.toLowerCase();
+			if (!byEventSlug.has(normalized)) byEventSlug.set(normalized, item);
+		}
+	}
+
+	const matchedConditionIds = new Set<string>();
+	const merged: MarketsTableRowGroup[] = liveGroups.map((group) => {
+		let matched =
+			group.lines
+				.map((line) => byConditionId.get(line.conditionId))
+				.find((item) => item !== undefined) ?? undefined;
+		if (!matched && group.eventSlug) {
+			matched = byEventSlug.get(group.eventSlug.toLowerCase());
+		}
+		if (matched) {
+			matchedConditionIds.add(matched.conditionId);
+			return {
+				...group,
+				slate: {
+					stage: matched.stage,
+					startsAt: matched.startsAt,
+					sport: matched.sport,
+					rank: matched.rank,
+					spreadCents: matched.spreadCents,
+					liquidityUsd: matched.liquidityUsd,
+					conditionId: matched.conditionId,
+				},
+			};
+		}
+		return {
+			...group,
+			slate: {
+				stage: "held",
+				startsAt: null,
+				sport: null,
+				rank: null,
+				spreadCents: null,
+				liquidityUsd: null,
+				conditionId: group.lines[0]?.conditionId ?? group.groupKey,
+			},
+		};
+	});
+
+	for (const item of slateItems) {
+		if (matchedConditionIds.has(item.conditionId)) continue;
+		merged.push({
+			groupKey: `slate:${item.conditionId}`,
+			eventTitle: item.title,
+			eventSlug: item.eventSlug || null,
+			marketCount: 0,
+			status: "live",
+			ourValueUsdc: null,
+			targetValueUsdc: null,
+			ourEntryValueUsdc: null,
+			targetEntryValueUsdc: null,
+			ourGrossBuyNotionalUsdc: 0,
+			targetGrossBuyNotionalUsdc: null,
+			pnlUsd: null,
+			edgeGapUsdc: null,
+			edgeGapPct: null,
+			hedgeCount: 0,
+			lines: [],
+			slate: {
+				stage: item.stage,
+				startsAt: item.startsAt,
+				sport: item.sport,
+				rank: item.rank,
+				spreadCents: item.spreadCents,
+				liquidityUsd: item.liquidityUsd,
+				conditionId: item.conditionId,
+			},
+		});
+	}
+
+	const filtered = merged.filter((row) => {
+		const stage = row.slate?.stage ?? "held";
+		if (filter === "active") return stage === "held" || stage === "quoting";
+		if (filter === "upcoming") {
+			return stage === "prepared" || stage === "eligible";
+		}
+		return true;
+	});
+
+	filtered.sort((a, b) => {
+		const aStage = a.slate?.stage ?? "held";
+		const bStage = b.slate?.stage ?? "held";
+		const stageDiff = STAGE_RANK[aStage] - STAGE_RANK[bStage];
+		if (stageDiff !== 0) return stageDiff;
+
+		const startDiff =
+			parseStartsMs(a.slate?.startsAt) - parseStartsMs(b.slate?.startsAt);
+		if (startDiff !== 0) return startDiff;
+
+		const aRank = a.slate?.rank ?? Number.MAX_SAFE_INTEGER;
+		const bRank = b.slate?.rank ?? Number.MAX_SAFE_INTEGER;
+		if (aRank !== bRank) return aRank - bRank;
+
+		return (b.ourValueUsdc ?? -1) - (a.ourValueUsdc ?? -1);
+	});
+
+	return filtered;
+}
+
+export function formatStartsLabel(
+	startsAt: string | null | undefined,
+	nowMs: number | null,
+	mounted: boolean,
+): string {
+	if (!startsAt) return "—";
+	const ms = Date.parse(startsAt);
+	if (!Number.isFinite(ms)) return "—";
+	const date = new Date(ms);
+	const timeStr = mounted
+		? date.toLocaleTimeString(undefined, {
+				hour: "numeric",
+				minute: "2-digit",
+			})
+		: `${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")} UTC`;
+	if (nowMs === null) return timeStr;
+	const diffMin = Math.round((ms - nowMs) / 60_000);
+	if (diffMin <= 0) return `${timeStr} · live`;
+	if (diffMin < 60) return `${timeStr} · in ${diffMin}m`;
+	const hours = Math.floor(diffMin / 60);
+	const mins = diffMin % 60;
+	return mins > 0
+		? `${timeStr} · in ${hours}h ${mins}m`
+		: `${timeStr} · in ${hours}h`;
+}
+
+export function formatSharesVwap(summary: OurPositionSummary | null): string {
+	if (!summary) return "—";
+	const sh = summary.shares.toLocaleString(undefined, {
+		maximumFractionDigits: 1,
+	});
+	if (summary.vwap === null) return `${sh} sh`;
+	const cents = (summary.vwap * 100).toFixed(1);
+	return `${sh} sh @ ${cents}¢`;
+}

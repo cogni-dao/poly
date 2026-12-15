@@ -15,6 +15,7 @@ import {
 	timedLedgerOp,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
 import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
 import { recoverMakerOrders } from "./maker-stop-recovery";
@@ -106,11 +107,115 @@ export function startMakerControlRuntime(deps: {
 				observedAt: Date;
 			},
 		): Promise<void>;
+		setObservationSlate?(
+			key: {
+				billingAccountId: string;
+				environment: string;
+				algorithmId: string;
+			},
+			value: {
+				observedRevision: number;
+				slateDigest: string;
+				slate: Record<string, unknown>;
+			},
+		): Promise<boolean>;
 	};
 	ledger: OrderLedger;
 	resolveVenue?: (account: string) => Promise<LedgerMode | null>;
 	executor(account: string, venue: LedgerMode): Promise<Executor>;
 }) {
+	const latestSlates = new Map<
+		string,
+		{
+			algorithmId: string;
+			snapshot: MarketMakerSlateSnapshot;
+		}
+	>();
+	const observedRevisionByAccount = new Map<string, number>();
+	const persistedSlates = new Map<
+		string,
+		{ revision: number; digest: string }
+	>();
+	const slateInFlight = new Set<string>();
+	const flushSlate = (account: string) => {
+		const setSlate = deps.store.setObservationSlate;
+		if (!setSlate || !active() || slateInFlight.has(account)) return;
+		const observedRev = observedRevisionByAccount.get(account);
+		if (observedRev === undefined) return;
+		const liveRev = controlsByAccount.get(account)?.revision ?? observedRev;
+		if (liveRev !== observedRev) return;
+		const latest = latestSlates.get(account);
+		if (!latest) return;
+		const persisted = persistedSlates.get(account);
+		if (
+			persisted &&
+			persisted.revision === observedRev &&
+			persisted.digest === latest.snapshot.digest
+		) {
+			return;
+		}
+		slateInFlight.add(account);
+		const attemptDigest = latest.snapshot.digest;
+		let succeeded = false;
+		void Promise.resolve(
+			setSlate(
+				{
+					billingAccountId: account,
+					environment: deps.environment,
+					algorithmId: latest.algorithmId,
+				},
+				{
+					observedRevision: observedRev,
+					slateDigest: attemptDigest,
+					slate: {
+						changedAt: latest.snapshot.changedAt,
+						counts: latest.snapshot.counts,
+						items: latest.snapshot.items,
+					},
+				},
+			),
+		)
+			.then((wrote) => {
+				succeeded = true;
+				persistedSlates.set(account, {
+					revision: observedRev,
+					digest: attemptDigest,
+				});
+				deps.emit(
+					{
+						event: EVENT_NAMES.POLY_MAKER_CONTROL,
+						billing_account_id: account,
+						revision: observedRev,
+						phase: "slate_persisted",
+						offered: 1,
+						written: wrote ? 1 : 0,
+						skipped: wrote ? 0 : 1,
+						active: latest.snapshot.counts.active,
+						prepared: latest.snapshot.counts.prepared,
+						eligible: latest.snapshot.counts.eligible,
+					},
+					"maker slate write-on-change completed",
+				);
+			})
+			.catch(() => {
+				// Leave persistedSlates untouched so the next scan or heartbeat retries.
+			})
+			.finally(() => {
+				slateInFlight.delete(account);
+				if (!succeeded) return;
+				const nextLatest = latestSlates.get(account);
+				const nextObservedRev = observedRevisionByAccount.get(account);
+				const nextPersisted = persistedSlates.get(account);
+				if (
+					nextLatest &&
+					nextObservedRev !== undefined &&
+					(nextLatest.snapshot.digest !== nextPersisted?.digest ||
+						nextObservedRev !== nextPersisted?.revision)
+				) {
+					flushSlate(account);
+				}
+			});
+	};
 	const observe = (
 		row: Pick<
 			MakerRuntimeControl,
@@ -123,18 +228,26 @@ export function startMakerControlRuntime(deps: {
 		},
 	) =>
 		deps.buildSha
-			? deps.store.setObservation(
-					{
-						billingAccountId: row.billingAccountId,
-						environment: row.environment,
-						algorithmId: row.algorithmId,
-					},
-					{
-						...value,
-						leaderEpoch: deps.leaderEpoch,
-						buildSha: deps.buildSha,
-					},
-				)
+			? Promise.resolve(
+					deps.store.setObservation(
+						{
+							billingAccountId: row.billingAccountId,
+							environment: row.environment,
+							algorithmId: row.algorithmId,
+						},
+						{
+							...value,
+							leaderEpoch: deps.leaderEpoch,
+							buildSha: deps.buildSha,
+						},
+					),
+				).then(() => {
+					observedRevisionByAccount.set(
+						row.billingAccountId,
+						value.observedRevision,
+					);
+					flushSlate(row.billingAccountId);
+				})
 			: Promise.resolve();
 	const fence = createMakerControlFence();
 	const stops = new Map<
@@ -474,6 +587,8 @@ export function startMakerControlRuntime(deps: {
 				!observerBusy.has(account)
 			) {
 				observers.delete(account);
+				latestSlates.delete(account);
+				persistedSlates.delete(account);
 				observerBusy.add(account);
 				void existingObserver.handle
 					.stop()
@@ -938,6 +1053,15 @@ export function startMakerControlRuntime(deps: {
 		setObserver(fn: typeof observeBoot) {
 			observeBoot = fn;
 			reconcile();
+		},
+		reportSlate(
+			account: string,
+			algorithmId: string,
+			snapshot: MarketMakerSlateSnapshot,
+		) {
+			if (!active()) return;
+			latestSlates.set(account, { algorithmId, snapshot });
+			flushSlate(account);
 		},
 		async place(
 			account: string,

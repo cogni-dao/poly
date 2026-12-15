@@ -15,3 +15,16 @@ export type { DeltaDistributionProps } from "./DeltaDistribution";
 export { DeltaDistribution } from "./DeltaDistribution";
 export type { MarketsTableProps, StatusFilter } from "./MarketsTable";
 export { MarketsTable } from "./MarketsTable";
+export type {
+	MarketSlateRowMeta,
+	MarketSlateRowStage,
+	MarketsTableRowGroup,
+	OurMarketsStageFilter,
+	OurPositionSummary,
+} from "./mergeSlate";
+export {
+	formatSharesVwap,
+	formatStartsLabel,
+	mergeMarketsWithSlate,
+	summarizeOurPosition,
+} from "./mergeSlate";

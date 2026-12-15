@@ -18,6 +18,12 @@ export type MakerControlObservation = {
 	observedAt: Date;
 };
 
+export type MakerControlSlateWrite = {
+	observedRevision: number;
+	slateDigest: string;
+	slate: Record<string, unknown>;
+};
+
 export type MakerControlRecord = {
 	billingAccountId: string;
 	environment: string;
@@ -162,6 +168,20 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
         from poly_algorithm_controls where billing_account_id = ${key.billingAccountId} and environment = ${key.environment} and algorithm_id = ${key.algorithmId} and revision = ${observation.observedRevision}
         on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, stop_status = excluded.stop_status, observed_at = excluded.observed_at
         where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`);
+		},
+		async setObservationSlate(
+			key: MakerControlKey,
+			write: MakerControlSlateWrite,
+		): Promise<boolean> {
+			const updated = await db.execute(sql`update poly_algorithm_observations
+        set slate = ${JSON.stringify(write.slate)}::jsonb, slate_digest = ${write.slateDigest}
+        where billing_account_id = ${key.billingAccountId}
+          and environment = ${key.environment}
+          and algorithm_id = ${key.algorithmId}
+          and observed_revision = ${write.observedRevision}
+          and slate_digest is distinct from ${write.slateDigest}
+        returning 1 as updated`);
+			return Array.isArray(updated) && updated.length > 0;
 		},
 	};
 }

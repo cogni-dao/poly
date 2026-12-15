@@ -34,10 +34,12 @@
 "use client";
 
 import type {
+  PolyAlgorithmSlate,
   PolyWalletOverviewInterval,
   WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { MARKET_MAKER_ALGORITHM_ID } from "@cogni/poly-node-contracts";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type ReactElement,
   useCallback,
@@ -49,6 +51,10 @@ import {
   MarketsTable,
   type StatusFilter,
 } from "@/app/(app)/_components/markets-table";
+import {
+  mergeMarketsWithSlate,
+  type OurMarketsStageFilter,
+} from "@/app/(app)/_components/markets-table/mergeSlate";
 import { PositionsTable } from "@/app/(app)/_components/positions-table";
 import {
   Card,
@@ -62,6 +68,10 @@ import {
   TimeWindowHeader,
   type WalletPosition,
 } from "@/features/wallet-analysis";
+import {
+  accountAlgorithmsQueryKey,
+  fetchAccountAlgorithms,
+} from "../_api/fetchAccountAlgorithms";
 import {
   postClosePosition,
   postRedeemPosition,
@@ -83,7 +93,11 @@ const CLOSED_POSITION_UNAVAILABLE_CODES = new Set([
   "history_unavailable",
 ]);
 
-export function ExecutionActivityCard(): ReactElement {
+export function ExecutionActivityCard({
+  principalId,
+}: {
+  principalId?: string;
+} = {}): ReactElement {
   const queryClient = useQueryClient();
   const [view, setView] = useState<ExecutionView>("markets");
   const [positionActionError, setPositionActionError] = useState<string | null>(
@@ -156,6 +170,18 @@ export function ExecutionActivityCard(): ReactElement {
   );
 
   const dashboard = useWalletDashboard();
+  const algorithmsInventory = useQuery({
+    queryKey: accountAlgorithmsQueryKey(principalId ?? "anonymous"),
+    queryFn: fetchAccountAlgorithms,
+    enabled: Boolean(principalId),
+    staleTime: 2_500,
+  });
+  const algorithmList = Array.isArray(algorithmsInventory.data?.algorithms)
+    ? algorithmsInventory.data.algorithms
+    : [];
+  const makerSlate =
+    algorithmList.find((item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID)
+      ?.observation?.slate ?? null;
   const executionData = dashboard.data?.execution;
   const isPaperAccount = dashboard.data?.overview?.account_kind === "paper";
   const actionsAllowed = dashboard.data?.facts.positions.actionsAllowed === true;
@@ -287,6 +313,7 @@ export function ExecutionActivityCard(): ReactElement {
         ) : (
           <MarketGroupsPanel
             groups={executionData?.market_groups ?? []}
+            slate={makerSlate}
             closedPositions={closedPositions}
             closedPositionCount={executionData?.closed_position_count}
             warnings={executionData?.warnings ?? []}
@@ -307,6 +334,7 @@ export function ExecutionActivityCard(): ReactElement {
 
 function MarketGroupsPanel({
   groups,
+  slate,
   closedPositions,
   closedPositionCount,
   warnings,
@@ -320,6 +348,7 @@ function MarketGroupsPanel({
   showCopyOrigin,
 }: {
   groups: readonly WalletExecutionMarketGroup[];
+  slate: PolyAlgorithmSlate | null;
   closedPositions: readonly WalletPosition[];
   closedPositionCount?: number | null | undefined;
   warnings: readonly { code: string; message: string }[];
@@ -334,7 +363,15 @@ function MarketGroupsPanel({
   pendingActionPositionId: string | null;
   showCopyOrigin: boolean;
 }): ReactElement {
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("live");
+  const [statusFilter, setStatusFilter] = useState<OurMarketsStageFilter>("all");
+  const { allRows, activeRows, upcomingRows } = useMemo(
+    () => ({
+      allRows: mergeMarketsWithSlate(groups, slate, "all"),
+      activeRows: mergeMarketsWithSlate(groups, slate, "active"),
+      upcomingRows: mergeMarketsWithSlate(groups, slate, "upcoming"),
+    }),
+    [groups, slate]
+  );
 
   if (isError) {
     return (
@@ -350,35 +387,68 @@ function MarketGroupsPanel({
   const closedInventoryUnavailable = warnings.some((warning) =>
     CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code)
   );
-  const liveCount = groups.filter((group) => group.status === "live").length;
+  const displayedRows =
+    statusFilter === "active"
+      ? activeRows
+      : statusFilter === "upcoming"
+        ? upcomingRows
+        : allRows;
+
   return (
     <div className="space-y-3 px-5 pb-4">
       <div className="space-y-2">
-        <ToggleGroup
-          type="single"
-          size="sm"
-          variant="outline"
-          value={statusFilter}
-          onValueChange={(value) => {
-            if (value === "live" || value === "closed") setStatusFilter(value);
-          }}
-          aria-label="Filter markets by status"
-        >
-          <ToggleGroupItem value="live" className="gap-1.5">
-            <span className="text-xs">Live</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <ToggleGroup
+            type="single"
+            size="sm"
+            variant="outline"
+            value={statusFilter}
+            onValueChange={(value) => {
+              if (
+                value === "all" ||
+                value === "active" ||
+                value === "upcoming" ||
+                value === "closed"
+              ) {
+                setStatusFilter(value);
+              }
+            }}
+            aria-label="Filter markets by status"
+          >
+            <ToggleGroupItem value="all" className="gap-1.5">
+              <span className="text-xs">All</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({exposureUnavailable && allRows.length === 0 ? "—" : allRows.length})
+              </span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="active" className="gap-1.5">
+              <span className="text-xs">Active</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({exposureUnavailable && activeRows.length === 0 ? "—" : activeRows.length})
+              </span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="upcoming" className="gap-1.5">
+              <span className="text-xs">Upcoming</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({upcomingRows.length})
+              </span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="closed" className="gap-1.5">
+              <span className="text-xs">Closed</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({closedInventoryUnavailable
+                  ? "—"
+                  : (closedPositionCount ?? closedPositions.length)})
+              </span>
+            </ToggleGroupItem>
+          </ToggleGroup>
+          {slate ? (
             <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              ({exposureUnavailable ? "—" : liveCount})
+              {slate.counts.active} quoting · {slate.counts.prepared} prepared ·{" "}
+              {slate.counts.eligible} eligible
             </span>
-          </ToggleGroupItem>
-          <ToggleGroupItem value="closed" className="gap-1.5">
-            <span className="text-xs">Closed</span>
-            <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              ({closedInventoryUnavailable
-                ? "—"
-                : (closedPositionCount ?? closedPositions.length)})
-            </span>
-          </ToggleGroupItem>
-        </ToggleGroup>
+          ) : null}
+        </div>
         {statusFilter === "closed" ? (
           <>
             <TimeWindowHeader
@@ -400,7 +470,7 @@ function MarketGroupsPanel({
               }
             />
           </>
-        ) : exposureUnavailable ? (
+        ) : exposureUnavailable && displayedRows.length === 0 ? (
           <p
             className="py-6 text-center text-muted-foreground text-sm"
             role="status"
@@ -408,11 +478,19 @@ function MarketGroupsPanel({
             Live markets temporarily unavailable.
           </p>
         ) : (
-          <MarketsTable
-            groups={groups}
-            isLoading={isLoading}
-            showCopyColumns={false}
-          />
+          <div className="space-y-2">
+            {exposureUnavailable ? (
+              <p className="text-destructive text-xs" role="status">
+                Live position metrics temporarily unavailable — showing scanner slate.
+              </p>
+            ) : null}
+            <MarketsTable
+              groups={displayedRows}
+              isLoading={isLoading}
+              showCopyColumns={false}
+              showSlateColumns
+            />
+          </div>
         )}
       </div>
     </div>

@@ -359,6 +359,44 @@ export const polyAccountReadMarketDeltasOwnerOperation =
 		accountFrom: "principal",
 	});
 
+export const PolyAlgorithmSlateStageSchema = z.enum([
+	"quoting",
+	"prepared",
+	"eligible",
+]);
+export type PolyAlgorithmSlateStage = z.infer<
+	typeof PolyAlgorithmSlateStageSchema
+>;
+
+export const PolyAlgorithmSlateItemSchema = z.object({
+	conditionId: z.string(),
+	eventSlug: z.string(),
+	title: z.string(),
+	sport: z.string(),
+	marketType: z.string(),
+	stage: PolyAlgorithmSlateStageSchema,
+	startsAt: z.string().nullable(),
+	rank: z.number().int().positive().nullable(),
+	score: z.number().nullable(),
+	liquidityUsd: z.number().nullable(),
+	spreadCents: z.number().nullable(),
+});
+export type PolyAlgorithmSlateItem = z.infer<
+	typeof PolyAlgorithmSlateItemSchema
+>;
+
+export const PolyAlgorithmSlateSchema = z.object({
+	changedAt: z.string(),
+	counts: z.object({
+		candidates: z.number().int().nonnegative(),
+		eligible: z.number().int().nonnegative(),
+		prepared: z.number().int().nonnegative(),
+		active: z.number().int().nonnegative(),
+	}),
+	items: z.array(PolyAlgorithmSlateItemSchema).max(24),
+});
+export type PolyAlgorithmSlate = z.infer<typeof PolyAlgorithmSlateSchema>;
+
 export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 	id: "poly.account.algorithms.v1",
 	summary: "Read account algorithm assignments",
@@ -396,6 +434,7 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 								"unconfirmed",
 							])
 							.nullable(),
+						slate: PolyAlgorithmSlateSchema.nullable().optional(),
 					})
 					.nullable(),
 			}),

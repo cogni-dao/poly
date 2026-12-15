@@ -862,6 +862,13 @@
       "when": 1797363874302,
       "tag": "0123_maker_quant_telemetry",
       "breakpoints": true
+    },
+    {
+      "idx": 124,
+      "version": "7",
+      "when": 1797371359513,
+      "tag": "0124_observation_slate",
+      "breakpoints": true
     }
   ]
 }

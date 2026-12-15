@@ -46,10 +46,10 @@ describe("Poly product wiring", () => {
 		const dashboard = readRepoFile("app/src/app/(app)/dashboard/view.tsx");
 
 		expect(dashboard).toContain("<AlgorithmControlsPanel");
+		expect(dashboard).toContain("<ExecutionActivityCard");
 		for (const component of [
 			"TradingWalletCard",
 			"OperatorWalletChartsRow",
-			"ExecutionActivityCard",
 			"MakerActivityCard",
 		]) {
 			expect(dashboard).toContain(`<${component} />`);

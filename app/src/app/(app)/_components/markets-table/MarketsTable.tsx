@@ -24,7 +24,6 @@
 
 "use client";
 
-import type { WalletExecutionMarketGroup } from "@cogni/poly-node-contracts";
 import {
   type ExpandedState,
   getCoreRowModel,
@@ -45,20 +44,28 @@ import {
 import { DataGridPagination } from "@/components/reui/data-grid/data-grid-pagination";
 import { DataGridTable } from "@/components/reui/data-grid/data-grid-table";
 
-import { makeColumns } from "./columns";
+import { type MarketsTableMeta, makeColumns } from "./columns";
+import type { MarketsTableRowGroup } from "./mergeSlate";
 
 export type StatusFilter = "live" | "closed";
 
 export type MarketsTableProps = {
-  groups?: readonly WalletExecutionMarketGroup[] | undefined;
+  groups?: readonly MarketsTableRowGroup[] | undefined;
   isLoading?: boolean | undefined;
   showCopyColumns?: boolean | undefined;
+  showSlateColumns?: boolean | undefined;
 };
 
-function defaultVisibility(showCopyColumns: boolean): VisibilityState {
+function defaultVisibility(
+  showCopyColumns: boolean,
+  showSlateColumns: boolean
+): VisibilityState {
   return {
     expand: true,
     market: true,
+    stage: showSlateColumns,
+    starts: showSlateColumns,
+    position: showSlateColumns,
     ourEntry: true,
     ourValue: true,
     targetEntry: showCopyColumns,
@@ -77,6 +84,7 @@ export function MarketsTable({
   groups,
   isLoading = false,
   showCopyColumns = true,
+  showSlateColumns = false,
 }: MarketsTableProps): ReactElement {
   const data = useMemo(
     () => (groups ? groups.filter((g) => g.status === "live") : []),
@@ -84,34 +92,52 @@ export function MarketsTable({
   );
 
   const columns = useMemo(() => makeColumns(), []);
+  const [mounted, setMounted] = useState(false);
+  const [nowMs, setNowMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    setMounted(true);
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
 
   const [columnVisibility, setColumnVisibility] =
-    useState<VisibilityState>(() => defaultVisibility(showCopyColumns));
+    useState<VisibilityState>(() =>
+      defaultVisibility(showCopyColumns, showSlateColumns)
+    );
 
   useEffect(() => {
     setColumnVisibility((prev) => ({
       ...prev,
+      stage: showSlateColumns,
+      starts: showSlateColumns,
+      position: showSlateColumns,
       targetEntry: showCopyColumns,
       targetValue: showCopyColumns,
       hedges: showCopyColumns,
     }));
-  }, [showCopyColumns]);
+  }, [showCopyColumns, showSlateColumns]);
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
     pageSize: PAGE_SIZE,
   });
+  const firstExpandableKey = useMemo(
+    () => data.find((group) => group.lines.length > 0)?.groupKey ?? null,
+    [data]
+  );
   const [expanded, setExpanded] = useState<ExpandedState>(() =>
-    data.length > 0 ? { 0: true } : {}
+    firstExpandableKey ? { [firstExpandableKey]: true } : {}
   );
 
-  // Keep the first row expanded on first mount when data first arrives.
+  // Keep the first expandable row expanded on first mount when position data arrives.
   useEffect(() => {
     setExpanded((current) => {
-      if (data.length === 0) return current;
+      if (!firstExpandableKey) return current;
       if (Object.keys(current).length > 0) return current;
-      return { 0: true };
+      return { [firstExpandableKey]: true };
     });
-  }, [data.length]);
+  }, [firstExpandableKey]);
 
   useEffect(() => {
     setPagination((prev) => {
@@ -121,9 +147,20 @@ export function MarketsTable({
     });
   }, [data.length]);
 
+  const tableMeta = useMemo<MarketsTableMeta>(
+    () => ({ nowMs, mounted }),
+    [nowMs, mounted]
+  );
+
   const table = useReactTable({
     data,
     columns,
+    meta: tableMeta,
+    getRowId: (row) => row.groupKey,
+    getRowCanExpand: (row) => row.original.lines.length > 0,
+    getIsRowExpanded: (row) =>
+      row.original.lines.length > 0 &&
+      (expanded === true || Boolean(expanded[row.id])),
     getCoreRowModel: getCoreRowModel(),
     getPaginationRowModel: getPaginationRowModel(),
     getSortedRowModel: getSortedRowModel(),

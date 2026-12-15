@@ -46,11 +46,23 @@ import {
 } from "@/components/vendor/shadcn/table";
 import { cn } from "@/shared/util/cn";
 import { formatMarketUsd } from "./format";
+import {
+  formatSharesVwap,
+  formatStartsLabel,
+  type MarketSlateRowStage,
+  type MarketsTableRowGroup,
+  summarizeOurPosition,
+} from "./mergeSlate";
 
 // biome-ignore lint/suspicious/noExplicitAny: heterogeneous TanStack column array
-type AnyCol = ColumnDef<WalletExecutionMarketGroup, any>;
+type AnyCol = ColumnDef<MarketsTableRowGroup, any>;
 
-const col = createColumnHelper<WalletExecutionMarketGroup>();
+export type MarketsTableMeta = {
+  nowMs?: number | null;
+  mounted?: boolean;
+};
+
+const col = createColumnHelper<MarketsTableRowGroup>();
 
 // Inner-table sub-header cells. Extracted to module-level consts so biome's
 // `useSortedClasses` lint doesn't reorder them — biome only sorts inside
@@ -155,6 +167,35 @@ function polymarketMarketUrl(
   return polymarketEventUrl(eventSlug);
 }
 
+function formatLiquidityCompact(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  if (value >= 1_000) return `$${(value / 1_000).toFixed(1)}k`;
+  return `$${Math.round(value)}`;
+}
+
+function stageBadgeSpec(
+  stage: MarketSlateRowStage | undefined,
+  status: WalletExecutionMarketGroup["status"]
+): {
+  label: string;
+  variant: "success-light" | "warning-light" | "secondary" | "outline";
+} {
+  switch (stage) {
+    case "quoting":
+      return { label: "Quoting", variant: "success-light" };
+    case "held":
+      return { label: "Held", variant: "success-light" };
+    case "prepared":
+      return { label: "Prepared", variant: "warning-light" };
+    case "eligible":
+      return { label: "Eligible", variant: "outline" };
+    default:
+      return status === "live"
+        ? { label: "Live", variant: "success-light" }
+        : { label: "Closed", variant: "secondary" };
+  }
+}
+
 export function makeColumns(): AnyCol[] {
   return [
     col.display({
@@ -163,30 +204,31 @@ export function makeColumns(): AnyCol[] {
       enableSorting: false,
       enableHiding: false,
       size: 32,
-      cell: ({ row }) => (
-        <button
-          type="button"
-          aria-label={row.getIsExpanded() ? "Collapse market" : "Expand market"}
-          onClick={(event) => {
-            event.stopPropagation();
-            row.toggleExpanded();
-          }}
-          className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-        >
-          {row.getIsExpanded() ? (
-            <ChevronDown className="size-4" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="size-4" aria-hidden="true" />
-          )}
-        </button>
-      ),
+      cell: ({ row }) =>
+        row.getCanExpand() ? (
+          <button
+            type="button"
+            aria-label={row.getIsExpanded() ? "Collapse market" : "Expand market"}
+            onClick={(event) => {
+              event.stopPropagation();
+              row.toggleExpanded();
+            }}
+            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted/40 hover:text-foreground"
+          >
+            {row.getIsExpanded() ? (
+              <ChevronDown className="size-4" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="size-4" aria-hidden="true" />
+            )}
+          </button>
+        ) : null,
       meta: {
         headerTitle: "",
         skeleton: <Skeleton className="size-4" />,
         // The reui DataGrid renders `meta.expandedContent` as a single colspan
         // cell when `row.getIsExpanded()`. Hosting it on this column keeps the
         // chevron + body co-located.
-        expandedContent: (group: WalletExecutionMarketGroup) => (
+        expandedContent: (group: MarketsTableRowGroup) => (
           <MarketGroupExpandedBody group={group} />
         ),
       },
@@ -196,7 +238,7 @@ export function makeColumns(): AnyCol[] {
       header: ({ column }) => (
         <DataGridColumnHeader column={column} title="Market" visibility />
       ),
-      minSize: 240,
+      minSize: 220,
       cell: ({ row }) => {
         const group = row.original;
         const label = groupLabel(group);
@@ -208,6 +250,25 @@ export function makeColumns(): AnyCol[] {
             group.eventSlug,
             group.lines[0]?.marketSlug ?? null
           );
+        const slate = group.slate;
+        const metaParts: string[] = [];
+        if (slate?.sport) {
+          metaParts.push(
+            slate.rank !== null ? `${slate.sport} · #${slate.rank}` : slate.sport
+          );
+        }
+        if (group.marketCount > 0) {
+          metaParts.push(
+            `${group.marketCount} line${group.marketCount === 1 ? "" : "s"}`
+          );
+        } else if (
+          slate &&
+          (slate.spreadCents !== null || slate.liquidityUsd !== null)
+        ) {
+          metaParts.push(
+            `${slate.spreadCents !== null ? `${slate.spreadCents.toFixed(1)}¢` : "—"} · ${formatLiquidityCompact(slate.liquidityUsd)}`
+          );
+        }
         return (
           <div className="flex flex-col gap-0.5">
             {href ? (
@@ -223,15 +284,89 @@ export function makeColumns(): AnyCol[] {
             ) : (
               <span className="font-medium text-sm">{label}</span>
             )}
-            <span className="text-muted-foreground text-xs">
-              {group.marketCount} line{group.marketCount === 1 ? "" : "s"}
-            </span>
+            {metaParts.length > 0 ? (
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                {metaParts.join(" · ")}
+              </span>
+            ) : null}
           </div>
         );
       },
       meta: {
         headerTitle: "Market",
         skeleton: <Skeleton className="h-3.5 w-40" />,
+      },
+    }),
+    col.accessor((row) => row.slate?.stage ?? row.status, {
+      id: "stage",
+      header: ({ column }) => (
+        <DataGridColumnHeader column={column} title="Stage" visibility />
+      ),
+      size: 95,
+      cell: ({ row }) => {
+        const spec = stageBadgeSpec(row.original.slate?.stage, row.original.status);
+        return (
+          <Badge variant={spec.variant} size="xs" className="font-mono">
+            {spec.label}
+          </Badge>
+        );
+      },
+      meta: {
+        headerTitle: "Stage",
+        skeleton: <Skeleton className="h-4 w-16" />,
+      },
+    }),
+    col.accessor(
+      (row) => {
+        if (!row.slate?.startsAt) return Number.POSITIVE_INFINITY;
+        const ms = Date.parse(row.slate.startsAt);
+        return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+      },
+      {
+        id: "starts",
+        header: ({ column }) => (
+          <DataGridColumnHeader column={column} title="Starts" visibility />
+        ),
+        size: 130,
+        cell: ({ row, table }) => {
+          const meta = table.options.meta as MarketsTableMeta | undefined;
+          return (
+            <span
+              className="whitespace-nowrap font-mono text-muted-foreground text-xs tabular-nums"
+              suppressHydrationWarning
+            >
+              {formatStartsLabel(
+                row.original.slate?.startsAt ?? null,
+                meta?.nowMs ?? null,
+                meta?.mounted ?? false
+              )}
+            </span>
+          );
+        },
+        meta: {
+          headerTitle: "Starts",
+          skeleton: <Skeleton className="h-3.5 w-20" />,
+        },
+      }
+    ),
+    col.accessor((row) => summarizeOurPosition(row)?.shares ?? -1, {
+      id: "position",
+      header: ({ column }) =>
+        rightHeader(
+          <DataGridColumnHeader column={column} title="Size · VWAP" visibility />
+        ),
+      size: 130,
+      cell: ({ row }) => {
+        const summary = summarizeOurPosition(row.original);
+        return (
+          <div className="whitespace-nowrap text-right font-mono text-xs tabular-nums">
+            {formatSharesVwap(summary)}
+          </div>
+        );
+      },
+      meta: {
+        headerTitle: "Size · VWAP",
+        skeleton: <Skeleton className="ms-auto h-3.5 w-20" />,
       },
     }),
     col.accessor((row) => row.ourEntryValueUsdc, {
@@ -388,7 +523,8 @@ function MarketGroupExpandedBody({
   group,
 }: {
   group: WalletExecutionMarketGroup;
-}): ReactElement {
+}): ReactElement | null {
+  if (group.lines.length === 0) return null;
   return (
     <div className="space-y-4 bg-muted/10 px-4 py-3">
       {group.lines.map((line) => (

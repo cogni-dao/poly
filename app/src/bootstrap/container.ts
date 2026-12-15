@@ -3223,6 +3223,12 @@ function createContainer(): Container {
 								),
 							logger: providerLog,
 							plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+							onSlate: (snapshot) =>
+								controlRuntime.reportSlate(
+									billingAccountId,
+									control.algorithmId,
+									snapshot,
+								),
 						});
 						const stopLane = async () => {
 							await laneHandle.stop();
