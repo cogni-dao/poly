@@ -83,4 +83,79 @@ describe("startRestingSweep singleton (bug.5057)", () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(slow.find.mock.calls.length).toBe(2);
 	});
+
+	it("silences walletless no_connection executor errors into one info log per boot and skips null order_id", async () => {
+		vi.useFakeTimers();
+		const rowNull = {
+			client_order_id: "c0",
+			order_id: null,
+			status: "pending",
+			billing_account_id: "207795de-891c-4791-9f8b-aa0f0bcc4911",
+			target_id: "t1",
+			market_id: "m1",
+			token_id: "tok",
+			created_at: new Date(0),
+			mode: "live" as const,
+			limit_price: null,
+		};
+		const rowWithOrder = {
+			...rowNull,
+			client_order_id: "c1",
+			order_id: "ord-1",
+		};
+		const find = vi
+			.fn()
+			.mockResolvedValueOnce([rowNull])
+			.mockResolvedValueOnce([rowWithOrder])
+			.mockResolvedValueOnce([rowWithOrder]);
+		const info = vi.fn();
+		const error = vi.fn();
+		const cancelOrderFor = vi.fn().mockRejectedValue(
+			Object.assign(new Error("no active wallet"), {
+				code: "not_authorized",
+				reason: "no_connection",
+			}),
+		);
+		stops.push(
+			startRestingSweep({
+				ledger: { findStaleOpen: find, markCanceled: vi.fn() } as never,
+				cancelOrderFor,
+				logger: {
+					debug: vi.fn(),
+					info,
+					warn: vi.fn(),
+					error,
+					child: function () {
+						return this;
+					},
+				} as never,
+				metrics: { incr: vi.fn(), observeDurationMs: vi.fn() } as never,
+				intervalMs: 1_000,
+				excludeCopyMirror: true,
+			}),
+		);
+		expect(find).toHaveBeenCalledWith({
+			max_age_minutes: 2,
+			excludeCopyMirror: true,
+		});
+		// Tick 1 only had null order_id -> zero executor resolution attempts
+		expect(cancelOrderFor).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1_000);
+		// Tick 2 hits no_connection -> logs once at info, zero error logs
+		expect(cancelOrderFor).toHaveBeenCalledTimes(1);
+		expect(error).not.toHaveBeenCalled();
+		expect(
+			info.mock.calls.filter(
+				([fields]) => fields?.event === "poly.mirror.sweep.unavailable",
+			),
+		).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1_000);
+		// Tick 3 skips duplicate info log in same boot
+		expect(
+			info.mock.calls.filter(
+				([fields]) => fields?.event === "poly.mirror.sweep.unavailable",
+			),
+		).toHaveLength(1);
+		expect(error).not.toHaveBeenCalled();
+	});
 });

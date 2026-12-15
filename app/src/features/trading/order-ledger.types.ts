@@ -815,7 +815,10 @@ export interface OrderLedger {
    * All rows across all tenants whose `created_at < now() - max_age_minutes`
    * AND `status IN ('pending','open','partial')`. Used by the TTL sweeper.
    */
-  findStaleOpen(args: { max_age_minutes: number }): Promise<OpenOrderRow[]>;
+  findStaleOpen(args: {
+    max_age_minutes: number;
+    excludeCopyMirror?: boolean;
+  }): Promise<OpenOrderRow[]>;
 
   /**
    * Append-only `poly_copy_trade_decisions` insert. Called for EVERY decide()

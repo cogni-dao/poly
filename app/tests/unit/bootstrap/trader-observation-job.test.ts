@@ -36,7 +36,7 @@ vi.mock("@/features/wallet-analysis/server/trader-observation-service", () => ({
 
 const tickMock = vi.mocked(runTraderObservationTick);
 
-const TICK_TIMEOUT_MS = 120_000;
+const TICK_TIMEOUT_MS = 90_000;
 const ABORT_SETTLE_GRACE_MS = 5_000;
 
 function tickResult(
@@ -161,12 +161,12 @@ describe("trader-observation job cancellation (task.5015)", () => {
         })
     );
 
-    const stop = startTraderObservationJob(makeDeps(logger, 30_000));
+    const stop = startTraderObservationJob(makeDeps(logger, 20_000));
     await vi.advanceTimersByTimeAsync(0);
     expect(tickMock).toHaveBeenCalledTimes(1);
 
-    // Three interval fires while the first tick is still in flight.
-    await vi.advanceTimersByTimeAsync(90_000);
+    // Three interval fires while the first tick is still in flight (< 90_000ms).
+    await vi.advanceTimersByTimeAsync(75_000);
     expect(tickMock).toHaveBeenCalledTimes(1);
     expect(
       logCalls(logger.warn, "tick_skipped_running").length
@@ -192,7 +192,7 @@ describe("trader-observation job cancellation (task.5015)", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(tickMock).toHaveBeenCalledTimes(1);
 
-    // First tick times out at 120s and settles via its abort listener; the
+    // First tick times out at 90s and settles via its abort listener; the
     // following interval fire must start a fresh tick (lock released).
     await vi.advanceTimersByTimeAsync(TICK_TIMEOUT_MS + 30_000);
     expect(tickMock.mock.calls.length).toBeGreaterThanOrEqual(2);

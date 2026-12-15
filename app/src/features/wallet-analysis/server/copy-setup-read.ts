@@ -61,7 +61,7 @@ import {
   type PolyAlgorithmImplementationRevision,
   type PolyWalletSafetyCaps,
 } from "@cogni/poly-node-contracts";
-import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
 import {
@@ -334,10 +334,16 @@ export async function getCopySetupForAccount(
   const multiTargetPositionGapUnsupported =
     budgetGroup.positionGapTargetCount > 1;
 
-  const budgetObservationRows =
-    targetsTruncated || multiTargetPositionGapUnsupported
-    ? []
-    : ((await tx
+  let budgetObservationRows: BudgetObservationRow[] = [];
+  if (
+    eligiblePositionGapTargets.length > 0 &&
+    !targetsTruncated &&
+    !multiTargetPositionGapUnsupported
+  ) {
+    await tx.execute(sql`SAVEPOINT copy_setup_budget_probe`);
+    try {
+      await tx.execute(sql.raw("SET LOCAL statement_timeout = 1500"));
+      budgetObservationRows = (await tx
         .select({
           intent: polyCopyTradeDecisions.intent,
           decidedAt: polyCopyTradeDecisions.decidedAt,
@@ -349,8 +355,19 @@ export async function getCopySetupForAccount(
             sql`${polyCopyTradeDecisions.intent}->>'effective_mirror_capital_budget_usdc' IS NOT NULL`
           )
         )
-        .orderBy(desc(polyCopyTradeDecisions.decidedAt))
-        .limit(1)) as unknown as BudgetObservationRow[]);
+        .orderBy(sql`${polyCopyTradeDecisions.decidedAt} DESC NULLS LAST`)
+        .limit(1)) as unknown as BudgetObservationRow[];
+      await tx.execute(sql`RELEASE SAVEPOINT copy_setup_budget_probe`);
+    } catch {
+      await tx.execute(sql`ROLLBACK TO SAVEPOINT copy_setup_budget_probe`);
+      await tx.execute(sql`RELEASE SAVEPOINT copy_setup_budget_probe`);
+      budgetObservationRows = [];
+    } finally {
+      await tx.execute(
+        sql.raw(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`)
+      );
+    }
+  }
   const budgetObservation = budgetObservationRows[0];
   const observedMirrorNav = budgetObservation
     ? finiteNonnegative(

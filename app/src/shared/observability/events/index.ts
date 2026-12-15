@@ -163,6 +163,7 @@ export const EVENT_NAMES = {
 	POLY_LEDGER_HOT_POOL_FALLBACK: "poly.ledger.hot_pool_fallback",
 	// Push-on-wake mirror dispatch (task.5017)
 	POLY_MIRROR_ASSIGNMENT_RETIRED: "poly.mirror.assignment_retired",
+	POLY_MIRROR_SWEEP_UNAVAILABLE: "poly.mirror.sweep.unavailable",
 	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",
 	// The target reconciler started a mirror poll for one target (story.5037): validators wait on this, not on a timer.
 	POLY_MIRROR_POLL_TARGET_STARTED: "poly.mirror.poll.target_started",

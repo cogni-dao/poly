@@ -1,0 +1,9 @@
+[
+  {
+    "name": "poly_copy_trade_decisions_account_mode_tape_idx",
+    "owner": "bug.5075",
+    "table": "poly_copy_trade_decisions",
+    "definition": "CREATE INDEX poly_copy_trade_decisions_account_mode_tape_idx ON public.poly_copy_trade_decisions USING btree (billing_account_id, mode, decided_at DESC, id DESC)",
+    "ddlHash": "bf0653932ae755da87bac264224dee4887cea9e2e03e6cef4e78bb59ba4ee556"
+  }
+]

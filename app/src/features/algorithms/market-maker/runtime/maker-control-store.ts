@@ -37,16 +37,23 @@ function controlTimestamp(value: string | Date): Date {
 }
 
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
-export function createMakerControlStore(db: Database) {
+export function createMakerControlStore(db: Database, readDb: Database = db) {
 	return {
 		async getControl(
 			billingAccountId: string,
 			environment: string,
 			algorithmId: string,
 		) {
-			const rows = await db.execute(
-				sql`select desired_enabled, revision from poly_algorithm_controls where billing_account_id = ${billingAccountId} and environment = ${environment} and algorithm_id = ${algorithmId}`,
-			);
+			const pending = readDb.$client`select desired_enabled, revision from poly_algorithm_controls where billing_account_id = ${billingAccountId} and environment = ${environment} and algorithm_id = ${algorithmId}`;
+			const timer = setTimeout(() => {
+				void Promise.resolve(pending.cancel()).catch(() => {});
+			}, 800);
+			let rows: Awaited<typeof pending>;
+			try {
+				rows = await pending;
+			} finally {
+				clearTimeout(timer);
+			}
 			const row = rows[0] as
 				| { desired_enabled: number; revision: number }
 				| undefined;
@@ -57,11 +64,11 @@ export function createMakerControlStore(db: Database) {
 		async listMakerControls(
 			environment: string,
 		): Promise<MakerControlRecord[]> {
-			const pending = db.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} order by updated_at desc limit 101`;
+			const pending = readDb.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} order by updated_at desc limit 101`;
 			// postgres.js 3.4.9 cancel removes a queued query or sends a native cancel request for an active one (src/index.js cancel).
 			const timer = setTimeout(() => {
 				void Promise.resolve(pending.cancel()).catch(() => {});
-			}, 2_500);
+			}, 800);
 			let rows: Awaited<typeof pending>;
 			try {
 				rows = await pending;
