@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { timedMarketMakerRiskExposure } from "@/bootstrap/market-maker-risk-timing";
-import { createMarketMakerRiskReader } from "@/features/copy-trade/market-maker-lane/risk";
+import { createMarketMakerRiskReader } from "@/features/algorithms/market-maker/runtime";
 import { timeDbOnPool } from "@/features/trading/ledger-timing";
 
 describe("maker risk ledger timing", () => {

@@ -37,6 +37,14 @@
  * @public
  */
 
+import type {
+	MarketExposureRow,
+	QuoteDecision,
+	QuoteDecisionInput,
+	QuoteFrameInput,
+} from "@/features/trading";
+// Direct module import: the pure overlay without the barrel's DB-backed ledger.
+import { withSessionFills } from "@/features/trading/quote-session";
 import {
 	ALGORITHM_DEFINITIONS,
 	evaluateAlgorithm,
@@ -56,14 +64,6 @@ import {
 	MARKET_MAKER_STALE_CHECK_VERSION,
 	staleOwnedBids,
 } from "../planner/stale-bids";
-import type {
-	MarketExposureRow,
-	QuoteDecision,
-	QuoteDecisionInput,
-	QuoteFrameInput,
-} from "@/features/trading";
-// Direct module import: the pure overlay without the barrel's DB-backed ledger.
-import { withSessionFills } from "@/features/trading/quote-session";
 
 /** The market facts the feed supplies, in the planner's own types. */
 export interface MarketMakerMarketFacts {

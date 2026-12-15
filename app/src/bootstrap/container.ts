@@ -12,7 +12,6 @@
  * @public
  */
 
-import { timedMarketMakerRiskExposure } from "@/bootstrap/market-maker-risk-timing";
 import { hostname } from "node:os";
 import type { ToolSourcePort } from "@cogni/ai-core";
 import type {
@@ -195,6 +194,7 @@ import {
 	startOrderReconciler,
 } from "@/bootstrap/jobs/order-reconciler.job";
 import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
+import { timedMarketMakerRiskExposure } from "@/bootstrap/market-maker-risk-timing";
 import {
 	createAdminCheckNodeAdminAuthority,
 	createApproversNodeAdminAuthority,
@@ -3085,7 +3085,10 @@ function createContainer(): Container {
 													billingAccountId,
 													implementationRevision: revision,
 													emit: (fields) =>
-														providerLog.info(fields, "maker risk ledger op timing"),
+														providerLog.info(
+															fields,
+															"maker risk ledger op timing",
+														),
 												},
 											),
 											readMarks: (conditionIds) =>

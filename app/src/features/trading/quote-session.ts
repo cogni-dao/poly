@@ -1335,10 +1335,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function tick(): Promise<void> {
 		if (ticking || stopping) return ticking ?? Promise.resolve();
 		const work = (async () => {
-			const [accountRead] = await Promise.all([
-				readAccount(),
-				requestResync(),
-			]);
+			const [accountRead] = await Promise.all([readAccount(), requestResync()]);
 			if (stopping) return;
 			if (accountRead && !admitted) {
 				admitted = true;

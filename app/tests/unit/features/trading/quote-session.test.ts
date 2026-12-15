@@ -2088,7 +2088,10 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		expect(h.inputs).toHaveLength(0);
 		expect(h.log).toEqual([]);
 		expect(h.lines).toContainEqual(
-			expect.objectContaining({ phase: "account_read_failed", admitted: false }),
+			expect.objectContaining({
+				phase: "account_read_failed",
+				admitted: false,
+			}),
 		);
 		// The next timer read lands: the session syncs, decides and places.
 		h.fireTimer();

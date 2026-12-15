@@ -16,29 +16,31 @@ import {
 	evaluateAlgorithm,
 } from "@/features/algorithms";
 import {
-	joinMarketMakerInput,
-	splitMarketMakerInput,
-} from "@/features/algorithms/market-maker";
-import {
 	DEFAULT_MARKET_MAKER_CONFIG,
+	joinMarketMakerInput,
 	MARKET_MAKER_VENUE_MIN_ORDER_USDC,
 	type MarketMakerConfig,
 	type MarketMakerInput,
 	type MarketMakerOwnOrder,
 	type MarketMakerPlan,
 	type MarketMakerTokenFacts,
+	splitMarketMakerInput,
+	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
 import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
-import { staleOwnedBids } from "@/features/algorithms/market-maker";
-import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime";
-import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
+import {
+	createMarketMakerRuntime,
+	MARKET_MAKER_PLANNER_DIGEST,
+} from "@/features/algorithms/market-maker/runtime";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
 const A = "1001";
 const B = "1002";
 const CONDITION = "0xc0ffee";
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
-const PLANNER_DIR = path.resolve("src/features/algorithms/market-maker/planner");
+const PLANNER_DIR = path.resolve(
+	"src/features/algorithms/market-maker/planner",
+);
 
 function token(
 	tokenId: string,

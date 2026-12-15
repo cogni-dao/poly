@@ -9,10 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import {
-	timedLedgerOp,
-	timeDbOnPool,
-} from "@/features/trading/ledger-timing";
+import { timeDbOnPool, timedLedgerOp } from "@/features/trading/ledger-timing";
 
 function fakeClock(start = 0) {
 	let now = start;
@@ -102,9 +99,7 @@ describe("ledger timing", () => {
 	});
 
 	it("records nothing outside an operation and never lets the line change the result", async () => {
-		await expect(
-			timeDbOnPool("app", async () => "row"),
-		).resolves.toBe("row");
+		await expect(timeDbOnPool("app", async () => "row")).resolves.toBe("row");
 		await expect(
 			timedLedgerOp(
 				"find_open_rows",
