@@ -97,6 +97,8 @@ function harness(options: {
 	decisionFailAt?: readonly number[];
 	/** The session's fixed execution mode (MODE_FIXED_PER_SESSION). */
 	executionMode?: "live" | "paper";
+	/** Optional cancel-ack ledger hook (PR #475). */
+	recordMakerCancelAck?: () => Promise<void>;
 	/** insertPending finds the slot of these token ids occupied. */
 	restingTokens?: ReadonlySet<string>;
 	/** FRAME_CANCELS per-frame planner. */
@@ -268,6 +270,9 @@ function harness(options: {
 			);
 			if (index >= 0) openRows.splice(index, 1);
 		},
+		...(options.recordMakerCancelAck
+			? { recordMakerCancelAck: options.recordMakerCancelAck }
+			: {}),
 	} as unknown as OrderLedger;
 	const venue = {
 		placeOrder: async (
@@ -2258,12 +2263,29 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 	});
 
 	it("LEDGER_TIMING: every ledger operation logs one ledger_timing line with its op and outcome", async () => {
+		let call = 0;
+		let acks = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [quote(A, 0.48)],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
 		const h = harness({
-			decide: () => decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			executionMode: "paper",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
 			refreshAccount: async () => {},
+			recordMakerCancelAck: async () => {
+				acks += 1;
+			},
 		});
 		await flush();
 		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(acks).toBe(1);
 		const ops = h.lines
 			.filter((line) => line.event === "poly.quote_session.ledger_timing")
 			.map((line) => `${line.op}:${line.outcome}`);
@@ -2273,6 +2295,8 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 				"find_open_rows:ok",
 				"insert_pending:ok",
 				"mark_order_id:ok",
+				"record_maker_cancel_ack:ok",
+				"mark_canceled:ok",
 			]),
 		);
 		for (const line of h.lines.filter(

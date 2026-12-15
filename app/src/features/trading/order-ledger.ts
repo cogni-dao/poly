@@ -27,11 +27,6 @@
 import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
 import {
-  type DbTimingMarks,
-  STATEMENT_EXEC_MS_SQL,
-  timeDbOnPool,
-} from "./ledger-timing";
-import {
   polyAlgorithmInputSnapshots,
   polyCopyTradeDecisions,
   polyCopyTradeFills,
@@ -57,6 +52,11 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import { diagnosticTokenId, summarizeOrderTokens } from "@/shared/util/order-token-diagnostics";
 import { assertCanonicalTokenId, isCanonicalTokenId } from "@/shared/util/token-identity";
 import { finalCancellationObservation, ledgerFinalCancellationUsdc } from "./ledger-lifecycle";
+import {
+  type DbTimingMarks,
+  STATEMENT_EXEC_MS_SQL,
+  timeDbOnPool,
+} from "./ledger-timing";
 
 import {
   type AlgorithmExposureRow,
@@ -1892,19 +1892,21 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
     async recordMakerCancelAck(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void> {
       const ack = { source: "venue_cancel_ack", billing_account_id: opts.billingAccountId, mode: opts.mode, order_id: opts.orderId, observed_at: opts.observedAt };
-      const rows = await deps.db.transaction(async (tx) => {
+      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
+      marks.held();
       await tx.execute(sql`set local statement_timeout = '500ms'`);
       return tx.update(polyCopyTradeFills).set({ attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb` }).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId), eq(polyCopyTradeFills.mode, opts.mode), eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID), eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId), eq(polyCopyTradeFills.orderId, opts.orderId)
       )).returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
-      });
+      }));
       if (rows.length !== 1) throw new Error("maker_cancel_ack_identity_mismatch");
     },
 
     // Visit exact venue IDs first; cursor carries the identity class across pages.
     async listMakerRecoveryPage(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]> {
       const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
-      const rows = await deps.db.transaction(async (tx) => {
+      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
+        marks.held();
         await tx.execute(sql`set local statement_timeout = '2500ms'`);
         return tx.select().from(polyCopyTradeFills).where(and(
         eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
@@ -1916,12 +1918,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           ? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
           : sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`] : []),
       )).orderBy(...(opts.proof ? [polyCopyTradeFills.clientOrderId] : [sql`(${polyCopyTradeFills.orderId} IS NULL)`, polyCopyTradeFills.clientOrderId])).limit(100);
-      });
+      }));
       return rows.map(mapLedgerRow);
     },
 
     async listUnresolvedMakerAccounts(): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>> {
-      const rows = await deps.db.transaction(async (tx) => {
+      const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
+        marks.held();
         await tx.execute(sql`set local statement_timeout = '2500ms'`);
         return tx
           .selectDistinct({
@@ -1938,7 +1941,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
             ),
           )
           .limit(100);
-      });
+      }));
       return rows.map((row) => ({
         billingAccountId: row.billingAccountId,
         mode: row.mode === "paper" ? "paper" : "live",

@@ -1942,12 +1942,13 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			getOrder,
 		}));
 		const setObservation = vi.fn();
+		const emit = vi.fn();
 		const runtime = startMakerControlRuntime({
 			environment: "production",
 			leaderEpoch: 1,
 			buildSha: "sha",
 			current: () => true,
-			emit: vi.fn(),
+			emit,
 			store: {
 				listMakerControls: vi.fn(async () => []),
 				setObservation,
@@ -1971,6 +1972,18 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			await vi.advanceTimersByTimeAsync(100);
 			expect(cancelOrderWithOutcome).toHaveBeenCalledWith("venue-1");
 			expect(setObservation).not.toHaveBeenCalled();
+			const ledgerOps = emit.mock.calls
+				.map(([fields]) => fields as Record<string, unknown>)
+				.filter((fields) => fields.event === "poly.quote_session.ledger_timing")
+				.map((fields) => `${fields.op}:${fields.outcome}`);
+			expect(ledgerOps).toEqual(
+				expect.arrayContaining([
+					"unresolved_maker_accounts:ok",
+					"maker_recovery_page:ok",
+					"record_maker_cancel_ack:ok",
+					"update_status:ok",
+				]),
+			);
 		} finally {
 			await runtime.stop();
 			vi.useRealTimers();

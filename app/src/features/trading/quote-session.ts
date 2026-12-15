@@ -466,7 +466,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	};
 	const ledger: Pick<
 		QuoteSessionDeps["ledger"],
-		"markOrderId" | "markError" | "markCanceled" | "updateStatus"
+		| "markOrderId"
+		| "markError"
+		| "markCanceled"
+		| "updateStatus"
+		| "recordMakerCancelAck"
 	> = {
 		markOrderId: (params) =>
 			ledgerOp("mark_order_id", () => deps.ledger.markOrderId(params)),
@@ -476,6 +480,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			ledgerOp("mark_canceled", () => deps.ledger.markCanceled(params)),
 		updateStatus: (params) =>
 			ledgerOp("update_status", () => deps.ledger.updateStatus(params)),
+		...(deps.ledger.recordMakerCancelAck
+			? {
+					recordMakerCancelAck: (opts) => {
+						const write = deps.ledger.recordMakerCancelAck;
+						if (!write) return Promise.resolve();
+						return ledgerOp("record_maker_cancel_ack", () => write(opts));
+					},
+				}
+			: {}),
 	};
 	/** MODE_FIXED_PER_SESSION: spread into every tenant ledger write. */
 	const modeOverride =
@@ -891,10 +904,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (
 			outcome.status === "canceled" &&
 			deps.executionMode &&
-			deps.ledger.recordMakerCancelAck
+			ledger.recordMakerCancelAck
 		) {
 			try {
-				await deps.ledger.recordMakerCancelAck({
+				await ledger.recordMakerCancelAck({
 					billingAccountId: deps.tenant.billing_account_id,
 					mode: deps.executionMode,
 					clientOrderId: target.clientOrderId,
