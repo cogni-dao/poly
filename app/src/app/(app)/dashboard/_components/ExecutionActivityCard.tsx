@@ -3,15 +3,13 @@
 
 /**
  * Module: `@app/(app)/dashboard/_components/ExecutionActivityCard`
- * Purpose: Unified Polymarket execution surface for the dashboard — two
- * sibling tabs (`Positions`, `Markets`), each with an internal Live/Closed
- * filter. Mirrors the structural symmetry between per-position and
- * per-market-group views.
+ * Purpose: Helps a human inspect Our markets (`Live` open market groups and `Closed`
+ *   closed positions) alongside raw `Positions` (`Live`/`Closed`).
  * Scope: Client component. Read-only. Live rows sourced from
  * live_positions; closed rows from closed_positions.
  * Invariants:
- *   - LIVE_POSITIONS_ONLY_IN_LIVE_FILTER: the Positions tab renders only
- *     live_positions rows when statusFilter==="live".
+ *   - LIVE_POSITIONS_ONLY_IN_LIVE_FILTER: the Positions and Our markets views
+ *     render live open data when statusFilter==="live".
  *   - CLOSE_BUTTON_ONLY_ON_LIVE_FILTER: closed filter is read-only
  *     (PositionsTable variant="history").
  *   - NO_STALE_OPEN_ROW_AFTER_CLOSE: recentlyClosedIds suppresses closed
@@ -21,8 +19,8 @@
  *   - MISSING_MODEL_IS_NOT_EMPTY: when the current-position read model is
  *     unavailable, the Live count and empty state render as unavailable rather
  *     than claiming there are zero open positions.
- *   - CLOSED_MARKETS_FROM_SAVED_ROWS (story.5031): the Markets tab's Closed view and the one |Δ|
- *     histogram above the tabs (visible in every view) read the saved market-delta rows through `poly.account.market-deltas.v1`
+ *   - OUR_MARKETS_CLOSED_FROM_POSITIONS (task.1791071090): Closed tab under
+ *     Our markets renders PositionsTable variant="history" without copy delta histograms.
  *     (every finished market of the interval, keyset-paged, sorted by |gap|). The 30-position
  *     preview of the snapshot decides nothing there. The Live view is unchanged and has no gap.
  *     The Positions tab has no per-position |Δ| histogram of its own: a per-position gap was client math on stale marks.
@@ -48,12 +46,10 @@ import {
   useState,
 } from "react";
 import {
-  ClosedMarkets,
   MarketsTable,
   type StatusFilter,
 } from "@/app/(app)/_components/markets-table";
 import { PositionsTable } from "@/app/(app)/_components/positions-table";
-import { MarketDeltaHistogram } from "./MarketDeltaHistogram";
 import {
   Card,
   CardContent,
@@ -89,7 +85,7 @@ const CLOSED_POSITION_UNAVAILABLE_CODES = new Set([
 
 export function ExecutionActivityCard(): ReactElement {
   const queryClient = useQueryClient();
-  const [view, setView] = useState<ExecutionView>("positions");
+  const [view, setView] = useState<ExecutionView>("markets");
   const [positionActionError, setPositionActionError] = useState<string | null>(
     null
   );
@@ -101,8 +97,22 @@ export function ExecutionActivityCard(): ReactElement {
   >(new Set());
 
   useEffect(() => {
-    if (window.location.hash === "#markets") setView("markets");
+    const param = new URLSearchParams(window.location.search).get("view");
+    if (param === "positions" || param === "markets") {
+      setView(param);
+      return;
+    }
+    if (window.location.hash === "#positions") setView("positions");
   }, []);
+
+  function handleViewChange(next: string) {
+    if (next !== "markets" && next !== "positions") return;
+    setView(next);
+    const url = new URL(window.location.href);
+    if (next === "markets") url.searchParams.delete("view");
+    else url.searchParams.set("view", next);
+    window.history.replaceState(null, "", url.toString());
+  }
 
   const positionAction = useMutation({
     mutationFn: async (args: {
@@ -213,33 +223,34 @@ export function ExecutionActivityCard(): ReactElement {
     [executionData?.closed_positions]
   );
 
+  const hasCopyOrigins = useMemo(
+    () =>
+      openPositions.some((p) => (p.copyOrigins?.length ?? 0) > 0) ||
+      closedPositions.some((p) => (p.copyOrigins?.length ?? 0) > 0),
+    [openPositions, closedPositions]
+  );
+
   return (
-    <div className="space-y-4">
-      {accessWarning ? null : (
-        <MarketDeltaHistogram interval={dashboard.interval} />
-      )}
     <Card id="markets">
       <CardHeader className="px-5 py-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <CardTitle className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
-              Execution
+              Our Markets &amp; Positions
             </CardTitle>
           </div>
 
           <ToggleGroup
             type="single"
             value={view}
-            onValueChange={(value) => {
-              if (value) setView(value as ExecutionView);
-            }}
+            onValueChange={handleViewChange}
             className="rounded-lg border"
           >
+            <ToggleGroupItem value="markets" className="px-3 text-xs">
+              Our markets
+            </ToggleGroupItem>
             <ToggleGroupItem value="positions" className="px-3 text-xs">
               Positions
-            </ToggleGroupItem>
-            <ToggleGroupItem value="markets" className="px-3 text-xs">
-              Markets
             </ToggleGroupItem>
           </ToggleGroup>
         </div>
@@ -252,8 +263,8 @@ export function ExecutionActivityCard(): ReactElement {
             role="status"
           >
             {accessWarning.code === "no_trading_wallet"
-              ? "Connect a trading wallet from Money to see execution activity."
-              : "Trading-wallet execution is unavailable on this deployment."}
+              ? "Connect a wallet on Money."
+              : "Execution unavailable here."}
           </p>
         ) : view === "positions" ? (
           <PositionsPanel
@@ -271,37 +282,57 @@ export function ExecutionActivityCard(): ReactElement {
             positionActionError={positionActionError}
             interval={dashboard.interval}
             onIntervalChange={dashboard.setInterval}
+            showCopyOrigin={hasCopyOrigins}
           />
         ) : (
           <MarketGroupsPanel
             groups={executionData?.market_groups ?? []}
+            closedPositions={closedPositions}
+            closedPositionCount={executionData?.closed_position_count}
             warnings={executionData?.warnings ?? []}
             isLoading={isExecutionLoading}
             isError={isExecutionError}
             interval={dashboard.interval}
             onIntervalChange={dashboard.setInterval}
+            onPositionAction={actionsAllowed ? handlePositionAction : undefined}
+            actionsAllowed={actionsAllowed}
+            pendingActionPositionId={pendingActionPositionId}
+            showCopyOrigin={hasCopyOrigins}
           />
         )}
       </CardContent>
     </Card>
-    </div>
   );
 }
 
 function MarketGroupsPanel({
   groups,
+  closedPositions,
+  closedPositionCount,
   warnings,
   isLoading,
   isError,
   interval,
   onIntervalChange,
+  onPositionAction,
+  actionsAllowed,
+  pendingActionPositionId,
+  showCopyOrigin,
 }: {
   groups: readonly WalletExecutionMarketGroup[];
+  closedPositions: readonly WalletPosition[];
+  closedPositionCount?: number | null | undefined;
   warnings: readonly { code: string; message: string }[];
   isLoading: boolean;
   isError: boolean;
   interval: PolyWalletOverviewInterval;
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
+  onPositionAction?:
+    | ((position: WalletPosition, action: "close" | "redeem") => void)
+    | undefined;
+  actionsAllowed: boolean;
+  pendingActionPositionId: string | null;
+  showCopyOrigin: boolean;
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("live");
 
@@ -316,13 +347,13 @@ function MarketGroupsPanel({
   const exposureUnavailable = warnings.some(
     (warning) => warning.code === "market_exposure_unavailable"
   );
+  const closedInventoryUnavailable = warnings.some((warning) =>
+    CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code)
+  );
   const liveCount = groups.filter((group) => group.status === "live").length;
   return (
     <div className="space-y-3 px-5 pb-4">
       <div className="space-y-2">
-        <h3 className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
-          Markets
-        </h3>
         <ToggleGroup
           type="single"
           size="sm"
@@ -336,11 +367,16 @@ function MarketGroupsPanel({
           <ToggleGroupItem value="live" className="gap-1.5">
             <span className="text-xs">Live</span>
             <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              ({liveCount})
+              ({exposureUnavailable ? "—" : liveCount})
             </span>
           </ToggleGroupItem>
-          <ToggleGroupItem value="closed" className="text-xs">
-            Closed
+          <ToggleGroupItem value="closed" className="gap-1.5">
+            <span className="text-xs">Closed</span>
+            <span className="font-mono text-muted-foreground text-xs tabular-nums">
+              ({closedInventoryUnavailable
+                ? "—"
+                : (closedPositionCount ?? closedPositions.length)})
+            </span>
           </ToggleGroupItem>
         </ToggleGroup>
         {statusFilter === "closed" ? (
@@ -349,17 +385,34 @@ function MarketGroupsPanel({
               interval={interval}
               onIntervalChange={onIntervalChange}
             />
-            <ClosedMarkets interval={interval} />
+            <PositionsTable
+              positions={closedPositions}
+              isLoading={isLoading}
+              variant="history"
+              onPositionAction={onPositionAction}
+              allowedActions={actionsAllowed ? ["redeem"] : []}
+              pendingActionPositionId={pendingActionPositionId}
+              showCopyOrigin={showCopyOrigin}
+              emptyMessage={
+                closedInventoryUnavailable
+                  ? "Closed market history unavailable."
+                  : "No closed markets in this window."
+              }
+            />
           </>
         ) : exposureUnavailable ? (
           <p
             className="py-6 text-center text-muted-foreground text-sm"
             role="status"
           >
-            Market exposure temporarily unavailable.
+            Live markets temporarily unavailable.
           </p>
         ) : (
-          <MarketsTable groups={groups} isLoading={isLoading} />
+          <MarketsTable
+            groups={groups}
+            isLoading={isLoading}
+            showCopyColumns={false}
+          />
         )}
       </div>
     </div>
@@ -381,6 +434,7 @@ function PositionsPanel({
   positionActionError,
   interval,
   onIntervalChange,
+  showCopyOrigin,
 }: {
   openPositions: readonly WalletPosition[];
   livePositionCount?: number | null | undefined;
@@ -398,6 +452,7 @@ function PositionsPanel({
   positionActionError: string | null;
   interval: PolyWalletOverviewInterval;
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
+  showCopyOrigin: boolean;
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("live");
 
@@ -488,6 +543,7 @@ function PositionsPanel({
                 : []
             }
             pendingActionPositionId={pendingActionPositionId}
+            showCopyOrigin={showCopyOrigin}
           />
         ) : (
           <PositionsTable
@@ -497,6 +553,7 @@ function PositionsPanel({
             onPositionAction={onPositionAction}
             allowedActions={actionsAllowed ? ["redeem"] : []}
             pendingActionPositionId={pendingActionPositionId}
+            showCopyOrigin={showCopyOrigin}
             emptyMessage={
               closedInventoryUnavailable
                 ? "Closed position history unavailable."

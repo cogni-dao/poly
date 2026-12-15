@@ -45,15 +45,18 @@ describe("Poly product wiring", () => {
 	it("keeps trading controls rendered on the dashboard", () => {
 		const dashboard = readRepoFile("app/src/app/(app)/dashboard/view.tsx");
 
+		expect(dashboard).toContain("<AlgorithmControlsPanel");
 		for (const component of [
-			"CopyTargetControlPanel",
 			"TradingWalletCard",
 			"OperatorWalletChartsRow",
 			"ExecutionActivityCard",
-			"MirrorAttemptsCard",
+			"MakerActivityCard",
 		]) {
 			expect(dashboard).toContain(`<${component} />`);
 		}
+		// Copy-target clutter and copy-delta histograms stay purged from /dashboard.
+		expect(dashboard).not.toContain("CopyTargetControlPanel");
+		expect(dashboard).not.toContain("MirrorAttemptsCard");
 	});
 
 	it("keeps Poly identity and research reachable", () => {
@@ -101,9 +104,7 @@ describe("Poly product wiring", () => {
 
 	it("keeps every homepage auth transition on the Poly dashboard", () => {
 		const publicPage = readRepoFile("app/src/app/(public)/page.tsx");
-		const authRedirect = readRepoFile(
-			"app/src/app/(public)/AuthRedirect.tsx",
-		);
+		const authRedirect = readRepoFile("app/src/app/(public)/AuthRedirect.tsx");
 
 		expect(publicPage).toContain('redirect("/dashboard")');
 		expect(authRedirect).toContain('window.location.replace("/dashboard")');

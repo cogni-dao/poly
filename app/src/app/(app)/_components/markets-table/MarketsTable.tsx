@@ -52,27 +52,31 @@ export type StatusFilter = "live" | "closed";
 export type MarketsTableProps = {
   groups?: readonly WalletExecutionMarketGroup[] | undefined;
   isLoading?: boolean | undefined;
+  showCopyColumns?: boolean | undefined;
 };
 
-const DEFAULT_VISIBILITY: VisibilityState = {
-  expand: true,
-  market: true,
-  ourEntry: true,
-  ourValue: true,
-  targetEntry: true,
-  targetValue: true,
-  // Status owned by the toolbar segmented control; redundant in every row.
-  // Still toggleable via column-visibility menu.
-  status: false,
-  pnl: true,
-  hedges: true,
-};
+function defaultVisibility(showCopyColumns: boolean): VisibilityState {
+  return {
+    expand: true,
+    market: true,
+    ourEntry: true,
+    ourValue: true,
+    targetEntry: showCopyColumns,
+    targetValue: showCopyColumns,
+    // Status owned by the toolbar segmented control; redundant in every row.
+    // Still toggleable via column-visibility menu.
+    status: false,
+    pnl: true,
+    hedges: showCopyColumns,
+  };
+}
 const PAGE_SIZE = 25;
 const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
 
 export function MarketsTable({
   groups,
   isLoading = false,
+  showCopyColumns = true,
 }: MarketsTableProps): ReactElement {
   const data = useMemo(
     () => (groups ? groups.filter((g) => g.status === "live") : []),
@@ -82,7 +86,16 @@ export function MarketsTable({
   const columns = useMemo(() => makeColumns(), []);
 
   const [columnVisibility, setColumnVisibility] =
-    useState<VisibilityState>(DEFAULT_VISIBILITY);
+    useState<VisibilityState>(() => defaultVisibility(showCopyColumns));
+
+  useEffect(() => {
+    setColumnVisibility((prev) => ({
+      ...prev,
+      targetEntry: showCopyColumns,
+      targetValue: showCopyColumns,
+      hedges: showCopyColumns,
+    }));
+  }, [showCopyColumns]);
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
     pageSize: PAGE_SIZE,

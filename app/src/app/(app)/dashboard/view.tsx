@@ -3,16 +3,15 @@
 
 /**
  * Module: `@app/(app)/dashboard/view`
- * Purpose: Unified operations dashboard — runs table (deduplicated by thread), active work items, and activity charts.
+ * Purpose: Helps a human monitor active algorithms, execution markets, maker activity, work items, and runs.
  * Scope: Client-side view managing data fetching via React Query. Does not implement business logic.
  * Invariants:
- *   - Polls runs at 5s, work items at 30s, activity at 30s
+ *   - Polls runs at 5s and work items at 30s
  *   - BOUNDED_BOARD_READS: Active Work is the package's `useOpenWork` — one `/api/v1/work/summaries` request for at most 5 active-status summaries, rank-sorted; full detail is fetched only for the item a person opens (task.0056)
  *   - Runs deduplicated by stateKey (one row per conversation thread)
- *   - "System Runs" tab shows system-scoped runs and activity
- *   - Activity charts scope matches active tab (user or system)
+ *   - "System Runs" toggle scopes Recent Runs to system-scoped runs
  * Side-effects: IO (via React Query)
- * Links: [fetchRuns](./_api/fetchRuns.ts), [fetchActivity](../activity/_api/fetchActivity.ts), [ActivityChart](../../../components/kit/data-display/ActivityChart.tsx)
+ * Links: [fetchRuns](./_api/fetchRuns.ts), [AlgorithmControlsPanel](./_components/AlgorithmControlsPanel.tsx), [MakerActivityCard](./_components/MakerActivityCard.tsx)
  * @public
  */
 
@@ -20,7 +19,6 @@
 
 import { useOpenWork } from "@cogni/knowledge-base-ui";
 import { GoalsProvider } from "@cogni/knowledge-base-ui/goals";
-import type { ActivityGroupBy, TimeRange } from "@cogni/node-contracts";
 import type { WorkSummaryPage } from "@cogni/work-items";
 import {
   useIsFetching,
@@ -45,28 +43,20 @@ import {
   TableHead,
   TableHeader,
   TableRow,
-  TimeRangeSelector,
   ToggleGroup,
   ToggleGroupItem,
 } from "@/components";
-import { ActivityChart } from "@/components/kit/data-display/ActivityChart";
-import {
-  buildAggregateChartData,
-  buildGroupedChartData,
-} from "@/components/kit/data-display/activity-chart-utils";
 import type { RunCardData } from "@/components/kit/data-display/RunCard";
 import { cn } from "@/shared/util/cn";
 import { NODE_GOALS_HOST } from "../_components/goals-host";
-import { fetchActivity } from "../activity/_api/fetchActivity";
 import { workItemClient } from "../work/_api/fetchWorkItems";
 import { WorkItemDetail } from "../work/_components/WorkItemDetail";
 import { StatusPill, TypeIcon } from "../work/_components/work-item-icons";
 import { postPolymarketRefresh } from "./_api/fetchPolymarketRefresh";
 import { fetchRuns } from "./_api/fetchRuns";
-import { CopyTargetControlPanel } from "./_components/CopyTargetControlPanel";
+import { AlgorithmControlsPanel } from "./_components/AlgorithmControlsPanel";
 import { ExecutionActivityCard } from "./_components/ExecutionActivityCard";
-import { MakerControlPanel } from "./_components/MakerControlPanel";
-import { MirrorAttemptsCard } from "./_components/MirrorAttemptsCard";
+import { MakerActivityCard } from "./_components/MakerActivityCard";
 import { OperatorWalletChartsRow } from "./_components/OperatorWalletChartsRow";
 import { TradingWalletCard } from "./_components/TradingWalletCard";
 import {
@@ -199,10 +189,6 @@ async function fetchOpenWorkPage(
 export function DashboardView({ principalId }: { principalId: string }): ReactElement {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("user");
-  const [activityRange, setActivityRange] = useState<TimeRange>("1d");
-  const [activityGroupBy, setActivityGroupBy] = useState<
-    ActivityGroupBy | undefined
-  >("model");
   const [selectedWorkItemId, setSelectedWorkItemId] = useState<string | null>(
     null
   );
@@ -234,19 +220,6 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
     staleTime: 30_000,
   });
 
-  const { data: activityData, isLoading: activityLoading } = useQuery({
-    queryKey: ["dashboard-activity", activityRange, activityGroupBy, tab],
-    queryFn: () =>
-      fetchActivity({
-        range: activityRange,
-        ...(tab === "system" && { scope: "system" as const }),
-        ...(activityGroupBy && { groupBy: activityGroupBy }),
-      }),
-    staleTime: 30_000,
-    gcTime: 5 * 60_000,
-    retry: 2,
-  });
-
   const polymarketFetches =
     useIsFetching({ queryKey: [WALLET_DASHBOARD_QUERY_KEY] }) +
     useIsFetching({ queryKey: ["poly-wallet-status"] });
@@ -263,47 +236,6 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
   const runs = runsData?.runs ? sortRuns(runsData.runs) : [];
   const agents = dedupeByThread(runs);
   const activeCount = runs.filter((r) => r.status === "running").length;
-
-
-  // Activity chart data
-  const hasActivity = activityData && !activityLoading;
-  const groupedSeries =
-    hasActivity && activityData.groupedSeries?.length
-      ? activityData.groupedSeries
-      : null;
-
-  const spend = hasActivity
-    ? groupedSeries
-      ? buildGroupedChartData(groupedSeries, "spend")
-      : buildAggregateChartData(
-          activityData.chartSeries,
-          "spend",
-          "Spend ($)",
-          "hsl(var(--chart-1))"
-        )
-    : null;
-
-  const tokens = hasActivity
-    ? groupedSeries
-      ? buildGroupedChartData(groupedSeries, "tokens")
-      : buildAggregateChartData(
-          activityData.chartSeries,
-          "tokens",
-          "Tokens",
-          "hsl(var(--chart-2))"
-        )
-    : null;
-
-  const requests = hasActivity
-    ? groupedSeries
-      ? buildGroupedChartData(groupedSeries, "requests")
-      : buildAggregateChartData(
-          activityData.chartSeries,
-          "requests",
-          "Requests",
-          "hsl(var(--chart-3))"
-        )
-    : null;
 
   return (
     <div className="flex flex-col gap-6 p-5 md:p-6">
@@ -325,7 +257,6 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
             type="button"
             variant="ghost"
             size="sm"
-            icon
             aria-label="Refresh Polymarket data"
             title="Refresh Polymarket data"
             onClick={() => refreshPolymarket.mutate()}
@@ -336,42 +267,41 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
               className={cn("size-4", isRefreshingPolymarket && "animate-spin")}
             />
           </Button>
-          <ToggleGroup
-            type="single"
-            value={tab}
-            onValueChange={(v) => {
-              if (v) setTab(v as Tab);
-            }}
-            className="rounded-lg border"
-          >
-            <ToggleGroupItem value="user" className="px-3 text-xs">
-              My Runs
-            </ToggleGroupItem>
-            <ToggleGroupItem value="system" className="px-3 text-xs">
-              System Runs
-            </ToggleGroupItem>
-          </ToggleGroup>
         </div>
       </div>
 
-      {/* Polymarket primary section (top of fold) */}
-      <MakerControlPanel principalId={principalId} />
-      <CopyTargetControlPanel />
+      {/* Independent algorithm controls + live markets, positions, and maker activity */}
+      <AlgorithmControlsPanel principalId={principalId} />
       <WalletDashboardProvider>
         <TradingWalletCard />
-        <OperatorWalletChartsRow />
         <ExecutionActivityCard />
+        <OperatorWalletChartsRow />
       </WalletDashboardProvider>
-      <MirrorAttemptsCard />
+      <MakerActivityCard />
 
-      {/* Two-column section: Agents + Work (demoted below the Polymarket cards) */}
+      {/* Two-column section: Agents + Work (demoted below the trading cards) */}
       <div className="grid gap-6 lg:grid-cols-2">
         {/* Left — Agents */}
         <Card>
-          <CardHeader className="px-5 py-3">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 px-5 py-3">
             <CardTitle className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
               {tab === "system" ? "System Runs" : "Recent Runs"}
             </CardTitle>
+            <ToggleGroup
+              type="single"
+              value={tab}
+              onValueChange={(v) => {
+                if (v) setTab(v as Tab);
+              }}
+              className="rounded-lg border"
+            >
+              <ToggleGroupItem value="user" className="px-2.5 text-xs">
+                My Runs
+              </ToggleGroupItem>
+              <ToggleGroupItem value="system" className="px-2.5 text-xs">
+                System Runs
+              </ToggleGroupItem>
+            </ToggleGroup>
           </CardHeader>
           <CardContent className="p-0">
             {runsLoading ? (
@@ -497,69 +427,6 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
             )}
           </CardContent>
         </Card>
-      </div>
-
-      {/* Activity Section */}
-      <div className="flex flex-col gap-4">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <h2 className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
-            Activity
-          </h2>
-          <div className="flex items-center gap-3">
-            <ToggleGroup
-              type="single"
-              value={activityGroupBy ?? ""}
-              onValueChange={(v) =>
-                setActivityGroupBy((v as ActivityGroupBy) || undefined)
-              }
-              className="rounded-lg border"
-            >
-              <ToggleGroupItem value="model" className="px-3 text-xs">
-                By Model
-              </ToggleGroupItem>
-              <ToggleGroupItem value="graphId" className="px-3 text-xs">
-                By Agent
-              </ToggleGroupItem>
-            </ToggleGroup>
-            <TimeRangeSelector
-              value={activityRange}
-              onValueChange={setActivityRange}
-              className="w-40 rounded-lg"
-            />
-          </div>
-        </div>
-
-        {activityLoading ? (
-          <div className="grid animate-pulse gap-4 md:grid-cols-3">
-            <div className="h-48 rounded-lg bg-muted" />
-            <div className="h-48 rounded-lg bg-muted" />
-            <div className="h-48 rounded-lg bg-muted" />
-          </div>
-        ) : spend && tokens && requests && activityData ? (
-          <div className="grid gap-4 md:grid-cols-3">
-            <ActivityChart
-              title="Spend"
-              description={`$${activityData.totals.spend.total}`}
-              data={spend.data}
-              config={spend.config}
-              effectiveStep={activityData.effectiveStep}
-            />
-            <ActivityChart
-              title="Tokens"
-              description={activityData.totals.tokens.total.toLocaleString()}
-              data={tokens.data}
-              config={tokens.config}
-              effectiveStep={activityData.effectiveStep}
-            />
-            <ActivityChart
-              title="Requests"
-              description={activityData.totals.requests.total.toLocaleString()}
-              data={requests.data}
-              config={requests.config}
-              effectiveStep={activityData.effectiveStep}
-            />
-          </div>
-        ) : null}
       </div>
 
       {/* The detail's Moves block links goals and metrics with the node's client-navigation Link. */}

@@ -530,6 +530,13 @@ export const polyCopyTradeFills = pgTable(
       table.targetId.desc(),
       table.fillId.desc()
     ),
+    // task.1791071090 — open-order count + locked USDC aggregate in readOrderSummary
+    // seeks only open/pending/partial rows instead of settled ledger history.
+    index("poly_copy_trade_fills_account_open_orders_idx")
+      .on(table.billingAccountId)
+      .where(
+        sql`${table.status} IN ('pending', 'open', 'partial') AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved', 'open', 'closing'))`
+      ),
     // fill_id format is owned by per-source helpers in @cogni/poly-market-provider.
     // Dedupe is enforced by the partial unique index on (target_id, fill_id).
     check(
@@ -673,6 +680,16 @@ export const polyCopyTradeDecisions = pgTable(
       table.decidedAt.desc().nullsFirst(),
       table.id.desc().nullsFirst()
     ),
+    // task.1791071090 — algorithm-filtered recent attempts seek (e.g. Maker
+    // Activity filtering poly.market-maker.two-sided on heavy copy accounts).
+    index("poly_copy_trade_decisions_account_algorithm_tape_idx")
+      .on(
+        table.billingAccountId,
+        table.algorithmId,
+        table.decidedAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst()
+      )
+      .where(sql`${table.algorithmId} IS NOT NULL`),
     check(
       "poly_copy_trade_decisions_outcome_check",
       sql`${table.outcome} IN ('placed','skipped','error')`

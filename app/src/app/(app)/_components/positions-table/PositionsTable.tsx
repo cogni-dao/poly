@@ -67,33 +67,10 @@ export type PositionsTableProps = {
   pendingActionPositionId?: string | null;
   /** Restricts the wired handler to the operational actions valid in this view. */
   allowedActions?: readonly PositionAction[];
+  /** Hide the Copy origin column when rendering pure independent-algorithm positions. */
+  showCopyOrigin?: boolean;
 };
 
-const DEFAULT_VISIBILITY: VisibilityState = {
-  market: true,
-  bet: true,
-  endsAt: true,
-  heldMinutes: true,
-  trace: true,
-  copyOrigin: true,
-  currentValue: true,
-  pnlUsd: true,
-  pnlPct: true,
-  action: true,
-};
-
-const HISTORY_VISIBILITY: VisibilityState = {
-  market: true,
-  bet: true,
-  endsAt: true,
-  heldMinutes: true,
-  trace: true,
-  copyOrigin: true,
-  closedAt: true,
-  pnlUsd: true,
-  pnlPct: true,
-  action: true,
-};
 const PAGE_SIZE = 25;
 const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
 
@@ -105,6 +82,7 @@ export function PositionsTable({
   onPositionAction,
   pendingActionPositionId = null,
   allowedActions,
+  showCopyOrigin = true,
 }: PositionsTableProps): ReactElement {
   const data = useMemo(
     () => (positions ? Array.from(positions) : []),
@@ -122,8 +100,35 @@ export function PositionsTable({
     [variant, onPositionAction, pendingActionPositionId, allowedActions]
   );
 
-  const variantVisibility =
-    variant === "history" ? HISTORY_VISIBILITY : DEFAULT_VISIBILITY;
+  const variantVisibility = useMemo<VisibilityState>(
+    () =>
+      variant === "history"
+        ? {
+            market: true,
+            bet: true,
+            endsAt: true,
+            heldMinutes: true,
+            trace: true,
+            copyOrigin: showCopyOrigin,
+            closedAt: true,
+            pnlUsd: true,
+            pnlPct: true,
+            action: true,
+          }
+        : {
+            market: true,
+            bet: true,
+            endsAt: true,
+            heldMinutes: true,
+            trace: true,
+            copyOrigin: showCopyOrigin,
+            currentValue: true,
+            pnlUsd: true,
+            pnlPct: true,
+            action: true,
+          },
+    [variant, showCopyOrigin]
+  );
 
   // Variant determines which columns are visible by default; user toggles in
   // the column-header dropdown override that. Reset to variant defaults when

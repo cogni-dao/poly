@@ -834,6 +834,13 @@
       "when": 1797307007195,
       "tag": "0119_copy_trade_decisions_account_mode_tape",
       "breakpoints": true
+    },
+    {
+      "idx": 120,
+      "version": "7",
+      "when": 1797311455406,
+      "tag": "0120_dashboard_algo_read_indexes",
+      "breakpoints": true
     }
   ]
 }
