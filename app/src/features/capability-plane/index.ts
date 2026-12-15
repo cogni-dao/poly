@@ -15,6 +15,10 @@
  */
 
 export {
+	algorithmNetPnlAccountReadHandler,
+	algorithmNetPnlExtra,
+} from "./algorithm-net-pnl-handler";
+export {
 	algorithmImplementationRevision,
 	classifyRecentAttemptsError,
 	copySetupAccountReadHandler,
@@ -31,10 +35,6 @@ export {
 	resolveCopyTargetCreateAccount,
 	resolveCopyTargetForPrincipal,
 } from "./copy-setup-apply-handler";
-export {
-	algorithmNetPnlAccountReadHandler,
-	algorithmNetPnlExtra,
-} from "./algorithm-net-pnl-handler";
 export {
 	type AccountReadDiscoveryAction,
 	type AccountWriteDiscoveryAction,

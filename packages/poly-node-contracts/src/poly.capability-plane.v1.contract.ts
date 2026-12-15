@@ -28,14 +28,13 @@
  */
 
 import { z } from "zod";
-
+import { polyAccountAlgorithmNetPnlOperation } from "./poly.account.algorithm-net-pnl.v1.contract";
 import {
 	PolyAccountCopySetupOwnerQuerySchema,
 	PolyAccountRecentAttemptsOwnerQuerySchema,
 	polyAccountCopySetupOperation,
 	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
-import { polyAccountAlgorithmNetPnlOperation } from "./poly.account.algorithm-net-pnl.v1.contract";
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
 import {
 	PolyAccountMarketDeltasOwnerQuerySchema,
@@ -438,14 +437,14 @@ export const polyAccountReadMakerLedgerSnapshotOperation =
  * `node-ai`.
  */
 export const polyAccountReadAlgorithmNetPnlOperation =
-  defineAccountReadOperation({
-    ...polyAccountAlgorithmNetPnlOperation,
-    requiredScope: ACCOUNT_READ_SCOPE,
-    method: "GET",
-    path: "/api/v1/poly/account/algorithm-net-pnl",
-    readOnly: true,
-    accountFrom: "input",
-  });
+	defineAccountReadOperation({
+		...polyAccountAlgorithmNetPnlOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/algorithm-net-pnl",
+		readOnly: true,
+		accountFrom: "input",
+	});
 
 /**
  * The account-read catalog. Discovery, handler binding, and terminal-event
