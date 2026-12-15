@@ -11,12 +11,12 @@
  * Invariants:
  *   - STALE_IS_FAIR_WITHIN_OFFSET — a bid is stale when fair has moved within
  *     the leg's offset of it or through it: the bid the current book prices
- *     for that leg (rules 1–2, `legBidTicks`, the rule that placed it) is now
+ *     for that leg (rules 1–2 + skew/cap/clamp, `pricePairBids`, the rule that placed it) is now
  *     below the owned bid, or the leg's best ask is at or under it. For leg A
  *     this is rule 6 as written (fair minus bid under one tick); leg B's
  *     offset is the pair rule's. A rise in price never makes a bid stale.
  *   - SAME_RULE_NO_CHURN — a bid the planner just placed on this book is never
- *     stale: both read `legBidTicks`.
+ *     stale: both read `pricePairBids`.
  *   - UNKNOWN_IS_NOT_STALE — a missing, stale (over 5 s), one-sided, crossed
  *     or off-grid book, unknown tick, or both spreads too wide names nothing;
  *     the queued evaluation then blocks or refuses and withdraws every owned
