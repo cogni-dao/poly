@@ -36,9 +36,9 @@ const CONDUCTOR_SETUP = path.join(
 	REPO_ROOT,
 	"scripts/conductor-worktree-setup.sh",
 );
-// A complete bundle as the hub serves it: the contract and its status-contract.
+// Acquisition requires a complete behavioral contract, not a reporting format.
 const LIVE =
-	"live cognition\n<agent-contract>\n<status-contract>\n</status-contract>\n</agent-contract>";
+	"live cognition\n<agent-contract>\nApply governing knowledge and act within authority.\n</agent-contract>";
 const CACHE_PATH = ".cogni/.cognition-cache.md";
 const fixtures: string[] = [];
 
@@ -167,9 +167,14 @@ describe("session cognition hook", () => {
 	it("never copies cognition between checkouts (story.0001)", () => {
 		// Each session fetches its own bundle; a copy from the clone root would hand
 		// a new worktree cognition another session acquired.
-		const settings = readFileSync(path.join(REPO_ROOT, ".conductor/settings.toml"), "utf8");
+		const settings = readFileSync(
+			path.join(REPO_ROOT, ".conductor/settings.toml"),
+			"utf8",
+		);
 		expect(settings).not.toContain("file_include_globs");
-		expect(settings).toContain('setup = "bash scripts/conductor-worktree-setup.sh"');
+		expect(settings).toContain(
+			'setup = "bash scripts/conductor-worktree-setup.sh"',
+		);
 		for (const legacy of [".worktreeinclude", "conductor.json"])
 			expect(() => readFileSync(path.join(REPO_ROOT, legacy))).toThrow();
 		const loader = readFileSync(LOADER, "utf8");
@@ -181,7 +186,8 @@ describe("session cognition hook", () => {
 		const root = fixture();
 		const repo = path.join(root, "repo");
 		mkdirSync(path.join(repo, ".cogni"), { recursive: true });
-		const previous = "# old\n<agent-contract>\n<status-contract>\n</status-contract>\n</agent-contract>";
+		const previous =
+			"# old\n<agent-contract>\n<status-contract>\n</status-contract>\n</agent-contract>";
 		writeFileSync(path.join(repo, CACHE_PATH), `${previous}\n`);
 		const bin = path.join(root, "bin");
 		mkdirSync(bin);
@@ -193,16 +199,104 @@ describe("session cognition hook", () => {
 			COGNI_NODE_API_KEY: "test-key",
 			PATH: `${bin}:${process.env.PATH ?? ""}`,
 		};
-		writeFileSync(curl, "#!/bin/sh\nprintf '%s\\n' '{\"markdown\":\"map only\"}'\n");
+		writeFileSync(
+			curl,
+			"#!/bin/sh\nprintf '%s\\n' '{\"markdown\":\"map only\"}'\n",
+		);
 		chmodSync(curl, 0o755);
 		expect(() =>
-			execFileSync("bash", [LOADER, "--refresh"], { cwd: repo, env, stdio: "ignore" }),
+			execFileSync("bash", [LOADER, "--refresh"], {
+				cwd: repo,
+				env,
+				stdio: "ignore",
+			}),
 		).toThrow();
-		expect(readFileSync(path.join(repo, CACHE_PATH), "utf8")).toBe(`${previous}\n`);
-		writeFileSync(curl, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`);
-		execFileSync("bash", [LOADER, "--refresh"], { cwd: repo, env, stdio: "ignore" });
+		expect(readFileSync(path.join(repo, CACHE_PATH), "utf8")).toBe(
+			`${previous}\n`,
+		);
+		writeFileSync(
+			curl,
+			`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`,
+		);
+		execFileSync("bash", [LOADER, "--refresh"], {
+			cwd: repo,
+			env,
+			stdio: "ignore",
+		});
 		expect(readFileSync(path.join(repo, CACHE_PATH), "utf8")).toBe(`${LIVE}\n`);
 	});
+
+	it.each(["project", "installed"])(
+		"%s presenter accepts reporting-independent contracts and rejects truncated refreshes",
+		(presenter) => {
+			const root = fixture();
+			const repo = path.join(root, "repo");
+			mkdirSync(path.join(repo, ".cogni"), { recursive: true });
+			writeFileSync(
+				path.join(repo, ".cogni/repo-spec.yaml"),
+				"intent:\n  name: node-template\n",
+			);
+			execFileSync("git", ["init", "-q"], { cwd: repo });
+			const codexHome = path.join(root, "codex");
+			mkdirSync(codexHome);
+			const env = {
+				...process.env,
+				CODEX_HOME: codexHome,
+				CODEX_THREAD_ID: `admission-${presenter}`,
+				COGNI_NODE_API_KEY: "test-key",
+				COGNI_TEST_BUNDLE: path.join(root, "bundle.json"),
+				TMPDIR: root,
+				PATH: `${path.join(root, "bin")}:${process.env.PATH ?? ""}`,
+			};
+			mkdirSync(path.join(root, "bin"));
+			const curl = path.join(root, "bin/curl");
+			writeFileSync(curl, '#!/bin/sh\ncat "$COGNI_TEST_BUNDLE"\n');
+			chmodSync(curl, 0o755);
+			let script = LOADER;
+			if (presenter === "installed") {
+				execFileSync("bash", [INSTALLER], { env });
+				script = path.join(codexHome, "hooks/cogni-session-cognition.sh");
+			}
+			const present = (markdown: string) => {
+				writeFileSync(env.COGNI_TEST_BUNDLE, JSON.stringify({ markdown }));
+				return execFileSync("bash", [script], {
+					cwd: repo,
+					env,
+					encoding: "utf8",
+				});
+			};
+			const cache = path.join(repo, CACHE_PATH);
+			for (const complete of [
+				LIVE,
+				'<agent-contract rule="Legacy">\n<status-contract>provenance</status-contract>\n</agent-contract>',
+				'<agent-contract\n rule="Multiline">\nknowledge\n</agent-contract>',
+			]) {
+				expect(present(complete)).toBe(`${complete}\n`);
+				expect(readFileSync(cache, "utf8")).toBe(`${complete}\n`);
+			}
+			const lastGood = readFileSync(cache, "utf8");
+			for (const incomplete of [
+				"map only",
+				"<agent-contract></agent-contract>",
+				"<agent-contract> \n\t </agent-contract>",
+				"<agent-contract>\n<status-contract>truncated",
+				"<agent-contract-fake>\n</agent-contract>",
+				"</agent-contract>\n<agent-contract>reversed",
+			]) {
+				expect(present(incomplete)).toBe(lastGood);
+				expect(readFileSync(cache, "utf8")).toBe(lastGood);
+			}
+			for (const incomplete of [
+				"<agent-contract>truncated",
+				"<agent-contract></agent-contract>",
+				"<agent-contract> \n\t </agent-contract>",
+			]) {
+				rmSync(cache, { force: true });
+				expect(present(incomplete)).toContain("COGNI COGNITION");
+				expect(() => readFileSync(cache)).toThrow();
+			}
+		},
+	);
 
 	it("warms the cognition cache in workspace setup before anything slow (bug.0018)", () => {
 		const setup = readFileSync(CONDUCTOR_SETUP, "utf8");
@@ -218,7 +312,9 @@ describe("session cognition hook", () => {
 			"pnpm build:packages",
 		])
 			expect(warm).toBeLessThan(setup.indexOf(slow));
-		expect(setup).toContain("bash scripts/agent/session-cognition.sh --refresh");
+		expect(setup).toContain(
+			"bash scripts/agent/session-cognition.sh --refresh",
+		);
 	});
 
 	it("keeps the agent bootstrap automatic", () => {
@@ -243,24 +339,41 @@ describe("session cognition hook", () => {
 			PATH: `${bin}:${process.env.PATH ?? ""}`,
 			TMPDIR: root,
 		};
-		const cached = "cached\n<agent-contract>\n<status-contract>\n</status-contract>\n</agent-contract>";
+		const cached =
+			"cached\n<agent-contract>\n<status-contract>\n</status-contract>\n</agent-contract>";
 		writeFileSync(path.join(repo, CACHE_PATH), `${cached}\n`);
 
 		// The hub answers: the session gets its bundle and the cache follows it.
-		writeFileSync(curl, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`);
+		writeFileSync(
+			curl,
+			`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`,
+		);
 		chmodSync(curl, 0o755);
-		expect(execFileSync("bash", [LOADER], { cwd: repo, env, encoding: "utf8" })).toBe(`${LIVE}\n`);
+		expect(
+			execFileSync("bash", [LOADER], { cwd: repo, env, encoding: "utf8" }),
+		).toBe(`${LIVE}\n`);
 		expect(readFileSync(path.join(repo, CACHE_PATH), "utf8")).toBe(`${LIVE}\n`);
 
 		// The hub is down or incomplete: the last complete cache is presented.
 		writeFileSync(curl, "#!/bin/sh\nexit 7\n");
-		expect(execFileSync("bash", [LOADER], { cwd: repo, env, encoding: "utf8" })).toBe(`${LIVE}\n`);
-		writeFileSync(curl, "#!/bin/sh\nprintf '%s\\n' '{\"markdown\":\"map only\"}'\n");
-		expect(execFileSync("bash", [LOADER], { cwd: repo, env, encoding: "utf8" })).toBe(`${LIVE}\n`);
+		expect(
+			execFileSync("bash", [LOADER], { cwd: repo, env, encoding: "utf8" }),
+		).toBe(`${LIVE}\n`);
+		writeFileSync(
+			curl,
+			"#!/bin/sh\nprintf '%s\\n' '{\"markdown\":\"map only\"}'\n",
+		);
+		expect(
+			execFileSync("bash", [LOADER], { cwd: repo, env, encoding: "utf8" }),
+		).toBe(`${LIVE}\n`);
 
 		// Only Codex reads stdout; a plain call stays silent.
 		expect(
-			execFileSync("bash", [LOADER], { cwd: repo, env: { ...env, CODEX_THREAD_ID: "" }, encoding: "utf8" }),
+			execFileSync("bash", [LOADER], {
+				cwd: repo,
+				env: { ...env, CODEX_THREAD_ID: "" },
+				encoding: "utf8",
+			}),
 		).toBe("");
 
 		// No complete bundle anywhere: an honest notice that names the setup step.
@@ -268,7 +381,11 @@ describe("session cognition hook", () => {
 		mkdirSync(keyless);
 		writeFileSync(curl, "#!/bin/sh\nexit 22\n");
 		expect(
-			execFileSync("bash", [LOADER], { cwd: keyless, env: { ...env, COGNI_NODE_API_KEY: "" }, encoding: "utf8" }),
+			execFileSync("bash", [LOADER], {
+				cwd: keyless,
+				env: { ...env, COGNI_NODE_API_KEY: "" },
+				encoding: "utf8",
+			}),
 		).toContain("no node credentials yet");
 	});
 
@@ -281,7 +398,13 @@ describe("session cognition hook", () => {
 		const curl = path.join(bin, "curl");
 		// A bundle like the hub's: sections, one larger than a whole part.
 		const section = (title: string, lines: number) =>
-			[`## ${title}`, ...Array.from({ length: lines }, (_, i) => `${title} line ${i} ${"x".repeat(60)}`)].join("\n");
+			[
+				`## ${title}`,
+				...Array.from(
+					{ length: lines },
+					(_, i) => `${title} line ${i} ${"x".repeat(60)}`,
+				),
+			].join("\n");
 		const bundle = [
 			"# node — Cogni Session Cognition",
 			section("Orientation", 30),
@@ -301,35 +424,73 @@ describe("session cognition hook", () => {
 			PATH: `${bin}:${process.env.PATH ?? ""}`,
 			TMPDIR: root,
 		};
-		const input = JSON.stringify({ hook_event_name: "SessionStart", session_id: "claude-1", source: "startup" });
+		const input = JSON.stringify({
+			hook_event_name: "SessionStart",
+			session_id: "claude-1",
+			source: "startup",
+		});
 		const part = (i: number) =>
-			execFileSync("bash", [LOADER, "--claude-part", String(i)], { cwd: repo, env, input, encoding: "utf8" });
+			execFileSync("bash", [LOADER, "--claude-part", String(i)], {
+				cwd: repo,
+				env,
+				input,
+				encoding: "utf8",
+			});
 
 		const first = part(1);
 		const outputs = [first, ...[2, 3, 4, 5, 6, 7, 8].map(part)];
 		const contexts = outputs
 			.filter((out) => out !== "")
-			.map((out) => (JSON.parse(out) as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput.additionalContext);
+			.map(
+				(out) =>
+					(
+						JSON.parse(out) as {
+							hookSpecificOutput: { additionalContext: string };
+						}
+					).hookSpecificOutput.additionalContext,
+			);
 		const total = contexts.length;
 		expect(total).toBeGreaterThan(2);
 		contexts.forEach((context, i) => {
 			// Claude Code keeps an entry inline only up to about 10,000 characters.
 			expect(context.length).toBeLessThan(9500);
-			expect(context).toMatch(new RegExp(`^COGNI COGNITION — part ${i + 1} of ${total} `));
+			expect(context).toMatch(
+				new RegExp(`^COGNI COGNITION — part ${i + 1} of ${total} `),
+			);
 		});
 		// Lossless: the parts, in order, are the whole bundle.
-		const joined = contexts.map((context) => context.split("\n").slice(2).join("\n")).join("");
+		const joined = contexts
+			.map((context) => context.split("\n").slice(2).join("\n"))
+			.join("");
 		expect(joined.replace(/\n+$/, "")).toBe(bundle);
-		expect(readFileSync(path.join(repo, CACHE_PATH), "utf8")).toBe(`${bundle}\n`);
+		expect(readFileSync(path.join(repo, CACHE_PATH), "utf8")).toBe(
+			`${bundle}\n`,
+		);
 
 		// The hub is down and nothing is cached: part 1 carries the notice alone.
 		rmSync(path.join(repo, CACHE_PATH));
 		writeFileSync(curl, "#!/bin/sh\nexit 7\n");
-		const downInput = JSON.stringify({ hook_event_name: "SessionStart", session_id: "claude-2", source: "startup" });
-		const down = execFileSync("bash", [LOADER, "--claude-part", "1"], { cwd: repo, env, input: downInput, encoding: "utf8" });
-		expect(JSON.parse(down).hookSpecificOutput.additionalContext).toContain("could not load bundle");
+		const downInput = JSON.stringify({
+			hook_event_name: "SessionStart",
+			session_id: "claude-2",
+			source: "startup",
+		});
+		const down = execFileSync("bash", [LOADER, "--claude-part", "1"], {
+			cwd: repo,
+			env,
+			input: downInput,
+			encoding: "utf8",
+		});
+		expect(JSON.parse(down).hookSpecificOutput.additionalContext).toContain(
+			"could not load bundle",
+		);
 		expect(
-			execFileSync("bash", [LOADER, "--claude-part", "2"], { cwd: repo, env, input: downInput, encoding: "utf8" }),
+			execFileSync("bash", [LOADER, "--claude-part", "2"], {
+				cwd: repo,
+				env,
+				input: downInput,
+				encoding: "utf8",
+			}),
 		).toBe("");
 	});
 

@@ -108,10 +108,10 @@ write_file_atomic() {
   rm -f "$tmp" 2>/dev/null
 }
 
-# bundle_is_complete <text> — carries the agent-contract and its status-contract.
+# Admission checks the complete behavioral contract, independent of reporting.
 bundle_is_complete() {
-  case "$1" in *"<agent-contract"*"<status-contract"*) return 0 ;; esac
-  return 1
+  local contract_pattern='<agent-contract([[:space:]][^>]*)?>.*[^[:space:]].*</agent-contract>'
+  [[ "$1" =~ $contract_pattern ]]
 }
 
 # A cognition snapshot committed to git is not a cache: every new workspace
