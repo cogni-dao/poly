@@ -747,9 +747,19 @@ export function buildEconomicPositionProjectionQuery(
       COALESCE(p.terminal_outcome, CASE WHEN p.history_complete
         THEN CASE (CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->'closedPosition'->>'current_price' WHEN '1' THEN 'winner' WHEN '0' THEN 'loser' END END) AS market_outcome,
       CASE
-        WHEN COALESCE(p.total_buy_shares, 0) > 0
+        WHEN (
+          COALESCE(p.total_buy_shares, 0) > 0
           AND COALESCE(p.total_buy_shares - p.total_sell_shares, 0) <= 0
           AND COALESCE(p.current_shares, 0) = 0
+        ) OR (
+          p.history_complete AND ${mode} = 'live' AND NOT p.obs_has_settlements
+          AND COALESCE((CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->>'redeemUsdc', '0') ~ '^[0-9]+(\\.[0-9]+)?$'
+          AND ((CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->>'redeemUsdc')::numeric = 0
+          AND COALESCE((CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->'closedPosition'->>'current_size', '0') ~ '^[0-9]+(\\.[0-9]+)?$'
+          AND ((CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->'closedPosition'->>'current_size')::numeric = 0
+          AND COALESCE((CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->>'lifetimeSellUsdc', '0') ~ '^[0-9]+(\\.[0-9]+)?$'
+          AND ((CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->>'lifetimeSellUsdc')::numeric > 0
+        )
           THEN COALESCE(r.lifecycle_state, lc.position_lifecycle)
         WHEN p.terminal_outcome = 'winner' AND COALESCE(r.lifecycle_state, '')
           NOT IN ('winner', 'redeem_pending', 'redeemed', 'abandoned') THEN 'winner'
@@ -1050,10 +1060,18 @@ function toPosition(row: EconomicRow, capturedAt: Date, mode: "live" | "paper"):
   const openedAt = iso(row.opened_at) ?? capturedAt.toISOString();
   const closedAt = row.economic_bucket === "closed" ? iso(row.closed_at) : null;
   const lifecycle = normalizeLifecycle(row.lifecycle_state);
+  const provenZeroRedeemExit =
+    row.history_complete === true &&
+    row.economic_observation?.version === 1 &&
+    numberOf(row.economic_observation.redeemUsdc) === 0 &&
+    numberOf(row.economic_observation.closedPosition?.current_size) === 0 &&
+    row.economic_observation.settlements.length === 0 &&
+    numberOf(row.economic_observation.lifetimeSellUsdc) > 0;
   const fullyExited =
-    buyShares > 0 &&
-    numberOf(row.net_shares) <= 0 &&
-    numberOf(row.current_shares) <= 0;
+    provenZeroRedeemExit ||
+    (buyShares > 0 &&
+      numberOf(row.net_shares) <= 0 &&
+      numberOf(row.current_shares) <= 0);
   const isUnredeemedWinner =
     row.market_outcome === "winner" &&
     lifecycle !== "redeemed" &&

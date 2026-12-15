@@ -308,14 +308,24 @@ describe("native economic observation persistence", () => {
         { traderWalletId: wallet.id, source: "data-api-trades", lastSeenAt: now, lastSuccessAt: now, status: "ok" },
         { traderWalletId: wallet.id, source: "data-api-positions", lastSuccessAt: now, status: "ok" },
       ]);
-      await db.insert(polyMarketOutcomes).values({
-        conditionId: loserCond,
-        tokenId: loserTok,
-        outcome: "loser",
-        payout: null,
-        resolvedAt: new Date("2026-10-15T20:00:00Z"),
-        updatedAt: new Date("2026-10-15T20:05:00Z"),
-      });
+      await db.insert(polyMarketOutcomes).values([
+        {
+          conditionId: loserCond,
+          tokenId: loserTok,
+          outcome: "loser",
+          payout: null,
+          resolvedAt: new Date("2026-10-15T20:00:00Z"),
+          updatedAt: new Date("2026-10-15T20:05:00Z"),
+        },
+        {
+          conditionId: exitCond,
+          tokenId: exitTok,
+          outcome: "winner",
+          payout: "1",
+          resolvedAt: new Date("2026-10-15T20:00:00Z"),
+          updatedAt: new Date("2026-10-15T20:05:00Z"),
+        },
+      ]);
       await db.insert(polyCopyTradeFills).values([
         {
           billingAccountId: account,
@@ -407,13 +417,16 @@ describe("native economic observation persistence", () => {
         pnlUsd: -10,
         economicProof: expect.objectContaining({ coverage: "complete", lifetimePnlUsdc: -10 }),
       });
-      expect(projection.closedPositions.find((p) => p.asset === exitTok)).toMatchObject({
+      const soldExit = projection.closedPositions.find((p) => p.asset === exitTok);
+      expect(soldExit).toMatchObject({
         status: "closed",
         pnlUsd: 3.5,
         economicProof: expect.objectContaining({ coverage: "complete", lifetimePnlUsdc: 3.5 }),
       });
+      expect(soldExit?.lifecycleState).not.toBe("winner");
     } finally {
       await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, loserCond));
+      await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, exitCond));
       await db.delete(polyCopyTradeFills).where(eq(polyCopyTradeFills.billingAccountId, account));
       await db.delete(polyTraderWallets).where(eq(polyTraderWallets.id, wallet.id));
       await db.delete(polyWalletConnections).where(eq(polyWalletConnections.billingAccountId, account));
