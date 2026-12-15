@@ -800,4 +800,44 @@ describe("copy-setup write capability (story.5037 capability A)", () => {
       can_truncate: false,
     });
   });
+	it("isolates maker controls for owners and delegated scopes", async () => {
+		const id = "poly.market-maker.two-sided";
+		const environment = `fixture-${randomUUID()}`;
+		await getSeedDb().execute(
+			sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${ownerA.billingAccountId}, ${environment}, ${id}, 1, 1, '{}'::jsonb, now()), (${ownerB.billingAccountId}, ${environment}, ${id}, 1, 1, '{}'::jsonb, now())`,
+		);
+		try {
+			const read = (userId: string) =>
+				withTenantScope(getAppDb(), userActor(toUserId(userId)), (tx) =>
+					tx.execute(
+						sql`select billing_account_id from poly_algorithm_controls where environment=${environment} order by billing_account_id`,
+					),
+				);
+			const ownerRows = await read(ownerA.userId);
+			const agentRows = await read(agent.userId);
+			const strangerRows = await read(stranger.userId);
+			expect(ownerRows).toHaveLength(1);
+			expect(agentRows).toHaveLength(1);
+			expect(strangerRows).toHaveLength(0);
+			expect(
+				(ownerRows[0] as { billing_account_id: string }).billing_account_id,
+			).toBe(ownerA.billingAccountId);
+			expect(
+				(agentRows[0] as { billing_account_id: string }).billing_account_id,
+			).toBe(ownerA.billingAccountId);
+			const changed = await withTenantScope(
+				getAppDb(),
+				userActor(toUserId(agent.userId)),
+				(tx) =>
+					tx.execute(
+						sql`update poly_algorithm_controls set desired_enabled=0 where billing_account_id=${ownerB.billingAccountId} and environment=${environment} returning billing_account_id`,
+					),
+			);
+			expect(changed).toHaveLength(0);
+		} finally {
+			await getSeedDb().execute(
+				sql`delete from poly_algorithm_controls where environment=${environment}`,
+			);
+		}
+	});
 });

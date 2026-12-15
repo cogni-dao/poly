@@ -495,7 +495,11 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
       expect(policies).toEqual([
         // story.5037 (0109): a holder of both write scopes sees the account row the delegated WITH CHECK reads.
         { tablename: "billing_accounts", policyname: "poly_account_write_delegated_select" },
+        { tablename: "poly_algorithm_commands", policyname: "poly_algorithm_commands_read" },
+        { tablename: "poly_algorithm_controls", policyname: "poly_algorithm_controls_read" },
+        { tablename: "poly_algorithm_controls", policyname: "poly_algorithm_controls_write" },
         { tablename: "poly_algorithm_input_snapshots", policyname: "poly_algorithm_input_snapshots_select" },
+        { tablename: "poly_algorithm_observations", policyname: "poly_algorithm_observations_read" },
         // story.5037 (0109): a holder of both write scopes clears a target's position-gap baselines, as the owner does.
         { tablename: "poly_copy_target_condition_baseline", policyname: "poly_copy_target_condition_baseline_delegated_delete" },
         { tablename: "poly_copy_target_condition_baseline", policyname: "poly_copy_target_condition_baseline_delegated_select" },

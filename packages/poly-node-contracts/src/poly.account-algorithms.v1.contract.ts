@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@cogni/poly-node-contracts/poly.account-algorithms.v1.contract`
+ * Purpose: Standardized account-scoped algorithm read/write policy and control
+ *   contracts. Separates pure planner config (`MarketMakerPlannerConfigSchema`,
+ *   matching `algorithm-registry.ts` `market-maker-config-v3`) from the lane
+ *   selection and risk limits (`MarketMakerControlPolicySchema`).
+ * Scope: Pure metadata and Zod schemas only. No handler, DB, env, or container.
+ * Invariants:
+ *   - DEFAULT_DISABLED: absent row means disabled; no environment seeding.
+ *   - RISK_START_COLUMN_AUTHORITY: `canaryStartMs` is NOT part of editable
+ *     `config.risk`; `poly_algorithm_controls.risk_start` is the sole risk epoch.
+ *   - NO_VENUE_IN_POLICY: `venue` is resolved from the account's active wallet
+ *     connection, never stored in algorithm policy.
+ * Side-effects: none
+ * Links: task.1791071091, story.5040, https://poly.cognidao.org/knowledge/capability-plane-contract
+ * @public
+ */
+
+import { z } from "zod";
+
+export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
+
+export const MarketMakerPlannerConfigSchema = z
+	.object({
+		pairSum: z.number().gt(0).lt(2),
+		levels: z.literal(1),
+		sizeShares: z.number().positive(),
+		maxSpreadCents: z.number().positive(),
+		inventoryCapShares: z.number().positive(),
+		marketCapUsd: z.number().positive(),
+		realizedLegCap: z.boolean(),
+	})
+	.strict();
+
+export type MarketMakerPlannerConfig = z.infer<
+	typeof MarketMakerPlannerConfigSchema
+>;
+
+export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
+	z
+		.object({
+			kind: z.literal("condition"),
+			conditionId: z.string().min(1).max(128),
+		})
+		.strict(),
+	z.object({ kind: z.literal("first_live_nba_moneyline") }).strict(),
+	z.object({ kind: z.literal("live_nba_moneyline_and_total") }).strict(),
+	z.object({ kind: z.literal("live_soccer_then_nba") }).strict(),
+	z
+		.object({
+			kind: z.literal("ranked_universe"),
+			liveSlots: z.number().int().min(0).max(20),
+			paperSlots: z.number().int().min(0).max(50),
+		})
+		.strict(),
+]);
+
+export type MarketMakerMarketSelectorConfig = z.infer<
+	typeof MarketMakerMarketSelectorSchema
+>;
+
+export const MarketMakerRiskPolicySchema = z
+	.object({
+		nightLossStopUsd: z.number().positive(),
+		lossBudgetUsd: z.number().positive(),
+		maxOpenCostUsd: z.number().positive(),
+	})
+	.strict();
+
+export type MarketMakerRiskPolicy = z.infer<typeof MarketMakerRiskPolicySchema>;
+
+export const MarketMakerControlPolicySchema = z
+	.object({
+		market: MarketMakerMarketSelectorSchema,
+		config: MarketMakerPlannerConfigSchema,
+		maxMarkets: z.number().int().min(1).max(20),
+		risk: MarketMakerRiskPolicySchema,
+	})
+	.strict();
+
+export type MarketMakerControlPolicy = z.infer<
+	typeof MarketMakerControlPolicySchema
+>;
+
+export const PolyAccountAlgorithmsConfigureInputSchema = z
+	.object({
+		billing_account_id: z.string().min(1).max(128),
+		algorithm_id: z.literal(MARKET_MAKER_ALGORITHM_ID),
+		action: z.literal("configure"),
+		expected_revision: z.number().int().nonnegative(),
+		idempotency_key: z.string().min(1).max(128),
+		config: MarketMakerControlPolicySchema,
+		canary_start_ms: z
+			.number()
+			.int()
+			.nonnegative()
+			.max(8_640_000_000_000_000)
+			.optional(),
+	})
+	.strict();
+
+export const PolyAccountAlgorithmsEnableInputSchema = z
+	.object({
+		billing_account_id: z.string().min(1).max(128),
+		algorithm_id: z.literal(MARKET_MAKER_ALGORITHM_ID),
+		action: z.literal("enable"),
+		expected_revision: z.number().int().positive(),
+		idempotency_key: z.string().min(1).max(128),
+	})
+	.strict();
+
+export const PolyAccountAlgorithmsDisableInputSchema = z
+	.object({
+		billing_account_id: z.string().min(1).max(128),
+		algorithm_id: z.literal(MARKET_MAKER_ALGORITHM_ID),
+		action: z.literal("disable"),
+		expected_revision: z.number().int().nonnegative(),
+		idempotency_key: z.string().min(1).max(128),
+	})
+	.strict();
+
+export const PolyAccountAlgorithmsApplyInputSchema = z.discriminatedUnion(
+	"action",
+	[
+		PolyAccountAlgorithmsConfigureInputSchema,
+		PolyAccountAlgorithmsEnableInputSchema,
+		PolyAccountAlgorithmsDisableInputSchema,
+	],
+);
+
+export type PolyAccountAlgorithmsApplyInput = z.infer<
+	typeof PolyAccountAlgorithmsApplyInputSchema
+>;
+
+export const PolyAccountAlgorithmsApplyOutputSchema = z.object({
+	revision: z.number().int().positive(),
+	status: z.enum(["accepted", "confirming", "confirmed", "unavailable"]),
+});
+
+export type PolyAccountAlgorithmsApplyOutput = z.infer<
+	typeof PolyAccountAlgorithmsApplyOutputSchema
+>;

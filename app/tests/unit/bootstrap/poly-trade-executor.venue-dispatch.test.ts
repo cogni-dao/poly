@@ -29,8 +29,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
 	createPolyTradeExecutorFactory,
-	planPaperCloseIntent,
 	PolyTradeExecutorError,
+	planPaperCloseIntent,
 } from "@/bootstrap/capabilities/poly-trade-executor";
 import {
 	ExecutionVenueUnresolvedError,
@@ -89,13 +89,14 @@ function harness(
 	const factory = createPolyTradeExecutorFactory({
 		...(options.withWalletPort === false ? {} : { walletPort }),
 		logger: silentLogger(),
-		metrics: { incr: () => {}, observe: () => {} } as never,
+		metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
 		resolveExecutionVenue,
 		paperVenue,
 	});
 
 	return {
 		factory,
+		paperVenue,
 		resolveAccount,
 		resolve,
 		resolveExecutionVenue,
@@ -106,6 +107,265 @@ function harness(
 }
 
 describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
+	it("checks a changed fence after paper authorization and before venue dispatch", async () => {
+		const { factory, paperVenue } = harness({ paperBuildSucceeds: true });
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		paperVenue.authorizeIntent.mockImplementationOnce(async () => {
+			await gate;
+			return { ok: true as const, grantId: "grant-1" };
+		});
+		const executor = await factory.getPolyTradeExecutorFor(PAPER_ACCOUNT);
+		let enabled = true;
+		const fence = vi.fn(() => enabled);
+		const intent = {
+			provider: "polymarket" as const,
+			market_id: "prediction-market:polymarket:1",
+			outcome: "YES",
+			side: "BUY" as const,
+			size_usdc: 1,
+			limit_price: 0.5,
+			client_order_id: "maker-test",
+		};
+		const placement = executor.placeIntent(intent, fence);
+		enabled = false;
+		release();
+		await expect(placement).rejects.toMatchObject({ reason: "dispatch_fence" });
+		expect(paperVenue.authorizeIntent).toHaveBeenCalledOnce();
+		expect(fence).toHaveBeenCalledOnce();
+	});
+
+	it("rechecks the live fence after collateral preflight and before venue submission", async () => {
+		const { privateKeyToAccount } = await import("viem/accounts");
+		const { PolymarketClobAdapter, ClobDispatchFenceError } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		const account = privateKeyToAccount(
+			"0x0000000000000000000000000000000000000000000000000000000000000001",
+		);
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let preflightStarted!: () => void;
+		const started = new Promise<void>((resolve) => {
+			preflightStarted = resolve;
+		});
+		const preflight = vi
+			.spyOn(PolymarketClobAdapter.prototype, "getCollateralBalanceAllowance")
+			.mockImplementation(async () => {
+				preflightStarted();
+				await gate;
+				return { balanceAtomic: 1000000000n, allowanceAtomic: 1000000000n };
+			});
+		const submit = vi.spyOn(PolymarketClobAdapter.prototype, "placeOrder");
+		try {
+			const walletPort = {
+				resolve: vi.fn(async () => ({
+					account,
+					funderAddress: account.address,
+					clobCreds: { key: "key", secret: "secret", passphrase: "pass" },
+				})),
+				authorizeIntent: vi.fn(async () => ({
+					ok: true,
+					context: { grantId: "grant" },
+				})),
+			} as unknown as PolyTraderWalletPort;
+			const factory = createPolyTradeExecutorFactory({
+				walletPort,
+				logger: silentLogger(),
+				metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
+				resolveExecutionVenue: async () => "live",
+			});
+			const executor = await factory.getPolyTradeExecutorFor(LIVE_ACCOUNT);
+			let enabled = true;
+			const intent = {
+				provider: "polymarket" as const,
+				market_id: "prediction-market:polymarket:1",
+				outcome: "YES",
+				side: "BUY" as const,
+				size_usdc: 1,
+				limit_price: 0.5,
+				client_order_id: "maker-live-test",
+				attributes: { token_id: "1" },
+			};
+			const placement = executor.placeIntent(intent, () => enabled);
+			await started;
+			enabled = false;
+			release();
+			await expect(placement).rejects.toMatchObject({
+				reason: "dispatch_fence",
+			});
+			expect(preflight).toHaveBeenCalledOnce();
+			expect(submit).not.toHaveBeenCalled();
+			submit.mockRejectedValueOnce(new ClobDispatchFenceError());
+			await expect(executor.placeIntent(intent, () => true)).rejects.toMatchObject({ name: "PolyTradeExecutorError", reason: "dispatch_fence" });
+			const networkError = new Error("network after POST");
+			submit.mockRejectedValueOnce(networkError);
+			await expect(executor.placeIntent(intent, () => true)).rejects.toBe(networkError);
+		} finally {
+			preflight.mockRestore();
+			submit.mockRestore();
+		}
+	});
+
+	it("rechecks the paper fence at the sidecar POST", async () => {
+		const { factory } = harness({ paperBuildSucceeds: true });
+		const send = vi.fn();
+		vi.stubGlobal("fetch", send);
+		try {
+			const executor = await factory.getPolyTradeExecutorFor(PAPER_ACCOUNT);
+			const fence = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+			await expect(executor.placeIntent({
+				provider: "polymarket", market_id: "prediction-market:polymarket:1", outcome: "YES",
+				side: "BUY", size_usdc: 1, limit_price: 0.5, client_order_id: "paper-final-fence",
+			}, fence)).rejects.toThrow("dispatch_fence");
+			expect(fence).toHaveBeenCalledTimes(2);
+			expect(send).not.toHaveBeenCalled();
+		} finally { vi.unstubAllGlobals(); }
+	});
+
+	it("refuses live dispatch when control turns off during metadata", async () => {
+		const { PolymarketClobAdapter } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		let release!: () => void;
+		let started!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const metadataStarted = new Promise<void>((resolve) => { started = resolve; });
+		const send = vi.fn();
+		const sign = vi.fn();
+		const adapter = new PolymarketClobAdapter({
+			signer: {} as never,
+			creds: { key: "key", secret: "c2VjcmV0", passphrase: "pass" },
+			funderAddress: "0x1111111111111111111111111111111111111111",
+			fetchImpl: send,
+			v2OrderClient: {
+				account: { signer: "0x1111111111111111111111111111111111111111" },
+				createLimitOrder: sign,
+			} as never,
+		});
+		vi.spyOn(adapter as never, "placementMetadata" as never).mockImplementation(async () => {
+			started();
+			await gate;
+			return { tickSize: "0.01", negRisk: false, feeRateBps: 0, minOrderSize: 1, hits: 0 } as never;
+		});
+		let enabled = true;
+		const placement = adapter.placeOrder({
+			provider: "polymarket", market_id: "m", outcome: "YES", side: "BUY",
+			size_usdc: 2, limit_price: 0.5, client_order_id: "metadata-fence",
+			attributes: { token_id: "1", post_only: true }, dispatch_fence: () => enabled,
+		} as never);
+		await metadataStarted;
+		enabled = false;
+		release();
+		await expect(placement).rejects.toMatchObject({ details: { error_code: "dispatch_fence" } });
+		expect(sign).not.toHaveBeenCalled();
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it("refuses the final live POST when control turns off during signing", async () => {
+		const { PolymarketClobAdapter } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		let release!: () => void;
+		let started!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const signing = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		const send = vi.fn();
+		const adapter = new PolymarketClobAdapter({
+			signer: {} as never,
+			creds: { key: "key", secret: "c2VjcmV0", passphrase: "pass" },
+			funderAddress: "0x1111111111111111111111111111111111111111",
+			fetchImpl: send,
+			v2OrderClient: {
+				account: { signer: "0x1111111111111111111111111111111111111111" },
+				createLimitOrder: async () => {
+					started();
+					await gate;
+					return { salt: "1", orderType: "GTC", postOnly: true };
+				},
+			} as never,
+		});
+		vi.spyOn(adapter as never, "placementMetadata" as never).mockResolvedValue({
+			tickSize: "0.01",
+			negRisk: false,
+			feeRateBps: 0,
+			minOrderSize: 1,
+			hits: 0,
+		} as never);
+		let enabled = true;
+		const placement = adapter.placeOrder({
+			provider: "polymarket",
+			market_id: "m",
+			outcome: "YES",
+			side: "BUY",
+			size_usdc: 2,
+			limit_price: 0.5,
+			client_order_id: "signing-fence",
+			attributes: { token_id: "1", post_only: true },
+			dispatch_fence: () => enabled,
+		} as never);
+		await signing;
+		enabled = false;
+		release();
+		await expect(placement).rejects.toMatchObject({
+			details: { error_code: "dispatch_fence" },
+		});
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it("records only a trusted adapter fence as non-execution for stop recovery", async () => {
+		const { startQuoteSession } = await import("@/features/trading/quote-session");
+		const { recoverMakerOrders } = await import("@/features/trading/maker-stop-recovery");
+		const { ledgerCountedIntentUsdc } = await import("@/features/trading/ledger-lifecycle");
+		for (const refused of [true, false]) {
+			const send = vi.fn().mockRejectedValue(new Error("network lost after send"));
+			vi.stubGlobal("fetch", send);
+			const { factory } = harness({ paperBuildSucceeds: true });
+			const executor = await factory.getPolyTradeExecutorFor(PAPER_ACCOUNT);
+			let record: Record<string, unknown> | undefined;
+			const tenant = { insertPending: async () => "paper", findOpenForMarket: async () => [], recordDecision: async () => {}, marketExposure: async () => [] };
+			const ledger = {
+				forTenant: () => tenant,
+				markError: async (input: Record<string, unknown>) => { record = input; },
+				listMakerRecoveryPage: async () => {
+					if (!record) throw new Error("no ledger write");
+					const row = { client_order_id: record.client_order_id, order_id: null, status: "error", attributes: { size_usdc: 2, non_execution_proof: record.non_execution_proof } };
+					return ledgerCountedIntentUsdc(row as never) === 0 ? [] : [row];
+				},
+			};
+			const fence = refused ? vi.fn().mockReturnValueOnce(true).mockReturnValue(false) : () => true;
+			const session = startQuoteSession({
+				sessionId: "s", tenant: { billing_account_id: PAPER_ACCOUNT, created_by_user_id: "user" },
+				targetId: "7e0c3c2e-6a43-5f51-9d3a-0b8f3c1d2e4f", marketId: "prediction-market:polymarket:0xc0ffee",
+				conditionId: "0xc0ffee", tokenIds: ["1", "2"], ledger: ledger as never,
+				venue: { placeOrder: (intent) => executor.placeIntent(intent, fence), cancelOrder: vi.fn(), getOrder: vi.fn() } as never,
+				decide: async () => ({ status: "ready", reason: "quoted", quoting: true, signature: "s1", orders: [{ tokenId: "1", level: 0, outcome: "YES", limitPrice: 0.5, shares: 4, sizeUsdc: 2 }], cancellations: [], lineage: { algorithm_id: "poly.market-maker.two-sided", algorithm_version_id: `sha256:${"b".repeat(64)}`, config_hash: `sha256:${"c".repeat(64)}`, input_snapshot_id: `sha256:${"a".repeat(64)}`, assignment_id: "assignment-1", correlation_id: "s:1" }, inputSnapshot: { input_snapshot_id: `sha256:${"a".repeat(64)}`, algorithm_id: "poly.market-maker.two-sided", input_contract_version: "market-maker-facts-v1", canonical_input: {}, quality: { validation: "validated" } }, record: { planner_digest: "d".repeat(40) } }) as never,
+				now: () => 1000000, logger: silentLogger() as never,
+				setInterval: (() => 0) as never, clearInterval: (() => {}) as never,
+			});
+			try {
+				await session.idle();
+				expect(record).toBeDefined();
+				if (refused) {
+					expect(record?.non_execution_proof).toMatchObject({ source: "pre_dispatch_retirement", reason: "dispatch_fence" });
+					expect(send).not.toHaveBeenCalled();
+				} else {
+					expect(record?.non_execution_proof).toBeUndefined();
+					expect(send).toHaveBeenCalledOnce();
+				}
+				expect(await recoverMakerOrders({ ledger: ledger as never, billingAccountId: PAPER_ACCOUNT, mode: "paper", report: vi.fn(), cancel: vi.fn(), read: vi.fn() })).toBe(refused);
+			} finally { vi.unstubAllGlobals(); }
+		}
+	});
+
 	it("routes a paper account and a live account differently in ONE factory", async () => {
 		const { factory, resolveAccount, resolve } = harness();
 
@@ -137,12 +397,10 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 	it("refuses a live account when no custody port is configured", async () => {
 		const { factory, resolveAccount } = harness({ withWalletPort: false });
 
-		const err = await factory
-			.getPolyTradeExecutorFor(LIVE_ACCOUNT)
-			.then(
-				() => null,
-				(e: unknown) => e,
-			);
+		const err = await factory.getPolyTradeExecutorFor(LIVE_ACCOUNT).then(
+			() => null,
+			(e: unknown) => e,
+		);
 
 		expect(err).toBeInstanceOf(PolyTradeExecutorError);
 		expect((err as PolyTradeExecutorError).reason).toBe("no_connection");

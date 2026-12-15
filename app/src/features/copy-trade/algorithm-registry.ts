@@ -588,7 +588,7 @@ const lateSettleDefinition: AlgorithmDefinition<
 	},
 });
 
-const MarketMakerConfigSchema = z
+export const MarketMakerConfigSchema = z
 	.object({
 		pairSum: z.number().gt(0).lt(2),
 		levels: z.literal(1),

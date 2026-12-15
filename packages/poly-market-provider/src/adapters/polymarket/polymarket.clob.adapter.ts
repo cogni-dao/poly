@@ -642,6 +642,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 	}
 
 	private assertDispatchEligible(intent: OrderIntent): void {
+		const fence = (intent as OrderIntent & { dispatch_fence?: () => boolean }).dispatch_fence;
+		if (fence && !fence()) throw new ClobDispatchFenceError();
 		const code = intent.dispatch_signal?.aborted
 			? "dispatch_aborted"
 			: intent.dispatch_deadline_at_ms !== undefined &&
@@ -1039,7 +1041,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			const sdkStarted = Date.now();
 			const guarded =
 				intent.dispatch_deadline_at_ms !== undefined ||
-				intent.dispatch_signal !== undefined;
+				intent.dispatch_signal !== undefined ||
+				(intent as OrderIntent & { dispatch_fence?: () => boolean }).dispatch_fence !== undefined;
 			if (guarded) {
 				const client = this.v2OrderClient;
 				if (
@@ -2213,6 +2216,7 @@ export const POLY_CLOB_ERROR_CODES = {
 	collateralPreflightUnavailable: "collateral_preflight_unavailable",
 	dispatchDeadlineExceeded: "dispatch_deadline_exceeded",
 	dispatchAborted: "dispatch_aborted",
+	dispatchFence: "dispatch_fence",
 	dispatchGuardUnavailable: "dispatch_guard_unavailable",
 	unknown: "unknown",
 } as const;
@@ -2267,6 +2271,14 @@ export class ClobRejectionError extends Error {
 		super(message);
 		this.name = "ClobRejectionError";
 		this.details = details;
+	}
+}
+
+export class ClobDispatchFenceError extends ClobRejectionError {
+	constructor() {
+		super("Order was not dispatched: dispatch_fence", {
+			error_code: "dispatch_fence", reason: "dispatch_fence", response_keys: [],
+		});
 	}
 }
 

@@ -66,6 +66,10 @@ const DISCOVERY_NAMES: Record<
   // descriptor without naming it here is a compile error. That is the
   // GENERATED_DISCOVERY invariant doing its job — a capability cannot ship
   // unpublished.
+	"poly.account.algorithms.v1": {
+		action: "readAlgorithms",
+		endpoint: "algorithms",
+	},
   "poly.account.copy-setup.v1": {
     action: "readCopySetup",
     endpoint: "copySetup",
@@ -100,7 +104,10 @@ export type AccountReadDiscoveryAction = {
   method: AccountReadOperation["method"];
   endpoint: string;
   summary: string;
-  auth: { type: "bearer"; requiredScope: AccountReadOperation["requiredScope"] };
+	auth: {
+		type: "bearer";
+		requiredScope: AccountReadOperation["requiredScope"];
+	};
   /** Omitted only when neither projection mode can represent the schema. */
   inputSchema?: unknown;
   outputSchema?: unknown;
@@ -116,9 +123,7 @@ export type AccountReadDiscoveryAction = {
  * silently emits `{}` for the offending node, which is a lossy schema
  * masquerading as a complete one.
  */
-export function projectSchema(
-  schema: AccountReadOperation["input"]
-): unknown {
+export function projectSchema(schema: AccountReadOperation["input"]): unknown {
   try {
     return z.toJSONSchema(schema);
   } catch {
@@ -132,7 +137,7 @@ export function projectSchema(
 
 /** `actions` entries for every account read, projected from the descriptors. */
 export function accountReadDiscoveryActions(
-  origin: string
+	origin: string,
 ): Record<string, AccountReadDiscoveryAction> {
   const actions: Record<string, AccountReadDiscoveryAction> = {};
   for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
@@ -154,7 +159,7 @@ export function accountReadDiscoveryActions(
 
 /** `endpoints` entries for every account read, projected from the descriptors. */
 export function accountReadDiscoveryEndpoints(
-  origin: string
+	origin: string,
 ): Record<string, string> {
   const endpoints: Record<string, string> = {};
   for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
@@ -172,6 +177,10 @@ const WRITE_DISCOVERY_NAMES: Record<
   PolyAccountWriteOperationId,
   { action: string; endpoint: string }
 > = {
+	"poly.account.algorithms-apply.v1": {
+		action: "applyAlgorithm",
+		endpoint: "algorithmApply",
+	},
   "poly.account.copy-setup-apply.v1": {
     action: "applyCopySetup",
     endpoint: "copySetupApply",
@@ -200,7 +209,7 @@ const WRITE_OPERATIONS =
 
 /** `actions` entries for every account write, projected from the descriptors (PROJECTION_FAILURE_IS_ISOLATED applies). */
 export function accountWriteDiscoveryActions(
-  origin: string
+	origin: string,
 ): Record<string, AccountWriteDiscoveryAction> {
   const actions: Record<string, AccountWriteDiscoveryAction> = {};
   for (const operation of WRITE_OPERATIONS) {
@@ -224,7 +233,7 @@ export function accountWriteDiscoveryActions(
 
 /** `endpoints` entries for every account write, projected from the descriptors. */
 export function accountWriteDiscoveryEndpoints(
-  origin: string
+	origin: string,
 ): Record<string, string> {
   const endpoints: Record<string, string> = {};
   for (const operation of WRITE_OPERATIONS) {

@@ -97,7 +97,8 @@ export const EVENT_NAMES = {
 	KNOWLEDGE_HISTORY_READ: "knowledge.history_read",
 	KNOWLEDGE_CONTRIBUTION_DIFF_SUCCESS: "knowledge.contribution.diff_success",
 	// task.1791071012: a written metric spec refused at authoring; metricId, reason and issue paths only, never stored values.
-	KNOWLEDGE_CONTRIBUTIONS_METRIC_SPEC_REJECTED: "knowledge.contributions.metric_spec_rejected",
+	KNOWLEDGE_CONTRIBUTIONS_METRIC_SPEC_REJECTED:
+		"knowledge.contributions.metric_spec_rejected",
 	// Auth perimeter (proxy): request rejected before reaching any route handler,
 	// so the request-scoped logger never sees it — emitted directly from the proxy.
 	AUTH_PERIMETER_DENIED: "auth.perimeter.denied",
@@ -135,6 +136,9 @@ export const EVENT_NAMES = {
 
 	// Copy-operations account reads (task.1791070959). One terminal event per
 	// capability, emitted ONLY by `executeAccountRead`.
+	POLY_ACCOUNT_ALGORITHMS_COMPLETE: "feature.poly_account.algorithms.complete",
+	POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE:
+		"feature.poly_account.algorithms_apply.complete",
 	POLY_ACCOUNT_COPY_SETUP_COMPLETE: "feature.poly_account.copy_setup.complete",
 	POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE:
 		"feature.poly_account.recent_attempts.complete",
@@ -199,6 +203,9 @@ export const EVENT_NAMES = {
 	// transition, start, sync and failure (errorCode, never a message); `quote` when the plan's
 	// quotes change; `refusal` when a refusal or block reason changes; `latency` per venue ack
 	// (latency_ms = book change observed -> resting ack, the p95 < 1 s proof read).
+	POLY_MAKER_CONTROL: "poly.maker_control.state",
+	POLY_MAKER_CONTROL_DISPATCH: "poly.maker_control.dispatch",
+	POLY_MAKER_CONTROL_CANCEL: "poly.maker_control.cancel",
 	POLY_QUOTE_SESSION_STATE: "poly.quote_session.state",
 	POLY_QUOTE_SESSION_QUOTE: "poly.quote_session.quote",
 	POLY_QUOTE_SESSION_REFUSAL: "poly.quote_session.refusal",
@@ -245,7 +252,8 @@ export const EVENT_NAMES = {
 	// A placement whose venue outcome is unknown (timeout/unknown error): slot blocked, error level.
 	POLY_LATE_SETTLE_PLACEMENT_UNKNOWN: "poly.late_settle.placement_unknown",
 	// An ambiguous placement matched to a live venue order (attached) or not (unmatched, once).
-	POLY_LATE_SETTLE_PLACEMENT_RECONCILED: "poly.late_settle.placement_reconciled",
+	POLY_LATE_SETTLE_PLACEMENT_RECONCILED:
+		"poly.late_settle.placement_reconciled",
 	// One-shot boot repair of CLOB-written 50-50 'loser' rows (bug.5086): matched/updated counts are the prod repair count.
 	POLY_MARKET_OUTCOME_CLOB_REPAIR: "poly.market-outcome.clob_repair",
 

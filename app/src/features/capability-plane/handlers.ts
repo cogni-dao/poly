@@ -64,6 +64,7 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
   // task.1791070959 — copy-operations reads. Each gets its OWN terminal event;
   // the two new capabilities are separate Loki streams because they have
   // different cardinality and are alerted on differently.
+	"poly.account.algorithms.v1": EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_COMPLETE,
   "poly.account.copy-setup.v1": EVENT_NAMES.POLY_ACCOUNT_COPY_SETUP_COMPLETE,
   "poly.account.recent-attempts.v1":
     EVENT_NAMES.POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE,
@@ -92,7 +93,7 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
  * `.execute()` on the handle, both of which a transaction provides.
  */
 function asPnlServiceDb(
-  tx: AgentGrantTransaction
+	tx: AgentGrantTransaction,
 ): Parameters<typeof getCopyTradePnlForTenant>[0] {
   return tx as unknown as Parameters<typeof getCopyTradePnlForTenant>[0];
 }
@@ -109,7 +110,7 @@ export const copyTradePnlAccountReadHandler: AccountReadHandler<
     {
       ...(input.since !== undefined ? { since: input.since } : {}),
       ...(input.until !== undefined ? { until: input.until } : {}),
-    }
+		},
   );
 
 /** Terminal-event counts for the P/L rollup. */
@@ -155,7 +156,7 @@ export const copyTradeInvestigationEvidenceAccountReadHandler: AccountReadHandle
  * The executor turns this into the same 400 the route used to raise by hand.
  */
 export function classifyInvestigationEvidenceError(
-  error: unknown
+	error: unknown,
 ): "invalid_input" | undefined {
   return error instanceof InvalidInvestigationCursorError ||
     error instanceof InvalidInvestigationCapturedAtError

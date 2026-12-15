@@ -23,6 +23,7 @@ export {
 } from "./polymarket.adapter.js";
 export {
   type ClobFailureDetails,
+  ClobDispatchFenceError,
   ClobRejectionError,
   FillAccountingPendingError,
   classifyClientError,

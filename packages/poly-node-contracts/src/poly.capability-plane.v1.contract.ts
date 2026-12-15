@@ -31,9 +31,9 @@ import { z } from "zod";
 
 import {
   PolyAccountCopySetupOwnerQuerySchema,
+	PolyAccountRecentAttemptsOwnerQuerySchema,
   polyAccountCopySetupOperation,
   polyAccountRecentAttemptsOperation,
-  PolyAccountRecentAttemptsOwnerQuerySchema,
 } from "./poly.account.copy-operations.v1.contract";
 import {
   PolyAccountMarketDeltasOwnerQuerySchema,
@@ -358,6 +358,53 @@ export const polyAccountReadMarketDeltasOwnerOperation =
     accountFrom: "principal",
   });
 
+export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
+	id: "poly.account.algorithms.v1",
+	summary: "Read account algorithm assignments",
+	input: z.object({ billing_account_id: z.string().min(1).max(128) }),
+	output: z.object({
+		billing_account_id: z.string(),
+        environment: z.string(),
+		algorithms: z.array(
+			z.object({
+				assignmentId: z.string(),
+				algorithmId: z.string(),
+				desiredEnabled: z.boolean().nullable(),
+				revision: z.number().int().nullable(),
+				configStatus: z.enum(["available", "unavailable"]),
+				effectiveConfig: z.record(z.string(), z.unknown()).nullable(),
+				riskStartMs: z.number().nullable(),
+				stopStatus: z
+					.enum(["accepted", "confirming", "confirmed", "unavailable"])
+					.nullable(),
+				stopObservedAt: z.string().nullable(),
+				observation: z.object({
+					observedRevision: z.number().int().nullable(),
+					leaderEpoch: z.number().int().nullable(),
+					buildSha: z.string().nullable(),
+					status: z.string().nullable(),
+					observedAt: z.string().nullable(),
+					freshUntil: z.string().nullable(),
+					availabilityReason: z.enum(["missing", "revision_mismatch", "future_timestamp", "stale", "unconfirmed"]).nullable(),
+				}).nullable(),
+			}),
+		),
+		complete: z.boolean(),
+	}),
+	requiredScope: ACCOUNT_READ_SCOPE,
+	method: "GET",
+	path: "/api/v1/poly/account/algorithms",
+	readOnly: true,
+	accountFrom: "input",
+});
+
+export const polyAccountReadAlgorithmsOwnerOperation =
+	defineAccountReadOperation({
+		...polyAccountReadAlgorithmsOperation,
+		input: z.object({}),
+		accountFrom: "principal",
+	});
+
 /**
  * The account-read catalog. Discovery, handler binding, and terminal-event
  * maps all derive from this one array, so adding a capability without wiring
@@ -373,6 +420,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
   polyAccountReadPortfolioSnapshotOperation,
   polyAccountReadTargetPositionsOperation,
   polyAccountReadMarketDeltasOperation,
+	polyAccountReadAlgorithmsOperation,
 ] as const;
 
 export type PolyAccountReadOperation =

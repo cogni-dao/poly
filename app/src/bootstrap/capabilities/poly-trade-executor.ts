@@ -271,7 +271,7 @@ export interface PolyTradeExecutor {
    * The mirror-pipeline consumes this verbatim; the caller has already
    * selected sizing + client_order_id via `planMirrorFromFill`.
    */
-  placeIntent: (intent: OrderIntent) => Promise<OrderReceipt>;
+  placeIntent: (intent: OrderIntent, dispatchFence?: () => boolean) => Promise<OrderReceipt>;
   /**
    * Autonomous SELL-to-close path. Finds the operator's position for the
    * token, caps size at position value, then routes through `placeIntent`
@@ -665,6 +665,7 @@ async function buildExecutor(
 
   const {
     POLYGON_CONDITIONAL_TOKENS,
+    ClobDispatchFenceError,
     PolymarketClobAdapter,
     PolymarketDataApiClient,
   } = await import("@cogni/poly-market-provider/adapters/polymarket");
@@ -768,14 +769,14 @@ async function buildExecutor(
   // `poly.trade.executor.place_timing`; nested code (authorize statement, the
   // signer wrapper) records into the same record. Every live receipt also carries
   // `receipt.attributes.stage_ms` for the late-settle placed line.
-  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> =>
+  const authorizedPlace = (intent: OrderIntent, dispatchFence?: () => boolean): Promise<OrderReceipt> =>
     runTimedPlacement(
       deps.logger,
       { billing_account_id: billingAccountId, execution_mode: "live" },
       intent,
       async (stage) => {
         const started = Date.now();
-        const receipt = await authorizedPlaceStaged(intent, stage);
+        const receipt = await authorizedPlaceStaged(intent, stage, dispatchFence);
         const adapterStages =
           (receipt.attributes?.stage_ms as Record<string, number> | undefined) ??
           {};
@@ -810,7 +811,8 @@ async function buildExecutor(
 
   const authorizedPlaceStaged = async (
     intent: OrderIntent,
-    stage: PlaceStageTimings
+    stage: PlaceStageTimings,
+    dispatchFence?: () => boolean
   ): Promise<OrderReceipt> => {
     assertDispatchEligible(intent);
     const authorizeStartedAt = Date.now();
@@ -913,9 +915,15 @@ async function buildExecutor(
       },
       "poly-trade-executor: authorized → placeOrder"
     );
+    assertDispatchEligible(intent);
+    if (dispatchFence && !dispatchFence()) throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
     const venueStartedAt = Date.now();
     try {
-      return await livePlace(intent);
+      return await livePlace(dispatchFence ? { ...intent, dispatch_fence: dispatchFence } as OrderIntent : intent);
+    } catch (error) {
+      if (error instanceof ClobDispatchFenceError)
+        throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
+      throw error;
     } finally {
       stage.venue_ms = Date.now() - venueStartedAt;
     }
@@ -1200,7 +1208,7 @@ async function buildPaperOnlyExecutor(
   const { PolymarketClobAdapter } = await import(
     "@cogni/poly-market-provider/adapters/polymarket"
   );
-  const { PaperAdapter } = await import(
+  const { PaperAdapter, PaperDispatchFenceError } = await import(
     "@cogni/poly-market-provider/adapters/paper"
   );
   const { createWalletClient, http } = await import("viem");
@@ -1274,17 +1282,18 @@ async function buildPaperOnlyExecutor(
     metrics: deps.metrics,
   });
 
-  const authorizedPlace = (intent: OrderIntent): Promise<OrderReceipt> =>
+  const authorizedPlace = (intent: OrderIntent, dispatchFence?: () => boolean): Promise<OrderReceipt> =>
     runTimedPlacement(
       deps.logger,
       { billing_account_id: billingAccountId, execution_mode: "paper" },
       intent,
-      (stage) => paperPlaceStaged(intent, stage)
+      (stage) => paperPlaceStaged(intent, stage, dispatchFence)
     );
 
   const paperPlaceStaged = async (
     intent: OrderIntent,
-    stage: PlaceStageTimings
+    stage: PlaceStageTimings,
+    dispatchFence?: () => boolean
   ): Promise<OrderReceipt> => {
     // AUTHORIZED_PLACE_ONLY applies to paper exactly as it does to live: the
     // grant row, its scopes, and its per-order / daily / hourly caps decide.
@@ -1331,9 +1340,14 @@ async function buildPaperOnlyExecutor(
       "poly-trade-executor (paper): authorized → placeOrder"
     );
     deps.paperAbortSignal?.throwIfAborted();
+    if (dispatchFence && !dispatchFence()) throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
     const venueStartedAt = Date.now();
     try {
-      return await paperPlace(intent);
+      return await paperPlace(dispatchFence ? { ...intent, dispatch_fence: dispatchFence } as OrderIntent : intent);
+    } catch (error) {
+      if (error instanceof PaperDispatchFenceError)
+        throw new PolyTradeExecutorError("not_authorized", "Order was not dispatched: dispatch_fence", "dispatch_fence");
+      throw error;
     } finally {
       stage.venue_ms = Date.now() - venueStartedAt;
     }

@@ -14,10 +14,10 @@
 
 "use client";
 
+import { getDaoTreasuryUrl } from "@cogni/node-shared/web3";
 import Link from "next/link";
 import type { ReactElement } from "react";
 import { useTreasurySnapshot } from "@/features/treasury/hooks/useTreasurySnapshot";
-import { getDaoTreasuryUrl } from "@/shared/web3";
 
 /**
  * Formats USDC balance for display (e.g., "3726.42" → "3,726")

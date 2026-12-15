@@ -14,4 +14,5 @@ export {
   PaperAdapter,
   type PaperAdapterConfig,
   PaperAdapterError,
+  PaperDispatchFenceError,
 } from "./paper.adapter.js";

@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import type {
+	CancelOrderOutcome,
+	GetOrderResult,
+	OrderTradeFills,
+	OrderTradeFillsQuery,
+} from "@cogni/poly-market-provider";
+import {
+	finalCancellationObservation,
+	tradeHistoryZeroObservation,
+} from "./ledger-lifecycle";
+import type { LedgerMode, LedgerRow, OrderLedger } from "./order-ledger.types";
+
+const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
+const MARKET_ID_PREFIXES = ["poly:", "prediction-market:polymarket:"] as const;
+const TRADE_READ_SLACK_SEC = 60;
+const ZERO_FILL_SETTLE_MS = 30_000;
+
+function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
+	const direct = row.attributes?.condition_id;
+	if (typeof direct === "string" && CONDITION_ID_RE.test(direct)) return direct;
+	const market = row.attributes?.market_id;
+	if (typeof market === "string") {
+		const prefix = MARKET_ID_PREFIXES.find((p) => market.startsWith(p));
+		const candidate = prefix ? market.slice(prefix.length) : market;
+		if (CONDITION_ID_RE.test(candidate)) return candidate;
+	}
+	return null;
+}
+
+function isFillAccountingPendingError(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const record = error as { name?: unknown; code?: unknown };
+	return (
+		record.name === "FillAccountingPendingError" ||
+		record.code === "fill_accounting_pending"
+	);
+}
+
+/** Process at most one page per pass; only exact venue identities may be canceled. */
+export async function recoverMakerOrders(deps: {
+	ledger: OrderLedger;
+	scan?: {
+		after?: string;
+		afterHasOrderId?: boolean;
+		proof?: boolean;
+		needsProof?: boolean;
+		complete: boolean;
+	};
+	billingAccountId: string;
+	mode: LedgerMode;
+	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
+	read: (orderId: string) => Promise<GetOrderResult>;
+	listOpenOrders?: () => Promise<Array<{ orderId: string }>>;
+	readTrades?: (
+		orderId: string,
+		query: OrderTradeFillsQuery,
+	) => Promise<OrderTradeFills>;
+	report: (fields: Record<string, unknown>) => void;
+}): Promise<boolean> {
+	if (!deps.ledger.listMakerRecoveryPage)
+		throw new Error("maker_recovery_unavailable");
+	const scan = deps.scan ?? { complete: true };
+	let after = scan.after;
+	let complete = scan.complete;
+	let openOrderIdsPromise: Promise<Set<string>> | null = null;
+	const getOpenOrderIds = (): Promise<Set<string>> | null => {
+		if (!deps.listOpenOrders) return null;
+		const listOpenOrders = deps.listOpenOrders;
+		openOrderIdsPromise ??= listOpenOrders().then(
+			(orders) => new Set(orders.map((order) => order.orderId)),
+		);
+		return openOrderIdsPromise;
+	};
+
+	const tryResolveFromTrades = async (opts: {
+		row: LedgerRow;
+		orderId: string;
+		cancelProven: boolean;
+		pendingFillAccounting: boolean;
+		isNotFound: boolean;
+	}): Promise<"resolved" | "unconfirmed"> => {
+		if (!deps.readTrades || (!opts.isNotFound && !opts.pendingFillAccounting)) {
+			return "unconfirmed";
+		}
+		const conditionId = extractConditionId(opts.row);
+		const openPromise = getOpenOrderIds();
+		if (!conditionId || !openPromise) return "unconfirmed";
+		try {
+			const openIds = await openPromise;
+			if (openIds.has(opts.orderId)) return "unconfirmed";
+			const createdMs =
+				opts.row.created_at instanceof Date
+					? opts.row.created_at.getTime()
+					: Number.NaN;
+			const fills = await deps.readTrades(opts.orderId, {
+				market: conditionId,
+				...(Number.isFinite(createdMs)
+					? { afterSec: Math.floor(createdMs / 1000) - TRADE_READ_SLACK_SEC }
+					: {}),
+			});
+			if (fills.orderId !== opts.orderId) return "unconfirmed";
+			if (fills.filledShares > 0) {
+				await deps.ledger.updateStatus({
+					client_order_id: opts.row.client_order_id,
+					order_id: opts.orderId,
+					status: "filled",
+					filled_size_usdc: fills.filledUsdc,
+					...(fills.fillPrice !== null ? { fill_price: fills.fillPrice } : {}),
+					total_shares: fills.filledShares,
+					realized_fill_source: "clob_associated_trades",
+					reason: "quote_session_stopped",
+				});
+				deps.report({
+					phase: "terminal_trade_history",
+					order_id: opts.orderId,
+					venue_status: "filled",
+					filled_shares: fills.filledShares,
+					filled_usdc: fills.filledUsdc,
+				});
+				return "resolved";
+			}
+			// A matched order awaiting trade indexing must never settle as zero-fill canceled.
+			if (opts.pendingFillAccounting) return "unconfirmed";
+			const updatedMs =
+				opts.row.updated_at instanceof Date
+					? opts.row.updated_at.getTime()
+					: Number.NaN;
+			const settledQuiet =
+				Number.isFinite(updatedMs) &&
+				Date.now() - updatedMs >= ZERO_FILL_SETTLE_MS;
+			if (!opts.cancelProven && !settledQuiet) return "unconfirmed";
+			await deps.ledger.updateStatus({
+				client_order_id: opts.row.client_order_id,
+				order_id: opts.orderId,
+				status: "canceled",
+				filled_size_usdc: 0,
+				final_order_observation: tradeHistoryZeroObservation(
+					opts.orderId,
+					new Date().toISOString(),
+				),
+				reason: "quote_session_stopped",
+			});
+			deps.report({
+				phase: "terminal_trade_history",
+				order_id: opts.orderId,
+				venue_status: "canceled",
+			});
+			return "resolved";
+		} catch {
+			return "unconfirmed";
+		}
+	};
+
+	{
+		const rows = await deps.ledger.listMakerRecoveryPage({
+			billingAccountId: deps.billingAccountId,
+			mode: deps.mode,
+			...(scan.proof ? { proof: true } : {}),
+			...(after ? { after, afterHasOrderId: scan.afterHasOrderId } : {}),
+		});
+		let next = 0;
+		await Promise.all(
+			Array.from({ length: Math.min(4, rows.length) }, async () => {
+				for (;;) {
+					const row = rows[next++];
+					if (!row) return;
+					if (!row.order_id) {
+						complete = false;
+						deps.report({
+							phase: "missing_order_id",
+							client_order_id: row.client_order_id,
+						});
+						continue;
+					}
+					try {
+						const raw = row.attributes?.maker_cancel_ack;
+						const ack =
+							raw && typeof raw === "object"
+								? (raw as Record<string, unknown>)
+								: null;
+						let cancelProven =
+							ack?.source === "venue_cancel_ack" &&
+							ack.billing_account_id === deps.billingAccountId &&
+							ack.mode === deps.mode &&
+							ack.order_id === row.order_id &&
+							typeof ack.observed_at === "string";
+						if (!cancelProven) {
+							const outcome = await deps.cancel(row.order_id).catch(() => {
+								deps.report({ phase: "cancel_failed", order_id: row.order_id });
+								return null;
+							});
+							if (outcome?.status === "canceled") {
+								if (!deps.ledger.recordMakerCancelAck)
+									throw new Error("maker_cancel_ack_store_unavailable");
+								await deps.ledger.recordMakerCancelAck({
+									billingAccountId: deps.billingAccountId,
+									mode: deps.mode,
+									clientOrderId: row.client_order_id,
+									orderId: row.order_id,
+									observedAt: new Date().toISOString(),
+								});
+								cancelProven = true;
+							}
+						}
+						let pendingFillAccounting = false;
+						const result = await deps.read(row.order_id).catch((err) => {
+							pendingFillAccounting = isFillAccountingPendingError(err);
+							return null;
+						});
+						if (
+							result &&
+							"found" in result &&
+							result.found.order_id !== row.order_id
+						) {
+							complete = false;
+							deps.report({
+								phase: "order_identity_mismatch",
+								order_id: row.order_id,
+							});
+							continue;
+						}
+						if (
+							!result ||
+							!("found" in result) ||
+							(result.found.status !== "filled" &&
+								result.found.status !== "canceled")
+						) {
+							const isNotFound =
+								result !== null &&
+								"status" in result &&
+								result.status === "not_found";
+							const resolved = await tryResolveFromTrades({
+								row,
+								orderId: row.order_id,
+								cancelProven,
+								pendingFillAccounting,
+								isNotFound,
+							});
+							if (resolved === "resolved") continue;
+							if (!cancelProven || (result && "found" in result))
+								complete = false;
+							deps.report({
+								phase: cancelProven
+									? "cancel_ack_verified"
+									: "read_unconfirmed",
+								order_id: row.order_id,
+							});
+							continue;
+						}
+						const receipt = result.found;
+						deps.report({
+							phase: "terminal_read",
+							order_id: row.order_id,
+							venue_status: receipt.status,
+						});
+						const fillSource = receipt.attributes?.realizedFillSource;
+						const realizedFillSource =
+							fillSource === "clob_associated_trades" ||
+							fillSource === "paper_order_receipt"
+								? fillSource
+								: row.mode === "paper" && fillSource === undefined
+									? ("paper_order_receipt" as const)
+									: undefined;
+						const finalObservation =
+							receipt.status === "canceled"
+								? finalCancellationObservation(
+										row,
+										receipt,
+										new Date().toISOString(),
+									)
+								: undefined;
+						await deps.ledger.updateStatus({
+							client_order_id: row.client_order_id,
+							order_id: row.order_id,
+							status: receipt.status,
+							filled_size_usdc: receipt.filled_size_usdc,
+							...(receipt.fill_price === undefined
+								? {}
+								: { fill_price: receipt.fill_price }),
+							...(receipt.total_shares === undefined
+								? {}
+								: { total_shares: receipt.total_shares }),
+							...(receipt.fees_usdc === undefined
+								? {}
+								: { fees_usdc: receipt.fees_usdc }),
+							...(realizedFillSource
+								? { realized_fill_source: realizedFillSource }
+								: {}),
+							...(finalObservation
+								? { final_order_observation: finalObservation }
+								: {}),
+							reason: "quote_session_stopped",
+						});
+					} catch {
+						complete = false;
+						deps.report({ phase: "recovery_failed", order_id: row.order_id });
+					}
+				}
+			}),
+		);
+		if (rows.length < 100) {
+			delete scan.after;
+			delete scan.afterHasOrderId;
+			if (!scan.proof && scan.needsProof) {
+				scan.proof = true;
+				delete scan.needsProof;
+				scan.complete = true;
+				return false;
+			}
+			delete scan.proof;
+			scan.complete = true;
+			return complete;
+		}
+		after = rows[rows.length - 1]?.client_order_id;
+		if (!after) throw new Error("maker_recovery_cursor_missing");
+		scan.after = after;
+		if (!scan.proof) scan.needsProof = true;
+		scan.afterHasOrderId = Boolean(rows[rows.length - 1]?.order_id);
+		scan.complete = complete;
+		return false;
+	}
+}

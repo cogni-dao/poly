@@ -56,23 +56,24 @@ import {
 } from "@/components/kit/data-display/activity-chart-utils";
 import type { RunCardData } from "@/components/kit/data-display/RunCard";
 import { cn } from "@/shared/util/cn";
+import { NODE_GOALS_HOST } from "../_components/goals-host";
 import { fetchActivity } from "../activity/_api/fetchActivity";
 import { workItemClient } from "../work/_api/fetchWorkItems";
-import { NODE_GOALS_HOST } from "../_components/goals-host";
 import { WorkItemDetail } from "../work/_components/WorkItemDetail";
 import { StatusPill, TypeIcon } from "../work/_components/work-item-icons";
 import { postPolymarketRefresh } from "./_api/fetchPolymarketRefresh";
 import { fetchRuns } from "./_api/fetchRuns";
-import {
-  WalletDashboardProvider,
-  WALLET_DASHBOARD_QUERY_KEY,
-  invalidateWalletDashboardSnapshot,
-} from "./_hooks/useWalletDashboard";
 import { CopyTargetControlPanel } from "./_components/CopyTargetControlPanel";
 import { ExecutionActivityCard } from "./_components/ExecutionActivityCard";
+import { MakerControlPanel } from "./_components/MakerControlPanel";
 import { MirrorAttemptsCard } from "./_components/MirrorAttemptsCard";
 import { OperatorWalletChartsRow } from "./_components/OperatorWalletChartsRow";
 import { TradingWalletCard } from "./_components/TradingWalletCard";
+import {
+  invalidateWalletDashboardSnapshot,
+  WALLET_DASHBOARD_QUERY_KEY,
+  WalletDashboardProvider,
+} from "./_hooks/useWalletDashboard";
 
 type Tab = "user" | "system";
 
@@ -195,7 +196,7 @@ async function fetchOpenWorkPage(
 
 /* ─── main view ─── */
 
-export function DashboardView(): ReactElement {
+export function DashboardView({ principalId }: { principalId: string }): ReactElement {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("user");
   const [activityRange, setActivityRange] = useState<TimeRange>("1d");
@@ -354,6 +355,7 @@ export function DashboardView(): ReactElement {
       </div>
 
       {/* Polymarket primary section (top of fold) */}
+      <MakerControlPanel principalId={principalId} />
       <CopyTargetControlPanel />
       <WalletDashboardProvider>
         <TradingWalletCard />

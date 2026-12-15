@@ -861,6 +861,12 @@ export interface OrderLedger {
    */
   listOpenOrPending(opts?: ListOpenOrPendingOptions): Promise<LedgerRow[]>;
 
+  /** Exhaustive keyset pages for recovery, scoped to one maker account and venue. */
+  recordMakerCancelAck?(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void>;
+  listMakerRecoveryPage?(opts: { billingAccountId: string; mode: LedgerMode; after?: string; afterHasOrderId?: boolean; proof?: boolean }): Promise<LedgerRow[]>;
+  /** Distinct (account, mode) pairs with unresolved market-maker rows, bounded to 100. */
+  listUnresolvedMakerAccounts?(): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>>;
+
   /**
    * Overwrite `status` (and optionally `filled_size_usdc` / `order_id`) on
    * the row identified by `client_order_id`. Touches `updated_at`.
