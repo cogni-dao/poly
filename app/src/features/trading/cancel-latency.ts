@@ -118,10 +118,17 @@ export interface CancelLatencySelection<T> {
  */
 export function selectCancelLatencySamples<T extends Record<string, unknown>>(
 	records: readonly T[],
-	filter: { buildSha: string; billingAccountId?: string | null },
+	filter: {
+		buildSha: string;
+		billingAccountId?: string | null;
+		includePaths?: readonly string[];
+	},
 ): CancelLatencySelection<T> {
 	const want = filter.buildSha.toLowerCase();
 	if (want.length < 7) throw new Error("buildSha needs at least 7 characters");
+	const allowedPaths: ReadonlySet<unknown> = filter.includePaths
+		? new Set(filter.includePaths)
+		: SAMPLE_PATHS;
 	let droppedOtherBuild = 0;
 	let droppedOtherAccount = 0;
 	const samples: Array<{ record: T; ms: number }> = [];
@@ -141,7 +148,7 @@ export function selectCancelLatencySamples<T extends Record<string, unknown>>(
 			continue;
 		}
 		buildRecords.push(record);
-		if (!SAMPLE_PATHS.has(record.path)) continue;
+		if (!allowedPaths.has(record.path)) continue;
 		if (record.trigger_reason !== SAMPLE_TRIGGER) continue;
 		if (record.still_owned === true) {
 			samples.push({ record, ms: CENSORED_CANCEL_MS });
