@@ -22,18 +22,18 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
 	ALGORITHM_DEFINITIONS,
 	evaluateAlgorithm,
-} from "@/features/copy-trade/algorithm-registry";
+} from "@/features/algorithms";
 import {
 	isInputSnapshotForeignKeyViolation,
 	type PersistPositionGapPlanInput,
 	PositionGapRuntimeStore,
-} from "@/features/copy-trade/position-gap-runtime-store";
-import { planPositionGapBook } from "@/features/copy-trade/position-gap-v3/batch-plan";
+} from "@/features/algorithms/copy-trade/runtime";
+import { planPositionGapBook } from "@/features/algorithms/copy-trade/planner/position-gap-v3/batch-plan";
 import {
 	joinPositionGapInput,
 	type PositionGapBookFactsV3,
 	type PositionGapRunFactsV1,
-} from "@/features/copy-trade/position-gap-v3/input-split";
+} from "@/features/algorithms/copy-trade";
 import { billingAccounts, users } from "@/shared/db/schema";
 import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 

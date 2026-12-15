@@ -323,7 +323,7 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 
 	it("records only a trusted adapter fence as non-execution for stop recovery", async () => {
 		const { startQuoteSession } = await import("@/features/trading/quote-session");
-		const { recoverMakerOrders } = await import("@/features/trading/maker-stop-recovery");
+		const { recoverMakerOrders } = await import("@/features/algorithms/market-maker/runtime");
 		const { ledgerCountedIntentUsdc } = await import("@/features/trading/ledger-lifecycle");
 		for (const refused of [true, false]) {
 			const send = vi.fn().mockRejectedValue(new Error("network lost after send"));

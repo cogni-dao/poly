@@ -18,7 +18,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startCopyTradeReconciler } from "@/bootstrap/copy-trade-reconciler";
-import type { EnumeratedTarget } from "@/features/copy-trade/target-source";
+import type { EnumeratedTarget } from "@/features/algorithms/copy-trade/runtime";
 
 const RECONCILE_MS = 30_000;
 

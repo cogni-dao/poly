@@ -13,7 +13,7 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { buildPositionGapBuyIntent } from "@/features/copy-trade/position-gap-actor";
+import { buildPositionGapBuyIntent } from "@/features/algorithms/copy-trade/runtime";
 import { derivePaperAccountAddress } from "@/features/paper-accounts";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { persistPositionGapTargetSnapshot } from "@/features/wallet-analysis/server/copy-target-position-hydration-service";

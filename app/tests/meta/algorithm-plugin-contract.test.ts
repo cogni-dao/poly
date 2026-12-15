@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/meta/algorithm-plugin-contract`
+ * Purpose: Mechanically enforce the `app/src/features/algorithms/` plugin layout,
+ *   pure planner/barrel invariants, cross-family isolation, `TRADING_IS_GENERIC`,
+ *   `capability-plane` isolation, and zero stranded `features/copy-trade` paths
+ *   using TypeScript AST analysis in the CI `unit` lane.
+ * Scope: Static AST & structural conformance across `app/src/` and `app/tests/`.
+ * Links: story.5042, https://poly.cognidao.org/knowledge/poly-algorithm-contract
+ * @internal
+ */
+
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+import { describe, expect, it } from "vitest";
+import {
+	ALGORITHM_DEFINITIONS,
+	ALGORITHM_FAMILY_IDS,
+	ALGORITHM_PLUGINS,
+	getAlgorithmControlDescriptor,
+	getAlgorithmPlugin,
+	POLY_ALGORITHM_IDS,
+} from "@/features/algorithms";
+
+const APP_ROOT = process.cwd();
+const ALGORITHMS_DIR = path.resolve(APP_ROOT, "src/features/algorithms");
+const TRADING_DIR = path.resolve(APP_ROOT, "src/features/trading");
+const CAPABILITY_PLANE_DIR = path.resolve(
+	APP_ROOT,
+	"src/features/capability-plane",
+);
+const BOOTSTRAP_DIR = path.resolve(APP_ROOT, "src/bootstrap");
+const LEGACY_COPY_TRADE_DIR = path.resolve(APP_ROOT, "src/features/copy-trade");
+
+interface ParsedModuleFacts {
+	imports: Array<{ specifier: string; namedImports: string[] }>;
+	impureCalls: string[];
+}
+
+function walkTsFiles(dir: string): string[] {
+	if (!existsSync(dir)) return [];
+	const out: string[] = [];
+	for (const entry of readdirSync(dir)) {
+		if (entry === "node_modules" || entry === "__arch_probes__") continue;
+		const full = path.join(dir, entry);
+		const st = statSync(full);
+		if (st.isDirectory()) {
+			out.push(...walkTsFiles(full));
+		} else if (
+			st.isFile() &&
+			(entry.endsWith(".ts") || entry.endsWith(".tsx"))
+		) {
+			out.push(full);
+		}
+	}
+	return out.sort();
+}
+
+function parseModuleFacts(fileName: string, source: string): ParsedModuleFacts {
+	const sf = ts.createSourceFile(
+		fileName,
+		source,
+		ts.ScriptTarget.Latest,
+		true,
+		fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+	);
+	const imports: Array<{ specifier: string; namedImports: string[] }> = [];
+	const impureCalls: string[] = [];
+
+	function addImport(specifier: string, namedImports: string[]) {
+		imports.push({ specifier, namedImports });
+	}
+
+	function visit(node: ts.Node) {
+		if (
+			ts.isImportDeclaration(node) &&
+			ts.isStringLiteral(node.moduleSpecifier)
+		) {
+			const named: string[] = [];
+			const nb = node.importClause?.namedBindings;
+			if (nb && ts.isNamedImports(nb)) {
+				for (const el of nb.elements) named.push(el.name.text);
+			}
+			addImport(node.moduleSpecifier.text, named);
+		} else if (
+			ts.isExportDeclaration(node) &&
+			node.moduleSpecifier &&
+			ts.isStringLiteral(node.moduleSpecifier)
+		) {
+			const named: string[] = [];
+			if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+				for (const el of node.exportClause.elements) named.push(el.name.text);
+			}
+			addImport(node.moduleSpecifier.text, named);
+		} else if (ts.isCallExpression(node)) {
+			const firstArg = node.arguments[0];
+			if (
+				node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+				firstArg &&
+				ts.isStringLiteral(firstArg)
+			) {
+				addImport(firstArg.text, []);
+			} else if (ts.isIdentifier(node.expression)) {
+				const fn = node.expression.text;
+				if (
+					fn === "fetch" ||
+					fn === "setTimeout" ||
+					fn === "setInterval" ||
+					fn === "randomUUID"
+				) {
+					impureCalls.push(`${fn}()`);
+				}
+			} else if (ts.isPropertyAccessExpression(node.expression)) {
+				const target = node.expression.expression;
+				const prop = node.expression.name.text;
+				if (ts.isIdentifier(target)) {
+					if (
+						(target.text === "Date" && prop === "now") ||
+						(target.text === "Math" && prop === "random") ||
+						(target.text === "performance" && prop === "now") ||
+						target.text === "console"
+					) {
+						impureCalls.push(`${target.text}.${prop}()`);
+					}
+				}
+			}
+		} else if (
+			ts.isNewExpression(node) &&
+			ts.isIdentifier(node.expression) &&
+			node.expression.text === "Date"
+		) {
+			impureCalls.push("new Date()");
+		} else if (
+			ts.isPropertyAccessExpression(node) &&
+			ts.isIdentifier(node.expression) &&
+			node.expression.text === "process" &&
+			node.name.text === "env"
+		) {
+			impureCalls.push("process.env");
+		}
+		ts.forEachChild(node, visit);
+	}
+
+	visit(sf);
+	return { imports, impureCalls };
+}
+
+const PURE_FORBIDDEN_PREFIXES = [
+	"@/adapters",
+	"@/bootstrap",
+	"@/app",
+	"@/features/trading",
+	"@/features/wallet-watch",
+	"@/features/capability-plane",
+	"@/shared/observability",
+	"@cogni/db-client",
+	"@cogni/db-schema",
+	"@cogni/poly-db-schema",
+	"drizzle-orm",
+	"node:fs",
+	"node:net",
+	"node:http",
+	"node:https",
+	"node:child_process",
+	"node:process",
+] as const;
+
+function findPureModuleViolations(
+	fileName: string,
+	source: string,
+	options: { relativeOnly?: boolean } = {},
+): string[] {
+	const { imports, impureCalls } = parseModuleFacts(fileName, source);
+	const violations = [...impureCalls];
+	for (const imp of imports) {
+		const spec = imp.specifier;
+		if (options.relativeOnly) {
+			if (!spec.startsWith("./")) {
+				violations.push(`non-relative import: ${spec}`);
+			}
+			continue;
+		}
+		if (
+			spec === "./runtime" ||
+			spec.startsWith("./runtime/") ||
+			spec.includes("/runtime")
+		) {
+			violations.push(`pure-to-runtime import: ${spec}`);
+		}
+		if (spec === "node:crypto") {
+			const bad = imp.namedImports.filter((n) => n !== "createHash");
+			if (bad.length > 0 || imp.namedImports.length === 0) {
+				violations.push(
+					`forbidden node:crypto import: ${bad.join(",") || "*"}`,
+				);
+			}
+			continue;
+		}
+		if (
+			PURE_FORBIDDEN_PREFIXES.some(
+				(p) => spec === p || spec.startsWith(`${p}/`),
+			)
+		) {
+			violations.push(`forbidden pure import: ${spec}`);
+		}
+	}
+	return violations;
+}
+
+function findCrossFamilyViolations(
+	family: string,
+	fileName: string,
+	source: string,
+): string[] {
+	const { imports } = parseModuleFacts(fileName, source);
+	const violations: string[] = [];
+	const otherFamilies = ALGORITHM_FAMILY_IDS.filter((f) => f !== family);
+	for (const { specifier } of imports) {
+		for (const other of otherFamilies) {
+			if (
+				specifier === `@/features/algorithms/${other}` ||
+				specifier.startsWith(`@/features/algorithms/${other}/`) ||
+				specifier === `../${other}` ||
+				specifier.startsWith(`../${other}/`) ||
+				specifier.startsWith(`../../${other}/`)
+			) {
+				violations.push(
+					`cross-family import (${family} -> ${other}): ${specifier}`,
+				);
+			}
+		}
+	}
+	return violations;
+}
+
+function findLayerViolations(
+	layer: "algorithms" | "trading" | "capability-plane" | "bootstrap",
+	fileName: string,
+	source: string,
+): string[] {
+	const { imports } = parseModuleFacts(fileName, source);
+	const violations: string[] = [];
+	for (const { specifier } of imports) {
+		if (layer === "algorithms") {
+			if (
+				specifier.startsWith("@/adapters") ||
+				specifier.startsWith("@/bootstrap") ||
+				specifier.startsWith("@/app")
+			) {
+				violations.push(`algorithms layer violation: ${specifier}`);
+			}
+		} else if (layer === "trading") {
+			if (
+				specifier.startsWith("@/features/algorithms") ||
+				specifier.startsWith("@/features/copy-trade") ||
+				specifier.startsWith("@/features/wallet-watch")
+			) {
+				violations.push(`TRADING_IS_GENERIC violation: ${specifier}`);
+			}
+		} else if (layer === "capability-plane") {
+			if (
+				/^@\/features\/algorithms\/[^/]+\/(?:planner|runtime)(?:\/|$)/.test(
+					specifier,
+				)
+			) {
+				violations.push(
+					`capability-plane algorithm internal import: ${specifier}`,
+				);
+			}
+		} else if (layer === "bootstrap") {
+			if (/^@\/features\/algorithms\/[^/]+\/planner(?:\/|$)/.test(specifier)) {
+				violations.push(`bootstrap planner internal import: ${specifier}`);
+			}
+		}
+	}
+	return violations;
+}
+
+describe("Poly algorithm plugin layout and AST enforcement", () => {
+	it("AST guards reject synthetic boundary violations and accept legitimate modules", () => {
+		expect(
+			findPureModuleViolations(
+				"plan.ts",
+				'import { createHash } from "node:crypto";\nimport type { Foo } from "./types";\nexport const x = 1;',
+			),
+		).toEqual([]);
+
+		expect(
+			findPureModuleViolations(
+				"plan.ts",
+				'import { db } from "@/adapters/server/db";\nimport { createOrderLedger } from "@/features/trading";\nconst t = Date.now();\nconst e = process.env.FOO;',
+			),
+		).toEqual([
+			"Date.now()",
+			"process.env",
+			"forbidden pure import: @/adapters/server/db",
+			"forbidden pure import: @/features/trading",
+		]);
+
+		expect(
+			findPureModuleViolations("definition.ts", 'export * from "./runtime";'),
+		).toEqual(["pure-to-runtime import: ./runtime"]);
+
+		expect(
+			findCrossFamilyViolations(
+				"late-settle",
+				"runtime.ts",
+				'import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";',
+			),
+		).toEqual([
+			"cross-family import (late-settle -> market-maker): @/features/algorithms/market-maker",
+		]);
+
+		expect(
+			findLayerViolations(
+				"trading",
+				"order-ledger.ts",
+				'import { evaluateAlgorithm } from "@/features/algorithms";',
+			),
+		).toEqual(["TRADING_IS_GENERIC violation: @/features/algorithms"]);
+
+		expect(
+			findLayerViolations(
+				"bootstrap",
+				"copy-trade-mirror.job.ts",
+				'import { planMirrorFromFill } from "@/features/algorithms/copy-trade/planner/plan-mirror";',
+			),
+		).toEqual([
+			"bootstrap planner internal import: @/features/algorithms/copy-trade/planner/plan-mirror",
+		]);
+
+		expect(
+			findLayerViolations(
+				"capability-plane",
+				"algorithm-control-handler.ts",
+				'import { startMakerControlRuntime } from "@/features/algorithms/market-maker/runtime";',
+			),
+		).toEqual([
+			"capability-plane algorithm internal import: @/features/algorithms/market-maker/runtime",
+		]);
+	});
+
+	it("registers all family plugins and control descriptors, failing closed on unknowns", () => {
+		expect(Object.keys(ALGORITHM_PLUGINS).sort()).toEqual(
+			[...ALGORITHM_FAMILY_IDS].sort(),
+		);
+		expect(Object.isFrozen(ALGORITHM_PLUGINS)).toBe(true);
+		expect(Object.keys(ALGORITHM_DEFINITIONS).sort()).toEqual(
+			[...POLY_ALGORITHM_IDS].sort(),
+		);
+		for (const id of POLY_ALGORITHM_IDS) {
+			const ctrl = getAlgorithmControlDescriptor(id);
+			expect(ctrl).toBeDefined();
+			expect(ALGORITHM_FAMILY_IDS).toContain(ctrl?.family);
+		}
+		expect(getAlgorithmPlugin("unknown-family")).toBeUndefined();
+		expect(getAlgorithmControlDescriptor("poly.nonexistent")).toBeUndefined();
+		expect(getAlgorithmControlDescriptor("poly.late-settle")).toMatchObject({
+			family: "late-settle",
+			controlSurface: "lane_assignment",
+			supportsAccountWrite: false,
+		});
+		expect(
+			getAlgorithmControlDescriptor("poly.market-maker.two-sided"),
+		).toMatchObject({
+			family: "market-maker",
+			controlSurface: "account_algorithm_control",
+			capabilityIds: [
+				"poly.account.algorithms.v1",
+				"poly.account.algorithms-apply.v1",
+			],
+			supportsAccountWrite: true,
+		});
+	});
+
+	it("every family directory under features/algorithms/ conforms to the required plugin structure", () => {
+		const dirs = readdirSync(ALGORITHMS_DIR)
+			.filter((name) => {
+				if (name.startsWith("__")) return false;
+				return statSync(path.join(ALGORITHMS_DIR, name)).isDirectory();
+			})
+			.sort();
+		expect(dirs).toEqual([...ALGORITHM_FAMILY_IDS].sort());
+
+		for (const family of dirs) {
+			const familyDir = path.join(ALGORITHMS_DIR, family);
+			expect(existsSync(path.join(familyDir, "index.ts"))).toBe(true);
+			expect(existsSync(path.join(familyDir, "definition.ts"))).toBe(true);
+			expect(existsSync(path.join(familyDir, "control.ts"))).toBe(true);
+			expect(existsSync(path.join(familyDir, "runtime/index.ts"))).toBe(true);
+			const plannerFiles = walkTsFiles(path.join(familyDir, "planner"));
+			expect(plannerFiles.length).toBeGreaterThan(0);
+		}
+	});
+
+	it("enforces zero I/O and pure imports on contract, registry, pure barrels, definitions, controls, and planners", () => {
+		const rootPureFiles = ["index.ts", "contract.ts", "registry.ts"].map((f) =>
+			path.join(ALGORITHMS_DIR, f),
+		);
+		for (const file of rootPureFiles) {
+			const src = readFileSync(file, "utf8");
+			expect(findPureModuleViolations(file, src), file).toEqual([]);
+		}
+
+		for (const family of ALGORITHM_FAMILY_IDS) {
+			const familyDir = path.join(ALGORITHMS_DIR, family);
+			for (const pureEntry of ["index.ts", "definition.ts", "control.ts"]) {
+				const file = path.join(familyDir, pureEntry);
+				const src = readFileSync(file, "utf8");
+				expect(findPureModuleViolations(file, src), file).toEqual([]);
+			}
+			const plannerDir = path.join(familyDir, "planner");
+			for (const file of walkTsFiles(plannerDir)) {
+				const src = readFileSync(file, "utf8");
+				expect(
+					findPureModuleViolations(file, src, {
+						relativeOnly: family === "market-maker",
+					}),
+					file,
+				).toEqual([]);
+			}
+		}
+	});
+
+	it("enforces no cross-family imports and hexagonal boundaries across algorithms, trading, capability-plane, and bootstrap", () => {
+		for (const family of ALGORITHM_FAMILY_IDS) {
+			const familyDir = path.join(ALGORITHMS_DIR, family);
+			for (const file of walkTsFiles(familyDir)) {
+				const src = readFileSync(file, "utf8");
+				expect(findCrossFamilyViolations(family, file, src), file).toEqual([]);
+				expect(findLayerViolations("algorithms", file, src), file).toEqual([]);
+			}
+		}
+
+		for (const file of walkTsFiles(TRADING_DIR)) {
+			const src = readFileSync(file, "utf8");
+			expect(findLayerViolations("trading", file, src), file).toEqual([]);
+		}
+
+		for (const file of walkTsFiles(CAPABILITY_PLANE_DIR)) {
+			const src = readFileSync(file, "utf8");
+			expect(findLayerViolations("capability-plane", file, src), file).toEqual(
+				[],
+			);
+		}
+
+		for (const file of walkTsFiles(BOOTSTRAP_DIR)) {
+			const src = readFileSync(file, "utf8");
+			expect(findLayerViolations("bootstrap", file, src), file).toEqual([]);
+		}
+	});
+
+	it("enforces REGISTRY_IS_THE_ONLY_PLANNER_SEAM against direct planner calls in runtimes and bootstrap", () => {
+		const rawPlanners = [
+			"planMirrorFromFill",
+			"planPositionGapBook",
+			"planLateSettle",
+			"planTwoSidedQuotes",
+		];
+		const checkRoots = [
+			...ALGORITHM_FAMILY_IDS.map((f) =>
+				path.join(ALGORITHMS_DIR, f, "runtime"),
+			),
+			BOOTSTRAP_DIR,
+		];
+		for (const dir of checkRoots) {
+			for (const file of walkTsFiles(dir)) {
+				const rel = path.relative(APP_ROOT, file);
+				const src = readFileSync(file, "utf8");
+				const { imports } = parseModuleFacts(file, src);
+				for (const imp of imports) {
+					for (const raw of rawPlanners) {
+						if (!imp.namedImports.includes(raw)) continue;
+						// Documented exception: market-maker/runtime/runtime.ts frameCancels() synchronous pre-check.
+						const isAllowedFramePrecheck =
+							rel ===
+								"src/features/algorithms/market-maker/runtime/runtime.ts" &&
+							raw === "planTwoSidedQuotes";
+						expect(
+							isAllowedFramePrecheck,
+							`Direct raw planner import ${raw} in ${rel}`,
+						).toBe(true);
+					}
+				}
+			}
+		}
+	});
+
+	it("retires features/copy-trade/ and leaves zero stale imports across src, tests, and app/scripts", () => {
+		expect(existsSync(LEGACY_COPY_TRADE_DIR)).toBe(false);
+		const stalePattern =
+			/(?:@\/features\/copy-trade|src\/features\/copy-trade|@\/features\/trading\/maker-|@\/features\/capability-plane\/maker-control-store)/;
+		const scanDirs = [
+			path.resolve(APP_ROOT, "src"),
+			path.resolve(APP_ROOT, "tests"),
+			path.resolve(APP_ROOT, "scripts"),
+		];
+		const selfFile = path.resolve(
+			APP_ROOT,
+			"tests/meta/algorithm-plugin-contract.test.ts",
+		);
+		for (const dir of scanDirs) {
+			for (const file of walkTsFiles(dir)) {
+				if (file === selfFile) continue;
+				const src = readFileSync(file, "utf8");
+				const { imports } = parseModuleFacts(file, src);
+				for (const imp of imports) {
+					expect(
+						stalePattern.test(imp.specifier),
+						`Stale legacy import ${imp.specifier} in ${path.relative(APP_ROOT, file)}`,
+					).toBe(false);
+				}
+			}
+		}
+	});
+});

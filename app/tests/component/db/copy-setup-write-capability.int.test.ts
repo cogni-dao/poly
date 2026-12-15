@@ -69,7 +69,7 @@ import {
   PATCH as patchTargetRoute,
 } from "@/app/api/v1/poly/copy-trade/targets/[id]/route";
 import { POST as createTargetRoute } from "@/app/api/v1/poly/copy-trade/targets/route";
-import { targetIdFromWallet } from "@/features/copy-trade/target-id";
+import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 import { derivePaperAccountAddress } from "@/features/paper-accounts";
 import { billingAccounts, users } from "@/shared/db/schema";
 

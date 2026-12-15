@@ -10,10 +10,10 @@
  * Scope: Wiring only: construction of one session. No hardcoded account
  *   assignments or boot seeding; default is disabled until configured and
  *   enabled via `poly.account:write`.
- *   The planner lives in `features/copy-trade/market-maker/`, the decision
- *   composition in `features/copy-trade/market-maker-runtime.ts`, the facts
- *   feed and the lane in `features/copy-trade/market-maker-lane/`, and the
- *   serial session in `features/trading/quote-session.ts`.
+ *   The planner lives in `features/algorithms/market-maker/planner/`, the
+ *   decision composition, facts feed, and lane live in
+ *   `features/algorithms/market-maker/runtime/`, and the serial session
+ *   lives in `features/trading/quote-session.ts`.
  * Invariants:
  *   - DEFAULT_DISABLED — only account rows in `poly_algorithm_controls` with
  *     `desired_enabled = 1` and a schema-valid policy start a lane.
@@ -30,21 +30,19 @@
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { MarketMakerPlannerConfig } from "@cogni/poly-node-contracts";
-import { MarketMakerConfigSchema } from "@/features/copy-trade/algorithm-registry";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerConfig,
-} from "@/features/copy-trade/market-maker/plan";
-import {
-	type MarketMakerMarketSelector,
-	type MarketMakerSessionHandle,
-	marketMakerSlateSize,
-} from "@/features/copy-trade/market-maker-lane/lane";
+	MarketMakerConfigSchema,
+} from "@/features/algorithms/market-maker";
 import {
 	createMarketMakerRuntime,
 	type MarketMakerAssignment,
 	type MarketMakerFactsFeed,
-} from "@/features/copy-trade/market-maker-runtime";
+	type MarketMakerMarketSelector,
+	type MarketMakerSessionHandle,
+	marketMakerSlateSize,
+} from "@/features/algorithms/market-maker/runtime";
 import {
 	type OrderLedger,
 	type QuoteVenuePort,

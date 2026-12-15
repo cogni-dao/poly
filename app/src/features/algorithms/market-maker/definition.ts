@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/algorithms/market-maker/definition`
+ * Purpose: Pure `AlgorithmDefinition` and plugin registration for
+ *   `poly.market-maker.two-sided`.
+ * Scope: Pure validation and decision adapter only. Zero I/O.
+ * @public
+ */
+
+import { z } from "zod";
+import {
+	type AlgorithmDefinition,
+	type AlgorithmPlugin,
+	type CanonicalAlgorithmDecision,
+	type RegisteredAlgorithmDefinition,
+	schemaParser,
+} from "../contract";
+import { MARKET_MAKER_CONTROL } from "./control";
+import {
+	joinMarketMakerInput,
+	MARKET_MAKER_INPUT_CONTRACT_V1,
+	splitMarketMakerInput,
+} from "./planner/input-split";
+import {
+	type MarketMakerConfig,
+	type MarketMakerInput,
+	type MarketMakerPlan,
+	planTwoSidedQuotes,
+} from "./planner/plan";
+
+export const MarketMakerConfigSchema = z
+	.object({
+		observationSlots: z.number().int().min(1).max(50).optional(),
+		lookaheadMs: z.number().int().min(60_000).max(86_400_000).optional(),
+		firstEntryWindowMs: z.number().int().min(1_000).max(60_000).optional(),
+		pairSum: z.number().gt(0).lt(2),
+		levels: z.literal(1),
+		sizeShares: z.number().positive(),
+		maxSpreadCents: z.number().positive(),
+		inventoryCapShares: z.number().positive(),
+		marketCapUsd: z.number().positive(),
+		// Engine version 1 (task.1791071074): the realized-leg cap; false = version 0.
+		realizedLegCap: z.boolean(),
+	})
+	.strict();
+
+function marketMakerInputParser(
+	value: unknown,
+):
+	| Readonly<{ success: true; data: MarketMakerInput }>
+	| Readonly<{ success: false }> {
+	if (!value || typeof value !== "object") return { success: false };
+	const candidate = value as Partial<MarketMakerInput>;
+	if (
+		typeof candidate.nowMs !== "number" ||
+		!Number.isFinite(candidate.nowMs) ||
+		typeof candidate.conditionId !== "string" ||
+		!Array.isArray(candidate.tokens) ||
+		!Array.isArray(candidate.ownOrders)
+	) {
+		return { success: false };
+	}
+	return { success: true, data: value as MarketMakerInput };
+}
+
+function marketMakerDecision(
+	input: MarketMakerInput,
+	config: MarketMakerConfig,
+): CanonicalAlgorithmDecision {
+	const plan: MarketMakerPlan = planTwoSidedQuotes(input, config);
+	const marketId = `prediction-market:polymarket:${input.conditionId}`;
+	return {
+		status:
+			plan.status === "blocked"
+				? "blocked"
+				: plan.intents.length > 0 || plan.cancels.length > 0
+					? "ready"
+					: "skipped",
+		reason: plan.reason,
+		orders: plan.intents.map((quote) => ({
+			market_id: marketId,
+			condition_id: input.conditionId,
+			token_id: quote.tokenId,
+			outcome: quote.outcome,
+			side: "BUY" as const,
+			size_usdc: quote.sizeUsdc,
+			shares: quote.shares,
+			limit_price: quote.limitPrice,
+			position_branch: "market_maker",
+		})),
+		cancellations: plan.cancels.map((cancel) => ({
+			order_id: cancel.orderId,
+			reason: cancel.reason,
+			condition_id: input.conditionId,
+			token_id: cancel.tokenId,
+		})),
+		diagnostics: { source_plan: plan },
+	};
+}
+
+export const marketMakerDefinition: AlgorithmDefinition<
+	MarketMakerInput,
+	MarketMakerConfig
+> = Object.freeze({
+	algorithmId: "poly.market-maker.two-sided",
+	// Engine version 1: the realized-leg cap (market-maker-pricing-engine §Versions).
+	codeVersion: "market-maker/two-sided-v1",
+	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V1,
+	configSchemaVersion: "market-maker-config-v3",
+	nativeTrigger: "book_change",
+	parseInput: marketMakerInputParser,
+	parseConfig: schemaParser(
+		MarketMakerConfigSchema as z.ZodType<MarketMakerConfig>,
+	),
+	decide: marketMakerDecision,
+	splitInput: splitMarketMakerInput,
+	joinInput(facts: unknown, runFacts: unknown) {
+		return joinMarketMakerInput(
+			facts as Parameters<typeof joinMarketMakerInput>[0],
+			runFacts as Parameters<typeof joinMarketMakerInput>[1],
+		);
+	},
+});
+
+export const marketMakerPlugin: AlgorithmPlugin = Object.freeze({
+	family: "market-maker",
+	control: MARKET_MAKER_CONTROL,
+	definitions: Object.freeze({
+		"poly.market-maker.two-sided":
+			marketMakerDefinition as RegisteredAlgorithmDefinition,
+	}),
+});

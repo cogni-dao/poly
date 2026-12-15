@@ -28,20 +28,20 @@ import type {
 import {
   type MirrorPipelineDeps,
   runMirrorTick,
-} from "@/features/copy-trade/mirror-pipeline";
-import { positionCostUsdc } from "@/features/copy-trade/position-cost";
-import type { PositionGapBudgetGroup } from "@/features/copy-trade/position-gap-budget";
-import { targetIdFromWallet } from "@/features/copy-trade/target-id";
+} from "@/features/algorithms/copy-trade/runtime";
+import { positionCostUsdc } from "@/features/algorithms/copy-trade";
+import type { PositionGapBudgetGroup } from "@/features/algorithms/copy-trade";
+import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 import {
   buildWalletStatistic,
   snapshotForTargetWallet,
-} from "@/features/copy-trade/target-percentile-snapshots";
+} from "@/features/algorithms/copy-trade";
 import type {
   MirrorTargetConfig,
   PositionFollowupPolicy,
   SizingPolicy,
   TargetConditionPositionView,
-} from "@/features/copy-trade/types";
+} from "@/features/algorithms/copy-trade";
 import type { OrderLedger } from "@/features/trading";
 import type { WalletActivitySource } from "@/features/wallet-watch";
 import { EVENT_NAMES } from "@/shared/observability/events";

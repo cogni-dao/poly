@@ -17,7 +17,7 @@ import {
   POLYGON_POLYMARKET_EXCHANGE_V2,
   type PolymarketDataApiClient,
 } from "@cogni/poly-market-provider/adapters/polymarket";
-import { projectPositionGapCohorts } from "@/features/copy-trade/position-gap-cohorts";
+import { projectPositionGapCohorts } from "@/features/algorithms/copy-trade";
 import { createPolymarketChainActivitySource } from "@/features/wallet-watch/polymarket-chain-source";
 
 const WALLET = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea" as const;

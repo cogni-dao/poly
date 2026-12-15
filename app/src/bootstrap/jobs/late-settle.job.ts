@@ -24,7 +24,7 @@
 import {
 	DEFAULT_LATE_SETTLE_CONFIG,
 	type LateSettleConfig,
-} from "@/features/copy-trade/late-settle/plan";
+} from "@/features/algorithms/late-settle";
 import {
 	cancelAllLateSettleBids,
 	createLateSettleMemory,
@@ -32,7 +32,7 @@ import {
 	type LateSettleTickDeps,
 	runLateSettleTick,
 	withDeadline,
-} from "@/features/copy-trade/late-settle/runtime";
+} from "@/features/algorithms/late-settle/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 export const LATE_SETTLE_POLL_MS = 5_000;

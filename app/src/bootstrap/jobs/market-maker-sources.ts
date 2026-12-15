@@ -32,12 +32,12 @@ import {
 	PolymarketClobPublicClient,
 	type PolymarketWsClientHandle,
 } from "@cogni/poly-market-provider/adapters/polymarket";
-import type { MarketMakerTokenMetadata } from "@/features/copy-trade/market-maker/plan";
+import type { MarketMakerTokenMetadata } from "@/features/algorithms/market-maker";
 import type {
 	MarketMakerBookSource,
 	MarketMakerBookUpdate,
 	MarketMakerMetadataReader,
-} from "@/features/copy-trade/market-maker-lane/facts-feed";
+} from "@/features/algorithms/market-maker/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 export interface MarketMakerSources {

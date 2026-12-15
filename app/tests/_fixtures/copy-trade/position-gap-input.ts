@@ -4,7 +4,7 @@
 /** Position-gap planner input fixture shared by the run-facts unit and component tests. */
 import type { TargetBookSnapshotV1 } from "@cogni/poly-market-provider";
 
-import type { PositionGapBookInputV1 } from "@/features/copy-trade/position-gap-v3/model";
+import type { PositionGapBookInputV1 } from "@/features/algorithms/copy-trade";
 
 export const TARGET = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
 export const REVISION = "0123456789abcdef0123456789abcdef01234567";

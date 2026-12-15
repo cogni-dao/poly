@@ -43,7 +43,7 @@ import {
 	type RetentionMode,
 	retentionErrorCode,
 	runPositionGapLineageRetentionTick,
-} from "@/features/copy-trade/position-gap-lineage-retention";
+} from "@/features/algorithms/copy-trade/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	polyDbRetentionEligibleOver7d,

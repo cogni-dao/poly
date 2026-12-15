@@ -1,0 +1,52 @@
+# algorithms · AGENTS.md
+
+> Scope: this directory only. Keep ≤150 lines. Do not restate root policies.
+
+## Metadata
+
+- **Owners:** @derekg1729
+- **Status:** active
+
+## Purpose
+
+Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-maker/`, `late-settle/`). Each family isolates its pure zero-I/O planner (`planner/`), pure contract/schema registration (`definition.ts`, `control.ts`, pure `index.ts`), and runtime orchestration (`runtime/`) behind `AlgorithmDefinition` + `AlgorithmPlugin` in `contract.ts` / `registry.ts`.
+
+## Pointers
+
+- [Poly algorithm contract](https://poly.cognidao.org/knowledge/poly-algorithm-contract)
+- [Poly copy-trade pipeline](https://poly.cognidao.org/knowledge/poly-copy-trade-pipeline)
+- Sibling layers: [../trading/AGENTS.md](../trading/AGENTS.md), [../wallet-watch/AGENTS.md](../wallet-watch/AGENTS.md), [../capability-plane/AGENTS.md](../capability-plane/AGENTS.md)
+
+## Boundaries
+
+```json
+{
+  "layer": "features",
+  "may_import": ["features", "ports", "core", "shared", "types"],
+  "must_not_import": [
+    "app",
+    "adapters/server",
+    "adapters/worker",
+    "bootstrap",
+    "contracts"
+  ]
+}
+```
+
+- **Pure root & pure family barrels:** `index.ts`, `contract.ts`, `registry.ts`, `<family>/index.ts`, `<family>/definition.ts`, `<family>/control.ts`, and `<family>/planner/**` perform zero I/O and never import `runtime/`, `features/trading/`, `features/wallet-watch/`, DB, env, or clocks.
+- **No cross-family imports:** `<familyA>/` never imports `<familyB>/`.
+- **Flat maker planner:** `market-maker/planner/` contains only the four pure files (`input-split.ts`, `plan.ts`, `rank-markets.ts`, `stale-bids.ts`) with `./*` relative imports only; its git tree hash is `MARKET_MAKER_PLANNER_DIGEST`.
+- **Runtime isolation:** `<family>/runtime/` calls `evaluateAlgorithm()` and injects ports / `@/features/trading` (never `@/adapters/*`, `@/bootstrap/*`, `@/app/*`).
+
+## Public Surface
+
+- **Pure barrel (`@/features/algorithms`):** `ALGORITHM_PLUGINS`, `ALGORITHM_DEFINITIONS`, `evaluateAlgorithm()`, `hashCanonical()`, `getAlgorithmPlugin()`, `getAlgorithmControlDescriptor()`, `POLY_ALGORITHM_IDS`, `ALGORITHM_FAMILY_IDS`, `AlgorithmDefinition`, `AlgorithmPlugin`, `AlgorithmControlDescriptor`, pure config schemas/defaults.
+- **Pure family barrels (`@/features/algorithms/<family>`):** Pure definition, `control` descriptor, schemas, defaults, and pure helper types.
+- **Runtime family barrels (`@/features/algorithms/<family>/runtime`):** Family tick loops, pipelines, actors, lane runners, control runtimes/stores/recovery, and target source.
+
+## Invariants
+
+- **ALGORITHM_DEFINED_ONCE** — Every family registers in `ALGORITHM_PLUGINS` (`registry.ts`) and declares its `AlgorithmControlDescriptor` (`control.ts`).
+- **REGISTRY_IS_THE_ONLY_PLANNER_SEAM** — Runtimes evaluate decisions via `evaluateAlgorithm()`. Raw planners (`planMirrorFromFill`, `planPositionGapBook`, `planLateSettle`, `planTwoSidedQuotes` outside the `frameCancels` pre-check) stay behind `definition.ts`.
+- **TRADING_IS_GENERIC** — `features/trading/` never imports `features/algorithms/` or `features/wallet-watch/`.
+- **ENFORCED_IN_CI** — `app/tests/meta/algorithm-plugin-contract.test.ts` parses the TypeScript AST in the CI `unit` lane to enforce plugin layout, purity, barrel isolation, and `TRADING_IS_GENERIC`.

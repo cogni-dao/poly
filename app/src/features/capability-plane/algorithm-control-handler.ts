@@ -11,7 +11,7 @@ import type { z } from "zod";
 import {
 	algorithmIdForSizingKind,
 	hashCanonical,
-} from "@/features/copy-trade/algorithm-registry";
+} from "@/features/algorithms";
 import {
 	type CopySetupReadBinding,
 	getCopySetupForAccount,

@@ -148,7 +148,7 @@ export interface StateSnapshot {
    * Per-(market_id, token_id) intent aggregates for the target's active fills.
    * Empty array on fail-closed read OR when the target has no active fills.
    * Generic shape — copy-trade's mirror-pipeline overlays mirror semantics
-   * on top via `aggregatePositionRows()` from `@/features/copy-trade`.
+   * on top via `aggregatePositionRows()` from `@/features/algorithms/copy-trade`.
    */
   position_aggregates: PositionIntentAggregate[];
 }
