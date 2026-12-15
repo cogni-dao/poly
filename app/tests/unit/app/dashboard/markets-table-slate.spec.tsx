@@ -234,6 +234,31 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 				(r) => r.eventTitle,
 			),
 		).toEqual(["Arsenal vs Chelsea", "Lakers vs Nuggets"]);
+
+		// Null startsAt held rows never yield NaN (Infinity - Infinity), so ourValueUsdc tie-breaker holds.
+		const baseLine = LIVE_QUOTING_GROUP.lines[0];
+		if (!baseLine) throw new Error("missing base line fixture");
+		const heldLow: WalletExecutionMarketGroup = {
+			...LIVE_QUOTING_GROUP,
+			groupKey: "held-low",
+			eventTitle: "Held Low Value",
+			eventSlug: "held-low",
+			ourValueUsdc: 10,
+			lines: [{ ...baseLine, conditionId: "cond-held-low" }],
+		};
+		const heldHigh: WalletExecutionMarketGroup = {
+			...heldLow,
+			groupKey: "held-high",
+			eventTitle: "Held High Value",
+			eventSlug: "held-high",
+			ourValueUsdc: 100,
+			lines: [{ ...baseLine, conditionId: "cond-held-high" }],
+		};
+		expect(
+			mergeMarketsWithSlate([heldLow, heldHigh], null, "all").map(
+				(r) => r.groupKey,
+			),
+		).toEqual(["held-high", "held-low"]);
 	});
 
 	it("renders unified Stage, Starts, Size, VWAP, Entry, Value, and P/L inside MarketsTable", () => {

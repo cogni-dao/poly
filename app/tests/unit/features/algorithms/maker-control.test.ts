@@ -2632,6 +2632,7 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 			const { startMakerControlRuntime } = await import(
 				"@/features/algorithms/market-maker/runtime"
 			);
+			const emit = vi.fn();
 			const setObservationSlate = vi
 				.fn()
 				.mockRejectedValue(new Error("transient_db_error"));
@@ -2640,7 +2641,7 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 				leaderEpoch: 1,
 				buildSha: "sha-slate-retry",
 				current: () => true,
-				emit: vi.fn(),
+				emit,
 				store: {
 					listMakerControls: async () => [
 						{
@@ -2678,6 +2679,13 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 			// failures must not re-enter flushSlate in a tight microtask loop.
 			const callsAfterRejects = setObservationSlate.mock.calls.length;
 			expect(callsAfterRejects).toBeLessThanOrEqual(2);
+			expect(emit).toHaveBeenCalledWith(
+				expect.objectContaining({
+					phase: "slate_persist_failed",
+					revision: 1,
+				}),
+				"maker slate persistence failed",
+			);
 
 			// Next scan trigger retries cleanly and succeeds once.
 			setObservationSlate.mockResolvedValueOnce(true);

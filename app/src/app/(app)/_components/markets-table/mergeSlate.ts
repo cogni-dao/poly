@@ -53,9 +53,9 @@ const STAGE_RANK: Readonly<Record<MarketSlateRowStage, number>> = {
 };
 
 function parseStartsMs(startsAt: string | null | undefined): number {
-	if (!startsAt) return Number.POSITIVE_INFINITY;
+	if (!startsAt) return Number.MAX_SAFE_INTEGER;
 	const ms = Date.parse(startsAt);
-	return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+	return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
 }
 
 function collectOurLegs(group: WalletExecutionMarketGroup): Array<{
@@ -208,9 +208,9 @@ export function mergeMarketsWithSlate(
 		const stageDiff = STAGE_RANK[aStage] - STAGE_RANK[bStage];
 		if (stageDiff !== 0) return stageDiff;
 
-		const startDiff =
-			parseStartsMs(a.slate?.startsAt) - parseStartsMs(b.slate?.startsAt);
-		if (startDiff !== 0) return startDiff;
+		const aStart = parseStartsMs(a.slate?.startsAt);
+		const bStart = parseStartsMs(b.slate?.startsAt);
+		if (aStart !== bStart) return aStart < bStart ? -1 : 1;
 
 		const aRank = a.slate?.rank ?? Number.MAX_SAFE_INTEGER;
 		const bRank = b.slate?.rank ?? Number.MAX_SAFE_INTEGER;

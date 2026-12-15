@@ -197,8 +197,18 @@ export function startMakerControlRuntime(deps: {
 					"maker slate write-on-change completed",
 				);
 			})
-			.catch(() => {
+			.catch((error: unknown) => {
 				// Leave persistedSlates untouched so the next scan or heartbeat retries.
+				deps.emit(
+					{
+						event: EVENT_NAMES.POLY_MAKER_CONTROL,
+						billing_account_id: account,
+						revision: observedRev,
+						phase: "slate_persist_failed",
+						error_class: readFailureClass(error),
+					},
+					"maker slate persistence failed",
+				);
 			})
 			.finally(() => {
 				slateInFlight.delete(account);
