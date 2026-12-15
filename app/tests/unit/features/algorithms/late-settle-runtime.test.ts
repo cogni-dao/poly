@@ -196,9 +196,27 @@ function memoryLedger() {
 				};
 			}
 		},
-		async markCanceled({ client_order_id }) {
+		async markCanceled({ client_order_id, confirmed_cancel }) {
 			const r = rows.find((x) => x.client_order_id === client_order_id);
-			if (r) r.status = "canceled";
+			if (r && r.status !== "filled") {
+				r.status = "canceled";
+				if (confirmed_cancel && r.mode === "paper") {
+					r.attributes = {
+						...r.attributes,
+						final_order_observation: {
+							source: "venue_cancel",
+							order_id: confirmed_cancel.order_id,
+							status: "canceled",
+							filled_size_usdc:
+								typeof r.attributes?.filled_size_usdc === "number"
+									? r.attributes.filled_size_usdc
+									: 0,
+							observed_at: confirmed_cancel.observed_at,
+							fill_evidence: "paper_order_receipt",
+						},
+					};
+				}
+			}
 		},
 		async recordDecision() {},
 	};
@@ -849,6 +867,353 @@ describe("runLateSettleTick", () => {
 			expect(v.cancelled.filter((o) => o === id)).toHaveLength(4);
 		// Ownership is retained: the order is not proven terminal.
 		expect(memory.orphans.size).toBe(2);
+	});
+
+	it.each([
+		{
+			label: "not_canceled",
+			outcome: {
+				status: "not_canceled" as const,
+				reason: "order can't be found - already canceled or matched",
+			},
+		},
+		{
+			label: "not_found",
+			outcome: { status: "not_found" as const },
+		},
+	])(
+		"settles durable orphan without error storms or retries when cancelOrderWithOutcome answers $label and getOrder answers not_found (bug.5134)",
+		async ({ outcome }) => {
+			const { c } = client(() => [candidate()]);
+			const ledger = memoryLedger();
+			const originalMarkOrderId = ledger.markOrderId;
+			let failOnce = 0;
+			ledger.markOrderId = async (p) => {
+				if (++failOnce <= 2) throw new Error("db transient");
+				await originalMarkOrderId(p);
+			};
+			const v = venue();
+			const cancelOutcomes: string[] = [];
+			const getOrderCalls: string[] = [];
+			v.port = {
+				...v.port,
+				async cancelOrderWithOutcome(orderId: string) {
+					v.cancelled.push(orderId);
+					cancelOutcomes.push(orderId);
+					return outcome;
+				},
+				async getOrder(orderId: string) {
+					getOrderCalls.push(orderId);
+					return { status: "not_found" as const };
+				},
+			};
+			const lg = logger();
+			const memory = createLateSettleMemory();
+			const d = { ...deps(c, ledger, v, memory), logger: lg as never };
+			await runLateSettleTick(d);
+			expect(cancelOutcomes).toEqual(["order-1", "order-2"]);
+			expect(getOrderCalls).toEqual(["order-1", "order-2"]);
+			expect(memory.orphans.size).toBe(0);
+			expect(memory.ownedOrders.size).toBe(0);
+			expect(memory.settledNotFoundOrders.size).toBe(2);
+			expect(ledger.rows.every((r) => r.status === "canceled")).toBe(true);
+			expect(
+				ledger.rows.every(
+					(r) => r.attributes?.final_order_observation === undefined,
+				),
+			).toBe(true);
+			for (const row of ledger.rows) {
+				expect(isLedgerRestingOrder(row)).toBe(true);
+				expect(rowCommittedUsdc(row)).toBeGreaterThan(0);
+			}
+			// Subsequent ticks and stop() must issue zero extra cancel/getOrder calls and zero error logs.
+			for (let i = 0; i < 6; i += 1) await runLateSettleTick(d);
+			await expect(cancelAllLateSettleBids(d)).resolves.toBe(0);
+			expect(cancelOutcomes).toEqual(["order-1", "order-2"]);
+			expect(getOrderCalls).toEqual(["order-1", "order-2"]);
+			expect(
+				lg.lines.filter(
+					(l) =>
+						l.event === "poly.late_settle.orphan_cancel" &&
+						l.phase === "cancel_failed",
+				),
+			).toHaveLength(0);
+		},
+	);
+
+	it("records maker_cancel_ack and confirmed_cancel when cancelOrderWithOutcome answers canceled and getOrder answers not_found (bug.5134)", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const ackCalls: Array<Record<string, unknown>> = [];
+		const canceledCalls: Array<Record<string, unknown>> = [];
+		ledger.recordMakerCancelAck = async (p) => {
+			ackCalls.push(p);
+			if (ackCalls.length === 1) throw new Error("ack write transient");
+		};
+		const origMarkCanceled = ledger.markCanceled;
+		ledger.markCanceled = async (p) => {
+			canceledCalls.push(p);
+			await origMarkCanceled(p);
+		};
+		const origMarkOrderId = ledger.markOrderId;
+		let fails = 0;
+		ledger.markOrderId = async (p) => {
+			if (++fails <= 2) throw new Error("db transient");
+			await origMarkOrderId(p);
+		};
+		const v = venue();
+		v.port = {
+			...v.port,
+			async cancelOrderWithOutcome(orderId: string) {
+				v.cancelled.push(orderId);
+				return { status: "canceled" as const };
+			},
+			async getOrder() {
+				return { status: "not_found" as const };
+			},
+		};
+		const lg = logger();
+		const memory = createLateSettleMemory();
+		const d = { ...deps(c, ledger, v, memory), logger: lg as never };
+		await runLateSettleTick(d);
+		expect(ackCalls).toHaveLength(2);
+		expect(canceledCalls).toHaveLength(2);
+		for (const cCall of canceledCalls) {
+			expect(cCall.confirmed_cancel).toMatchObject({
+				order_id: expect.stringMatching(/^order-/),
+				observed_at: new Date(NOW).toISOString(),
+			});
+		}
+		expect(memory.orphans.size).toBe(0);
+		expect(
+			lg.lines.filter((l) => l.phase === "cancel_ack_persist_failed"),
+		).toHaveLength(1);
+		await expect(cancelAllLateSettleBids(d)).resolves.toBe(0);
+	});
+
+	it("reads order and persists filled receipt when cancelOrderWithOutcome answers not_canceled because order matched (bug.5134)", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const origMarkOrderId = ledger.markOrderId;
+		let fails = 0;
+		ledger.markOrderId = async (p) => {
+			if (++fails <= 2) throw new Error("db transient");
+			await origMarkOrderId(p);
+		};
+		const v = venue();
+		v.port = {
+			...v.port,
+			async cancelOrderWithOutcome(orderId: string) {
+				v.cancelled.push(orderId);
+				return {
+					status: "not_canceled" as const,
+					reason: "order can't be found - already canceled or matched",
+				};
+			},
+			async getOrder(orderId: string) {
+				const row = ledger.rows.find((r) => r.order_id === orderId);
+				const price = Number(row?.attributes?.limit_price ?? 0.99);
+				return {
+					found: {
+						order_id: orderId,
+						client_order_id: row?.client_order_id ?? "c",
+						status: "filled" as const,
+						filled_size_usdc: 5 * price,
+						total_shares: 5,
+						fill_price: price,
+						attributes: { realizedFillSource: "clob_associated_trades" },
+						submitted_at: new Date(NOW).toISOString(),
+					},
+				};
+			},
+		};
+		const memory = createLateSettleMemory();
+		const d = deps(c, ledger, v, memory);
+		await runLateSettleTick(d);
+		expect(memory.orphans.size).toBe(0);
+		expect(ledger.rows.every((r) => r.status === "filled")).toBe(true);
+		await expect(cancelAllLateSettleBids(d)).resolves.toBe(0);
+	});
+
+	it("keeps orphan and retries when cancelOrderWithOutcome answers not_canceled while getOrder still sees open (bug.5134)", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const origMarkOrderId = ledger.markOrderId;
+		let fails = 0;
+		ledger.markOrderId = async (p) => {
+			if (++fails <= 2) throw new Error("db transient");
+			await origMarkOrderId(p);
+		};
+		const v = venue();
+		let stillOpen = true;
+		v.port = {
+			...v.port,
+			async cancelOrderWithOutcome(orderId: string) {
+				v.cancelled.push(orderId);
+				return stillOpen
+					? { status: "not_canceled" as const, reason: "transient_refusal" }
+					: { status: "canceled" as const };
+			},
+			async getOrder(orderId: string) {
+				return {
+					found: {
+						order_id: orderId,
+						client_order_id: "x",
+						status: (stillOpen ? "open" : "canceled") as "open" | "canceled",
+						filled_size_usdc: 0,
+						attributes: { sizeMatched: "0" },
+						submitted_at: new Date(NOW).toISOString(),
+					},
+				};
+			},
+		};
+		const memory = createLateSettleMemory();
+		const d = deps(c, ledger, v, memory);
+		await runLateSettleTick(d);
+		expect(memory.orphans.size).toBe(2);
+		stillOpen = false;
+		await runLateSettleTick(d);
+		expect(memory.orphans.size).toBe(0);
+		expect(ledger.rows.every((r) => r.status === "canceled")).toBe(true);
+	});
+
+	it("retains orphan when order_id persistence fails on not_found, suppresses duplicate venue/error storms, and settles once DB recovers (bug.5134)", async () => {
+		const { c } = client(() => [candidate()]);
+		const ledger = memoryLedger();
+		const origMarkOrderId = ledger.markOrderId;
+		let dbDown = true;
+		ledger.markOrderId = async (p) => {
+			if (dbDown) throw new Error("db down");
+			await origMarkOrderId(p);
+		};
+		const v = venue();
+		let getOrderCount = 0;
+		v.port = {
+			...v.port,
+			async cancelOrderWithOutcome(orderId: string) {
+				v.cancelled.push(orderId);
+				return {
+					status: "not_canceled" as const,
+					reason: "order can't be found - already canceled or matched",
+				};
+			},
+			async getOrder() {
+				getOrderCount += 1;
+				return { status: "not_found" as const };
+			},
+		};
+		const lg = logger();
+		const memory = createLateSettleMemory();
+		const d = { ...deps(c, ledger, v, memory), logger: lg as never };
+		await runLateSettleTick(d);
+		expect(memory.orphans.size).toBe(2);
+		for (let i = 0; i < 5; i += 1) await runLateSettleTick(d);
+		expect(v.cancelled).toEqual(["order-1", "order-2"]);
+		expect(getOrderCount).toBe(2);
+		expect(
+			lg.lines.filter(
+				(l) =>
+					l.event === "poly.late_settle.orphan_cancel" &&
+					l.phase === "cancel_failed",
+			),
+		).toHaveLength(2);
+		dbDown = false;
+		await runLateSettleTick(d);
+		expect(memory.orphans.size).toBe(0);
+		expect(
+			ledger.rows.every((r) => r.order_id !== null && r.status === "canceled"),
+		).toBe(true);
+	});
+
+	it("reconcileAmbiguousPlacements settles post-restart canceled rows answering not_found without cancel retries and skips openBids (bug.5134)", async () => {
+		const ledger = memoryLedger();
+		const row = boundaryRow({
+			status: "canceled",
+			attributes: { size_usdc: 4.95, token_id: "111" },
+		});
+		ledger.rows.push(row);
+		const v = venue();
+		let getOrderCalls = 0;
+		v.port = {
+			...v.port,
+			async cancelOrderWithOutcome(orderId: string) {
+				v.cancelled.push(orderId);
+				return { status: "not_found" as const };
+			},
+			async getOrder() {
+				getOrderCalls += 1;
+				return { status: "not_found" as const };
+			},
+		};
+		const { c } = client(() => [
+			candidate({ refusal: "market_closed", fact: null }),
+		]);
+		const lg = logger();
+		const d = { ...deps(c, ledger, v), logger: lg as never };
+		await runLateSettleTick(d);
+		expect(v.cancelled).toEqual([]);
+		expect(getOrderCalls).toBe(1);
+		expect(d.memory.orphans.size).toBe(0);
+		expect(d.memory.settledNotFoundOrders.has(row.client_order_id)).toBe(true);
+		expect(rowCommittedUsdc(row)).toBe(4.95);
+		await runLateSettleTick(d);
+		expect(v.cancelled).toEqual([]);
+		expect(getOrderCalls).toBe(1);
+		await expect(cancelAllLateSettleBids(d)).resolves.toBe(0);
+		expect(
+			lg.lines.filter(
+				(l) =>
+					l.event === "poly.late_settle.orphan_cancel" &&
+					l.phase === "cancel_failed",
+			),
+		).toHaveLength(0);
+	});
+
+	it("settles partial + not_canceled + not_found cleanly while preserving fill accounting and capacity (bug.5134)", async () => {
+		const ledger = memoryLedger();
+		const row = boundaryRow({
+			status: "partial",
+			executed_shares: 2,
+			attributes: {
+				size_usdc: 4.95,
+				filled_size_usdc: 1.98,
+				token_id: "111",
+				realized_fill_source: "clob_associated_trades",
+			},
+		});
+		ledger.rows.push(row);
+		const v = venue();
+		let getOrderCalls = 0;
+		v.port = {
+			...v.port,
+			async cancelOrderWithOutcome(orderId: string) {
+				v.cancelled.push(orderId);
+				return {
+					status: "not_canceled" as const,
+					reason: "order can't be found - already canceled or matched",
+				};
+			},
+			async getOrder() {
+				getOrderCalls += 1;
+				return { status: "not_found" as const };
+			},
+		};
+		const { c } = client(() => [
+			candidate({ refusal: "market_closed", fact: null }),
+		]);
+		const d = deps(c, ledger, v);
+		await runLateSettleTick(d);
+		expect(v.cancelled).toEqual(["boundary-order"]);
+		expect(getOrderCalls).toBe(1);
+		expect(row.status).toBe("canceled");
+		expect(row.executed_shares).toBe(2);
+		expect(row.attributes?.filled_size_usdc).toBe(1.98);
+		expect(rowCommittedUsdc(row)).toBe(4.95);
+		expect(d.memory.settledNotFoundOrders.has(row.client_order_id)).toBe(true);
+		await runLateSettleTick(d);
+		expect(v.cancelled).toEqual(["boundary-order"]);
+		expect(getOrderCalls).toBe(1);
+		await expect(cancelAllLateSettleBids(d)).resolves.toBe(0);
 	});
 
 	it("cancels an owned bid when its market now reads Protocol V2", async () => {

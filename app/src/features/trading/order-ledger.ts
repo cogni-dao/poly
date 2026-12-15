@@ -40,6 +40,7 @@ import {
   gte,
   inArray,
   lt,
+  ne,
   or,
   sql,
   sum,
@@ -2101,13 +2102,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       }));
     },
 
-    async recordMakerCancelAck(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string }): Promise<void> {
+    async recordMakerCancelAck(opts: { billingAccountId: string; mode: LedgerMode; clientOrderId: string; orderId: string; observedAt: string; algorithmId?: string }): Promise<void> {
       const ack = { source: "venue_cancel_ack", billing_account_id: opts.billingAccountId, mode: opts.mode, order_id: opts.orderId, observed_at: opts.observedAt };
+      const algorithmId = opts.algorithmId ?? SELF_MANAGED_QUOTE_ALGORITHM_ID;
       const rows = await timeDbOnPool("service", (marks) => deps.db.transaction(async (tx) => {
       marks.held();
       await tx.execute(sql`set local statement_timeout = '500ms'`);
       return tx.update(polyCopyTradeFills).set({ attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb` }).where(and(
-        eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId), eq(polyCopyTradeFills.mode, opts.mode), eq(polyCopyTradeFills.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID), eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId), eq(polyCopyTradeFills.orderId, opts.orderId)
+        eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId), eq(polyCopyTradeFills.mode, opts.mode), eq(polyCopyTradeFills.algorithmId, algorithmId), eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId), eq(polyCopyTradeFills.orderId, opts.orderId)
       )).returning({ clientOrderId: polyCopyTradeFills.clientOrderId });
       }));
       if (rows.length !== 1) throw new Error("maker_cancel_ack_identity_mismatch");
@@ -2301,7 +2303,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
                 { reason: params.reason },
               )}::jsonb`,
             })
-            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+            .where(
+              and(
+                eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+                ne(polyCopyTradeFills.status, "filled"),
+              ),
+            )
             .returning({ execMs: STATEMENT_EXEC_MS_SQL });
           if (row) marks.exec(row.execMs);
         });
@@ -2322,7 +2329,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               status: polyCopyTradeFills.status,
             })
             .from(polyCopyTradeFills)
-            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
+            .where(
+              and(
+                eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+                ne(polyCopyTradeFills.status, "filled"),
+              ),
+            )
             .limit(1);
           if (!current) return;
           if (current.orderId && current.orderId !== confirmed.order_id) {
@@ -2388,7 +2400,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               updatedAt: new Date(),
               attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
             })
-            .where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id));
+            .where(
+              and(
+                eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+                ne(polyCopyTradeFills.status, "filled"),
+              ),
+            );
         }),
       );
     },

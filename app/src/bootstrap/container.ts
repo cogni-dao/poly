@@ -2562,6 +2562,7 @@ function createContainer(): Container {
 					created_by_user_id: owner.ownerUserId,
 				};
 				const tenantLedger = orderLedger.forTenant(tenant);
+				const recordMakerCancelAck = orderLedger.recordMakerCancelAck;
 				const stopLateSettle = job.startLateSettleJob({
 					assignment: {
 						assignmentId: `late-settle:${resolved.lane}:${resolved.billingAccountId}:v0`,
@@ -2580,14 +2581,33 @@ function createContainer(): Container {
 						claimPending: (input) => tenantLedger.claimPending(input),
 						markOrderId: (params) => orderLedger.markOrderId(params),
 						markError: (params) => orderLedger.markError(params),
-						markCanceled: ({ client_order_id, reason }) =>
+						markCanceled: ({ client_order_id, reason, confirmed_cancel }) =>
 							orderLedger.markCanceled({
 								client_order_id,
 								reason:
 									reason === "venue_closed"
 										? "late_settle_venue_closed"
 										: "late_settle_ineligible",
+								...(confirmed_cancel ? { confirmed_cancel } : {}),
 							}),
+						...(recordMakerCancelAck
+							? {
+									recordMakerCancelAck: ({
+										mode,
+										clientOrderId,
+										orderId,
+										observedAt,
+									}) =>
+										recordMakerCancelAck({
+											billingAccountId: resolved.billingAccountId,
+											mode,
+											clientOrderId,
+											orderId,
+											observedAt,
+											algorithmId: "poly.late-settle",
+										}),
+								}
+							: {}),
 						recordDecision: (input) => tenantLedger.recordDecision(input),
 					},
 					venueFor: async (mode) => {
@@ -2599,6 +2619,8 @@ function createContainer(): Container {
 						return {
 							placeBuy: (intent) => executor.placeIntent(intent),
 							cancelOrder: (orderId) => executor.cancelOrder(orderId),
+							cancelOrderWithOutcome: (orderId) =>
+								executor.cancelOrderWithOutcome(orderId),
 							getOrder: (orderId) => executor.getOrder(orderId),
 							listOpenOrders: () => executor.listOpenOrders(),
 						};

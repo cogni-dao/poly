@@ -408,6 +408,7 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		attributes?: Record<string, unknown>;
 	}) {
 		const writes: Record<string, unknown>[] = [];
+		const wheres: SQL[] = [];
 		const db = {
 			transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
 			execute: async () => [],
@@ -430,10 +431,11 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			}),
 			update: () => ({
 				set: (patch: Record<string, unknown>) => ({
-					where: () => {
+					where: (predicate: SQL) => {
 						writes.push(patch);
+						wheres.push(predicate);
 						return Object.assign(Promise.resolve(undefined), {
-							returning: async () => [{ execMs: 1 }],
+							returning: async () => [{ execMs: 1, clientOrderId: "coid-1" }],
 						});
 					},
 				}),
@@ -444,7 +446,7 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			logger: { info() {}, warn() {}, error() {}, debug() {}, child() { return this; } } as never,
 			resolveExecutionMode: async () => "live",
 		});
-		return { ledger, writes };
+		return { ledger, writes, wheres };
 	}
 
 	it("updateStatus persists the zero-trade final observation", async () => {
@@ -745,6 +747,42 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		await runReconcileOnce(hFresh.deps);
 		expect(hFresh.readMarketClosed).toHaveBeenCalledWith(COND);
 		expect(hFresh.updateStatus).not.toHaveBeenCalled();
+	});
+
+	it("markCanceled without confirmed_cancel guards filled status and recordMakerCancelAck accepts algorithmId (bug.5134)", async () => {
+		const { ledger, wheres } = productionLedger({
+			shares: null,
+			status: "open",
+			mode: "live",
+		});
+		await ledger.markCanceled({
+			client_order_id: "coid-1",
+			reason: "late_settle_ineligible",
+		});
+		const cancelQuery = new PgDialect().sqlToQuery(wheres[0] as SQL);
+		expect(cancelQuery.sql).toContain("<>");
+		expect(cancelQuery.params).toContain("filled");
+
+		await ledger.recordMakerCancelAck?.({
+			billingAccountId: "acct-1",
+			mode: "live",
+			clientOrderId: "coid-1",
+			orderId: "0xorder",
+			observedAt: NOW.toISOString(),
+		});
+		const defaultAckQuery = new PgDialect().sqlToQuery(wheres[1] as SQL);
+		expect(defaultAckQuery.params).toContain("poly.market-maker.two-sided");
+
+		await ledger.recordMakerCancelAck?.({
+			billingAccountId: "acct-1",
+			mode: "live",
+			clientOrderId: "coid-1",
+			orderId: "0xorder",
+			observedAt: NOW.toISOString(),
+			algorithmId: "poly.late-settle",
+		});
+		const lateSettleAckQuery = new PgDialect().sqlToQuery(wheres[2] as SQL);
+		expect(lateSettleAckQuery.params).toContain("poly.late-settle");
 	});
 });
 

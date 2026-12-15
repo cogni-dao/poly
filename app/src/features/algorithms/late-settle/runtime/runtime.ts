@@ -41,6 +41,7 @@
  */
 
 import type {
+	CancelOrderOutcome,
 	GetOrderResult,
 	LoggerPort,
 	OrderIntent,
@@ -154,6 +155,13 @@ export interface LateSettleLedgerPort {
 		client_order_id: string;
 		/** `venue_closed`: the venue dropped the order at market close. */
 		reason?: "ineligible" | "venue_closed";
+		confirmed_cancel?: { order_id: string; observed_at: string };
+	}): Promise<void>;
+	recordMakerCancelAck?(params: {
+		mode: LedgerMode;
+		clientOrderId: string;
+		orderId: string;
+		observedAt: string;
 	}): Promise<void>;
 	recordDecision(input: TenantScopedRecordDecisionInput): Promise<void>;
 }
@@ -162,6 +170,7 @@ export interface LateSettleLedgerPort {
 export interface LateSettleVenuePort {
 	placeBuy(intent: OrderIntent): Promise<OrderReceipt>;
 	cancelOrder(orderId: string): Promise<void>;
+	cancelOrderWithOutcome?(orderId: string): Promise<CancelOrderOutcome>;
 	getOrder(orderId: string): Promise<GetOrderResult>;
 	/** Account observation only. Token/price matches never prove attempt identity. */
 	listOpenOrders(): Promise<
@@ -225,6 +234,14 @@ export interface LateSettleMemory {
 	readonly firstVenueNotFoundMs: Map<string, number>;
 	/** client_order_id → cancels sent after the first not_found answer. */
 	readonly notFoundCancelAttempts: Map<string, number>;
+	/** client_order_id whose venue order_id is confirmed durable in the ledger. */
+	readonly persistedOrderIds: Set<string>;
+	/** client_order_id settled as non-resting after not_found (reconciler owns trade resolution). */
+	readonly settledNotFoundOrders: Set<string>;
+	/** client_order_id whose venue already answered non-resting while DB order_id write is pending. */
+	readonly venueNonRestingOrders: Map<string, CancelOrderOutcome>;
+	/** client_order_id whose orphan cancel_failed error was already logged once. */
+	readonly orphanErrorLogged: Set<string>;
 	/** Tokens whose placement metadata was pre-warmed (bug.5129). */
 	readonly warmedTokens: Set<string>;
 	lastLookaheadMs: number | null;
@@ -255,6 +272,8 @@ export interface OrphanOrder {
 	readonly clientOrderId: string;
 	readonly conditionId: string;
 	readonly level: number;
+	/** True when the ledger row already holds partial fill accounting. */
+	readonly partial?: boolean;
 }
 
 /** J1: a hung venue call never freezes the loop or a cancel. */
@@ -310,6 +329,10 @@ export function createLateSettleMemory(): LateSettleMemory {
 		cancelLogged: new Set(),
 		firstVenueNotFoundMs: new Map(),
 		notFoundCancelAttempts: new Map(),
+		persistedOrderIds: new Set(),
+		settledNotFoundOrders: new Set(),
+		venueNonRestingOrders: new Map(),
+		orphanErrorLogged: new Set(),
 		warmedTokens: new Set(),
 		lastLookaheadMs: null,
 		protocolByCondition: new Map(),
@@ -613,6 +636,7 @@ export async function runLateSettleTick(
 			return Promise.reject(new VenueDeadlineError(label));
 		return withDeadline(call(), label, VENUE_CALL_DEADLINE_MS, original.signal);
 	};
+	const originalRecordAck = original.ledger.recordMakerCancelAck;
 	deps = {
 		...original,
 		client: {
@@ -652,6 +676,9 @@ export async function runLateSettleTick(
 			markOrderId: (p) => original.ledger.markOrderId(p),
 			markError: (p) => original.ledger.markError(p),
 			markCanceled: (p) => original.ledger.markCanceled(p),
+			...(originalRecordAck
+				? { recordMakerCancelAck: (p) => originalRecordAck(p) }
+				: {}),
 			recordDecision: (p) =>
 				withDeadline(original.ledger.recordDecision(p), "recordDecision"),
 		},
@@ -687,11 +714,17 @@ export async function runLateSettleTick(
 			!memory.orphans.has(row.order_id)
 		)
 			memory.ownedOrders.delete(row.order_id);
-		// bug.5135: a resolved row needs no not_found memory.
-		if (!isLedgerRestingOrder(row)) forgetNotFound(memory, row.client_order_id);
+		if (!isLedgerRestingOrder(row)) {
+			forgetNotFound(memory, row.client_order_id);
+			memory.settledNotFoundOrders.delete(row.client_order_id);
+		}
+		if (row.order_id) memory.persistedOrderIds.add(row.client_order_id);
 	}
 	for (const bid of book0.openBids) {
-		if (bid.row.order_id)
+		if (
+			bid.row.order_id &&
+			!memory.settledNotFoundOrders.has(bid.row.client_order_id)
+		)
 			memory.ownedOrders.set(bid.row.order_id, {
 				...memory.ownedOrders.get(bid.row.order_id),
 				orderId: bid.row.order_id,
@@ -699,6 +732,9 @@ export async function runLateSettleTick(
 				clientOrderId: bid.row.client_order_id,
 				conditionId: bid.conditionId,
 				level: bid.level,
+				partial:
+					bid.row.status === "partial" ||
+					(numAttr(bid.row, "filled_size_usdc") ?? 0) > 0,
 			});
 	}
 
@@ -889,6 +925,7 @@ export async function runLateSettleTick(
 	// Cancels first: they free cash for this tick's plan once confirmed.
 	let cancelled = 0;
 	for (const bid of book0.openBids) {
+		if (memory.settledNotFoundOrders.has(bid.row.client_order_id)) continue;
 		const reason = cancelReasonFor(bid, byCondition.get(bid.conditionId));
 		if (reason === null || !bid.row.order_id) continue;
 		const outcome = await cancelOwnedBid(deps, bid, reason, log);
@@ -1526,6 +1563,7 @@ async function placeLevel(
 					receipt,
 				}),
 			);
+			deps.memory.persistedOrderIds.add(clientOrderId);
 		} catch (writeErr: unknown) {
 			// The slot stays reserved even if terminal persistence also fails.
 			await cancelOrphan(
@@ -1671,6 +1709,7 @@ export async function reconcileAmbiguousPlacements(
 	const pending = rows.filter(
 		(r) =>
 			isLedgerRestingOrder(r) &&
+			!deps.memory.settledNotFoundOrders.has(r.client_order_id) &&
 			(r.status === "pending" ||
 				r.status === "canceled" ||
 				r.status === "error") &&
@@ -1698,6 +1737,7 @@ export async function reconcileAmbiguousPlacements(
 			continue;
 		}
 		const orderId = row.order_id;
+		deps.memory.persistedOrderIds.add(row.client_order_id);
 		let owned: OrphanOrder | undefined;
 		try {
 			const venue = await withDeadline(deps.venueFor(row.mode), "venueFor");
@@ -1708,6 +1748,9 @@ export async function reconcileAmbiguousPlacements(
 				clientOrderId: row.client_order_id,
 				conditionId: id.conditionId,
 				level: id.level,
+				partial:
+					row.status === "partial" ||
+					(numAttr(row, "filled_size_usdc") ?? 0) > 0,
 			};
 			deps.memory.ownedOrders.set(owned.orderId, owned);
 			const cleanupOwns = () =>
@@ -1747,8 +1790,27 @@ export async function reconcileAmbiguousPlacements(
 				observed.found.order_id !== orderId
 			)
 				throw new Error("getOrder identity mismatch");
-			if (!("found" in observed))
+			if (!("found" in observed)) {
+				if (row.status === "canceled") {
+					deps.memory.settledNotFoundOrders.add(row.client_order_id);
+					forgetNotFound(deps.memory, row.client_order_id);
+					deps.memory.ownedOrders.delete(orderId);
+					deps.memory.orphans.delete(orderId);
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
+							phase: "not_found_settled",
+							condition_id: id.conditionId,
+							price_level: id.level,
+							client_order_id: row.client_order_id,
+							order_id: orderId,
+						},
+						"late-settle canceled order not found on venue; order reconciler owns final fill resolution",
+					);
+					continue;
+				}
 				throw new Error("exact order observation unavailable");
+			}
 			const receipt = {
 				...observed.found,
 				client_order_id: row.client_order_id,
@@ -1785,19 +1847,28 @@ export async function reconcileAmbiguousPlacements(
 		} catch (err: unknown) {
 			// A failed or late receipt write cannot abandon a known order. Reuse
 			// existing cleanup, including its continuation after outstanding writes.
-			if (owned?.venue)
-				await cancelOrphan(deps, owned.venue, owned, {}, errorDetail(err), log);
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
-					phase: "error",
-					condition_id: id.conditionId,
-					price_level: id.level,
-					client_order_id: row.client_order_id,
-					detail: errorDetail(err),
-				},
-				"late-settle ambiguous placement reconcile failed; retried next tick",
-			);
+			const settled = owned?.venue
+				? await cancelOrphan(
+						deps,
+						owned.venue,
+						owned,
+						{},
+						errorDetail(err),
+						log,
+					)
+				: false;
+			if (!settled)
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_PLACEMENT_RECONCILED,
+						phase: "error",
+						condition_id: id.conditionId,
+						price_level: id.level,
+						client_order_id: row.client_order_id,
+						detail: errorDetail(err),
+					},
+					"late-settle ambiguous placement reconcile failed; retried next tick",
+				);
 		}
 	}
 	return attached;
@@ -1846,6 +1917,78 @@ function forgetNotFound(
 ): void {
 	memory?.firstVenueNotFoundMs.delete(clientOrderId);
 	memory?.notFoundCancelAttempts.delete(clientOrderId);
+	memory?.orphanErrorLogged.delete(clientOrderId);
+}
+
+async function cancelVenueOrder(
+	venue: LateSettleVenuePort,
+	orderId: string,
+): Promise<CancelOrderOutcome> {
+	if (venue.cancelOrderWithOutcome) {
+		return venue.cancelOrderWithOutcome(orderId);
+	}
+	await venue.cancelOrder(orderId);
+	return { status: "unconfirmed" };
+}
+
+async function settleVenueNotFound(
+	deps: Pick<LateSettleTickDeps, "ledger"> &
+		Partial<Pick<LateSettleTickDeps, "memory" | "now">>,
+	params: {
+		orderId: string;
+		clientOrderId: string;
+		mode: LedgerMode;
+		outcome: Exclude<CancelOrderOutcome, { status: "unconfirmed" }>;
+	},
+	log: LoggerPort,
+	logEvent: string,
+): Promise<void> {
+	if (params.outcome.status === "canceled") {
+		const observedAt = new Date(deps.now?.() ?? Date.now()).toISOString();
+		const recordAck = deps.ledger.recordMakerCancelAck;
+		if (recordAck) {
+			try {
+				await persistOrderWrite(deps, params.clientOrderId, () =>
+					recordAck({
+						mode: params.mode,
+						clientOrderId: params.clientOrderId,
+						orderId: params.orderId,
+						observedAt,
+					}),
+				);
+			} catch (ackErr: unknown) {
+				log.warn(
+					{
+						event: logEvent,
+						phase: "cancel_ack_persist_failed",
+						client_order_id: params.clientOrderId,
+						order_id: params.orderId,
+						detail: errorDetail(ackErr),
+					},
+					"late-settle cancel acknowledgment could not be persisted",
+				);
+			}
+		}
+		await persistOrderWrite(deps, params.clientOrderId, () =>
+			deps.ledger.markCanceled({
+				client_order_id: params.clientOrderId,
+				reason: "ineligible",
+				confirmed_cancel: { order_id: params.orderId, observed_at: observedAt },
+			}),
+		);
+	} else {
+		await persistOrderWrite(deps, params.clientOrderId, () =>
+			deps.ledger.markCanceled({
+				client_order_id: params.clientOrderId,
+				reason: "ineligible",
+			}),
+		);
+	}
+	deps.memory?.settledNotFoundOrders.add(params.clientOrderId);
+	forgetNotFound(deps.memory, params.clientOrderId);
+	deps.memory?.venueNonRestingOrders.delete(params.clientOrderId);
+	deps.memory?.orphans.delete(params.orderId);
+	deps.memory?.ownedOrders.delete(params.orderId);
 }
 
 /** Own and confirm cleanup of a late, stopped or unpersisted order. */
@@ -1860,34 +2003,130 @@ async function cancelOrphan(
 ): Promise<boolean> {
 	// Own the order before any dependency can hang or fail.
 	deps.memory.orphans.set(orphan.orderId, orphan);
+	const isOrderIdDurable = () =>
+		!orphan.receipt || deps.memory.persistedOrderIds.has(orphan.clientOrderId);
+	const persistReceiptIfNeeded = async () => {
+		const receipt = orphan.receipt;
+		if (!receipt || deps.memory.persistedOrderIds.has(orphan.clientOrderId))
+			return;
+		await persistOrderWrite(deps, orphan.clientOrderId, () =>
+			deps.ledger.markOrderId({
+				client_order_id: orphan.clientOrderId,
+				receipt,
+			}),
+		);
+		deps.memory.persistedOrderIds.add(orphan.clientOrderId);
+	};
 	try {
+		// If the venue already answered non-resting on a prior pass (while DB
+		// persistence of order_id was down) or the unconfirmed not_found retry cap
+		// was exhausted, never re-call the venue: persist order_id and settle.
+		const priorOutcome = deps.memory.venueNonRestingOrders.get(
+			orphan.clientOrderId,
+		);
+		const sendCancel = priorOutcome
+			? false
+			: claimCancelAttempt(deps.memory, orphan.clientOrderId);
+		if (priorOutcome || !sendCancel) {
+			await persistReceiptIfNeeded();
+			if (priorOutcome && priorOutcome.status !== "unconfirmed") {
+				await settleVenueNotFound(
+					deps,
+					{
+						orderId: orphan.orderId,
+						clientOrderId: orphan.clientOrderId,
+						mode: orphan.mode,
+						outcome: priorOutcome,
+					},
+					log,
+					EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
+				);
+			} else {
+				const isPartial =
+					Boolean(orphan.partial) || orphan.receipt?.status === "partial";
+				if (!isPartial) {
+					await persistOrderWrite(deps, orphan.clientOrderId, () =>
+						deps.ledger.markCanceled({
+							client_order_id: orphan.clientOrderId,
+							reason: "ineligible",
+						}),
+					);
+				}
+				deps.memory.settledNotFoundOrders.add(orphan.clientOrderId);
+				forgetNotFound(deps.memory, orphan.clientOrderId);
+				deps.memory.venueNonRestingOrders.delete(orphan.clientOrderId);
+				deps.memory.orphans.delete(orphan.orderId);
+				deps.memory.ownedOrders.delete(orphan.orderId);
+			}
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
+					...common,
+					phase:
+						priorOutcome?.status === "canceled"
+							? "cancelled"
+							: "not_found_settled",
+					order_id: orphan.orderId,
+					write_error: writeError,
+					...(priorOutcome ? { venue_outcome: priorOutcome.status } : {}),
+				},
+				"late-settle orphan order settled after not_found; order reconciler owns final fill resolution",
+			);
+			return true;
+		}
+
 		// Dispatch cancel before a receipt write can stall. Preserve known fills
 		// even when the subsequent authoritative lookup is unavailable.
-		const receipt = orphan.receipt;
-		// bug.5135: a venue that answered not_found gets a capped number of cancels.
 		const knownNotFound = deps.memory.firstVenueNotFoundMs.has(
 			orphan.clientOrderId,
 		);
-		const sendCancel = claimCancelAttempt(deps.memory, orphan.clientOrderId);
-		const [cancel] = await Promise.allSettled([
-			!sendCancel
-				? Promise.resolve()
-				: withDeadline(venue.cancelOrder(orphan.orderId), "cancelOrder"),
-			receipt
-				? persistOrderWrite(deps, orphan.clientOrderId, () =>
-						deps.ledger.markOrderId({
-							client_order_id: orphan.clientOrderId,
-							receipt,
-						}),
-					)
-				: Promise.resolve(),
+		const [cancel, receiptWrite] = await Promise.allSettled([
+			withDeadline(cancelVenueOrder(venue, orphan.orderId), "cancelOrder"),
+			persistReceiptIfNeeded(),
 		]);
 		if (cancel.status === "rejected") throw cancel.reason;
+		const outcome = cancel.value;
 		const after = await withDeadline(
 			venue.getOrder(orphan.orderId),
 			"getOrder",
 		);
 		if (!("found" in after)) {
+			if (outcome.status !== "unconfirmed") {
+				deps.memory.venueNonRestingOrders.set(orphan.clientOrderId, outcome);
+				if (!isOrderIdDurable()) {
+					if (receiptWrite.status === "rejected") throw receiptWrite.reason;
+					await persistReceiptIfNeeded();
+				}
+				await settleVenueNotFound(
+					deps,
+					{
+						orderId: orphan.orderId,
+						clientOrderId: orphan.clientOrderId,
+						mode: orphan.mode,
+						outcome,
+					},
+					log,
+					EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
+				);
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
+						...common,
+						phase:
+							outcome.status === "canceled" ? "cancelled" : "not_found_settled",
+						order_id: orphan.orderId,
+						write_error: writeError,
+						venue_outcome: outcome.status,
+						...(outcome.status === "not_canceled"
+							? { not_canceled_reason: outcome.reason }
+							: {}),
+					},
+					outcome.status === "canceled"
+						? "late-settle orphan venue cancel confirmed"
+						: "late-settle orphan order not resting on venue; order reconciler owns final fill resolution",
+				);
+				return true;
+			}
 			if (!knownNotFound)
 				deps.memory.firstVenueNotFoundMs.set(
 					orphan.clientOrderId,
@@ -1898,6 +2137,7 @@ async function cancelOrphan(
 		if (after.found.order_id !== orphan.orderId)
 			throw new Error("getOrder identity mismatch");
 		forgetNotFound(deps.memory, orphan.clientOrderId);
+		deps.memory.venueNonRestingOrders.delete(orphan.clientOrderId);
 		await persistOrderWrite(deps, orphan.clientOrderId, () =>
 			deps.ledger.markOrderId({
 				client_order_id: orphan.clientOrderId,
@@ -1905,6 +2145,7 @@ async function cancelOrphan(
 				observation: "venue_get_order",
 			}),
 		);
+		deps.memory.persistedOrderIds.add(orphan.clientOrderId);
 		if (after.found.status !== "canceled" && after.found.status !== "filled")
 			throw new Error(`cancel unconfirmed: ${after.found.status}`);
 		if (after.found.status === "canceled")
@@ -1952,17 +2193,20 @@ async function cancelOrphan(
 				.finally(() => deps.memory.pendingPlacements.delete(cleanup));
 			deps.memory.pendingPlacements.add(cleanup);
 		}
-		log.error(
-			{
-				event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
-				...common,
-				phase: "cancel_failed",
-				order_id: orphan.orderId,
-				write_error: writeError,
-				detail: errorDetail(cancelErr),
-			},
-			"late-settle orphan venue order NOT cancelled; retried every tick and in stop()",
-		);
+		if (!deps.memory.orphanErrorLogged.has(orphan.clientOrderId)) {
+			deps.memory.orphanErrorLogged.add(orphan.clientOrderId);
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_LATE_SETTLE_ORPHAN_CANCEL,
+					...common,
+					phase: "cancel_failed",
+					order_id: orphan.orderId,
+					write_error: writeError,
+					detail: errorDetail(cancelErr),
+				},
+				"late-settle orphan venue order NOT cancelled; retried every tick and in stop()",
+			);
+		}
 		return false;
 	}
 }
@@ -2015,8 +2259,63 @@ export async function cancelOwnedBid(
 	if (!claimCancelAttempt(deps.memory, bid.row.client_order_id)) return false;
 	try {
 		const venue = await withDeadline(deps.venueFor(bid.row.mode), "venueFor");
-		await withDeadline(venue.cancelOrder(orderId), "cancelOrder");
+		const outcome = await withDeadline(
+			cancelVenueOrder(venue, orderId),
+			"cancelOrder",
+		);
 		const after = await withDeadline(venue.getOrder(orderId), "getOrder");
+		if (!("found" in after) && outcome.status !== "unconfirmed") {
+			await settleVenueNotFound(
+				deps,
+				{
+					orderId,
+					clientOrderId: bid.row.client_order_id,
+					mode: bid.row.mode,
+					outcome,
+				},
+				log,
+				EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
+			);
+			if (outcome.status === "canceled") {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
+						phase: "confirmed",
+						condition_id: bid.conditionId,
+						event_id: bid.eventId,
+						price_level: bid.level,
+						order_id: orderId,
+						client_order_id: bid.row.client_order_id,
+						reason,
+						filled_size_usdc: null,
+						venue_outcome: outcome.status,
+					},
+					"late-settle bid cancelled",
+				);
+				return true;
+			}
+			if (!deps.memory?.cancelLogged.has(bid.row.client_order_id)) {
+				deps.memory?.cancelLogged.add(bid.row.client_order_id);
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_CANCELLED,
+						phase: "not_found_settled",
+						condition_id: bid.conditionId,
+						event_id: bid.eventId,
+						price_level: bid.level,
+						order_id: orderId,
+						client_order_id: bid.row.client_order_id,
+						reason,
+						venue_outcome: outcome.status,
+						...(outcome.status === "not_canceled"
+							? { not_canceled_reason: outcome.reason }
+							: {}),
+					},
+					"late-settle bid not resting on venue; order reconciler owns final fill resolution",
+				);
+			}
+			return false;
+		}
 		if (
 			!("found" in after) &&
 			!deps.memory?.firstVenueNotFoundMs.has(bid.row.client_order_id)
@@ -2117,7 +2416,7 @@ export async function cancelAllLateSettleBids(
 		LateSettleTickDeps,
 		"venueFor" | "ledger" | "assignment" | "logger" | "memory"
 	> &
-		Partial<Pick<LateSettleTickDeps, "fills">>,
+		Partial<Pick<LateSettleTickDeps, "fills" | "now">>,
 ): Promise<number> {
 	const attempts = new Map<string, Promise<boolean>>();
 	const attempt = (order: OrphanOrder) => {
@@ -2152,13 +2451,19 @@ export async function cancelAllLateSettleBids(
 				)
 					unreadable = true;
 				for (const bid of summarizeLateSettleRows(rows).openBids) {
-					if (bid.row.order_id)
+					if (
+						bid.row.order_id &&
+						!deps.memory.settledNotFoundOrders.has(bid.row.client_order_id)
+					)
 						attempt({
 							orderId: bid.row.order_id,
 							mode: bid.row.mode,
 							clientOrderId: bid.row.client_order_id,
 							conditionId: bid.conditionId,
 							level: bid.level,
+							partial:
+								bid.row.status === "partial" ||
+								(numAttr(bid.row, "filled_size_usdc") ?? 0) > 0,
 						});
 				}
 			} catch {
