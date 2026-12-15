@@ -92,6 +92,25 @@ describe("unified wallet dashboard hard cache", () => {
     expect(fetcherA).toHaveBeenCalledTimes(2);
     expect(fetcherB).toHaveBeenCalledOnce();
   });
+
+  it("does not cache snapshots degraded by positions, history, or market unavailability", async () => {
+    let call = 0;
+    const fetcher = vi.fn(async () => {
+      call += 1;
+      return call === 1
+        ? { snapshotId: "degraded", warnings: [{ code: "positions_unavailable" }] }
+        : { snapshotId: "healthy", warnings: [] };
+    });
+
+    const first = await coalescePortfolioSnapshot(ACCOUNT_A, "1W", fetcher);
+    const second = await coalescePortfolioSnapshot(ACCOUNT_A, "1W", fetcher);
+    const third = await coalescePortfolioSnapshot(ACCOUNT_A, "1W", fetcher);
+
+    expect(first.snapshotId).toBe("degraded");
+    expect(second.snapshotId).toBe("healthy");
+    expect(third.snapshotId).toBe("healthy");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
 });
 
 /** Let the void background-refresh promise inside coalesceSwr settle. */

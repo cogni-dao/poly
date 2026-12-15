@@ -289,7 +289,10 @@ export function AlgorithmControlsPanel({
 			const derived = deriveAlgorithmState(maker, Date.now());
 			const pollingWindow =
 				transitionUntilMs !== null && Date.now() < transitionUntilMs;
-			return derived.transitioning || pollingWindow ? 2_000 : 30_000;
+			if (derived.transitioning || pollingWindow) return 2_000;
+			// Match polling inside the 10s backend freshUntil TTL so ENABLED does
+			// not flip to UNCONFIRMED between 30s intervals.
+			return maker?.observation?.freshUntil ? 8_000 : 30_000;
 		},
 	});
 
