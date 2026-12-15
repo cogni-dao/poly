@@ -25,6 +25,8 @@ export {
 } from "./planner/input-split";
 export {
 	DEFAULT_MARKET_MAKER_CONFIG,
+	DEFAULT_MAX_SKEW_TICKS,
+	DEFAULT_REQUOTE_LAG_TICKS,
 	isMarketMakerEarlyLive,
 	MARKET_MAKER_ALGORITHM_ID,
 	MARKET_MAKER_BLOCK_REASONS,

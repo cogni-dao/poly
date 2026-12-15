@@ -43,6 +43,8 @@ export const MarketMakerConfigSchema = z
 		marketCapUsd: z.number().positive(),
 		// Engine version 1 (task.1791071074): the realized-leg cap; false = version 0.
 		realizedLegCap: z.boolean(),
+		maxSkewTicks: z.number().int().min(0).max(20).optional(),
+		requoteLagTicks: z.number().int().min(0).max(10).optional(),
 	})
 	.strict();
 

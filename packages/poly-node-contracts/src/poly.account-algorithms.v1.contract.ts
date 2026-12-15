@@ -35,6 +35,8 @@ export const MarketMakerPlannerConfigSchema = z
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
 		realizedLegCap: z.boolean(),
+		maxSkewTicks: z.number().int().min(0).max(20).optional(),
+		requoteLagTicks: z.number().int().min(0).max(10).optional(),
 	})
 	.strict();
 

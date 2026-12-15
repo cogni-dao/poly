@@ -251,7 +251,14 @@ export interface MarketMakerConfig {
 	 * version-0 rule.
 	 */
 	readonly realizedLegCap: boolean;
+	/** Max ticks to linearly skew away from heavy inventory and toward light leg (0 disables). */
+	readonly maxSkewTicks?: number | undefined;
+	/** Passive hysteresis band in ticks: hold resting bids lagging desired by < N ticks. */
+	readonly requoteLagTicks?: number | undefined;
 }
+
+export const DEFAULT_MAX_SKEW_TICKS = 3;
+export const DEFAULT_REQUOTE_LAG_TICKS = 2;
 
 export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
 	observationSlots: 1,
@@ -264,6 +271,8 @@ export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
 	inventoryCapShares: 10,
 	marketCapUsd: 100,
 	realizedLegCap: true,
+	maxSkewTicks: DEFAULT_MAX_SKEW_TICKS,
+	requoteLagTicks: DEFAULT_REQUOTE_LAG_TICKS,
 });
 
 export interface MarketMakerQuote {
@@ -303,7 +312,7 @@ export interface MarketMakerDiagnostics {
 	readonly heldCostUsdc: number | null;
 	/** The side withheld by `inventory_cap`. */
 	readonly withheldTokenId: string | null;
-	/** Common size per side and the effective inventory cap, max(cap, 2 × size). */
+	/** Common size per side and the effective inventory cap, max(cap, size). */
 	readonly sizeShares: number | null;
 	readonly inventoryCapShares: number | null;
 }
@@ -407,9 +416,30 @@ function sameQuote(order: MarketMakerOwnOrder, quote: MarketMakerQuote) {
 	);
 }
 
+function canKeepPassiveOrder(
+	order: MarketMakerOwnOrder,
+	quote: MarketMakerQuote,
+	scale: number,
+	top: TickTop,
+	requoteLagTicks: number,
+): boolean {
+	if (order.tokenId !== quote.tokenId || order.level !== quote.level) {
+		return false;
+	}
+	if (Math.abs(order.shares - quote.shares) > EPS) return false;
+	if (requoteLagTicks <= 1) return false;
+	const orderTicks = toTicks(order.limitPrice, scale);
+	const desiredTicks = toTicks(quote.limitPrice, scale);
+	if (orderTicks === null || desiredTicks === null) return false;
+	// Cancel immediately on any ask cross or toxic drop where resting bid > desired.
+	if (orderTicks >= top.ask || orderTicks > desiredTicks) return false;
+	return desiredTicks - orderTicks < requoteLagTicks;
+}
+
 /**
- * Diff the desired quote set against owned orders: keep exact matches, cancel
- * everything else, and place the desired quotes no owned order already holds.
+ * Diff the desired quote set against owned orders: keep exact matches (and
+ * safe passive orders lagging within `requoteLagTicks`), cancel everything else,
+ * and place the desired quotes no kept order already satisfies.
  */
 function settle(
 	input: MarketMakerInput,
@@ -417,17 +447,53 @@ function settle(
 	detail: string | null,
 	quotes: readonly MarketMakerQuote[],
 	diagnostics: MarketMakerDiagnostics,
+	hysteresis?: {
+		readonly scale: number;
+		readonly topsByToken: ReadonlyMap<string, TickTop>;
+		readonly requoteLagTicks: number;
+	},
 ): MarketMakerPlan {
 	const kept = new Set<MarketMakerOwnOrder>();
+	const settledQuotes: MarketMakerQuote[] = [];
 	const intents: MarketMakerQuote[] = [];
 	for (const quote of quotes) {
-		const match = input.ownOrders.find(
+		const exact = input.ownOrders.find(
 			(order) => !kept.has(order) && sameQuote(order, quote),
 		);
-		if (match) kept.add(match);
-		else intents.push(quote);
+		if (exact) {
+			kept.add(exact);
+			settledQuotes.push(quote);
+			continue;
+		}
+		const passive =
+			hysteresis &&
+			input.ownOrders.find((order) => {
+				if (kept.has(order)) return false;
+				const top = hysteresis.topsByToken.get(quote.tokenId);
+				return (
+					top !== undefined &&
+					canKeepPassiveOrder(
+						order,
+						quote,
+						hysteresis.scale,
+						top,
+						hysteresis.requoteLagTicks,
+					)
+				);
+			});
+		if (passive) {
+			kept.add(passive);
+			settledQuotes.push({
+				...quote,
+				limitPrice: passive.limitPrice,
+				sizeUsdc: roundUsdc(passive.limitPrice * quote.shares),
+			});
+		} else {
+			settledQuotes.push(quote);
+			intents.push(quote);
+		}
 	}
-	const quotedTokens = new Set(quotes.map((quote) => quote.tokenId));
+	const quotedTokens = new Set(settledQuotes.map((quote) => quote.tokenId));
 	const cancels: MarketMakerCancel[] = input.ownOrders
 		.filter((order) => !kept.has(order))
 		.map((order) => ({
@@ -441,7 +507,7 @@ function settle(
 		status: intents.length > 0 || cancels.length > 0 ? "ready" : "no_action",
 		reason,
 		detail,
-		quotes,
+		quotes: settledQuotes,
 		intents,
 		cancels,
 		diagnostics,
@@ -480,7 +546,15 @@ function validConfig(config: MarketMakerConfig): boolean {
 		finitePositive(config.maxSpreadCents) &&
 		finitePositive(config.inventoryCapShares) &&
 		finitePositive(config.marketCapUsd) &&
-		typeof config.realizedLegCap === "boolean"
+		typeof config.realizedLegCap === "boolean" &&
+		(config.maxSkewTicks === undefined ||
+			(Number.isInteger(config.maxSkewTicks) &&
+				config.maxSkewTicks >= 0 &&
+				config.maxSkewTicks <= 20)) &&
+		(config.requoteLagTicks === undefined ||
+			(Number.isInteger(config.requoteLagTicks) &&
+				config.requoteLagTicks >= 0 &&
+				config.requoteLagTicks <= 10))
 	);
 }
 
@@ -528,6 +602,135 @@ export function legBidTicks(
 			fairATicks - 1,
 			Math.round(config.pairSum * scale - (fairATicks - 1)),
 		],
+	};
+}
+
+export type PairHeld = readonly [
+	{ shares: number; costUsdc: number },
+	{ shares: number; costUsdc: number },
+];
+
+/**
+ * Pure leg bid pricing shared by `planTwoSidedQuotes` and `staleOwnedBids`:
+ * base `legBidTicks` -> continuous linear inventory skew (`maxSkewTicks`) ->
+ * version-1 realized-leg cap -> one-sided post-only clamp (`top.ask - 1`).
+ */
+export function pricePairBids(
+	tokens: readonly [
+		Pick<MarketMakerTokenFacts, "tokenId">,
+		Pick<MarketMakerTokenFacts, "tokenId">,
+	],
+	topA: TickTop,
+	topB: TickTop,
+	scale: number,
+	account: MarketMakerAccountFacts | null | undefined,
+	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
+		Partial<
+			Pick<
+				MarketMakerConfig,
+				"inventoryCapShares" | "realizedLegCap" | "maxSkewTicks"
+			>
+		>,
+): {
+	readonly fairATicks: number;
+	readonly fairSource: "mid_a" | "complement_b";
+	readonly held: PairHeld;
+	readonly unmatchedShares: readonly [number, number];
+	readonly capTicks: readonly (number | null)[];
+	readonly cappedExceedsPairSum: boolean;
+	readonly bidTicks: readonly [number, number];
+} | null {
+	const legs = legBidTicks(topA, topB, scale, config);
+	if (legs === null) return null;
+
+	const sumHoldings = (tokenId: string) => {
+		const rows = (account?.holdings ?? []).filter(
+			(holding) =>
+				holding.tokenId === tokenId &&
+				finiteNonNegative(holding.shares) &&
+				finiteNonNegative(holding.costUsdc),
+		);
+		return {
+			shares: rows.reduce((sum, holding) => sum + holding.shares, 0),
+			costUsdc: rows.reduce((sum, holding) => sum + holding.costUsdc, 0),
+		};
+	};
+	const held: PairHeld = [
+		sumHoldings(tokens[0].tokenId),
+		sumHoldings(tokens[1].tokenId),
+	];
+	const unmatchedShares: readonly [number, number] = [
+		Math.max(0, held[0].shares - held[1].shares),
+		Math.max(0, held[1].shares - held[0].shares),
+	];
+
+	// Continuous linear inventory skew: heavy leg retreats passively while light
+	// leg improves up toward pairSum (before realized-leg cap and post-only clamp).
+	const maxSkewTicks = config.maxSkewTicks ?? DEFAULT_MAX_SKEW_TICKS;
+	const skewedBids: [number, number] = [legs.bidTicks[0], legs.bidTicks[1]];
+	const heavyIdx: 0 | 1 | null =
+		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
+	if (heavyIdx !== null && maxSkewTicks > 0) {
+		const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+		const denom =
+			config.inventoryCapShares ??
+			DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
+		const unmatchedHeavy = unmatchedShares[heavyIdx];
+		const ratio = denom > EPS ? Math.min(1, unmatchedHeavy / denom) : 1;
+		const skewTicks = Math.round(ratio * maxSkewTicks);
+		if (skewTicks > 0) {
+			const heavyBid = Math.max(1, legs.bidTicks[heavyIdx] - skewTicks);
+			const pairSumTicks = Math.floor(config.pairSum * scale + TICK_EPS);
+			const lightBid = Math.min(
+				legs.bidTicks[lightIdx] + skewTicks,
+				pairSumTicks - heavyBid,
+			);
+			skewedBids[heavyIdx] = heavyBid;
+			skewedBids[lightIdx] = lightBid;
+		}
+	}
+
+	// Version 1 — realized-leg cap: only lowers a bid, checked per leg against its opposite.
+	const useRealizedCap = config.realizedLegCap ?? true;
+	const capTicks: readonly (number | null)[] = ([0, 1] as const).map(
+		(index) => {
+			const heavyIdxForCap: 0 | 1 = index === 0 ? 1 : 0;
+			const heavy = held[heavyIdxForCap];
+			const light = held[index];
+			const unmatched = unmatchedShares[heavyIdxForCap];
+			if (!useRealizedCap || !(unmatched > EPS)) return null;
+			const averageCap = config.pairSum - heavy.costUsdc / heavy.shares;
+			const budgetCap =
+				(config.pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) /
+				unmatched;
+			return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
+		},
+	);
+	const cappedBids: readonly [number, number] = [
+		capTicks[0] === null || capTicks[0] === undefined
+			? skewedBids[0]
+			: Math.min(skewedBids[0], capTicks[0]),
+		capTicks[1] === null || capTicks[1] === undefined
+			? skewedBids[1]
+			: Math.min(skewedBids[1], capTicks[1]),
+	];
+	const cappedExceedsPairSum =
+		(cappedBids[0] + cappedBids[1]) / scale > config.pairSum + EPS;
+
+	// One-sided post-only clamp before any would_cross refusal.
+	const bidTicks: readonly [number, number] = [
+		Math.min(cappedBids[0], topA.ask - 1),
+		Math.min(cappedBids[1], topB.ask - 1),
+	];
+
+	return {
+		fairATicks: legs.fairATicks,
+		fairSource: legs.fairSource,
+		held,
+		unmatchedShares,
+		capTicks,
+		cappedExceedsPairSum,
+		bidTicks,
 	};
 }
 
@@ -675,59 +878,30 @@ export function planTwoSidedQuotes(
 		return refuse(input, "other_algorithm_position", "foreign_exposure");
 	}
 
-	// Rule 1 — fair for A: own mid when A's spread is tight, else 1 − mid of B.
+	// Rules 1 & 2, continuous inventory skew, version-1 realized-leg cap, and post-only clamp.
 	const spreadTicks = [topA.ask - topA.bid, topB.ask - topB.bid];
-	const legs = legBidTicks(topA, topB, scale, config);
-	if (legs === null) {
+	const pricedLegs = pricePairBids(
+		[tokenA, tokenB],
+		topA,
+		topB,
+		scale,
+		input.account,
+		config,
+	);
+	if (pricedLegs === null) {
 		return refuse(input, "spread_too_wide", "both_spreads", {
 			...EMPTY_DIAGNOSTICS,
 			spreadTicks,
 		});
 	}
-	const { fairATicks, fairSource } = legs;
-
-	// Held shares and cost per side, from the ledger read plus the session's
-	// own-fill overlay (rule 5 and the version-1 cap read the same numbers).
-	type Held = { shares: number; costUsdc: number };
-	const held = input.tokens.map((token): Held => {
-		const rows = (input.account as MarketMakerAccountFacts).holdings.filter(
-			(holding) => holding.tokenId === token.tokenId,
-		);
-		return {
-			shares: rows.reduce((sum, holding) => sum + holding.shares, 0),
-			costUsdc: rows.reduce((sum, holding) => sum + holding.costUsdc, 0),
-		};
-	}) as [Held, Held];
-	const unmatchedShares = [
-		Math.max(0, held[0].shares - held[1].shares),
-		Math.max(0, held[1].shares - held[0].shares),
-	];
-
-	// Rule 2 — bidA one tick under fair; bidB is the pair remainder, on the grid.
-	const baseBidTicks = legs.bidTicks;
-
-	// Version 1 — realized-leg cap. A leg bids at most `pairSum` minus the
-	// realized VWAP of the opposite leg's unmatched shares, floored to the tick.
-	// That VWAP is the larger of the heavy leg's held average and the residual
-	// cost of its unmatched shares after each matched pair is charged `pairSum`
-	// (the budget term), so the pair read `heavy.vwap + light.vwap` stays at or
-	// under `pairSum` once the light leg catches up. The cap only lowers a bid;
-	// each leg is checked against its opposite.
-	const capTicks: (number | null)[] = [0, 1].map((index) => {
-		const heavy = held[1 - index] as Held;
-		const light = held[index] as Held;
-		const unmatched = unmatchedShares[1 - index] ?? 0;
-		if (!config.realizedLegCap || !(unmatched > EPS)) return null;
-		const averageCap = config.pairSum - heavy.costUsdc / heavy.shares;
-		const budgetCap =
-			(config.pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) /
-			unmatched;
-		return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
-	});
-	const [bidATicks, bidBTicks] = baseBidTicks.map((ticks, index) => {
-		const cap = capTicks[index];
-		return cap === null || cap === undefined ? ticks : Math.min(ticks, cap);
-	}) as [number, number];
+	const {
+		fairATicks,
+		fairSource,
+		unmatchedShares,
+		capTicks,
+		cappedExceedsPairSum,
+	} = pricedLegs;
+	const [bidATicks, bidBTicks] = pricedLegs.bidTicks;
 	const priced: MarketMakerDiagnostics = {
 		...EMPTY_DIAGNOSTICS,
 		fairSource,
@@ -743,6 +917,7 @@ export function planTwoSidedQuotes(
 		return refuse(input, "pair_too_dear", "realized_leg_cap", priced);
 	}
 	if (
+		cappedExceedsPairSum ||
 		bidATicks < 1 ||
 		bidBTicks < 1 ||
 		bidATicks > scale - 1 ||
@@ -752,7 +927,7 @@ export function planTwoSidedQuotes(
 		return refuse(input, "pair_too_dear", "pair_sum", priced);
 	}
 
-	// Rule 3 — post-only would reject a cross anyway; refuse it by name.
+	// Rule 3 — safety backstop if either bid still meets or crosses its ask.
 	if (bidATicks >= topA.ask || bidBTicks >= topB.ask) {
 		return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
 	}
@@ -802,9 +977,8 @@ export function planTwoSidedQuotes(
 		{ token: tokenA, bidTicks: bidATicks },
 		{ token: tokenB, bidTicks: bidBTicks },
 	];
-	// Rule 5 scales with the common size so one fill of a raised size never
-	// makes the session one-sided: effective cap = max(cap, 2 × size).
-	const inventoryCap = Math.max(config.inventoryCapShares, 2 * size);
+	// Rule 5 caps unmatched shares at a single raised lot: max(cap, size).
+	const inventoryCap = Math.max(config.inventoryCapShares, size);
 	let withheldTokenId: string | null = null;
 	const quotedSides = sides.filter((side, index) => {
 		const over = (unmatchedShares[index] ?? 0) > inventoryCap + EPS;
@@ -846,5 +1020,13 @@ export function planTwoSidedQuotes(
 		withheldTokenId === null ? null : "unmatched_shares",
 		quotes,
 		diagnostics,
+		{
+			scale,
+			topsByToken: new Map<string, TickTop>([
+				[tokenA.tokenId, topA],
+				[tokenB.tokenId, topB],
+			]),
+			requoteLagTicks: config.requoteLagTicks ?? DEFAULT_REQUOTE_LAG_TICKS,
+		},
 	);
 }
