@@ -76,6 +76,33 @@ export const MARKET_MAKER_NOT_STARTED_PERIODS: ReadonlySet<string> = new Set([
 	"NOT_STARTED",
 ]);
 
+/** Soccer periods of live play; kept in `planner/` so purity holds. */
+export const MARKET_MAKER_SOCCER_LIVE_PERIODS: ReadonlySet<string> = new Set([
+	"1H",
+	"HT",
+	"2H",
+	"ET",
+	"BT",
+	"PEN",
+]);
+
+/**
+ * Pure parity gate shared by universe, lane, and planner: explicit `LIVE` (any
+ * sport) or a confirmed live soccer period with explicit `ended === false`
+ * counts as live even before scheduled `startedAt`.
+ */
+export function isMarketMakerEarlyLive(
+	period: string | null | undefined,
+	soccer: boolean,
+	endedConfirmed: boolean,
+): boolean {
+	if (!endedConfirmed) return false;
+	const normalized = period?.trim().toUpperCase() ?? null;
+	if (normalized === null) return false;
+	if (normalized === "LIVE") return true;
+	return soccer && MARKET_MAKER_SOCCER_LIVE_PERIODS.has(normalized);
+}
+
 /** An observation stamped further than this in the future is incoherent. */
 const FUTURE_SKEW_MS = 1_000;
 const EPS = 1e-9;
@@ -149,6 +176,13 @@ export interface MarketMakerTokenFacts {
 export interface MarketMakerGameState {
 	readonly startedAtMs: number | null;
 	readonly ended: boolean;
+	/**
+	 * True when the source explicitly reported `ended: false` rather than `null`.
+	 * Legacy `market-maker-facts-v1` snapshots omit this and fail closed before `startedAtMs`.
+	 */
+	readonly endedConfirmed?: boolean;
+	/** True when the market carries Gamma's `soccer` tag; keeps `1H`..`PEN` scoped to soccer. */
+	readonly soccer?: boolean;
 	readonly period: string | null;
 	readonly observedAtMs: number;
 }
@@ -552,10 +586,19 @@ export function planTwoSidedQuotes(
 	if (startedAtMs === null || !Number.isFinite(startedAtMs)) {
 		return refuse(input, "pre_game", "start_unknown");
 	}
-	if (startedAtMs > nowMs) return refuse(input, "pre_game", "not_started");
 	const period = input.game.period?.trim().toUpperCase() ?? null;
 	if (period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) {
 		return refuse(input, "pre_game", "period_not_started");
+	}
+	if (
+		startedAtMs > nowMs &&
+		!isMarketMakerEarlyLive(
+			period,
+			input.game.soccer === true,
+			input.game.endedConfirmed === true,
+		)
+	) {
+		return refuse(input, "pre_game", "not_started");
 	}
 
 	for (const token of input.tokens) {

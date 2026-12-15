@@ -789,3 +789,46 @@ describe("ranked_universe lane idle reason and truncation", () => {
 		await lane.stop();
 	});
 });
+
+describe("early LIVE and soccer live periods in universe ranking (bug.5144)", () => {
+	it("includes confirmed non-ended LIVE and soccer live markets before startedAt, while excluding ended=null early LIVE as pre_game", () => {
+		const futureStart = new Date(NOW + 10 * 60_000).toISOString();
+		const universe = buildMarketMakerUniverse(
+			[
+				game(1, {
+					sportTag: "cricbbl",
+					startedAt: futureStart,
+					period: "Live",
+					ended: false,
+				}),
+				game(2, {
+					sportTag: "soccer",
+					startedAt: futureStart,
+					period: "1H",
+					ended: false,
+				}),
+				game(3, {
+					sportTag: "cricbbl",
+					startedAt: futureStart,
+					period: "Live",
+					ended: null,
+				}),
+				game(4, {
+					sportTag: "ncaab",
+					startedAt: futureStart,
+					period: "1H",
+					ended: false,
+				}),
+			],
+			NOW,
+		);
+		expect(universe.eligible.map((m) => m.conditionId)).toEqual([
+			cid(1),
+			cid(2),
+		]);
+		expect(universe.excluded).toEqual([
+			expect.objectContaining({ conditionId: cid(3), reason: "pre_game" }),
+			expect.objectContaining({ conditionId: cid(4), reason: "pre_game" }),
+		]);
+	});
+});

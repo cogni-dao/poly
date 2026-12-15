@@ -1479,3 +1479,97 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 		expect(runtime.frameCancels(frame(resting))?.status).toBe("blocked");
 	});
 });
+
+describe("early LIVE and soccer live periods before startedAt (bug.5144)", () => {
+	it("quotes on explicit LIVE or soccer live periods with endedConfirmed=true before startedAt, and refuses pre_game otherwise", () => {
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const futureStart = NOW + 10 * 60_000;
+
+		// cricbbl early LIVE with confirmed ended=false quotes immediately
+		expect(
+			plan(
+				input({
+					game: {
+						...baseGame,
+						startedAtMs: futureStart,
+						period: "Live",
+						ended: false,
+						endedConfirmed: true,
+					},
+				}),
+			),
+		).toMatchObject({ status: "ready", reason: "quoted" });
+
+		// soccer 1H with soccer=true and confirmed ended=false quotes before startedAt
+		expect(
+			plan(
+				input({
+					game: {
+						...baseGame,
+						startedAtMs: futureStart,
+						period: "1H",
+						ended: false,
+						endedConfirmed: true,
+						soccer: true,
+					},
+				}),
+			),
+		).toMatchObject({ status: "ready", reason: "quoted" });
+
+		// non-soccer 1H (e.g. NCAAB) before startedAt still refuses pre_game
+		expect(
+			plan(
+				input({
+					game: {
+						...baseGame,
+						startedAtMs: futureStart,
+						period: "1H",
+						ended: false,
+						endedConfirmed: true,
+						soccer: false,
+					},
+				}),
+			),
+		).toMatchObject({
+			status: "no_action",
+			reason: "pre_game",
+			detail: "not_started",
+		});
+
+		// ended=null (endedConfirmed=false) or legacy snapshot (endedConfirmed=undefined) refuses pre_game
+		for (const endedConfirmed of [false, undefined] as const) {
+			expect(
+				plan(
+					input({
+						game: {
+							...baseGame,
+							startedAtMs: futureStart,
+							period: "Live",
+							ended: false,
+							...(endedConfirmed === undefined ? {} : { endedConfirmed }),
+						},
+					}),
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "pre_game",
+				detail: "not_started",
+			});
+		}
+	});
+
+	it("round-trips endedConfirmed and soccer across splitMarketMakerInput and joinMarketMakerInput", () => {
+		const sample = input({
+			game: {
+				startedAtMs: NOW + 60_000,
+				ended: false,
+				endedConfirmed: true,
+				soccer: true,
+				period: "1H",
+				observedAtMs: NOW - 1_000,
+			},
+		});
+		const { facts, runFacts } = splitMarketMakerInput(sample);
+		expect(joinMarketMakerInput(facts, runFacts)).toEqual(sample);
+	});
+});

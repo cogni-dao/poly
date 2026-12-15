@@ -2752,4 +2752,387 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		expect(allSports.observed()).toEqual(["0xitf-soon"]);
 		await allSports.lane.stop();
 	});
+
+	it("preserves readiness across 6s-19s quiet books without 10s flapping, drops on >20s, and admits early LIVE + delayed non-LIVE at startTime (bug.5144)", async () => {
+		const startMs = BASE_NOW + 60_000;
+		const clock = { ms: BASE_NOW };
+		const bookObservedAt = { ms: BASE_NOW };
+		const callbacks = new Map<string, () => void>();
+		const bookCallbacks = new Map<string, () => void>();
+		const started: Array<{ id: string; soccer: boolean | undefined }> = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const candidates: MarketMakerGameMarket[] = [
+			{
+				conditionId: "0xcric-early",
+				eventId: "evt-cric",
+				eventSlug: "cricbbl-brh-sys-2026-12-15",
+				marketSlug: "cricbbl-brh-sys-ml",
+				sportTag: "cricbbl",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.45,
+				bestAsk: 0.46,
+				volumeUsd: 80_000,
+				endDate: new Date(startMs + 7 * 86_400_000).toISOString(),
+				state: {
+					teams: [],
+					period: "Scheduled",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "cricbbl",
+				},
+			},
+			{
+				conditionId: "0xdota-wait",
+				eventId: "evt-dota",
+				eventSlug: "dota2-a-b-2026-12-15",
+				marketSlug: "dota2-a-b-ml",
+				sportTag: "dota2",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.48,
+				bestAsk: 0.49,
+				volumeUsd: 50_000,
+				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
+				state: {
+					teams: [],
+					period: "Scheduled",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "dota2",
+				},
+			},
+			{
+				conditionId: "0xatp-drop",
+				eventId: "evt-atp",
+				eventSlug: "atp-a-b-2026-12-15",
+				marketSlug: "atp-a-b-ml",
+				sportTag: "atp",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: TOKENS,
+				tickSize: 0.01,
+				outcomeCount: 2,
+				bestBid: 0.48,
+				bestAsk: 0.49,
+				volumeUsd: 40_000,
+				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
+				state: {
+					teams: [],
+					period: "Scheduled",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "atp",
+				},
+			},
+		];
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 10, paperSlots: 0 },
+				maxMarkets: 10,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 10 },
+			},
+			listGameMarkets: async () => candidates,
+			listUniverse: async () => ({
+				markets: candidates,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => {
+				const market = required(
+					candidates.find((c) => c.conditionId === assignment.conditionId),
+				);
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						game: null,
+						tokens: TOKENS.map((token) => ({
+							...token,
+							book: {
+								...required(top(token.tokenId, 0.45, 0.46).book),
+								observedAtMs: bookObservedAt.ms,
+							},
+							metadata: { ...RULES, observedAtMs: clock.ms },
+						})),
+					}),
+					gameObservation: () => ({ market, observedAtMs: clock.ms }),
+					subscribe: (callback) => {
+						bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
+						return () => bookCallbacks.delete(assignment.conditionId);
+					},
+					subscribeGame: (callback) => {
+						callbacks.set(assignment.conditionId, callback);
+						return () => callbacks.delete(assignment.conditionId);
+					},
+					stop() {},
+					refresh: async () => {},
+					bookQuality: () => ({}),
+				};
+			},
+			startJob: (assignment) => {
+				started.push({ id: assignment.conditionId, soccer: assignment.soccer });
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: capture,
+			now: () => clock.ms,
+			monotonicNow: () => clock.ms,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+		await lane.setExecution(true);
+		await settle();
+		expect(lines.filter((l) => l.phase === "entry_ready")).toHaveLength(3);
+
+		// Quiet book for 8s (between 5s and 20s) on both subscribe and game poll: no entry_readiness_lost!
+		clock.ms += 8_000;
+		bookCallbacks.get("0xcric-early")?.();
+		callbacks.get("0xcric-early")?.();
+		callbacks.get("0xdota-wait")?.();
+		await settle();
+		expect(lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual([]);
+
+		// Quiet book for 19s total (< 20s): still ready; no flapping!
+		clock.ms += 11_000;
+		bookCallbacks.get("0xdota-wait")?.();
+		callbacks.get("0xdota-wait")?.();
+		await settle();
+		expect(lines.filter((l) => l.phase === "entry_readiness_lost")).toEqual([]);
+
+		// Quiet book > 20s on subscription path drops readiness on 0xatp-drop and logs entry_readiness_lost once.
+		clock.ms += 2_000; // bookObservedAt is now 21s old
+		bookCallbacks.get("0xatp-drop")?.();
+		await settle();
+		expect(
+			lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" && l.condition_id === "0xatp-drop",
+			),
+		).toHaveLength(1);
+
+		// Refresh books, and test early period="Live" with ended=null preserves readiness until ended=false.
+		bookObservedAt.ms = clock.ms;
+		required(candidates[0].state).period = "Live";
+		required(candidates[0].state).ended = null;
+		// Test non-LIVE live period ("1/3") before startMs preserves readiness without entering or burning spent.
+		required(candidates[1].state).period = "1/3";
+		callbacks.get("0xcric-early")?.();
+		callbacks.get("0xdota-wait")?.();
+		await settle();
+		expect(started).toEqual([]);
+		expect(
+			lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					(l.condition_id === "0xcric-early" ||
+						l.condition_id === "0xdota-wait"),
+			),
+		).toEqual([]);
+
+		// Now cricbbl confirms ended=false BEFORE startMs: enters immediately!
+		clock.ms += 2_000;
+		bookObservedAt.ms = clock.ms;
+		required(candidates[0].state).ended = false;
+		callbacks.get("0xcric-early")?.();
+		await settle();
+		expect(started.map((s) => s.id)).toEqual(["0xcric-early"]);
+
+		// Advance to startMs in 10s polls (< 20s gameGapLimitMs): dota2 ("1/3" before startMs) enters cleanly at startMs!
+		for (const nextMs of [
+			BASE_NOW + 30_000,
+			BASE_NOW + 40_000,
+			BASE_NOW + 50_000,
+			startMs,
+		]) {
+			clock.ms = nextMs;
+			bookObservedAt.ms = nextMs;
+			callbacks.get("0xdota-wait")?.();
+			await settle();
+		}
+		expect(started.map((s) => s.id)).toEqual(["0xcric-early", "0xdota-wait"]);
+		await lane.stop();
+	});
+
+	it("propagates assignment.soccer and endedConfirmed through createMarketMakerFactsFeed when readGame returns sportTag=null (bug.5144)", async () => {
+		const startMs = NOW + 10 * 60_000;
+		const books = bookSource();
+		const soccerAssignment = marketMakerAssignment(
+			{
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+			},
+			"0xsoc-early-feed",
+			[
+				{ tokenId: TOKEN_A, outcome: "TeamA" },
+				{ tokenId: TOKEN_B, outcome: "TeamB" },
+			],
+			true,
+		);
+		const feed = createMarketMakerFactsFeed({
+			assignment: soccerAssignment,
+			books,
+			readMetadata: async () => RULES,
+			readGame: async (conditionId) => ({
+				conditionId,
+				marketSlug: "epl-ars-che-ml",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				endDate: new Date(startMs + 7_200_000).toISOString(),
+				eventId: "evt-soc",
+				eventSlug: "epl-ars-che-2026-12-15",
+				tokens: soccerAssignment.tokens,
+				volumeUsd: 50_000,
+				tickSize: 0.01,
+				sportTag: null,
+				outcomePrices: [0.45, 0.55],
+				bestBid: 0.45,
+				bestAsk: 0.46,
+				liquidityUsd: 10_000,
+				negRisk: false,
+				outcomeCount: 2,
+				state: {
+					teams: [],
+					period: "1H",
+					ended: false,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "epl",
+				},
+			}),
+			wallNow: () => NOW - 500,
+			logger: silent,
+			...noTimers,
+		});
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		const facts = feed.current();
+		expect(facts?.game).toMatchObject({
+			period: "1H",
+			ended: false,
+			endedConfirmed: true,
+			soccer: true,
+		});
+		const decider = createMarketMakerDecider({
+			assignment: soccerAssignment,
+			targetId: marketMakerTargetId(soccerAssignment.conditionId),
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: "f".repeat(40),
+			facts: feed,
+			readMarketExposure: async () => [],
+			now: () => NOW,
+		});
+		const decision = await decider(decideInput);
+		expect(decision.reason).toBe("quoted");
+		expect(decision.orders).toHaveLength(2);
+		feed.stop();
+	});
+
+	it("wakes facts subscribers and logs ended_confirmed when ended transitions null to false with unchanged startedAt and period (bug.5144)", async () => {
+		const startMs = NOW + 10 * 60_000;
+		let ended: boolean | null = null;
+		let nowMs = NOW - 500;
+		const books = bookSource();
+		const infos: Array<Record<string, unknown>> = [];
+		const logger = {
+			...silent,
+			info(fields: unknown) {
+				if (fields && typeof fields === "object") {
+					infos.push(fields as Record<string, unknown>);
+				}
+			},
+			child() {
+				return logger;
+			},
+		};
+		const feed = createMarketMakerFactsFeed({
+			assignment: marketMakerAssignment(
+				{
+					...LANE,
+					market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+				},
+				"0xcric-ended-confirm",
+				[
+					{ tokenId: TOKEN_A, outcome: "TeamA" },
+					{ tokenId: TOKEN_B, outcome: "TeamB" },
+				],
+			),
+			books,
+			readMetadata: async () => RULES,
+			readGame: async () => ({
+				teams: [],
+				period: "Live",
+				ended,
+				score: null,
+				startedAt: new Date(startMs).toISOString(),
+				finishedAt: null,
+				sport: "cric",
+			}),
+			wallNow: () => nowMs,
+			logger,
+			...noTimers,
+		});
+		const wakes: number[] = [];
+		const unsub = feed.subscribe((at) => wakes.push(at));
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		expect(feed.current()?.game).toMatchObject({
+			period: "Live",
+			ended: false,
+		});
+		expect(feed.current()?.game?.endedConfirmed).toBeUndefined();
+		const wakesBefore = wakes.length;
+
+		ended = false;
+		nowMs = NOW;
+		await feed.refresh();
+		expect(wakes.slice(wakesBefore)).toEqual([NOW]);
+		expect(feed.current()?.game?.endedConfirmed).toBe(true);
+		expect(
+			infos.filter((entry) => entry.phase === "game_state").at(-1),
+		).toMatchObject({
+			phase: "game_state",
+			ended: false,
+			ended_confirmed: true,
+			period: "Live",
+		});
+		unsub();
+		feed.stop();
+	});
 });
