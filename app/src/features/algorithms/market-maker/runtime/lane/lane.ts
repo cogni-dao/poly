@@ -687,13 +687,29 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 			return;
 		}
-		if (candidate.ready && !liveTransition) {
+		const preserveWaitingWitness =
+			read.observedAtMs < candidate.startMs ||
+			(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) ||
+			(market?.state?.ended == null &&
+				(period === "LIVE" ||
+					(candidate.soccer
+						? period === "1H"
+						: period !== null &&
+							!MARKET_MAKER_NOT_STARTED_PERIODS.has(period))));
+		if (candidate.ready && !liveTransition && preserveWaitingWitness) {
 			// Preserve an armed pregame witness across delayed starts, non-LIVE
 			// periods before startTime, or early LIVE/1H snapshots with ended=null.
 			return;
 		}
 		if (!candidate.ready || !liveTransition) {
-			candidate.ready = false;
+			loseReadiness(conditionId, candidate, read.observedAtMs, {
+				reason:
+					candidate.soccer &&
+					period === null &&
+					read.observedAtMs >= candidate.startMs
+						? "soccer_period_missing_at_start"
+						: "not_live_at_start",
+			});
 			return;
 		}
 		candidate.ready = false;
@@ -747,6 +763,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		);
 		const initialBatch = {
 			allowsDispatch: () => {
+				if (!permissionValid) return false;
 				const last = candidate.facts.gameObservation?.();
 				const current = last?.market;
 				const at = now();

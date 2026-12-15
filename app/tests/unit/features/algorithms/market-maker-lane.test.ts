@@ -2589,9 +2589,26 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		h.clock.ms += 10_000;
 		required(h.candidates[0]).state.period = "POST";
 		await h.poll("0xsoc-post");
+		await h.poll("0xsoc-dead-null");
+
+		h.clock.ms += 10_000;
+		await h.poll("0xsoc-dead-null");
 
 		h.clock.ms = startMs + 1_000;
 		await h.poll("0xsoc-dead-null");
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xsoc-dead-null",
+			),
+		).toEqual([
+			expect.objectContaining({
+				phase: "entry_readiness_lost",
+				condition_id: "0xsoc-dead-null",
+				reason: "soccer_period_missing_at_start",
+			}),
+		]);
 
 		// Even if 1H arrives later, ready was cleared and cannot re-arm past startMs.
 		h.clock.ms += 5_000;
