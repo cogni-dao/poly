@@ -10,6 +10,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	type CancelHealthInput,
 	computeMakerNightStartMs,
@@ -40,6 +41,7 @@ const ACTIVITY_MAX_PAGES = 40;
 const TAPE_PAGE_LIMIT = 500;
 const TAPE_MAX_PAGES = 100;
 const GAMMA_BATCH_SIZE = 50;
+const LOKI_LINE_LIMIT = 1_000;
 
 interface CliOptions {
 	readonly env: "production" | "candidate-a";
@@ -58,7 +60,7 @@ function parseDurationMs(raw: string): number {
 		);
 	}
 	const value = Number(m[1]);
-	const unit = m[2].toLowerCase();
+	const unit = (m[2] ?? "h").toLowerCase();
 	const mult =
 		unit === "ms"
 			? 1
@@ -81,7 +83,9 @@ function loadDotEnvCogniFallback(): Record<string, string> {
 		const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$/);
 		if (!m) continue;
 		const key = m[1];
-		const val = m[2].replace(/^["']|["']$/g, "");
+		const rawVal = m[2];
+		if (!key || rawVal === undefined) continue;
+		const val = rawVal.replace(/^["']|["']$/g, "");
 		if (val) out[key] = val;
 	}
 	return out;
@@ -120,24 +124,28 @@ function parseCliArgs(
 			json = true;
 			continue;
 		}
-		if (arg === "--env" && argv[i + 1]) {
-			const val = argv[++i];
-			if (val !== "production" && val !== "candidate-a") {
-				throw new Error(`Invalid --env "${val}"`);
+		const nextVal = argv[i + 1];
+		if (arg === "--env" && nextVal) {
+			if (nextVal !== "production" && nextVal !== "candidate-a") {
+				throw new Error(`Invalid --env "${nextVal}"`);
 			}
-			env = val;
+			env = nextVal;
+			i += 1;
 			continue;
 		}
-		if (arg === "--account" && argv[i + 1]) {
-			accountOverride = argv[++i];
+		if (arg === "--account" && nextVal) {
+			accountOverride = nextVal;
+			i += 1;
 			continue;
 		}
-		if (arg === "--since" && argv[i + 1]) {
-			sinceRaw = argv[++i];
+		if (arg === "--since" && nextVal) {
+			sinceRaw = nextVal;
+			i += 1;
 			continue;
 		}
-		if (arg === "--node-url" && argv[i + 1]) {
-			nodeUrlOverride = argv[++i];
+		if (arg === "--node-url" && nextVal) {
+			nodeUrlOverride = nextVal;
+			i += 1;
 			continue;
 		}
 		throw new Error(`Unknown or incomplete argument: ${arg}`);
@@ -231,16 +239,25 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 		: null;
 }
 
-function parseTsMs(raw: unknown): number | null {
+function asNonEmptyString(value: unknown): string | null {
+	return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function parseTsMs(raw: unknown): number | null {
 	if (typeof raw === "number" && Number.isFinite(raw)) {
 		return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
 	}
 	if (typeof raw === "string" && raw.trim()) {
-		const asNum = Number(raw);
+		const trimmed = raw.trim();
+		if (/^\d{16,}$/.test(trimmed)) {
+			// Loki nanosecond epoch strings -> ms
+			return Math.floor(Number(trimmed.slice(0, 13)));
+		}
+		const asNum = Number(trimmed);
 		if (Number.isFinite(asNum) && asNum > 0) {
 			return asNum < 1e12 ? Math.round(asNum * 1000) : Math.round(asNum);
 		}
-		const parsed = Date.parse(raw);
+		const parsed = Date.parse(trimmed);
 		if (Number.isFinite(parsed)) return parsed;
 	}
 	return null;
@@ -268,25 +285,20 @@ async function readVersion(nodeUrl: string): Promise<{
 		{ timeoutMs: 10_000 },
 	);
 	const raw = res.ok ? asRecord(res.data) : null;
-	const sha =
-		raw && typeof raw.buildSha === "string" && raw.buildSha.trim()
-			? raw.buildSha.trim()
-			: null;
+	const sha = asNonEmptyString(raw?.buildSha);
 	return { buildSha: sha, raw };
 }
 
-async function readMakerControl(
-	nodeUrl: string,
-	accountId: string,
-	nodeHeaders: Record<string, string>,
+export function parseMakerControlResponse(
+	algoRes: {
+		readonly ok: boolean;
+		readonly status: number;
+		readonly data: Record<string, unknown> | null;
+		readonly error: string | null;
+	},
 	versionBuildSha: string | null,
 	portfolioRes: Record<string, unknown> | null,
-): Promise<MakerControlHealthInput> {
-	const algoRes = await fetchJsonWithTimeout<Record<string, unknown>>(
-		`${nodeUrl}/api/v1/poly/account/algorithms?billing_account_id=${encodeURIComponent(accountId)}`,
-		{ headers: nodeHeaders, timeoutMs: 15_000 },
-	);
-
+): MakerControlHealthInput {
 	const overview = portfolioRes ? asRecord(portfolioRes.overview) : null;
 	const rawOpenOrders =
 		overview?.open_orders ?? portfolioRes?.open_orders ?? null;
@@ -337,18 +349,22 @@ async function readMakerControl(
 				? obs.stopStatus
 				: null;
 	const observationStatus = typeof obs?.status === "string" ? obs.status : null;
-	const obsBuildSha =
-		typeof obs?.buildSha === "string" && obs.buildSha.trim()
-			? obs.buildSha.trim()
-			: null;
+
+	const obsReason = asNonEmptyString(obs?.availabilityReason);
+	const obsFresh =
+		obsReason !== "stale" &&
+		obsReason !== "future_timestamp" &&
+		observationStatus !== "STALE";
+	const rawObsBuildSha = asNonEmptyString(obs?.buildSha);
+	const freshObsBuildSha = obsFresh ? rawObsBuildSha : null;
 
 	return {
 		algorithmsEndpointStatus: "available",
 		desiredEnabled,
 		stopStatus,
 		observationStatus,
-		resolvedBuildSha: obsBuildSha ?? versionBuildSha,
-		buildShaSource: obsBuildSha
+		resolvedBuildSha: freshObsBuildSha ?? versionBuildSha,
+		buildShaSource: freshObsBuildSha
 			? "observation"
 			: versionBuildSha
 				? "version"
@@ -356,6 +372,67 @@ async function readMakerControl(
 		makerOpenOrders: null,
 		makerOpenOrdersStatus: "open_orders_unavailable",
 		accountWideOpenOrders,
+	};
+}
+
+async function readMakerControl(
+	nodeUrl: string,
+	accountId: string,
+	nodeHeaders: Record<string, string>,
+	versionBuildSha: string | null,
+	portfolioRes: Record<string, unknown> | null,
+): Promise<MakerControlHealthInput> {
+	const algoRes = await fetchJsonWithTimeout<Record<string, unknown>>(
+		`${nodeUrl}/api/v1/poly/account/algorithms?billing_account_id=${encodeURIComponent(accountId)}`,
+		{ headers: nodeHeaders, timeoutMs: 15_000 },
+	);
+	return parseMakerControlResponse(algoRes, versionBuildSha, portfolioRes);
+}
+
+export interface ParsedRecentAttempt {
+	readonly conditionId: string | null;
+	readonly targetId: string | null;
+	readonly algorithmId: string | null;
+	readonly outcome: string;
+	readonly decidedAtMs: number | null;
+}
+
+/** Parses one attempt row from `PolyAccountRecentAttemptsResponseSchema` (`poly.account.recent-attempts.v1`). */
+export function parseRecentAttemptRow(
+	raw: unknown,
+): ParsedRecentAttempt | null {
+	const rec = asRecord(raw);
+	if (!rec) return null;
+
+	const rawMarket =
+		asNonEmptyString(rec.market_id) ??
+		asNonEmptyString(rec.conditionId) ??
+		asNonEmptyString(rec.marketId);
+	const conditionId = rawMarket ? normalizeConditionKey(rawMarket) : null;
+
+	const algObj = asRecord(rec.algorithm);
+	const algorithmId =
+		algObj?.availability === "observed"
+			? asNonEmptyString(algObj.algorithm_id)
+			: (asNonEmptyString(rec.algorithmId) ??
+				asNonEmptyString(rec.algorithm_id));
+
+	const decisionObj = asRecord(rec.decision);
+	const outcome = (
+		asNonEmptyString(decisionObj?.outcome) ??
+		asNonEmptyString(rec.outcome) ??
+		asNonEmptyString(rec.status) ??
+		""
+	).toLowerCase();
+
+	return {
+		conditionId,
+		targetId: asNonEmptyString(rec.target_id) ?? asNonEmptyString(rec.targetId),
+		algorithmId,
+		outcome,
+		decidedAtMs: parseTsMs(
+			rec.decided_at ?? rec.decidedAt ?? rec.createdAt ?? rec.observedAt,
+		),
 	};
 }
 
@@ -376,15 +453,23 @@ async function readRecentAttemptsGuard(
 	const makerConditions = new Set<string>();
 	const contaminatedConditions = new Set<string>();
 	const targetIdToCondition = new Map<string, string>();
+	const sinceIso = new Date(earliestWindowMs).toISOString();
 	let cursor: string | null = null;
+	let capturedAt: string | null = null;
 	let attemptCount = 0;
 
 	for (let page = 0; page < LEDGER_MAX_PAGES; page += 1) {
 		const qs = new URLSearchParams({
 			billing_account_id: accountId,
+			mode: "live",
+			outcome: "placed",
+			since: sinceIso,
 			limit: String(LEDGER_PAGE_LIMIT),
 		});
-		if (cursor) qs.set("cursor", cursor);
+		if (cursor) {
+			qs.set("cursor", cursor);
+			if (capturedAt) qs.set("captured_at", capturedAt);
+		}
 
 		const res = await fetchJsonWithTimeout<Record<string, unknown>>(
 			`${nodeUrl}/api/v1/poly/account/recent-attempts?${qs.toString()}`,
@@ -400,68 +485,57 @@ async function readRecentAttemptsGuard(
 			};
 		}
 
-		const rows = asArray(res.data.attempts ?? res.data.items);
-		let reachedBeforeWindow = false;
+		capturedAt ??= asNonEmptyString(res.data.captured_at);
+		const rows = asArray(res.data.attempts);
 
 		for (const item of rows) {
-			const rec = asRecord(item);
-			if (!rec) continue;
+			const parsed = parseRecentAttemptRow(item);
+			if (!parsed) continue;
 			attemptCount += 1;
 
-			const ts = parseTsMs(
-				rec.decidedAt ?? rec.decided_at ?? rec.createdAt ?? rec.observedAt,
-			);
-			if (ts !== null && ts < earliestWindowMs) {
-				reachedBeforeWindow = true;
+			if (!parsed.conditionId) continue;
+			if (
+				parsed.decidedAtMs !== null &&
+				parsed.decidedAtMs < earliestWindowMs
+			) {
+				continue;
 			}
 
-			const rawMarket =
-				(rec.conditionId as string | undefined) ??
-				(rec.marketId as string | undefined) ??
-				(rec.market_id as string | undefined);
-			if (!rawMarket) continue;
-			const cond = normalizeConditionKey(rawMarket);
-			if (!cond) continue;
-
-			let expectedMakerTarget = targetIdToCondition.get(cond);
+			let expectedMakerTarget = targetIdToCondition.get(parsed.conditionId);
 			if (!expectedMakerTarget) {
-				expectedMakerTarget = marketMakerTargetId(cond);
-				targetIdToCondition.set(cond, expectedMakerTarget);
+				expectedMakerTarget = marketMakerTargetId(parsed.conditionId);
+				targetIdToCondition.set(parsed.conditionId, expectedMakerTarget);
 			}
-
-			const algId =
-				(rec.algorithmId as string | undefined) ??
-				(rec.algorithm_id as string | undefined);
-			const targetId =
-				(rec.targetId as string | undefined) ??
-				(rec.target_id as string | undefined);
-			const outcome = String(rec.outcome ?? rec.status ?? "").toLowerCase();
 
 			const isMaker =
-				algId === MAKER_ALGORITHM_ID || targetId === expectedMakerTarget;
+				parsed.algorithmId === MAKER_ALGORITHM_ID ||
+				parsed.targetId === expectedMakerTarget;
 
 			if (isMaker) {
-				if (ts === null || ts >= earliestWindowMs) {
-					makerConditions.add(cond);
+				if (parsed.outcome === "placed" || parsed.outcome === "") {
+					makerConditions.add(parsed.conditionId);
 				}
 			} else if (
-				outcome === "placed" ||
-				outcome === "filled" ||
-				outcome === "open" ||
-				outcome === "partial"
+				parsed.outcome === "placed" ||
+				parsed.outcome === "filled" ||
+				parsed.outcome === "open" ||
+				parsed.outcome === "partial"
 			) {
-				if (ts === null || ts >= earliestWindowMs) {
-					contaminatedConditions.add(cond);
-				}
+				contaminatedConditions.add(parsed.conditionId);
 			}
 		}
 
-		const nextCursor =
-			typeof res.data.nextCursor === "string" && res.data.nextCursor
-				? res.data.nextCursor
-				: null;
-
-		if (!nextCursor || reachedBeforeWindow || rows.length < LEDGER_PAGE_LIMIT) {
+		const nextCursor = asNonEmptyString(res.data.next_cursor);
+		if (!nextCursor) {
+			if (res.data.truncated === true) {
+				return {
+					writerGuardStatus: "unavailable",
+					writerGuardReason: "recent_attempts_truncated",
+					makerConditions,
+					contaminatedConditions,
+					attemptCount,
+				};
+			}
 			return {
 				writerGuardStatus: "applied",
 				writerGuardReason: null,
@@ -475,14 +549,14 @@ async function readRecentAttemptsGuard(
 
 	return {
 		writerGuardStatus: "unavailable",
-		writerGuardReason: "recent_attempts_truncated",
+		writerGuardReason: "recent_attempts_page_cap",
 		makerConditions,
 		contaminatedConditions,
 		attemptCount,
 	};
 }
 
-interface MetricsReadSummary {
+export interface MetricsReadSummary {
 	readonly algoNetPnl: {
 		readonly status: "available" | "unavailable";
 		readonly reason: string | null;
@@ -499,37 +573,14 @@ interface MetricsReadSummary {
 	readonly dbHealth: Readonly<Record<string, number | null>>;
 }
 
-async function readMetricsSummary(
-	nodeUrl: string,
+export function extractMetricsFromItems(
+	items: readonly Record<string, unknown>[],
 	accountId: string,
-	nodeHeaders: Record<string, string>,
-): Promise<MetricsReadSummary> {
-	const items: Array<Record<string, unknown>> = [];
-	let cursor: string | null = null;
-
-	for (let page = 0; page < 20; page += 1) {
-		const qs = new URLSearchParams({ limit: "50" });
-		if (cursor) qs.set("cursor", cursor);
-		const res = await fetchJsonWithTimeout<Record<string, unknown>>(
-			`${nodeUrl}/api/v1/metrics?${qs.toString()}`,
-			{ headers: nodeHeaders, timeoutMs: 15_000 },
-		);
-		if (!res.ok || !res.data) break;
-		for (const row of asArray(res.data.items ?? res.data.metrics)) {
-			const rec = asRecord(row);
-			if (rec) items.push(rec);
-		}
-		const next =
-			typeof res.data.nextCursor === "string" && res.data.nextCursor
-				? res.data.nextCursor
-				: null;
-		if (!next) break;
-		cursor = next;
-	}
-
+	fetchError: string | null = null,
+): MetricsReadSummary {
 	let algoMatch: MetricsReadSummary["algoNetPnl"] = {
 		status: "unavailable",
-		reason: "not_deployed",
+		reason: fetchError ?? "not_deployed",
 		metricId: null,
 		value: null,
 		measuredAt: null,
@@ -603,6 +654,55 @@ async function readMetricsSummary(
 	return { algoNetPnl: algoMatch, walletsPnl7d, dbHealth };
 }
 
+async function readMetricsSummary(
+	nodeUrl: string,
+	accountId: string,
+	nodeHeaders: Record<string, string>,
+): Promise<MetricsReadSummary> {
+	const items: Array<Record<string, unknown>> = [];
+	let cursor: string | null = null;
+	let fetchError: string | null = null;
+
+	for (let page = 0; page < 20; page += 1) {
+		const qs = new URLSearchParams({ limit: "50" });
+		if (cursor) qs.set("cursor", cursor);
+		const res = await fetchJsonWithTimeout<Record<string, unknown>>(
+			`${nodeUrl}/api/v1/metrics?${qs.toString()}`,
+			{ headers: nodeHeaders, timeoutMs: 15_000 },
+		);
+		if (!res.ok || !res.data) {
+			fetchError = res.error ?? `metrics_http_${res.status}`;
+			break;
+		}
+		for (const row of asArray(res.data.items ?? res.data.metrics)) {
+			const rec = asRecord(row);
+			if (rec) items.push(rec);
+		}
+		const next = asNonEmptyString(res.data.nextCursor);
+		if (!next) break;
+		cursor = next;
+	}
+
+	return extractMetricsFromItems(items, accountId, fetchError);
+}
+
+/** Keeps the chronologically newest Loki event even when Loki returns lines newest-first. */
+export function pickNewestLokiState(
+	current: {
+		readonly event: Record<string, unknown>;
+		readonly tsMs: number;
+	} | null,
+	candidate: Record<string, unknown>,
+	fallbackOuterTs: unknown = null,
+): { readonly event: Record<string, unknown>; readonly tsMs: number } {
+	const candidateTs =
+		parseTsMs(candidate.time) ?? parseTsMs(fallbackOuterTs) ?? 0;
+	if (!current || candidateTs > current.tsMs) {
+		return { event: candidate, tsMs: candidateTs };
+	}
+	return current;
+}
+
 async function readOperatorLokiHealth(
 	operatorNodeSlug: string,
 	env: "production" | "candidate-a",
@@ -612,7 +712,7 @@ async function readOperatorLokiHealth(
 	nightStartMs: number,
 	nowMs: number,
 ): Promise<{
-	readonly cancel: CancelHealthInput;
+	readonly cancel: CancelHealthInput & { readonly truncated?: boolean };
 	readonly latestMakerControlEvent: Record<string, unknown> | null;
 	readonly latestQuoteSessionEvent: Record<string, unknown> | null;
 }> {
@@ -629,6 +729,7 @@ async function readOperatorLokiHealth(
 				p50Ms: null,
 				p95Ms: null,
 				source: "none",
+				truncated: false,
 			},
 			latestMakerControlEvent: null,
 			latestQuoteSessionEvent: null,
@@ -640,7 +741,7 @@ async function readOperatorLokiHealth(
 	const fetchLokiStage = (queryStage: string) => {
 		const qs = new URLSearchParams({
 			env,
-			limit: "1000",
+			limit: String(LOKI_LINE_LIMIT),
 			start: startIso,
 			end: endIso,
 			query: queryStage,
@@ -672,27 +773,35 @@ async function readOperatorLokiHealth(
 				p50Ms: null,
 				p95Ms: null,
 				source: "none",
+				truncated: false,
 			},
 			latestMakerControlEvent: null,
 			latestQuoteSessionEvent: null,
 		};
 	}
 
-	const entries = [
-		...asArray(
-			cancelRes.data.lines ?? cancelRes.data.entries ?? cancelRes.data.logs,
-		),
-		...asArray(
-			stateRes.ok && stateRes.data
-				? (stateRes.data.lines ?? stateRes.data.entries ?? stateRes.data.logs)
-				: [],
-		),
-	];
-	const dedupedCancel = new Map<string, Record<string, unknown>>();
-	let latestMakerControlEvent: Record<string, unknown> | null = null;
-	let latestQuoteSessionEvent: Record<string, unknown> | null = null;
+	const rawCancelEntries = asArray(
+		cancelRes.data.lines ?? cancelRes.data.entries ?? cancelRes.data.logs,
+	);
+	const rawStateEntries = asArray(
+		stateRes.ok && stateRes.data
+			? (stateRes.data.lines ?? stateRes.data.entries ?? stateRes.data.logs)
+			: [],
+	);
 
-	for (const rawEntry of entries) {
+	const dedupedCancel = new Map<string, Record<string, unknown>>();
+	let newestMakerControl: {
+		readonly event: Record<string, unknown>;
+		readonly tsMs: number;
+	} | null = null;
+	let newestQuoteSession: {
+		readonly event: Record<string, unknown>;
+		readonly tsMs: number;
+	} | null = null;
+
+	let oldestCancelLineMs: number | null = null;
+
+	for (const rawEntry of [...rawCancelEntries, ...rawStateEntries]) {
 		const outer = asRecord(rawEntry);
 		let rec: Record<string, unknown> | null = outer;
 		if (outer && typeof outer.line === "string") {
@@ -706,6 +815,13 @@ async function readOperatorLokiHealth(
 
 		const ev = rec.event;
 		if (ev === "poly.quote_session.cancel_timing") {
+			const ts = parseTsMs(rec.time ?? outer?.ts);
+			if (
+				ts !== null &&
+				(oldestCancelLineMs === null || ts < oldestCancelLineMs)
+			) {
+				oldestCancelLineMs = ts;
+			}
 			// Dedup Loki duplicate delivery across log streams (bug.5250)
 			const key = `${String(rec.order_id ?? "")}|${String(rec.time ?? "")}|${String(rec.path ?? "")}`;
 			if (!dedupedCancel.has(key)) dedupedCancel.set(key, rec);
@@ -713,14 +829,26 @@ async function readOperatorLokiHealth(
 			ev === "poly.maker_control.state" &&
 			(!rec.billing_account_id || rec.billing_account_id === accountId)
 		) {
-			latestMakerControlEvent = rec;
+			newestMakerControl = pickNewestLokiState(
+				newestMakerControl,
+				rec,
+				outer?.ts,
+			);
 		} else if (
 			ev === "poly.quote_session.state" &&
 			(!rec.billing_account_id || rec.billing_account_id === accountId)
 		) {
-			latestQuoteSessionEvent = rec;
+			newestQuoteSession = pickNewestLokiState(
+				newestQuoteSession,
+				rec,
+				outer?.ts,
+			);
 		}
 	}
+
+	const cancelTruncated =
+		rawCancelEntries.length >= LOKI_LINE_LIMIT &&
+		(oldestCancelLineMs === null || oldestCancelLineMs > nightStartMs);
 
 	const sortedCancel = [...dedupedCancel.values()].sort((a, b) => {
 		const ta = parseTsMs(a.time) ?? 0;
@@ -742,9 +870,10 @@ async function readOperatorLokiHealth(
 				p95Ms: null,
 				allRecords: sortedCancel.length,
 				source: "loki",
+				truncated: cancelTruncated,
 			},
-			latestMakerControlEvent,
-			latestQuoteSessionEvent,
+			latestMakerControlEvent: newestMakerControl?.event ?? null,
+			latestQuoteSessionEvent: newestQuoteSession?.event ?? null,
 		};
 	}
 
@@ -753,7 +882,9 @@ async function readOperatorLokiHealth(
 		billingAccountId: accountId,
 		includePaths: ["replace", "blocked", "eager"],
 	});
-	const summary = summarizeCancelLatency(selection.samples);
+	const summary = summarizeCancelLatency(
+		selection.samples.map((row) => row.ms),
+	);
 	const lastSample = selection.samples[selection.samples.length - 1];
 	const lastTs = lastSample ? parseTsMs(lastSample.record.time) : null;
 
@@ -771,9 +902,57 @@ async function readOperatorLokiHealth(
 			droppedOtherBuild: selection.droppedOtherBuild,
 			droppedOtherAccount: selection.droppedOtherAccount,
 			source: "loki",
+			truncated: cancelTruncated,
 		},
-		latestMakerControlEvent,
-		latestQuoteSessionEvent,
+		latestMakerControlEvent: newestMakerControl?.event ?? null,
+		latestQuoteSessionEvent: newestQuoteSession?.event ?? null,
+	};
+}
+
+/** Parses one Polymarket Data API `/v2/activity` row (snake_case wire format). */
+export function parseDataApiActivityRow(raw: unknown): MakerFillInput | null {
+	const rec = asRecord(raw);
+	if (!rec) return null;
+	if (rec.type && rec.type !== "TRADE") return null;
+
+	const ts = parseTsMs(rec.timestamp);
+	if (ts === null) return null;
+
+	const rawCond =
+		asNonEmptyString(rec.condition_id) ?? asNonEmptyString(rec.conditionId);
+	const conditionId = rawCond ? normalizeConditionKey(rawCond) : "";
+	const tokenId =
+		asNonEmptyString(rec.token_id) ?? asNonEmptyString(rec.asset) ?? "";
+	const shares = Number(rec.size ?? 0);
+	const price = Number(rec.price ?? Number.NaN);
+
+	if (
+		!conditionId ||
+		!tokenId ||
+		!Number.isFinite(shares) ||
+		shares <= 0 ||
+		!Number.isFinite(price)
+	) {
+		return null;
+	}
+
+	return {
+		conditionId,
+		tokenId,
+		side: String(rec.side ?? "").toUpperCase(),
+		shares,
+		price,
+		timestampMs: ts,
+		title: typeof rec.title === "string" ? rec.title : null,
+		slug:
+			typeof rec.slug === "string"
+				? rec.slug
+				: typeof rec.market_slug === "string"
+					? rec.market_slug
+					: null,
+		transactionHash:
+			asNonEmptyString(rec.transaction_hash) ??
+			asNonEmptyString(rec.transactionHash),
 	};
 }
 
@@ -782,111 +961,151 @@ async function readDataApiActivity(
 	earliestMs: number,
 ): Promise<readonly MakerFillInput[]> {
 	const fills: MakerFillInput[] = [];
-	for (let page = 0; page < ACTIVITY_MAX_PAGES; page += 1) {
-		const offset = page * ACTIVITY_PAGE_LIMIT;
-		const url = `${DATA_API_BASE}/v2/activity?user=${encodeURIComponent(walletAddress)}&type=TRADE&limit=${ACTIVITY_PAGE_LIMIT}&offset=${offset}`;
-		const res = await fetchJsonWithTimeout<unknown[]>(url, {
-			timeoutMs: 20_000,
-		});
-		if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) break;
+	const startSec = Math.floor(earliestMs / 1000);
+	let cursor: string | null = null;
 
+	for (let page = 0; page < ACTIVITY_MAX_PAGES; page += 1) {
+		const url = new URL("/v2/activity", DATA_API_BASE);
+		url.searchParams.set("user", walletAddress);
+		url.searchParams.set("type", "TRADE");
+		url.searchParams.set("start", String(startSec));
+		url.searchParams.set("limit", String(ACTIVITY_PAGE_LIMIT));
+		if (cursor) url.searchParams.set("cursor", cursor);
+
+		const res = await fetchJsonWithTimeout<Record<string, unknown>>(
+			url.toString(),
+			{ timeoutMs: 20_000 },
+		);
+		if (!res.ok || !res.data) {
+			throw new Error(
+				`Data API /v2/activity failed (${res.error ?? `status_${res.status}`})`,
+			);
+		}
+
+		const rows = asArray(res.data.data);
 		let stopPaging = false;
-		for (const item of res.data) {
+		for (const item of rows) {
 			const rec = asRecord(item);
-			if (!rec) continue;
-			const ts = parseTsMs(rec.timestamp);
-			if (ts === null) continue;
-			if (ts < earliestMs) {
+			const ts = rec ? parseTsMs(rec.timestamp) : null;
+			if (ts !== null && ts < earliestMs) {
 				stopPaging = true;
 				continue;
 			}
-			const conditionId =
-				typeof rec.conditionId === "string"
-					? normalizeConditionKey(rec.conditionId)
-					: "";
-			const tokenId = typeof rec.asset === "string" ? rec.asset : "";
-			const shares = Number(rec.size ?? 0);
-			const price = Number(rec.price ?? Number.NaN);
-			if (
-				!conditionId ||
-				!tokenId ||
-				!Number.isFinite(shares) ||
-				shares <= 0 ||
-				!Number.isFinite(price)
-			) {
-				continue;
-			}
-			fills.push({
-				conditionId,
-				tokenId,
-				side: String(rec.side ?? "").toUpperCase(),
-				shares,
-				price,
-				timestampMs: ts,
-				title: typeof rec.title === "string" ? rec.title : null,
-				slug: typeof rec.slug === "string" ? rec.slug : null,
-				transactionHash:
-					typeof rec.transactionHash === "string" ? rec.transactionHash : null,
-			});
+			const parsed = parseDataApiActivityRow(item);
+			if (parsed) fills.push(parsed);
 		}
 
-		if (stopPaging || res.data.length < ACTIVITY_PAGE_LIMIT) break;
+		const pagination = asRecord(res.data.pagination);
+		const nextCursor = asNonEmptyString(pagination?.next_cursor);
+		if (stopPaging || !pagination?.has_more || !nextCursor) break;
+		cursor = nextCursor;
 	}
 	return fills;
+}
+
+/** Parses one Polymarket Data API `/v2/trades` row, excluding our own `proxy_wallet` prints. */
+export function parseDataApiTradeRow(
+	raw: unknown,
+	ownWalletLower: string | null,
+): (MakerTradePrint & { readonly timestampMs: number }) | null {
+	const rec = asRecord(raw);
+	if (!rec) return null;
+	if (ownWalletLower) {
+		const trader = (asNonEmptyString(rec.proxy_wallet) ?? "").toLowerCase();
+		if (trader && trader === ownWalletLower) return null;
+	}
+	const ts = parseTsMs(rec.timestamp);
+	const price = Number(rec.price ?? Number.NaN);
+	const tokenId =
+		asNonEmptyString(rec.token_id) ?? asNonEmptyString(rec.asset) ?? "";
+	const rawSize = Number(rec.size ?? Number.NaN);
+	if (ts === null || !tokenId || !Number.isFinite(price)) return null;
+	return {
+		tokenId,
+		price,
+		timestampMs: ts,
+		...(Number.isFinite(rawSize) && rawSize > 0 ? { size: rawSize } : {}),
+	};
 }
 
 async function readTradesByCondition(
 	conditionIds: readonly string[],
 	sinceMs: number,
+	ownWalletAddress: string | null,
 ): Promise<{
 	readonly tradesByCondition: Record<string, MakerTradePrint[]>;
 	readonly truncated: Set<string>;
 }> {
 	const tradesByCondition: Record<string, MakerTradePrint[]> = {};
 	const truncated = new Set<string>();
+	const ownWalletLower = ownWalletAddress
+		? ownWalletAddress.toLowerCase()
+		: null;
 
 	for (const cid of conditionIds) {
 		const prints: MakerTradePrint[] = [];
 		let exhausted = false;
+		let cursor: string | null = null;
 
 		for (let page = 0; page < TAPE_MAX_PAGES; page += 1) {
-			const offset = page * TAPE_PAGE_LIMIT;
-			const url = `${DATA_API_BASE}/v2/trades?market=${encodeURIComponent(cid)}&limit=${TAPE_PAGE_LIMIT}&offset=${offset}`;
-			const res = await fetchJsonWithTimeout<unknown[]>(url, {
-				timeoutMs: 15_000,
-			});
-			if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) {
-				exhausted = res.ok;
+			const url = new URL("/v2/trades", DATA_API_BASE);
+			url.searchParams.set("condition", cid);
+			url.searchParams.set("taker_only", "false");
+			url.searchParams.set("limit", String(TAPE_PAGE_LIMIT));
+			if (cursor) url.searchParams.set("cursor", cursor);
+
+			const res = await fetchJsonWithTimeout<Record<string, unknown>>(
+				url.toString(),
+				{ timeoutMs: 15_000 },
+			);
+			if (!res.ok || !res.data) {
+				exhausted = false;
 				break;
 			}
 
+			const rows = asArray(res.data.data);
 			let reachedBeforeSince = false;
-			for (const item of res.data) {
+			for (const item of rows) {
 				const rec = asRecord(item);
-				if (!rec) continue;
-				const ts = parseTsMs(rec.timestamp);
-				const price = Number(rec.price ?? Number.NaN);
-				const tokenId = typeof rec.asset === "string" ? rec.asset : "";
-				if (ts === null || !tokenId || !Number.isFinite(price)) continue;
-				if (ts < sinceMs) {
+				const rawTs = rec ? parseTsMs(rec.timestamp) : null;
+				if (rawTs !== null && rawTs < sinceMs) {
 					reachedBeforeSince = true;
 				}
-				prints.push({ tokenId, price, timestampMs: ts });
+				const parsed = parseDataApiTradeRow(item, ownWalletLower);
+				if (parsed) prints.push(parsed);
 			}
 
-			if (reachedBeforeSince || res.data.length < TAPE_PAGE_LIMIT) {
+			const pagination = asRecord(res.data.pagination);
+			const nextCursor = asNonEmptyString(pagination?.next_cursor);
+			if (reachedBeforeSince || !pagination?.has_more || !nextCursor) {
 				exhausted = true;
 				break;
 			}
+			cursor = nextCursor;
 		}
 
 		if (!exhausted) {
 			truncated.add(cid);
 		}
+		prints.sort((a, b) => a.timestampMs - b.timestampMs);
 		tradesByCondition[cid] = prints;
 	}
 
 	return { tradesByCondition, truncated };
+}
+
+/** Builds a Gamma `/markets` URL using repeated `condition_ids=` params (comma-joined returns `[]`). */
+export function buildGammaMarketsUrl(
+	conditionIds: readonly string[],
+	closed: boolean,
+): string {
+	const url = new URL("/markets", GAMMA_API_BASE);
+	for (const cid of conditionIds) {
+		url.searchParams.append("condition_ids", cid);
+	}
+	url.searchParams.set("closed", String(closed));
+	url.searchParams.set("limit", "100");
+	return url.toString();
 }
 
 async function readGammaMarks(
@@ -895,9 +1114,8 @@ async function readGammaMarks(
 	const marks: Record<string, MarketMark> = {};
 	for (let i = 0; i < conditionIds.length; i += GAMMA_BATCH_SIZE) {
 		const batch = conditionIds.slice(i, i + GAMMA_BATCH_SIZE);
-		const joined = batch.join(",");
-		for (const closedFlag of ["false", "true"]) {
-			const url = `${GAMMA_API_BASE}/markets?condition_ids=${encodeURIComponent(joined)}&closed=${closedFlag}&limit=${GAMMA_BATCH_SIZE}`;
+		for (const closedFlag of [false, true]) {
+			const url = buildGammaMarketsUrl(batch, closedFlag);
 			const res = await fetchJsonWithTimeout<unknown[]>(url, {
 				timeoutMs: 15_000,
 			});
@@ -911,9 +1129,11 @@ async function readGammaMarks(
 				const rawPrices = parseJsonStringArray(rec.outcomePrices);
 				const tokenPrices: Record<string, number> = {};
 				for (let idx = 0; idx < clobTokens.length; idx += 1) {
+					const tokenId = clobTokens[idx];
+					if (!tokenId) continue;
 					const price = Number(rawPrices[idx]);
 					if (Number.isFinite(price)) {
-						tokenPrices[clobTokens[idx]] = price;
+						tokenPrices[tokenId] = price;
 					}
 				}
 				marks[cid] = {
@@ -997,9 +1217,8 @@ async function main(): Promise<void> {
 	const portfolioData = portfolioRes.ok ? asRecord(portfolioRes.data) : null;
 	const overview = portfolioData ? asRecord(portfolioData.overview) : null;
 	const walletAddress =
-		(typeof portfolioData?.address === "string" && portfolioData.address) ||
-		(typeof overview?.address === "string" && overview.address) ||
-		null;
+		asNonEmptyString(portfolioData?.address) ??
+		asNonEmptyString(overview?.address);
 
 	const control = await readMakerControl(
 		opts.nodeUrl,
@@ -1019,32 +1238,46 @@ async function main(): Promise<void> {
 		nowMs,
 	);
 
-	// Isolation: keep Data API fills belonging to maker-attempted uncontaminated markets.
+	// Isolation: keep Data API fills for maker-attempted conditions; pass contaminatedConditions
+	// into evaluateMakerQuantHealth so `excludedContaminatedConditions` reports accurately.
 	const rawActivity = walletAddress
 		? await readDataApiActivity(walletAddress, earliestMs)
 		: [];
 	const makerFills = rawActivity.filter((fill) => {
 		const cid = normalizeConditionKey(fill.conditionId);
-		if (recentAttempts.contaminatedConditions.has(cid)) return false;
 		return recentAttempts.makerConditions.has(cid);
 	});
 
-	const cohortConditions = [
+	const uncontaminatedCohortConditions = [
 		...new Set(
 			makerFills
-				.filter((f) => (f.timestampMs ?? 0) >= sinceMs)
+				.filter(
+					(f) =>
+						(f.timestampMs ?? 0) >= sinceMs &&
+						!recentAttempts.contaminatedConditions.has(
+							normalizeConditionKey(f.conditionId),
+						),
+				)
 				.map((f) => normalizeConditionKey(f.conditionId)),
 		),
 	];
-	const allConditions = [
-		...new Set(makerFills.map((f) => normalizeConditionKey(f.conditionId))),
+	const uncontaminatedAllConditions = [
+		...new Set(
+			makerFills
+				.map((f) => normalizeConditionKey(f.conditionId))
+				.filter((cid) => !recentAttempts.contaminatedConditions.has(cid)),
+		),
 	];
 
 	const [{ tradesByCondition, truncated }, marks] =
-		allConditions.length > 0
+		uncontaminatedAllConditions.length > 0
 			? await Promise.all([
-					readTradesByCondition(cohortConditions, sinceMs),
-					readGammaMarks(allConditions),
+					readTradesByCondition(
+						uncontaminatedCohortConditions,
+						sinceMs,
+						walletAddress,
+					),
+					readGammaMarks(uncontaminatedAllConditions),
 				])
 			: [{ tradesByCondition: {}, truncated: new Set<string>() }, {}];
 
@@ -1074,6 +1307,7 @@ async function main(): Promise<void> {
 					walletAddress,
 					version: version.raw,
 					recentAttemptsCount: recentAttempts.attemptCount,
+					dataApiActivityCount: rawActivity.length,
 					metrics: metricsSummary,
 					lokiLatest: {
 						makerControlState: loki.latestMakerControlEvent,
@@ -1091,7 +1325,13 @@ async function main(): Promise<void> {
 	console.log(formatHumanSummary(opts, walletAddress, report, metricsSummary));
 }
 
-main().catch((err) => {
-	console.error("[maker-quant-health-read] failed:", err);
-	process.exit(1);
-});
+const isEntrypoint =
+	typeof process.argv[1] === "string" &&
+	import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+	main().catch((err) => {
+		console.error("[maker-quant-health-read] failed:", err);
+		process.exit(1);
+	});
+}

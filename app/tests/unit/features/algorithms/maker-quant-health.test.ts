@@ -553,4 +553,158 @@ describe("evaluateMakerQuantHealth", () => {
 		expect(sampleDepthMilestone(99)).toBe("first_look_30");
 		expect(sampleDepthMilestone(100)).toBe("edge_proof_100");
 	});
+
+	it("halts on night_loss_budget, resolves Carve-out 1 winnerTokenId, and ignores distant out-of-window trades for 60s markout", () => {
+		const fills: MakerFillInput[] = [
+			{
+				conditionId: "0xc1",
+				tokenId: "tWin",
+				side: "BUY",
+				shares: 20,
+				price: 0.45,
+				timestampMs: SINCE_MS + 10_000,
+			},
+			{
+				conditionId: "0xc1",
+				tokenId: "tLose",
+				side: "BUY",
+				shares: 20,
+				price: 0.5,
+				timestampMs: SINCE_MS + 11_000,
+			},
+		];
+		const distantTrade: MakerTradePrint[] = [
+			{
+				tokenId: "tWin",
+				price: 0.2,
+				// 90 minutes later (nowhere near t+60s): must not count as 60s markout
+				timestampMs: SINCE_MS + 10_000 + 5_400_000,
+			},
+		];
+		const report = evaluateMakerQuantHealth({
+			nowMs: NOW_MS,
+			sinceMs: SINCE_MS,
+			untilMs: NOW_MS,
+			nightStartMs: NIGHT_START_MS,
+			fills,
+			nightFills: fills,
+			marks: {
+				"0xc1": {
+					closed: true,
+					outcome: "winner",
+					winnerTokenId: "tWin",
+				},
+			},
+			tradesByCondition: { "0xc1": distantTrade },
+			writerGuardStatus: "applied",
+			control: cleanControl(),
+			cancel: cleanCancel(),
+			nightLossUsd: 50,
+			nightLossStopUsd: 50,
+		});
+
+		expect(report.haltReasons).toContain("night_loss_budget");
+		expect(report.pairVerdict).toBe("halt");
+		expect(report.cohort.matchedPnlUsd).toBeCloseTo(1.0, 10);
+		expect(report.cohort.residualPnlUsd).toBeCloseTo(0, 10);
+		expect(report.markout60s.n).toBe(0);
+	});
+
+	it("evaluates pass, warn, and observe pairVerdicts and counts externally contaminated conditions", () => {
+		const buildBatch = (
+			pairPrices: readonly [number, number],
+		): {
+			fills: MakerFillInput[];
+			marks: Record<string, MarketMark>;
+		} => {
+			const fills: MakerFillInput[] = [];
+			const marks: Record<string, MarketMark> = {};
+			for (let i = 0; i < 10; i += 1) {
+				const cid = `0xgame_${i}`;
+				fills.push(
+					{
+						conditionId: cid,
+						tokenId: `a_${i}`,
+						side: "BUY",
+						shares: 10,
+						price: pairPrices[0],
+						timestampMs: SINCE_MS + 1_000,
+					},
+					{
+						conditionId: cid,
+						tokenId: `b_${i}`,
+						side: "BUY",
+						shares: 10,
+						price: pairPrices[1],
+						timestampMs: SINCE_MS + 2_000,
+					},
+				);
+				marks[cid] = {
+					closed: true,
+					tokenPrices: { [`a_${i}`]: 1, [`b_${i}`]: 0 },
+				};
+			}
+			// Add an externally contaminated maker condition
+			fills.push({
+				conditionId: "0xext_contam",
+				tokenId: "cx",
+				side: "BUY",
+				shares: 5,
+				price: 0.5,
+				timestampMs: SINCE_MS + 3_000,
+			});
+			marks["0xext_contam"] = { closed: true, tokenPrices: { cx: 1 } };
+			return { fills, marks };
+		};
+
+		const passBatch = buildBatch([0.48, 0.49]); // pairCost = 0.97 <= 0.985, pnl > 0
+		const passReport = evaluateMakerQuantHealth({
+			nowMs: NOW_MS,
+			sinceMs: SINCE_MS,
+			untilMs: NOW_MS,
+			nightStartMs: NIGHT_START_MS,
+			fills: passBatch.fills,
+			nightFills: [],
+			marks: passBatch.marks,
+			tradesByCondition: {},
+			contaminatedConditions: new Set(["0xext_contam"]),
+			writerGuardStatus: "applied",
+			control: cleanControl(),
+			cancel: cleanCancel(),
+		});
+		expect(passReport.cohort.excludedContaminatedConditions).toBe(1);
+		expect(passReport.pairVerdict).toBe("pass");
+
+		const observeBatch = buildBatch([0.495, 0.495]); // pairCost = 0.99 -> observe
+		const observeReport = evaluateMakerQuantHealth({
+			nowMs: NOW_MS,
+			sinceMs: SINCE_MS,
+			untilMs: NOW_MS,
+			nightStartMs: NIGHT_START_MS,
+			fills: observeBatch.fills,
+			nightFills: [],
+			marks: observeBatch.marks,
+			tradesByCondition: {},
+			writerGuardStatus: "applied",
+			control: cleanControl(),
+			cancel: cleanCancel(),
+		});
+		expect(observeReport.pairVerdict).toBe("observe");
+
+		const warnBatch = buildBatch([0.51, 0.51]); // pairCost = 1.02 > 1.0 -> warn
+		const warnReport = evaluateMakerQuantHealth({
+			nowMs: NOW_MS,
+			sinceMs: SINCE_MS,
+			untilMs: NOW_MS,
+			nightStartMs: NIGHT_START_MS,
+			fills: warnBatch.fills,
+			nightFills: [],
+			marks: warnBatch.marks,
+			tradesByCondition: {},
+			writerGuardStatus: "applied",
+			control: cleanControl(),
+			cancel: cleanCancel(),
+		});
+		expect(warnReport.pairVerdict).toBe("warn");
+	});
 });

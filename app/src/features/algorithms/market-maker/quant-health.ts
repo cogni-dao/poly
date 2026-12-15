@@ -60,6 +60,7 @@ export interface MakerTradePrint {
 	readonly tokenId: string;
 	readonly price: number;
 	readonly timestampMs: number;
+	readonly size?: number;
 }
 
 export interface MarketMark {
@@ -586,6 +587,46 @@ function summarizeNightSafety(
 	};
 }
 
+const MARKOUT_TOLERANCE_MS = 5_000;
+
+function resolveMarkoutSamplePrice(
+	sortedTrades: readonly MakerTradePrint[],
+	tokenId: string,
+	fillTimestampMs: number,
+	targetTs: number,
+): number | null {
+	let weightedShares = 0;
+	let weightedNotional = 0;
+	let lastBeforeTarget: MakerTradePrint | null = null;
+
+	for (const trade of sortedTrades) {
+		if (trade.tokenId !== tokenId) continue;
+		if (trade.timestampMs <= fillTimestampMs) continue;
+		if (!Number.isFinite(trade.price)) continue;
+
+		// Parity with market-maker-canary-read.mjs: size-weighted prints in [target ± 5s],
+		// else the latest print inside (fillTs, targetTs]; never unbounded hours later.
+		if (Math.abs(trade.timestampMs - targetTs) <= MARKOUT_TOLERANCE_MS) {
+			const sz =
+				typeof trade.size === "number" &&
+				Number.isFinite(trade.size) &&
+				trade.size > 0
+					? trade.size
+					: 1;
+			weightedShares += sz;
+			weightedNotional += sz * trade.price;
+		}
+		if (trade.timestampMs <= targetTs) {
+			lastBeforeTarget = trade;
+		} else if (trade.timestampMs > targetTs + MARKOUT_TOLERANCE_MS) {
+			break;
+		}
+	}
+
+	if (weightedShares > 0) return weightedNotional / weightedShares;
+	return lastBeforeTarget ? lastBeforeTarget.price : null;
+}
+
 function summarizeMarkout60s(
 	fills: readonly MakerFillInput[],
 	sinceMs: number,
@@ -630,13 +671,14 @@ function summarizeMarkout60s(
 		if (targetTs > untilMs) continue;
 
 		const trades = getSortedTrades(conditionId);
-		for (const trade of trades) {
-			if (trade.tokenId !== fill.tokenId) continue;
-			if (trade.timestampMs < targetTs) continue;
-			if (Number.isFinite(trade.price)) {
-				deltas.push(trade.price - fill.price);
-			}
-			break;
+		const laterPrice = resolveMarkoutSamplePrice(
+			trades,
+			fill.tokenId,
+			fill.timestampMs,
+			targetTs,
+		);
+		if (laterPrice !== null) {
+			deltas.push(laterPrice - fill.price);
 		}
 	}
 
