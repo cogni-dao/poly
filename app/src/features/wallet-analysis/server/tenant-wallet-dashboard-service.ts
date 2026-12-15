@@ -215,7 +215,10 @@ export async function readTenantWalletDashboardIn(
   // The failed projection savepoint has already rolled back. A planning-only
   // probe inherits this exact authorized actor/snapshot and cannot replace its result.
   if (!economicRead.ok && input.diagnostics?.economicReadPhase === "projection" &&
-    (input.diagnostics.economicCauseCode === "57014" || input.diagnostics.economicErrorCode === "57014")) {
+    (input.diagnostics.economicCauseCode === "57014" ||
+      input.diagnostics.economicErrorCode === "57014" ||
+      input.diagnostics.economicCauseCode === "53400" ||
+      input.diagnostics.economicErrorCode === "53400")) {
     try {
       recordDashboardDiagnostic(input.diagnostics, "economicPlanProbe",
         await captureEconomicProjectionPlan(db, buildEconomicPositionProjectionQuery(economicInput)));

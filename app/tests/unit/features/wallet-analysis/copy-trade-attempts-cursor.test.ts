@@ -20,8 +20,10 @@ import {
   POLY_COPY_ATTEMPTS_MAX_LIMIT,
   PolyAccountRecentAttemptsQuerySchema,
 } from "@cogni/poly-node-contracts";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
 import {
+  copyTradeAttemptsSelect,
   decodeAttemptCursor,
   encodeAttemptCursor,
   InvalidAttemptCursorError,
@@ -128,5 +130,18 @@ describe("attempt tape bounds", () => {
     expect(() =>
       PolyAccountRecentAttemptsQuerySchema.parse({ limit: "10" })
     ).toThrow();
+  });
+
+  it("projects resolution outcome, payout, and resolved_at in the lateral seek", () => {
+    const query = PolyAccountRecentAttemptsQuerySchema.parse({
+      billing_account_id: ACCOUNT,
+      limit: "10",
+    });
+    const sqlText = new PgDialect().sqlToQuery(
+      copyTradeAttemptsSelect(query, "2026-10-05T00:00:00.000Z", null, 10)
+    ).sql;
+    expect(sqlText).toContain("SELECT o.outcome, o.payout, o.resolved_at");
+    expect(sqlText).toContain("AND p.fidelity = '1h'");
+    expect(sqlText).toContain("AND p.fidelity = '1d'");
   });
 });

@@ -150,7 +150,7 @@ export async function readAlgorithmOriginProjection(params: {
             AND (f.attributes->>'size_usdc')::numeric > 0
           )
         )
-    ), decoded AS MATERIALIZED (
+    ), decoded AS (
       SELECT
         e.*,
         lower(NULLIF(COALESCE(
@@ -241,7 +241,17 @@ export async function readAlgorithmOriginProjection(params: {
       ) book_target ON TRUE
     ), classified_events AS MATERIALIZED (
       SELECT
-        d.*,
+        d.condition_id,
+        d.token_id,
+        d.algorithm_id,
+        d.algorithm_version_id,
+        d.config_hash,
+        d.input_snapshot_id,
+        d.assignment_id,
+        d.correlation_id,
+        d.observed_at,
+        d.client_order_id,
+        d.target_wallet,
         CASE
           WHEN d.condition_id IS NULL OR d.token_id IS NULL
             OR d.algorithm_id IS NULL OR d.algorithm_version_id IS NULL
@@ -326,11 +336,28 @@ export async function readAlgorithmOriginProjection(params: {
           ELSE d.snapshot_created_at
         END AS decision_observed_at
       FROM decoded d
-    ), proven_events AS MATERIALIZED (
-      SELECT * FROM classified_events
+    ), proven_events AS (
+      SELECT
+        condition_id,
+        token_id,
+        algorithm_id,
+        algorithm_version_id,
+        config_hash,
+        input_snapshot_id,
+        assignment_id,
+        correlation_id,
+        observed_at,
+        client_order_id,
+        target_wallet,
+        evidence,
+        decision_cost_usdc,
+        decision_shares,
+        decision_average_price,
+        decision_observed_at
+      FROM classified_events
       WHERE evidence IN ('complete', 'legacy_partial')
         AND target_wallet ~ '^0x[a-f0-9]{40}$'
-    ), layer_ranked AS MATERIALIZED (
+    ), layer_ranked AS (
       SELECT
         p.*,
         min(p.observed_at) OVER layer AS first_executed_at,

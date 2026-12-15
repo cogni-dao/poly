@@ -2,14 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /** Saved-economics failure attribution without logging SQL or private values. */
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import { portfolioSnapshotExtra } from "@/features/capability-plane/portfolio-snapshot";
 import {
+	buildEconomicPositionProjectionQuery,
 	type EconomicPositionReadDiagnostics,
 	readEconomicPositionProjection,
 } from "@/features/wallet-analysis/server/economic-position-read-model";
-import { portfolioSnapshotFixture } from "../capability-plane/portfolio-snapshot.fixture";
 import { summarizeEconomicProjectionPlan } from "@/features/wallet-analysis/server/economic-projection-plan";
+import { portfolioSnapshotFixture } from "../capability-plane/portfolio-snapshot.fixture";
 
 const input = {
 	billingAccountId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -115,4 +117,15 @@ describe("economic read diagnostics", () => {
 		expect(result.livePositions).toEqual([]);
 		expect(result.closedPositions).toEqual([]);
 	});
+
+  it("keeps projection CTEs scalar-only without carrying current_raw or raw constituents", () => {
+    const sqlText = new PgDialect().sqlToQuery(
+      buildEconomicPositionProjectionQuery(input),
+    ).sql;
+    expect(sqlText).not.toContain("AS current_raw");
+    expect(sqlText).toContain("- 'constituents'");
+    expect(sqlText).toContain("WHERE metadata_rank = 1");
+    expect(sqlText).toContain("wallet_fill_groups");
+    expect(sqlText).not.toContain("driven_fill_identities");
+  });
 });

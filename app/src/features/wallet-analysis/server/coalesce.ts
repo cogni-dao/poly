@@ -29,6 +29,11 @@ type Entry<T> = {
 
 const cache = new Map<string, Entry<unknown>>();
 
+export type CoalesceOptions<T> = {
+  /** Return false to serve a computed value without pinning it in the cache. */
+  shouldCache?: (value: T) => boolean;
+};
+
 /**
  * Get-or-fetch with a TTL window and concurrent-dedupe.
  *
@@ -36,13 +41,15 @@ const cache = new Map<string, Entry<unknown>>();
  *  1. If a fresh value exists for `key`, return it immediately.
  *  2. If a fetch is already in flight for `key`, await that same promise.
  *  3. Otherwise invoke `fetcher()`, store the in-flight promise, and on
- *     success cache the value with `expiresAt = now + ttlMs`. On failure
- *     evict so the next caller retries.
+ *     success cache the value with `expiresAt = now + ttlMs` (unless
+ *     `options.shouldCache` rejects it). On failure evict so the next caller
+ *     retries.
  */
 export async function coalesce<T>(
   key: string,
   fetcher: () => Promise<T>,
-  ttlMs: number
+  ttlMs: number,
+  options?: CoalesceOptions<T>
 ): Promise<T> {
   const now = Date.now();
   const existing = cache.get(key) as Entry<T> | undefined;
@@ -57,7 +64,11 @@ export async function coalesce<T>(
   const promise = (async () => {
     try {
       const value = await fetcher();
-      cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+      if (options?.shouldCache && !options.shouldCache(value)) {
+        cache.delete(key);
+      } else {
+        cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+      }
       return value;
     } catch (err) {
       cache.delete(key);

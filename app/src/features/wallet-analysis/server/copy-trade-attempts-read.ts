@@ -49,15 +49,14 @@
 
 import {
   POLY_COPY_ATTEMPTS_MAX_LIMIT,
-  PolyAlgorithmIdSchema,
   type PolyAccountRecentAttemptsQuery,
   type PolyAccountRecentAttemptsResponse,
+  PolyAlgorithmIdSchema,
   type PolyCopyTradeAttempt,
 } from "@cogni/poly-node-contracts";
-import { readPositionMetadata, positionMetadataRequestKey } from "./position-metadata-read";
 import { type SQL, sql } from "drizzle-orm";
-
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
+import { positionMetadataRequestKey, readPositionMetadata } from "./position-metadata-read";
 
 const STATEMENT_TIMEOUT_MS = 10_000;
 
@@ -320,24 +319,46 @@ export function copyTradeAttemptsSelect(
       LIMIT 1
     ) snap ON TRUE
     -- Mark availability: newest price at or before the cutoff for the intended
-    -- token. One index probe per row, bounded by the page size.
+    -- token. Seek (asset, fidelity, ts) PK per supported fidelity.
     LEFT JOIN LATERAL (
-      SELECT p.price, p.ts
-      FROM poly_market_price_history p
-      WHERE p.asset = NULLIF(d.intent->>'token_id', '')
-        AND p.ts <= ${capturedAt}::timestamptz
-      ORDER BY p.ts DESC
+      SELECT mark_probe.price, mark_probe.ts
+      FROM (
+        (
+          SELECT p.price, p.ts
+          FROM poly_market_price_history p
+          WHERE p.asset = NULLIF(d.intent->>'token_id', '')
+            AND p.fidelity = '1h'
+            AND p.ts <= ${capturedAt}::timestamptz
+          ORDER BY p.ts DESC
+          LIMIT 1
+        )
+        UNION ALL
+        (
+          SELECT p.price, p.ts
+          FROM poly_market_price_history p
+          WHERE p.asset = NULLIF(d.intent->>'token_id', '')
+            AND p.fidelity = '1d'
+            AND p.ts <= ${capturedAt}::timestamptz
+          ORDER BY p.ts DESC
+          LIMIT 1
+        )
+      ) mark_probe
+      ORDER BY mark_probe.ts DESC
       LIMIT 1
     ) mark ON TRUE
-    -- Resolution availability. poly_market_outcomes keys on the bare
-    -- conditionId, so the ledger prefix is stripped here.
-    LEFT JOIN poly_market_outcomes o
-      ON o.condition_id = regexp_replace(
-           COALESCE(NULLIF(d.intent->>'market_id', ''), f.market_id, ''),
-           ${LEDGER_PREFIX_PATTERN}, ''
-         )
-     AND o.token_id = NULLIF(d.intent->>'token_id', '')
-     AND o.updated_at <= ${capturedAt}::timestamptz
+    -- Resolution availability. Match poly_market_outcomes_condition_token_latest_lower_idx.
+    LEFT JOIN LATERAL (
+      SELECT o.outcome, o.payout, o.resolved_at
+      FROM poly_market_outcomes o
+      WHERE lower(o.condition_id) = lower(regexp_replace(
+            COALESCE(NULLIF(d.intent->>'market_id', ''), f.market_id, ''),
+            ${LEDGER_PREFIX_PATTERN}, ''
+          ))
+        AND o.token_id = NULLIF(d.intent->>'token_id', '')
+        AND o.updated_at <= ${capturedAt}::timestamptz
+      ORDER BY o.updated_at DESC, o.condition_id
+      LIMIT 1
+    ) o ON TRUE
     WHERE d.billing_account_id = ${query.billing_account_id}
       AND d.decided_at <= ${capturedAt}::timestamptz
       AND ${modeFilter(query.mode)}

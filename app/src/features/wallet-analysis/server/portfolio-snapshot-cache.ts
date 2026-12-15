@@ -62,10 +62,26 @@ export function portfolioSnapshotTenantKeyPrefix(
   return `${PORTFOLIO_SNAPSHOT_KEY_PREFIX}${billingAccountId}`;
 }
 
+const TRANSIENT_FAILURE_CODES = new Set([
+  "positions_unavailable",
+  "history_unavailable",
+  "market_exposure_unavailable",
+  "orders_unavailable",
+]);
+
+function isCacheableSnapshot(value: unknown): boolean {
+  if (!value || typeof value !== "object") return true;
+  const warnings = (value as { warnings?: Array<{ code?: string }> }).warnings;
+  if (!Array.isArray(warnings)) return true;
+  return !warnings.some(
+    (item) => typeof item?.code === "string" && TRANSIENT_FAILURE_CODES.has(item.code)
+  );
+}
+
 /**
  * Coalesce + cache one tenant's snapshot. Concurrent callers for the same
- * account+interval share one computation (CONCURRENT_DEDUP) and a thrown
- * fetcher is never cached (FAILED_FETCH_NOT_CACHED).
+ * account+interval share one computation (CONCURRENT_DEDUP), and thrown or
+ * read-degraded snapshots are never pinned for subsequent callers.
  */
 export async function coalescePortfolioSnapshot<T>(
   billingAccountId: string,
@@ -75,6 +91,7 @@ export async function coalescePortfolioSnapshot<T>(
   return coalesce(
     portfolioSnapshotCacheKey(billingAccountId, interval),
     fetcher,
-    PORTFOLIO_SNAPSHOT_CACHE_TTL_MS
+    PORTFOLIO_SNAPSHOT_CACHE_TTL_MS,
+    { shouldCache: isCacheableSnapshot }
   );
 }
