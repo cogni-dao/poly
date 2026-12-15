@@ -36,24 +36,81 @@ function controlTimestamp(value: string | Date): Date {
 	return date;
 }
 
+export const MAKER_CONTROL_READ_TIMEOUT_MS = 2_500;
+
+type PendingRead<T> = Promise<T> & {
+	cancel?: () => unknown;
+	state?: { pid?: number | null } | null;
+	active?: boolean;
+};
+
+function isActiveBackendQuery(pending: PendingRead<unknown>): boolean {
+	// postgres@3.4.9 sets q.state and q.active = true only inside execute() for the active
+	// backend query. Cancelling while connecting (state unset) strands sockets in
+	// queues.connecting until max_lifetime; cancelling pipelined sent queries (active false)
+	// hits the connection.js sent-shift overwrite bug.
+	return Boolean(pending.state && pending.active);
+}
+
+function readTimeoutError(): Error & { code: string } {
+	return Object.assign(new Error("canceling statement due to user request"), {
+		code: "57014",
+	});
+}
+
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
 export function createMakerControlStore(db: Database, readDb: Database = db) {
+	const inFlight = new Map<string, PendingRead<unknown>>();
+
+	const runBoundedRead = async <T>(
+		key: string,
+		start: () => PendingRead<T>,
+	): Promise<T> => {
+		let pending = inFlight.get(key) as PendingRead<T> | undefined;
+		if (!pending) {
+			pending = start();
+			inFlight.set(key, pending);
+			// Attach both handlers once so post-timeout driver errors never emit
+			// UnhandledPromiseRejection, and only evict if this instance still owns key.
+			void pending.then(
+				() => {
+					if (inFlight.get(key) === pending) inFlight.delete(key);
+				},
+				() => {
+					if (inFlight.get(key) === pending) inFlight.delete(key);
+				},
+			);
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				if (isActiveBackendQuery(pending)) {
+					if (inFlight.get(key) === pending) inFlight.delete(key);
+					void Promise.resolve(pending.cancel?.()).catch(() => {});
+				}
+				reject(readTimeoutError());
+			}, MAKER_CONTROL_READ_TIMEOUT_MS);
+		});
+		try {
+			return await Promise.race([pending, deadline]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+		}
+	};
+
 	return {
 		async getControl(
 			billingAccountId: string,
 			environment: string,
 			algorithmId: string,
 		) {
-			const pending = readDb.$client`select desired_enabled, revision from poly_algorithm_controls where billing_account_id = ${billingAccountId} and environment = ${environment} and algorithm_id = ${algorithmId}`;
-			const timer = setTimeout(() => {
-				void Promise.resolve(pending.cancel()).catch(() => {});
-			}, 800);
-			let rows: Awaited<typeof pending>;
-			try {
-				rows = await pending;
-			} finally {
-				clearTimeout(timer);
-			}
+			const rows = await runBoundedRead(
+				`getControl:${JSON.stringify([billingAccountId, environment, algorithmId])}`,
+				() =>
+					readDb.$client`select desired_enabled, revision from poly_algorithm_controls where billing_account_id = ${billingAccountId} and environment = ${environment} and algorithm_id = ${algorithmId}` as unknown as PendingRead<
+						Array<{ desired_enabled: number; revision: number }>
+					>,
+			);
 			const row = rows[0] as
 				| { desired_enabled: number; revision: number }
 				| undefined;
@@ -64,17 +121,13 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 		async listMakerControls(
 			environment: string,
 		): Promise<MakerControlRecord[]> {
-			const pending = readDb.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} order by updated_at desc limit 101`;
-			// postgres.js 3.4.9 cancel removes a queued query or sends a native cancel request for an active one (src/index.js cancel).
-			const timer = setTimeout(() => {
-				void Promise.resolve(pending.cancel()).catch(() => {});
-			}, 800);
-			let rows: Awaited<typeof pending>;
-			try {
-				rows = await pending;
-			} finally {
-				clearTimeout(timer);
-			}
+			const rows = await runBoundedRead(
+				`listMakerControls:${environment}`,
+				() =>
+					readDb.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} order by updated_at desc limit 101` as unknown as PendingRead<
+						unknown[]
+					>,
+			);
 			return (
 				rows as unknown as Array<{
 					billing_account_id: string;

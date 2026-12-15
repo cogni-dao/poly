@@ -16,6 +16,7 @@ import {
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { createMakerControlFence } from "./maker-control";
+import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
 import { recoverMakerOrders } from "./maker-stop-recovery";
 
 export type MakerRuntimeControl = {
@@ -693,7 +694,11 @@ export function startMakerControlRuntime(deps: {
 		void deps.store
 			.listMakerControls(deps.environment)
 			.then((rows) => {
-				if (!active() || performance.now() - readStarted > 800) return;
+				if (
+					!active() ||
+					performance.now() - readStarted > MAKER_CONTROL_READ_TIMEOUT_MS
+				)
+					return;
 				controlsByAccount.clear();
 				fence.clear();
 				for (const row of rows) {

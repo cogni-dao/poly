@@ -1,3 +1,6 @@
+import net from "node:net";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -2141,17 +2144,14 @@ describe("maker control timestamp projection", () => {
 	});
 });
 
-describe("maker control query cancellation", () => {
-	it("handles cancellation failure while still awaiting the original query", async () => {
+describe("maker control query cancellation and dedup (bug.5143)", () => {
+	it("cancels an active backend query at 2_500ms, evicts dedup, and rejects with SQLSTATE 57014", async () => {
 		vi.useFakeTimers();
 		try {
 			const { createMakerControlStore } = await import(
 				"@/features/algorithms/market-maker/runtime"
 			);
-			let resolveQuery!: (rows: never[]) => void;
-			const query = new Promise<never[]>((resolve) => {
-				resolveQuery = resolve;
-			});
+			let callCount = 0;
 			let rejectCancellation!: (error: Error) => void;
 			const cancellation = new Promise<void>((_resolve, reject) => {
 				rejectCancellation = reject;
@@ -2161,19 +2161,239 @@ describe("maker control query cancellation", () => {
 				rejectCancellation(new Error("cancel connection failed"));
 				return cancellation;
 			});
-			const client = () => Object.assign(query, { cancel });
-			const result = createMakerControlStore({
-				$client: client,
-			} as never).listMakerControls("local");
-			await vi.advanceTimersByTimeAsync(799);
+			const client = vi.fn(() => {
+				callCount += 1;
+				if (callCount === 1) {
+					const query = new Promise<never[]>(() => {});
+					return Object.assign(query, {
+						state: { pid: 123, secret: 456 },
+						active: true,
+						cancel,
+					});
+				}
+				return Object.assign(Promise.resolve([]), { cancel: vi.fn() });
+			});
+			const store = createMakerControlStore({ $client: client } as never);
+			const result = store.listMakerControls("local");
+			const rejection = result.catch((error: unknown) => error);
+			await vi.advanceTimersByTimeAsync(2_499);
 			expect(cancel).not.toHaveBeenCalled();
 			await vi.advanceTimersByTimeAsync(1);
+			await expect(rejection).resolves.toMatchObject({ code: "57014" });
 			expect(cancel).toHaveBeenCalledOnce();
 			expect(catchCancellation).toHaveBeenCalledOnce();
-			resolveQuery([]);
-			await expect(result).resolves.toEqual([]);
+			await expect(store.listMakerControls("local")).resolves.toEqual([]);
+			expect(client).toHaveBeenCalledTimes(2);
 		} finally {
 			vi.useRealTimers();
+		}
+	});
+
+	it("does not call cancel when state is unset or active is false, deduplicates concurrent callers, and absorbs late rejections", async () => {
+		vi.useFakeTimers();
+		try {
+			const { createMakerControlStore } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			let resolveFirst!: (rows: never[]) => void;
+			let rejectSecond!: (error: Error) => void;
+			const firstCancel = vi.fn();
+			const secondCancel = vi.fn();
+			const client = vi
+				.fn()
+				.mockImplementationOnce(() => {
+					const query = new Promise<never[]>((resolve) => {
+						resolveFirst = resolve;
+					});
+					return Object.assign(query, {
+						state: null,
+						active: false,
+						cancel: firstCancel,
+					});
+				})
+				.mockImplementationOnce(() => {
+					const query = new Promise<never[]>((_resolve, reject) => {
+						rejectSecond = reject;
+					});
+					return Object.assign(query, {
+						state: { pid: 99, secret: 1 },
+						active: false,
+						cancel: secondCancel,
+					});
+				});
+			const store = createMakerControlStore({ $client: client } as never);
+
+			// First caller times out at 2_500ms while pre-execute; second caller joins in-flight read.
+			const p1 = store.listMakerControls("production");
+			const p1Rejection = p1.catch((error: unknown) => error);
+			await vi.advanceTimersByTimeAsync(1_000);
+			const p2 = store.listMakerControls("production");
+			expect(client).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1_500);
+			await expect(p1Rejection).resolves.toMatchObject({ code: "57014" });
+			expect(firstCancel).not.toHaveBeenCalled();
+
+			resolveFirst([]);
+			await expect(p2).resolves.toEqual([]);
+			expect(client).toHaveBeenCalledTimes(1);
+
+			// Pipelined query (state set, active false) must not call cancel; late rejection must not leak.
+			const p3 = store.getControl(
+				"acct",
+				"production",
+				"poly.market-maker.two-sided",
+			);
+			const p3Rejection = p3.catch((error: unknown) => error);
+			await vi.advanceTimersByTimeAsync(2_500);
+			await expect(p3Rejection).resolves.toMatchObject({ code: "57014" });
+			expect(secondCancel).not.toHaveBeenCalled();
+			rejectSecond(new Error("CONNECTION_CLOSED"));
+			await vi.advanceTimersByTimeAsync(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("accepts a 1_100ms control read and discards reads slower than 2_500ms in runtime", async () => {
+		vi.useFakeTimers();
+		try {
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const row = {
+				billingAccountId: "acct",
+				environment: "production",
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: true,
+				revision: 1,
+				config: VALID_POLICY,
+				riskStart: new Date(0),
+				updatedAt: new Date(),
+			};
+			let call = 0;
+			const listMakerControls = vi.fn(
+				() =>
+					new Promise<(typeof row)[]>((resolve) => {
+						call += 1;
+						const delayMs = call === 1 ? 1_100 : 2_600;
+						setTimeout(() => resolve([row]), delayMs);
+					}),
+			);
+			const runtime = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 1,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: { listMakerControls, setObservation: vi.fn() },
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+			await vi.advanceTimersByTimeAsync(1_150);
+			expect(runtime.capture("acct")).not.toBeNull();
+			await vi.advanceTimersByTimeAsync(5_500);
+			// Second read took 2_600ms (> 2_500ms) so it was discarded and the 5_000ms fence expired.
+			expect(runtime.capture("acct")).toBeNull();
+			await runtime.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("recovers cleanly on real postgres.js after slow cold-connect handshakes without stranding connecting sockets", async () => {
+		const startFakePgServer = (handshakeDelayMs: number) =>
+			new Promise<{
+				port: number;
+				close: () => Promise<void>;
+			}>((resolve) => {
+				const srv = net.createServer((sock) => {
+					let authed = false;
+					sock.on("data", () => {
+						if (!authed) {
+							authed = true;
+							setTimeout(() => {
+								if (sock.destroyed) return;
+								const authOk = Buffer.from([82, 0, 0, 0, 8, 0, 0, 0, 0]);
+								const rfq = Buffer.from([90, 0, 0, 0, 5, 73]);
+								sock.write(Buffer.concat([authOk, rfq]));
+							}, handshakeDelayMs);
+						} else {
+							setTimeout(() => {
+								if (sock.destroyed) return;
+								const cc = Buffer.from([
+									67, 0, 0, 0, 13, 83, 69, 76, 69, 67, 84, 32, 48, 0,
+								]);
+								const rfq = Buffer.from([90, 0, 0, 0, 5, 73]);
+								sock.write(
+									Buffer.concat([
+										Buffer.from([49, 0, 0, 0, 4]),
+										Buffer.from([50, 0, 0, 0, 4]),
+										cc,
+										rfq,
+									]),
+								);
+							}, 5);
+						}
+					});
+				});
+				srv.listen(0, "127.0.0.1", () => {
+					const addr = srv.address();
+					if (!addr || typeof addr === "string") {
+						throw new Error("Expected TCP port");
+					}
+					resolve({
+						port: addr.port,
+						close: () => new Promise<void>((r) => srv.close(() => r())),
+					});
+				});
+			});
+
+		const { createMakerControlStore } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+
+		// Case 1: 1_100ms EU->US cold connect completes within the 2_500ms budget on the first poll.
+		const srv1 = await startFakePgServer(1_100);
+		const sql1 = postgres(`postgres://u:p@127.0.0.1:${srv1.port}/db`, {
+			max: 1,
+			fetch_types: false,
+			idle_timeout: 20,
+		});
+		try {
+			const db1 = drizzle(sql1);
+			const store1 = createMakerControlStore(db1 as never, db1 as never);
+			await expect(store1.listMakerControls("production")).resolves.toEqual([]);
+		} finally {
+			await sql1.end({ timeout: 0 });
+			await srv1.close();
+		}
+
+		// Case 2: Extreme 2_700ms cold connect exceeds 2_500ms on max:1 pool; poll 1 rejects 57014
+		// without stranding the connecting socket, and poll 2 succeeds once the handshake finishes.
+		const srv2 = await startFakePgServer(2_700);
+		const sql2 = postgres(`postgres://u:p@127.0.0.1:${srv2.port}/db`, {
+			max: 1,
+			fetch_types: false,
+			idle_timeout: 20,
+		});
+		try {
+			const db2 = drizzle(sql2);
+			const store2 = createMakerControlStore(db2 as never, db2 as never);
+			await expect(
+				store2.listMakerControls("production"),
+			).rejects.toMatchObject({
+				code: "57014",
+			});
+			await new Promise((r) => setTimeout(r, 350));
+			await expect(store2.listMakerControls("production")).resolves.toEqual([]);
+		} finally {
+			await sql2.end({ timeout: 0 });
+			await srv2.close();
 		}
 	});
 });
