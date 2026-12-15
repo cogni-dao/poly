@@ -1312,32 +1312,47 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? read.markets.filter(sportAllowed)
 				: read.markets;
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
+			const held = [...sessions.keys()].map((conditionId) => ({
+				conditionId,
+				strikes: rankStrikes.get(conditionId) ?? 0,
+			}));
 			const result = rankMarkets({
 				markets: universe.eligible,
 				nowMs,
 				liveSlots: maxMarkets,
 				paperSlots: market.paperSlots,
-				held: [...sessions.keys()].map((conditionId) => ({
-					conditionId,
-					strikes: rankStrikes.get(conditionId) ?? 0,
-				})),
+				held,
+			});
+			// Option B only admits markets via prepare() -> admitEntryOpportunity(),
+			// which discards on `slate_full`. Un-enterable already-started or
+			// pre-transition markets cannot occupy live capacity slots to evict active
+			// quoting sessions via rank_hysteresis; compute capacity hysteresis over
+			// held live-eligible sessions while logging full-universe rank telemetry.
+			const hysteresisResult = rankMarkets({
+				markets: universe.eligible.filter((entry) =>
+					sessions.has(entry.conditionId),
+				),
+				nowMs,
+				liveSlots: maxMarkets,
+				paperSlots: 0,
+				held,
 			});
 			const complete =
 				deps.listUniverse !== undefined &&
 				Object.keys(read.truncatedByType).length === 0;
 			if (complete) {
 				rankStrikes.clear();
-				for (const kept of result.keep) {
+				for (const kept of hysteresisResult.keep) {
 					rankStrikes.set(kept.conditionId, kept.strikes);
 				}
 			}
-			logRank(universe, result, market.paperSlots, read);
+			logRank(universe, result, hysteresisResult, market.paperSlots, read);
 			return {
 				candidates: scopedMarkets,
 				complete,
 				ids: result.admit,
 				planned: result.live,
-				release: complete ? result.release : [],
+				release: complete ? hysteresisResult.release : [],
 			};
 		}
 		const read = deps.listUniverse ? await deps.listUniverse(window) : null;
@@ -1607,6 +1622,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	function logRank(
 		universe: MarketMakerUniverse,
 		result: MarketRankResult,
+		hysteresisResult: MarketRankResult,
 		paperSlots: number,
 		read: {
 			readonly truncatedByType: Readonly<Record<string, number>>;
@@ -1658,12 +1674,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						neg_risk: m?.negRisk ?? null,
 					};
 				}),
-				released: result.release.map((r) => ({
+				released: hysteresisResult.release.map((r) => ({
 					condition_id: r.conditionId,
 					rank: r.rank,
 					strikes: r.strikes,
 				})),
-				struck: result.keep
+				struck: hysteresisResult.keep
 					.filter((k) => k.strikes > 0)
 					.map((k) => ({
 						condition_id: k.conditionId,

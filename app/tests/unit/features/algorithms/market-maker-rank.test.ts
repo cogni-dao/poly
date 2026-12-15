@@ -529,6 +529,126 @@ describe("ranked_universe lane selector", () => {
 		expect(rankLines()).toHaveLength(4);
 		await lane.stop();
 	});
+
+	it("keeps active sessions when un-enterable already-started markets outrank them below X+5, and still releases one that drops out (bug.5155)", async () => {
+		const timers: Array<() => void> = [];
+		const started: string[] = [];
+		const stopped: string[] = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const clock = { ms: NOW };
+		const live = fixture30();
+		const targetIds = [21, 22, 23, 24].map(cid);
+		const entry = entryFixture(
+			live.filter((m) => targetIds.includes(m.conditionId)),
+			clock,
+		);
+		for (const witness of entry.witnesses.values()) {
+			witness.state.startedAt = new Date(NOW + 500).toISOString();
+		}
+		let listed = live.map(
+			(market) => entry.witnesses.get(market.conditionId) ?? market,
+		);
+		const lane = startMarketMakerLane({
+			lane: {
+				lane: "production:r6",
+				billingAccountId: "acct",
+				createdByUserId: "user",
+				venue: "live",
+				market: { kind: "ranked_universe", liveSlots: 8, paperSlots: 0 },
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 8 },
+				maxMarkets: 8,
+			},
+			listUniverse: async () => ({
+				markets: listed,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => {
+				throw new Error("ranked selector reads listUniverse");
+			},
+			readConditionTokens: async () => entry.tokens,
+			createFeed: entry.createFeed,
+			captureExecution: () => () => true,
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return {
+					state: () => "resting",
+					stop: async () => {
+						stopped.push(assignment.conditionId);
+					},
+				};
+			},
+			logger: capture,
+			now: () => clock.ms,
+			setTimeout: ((fn: () => void) => {
+				timers.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = async () => {
+			for (let i = 0; i < 3; i++) {
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+		};
+		const run = async () => {
+			timers.shift()?.();
+			await settle();
+		};
+		await lane.setExecution(true);
+		await settle();
+		clock.ms += 1_000;
+		for (const id of targetIds) entry.transition(id);
+		listed = live;
+		lines.length = 0;
+		for (let i = 0; i < 4; i++) await run();
+		expect(started).toEqual(targetIds);
+		expect(stopped).toEqual([]);
+		const rankLines = lines.filter(
+			(l) =>
+				l.event === "poly.market_maker.rank" &&
+				l.ranker_version === "market-ranker/v0",
+		);
+		expect(rankLines).toHaveLength(4);
+		expect(rankLines.at(-1)).toMatchObject({
+			active_markets: 4,
+			struck: [],
+			released: [],
+		});
+
+		// Removing a held session from the live universe still releases it after 3 strikes.
+		listed = listed.filter((g) => g.conditionId !== cid(24));
+		await run();
+		await run();
+		expect(stopped).toEqual([]);
+		await run();
+		expect(stopped).toEqual([cid(24)]);
+		expect(lines).toContainEqual(
+			expect.objectContaining({
+				phase: "market_released",
+				reason: "rank_hysteresis",
+				condition_id: cid(24),
+				strikes: 3,
+				active_markets: 3,
+			}),
+		);
+		await lane.stop();
+	});
 });
 
 describe("GammaLiveGameClient.readSportsUniverse", () => {
