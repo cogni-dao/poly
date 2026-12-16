@@ -2773,6 +2773,19 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 						code: "fill_accounting_pending",
 					});
 				}
+				if (readCount === 2) {
+					return {
+						found: {
+							order_id: orderId,
+							client_order_id: "coid-1",
+							status: "partial",
+							filled_size_usdc: 0.94,
+							fill_price: 0.47,
+							total_shares: 2,
+							submitted_at: new Date(0).toISOString(),
+						},
+					};
+				}
 				return {
 					found: {
 						order_id: orderId,
@@ -2794,6 +2807,19 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			h.lines.some((line) => line.phase === "cancel_pending_fill_accounting"),
 		).toBe(true);
 		expect(h.markCanceledCalls[0]).toMatchObject({ reason: "quote_replaced" });
+
+		// Transient partial receipt updates in-memory ownFills without reopening DB row as partial.
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
+		expect(h.updateStatusCalls).toHaveLength(0);
+		expect(
+			h.lines.some(
+				(line) => line.phase === "own_fill" && line.filled_shares === 2,
+			),
+		).toBe(true);
+
+		// Terminal filled receipt promotes DB row on hot pool.
 		h.fireTimer();
 		await flush();
 		await h.session.idle();

@@ -411,6 +411,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		return timeDbOnPool("service_read", (marks) => fn(readDb, marks));
 	};
 
+	const runMakerReadTx = <T>(
+		fn: (tx: PostgresJsDatabase<Record<string, unknown>>) => Promise<T>,
+	): Promise<T> =>
+		onReadPool((db, marks) =>
+			db.transaction(async (tx) => {
+				marks.held();
+				await tx.execute(sql`SET LOCAL statement_timeout = '2500ms'`);
+				return fn(tx);
+			}),
+		);
+
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
 	// transaction around each tenant-scoped read so Postgres RLS on
 	// `poly_copy_trade_{fills,decisions}` (keyed on `current_setting('app.current_user_id',
@@ -2357,8 +2368,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				throw new Error("tenant_context_required");
 			}
 			assertCanonicalTokenId(args.token_id);
-			return onReadPool((db) =>
-				findOpenForMarketImpl(db, {
+			return runMakerReadTx((tx) =>
+				findOpenForMarketImpl(tx, {
 					billing_account_id: args.billing_account_id,
 					algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
 					target_id: args.target_id,
@@ -2376,8 +2387,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
-			return onReadPool((db) =>
-				marketExposureImpl(db, args.billing_account_id, args.market_id),
+			return runMakerReadTx((tx) =>
+				marketExposureImpl(tx, args.billing_account_id, args.market_id),
 			);
 		},
 
@@ -2393,8 +2404,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (args.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
 				throw new Error("maker_exposure_family_only");
 			}
-			return onReadPool((db) =>
-				algorithmExposureSinceImpl(db, args.billing_account_id, {
+			return runMakerReadTx((tx) =>
+				algorithmExposureSinceImpl(tx, args.billing_account_id, {
 					algorithm_id: args.algorithm_id,
 					since: args.since,
 				}),
@@ -2410,41 +2421,37 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			proof?: boolean;
 		}): Promise<LedgerRow[]> {
 			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
-			const rows = await onReadPool((db, marks) =>
-				db.transaction(async (tx) => {
-					marks.held();
-					await tx.execute(sql`SET LOCAL statement_timeout = '2500ms'`);
-					return tx
-						.select()
-						.from(polyCopyTradeFills)
-						.where(
-							and(
-								eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
-								eq(polyCopyTradeFills.mode, opts.mode),
-								sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-								recoverableRow,
-								unresolvedOrder,
-								...(opts.after
-									? [
-											opts.proof
-												? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}`
-												: opts.afterHasOrderId
-													? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
-													: sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`,
-										]
-									: []),
-							),
-						)
-						.orderBy(
-							...(opts.proof
-								? [polyCopyTradeFills.clientOrderId]
-								: [
-										sql`(${polyCopyTradeFills.orderId} IS NULL)`,
-										polyCopyTradeFills.clientOrderId,
-									]),
-						)
-						.limit(100);
-				}),
+			const rows = await runMakerReadTx((tx) =>
+				tx
+					.select()
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
+							eq(polyCopyTradeFills.mode, opts.mode),
+							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
+							recoverableRow,
+							unresolvedOrder,
+							...(opts.after
+								? [
+										opts.proof
+											? sql`${polyCopyTradeFills.clientOrderId} > ${opts.after}`
+											: opts.afterHasOrderId
+												? sql`(${polyCopyTradeFills.orderId} IS NULL OR (${polyCopyTradeFills.orderId} IS NOT NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after}))`
+												: sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.clientOrderId} > ${opts.after})`,
+									]
+								: []),
+						),
+					)
+					.orderBy(
+						...(opts.proof
+							? [polyCopyTradeFills.clientOrderId]
+							: [
+									sql`(${polyCopyTradeFills.orderId} IS NULL)`,
+									polyCopyTradeFills.clientOrderId,
+								]),
+					)
+					.limit(100),
 			);
 			return rows.map(mapLedgerRow);
 		},
@@ -2452,30 +2459,26 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async listUnresolvedMakerAccounts(): Promise<
 			Array<{ billingAccountId: string; mode: LedgerMode }>
 		> {
-			const rows = await onReadPool((db, marks) =>
-				db.transaction(async (tx) => {
-					marks.held();
-					await tx.execute(sql`SET LOCAL statement_timeout = '2500ms'`);
-					return tx
-						.selectDistinct({
-							billingAccountId: polyCopyTradeFills.billingAccountId,
-							mode: polyCopyTradeFills.mode,
-						})
-						.from(polyCopyTradeFills)
-						.where(
-							and(
-								sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-								inArray(polyCopyTradeFills.status, [
-									"pending",
-									"open",
-									"partial",
-								]),
-								pendingCutoffSql,
-								unresolvedOrder,
-							),
-						)
-						.limit(100);
-				}),
+			const rows = await runMakerReadTx((tx) =>
+				tx
+					.selectDistinct({
+						billingAccountId: polyCopyTradeFills.billingAccountId,
+						mode: polyCopyTradeFills.mode,
+					})
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
+							inArray(polyCopyTradeFills.status, [
+								"pending",
+								"open",
+								"partial",
+							]),
+							pendingCutoffSql,
+							unresolvedOrder,
+						),
+					)
+					.limit(100),
 			);
 			return rows.map((row) => ({
 				billingAccountId: row.billingAccountId,

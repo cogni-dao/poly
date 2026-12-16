@@ -1275,7 +1275,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								receipt.status === "partial" &&
 								(receipt.total_shares ?? 0) > 0
 							) {
-								await applyTerminalReceipt(entry.target, receipt, entry.reason);
+								// Keep the released row terminal-canceled in DB until `getOrder` reaches
+								// `filled`/`canceled` so the unique open-slot index is never re-occupied;
+								// record fills in-memory immediately via `noteFill`.
+								noteFill(entry.target, receipt, "cancel_read");
 								continue;
 							}
 						}

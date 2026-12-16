@@ -25,6 +25,7 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { describe, expect, it } from "vitest";
 
+import { timedLedgerOp } from "@/features/trading/ledger-timing";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import type { RecordDecisionInput } from "@/features/trading/order-ledger.types";
 
@@ -119,26 +120,27 @@ function recordingPool(label: string, hits: string[]) {
 	};
 	const tx = {
 		execute: async () => [],
-		select: () => ({
-			from: () => ({
-				where: () => ({
-					limit: async () => [
-						{
-							orderId: "ord-1",
-							mode: "live",
-							price: "0.47",
-							shares: "0",
-							feesUsdc: "0",
-							attributes: {},
-							status: "open",
-						},
-					],
-					orderBy: () => ({
-						limit: async () => [],
+		select: (...args: unknown[]) => {
+			if (label === "service_read") return selectFake.select(...args);
+			return {
+				from: () => ({
+					where: () => ({
+						limit: async () => [
+							{
+								orderId: "ord-1",
+								mode: "live",
+								price: "0.47",
+								shares: "0",
+								feesUsdc: "0",
+								attributes: {},
+								status: "open",
+							},
+						],
 					}),
 				}),
-			}),
-		}),
+			};
+		},
+		selectDistinct: (...args: unknown[]) => selectFake.selectDistinct(...args),
 		update: () => ({
 			set: () => ({
 				where: async () => [],
@@ -195,12 +197,25 @@ describe("order ledger pool isolation (story.5041)", () => {
 			resolveExecutionMode: async () => "live",
 		});
 
-		await ledger.findOpenForMakerMarket?.({
-			billing_account_id: "acct-1",
-			created_by_user_id: "user-1",
-			target_id: "11111111-1111-4111-8111-111111111111",
-			market_id: "prediction-market:polymarket:0xc0ffee",
-			token_id: "1001",
+		const timingLines: Record<string, unknown>[] = [];
+		await timedLedgerOp(
+			"find_open_rows",
+			() =>
+				ledger.findOpenForMakerMarket?.({
+					billing_account_id: "acct-1",
+					created_by_user_id: "user-1",
+					target_id: "11111111-1111-4111-8111-111111111111",
+					market_id: "prediction-market:polymarket:0xc0ffee",
+					token_id: "1001",
+				}) ?? Promise.resolve([]),
+			(fields) => timingLines.push(fields),
+		);
+		expect(timingLines[0]).toMatchObject({
+			op: "find_open_rows",
+			outcome: "ok",
+			pools: ["service_read"],
+			service_read_db_wait_ms: expect.any(Number),
+			service_read_db_exec_ms: expect.any(Number),
 		});
 		await ledger.readMakerMarketExposure?.({
 			billing_account_id: "acct-1",
@@ -244,9 +259,9 @@ describe("order ledger pool isolation (story.5041)", () => {
 		});
 
 		expect(hits).toEqual([
-			"service_read:select",
-			"service_read:select",
-			"service_read:select",
+			"service_read:transaction",
+			"service_read:transaction",
+			"service_read:transaction",
 			"service_read:transaction",
 			"trading:update_returning",
 			"trading:transaction",
