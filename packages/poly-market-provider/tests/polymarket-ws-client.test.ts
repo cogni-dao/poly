@@ -5,7 +5,7 @@
  * Module: `@cogni/poly-market-provider/tests/polymarket-ws-client`
  * Purpose: Unit tests for the Polymarket Market-channel WebSocket client protocol frames.
  * Scope: Pure fake-WebSocket tests. Does not open network sockets.
- * Invariants: Initial subscription uses `{assets_ids,type:"market"}`; dynamic updates use `{operation,assets_ids}`; heartbeat sends `PING` every 10s.
+ * Invariants: Initial subscription uses `{assets_ids,type:"market"}`; dynamic updates use `{operation,assets_ids}`; heartbeat sends `PING` every 2.5s and disconnects silent sockets that miss `PONG`.
  * Side-effects: fake timers only.
  * Links: docs https://docs.polymarket.com/market-data/websocket/overview
  * @internal
@@ -197,21 +197,158 @@ describe("createPolymarketWsClient", () => {
     await client.close();
   });
 
-  it("sends PING on the documented 10s heartbeat cadence by default", async () => {
+  it("sends PING on the 2.5s default heartbeat cadence and disconnects silent sockets that miss PONG", async () => {
     vi.useFakeTimers();
+    const stateEvents: unknown[] = [];
     const client = createPolymarketWsClient({
       logger: noopLogger,
       webSocketCtor: FakeWebSocket,
     });
+    client.onState((state) => stateEvents.push(state));
     const socket = FakeWebSocket.instances[0];
     if (!socket) throw new Error("socket was not constructed");
     socket.open();
 
-    vi.advanceTimersByTime(9_999);
+    vi.advanceTimersByTime(2_499);
     expect(socket.sent).not.toContain("PING");
 
     vi.advanceTimersByTime(1);
     expect(socket.sent).toContain("PING");
+
+    // Silent socket (no PONG within 2s timeout) forces disconnect < 5s stale bound.
+    vi.advanceTimersByTime(2_000);
+    expect(socket.readyState).toBe(3);
+    expect(stateEvents).toContainEqual(
+      expect.objectContaining({ phase: "disconnect" })
+    );
+
+    await client.close();
+  });
+
+  it("keeps PING/PONG sockets alive without false disconnect", async () => {
+    vi.useFakeTimers();
+    const stateEvents: unknown[] = [];
+    const client = createPolymarketWsClient({
+      logger: noopLogger,
+      webSocketCtor: FakeWebSocket,
+    });
+    client.onState((state) => stateEvents.push(state));
+    const socket = FakeWebSocket.instances[0];
+    if (!socket) throw new Error("socket was not constructed");
+    const origSend = socket.send.bind(socket);
+    socket.send = (data: string) => {
+      origSend(data);
+      if (data === "PING") {
+        // Trigger message event simulating server PONG.
+        const listeners = (
+          socket as unknown as { listeners: Map<string, Listener[]> }
+        ).listeners.get("message") ?? [];
+        for (const l of listeners) l({ data: "PONG" });
+      }
+    };
+    socket.open();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(socket.readyState).toBe(1);
+    expect(socket.sent.filter((m) => m === "PING").length).toBeGreaterThanOrEqual(6);
+    expect(
+      stateEvents.filter(
+        (s) => (s as { phase?: string }).phase === "disconnect"
+      )
+    ).toEqual([]);
+
+    await client.close();
+  });
+
+  it("ignores late messages on an async-closing timed-out socket after reconnect", async () => {
+    vi.useFakeTimers();
+    let mono = 1_000;
+    const bookEvents: unknown[] = [];
+
+    class AsyncCloseWebSocket extends FakeWebSocket {
+      override close(): void {
+        // Deferred close simulates Node/TCP closing state delivering queued frames before 'close'.
+        this.readyState = 2;
+      }
+      emitMessage(data: unknown): void {
+        const listeners =
+          (
+            this as unknown as { listeners: Map<string, Listener[]> }
+          ).listeners.get("message") ?? [];
+        for (const l of listeners) {
+          l({ data: typeof data === "string" ? data : JSON.stringify(data) });
+        }
+      }
+    }
+
+    const client = createPolymarketWsClient({
+      logger: noopLogger,
+      webSocketCtor: AsyncCloseWebSocket,
+      monotonicNow: () => mono,
+      initialReconnectDelayMs: 1_000,
+    });
+    client.onBook((read) => bookEvents.push(read));
+    client.subscribeAsset("tok-a");
+
+    const s1 = FakeWebSocket.instances[0] as AsyncCloseWebSocket;
+    s1.open();
+    s1.emitMessage({
+      event_type: "book",
+      market: `0x${"ab".repeat(32)}`,
+      asset_id: "tok-a",
+      timestamp: "1796943610000",
+      tick_size: "0.01",
+      bids: [{ price: "0.40", size: "10" }],
+      asks: [{ price: "0.42", size: "10" }],
+    });
+
+    // Trigger pong_timeout at t = 4_500 -> s1 enters CLOSING without synchronous close event.
+    mono = 5_500;
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(s1.readyState).toBe(2);
+    expect(bookEvents.at(-1)).toMatchObject({
+      status: "unavailable",
+      reason: "disconnected",
+    });
+
+    // Reconnects at +1_000 -> socket2 opens at epoch 2.
+    mono = 6_500;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const s2 = FakeWebSocket.instances[1] as AsyncCloseWebSocket;
+    s2.open();
+    s2.emitMessage({
+      event_type: "book",
+      market: `0x${"ab".repeat(32)}`,
+      asset_id: "tok-a",
+      timestamp: "1796943615000",
+      tick_size: "0.01",
+      bids: [{ price: "0.50", size: "10" }],
+      asks: [{ price: "0.52", size: "10" }],
+    });
+
+    // Late message + PONG arriving on stale closing s1 must be ignored completely.
+    mono = 11_000;
+    s1.emitMessage("PONG");
+    s1.emitMessage({
+      event_type: "book",
+      market: `0x${"ab".repeat(32)}`,
+      asset_id: "tok-a",
+      timestamp: "1796943620000",
+      tick_size: "0.01",
+      bids: [{ price: "0.11", size: "10" }],
+      asks: [{ price: "0.12", size: "10" }],
+    });
+    expect(bookEvents.at(-1)).toMatchObject({
+      status: "available",
+      top: { bestBid: 0.5, connectionEpoch: 2 },
+    });
+
+    // Advance mono to 11_501 without any s2 frame/PONG -> s2 expires at epoch 2 bound (6_500 + 5_000).
+    mono = 11_501;
+    expect(client.getBookTop("tok-a")).toMatchObject({
+      status: "unavailable",
+      reason: "stale",
+    });
 
     await client.close();
   });

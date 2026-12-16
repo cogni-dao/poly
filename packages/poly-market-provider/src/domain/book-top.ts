@@ -112,22 +112,54 @@ export interface BookTopUnavailable {
   readonly connectionEpoch: number;
 }
 
+/** Transport liveness proof for one open `connectionEpoch`. */
+export interface BookSocketLiveness {
+  readonly connectionEpoch: number;
+  readonly lastLiveMonoMs: number;
+  readonly lastLiveWallMs: number;
+}
+
 /** One BookTop fact: an available top or a named refusal. */
 export type BookTopRead = BookTopAvailable | BookTopUnavailable;
 
 /**
- * Apply the stale bound at read time. An available top whose last change is
- * older than `staleAfterMs` on the monotonic clock becomes `stale`; every other
- * read passes through unchanged.
+ * Apply the stale bound at read time. An available top from the active
+ * `connectionEpoch` keeps its freshness across quiet intervals while the
+ * transport itself proves alive (`socketLiveness`); any other read passes
+ * through or fails closed once older than `staleAfterMs`.
  */
 export function assessBookTopFreshness(
   read: BookTopRead,
   nowMonoMs: number,
-  staleAfterMs: number = BOOK_TOP_STALE_AFTER_MS
+  staleAfterMs: number = BOOK_TOP_STALE_AFTER_MS,
+  socketLiveness?: BookSocketLiveness | null
 ): BookTopRead {
   if (read.status !== "available") return read;
-  const ageMs = nowMonoMs - read.top.receivedAtMonoMs;
-  if (ageMs <= staleAfterMs) return read;
+  const refreshed =
+    socketLiveness !== undefined &&
+    socketLiveness !== null &&
+    socketLiveness.connectionEpoch === read.top.connectionEpoch &&
+    Number.isFinite(socketLiveness.lastLiveMonoMs) &&
+    Number.isFinite(socketLiveness.lastLiveWallMs) &&
+    socketLiveness.lastLiveMonoMs > read.top.receivedAtMonoMs;
+  const effectiveMonoMs = refreshed
+    ? socketLiveness.lastLiveMonoMs
+    : read.top.receivedAtMonoMs;
+  const effectiveWallMs = refreshed
+    ? Math.max(read.top.receivedAtWallMs, socketLiveness.lastLiveWallMs)
+    : read.top.receivedAtWallMs;
+  const ageMs = nowMonoMs - effectiveMonoMs;
+  if (ageMs <= staleAfterMs) {
+    if (!refreshed) return read;
+    return {
+      status: "available",
+      top: {
+        ...read.top,
+        receivedAtMonoMs: effectiveMonoMs,
+        receivedAtWallMs: effectiveWallMs,
+      },
+    };
+  }
   return {
     status: "unavailable",
     tokenId: read.top.tokenId,
@@ -136,8 +168,8 @@ export function assessBookTopFreshness(
     detail: `age_ms=${Math.round(ageMs)} bound_ms=${staleAfterMs}`,
     trigger: read.top.trigger,
     sourceTimestampMs: read.top.sourceTimestampMs,
-    receivedAtMonoMs: read.top.receivedAtMonoMs,
-    receivedAtWallMs: read.top.receivedAtWallMs,
+    receivedAtMonoMs: effectiveMonoMs,
+    receivedAtWallMs: effectiveWallMs,
     connectionEpoch: read.top.connectionEpoch,
   };
 }

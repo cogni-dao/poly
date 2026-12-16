@@ -30,6 +30,7 @@ import {
 	createMarketMakerFactsFeed,
 	createMarketMakerRiskReader,
 	evaluateCandidateObservation,
+	evaluateInitialBatchDispatch,
 	gameFromState,
 	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
@@ -2304,14 +2305,18 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		const [parsed] = parseGammaMarketGames([
 			{
 				conditionId: "0xabc",
+				question: "Florida Atlantic Owls vs. UCF Knights",
 				sportsMarketType: "totals",
 				outcomes: '["Over", "Under"]',
 				clobTokenIds: '["11", "12"]',
 				outcomePrices: '["0.515", "0.485"]',
 				volumeNum: 1234.5,
+				events: [{ id: "ev-1", title: "NCAA Basketball" }],
 			},
 		]);
 		expect(parsed).toMatchObject({
+			marketTitle: "Florida Atlantic Owls vs. UCF Knights",
+			eventTitle: "NCAA Basketball",
 			volumeUsd: 1234.5,
 			outcomePrices: [0.515, 0.485],
 			tokens: [
@@ -4947,5 +4952,146 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			lifecycle: "dropped",
 			reason: "soccer_period_missing_at_start",
 		});
+	});
+
+	it("keeps initialBatch.allowsDispatch unpoisoned across transient WS book blinks and bounded schedule drift inside firstEntryWindowMs", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const h = kickoffHarness({
+			startMs,
+			markets: [
+				{
+					conditionId: "0xinit-blink",
+					eventSlug: "atp-init-blink-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+				{
+					conditionId: "0xinit-fatal",
+					eventSlug: "atp-init-fatal-2026-12-15",
+					sportTag: "atp",
+					period: null,
+					ended: false,
+				},
+			],
+		});
+		await h.lane.setExecution(true);
+		await h.settle();
+		await h.pollEvery10sTo(startMs - 5_000);
+
+		// Enter live at kickoff: both sessions admitted with initialBatch fence open.
+		h.clock.ms = startMs;
+		required(h.candidates[0]).state.period = "S1";
+		required(h.candidates[1]).state.period = "S1";
+		h.callbacks.get("0xinit-blink")?.();
+		h.callbacks.get("0xinit-fatal")?.();
+		await h.settle();
+		expect(h.started).toEqual(["0xinit-blink", "0xinit-fatal"]);
+		expect(h.fences.get("0xinit-blink")?.()).toBe(true);
+		expect(h.fences.get("0xinit-fatal")?.()).toBe(true);
+
+		// Simulate transient WS book_one_sided blink (firing subscribe listener) + bounded -2m startedAt drift inside firstEntryWindowMs.
+		h.clock.ms = startMs + 3_000;
+		required(h.candidates[0]).state.startedAt = new Date(
+			startMs - 2 * 60_000,
+		).toISOString();
+		h.qualityByCondition.set("0xinit-blink", { [TOKEN_A]: "one_sided" });
+		h.bookCallbacks.get("0xinit-blink")?.();
+		expect(h.fences.get("0xinit-blink")?.()).toBe(false);
+
+		// Book recovers 2s later: fence re-opens instead of permanently latching false!
+		h.clock.ms = startMs + 5_000;
+		h.qualityByCondition.delete("0xinit-blink");
+		h.bookCallbacks.get("0xinit-blink")?.();
+		expect(h.fences.get("0xinit-blink")?.()).toBe(true);
+
+		// Structural failure (book_crossed via quality) on 0xinit-fatal closes its latch permanently even if two-sided recovers.
+		h.qualityByCondition.set("0xinit-fatal", { [TOKEN_A]: "crossed" });
+		h.bookCallbacks.get("0xinit-fatal")?.();
+		expect(h.fences.get("0xinit-fatal")?.()).toBe(false);
+		h.qualityByCondition.delete("0xinit-fatal");
+		h.bookCallbacks.get("0xinit-fatal")?.();
+		expect(h.fences.get("0xinit-fatal")?.()).toBe(false);
+
+		// Direct unit assertion on pure evaluateInitialBatchDispatch classifier.
+		const tokens = [
+			{ tokenId: "tok-a", outcome: "Yes" },
+			{ tokenId: "tok-b", outcome: "No" },
+		] as const;
+		const gameObservation = {
+			observedAtMs: startMs + 5_000,
+			market: {
+				conditionId: "0xp",
+				question: "P",
+				slug: "p",
+				eventId: "evt-p",
+				eventSlug: "atp-p-2026-12-15",
+				sportTag: "atp",
+				closed: false,
+				acceptingOrders: true,
+				tokens: [...tokens],
+				state: {
+					id: "g-p",
+					startedAt: new Date(startMs).toISOString(),
+					live: true,
+					ended: false,
+					period: "S1",
+					elapsed: null,
+				},
+			},
+		};
+		expect(
+			evaluateInitialBatchDispatch({
+				structuralValid: true,
+				runtimeActive: true,
+				windowOpen: true,
+				metadataStale: false,
+				conditionId: "0xp",
+				candidate: {
+					eventId: "evt-p",
+					eventSlug: "atp-p-2026-12-15",
+					soccer: false,
+					startMs,
+					tokens,
+				},
+				gameObservation,
+				previousReadMs: startMs,
+				previousSequence: null,
+				gameGapLimitMs: 120_000,
+				observedAtMs: startMs + 6_000,
+				factsFailure: { reason: "book_one_sided" },
+			}),
+		).toEqual({
+			allowed: false,
+			structuralValid: true,
+			reason: "book_one_sided",
+		});
+		expect(
+			evaluateInitialBatchDispatch({
+				structuralValid: true,
+				runtimeActive: true,
+				windowOpen: true,
+				metadataStale: false,
+				conditionId: "0xp",
+				candidate: {
+					eventId: "evt-p",
+					eventSlug: "atp-p-2026-12-15",
+					soccer: false,
+					startMs,
+					tokens,
+				},
+				gameObservation,
+				previousReadMs: startMs,
+				previousSequence: null,
+				gameGapLimitMs: 120_000,
+				observedAtMs: startMs + 6_000,
+				factsFailure: { reason: "book_crossed" },
+			}),
+		).toEqual({
+			allowed: false,
+			structuralValid: false,
+			reason: "book_crossed",
+		});
+		await h.lane.stop();
 	});
 });

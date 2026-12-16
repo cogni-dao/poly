@@ -21,7 +21,11 @@ import {
   withResearchReadTimeout,
 } from "@/features/wallet-analysis/server/fill-rollup-service";
 import { runMarketOutcomeTick } from "@/features/wallet-analysis/server/market-outcome-service";
-import { refreshMarketMetadata } from "@/features/wallet-analysis/server/poly-market-metadata-service";
+import {
+  createGammaMetadataRecorder,
+  refreshMarketMetadata,
+  upsertGammaMarketMetadata,
+} from "@/features/wallet-analysis/server/poly-market-metadata-service";
 
 function captureDb(
   rows: unknown[],
@@ -125,6 +129,53 @@ describe("market metadata refresh", () => {
     expect(query).not.toMatch(
       /poly_market_metadata\.raw[\s\S]*IS DISTINCT FROM ROW/
     );
+  });
+
+  it("upserts canonical Gamma titles into poly_market_metadata while skipping placeholders and duplicate writes", async () => {
+    const db = captureDb([{ scanned: 1, written: 1 }]);
+    const recorder = createGammaMetadataRecorder({
+      db: db as never,
+      logger: logger as never,
+    });
+
+    const first = await recorder.record([
+      {
+        conditionId: "0x94A9B90000000000000000000000000000000000000000000000000000000001",
+        marketTitle: "Florida Atlantic Owls vs. UCF Knights",
+        marketSlug: "cbb-fau-ucf-2026-12-15",
+        eventTitle: "NCAA CBB",
+        eventSlug: "cbb-fau-ucf-2026-12-15",
+        endDate: "2026-12-16T01:00:00Z",
+      },
+      {
+        conditionId: "0xFB29B90000000000000000000000000000000000000000000000000000000002",
+        marketTitle: "Market 0xfb29b9...",
+      },
+    ]);
+    expect(first).toEqual({ scanned: 1, written: 1 });
+    expect(db.captured).toHaveLength(1);
+    expect(db.captured[0]).toContain("INSERT INTO poly_market_metadata");
+    expect(db.captured[0]).toContain("IS DISTINCT FROM ROW");
+
+    const repeat = await recorder.record([
+      {
+        conditionId: "0x94a9b90000000000000000000000000000000000000000000000000000000001",
+        marketTitle: "Florida Atlantic Owls vs. UCF Knights",
+        marketSlug: "cbb-fau-ucf-2026-12-15",
+        eventTitle: "NCAA CBB",
+        eventSlug: "cbb-fau-ucf-2026-12-15",
+        endDate: "2026-12-16T01:00:00Z",
+      },
+    ]);
+    expect(repeat).toEqual({ scanned: 0, written: 0 });
+    expect(db.captured).toHaveLength(1);
+
+    const placeholderOnly = await upsertGammaMarketMetadata({
+      db: db as never,
+      logger: logger as never,
+      markets: [{ conditionId: "0xdead", marketTitle: "Polymarket" }],
+    });
+    expect(placeholderOnly).toEqual({ scanned: 0, written: 0 });
   });
 });
 

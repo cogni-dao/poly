@@ -65,6 +65,7 @@ export interface GammaSportsUniverse {
 const GammaGameMarketSchema = z
 	.object({
 		conditionId: z.string().min(1),
+		question: z.string().nullish(),
 		slug: z.string().nullish(),
 		sportsMarketType: z.string().nullish(),
 		/** JSON-encoded string arrays, index-aligned. */
@@ -87,6 +88,7 @@ const GammaGameMarketSchema = z
 				z
 					.object({
 						id: z.union([z.string(), z.number()]).transform(String),
+						title: z.string().nullish(),
 						slug: z.string().nullish(),
 						startTime: z.string().nullish(),
 						ended: z.boolean().nullish(),
@@ -105,12 +107,14 @@ export const GammaGameMarketsReplySchema = z.array(GammaGameMarketSchema);
 /** One moneyline market with the game state of its event. */
 export interface GammaMarketGame {
 	readonly conditionId: string;
+	readonly marketTitle?: string | null;
 	readonly marketSlug: string | null;
 	readonly sportsMarketType: string | null;
 	readonly acceptingOrders: boolean | null;
 	readonly closed: boolean | null;
 	readonly endDate: string | null;
 	readonly eventId: string | null;
+	readonly eventTitle?: string | null;
 	readonly eventSlug: string | null;
 	/** Outcome tokens in venue order; null when Gamma's arrays are missing or misaligned. */
 	readonly tokens: readonly { tokenId: string; outcome: string }[] | null;
@@ -186,12 +190,14 @@ export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 		const tokens = outcomeTokens(market.outcomes, market.clobTokenIds);
 		return {
 			conditionId: market.conditionId,
+			marketTitle: market.question?.trim() || null,
 			marketSlug: market.slug ?? null,
 			sportsMarketType: market.sportsMarketType ?? null,
 			acceptingOrders: market.acceptingOrders ?? null,
 			closed: market.closed ?? null,
 			endDate: market.endDate ?? null,
 			eventId: event?.id ?? null,
+			eventTitle: event?.title?.trim() || null,
 			eventSlug,
 			tokens,
 			volumeUsd: market.volumeNum ?? null,
