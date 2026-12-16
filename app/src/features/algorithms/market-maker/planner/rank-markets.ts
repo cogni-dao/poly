@@ -24,9 +24,10 @@
  *   - TWO_TIER_QUALITY_GATE — blocked minor/thin sports and negative-EV pairs
  *     (`nba:totals`, `cfb:spreads`, `nhl:spreads`) are never admitted; Tier-1
  *     proven pairs (`soccer:moneyline`, `soccer:spreads`, `nba:moneyline`,
- *     `nba:spreads`) require `>= $3k` liquidity, Tier-2 major-league pairs
- *     (`nhl`, `nfl`, `mlb`, `cbb`, `cfb`) require `>= $10k` liquidity, and
- *     unmeasured minor sports are excluded by default.
+ *     `nba:spreads`) require `>= $3k` liquidity, all other non-blocked
+ *     sport/pair combinations admit in Tier-2 fallback at `>= $10k`
+ *     liquidity, and pre-start arming (`admissionStage: "pre_start"`) gates
+ *     on resting liquidity/spread/odds without requiring pre-tip traded volume.
  *   - HYSTERESIS — a held market keeps its slot until it ends (the lane's
  *     final watch) or until it ranks below X + 5 (or leaves the universe) on
  *     3 consecutive re-ranks; a re-rank inside the band resets its count.
@@ -39,6 +40,9 @@
  *   https://poly.cognidao.org/knowledge/market-maker-entry-policy
  * @public
  */
+
+/** Candidate admission stage: `"live"` checks traded volume; `"pre_start"` gates on book/spread/odds only. */
+export type MarketAdmissionStage = "live" | "pre_start";
 
 export const MARKET_RANKER_VERSION = "market-ranker/v1";
 
@@ -117,8 +121,6 @@ export interface MarketRankerConfig {
 	readonly blockedMarketPairs: readonly string[];
 	/** Tier-1 proven `sport:marketType` pairs (lowercase) admitted at `minLiquidityUsd`. */
 	readonly coreAllowedMarketPairs: readonly string[];
-	/** Tier-2 major sports (lowercase) admitted (when not blocked) at `minMajorFallbackLiquidityUsd`. */
-	readonly majorFallbackSports: readonly string[];
 }
 
 /**
@@ -179,7 +181,6 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 		"nba:moneyline",
 		"nba:spreads",
 	]),
-	majorFallbackSports: Object.freeze(["nhl", "nfl", "mlb", "cbb", "cfb"]),
 });
 
 /** The hysteresis rule in words, for the rank decision line. */
@@ -227,6 +228,8 @@ export interface MarketRankRequest {
 	readonly paperSlots: number;
 	/** Markets the live slate quotes now. */
 	readonly held: readonly HeldMarket[];
+	/** Admission stage (`"pre_start"` skips pre-tip `minVolumeUsd`; defaults to `"live"`). */
+	readonly admissionStage?: MarketAdmissionStage;
 }
 
 export interface MarketRankResult {
@@ -381,7 +384,6 @@ interface AdmissionSets {
 	readonly blockedSports: ReadonlySet<string>;
 	readonly blockedPairs: ReadonlySet<string>;
 	readonly coreAllowed: ReadonlySet<string>;
-	readonly majorFallback: ReadonlySet<string>;
 }
 
 function buildAdmissionSets(config: MarketRankerConfig): AdmissionSets {
@@ -391,7 +393,6 @@ function buildAdmissionSets(config: MarketRankerConfig): AdmissionSets {
 		blockedSports: norm(config.blockedSports),
 		blockedPairs: norm(config.blockedMarketPairs),
 		coreAllowed: norm(config.coreAllowedMarketPairs),
-		majorFallback: norm(config.majorFallbackSports),
 	};
 }
 
@@ -424,8 +425,7 @@ function resolveAdmissionTier(
 	}
 
 	if (sets.coreAllowed.has(pair)) return "core";
-	if (sets.majorFallback.has(sport)) return "major_fallback";
-	return null;
+	return "major_fallback";
 }
 
 function passesBookAndClockGates(
@@ -433,6 +433,7 @@ function passesBookAndClockGates(
 	nowMs: number,
 	config: MarketRankerConfig,
 	requiredLiquidity: number,
+	admissionStage: MarketAdmissionStage,
 ): boolean {
 	if (
 		input.liquidityUsd === null ||
@@ -442,9 +443,10 @@ function passesBookAndClockGates(
 		return false;
 	}
 	if (
-		input.volumeUsd === null ||
-		!Number.isFinite(input.volumeUsd) ||
-		input.volumeUsd < config.minVolumeUsd
+		admissionStage === "live" &&
+		(input.volumeUsd === null ||
+			!Number.isFinite(input.volumeUsd) ||
+			input.volumeUsd < config.minVolumeUsd)
 	) {
 		return false;
 	}
@@ -487,6 +489,7 @@ function isAdmissibleWithSets(
 	nowMs: number,
 	config: MarketRankerConfig,
 	sets: AdmissionSets,
+	admissionStage: MarketAdmissionStage,
 ): boolean {
 	const tier = resolveAdmissionTier(input, sets);
 	if (tier === null) return false;
@@ -494,26 +497,33 @@ function isAdmissibleWithSets(
 		tier === "major_fallback"
 			? config.minMajorFallbackLiquidityUsd
 			: config.minLiquidityUsd;
-	return passesBookAndClockGates(input, nowMs, config, requiredLiquidity);
+	return passesBookAndClockGates(
+		input,
+		nowMs,
+		config,
+		requiredLiquidity,
+		admissionStage,
+	);
 }
 
 /**
  * Pure v1 non-held candidate admission gate: rejects blocked minor sports
- * (including Gamma soccer-tagged sub-leagues and multi-hyphen sport prefixes via
- * `eventSlug`), empirically negative-EV `sport:marketType` pairs, unmeasured
- * minor leagues, thin liquidity/volume, wide spreads (`> 4c` unrounded),
- * late-game elapsed clock (`> 75m`), and extreme tails (`mid < 0.20` or `> 0.80`).
+ * (including multi-hyphen sport prefixes via `eventSlug`), empirically
+ * negative-EV `sport:marketType` pairs, thin liquidity (or thin volume when
+ * `admissionStage === "live"`), wide spreads (`> 4c` unrounded), late-game
+ * elapsed clock (`> 75m`), and extreme tails (`mid < 0.20` or `> 0.80`).
  */
 export function isMarketAdmissibleForV1(
 	input: MarketRankInput,
 	nowMs: number,
 	config: MarketRankerConfig = MARKET_RANKER_CONFIG,
+	admissionStage: MarketAdmissionStage = "live",
 ): boolean {
 	const sets =
 		config === MARKET_RANKER_CONFIG
 			? DEFAULT_ADMISSION_SETS
 			: buildAdmissionSets(config);
-	return isAdmissibleWithSets(input, nowMs, config, sets);
+	return isAdmissibleWithSets(input, nowMs, config, sets, admissionStage);
 }
 
 /**
@@ -562,6 +572,7 @@ export function rankMarkets(
 		}
 	}
 
+	const admissionStage = request.admissionStage ?? "live";
 	// Preserve held markets unconditionally; filter non-held candidates by v1 gates
 	// before scoring so excluded markets never displace held markets in hysteresis.
 	const admissibleNonHeld = new Set<string>();
@@ -569,7 +580,9 @@ export function rankMarkets(
 	for (const market of unique.values()) {
 		if (heldById.has(market.conditionId)) {
 			pool.push(market);
-		} else if (isAdmissibleWithSets(market, request.nowMs, config, sets)) {
+		} else if (
+			isAdmissibleWithSets(market, request.nowMs, config, sets, admissionStage)
+		) {
 			admissibleNonHeld.add(market.conditionId);
 			pool.push(market);
 		}

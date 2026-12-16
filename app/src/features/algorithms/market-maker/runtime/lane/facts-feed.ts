@@ -40,13 +40,16 @@ import {
 	isMarketMakerEarlyLive,
 	MARKET_MAKER_BOOK_WINDOW_MS,
 	MARKET_MAKER_NOT_STARTED_PERIODS,
-	MARKET_MAKER_SOCCER_LIVE_PERIODS,
 	type MarketMakerBookFrame,
 	type MarketMakerBookTop,
+	type MarketMakerGameLifecyclePhase,
 	type MarketMakerGameState,
 	type MarketMakerTokenMetadata,
 } from "../../planner/plan";
-import type { MarketRankInput } from "../../planner/rank-markets";
+import type {
+	MarketAdmissionStage,
+	MarketRankInput,
+} from "../../planner/rank-markets";
 import type {
 	MarketMakerAssignment,
 	MarketMakerFactsFeed,
@@ -115,13 +118,23 @@ export interface MarketMakerGameMarket {
 	readonly negRisk?: boolean | null;
 	/** Outcome tokens the list reports; null when unreadable. */
 	readonly outcomeCount?: number | null;
+	/** Adapter-normalized lifecycle stage (`pre_start` | `live` | `terminal`). */
+	readonly lifecyclePhase?: MarketMakerGameLifecyclePhase;
+	/** True when this market requires an explicit live period (normalized by adapter). */
+	readonly requiresLivePeriod?: boolean;
+	/** True only on opening-live phases eligible for fresh session entry. */
+	readonly openingLive?: boolean;
 }
 
 /** Planner game state; `ended` is true only when the source says so. */
 export function gameFromState(
 	state: SportsEventState | null,
 	observedAtMs: number,
-	soccer?: boolean,
+	lifecycle?: {
+		readonly lifecyclePhase?: MarketMakerGameLifecyclePhase;
+		readonly requiresLivePeriod?: boolean;
+		readonly openingLive?: boolean;
+	},
 ): MarketMakerGameState | null {
 	if (state === null) return null;
 	const startedAtMs =
@@ -130,7 +143,15 @@ export function gameFromState(
 		startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : null,
 		ended: state.ended === true,
 		...(state.ended === false ? { endedConfirmed: true } : {}),
-		...(soccer === undefined ? {} : { soccer }),
+		...(lifecycle?.lifecyclePhase !== undefined
+			? { lifecyclePhase: lifecycle.lifecyclePhase }
+			: {}),
+		...(lifecycle?.requiresLivePeriod !== undefined
+			? { requiresLivePeriod: lifecycle.requiresLivePeriod }
+			: {}),
+		...(lifecycle?.openingLive !== undefined
+			? { openingLive: lifecycle.openingLive }
+			: {}),
 		period: state.period,
 		observedAtMs,
 	};
@@ -142,26 +163,24 @@ function isLiveNbaMarket(game: MarketMakerGameMarket, nowMs: number): boolean {
 	return isLiveMarket(game, nowMs);
 }
 
-function isSoccerSportTag(sportTag: string | null | undefined): boolean {
-	return sportTag?.trim().toLowerCase() === "soccer";
-}
-
 /**
  * Pure: a market still accepting orders whose game is live now (started,
- * or confirmed non-ended early LIVE/soccer live period, not ended), any sport.
+ * or confirmed non-ended early LIVE / normalized live phase, not ended), any sport.
  */
 function isLiveMarket(game: MarketMakerGameMarket, nowMs: number): boolean {
 	if (game.acceptingOrders !== true || game.closed === true) return false;
+	if (game.lifecyclePhase === "terminal") return false;
 	const startedAtMs = Date.parse(game.state?.startedAt ?? "");
 	const period = game.state?.period?.trim().toUpperCase() ?? null;
-	const soccer = isSoccerSportTag(game.sportTag);
 	const confirmedNotEnded = game.state?.ended === false;
 	return (
 		Number.isFinite(startedAtMs) &&
 		(startedAtMs <= nowMs ||
-			isMarketMakerEarlyLive(period, soccer, confirmedNotEnded)) &&
+			isMarketMakerEarlyLive(period, confirmedNotEnded, game.lifecyclePhase)) &&
 		!(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)) &&
-		game.state?.ended !== true
+		game.state?.ended !== true &&
+		(game.requiresLivePeriod !== true ||
+			(game.lifecyclePhase === "live" && confirmedNotEnded))
 	);
 }
 
@@ -240,17 +259,8 @@ export function listLiveNbaMoneylinesAndTotals(
 	);
 }
 
-/** The only soccer tick the canary quotes (a 0.001 tick league is out). */
-export const MARKET_MAKER_SOCCER_TICK = 0.01;
-
-/**
- * Soccer periods of live play. A soccer market is live only when Gamma names
- * one of these and says `ended: false`: some leagues carry no period and no
- * `ended` at all (Japan's third division, 2026-12-12), and a postponed game
- * reads `POST` after its start time. Gamma's soccer periods over
- * 2026-12-09..12 were 1H, 2H and VFT (final).
- */
-export { MARKET_MAKER_SOCCER_LIVE_PERIODS };
+/** The standard quote tick size eligible across market-maker feeds (0.001 tick markets excluded). */
+export const MARKET_MAKER_STANDARD_TICK = 0.01;
 
 /** Pure: a soccer "team wins" market: a moneyline that is not the draw. */
 function isSoccerTeamWin(game: MarketMakerGameMarket): boolean {
@@ -261,12 +271,10 @@ function isSoccerTeamWin(game: MarketMakerGameMarket): boolean {
 }
 
 /**
- * Pure (task.1791071078, story.5036 architect decision 2026-12-12): every live
+ * Pure (task.1791071078, legacy canary selector): every live
  * soccer "team wins" moneyline (never the draw) and each live game's
- * highest-volume spread line, any league, tick 0.01 only, only while Gamma
- * names a live period and `ended: false`, highest market
- * volume first, ties by condition id. Soccer markets are the ones the list
- * read under the soccer tag.
+ * highest-volume spread line, tick 0.01 only, with normalized live phase and
+ * `ended: false`, highest market volume first, ties by condition id.
  */
 export function listLiveSoccerTeamWinsAndSpreads(
 	games: readonly MarketMakerGameMarket[],
@@ -282,13 +290,11 @@ export function listLiveSoccerTeamWinsAndSpreads(
 				: 1;
 	const eligible = games.filter(
 		(game) =>
-			isSoccerSportTag(game.sportTag) &&
-			game.tickSize === MARKET_MAKER_SOCCER_TICK &&
+			game.sportTag?.trim().toLowerCase() === "soccer" &&
+			game.tickSize === MARKET_MAKER_STANDARD_TICK &&
 			game.eventSlug !== null &&
-			MARKET_MAKER_SOCCER_LIVE_PERIODS.has(
-				game.state?.period?.trim().toUpperCase() ?? "",
-			) &&
 			game.state?.ended === false &&
+			(game.requiresLivePeriod !== true || game.lifecyclePhase === "live") &&
 			isLiveMarket(game, nowMs),
 	);
 	const teamWins = eligible.filter(isSoccerTeamWin);
@@ -349,21 +355,22 @@ const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 /**
  * Pure (task.1791071081): the ranked universe. Every listed market is either
  * eligible or excluded with one reason, checked in this order: `duplicate`
- * (a condition listed twice keeps its soccer-tagged row), `closed`,
- * `not_accepting_orders`, `no_game_state`, `ended`, `pre_game` (start in the
- * future or a not-started period), `no_live_period` (soccer without a named
- * live period and `ended: false`), `tick_not_001`, `unsupported_shape` (not
- * exactly two outcome tokens), `soccer_draw` (the draw of a 3-way, any
- * moneyline whose slug ends in `-draw`, tagged soccer or not; story.5036
- * architect decision 2026-12-12), `no_book` (no two-sided top of
- * book), `secondary_line` (a spread or total line other than its event's
- * busiest). Neg-risk markets (one outcome of a multi-outcome event) are
- * eligible like binary ones. Output order is by condition id.
+ * (a condition listed twice keeps the period-gated/tagged row), `closed`,
+ * `not_accepting_orders`, `no_game_state`, `ended`, `pre_game` (live stage
+ * only: start in the future or a not-started period), `no_live_period` (live
+ * stage only: period-gated markets without normalized `live` + `ended: false`),
+ * `tick_not_001`, `unsupported_shape` (not exactly two outcome tokens),
+ * `soccer_draw` (the draw of a 3-way, any moneyline whose slug ends in
+ * `-draw`), `no_book` (no two-sided top of book), `secondary_line` (a spread
+ * or total line other than its event's busiest). Neg-risk markets are eligible
+ * like binary ones. Output order is by condition id.
  */
 export function buildMarketMakerUniverse(
 	games: readonly MarketMakerGameMarket[],
 	nowMs: number,
+	options?: { readonly admissionStage?: MarketAdmissionStage },
 ): MarketMakerUniverse {
+	const stage: MarketAdmissionStage = options?.admissionStage ?? "live";
 	const excluded: MarketMakerUniverseExcluded[] = [];
 	const exclude = (
 		game: MarketMakerGameMarket,
@@ -378,8 +385,10 @@ export function buildMarketMakerUniverse(
 	const ordered = [...games].sort(
 		(a, b) =>
 			compareIds(a.conditionId, b.conditionId) ||
-			Number(isSoccerSportTag(b.sportTag)) -
-				Number(isSoccerSportTag(a.sportTag)) ||
+			Number(b.requiresLivePeriod === true) -
+				Number(a.requiresLivePeriod === true) ||
+			Number((b.sportTag ?? null) !== null) -
+				Number((a.sportTag ?? null) !== null) ||
 			compareIds(JSON.stringify(a), JSON.stringify(b)),
 	);
 	const seen = new Set<string>();
@@ -392,29 +401,32 @@ export function buildMarketMakerUniverse(
 		seen.add(game.conditionId);
 		const period = game.state?.period?.trim().toUpperCase() ?? null;
 		const startedAtMs = Date.parse(game.state?.startedAt ?? "");
-		const soccer = isSoccerSportTag(game.sportTag);
 		if (game.closed === true) exclude(game, "closed");
 		else if (game.acceptingOrders !== true)
 			exclude(game, "not_accepting_orders");
 		else if (game.state === null || game.eventSlug === null)
 			exclude(game, "no_game_state");
-		else if (game.state.ended === true) exclude(game, "ended");
+		else if (game.state.ended === true || game.lifecyclePhase === "terminal")
+			exclude(game, "ended");
 		else if (
-			!Number.isFinite(startedAtMs) ||
-			(startedAtMs > nowMs &&
-				!isMarketMakerEarlyLive(period, soccer, game.state.ended === false)) ||
-			(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period))
+			stage === "live" &&
+			(!Number.isFinite(startedAtMs) ||
+				(startedAtMs > nowMs &&
+					!isMarketMakerEarlyLive(
+						period,
+						game.state.ended === false,
+						game.lifecyclePhase,
+					)) ||
+				(period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period)))
 		)
 			exclude(game, "pre_game");
 		else if (
-			soccer &&
-			!(
-				MARKET_MAKER_SOCCER_LIVE_PERIODS.has(period ?? "") &&
-				game.state.ended === false
-			)
+			stage === "live" &&
+			game.requiresLivePeriod === true &&
+			(game.lifecyclePhase !== "live" || game.state.ended !== false)
 		)
 			exclude(game, "no_live_period");
-		else if (game.tickSize !== MARKET_MAKER_SOCCER_TICK)
+		else if (game.tickSize !== MARKET_MAKER_STANDARD_TICK)
 			exclude(game, "tick_not_001");
 		else if (game.outcomeCount !== 2) exclude(game, "unsupported_shape");
 		else if (
@@ -665,17 +677,35 @@ export function createMarketMakerFactsFeed(
 			const observedAtMs = deps.wallNow();
 			const market = read !== null && "conditionId" in read ? read : null;
 			const state = market ? market.state : (read as SportsEventState | null);
-			const soccer =
-				isSoccerSportTag(market?.sportTag) || assignment.soccer === true;
+			const requiresLivePeriod =
+				market?.requiresLivePeriod ?? assignment.requiresLivePeriod;
+			const lifecycle =
+				market?.lifecyclePhase !== undefined ||
+				requiresLivePeriod !== undefined ||
+				market?.openingLive !== undefined
+					? {
+							...(market?.lifecyclePhase !== undefined
+								? { lifecyclePhase: market.lifecyclePhase }
+								: {}),
+							...(requiresLivePeriod !== undefined
+								? { requiresLivePeriod }
+								: {}),
+							...(market?.openingLive !== undefined
+								? { openingLive: market.openingLive }
+								: {}),
+						}
+					: undefined;
 			observation = { market, observedAtMs, sequence };
-			game = gameFromState(state, observedAtMs, soccer);
+			game = gameFromState(state, observedAtMs, lifecycle);
 			const signature = JSON.stringify(
 				game && {
 					s: game.startedAtMs,
 					e: game.ended,
 					ec: game.endedConfirmed ?? false,
 					p: game.period,
-					soc: game.soccer ?? null,
+					lp: game.lifecyclePhase ?? null,
+					rlp: game.requiresLivePeriod ?? null,
+					ol: game.openingLive ?? null,
 				},
 			);
 			if (signature !== gameSignature) {

@@ -9,7 +9,10 @@ import type {
 	OrderTradeFills,
 	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
-import { MAKER_HEARTBEAT_INTERVAL_MS } from "@cogni/poly-node-contracts";
+import {
+	MAKER_HEARTBEAT_INTERVAL_MS,
+	MAKER_OBSERVATION_TTL_MS,
+} from "@cogni/poly-node-contracts";
 import {
 	type LedgerMode,
 	type OrderLedger,
@@ -84,6 +87,12 @@ function canonicalPolicyKey(value: unknown): string {
 
 const ORPHAN_SWEEP_INTERVAL_MS = 60_000;
 const BOOT_BACKOFF_MAX_MS = 60_000;
+/**
+ * Maximum stale control-read window during which an already-running,
+ * already-admitted session stays alive across transient DB blips while new
+ * order dispatches stay strictly gated by the 5s `createMakerControlFence` TTL.
+ */
+export const MAKER_CONTROL_STALE_TEARDOWN_MS = MAKER_OBSERVATION_TTL_MS;
 
 /** Leader-only control loop; default disabled, all admission and observation decisions fail closed. */
 export function startMakerControlRuntime(deps: {
@@ -567,6 +576,8 @@ export function startMakerControlRuntime(deps: {
 	let reading = false;
 	let orphanSweeping = false;
 	let lastOrphanSweepAt = Number.NEGATIVE_INFINITY;
+	let lastFreshReadAtMs: number | null = null;
+	const graceWarnLogged = new Set<string>();
 	let closed = false;
 	const active = () => !closed && deps.current();
 
@@ -589,20 +600,48 @@ export function startMakerControlRuntime(deps: {
 			const observerPolicyChanged =
 				existingObserver !== undefined &&
 				desiredKey !== existingObserver.policyKey;
+			const running = stops.get(account);
+			const revisionChanged =
+				running !== undefined && row !== undefined && running.revision !== rev;
 			const permitted =
 				active() &&
 				row?.desiredEnabled &&
 				rev !== undefined &&
 				rev === row.revision &&
 				fence.allows(account, rev);
-			if (!permitted && admitted.has(account)) {
+			const nowMs = performance.now();
+			const gracePermitted =
+				!permitted &&
+				active() &&
+				running !== undefined &&
+				Boolean(row?.desiredEnabled) &&
+				rev !== undefined &&
+				row !== undefined &&
+				rev === row.revision &&
+				running.revision === rev &&
+				admitted.get(account) === rev &&
+				!observerPolicyChanged &&
+				lastFreshReadAtMs !== null &&
+				nowMs - lastFreshReadAtMs <= MAKER_CONTROL_STALE_TEARDOWN_MS;
+			if (!permitted && !gracePermitted && admitted.has(account)) {
 				admitted.delete(account);
 				started.delete(account);
 			}
-			const enabled = permitted && admitted.get(account) === rev;
-			const running = stops.get(account);
-			const revisionChanged =
-				running !== undefined && row !== undefined && running.revision !== rev;
+			if (gracePermitted && !graceWarnLogged.has(account)) {
+				graceWarnLogged.add(account);
+				deps.emit(
+					{
+						event: EVENT_NAMES.POLY_MAKER_CONTROL,
+						billing_account_id: account,
+						revision: rev,
+						phase: "control_read_grace",
+						stale_ms: Math.round(nowMs - (lastFreshReadAtMs ?? nowMs)),
+					},
+					"maker control read stale within active session grace",
+				);
+			}
+			const enabled =
+				(permitted || gracePermitted) && admitted.get(account) === rev;
 			if (
 				(!enabled || revisionChanged || observerPolicyChanged) &&
 				running &&
@@ -863,6 +902,8 @@ export function startMakerControlRuntime(deps: {
 					performance.now() - readStarted > MAKER_CONTROL_READ_TIMEOUT_MS
 				)
 					return;
+				lastFreshReadAtMs = readStarted;
+				graceWarnLogged.clear();
 				controlsByAccount.clear();
 				fence.clear();
 				for (const row of rows) {

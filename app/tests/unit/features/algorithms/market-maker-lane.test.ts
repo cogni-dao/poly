@@ -14,7 +14,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { MarketMakerPlannerConfigSchema } from "@cogni/poly-node-contracts";
 import { describe, expect, it } from "vitest";
-import { parseGammaMarketGames } from "@/adapters/server/market-data/gamma-live-game";
+import {
+	classifyGammaMarketLifecycle,
+	parseGammaMarketGames,
+} from "@/adapters/server/market-data/gamma-live-game";
 import {
 	bookUpdateFromRead,
 	createClockSkewMeter,
@@ -188,6 +191,29 @@ const decideInput = {
 function required<T>(value: T | null | undefined): T {
 	if (value == null) throw new Error("fixture is missing a required value");
 	return value;
+}
+
+function withNormalizedLifecycle<T extends MarketMakerGameMarket>(
+	market: T,
+	nowMs?: number | null,
+): T {
+	const requiresLivePeriod =
+		market.requiresLivePeriod ??
+		market.sportTag?.trim().toLowerCase() === "soccer";
+	const lifecycle = classifyGammaMarketLifecycle({
+		closed: market.closed,
+		ended: market.state?.ended,
+		period: market.state?.period,
+		startedAt: market.state?.startedAt,
+		requiresLivePeriod,
+		nowMs,
+	});
+	return {
+		...market,
+		lifecyclePhase: lifecycle.lifecyclePhase,
+		requiresLivePeriod: lifecycle.requiresLivePeriod,
+		openingLive: lifecycle.openingLive,
+	};
 }
 
 describe("market-maker facts feed", () => {
@@ -703,9 +729,10 @@ describe("market-maker lane", () => {
 				maxMarkets: 2,
 				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 2 },
 			},
-			listGameMarkets: async () => candidates,
+			listGameMarkets: async () =>
+				candidates.map((c) => withNormalizedLifecycle(c, nowMs)),
 			listUniverse: async () => ({
-				markets: candidates,
+				markets: candidates.map((c) => withNormalizedLifecycle(c, nowMs)),
 				truncatedByType: {},
 				pageCapRows: 2500,
 			}),
@@ -729,7 +756,10 @@ describe("market-maker lane", () => {
 							metadata: { ...RULES, observedAtMs: nowMs },
 						})),
 					}),
-					gameObservation: () => ({ market, observedAtMs: nowMs }),
+					gameObservation: () => ({
+						market: withNormalizedLifecycle(market, nowMs),
+						observedAtMs: nowMs,
+					}),
 					subscribe: (callback) => {
 						callbacks.set(assignment.conditionId, () => callback(nowMs));
 						return () => callbacks.delete(assignment.conditionId);
@@ -888,9 +918,9 @@ describe("market-maker lane", () => {
 				maxMarkets: 1,
 				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 1 },
 			},
-			listGameMarkets: async () => [candidate],
+			listGameMarkets: async () => [withNormalizedLifecycle(candidate, nowMs)],
 			listUniverse: async () => ({
-				markets: [candidate],
+				markets: [withNormalizedLifecycle(candidate, nowMs)],
 				truncatedByType: {},
 				pageCapRows: 2500,
 			}),
@@ -908,7 +938,7 @@ describe("market-maker lane", () => {
 						}
 						return Promise.resolve(RULES);
 					},
-					readGame: async () => candidate,
+					readGame: async () => withNormalizedLifecycle(candidate, nowMs),
 					wallNow: () => nowMs,
 					logger: silent,
 					...noTimers,
@@ -1168,7 +1198,8 @@ describe("market-maker slate (task.1791071066)", () => {
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
 			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
-			listGameMarkets: async () => candidates,
+			listGameMarkets: async () =>
+				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
 				if (opts.listFails?.value) throw new TypeError("gamma down");
 				return {
@@ -1177,11 +1208,13 @@ describe("market-maker slate (task.1791071066)", () => {
 					},
 					markets: scenario.empty
 						? []
-						: candidates.filter(
-								(market) =>
-									scenario.visibleIds === null ||
-									scenario.visibleIds.has(market.conditionId),
-							),
+						: candidates
+								.filter(
+									(market) =>
+										scenario.visibleIds === null ||
+										scenario.visibleIds.has(market.conditionId),
+								)
+								.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 					truncatedByType: scenario.truncated ? { moneyline: 2500 } : {},
 					pageCapRows: 2500,
 				};
@@ -1227,7 +1260,12 @@ describe("market-maker slate (task.1791071066)", () => {
 						},
 					}),
 					gameObservation: () => ({
-						market: scenario.nullGame ? null : market,
+						market: scenario.nullGame
+							? null
+							: withNormalizedLifecycle(
+									market,
+									scenario.observationAt ?? nowRef.ms,
+								),
 						observedAtMs: scenario.observationAt ?? nowRef.ms,
 					}),
 					subscribe: (callback) => {
@@ -2252,15 +2290,19 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		} = {},
 	): MarketMakerGameMarket {
 		const event = options.eventSlug ?? marketSlug.replace(/-[a-z0-9]+$/, "");
-		return {
-			...market(conditionId, event, sportsMarketType, volumeUsd, {
-				startedAt: options.startedAt ?? "2026-12-13T01:00:00Z",
-				period: options.period ?? "2H",
-			}),
-			marketSlug,
-			tickSize: options.tickSize ?? 0.01,
-			sportTag: "soccer",
-		};
+		return withNormalizedLifecycle(
+			{
+				...market(conditionId, event, sportsMarketType, volumeUsd, {
+					startedAt: options.startedAt ?? "2026-12-13T01:00:00Z",
+					period: options.period ?? "2H",
+				}),
+				marketSlug,
+				tickSize: options.tickSize ?? 0.01,
+				sportTag: "soccer",
+				requiresLivePeriod: true,
+			},
+			NOW_CANARY,
+		);
 	}
 
 	it("lists live soccer team-wins and each game's busiest spread by volume, never the draw, a 0.001 tick, a postponed game or pre-game", () => {
@@ -2591,11 +2633,13 @@ function allSportsHarness(opts: {
 					: {}),
 			},
 		},
-		listGameMarkets: async () => candidates,
+		listGameMarkets: async () =>
+			candidates.map((c) => withNormalizedLifecycle(c, clock.ms)),
 		listUniverse: async () => ({
-			markets: opts.visibleIds
+			markets: (opts.visibleIds
 				? candidates.filter((c) => opts.visibleIds?.has(c.conditionId))
-				: candidates,
+				: candidates
+			).map((c) => withNormalizedLifecycle(c, clock.ms)),
 			truncatedByType: {},
 			pageCapRows: 2500,
 		}),
@@ -2617,7 +2661,10 @@ function allSportsHarness(opts: {
 						metadata: { ...RULES, observedAtMs: clock.ms },
 					})),
 				}),
-				gameObservation: () => ({ market, observedAtMs: clock.ms }),
+				gameObservation: () => ({
+					market: withNormalizedLifecycle(market, clock.ms),
+					observedAtMs: clock.ms,
+				}),
 				subscribe: (callback) => {
 					bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
 					return () => bookCallbacks.delete(assignment.conditionId);
@@ -2797,7 +2844,7 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			expect.objectContaining({
 				phase: "entry_readiness_lost",
 				condition_id: "0xsoc-dead-null",
-				reason: "soccer_period_missing_at_start",
+				reason: "live_period_missing_at_start",
 			}),
 		]);
 
@@ -2978,7 +3025,10 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		const qualityByCondition = new Map<string, Record<string, string | null>>();
 		const callbacks = new Map<string, () => void>();
 		const bookCallbacks = new Map<string, () => void>();
-		const started: Array<{ id: string; soccer: boolean | undefined }> = [];
+		const started: Array<{
+			id: string;
+			requiresLivePeriod: boolean | undefined;
+		}> = [];
 		const fences = new Map<string, () => boolean>();
 		const lines: Array<Record<string, unknown>> = [];
 		const capture = {
@@ -3129,7 +3179,10 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 				};
 			},
 			startJob: (assignment, _facts, initialBatch) => {
-				started.push({ id: assignment.conditionId, soccer: assignment.soccer });
+				started.push({
+					id: assignment.conditionId,
+					requiresLivePeriod: assignment.requiresLivePeriod,
+				});
 				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
 				return { state: () => "resting", stop: async () => {} };
 			},
@@ -3389,7 +3442,7 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		await lane.stop();
 	});
 
-	it("propagates assignment.soccer and endedConfirmed through createMarketMakerFactsFeed when readGame returns sportTag=null (bug.5144)", async () => {
+	it("propagates assignment.requiresLivePeriod and endedConfirmed through createMarketMakerFactsFeed when readGame returns sportTag=null (bug.5144, bug.5163)", async () => {
 		const startMs = NOW + 10 * 60_000;
 		const books = bookSource();
 		const soccerAssignment = marketMakerAssignment(
@@ -3421,6 +3474,8 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 				volumeUsd: 50_000,
 				tickSize: 0.01,
 				sportTag: null,
+				lifecyclePhase: "live",
+				openingLive: true,
 				outcomePrices: [0.45, 0.55],
 				bestBid: 0.45,
 				bestAsk: 0.46,
@@ -3449,7 +3504,9 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			period: "1H",
 			ended: false,
 			endedConfirmed: true,
-			soccer: true,
+			lifecyclePhase: "live",
+			requiresLivePeriod: true,
+			openingLive: true,
 		});
 		const decider = createMarketMakerDecider({
 			assignment: soccerAssignment,
@@ -4009,7 +4066,7 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 		}
 		expect(h.started).toEqual(["0xsoc-ended-null"]);
 
-		// 0xsoc-over-30m survives exactly up to +30m, then drops at +30m+1s with soccer_period_missing_at_start.
+		// 0xsoc-over-30m survives exactly up to +30m, then drops at +30m+1s with live_period_missing_at_start.
 		await pollEvery10sTo(h, startMs + 30 * 60_000, ["0xsoc-over-30m"]);
 		expect(
 			h.lines.filter(
@@ -4031,7 +4088,7 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 			expect.objectContaining({
 				phase: "entry_readiness_lost",
 				condition_id: "0xsoc-over-30m",
-				reason: "soccer_period_missing_at_start",
+				reason: "live_period_missing_at_start",
 			}),
 		]);
 		expect(h.observed()).not.toContain("0xsoc-over-30m");
@@ -4132,9 +4189,10 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 				maxMarkets: 2,
 				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 2 },
 			},
-			listGameMarkets: async () => candidates,
+			listGameMarkets: async () =>
+				candidates.map((c) => withNormalizedLifecycle(c, clock.ms)),
 			listUniverse: async () => ({
-				markets: candidates,
+				markets: candidates.map((c) => withNormalizedLifecycle(c, clock.ms)),
 				truncatedByType: {},
 				pageCapRows: 2500,
 			}),
@@ -4156,7 +4214,10 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 							metadata: { ...RULES, observedAtMs: clock.ms },
 						})),
 					}),
-					gameObservation: () => ({ market, observedAtMs: clock.ms }),
+					gameObservation: () => ({
+						market: withNormalizedLifecycle(market, clock.ms),
+						observedAtMs: clock.ms,
+					}),
 					subscribe: (callback) => {
 						bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
 						return () => bookCallbacks.delete(assignment.conditionId);
@@ -4239,6 +4300,45 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 		await settle();
 		expect(started).toEqual([]);
 		await lane.stop();
+	});
+
+	it("arms high-liquidity low-volume pre-start CBB game in prepare() while preserving the hard start-of-game entry gate (bug.5163)", async () => {
+		const futureStart = BASE_NOW + 10_000;
+		const midGameStart = BASE_NOW - 10 * 60_000;
+		const h = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xcbb-pre-lowvol",
+					eventSlug: "cbb-pre-2026-12-16",
+					sportTag: "cbb",
+					startMs: futureStart,
+					period: "NS",
+					ended: null,
+					volumeUsd: 55,
+				},
+				{
+					conditionId: "0xcbb-already-live",
+					eventSlug: "cbb-midgame-2026-12-16",
+					sportTag: "cbb",
+					startMs: midGameStart,
+					period: "1H",
+					ended: false,
+					volumeUsd: 80_000,
+				},
+			],
+		});
+		await h.prepare();
+		// High-liquidity ($15k), $55 pre-tip volume arms; already-live midgame market never arms or enters.
+		expect(h.observed()).toEqual(["0xcbb-pre-lowvol"]);
+		expect(h.started).toEqual([]);
+
+		// Tip-off flips NS -> 1H (ended=false): enters cleanly!
+		h.advanceTo(futureStart);
+		required(h.candidates[0]).state.period = "1H";
+		required(h.candidates[0]).state.ended = false;
+		await h.poll("0xcbb-pre-lowvol");
+		expect(h.started).toEqual(["0xcbb-pre-lowvol"]);
+		await h.lane.stop();
 	});
 });
 
@@ -4937,7 +5037,7 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 		const baseCandidate = {
 			eventId: "evt-sm",
 			eventSlug: "epl-a-b-2026-12-15",
-			soccer: true,
+			requiresLivePeriod: true,
 			startMs,
 			ready: false,
 			tokens,
@@ -4946,25 +5046,27 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			startedAt?: string;
 			period?: string | null;
 			ended?: boolean | null;
-		}): MarketMakerGameMarket => ({
-			conditionId: "0xsm",
-			question: "A vs B",
-			slug: "a-b",
-			eventId: "evt-sm",
-			eventSlug: "epl-a-b-2026-12-15",
-			sportTag: "soccer",
-			closed: false,
-			acceptingOrders: true,
-			tokens: [...tokens],
-			state: {
-				id: "g-sm",
-				startedAt: overrides?.startedAt ?? new Date(startMs).toISOString(),
-				live: false,
-				ended: overrides?.ended === undefined ? false : overrides.ended,
-				period: overrides?.period === undefined ? "NS" : overrides.period,
-				elapsed: null,
-			},
-		});
+		}): MarketMakerGameMarket =>
+			withNormalizedLifecycle({
+				conditionId: "0xsm",
+				question: "A vs B",
+				slug: "a-b",
+				eventId: "evt-sm",
+				eventSlug: "epl-a-b-2026-12-15",
+				sportTag: "soccer",
+				requiresLivePeriod: true,
+				closed: false,
+				acceptingOrders: true,
+				tokens: [...tokens],
+				state: {
+					id: "g-sm",
+					startedAt: overrides?.startedAt ?? new Date(startMs).toISOString(),
+					live: false,
+					ended: overrides?.ended === undefined ? false : overrides.ended,
+					period: overrides?.period === undefined ? "NS" : overrides.period,
+					elapsed: null,
+				},
+			});
 
 		// 1. Pre-start healthy unarmed -> armWitness=true; already-armed pre-start -> armWitness=false; unarmed one-sided -> dropped.
 		expect(
@@ -5129,7 +5231,7 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			}),
 		).toEqual({
 			lifecycle: "dropped",
-			reason: "soccer_period_missing_at_start",
+			reason: "live_period_missing_at_start",
 		});
 	});
 
@@ -5229,7 +5331,7 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 				candidate: {
 					eventId: "evt-p",
 					eventSlug: "atp-p-2026-12-15",
-					soccer: false,
+					requiresLivePeriod: false,
 					startMs,
 					tokens,
 				},
@@ -5255,7 +5357,7 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 				candidate: {
 					eventId: "evt-p",
 					eventSlug: "atp-p-2026-12-15",
-					soccer: false,
+					requiresLivePeriod: false,
 					startMs,
 					tokens,
 				},
@@ -5329,7 +5431,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		const candidate = {
 			eventId: "evt-nba",
 			eventSlug: "nba-den-por-2026-12-15",
-			soccer: false,
+			requiresLivePeriod: false,
 			startMs,
 			ready: false,
 			tokens,
@@ -5774,7 +5876,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			candidate: {
 				eventId: "evt-ns-late",
 				eventSlug: "cbb-a-b-2026-12-16",
-				soccer: false,
+				requiresLivePeriod: false,
 				startMs,
 				ready: false,
 				tokens: [...TOKENS],
@@ -5813,17 +5915,18 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			candidate: {
 				eventId: "evt-soc-over30",
 				eventSlug: "efl-a-b-2026-12-16",
-				soccer: true,
+				requiresLivePeriod: true,
 				startMs,
 				ready: true,
 				tokens: [...TOKENS],
 			},
-			market: {
+			market: withNormalizedLifecycle({
 				conditionId: "0xsoc-over30-null",
 				eventId: "evt-soc-over30",
 				eventSlug: "efl-a-b-2026-12-16",
 				marketSlug: "efl-a-b-ml",
 				sportsMarketType: "moneyline",
+				requiresLivePeriod: true,
 				acceptingOrders: true,
 				closed: false,
 				tokens: [...TOKENS],
@@ -5836,7 +5939,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 					finishedAt: null,
 					sport: "soccer",
 				},
-			},
+			}),
 			observedAtMs: startMs + 30 * 60_000 + 1_000,
 			previousReadMs: startMs + 30 * 60_000,
 			gameGapLimitMs: 20_000,
@@ -5844,7 +5947,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		});
 		expect(soccerStaleOver30m).toEqual({
 			lifecycle: "dropped",
-			reason: "soccer_period_missing_at_start",
+			reason: "live_period_missing_at_start",
 		});
 
 		const clock = { ms: BASE_NOW };
@@ -5935,11 +6038,12 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 				maxMarkets: 2,
 			},
 			listUniverse: async () => ({
-				markets,
+				markets: markets.map((m) => withNormalizedLifecycle(m, clock.ms)),
 				truncatedByType: {},
 				pageCapRows: 2_500,
 			}),
-			listGameMarkets: async () => markets,
+			listGameMarkets: async () =>
+				markets.map((m) => withNormalizedLifecycle(m, clock.ms)),
 			readConditionTokens: async () => [...TOKENS],
 			createFeed: (assignment) => ({
 				current: () => ({
@@ -5963,10 +6067,13 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 					})),
 					game: null,
 				}),
-				gameObservation: () => ({
-					market: byId.get(assignment.conditionId) ?? null,
-					observedAtMs: clock.ms,
-				}),
+				gameObservation: () => {
+					const found = byId.get(assignment.conditionId);
+					return {
+						market: found ? withNormalizedLifecycle(found, clock.ms) : null,
+						observedAtMs: clock.ms,
+					};
+				},
 				subscribeGame: (fn) => {
 					listeners.set(assignment.conditionId, fn);
 					return () => listeners.delete(assignment.conditionId);
@@ -6034,5 +6141,44 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		await settle();
 		expect(started).toEqual(["0xsoc-real-gamma"]);
 		await lane.stop();
+	});
+
+	it("arms high-liquidity low-volume pre-start CBB game in prepare() while preserving the hard start-of-game entry gate (bug.5163)", async () => {
+		const futureStart = BASE_NOW + 10_000;
+		const midGameStart = BASE_NOW - 10 * 60_000;
+		const h = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xcbb-pre-lowvol",
+					eventSlug: "cbb-pre-2026-12-16",
+					sportTag: "cbb",
+					startMs: futureStart,
+					period: "NS",
+					ended: null,
+					volumeUsd: 55,
+				},
+				{
+					conditionId: "0xcbb-already-live",
+					eventSlug: "cbb-midgame-2026-12-16",
+					sportTag: "cbb",
+					startMs: midGameStart,
+					period: "1H",
+					ended: false,
+					volumeUsd: 80_000,
+				},
+			],
+		});
+		await h.prepare();
+		// High-liquidity ($15k), $55 pre-tip volume arms; already-live midgame market never arms or enters.
+		expect(h.observed()).toEqual(["0xcbb-pre-lowvol"]);
+		expect(h.started).toEqual([]);
+
+		// Tip-off flips NS -> 1H (ended=false): enters cleanly!
+		h.advanceTo(futureStart);
+		required(h.candidates[0]).state.period = "1H";
+		required(h.candidates[0]).state.ended = false;
+		await h.poll("0xcbb-pre-lowvol");
+		expect(h.started).toEqual(["0xcbb-pre-lowvol"]);
+		await h.lane.stop();
 	});
 });

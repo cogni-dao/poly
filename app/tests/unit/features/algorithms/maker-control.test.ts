@@ -2905,6 +2905,227 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 	});
 });
 
+describe("active-session control-read liveness grace (bug.5164)", () => {
+	const baseRow = (over: Record<string, unknown> = {}) => ({
+		billingAccountId: "acct",
+		environment: "production",
+		algorithmId: "poly.market-maker.two-sided",
+		desiredEnabled: true,
+		revision: 1,
+		config: VALID_POLICY,
+		riskStart: new Date(0),
+		updatedAt: new Date(0),
+		...over,
+	});
+
+	it("keeps running active sessions alive across <30s read_failed outages while failing capture/place closed at 5s and logging throttled grace", async () => {
+		vi.useFakeTimers();
+		const { MAKER_CONTROL_STALE_TEARDOWN_MS, startMakerControlRuntime } =
+			await import("@/features/algorithms/market-maker/runtime");
+		expect(MAKER_CONTROL_STALE_TEARDOWN_MS).toBe(MAKER_OBSERVATION_TTL_MS);
+
+		let failMode: "none" | "reject" = "none";
+		const listMakerControls = vi.fn(async () => {
+			if (failMode === "reject") {
+				throw Object.assign(new Error("timeout"), { code: "57014" });
+			}
+			return [baseRow()];
+		});
+		const emit = vi.fn();
+		const sessionStop = vi.fn(async () => {});
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha-grace",
+			current: () => true,
+			emit,
+			store: { listMakerControls, setObservation: vi.fn() },
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () =>
+				({
+					placeIntent: vi.fn(),
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		runtime.setBoot(async () => sessionStop);
+
+		try {
+			await vi.advanceTimersByTimeAsync(1_100);
+			expect(sessionStop).not.toHaveBeenCalled();
+			const cap1 = runtime.capture("acct");
+			expect(cap1?.()).toBe(true);
+
+			// Outage 1: read_failed for 12s (>5s dispatch fence, <30s active-session teardown).
+			failMode = "reject";
+			await vi.advanceTimersByTimeAsync(12_000);
+			expect(sessionStop).not.toHaveBeenCalled();
+			expect(runtime.capture("acct")).toBeNull();
+			expect(cap1?.()).toBe(false);
+
+			const placeFenceDecisions: boolean[] = [];
+			await runtime.place(
+				"acct",
+				{
+					placeIntent: async (_intent, fence) => {
+						placeFenceDecisions.push(fence?.() ?? true);
+						return { orderId: "o1" } as never;
+					},
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				},
+				{} as never,
+			);
+			expect(placeFenceDecisions).toEqual([false]);
+
+			const graceLogsOutage1 = emit.mock.calls.filter(
+				([f]) => f.phase === "control_read_grace",
+			);
+			expect(graceLogsOutage1).toHaveLength(1);
+
+			// Recovery resets grace throttle without ever stopping the session; second outage logs once again.
+			failMode = "none";
+			await vi.advanceTimersByTimeAsync(1_200);
+			expect(sessionStop).not.toHaveBeenCalled();
+			expect(runtime.capture("acct")?.()).toBe(true);
+
+			failMode = "reject";
+			await vi.advanceTimersByTimeAsync(7_000);
+			expect(sessionStop).not.toHaveBeenCalled();
+			const graceLogsOutage2 = emit.mock.calls.filter(
+				([f]) => f.phase === "control_read_grace",
+			);
+			expect(graceLogsOutage2).toHaveLength(2);
+
+			// Crossing >30s without a fresh read tears down immediately.
+			await vi.advanceTimersByTimeAsync(25_000);
+			expect(sessionStop).toHaveBeenCalledTimes(1);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("never lets >2.5s discarded reads extend the 30s grace window and tears down at 0ms on disable/revision/policy/leader-loss/missing-row", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+
+		let leader = true;
+		let mode: "ok" | "slow" | "off" | "rev2" | "policy" | "empty" = "ok";
+		const listMakerControls = vi.fn(async () => {
+			if (mode === "slow") {
+				await new Promise((r) => setTimeout(r, 2_600));
+				return [baseRow()];
+			}
+			if (mode === "off")
+				return [baseRow({ desiredEnabled: false, revision: 2 })];
+			if (mode === "rev2") return [baseRow({ revision: 2 })];
+			if (mode === "policy") {
+				return [
+					baseRow({
+						revision: 2,
+						config: { ...VALID_POLICY, maxMarkets: 2 },
+					}),
+				];
+			}
+			if (mode === "empty") return [];
+			return [baseRow()];
+		});
+		const stops1: ReturnType<typeof vi.fn>[] = [];
+		const makeRuntime = () => {
+			const stopFn = vi.fn(async () => {});
+			stops1.push(stopFn);
+			const rt = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 1,
+				buildSha: "sha-teardown",
+				current: () => leader,
+				emit: vi.fn(),
+				store: { listMakerControls, setObservation: vi.fn() },
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+			rt.setBoot(async () => stopFn);
+			return { rt, stopFn };
+		};
+
+		try {
+			// Case A: slow (>2.5s) discarded reads cannot extend grace past 30s.
+			const a = makeRuntime();
+			await vi.advanceTimersByTimeAsync(1_100);
+			mode = "slow";
+			await vi.advanceTimersByTimeAsync(25_000);
+			expect(a.stopFn).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(6_000);
+			expect(a.stopFn).toHaveBeenCalledTimes(1);
+			await a.rt.stop();
+
+			// Case B: immediate 0ms teardown on Off, revision bump, policy change, missing row, and leader loss.
+			for (const trigger of [
+				"off",
+				"rev2",
+				"policy",
+				"empty",
+				"leader",
+			] as const) {
+				leader = true;
+				mode = "ok";
+				const c = makeRuntime();
+				await vi.advanceTimersByTimeAsync(1_100);
+				expect(c.stopFn).not.toHaveBeenCalled();
+				if (trigger === "leader") {
+					leader = false;
+				} else {
+					mode = trigger;
+				}
+				await vi.advanceTimersByTimeAsync(1_100);
+				expect(c.stopFn).toHaveBeenCalledTimes(1);
+				await c.rt.stop();
+			}
+
+			// Case C: un-started / recovering account never boots on stale (>5s) control reads.
+			leader = true;
+			mode = "ok";
+			let bootAllowed = false;
+			const bootSpy = vi.fn(async () => async () => {});
+			const pendingRt = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 1,
+				buildSha: "sha-noboot",
+				current: () => true,
+				emit: vi.fn(),
+				store: { listMakerControls, setObservation: vi.fn() },
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+			await vi.advanceTimersByTimeAsync(1_100);
+			mode = "slow";
+			await vi.advanceTimersByTimeAsync(5_500);
+			bootAllowed = true;
+			pendingRt.setBoot(() =>
+				bootAllowed ? bootSpy() : Promise.resolve(undefined),
+			);
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(bootSpy).not.toHaveBeenCalled();
+			await pendingRt.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
 describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 	"local postgres maker control",
 	() => {

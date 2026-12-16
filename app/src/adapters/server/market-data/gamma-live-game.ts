@@ -62,6 +62,142 @@ export interface GammaSportsUniverse {
 	readonly pageCapRows: number;
 }
 
+const GAMMA_NOT_STARTED_PERIODS: ReadonlySet<string> = new Set([
+	"NS",
+	"PRE",
+	"PREGAME",
+	"SCHEDULED",
+	"NOT_STARTED",
+]);
+const GAMMA_TERMINAL_OR_POSTPONED_PERIODS: ReadonlySet<string> = new Set([
+	"POST",
+	"PPD",
+	"CAN",
+	"CANC",
+	"CANCELLED",
+	"DELAYED",
+	"ABD",
+	"SUSP",
+	"FT",
+	"VFT",
+	"FINAL",
+	"AOT",
+	"AET",
+	"WO",
+	"RET",
+]);
+const GAMMA_SOCCER_OPENING_LIVE_PERIODS: ReadonlySet<string> = new Set([
+	"1H",
+	"LIVE",
+]);
+const GAMMA_SOCCER_LIVE_PERIODS: ReadonlySet<string> = new Set([
+	"1H",
+	"HT",
+	"2H",
+	"ET",
+	"BT",
+	"PEN",
+]);
+
+/** Normalized sport-agnostic lifecycle stage emitted by `GammaLiveGameClient`. */
+export type GammaMarketLifecyclePhase = "pre_start" | "live" | "terminal";
+
+export interface ClassifyGammaLifecycleInput {
+	readonly closed?: boolean | null | undefined;
+	readonly ended?: boolean | null | undefined;
+	readonly period?: string | null | undefined;
+	readonly live?: boolean | null | undefined;
+	readonly startedAt?: string | null | undefined;
+	readonly requiresLivePeriod: boolean;
+	readonly nowMs?: number | null | undefined;
+}
+
+export interface GammaNormalizedLifecycle {
+	readonly lifecyclePhase: GammaMarketLifecyclePhase;
+	readonly requiresLivePeriod: boolean;
+	readonly openingLive: boolean;
+}
+
+/**
+ * Pure adapter-boundary translation from raw Gamma telemetry (`period`, `ended`,
+ * `live`, `closed`, `startedAt`, tag `100350` period-gating) into normalized
+ * `pre_start | live | terminal` phases so the downstream engine needs zero
+ * sport-specific period or `"soccer"` lifecycle branching.
+ */
+export function classifyGammaMarketLifecycle(
+	input: ClassifyGammaLifecycleInput,
+): GammaNormalizedLifecycle {
+	const normalizedPeriod = input.period?.trim().toUpperCase() || null;
+	const ended = input.ended ?? null;
+	if (
+		input.closed === true ||
+		ended === true ||
+		(normalizedPeriod !== null &&
+			GAMMA_TERMINAL_OR_POSTPONED_PERIODS.has(normalizedPeriod))
+	) {
+		return {
+			lifecyclePhase: "terminal",
+			requiresLivePeriod: input.requiresLivePeriod,
+			openingLive: false,
+		};
+	}
+	if (
+		normalizedPeriod !== null &&
+		GAMMA_NOT_STARTED_PERIODS.has(normalizedPeriod)
+	) {
+		return {
+			lifecyclePhase: "pre_start",
+			requiresLivePeriod: input.requiresLivePeriod,
+			openingLive: false,
+		};
+	}
+	if (input.requiresLivePeriod) {
+		const isOpeningPeriod =
+			normalizedPeriod !== null &&
+			GAMMA_SOCCER_OPENING_LIVE_PERIODS.has(normalizedPeriod);
+		const isLivePeriod =
+			normalizedPeriod !== null &&
+			GAMMA_SOCCER_LIVE_PERIODS.has(normalizedPeriod);
+		if (ended === false && isLivePeriod) {
+			return {
+				lifecyclePhase: "live",
+				requiresLivePeriod: true,
+				openingLive: isOpeningPeriod,
+			};
+		}
+		return {
+			lifecyclePhase: "pre_start",
+			requiresLivePeriod: true,
+			openingLive: isOpeningPeriod,
+		};
+	}
+	const startedAtMs = input.startedAt
+		? Date.parse(input.startedAt)
+		: Number.NaN;
+	const nowMs = input.nowMs;
+	const clockStarted =
+		nowMs !== null &&
+		nowMs !== undefined &&
+		Number.isFinite(nowMs) &&
+		Number.isFinite(startedAtMs) &&
+		startedAtMs <= nowMs;
+	const explicitLive =
+		ended === false && (normalizedPeriod === "LIVE" || input.live === true);
+	const clockLive = clockStarted && ended === false;
+	if (explicitLive || clockLive) {
+		return {
+			lifecyclePhase: "live",
+			requiresLivePeriod: false,
+			openingLive: true,
+		};
+	}
+	return {
+		lifecyclePhase: "pre_start",
+		requiresLivePeriod: false,
+		openingLive: normalizedPeriod !== null,
+	};
+}
+
 const GammaGameMarketSchema = z
 	.object({
 		conditionId: z.string().min(1),
@@ -91,6 +227,7 @@ const GammaGameMarketSchema = z
 						title: z.string().nullish(),
 						slug: z.string().nullish(),
 						startTime: z.string().nullish(),
+						live: z.boolean().nullish(),
 						ended: z.boolean().nullish(),
 						period: z.string().nullish(),
 						score: z.string().nullish(),
@@ -124,8 +261,14 @@ export interface GammaMarketGame {
 	readonly volumeUsd: number | null;
 	/** Gamma's minimum price tick; null when omitted. */
 	readonly tickSize: number | null;
-	/** The sport tag the list read it under (`soccer`, `nba`); null on a condition read. */
+	/** The sport tag the list read it under (`soccer`, `nba`), else the `eventSlug` league prefix. */
 	readonly sportTag: string | null;
+	/** Adapter-normalized lifecycle stage (`pre_start` | `live` | `terminal`). */
+	readonly lifecyclePhase?: GammaMarketLifecyclePhase;
+	/** True when this market belongs to a period-gated feed (e.g. Gamma soccer tag `100350`). */
+	readonly requiresLivePeriod?: boolean;
+	/** True only for opening-kickoff live phases (`1H` for period-gated markets); `HT`/`2H` keep `openingLive: false`. */
+	readonly openingLive?: boolean;
 	/**
 	 * Gamma's outcome prices in token order (a resolved market reads 1 and 0);
 	 * null when missing, misaligned with the tokens or not numbers in [0, 1].
@@ -182,12 +325,43 @@ function outcomePriceList(
 		: null;
 }
 
+export interface ParseGammaMarketGamesOptions {
+	readonly nowMs?: number;
+	readonly resolveSport?: (market: {
+		readonly conditionId: string;
+		readonly eventSlug: string | null;
+	}) => {
+		readonly sportTag?: string | null;
+		readonly requiresLivePeriod?: boolean;
+	};
+}
+
 /** Pure: translate a Gamma `/markets` reply. Throws on a malformed reply. */
-export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
+export function parseGammaMarketGames(
+	body: unknown,
+	options?: ParseGammaMarketGamesOptions,
+): GammaMarketGame[] {
 	return GammaGameMarketsReplySchema.parse(body).map((market) => {
 		const event = market.events?.[0];
 		const eventSlug = event?.slug ?? null;
 		const tokens = outcomeTokens(market.outcomes, market.clobTokenIds);
+		const slugSport = eventSlug?.split("-")[0]?.trim().toLowerCase() || null;
+		const resolved = options?.resolveSport?.({
+			conditionId: market.conditionId,
+			eventSlug,
+		});
+		const sportTag = resolved?.sportTag ?? slugSport;
+		const requiresLivePeriod =
+			resolved?.requiresLivePeriod ?? sportTag === "soccer";
+		const lifecycle = classifyGammaMarketLifecycle({
+			closed: market.closed,
+			ended: event?.ended,
+			period: event?.period,
+			live: event?.live,
+			startedAt: event?.startTime,
+			requiresLivePeriod,
+			nowMs: options?.nowMs,
+		});
 		return {
 			conditionId: market.conditionId,
 			marketTitle: market.question?.trim() || null,
@@ -202,7 +376,10 @@ export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 			tokens,
 			volumeUsd: market.volumeNum ?? null,
 			tickSize: market.orderPriceMinTickSize ?? null,
-			sportTag: null,
+			sportTag,
+			lifecyclePhase: lifecycle.lifecyclePhase,
+			requiresLivePeriod: lifecycle.requiresLivePeriod,
+			openingLive: lifecycle.openingLive,
 			outcomePrices: outcomePriceList(market.outcomePrices, tokens),
 			bestBid: market.bestBid ?? null,
 			bestAsk: market.bestAsk ?? null,
@@ -217,7 +394,7 @@ export function parseGammaMarketGames(body: unknown): GammaMarketGame[] {
 						score: event.score ?? null,
 						startedAt: event.startTime ?? null,
 						finishedAt: event.finishedTimestamp ?? null,
-						sport: eventSlug?.split("-")[0] ?? null,
+						sport: slugSport ?? sportTag,
 					}
 				: null,
 		};
@@ -236,12 +413,68 @@ export class GammaLiveGameClient {
 	private readonly timeoutMs: number;
 	private readonly fetchImpl: typeof fetch;
 	private readonly now: () => number;
+	private readonly sportTagByCondition = new Map<string, string>();
+	private readonly periodGatedByCondition = new Set<string>();
+	private readonly periodGatedByEvent = new Set<string>();
 
 	constructor(config?: GammaLiveGameClientConfig) {
 		this.baseUrl = config?.baseUrl ?? DEFAULT_GAMMA_BASE_URL;
 		this.timeoutMs = config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.fetchImpl = config?.fetchImpl ?? fetch;
 		this.now = config?.now ?? Date.now;
+	}
+
+	private stampAndCache(
+		game: GammaMarketGame,
+		override?: {
+			readonly sportTag: string | null;
+			readonly requiresLivePeriod: boolean;
+		},
+	): GammaMarketGame {
+		const cidKey = game.conditionId.toLowerCase();
+		const sportTag = override?.sportTag ?? game.sportTag;
+		const requiresLivePeriod =
+			override?.requiresLivePeriod ?? game.requiresLivePeriod ?? false;
+		if (sportTag) {
+			if (
+				!this.sportTagByCondition.has(cidKey) ||
+				override?.requiresLivePeriod === true
+			) {
+				this.sportTagByCondition.set(cidKey, sportTag);
+			}
+		}
+		if (requiresLivePeriod) {
+			this.periodGatedByCondition.add(cidKey);
+			if (game.eventSlug !== null) {
+				this.periodGatedByEvent.add(game.eventSlug);
+			}
+		}
+		const lifecycle = classifyGammaMarketLifecycle({
+			closed: game.closed,
+			ended: game.state?.ended,
+			period: game.state?.period,
+			live: null,
+			startedAt: game.state?.startedAt,
+			requiresLivePeriod,
+			nowMs: this.now(),
+		});
+		const prevPhase = game.lifecyclePhase;
+		const prevOpening = game.openingLive;
+		const nextPhase =
+			prevPhase === "live" && !requiresLivePeriod
+				? prevPhase
+				: lifecycle.lifecyclePhase;
+		const nextOpening =
+			nextPhase === "live" && !requiresLivePeriod
+				? (prevOpening ?? lifecycle.openingLive)
+				: lifecycle.openingLive;
+		return {
+			...game,
+			sportTag,
+			lifecyclePhase: nextPhase,
+			requiresLivePeriod,
+			openingLive: nextOpening,
+		};
 	}
 
 	private async read(url: URL): Promise<GammaMarketGame[]> {
@@ -255,7 +488,38 @@ export class GammaLiveGameClient {
 			if (!response.ok) {
 				throw new Error(`gamma_http_${response.status}`);
 			}
-			return parseGammaMarketGames(await response.json());
+			const nowMs = this.now();
+			const games = parseGammaMarketGames(await response.json(), {
+				nowMs,
+				resolveSport: ({ conditionId, eventSlug }) => {
+					const cidKey = conditionId.toLowerCase();
+					const cachedTag = this.sportTagByCondition.get(cidKey);
+					const gated =
+						this.periodGatedByCondition.has(cidKey) ||
+						(eventSlug !== null && this.periodGatedByEvent.has(eventSlug));
+					return {
+						...(cachedTag !== undefined
+							? { sportTag: cachedTag }
+							: gated
+								? { sportTag: "soccer" }
+								: {}),
+						...(gated ? { requiresLivePeriod: true } : {}),
+					};
+				},
+			});
+			for (const game of games) {
+				const cidKey = game.conditionId.toLowerCase();
+				if (game.sportTag && !this.sportTagByCondition.has(cidKey)) {
+					this.sportTagByCondition.set(cidKey, game.sportTag);
+				}
+				if (game.requiresLivePeriod) {
+					this.periodGatedByCondition.add(cidKey);
+					if (game.eventSlug !== null) {
+						this.periodGatedByEvent.add(game.eventSlug);
+					}
+				}
+			}
+			return games;
 		} finally {
 			clearTimeout(timer);
 		}
@@ -347,7 +611,10 @@ export class GammaLiveGameClient {
 		const markets = moneylines.map((market) =>
 			kind === "first_live_nba_moneyline"
 				? market
-				: { ...market, sportTag: "nba" },
+				: this.stampAndCache(market, {
+						sportTag: "nba",
+						requiresLivePeriod: false,
+					}),
 		);
 		if (kind !== "first_live_nba_moneyline") {
 			const totals = await this.pageTagged(
@@ -358,7 +625,12 @@ export class GammaLiveGameClient {
 			);
 			if (totals.truncated) truncatedByType["nba:totals"] = totals.rows.length;
 			markets.push(
-				...totals.rows.map((market) => ({ ...market, sportTag: "nba" })),
+				...totals.rows.map((market) =>
+					this.stampAndCache(market, {
+						sportTag: "nba",
+						requiresLivePeriod: false,
+					}),
+				),
 			);
 		}
 		if (kind === "live_soccer_then_nba") {
@@ -372,7 +644,12 @@ export class GammaLiveGameClient {
 				if (read.truncated)
 					truncatedByType[`soccer:${type}`] = read.rows.length;
 				markets.push(
-					...read.rows.map((market) => ({ ...market, sportTag: "soccer" })),
+					...read.rows.map((market) =>
+						this.stampAndCache(market, {
+							sportTag: "soccer",
+							requiresLivePeriod: true,
+						}),
+					),
 				);
 			}
 		}
@@ -444,11 +721,18 @@ export class GammaLiveGameClient {
 			this.listMoneylinesAndNbaTotals(window),
 		]);
 		return [
-			...[...soccerMoneylines, ...soccerSpreads].map((game) => ({
-				...game,
-				sportTag: "soccer",
-			})),
-			...nba.map((game) => ({ ...game, sportTag: "nba" })),
+			...[...soccerMoneylines, ...soccerSpreads].map((game) =>
+				this.stampAndCache(game, {
+					sportTag: "soccer",
+					requiresLivePeriod: true,
+				}),
+			),
+			...nba.map((game) =>
+				this.stampAndCache(game, {
+					sportTag: "nba",
+					requiresLivePeriod: false,
+				}),
+			),
 		];
 	}
 
@@ -537,18 +821,28 @@ export class GammaLiveGameClient {
 		);
 		const out = new Map<string, GammaMarketGame>();
 		for (const game of soccerRows) {
-			out.set(game.conditionId, { ...game, sportTag: "soccer" });
+			out.set(
+				game.conditionId,
+				this.stampAndCache(game, {
+					sportTag: "soccer",
+					requiresLivePeriod: true,
+				}),
+			);
 		}
 		for (const read of reads.filter((_, index) => lists[index]?.tag === null)) {
 			for (const game of read.rows) {
 				if (out.has(game.conditionId)) continue;
-				out.set(game.conditionId, {
-					...game,
-					sportTag:
-						game.eventSlug !== null && soccerEvents.has(game.eventSlug)
+				const isSoccerEvent =
+					game.eventSlug !== null && soccerEvents.has(game.eventSlug);
+				out.set(
+					game.conditionId,
+					this.stampAndCache(game, {
+						sportTag: isSoccerEvent
 							? "soccer"
-							: (game.eventSlug?.split("-")[0] ?? null),
-				});
+							: (game.eventSlug?.split("-")[0]?.trim().toLowerCase() ?? null),
+						requiresLivePeriod: isSoccerEvent,
+					}),
+				);
 			}
 		}
 		return {

@@ -11,12 +11,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	classifyGammaMarketLifecycle,
 	GAMMA_SOCCER_TAG_ID,
 	GAMMA_UNIVERSE_PAGE_CAP_ROWS,
 	GammaLiveGameClient,
+	parseGammaMarketGames,
 } from "@/adapters/server/market-data/gamma-live-game";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
+	isMarketAdmissibleForV1,
 	MARKET_RANKER_CONFIG,
 	type MarketRankInput,
 	rankMarkets,
@@ -34,14 +37,28 @@ const cid = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
 
 function game(
 	n: number,
-	over: Partial<MarketMakerGameMarket> & {
-		period?: string | null;
-		ended?: boolean | null;
-		startedAt?: string | null;
-	} = {},
+	over: Partial<MarketRankInput> &
+		Partial<MarketMakerGameMarket> & {
+			period?: string | null;
+			ended?: boolean | null;
+			startedAt?: string | null;
+		} = {},
 ): MarketMakerGameMarket {
 	const { period, ended, startedAt, ...rest } = over;
 	const sportTag = rest.sportTag ?? "nba";
+	const resolvedPeriod =
+		period === undefined ? (sportTag === "soccer" ? "2H" : "Q2") : period;
+	const resolvedEnded = ended === undefined ? false : ended;
+	const resolvedStartedAt = startedAt === undefined ? STARTED : startedAt;
+	const requiresLivePeriod = rest.requiresLivePeriod ?? sportTag === "soccer";
+	const normalized = classifyGammaMarketLifecycle({
+		closed: rest.closed ?? false,
+		ended: resolvedEnded,
+		period: resolvedPeriod,
+		startedAt: resolvedStartedAt,
+		requiresLivePeriod,
+		nowMs: NOW,
+	});
 	return {
 		conditionId: cid(n),
 		sportsMarketType: "moneyline",
@@ -57,13 +74,15 @@ function game(
 		liquidityUsd: 5_000,
 		negRisk: false,
 		outcomeCount: 2,
+		lifecyclePhase: rest.lifecyclePhase ?? normalized.lifecyclePhase,
+		requiresLivePeriod,
+		openingLive: rest.openingLive ?? normalized.openingLive,
 		state: {
 			teams: [],
-			period:
-				period === undefined ? (sportTag === "soccer" ? "2H" : "Q2") : period,
-			ended: ended === undefined ? false : ended,
+			period: resolvedPeriod,
+			ended: resolvedEnded,
 			score: null,
-			startedAt: startedAt === undefined ? STARTED : startedAt,
+			startedAt: resolvedStartedAt,
 			finishedAt: null,
 			sport: sportTag,
 		},
@@ -282,9 +301,7 @@ describe("rankMarkets", () => {
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.coreAllowedMarketPairs)).toBe(
 			true,
 		);
-		expect(Object.isFrozen(MARKET_RANKER_CONFIG.majorFallbackSports)).toBe(
-			true,
-		);
+		expect("majorFallbackSports" in MARKET_RANKER_CONFIG).toBe(false);
 	});
 
 	it("scores a wide or unknown top of book below a tight one via scoreMarket, all else equal", () => {
@@ -402,7 +419,7 @@ describe("rankMarkets", () => {
 				marketType: "spreads",
 				liquidityUsd: 50_000,
 			},
-			// Unmeasured minor sport rejected by default
+			// Non-blocked unmeasured sport opens in Tier-2 fallback at >= $10k liquidity (rejected below $10k)
 			{
 				...valid,
 				conditionId: cid(19),
@@ -410,7 +427,14 @@ describe("rankMarkets", () => {
 				eventSlug: "cricbbl-g1",
 				liquidityUsd: 50_000,
 			},
-			// Tier-2 major sports require >= $10k liquidity
+			{
+				...valid,
+				conditionId: cid(23),
+				sport: "cricbbl",
+				eventSlug: "cricbbl-g2",
+				liquidityUsd: 9_999,
+			},
+			// Tier-2 fallback sports require >= $10k liquidity
 			{
 				...valid,
 				conditionId: cid(20),
@@ -440,12 +464,92 @@ describe("rankMarkets", () => {
 			paperSlots: 10,
 			held: [],
 		});
-		expect(res.admit).toEqual([cid(1), cid(21), cid(22)]);
+		expect(res.admit).toEqual([cid(1), cid(19), cid(21), cid(22)]);
 		expect(res.ranked.map((m) => m.conditionId)).toEqual([
 			cid(1),
+			cid(19),
 			cid(21),
 			cid(22),
 		]);
+	});
+
+	it("skips minVolumeUsd in admissionStage=pre_start while keeping liquidity, spread, odds, and blocklist gates (bug.5163)", () => {
+		const cbbLowVol: MarketRankInput = {
+			conditionId: cid(1),
+			eventSlug: "cbb-lowvol-2026-12-16",
+			sport: "cbb",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 55,
+			bestBid: 0.48,
+			bestAsk: 0.5,
+			liquidityUsd: 68_000,
+			startedAtMs: NOW + 15 * 60_000,
+		};
+		const nbaZeroVol: MarketRankInput = {
+			...cbbLowVol,
+			conditionId: cid(2),
+			eventSlug: "nba-uta-chi-2026-12-16",
+			sport: "nba",
+			volumeUsd: null,
+			liquidityUsd: 115_000,
+		};
+		const thinFallback: MarketRankInput = {
+			...cbbLowVol,
+			conditionId: cid(3),
+			liquidityUsd: 9_999,
+		};
+		const blockedLowVol: MarketRankInput = {
+			...cbbLowVol,
+			conditionId: cid(4),
+			sport: "dota2",
+			eventSlug: "dota2-a-b",
+			liquidityUsd: 500_000,
+		};
+		// Live mode still requires >= $5,000 volume; pre_start admits high-liquidity pre-tip games cleanly.
+		expect(isMarketAdmissibleForV1(cbbLowVol, NOW)).toBe(false);
+		expect(
+			isMarketAdmissibleForV1(
+				cbbLowVol,
+				NOW,
+				MARKET_RANKER_CONFIG,
+				"pre_start",
+			),
+		).toBe(true);
+		expect(
+			isMarketAdmissibleForV1(
+				nbaZeroVol,
+				NOW,
+				MARKET_RANKER_CONFIG,
+				"pre_start",
+			),
+		).toBe(true);
+		expect(
+			isMarketAdmissibleForV1(
+				thinFallback,
+				NOW,
+				MARKET_RANKER_CONFIG,
+				"pre_start",
+			),
+		).toBe(false);
+		expect(
+			isMarketAdmissibleForV1(
+				blockedLowVol,
+				NOW,
+				MARKET_RANKER_CONFIG,
+				"pre_start",
+			),
+		).toBe(false);
+
+		const preStart = rankMarkets({
+			markets: [cbbLowVol, nbaZeroVol, thinFallback, blockedLowVol],
+			nowMs: NOW,
+			liveSlots: 5,
+			paperSlots: 0,
+			held: [],
+			admissionStage: "pre_start",
+		});
+		expect(preStart.admit).toEqual([cid(1), cid(2)]);
 	});
 
 	it("never allows excluded high-score non-held markets to displace held markets into false hysteresis strikes", () => {
@@ -604,6 +708,29 @@ describe("rankMarkets", () => {
 	});
 });
 
+function normalizeMockMarket(
+	market: MarketMakerGameMarket,
+	nowMs: number,
+): MarketMakerGameMarket {
+	const requiresLivePeriod =
+		market.requiresLivePeriod ??
+		market.sportTag?.trim().toLowerCase() === "soccer";
+	const normalized = classifyGammaMarketLifecycle({
+		closed: market.closed,
+		ended: market.state?.ended,
+		period: market.state?.period,
+		startedAt: market.state?.startedAt,
+		requiresLivePeriod,
+		nowMs,
+	});
+	return {
+		...market,
+		lifecyclePhase: normalized.lifecyclePhase,
+		requiresLivePeriod: normalized.requiresLivePeriod,
+		openingLive: normalized.openingLive,
+	};
+}
+
 /** Prepare explicit NS witnesses while keeping the live ranking fixture independent. */
 function entryFixture(
 	markets: readonly MarketMakerGameMarket[],
@@ -616,22 +743,25 @@ function entryFixture(
 	const witnesses = new Map(
 		markets.map((market) => [
 			market.conditionId,
-			{
-				...market,
-				eventId: `event-${market.conditionId}`,
-				endDate: new Date(NOW + 7_200_000).toISOString(),
-				tokens,
-				state: {
-					...market.state,
-					teams: [],
-					period: "NS",
-					ended: false,
-					score: null,
-					startedAt: new Date(NOW + 120_000).toISOString(),
-					finishedAt: null,
-					sport: "soccer",
+			normalizeMockMarket(
+				{
+					...market,
+					eventId: `event-${market.conditionId}`,
+					endDate: new Date(NOW + 7_200_000).toISOString(),
+					tokens,
+					state: {
+						...market.state,
+						teams: [],
+						period: "NS",
+						ended: false,
+						score: null,
+						startedAt: new Date(NOW + 120_000).toISOString(),
+						finishedAt: null,
+						sport: "soccer",
+					},
 				},
-			},
+				clock.ms,
+			),
 		]),
 	);
 	const callbacks = new Map<string, () => void>();
@@ -669,7 +799,10 @@ function entryFixture(
 					observedAtMs: clock.ms,
 				},
 			}),
-			gameObservation: () => ({ market, observedAtMs: clock.ms }),
+			gameObservation: () => ({
+				market: normalizeMockMarket(market, clock.ms),
+				observedAtMs: clock.ms,
+			}),
 			subscribe: () => () => {},
 			subscribeGame: (callback) => {
 				callbacks.set(assignment.conditionId, callback);
@@ -1293,22 +1426,27 @@ describe("ranked_universe lane idle reason and truncation", () => {
 		clock.ms += 1_000;
 		entry.transition(cid(2));
 		entry.transition(cid(1));
-		listed = live.map((market) => ({
-			...market,
-			eventId: `event-${market.conditionId}`,
-			endDate: new Date(NOW + 7_200_000).toISOString(),
-			tokens: entry.tokens,
-			state: {
-				...market.state,
-				teams: [],
-				period: "1H",
-				ended: false,
-				score: null,
-				startedAt: new Date(NOW - 1_000).toISOString(),
-				finishedAt: null,
-				sport: "soccer",
-			},
-		}));
+		listed = live.map((market) =>
+			normalizeMockMarket(
+				{
+					...market,
+					eventId: `event-${market.conditionId}`,
+					endDate: new Date(NOW + 7_200_000).toISOString(),
+					tokens: entry.tokens,
+					state: {
+						...market.state,
+						teams: [],
+						period: "1H",
+						ended: false,
+						score: null,
+						startedAt: new Date(NOW - 1_000).toISOString(),
+						finishedAt: null,
+						sport: "soccer",
+					},
+				},
+				clock.ms,
+			),
+		);
 		truncated = true;
 		lines.length = 0;
 		timers.shift()?.();
@@ -1371,5 +1509,136 @@ describe("early LIVE and soccer live periods in universe ranking (bug.5144)", ()
 			expect.objectContaining({ conditionId: cid(3), reason: "pre_game" }),
 			expect.objectContaining({ conditionId: cid(4), reason: "pre_game" }),
 		]);
+	});
+
+	it("normalizes sportTag, requiresLivePeriod, lifecyclePhase, openingLive, and event.live gating inside Gamma adapter (bug.5163)", async () => {
+		const row = (
+			conditionId: string,
+			slug: string,
+			opts: {
+				period?: string | null;
+				ended?: boolean | null;
+				live?: boolean | null;
+				startTime?: string;
+			} = {},
+		) => ({
+			conditionId,
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			outcomes: '["TeamA", "TeamB"]',
+			clobTokenIds: '["1", "2"]',
+			events: [
+				{
+					id: `ev-${conditionId}`,
+					slug,
+					startTime: opts.startTime ?? "2026-12-13T04:00:00Z",
+					period: opts.period === undefined ? null : opts.period,
+					ended: opts.ended === undefined ? null : opts.ended,
+					live: opts.live === undefined ? null : opts.live,
+				},
+			],
+		});
+
+		const fetchImpl = (async (input: string) => {
+			const url = new URL(input);
+			const cidParam = url.searchParams.get("condition_ids");
+			const tag = url.searchParams.get("tag_id");
+			const type = url.searchParams.get("sports_market_types");
+			const offset = Number(url.searchParams.get("offset") ?? "0");
+			let body: unknown[] = [];
+			if (cidParam === "0xsoc-cached") {
+				body = [
+					row("0xsoc-cached", "efl-liv-bor-2026-12-16", {
+						period: "1H",
+						ended: false,
+					}),
+				];
+			} else if (cidParam === "0xcbb-cold") {
+				body = [
+					row("0xcbb-cold", "cbb-duke-unc-2026-12-16", {
+						period: null,
+						ended: false,
+						live: true,
+					}),
+				];
+			} else if (
+				tag === GAMMA_SOCCER_TAG_ID &&
+				type === "moneyline" &&
+				offset === 0
+			) {
+				body = [
+					row("0xsoc-cached", "efl-liv-bor-2026-12-16", {
+						period: null,
+						ended: null,
+						live: true,
+					}),
+				];
+			}
+			return new Response(JSON.stringify(body), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const client = new GammaLiveGameClient({ fetchImpl, now: () => NOW });
+		const universe = await client.readSportsUniverse({
+			endDateMin: new Date(NOW - 3_600_000),
+			endDateMax: new Date(NOW + 4 * 3_600_000),
+		});
+		const preSoc = universe.markets.find(
+			(m) => m.conditionId === "0xsoc-cached",
+		);
+		// event.live=true NEVER marks requiresLivePeriod + period=null as live!
+		expect(preSoc).toMatchObject({
+			sportTag: "soccer",
+			requiresLivePeriod: true,
+			lifecyclePhase: "pre_start",
+			openingLive: false,
+		});
+
+		// Subsequent readMarket retains cached soccer tag & normalizes 1H -> openingLive=true
+		const liveSoc = await client.readMarket("0xsoc-cached");
+		expect(liveSoc).toMatchObject({
+			sportTag: "soccer",
+			requiresLivePeriod: true,
+			lifecyclePhase: "live",
+			openingLive: true,
+		});
+
+		// Cold readMarket resolves non-null sportTag from eventSlug
+		const coldCbb = await client.readMarket("0xcbb-cold");
+		expect(coldCbb).toMatchObject({
+			sportTag: "cbb",
+			requiresLivePeriod: false,
+			lifecyclePhase: "live",
+			openingLive: true,
+		});
+
+		// Pure parseGammaMarketGames gates HT/2H openingLive=false and ignores event.live when ended!==false
+		const [htSoc, unendedLive] = parseGammaMarketGames(
+			[
+				row("0xsoc-ht", "epl-a-b", { period: "HT", ended: false }),
+				row("0xnba-unended", "nba-a-b", {
+					period: null,
+					ended: null,
+					live: true,
+				}),
+			],
+			{
+				nowMs: NOW,
+				resolveSport: ({ conditionId }) =>
+					conditionId === "0xsoc-ht"
+						? { sportTag: "soccer", requiresLivePeriod: true }
+						: {},
+			},
+		);
+		expect(htSoc).toMatchObject({
+			lifecyclePhase: "live",
+			requiresLivePeriod: true,
+			openingLive: false,
+		});
+		expect(unendedLive).toMatchObject({
+			sportTag: "nba",
+			lifecyclePhase: "pre_start",
+			requiresLivePeriod: false,
+		});
 	});
 });
