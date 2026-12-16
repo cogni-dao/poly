@@ -203,6 +203,9 @@ function plannerTokens(
 			tokenId: token.tokenId,
 			outcome: token.outcome,
 			book: fact?.book ?? null,
+			...(fact?.bookHistory !== undefined
+				? { bookHistory: fact.bookHistory }
+				: {}),
 			metadata: fact?.metadata ?? null,
 		};
 	});
@@ -257,6 +260,29 @@ export function createMarketMakerRuntime(
 	} | null = null;
 	/** The read in flight; a second caller joins it. */
 	let reading: Promise<void> | null = null;
+	let baselineExposureKnown = false;
+	const prevExposureShares = new Map<string, number>();
+	const peakOverlayShares = new Map<string, number>();
+	const lastFillAtByToken = new Map<string, number>();
+
+	function sumOwnSharesByToken(
+		rows: readonly MarketExposureRow[],
+	): Map<string, number> {
+		const totals = new Map<string, number>();
+		for (const row of rows) {
+			if (
+				row.target_id === deps.targetId &&
+				row.token_id !== null &&
+				row.executed_shares > 0
+			) {
+				totals.set(
+					row.token_id,
+					(totals.get(row.token_id) ?? 0) + row.executed_shares,
+				);
+			}
+		}
+		return totals;
+	}
 
 	function refreshAccount(): Promise<void> {
 		if (reading) return reading;
@@ -265,6 +291,36 @@ export function createMarketMakerRuntime(
 		// than 60 s.
 		const work = (async () => {
 			const rows = await deps.readMarketExposure();
+			const nextShares = sumOwnSharesByToken(rows);
+			if (baselineExposureKnown) {
+				for (const [tokenId, shares] of nextShares) {
+					const seen = Math.max(
+						prevExposureShares.get(tokenId) ?? 0,
+						peakOverlayShares.get(tokenId) ?? 0,
+					);
+					if (shares > seen + 1e-9) {
+						const prevTs =
+							lastFillAtByToken.get(tokenId) ?? Number.NEGATIVE_INFINITY;
+						if (startedAtMs > prevTs) {
+							lastFillAtByToken.set(tokenId, startedAtMs);
+						}
+					}
+					if (shares > (peakOverlayShares.get(tokenId) ?? 0)) {
+						peakOverlayShares.set(tokenId, shares);
+					}
+				}
+			} else {
+				for (const [tokenId, shares] of nextShares) {
+					if (shares > (peakOverlayShares.get(tokenId) ?? 0)) {
+						peakOverlayShares.set(tokenId, shares);
+					}
+				}
+				baselineExposureKnown = true;
+			}
+			prevExposureShares.clear();
+			for (const [tokenId, shares] of nextShares) {
+				prevExposureShares.set(tokenId, shares);
+			}
 			// The snapshot cannot be newer than the beginning of its read for
 			// freshness purposes; a slow read must not reset its age on completion.
 			exposure = { rows, startedAtMs, observedAtMs: startedAtMs };
@@ -291,19 +347,49 @@ export function createMarketMakerRuntime(
 		plannerInput: MarketMakerInput;
 		facts: MarketMakerMarketFacts | null;
 	} {
-		const account: MarketMakerAccountFacts | null =
+		for (const fill of input.ownFills ?? []) {
+			if (fill.shares > 0 && Number.isFinite(fill.observedAtMs)) {
+				const prevTs =
+					lastFillAtByToken.get(fill.tokenId) ?? Number.NEGATIVE_INFINITY;
+				if (fill.observedAtMs > prevTs) {
+					lastFillAtByToken.set(fill.tokenId, fill.observedAtMs);
+				}
+			}
+		}
+		const mergedRows =
 			exposure === null
 				? null
+				: withSessionFills(
+						exposure.rows,
+						input.ownFills ?? [],
+						deps.targetId,
+						exposure.startedAtMs,
+					);
+		if (mergedRows !== null) {
+			for (const [tokenId, shares] of sumOwnSharesByToken(mergedRows)) {
+				if (shares > (peakOverlayShares.get(tokenId) ?? 0)) {
+					peakOverlayShares.set(tokenId, shares);
+				}
+			}
+		}
+		const baseAccount: MarketMakerAccountFacts | null =
+			exposure === null || mergedRows === null
+				? null
 				: marketMakerAccountFacts(
-						withSessionFills(
-							exposure.rows,
-							input.ownFills ?? [],
-							deps.targetId,
-							exposure.startedAtMs,
-						),
+						mergedRows,
 						deps.targetId,
 						exposure.observedAtMs,
 					);
+		const fillTimestamps =
+			lastFillAtByToken.size > 0
+				? Object.fromEntries(lastFillAtByToken)
+				: undefined;
+		const account: MarketMakerAccountFacts | null =
+			baseAccount === null
+				? null
+				: fillTimestamps === undefined
+					? baseAccount
+					: { ...baseAccount, lastFillAtByToken: fillTimestamps };
 		const facts = deps.facts.current();
 		const snapshotNowMs = Math.max(input.nowMs, deps.now());
 		return {

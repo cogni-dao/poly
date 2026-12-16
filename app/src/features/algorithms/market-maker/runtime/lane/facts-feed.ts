@@ -38,8 +38,10 @@ import type { SportsEventState } from "@cogni/poly-market-provider/adapters/poly
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	isMarketMakerEarlyLive,
+	MARKET_MAKER_BOOK_WINDOW_MS,
 	MARKET_MAKER_NOT_STARTED_PERIODS,
 	MARKET_MAKER_SOCCER_LIVE_PERIODS,
+	type MarketMakerBookFrame,
 	type MarketMakerBookTop,
 	type MarketMakerGameState,
 	type MarketMakerTokenMetadata,
@@ -584,6 +586,8 @@ export function createMarketMakerFactsFeed(
 		condition_id: assignment.conditionId,
 	});
 	const books = new Map<string, MarketMakerBookUpdate>();
+	const bookHistories = new Map<string, MarketMakerBookFrame[]>();
+	const MAX_BOOK_HISTORY_FRAMES = 512;
 	const streamTicks = new Map<string, number>();
 	const metadata = new Map<string, MarketMakerTokenMetadata | null>();
 	let game: MarketMakerGameState | null = null;
@@ -606,6 +610,32 @@ export function createMarketMakerFactsFeed(
 	const unsubscribeBooks = deps.books.subscribe(tokenIds, (update) => {
 		if (stopped || !tokenIds.includes(update.tokenId)) return;
 		books.set(update.tokenId, update);
+		if (
+			update.book !== null &&
+			update.book.bestBid !== null &&
+			update.book.bestAsk !== null &&
+			Number.isFinite(update.book.bestBid) &&
+			Number.isFinite(update.book.bestAsk) &&
+			Number.isFinite(update.observedAtMs)
+		) {
+			const history = bookHistories.get(update.tokenId) ?? [];
+			history.push({
+				bestBid: update.book.bestBid,
+				bestAsk: update.book.bestAsk,
+				observedAtMs: update.observedAtMs,
+			});
+			const cutoffMs = update.observedAtMs - MARKET_MAKER_BOOK_WINDOW_MS;
+			while (
+				history.length > 0 &&
+				(history[0] as MarketMakerBookFrame).observedAtMs < cutoffMs
+			) {
+				history.shift();
+			}
+			if (history.length > MAX_BOOK_HISTORY_FRAMES) {
+				history.splice(0, history.length - MAX_BOOK_HISTORY_FRAMES);
+			}
+			bookHistories.set(update.tokenId, history);
+		}
 		if (update.tickSize !== null)
 			streamTicks.set(update.tokenId, update.tickSize);
 		notify(update.observedAtMs);
@@ -708,10 +738,14 @@ export function createMarketMakerFactsFeed(
 					const meta = metadata.get(token.tokenId) ?? null;
 					const tick = streamTicks.get(token.tokenId);
 					const update = latestBook(token.tokenId);
+					const history = bookHistories.get(token.tokenId);
 					return {
 						tokenId: token.tokenId,
 						outcome: token.outcome,
 						book: update?.book ?? null,
+						...(history && history.length > 0
+							? { bookHistory: [...history] }
+							: {}),
 						metadata:
 							meta === null
 								? null

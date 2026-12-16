@@ -20,6 +20,7 @@
 
 import type {
 	MarketMakerAccountFacts,
+	MarketMakerBookFrame,
 	MarketMakerGameState,
 	MarketMakerInput,
 	MarketMakerOwnOrder,
@@ -40,7 +41,10 @@ export type MarketMakerFactsV1 = Readonly<{
 	conditionId: string;
 	tokens: readonly FactToken[];
 	game: Omit<MarketMakerGameState, "observedAtMs"> | null;
-	account: Omit<MarketMakerAccountFacts, "observedAtMs"> | null;
+	account: Omit<
+		MarketMakerAccountFacts,
+		"observedAtMs" | "lastFillAtByToken"
+	> | null;
 	ownOrders: readonly MarketMakerOwnOrder[];
 }>;
 
@@ -51,6 +55,7 @@ export type MarketMakerTokenRunFactV1 = Readonly<{
 	/** Raw price only when it differs from the tick-rounded fact. */
 	rawBestBid?: number | null;
 	rawBestAsk?: number | null;
+	bookHistory?: readonly MarketMakerBookFrame[];
 	metadataObservedAtMs: number | null;
 }>;
 
@@ -59,6 +64,7 @@ export type MarketMakerRunFactsV1 = Readonly<{
 	tokens: readonly MarketMakerTokenRunFactV1[];
 	gameObservedAtMs: number | null;
 	accountObservedAtMs: number | null;
+	lastFillAtByToken?: Readonly<Record<string, number>>;
 }>;
 
 function roundToTick(price: number | null, tick: number | null): number | null {
@@ -79,6 +85,9 @@ function splitToken(token: MarketMakerTokenFacts): {
 		bestBidShares: null,
 		bestAskShares: null,
 		metadataObservedAtMs: token.metadata?.observedAtMs ?? null,
+		...(token.bookHistory !== undefined
+			? { bookHistory: token.bookHistory }
+			: {}),
 	};
 	if (token.book !== null) {
 		const bestBid = roundToTick(token.book.bestBid, tick);
@@ -119,9 +128,15 @@ export function splitMarketMakerInput(input: MarketMakerInput): {
 		game = rest;
 	}
 	let account: MarketMakerFactsV1["account"] = null;
+	let lastFillAtByToken: Readonly<Record<string, number>> | undefined;
 	if (input.account !== null) {
-		const { observedAtMs: _observedAtMs, ...rest } = input.account;
+		const {
+			observedAtMs: _observedAtMs,
+			lastFillAtByToken: fillStamps,
+			...rest
+		} = input.account;
 		account = rest;
+		lastFillAtByToken = fillStamps;
 	}
 	return {
 		facts: {
@@ -136,6 +151,7 @@ export function splitMarketMakerInput(input: MarketMakerInput): {
 			tokens: tokens.map((token) => token.run),
 			gameObservedAtMs: input.game?.observedAtMs ?? null,
 			accountObservedAtMs: input.account?.observedAtMs ?? null,
+			...(lastFillAtByToken !== undefined ? { lastFillAtByToken } : {}),
 		},
 	};
 }
@@ -172,6 +188,9 @@ export function joinMarketMakerInput(
 								bestAskShares: run.bestAskShares,
 								observedAtMs: run.bookObservedAtMs ?? Number.NaN,
 							},
+				...(run.bookHistory !== undefined
+					? { bookHistory: run.bookHistory }
+					: {}),
 				metadata:
 					token.metadata === null
 						? null
@@ -194,6 +213,9 @@ export function joinMarketMakerInput(
 				: {
 						...facts.account,
 						observedAtMs: runFacts.accountObservedAtMs ?? Number.NaN,
+						...(runFacts.lastFillAtByToken !== undefined
+							? { lastFillAtByToken: runFacts.lastFillAtByToken }
+							: {}),
 					},
 		ownOrders: facts.ownOrders,
 	};

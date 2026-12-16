@@ -55,7 +55,12 @@ export function staleOwnedBids(
 		Partial<
 			Pick<
 				MarketMakerConfig,
-				"inventoryCapShares" | "realizedLegCap" | "maxSkewTicks"
+				| "engineVersion"
+				| "cancelP95Ms"
+				| "sizeShares"
+				| "inventoryCapShares"
+				| "realizedLegCap"
+				| "maxSkewTicks"
 			>
 		>,
 ): MarketMakerCancel[] {
@@ -103,6 +108,7 @@ export function staleOwnedBids(
 		scale,
 		freshAccount,
 		config,
+		input.nowMs,
 	);
 	if (legs === null) return [];
 	const stale: MarketMakerCancel[] = [];
