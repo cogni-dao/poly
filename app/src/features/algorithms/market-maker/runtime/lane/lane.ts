@@ -67,6 +67,7 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	MARKET_MAKER_NOT_STARTED_PERIODS,
 	type MarketMakerConfig,
+	type MarketMakerGameLifecyclePhase,
 	tickScale,
 	toTicks,
 } from "../../planner/plan";
@@ -159,7 +160,7 @@ export function marketMakerAssignment(
 	lane: MarketMakerTenantLane,
 	conditionId: string,
 	tokens: readonly { tokenId: string; outcome: string }[],
-	soccer?: boolean,
+	requiresLivePeriod?: boolean,
 ): MarketMakerAssignment {
 	return {
 		assignmentId: `market-maker:${lane.lane}:${conditionId}`,
@@ -168,7 +169,7 @@ export function marketMakerAssignment(
 		conditionId,
 		tokens,
 		config: lane.config,
-		...(soccer === undefined ? {} : { soccer }),
+		...(requiresLivePeriod === undefined ? {} : { requiresLivePeriod }),
 	};
 }
 
@@ -230,8 +231,8 @@ const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
 /**
  * Bounded grace window past scheduled `startMs` during which an already-armed
- * period-gated (`candidate.soccer`) witness preserves readiness while Gamma
- * keeps `period: null` and `ended !== true` before reporting `1H`.
+ * period-gated (`candidate.requiresLivePeriod`) witness preserves readiness while
+ * Gamma keeps `period: null` and `ended !== true`.
  */
 export const MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS = 30 * 60_000;
 
@@ -348,19 +349,11 @@ function tokensMatch(
 	);
 }
 
-function isEarlyUnconfirmedLivePeriod(
-	soccer: boolean,
-	period: string | null,
-): boolean {
-	if (period === "LIVE") return true;
-	if (soccer) return period === "1H";
-	return period !== null && !hasExplicitPreStartPeriod(period);
-}
-
 function shouldPreserveArmedWitness(input: {
-	readonly soccer: boolean;
+	readonly requiresLivePeriod: boolean;
 	readonly period: string | null;
 	readonly ended: boolean | null | undefined;
+	readonly openingLive?: boolean | undefined;
 	readonly observedAtMs: number;
 	readonly startMs: number;
 }): boolean {
@@ -369,7 +362,7 @@ function shouldPreserveArmedWitness(input: {
 		return true;
 	}
 	if (
-		input.soccer &&
+		input.requiresLivePeriod &&
 		input.period === null &&
 		input.ended !== true &&
 		input.observedAtMs - input.startMs <=
@@ -377,10 +370,16 @@ function shouldPreserveArmedWitness(input: {
 	) {
 		return true;
 	}
-	return (
-		input.ended == null &&
-		isEarlyUnconfirmedLivePeriod(input.soccer, input.period)
-	);
+	if (input.ended == null) {
+		if (input.openingLive !== undefined) return input.openingLive;
+		if (input.period === "LIVE") return true;
+		return (
+			!input.requiresLivePeriod &&
+			input.period !== null &&
+			!hasExplicitPreStartPeriod(input.period)
+		);
+	}
+	return false;
 }
 
 export interface ReadinessFailure {
@@ -600,7 +599,7 @@ export function evaluateCandidateObservation(input: {
 	readonly candidate: {
 		readonly eventId: string;
 		readonly eventSlug: string;
-		readonly soccer: boolean;
+		readonly requiresLivePeriod: boolean;
 		readonly startMs: number;
 		readonly ready: boolean;
 		readonly tokens: readonly {
@@ -653,12 +652,15 @@ export function evaluateCandidateObservation(input: {
 		nowMs: input.observedAtMs,
 		startMs: effectiveStartMs,
 	});
-	// Tolerate a delayed first non-soccer telemetry frame (e.g. ATP missing a poll
-	// cleanly before scheduled start) when the game is un-started and not ended,
-	// without blindly arming mid-game rows that already report an active period.
+	// Tolerate a delayed first non-period-gated telemetry frame (e.g. missing
+	// a poll before scheduled start) when un-started and not ended, without
+	// blindly arming mid-game rows that already report an active period.
+	const requiresLivePeriod =
+		input.candidate.requiresLivePeriod ||
+		input.market?.requiresLivePeriod === true;
 	const canArmLateFirstPollPreStart =
 		input.previousReadMs === null &&
-		!input.candidate.soccer &&
+		!requiresLivePeriod &&
 		isPreStartPeriod(period) &&
 		input.market?.state?.ended !== true &&
 		input.observedAtMs >= effectiveStartMs &&
@@ -681,9 +683,20 @@ export function evaluateCandidateObservation(input: {
 	}
 
 	const ended = input.market?.state?.ended;
+	const trustMarketLifecycle = !(
+		requiresLivePeriod && input.market?.requiresLivePeriod === false
+	);
+	const trustedLifecyclePhase = trustMarketLifecycle
+		? input.market?.lifecyclePhase
+		: undefined;
+	const trustedOpeningLive = trustMarketLifecycle
+		? input.market?.openingLive
+		: undefined;
 	if (
 		isEntryTransitionLive({
-			soccer: input.candidate.soccer,
+			requiresLivePeriod,
+			lifecyclePhase: trustedLifecyclePhase,
+			openingLive: trustedOpeningLive,
 			period,
 			ended,
 			observedAtMs: input.observedAtMs,
@@ -695,9 +708,10 @@ export function evaluateCandidateObservation(input: {
 
 	if (
 		shouldPreserveArmedWitness({
-			soccer: input.candidate.soccer,
+			requiresLivePeriod,
 			period,
 			ended,
+			openingLive: trustedOpeningLive,
 			observedAtMs: input.observedAtMs,
 			startMs: effectiveStartMs,
 		})
@@ -706,12 +720,12 @@ export function evaluateCandidateObservation(input: {
 	}
 
 	const reason =
-		input.candidate.soccer &&
+		requiresLivePeriod &&
 		period === null &&
 		ended !== true &&
 		input.observedAtMs - effectiveStartMs >
 			MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
-			? "soccer_period_missing_at_start"
+			? "live_period_missing_at_start"
 			: "not_live_at_start";
 	return { lifecycle: "dropped", reason };
 }
@@ -745,7 +759,7 @@ export function evaluateInitialBatchDispatch(input: {
 	readonly candidate: {
 		readonly eventId: string;
 		readonly eventSlug: string;
-		readonly soccer: boolean;
+		readonly requiresLivePeriod: boolean;
 		readonly startMs: number;
 		readonly tokens: readonly {
 			readonly tokenId: string;
@@ -868,9 +882,21 @@ export function evaluateInitialBatchDispatch(input: {
 			: undefined;
 	const effectiveStartMs = nextStartMs ?? input.candidate.startMs;
 	const nextStartField = nextStartMs === undefined ? {} : { nextStartMs };
+	const batchRequiresLivePeriod =
+		input.candidate.requiresLivePeriod ||
+		last.market?.requiresLivePeriod === true;
+	const trustBatchMarketLifecycle = !(
+		batchRequiresLivePeriod && last.market?.requiresLivePeriod === false
+	);
 	if (
 		!isEntryTransitionLive({
-			soccer: input.candidate.soccer,
+			requiresLivePeriod: batchRequiresLivePeriod,
+			lifecyclePhase: trustBatchMarketLifecycle
+				? last.market?.lifecyclePhase
+				: undefined,
+			openingLive: trustBatchMarketLifecycle
+				? last.market?.openingLive
+				: undefined,
 			period,
 			ended: last.market?.state?.ended,
 			observedAtMs: last.observedAtMs,
@@ -903,31 +929,44 @@ function marketSport(market: {
 }
 
 function isEntryTransitionLive(input: {
-	readonly soccer: boolean;
+	readonly requiresLivePeriod: boolean;
+	readonly lifecyclePhase?: MarketMakerGameLifecyclePhase | undefined;
+	readonly openingLive?: boolean | undefined;
 	readonly period: string | null;
 	readonly ended: boolean | null | undefined;
 	readonly observedAtMs: number;
 	readonly startMs: number;
 }): boolean {
-	if (input.ended === true) return false;
+	if (input.ended === true || input.lifecyclePhase === "terminal") {
+		return false;
+	}
 	if (
 		input.period !== null &&
 		TERMINAL_OR_POSTPONED_PERIODS.has(input.period)
 	) {
 		return false;
 	}
-	if (input.soccer) {
-		return input.period === "1H" && input.ended === false;
+	if (hasExplicitPreStartPeriod(input.period)) {
+		return false;
+	}
+	if (input.requiresLivePeriod) {
+		if (input.lifecyclePhase !== undefined) {
+			return (
+				input.lifecyclePhase === "live" &&
+				input.openingLive === true &&
+				input.ended === false
+			);
+		}
+		return input.period === "LIVE" && input.ended === false;
 	}
 	if (input.period === "LIVE") {
 		return input.ended === false;
 	}
+	if (input.lifecyclePhase === "live") {
+		return input.openingLive !== false && input.ended === false;
+	}
 	if (input.period !== null) {
-		return (
-			!hasExplicitPreStartPeriod(input.period) &&
-			input.ended === false &&
-			input.observedAtMs >= input.startMs
-		);
+		return input.ended === false && input.observedAtMs >= input.startMs;
 	}
 	return input.observedAtMs >= input.startMs;
 }
@@ -1072,7 +1111,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			eventId: string;
 			eventSlug: string;
 			sport: string;
-			soccer: boolean;
+			requiresLivePeriod: boolean;
 			startMs: number;
 			endMs: number;
 			ready: boolean;
@@ -1322,7 +1361,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			candidate: {
 				eventId: candidate.eventId,
 				eventSlug: candidate.eventSlug,
-				soccer: candidate.soccer,
+				requiresLivePeriod: candidate.requiresLivePeriod,
 				startMs: candidate.startMs,
 				ready: candidate.ready,
 				tokens: candidate.assignment.tokens,
@@ -1489,7 +1528,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					candidate: {
 						eventId: candidate.eventId,
 						eventSlug: candidate.eventSlug,
-						soccer: candidate.soccer,
+						requiresLivePeriod: candidate.requiresLivePeriod,
 						startMs: candidate.startMs,
 						tokens: candidate.assignment.tokens,
 					},
@@ -1752,6 +1791,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return (
 				sportAllowed(m) &&
 				m.state?.ended !== true &&
+				m.lifecyclePhase !== "terminal" &&
 				!(period !== null && TERMINAL_OR_POSTPONED_PERIODS.has(period)) &&
 				Number.isFinite(start) &&
 				start <= time + deps.lane.config.lookaheadMs &&
@@ -1765,21 +1805,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const startMsById = new Map<string, number>();
 		for (const m of eligible) {
 			const start = Date.parse(m.state?.startedAt ?? "");
-			if (!startMsById.has(m.conditionId) || m.sportTag === "soccer") {
+			if (!startMsById.has(m.conditionId) || m.requiresLivePeriod === true) {
 				startMsById.set(m.conditionId, start);
 			}
 		}
-		// Reuse the live universe structural gates while projecting the pregame phase.
-		const projected = eligible.map((m) => ({
-			...m,
-			state: m.state && {
-				...m.state,
-				startedAt: new Date(time).toISOString(),
-				period: "1H",
-				ended: false,
-			},
-		}));
-		const universe = buildMarketMakerUniverse(projected, time);
+		const universe = buildMarketMakerUniverse(eligible, time, {
+			admissionStage: "pre_start",
+		});
 		const inputs = universe.eligible.map((m) => ({
 			...m,
 			startedAtMs: time,
@@ -1791,6 +1823,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			liveSlots: deps.lane.config.observationSlots,
 			paperSlots: 0,
 			held: [],
+			admissionStage: "pre_start",
 		});
 		for (const entry of rankedResult.ranked) {
 			rankedUniverseMeta.set(entry.conditionId, {
@@ -1823,7 +1856,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		});
 		const specialized = eligible.map((m) => ({
 			...m,
-			state: m.state && { ...m.state, period: "1H", ended: false },
+			lifecyclePhase: "live" as const,
+			openingLive: true,
+			state: m.state && { ...m.state, period: "LIVE", ended: false },
 		}));
 		const selectionTime = time + deps.lane.config.lookaheadMs;
 		const ranked =
@@ -1918,8 +1953,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					if (!victim) continue;
 					discard(victim);
 				}
-				const soccer = market.sportTag?.trim().toLowerCase() === "soccer";
-				const assignment = marketMakerAssignment(deps.lane, id, tokens, soccer);
+				const requiresLivePeriod = market.requiresLivePeriod === true;
+				const assignment = marketMakerAssignment(
+					deps.lane,
+					id,
+					tokens,
+					requiresLivePeriod,
+				);
 				const facts = deps.createFeed(assignment);
 				const candidate = {
 					assignment,
@@ -1928,7 +1968,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					eventId: market.eventId,
 					eventSlug: market.eventSlug,
 					sport: marketSport(market) ?? "unknown",
-					soccer,
+					requiresLivePeriod,
 					startMs: Date.parse(market.state.startedAt),
 					endMs: Date.parse(market.endDate),
 					ready: false,

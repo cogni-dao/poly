@@ -1482,8 +1482,8 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 	});
 });
 
-describe("early LIVE and soccer live periods before startedAt (bug.5144)", () => {
-	it("quotes on explicit LIVE or soccer live periods with endedConfirmed=true before startedAt, and refuses pre_game otherwise", () => {
+describe("early LIVE and normalized lifecycle phases before startedAt (bug.5144, bug.5163)", () => {
+	it("quotes on explicit LIVE or normalized lifecyclePhase=live with endedConfirmed=true before startedAt, and refuses pre_game otherwise", () => {
 		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
 		const futureStart = NOW + 10 * 60_000;
 
@@ -1502,7 +1502,7 @@ describe("early LIVE and soccer live periods before startedAt (bug.5144)", () =>
 			),
 		).toMatchObject({ status: "ready", reason: "quoted" });
 
-		// soccer 1H with soccer=true and confirmed ended=false quotes before startedAt
+		// Period-gated 1H normalized to lifecyclePhase="live" with confirmed ended=false quotes before startedAt
 		expect(
 			plan(
 				input({
@@ -1512,13 +1512,15 @@ describe("early LIVE and soccer live periods before startedAt (bug.5144)", () =>
 						period: "1H",
 						ended: false,
 						endedConfirmed: true,
-						soccer: true,
+						lifecyclePhase: "live",
+						requiresLivePeriod: true,
+						openingLive: true,
 					},
 				}),
 			),
 		).toMatchObject({ status: "ready", reason: "quoted" });
 
-		// non-soccer 1H (e.g. NCAAB) before startedAt still refuses pre_game
+		// Non-period-gated 1H (e.g. NCAAB) normalized to lifecyclePhase="pre_start" before startedAt still refuses pre_game
 		expect(
 			plan(
 				input({
@@ -1528,7 +1530,9 @@ describe("early LIVE and soccer live periods before startedAt (bug.5144)", () =>
 						period: "1H",
 						ended: false,
 						endedConfirmed: true,
-						soccer: false,
+						lifecyclePhase: "pre_start",
+						requiresLivePeriod: false,
+						openingLive: true,
 					},
 				}),
 			),
@@ -1560,13 +1564,15 @@ describe("early LIVE and soccer live periods before startedAt (bug.5144)", () =>
 		}
 	});
 
-	it("round-trips endedConfirmed and soccer across splitMarketMakerInput and joinMarketMakerInput", () => {
+	it("round-trips endedConfirmed and normalized lifecycle flags across splitMarketMakerInput and joinMarketMakerInput", () => {
 		const sample = input({
 			game: {
 				startedAtMs: NOW + 60_000,
 				ended: false,
 				endedConfirmed: true,
-				soccer: true,
+				lifecyclePhase: "live",
+				requiresLivePeriod: true,
+				openingLive: true,
 				period: "1H",
 				observedAtMs: NOW - 1_000,
 			},

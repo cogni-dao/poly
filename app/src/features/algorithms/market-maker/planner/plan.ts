@@ -80,31 +80,23 @@ export const MARKET_MAKER_NOT_STARTED_PERIODS: ReadonlySet<string> = new Set([
 	"NOT_STARTED",
 ]);
 
-/** Soccer periods of live play; kept in `planner/` so purity holds. */
-export const MARKET_MAKER_SOCCER_LIVE_PERIODS: ReadonlySet<string> = new Set([
-	"1H",
-	"HT",
-	"2H",
-	"ET",
-	"BT",
-	"PEN",
-]);
+/** Sport-agnostic normalized lifecycle phase supplied by the adapter. */
+export type MarketMakerGameLifecyclePhase = "pre_start" | "live" | "terminal";
 
 /**
  * Pure parity gate shared by universe, lane, and planner: explicit `LIVE` (any
- * sport) or a confirmed live soccer period with explicit `ended === false`
- * counts as live even before scheduled `startedAt`.
+ * sport) or an adapter-normalized `lifecyclePhase === "live"` with explicit
+ * `ended === false` counts as live even before scheduled `startedAt`.
  */
 export function isMarketMakerEarlyLive(
 	period: string | null | undefined,
-	soccer: boolean,
 	endedConfirmed: boolean,
+	lifecyclePhase?: MarketMakerGameLifecyclePhase,
 ): boolean {
-	if (!endedConfirmed) return false;
+	if (!endedConfirmed || lifecyclePhase === "terminal") return false;
+	if (lifecyclePhase === "live") return true;
 	const normalized = period?.trim().toUpperCase() ?? null;
-	if (normalized === null) return false;
-	if (normalized === "LIVE") return true;
-	return soccer && MARKET_MAKER_SOCCER_LIVE_PERIODS.has(normalized);
+	return normalized === "LIVE";
 }
 
 /** An observation stamped further than this in the future is incoherent. */
@@ -201,8 +193,12 @@ export interface MarketMakerGameState {
 	 * Legacy `market-maker-facts-v1` snapshots omit this and fail closed before `startedAtMs`.
 	 */
 	readonly endedConfirmed?: boolean;
-	/** True when the market carries Gamma's `soccer` tag; keeps `1H`..`PEN` scoped to soccer. */
-	readonly soccer?: boolean;
+	/** Adapter-normalized lifecycle stage (`pre_start` | `live` | `terminal`). */
+	readonly lifecyclePhase?: MarketMakerGameLifecyclePhase;
+	/** True when this market requires an explicit live period to enter/stay live. */
+	readonly requiresLivePeriod?: boolean;
+	/** True only on opening-live phases eligible for initial session entry. */
+	readonly openingLive?: boolean;
 	readonly period: string | null;
 	readonly observedAtMs: number;
 }
@@ -231,8 +227,14 @@ export function marketMakerGameStateKey(
 			: String(game.startedAtMs);
 	const endedConfirmed =
 		game.endedConfirmed === undefined ? "na" : String(game.endedConfirmed);
-	const soccer = game.soccer === undefined ? "na" : String(game.soccer);
-	return `${started}|${String(game.ended)}|${endedConfirmed}|${soccer}|${period}`;
+	const lifecyclePhase = game.lifecyclePhase ?? "na";
+	const requiresLivePeriod =
+		game.requiresLivePeriod === undefined
+			? "na"
+			: String(game.requiresLivePeriod);
+	const openingLive =
+		game.openingLive === undefined ? "na" : String(game.openingLive);
+	return `${started}|${String(game.ended)}|${endedConfirmed}|${lifecyclePhase}|${requiresLivePeriod}|${openingLive}|${period}`;
 }
 
 /** Executed shares this family holds in the market (order ledger). */
@@ -1236,7 +1238,10 @@ export function planTwoSidedQuotes(
 
 	// LIVE_GAMES_ONLY — a fresh "over" observation is a safety fact: cancel
 	// every owned order even when another fact is missing or stale.
-	if (gameFresh && input.game?.ended === true) {
+	if (
+		gameFresh &&
+		(input.game?.ended === true || input.game?.lifecyclePhase === "terminal")
+	) {
 		return refuse(input, "game_over", "game_ended");
 	}
 	for (const token of input.tokens) {
@@ -1259,8 +1264,8 @@ export function planTwoSidedQuotes(
 		startedAtMs > nowMs &&
 		!isMarketMakerEarlyLive(
 			period,
-			input.game.soccer === true,
 			input.game.endedConfirmed === true,
+			input.game.lifecyclePhase,
 		)
 	) {
 		return refuse(input, "pre_game", "not_started");
