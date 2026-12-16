@@ -65,6 +65,7 @@ import {
   invalidateWalletDashboardSnapshot,
   useWalletDashboard,
 } from "../_hooks/useWalletDashboard";
+import { StaleRefetchNotice } from "./StaleRefetchNotice";
 import { TradingWalletBalanceBar } from "./TradingWalletBalanceBar";
 
 function formatDecimal(n: number | null, fractionDigits: number): string {
@@ -197,12 +198,15 @@ export function TradingWalletCard(): ReactElement {
         </div>
       </CardHeader>
       <CardContent className="px-5 pt-1 pb-4">
+        {!isLoading && isError && data ? (
+          <StaleRefetchNotice className="mb-3" />
+        ) : null}
         {isLoading ? (
           <div className="space-y-4">
             <div className="h-12 animate-pulse rounded bg-muted" />
             <div className="h-48 animate-pulse rounded bg-muted" />
           </div>
-        ) : isError || !data ? (
+        ) : !data ? (
           <p className="py-2 text-muted-foreground text-sm">
             Couldn&apos;t load trading wallet. Will retry shortly.
           </p>

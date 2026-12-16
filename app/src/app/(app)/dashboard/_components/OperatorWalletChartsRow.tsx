@@ -7,6 +7,7 @@ import type { ReactElement } from "react";
 import { Card, CardContent } from "@/components";
 import { TradesPerDayChart } from "@/features/wallet-analysis";
 import { useWalletDashboard } from "../_hooks/useWalletDashboard";
+import { StaleRefetchNotice } from "./StaleRefetchNotice";
 
 export function OperatorWalletChartsRow(): ReactElement {
   const dashboard = useWalletDashboard();
@@ -31,7 +32,10 @@ export function OperatorWalletChartsRow(): ReactElement {
   return (
     <Card>
       <CardContent className="px-5 py-4">
-        {isError ? (
+        {!isLoading && isError && data ? (
+          <StaleRefetchNotice className="mb-3" />
+        ) : null}
+        {!isLoading && !data ? (
           <div className="flex h-44 items-center justify-center text-center text-muted-foreground text-sm">
             Couldn&apos;t load trade volume. Will retry shortly.
           </div>

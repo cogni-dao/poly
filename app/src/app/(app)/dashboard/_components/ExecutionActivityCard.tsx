@@ -77,6 +77,7 @@ import {
   invalidateWalletDashboardSnapshot,
   useWalletDashboard,
 } from "../_hooks/useWalletDashboard";
+import { StaleRefetchNotice } from "./StaleRefetchNotice";
 
 type ExecutionView = "positions" | "markets";
 
@@ -178,8 +179,10 @@ export function ExecutionActivityCard({
     algorithmList.find((item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID)
       ?.observation?.slate ?? null;
   const executionData = dashboard.data?.execution;
+  const hasExecutionData = executionData !== undefined;
   const isPaperAccount = dashboard.data?.overview?.account_kind === "paper";
-  const actionsAllowed = dashboard.data?.facts.positions.actionsAllowed === true;
+  const actionsAllowed =
+    dashboard.data?.facts?.positions?.actionsAllowed === true;
   useEffect(() => {
     if (!executionData) return;
     const liveIds = new Set(
@@ -278,6 +281,13 @@ export function ExecutionActivityCard({
       </CardHeader>
 
       <CardContent className="p-0">
+        {!isExecutionLoading &&
+        isExecutionError &&
+        dashboard.data !== undefined ? (
+          <div className="px-5 pb-3">
+            <StaleRefetchNotice />
+          </div>
+        ) : null}
         {accessWarning ? (
           <p
             className="px-5 py-6 text-center text-muted-foreground text-sm"
@@ -294,8 +304,8 @@ export function ExecutionActivityCard({
             closedPositionCount={executionData?.closed_position_count}
             closedPositions={closedPositions}
             warnings={executionData?.warnings ?? []}
+            hasData={hasExecutionData}
             isLoading={isExecutionLoading}
-            isError={isExecutionError}
             onPositionAction={actionsAllowed ? handlePositionAction : undefined}
             actionsAllowed={actionsAllowed}
             isPaperAccount={isPaperAccount}
@@ -310,8 +320,8 @@ export function ExecutionActivityCard({
             groups={executionData?.market_groups ?? []}
             slate={makerSlate}
             warnings={executionData?.warnings ?? []}
+            hasData={hasExecutionData}
             isLoading={isExecutionLoading}
-            isError={isExecutionError}
             interval={dashboard.interval}
             onIntervalChange={dashboard.setInterval}
           />
@@ -325,16 +335,16 @@ function MarketGroupsPanel({
   groups,
   slate,
   warnings,
+  hasData,
   isLoading,
-  isError,
   interval,
   onIntervalChange,
 }: {
   groups: readonly WalletExecutionMarketGroup[];
   slate: PolyAlgorithmSlate | null;
   warnings: readonly { code: string; message: string }[];
+  hasData: boolean;
   isLoading: boolean;
-  isError: boolean;
   interval: PolyWalletOverviewInterval;
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
 }): ReactElement {
@@ -349,7 +359,7 @@ function MarketGroupsPanel({
     [groups, slate]
   );
 
-  if (isError) {
+  if (!isLoading && !hasData) {
     return (
       <p className="px-5 py-6 text-center text-muted-foreground text-sm">
         Failed to load market exposure. Try again shortly.
@@ -482,8 +492,8 @@ function PositionsPanel({
   closedPositionCount,
   closedPositions,
   warnings,
+  hasData,
   isLoading,
-  isError,
   onPositionAction,
   actionsAllowed,
   isPaperAccount,
@@ -498,8 +508,8 @@ function PositionsPanel({
   closedPositionCount?: number | null | undefined;
   closedPositions: readonly WalletPosition[];
   warnings: readonly { code: string; message: string }[];
+  hasData: boolean;
   isLoading: boolean;
-  isError: boolean;
   onPositionAction?:
     | ((position: WalletPosition, action: "close" | "redeem") => void)
     | undefined;
@@ -513,7 +523,7 @@ function PositionsPanel({
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("live");
 
-  if (isError) {
+  if (!isLoading && !hasData) {
     return (
       <p className="px-5 py-6 text-center text-muted-foreground text-sm">
         Failed to load execution data. Try again shortly.

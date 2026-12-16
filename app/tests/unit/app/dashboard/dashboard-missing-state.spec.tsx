@@ -21,6 +21,8 @@ const state = vi.hoisted(() => ({
   overview: undefined as unknown,
   execution: undefined as unknown,
   actionsAllowed: true,
+  isLoading: false,
+  isError: false,
   setInterval: vi.fn(),
 }));
 
@@ -53,8 +55,8 @@ vi.mock("@/app/(app)/dashboard/_hooks/useWalletDashboard", () => ({
             execution: state.execution,
             facts: { positions: { actionsAllowed: state.actionsAllowed } },
           },
-    isLoading: false,
-    isError: false,
+    isLoading: state.isLoading,
+    isError: state.isError,
     interval: "1W",
     setInterval: state.setInterval,
   }),
@@ -73,6 +75,15 @@ vi.mock("@/components", async () => {
 
   return {
     AddressChip: ({ address }: { address: string }) => <span>{address}</span>,
+    Button: ({
+      children,
+      variant: _variant,
+      ...props
+    }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: string }) => (
+      <button type="button" {...props}>
+        {children}
+      </button>
+    ),
     Card: ({ children }: { children: ReactNode }) => (
       <section>{children}</section>
     ),
@@ -193,6 +204,12 @@ import { TradingWalletCard } from "@/app/(app)/dashboard/_components/TradingWall
 describe("dashboard missing read-model states", () => {
   beforeEach(() => {
     window.history.replaceState(null, "", "/");
+    state.overview = undefined;
+    state.execution = undefined;
+    state.actionsAllowed = true;
+    state.isLoading = false;
+    state.isError = false;
+    state.setInterval.mockClear();
   });
 
   it("shows known cash but withholds Total and the empty-wallet CTA", () => {
@@ -861,5 +878,155 @@ describe("dashboard missing read-model states", () => {
     expect(screen.getByTestId("trade-volume")).toHaveTextContent(
       "2026-10-02T10:00:00.000Z:2|2026-10-02T11:00:00.000Z:3"
     );
+  });
+
+  it("renders blocking error states when initial load fails with no cached data", () => {
+    state.isError = true;
+
+    const { unmount } = render(<TradingWalletCard />);
+    expect(
+      screen.getByText("Couldn't load trading wallet. Will retry shortly.")
+    ).toBeInTheDocument();
+    unmount();
+
+    const charts = render(<OperatorWalletChartsRow />);
+    expect(
+      screen.getByText("Couldn't load trade volume. Will retry shortly.")
+    ).toBeInTheDocument();
+    charts.unmount();
+
+    render(<ExecutionActivityCard />);
+    expect(
+      screen.getByText("Failed to load market exposure. Try again shortly.")
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
+    expect(
+      screen.getByText("Failed to load execution data. Try again shortly.")
+    ).toBeInTheDocument();
+  });
+
+  it("preserves loaded wallet, onboarding, charts, markets, positions, and accessWarning cards on refetch errors", () => {
+    state.isError = true;
+    state.overview = {
+      configured: true,
+      connected: true,
+      freshness: "live",
+      address: "0x1111111111111111111111111111111111111111",
+      interval: "1W",
+      capturedAt: "2026-10-02T12:00:00.000Z",
+      pol_gas: 1,
+      usdc_available: 12.5,
+      usdc_locked: 0,
+      usdc_positions_mtm: 0,
+      usdc_total: 12.5,
+      open_orders: 0,
+      positions_synced_at: "2026-10-02T12:00:00.000Z",
+      positions_sync_age_ms: 0,
+      positions_stale: false,
+      pnlHistory: [{ t: "2026-10-02T12:00:00.000Z", pnl: 1.5 }],
+      warnings: [],
+    };
+    state.execution = {
+      address: "0x1111111111111111111111111111111111111111",
+      freshness: "read_model",
+      capturedAt: "2026-10-02T12:00:00.000Z",
+      tradeActivity: {
+        bucketUnit: "day",
+        buckets: [{ start: "2026-10-02T00:00:00.000Z", n: 4 }],
+      },
+      live_positions: [],
+      market_groups: [
+        { groupKey: "market-1", status: "live", edgeGapPct: 0.1, lines: [] },
+      ],
+      closed_positions: [],
+      warnings: [],
+    };
+
+    const wallet = render(<TradingWalletCard />);
+    expect(screen.getByText("balance bar")).toBeInTheDocument();
+    expect(screen.getByText("Trading P/L before fees")).toBeInTheDocument();
+    expect(
+      screen.getByText("Refresh failed — showing last saved snapshot.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Couldn't load trading wallet. Will retry shortly.")
+    ).not.toBeInTheDocument();
+    state.isError = false;
+    wallet.rerender(<TradingWalletCard />);
+    expect(
+      screen.queryByText("Refresh failed — showing last saved snapshot.")
+    ).not.toBeInTheDocument();
+    state.isError = true;
+    wallet.unmount();
+
+    state.overview = {
+      configured: true,
+      connected: false,
+      freshness: "read_model",
+      address: null,
+      interval: "1W",
+      capturedAt: "2026-10-02T12:00:00.000Z",
+      pol_gas: null,
+      usdc_available: null,
+      usdc_locked: null,
+      usdc_positions_mtm: null,
+      usdc_total: null,
+      open_orders: null,
+      positions_synced_at: null,
+      positions_sync_age_ms: null,
+      positions_stale: false,
+      pnlHistory: [],
+      warnings: [{ code: "no_trading_wallet", message: "missing" }],
+    };
+    const onboarding = render(<TradingWalletCard />);
+    expect(
+      screen.getByText("No trading account exists for this login yet.")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Refresh failed — showing last saved snapshot.")
+    ).toBeInTheDocument();
+    onboarding.unmount();
+
+    const charts = render(<OperatorWalletChartsRow />);
+    expect(screen.getByTestId("trade-volume")).toHaveTextContent(
+      "2026-10-02T00:00:00.000Z:4"
+    );
+    expect(
+      screen.getByText("Refresh failed — showing last saved snapshot.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Couldn't load trade volume. Will retry shortly.")
+    ).not.toBeInTheDocument();
+    charts.unmount();
+
+    const execution = render(<ExecutionActivityCard />);
+    expect(screen.getByText("markets table")).toBeInTheDocument();
+    expect(
+      screen.getByText("Refresh failed — showing last saved snapshot.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Failed to load market exposure. Try again shortly.")
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
+    expect(screen.getByText("No open positions.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Refresh failed — showing last saved snapshot.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Failed to load execution data. Try again shortly.")
+    ).not.toBeInTheDocument();
+    execution.unmount();
+
+    state.execution = {
+      ...(state.execution as Record<string, unknown>),
+      warnings: [{ code: "no_trading_wallet", message: "missing" }],
+    };
+    render(<ExecutionActivityCard />);
+    expect(screen.getByText("Connect a wallet on Money.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Refresh failed — showing last saved snapshot.")
+    ).toBeInTheDocument();
   });
 });
