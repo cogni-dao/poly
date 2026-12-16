@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { MarketMakerPlannerConfigSchema } from "@cogni/poly-node-contracts";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -20,6 +21,7 @@ import {
 	joinMarketMakerInput,
 	MARKET_MAKER_VENUE_MIN_ORDER_USDC,
 	type MarketMakerConfig,
+	MarketMakerConfigSchema,
 	type MarketMakerInput,
 	type MarketMakerOwnOrder,
 	type MarketMakerPlan,
@@ -2912,5 +2914,705 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		});
 		expect(afterNewFill.reason).toBe("filled_leg_pause");
 		expect(afterNewFill.orders.map((o) => o.tokenId)).toEqual([B]);
+	});
+});
+
+describe("poly.market-maker.two-sided version 2 multi-level quote ladder (task.1791071107)", () => {
+	const V2: MarketMakerConfig = {
+		...DEFAULT_MARKET_MAKER_CONFIG,
+		engineVersion: "v2",
+		levels: 3,
+		levelStepTicks: 1,
+		inventoryCapShares: 25,
+		marketCapUsd: 100,
+		realizedLegCap: true,
+		cancelP95Ms: 5_000, // h = 2c
+	};
+	const ladderSummary = (result: MarketMakerPlan) =>
+		result.quotes.map((q) => [q.tokenId, q.level, q.limitPrice, q.shares]);
+
+	it("validates levels, levelStepTicks, and levelSizeShares identically across schemas without affecting v0/v1", () => {
+		expect(MarketMakerPlannerConfigSchema.safeParse(V2).success).toBe(true);
+		expect(MarketMakerConfigSchema.safeParse(V2).success).toBe(true);
+		const withSizes: MarketMakerConfig = {
+			...V2,
+			levelStepTicks: 2,
+			levelSizeShares: [5, 7, 10],
+		};
+		expect(MarketMakerPlannerConfigSchema.safeParse(withSizes).success).toBe(
+			true,
+		);
+		expect(MarketMakerConfigSchema.safeParse(withSizes).success).toBe(true);
+
+		for (const bad of [
+			{ ...DEFAULT_MARKET_MAKER_CONFIG, engineVersion: "v0", levels: 2 },
+			{ ...DEFAULT_MARKET_MAKER_CONFIG, engineVersion: "v1", levels: 2 },
+			{
+				...DEFAULT_MARKET_MAKER_CONFIG,
+				engineVersion: "v1",
+				levelStepTicks: 1,
+			},
+			{
+				...DEFAULT_MARKET_MAKER_CONFIG,
+				engineVersion: "v1",
+				levelSizeShares: [5],
+			},
+			{ ...V2, levelStepTicks: 0 },
+			{ ...V2, levelStepTicks: 1.5 },
+			{ ...V2, levelSizeShares: [5, 6] },
+			{ ...V2, levelSizeShares: [5, 0, 5] },
+			{ ...V2, levels: 4 },
+		]) {
+			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
+			expect(MarketMakerConfigSchema.safeParse(bad).success).toBe(false);
+			expect(plan(input(), bad as MarketMakerConfig)).toMatchObject({
+				status: "blocked",
+				reason: "invalid_input",
+				detail: "config",
+			});
+		}
+	});
+
+	it("quotes a 3-level ladder (h, h+step, h+2*step) with uniform or levelSizeShares sizing and enforces pairSum + post-only at every level", () => {
+		const sym = [
+			token(A, "Lakers", 0.49, 0.51),
+			token(B, "Celtics", 0.49, 0.51),
+		];
+		const uniform = plan(input({ tokens: sym }), V2);
+		expect(uniform.reason).toBe("quoted");
+		expect(ladderSummary(uniform)).toEqual([
+			[A, 0, 0.48, 5],
+			[B, 0, 0.48, 5],
+			[A, 1, 0.47, 5],
+			[B, 1, 0.47, 5],
+			[A, 2, 0.46, 5],
+			[B, 2, 0.46, 5],
+		]);
+		expect(uniform.diagnostics.levelsEmitted).toEqual([3, 3]);
+		expect(uniform.diagnostics.levelPruneReason).toBeNull();
+
+		const custom = plan(input({ tokens: sym }), {
+			...V2,
+			levelStepTicks: 2,
+			levelSizeShares: [5, 7, 10],
+		});
+		expect(ladderSummary(custom)).toEqual([
+			[A, 0, 0.48, 5],
+			[B, 0, 0.48, 5],
+			[A, 1, 0.46, 7],
+			[B, 1, 0.46, 7],
+			[A, 2, 0.44, 10],
+			[B, 2, 0.44, 10],
+		]);
+		for (let k = 0; k < 3; k += 1) {
+			const pair = custom.quotes.filter((q) => q.level === k);
+			expect(
+				(pair[0]?.limitPrice ?? 0) + (pair[1]?.limitPrice ?? 0),
+			).toBeLessThanOrEqual(V2.pairSum + 1e-9);
+			expect(pair[0]?.limitPrice).toBeLessThan(0.51);
+			expect(pair[1]?.limitPrice).toBeLessThan(0.51);
+		}
+	});
+
+	it("enforces unmatched held VWAP guard across every level even if realizedLegCap=false, and raises cheaper deeper levels to >= $1 venue floor", () => {
+		// Unmatched A (5 @ 0.62 -> capB = 0.37): B caps at 0.37, 0.36, 0.35 across levels 0..2; skew=round(2*5/100)=0.
+		const heavyBook = [
+			token(A, "Spurs", 0.59, 0.61), // mid 0.60, h=1c -> base 0.59
+			token(B, "Celtics", 0.39, 0.41), // mid 0.40, h=1c -> base 0.39 -> VWAP cap 0.37
+		];
+		const vwapGuarded = plan(
+			input({
+				tokens: heavyBook,
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 3.1 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{
+				...V2,
+				cancelP95Ms: 1_500, // h = 1c
+				inventoryCapShares: 100,
+				realizedLegCap: false,
+			},
+		);
+		expect(ladderSummary(vwapGuarded)).toEqual([
+			[A, 0, 0.59, 5],
+			[B, 0, 0.37, 5],
+			[A, 1, 0.58, 5],
+			[B, 1, 0.36, 5],
+			[A, 2, 0.57, 5],
+			[B, 2, 0.35, 5],
+		]);
+		expect(vwapGuarded.diagnostics.realizedLegCaps).toEqual([null, 0.37]);
+
+		// Venue $1 minimum raises cheaper deeper levels: A mid=0.22, h=1c -> A0=0.21 (5sh), A1=0.20 (5sh), A2=0.19 (6sh).
+		const cheapA = [
+			token(A, "Underdog", 0.21, 0.23),
+			token(B, "Favorite", 0.77, 0.79),
+		];
+		const floored = plan(input({ tokens: cheapA }), {
+			...V2,
+			cancelP95Ms: 1_500,
+		});
+		expect(ladderSummary(floored)).toEqual([
+			[A, 0, 0.21, 5],
+			[B, 0, 0.77, 5],
+			[A, 1, 0.2, 5],
+			[B, 1, 0.76, 5],
+			[A, 2, 0.19, 6],
+			[B, 2, 0.75, 6],
+		]);
+		for (const q of floored.quotes) {
+			expect(q.sizeUsdc).toBeGreaterThanOrEqual(
+				MARKET_MAKER_VENUE_MIN_ORDER_USDC - 1e-9,
+			);
+		}
+	});
+
+	it("omits incremental levels >= k deterministically when cumulative marketCapUsd, inventoryCapShares, or below_tick is reached", () => {
+		const sym = [
+			token(A, "Lakers", 0.49, 0.51),
+			token(B, "Celtics", 0.49, 0.51),
+		];
+		// marketCapUsd = 10: k=0 (4.80) + k=1 (4.70) = 9.50 <= 10; k=2 (+4.60 = 14.10) pruned cleanly.
+		const capPruned = plan(input({ tokens: sym }), { ...V2, marketCapUsd: 10 });
+		expect(capPruned.reason).toBe("quoted");
+		expect(ladderSummary(capPruned)).toEqual([
+			[A, 0, 0.48, 5],
+			[B, 0, 0.48, 5],
+			[A, 1, 0.47, 5],
+			[B, 1, 0.47, 5],
+		]);
+		expect(capPruned.diagnostics).toMatchObject({
+			plannedCostUsdc: 9.5,
+			levelsEmitted: [2, 2],
+			levelPruneReason: "market_cap",
+		});
+
+		// Level-size [5, 8, 5] under inventoryCapShares = 10 prunes BOTH k=1 and k=2 deterministically (>= k).
+		const monotonicCap = plan(input({ tokens: sym }), {
+			...V2,
+			inventoryCapShares: 10,
+			levelSizeShares: [5, 8, 5],
+		});
+		expect(ladderSummary(monotonicCap)).toEqual([
+			[A, 0, 0.48, 5],
+			[B, 0, 0.48, 5],
+		]);
+		expect(monotonicCap.diagnostics).toMatchObject({
+			levelsEmitted: [1, 1],
+			levelPruneReason: "inventory_cap",
+		});
+
+		// Asymmetric inventoryCapShares = 15 with unmatched A = 5 -> A gets k=0,1 (5+10=15), omits A:2; B gets k=0,1,2.
+		const asymInv = plan(
+			input({
+				tokens: sym,
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.4 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V2, inventoryCapShares: 15 },
+		);
+		expect(asymInv.reason).toBe("quoted");
+		expect(asymInv.quotes.map((q) => [q.tokenId, q.level])).toEqual([
+			[A, 0],
+			[B, 0],
+			[A, 1],
+			[B, 1],
+			[B, 2],
+		]);
+		expect(asymInv.diagnostics).toMatchObject({
+			levelsEmitted: [2, 3],
+			levelPruneReason: "inventory_cap",
+		});
+
+		// Paired floor at k=2 (0.19) is 6 shares (breaches both A=5+10+6 and B=0+10+6);
+		// solo floor for B (0.74) is 5 shares (0+10+5<=15), so B:2 still emits cleanly!
+		const asymmetricFloor = [
+			token(A, "Underdog", 0.22, 0.24), // mid 0.23, h=1 -> base 0.22, skew -1 -> A0=0.21, A1=0.20, A2=0.19 (6sh)
+			token(B, "Favorite", 0.76, 0.78), // mid 0.77, h=1 -> B0=0.76, B1=0.75, B2=0.74 (5sh)
+		];
+		const soloFallback = plan(
+			input({
+				tokens: asymmetricFloor,
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 1.0 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V2, cancelP95Ms: 1_500, inventoryCapShares: 15 },
+		);
+		expect(
+			soloFallback.quotes.map((q) => [q.tokenId, q.level, q.shares]),
+		).toEqual([
+			[A, 0, 5],
+			[B, 0, 5],
+			[A, 1, 5],
+			[B, 1, 5],
+			[B, 2, 5],
+		]);
+		expect(soloFallback.diagnostics).toMatchObject({
+			levelsEmitted: [2, 3],
+			levelPruneReason: "inventory_cap",
+		});
+
+		// Heavy A past cap at level 0 (unmatched 11 + size 5 = 16 > 15) -> reason="inventory_cap", B keeps 3 levels.
+		const fullWithhold = plan(
+			input({
+				tokens: sym,
+				account: {
+					holdings: [{ tokenId: A, shares: 11, costUsdc: 5.28 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V2, inventoryCapShares: 15 },
+		);
+		expect(fullWithhold.reason).toBe("inventory_cap");
+		expect(fullWithhold.diagnostics.withheldTokenId).toBe(A);
+		expect(fullWithhold.quotes.map((q) => [q.tokenId, q.level])).toEqual([
+			[B, 0],
+			[B, 1],
+			[B, 2],
+		]);
+
+		// Level-0 market_cap refusal retains unmatchedShares and cancels all resting multi-level orders.
+		const capRefused = plan(
+			input({
+				tokens: sym,
+				account: {
+					holdings: [{ tokenId: A, shares: 20, costUsdc: 9 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+				ownOrders: [order("l0", A, 0.48), order("l1", A, 0.47)],
+			}),
+			{ ...V2, marketCapUsd: 10, inventoryCapShares: 25 },
+		);
+		expect(capRefused).toMatchObject({
+			reason: "market_cap",
+			detail: "planned_plus_held",
+			intents: [],
+		});
+		expect(capRefused.diagnostics.unmatchedShares).toEqual([20, 0]);
+		expect(capRefused.cancels).toHaveLength(2);
+
+		// Below-tick pruning: bidA0 = 0.02 -> k=0 (0.02), k=1 (0.01), k=2 omitted on A while B continues.
+		const nearZero = [
+			token(A, "Longshot", 0.02, 0.04, 0.01), // mid 0.03, h=1c -> A0=0.02
+			token(B, "Lock", 0.96, 0.98, 0.01), // mid 0.97, h=1c -> B0=0.96
+		];
+		const tickPruned = plan(input({ tokens: nearZero }), {
+			...V2,
+			cancelP95Ms: 1_500,
+			levels: 3,
+			inventoryCapShares: 200,
+			marketCapUsd: 500,
+		});
+		expect(
+			tickPruned.quotes.map((q) => [q.tokenId, q.level, q.limitPrice]),
+		).toEqual([
+			[A, 0, 0.02],
+			[B, 0, 0.96],
+			[A, 1, 0.01],
+			[B, 1, 0.95],
+			[B, 2, 0.94],
+		]);
+		expect(tickPruned.diagnostics).toMatchObject({
+			levelsEmitted: [2, 3],
+			levelPruneReason: "below_tick",
+		});
+	});
+
+	it("matches owned orders by (tokenId, level), retires removed levels, and enforces multi-level pause, quote-hold, and Rule 6 stale checks", () => {
+		const sym = [
+			token(A, "Lakers", 0.49, 0.51),
+			token(B, "Celtics", 0.49, 0.51),
+		];
+		const initial = plan(input({ tokens: sym }), V2);
+		const resting: MarketMakerOwnOrder[] = initial.quotes.map((q) => ({
+			orderId: `ord-${q.tokenId}-${q.level}`,
+			tokenId: q.tokenId,
+			level: q.level,
+			limitPrice: q.limitPrice,
+			shares: q.shares,
+		}));
+
+		expect(plan(input({ tokens: sym, ownOrders: resting }), V2)).toMatchObject({
+			status: "no_action",
+			reason: "quoted",
+			intents: [],
+			cancels: [],
+		});
+		expect(
+			staleOwnedBids({ nowMs: NOW, tokens: sym, ownOrders: resting }, V2),
+		).toEqual([]);
+
+		// Only level 1 size changes (5 -> 7): L0 & L2 keep resting; only L1 replaces.
+		const partialDiff = plan(input({ tokens: sym, ownOrders: resting }), {
+			...V2,
+			levelSizeShares: [5, 7, 5],
+		});
+		expect(partialDiff.cancels).toEqual([
+			{ orderId: "ord-1001-1", tokenId: A, level: 1, reason: "replaced" },
+			{ orderId: "ord-1002-1", tokenId: B, level: 1, reason: "replaced" },
+		]);
+		expect(
+			partialDiff.intents.map((q) => [q.tokenId, q.level, q.shares]),
+		).toEqual([
+			[A, 1, 7],
+			[B, 1, 7],
+		]);
+
+		// Reducing levels from 3 -> 1 retires levels 1 and 2 cleanly.
+		const retired = plan(input({ tokens: sym, ownOrders: resting }), {
+			...V2,
+			levels: 1,
+		});
+		expect(retired.cancels).toEqual([
+			{ orderId: "ord-1001-1", tokenId: A, level: 1, reason: "replaced" },
+			{ orderId: "ord-1001-2", tokenId: A, level: 2, reason: "replaced" },
+			{ orderId: "ord-1002-1", tokenId: B, level: 1, reason: "replaced" },
+			{ orderId: "ord-1002-2", tokenId: B, level: 2, reason: "replaced" },
+		]);
+		expect(retired.intents).toEqual([]);
+
+		// Fair drop within 1 tick of A's L0 (0.48) flags A L0 stale immediately while L1 (0.47) & L2 (0.46) wait cleanly unless ask <= bid.
+		const droppedSym = [
+			token(A, "Lakers", 0.47, 0.49), // mid = 0.48 -> 0.48 - 0.48 = 0 < 0.01 (L0 stale), 0.48 - 0.47 = 0.01 >= 0.01 (L1 safe)
+			token(B, "Celtics", 0.51, 0.53),
+		];
+		expect(
+			staleOwnedBids(
+				{ nowMs: NOW, tokens: droppedSym, ownOrders: resting },
+				V2,
+			).map((c) => [c.orderId, c.level, c.reason]),
+		).toEqual([["ord-1001-0", 0, "stale_bid"]]);
+
+		// Per-level quote-hold + recent fill pause across multi-level ladder.
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const gameKey = marketMakerGameStateKey(baseGame);
+		const ladderCfg: MarketMakerConfig = {
+			...V2,
+			levels: 2,
+			levelStepTicks: 1,
+			levelSizeShares: [5, 7],
+		};
+		const metaResting: MarketMakerOwnOrder[] = [
+			{
+				orderId: "a0",
+				tokenId: A,
+				level: 0,
+				limitPrice: 0.47,
+				shares: 5,
+				placedAtMs: NOW - 10_000,
+				fairAtPlacement: 0.5,
+				gameStateKeyAtPlacement: gameKey,
+			},
+			{
+				orderId: "b0",
+				tokenId: B,
+				level: 0,
+				limitPrice: 0.48,
+				shares: 5,
+				placedAtMs: NOW - 10_000,
+				fairAtPlacement: 0.5,
+				gameStateKeyAtPlacement: gameKey,
+			},
+			{
+				orderId: "a1",
+				tokenId: A,
+				level: 1,
+				limitPrice: 0.46,
+				shares: 7,
+				placedAtMs: NOW - 10_000,
+				fairAtPlacement: 0.5,
+				gameStateKeyAtPlacement: gameKey,
+			},
+			{
+				orderId: "b1",
+				tokenId: B,
+				level: 1,
+				limitPrice: 0.47,
+				shares: 7,
+				placedAtMs: NOW - 10_000,
+				fairAtPlacement: 0.5,
+				gameStateKeyAtPlacement: gameKey,
+			},
+		];
+		// 1-tick fair shift (0.50 -> 0.51): |0.51 - 0.50| = 0.01 < requoteTicks(2) -> holds all 4 resting orders!
+		const smallShift = [
+			token(A, "Lakers", 0.5, 0.52),
+			token(B, "Celtics", 0.48, 0.5),
+		];
+		expect(
+			plan(input({ tokens: smallShift, ownOrders: metaResting }), ladderCfg),
+		).toMatchObject({
+			status: "no_action",
+			reason: "quoted",
+			intents: [],
+			cancels: [],
+		});
+
+		// Recent fill on A cancels ALL A levels (`filled_leg_pause`) and bypasses hold on ALL B levels.
+		const paused = plan(
+			input({
+				tokens: smallShift,
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+					lastFillAtByToken: { [A]: NOW - 5_000 },
+				},
+				ownOrders: metaResting,
+			}),
+			{ ...ladderCfg, inventoryCapShares: 25 },
+		);
+		expect(paused.reason).toBe("filled_leg_pause");
+		expect(
+			paused.cancels
+				.filter((c) => c.tokenId === A)
+				.map((c) => [c.orderId, c.level, c.reason]),
+		).toEqual([
+			["a0", 0, "filled_leg_pause"],
+			["a1", 1, "filled_leg_pause"],
+		]);
+		expect(paused.intents.map((q) => [q.tokenId, q.level])).toEqual([
+			[B, 0],
+			[B, 1],
+		]);
+
+		// staleOwnedBids guards invalid order.level or non-positive levelStepTicks.
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: sym,
+					ownOrders: [
+						{
+							orderId: "bad-neg",
+							tokenId: A,
+							level: -1,
+							limitPrice: 0.5,
+							shares: 5,
+						},
+						{
+							orderId: "bad-nan",
+							tokenId: A,
+							level: 1.5,
+							limitPrice: 0.5,
+							shares: 5,
+						},
+					],
+				},
+				ladderCfg,
+			),
+		).toEqual([]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: sym,
+					ownOrders: [
+						{ orderId: "a0", tokenId: A, level: 0, limitPrice: 0.5, shares: 5 },
+					],
+				},
+				{ ...ladderCfg, levelStepTicks: -1 },
+			),
+		).toEqual([]);
+	});
+
+	it("emits multi-level orders and level-segmented decision telemetry through runtime", async () => {
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "a-v2",
+				billingAccountId: "acct-v2",
+				createdByUserId: "user-v2",
+				conditionId: CONDITION,
+				tokens: [
+					{ tokenId: A, outcome: "Lakers" },
+					{ tokenId: B, outcome: "Celtics" },
+				],
+				config: { ...V2, levels: 2, levelStepTicks: 2 },
+			},
+			targetId: "t-v2",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: {
+				current: () => ({
+					conditionId: CONDITION,
+					tokens: [
+						token(A, "Lakers", 0.49, 0.51),
+						token(B, "Celtics", 0.49, 0.51),
+					],
+					game: { ...baseGame, observedAtMs: NOW - 1_000 },
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [],
+			now: () => NOW,
+		});
+		await runtime.refreshAccount();
+		const decision = await runtime.decide({
+			nowMs: NOW,
+			correlationId: "s-v2:1",
+			trigger: { reason: "book_change", observedAtMs: NOW },
+			ownOrders: [],
+		});
+		expect(
+			decision.orders.map((o) => [o.tokenId, o.level, o.limitPrice]),
+		).toEqual([
+			[A, 0, 0.48],
+			[B, 0, 0.48],
+			[A, 1, 0.46],
+			[B, 1, 0.46],
+		]);
+		expect(decision.record).toMatchObject({
+			plan: {
+				quote_levels: {
+					levels_config: 2,
+					level_step_ticks: 2,
+					levels_emitted: [2, 2],
+					prune_reason: null,
+				},
+			},
+		});
+	});
+
+	it("never breaches inventoryCap in solo fallback, preserves withheld diagnostics on skewed/paused heavy legs, and refuses active crossing", () => {
+		// 1. Level-0 asymmetric floor solo fallback: A needs 5sh (5+5<=10), B needs 7sh (0+7<=10), paired=7sh breaches A (5+7>10).
+		const asymL0 = plan(
+			input({
+				tokens: [token(A, "Fav", 0.83, 0.85), token(B, "Dog", 0.15, 0.17)],
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 4.15 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V2, levels: 1, inventoryCapShares: 10, cancelP95Ms: 1_500 },
+		);
+		expect(asymL0).toMatchObject({
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(asymL0.diagnostics.withheldTokenId).toBe(A);
+		expect(asymL0.quotes.map((q) => [q.tokenId, q.level, q.shares])).toEqual([
+			[B, 0, 7],
+		]);
+
+		// 2. Level-1 asymmetric floor solo fallback: A holds 2; L0 takes 6sh (A: 2+6=8<=13);
+		// L1 solo floors A=5 (2+6+5=13<=13), B=7 (0+6+7=13<=13), paired=7 -> A@1 stops at inventory_cap, B@1 emits 7sh.
+		const asymL1 = plan(
+			input({
+				tokens: [token(A, "Fav", 0.81, 0.83), token(B, "Dog", 0.17, 0.19)],
+				account: {
+					holdings: [{ tokenId: A, shares: 2, costUsdc: 1.62 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V2, levels: 2, inventoryCapShares: 13, cancelP95Ms: 1_500 },
+		);
+		expect(asymL1.quotes.map((q) => [q.tokenId, q.level, q.shares])).toEqual([
+			[A, 0, 6],
+			[B, 0, 6],
+			[B, 1, 7],
+		]);
+		expect(asymL1.diagnostics).toMatchObject({
+			levelsEmitted: [1, 2],
+			levelPruneReason: "inventory_cap",
+		});
+
+		// 3. Heavy withheld leg skewed below 1 tick (or with huge $1 floor) still reports inventory_cap & never inflates B's size/cap.
+		const skewedBelowTick = plan(
+			input({
+				tokens: [
+					token(A, "Longshot", 0.02, 0.04),
+					token(B, "Lock", 0.96, 0.98),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 101, costUsdc: 2.02 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V2, levels: 2, inventoryCapShares: 10, marketCapUsd: 200 },
+		);
+		expect(skewedBelowTick).toMatchObject({
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(skewedBelowTick.diagnostics).toMatchObject({
+			withheldTokenId: A,
+			sizeShares: 5,
+			inventoryCapShares: 10,
+			levelsEmitted: [0, 2],
+		});
+		expect(
+			skewedBelowTick.quotes.map((q) => [q.tokenId, q.level, q.shares]),
+		).toEqual([
+			[B, 0, 5],
+			[B, 1, 5],
+		]);
+
+		// 4. Heavy withheld leg under tight pairSum does not trigger false pair_too_dear, and prioritizes inventory_cap over filled_leg_pause.
+		const withheldTightPair = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 11, costUsdc: 3.3 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+					lastFillAtByToken: { [A]: NOW - 5_000 },
+				},
+			}),
+			{
+				...V2,
+				levels: 2,
+				pairSum: 0.95,
+				inventoryCapShares: 10,
+				cancelP95Ms: 1_500,
+			},
+		);
+		expect(withheldTightPair).toMatchObject({
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(withheldTightPair.diagnostics.withheldTokenId).toBe(A);
+		expect(withheldTightPair.quotes.map((q) => [q.tokenId, q.level])).toEqual([
+			[B, 0],
+			[B, 1],
+		]);
+
+		// 5. Fast-dropping ask below lagged 5s smoothed fair refuses would_cross (consistent with v1 NEVER_CROSS).
+		const laggedAsk = [
+			{
+				...token(A, "Lakers", 0.44, 0.46),
+				bookHistory: [
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 3_000 },
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 2_000 },
+					{ bestBid: 0.44, bestAsk: 0.46, observedAtMs: NOW - 1_000 },
+				],
+			},
+			token(B, "Celtics", 0.54, 0.56),
+		];
+		expect(
+			plan(input({ tokens: laggedAsk }), { ...V2, cancelP95Ms: 1_500 }),
+		).toMatchObject({
+			reason: "would_cross",
+			detail: "bid_at_or_above_ask",
+			intents: [],
+		});
 	});
 });

@@ -568,12 +568,29 @@ describe("market-maker lane", () => {
 			{ ...valid, firstEntryWindowMs: 60_001 },
 			{ ...valid, maxSkewTicks: 2 },
 			{ ...valid, requoteLagTicks: 2 },
-			{ ...valid, engineVersion: "v2" },
+			{ ...valid, engineVersion: "v3" },
 			{ ...valid, extra: 1 },
 		]) {
 			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
 			expect(MarketMakerConfigSchema.safeParse(bad).success).toBe(false);
 		}
+		expect(
+			MarketMakerPlannerConfigSchema.safeParse({
+				...valid,
+				engineVersion: "v2",
+				levels: 3,
+				levelStepTicks: 1,
+				levelSizeShares: [5, 7, 10],
+			}),
+		).toEqual(
+			MarketMakerConfigSchema.safeParse({
+				...valid,
+				engineVersion: "v2",
+				levels: 3,
+				levelStepTicks: 1,
+				levelSizeShares: [5, 7, 10],
+			}),
+		);
 		for (const lat of [0, -1, 5_000, null]) {
 			expect(
 				MarketMakerPlannerConfigSchema.safeParse({

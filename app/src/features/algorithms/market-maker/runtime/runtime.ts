@@ -51,6 +51,7 @@ import {
 	hashCanonical,
 } from "../../registry";
 import {
+	DEFAULT_LEVEL_STEP_TICKS,
 	MARKET_MAKER_STALE_AFTER_MS,
 	type MarketMakerAccountFacts,
 	type MarketMakerConfig,
@@ -261,7 +262,9 @@ export function createMarketMakerRuntime(
 	} | null = null;
 	/** The read in flight; a second caller joins it. */
 	let reading: Promise<void> | null = null;
-	const isV1 = deps.assignment.config.engineVersion === "v1";
+	const isV1OrV2 =
+		deps.assignment.config.engineVersion === "v1" ||
+		deps.assignment.config.engineVersion === "v2";
 	let baselineExposureKnown = false;
 	let prevExposureShares = new Map<string, number>();
 	const seenFillSharesByOrder = new Map<string, number>();
@@ -489,7 +492,7 @@ export function createMarketMakerRuntime(
 				latestOwnOrderIdsByToken.set(order.tokenId, tokenSet);
 			}
 			tokenSet.add(order.clientOrderId);
-			if (!isV1 || orderMetaByOrderId.has(order.orderId)) continue;
+			if (!isV1OrV2 || orderMetaByOrderId.has(order.orderId)) continue;
 			const slotKey = `${order.tokenId}:${order.level}`;
 			const pending = pendingMetaBySlot.get(slotKey);
 			if (
@@ -594,7 +597,9 @@ export function createMarketMakerRuntime(
 						: null,
 				account,
 				ownOrders: input.ownOrders.map((order) => {
-					const meta = isV1 ? orderMetaByOrderId.get(order.orderId) : undefined;
+					const meta = isV1OrV2
+						? orderMetaByOrderId.get(order.orderId)
+						: undefined;
 					return {
 						orderId: order.orderId,
 						tokenId: order.tokenId,
@@ -697,6 +702,26 @@ export function createMarketMakerRuntime(
 								quotes: plan.quotes,
 								cancels: plan.cancels,
 								diagnostics: plan.diagnostics,
+								...(deps.assignment.config.engineVersion === "v2"
+									? {
+											quote_levels: {
+												levels_config: deps.assignment.config.levels,
+												level_step_ticks:
+													deps.assignment.config.levelStepTicks ??
+													DEFAULT_LEVEL_STEP_TICKS,
+												levels_emitted: plan.diagnostics.levelsEmitted ?? null,
+												prune_reason: plan.diagnostics.levelPruneReason ?? null,
+												by_quote: plan.quotes.map((quote) => ({
+													token_id: quote.tokenId,
+													outcome: quote.outcome,
+													level: quote.level,
+													limit_price: quote.limitPrice,
+													shares: quote.shares,
+													size_usdc: quote.sizeUsdc,
+												})),
+											},
+										}
+									: {}),
 							},
 				run_facts: evaluation.runFacts,
 				book_quality: deps.facts.bookQuality?.() ?? null,
@@ -725,7 +750,7 @@ export function createMarketMakerRuntime(
 			const tokenAId = deps.assignment.tokens[0]?.tokenId;
 			const tokenBId = deps.assignment.tokens[1]?.tokenId;
 			if (
-				isV1 &&
+				isV1OrV2 &&
 				fairA !== null &&
 				gameKey !== null &&
 				tokenAId !== undefined &&

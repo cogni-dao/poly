@@ -27,6 +27,7 @@ export {
 export {
 	cancelOffsetCentsV1,
 	DEFAULT_FILLED_LEG_PAUSE_MS,
+	DEFAULT_LEVEL_STEP_TICKS,
 	DEFAULT_MARKET_MAKER_CONFIG,
 	DEFAULT_REQUOTE_TICKS,
 	isMarketMakerEarlyLive,
@@ -51,6 +52,8 @@ export {
 	type MarketMakerGameState,
 	type MarketMakerHolding,
 	type MarketMakerInput,
+	type MarketMakerLevelCount,
+	type MarketMakerLevelPruneReason,
 	type MarketMakerOwnOrder,
 	type MarketMakerPlan,
 	type MarketMakerQuote,

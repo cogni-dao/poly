@@ -9,8 +9,8 @@
  * Scope: Pure. No DB, network, clock, env or logging. Same directory as the
  *   planner, so the planner digest covers it.
  * Invariants:
- *   - STALE_IS_FAIR_WITHIN_OFFSET — under `v1`, a bid is stale when
- *     `smoothedFair - o.limitPrice < tickSize - EPS || bestAsk <= o.limitPrice`.
+ *   - STALE_IS_FAIR_WITHIN_OFFSET — under `v1`/`v2` (across every `level >= 0`),
+ *     a bid is stale when `smoothedFair - o.limitPrice < tickSize - EPS || bestAsk <= o.limitPrice`.
  *     Under `v0`, a bid is stale when `legBidTicks` on the current book is
  *     below `o.limitPrice` or `bestAsk <= o.limitPrice`.
  *   - SAME_RULE_NO_CHURN — a bid placed by `planTwoSidedQuotes` on this book is
@@ -53,9 +53,21 @@ export function staleOwnedBids(
 	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders"> &
 		Partial<Pick<MarketMakerInput, "account">>,
 	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
-		Partial<Pick<MarketMakerConfig, "engineVersion">>,
+		Partial<
+			Pick<
+				MarketMakerConfig,
+				"engineVersion" | "levels" | "levelStepTicks" | "levelSizeShares"
+			>
+		>,
 ): MarketMakerCancel[] {
 	if (input.ownOrders.length === 0 || input.tokens.length !== 2) return [];
+	if (
+		config.engineVersion === "v2" &&
+		config.levelStepTicks !== undefined &&
+		(!Number.isInteger(config.levelStepTicks) || config.levelStepTicks < 1)
+	) {
+		return [];
+	}
 	const [tokenA, tokenB] = input.tokens;
 	if (!tokenA || !tokenB || tokenA.metadata === null) return [];
 	const scale = tickScale(tokenA.metadata.tickSize);
@@ -93,7 +105,13 @@ export function staleOwnedBids(
 	const [topA, topB] = tops as [TickTop, TickTop];
 	const stale: MarketMakerCancel[] = [];
 
-	if (config.engineVersion === "v1") {
+	let isStaleOrder: (
+		isA: boolean,
+		limitPrice: number,
+		bidTicks: number,
+		top: TickTop,
+	) => boolean;
+	if (config.engineVersion === "v1" || config.engineVersion === "v2") {
 		const smoothed = smoothedFairTicks(
 			tokenA,
 			tokenB,
@@ -107,40 +125,33 @@ export function staleOwnedBids(
 		const tickSize = 1 / scale;
 		const fairA = smoothed.rawFairATicks / scale;
 		const fairB = (scale - smoothed.rawFairATicks) / scale;
-		for (const order of input.ownOrders) {
-			const isA = order.tokenId === tokenA.tokenId;
-			if (!isA && order.tokenId !== tokenB.tokenId) continue;
-			const bid = toTicks(order.limitPrice, scale);
-			if (bid === null) continue;
-			const top = isA ? topA : topB;
+		isStaleOrder = (isA, limitPrice, bidTicks, top) => {
 			const smoothedFair = isA ? fairA : fairB;
-			if (smoothedFair - order.limitPrice < tickSize - EPS || top.ask <= bid) {
-				stale.push({
-					orderId: order.orderId,
-					tokenId: order.tokenId,
-					level: order.level,
-					reason: "stale_bid",
-				});
-			}
-		}
+			return smoothedFair - limitPrice < tickSize - EPS || top.ask <= bidTicks;
+		};
 	} else {
 		const legs = legBidTicks(topA, topB, scale, config);
 		if (legs === null) return [];
-		for (const order of input.ownOrders) {
-			const isA = order.tokenId === tokenA.tokenId;
-			if (!isA && order.tokenId !== tokenB.tokenId) continue;
-			const bid = toTicks(order.limitPrice, scale);
-			if (bid === null) continue;
-			const top = isA ? topA : topB;
+		isStaleOrder = (isA, _limitPrice, bidTicks, top) => {
 			const priced = isA ? legs.bidTicks[0] : legs.bidTicks[1];
-			if (bid > priced || top.ask <= bid) {
-				stale.push({
-					orderId: order.orderId,
-					tokenId: order.tokenId,
-					level: order.level,
-					reason: "stale_bid",
-				});
-			}
+			return bidTicks > priced || top.ask <= bidTicks;
+		};
+	}
+
+	for (const order of input.ownOrders) {
+		const isA = order.tokenId === tokenA.tokenId;
+		if (!isA && order.tokenId !== tokenB.tokenId) continue;
+		if (!Number.isInteger(order.level) || order.level < 0) continue;
+		const bid = toTicks(order.limitPrice, scale);
+		if (bid === null) continue;
+		const top = isA ? topA : topB;
+		if (isStaleOrder(isA, order.limitPrice, bid, top)) {
+			stale.push({
+				orderId: order.orderId,
+				tokenId: order.tokenId,
+				level: order.level,
+				reason: "stale_bid",
+			});
 		}
 	}
 

@@ -29,18 +29,60 @@ export const MarketMakerPlannerConfigSchema = z
 		lookaheadMs: z.number().int().min(60_000).max(86_400_000).optional(),
 		firstEntryWindowMs: z.number().int().min(1_000).max(60_000).optional(),
 		pairSum: z.number().gt(0).lt(2),
-		levels: z.literal(1),
+		levels: z.union([z.literal(1), z.literal(2), z.literal(3)]),
 		sizeShares: z.number().positive(),
 		maxSpreadCents: z.number().positive(),
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
 		realizedLegCap: z.boolean(),
-		engineVersion: z.enum(["v0", "v1"]).optional(),
+		engineVersion: z.enum(["v0", "v1", "v2"]).optional(),
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
+		levelStepTicks: z.number().int().min(1).optional(),
+		levelSizeShares: z
+			.array(z.number().finite().positive())
+			.min(1)
+			.max(3)
+			.optional(),
 	})
-	.strict();
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (cfg.engineVersion !== "v2") {
+			if (cfg.levels !== 1) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["levels"],
+					message: "levels > 1 requires engineVersion v2",
+				});
+			}
+			if (cfg.levelStepTicks !== undefined) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["levelStepTicks"],
+					message: "levelStepTicks requires engineVersion v2",
+				});
+			}
+			if (cfg.levelSizeShares !== undefined) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["levelSizeShares"],
+					message: "levelSizeShares requires engineVersion v2",
+				});
+			}
+			return;
+		}
+		if (
+			cfg.levelSizeShares !== undefined &&
+			cfg.levelSizeShares.length !== cfg.levels
+		) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["levelSizeShares"],
+				message: "levelSizeShares length must match levels",
+			});
+		}
+	});
 
 export type MarketMakerPlannerConfig = z.infer<
 	typeof MarketMakerPlannerConfigSchema

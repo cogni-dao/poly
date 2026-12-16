@@ -5,9 +5,10 @@
  * Module: `@features/copy-trade/market-maker/plan`
  * Purpose: Pure `poly.market-maker.two-sided` planner (`engineVersion`:
  *   `"v0"` default = RN1's floor rule + optional realized-leg cap;
- *   canonical `"v1"` = 5 s smoothed fair, cancel-latency offset `h`, linear
- *   inventory skew on net shares, zero sunk cost, 30 s filled-leg pause, and
- *   `requoteTicks` quote-hold), emitting post-only BUY quotes or one bounded refusal.
+ *   `"v1"` = 5 s smoothed fair, cancel-latency offset `h`, linear inventory
+ *   skew on net shares, zero sunk cost, 30 s filled-leg pause, and
+ *   `requoteTicks` quote-hold; `"v2"` = `"v1"` + unmatched-VWAP realized-leg
+ *   cap across a configurable multi-level ladder `0..levels-1`), emitting post-only BUY quotes or one bounded refusal.
  * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue
  *   calls. The runtime supplies `nowMs` and every fact. This directory has no
  *   import outside itself; its git tree hash is the planner digest.
@@ -265,7 +266,13 @@ export interface MarketMakerInput {
 	readonly ownOrders: readonly MarketMakerOwnOrder[];
 }
 
-export type MarketMakerEngineVersion = "v0" | "v1";
+export type MarketMakerEngineVersion = "v0" | "v1" | "v2";
+export type MarketMakerLevelCount = 1 | 2 | 3;
+export type MarketMakerLevelPruneReason =
+	| "market_cap"
+	| "inventory_cap"
+	| "below_tick"
+	| "below_floor";
 
 export interface MarketMakerConfig {
 	readonly observationSlots: number;
@@ -273,8 +280,8 @@ export interface MarketMakerConfig {
 	readonly firstEntryWindowMs: number;
 	/** Most the pair of bids may cost per share pair. */
 	readonly pairSum: number;
-	/** Price levels per side. Version 0 quotes exactly one. */
-	readonly levels: 1;
+	/** Price levels per side (`1` on `v0`/`v1`, `1 | 2 | 3` on `v2`). */
+	readonly levels: MarketMakerLevelCount;
 	readonly sizeShares: number;
 	/**
 	 * A token whose bid/ask spread is wider than this many cents (price × 100)
@@ -282,27 +289,33 @@ export interface MarketMakerConfig {
 	 * not held to a 0.4-cent spread.
 	 */
 	readonly maxSpreadCents: number;
-	/** Unmatched held shares on one side above this stop that side's bid. */
+	/** Unmatched held shares (plus cumulative open shares in `v2`) cap per side. */
 	readonly inventoryCapShares: number;
 	/** Planned cost plus held cost may not exceed this. */
 	readonly marketCapUsd: number;
 	/**
 	 * Version 0 realized-leg cap: a leg bids at most `pairSum` minus the
-	 * realized VWAP of the opposite leg's unmatched held shares. Ignored in `v1`.
+	 * realized VWAP of the opposite leg's unmatched held shares. Ignored in `v1`;
+	 * always enforced across every level in `v2`.
 	 */
 	readonly realizedLegCap: boolean;
-	/** Engine pricing version: `"v0"` (default) or canonical `"v1"`. */
+	/** Engine pricing version: `"v0"` (default), `"v1"`, or multi-level `"v2"`. */
 	readonly engineVersion?: MarketMakerEngineVersion | undefined;
-	/** Account p95 cancel-ack latency in ms (`v1` requires `<= 30_000`). */
+	/** Account p95 cancel-ack latency in ms (`v1`/`v2` require `<= 30_000`). */
 	readonly cancelP95Ms?: number | null | undefined;
-	/** Filled-leg quote pause duration in ms for canonical `v1` (default `30_000`). */
+	/** Filled-leg quote pause duration in ms for `v1`/`v2` (default `30_000`). */
 	readonly filledLegPauseMs?: number | undefined;
-	/** Passive quote-hold band in ticks (`v1` default `2`): hold bids with |fair - fairAtPlacement| < requoteTicks * tickSize. */
+	/** Passive quote-hold band in ticks (`v1`/`v2` default `2`): hold bids with |fair - fairAtPlacement| < requoteTicks * tickSize. */
 	readonly requoteTicks?: number | undefined;
+	/** Tick spacing between consecutive ladder levels `0..levels-1` in `v2` (default `1`). */
+	readonly levelStepTicks?: number | undefined;
+	/** Optional per-level base shares `[l0, ...]` matching `levels` in `v2`. */
+	readonly levelSizeShares?: readonly number[] | undefined;
 }
 
 export const DEFAULT_REQUOTE_TICKS = 2;
 export const DEFAULT_FILLED_LEG_PAUSE_MS = 30_000;
+export const DEFAULT_LEVEL_STEP_TICKS = 1;
 
 export const DEFAULT_MARKET_MAKER_CONFIG: MarketMakerConfig = Object.freeze({
 	observationSlots: 1,
@@ -358,6 +371,10 @@ export interface MarketMakerDiagnostics {
 	/** Common size per side and the effective inventory cap, max(cap, size). */
 	readonly sizeShares: number | null;
 	readonly inventoryCapShares: number | null;
+	/** Emitted ladder depth `[sideA, sideB]` on `v2` plans. */
+	readonly levelsEmitted?: readonly [number, number] | undefined;
+	/** First pruning reason triggered across incremental levels on `v2` plans. */
+	readonly levelPruneReason?: MarketMakerLevelPruneReason | null | undefined;
 }
 
 export interface MarketMakerPlan {
@@ -634,11 +651,37 @@ function validOwnOrders(orders: readonly MarketMakerOwnOrder[]): boolean {
 	);
 }
 
+function validV2LevelOptions(config: MarketMakerConfig): boolean {
+	const validLevels =
+		config.levels === 1 || config.levels === 2 || config.levels === 3;
+	if (!validLevels) return false;
+	if (config.engineVersion !== "v2") {
+		return (
+			config.levels === 1 &&
+			config.levelStepTicks === undefined &&
+			config.levelSizeShares === undefined
+		);
+	}
+	if (
+		config.levelStepTicks !== undefined &&
+		(!Number.isInteger(config.levelStepTicks) || config.levelStepTicks < 1)
+	) {
+		return false;
+	}
+	if (config.levelSizeShares !== undefined) {
+		return (
+			Array.isArray(config.levelSizeShares) &&
+			config.levelSizeShares.length === config.levels &&
+			config.levelSizeShares.every((shares) => finitePositive(shares))
+		);
+	}
+	return true;
+}
+
 function validConfig(config: MarketMakerConfig): boolean {
 	return (
 		finitePositive(config.pairSum) &&
 		config.pairSum < 2 &&
-		config.levels === 1 &&
 		finitePositive(config.sizeShares) &&
 		finitePositive(config.maxSpreadCents) &&
 		finitePositive(config.inventoryCapShares) &&
@@ -646,7 +689,9 @@ function validConfig(config: MarketMakerConfig): boolean {
 		typeof config.realizedLegCap === "boolean" &&
 		(config.engineVersion === undefined ||
 			config.engineVersion === "v0" ||
-			config.engineVersion === "v1") &&
+			config.engineVersion === "v1" ||
+			config.engineVersion === "v2") &&
+		validV2LevelOptions(config) &&
 		(config.cancelP95Ms === undefined ||
 			config.cancelP95Ms === null ||
 			(typeof config.cancelP95Ms === "number" &&
@@ -743,7 +788,11 @@ function effectiveV1CapShares(
 	tokenB: Partial<Pick<MarketMakerTokenFacts, "metadata">>,
 	bidTicks: readonly [number, number],
 	scale: number,
-	config: Partial<Pick<MarketMakerConfig, "inventoryCapShares" | "sizeShares">>,
+	config: Readonly<{
+		inventoryCapShares?: number | undefined;
+		sizeShares?: number | undefined;
+	}>,
+	sizeMultiplier: 1 | 2 = 2,
 ): number {
 	const cap =
 		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
@@ -757,7 +806,7 @@ function effectiveV1CapShares(
 		bidTicks[0] < 1 ||
 		bidTicks[1] < 1
 	) {
-		return Math.max(cap, 2 * sizeShares);
+		return Math.max(cap, sizeMultiplier * sizeShares);
 	}
 	const priceA = fromTicks(bidTicks[0], scale);
 	const priceB = fromTicks(bidTicks[1], scale);
@@ -768,7 +817,7 @@ function effectiveV1CapShares(
 			floorSharesForPrice(tokenB.metadata, priceB),
 		) - EPS,
 	);
-	return Math.max(cap, 2 * commonSize);
+	return Math.max(cap, sizeMultiplier * commonSize);
 }
 
 /**
@@ -852,6 +901,62 @@ export function smoothedFairTicks(
 	return { rawFairATicks, fairSource };
 }
 
+function v2SideLevel0MinShares(
+	meta: MarketMakerTokenMetadata | null | undefined,
+	bidTicks: number,
+	requestedShares: number,
+	scale: number,
+): number {
+	if (bidTicks >= 1 && meta && finitePositive(meta.minOrderShares)) {
+		return Math.ceil(
+			Math.max(
+				requestedShares,
+				floorSharesForPrice(meta, fromTicks(bidTicks, scale)),
+			) - EPS,
+		);
+	}
+	return requestedShares;
+}
+
+function isV2SideOverCapAtLevel0(
+	unmatched: number,
+	meta: MarketMakerTokenMetadata | null | undefined,
+	bidTicks: number,
+	requestedShares: number,
+	inventoryCapShares: number,
+	scale: number,
+): boolean {
+	const minShares = v2SideLevel0MinShares(
+		meta,
+		bidTicks,
+		requestedShares,
+		scale,
+	);
+	return unmatched + minShares > Math.max(inventoryCapShares, minShares) + EPS;
+}
+
+function collectPausedTokenIds(
+	sides: readonly { readonly token: Pick<MarketMakerTokenFacts, "tokenId"> }[],
+	fillStamps: Readonly<Record<string, number>>,
+	nowMs: number,
+	pauseMs: number,
+): Set<string> {
+	const paused = new Set<string>();
+	if (pauseMs <= 0) return paused;
+	for (const side of sides) {
+		const lastFillAt = fillStamps[side.token.tokenId];
+		if (
+			typeof lastFillAt === "number" &&
+			Number.isFinite(lastFillAt) &&
+			nowMs - lastFillAt >= -FUTURE_SKEW_MS &&
+			nowMs - lastFillAt < pauseMs
+		) {
+			paused.add(side.token.tokenId);
+		}
+	}
+	return paused;
+}
+
 function applyInventorySkewV1(
 	baseBids: readonly [number, number],
 	unmatchedShares: readonly [number, number],
@@ -859,6 +964,7 @@ function applyInventorySkewV1(
 	rawFairTicks: readonly [number, number],
 	pairSum: number,
 	scale: number,
+	heavyWithheldOverride?: boolean,
 ): [number, number] {
 	const skewedBids: [number, number] = [baseBids[0], baseBids[1]];
 	const heavyIdx: 0 | 1 | null =
@@ -872,7 +978,8 @@ function applyInventorySkewV1(
 	const heavyBid = baseBids[heavyIdx] - skewTicks;
 	const maxLightTicks = Math.floor(rawFairTicks[lightIdx] - 1 + TICK_EPS);
 	const pairSumTicks = Math.floor(pairSum * scale + TICK_EPS);
-	const heavyWithheld = unmatchedShares[heavyIdx] > capDenom + EPS;
+	const heavyWithheld =
+		heavyWithheldOverride ?? unmatchedShares[heavyIdx] > capDenom + EPS;
 	const lightBounds = [baseBids[lightIdx] + skewTicks, maxLightTicks];
 	if (!heavyWithheld) {
 		lightBounds.push(pairSumTicks - heavyBid);
@@ -882,7 +989,40 @@ function applyInventorySkewV1(
 	return skewedBids;
 }
 
-function pricePairBidsV1(
+function computeRealizedLegCaps(
+	held: PairHeld,
+	unmatchedShares: readonly [number, number],
+	pairSum: number,
+	scale: number,
+): readonly (number | null)[] {
+	return ([0, 1] as const).map((index) => {
+		const heavyIdxForCap: 0 | 1 = index === 0 ? 1 : 0;
+		const heavy = held[heavyIdxForCap];
+		const light = held[index];
+		const unmatched = unmatchedShares[heavyIdxForCap];
+		if (!(unmatched > EPS)) return null;
+		const averageCap = pairSum - heavy.costUsdc / heavy.shares;
+		const budgetCap =
+			(pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) / unmatched;
+		return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
+	});
+}
+
+function applyRealizedCapTicks(
+	bids: readonly [number, number],
+	capTicks: readonly (number | null)[],
+): readonly [number, number] {
+	return [
+		capTicks[0] === null || capTicks[0] === undefined
+			? bids[0]
+			: Math.min(bids[0], capTicks[0]),
+		capTicks[1] === null || capTicks[1] === undefined
+			? bids[1]
+			: Math.min(bids[1], capTicks[1]),
+	];
+}
+
+function pricePairBidsV1OrV2(
 	tokens: readonly [
 		Pick<MarketMakerTokenFacts, "tokenId"> &
 			Partial<Pick<MarketMakerTokenFacts, "book" | "bookHistory" | "metadata">>,
@@ -898,9 +1038,10 @@ function pricePairBidsV1(
 		Partial<
 			Pick<
 				MarketMakerConfig,
-				"cancelP95Ms" | "sizeShares" | "inventoryCapShares"
+				"cancelP95Ms" | "sizeShares" | "levelSizeShares" | "inventoryCapShares"
 			>
 		>,
+	isV2: boolean,
 	nowMs?: number,
 ): PairPricingResult | null {
 	const hCents = cancelOffsetCentsV1(config.cancelP95Ms);
@@ -928,31 +1069,75 @@ function pricePairBidsV1(
 		Math.floor(rawFairTicks[0] - hTicks + TICK_EPS),
 		Math.floor(rawFairTicks[1] - hTicks + TICK_EPS),
 	];
+	const level0SizeConfig =
+		(isV2 ? config.levelSizeShares?.[0] : undefined) ??
+		config.sizeShares ??
+		DEFAULT_MARKET_MAKER_CONFIG.sizeShares;
+	const configuredInventoryCap =
+		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
 	const capDenom = effectiveV1CapShares(
 		tokens[0],
 		tokens[1],
 		baseBids,
 		scale,
-		config,
+		{
+			inventoryCapShares: config.inventoryCapShares,
+			sizeShares: level0SizeConfig,
+		},
+		isV2 ? 1 : 2,
 	);
-	const bidTicks = applyInventorySkewV1(
+	const heavyIdx: 0 | 1 | null =
+		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
+	const heavyWithheldOverride =
+		isV2 && heavyIdx !== null
+			? isV2SideOverCapAtLevel0(
+					unmatchedShares[heavyIdx],
+					tokens[heavyIdx].metadata,
+					baseBids[heavyIdx],
+					level0SizeConfig,
+					configuredInventoryCap,
+					scale,
+				)
+			: undefined;
+	const skewedBids = applyInventorySkewV1(
 		baseBids,
 		unmatchedShares,
 		capDenom,
 		rawFairTicks,
 		config.pairSum,
 		scale,
+		heavyWithheldOverride,
 	);
-	const bothActive =
-		unmatchedShares[0] <= capDenom + EPS &&
-		unmatchedShares[1] <= capDenom + EPS;
+	const capTicks = isV2
+		? computeRealizedLegCaps(held, unmatchedShares, config.pairSum, scale)
+		: ([null, null] as const);
+	const bidTicks = applyRealizedCapTicks(skewedBids, capTicks);
+	const bothActive = isV2
+		? !isV2SideOverCapAtLevel0(
+				unmatchedShares[0],
+				tokens[0].metadata,
+				bidTicks[0],
+				level0SizeConfig,
+				configuredInventoryCap,
+				scale,
+			) &&
+			!isV2SideOverCapAtLevel0(
+				unmatchedShares[1],
+				tokens[1].metadata,
+				bidTicks[1],
+				level0SizeConfig,
+				configuredInventoryCap,
+				scale,
+			)
+		: unmatchedShares[0] <= capDenom + EPS &&
+			unmatchedShares[1] <= capDenom + EPS;
 	return {
 		fairATicks: smoothed.rawFairATicks,
 		fairSource: smoothed.fairSource,
 		held,
 		unmatchedShares,
 		capDenom,
-		capTicks: [null, null],
+		capTicks,
 		cappedExceedsPairSum:
 			bothActive && (bidTicks[0] + bidTicks[1]) / scale > config.pairSum + EPS,
 		bidTicks,
@@ -970,29 +1155,11 @@ function pricePairBidsV0(
 ): PairPricingResult | null {
 	const legs = legBidTicks(topA, topB, scale, config);
 	if (legs === null) return null;
-	const useRealizedCap = config.realizedLegCap ?? true;
-	const capTicks: readonly (number | null)[] = ([0, 1] as const).map(
-		(index) => {
-			const heavyIdxForCap: 0 | 1 = index === 0 ? 1 : 0;
-			const heavy = held[heavyIdxForCap];
-			const light = held[index];
-			const unmatched = unmatchedShares[heavyIdxForCap];
-			if (!useRealizedCap || !(unmatched > EPS)) return null;
-			const averageCap = config.pairSum - heavy.costUsdc / heavy.shares;
-			const budgetCap =
-				(config.pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) /
-				unmatched;
-			return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
-		},
-	);
-	const cappedBids: readonly [number, number] = [
-		capTicks[0] === null || capTicks[0] === undefined
-			? legs.bidTicks[0]
-			: Math.min(legs.bidTicks[0], capTicks[0]),
-		capTicks[1] === null || capTicks[1] === undefined
-			? legs.bidTicks[1]
-			: Math.min(legs.bidTicks[1], capTicks[1]),
-	];
+	const capTicks =
+		(config.realizedLegCap ?? true)
+			? computeRealizedLegCaps(held, unmatchedShares, config.pairSum, scale)
+			: ([null, null] as const);
+	const cappedBids = applyRealizedCapTicks(legs.bidTicks, capTicks);
 	return {
 		fairATicks: legs.fairATicks,
 		fairSource: legs.fairSource,
@@ -1022,6 +1189,7 @@ type PairPricingResult = {
  * - `"v0"` (default): `legBidTicks` + optional `realizedLegCap`.
  * - `"v1"`: 5 s median fair, latency offset `h`, linear skew (`round(2*n/cap)`),
  *   and zero sunk cost (`capTicks = [null, null]`).
+ * - `"v2"`: `"v1"` level-0 pricing plus unconditional unmatched-VWAP realized-leg cap.
  */
 export function pricePairBids(
 	tokens: readonly [
@@ -1041,6 +1209,7 @@ export function pricePairBids(
 				| "engineVersion"
 				| "cancelP95Ms"
 				| "sizeShares"
+				| "levelSizeShares"
 				| "inventoryCapShares"
 				| "realizedLegCap"
 			>
@@ -1067,8 +1236,8 @@ export function pricePairBids(
 		Math.max(0, held[0].shares - held[1].shares),
 		Math.max(0, held[1].shares - held[0].shares),
 	];
-	if (config.engineVersion === "v1") {
-		return pricePairBidsV1(
+	if (config.engineVersion === "v1" || config.engineVersion === "v2") {
+		return pricePairBidsV1OrV2(
 			tokens,
 			topA,
 			topB,
@@ -1076,13 +1245,248 @@ export function pricePairBids(
 			held,
 			unmatchedShares,
 			config,
+			config.engineVersion === "v2",
 			nowMs,
 		);
 	}
 	return pricePairBidsV0(topA, topB, scale, held, unmatchedShares, config);
 }
 
-/** Pure `poly.market-maker.two-sided` planner (`v0` / `v1`). The runtime supplies `nowMs` and every fact. */
+interface LadderSideSpec {
+	readonly idx: 0 | 1;
+	readonly token: MarketMakerTokenFacts;
+	readonly meta: MarketMakerTokenMetadata;
+	readonly top: TickTop;
+	readonly bidTicks: number;
+	readonly capTicks: number | null;
+	readonly unmatched: number;
+	readonly stopped: boolean;
+}
+
+function commonSharesForLevel(
+	candidates: readonly {
+		readonly side: LadderSideSpec;
+		readonly bidTicksK: number;
+	}[],
+	requestedShares: number,
+	scale: number,
+): { readonly shares: number; readonly failDetail: string | null } {
+	const shares = Math.ceil(
+		Math.max(
+			requestedShares,
+			...candidates.map((c) =>
+				floorSharesForPrice(c.side.meta, fromTicks(c.bidTicksK, scale)),
+			),
+		) - EPS,
+	);
+	for (const c of candidates) {
+		const price = fromTicks(c.bidTicksK, scale);
+		if (shares < c.side.meta.minOrderShares - EPS) {
+			return { shares, failDetail: "min_order_shares" };
+		}
+		if (shares * price < minOrderUsdcFor(c.side.meta) - EPS) {
+			return { shares, failDetail: "min_order_usdc" };
+		}
+	}
+	return { shares, failDetail: null };
+}
+
+function buildV2LadderPlan(
+	input: MarketMakerInput,
+	config: MarketMakerConfig,
+	scale: number,
+	sides: readonly [LadderSideSpec, LadderSideSpec],
+	heldCostUsdc: number,
+	priced: MarketMakerDiagnostics,
+	size0: number,
+	inventoryCap: number,
+	initialWithheldTokenId: string | null,
+):
+	| { readonly refusal: MarketMakerPlan }
+	| {
+			readonly quotes: MarketMakerQuote[];
+			readonly plannedCostUsdc: number;
+			readonly withheldTokenId: string | null;
+			readonly levelsEmitted: readonly [number, number];
+			readonly levelPruneReason: MarketMakerLevelPruneReason | null;
+	  } {
+	const stepTicks = config.levelStepTicks ?? DEFAULT_LEVEL_STEP_TICKS;
+	const cumOpenShares: [number, number] = [0, 0];
+	const levelsEmitted: [number, number] = [0, 0];
+	const sideStopped: [boolean, boolean] = [sides[0].stopped, sides[1].stopped];
+	const quotes: MarketMakerQuote[] = [];
+	let cumPlannedCost = 0;
+	let withheldTokenId: string | null = initialWithheldTokenId;
+	let levelPruneReason: MarketMakerLevelPruneReason | null = null;
+
+	const recordSideStop = (
+		side: LadderSideSpec,
+		level: number,
+		reason: "below_floor" | "inventory_cap",
+	) => {
+		sideStopped[side.idx] = true;
+		if (reason === "below_floor") {
+			if (levelPruneReason === null) levelPruneReason = "below_floor";
+			return;
+		}
+		if (level === 0 && withheldTokenId === null) {
+			withheldTokenId = side.token.tokenId;
+		}
+		if (level >= 1 && levelPruneReason === null) {
+			levelPruneReason = "inventory_cap";
+		}
+	};
+
+	const fitsInventoryCap = (side: LadderSideSpec, shares: number) =>
+		side.unmatched + cumOpenShares[side.idx] + shares <= inventoryCap + EPS;
+
+	for (let level = 0; level < config.levels; level += 1) {
+		const candidates: { side: LadderSideSpec; bidTicksK: number }[] = [];
+		for (const side of sides) {
+			if (sideStopped[side.idx]) continue;
+			const bidTicksK = side.bidTicks - level * stepTicks;
+			if (bidTicksK < 1) {
+				sideStopped[side.idx] = true;
+				if (level >= 1 && levelPruneReason === null) {
+					levelPruneReason = "below_tick";
+				}
+				continue;
+			}
+			if (
+				bidTicksK >= side.top.ask ||
+				(side.capTicks !== null && bidTicksK > side.capTicks)
+			) {
+				sideStopped[side.idx] = true;
+				continue;
+			}
+			candidates.push({ side, bidTicksK });
+		}
+		if (candidates.length === 0) break;
+		if (candidates.length === 2) {
+			const c0 = candidates[0] as { bidTicksK: number };
+			const c1 = candidates[1] as { bidTicksK: number };
+			if ((c0.bidTicksK + c1.bidTicksK) / scale > config.pairSum + EPS) {
+				break;
+			}
+		}
+
+		const requestedShares = config.levelSizeShares
+			? (config.levelSizeShares[level] as number)
+			: config.sizeShares;
+		let finalShares = 0;
+		let eligible: { side: LadderSideSpec; bidTicksK: number }[] = [];
+		const pairedSize = commonSharesForLevel(candidates, requestedShares, scale);
+		if (pairedSize.failDetail !== null && level === 0) {
+			return {
+				refusal: refuse(input, "below_floor", pairedSize.failDetail, priced),
+			};
+		}
+		const allFitPaired =
+			pairedSize.failDetail === null &&
+			candidates.every((c) => fitsInventoryCap(c.side, pairedSize.shares));
+		if (allFitPaired) {
+			eligible = candidates;
+			finalShares = pairedSize.shares;
+		} else {
+			// Solo fallback: test each candidate against its own floor first, then
+			// drop any survivor that fails the surviving common share size.
+			const soloSurvivors: {
+				readonly candidate: { side: LadderSideSpec; bidTicksK: number };
+				readonly soloShares: number;
+			}[] = [];
+			for (const c of candidates) {
+				const soloSize = commonSharesForLevel([c], requestedShares, scale);
+				if (soloSize.failDetail !== null) {
+					recordSideStop(c.side, level, "below_floor");
+					continue;
+				}
+				if (!fitsInventoryCap(c.side, soloSize.shares)) {
+					recordSideStop(c.side, level, "inventory_cap");
+					continue;
+				}
+				soloSurvivors.push({ candidate: c, soloShares: soloSize.shares });
+			}
+			if (soloSurvivors.length === 0) break;
+			if (soloSurvivors.length === 1) {
+				const survivor = soloSurvivors[0] as {
+					candidate: { side: LadderSideSpec; bidTicksK: number };
+					soloShares: number;
+				};
+				eligible = [survivor.candidate];
+				finalShares = survivor.soloShares;
+			} else {
+				const fitting: { side: LadderSideSpec; bidTicksK: number }[] = [];
+				for (const entry of soloSurvivors) {
+					if (pairedSize.failDetail !== null) {
+						recordSideStop(entry.candidate.side, level, "below_floor");
+						continue;
+					}
+					if (!fitsInventoryCap(entry.candidate.side, pairedSize.shares)) {
+						recordSideStop(entry.candidate.side, level, "inventory_cap");
+						continue;
+					}
+					fitting.push(entry.candidate);
+				}
+				if (fitting.length === 0) break;
+				const common = commonSharesForLevel(fitting, requestedShares, scale);
+				if (common.failDetail !== null) break;
+				eligible = fitting;
+				finalShares = common.shares;
+			}
+		}
+
+		const levelQuotes: MarketMakerQuote[] = eligible.map((c) => {
+			const limitPrice = fromTicks(c.bidTicksK, scale);
+			return {
+				tokenId: c.side.token.tokenId,
+				outcome: c.side.token.outcome,
+				level,
+				limitPrice,
+				shares: finalShares,
+				sizeUsdc: roundUsdc(limitPrice * finalShares),
+			};
+		});
+		const levelCost = roundUsdc(
+			levelQuotes.reduce((sum, quote) => sum + quote.sizeUsdc, 0),
+		);
+		if (heldCostUsdc + cumPlannedCost + levelCost > config.marketCapUsd + EPS) {
+			if (level === 0) {
+				return {
+					refusal: refuse(input, "market_cap", "planned_plus_held", {
+						...priced,
+						unmatchedShares: [sides[0].unmatched, sides[1].unmatched],
+						plannedCostUsdc: levelCost,
+						heldCostUsdc,
+						withheldTokenId,
+						sizeShares: size0,
+						inventoryCapShares: inventoryCap,
+						levelsEmitted,
+						levelPruneReason: null,
+					}),
+				};
+			}
+			if (levelPruneReason === null) levelPruneReason = "market_cap";
+			break;
+		}
+
+		for (const c of eligible) {
+			cumOpenShares[c.side.idx] += finalShares;
+			levelsEmitted[c.side.idx] += 1;
+		}
+		quotes.push(...levelQuotes);
+		cumPlannedCost = roundUsdc(cumPlannedCost + levelCost);
+	}
+
+	return {
+		quotes,
+		plannedCostUsdc: cumPlannedCost,
+		withheldTokenId,
+		levelsEmitted,
+		levelPruneReason,
+	};
+}
+
+/** Pure `poly.market-maker.two-sided` planner (`v0` / `v1` / `v2`). The runtime supplies `nowMs` and every fact. */
 export function planTwoSidedQuotes(
 	input: MarketMakerInput,
 	config: MarketMakerConfig,
@@ -1227,7 +1631,9 @@ export function planTwoSidedQuotes(
 	}
 
 	const isV1 = config.engineVersion === "v1";
-	if (isV1 && cancelOffsetCentsV1(config.cancelP95Ms) === null) {
+	const isV2 = config.engineVersion === "v2";
+	const isV1OrV2 = isV1 || isV2;
+	if (isV1OrV2 && cancelOffsetCentsV1(config.cancelP95Ms) === null) {
 		return refuse(
 			input,
 			"latency_too_slow",
@@ -1281,104 +1687,17 @@ export function planTwoSidedQuotes(
 		{ token: tokenB, meta: metaB, top: topB, bidTicks: bidBTicks },
 	] as const;
 
-	let activeSides: {
-		token: MarketMakerTokenFacts;
-		meta: MarketMakerTokenMetadata;
-		top: { bid: number; ask: number };
-		bidTicks: number;
-	}[];
 	let withheldTokenId: string | null = null;
 	let size: number;
 	let inventoryCap: number;
 
-	if (isV1) {
-		inventoryCap =
-			capDenom ?? Math.max(config.inventoryCapShares, 2 * config.sizeShares);
-		activeSides = allSides.filter((side, index) => {
-			const over = (unmatchedShares[index] ?? 0) > inventoryCap + EPS;
-			if (over) withheldTokenId = side.token.tokenId;
-			return !over;
-		});
-		if (
-			cappedExceedsPairSum ||
-			activeSides.some((side) => side.bidTicks < 1 || side.bidTicks > scale - 1)
-		) {
-			return refuse(input, "pair_too_dear", "pair_sum", priced);
-		}
-		if (activeSides.some((side) => side.bidTicks >= side.top.ask)) {
-			return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
-		}
-		size = Math.ceil(
-			Math.max(
-				config.sizeShares,
-				...activeSides.map((side) =>
-					floorSharesForPrice(side.meta, fromTicks(side.bidTicks, scale)),
-				),
-			) - EPS,
-		);
-		for (const side of activeSides) {
-			const price = fromTicks(side.bidTicks, scale);
-			if (size < side.meta.minOrderShares - EPS) {
-				return refuse(input, "below_floor", "min_order_shares", priced);
-			}
-			if (size * price < minOrderUsdcFor(side.meta) - EPS) {
-				return refuse(input, "below_floor", "min_order_usdc", priced);
-			}
-		}
-	} else {
-		if (capTicks.some((ticks) => ticks !== null && ticks < 1)) {
-			return refuse(input, "pair_too_dear", "realized_leg_cap", priced);
-		}
-		if (
-			cappedExceedsPairSum ||
-			bidATicks < 1 ||
-			bidBTicks < 1 ||
-			bidATicks > scale - 1 ||
-			bidBTicks > scale - 1
-		) {
-			return refuse(input, "pair_too_dear", "pair_sum", priced);
-		}
-		// Rule 3 — safety backstop if either bid still meets or crosses its ask.
-		if (bidATicks >= topA.ask || bidBTicks >= topB.ask) {
-			return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
-		}
-		// Rule 4 — one common size for both sides.
-		const priceA = fromTicks(bidATicks, scale);
-		const priceB = fromTicks(bidBTicks, scale);
-		size = Math.ceil(
-			Math.max(
-				config.sizeShares,
-				floorSharesForPrice(metaA, priceA),
-				floorSharesForPrice(metaB, priceB),
-			) - EPS,
-		);
-		for (const [meta, price] of [
-			[metaA, priceA],
-			[metaB, priceB],
-		] as const) {
-			if (size < meta.minOrderShares - EPS) {
-				return refuse(input, "below_floor", "min_order_shares", priced);
-			}
-			if (size * price < minOrderUsdcFor(meta) - EPS) {
-				return refuse(input, "below_floor", "min_order_usdc", priced);
-			}
-		}
-		// Rule 5 — inventory cap on unmatched held shares.
-		inventoryCap = Math.max(config.inventoryCapShares, 2 * size);
-		activeSides = allSides.filter((side, index) => {
-			const over = (unmatchedShares[index] ?? 0) > inventoryCap + EPS;
-			if (over) withheldTokenId = side.token.tokenId;
-			return !over;
-		});
-	}
-
-	const pauseMs = isV1
+	const pauseMs = isV1OrV2
 		? (config.filledLegPauseMs ?? DEFAULT_FILLED_LEG_PAUSE_MS)
 		: 0;
 	const fillStamps = input.account.lastFillAtByToken ?? {};
-	const pausedTokenIds = new Set<string>();
+	let pausedTokenIds = new Set<string>();
 	let latestFillAtMs = Number.NEGATIVE_INFINITY;
-	if (isV1) {
+	if (isV1OrV2) {
 		for (const ts of Object.values(fillStamps)) {
 			if (
 				typeof ts === "number" &&
@@ -1388,36 +1707,247 @@ export function planTwoSidedQuotes(
 				latestFillAtMs = ts;
 			}
 		}
-		for (const side of activeSides) {
-			const lastFillAt = fillStamps[side.token.tokenId];
+	}
+
+	let quotes: MarketMakerQuote[];
+	let plannedCostUsdc: number;
+	let diagnosticsExtras: Partial<MarketMakerDiagnostics> = {};
+
+	if (isV2) {
+		if (capTicks.some((ticks) => ticks !== null && ticks < 1)) {
+			return refuse(input, "pair_too_dear", "realized_leg_cap", priced);
+		}
+		const requestedBase0 = config.levelSizeShares?.[0] ?? config.sizeShares;
+		const level0Sides: readonly [LadderSideSpec, LadderSideSpec] = [
+			{
+				idx: 0,
+				token: tokenA,
+				meta: metaA,
+				top: topA,
+				bidTicks: bidATicks,
+				capTicks: capTicks[0] ?? null,
+				unmatched: unmatchedShares[0],
+				stopped: isV2SideOverCapAtLevel0(
+					unmatchedShares[0],
+					metaA,
+					bidATicks,
+					requestedBase0,
+					config.inventoryCapShares,
+					scale,
+				),
+			},
+			{
+				idx: 1,
+				token: tokenB,
+				meta: metaB,
+				top: topB,
+				bidTicks: bidBTicks,
+				capTicks: capTicks[1] ?? null,
+				unmatched: unmatchedShares[1],
+				stopped: isV2SideOverCapAtLevel0(
+					unmatchedShares[1],
+					metaB,
+					bidBTicks,
+					requestedBase0,
+					config.inventoryCapShares,
+					scale,
+				),
+			},
+		];
+		const firstOverCap = level0Sides.find((s) => s.stopped);
+		if (firstOverCap) {
+			withheldTokenId = firstOverCap.token.tokenId;
+		}
+		const activeLevel0Sides = level0Sides.filter((s) => !s.stopped);
+		if (
+			cappedExceedsPairSum ||
+			activeLevel0Sides.some((s) => s.bidTicks < 1 || s.bidTicks > scale - 1)
+		) {
+			return refuse(input, "pair_too_dear", "pair_sum", priced);
+		}
+		if (activeLevel0Sides.some((s) => s.bidTicks >= s.top.ask)) {
+			return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
+		}
+		pausedTokenIds = collectPausedTokenIds(
+			activeLevel0Sides,
+			fillStamps,
+			nowMs,
+			pauseMs,
+		);
+		const sizingSides = activeLevel0Sides.filter(
+			(s) => !pausedTokenIds.has(s.token.tokenId),
+		);
+		size = Math.ceil(
+			Math.max(
+				requestedBase0,
+				...sizingSides.map((s) =>
+					v2SideLevel0MinShares(s.meta, s.bidTicks, requestedBase0, scale),
+				),
+			) - EPS,
+		);
+		inventoryCap = Math.max(config.inventoryCapShares, size);
+		const ladderSides: readonly [LadderSideSpec, LadderSideSpec] = [
+			{
+				...level0Sides[0],
+				stopped:
+					level0Sides[0].stopped ||
+					pausedTokenIds.has(level0Sides[0].token.tokenId),
+			},
+			{
+				...level0Sides[1],
+				stopped:
+					level0Sides[1].stopped ||
+					pausedTokenIds.has(level0Sides[1].token.tokenId),
+			},
+		];
+		const built = buildV2LadderPlan(
+			input,
+			config,
+			scale,
+			ladderSides,
+			heldCostUsdc,
+			priced,
+			size,
+			inventoryCap,
+			withheldTokenId,
+		);
+		if ("refusal" in built) return built.refusal;
+		quotes = built.quotes;
+		plannedCostUsdc = built.plannedCostUsdc;
+		withheldTokenId = built.withheldTokenId;
+		diagnosticsExtras = {
+			levelsEmitted: built.levelsEmitted,
+			levelPruneReason: built.levelPruneReason,
+		};
+	} else {
+		let activeSides: {
+			token: MarketMakerTokenFacts;
+			meta: MarketMakerTokenMetadata;
+			top: { bid: number; ask: number };
+			bidTicks: number;
+		}[];
+		if (isV1) {
+			inventoryCap =
+				capDenom ?? Math.max(config.inventoryCapShares, 2 * config.sizeShares);
+			activeSides = allSides.filter((side, index) => {
+				const over = (unmatchedShares[index] ?? 0) > inventoryCap + EPS;
+				if (over) withheldTokenId = side.token.tokenId;
+				return !over;
+			});
 			if (
-				typeof lastFillAt === "number" &&
-				Number.isFinite(lastFillAt) &&
-				nowMs - lastFillAt >= -FUTURE_SKEW_MS &&
-				pauseMs > 0 &&
-				nowMs - lastFillAt < pauseMs
+				cappedExceedsPairSum ||
+				activeSides.some(
+					(side) => side.bidTicks < 1 || side.bidTicks > scale - 1,
+				)
 			) {
-				pausedTokenIds.add(side.token.tokenId);
+				return refuse(input, "pair_too_dear", "pair_sum", priced);
 			}
+			if (activeSides.some((side) => side.bidTicks >= side.top.ask)) {
+				return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
+			}
+			size = Math.ceil(
+				Math.max(
+					config.sizeShares,
+					...activeSides.map((side) =>
+						floorSharesForPrice(side.meta, fromTicks(side.bidTicks, scale)),
+					),
+				) - EPS,
+			);
+			for (const side of activeSides) {
+				const price = fromTicks(side.bidTicks, scale);
+				if (size < side.meta.minOrderShares - EPS) {
+					return refuse(input, "below_floor", "min_order_shares", priced);
+				}
+				if (size * price < minOrderUsdcFor(side.meta) - EPS) {
+					return refuse(input, "below_floor", "min_order_usdc", priced);
+				}
+			}
+		} else {
+			if (capTicks.some((ticks) => ticks !== null && ticks < 1)) {
+				return refuse(input, "pair_too_dear", "realized_leg_cap", priced);
+			}
+			if (
+				cappedExceedsPairSum ||
+				bidATicks < 1 ||
+				bidBTicks < 1 ||
+				bidATicks > scale - 1 ||
+				bidBTicks > scale - 1
+			) {
+				return refuse(input, "pair_too_dear", "pair_sum", priced);
+			}
+			// Rule 3 — safety backstop if either bid still meets or crosses its ask.
+			if (bidATicks >= topA.ask || bidBTicks >= topB.ask) {
+				return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
+			}
+			// Rule 4 — one common size for both sides.
+			const priceA = fromTicks(bidATicks, scale);
+			const priceB = fromTicks(bidBTicks, scale);
+			size = Math.ceil(
+				Math.max(
+					config.sizeShares,
+					floorSharesForPrice(metaA, priceA),
+					floorSharesForPrice(metaB, priceB),
+				) - EPS,
+			);
+			for (const [meta, price] of [
+				[metaA, priceA],
+				[metaB, priceB],
+			] as const) {
+				if (size < meta.minOrderShares - EPS) {
+					return refuse(input, "below_floor", "min_order_shares", priced);
+				}
+				if (size * price < minOrderUsdcFor(meta) - EPS) {
+					return refuse(input, "below_floor", "min_order_usdc", priced);
+				}
+			}
+			// Rule 5 — inventory cap on unmatched held shares.
+			inventoryCap = Math.max(config.inventoryCapShares, 2 * size);
+			activeSides = allSides.filter((side, index) => {
+				const over = (unmatchedShares[index] ?? 0) > inventoryCap + EPS;
+				if (over) withheldTokenId = side.token.tokenId;
+				return !over;
+			});
+		}
+
+		if (isV1) {
+			pausedTokenIds = collectPausedTokenIds(
+				activeSides,
+				fillStamps,
+				nowMs,
+				pauseMs,
+			);
+		}
+		const quotedSides = activeSides.filter(
+			(side) => !pausedTokenIds.has(side.token.tokenId),
+		);
+		quotes = quotedSides.map((side) => {
+			const limitPrice = fromTicks(side.bidTicks, scale);
+			return {
+				tokenId: side.token.tokenId,
+				outcome: side.token.outcome,
+				level: 0,
+				limitPrice,
+				shares: size,
+				sizeUsdc: roundUsdc(limitPrice * size),
+			};
+		});
+		plannedCostUsdc = roundUsdc(
+			quotes.reduce((sum, quote) => sum + quote.sizeUsdc, 0),
+		);
+		// Rule 4 (cap) — planned plus held cost within the market cap.
+		if (plannedCostUsdc + heldCostUsdc > config.marketCapUsd + EPS) {
+			return refuse(input, "market_cap", "planned_plus_held", {
+				...priced,
+				unmatchedShares,
+				plannedCostUsdc,
+				heldCostUsdc,
+				withheldTokenId,
+				sizeShares: size,
+				inventoryCapShares: inventoryCap,
+			});
 		}
 	}
-	const quotedSides = activeSides.filter(
-		(side) => !pausedTokenIds.has(side.token.tokenId),
-	);
-	const quotes: MarketMakerQuote[] = quotedSides.map((side) => {
-		const limitPrice = fromTicks(side.bidTicks, scale);
-		return {
-			tokenId: side.token.tokenId,
-			outcome: side.token.outcome,
-			level: 0,
-			limitPrice,
-			shares: size,
-			sizeUsdc: roundUsdc(limitPrice * size),
-		};
-	});
-	const plannedCostUsdc = roundUsdc(
-		quotes.reduce((sum, quote) => sum + quote.sizeUsdc, 0),
-	);
+
 	const diagnostics: MarketMakerDiagnostics = {
 		...priced,
 		unmatchedShares,
@@ -1426,12 +1956,8 @@ export function planTwoSidedQuotes(
 		withheldTokenId,
 		sizeShares: size,
 		inventoryCapShares: inventoryCap,
+		...diagnosticsExtras,
 	};
-
-	// Rule 4 (cap) — planned plus held cost within the market cap.
-	if (plannedCostUsdc + heldCostUsdc > config.marketCapUsd + EPS) {
-		return refuse(input, "market_cap", "planned_plus_held", diagnostics);
-	}
 
 	const quoteReason: MarketMakerQuoteReason =
 		withheldTokenId !== null
@@ -1446,7 +1972,7 @@ export function planTwoSidedQuotes(
 				? "recent_fill"
 				: null;
 
-	const quoteHold: QuoteHoldContextV1 | undefined = isV1
+	const quoteHold: QuoteHoldContextV1 | undefined = isV1OrV2
 		? {
 				requoteTicks: config.requoteTicks ?? DEFAULT_REQUOTE_TICKS,
 				scale,
@@ -1479,14 +2005,44 @@ export function planTwoSidedQuotes(
 		const settledCostUsdc = roundUsdc(
 			settled.quotes.reduce((sum, quote) => sum + quote.sizeUsdc, 0),
 		);
-		const exceedsPairSum =
-			settled.quotes.length === 2 &&
-			(settled.quotes[0] as MarketMakerQuote).limitPrice +
-				(settled.quotes[1] as MarketMakerQuote).limitPrice >
-				config.pairSum + EPS;
+		const byLevel = new Map<number, { a?: number; b?: number }>();
+		const tokenIndexById = new Map<string, 0 | 1>([
+			[tokenA.tokenId, 0],
+			[tokenB.tokenId, 1],
+		]);
+		let exceedsVwapCap = false;
+		for (const quote of settled.quotes) {
+			const idx = tokenIndexById.get(quote.tokenId);
+			if (idx === undefined) continue;
+			const entry = byLevel.get(quote.level) ?? {};
+			entry[idx === 0 ? "a" : "b"] = quote.limitPrice;
+			byLevel.set(quote.level, entry);
+			const sideCap = capTicks[idx];
+			const qTicks = toTicks(quote.limitPrice, scale);
+			if (
+				isV2 &&
+				sideCap !== null &&
+				sideCap !== undefined &&
+				qTicks !== null &&
+				qTicks > sideCap
+			) {
+				exceedsVwapCap = true;
+			}
+		}
+		let exceedsPairSum = false;
+		for (const entry of byLevel.values()) {
+			if (
+				entry.a !== undefined &&
+				entry.b !== undefined &&
+				entry.a + entry.b > config.pairSum + EPS
+			) {
+				exceedsPairSum = true;
+				break;
+			}
+		}
 		const exceedsMarketCap =
 			settledCostUsdc + heldCostUsdc > config.marketCapUsd + EPS;
-		if (exceedsPairSum || exceedsMarketCap) {
+		if (exceedsPairSum || exceedsMarketCap || exceedsVwapCap) {
 			settled = settle(input, quoteReason, quoteDetail, quotes, diagnostics);
 		}
 	}
@@ -1496,6 +2052,14 @@ export function planTwoSidedQuotes(
 	const finalDiagnostics: MarketMakerDiagnostics = {
 		...diagnostics,
 		plannedCostUsdc: finalPlannedCostUsdc,
+		...(isV2
+			? {
+					levelsEmitted: [
+						settled.quotes.filter((q) => q.tokenId === tokenA.tokenId).length,
+						settled.quotes.filter((q) => q.tokenId === tokenB.tokenId).length,
+					] as const,
+				}
+			: {}),
 	};
 	if (finalPlannedCostUsdc + heldCostUsdc > config.marketCapUsd + EPS) {
 		return refuse(input, "market_cap", "planned_plus_held", finalDiagnostics);
