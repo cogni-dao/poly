@@ -671,6 +671,107 @@ describe("ranked_universe lane selector", () => {
 		);
 		await lane.stop();
 	});
+
+	it("preserves single-slot held session when 20 un-enterable already-started games outrank it (bug.5155 maxMarkets=1)", async () => {
+		const timers: Array<() => void> = [];
+		const stopped: string[] = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const clock = { ms: NOW };
+		const live = fixture30();
+		const heldId = cid(24);
+		const entry = entryFixture(
+			live.filter((m) => m.conditionId === heldId),
+			clock,
+		);
+		for (const witness of entry.witnesses.values()) {
+			witness.state.startedAt = new Date(NOW + 500).toISOString();
+		}
+		let listed = live.map(
+			(market) => entry.witnesses.get(market.conditionId) ?? market,
+		);
+		const lane = startMarketMakerLane({
+			lane: {
+				lane: "production:r9",
+				billingAccountId: "acct",
+				createdByUserId: "user",
+				venue: "live",
+				market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 1 },
+				maxMarkets: 1,
+			},
+			listUniverse: async () => ({
+				markets: listed,
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => {
+				throw new Error("ranked selector reads listUniverse");
+			},
+			readConditionTokens: async () => entry.tokens,
+			createFeed: entry.createFeed,
+			captureExecution: () => () => true,
+			startJob: () => ({
+				state: () => "resting",
+				stop: async () => {
+					stopped.push(heldId);
+				},
+			}),
+			logger: capture,
+			now: () => clock.ms,
+			setTimeout: ((fn: () => void) => {
+				timers.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = async () => {
+			for (let i = 0; i < 3; i++) {
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+		};
+		await lane.setExecution(true);
+		await settle();
+		clock.ms += 1_000;
+		entry.transition(heldId);
+		listed = live;
+		lines.length = 0;
+		for (let i = 0; i < 4; i++) {
+			timers.shift()?.();
+			await settle();
+		}
+		expect(stopped).toEqual([]);
+		expect(
+			lines
+				.filter(
+					(l) =>
+						l.event === "poly.market_maker.rank" &&
+						l.ranker_version === "market-ranker/v0",
+				)
+				.at(-1),
+		).toMatchObject({
+			active_markets: 1,
+			struck: [],
+			released: [],
+			risk_stopped: false,
+			risk_stop_reason: null,
+		});
+		await lane.stop();
+	});
 });
 
 describe("GammaLiveGameClient.readSportsUniverse", () => {
