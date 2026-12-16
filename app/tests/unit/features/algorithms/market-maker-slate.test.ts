@@ -26,7 +26,7 @@ function makeMarket(
 		endDate: "2026-12-16T00:00:00.000Z",
 		sportTag: "nba",
 		volumeUsd: 10_000,
-		liquidityUsd: 2_500,
+		liquidityUsd: 5_000,
 		tickSize: 0.01,
 		bestBid: 0.48,
 		bestAsk: 0.52,
