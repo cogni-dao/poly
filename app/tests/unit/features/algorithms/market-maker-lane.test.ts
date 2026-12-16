@@ -574,6 +574,20 @@ describe("market-maker lane", () => {
 			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
 			expect(MarketMakerConfigSchema.safeParse(bad).success).toBe(false);
 		}
+		for (const lat of [0, -1, 5_000, null]) {
+			expect(
+				MarketMakerPlannerConfigSchema.safeParse({
+					...valid,
+					cancelP95Ms: lat,
+				}).success,
+			).toBe(true);
+			expect(
+				MarketMakerConfigSchema.safeParse({
+					...valid,
+					cancelP95Ms: lat,
+				}).success,
+			).toBe(true);
+		}
 	});
 
 	function startLane(nowRef: { ms: number }, current: { value: boolean }) {

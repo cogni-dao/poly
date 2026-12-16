@@ -716,12 +716,12 @@ export type PairHeld = readonly [
 
 /**
  * Canonical `v1` Rule 2 offset `h` in cents from measured `cancelP95Ms`.
- * Null when missing, non-positive, or above 30 s (triggers `latency_too_slow`).
+ * Null when missing, negative, or above 30 s (triggers `latency_too_slow`).
  */
 export function cancelOffsetCentsV1(
 	cancelP95Ms: number | null | undefined,
 ): 1 | 2 | 4 | null {
-	if (!finitePositive(cancelP95Ms) || cancelP95Ms > 30_000) return null;
+	if (!finiteNonNegative(cancelP95Ms) || cancelP95Ms > 30_000) return null;
 	if (cancelP95Ms <= 2_000) return 1;
 	if (cancelP95Ms <= 12_000) return 2;
 	return 4;
@@ -772,12 +772,13 @@ function effectiveV1CapShares(
 }
 
 /**
- * Canonical `v1` Rule 1: 5 s median of mids when `>= 3` frames exist in window,
+ * Canonical `v1` Rule 1: 5 s median of mids when `>= 3` spread-passing frames
+ * exist in window (deduplicating the current frame if already buffered),
  * else latest mid, using the exact same spread gate & complement B fallback as `v0`.
  */
 export function smoothedFairTicks(
-	tokenA: Partial<Pick<MarketMakerTokenFacts, "bookHistory">>,
-	tokenB: Partial<Pick<MarketMakerTokenFacts, "bookHistory">>,
+	tokenA: Partial<Pick<MarketMakerTokenFacts, "book" | "bookHistory">>,
+	tokenB: Partial<Pick<MarketMakerTokenFacts, "book" | "bookHistory">>,
 	topA: TickTop,
 	topB: TickTop,
 	scale: number,
@@ -791,19 +792,23 @@ export function smoothedFairTicks(
 		(ticks * 100) / scale <= maxSpreadCents + EPS;
 	let fairSource: "mid_a" | "complement_b";
 	let history: readonly MarketMakerBookFrame[] | undefined;
+	let currentObsMs: number | undefined;
 	let latestMidTicks: number;
 	if (withinSpread(topA.ask - topA.bid)) {
 		fairSource = "mid_a";
 		history = tokenA.bookHistory;
+		currentObsMs = tokenA.book?.observedAtMs;
 		latestMidTicks = (topA.bid + topA.ask) / 2;
 	} else if (withinSpread(topB.ask - topB.bid)) {
 		fairSource = "complement_b";
 		history = tokenB.bookHistory;
+		currentObsMs = tokenB.book?.observedAtMs;
 		latestMidTicks = (2 * scale - topB.bid - topB.ask) / 2;
 	} else {
 		return null;
 	}
 	const mids: number[] = [];
+	let currentInHistory = false;
 	if (Array.isArray(history)) {
 		for (const frame of history) {
 			if (
@@ -819,14 +824,21 @@ export function smoothedFairTicks(
 				ask === null ||
 				bid < 1 ||
 				ask > scale - 1 ||
-				bid >= ask
+				bid >= ask ||
+				!withinSpread(ask - bid)
 			) {
 				continue;
+			}
+			if (currentObsMs !== undefined && frame.observedAtMs === currentObsMs) {
+				currentInHistory = true;
 			}
 			mids.push(
 				fairSource === "mid_a" ? (bid + ask) / 2 : (2 * scale - bid - ask) / 2,
 			);
 		}
+	}
+	if (!currentInHistory) {
+		mids.push(latestMidTicks);
 	}
 	if (mids.length < 3) {
 		return { rawFairATicks: latestMidTicks, fairSource };
@@ -907,7 +919,7 @@ function pricePairBidsV1(
 		config.maxSpreadCents,
 	);
 	if (smoothed === null) return null;
-	const hTicks = (hCents / 100) * scale;
+	const hTicks = Math.max(1, (hCents / 100) * scale);
 	const rawFairTicks: readonly [number, number] = [
 		smoothed.rawFairATicks,
 		scale - smoothed.rawFairATicks,
@@ -1455,7 +1467,7 @@ export function planTwoSidedQuotes(
 			}
 		: undefined;
 
-	return settle(
+	let settled = settle(
 		input,
 		quoteReason,
 		quoteDetail,
@@ -1463,4 +1475,33 @@ export function planTwoSidedQuotes(
 		diagnostics,
 		quoteHold,
 	);
+	if (quoteHold !== undefined) {
+		const settledCostUsdc = roundUsdc(
+			settled.quotes.reduce((sum, quote) => sum + quote.sizeUsdc, 0),
+		);
+		const exceedsPairSum =
+			settled.quotes.length === 2 &&
+			(settled.quotes[0] as MarketMakerQuote).limitPrice +
+				(settled.quotes[1] as MarketMakerQuote).limitPrice >
+				config.pairSum + EPS;
+		const exceedsMarketCap =
+			settledCostUsdc + heldCostUsdc > config.marketCapUsd + EPS;
+		if (exceedsPairSum || exceedsMarketCap) {
+			settled = settle(input, quoteReason, quoteDetail, quotes, diagnostics);
+		}
+	}
+	const finalPlannedCostUsdc = roundUsdc(
+		settled.quotes.reduce((sum, quote) => sum + quote.sizeUsdc, 0),
+	);
+	const finalDiagnostics: MarketMakerDiagnostics = {
+		...diagnostics,
+		plannedCostUsdc: finalPlannedCostUsdc,
+	};
+	if (finalPlannedCostUsdc + heldCostUsdc > config.marketCapUsd + EPS) {
+		return refuse(input, "market_cap", "planned_plus_held", finalDiagnostics);
+	}
+	return {
+		...settled,
+		diagnostics: finalDiagnostics,
+	};
 }

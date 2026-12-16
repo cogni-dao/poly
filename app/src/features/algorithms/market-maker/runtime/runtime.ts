@@ -269,7 +269,13 @@ export function createMarketMakerRuntime(
 		string,
 		{ tokenId: string; shares: number; recordedAtMs: number | null }
 	>();
-	const balanceByToken = new Map<string, number>();
+	const pendingOwnSharesByToken = new Map<string, number>();
+	const pendingLedgerDebtsByToken = new Map<
+		string,
+		{ shares: number; observedAtMs: number; candidateOrderIds: Set<string> }[]
+	>();
+	const latestOwnOrderIdsByToken = new Map<string, Set<string>>();
+	const latestOrderPlacedAtMsByCoid = new Map<string, number>();
 	const lastFillAtByToken = new Map<string, number>();
 	const orderMetaByOrderId = new Map<
 		string,
@@ -319,12 +325,25 @@ export function createMarketMakerRuntime(
 						shares - (prevExposureShares.get(tokenId) ?? 0),
 					);
 					if (ledgerIncrease <= 1e-9) continue;
-					const currentBalance = balanceByToken.get(tokenId) ?? 0;
-					const pendingOwn = Math.max(0, currentBalance);
+					const pendingOwn = pendingOwnSharesByToken.get(tokenId) ?? 0;
 					const explained = Math.min(ledgerIncrease, pendingOwn);
+					const remainingOwn = pendingOwn - explained;
+					if (remainingOwn > 1e-9) {
+						pendingOwnSharesByToken.set(tokenId, remainingOwn);
+					} else {
+						pendingOwnSharesByToken.delete(tokenId);
+					}
 					const newLedgerOnly = ledgerIncrease - explained;
-					balanceByToken.set(tokenId, currentBalance - ledgerIncrease);
 					if (newLedgerOnly > 1e-9) {
+						const debts = pendingLedgerDebtsByToken.get(tokenId) ?? [];
+						debts.push({
+							shares: newLedgerOnly,
+							observedAtMs: startedAtMs,
+							candidateOrderIds: new Set(
+								latestOwnOrderIdsByToken.get(tokenId) ?? [],
+							),
+						});
+						pendingLedgerDebtsByToken.set(tokenId, debts);
 						const prevTs =
 							lastFillAtByToken.get(tokenId) ?? Number.NEGATIVE_INFINITY;
 						if (startedAtMs > prevTs) {
@@ -345,14 +364,15 @@ export function createMarketMakerRuntime(
 				}
 				for (const [tokenId, recordedShares] of recordedByToken) {
 					const tokenShares = nextShares.get(tokenId) ?? 0;
-					const currentBalance = balanceByToken.get(tokenId) ?? 0;
-					const consume = Math.min(
-						tokenShares,
-						Math.max(0, currentBalance),
-						recordedShares,
-					);
+					const pendingOwn = pendingOwnSharesByToken.get(tokenId) ?? 0;
+					const consume = Math.min(tokenShares, pendingOwn, recordedShares);
 					if (consume > 1e-9) {
-						balanceByToken.set(tokenId, currentBalance - consume);
+						const remainingOwn = pendingOwn - consume;
+						if (remainingOwn > 1e-9) {
+							pendingOwnSharesByToken.set(tokenId, remainingOwn);
+						} else {
+							pendingOwnSharesByToken.delete(tokenId);
+						}
 					}
 				}
 				preBaselineFillsByOrder.clear();
@@ -405,11 +425,42 @@ export function createMarketMakerRuntime(
 							: (existing?.recordedAtMs ?? null),
 				});
 			}
-			const currentBalance = balanceByToken.get(fill.tokenId) ?? 0;
-			const alreadySeenByLedger = Math.max(0, -currentBalance);
-			const newOwnOnly = fillDelta - Math.min(fillDelta, alreadySeenByLedger);
-			balanceByToken.set(fill.tokenId, currentBalance + fillDelta);
-			if (newOwnOnly > 1e-9) {
+			let remainingFill = fillDelta;
+			const debts = pendingLedgerDebtsByToken.get(fill.tokenId);
+			if (debts && debts.length > 0) {
+				const knownPlacedAtMs = latestOrderPlacedAtMsByCoid.get(
+					fill.clientOrderId,
+				);
+				for (const debt of debts) {
+					if (remainingFill <= 1e-9) break;
+					if (debt.shares <= 1e-9) continue;
+					const placedAfterDebt =
+						knownPlacedAtMs !== undefined &&
+						knownPlacedAtMs > debt.observedAtMs;
+					const eligible =
+						debt.candidateOrderIds.has(fill.clientOrderId) ||
+						(fill.recordedAtMs !== null &&
+							fill.recordedAtMs <= debt.observedAtMs) ||
+						(!placedAfterDebt &&
+							knownPlacedAtMs === undefined &&
+							fill.observedAtMs <= debt.observedAtMs);
+					if (!eligible) continue;
+					const take = Math.min(remainingFill, debt.shares);
+					debt.shares -= take;
+					remainingFill -= take;
+				}
+				const liveDebts = debts.filter((debt) => debt.shares > 1e-9);
+				if (liveDebts.length > 0) {
+					pendingLedgerDebtsByToken.set(fill.tokenId, liveDebts);
+				} else {
+					pendingLedgerDebtsByToken.delete(fill.tokenId);
+				}
+			}
+			if (remainingFill > 1e-9) {
+				pendingOwnSharesByToken.set(
+					fill.tokenId,
+					(pendingOwnSharesByToken.get(fill.tokenId) ?? 0) + remainingFill,
+				);
 				const prevTs =
 					lastFillAtByToken.get(fill.tokenId) ?? Number.NEGATIVE_INFINITY;
 				if (fill.observedAtMs > prevTs) {
@@ -424,8 +475,20 @@ export function createMarketMakerRuntime(
 		pruneUnlisted: boolean,
 	): void {
 		const listedOrderIds = new Set<string>();
+		const activeCoids = new Set<string>();
+		if (pruneUnlisted) {
+			latestOwnOrderIdsByToken.clear();
+		}
 		for (const order of ownOrders) {
 			listedOrderIds.add(order.orderId);
+			activeCoids.add(order.clientOrderId);
+			latestOrderPlacedAtMsByCoid.set(order.clientOrderId, order.placedAtMs);
+			let tokenSet = latestOwnOrderIdsByToken.get(order.tokenId);
+			if (!tokenSet) {
+				tokenSet = new Set<string>();
+				latestOwnOrderIdsByToken.set(order.tokenId, tokenSet);
+			}
+			tokenSet.add(order.clientOrderId);
 			if (!isV1 || orderMetaByOrderId.has(order.orderId)) continue;
 			const slotKey = `${order.tokenId}:${order.level}`;
 			const pending = pendingMetaBySlot.get(slotKey);
@@ -445,6 +508,28 @@ export function createMarketMakerRuntime(
 			for (const orderId of orderMetaByOrderId.keys()) {
 				if (!listedOrderIds.has(orderId)) {
 					orderMetaByOrderId.delete(orderId);
+				}
+			}
+			for (const [tokenId, debts] of pendingLedgerDebtsByToken) {
+				const liveDebts: {
+					shares: number;
+					observedAtMs: number;
+					candidateOrderIds: Set<string>;
+				}[] = [];
+				for (const debt of debts) {
+					for (const coid of debt.candidateOrderIds) {
+						if (!activeCoids.has(coid)) {
+							debt.candidateOrderIds.delete(coid);
+						}
+					}
+					if (debt.shares > 1e-9 && debt.candidateOrderIds.size > 0) {
+						liveDebts.push(debt);
+					}
+				}
+				if (liveDebts.length > 0) {
+					pendingLedgerDebtsByToken.set(tokenId, liveDebts);
+				} else {
+					pendingLedgerDebtsByToken.delete(tokenId);
 				}
 			}
 		}

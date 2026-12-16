@@ -36,7 +36,7 @@ export const MarketMakerPlannerConfigSchema = z
 		marketCapUsd: z.number().positive(),
 		realizedLegCap: z.boolean(),
 		engineVersion: z.enum(["v0", "v1"]).optional(),
-		cancelP95Ms: z.number().finite().positive().nullable().optional(),
+		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
 	})
