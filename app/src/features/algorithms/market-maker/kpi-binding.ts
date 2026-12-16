@@ -6,6 +6,7 @@
  * to `goal-dao-profit` (`market-making-roadmap` P2).
  */
 
+import { KnowledgeEntryIdSchema } from "@cogni/knowledge-store";
 import {
 	type KpiBinding,
 	KpiBindingsSchema,
@@ -34,17 +35,26 @@ export interface ExistingKnowledgeGoal {
 }
 
 export function resolveNetPnlMetricId(billingAccountId: string): string {
-	return billingAccountId === DEFAULT_PROD_BILLING_ACCOUNT_ID
-		? DEFAULT_MAKER_NET_PNL_METRIC_ID
-		: `maker-net-pnl-7d-${billingAccountId.slice(0, 8).toLowerCase()}`;
+	const raw =
+		billingAccountId === DEFAULT_PROD_BILLING_ACCOUNT_ID
+			? DEFAULT_MAKER_NET_PNL_METRIC_ID
+			: `maker-pnl-${
+					billingAccountId
+						.toLowerCase()
+						.replace(/[^a-z0-9]/g, "")
+						.slice(0, 8) || "acct"
+				}`;
+	return KnowledgeEntryIdSchema.parse(raw);
 }
 
 export function mergeGoalKpiBindings(
 	existingRaw: unknown,
 	nextBinding: KpiBinding,
 ): KpiBinding[] {
-	const parsed = KpiBindingsSchema.safeParse(existingRaw ?? []);
-	const existing = parsed.success ? parsed.data : [];
+	const existing =
+		existingRaw === undefined || existingRaw === null
+			? []
+			: KpiBindingsSchema.parse(existingRaw);
 	const filtered = existing.filter((b) => b.metricId !== nextBinding.metricId);
 	return KpiBindingsSchema.parse([...filtered, nextBinding]);
 }

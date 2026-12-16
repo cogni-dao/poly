@@ -134,7 +134,9 @@ export interface MakerLaneEvaluationInput {
 	readonly walletAddress: string | null;
 	readonly buildSha: string | null;
 	readonly plannerDigest: string | null;
+	readonly plannerDigestConflict?: boolean | undefined;
 	readonly engineVersion: "v0" | "v1" | "unknown";
+	readonly realizedLegCap?: boolean | null | undefined;
 	readonly sinceMs: number;
 	readonly untilMs: number;
 	readonly fills: readonly MakerFillInput[];
@@ -170,7 +172,9 @@ export interface MakerLaneComparisonSnapshot {
 	readonly walletAddress: string | null;
 	readonly buildSha: string | null;
 	readonly plannerDigest: string | null;
+	readonly plannerDigestConflict: boolean;
 	readonly engineVersion: "v0" | "v1" | "unknown";
+	readonly realizedLegCap: boolean | null;
 	readonly writerGuard: {
 		readonly status: "applied" | "unavailable";
 		readonly reason: string | null;
@@ -205,6 +209,8 @@ export interface VersionComparisonReport {
 	};
 	readonly v2PromotionGate: {
 		readonly ready: boolean;
+		readonly prodGoalBound: boolean;
+		readonly candidateGoalBound: boolean | null;
 		readonly unmetPrerequisites: readonly string[];
 	};
 }
@@ -749,7 +755,9 @@ export function evaluateMakerLaneSnapshot(
 		walletAddress: input.walletAddress,
 		buildSha: input.buildSha,
 		plannerDigest: input.plannerDigest,
+		plannerDigestConflict: input.plannerDigestConflict ?? false,
 		engineVersion: input.engineVersion,
+		realizedLegCap: input.realizedLegCap ?? null,
 		writerGuard: {
 			status: input.writerGuardStatus,
 			reason: input.writerGuardReason ?? null,
@@ -802,7 +810,7 @@ export function evaluateMakerLaneSnapshot(
 	};
 }
 
-/** Pure: compare prod `v0` against candidate `v1` and enforce full `v2` promotion gates. */
+/** Pure: compare prod `v0` against candidate `v1` and enforce `v1` canary graduation gates (`market-making-roadmap` P3, `market-maker-pricing-engine` §Calibration). */
 export function compareMarketMakerVersions(input: {
 	readonly generatedAtIso: string;
 	readonly window: { readonly sinceMs: number; readonly untilMs: number };
@@ -820,6 +828,18 @@ export function compareMarketMakerVersions(input: {
 	}
 	if (v1.engineVersion !== "v1") {
 		unmetPrerequisites.push(`v1_engine_version_${v1.engineVersion}`);
+	}
+	if (v0.realizedLegCap === true) {
+		unmetPrerequisites.push("v0_realized_leg_cap_non_compliant");
+	}
+	if (v1.realizedLegCap === true) {
+		unmetPrerequisites.push("v1_realized_leg_cap_non_compliant");
+	}
+	if (!v1.plannerDigest) {
+		unmetPrerequisites.push("v1_planner_digest_missing");
+	}
+	if (v1.plannerDigestConflict) {
+		unmetPrerequisites.push("v1_multiple_planner_digests_in_window");
 	}
 	if (v1.inventory.settledMarkets < CANARY_MIN_MARKETS) {
 		unmetPrerequisites.push(
@@ -863,14 +883,23 @@ export function compareMarketMakerVersions(input: {
 			`v1_markout_60s_negative:${v1.markout60s.mean.toFixed(4)}`,
 		);
 	}
-	if (
-		v1.kpiNetPnl7d.goalBound !== true ||
-		v1.kpiNetPnl7d.status !== "available"
-	) {
+	if (v1.windowNetPnl.status !== "available") {
 		unmetPrerequisites.push(
-			v1.kpiNetPnl7d.goalBound !== true
-				? "v1_goal_dao_profit_kpi_unbound"
-				: `v1_kpi_net_pnl_${v1.kpiNetPnl7d.reason ?? "unavailable"}`,
+			`v1_window_net_pnl_${v1.windowNetPnl.reason ?? "unavailable"}`,
+		);
+	}
+	const prodKpi =
+		v0.env === "production"
+			? v0.kpiNetPnl7d
+			: v1.env === "production"
+				? v1.kpiNetPnl7d
+				: null;
+	const prodGoalBound = prodKpi?.goalBound === true;
+	if (!prodGoalBound || prodKpi === null || prodKpi.status !== "available") {
+		unmetPrerequisites.push(
+			!prodGoalBound || prodKpi === null
+				? "prod_goal_dao_profit_kpi_unbound"
+				: `prod_kpi_net_pnl_${prodKpi.reason ?? "unavailable"}`,
 		);
 	}
 
@@ -916,6 +945,8 @@ export function compareMarketMakerVersions(input: {
 		},
 		v2PromotionGate: {
 			ready: unmetPrerequisites.length === 0,
+			prodGoalBound,
+			candidateGoalBound: v1.kpiNetPnl7d.goalBound,
 			unmetPrerequisites,
 		},
 	};

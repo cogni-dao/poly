@@ -4,14 +4,14 @@
 
 /**
  * Automated read-only `v0` (prod, 2aa53f4c) vs `v1` (candidate-a, cbc751e0)
- * live comparison & `cancelP95Ms` calibration CLI (`market-making-roadmap` P2-P4).
+ * live comparison & `cancelP95Ms` calibration CLI (`market-making-roadmap` P2-P3).
  *
  * Reuses exported bounded readers from `maker-quant-health-read.ts`:
- * - `/version`, `/api/v1/poly/account/algorithms` (`effectiveConfig.config.realizedLegCap`), `/portfolio-snapshot`
+ * - `/version`, `/api/v1/poly/account/algorithms` (`effectiveConfig.config.engineVersion`, `realizedLegCap`), `/portfolio-snapshot`
+ * - Loki `poly.market_maker.rank` (`planner_digest`) & `poly.quote_session.cancel_timing` (`cancelP95Ms`)
  * - `/api/v1/poly/account/recent-attempts` + `maker-ledger-snapshot.writer_guard` (fails closed when unavailable)
  * - `/api/v1/poly/account/maker-ledger-snapshot` & `/algorithm-net-pnl` (window <= 30d)
  * - `/api/v1/metrics` (`poly.algorithm-net-pnl@1`) & `/api/v1/metrics/goals` (`goal-dao-profit` binding)
- * - Operator Loki `poly.quote_session.cancel_timing` (via shared `readOperatorLokiHealth`)
  * - Polymarket Data API `/v2/activity` (NEVER `/v2/trades` for fills), optional `/v2/trades` proxy
  */
 
@@ -38,9 +38,10 @@ import {
 	getEnvOrFallback,
 	loadDotEnvCogniFallback,
 	parseDurationMs,
+	parseMakerControlResponse,
+	pickNewestLokiState,
 	readDataApiActivityBounded,
 	readGammaMarks,
-	readMakerControl,
 	readMetricsSummary,
 	readOperatorLokiHealth,
 	readRecentAttemptsGuard,
@@ -69,13 +70,68 @@ interface CliArgs {
 	readonly json: boolean;
 }
 
+function extractPlannerDigestFromLokiLines(
+	lines: readonly unknown[],
+	billingAccountId?: string,
+): {
+	readonly plannerDigest: string | null;
+	readonly conflict: boolean;
+} {
+	let newest: {
+		readonly event: Record<string, unknown>;
+		readonly tsMs: number;
+	} | null = null;
+	const distinct = new Set<string>();
+	for (const rawEntry of lines) {
+		const outer = asRecord(rawEntry);
+		let rec: Record<string, unknown> | null = outer;
+		if (outer && typeof outer.line === "string") {
+			try {
+				rec = asRecord(JSON.parse(outer.line));
+			} catch {
+				rec = outer;
+			}
+		}
+		if (!rec) continue;
+		if (
+			billingAccountId &&
+			rec.billing_account_id &&
+			rec.billing_account_id !== billingAccountId
+		) {
+			continue;
+		}
+		const digest = asNonEmptyString(rec.planner_digest);
+		if (!digest) continue;
+		distinct.add(digest);
+		newest = pickNewestLokiState(newest, rec, outer?.ts);
+	}
+	return {
+		plannerDigest: newest
+			? asNonEmptyString(newest.event.planner_digest)
+			: null,
+		conflict: distinct.size > 1,
+	};
+}
+
 /**
- * Pure parser for `/api/v1/poly/account/algorithms` (`poly.capability-plane.v1.contract.ts`).
- * Reads `effectiveConfig.config.realizedLegCap` and never fabricates an engine version on absence.
+ * Pure parser for `/api/v1/poly/account/algorithms` (`poly.capability-plane.v1.contract.ts`)
+ * paired with authoritative `planner_digest` telemetry (`poly.market_maker.rank`).
+ * Reads `effectiveConfig.config.engineVersion` (never classifying withdrawn `realizedLegCap === true`
+ * as `"v1"`, per `market-maker-pricing-engine` Rule 7, and never inferring `"v0"` over non-v0/v1 versions).
  */
-export function parseAlgorithmLaneMetadata(algoData: unknown): {
+export function parseAlgorithmLaneMetadata(
+	algoData: unknown,
+	telemetry?: {
+		readonly billingAccountId?: string;
+		readonly plannerDigest?: string | null;
+		readonly plannerDigestConflict?: boolean;
+		readonly lokiRankLines?: readonly unknown[];
+	},
+): {
 	readonly engineVersion: "v0" | "v1" | "unknown";
 	readonly plannerDigest: string | null;
+	readonly plannerDigestConflict: boolean;
+	readonly realizedLegCap: boolean | null;
 } {
 	const root = asRecord(algoData);
 	const list = asArray(root?.algorithms ?? root?.items);
@@ -90,14 +146,65 @@ export function parseAlgorithmLaneMetadata(algoData: unknown): {
 		);
 	const effective = asRecord(makerRow?.effectiveConfig);
 	const cfg = asRecord(effective?.config ?? makerRow?.config);
-	const realized = cfg?.realizedLegCap;
+	const explicitVersion = asNonEmptyString(cfg?.engineVersion);
+	const realized =
+		typeof cfg?.realizedLegCap === "boolean" ? cfg.realizedLegCap : null;
 	const engineVersion: "v0" | "v1" | "unknown" =
-		realized === false ? "v0" : realized === true ? "v1" : "unknown";
+		realized === true
+			? "unknown"
+			: explicitVersion === "v1"
+				? "v1"
+				: explicitVersion === "v0" ||
+						(explicitVersion === null && realized === false)
+					? "v0"
+					: "unknown";
+
+	const fromLines = extractPlannerDigestFromLokiLines(
+		telemetry?.lokiRankLines ?? [],
+		telemetry?.billingAccountId,
+	);
+
 	const plannerDigest =
+		asNonEmptyString(telemetry?.plannerDigest) ??
+		fromLines.plannerDigest ??
 		asNonEmptyString(effective?.plannerDigest) ??
 		asNonEmptyString(effective?.configDigest) ??
+		asNonEmptyString(cfg?.plannerDigest) ??
 		null;
-	return { engineVersion, plannerDigest };
+	return {
+		engineVersion,
+		plannerDigest,
+		plannerDigestConflict:
+			Boolean(telemetry?.plannerDigestConflict) || fromLines.conflict,
+		realizedLegCap: realized,
+	};
+}
+
+async function readLokiPlannerDigest(
+	operatorKey: string | null,
+	env: "production" | "candidate-a",
+	accountId: string,
+	sinceMs: number,
+	untilMs: number,
+): Promise<{
+	readonly plannerDigest: string | null;
+	readonly conflict: boolean;
+}> {
+	if (!operatorKey) return { plannerDigest: null, conflict: false };
+	const qs = new URLSearchParams({
+		env,
+		limit: "200",
+		start: new Date(sinceMs).toISOString(),
+		end: new Date(untilMs).toISOString(),
+		query: '|= "poly.market_maker.rank" |= "planner_digest"',
+	});
+	const res = await fetchJsonWithTimeout<Record<string, unknown>>(
+		`https://cognidao.org/api/v1/nodes/poly/observability/logs?${qs.toString()}`,
+		{ headers: { Authorization: `Bearer ${operatorKey}` }, timeoutMs: 12_000 },
+	);
+	if (!res.ok || !res.data) return { plannerDigest: null, conflict: false };
+	const lines = asArray(res.data.lines ?? res.data.entries ?? res.data.logs);
+	return extractPlannerDigestFromLokiLines(lines, accountId);
 }
 
 /** Pure parser for `/api/v1/metrics/goals` (`GoalsProgressSchema`) checking whether a KPI metricId is bound to `goal-dao-profit`. */
@@ -207,7 +314,7 @@ async function gatherLaneInput(
 					target.nodeUrl,
 					target.billingAccountId,
 					headers,
-					sinceMs,
+					Math.min(sinceMs, nightStartMs),
 				)
 			: Promise.resolve({
 					writerGuardStatus: "unavailable" as const,
@@ -258,13 +365,7 @@ async function gatherLaneInput(
 		asNonEmptyString(overview?.address);
 
 	const control = target.nodeKey
-		? await readMakerControl(
-				target.nodeUrl,
-				target.billingAccountId,
-				headers,
-				version.buildSha,
-				portfolioData,
-			)
+		? parseMakerControlResponse(algoRes, version.buildSha, portfolioData)
 		: {
 				algorithmsEndpointStatus: "unavailable" as const,
 				desiredEnabled: null,
@@ -278,10 +379,6 @@ async function gatherLaneInput(
 				makerOpenOrdersStatus: "open_orders_unavailable" as const,
 				accountWideOpenOrders: null,
 			};
-
-	const { engineVersion, plannerDigest } = algoRes.ok
-		? parseAlgorithmLaneMetadata(algoRes.data)
-		: { engineVersion: "unknown" as const, plannerDigest: null };
 
 	// Combine recent-attempts and snapshot writer_guard; never fall back to unfiltered activity.
 	const snapData = snapRes.ok ? asRecord(snapRes.data) : null;
@@ -341,15 +438,47 @@ async function gatherLaneInput(
 					}))
 			: null;
 
-	const loki = await readOperatorLokiHealth(
-		"poly",
-		target.env,
-		operatorKey,
-		target.billingAccountId,
-		control.resolvedBuildSha,
-		Math.min(sinceMs, nightStartMs),
-		untilMs,
-	);
+	const [loki, lokiRankDigest] = await Promise.all([
+		readOperatorLokiHealth(
+			"poly",
+			target.env,
+			operatorKey,
+			target.billingAccountId,
+			control.resolvedBuildSha,
+			Math.min(sinceMs, nightStartMs),
+			untilMs,
+		),
+		readLokiPlannerDigest(
+			operatorKey,
+			target.env,
+			target.billingAccountId,
+			sinceMs,
+			untilMs,
+		),
+	]);
+
+	const {
+		engineVersion,
+		plannerDigest,
+		plannerDigestConflict,
+		realizedLegCap,
+	} = algoRes.ok
+		? parseAlgorithmLaneMetadata(algoRes.data, {
+				billingAccountId: target.billingAccountId,
+				plannerDigest:
+					lokiRankDigest.plannerDigest ??
+					asNonEmptyString(loki.latestQuoteSessionEvent?.planner_digest),
+				plannerDigestConflict: lokiRankDigest.conflict,
+			})
+		: {
+				engineVersion: "unknown" as const,
+				plannerDigest:
+					lokiRankDigest.plannerDigest ??
+					asNonEmptyString(loki.latestQuoteSessionEvent?.planner_digest) ??
+					null,
+				plannerDigestConflict: lokiRankDigest.conflict,
+				realizedLegCap: null,
+			};
 
 	const pnlSettled = pnlRes.ok ? asRecord(pnlRes.data?.settled) : null;
 	const windowNetPnl =
@@ -387,7 +516,9 @@ async function gatherLaneInput(
 			walletAddress,
 			buildSha: control.resolvedBuildSha,
 			plannerDigest,
+			plannerDigestConflict,
 			engineVersion,
+			realizedLegCap,
 			sinceMs,
 			untilMs,
 			fills: makerFills,
@@ -527,7 +658,7 @@ async function main(): Promise<void> {
 
 	const fmt = (s: typeof report.v0) =>
 		[
-			`[${s.label}] env=${s.env} acct=${s.billingAccountId.slice(0, 8)} sha=${s.buildSha?.slice(0, 8) ?? "none"} engine=${s.engineVersion} writerGuard=${s.writerGuard.status}`,
+			`[${s.label}] env=${s.env} acct=${s.billingAccountId.slice(0, 8)} sha=${s.buildSha?.slice(0, 8) ?? "none"} digest=${s.plannerDigest?.slice(0, 8) ?? "none"} engine=${s.engineVersion} realizedLegCap=${String(s.realizedLegCap)} writerGuard=${s.writerGuard.status}`,
 			`  cancelP95Ms=${String(s.cancel.p95Ms)} (p50=${String(s.cancel.p50Ms)}, n=${s.cancel.n}, censored=${s.cancel.censored}, gate=${String(s.cancel.gatePassed)})`,
 			`  cohort: markets=${s.inventory.cohortMarkets} settled=${s.inventory.settledMarkets} twoSided=${s.inventory.twoSidedMarkets} weightedPairCost=${s.inventory.weightedPairCost?.toFixed(4) ?? "null"} matchedShares=${s.inventory.totalMatchedShares.toFixed(2)} unmatchedShares=${s.inventory.totalUnmatchedShares.toFixed(2)} matchRatio=${s.inventory.matchedShareRatio?.toFixed(3) ?? "null"} rn1DeltaCents=${s.inventory.deltaVsRn1Cents?.toFixed(2) ?? "null"}`,
 			`  markout30s(${s.markout30s.source}): n=${s.markout30s.n} missing=${s.markout30s.missingCount} mean=${s.markout30s.mean?.toFixed(4) ?? "null"} t=${s.markout30s.tStat?.toFixed(2) ?? "null"} partial=${String(s.markout30s.partial)}`,

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { KnowledgeEntryIdSchema } from "@cogni/knowledge-store";
 import { describe, expect, it } from "vitest";
 import {
 	buildGoalDaoProfitUpdateEntry,
 	buildMakerNetPnlKpiPayload,
 	mergeGoalKpiBindings,
+	resolveNetPnlMetricId,
 } from "@/features/algorithms/market-maker/kpi-binding";
 import {
 	compareMarketMakerVersions,
@@ -31,6 +33,7 @@ function baseLaneInput(
 		buildSha: "657922adef4286056e360a6fa1fa4f2a97446100",
 		plannerDigest: "8bd20a6e",
 		engineVersion: "v0",
+		realizedLegCap: false,
 		writerGuardStatus: "applied",
 		sinceMs: T0,
 		untilMs: T0 + 3_600_000,
@@ -180,6 +183,8 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 			env: "candidate-a",
 			billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 			engineVersion: "v1",
+			realizedLegCap: false,
+			plannerDigest: "c411a80489fcf13d13e582a3fdbafce85b7758db",
 			fills: v1Fills,
 			ledgerLegs: v1Legs,
 			marks: {
@@ -198,11 +203,11 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 			},
 			windowNetPnl: { status: "available", valueUsdc: 6.2, reason: null },
 			kpiNetPnl7d: {
-				status: "available",
-				valueUsdc: 6.2,
-				reason: null,
-				metricId: "maker-net-pnl-7d",
-				goalBound: true,
+				status: "unavailable",
+				valueUsdc: null,
+				reason: "not_deployed",
+				metricId: null,
+				goalBound: null,
 			},
 		});
 
@@ -227,20 +232,39 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 		expect(report.v1.reconciliation.status).toBe("matched");
 		expect(report.deltas.cancelP95Ms).toBe(-850);
 		expect(report.v2PromotionGate.ready).toBe(true);
+		expect(report.v2PromotionGate.prodGoalBound).toBe(true);
+		expect(report.v2PromotionGate.candidateGoalBound).toBeNull();
 		expect(report.v2PromotionGate.unmetPrerequisites).toEqual([]);
 	});
 
-	it("returns null P&L when marks are absent and surfaces unmet v2PromotionGate blockers", () => {
+	it("returns null P&L when marks are absent and surfaces unmet v2PromotionGate blockers including Rule 7 realizedLegCap and multi-digest conflicts", () => {
 		const report = compareMarketMakerVersions({
 			generatedAtIso: new Date(T0 + 3_600_000).toISOString(),
 			window: { sinceMs: T0, untilMs: T0 + 3_600_000 },
-			v0: baseLaneInput(),
+			v0: baseLaneInput({
+				realizedLegCap: true,
+				kpiNetPnl7d: {
+					status: "unavailable",
+					valueUsdc: null,
+					reason: "not_deployed",
+					metricId: null,
+					goalBound: false,
+				},
+			}),
 			v1: baseLaneInput({
 				label: "v1_candidate",
 				env: "candidate-a",
 				engineVersion: "unknown",
+				realizedLegCap: true,
+				plannerDigest: null,
+				plannerDigestConflict: true,
 				writerGuardStatus: "unavailable",
 				writerGuardReason: "recent_attempts_truncated",
+				windowNetPnl: {
+					status: "unavailable",
+					valueUsdc: null,
+					reason: "no_settled_markets_in_window",
+				},
 				fills: [
 					{
 						conditionId: "0x1",
@@ -265,7 +289,7 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 					valueUsdc: null,
 					reason: "not_deployed",
 					metricId: null,
-					goalBound: false,
+					goalBound: null,
 				},
 			}),
 		});
@@ -275,13 +299,19 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 		expect(report.v1.inventory.residualPnlUsd).toBeNull();
 		expect(report.v1.inventory.markedTotalPnlUsd).toBeNull();
 		expect(report.v2PromotionGate.ready).toBe(false);
+		expect(report.v2PromotionGate.prodGoalBound).toBe(false);
 		expect(report.v2PromotionGate.unmetPrerequisites).toEqual(
 			expect.arrayContaining([
 				"v1_writer_guard_recent_attempts_truncated",
 				"v1_engine_version_unknown",
+				"v0_realized_leg_cap_non_compliant",
+				"v1_realized_leg_cap_non_compliant",
+				"v1_planner_digest_missing",
+				"v1_multiple_planner_digests_in_window",
 				"v1_settled_markets_0_lt_10",
 				"v1_fills_2_lt_150",
-				"v1_goal_dao_profit_kpi_unbound",
+				"v1_window_net_pnl_no_settled_markets_in_window",
+				"prod_goal_dao_profit_kpi_unbound",
 			]),
 		);
 	});
@@ -410,7 +440,7 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 });
 
 describe("CLI wire parsers and KPI binding builder", () => {
-	it("parses effectiveConfig.config.realizedLegCap without fabricating engineVersion", () => {
+	it("parses engineVersion and newest Loki planner_digest without classifying withdrawn realizedLegCap or non-v0/v1 versions", () => {
 		expect(
 			parseAlgorithmLaneMetadata({
 				algorithms: [
@@ -420,7 +450,124 @@ describe("CLI wire parsers and KPI binding builder", () => {
 					},
 				],
 			}),
-		).toEqual({ engineVersion: "v0", plannerDigest: null });
+		).toEqual({
+			engineVersion: "v0",
+			plannerDigest: null,
+			plannerDigestConflict: false,
+			realizedLegCap: false,
+		});
+
+		// Never misclassify explicit future/non-v0 version as "v0" when realizedLegCap === false
+		expect(
+			parseAlgorithmLaneMetadata({
+				algorithms: [
+					{
+						algorithmId: "poly.market-maker.two-sided",
+						effectiveConfig: {
+							config: { engineVersion: "v2", realizedLegCap: false },
+						},
+					},
+				],
+			}),
+		).toEqual({
+			engineVersion: "unknown",
+			plannerDigest: null,
+			plannerDigestConflict: false,
+			realizedLegCap: false,
+		});
+
+		// Rule 7 contradiction: realizedLegCap === true must yield "unknown" even with explicit engineVersion
+		expect(
+			parseAlgorithmLaneMetadata({
+				algorithms: [
+					{
+						algorithmId: "poly.market-maker.two-sided",
+						effectiveConfig: {
+							config: { engineVersion: "v1", realizedLegCap: true },
+						},
+					},
+				],
+			}),
+		).toEqual({
+			engineVersion: "unknown",
+			plannerDigest: null,
+			plannerDigestConflict: false,
+			realizedLegCap: true,
+		});
+
+		// Filters entry_scan lines, filters billing_account_id, picks newest timestamp, and flags digest pooling
+		expect(
+			parseAlgorithmLaneMetadata(
+				{
+					algorithms: [
+						{
+							algorithmId: "poly.market-maker.two-sided",
+							effectiveConfig: {
+								config: { engineVersion: "v1", realizedLegCap: false },
+							},
+						},
+					],
+				},
+				{
+					billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+					lokiRankLines: [
+						{
+							line: JSON.stringify({
+								event: "poly.market_maker.rank",
+								phase: "entry_scan",
+								time: "2026-12-16T01:05:00.000Z",
+								billing_account_id: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+							}),
+						},
+						{
+							line: JSON.stringify({
+								event: "poly.market_maker.rank",
+								time: "2026-12-16T01:01:00.000Z",
+								billing_account_id: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+								planner_digest: "8bd20a6e48b83206061046abdd9805b3d26e131e",
+							}),
+						},
+						{
+							line: JSON.stringify({
+								event: "poly.market_maker.rank",
+								time: "2026-12-16T01:04:00.000Z",
+								billing_account_id: "other-account",
+								planner_digest: "ffffffffffffffffffffffffffffffffffffffff",
+							}),
+						},
+						{
+							line: JSON.stringify({
+								event: "poly.market_maker.rank",
+								time: "2026-12-16T01:03:00.000Z",
+								billing_account_id: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+								planner_digest: "c411a80489fcf13d13e582a3fdbafce85b7758db",
+							}),
+						},
+					],
+				},
+			),
+		).toEqual({
+			engineVersion: "v1",
+			plannerDigest: "c411a80489fcf13d13e582a3fdbafce85b7758db",
+			plannerDigestConflict: true,
+			realizedLegCap: false,
+		});
+
+		expect(
+			parseAlgorithmLaneMetadata({
+				algorithms: [
+					{
+						algorithmId: "poly.market-maker.two-sided",
+						effectiveConfig: { config: { realizedLegCap: true } },
+					},
+				],
+			}),
+		).toEqual({
+			engineVersion: "unknown",
+			plannerDigest: null,
+			plannerDigestConflict: false,
+			realizedLegCap: true,
+		});
 
 		expect(
 			parseAlgorithmLaneMetadata({
@@ -431,7 +578,12 @@ describe("CLI wire parsers and KPI binding builder", () => {
 					},
 				],
 			}),
-		).toEqual({ engineVersion: "unknown", plannerDigest: null });
+		).toEqual({
+			engineVersion: "unknown",
+			plannerDigest: null,
+			plannerDigestConflict: false,
+			realizedLegCap: null,
+		});
 
 		expect(
 			isGoalDaoProfitMetricBound(
@@ -453,7 +605,28 @@ describe("CLI wire parsers and KPI binding builder", () => {
 		).toBe(true);
 	});
 
-	it("validates maker-net-pnl-7d KPI payload and preserves existing goal bindings without null optionals", () => {
+	it("validates prod and non-prod KPI slugs against KnowledgeEntryIdSchema and SLUG_RE", () => {
+		const slugRe = /^[a-z0-9]+(-[a-z0-9]+){0,3}$/;
+		const prodId = resolveNetPnlMetricId(
+			"2aa53f4c-65bd-40af-8b53-b41722e39d4f",
+		);
+		const candId = resolveNetPnlMetricId(
+			"cbc751e0-e86f-48bb-9655-891e2be67ba5",
+		);
+		expect(prodId).toBe("maker-net-pnl-7d");
+		expect(candId).toBe("maker-pnl-cbc751e0");
+		expect(KnowledgeEntryIdSchema.safeParse(prodId).success).toBe(true);
+		expect(KnowledgeEntryIdSchema.safeParse(candId).success).toBe(true);
+		expect(slugRe.test(prodId)).toBe(true);
+		expect(slugRe.test(candId)).toBe(true);
+
+		const candPayload = buildMakerNetPnlKpiPayload(
+			"cbc751e0-e86f-48bb-9655-891e2be67ba5",
+		);
+		expect(
+			KnowledgeEntryIdSchema.safeParse(candPayload.metricEntry.id).success,
+		).toBe(true);
+
 		const payload = buildMakerNetPnlKpiPayload(
 			"2aa53f4c-65bd-40af-8b53-b41722e39d4f",
 		);
@@ -473,6 +646,9 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			payload.kpiBinding,
 		);
 		expect(merged).toHaveLength(2);
+		expect(() =>
+			mergeGoalKpiBindings("malformed", payload.kpiBinding),
+		).toThrow();
 
 		const updateEntry = buildGoalDaoProfitUpdateEntry(
 			{
