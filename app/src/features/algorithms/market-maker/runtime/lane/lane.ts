@@ -677,6 +677,183 @@ export function evaluateCandidateObservation(input: {
 	return { lifecycle: "dropped", reason };
 }
 
+/** Pure decision for `initialBatch.allowsDispatch` inside the first-entry window. */
+export type InitialBatchDispatchDecision =
+	| {
+			readonly allowed: true;
+			readonly structuralValid: true;
+			readonly nextStartMs?: number;
+	  }
+	| {
+			readonly allowed: false;
+			/** Remains true on transient kickoff book blinks so recovery re-opens dispatch; false latches shut permanently. */
+			readonly structuralValid: boolean;
+			readonly reason: string;
+			readonly nextStartMs?: number;
+	  };
+
+/**
+ * Pure first-entry dispatch classifier: separates irreversible structural, control,
+ * and window latches from transient kickoff book blinks (`MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS`)
+ * so temporary WS book flushes never permanently poison `initialBatch.allowsDispatch()`.
+ */
+export function evaluateInitialBatchDispatch(input: {
+	readonly structuralValid: boolean;
+	readonly runtimeActive: boolean;
+	readonly windowOpen: boolean;
+	readonly metadataStale: boolean;
+	readonly conditionId: string;
+	readonly candidate: {
+		readonly eventId: string;
+		readonly eventSlug: string;
+		readonly soccer: boolean;
+		readonly startMs: number;
+		readonly tokens: readonly {
+			readonly tokenId: string;
+			readonly outcome: string;
+		}[];
+	};
+	readonly gameObservation:
+		| {
+				readonly market: MarketMakerGameMarket | null;
+				readonly observedAtMs: number;
+				readonly sequence?: number;
+		  }
+		| null
+		| undefined;
+	readonly previousReadMs: number | null;
+	readonly previousSequence: number | null;
+	readonly gameGapLimitMs: number;
+	readonly observedAtMs: number;
+	readonly factsFailure: ReadinessFailure | null;
+}): InitialBatchDispatchDecision {
+	if (!input.structuralValid) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "structural_closed",
+		};
+	}
+	if (!input.runtimeActive) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "control_inactive",
+		};
+	}
+	if (!input.windowOpen) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "window_expired",
+		};
+	}
+	if (input.metadataStale) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "metadata_stale",
+		};
+	}
+	const last = input.gameObservation;
+	if (!last) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "game_read_unavailable",
+		};
+	}
+	if (
+		input.observedAtMs < last.observedAtMs ||
+		input.observedAtMs - last.observedAtMs > input.gameGapLimitMs
+	) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "game_read_stale",
+		};
+	}
+	const isNew =
+		last.sequence === undefined
+			? last.observedAtMs !== input.previousReadMs
+			: last.sequence !== input.previousSequence;
+	if (isNew) {
+		if (
+			last.sequence !== undefined &&
+			input.previousSequence !== null &&
+			last.sequence < input.previousSequence
+		) {
+			return {
+				allowed: false,
+				structuralValid: false,
+				reason: "game_sequence_out_of_order",
+			};
+		}
+		const gapCondition = classifyGamePollGap(
+			input.previousReadMs,
+			last.observedAtMs,
+			input.gameGapLimitMs,
+		);
+		if (gapCondition.kind === "fatal") {
+			return {
+				allowed: false,
+				structuralValid: false,
+				reason: gapCondition.reason,
+			};
+		}
+	}
+	const period = normalizedPeriod(last.market?.state?.period);
+	const stateCondition = classifyMarketScheduleAndState({
+		conditionId: input.conditionId,
+		candidate: {
+			eventId: input.candidate.eventId,
+			eventSlug: input.candidate.eventSlug,
+			startMs: input.candidate.startMs,
+			ready: true,
+			tokens: input.candidate.tokens,
+		},
+		market: last.market,
+		period,
+		observedAtMs: last.observedAtMs,
+	});
+	if (stateCondition.kind === "fatal") {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: stateCondition.reason,
+		};
+	}
+	const nextStartMs =
+		stateCondition.kind === "schedule_reconcile"
+			? stateCondition.nextStartMs
+			: undefined;
+	const effectiveStartMs = nextStartMs ?? input.candidate.startMs;
+	const nextStartField = nextStartMs === undefined ? {} : { nextStartMs };
+	if (
+		!isEntryTransitionLive({
+			soccer: input.candidate.soccer,
+			period,
+			ended: last.market?.state?.ended,
+			observedAtMs: last.observedAtMs,
+			startMs: effectiveStartMs,
+		})
+	) {
+		return { allowed: false, structuralValid: false, reason: "not_live" };
+	}
+	if (input.factsFailure !== null) {
+		const isTransient = MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS.has(
+			input.factsFailure.reason,
+		);
+		return {
+			allowed: false,
+			structuralValid: isTransient,
+			reason: input.factsFailure.reason,
+			...(isTransient ? nextStartField : {}),
+		};
+	}
+	return { allowed: true, structuralValid: true, ...nextStartField };
+}
+
 function marketSport(market: {
 	readonly sportTag?: string | null;
 	readonly eventSlug?: string | null;
@@ -1052,14 +1229,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return transientFailure;
 	}
 
-	function factsReady(
-		assignment: MarketMakerAssignment,
-		feed: MarketMakerFactsFeedHandle,
-		at: number,
-	): boolean {
-		return factsReadinessFailure(assignment, feed, at) === null;
-	}
-
 	function loseReadiness(
 		conditionId: string,
 		candidate: { eventId: string; ready: boolean },
@@ -1211,7 +1380,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 		const expires = monotonicNow() + deps.lane.config.firstEntryWindowMs;
 		const admittedScan = scanEpoch;
-		let permissionValid = true;
+		let structuralValid = true;
 		const lastMetadataTimes = new Map(
 			(candidate.facts.current()?.tokens ?? []).flatMap((token) =>
 				token.metadata
@@ -1221,69 +1390,65 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		);
 		const initialBatch = {
 			allowsDispatch: () => {
-				if (!permissionValid) return false;
+				if (!structuralValid) return false;
 				const last = candidate.facts.gameObservation?.();
-				const current = last?.market;
 				const at = now();
-				if (last) {
-					const previous = candidate.lastReadMs;
-					const isNew =
-						last.sequence === undefined
-							? last.observedAtMs !== previous
-							: last.sequence !== candidate.lastSequence;
-					if (isNew) {
-						if (
-							(last.sequence !== undefined &&
-								candidate.lastSequence !== null &&
-								last.sequence < candidate.lastSequence) ||
-							(previous !== null &&
-								(last.observedAtMs < previous ||
-									last.observedAtMs - previous >
-										(candidate.facts.gameGapLimitMs ?? 20_000)))
-						)
-							permissionValid = false;
-						candidate.lastReadMs = last.observedAtMs;
-						candidate.lastSequence = last.sequence ?? null;
-					}
-				}
-				if (
-					[...lastMetadataTimes.values()].some(
-						(lastAt) => at - lastAt > 600_000,
-					)
-				)
-					permissionValid = false;
+				const metadataStale = [...lastMetadataTimes.values()].some(
+					(lastAt) => at - lastAt > 600_000,
+				);
 				for (const token of candidate.facts.current()?.tokens ?? []) {
 					if (token.metadata)
 						lastMetadataTimes.set(token.tokenId, token.metadata.observedAtMs);
 				}
-				permissionValid =
-					permissionValid &&
-					live() &&
-					executionEnabled &&
-					riskClear &&
-					control() &&
-					scanEpoch === admittedScan &&
-					monotonicNow() < expires &&
-					!!last &&
-					at >= last.observedAtMs &&
-					at - last.observedAtMs <=
-						(candidate.facts.gameGapLimitMs ?? 20_000) &&
-					current?.conditionId === conditionId &&
-					current.eventId === candidate.eventId &&
-					current.eventSlug === candidate.eventSlug &&
-					Date.parse(current.state?.startedAt ?? "") === candidate.startMs &&
-					current.acceptingOrders === true &&
-					current.closed !== true &&
-					isEntryTransitionLive({
+				const previousReadMs = candidate.lastReadMs;
+				const previousSequence = candidate.lastSequence;
+				if (last) {
+					const isNew =
+						last.sequence === undefined
+							? last.observedAtMs !== previousReadMs
+							: last.sequence !== previousSequence;
+					if (isNew) {
+						candidate.lastReadMs = last.observedAtMs;
+						candidate.lastSequence = last.sequence ?? null;
+					}
+				}
+				const decision = evaluateInitialBatchDispatch({
+					structuralValid,
+					runtimeActive:
+						live() &&
+						executionEnabled &&
+						riskClear &&
+						control() &&
+						scanEpoch === admittedScan,
+					windowOpen: monotonicNow() < expires,
+					metadataStale,
+					conditionId,
+					candidate: {
+						eventId: candidate.eventId,
+						eventSlug: candidate.eventSlug,
 						soccer: candidate.soccer,
-						period: normalizedPeriod(current.state?.period),
-						ended: current.state?.ended,
-						observedAtMs: last.observedAtMs,
 						startMs: candidate.startMs,
-					}) &&
-					tokensMatch(current.tokens, candidate.assignment.tokens) &&
-					factsReady(candidate.assignment, candidate.facts, at);
-				return permissionValid;
+						tokens: candidate.assignment.tokens,
+					},
+					gameObservation: last,
+					previousReadMs,
+					previousSequence,
+					gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
+					observedAtMs: at,
+					factsFailure: factsReadinessFailure(
+						candidate.assignment,
+						candidate.facts,
+						at,
+					),
+				});
+				if (!decision.structuralValid) {
+					structuralValid = false;
+					return false;
+				}
+				if (decision.nextStartMs !== undefined) {
+					candidate.startMs = decision.nextStartMs;
+				}
+				return decision.allowed;
 			},
 		};
 		candidate.unsubscribe();
