@@ -9,7 +9,6 @@ First setup: `POST /api/v1/agent/register`, then save `COGNI_NODE_API_KEY` in th
 Local red lines, each from an incident:
 - `pnpm check`, `pnpm check:fast`, `pnpm dev` and the unfiltered `pnpm test` need the human's request this session.
 - Biome on touched paths, `pnpm typecheck` and up to two test files run freely.
-- No docker, testcontainers or local containers. A local test once wiped another agent's database (bug.5101).
 - The git stash is shared across worktrees: never bare `git stash` or `pop`; use a WIP commit.
 - Write only to Poly's hub and repo. Node-template and operator changes need the human's yes this session.
 
