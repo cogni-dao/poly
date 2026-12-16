@@ -84,6 +84,7 @@ export const GET = wrapRouteHandlerWithLogging(
       eventName: PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
       handler: portfolioSnapshotAccountReadHandler({
         adapterConfigured: isPolyTraderWalletConfigured(),
+        environment: serverEnv().DEPLOY_ENVIRONMENT,
         diagnostics,
       }),
       extra: (context) => portfolioSnapshotExtra(context, buildSha, diagnostics),

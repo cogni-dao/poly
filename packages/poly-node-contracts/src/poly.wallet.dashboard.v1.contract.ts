@@ -5,6 +5,7 @@
 import { z } from "zod";
 import {
   PolyWalletExecutionOutputSchema,
+  WalletExecutionMakerConditionStatsSchema,
   WalletExecutionMarketGroupSchema,
   WalletExecutionPositionSchema,
 } from "./poly.wallet.execution.v1.contract";
@@ -281,6 +282,11 @@ export const PolyWalletDashboardOutputSchema = z.object({
     live_positions: z.array(WalletExecutionPositionSchema).max(500),
     closed_positions: z.array(WalletExecutionPositionSchema).max(30),
     market_groups: z.array(WalletExecutionMarketGroupSchema).max(200),
+    /** Bounded per-condition MM stats across held + slate conditions (shared by UI and account:read agents). */
+    maker_condition_stats: z
+      .array(WalletExecutionMakerConditionStatsSchema)
+      .max(224)
+      .optional(),
     comparisonCoverage: WalletDashboardComparisonCoverageSchema,
     originCoverage: WalletDashboardOriginCoverageSchema,
   }),

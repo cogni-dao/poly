@@ -4,9 +4,9 @@
 /**
  * Module: `@app/(app)/_components/markets-table/mergeSlate`
  * Purpose: Pure client join uniting `portfolio-snapshot` (`WalletExecutionMarketGroup[]`)
- *   with `account:algorithms` (`observation.slate`) inside the single `Our markets`
- *   table (`MarketsTable`), sorting active held/quoting rows seamlessly into
- *   upcoming `prepared` -> `eligible` candidates by ascending `startsAt`.
+ *   with `account:algorithms` (`observation.slate`) and `maker_condition_stats`
+ *   inside the single `Our markets` table (`MarketsTable`), sorting active
+ *   held/quoting rows seamlessly into upcoming `prepared` -> `eligible` candidates.
  * Scope: Pure data-shaping helpers. Zero I/O, zero mutations, zero clocks.
  * Invariants:
  *   - ONE_TABLE_JOIN: matches slate items against live market groups by `conditionId`
@@ -18,9 +18,12 @@
 
 import type {
 	PolyAlgorithmSlate,
+	PolyAlgorithmSlateItem,
 	PolyAlgorithmSlateStage,
+	WalletExecutionMakerConditionStats,
 	WalletExecutionMarketGroup,
 	WalletExecutionMarketLeg,
+	WalletExecutionMarketLine,
 } from "@cogni/poly-node-contracts";
 
 export type MarketSlateRowStage = PolyAlgorithmSlateStage | "held";
@@ -31,13 +34,23 @@ export type MarketSlateRowMeta = {
 	startsAt: string | null;
 	sport: string | null;
 	rank: number | null;
+	score: number | null;
 	spreadCents: number | null;
 	liquidityUsd: number | null;
 	conditionId: string;
+	isTargetedTopK?: boolean | undefined;
 };
 
 export type MarketsTableRowGroup = WalletExecutionMarketGroup & {
 	slate?: MarketSlateRowMeta;
+	slateMakerStats?: WalletExecutionMakerConditionStats | null;
+};
+
+export type MergeMarketsWithSlateOptions = {
+	makerStatsByCondition?:
+		| ReadonlyMap<string, WalletExecutionMakerConditionStats>
+		| undefined;
+	maxTargetedMarkets?: number | null | undefined;
 };
 
 export type OurPositionSummary = {
@@ -56,6 +69,72 @@ function parseStartsMs(startsAt: string | null | undefined): number {
 	if (!startsAt) return Number.MAX_SAFE_INTEGER;
 	const ms = Date.parse(startsAt);
 	return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+}
+
+function resolveIsTargetedTopK(
+	item: PolyAlgorithmSlateItem,
+	maxTargetedMarkets: number | null | undefined,
+): boolean | undefined {
+	if (maxTargetedMarkets == null || maxTargetedMarkets <= 0) {
+		return undefined;
+	}
+	if (item.stage === "quoting") return true;
+	if (item.rank !== null) return item.rank <= maxTargetedMarkets;
+	return item.stage === "prepared";
+}
+
+function lookupMakerStats(
+	makerStatsByCondition:
+		| ReadonlyMap<string, WalletExecutionMakerConditionStats>
+		| undefined,
+	conditionId: string,
+): WalletExecutionMakerConditionStats | undefined {
+	if (!makerStatsByCondition || makerStatsByCondition.size === 0) {
+		return undefined;
+	}
+	return (
+		makerStatsByCondition.get(conditionId) ??
+		makerStatsByCondition.get(conditionId.toLowerCase())
+	);
+}
+
+function enrichGroupLinesWithMakerStats(
+	group: WalletExecutionMarketGroup,
+	makerStatsByCondition:
+		| ReadonlyMap<string, WalletExecutionMakerConditionStats>
+		| undefined,
+): WalletExecutionMarketGroup {
+	if (!makerStatsByCondition || makerStatsByCondition.size === 0) {
+		return group;
+	}
+	let changed = false;
+	const nextLines = group.lines.map((line) => {
+		if (line.makerStats !== undefined && line.makerStats !== null) {
+			return line;
+		}
+		const stats = lookupMakerStats(makerStatsByCondition, line.conditionId);
+		if (!stats) return line;
+		changed = true;
+		return { ...line, makerStats: stats };
+	});
+	return changed ? { ...group, lines: nextLines } : group;
+}
+
+/**
+ * Attach saved `maker_condition_stats` onto closed market lines that didn't
+ * carry inline `makerStats` yet so closed Trades / Pair Economics render consistently.
+ */
+export function enrichClosedMarketGroups(
+	groups: readonly WalletExecutionMarketGroup[],
+	makerStatsByCondition:
+		| ReadonlyMap<string, WalletExecutionMakerConditionStats>
+		| undefined,
+): MarketsTableRowGroup[] {
+	return groups
+		.filter((group) => group.status === "closed")
+		.map((group) =>
+			enrichGroupLinesWithMakerStats(group, makerStatsByCondition),
+		);
 }
 
 function collectOurLegs(group: WalletExecutionMarketGroup): Array<{
@@ -106,18 +185,91 @@ export function summarizeOurPosition(
 	};
 }
 
+export function groupFillsAndOpen(group: MarketsTableRowGroup): {
+	fillsCount: number | null;
+	openOrdersCount: number | null;
+} {
+	if (group.fillsCount != null || group.openOrdersCount != null) {
+		return {
+			fillsCount: group.fillsCount ?? null,
+			openOrdersCount: group.openOrdersCount ?? null,
+		};
+	}
+	const statsRows = group.lines
+		.map((line) => line.makerStats)
+		.filter(
+			(s): s is WalletExecutionMakerConditionStats =>
+				s !== null && s !== undefined,
+		);
+	if (statsRows.length > 0) {
+		return {
+			fillsCount: statsRows.reduce((sum, s) => sum + s.fillsCount, 0),
+			openOrdersCount: statsRows.reduce((sum, s) => sum + s.openOrdersCount, 0),
+		};
+	}
+	if (group.slateMakerStats) {
+		return {
+			fillsCount: group.slateMakerStats.fillsCount,
+			openOrdersCount: group.slateMakerStats.openOrdersCount,
+		};
+	}
+	return { fillsCount: null, openOrdersCount: null };
+}
+
+export function computeLineLockedPairEdge(
+	line: WalletExecutionMarketLine,
+): number | null {
+	const ourParticipant = line.participants.find(
+		(participant) => participant.side === "our_wallet",
+	);
+	if (!ourParticipant) return null;
+	const legs = (
+		ourParticipant.legs ??
+		[ourParticipant.primary, ourParticipant.hedge].filter(
+			(item): item is WalletExecutionMarketLeg => item !== null,
+		)
+	).filter(
+		(leg) => leg.vwap !== null && Number.isFinite(leg.vwap) && leg.vwap >= 0,
+	);
+	if (legs.length < 2) return null;
+	const [sideA, sideB] = legs;
+	if (!sideA || !sideB || sideA.vwap === null || sideB.vwap === null) {
+		return null;
+	}
+	return 1 - (sideA.vwap + sideB.vwap);
+}
+
+export function computeGroupLockedPairEdge(
+	group: WalletExecutionMarketGroup,
+): number | null {
+	let weightedSum = 0;
+	let totalWeight = 0;
+	for (const line of group.lines) {
+		const edge = computeLineLockedPairEdge(line);
+		if (edge === null) continue;
+		const weight =
+			line.ourGrossBuyNotionalUsdc > 0 ? line.ourGrossBuyNotionalUsdc : 1;
+		weightedSum += edge * weight;
+		totalWeight += weight;
+	}
+	return totalWeight > 0 ? weightedSum / totalWeight : null;
+}
+
 export function mergeMarketsWithSlate(
 	groups: readonly WalletExecutionMarketGroup[],
 	slate: PolyAlgorithmSlate | null | undefined,
 	filter: Exclude<OurMarketsStageFilter, "closed"> = "all",
+	options?: MergeMarketsWithSlateOptions,
 ): MarketsTableRowGroup[] {
 	const liveGroups = groups.filter((group) => group.status === "live");
 	const slateItems = slate?.items ?? [];
+	const makerStatsByCondition = options?.makerStatsByCondition;
+	const maxTargetedMarkets = options?.maxTargetedMarkets;
 
 	const byConditionId = new Map<string, (typeof slateItems)[number]>();
 	const byEventSlug = new Map<string, (typeof slateItems)[number]>();
 	for (const item of slateItems) {
-		byConditionId.set(item.conditionId, item);
+		byConditionId.set(item.conditionId.toLowerCase(), item);
 		if (item.eventSlug) {
 			const normalized = item.eventSlug.toLowerCase();
 			if (!byEventSlug.has(normalized)) byEventSlug.set(normalized, item);
@@ -125,45 +277,57 @@ export function mergeMarketsWithSlate(
 	}
 
 	const matchedConditionIds = new Set<string>();
-	const merged: MarketsTableRowGroup[] = liveGroups.map((group) => {
+	const merged: MarketsTableRowGroup[] = liveGroups.map((rawGroup) => {
+		const group = enrichGroupLinesWithMakerStats(
+			rawGroup,
+			makerStatsByCondition,
+		);
 		let matched =
 			group.lines
-				.map((line) => byConditionId.get(line.conditionId))
+				.map((line) => byConditionId.get(line.conditionId.toLowerCase()))
 				.find((item) => item !== undefined) ?? undefined;
 		if (!matched && group.eventSlug) {
 			matched = byEventSlug.get(group.eventSlug.toLowerCase());
 		}
 		if (matched) {
-			matchedConditionIds.add(matched.conditionId);
+			matchedConditionIds.add(matched.conditionId.toLowerCase());
 			return {
 				...group,
+				slateMakerStats:
+					lookupMakerStats(makerStatsByCondition, matched.conditionId) ?? null,
 				slate: {
 					stage: matched.stage,
 					startsAt: matched.startsAt,
 					sport: matched.sport,
 					rank: matched.rank,
+					score: matched.score ?? null,
 					spreadCents: matched.spreadCents,
 					liquidityUsd: matched.liquidityUsd,
 					conditionId: matched.conditionId,
+					isTargetedTopK: resolveIsTargetedTopK(matched, maxTargetedMarkets),
 				},
 			};
 		}
+		const fallbackConditionId = group.lines[0]?.conditionId ?? group.groupKey;
 		return {
 			...group,
+			slateMakerStats:
+				lookupMakerStats(makerStatsByCondition, fallbackConditionId) ?? null,
 			slate: {
 				stage: "held",
 				startsAt: null,
 				sport: null,
 				rank: null,
+				score: null,
 				spreadCents: null,
 				liquidityUsd: null,
-				conditionId: group.lines[0]?.conditionId ?? group.groupKey,
+				conditionId: fallbackConditionId,
 			},
 		};
 	});
 
 	for (const item of slateItems) {
-		if (matchedConditionIds.has(item.conditionId)) continue;
+		if (matchedConditionIds.has(item.conditionId.toLowerCase())) continue;
 		merged.push({
 			groupKey: `slate:${item.conditionId}`,
 			eventTitle: item.title,
@@ -181,14 +345,18 @@ export function mergeMarketsWithSlate(
 			edgeGapPct: null,
 			hedgeCount: 0,
 			lines: [],
+			slateMakerStats:
+				lookupMakerStats(makerStatsByCondition, item.conditionId) ?? null,
 			slate: {
 				stage: item.stage,
 				startsAt: item.startsAt,
 				sport: item.sport,
 				rank: item.rank,
+				score: item.score ?? null,
 				spreadCents: item.spreadCents,
 				liquidityUsd: item.liquidityUsd,
 				conditionId: item.conditionId,
+				isTargetedTopK: resolveIsTargetedTopK(item, maxTargetedMarkets),
 			},
 		});
 	}
@@ -205,8 +373,31 @@ export function mergeMarketsWithSlate(
 	filtered.sort((a, b) => {
 		const aStage = a.slate?.stage ?? "held";
 		const bStage = b.slate?.stage ?? "held";
+		const aTop = a.slate?.isTargetedTopK === true ? 0 : 1;
+		const bTop = b.slate?.isTargetedTopK === true ? 0 : 1;
+
+		if (filter === "upcoming") {
+			if (aTop !== bTop) return aTop - bTop;
+
+			const aRank = a.slate?.rank ?? Number.MAX_SAFE_INTEGER;
+			const bRank = b.slate?.rank ?? Number.MAX_SAFE_INTEGER;
+			if (aRank !== bRank) return aRank - bRank;
+
+			const aScore = a.slate?.score ?? Number.NEGATIVE_INFINITY;
+			const bScore = b.slate?.score ?? Number.NEGATIVE_INFINITY;
+			if (aScore !== bScore) return bScore - aScore;
+
+			const aStart = parseStartsMs(a.slate?.startsAt);
+			const bStart = parseStartsMs(b.slate?.startsAt);
+			if (aStart !== bStart) return aStart < bStart ? -1 : 1;
+
+			return STAGE_RANK[aStage] - STAGE_RANK[bStage];
+		}
+
 		const stageDiff = STAGE_RANK[aStage] - STAGE_RANK[bStage];
 		if (stageDiff !== 0) return stageDiff;
+
+		if (aTop !== bTop) return aTop - bTop;
 
 		const aStart = parseStartsMs(a.slate?.startsAt);
 		const bStart = parseStartsMs(b.slate?.startsAt);
@@ -215,6 +406,10 @@ export function mergeMarketsWithSlate(
 		const aRank = a.slate?.rank ?? Number.MAX_SAFE_INTEGER;
 		const bRank = b.slate?.rank ?? Number.MAX_SAFE_INTEGER;
 		if (aRank !== bRank) return aRank - bRank;
+
+		const aScore = a.slate?.score ?? Number.NEGATIVE_INFINITY;
+		const bScore = b.slate?.score ?? Number.NEGATIVE_INFINITY;
+		if (aScore !== bScore) return bScore - aScore;
 
 		return (b.ourValueUsdc ?? -1) - (a.ourValueUsdc ?? -1);
 	});

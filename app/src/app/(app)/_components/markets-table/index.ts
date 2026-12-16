@@ -19,13 +19,18 @@ export type {
 	MarketSlateRowMeta,
 	MarketSlateRowStage,
 	MarketsTableRowGroup,
+	MergeMarketsWithSlateOptions,
 	OurMarketsStageFilter,
 	OurPositionSummary,
 } from "./mergeSlate";
 export {
+	computeGroupLockedPairEdge,
+	computeLineLockedPairEdge,
+	enrichClosedMarketGroups,
 	formatSharesCell,
 	formatStartsLabel,
 	formatVwapCents,
+	groupFillsAndOpen,
 	mergeMarketsWithSlate,
 	summarizeGroupVwap,
 	summarizeOurPosition,

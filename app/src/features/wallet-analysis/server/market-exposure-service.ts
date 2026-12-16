@@ -99,6 +99,7 @@ import type {
   WalletDashboardComparisonCoverage,
   WalletDashboardComparisonCoverageLeaf,
   WalletDashboardComparisonCoverageReason,
+  WalletExecutionMakerConditionStats,
   WalletExecutionMarketGroup,
   WalletExecutionMarketLeg,
   WalletExecutionMarketLineStatus,
@@ -121,7 +122,7 @@ type ParticipantSource = WalletExecutionMarketParticipantRow["source"];
 export type ComparisonEconomicFact = Readonly<{
   mode: "live" | "paper"; conditionId: string; tokenId: string;
   heldShares: number | null; currentValueUsdc: number | null; remainingBasisUsdc: number | null;
-  unrealizedPnlUsdc: number | null; lifetimePnlUsdc: number | null;
+  unrealizedPnlUsdc: number | null; realizedPnlUsdc?: number | null | undefined; lifetimePnlUsdc: number | null;
   inventoryCoverage: string; economicsCoverage: string;
 }>;
 type RawLeg = {
@@ -143,6 +144,7 @@ type RawLeg = {
   avgPrice: number | null;
   lifecycle: WalletExecutionMarketLeg["lifecycle"];
   lastObservedAt: string | null;
+  closedAt?: string | null | undefined;
   /**
    * Status of the originating position when `side === "our_wallet"`.
    * `null` for `copy_target` legs (they have no caller-position concept).
@@ -1770,6 +1772,7 @@ function buildOurLegs(
       avgPrice: vwap,
       lifecycle: ourPositionStatus === "closed" ? "inactive" : "active",
       lastObservedAt: position.openedAt,
+      closedAt: ourPositionStatus === "closed" ? (position.closedAt ?? null) : null,
       ourPositionStatus,
       pnlUsdc: 0, // Internal compatibility field; public P/L uses canonical facts only.
       redemptionProceedsUsdc: 0,
@@ -2241,7 +2244,7 @@ function groupParticipants(
   }
 
   type Line = WalletExecutionMarketGroup["lines"][number];
-  type LineWithMeta = { line: Line };
+  type LineWithMeta = { line: Line; ourLegs: readonly RawLeg[] };
 
   const groupBuckets = new Map<
     string,
@@ -2314,6 +2317,10 @@ function groupParticipants(
       marketTitle: anchor.marketTitle,
       marketSlug: anchor.marketSlug,
       resolvesAt: null,
+      closedAt:
+        lineStatus === "closed"
+          ? latestIsoTimestamp(ourLegs.map((leg) => leg.closedAt))
+          : null,
       status: lineStatus,
       ourValueUsdc,
       targetValueUsdc,
@@ -2328,6 +2335,7 @@ function groupParticipants(
           : null,
       ourVwap: weightedVwap(ourLegs),
       targetVwap: weightedVwap(targetLegs),
+      pnlUsd: sumAvailableMoney(ourLegs.map(legEffectivePnlUsdc)),
       edgeGapUsdc: null,
       edgeGapPct: null,
       hedgeCount: participants.filter((p) => p.hedge !== null).length,
@@ -2343,7 +2351,7 @@ function groupParticipants(
     if (bucket.eventTitle === null && eventTitle !== null) {
       bucket.eventTitle = eventTitle;
     }
-    bucket.lines.push({ line });
+    bucket.lines.push({ line, ourLegs });
     groupBuckets.set(groupKey, bucket);
   }
 
@@ -2358,6 +2366,10 @@ function groupParticipants(
         ? "live"
         : "closed";
       const lines = sorted.map((entry) => entry.line);
+      const ourAllGroupLegs = sorted.flatMap((entry) => entry.ourLegs);
+      const ourLiveGroupLegs = ourAllGroupLegs.filter(
+        (leg) => leg.ourPositionStatus === "live"
+      );
 
       return {
         groupKey,
@@ -2380,6 +2392,18 @@ function groupParticipants(
           lines.map((line) => line.targetGrossBuyNotionalUsdc)
         ),
         pnlUsd: sumAvailableMoney(lines.flatMap(line => line.participants.filter(p => p.side === "our_wallet").map(p => p.net.pnlUsdc))),
+        unrealizedPnlUsd: sumAvailableMoney(
+          ourLiveGroupLegs.map(
+            (leg) => leg.economicFact?.unrealizedPnlUsdc ?? null
+          )
+        ),
+        realizedPnlUsd: sumAvailableMoney(
+          ourAllGroupLegs.map((leg) => leg.economicFact?.realizedPnlUsdc ?? null)
+        ),
+        closedAt:
+          groupStatus === "closed"
+            ? latestIsoTimestamp(lines.map((line) => line.closedAt))
+            : null,
         edgeGapUsdc: null,
         edgeGapPct: null,
         hedgeCount: lines.reduce((sum, line) => sum + line.hedgeCount, 0),
@@ -2470,7 +2494,7 @@ function pivotParticipants(
       net: {
         currentValueUsdc: walletLegs.some(leg => leg.valuationUnavailable) ? null : roundMoney(walletLegs.reduce((total, leg) => total + leg.currentValueUsdc, 0)),
         costBasisUsdc: walletLegs.some(leg => leg.basisUnavailable) ? null : roundMoney(walletLegs.reduce((total, leg) => total + leg.costBasisUsdc, 0)),
-        pnlUsdc: sumAvailableMoney(walletLegs.map(leg => leg.economicFact?.lifetimePnlUsdc ?? null)),
+        pnlUsdc: sumAvailableMoney(walletLegs.map(legEffectivePnlUsdc)),
       },
       lastObservedAt,
     });
@@ -2500,6 +2524,81 @@ function buildTokenComparisons(legs: readonly RawLeg[]): NonNullable<WalletExecu
   }));
 }
 
+function legEffectivePnlUsdc(leg: RawLeg): number | null {
+  if (
+    leg.ourPositionStatus === "live" &&
+    (leg.valuationUnavailable || leg.basisUnavailable)
+  ) {
+    return null;
+  }
+  if (leg.economicFact?.lifetimePnlUsdc != null) {
+    return leg.economicFact.lifetimePnlUsdc;
+  }
+  if (
+    !leg.valuationUnavailable &&
+    !leg.basisUnavailable &&
+    leg.economicFact?.unrealizedPnlUsdc != null
+  ) {
+    return roundMoney(
+      leg.economicFact.unrealizedPnlUsdc +
+        (leg.economicFact.realizedPnlUsdc ?? 0),
+    );
+  }
+  return null;
+}
+
+function latestIsoTimestamp(
+  values: readonly (string | null | undefined)[]
+): string | null {
+  let latestMs = Number.NEGATIVE_INFINITY;
+  let latestIso: string | null = null;
+  for (const value of values) {
+    if (!value) continue;
+    const ms = Date.parse(value);
+    if (!Number.isFinite(ms)) continue;
+    if (ms > latestMs) {
+      latestMs = ms;
+      latestIso = new Date(ms).toISOString();
+    }
+  }
+  return latestIso;
+}
+
+/** Attach per-condition market-maker stats onto lines and roll up counts per group. */
+export function attachMakerConditionStatsToMarketGroups(
+  groups: readonly WalletExecutionMarketGroup[],
+  statsMap: ReadonlyMap<string, WalletExecutionMakerConditionStats>
+): WalletExecutionMarketGroup[] {
+  return groups.map((group) => {
+    const lines = group.lines.map((line) => ({
+      ...line,
+      makerStats: statsMap.get(canonicalIdentity(line.conditionId)) ?? null,
+    }));
+    const makerLines = lines.filter(
+      (
+        line
+      ): line is typeof line & {
+        makerStats: WalletExecutionMakerConditionStats;
+      } => line.makerStats !== null
+    );
+    return {
+      ...group,
+      fillsCount:
+        makerLines.length > 0
+          ? makerLines.reduce((sum, line) => sum + line.makerStats.fillsCount, 0)
+          : null,
+      openOrdersCount:
+        makerLines.length > 0
+          ? makerLines.reduce(
+              (sum, line) => sum + line.makerStats.openOrdersCount,
+              0
+            )
+          : null,
+      lines,
+    };
+  });
+}
+
 function toContractLeg(leg: RawLeg): WalletExecutionMarketLeg {
   return {
     tokenId: leg.tokenId,
@@ -2508,8 +2607,13 @@ function toContractLeg(leg: RawLeg): WalletExecutionMarketLeg {
     currentValueUsdc: leg.valuationUnavailable ? null : roundMoney(leg.currentValueUsdc),
     costBasisUsdc: leg.basisUnavailable ? null : roundMoney(leg.costBasisUsdc),
     vwap: leg.vwap,
-    pnlUsdc: leg.economicFact?.lifetimePnlUsdc ?? null,
+    pnlUsdc:
+      leg.ourPositionStatus === "live" &&
+      (leg.valuationUnavailable || leg.basisUnavailable)
+        ? null
+        : (leg.economicFact?.lifetimePnlUsdc ?? null),
     unrealizedPnlUsdc: leg.economicFact?.unrealizedPnlUsdc ?? null,
+    realizedPnlUsdc: leg.economicFact?.realizedPnlUsdc ?? null,
     economicsCoverage: leg.economicFact?.economicsCoverage ?? "unavailable",
     lifecycle: leg.lifecycle,
   };

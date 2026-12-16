@@ -90,6 +90,7 @@ export const PORTFOLIO_SNAPSHOT_TERMINAL_EVENT: EventName =
 
 export type PortfolioSnapshotBinding = {
   adapterConfigured: boolean;
+  environment?: string | undefined;
   diagnostics?: WalletDashboardReadDiagnostics;
 };
 
@@ -136,6 +137,7 @@ async function portfolioSnapshotFor(
         billingAccountId,
         interval,
         adapterConfigured: binding.adapterConfigured,
+        ...(binding.environment ? { environment: binding.environment } : {}),
         ...(binding.diagnostics ? { diagnostics: binding.diagnostics } : {}),
       }
     );
