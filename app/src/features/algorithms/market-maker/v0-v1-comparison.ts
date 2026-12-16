@@ -3,22 +3,26 @@
 
 /**
  * Pure side-by-side calibration and `v0`-vs-`v1` comparison evaluator for
- * `poly.market-maker.two-sided` (`market-making-roadmap` P2–P4, `task.1791071079`).
+ * `poly.market-maker.two-sided` (`market-making-roadmap` P2-P4, `task.1791071079`).
  *
  * Invariants:
  * - ZERO_IO: pure calculations only; outside `planner/` so `MARKET_MAKER_PLANNER_DIGEST` stays untouched.
+ * - REUSE_COHORT_MATH: delegates fill aggregation & mark resolution to `quant-health.ts`.
  * - HONEST_MARKOUT_SOURCE: keeps `book_mid` strictly separate from `trade_tape_proxy`
- *   and `missing`; never substitutes or zero-fills missing samples.
- * - ACTIVITY_RECONCILIATION: reconciles Polymarket Data API `/v2/activity` maker
- *   fills (never `/v2/trades` for fills) against saved order-ledger leg aggregates.
+ *   and `missing`; never silently substitutes or zero-fills missing samples.
+ * - FAIL_CLOSED_RECONCILIATION: reconciles Polymarket `/v2/activity` maker fills
+ *   (never `/v2/trades` for fills) against saved ledger legs, filtering contamination
+ *   on both sides and reporting `unavailable` on truncation or error.
  */
 
 import {
 	type CancelHealthInput,
+	collectConditionGroups,
 	type MakerFillInput,
 	type MakerTradePrint,
 	type MarketMark,
 	normalizeConditionKey,
+	resolveLegMark,
 } from "./quant-health";
 
 export const RN1_WALLET_ADDRESS = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
@@ -61,8 +65,7 @@ export interface ActivityLedgerReconciliation {
 	readonly status: "matched" | "drift" | "unavailable";
 	readonly reason: string | null;
 	readonly activityFillCount: number;
-	readonly ledgerFillCount: number | null;
-	readonly fillCountDelta: number | null;
+	readonly ledgerOrderRowCount: number | null;
 	readonly activityShares: number;
 	readonly ledgerShares: number | null;
 	readonly sharesDelta: number | null;
@@ -77,6 +80,7 @@ export interface MarketInventoryComparisonRow {
 	readonly title: string | null;
 	readonly slug: string | null;
 	readonly twoSided: boolean;
+	readonly settled: boolean;
 	readonly closed: boolean | null;
 	readonly fillCount: number;
 	readonly matchedShares: number;
@@ -94,6 +98,9 @@ export interface MarketInventoryComparisonRow {
 
 export interface VersionCohortInventorySummary {
 	readonly cohortMarkets: number;
+	readonly settledMarkets: number;
+	readonly markedMarkets: number;
+	readonly unmarkedMarkets: number;
 	readonly twoSidedMarkets: number;
 	readonly oneSidedMarkets: number;
 	readonly excludedContaminatedConditions: number;
@@ -114,6 +121,12 @@ export interface VersionCohortInventorySummary {
 	readonly markets: readonly MarketInventoryComparisonRow[];
 }
 
+export interface NetPnlRead {
+	readonly status: "available" | "unavailable";
+	readonly valueUsdc: number | null;
+	readonly reason: string | null;
+}
+
 export interface MakerLaneEvaluationInput {
 	readonly label: "v0_prod" | "v1_candidate";
 	readonly env: "production" | "candidate-a";
@@ -125,9 +138,14 @@ export interface MakerLaneEvaluationInput {
 	readonly sinceMs: number;
 	readonly untilMs: number;
 	readonly fills: readonly MakerFillInput[];
+	readonly activityTruncated?: boolean;
+	readonly activityError?: string | null;
 	readonly rn1Fills?: readonly MakerFillInput[];
 	readonly ledgerLegs?: readonly LedgerLegSummary[] | null;
+	readonly ledgerFillsTruncated?: boolean;
 	readonly ledgerUnavailableReason?: string | null;
+	readonly writerGuardStatus: "applied" | "unavailable";
+	readonly writerGuardReason?: string | null;
 	readonly marks: Readonly<Record<string, MarketMark>>;
 	readonly bookMidSamplesByCondition?: Readonly<
 		Record<string, readonly BookMidSample[]>
@@ -138,9 +156,11 @@ export interface MakerLaneEvaluationInput {
 	readonly truncatedTradeConditions?: ReadonlySet<string>;
 	readonly contaminatedConditions?: ReadonlySet<string>;
 	readonly cancel: CancelHealthInput;
-	readonly algoNetPnlUsdc: number | null;
-	readonly algoNetPnlStatus: "available" | "unavailable";
-	readonly algoNetPnlReason: string | null;
+	readonly windowNetPnl: NetPnlRead;
+	readonly kpiNetPnl7d: NetPnlRead & {
+		readonly metricId: string | null;
+		readonly goalBound: boolean | null;
+	};
 }
 
 export interface MakerLaneComparisonSnapshot {
@@ -151,15 +171,19 @@ export interface MakerLaneComparisonSnapshot {
 	readonly buildSha: string | null;
 	readonly plannerDigest: string | null;
 	readonly engineVersion: "v0" | "v1" | "unknown";
+	readonly writerGuard: {
+		readonly status: "applied" | "unavailable";
+		readonly reason: string | null;
+	};
 	readonly cancel: CancelHealthInput & { readonly gatePassed: boolean };
 	readonly inventory: VersionCohortInventorySummary;
 	readonly markout30s: DualHorizonMarkoutReport;
 	readonly markout60s: DualHorizonMarkoutReport;
 	readonly reconciliation: ActivityLedgerReconciliation;
-	readonly algoNetPnl: {
-		readonly status: "available" | "unavailable";
-		readonly valueUsdc: number | null;
-		readonly reason: string | null;
+	readonly windowNetPnl: NetPnlRead;
+	readonly kpiNetPnl7d: NetPnlRead & {
+		readonly metricId: string | null;
+		readonly goalBound: boolean | null;
 	};
 }
 
@@ -176,7 +200,8 @@ export interface VersionComparisonReport {
 		readonly markout30sCents: number | null;
 		readonly markout60sCents: number | null;
 		readonly markedTotalPnlUsd: number | null;
-		readonly algoNetPnlUsdc: number | null;
+		readonly windowNetPnlUsdc: number | null;
+		readonly kpiNetPnl7dUsdc: number | null;
 	};
 	readonly v2PromotionGate: {
 		readonly ready: boolean;
@@ -186,88 +211,20 @@ export interface VersionComparisonReport {
 
 const MARKOUT_WINDOW_MS = 5_000;
 const CANCEL_P95_GATE_MS = 2_000;
+const CANCEL_MIN_SAMPLES = 20;
 const CANARY_MIN_MARKETS = 10;
+const CANARY_MIN_FILLS = 150;
+const SHARES_RECONCILE_EPS = 1e-4;
 
-interface LegStats {
-	tokenId: string;
-	shares: number;
-	notionalUsd: number;
-	fillsCount: number;
-}
-
-function aggregateBuyLegs(
-	fills: readonly MakerFillInput[],
-	sinceMs: number,
-	untilMs: number,
-	contaminated: ReadonlySet<string>,
-): Map<
-	string,
-	{
-		readonly legs: Map<string, LegStats>;
-		readonly fillsCount: number;
-		readonly title: string | null;
-		readonly slug: string | null;
-	}
-> {
-	const out = new Map<
-		string,
-		{
-			legs: Map<string, LegStats>;
-			fillsCount: number;
-			title: string | null;
-			slug: string | null;
-		}
-	>();
-	for (const fill of fills) {
-		if (fill.side.toUpperCase() !== "BUY") continue;
-		if (
-			fill.timestampMs !== undefined &&
-			(!Number.isFinite(fill.timestampMs) ||
-				fill.timestampMs < sinceMs ||
-				fill.timestampMs >= untilMs)
-		) {
-			continue;
-		}
-		const cid = normalizeConditionKey(fill.conditionId);
-		if (!cid || contaminated.has(cid)) continue;
-		if (!Number.isFinite(fill.shares) || fill.shares <= 0) continue;
-		const notional =
-			typeof fill.notionalUsd === "number" && Number.isFinite(fill.notionalUsd)
-				? fill.notionalUsd
-				: typeof fill.price === "number" && Number.isFinite(fill.price)
-					? fill.shares * fill.price
-					: Number.NaN;
-		if (!Number.isFinite(notional)) continue;
-
-		let cond = out.get(cid);
-		if (!cond) {
-			cond = {
-				legs: new Map(),
-				fillsCount: 0,
-				title: fill.title ?? null,
-				slug: fill.slug ?? null,
-			};
-			out.set(cid, cond);
-		}
-		cond.fillsCount += fill.fillCount ?? 1;
-		cond.title ??= fill.title ?? null;
-		cond.slug ??= fill.slug ?? null;
-
-		const existing = cond.legs.get(fill.tokenId);
-		if (existing) {
-			existing.shares += fill.shares;
-			existing.notionalUsd += notional;
-			existing.fillsCount += fill.fillCount ?? 1;
-		} else {
-			cond.legs.set(fill.tokenId, {
-				tokenId: fill.tokenId,
-				shares: fill.shares,
-				notionalUsd: notional,
-				fillsCount: fill.fillCount ?? 1,
-			});
-		}
-	}
-	return out;
+function buildShaPrefixMatch(
+	observed: string | null | undefined,
+	expected: string | null | undefined,
+): boolean {
+	if (!observed || !expected) return false;
+	const a = observed.trim().toLowerCase();
+	const b = expected.trim().toLowerCase();
+	if (a.length < 7 || b.length < 7) return false;
+	return a.startsWith(b) || b.startsWith(a);
 }
 
 function summarizeMarkoutHorizon(input: {
@@ -289,63 +246,84 @@ function summarizeMarkoutHorizon(input: {
 	let missingCount = 0;
 	let partial = false;
 
+	// Pre-index & sort per (condition, tokenId) once to stay O(P log P + F).
+	const sortedMidsByKey = new Map<string, readonly BookMidSample[]>();
+	for (const [rawCid, list] of Object.entries(
+		input.bookMidSamplesByCondition,
+	)) {
+		const cid = normalizeConditionKey(rawCid);
+		const byToken = new Map<string, BookMidSample[]>();
+		for (const s of list) {
+			if (!Number.isFinite(s.mid) || !Number.isFinite(s.timestampMs)) continue;
+			const arr = byToken.get(s.tokenId);
+			if (arr) arr.push(s);
+			else byToken.set(s.tokenId, [s]);
+		}
+		for (const [tokenId, arr] of byToken) {
+			arr.sort((a, b) => a.timestampMs - b.timestampMs);
+			sortedMidsByKey.set(`${cid}|${tokenId}`, arr);
+		}
+	}
+
+	const sortedTradesByKey = new Map<string, readonly MakerTradePrint[]>();
+	for (const [rawCid, list] of Object.entries(input.tradesByCondition)) {
+		const cid = normalizeConditionKey(rawCid);
+		const byToken = new Map<string, MakerTradePrint[]>();
+		for (const p of list) {
+			if (!Number.isFinite(p.price) || !Number.isFinite(p.timestampMs))
+				continue;
+			const arr = byToken.get(p.tokenId);
+			if (arr) arr.push(p);
+			else byToken.set(p.tokenId, [p]);
+		}
+		for (const [tokenId, arr] of byToken) {
+			arr.sort((a, b) => a.timestampMs - b.timestampMs);
+			sortedTradesByKey.set(`${cid}|${tokenId}`, arr);
+		}
+	}
+
 	const resolveFromMids = (
 		samples: readonly BookMidSample[],
-		tokenId: string,
 		fillTs: number,
 		targetTs: number,
 	): number | null => {
-		const tokenSamples = samples
-			.filter(
-				(s) =>
-					s.tokenId === tokenId &&
-					s.timestampMs > fillTs &&
-					s.timestampMs <= targetTs + MARKOUT_WINDOW_MS &&
-					Number.isFinite(s.mid),
-			)
-			.sort((a, b) => a.timestampMs - b.timestampMs);
-		if (tokenSamples.length === 0) return null;
 		let closest: BookMidSample | null = null;
 		let bestDist = Number.POSITIVE_INFINITY;
-		for (const s of tokenSamples) {
+		for (const s of samples) {
+			if (s.timestampMs <= fillTs) continue;
+			if (s.timestampMs > targetTs + MARKOUT_WINDOW_MS) break;
 			const dist = Math.abs(s.timestampMs - targetTs);
 			if (dist <= MARKOUT_WINDOW_MS && dist < bestDist) {
 				closest = s;
 				bestDist = dist;
 			}
 		}
-		if (closest) return closest.mid;
-		return null;
+		return closest ? closest.mid : null;
 	};
 
 	const resolveFromTrades = (
 		prints: readonly MakerTradePrint[],
-		tokenId: string,
 		fillTs: number,
 		targetTs: number,
 	): number | null => {
-		const tokenPrints = prints
-			.filter(
-				(p) =>
-					p.tokenId === tokenId &&
-					p.timestampMs > fillTs &&
-					p.timestampMs <= targetTs + MARKOUT_WINDOW_MS &&
-					Number.isFinite(p.price),
-			)
-			.sort((a, b) => a.timestampMs - b.timestampMs);
-		if (tokenPrints.length === 0) return null;
 		let weightedSum = 0;
 		let weightTotal = 0;
-		for (const p of tokenPrints) {
+		let lastBeforeTarget: MakerTradePrint | null = null;
+		for (const p of prints) {
+			if (p.timestampMs <= fillTs) continue;
+			if (p.timestampMs > targetTs + MARKOUT_WINDOW_MS) break;
+			if (p.timestampMs <= targetTs) lastBeforeTarget = p;
 			if (Math.abs(p.timestampMs - targetTs) <= MARKOUT_WINDOW_MS) {
-				const w = p.size && p.size > 0 ? p.size : 1;
+				const w =
+					typeof p.size === "number" && Number.isFinite(p.size) && p.size > 0
+						? p.size
+						: 1;
 				weightedSum += p.price * w;
 				weightTotal += w;
 			}
 		}
 		if (weightTotal > 0) return weightedSum / weightTotal;
-		const before = tokenPrints.filter((p) => p.timestampMs <= targetTs);
-		return before.at(-1)?.price ?? null;
+		return lastBeforeTarget ? lastBeforeTarget.price : null;
 	};
 
 	for (const fill of input.fills) {
@@ -365,14 +343,10 @@ function summarizeMarkoutHorizon(input: {
 		const targetTs = fill.timestampMs + input.horizonMs;
 		if (targetTs > input.untilMs) continue;
 
-		const bookSamples = input.bookMidSamplesByCondition[cid];
-		if (bookSamples && bookSamples.length > 0) {
-			const mid = resolveFromMids(
-				bookSamples,
-				fill.tokenId,
-				fill.timestampMs,
-				targetTs,
-			);
+		const key = `${cid}|${fill.tokenId}`;
+		const mids = sortedMidsByKey.get(key);
+		if (mids) {
+			const mid = resolveFromMids(mids, fill.timestampMs, targetTs);
 			if (mid !== null) {
 				midDeltas.push(mid - fill.price);
 				continue;
@@ -380,14 +354,9 @@ function summarizeMarkoutHorizon(input: {
 		}
 
 		if (input.truncatedTradeConditions.has(cid)) partial = true;
-		const prints = input.tradesByCondition[cid];
-		if (prints && prints.length > 0) {
-			const proxy = resolveFromTrades(
-				prints,
-				fill.tokenId,
-				fill.timestampMs,
-				targetTs,
-			);
+		const prints = sortedTradesByKey.get(key);
+		if (prints) {
+			const proxy = resolveFromTrades(prints, fill.timestampMs, targetTs);
 			if (proxy !== null) {
 				proxyDeltas.push(proxy - fill.price);
 				continue;
@@ -406,6 +375,9 @@ function summarizeMarkoutHorizon(input: {
 	const chosen = useMid ? midDeltas : proxyDeltas;
 	if (useMid && proxyDeltas.length > 0) {
 		missingCount += proxyDeltas.length;
+		partial = true;
+	}
+	if (missingCount > 0 && chosen.length > 0) {
 		partial = true;
 	}
 	const n = chosen.length;
@@ -450,23 +422,31 @@ function summarizeMarkoutHorizon(input: {
 	};
 }
 
-/** Reconcile Data API `/v2/activity` BUY fills with account ledger legs. */
-export function reconcileActivityWithLedger(
-	activityFills: readonly MakerFillInput[],
-	sinceMs: number,
-	untilMs: number,
-	contaminated: ReadonlySet<string>,
-	ledgerLegs: readonly LedgerLegSummary[] | null | undefined,
-	unavailableReason: string | null = null,
-): ActivityLedgerReconciliation {
-	const filtered = activityFills.filter((f) => {
+/**
+ * Reconcile Data API `/v2/activity` maker BUY fills with `poly.account.maker-ledger-snapshot.v1` legs.
+ * Fails closed (`unavailable`) when activity or ledger reads errored or truncated.
+ */
+export function reconcileActivityWithLedger(input: {
+	readonly activityFills: readonly MakerFillInput[];
+	readonly sinceMs: number;
+	readonly untilMs: number;
+	readonly contaminated: ReadonlySet<string>;
+	readonly activityTruncated?: boolean;
+	readonly activityError?: string | null;
+	readonly ledgerLegs?: readonly LedgerLegSummary[] | null;
+	readonly ledgerFillsTruncated?: boolean;
+	readonly ledgerUnavailableReason?: string | null;
+}): ActivityLedgerReconciliation {
+	const filtered = input.activityFills.filter((f) => {
 		const cid = normalizeConditionKey(f.conditionId);
 		return (
 			f.side.toUpperCase() === "BUY" &&
 			cid.length > 0 &&
-			!contaminated.has(cid) &&
+			!input.contaminated.has(cid) &&
+			Number.isFinite(f.shares) &&
+			f.shares > 0 &&
 			(f.timestampMs === undefined ||
-				(f.timestampMs >= sinceMs && f.timestampMs < untilMs))
+				(f.timestampMs >= input.sinceMs && f.timestampMs < input.untilMs))
 		);
 	});
 	const actConditions = new Set(
@@ -475,13 +455,57 @@ export function reconcileActivityWithLedger(
 	const actCount = filtered.reduce((sum, f) => sum + (f.fillCount ?? 1), 0);
 	const actShares = filtered.reduce((sum, f) => sum + f.shares, 0);
 
-	if (!ledgerLegs) {
+	if (input.activityError) {
 		return {
 			status: "unavailable",
-			reason: unavailableReason ?? "ledger_snapshot_unavailable",
+			reason: `activity_error:${input.activityError}`,
 			activityFillCount: actCount,
-			ledgerFillCount: null,
-			fillCountDelta: null,
+			ledgerOrderRowCount: null,
+			activityShares: actShares,
+			ledgerShares: null,
+			sharesDelta: null,
+			activityConditionCount: actConditions.size,
+			ledgerConditionCount: null,
+			onlyInActivityConditions: [...actConditions].sort(),
+			onlyInLedgerConditions: [],
+		};
+	}
+	if (input.activityTruncated) {
+		return {
+			status: "unavailable",
+			reason: "activity_truncated",
+			activityFillCount: actCount,
+			ledgerOrderRowCount: null,
+			activityShares: actShares,
+			ledgerShares: null,
+			sharesDelta: null,
+			activityConditionCount: actConditions.size,
+			ledgerConditionCount: null,
+			onlyInActivityConditions: [...actConditions].sort(),
+			onlyInLedgerConditions: [],
+		};
+	}
+	if (!input.ledgerLegs) {
+		return {
+			status: "unavailable",
+			reason: input.ledgerUnavailableReason ?? "ledger_snapshot_unavailable",
+			activityFillCount: actCount,
+			ledgerOrderRowCount: null,
+			activityShares: actShares,
+			ledgerShares: null,
+			sharesDelta: null,
+			activityConditionCount: actConditions.size,
+			ledgerConditionCount: null,
+			onlyInActivityConditions: [...actConditions].sort(),
+			onlyInLedgerConditions: [],
+		};
+	}
+	if (input.ledgerFillsTruncated) {
+		return {
+			status: "unavailable",
+			reason: "ledger_fills_truncated",
+			activityFillCount: actCount,
+			ledgerOrderRowCount: null,
 			activityShares: actShares,
 			ledgerShares: null,
 			sharesDelta: null,
@@ -492,7 +516,14 @@ export function reconcileActivityWithLedger(
 		};
 	}
 
-	const buyLegs = ledgerLegs.filter((l) => l.side.toUpperCase() === "BUY");
+	const buyLegs = input.ledgerLegs.filter((l) => {
+		const cid = normalizeConditionKey(l.conditionId);
+		return (
+			l.side.toUpperCase() === "BUY" &&
+			cid.length > 0 &&
+			!input.contaminated.has(cid)
+		);
+	});
 	const ledgerConditions = new Set(
 		buyLegs.map((l) => normalizeConditionKey(l.conditionId)),
 	);
@@ -504,11 +535,9 @@ export function reconcileActivityWithLedger(
 	const onlyInLedger = [...ledgerConditions]
 		.filter((c) => !actConditions.has(c))
 		.sort();
-	const fillDelta = actCount - ledgerCount;
 	const sharesDelta = actShares - ledgerShares;
 	const matched =
-		fillDelta === 0 &&
-		Math.abs(sharesDelta) < 1e-6 &&
+		Math.abs(sharesDelta) <= SHARES_RECONCILE_EPS &&
 		onlyInActivity.length === 0 &&
 		onlyInLedger.length === 0;
 
@@ -516,8 +545,7 @@ export function reconcileActivityWithLedger(
 		status: matched ? "matched" : "drift",
 		reason: matched ? null : "activity_ledger_mismatch",
 		activityFillCount: actCount,
-		ledgerFillCount: ledgerCount,
-		fillCountDelta: fillDelta,
+		ledgerOrderRowCount: ledgerCount,
 		activityShares: actShares,
 		ledgerShares,
 		sharesDelta,
@@ -532,21 +560,30 @@ export function reconcileActivityWithLedger(
 export function evaluateMakerLaneSnapshot(
 	input: MakerLaneEvaluationInput,
 ): MakerLaneComparisonSnapshot {
-	const contaminated = input.contaminatedConditions ?? new Set<string>();
-	const byCond = aggregateBuyLegs(
+	const marksMap = new Map<string, MarketMark>();
+	for (const [rawCid, mark] of Object.entries(input.marks)) {
+		marksMap.set(normalizeConditionKey(rawCid), mark);
+	}
+
+	const cohort = collectConditionGroups(
 		input.fills,
 		input.sinceMs,
 		input.untilMs,
-		contaminated,
+		input.contaminatedConditions,
 	);
-	const rn1ByCond = aggregateBuyLegs(
+	const rn1Cohort = collectConditionGroups(
 		input.rn1Fills ?? [],
 		0,
 		Number.POSITIVE_INFINITY,
-		new Set(),
+	);
+	const rn1ByCond = new Map(
+		rn1Cohort.conditions.map((c) => [c.conditionId, c]),
 	);
 
 	const rows: MarketInventoryComparisonRow[] = [];
+	let settledMarkets = 0;
+	let markedMarkets = 0;
+	let unmarkedMarkets = 0;
 	let twoSidedMarkets = 0;
 	let oneSidedMarkets = 0;
 	let totalFills = 0;
@@ -562,130 +599,111 @@ export function evaluateMakerLaneSnapshot(
 	let ourOverlapCost = 0;
 	let matchedPnlSum = 0;
 	let residualPnlSum = 0;
-	let hasAnyResidualMark = false;
 
-	for (const [cid, cond] of [...byCond.entries()].sort((a, b) =>
-		a[0].localeCompare(b[0]),
-	)) {
-		const legs = [...cond.legs.values()].sort((a, b) =>
-			a.tokenId.localeCompare(b.tokenId),
+	for (const cond of cohort.conditions) {
+		const [legA, legB] = cond.legs;
+		const twoSided =
+			cond.legs.length === 2 && legA !== undefined && legB !== undefined;
+		const matchedShares = twoSided ? Math.min(legA.shares, legB.shares) : 0;
+		const pairCost = twoSided ? legA.vwap + legB.vwap : null;
+		const legSharesTotal = cond.legs.reduce((s, l) => s + l.shares, 0);
+		const condCost = cond.legs.reduce((s, l) => s + l.notionalUsd, 0);
+		const unmatchedShares = cond.legs.reduce(
+			(s, l) => s + Math.max(0, l.shares - matchedShares),
+			0,
 		);
-		const legSharesTotal = legs.reduce((s, l) => s + l.shares, 0);
-		const condCost = legs.reduce((s, l) => s + l.notionalUsd, 0);
-		totalFills += cond.fillsCount;
+		const condMatchedNotional =
+			pairCost === null ? 0 : matchedShares * pairCost;
+		const condUnmatchedUsd = cond.legs.reduce(
+			(s, l) => s + Math.max(0, l.shares - matchedShares) * l.vwap,
+			0,
+		);
+
+		totalFills += cond.fillCount;
+		totalMatchedShares += matchedShares;
+		totalUnmatchedShares += unmatchedShares;
 		totalCostUsd += condCost;
+		matchedNotionalUsd += condMatchedNotional;
+		unmatchedExposureUsd += condUnmatchedUsd;
+		if (twoSided) twoSidedMarkets += 1;
+		else oneSidedMarkets += 1;
+		if (pairCost !== null) pairWeightSum += condMatchedNotional;
 
-		const mark = input.marks[cid];
-		const rn1 = rn1ByCond.get(cid);
+		const mark = marksMap.get(cond.conditionId);
+		let allMarked = cond.legs.length > 0;
+		const markedLegs: Array<{
+			readonly leg: (typeof cond.legs)[number];
+			readonly price: number;
+		}> = [];
+		for (const leg of cond.legs) {
+			const px = resolveLegMark(mark, leg.tokenId);
+			if (px === null) {
+				allMarked = false;
+			} else {
+				markedLegs.push({ leg, price: px });
+			}
+		}
+
+		let matchedPnlUsd: number | null = null;
+		let residualPnlUsd: number | null = null;
+		let totalPnlUsd: number | null = null;
+		if (allMarked) {
+			markedMarkets += 1;
+			if (mark?.closed === true) settledMarkets += 1;
+			const [markA, markB] = markedLegs;
+			matchedPnlUsd =
+				twoSided && pairCost !== null && markA && markB
+					? matchedShares * (markA.price + markB.price - pairCost)
+					: 0;
+			let residual = 0;
+			for (const entry of markedLegs) {
+				residual +=
+					(entry.leg.shares - matchedShares) * (entry.price - entry.leg.vwap);
+			}
+			residualPnlUsd = residual;
+			totalPnlUsd = matchedPnlUsd + residualPnlUsd;
+			matchedPnlSum += matchedPnlUsd;
+			residualPnlSum += residualPnlUsd;
+		} else {
+			unmarkedMarkets += 1;
+		}
+
+		const rn1 = rn1ByCond.get(cond.conditionId);
 		let rn1PairCost: number | null = null;
-		if (rn1 && rn1.legs.size >= 2) {
-			const [ra, rb] = [...rn1.legs.values()];
-			if (ra && rb && ra.shares > 0 && rb.shares > 0) {
-				rn1PairCost = ra.notionalUsd / ra.shares + rb.notionalUsd / rb.shares;
-			}
+		if (rn1 && rn1.legs.length === 2 && rn1.legs[0] && rn1.legs[1]) {
+			rn1PairCost = rn1.legs[0].vwap + rn1.legs[1].vwap;
+		}
+		if (pairCost !== null && rn1PairCost !== null && matchedShares > 0) {
+			rn1OverlapMarkets += 1;
+			rn1WeightShares += matchedShares;
+			rn1WeightCost += matchedShares * rn1PairCost;
+			ourOverlapCost += condMatchedNotional;
 		}
 
-		if (legs.length >= 2) {
-			twoSidedMarkets += 1;
-			const [legA, legB] = legs;
-			if (!legA || !legB) continue;
-			const vwapA = legA.notionalUsd / legA.shares;
-			const vwapB = legB.notionalUsd / legB.shares;
-			const matchedShares = Math.min(legA.shares, legB.shares);
-			const unmatchedShares = Math.abs(legA.shares - legB.shares);
-			const pairCost = vwapA + vwapB;
-			const condMatchedNotional = matchedShares * pairCost;
-			const excessLeg = legA.shares >= legB.shares ? legA : legB;
-			const excessVwap = legA.shares >= legB.shares ? vwapA : vwapB;
-			const condUnmatchedUsd = unmatchedShares * excessVwap;
-			const matchedPnl = matchedShares * (1 - pairCost);
-
-			totalMatchedShares += matchedShares;
-			totalUnmatchedShares += unmatchedShares;
-			matchedNotionalUsd += condMatchedNotional;
-			unmatchedExposureUsd += condUnmatchedUsd;
-			pairWeightSum += condMatchedNotional;
-			matchedPnlSum += matchedPnl;
-
-			let residualPnlUsd: number | null = null;
-			if (unmatchedShares <= 1e-9) {
-				residualPnlUsd = 0;
-				hasAnyResidualMark = true;
-			} else if (
-				mark?.tokenPrices &&
-				typeof mark.tokenPrices[excessLeg.tokenId] === "number"
-			) {
-				const markPrice = mark.tokenPrices[excessLeg.tokenId] as number;
-				residualPnlUsd = unmatchedShares * (markPrice - excessVwap);
-				residualPnlSum += residualPnlUsd;
-				hasAnyResidualMark = true;
-			}
-
-			if (rn1PairCost !== null) {
-				rn1OverlapMarkets += 1;
-				rn1WeightShares += matchedShares;
-				rn1WeightCost += matchedShares * rn1PairCost;
-				ourOverlapCost += condMatchedNotional;
-			}
-
-			rows.push({
-				conditionId: cid,
-				title: cond.title ?? mark?.title ?? null,
-				slug: cond.slug ?? mark?.slug ?? null,
-				twoSided: true,
-				closed: mark?.closed ?? null,
-				fillCount: cond.fillsCount,
-				matchedShares,
-				unmatchedShares,
-				matchedShareRatio:
-					legSharesTotal > 0 ? (2 * matchedShares) / legSharesTotal : 0,
-				matchedNotionalUsd: condMatchedNotional,
-				unmatchedExposureUsd: condUnmatchedUsd,
-				pairCost,
-				matchedPnlUsd: matchedPnl,
-				residualPnlUsd,
-				totalPnlUsd:
-					residualPnlUsd === null ? null : matchedPnl + residualPnlUsd,
-				rn1PairCost,
-				deltaPairCostCents:
-					rn1PairCost === null ? null : (pairCost - rn1PairCost) * 100,
-			});
-		} else if (legs[0]) {
-			oneSidedMarkets += 1;
-			const leg = legs[0];
-			const vwap = leg.notionalUsd / leg.shares;
-			totalUnmatchedShares += leg.shares;
-			unmatchedExposureUsd += leg.notionalUsd;
-			let residualPnlUsd: number | null = null;
-			if (
-				mark?.tokenPrices &&
-				typeof mark.tokenPrices[leg.tokenId] === "number"
-			) {
-				residualPnlUsd =
-					leg.shares * ((mark.tokenPrices[leg.tokenId] as number) - vwap);
-				residualPnlSum += residualPnlUsd;
-				hasAnyResidualMark = true;
-			}
-			rows.push({
-				conditionId: cid,
-				title: cond.title ?? mark?.title ?? null,
-				slug: cond.slug ?? mark?.slug ?? null,
-				twoSided: false,
-				closed: mark?.closed ?? null,
-				fillCount: cond.fillsCount,
-				matchedShares: 0,
-				unmatchedShares: leg.shares,
-				matchedShareRatio: 0,
-				matchedNotionalUsd: 0,
-				unmatchedExposureUsd: leg.notionalUsd,
-				pairCost: null,
-				matchedPnlUsd: 0,
-				residualPnlUsd,
-				totalPnlUsd: residualPnlUsd,
-				rn1PairCost,
-				deltaPairCostCents: null,
-			});
-		}
+		rows.push({
+			conditionId: cond.conditionId,
+			title: cond.title ?? mark?.title ?? null,
+			slug: cond.slug ?? mark?.slug ?? null,
+			twoSided,
+			settled: allMarked && mark?.closed === true,
+			closed: mark?.closed ?? null,
+			fillCount: cond.fillCount,
+			matchedShares,
+			unmatchedShares,
+			matchedShareRatio:
+				legSharesTotal > 0 ? (2 * matchedShares) / legSharesTotal : 0,
+			matchedNotionalUsd: condMatchedNotional,
+			unmatchedExposureUsd: condUnmatchedUsd,
+			pairCost,
+			matchedPnlUsd,
+			residualPnlUsd,
+			totalPnlUsd,
+			rn1PairCost,
+			deltaPairCostCents:
+				pairCost !== null && rn1PairCost !== null
+					? (pairCost - rn1PairCost) * 100
+					: null,
+		});
 	}
 
 	const totalSharesAll = 2 * totalMatchedShares + totalUnmatchedShares;
@@ -701,7 +719,7 @@ export function evaluateMakerLaneSnapshot(
 		sinceMs: input.sinceMs,
 		untilMs: input.untilMs,
 		horizonMs: MARKOUT_HORIZONS_MS.short30s,
-		contaminated,
+		contaminated: cohort.contaminated,
 		bookMidSamplesByCondition: input.bookMidSamplesByCondition ?? {},
 		tradesByCondition: input.tradesByCondition ?? {},
 		truncatedTradeConditions: input.truncatedTradeConditions ?? new Set(),
@@ -711,7 +729,7 @@ export function evaluateMakerLaneSnapshot(
 		sinceMs: input.sinceMs,
 		untilMs: input.untilMs,
 		horizonMs: MARKOUT_HORIZONS_MS.long60s,
-		contaminated,
+		contaminated: cohort.contaminated,
 		bookMidSamplesByCondition: input.bookMidSamplesByCondition ?? {},
 		tradesByCondition: input.tradesByCondition ?? {},
 		truncatedTradeConditions: input.truncatedTradeConditions ?? new Set(),
@@ -719,6 +737,8 @@ export function evaluateMakerLaneSnapshot(
 
 	const cancelGatePassed =
 		input.cancel.status === "available" &&
+		input.cancel.n >= CANCEL_MIN_SAMPLES &&
+		buildShaPrefixMatch(input.cancel.buildSha, input.cancel.expectedBuildSha) &&
 		input.cancel.p95Ms !== null &&
 		input.cancel.p95Ms <= CANCEL_P95_GATE_MS;
 
@@ -730,12 +750,19 @@ export function evaluateMakerLaneSnapshot(
 		buildSha: input.buildSha,
 		plannerDigest: input.plannerDigest,
 		engineVersion: input.engineVersion,
+		writerGuard: {
+			status: input.writerGuardStatus,
+			reason: input.writerGuardReason ?? null,
+		},
 		cancel: { ...input.cancel, gatePassed: cancelGatePassed },
 		inventory: {
 			cohortMarkets: rows.length,
+			settledMarkets,
+			markedMarkets,
+			unmarkedMarkets,
 			twoSidedMarkets,
 			oneSidedMarkets,
-			excludedContaminatedConditions: contaminated.size,
+			excludedContaminatedConditions: cohort.excludedContaminatedConditions,
 			totalFills,
 			totalMatchedShares,
 			totalUnmatchedShares,
@@ -751,35 +778,31 @@ export function evaluateMakerLaneSnapshot(
 				ourOverlapWeighted !== null && rn1WeightedPairCost !== null
 					? (ourOverlapWeighted - rn1WeightedPairCost) * 100
 					: null,
-			matchedPnlUsd: twoSidedMarkets > 0 ? matchedPnlSum : null,
-			residualPnlUsd: hasAnyResidualMark ? residualPnlSum : null,
+			matchedPnlUsd: markedMarkets > 0 ? matchedPnlSum : null,
+			residualPnlUsd: markedMarkets > 0 ? residualPnlSum : null,
 			markedTotalPnlUsd:
-				twoSidedMarkets > 0 && hasAnyResidualMark
-					? matchedPnlSum + residualPnlSum
-					: hasAnyResidualMark
-						? residualPnlSum
-						: null,
+				markedMarkets > 0 ? matchedPnlSum + residualPnlSum : null,
 			markets: rows,
 		},
 		markout30s,
 		markout60s,
-		reconciliation: reconcileActivityWithLedger(
-			input.fills,
-			input.sinceMs,
-			input.untilMs,
-			contaminated,
-			input.ledgerLegs,
-			input.ledgerUnavailableReason ?? null,
-		),
-		algoNetPnl: {
-			status: input.algoNetPnlStatus,
-			valueUsdc: input.algoNetPnlUsdc,
-			reason: input.algoNetPnlReason,
-		},
+		reconciliation: reconcileActivityWithLedger({
+			activityFills: input.fills,
+			sinceMs: input.sinceMs,
+			untilMs: input.untilMs,
+			contaminated: cohort.contaminated,
+			activityTruncated: input.activityTruncated ?? false,
+			activityError: input.activityError ?? null,
+			ledgerLegs: input.ledgerLegs ?? null,
+			ledgerFillsTruncated: input.ledgerFillsTruncated ?? false,
+			ledgerUnavailableReason: input.ledgerUnavailableReason ?? null,
+		}),
+		windowNetPnl: input.windowNetPnl,
+		kpiNetPnl7d: input.kpiNetPnl7d,
 	};
 }
 
-/** Pure: compare prod `v0` against candidate `v1` and check `v2` promotion prerequisites. */
+/** Pure: compare prod `v0` against candidate `v1` and enforce full `v2` promotion gates. */
 export function compareMarketMakerVersions(input: {
 	readonly generatedAtIso: string;
 	readonly window: { readonly sinceMs: number; readonly untilMs: number };
@@ -790,33 +813,64 @@ export function compareMarketMakerVersions(input: {
 	const v1 = evaluateMakerLaneSnapshot(input.v1);
 
 	const unmetPrerequisites: string[] = [];
-	if (v1.inventory.cohortMarkets < CANARY_MIN_MARKETS) {
+	if (v1.writerGuard.status !== "applied") {
 		unmetPrerequisites.push(
-			`v1_cohort_markets_${v1.inventory.cohortMarkets}_lt_${CANARY_MIN_MARKETS}`,
+			`v1_writer_guard_${v1.writerGuard.reason ?? "unavailable"}`,
+		);
+	}
+	if (v1.engineVersion !== "v1") {
+		unmetPrerequisites.push(`v1_engine_version_${v1.engineVersion}`);
+	}
+	if (v1.inventory.settledMarkets < CANARY_MIN_MARKETS) {
+		unmetPrerequisites.push(
+			`v1_settled_markets_${v1.inventory.settledMarkets}_lt_${CANARY_MIN_MARKETS}`,
+		);
+	}
+	if (v1.inventory.totalFills < CANARY_MIN_FILLS) {
+		unmetPrerequisites.push(
+			`v1_fills_${v1.inventory.totalFills}_lt_${CANARY_MIN_FILLS}`,
+		);
+	}
+	if (v1.reconciliation.status !== "matched") {
+		unmetPrerequisites.push(
+			`v1_reconciliation_${v1.reconciliation.reason ?? v1.reconciliation.status}`,
 		);
 	}
 	if (!v1.cancel.gatePassed) {
 		unmetPrerequisites.push(
-			`v1_cancel_p95_${String(v1.cancel.p95Ms)}_gt_${CANCEL_P95_GATE_MS}ms`,
+			`v1_cancel_p95_gate_failed(n=${v1.cancel.n},p95=${String(v1.cancel.p95Ms)})`,
 		);
 	}
-	if (v1.markout30s.mean === null || v1.markout30s.mean < 0) {
+	if (v1.markout30s.mean === null || v1.markout30s.partial) {
 		unmetPrerequisites.push(
 			v1.markout30s.mean === null
 				? "v1_markout_30s_missing"
-				: `v1_markout_30s_negative:${v1.markout30s.mean.toFixed(4)}`,
+				: "v1_markout_30s_partial",
+		);
+	} else if (v1.markout30s.mean < 0) {
+		unmetPrerequisites.push(
+			`v1_markout_30s_negative:${v1.markout30s.mean.toFixed(4)}`,
 		);
 	}
-	if (v1.markout60s.mean === null || v1.markout60s.mean < 0) {
+	if (v1.markout60s.mean === null || v1.markout60s.partial) {
 		unmetPrerequisites.push(
 			v1.markout60s.mean === null
 				? "v1_markout_60s_missing"
-				: `v1_markout_60s_negative:${v1.markout60s.mean.toFixed(4)}`,
+				: "v1_markout_60s_partial",
+		);
+	} else if (v1.markout60s.mean < 0) {
+		unmetPrerequisites.push(
+			`v1_markout_60s_negative:${v1.markout60s.mean.toFixed(4)}`,
 		);
 	}
-	if (v1.algoNetPnl.status !== "available") {
+	if (
+		v1.kpiNetPnl7d.goalBound !== true ||
+		v1.kpiNetPnl7d.status !== "available"
+	) {
 		unmetPrerequisites.push(
-			`v1_algo_net_pnl_${v1.algoNetPnl.reason ?? "unavailable"}`,
+			v1.kpiNetPnl7d.goalBound !== true
+				? "v1_goal_dao_profit_kpi_unbound"
+				: `v1_kpi_net_pnl_${v1.kpiNetPnl7d.reason ?? "unavailable"}`,
 		);
 	}
 
@@ -854,7 +908,11 @@ export function compareMarketMakerVersions(input: {
 				v1.inventory.markedTotalPnlUsd,
 				v0.inventory.markedTotalPnlUsd,
 			),
-			algoNetPnlUsdc: diff(v1.algoNetPnl.valueUsdc, v0.algoNetPnl.valueUsdc),
+			windowNetPnlUsdc: diff(
+				v1.windowNetPnl.valueUsdc,
+				v0.windowNetPnl.valueUsdc,
+			),
+			kpiNetPnl7dUsdc: diff(v1.kpiNetPnl7d.valueUsdc, v0.kpiNetPnl7d.valueUsdc),
 		},
 		v2PromotionGate: {
 			ready: unmetPrerequisites.length === 0,

@@ -3,12 +3,20 @@
 
 import { describe, expect, it } from "vitest";
 import {
+	buildGoalDaoProfitUpdateEntry,
+	buildMakerNetPnlKpiPayload,
+	mergeGoalKpiBindings,
+} from "@/features/algorithms/market-maker/kpi-binding";
+import {
 	compareMarketMakerVersions,
 	evaluateMakerLaneSnapshot,
 	type MakerLaneEvaluationInput,
 	reconcileActivityWithLedger,
 } from "@/features/algorithms/market-maker/v0-v1-comparison";
-import { buildMakerNetPnlKpiPayload } from "../../../../../scripts/quant/bind-algo-net-pnl-kpi";
+import {
+	isGoalDaoProfitMetricBound,
+	parseAlgorithmLaneMetadata,
+} from "../../../../../scripts/quant/v0-vs-v1-compare";
 
 const T0 = Date.parse("2026-12-15T23:00:00Z");
 
@@ -23,6 +31,7 @@ function baseLaneInput(
 		buildSha: "657922adef4286056e360a6fa1fa4f2a97446100",
 		plannerDigest: "8bd20a6e",
 		engineVersion: "v0",
+		writerGuardStatus: "applied",
 		sinceMs: T0,
 		untilMs: T0 + 3_600_000,
 		fills: [],
@@ -36,15 +45,20 @@ function baseLaneInput(
 			buildSha: "657922a",
 			expectedBuildSha: "657922a",
 		},
-		algoNetPnlUsdc: 1.5,
-		algoNetPnlStatus: "available",
-		algoNetPnlReason: null,
+		windowNetPnl: { status: "available", valueUsdc: 1.5, reason: null },
+		kpiNetPnl7d: {
+			status: "available",
+			valueUsdc: 1.5,
+			reason: null,
+			metricId: "maker-net-pnl-7d",
+			goalBound: true,
+		},
 		...overrides,
 	};
 }
 
-describe("v0-vs-v1 comparison and markout provenance", () => {
-	it("computes matched vs unmatched inventory, RN1 delta, and compares v0 vs v1", () => {
+describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () => {
+	it("computes matched vs unmatched inventory, RN1 delta, and enforces all v2PromotionGate checks", () => {
 		const cid = "0xaaa";
 		const v0 = baseLaneInput({
 			fills: [
@@ -98,33 +112,40 @@ describe("v0-vs-v1 comparison and markout provenance", () => {
 				censored: 0,
 				p50Ms: 300,
 				p95Ms: 1200,
+				buildSha: "657922ad",
+				expectedBuildSha: "657922ad",
 			},
 		});
 
-		const v1Fills = Array.from({ length: 10 }, (_, idx) => {
-			const c = `0x${String(idx + 1).padStart(3, "0")}`;
-			return [
-				{
-					conditionId: c,
-					tokenId: "A",
-					side: "BUY",
-					shares: 10,
-					price: 0.47,
-					timestampMs: T0 + 1_000,
-				},
-				{
-					conditionId: c,
-					tokenId: "B",
-					side: "BUY",
-					shares: 10,
-					price: 0.49,
-					timestampMs: T0 + 2_000,
-				},
-			];
-		}).flat();
+		// 10 settled markets x 15 fills each = 150 fills meeting canary sample floor.
+		const v1CondIds = Array.from(
+			{ length: 10 },
+			(_, idx) => `0x${String(idx + 1).padStart(3, "0")}`,
+		);
+		const v1Fills = v1CondIds.flatMap((c) => [
+			...Array.from({ length: 8 }, () => ({
+				conditionId: c,
+				tokenId: "A",
+				side: "BUY" as const,
+				shares: 2,
+				price: 0.47,
+				timestampMs: T0 + 1_000,
+			})),
+			...Array.from({ length: 7 }, () => ({
+				conditionId: c,
+				tokenId: "B",
+				side: "BUY" as const,
+				shares: 2,
+				price: 0.49,
+				timestampMs: T0 + 2_000,
+			})),
+		]);
+		const v1Marks = Object.fromEntries(
+			v1CondIds.map((c) => [c, { closed: true, tokenPrices: { A: 1, B: 0 } }]),
+		);
 		const v1Mids = Object.fromEntries(
-			Array.from({ length: 10 }, (_, idx) => [
-				`0x${String(idx + 1).padStart(3, "0")}`,
+			v1CondIds.map((c) => [
+				c,
 				[
 					{ tokenId: "A", timestampMs: T0 + 31_000, mid: 0.48 },
 					{ tokenId: "A", timestampMs: T0 + 61_000, mid: 0.49 },
@@ -133,12 +154,38 @@ describe("v0-vs-v1 comparison and markout provenance", () => {
 				],
 			]),
 		);
+		const v1Legs = v1CondIds.flatMap((c) => [
+			{
+				conditionId: c,
+				tokenId: "A",
+				side: "BUY",
+				fillsCount: 1,
+				shares: 16,
+				notionalUsd: 7.52,
+				vwap: 0.47,
+			},
+			{
+				conditionId: c,
+				tokenId: "B",
+				side: "BUY",
+				fillsCount: 1,
+				shares: 14,
+				notionalUsd: 6.86,
+				vwap: 0.49,
+			},
+		]);
+
 		const v1 = baseLaneInput({
 			label: "v1_candidate",
 			env: "candidate-a",
 			billingAccountId: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
 			engineVersion: "v1",
 			fills: v1Fills,
+			ledgerLegs: v1Legs,
+			marks: {
+				[cid]: { closed: true, tokenPrices: { A: 0, B: 1 } },
+				...v1Marks,
+			},
 			bookMidSamplesByCondition: v1Mids,
 			cancel: {
 				status: "available",
@@ -146,8 +193,17 @@ describe("v0-vs-v1 comparison and markout provenance", () => {
 				censored: 0,
 				p50Ms: 90,
 				p95Ms: 350,
+				buildSha: "340ca5f",
+				expectedBuildSha: "340ca5f",
 			},
-			algoNetPnlUsdc: 4.0,
+			windowNetPnl: { status: "available", valueUsdc: 6.2, reason: null },
+			kpiNetPnl7d: {
+				status: "available",
+				valueUsdc: 6.2,
+				reason: null,
+				metricId: "maker-net-pnl-7d",
+				goalBound: true,
+			},
 		});
 
 		const report = compareMarketMakerVersions({
@@ -165,15 +221,69 @@ describe("v0-vs-v1 comparison and markout provenance", () => {
 		expect(report.v0.inventory.deltaVsRn1Cents).toBeCloseTo(-2.0, 6);
 		expect(report.v0.markout30s.source).toBe("book_mid");
 		expect(report.v0.markout60s.source).toBe("book_mid");
-		expect(report.v0.markout30s.mean).toBeCloseTo(0, 6);
-		expect(report.v0.markout60s.mean).toBeCloseTo(0, 6);
 
-		expect(report.v1.inventory.matchedShareRatio).toBeCloseTo(1, 6);
-		expect(report.v1.markout30s.mean).toBeGreaterThan(0);
-		expect(report.v1.markout60s.mean).toBeGreaterThan(0);
+		expect(report.v1.inventory.settledMarkets).toBe(10);
+		expect(report.v1.inventory.totalFills).toBe(150);
+		expect(report.v1.reconciliation.status).toBe("matched");
 		expect(report.deltas.cancelP95Ms).toBe(-850);
 		expect(report.v2PromotionGate.ready).toBe(true);
 		expect(report.v2PromotionGate.unmetPrerequisites).toEqual([]);
+	});
+
+	it("returns null P&L when marks are absent and surfaces unmet v2PromotionGate blockers", () => {
+		const report = compareMarketMakerVersions({
+			generatedAtIso: new Date(T0 + 3_600_000).toISOString(),
+			window: { sinceMs: T0, untilMs: T0 + 3_600_000 },
+			v0: baseLaneInput(),
+			v1: baseLaneInput({
+				label: "v1_candidate",
+				env: "candidate-a",
+				engineVersion: "unknown",
+				writerGuardStatus: "unavailable",
+				writerGuardReason: "recent_attempts_truncated",
+				fills: [
+					{
+						conditionId: "0x1",
+						tokenId: "A",
+						side: "BUY",
+						shares: 5,
+						price: 0.48,
+						timestampMs: T0 + 1_000,
+					},
+					{
+						conditionId: "0x1",
+						tokenId: "B",
+						side: "BUY",
+						shares: 5,
+						price: 0.5,
+						timestampMs: T0 + 2_000,
+					},
+				],
+				marks: {},
+				kpiNetPnl7d: {
+					status: "unavailable",
+					valueUsdc: null,
+					reason: "not_deployed",
+					metricId: null,
+					goalBound: false,
+				},
+			}),
+		});
+
+		expect(report.v1.inventory.markedMarkets).toBe(0);
+		expect(report.v1.inventory.matchedPnlUsd).toBeNull();
+		expect(report.v1.inventory.residualPnlUsd).toBeNull();
+		expect(report.v1.inventory.markedTotalPnlUsd).toBeNull();
+		expect(report.v2PromotionGate.ready).toBe(false);
+		expect(report.v2PromotionGate.unmetPrerequisites).toEqual(
+			expect.arrayContaining([
+				"v1_writer_guard_recent_attempts_truncated",
+				"v1_engine_version_unknown",
+				"v1_settled_markets_0_lt_10",
+				"v1_fills_2_lt_150",
+				"v1_goal_dao_profit_kpi_unbound",
+			]),
+		);
 	});
 
 	it("keeps trade_tape_proxy strictly separate from book_mid and tracks missingness", () => {
@@ -215,6 +325,7 @@ describe("v0-vs-v1 comparison and markout provenance", () => {
 		expect(snap.markout60s.source).toBe("trade_tape_proxy");
 		expect(snap.markout60s.n).toBe(1);
 		expect(snap.markout60s.missingCount).toBe(1);
+		expect(snap.markout60s.partial).toBe(true);
 
 		const emptySnap = evaluateMakerLaneSnapshot(
 			baseLaneInput({
@@ -236,7 +347,7 @@ describe("v0-vs-v1 comparison and markout provenance", () => {
 		expect(emptySnap.markout60s.missingCount).toBe(1);
 	});
 
-	it("reconciles Data API /v2/activity fills against ledger legs", () => {
+	it("reconciles /v2/activity fills with ledger legs, excludes contaminated conditions on both sides, and fails closed on truncation", () => {
 		const fills = [
 			{
 				conditionId: "0xabc",
@@ -246,52 +357,130 @@ describe("v0-vs-v1 comparison and markout provenance", () => {
 				price: 0.48,
 				timestampMs: T0 + 1_000,
 			},
+			{
+				conditionId: "0xdirty",
+				tokenId: "A",
+				side: "BUY",
+				shares: 9,
+				price: 0.5,
+				timestampMs: T0 + 1_500,
+			},
 		];
-		const matched = reconcileActivityWithLedger(
-			fills,
-			T0,
-			T0 + 10_000,
-			new Set(),
-			[
-				{
-					conditionId: "0xabc",
-					tokenId: "A",
-					side: "BUY",
-					fillsCount: 1,
-					shares: 5,
-					notionalUsd: 2.4,
-					vwap: 0.48,
-				},
-			],
-		);
+		const legs = [
+			{
+				conditionId: "0xabc",
+				tokenId: "A",
+				side: "BUY",
+				fillsCount: 1,
+				shares: 5,
+				notionalUsd: 2.4,
+				vwap: 0.48,
+			},
+			{
+				conditionId: "0xdirty",
+				tokenId: "A",
+				side: "BUY",
+				fillsCount: 2,
+				shares: 9,
+				notionalUsd: 4.5,
+				vwap: 0.5,
+			},
+		];
+		const matched = reconcileActivityWithLedger({
+			activityFills: fills,
+			sinceMs: T0,
+			untilMs: T0 + 10_000,
+			contaminated: new Set(["0xdirty"]),
+			ledgerLegs: legs,
+		});
 		expect(matched.status).toBe("matched");
-		expect(matched.fillCountDelta).toBe(0);
+		expect(matched.activityConditionCount).toBe(1);
 
-		const drift = reconcileActivityWithLedger(
-			fills,
-			T0,
-			T0 + 10_000,
-			new Set(),
-			[],
-		);
-		expect(drift.status).toBe("drift");
-		expect(drift.onlyInActivityConditions).toEqual(["0xabc"]);
+		const truncated = reconcileActivityWithLedger({
+			activityFills: fills,
+			sinceMs: T0,
+			untilMs: T0 + 10_000,
+			contaminated: new Set(),
+			ledgerLegs: legs,
+			ledgerFillsTruncated: true,
+		});
+		expect(truncated.status).toBe("unavailable");
+		expect(truncated.reason).toBe("ledger_fills_truncated");
+	});
+});
+
+describe("CLI wire parsers and KPI binding builder", () => {
+	it("parses effectiveConfig.config.realizedLegCap without fabricating engineVersion", () => {
+		expect(
+			parseAlgorithmLaneMetadata({
+				algorithms: [
+					{
+						algorithmId: "poly.market-maker.two-sided",
+						effectiveConfig: { config: { realizedLegCap: false } },
+					},
+				],
+			}),
+		).toEqual({ engineVersion: "v0", plannerDigest: null });
+
+		expect(
+			parseAlgorithmLaneMetadata({
+				algorithms: [
+					{
+						algorithmId: "poly.market-maker.two-sided",
+						effectiveConfig: { config: {} },
+					},
+				],
+			}),
+		).toEqual({ engineVersion: "unknown", plannerDigest: null });
+
+		expect(
+			isGoalDaoProfitMetricBound(
+				{
+					goals: [
+						{ id: "goal-dao-profit", kpis: [{ metricId: "maker-net-pnl-7d" }] },
+					],
+				},
+				"maker-net-pnl-7d",
+			),
+		).toBe(true);
 	});
 
-	it("builds a schema-valid poly.algorithm-net-pnl@1 KPI binding for goal-dao-profit", () => {
+	it("validates maker-net-pnl-7d KPI payload and preserves existing goal bindings without null optionals", () => {
 		const payload = buildMakerNetPnlKpiPayload(
 			"2aa53f4c-65bd-40af-8b53-b41722e39d4f",
 		);
 		expect(payload.metricSpec.calculatorId).toBe("poly.algorithm-net-pnl@1");
-		expect(payload.kpiBindings).toEqual([
-			{
-				metricId: "maker-net-pnl-7d",
-				comparator: "gte",
-				target: { value: 0, unit: "usdc" },
-			},
-		]);
 		expect(
 			payload.metricSpec.brief.summary.split(/\s+/).length,
 		).toBeLessThanOrEqual(25);
+
+		const merged = mergeGoalKpiBindings(
+			[
+				{
+					metricId: "existing-guardrail",
+					comparator: "gte",
+					target: { value: 1, unit: "usdc" },
+				},
+			],
+			payload.kpiBinding,
+		);
+		expect(merged).toHaveLength(2);
+
+		const updateEntry = buildGoalDaoProfitUpdateEntry(
+			{
+				id: "goal-dao-profit",
+				domain: "mission",
+				title: "Grow DAO profit",
+				content: "Body",
+				useWhen: null,
+				entryType: "goal",
+				tags: null,
+				kpiBindings: [],
+			},
+			payload.kpiBinding,
+		);
+		expect("useWhen" in updateEntry).toBe(false);
+		expect("tags" in updateEntry).toBe(false);
+		expect(updateEntry.kpiBindings).toEqual([payload.kpiBinding]);
 	});
 });

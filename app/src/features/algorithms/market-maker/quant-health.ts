@@ -204,7 +204,7 @@ export interface MakerQuantHealthReport {
 	readonly markoutVerdict: MakerQuantVerdict;
 }
 
-interface AggregatedLeg {
+export interface AggregatedLeg {
 	readonly conditionId: string;
 	readonly tokenId: string;
 	readonly shares: number;
@@ -213,7 +213,7 @@ interface AggregatedLeg {
 	readonly fillCount: number;
 }
 
-interface ConditionAggregate {
+export interface ConditionAggregate {
 	readonly conditionId: string;
 	readonly legs: AggregatedLeg[];
 	readonly fillCount: number;
@@ -271,7 +271,7 @@ function resolveNotionalUsd(fill: MakerFillInput): number | null {
 	return null;
 }
 
-function collectConditionGroups(
+export function collectConditionGroups(
 	fills: readonly MakerFillInput[],
 	sinceMs: number,
 	untilMs: number,
@@ -379,7 +379,7 @@ function collectConditionGroups(
 	return { conditions, contaminated, excludedContaminatedConditions };
 }
 
-function resolveLegMark(
+export function resolveLegMark(
 	mark: MarketMark | undefined,
 	tokenId: string,
 ): number | null {

@@ -3,80 +3,25 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Validated knowledge contribution builder & applier for binding
- * `poly.algorithm-net-pnl@1` (`maker-net-pnl-7d`) to `goal-dao-profit`
- * (`market-making-roadmap` P2).
+ * CLI for binding `poly.algorithm-net-pnl@1` (`maker-net-pnl-7d`) to
+ * `goal-dao-profit` (`market-making-roadmap` P2).
  *
- * Validates both `StoredMetricSpecSchema` and `KpiBindingsSchema` locally
- * before checking or posting to `/api/v1/knowledge/contributions`.
- *
- * Usage:
- *   set -a && source .env.cogni && set +a
- *   pnpm exec tsx scripts/quant/bind-algo-net-pnl-kpi.ts [--account <uuid>] [--dry-run | --apply]
+ * Uses pure schema-validated payload helpers from
+ * `app/src/features/algorithms/market-maker/kpi-binding.ts`.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-	KpiBindingsSchema,
-	StoredMetricSpecSchema,
-} from "@cogni-dao/metrics/contracts";
+	buildGoalDaoProfitUpdateEntry,
+	buildMakerNetPnlKpiPayload,
+	DEFAULT_PROD_BILLING_ACCOUNT_ID,
+	type ExistingKnowledgeGoal,
+} from "../../app/src/features/algorithms/market-maker/kpi-binding";
 
-const DEFAULT_PROD_ACCOUNT = "2aa53f4c-65bd-40af-8b53-b41722e39d4f";
-const MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
-const METRIC_ID = "maker-net-pnl-7d";
 const HUB_ORIGIN = "https://poly.cognidao.org";
-
-export function buildMakerNetPnlKpiPayload(billingAccountId: string) {
-	const metricSpec = {
-		calculatorId: "poly.algorithm-net-pnl@1",
-		params: {
-			algorithm_id: MAKER_ALGORITHM_ID,
-			billing_account_id: billingAccountId,
-			days: 7,
-			output: "net_pnl",
-		},
-		cadenceSeconds: 3600,
-		maxAgeSeconds: 7200,
-		band: {
-			comparator: "gte" as const,
-			target: { value: 0, unit: "usdc" },
-			breach: "failing" as const,
-		},
-		brief: {
-			summary:
-				"Seven-day realized net P&L after fees for the production two-sided market maker.",
-			justification:
-				"Directly measures goal-dao-profit from settled order-ledger fills, payouts, and maker fees.",
-		},
-	};
-	const parsedSpec = StoredMetricSpecSchema.parse(metricSpec);
-	const kpiBindings = KpiBindingsSchema.parse([
-		{
-			metricId: METRIC_ID,
-			comparator: "gte",
-			target: { value: 0, unit: "usdc" },
-		},
-	]);
-
-	return {
-		metricSpec: parsedSpec,
-		kpiBindings,
-		metricEntry: {
-			id: METRIC_ID,
-			domain: "strategy",
-			title: "Market maker 7d net P&L",
-			content:
-				"Realized 7-day net P&L after fees (`usdc`) for `poly.market-maker.two-sided` on the flagship production account (`poly.algorithm-net-pnl@1`), computed over settled ledger cohorts and saved payouts.",
-			useWhen:
-				"Checking goal-dao-profit KPI performance or evaluating market maker P2-P4 promotion gates.",
-			entryType: "metric",
-			tags: ["market-making", "kpi", "pnl"],
-			metricSpec: parsedSpec,
-		},
-	};
-}
+const HTTP_TIMEOUT_MS = 15_000;
 
 function readNodeKey(): string | null {
 	if (process.env.COGNI_NODE_API_KEY?.trim()) {
@@ -91,9 +36,37 @@ function readNodeKey(): string | null {
 	return null;
 }
 
+async function listAllMetricIds(
+	headers: Record<string, string>,
+): Promise<Set<string>> {
+	const ids = new Set<string>();
+	let cursor: string | null = null;
+	for (let page = 0; page < 20; page++) {
+		const qs = new URLSearchParams({ limit: "50" });
+		if (cursor) qs.set("cursor", cursor);
+		const res = await fetch(`${HUB_ORIGIN}/api/v1/metrics?${qs.toString()}`, {
+			headers,
+			signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+		});
+		if (!res.ok) {
+			throw new Error(`/api/v1/metrics failed with HTTP ${res.status}`);
+		}
+		const body = (await res.json()) as {
+			items?: Array<{ definition?: { id?: string } }>;
+			nextCursor?: string | null;
+		};
+		for (const item of body.items ?? []) {
+			if (item.definition?.id) ids.add(item.definition.id);
+		}
+		if (!body.nextCursor) break;
+		cursor = body.nextCursor;
+	}
+	return ids;
+}
+
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
-	let accountId = DEFAULT_PROD_ACCOUNT;
+	let accountId = DEFAULT_PROD_BILLING_ACCOUNT_ID;
 	let apply = false;
 	for (let i = 0; i < args.length; i++) {
 		if (args[i] === "--apply") apply = true;
@@ -116,30 +89,29 @@ async function main(): Promise<void> {
 		Authorization: `Bearer ${key}`,
 		"Content-Type": "application/json",
 	};
-	const [goalRes, metricsRes] = await Promise.all([
-		fetch(`${HUB_ORIGIN}/api/v1/knowledge/goal-dao-profit`, { headers }),
-		fetch(`${HUB_ORIGIN}/api/v1/metrics`, { headers }),
+	const [goalRes, metricIds] = await Promise.all([
+		fetch(`${HUB_ORIGIN}/api/v1/knowledge/goal-dao-profit`, {
+			headers,
+			signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+		}),
+		listAllMetricIds(headers),
 	]);
-	const goal = (await goalRes.json()) as {
-		id: string;
-		domain: string;
-		title: string;
-		content: string;
-		useWhen?: string;
-		entryType?: string;
-		tags?: string[];
-		kpiBindings?: unknown[];
-	};
-	const metrics = (await metricsRes.json()) as {
-		items?: Array<{ definition?: { id?: string } }>;
-	};
-	const metricExists = Boolean(
-		metrics.items?.some((it) => it.definition?.id === METRIC_ID),
+	if (!goalRes.ok) {
+		throw new Error(`/api/v1/knowledge/goal-dao-profit HTTP ${goalRes.status}`);
+	}
+	const goal = (await goalRes.json()) as ExistingKnowledgeGoal;
+	const metricExists = metricIds.has(payload.metricId);
+	const goalUpdateEntry = buildGoalDaoProfitUpdateEntry(
+		goal,
+		payload.kpiBinding,
 	);
-	const boundAlready = KpiBindingsSchema.safeParse(goal.kpiBindings ?? []);
-	const hasBinding =
-		boundAlready.success &&
-		boundAlready.data.some((b) => b.metricId === METRIC_ID);
+	const existingList = Array.isArray(goal.kpiBindings) ? goal.kpiBindings : [];
+	const hasBinding = existingList.some(
+		(b) =>
+			typeof b === "object" &&
+			b !== null &&
+			(b as { metricId?: unknown }).metricId === payload.metricId,
+	);
 
 	const edits = [
 		...(metricExists
@@ -151,16 +123,7 @@ async function main(): Promise<void> {
 					{
 						op: "update" as const,
 						targetRowId: "goal-dao-profit",
-						entry: {
-							id: goal.id,
-							domain: goal.domain,
-							title: goal.title,
-							content: goal.content,
-							useWhen: goal.useWhen,
-							entryType: goal.entryType,
-							tags: goal.tags,
-							kpiBindings: payload.kpiBindings,
-						},
+						entry: goalUpdateEntry,
 					},
 				]),
 	];
@@ -170,6 +133,7 @@ async function main(): Promise<void> {
 			JSON.stringify(
 				{
 					mode: apply ? "already_bound" : "dry_run",
+					metricId: payload.metricId,
 					metricExists,
 					hasBinding,
 					editsCount: edits.length,
@@ -185,10 +149,10 @@ async function main(): Promise<void> {
 	const res = await fetch(`${HUB_ORIGIN}/api/v1/knowledge/contributions`, {
 		method: "POST",
 		headers,
+		signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
 		body: JSON.stringify({
-			message:
-				"Bind poly.algorithm-net-pnl@1 (maker-net-pnl-7d) to goal-dao-profit",
-			idempotencyKey: `bind-maker-net-pnl-${accountId.slice(0, 8)}`,
+			message: `Bind poly.algorithm-net-pnl@1 (${payload.metricId}) to goal-dao-profit`,
+			idempotencyKey: `bind-${payload.metricId}-${accountId.slice(0, 8)}`,
 			edits,
 		}),
 	});
