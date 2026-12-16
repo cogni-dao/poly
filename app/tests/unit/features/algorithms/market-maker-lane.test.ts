@@ -29,6 +29,7 @@ import {
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
 	createMarketMakerRiskReader,
+	effectiveSlotMarketCapUsd,
 	evaluateCandidateObservation,
 	evaluateInitialBatchDispatch,
 	gameFromState,
@@ -5093,5 +5094,399 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			reason: "book_crossed",
 		});
 		await h.lane.stop();
+	});
+});
+
+describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank risk telemetry", () => {
+	it("arms and admits a market reporting period=NS past startedAt (within 2h) across a post-start deploy, while excluding >2h stale NS", async () => {
+		const startMs = BASE_NOW - 2 * 60_000;
+		const staleStartMs = BASE_NOW - MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS - 60_000;
+		const h = allSportsHarness({
+			markets: [
+				{
+					conditionId: "0xnba-delayed-ns",
+					eventSlug: "nba-den-por-2026-12-15",
+					sportTag: "nba",
+					startMs,
+					period: "NS",
+					ended: null,
+				},
+				{
+					conditionId: "0xnba-stale-ns",
+					eventSlug: "nba-old-game-2026-12-15",
+					sportTag: "nba",
+					startMs: staleStartMs,
+					period: "NS",
+					ended: false,
+				},
+			],
+		});
+		await h.prepare();
+		// Even though startedAt is 2m in the past at lane start, explicit NS (ended=null) arms in prepared.
+		expect(h.observed()).toEqual(["0xnba-delayed-ns"]);
+		expect(h.started).toEqual([]);
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_ready" && l.condition_id === "0xnba-delayed-ns",
+			),
+		).toHaveLength(1);
+
+		// Tipoff flips NS -> Q1 (ended=false) on next 10s poll: enters cleanly!
+		h.clock.ms += 10_000;
+		required(h.candidates[0]).state.period = "Q1";
+		required(h.candidates[0]).state.ended = false;
+		await h.poll("0xnba-delayed-ns");
+		expect(h.started).toEqual(["0xnba-delayed-ns"]);
+		expect(h.fences.get("0xnba-delayed-ns")?.()).toBe(true);
+		await h.lane.stop();
+	});
+
+	it("arms delayed NS and late non-soccer null first polls in evaluateCandidateObservation without allowing blind mid-game entry", () => {
+		const startMs = BASE_NOW - 2 * 60_000;
+		const tokens = [
+			{ tokenId: "tok-a", outcome: "Yes" },
+			{ tokenId: "tok-b", outcome: "No" },
+		] as const;
+		const candidate = {
+			eventId: "evt-nba",
+			eventSlug: "nba-den-por-2026-12-15",
+			soccer: false,
+			startMs,
+			ready: false,
+			tokens,
+		};
+		const mkMarket = (period: string | null, ended: boolean | null) => ({
+			conditionId: "0xnba",
+			question: "Q",
+			slug: "nba",
+			eventId: "evt-nba",
+			eventSlug: "nba-den-por-2026-12-15",
+			sportTag: "nba",
+			closed: false,
+			acceptingOrders: true,
+			tokens: [...tokens],
+			state: {
+				id: "g-nba",
+				startedAt: new Date(startMs).toISOString(),
+				live: false,
+				ended,
+				period,
+				elapsed: null,
+			},
+		});
+
+		// Explicit NS past startMs (with ended=null or false) arms witness instead of dropping not_live_at_start.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xnba",
+				candidate,
+				market: mkMarket("NS", null),
+				observedAtMs: BASE_NOW,
+				previousReadMs: null,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({ lifecycle: "pre_start", armWitness: true });
+
+		// Late first non-soccer poll (period=null, ended=false within 30m) arms cleanly.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xnba",
+				candidate,
+				market: mkMarket(null, false),
+				observedAtMs: startMs + 40_000,
+				previousReadMs: null,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({ lifecycle: "pre_start", armWitness: true });
+
+		// Active mid-game period (S1/Q1) on unarmed first poll must NOT blindly enter.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xnba",
+				candidate,
+				market: mkMarket("S1", false),
+				observedAtMs: startMs + 40_000,
+				previousReadMs: null,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({ lifecycle: "dropped", reason: "not_live_at_start" });
+	});
+
+	it("computes effectiveSlotMarketCapUsd headroom, bounds risk polling to 60s, and stamps risk_stopped on rank logs", async () => {
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 50,
+				maxOpenCostUsd: 100,
+				openCostUsd: 20,
+				targetLiveSlots: 4,
+			}),
+		).toBe(20);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: 4,
+			}),
+		).toBe(10);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: 110,
+				targetLiveSlots: 4,
+			}),
+		).toBe(0);
+
+		const delays: number[] = [];
+		const timers: Array<() => void> = [];
+		const startedAssignments: Array<{
+			conditionId: string;
+			marketCapUsd: number;
+		}> = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const clock = { ms: BASE_NOW };
+		const tokens = [
+			{ tokenId: "tok-a", outcome: "Yes" },
+			{ tokenId: "tok-b", outcome: "No" },
+		] as const;
+		const futureStart = new Date(BASE_NOW + 60_000).toISOString();
+		const m1State = {
+			id: "g-1",
+			teams: [],
+			period: "NS" as string | null,
+			live: false,
+			ended: false,
+			score: null,
+			startedAt: futureStart,
+			finishedAt: null,
+			sport: "nba",
+		};
+		const m1: MarketMakerGameMarket = {
+			conditionId: "0xcap-1",
+			eventId: "e-1",
+			eventSlug: "nba-1-2026-12-15",
+			marketSlug: "nba-1",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			endDate: new Date(BASE_NOW + 7_200_000).toISOString(),
+			volumeUsd: 10_000,
+			tickSize: 0.01,
+			sportTag: "nba",
+			bestBid: 0.48,
+			bestAsk: 0.49,
+			liquidityUsd: 5_000,
+			negRisk: false,
+			outcomeCount: 2,
+			tokens: [...tokens],
+			state: m1State,
+		};
+		const m2State = { ...m1State, id: "g-2" };
+		const m2: MarketMakerGameMarket = {
+			...m1,
+			conditionId: "0xcap-2",
+			eventId: "e-2",
+			eventSlug: "nba-2-2026-12-15",
+			marketSlug: "nba-2",
+			state: m2State,
+		};
+		let liveMarkets = [m1, m2];
+		const listeners = new Map<string, () => void>();
+		const factsById = new Map<string, MarketMakerGameMarket>([
+			[m1.conditionId, m1],
+			[m2.conditionId, m2],
+		]);
+		let openCostUsd = 20;
+		const lane = startMarketMakerLane({
+			lane: {
+				lane: "prod-test",
+				billingAccountId: "acct",
+				createdByUserId: "user",
+				venue: "live",
+				market: { kind: "ranked_universe", liveSlots: 4, paperSlots: 0 },
+				config: {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					marketCapUsd: 50,
+					observationSlots: 4,
+				},
+				maxMarkets: 4,
+				risk: {
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 100,
+					canaryStartMs: BASE_NOW - 60_000,
+				},
+			},
+			listUniverse: async () => ({
+				markets: liveMarkets,
+				truncatedByType: {},
+				pageCapRows: 2_500,
+			}),
+			listGameMarkets: async () => liveMarkets,
+			readConditionTokens: async () => [...tokens],
+			readRisk: async () => ({
+				nightStartMs: marketMakerNightStartMs(clock.ms),
+				nightLossUsd: 0,
+				totalLossUsd: 0,
+				openCostUsd,
+				unmarkedShares: 0,
+			}),
+			createFeed: (assignment) => ({
+				current: () => ({
+					conditionId: assignment.conditionId,
+					tokens: assignment.tokens.map((t) => ({
+						tokenId: t.tokenId,
+						outcome: t.outcome,
+						book: {
+							bestBid: 0.48,
+							bestAsk: 0.49,
+							bestBidShares: 50,
+							bestAskShares: 50,
+							observedAtMs: clock.ms,
+						},
+						metadata: {
+							tickSize: 0.01,
+							minOrderShares: 5,
+							acceptingOrders: true,
+							observedAtMs: clock.ms,
+						},
+					})),
+					game: null,
+				}),
+				gameObservation: () => ({
+					market: factsById.get(assignment.conditionId) ?? null,
+					observedAtMs: clock.ms,
+				}),
+				subscribeGame: (fn) => {
+					listeners.set(assignment.conditionId, fn);
+					return () => listeners.delete(assignment.conditionId);
+				},
+				subscribe: () => () => {},
+				refresh: async () => {},
+				stop: () => {},
+				gameGapLimitMs: 120_000,
+			}),
+			captureExecution: () => () => true,
+			startJob: (assignment) => {
+				startedAssignments.push({
+					conditionId: assignment.conditionId,
+					marketCapUsd: assignment.config.marketCapUsd,
+				});
+				return { state: () => "resting", stop: async () => {} };
+			},
+			logger: capture,
+			now: () => clock.ms,
+			selectEveryMs: 180_000,
+			setTimeout: ((fn: () => void, ms: number) => {
+				delays.push(ms);
+				timers.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = async () => {
+			for (let i = 0; i < 4; i++) {
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+		};
+		await lane.setExecution(true);
+		await settle();
+		// Risk polling cadence clamped to 60s even when selectEveryMs is 180s.
+		expect(delays[0]).toBe(60_000);
+		const firstRank = lines.find(
+			(l) =>
+				l.event === "poly.market_maker.rank" &&
+				l.ranker_version === "market-ranker/v0",
+		);
+		expect(firstRank).toMatchObject({
+			risk_stopped: false,
+			risk_stop_reason: null,
+		});
+		const firstEntryScan = lines.find(
+			(l) => l.event === "poly.market_maker.rank" && l.phase === "entry_scan",
+		);
+		expect(firstEntryScan).toMatchObject({
+			risk_stopped: false,
+			risk_stop_reason: null,
+		});
+
+		// Both concurrent sessions start at t = +60s and receive effective marketCapUsd = (100 - 20) / 4 = 20.
+		clock.ms += 60_000;
+		const q1a = {
+			...m1,
+			state: {
+				...m1State,
+				period: "Q1",
+				live: true,
+				ended: false,
+			},
+		};
+		const q1b = {
+			...m2,
+			state: {
+				...m2State,
+				period: "Q1",
+				live: true,
+				ended: false,
+			},
+		};
+		factsById.set(m1.conditionId, q1a);
+		factsById.set(m2.conditionId, q1b);
+		listeners.get(m1.conditionId)?.();
+		listeners.get(m2.conditionId)?.();
+		await settle();
+		expect(startedAssignments).toEqual([
+			{ conditionId: "0xcap-1", marketCapUsd: 20 },
+			{ conditionId: "0xcap-2", marketCapUsd: 20 },
+		]);
+
+		// Next tick trips open_cost_cap: rank and entry_scan stamp risk_stopped=true and risk_stop_reason="open_cost_cap".
+		openCostUsd = 100;
+		liveMarkets = [q1a, q1b];
+		lines.length = 0;
+		timers.shift()?.();
+		await settle();
+		expect(
+			lines.find(
+				(l) =>
+					l.event === "poly.market_maker.rank" &&
+					l.ranker_version === "market-ranker/v0",
+			),
+		).toMatchObject({
+			active_markets: 0,
+			risk_stopped: true,
+			risk_stop_reason: "open_cost_cap",
+		});
+		expect(
+			lines.find(
+				(l) => l.event === "poly.market_maker.rank" && l.phase === "entry_scan",
+			),
+		).toMatchObject({
+			risk_stopped: true,
+			risk_stop_reason: "open_cost_cap",
+		});
+		// Second reading after 60s logs another risk_reading (not gated by 10m).
+		expect(lines.filter((l) => l.phase === "risk_reading")).toHaveLength(1);
+		await lane.stop();
 	});
 });

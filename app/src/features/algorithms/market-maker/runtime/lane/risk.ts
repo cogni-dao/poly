@@ -143,6 +143,34 @@ export function marketMakerRiskStop(
 	return null;
 }
 
+/**
+ * Pure: cap a newly admitted slot's effective `marketCapUsd` to its share of
+ * remaining `maxOpenCostUsd` headroom across concurrent live slots, bounded
+ * above by the configured `marketCapUsd`.
+ */
+export function effectiveSlotMarketCapUsd(input: {
+	readonly configuredMarketCapUsd: number;
+	readonly maxOpenCostUsd: number;
+	readonly openCostUsd: number;
+	readonly targetLiveSlots: number;
+}): number {
+	if (
+		!Number.isFinite(input.configuredMarketCapUsd) ||
+		input.configuredMarketCapUsd <= 0
+	) {
+		return 0;
+	}
+	if (
+		!Number.isFinite(input.maxOpenCostUsd) ||
+		!Number.isFinite(input.openCostUsd)
+	) {
+		return 0;
+	}
+	const remainingUsd = Math.max(0, input.maxOpenCostUsd - input.openCostUsd);
+	const slots = Math.max(1, Math.floor(input.targetLiveSlots));
+	return Math.min(input.configuredMarketCapUsd, remainingUsd / slots);
+}
+
 export interface MarketMakerRiskReaderDeps {
 	readonly limits: MarketMakerRiskLimits;
 	readonly algorithmId: string;
@@ -181,7 +209,8 @@ export function createMarketMakerRiskReader(
 		const conditionIds = [
 			...new Set(total.map((row) => conditionIdOfMarketId(row.market_id))),
 		];
-		const marks = conditionIds.length > 0 ? await deps.readMarks(conditionIds) : [];
+		const marks =
+			conditionIds.length > 0 ? await deps.readMarks(conditionIds) : [];
 		return measureMarketMakerRisk({ nightStartMs, night, total, marks });
 	};
 }
