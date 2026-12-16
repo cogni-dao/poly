@@ -1542,32 +1542,69 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? read.markets.filter(sportAllowed)
 				: read.markets;
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
+			const held = [...sessions.keys()].map((conditionId) => ({
+				conditionId,
+				strikes: rankStrikes.get(conditionId) ?? 0,
+			}));
 			const result = rankMarkets({
 				markets: universe.eligible,
 				nowMs,
 				liveSlots: maxMarkets,
 				paperSlots: market.paperSlots,
-				held: [...sessions.keys()].map((conditionId) => ({
-					conditionId,
-					strikes: rankStrikes.get(conditionId) ?? 0,
-				})),
+				held,
+			});
+			// Option B only admits markets via prepare() -> admitEntryOpportunity(),
+			// which discards on `slate_full`. Un-enterable already-started or
+			// pre-transition markets cannot occupy live capacity slots to evict active
+			// quoting sessions via rank_hysteresis; compute capacity hysteresis over
+			// held live-eligible sessions while logging full-universe rank telemetry.
+			const hysteresisResult = rankMarkets({
+				markets: universe.eligible.filter((entry) =>
+					sessions.has(entry.conditionId),
+				),
+				nowMs,
+				liveSlots: maxMarkets,
+				paperSlots: 0,
+				held,
 			});
 			const complete =
 				deps.listUniverse !== undefined &&
 				Object.keys(read.truncatedByType).length === 0;
 			if (complete) {
 				rankStrikes.clear();
-				for (const kept of result.keep) {
+				for (const kept of hysteresisResult.keep) {
 					rankStrikes.set(kept.conditionId, kept.strikes);
 				}
 			}
-			logRank(universe, result, market.paperSlots, read);
+			const released = complete ? hysteresisResult.release : [];
+			const keptIds = new Set(hysteresisResult.keep.map((k) => k.conditionId));
+			const planned = [
+				...hysteresisResult.keep.map((k) => k.conditionId),
+				...result.admit.filter((id) => !keptIds.has(id)),
+			].slice(0, maxMarkets);
+			logRank(universe, result, {
+				complete,
+				planned,
+				released,
+				struck: (complete
+					? hysteresisResult.keep
+					: [...rankStrikes.entries()].map(([conditionId, strikes]) => ({
+							conditionId,
+							rank:
+								result.ranked.find((m) => m.conditionId === conditionId)
+									?.rank ?? null,
+							strikes,
+						}))
+				).filter((k) => k.strikes > 0),
+				paperSlots: market.paperSlots,
+				read,
+			});
 			return {
 				candidates: scopedMarkets,
 				complete,
 				ids: result.admit,
-				planned: result.live,
-				release: complete ? result.release : [],
+				planned,
+				release: released,
 			};
 		}
 		const read = deps.listUniverse ? await deps.listUniverse(window) : null;
@@ -1860,12 +1897,20 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	function logRank(
 		universe: MarketMakerUniverse,
 		result: MarketRankResult,
-		paperSlots: number,
-		read: {
-			readonly truncatedByType: Readonly<Record<string, number>>;
-			readonly pageCapRows: number | null;
+		hysteresis: {
+			readonly complete: boolean;
+			readonly planned: readonly string[];
+			readonly released: MarketRankResult["release"];
+			readonly struck: MarketRankResult["keep"];
+			readonly paperSlots: number;
+			readonly read: {
+				readonly truncatedByType: Readonly<Record<string, number>>;
+				readonly pageCapRows: number | null;
+			};
 		},
 	): void {
+		const { complete, planned, released, struck, paperSlots, read } =
+			hysteresis;
 		const byId = new Map(result.ranked.map((m) => [m.conditionId, m]));
 		const held = new Set(sessions.keys());
 		const excludedByReason: Record<string, number> = {};
@@ -1893,7 +1938,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					market_type: ex.marketType,
 					reason: ex.reason,
 				})),
-				chosen: result.live.map((conditionId) => {
+				chosen: planned.map((conditionId) => {
 					const m = byId.get(conditionId);
 					return {
 						condition_id: conditionId,
@@ -1911,18 +1956,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						neg_risk: m?.negRisk ?? null,
 					};
 				}),
-				released: result.release.map((r) => ({
-					condition_id: r.conditionId,
-					rank: r.rank,
-					strikes: r.strikes,
+				released: complete
+					? released.map((r) => ({
+							condition_id: r.conditionId,
+							rank: r.rank,
+							strikes: r.strikes,
+						}))
+					: [],
+				struck: struck.map((k) => ({
+					condition_id: k.conditionId,
+					rank: k.rank,
+					strikes: k.strikes,
 				})),
-				struck: result.keep
-					.filter((k) => k.strikes > 0)
-					.map((k) => ({
-						condition_id: k.conditionId,
-						rank: k.rank,
-						strikes: k.strikes,
-					})),
 				paper: result.paper,
 				active_markets: sessions.size,
 			},
