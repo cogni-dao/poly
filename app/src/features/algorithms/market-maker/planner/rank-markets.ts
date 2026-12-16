@@ -2,33 +2,45 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@features/copy-trade/market-maker/rank-markets`
- * Purpose: The v0 market-ranking selector of `poly.market-maker.two-sided`
- *   (task.1791071081, story.5036): rank every eligible live sports market
- *   and say which ones the live slate quotes (top X), which it keeps or
- *   releases, and which the paper slate would quote next (Y).
+ * Module: `@features/algorithms/market-maker/planner/rank-markets`
+ * Purpose: The v1 market-ranking selector of `poly.market-maker.two-sided`
+ *   (task.1791071109, story.5036): filter non-held candidate admission by
+ *   empirical P000 liquidity, volume, spread, league/line quality, endgame
+ *   clock, and core-odds gates; score eligible markets and already-held
+ *   sessions deterministically; preserve held markets under slot hysteresis.
  * Scope: Pure. No I/O, no clock, no randomness: the caller passes the
  *   universe snapshot, `nowMs` and the markets the live slate holds.
  * Invariants:
  *   - DETERMINISTIC — identical input yields identical output bytes, in any
  *     input order: inputs are de-duplicated and sorted, scores are rounded,
  *     and ties break by condition id.
- *   - PRIOR_IS_FROZEN — the league prior is a constant of this file, so the
- *     planner digest (the tree hash of this directory) covers it; changing a
- *     prior changes the digest and starts a new read.
- *   - TOP_X_AT_ADMISSION — a market is admitted only from the top X ranks.
+ *   - PRIOR_IS_FROZEN — the league prior and v1 admission gates are frozen
+ *     constants of this file, so the planner digest (the tree hash of this
+ *     directory) covers them; changing any rule changes the digest.
+ *   - HELD_PRESERVATION — already-held markets are never dropped from `ranked`
+ *     or `keep`/`release` by v1 admission gates (they exit only via game end
+ *     or hysteresis), and excluded non-held markets are dropped before ranking
+ *     so they never displace held markets into false hysteresis strikes.
+ *   - TWO_TIER_QUALITY_GATE — blocked minor/thin sports and negative-EV pairs
+ *     (`nba:totals`, `cfb:spreads`, `nhl:spreads`) are never admitted; Tier-1
+ *     proven pairs (`soccer:moneyline`, `soccer:spreads`, `nba:moneyline`,
+ *     `nba:spreads`) require `>= $3k` liquidity, Tier-2 major-league pairs
+ *     (`nhl`, `nfl`, `mlb`, `cbb`, `cfb`) require `>= $10k` liquidity, and
+ *     unmeasured minor sports are excluded by default.
  *   - HYSTERESIS — a held market keeps its slot until it ends (the lane's
  *     final watch) or until it ranks below X + 5 (or leaves the universe) on
  *     3 consecutive re-ranks; a re-rank inside the band resets its count.
  * Side-effects: none
- * Links: task.1791071081; the prior's source is the PR #460 evidence bundle
- *   at cb15730b71a5e08ffe93019dd3fa599b1c3cf917 (docs/research/rn1-90d-2026-12-12),
+ * Links: task.1791071081, task.1791071109; the prior's source is the PR #460
+ *   evidence bundle at cb15730b71a5e08ffe93019dd3fa599b1c3cf917
+ *   (docs/research/rn1-90d-2026-12-12, task.1791071077); v1 gates grounded in
+ *   P000 prod forensics (`.context/p000-algo-loss-forensics.md`),
  *   https://poly.cognidao.org/knowledge/market-making-roadmap,
- *   https://poly.cognidao.org/knowledge/market-maker-pricing-engine
+ *   https://poly.cognidao.org/knowledge/market-maker-entry-policy
  * @public
  */
 
-export const MARKET_RANKER_VERSION = "market-ranker/v0";
+export const MARKET_RANKER_VERSION = "market-ranker/v1";
 
 /** One eligible live market as the universe feed reports it. */
 export interface MarketRankInput {
@@ -85,12 +97,35 @@ export interface MarketRankerConfig {
 	readonly hysteresisRanks: number;
 	/** Consecutive strikes that release a held market. */
 	readonly hysteresisStrikes: number;
+	/** Minimum Gamma resting liquidity (USD) for Tier-1 candidate admission. */
+	readonly minLiquidityUsd: number;
+	/** Minimum Gamma resting liquidity (USD) for Tier-2 major-sport fallback admission. */
+	readonly minMajorFallbackLiquidityUsd: number;
+	/** Minimum lifetime traded volume (USD) for candidate admission (null rejected). */
+	readonly minVolumeUsd: number;
+	/** Maximum top-of-book spread (cents) allowed for candidate admission. */
+	readonly maxAdmissionSpreadCents: number;
+	/** Maximum elapsed wall minutes since `startedAtMs` allowed for admission. */
+	readonly maxElapsedMinutesForAdmission: number;
+	/** Minimum midpoint price `(bestBid + bestAsk) / 2` allowed for admission. */
+	readonly minMidPrice: number;
+	/** Maximum midpoint price `(bestBid + bestAsk) / 2` allowed for admission. */
+	readonly maxMidPrice: number;
+	/** Empirically thin/losing sports excluded from candidate admission (lowercase). */
+	readonly blockedSports: readonly string[];
+	/** Empirically negative-EV `sport:marketType` pairs (lowercase) excluded from admission. */
+	readonly blockedMarketPairs: readonly string[];
+	/** Tier-1 proven `sport:marketType` pairs (lowercase) admitted at `minLiquidityUsd`. */
+	readonly coreAllowedMarketPairs: readonly string[];
+	/** Tier-2 major sports (lowercase) admitted (when not blocked) at `minMajorFallbackLiquidityUsd`. */
+	readonly majorFallbackSports: readonly string[];
 }
 
 /**
- * The frozen v0 config; the planner digest covers every byte of it. League
+ * The frozen v1 config; the planner digest covers every byte of it. League
  * priors: PR #460 evidence bundle at cb15730b71a5e08ffe93019dd3fa599b1c3cf917
- * (docs/research/rn1-90d-2026-12-12, task.1791071077); see `leaguePriorCents`.
+ * (docs/research/rn1-90d-2026-12-12, task.1791071077); v1 admission gates:
+ * P000 prod forensics (task.1791071109).
  */
 export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	leaguePriorCents: Object.freeze({
@@ -112,6 +147,39 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	negRiskWeight: 0,
 	hysteresisRanks: 5,
 	hysteresisStrikes: 3,
+	minLiquidityUsd: 3_000,
+	minMajorFallbackLiquidityUsd: 10_000,
+	minVolumeUsd: 5_000,
+	maxAdmissionSpreadCents: 4,
+	maxElapsedMinutesForAdmission: 75,
+	minMidPrice: 0.2,
+	maxMidPrice: 0.8,
+	blockedSports: Object.freeze([
+		"setkameua",
+		"ahl",
+		"isp",
+		"ukr1",
+		"itf",
+		"atp",
+		"wta",
+		"cs2",
+		"dota2",
+		"lol",
+		"val",
+		"table-tennis",
+	]),
+	blockedMarketPairs: Object.freeze([
+		"nba:totals",
+		"cfb:spreads",
+		"nhl:spreads",
+	]),
+	coreAllowedMarketPairs: Object.freeze([
+		"soccer:moneyline",
+		"soccer:spreads",
+		"nba:moneyline",
+		"nba:spreads",
+	]),
+	majorFallbackSports: Object.freeze(["nhl", "nfl", "mlb", "cbb", "cfb"]),
 });
 
 /** The hysteresis rule in words, for the rank decision line. */
@@ -185,12 +253,44 @@ function compareIds(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function finiteNonNegInt(value: number): number {
+	return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+function normalizedSlug(eventSlug: string): string {
+	return eventSlug.trim().toLowerCase();
+}
+
+function normalizedSlugSport(slug: string): string {
+	const head = slug.split("-")[0];
+	return head ?? "";
+}
+
+function matchesBlockedSlug(
+	slug: string,
+	blockedSports: ReadonlySet<string>,
+): boolean {
+	if (!slug) return false;
+	if (blockedSports.has(normalizedSlugSport(slug))) return true;
+	for (const blocked of blockedSports) {
+		if (
+			blocked.includes("-") &&
+			(slug === blocked || slug.startsWith(`${blocked}-`))
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function priorCents(
 	input: MarketRankInput,
 	config: MarketRankerConfig,
 ): number {
+	const sport = input.sport.trim().toLowerCase();
+	const marketType = input.marketType.trim().toLowerCase();
 	return (
-		config.leaguePriorCents[`${input.sport}:${input.marketType}`] ??
+		config.leaguePriorCents[`${sport}:${marketType}`] ??
 		config.unmeasuredPriorCents
 	);
 }
@@ -214,10 +314,15 @@ function minutesRemaining(
 	nowMs: number,
 	config: MarketRankerConfig,
 ): number {
+	if (!Number.isFinite(nowMs) || !Number.isFinite(input.startedAtMs)) {
+		return 0;
+	}
+	const sport = input.sport.trim().toLowerCase();
 	const expected =
-		config.expectedGameMinutes[input.sport] ??
+		config.expectedGameMinutes[sport] ??
 		config.expectedGameMinutes.default ??
 		0;
+	if (!Number.isFinite(expected) || expected <= 0) return 0;
 	const elapsed = (nowMs - input.startedAtMs) / 60_000;
 	return round(Math.max(0, expected - elapsed), 1);
 }
@@ -241,17 +346,23 @@ export function scoreMarket(
 			? -config.unknownSpreadPenalty
 			: -config.spreadPenaltyPerCent *
 				Math.max(0, spread - config.freeSpreadCents);
-	const score =
+	const minutesTerm =
+		Number.isFinite(config.minutesHorizon) && config.minutesHorizon > 0
+			? (config.minutesRemainingWeight *
+					Math.min(minutes, config.minutesHorizon)) /
+				config.minutesHorizon
+			: 0;
+	const rawScore =
 		prior +
 		config.volumePerDecade * decades(input.volumeUsd) +
 		config.liquidityPerDecade * decades(input.liquidityUsd) +
 		spreadTerm +
-		(config.minutesRemainingWeight * Math.min(minutes, config.minutesHorizon)) /
-			config.minutesHorizon +
+		minutesTerm +
 		(input.negRisk ? config.negRiskWeight : 0);
+	const score = Number.isFinite(rawScore) ? round(rawScore, 6) : 0;
 	return {
 		conditionId: input.conditionId,
-		score: round(score, 6),
+		score,
 		eventSlug: input.eventSlug,
 		sport: input.sport,
 		marketType: input.marketType,
@@ -264,18 +375,178 @@ export function scoreMarket(
 	};
 }
 
+const FLOAT_EPS = 1e-9;
+
+interface AdmissionSets {
+	readonly blockedSports: ReadonlySet<string>;
+	readonly blockedPairs: ReadonlySet<string>;
+	readonly coreAllowed: ReadonlySet<string>;
+	readonly majorFallback: ReadonlySet<string>;
+}
+
+function buildAdmissionSets(config: MarketRankerConfig): AdmissionSets {
+	const norm = (list: readonly string[]) =>
+		new Set(list.map((item) => item.trim().toLowerCase()).filter(Boolean));
+	return {
+		blockedSports: norm(config.blockedSports),
+		blockedPairs: norm(config.blockedMarketPairs),
+		coreAllowed: norm(config.coreAllowedMarketPairs),
+		majorFallback: norm(config.majorFallbackSports),
+	};
+}
+
+const DEFAULT_ADMISSION_SETS = buildAdmissionSets(MARKET_RANKER_CONFIG);
+
+function resolveAdmissionTier(
+	input: MarketRankInput,
+	sets: AdmissionSets,
+): "core" | "major_fallback" | null {
+	const sport = input.sport.trim().toLowerCase();
+	const slug = normalizedSlug(input.eventSlug);
+	const slugSport = normalizedSlugSport(slug);
+	const marketType = input.marketType.trim().toLowerCase();
+	if (!sport || !marketType) return null;
+
+	if (
+		sets.blockedSports.has(sport) ||
+		matchesBlockedSlug(slug, sets.blockedSports)
+	) {
+		return null;
+	}
+
+	const pair = `${sport}:${marketType}`;
+	const slugPair = slugSport.length > 0 ? `${slugSport}:${marketType}` : "";
+	if (
+		sets.blockedPairs.has(pair) ||
+		(slugPair.length > 0 && sets.blockedPairs.has(slugPair))
+	) {
+		return null;
+	}
+
+	if (sets.coreAllowed.has(pair)) return "core";
+	if (sets.majorFallback.has(sport)) return "major_fallback";
+	return null;
+}
+
+function passesBookAndClockGates(
+	input: MarketRankInput,
+	nowMs: number,
+	config: MarketRankerConfig,
+	requiredLiquidity: number,
+): boolean {
+	if (
+		input.liquidityUsd === null ||
+		!Number.isFinite(input.liquidityUsd) ||
+		input.liquidityUsd < requiredLiquidity
+	) {
+		return false;
+	}
+	if (
+		input.volumeUsd === null ||
+		!Number.isFinite(input.volumeUsd) ||
+		input.volumeUsd < config.minVolumeUsd
+	) {
+		return false;
+	}
+
+	const { bestBid, bestAsk } = input;
+	if (
+		bestBid === null ||
+		bestAsk === null ||
+		!Number.isFinite(bestBid) ||
+		!Number.isFinite(bestAsk) ||
+		bestBid <= 0 ||
+		bestAsk >= 1 ||
+		bestAsk <= bestBid
+	) {
+		return false;
+	}
+	const rawSpreadCents = (bestAsk - bestBid) * 100;
+	if (rawSpreadCents > config.maxAdmissionSpreadCents + FLOAT_EPS) {
+		return false;
+	}
+
+	if (!Number.isFinite(nowMs) || !Number.isFinite(input.startedAtMs)) {
+		return false;
+	}
+	const elapsedMinutes = (nowMs - input.startedAtMs) / 60_000;
+	if (elapsedMinutes > config.maxElapsedMinutesForAdmission + FLOAT_EPS) {
+		return false;
+	}
+
+	const mid = (bestBid + bestAsk) / 2;
+	return (
+		Number.isFinite(mid) &&
+		mid >= config.minMidPrice - FLOAT_EPS &&
+		mid <= config.maxMidPrice + FLOAT_EPS
+	);
+}
+
+function isAdmissibleWithSets(
+	input: MarketRankInput,
+	nowMs: number,
+	config: MarketRankerConfig,
+	sets: AdmissionSets,
+): boolean {
+	const tier = resolveAdmissionTier(input, sets);
+	if (tier === null) return false;
+	const requiredLiquidity =
+		tier === "major_fallback"
+			? config.minMajorFallbackLiquidityUsd
+			: config.minLiquidityUsd;
+	return passesBookAndClockGates(input, nowMs, config, requiredLiquidity);
+}
+
 /**
- * Pure: rank the universe and plan the live and paper slates. A held market
- * is judged by the hysteresis rule; free live slots go to the top-X markets
- * not held, in rank order; the paper slate takes the next Y outside the live
- * set.
+ * Pure v1 non-held candidate admission gate: rejects blocked minor sports
+ * (including Gamma soccer-tagged sub-leagues and multi-hyphen sport prefixes via
+ * `eventSlug`), empirically negative-EV `sport:marketType` pairs, unmeasured
+ * minor leagues, thin liquidity/volume, wide spreads (`> 4c` unrounded),
+ * late-game elapsed clock (`> 75m`), and extreme tails (`mid < 0.20` or `> 0.80`).
+ */
+export function isMarketAdmissibleForV1(
+	input: MarketRankInput,
+	nowMs: number,
+	config: MarketRankerConfig = MARKET_RANKER_CONFIG,
+): boolean {
+	const sets =
+		config === MARKET_RANKER_CONFIG
+			? DEFAULT_ADMISSION_SETS
+			: buildAdmissionSets(config);
+	return isAdmissibleWithSets(input, nowMs, config, sets);
+}
+
+/**
+ * Pure: rank eligible non-held v1 candidates alongside already-held markets
+ * and plan the live and paper slates. A held market always stays in `ranked`
+ * and is judged solely by hysteresis (never dropped or displaced by excluded
+ * non-held candidates); free live slots and paper slots accept only non-held
+ * markets that pass `isMarketAdmissibleForV1`.
  */
 export function rankMarkets(
 	request: MarketRankRequest,
 	config: MarketRankerConfig = MARKET_RANKER_CONFIG,
 ): MarketRankResult {
-	const liveSlots = Math.max(0, Math.floor(request.liveSlots));
-	const paperSlots = Math.max(0, Math.floor(request.paperSlots));
+	const liveSlots = finiteNonNegInt(request.liveSlots);
+	const paperSlots = finiteNonNegInt(request.paperSlots);
+	const sets =
+		config === MARKET_RANKER_CONFIG
+			? DEFAULT_ADMISSION_SETS
+			: buildAdmissionSets(config);
+
+	const heldById = new Map<string, number>();
+	for (const held of [...request.held].sort(
+		(a, b) =>
+			compareIds(a.conditionId, b.conditionId) ||
+			finiteNonNegInt(b.strikes) - finiteNonNegInt(a.strikes),
+	)) {
+		const safeStrikes = finiteNonNegInt(held.strikes);
+		const prev = heldById.get(held.conditionId);
+		if (prev === undefined || safeStrikes > prev) {
+			heldById.set(held.conditionId, safeStrikes);
+		}
+	}
+
 	// One input per condition: the first in a canonical order.
 	const canonical = [...request.markets]
 		.map((market) => ({ market, key: JSON.stringify(market) }))
@@ -290,7 +561,21 @@ export function rankMarkets(
 			unique.set(market.conditionId, market);
 		}
 	}
-	const scored = [...unique.values()].map((market) =>
+
+	// Preserve held markets unconditionally; filter non-held candidates by v1 gates
+	// before scoring so excluded markets never displace held markets in hysteresis.
+	const admissibleNonHeld = new Set<string>();
+	const pool: MarketRankInput[] = [];
+	for (const market of unique.values()) {
+		if (heldById.has(market.conditionId)) {
+			pool.push(market);
+		} else if (isAdmissibleWithSets(market, request.nowMs, config, sets)) {
+			admissibleNonHeld.add(market.conditionId);
+			pool.push(market);
+		}
+	}
+
+	const scored = pool.map((market) =>
 		scoreMarket(market, request.nowMs, config),
 	);
 	scored.sort(
@@ -302,14 +587,6 @@ export function rankMarkets(
 	}));
 	const rankOf = new Map(ranked.map((m) => [m.conditionId, m.rank]));
 
-	const heldById = new Map<string, number>();
-	for (const held of [...request.held].sort((a, b) =>
-		compareIds(a.conditionId, b.conditionId),
-	)) {
-		if (!heldById.has(held.conditionId)) {
-			heldById.set(held.conditionId, Math.max(0, Math.floor(held.strikes)));
-		}
-	}
 	const band = liveSlots + config.hysteresisRanks;
 	const keep: HeldMarketVerdict[] = [];
 	const release: HeldMarketVerdict[] = [];
@@ -329,13 +606,16 @@ export function rankMarkets(
 	release.sort(byRank);
 
 	const admit = ranked
-		.filter((m) => m.rank <= liveSlots && !heldById.has(m.conditionId))
+		.filter((m) => m.rank <= liveSlots && admissibleNonHeld.has(m.conditionId))
 		.map((m) => m.conditionId);
 	const free = Math.max(0, liveSlots - keep.length);
 	const live = [...keep.map((v) => v.conditionId), ...admit.slice(0, free)];
 	const liveSet = new Set(live);
 	const paper = ranked
-		.filter((m) => !liveSet.has(m.conditionId))
+		.filter(
+			(m) =>
+				!liveSet.has(m.conditionId) && admissibleNonHeld.has(m.conditionId),
+		)
 		.slice(0, paperSlots)
 		.map((m) => m.conditionId);
 	return {
