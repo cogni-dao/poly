@@ -1082,6 +1082,11 @@ describe("quote session", () => {
 				"blocked",
 				"blocked",
 			]);
+			expect(h.lines.find((row) => row.phase === "frame_cancel")).toMatchObject(
+				{
+					cancelled_orders: ["ord-1", "ord-2"],
+				},
+			);
 			expect(h.session.ownOrders()).toEqual([]);
 		});
 

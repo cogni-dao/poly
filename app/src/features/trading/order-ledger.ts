@@ -2715,7 +2715,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						updated.status === "canceled" &&
 						!updated.finalSet
 					) {
-						deps.logger.warn(
+						log.warn(
 							{
 								event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
 								client_order_id: params.client_order_id,

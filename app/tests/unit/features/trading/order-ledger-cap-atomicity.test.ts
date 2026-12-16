@@ -89,6 +89,7 @@ function recordingDb(reservedUsdc: string) {
 						},
 					}),
 					// A bare awaited insert (the decision row) records itself.
+					// biome-ignore lint/suspicious/noThenProperty: Drizzle insert().values() returns an intentionally thenable query builder.
 					then: (resolve: (value: unknown) => void) => {
 						log.push({ tx: id, stmt: "DECISION_INSERT" });
 						resolve(undefined);

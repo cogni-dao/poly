@@ -1506,10 +1506,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				correlationId: frameDecision.lineage.correlation_id,
 			};
 		}
+		const cancelledOrderIds = [...named];
 		const written =
 			frameDecision === null
 				? Promise.resolve(null)
-				: settledError(recordDecision(frameDecision, startMs, "frame"));
+				: settledError(
+						recordDecision(frameDecision, startMs, "frame", cancelledOrderIds),
+					);
 		const work = (async () => {
 			const [, writeFailure] = await Promise.all([cancelled, written]);
 			if (writeFailure === null || frameDecision === null) return;
@@ -2206,6 +2209,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		decision: QuoteDecision,
 		nowMs: number,
 		kind: "plan" | "frame" = "plan",
+		cancelledOrderIds?: readonly string[],
 	): Promise<void> {
 		// Frame ticks only cancel; they never place orders, so never stamp "placed".
 		const placedOrderCount = kind === "frame" ? 0 : decision.orders.length;
@@ -2213,7 +2217,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			decision: decisionRow(decision, nowMs, placedOrderCount),
 			input_snapshot: decision.inputSnapshot,
 		});
-		logDecision(decision, kind);
+		logDecision(decision, kind, cancelledOrderIds);
 	}
 
 	/**
@@ -2237,6 +2241,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function logDecision(
 		decision: QuoteDecision,
 		kind: "plan" | "frame" = "plan",
+		cancelledOrderIds?: readonly string[],
 	): void {
 		if (kind === "frame") {
 			log.info(
@@ -2245,9 +2250,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					phase: "frame_cancel",
 					reason: decision.reason,
 					detail: boundedDetail(decision.detail),
-					cancelled_orders: decision.cancellations.map(
-						(cancel) => cancel.orderId,
-					),
+					cancelled_orders:
+						cancelledOrderIds ??
+						decision.cancellations.map((cancel) => cancel.orderId),
 					...decision.lineage,
 				},
 				"frame cancel decision recorded",
