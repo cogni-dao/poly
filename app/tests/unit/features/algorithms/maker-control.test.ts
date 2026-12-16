@@ -2048,6 +2048,7 @@ describe("maker observation availability", () => {
 						? null
 						: new Date(observedAt.getTime() + 10_000).toISOString(),
 				availabilityReason: reason,
+				slate: null,
 			});
 		},
 	);
@@ -2090,7 +2091,82 @@ describe("maker observation availability", () => {
 			observedAt: observedAt.toISOString(),
 			freshUntil: null,
 			availabilityReason: null,
+			slate: null,
 		});
+	});
+
+	it("returns valid observation.slate and fails closed to null on malformed JSONB, missing, or revision_mismatch", async () => {
+		const { algorithmInventoryHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const validSlate = {
+			changedAt: "2026-12-15T09:00:00.000Z",
+			counts: { candidates: 12, eligible: 4, prepared: 2, active: 1 },
+			items: [
+				{
+					conditionId: "0xabc",
+					eventSlug: "nba-lal-bos-2026-12-15",
+					title: "NBA LAL BOS · moneyline",
+					sport: "nba",
+					marketType: "moneyline",
+					stage: "quoting",
+					startsAt: "2026-12-15T09:10:00.000Z",
+					rank: 1,
+					score: 3.5,
+					liquidityUsd: 4200,
+					spreadCents: 2,
+				},
+			],
+		};
+		const observedAt = new Date();
+		const runWithRow = async (overrides: Record<string, unknown>) =>
+			algorithmInventoryHandler(
+				{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
+				"candidate-a",
+			)(
+				{
+					execute: vi
+						.fn()
+						.mockResolvedValueOnce([
+							{
+								environment: "candidate-a",
+								algorithm_id: "poly.market-maker.two-sided",
+								desired_enabled: 1,
+								revision: 4,
+								config: VALID_POLICY,
+								risk_start: new Date(0),
+								observed_revision: 4,
+								leader_epoch: 7,
+								build_sha: "sha",
+								stop_status: "ENABLED",
+								observed_at: observedAt,
+								slate: validSlate,
+								...overrides,
+							},
+						])
+						.mockResolvedValueOnce([]),
+				} as never,
+				{},
+				"acct",
+			);
+
+		const ok = await runWithRow({});
+		expect(ok.algorithms[0]?.observation?.slate).toEqual(validSlate);
+
+		const malformed = await runWithRow({ slate: { bad: true } });
+		expect(malformed.algorithms[0]?.observation?.slate).toBeNull();
+
+		const revMismatch = await runWithRow({ observed_revision: 3 });
+		expect(revMismatch.algorithms[0]?.observation?.availabilityReason).toBe(
+			"revision_mismatch",
+		);
+		expect(revMismatch.algorithms[0]?.observation?.slate).toBeNull();
+
+		const stale = await runWithRow({
+			observed_at: new Date(Date.now() - 12_000),
+		});
+		expect(stale.algorithms[0]?.observation?.availabilityReason).toBe("stale");
+		expect(stale.algorithms[0]?.observation?.slate).toEqual(validSlate);
 	});
 });
 
@@ -2417,6 +2493,205 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 			await vi.advanceTimersByTimeAsync(5_500);
 			// Second read took 2_600ms (> 2_500ms) so it was discarded and the 5_000ms fence expired.
 			expect(runtime.capture("acct")).toBeNull();
+			await runtime.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("persists observation.slate write-on-change only and tracks live revision bumps", async () => {
+		vi.useFakeTimers();
+		try {
+			const { createMakerControlStore, startMakerControlRuntime } =
+				await import("@/features/algorithms/market-maker/runtime");
+
+			const execute = vi
+				.fn()
+				.mockResolvedValueOnce([{ updated: 1 }])
+				.mockResolvedValueOnce([]);
+			const store = createMakerControlStore({ execute } as never);
+			await expect(
+				store.setObservationSlate(
+					{
+						billingAccountId: "acct",
+						environment: "local",
+						algorithmId: "poly.market-maker.two-sided",
+					},
+					{
+						observedRevision: 4,
+						slateDigest: "digest-1",
+						slate: { changedAt: "2026-12-15T00:00:00.000Z" },
+					},
+				),
+			).resolves.toBe(true);
+			await expect(
+				store.setObservationSlate(
+					{
+						billingAccountId: "acct",
+						environment: "local",
+						algorithmId: "poly.market-maker.two-sided",
+					},
+					{
+						observedRevision: 4,
+						slateDigest: "digest-1",
+						slate: { changedAt: "2026-12-15T00:00:00.000Z" },
+					},
+				),
+			).resolves.toBe(false);
+
+			let currentRevision = 1;
+			const slateWrites: Array<{
+				observedRevision: number;
+				slateDigest: string;
+			}> = [];
+			const emit = vi.fn();
+			const runtime = startMakerControlRuntime({
+				environment: "local",
+				leaderEpoch: 1,
+				buildSha: "sha-slate",
+				current: () => true,
+				emit,
+				store: {
+					listMakerControls: async () => [
+						{
+							billingAccountId: "acct",
+							environment: "local",
+							algorithmId: "poly.market-maker.two-sided",
+							desiredEnabled: false,
+							revision: currentRevision,
+							config: VALID_POLICY,
+							riskStart: new Date(0),
+							updatedAt: new Date(),
+						},
+					],
+					setObservation: vi.fn(async () => {}),
+					setObservationSlate: vi.fn(async (_key, val) => {
+						slateWrites.push({
+							observedRevision: val.observedRevision,
+							slateDigest: val.slateDigest,
+						});
+						return true;
+					}),
+				},
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+
+			const snapshot = {
+				changedAt: "2026-12-15T00:00:00.000Z",
+				counts: { candidates: 1, eligible: 1, prepared: 1, active: 0 },
+				items: [],
+				digest: "digest-a",
+			};
+			runtime.reportSlate("acct", "poly.market-maker.two-sided", snapshot);
+			await vi.advanceTimersByTimeAsync(1_200);
+			expect(slateWrites).toEqual([
+				{ observedRevision: 1, slateDigest: "digest-a" },
+			]);
+
+			// Reporting the identical digest again emits zero extra DB writes.
+			runtime.reportSlate("acct", "poly.market-maker.two-sided", {
+				...snapshot,
+				changedAt: "2026-12-15T00:01:00.000Z",
+			});
+			await vi.advanceTimersByTimeAsync(100);
+			expect(slateWrites).toHaveLength(1);
+
+			// Bumping revision without rebooting observer uses the live revision.
+			currentRevision = 2;
+			await vi.advanceTimersByTimeAsync(1_200);
+			runtime.reportSlate("acct", "poly.market-maker.two-sided", {
+				...snapshot,
+				digest: "digest-b",
+			});
+			await vi.advanceTimersByTimeAsync(100);
+			expect(slateWrites).toContainEqual({
+				observedRevision: 2,
+				slateDigest: "digest-b",
+			});
+			expect(
+				emit.mock.calls.some(
+					([fields]) =>
+						fields.phase === "slate_persisted" && fields.written === 1,
+				),
+			).toBe(true);
+			await runtime.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not tight-loop when setObservationSlate rejects, and retries on next trigger", async () => {
+		vi.useFakeTimers();
+		try {
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const emit = vi.fn();
+			const setObservationSlate = vi
+				.fn()
+				.mockRejectedValue(new Error("transient_db_error"));
+			const runtime = startMakerControlRuntime({
+				environment: "local",
+				leaderEpoch: 1,
+				buildSha: "sha-slate-retry",
+				current: () => true,
+				emit,
+				store: {
+					listMakerControls: async () => [
+						{
+							billingAccountId: "acct",
+							environment: "local",
+							algorithmId: "poly.market-maker.two-sided",
+							desiredEnabled: false,
+							revision: 1,
+							config: VALID_POLICY,
+							riskStart: new Date(0),
+							updatedAt: new Date(),
+						},
+					],
+					setObservation: vi.fn(async () => {}),
+					setObservationSlate,
+				},
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+
+			const snapshot = {
+				changedAt: "2026-12-15T00:00:00.000Z",
+				counts: { candidates: 1, eligible: 1, prepared: 1, active: 0 },
+				items: [],
+				digest: "digest-fail",
+			};
+			runtime.reportSlate("acct", "poly.market-maker.two-sided", snapshot);
+			await vi.advanceTimersByTimeAsync(500);
+			// Only the two initial observe() transitions (STOPPING -> STOPPED) attempted a flush;
+			// failures must not re-enter flushSlate in a tight microtask loop.
+			const callsAfterRejects = setObservationSlate.mock.calls.length;
+			expect(callsAfterRejects).toBeLessThanOrEqual(2);
+			expect(emit).toHaveBeenCalledWith(
+				expect.objectContaining({
+					phase: "slate_persist_failed",
+					revision: 1,
+				}),
+				"maker slate persistence failed",
+			);
+
+			// Next scan trigger retries cleanly and succeeds once.
+			setObservationSlate.mockResolvedValueOnce(true);
+			runtime.reportSlate("acct", "poly.market-maker.two-sided", snapshot);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(setObservationSlate).toHaveBeenCalledTimes(callsAfterRejects + 1);
 			await runtime.stop();
 		} finally {
 			vi.useRealTimers();

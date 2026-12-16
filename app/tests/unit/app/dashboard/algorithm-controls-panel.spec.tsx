@@ -258,6 +258,8 @@ describe("AlgorithmControlsPanel", () => {
 		expect(screen.getByText(/Global policy/i)).toBeInTheDocument();
 		expect(screen.getByText("$20.00")).toBeInTheDocument();
 		expect(screen.queryByText(/position-gap/i)).not.toBeInTheDocument();
+		expect(screen.queryByText(/rev 4/i)).not.toBeInTheDocument();
+		expect(screen.queryByText(/Ranked \(8L\/0P\)/i)).not.toBeInTheDocument();
 
 		fireEvent.click(screen.getByRole("button", { name: "Config" }));
 		expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();

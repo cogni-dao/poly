@@ -19,11 +19,9 @@
  *   - MISSING_MODEL_IS_NOT_EMPTY: when the current-position read model is
  *     unavailable, the Live count and empty state render as unavailable rather
  *     than claiming there are zero open positions.
- *   - OUR_MARKETS_CLOSED_FROM_POSITIONS (task.1791071090): Closed tab under
- *     Our markets renders PositionsTable variant="history" without copy delta histograms.
- *     (every finished market of the interval, keyset-paged, sorted by |gap|). The 30-position
- *     preview of the snapshot decides nothing there. The Live view is unchanged and has no gap.
- *     The Positions tab has no per-position |Δ| histogram of its own: a per-position gap was client math on stale marks.
+ *   - OUR_MARKETS_STANDARDIZED_TABLE (task.1791071102): All/Active/Upcoming/Closed
+ *     under Our markets render the standardized MarketsTable (Positions tab still
+ *     renders PositionsTable for token-level Close / Redeem actions).
  *   - SHARED_ACCOUNT_READ: the owner dashboard and approved account-read tools
  *     receive this same snapshot through `portfolioSnapshotAccountReadHandler`.
  * Side-effects: IO (React Query), clipboard (user-triggered).
@@ -34,10 +32,12 @@
 "use client";
 
 import type {
+  PolyAlgorithmSlate,
   PolyWalletOverviewInterval,
   WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { MARKET_MAKER_ALGORITHM_ID } from "@cogni/poly-node-contracts";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type ReactElement,
   useCallback,
@@ -49,6 +49,10 @@ import {
   MarketsTable,
   type StatusFilter,
 } from "@/app/(app)/_components/markets-table";
+import {
+  mergeMarketsWithSlate,
+  type OurMarketsStageFilter,
+} from "@/app/(app)/_components/markets-table/mergeSlate";
 import { PositionsTable } from "@/app/(app)/_components/positions-table";
 import {
   Card,
@@ -62,6 +66,10 @@ import {
   TimeWindowHeader,
   type WalletPosition,
 } from "@/features/wallet-analysis";
+import {
+  accountAlgorithmsQueryKey,
+  fetchAccountAlgorithms,
+} from "../_api/fetchAccountAlgorithms";
 import {
   postClosePosition,
   postRedeemPosition,
@@ -83,7 +91,11 @@ const CLOSED_POSITION_UNAVAILABLE_CODES = new Set([
   "history_unavailable",
 ]);
 
-export function ExecutionActivityCard(): ReactElement {
+export function ExecutionActivityCard({
+  principalId,
+}: {
+  principalId?: string;
+} = {}): ReactElement {
   const queryClient = useQueryClient();
   const [view, setView] = useState<ExecutionView>("markets");
   const [positionActionError, setPositionActionError] = useState<string | null>(
@@ -156,6 +168,18 @@ export function ExecutionActivityCard(): ReactElement {
   );
 
   const dashboard = useWalletDashboard();
+  const algorithmsInventory = useQuery({
+    queryKey: accountAlgorithmsQueryKey(principalId ?? "anonymous"),
+    queryFn: fetchAccountAlgorithms,
+    enabled: Boolean(principalId),
+    staleTime: 2_500,
+  });
+  const algorithmList = Array.isArray(algorithmsInventory.data?.algorithms)
+    ? algorithmsInventory.data.algorithms
+    : [];
+  const makerSlate =
+    algorithmList.find((item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID)
+      ?.observation?.slate ?? null;
   const executionData = dashboard.data?.execution;
   const isPaperAccount = dashboard.data?.overview?.account_kind === "paper";
   const actionsAllowed = dashboard.data?.facts.positions.actionsAllowed === true;
@@ -287,17 +311,12 @@ export function ExecutionActivityCard(): ReactElement {
         ) : (
           <MarketGroupsPanel
             groups={executionData?.market_groups ?? []}
-            closedPositions={closedPositions}
-            closedPositionCount={executionData?.closed_position_count}
+            slate={makerSlate}
             warnings={executionData?.warnings ?? []}
             isLoading={isExecutionLoading}
             isError={isExecutionError}
             interval={dashboard.interval}
             onIntervalChange={dashboard.setInterval}
-            onPositionAction={actionsAllowed ? handlePositionAction : undefined}
-            actionsAllowed={actionsAllowed}
-            pendingActionPositionId={pendingActionPositionId}
-            showCopyOrigin={hasCopyOrigins}
           />
         )}
       </CardContent>
@@ -307,34 +326,31 @@ export function ExecutionActivityCard(): ReactElement {
 
 function MarketGroupsPanel({
   groups,
-  closedPositions,
-  closedPositionCount,
+  slate,
   warnings,
   isLoading,
   isError,
   interval,
   onIntervalChange,
-  onPositionAction,
-  actionsAllowed,
-  pendingActionPositionId,
-  showCopyOrigin,
 }: {
   groups: readonly WalletExecutionMarketGroup[];
-  closedPositions: readonly WalletPosition[];
-  closedPositionCount?: number | null | undefined;
+  slate: PolyAlgorithmSlate | null;
   warnings: readonly { code: string; message: string }[];
   isLoading: boolean;
   isError: boolean;
   interval: PolyWalletOverviewInterval;
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
-  onPositionAction?:
-    | ((position: WalletPosition, action: "close" | "redeem") => void)
-    | undefined;
-  actionsAllowed: boolean;
-  pendingActionPositionId: string | null;
-  showCopyOrigin: boolean;
 }): ReactElement {
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("live");
+  const [statusFilter, setStatusFilter] = useState<OurMarketsStageFilter>("all");
+  const { allRows, activeRows, upcomingRows, closedRows } = useMemo(
+    () => ({
+      allRows: mergeMarketsWithSlate(groups, slate, "all"),
+      activeRows: mergeMarketsWithSlate(groups, slate, "active"),
+      upcomingRows: mergeMarketsWithSlate(groups, slate, "upcoming"),
+      closedRows: groups.filter((group) => group.status === "closed"),
+    }),
+    [groups, slate]
+  );
 
   if (isError) {
     return (
@@ -347,60 +363,96 @@ function MarketGroupsPanel({
   const exposureUnavailable = warnings.some(
     (warning) => warning.code === "market_exposure_unavailable"
   );
-  const closedInventoryUnavailable = warnings.some((warning) =>
-    CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code)
-  );
-  const liveCount = groups.filter((group) => group.status === "live").length;
+  const closedInventoryUnavailable =
+    exposureUnavailable ||
+    warnings.some((warning) => CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code));
+  const displayedRows =
+    statusFilter === "active"
+      ? activeRows
+      : statusFilter === "upcoming"
+        ? upcomingRows
+        : allRows;
+
   return (
     <div className="space-y-3 px-5 pb-4">
       <div className="space-y-2">
-        <ToggleGroup
-          type="single"
-          size="sm"
-          variant="outline"
-          value={statusFilter}
-          onValueChange={(value) => {
-            if (value === "live" || value === "closed") setStatusFilter(value);
-          }}
-          aria-label="Filter markets by status"
-        >
-          <ToggleGroupItem value="live" className="gap-1.5">
-            <span className="text-xs">Live</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <ToggleGroup
+            type="single"
+            size="sm"
+            variant="outline"
+            value={statusFilter}
+            onValueChange={(value) => {
+              if (
+                value === "all" ||
+                value === "active" ||
+                value === "upcoming" ||
+                value === "closed"
+              ) {
+                setStatusFilter(value);
+              }
+            }}
+            aria-label="Filter markets by status"
+          >
+            <ToggleGroupItem value="all" className="gap-1.5">
+              <span className="text-xs">All</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({exposureUnavailable && allRows.length === 0 ? "—" : allRows.length})
+              </span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="active" className="gap-1.5">
+              <span className="text-xs">Active</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({exposureUnavailable && activeRows.length === 0 ? "—" : activeRows.length})
+              </span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="upcoming" className="gap-1.5">
+              <span className="text-xs">Upcoming</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({upcomingRows.length})
+              </span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="closed" className="gap-1.5">
+              <span className="text-xs">Closed</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({closedInventoryUnavailable && closedRows.length === 0
+                  ? "—"
+                  : closedRows.length})
+              </span>
+            </ToggleGroupItem>
+          </ToggleGroup>
+          {slate ? (
             <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              ({exposureUnavailable ? "—" : liveCount})
+              {slate.counts.active} quoting · {slate.counts.prepared} prepared ·{" "}
+              {slate.counts.eligible} eligible
             </span>
-          </ToggleGroupItem>
-          <ToggleGroupItem value="closed" className="gap-1.5">
-            <span className="text-xs">Closed</span>
-            <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              ({closedInventoryUnavailable
-                ? "—"
-                : (closedPositionCount ?? closedPositions.length)})
-            </span>
-          </ToggleGroupItem>
-        </ToggleGroup>
+          ) : null}
+        </div>
         {statusFilter === "closed" ? (
           <>
             <TimeWindowHeader
               interval={interval}
               onIntervalChange={onIntervalChange}
             />
-            <PositionsTable
-              positions={closedPositions}
-              isLoading={isLoading}
-              variant="history"
-              onPositionAction={onPositionAction}
-              allowedActions={actionsAllowed ? ["redeem"] : []}
-              pendingActionPositionId={pendingActionPositionId}
-              showCopyOrigin={showCopyOrigin}
-              emptyMessage={
-                closedInventoryUnavailable
-                  ? "Closed market history unavailable."
-                  : "No closed markets in this window."
-              }
-            />
+            {closedInventoryUnavailable && closedRows.length === 0 ? (
+              <p
+                className="py-6 text-center text-muted-foreground text-sm"
+                role="status"
+              >
+                Closed market history unavailable.
+              </p>
+            ) : (
+              <MarketsTable
+                groups={closedRows}
+                statusFilter="closed"
+                isLoading={isLoading}
+                showCopyColumns={false}
+                showSlateColumns
+                emptyMessage="No closed markets in this window."
+              />
+            )}
           </>
-        ) : exposureUnavailable ? (
+        ) : exposureUnavailable && displayedRows.length === 0 ? (
           <p
             className="py-6 text-center text-muted-foreground text-sm"
             role="status"
@@ -408,11 +460,19 @@ function MarketGroupsPanel({
             Live markets temporarily unavailable.
           </p>
         ) : (
-          <MarketsTable
-            groups={groups}
-            isLoading={isLoading}
-            showCopyColumns={false}
-          />
+          <div className="space-y-2">
+            {exposureUnavailable ? (
+              <p className="text-destructive text-xs" role="status">
+                Live position metrics temporarily unavailable — showing scanner slate.
+              </p>
+            ) : null}
+            <MarketsTable
+              groups={displayedRows}
+              isLoading={isLoading}
+              showCopyColumns={false}
+              showSlateColumns
+            />
+          </div>
         )}
       </div>
     </div>

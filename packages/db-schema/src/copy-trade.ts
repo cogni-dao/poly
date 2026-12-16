@@ -843,6 +843,8 @@ export const polyAlgorithmObservations = pgTable(
 		buildSha: text("build_sha").notNull(),
 		stopStatus: text("stop_status").notNull(),
 		observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+		slate: jsonb("slate").$type<Record<string, unknown>>(),
+		slateDigest: text("slate_digest"),
 	},
 	(t) => [
 		primaryKey({ columns: [t.billingAccountId, t.environment, t.algorithmId] }),

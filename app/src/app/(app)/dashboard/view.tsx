@@ -274,7 +274,7 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
       <AlgorithmControlsPanel principalId={principalId} />
       <WalletDashboardProvider>
         <TradingWalletCard />
-        <ExecutionActivityCard />
+        <ExecutionActivityCard principalId={principalId} />
         <OperatorWalletChartsRow />
       </WalletDashboardProvider>
       <MakerActivityCard />

@@ -40,6 +40,7 @@ import { cn } from "@/shared/util/cn";
 import {
 	type AccountAlgorithm,
 	AlgorithmControlError,
+	accountAlgorithmsQueryKey,
 	applyAlgorithmAction,
 	fetchAccountAlgorithms,
 } from "../_api/fetchAccountAlgorithms";
@@ -73,25 +74,21 @@ type MarketSelectorKind = MarketMakerControlPolicy["market"]["kind"];
 const MARKET_SELECTOR_OPTIONS: ReadonlyArray<{
 	value: MarketSelectorKind;
 	label: string;
-	shortLabel: string;
 }> = [
-	{ value: "ranked_universe", label: "Ranked live", shortLabel: "Ranked" },
+	{ value: "ranked_universe", label: "Ranked live" },
 	{
 		value: "live_soccer_then_nba",
 		label: "Soccer → NBA",
-		shortLabel: "Soccer → NBA",
 	},
 	{
 		value: "live_nba_moneyline_and_total",
 		label: "NBA ML + Total",
-		shortLabel: "NBA ML + Total",
 	},
 	{
 		value: "first_live_nba_moneyline",
 		label: "NBA ML",
-		shortLabel: "NBA ML",
 	},
-	{ value: "condition", label: "Single market", shortLabel: "Condition" },
+	{ value: "condition", label: "Single market" },
 ];
 
 type LifecycleTone = "live" | "transition" | "stopped" | "warning" | "muted";
@@ -252,19 +249,6 @@ function toneClasses(tone: LifecycleTone): string {
 	}
 }
 
-function marketSummary(policy: MarketMakerControlPolicy | null): string {
-	if (!policy) return "Not configured";
-	const m = policy.market;
-	const marketLabel =
-		m.kind === "ranked_universe"
-			? `Ranked (${m.liveSlots}L/${m.paperSlots}P)`
-			: m.kind === "condition"
-				? m.conditionId.slice(0, 10)
-				: (MARKET_SELECTOR_OPTIONS.find((o) => o.value === m.kind)
-						?.shortLabel ?? m.kind);
-	return `${marketLabel} · ${policy.maxMarkets} mkt · ${policy.config.sizeShares} sh @ ${policy.config.pairSum} · $${policy.config.marketCapUsd}/mkt · $${policy.risk.lossBudgetUsd} loss cap`;
-}
-
 export function AlgorithmControlsPanel({
 	principalId,
 }: {
@@ -276,17 +260,15 @@ export function AlgorithmControlsPanel({
 		null,
 	);
 	const [nowMs, setNowMs] = useState<number | null>(null);
-	const [mounted, setMounted] = useState(false);
 
 	useEffect(() => {
-		setMounted(true);
 		setNowMs(Date.now());
 	}, []);
 
 	const inventory = useQuery({
-		queryKey: ["account-algorithms", "owner", principalId],
+		queryKey: accountAlgorithmsQueryKey(principalId),
 		queryFn: fetchAccountAlgorithms,
-		staleTime: 4_000,
+		staleTime: 2_500,
 		refetchInterval: (query) => {
 			const maker = query.state.data?.algorithms.find(
 				(item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID,
@@ -295,10 +277,10 @@ export function AlgorithmControlsPanel({
 			const pollingWindow =
 				transitionUntilMs !== null && Date.now() < transitionUntilMs;
 			if (derived.transitioning || pollingWindow) return 2_000;
-			// Match polling to the 5s runtime heartbeat while desiredEnabled so ENABLED
-			// does not flip to UNCONFIRMED inside the 10s backend freshUntil TTL.
+			// Poll at 3s (< half of the 10s backend freshUntil TTL) so 5s runtime
+			// heartbeats + DB/network jitter never blink ENABLED -> UNCONFIRMED.
 			return maker?.desiredEnabled && maker.observation?.freshUntil
-				? 5_000
+				? 3_000
 				: 30_000;
 		},
 	});
@@ -329,14 +311,16 @@ export function AlgorithmControlsPanel({
 	const freshUntilMs = maker?.observation?.freshUntil
 		? Date.parse(maker.observation.freshUntil)
 		: Number.NaN;
+	const isFetchingInventory = inventory.isFetching;
 	useEffect(() => {
+		if (isFetchingInventory) return;
 		setNowMs(Date.now());
 		if (!Number.isFinite(freshUntilMs)) return;
 		const remaining = freshUntilMs - Date.now();
 		if (remaining <= 0) return;
-		const timer = setTimeout(() => setNowMs(Date.now()), remaining + 50);
+		const timer = setTimeout(() => setNowMs(Date.now()), remaining + 250);
 		return () => clearTimeout(timer);
-	}, [freshUntilMs]);
+	}, [freshUntilMs, isFetchingInventory]);
 
 	const mutation = useMutation({
 		mutationFn: applyAlgorithmAction,
@@ -345,13 +329,13 @@ export function AlgorithmControlsPanel({
 				setTransitionUntilMs(Date.now() + 60_000);
 			}
 			void queryClient.invalidateQueries({
-				queryKey: ["account-algorithms", "owner", principalId],
+				queryKey: accountAlgorithmsQueryKey(principalId),
 			});
 		},
 		onError: (err) => {
 			if (err instanceof AlgorithmControlError && err.status === 409) {
 				void queryClient.invalidateQueries({
-					queryKey: ["account-algorithms", "owner", principalId],
+					queryKey: accountAlgorithmsQueryKey(principalId),
 				});
 			}
 		},
@@ -447,7 +431,6 @@ export function AlgorithmControlsPanel({
 									billingAccountId={inventory.data?.billing_account_id ?? null}
 									item={maker}
 									state={makerState}
-									mounted={mounted}
 									mutating={mutation.isPending}
 									mutationError={
 										mutation.isError
@@ -528,7 +511,6 @@ function MakerControlCard({
 	billingAccountId,
 	item,
 	state,
-	mounted,
 	mutating,
 	mutationError,
 	onToggle,
@@ -537,7 +519,6 @@ function MakerControlCard({
 	billingAccountId: string | null;
 	item: AccountAlgorithm | undefined;
 	state: DerivedAlgorithmState;
-	mounted: boolean;
 	mutating: boolean;
 	mutationError: string | null;
 	onToggle: () => void;
@@ -553,9 +534,6 @@ function MakerControlCard({
 
 	const [showConfig, setShowConfig] = useState(() => !item);
 	const isOn = item?.desiredEnabled === true;
-	const buildSha = item?.observation?.buildSha
-		? item.observation.buildSha.slice(0, 8)
-		: "—";
 	const toggleDisabled =
 		mutating ||
 		!billingAccountId ||
@@ -567,7 +545,7 @@ function MakerControlCard({
 	return (
 		<div className="flex flex-col gap-3 rounded-md border bg-background/40 p-4">
 			<div className="flex flex-wrap items-start justify-between gap-3">
-				<div className="min-w-0 space-y-1">
+				<div className="min-w-0">
 					<div className="flex flex-wrap items-center gap-2">
 						<h3 className="font-semibold text-base leading-none">
 							Market maker
@@ -587,27 +565,7 @@ function MakerControlCard({
 							/>
 							{state.badgeLabel}
 						</span>
-						<span className="font-mono text-muted-foreground text-xs">
-							rev {item?.revision ?? 0} · {buildSha}
-						</span>
-						{item?.observation?.observedAt ? (
-							<span
-								className="font-mono text-muted-foreground text-xs"
-								suppressHydrationWarning
-							>
-								·{" "}
-								{mounted
-									? new Date(item.observation.observedAt).toLocaleTimeString(
-											undefined,
-											{ hour: "numeric", minute: "2-digit" },
-										)
-									: `${new Date(item.observation.observedAt).toISOString().slice(11, 16)}Z`}
-							</span>
-						) : null}
 					</div>
-					<p className="text-muted-foreground text-xs">
-						{marketSummary(parsedConfig)}
-					</p>
 				</div>
 
 				<div className="flex flex-wrap items-center gap-2.5">

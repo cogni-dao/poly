@@ -150,7 +150,23 @@ vi.mock("@/app/(app)/_components/markets-table", () => ({
   ClosedMarkets: ({ interval }: { interval: string }) => (
     <div>closed markets {interval}</div>
   ),
-  MarketsTable: () => <div>markets table</div>,
+  MarketsTable: ({
+    groups,
+    statusFilter,
+    emptyMessage,
+  }: {
+    groups?: unknown[];
+    statusFilter?: string;
+    emptyMessage?: string;
+  }) => (
+    <div>
+      {statusFilter === "closed"
+        ? (groups?.length ?? 0) === 0
+          ? (emptyMessage ?? "No closed markets in this window.")
+          : "closed markets table"
+        : "markets table"}
+    </div>
+  ),
 }));
 
 vi.mock("@/app/(app)/_components/positions-table", () => ({
@@ -684,6 +700,11 @@ describe("dashboard missing read-model states", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/not a zero-exposure/i)).not.toBeInTheDocument();
     expect(screen.queryByText("markets table")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Closed/ }));
+    expect(
+      screen.getByText("Closed market history unavailable.")
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Positions" }));
     fireEvent.click(screen.getByRole("button", { name: /Closed/ }));
     expect(screen.getByText("position rows")).toBeInTheDocument();
   });

@@ -21,7 +21,10 @@ import { NextRequest } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { GET as getAlgorithms } from "@/app/api/v1/poly/account/algorithms/route";
 import { getServerSessionUser } from "@/lib/auth/server";
-import type { AccountAlgorithms } from "./_api/fetchAccountAlgorithms";
+import {
+	type AccountAlgorithms,
+	accountAlgorithmsQueryKey,
+} from "./_api/fetchAccountAlgorithms";
 import { DashboardView } from "./view";
 
 export default async function DashboardPage() {
@@ -39,10 +42,7 @@ export default async function DashboardPage() {
 			);
 			if (response.ok) {
 				const inventory = (await response.json()) as AccountAlgorithms;
-				queryClient.setQueryData(
-					["account-algorithms", "owner", user.id],
-					inventory,
-				);
+				queryClient.setQueryData(accountAlgorithmsQueryKey(user.id), inventory);
 			}
 		}
 	} catch {

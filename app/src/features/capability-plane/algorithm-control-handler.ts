@@ -3,6 +3,7 @@
 
 import {
 	MarketMakerControlPolicySchema,
+	PolyAlgorithmSlateSchema,
 	type polyAccountReadAlgorithmsOperation,
 	type polyAccountWriteAlgorithmsOperation,
 } from "@cogni/poly-node-contracts";
@@ -56,7 +57,7 @@ export const algorithmInventoryHandler =
 	): AccountReadHandler<unknown, ReadOutput> =>
 	async (tx, _input, accountId) => {
 		const rows = await tx.execute(
-			sql`select c.*, o.observed_revision, o.leader_epoch, o.build_sha, o.stop_status, o.observed_at from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} order by c.algorithm_id limit 101`,
+			sql`select c.*, o.observed_revision, o.leader_epoch, o.build_sha, o.stop_status, o.observed_at, o.slate from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} order by c.algorithm_id limit 101`,
 		);
 		const rawRows = rows as unknown as Array<{
 			environment: string;
@@ -70,6 +71,7 @@ export const algorithmInventoryHandler =
 			build_sha: string | null;
 			stop_status: string | null;
 			observed_at: string | Date | null;
+			slate?: unknown;
 		}>;
 		const truncated = rawRows.length > 100;
 		const algorithms: ReadOutput["algorithms"] = rawRows
@@ -111,6 +113,13 @@ export const algorithmInventoryHandler =
 														row.stop_status === "STOPPING"))
 										? "unconfirmed"
 										: null;
+				const parsedSlate =
+					reason !== "missing" &&
+					reason !== "revision_mismatch" &&
+					row.slate !== null &&
+					row.slate !== undefined
+						? PolyAlgorithmSlateSchema.safeParse(row.slate)
+						: null;
 				return {
 					assignmentId: `market-maker:${row.environment}`,
 					algorithmId: row.algorithm_id,
@@ -141,6 +150,7 @@ export const algorithmInventoryHandler =
 								? new Date(time + 10_000).toISOString()
 								: null,
 						availabilityReason: reason,
+						slate: parsedSlate?.success ? parsedSlate.data : null,
 					},
 					stopObservedAt: Number.isFinite(time)
 						? new Date(time).toISOString()

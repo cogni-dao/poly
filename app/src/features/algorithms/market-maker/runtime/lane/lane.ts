@@ -90,6 +90,11 @@ import {
 	type MarketMakerRiskStopReason,
 	marketMakerRiskStop,
 } from "./risk";
+import {
+	buildMarketMakerSlateSnapshot,
+	type MarketMakerSlateRankMeta,
+	type MarketMakerSlateSnapshot,
+} from "./slate";
 
 /**
  * Which markets a lane quotes: one fixed condition, live NBA moneylines in
@@ -209,6 +214,7 @@ export interface MarketMakerLaneDeps {
 	}>;
 	/** Stamped on the rank line (the ranker's bytes are in the planner digest). */
 	readonly plannerDigest?: string;
+	readonly onSlate?: (snapshot: MarketMakerSlateSnapshot) => void;
 	readonly now?: () => number;
 	/** Retry cadence while no market is selectable, and the re-rank cadence. Default 60 s. */
 	readonly selectEveryMs?: number;
@@ -858,6 +864,56 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
 	/** Running sessions by condition id; insertion order is admission order. */
 	const sessions = new Map<string, SlateSession>();
+	const activeMarketsById = new Map<string, MarketMakerGameMarket>();
+	const activeStartMsById = new Map<string, number>();
+	let latestScan: {
+		candidatesCount: number;
+		rankedIds: readonly string[];
+		marketsById: ReadonlyMap<string, MarketMakerGameMarket>;
+		rankedMeta?: ReadonlyMap<string, MarketMakerSlateRankMeta>;
+	} | null = null;
+	const emitSlateSnapshot = (scanNowMs?: number) => {
+		if (!deps.onSlate || !live() || !latestScan) return;
+		const mergedMarkets = new Map<string, MarketMakerGameMarket>(
+			latestScan.marketsById,
+		);
+		for (const [id, market] of activeMarketsById) {
+			if (!mergedMarkets.has(id)) mergedMarkets.set(id, market);
+		}
+		const activeBookSpreadsById = new Map<string, number>();
+		for (const [id, session] of sessions) {
+			const book = session.facts.current()?.tokens[0]?.book;
+			if (
+				book?.bestBid !== null &&
+				book?.bestBid !== undefined &&
+				book.bestAsk !== null &&
+				book.bestAsk !== undefined &&
+				Number.isFinite(book.bestBid) &&
+				Number.isFinite(book.bestAsk)
+			) {
+				activeBookSpreadsById.set(id, (book.bestAsk - book.bestBid) * 100);
+			}
+		}
+		try {
+			deps.onSlate(
+				buildMarketMakerSlateSnapshot({
+					nowMs: scanNowMs ?? now(),
+					candidatesCount: latestScan.candidatesCount,
+					rankedIds: latestScan.rankedIds,
+					marketsById: mergedMarkets,
+					...(latestScan.rankedMeta
+						? { rankedMeta: latestScan.rankedMeta }
+						: {}),
+					preparedIds: new Set(prepared.keys()),
+					activeIds: new Set(sessions.keys()),
+					activeStartMsById,
+					activeBookSpreadsById,
+				}),
+			);
+		} catch {
+			// Slate reporting never disrupts the quoting loop.
+		}
+	};
 	/** Stops of finished sessions still cancelling; `stop()` waits for them. */
 	const finishing = new Set<Promise<void>>();
 	/** Conditions whose game this lane already quoted to the final. */
@@ -1098,7 +1154,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			case "delayed_start_grace":
 				return;
 			case "ready_to_enter":
-				admitEntryOpportunity(conditionId, candidate, read.observedAtMs);
+				admitEntryOpportunity(
+					conditionId,
+					candidate,
+					read.observedAtMs,
+					read.market,
+				);
 				return;
 		}
 	}
@@ -1107,6 +1168,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		conditionId: string,
 		candidate: NonNullable<ReturnType<typeof prepared.get>>,
 		observedAtMs: number,
+		activeGame: MarketMakerGameMarket | null | undefined,
 	) {
 		candidate.ready = false;
 		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
@@ -1241,7 +1303,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				candidate.facts,
 				initialBatch,
 			);
+			if (activeGame) activeMarketsById.set(conditionId, activeGame);
+			activeStartMsById.set(conditionId, candidate.startMs);
 			sessions.set(conditionId, { job, facts: candidate.facts, overChecks: 0 });
+			emitSlateSnapshot(now());
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1421,13 +1486,25 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			...m,
 			startedAtMs: time,
 		}));
-		const qualityOrder = rankMarkets({
+		const rankedUniverseMeta = new Map<string, MarketMakerSlateRankMeta>();
+		const rankedResult = rankMarkets({
 			markets: inputs,
 			nowMs: time,
 			liveSlots: deps.lane.config.observationSlots,
 			paperSlots: 0,
 			held: [],
-		}).ranked.map((m) => m.conditionId);
+		});
+		for (const entry of rankedResult.ranked) {
+			rankedUniverseMeta.set(entry.conditionId, {
+				rank: entry.rank,
+				score: entry.score,
+				spreadCents: entry.spreadCents,
+				liquidityUsd: entry.liquidityUsd,
+				sport: entry.sport,
+				marketType: entry.marketType,
+			});
+		}
+		const qualityOrder = rankedResult.ranked.map((m) => m.conditionId);
 		const qualityIndex = new Map(
 			qualityOrder.map((conditionId, index) => [conditionId, index]),
 		);
@@ -1601,6 +1678,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			},
 			"maker entry observation cohort selected",
 		);
+		for (const id of sessions.keys()) {
+			const refreshed = byId.get(id);
+			if (refreshed) activeMarketsById.set(id, refreshed);
+		}
+		latestScan = {
+			candidatesCount: markets.length,
+			rankedIds: ranked,
+			marketsById: byId,
+			rankedMeta: rankedUniverseMeta,
+		};
+		emitSlateSnapshot(time);
 	}
 
 	/** One `poly.market_maker.rank` line per re-rank (task.1791071081). */
@@ -1689,7 +1777,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const session = sessions.get(verdict.conditionId);
 		if (!session) return;
 		sessions.delete(verdict.conditionId);
+		activeMarketsById.delete(verdict.conditionId);
+		activeStartMsById.delete(verdict.conditionId);
 		rankStrikes.delete(verdict.conditionId);
+		emitSlateSnapshot(now());
 		const stopping = stopSession(session);
 		const settled = stopping.catch(() => {});
 		finishing.add(settled);
@@ -1744,6 +1835,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		if (!session) return;
 		finished.add(conditionId);
 		sessions.delete(conditionId);
+		activeMarketsById.delete(conditionId);
+		activeStartMsById.delete(conditionId);
+		emitSlateSnapshot(now());
 		// A lane stop during the finish waits for these cancels too.
 		const stopping = stopSession(session);
 		const settled = stopping.catch(() => {});
@@ -1805,6 +1899,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		halt = { reason, nightStartMs: reading?.nightStartMs ?? null };
 		const running = [...sessions.entries()];
 		sessions.clear();
+		activeMarketsById.clear();
+		activeStartMsById.clear();
+		emitSlateSnapshot(now());
 		const stops = running.map(([, session]) => stopSession(session));
 		const settled = Promise.allSettled(stops).then(() => {});
 		finishing.add(settled);
@@ -1980,8 +2077,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						);
 					} finally {
 						finishing.delete(settled);
-						if (sessions.get(conditionId) === session)
+						if (sessions.get(conditionId) === session) {
 							sessions.delete(conditionId);
+							activeMarketsById.delete(conditionId);
+							activeStartMsById.delete(conditionId);
+							emitSlateSnapshot(now());
+						}
 					}
 					continue;
 				}
@@ -2016,6 +2117,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			if (!enabled) {
 				const running = [...sessions.values()];
 				sessions.clear();
+				activeMarketsById.clear();
+				activeStartMsById.clear();
+				emitSlateSnapshot(now());
 				const stops = running.map((session) => stopSession(session));
 				const settled = Promise.allSettled(stops).then(() => {});
 				finishing.add(settled);
