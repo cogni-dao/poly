@@ -17,18 +17,17 @@ export {
 } from "./definition";
 export {
 	joinMarketMakerInput,
-	MARKET_MAKER_INPUT_CONTRACT_V1,
-	type MarketMakerFactsV1,
-	type MarketMakerRunFactsV1,
-	type MarketMakerTokenRunFactV1,
+	MARKET_MAKER_INPUT_CONTRACT_V2,
+	type MarketMakerFactOwnOrderV2,
+	type MarketMakerFactsV2,
+	type MarketMakerRunFactsV2,
+	type MarketMakerTokenRunFactV2,
 	splitMarketMakerInput,
 } from "./planner/input-split";
 export {
 	cancelOffsetCentsV1,
 	DEFAULT_FILLED_LEG_PAUSE_MS,
 	DEFAULT_MARKET_MAKER_CONFIG,
-	DEFAULT_MAX_SKEW_TICKS,
-	DEFAULT_REQUOTE_LAG_TICKS,
 	DEFAULT_REQUOTE_TICKS,
 	isMarketMakerEarlyLive,
 	MARKET_MAKER_ALGORITHM_ID,
@@ -60,6 +59,7 @@ export {
 	type MarketMakerRefusalReason,
 	type MarketMakerTokenFacts,
 	type MarketMakerTokenMetadata,
+	marketMakerGameStateKey,
 } from "./planner/plan";
 export {
 	type HeldMarket,

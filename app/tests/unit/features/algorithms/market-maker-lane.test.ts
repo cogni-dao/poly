@@ -535,6 +535,20 @@ describe("market-maker lane", () => {
 		expect(MarketMakerPlannerConfigSchema.safeParse(valid)).toEqual(
 			MarketMakerConfigSchema.safeParse(valid),
 		);
+		// Legacy poly_algorithm_controls rows without optional v1 fields still parse cleanly.
+		const legacyRow = {
+			pairSum: 0.99,
+			levels: 1,
+			sizeShares: 5,
+			maxSpreadCents: 10,
+			inventoryCapShares: 10,
+			marketCapUsd: 100,
+			realizedLegCap: false,
+		};
+		expect(MarketMakerPlannerConfigSchema.safeParse(legacyRow)).toEqual(
+			MarketMakerConfigSchema.safeParse(legacyRow),
+		);
+		expect(MarketMakerConfigSchema.safeParse(legacyRow).success).toBe(true);
 		const withoutEntry: Record<string, unknown> = { ...valid };
 		delete withoutEntry.observationSlots;
 		delete withoutEntry.lookaheadMs;
@@ -552,6 +566,9 @@ describe("market-maker lane", () => {
 			{ ...valid, lookaheadMs: 86_400_001 },
 			{ ...valid, firstEntryWindowMs: 999 },
 			{ ...valid, firstEntryWindowMs: 60_001 },
+			{ ...valid, maxSkewTicks: 2 },
+			{ ...valid, requoteLagTicks: 2 },
+			{ ...valid, engineVersion: "v2" },
 			{ ...valid, extra: 1 },
 		]) {
 			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
