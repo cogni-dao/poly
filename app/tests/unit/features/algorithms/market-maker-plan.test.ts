@@ -24,6 +24,7 @@ import {
 	type MarketMakerOwnOrder,
 	type MarketMakerPlan,
 	type MarketMakerTokenFacts,
+	marketMakerGameStateKey,
 	splitMarketMakerInput,
 	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
@@ -32,6 +33,7 @@ import {
 	createMarketMakerRuntime,
 	MARKET_MAKER_PLANNER_DIGEST,
 } from "@/features/algorithms/market-maker/runtime";
+import { createMarketMakerFactsFeed } from "@/features/algorithms/market-maker/runtime/lane/facts-feed";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
 const A = "1001";
@@ -1571,5 +1573,1344 @@ describe("early LIVE and soccer live periods before startedAt (bug.5144)", () =>
 		});
 		const { facts, runFacts } = splitMarketMakerInput(sample);
 		expect(joinMarketMakerInput(facts, runFacts)).toEqual(sample);
+	});
+});
+
+describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-engine)", () => {
+	const V1: MarketMakerConfig = {
+		...DEFAULT_MARKET_MAKER_CONFIG,
+		engineVersion: "v1",
+		realizedLegCap: false,
+		cancelP95Ms: 5_000,
+	};
+	const NOOP_LOGGER = {
+		debug() {},
+		info() {},
+		warn() {},
+		error() {},
+		child() {
+			return NOOP_LOGGER;
+		},
+	};
+	const prices = (result: MarketMakerPlan) =>
+		result.quotes.map((quote) => [quote.tokenId, quote.limitPrice]);
+
+	it("keeps DEFAULT_MARKET_MAKER_CONFIG explicitly on frozen v0", () => {
+		expect(DEFAULT_MARKET_MAKER_CONFIG.engineVersion).toBe("v0");
+	});
+
+	it("computes 5 s median fair when >= 3 frames exist in window, ignoring one spiking frame and using latest mid under 3 frames", () => {
+		const spikeA = token(A, "Lakers", 0.56, 0.58); // mid 0.57
+		const tokenB = token(B, "Celtics", 0.49, 0.51);
+
+		// 3 frames: [0.49, 0.49, 0.57 (current spike)] -> median stays 0.49; h=2c -> [0.47, 0.49].
+		const rejectedSpike = plan(
+			input({
+				tokens: [
+					{
+						...spikeA,
+						bookHistory: [
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 4_000 },
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 2_000 },
+							{ bestBid: 0.56, bestAsk: 0.58, observedAtMs: NOW - 200 },
+						],
+					},
+					tokenB,
+				],
+			}),
+			V1,
+		);
+		expect(rejectedSpike.reason).toBe("quoted");
+		expect(rejectedSpike.diagnostics.fairA).toBe(0.49);
+		expect(rejectedSpike.diagnostics.bidA).toBe(0.47);
+		expect(prices(rejectedSpike)).toEqual([
+			[A, 0.47],
+			[B, 0.49],
+		]);
+
+		// When complementary B simultaneously drops to [0.42, 0.44], smoothed fair keeps bidB=0.49 >= askB=0.44 -> refuses would_cross.
+		const crossedSpike = plan(
+			input({
+				tokens: [
+					{
+						...spikeA,
+						bookHistory: [
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 4_000 },
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 2_000 },
+							{ bestBid: 0.56, bestAsk: 0.58, observedAtMs: NOW - 200 },
+						],
+					},
+					token(B, "Celtics", 0.42, 0.44),
+				],
+			}),
+			V1,
+		);
+		expect(crossedSpike.reason).toBe("would_cross");
+		expect(crossedSpike.intents).toEqual([]);
+
+		// Shift holds (>= 2 shifted frames inside 5 s while old 0.49 frames expired): moves fair to 0.57.
+		const heldShift = plan(
+			input({
+				tokens: [
+					{
+						...spikeA,
+						bookHistory: [
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 6_500 },
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 3_500 },
+							{ bestBid: 0.56, bestAsk: 0.58, observedAtMs: NOW - 2_000 },
+							{ bestBid: 0.56, bestAsk: 0.58, observedAtMs: NOW - 200 },
+						],
+					},
+					token(B, "Celtics", 0.42, 0.44),
+				],
+			}),
+			V1,
+		);
+		expect(heldShift.diagnostics.fairA).toBe(0.57);
+		expect(prices(heldShift)).toEqual([
+			[A, 0.55],
+			[B, 0.41],
+		]);
+
+		// Under 3 frames in the 5 s window: uses latest mid (0.57) immediately.
+		const underThree = plan(
+			input({
+				tokens: [
+					{
+						...spikeA,
+						bookHistory: [
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 2_000 },
+							{ bestBid: 0.56, bestAsk: 0.58, observedAtMs: NOW - 200 },
+						],
+					},
+					token(B, "Celtics", 0.42, 0.44),
+				],
+			}),
+			V1,
+		);
+		expect(underThree.diagnostics.fairA).toBe(0.57);
+		expect(prices(underThree)).toEqual([
+			[A, 0.55],
+			[B, 0.41],
+		]);
+
+		const complementMedian = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.35, 0.5),
+					{
+						...tokenB,
+						bookHistory: [
+							{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 3_000 },
+							{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 1_500 },
+							{ bestBid: 0.39, bestAsk: 0.41, observedAtMs: NOW - 200 },
+						],
+					},
+				],
+			}),
+			V1,
+		);
+		expect(complementMedian.diagnostics.fairSource).toBe("complement_b");
+		expect(complementMedian.diagnostics.fairA).toBe(0.5);
+
+		// Wide-spread buffered frames (> maxSpreadCents) are excluded from smoothedFairTicks,
+		// and prior-only bookHistory includes the current tight frame (2 prior + current = 3 frames).
+		const filteredWideFrame = plan(
+			input({
+				tokens: [
+					{
+						...token(A, "Lakers", 0.48, 0.5), // current mid 0.49
+						bookHistory: [
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 4_000 }, // 0.49
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 3_000 }, // 0.49
+							{ bestBid: 0.1, bestAsk: 0.9, observedAtMs: NOW - 2_000 }, // spread 80c > 10c -> ignored
+							{ bestBid: 0.2, bestAsk: 0.8, observedAtMs: NOW - 1_000 }, // spread 60c > 10c -> ignored
+						],
+					},
+					token(B, "Celtics", 0.5, 0.52),
+				],
+			}),
+			V1,
+		);
+		expect(filteredWideFrame.diagnostics.fairA).toBe(0.49);
+
+		// 2 prior buffered frames + current book frame = 3 frames -> median rejects single-frame shift!
+		const priorPlusCurrent = plan(
+			input({
+				tokens: [
+					{
+						...spikeA, // 0.56/0.58 @ NOW - 200 (not duplicated in bookHistory)
+						bookHistory: [
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 4_000 },
+							{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 2_000 },
+						],
+					},
+					tokenB,
+				],
+			}),
+			V1,
+		);
+		expect(priorPlusCurrent.diagnostics.fairA).toBe(0.49);
+	});
+
+	it("applies cancelP95Ms offset table at 0..2s, 12s, 30s and refuses latency_too_slow with cancels above 30s, negative, or missing (including via evaluateAlgorithm)", () => {
+		const symmetric = [
+			token(A, "Lakers", 0.49, 0.51),
+			token(B, "Celtics", 0.49, 0.51),
+		];
+		for (const fastLatency of [0, 2_000]) {
+			expect(
+				prices(
+					plan(input({ tokens: symmetric }), {
+						...V1,
+						cancelP95Ms: fastLatency,
+					}),
+				),
+			).toEqual([
+				[A, 0.49],
+				[B, 0.49],
+			]);
+		}
+		expect(
+			prices(
+				plan(input({ tokens: symmetric }), { ...V1, cancelP95Ms: 12_000 }),
+			),
+		).toEqual([
+			[A, 0.48],
+			[B, 0.48],
+		]);
+		expect(
+			prices(
+				plan(input({ tokens: symmetric }), { ...V1, cancelP95Ms: 30_000 }),
+			),
+		).toEqual([
+			[A, 0.46],
+			[B, 0.46],
+		]);
+		for (const badLatency of [-1, 30_001, null, undefined] as const) {
+			const owned = [order("o-a", A, 0.46), order("o-b", B, 0.46)];
+			const cfg =
+				badLatency === undefined
+					? { ...V1, cancelP95Ms: undefined }
+					: { ...V1, cancelP95Ms: badLatency };
+			const refused = plan(input({ tokens: symmetric, ownOrders: owned }), cfg);
+			expect(refused).toMatchObject({
+				status: "ready",
+				reason: "latency_too_slow",
+				intents: [],
+			});
+			expect(refused.cancels).toHaveLength(2);
+			const evalRes = evaluateAlgorithm({
+				definition: ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"],
+				input: input({ tokens: symmetric, ownOrders: owned }),
+				config: cfg,
+				implementationRevision: REVISION,
+				assignmentId: "assignment-1",
+				correlationId: "session-1:lat",
+			});
+			expect(evalRes.decision.reason).toBe("latency_too_slow");
+			expect(evalRes.decision.cancellations).toHaveLength(2);
+		}
+	});
+
+	it("ignores sunk cost in v1: identical holdings shares differing only in costUsdc produce identical plans", () => {
+		const tokens = [
+			token(A, "Spurs", 0.58, 0.6),
+			token(B, "Celtics", 0.4, 0.42),
+		];
+		const cheapCost = plan(
+			input({
+				tokens,
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 1.5 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, realizedLegCap: true },
+		);
+		const dearCost = plan(
+			input({
+				tokens,
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 4.25 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, realizedLegCap: true },
+		);
+		expect(cheapCost.diagnostics.realizedLegCaps).toEqual([null, null]);
+		expect(dearCost.diagnostics.realizedLegCaps).toEqual([null, null]);
+		expect(dearCost.quotes).toEqual(cheapCost.quotes);
+		expect(dearCost.intents).toEqual(cheapCost.intents);
+		expect(dearCost.cancels).toEqual(cheapCost.cancels);
+	});
+
+	it("skews 1 tick on heavy/light legs at n = cap/2 while keeping light leg >= 1 tick under unrounded fair and aligned with staleOwnedBids", () => {
+		const tokens = [
+			token(A, "Spurs", 0.58, 0.62), // mid 0.60, base -2c = 0.58
+			token(B, "Celtics", 0.38, 0.42), // mid 0.40, base -2c = 0.38
+		];
+		const account = {
+			holdings: [{ tokenId: A, shares: 5, costUsdc: 2.9 }],
+			foreignExposure: [],
+			observedAtMs: NOW - 1_000,
+		};
+		const halfCap = plan(input({ tokens, account }), V1);
+		// n = 5 = cap(10)/2 -> skew = 1 tick: A 0.58 -> 0.57, B 0.38 -> 0.39 (<= 0.40 - 0.01).
+		expect(prices(halfCap)).toEqual([
+			[A, 0.57],
+			[B, 0.39],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens,
+					account,
+					ownOrders: halfCap.quotes.map((q, i) =>
+						order(`sk-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				V1,
+			),
+		).toEqual([]);
+
+		// Even when h = 1c on an integer fair, light leg never breaks above unroundedFair - 1 tick.
+		const tightOffset = plan(
+			input({ tokens, account }),
+			{ ...V1, cancelP95Ms: 1_500 }, // h=1c -> base [0.59, 0.39]
+		);
+		expect(prices(tightOffset)).toEqual([
+			[A, 0.58],
+			[B, 0.39],
+		]);
+	});
+
+	it("enforces v1 2*size cap floor max(cap, 2*size) and refuses would_cross instead of clamping to ask-1", () => {
+		// size=5, inventoryCapShares=5 -> effective cap = max(5, 2*5) = 10.
+		const atTen = plan(
+			input({
+				account: {
+					holdings: [{ tokenId: A, shares: 10, costUsdc: 4.7 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, inventoryCapShares: 5 },
+		);
+		expect(atTen.reason).toBe("quoted");
+		expect(atTen.diagnostics.inventoryCapShares).toBe(10);
+		expect(atTen.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+
+		const atEleven = plan(
+			input({
+				account: {
+					holdings: [{ tokenId: A, shares: 11, costUsdc: 5.17 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, inventoryCapShares: 5 },
+		);
+		expect(atEleven.reason).toBe("inventory_cap");
+		expect(atEleven.quotes.map((quote) => quote.tokenId)).toEqual([B]);
+
+		// Light leg skew cap keeps B passive at floor(fair - tickSize) when ask sits at fair.
+		const tightPassiveAsk = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.4, 0.42), // mid 0.41
+					token(B, "Celtics", 0.58, 0.59), // rawFairB = 0.59, h=1c -> 0.58; skew cap keeps <= 0.58 < ask 0.59
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 10, costUsdc: 4 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, cancelP95Ms: 1_500 },
+		);
+		expect(tightPassiveAsk.reason).toBe("quoted");
+		expect(prices(tightPassiveAsk)).toEqual([
+			[A, 0.38],
+			[B, 0.58],
+		]);
+
+		// When smoothed fair lags a fast-dropping ask (bid >= top.ask), refuse would_cross (never clamp to ask-1).
+		const smoothedCross = plan(
+			input({
+				tokens: [
+					{
+						...token(A, "Lakers", 0.43, 0.45),
+						bookHistory: [
+							{ bestBid: 0.4, bestAsk: 0.42, observedAtMs: NOW - 3_000 },
+							{ bestBid: 0.4, bestAsk: 0.42, observedAtMs: NOW - 2_000 },
+							{ bestBid: 0.43, bestAsk: 0.45, observedAtMs: NOW - 200 },
+						],
+					},
+					token(B, "Celtics", 0.55, 0.57),
+				],
+				ownOrders: [order("o-a", A, 0.4), order("o-b", B, 0.56)],
+			}),
+			{ ...V1, cancelP95Ms: 1_500 },
+		);
+		expect(smoothedCross).toMatchObject({
+			status: "ready",
+			reason: "would_cross",
+			detail: "bid_at_or_above_ask",
+			intents: [],
+		});
+		expect(smoothedCross.cancels).toHaveLength(2);
+
+		// Also refuse would_cross (never 0 / pair_too_dear) when top.ask === 0.02 and smoothed fair keeps bid >= 0.02.
+		const tinyAskCross = plan(
+			input({
+				tokens: [
+					{
+						...token(A, "Lakers", 0.01, 0.02),
+						bookHistory: [
+							{ bestBid: 0.04, bestAsk: 0.06, observedAtMs: NOW - 3_000 },
+							{ bestBid: 0.04, bestAsk: 0.06, observedAtMs: NOW - 2_000 },
+							{ bestBid: 0.01, bestAsk: 0.02, observedAtMs: NOW - 200 },
+						],
+					},
+					token(B, "Celtics", 0.94, 0.96),
+				],
+			}),
+			{ ...V1, cancelP95Ms: 1_500 }, // fairA=0.05, h=1c -> bidA=0.04 >= askA=0.02 -> would_cross
+		);
+		expect(tinyAskCross).toMatchObject({
+			status: "no_action",
+			reason: "would_cross",
+			detail: "bid_at_or_above_ask",
+			intents: [],
+		});
+	});
+
+	it("holds passive bids under requoteTicks via fairAtPlacement/gameStateKeyAtPlacement, re-prices on game-state change or resync, keeps hold on post-fill passive orders, and fires eager cancel cleanly", () => {
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const gameKey = marketMakerGameStateKey(baseGame);
+		const placedOrder = (
+			orderId: string,
+			tokenId: string,
+			limitPrice: number,
+			fairAtPlacement: number,
+			placedAtMs = NOW - 10_000,
+			gameStateKeyAtPlacement: string | null = gameKey,
+		): MarketMakerOwnOrder => ({
+			orderId,
+			tokenId,
+			level: 0,
+			limitPrice,
+			shares: 5,
+			placedAtMs,
+			fairAtPlacement,
+			gameStateKeyAtPlacement,
+		});
+
+		// t0: fairA = 49.5, fairB = 50.5, h=2c -> base [0.47, 0.48].
+		const t0 = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.48, 0.51),
+					token(B, "Celtics", 0.49, 0.52),
+				],
+				ownOrders: [
+					placedOrder("o-a", A, 0.47, 0.495),
+					placedOrder("o-b", B, 0.48, 0.505),
+				],
+			}),
+			V1,
+		);
+		expect(t0.status).toBe("no_action");
+
+		// t1: 0.5-tick / 1-tick fair move (< 2 ticks): fairA moves 0.495 -> 0.500 (desired 0.48) -> holds both.
+		const held = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.48, 0.52),
+				],
+				ownOrders: [
+					placedOrder("o-a", A, 0.47, 0.495),
+					placedOrder("o-b", B, 0.48, 0.505),
+				],
+			}),
+			V1,
+		);
+		expect(held).toMatchObject({
+			status: "no_action",
+			reason: "quoted",
+			intents: [],
+			cancels: [],
+		});
+
+		// Exact 2-tick fair move (including IEEE-754 0.48 - 0.46 boundary) re-prices at once!
+		const twoTickMove = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.47, 0.49), // fairA = 0.48 (desired 0.46)
+					token(B, "Celtics", 0.51, 0.53), // fairB = 0.52 (desired 0.50)
+				],
+				ownOrders: [
+					placedOrder("o-a", A, 0.44, 0.46), // |0.48 - 0.46| == 0.02 -> re-price
+					placedOrder("o-b", B, 0.52, 0.54),
+				],
+			}),
+			V1,
+		);
+		expect(twoTickMove.status).toBe("ready");
+		expect(prices(twoTickMove)).toEqual([
+			[A, 0.46],
+			[B, 0.5],
+		]);
+
+		// Game-state transition (Q2 -> Q3) forces immediate re-price even with < 2-tick fair move.
+		const periodTransition = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.48, 0.52),
+				],
+				game: { ...baseGame, period: "Q3" },
+				ownOrders: [
+					placedOrder("o-a", A, 0.47, 0.495, NOW - 10_000, gameKey),
+					placedOrder("o-b", B, 0.48, 0.505, NOW - 10_000, gameKey),
+				],
+			}),
+			V1,
+		);
+		expect(periodTransition.status).toBe("ready");
+		expect(periodTransition.cancels).toEqual([
+			{ orderId: "o-a", tokenId: A, level: 0, reason: "replaced" },
+		]);
+		expect(
+			periodTransition.intents.map((i) => [i.tokenId, i.limitPrice]),
+		).toEqual([[A, 0.48]]);
+
+		// Resync-recovered order missing fairAtPlacement or gameStateKeyAtPlacement re-prices at once.
+		const resyncRecovered = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.48, 0.52),
+				],
+				ownOrders: [
+					order("o-a-resync", A, 0.47),
+					placedOrder("o-b", B, 0.48, 0.505),
+				],
+			}),
+			V1,
+		);
+		expect(resyncRecovered.status).toBe("ready");
+		expect(resyncRecovered.cancels).toEqual([
+			{ orderId: "o-a-resync", tokenId: A, level: 0, reason: "replaced" },
+		]);
+
+		// t2: A fills 5 shares at NOW - 5_000 (after o-b placement at NOW - 10_000) ->
+		// leg A paused 30s (cancels o-a with filled_leg_pause), AND B re-prices at once with +1 skew to 0.49!
+		const filledPause = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.48, 0.52),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+					lastFillAtByToken: { [A]: NOW - 5_000 },
+				},
+				ownOrders: [
+					placedOrder("o-a", A, 0.47, 0.495),
+					placedOrder("o-b", B, 0.48, 0.505),
+				],
+			}),
+			V1,
+		);
+		expect(filledPause.reason).toBe("filled_leg_pause");
+		expect(filledPause.cancels).toEqual([
+			{ orderId: "o-a", tokenId: A, level: 0, reason: "filled_leg_pause" },
+			{ orderId: "o-b", tokenId: B, level: 0, reason: "replaced" },
+		]);
+		expect(prices(filledPause)).toEqual([[B, 0.49]]);
+
+		// Passive order on B placed AFTER the fill (at NOW - 2_000, still inside the 30s fill window)
+		// KEEPS quote-hold under requoteTicks when fair moves < 2 ticks!
+		const postFillPassiveHold = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.5, 0.52), // fairA=0.51, fairB=0.49 -> desired B with +1 skew = 0.48
+					token(B, "Celtics", 0.48, 0.5),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+					lastFillAtByToken: { [A]: NOW - 5_000 },
+				},
+				ownOrders: [placedOrder("o-b-new", B, 0.47, 0.495, NOW - 2_000)],
+			}),
+			V1,
+		);
+		expect(postFillPassiveHold).toMatchObject({
+			status: "no_action",
+			reason: "filled_leg_pause",
+			intents: [],
+			cancels: [],
+		});
+
+		// Rule 6 eager cancel checks `smoothedFair - limitPrice < tickSize - EPS || bestAsk <= limitPrice`.
+		const toxicTokens = [
+			token(A, "Lakers", 0.52, 0.54), // fairA=0.53 -> smoothedFairB=0.47
+			token(B, "Celtics", 0.46, 0.48),
+		];
+		const toxicAcct = {
+			holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
+			foreignExposure: [],
+			observedAtMs: NOW - 1_000,
+			lastFillAtByToken: { [A]: NOW - 5_000 },
+		};
+		const toxicPlan = plan(
+			input({
+				tokens: toxicTokens,
+				account: toxicAcct,
+				ownOrders: [placedOrder("o-b", B, 0.49, 0.505, NOW - 2_000)],
+			}),
+			V1,
+		);
+		expect(toxicPlan.cancels).toEqual([
+			{ orderId: "o-b", tokenId: B, level: 0, reason: "replaced" },
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: toxicTokens,
+					account: toxicAcct,
+					ownOrders: [placedOrder("o-b", B, 0.49, 0.505, NOW - 2_000)],
+				},
+				V1,
+			),
+		).toEqual([{ orderId: "o-b", tokenId: B, level: 0, reason: "stale_bid" }]);
+
+		// Exact Rule 6 threshold: smoothedFair - limitPrice = 0.005 < 0.01 cancels even inside hold!
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: [
+						token(A, "Lakers", 0.49, 0.5), // mid 0.495 -> smoothedFairA = 0.495
+						token(B, "Celtics", 0.5, 0.51),
+					],
+					ownOrders: [placedOrder("o-a-near", A, 0.49, 0.505, NOW - 2_000)],
+				},
+				V1,
+			),
+		).toEqual([
+			{ orderId: "o-a-near", tokenId: A, level: 0, reason: "stale_bid" },
+		]);
+
+		// Every bid placed by v1 planner satisfies smoothedFair - bid >= tickSize (never flagged stale on placement).
+		const freshV1 = plan(input(), V1);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: input().tokens,
+					ownOrders: freshV1.quotes.map((q, i) =>
+						order(`placed-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				V1,
+			),
+		).toEqual([]);
+
+		// After 30s elapsed, filled-leg pause expires and both legs quote cleanly.
+		const expiredPause = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.48, 0.52),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+					lastFillAtByToken: { [A]: NOW - 30_000 },
+				},
+			}),
+			V1,
+		);
+		expect(expiredPause.reason).toBe("quoted");
+		expect(prices(expiredPause)).toEqual([
+			[A, 0.47],
+			[B, 0.49],
+		]);
+	});
+
+	it("hashes 5s bookHistory and ownOrders placement decision metadata in market-maker-facts-v2 while keeping run facts unhashed and lossless", () => {
+		const def = ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"];
+		expect(def.inputContractVersion).toBe("market-maker-facts-v2");
+		expect(def.configSchemaVersion).toBe("market-maker-config-v4");
+
+		const evalV1 = (value: MarketMakerInput) =>
+			evaluateAlgorithm({
+				definition: def,
+				input: value,
+				config: V1,
+				implementationRevision: REVISION,
+				assignmentId: "assignment-1",
+				correlationId: "session-1:v1",
+			});
+		const baseTokens = input().tokens;
+		const sample = input({
+			tokens: [
+				{
+					...(baseTokens[0] as MarketMakerTokenFacts),
+					bookHistory: [
+						{ bestBid: 0.47, bestAsk: 0.49, observedAtMs: NOW - 3_000 },
+						{ bestBid: 0.47, bestAsk: 0.49, observedAtMs: NOW - 1_000 },
+					],
+				},
+				baseTokens[1] as MarketMakerTokenFacts,
+			],
+			account: {
+				holdings: [],
+				foreignExposure: [],
+				observedAtMs: NOW - 1_000,
+				lastFillAtByToken: { [A]: NOW - 5_000 },
+			},
+			ownOrders: [
+				{
+					orderId: "o-1",
+					tokenId: A,
+					level: 0,
+					limitPrice: 0.46,
+					shares: 5,
+					placedAtMs: NOW - 2_000,
+					fairAtPlacement: 0.48,
+					gameStateKeyAtPlacement: "k-1",
+				},
+			],
+		});
+		const { facts, runFacts } = splitMarketMakerInput(sample);
+		expect(joinMarketMakerInput(facts, runFacts)).toEqual(sample);
+
+		// Differing 5s bookHistory prices produce a distinct input_snapshot_id!
+		const shiftedHistory = input({
+			...sample,
+			tokens: [
+				{
+					...(baseTokens[0] as MarketMakerTokenFacts),
+					bookHistory: [
+						{ bestBid: 0.55, bestAsk: 0.57, observedAtMs: NOW - 3_000 },
+						{ bestBid: 0.55, bestAsk: 0.57, observedAtMs: NOW - 1_000 },
+					],
+				},
+				baseTokens[1] as MarketMakerTokenFacts,
+			],
+		});
+		expect(evalV1(sample).lineage.input_snapshot_id).not.toBe(
+			evalV1(shiftedHistory).lineage.input_snapshot_id,
+		);
+		expect(evalV1(sample).lineage.input_snapshot_id).not.toBe(
+			evalV1(input()).lineage.input_snapshot_id,
+		);
+
+		// Differing nowMs, observedAtMs, placedAtMs, or lastFillAtByToken keep identical input_snapshot_id!
+		const differentRunStamps = input({
+			...sample,
+			nowMs: NOW + 500,
+			tokens: [
+				{
+					...(baseTokens[0] as MarketMakerTokenFacts),
+					bookHistory: [
+						{ bestBid: 0.47, bestAsk: 0.49, observedAtMs: NOW - 2_500 },
+						{ bestBid: 0.47, bestAsk: 0.49, observedAtMs: NOW - 500 },
+					],
+				},
+				baseTokens[1] as MarketMakerTokenFacts,
+			],
+			account: {
+				holdings: [],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+				lastFillAtByToken: { [A]: NOW - 1_000 },
+			},
+			ownOrders: [
+				{
+					...(sample.ownOrders[0] as MarketMakerOwnOrder),
+					placedAtMs: NOW - 500,
+				},
+			],
+		});
+		expect(evalV1(sample).lineage.input_snapshot_id).toBe(
+			evalV1(differentRunStamps).lineage.input_snapshot_id,
+		);
+	});
+
+	it("carries runtime-owned order metadata across decide/frameCancels and reconciles baseline + DB-before-ownFills cleanly", async () => {
+		let onBookUpdate: (update: {
+			tokenId: string;
+			book: MarketMakerTokenFacts["book"];
+			unavailableReason: string | null;
+			tickSize: number | null;
+			observedAtMs: number;
+		}) => void = () => {};
+		const feed = createMarketMakerFactsFeed({
+			assignment: {
+				assignmentId: "a-1",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: CONDITION,
+				tokens: [
+					{ tokenId: A, outcome: "Lakers" },
+					{ tokenId: B, outcome: "Celtics" },
+				],
+				config: V1,
+			},
+			books: {
+				subscribe(_tokenIds, cb) {
+					onBookUpdate = cb;
+					return () => {};
+				},
+			},
+			readMetadata: async (_c, tokenId) =>
+				token(tokenId, "Team", 0.48, 0.5).metadata,
+			readGame: async () => null,
+			logger: NOOP_LOGGER as never,
+			wallNow: () => NOW,
+		});
+		await feed.refresh();
+		onBookUpdate({
+			tokenId: A,
+			book: {
+				bestBid: 0.48,
+				bestBidShares: 10,
+				bestAsk: 0.5,
+				bestAskShares: 10,
+				observedAtMs: NOW - 6_500,
+			},
+			unavailableReason: null,
+			tickSize: 0.01,
+			observedAtMs: NOW - 6_500,
+		});
+		onBookUpdate({
+			tokenId: A,
+			book: {
+				bestBid: 0.49,
+				bestBidShares: 10,
+				bestAsk: 0.51,
+				bestAskShares: 10,
+				observedAtMs: NOW - 1_000,
+			},
+			unavailableReason: null,
+			tickSize: 0.01,
+			observedAtMs: NOW - 1_000,
+		});
+		expect(feed.current()?.tokens[0]?.bookHistory).toEqual([
+			{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 1_000 },
+		]);
+		feed.stop();
+
+		// 1. Startup baseline holdings do NOT arm filled_leg_pause, and DB reconciler arriving BEFORE ownFills
+		//    arms pause once without double-counting or swallowing the next fill.
+		let nowMs = NOW;
+		let bookPair: [number, number, number, number] = [0.48, 0.51, 0.49, 0.52];
+		let exposureRows: {
+			condition_id: string;
+			target_id: string;
+			algorithm_id: string | null;
+			token_id: string | null;
+			executed_shares: number;
+			executed_usdc: number;
+			open_orders: number;
+		}[] = [
+			// Pre-existing startup baseline: 5 shares on A and 5 on B (balanced, from prior session).
+			{
+				condition_id: CONDITION,
+				target_id: "t-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: A,
+				executed_shares: 5,
+				executed_usdc: 2.4,
+				open_orders: 0,
+			},
+			{
+				condition_id: CONDITION,
+				target_id: "t-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: B,
+				executed_shares: 5,
+				executed_usdc: 2.4,
+				open_orders: 0,
+			},
+		];
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "a-1",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: CONDITION,
+				tokens: [
+					{ tokenId: A, outcome: "Lakers" },
+					{ tokenId: B, outcome: "Celtics" },
+				],
+				config: V1,
+			},
+			targetId: "t-1",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: {
+				current: () => {
+					const freshToken = (
+						tId: string,
+						outcome: string,
+						bid: number,
+						ask: number,
+					) => {
+						const base = token(tId, outcome, bid, ask);
+						return {
+							...base,
+							book: base.book && { ...base.book, observedAtMs: nowMs },
+							metadata: base.metadata && {
+								...base.metadata,
+								observedAtMs: nowMs,
+							},
+						};
+					};
+					return {
+						conditionId: CONDITION,
+						tokens: [
+							freshToken(A, "Lakers", bookPair[0], bookPair[1]),
+							freshToken(B, "Celtics", bookPair[2], bookPair[3]),
+						],
+						game: { ...baseGame, observedAtMs: nowMs },
+					};
+				},
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => exposureRows,
+			now: () => nowMs,
+		});
+
+		await runtime.refreshAccount();
+		const initial = await runtime.decide({
+			nowMs,
+			correlationId: "s:init",
+			trigger: { reason: "interval", observedAtMs: nowMs },
+			ownOrders: [],
+		});
+		expect(initial.reason).toBe("quoted");
+		expect(initial.orders.map((o) => [o.tokenId, o.limitPrice])).toEqual([
+			[A, 0.47],
+			[B, 0.48],
+		]);
+
+		// Runtime binds placement metadata (`fairAtPlacement`, `gameStateKeyAtPlacement`) to acked orders,
+		// so a 1-tick move holds both passive orders across both decide() and frameCancels().
+		nowMs += 1_000;
+		bookPair = [0.49, 0.51, 0.48, 0.52];
+		const ackedOrders = [
+			{
+				clientOrderId: "c-a0",
+				fillId: "f-a0",
+				orderId: "o-a0",
+				tokenId: A,
+				level: 0,
+				limitPrice: 0.47,
+				shares: 5,
+				placedAtMs: nowMs - 500,
+			},
+			{
+				clientOrderId: "c-b0",
+				fillId: "f-b0",
+				orderId: "o-b0",
+				tokenId: B,
+				level: 0,
+				limitPrice: 0.48,
+				shares: 5,
+				placedAtMs: nowMs - 500,
+			},
+		];
+		expect(
+			runtime.frameCancels({
+				nowMs,
+				correlationId: "s:frame-hold",
+				trigger: { reason: "book_change", observedAtMs: nowMs },
+				ownOrders: ackedOrders,
+			}),
+		).toBeNull();
+		const heldDecide = await runtime.decide({
+			nowMs,
+			correlationId: "s:held",
+			trigger: { reason: "book_change", observedAtMs: nowMs },
+			ownOrders: ackedOrders,
+		});
+		expect(heldDecide.status).toBe("skipped");
+		expect(heldDecide.cancellations).toEqual([]);
+
+		// DB reconciler observes a 5-share fill on A BEFORE ownFills arrives!
+		nowMs += 5_000;
+		exposureRows = [
+			{
+				condition_id: CONDITION,
+				target_id: "t-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: A,
+				executed_shares: 10,
+				executed_usdc: 4.75,
+				open_orders: 0,
+			},
+			{
+				condition_id: CONDITION,
+				target_id: "t-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: B,
+				executed_shares: 5,
+				executed_usdc: 2.4,
+				open_orders: 0,
+			},
+		];
+		await runtime.refreshAccount();
+		const dbPauseTs = nowMs;
+
+		// 10s later, quote-session finally observes c-a0 fill in ownFills (observedAtMs = nowMs).
+		// Must NOT extend the pause past dbPauseTs + 30s and must NOT leave excess unconsumed shares!
+		nowMs = dbPauseTs + 10_000;
+		const lateOwnFill = await runtime.decide({
+			nowMs,
+			correlationId: "s:late-own",
+			trigger: { reason: "fill", observedAtMs: nowMs },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "c-a0",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 2.35,
+					observedAtMs: nowMs,
+					recordedAtMs: dbPauseTs - 100,
+				},
+			],
+		});
+		expect(lateOwnFill.reason).toBe("filled_leg_pause");
+
+		// At dbPauseTs + 30_000, the original pause expires cleanly (not extended to dbPauseTs + 40_000!).
+		nowMs = dbPauseTs + 30_000;
+		const pauseEnded = await runtime.decide({
+			nowMs,
+			correlationId: "s:pause-ended",
+			trigger: { reason: "interval", observedAtMs: nowMs },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "c-a0",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 2.35,
+					observedAtMs: dbPauseTs + 10_000,
+					recordedAtMs: dbPauseTs - 100,
+				},
+			],
+		});
+		expect(pauseEnded.reason).toBe("quoted");
+
+		// And a subsequent DB-only 5-share fill on B is NOT swallowed!
+		nowMs += 5_000;
+		exposureRows = [
+			{
+				condition_id: CONDITION,
+				target_id: "t-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: A,
+				executed_shares: 10,
+				executed_usdc: 4.75,
+				open_orders: 0,
+			},
+			{
+				condition_id: CONDITION,
+				target_id: "t-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: B,
+				executed_shares: 10,
+				executed_usdc: 4.8,
+				open_orders: 0,
+			},
+		];
+		await runtime.refreshAccount();
+		const secondPause = await runtime.decide({
+			nowMs,
+			correlationId: "s:second-db-fill",
+			trigger: { reason: "interval", observedAtMs: nowMs },
+			ownOrders: [],
+		});
+		expect(secondPause.reason).toBe("filled_leg_pause");
+		expect(secondPause.orders.map((o) => o.tokenId)).toEqual([A]);
+	});
+
+	it("enforces post-hold marketCapUsd/pairSum alignment, coarser-tick SAME_RULE_NO_CHURN, and resync-dropped passive fill isolation", async () => {
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const gameKey = marketMakerGameStateKey(baseGame);
+
+		// 1. Coarser tickSize=0.1 with h=1c clamps hTicks >= 1 so staleOwnedBids returns [] on placed v1 quotes.
+		const coarseTokens = [
+			token(A, "Lakers", 0.4, 0.5, 0.1),
+			token(B, "Celtics", 0.5, 0.6, 0.1),
+		];
+		const coarsePlan = plan(input({ tokens: coarseTokens }), {
+			...V1,
+			cancelP95Ms: 1_500,
+		});
+		expect(prices(coarsePlan)).toEqual([
+			[A, 0.3],
+			[B, 0.4],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: coarseTokens,
+					ownOrders: coarsePlan.quotes.map((q, i) =>
+						order(`coarse-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				{ ...V1, cancelP95Ms: 1_500 },
+			),
+		).toEqual([]);
+
+		// 2. Post-hold marketCapUsd & pairSum alignment + diagnostics.plannedCostUsdc match settled quotes.
+		const capTestOrders: MarketMakerOwnOrder[] = [
+			{
+				orderId: "o-a",
+				tokenId: A,
+				level: 0,
+				limitPrice: 0.49,
+				shares: 5,
+				placedAtMs: NOW - 10_000,
+				fairAtPlacement: 0.51,
+				gameStateKeyAtPlacement: gameKey,
+			},
+			{
+				orderId: "o-b",
+				tokenId: B,
+				level: 0,
+				limitPrice: 0.46,
+				shares: 5,
+				placedAtMs: NOW - 10_000,
+				fairAtPlacement: 0.48,
+				gameStateKeyAtPlacement: gameKey,
+			},
+		];
+		// Current fair 0.50 / 0.50 -> balanced holdings ($20.20) give target quotes [0.48 ($2.40), 0.48 ($2.40)] = $4.80.
+		// With marketCapUsd = $25.00, holding o-a @ 0.49 ($2.45) would total $25.05 > $25.00.
+		// Must decline passive hold and replace at target [0.48, 0.48] within $25.00!
+		const balancedHeld = {
+			holdings: [
+				{ tokenId: A, shares: 5, costUsdc: 10.1 },
+				{ tokenId: B, shares: 5, costUsdc: 10.1 },
+			],
+			foreignExposure: [],
+			observedAtMs: NOW - 1_000,
+		};
+		const capTight = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+				account: balancedHeld,
+				ownOrders: capTestOrders,
+			}),
+			{ ...V1, marketCapUsd: 25 },
+		);
+		expect(prices(capTight)).toEqual([
+			[A, 0.48],
+			[B, 0.48],
+		]);
+		expect(capTight.diagnostics.plannedCostUsdc).toBe(4.8);
+		expect(capTight.cancels).toHaveLength(2);
+
+		// When marketCapUsd has room ($26.00) and o-b matches 0.48, o-a holds @ 0.49 and diagnostics reflects $4.85!
+		const capRoom = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+				account: balancedHeld,
+				ownOrders: [
+					capTestOrders[0] as MarketMakerOwnOrder,
+					{
+						...(capTestOrders[1] as MarketMakerOwnOrder),
+						limitPrice: 0.48,
+					},
+				],
+			}),
+			{ ...V1, marketCapUsd: 26 },
+		);
+		expect(prices(capRoom)).toEqual([
+			[A, 0.49],
+			[B, 0.48],
+		]);
+		expect(capRoom.diagnostics.plannedCostUsdc).toBe(4.85);
+
+		// When pairSum=0.95 (h=2c -> target [0.48, 0.47]=0.95), holding o-a@0.49 with o-b@0.47 would exceed 0.95 -> re-prices!
+		const pairSumTight = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+				ownOrders: [
+					capTestOrders[0] as MarketMakerOwnOrder,
+					{
+						...(capTestOrders[1] as MarketMakerOwnOrder),
+						limitPrice: 0.47,
+						fairAtPlacement: 0.49,
+					},
+				],
+			}),
+			{ ...V1, pairSum: 0.95 },
+		);
+		expect(
+			pairSumTight.quotes.reduce((s, q) => s + q.limitPrice, 0),
+		).toBeLessThanOrEqual(0.95 + 1e-9);
+
+		// 3. Passive fill observed by DB reconciler and dropped by resync() (without ownFills)
+		//    must NOT swallow a later new order's ownFills event!
+		let nowMs = NOW;
+		let rows: {
+			condition_id: string;
+			target_id: string;
+			algorithm_id: string | null;
+			token_id: string | null;
+			executed_shares: number;
+			executed_usdc: number;
+			open_orders: number;
+		}[] = [];
+		const rt = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "a-resync",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: CONDITION,
+				tokens: [
+					{ tokenId: A, outcome: "Lakers" },
+					{ tokenId: B, outcome: "Celtics" },
+				],
+				config: V1,
+			},
+			targetId: "t-1",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: {
+				current: () => ({
+					conditionId: CONDITION,
+					tokens: [
+						{
+							...token(A, "Lakers", 0.49, 0.51),
+							book: {
+								...(token(A, "Lakers", 0.49, 0.51).book as NonNullable<
+									MarketMakerTokenFacts["book"]
+								>),
+								observedAtMs: nowMs,
+							},
+							metadata: {
+								...(token(A, "Lakers", 0.49, 0.51).metadata as NonNullable<
+									MarketMakerTokenFacts["metadata"]
+								>),
+								observedAtMs: nowMs,
+							},
+						},
+						{
+							...token(B, "Celtics", 0.49, 0.51),
+							book: {
+								...(token(B, "Celtics", 0.49, 0.51).book as NonNullable<
+									MarketMakerTokenFacts["book"]
+								>),
+								observedAtMs: nowMs,
+							},
+							metadata: {
+								...(token(B, "Celtics", 0.49, 0.51).metadata as NonNullable<
+									MarketMakerTokenFacts["metadata"]
+								>),
+								observedAtMs: nowMs,
+							},
+						},
+					],
+					game: { ...baseGame, observedAtMs: nowMs },
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => rows,
+			now: () => nowMs,
+		});
+		await rt.refreshAccount();
+		// Resting c-1 is observed by decide()
+		await rt.decide({
+			nowMs,
+			correlationId: "r:1",
+			trigger: { reason: "interval", observedAtMs: nowMs },
+			ownOrders: [
+				{
+					clientOrderId: "c-1",
+					fillId: "f-1",
+					orderId: "o-1",
+					tokenId: A,
+					level: 0,
+					limitPrice: 0.48,
+					shares: 5,
+					placedAtMs: nowMs - 1_000,
+				},
+			],
+		});
+		// c-1 fills passively in DB and resync() drops c-1 without ownFills!
+		nowMs += 5_000;
+		rows = [
+			{
+				condition_id: CONDITION,
+				target_id: "t-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: A,
+				executed_shares: 5,
+				executed_usdc: 2.4,
+				open_orders: 0,
+			},
+		];
+		await rt.refreshAccount();
+		// Next decide() after resync() sees ownOrders: [], ownFills: []
+		await rt.decide({
+			nowMs,
+			correlationId: "r:2",
+			trigger: { reason: "resync", observedAtMs: nowMs },
+			ownOrders: [],
+		});
+		// 35s later, new order c-2 fills via ownFills -> MUST arm pause (not swallowed by c-1's ledger debt)!
+		nowMs += 35_000;
+		const afterNewFill = await rt.decide({
+			nowMs,
+			correlationId: "r:3",
+			trigger: { reason: "fill", observedAtMs: nowMs },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "c-2",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 2.4,
+					observedAtMs: nowMs,
+					recordedAtMs: null,
+				},
+			],
+		});
+		expect(afterNewFill.reason).toBe("filled_leg_pause");
+		expect(afterNewFill.orders.map((o) => o.tokenId)).toEqual([B]);
 	});
 });

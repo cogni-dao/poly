@@ -17,17 +17,22 @@ export {
 } from "./definition";
 export {
 	joinMarketMakerInput,
-	MARKET_MAKER_INPUT_CONTRACT_V1,
-	type MarketMakerFactsV1,
-	type MarketMakerRunFactsV1,
-	type MarketMakerTokenRunFactV1,
+	MARKET_MAKER_INPUT_CONTRACT_V2,
+	type MarketMakerFactOwnOrderV2,
+	type MarketMakerFactsV2,
+	type MarketMakerRunFactsV2,
+	type MarketMakerTokenRunFactV2,
 	splitMarketMakerInput,
 } from "./planner/input-split";
 export {
+	cancelOffsetCentsV1,
+	DEFAULT_FILLED_LEG_PAUSE_MS,
 	DEFAULT_MARKET_MAKER_CONFIG,
+	DEFAULT_REQUOTE_TICKS,
 	isMarketMakerEarlyLive,
 	MARKET_MAKER_ALGORITHM_ID,
 	MARKET_MAKER_BLOCK_REASONS,
+	MARKET_MAKER_BOOK_WINDOW_MS,
 	MARKET_MAKER_NOT_STARTED_PERIODS,
 	MARKET_MAKER_QUOTE_REASONS,
 	MARKET_MAKER_REFUSAL_REASONS,
@@ -36,10 +41,12 @@ export {
 	MARKET_MAKER_VENUE_MIN_ORDER_USDC,
 	type MarketMakerAccountFacts,
 	type MarketMakerBlockReason,
+	type MarketMakerBookFrame,
 	type MarketMakerBookTop,
 	type MarketMakerCancel,
 	type MarketMakerConfig,
 	type MarketMakerDiagnostics,
+	type MarketMakerEngineVersion,
 	type MarketMakerForeignExposure,
 	type MarketMakerGameState,
 	type MarketMakerHolding,
@@ -52,6 +59,7 @@ export {
 	type MarketMakerRefusalReason,
 	type MarketMakerTokenFacts,
 	type MarketMakerTokenMetadata,
+	marketMakerGameStateKey,
 } from "./planner/plan";
 export {
 	type HeldMarket,
