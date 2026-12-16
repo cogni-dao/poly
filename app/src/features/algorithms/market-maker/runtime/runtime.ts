@@ -261,8 +261,9 @@ export function createMarketMakerRuntime(
 	/** The read in flight; a second caller joins it. */
 	let reading: Promise<void> | null = null;
 	let baselineExposureKnown = false;
-	const prevExposureShares = new Map<string, number>();
-	const peakOverlayShares = new Map<string, number>();
+	let prevExposureShares = new Map<string, number>();
+	const seenFillSharesByOrder = new Map<string, number>();
+	const unconsumedFillShares = new Map<string, number>();
 	const lastFillAtByToken = new Map<string, number>();
 
 	function sumOwnSharesByToken(
@@ -294,33 +295,30 @@ export function createMarketMakerRuntime(
 			const nextShares = sumOwnSharesByToken(rows);
 			if (baselineExposureKnown) {
 				for (const [tokenId, shares] of nextShares) {
-					const seen = Math.max(
-						prevExposureShares.get(tokenId) ?? 0,
-						peakOverlayShares.get(tokenId) ?? 0,
+					const ledgerIncrease = Math.max(
+						0,
+						shares - (prevExposureShares.get(tokenId) ?? 0),
 					);
-					if (shares > seen + 1e-9) {
+					const unconsumed = unconsumedFillShares.get(tokenId) ?? 0;
+					const explained = Math.min(ledgerIncrease, unconsumed);
+					const remaining = unconsumed - explained;
+					if (remaining > 1e-9) {
+						unconsumedFillShares.set(tokenId, remaining);
+					} else {
+						unconsumedFillShares.delete(tokenId);
+					}
+					if (ledgerIncrease - explained > 1e-9) {
 						const prevTs =
 							lastFillAtByToken.get(tokenId) ?? Number.NEGATIVE_INFINITY;
 						if (startedAtMs > prevTs) {
 							lastFillAtByToken.set(tokenId, startedAtMs);
 						}
 					}
-					if (shares > (peakOverlayShares.get(tokenId) ?? 0)) {
-						peakOverlayShares.set(tokenId, shares);
-					}
 				}
 			} else {
-				for (const [tokenId, shares] of nextShares) {
-					if (shares > (peakOverlayShares.get(tokenId) ?? 0)) {
-						peakOverlayShares.set(tokenId, shares);
-					}
-				}
 				baselineExposureKnown = true;
 			}
-			prevExposureShares.clear();
-			for (const [tokenId, shares] of nextShares) {
-				prevExposureShares.set(tokenId, shares);
-			}
+			prevExposureShares = nextShares;
 			// The snapshot cannot be newer than the beginning of its read for
 			// freshness purposes; a slow read must not reset its age on completion.
 			exposure = { rows, startedAtMs, observedAtMs: startedAtMs };
@@ -348,12 +346,21 @@ export function createMarketMakerRuntime(
 		facts: MarketMakerMarketFacts | null;
 	} {
 		for (const fill of input.ownFills ?? []) {
-			if (fill.shares > 0 && Number.isFinite(fill.observedAtMs)) {
-				const prevTs =
-					lastFillAtByToken.get(fill.tokenId) ?? Number.NEGATIVE_INFINITY;
-				if (fill.observedAtMs > prevTs) {
-					lastFillAtByToken.set(fill.tokenId, fill.observedAtMs);
-				}
+			if (!(fill.shares > 0) || !Number.isFinite(fill.observedAtMs)) continue;
+			const prevOrderShares =
+				seenFillSharesByOrder.get(fill.clientOrderId) ?? 0;
+			const fillDelta = Math.max(0, fill.shares - prevOrderShares);
+			if (fillDelta > 1e-9) {
+				seenFillSharesByOrder.set(fill.clientOrderId, fill.shares);
+				unconsumedFillShares.set(
+					fill.tokenId,
+					(unconsumedFillShares.get(fill.tokenId) ?? 0) + fillDelta,
+				);
+			}
+			const prevTs =
+				lastFillAtByToken.get(fill.tokenId) ?? Number.NEGATIVE_INFINITY;
+			if (fill.observedAtMs > prevTs) {
+				lastFillAtByToken.set(fill.tokenId, fill.observedAtMs);
 			}
 		}
 		const mergedRows =
@@ -365,13 +372,6 @@ export function createMarketMakerRuntime(
 						deps.targetId,
 						exposure.startedAtMs,
 					);
-		if (mergedRows !== null) {
-			for (const [tokenId, shares] of sumOwnSharesByToken(mergedRows)) {
-				if (shares > (peakOverlayShares.get(tokenId) ?? 0)) {
-					peakOverlayShares.set(tokenId, shares);
-				}
-			}
-		}
 		const baseAccount: MarketMakerAccountFacts | null =
 			exposure === null || mergedRows === null
 				? null

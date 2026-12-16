@@ -1599,7 +1599,6 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 	});
 
 	it("computes 5 s median fair when >= 3 frames exist in window, ignoring one spiking frame and using latest mid under 3 frames", () => {
-		const stableA = token(A, "Lakers", 0.48, 0.5); // mid 0.49
 		const spikeA = token(A, "Lakers", 0.56, 0.58); // mid 0.57
 		const tokenB = token(B, "Celtics", 0.49, 0.51);
 
@@ -1674,7 +1673,6 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			[B, 0.41],
 		]);
 
-		// Keep unused binding honest check on complement_b median fallback when A spread > 10c.
 		const complementMedian = plan(
 			input({
 				tokens: [
@@ -1691,7 +1689,6 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			}),
 			V1,
 		);
-		expect(stableA.tokenId).toBe(A);
 		expect(complementMedian.diagnostics.fairSource).toBe("complement_b");
 		expect(complementMedian.diagnostics.fairA).toBe(0.5);
 	});
@@ -1922,10 +1919,9 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 
 		// Toxic move inside hold OR pause cancels o-b immediately in both plan and staleOwnedBids.
 		const toxicTokens = [
-			token(A, "Lakers", 0.49, 0.51),
-			token(B, "Celtics", 0.46, 0.48), // ask dropped to 0.48, midA=50 -> B wants 0.49? Use A=52/54, B=46/48:
+			token(A, "Lakers", 0.52, 0.54),
+			token(B, "Celtics", 0.46, 0.48),
 		];
-		toxicTokens[0] = token(A, "Lakers", 0.52, 0.54);
 		const toxicAcct = {
 			holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
 			foreignExposure: [],

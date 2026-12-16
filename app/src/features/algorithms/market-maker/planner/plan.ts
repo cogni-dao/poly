@@ -3,10 +3,11 @@
 
 /**
  * Module: `@features/copy-trade/market-maker/plan`
- * Purpose: Pure `poly.market-maker.two-sided` planner, version 1: RN1's floor
- *   rule (version 0: bid one tick under fair on outcome A and `pairSum - bidA`
- *   on outcome B) plus the realized-leg cap, as post-only BUY quotes, or refuse
- *   with one bounded reason.
+ * Purpose: Pure `poly.market-maker.two-sided` planner (`engineVersion`:
+ *   `"v0"` default = RN1's floor rule + optional realized-leg cap;
+ *   canonical `"v1"` = 5 s smoothed fair, cancel-latency offset `h`, linear
+ *   inventory skew on net shares, zero sunk cost, 30 s filled-leg pause, and
+ *   `requoteTicks` quote-hold), emitting post-only BUY quotes or one bounded refusal.
  * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue
  *   calls. The runtime supplies `nowMs` and every fact. This directory has no
  *   import outside itself; its git tree hash is the planner digest.
@@ -697,6 +698,8 @@ function effectiveV1CapShares(
 	if (
 		!tokenA.metadata ||
 		!tokenB.metadata ||
+		!finitePositive(tokenA.metadata.minOrderShares) ||
+		!finitePositive(tokenB.metadata.minOrderShares) ||
 		bidTicks[0] < 1 ||
 		bidTicks[1] < 1
 	) {
@@ -783,6 +786,195 @@ function smoothedFairTicks(
 	return { rawFairATicks, fairSource };
 }
 
+function applyInventorySkew(
+	baseBids: readonly [number, number],
+	unmatchedShares: readonly [number, number],
+	capDenom: number,
+	maxSkewTicks: number,
+	pairSum: number,
+	scale: number,
+	maxLightTicksBySide?: readonly [number, number],
+): [number, number] {
+	const skewedBids: [number, number] = [baseBids[0], baseBids[1]];
+	const heavyIdx: 0 | 1 | null =
+		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
+	if (
+		heavyIdx === null ||
+		maxSkewTicks <= 0 ||
+		baseBids[0] < 1 ||
+		baseBids[1] < 1
+	) {
+		return skewedBids;
+	}
+	const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+	const ratio =
+		capDenom > EPS ? Math.min(1, unmatchedShares[heavyIdx] / capDenom) : 1;
+	const skewTicks = Math.round(ratio * maxSkewTicks);
+	if (skewTicks <= 0) return skewedBids;
+	const heavyBid = Math.max(1, baseBids[heavyIdx] - skewTicks);
+	const pairSumTicks = Math.floor(pairSum * scale + TICK_EPS);
+	const lightBounds = [baseBids[lightIdx] + skewTicks, pairSumTicks - heavyBid];
+	if (maxLightTicksBySide !== undefined) {
+		lightBounds.push(maxLightTicksBySide[lightIdx]);
+	}
+	skewedBids[heavyIdx] = heavyBid;
+	skewedBids[lightIdx] = Math.min(...lightBounds);
+	return skewedBids;
+}
+
+function pricePairBidsV1(
+	tokens: readonly [
+		Pick<MarketMakerTokenFacts, "tokenId"> &
+			Partial<Pick<MarketMakerTokenFacts, "book" | "bookHistory" | "metadata">>,
+		Pick<MarketMakerTokenFacts, "tokenId"> &
+			Partial<Pick<MarketMakerTokenFacts, "book" | "bookHistory" | "metadata">>,
+	],
+	topA: TickTop,
+	topB: TickTop,
+	scale: number,
+	held: PairHeld,
+	unmatchedShares: readonly [number, number],
+	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
+		Partial<
+			Pick<
+				MarketMakerConfig,
+				"cancelP95Ms" | "sizeShares" | "inventoryCapShares" | "maxSkewTicks"
+			>
+		>,
+	nowMs?: number,
+): PairPricingResult | null {
+	const hCents = cancelOffsetCentsV1(config.cancelP95Ms);
+	if (hCents === null) return null;
+	const fallbackNowMs = Math.max(
+		tokens[0].book?.observedAtMs ?? 0,
+		tokens[1].book?.observedAtMs ?? 0,
+	);
+	const smoothed = smoothedFairTicks(
+		tokens[0],
+		tokens[1],
+		topA,
+		topB,
+		scale,
+		nowMs ?? fallbackNowMs,
+		config.maxSpreadCents,
+	);
+	if (smoothed === null) return null;
+	const hTicks = (hCents / 100) * scale;
+	const rawFairTicks: readonly [number, number] = [
+		smoothed.rawFairATicks,
+		scale - smoothed.rawFairATicks,
+	];
+	const baseBids: readonly [number, number] = [
+		Math.floor(rawFairTicks[0] - hTicks + TICK_EPS),
+		Math.floor(rawFairTicks[1] - hTicks + TICK_EPS),
+	];
+	const capDenom = effectiveV1CapShares(
+		tokens[0],
+		tokens[1],
+		baseBids,
+		scale,
+		config,
+	);
+	const maxLightTicksBySide: readonly [number, number] = [
+		Math.floor(rawFairTicks[0] - 1 + TICK_EPS),
+		Math.floor(rawFairTicks[1] - 1 + TICK_EPS),
+	];
+	const skewedBids = applyInventorySkew(
+		baseBids,
+		unmatchedShares,
+		capDenom,
+		config.maxSkewTicks ?? DEFAULT_MAX_SKEW_TICKS,
+		config.pairSum,
+		scale,
+		maxLightTicksBySide,
+	);
+	const bidTicks: readonly [number, number] = [
+		Math.min(skewedBids[0], topA.ask - 1),
+		Math.min(skewedBids[1], topB.ask - 1),
+	];
+	return {
+		fairATicks: smoothed.rawFairATicks,
+		fairSource: smoothed.fairSource,
+		held,
+		unmatchedShares,
+		capTicks: [null, null],
+		cappedExceedsPairSum:
+			(bidTicks[0] + bidTicks[1]) / scale > config.pairSum + EPS,
+		bidTicks,
+	};
+}
+
+function pricePairBidsV0(
+	topA: TickTop,
+	topB: TickTop,
+	scale: number,
+	held: PairHeld,
+	unmatchedShares: readonly [number, number],
+	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
+		Partial<
+			Pick<
+				MarketMakerConfig,
+				"inventoryCapShares" | "realizedLegCap" | "maxSkewTicks"
+			>
+		>,
+): PairPricingResult | null {
+	const legs = legBidTicks(topA, topB, scale, config);
+	if (legs === null) return null;
+	const denom =
+		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
+	const skewedBids = applyInventorySkew(
+		legs.bidTicks,
+		unmatchedShares,
+		denom,
+		config.maxSkewTicks ?? 0,
+		config.pairSum,
+		scale,
+	);
+	const useRealizedCap = config.realizedLegCap ?? true;
+	const capTicks: readonly (number | null)[] = ([0, 1] as const).map(
+		(index) => {
+			const heavyIdxForCap: 0 | 1 = index === 0 ? 1 : 0;
+			const heavy = held[heavyIdxForCap];
+			const light = held[index];
+			const unmatched = unmatchedShares[heavyIdxForCap];
+			if (!useRealizedCap || !(unmatched > EPS)) return null;
+			const averageCap = config.pairSum - heavy.costUsdc / heavy.shares;
+			const budgetCap =
+				(config.pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) /
+				unmatched;
+			return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
+		},
+	);
+	const cappedBids: readonly [number, number] = [
+		capTicks[0] === null || capTicks[0] === undefined
+			? skewedBids[0]
+			: Math.min(skewedBids[0], capTicks[0]),
+		capTicks[1] === null || capTicks[1] === undefined
+			? skewedBids[1]
+			: Math.min(skewedBids[1], capTicks[1]),
+	];
+	return {
+		fairATicks: legs.fairATicks,
+		fairSource: legs.fairSource,
+		held,
+		unmatchedShares,
+		capTicks,
+		cappedExceedsPairSum:
+			(cappedBids[0] + cappedBids[1]) / scale > config.pairSum + EPS,
+		bidTicks: cappedBids,
+	};
+}
+
+type PairPricingResult = {
+	readonly fairATicks: number;
+	readonly fairSource: "mid_a" | "complement_b";
+	readonly held: PairHeld;
+	readonly unmatchedShares: readonly [number, number];
+	readonly capTicks: readonly (number | null)[];
+	readonly cappedExceedsPairSum: boolean;
+	readonly bidTicks: readonly [number, number];
+};
+
 /**
  * Pure leg bid pricing shared by `planTwoSidedQuotes` and `staleOwnedBids`.
  * - `"v0"` (default): `legBidTicks` + optional `realizedLegCap`.
@@ -813,15 +1005,7 @@ export function pricePairBids(
 			>
 		>,
 	nowMs?: number,
-): {
-	readonly fairATicks: number;
-	readonly fairSource: "mid_a" | "complement_b";
-	readonly held: PairHeld;
-	readonly unmatchedShares: readonly [number, number];
-	readonly capTicks: readonly (number | null)[];
-	readonly cappedExceedsPairSum: boolean;
-	readonly bidTicks: readonly [number, number];
-} | null {
+): PairPricingResult | null {
 	const sumHoldings = (tokenId: string) => {
 		const rows = (account?.holdings ?? []).filter(
 			(holding) =>
@@ -842,157 +1026,22 @@ export function pricePairBids(
 		Math.max(0, held[0].shares - held[1].shares),
 		Math.max(0, held[1].shares - held[0].shares),
 	];
-
 	if (config.engineVersion === "v1") {
-		const hCents = cancelOffsetCentsV1(config.cancelP95Ms);
-		if (hCents === null) return null;
-		const fallbackNowMs = Math.max(
-			tokens[0].book?.observedAtMs ?? 0,
-			tokens[1].book?.observedAtMs ?? 0,
-		);
-		const smoothed = smoothedFairTicks(
-			tokens[0],
-			tokens[1],
+		return pricePairBidsV1(
+			tokens,
 			topA,
 			topB,
 			scale,
-			nowMs ?? fallbackNowMs,
-			config.maxSpreadCents,
-		);
-		if (smoothed === null) return null;
-		const hTicks = (hCents / 100) * scale;
-		const rawFairTicks: readonly [number, number] = [
-			smoothed.rawFairATicks,
-			scale - smoothed.rawFairATicks,
-		];
-		const baseBids: readonly [number, number] = [
-			Math.floor(rawFairTicks[0] - hTicks + TICK_EPS),
-			Math.floor(rawFairTicks[1] - hTicks + TICK_EPS),
-		];
-		const maxSkewTicks = config.maxSkewTicks ?? DEFAULT_MAX_SKEW_TICKS;
-		const skewedBids: [number, number] = [baseBids[0], baseBids[1]];
-		const heavyIdx: 0 | 1 | null =
-			unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-		if (
-			heavyIdx !== null &&
-			maxSkewTicks > 0 &&
-			baseBids[0] >= 1 &&
-			baseBids[1] >= 1
-		) {
-			const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
-			const denom = effectiveV1CapShares(
-				tokens[0],
-				tokens[1],
-				baseBids,
-				scale,
-				config,
-			);
-			const ratio =
-				denom > EPS ? Math.min(1, unmatchedShares[heavyIdx] / denom) : 1;
-			const skewTicks = Math.round(ratio * maxSkewTicks);
-			if (skewTicks > 0) {
-				const heavyBid = Math.max(1, baseBids[heavyIdx] - skewTicks);
-				const pairSumTicks = Math.floor(config.pairSum * scale + TICK_EPS);
-				const maxLightFairTicks = Math.floor(
-					rawFairTicks[lightIdx] - 1 + TICK_EPS,
-				);
-				const lightBid = Math.min(
-					baseBids[lightIdx] + skewTicks,
-					maxLightFairTicks,
-					pairSumTicks - heavyBid,
-				);
-				skewedBids[heavyIdx] = heavyBid;
-				skewedBids[lightIdx] = lightBid;
-			}
-		}
-		const capTicks: readonly (number | null)[] = [null, null];
-		const bidTicks: readonly [number, number] = [
-			Math.min(skewedBids[0], topA.ask - 1),
-			Math.min(skewedBids[1], topB.ask - 1),
-		];
-		return {
-			fairATicks: smoothed.rawFairATicks,
-			fairSource: smoothed.fairSource,
 			held,
 			unmatchedShares,
-			capTicks,
-			cappedExceedsPairSum:
-				(bidTicks[0] + bidTicks[1]) / scale > config.pairSum + EPS,
-			bidTicks,
-		};
+			config,
+			nowMs,
+		);
 	}
-
-	const legs = legBidTicks(topA, topB, scale, config);
-	if (legs === null) return null;
-
-	const maxSkewTicks = config.maxSkewTicks ?? 0;
-	const skewedBids: [number, number] = [legs.bidTicks[0], legs.bidTicks[1]];
-	const heavyIdx: 0 | 1 | null =
-		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-	if (
-		heavyIdx !== null &&
-		maxSkewTicks > 0 &&
-		legs.bidTicks[0] >= 1 &&
-		legs.bidTicks[1] >= 1
-	) {
-		const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
-		const denom =
-			config.inventoryCapShares ??
-			DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
-		const ratio =
-			denom > EPS ? Math.min(1, unmatchedShares[heavyIdx] / denom) : 1;
-		const skewTicks = Math.round(ratio * maxSkewTicks);
-		if (skewTicks > 0) {
-			const heavyBid = Math.max(1, legs.bidTicks[heavyIdx] - skewTicks);
-			const pairSumTicks = Math.floor(config.pairSum * scale + TICK_EPS);
-			const lightBid = Math.min(
-				legs.bidTicks[lightIdx] + skewTicks,
-				pairSumTicks - heavyBid,
-			);
-			skewedBids[heavyIdx] = heavyBid;
-			skewedBids[lightIdx] = lightBid;
-		}
-	}
-
-	// Realized-leg cap (`realizedLegCap`): only lowers a bid, checked per leg against its opposite.
-	const useRealizedCap = config.realizedLegCap ?? true;
-	const capTicks: readonly (number | null)[] = ([0, 1] as const).map(
-		(index) => {
-			const heavyIdxForCap: 0 | 1 = index === 0 ? 1 : 0;
-			const heavy = held[heavyIdxForCap];
-			const light = held[index];
-			const unmatched = unmatchedShares[heavyIdxForCap];
-			if (!useRealizedCap || !(unmatched > EPS)) return null;
-			const averageCap = config.pairSum - heavy.costUsdc / heavy.shares;
-			const budgetCap =
-				(config.pairSum * heavy.shares - heavy.costUsdc - light.costUsdc) /
-				unmatched;
-			return Math.floor(Math.min(averageCap, budgetCap) * scale + TICK_EPS);
-		},
-	);
-	const cappedBids: readonly [number, number] = [
-		capTicks[0] === null || capTicks[0] === undefined
-			? skewedBids[0]
-			: Math.min(skewedBids[0], capTicks[0]),
-		capTicks[1] === null || capTicks[1] === undefined
-			? skewedBids[1]
-			: Math.min(skewedBids[1], capTicks[1]),
-	];
-	const cappedExceedsPairSum =
-		(cappedBids[0] + cappedBids[1]) / scale > config.pairSum + EPS;
-
-	return {
-		fairATicks: legs.fairATicks,
-		fairSource: legs.fairSource,
-		held,
-		unmatchedShares,
-		capTicks,
-		cappedExceedsPairSum,
-		bidTicks: cappedBids,
-	};
+	return pricePairBidsV0(topA, topB, scale, held, unmatchedShares, config);
 }
 
-/** Pure version-1 plan. The runtime supplies `nowMs` and every fact. */
+/** Pure `poly.market-maker.two-sided` planner (`v0` / `v1`). The runtime supplies `nowMs` and every fact. */
 export function planTwoSidedQuotes(
 	input: MarketMakerInput,
 	config: MarketMakerConfig,
@@ -1190,8 +1239,7 @@ export function planTwoSidedQuotes(
 		bidATicks < 1 ||
 		bidBTicks < 1 ||
 		bidATicks > scale - 1 ||
-		bidBTicks > scale - 1 ||
-		(bidATicks + bidBTicks) / scale > config.pairSum + EPS
+		bidBTicks > scale - 1
 	) {
 		return refuse(input, "pair_too_dear", "pair_sum", priced);
 	}
@@ -1230,13 +1278,7 @@ export function planTwoSidedQuotes(
 
 	// Rule 5 — inventory cap on unmatched held shares + `v1` filled-leg pause.
 	const heldCostUsdc = roundUsdc(
-		input.account.holdings
-			.filter(
-				(holding) =>
-					holding.tokenId === tokenA.tokenId ||
-					holding.tokenId === tokenB.tokenId,
-			)
-			.reduce((sum, holding) => sum + holding.costUsdc, 0),
+		pricedLegs.held[0].costUsdc + pricedLegs.held[1].costUsdc,
 	);
 	const sides: { token: MarketMakerTokenFacts; bidTicks: number }[] = [
 		{ token: tokenA, bidTicks: bidATicks },

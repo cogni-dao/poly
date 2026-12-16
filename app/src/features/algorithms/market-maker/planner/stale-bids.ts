@@ -88,7 +88,15 @@ export function staleOwnedBids(
 		}
 		const bid = toTicks(book.bestBid, scale);
 		const ask = toTicks(book.bestAsk, scale);
-		if (bid === null || ask === null || bid >= ask) return [];
+		if (
+			bid === null ||
+			ask === null ||
+			bid < 1 ||
+			ask > scale - 1 ||
+			bid >= ask
+		) {
+			return [];
+		}
 		tops.push({ bid, ask });
 	}
 	const [topA, topB] = tops as [TickTop, TickTop];
