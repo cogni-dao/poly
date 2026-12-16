@@ -9,6 +9,7 @@ import type {
 	OrderTradeFills,
 	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
+import { MAKER_HEARTBEAT_INTERVAL_MS } from "@cogni/poly-node-contracts";
 import {
 	type LedgerMode,
 	type OrderLedger,
@@ -476,7 +477,11 @@ export function startMakerControlRuntime(deps: {
 			};
 			enabledObservations.set(account, state);
 		}
-		if (state.pending || performance.now() - state.at < 5_000) return;
+		if (
+			state.pending ||
+			performance.now() - state.at < MAKER_HEARTBEAT_INTERVAL_MS
+		)
+			return;
 		state.pending = true;
 		const snapshot = state;
 		void Promise.resolve(
@@ -872,7 +877,8 @@ export function startMakerControlRuntime(deps: {
 							!row.desiredEnabled &&
 							!acknowledging.has(account) &&
 							(snapshot.observedAt === 0 ||
-								performance.now() - snapshot.observedAt >= 5_000)
+								performance.now() - snapshot.observedAt >=
+									MAKER_HEARTBEAT_INTERVAL_MS)
 						) {
 							acknowledging.add(account);
 							const status =
@@ -993,7 +999,8 @@ export function startMakerControlRuntime(deps: {
 						} else if (
 							!confirmed &&
 							(snapshot.status === "STOPPED" ||
-								performance.now() - snapshot.observedAt >= 5_000 ||
+								performance.now() - snapshot.observedAt >=
+									MAKER_HEARTBEAT_INTERVAL_MS ||
 								snapshot.observedAt === 0)
 						) {
 							await observe(row, {

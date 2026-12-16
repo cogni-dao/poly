@@ -397,6 +397,9 @@ export const PolyAlgorithmSlateSchema = z.object({
 });
 export type PolyAlgorithmSlate = z.infer<typeof PolyAlgorithmSlateSchema>;
 
+export const MAKER_HEARTBEAT_INTERVAL_MS = 5_000;
+export const MAKER_OBSERVATION_TTL_MS = 30_000;
+
 export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 	id: "poly.account.algorithms.v1",
 	summary: "Read account algorithm assignments",
@@ -404,6 +407,7 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 	output: z.object({
 		billing_account_id: z.string(),
 		environment: z.string(),
+		evaluatedAt: z.string().optional(),
 		algorithms: z.array(
 			z.object({
 				assignmentId: z.string(),

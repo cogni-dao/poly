@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import {
+	MAKER_OBSERVATION_TTL_MS,
 	MarketMakerControlPolicySchema,
 	PolyAlgorithmSlateSchema,
 	type polyAccountReadAlgorithmsOperation,
@@ -74,6 +75,7 @@ export const algorithmInventoryHandler =
 			slate?: unknown;
 		}>;
 		const truncated = rawRows.length > 100;
+		const now = Date.now();
 		const algorithms: ReadOutput["algorithms"] = rawRows
 			.slice(0, 100)
 			.map((row) => {
@@ -86,7 +88,6 @@ export const algorithmInventoryHandler =
 				const riskStartTime = row.risk_start
 					? new Date(row.risk_start).getTime()
 					: Number.NaN;
-				const now = Date.now();
 				const isConfirmedStopped =
 					row.desired_enabled === 0 &&
 					row.stop_status === "STOPPED" &&
@@ -104,7 +105,7 @@ export const algorithmInventoryHandler =
 							? "revision_mismatch"
 							: time > now
 								? "future_timestamp"
-								: now - time >= 10_000 && !isConfirmedStopped
+								: now - time >= MAKER_OBSERVATION_TTL_MS && !isConfirmedStopped
 									? "stale"
 									: !(row.desired_enabled === 1
 												? row.stop_status === "ENABLED"
@@ -147,7 +148,7 @@ export const algorithmInventoryHandler =
 							: null,
 						freshUntil:
 							Number.isFinite(time) && !(isConfirmedStopped && reason === null)
-								? new Date(time + 10_000).toISOString()
+								? new Date(time + MAKER_OBSERVATION_TTL_MS).toISOString()
 								: null,
 						availabilityReason: reason,
 						slate: parsedSlate?.success ? parsedSlate.data : null,
@@ -238,6 +239,7 @@ export const algorithmInventoryHandler =
 		return {
 			billing_account_id: accountId,
 			environment,
+			evaluatedAt: new Date(now).toISOString(),
 			algorithms: [...algorithms, ...copies],
 			complete: !truncated && !copyTruncated,
 		};
@@ -278,7 +280,7 @@ export const createAlgorithmApplyHandler =
 		}
 
 		const rows = await tx.execute(
-			sql`select c.environment, c.revision, c.desired_enabled, c.config, c.risk_start, o.observed_revision, o.stop_status, (o.observed_at >= now() - interval '10 seconds' and o.observed_at <= now()) as observation_fresh, exists (select 1 from poly_wallet_connections w where w.billing_account_id=c.billing_account_id and w.revoked_at is null) as has_wallet_connection from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.algorithm_id=${input.algorithm_id} and c.environment=${environment} limit 1 for update of c`,
+			sql`select c.environment, c.revision, c.desired_enabled, c.config, c.risk_start, o.observed_revision, o.stop_status, (o.observed_at >= now() - make_interval(secs => ${MAKER_OBSERVATION_TTL_MS / 1000}) and o.observed_at <= now()) as observation_fresh, exists (select 1 from poly_wallet_connections w where w.billing_account_id=c.billing_account_id and w.revoked_at is null) as has_wallet_connection from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.algorithm_id=${input.algorithm_id} and c.environment=${environment} limit 1 for update of c`,
 		);
 		const control = (
 			rows as unknown as Array<{

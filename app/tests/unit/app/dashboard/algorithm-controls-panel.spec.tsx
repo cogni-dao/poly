@@ -3,8 +3,15 @@
 
 /** AlgorithmControlsPanel + MakerActivityCard unit tests. @vitest-environment jsdom */
 
+import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+	act,
+	fireEvent,
+	render,
+	screen,
+	waitFor,
+} from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountAlgorithm } from "@/app/(app)/dashboard/_api/fetchAccountAlgorithms";
@@ -131,8 +138,11 @@ describe("deriveAlgorithmState", () => {
 					},
 				},
 				now,
-			).badgeLabel,
-		).toBe("UNCONFIRMED");
+			),
+		).toMatchObject({
+			badgeLabel: "UNCONFIRMED",
+			detail: "Stale obs (>30s)",
+		});
 
 		expect(
 			deriveAlgorithmState(
@@ -163,7 +173,11 @@ describe("deriveAlgorithmState", () => {
 			).badgeLabel,
 		).toBe("STOPPED");
 
-		// Client-side freshUntil expiry still degrades ENABLED / STOPPING to UNCONFIRMED.
+		// Exact boundary (freshUntil === nowMs) & expiry degrade ENABLED / STOPPING to UNCONFIRMED.
+		expect(
+			deriveAlgorithmState(base, Date.parse("2026-12-15T00:00:05.000Z"))
+				.badgeLabel,
+		).toBe("UNCONFIRMED");
 		expect(
 			deriveAlgorithmState(base, Date.parse("2026-12-15T00:00:10.000Z"))
 				.badgeLabel,
@@ -214,7 +228,9 @@ describe("AlgorithmControlsPanel", () => {
 										buildSha: "e4dc5a42c1bc",
 										status: "STOPPED",
 										observedAt: new Date().toISOString(),
-										freshUntil: new Date(Date.now() + 10_000).toISOString(),
+										freshUntil: new Date(
+											Date.now() + MAKER_OBSERVATION_TTL_MS,
+										).toISOString(),
 										availabilityReason: null,
 									},
 								},
@@ -302,6 +318,91 @@ describe("AlgorithmControlsPanel", () => {
 		});
 		expect(screen.queryByText("UNCONFIGURED")).not.toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+	});
+
+	it("stays ENABLED under browser clock skew via evaluatedAt offset and still flips UNCONFIRMED when hung fetches miss freshUntil (bug.5157)", async () => {
+		vi.useFakeTimers();
+		try {
+			const serverNowMs = Date.parse("2026-12-16T00:00:00.000Z");
+			// Client clock runs 45s ahead of server UTC — beyond the 30s TTL without offset compensation.
+			vi.setSystemTime(serverNowMs + 45_000);
+
+			let callCount = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (input: RequestInfo | URL) => {
+					const url = String(input);
+					if (url.includes("/api/v1/poly/account/algorithms")) {
+						callCount += 1;
+						if (callCount === 1) {
+							return new Response(
+								JSON.stringify({
+									billing_account_id: "acct-1",
+									environment: "production",
+									evaluatedAt: new Date(serverNowMs).toISOString(),
+									complete: true,
+									algorithms: [
+										{
+											assignmentId: "market-maker:production",
+											algorithmId: "poly.market-maker.two-sided",
+											desiredEnabled: true,
+											revision: 6,
+											configStatus: "available",
+											effectiveConfig: VALID_POLICY,
+											riskStartMs: 1_700_000_000_000,
+											stopStatus: null,
+											stopObservedAt: null,
+											observation: {
+												observedRevision: 6,
+												leaderEpoch: 1,
+												buildSha: "84ce581505",
+												status: "ENABLED",
+												observedAt: new Date(serverNowMs - 5_000).toISOString(),
+												freshUntil: new Date(
+													serverNowMs + MAKER_OBSERVATION_TTL_MS - 5_000,
+												).toISOString(),
+												availabilityReason: null,
+											},
+										},
+									],
+								}),
+								{
+									status: 200,
+									headers: { "Content-Type": "application/json" },
+								},
+							);
+						}
+						// Second refetch hangs indefinitely while local timer reaches freshUntil.
+						return await new Promise<Response>(() => {});
+					}
+					return new Response(JSON.stringify({ connected: false }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}),
+			);
+
+			renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(100);
+			});
+			expect(screen.getByText("ENABLED")).toBeInTheDocument();
+
+			// Advance past 5s refetch interval (fetch hangs in-flight) but still inside 25s remaining TTL.
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(10_000);
+			});
+			expect(screen.getByText("ENABLED")).toBeInTheDocument();
+
+			// Advance past the remaining 25s server TTL while the refetch is still hung: flips UNCONFIRMED.
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(16_000);
+			});
+			expect(screen.getByText("UNCONFIRMED")).toBeInTheDocument();
+			expect(screen.getByText("Stale obs (>30s)")).toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

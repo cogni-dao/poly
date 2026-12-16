@@ -43,9 +43,24 @@ export type AccountAlgorithm = {
 export type AccountAlgorithms = {
 	billing_account_id: string;
 	environment: string;
+	evaluatedAt?: string;
 	algorithms: AccountAlgorithm[];
 	complete: boolean;
 };
+
+const receivedAtByInventory = new WeakMap<AccountAlgorithms, number>();
+
+/** Server-minus-client clock offset (ms) for an inventory snapshot, or 0 if unevaluated. */
+export function getAlgorithmsClockOffsetMs(
+	data: AccountAlgorithms | undefined,
+	fallbackClientMs: number,
+): number {
+	if (!data?.evaluatedAt) return 0;
+	const evaluatedAtMs = Date.parse(data.evaluatedAt);
+	if (!Number.isFinite(evaluatedAtMs)) return 0;
+	const receivedAtMs = receivedAtByInventory.get(data) ?? fallbackClientMs;
+	return evaluatedAtMs - receivedAtMs;
+}
 
 export type ApplyAlgorithmActionInput =
 	| {
@@ -126,7 +141,11 @@ export async function fetchAccountAlgorithms(): Promise<AccountAlgorithms> {
 	if (!response.ok) {
 		throw await readErrorDetails(response, "Failed to load algorithms");
 	}
-	return response.json();
+	const data = (await response.json()) as AccountAlgorithms;
+	if (data && typeof data === "object") {
+		receivedAtByInventory.set(data, Date.now());
+	}
+	return data;
 }
 
 export async function applyAlgorithmAction(
