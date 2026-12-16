@@ -59,6 +59,7 @@ import { ExecutionActivityCard } from "./_components/ExecutionActivityCard";
 import { MakerActivityCard } from "./_components/MakerActivityCard";
 import { OperatorWalletChartsRow } from "./_components/OperatorWalletChartsRow";
 import { TradingWalletCard } from "./_components/TradingWalletCard";
+import { DashboardPrincipalProvider } from "./_hooks/useDashboardPrincipal";
 import {
   invalidateWalletDashboardSnapshot,
   WALLET_DASHBOARD_QUERY_KEY,
@@ -277,7 +278,9 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
         <ExecutionActivityCard principalId={principalId} />
         <OperatorWalletChartsRow />
       </WalletDashboardProvider>
-      <MakerActivityCard />
+      <DashboardPrincipalProvider principalId={principalId}>
+        <MakerActivityCard />
+      </DashboardPrincipalProvider>
 
       {/* Two-column section: Agents + Work (demoted below the trading cards) */}
       <div className="grid gap-6 lg:grid-cols-2">

@@ -16,9 +16,10 @@
 
 "use client";
 
-import type {
-	PolyAccountRecentAttemptsQuery,
-	PolyCopyTradeAttempt,
+import {
+	MARKET_MAKER_ALGORITHM_ID,
+	type PolyAccountRecentAttemptsQuery,
+	type PolyCopyTradeAttempt,
 } from "@cogni/poly-node-contracts";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactElement, useEffect, useState } from "react";
@@ -37,7 +38,13 @@ import {
 	ToggleGroupItem,
 } from "@/components";
 import { cn } from "@/shared/util/cn";
+import {
+	accountAlgorithmsQueryOptions,
+	getAlgorithmsClockOffsetMs,
+} from "../_api/fetchAccountAlgorithms";
 import { fetchCopyTradeAttempts } from "../_api/fetchCopyTradeAttempts";
+import { useDashboardPrincipal } from "../_hooks/useDashboardPrincipal";
+import { deriveAlgorithmState } from "./AlgorithmControlsPanel";
 import { summarizeLedgerError } from "./summarizeLedgerError";
 
 const REFETCH_MS = 15_000;
@@ -129,10 +136,21 @@ function detailLabel(row: PolyCopyTradeAttempt): string {
 	return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
-export function MakerActivityCard(): ReactElement {
+export function MakerActivityCard({
+	principalId,
+}: {
+	principalId?: string;
+} = {}): ReactElement {
+	const contextPrincipalId = useDashboardPrincipal();
+	const resolvedPrincipalId = principalId ?? contextPrincipalId;
 	const [outcome, setOutcome] = useState<OutcomeFilter>("all");
+	const [nowMs, setNowMs] = useState<number | null>(null);
+	const [mountClientMs, setMountClientMs] = useState<number | null>(null);
 
 	useEffect(() => {
+		const mountedAt = Date.now();
+		setMountClientMs(mountedAt);
+		setNowMs(mountedAt);
 		const param = new URLSearchParams(window.location.search).get("maker");
 		if (param === "placed" || param === "error" || param === "all") {
 			setOutcome(param);
@@ -159,9 +177,94 @@ export function MakerActivityCard(): ReactElement {
 			}),
 		refetchInterval: REFETCH_MS,
 	});
+	const algorithmsInventory = useQuery({
+		...accountAlgorithmsQueryOptions(resolvedPrincipalId ?? "anonymous"),
+		enabled: Boolean(resolvedPrincipalId),
+	});
+	const maker = algorithmsInventory.data?.algorithms.find(
+		(item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID,
+	);
+	const freshUntilMs = maker?.observation?.freshUntil
+		? Date.parse(maker.observation.freshUntil)
+		: Number.NaN;
+	const inventoryData = algorithmsInventory.data;
+	useEffect(() => {
+		if (!Number.isFinite(freshUntilMs)) return;
+		const now = Date.now();
+		const offsetMs = getAlgorithmsClockOffsetMs(
+			inventoryData,
+			mountClientMs ?? now,
+		);
+		const remaining = freshUntilMs - (now + offsetMs);
+		if (remaining <= 0) {
+			setNowMs(now);
+			return;
+		}
+		const timer = setTimeout(() => setNowMs(Date.now()), remaining + 250);
+		return () => clearTimeout(timer);
+	}, [freshUntilMs, inventoryData, mountClientMs]);
+
+	const clockOffsetMs =
+		nowMs === null
+			? 0
+			: getAlgorithmsClockOffsetMs(inventoryData, mountClientMs ?? nowMs);
+	const effectiveNowMs =
+		nowMs === null ? Number.NEGATIVE_INFINITY : nowMs + clockOffsetMs;
+	const makerState = deriveAlgorithmState(maker, effectiveNowMs);
 
 	const rows = data?.attempts ?? [];
 	const freshness = data?.freshness;
+	const ageLabel = freshness?.most_recent_attempt_at
+		? freshness.staleness_seconds !== null
+			? formatDecisionAge(freshness.staleness_seconds)
+			: formatAttemptTime(freshness.most_recent_attempt_at)
+		: null;
+	const hasMakerRuntimeStatus = Boolean(
+		resolvedPrincipalId && inventoryData && maker,
+	);
+	const makerIsHealthyActive =
+		hasMakerRuntimeStatus && makerState.badgeLabel === "ENABLED";
+	const makerIsStalled =
+		hasMakerRuntimeStatus &&
+		maker?.desiredEnabled === true &&
+		(maker.observation?.availabilityReason != null ||
+			makerState.badgeLabel !== "ENABLED");
+	const freshnessLabel = (() => {
+		if (makerIsStalled) {
+			return {
+				text: ageLabel
+					? `Stalled · ${ageLabel}`
+					: makerState.detail
+						? `Stalled · ${makerState.detail}`
+						: "Stalled",
+				destructive: true,
+			};
+		}
+		if (makerIsHealthyActive) {
+			if (
+				freshness?.status === "stale" ||
+				freshness?.status === "never_attempted"
+			) {
+				return {
+					text: ageLabel ? `Active · idle · ${ageLabel}` : "Active · idle",
+					destructive: false,
+				};
+			}
+			return ageLabel ? { text: ageLabel, destructive: false } : null;
+		}
+		if (hasMakerRuntimeStatus && maker?.desiredEnabled === false) {
+			return rows.length > 0 && ageLabel
+				? { text: ageLabel, destructive: false }
+				: null;
+		}
+		if (rows.length > 0 && ageLabel) {
+			return {
+				text: `${freshness?.status === "stale" ? "Stale · " : ""}${ageLabel}`,
+				destructive: freshness?.status === "stale",
+			};
+		}
+		return null;
+	})();
 	const errorCount = rows.filter(
 		(r) =>
 			r.decision.outcome === "error" ||
@@ -180,19 +283,16 @@ export function MakerActivityCard(): ReactElement {
 							{errorCount} errored
 						</span>
 					) : null}
-					{rows.length > 0 && freshness?.most_recent_attempt_at ? (
+					{freshnessLabel ? (
 						<span
 							className={cn(
 								"text-xs",
-								freshness.status === "stale"
+								freshnessLabel.destructive
 									? "text-destructive"
 									: "text-muted-foreground",
 							)}
 						>
-							{freshness.status === "stale" ? "Stale · " : ""}
-							{freshness.staleness_seconds !== null
-								? formatDecisionAge(freshness.staleness_seconds)
-								: formatAttemptTime(freshness.most_recent_attempt_at)}
+							{freshnessLabel.text}
 						</span>
 					) : null}
 				</div>

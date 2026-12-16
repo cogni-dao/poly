@@ -31,12 +31,14 @@
 
 "use client";
 
-import type {
-  PolyAlgorithmSlate,
-  PolyWalletOverviewInterval,
-  WalletExecutionMarketGroup,
+import {
+  MARKET_MAKER_ALGORITHM_ID,
+  MarketMakerControlPolicySchema,
+  type PolyAlgorithmSlate,
+  type PolyWalletOverviewInterval,
+  type WalletExecutionMakerConditionStats,
+  type WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
-import { MARKET_MAKER_ALGORITHM_ID } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type ReactElement,
@@ -50,6 +52,7 @@ import {
   type StatusFilter,
 } from "@/app/(app)/_components/markets-table";
 import {
+  enrichClosedMarketGroups,
   mergeMarketsWithSlate,
   type OurMarketsStageFilter,
 } from "@/app/(app)/_components/markets-table/mergeSlate";
@@ -174,10 +177,34 @@ export function ExecutionActivityCard({
   const algorithmList = Array.isArray(algorithmsInventory.data?.algorithms)
     ? algorithmsInventory.data.algorithms
     : [];
-  const makerSlate =
-    algorithmList.find((item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID)
-      ?.observation?.slate ?? null;
+  const makerItem = algorithmList.find(
+    (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
+  );
+  const makerSlate = makerItem?.observation?.slate ?? null;
+  const parsedMakerPolicy = useMemo(() => {
+    if (!makerItem?.effectiveConfig) return null;
+    const parsed = MarketMakerControlPolicySchema.safeParse(
+      makerItem.effectiveConfig
+    );
+    return parsed.success ? parsed.data : null;
+  }, [makerItem?.effectiveConfig]);
+  const maxTargetedMarkets = useMemo(() => {
+    if (!parsedMakerPolicy) return null;
+    const { market, maxMarkets } = parsedMakerPolicy;
+    if (market.kind === "ranked_universe") {
+      const clampedSlots = Math.max(1, market.liveSlots);
+      return Math.min(clampedSlots, maxMarkets ?? clampedSlots);
+    }
+    return maxMarkets;
+  }, [parsedMakerPolicy]);
   const executionData = dashboard.data?.execution;
+  const makerStatsByCondition = useMemo(() => {
+    const map = new Map<string, WalletExecutionMakerConditionStats>();
+    for (const stat of executionData?.maker_condition_stats ?? []) {
+      map.set(stat.conditionId.toLowerCase(), stat);
+    }
+    return map;
+  }, [executionData?.maker_condition_stats]);
   const isPaperAccount = dashboard.data?.overview?.account_kind === "paper";
   const actionsAllowed = dashboard.data?.facts.positions.actionsAllowed === true;
   useEffect(() => {
@@ -309,6 +336,8 @@ export function ExecutionActivityCard({
           <MarketGroupsPanel
             groups={executionData?.market_groups ?? []}
             slate={makerSlate}
+            makerStatsByCondition={makerStatsByCondition}
+            maxTargetedMarkets={maxTargetedMarkets}
             warnings={executionData?.warnings ?? []}
             isLoading={isExecutionLoading}
             isError={isExecutionError}
@@ -324,6 +353,8 @@ export function ExecutionActivityCard({
 function MarketGroupsPanel({
   groups,
   slate,
+  makerStatsByCondition,
+  maxTargetedMarkets,
   warnings,
   isLoading,
   isError,
@@ -332,6 +363,8 @@ function MarketGroupsPanel({
 }: {
   groups: readonly WalletExecutionMarketGroup[];
   slate: PolyAlgorithmSlate | null;
+  makerStatsByCondition: ReadonlyMap<string, WalletExecutionMakerConditionStats>;
+  maxTargetedMarkets: number | null;
   warnings: readonly { code: string; message: string }[];
   isLoading: boolean;
   isError: boolean;
@@ -339,14 +372,24 @@ function MarketGroupsPanel({
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<OurMarketsStageFilter>("all");
+  const [showBench, setShowBench] = useState(false);
   const { allRows, activeRows, upcomingRows, closedRows } = useMemo(
     () => ({
-      allRows: mergeMarketsWithSlate(groups, slate, "all"),
-      activeRows: mergeMarketsWithSlate(groups, slate, "active"),
-      upcomingRows: mergeMarketsWithSlate(groups, slate, "upcoming"),
-      closedRows: groups.filter((group) => group.status === "closed"),
+      allRows: mergeMarketsWithSlate(groups, slate, "all", {
+        makerStatsByCondition,
+        maxTargetedMarkets,
+      }),
+      activeRows: mergeMarketsWithSlate(groups, slate, "active", {
+        makerStatsByCondition,
+        maxTargetedMarkets,
+      }),
+      upcomingRows: mergeMarketsWithSlate(groups, slate, "upcoming", {
+        makerStatsByCondition,
+        maxTargetedMarkets,
+      }),
+      closedRows: enrichClosedMarketGroups(groups, makerStatsByCondition),
     }),
-    [groups, slate]
+    [groups, slate, makerStatsByCondition, maxTargetedMarkets]
   );
 
   if (isError) {
@@ -363,11 +406,16 @@ function MarketGroupsPanel({
   const closedInventoryUnavailable =
     exposureUnavailable ||
     warnings.some((warning) => CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code));
+  const topKUpcomingRows = upcomingRows.filter(
+    (row) => row.slate?.isTargetedTopK !== false
+  );
+  const benchCount = upcomingRows.length - topKUpcomingRows.length;
+  const displayedUpcomingRows = showBench ? upcomingRows : topKUpcomingRows;
   const displayedRows =
     statusFilter === "active"
       ? activeRows
       : statusFilter === "upcoming"
-        ? upcomingRows
+        ? displayedUpcomingRows
         : allRows;
 
   return (
@@ -379,6 +427,7 @@ function MarketGroupsPanel({
             size="sm"
             variant="outline"
             value={statusFilter}
+            className="flex-wrap"
             onValueChange={(value) => {
               if (
                 value === "all" ||
@@ -418,12 +467,25 @@ function MarketGroupsPanel({
               </span>
             </ToggleGroupItem>
           </ToggleGroup>
-          {slate ? (
-            <span className="font-mono text-muted-foreground text-xs tabular-nums">
-              {slate.counts.active} quoting · {slate.counts.prepared} prepared ·{" "}
-              {slate.counts.eligible} eligible
-            </span>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            {statusFilter === "upcoming" && benchCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => setShowBench((prev) => !prev)}
+                className="rounded-md border px-2.5 py-1 font-mono text-muted-foreground text-xs transition-colors hover:bg-muted/50 hover:text-foreground"
+              >
+                {showBench
+                  ? `Hide bench (${benchCount})`
+                  : `Show bench (${benchCount})`}
+              </button>
+            ) : null}
+            {slate ? (
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                {slate.counts.active} quoting · {slate.counts.prepared} prepared ·{" "}
+                {slate.counts.eligible} eligible
+              </span>
+            ) : null}
+          </div>
         </div>
         {statusFilter === "closed" ? (
           <>
@@ -449,7 +511,7 @@ function MarketGroupsPanel({
               />
             )}
           </>
-        ) : exposureUnavailable && displayedRows.length === 0 ? (
+        ) : exposureUnavailable && displayedRows.length === 0 && benchCount === 0 ? (
           <p
             className="py-6 text-center text-muted-foreground text-sm"
             role="status"
@@ -468,6 +530,11 @@ function MarketGroupsPanel({
               isLoading={isLoading}
               showCopyColumns={false}
               showSlateColumns
+              emptyMessage={
+                statusFilter === "upcoming" && benchCount > 0 && !showBench
+                  ? "All targeted slots are active."
+                  : undefined
+              }
             />
           </div>
         )}
@@ -553,6 +620,7 @@ function PositionsPanel({
             size="sm"
             variant="outline"
             value={statusFilter}
+            className="flex-wrap"
             onValueChange={(value) => {
               if (value === "live" || value === "closed")
                 setStatusFilter(value);

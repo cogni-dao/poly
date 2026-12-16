@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/wallet-analysis/server/maker-condition-stats-read`
+ * Purpose: Bounded, set-based SQL aggregation of per-condition market-maker
+ *   stats (`poly.market-maker.two-sided`) for both `poly.wallet.dashboard.v1`
+ *   and `poly.account.maker-ledger-snapshot.v1`.
+ * Scope: Pure SQL reads inside the caller's `REPEATABLE READ READ ONLY`
+ *   transaction (or savepoint). No HTTP calls, no service-role handles.
+ * Invariants:
+ *   - ACCOUNT_AND_MODE_EXPLICIT: every query filters explicitly by
+ *     `billing_account_id`, `mode`, and `algorithm_id = 'poly.market-maker.two-sided'`.
+ *   - BOUNDED_SQL: input `conditionIds` are normalized, deduped, and capped at
+ *     224; `readMakerSlateConditionIds` caps slate extraction at 24. Executes
+ *     at most 2 set-based queries (fills + resting open orders CTE; lateral
+ *     latest decision). Zero N+1, zero wholesale `intent` TOAST reads.
+ *   - SHARED_LEDGER_PREDICATES: reuses `restingOrder`,
+ *     `activeRestingPositionLifecycle`, and `pendingCutoffSql` from
+ *     `@/shared/db/order-ledger-predicates`.
+ *   - NO_FABRICATED_ZERO: query errors propagate so callers (via `optionalRead`)
+ *     withhold stats instead of fabricating zeroes.
+ * Links: story.5040, task.1791071104, task.1791071106
+ * @public
+ */
+
+import { createHash } from "node:crypto";
+import {
+	polyAlgorithmObservations,
+	polyCopyTradeDecisions,
+	polyCopyTradeFills,
+} from "@cogni/db-schema/copy-trade";
+import type {
+	WalletExecutionMakerConditionStats,
+	WalletExecutionMakerQuoteLeg,
+} from "@cogni/poly-node-contracts";
+import { type SQL, sql } from "drizzle-orm";
+import {
+	activeRestingPositionLifecycle,
+	pendingCutoffSql,
+	restingOrder,
+} from "@/shared/db/order-ledger-predicates";
+
+export const MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
+export const MAKER_CONDITION_STATS_MAX_CONDITIONS = 224 as const;
+export const MAKER_SLATE_MAX_CONDITIONS = 24 as const;
+
+type ExecuteDb = {
+	execute(query: SQL): Promise<unknown>;
+};
+
+type FillsAndRestingRow = {
+	condition_id: string;
+	buy_fills_count: number | string;
+	sell_fills_count: number | string;
+	open_orders_count: number | string;
+	resting_quotes: unknown;
+};
+
+type LatestDecisionRow = {
+	condition_id: string;
+	outcome: string | null;
+	reason: string | null;
+	decided_at: Date | string | null;
+	plan_status: string | null;
+	plan_detail: string | null;
+	plan_quotes: unknown;
+};
+
+function rowsOf<T>(result: unknown): T[] {
+	return Array.isArray(result)
+		? (result as T[])
+		: (((result as { rows?: T[] }).rows ?? []) as T[]);
+}
+
+function toIsoOrNull(value: Date | string | null | undefined): string | null {
+	if (!value) return null;
+	const date = value instanceof Date ? value : new Date(value);
+	return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function nonnegativeInt(value: unknown): number {
+	const parsed = typeof value === "number" ? value : Number(value ?? 0);
+	return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+}
+
+/** Normalize condition IDs to deduped lowercase values, capped at `limit`. */
+export function normalizeMakerConditionIds(
+	conditionIds: readonly string[],
+	limit: number = MAKER_CONDITION_STATS_MAX_CONDITIONS,
+): string[] {
+	if (limit <= 0 || conditionIds.length === 0) return [];
+	const seen = new Set<string>();
+	for (const raw of conditionIds) {
+		if (typeof raw !== "string") continue;
+		const normalized = raw
+			.trim()
+			.toLowerCase()
+			.replace(/^prediction-market:polymarket:/, "");
+		if (normalized.length === 0) continue;
+		seen.add(normalized);
+		if (seen.size >= limit) break;
+	}
+	return [...seen];
+}
+
+function parseQuoteLegs(
+	raw: unknown,
+	defaultOpenOrdersCount: number,
+): WalletExecutionMakerQuoteLeg[] {
+	const parsed =
+		typeof raw === "string"
+			? (() => {
+					try {
+						return JSON.parse(raw) as unknown;
+					} catch {
+						return [];
+					}
+				})()
+			: raw;
+	if (!Array.isArray(parsed)) return [];
+	const legs: WalletExecutionMakerQuoteLeg[] = [];
+	for (const entry of parsed) {
+		if (!entry || typeof entry !== "object") continue;
+		const record = entry as Record<string, unknown>;
+		const rawTokenId = record.tokenId ?? record.token_id;
+		const tokenId = typeof rawTokenId === "string" ? rawTokenId.trim() : "";
+		const rawLimitPrice = record.limitPrice ?? record.limit_price;
+		if (
+			rawLimitPrice === null ||
+			rawLimitPrice === undefined ||
+			(typeof rawLimitPrice === "string" && rawLimitPrice.trim() === "")
+		) {
+			continue;
+		}
+		const limitPrice = Number(rawLimitPrice);
+		if (
+			tokenId.length === 0 ||
+			!Number.isFinite(limitPrice) ||
+			limitPrice < 0 ||
+			limitPrice > 1
+		) {
+			continue;
+		}
+		const outcome =
+			typeof record.outcome === "string" && record.outcome.trim().length > 0
+				? record.outcome.trim()
+				: null;
+		const side =
+			typeof record.side === "string" && record.side.trim().length > 0
+				? record.side.trim().toUpperCase()
+				: "BUY";
+		const rawShares = record.shares;
+		const sharesNumber =
+			rawShares === null || rawShares === undefined || rawShares === ""
+				? null
+				: Number(rawShares);
+		const shares =
+			sharesNumber !== null &&
+			Number.isFinite(sharesNumber) &&
+			sharesNumber >= 0
+				? sharesNumber
+				: null;
+		const rawOpenOrdersCount =
+			record.openOrdersCount ?? record.open_orders_count;
+		const openOrdersCount =
+			rawOpenOrdersCount !== undefined && rawOpenOrdersCount !== null
+				? nonnegativeInt(rawOpenOrdersCount)
+				: defaultOpenOrdersCount;
+		legs.push({
+			tokenId,
+			outcome,
+			side,
+			limitPrice,
+			shares,
+			openOrdersCount,
+		});
+	}
+	return legs;
+}
+
+/**
+ * Read up to 24 conditionIds from the latest `poly_algorithm_observations.slate`
+ * for `(billingAccountId, environment, 'poly.market-maker.two-sided')`.
+ */
+export async function readMakerSlateConditionIds(
+	db: ExecuteDb,
+	billingAccountId: string,
+	environment = "local",
+): Promise<string[]> {
+	const rows = rowsOf<{ slate: unknown }>(
+		await db.execute(sql`
+			SELECT ${polyAlgorithmObservations.slate} AS slate
+			FROM ${polyAlgorithmObservations}
+			WHERE ${polyAlgorithmObservations.billingAccountId} = ${billingAccountId}
+				AND ${polyAlgorithmObservations.environment} = ${environment}
+				AND ${polyAlgorithmObservations.algorithmId} = ${MAKER_ALGORITHM_ID}
+			LIMIT 1
+		`),
+	);
+	const rawSlate = rows[0]?.slate;
+	if (!rawSlate || typeof rawSlate !== "object" || !("items" in rawSlate)) {
+		return [];
+	}
+	const items = (rawSlate as { items?: unknown }).items;
+	if (!Array.isArray(items)) return [];
+	const conditionIds: string[] = [];
+	for (const item of items) {
+		if (
+			item &&
+			typeof item === "object" &&
+			"conditionId" in item &&
+			typeof (item as { conditionId?: unknown }).conditionId === "string"
+		) {
+			conditionIds.push((item as { conditionId: string }).conditionId);
+		}
+	}
+	return normalizeMakerConditionIds(conditionIds, MAKER_SLATE_MAX_CONDITIONS);
+}
+
+/** Build Query A (fills counts + resting open orders over `poly_copy_trade_fills`). */
+export function buildMakerFillsAndRestingOrdersQuery(input: {
+	billingAccountId: string;
+	mode: "live" | "paper";
+	conditionIds: readonly string[];
+}): SQL {
+	const md5Cids = input.conditionIds.map((cid) =>
+		createHash("md5").update(cid).digest("hex"),
+	);
+	const cidsArraySql = sql`ARRAY[${sql.join(
+		input.conditionIds.map((cid) => sql`${cid}`),
+		sql`, `,
+	)}]::text[]`;
+	const md5ArraySql = sql`ARRAY[${sql.join(
+		md5Cids.map((digest) => sql`${digest}`),
+		sql`, `,
+	)}]::text[]`;
+	const normalizedConditionExpr = sql`lower(COALESCE(
+		NULLIF(${polyCopyTradeFills.attributes}->>'condition_id', ''),
+		regexp_replace(${polyCopyTradeFills.marketId}, '^prediction-market:polymarket:', '')
+	))`;
+
+	return sql`
+		WITH fill_counts AS (
+			SELECT
+				${normalizedConditionExpr} AS condition_id,
+				COUNT(*) FILTER (
+					WHERE UPPER(COALESCE(${polyCopyTradeFills.attributes}->>'side', 'BUY')) = 'BUY'
+				)::int AS buy_fills_count,
+				COUNT(*) FILTER (
+					WHERE UPPER(COALESCE(${polyCopyTradeFills.attributes}->>'side', 'BUY')) = 'SELL'
+				)::int AS sell_fills_count
+			FROM ${polyCopyTradeFills}
+			WHERE ${polyCopyTradeFills.billingAccountId} = ${input.billingAccountId}
+				AND ${polyCopyTradeFills.mode} = ${input.mode}
+				AND ${polyCopyTradeFills.algorithmId} = ${MAKER_ALGORITHM_ID}
+				AND ${polyCopyTradeFills.pnlConditionDigest} = ANY(${md5ArraySql})
+				AND ${normalizedConditionExpr} = ANY(${cidsArraySql})
+				AND ${polyCopyTradeFills.shares} > 0
+				AND ${polyCopyTradeFills.price} IS NOT NULL
+				AND NULLIF(${polyCopyTradeFills.attributes}->>'token_id', '') IS NOT NULL
+			GROUP BY 1
+		),
+		resting_raw AS (
+			SELECT
+				${normalizedConditionExpr} AS condition_id,
+				NULLIF(${polyCopyTradeFills.attributes}->>'token_id', '') AS token_id,
+				UPPER(COALESCE(NULLIF(${polyCopyTradeFills.attributes}->>'side', ''), 'BUY')) AS side,
+				NULLIF(${polyCopyTradeFills.attributes}->>'outcome', '') AS outcome,
+				CASE
+					WHEN (${polyCopyTradeFills.attributes}->>'limit_price') ~ '^[0-9]+(\\.[0-9]+)?$'
+						AND (${polyCopyTradeFills.attributes}->>'limit_price')::numeric >= 0
+						AND (${polyCopyTradeFills.attributes}->>'limit_price')::numeric <= 1
+					THEN (${polyCopyTradeFills.attributes}->>'limit_price')::numeric
+					ELSE NULL
+				END AS limit_price,
+				CASE
+					WHEN (${polyCopyTradeFills.attributes}->>'size_usdc') ~ '^[0-9]+(\\.[0-9]+)?$'
+						AND (${polyCopyTradeFills.attributes}->>'limit_price') ~ '^[0-9]+(\\.[0-9]+)?$'
+						AND (${polyCopyTradeFills.attributes}->>'limit_price')::numeric > 0
+					THEN (${polyCopyTradeFills.attributes}->>'size_usdc')::numeric
+						/ (${polyCopyTradeFills.attributes}->>'limit_price')::numeric
+					ELSE NULL
+				END AS desired_shares
+			FROM ${polyCopyTradeFills}
+			WHERE ${polyCopyTradeFills.billingAccountId} = ${input.billingAccountId}
+				AND ${polyCopyTradeFills.mode} = ${input.mode}
+				AND ${polyCopyTradeFills.algorithmId} = ${MAKER_ALGORITHM_ID}
+				AND ${restingOrder}
+				AND ${activeRestingPositionLifecycle}
+				AND ${pendingCutoffSql}
+		),
+		resting_filtered AS (
+			SELECT *
+			FROM resting_raw
+			WHERE condition_id = ANY(${cidsArraySql})
+		),
+		resting_counts AS (
+			SELECT
+				condition_id,
+				COUNT(*)::int AS open_orders_count
+			FROM resting_filtered
+			GROUP BY condition_id
+		),
+		resting_quote_groups AS (
+			SELECT
+				condition_id,
+				token_id,
+				side,
+				limit_price,
+				MAX(outcome) AS outcome,
+				SUM(desired_shares) AS shares,
+				COUNT(*)::int AS open_orders_count
+			FROM resting_filtered
+			WHERE token_id IS NOT NULL
+				AND limit_price IS NOT NULL
+			GROUP BY condition_id, token_id, side, limit_price
+		),
+		resting_quotes_by_cond AS (
+			SELECT
+				condition_id,
+				jsonb_agg(
+					jsonb_build_object(
+						'tokenId', token_id,
+						'outcome', outcome,
+						'side', side,
+						'limitPrice', limit_price,
+						'shares', shares,
+						'openOrdersCount', open_orders_count
+					)
+					ORDER BY token_id ASC, side ASC, limit_price DESC
+				) AS resting_quotes
+			FROM resting_quote_groups
+			GROUP BY condition_id
+		)
+		SELECT
+			COALESCE(fc.condition_id, rc.condition_id) AS condition_id,
+			COALESCE(fc.buy_fills_count, 0)::int AS buy_fills_count,
+			COALESCE(fc.sell_fills_count, 0)::int AS sell_fills_count,
+			COALESCE(rc.open_orders_count, 0)::int AS open_orders_count,
+			COALESCE(rq.resting_quotes, '[]'::jsonb) AS resting_quotes
+		FROM fill_counts fc
+		FULL OUTER JOIN resting_counts rc
+			ON rc.condition_id = fc.condition_id
+		LEFT JOIN resting_quotes_by_cond rq
+			ON rq.condition_id = COALESCE(fc.condition_id, rc.condition_id)
+	`;
+}
+
+/** Build Query B (lateral latest scalar decision over `poly_copy_trade_decisions`). */
+export function buildMakerLatestDecisionsQuery(input: {
+	billingAccountId: string;
+	mode: "live" | "paper";
+	conditionIds: readonly string[];
+}): SQL {
+	const cidsArraySql = sql`ARRAY[${sql.join(
+		input.conditionIds.map((cid) => sql`${cid}`),
+		sql`, `,
+	)}]::text[]`;
+
+	return sql`
+		SELECT
+			w.cid AS condition_id,
+			d.outcome,
+			d.reason,
+			d.decided_at,
+			d.plan_status,
+			d.plan_detail,
+			d.plan_quotes
+		FROM unnest(${cidsArraySql}) AS w(cid)
+		CROSS JOIN LATERAL (
+			SELECT
+				d.outcome,
+				d.reason,
+				d.decided_at,
+				d.intent->'plan'->>'status' AS plan_status,
+				left(COALESCE(d.intent->'plan'->>'detail', d.intent->>'detail'), 240) AS plan_detail,
+				d.intent->'plan'->'quotes' AS plan_quotes
+			FROM ${polyCopyTradeDecisions} d
+			WHERE (d.intent->>'market_id') = 'prediction-market:polymarket:' || w.cid
+				AND d.billing_account_id = ${input.billingAccountId}
+				AND d.mode = ${input.mode}
+				AND d.algorithm_id = ${MAKER_ALGORITHM_ID}
+			ORDER BY d.decided_at DESC, d.id DESC
+			LIMIT 1
+		) d
+	`;
+}
+
+/**
+ * Read bounded per-condition market-maker fills, resting open orders, and
+ * latest decision/plan stats for up to 224 conditions using <= 2 SQL queries.
+ */
+export async function readMakerConditionStats(input: {
+	db: ExecuteDb;
+	billingAccountId: string;
+	mode: "live" | "paper";
+	conditionIds: readonly string[];
+}): Promise<Map<string, WalletExecutionMakerConditionStats>> {
+	const boundedCids = normalizeMakerConditionIds(
+		input.conditionIds,
+		MAKER_CONDITION_STATS_MAX_CONDITIONS,
+	);
+	if (boundedCids.length === 0) return new Map();
+
+	const fillsResult = await input.db.execute(
+		buildMakerFillsAndRestingOrdersQuery({
+			billingAccountId: input.billingAccountId,
+			mode: input.mode,
+			conditionIds: boundedCids,
+		}),
+	);
+	const decisionsResult = await input.db.execute(
+		buildMakerLatestDecisionsQuery({
+			billingAccountId: input.billingAccountId,
+			mode: input.mode,
+			conditionIds: boundedCids,
+		}),
+	);
+
+	const fillsByCond = new Map<string, FillsAndRestingRow>();
+	for (const row of rowsOf<FillsAndRestingRow>(fillsResult)) {
+		const cid = normalizeMakerConditionIds([row.condition_id], 1)[0];
+		if (cid) fillsByCond.set(cid, row);
+	}
+
+	const decisionsByCond = new Map<string, LatestDecisionRow>();
+	for (const row of rowsOf<LatestDecisionRow>(decisionsResult)) {
+		const cid = normalizeMakerConditionIds([row.condition_id], 1)[0];
+		if (cid) decisionsByCond.set(cid, row);
+	}
+
+	const out = new Map<string, WalletExecutionMakerConditionStats>();
+	for (const cid of boundedCids) {
+		const fillsRow = fillsByCond.get(cid);
+		const decisionRow = decisionsByCond.get(cid);
+		if (!fillsRow && !decisionRow) continue;
+
+		const buyFillsCount = nonnegativeInt(fillsRow?.buy_fills_count);
+		const sellFillsCount = nonnegativeInt(fillsRow?.sell_fills_count);
+		const openOrdersCount = nonnegativeInt(fillsRow?.open_orders_count);
+		const restingQuotes = parseQuoteLegs(fillsRow?.resting_quotes, 0);
+		const plannedQuotes = parseQuoteLegs(decisionRow?.plan_quotes, 0);
+
+		const latestDecisionOutcome =
+			decisionRow?.outcome === "placed" ||
+			decisionRow?.outcome === "skipped" ||
+			decisionRow?.outcome === "error"
+				? decisionRow.outcome
+				: null;
+		const latestPlanStatus =
+			decisionRow?.plan_status === "ready" ||
+			decisionRow?.plan_status === "no_action" ||
+			decisionRow?.plan_status === "blocked"
+				? decisionRow.plan_status
+				: null;
+		const waitingReason =
+			typeof decisionRow?.reason === "string" &&
+			decisionRow.reason.trim().length > 0
+				? decisionRow.reason.trim()
+				: null;
+		const waitingDetail =
+			typeof decisionRow?.plan_detail === "string" &&
+			decisionRow.plan_detail.trim().length > 0
+				? decisionRow.plan_detail.trim()
+				: null;
+
+		out.set(cid, {
+			conditionId: cid,
+			fillsCount: buyFillsCount + sellFillsCount,
+			buyFillsCount,
+			sellFillsCount,
+			openOrdersCount,
+			restingQuotes,
+			plannedQuotes,
+			latestDecisionAt: toIsoOrNull(decisionRow?.decided_at),
+			latestDecisionOutcome,
+			latestPlanStatus,
+			waitingReason,
+			waitingDetail,
+		});
+	}
+
+	return out;
+}

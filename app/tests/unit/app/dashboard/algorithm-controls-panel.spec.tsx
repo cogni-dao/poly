@@ -20,6 +20,7 @@ import {
 	deriveAlgorithmState,
 } from "@/app/(app)/dashboard/_components/AlgorithmControlsPanel";
 import { MakerActivityCard } from "@/app/(app)/dashboard/_components/MakerActivityCard";
+import { DashboardPrincipalProvider } from "@/app/(app)/dashboard/_hooks/useDashboardPrincipal";
 
 function renderWithQuery(ui: ReactElement) {
 	const client = new QueryClient({
@@ -692,5 +693,172 @@ describe("MakerActivityCard", () => {
 		expect(
 			screen.getByRole("columnheader", { name: "When" }).className,
 		).not.toContain("hidden");
+	});
+
+	it("renders neutral Active · idle when maker is ENABLED with fresh heartbeat and old attempts, and red Stalled when heartbeat fails", async () => {
+		const nowMs = Date.now();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.includes("/api/v1/poly/copy-trade/attempts")) {
+					return new Response(
+						JSON.stringify({
+							billing_account_id: "acct-1",
+							mode: "live",
+							outcome: "all",
+							target_id: null,
+							since: null,
+							until: null,
+							captured_at: new Date(nowMs).toISOString(),
+							limit: 20,
+							attempts: [
+								{
+									attempt_id: "a1",
+									decided_at: new Date(nowMs - 1_200_000).toISOString(),
+									target_id: "00000000-0000-0000-0000-000000000000",
+									fill_id: "s:decision:1",
+									market_id: `prediction-market:polymarket:0x${"a1".repeat(32)}`,
+									market_title: "Celtics vs Heat",
+									outcome_label: null,
+									mode: "live",
+									algorithm: {
+										availability: "unavailable",
+										reason: "not_captured",
+									},
+									decision: { outcome: "placed", reason: "quoted" },
+									intended: {
+										side: "BUY",
+										token_id: null,
+										limit_price: null,
+										size_usdc: 5,
+										position_branch: null,
+										target_position_usdc: null,
+									},
+									executed: {
+										availability: "no_order_placed",
+										reason: "decision_skipped",
+									},
+									mark: {
+										availability: "unavailable",
+										reason: "no_token_id_on_attempt",
+									},
+									outcome_resolution: {
+										availability: "unavailable",
+										reason: "no_token_id_on_attempt",
+									},
+								},
+							],
+							next_cursor: null,
+							truncated: false,
+							freshness: {
+								most_recent_attempt_at: new Date(
+									nowMs - 1_200_000,
+								).toISOString(),
+								staleness_seconds: 1200,
+								status: "stale",
+							},
+							completeness: {
+								complete: true,
+								truncated: false,
+								attempts_missing_ledger_row: 0,
+								attempts_missing_mark: 0,
+								spine: "poly_copy_trade_decisions",
+							},
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				return new Response("Not found", { status: 404 });
+			}),
+		);
+
+		const client = new QueryClient({
+			defaultOptions: {
+				queries: { retry: false },
+				mutations: { retry: false },
+			},
+		});
+		client.setQueryData(["account-algorithms", "owner", "user-1"], {
+			billing_account_id: "acct-1",
+			environment: "production",
+			evaluatedAt: new Date(nowMs).toISOString(),
+			complete: true,
+			algorithms: [
+				{
+					assignmentId: "market-maker:production",
+					algorithmId: "poly.market-maker.two-sided",
+					desiredEnabled: true,
+					revision: 1,
+					configStatus: "available",
+					effectiveConfig: VALID_POLICY,
+					riskStartMs: 1_700_000_000_000,
+					stopStatus: null,
+					stopObservedAt: null,
+					observation: {
+						observedRevision: 1,
+						leaderEpoch: 1,
+						buildSha: "abc123",
+						status: "ENABLED",
+						observedAt: new Date(nowMs - 2_000).toISOString(),
+						freshUntil: new Date(
+							nowMs + MAKER_OBSERVATION_TTL_MS,
+						).toISOString(),
+						availabilityReason: null,
+					},
+				},
+			],
+		});
+
+		const { rerender } = render(
+			<QueryClientProvider client={client}>
+				<DashboardPrincipalProvider principalId="user-1">
+					<MakerActivityCard />
+				</DashboardPrincipalProvider>
+			</QueryClientProvider>,
+		);
+
+		const idleBadge = await screen.findByText(/Active · idle · 20m ago/);
+		expect(idleBadge.className).not.toContain("text-destructive");
+		expect(screen.queryByText(/Stale ·/)).not.toBeInTheDocument();
+
+		client.setQueryData(["account-algorithms", "owner", "user-1"], {
+			billing_account_id: "acct-1",
+			environment: "production",
+			evaluatedAt: new Date(nowMs).toISOString(),
+			complete: true,
+			algorithms: [
+				{
+					assignmentId: "market-maker:production",
+					algorithmId: "poly.market-maker.two-sided",
+					desiredEnabled: true,
+					revision: 1,
+					configStatus: "available",
+					effectiveConfig: VALID_POLICY,
+					riskStartMs: 1_700_000_000_000,
+					stopStatus: null,
+					stopObservedAt: null,
+					observation: {
+						observedRevision: 1,
+						leaderEpoch: 1,
+						buildSha: "abc123",
+						status: "ENABLED",
+						observedAt: new Date(nowMs - 60_000).toISOString(),
+						freshUntil: new Date(nowMs - 30_000).toISOString(),
+						availabilityReason: "stale",
+					},
+				},
+			],
+		});
+		rerender(
+			<QueryClientProvider client={client}>
+				<DashboardPrincipalProvider principalId="user-1">
+					<MakerActivityCard />
+				</DashboardPrincipalProvider>
+			</QueryClientProvider>,
+		);
+
+		const stalledBadge = await screen.findByText(/Stalled · 20m ago/);
+		expect(stalledBadge.className).toContain("text-destructive");
 	});
 });

@@ -13,6 +13,7 @@
  */
 
 import { z } from "zod";
+import { WalletExecutionMakerConditionStatsSchema } from "./poly.wallet.execution.v1.contract";
 
 const IsoTimestampSchema = z.string().datetime({ offset: true });
 
@@ -74,6 +75,8 @@ export const PolyAccountMakerLedgerSnapshotResponseSchema = z.object({
 	}),
 	telemetry: MakerLedgerSnapshotTelemetrySchema.nullable(),
 	pr453_composition: z.enum(["not_deployed", "composed"]),
+	/** Per-condition resting quotes, fills/open order counts, and latest waiting reason from the shared SQL helper. */
+	condition_stats: z.array(WalletExecutionMakerConditionStatsSchema).optional(),
 });
 export type PolyAccountMakerLedgerSnapshotResponse = z.infer<
 	typeof PolyAccountMakerLedgerSnapshotResponseSchema
