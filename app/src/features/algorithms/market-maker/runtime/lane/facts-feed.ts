@@ -71,6 +71,8 @@ export interface MarketMakerBookSource {
 		tokenIds: readonly string[],
 		onUpdate: (update: MarketMakerBookUpdate) => void,
 	): () => void;
+	/** Live snapshot with transport-liveness freshness applied (`null` when unseen). */
+	current?(tokenId: string): MarketMakerBookUpdate | null;
 }
 
 /** Port: token rules for one token, null when unavailable. */
@@ -700,10 +702,14 @@ export function createMarketMakerFactsFeed(
 				tokens: assignment.tokens.map((token) => {
 					const meta = metadata.get(token.tokenId) ?? null;
 					const tick = streamTicks.get(token.tokenId);
+					const update =
+						deps.books.current?.(token.tokenId) ??
+						books.get(token.tokenId) ??
+						null;
 					return {
 						tokenId: token.tokenId,
 						outcome: token.outcome,
-						book: books.get(token.tokenId)?.book ?? null,
+						book: update?.book ?? null,
 						metadata:
 							meta === null
 								? null
@@ -727,7 +733,7 @@ export function createMarketMakerFactsFeed(
 		bookQuality() {
 			return Object.fromEntries(
 				tokenIds.map((tokenId) => {
-					const update = books.get(tokenId);
+					const update = deps.books.current?.(tokenId) ?? books.get(tokenId);
 					return [
 						tokenId,
 						update === undefined

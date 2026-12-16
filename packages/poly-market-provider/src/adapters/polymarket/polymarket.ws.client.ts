@@ -26,6 +26,7 @@ import { z } from "zod";
 import {
   assessBookTopFreshness,
   BOOK_TOP_STALE_AFTER_MS,
+  type BookSocketLiveness,
   type BookTopRead,
   type BookTopUnavailableReason,
 } from "../../domain/book-top.js";
@@ -70,8 +71,10 @@ export type WsTradeEvent = WsLastTradePrice;
 export interface PolymarketWsClientConfig {
   /** Override for tests / staging. Default: production market channel. */
   endpoint?: string;
-  /** Heartbeat ping interval (ms). Default 10 000 per Polymarket docs. Set lower in tests. */
+  /** Heartbeat ping interval (ms). Default 2 500 so healthy sockets stay under the 5 s stale bound. */
   heartbeatIntervalMs?: number;
+  /** Max wait (ms) for an inbound frame/PONG after sending PING before reconnecting. Default 2 000 (clamped to `<= heartbeatIntervalMs`). */
+  pongTimeoutMs?: number;
   /** Initial reconnect delay (ms). Doubles each failure up to `maxReconnectDelayMs`. */
   initialReconnectDelayMs?: number;
   /** Cap on reconnect backoff (ms). Default 30 000. */
@@ -166,7 +169,9 @@ export function createPolymarketWsClient(
   config: PolymarketWsClientConfig
 ): PolymarketWsClientHandle {
   const endpoint = config.endpoint ?? DEFAULT_ENDPOINT;
-  const heartbeatMs = config.heartbeatIntervalMs ?? 10_000;
+  const heartbeatMs = config.heartbeatIntervalMs ?? 2_500;
+  const pongTimeoutMs =
+    config.pongTimeoutMs ?? Math.min(2_000, Math.max(200, heartbeatMs));
   const initialBackoff = config.initialReconnectDelayMs ?? 1_000;
   const maxBackoff = config.maxReconnectDelayMs ?? 30_000;
   // biome-ignore lint/suspicious/noExplicitAny: ctor injection for tests
@@ -207,7 +212,11 @@ export function createPolymarketWsClient(
   // biome-ignore lint/suspicious/noExplicitAny: dynamic ws instance
   let socket: any = null;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let pongTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSocketLiveMonoMs: number | null = null;
+  let lastSocketLiveWallMs: number | null = null;
+  let awaitingPong = false;
   let reconnectAttempts = 0;
   let closed = false;
 
@@ -244,6 +253,37 @@ export function createPolymarketWsClient(
         reportListenerError("state", err);
       }
     }
+  }
+
+  function clearPongTimer() {
+    if (pongTimer) {
+      clearTimeout(pongTimer);
+      pongTimer = null;
+    }
+  }
+
+  function recordSocketLiveness() {
+    if (socket?.readyState !== 1) return;
+    lastSocketLiveMonoMs = monotonicNow();
+    lastSocketLiveWallMs = wallNow();
+    awaitingPong = false;
+    clearPongTimer();
+  }
+
+  function socketLivenessFor(tokenId: string): BookSocketLiveness | null {
+    if (
+      socket?.readyState !== 1 ||
+      lastSocketLiveMonoMs === null ||
+      lastSocketLiveWallMs === null ||
+      resyncs.get(tokenId)?.wanted
+    ) {
+      return null;
+    }
+    return {
+      connectionEpoch,
+      lastLiveMonoMs: lastSocketLiveMonoMs,
+      lastLiveWallMs: lastSocketLiveWallMs,
+    };
   }
 
   function frameContext(): BookFrameContext {
@@ -298,7 +338,19 @@ export function createPolymarketWsClient(
     {
       const stats = statsFor(tokenId);
       const last = bookTracker.current(tokenId);
-      const read = last ? assessBookTopFreshness(last, now, bookStaleAfterMs) : null;
+      const read = last
+        ? assessBookTopFreshness(
+            last,
+            now,
+            bookStaleAfterMs,
+            socketLivenessFor(tokenId)
+          )
+        : null;
+      const effectiveMono = read
+        ? read.status === "available"
+          ? read.top.receivedAtMonoMs
+          : read.receivedAtMonoMs
+        : null;
       bookLog.info(
         {
           event: POLYMARKET_BOOK_EVENTS.summary,
@@ -323,14 +375,8 @@ export function createPolymarketWsClient(
           best_bid_size: read?.status === "available" ? read.top.bestBidSize : null,
           best_ask_size: read?.status === "available" ? read.top.bestAskSize : null,
           tick_size: read?.status === "available" ? read.top.tickSize : null,
-          age_ms: last
-            ? Math.round(
-                now -
-                  (last.status === "available"
-                    ? last.top.receivedAtMonoMs
-                    : last.receivedAtMonoMs)
-              )
-            : null,
+          age_ms:
+            effectiveMono !== null ? Math.round(now - effectiveMono) : null,
           connection_epoch: connectionEpoch,
           interval_ms: bookSummaryMs,
           final,
@@ -544,6 +590,7 @@ export function createPolymarketWsClient(
       clearInterval(heartbeat);
       heartbeat = null;
     }
+    clearPongTimer();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -624,7 +671,10 @@ export function createPolymarketWsClient(
       text = new TextDecoder().decode(raw);
     else return;
 
-    if (text === "PONG" || text === "pong") return;
+    if (text === "PONG" || text === "pong") {
+      recordSocketLiveness();
+      return;
+    }
 
     let payload: unknown;
     try {
@@ -636,6 +686,7 @@ export function createPolymarketWsClient(
       );
       return;
     }
+    recordSocketLiveness();
 
     const messages = Array.isArray(payload) ? payload : [payload];
     // One receive time for every element of one socket message.
@@ -732,10 +783,40 @@ export function createPolymarketWsClient(
     if (closed) return;
     clearTimers();
     log.info({ event: "poly.wallet_watch.ws.connect", endpoint }, "ws connecting");
-    socket = new Ctor(endpoint);
-    socket.addEventListener("open", () => {
+    const activeSocket = new Ctor(endpoint);
+    socket = activeSocket;
+    let socketClosed = false;
+
+    function handleSocketClose(code: number | undefined, reasonText: string) {
+      if (socketClosed) return;
+      socketClosed = true;
+      lastSocketLiveMonoMs = null;
+      lastSocketLiveWallMs = null;
+      awaitingPong = false;
+      emitState({
+        phase: "disconnect",
+        reason: `code=${code} ${reasonText}`,
+      });
+      log.warn(
+        {
+          event: "poly.wallet_watch.ws.disconnect",
+          code,
+          reason: reasonText,
+        },
+        "ws closed"
+      );
+      clearTimers();
+      if (socket === activeSocket) socket = null;
+      // Reconnect first: a throwing book listener must never stop it.
+      scheduleReconnect();
+      handleBookDisconnect(`code=${code}`);
+    }
+
+    activeSocket.addEventListener("open", () => {
+      if (socket !== activeSocket || socketClosed || closed) return;
       reconnectAttempts = 0;
       connectionEpoch += 1;
+      recordSocketLiveness();
       emitState({ phase: "connect" });
       log.info(
         { event: "poly.wallet_watch.ws.connect", phase: "open" },
@@ -744,39 +825,52 @@ export function createPolymarketWsClient(
       sendInitialSubscribeFrame();
       heartbeat = setInterval(() => {
         try {
-          if (socket && socket.readyState === 1) socket.send("PING");
+          if (socket !== activeSocket || activeSocket.readyState !== 1) return;
+          awaitingPong = true;
+          activeSocket.send("PING");
+          if (
+            awaitingPong &&
+            socket === activeSocket &&
+            !socketClosed &&
+            pongTimeoutMs > 0 &&
+            !pongTimer
+          ) {
+            pongTimer = setTimeout(() => {
+              pongTimer = null;
+              if (closed || socket !== activeSocket || activeSocket.readyState !== 1) {
+                return;
+              }
+              log.warn(
+                {
+                  event: "poly.wallet_watch.ws.disconnect",
+                  phase: "heartbeat_timeout",
+                  pong_timeout_ms: pongTimeoutMs,
+                },
+                "ws pong timeout; forcing disconnect"
+              );
+              try {
+                activeSocket.close();
+              } catch {
+                /* ignore */
+              }
+              handleSocketClose(4000, "pong_timeout");
+            }, pongTimeoutMs);
+          }
         } catch {
           /* ignore — socket close path will handle */
         }
       }, heartbeatMs);
     });
-    socket.addEventListener("message", (ev: { data: unknown }) =>
+    activeSocket.addEventListener("message", (ev: { data: unknown }) =>
       handleMessage(ev.data)
     );
-    socket.addEventListener(
+    activeSocket.addEventListener(
       "close",
       (ev: { code: number; reason: string }) => {
-        const reasonText = ev?.reason ?? "";
-        emitState({
-          phase: "disconnect",
-          reason: `code=${ev?.code} ${reasonText}`,
-        });
-        log.warn(
-          {
-            event: "poly.wallet_watch.ws.disconnect",
-            code: ev?.code,
-            reason: reasonText,
-          },
-          "ws closed"
-        );
-        clearTimers();
-        socket = null;
-        // Reconnect first: a throwing book listener must never stop it.
-        scheduleReconnect();
-        handleBookDisconnect(`code=${ev?.code}`);
+        handleSocketClose(ev?.code, ev?.reason ?? "");
       }
     );
-    socket.addEventListener("error", (ev: { message?: string }) => {
+    activeSocket.addEventListener("error", (ev: { message?: string }) => {
       log.warn(
         {
           event: "poly.wallet_watch.ws.disconnect",
@@ -843,7 +937,12 @@ export function createPolymarketWsClient(
     getBookTop(tokenId) {
       const last = bookTracker.current(tokenId);
       if (!last) return null;
-      return assessBookTopFreshness(last, monotonicNow(), bookStaleAfterMs);
+      return assessBookTopFreshness(
+        last,
+        monotonicNow(),
+        bookStaleAfterMs,
+        socketLivenessFor(tokenId)
+      );
     },
     onState(listener) {
       stateListeners.add(listener);
@@ -871,6 +970,9 @@ export function createPolymarketWsClient(
         }
         socket = null;
       }
+      lastSocketLiveMonoMs = null;
+      lastSocketLiveWallMs = null;
+      awaitingPong = false;
     },
   };
 }

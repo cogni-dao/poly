@@ -5,7 +5,7 @@
  * Module: `@cogni/poly-market-provider/tests/polymarket-ws-client`
  * Purpose: Unit tests for the Polymarket Market-channel WebSocket client protocol frames.
  * Scope: Pure fake-WebSocket tests. Does not open network sockets.
- * Invariants: Initial subscription uses `{assets_ids,type:"market"}`; dynamic updates use `{operation,assets_ids}`; heartbeat sends `PING` every 10s.
+ * Invariants: Initial subscription uses `{assets_ids,type:"market"}`; dynamic updates use `{operation,assets_ids}`; heartbeat sends `PING` every 2.5s and disconnects silent sockets that miss `PONG`.
  * Side-effects: fake timers only.
  * Links: docs https://docs.polymarket.com/market-data/websocket/overview
  * @internal
@@ -197,21 +197,65 @@ describe("createPolymarketWsClient", () => {
     await client.close();
   });
 
-  it("sends PING on the documented 10s heartbeat cadence by default", async () => {
+  it("sends PING on the 2.5s default heartbeat cadence and disconnects silent sockets that miss PONG", async () => {
     vi.useFakeTimers();
+    const stateEvents: unknown[] = [];
     const client = createPolymarketWsClient({
       logger: noopLogger,
       webSocketCtor: FakeWebSocket,
     });
+    client.onState((state) => stateEvents.push(state));
     const socket = FakeWebSocket.instances[0];
     if (!socket) throw new Error("socket was not constructed");
     socket.open();
 
-    vi.advanceTimersByTime(9_999);
+    vi.advanceTimersByTime(2_499);
     expect(socket.sent).not.toContain("PING");
 
     vi.advanceTimersByTime(1);
     expect(socket.sent).toContain("PING");
+
+    // Silent socket (no PONG within 2s timeout) forces disconnect < 5s stale bound.
+    vi.advanceTimersByTime(2_000);
+    expect(socket.readyState).toBe(3);
+    expect(stateEvents).toContainEqual(
+      expect.objectContaining({ phase: "disconnect" })
+    );
+
+    await client.close();
+  });
+
+  it("keeps PING/PONG sockets alive without false disconnect", async () => {
+    vi.useFakeTimers();
+    const stateEvents: unknown[] = [];
+    const client = createPolymarketWsClient({
+      logger: noopLogger,
+      webSocketCtor: FakeWebSocket,
+    });
+    client.onState((state) => stateEvents.push(state));
+    const socket = FakeWebSocket.instances[0];
+    if (!socket) throw new Error("socket was not constructed");
+    const origSend = socket.send.bind(socket);
+    socket.send = (data: string) => {
+      origSend(data);
+      if (data === "PING") {
+        // Trigger message event simulating server PONG.
+        const listeners = (
+          socket as unknown as { listeners: Map<string, Listener[]> }
+        ).listeners.get("message") ?? [];
+        for (const l of listeners) l({ data: "PONG" });
+      }
+    };
+    socket.open();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(socket.readyState).toBe(1);
+    expect(socket.sent.filter((m) => m === "PING").length).toBeGreaterThanOrEqual(6);
+    expect(
+      stateEvents.filter(
+        (s) => (s as { phase?: string }).phase === "disconnect"
+      )
+    ).toEqual([]);
 
     await client.close();
   });

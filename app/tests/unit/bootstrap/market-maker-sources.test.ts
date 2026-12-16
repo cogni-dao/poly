@@ -27,9 +27,11 @@ import {
 	metadataFromRead,
 } from "@/bootstrap/jobs/market-maker-sources";
 import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
-import { createMarketMakerFactsFeed } from "@/features/algorithms/market-maker/runtime";
-import { marketMakerAssignment } from "@/features/algorithms/market-maker/runtime";
-import { createMarketMakerDecider } from "@/features/algorithms/market-maker/runtime";
+import {
+	createMarketMakerDecider,
+	createMarketMakerFactsFeed,
+	marketMakerAssignment,
+} from "@/features/algorithms/market-maker/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
@@ -106,7 +108,7 @@ function rules(tokenId: string, closed = false): TokenMetadataRead {
 	};
 }
 
-function fakeStream() {
+function fakeStream(getBookTop?: (tokenId: string) => BookTopRead | null) {
 	const listeners = new Set<(read: BookTopRead) => void>();
 	const subscribed = new Set<string>();
 	return {
@@ -120,6 +122,7 @@ function fakeStream() {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
+		...(getBookTop ? { getBookTop } : {}),
 	};
 }
 
@@ -243,5 +246,65 @@ describe("market-maker slice-1a sources on the recorded NBA capture", () => {
 		]) {
 			expect(registered.has(name)).toBe(true);
 		}
+	});
+
+	it("keeps quiet available books fresh via stream getBookTop and fails closed when unavailable", async () => {
+		const liveTops = new Map<string, BookTopRead>();
+		const stream = fakeStream((tokenId) => liveTops.get(tokenId) ?? null);
+		let nowMs = LAST_MS + 100;
+		const state = parseGammaMarketGames(gamma.market)[0]?.state ?? null;
+		const feed = createMarketMakerFactsFeed({
+			assignment: ASSIGNMENT,
+			books: bookSourceFromStream(stream),
+			readMetadata: async (_condition, tokenId) =>
+				metadataFromRead(rules(tokenId), 1),
+			readGame: async () =>
+				state
+					? { ...state, startedAt: "2026-12-10T22:00:00Z", period: "Q2" }
+					: null,
+			wallNow: () => nowMs,
+			logger: silent,
+			setInterval: (() => 0) as unknown as typeof globalThis.setInterval,
+			clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+		});
+		for (const read of recordedReads()) {
+			const id = read.status === "available" ? read.top.tokenId : read.tokenId;
+			liveTops.set(id, read);
+			stream.emit(read);
+		}
+		await feed.refresh();
+
+		// 12 s later with no new book frames: transport PONG refreshes getBookTop timestamps.
+		nowMs += 12_000;
+		for (const [id, read] of liveTops) {
+			if (read.status === "available") {
+				liveTops.set(id, {
+					status: "available",
+					top: { ...read.top, receivedAtWallMs: nowMs - 1_500 },
+				});
+			}
+		}
+		const snapshot = feed.current();
+		expect(snapshot?.tokens[0]?.book?.observedAtMs).toBe(nowMs - 1_500);
+		expect(feed.bookQuality()).toEqual({ [TOKEN_A]: null, [TOKEN_B]: null });
+
+		// Dead socket: stream getBookTop flips to stale/disconnected -> book becomes null immediately.
+		liveTops.set(TOKEN_A, {
+			status: "unavailable",
+			tokenId: TOKEN_A,
+			conditionId: CONDITION,
+			reason: "stale",
+			trigger: "book",
+			sourceTimestampMs: null,
+			receivedAtMonoMs: 1,
+			receivedAtWallMs: nowMs - 6_000,
+			connectionEpoch: 1,
+		});
+		expect(feed.current()?.tokens[0]?.book).toBeNull();
+		expect(feed.bookQuality()).toEqual({
+			[TOKEN_A]: "stale",
+			[TOKEN_B]: null,
+		});
+		feed.stop();
 	});
 });

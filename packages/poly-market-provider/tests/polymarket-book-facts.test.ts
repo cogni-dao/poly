@@ -38,6 +38,7 @@ class FakeWebSocket {
   readonly url: string;
   readyState = 0;
 
+  autoPong = true;
   private readonly listeners = new Map<string, Listener[]>();
 
   constructor(url: string) {
@@ -53,6 +54,9 @@ class FakeWebSocket {
 
   send(data: string): void {
     this.sent.push(data);
+    if (this.autoPong && data === "PING") {
+      this.message("PONG");
+    }
   }
 
   close(): void {
@@ -581,6 +585,57 @@ describe("refusals carry a named reason, never a default", () => {
       connectionEpoch: 1,
     };
     expect(assessBookTopFreshness(refusal, 1_000_000)).toBe(refusal);
+  });
+
+  it("refreshes quiet available books via matching-epoch PONG liveness, but ignores mismatched epochs or resyncing tokens", async () => {
+    vi.useFakeTimers();
+    const lines: LogLine[] = [];
+    const { client, socket, setClock } = harness([TOKEN_A, TOKEN_B], lines);
+    socket.message(book(TOKEN_A, [["0.40", "10"]], [["0.42", "7"]]));
+    socket.message(book(TOKEN_B, [["0.58", "10"]], [["0.60", "7"]]));
+
+    // Advance 12s with only PONG frames on an open socket: quiet books stay available.
+    setClock(10_500, 1_796_943_621_500);
+    socket.message("PONG");
+    setClock(13_000, 1_796_943_624_000);
+    const liveTop = client.getBookTop(TOKEN_A);
+    expect(liveTop).toMatchObject({
+      status: "available",
+      top: {
+        receivedAtMonoMs: 10_500,
+        receivedAtWallMs: 1_796_943_621_500,
+        connectionEpoch: 1,
+      },
+    });
+
+    // If the token drops into resyncPending, liveness cannot revive it until resync finishes.
+    socket.message(change(TOKEN_B, "1.5", "3", "BUY", "0.58", "0.60"));
+    expect(client.getBookTop(TOKEN_B)).toMatchObject({
+      status: "unavailable",
+      reason: "malformed",
+    });
+
+    // Epoch mismatch: pure assessBookTopFreshness refuses liveness from another connectionEpoch.
+    if (liveTop?.status === "available") {
+      expect(
+        assessBookTopFreshness(liveTop, 16_000, 5_000, {
+          connectionEpoch: 2,
+          lastLiveMonoMs: 15_500,
+          lastLiveWallMs: 1_796_943_626_500,
+        })
+      ).toMatchObject({ status: "unavailable", reason: "stale" });
+    }
+
+    // Silent socket past pongTimeout disconnects immediately with reason=disconnected.
+    socket.autoPong = false;
+    setClock(15_600, 1_796_943_626_600);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(client.getBookTop(TOKEN_A)).toMatchObject({
+      status: "unavailable",
+      reason: "disconnected",
+    });
+
+    await client.close();
   });
 });
 
