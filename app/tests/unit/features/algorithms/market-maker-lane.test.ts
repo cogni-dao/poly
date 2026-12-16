@@ -5681,7 +5681,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		const firstRank = lines.find(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v0",
+				l.ranker_version === "market-ranker/v1",
 		);
 		expect(firstRank).toMatchObject({
 			risk_stopped: false,
@@ -5735,7 +5735,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			lines.find(
 				(l) =>
 					l.event === "poly.market_maker.rank" &&
-					l.ranker_version === "market-ranker/v0",
+					l.ranker_version === "market-ranker/v1",
 			),
 		).toMatchObject({
 			active_markets: 0,

@@ -991,7 +991,7 @@ describe("ranked_universe lane selector", () => {
 		};
 		const clock = { ms: NOW };
 		const live = fixture30();
-		const heldId = cid(24);
+		const heldId = cid(22);
 		const entry = entryFixture(
 			live.filter((m) => m.conditionId === heldId),
 			clock,
@@ -1058,7 +1058,7 @@ describe("ranked_universe lane selector", () => {
 				.filter(
 					(l) =>
 						l.event === "poly.market_maker.rank" &&
-						l.ranker_version === "market-ranker/v0",
+						l.ranker_version === "market-ranker/v1",
 				)
 				.at(-1),
 		).toMatchObject({
