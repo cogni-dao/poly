@@ -255,6 +255,7 @@ export const WalletExecutionMarketLegSchema = z.object({
   vwap: z.number().min(0).nullable(),
   pnlUsdc: z.number().nullable(),
   unrealizedPnlUsdc: z.number().nullable().optional(),
+  realizedPnlUsdc: z.number().nullable().optional(),
   economicsCoverage: z.string().optional(),
   lifecycle: WalletExecutionMarketLegLifecycleSchema,
 });
@@ -300,11 +301,45 @@ export type WalletExecutionMarketLineStatus = z.infer<
   typeof WalletExecutionMarketLineStatusSchema
 >;
 
+export const WalletExecutionMakerQuoteLegSchema = z.object({
+  tokenId: z.string(),
+  outcome: z.string().nullable(),
+  side: z.string(),
+  limitPrice: z.number().min(0).max(1),
+  shares: z.number().nonnegative().nullable(),
+  openOrdersCount: z.number().int().nonnegative(),
+});
+export type WalletExecutionMakerQuoteLeg = z.infer<
+  typeof WalletExecutionMakerQuoteLegSchema
+>;
+
+export const WalletExecutionMakerConditionStatsSchema = z.object({
+  conditionId: z.string(),
+  fillsCount: z.number().int().nonnegative(),
+  buyFillsCount: z.number().int().nonnegative(),
+  sellFillsCount: z.number().int().nonnegative(),
+  openOrdersCount: z.number().int().nonnegative(),
+  /** Resting open-order bids grouped by (tokenId, side) — ground truth even on unchanged ticks. */
+  restingQuotes: z.array(WalletExecutionMakerQuoteLegSchema),
+  /** Latest planned quotes from poly_copy_trade_decisions (for desired pair spread / diagnostics). */
+  plannedQuotes: z.array(WalletExecutionMakerQuoteLegSchema),
+  latestDecisionAt: z.string().nullable(),
+  latestDecisionOutcome: z.enum(["placed", "skipped", "error"]).nullable(),
+  latestPlanStatus: z.enum(["ready", "no_action", "blocked"]).nullable(),
+  waitingReason: z.string().nullable(),
+  waitingDetail: z.string().nullable(),
+});
+export type WalletExecutionMakerConditionStats = z.infer<
+  typeof WalletExecutionMakerConditionStatsSchema
+>;
+
 export const WalletExecutionMarketLineSchema = z.object({
   conditionId: z.string(),
   marketTitle: z.string(),
   marketSlug: z.string().nullable(),
   resolvesAt: z.string().nullable(),
+  /** Saved terminal/latest position close or observation timestamp for closed-row rendering. */
+  closedAt: z.string().nullable().optional(),
   status: WalletExecutionMarketLineStatusSchema,
   ourValueUsdc: z.number().nonnegative().nullable(),
   /** Null when no saved exact target position facts exist for this line. */
@@ -339,6 +374,10 @@ export const WalletExecutionMarketLineSchema = z.object({
   ourVwap: z.number().min(0).nullable(),
   targetVwap: z.number().min(0).nullable(),
   hedgeCount: z.number().int().nonnegative(),
+  /** Live + realized P/L for our wallet on this line (`null` when unavailable). */
+  pnlUsd: z.number().nullable().optional(),
+  /** Per-condition MM fills, resting open orders, active quotes, and waiting reason (`null` when unavailable). */
+  makerStats: WalletExecutionMakerConditionStatsSchema.nullable().optional(),
   /**
    * @deprecated Always null since story.5031 and removed next release. The copy gap of a
    * market is a saved market-delta row (`poly.account.market-deltas.v1`, `abs_gap_pct`).
@@ -379,6 +418,16 @@ export const WalletExecutionMarketGroupSchema = z.object({
   /** Group-level Σ of per-line `targetGrossBuyNotionalUsdc`. */
   targetGrossBuyNotionalUsdc: z.number().nonnegative().nullable(),
   pnlUsd: z.number().nullable(),
+  /** Aggregate unrealized P/L across held live legs (`null` when unavailable). */
+  unrealizedPnlUsd: z.number().nullable().optional(),
+  /** Aggregate realized P/L across legs (`null` when unavailable). */
+  realizedPnlUsd: z.number().nullable().optional(),
+  /** Latest saved close timestamp across closed lines (`null` when live or unavailable). */
+  closedAt: z.string().nullable().optional(),
+  /** Sum of MM fills across lines in this event group (`null` when maker stats unavailable). */
+  fillsCount: z.number().int().nonnegative().nullable().optional(),
+  /** Sum of resting MM open orders across lines in this event group (`null` when unavailable). */
+  openOrdersCount: z.number().int().nonnegative().nullable().optional(),
   /** @deprecated Always null since story.5031 and removed next release. */
   edgeGapUsdc: z.number().nullable(),
   /** @deprecated Always null since story.5031 and removed next release. */

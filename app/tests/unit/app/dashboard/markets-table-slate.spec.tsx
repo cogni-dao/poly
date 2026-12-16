@@ -5,11 +5,14 @@
 
 import type {
 	PolyAlgorithmSlate,
+	WalletExecutionMakerConditionStats,
 	WalletExecutionMarketGroup,
+	WalletExecutionMarketLine,
 } from "@cogni/poly-node-contracts";
 import { flexRender, type Table } from "@tanstack/react-table";
-import { render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Fragment, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
 	MarketsTable,
@@ -64,6 +67,9 @@ vi.mock("@/components/reui/data-grid/data-grid-table", () => ({
 	DataGridTable: () => {
 		const table = GridContext.table;
 		if (!table) return null;
+		const expandedColumn = table
+			.getAllColumns()
+			.find((column) => column.columnDef.meta?.expandedContent);
 		return (
 			<table>
 				<thead>
@@ -82,13 +88,25 @@ vi.mock("@/components/reui/data-grid/data-grid-table", () => ({
 				</thead>
 				<tbody>
 					{table.getRowModel().rows.map((row) => (
-						<tr key={row.id}>
-							{row.getVisibleCells().map((cell) => (
-								<td key={cell.id}>
-									{flexRender(cell.column.columnDef.cell, cell.getContext())}
-								</td>
-							))}
-						</tr>
+						<Fragment key={row.id}>
+							<tr>
+								{row.getVisibleCells().map((cell) => (
+									<td key={cell.id}>
+										{flexRender(cell.column.columnDef.cell, cell.getContext())}
+									</td>
+								))}
+							</tr>
+							{row.getIsExpanded() &&
+							expandedColumn?.columnDef.meta?.expandedContent ? (
+								<tr>
+									<td colSpan={row.getVisibleCells().length}>
+										{expandedColumn.columnDef.meta.expandedContent(
+											row.original,
+										)}
+									</td>
+								</tr>
+							) : null}
+						</Fragment>
 					))}
 				</tbody>
 			</table>
@@ -97,6 +115,42 @@ vi.mock("@/components/reui/data-grid/data-grid-table", () => ({
 }));
 
 const OUR_WALLET = "0x1111111111111111111111111111111111111111";
+const RAW_TOKEN_A =
+	"123456789012345678901234567890123456789012345678901234567890123456789012345678";
+const RAW_TOKEN_B =
+	"987654321098765432109876543210987654321098765432109876543210987654321098765432";
+
+const LIVE_QUOTING_STATS: WalletExecutionMakerConditionStats = {
+	conditionId: "cond-quoting",
+	fillsCount: 6,
+	buyFillsCount: 6,
+	sellFillsCount: 0,
+	openOrdersCount: 2,
+	restingQuotes: [
+		{
+			tokenId: RAW_TOKEN_A,
+			outcome: "Knicks",
+			side: "BUY",
+			limitPrice: 0.47,
+			shares: 5,
+			openOrdersCount: 1,
+		},
+		{
+			tokenId: RAW_TOKEN_B,
+			outcome: "Celtics",
+			side: "BUY",
+			limitPrice: 0.51,
+			shares: 5,
+			openOrdersCount: 1,
+		},
+	],
+	plannedQuotes: [],
+	latestDecisionAt: "2026-12-15T10:00:00.000Z",
+	latestDecisionOutcome: "placed",
+	latestPlanStatus: "ready",
+	waitingReason: null,
+	waitingDetail: null,
+};
 
 const LIVE_QUOTING_GROUP: WalletExecutionMarketGroup = {
 	groupKey: "cond-quoting",
@@ -104,13 +158,15 @@ const LIVE_QUOTING_GROUP: WalletExecutionMarketGroup = {
 	eventSlug: "nba-nyk-bos-2026-12-15",
 	marketCount: 1,
 	status: "live",
-	ourValueUsdc: 6.12,
+	ourValueUsdc: 10.6,
 	targetValueUsdc: null,
-	ourEntryValueUsdc: 5.76,
+	ourEntryValueUsdc: 9.7,
 	targetEntryValueUsdc: null,
-	ourGrossBuyNotionalUsdc: 5.76,
+	ourGrossBuyNotionalUsdc: 9.7,
 	targetGrossBuyNotionalUsdc: null,
-	pnlUsd: 0.36,
+	pnlUsd: 0.9,
+	fillsCount: 6,
+	openOrdersCount: 2,
 	edgeGapUsdc: null,
 	edgeGapPct: null,
 	hedgeCount: 0,
@@ -121,40 +177,76 @@ const LIVE_QUOTING_GROUP: WalletExecutionMarketGroup = {
 			marketSlug: "knicks-ml",
 			resolvesAt: null,
 			status: "live",
-			ourValueUsdc: 6.12,
+			ourValueUsdc: 10.6,
 			targetValueUsdc: null,
-			ourEntryValueUsdc: 5.76,
+			ourEntryValueUsdc: 9.7,
 			targetEntryValueUsdc: null,
-			ourGrossBuyNotionalUsdc: 5.76,
+			ourGrossBuyNotionalUsdc: 9.7,
 			targetGrossBuyNotionalUsdc: null,
-			ourVwap: 0.48,
+			ourVwap: 0.485,
 			targetVwap: null,
 			hedgeCount: 0,
+			pnlUsd: 0.9,
+			makerStats: LIVE_QUOTING_STATS,
 			edgeGapUsdc: null,
 			edgeGapPct: null,
 			participants: [
 				{
 					side: "our_wallet",
-					source: "live_position",
+					source: "ledger",
 					label: "Our wallet",
 					walletAddress: OUR_WALLET,
 					conditionId: "cond-quoting",
 					primary: {
-						tokenId: "tok-yes",
-						outcome: "YES",
+						tokenId: RAW_TOKEN_A,
+						outcome: "Knicks",
 						shares: 12,
 						vwap: 0.48,
 						currentValueUsdc: 6.12,
 						costBasisUsdc: 5.76,
 						pnlUsdc: 0.36,
 						unrealizedPnlUsdc: 0.36,
-						grossBuyNotionalUsdc: 5.76,
+						lifecycle: "active",
 					},
-					hedge: null,
+					hedge: {
+						tokenId: RAW_TOKEN_B,
+						outcome: "Celtics",
+						shares: 8,
+						vwap: 0.49,
+						currentValueUsdc: 4.48,
+						costBasisUsdc: 3.94,
+						pnlUsdc: 0.54,
+						unrealizedPnlUsdc: 0.54,
+						lifecycle: "active",
+					},
+					legs: [
+						{
+							tokenId: RAW_TOKEN_A,
+							outcome: "Knicks",
+							shares: 12,
+							vwap: 0.48,
+							currentValueUsdc: 6.12,
+							costBasisUsdc: 5.76,
+							pnlUsdc: 0.36,
+							unrealizedPnlUsdc: 0.36,
+							lifecycle: "active",
+						},
+						{
+							tokenId: RAW_TOKEN_B,
+							outcome: "Celtics",
+							shares: 8,
+							vwap: 0.49,
+							currentValueUsdc: 4.48,
+							costBasisUsdc: 3.94,
+							pnlUsdc: 0.54,
+							unrealizedPnlUsdc: 0.54,
+							lifecycle: "active",
+						},
+					],
 					net: {
-						currentValueUsdc: 6.12,
-						costBasisUsdc: 5.76,
-						pnlUsdc: 0.36,
+						currentValueUsdc: 10.6,
+						costBasisUsdc: 9.7,
+						pnlUsdc: 0.9,
 					},
 					lastObservedAt: "2026-12-15T10:00:00.000Z",
 				},
@@ -175,7 +267,7 @@ const SLATE: PolyAlgorithmSlate = {
 			marketType: "moneyline",
 			stage: "eligible",
 			startsAt: "2026-12-15T14:00:00.000Z",
-			rank: 3,
+			rank: 5,
 			score: 7.1,
 			liquidityUsd: 4200,
 			spreadCents: 3.5,
@@ -210,18 +302,24 @@ const SLATE: PolyAlgorithmSlate = {
 };
 
 describe("mergeMarketsWithSlate + MarketsTable", () => {
-	it("joins live positions with slate items without duplicates and orders quoting -> prepared -> eligible ascending by startsAt", () => {
-		const merged = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all");
+	it("joins live positions with slate items without duplicates, threads score/topK, and orders properly", () => {
+		const merged = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all", {
+			maxTargetedMarkets: 3,
+		});
 		expect(merged).toHaveLength(3);
-		expect(merged.map((r) => [r.eventTitle, r.slate?.stage])).toEqual([
-			["Knicks vs Celtics", "quoting"],
-			["Arsenal vs Chelsea", "prepared"],
-			["Lakers vs Nuggets", "eligible"],
+		expect(
+			merged.map((r) => [r.eventTitle, r.slate?.stage, r.slate?.score]),
+		).toEqual([
+			["Knicks vs Celtics", "quoting", 9.2],
+			["Arsenal vs Chelsea", "prepared", 8.4],
+			["Lakers vs Nuggets", "eligible", 7.1],
 		]);
-		expect(merged[0]?.pnlUsd).toBe(0.36);
+		expect(merged[1]?.slate?.isTargetedTopK).toBe(true);
+		expect(merged[2]?.slate?.isTargetedTopK).toBe(false);
+		expect(merged[0]?.pnlUsd).toBe(0.9);
 		expect(summarizeOurPosition(LIVE_QUOTING_GROUP)).toEqual({
-			shares: 12,
-			vwap: 0.48,
+			shares: 20,
+			vwap: 0.484,
 		});
 
 		expect(
@@ -230,10 +328,13 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 			),
 		).toEqual(["Knicks vs Celtics"]);
 		expect(
-			mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "upcoming").map(
-				(r) => r.eventTitle,
-			),
-		).toEqual(["Arsenal vs Chelsea", "Lakers vs Nuggets"]);
+			mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "upcoming", {
+				maxTargetedMarkets: 3,
+			}).map((r) => [r.eventTitle, r.slate?.isTargetedTopK]),
+		).toEqual([
+			["Arsenal vs Chelsea", true],
+			["Lakers vs Nuggets", false],
+		]);
 
 		// Null startsAt held rows never yield NaN (Infinity - Infinity), so ourValueUsdc tie-breaker holds.
 		const baseLine = LIVE_QUOTING_GROUP.lines[0];
@@ -261,40 +362,143 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		).toEqual(["held-high", "held-low"]);
 	});
 
-	it("renders unified Stage, Starts, Size, VWAP, Entry, Value, and P/L inside MarketsTable", () => {
-		const rows = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all");
+	it("drops net Size/VWAP in MM mode, renders Fills/Open + score + Top K/Bench + waitingReason + 2-sided MakerLineBreakdown without raw tokenIds", async () => {
+		const user = userEvent.setup();
+		const statsMap = new Map<string, WalletExecutionMakerConditionStats>([
+			[
+				"cond-prepared-soon",
+				{
+					conditionId: "cond-prepared-soon",
+					fillsCount: 0,
+					buyFillsCount: 0,
+					sellFillsCount: 0,
+					openOrdersCount: 0,
+					restingQuotes: [],
+					plannedQuotes: [
+						{
+							tokenId: RAW_TOKEN_A,
+							outcome: "Arsenal",
+							side: "BUY",
+							limitPrice: 0.45,
+							shares: 5,
+							openOrdersCount: 0,
+						},
+						{
+							tokenId: RAW_TOKEN_B,
+							outcome: "Chelsea",
+							side: "BUY",
+							limitPrice: 0.51,
+							shares: 5,
+							openOrdersCount: 0,
+						},
+					],
+					latestDecisionAt: "2026-12-15T10:00:00.000Z",
+					latestDecisionOutcome: "skipped",
+					latestPlanStatus: "blocked",
+					waitingReason: "spread_too_wide",
+					waitingDetail: "spread 24c > max 20c",
+				},
+			],
+		]);
+		const rows = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all", {
+			makerStatsByCondition: statsMap,
+			maxTargetedMarkets: 3,
+		});
 		const { rerender } = render(
 			<MarketsTable groups={rows} showCopyColumns={false} showSlateColumns />,
 		);
 
-		expect(screen.getByText("Stage")).toBeInTheDocument();
-		expect(screen.getByText("Starts")).toBeInTheDocument();
-		expect(screen.getByText("Size")).toBeInTheDocument();
-		expect(screen.getByText("VWAP")).toBeInTheDocument();
+		const outerVisibleColumnIds = GridContext.table
+			?.getVisibleLeafColumns()
+			.map((c) => c.id);
+		expect(outerVisibleColumnIds).toEqual([
+			"expand",
+			"market",
+			"stage",
+			"starts",
+			"ourEntry",
+			"ourValue",
+			"pnl",
+			"fillsOpen",
+		]);
+		expect(outerVisibleColumnIds).not.toContain("size");
+		expect(outerVisibleColumnIds).not.toContain("vwap");
+		expect(
+			screen.getByRole("columnheader", { name: "Stage" }),
+		).toBeInTheDocument();
+		expect(
+			screen.getByRole("columnheader", { name: "Starts" }),
+		).toBeInTheDocument();
+		expect(
+			screen.getByRole("columnheader", { name: "Fills / Open" }),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByRole("columnheader", { name: "Size" }),
+		).not.toBeInTheDocument();
 		expect(screen.getByText("Knicks vs Celtics")).toBeInTheDocument();
 		expect(screen.getByText("Arsenal vs Chelsea")).toBeInTheDocument();
 		expect(screen.getByText("Lakers vs Nuggets")).toBeInTheDocument();
 		expect(screen.getByText("Quoting")).toBeInTheDocument();
 		expect(screen.getByText("Prepared")).toBeInTheDocument();
 		expect(screen.getByText("Eligible")).toBeInTheDocument();
-		expect(screen.getByText("12 sh")).toBeInTheDocument();
-		expect(screen.getByText("48.0¢")).toBeInTheDocument();
-		expect(screen.getByText("+$0.36")).toBeInTheDocument();
-		// Only the DB-backed row (with lines) gets an expand chevron; slate-only rows do not.
-		expect(screen.getAllByRole("button", { name: /market$/i })).toHaveLength(1);
+		expect(screen.getByText("Top K")).toBeInTheDocument();
+		expect(screen.getByText("Bench")).toBeInTheDocument();
+		expect(screen.getByText(/score 8\.4/)).toBeInTheDocument();
+		expect(screen.getByText("spread_too_wide")).toBeInTheDocument();
+		expect(screen.getAllByText("6 / 2").length).toBeGreaterThan(0);
+		expect(screen.getByText("+$0.90")).toBeInTheDocument();
+
+		// Expanded 2-sided MM breakdown renders without copy-trade noise or raw 78-digit tokenIds.
 		expect(GridContext.table?.getRowModel().rows[0]?.getIsExpanded()).toBe(
 			true,
 		);
+		expect(screen.getByText("Matched Pairs")).toBeInTheDocument();
+		expect(screen.getByText("Net Skew")).toBeInTheDocument();
+		expect(screen.getByText("Locked Pair Edge")).toBeInTheDocument();
+		expect(screen.getByText("+3.0¢ (+3.0%)")).toBeInTheDocument();
+		expect(screen.getByText("Quoted Pair Spread")).toBeInTheDocument();
+		expect(screen.getByText("+2.0¢")).toBeInTheDocument();
+		expect(screen.getByText("47.0¢")).toBeInTheDocument();
+		expect(screen.getByText("51.0¢")).toBeInTheDocument();
+		expect(screen.queryByText("Primary")).not.toBeInTheDocument();
+		expect(screen.queryByText("Hedge")).not.toBeInTheDocument();
+		expect(screen.queryByText("Our wallet")).not.toBeInTheDocument();
+		expect(screen.queryByText(RAW_TOKEN_A)).not.toBeInTheDocument();
+		expect(screen.queryByText(RAW_TOKEN_B)).not.toBeInTheDocument();
+		expect(screen.queryByText(/\b12 sh\b/)).not.toBeInTheDocument();
 
-		// Switching to upcoming slate-only rows never leaks expanded row state onto index 0.
-		const upcomingOnly = mergeMarketsWithSlate(
+		// Slate-only row with waitingReason/plannedQuotes is expandable and keeps Quoted Pair Spread as — when resting bids are inactive.
+		const upcomingWithStats = mergeMarketsWithSlate(
+			[LIVE_QUOTING_GROUP],
+			SLATE,
+			"upcoming",
+			{ makerStatsByCondition: statsMap, maxTargetedMarkets: 8 },
+		);
+		rerender(
+			<MarketsTable
+				groups={upcomingWithStats}
+				showCopyColumns={false}
+				showSlateColumns
+			/>,
+		);
+		await user.click(screen.getByRole("button", { name: "Expand market" }));
+		expect(screen.getByText("spread 24c > max 20c")).toBeInTheDocument();
+		const quotedSpreadLabel = screen.getByText("Quoted Pair Spread");
+		const quotedSpreadContainer = quotedSpreadLabel.closest("div");
+		expect(quotedSpreadContainer).not.toBeNull();
+		expect(
+			within(quotedSpreadContainer as HTMLElement).getByText("—"),
+		).toBeInTheDocument();
+
+		// Slate-only rows without makerStats stay non-expandable.
+		const upcomingWithoutStats = mergeMarketsWithSlate(
 			[LIVE_QUOTING_GROUP],
 			SLATE,
 			"upcoming",
 		);
 		rerender(
 			<MarketsTable
-				groups={upcomingOnly}
+				groups={upcomingWithoutStats}
 				showCopyColumns={false}
 				showSlateColumns
 			/>,
@@ -308,47 +512,201 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		).toBe(false);
 	});
 
-	it("renders closed market_groups inside the same standardized MarketsTable with lifetime entry and line VWAP", () => {
+	it("renders closed MM columns: Closed timestamp header, Trades, and Pair Edge (with — when one-sided)", () => {
 		const baseLine = LIVE_QUOTING_GROUP.lines[0];
 		if (!baseLine) throw new Error("missing base line fixture");
-		const closedGroup: WalletExecutionMarketGroup = {
+		const closedTwoSided: WalletExecutionMarketGroup = {
 			...LIVE_QUOTING_GROUP,
 			groupKey: "closed-group-1",
 			eventTitle: "Sevilla vs Getafe",
 			eventSlug: "laliga-sev-get-2026-12-14",
 			status: "closed",
+			closedAt: "2026-12-14T21:15:00.000Z",
 			ourValueUsdc: 0,
 			ourEntryValueUsdc: 0,
 			ourGrossBuyNotionalUsdc: 5.35,
 			pnlUsd: 0.65,
+			fillsCount: 4,
+			openOrdersCount: 0,
 			lines: [
 				{
 					...baseLine,
 					status: "closed",
+					closedAt: "2026-12-14T21:15:00.000Z",
 					resolvesAt: "2026-12-14T20:00:00.000Z",
 					ourValueUsdc: 0,
 					ourEntryValueUsdc: 0,
 					ourGrossBuyNotionalUsdc: 5.35,
 					ourVwap: 0.281,
-					participants: [],
+					makerStats: {
+						...LIVE_QUOTING_STATS,
+						fillsCount: 4,
+						openOrdersCount: 0,
+					},
 				},
 			],
 		};
-		expect(summarizeGroupVwap(closedGroup)).toBeCloseTo(0.281, 4);
+		const baseParticipant = baseLine.participants[0];
+		if (!baseParticipant?.primary) {
+			throw new Error("missing base participant fixture");
+		}
+		const closedOneSided: WalletExecutionMarketGroup = {
+			...closedTwoSided,
+			groupKey: "closed-group-2",
+			eventTitle: "One Sided Game",
+			eventSlug: "one-sided-game",
+			closedAt: null,
+			ourGrossBuyNotionalUsdc: 2.4,
+			pnlUsd: -0.2,
+			fillsCount: 1,
+			lines: [
+				{
+					...baseLine,
+					conditionId: "cond-one-sided",
+					status: "closed",
+					closedAt: null,
+					resolvesAt: null,
+					ourValueUsdc: 0,
+					ourEntryValueUsdc: 0,
+					ourGrossBuyNotionalUsdc: 2.4,
+					ourVwap: 0.48,
+					makerStats: null,
+					participants: [
+						{
+							...baseParticipant,
+							hedge: null,
+							legs: [baseParticipant.primary],
+						},
+					],
+				},
+			],
+		};
+		expect(summarizeGroupVwap(closedTwoSided)).toBeCloseTo(0.484, 4);
 
 		render(
 			<MarketsTable
-				groups={[closedGroup]}
+				groups={[closedTwoSided, closedOneSided]}
 				statusFilter="closed"
 				showCopyColumns={false}
 				showSlateColumns
 			/>,
 		);
 
+		expect(
+			screen.getByRole("columnheader", { name: "Closed" }),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByRole("columnheader", { name: "Starts" }),
+		).not.toBeInTheDocument();
+		expect(
+			screen.getByRole("columnheader", { name: "Trades" }),
+		).toBeInTheDocument();
+		expect(
+			screen.getByRole("columnheader", { name: "Pair Edge" }),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByRole("columnheader", { name: "Fills / Open" }),
+		).not.toBeInTheDocument();
 		expect(screen.getByText("Sevilla vs Getafe")).toBeInTheDocument();
-		expect(screen.getByText("Closed")).toBeInTheDocument();
-		expect(screen.getByText("28.1¢")).toBeInTheDocument();
+		expect(screen.getByText("4")).toBeInTheDocument();
+		expect(screen.getByText("+3.0¢")).toBeInTheDocument();
 		expect(screen.getByText("$5.35")).toBeInTheDocument();
 		expect(screen.getByText("+$0.65")).toBeInTheDocument();
+		expect(screen.getByText("One Sided Game")).toBeInTheDocument();
+		const oneSidedRow = screen.getByText("One Sided Game").closest("tr");
+		expect(oneSidedRow).not.toBeNull();
+		const oneSidedCells = within(oneSidedRow as HTMLElement).getAllByRole(
+			"cell",
+		);
+		// Closed columns: expand(0), market(1), stage(2), closed(3), ourEntry(4), ourValue(5), pnl(6), trades(7), pairEdge(8)
+		expect(oneSidedCells[3]).toHaveTextContent("—");
+		expect(oneSidedCells[7]).toHaveTextContent("1");
+		expect(oneSidedCells[8]).toHaveTextContent("—");
+	});
+
+	it("isolates fallbackMakerStats across multi-line events, normalizes case-insensitive conditionId, and shows Unrealized P/L label", async () => {
+		const user = userEvent.setup();
+		const line1 = LIVE_QUOTING_GROUP.lines[0];
+		const baseParticipant = line1?.participants[0];
+		if (!line1 || !baseParticipant?.primary) {
+			throw new Error("missing fixture");
+		}
+		const line1Upper: WalletExecutionMarketLine = {
+			...line1,
+			conditionId: "0xABCD1111",
+			marketTitle: "Line 1 — Moneyline",
+			makerStats: null,
+		};
+		const line2NoStats: WalletExecutionMarketLine = {
+			...line1,
+			conditionId: "0xabcd2222",
+			marketTitle: "Line 2 — Spread",
+			makerStats: null,
+			participants: [
+				{
+					...baseParticipant,
+					conditionId: "0xabcd2222",
+					primary: {
+						...baseParticipant.primary,
+						pnlUsdc: null,
+						unrealizedPnlUsdc: 1.5,
+					},
+					hedge: null,
+					legs: [
+						{
+							...baseParticipant.primary,
+							pnlUsdc: null,
+							unrealizedPnlUsdc: 1.5,
+						},
+					],
+				},
+			],
+		};
+		const multiLineGroup: WalletExecutionMarketGroup = {
+			...LIVE_QUOTING_GROUP,
+			groupKey: "multi-line-event",
+			marketCount: 2,
+			lines: [line1Upper, line2NoStats],
+		};
+		const statsByCond = new Map<string, WalletExecutionMakerConditionStats>([
+			[
+				"0xabcd1111",
+				{
+					...LIVE_QUOTING_STATS,
+					conditionId: "0xabcd1111",
+					waitingReason: "line1_only_reason",
+					waitingDetail: "Only line 1 waiting detail",
+				},
+			],
+		]);
+		const firstSlateItem = SLATE.items[0];
+		if (!firstSlateItem) throw new Error("missing slate item");
+		const slateForMulti: PolyAlgorithmSlate = {
+			...SLATE,
+			items: [
+				{
+					...firstSlateItem,
+					conditionId: "0xABCD1111",
+					eventSlug: LIVE_QUOTING_GROUP.eventSlug ?? "multi-line-event",
+				},
+			],
+		};
+		const rows = mergeMarketsWithSlate([multiLineGroup], slateForMulti, "all", {
+			makerStatsByCondition: statsByCond,
+		});
+
+		render(
+			<MarketsTable groups={rows} showCopyColumns={false} showSlateColumns />,
+		);
+		// Multi-line event should show Line 1's stats on Line 1, NOT leak them onto Line 2, and show Unrealized on Line 2.
+		expect(screen.getByText("Only line 1 waiting detail")).toBeInTheDocument();
+		expect(screen.getAllByText("Only line 1 waiting detail")).toHaveLength(1);
+		expect(screen.getByText("Unrealized")).toBeInTheDocument();
+		expect(screen.getByText("+$1.50")).toBeInTheDocument();
+		// Collapse via user interaction keeps control responsive
+		await user.click(screen.getByRole("button", { name: "Collapse market" }));
+		expect(
+			screen.queryByText("Only line 1 waiting detail"),
+		).not.toBeInTheDocument();
 	});
 });
