@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * The v0 market-ranking selector (task.1791071081): the ranked universe's
- * exclusion reasons, the pure ranker's determinism on a 30-market fixture,
- * neg-risk eligibility, the slot hysteresis, and the lane's ranked selector
- * (one `poly.market_maker.rank` line per re-rank, releases after 3 strikes).
+ * The v1 market-ranking selector (task.1791071081, task.1791071109): the ranked
+ * universe's exclusion reasons, pure v1 admission gates (liquidity, volume,
+ * spread, sport/line quality, clock, core odds), held-market preservation &
+ * hysteresis, determinism, and the lane's ranked selector.
  */
 
 import { describe, expect, it } from "vitest";
@@ -191,21 +191,17 @@ describe("rankMarkets", () => {
 		held: [],
 	};
 
-	it("ranks a 30-market fixture into a deterministic top X: soccer moneyline, soccer spread, NBA total, NBA moneyline, then unmeasured leagues", () => {
+	it("ranks a 30-market fixture under v1 gates: soccer moneyline, soccer spread, NBA moneyline (excluding nba:totals and <$10k NHL)", () => {
 		const result = rankMarkets(request);
+		expect(result.version).toBe("market-ranker/v1");
 		expect(result.live).toEqual([6, 5, 4, 3, 2, 1, 10, 9].map(cid));
-		expect(result.paper).toEqual([8, 7, 16, 14, 13].map(cid));
+		expect(result.paper).toEqual([8, 7, 22, 21, 20].map(cid));
 		const order = result.ranked.map((m) => `${m.sport}:${m.marketType}`);
-		expect(order.indexOf("nba:totals")).toBeLessThan(
+		expect(order).not.toContain("nba:totals");
+		expect(order).not.toContain("nhl:moneyline");
+		expect(order.lastIndexOf("soccer:spreads")).toBeLessThan(
 			order.indexOf("nba:moneyline"),
 		);
-		expect(order.lastIndexOf("nba:moneyline")).toBeLessThan(
-			order.indexOf("nhl:moneyline"),
-		);
-		expect(result.ranked.at(-1)).toMatchObject({
-			sport: "nhl",
-			priorCents: MARKET_RANKER_CONFIG.unmeasuredPriorCents,
-		});
 		expect(result.ranked[0]).toMatchObject({
 			rank: 1,
 			priorCents: 6.43,
@@ -226,24 +222,26 @@ describe("rankMarkets", () => {
 		}
 	});
 
-	it("keeps a held market inside X+5, strikes it below, and releases it on the third consecutive strike", () => {
-		// The lowest-ranked market (an unmeasured NHL moneyline) is far below X + 5.
-		const low = rankMarkets(request).ranked.at(-1)?.conditionId as string;
+	it("keeps a held market (even one below v1 admission gates) inside X+5, strikes it below, and releases it on the third consecutive strike", () => {
+		// Wait-listed thin/unmeasured market (cid 23, NHL @ $5k liq) cannot be admitted non-held,
+		// but once already held it remains in `ranked` and keeps/releases strictly by hysteresis.
+		const heldNhl = cid(23);
 		let strikes = 0;
 		const verdicts: string[] = [];
 		for (let i = 0; i < 3; i++) {
 			const r = rankMarkets({
 				...request,
-				held: [{ conditionId: low, strikes }],
+				held: [{ conditionId: heldNhl, strikes }],
 			});
-			const kept = r.keep.find((k) => k.conditionId === low);
+			expect(r.admit).not.toContain(heldNhl);
+			const kept = r.keep.find((k) => k.conditionId === heldNhl);
 			verdicts.push(kept ? `keep:${kept.strikes}` : "release");
 			strikes = kept?.strikes ?? 0;
-			if (kept) expect(r.live).toContain(low);
+			if (kept) expect(r.live).toContain(heldNhl);
 		}
 		expect(verdicts).toEqual(["keep:1", "keep:2", "release"]);
 
-		// Rank X+3 is inside the band: kept, strikes reset.
+		// Rank X+3 (11) is inside X+5 (13): kept, strikes reset.
 		const inBand = rankMarkets(request).ranked[8 + 3 - 1]
 			?.conditionId as string;
 		const r = rankMarkets({
@@ -266,7 +264,7 @@ describe("rankMarkets", () => {
 		]);
 	});
 
-	it("freezes the league prior from the PR #460 evidence bundle", () => {
+	it("freezes the league prior from the PR #460 evidence bundle and all v1 config collections", () => {
 		expect(MARKET_RANKER_CONFIG.leaguePriorCents).toEqual({
 			"soccer:moneyline": 6.43,
 			"soccer:spreads": 5.2,
@@ -274,20 +272,32 @@ describe("rankMarkets", () => {
 			"nba:spreads": 0.38,
 			"nba:moneyline": -0.64,
 		});
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG)).toBe(true);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.leaguePriorCents)).toBe(true);
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG.expectedGameMinutes)).toBe(
+			true,
+		);
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG.blockedSports)).toBe(true);
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG.blockedMarketPairs)).toBe(true);
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG.coreAllowedMarketPairs)).toBe(
+			true,
+		);
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG.majorFallbackSports)).toBe(
+			true,
+		);
 	});
 
-	it("scores a wide or unknown top of book below a tight one, all else equal", () => {
+	it("scores a wide or unknown top of book below a tight one via scoreMarket, all else equal", () => {
 		const base: MarketRankInput = {
 			conditionId: cid(1),
 			eventSlug: "nba-a",
 			sport: "nba",
-			marketType: "totals",
+			marketType: "moneyline",
 			negRisk: false,
-			volumeUsd: 1000,
+			volumeUsd: 10_000,
 			bestBid: 0.48,
 			bestAsk: 0.49,
-			liquidityUsd: 1000,
+			liquidityUsd: 10_000,
 			startedAtMs: NOW,
 		};
 		const r = rankMarkets({
@@ -299,10 +309,298 @@ describe("rankMarkets", () => {
 			nowMs: NOW,
 			liveSlots: 3,
 			paperSlots: 0,
-			held: [],
+			held: [
+				{ conditionId: cid(2), strikes: 0 },
+				{ conditionId: cid(3), strikes: 0 },
+			],
 		});
 		expect(r.ranked.map((m) => m.conditionId)).toEqual([1, 2, 3].map(cid));
 		expect(r.ranked.map((m) => m.spreadCents)).toEqual([1, 7, null]);
+		expect(r.admit).toEqual([cid(1)]);
+	});
+
+	it("enforces all v1 P000 admission floors (liquidity, volume, spread, blocked/minor sports & lines, clock, mid)", () => {
+		const valid: MarketRankInput = {
+			conditionId: cid(1),
+			eventSlug: "epl-ars-che-2026-12-15",
+			sport: "soccer",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 5_000,
+			bestBid: 0.48,
+			bestAsk: 0.52, // 4c boundary passes
+			liquidityUsd: 3_000,
+			startedAtMs: NOW - 75 * 60_000, // 75m boundary passes
+		};
+		const cases: MarketRankInput[] = [
+			valid,
+			{ ...valid, conditionId: cid(2), liquidityUsd: 2_999 },
+			{ ...valid, conditionId: cid(3), liquidityUsd: null },
+			{ ...valid, conditionId: cid(4), volumeUsd: 4_999 },
+			{ ...valid, conditionId: cid(5), volumeUsd: null },
+			{ ...valid, conditionId: cid(6), bestBid: 0.47, bestAsk: 0.52 }, // 5c spread rejected
+			{ ...valid, conditionId: cid(7), bestBid: null },
+			{ ...valid, conditionId: cid(8), startedAtMs: NOW - 76 * 60_000 }, // >75m rejected
+			{ ...valid, conditionId: cid(9), bestBid: 0.17, bestAsk: 0.19 }, // mid 0.18 < 0.20 rejected
+			{ ...valid, conditionId: cid(10), bestBid: 0.89, bestAsk: 0.91 }, // mid 0.90 > 0.80 rejected
+			// Blocked sports (including Gamma soccer-tagged slug overrides like isp- / ukr1-)
+			{
+				...valid,
+				conditionId: cid(11),
+				eventSlug: "isp-ker-pun-2026-12-15",
+				liquidityUsd: 50_000,
+			},
+			{
+				...valid,
+				conditionId: cid(12),
+				eventSlug: "ukr1-obo-epi-2026-12-15",
+				liquidityUsd: 50_000,
+			},
+			{
+				...valid,
+				conditionId: cid(13),
+				sport: "AHL",
+				eventSlug: "ahl-ham-abb",
+				liquidityUsd: 50_000,
+			},
+			{
+				...valid,
+				conditionId: cid(14),
+				sport: "setkameua",
+				eventSlug: "setkameua-a-b",
+				liquidityUsd: 50_000,
+			},
+			{
+				...valid,
+				conditionId: cid(15),
+				sport: "dota2",
+				eventSlug: "dota2-a-b",
+				liquidityUsd: 50_000,
+			},
+			// Empirically negative-EV sport:marketType pairs
+			{
+				...valid,
+				conditionId: cid(16),
+				sport: "nba",
+				eventSlug: "nba-g1",
+				marketType: "totals",
+				liquidityUsd: 50_000,
+			},
+			{
+				...valid,
+				conditionId: cid(17),
+				sport: "cfb",
+				eventSlug: "cfb-g1",
+				marketType: "spreads",
+				liquidityUsd: 50_000,
+			},
+			{
+				...valid,
+				conditionId: cid(18),
+				sport: "nhl",
+				eventSlug: "nhl-g1",
+				marketType: "spreads",
+				liquidityUsd: 50_000,
+			},
+			// Unmeasured minor sport rejected by default
+			{
+				...valid,
+				conditionId: cid(19),
+				sport: "cricbbl",
+				eventSlug: "cricbbl-g1",
+				liquidityUsd: 50_000,
+			},
+			// Tier-2 major sports require >= $10k liquidity
+			{
+				...valid,
+				conditionId: cid(20),
+				sport: "nhl",
+				eventSlug: "nhl-g2",
+				liquidityUsd: 9_999,
+			},
+			{
+				...valid,
+				conditionId: cid(21),
+				sport: "nhl",
+				eventSlug: "nhl-g3",
+				liquidityUsd: 10_000,
+			},
+			{
+				...valid,
+				conditionId: cid(22),
+				sport: "cbb",
+				eventSlug: "cbb-g1",
+				liquidityUsd: 10_000,
+			},
+		];
+		const res = rankMarkets({
+			markets: cases,
+			nowMs: NOW,
+			liveSlots: 10,
+			paperSlots: 10,
+			held: [],
+		});
+		expect(res.admit).toEqual([cid(1), cid(21), cid(22)]);
+		expect(res.ranked.map((m) => m.conditionId)).toEqual([
+			cid(1),
+			cid(21),
+			cid(22),
+		]);
+	});
+
+	it("never allows excluded high-score non-held markets to displace held markets into false hysteresis strikes", () => {
+		const heldValid: MarketRankInput = {
+			conditionId: cid(1),
+			eventSlug: "nba-held-2026-12-15",
+			sport: "nba",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 10_000,
+			bestBid: 0.14, // drifted out of core odds post-entry, thin now
+			bestAsk: 0.24,
+			liquidityUsd: 800,
+			startedAtMs: NOW - 100 * 60_000,
+		};
+		const excludedHighVolume = Array.from({ length: 10 }, (_, idx) => ({
+			conditionId: cid(10 + idx),
+			eventSlug: `isp-team${idx}-2026-12-15`,
+			sport: "soccer",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 5_000_000,
+			bestBid: 0.49,
+			bestAsk: 0.5,
+			liquidityUsd: 500_000,
+			startedAtMs: NOW - 10 * 60_000,
+		}));
+		const res = rankMarkets({
+			markets: [heldValid, ...excludedHighVolume],
+			nowMs: NOW,
+			liveSlots: 1,
+			paperSlots: 3,
+			held: [{ conditionId: cid(1), strikes: 2 }],
+		});
+		expect(res.keep).toEqual([{ conditionId: cid(1), rank: 1, strikes: 0 }]);
+		expect(res.release).toEqual([]);
+		expect(res.admit).toEqual([]);
+		expect(res.paper).toEqual([]);
+	});
+
+	it("handles IEEE-754 mid/spread/clock boundaries, multi-hyphen slugs, case-insensitive scoring, and NaN/duplicate held determinism", () => {
+		const base: MarketRankInput = {
+			conditionId: cid(1),
+			eventSlug: "epl-a-b-2026-12-15",
+			sport: "soccer",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 5_000,
+			bestBid: 0.48,
+			bestAsk: 0.52,
+			liquidityUsd: 3_000,
+			startedAtMs: NOW - 75 * 60_000,
+		};
+		const boundaryCases: MarketRankInput[] = [
+			// Exact 0.20 / 0.80 midpoints with IEEE-754 binary float residue (4c spread)
+			{ ...base, conditionId: cid(1), bestBid: 0.18, bestAsk: 0.22 },
+			{ ...base, conditionId: cid(2), bestBid: 0.78, bestAsk: 0.82 },
+			// Just outside mid bounds (0.195, 0.805) -> rejected
+			{ ...base, conditionId: cid(3), bestBid: 0.175, bestAsk: 0.215 },
+			{ ...base, conditionId: cid(4), bestBid: 0.785, bestAsk: 0.825 },
+			// Unrounded 4.004c spread (rounds to 4.00) -> rejected by raw spread check
+			{ ...base, conditionId: cid(5), bestBid: 0.48, bestAsk: 0.52004 },
+			// Elapsed 75m + 1ms -> rejected; pre-game startedAtMs > nowMs -> admitted
+			{ ...base, conditionId: cid(6), startedAtMs: NOW - 75 * 60_000 - 1 },
+			{ ...base, conditionId: cid(7), startedAtMs: NOW + 10 * 60_000 },
+			// Multi-hyphen blocked slug tagged as soccer & disallowed soccer:totals
+			{
+				...base,
+				conditionId: cid(8),
+				eventSlug: "table-tennis-a-b-2026-12-15",
+			},
+			{ ...base, conditionId: cid(9), marketType: "totals" },
+			// Uppercase sport + Tier-1 nba:spreads + Tier-2 nfl/mlb/cfb moneylines
+			{
+				...base,
+				conditionId: cid(10),
+				sport: "NBA",
+				eventSlug: "nba-a-b",
+				marketType: "Spreads",
+			},
+			{
+				...base,
+				conditionId: cid(11),
+				sport: "nfl",
+				eventSlug: "nfl-a-b",
+				liquidityUsd: 10_000,
+			},
+			{
+				...base,
+				conditionId: cid(12),
+				sport: "mlb",
+				eventSlug: "mlb-a-b",
+				liquidityUsd: 10_000,
+			},
+			// Non-finite values never pass admission
+			{ ...base, conditionId: cid(13), liquidityUsd: Number.NaN },
+			{ ...base, conditionId: cid(14), volumeUsd: Number.POSITIVE_INFINITY },
+			{ ...base, conditionId: cid(15), bestBid: 0, bestAsk: 0.04 },
+		];
+		const out = rankMarkets({
+			markets: boundaryCases,
+			nowMs: NOW,
+			liveSlots: 10,
+			paperSlots: 10,
+			held: [],
+		});
+		expect(new Set(out.admit)).toEqual(
+			new Set([cid(1), cid(2), cid(7), cid(10), cid(11), cid(12)]),
+		);
+		const nbaRow = out.ranked.find((m) => m.conditionId === cid(10));
+		expect(nbaRow?.priorCents).toBe(0.38);
+
+		// NaN liveSlots/paperSlots/held.strikes/startedAtMs and duplicate held entries stay finite and deterministic
+		const highVolumeFiller = Array.from({ length: 6 }, (_, idx) => ({
+			...base,
+			conditionId: cid(50 + idx),
+			volumeUsd: 500_000,
+			liquidityUsd: 100_000,
+		}));
+		const dupA = rankMarkets({
+			markets: [
+				base,
+				...highVolumeFiller,
+				{ ...base, conditionId: cid(99), startedAtMs: Number.NaN },
+			],
+			nowMs: NOW,
+			liveSlots: Number.NaN,
+			paperSlots: -2,
+			held: [
+				{ conditionId: cid(99), strikes: 2 },
+				{ conditionId: cid(99), strikes: 0 },
+				{ conditionId: cid(1), strikes: Number.NaN },
+			],
+		});
+		const dupB = rankMarkets({
+			markets: [
+				{ ...base, conditionId: cid(99), startedAtMs: Number.NaN },
+				...highVolumeFiller.reverse(),
+				base,
+			],
+			nowMs: NOW,
+			liveSlots: Number.NaN,
+			paperSlots: -2,
+			held: [
+				{ conditionId: cid(1), strikes: Number.NaN },
+				{ conditionId: cid(99), strikes: 0 },
+				{ conditionId: cid(99), strikes: 2 },
+			],
+		});
+		expect(JSON.stringify(dupA)).toBe(JSON.stringify(dupB));
+		expect(dupA.ranked.every((m) => Number.isFinite(m.score))).toBe(true);
+		expect(dupA.release).toEqual([
+			{ conditionId: cid(99), rank: 8, strikes: 3 },
+		]);
+		expect(dupA.keep).toEqual([{ conditionId: cid(1), rank: 7, strikes: 1 }]);
 	});
 });
 
@@ -472,7 +770,7 @@ describe("ranked_universe lane selector", () => {
 			lines.filter(
 				(l) =>
 					l.event === "poly.market_maker.rank" &&
-					l.ranker_version === "market-ranker/v0",
+					l.ranker_version === "market-ranker/v1",
 			);
 		await lane.setExecution(true);
 		await settle();
@@ -484,7 +782,7 @@ describe("ranked_universe lane selector", () => {
 		expect(started).toEqual([6, 5, 4].map(cid));
 		expect(rankLines()).toHaveLength(1);
 		expect(rankLines()[0]).toMatchObject({
-			ranker_version: "market-ranker/v0",
+			ranker_version: "market-ranker/v1",
 			planner_digest: "digest-1",
 			x: 3,
 			y: 2,
@@ -552,7 +850,7 @@ describe("ranked_universe lane selector", () => {
 		};
 		const clock = { ms: NOW };
 		const live = fixture30();
-		const targetIds = [21, 22, 23, 24].map(cid);
+		const targetIds = [19, 20, 21, 22].map(cid);
 		const entry = entryFixture(
 			live.filter((m) => targetIds.includes(m.conditionId)),
 			clock,
@@ -623,7 +921,7 @@ describe("ranked_universe lane selector", () => {
 		const rankLines = lines.filter(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v0",
+				l.ranker_version === "market-ranker/v1",
 		);
 		expect(rankLines).toHaveLength(4);
 		expect(rankLines.at(-1)).toMatchObject({
@@ -639,7 +937,7 @@ describe("ranked_universe lane selector", () => {
 
 		// Missing a held session during a truncated scan logs no phantom strike or release.
 		truncated = true;
-		listed = live.filter((g) => g.conditionId !== cid(24));
+		listed = live.filter((g) => g.conditionId !== cid(22));
 		await run();
 		expect(stopped).toEqual([]);
 		expect(
@@ -647,24 +945,24 @@ describe("ranked_universe lane selector", () => {
 				.filter(
 					(l) =>
 						l.event === "poly.market_maker.rank" &&
-						l.ranker_version === "market-ranker/v0",
+						l.ranker_version === "market-ranker/v1",
 				)
 				.at(-1),
 		).toMatchObject({ struck: [], released: [], active_markets: 4 });
 		truncated = false;
 
 		// Removing a held session from the live universe still releases it after 3 strikes.
-		listed = listed.filter((g) => g.conditionId !== cid(24));
+		listed = listed.filter((g) => g.conditionId !== cid(22));
 		await run();
 		await run();
 		expect(stopped).toEqual([]);
 		await run();
-		expect(stopped).toEqual([cid(24)]);
+		expect(stopped).toEqual([cid(22)]);
 		expect(lines).toContainEqual(
 			expect.objectContaining({
 				phase: "market_released",
 				reason: "rank_hysteresis",
-				condition_id: cid(24),
+				condition_id: cid(22),
 				strikes: 3,
 				active_markets: 3,
 			}),
@@ -1018,7 +1316,7 @@ describe("ranked_universe lane idle reason and truncation", () => {
 		const rank = lines.filter(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v0",
+				l.ranker_version === "market-ranker/v1",
 		);
 		expect(rank[0]).toMatchObject({
 			truncated_by_type: { "all:totals": 2_500 },
