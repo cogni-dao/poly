@@ -3856,7 +3856,7 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 		await h.lane.stop();
 	});
 
-	it("never arms or re-arms at >= startMs and drops readiness immediately on HT/2H, ended=null/true, and >30m period=null", async () => {
+	it("never arms or re-arms at >= startMs, preserves armed Gamma ended=null grace until 1H+ended=false, and drops readiness immediately on HT/2H, ended=true, and >30m period=null", async () => {
 		const startMs = BASE_NOW + 30_000;
 		const visibleIds = new Set([
 			"0xsoc-ht-drop",
@@ -3968,25 +3968,36 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 				}),
 				expect.objectContaining({
 					phase: "entry_readiness_lost",
-					condition_id: "0xsoc-ended-null",
-					reason: "not_live_at_start",
-				}),
-				expect.objectContaining({
-					phase: "entry_readiness_lost",
 					condition_id: "0xsoc-ended-true",
 					reason: "game_ended",
 				}),
 			]),
 		);
+		// ended=null on period=null inside 30m preserves armed readiness (real Gamma pre-live omits ended).
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xsoc-ended-null",
+			),
+		).toEqual([]);
+		// Post-start dropped rows are discarded immediately from prepared instead of lingering as zombies.
+		expect(h.observed()).not.toContain("0xsoc-ht-drop");
+		expect(h.observed()).not.toContain("0xsoc-2h-drop");
+		expect(h.observed()).not.toContain("0xsoc-ended-true");
 
-		// Even if those 4 recover to 1H with ended=false, cleared witnesses never re-arm >= startMs.
+		// Even if 1H+ended=null arrives, entry stays refused; once 1H+ended=false arrives, ONLY the preserved witness enters.
 		h.clock.ms += 10_000;
 		required(h.candidates[0]).state.period = "1H";
 		required(h.candidates[1]).state.period = "1H";
-		required(h.candidates[2]).state.ended = false;
 		required(h.candidates[2]).state.period = "1H";
 		required(h.candidates[3]).state.ended = false;
 		required(h.candidates[3]).state.period = "1H";
+		await h.poll("0xsoc-ended-null");
+		expect(h.started).toEqual([]);
+
+		h.clock.ms += 10_000;
+		required(h.candidates[2]).state.ended = false;
 		for (const id of [
 			"0xsoc-ht-drop",
 			"0xsoc-2h-drop",
@@ -3996,7 +4007,7 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 		]) {
 			await h.poll(id);
 		}
-		expect(h.started).toEqual([]);
+		expect(h.started).toEqual(["0xsoc-ended-null"]);
 
 		// 0xsoc-over-30m survives exactly up to +30m, then drops at +30m+1s with soccer_period_missing_at_start.
 		await pollEvery10sTo(h, startMs + 30 * 60_000, ["0xsoc-over-30m"]);
@@ -4023,11 +4034,12 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 				reason: "soccer_period_missing_at_start",
 			}),
 		]);
+		expect(h.observed()).not.toContain("0xsoc-over-30m");
 
 		h.clock.ms += 5_000;
 		required(h.candidates[4]).state.period = "1H";
 		await h.poll("0xsoc-over-30m");
-		expect(h.started).toEqual([]);
+		expect(h.started).toEqual(["0xsoc-ended-null"]);
 		await h.lane.stop();
 	});
 
@@ -5752,6 +5764,275 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		});
 		// Second reading after 60s logs another risk_reading (not gated by 10m).
 		expect(lines.filter((l) => l.phase === "risk_reading")).toHaveLength(1);
+		await lane.stop();
+	});
+
+	it("preserves real-Gamma soccer witnesses (period=null, ended=null) across 8m kickoff delay, discards dead post-start rows, and allows late non-soccer ended=null pre-start arming", async () => {
+		const startMs = BASE_NOW + 60_000;
+		const lateDecision = evaluateCandidateObservation({
+			conditionId: "0xnon-soc-late",
+			candidate: {
+				eventId: "evt-ns-late",
+				eventSlug: "cbb-a-b-2026-12-16",
+				soccer: false,
+				startMs,
+				ready: false,
+				tokens: [...TOKENS],
+			},
+			market: {
+				conditionId: "0xnon-soc-late",
+				eventId: "evt-ns-late",
+				eventSlug: "cbb-a-b-2026-12-16",
+				marketSlug: "cbb-a-b-ml",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: [...TOKENS],
+				state: {
+					teams: [],
+					period: null,
+					ended: null,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "cbb",
+				},
+			},
+			observedAtMs: startMs + 5 * 60_000,
+			previousReadMs: null,
+			gameGapLimitMs: 20_000,
+			factsFailure: null,
+		});
+		expect(lateDecision).toEqual({
+			lifecycle: "pre_start",
+			armWitness: true,
+		});
+
+		const soccerStaleOver30m = evaluateCandidateObservation({
+			conditionId: "0xsoc-over30-null",
+			candidate: {
+				eventId: "evt-soc-over30",
+				eventSlug: "efl-a-b-2026-12-16",
+				soccer: true,
+				startMs,
+				ready: true,
+				tokens: [...TOKENS],
+			},
+			market: {
+				conditionId: "0xsoc-over30-null",
+				eventId: "evt-soc-over30",
+				eventSlug: "efl-a-b-2026-12-16",
+				marketSlug: "efl-a-b-ml",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: [...TOKENS],
+				state: {
+					teams: [],
+					period: null,
+					ended: null,
+					score: null,
+					startedAt: new Date(startMs).toISOString(),
+					finishedAt: null,
+					sport: "soccer",
+				},
+			},
+			observedAtMs: startMs + 30 * 60_000 + 1_000,
+			previousReadMs: startMs + 30 * 60_000,
+			gameGapLimitMs: 20_000,
+			factsFailure: null,
+		});
+		expect(soccerStaleOver30m).toEqual({
+			lifecycle: "dropped",
+			reason: "soccer_period_missing_at_start",
+		});
+
+		const clock = { ms: BASE_NOW };
+		const timers: Array<() => void> = [];
+		const listeners = new Map<string, () => void>();
+		const stoppedFeeds = new Set<string>();
+		const started: string[] = [];
+		const slates: number[] = [];
+		const liveState = {
+			teams: [],
+			period: null as string | null,
+			ended: null as boolean | null,
+			score: null,
+			startedAt: new Date(startMs).toISOString(),
+			finishedAt: null,
+			sport: "soccer",
+		};
+		const deadState = {
+			teams: [],
+			period: null as string | null,
+			ended: null as boolean | null,
+			score: null,
+			startedAt: new Date(startMs).toISOString(),
+			finishedAt: null,
+			sport: "soccer",
+		};
+		const markets: MarketMakerGameMarket[] = [
+			{
+				conditionId: "0xsoc-real-gamma",
+				eventId: "evt-real-gamma",
+				eventSlug: "efl-cry-sun-2026-12-16",
+				marketSlug: "efl-cry-sun-2026-12-16-cry",
+				sportTag: "soccer",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: [...TOKENS],
+				tickSize: 0.01,
+				outcomeCount: 2,
+				liquidityUsd: 150_000,
+				bestBid: 0.44,
+				bestAsk: 0.45,
+				volumeUsd: 25_000,
+				endDate: new Date(startMs + 2 * 3_600_000).toISOString(),
+				state: liveState,
+			},
+			{
+				conditionId: "0xsoc-dead-zombie",
+				eventId: "evt-dead-zombie",
+				eventSlug: "cdr-dead-2026-12-16",
+				marketSlug: "cdr-dead-2026-12-16-a",
+				sportTag: "soccer",
+				sportsMarketType: "moneyline",
+				acceptingOrders: true,
+				closed: false,
+				tokens: [...TOKENS],
+				tickSize: 0.01,
+				outcomeCount: 2,
+				liquidityUsd: 50_000,
+				bestBid: 0.35,
+				bestAsk: 0.36,
+				volumeUsd: 15_000,
+				endDate: new Date(startMs + 2 * 3_600_000).toISOString(),
+				state: deadState,
+			},
+		];
+		const byId = new Map(markets.map((m) => [m.conditionId, m]));
+		const capture = {
+			debug() {},
+			info() {},
+			warn() {},
+			error() {},
+			child() {
+				return capture;
+			},
+		};
+		const lane = startMarketMakerLane({
+			lane: {
+				lane: "prod-gamma-repro",
+				billingAccountId: "acct",
+				createdByUserId: "user",
+				venue: "live",
+				market: { kind: "ranked_universe", liveSlots: 2, paperSlots: 0 },
+				config: {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					observationSlots: 4,
+				},
+				maxMarkets: 2,
+			},
+			listUniverse: async () => ({
+				markets,
+				truncatedByType: {},
+				pageCapRows: 2_500,
+			}),
+			listGameMarkets: async () => markets,
+			readConditionTokens: async () => [...TOKENS],
+			createFeed: (assignment) => ({
+				current: () => ({
+					conditionId: assignment.conditionId,
+					tokens: assignment.tokens.map((t) => ({
+						tokenId: t.tokenId,
+						outcome: t.outcome,
+						book: {
+							bestBid: 0.44,
+							bestAsk: 0.45,
+							bestBidShares: 100,
+							bestAskShares: 100,
+							observedAtMs: clock.ms,
+						},
+						metadata: {
+							tickSize: 0.01,
+							minOrderShares: 5,
+							acceptingOrders: true,
+							observedAtMs: clock.ms,
+						},
+					})),
+					game: null,
+				}),
+				gameObservation: () => ({
+					market: byId.get(assignment.conditionId) ?? null,
+					observedAtMs: clock.ms,
+				}),
+				subscribeGame: (fn) => {
+					listeners.set(assignment.conditionId, fn);
+					return () => listeners.delete(assignment.conditionId);
+				},
+				subscribe: () => () => {},
+				refresh: async () => {},
+				stop: () => {
+					stoppedFeeds.add(assignment.conditionId);
+				},
+				gameGapLimitMs: 20_000,
+			}),
+			captureExecution: () => () => true,
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			onSlate: (snapshot) => {
+				slates.push(snapshot.counts.prepared);
+			},
+			logger: capture,
+			now: () => clock.ms,
+			selectEveryMs: 60_000,
+			setTimeout: ((fn: () => void) => {
+				timers.push(fn);
+				return 0;
+			}) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = async () => {
+			for (let i = 0; i < 4; i++) {
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+		};
+
+		await lane.setExecution(true);
+		await settle();
+		expect(slates.at(-1)).toBe(2);
+
+		// Cross startMs with real Gamma period=null, ended=null and poll every 10s for 8 minutes.
+		for (let i = 0; i < 48; i++) {
+			clock.ms += 10_000;
+			if (clock.ms === startMs + 20_000) {
+				// Second match jumps straight to HT at +20s -> drops & discards immediately (no 4h zombie).
+				deadState.period = "HT";
+				deadState.ended = false;
+			}
+			listeners.get("0xsoc-real-gamma")?.();
+			listeners.get("0xsoc-dead-zombie")?.();
+			await settle();
+		}
+		expect(started).toEqual([]);
+		expect(stoppedFeeds.has("0xsoc-dead-zombie")).toBe(true);
+		expect(slates.at(-1)).toBe(1);
+
+		// Subsequent 60s prepare() scan must not re-prepare the discarded post-start dead match.
+		timers.shift()?.();
+		await settle();
+		expect(slates.at(-1)).toBe(1);
+
+		// At +8m past scheduled kickoff, Gamma publishes period=1H and ended=false -> enters immediately.
+		clock.ms += 10_000;
+		liveState.period = "1H";
+		liveState.ended = false;
+		listeners.get("0xsoc-real-gamma")?.();
+		await settle();
+		expect(started).toEqual(["0xsoc-real-gamma"]);
 		await lane.stop();
 	});
 });

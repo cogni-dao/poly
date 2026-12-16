@@ -231,7 +231,7 @@ const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 /**
  * Bounded grace window past scheduled `startMs` during which an already-armed
  * period-gated (`candidate.soccer`) witness preserves readiness while Gamma
- * keeps `period: null` and `ended: false` before reporting `1H`.
+ * keeps `period: null` and `ended !== true` before reporting `1H`.
  */
 export const MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS = 30 * 60_000;
 
@@ -371,7 +371,7 @@ function shouldPreserveArmedWitness(input: {
 	if (
 		input.soccer &&
 		input.period === null &&
-		input.ended === false &&
+		input.ended !== true &&
 		input.observedAtMs - input.startMs <=
 			MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
 	) {
@@ -660,7 +660,7 @@ export function evaluateCandidateObservation(input: {
 		input.previousReadMs === null &&
 		!input.candidate.soccer &&
 		isPreStartPeriod(period) &&
-		input.market?.state?.ended === false &&
+		input.market?.state?.ended !== true &&
 		input.observedAtMs >= effectiveStartMs &&
 		input.observedAtMs - effectiveStartMs <=
 			MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS;
@@ -708,7 +708,7 @@ export function evaluateCandidateObservation(input: {
 	const reason =
 		input.candidate.soccer &&
 		period === null &&
-		ended === false &&
+		ended !== true &&
 		input.observedAtMs - effectiveStartMs >
 			MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
 			? "soccer_period_missing_at_start"
@@ -1344,14 +1344,28 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			candidate.startMs = decision.nextStartMs;
 		}
 		switch (decision.lifecycle) {
-			case "dropped":
+			case "dropped": {
 				loseReadiness(conditionId, candidate, read.observedAtMs, {
 					reason: decision.reason,
 					...(decision.bookAgeMs === undefined
 						? {}
 						: { bookAgeMs: decision.bookAgeMs }),
 				});
+				const dropPeriod = normalizedPeriod(read.market?.state?.period);
+				const preservePreStartSlot =
+					read.observedAtMs < candidate.startMs ||
+					isWithinDelayedPreStartWindow({
+						period: dropPeriod,
+						ended: read.market?.state?.ended,
+						nowMs: read.observedAtMs,
+						startMs: candidate.startMs,
+					});
+				if (!preservePreStartSlot) {
+					discard(conditionId);
+					emitSlateSnapshot(now());
+				}
 				return;
+			}
 			case "pre_start":
 				if (decision.armWitness) {
 					candidate.ready = true;
@@ -1632,7 +1646,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const hysteresisResult = rankMarkets({
 				markets: universe.eligible.filter(
 					(entry) =>
-						sessions.has(entry.conditionId) || prepared.has(entry.conditionId),
+						sessions.has(entry.conditionId) ||
+						prepared.get(entry.conditionId)?.ready === true,
 				),
 				nowMs,
 				liveSlots: maxMarkets,
@@ -1742,7 +1757,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				start <= time + deps.lane.config.lookaheadMs &&
 				(start > time ||
 					preStartPastScheduled ||
-					(prepared.has(m.conditionId) && start >= time - LIVE_LOOKBACK_MS)) &&
+					(prepared.get(m.conditionId)?.ready === true &&
+						start >= time - LIVE_LOOKBACK_MS)) &&
 				!spent.has(m.conditionId)
 			);
 		});
