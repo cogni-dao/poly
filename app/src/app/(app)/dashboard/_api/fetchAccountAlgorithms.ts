@@ -5,6 +5,7 @@ import type {
 	MarketMakerControlPolicy,
 	PolyAlgorithmSlate,
 } from "@cogni/poly-node-contracts";
+import { replaceEqualDeep } from "@tanstack/react-query";
 
 export function accountAlgorithmsQueryKey(principalId: string) {
 	return ["account-algorithms", "owner", principalId] as const;
@@ -60,6 +61,33 @@ export function getAlgorithmsClockOffsetMs(
 	if (!Number.isFinite(evaluatedAtMs)) return 0;
 	const receivedAtMs = receivedAtByInventory.get(data) ?? fallbackClientMs;
 	return evaluatedAtMs - receivedAtMs;
+}
+
+/** Shared query options preserving receive-time WeakMap metadata across TanStack structural sharing. */
+export function accountAlgorithmsQueryOptions(principalId: string) {
+	return {
+		queryKey: accountAlgorithmsQueryKey(principalId),
+		queryFn: fetchAccountAlgorithms,
+		staleTime: 2_500,
+		structuralSharing(oldData: unknown, newData: unknown): unknown {
+			const merged = replaceEqualDeep(oldData, newData);
+			const nextObj =
+				newData && typeof newData === "object"
+					? (newData as AccountAlgorithms)
+					: undefined;
+			const prevObj =
+				oldData && typeof oldData === "object"
+					? (oldData as AccountAlgorithms)
+					: undefined;
+			const arrivalMs =
+				(nextObj ? receivedAtByInventory.get(nextObj) : undefined) ??
+				(prevObj ? receivedAtByInventory.get(prevObj) : undefined);
+			if (arrivalMs !== undefined && merged && typeof merged === "object") {
+				receivedAtByInventory.set(merged as AccountAlgorithms, arrivalMs);
+			}
+			return merged;
+		},
+	};
 }
 
 export type ApplyAlgorithmActionInput =
@@ -168,14 +196,4 @@ export async function applyAlgorithmAction(
 		);
 	}
 	return response.json();
-}
-
-export async function setMakerEnabled(input: {
-	billing_account_id: string;
-	algorithm_id: "poly.market-maker.two-sided";
-	action: "enable" | "disable";
-	expected_revision: number;
-	idempotency_key: string;
-}): Promise<ApplyAlgorithmActionResult> {
-	return applyAlgorithmAction(input);
 }

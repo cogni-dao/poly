@@ -42,8 +42,8 @@ import {
 	type AccountAlgorithm,
 	AlgorithmControlError,
 	accountAlgorithmsQueryKey,
+	accountAlgorithmsQueryOptions,
 	applyAlgorithmAction,
-	fetchAccountAlgorithms,
 	getAlgorithmsClockOffsetMs,
 } from "../_api/fetchAccountAlgorithms";
 import {
@@ -271,9 +271,7 @@ export function AlgorithmControlsPanel({
 	}, []);
 
 	const inventory = useQuery({
-		queryKey: accountAlgorithmsQueryKey(principalId),
-		queryFn: fetchAccountAlgorithms,
-		staleTime: 2_500,
+		...accountAlgorithmsQueryOptions(principalId),
 		refetchInterval: (query) => {
 			const data = query.state.data;
 			const maker = data?.algorithms.find(

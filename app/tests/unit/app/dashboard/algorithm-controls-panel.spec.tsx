@@ -404,6 +404,81 @@ describe("AlgorithmControlsPanel", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("stays steadily ENABLED across multiple 5s structural-shared refetches past 30s after mount (bug.5157)", async () => {
+		vi.useFakeTimers();
+		try {
+			const baseServerMs = Date.parse("2026-12-16T00:00:00.000Z");
+			vi.setSystemTime(baseServerMs);
+
+			let pollCount = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (input: RequestInfo | URL) => {
+					if (String(input).includes("/api/v1/poly/account/algorithms")) {
+						pollCount += 1;
+						const serverNowMs = Date.now();
+						const observedMs = serverNowMs - 5_000;
+						return new Response(
+							JSON.stringify({
+								billing_account_id: "acct-1",
+								environment: "production",
+								evaluatedAt: new Date(serverNowMs).toISOString(),
+								complete: true,
+								algorithms: [
+									{
+										assignmentId: "market-maker:production",
+										algorithmId: "poly.market-maker.two-sided",
+										desiredEnabled: true,
+										revision: 6,
+										configStatus: "available",
+										effectiveConfig: VALID_POLICY,
+										riskStartMs: 1_700_000_000_000,
+										stopStatus: null,
+										stopObservedAt: null,
+										observation: {
+											observedRevision: 6,
+											leaderEpoch: 1,
+											buildSha: "84ce581505",
+											status: "ENABLED",
+											observedAt: new Date(observedMs).toISOString(),
+											freshUntil: new Date(
+												observedMs + MAKER_OBSERVATION_TTL_MS,
+											).toISOString(),
+											availabilityReason: null,
+										},
+									},
+								],
+							}),
+							{ status: 200, headers: { "Content-Type": "application/json" } },
+						);
+					}
+					return new Response(JSON.stringify({ connected: false }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}),
+			);
+
+			renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(100);
+			});
+			expect(screen.getByText("ENABLED")).toBeInTheDocument();
+
+			// Step past MAKER_OBSERVATION_TTL_MS (9 x 5s = 45s) verifying every structural-shared refetch stays ENABLED.
+			for (let step = 0; step < 9; step += 1) {
+				await act(async () => {
+					await vi.advanceTimersByTimeAsync(5_000);
+				});
+				expect(screen.getByText("ENABLED")).toBeInTheDocument();
+				expect(screen.queryByText("UNCONFIRMED")).not.toBeInTheDocument();
+			}
+			expect(pollCount).toBeGreaterThanOrEqual(9);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("MakerActivityCard", () => {
