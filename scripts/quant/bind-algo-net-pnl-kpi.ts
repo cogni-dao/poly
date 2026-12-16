@@ -43,7 +43,7 @@ async function listAllMetricIds(
 	let cursor: string | null = null;
 	for (let page = 0; page < 20; page++) {
 		const qs = new URLSearchParams({ limit: "50" });
-		if (cursor) qs.set("cursor", cursor);
+		if (cursor) qs.set("after", cursor);
 		const res = await fetch(`${HUB_ORIGIN}/api/v1/metrics?${qs.toString()}`, {
 			headers,
 			signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),

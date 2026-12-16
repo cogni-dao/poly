@@ -100,7 +100,7 @@ export function parseAlgorithmLaneMetadata(algoData: unknown): {
 	return { engineVersion, plannerDigest };
 }
 
-/** Pure parser for `/api/v1/metrics/goals` checking whether a KPI metricId is bound to `goal-dao-profit`. */
+/** Pure parser for `/api/v1/metrics/goals` (`GoalsProgressSchema`) checking whether a KPI metricId is bound to `goal-dao-profit`. */
 export function isGoalDaoProfitMetricBound(
 	goalsData: unknown,
 	metricId: string | null,
@@ -114,9 +114,16 @@ export function isGoalDaoProfitMetricBound(
 	if (!goal) return false;
 	if (!metricId) return false;
 	const kpis = asArray(goal.kpis);
-	return kpis
-		.map(asRecord)
-		.some((k) => k !== null && (k.metricId === metricId || k.id === metricId));
+	return kpis.map(asRecord).some((k) => {
+		if (!k) return false;
+		const binding = asRecord(k.binding);
+		const metric = asRecord(k.metric);
+		return (
+			binding?.metricId === metricId ||
+			metric?.id === metricId ||
+			k.metricId === metricId
+		);
+	});
 }
 
 function parseCliArgs(argv: readonly string[]): CliArgs {
@@ -238,7 +245,7 @@ async function gatherLaneInput(
 				}),
 		target.nodeKey
 			? fetchJsonWithTimeout<Record<string, unknown>>(
-					`${target.nodeUrl}/api/v1/metrics/goals`,
+					`${target.nodeUrl}/api/v1/metrics/goals?history=none`,
 					{ headers, timeoutMs: 15_000 },
 				)
 			: unavailable("missing_node_key"),

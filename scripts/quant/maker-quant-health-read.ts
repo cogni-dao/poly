@@ -665,7 +665,7 @@ export async function readMetricsSummary(
 
 	for (let page = 0; page < 20; page += 1) {
 		const qs = new URLSearchParams({ limit: "50" });
-		if (cursor) qs.set("cursor", cursor);
+		if (cursor) qs.set("after", cursor);
 		const res = await fetchJsonWithTimeout<Record<string, unknown>>(
 			`${nodeUrl}/api/v1/metrics?${qs.toString()}`,
 			{ headers: nodeHeaders, timeoutMs: 15_000 },

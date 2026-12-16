@@ -437,7 +437,15 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			isGoalDaoProfitMetricBound(
 				{
 					goals: [
-						{ id: "goal-dao-profit", kpis: [{ metricId: "maker-net-pnl-7d" }] },
+						{
+							id: "goal-dao-profit",
+							kpis: [
+								{
+									binding: { metricId: "maker-net-pnl-7d" },
+									metric: { id: "maker-net-pnl-7d" },
+								},
+							],
+						},
 					],
 				},
 				"maker-net-pnl-7d",
