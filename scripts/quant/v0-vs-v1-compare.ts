@@ -53,6 +53,7 @@ const PROD_ACCOUNT_ID = "2aa53f4c-65bd-40af-8b53-b41722e39d4f";
 const CANDIDATE_ACCOUNT_ID = "cbc751e0-e86f-48bb-9655-891e2be67ba5";
 const MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
 const MAX_ALGO_PNL_WINDOW_MS = 30 * 86_400_000;
+const LOKI_RANK_LINE_LIMIT = 1_000;
 
 interface LaneTarget {
 	readonly label: "v0_prod" | "v1_candidate";
@@ -93,11 +94,13 @@ function extractPlannerDigestFromLokiLines(
 			}
 		}
 		if (!rec) continue;
-		if (
-			billingAccountId &&
-			rec.billing_account_id &&
-			rec.billing_account_id !== billingAccountId
-		) {
+		if (rec.event !== undefined && rec.event !== "poly.market_maker.rank") {
+			continue;
+		}
+		if (rec.phase === "entry_scan" || rec.phase === "entry_scan_incomplete") {
+			continue;
+		}
+		if (billingAccountId && rec.billing_account_id !== billingAccountId) {
 			continue;
 		}
 		const digest = asNonEmptyString(rec.planner_digest);
@@ -125,12 +128,14 @@ export function parseAlgorithmLaneMetadata(
 		readonly billingAccountId?: string;
 		readonly plannerDigest?: string | null;
 		readonly plannerDigestConflict?: boolean;
+		readonly plannerDigestUnavailableReason?: string | null;
 		readonly lokiRankLines?: readonly unknown[];
 	},
 ): {
 	readonly engineVersion: "v0" | "v1" | "unknown";
 	readonly plannerDigest: string | null;
 	readonly plannerDigestConflict: boolean;
+	readonly plannerDigestUnavailableReason: string | null;
 	readonly realizedLegCap: boolean | null;
 } {
 	const root = asRecord(algoData);
@@ -168,7 +173,6 @@ export function parseAlgorithmLaneMetadata(
 		asNonEmptyString(telemetry?.plannerDigest) ??
 		fromLines.plannerDigest ??
 		asNonEmptyString(effective?.plannerDigest) ??
-		asNonEmptyString(effective?.configDigest) ??
 		asNonEmptyString(cfg?.plannerDigest) ??
 		null;
 	return {
@@ -176,6 +180,8 @@ export function parseAlgorithmLaneMetadata(
 		plannerDigest,
 		plannerDigestConflict:
 			Boolean(telemetry?.plannerDigestConflict) || fromLines.conflict,
+		plannerDigestUnavailableReason:
+			asNonEmptyString(telemetry?.plannerDigestUnavailableReason) ?? null,
 		realizedLegCap: realized,
 	};
 }
@@ -189,22 +195,48 @@ async function readLokiPlannerDigest(
 ): Promise<{
 	readonly plannerDigest: string | null;
 	readonly conflict: boolean;
+	readonly reason: string | null;
 }> {
-	if (!operatorKey) return { plannerDigest: null, conflict: false };
+	if (!operatorKey) {
+		return {
+			plannerDigest: null,
+			conflict: false,
+			reason: "missing_operator_key",
+		};
+	}
+	const safeAccountFilter = accountId.replace(/"/g, "");
 	const qs = new URLSearchParams({
 		env,
-		limit: "200",
+		limit: String(LOKI_RANK_LINE_LIMIT),
 		start: new Date(sinceMs).toISOString(),
 		end: new Date(untilMs).toISOString(),
-		query: '|= "poly.market_maker.rank" |= "planner_digest"',
+		query: `|= "poly.market_maker.rank" |= "planner_digest" |= "${safeAccountFilter}"`,
 	});
 	const res = await fetchJsonWithTimeout<Record<string, unknown>>(
 		`https://cognidao.org/api/v1/nodes/poly/observability/logs?${qs.toString()}`,
 		{ headers: { Authorization: `Bearer ${operatorKey}` }, timeoutMs: 12_000 },
 	);
-	if (!res.ok || !res.data) return { plannerDigest: null, conflict: false };
+	if (!res.ok || !res.data) {
+		return {
+			plannerDigest: null,
+			conflict: false,
+			reason: res.error ?? `loki_http_${res.status}`,
+		};
+	}
 	const lines = asArray(res.data.lines ?? res.data.entries ?? res.data.logs);
-	return extractPlannerDigestFromLokiLines(lines, accountId);
+	const extracted = extractPlannerDigestFromLokiLines(lines, accountId);
+	if (lines.length >= LOKI_RANK_LINE_LIMIT) {
+		return {
+			plannerDigest: extracted.plannerDigest,
+			conflict: extracted.conflict,
+			reason: "loki_truncated",
+		};
+	}
+	return {
+		plannerDigest: extracted.plannerDigest,
+		conflict: extracted.conflict,
+		reason: extracted.plannerDigest === null ? "loki_rank_missing" : null,
+	};
 }
 
 /** Pure parser for `/api/v1/metrics/goals` (`GoalsProgressSchema`) checking whether a KPI metricId is bound to `goal-dao-profit`. */
@@ -461,26 +493,32 @@ async function gatherLaneInput(
 		engineVersion,
 		plannerDigest,
 		plannerDigestConflict,
+		plannerDigestUnavailableReason,
 		realizedLegCap,
 	} = algoRes.ok
 		? parseAlgorithmLaneMetadata(algoRes.data, {
 				billingAccountId: target.billingAccountId,
-				plannerDigest:
-					lokiRankDigest.plannerDigest ??
-					asNonEmptyString(loki.latestQuoteSessionEvent?.planner_digest),
+				plannerDigest: lokiRankDigest.plannerDigest,
 				plannerDigestConflict: lokiRankDigest.conflict,
+				plannerDigestUnavailableReason: lokiRankDigest.reason,
 			})
 		: {
 				engineVersion: "unknown" as const,
-				plannerDigest:
-					lokiRankDigest.plannerDigest ??
-					asNonEmptyString(loki.latestQuoteSessionEvent?.planner_digest) ??
-					null,
+				plannerDigest: lokiRankDigest.plannerDigest,
 				plannerDigestConflict: lokiRankDigest.conflict,
+				plannerDigestUnavailableReason: lokiRankDigest.reason,
 				realizedLegCap: null,
 			};
 
 	const pnlSettled = pnlRes.ok ? asRecord(pnlRes.data?.settled) : null;
+	const pnlFallbackReason =
+		asNonEmptyString(pnlRes.data?.reason) ??
+		asNonEmptyString(pnlSettled?.reason) ??
+		(pnlRes.data?.lookback_complete === false
+			? "lookback_incomplete"
+			: asNonEmptyString(pnlRes.data?.status) && pnlRes.data?.status !== "ok"
+				? String(pnlRes.data?.status)
+				: "no_settled_markets_in_window");
 	const windowNetPnl =
 		pnlRes.ok && typeof pnlSettled?.net_pnl_usdc === "number"
 			? {
@@ -492,7 +530,7 @@ async function gatherLaneInput(
 					status: "unavailable" as const,
 					valueUsdc: null,
 					reason: pnlRes.ok
-						? "no_settled_markets_in_window"
+						? pnlFallbackReason
 						: (pnlRes.error ?? "algorithm_net_pnl_unavailable"),
 				};
 
@@ -517,6 +555,7 @@ async function gatherLaneInput(
 			buildSha: control.resolvedBuildSha,
 			plannerDigest,
 			plannerDigestConflict,
+			plannerDigestUnavailableReason,
 			engineVersion,
 			realizedLegCap,
 			sinceMs,
@@ -650,6 +689,12 @@ async function main(): Promise<void> {
 			truncatedTradeConditions: candTape.truncated,
 		},
 	});
+
+	if (rn1Res.error || rn1Res.truncated) {
+		console.warn(
+			`[rn1_benchmark] incomplete: error=${String(rn1Res.error)} truncated=${String(rn1Res.truncated)}`,
+		);
+	}
 
 	if (args.json) {
 		console.log(JSON.stringify(report, null, 2));

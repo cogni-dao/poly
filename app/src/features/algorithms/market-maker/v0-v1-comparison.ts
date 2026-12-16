@@ -3,7 +3,7 @@
 
 /**
  * Pure side-by-side calibration and `v0`-vs-`v1` comparison evaluator for
- * `poly.market-maker.two-sided` (`market-making-roadmap` P2-P4, `task.1791071079`).
+ * `poly.market-maker.two-sided` (`market-making-roadmap` P2-P3, `task.1791071103`).
  *
  * Invariants:
  * - ZERO_IO: pure calculations only; outside `planner/` so `MARKET_MAKER_PLANNER_DIGEST` stays untouched.
@@ -135,6 +135,7 @@ export interface MakerLaneEvaluationInput {
 	readonly buildSha: string | null;
 	readonly plannerDigest: string | null;
 	readonly plannerDigestConflict?: boolean | undefined;
+	readonly plannerDigestUnavailableReason?: string | null | undefined;
 	readonly engineVersion: "v0" | "v1" | "unknown";
 	readonly realizedLegCap?: boolean | null | undefined;
 	readonly sinceMs: number;
@@ -173,6 +174,7 @@ export interface MakerLaneComparisonSnapshot {
 	readonly buildSha: string | null;
 	readonly plannerDigest: string | null;
 	readonly plannerDigestConflict: boolean;
+	readonly plannerDigestUnavailableReason: string | null;
 	readonly engineVersion: "v0" | "v1" | "unknown";
 	readonly realizedLegCap: boolean | null;
 	readonly writerGuard: {
@@ -756,6 +758,8 @@ export function evaluateMakerLaneSnapshot(
 		buildSha: input.buildSha,
 		plannerDigest: input.plannerDigest,
 		plannerDigestConflict: input.plannerDigestConflict ?? false,
+		plannerDigestUnavailableReason:
+			input.plannerDigestUnavailableReason ?? null,
 		engineVersion: input.engineVersion,
 		realizedLegCap: input.realizedLegCap ?? null,
 		writerGuard: {
@@ -821,6 +825,30 @@ export function compareMarketMakerVersions(input: {
 	const v1 = evaluateMakerLaneSnapshot(input.v1);
 
 	const unmetPrerequisites: string[] = [];
+	if (v0.writerGuard.status !== "applied") {
+		unmetPrerequisites.push(
+			`v0_writer_guard_${v0.writerGuard.reason ?? "unavailable"}`,
+		);
+	}
+	if (v0.engineVersion !== "v0") {
+		unmetPrerequisites.push(`v0_engine_version_${v0.engineVersion}`);
+	}
+	if (v0.realizedLegCap !== false) {
+		unmetPrerequisites.push("v0_realized_leg_cap_non_compliant");
+	}
+	if (v0.plannerDigestUnavailableReason) {
+		unmetPrerequisites.push(
+			`v0_planner_digest_${v0.plannerDigestUnavailableReason}`,
+		);
+	}
+	if (v0.plannerDigestConflict) {
+		unmetPrerequisites.push("v0_multiple_planner_digests_in_window");
+	}
+	if (v0.reconciliation.status !== "matched") {
+		unmetPrerequisites.push(
+			`v0_reconciliation_${v0.reconciliation.reason ?? v0.reconciliation.status}`,
+		);
+	}
 	if (v1.writerGuard.status !== "applied") {
 		unmetPrerequisites.push(
 			`v1_writer_guard_${v1.writerGuard.reason ?? "unavailable"}`,
@@ -829,13 +857,14 @@ export function compareMarketMakerVersions(input: {
 	if (v1.engineVersion !== "v1") {
 		unmetPrerequisites.push(`v1_engine_version_${v1.engineVersion}`);
 	}
-	if (v0.realizedLegCap === true) {
-		unmetPrerequisites.push("v0_realized_leg_cap_non_compliant");
-	}
-	if (v1.realizedLegCap === true) {
+	if (v1.realizedLegCap !== false) {
 		unmetPrerequisites.push("v1_realized_leg_cap_non_compliant");
 	}
-	if (!v1.plannerDigest) {
+	if (v1.plannerDigestUnavailableReason) {
+		unmetPrerequisites.push(
+			`v1_planner_digest_${v1.plannerDigestUnavailableReason}`,
+		);
+	} else if (!v1.plannerDigest) {
 		unmetPrerequisites.push("v1_planner_digest_missing");
 	}
 	if (v1.plannerDigestConflict) {
@@ -861,7 +890,9 @@ export function compareMarketMakerVersions(input: {
 			`v1_cancel_p95_gate_failed(n=${v1.cancel.n},p95=${String(v1.cancel.p95Ms)})`,
 		);
 	}
-	if (v1.markout30s.mean === null || v1.markout30s.partial) {
+	if (v1.markout30s.source !== "book_mid") {
+		unmetPrerequisites.push(`v1_markout_30s_source_${v1.markout30s.source}`);
+	} else if (v1.markout30s.mean === null || v1.markout30s.partial) {
 		unmetPrerequisites.push(
 			v1.markout30s.mean === null
 				? "v1_markout_30s_missing"
@@ -872,7 +903,9 @@ export function compareMarketMakerVersions(input: {
 			`v1_markout_30s_negative:${v1.markout30s.mean.toFixed(4)}`,
 		);
 	}
-	if (v1.markout60s.mean === null || v1.markout60s.partial) {
+	if (v1.markout60s.source !== "book_mid") {
+		unmetPrerequisites.push(`v1_markout_60s_source_${v1.markout60s.source}`);
+	} else if (v1.markout60s.mean === null || v1.markout60s.partial) {
 		unmetPrerequisites.push(
 			v1.markout60s.mean === null
 				? "v1_markout_60s_missing"

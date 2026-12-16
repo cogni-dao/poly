@@ -82,6 +82,26 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 					timestampMs: T0 + 2_000,
 				},
 			],
+			ledgerLegs: [
+				{
+					conditionId: cid,
+					tokenId: "A",
+					side: "BUY",
+					fillsCount: 1,
+					shares: 10,
+					notionalUsd: 4.8,
+					vwap: 0.48,
+				},
+				{
+					conditionId: cid,
+					tokenId: "B",
+					side: "BUY",
+					fillsCount: 1,
+					shares: 5,
+					notionalUsd: 2.5,
+					vwap: 0.5,
+				},
+			],
 			rn1Fills: [
 				{
 					conditionId: cid,
@@ -237,12 +257,17 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 		expect(report.v2PromotionGate.unmetPrerequisites).toEqual([]);
 	});
 
-	it("returns null P&L when marks are absent and surfaces unmet v2PromotionGate blockers including Rule 7 realizedLegCap and multi-digest conflicts", () => {
+	it("returns null P&L when marks are absent and enforces v0 baseline, Rule 7, book_mid source, and digest purity gates", () => {
 		const report = compareMarketMakerVersions({
 			generatedAtIso: new Date(T0 + 3_600_000).toISOString(),
 			window: { sinceMs: T0, untilMs: T0 + 3_600_000 },
 			v0: baseLaneInput({
 				realizedLegCap: true,
+				writerGuardStatus: "unavailable",
+				writerGuardReason: "recent_attempts_timeout",
+				engineVersion: "unknown",
+				plannerDigestConflict: true,
+				plannerDigestUnavailableReason: "loki_truncated",
 				kpiNetPnl7d: {
 					status: "unavailable",
 					valueUsdc: null,
@@ -258,6 +283,7 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 				realizedLegCap: true,
 				plannerDigest: null,
 				plannerDigestConflict: true,
+				plannerDigestUnavailableReason: "loki_truncated",
 				writerGuardStatus: "unavailable",
 				writerGuardReason: "recent_attempts_truncated",
 				windowNetPnl: {
@@ -283,6 +309,14 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 						timestampMs: T0 + 2_000,
 					},
 				],
+				tradesByCondition: {
+					"0x1": [
+						{ tokenId: "A", timestampMs: T0 + 31_000, price: 0.5, size: 5 },
+						{ tokenId: "A", timestampMs: T0 + 61_000, price: 0.5, size: 5 },
+						{ tokenId: "B", timestampMs: T0 + 32_000, price: 0.5, size: 5 },
+						{ tokenId: "B", timestampMs: T0 + 62_000, price: 0.5, size: 5 },
+					],
+				},
 				marks: {},
 				kpiNetPnl7d: {
 					status: "unavailable",
@@ -302,14 +336,20 @@ describe("v0-vs-v1 comparison, markout provenance, and v2 promotion gate", () =>
 		expect(report.v2PromotionGate.prodGoalBound).toBe(false);
 		expect(report.v2PromotionGate.unmetPrerequisites).toEqual(
 			expect.arrayContaining([
+				"v0_writer_guard_recent_attempts_timeout",
+				"v0_engine_version_unknown",
+				"v0_realized_leg_cap_non_compliant",
+				"v0_planner_digest_loki_truncated",
+				"v0_multiple_planner_digests_in_window",
 				"v1_writer_guard_recent_attempts_truncated",
 				"v1_engine_version_unknown",
-				"v0_realized_leg_cap_non_compliant",
 				"v1_realized_leg_cap_non_compliant",
-				"v1_planner_digest_missing",
+				"v1_planner_digest_loki_truncated",
 				"v1_multiple_planner_digests_in_window",
 				"v1_settled_markets_0_lt_10",
 				"v1_fills_2_lt_150",
+				"v1_markout_30s_source_trade_tape_proxy",
+				"v1_markout_60s_source_trade_tape_proxy",
 				"v1_window_net_pnl_no_settled_markets_in_window",
 				"prod_goal_dao_profit_kpi_unbound",
 			]),
@@ -454,16 +494,19 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			engineVersion: "v0",
 			plannerDigest: null,
 			plannerDigestConflict: false,
+			plannerDigestUnavailableReason: null,
 			realizedLegCap: false,
 		});
 
-		// Never misclassify explicit future/non-v0 version as "v0" when realizedLegCap === false
+		// Never misclassify explicit future/non-v0 version as "v0" when realizedLegCap === false,
+		// and never treat configDigest as plannerDigest
 		expect(
 			parseAlgorithmLaneMetadata({
 				algorithms: [
 					{
 						algorithmId: "poly.market-maker.two-sided",
 						effectiveConfig: {
+							configDigest: "cfg-hash-not-planner-digest",
 							config: { engineVersion: "v2", realizedLegCap: false },
 						},
 					},
@@ -473,6 +516,7 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			engineVersion: "unknown",
 			plannerDigest: null,
 			plannerDigestConflict: false,
+			plannerDigestUnavailableReason: null,
 			realizedLegCap: false,
 		});
 
@@ -492,10 +536,11 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			engineVersion: "unknown",
 			plannerDigest: null,
 			plannerDigestConflict: false,
+			plannerDigestUnavailableReason: null,
 			realizedLegCap: true,
 		});
 
-		// Filters entry_scan lines, filters billing_account_id, picks newest timestamp, and flags digest pooling
+		// Filters entry_scan lines, requires strict billing_account_id match, picks newest timestamp, and flags digest pooling
 		expect(
 			parseAlgorithmLaneMetadata(
 				{
@@ -517,6 +562,14 @@ describe("CLI wire parsers and KPI binding builder", () => {
 								phase: "entry_scan",
 								time: "2026-12-16T01:05:00.000Z",
 								billing_account_id: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+								planner_digest: "should-ignore-entry-scan",
+							}),
+						},
+						{
+							line: JSON.stringify({
+								event: "poly.market_maker.rank",
+								time: "2026-12-16T01:05:00.000Z",
+								planner_digest: "should-ignore-missing-account",
 							}),
 						},
 						{
@@ -550,6 +603,7 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			engineVersion: "v1",
 			plannerDigest: "c411a80489fcf13d13e582a3fdbafce85b7758db",
 			plannerDigestConflict: true,
+			plannerDigestUnavailableReason: null,
 			realizedLegCap: false,
 		});
 
@@ -566,6 +620,7 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			engineVersion: "unknown",
 			plannerDigest: null,
 			plannerDigestConflict: false,
+			plannerDigestUnavailableReason: null,
 			realizedLegCap: true,
 		});
 
@@ -582,6 +637,7 @@ describe("CLI wire parsers and KPI binding builder", () => {
 			engineVersion: "unknown",
 			plannerDigest: null,
 			plannerDigestConflict: false,
+			plannerDigestUnavailableReason: null,
 			realizedLegCap: null,
 		});
 
