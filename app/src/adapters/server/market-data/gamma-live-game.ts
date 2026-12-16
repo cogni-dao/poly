@@ -401,11 +401,15 @@ export function parseGammaMarketGames(
 	});
 }
 
+const DEFAULT_GAMMA_CACHE_MAX_ENTRIES = 25_000;
+
 export interface GammaLiveGameClientConfig {
 	readonly baseUrl?: string;
 	readonly timeoutMs?: number;
 	readonly fetchImpl?: typeof fetch;
 	readonly now?: () => number;
+	/** Maximum LRU entries per internal sport/period cache (default 25,000). */
+	readonly maxCacheEntries?: number;
 }
 
 export class GammaLiveGameClient {
@@ -413,6 +417,7 @@ export class GammaLiveGameClient {
 	private readonly timeoutMs: number;
 	private readonly fetchImpl: typeof fetch;
 	private readonly now: () => number;
+	private readonly maxCacheEntries: number;
 	private readonly sportTagByCondition = new Map<string, string>();
 	private readonly periodGatedByCondition = new Set<string>();
 	private readonly periodGatedByEvent = new Set<string>();
@@ -422,6 +427,70 @@ export class GammaLiveGameClient {
 		this.timeoutMs = config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.fetchImpl = config?.fetchImpl ?? fetch;
 		this.now = config?.now ?? Date.now;
+		this.maxCacheEntries = Math.max(
+			0,
+			Math.floor(config?.maxCacheEntries ?? DEFAULT_GAMMA_CACHE_MAX_ENTRIES),
+		);
+	}
+
+	private touchMap(map: Map<string, string>, key: string, value: string): void {
+		if (this.maxCacheEntries <= 0) return;
+		map.delete(key);
+		map.set(key, value);
+		while (map.size > this.maxCacheEntries) {
+			const oldest = map.keys().next().value;
+			if (oldest === undefined) break;
+			map.delete(oldest);
+		}
+	}
+
+	private getMap(map: Map<string, string>, key: string): string | undefined {
+		const value = map.get(key);
+		if (value !== undefined) {
+			map.delete(key);
+			map.set(key, value);
+		}
+		return value;
+	}
+
+	private touchSet(set: Set<string>, key: string): void {
+		if (this.maxCacheEntries <= 0) return;
+		set.delete(key);
+		set.add(key);
+		while (set.size > this.maxCacheEntries) {
+			const oldest = set.values().next().value;
+			if (oldest === undefined) break;
+			set.delete(oldest);
+		}
+	}
+
+	private hasSet(set: Set<string>, key: string): boolean {
+		if (!set.has(key)) return false;
+		set.delete(key);
+		set.add(key);
+		return true;
+	}
+
+	private cacheGameMetadata(
+		cidKey: string,
+		sportTag: string | null,
+		requiresLivePeriod: boolean,
+		eventSlug: string | null,
+		forceOverwriteSportTag = false,
+	): void {
+		if (sportTag) {
+			if (!this.sportTagByCondition.has(cidKey) || forceOverwriteSportTag) {
+				this.touchMap(this.sportTagByCondition, cidKey, sportTag);
+			} else {
+				this.getMap(this.sportTagByCondition, cidKey);
+			}
+		}
+		if (requiresLivePeriod) {
+			this.touchSet(this.periodGatedByCondition, cidKey);
+			if (eventSlug !== null) {
+				this.touchSet(this.periodGatedByEvent, eventSlug);
+			}
+		}
 	}
 
 	private stampAndCache(
@@ -435,20 +504,13 @@ export class GammaLiveGameClient {
 		const sportTag = override?.sportTag ?? game.sportTag;
 		const requiresLivePeriod =
 			override?.requiresLivePeriod ?? game.requiresLivePeriod ?? false;
-		if (sportTag) {
-			if (
-				!this.sportTagByCondition.has(cidKey) ||
-				override?.requiresLivePeriod === true
-			) {
-				this.sportTagByCondition.set(cidKey, sportTag);
-			}
-		}
-		if (requiresLivePeriod) {
-			this.periodGatedByCondition.add(cidKey);
-			if (game.eventSlug !== null) {
-				this.periodGatedByEvent.add(game.eventSlug);
-			}
-		}
+		this.cacheGameMetadata(
+			cidKey,
+			sportTag,
+			requiresLivePeriod,
+			game.eventSlug,
+			override?.requiresLivePeriod === true,
+		);
 		const lifecycle = classifyGammaMarketLifecycle({
 			closed: game.closed,
 			ended: game.state?.ended,
@@ -493,10 +555,11 @@ export class GammaLiveGameClient {
 				nowMs,
 				resolveSport: ({ conditionId, eventSlug }) => {
 					const cidKey = conditionId.toLowerCase();
-					const cachedTag = this.sportTagByCondition.get(cidKey);
+					const cachedTag = this.getMap(this.sportTagByCondition, cidKey);
 					const gated =
-						this.periodGatedByCondition.has(cidKey) ||
-						(eventSlug !== null && this.periodGatedByEvent.has(eventSlug));
+						this.hasSet(this.periodGatedByCondition, cidKey) ||
+						(eventSlug !== null &&
+							this.hasSet(this.periodGatedByEvent, eventSlug));
 					return {
 						...(cachedTag !== undefined
 							? { sportTag: cachedTag }
@@ -508,16 +571,12 @@ export class GammaLiveGameClient {
 				},
 			});
 			for (const game of games) {
-				const cidKey = game.conditionId.toLowerCase();
-				if (game.sportTag && !this.sportTagByCondition.has(cidKey)) {
-					this.sportTagByCondition.set(cidKey, game.sportTag);
-				}
-				if (game.requiresLivePeriod) {
-					this.periodGatedByCondition.add(cidKey);
-					if (game.eventSlug !== null) {
-						this.periodGatedByEvent.add(game.eventSlug);
-					}
-				}
+				this.cacheGameMetadata(
+					game.conditionId.toLowerCase(),
+					game.sportTag,
+					game.requiresLivePeriod === true,
+					game.eventSlug,
+				);
 			}
 			return games;
 		} finally {

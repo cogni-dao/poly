@@ -4301,45 +4301,6 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 		expect(started).toEqual([]);
 		await lane.stop();
 	});
-
-	it("arms high-liquidity low-volume pre-start CBB game in prepare() while preserving the hard start-of-game entry gate (bug.5163)", async () => {
-		const futureStart = BASE_NOW + 10_000;
-		const midGameStart = BASE_NOW - 10 * 60_000;
-		const h = allSportsHarness({
-			markets: [
-				{
-					conditionId: "0xcbb-pre-lowvol",
-					eventSlug: "cbb-pre-2026-12-16",
-					sportTag: "cbb",
-					startMs: futureStart,
-					period: "NS",
-					ended: null,
-					volumeUsd: 55,
-				},
-				{
-					conditionId: "0xcbb-already-live",
-					eventSlug: "cbb-midgame-2026-12-16",
-					sportTag: "cbb",
-					startMs: midGameStart,
-					period: "1H",
-					ended: false,
-					volumeUsd: 80_000,
-				},
-			],
-		});
-		await h.prepare();
-		// High-liquidity ($15k), $55 pre-tip volume arms; already-live midgame market never arms or enters.
-		expect(h.observed()).toEqual(["0xcbb-pre-lowvol"]);
-		expect(h.started).toEqual([]);
-
-		// Tip-off flips NS -> 1H (ended=false): enters cleanly!
-		h.advanceTo(futureStart);
-		required(h.candidates[0]).state.period = "1H";
-		required(h.candidates[0]).state.ended = false;
-		await h.poll("0xcbb-pre-lowvol");
-		expect(h.started).toEqual(["0xcbb-pre-lowvol"]);
-		await h.lane.stop();
-	});
 });
 
 describe("kickoff transient book grace and bounded startedAt schedule drift (bug.5151)", () => {
@@ -6180,5 +6141,131 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		await h.poll("0xcbb-pre-lowvol");
 		expect(h.started).toEqual(["0xcbb-pre-lowvol"]);
 		await h.lane.stop();
+	});
+
+	it("never lets a tagless market read downgrade requiresLivePeriod or smuggle lifecyclePhase/openingLive past fail-closed gating (bug.5163)", async () => {
+		const startMs = NOW;
+		const tokens = [
+			{ tokenId: TOKEN_A, outcome: "Home" },
+			{ tokenId: TOKEN_B, outcome: "Away" },
+		] as const;
+		const downgradedMarket: MarketMakerGameMarket = {
+			conditionId: CONDITION,
+			eventId: "evt-downgrade",
+			eventSlug: "friendly-a-b-2026-12-16",
+			sportsMarketType: "moneyline",
+			sportTag: null,
+			requiresLivePeriod: false,
+			lifecyclePhase: "live",
+			openingLive: true,
+			closed: false,
+			acceptingOrders: true,
+			tokens: [...tokens],
+			state: {
+				teams: [],
+				period: null,
+				ended: false,
+				score: null,
+				startedAt: new Date(startMs).toISOString(),
+				finishedAt: null,
+				sport: null,
+			},
+		};
+
+		// 1. Facts feed refuses to downgrade assignment.requiresLivePeriod or forward untrusted live/openingLive flags.
+		const feed = createMarketMakerFactsFeed({
+			assignment: { ...ASSIGNMENT, requiresLivePeriod: true },
+			books: bookSource(),
+			readMetadata: async () => RULES,
+			readGame: async () => downgradedMarket,
+			wallNow: () => startMs + 60_000,
+			logger: silent,
+			...noTimers,
+		});
+		expect(feed.current()?.game).toBeNull();
+		await feed.refresh();
+		const afterGame = feed.current()?.game;
+		expect(afterGame).toMatchObject({
+			requiresLivePeriod: true,
+			period: null,
+			ended: false,
+			endedConfirmed: true,
+		});
+		expect(afterGame?.lifecyclePhase).toBeUndefined();
+		expect(afterGame?.openingLive).toBeUndefined();
+		feed.stop();
+
+		// 2. Lane observation holds delayed-start grace inside 30m and drops at >30m instead of entering.
+		expect(
+			evaluateCandidateObservation({
+				conditionId: CONDITION,
+				candidate: {
+					eventId: "evt-downgrade",
+					eventSlug: "friendly-a-b-2026-12-16",
+					requiresLivePeriod: true,
+					startMs,
+					ready: true,
+					tokens: [...tokens],
+				},
+				market: downgradedMarket,
+				observedAtMs: startMs + 60_000,
+				previousReadMs: startMs - 1_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toMatchObject({ lifecycle: "delayed_start_grace" });
+
+		expect(
+			evaluateCandidateObservation({
+				conditionId: CONDITION,
+				candidate: {
+					eventId: "evt-downgrade",
+					eventSlug: "friendly-a-b-2026-12-16",
+					requiresLivePeriod: true,
+					startMs,
+					ready: true,
+					tokens: [...tokens],
+				},
+				market: downgradedMarket,
+				observedAtMs: startMs + 31 * 60_000,
+				previousReadMs: startMs + 30 * 60_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+			}),
+		).toEqual({
+			lifecycle: "dropped",
+			reason: "live_period_missing_at_start",
+		});
+
+		// 3. Initial batch dispatch gate refuses to enter when downgraded market claims live without a live period.
+		expect(
+			evaluateInitialBatchDispatch({
+				structuralValid: true,
+				runtimeActive: true,
+				windowOpen: true,
+				metadataStale: false,
+				conditionId: CONDITION,
+				candidate: {
+					eventId: "evt-downgrade",
+					eventSlug: "friendly-a-b-2026-12-16",
+					requiresLivePeriod: true,
+					startMs,
+					tokens,
+				},
+				gameObservation: {
+					observedAtMs: startMs + 5_000,
+					market: downgradedMarket,
+				},
+				previousReadMs: startMs,
+				previousSequence: null,
+				gameGapLimitMs: 120_000,
+				observedAtMs: startMs + 6_000,
+				factsFailure: null,
+			}),
+		).toEqual({
+			allowed: false,
+			structuralValid: false,
+			reason: "not_live",
+		});
 	});
 });

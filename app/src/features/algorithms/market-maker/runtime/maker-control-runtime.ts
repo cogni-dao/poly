@@ -622,10 +622,14 @@ export function startMakerControlRuntime(deps: {
 				admitted.get(account) === rev &&
 				!observerPolicyChanged &&
 				lastFreshReadAtMs !== null &&
+				nowMs >= lastFreshReadAtMs &&
 				nowMs - lastFreshReadAtMs <= MAKER_CONTROL_STALE_TEARDOWN_MS;
 			if (!permitted && !gracePermitted && admitted.has(account)) {
 				admitted.delete(account);
 				started.delete(account);
+			}
+			if (!gracePermitted) {
+				graceWarnLogged.delete(account);
 			}
 			if (gracePermitted && !graceWarnLogged.has(account)) {
 				graceWarnLogged.add(account);
@@ -1213,6 +1217,7 @@ export function startMakerControlRuntime(deps: {
 				[...stops.values()].map((entry) => entry.stop().catch(() => {})),
 			);
 			stops.clear();
+			graceWarnLogged.clear();
 			await Promise.all(
 				[...observers.values()].map((entry) =>
 					entry.handle.stop().catch(() => {}),

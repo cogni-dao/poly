@@ -677,22 +677,29 @@ export function createMarketMakerFactsFeed(
 			const observedAtMs = deps.wallNow();
 			const market = read !== null && "conditionId" in read ? read : null;
 			const state = market ? market.state : (read as SportsEventState | null);
+			const periodGateDowngraded =
+				assignment.requiresLivePeriod === true &&
+				market?.requiresLivePeriod === false;
 			const requiresLivePeriod =
-				market?.requiresLivePeriod ?? assignment.requiresLivePeriod;
+				assignment.requiresLivePeriod === true
+					? true
+					: (market?.requiresLivePeriod ?? assignment.requiresLivePeriod);
+			const lifecyclePhase = periodGateDowngraded
+				? undefined
+				: market?.lifecyclePhase;
+			const openingLive = periodGateDowngraded
+				? undefined
+				: market?.openingLive;
 			const lifecycle =
-				market?.lifecyclePhase !== undefined ||
+				lifecyclePhase !== undefined ||
 				requiresLivePeriod !== undefined ||
-				market?.openingLive !== undefined
+				openingLive !== undefined
 					? {
-							...(market?.lifecyclePhase !== undefined
-								? { lifecyclePhase: market.lifecyclePhase }
-								: {}),
+							...(lifecyclePhase !== undefined ? { lifecyclePhase } : {}),
 							...(requiresLivePeriod !== undefined
 								? { requiresLivePeriod }
 								: {}),
-							...(market?.openingLive !== undefined
-								? { openingLive: market.openingLive }
-								: {}),
+							...(openingLive !== undefined ? { openingLive } : {}),
 						}
 					: undefined;
 			observation = { market, observedAtMs, sequence };

@@ -1641,4 +1641,86 @@ describe("early LIVE and soccer live periods in universe ranking (bug.5144)", ()
 			requiresLivePeriod: false,
 		});
 	});
+
+	it("bounds GammaLiveGameClient sport/period caches with LRU eviction (bug.5163)", async () => {
+		const mkRow = (
+			conditionId: string,
+			slug: string,
+			opts: {
+				period?: string | null;
+				ended?: boolean | null;
+				live?: boolean | null;
+			} = {},
+		) => ({
+			conditionId,
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			outcomes: '["Home", "Away"]',
+			clobTokenIds: '["1", "2"]',
+			events: [
+				{
+					id: `ev-${conditionId}`,
+					slug,
+					startTime: "2026-12-13T04:00:00Z",
+					period: opts.period === undefined ? null : opts.period,
+					ended: opts.ended === undefined ? null : opts.ended,
+					live: opts.live === undefined ? null : opts.live,
+				},
+			],
+		});
+
+		const fetchImpl = (async (input: string) => {
+			const url = new URL(input);
+			const cidParam = url.searchParams.get("condition_ids");
+			const tag = url.searchParams.get("tag_id");
+			const type = url.searchParams.get("sports_market_types");
+			const offset = Number(url.searchParams.get("offset") ?? "0");
+			let body: unknown[] = [];
+			if (
+				cidParam === "0xsoc-1" ||
+				cidParam === "0xsoc-2" ||
+				cidParam === "0xsoc-3"
+			) {
+				const num = cidParam.slice(-1);
+				// Use a neutral slug prefix so only cached periodGated metadata identifies soccer gating.
+				body = [
+					mkRow(cidParam, `friendly-${num}-2026-12-16`, {
+						period: null,
+						ended: false,
+						live: true,
+					}),
+				];
+			} else if (
+				tag === GAMMA_SOCCER_TAG_ID &&
+				type === "moneyline" &&
+				offset === 0
+			) {
+				body = [
+					mkRow("0xsoc-1", "friendly-1-2026-12-16"),
+					mkRow("0xsoc-2", "friendly-2-2026-12-16"),
+					mkRow("0xsoc-3", "friendly-3-2026-12-16"),
+				];
+			}
+			return new Response(JSON.stringify(body), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const client = new GammaLiveGameClient({
+			fetchImpl,
+			now: () => NOW,
+			maxCacheEntries: 2,
+		});
+		await client.readSportsUniverse({
+			endDateMin: new Date(NOW - 3_600_000),
+			endDateMax: new Date(NOW + 4 * 3_600_000),
+		});
+
+		// Only the 2 most recently cached entries remain gated: 0xsoc-1 evicted, 0xsoc-2 & 0xsoc-3 retained.
+		const one = await client.readMarket("0xsoc-1");
+		const two = await client.readMarket("0xsoc-2");
+		const three = await client.readMarket("0xsoc-3");
+		expect(one?.requiresLivePeriod).toBe(false);
+		expect(two?.requiresLivePeriod).toBe(true);
+		expect(three?.requiresLivePeriod).toBe(true);
+	});
 });

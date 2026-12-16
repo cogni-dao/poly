@@ -683,11 +683,20 @@ export function evaluateCandidateObservation(input: {
 	}
 
 	const ended = input.market?.state?.ended;
+	const trustMarketLifecycle = !(
+		requiresLivePeriod && input.market?.requiresLivePeriod === false
+	);
+	const trustedLifecyclePhase = trustMarketLifecycle
+		? input.market?.lifecyclePhase
+		: undefined;
+	const trustedOpeningLive = trustMarketLifecycle
+		? input.market?.openingLive
+		: undefined;
 	if (
 		isEntryTransitionLive({
 			requiresLivePeriod,
-			lifecyclePhase: input.market?.lifecyclePhase,
-			openingLive: input.market?.openingLive,
+			lifecyclePhase: trustedLifecyclePhase,
+			openingLive: trustedOpeningLive,
 			period,
 			ended,
 			observedAtMs: input.observedAtMs,
@@ -702,7 +711,7 @@ export function evaluateCandidateObservation(input: {
 			requiresLivePeriod,
 			period,
 			ended,
-			openingLive: input.market?.openingLive,
+			openingLive: trustedOpeningLive,
 			observedAtMs: input.observedAtMs,
 			startMs: effectiveStartMs,
 		})
@@ -873,13 +882,21 @@ export function evaluateInitialBatchDispatch(input: {
 			: undefined;
 	const effectiveStartMs = nextStartMs ?? input.candidate.startMs;
 	const nextStartField = nextStartMs === undefined ? {} : { nextStartMs };
+	const batchRequiresLivePeriod =
+		input.candidate.requiresLivePeriod ||
+		last.market?.requiresLivePeriod === true;
+	const trustBatchMarketLifecycle = !(
+		batchRequiresLivePeriod && last.market?.requiresLivePeriod === false
+	);
 	if (
 		!isEntryTransitionLive({
-			requiresLivePeriod:
-				input.candidate.requiresLivePeriod ||
-				last.market?.requiresLivePeriod === true,
-			lifecyclePhase: last.market?.lifecyclePhase,
-			openingLive: last.market?.openingLive,
+			requiresLivePeriod: batchRequiresLivePeriod,
+			lifecyclePhase: trustBatchMarketLifecycle
+				? last.market?.lifecyclePhase
+				: undefined,
+			openingLive: trustBatchMarketLifecycle
+				? last.market?.openingLive
+				: undefined,
 			period,
 			ended: last.market?.state?.ended,
 			observedAtMs: last.observedAtMs,
