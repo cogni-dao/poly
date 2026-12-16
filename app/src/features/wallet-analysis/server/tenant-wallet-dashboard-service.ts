@@ -22,6 +22,13 @@ import {
 import { buildEconomicPositionProjectionQuery, type EconomicPositionReadDiagnostics, readEconomicPositionProjection } from "./economic-position-read-model";
 import { captureEconomicProjectionPlan, type EconomicProjectionPlanProbe } from "./economic-projection-plan";
 import {
+  MAKER_CONDITION_STATS_MAX_CONDITIONS,
+  normalizeMakerConditionIds,
+  readMakerConditionStats,
+  readMakerSlateConditionIds,
+} from "./maker-condition-stats-read";
+import {
+  attachMakerConditionStatsToMarketGroups,
   type BoundedMarketExposureRead,
   buildBoundedMarketExposureGroups,
   buildBoundedMarketExposureWithCoverage,
@@ -90,6 +97,8 @@ export type TenantWalletDashboardReadInput = {
   billingAccountId: string;
   interval: PolyWalletOverviewInterval;
   adapterConfigured: boolean;
+  /** Deployment environment name (for `poly_algorithm_observations` lookup). */
+  environment?: string | undefined;
   /** Component-test seam; production always uses the persisted balance reader. */
   readBalance?: (db: Db, billingAccountId: string) => Promise<WalletBalanceRead>;
   /** Bounded internal timing sink; never serialized into the public response. */
@@ -661,6 +670,51 @@ export async function readTenantWalletDashboardIn(
     );
   }
 
+  const marketGroupConditionIds = marketRead.ok
+    ? [
+        ...marketRead.value.groups
+          .filter((group) => group.status === "live")
+          .flatMap((group) => group.lines.map((line) => line.conditionId)),
+        ...marketRead.value.groups
+          .filter((group) => group.status !== "live")
+          .flatMap((group) => group.lines.map((line) => line.conditionId)),
+      ]
+    : [];
+  const makerStatsRead = await optionalRead(db, async (savepoint) => {
+    const slateConditionIds = await readMakerSlateConditionIds(
+      savepoint,
+      input.billingAccountId,
+      input.environment
+    );
+    const conditionIds = normalizeMakerConditionIds(
+      [...slateConditionIds, ...marketGroupConditionIds],
+      MAKER_CONDITION_STATS_MAX_CONDITIONS
+    );
+    return readMakerConditionStats({
+      db: savepoint,
+      billingAccountId: input.billingAccountId,
+      mode: connection.connectionKind === "paper" ? "paper" : "live",
+      conditionIds,
+    });
+  });
+  if (!makerStatsRead.ok) {
+    warnings.push(
+      readFailure(
+        "markets",
+        "maker_condition_stats_unavailable",
+        makerStatsRead.error
+      )
+    );
+  }
+  const marketGroups = marketRead.ok
+    ? makerStatsRead.ok
+      ? attachMakerConditionStatsToMarketGroups(
+          marketRead.value.groups,
+          makerStatsRead.value
+        )
+      : marketRead.value.groups
+    : [];
+
   const cashOnChain = balance.kind === "available"
     ? nullableSum(balance.usdcE, balance.pusd)
     : null;
@@ -746,7 +800,15 @@ export async function readTenantWalletDashboardIn(
       live_positions: livePositions.slice(0, LIVE_PREVIEW_LIMIT),
       live_position_count:
         economicRead.ok ? economicRead.value.liveCount : null,
-      market_groups: marketRead.ok ? marketRead.value.groups : [],
+      market_groups: marketGroups,
+      ...(makerStatsRead.ok
+        ? {
+            maker_condition_stats: [...makerStatsRead.value.values()].slice(
+              0,
+              MAKER_CONDITION_STATS_MAX_CONDITIONS
+            ),
+          }
+        : {}),
       comparisonCoverage,
       originCoverage: originRead.ok
         ? originRead.value.coverage
@@ -1288,6 +1350,8 @@ const READ_FAILURE_MESSAGES: Readonly<Record<string, string>> = {
   realized_pnl_unavailable: "Saved realized P/L could not be read for this snapshot.",
   market_exposure_unavailable:
     "Saved market comparison facts could not be read for this snapshot.",
+  maker_condition_stats_unavailable:
+    "Saved market-maker condition statistics could not be read for this snapshot.",
   comparison_coverage_unavailable:
     "Comparison coverage could not be certified from saved facts for this snapshot.",
   pnl_history_unavailable: "Saved P/L history could not be read for this snapshot.",

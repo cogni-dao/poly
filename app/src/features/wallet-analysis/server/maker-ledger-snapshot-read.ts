@@ -32,6 +32,10 @@ import {
 	pendingCutoffSql,
 	restingOrder,
 } from "@/shared/db/order-ledger-predicates";
+import {
+	MAKER_CONDITION_STATS_MAX_CONDITIONS,
+	readMakerConditionStats,
+} from "./maker-condition-stats-read";
 
 export const MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
 export const MAKER_LEDGER_SNAPSHOT_MAX_ROWS = 2_000;
@@ -147,6 +151,15 @@ export async function getMakerLedgerSnapshotForAccount(
 	const makerOpenOrders = Number(openRows[0]?.open_orders ?? 0);
 
 	const distinctConditions = [...new Set(legs.map((l) => l.condition_id))];
+	const conditionStatsMap = await readMakerConditionStats({
+		db: tx,
+		billingAccountId: accountId,
+		mode: "live",
+		conditionIds: distinctConditions.slice(
+			0,
+			MAKER_CONDITION_STATS_MAX_CONDITIONS,
+		),
+	});
 	let outcomes: PolyAccountMakerLedgerSnapshotResponse["outcomes"] = [];
 	if (distinctConditions.length > 0) {
 		const conditionValues = sql.join(
@@ -292,5 +305,6 @@ export async function getMakerLedgerSnapshotForAccount(
 				}
 			: null,
 		pr453_composition: MAKER_LEDGER_PR453_COMPOSITION_STATUS,
+		condition_stats: [...conditionStatsMap.values()],
 	};
 }

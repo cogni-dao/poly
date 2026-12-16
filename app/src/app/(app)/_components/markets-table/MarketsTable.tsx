@@ -44,7 +44,11 @@ import {
 import { DataGridPagination } from "@/components/reui/data-grid/data-grid-pagination";
 import { DataGridTable } from "@/components/reui/data-grid/data-grid-table";
 
-import { type MarketsTableMeta, makeColumns } from "./columns";
+import {
+  canExpandMarketGroup,
+  type MarketsTableMeta,
+  makeColumns,
+} from "./columns";
 import type { MarketsTableRowGroup } from "./mergeSlate";
 
 export type StatusFilter = "live" | "closed";
@@ -60,17 +64,22 @@ export type MarketsTableProps = {
 
 function defaultVisibility(
   showCopyColumns: boolean,
-  showSlateColumns: boolean
+  showSlateColumns: boolean,
+  statusFilter: StatusFilter
 ): VisibilityState {
+  const isClosed = statusFilter === "closed";
   return {
     expand: true,
     market: true,
     stage: showSlateColumns,
-    starts: showSlateColumns,
-    size: showSlateColumns,
-    vwap: showSlateColumns,
+    starts: showSlateColumns || isClosed,
+    size: showCopyColumns && showSlateColumns,
+    vwap: showCopyColumns && showSlateColumns,
     ourEntry: true,
     ourValue: true,
+    fillsOpen: !showCopyColumns && !isClosed,
+    trades: !showCopyColumns && isClosed,
+    pairEdge: !showCopyColumns && isClosed,
     targetEntry: showCopyColumns,
     targetValue: showCopyColumns,
     // Status owned by the toolbar segmented control; redundant in every row.
@@ -96,7 +105,10 @@ export function MarketsTable({
     [groups, statusFilter]
   );
 
-  const columns = useMemo(() => makeColumns(), []);
+  const columns = useMemo(
+    () => makeColumns({ showCopyColumns }),
+    [showCopyColumns]
+  );
   const [mounted, setMounted] = useState(false);
   const [nowMs, setNowMs] = useState<number | null>(null);
 
@@ -109,27 +121,31 @@ export function MarketsTable({
 
   const [columnVisibility, setColumnVisibility] =
     useState<VisibilityState>(() =>
-      defaultVisibility(showCopyColumns, showSlateColumns)
+      defaultVisibility(showCopyColumns, showSlateColumns, statusFilter)
     );
 
   useEffect(() => {
+    const isClosed = statusFilter === "closed";
     setColumnVisibility((prev) => ({
       ...prev,
       stage: showSlateColumns,
-      starts: showSlateColumns,
-      size: showSlateColumns,
-      vwap: showSlateColumns,
+      starts: showSlateColumns || isClosed,
+      size: showCopyColumns && showSlateColumns,
+      vwap: showCopyColumns && showSlateColumns,
+      fillsOpen: !showCopyColumns && !isClosed,
+      trades: !showCopyColumns && isClosed,
+      pairEdge: !showCopyColumns && isClosed,
       targetEntry: showCopyColumns,
       targetValue: showCopyColumns,
       hedges: showCopyColumns,
     }));
-  }, [showCopyColumns, showSlateColumns]);
+  }, [showCopyColumns, showSlateColumns, statusFilter]);
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
     pageSize: PAGE_SIZE,
   });
   const firstExpandableKey = useMemo(
-    () => data.find((group) => group.lines.length > 0)?.groupKey ?? null,
+    () => data.find((group) => canExpandMarketGroup(group))?.groupKey ?? null,
     [data]
   );
   const [expanded, setExpanded] = useState<ExpandedState>(() =>
@@ -154,8 +170,8 @@ export function MarketsTable({
   }, [data.length]);
 
   const tableMeta = useMemo<MarketsTableMeta>(
-    () => ({ nowMs, mounted }),
-    [nowMs, mounted]
+    () => ({ nowMs, mounted, statusFilter, showCopyColumns }),
+    [nowMs, mounted, statusFilter, showCopyColumns]
   );
 
   const table = useReactTable({
@@ -163,9 +179,9 @@ export function MarketsTable({
     columns,
     meta: tableMeta,
     getRowId: (row) => row.groupKey,
-    getRowCanExpand: (row) => row.original.lines.length > 0,
+    getRowCanExpand: (row) => canExpandMarketGroup(row.original),
     getIsRowExpanded: (row) =>
-      row.original.lines.length > 0 &&
+      canExpandMarketGroup(row.original) &&
       (expanded === true || Boolean(expanded[row.id])),
     getCoreRowModel: getCoreRowModel(),
     getPaginationRowModel: getPaginationRowModel(),
