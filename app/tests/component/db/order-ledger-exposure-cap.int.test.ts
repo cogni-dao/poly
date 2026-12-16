@@ -72,6 +72,8 @@ async function harness(
 		.onConflictDoNothing();
 	const ledger = createOrderLedger({
 		db: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+		readDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+		hotDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 		appDb: getAppDb() as unknown as PostgresJsDatabase<Record<string, unknown>>,
 		logger: pino({ enabled: false }),
 		resolveExecutionMode: async () => mode,
@@ -338,6 +340,10 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			try {
 				const ledger = createOrderLedger({
 					db: h.db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+					readDb: h.db as unknown as PostgresJsDatabase<
+						Record<string, unknown>
+					>,
+					hotDb: h.db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 					appDb: wideAppDb as unknown as PostgresJsDatabase<
 						Record<string, unknown>
 					>,

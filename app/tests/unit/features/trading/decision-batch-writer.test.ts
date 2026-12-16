@@ -354,6 +354,7 @@ function ledgerOn(hot: PostgresJsDatabase<Record<string, unknown>>) {
 	const shared = insertCapture(new Error("service pool must not be used"));
 	return createOrderLedger({
 		db: shared.db,
+		readDb: shared.db,
 		hotDb: hot,
 		logger: silent as unknown as Logger,
 		resolveExecutionMode: async () => {

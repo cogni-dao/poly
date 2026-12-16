@@ -50,7 +50,10 @@ const conditionId = `0x${unique}${unique}`;
 const fieldCondition = `0x${unique}${"a".repeat(32)}`;
 const planCondition = `0x${unique}${"b".repeat(32)}`;
 const tiedCondition = `0x${unique}${"c".repeat(32)}`;
-const proofConditions = Array.from({ length: 20 }, (_, index) => `0x${unique}${(index + 1).toString(16).padStart(32, "0")}`);
+const proofConditions = Array.from(
+	{ length: 20 },
+	(_, index) => `0x${unique}${(index + 1).toString(16).padStart(32, "0")}`,
+);
 const integrationCondition = `0x${unique}${"e".repeat(32)}`;
 const futureCondition = `0x${unique}${"f".repeat(32)}`;
 const attemptCondition = `0x${unique}${"d".repeat(32)}`;
@@ -64,84 +67,84 @@ const userId = randomUUID();
 const accountId = randomUUID();
 const db = getSeedDb();
 const rows = <T>(result: unknown): T[] =>
-  (Array.isArray(result) ? result : (result as { rows: T[] }).rows) as T[];
+	(Array.isArray(result) ? result : (result as { rows: T[] }).rows) as T[];
 const logger = { info: () => {}, warn: () => {}, error: () => {} };
 const start = Date.now() - 60_000;
 const at = (offset: number) => new Date(start + offset * 1_000).toISOString();
 const lookup = (
-  address: string | null,
-  condition = conditionId,
-  token = tokenId,
+	address: string | null,
+	condition = conditionId,
+	token = tokenId,
 ) => {
-  const key = positionMetadataRequestKey({
-    conditionId: condition,
-    tokenId: token,
-    walletAddress: address,
-  });
-  if (key === null) throw new Error("Invalid test metadata identity");
-  return key;
+	const key = positionMetadataRequestKey({
+		conditionId: condition,
+		tokenId: token,
+		walletAddress: address,
+	});
+	if (key === null) throw new Error("Invalid test metadata identity");
+	return key;
 };
 
 function snapshot(offset: number, rich: boolean): TargetBookSnapshotV1 {
-  const time = start + offset * 1_000;
-  return {
-    version: 1,
-    snapshotId: `metadata-${unique}-${offset}`,
-    targetWallet: wallet,
-    fullRefreshAtMs: time,
-    updatedAtMs: time,
-    expiresAtMs: time + 60_000,
-    complete: true,
-    refreshStats: {
-      kind: "full",
-      discoveryRows: 1,
-      conditionCount: 1,
-      dataApiCalls: 1,
-      sourceComputedAt: at(offset),
-      sourceMaxSyncedBlock: 90_000_000 + offset,
-    },
-    conditions: [
-      {
-        conditionId,
-        status: "OPEN",
-        redeemable: false,
-        endDate: null,
-        negativeRisk: false,
-        marketTitle: rich ? "Known market" : null,
-        marketSlug: rich ? "known-market" : null,
-        tokens: [
-          {
-            tokenId,
-            oppositeTokenId,
-            outcomeIndex: 0,
-            shares: 10,
-            markPrice: 0.6,
-            averagePrice: 0.4,
-            outcome: rich ? "Our outcome" : null,
-          },
-          {
-            tokenId: oppositeTokenId,
-            oppositeTokenId: tokenId,
-            outcomeIndex: 1,
-            shares: 0,
-            markPrice: 0.4,
-            averagePrice: 0,
-            outcome: rich ? "Other outcome" : null,
-          },
-        ],
-      },
-    ],
-  };
+	const time = start + offset * 1_000;
+	return {
+		version: 1,
+		snapshotId: `metadata-${unique}-${offset}`,
+		targetWallet: wallet,
+		fullRefreshAtMs: time,
+		updatedAtMs: time,
+		expiresAtMs: time + 60_000,
+		complete: true,
+		refreshStats: {
+			kind: "full",
+			discoveryRows: 1,
+			conditionCount: 1,
+			dataApiCalls: 1,
+			sourceComputedAt: at(offset),
+			sourceMaxSyncedBlock: 90_000_000 + offset,
+		},
+		conditions: [
+			{
+				conditionId,
+				status: "OPEN",
+				redeemable: false,
+				endDate: null,
+				negativeRisk: false,
+				marketTitle: rich ? "Known market" : null,
+				marketSlug: rich ? "known-market" : null,
+				tokens: [
+					{
+						tokenId,
+						oppositeTokenId,
+						outcomeIndex: 0,
+						shares: 10,
+						markPrice: 0.6,
+						averagePrice: 0.4,
+						outcome: rich ? "Our outcome" : null,
+					},
+					{
+						tokenId: oppositeTokenId,
+						oppositeTokenId: tokenId,
+						outcomeIndex: 1,
+						shares: 0,
+						markPrice: 0.4,
+						averagePrice: 0,
+						outcome: rich ? "Other outcome" : null,
+					},
+				],
+			},
+		],
+	};
 }
 
 async function addCurrent(
-  address: string,
-  condition: string,
-  token: string,
-  raw: Record<string, unknown>,
-  offset = 5,
+	address: string,
+	condition: string,
+	token: string,
+	raw: Record<string, unknown>,
+	offset = 5,
 ) {
-  await db.execute(sql`INSERT INTO poly_trader_current_positions
+	await db.execute(sql`INSERT INTO poly_trader_current_positions
     (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,last_observed_at,raw)
     SELECT id,${condition},${token},10,4,6,.4,${randomUUID()},${at(offset)}::timestamptz,${JSON.stringify(raw)}::jsonb
     FROM poly_trader_wallets WHERE wallet_address=${address} AND kind <> 'paper_wallet'
@@ -150,11 +153,11 @@ async function addCurrent(
       last_observed_at=EXCLUDED.last_observed_at,raw=EXCLUDED.raw`);
 }
 async function addFill(
-  condition: string,
-  raw: Record<string, unknown>,
-  offset: number,
+	condition: string,
+	raw: Record<string, unknown>,
+	offset: number,
 ) {
-  await db.execute(sql`INSERT INTO poly_trader_fills
+	await db.execute(sql`INSERT INTO poly_trader_fills
     (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
     SELECT id,'data-api',${randomUUID()},${condition},${tokenId},'BUY',.4,1,.4,${at(offset)}::timestamptz,${JSON.stringify(raw)}::jsonb
     FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
@@ -162,777 +165,1100 @@ async function addFill(
 
 type Plan = Record<string, unknown> & { Plans?: Plan[] };
 function planNodes(plan: Plan): Plan[] {
-  return [plan, ...(plan.Plans ?? []).flatMap(planNodes)];
+	return [plan, ...(plan.Plans ?? []).flatMap(planNodes)];
 }
 
 type ExplainedPlan = Record<string, unknown> & { Plan: Plan };
 
 /** CI fixture evidence only: never emit SQL, predicates, raw rows or identities. */
 function logMetadataPlan(
-  phase: string,
-  detail: ExplainedPlan,
-  keyCount: number,
-  queryWallMs: number | null = null,
+	phase: string,
+	detail: ExplainedPlan,
+	keyCount: number,
+	queryWallMs: number | null = null,
 ) {
-  const metric = (value: unknown): number | null => {
-    if (value === undefined || value === null) return null;
-    const n = Number(value);
-    return Number.isFinite(n) ? n : null;
-  };
-  const label = (value: unknown): string | null =>
-    typeof value === "string" && /^[A-Za-z][A-Za-z0-9_ .-]{0,119}$/.test(value)
-      ? value : null;
-  const nodes = planNodes(detail.Plan);
-  const selected = nodes.filter(node => node["Relation Name"] || node["Index Name"] ||
-    ["Sort", "Incremental Sort"].includes(String(node["Node Type"])));
-  const jit = detail.JIT as {
-    Functions?: unknown;
-    Options?: Record<string, boolean>;
-    Timing?: Record<string, unknown>;
-  } | undefined;
-  console.info(JSON.stringify({
-    probe: "metadata_query_plan_baseline",
-    environment: "ci_fixture",
-    phase,
-    keyCount,
-    queryWallMs,
-    planningMs: metric(detail["Planning Time"]),
-    executionMs: metric(detail["Execution Time"]),
-    actualMs: metric(detail.Plan["Actual Total Time"]),
-    totalCost: metric(detail.Plan["Total Cost"]),
-    rootSharedHitBlocks: metric(detail.Plan["Shared Hit Blocks"]),
-    rootSharedReadBlocks: metric(detail.Plan["Shared Read Blocks"]),
-    rootTempReadBlocks: metric(detail.Plan["Temp Read Blocks"]),
-    rootTempWrittenBlocks: metric(detail.Plan["Temp Written Blocks"]),
-    jit: jit ? {
-      functions: metric(jit.Functions),
-      inlining: jit.Options?.Inlining ?? null,
-      optimization: jit.Options?.Optimization ?? null,
-      expressions: jit.Options?.Expressions ?? null,
-      deforming: jit.Options?.Deforming ?? null,
-      generationMs: metric(jit.Timing?.Generation),
-      inliningMs: metric(jit.Timing?.Inlining),
-      optimizationMs: metric(jit.Timing?.Optimization),
-      emissionMs: metric(jit.Timing?.Emission),
-      totalMs: metric(jit.Timing?.Total),
-    } : null,
-    totalNodeCount: nodes.length,
-    selectedNodeCount: selected.length,
-    emittedNodeCount: Math.min(selected.length, 24),
-    truncated: selected.length > 24,
-    nodes: selected.slice(0, 24).map(node => ({
-      node: label(node["Node Type"]),
-      relation: label(node["Relation Name"]),
-      index: label(node["Index Name"]),
-      rows: metric(node["Actual Rows"]),
-      loops: metric(node["Actual Loops"]),
-      removed: metric(node["Rows Removed by Filter"]),
-      actualMs: metric(node["Actual Total Time"]),
-      sharedHitBlocks: metric(node["Shared Hit Blocks"]),
-      sharedReadBlocks: metric(node["Shared Read Blocks"]),
-      tempReadBlocks: metric(node["Temp Read Blocks"]),
-      tempWrittenBlocks: metric(node["Temp Written Blocks"]),
-    })),
-  }));
+	const metric = (value: unknown): number | null => {
+		if (value === undefined || value === null) return null;
+		const n = Number(value);
+		return Number.isFinite(n) ? n : null;
+	};
+	const label = (value: unknown): string | null =>
+		typeof value === "string" && /^[A-Za-z][A-Za-z0-9_ .-]{0,119}$/.test(value)
+			? value
+			: null;
+	const nodes = planNodes(detail.Plan);
+	const selected = nodes.filter(
+		(node) =>
+			node["Relation Name"] ||
+			node["Index Name"] ||
+			["Sort", "Incremental Sort"].includes(String(node["Node Type"])),
+	);
+	const jit = detail.JIT as
+		| {
+				Functions?: unknown;
+				Options?: Record<string, boolean>;
+				Timing?: Record<string, unknown>;
+		  }
+		| undefined;
+	console.info(
+		JSON.stringify({
+			probe: "metadata_query_plan_baseline",
+			environment: "ci_fixture",
+			phase,
+			keyCount,
+			queryWallMs,
+			planningMs: metric(detail["Planning Time"]),
+			executionMs: metric(detail["Execution Time"]),
+			actualMs: metric(detail.Plan["Actual Total Time"]),
+			totalCost: metric(detail.Plan["Total Cost"]),
+			rootSharedHitBlocks: metric(detail.Plan["Shared Hit Blocks"]),
+			rootSharedReadBlocks: metric(detail.Plan["Shared Read Blocks"]),
+			rootTempReadBlocks: metric(detail.Plan["Temp Read Blocks"]),
+			rootTempWrittenBlocks: metric(detail.Plan["Temp Written Blocks"]),
+			jit: jit
+				? {
+						functions: metric(jit.Functions),
+						inlining: jit.Options?.Inlining ?? null,
+						optimization: jit.Options?.Optimization ?? null,
+						expressions: jit.Options?.Expressions ?? null,
+						deforming: jit.Options?.Deforming ?? null,
+						generationMs: metric(jit.Timing?.Generation),
+						inliningMs: metric(jit.Timing?.Inlining),
+						optimizationMs: metric(jit.Timing?.Optimization),
+						emissionMs: metric(jit.Timing?.Emission),
+						totalMs: metric(jit.Timing?.Total),
+					}
+				: null,
+			totalNodeCount: nodes.length,
+			selectedNodeCount: selected.length,
+			emittedNodeCount: Math.min(selected.length, 24),
+			truncated: selected.length > 24,
+			nodes: selected.slice(0, 24).map((node) => ({
+				node: label(node["Node Type"]),
+				relation: label(node["Relation Name"]),
+				index: label(node["Index Name"]),
+				rows: metric(node["Actual Rows"]),
+				loops: metric(node["Actual Loops"]),
+				removed: metric(node["Rows Removed by Filter"]),
+				actualMs: metric(node["Actual Total Time"]),
+				sharedHitBlocks: metric(node["Shared Hit Blocks"]),
+				sharedReadBlocks: metric(node["Shared Read Blocks"]),
+				tempReadBlocks: metric(node["Temp Read Blocks"]),
+				tempWrittenBlocks: metric(node["Temp Written Blocks"]),
+			})),
+		}),
+	);
 }
 
 describe("saved metadata publication and indexed exact identity reads", () => {
-  beforeAll(async () => {
-    await db
-      .insert(users)
-      .values({ id: userId, name: userId, walletAddress: ownWallet });
-    await db
-      .insert(billingAccounts)
-      .values({ id: accountId, ownerUserId: userId, balanceCredits: 0n });
-    await db.insert(polyCopyTradeTargets).values({
-      billingAccountId: accountId,
-      createdByUserId: userId,
-      targetWallet: wallet,
-    });
-    await db.execute(
-      sql`INSERT INTO poly_trader_wallets (wallet_address,kind,label) VALUES (${ownWallet},'cogni_wallet','Our wallet')`,
-    );
-  });
-  afterAll(async () => {
-    await db.execute(
-      sql`DELETE FROM poly_market_metadata WHERE lower(condition_id) IN (${conditionId},${fieldCondition},${planCondition},${tiedCondition},${attemptCondition},${integrationCondition},${futureCondition},${sql.join(proofConditions.map(condition => sql`${condition}`), sql`,`)})`,
-    );
-    await db.execute(
-      sql`DELETE FROM poly_market_outcomes WHERE lower(condition_id) IN (${conditionId},${fieldCondition},${planCondition},${tiedCondition},${attemptCondition},${integrationCondition},${futureCondition},${sql.join(proofConditions.map(condition => sql`${condition}`), sql`,`)})`,
-    );
-    await db.execute(sql`DELETE FROM billing_accounts WHERE id=${accountId}`);
-    await db.execute(sql`DELETE FROM users WHERE id=${userId}`);
-    await db.execute(
-      sql`DELETE FROM poly_trader_wallets WHERE wallet_address IN (${wallet},${ownWallet})`,
-    );
-  });
+	beforeAll(async () => {
+		await db
+			.insert(users)
+			.values({ id: userId, name: userId, walletAddress: ownWallet });
+		await db
+			.insert(billingAccounts)
+			.values({ id: accountId, ownerUserId: userId, balanceCredits: 0n });
+		await db.insert(polyCopyTradeTargets).values({
+			billingAccountId: accountId,
+			createdByUserId: userId,
+			targetWallet: wallet,
+		});
+		await db.execute(
+			sql`INSERT INTO poly_trader_wallets (wallet_address,kind,label) VALUES (${ownWallet},'cogni_wallet','Our wallet')`,
+		);
+	});
+	afterAll(async () => {
+		await db.execute(
+			sql`DELETE FROM poly_market_metadata WHERE lower(condition_id) IN (${conditionId},${fieldCondition},${planCondition},${tiedCondition},${attemptCondition},${integrationCondition},${futureCondition},${sql.join(
+				proofConditions.map((condition) => sql`${condition}`),
+				sql`,`,
+			)})`,
+		);
+		await db.execute(
+			sql`DELETE FROM poly_market_outcomes WHERE lower(condition_id) IN (${conditionId},${fieldCondition},${planCondition},${tiedCondition},${attemptCondition},${integrationCondition},${futureCondition},${sql.join(
+				proofConditions.map((condition) => sql`${condition}`),
+				sql`,`,
+			)})`,
+		);
+		await db.execute(sql`DELETE FROM billing_accounts WHERE id=${accountId}`);
+		await db.execute(sql`DELETE FROM users WHERE id=${userId}`);
+		await db.execute(
+			sql`DELETE FROM poly_trader_wallets WHERE wallet_address IN (${wallet},${ownWallet})`,
+		);
+	});
 
-  it("retains exact labels through rich->sparse->rich at identical economic content hash", async () => {
-    await persistPositionGapTargetSnapshot({ db, snapshot: snapshot(1, true) });
-    await refreshMarketMetadata({ db, logger });
-    await persistPositionGapTargetSnapshot({
-      db,
-      snapshot: snapshot(2, false),
-    });
-    await refreshMarketMetadata({ db, logger });
-    const metadata = await readPositionMetadata({
-      db,
-      keys: [{ conditionId, tokenId, walletAddress: wallet }],
-    });
-    expect(metadata.get(lookup(wallet))).toMatchObject({
-      marketTitle: "Known market",
-      outcome: "Our outcome",
-      oppositeTokenId,
-    });
-    await persistPositionGapTargetSnapshot({ db, snapshot: snapshot(3, true) });
-    const current = rows<{ raw: Record<string, unknown> }>(
-      await db.execute(
-        sql`SELECT raw FROM poly_trader_current_positions WHERE condition_id=${conditionId} AND token_id=${tokenId}`,
-      ),
-    );
-    expect(current[0]?.raw.outcome).toBe("Our outcome");
-    const wrong = await readPositionMetadata({
-      db,
-      keys: [{ conditionId, tokenId: oppositeTokenId, walletAddress: wallet }],
-    });
-    expect(
-      wrong.get(lookup(wallet, conditionId, oppositeTokenId))?.outcome,
-    ).toBeNull();
-  });
+	it("retains exact labels through rich->sparse->rich at identical economic content hash", async () => {
+		await persistPositionGapTargetSnapshot({ db, snapshot: snapshot(1, true) });
+		await refreshMarketMetadata({ db, logger });
+		await persistPositionGapTargetSnapshot({
+			db,
+			snapshot: snapshot(2, false),
+		});
+		await refreshMarketMetadata({ db, logger });
+		const metadata = await readPositionMetadata({
+			db,
+			keys: [{ conditionId, tokenId, walletAddress: wallet }],
+		});
+		expect(metadata.get(lookup(wallet))).toMatchObject({
+			marketTitle: "Known market",
+			outcome: "Our outcome",
+			oppositeTokenId,
+		});
+		await persistPositionGapTargetSnapshot({ db, snapshot: snapshot(3, true) });
+		const current = rows<{ raw: Record<string, unknown> }>(
+			await db.execute(
+				sql`SELECT raw FROM poly_trader_current_positions WHERE condition_id=${conditionId} AND token_id=${tokenId}`,
+			),
+		);
+		expect(current[0]?.raw.outcome).toBe("Our outcome");
+		const wrong = await readPositionMetadata({
+			db,
+			keys: [{ conditionId, tokenId: oppositeTokenId, walletAddress: wallet }],
+		});
+		expect(
+			wrong.get(lookup(wallet, conditionId, oppositeTokenId))?.outcome,
+		).toBeNull();
+	});
 
-  it("selects newest meaningful fields separately across sparse rows, case siblings and sources", async () => {
-    const mixed = `0x${fieldCondition.slice(2).toUpperCase()}`;
-    await addCurrent(
-      wallet,
-      fieldCondition,
-      tokenId,
-      { title: "Current title only" },
-      5,
-    );
-    await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+	it("selects newest meaningful fields separately across sparse rows, case siblings and sources", async () => {
+		const mixed = `0x${fieldCondition.slice(2).toUpperCase()}`;
+		await addCurrent(
+			wallet,
+			fieldCondition,
+			tokenId,
+			{ title: "Current title only" },
+			5,
+		);
+		await db.execute(sql`INSERT INTO poly_trader_position_snapshots
       (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
       SELECT id,${fieldCondition},${tokenId},10,4,6,.4,${randomUUID()},${at(4)}::timestamptz,'{"slug":"snapshot-title-only"}'::jsonb
       FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
-    await addFill(
-      fieldCondition,
-      { outcome: "Older exact outcome", eventTitle: "Older event" },
-      1,
-    );
-    await addFill(fieldCondition, { title: "Newer title only" }, 6);
-    await addFill(
-      fieldCondition,
-      { title: "Polymarket", outcome: "UNKNOWN", eventTitle: " " },
-      8,
-    );
-    await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,event_slug,fetched_at)
+		await addFill(
+			fieldCondition,
+			{ outcome: "Older exact outcome", eventTitle: "Older event" },
+			1,
+		);
+		await addFill(fieldCondition, { title: "Newer title only" }, 6);
+		await addFill(
+			fieldCondition,
+			{ title: "Polymarket", outcome: "UNKNOWN", eventTitle: " " },
+			8,
+		);
+		await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,event_slug,fetched_at)
       VALUES (${fieldCondition},'Older canonical title','older-event',${at(2)}::timestamptz),
              (${mixed},'UNKNOWN','newer-event',${at(7)}::timestamptz)`);
-    const metadata = await readPositionMetadata({
-      db,
-      keys: [{ conditionId: fieldCondition, tokenId, walletAddress: wallet }],
-    });
-    expect(metadata.get(lookup(wallet, fieldCondition))).toMatchObject({
-      marketTitle: "Newer title only",
-      marketSlug: "snapshot-title-only",
-      eventTitle: "Older event",
-      eventSlug: "newer-event",
-      outcome: "Older exact outcome",
-    });
-    // No requested wallet: explicit global canonical sources, never another wallet's raw row.
-    const global = await readPositionMetadata({
-      db,
-      keys: [{ conditionId: fieldCondition, tokenId }],
-    });
-    expect(global.get(lookup(null, fieldCondition))).toMatchObject({
-      marketTitle: "Older canonical title",
-      eventSlug: "newer-event",
-      outcome: null,
-    });
-  });
+		const metadata = await readPositionMetadata({
+			db,
+			keys: [{ conditionId: fieldCondition, tokenId, walletAddress: wallet }],
+		});
+		expect(metadata.get(lookup(wallet, fieldCondition))).toMatchObject({
+			marketTitle: "Newer title only",
+			marketSlug: "snapshot-title-only",
+			eventTitle: "Older event",
+			eventSlug: "newer-event",
+			outcome: "Older exact outcome",
+		});
+		// No requested wallet: explicit global canonical sources, never another wallet's raw row.
+		const global = await readPositionMetadata({
+			db,
+			keys: [{ conditionId: fieldCondition, tokenId }],
+		});
+		expect(global.get(lookup(null, fieldCondition))).toMatchObject({
+			marketTitle: "Older canonical title",
+			eventSlug: "newer-event",
+			outcome: null,
+		});
+	});
 
-  it("keeps wallet provenance across one batch and unknown requested wallets never widen", async () => {
-    await addCurrent(
-      ownWallet,
-      fieldCondition,
-      tokenId,
-      { title: "Own saved title", outcome: "Own saved label" },
-      9,
-    );
-    const keys = [wallet, ownWallet, unknownWallet].map((walletAddress) => ({
-      conditionId: fieldCondition,
-      tokenId,
-      walletAddress,
-    }));
-    const metadata = await readPositionMetadata({ db, keys });
-    expect(metadata.size).toBe(3);
-    expect(metadata.get(lookup(wallet, fieldCondition))?.outcome).toBe(
-      "Older exact outcome",
-    );
-    expect(metadata.get(lookup(ownWallet, fieldCondition))?.outcome).toBe(
-      "Own saved label",
-    );
-    expect(metadata.get(lookup(unknownWallet, fieldCondition))).toMatchObject({
-      marketTitle: "Older canonical title",
-      outcome: null,
-    });
-    expect(
-      metadata.get(lookup(ownWallet, fieldCondition))?.provenance.outcome
-        ?.source,
-    ).toBe("current");
-    expect(
-      metadata.get(lookup(wallet, fieldCondition))?.provenance.outcome?.source,
-    ).toBe("fill");
-  });
+	it("keeps wallet provenance across one batch and unknown requested wallets never widen", async () => {
+		await addCurrent(
+			ownWallet,
+			fieldCondition,
+			tokenId,
+			{ title: "Own saved title", outcome: "Own saved label" },
+			9,
+		);
+		const keys = [wallet, ownWallet, unknownWallet].map((walletAddress) => ({
+			conditionId: fieldCondition,
+			tokenId,
+			walletAddress,
+		}));
+		const metadata = await readPositionMetadata({ db, keys });
+		expect(metadata.size).toBe(3);
+		expect(metadata.get(lookup(wallet, fieldCondition))?.outcome).toBe(
+			"Older exact outcome",
+		);
+		expect(metadata.get(lookup(ownWallet, fieldCondition))?.outcome).toBe(
+			"Own saved label",
+		);
+		expect(metadata.get(lookup(unknownWallet, fieldCondition))).toMatchObject({
+			marketTitle: "Older canonical title",
+			outcome: null,
+		});
+		expect(
+			metadata.get(lookup(ownWallet, fieldCondition))?.provenance.outcome
+				?.source,
+		).toBe("current");
+		expect(
+			metadata.get(lookup(wallet, fieldCondition))?.provenance.outcome?.source,
+		).toBe("fill");
+	});
 
-  it("honors capturedAt for canonical and exact outcome sources as well as wallet history", async () => {
-    await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
+	it("honors capturedAt for canonical and exact outcome sources as well as wallet history", async () => {
+		await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
       VALUES (${fieldCondition},${tokenId},'unknown',${at(10)}::timestamptz,'{"label":"Future label"}'::jsonb)`);
-    const metadata = await readPositionMetadata({
-      db,
-      keys: [
-        { conditionId: fieldCondition, tokenId, walletAddress: unknownWallet },
-      ],
-      capturedAt: at(3),
-    });
-    expect(metadata.get(lookup(unknownWallet, fieldCondition))).toMatchObject({
-      marketTitle: "Older canonical title",
-      eventSlug: "older-event",
-      outcome: null,
-    });
-  });
+		const metadata = await readPositionMetadata({
+			db,
+			keys: [
+				{ conditionId: fieldCondition, tokenId, walletAddress: unknownWallet },
+			],
+			capturedAt: at(3),
+		});
+		expect(metadata.get(lookup(unknownWallet, fieldCondition))).toMatchObject({
+			marketTitle: "Older canonical title",
+			eventSlug: "older-event",
+			outcome: null,
+		});
+	});
 
-  it("retains tied source outcome conflicts and accepts equal duplicate labels", async () => {
-    const mixed = `0x${tiedCondition.slice(2).toUpperCase()}`;
-    await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,fetched_at)
+	it("retains tied source outcome conflicts and accepts equal duplicate labels", async () => {
+		const mixed = `0x${tiedCondition.slice(2).toUpperCase()}`;
+		await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,fetched_at)
       VALUES (${tiedCondition},'Tied observations',${at(1)}::timestamptz)`);
-    for (const [sourceIndex, source] of [
-      "current",
-      "snapshot",
-      "fill",
-      "outcome",
-    ].entries()) {
-      for (const conflicting of [false, true]) {
-        const token = String(700 + sourceIndex * 2 + Number(conflicting));
-        for (const [index, label] of [
-          "Same label",
-          conflicting ? "Different label" : "Same label",
-        ].entries()) {
-          const condition = index === 0 ? tiedCondition : mixed;
-          const raw = JSON.stringify({ outcome: label });
-          if (source === "current") {
-            await addCurrent(wallet, condition, token, { outcome: label }, 30);
-          } else if (source === "snapshot") {
-            await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+		for (const [sourceIndex, source] of [
+			"current",
+			"snapshot",
+			"fill",
+			"outcome",
+		].entries()) {
+			for (const conflicting of [false, true]) {
+				const token = String(700 + sourceIndex * 2 + Number(conflicting));
+				for (const [index, label] of [
+					"Same label",
+					conflicting ? "Different label" : "Same label",
+				].entries()) {
+					const condition = index === 0 ? tiedCondition : mixed;
+					const raw = JSON.stringify({ outcome: label });
+					if (source === "current") {
+						await addCurrent(wallet, condition, token, { outcome: label }, 30);
+					} else if (source === "snapshot") {
+						await db.execute(sql`INSERT INTO poly_trader_position_snapshots
               (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
               SELECT id,${condition},${token},10,4,6,.4,${randomUUID()},${at(30)}::timestamptz,${raw}::jsonb
               FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
-          } else if (source === "fill") {
-            await db.execute(sql`INSERT INTO poly_trader_fills
+					} else if (source === "fill") {
+						await db.execute(sql`INSERT INTO poly_trader_fills
               (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
               SELECT id,'data-api',${randomUUID()},${condition},${token},'BUY',.4,1,.4,${at(30)}::timestamptz,${raw}::jsonb
               FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
-          } else {
-            await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
+					} else {
+						await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
               VALUES (${condition},${token},'unknown',${at(30)}::timestamptz,${raw}::jsonb)`);
-          }
-        }
-        const key = {
-          conditionId: tiedCondition,
-          tokenId: token,
-          walletAddress: wallet,
-        };
-        const metadata = (await readPositionMetadata({ db, keys: [key] })).get(
-          lookup(wallet, tiedCondition, token),
-        );
-        expect(metadata, source).toMatchObject({
-          marketTitle: "Tied observations",
-          outcome: conflicting ? null : "Same label",
-          availability: conflicting ? "conflict" : "complete",
-        });
-      }
-    }
-  });
+					}
+				}
+				const key = {
+					conditionId: tiedCondition,
+					tokenId: token,
+					walletAddress: wallet,
+				};
+				const metadata = (await readPositionMetadata({ db, keys: [key] })).get(
+					lookup(wallet, tiedCondition, token),
+				);
+				expect(metadata, source).toMatchObject({
+					marketTitle: "Tied observations",
+					outcome: conflicting ? null : "Same label",
+					availability: conflicting ? "conflict" : "complete",
+				});
+			}
+		}
+	});
 
-  it.each(["current", "snapshot", "fill", "outcome"] as const)(
-    "preserves %s mapping conflicts through actual saved reader and assembly",
-    async (source) => {
-      const sourceIndex = ["current", "snapshot", "fill", "outcome"].indexOf(source);
-      for (const [scenarioIndex, scenario] of ["tied-conflict", "equal-duplicate", "dual-alias", "equal-alias", "newer-unique"].entries()) {
-        const condition = proofConditions[sourceIndex * 5 + scenarioIndex];
-        if (!condition) throw new Error("Missing proof condition");
-        const mixed = `0x${condition.slice(2).toUpperCase()}`;
-        const exact = "901", opposite = "902", other = "903";
-        const label = "Valid opposite label";
-        await addCurrent(ownWallet, condition, exact, { title: "Proof market", outcome: "Our valid label", oppositeAsset: opposite }, 20);
-        await addCurrent(wallet, condition, exact, { title: "Proof market", outcome: "Our valid label", oppositeAsset: opposite }, 20);
-        await addCurrent(wallet, condition, opposite, { title: "Proof market", outcome: label, oppositeAsset: exact }, 20);
-        const insert = async (physicalCondition: string, raw: Record<string, unknown>, offset: number) => {
-          if (source === "current") {
-            await addCurrent(wallet, physicalCondition, opposite, raw, offset);
-          } else if (source === "snapshot") {
-            await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+	it.each(["current", "snapshot", "fill", "outcome"] as const)(
+		"preserves %s mapping conflicts through actual saved reader and assembly",
+		async (source) => {
+			const sourceIndex = ["current", "snapshot", "fill", "outcome"].indexOf(
+				source,
+			);
+			for (const [scenarioIndex, scenario] of [
+				"tied-conflict",
+				"equal-duplicate",
+				"dual-alias",
+				"equal-alias",
+				"newer-unique",
+			].entries()) {
+				const condition = proofConditions[sourceIndex * 5 + scenarioIndex];
+				if (!condition) throw new Error("Missing proof condition");
+				const mixed = `0x${condition.slice(2).toUpperCase()}`;
+				const exact = "901",
+					opposite = "902",
+					other = "903";
+				const label = "Valid opposite label";
+				await addCurrent(
+					ownWallet,
+					condition,
+					exact,
+					{
+						title: "Proof market",
+						outcome: "Our valid label",
+						oppositeAsset: opposite,
+					},
+					20,
+				);
+				await addCurrent(
+					wallet,
+					condition,
+					exact,
+					{
+						title: "Proof market",
+						outcome: "Our valid label",
+						oppositeAsset: opposite,
+					},
+					20,
+				);
+				await addCurrent(
+					wallet,
+					condition,
+					opposite,
+					{ title: "Proof market", outcome: label, oppositeAsset: exact },
+					20,
+				);
+				const insert = async (
+					physicalCondition: string,
+					raw: Record<string, unknown>,
+					offset: number,
+				) => {
+					if (source === "current") {
+						await addCurrent(wallet, physicalCondition, opposite, raw, offset);
+					} else if (source === "snapshot") {
+						await db.execute(sql`INSERT INTO poly_trader_position_snapshots
               (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
               SELECT id,${physicalCondition},${opposite},10,4,6,.4,${randomUUID()},${at(offset)}::timestamptz,${JSON.stringify(raw)}::jsonb
               FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
-          } else if (source === "fill") {
-            await db.execute(sql`INSERT INTO poly_trader_fills
+					} else if (source === "fill") {
+						await db.execute(sql`INSERT INTO poly_trader_fills
               (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
               SELECT id,'data-api',${randomUUID()},${physicalCondition},${opposite},'BUY',.4,1,.4,${at(offset)}::timestamptz,${JSON.stringify(raw)}::jsonb
               FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
-          } else {
-            await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
+					} else {
+						await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
               VALUES (${physicalCondition},${opposite},'unknown',${at(offset)}::timestamptz,${JSON.stringify(raw)}::jsonb)
               ON CONFLICT (condition_id,token_id) DO UPDATE SET updated_at=EXCLUDED.updated_at,raw=EXCLUDED.raw`);
-          }
-        };
-        if (scenario === "dual-alias" || scenario === "equal-alias") {
-          await insert(condition, { outcome: label, oppositeAsset: exact, opposite_token_id: scenario === "equal-alias" ? exact : other }, 30);
-        } else {
-          await insert(mixed, { outcome: label, oppositeAsset: scenario === "equal-duplicate" ? exact : other }, scenario === "newer-unique" ? 29 : 30);
-          await insert(condition, { outcome: label, oppositeAsset: exact }, 30);
-        }
-        const conflicted = scenario === "tied-conflict" || scenario === "dual-alias";
-        const metadata = (await readPositionMetadata({ db, keys: [{ conditionId: condition, tokenId: opposite, walletAddress: wallet }], capturedAt: at(35) })).get(lookup(wallet, condition, opposite));
-        expect(metadata, `${source}:${scenario}`).toMatchObject({
-          outcome: label,
-          oppositeTokenId: conflicted ? null : exact,
-          oppositeProofAvailability: conflicted ? "conflict" : "available",
-        });
-        // Seed the exact publication seam consumed by both market builders.
-        await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+					}
+				};
+				if (scenario === "dual-alias" || scenario === "equal-alias") {
+					await insert(
+						condition,
+						{
+							outcome: label,
+							oppositeAsset: exact,
+							opposite_token_id: scenario === "equal-alias" ? exact : other,
+						},
+						30,
+					);
+				} else {
+					await insert(
+						mixed,
+						{
+							outcome: label,
+							oppositeAsset: scenario === "equal-duplicate" ? exact : other,
+						},
+						scenario === "newer-unique" ? 29 : 30,
+					);
+					await insert(condition, { outcome: label, oppositeAsset: exact }, 30);
+				}
+				const conflicted =
+					scenario === "tied-conflict" || scenario === "dual-alias";
+				const metadata = (
+					await readPositionMetadata({
+						db,
+						keys: [
+							{
+								conditionId: condition,
+								tokenId: opposite,
+								walletAddress: wallet,
+							},
+						],
+						capturedAt: at(35),
+					})
+				).get(lookup(wallet, condition, opposite));
+				expect(metadata, `${source}:${scenario}`).toMatchObject({
+					outcome: label,
+					oppositeTokenId: conflicted ? null : exact,
+					oppositeProofAvailability: conflicted ? "conflict" : "available",
+				});
+				// Seed the exact publication seam consumed by both market builders.
+				await db.execute(sql`INSERT INTO poly_trader_position_snapshots
           (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
           SELECT trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,${randomUUID()},${at(20)}::timestamptz,raw
           FROM poly_trader_current_positions WHERE trader_wallet_id=(SELECT id FROM poly_trader_wallets WHERE wallet_address=${wallet})
             AND condition_id=${condition} AND token_id IN (${exact},${opposite})`);
-        const own: WalletExecutionPosition = {
-          positionId: `${condition}:${exact}`, conditionId: condition, asset: exact,
-          marketTitle: "Proof market", marketSlug: null, eventSlug: null, marketUrl: null,
-          outcome: "Our valid label", status: "open", lifecycleState: "open", openedAt: at(20), closedAt: null,
-          resolvesAt: null, size: 10, entryPrice: .4, currentPrice: .6, currentValue: 6,
-          pnlUsd: null, pnlPct: null, heldMinutes: 1, timeline: [], events: [],
-        };
-        const groups = await buildBoundedMarketExposureGroups({ db, billingAccountId: accountId, walletAddress: ownWallet, livePositions: [own] });
-        const line = groups.groups.flatMap(group => group.lines).find(candidate => candidate.conditionId === condition);
-        expect(line?.participants.find(participant => participant.side === "copy_target")?.legs?.find(leg => leg.tokenId === opposite)?.outcome, `${source}:${scenario}`).toBe(label);
-        expect(line?.tokenComparisons, `${source}:${scenario}`).toEqual([expect.objectContaining({
-          ourTokenId: exact, targetTokenId: exact, relation: "same", metadataAvailability: "available",
-          oppositeTargetTokenIds: conflicted ? [] : [opposite],
-        })]);
-        const bundle = await buildBoundedMarketExposureWithCoverage({ db, billingAccountId: accountId, walletAddress: ownWallet, connectionKind: "privy_live", livePositions: [own] });
-        const bundledLine = bundle.market.groups.flatMap(group => group.lines).find(candidate => candidate.conditionId === condition);
-        expect(bundledLine?.tokenComparisons, `${source}:${scenario}:bundle`).toEqual([expect.objectContaining({
-          ourTokenId: exact, targetTokenId: exact, relation: "same", metadataAvailability: "available",
-          oppositeTargetTokenIds: conflicted ? [] : [opposite],
-        })]);
-      }
-    },
-  );
+				const own: WalletExecutionPosition = {
+					positionId: `${condition}:${exact}`,
+					conditionId: condition,
+					asset: exact,
+					marketTitle: "Proof market",
+					marketSlug: null,
+					eventSlug: null,
+					marketUrl: null,
+					outcome: "Our valid label",
+					status: "open",
+					lifecycleState: "open",
+					openedAt: at(20),
+					closedAt: null,
+					resolvesAt: null,
+					size: 10,
+					entryPrice: 0.4,
+					currentPrice: 0.6,
+					currentValue: 6,
+					pnlUsd: null,
+					pnlPct: null,
+					heldMinutes: 1,
+					timeline: [],
+					events: [],
+				};
+				const groups = await buildBoundedMarketExposureGroups({
+					db,
+					billingAccountId: accountId,
+					walletAddress: ownWallet,
+					livePositions: [own],
+				});
+				const line = groups.groups
+					.flatMap((group) => group.lines)
+					.find((candidate) => candidate.conditionId === condition);
+				expect(
+					line?.participants
+						.find((participant) => participant.side === "copy_target")
+						?.legs?.find((leg) => leg.tokenId === opposite)?.outcome,
+					`${source}:${scenario}`,
+				).toBe(label);
+				expect(line?.tokenComparisons, `${source}:${scenario}`).toEqual([
+					expect.objectContaining({
+						ourTokenId: exact,
+						targetTokenId: exact,
+						relation: "same",
+						metadataAvailability: "available",
+						oppositeTargetTokenIds: conflicted ? [] : [opposite],
+					}),
+				]);
+				const bundle = await buildBoundedMarketExposureWithCoverage({
+					db,
+					billingAccountId: accountId,
+					walletAddress: ownWallet,
+					connectionKind: "privy_live",
+					livePositions: [own],
+				});
+				const bundledLine = bundle.market.groups
+					.flatMap((group) => group.lines)
+					.find((candidate) => candidate.conditionId === condition);
+				expect(
+					bundledLine?.tokenComparisons,
+					`${source}:${scenario}:bundle`,
+				).toEqual([
+					expect.objectContaining({
+						ourTokenId: exact,
+						targetTokenId: exact,
+						relation: "same",
+						metadataAvailability: "available",
+						oppositeTargetTokenIds: conflicted ? [] : [opposite],
+					}),
+				]);
+			}
+		},
+	);
 
-  it("does not leak a future-only canonical title through the actual attempts entrypoint", async () => {
-    await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,fetched_at)
+	it("does not leak a future-only canonical title through the actual attempts entrypoint", async () => {
+		await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,fetched_at)
       VALUES (${attemptCondition},'Future-only title',${at(40)}::timestamptz)`);
-    await db.execute(sql`INSERT INTO poly_copy_trade_decisions
+		await db.execute(sql`INSERT INTO poly_copy_trade_decisions
       (billing_account_id,created_by_user_id,target_id,fill_id,outcome,reason,intent,decided_at,mode)
       VALUES (${accountId},${userId},${randomUUID()}::uuid,${randomUUID()},'skipped','cutoff-test',
         ${JSON.stringify({ market_id: `prediction-market:polymarket:${attemptCondition}`, token_id: tokenId, side: "BUY", target_wallet: wallet, outcome: "Unverified fallback label" })}::jsonb,
         ${at(10)}::timestamptz,'live')`);
-    await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
+		await db.execute(sql`INSERT INTO poly_market_outcomes (condition_id,token_id,outcome,updated_at,raw)
       VALUES (${attemptCondition},${tokenId},'unknown',${at(10)}::timestamptz,'{"label":"First tied label"}'::jsonb),
         (${`0x${attemptCondition.slice(2).toUpperCase()}`},${tokenId},'unknown',${at(10)}::timestamptz,'{"label":"Other tied label"}'::jsonb)`);
-    const result = await withTenantScope(
-      getAppDb(),
-      userActor(toUserId(userId)),
-      (tx) =>
-        getRecentAttemptsForAccount(
-          tx,
-          {
-            billing_account_id: accountId,
-            mode: "live",
-            outcome: "all",
-            limit: 20,
-            captured_at: at(20),
-          },
-          accountId,
-        ),
-    );
-    expect(result?.attempts).toHaveLength(1);
-    expect(result?.attempts[0]).toMatchObject({
-      market_title: null,
-      outcome_label: null,
-    });
-  });
+		const result = await withTenantScope(
+			getAppDb(),
+			userActor(toUserId(userId)),
+			(tx) =>
+				getRecentAttemptsForAccount(
+					tx,
+					{
+						billing_account_id: accountId,
+						mode: "live",
+						outcome: "all",
+						limit: 20,
+						captured_at: at(20),
+					},
+					accountId,
+				),
+		);
+		expect(result?.attempts).toHaveLength(1);
+		expect(result?.attempts[0]).toMatchObject({
+			market_title: null,
+			outcome_label: null,
+		});
+	});
 
-  it("assembles all three saved DB legs with exact token only third and rich mutual opposite proof", async () => {
-    const book = snapshot(20, true);
-    const condition = book.conditions[0];
-    if (!condition) throw new Error("Missing test condition");
-    await persistPositionGapTargetSnapshot({ db, snapshot: book });
-    // The binary publisher remains binary. Three saved legs are possible in the
-    // reporting DB, so seed the extra persisted leg without widening that port.
-    await persistPositionGapTargetSnapshot({
-      db,
-      snapshot: {
-        ...book,
-        snapshotId: `${book.snapshotId}-two-larger`,
-        updatedAtMs: start + 21_000,
-        conditions: [
-          {
-            ...condition,
-            tokens: [
-              {
-                tokenId: oppositeTokenId,
-                oppositeTokenId: tokenId,
-                outcomeIndex: 1,
-                shares: 30,
-                markPrice: 0.4,
-                averagePrice: 0.4,
-                outcome: "Other outcome",
-              },
-              {
-                tokenId: thirdTokenId,
-                oppositeTokenId,
-                outcomeIndex: 0,
-                shares: 20,
-                markPrice: 0.5,
-                averagePrice: 0.4,
-                outcome: "Additional outcome",
-              },
-            ],
-          },
-        ],
-      },
-    });
-    await addCurrent(
-      wallet,
-      conditionId,
-      tokenId,
-      {
-        title: "Known market",
-        outcome: "Our outcome",
-        oppositeAsset: oppositeTokenId,
-      },
-      22,
-    );
-    await addCurrent(
-      ownWallet,
-      conditionId,
-      tokenId,
-      {
-        title: "Known market",
-        outcome: "Our outcome",
-        oppositeAsset: oppositeTokenId,
-      },
-      20,
-    );
-    const own: WalletExecutionPosition = {
-      positionId: `${conditionId}:${tokenId}`,
-      conditionId,
-      asset: tokenId,
-      marketTitle: "Known market",
-      marketSlug: null,
-      eventSlug: null,
-      marketUrl: null,
-      outcome: "Our outcome",
-      status: "open",
-      lifecycleState: "open",
-      openedAt: at(20),
-      closedAt: null,
-      resolvesAt: null,
-      size: 10,
-      entryPrice: 0.4,
-      currentPrice: 0.6,
-      currentValue: 6,
-      pnlUsd: null,
-      pnlPct: null,
-      heldMinutes: 1,
-      timeline: [],
-      events: [],
-    };
-    const read = await buildBoundedMarketExposureGroups({
-      db,
-      billingAccountId: accountId,
-      walletAddress: ownWallet,
-      livePositions: [own],
-    });
-    const line = read.groups[0]?.lines[0];
-    const target = line?.participants.find((p) => p.side === "copy_target");
-    expect(target?.primary?.tokenId).toBe(oppositeTokenId);
-    expect(target?.hedge?.tokenId).toBe(thirdTokenId);
-    expect(target?.legs?.map((l) => l.tokenId)).toEqual([
-      oppositeTokenId,
-      thirdTokenId,
-      tokenId,
-    ]);
-    expect(target?.net.currentValueUsdc).toBe(28);
-    expect(target?.net.costBasisUsdc).toBe(24);
-    expect(line?.tokenComparisons).toEqual([
-      expect.objectContaining({
-        ourTokenId: tokenId,
-        targetTokenId: tokenId,
-        relation: "same",
-        oppositeTargetTokenIds: [oppositeTokenId],
-        metadataAvailability: "available",
-      }),
-    ]);
-    const bundle = await buildBoundedMarketExposureWithCoverage({
-      db,
-      billingAccountId: accountId,
-      walletAddress: ownWallet,
-      connectionKind: "privy_live",
-      livePositions: [own],
-    });
-    const bundledLine = bundle.market.groups[0]?.lines[0];
-    expect(
-      bundledLine?.participants
-        .find((p) => p.side === "copy_target")
-        ?.legs?.map((l) => l.tokenId),
-    ).toEqual([oppositeTokenId, thirdTokenId, tokenId]);
-    expect(bundledLine?.tokenComparisons).toEqual([
-      expect.objectContaining({
-        ourTokenId: tokenId,
-        targetTokenId: tokenId,
-        relation: "same",
-        oppositeTargetTokenIds: [oppositeTokenId],
-      }),
-    ]);
-    // A conflict must survive the consumer: do not coalesce the resolver's
-    // null outcome back to the rich, but now ambiguous, leg label.
-    for (const label of ["First tied label", "Other tied label"]) {
-      await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+	it("assembles all three saved DB legs with exact token only third and rich mutual opposite proof", async () => {
+		const book = snapshot(20, true);
+		const condition = book.conditions[0];
+		if (!condition) throw new Error("Missing test condition");
+		await persistPositionGapTargetSnapshot({ db, snapshot: book });
+		// The binary publisher remains binary. Three saved legs are possible in the
+		// reporting DB, so seed the extra persisted leg without widening that port.
+		await persistPositionGapTargetSnapshot({
+			db,
+			snapshot: {
+				...book,
+				snapshotId: `${book.snapshotId}-two-larger`,
+				updatedAtMs: start + 21_000,
+				conditions: [
+					{
+						...condition,
+						tokens: [
+							{
+								tokenId: oppositeTokenId,
+								oppositeTokenId: tokenId,
+								outcomeIndex: 1,
+								shares: 30,
+								markPrice: 0.4,
+								averagePrice: 0.4,
+								outcome: "Other outcome",
+							},
+							{
+								tokenId: thirdTokenId,
+								oppositeTokenId,
+								outcomeIndex: 0,
+								shares: 20,
+								markPrice: 0.5,
+								averagePrice: 0.4,
+								outcome: "Additional outcome",
+							},
+						],
+					},
+				],
+			},
+		});
+		await addCurrent(
+			wallet,
+			conditionId,
+			tokenId,
+			{
+				title: "Known market",
+				outcome: "Our outcome",
+				oppositeAsset: oppositeTokenId,
+			},
+			22,
+		);
+		await addCurrent(
+			ownWallet,
+			conditionId,
+			tokenId,
+			{
+				title: "Known market",
+				outcome: "Our outcome",
+				oppositeAsset: oppositeTokenId,
+			},
+			20,
+		);
+		const own: WalletExecutionPosition = {
+			positionId: `${conditionId}:${tokenId}`,
+			conditionId,
+			asset: tokenId,
+			marketTitle: "Known market",
+			marketSlug: null,
+			eventSlug: null,
+			marketUrl: null,
+			outcome: "Our outcome",
+			status: "open",
+			lifecycleState: "open",
+			openedAt: at(20),
+			closedAt: null,
+			resolvesAt: null,
+			size: 10,
+			entryPrice: 0.4,
+			currentPrice: 0.6,
+			currentValue: 6,
+			pnlUsd: null,
+			pnlPct: null,
+			heldMinutes: 1,
+			timeline: [],
+			events: [],
+		};
+		const read = await buildBoundedMarketExposureGroups({
+			db,
+			billingAccountId: accountId,
+			walletAddress: ownWallet,
+			livePositions: [own],
+		});
+		const line = read.groups[0]?.lines[0];
+		const target = line?.participants.find((p) => p.side === "copy_target");
+		expect(target?.primary?.tokenId).toBe(oppositeTokenId);
+		expect(target?.hedge?.tokenId).toBe(thirdTokenId);
+		expect(target?.legs?.map((l) => l.tokenId)).toEqual([
+			oppositeTokenId,
+			thirdTokenId,
+			tokenId,
+		]);
+		expect(target?.net.currentValueUsdc).toBe(28);
+		expect(target?.net.costBasisUsdc).toBe(24);
+		expect(line?.tokenComparisons).toEqual([
+			expect.objectContaining({
+				ourTokenId: tokenId,
+				targetTokenId: tokenId,
+				relation: "same",
+				oppositeTargetTokenIds: [oppositeTokenId],
+				metadataAvailability: "available",
+			}),
+		]);
+		const bundle = await buildBoundedMarketExposureWithCoverage({
+			db,
+			billingAccountId: accountId,
+			walletAddress: ownWallet,
+			connectionKind: "privy_live",
+			livePositions: [own],
+		});
+		const bundledLine = bundle.market.groups[0]?.lines[0];
+		expect(
+			bundledLine?.participants
+				.find((p) => p.side === "copy_target")
+				?.legs?.map((l) => l.tokenId),
+		).toEqual([oppositeTokenId, thirdTokenId, tokenId]);
+		expect(bundledLine?.tokenComparisons).toEqual([
+			expect.objectContaining({
+				ourTokenId: tokenId,
+				targetTokenId: tokenId,
+				relation: "same",
+				oppositeTargetTokenIds: [oppositeTokenId],
+			}),
+		]);
+		// A conflict must survive the consumer: do not coalesce the resolver's
+		// null outcome back to the rich, but now ambiguous, leg label.
+		for (const label of ["First tied label", "Other tied label"]) {
+			await db.execute(sql`INSERT INTO poly_trader_position_snapshots
         (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
         SELECT id,${conditionId},${tokenId},10,4,6,.4,${randomUUID()},${at(25)}::timestamptz,${JSON.stringify({ outcome: label })}::jsonb
         FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
-    }
-    const conflicted = await buildBoundedMarketExposureGroups({
-      db,
-      billingAccountId: accountId,
-      walletAddress: ownWallet,
-      livePositions: [own],
-    });
-    const conflictedLine = conflicted.groups[0]?.lines[0];
-    expect(
-      conflictedLine?.participants
-        .find((p) => p.side === "copy_target")
-        ?.legs?.find((leg) => leg.tokenId === tokenId)?.outcome,
-    ).toBe("UNKNOWN");
-    expect(conflictedLine?.tokenComparisons).toEqual([
-      expect.objectContaining({
-        ourTokenId: tokenId,
-        targetTokenId: tokenId,
-        relation: "same",
-        metadataAvailability: "unavailable",
-      }),
-    ]);
-    const targetPositions = await withTenantScope(
-      getAppDb(),
-      userActor(toUserId(userId)),
-      (tx) =>
-        getTargetPositionsForAccount(
-          tx,
-          accountId,
-          { sort: "portfolio_weight", limit: 200 },
-          { resolveEffectiveKind: () => "mirror_fill_exact" },
-        ),
-    );
-    expect(
-      targetPositions.positions.find(
-        (position) =>
-          position.condition_id === conditionId &&
-          position.token_id === tokenId,
-      )?.outcome,
-    ).toBeNull();
-    await db.execute(sql`UPDATE poly_trader_current_positions SET active=false
+		}
+		const conflicted = await buildBoundedMarketExposureGroups({
+			db,
+			billingAccountId: accountId,
+			walletAddress: ownWallet,
+			livePositions: [own],
+		});
+		const conflictedLine = conflicted.groups[0]?.lines[0];
+		expect(
+			conflictedLine?.participants
+				.find((p) => p.side === "copy_target")
+				?.legs?.find((leg) => leg.tokenId === tokenId)?.outcome,
+		).toBe("UNKNOWN");
+		expect(conflictedLine?.tokenComparisons).toEqual([
+			expect.objectContaining({
+				ourTokenId: tokenId,
+				targetTokenId: tokenId,
+				relation: "same",
+				metadataAvailability: "unavailable",
+			}),
+		]);
+		const targetPositions = await withTenantScope(
+			getAppDb(),
+			userActor(toUserId(userId)),
+			(tx) =>
+				getTargetPositionsForAccount(
+					tx,
+					accountId,
+					{ sort: "portfolio_weight", limit: 200 },
+					{ resolveEffectiveKind: () => "mirror_fill_exact" },
+				),
+		);
+		expect(
+			targetPositions.positions.find(
+				(position) =>
+					position.condition_id === conditionId &&
+					position.token_id === tokenId,
+			)?.outcome,
+		).toBeNull();
+		await db.execute(sql`UPDATE poly_trader_current_positions SET active=false
       WHERE trader_wallet_id=(SELECT id FROM poly_trader_wallets WHERE wallet_address=${wallet})
         AND condition_id=${conditionId} AND token_id=${tokenId}`);
-    const oppositeOnly = await buildBoundedMarketExposureGroups({
-      db,
-      billingAccountId: accountId,
-      walletAddress: ownWallet,
-      livePositions: [own],
-    });
-    expect(oppositeOnly.groups[0]?.lines[0]?.tokenComparisons).toEqual([
-      expect.objectContaining({
-        ourTokenId: tokenId,
-        targetTokenId: oppositeTokenId,
-        relation: "opposite",
-        oppositeTargetTokenIds: [oppositeTokenId],
-        metadataAvailability: "available",
-      }),
-    ]);
-  });
+		const oppositeOnly = await buildBoundedMarketExposureGroups({
+			db,
+			billingAccountId: accountId,
+			walletAddress: ownWallet,
+			livePositions: [own],
+		});
+		expect(oppositeOnly.groups[0]?.lines[0]?.tokenComparisons).toEqual([
+			expect.objectContaining({
+				ourTokenId: tokenId,
+				targetTokenId: oppositeTokenId,
+				relation: "opposite",
+				oppositeTargetTokenIds: [oppositeTokenId],
+				metadataAvailability: "available",
+			}),
+		]);
+	});
 
-
-  it("shares as-of metadata across current/history/markets without future, wallet or mode revival", async () => {
-    const condition = integrationCondition, exact = "801", closed = "802";
-    const [paper] = rows<{ id: string }>(await db.execute(sql`INSERT INTO poly_trader_wallets (wallet_address,kind,label)
-      VALUES (${`0x${ownWallet.slice(2).toUpperCase()}`},'paper_wallet','Mode trap') RETURNING id`));
-    if (!paper) throw new Error("Missing mode trap");
-    const siblingAddress = `${ownWallet.slice(0, -8)}Eeff0011`;
-    const [sibling] = rows<{ id: string }>(await db.execute(sql`INSERT INTO poly_trader_wallets (wallet_address,kind,label)
-      VALUES (${siblingAddress},'cogni_wallet','Physical sibling') RETURNING id`));
-    if (!sibling) throw new Error("Missing physical sibling");
-    try {
-      await addCurrent(ownWallet, condition, exact, { title: "Polymarket", outcome: "UNKNOWN", slug: "" }, 10);
-      await addCurrent(wallet, condition, exact, { title: "Other wallet trap", outcome: "Wrong wallet" }, 11);
-      await db.execute(sql`INSERT INTO poly_trader_current_positions
+	it("shares as-of metadata across current/history/markets without future, wallet or mode revival", async () => {
+		const condition = integrationCondition,
+			exact = "801",
+			closed = "802";
+		const [paper] = rows<{ id: string }>(
+			await db.execute(sql`INSERT INTO poly_trader_wallets (wallet_address,kind,label)
+      VALUES (${`0x${ownWallet.slice(2).toUpperCase()}`},'paper_wallet','Mode trap') RETURNING id`),
+		);
+		if (!paper) throw new Error("Missing mode trap");
+		const siblingAddress = `${ownWallet.slice(0, -8)}Eeff0011`;
+		const [sibling] = rows<{ id: string }>(
+			await db.execute(sql`INSERT INTO poly_trader_wallets (wallet_address,kind,label)
+      VALUES (${siblingAddress},'cogni_wallet','Physical sibling') RETURNING id`),
+		);
+		if (!sibling) throw new Error("Missing physical sibling");
+		try {
+			await addCurrent(
+				ownWallet,
+				condition,
+				exact,
+				{ title: "Polymarket", outcome: "UNKNOWN", slug: "" },
+				10,
+			);
+			await addCurrent(
+				wallet,
+				condition,
+				exact,
+				{ title: "Other wallet trap", outcome: "Wrong wallet" },
+				11,
+			);
+			await db.execute(sql`INSERT INTO poly_trader_current_positions
         (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,last_observed_at,raw)
         VALUES (${paper.id},${condition},${exact},10,40,60,4,'mode-trap',${at(11)}::timestamptz,'{"title":"Paper trap","outcome":"Wrong mode"}'::jsonb)`);
-      for (const token of [exact, closed]) {
-        await db.execute(sql`INSERT INTO poly_trader_fills
+			for (const token of [exact, closed]) {
+				await db.execute(sql`INSERT INTO poly_trader_fills
           (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
           SELECT id,'data-api',${randomUUID()},${condition},${token},'BUY',.4,10,4,${at(1)}::timestamptz,
             '{"title":"Older exact title","eventTitle":"Older event","eventSlug":"older-event","slug":"older-market","outcome":"Older exact outcome"}'::jsonb
           FROM poly_trader_wallets WHERE wallet_address=${ownWallet} AND kind='cogni_wallet'`);
-      }
-      await db.execute(sql`INSERT INTO poly_trader_fills
+			}
+			await db.execute(sql`INSERT INTO poly_trader_fills
         (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
         SELECT id,'data-api',${randomUUID()},${condition},${closed},'SELL',.6,10,6,${at(2)}::timestamptz,'{}'::jsonb
         FROM poly_trader_wallets WHERE wallet_address=${ownWallet} AND kind='cogni_wallet'`);
-      await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,event_slug,fetched_at)
+			await db.execute(sql`INSERT INTO poly_market_metadata (condition_id,market_title,event_slug,fetched_at)
         VALUES (${condition},'Future title','future-event',${at(30)}::timestamptz)`);
-      await db.execute(sql`INSERT INTO poly_trader_ingestion_cursors (trader_wallet_id,source,status,last_success_at)
+			await db.execute(sql`INSERT INTO poly_trader_ingestion_cursors (trader_wallet_id,source,status,last_success_at)
         SELECT id,'data-api-positions','ok',${at(15)}::timestamptz FROM poly_trader_wallets WHERE wallet_address=${ownWallet} AND kind='cogni_wallet'
         ON CONFLICT (trader_wallet_id,source) DO UPDATE SET status='ok',last_success_at=EXCLUDED.last_success_at`);
-      const cutoff = at(20);
-      const projection = await readEconomicPositionProjection({ db, billingAccountId: accountId, walletAddress: ownWallet, connectionKind: "privy_live", capturedAt: new Date(cutoff), interval: "1W" });
-      const current = await readCurrentWalletPositionModel({ db, billingAccountId: accountId, walletAddress: ownWallet, mode: "live", capturedAt: new Date(cutoff) });
-      const expected = { marketTitle: "Older exact title", outcome: "Older exact outcome", eventTitle: "Older event", eventSlug: "older-event", marketSlug: "older-market", marketUrl: "https://polymarket.com/event/older-event" };
-      const own = projection.livePositions.find(p => p.conditionId === condition && p.asset === exact);
-      if (!own) throw new Error("Missing real economic position");
-      expect(own).toMatchObject(expected);
-      expect(projection.closedPositions.find(p => p.conditionId === condition && p.asset === closed)).toMatchObject(expected);
-      expect(current.positions.find(p => p.conditionId === condition && p.asset === exact)).toMatchObject(expected);
-      const builders = async (position: WalletExecutionPosition, capturedAt: string) => [
-        await buildMarketExposureGroups({ db, billingAccountId: accountId, walletAddress: ownWallet, livePositions: [position], capturedAt }),
-        (await buildBoundedMarketExposureGroups({ db, billingAccountId: accountId, walletAddress: ownWallet, livePositions: [position], capturedAt })).groups,
-        (await buildBoundedMarketExposureWithCoverage({ db, billingAccountId: accountId, walletAddress: ownWallet, connectionKind: "privy_live", livePositions: [position], capturedAt })).market.groups,
-      ];
-      for (const groups of await builders(own, cutoff)) {
-        const line = groups.flatMap(g => g.lines).find(l => l.conditionId === condition);
-        expect(line?.marketTitle).toBe(expected.marketTitle);
-        expect(line?.marketSlug).toBe("older-market");
-        expect(line?.participants.find(p => p.side === "our_wallet")?.primary?.outcome).toBe(expected.outcome);
-      }
-      const fact = projection.positionFacts.find(f => f.conditionId === condition && f.tokenId === exact);
-      if (!fact) throw new Error("Missing canonical fact");
-      for (const positionFacts of [[], [fact, fact], [{ ...fact, mode: "paper" as const }], [{ ...fact, currentValueUsdc: null, remainingBasisUsdc: null, unrealizedPnlUsdc: null }]]) {
-        const params = { db, billingAccountId: accountId, walletAddress: ownWallet, livePositions: [own], capturedAt: cutoff, mode: "live" as const, positionFacts };
-        const outputs = [await buildMarketExposureGroups(params), (await buildBoundedMarketExposureGroups(params)).groups, (await buildBoundedMarketExposureWithCoverage({ ...params, connectionKind: "privy_live" })).market.groups];
-        for (const groups of outputs) {
-          const line = groups.flatMap(g => g.lines).find(l => l.conditionId === condition);
-          expect(line?.ourEntryValueUsdc).toBeNull();
-          expect(line?.ourValueUsdc).toBeNull();
-          expect(line?.participants.find(p => p.side === "our_wallet")?.primary).toMatchObject({ tokenId: exact, costBasisUsdc: null, currentValueUsdc: null, vwap: null, pnlUsdc: null });
-        }
-      }
-      // Later-only saved target observation cannot certify an earlier comparison.
-      await addCurrent(wallet, futureCondition, exact, { title: "Future target", outcome: "Future outcome" }, 30);
-      await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+			const cutoff = at(20);
+			const projection = await readEconomicPositionProjection({
+				db,
+				billingAccountId: accountId,
+				walletAddress: ownWallet,
+				connectionKind: "privy_live",
+				capturedAt: new Date(cutoff),
+				interval: "1W",
+			});
+			const current = await readCurrentWalletPositionModel({
+				db,
+				billingAccountId: accountId,
+				walletAddress: ownWallet,
+				mode: "live",
+				capturedAt: new Date(cutoff),
+			});
+			const expected = {
+				marketTitle: "Older exact title",
+				outcome: "Older exact outcome",
+				eventTitle: "Older event",
+				eventSlug: "older-event",
+				marketSlug: "older-market",
+				marketUrl: "https://polymarket.com/event/older-event",
+			};
+			const own = projection.livePositions.find(
+				(p) => p.conditionId === condition && p.asset === exact,
+			);
+			if (!own) throw new Error("Missing real economic position");
+			expect(own).toMatchObject(expected);
+			expect(
+				projection.closedPositions.find(
+					(p) => p.conditionId === condition && p.asset === closed,
+				),
+			).toMatchObject(expected);
+			expect(
+				current.positions.find(
+					(p) => p.conditionId === condition && p.asset === exact,
+				),
+			).toMatchObject(expected);
+			const builders = async (
+				position: WalletExecutionPosition,
+				capturedAt: string,
+			) => [
+				await buildMarketExposureGroups({
+					db,
+					billingAccountId: accountId,
+					walletAddress: ownWallet,
+					livePositions: [position],
+					capturedAt,
+				}),
+				(
+					await buildBoundedMarketExposureGroups({
+						db,
+						billingAccountId: accountId,
+						walletAddress: ownWallet,
+						livePositions: [position],
+						capturedAt,
+					})
+				).groups,
+				(
+					await buildBoundedMarketExposureWithCoverage({
+						db,
+						billingAccountId: accountId,
+						walletAddress: ownWallet,
+						connectionKind: "privy_live",
+						livePositions: [position],
+						capturedAt,
+					})
+				).market.groups,
+			];
+			for (const groups of await builders(own, cutoff)) {
+				const line = groups
+					.flatMap((g) => g.lines)
+					.find((l) => l.conditionId === condition);
+				expect(line?.marketTitle).toBe(expected.marketTitle);
+				expect(line?.marketSlug).toBe("older-market");
+				expect(
+					line?.participants.find((p) => p.side === "our_wallet")?.primary
+						?.outcome,
+				).toBe(expected.outcome);
+			}
+			const fact = projection.positionFacts.find(
+				(f) => f.conditionId === condition && f.tokenId === exact,
+			);
+			if (!fact) throw new Error("Missing canonical fact");
+			for (const positionFacts of [
+				[],
+				[fact, fact],
+				[{ ...fact, mode: "paper" as const }],
+				[
+					{
+						...fact,
+						currentValueUsdc: null,
+						remainingBasisUsdc: null,
+						unrealizedPnlUsdc: null,
+					},
+				],
+			]) {
+				const params = {
+					db,
+					billingAccountId: accountId,
+					walletAddress: ownWallet,
+					livePositions: [own],
+					capturedAt: cutoff,
+					mode: "live" as const,
+					positionFacts,
+				};
+				const outputs = [
+					await buildMarketExposureGroups(params),
+					(await buildBoundedMarketExposureGroups(params)).groups,
+					(
+						await buildBoundedMarketExposureWithCoverage({
+							...params,
+							connectionKind: "privy_live",
+						})
+					).market.groups,
+				];
+				for (const groups of outputs) {
+					const line = groups
+						.flatMap((g) => g.lines)
+						.find((l) => l.conditionId === condition);
+					expect(line?.ourEntryValueUsdc).toBeNull();
+					expect(line?.ourValueUsdc).toBeNull();
+					expect(
+						line?.participants.find((p) => p.side === "our_wallet")?.primary,
+					).toMatchObject({
+						tokenId: exact,
+						costBasisUsdc: null,
+						currentValueUsdc: null,
+						vwap: null,
+						pnlUsdc: null,
+					});
+				}
+			}
+			// Later-only saved target observation cannot certify an earlier comparison.
+			await addCurrent(
+				wallet,
+				futureCondition,
+				exact,
+				{ title: "Future target", outcome: "Future outcome" },
+				30,
+			);
+			await db.execute(sql`INSERT INTO poly_trader_position_snapshots
         (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
         SELECT id,${futureCondition},${exact},10,4,6,.4,'future-only',${at(30)}::timestamptz,'{"title":"Future target","outcome":"Future outcome"}'::jsonb
         FROM poly_trader_wallets WHERE wallet_address=${wallet}`);
-      const futureOwn = { ...own, conditionId: futureCondition, positionId: `${futureCondition}:${exact}`, marketTitle: "Unverified legacy fallback", outcome: "Unverified legacy outcome" };
-      for (const groups of await builders(futureOwn, cutoff)) {
-        const line = groups.flatMap(g => g.lines).find(l => l.conditionId === futureCondition);
-        expect(line?.participants.filter(p => p.side === "copy_target")).toEqual([]);
-        expect(line?.marketTitle).toBe("Polymarket");
-        expect(line?.participants.find(p => p.side === "our_wallet")?.primary?.outcome).toBe("UNKNOWN");
-      }
-      // Same-time physical condition siblings conflict; identity stays visible.
-      const mixed = `0x${condition.slice(2).toUpperCase()}`;
-      await addCurrent(ownWallet, condition, exact, { outcome: "First label" }, 15);
-      await addCurrent(ownWallet, mixed, exact, { outcome: "Second label" }, 15);
-      const conflicted = await readCurrentWalletPositionModel({ db, billingAccountId: accountId, walletAddress: ownWallet, mode: "live", capturedAt: new Date(cutoff) });
-      expect(conflicted.positions.find(p => p.conditionId === condition && p.asset === exact)).toMatchObject({ outcome: "UNKNOWN", marketTitle: "Older exact title" });
-      await db.execute(sql`INSERT INTO poly_trader_current_positions
+			const futureOwn = {
+				...own,
+				conditionId: futureCondition,
+				positionId: `${futureCondition}:${exact}`,
+				marketTitle: "Unverified legacy fallback",
+				outcome: "Unverified legacy outcome",
+			};
+			for (const groups of await builders(futureOwn, cutoff)) {
+				const line = groups
+					.flatMap((g) => g.lines)
+					.find((l) => l.conditionId === futureCondition);
+				expect(
+					line?.participants.filter((p) => p.side === "copy_target"),
+				).toEqual([]);
+				expect(line?.marketTitle).toBe("Polymarket");
+				expect(
+					line?.participants.find((p) => p.side === "our_wallet")?.primary
+						?.outcome,
+				).toBe("UNKNOWN");
+			}
+			// Same-time physical condition siblings conflict; identity stays visible.
+			const mixed = `0x${condition.slice(2).toUpperCase()}`;
+			await addCurrent(
+				ownWallet,
+				condition,
+				exact,
+				{ outcome: "First label" },
+				15,
+			);
+			await addCurrent(
+				ownWallet,
+				mixed,
+				exact,
+				{ outcome: "Second label" },
+				15,
+			);
+			const conflicted = await readCurrentWalletPositionModel({
+				db,
+				billingAccountId: accountId,
+				walletAddress: ownWallet,
+				mode: "live",
+				capturedAt: new Date(cutoff),
+			});
+			expect(
+				conflicted.positions.find(
+					(p) => p.conditionId === condition && p.asset === exact,
+				),
+			).toMatchObject({ outcome: "UNKNOWN", marketTitle: "Older exact title" });
+			await db.execute(sql`INSERT INTO poly_trader_current_positions
         (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,last_observed_at,raw)
         VALUES (${sibling.id},${condition},${exact},10,4,6,.4,'physical-sibling',${at(15)}::timestamptz,'{"outcome":"First label"}'::jsonb)`);
-      const evidence = rows(await db.execute(positionMetadataSelect([{ conditionId: condition, tokenId: exact, wallet: ownWallet, mode: "live" }], cutoff)));
-      expect(evidence.length).toBeLessThanOrEqual(24);
-    } finally {
-      await db.execute(sql`DELETE FROM poly_trader_wallets WHERE id IN (${paper.id},${sibling.id})`);
-    }
-  });
+			const evidence = rows(
+				await db.execute(
+					positionMetadataSelect(
+						[
+							{
+								conditionId: condition,
+								tokenId: exact,
+								wallet: ownWallet,
+								mode: "live",
+							},
+						],
+						cutoff,
+					),
+				),
+			);
+			expect(evidence.length).toBeLessThanOrEqual(24);
+		} finally {
+			await db.execute(
+				sql`DELETE FROM poly_trader_wallets WHERE id IN (${paper.id},${sibling.id})`,
+			);
+		}
+	});
 
-  it("proves indexed rows visited and scalar bounds against unrelated and sparse token history", async () => {
-    await db.execute(sql`INSERT INTO poly_trader_position_snapshots
+	it("proves indexed rows visited and scalar bounds against unrelated and sparse token history", async () => {
+		await db.execute(sql`INSERT INTO poly_trader_position_snapshots
       (trader_wallet_id,condition_id,token_id,shares,cost_basis_usdc,current_value_usdc,avg_price,content_hash,captured_at,raw)
       SELECT w.id,${planCondition},CASE WHEN n<=80 THEN ${tokenId} ELSE 'unrelated-'||n END,
         1,.4,.5,.4,'plan-'||n,${at(15)}::timestamptz-(n||' seconds')::interval,
         CASE WHEN n=80 THEN '{"outcome":"Deep saved label"}'::jsonb ELSE '{}'::jsonb END
       FROM poly_trader_wallets w CROSS JOIN generate_series(1,5080) n WHERE w.wallet_address=${wallet}`);
-    await db.execute(sql`INSERT INTO poly_trader_fills
+		await db.execute(sql`INSERT INTO poly_trader_fills
       (trader_wallet_id,source,native_id,condition_id,token_id,side,price,shares,size_usdc,observed_at,raw)
       SELECT w.id,'data-api','plan-'||n,${planCondition},CASE WHEN n<=80 THEN ${tokenId} ELSE 'unrelated-'||n END,
         'BUY',.4,1,.4,${at(15)}::timestamptz-(n||' seconds')::interval,
         CASE WHEN n=80 THEN '{"title":"Deep saved title"}'::jsonb ELSE '{}'::jsonb END
       FROM poly_trader_wallets w CROSS JOIN generate_series(1,5080) n WHERE w.wallet_address=${wallet}`);
-    await db.execute(sql`ANALYZE poly_trader_position_snapshots`);
-    await db.execute(sql`ANALYZE poly_trader_fills`);
-    const query = positionMetadataSelect([
-      { conditionId: planCondition, tokenId, wallet },
-    ]);
-    const queryStartedAt = performance.now();
-    const evidence = rows<unknown>(await db.execute(query));
-    const queryWallMs = performance.now() - queryStartedAt;
-    expect(evidence.length).toBeLessThanOrEqual(24);
-    const result = rows<{ "QUERY PLAN": ExplainedPlan[] }>(
-      await db.execute(sql`EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) ${query}`),
-    );
-    const plan = result[0]?.["QUERY PLAN"][0]?.Plan;
-    if (!plan) throw new Error("Missing Postgres EXPLAIN plan");
-    const detail = result[0]?.["QUERY PLAN"][0];
-    if (!detail) throw new Error("Missing Postgres EXPLAIN detail");
-    logMetadataPlan("primary_sparse_one", detail, 1, queryWallMs);
-    const nodes = planNodes(plan);
-    for (const relation of [
-      "poly_trader_position_snapshots",
-      "poly_trader_fills",
-    ]) {
-      const scans = nodes.filter((n) => n["Relation Name"] === relation);
-      expect(scans.length).toBeGreaterThan(0);
-      for (const scan of scans) {
-        expect(scan["Node Type"]).not.toBe("Seq Scan");
-        // Any planner-selected index must visit only this token's <=80 rows,
-        // including filtered blank fields; a wallet-wide index is insufficient.
-        expect(
-          Number(scan["Actual Rows"]) +
-            Number(scan["Rows Removed by Filter"] ?? 0),
-        ).toBeLessThanOrEqual(80);
-      }
-    }
-    const metadata = await readPositionMetadata({
-      db,
-      keys: [{ conditionId: planCondition, tokenId, walletAddress: wallet }],
-    });
-    expect(metadata.get(lookup(wallet, planCondition))).toMatchObject({
-      marketTitle: "Deep saved title",
-      outcome: "Deep saved label",
-    });
-    // Reuse existing seeded keys: this amplifies the primary reader only, not
-    // the PAPER origin proof. Measurements are baselines, never a latency pass.
-    for (const probe of [
-      { phase: "primary_sparse_two", keys: [
-        { conditionId: planCondition, tokenId, wallet },
-        { conditionId, tokenId: oppositeTokenId, wallet },
-      ] },
-      { phase: "primary_multi_21", keys: [
-        { conditionId: planCondition, tokenId, wallet },
-        ...proofConditions.map(condition => ({ conditionId: condition, tokenId: "901", wallet })),
-      ] },
-    ]) {
-      const measuredQuery = positionMetadataSelect(probe.keys);
-      const startedAt = performance.now();
-      const measuredRows = rows<unknown>(await db.execute(measuredQuery));
-      const wallMs = performance.now() - startedAt;
-      expect(measuredRows.length).toBeLessThanOrEqual(24 * probe.keys.length);
-      const explained = rows<{ "QUERY PLAN": ExplainedPlan[] }>(
-        await db.execute(sql`EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) ${measuredQuery}`),
-      )[0]?.["QUERY PLAN"][0];
-      if (!explained) throw new Error("Missing multi-key EXPLAIN detail");
-      logMetadataPlan(probe.phase, explained, probe.keys.length, wallMs);
-    }
-  });
+		await db.execute(sql`ANALYZE poly_trader_position_snapshots`);
+		await db.execute(sql`ANALYZE poly_trader_fills`);
+		const query = positionMetadataSelect([
+			{ conditionId: planCondition, tokenId, wallet },
+		]);
+		const queryStartedAt = performance.now();
+		const evidence = rows<unknown>(await db.execute(query));
+		const queryWallMs = performance.now() - queryStartedAt;
+		expect(evidence.length).toBeLessThanOrEqual(24);
+		const result = rows<{ "QUERY PLAN": ExplainedPlan[] }>(
+			await db.execute(sql`EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) ${query}`),
+		);
+		const plan = result[0]?.["QUERY PLAN"][0]?.Plan;
+		if (!plan) throw new Error("Missing Postgres EXPLAIN plan");
+		const detail = result[0]?.["QUERY PLAN"][0];
+		if (!detail) throw new Error("Missing Postgres EXPLAIN detail");
+		logMetadataPlan("primary_sparse_one", detail, 1, queryWallMs);
+		const nodes = planNodes(plan);
+		for (const relation of [
+			"poly_trader_position_snapshots",
+			"poly_trader_fills",
+		]) {
+			const scans = nodes.filter((n) => n["Relation Name"] === relation);
+			expect(scans.length).toBeGreaterThan(0);
+			for (const scan of scans) {
+				expect(scan["Node Type"]).not.toBe("Seq Scan");
+				// Any planner-selected index must visit only this token's <=80 rows,
+				// including filtered blank fields; a wallet-wide index is insufficient.
+				expect(
+					Number(scan["Actual Rows"]) +
+						Number(scan["Rows Removed by Filter"] ?? 0),
+				).toBeLessThanOrEqual(80);
+			}
+		}
+		const metadata = await readPositionMetadata({
+			db,
+			keys: [{ conditionId: planCondition, tokenId, walletAddress: wallet }],
+		});
+		expect(metadata.get(lookup(wallet, planCondition))).toMatchObject({
+			marketTitle: "Deep saved title",
+			outcome: "Deep saved label",
+		});
+		// Reuse existing seeded keys: this amplifies the primary reader only, not
+		// the PAPER origin proof. Measurements are baselines, never a latency pass.
+		for (const probe of [
+			{
+				phase: "primary_sparse_two",
+				keys: [
+					{ conditionId: planCondition, tokenId, wallet },
+					{ conditionId, tokenId: oppositeTokenId, wallet },
+				],
+			},
+			{
+				phase: "primary_multi_21",
+				keys: [
+					{ conditionId: planCondition, tokenId, wallet },
+					...proofConditions.map((condition) => ({
+						conditionId: condition,
+						tokenId: "901",
+						wallet,
+					})),
+				],
+			},
+		]) {
+			const measuredQuery = positionMetadataSelect(probe.keys);
+			const startedAt = performance.now();
+			const measuredRows = rows<unknown>(await db.execute(measuredQuery));
+			const wallMs = performance.now() - startedAt;
+			expect(measuredRows.length).toBeLessThanOrEqual(24 * probe.keys.length);
+			const explained = rows<{ "QUERY PLAN": ExplainedPlan[] }>(
+				await db.execute(
+					sql`EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) ${measuredQuery}`,
+				),
+			)[0]?.["QUERY PLAN"][0];
+			if (!explained) throw new Error("Missing multi-key EXPLAIN detail");
+			logMetadataPlan(probe.phase, explained, probe.keys.length, wallMs);
+		}
+	});
 });
 
 /** Independent fixtures for account-qualified origins; no shared target enablement or new-fill repair. */
@@ -1222,6 +1548,8 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 			const log = pino({ enabled: false });
 			const ledger = createOrderLedger({
 				db: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+				readDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+				hotDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 				appDb: getAppDb() as unknown as PostgresJsDatabase<
 					Record<string, unknown>
 				>,
@@ -1553,12 +1881,16 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 				await guard.execute(sql`SELECT condition_id FROM poly_market_metadata
 					WHERE condition_id=${f.condition} FOR UPDATE`);
 				await f.publish();
-	      const [retainedTarget] = rows<{ id: string }>(await db.execute(sql`SELECT id FROM poly_copy_trade_targets WHERE billing_account_id=${f.account}`));
-	      if (!retainedTarget) throw new Error("Missing retained target UUIDv4");
+				const [retainedTarget] = rows<{ id: string }>(
+					await db.execute(
+						sql`SELECT id FROM poly_copy_trade_targets WHERE billing_account_id=${f.account}`,
+					),
+				);
+				if (!retainedTarget) throw new Error("Missing retained target UUIDv4");
 				const negatives: Array<Parameters<typeof f.seed>[0]> = [
 					{ token: f.tokens[1] },
 					{ targetId: randomUUID() },
-	        { targetId: retainedTarget.id },
+					{ targetId: retainedTarget.id },
 					{ targetWallet: `0x${"f".repeat(40)}` },
 					{ conditionId: `0x${"f".repeat(64)}` },
 					{ mode: "live" },
@@ -1609,8 +1941,15 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 						sql`UPDATE poly_copy_trade_targets SET created_at=${at(0)}::timestamptz WHERE billing_account_id=${f.account}`,
 					);
 				}
-	      await f.publish(["Future name", "Future other"], 31);
-	      expect(f.value(await db.transaction(tx => f.read(tx), { isolationLevel: "repeatable read", accessMode: "read only" }))?.outcome).toBe("Sangal");
+				await f.publish(["Future name", "Future other"], 31);
+				expect(
+					f.value(
+						await db.transaction((tx) => f.read(tx), {
+							isolationLevel: "repeatable read",
+							accessMode: "read only",
+						}),
+					)?.outcome,
+				).toBe("Sangal");
 				await db.transaction(
 					async (tx) => {
 						for (const key of [
@@ -1624,8 +1963,9 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 								capturedAt: at(30),
 							});
 							expect(
-								result.get(positionMetadataRequestKey(key, f.accountScope) ?? "")
-									?.originAvailability,
+								result.get(
+									positionMetadataRequestKey(key, f.accountScope) ?? "",
+								)?.originAvailability,
 							).toBe("unavailable");
 						}
 						const wrongScope = { billingAccountId: randomUUID() };
@@ -1637,7 +1977,10 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 						});
 						expect(
 							result.get(positionMetadataRequestKey(f.key(), wrongScope) ?? ""),
-						).toMatchObject({ outcome: null, originAvailability: "unavailable" });
+						).toMatchObject({
+							outcome: null,
+							originAvailability: "unavailable",
+						});
 					},
 					{ isolationLevel: "repeatable read", accessMode: "read only" },
 				);
@@ -1666,7 +2009,9 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 		const second =
 			`0x${randomUUID().replaceAll("-", "")}aabbccdd` as `0x${string}`;
 		try {
-			await f.seed({ attributes: { title: "Plausible legacy ledger headline" } });
+			await f.seed({
+				attributes: { title: "Plausible legacy ledger headline" },
+			});
 			await f.publish();
 			await db.insert(polyCopyTradeTargets).values({
 				billingAccountId: f.account,
@@ -1710,12 +2055,21 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 				getAppDb(),
 				userActor(toUserId(f.user)),
 				async (tx) => {
-					await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
-					return listCopyTradeOrdersForAccount(tx, { status: "all", limit: 200 }, f.account);
+					await tx.execute(
+						sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`,
+					);
+					return listCopyTradeOrdersForAccount(
+						tx,
+						{ status: "all", limit: 200 },
+						f.account,
+					);
 				},
 			);
 			expect(orders?.orders).toHaveLength(2);
-			expect(orders?.orders.map(order => order.market_title)).toEqual([null, null]);
+			expect(orders?.orders.map((order) => order.market_title)).toEqual([
+				null,
+				null,
+			]);
 
 			await addCurrent(
 				second,
@@ -1817,7 +2171,13 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 						if (!plan) throw new Error("Missing origin query plan");
 						const detail = result[0]?.["QUERY PLAN"][0];
 						if (!detail) throw new Error("Missing origin EXPLAIN detail");
-						logMetadataPlan(query === descriptorQuery ? "paper_origin_candidates" : "paper_origin_metadata", detail, 1);
+						logMetadataPlan(
+							query === descriptorQuery
+								? "paper_origin_candidates"
+								: "paper_origin_metadata",
+							detail,
+							1,
+						);
 						plans.push(planNodes(plan));
 					}
 					expect(
@@ -1884,23 +2244,57 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 					);
 					const plan = explain[0]?.["QUERY PLAN"][0]?.Plan;
 					if (!plan) throw new Error("Missing overflow plan");
-					const candidateLimits = planNodes(plan).filter(node =>
-						node["Node Type"] === "Limit" && planNodes(node).some(child => child["Relation Name"] === "poly_copy_trade_fills"));
+					const candidateLimits = planNodes(plan).filter(
+						(node) =>
+							node["Node Type"] === "Limit" &&
+							planNodes(node).some(
+								(child) => child["Relation Name"] === "poly_copy_trade_fills",
+							),
+					);
 					// Keep CI diagnostics bounded and omit account, wallet, token and raw values.
-					const physicalPlan = planNodes(plan).filter(node =>
-						node["Relation Name"] === "poly_copy_trade_fills" || ["Limit", "Sort", "Incremental Sort"].includes(String(node["Node Type"])))
-						.slice(0, 12).map(node => ({
-							node: node["Node Type"], index: node["Index Name"], rows: node["Actual Rows"], loops: node["Actual Loops"],
+					const physicalPlan = planNodes(plan)
+						.filter(
+							(node) =>
+								node["Relation Name"] === "poly_copy_trade_fills" ||
+								["Limit", "Sort", "Incremental Sort"].includes(
+									String(node["Node Type"]),
+								),
+						)
+						.slice(0, 12)
+						.map((node) => ({
+							node: node["Node Type"],
+							index: node["Index Name"],
+							rows: node["Actual Rows"],
+							loops: node["Actual Loops"],
 							removed: node["Rows Removed by Filter"] ?? 0,
-							seekColumns: ["billing_account_id", "market_id", "mode", "observed_at"].filter(column => String(node["Index Cond"] ?? "").includes(column)),
-							blocks: Number(node["Shared Hit Blocks"] ?? 0) + Number(node["Shared Read Blocks"] ?? 0),
+							seekColumns: [
+								"billing_account_id",
+								"market_id",
+								"mode",
+								"observed_at",
+							].filter((column) =>
+								String(node["Index Cond"] ?? "").includes(column),
+							),
+							blocks:
+								Number(node["Shared Hit Blocks"] ?? 0) +
+								Number(node["Shared Read Blocks"] ?? 0),
 						}));
-					const planEvidence = JSON.stringify({ probe: "metadata_origin_physical_budget", nodes: physicalPlan });
+					const planEvidence = JSON.stringify({
+						probe: "metadata_origin_physical_budget",
+						nodes: physicalPlan,
+					});
 					console.info(planEvidence);
 					expect(candidateLimits, planEvidence).toHaveLength(1);
 					for (const limit of candidateLimits) {
 						expect(Number(limit["Actual Rows"]), planEvidence).toBe(257);
-						expect(planNodes(limit).some(node => ["Sort", "Incremental Sort"].includes(String(node["Node Type"]))), planEvidence).toBe(false);
+						expect(
+							planNodes(limit).some((node) =>
+								["Sort", "Incremental Sort"].includes(
+									String(node["Node Type"]),
+								),
+							),
+							planEvidence,
+						).toBe(false);
 					}
 					const ledgerNodes = planNodes(plan).filter(
 						(node) => node["Relation Name"] === "poly_copy_trade_fills",

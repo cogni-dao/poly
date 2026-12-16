@@ -80,6 +80,8 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		const { db, rows } = captureDb();
 		const ledger = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: silentLogger(),
 			resolveExecutionMode: async (billingAccountId) =>
 				billingAccountId === PAPER_ACCOUNT ? "paper" : "live",
@@ -99,6 +101,8 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		const { db, rows } = captureDb();
 		const ledger = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: silentLogger(),
 			resolveExecutionMode: async () => {
 				throw new Error("no_connection");
@@ -266,6 +270,38 @@ describe("order ledger pool isolation (story.5041)", () => {
 			"trading:update_returning",
 			"trading:transaction",
 		]);
+		expect(hits.some((hit) => hit.startsWith("service:"))).toBe(false);
+	});
+
+	it("fails closed when hotDb fails without falling back to db", async () => {
+		const hits: string[] = [];
+		const failingHot = {
+			update: () => ({
+				set: () => ({
+					where: () => ({
+						returning: async () => {
+							hits.push("trading:update_fail");
+							throw new Error("trading_pool_unavailable");
+						},
+					}),
+				}),
+			}),
+		} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		const ledger = createOrderLedger({
+			db: recordingPool("service", hits),
+			hotDb: failingHot,
+			readDb: recordingPool("service_read", hits),
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+
+		await expect(
+			ledger.markCanceled({
+				client_order_id: "coid-1",
+				reason: "quote_replaced",
+			}),
+		).rejects.toThrow("trading_pool_unavailable");
+		expect(hits).toEqual(["trading:update_fail"]);
 		expect(hits.some((hit) => hit.startsWith("service:"))).toBe(false);
 	});
 });

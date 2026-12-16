@@ -2168,12 +2168,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function decisionRow(
 		decision: QuoteDecision,
 		nowMs: number,
+		placedOrderCount: number,
 	): NonNullable<DecisionBatchRow["decision"]> {
 		decisionSeq += 1;
 		return {
 			target_id: deps.targetId,
 			fill_id: `${deps.sessionId}:decision:${decisionSeq}`,
-			outcome: decision.orders.length > 0 ? "placed" : "skipped",
+			outcome: placedOrderCount > 0 ? "placed" : "skipped",
 			reason: decision.reason,
 			intent: {
 				market_id: deps.marketId,
@@ -2206,8 +2207,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		kind: "plan" | "frame" = "plan",
 	): Promise<void> {
+		// Frame ticks only cancel; they never place orders, so never stamp "placed".
+		const placedOrderCount = kind === "frame" ? 0 : decision.orders.length;
 		await writeDecisionRow({
-			decision: decisionRow(decision, nowMs),
+			decision: decisionRow(decision, nowMs, placedOrderCount),
 			input_snapshot: decision.inputSnapshot,
 		});
 		logDecision(decision, kind);

@@ -9,11 +9,11 @@ import {
 } from "@cogni/poly-market-provider";
 import { describe, expect, it, vi } from "vitest";
 import { buildMirrorTargetConfig } from "@/bootstrap/jobs/copy-trade-mirror.job";
-import { runMirrorTick } from "@/features/algorithms/copy-trade/runtime";
 import type {
 	TargetConditionPositionView,
 	TargetPositionRead,
 } from "@/features/algorithms/copy-trade";
+import { runMirrorTick } from "@/features/algorithms/copy-trade/runtime";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import type {
 	OpenOrderRow,
@@ -109,6 +109,8 @@ function ledgerHarness(openOrders: OpenOrderRow[] = []) {
 				}),
 			}),
 		} as unknown as Parameters<typeof createOrderLedger>[0]["db"],
+		readDb: {} as Parameters<typeof createOrderLedger>[0]["readDb"],
+		hotDb: {} as Parameters<typeof createOrderLedger>[0]["hotDb"],
 		logger: recordingLogger([]) as unknown as Parameters<
 			typeof createOrderLedger
 		>[0]["logger"],
@@ -133,12 +135,16 @@ function ledgerHarness(openOrders: OpenOrderRow[] = []) {
 		insertPending,
 		claimPending: async () => ({ inserted: true, mode: "paper" }),
 		readOperation: async () => null,
-    markReceipt: async () => {},
+		markReceipt: async () => {},
 		hasOpenForMarket: async () => false,
-		findOpenForMarket: async (args) => openOrders.filter((row) =>
-      row.target_id === args.target_id && row.market_id === args.market_id &&
-      (!("token_id" in args) || row.token_id === args.token_id)),
-    findOpenForMarketSafetyCancellation: async () => openOrders,
+		findOpenForMarket: async (args) =>
+			openOrders.filter(
+				(row) =>
+					row.target_id === args.target_id &&
+					row.market_id === args.market_id &&
+					(!("token_id" in args) || row.token_id === args.token_id),
+			),
+		findOpenForMarketSafetyCancellation: async () => openOrders,
 		marketExposure: async () => [],
 		algorithmExposureSince: async () => [],
 		recordDecision: async (decision) => {
@@ -544,7 +550,7 @@ describe("position_gap legacy fill-pipeline boundary", () => {
 			side: "SELL",
 		};
 		const openOrder: OpenOrderRow = {
-        token_id: "101",
+			token_id: "101",
 			client_order_id: `0x${"1".repeat(64)}`,
 			order_id: "shared-resting-order",
 			status: "open",
@@ -929,7 +935,7 @@ describe("position_gap legacy fill-pipeline boundary", () => {
 				},
 			});
 			const openOrder: OpenOrderRow = {
-        token_id: "101",
+				token_id: "101",
 				client_order_id: `0x${"1".repeat(64)}`,
 				order_id: "resting-order-1",
 				status: "open",
@@ -1081,7 +1087,7 @@ describe("accepted execution survives secondary failures (bug.5042)", () => {
 				order_id: "known-order",
 				status: "partial",
 				filled_size_usdc: 1,
-        realized_fill_source: "paper_order_receipt",
+				realized_fill_source: "paper_order_receipt",
 			}),
 		);
 		expect(h.markError).not.toHaveBeenCalled();
@@ -1130,13 +1136,20 @@ describe("accepted execution survives secondary failures (bug.5042)", () => {
 	it("risk SELECT failure forbids PLACE even after snapshot fallback returns empty facts", async () => {
 		const h = ledgerHarness();
 		const riskSelect = vi.fn(() => {
-					throw new Error("risk SELECT unavailable");
+			throw new Error("risk SELECT unavailable");
 		});
-    const risk = createOrderLedger({
-      db: { select: riskSelect } as unknown as Parameters<typeof createOrderLedger>[0]["db"],
-      logger: recordingLogger([]) as unknown as Parameters<typeof createOrderLedger>[0]["logger"],
-      resolveExecutionMode: async () => "paper",
-    });
+		const riskDb = { select: riskSelect } as unknown as Parameters<
+			typeof createOrderLedger
+		>[0]["db"];
+		const risk = createOrderLedger({
+			db: riskDb,
+			readDb: riskDb,
+			hotDb: riskDb,
+			logger: recordingLogger([]) as unknown as Parameters<
+				typeof createOrderLedger
+			>[0]["logger"],
+			resolveExecutionMode: async () => "paper",
+		});
 		h.tenant.cumulativeIntentForMarketToken = (market, token) =>
 			risk.cumulativeIntentForMarketToken("billing-1", market, token);
 		const deps = commonDeps(
@@ -1146,7 +1159,7 @@ describe("accepted execution survives secondary failures (bug.5042)", () => {
 			minBetTarget,
 		);
 		await runMirrorTick(deps);
-    expect(riskSelect).toHaveBeenCalledOnce();
+		expect(riskSelect).toHaveBeenCalledOnce();
 		expect(deps.placeIntent).not.toHaveBeenCalled();
 		expect(h.insertPending).not.toHaveBeenCalled();
 		expect(h.decisions).toContainEqual(
@@ -1158,72 +1171,164 @@ describe("accepted execution survives secondary failures (bug.5042)", () => {
 	});
 });
 
-
 describe("exact-token resting order isolation (bug.5054)", () => {
-  it.each([" 101", "101 ", "0101", "abc", "101\n"])("malformed BUY and SELL asset %j never cancel or place", async (asset) => {
-    for (const side of ["BUY", "SELL"] as const) {
-      const h = ledgerHarness([resting("101")]); const logs: Record<string, unknown>[] = [];
-      const fill: Fill = { ...buyFill, side, attributes: { ...buyFill.attributes, asset } };
-      const cancelOrder = vi.fn(), placeIntent = vi.fn();
-      await runMirrorTick({ ...commonDeps(fill, h.ledger, recordingLogger(logs), minBetTarget), cancelOrder, placeIntent });
-      expect(cancelOrder).not.toHaveBeenCalled(); expect(placeIntent).not.toHaveBeenCalled();
-      expect(h.decisions.some(d => d.outcome === "error" && d.reason === "execution_failed")).toBe(true);
-      expect(logs.some(e => e.detail === "invalid_token_identity")).toBe(true);
-    }
-  });
-  function resting(token: string, price = 0.5): OpenOrderRow {
-    return {
-      client_order_id: token === "101" ? "cid-A" : "cid-B",
-      order_id: token === "101" ? "order-A" : "order-B",
-      status: "open", billing_account_id: "billing-1",
-      target_id: minBetTarget.target_id, market_id: buyFill.market_id,
-      token_id: token, created_at: new Date(buyFill.observed_at),
-      mode: "paper", limit_price: price,
-    };
-  }
-  it.each([0.5, 0.1])("BUY B leaves A untouched at resting price %s", async (price) => {
-    const h = ledgerHarness([resting("101", price)]);
-    const fill = { ...buyFill, price: 0.5, attributes: { ...buyFill.attributes, asset: "202" } };
-    const deps = commonDeps(fill, h.ledger, recordingLogger([]), minBetTarget);
-    const canceled: string[] = [];
-    const placed: string[] = [];
-    await runMirrorTick({ ...deps,
-      getTargetConditionPosition: async () => fallbackRead({ condition_id: "condition", tokens: [
-        { token_id: "202", size_shares: 100, cost_usdc: 50, current_value_usdc: 50 },
-      ] }),
-      cancelOrder: async (id) => { canceled.push(id); },
-      placeIntent: async (intent) => {
-        placed.push(String(intent.attributes?.token_id));
-        return { order_id: "new-B", client_order_id: intent.client_order_id,
-          status: "open", filled_size_usdc: 0, submitted_at: fill.observed_at };
-      },
-    });
-    expect(canceled).toEqual([]);
-    expect(placed).toEqual(["202"]);
-    expect(h.decisions.some((d) => d.reason === "already_resting")).toBe(false);
-  });
-  it.each(["101", "202"])("SELL %s cancels only its own rest", async (token) => {
-    const h = ledgerHarness([resting("101"), resting("202")]);
-    const fill: Fill = { ...buyFill, side: "SELL", attributes: { ...buyFill.attributes, asset: token } };
-    const deps = commonDeps(fill, h.ledger, recordingLogger([]), minBetTarget);
-    const canceled: string[] = [];
-    await runMirrorTick({ ...deps, cancelOrder: async (id) => { canceled.push(id); } });
-    expect(canceled).toEqual([token === "101" ? "order-A" : "order-B"]);
-  });
-  it.each([
-    [0.5, "open", "order-A", false],
-    [0.46, "open", "order-A", true],
-    [0.5, "pending", null, false],
-    [null, "open", "order-A", false],
-  ] as const)("same-token price=%s status=%s keeps existing stale policy", async (price, status, orderId, stale) => {
-    const row = { ...resting("101"), limit_price: price, status, order_id: orderId };
-    const h = ledgerHarness([row]);
-    const deps = commonDeps({ ...buyFill, price: 0.5 }, h.ledger, recordingLogger([]), minBetTarget);
-    const canceled: string[] = [];
-    await runMirrorTick({ ...deps, cancelOrder: async (id) => { canceled.push(id); } });
-    expect(canceled).toEqual(stale ? ["order-A"] : []);
-    if (!stale) expect(h.decisions.some((d) => d.reason === "already_resting")).toBe(true);
-  });
+	it.each([" 101", "101 ", "0101", "abc", "101\n"])(
+		"malformed BUY and SELL asset %j never cancel or place",
+		async (asset) => {
+			for (const side of ["BUY", "SELL"] as const) {
+				const h = ledgerHarness([resting("101")]);
+				const logs: Record<string, unknown>[] = [];
+				const fill: Fill = {
+					...buyFill,
+					side,
+					attributes: { ...buyFill.attributes, asset },
+				};
+				const cancelOrder = vi.fn(),
+					placeIntent = vi.fn();
+				await runMirrorTick({
+					...commonDeps(fill, h.ledger, recordingLogger(logs), minBetTarget),
+					cancelOrder,
+					placeIntent,
+				});
+				expect(cancelOrder).not.toHaveBeenCalled();
+				expect(placeIntent).not.toHaveBeenCalled();
+				expect(
+					h.decisions.some(
+						(d) => d.outcome === "error" && d.reason === "execution_failed",
+					),
+				).toBe(true);
+				expect(logs.some((e) => e.detail === "invalid_token_identity")).toBe(
+					true,
+				);
+			}
+		},
+	);
+	function resting(token: string, price = 0.5): OpenOrderRow {
+		return {
+			client_order_id: token === "101" ? "cid-A" : "cid-B",
+			order_id: token === "101" ? "order-A" : "order-B",
+			status: "open",
+			billing_account_id: "billing-1",
+			target_id: minBetTarget.target_id,
+			market_id: buyFill.market_id,
+			token_id: token,
+			created_at: new Date(buyFill.observed_at),
+			mode: "paper",
+			limit_price: price,
+		};
+	}
+	it.each([0.5, 0.1])(
+		"BUY B leaves A untouched at resting price %s",
+		async (price) => {
+			const h = ledgerHarness([resting("101", price)]);
+			const fill = {
+				...buyFill,
+				price: 0.5,
+				attributes: { ...buyFill.attributes, asset: "202" },
+			};
+			const deps = commonDeps(
+				fill,
+				h.ledger,
+				recordingLogger([]),
+				minBetTarget,
+			);
+			const canceled: string[] = [];
+			const placed: string[] = [];
+			await runMirrorTick({
+				...deps,
+				getTargetConditionPosition: async () =>
+					fallbackRead({
+						condition_id: "condition",
+						tokens: [
+							{
+								token_id: "202",
+								size_shares: 100,
+								cost_usdc: 50,
+								current_value_usdc: 50,
+							},
+						],
+					}),
+				cancelOrder: async (id) => {
+					canceled.push(id);
+				},
+				placeIntent: async (intent) => {
+					placed.push(String(intent.attributes?.token_id));
+					return {
+						order_id: "new-B",
+						client_order_id: intent.client_order_id,
+						status: "open",
+						filled_size_usdc: 0,
+						submitted_at: fill.observed_at,
+					};
+				},
+			});
+			expect(canceled).toEqual([]);
+			expect(placed).toEqual(["202"]);
+			expect(h.decisions.some((d) => d.reason === "already_resting")).toBe(
+				false,
+			);
+		},
+	);
+	it.each(["101", "202"])(
+		"SELL %s cancels only its own rest",
+		async (token) => {
+			const h = ledgerHarness([resting("101"), resting("202")]);
+			const fill: Fill = {
+				...buyFill,
+				side: "SELL",
+				attributes: { ...buyFill.attributes, asset: token },
+			};
+			const deps = commonDeps(
+				fill,
+				h.ledger,
+				recordingLogger([]),
+				minBetTarget,
+			);
+			const canceled: string[] = [];
+			await runMirrorTick({
+				...deps,
+				cancelOrder: async (id) => {
+					canceled.push(id);
+				},
+			});
+			expect(canceled).toEqual([token === "101" ? "order-A" : "order-B"]);
+		},
+	);
+	it.each([
+		[0.5, "open", "order-A", false],
+		[0.46, "open", "order-A", true],
+		[0.5, "pending", null, false],
+		[null, "open", "order-A", false],
+	] as const)(
+		"same-token price=%s status=%s keeps existing stale policy",
+		async (price, status, orderId, stale) => {
+			const row = {
+				...resting("101"),
+				limit_price: price,
+				status,
+				order_id: orderId,
+			};
+			const h = ledgerHarness([row]);
+			const deps = commonDeps(
+				{ ...buyFill, price: 0.5 },
+				h.ledger,
+				recordingLogger([]),
+				minBetTarget,
+			);
+			const canceled: string[] = [];
+			await runMirrorTick({
+				...deps,
+				cancelOrder: async (id) => {
+					canceled.push(id);
+				},
+			});
+			expect(canceled).toEqual(stale ? ["order-A"] : []);
+			if (!stale)
+				expect(h.decisions.some((d) => d.reason === "already_resting")).toBe(
+					true,
+				);
+		},
+	);
 });
 
 describe("maker-only-placement through the real pipeline (task.1791071040)", () => {
@@ -1298,7 +1403,8 @@ describe("maker-only-placement through the real pipeline (task.1791071040)", () 
 
 		expect(placeIntent).toHaveBeenCalledOnce();
 		const refusal = logs.find(
-			(l) => l.event === "poly.mirror.decision" && l.errorCode === "taker_refused",
+			(l) =>
+				l.event === "poly.mirror.decision" && l.errorCode === "taker_refused",
 		);
 		expect(refusal).toMatchObject({ level: "info" });
 		expect(

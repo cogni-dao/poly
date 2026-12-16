@@ -1034,6 +1034,12 @@ describe("quote session", () => {
 				queue_ms: 0,
 				correlation_id: "session-1:frame:1",
 			});
+			// Cancel-only frame ticks never place; even when frameCancels returns
+			// desired replacement orders, the decision row must stamp "skipped".
+			const frameBatch = h.batchRows.find(
+				(row) => row.decision?.lineage?.correlation_id === "session-1:frame:1",
+			);
+			expect(frameBatch?.decision?.outcome).toBe("skipped");
 		});
 
 		it("a blocked frame withdraws every owned order in the wake (`blocked`) and records its row", async () => {
@@ -2438,6 +2444,8 @@ describe("quote session", () => {
 			};
 			const realLedger = createOrderLedger({
 				db: fakeDb as never,
+				readDb: fakeDb as never,
+				hotDb: fakeDb as never,
 				logger: {
 					info() {},
 					warn() {},
