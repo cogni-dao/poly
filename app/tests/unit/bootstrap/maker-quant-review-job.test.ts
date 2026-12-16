@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
 import { GrantRevokedError } from "@cogni/scheduler-core";
 import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
@@ -492,7 +493,9 @@ describe("runMakerQuantReviewWithDeps", () => {
 								buildSha: BUILD_SHA,
 								status: "ENABLED",
 								observedAt: new Date(nowMs).toISOString(),
-								freshUntil: new Date(nowMs + 10_000).toISOString(),
+								freshUntil: new Date(
+									nowMs + MAKER_OBSERVATION_TTL_MS,
+								).toISOString(),
 								availabilityReason: null,
 							},
 						},
@@ -668,7 +671,9 @@ describe("runMakerQuantReviewWithDeps", () => {
 									buildSha: BUILD_SHA,
 									status: "ENABLED",
 									observedAt: new Date(nowMs).toISOString(),
-									freshUntil: new Date(nowMs + 10_000).toISOString(),
+									freshUntil: new Date(
+										nowMs + MAKER_OBSERVATION_TTL_MS,
+									).toISOString(),
 									availabilityReason: null,
 								},
 							},
@@ -814,7 +819,9 @@ describe("runMakerQuantReviewWithDeps", () => {
 									buildSha: BUILD_SHA,
 									status: "ENABLED",
 									observedAt: new Date(nowMs).toISOString(),
-									freshUntil: new Date(nowMs + 10_000).toISOString(),
+									freshUntil: new Date(
+										nowMs + MAKER_OBSERVATION_TTL_MS,
+									).toISOString(),
 									availabilityReason: null,
 								},
 							},

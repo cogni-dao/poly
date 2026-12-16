@@ -67,8 +67,7 @@ import {
   type WalletPosition,
 } from "@/features/wallet-analysis";
 import {
-  accountAlgorithmsQueryKey,
-  fetchAccountAlgorithms,
+  accountAlgorithmsQueryOptions,
 } from "../_api/fetchAccountAlgorithms";
 import {
   postClosePosition,
@@ -169,10 +168,8 @@ export function ExecutionActivityCard({
 
   const dashboard = useWalletDashboard();
   const algorithmsInventory = useQuery({
-    queryKey: accountAlgorithmsQueryKey(principalId ?? "anonymous"),
-    queryFn: fetchAccountAlgorithms,
+    ...accountAlgorithmsQueryOptions(principalId ?? "anonymous"),
     enabled: Boolean(principalId),
-    staleTime: 2_500,
   });
   const algorithmList = Array.isArray(algorithmsInventory.data?.algorithms)
     ? algorithmsInventory.data.algorithms

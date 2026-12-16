@@ -15,6 +15,7 @@
 "use client";
 
 import {
+	MAKER_OBSERVATION_TTL_MS,
 	MARKET_MAKER_ALGORITHM_ID,
 	type MarketMakerControlPolicy,
 	MarketMakerControlPolicySchema,
@@ -41,8 +42,9 @@ import {
 	type AccountAlgorithm,
 	AlgorithmControlError,
 	accountAlgorithmsQueryKey,
+	accountAlgorithmsQueryOptions,
 	applyAlgorithmAction,
-	fetchAccountAlgorithms,
+	getAlgorithmsClockOffsetMs,
 } from "../_api/fetchAccountAlgorithms";
 import {
 	fetchWalletGrants,
@@ -116,7 +118,7 @@ function shortAvailabilityReason(
 		case "future_timestamp":
 			return "Obs clock ahead";
 		case "stale":
-			return "Stale obs (>10s)";
+			return `Stale obs (>${Math.round(MAKER_OBSERVATION_TTL_MS / 1_000)}s)`;
 		case "unconfirmed":
 			return "Leader unconfirmed";
 	}
@@ -140,7 +142,7 @@ export function deriveAlgorithmState(
 	const freshUntilMs = obs?.freshUntil
 		? Date.parse(obs.freshUntil)
 		: Number.NaN;
-	const clientStale = Number.isFinite(freshUntilMs) && freshUntilMs < nowMs;
+	const clientStale = Number.isFinite(freshUntilMs) && freshUntilMs <= nowMs;
 	const confirmedStopped =
 		item.stopStatus === "confirmed" &&
 		obs?.status === "STOPPED" &&
@@ -260,27 +262,32 @@ export function AlgorithmControlsPanel({
 		null,
 	);
 	const [nowMs, setNowMs] = useState<number | null>(null);
+	const [mountClientMs, setMountClientMs] = useState<number | null>(null);
 
 	useEffect(() => {
-		setNowMs(Date.now());
+		const mountedAt = Date.now();
+		setMountClientMs(mountedAt);
+		setNowMs(mountedAt);
 	}, []);
 
 	const inventory = useQuery({
-		queryKey: accountAlgorithmsQueryKey(principalId),
-		queryFn: fetchAccountAlgorithms,
-		staleTime: 2_500,
+		...accountAlgorithmsQueryOptions(principalId),
 		refetchInterval: (query) => {
-			const maker = query.state.data?.algorithms.find(
+			const data = query.state.data;
+			const maker = data?.algorithms.find(
 				(item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID,
 			);
-			const derived = deriveAlgorithmState(maker, Date.now());
+			const now = Date.now();
+			const serverNowMs =
+				now + getAlgorithmsClockOffsetMs(data, mountClientMs ?? now);
+			const derived = deriveAlgorithmState(maker, serverNowMs);
 			const pollingWindow =
-				transitionUntilMs !== null && Date.now() < transitionUntilMs;
+				transitionUntilMs !== null && now < transitionUntilMs;
 			if (derived.transitioning || pollingWindow) return 2_000;
-			// Poll at 3s (< half of the 10s backend freshUntil TTL) so 5s runtime
-			// heartbeats + DB/network jitter never blink ENABLED -> UNCONFIRMED.
+			// Poll every 5s (6x inside the 30s backend freshUntil TTL) so runtime
+			// heartbeats and normal network/DB jitter never blink ENABLED -> UNCONFIRMED.
 			return maker?.desiredEnabled && maker.observation?.freshUntil
-				? 3_000
+				? 5_000
 				: 30_000;
 		},
 	});
@@ -311,16 +318,20 @@ export function AlgorithmControlsPanel({
 	const freshUntilMs = maker?.observation?.freshUntil
 		? Date.parse(maker.observation.freshUntil)
 		: Number.NaN;
-	const isFetchingInventory = inventory.isFetching;
+	const inventoryData = inventory.data;
 	useEffect(() => {
-		if (isFetchingInventory) return;
-		setNowMs(Date.now());
+		const now = Date.now();
+		setNowMs(now);
 		if (!Number.isFinite(freshUntilMs)) return;
-		const remaining = freshUntilMs - Date.now();
+		const offsetMs = getAlgorithmsClockOffsetMs(
+			inventoryData,
+			mountClientMs ?? now,
+		);
+		const remaining = freshUntilMs - (now + offsetMs);
 		if (remaining <= 0) return;
 		const timer = setTimeout(() => setNowMs(Date.now()), remaining + 250);
 		return () => clearTimeout(timer);
-	}, [freshUntilMs, isFetchingInventory]);
+	}, [freshUntilMs, inventoryData, mountClientMs]);
 
 	const mutation = useMutation({
 		mutationFn: applyAlgorithmAction,
@@ -341,10 +352,13 @@ export function AlgorithmControlsPanel({
 		},
 	});
 
-	const makerState = deriveAlgorithmState(
-		maker,
-		nowMs ?? Number.NEGATIVE_INFINITY,
-	);
+	const clockOffsetMs =
+		nowMs === null
+			? 0
+			: getAlgorithmsClockOffsetMs(inventory.data, mountClientMs ?? nowMs);
+	const effectiveNowMs =
+		nowMs === null ? Number.NEGATIVE_INFINITY : nowMs + clockOffsetMs;
+	const makerState = deriveAlgorithmState(maker, effectiveNowMs);
 	const grant = grantsQuery.data?.connected ? grantsQuery.data.grant : null;
 
 	return (
@@ -470,10 +484,7 @@ export function AlgorithmControlsPanel({
 								/>
 
 								{otherIndependent.map((item) => {
-									const otherState = deriveAlgorithmState(
-										item,
-										nowMs ?? Number.NEGATIVE_INFINITY,
-									);
+									const otherState = deriveAlgorithmState(item, effectiveNowMs);
 									return (
 										<div
 											key={item.assignmentId}

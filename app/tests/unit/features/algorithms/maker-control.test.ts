@@ -1,4 +1,5 @@
 import net from "node:net";
+import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
@@ -1993,7 +1994,7 @@ describe("maker observation availability", () => {
 			const observedAt = new Date(
 				now +
 					(reason === "stale"
-						? -11_000
+						? -(MAKER_OBSERVATION_TTL_MS + 1_000)
 						: reason === "future_timestamp"
 							? 60_000
 							: -1_000),
@@ -2046,14 +2047,16 @@ describe("maker observation availability", () => {
 				freshUntil:
 					stopStatus === "STOPPED" && reason === null
 						? null
-						: new Date(observedAt.getTime() + 10_000).toISOString(),
+						: new Date(
+								observedAt.getTime() + MAKER_OBSERVATION_TTL_MS,
+							).toISOString(),
 				availabilityReason: reason,
 				slate: null,
 			});
 		},
 	);
 
-	it("keeps confirmed STOPPED valid indefinitely past 10s without freshUntil expiry (bug.5147)", async () => {
+	it("keeps confirmed STOPPED valid indefinitely past TTL without freshUntil expiry (bug.5147)", async () => {
 		const { algorithmInventoryHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
@@ -2162,8 +2165,18 @@ describe("maker observation availability", () => {
 		);
 		expect(revMismatch.algorithms[0]?.observation?.slate).toBeNull();
 
+		const twentyFiveSecondsOld = await runWithRow({
+			observed_at: new Date(Date.now() - 25_000),
+		});
+		expect(
+			twentyFiveSecondsOld.algorithms[0]?.observation?.availabilityReason,
+		).toBeNull();
+		expect(twentyFiveSecondsOld.algorithms[0]?.observation?.slate).toEqual(
+			validSlate,
+		);
+
 		const stale = await runWithRow({
-			observed_at: new Date(Date.now() - 12_000),
+			observed_at: new Date(Date.now() - (MAKER_OBSERVATION_TTL_MS + 2_000)),
 		});
 		expect(stale.algorithms[0]?.observation?.availabilityReason).toBe("stale");
 		expect(stale.algorithms[0]?.observation?.slate).toEqual(validSlate);
