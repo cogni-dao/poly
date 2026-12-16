@@ -24,6 +24,7 @@ import { describe, expect, it } from "vitest";
 import {
 	MAKER_ALGORITHM_ID,
 	MAKER_CONDITION_STATS_MAX_CONDITIONS,
+	MAKER_DECISIONS_TAPE_SCAN_LIMIT,
 	normalizeMakerConditionIds,
 	readMakerConditionStats,
 	readMakerSlateConditionIds,
@@ -232,13 +233,25 @@ describe("maker-condition-stats-read", () => {
 			createHash("md5").update(CID_A).digest("hex"),
 		);
 
-		expect(queryB?.sql).toContain("unnest");
-		expect(queryB?.sql).toContain("LATERAL");
+		expect(queryB?.sql).not.toContain("LATERAL");
+		expect(queryB?.sql).not.toContain("unnest");
+		expect(queryB?.sql).toContain("recent_maker_decisions AS MATERIALIZED");
+		expect(queryB?.sql).toContain("d.algorithm_id IS NOT NULL");
+		expect(queryB?.sql).toContain("DISTINCT ON (condition_id)");
 		expect(queryB?.sql).toContain("prediction-market:polymarket:");
-		expect(queryB?.sql).toContain("ORDER BY d.decided_at DESC, d.id DESC");
+		expect(queryB?.sql).toContain(
+			"ORDER BY d.decided_at DESC NULLS FIRST, d.id DESC NULLS FIRST",
+		);
+		expect(queryB?.sql).toContain(
+			"ORDER BY condition_id ASC, decided_at DESC NULLS FIRST, id DESC NULLS FIRST",
+		);
 		expect(queryB?.sql).toContain(
 			"left(COALESCE(d.intent->'plan'->>'detail', d.intent->>'detail'), 240)",
 		);
+		expect(queryB?.params).toContain(ACCOUNT_ID);
+		expect(queryB?.params).toContain("live");
+		expect(queryB?.params).toContain(MAKER_ALGORITHM_ID);
+		expect(queryB?.params).toContain(MAKER_DECISIONS_TAPE_SCAN_LIMIT);
 		expect(queryB?.sql).not.toContain("run_facts");
 		expect(queryB?.sql).not.toContain("book_quality");
 		expect(queryB?.sql).not.toMatch(/SELECT[\s\S]*\bd\.intent\b(?![->])/);
@@ -366,7 +379,7 @@ describe("maker-ledger-snapshot-read condition_stats reuse", () => {
 						},
 					];
 				}
-				if (sql.includes("CROSS JOIN LATERAL")) {
+				if (sql.includes("recent_maker_decisions AS MATERIALIZED")) {
 					return [
 						{
 							condition_id: CID_A,
@@ -817,7 +830,7 @@ describe("tenant-wallet-dashboard-service makerStats savepoint", () => {
 					];
 				}
 				if (
-					sql.includes("CROSS JOIN LATERAL") &&
+					sql.includes("recent_maker_decisions AS MATERIALIZED") &&
 					sql.includes("poly_copy_trade_decisions")
 				) {
 					return [

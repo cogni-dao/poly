@@ -304,7 +304,7 @@ const SLATE: PolyAlgorithmSlate = {
 describe("mergeMarketsWithSlate + MarketsTable", () => {
 	it("joins live positions with slate items without duplicates, threads score/topK, and orders properly", () => {
 		const merged = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all", {
-			maxTargetedMarkets: 3,
+			maxTargetedMarkets: 2,
 		});
 		expect(merged).toHaveLength(3);
 		expect(
@@ -329,7 +329,7 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		).toEqual(["Knicks vs Celtics"]);
 		expect(
 			mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "upcoming", {
-				maxTargetedMarkets: 3,
+				maxTargetedMarkets: 2,
 			}).map((r) => [r.eventTitle, r.slate?.isTargetedTopK]),
 		).toEqual([
 			["Arsenal vs Chelsea", true],
@@ -402,7 +402,7 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		]);
 		const rows = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all", {
 			makerStatsByCondition: statsMap,
-			maxTargetedMarkets: 3,
+			maxTargetedMarkets: 2,
 		});
 		const { rerender } = render(
 			<MarketsTable groups={rows} showCopyColumns={false} showSlateColumns />,
@@ -708,5 +708,203 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		expect(
 			screen.queryByText("Only line 1 waiting detail"),
 		).not.toBeInTheDocument();
+	});
+
+	it("targets prepared markets regardless of high global universe rank and fills open upcoming slots by lookahead position", () => {
+		const highRankPreparedSlate: PolyAlgorithmSlate = {
+			changedAt: "2026-12-15T10:00:00.000Z",
+			counts: { candidates: 1439, eligible: 148, prepared: 3, active: 0 },
+			items: [
+				{
+					conditionId: "cond-prep-51",
+					eventSlug: "prep-51",
+					title: "Prepared Global 51",
+					sport: "ATP",
+					marketType: "moneyline",
+					stage: "prepared",
+					startsAt: "2026-12-15T11:00:00.000Z",
+					rank: 51,
+					score: 0.15,
+					liquidityUsd: 3000,
+					spreadCents: 2,
+				},
+				{
+					conditionId: "cond-prep-46",
+					eventSlug: "prep-46",
+					title: "Prepared Global 46",
+					sport: "ATP",
+					marketType: "moneyline",
+					stage: "prepared",
+					startsAt: "2026-12-15T11:15:00.000Z",
+					rank: 46,
+					score: 0.54,
+					liquidityUsd: 3200,
+					spreadCents: 2,
+				},
+				{
+					conditionId: "cond-prep-70",
+					eventSlug: "prep-70",
+					title: "Prepared Global 70",
+					sport: "ITF",
+					marketType: "moneyline",
+					stage: "prepared",
+					startsAt: "2026-12-15T11:30:00.000Z",
+					rank: 70,
+					score: -3.48,
+					liquidityUsd: 2100,
+					spreadCents: 3,
+				},
+				{
+					conditionId: "cond-elig-16",
+					eventSlug: "elig-16",
+					title: "Eligible Global 16",
+					sport: "NBA",
+					marketType: "moneyline",
+					stage: "eligible",
+					startsAt: "2026-12-15T12:00:00.000Z",
+					rank: 16,
+					score: 2.31,
+					liquidityUsd: 5000,
+					spreadCents: 1.5,
+				},
+			],
+		};
+
+		const upcomingStopped = mergeMarketsWithSlate(
+			[],
+			highRankPreparedSlate,
+			"upcoming",
+			{ maxTargetedMarkets: 3 },
+		);
+		expect(
+			upcomingStopped.map((r) => [r.eventTitle, r.slate?.isTargetedTopK]),
+		).toEqual([
+			["Prepared Global 46", true],
+			["Prepared Global 51", true],
+			["Prepared Global 70", true],
+			["Eligible Global 16", false],
+		]);
+
+		// When only 1 market is prepared for 3 slots, the soonest 2 lookahead eligible items fill remaining Top-K slots.
+		const partialSlate: PolyAlgorithmSlate = {
+			changedAt: "2026-12-15T10:00:00.000Z",
+			counts: { candidates: 1439, eligible: 3, prepared: 1, active: 0 },
+			items: [
+				{
+					conditionId: "cond-prep-51",
+					eventSlug: "prep-51",
+					title: "Prepared Global 51",
+					sport: "ATP",
+					marketType: "moneyline",
+					stage: "prepared",
+					startsAt: "2026-12-15T11:00:00.000Z",
+					rank: 51,
+					score: 0.15,
+					liquidityUsd: 3000,
+					spreadCents: 2,
+				},
+				{
+					conditionId: "cond-elig-late-16",
+					eventSlug: "elig-late-16",
+					title: "Eligible Later Rank 16",
+					sport: "NBA",
+					marketType: "moneyline",
+					stage: "eligible",
+					startsAt: "2026-12-15T14:00:00.000Z",
+					rank: 16,
+					score: 2.31,
+					liquidityUsd: 5000,
+					spreadCents: 1.5,
+				},
+				{
+					conditionId: "cond-elig-soon-42",
+					eventSlug: "elig-soon-42",
+					title: "Eligible Soon Rank 42",
+					sport: "NHL",
+					marketType: "moneyline",
+					stage: "eligible",
+					startsAt: "2026-12-15T11:30:00.000Z",
+					rank: 42,
+					score: 1.1,
+					liquidityUsd: 4000,
+					spreadCents: 2,
+				},
+				{
+					conditionId: "cond-elig-soon-99",
+					eventSlug: "elig-soon-99",
+					title: "Eligible Soon Rank 99",
+					sport: "EPL",
+					marketType: "moneyline",
+					stage: "eligible",
+					startsAt: "2026-12-15T12:00:00.000Z",
+					rank: 99,
+					score: 0.8,
+					liquidityUsd: 3500,
+					spreadCents: 2,
+				},
+			],
+		};
+
+		const promotedUpcoming = mergeMarketsWithSlate(
+			[],
+			partialSlate,
+			"upcoming",
+			{ maxTargetedMarkets: 3 },
+		);
+		expect(
+			promotedUpcoming.map((r) => [r.eventTitle, r.slate?.isTargetedTopK]),
+		).toEqual([
+			["Eligible Soon Rank 42", true],
+			["Prepared Global 51", true],
+			["Eligible Soon Rank 99", true],
+			["Eligible Later Rank 16", false],
+		]);
+
+		// Handles null startsAt/rank/score ties and non-finite/non-positive maxTargetedMarkets cleanly without NaN.
+		const tiedNullSlate: PolyAlgorithmSlate = {
+			changedAt: "2026-12-15T10:00:00.000Z",
+			counts: { candidates: 2, eligible: 2, prepared: 0, active: 0 },
+			items: [
+				{
+					conditionId: "cond-tie-b",
+					eventSlug: "tie-b",
+					title: "Tied Null B",
+					sport: "NBA",
+					marketType: "moneyline",
+					stage: "eligible",
+					startsAt: null,
+					rank: null,
+					score: null,
+					liquidityUsd: 1000,
+					spreadCents: 2,
+				},
+				{
+					conditionId: "cond-tie-a",
+					eventSlug: "tie-a",
+					title: "Tied Null A",
+					sport: "NBA",
+					marketType: "moneyline",
+					stage: "eligible",
+					startsAt: null,
+					rank: null,
+					score: null,
+					liquidityUsd: 1000,
+					spreadCents: 2,
+				},
+			],
+		};
+		expect(
+			mergeMarketsWithSlate([], tiedNullSlate, "upcoming", {
+				maxTargetedMarkets: 1,
+			}).map((r) => [r.slate?.conditionId, r.slate?.isTargetedTopK]),
+		).toEqual([
+			["cond-tie-a", true],
+			["cond-tie-b", false],
+		]);
+		expect(
+			mergeMarketsWithSlate([], tiedNullSlate, "upcoming", {
+				maxTargetedMarkets: Number.NaN,
+			}).every((r) => r.slate?.isTargetedTopK === undefined),
+		).toBe(true);
 	});
 });

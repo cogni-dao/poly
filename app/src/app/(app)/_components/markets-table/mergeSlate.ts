@@ -18,7 +18,6 @@
 
 import type {
 	PolyAlgorithmSlate,
-	PolyAlgorithmSlateItem,
 	PolyAlgorithmSlateStage,
 	WalletExecutionMakerConditionStats,
 	WalletExecutionMarketGroup,
@@ -71,16 +70,74 @@ function parseStartsMs(startsAt: string | null | undefined): number {
 	return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
 }
 
-function resolveIsTargetedTopK(
-	item: PolyAlgorithmSlateItem,
+function buildTargetedConditionSet(
+	slate: PolyAlgorithmSlate | null | undefined,
+	liveGroups: readonly WalletExecutionMarketGroup[],
 	maxTargetedMarkets: number | null | undefined,
-): boolean | undefined {
-	if (maxTargetedMarkets == null || maxTargetedMarkets <= 0) {
-		return undefined;
+): ReadonlySet<string> | null {
+	if (
+		maxTargetedMarkets == null ||
+		!Number.isFinite(maxTargetedMarkets) ||
+		maxTargetedMarkets <= 0 ||
+		!slate
+	) {
+		return null;
 	}
-	if (item.stage === "quoting") return true;
-	if (item.rank !== null) return item.rank <= maxTargetedMarkets;
-	return item.stage === "prepared";
+	const targeted = new Set<string>();
+	const quotingConditions = new Set<string>();
+	let preparedCount = 0;
+
+	for (const item of slate.items) {
+		const cid = item.conditionId.toLowerCase();
+		if (item.stage === "quoting") {
+			targeted.add(cid);
+			quotingConditions.add(cid);
+		} else if (item.stage === "prepared") {
+			targeted.add(cid);
+			preparedCount += 1;
+		}
+	}
+
+	const matchedQuotingGroupCount = liveGroups.filter((group) =>
+		group.lines.some((line) =>
+			quotingConditions.has(line.conditionId.toLowerCase()),
+		),
+	).length;
+	const activeCount = Math.max(
+		slate.counts.active,
+		quotingConditions.size,
+		matchedQuotingGroupCount,
+	);
+	let remainingEligibleSlots = Math.max(
+		0,
+		maxTargetedMarkets - activeCount - preparedCount,
+	);
+
+	if (remainingEligibleSlots > 0) {
+		// Rank eligible upcoming markets by lookahead slate position
+		// (startsAt ASC, then slate rank/score), never global universe rank <= K.
+		const eligibleInLookaheadOrder = slate.items
+			.filter((item) => item.stage === "eligible")
+			.sort((a, b) => {
+				const aStart = parseStartsMs(a.startsAt);
+				const bStart = parseStartsMs(b.startsAt);
+				if (aStart !== bStart) return aStart < bStart ? -1 : 1;
+				const aRank = a.rank ?? Number.MAX_SAFE_INTEGER;
+				const bRank = b.rank ?? Number.MAX_SAFE_INTEGER;
+				if (aRank !== bRank) return aRank - bRank;
+				const aScore = a.score ?? Number.NEGATIVE_INFINITY;
+				const bScore = b.score ?? Number.NEGATIVE_INFINITY;
+				if (aScore !== bScore) return bScore - aScore;
+				return a.conditionId.localeCompare(b.conditionId);
+			});
+		for (const item of eligibleInLookaheadOrder) {
+			if (remainingEligibleSlots <= 0) break;
+			targeted.add(item.conditionId.toLowerCase());
+			remainingEligibleSlots -= 1;
+		}
+	}
+
+	return targeted;
 }
 
 function lookupMakerStats(
@@ -264,7 +321,11 @@ export function mergeMarketsWithSlate(
 	const liveGroups = groups.filter((group) => group.status === "live");
 	const slateItems = slate?.items ?? [];
 	const makerStatsByCondition = options?.makerStatsByCondition;
-	const maxTargetedMarkets = options?.maxTargetedMarkets;
+	const targetedConditions = buildTargetedConditionSet(
+		slate,
+		liveGroups,
+		options?.maxTargetedMarkets,
+	);
 
 	const byConditionId = new Map<string, (typeof slateItems)[number]>();
 	const byEventSlug = new Map<string, (typeof slateItems)[number]>();
@@ -304,7 +365,9 @@ export function mergeMarketsWithSlate(
 					spreadCents: matched.spreadCents,
 					liquidityUsd: matched.liquidityUsd,
 					conditionId: matched.conditionId,
-					isTargetedTopK: resolveIsTargetedTopK(matched, maxTargetedMarkets),
+					isTargetedTopK: targetedConditions
+						? targetedConditions.has(matched.conditionId.toLowerCase())
+						: undefined,
 				},
 			};
 		}
@@ -356,7 +419,9 @@ export function mergeMarketsWithSlate(
 				spreadCents: item.spreadCents,
 				liquidityUsd: item.liquidityUsd,
 				conditionId: item.conditionId,
-				isTargetedTopK: resolveIsTargetedTopK(item, maxTargetedMarkets),
+				isTargetedTopK: targetedConditions
+					? targetedConditions.has(item.conditionId.toLowerCase())
+					: undefined,
 			},
 		});
 	}

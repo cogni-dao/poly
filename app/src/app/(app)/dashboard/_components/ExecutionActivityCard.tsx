@@ -421,6 +421,17 @@ function MarketGroupsPanel({
   );
   const benchCount = upcomingRows.length - topKUpcomingRows.length;
   const displayedUpcomingRows = showBench ? upcomingRows : topKUpcomingRows;
+  const activeQuotingCount = activeRows.filter(
+    (row) => row.slate?.stage === "quoting"
+  ).length;
+  const activeSlotsCount = Math.max(
+    slate?.counts.active ?? 0,
+    activeQuotingCount
+  );
+  const allTargetedSlotsActive =
+    maxTargetedMarkets !== null &&
+    maxTargetedMarkets > 0 &&
+    activeSlotsCount >= maxTargetedMarkets;
   const displayedRows =
     statusFilter === "active"
       ? activeRows
@@ -521,7 +532,9 @@ function MarketGroupsPanel({
               />
             )}
           </>
-        ) : exposureUnavailable && displayedRows.length === 0 && benchCount === 0 ? (
+        ) : exposureUnavailable &&
+          displayedRows.length === 0 &&
+          (statusFilter !== "upcoming" || benchCount === 0) ? (
           <p
             className="py-6 text-center text-muted-foreground text-sm"
             role="status"
@@ -541,8 +554,10 @@ function MarketGroupsPanel({
               showCopyColumns={false}
               showSlateColumns
               emptyMessage={
-                statusFilter === "upcoming" && benchCount > 0 && !showBench
-                  ? "All targeted slots are active."
+                statusFilter === "upcoming"
+                  ? benchCount > 0 && !showBench && allTargetedSlotsActive
+                    ? "All targeted slots are active."
+                    : "No upcoming markets in window."
                   : undefined
               }
             />

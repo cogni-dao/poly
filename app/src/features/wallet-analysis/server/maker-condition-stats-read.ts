@@ -13,8 +13,11 @@
  *     `billing_account_id`, `mode`, and `algorithm_id = 'poly.market-maker.two-sided'`.
  *   - BOUNDED_SQL: input `conditionIds` are normalized, deduped, and capped at
  *     224; `readMakerSlateConditionIds` caps slate extraction at 24. Executes
- *     at most 2 set-based queries (fills + resting open orders CTE; lateral
- *     latest decision). Zero N+1, zero wholesale `intent` TOAST reads.
+ *     at most 2 set-based queries (fills + resting open orders CTE; bounded
+ *     index-backed recent-tape CTE over
+ *     `poly_copy_trade_decisions_account_algorithm_tape_idx`). Zero N+1, zero
+ *     `CROSS JOIN LATERAL` over arbitrary copy-trade conditions, and zero
+ *     wholesale `intent` TOAST reads.
  *   - SHARED_LEDGER_PREDICATES: reuses `restingOrder`,
  *     `activeRestingPositionLifecycle`, and `pendingCutoffSql` from
  *     `@/shared/db/order-ledger-predicates`.
@@ -44,6 +47,7 @@ import {
 export const MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
 export const MAKER_CONDITION_STATS_MAX_CONDITIONS = 224 as const;
 export const MAKER_SLATE_MAX_CONDITIONS = 24 as const;
+export const MAKER_DECISIONS_TAPE_SCAN_LIMIT = 5000 as const;
 
 type ExecuteDb = {
 	execute(query: SQL): Promise<unknown>;
@@ -347,7 +351,10 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 	`;
 }
 
-/** Build Query B (lateral latest scalar decision over `poly_copy_trade_decisions`). */
+/**
+ * Build Query B (bounded latest scalar decision per condition over
+ * `poly_copy_trade_decisions_account_algorithm_tape_idx`).
+ */
 export function buildMakerLatestDecisionsQuery(input: {
 	billingAccountId: string;
 	mode: "live" | "paper";
@@ -358,32 +365,50 @@ export function buildMakerLatestDecisionsQuery(input: {
 		sql`, `,
 	)}]::text[]`;
 
+	// Scan only recent rows for `(billing_account_id, algorithm_id)` via
+	// `poly_copy_trade_decisions_account_algorithm_tape_idx` inside a bounded
+	// materialized CTE, then filter mode + normalized conditionId in memory.
+	// Using `NULLS FIRST` matches the index order exactly and prevents scanning
+	// thousands of non-maker copy-trade decisions (`CROSS JOIN LATERAL` bug).
 	return sql`
-		SELECT
-			w.cid AS condition_id,
-			d.outcome,
-			d.reason,
-			d.decided_at,
-			d.plan_status,
-			d.plan_detail,
-			d.plan_quotes
-		FROM unnest(${cidsArraySql}) AS w(cid)
-		CROSS JOIN LATERAL (
+		WITH recent_maker_decisions AS MATERIALIZED (
 			SELECT
+				d.id,
+				d.mode,
 				d.outcome,
 				d.reason,
 				d.decided_at,
+				lower(regexp_replace(
+					COALESCE(
+						NULLIF(d.intent->>'market_id', ''),
+						NULLIF(d.intent->>'condition_id', ''),
+						''
+					),
+					'^prediction-market:polymarket:',
+					''
+				)) AS condition_id,
 				d.intent->'plan'->>'status' AS plan_status,
 				left(COALESCE(d.intent->'plan'->>'detail', d.intent->>'detail'), 240) AS plan_detail,
 				d.intent->'plan'->'quotes' AS plan_quotes
 			FROM ${polyCopyTradeDecisions} d
-			WHERE (d.intent->>'market_id') = 'prediction-market:polymarket:' || w.cid
-				AND d.billing_account_id = ${input.billingAccountId}
-				AND d.mode = ${input.mode}
+			WHERE d.billing_account_id = ${input.billingAccountId}
 				AND d.algorithm_id = ${MAKER_ALGORITHM_ID}
-			ORDER BY d.decided_at DESC, d.id DESC
-			LIMIT 1
-		) d
+				AND d.algorithm_id IS NOT NULL
+			ORDER BY d.decided_at DESC NULLS FIRST, d.id DESC NULLS FIRST
+			LIMIT ${MAKER_DECISIONS_TAPE_SCAN_LIMIT}
+		)
+		SELECT DISTINCT ON (condition_id)
+			condition_id,
+			outcome,
+			reason,
+			decided_at,
+			plan_status,
+			plan_detail,
+			plan_quotes
+		FROM recent_maker_decisions
+		WHERE mode = ${input.mode}
+			AND condition_id = ANY(${cidsArraySql})
+		ORDER BY condition_id ASC, decided_at DESC NULLS FIRST, id DESC NULLS FIRST
 	`;
 }
 

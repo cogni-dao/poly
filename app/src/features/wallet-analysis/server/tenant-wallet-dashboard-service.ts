@@ -671,9 +671,14 @@ export async function readTenantWalletDashboardIn(
   }
 
   const marketGroupConditionIds = marketRead.ok
-    ? marketRead.value.groups.flatMap((group) =>
-        group.lines.map((line) => line.conditionId)
-      )
+    ? [
+        ...marketRead.value.groups
+          .filter((group) => group.status === "live")
+          .flatMap((group) => group.lines.map((line) => line.conditionId)),
+        ...marketRead.value.groups
+          .filter((group) => group.status !== "live")
+          .flatMap((group) => group.lines.map((line) => line.conditionId)),
+      ]
     : [];
   const makerStatsRead = await optionalRead(db, async (savepoint) => {
     const slateConditionIds = await readMakerSlateConditionIds(
