@@ -654,9 +654,11 @@ describe("paper lifetime economics from complete ledger projection", () => {
           .where(eq(polyTraderWallets.id, wallet.id));
       }
     });
+  });
 
-    it("combines pre-cutoff daily rollups, unrolled tail fills, and current UTC day fills identically to multi-wallet full-scan across midnight boundaries", async () => {
-      const hex = randomUUID().replaceAll("-", "");
+  it("combines pre-cutoff daily rollups, unrolled tail fills, and current UTC day fills identically to multi-wallet full-scan across midnight boundaries", async () => {
+    const db = getSeedDb();
+    const hex = randomUUID().replaceAll("-", "");
       const address = `0xaa${hex}${"0".repeat(6)}`;
       const siblingAddress = `0xAA${hex}${"0".repeat(6)}`;
       const conditionId = `0x${"55".repeat(32)}`;
@@ -924,6 +926,5 @@ describe("paper lifetime economics from complete ledger projection", () => {
           .delete(polyTraderWallets)
           .where(eq(polyTraderWallets.id, wallet.id));
       }
-    });
   });
 });
