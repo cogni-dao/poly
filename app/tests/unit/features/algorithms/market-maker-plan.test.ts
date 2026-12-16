@@ -1888,8 +1888,23 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		]);
 	});
 
-	it("enforces v1 2*size cap floor max(cap, 2*size) and refuses would_cross instead of clamping to ask-1", () => {
-		// size=5, inventoryCapShares=5 -> effective cap = max(5, 2*5) = 10.
+	it("enforces strict v1 inventoryCap (>= cap without 2*size inflation), refuses below_floor above cap, and refuses would_cross instead of clamping to ask-1", () => {
+		// size=5, inventoryCapShares=10 -> effective cap = 10 (no 2*commonSize inflation).
+		const atNine = plan(
+			input({
+				account: {
+					holdings: [{ tokenId: A, shares: 9, costUsdc: 4.23 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, inventoryCapShares: 10 },
+		);
+		expect(atNine.reason).toBe("quoted");
+		expect(atNine.diagnostics.inventoryCapShares).toBe(10);
+		expect(atNine.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+
+		// Strict >= cap: at unmatched=10 vs cap=10, stop quoting A so we never add a 3rd 5-share lot -> 15.
 		const atTen = plan(
 			input({
 				account: {
@@ -1898,24 +1913,27 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 					observedAtMs: NOW - 1_000,
 				},
 			}),
-			{ ...V1, inventoryCapShares: 5 },
+			{ ...V1, inventoryCapShares: 10 },
 		);
-		expect(atTen.reason).toBe("quoted");
-		expect(atTen.diagnostics.inventoryCapShares).toBe(10);
-		expect(atTen.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+		expect(atTen.reason).toBe("inventory_cap");
+		expect(atTen.quotes.map((quote) => quote.tokenId)).toEqual([B]);
 
-		const atEleven = plan(
+		// Low-price leg forcing commonSize (ceil($1/0.06)=17) > inventoryCapShares (10) refuses below_floor instead of inflating cap to 34.
+		const inflatedFloor = plan(
 			input({
-				account: {
-					holdings: [{ tokenId: A, shares: 11, costUsdc: 5.17 }],
-					foreignExposure: [],
-					observedAtMs: NOW - 1_000,
-				},
+				tokens: [
+					token(A, "Underdog", 0.06, 0.08),
+					token(B, "Favorite", 0.92, 0.94),
+				],
 			}),
-			{ ...V1, inventoryCapShares: 5 },
+			{ ...V1, cancelP95Ms: 1_500, inventoryCapShares: 10 },
 		);
-		expect(atEleven.reason).toBe("inventory_cap");
-		expect(atEleven.quotes.map((quote) => quote.tokenId)).toEqual([B]);
+		expect(inflatedFloor).toMatchObject({
+			status: "no_action",
+			reason: "below_floor",
+			detail: "inventory_cap_floor",
+			intents: [],
+		});
 
 		// Light leg skew cap keeps B passive at floor(fair - tickSize) when ask sits at fair.
 		const tightPassiveAsk = plan(
@@ -1925,7 +1943,7 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 					token(B, "Celtics", 0.58, 0.59), // rawFairB = 0.59, h=1c -> 0.58; skew cap keeps <= 0.58 < ask 0.59
 				],
 				account: {
-					holdings: [{ tokenId: A, shares: 10, costUsdc: 4 }],
+					holdings: [{ tokenId: A, shares: 8, costUsdc: 3.2 }],
 					foreignExposure: [],
 					observedAtMs: NOW - 1_000,
 				},
@@ -2251,10 +2269,278 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		]);
 	});
 
+	it("enforces P000-A v1 profitability guards: minHalfSpreadCents, velocityPauseCents, extreme_odds band, maxUnhedgedCostUsd, hedging-exempt marketCapUsd, and maxHedgePairSum", () => {
+		// 1. minHalfSpreadCents forces 2c half-spread even at cancelP95Ms <= 2s
+		const minSpreadPlan = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+			}),
+			{ ...V1, cancelP95Ms: 1_000, pairSum: 0.96, minHalfSpreadCents: 2 },
+		);
+		expect(minSpreadPlan.reason).toBe("quoted");
+		expect(prices(minSpreadPlan)).toEqual([
+			[A, 0.48],
+			[B, 0.48],
+		]);
+
+		// 2. velocityPauseCents triggers price_velocity_pause on >= 4c mid swing within 5s & cancels resting orders (both mid_a and 2-frame jump)
+		const swung = plan(
+			input({
+				tokens: [
+					{
+						...token(A, "Lakers", 0.52, 0.54), // latest mid = 0.53
+						bookHistory: [
+							{ bestBid: 0.47, bestAsk: 0.49, observedAtMs: NOW - 4_000 }, // mid 0.48 (5c swing)
+						],
+					},
+					token(B, "Celtics", 0.46, 0.48),
+				],
+				ownOrders: [order("o-a", A, 0.46), order("o-b", B, 0.48)],
+			}),
+			{ ...V1, velocityPauseCents: 4 },
+		);
+		expect(swung).toMatchObject({
+			status: "ready",
+			reason: "price_velocity_pause",
+			detail: "book_mid_swing",
+			intents: [],
+		});
+		expect(swung.cancels).toHaveLength(2);
+
+		// Expired > 5s frame outside window or < 4c swing stays quoted
+		const calm = plan(
+			input({
+				tokens: [
+					{
+						...token(A, "Lakers", 0.52, 0.54), // mid 0.53
+						bookHistory: [
+							{ bestBid: 0.4, bestAsk: 0.42, observedAtMs: NOW - 6_000 }, // stale > 5s
+							{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 2_000 }, // mid 0.50 -> 3c < 4c
+						],
+					},
+					token(B, "Celtics", 0.46, 0.48),
+				],
+			}),
+			{ ...V1, velocityPauseCents: 4 },
+		);
+		expect(calm.reason).toBe("quoted");
+
+		// 3. minFairPrice / maxFairPrice core odds band -> extreme_odds and cancels resting orders; exact inclusive boundary stays valid
+		const lowOdds = plan(
+			input({
+				tokens: [
+					token(A, "Longshot", 0.14, 0.16), // fairA = 0.15 < 0.20
+					token(B, "Favorite", 0.84, 0.86),
+				],
+				ownOrders: [order("o-ext", A, 0.13)],
+			}),
+			{ ...V1, minFairPrice: 0.2, maxFairPrice: 0.8 },
+		);
+		expect(lowOdds).toMatchObject({
+			status: "ready",
+			reason: "extreme_odds",
+			detail: "fair_outside_band",
+			intents: [],
+		});
+		expect(lowOdds.cancels).toHaveLength(1);
+
+		const highOddsSingleBound = plan(
+			input({
+				tokens: [
+					token(A, "HeavyFav", 0.84, 0.86), // fairA = 0.85 > 0.80
+					token(B, "Underdog", 0.14, 0.16),
+				],
+			}),
+			{ ...V1, maxFairPrice: 0.8 },
+		);
+		expect(highOddsSingleBound.reason).toBe("extreme_odds");
+
+		const atExactBoundary = plan(
+			input({
+				tokens: [
+					token(A, "Bound", 0.19, 0.21), // fairA = 0.20 == minFairPrice
+					token(B, "Counter", 0.79, 0.81),
+				],
+			}),
+			{ ...V1, cancelP95Ms: 1_500, minFairPrice: 0.2, maxFairPrice: 0.8 },
+		);
+		expect(atExactBoundary.reason).toBe("quoted");
+
+		// Invalid paired bounds minFairPrice >= maxFairPrice -> blocked invalid_input
+		expect(
+			plan(input(), { ...V1, minFairPrice: 0.8, maxFairPrice: 0.2 }),
+		).toMatchObject({
+			status: "blocked",
+			reason: "invalid_input",
+			detail: "config",
+		});
+
+		// 4. maxUnhedgedCostUsd: matched asymmetric withholding vs full refusal vs protecting light hedge leg
+		const matchedAsym = plan(
+			input({
+				tokens: [
+					token(A, "Fav", 0.71, 0.73), // fair 0.72 -> bid 0.70, 5 shares = $3.50 > $3.00
+					token(B, "Dog", 0.27, 0.29), // fair 0.28 -> bid 0.26, 5 shares = $1.30 <= $3.00
+				],
+			}),
+			{ ...V1, maxUnhedgedCostUsd: 3 },
+		);
+		expect(matchedAsym).toMatchObject({
+			reason: "inventory_cap",
+			detail: "max_unhedged_cost",
+		});
+		expect(prices(matchedAsym)).toEqual([[B, 0.26]]);
+		expect(matchedAsym.diagnostics.withheldTokenId).toBe(A);
+
+		const bothOverUnhedged = plan(input(), { ...V1, maxUnhedgedCostUsd: 2 });
+		expect(bothOverUnhedged).toMatchObject({
+			status: "no_action",
+			reason: "market_cap",
+			detail: "max_unhedged_cost",
+		});
+
+		const imbalancedHedgeProtected = plan(
+			input({
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 4 }], // $4 unmatched on A
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, maxUnhedgedCostUsd: 5 }, // A quote ($2.30) would push unhedged to $6.30 > $5; B hedge stays quoted!
+		);
+		expect(imbalancedHedgeProtected).toMatchObject({
+			reason: "inventory_cap",
+			detail: "max_unhedged_cost",
+		});
+		expect(imbalancedHedgeProtected.quotes.map((q) => q.tokenId)).toEqual([B]);
+
+		// 5. Smart hedging-exempt marketCapUsd: exempts light leg up to 2*marketCapUsd when unmatched > 0
+		const hedgeAllowedOverCap = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 9 }], // held $9, cap $10, heavy $2.35 + light $2.45 + $9 = $13.80 > $10
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, marketCapUsd: 10 },
+		);
+		expect(hedgeAllowedOverCap).toMatchObject({
+			reason: "inventory_cap",
+			detail: "market_cap_hedge_only",
+		});
+		expect(hedgeAllowedOverCap.quotes.map((q) => q.tokenId)).toEqual([B]);
+		expect(hedgeAllowedOverCap.diagnostics.plannedCostUsdc).toBe(2.45);
+
+		// Above 2*marketCapUsd still refuses market_cap
+		expect(
+			plan(
+				input({
+					account: {
+						holdings: [{ tokenId: A, shares: 5, costUsdc: 18 }],
+						foreignExposure: [],
+						observedAtMs: NOW - 1_000,
+					},
+				}),
+				{ ...V1, marketCapUsd: 10 },
+			),
+		).toMatchObject({
+			reason: "market_cap",
+			detail: "planned_plus_held",
+		});
+
+		// Empty-hedge refusal when light is paused and heavy is withheld by market_cap_hedge_only
+		expect(
+			plan(
+				input({
+					account: {
+						holdings: [{ tokenId: A, shares: 5, costUsdc: 9 }],
+						foreignExposure: [],
+						observedAtMs: NOW - 1_000,
+						lastFillAtByToken: { [B]: NOW - 5_000 },
+					},
+				}),
+				{ ...V1, marketCapUsd: 10 },
+			),
+		).toMatchObject({
+			status: "no_action",
+			reason: "market_cap",
+			detail: "market_cap_hedge_only",
+			quotes: [],
+		});
+
+		// 6. maxHedgePairSum bounds light-leg bid even when skewTicks == 0, refuses pair_too_dear if heavyVwap >= maxHedgePairSum,
+		//    and prevents quoteHold from holding an order above floor(maxHedgePairSum - heavyVwap)
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const gameKey = marketMakerGameStateKey(baseGame);
+		const hedgeBounded = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.78, 0.8),
+					token(B, "Celtics", 0.2, 0.22), // rawFairB = 0.21, base bidB = 0.20, held A vwap = 0.86 -> maxHedgePairSum 1.01 - 0.86 = 0.15
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 1, costUsdc: 0.86 }], // skew = round(2/10) = 0 -> tests skewTicks === 0!
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+				ownOrders: [
+					{
+						orderId: "hold-b",
+						tokenId: B,
+						level: 0,
+						limitPrice: 0.2, // within requoteTicks of placement, but violates maxHedgePairSum (0.15) -> must drop hold and re-price to 0.15!
+						shares: 7,
+						placedAtMs: NOW - 10_000,
+						fairAtPlacement: 0.21,
+						gameStateKeyAtPlacement: gameKey,
+					},
+				],
+			}),
+			{
+				...V1,
+				cancelP95Ms: 1_500,
+				inventoryCapShares: 10,
+				maxHedgePairSum: 1.01,
+			},
+		);
+		expect(hedgeBounded.reason).toBe("quoted");
+		expect(prices(hedgeBounded)).toEqual([
+			[A, 0.78],
+			[B, 0.15],
+		]);
+
+		// heavyVwap >= maxHedgePairSum -> hedgeCapTicks < 1 -> pair_too_dear
+		expect(
+			plan(
+				input({
+					account: {
+						holdings: [{ tokenId: A, shares: 5, costUsdc: 5.1 }], // vwap 1.02 > 1.01
+						foreignExposure: [],
+						observedAtMs: NOW - 1_000,
+					},
+				}),
+				{ ...V1, maxHedgePairSum: 1.01 },
+			),
+		).toMatchObject({
+			status: "no_action",
+			reason: "pair_too_dear",
+			detail: "pair_sum",
+		});
+	});
+
 	it("hashes 5s bookHistory and ownOrders placement decision metadata in market-maker-facts-v2 while keeping run facts unhashed and lossless", () => {
 		const def = ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"];
 		expect(def.inputContractVersion).toBe("market-maker-facts-v2");
-		expect(def.configSchemaVersion).toBe("market-maker-config-v4");
+		expect(def.configSchemaVersion).toBe("market-maker-config-v5");
 
 		const evalV1 = (value: MarketMakerInput) =>
 			evaluateAlgorithm({
@@ -2804,7 +3090,7 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 					{ tokenId: A, outcome: "Lakers" },
 					{ tokenId: B, outcome: "Celtics" },
 				],
-				config: V1,
+				config: { ...V1, inventoryCapShares: 12 },
 			},
 			targetId: "t-1",
 			implementationRevision: REVISION,
