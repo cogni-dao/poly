@@ -1825,7 +1825,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							? listLiveNbaMoneylines(specialized, selectionTime).map(
 									(m) => m.conditionId,
 								)
-							: rankedUniverse.filter((id) => id === selector.conditionId);
+							: universe.eligible
+									.map((m) => m.conditionId)
+									.filter((id) => id === selector.conditionId);
 		const rankIndex = new Map(
 			ranked.map((rankedId, index) => [rankedId, index]),
 		);

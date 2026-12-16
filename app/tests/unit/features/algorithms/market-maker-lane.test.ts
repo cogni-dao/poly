@@ -684,7 +684,9 @@ describe("market-maker lane", () => {
 			tokens,
 			tickSize: 0.01,
 			outcomeCount: 2,
-			bestBid: 0.4,
+			liquidityUsd: 15_000,
+			volumeUsd: 10_000,
+			bestBid: 0.48,
 			bestAsk: 0.5,
 			endDate: new Date(start + 7_200_000).toISOString(),
 			state: {
@@ -721,7 +723,7 @@ describe("market-maker lane", () => {
 						tokens: tokens.map((token) => ({
 							...token,
 							book: {
-								...required(top(token.tokenId, 0.4, 0.5).book),
+								...required(top(token.tokenId, 0.48, 0.5).book),
 								observedAtMs: nowMs,
 							},
 							metadata: { ...RULES, observedAtMs: nowMs },
@@ -757,6 +759,94 @@ describe("market-maker lane", () => {
 		await lane.stop();
 	});
 
+	it("admits explicit condition selector even when candidate fails market-ranker/v1 universe filters", async () => {
+		let nowMs = NOW;
+		const start = NOW + 1_000;
+		const tokens = [
+			{ tokenId: TOKEN_A, outcome: "A" },
+			{ tokenId: TOKEN_B, outcome: "B" },
+		];
+		const candidate = {
+			conditionId: CONDITION,
+			eventId: "evt-cond",
+			eventSlug: "atp-cond-2026-12-15",
+			marketSlug: "atp-cond-ml",
+			sportTag: "atp",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			tokens,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			liquidityUsd: 500,
+			volumeUsd: 500,
+			bestBid: 0.4,
+			bestAsk: 0.5,
+			endDate: new Date(start + 7_200_000).toISOString(),
+			state: {
+				...required(recordedGame(new Date(start).toISOString(), "NS")),
+				ended: false,
+			},
+		};
+		const callbacks = new Map<string, () => void>();
+		const started: string[] = [];
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "condition", conditionId: CONDITION },
+				maxMarkets: 1,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 1 },
+			},
+			listGameMarkets: async () => [candidate],
+			listUniverse: async () => ({
+				markets: [candidate],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => tokens,
+			createFeed: () => ({
+				current: () => ({
+					conditionId: CONDITION,
+					game: null,
+					tokens: tokens.map((token) => ({
+						...token,
+						book: {
+							...required(top(token.tokenId, 0.4, 0.5).book),
+							observedAtMs: nowMs,
+						},
+						metadata: { ...RULES, observedAtMs: nowMs },
+					})),
+				}),
+				gameObservation: () => ({ market: candidate, observedAtMs: nowMs }),
+				subscribe: (callback) => {
+					callbacks.set(CONDITION, () => callback(nowMs));
+					return () => callbacks.delete(CONDITION);
+				},
+				refresh: async () => {},
+				stop() {},
+				bookQuality: () => ({}),
+			}),
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return { state: () => "ready", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: silent,
+			now: () => nowMs,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		await lane.setExecution(true);
+		await tick();
+		expect(callbacks.size).toBe(1);
+		nowMs = start;
+		candidate.state.period = "S1";
+		callbacks.get(CONDITION)?.();
+		await tick();
+		expect(started).toEqual([CONDITION]);
+		await lane.stop();
+	});
+
 	it("arms readiness on initial refresh when metadata resolves asynchronously before game", async () => {
 		let nowMs = NOW;
 		const start = NOW + 60_000;
@@ -776,7 +866,9 @@ describe("market-maker lane", () => {
 			tokens,
 			tickSize: 0.01,
 			outcomeCount: 2,
-			bestBid: 0.4,
+			liquidityUsd: 15_000,
+			volumeUsd: 10_000,
+			bestBid: 0.48,
 			bestAsk: 0.5,
 			endDate: new Date(start + 7_200_000).toISOString(),
 			state: {
@@ -1029,7 +1121,9 @@ describe("market-maker slate (task.1791071066)", () => {
 			sportsMarketType: "moneyline",
 			tickSize: 0.01,
 			outcomeCount: 2,
-			bestBid: 0.4,
+			liquidityUsd: game.liquidityUsd ?? 15_000,
+			volumeUsd: game.volumeUsd ?? 10_000,
+			bestBid: 0.48,
 			bestAsk: 0.5,
 			endDate: new Date(SLATE_NOW + 7_200_000).toISOString(),
 			tokens,
@@ -1571,9 +1665,9 @@ describe("market-maker slate (task.1791071066)", () => {
 
 	it("evicts the lowest-ranked prepared market rather than insertion order when rank 1 arrives", async () => {
 		const candidates = [
-			{ ...required(games[0]), volumeUsd: 3_000 },
-			{ ...required(games[1]), volumeUsd: 2_000 },
-			{ ...required(games[2]), volumeUsd: 1_000 },
+			{ ...required(games[0]), volumeUsd: 30_000 },
+			{ ...required(games[1]), volumeUsd: 20_000 },
+			{ ...required(games[2]), volumeUsd: 10_000 },
 		];
 		const h = slateLane({ maxMarkets: 2, live: candidates });
 		required(h.candidates[0]).state.startedAt = new Date(
@@ -2462,7 +2556,8 @@ function allSportsHarness(opts: {
 		tokens: TOKENS,
 		tickSize: 0.01,
 		outcomeCount: 2,
-		bestBid: 0.45,
+		liquidityUsd: 15_000,
+		bestBid: 0.48,
 		bestAsk: 0.5,
 		volumeUsd: m.volumeUsd ?? 10_000,
 		endDate: new Date(m.endMs ?? m.startMs + 6 * 3_600_000).toISOString(),
@@ -2721,24 +2816,24 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			markets: [
 				{
 					conditionId: "0xbbl",
-					eventSlug: "cricbbl-sys-mel-2026-12-15",
-					sportTag: "cricbbl",
+					eventSlug: "cbb-sys-mel-2026-12-15",
+					sportTag: "cbb",
 					startMs,
 					endMs: startMs + 7 * 86_400_000,
 					period: "Scheduled",
 				},
 				{
 					conditionId: "0xitf",
-					eventSlug: "itf-a-b-2026-12-15",
-					sportTag: "itf",
+					eventSlug: "nfl-a-b-2026-12-15",
+					sportTag: "nfl",
 					startMs,
 					endMs: startMs + 7 * 86_400_000,
 					period: null,
 				},
 				{
 					conditionId: "0xdota",
-					eventSlug: "dota2-ts-fal-2026-12-15",
-					sportTag: "dota2",
+					eventSlug: "mlb-ts-fal-2026-12-15",
+					sportTag: "mlb",
 					startMs,
 					endMs: startMs + 6 * 3_600_000,
 					period: null,
@@ -2786,15 +2881,15 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 				},
 				{
 					conditionId: "0xlate-itf",
-					eventSlug: "itf-late-2026-12-15",
-					sportTag: "itf",
+					eventSlug: "nfl-late-2026-12-15",
+					sportTag: "nfl",
 					startMs,
 					period: "S1",
 				},
 				{
 					conditionId: "0xlate-dota",
-					eventSlug: "dota2-late-2026-12-15",
-					sportTag: "dota2",
+					eventSlug: "mlb-late-2026-12-15",
+					sportTag: "mlb",
 					startMs,
 					period: null,
 				},
@@ -2811,12 +2906,12 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		const startSoon = BASE_NOW + 10_000;
 		const startFar = BASE_NOW + 3 * 86_400_000; // Outside 4h lookahead even if returned in +7d band.
 		const filtered = allSportsHarness({
-			sports: ["Dota2", "SOCCER"],
+			sports: ["Mlb", "SOCCER"],
 			markets: [
 				{
 					conditionId: "0xdota-ok",
-					eventSlug: "dota2-a-b-2026-12-15",
-					sportTag: "dota2",
+					eventSlug: "mlb-a-b-2026-12-15",
+					sportTag: "mlb",
 					startMs: startSoon,
 					period: null,
 				},
@@ -2836,8 +2931,8 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 				},
 				{
 					conditionId: "0xitf-out",
-					eventSlug: "itf-a-b-2026-12-15",
-					sportTag: "itf",
+					eventSlug: "nfl-a-b-2026-12-15",
+					sportTag: "nfl",
 					startMs: startSoon,
 					period: null,
 				},
@@ -2855,16 +2950,16 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			markets: [
 				{
 					conditionId: "0xitf-soon",
-					eventSlug: "itf-soon-2026-12-15",
-					sportTag: "itf",
+					eventSlug: "nfl-soon-2026-12-15",
+					sportTag: "nfl",
 					startMs: startSoon,
 					endMs: startSoon + 7 * 86_400_000,
 					period: null,
 				},
 				{
 					conditionId: "0xitf-far",
-					eventSlug: "itf-far-2026-12-18",
-					sportTag: "itf",
+					eventSlug: "nfl-far-2026-12-18",
+					sportTag: "nfl",
 					startMs: startFar,
 					endMs: startFar + 7 * 86_400_000,
 					period: null,
@@ -2905,15 +3000,16 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			{
 				conditionId: "0xcric-early",
 				eventId: "evt-cric",
-				eventSlug: "cricbbl-brh-sys-2026-12-15",
-				marketSlug: "cricbbl-brh-sys-ml",
-				sportTag: "cricbbl",
+				eventSlug: "cbb-brh-sys-2026-12-15",
+				marketSlug: "cbb-brh-sys-ml",
+				sportTag: "cbb",
 				sportsMarketType: "moneyline",
 				acceptingOrders: true,
 				closed: false,
 				tokens: TOKENS,
 				tickSize: 0.01,
 				outcomeCount: 2,
+				liquidityUsd: 15_000,
 				bestBid: 0.45,
 				bestAsk: 0.46,
 				volumeUsd: 80_000,
@@ -2925,21 +3021,22 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 					score: null,
 					startedAt: new Date(startMs).toISOString(),
 					finishedAt: null,
-					sport: "cricbbl",
+					sport: "cbb",
 				},
 			},
 			{
 				conditionId: "0xdota-wait",
 				eventId: "evt-dota",
-				eventSlug: "dota2-a-b-2026-12-15",
-				marketSlug: "dota2-a-b-ml",
-				sportTag: "dota2",
+				eventSlug: "mlb-a-b-2026-12-15",
+				marketSlug: "mlb-a-b-ml",
+				sportTag: "mlb",
 				sportsMarketType: "moneyline",
 				acceptingOrders: true,
 				closed: false,
 				tokens: TOKENS,
 				tickSize: 0.01,
 				outcomeCount: 2,
+				liquidityUsd: 15_000,
 				bestBid: 0.48,
 				bestAsk: 0.49,
 				volumeUsd: 50_000,
@@ -2951,21 +3048,22 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 					score: null,
 					startedAt: new Date(startMs).toISOString(),
 					finishedAt: null,
-					sport: "dota2",
+					sport: "mlb",
 				},
 			},
 			{
 				conditionId: "0xatp-drop",
 				eventId: "evt-atp",
-				eventSlug: "atp-a-b-2026-12-15",
-				marketSlug: "atp-a-b-ml",
-				sportTag: "atp",
+				eventSlug: "nfl-a-b-2026-12-15",
+				marketSlug: "nfl-a-b-ml",
+				sportTag: "nfl",
 				sportsMarketType: "moneyline",
 				acceptingOrders: true,
 				closed: false,
 				tokens: TOKENS,
 				tickSize: 0.01,
 				outcomeCount: 2,
+				liquidityUsd: 15_000,
 				bestBid: 0.48,
 				bestAsk: 0.49,
 				volumeUsd: 40_000,
@@ -2977,7 +3075,7 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 					score: null,
 					startedAt: new Date(startMs).toISOString(),
 					finishedAt: null,
-					sport: "atp",
+					sport: "nfl",
 				},
 			},
 		];
@@ -3123,15 +3221,16 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 		const market: MarketMakerGameMarket = {
 			conditionId: "0xquiet-live",
 			eventId: "evt-quiet-live",
-			eventSlug: "cricbbl-a-b-2026-12-15",
-			marketSlug: "cricbbl-a-b-ml",
-			sportTag: "cricbbl",
+			eventSlug: "cbb-a-b-2026-12-15",
+			marketSlug: "cbb-a-b-ml",
+			sportTag: "cbb",
 			sportsMarketType: "moneyline",
 			acceptingOrders: true,
 			closed: false,
 			tokens: TOKENS,
 			tickSize: 0.01,
 			outcomeCount: 2,
+			liquidityUsd: 15_000,
 			bestBid: 0.45,
 			bestAsk: 0.46,
 			volumeUsd: 80_000,
@@ -3143,7 +3242,7 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 				score: null,
 				startedAt: new Date(startMs).toISOString(),
 				finishedAt: null,
-				sport: "cricbbl",
+				sport: "cbb",
 			},
 		};
 		let feedRef: MarketMakerFactsFeedHandle | null = null;
@@ -3460,46 +3559,46 @@ describe("prepare() start-time horizon ordering (bug.5145)", () => {
 		const imminent = [
 			{
 				conditionId: "0xatp-imminent",
-				eventSlug: "atp-sinner-alc-2026-12-15",
-				sportTag: "atp",
+				eventSlug: "nfl-sinner-alc-2026-12-15",
+				sportTag: "nfl",
 				startMs: Date.parse("2026-12-15T10:15:00Z"),
 				endMs: Date.parse("2026-12-15T10:15:00Z") + 7 * 86_400_000,
 				period: null,
-				volumeUsd: 1_000,
+				volumeUsd: 5_000,
 			},
 			{
 				conditionId: "0xcs2-imminent",
-				eventSlug: "cs2-navi-faze-2026-12-15",
-				sportTag: "cs2",
+				eventSlug: "nhl-navi-faze-2026-12-15",
+				sportTag: "nhl",
 				startMs: Date.parse("2026-12-15T10:15:00Z"),
 				period: null,
-				volumeUsd: 1_000,
+				volumeUsd: 5_000,
 			},
 			{
 				conditionId: "0xdota2-soon",
-				eventSlug: "dota2-ts-gg-2026-12-15",
-				sportTag: "dota2",
+				eventSlug: "mlb-ts-gg-2026-12-15",
+				sportTag: "mlb",
 				startMs: Date.parse("2026-12-15T10:30:00Z"),
 				period: null,
-				volumeUsd: 1_000,
+				volumeUsd: 5_000,
 			},
 			{
 				conditionId: "0xcricbbl-soon",
-				eventSlug: "cricbbl-sys-mel-2026-12-15",
-				sportTag: "cricbbl",
+				eventSlug: "cbb-sys-mel-2026-12-15",
+				sportTag: "cbb",
 				startMs: Date.parse("2026-12-15T11:00:00Z"),
 				endMs: Date.parse("2026-12-15T11:00:00Z") + 7 * 86_400_000,
 				period: "Scheduled",
-				volumeUsd: 1_000,
+				volumeUsd: 5_000,
 			},
 			{
 				conditionId: "0xbkkbl-soon",
-				eventSlug: "bkkbl-kt-sk-2026-12-15",
-				sportTag: "bkkbl",
+				eventSlug: "cfb-kt-sk-2026-12-15",
+				sportTag: "cfb",
 				startMs: Date.parse("2026-12-15T11:30:00Z"),
 				endMs: Date.parse("2026-12-15T11:30:00Z") + 7 * 86_400_000,
 				period: null,
-				volumeUsd: 1_000,
+				volumeUsd: 5_000,
 			},
 		];
 		const distantSoccer = Array.from({ length: 20 }, (_, i) => ({
@@ -3547,35 +3646,35 @@ describe("prepare() start-time horizon ordering (bug.5145)", () => {
 		const markets = [
 			{
 				conditionId: "0xatp-delayed",
-				eventSlug: "atp-a-b-2026-12-15",
-				sportTag: "atp",
+				eventSlug: "nfl-a-b-2026-12-15",
+				sportTag: "nfl",
 				startMs: Date.parse("2026-12-15T10:02:00Z"),
 				period: "Scheduled",
-				volumeUsd: 500,
+				volumeUsd: 5_000,
 			},
 			{
 				conditionId: "0xcs2-near",
-				eventSlug: "cs2-a-b-2026-12-15",
-				sportTag: "cs2",
+				eventSlug: "nhl-a-b-2026-12-15",
+				sportTag: "nhl",
 				startMs: Date.parse("2026-12-15T10:10:00Z"),
 				period: null,
-				volumeUsd: 500,
+				volumeUsd: 5_000,
 			},
 			{
 				conditionId: "0xdota-mid",
-				eventSlug: "dota2-a-b-2026-12-15",
-				sportTag: "dota2",
+				eventSlug: "mlb-a-b-2026-12-15",
+				sportTag: "mlb",
 				startMs: Date.parse("2026-12-15T10:20:00Z"),
 				period: null,
-				volumeUsd: 500,
+				volumeUsd: 5_000,
 			},
 			{
 				conditionId: "0xwta-new-imminent",
-				eventSlug: "wta-a-b-2026-12-15",
-				sportTag: "wta",
+				eventSlug: "cbb-a-b-2026-12-15",
+				sportTag: "cbb",
 				startMs: Date.parse("2026-12-15T10:12:00Z"),
 				period: null,
-				volumeUsd: 500,
+				volumeUsd: 5_000,
 			},
 			...Array.from({ length: 5 }, (_, i) => ({
 				conditionId: `0xsoc-8h-${i}`,
@@ -3635,16 +3734,16 @@ describe("prepare() start-time horizon ordering (bug.5145)", () => {
 			markets: [
 				{
 					conditionId: "0xalready-live-atp",
-					eventSlug: "atp-live-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-live-2026-12-15",
+					sportTag: "nfl",
 					startMs: PROD_NOW - 60_000,
 					period: "S1",
 					volumeUsd: 5_000,
 				},
 				{
 					conditionId: "0xwave-atp",
-					eventSlug: "atp-wave-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-wave-2026-12-15",
+					sportTag: "nfl",
 					startMs: PROD_NOW + 5 * 60_000,
 					period: null,
 					volumeUsd: 5_000,
@@ -3661,13 +3760,13 @@ describe("prepare() start-time horizon ordering (bug.5145)", () => {
 			],
 		});
 		await h.prepare();
-		// Same 15m bucket: soccer (+6.43) beats atp (-1.00); already-live market is never prepared (Option B).
+		// Same 15m bucket: soccer (+6.43) beats nfl (-1.00); already-live market is never prepared (Option B).
 		expect(h.observed()).toEqual(["0xwave-soccer"]);
 		expect(h.observed()).not.toContain("0xalready-live-atp");
 		const rankLines = h.lines.filter(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v0",
+				l.ranker_version === "market-ranker/v1",
 		);
 		expect(rankLines).toHaveLength(1);
 		expect(rankLines[0]).toMatchObject({
@@ -3971,7 +4070,8 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 				tokens: TOKENS,
 				tickSize: 0.01,
 				outcomeCount: 2,
-				bestBid: 0.45,
+				liquidityUsd: 15_000,
+				bestBid: 0.48,
 				bestAsk: 0.5,
 				volumeUsd: 10_000,
 				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
@@ -3997,7 +4097,8 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 				tokens: TOKENS,
 				tickSize: 0.01,
 				outcomeCount: 2,
-				bestBid: 0.45,
+				liquidityUsd: 15_000,
+				bestBid: 0.48,
 				bestAsk: 0.5,
 				volumeUsd: 10_000,
 				endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
@@ -4188,7 +4289,8 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 				tokens: TOKENS,
 				tickSize: 0.01,
 				outcomeCount: 2,
-				bestBid: 0.45,
+				liquidityUsd: 15_000,
+				bestBid: 0.48,
 				bestAsk: 0.5,
 				volumeUsd: 10_000,
 				endDate: new Date(sMs + 6 * 3_600_000).toISOString(),
@@ -4318,8 +4420,8 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			markets: [
 				{
 					conditionId: "0xatp-flush",
-					eventSlug: "atp-lor-ganesan-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-lor-ganesan-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
@@ -4332,8 +4434,8 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 				},
 				{
 					conditionId: "0xitf-nosnap",
-					eventSlug: "itf-a-b-2026-12-15",
-					sportTag: "itf",
+					eventSlug: "mlb-a-b-2026-12-15",
+					sportTag: "mlb",
 					period: null,
 					ended: false,
 				},
@@ -4407,64 +4509,64 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			markets: [
 				{
 					conditionId: "0xpre-onesided",
-					eventSlug: "atp-pre-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-pre-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xover-30m-flush",
-					eventSlug: "atp-over30-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-over30-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xcrossed-drop",
-					eventSlug: "atp-crossed-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-crossed-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xskew-drop",
-					eventSlug: "atp-skew-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-skew-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xnotaccept-drop",
-					eventSlug: "atp-notaccept-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-notaccept-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xmeta-stale-drop",
-					eventSlug: "atp-metastale-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-metastale-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xsym-tok1-crossed",
-					eventSlug: "atp-sym-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-sym-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xtoken-mismatch",
-					eventSlug: "atp-tokmis-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-tokmis-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xtick-mismatch",
-					eventSlug: "atp-tickmis-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-tickmis-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
@@ -4707,36 +4809,36 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			markets: [
 				{
 					conditionId: "0xdrift-plus4m",
-					eventSlug: "atp-plus4m-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-plus4m-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xdrift-minus2m",
-					eventSlug: "atp-minus2m-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-minus2m-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xdrift-over2h",
-					eventSlug: "atp-over2h-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-over2h-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xdrift-invalid",
-					eventSlug: "atp-invalid-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-invalid-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xdrift-tokmismatch",
-					eventSlug: "atp-tokmismatch-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-tokmismatch-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
@@ -5026,15 +5128,15 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			markets: [
 				{
 					conditionId: "0xinit-blink",
-					eventSlug: "atp-init-blink-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-init-blink-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
 				{
 					conditionId: "0xinit-fatal",
-					eventSlug: "atp-init-fatal-2026-12-15",
-					sportTag: "atp",
+					eventSlug: "nfl-init-fatal-2026-12-15",
+					sportTag: "nfl",
 					period: null,
 					ended: false,
 				},
@@ -5579,7 +5681,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		const firstRank = lines.find(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v0",
+				l.ranker_version === "market-ranker/v1",
 		);
 		expect(firstRank).toMatchObject({
 			risk_stopped: false,
@@ -5633,7 +5735,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			lines.find(
 				(l) =>
 					l.event === "poly.market_maker.rank" &&
-					l.ranker_version === "market-ranker/v0",
+					l.ranker_version === "market-ranker/v1",
 			),
 		).toMatchObject({
 			active_markets: 0,
