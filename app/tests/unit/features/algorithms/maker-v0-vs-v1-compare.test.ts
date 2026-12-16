@@ -16,6 +16,7 @@ import {
 	reconcileActivityWithLedger,
 } from "@/features/algorithms/market-maker/v0-v1-comparison";
 import {
+	extractAlgorithmNetPnlUnavailableReason,
 	isGoalDaoProfitMetricBound,
 	parseAlgorithmLaneMetadata,
 } from "../../../../../scripts/quant/v0-vs-v1-compare";
@@ -722,5 +723,208 @@ describe("CLI wire parsers and KPI binding builder", () => {
 		expect("useWhen" in updateEntry).toBe(false);
 		expect("tags" in updateEntry).toBe(false);
 		expect(updateEntry.kpiBindings).toEqual([payload.kpiBinding]);
+	});
+
+	it("enforces v0 digest/baseline presence, unmatured tail partialness, markout sample floor, and P3 improvement over v0", () => {
+		const v0MissingDigestAndBaseline = baseLaneInput({
+			plannerDigest: null,
+			fills: [],
+		});
+		const v1InsufficientSamples = baseLaneInput({
+			label: "v1_candidate",
+			env: "candidate-a",
+			engineVersion: "v1",
+			realizedLegCap: false,
+			fills: [
+				{
+					conditionId: "0x1",
+					tokenId: "A",
+					side: "BUY",
+					shares: 5,
+					price: 0.48,
+					timestampMs: T0 + 1_000,
+				},
+				{
+					conditionId: "0x1",
+					tokenId: "A",
+					side: "BUY",
+					shares: 5,
+					price: 0.48,
+					timestampMs: T0 + 3_580_000, // unmatured by T0 + 3_600_000 for 30s and 60s
+				},
+			],
+			bookMidSamplesByCondition: {
+				"0x1": [
+					{ tokenId: "A", timestampMs: T0 + 31_000, mid: 0.5 },
+					{ tokenId: "A", timestampMs: T0 + 61_000, mid: 0.5 },
+				],
+			},
+			marks: { "0x1": { closed: true, tokenPrices: { A: 1, B: 0 } } },
+		});
+		const partialReport = compareMarketMakerVersions({
+			generatedAtIso: new Date(T0 + 3_600_000).toISOString(),
+			window: { sinceMs: T0, untilMs: T0 + 3_600_000 },
+			v0: v0MissingDigestAndBaseline,
+			v1: v1InsufficientSamples,
+		});
+		expect(partialReport.v1.markout30s.n).toBe(1);
+		expect(partialReport.v1.markout30s.missingCount).toBe(1);
+		expect(partialReport.v1.markout30s.partial).toBe(true);
+		expect(partialReport.v2PromotionGate.unmetPrerequisites).toEqual(
+			expect.arrayContaining([
+				"v0_planner_digest_missing",
+				"v0_baseline_insufficient",
+				"v1_markout_30s_partial",
+				"v1_markout_60s_partial",
+			]),
+		);
+
+		// Enforces n >= 30 markout sample floor & P3 improvement vs valid v0 baseline
+		const v0Good = baseLaneInput({
+			fills: [
+				{
+					conditionId: "0xaaa",
+					tokenId: "A",
+					side: "BUY",
+					shares: 10,
+					price: 0.48,
+					timestampMs: T0 + 1_000,
+				},
+				{
+					conditionId: "0xaaa",
+					tokenId: "B",
+					side: "BUY",
+					shares: 10,
+					price: 0.49,
+					timestampMs: T0 + 2_000,
+				},
+			],
+			marks: { "0xaaa": { closed: true, tokenPrices: { A: 1, B: 0 } } },
+			bookMidSamplesByCondition: {
+				"0xaaa": [
+					{ tokenId: "A", timestampMs: T0 + 31_000, mid: 0.52 },
+					{ tokenId: "A", timestampMs: T0 + 61_000, mid: 0.53 },
+					{ tokenId: "B", timestampMs: T0 + 32_000, mid: 0.5 },
+					{ tokenId: "B", timestampMs: T0 + 62_000, mid: 0.51 },
+				],
+			},
+		});
+		const v1CondIds = Array.from(
+			{ length: 10 },
+			(_, idx) => `0x${String(idx + 1).padStart(3, "0")}`,
+		);
+		// 2 BUYs per market across 10 markets = 20 BUYs (< 30 sample floor), worse markout & matchRatio
+		const v1WorseFills = v1CondIds.flatMap((c) =>
+			Array.from({ length: 2 }, () => ({
+				conditionId: c,
+				tokenId: "A",
+				side: "BUY" as const,
+				shares: 5,
+				price: 0.48,
+				timestampMs: T0 + 1_000,
+			})),
+		);
+		const v1Worse = baseLaneInput({
+			label: "v1_candidate",
+			env: "candidate-a",
+			engineVersion: "v1",
+			realizedLegCap: false,
+			fills: v1WorseFills,
+			marks: Object.fromEntries(
+				v1CondIds.map((c) => [
+					c,
+					{ closed: true, tokenPrices: { A: 1, B: 0 } },
+				]),
+			),
+			bookMidSamplesByCondition: Object.fromEntries(
+				v1CondIds.map((c) => [
+					c,
+					[
+						{ tokenId: "A", timestampMs: T0 + 31_000, mid: 0.49 },
+						{ tokenId: "A", timestampMs: T0 + 61_000, mid: 0.49 },
+					],
+				]),
+			),
+		});
+		const worseReport = compareMarketMakerVersions({
+			generatedAtIso: new Date(T0 + 3_600_000).toISOString(),
+			window: { sinceMs: T0, untilMs: T0 + 3_600_000 },
+			v0: v0Good,
+			v1: v1Worse,
+		});
+		expect(worseReport.v1.markout30s.n).toBe(20);
+		expect(worseReport.v2PromotionGate.unmetPrerequisites).toEqual(
+			expect.arrayContaining([
+				"v1_markout_30s_n_20_lt_30",
+				"v1_markout_60s_n_20_lt_30",
+				"v1_not_improved_vs_v0",
+			]),
+		);
+	});
+
+	it("rejects empty-string billingAccountId bypass, ignores config plannerDigest fallback, and maps net-pnl refusal reasons", () => {
+		expect(
+			parseAlgorithmLaneMetadata(
+				{
+					algorithms: [
+						{
+							algorithmId: "poly.market-maker.two-sided",
+							effectiveConfig: {
+								plannerDigest: "config-should-never-supply-digest",
+								config: {
+									engineVersion: "v1",
+									realizedLegCap: false,
+									plannerDigest: "config-inner-should-never-supply-digest",
+								},
+							},
+						},
+					],
+				},
+				{
+					billingAccountId: "",
+					lokiRankLines: [
+						{
+							line: JSON.stringify({
+								event: "poly.market_maker.rank",
+								time: "2026-12-16T01:05:00.000Z",
+								billing_account_id: "cbc751e0-e86f-48bb-9655-891e2be67ba5",
+								planner_digest: "c411a80489fcf13d13e582a3fdbafce85b7758db",
+							}),
+						},
+					],
+				},
+			),
+		).toEqual({
+			engineVersion: "v1",
+			plannerDigest: null,
+			plannerDigestConflict: false,
+			plannerDigestUnavailableReason: null,
+			realizedLegCap: false,
+		});
+
+		expect(
+			extractAlgorithmNetPnlUnavailableReason({
+				modes: ["live"],
+				settled: { markets: 0, net_pnl_usdc: null },
+			}),
+		).toBe("no_settled_markets_in_window");
+		expect(
+			extractAlgorithmNetPnlUnavailableReason({
+				modes: ["live"],
+				settled: { markets: 3, unknown_fee_fills: 2, net_pnl_usdc: null },
+			}),
+		).toBe("unknown_fee_fills");
+		expect(
+			extractAlgorithmNetPnlUnavailableReason({
+				modes: ["live"],
+				settled: { markets: 3, lookback_complete: false, net_pnl_usdc: null },
+			}),
+		).toBe("lookback_incomplete");
+		expect(
+			extractAlgorithmNetPnlUnavailableReason({
+				modes: ["live", "paper"],
+				settled: { markets: 3, net_pnl_usdc: null },
+			}),
+		).toBe("mixed_ledger_modes");
 	});
 });

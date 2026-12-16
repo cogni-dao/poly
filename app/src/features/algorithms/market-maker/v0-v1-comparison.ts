@@ -18,6 +18,7 @@
 import {
 	type CancelHealthInput,
 	collectConditionGroups,
+	DEFAULT_MARKOUT_MIN_SAMPLES,
 	type MakerFillInput,
 	type MakerTradePrint,
 	type MarketMark,
@@ -253,6 +254,9 @@ function summarizeMarkoutHorizon(input: {
 	const proxyDeltas: number[] = [];
 	let missingCount = 0;
 	let partial = false;
+	const truncatedTradeConditions = new Set(
+		Array.from(input.truncatedTradeConditions, normalizeConditionKey),
+	);
 
 	// Pre-index & sort per (condition, tokenId) once to stay O(P log P + F).
 	const sortedMidsByKey = new Map<string, readonly BookMidSample[]>();
@@ -349,7 +353,10 @@ function summarizeMarkoutHorizon(input: {
 		const cid = normalizeConditionKey(fill.conditionId);
 		if (!cid || input.contaminated.has(cid)) continue;
 		const targetTs = fill.timestampMs + input.horizonMs;
-		if (targetTs > input.untilMs) continue;
+		if (targetTs > input.untilMs) {
+			missingCount += 1;
+			continue;
+		}
 
 		const key = `${cid}|${fill.tokenId}`;
 		const mids = sortedMidsByKey.get(key);
@@ -361,7 +368,7 @@ function summarizeMarkoutHorizon(input: {
 			}
 		}
 
-		if (input.truncatedTradeConditions.has(cid)) partial = true;
+		if (truncatedTradeConditions.has(cid)) partial = true;
 		const prints = sortedTradesByKey.get(key);
 		if (prints) {
 			const proxy = resolveFromTrades(prints, fill.timestampMs, targetTs);
@@ -840,9 +847,14 @@ export function compareMarketMakerVersions(input: {
 		unmetPrerequisites.push(
 			`v0_planner_digest_${v0.plannerDigestUnavailableReason}`,
 		);
+	} else if (!v0.plannerDigest) {
+		unmetPrerequisites.push("v0_planner_digest_missing");
 	}
 	if (v0.plannerDigestConflict) {
 		unmetPrerequisites.push("v0_multiple_planner_digests_in_window");
+	}
+	if (v0.inventory.settledMarkets < 1 || v0.inventory.totalFills < 1) {
+		unmetPrerequisites.push("v0_baseline_insufficient");
 	}
 	if (v0.reconciliation.status !== "matched") {
 		unmetPrerequisites.push(
@@ -898,6 +910,10 @@ export function compareMarketMakerVersions(input: {
 				? "v1_markout_30s_missing"
 				: "v1_markout_30s_partial",
 		);
+	} else if (v1.markout30s.n < DEFAULT_MARKOUT_MIN_SAMPLES) {
+		unmetPrerequisites.push(
+			`v1_markout_30s_n_${v1.markout30s.n}_lt_${DEFAULT_MARKOUT_MIN_SAMPLES}`,
+		);
 	} else if (v1.markout30s.mean < 0) {
 		unmetPrerequisites.push(
 			`v1_markout_30s_negative:${v1.markout30s.mean.toFixed(4)}`,
@@ -911,10 +927,40 @@ export function compareMarketMakerVersions(input: {
 				? "v1_markout_60s_missing"
 				: "v1_markout_60s_partial",
 		);
+	} else if (v1.markout60s.n < DEFAULT_MARKOUT_MIN_SAMPLES) {
+		unmetPrerequisites.push(
+			`v1_markout_60s_n_${v1.markout60s.n}_lt_${DEFAULT_MARKOUT_MIN_SAMPLES}`,
+		);
 	} else if (v1.markout60s.mean < 0) {
 		unmetPrerequisites.push(
 			`v1_markout_60s_negative:${v1.markout60s.mean.toFixed(4)}`,
 		);
+	}
+	const hasValidV0Baseline =
+		v0.inventory.settledMarkets >= 1 && v0.inventory.totalFills >= 1;
+	if (hasValidV0Baseline) {
+		const adverseSelectionImproved =
+			v1.markout60s.source === "book_mid" &&
+			v0.markout60s.source === "book_mid" &&
+			v1.markout60s.mean !== null &&
+			v0.markout60s.mean !== null &&
+			v1.markout60s.mean > v0.markout60s.mean;
+		const matchRatioImproved =
+			v1.inventory.matchedShareRatio !== null &&
+			v0.inventory.matchedShareRatio !== null &&
+			v1.inventory.matchedShareRatio > v0.inventory.matchedShareRatio;
+		const unmatchedPerMarketImproved =
+			v1.inventory.cohortMarkets > 0 &&
+			v0.inventory.cohortMarkets > 0 &&
+			v1.inventory.unmatchedExposureUsd / v1.inventory.cohortMarkets <
+				v0.inventory.unmatchedExposureUsd / v0.inventory.cohortMarkets;
+		if (
+			!adverseSelectionImproved &&
+			!matchRatioImproved &&
+			!unmatchedPerMarketImproved
+		) {
+			unmetPrerequisites.push("v1_not_improved_vs_v0");
+		}
 	}
 	if (v1.windowNetPnl.status !== "available") {
 		unmetPrerequisites.push(

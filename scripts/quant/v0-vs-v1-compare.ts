@@ -18,7 +18,6 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-	computeMakerNightStartMs,
 	type MakerFillInput,
 	type MakerTradePrint,
 	type MarketMark,
@@ -100,7 +99,10 @@ function extractPlannerDigestFromLokiLines(
 		if (rec.phase === "entry_scan" || rec.phase === "entry_scan_incomplete") {
 			continue;
 		}
-		if (billingAccountId && rec.billing_account_id !== billingAccountId) {
+		if (
+			billingAccountId !== undefined &&
+			rec.billing_account_id !== billingAccountId
+		) {
 			continue;
 		}
 		const digest = asNonEmptyString(rec.planner_digest);
@@ -114,6 +116,26 @@ function extractPlannerDigestFromLokiLines(
 			: null,
 		conflict: distinct.size > 1,
 	};
+}
+
+/**
+ * Extract the refusal reason from a `poly.account.algorithm-net-pnl.v1` response when `settled.net_pnl_usdc` is null.
+ */
+export function extractAlgorithmNetPnlUnavailableReason(data: unknown): string {
+	const root = asRecord(data);
+	const settled = asRecord(root?.settled);
+	const posInt = (v: unknown) => typeof v === "number" && v > 0;
+	if (posInt(settled?.unknown_fee_fills)) return "unknown_fee_fills";
+	if (posInt(settled?.fill_size_unknown)) return "fill_size_unknown";
+	if (posInt(settled?.net_short_tokens)) return "net_short_tokens";
+	if (posInt(settled?.outcome_conflicts)) return "outcome_conflicts";
+	if (posInt(settled?.lookback_truncated)) return "lookback_truncated";
+	if (settled?.lookback_complete === false) return "lookback_incomplete";
+	if (Array.isArray(root?.modes) && root.modes.length > 1) {
+		return "mixed_ledger_modes";
+	}
+	if (settled?.markets === 0) return "no_settled_markets_in_window";
+	return "net_pnl_unavailable";
 }
 
 /**
@@ -172,8 +194,6 @@ export function parseAlgorithmLaneMetadata(
 	const plannerDigest =
 		asNonEmptyString(telemetry?.plannerDigest) ??
 		fromLines.plannerDigest ??
-		asNonEmptyString(effective?.plannerDigest) ??
-		asNonEmptyString(cfg?.plannerDigest) ??
 		null;
 	return {
 		engineVersion,
@@ -312,7 +332,6 @@ async function gatherLaneInput(
 		: {};
 	const sinceIso = new Date(sinceMs).toISOString();
 	const untilIso = new Date(untilMs).toISOString();
-	const nightStartMs = computeMakerNightStartMs(untilMs);
 	const canCallWindowPnl = untilMs - sinceMs <= MAX_ALGO_PNL_WINDOW_MS;
 
 	const unavailable = (error: string) =>
@@ -346,7 +365,7 @@ async function gatherLaneInput(
 					target.nodeUrl,
 					target.billingAccountId,
 					headers,
-					Math.min(sinceMs, nightStartMs),
+					sinceMs,
 				)
 			: Promise.resolve({
 					writerGuardStatus: "unavailable" as const,
@@ -447,11 +466,12 @@ async function gatherLaneInput(
 			};
 	const makerFills =
 		writerGuardStatus === "applied"
-			? activityRes.fills.filter((f) =>
-					recentAttempts.makerConditions.has(
-						normalizeConditionKey(f.conditionId),
-					),
-				)
+			? activityRes.fills.filter((f) => {
+					const cid = normalizeConditionKey(f.conditionId);
+					return (
+						!contaminated.has(cid) && recentAttempts.makerConditions.has(cid)
+					);
+				})
 			: [];
 
 	const ledgerLegs: LedgerLegSummary[] | null =
@@ -477,7 +497,7 @@ async function gatherLaneInput(
 			operatorKey,
 			target.billingAccountId,
 			control.resolvedBuildSha,
-			Math.min(sinceMs, nightStartMs),
+			sinceMs,
 			untilMs,
 		),
 		readLokiPlannerDigest(
@@ -511,14 +531,9 @@ async function gatherLaneInput(
 			};
 
 	const pnlSettled = pnlRes.ok ? asRecord(pnlRes.data?.settled) : null;
-	const pnlFallbackReason =
-		asNonEmptyString(pnlRes.data?.reason) ??
-		asNonEmptyString(pnlSettled?.reason) ??
-		(pnlRes.data?.lookback_complete === false
-			? "lookback_incomplete"
-			: asNonEmptyString(pnlRes.data?.status) && pnlRes.data?.status !== "ok"
-				? String(pnlRes.data?.status)
-				: "no_settled_markets_in_window");
+	const pnlFallbackReason = pnlRes.ok
+		? extractAlgorithmNetPnlUnavailableReason(pnlRes.data)
+		: (pnlRes.error ?? "algorithm_net_pnl_unavailable");
 	const windowNetPnl =
 		pnlRes.ok && typeof pnlSettled?.net_pnl_usdc === "number"
 			? {
@@ -529,9 +544,7 @@ async function gatherLaneInput(
 			: {
 					status: "unavailable" as const,
 					valueUsdc: null,
-					reason: pnlRes.ok
-						? pnlFallbackReason
-						: (pnlRes.error ?? "algorithm_net_pnl_unavailable"),
+					reason: pnlFallbackReason,
 				};
 
 	const goalBound = goalsRes.ok
@@ -690,15 +703,14 @@ async function main(): Promise<void> {
 		},
 	});
 
+	if (args.json) {
+		console.log(JSON.stringify(report, null, 2));
+		return;
+	}
 	if (rn1Res.error || rn1Res.truncated) {
 		console.warn(
 			`[rn1_benchmark] incomplete: error=${String(rn1Res.error)} truncated=${String(rn1Res.truncated)}`,
 		);
-	}
-
-	if (args.json) {
-		console.log(JSON.stringify(report, null, 2));
-		return;
 	}
 
 	const fmt = (s: typeof report.v0) =>
