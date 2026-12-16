@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { GrantRevokedError } from "@cogni/scheduler-core";
 import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -135,7 +136,7 @@ describe("handleMakerQuantReviewTick", () => {
 			const createPendingRequest = vi.fn().mockResolvedValue(undefined);
 			const finalizeRequest = vi.fn().mockResolvedValue(undefined);
 			const validateGrantForScope = scenario.grantReject
-				? vi.fn().mockRejectedValue(new Error("revoked"))
+				? vi.fn().mockRejectedValue(new GrantRevokedError(GRANT_ID, new Date()))
 				: vi.fn().mockResolvedValue(undefined);
 
 			const res = await handleMakerQuantReviewTick(
@@ -177,6 +178,47 @@ describe("handleMakerQuantReviewTick", () => {
 				scenario.name,
 			).toBe(true);
 		}
+	});
+
+	it("rethrows transient non-grant errors from validateGrantForScope without returning 403 or poisoning executionRequestPort", async () => {
+		const { log, events } = createTestLogger();
+		const createPendingRequest = vi.fn();
+		const finalizeRequest = vi.fn();
+		const dbCapacityError = Object.assign(
+			new Error('too many connections for role "service_poly"'),
+			{ code: "53300" },
+		);
+
+		await expect(
+			handleMakerQuantReviewTick(
+				{
+					environment: "production",
+					nodeId: NODE_ID,
+					schedulerToken: "secret-token",
+					executionGrantWorkerPort: {
+						validateGrantForScope: vi.fn().mockRejectedValue(dbCapacityError),
+					},
+					executionRequestPort: {
+						checkIdempotency: vi.fn().mockResolvedValue({ status: "new" }),
+						createPendingRequest,
+						finalizeRequest,
+					},
+					runReview: vi.fn(),
+				},
+				{
+					authorizationHeader: "Bearer secret-token",
+					idempotencyKey: validKey,
+					readBody: async () => ({ executionGrantId: GRANT_ID }),
+					log,
+					reqId: "req-53300",
+					routeId: "quant.maker_review.internal",
+				},
+			),
+		).rejects.toBe(dbCapacityError);
+
+		expect(createPendingRequest).not.toHaveBeenCalled();
+		expect(finalizeRequest).not.toHaveBeenCalled();
+		expect(events).toHaveLength(0);
 	});
 
 	it("returns 401 without Bearer verification when scheduler token is invalid", async () => {

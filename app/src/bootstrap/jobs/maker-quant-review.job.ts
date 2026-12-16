@@ -31,7 +31,14 @@ import type {
 	PolyAccountAlgorithmsResponse,
 	PolyAccountMakerLedgerSnapshotResponse,
 } from "@cogni/poly-node-contracts";
-import type { ScheduleControlPort } from "@cogni/scheduler-core";
+import {
+	isGrantExpiredError,
+	isGrantNodeMismatchError,
+	isGrantNotFoundError,
+	isGrantRevokedError,
+	isGrantScopeMismatchError,
+	type ScheduleControlPort,
+} from "@cogni/scheduler-core";
 import type { Logger } from "pino";
 import { z } from "zod";
 import { GammaLiveGameClient } from "@/adapters/server/market-data/gamma-live-game";
@@ -628,6 +635,33 @@ export interface HandleMakerQuantReviewTickDeps {
 	readonly runReview: () => Promise<MakerQuantReviewExecutionResult>;
 }
 
+function isGrantValidationError(error: unknown): boolean {
+	return (
+		isGrantNotFoundError(error) ||
+		isGrantExpiredError(error) ||
+		isGrantRevokedError(error) ||
+		isGrantScopeMismatchError(error) ||
+		isGrantNodeMismatchError(error)
+	);
+}
+
+async function claimPendingExecutionRequest(
+	port: HandleMakerQuantReviewTickDeps["executionRequestPort"],
+	key: string,
+	requestHash: string,
+): Promise<boolean> {
+	try {
+		await port.createPendingRequest(key, requestHash, randomUUID(), null);
+		return true;
+	} catch (error) {
+		const raced = await port.checkIdempotency(key, requestHash);
+		if (raced.status !== "new") {
+			return false;
+		}
+		throw error;
+	}
+}
+
 export async function handleMakerQuantReviewTick(
 	deps: HandleMakerQuantReviewTickDeps,
 	input: {
@@ -687,22 +721,53 @@ export async function handleMakerQuantReviewTick(
 		return { status: 422, body: { error: "dispatch_payload_mismatch" } };
 	}
 
+	// Validate the grant before claiming idempotency so transient DB/pool errors
+	// (e.g. Postgres 53300) propagate as 500s without poisoning execution_requests.
 	try {
-		await deps.executionRequestPort.createPendingRequest(
-			key,
-			requestHash,
-			randomUUID(),
-			null,
+		await deps.executionGrantWorkerPort.validateGrantForScope(
+			SYSTEM_ACTOR,
+			deps.nodeId,
+			parsed.data.executionGrantId,
+			`task:dispatch:${deps.nodeId}:${MAKER_QUANT_REVIEW_ROUTE}`,
 		);
 	} catch (error) {
-		const raced = await deps.executionRequestPort.checkIdempotency(
+		if (!isGrantValidationError(error)) {
+			throw error;
+		}
+		const claimed = await claimPendingExecutionRequest(
+			deps.executionRequestPort,
 			key,
 			requestHash,
 		);
-		if (raced.status !== "new") {
+		if (!claimed) {
 			return { status: 409, body: { error: "dispatch_pending" } };
 		}
-		throw error;
+		await deps.executionRequestPort.finalizeRequest(key, {
+			ok: false,
+			errorCode: "execution_grant_unavailable",
+		});
+		input.log.warn(
+			{
+				event: EVENT_NAMES.POLY_MAKER_QUANT_REPORT,
+				reqId: input.reqId,
+				routeId: input.routeId,
+				status: "refused",
+				reason: "execution_grant_unavailable",
+				grantError: error instanceof Error ? error.name : String(error),
+				environment: deps.environment ?? null,
+			},
+			"maker quant review refused: execution_grant_unavailable",
+		);
+		return { status: 403, body: { error: "execution_grant_unavailable" } };
+	}
+
+	const claimed = await claimPendingExecutionRequest(
+		deps.executionRequestPort,
+		key,
+		requestHash,
+	);
+	if (!claimed) {
+		return { status: 409, body: { error: "dispatch_pending" } };
 	}
 
 	let finalized = false;
@@ -713,29 +778,6 @@ export async function handleMakerQuantReviewTick(
 	};
 
 	try {
-		try {
-			await deps.executionGrantWorkerPort.validateGrantForScope(
-				SYSTEM_ACTOR,
-				deps.nodeId,
-				parsed.data.executionGrantId,
-				`task:dispatch:${deps.nodeId}:${MAKER_QUANT_REVIEW_ROUTE}`,
-			);
-		} catch {
-			await finalize(false, "execution_grant_unavailable");
-			input.log.warn(
-				{
-					event: EVENT_NAMES.POLY_MAKER_QUANT_REPORT,
-					reqId: input.reqId,
-					routeId: input.routeId,
-					status: "refused",
-					reason: "execution_grant_unavailable",
-					environment: deps.environment ?? null,
-				},
-				"maker quant review refused: execution_grant_unavailable",
-			);
-			return { status: 403, body: { error: "execution_grant_unavailable" } };
-		}
-
 		if (deps.environment !== "production") {
 			await finalize(false, "non_production_env");
 			input.log.warn(
