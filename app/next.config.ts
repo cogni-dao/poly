@@ -10,6 +10,11 @@ const nextConfig: NextConfig = {
   // Prevent Turbopack from bundling (and per-route duplicating) heavy server-only
   // packages. These resolve as Node.js requires at runtime instead. (spike.0203)
   serverExternalPackages: [
+    // Local startup already builds this server-only runtime. Keep its LangChain
+    // dependency graph and the OTel SDK out of every cold development bundle.
+    ...(process.env.NODE_ENV === "development"
+      ? ["@cogni/langgraph-graphs", "@opentelemetry/sdk-node"]
+      : []),
     // Native addons / build-tool incompatible
     "dockerode",
     "ssh2",
@@ -81,9 +86,10 @@ const nextConfig: NextConfig = {
     ],
   },
   experimental: {
-    // Enable server-side source maps so production stack traces are readable.
+    // Enable server-side source maps only in production so `next dev` stops
+    // holding full monorepo SSR sourcemaps in Turbopack RAM.
     // Does NOT expose maps to the browser (productionBrowserSourceMaps defaults to false).
-    serverSourceMaps: true,
+    serverSourceMaps: process.env.NODE_ENV === "production",
   },
 };
 
