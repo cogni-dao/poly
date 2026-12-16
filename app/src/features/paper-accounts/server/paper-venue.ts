@@ -41,12 +41,25 @@
  */
 
 import {
-  polyCopyTradeFills,
-  polyWalletConnections,
-  polyWalletGrants,
+	polyCopyTradeFills,
+	polyWalletConnections,
+	polyWalletGrants,
 } from "@cogni/poly-db-schema";
-import type { AuthorizationFailure, OrderIntentSummary } from "@cogni/poly-wallet";
-import { and, count, desc, eq, gte, inArray, isNull, sql, sum } from "drizzle-orm";
+import type {
+	AuthorizationFailure,
+	OrderIntentSummary,
+} from "@cogni/poly-wallet";
+import {
+	and,
+	count,
+	desc,
+	eq,
+	gte,
+	inArray,
+	isNull,
+	sql,
+	sum,
+} from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
 import { PAPER_CONNECTION_KIND } from "./provision-paper-account";
@@ -57,10 +70,10 @@ import { PAPER_CONNECTION_KIND } from "./provision-paper-account";
  * concurrent pending orders race past a cap.
  */
 const IN_FLIGHT_FILL_STATUSES = [
-  "pending",
-  "open",
-  "filled",
-  "partial",
+	"pending",
+	"open",
+	"filled",
+	"partial",
 ] as const;
 
 /** `poly_copy_trade_{fills,decisions}.mode` value for simulated execution. */
@@ -68,21 +81,21 @@ const PAPER_LEDGER_MODE = "paper";
 
 /** Identity of one tenant's paper account, read off its connection row. */
 export interface PaperAccountIdentity {
-  readonly connectionId: string;
-  /**
-   * The synthetic address the account trades under. Address-shaped so every
-   * existing `lower(address)` join keeps working; NOT a keypair — nothing may
-   * sign for, fund, or observe it on chain.
-   */
-  readonly funderAddress: `0x${string}`;
-  /** Fixed-point USDC the account started with. */
-  readonly seedUsdc: string;
+	readonly connectionId: string;
+	/**
+	 * The synthetic address the account trades under. Address-shaped so every
+	 * existing `lower(address)` join keeps working; NOT a keypair — nothing may
+	 * sign for, fund, or observe it on chain.
+	 */
+	readonly funderAddress: `0x${string}`;
+	/** Fixed-point USDC the account started with. */
+	readonly seedUsdc: string;
 }
 
 /** Decision for one paper intent. No signing context exists to return. */
 export type PaperAuthorizeResult =
-  | { readonly ok: true; readonly grantId: string }
-  | { readonly ok: false; readonly reason: AuthorizationFailure };
+	| { readonly ok: true; readonly grantId: string }
+	| { readonly ok: false; readonly reason: AuthorizationFailure };
 
 /**
  * Thrown by `resolveAccount` when the tenant has no usable paper account.
@@ -90,38 +103,38 @@ export type PaperAuthorizeResult =
  * absence of the account the decision would be about.
  */
 export class PaperAccountUnavailableError extends Error {
-  constructor(
-    public readonly billingAccountId: string,
-    public readonly reason: "no_connection" | "backend_unreachable",
-    cause?: unknown
-  ) {
-    super(
-      `poly paper account unavailable for billingAccountId=${billingAccountId} (${reason})`
-    );
-    this.name = "PaperAccountUnavailableError";
-    if (cause !== undefined) this.cause = cause;
-  }
+	constructor(
+		public readonly billingAccountId: string,
+		public readonly reason: "no_connection" | "backend_unreachable",
+		cause?: unknown,
+	) {
+		super(
+			`poly paper account unavailable for billingAccountId=${billingAccountId} (${reason})`,
+		);
+		this.name = "PaperAccountUnavailableError";
+		if (cause !== undefined) this.cause = cause;
+	}
 }
 
 /** The paper venue's authorization + identity surface. */
 export interface PaperVenuePort {
-  /** @throws {PaperAccountUnavailableError} when no active paper row exists. */
-  resolveAccount(billingAccountId: string): Promise<PaperAccountIdentity>;
-  /** Real grant decision for a paper intent. Never throws on a denial. */
-  authorizeIntent(
-    billingAccountId: string,
-    intent: OrderIntentSummary
-  ): Promise<PaperAuthorizeResult>;
+	/** @throws {PaperAccountUnavailableError} when no active paper row exists. */
+	resolveAccount(billingAccountId: string): Promise<PaperAccountIdentity>;
+	/** Real grant decision for a paper intent. Never throws on a denial. */
+	authorizeIntent(
+		billingAccountId: string,
+		intent: OrderIntentSummary,
+	): Promise<PaperAuthorizeResult>;
 }
 
 /** The subset of a grant row the decision depends on. */
 export interface PaperGrantFacts {
-  readonly id: string;
-  readonly scopes: readonly string[];
-  readonly perOrderUsdcCap: number;
-  readonly dailyUsdcCap: number;
-  readonly hourlyFillsCap: number;
-  readonly expiresAt: Date | null;
+	readonly id: string;
+	readonly scopes: readonly string[];
+	readonly perOrderUsdcCap: number;
+	readonly dailyUsdcCap: number;
+	readonly hourlyFillsCap: number;
+	readonly expiresAt: Date | null;
 }
 
 /**
@@ -133,31 +146,31 @@ export interface PaperGrantFacts {
  * @public
  */
 export function evaluatePaperGrantPreconditions(input: {
-  intent: OrderIntentSummary;
-  tradingApprovalsReadyAt: Date | null;
-  grant: PaperGrantFacts | null;
-  now: Date;
+	intent: OrderIntentSummary;
+	tradingApprovalsReadyAt: Date | null;
+	grant: PaperGrantFacts | null;
+	now: Date;
 }): PaperAuthorizeResult {
-  // APPROVALS_BEFORE_PLACE — paper needs no on-chain approvals and has the
-  // stamp written at provision time, so a NULL here means the row was not
-  // created by `provisionPaperAccount`. Deny rather than assume.
-  if (!input.tradingApprovalsReadyAt) {
-    return { ok: false, reason: "trading_not_ready" };
-  }
-  const grant = input.grant;
-  if (!grant) return { ok: false, reason: "no_active_grant" };
-  if (grant.expiresAt && grant.expiresAt.getTime() <= input.now.getTime()) {
-    return { ok: false, reason: "grant_expired" };
-  }
-  const requiredScope =
-    input.intent.side === "BUY" ? "poly:trade:buy" : "poly:trade:sell";
-  if (!grant.scopes.includes(requiredScope)) {
-    return { ok: false, reason: "scope_missing" };
-  }
-  if (input.intent.usdcAmount > grant.perOrderUsdcCap) {
-    return { ok: false, reason: "cap_exceeded_per_order" };
-  }
-  return { ok: true, grantId: grant.id };
+	// APPROVALS_BEFORE_PLACE — paper needs no on-chain approvals and has the
+	// stamp written at provision time, so a NULL here means the row was not
+	// created by `provisionPaperAccount`. Deny rather than assume.
+	if (!input.tradingApprovalsReadyAt) {
+		return { ok: false, reason: "trading_not_ready" };
+	}
+	const grant = input.grant;
+	if (!grant) return { ok: false, reason: "no_active_grant" };
+	if (grant.expiresAt && grant.expiresAt.getTime() <= input.now.getTime()) {
+		return { ok: false, reason: "grant_expired" };
+	}
+	const requiredScope =
+		input.intent.side === "BUY" ? "poly:trade:buy" : "poly:trade:sell";
+	if (!grant.scopes.includes(requiredScope)) {
+		return { ok: false, reason: "scope_missing" };
+	}
+	if (input.intent.usdcAmount > grant.perOrderUsdcCap) {
+		return { ok: false, reason: "cap_exceeded_per_order" };
+	}
+	return { ok: true, grantId: grant.id };
 }
 
 /**
@@ -166,18 +179,18 @@ export function evaluatePaperGrantPreconditions(input: {
  * @public
  */
 export function evaluatePaperCapWindows(input: {
-  intent: OrderIntentSummary;
-  grant: PaperGrantFacts;
-  spent24hUsdc: number;
-  fillsLastHour: number;
+	intent: OrderIntentSummary;
+	grant: PaperGrantFacts;
+	spent24hUsdc: number;
+	fillsLastHour: number;
 }): PaperAuthorizeResult {
-  if (input.spent24hUsdc + input.intent.usdcAmount > input.grant.dailyUsdcCap) {
-    return { ok: false, reason: "cap_exceeded_daily" };
-  }
-  if (input.fillsLastHour >= input.grant.hourlyFillsCap) {
-    return { ok: false, reason: "cap_exceeded_hourly_fills" };
-  }
-  return { ok: true, grantId: input.grant.id };
+	if (input.spent24hUsdc + input.intent.usdcAmount > input.grant.dailyUsdcCap) {
+		return { ok: false, reason: "cap_exceeded_daily" };
+	}
+	if (input.fillsLastHour >= input.grant.hourlyFillsCap) {
+		return { ok: false, reason: "cap_exceeded_hourly_fills" };
+	}
+	return { ok: true, grantId: input.grant.id };
 }
 
 /**
@@ -190,166 +203,171 @@ export function evaluatePaperCapWindows(input: {
  * @public
  */
 export function createPaperVenue(deps: {
-  db: PostgresJsDatabase<Record<string, unknown>>;
-  now?: () => Date;
+	db: PostgresJsDatabase<Record<string, unknown>>;
+	hotPathDb?: PostgresJsDatabase<Record<string, unknown>>;
+	now?: () => Date;
 }): PaperVenuePort {
-  const now = deps.now ?? (() => new Date());
+	const now = deps.now ?? (() => new Date());
+	const authDb = deps.hotPathDb ?? deps.db;
 
-  async function readPaperConnection(billingAccountId: string): Promise<{
-    id: string;
-    funderAddress: string | null;
-    paperSeedUsdc: string | null;
-    tradingApprovalsReadyAt: Date | null;
-  } | null> {
-    const rows = await deps.db
-      .select({
-        id: polyWalletConnections.id,
-        funderAddress: polyWalletConnections.funderAddress,
-        paperSeedUsdc: polyWalletConnections.paperSeedUsdc,
-        tradingApprovalsReadyAt: polyWalletConnections.tradingApprovalsReadyAt,
-      })
-      .from(polyWalletConnections)
-      .where(
-        and(
-          eq(polyWalletConnections.billingAccountId, billingAccountId),
-          // PAPER_ROWS_ONLY.
-          eq(polyWalletConnections.kind, PAPER_CONNECTION_KIND),
-          isNull(polyWalletConnections.revokedAt)
-        )
-      )
-      .limit(1);
-    return rows[0] ?? null;
-  }
+	async function readPaperConnection(
+		db: PostgresJsDatabase<Record<string, unknown>>,
+		billingAccountId: string,
+	): Promise<{
+		id: string;
+		funderAddress: string | null;
+		paperSeedUsdc: string | null;
+		tradingApprovalsReadyAt: Date | null;
+	} | null> {
+		const rows = await db
+			.select({
+				id: polyWalletConnections.id,
+				funderAddress: polyWalletConnections.funderAddress,
+				paperSeedUsdc: polyWalletConnections.paperSeedUsdc,
+				tradingApprovalsReadyAt: polyWalletConnections.tradingApprovalsReadyAt,
+			})
+			.from(polyWalletConnections)
+			.where(
+				and(
+					eq(polyWalletConnections.billingAccountId, billingAccountId),
+					// PAPER_ROWS_ONLY.
+					eq(polyWalletConnections.kind, PAPER_CONNECTION_KIND),
+					isNull(polyWalletConnections.revokedAt),
+				),
+			)
+			.limit(1);
+		return rows[0] ?? null;
+	}
 
-  return {
-    async resolveAccount(
-      billingAccountId: string
-    ): Promise<PaperAccountIdentity> {
-      let row: Awaited<ReturnType<typeof readPaperConnection>>;
-      try {
-        row = await readPaperConnection(billingAccountId);
-      } catch (err) {
-        throw new PaperAccountUnavailableError(
-          billingAccountId,
-          "backend_unreachable",
-          err
-        );
-      }
-      if (!row) {
-        throw new PaperAccountUnavailableError(
-          billingAccountId,
-          "no_connection"
-        );
-      }
-      // `provisionPaperAccount` writes both columns on every paper row, and
-      // 0082's `paper_requires_seed` CHECK holds the seed non-null. A NULL
-      // here means the row was hand-written around both — surface it instead
-      // of substituting a value.
-      if (!row.funderAddress || row.paperSeedUsdc === null) {
-        throw new PaperAccountUnavailableError(
-          billingAccountId,
-          "no_connection"
-        );
-      }
-      return {
-        connectionId: row.id,
-        funderAddress: row.funderAddress as `0x${string}`,
-        seedUsdc: row.paperSeedUsdc,
-      };
-    },
+	return {
+		async resolveAccount(
+			billingAccountId: string,
+		): Promise<PaperAccountIdentity> {
+			let row: Awaited<ReturnType<typeof readPaperConnection>>;
+			try {
+				row = await readPaperConnection(deps.db, billingAccountId);
+			} catch (err) {
+				throw new PaperAccountUnavailableError(
+					billingAccountId,
+					"backend_unreachable",
+					err,
+				);
+			}
+			if (!row) {
+				throw new PaperAccountUnavailableError(
+					billingAccountId,
+					"no_connection",
+				);
+			}
+			// `provisionPaperAccount` writes both columns on every paper row, and
+			// 0082's `paper_requires_seed` CHECK holds the seed non-null. A NULL
+			// here means the row was hand-written around both — surface it instead
+			// of substituting a value.
+			if (!row.funderAddress || row.paperSeedUsdc === null) {
+				throw new PaperAccountUnavailableError(
+					billingAccountId,
+					"no_connection",
+				);
+			}
+			return {
+				connectionId: row.id,
+				funderAddress: row.funderAddress as `0x${string}`,
+				seedUsdc: row.paperSeedUsdc,
+			};
+		},
 
-    async authorizeIntent(
-      billingAccountId: string,
-      intent: OrderIntentSummary
-    ): Promise<PaperAuthorizeResult> {
-      try {
-        const connection = await readPaperConnection(billingAccountId);
-        if (!connection) return { ok: false, reason: "no_connection" };
+		async authorizeIntent(
+			billingAccountId: string,
+			intent: OrderIntentSummary,
+		): Promise<PaperAuthorizeResult> {
+			try {
+				const connection = await readPaperConnection(authDb, billingAccountId);
+				if (!connection) return { ok: false, reason: "no_connection" };
 
-        const grantRows = await deps.db
-          .select({
-            id: polyWalletGrants.id,
-            scopes: polyWalletGrants.scopes,
-            perOrderUsdcCap: polyWalletGrants.perOrderUsdcCap,
-            dailyUsdcCap: polyWalletGrants.dailyUsdcCap,
-            hourlyFillsCap: polyWalletGrants.hourlyFillsCap,
-            expiresAt: polyWalletGrants.expiresAt,
-          })
-          .from(polyWalletGrants)
-          .where(
-            and(
-              eq(polyWalletGrants.billingAccountId, billingAccountId),
-              eq(polyWalletGrants.walletConnectionId, connection.id),
-              isNull(polyWalletGrants.revokedAt)
-            )
-          )
-          .orderBy(desc(polyWalletGrants.createdAt))
-          .limit(1);
+				const grantRows = await authDb
+					.select({
+						id: polyWalletGrants.id,
+						scopes: polyWalletGrants.scopes,
+						perOrderUsdcCap: polyWalletGrants.perOrderUsdcCap,
+						dailyUsdcCap: polyWalletGrants.dailyUsdcCap,
+						hourlyFillsCap: polyWalletGrants.hourlyFillsCap,
+						expiresAt: polyWalletGrants.expiresAt,
+					})
+					.from(polyWalletGrants)
+					.where(
+						and(
+							eq(polyWalletGrants.billingAccountId, billingAccountId),
+							eq(polyWalletGrants.walletConnectionId, connection.id),
+							isNull(polyWalletGrants.revokedAt),
+						),
+					)
+					.orderBy(desc(polyWalletGrants.createdAt))
+					.limit(1);
 
-        const grantRow = grantRows[0];
-        const grant: PaperGrantFacts | null = grantRow
-          ? {
-              id: grantRow.id,
-              scopes: grantRow.scopes,
-              perOrderUsdcCap: Number(grantRow.perOrderUsdcCap),
-              dailyUsdcCap: Number(grantRow.dailyUsdcCap),
-              hourlyFillsCap: grantRow.hourlyFillsCap,
-              expiresAt: grantRow.expiresAt,
-            }
-          : null;
+				const grantRow = grantRows[0];
+				const grant: PaperGrantFacts | null = grantRow
+					? {
+							id: grantRow.id,
+							scopes: grantRow.scopes,
+							perOrderUsdcCap: Number(grantRow.perOrderUsdcCap),
+							dailyUsdcCap: Number(grantRow.dailyUsdcCap),
+							hourlyFillsCap: grantRow.hourlyFillsCap,
+							expiresAt: grantRow.expiresAt,
+						}
+					: null;
 
-        const preconditions = evaluatePaperGrantPreconditions({
-          intent,
-          tradingApprovalsReadyAt: connection.tradingApprovalsReadyAt,
-          grant,
-          now: now(),
-        });
-        if (!preconditions.ok || grant === null) return preconditions;
+				const preconditions = evaluatePaperGrantPreconditions({
+					intent,
+					tradingApprovalsReadyAt: connection.tradingApprovalsReadyAt,
+					grant,
+					now: now(),
+				});
+				if (!preconditions.ok || grant === null) return preconditions;
 
-        // CAPS_COUNT_INTENTS + CAP_WINDOWS_ARE_MODE_SCOPED. Filter on
-        // `created_at` (intent insertion), not `observed_at` (upstream fill
-        // time), so replayed historical target activity cannot backdate caps.
-        const [spendRow] = await deps.db
-          .select({
-            spent: sum(
-              sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`
-            ),
-          })
-          .from(polyCopyTradeFills)
-          .where(
-            and(
-              eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-              eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
-              gte(
-                polyCopyTradeFills.createdAt,
-                sql`now() - interval '24 hours'`
-              ),
-              inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES])
-            )
-          );
+				// CAPS_COUNT_INTENTS + CAP_WINDOWS_ARE_MODE_SCOPED. Filter on
+				// `created_at` (intent insertion), not `observed_at` (upstream fill
+				// time), so replayed historical target activity cannot backdate caps.
+				const [spendRow] = await authDb
+					.select({
+						spent: sum(
+							sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`,
+						),
+					})
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+							eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
+							gte(
+								polyCopyTradeFills.createdAt,
+								sql`now() - interval '24 hours'`,
+							),
+							inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES]),
+						),
+					);
 
-        const [rateRow] = await deps.db
-          .select({ n: count() })
-          .from(polyCopyTradeFills)
-          .where(
-            and(
-              eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-              eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
-              gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
-              inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES])
-            )
-          );
+				const [rateRow] = await authDb
+					.select({ n: count() })
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+							eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
+							gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
+							inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES]),
+						),
+					);
 
-        return evaluatePaperCapWindows({
-          intent,
-          grant,
-          spent24hUsdc: Number(spendRow?.spent ?? 0),
-          fillsLastHour: Number(rateRow?.n ?? 0),
-        });
-      } catch {
-        // FAIL_CLOSED — identical to the live adapter: any DB failure denies.
-        return { ok: false, reason: "backend_unreachable" };
-      }
-    },
-  };
+				return evaluatePaperCapWindows({
+					intent,
+					grant,
+					spent24hUsdc: Number(spendRow?.spent ?? 0),
+					fillsLastHour: Number(rateRow?.n ?? 0),
+				});
+			} catch {
+				// FAIL_CLOSED — identical to the live adapter: any DB failure denies.
+				return { ok: false, reason: "backend_unreachable" };
+			}
+		},
+	};
 }

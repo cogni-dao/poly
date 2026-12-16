@@ -156,12 +156,16 @@ export function startMarketMakerQuoteJob(
 		implementationRevision: deps.implementationRevision,
 		plannerDigest: deps.plannerDigest,
 		facts: deps.facts,
-		readMarketExposure: () =>
-			deps.ledger
-				.forTenant(tenant)
-				.marketExposure(
-					`prediction-market:polymarket:${assignment.conditionId}`,
-				),
+		readMarketExposure: () => {
+			const marketId = `prediction-market:polymarket:${assignment.conditionId}`;
+			return deps.ledger.readMakerMarketExposure
+				? deps.ledger.readMakerMarketExposure({
+						billing_account_id: tenant.billing_account_id,
+						created_by_user_id: tenant.created_by_user_id,
+						market_id: marketId,
+					})
+				: deps.ledger.forTenant(tenant).marketExposure(marketId);
+		},
 		now,
 	});
 	const baseLogger = deps.cancelAggregator

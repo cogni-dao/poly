@@ -23,9 +23,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Database } from "@/adapters/server/db/client";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { buildPositionGapBuyIntent } from "@/features/algorithms/copy-trade/runtime";
 import { projectPositionGapCohorts } from "@/features/algorithms/copy-trade";
 import {
+	buildPositionGapBuyIntent,
 	PositionGapReservationConflictError,
 	PositionGapRuntimeStore,
 } from "@/features/algorithms/copy-trade/runtime";
@@ -454,7 +454,9 @@ describe("position-gap runtime persistence", () => {
 			.from(polyPositionGapRuns)
 			.where(eq(polyPositionGapRuns.billingAccountId, accountA));
 		expect(runs.length).toBeGreaterThan(0);
-		expect(runs.every((run) => run.inputSnapshotId === algorithmHash)).toBe(true);
+		expect(runs.every((run) => run.inputSnapshotId === algorithmHash)).toBe(
+			true,
+		);
 		expect(runs.every((run) => run.targetSnapshot === null)).toBe(true);
 		await expect(
 			store.persistPlan({
@@ -951,14 +953,10 @@ describe("position-gap runtime persistence", () => {
 		expect(Number(cohort?.remainingShares)).toBe(6);
 		expect(Number(cohort?.openOrderShares)).toBe(0);
 		expect((await store.activeReservationTotals(scope)).budgetUsdc).toBe(2);
-		const runtime = await store.loadPlannerState(scope, [
-			"1006",
-		]);
+		const runtime = await store.loadPlannerState(scope, ["1006"]);
 		expect(runtime.cohorts[0]?.acquiredMirrorShares).toBe(4);
 		// story.5174: cohort reads are token-bounded; other tokens are not read.
-		expect(
-			(await store.loadPlannerState(scope, ["1007"])).cohorts,
-		).toEqual([]);
+		expect((await store.loadPlannerState(scope, ["1007"])).cohorts).toEqual([]);
 		expect((await store.loadPlannerState(scope)).cohorts).toEqual([]);
 		expect(runtime.activeBuys.map((entry) => entry.id)).toContain(buy.id);
 		await db.insert(polyCopyTradeFills).values({
@@ -1539,6 +1537,8 @@ describe("position-gap runtime persistence", () => {
 		};
 		const ledger = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: {
 				debug: () => undefined,
 				info: () => undefined,
@@ -1589,7 +1589,9 @@ describe("position-gap runtime persistence", () => {
 			.where(
 				eq(polyAlgorithmInputSnapshots.inputSnapshotId, ledgerSnapshotHash),
 			);
-		expect(durableInput?.canonicalInput).toEqual({ exact: "ledger-pre-dispatch" });
+		expect(durableInput?.canonicalInput).toEqual({
+			exact: "ledger-pre-dispatch",
+		});
 		await expect(
 			ledger.insertPending({
 				billing_account_id: accountA,
@@ -1614,7 +1616,10 @@ describe("position-gap runtime persistence", () => {
 					conditionId: "condition-collision",
 					cohortKey: "collision-cohort",
 					targetWallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
-					lineage: { ...algorithmLineage, input_snapshot_id: ledgerSnapshotHash },
+					lineage: {
+						...algorithmLineage,
+						input_snapshot_id: ledgerSnapshotHash,
+					},
 				}),
 			}),
 		).rejects.toThrow("algorithm_input_snapshot_collision");
@@ -1742,6 +1747,8 @@ describe("position-gap runtime persistence", () => {
 		};
 		const ledger = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: logger as never,
 			// MODE_STAMPED_FROM_ACCOUNT: the ledger resolves each write's mode from
 			// the writing row's own billing account rather than a process-wide env
@@ -1791,6 +1798,8 @@ describe("position-gap runtime persistence", () => {
 		};
 		const ledger = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: logger as never,
 			// MODE_STAMPED_FROM_ACCOUNT: the ledger resolves each write's mode from
 			// the writing row's own billing account rather than a process-wide env
@@ -1823,7 +1832,7 @@ describe("position-gap runtime persistence", () => {
 				price: "0.002",
 				shares: "12",
 				attributes: {
-          token_id: "9007199254740993",
+					token_id: "9007199254740993",
 					filled_size_usdc: 0.024,
 					realized_fill_source: "data_api_activity_position",
 				},
@@ -2012,6 +2021,8 @@ describe("position-gap runtime persistence", () => {
 		).toMatchObject({ from: "verified", to: "verified" });
 		const ledgerPort = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: {
 				debug: () => undefined,
 				info: () => undefined,

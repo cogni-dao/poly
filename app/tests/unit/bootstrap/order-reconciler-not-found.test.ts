@@ -83,7 +83,9 @@ function harness(
 		opts.closed === undefined ? true : opts.closed,
 	);
 	const getOrderTradesForTenant = vi.fn(opts.trades ?? (async () => fills()));
-	const getOrderForTenant = vi.fn(async () => ({ status: "not_found" as const }));
+	const getOrderForTenant = vi.fn(async () => ({
+		status: "not_found" as const,
+	}));
 	const onOrderChanged = vi.fn();
 	const deps = {
 		ledger: {
@@ -93,7 +95,9 @@ function harness(
 			markReconcileAttempted: vi.fn(async () => {}),
 		},
 		getOrderForTenant,
-		...(opts.wired === false ? {} : { readMarketClosed, getOrderTradesForTenant }),
+		...(opts.wired === false
+			? {}
+			: { readMarketClosed, getOrderTradesForTenant }),
 		onOrderChanged,
 		logger: { ...leaf, child: () => leaf },
 		metrics: { incr: vi.fn(), observe: vi.fn() },
@@ -125,10 +129,14 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		const h = harness([row()]);
 		await runReconcileOnce(h.deps);
 		expect(h.readMarketClosed).toHaveBeenCalledWith(COND);
-		expect(h.getOrderTradesForTenant).toHaveBeenCalledWith("acct-1", "0xorder", {
-			market: COND,
-			afterSec: Math.floor(Date.parse("2026-12-12T22:00:00Z") / 1000) - 300,
-		});
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledWith(
+			"acct-1",
+			"0xorder",
+			{
+				market: COND,
+				afterSec: Math.floor(Date.parse("2026-12-12T22:00:00Z") / 1000) - 300,
+			},
+		);
 		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith({
 			client_order_id: "coid-1",
 			order_id: "0xorder",
@@ -203,13 +211,19 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 			"trades_unreadable",
 		],
 		["no resolver is wired", { wired: false }, "unsupported"],
-	] as const)("keeps the reservation when %s", async (_case, opts, resolution) => {
-		const h = harness([row()], opts);
-		await runReconcileOnce(h.deps);
-		expect(h.updateStatus).not.toHaveBeenCalled();
-		expect(resolvedLine(h)).toBeUndefined();
-		expect(notFoundLine(h)).toMatchObject({ order_id: "0xorder", resolution });
-	});
+	] as const)(
+		"keeps the reservation when %s",
+		async (_case, opts, resolution) => {
+			const h = harness([row()], opts);
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(resolvedLine(h)).toBeUndefined();
+			expect(notFoundLine(h)).toMatchObject({
+				order_id: "0xorder",
+				resolution,
+			});
+		},
+	);
 
 	it("keeps a row without a condition id reserved and never reads its trades", async () => {
 		const h = harness([row({ attributes: { size_usdc: 1 } })]);
@@ -222,7 +236,11 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 	it("paper: resolves from the paper sidecar's not_found order read (paper_order_receipt), never CLOB trades", async () => {
 		const h = harness([row({ mode: "paper" })]);
 		await runReconcileOnce(h.deps);
-		expect(h.getOrderForTenant).toHaveBeenCalledWith("acct-1", "0xorder", "paper");
+		expect(h.getOrderForTenant).toHaveBeenCalledWith(
+			"acct-1",
+			"0xorder",
+			"paper",
+		);
 		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
 		const update = h.updateStatus.mock.calls[0]?.[0] as Record<string, unknown>;
 		expect(update).toMatchObject({
@@ -288,7 +306,11 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		const h = harness([
 			row({
 				mode: "paper",
-				attributes: { size_usdc: 4.95, filled_size_usdc: 1, condition_id: COND },
+				attributes: {
+					size_usdc: 4.95,
+					filled_size_usdc: 1,
+					condition_id: COND,
+				},
 			}),
 		]);
 		await runReconcileOnce(h.deps);
@@ -299,8 +321,7 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 	it("resolves canceled-unproven rows (e.g. a quote session's not_found cancel) and bounds work per tick", async () => {
 		const rows = Array.from(
 			{ length: MAX_NOT_FOUND_RESOLUTIONS_PER_TICK + 3 },
-			(_, i) =>
-				row({ client_order_id: `coid-${i}`, status: "canceled" }),
+			(_, i) => row({ client_order_id: `coid-${i}`, status: "canceled" }),
 		);
 		const h = harness(rows);
 		await runReconcileOnce(h.deps);
@@ -391,11 +412,28 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		["a nonzero cost", { ...zero, filled_size_usdc: 1 }, {}],
 		["another order id", { ...zero, order_id: "0xother" }, {}],
 		["the get-order source", { ...zero, source: "venue_get_order" }, {}],
-		["the trade-history source with fill evidence", { ...zero, fill_evidence: "clob_associated_trades" }, {}],
+		[
+			"the trade-history source with fill evidence",
+			{ ...zero, fill_evidence: "clob_associated_trades" },
+			{},
+		],
 		["a row with accepted shares", zero, { executed_shares: 5 }],
-		["a row with a recorded fill", zero, { attributes: { size_usdc: 4.95, filled_size_usdc: 2, final_order_observation: zero } }],
+		[
+			"a row with a recorded fill",
+			zero,
+			{
+				attributes: {
+					size_usdc: 4.95,
+					filled_size_usdc: 2,
+					final_order_observation: zero,
+				},
+			},
+		],
 	])("keeps the reservation for %s", (_case, final, over) => {
-		const r = canceled(final as unknown as Record<string, unknown>, over as Partial<LedgerRow>);
+		const r = canceled(
+			final as unknown as Record<string, unknown>,
+			over as Partial<LedgerRow>,
+		);
 		expect(ledgerFinalCancellationUsdc(r)).toBeNull();
 		expect(isLedgerRestingOrder(r)).toBe(true);
 		expect(ledgerCountedIntentUsdc(r)).toBeGreaterThan(0);
@@ -408,6 +446,7 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		attributes?: Record<string, unknown>;
 	}) {
 		const writes: Record<string, unknown>[] = [];
+		const warnings: string[] = [];
 		const db = {
 			transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
 			execute: async () => [],
@@ -430,10 +469,44 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			}),
 			update: () => ({
 				set: (patch: Record<string, unknown>) => ({
-					where: () => {
+					where: (cond?: unknown) => {
 						writes.push(patch);
+						const condParams = cond
+							? new PgDialect().sqlToQuery(cond as SQL).params
+							: [];
+						const mismatch = condParams.some(
+							(p) =>
+								typeof p === "string" && p.startsWith("0x") && p !== "0xorder",
+						);
+						const sharesNum = Number(current.shares ?? 0);
+						const rawFilled = current.attributes?.filled_size_usdc;
+						const filledNum =
+							rawFilled === undefined || rawFilled === null
+								? 0
+								: Number(rawFilled);
+						const finalSet =
+							(current.mode ?? "live") === "paper" &&
+							current.status !== "filled" &&
+							Number.isFinite(filledNum) &&
+							filledNum >= 0 &&
+							Number.isFinite(sharesNum) &&
+							sharesNum >= 0 &&
+							filledNum > 0 === sharesNum > 0;
 						return Object.assign(Promise.resolve(undefined), {
-							returning: async () => [{ execMs: 1 }],
+							returning: async () =>
+								mismatch
+									? []
+									: [
+											{
+												mode: current.mode ?? "live",
+												status:
+													current.status === "filled" ? "filled" : "canceled",
+												shares: current.shares ?? "0",
+												rawFilled: rawFilled ?? null,
+												finalSet,
+												execMs: 1,
+											},
+										],
 						});
 					},
 				}),
@@ -441,14 +514,31 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		};
 		const ledger = createOrderLedger({
 			db: db as unknown as Parameters<typeof createOrderLedger>[0]["db"],
-			logger: { info() {}, warn() {}, error() {}, debug() {}, child() { return this; } } as never,
+			readDb: db as unknown as Parameters<
+				typeof createOrderLedger
+			>[0]["readDb"],
+			hotDb: db as unknown as Parameters<typeof createOrderLedger>[0]["hotDb"],
+			logger: {
+				info() {},
+				warn(_meta: unknown, msg?: string) {
+					if (msg) warnings.push(msg);
+				},
+				error() {},
+				debug() {},
+				child() {
+					return this;
+				},
+			} as never,
 			resolveExecutionMode: async () => "live",
 		});
-		return { ledger, writes };
+		return { ledger, writes, warnings };
 	}
 
 	it("updateStatus persists the zero-trade final observation", async () => {
-		const { ledger, writes } = productionLedger({ shares: null, status: "open" });
+		const { ledger, writes } = productionLedger({
+			shares: null,
+			status: "open",
+		});
 		await ledger.updateStatus({
 			client_order_id: "coid-1",
 			order_id: "0xorder",
@@ -462,7 +552,10 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 	});
 
 	it("updateStatus refuses zero-trade evidence over accepted shares", async () => {
-		const { ledger, writes } = productionLedger({ shares: "5", status: "partial" });
+		const { ledger, writes } = productionLedger({
+			shares: "5",
+			status: "partial",
+		});
 		await expect(
 			ledger.updateStatus({
 				client_order_id: "coid-1",
@@ -574,13 +667,25 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		expect(writes).toHaveLength(1);
 	});
 
-	function serializedAttributes(patch: Record<string, unknown> | undefined): Record<string, unknown> {
-		if (!patch?.attributes) return {};
-		const query = new PgDialect().sqlToQuery(patch.attributes as SQL);
-		const jsonParam = query.params.find(
-			(p): p is string => typeof p === "string" && p.startsWith("{"),
-		);
-		return jsonParam ? (JSON.parse(jsonParam) as Record<string, unknown>) : {};
+	function renderedPatchSql(patch: Record<string, unknown> | undefined): {
+		statusSql: string;
+		attrSql: string;
+		attrParams: unknown[];
+	} {
+		const dialect = new PgDialect();
+		const statusSql = patch?.status
+			? typeof patch.status === "string"
+				? patch.status
+				: dialect.sqlToQuery(patch.status as SQL).sql
+			: "";
+		const attrQuery = patch?.attributes
+			? dialect.sqlToQuery(patch.attributes as SQL)
+			: { sql: "", params: [] };
+		return {
+			statusSql,
+			attrSql: attrQuery.sql,
+			attrParams: attrQuery.params,
+		};
 	}
 
 	it("markCanceled records VenueCancelFinalObservation for paper confirmed_cancel only, guarding mismatch/filled/incoherent/live (bug.5136)", async () => {
@@ -596,18 +701,20 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
 		});
 		expect(paper.writes).toHaveLength(1);
-		expect(paper.writes[0]?.status).toBe("canceled");
-		expect(serializedAttributes(paper.writes[0])).toEqual({
-			reason: "quote_replaced",
-			final_order_observation: {
-				source: "venue_cancel",
-				order_id: "0xorder",
-				status: "canceled",
-				filled_size_usdc: 0,
-				observed_at: observedAt,
-				fill_evidence: "paper_order_receipt",
-			},
-		});
+		const paperSql = renderedPatchSql(paper.writes[0]);
+		expect(paperSql.statusSql).toContain("= 'filled'");
+		expect(paperSql.statusSql).toContain("ELSE 'canceled'");
+		expect(paperSql.attrSql).toContain("'final_order_observation'");
+		expect(paperSql.attrSql).toContain("'venue_cancel'");
+		expect(paperSql.attrSql).toContain("'paper_order_receipt'");
+		expect(paperSql.attrSql).toContain(`"mode" = 'paper'`);
+		expect(paperSql.attrSql).toContain(`"status" <> 'filled'`);
+		expect(paperSql.attrParams).toContain(
+			JSON.stringify({ reason: "quote_replaced" }),
+		);
+		expect(paperSql.attrParams).toContain("0xorder");
+		expect(paperSql.attrParams).toContain(observedAt);
+		expect(paper.warnings).toEqual([]);
 
 		const paperRow = row({
 			mode: "paper",
@@ -615,7 +722,15 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			executed_shares: 0,
 			attributes: {
 				size_usdc: 4.95,
-				...serializedAttributes(paper.writes[0]),
+				reason: "quote_replaced",
+				final_order_observation: {
+					source: "venue_cancel",
+					order_id: "0xorder",
+					status: "canceled",
+					filled_size_usdc: 0,
+					observed_at: observedAt,
+					fill_evidence: "paper_order_receipt",
+				},
 			},
 		});
 		expect(isLedgerRestingOrder(paperRow)).toBe(false);
@@ -630,7 +745,7 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			}),
 		).rejects.toThrow("ledger_receipt_order_identity_mismatch");
 
-		// Incoherent paper state (shares > 0 with filled_size_usdc = 0) skips final_order_observation
+		// Incoherent paper state (shares > 0 with filled_size_usdc = 0) warns and skips final_order_observation
 		const incoherent = productionLedger({
 			shares: "5",
 			status: "partial",
@@ -642,21 +757,21 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			reason: "quote_replaced",
 			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
 		});
-		expect(incoherent.writes[0]?.status).toBe("canceled");
-		expect(serializedAttributes(incoherent.writes[0])).toEqual({
-			reason: "quote_replaced",
-		});
+		expect(incoherent.warnings).toEqual([
+			"markCanceled: paper cancel final observation skipped due to incoherent fill state",
+		]);
 
-		const live = productionLedger({ shares: null, status: "open", mode: "live" });
+		const live = productionLedger({
+			shares: null,
+			status: "open",
+			mode: "live",
+		});
 		await live.ledger.markCanceled({
 			client_order_id: "coid-1",
 			reason: "quote_replaced",
 			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
 		});
-		expect(live.writes[0]?.status).toBe("canceled");
-		expect(serializedAttributes(live.writes[0])).toEqual({
-			reason: "quote_replaced",
-		});
+		expect(live.warnings).toEqual([]);
 		expect(
 			isLedgerRestingOrder(
 				row({
@@ -688,10 +803,7 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			reason: "quote_replaced",
 			confirmed_cancel: { order_id: "0xorder", observed_at: observedAt },
 		});
-		expect(filled.writes[0]?.status).toBe("filled");
-		expect(serializedAttributes(filled.writes[0])).toEqual({
-			reason: "quote_replaced",
-		});
+		expect(filled.warnings).toEqual([]);
 	});
 
 	it("runReconcileOnce resolves live canceled rows with settled maker_cancel_ack even while market is open (bug.5136)", async () => {
@@ -747,4 +859,3 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		expect(hFresh.updateStatus).not.toHaveBeenCalled();
 	});
 });
-

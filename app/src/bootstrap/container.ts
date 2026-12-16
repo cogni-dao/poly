@@ -130,7 +130,6 @@ import {
 	PlatformModelProvider,
 } from "@/adapters/server/ai/providers";
 import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
-import { holdAppPoolWarm } from "@/adapters/server/db/drizzle.client";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
 import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
@@ -1032,6 +1031,11 @@ function createContainer(): Container {
 	const executionVenueResolver = getExecutionVenueResolver();
 	const orderLedger = createOrderLedger({
 		db: serviceDb,
+		// story.5041 — service_read pool for periodic maker exposure/open-row/recovery reads.
+		readDb:
+			getServiceReadDb() as unknown as import("drizzle-orm/postgres-js").PostgresJsDatabase<
+				Record<string, unknown>
+			>,
 		// bug.5129 — per-order mark/error/cancel writes on the trading hot-path pool.
 		hotDb:
 			getTradingDb() as unknown as import("drizzle-orm/postgres-js").PostgresJsDatabase<
@@ -3161,12 +3165,18 @@ function createContainer(): Container {
 											algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
 											exposureSince: timedMarketMakerRiskExposure(
 												(args) =>
-													orderLedger
-														.forTenant({
-															billing_account_id: billingAccountId,
-															created_by_user_id: createdByUserId,
-														})
-														.algorithmExposureSince(args),
+													orderLedger.readMakerAlgorithmExposureSince
+														? orderLedger.readMakerAlgorithmExposureSince({
+																billing_account_id: billingAccountId,
+																created_by_user_id: createdByUserId,
+																...args,
+															})
+														: orderLedger
+																.forTenant({
+																	billing_account_id: billingAccountId,
+																	created_by_user_id: createdByUserId,
+																})
+																.algorithmExposureSince(args),
 												{
 													lane: resolvedLane.lane,
 													billingAccountId,
@@ -3196,51 +3206,55 @@ function createContainer(): Container {
 									wallNow: Date.now,
 									logger: providerLog,
 								}),
-							// task.1791071082 — the leader's app connection stays open while
-							// a session quotes, so no ledger or decision write pays a reconnect.
-							startJob: (assignment, facts, initialBatch) =>
-								withAppPoolWarm(() =>
-									quoteJob.startMarketMakerQuoteJob({
-										assignment,
-										facts,
-										initialBatch,
-										ledger: orderLedger,
-										// task.1791071088 — ONE batched decision-row writer per
-										// process, on the trading pool, shared by every session.
-										decisionWriter: (() => {
-											const writer = processSingleton(
-												DECISION_BATCH_WRITER_KEY,
-												() =>
-													createDecisionBatchWriter({
-														flush: (rows) =>
-															orderLedger.writeDecisionBatch(rows),
-														logger: providerLog,
-													}),
+							// story.5041 — active quote sessions leave appDb completely untouched.
+							startJob: (assignment, facts, initialBatch) => {
+								const readTrades = executor.getOrderFillsFromTrades;
+								return quoteJob.startMarketMakerQuoteJob({
+									assignment,
+									facts,
+									initialBatch,
+									ledger: orderLedger,
+									// task.1791071088 — ONE batched decision-row writer per
+									// process, on the trading pool, shared by every session.
+									decisionWriter: (() => {
+										const writer = processSingleton(
+											DECISION_BATCH_WRITER_KEY,
+											() =>
+												createDecisionBatchWriter({
+													flush: (rows) => orderLedger.writeDecisionBatch(rows),
+													logger: providerLog,
+												}),
+										);
+										_decisionWriter = writer;
+										return writer;
+									})(),
+									venue: {
+										placeOrder: (intent, dispatchFence) => {
+											return controlRuntime.place(
+												billingAccountId,
+												executor,
+												intent,
+												dispatchFence,
 											);
-											_decisionWriter = writer;
-											return writer;
-										})(),
-										venue: {
-											placeOrder: (intent, dispatchFence) => {
-												return controlRuntime.place(
-													billingAccountId,
-													executor,
-													intent,
-													dispatchFence,
-												);
-											},
-											cancelOrder: (orderId) =>
-												executor.cancelOrderWithOutcome(orderId),
-											getOrder: (orderId) => executor.getOrder(orderId),
 										},
-										// task.1791071082 — the executor above is bound to laneVenue.
-										executionMode: laneVenue,
-										implementationRevision: revision,
-										plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
-										logger: providerLog,
-										cancelAggregator,
-									}),
-								),
+										cancelOrder: (orderId) =>
+											executor.cancelOrderWithOutcome(orderId),
+										getOrder: (orderId) => executor.getOrder(orderId),
+										...(readTrades
+											? {
+													getOrderFillsFromTrades: (orderId, query) =>
+														readTrades(orderId, query),
+												}
+											: {}),
+									},
+									// task.1791071082 — the executor above is bound to laneVenue.
+									executionMode: laneVenue,
+									implementationRevision: revision,
+									plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+									logger: providerLog,
+									cancelAggregator,
+								});
+							},
 							logger: providerLog,
 							plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
 							onSlate: (snapshot) =>
@@ -3994,30 +4008,4 @@ export function resolveServiceDb(): Database {
  */
 export function resolveServiceReadDb(): Database {
 	return getServiceReadDb();
-}
-
-/**
- * Run `start` while holding the app pool warm (task.1791071082); the hold is
- * released when the returned handle stops, or at once if `start` throws.
- */
-function withAppPoolWarm<H extends { stop(): Promise<void> }>(
-	start: () => H,
-): H {
-	const release = holdAppPoolWarm();
-	try {
-		const handle = start();
-		return {
-			...handle,
-			stop: async () => {
-				try {
-					await handle.stop();
-				} finally {
-					release();
-				}
-			},
-		};
-	} catch (error) {
-		release();
-		throw error;
-	}
 }

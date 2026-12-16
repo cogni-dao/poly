@@ -98,8 +98,33 @@ describe("ledger timing", () => {
 		expect(line).not.toHaveProperty("trading_db_exec_ms");
 	});
 
-	it("records nothing outside an operation and never lets the line change the result", async () => {
+	it("records nothing outside an operation and records service_read pool timings", async () => {
 		await expect(timeDbOnPool("app", async () => "row")).resolves.toBe("row");
+		const clock = fakeClock();
+		const lines: Record<string, unknown>[] = [];
+		await timedLedgerOp(
+			"find_open_rows",
+			async () =>
+				timeDbOnPool(
+					"service_read",
+					async (marks) => {
+						clock.advance(5);
+						marks.exec("2.1");
+						return 3;
+					},
+					clock.now,
+				),
+			(fields) => lines.push(fields),
+			clock.now,
+		);
+		expect(lines[0]).toMatchObject({
+			op: "find_open_rows",
+			outcome: "ok",
+			pools: ["service_read"],
+			service_read_db_wall_ms: 5,
+			service_read_db_exec_ms: 2,
+			service_read_db_wait_ms: 3,
+		});
 		await expect(
 			timedLedgerOp(
 				"find_open_rows",

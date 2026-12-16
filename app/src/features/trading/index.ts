@@ -124,6 +124,7 @@ export {
 	type PositionActionabilityDataApiPosition,
 } from "./position-actionability";
 export {
+	isFillAccountingPendingError,
 	QUOTE_SESSION_DEFAULTS,
 	type QuoteCancelDirective,
 	type QuoteDecision,
