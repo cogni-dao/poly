@@ -235,5 +235,97 @@ describe("market-exposure latest_snapshots CTE (dashboard floor fix)", () => {
     expect(comparisonSql).toContain(
       "own_cost IS NULL OR l.own_cost <= 0"
     );
+    expect(comparisonSql).toContain("target_latest AS");
+    expect(comparisonSql).toMatch(
+      /target_latest AS \([\s\S]*poly_trader_current_positions[\s\S]*FROM target_snapshot_ranked r\s+WHERE r\.identity_rank = 1/
+    );
+  });
+
+  it("skips duplicate metadata lookup for ourLegs while preserving copy_target metadata lookups", async () => {
+    const metadataRequests: string[][] = [];
+    const db = {
+      execute: async (query: unknown) => {
+        const compiled = new PgDialect().sqlToQuery(query as never);
+        if (compiled.sql.includes("WITH selected_conditions")) {
+          return [
+            {
+              record_kind: "participant",
+              total_participants: 1,
+              group_truncated: false,
+              group_key: `condition:${CONDITION}`,
+              wallet_address: TARGET_WALLET,
+              label: "Copy target",
+              condition_id: CONDITION,
+              legs: [
+                {
+                  token_id: "111",
+                  market_title: "Will X happen? (raw)",
+                  event_title: null,
+                  market_slug: "will-x",
+                  event_slug: null,
+                  outcome: "Yes",
+                  shares: 20,
+                  cost_basis_usdc: 8,
+                  current_value_usdc: 13,
+                  avg_price: 0.4,
+                  last_observed_at: "2026-09-29T00:00:00.000Z",
+                  lifecycle: "active",
+                  market_outcome: null,
+                },
+              ],
+            },
+          ];
+        }
+        if (compiled.sql.includes("jsonb_to_recordset")) {
+          const parsed = JSON.parse(String(compiled.params[0] ?? "[]")) as Array<{
+            wallet?: string;
+          }>;
+          metadataRequests.push(parsed.map((item) => item.wallet ?? ""));
+          return [
+            {
+              condition_id: CONDITION,
+              token_id: "111",
+              requested_wallet: TARGET_WALLET,
+              requested_mode: "live",
+              source: "current",
+              observed_at: "2026-09-29T00:00:00.000Z",
+              raw: {
+                title: "Saved target market",
+                slug: "will-x",
+                outcome: "Yes",
+                oppositeAsset: "222",
+              },
+            },
+          ];
+        }
+        return [];
+      },
+    };
+    const result = await buildBoundedMarketExposureWithCoverage({
+      db,
+      billingAccountId: BILLING_ACCOUNT,
+      walletAddress: OUR_WALLET,
+      connectionKind: "privy_live",
+      livePositions: [ourPosition],
+      ourOppositeTokenIds: new Map([[`${CONDITION}:111`, "222"]]),
+    });
+
+    expect(metadataRequests).toEqual([[TARGET_WALLET]]);
+    const line = result.market.groups[0]?.lines[0];
+    const targetParticipant = line?.participants.find(
+      (p) => p.side === "copy_target"
+    );
+    expect(targetParticipant?.primary).toMatchObject({
+      tokenId: "111",
+      outcome: "Yes",
+    });
+    const ourParticipant = line?.participants.find(
+      (p) => p.side === "our_wallet"
+    );
+    expect(ourParticipant?.primary).toMatchObject({
+      tokenId: "111",
+      outcome: "Yes",
+    });
+    expect(line?.marketTitle).toBe("Will X happen?");
   });
 });

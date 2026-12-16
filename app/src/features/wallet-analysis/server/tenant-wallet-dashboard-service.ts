@@ -72,6 +72,11 @@ export type WalletDashboardReadDiagnostics = ComparisonReadDiagnostics & Economi
     | "bundle"
     | "bundle_fallback";
   economicPlanProbe?: EconomicProjectionPlanProbe;
+  balanceReadMs?: number;
+  orderReadMs?: number;
+  originReadMs?: number;
+  activityReadMs?: number;
+  pnlReadMs?: number;
   comparisonIdentityMs?: number;
   comparisonBundleTotalMs?: number;
   comparisonFallbackMarketMs?: number;
@@ -173,7 +178,7 @@ export async function readTenantWalletDashboardIn(
   }
   const address = connection.address;
 
-  const balanceRead = await optionalRead(db, (savepoint) =>
+  const balanceRead = await timedOptionalRead(db, input.diagnostics, "balanceReadMs", (savepoint) =>
     (input.readBalance ?? readWalletBalanceFact)(savepoint, input.billingAccountId)
   );
   const balance: Exclude<WalletBalanceRead, { kind: "no_wallet" }> =
@@ -195,7 +200,7 @@ export async function readTenantWalletDashboardIn(
       )
     );
   }
-  const orderRead = await optionalRead(db, (savepoint) =>
+  const orderRead = await timedOptionalRead(db, input.diagnostics, "orderReadMs", (savepoint) =>
     readOrderSummary(savepoint, input.billingAccountId, capturedAt)
   );
   const economicInput = {
@@ -228,7 +233,7 @@ export async function readTenantWalletDashboardIn(
     }
   }
   const originRead = economicRead.ok
-    ? await optionalRead(db, (savepoint) =>
+    ? await timedOptionalRead(db, input.diagnostics, "originReadMs", (savepoint) =>
         readAlgorithmOriginProjection({
           db: savepoint,
           billingAccountId: input.billingAccountId,
@@ -244,7 +249,7 @@ export async function readTenantWalletDashboardIn(
         })
       )
     : { ok: false as const, error: economicRead.error };
-  const activityRead = await optionalRead(db, (savepoint) =>
+  const activityRead = await timedOptionalRead(db, input.diagnostics, "activityReadMs", (savepoint) =>
     readTradeActivity(
       savepoint,
       input.billingAccountId,
@@ -252,7 +257,7 @@ export async function readTenantWalletDashboardIn(
       input.interval
     )
   );
-  const pnlRead = await optionalRead(db, (savepoint) =>
+  const pnlRead = await timedOptionalRead(db, input.diagnostics, "pnlReadMs", (savepoint) =>
     getTradingWalletPnlHistoryRead({
       db: savepoint,
       address,
@@ -529,6 +534,7 @@ export async function readTenantWalletDashboardIn(
           walletAddress: address,
           connectionKind: connection.connectionKind,
           positionFacts: economicRead.ok ? economicRead.value.positionFacts : [],
+          ourOppositeTokenIds: economicRead.ok ? economicRead.value.ourOppositeTokenIds : undefined,
           mode: connection.connectionKind === "paper" ? "paper" : "live",
           capturedAt,
           livePositions,
@@ -567,6 +573,7 @@ export async function readTenantWalletDashboardIn(
             billingAccountId: input.billingAccountId,
             walletAddress: address,
             positionFacts: economicRead.ok ? economicRead.value.positionFacts : [],
+            ourOppositeTokenIds: economicRead.ok ? economicRead.value.ourOppositeTokenIds : undefined,
             mode: connection.connectionKind === "paper" ? "paper" : "live",
             capturedAt,
             livePositions,
@@ -1143,6 +1150,24 @@ async function optionalRead<T>(
     return { ok: true, value };
   } catch (error) {
     return { ok: false, error };
+  }
+}
+
+async function timedOptionalRead<T>(
+  db: Db,
+  diagnostics: WalletDashboardReadDiagnostics | undefined,
+  key: "balanceReadMs" | "orderReadMs" | "originReadMs" | "activityReadMs" | "pnlReadMs",
+  read: (savepoint: Db) => Promise<T>
+): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
+  const startedAt = performance.now();
+  try {
+    return await optionalRead(db, read);
+  } finally {
+    recordDashboardDiagnostic(
+      diagnostics,
+      key,
+      Math.max(0, Math.round(performance.now() - startedAt))
+    );
   }
 }
 

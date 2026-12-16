@@ -126,6 +126,37 @@ describe("economic read diagnostics", () => {
     expect(sqlText).toContain("- 'constituents'");
     expect(sqlText).toContain("WHERE metadata_rank = 1");
     expect(sqlText).toContain("wallet_fill_groups");
+    expect(sqlText).toContain("single_wallet_fill_parts");
+    expect(sqlText).toContain("poly_trader_fill_rollups_daily r");
+    expect(sqlText).toContain("WHERE (SELECT count(*) FROM wallet_identity) = 1");
+    expect(sqlText).toContain("WHERE (SELECT count(*) FROM wallet_identity) > 1");
+    expect(sqlText).toContain("AND COALESCE(p.raw_cur_price, '') !~ '^[0-9]+(\\.[0-9]+)?$'");
+    expect(sqlText).toContain("ORDER BY wf.observed_at DESC, w.updated_at DESC, w.created_at DESC, w.id");
     expect(sqlText).not.toContain("driven_fill_identities");
+  });
+
+  it("forwards bounded leg duration diagnostics without exposing secrets", () => {
+    const terminal = portfolioSnapshotExtra(
+      {
+        status: "ok",
+        data: portfolioSnapshotFixture(),
+      },
+      "sha-test",
+      {
+        comparisonPath: "bundle",
+        balanceReadMs: 4,
+        orderReadMs: 12,
+        originReadMs: 35,
+        activityReadMs: 9,
+        pnlReadMs: 6,
+      },
+    );
+    expect(terminal).toMatchObject({
+      balanceReadMs: 4,
+      orderReadMs: 12,
+      originReadMs: 35,
+      activityReadMs: 9,
+      pnlReadMs: 6,
+    });
   });
 });

@@ -118,6 +118,7 @@ export type EconomicPositionFact = {
 
 export type EconomicPositionRead = {
   positionFacts: readonly EconomicPositionFact[];
+  ourOppositeTokenIds: ReadonlyMap<string, string | null>;
   liveCount: number;
   closedCount: number;
   incompleteCount: number;
@@ -150,6 +151,9 @@ export function buildEconomicPositionProjectionQuery(
 ): SQL {
   const mode = params.connectionKind === "paper" ? "paper" : "live";
   const walletKind = mode === "paper" ? "paper_wallet" : "cogni_wallet";
+  const capturedAtIso = params.capturedAt.toISOString();
+  const cutoffUtcDay = capturedAtIso.slice(0, 10);
+  const cutoffDayStartIso = `${cutoffUtcDay}T00:00:00.000Z`;
   const windowStart = portfolioWindowStart(params.interval, params.capturedAt);
   const closedWindow = windowStart
     ? sql`closed_at >= ${windowStart.toISOString()}::timestamptz`
@@ -189,6 +193,8 @@ export function buildEconomicPositionProjectionQuery(
        AND c.source = ${mode === "paper" ? "paper-ledger-positions" : "data-api-positions"}
     ), ledger_candidates AS (
       SELECT
+        f.target_id,
+        f.fill_id,
         lower(NULLIF(COALESCE(
           NULLIF(f.attributes->>'condition_id', ''),
           NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), '')
@@ -197,12 +203,6 @@ export function buildEconomicPositionProjectionQuery(
         f.position_lifecycle,
         f.observed_at,
         f.updated_at,
-        NULLIF(f.attributes->>'title', '') AS attr_title,
-        NULLIF(f.attributes->>'event_title', '') AS attr_event_title,
-        COALESCE(NULLIF(f.attributes->>'market_slug', ''), NULLIF(f.attributes->>'slug', ''))
-          AS attr_market_slug,
-        NULLIF(f.attributes->>'event_slug', '') AS attr_event_slug,
-        NULLIF(f.attributes->>'outcome', '') AS attr_outcome,
         row_number() OVER (
           PARTITION BY
             lower(NULLIF(COALESCE(
@@ -215,7 +215,7 @@ export function buildEconomicPositionProjectionQuery(
       FROM poly_copy_trade_fills f
       WHERE f.billing_account_id = ${params.billingAccountId}
         AND f.mode = ${mode}
-        AND f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
+        AND f.observed_at <= ${capturedAtIso}::timestamptz
         AND NULLIF(COALESCE(
           NULLIF(f.attributes->>'condition_id', ''),
           NULLIF(regexp_replace(f.market_id, '^prediction-market:polymarket:', ''), '')
@@ -224,16 +224,13 @@ export function buildEconomicPositionProjectionQuery(
         /* Discovery is independent of execution/audit success. */
     ), origin_keys AS MATERIALIZED (
       SELECT
+        target_id,
+        fill_id,
         condition_id,
         token_id,
         position_lifecycle,
         observed_at,
-        updated_at,
-        attr_title,
-        attr_event_title,
-        attr_market_slug,
-        attr_event_slug,
-        attr_outcome
+        updated_at
       FROM ledger_candidates
       WHERE metadata_rank = 1
     ), history_facts AS MATERIALIZED (
@@ -335,17 +332,24 @@ export function buildEconomicPositionProjectionQuery(
       SELECT lower(r.condition_id), r.token_id
       FROM poly_trader_fill_rollups_daily r
       JOIN wallet_identity w ON w.id = r.trader_wallet_id
-      WHERE r.day <= ${params.capturedAt.toISOString()}::timestamptz::date
+      WHERE r.day <= ${cutoffUtcDay}::date
       UNION
-      SELECT lower(f.condition_id), f.token_id
-      FROM poly_trader_fills f
-      JOIN wallet_identity w ON w.id = f.trader_wallet_id
-      LEFT JOIN poly_trader_fill_rollup_cursors cursor ON cursor.trader_wallet_id = w.id
-      WHERE f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
-        AND (f.created_at, f.id) > (
-          COALESCE(cursor.last_created_at, 'epoch'::timestamptz),
-          COALESCE(cursor.last_fill_id, '00000000-0000-0000-0000-000000000000'::uuid)
-        )
+      -- LATERAL makes the per-wallet cursor watermark a parameterized Index Cond
+      -- on (trader_wallet_id, created_at, id) instead of a bitmap tail scan.
+      SELECT tail.condition_id, tail.token_id
+      FROM wallet_identity w
+      LEFT JOIN poly_trader_fill_rollup_cursors cursor
+        ON cursor.trader_wallet_id = w.id
+      CROSS JOIN LATERAL (
+        SELECT lower(f.condition_id) AS condition_id, f.token_id
+        FROM poly_trader_fills f
+        WHERE f.trader_wallet_id = w.id
+          AND (f.created_at, f.id) > (
+            COALESCE(cursor.last_created_at, 'epoch'::timestamptz),
+            COALESCE(cursor.last_fill_id, '00000000-0000-0000-0000-000000000000'::uuid)
+          )
+          AND f.observed_at <= ${capturedAtIso}::timestamptz
+      ) tail
     ), target_correlated_keys AS MATERIALIZED (
       SELECT DISTINCT lower(p.condition_id) AS condition_id, p.token_id
       FROM poly_copy_trade_targets target
@@ -361,9 +365,67 @@ export function buildEconomicPositionProjectionQuery(
        AND k.token_id = p.token_id
       WHERE target.billing_account_id = ${params.billingAccountId}
         AND target.disabled_at IS NULL
+    ), single_wallet_fill_parts AS (
+      -- Single physical wallet fast path: (trader_wallet_id, source, native_id)
+      -- is schema-unique so cross-wallet dedupe & conflict scans cannot trigger.
+      SELECT
+        lower(r.condition_id) AS condition_id,
+        r.token_id,
+        r.buy_count::bigint AS buy_count,
+        r.buy_usdc::numeric AS buy_usdc,
+        r.sell_usdc::numeric AS sell_usdc,
+        r.buy_shares::numeric AS buy_shares,
+        r.sell_shares::numeric AS sell_shares,
+        r.first_buy_observed_at AS first_buy_at,
+        r.last_observed_at AS last_flow_at
+      FROM wallet_identity w
+      JOIN poly_trader_fill_rollups_daily r ON r.trader_wallet_id = w.id
+      WHERE (SELECT count(*) FROM wallet_identity) = 1
+        AND r.day < ${cutoffUtcDay}::date
+      UNION ALL
+      SELECT
+        lower(tail.condition_id) AS condition_id,
+        tail.token_id,
+        CASE WHEN tail.side = 'BUY' THEN 1::bigint ELSE 0::bigint END,
+        CASE WHEN tail.side = 'BUY' THEN tail.size_usdc ELSE 0::numeric END,
+        CASE WHEN tail.side = 'SELL' THEN tail.size_usdc ELSE 0::numeric END,
+        CASE WHEN tail.side = 'BUY' THEN tail.shares ELSE 0::numeric END,
+        CASE WHEN tail.side = 'SELL' THEN tail.shares ELSE 0::numeric END,
+        CASE WHEN tail.side = 'BUY' THEN tail.observed_at END,
+        tail.observed_at
+      FROM wallet_identity w
+      LEFT JOIN poly_trader_fill_rollup_cursors cursor
+        ON cursor.trader_wallet_id = w.id
+      CROSS JOIN LATERAL (
+        SELECT f.condition_id, f.token_id, f.side, f.size_usdc, f.shares, f.observed_at
+        FROM poly_trader_fills f
+        WHERE f.trader_wallet_id = w.id
+          AND (f.created_at, f.id) > (
+            COALESCE(cursor.last_created_at, 'epoch'::timestamptz),
+            COALESCE(cursor.last_fill_id, '00000000-0000-0000-0000-000000000000'::uuid)
+          )
+          AND f.observed_at < ${cutoffDayStartIso}::timestamptz
+      ) tail
+      WHERE (SELECT count(*) FROM wallet_identity) = 1
+      UNION ALL
+      SELECT
+        lower(f.condition_id) AS condition_id,
+        f.token_id,
+        CASE WHEN f.side = 'BUY' THEN 1::bigint ELSE 0::bigint END,
+        CASE WHEN f.side = 'BUY' THEN f.size_usdc ELSE 0::numeric END,
+        CASE WHEN f.side = 'SELL' THEN f.size_usdc ELSE 0::numeric END,
+        CASE WHEN f.side = 'BUY' THEN f.shares ELSE 0::numeric END,
+        CASE WHEN f.side = 'SELL' THEN f.shares ELSE 0::numeric END,
+        CASE WHEN f.side = 'BUY' THEN f.observed_at END,
+        f.observed_at
+      FROM wallet_identity w
+      JOIN poly_trader_fills f ON f.trader_wallet_id = w.id
+      WHERE (SELECT count(*) FROM wallet_identity) = 1
+        AND f.observed_at >= ${cutoffDayStartIso}::timestamptz
+        AND f.observed_at <= ${capturedAtIso}::timestamptz
     ), wallet_fill_candidates AS (
-      -- Single wallet-scoped scan of poly_trader_fills via (trader_wallet_id, observed_at)
-      -- replaces 4 separate self-joins and array_agg/count(DISTINCT) temp spills.
+      -- Multi-wallet sibling fallback: deduplicate (source, native_id) and
+      -- flag conflicting facts when >1 physical wallet row exists for address.
       SELECT
         f.id,
         f.source,
@@ -371,7 +433,6 @@ export function buildEconomicPositionProjectionQuery(
         lower(f.condition_id) AS condition_id,
         f.token_id,
         f.side,
-        f.price,
         f.shares,
         f.size_usdc,
         f.observed_at,
@@ -392,13 +453,13 @@ export function buildEconomicPositionProjectionQuery(
       FROM wallet_identity w
       JOIN poly_trader_fills f
         ON f.trader_wallet_id = w.id
-       AND f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
+       AND f.observed_at <= ${capturedAtIso}::timestamptz
+      WHERE (SELECT count(*) FROM wallet_identity) > 1
     ), wallet_fill_groups AS MATERIALIZED (
       SELECT
         condition_id,
         token_id,
         side,
-        price,
         shares,
         size_usdc,
         observed_at,
@@ -417,7 +478,6 @@ export function buildEconomicPositionProjectionQuery(
         condition_id,
         token_id,
         side,
-        price,
         shares,
         size_usdc,
         observed_at,
@@ -428,15 +488,29 @@ export function buildEconomicPositionProjectionQuery(
       SELECT
         condition_id,
         token_id,
+        CASE WHEN SUM(buy_count) > 0 THEN SUM(buy_usdc)::numeric ELSE NULL END AS total_buy_usdc,
+        COALESCE(SUM(sell_usdc), 0)::numeric AS total_sell_usdc,
+        CASE WHEN SUM(buy_count) > 0 THEN SUM(buy_shares)::numeric ELSE NULL END AS total_buy_shares,
+        COALESCE(SUM(sell_shares), 0)::numeric AS total_sell_shares,
+        MIN(first_buy_at) AS first_buy_at,
+        MAX(last_flow_at) AS last_flow_at,
+        false AS fill_identity_conflict
+      FROM single_wallet_fill_parts
+      WHERE (SELECT count(*) FROM wallet_identity) = 1
+      GROUP BY condition_id, token_id
+      UNION ALL
+      SELECT
+        condition_id,
+        token_id,
         SUM(size_usdc) FILTER (WHERE side = 'BUY')::numeric AS total_buy_usdc,
         COALESCE(SUM(size_usdc) FILTER (WHERE side = 'SELL'), 0)::numeric AS total_sell_usdc,
         SUM(shares) FILTER (WHERE side = 'BUY')::numeric AS total_buy_shares,
         COALESCE(SUM(shares) FILTER (WHERE side = 'SELL'), 0)::numeric AS total_sell_shares,
         MIN(observed_at) FILTER (WHERE side = 'BUY') AS first_buy_at,
         MAX(observed_at) AS last_flow_at,
-        (array_agg(price ORDER BY observed_at DESC))[1]::numeric AS last_price,
         bool_or(has_conflict) AS fill_identity_conflict
       FROM canonical_fills
+      WHERE (SELECT count(*) FROM wallet_identity) > 1
       GROUP BY condition_id, token_id
     ), outcome_consensus AS MATERIALIZED (
       SELECT
@@ -474,7 +548,6 @@ export function buildEconomicPositionProjectionQuery(
         pf.total_buy_shares - pf.total_sell_shares AS net_shares,
         pf.first_buy_at,
         pf.last_flow_at,
-        pf.last_price,
         (COALESCE(pf.fill_identity_conflict, false) OR ck.condition_id IS NOT NULL)
           AS fill_identity_conflict,
         COALESCE(oc.terminal_variants, 0) AS terminal_variants,
@@ -783,7 +856,7 @@ export function buildEconomicPositionProjectionQuery(
       COALESCE(
         CASE WHEN COALESCE(p.raw_cur_price, '') ~ '^[0-9]+(\\.[0-9]+)?$'
           THEN p.raw_cur_price::numeric END,
-        p.last_price,
+        lp.last_price,
         p.current_avg_price
       ) AS current_price,
       p.current_shares,
@@ -803,11 +876,11 @@ export function buildEconomicPositionProjectionQuery(
       p.current_identity_conflict,
       (p.mark_available OR p.terminal_zero_valuation) AS mark_available,
       p.terminal_zero_valuation,
-      COALESCE(mm.market_title, lc.attr_title, 'Polymarket') AS title,
-      COALESCE(mm.event_title, lc.attr_event_title) AS event_title,
-      COALESCE(mm.market_slug, lc.attr_market_slug) AS market_slug,
-      COALESCE(mm.event_slug, lc.attr_event_slug) AS event_slug,
-      COALESCE(p.current_outcome_label, lc.attr_outcome) AS outcome_label,
+      COALESCE(mm.market_title, NULLIF(lcf.attributes->>'title', ''), 'Polymarket') AS title,
+      COALESCE(mm.event_title, NULLIF(lcf.attributes->>'event_title', '')) AS event_title,
+      COALESCE(mm.market_slug, NULLIF(lcf.attributes->>'market_slug', ''), NULLIF(lcf.attributes->>'slug', '')) AS market_slug,
+      COALESCE(mm.event_slug, NULLIF(lcf.attributes->>'event_slug', '')) AS event_slug,
+      COALESCE(p.current_outcome_label, NULLIF(lcf.attributes->>'outcome', '')) AS outcome_label,
       COALESCE(
         mm.end_date,
         CASE WHEN COALESCE(p.current_resolves_at, '') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
@@ -819,6 +892,29 @@ export function buildEconomicPositionProjectionQuery(
     LEFT JOIN current_facts cf ON cf.condition_id = p.condition_id AND cf.token_id = p.token_id
     LEFT JOIN history_facts hf ON hf.condition_id = p.condition_id AND hf.token_id = p.token_id
     LEFT JOIN origin_keys lc ON lc.condition_id = p.condition_id AND lc.token_id = p.token_id
+    LEFT JOIN poly_copy_trade_fills lcf
+      ON lc.target_id IS NOT NULL
+     AND lcf.billing_account_id = ${params.billingAccountId}
+     AND lcf.target_id = lc.target_id
+     AND lcf.fill_id = lc.fill_id
+    LEFT JOIN LATERAL (
+      SELECT wf.price::numeric AS last_price
+      FROM wallet_identity w
+      CROSS JOIN LATERAL (
+        SELECT f.price, f.observed_at
+        FROM poly_trader_fills f
+        WHERE f.trader_wallet_id = w.id
+          AND lower(f.condition_id) = p.condition_id
+          AND f.token_id = p.token_id
+          AND f.observed_at <= ${capturedAtIso}::timestamptz
+        ORDER BY f.observed_at DESC, f.id
+        LIMIT 1
+      ) wf
+      WHERE p.condition_id IS NOT NULL
+        AND COALESCE(p.raw_cur_price, '') !~ '^[0-9]+(\\.[0-9]+)?$'
+      ORDER BY wf.observed_at DESC, w.updated_at DESC, w.created_at DESC, w.id
+      LIMIT 1
+    ) lp ON TRUE
     LEFT JOIN LATERAL (
       SELECT candidate.lifecycle_state
       FROM poly_redeem_jobs candidate
@@ -894,19 +990,29 @@ export async function readEconomicPositionProjection(params: {
   const livePositions: WalletExecutionPosition[] = [];
   const closedPositions: WalletExecutionPosition[] = [];
   const positionFacts: EconomicPositionFact[] = [];
+  const ourOppositeTokenIds = new Map<string, string | null>();
   const targetCorrelatedKeys = new Set<string>();
   for (const row of rows) {
     const fact = toEconomicFact(row, mode);
     if (fact) positionFacts.push(fact);
+    const reqKey = positionMetadataRequestKey(metadataKey(row), accountScope) ?? "";
+    const meta = metadata.get(reqKey);
+    if (row.condition_id && row.token_id) {
+      ourOppositeTokenIds.set(
+        `${row.condition_id.trim().toLowerCase()}:${row.token_id}`,
+        meta?.oppositeTokenId ?? null,
+      );
+    }
     const position = toPosition(row, params.capturedAt, mode);
     if (position === null) continue;
     if (row.target_correlated) targetCorrelatedKeys.add(position.positionId);
-    const selectedPosition = { ...position, ...positionMetadataDisplay(metadata.get(positionMetadataRequestKey(metadataKey(row), accountScope) ?? "")) };
+    const selectedPosition = { ...position, ...positionMetadataDisplay(meta) };
     if (row.economic_bucket === "live") livePositions.push(selectedPosition);
     if (row.economic_bucket === "closed") closedPositions.push(selectedPosition);
   }
   return {
     positionFacts,
+    ourOppositeTokenIds,
     liveCount: nonnegativeInt(first?.live_count),
     closedCount: nonnegativeInt(first?.closed_count),
     incompleteCount: nonnegativeInt(first?.incomplete_count),
