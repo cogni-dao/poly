@@ -1787,6 +1787,107 @@ describe("leader maker control runtime", () => {
 			),
 		).toMatchObject({ observationSlots: 21 });
 	});
+
+	it("backs off listMakerRecoveryPage after 3 stalled scans instead of spinning every 1s (story.5041)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const row = {
+			billingAccountId: "acct-backoff",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: false,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const listMakerRecoveryPage = vi.fn(async () => [
+			{ client_order_id: "coid-stalled", order_id: null },
+		]);
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [row]),
+				setObservation: vi.fn(async () => {}),
+			},
+			ledger: { listMakerRecoveryPage } as never,
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(15_000);
+			// 2 modes ("live", "paper") per recovery scan; 3 quick scans + backoff
+			// stays well under 15 scans * 2 = 30 calls.
+			expect(listMakerRecoveryPage.mock.calls.length).toBeLessThanOrEqual(12);
+			expect(listMakerRecoveryPage.mock.calls.length).toBeGreaterThanOrEqual(6);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("scans both live and paper fail-closed when resolveVenue fails on enabled startup", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const scannedModes: string[] = [];
+		const boot = vi.fn(async () => async () => {});
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			resolveVenue: async () => {
+				throw new Error("transient_pool_error");
+			},
+			store: {
+				listMakerControls: vi.fn(async () => [
+					{
+						billingAccountId: "acct-resolve-fail",
+						environment: "production",
+						algorithmId: "poly.market-maker.two-sided",
+						desiredEnabled: true,
+						revision: 1,
+						config: VALID_POLICY,
+						riskStart: new Date(0),
+						updatedAt: new Date(),
+					},
+				]),
+				setObservation: vi.fn(async () => {}),
+			},
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async (opts: { mode: string }) => {
+					scannedModes.push(opts.mode);
+					return [];
+				}),
+			} as never,
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		runtime.setBoot(boot);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(scannedModes).toEqual(["live", "paper"]);
+			expect(boot).toHaveBeenCalledOnce();
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("maker non-execution proof", () => {

@@ -225,27 +225,53 @@ function productionLedger(row: LedgerRow) {
 		}),
 		update: () => ({
 			set: (patch: Record<string, unknown>) => ({
-				where: async () => {
-					if (patch.orderId !== undefined)
-						row.order_id = patch.orderId as string;
-					row.status = patch.status as LedgerRow["status"];
-					if (patch.shares !== undefined)
-						Object.assign(row, { executed_shares: Number(patch.shares) });
-					if (patch.attributes) {
-						const query = new PgDialect().sqlToQuery(patch.attributes as SQL);
-						const json = query.params.find(
-							(v) => typeof v === "string" && v.startsWith("{"),
-						);
-						if (typeof json !== "string")
-							throw new Error("missing production attributes patch");
-						row.attributes = { ...row.attributes, ...JSON.parse(json) };
-					}
+				where: () => {
+					const apply = () => {
+						if (patch.orderId !== undefined)
+							row.order_id = patch.orderId as string;
+						if (typeof patch.status === "string") {
+							row.status = patch.status as LedgerRow["status"];
+						} else if (patch.status) {
+							// isSimpleRestingAck uses CASE SQL to keep terminal statuses and advance pending->open.
+							const query = new PgDialect().sqlToQuery(patch.status as SQL);
+							const next = query.params.find(
+								(v) => v === "open" || v === "pending",
+							);
+							if (
+								typeof next === "string" &&
+								row.status !== "filled" &&
+								row.status !== "partial" &&
+								row.status !== "canceled"
+							) {
+								row.status = next as LedgerRow["status"];
+							}
+						}
+						if (patch.shares !== undefined)
+							Object.assign(row, { executed_shares: Number(patch.shares) });
+						if (patch.attributes) {
+							const query = new PgDialect().sqlToQuery(patch.attributes as SQL);
+							const json = query.params.find(
+								(v) => typeof v === "string" && v.startsWith("{"),
+							);
+							if (typeof json !== "string")
+								throw new Error("missing production attributes patch");
+							row.attributes = { ...row.attributes, ...JSON.parse(json) };
+						}
+					};
+					return Object.assign(Promise.resolve().then(apply), {
+						returning: async () => {
+							apply();
+							return [{ execMs: 1 }];
+						},
+					});
 				},
 			}),
 		}),
 	};
 	const ledger = createOrderLedger({
 		db: db as unknown as Parameters<typeof createOrderLedger>[0]["db"],
+		readDb: db as unknown as Parameters<typeof createOrderLedger>[0]["readDb"],
+		hotDb: db as unknown as Parameters<typeof createOrderLedger>[0]["hotDb"],
 		logger: logger() as unknown as Parameters<
 			typeof createOrderLedger
 		>[0]["logger"],
@@ -3495,6 +3521,8 @@ describe("ownership repair", () => {
 				};
 				const ledger = createOrderLedger({
 					db: db as never,
+					readDb: db as never,
+					hotDb: db as never,
 					logger: logger() as never,
 					resolveExecutionMode: async () => "live",
 				});
@@ -3653,6 +3681,8 @@ describe("ownership repair", () => {
 		};
 		const ledger = createOrderLedger({
 			db: db as never,
+			readDb: db as never,
+			hotDb: db as never,
 			logger: logger() as never,
 			resolveExecutionMode: async () => "live",
 		});

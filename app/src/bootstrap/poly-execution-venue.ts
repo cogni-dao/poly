@@ -27,7 +27,10 @@
  * @internal
  */
 
-import { normalizePositionIdentity, positionIdentityKey } from "@cogni/poly-market-provider";
+import {
+	normalizePositionIdentity,
+	positionIdentityKey,
+} from "@cogni/poly-market-provider";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
@@ -35,15 +38,15 @@ import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import type { PaperPositionSource } from "@/bootstrap/capabilities/poly-trade-executor";
 import {
-  createExecutionVenueResolver,
-  createPaperVenue,
-  type ExecutionVenueResolver,
-  type PaperVenuePort,
+	createExecutionVenueResolver,
+	createPaperVenue,
+	type ExecutionVenueResolver,
+	type PaperVenuePort,
 } from "@/features/paper-accounts";
 import {
-  PaperFactsUnavailableError,
-  readPaperAccountNavUsdc,
-  readPaperAccountPositionFacts,
+	PaperFactsUnavailableError,
+	readPaperAccountNavUsdc,
+	readPaperAccountPositionFacts,
 } from "@/features/wallet-analysis/server/paper-fact-source";
 
 let cachedResolver: ExecutionVenueResolver | null = null;
@@ -56,9 +59,9 @@ let cachedPaperPortfolio: PaperPortfolioReader | null = null;
  * one driver, two slightly different generic spellings.
  */
 function serviceDbForVenue(): PostgresJsDatabase<Record<string, unknown>> {
-  return getServiceDb() as unknown as PostgresJsDatabase<
-    Record<string, unknown>
-  >;
+	return getServiceDb() as unknown as PostgresJsDatabase<
+		Record<string, unknown>
+	>;
 }
 
 /**
@@ -67,22 +70,27 @@ function serviceDbForVenue(): PostgresJsDatabase<Record<string, unknown>> {
  * ledger's mode stamp call it on every placement.
  */
 export function getExecutionVenueResolver(): ExecutionVenueResolver {
-  if (!cachedResolver) {
-    cachedResolver = createExecutionVenueResolver({
-      db: getTradingDb() as unknown as PostgresJsDatabase<
-        Record<string, unknown>
-      >,
-    });
-  }
-  return cachedResolver;
+	if (!cachedResolver) {
+		cachedResolver = createExecutionVenueResolver({
+			db: getTradingDb() as unknown as PostgresJsDatabase<
+				Record<string, unknown>
+			>,
+		});
+	}
+	return cachedResolver;
 }
 
 /** Process-memoized paper-account authorizer + identity reader. */
 export function getPaperVenue(): PaperVenuePort {
-  if (!cachedPaperVenue) {
-    cachedPaperVenue = createPaperVenue({ db: serviceDbForVenue() });
-  }
-  return cachedPaperVenue;
+	if (!cachedPaperVenue) {
+		cachedPaperVenue = createPaperVenue({
+			db: serviceDbForVenue(),
+			hotPathDb: getTradingDb() as unknown as PostgresJsDatabase<
+				Record<string, unknown>
+			>,
+		});
+	}
+	return cachedPaperVenue;
 }
 
 /**
@@ -93,16 +101,16 @@ export function getPaperVenue(): PaperVenuePort {
  * portfolio.
  */
 export interface PaperPortfolioReader extends PaperPositionSource {
-  /**
-   * Published paper NAV: `seed − bought + sold − fees + Σ(shares × mid)`.
-   *
-   * @throws {PaperFactsUnavailableError} when the projection withheld the NAV
-   *   (an open position could not be marked), never published one, or published
-   *   one too long ago. Callers must NOT substitute 0 — `position_gap` treats a
-   *   throw as "cannot size now" and skips, which is the correct response to an
-   *   unknown denominator.
-   */
-  getNavUsdc(billingAccountId: string): Promise<number>;
+	/**
+	 * Published paper NAV: `seed − bought + sold − fees + Σ(shares × mid)`.
+	 *
+	 * @throws {PaperFactsUnavailableError} when the projection withheld the NAV
+	 *   (an open position could not be marked), never published one, or published
+	 *   one too long ago. Callers must NOT substitute 0 — `position_gap` treats a
+	 *   throw as "cannot size now" and skips, which is the correct response to an
+	 *   unknown denominator.
+	 */
+	getNavUsdc(billingAccountId: string): Promise<number>;
 }
 
 /**
@@ -112,7 +120,7 @@ export interface PaperPortfolioReader extends PaperPositionSource {
  * for the identical handle.
  */
 function serviceDbForPaperFacts(): NodePgDatabase<Record<string, unknown>> {
-  return getServiceDb() as unknown as NodePgDatabase<Record<string, unknown>>;
+	return getServiceDb() as unknown as NodePgDatabase<Record<string, unknown>>;
 }
 
 /**
@@ -123,41 +131,41 @@ function serviceDbForPaperFacts(): NodePgDatabase<Record<string, unknown>> {
  * on purpose — adding one would be the place a silent 0 comes back.
  */
 export function getPaperPortfolio(): PaperPortfolioReader {
-  if (!cachedPaperPortfolio) {
-    cachedPaperPortfolio = {
-      listOpenPositions: async (billingAccountId: string) =>
-        (
-          await readPaperAccountPositionFacts({
-            db: serviceDbForPaperFacts(),
-            billingAccountId,
-          })
-        ).positions,
-      getPositionShareBalance: async (
-        billingAccountId: string,
-        tokenId: string
-      ) => {
-        const facts = await readPaperAccountPositionFacts({
-          db: serviceDbForPaperFacts(),
-          billingAccountId,
-        });
-        // Reachable only past the reader's completeness + freshness gate, so a
-        // token that is not in the book is a token this account verifiably does
-        // not hold — NOT the unconditional `async () => 0` this replaced.
-        return (
-          facts.positions.find((position) => position.tokenId === tokenId)
-            ?.shares ?? 0
-        );
-      },
-      getNavUsdc: async (billingAccountId: string) =>
-        (
-          await readPaperAccountNavUsdc({
-            db: serviceDbForPaperFacts(),
-            billingAccountId,
-          })
-        ).navUsdc,
-    };
-  }
-  return cachedPaperPortfolio;
+	if (!cachedPaperPortfolio) {
+		cachedPaperPortfolio = {
+			listOpenPositions: async (billingAccountId: string) =>
+				(
+					await readPaperAccountPositionFacts({
+						db: serviceDbForPaperFacts(),
+						billingAccountId,
+					})
+				).positions,
+			getPositionShareBalance: async (
+				billingAccountId: string,
+				tokenId: string,
+			) => {
+				const facts = await readPaperAccountPositionFacts({
+					db: serviceDbForPaperFacts(),
+					billingAccountId,
+				});
+				// Reachable only past the reader's completeness + freshness gate, so a
+				// token that is not in the book is a token this account verifiably does
+				// not hold — NOT the unconditional `async () => 0` this replaced.
+				return (
+					facts.positions.find((position) => position.tokenId === tokenId)
+						?.shares ?? 0
+				);
+			},
+			getNavUsdc: async (billingAccountId: string) =>
+				(
+					await readPaperAccountNavUsdc({
+						db: serviceDbForPaperFacts(),
+						billingAccountId,
+					})
+				).navUsdc,
+		};
+	}
+	return cachedPaperPortfolio;
 }
 
 /**
@@ -236,7 +244,7 @@ export async function readPaperAuthoritativeHoldings(input: {
 
 /** For tests only — clears the memoized instances. */
 export function __resetPolyExecutionVenueForTests(): void {
-  cachedResolver = null;
-  cachedPaperVenue = null;
-  cachedPaperPortfolio = null;
+	cachedResolver = null;
+	cachedPaperVenue = null;
+	cachedPaperPortfolio = null;
 }

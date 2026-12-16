@@ -20,10 +20,12 @@
  * @internal
  */
 
+import { fakeSelectDb } from "@tests/_fakes/drizzle-query-chain";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { describe, expect, it } from "vitest";
 
+import { timedLedgerOp } from "@/features/trading/ledger-timing";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import type { RecordDecisionInput } from "@/features/trading/order-ledger.types";
 
@@ -78,6 +80,8 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		const { db, rows } = captureDb();
 		const ledger = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: silentLogger(),
 			resolveExecutionMode: async (billingAccountId) =>
 				billingAccountId === PAPER_ACCOUNT ? "paper" : "live",
@@ -97,6 +101,8 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		const { db, rows } = captureDb();
 		const ledger = createOrderLedger({
 			db,
+			readDb: db,
+			hotDb: db,
 			logger: silentLogger(),
 			resolveExecutionMode: async () => {
 				throw new Error("no_connection");
@@ -108,5 +114,194 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		);
 		// NO_FABRICATED_VALUES: nothing was written with a guessed label.
 		expect(rows).toEqual([]);
+	});
+});
+
+function recordingPool(label: string, hits: string[]) {
+	const selectFake = fakeSelectDb([]) as unknown as {
+		select: (...args: unknown[]) => unknown;
+		selectDistinct: (...args: unknown[]) => unknown;
+	};
+	const tx = {
+		execute: async () => [],
+		select: (...args: unknown[]) => {
+			if (label === "service_read") return selectFake.select(...args);
+			return {
+				from: () => ({
+					where: () => ({
+						limit: async () => [
+							{
+								orderId: "ord-1",
+								mode: "live",
+								price: "0.47",
+								shares: "0",
+								feesUsdc: "0",
+								attributes: {},
+								status: "open",
+							},
+						],
+					}),
+				}),
+			};
+		},
+		selectDistinct: (...args: unknown[]) => selectFake.selectDistinct(...args),
+		update: () => ({
+			set: () => ({
+				where: async () => [],
+			}),
+		}),
+	};
+	return {
+		select: (...args: unknown[]) => {
+			hits.push(`${label}:select`);
+			return selectFake.select(...args);
+		},
+		selectDistinct: (...args: unknown[]) => {
+			hits.push(`${label}:selectDistinct`);
+			return selectFake.selectDistinct(...args);
+		},
+		execute: async () => {
+			hits.push(`${label}:execute`);
+			return [];
+		},
+		update: () => ({
+			set: () => ({
+				where: () => ({
+					returning: async () => {
+						hits.push(`${label}:update_returning`);
+						return [
+							{
+								mode: "live",
+								status: "canceled",
+								shares: "0",
+								rawFilled: 0,
+								finalSet: false,
+								execMs: "0.4",
+							},
+						];
+					},
+				}),
+			}),
+		}),
+		transaction: async (fn: (txArg: typeof tx) => Promise<unknown>) => {
+			hits.push(`${label}:transaction`);
+			return fn(tx);
+		},
+	} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+}
+
+describe("order ledger pool isolation (story.5041)", () => {
+	it("routes maker reads to readDb and hot cancel/status writes to hotDb without touching db", async () => {
+		const hits: string[] = [];
+		const ledger = createOrderLedger({
+			db: recordingPool("service", hits),
+			hotDb: recordingPool("trading", hits),
+			readDb: recordingPool("service_read", hits),
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+
+		const timingLines: Record<string, unknown>[] = [];
+		await timedLedgerOp(
+			"find_open_rows",
+			() =>
+				ledger.findOpenForMakerMarket?.({
+					billing_account_id: "acct-1",
+					created_by_user_id: "user-1",
+					target_id: "11111111-1111-4111-8111-111111111111",
+					market_id: "prediction-market:polymarket:0xc0ffee",
+					token_id: "1001",
+				}) ?? Promise.resolve([]),
+			(fields) => timingLines.push(fields),
+		);
+		expect(timingLines[0]).toMatchObject({
+			op: "find_open_rows",
+			outcome: "ok",
+			pools: ["service_read"],
+			service_read_db_wait_ms: expect.any(Number),
+			service_read_db_exec_ms: expect.any(Number),
+		});
+		await ledger.readMakerMarketExposure?.({
+			billing_account_id: "acct-1",
+			created_by_user_id: "user-1",
+			market_id: "prediction-market:polymarket:0xc0ffee",
+		});
+		await ledger.readMakerAlgorithmExposureSince?.({
+			billing_account_id: "acct-1",
+			created_by_user_id: "user-1",
+			algorithm_id: "poly.market-maker.two-sided",
+			since: new Date(0),
+		});
+		await ledger.listMakerRecoveryPage?.({
+			billingAccountId: "acct-1",
+			mode: "live",
+		});
+		await ledger.markCanceled({
+			client_order_id: "coid-1",
+			reason: "quote_replaced",
+			confirmed_cancel: {
+				order_id: "ord-1",
+				observed_at: new Date(0).toISOString(),
+			},
+			maker_cancel_ack: {
+				billingAccountId: "acct-1",
+				mode: "live",
+				orderId: "ord-1",
+				observedAt: new Date(0).toISOString(),
+			},
+		});
+		await ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "ord-1",
+			status: "filled",
+			filled_size_usdc: 2.35,
+			fill_price: 0.47,
+			total_shares: 5,
+			reason: "quote_replaced",
+			realized_fill_source: "clob_associated_trades",
+			hot: true,
+		});
+
+		expect(hits).toEqual([
+			"service_read:transaction",
+			"service_read:transaction",
+			"service_read:transaction",
+			"service_read:transaction",
+			"trading:update_returning",
+			"trading:transaction",
+		]);
+		expect(hits.some((hit) => hit.startsWith("service:"))).toBe(false);
+	});
+
+	it("fails closed when hotDb fails without falling back to db", async () => {
+		const hits: string[] = [];
+		const failingHot = {
+			update: () => ({
+				set: () => ({
+					where: () => ({
+						returning: async () => {
+							hits.push("trading:update_fail");
+							throw new Error("trading_pool_unavailable");
+						},
+					}),
+				}),
+			}),
+		} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		const ledger = createOrderLedger({
+			db: recordingPool("service", hits),
+			hotDb: failingHot,
+			readDb: recordingPool("service_read", hits),
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+
+		await expect(
+			ledger.markCanceled({
+				client_order_id: "coid-1",
+				reason: "quote_replaced",
+			}),
+		).rejects.toThrow("trading_pool_unavailable");
+		expect(hits).toEqual(["trading:update_fail"]);
+		expect(hits.some((hit) => hit.startsWith("service:"))).toBe(false);
 	});
 });

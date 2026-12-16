@@ -20,6 +20,7 @@ import { describe, expect, it } from "vitest";
 
 import {
 	createExecutionVenueResolver,
+	createPaperVenue,
 	ExecutionVenueUnresolvedError,
 } from "@/features/paper-accounts";
 
@@ -27,6 +28,22 @@ function resolverOver(kinds: string[]) {
 	return createExecutionVenueResolver({
 		db: fakeSelectDb(kinds.map((kind) => ({ kind }))),
 	});
+}
+
+function trackDb(
+	label: string,
+	hits: string[],
+	rows: readonly Record<string, unknown>[],
+) {
+	const inner = fakeSelectDb(rows) as unknown as {
+		select: (...args: unknown[]) => unknown;
+	};
+	return {
+		select: (...args: unknown[]) => {
+			hits.push(label);
+			return inner.select(...args);
+		},
+	} as never;
 }
 
 describe("execution venue resolution", () => {
@@ -50,5 +67,35 @@ describe("execution venue resolution", () => {
 		);
 		expect(err).toBeInstanceOf(ExecutionVenueUnresolvedError);
 		expect((err as ExecutionVenueUnresolvedError).reason).toBe("no_connection");
+	});
+
+	it("routes resolveAccount to db and authorizeIntent to hotPathDb (story.5041)", async () => {
+		const hits: string[] = [];
+		const venue = createPaperVenue({
+			db: trackDb("service", hits, [
+				{
+					id: "conn-1",
+					funderAddress: "0x1111111111111111111111111111111111111111",
+					paperSeedUsdc: "100",
+					tradingApprovalsReadyAt: new Date(0),
+				},
+			]),
+			hotPathDb: trackDb("trading", hits, []),
+		});
+
+		await expect(venue.resolveAccount("acct-1")).resolves.toMatchObject({
+			connectionId: "conn-1",
+		});
+		expect(hits).toEqual(["service"]);
+
+		hits.length = 0;
+		await expect(
+			venue.authorizeIntent("acct-1", {
+				side: "BUY",
+				usdcAmount: 5,
+				marketConditionId: "0xc0ffee",
+			}),
+		).resolves.toEqual({ ok: false, reason: "no_connection" });
+		expect(hits).toEqual(["trading"]);
 	});
 });

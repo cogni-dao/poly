@@ -62,6 +62,8 @@ async function harness() {
 		.values({ id: account, ownerUserId: userId, balanceCredits: 0n });
 	const ledger = createOrderLedger({
 		db: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+		readDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+		hotDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 		appDb: getAppDb() as unknown as PostgresJsDatabase<Record<string, unknown>>,
 		logger: pino({ enabled: false }),
 		resolveExecutionMode: async () => "paper",

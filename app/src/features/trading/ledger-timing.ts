@@ -23,8 +23,9 @@
  *     a single statement's server execution (`clock_timestamp() -
  *     statement_timestamp()`, read in-band, no extra round trip).
  *   - ONE_KEY_SET_PER_POOL — keys are `<pool>_db_{wall,wait,exec}_ms` with
- *     pool `app` (RLS app role), `trading` (hot path) or `service`; a write
- *     that falls back from the trading pool to the service pool reports both.
+ *     pool `app` (RLS app role), `trading` (hot path), `service` or
+ *     `service_read` (read-only recovery/exposure queries); a write that falls
+ *     back from the trading pool to the service pool reports both.
  *   - NULL_IS_NOT_ZERO — a split the statement could not report is absent;
  *     the wall time is always recorded.
  *   - OUTSIDE_AN_OPERATION_IS_A_NO_OP — recording with no open record does
@@ -43,7 +44,7 @@ import {
 	runInPlacementStage,
 } from "@/shared/observability/placement-stage";
 
-export type LedgerPool = "app" | "trading" | "service";
+export type LedgerPool = "app" | "trading" | "service" | "service_read";
 
 /**
  * Server-side execution time of the statement that selects or returns it, in
@@ -129,7 +130,7 @@ export function ledgerTimingFields(input: {
 	ledgerMs: number;
 	outcome: LedgerOpOutcome;
 }): Record<string, unknown> {
-	const pools = (["app", "trading", "service"] as const).filter(
+	const pools = (["app", "trading", "service", "service_read"] as const).filter(
 		(pool) => input.record[`${pool}_db_wall_ms`] !== undefined,
 	);
 	return {

@@ -144,6 +144,8 @@ export function resolveQualificationDependencies(
 	};
 	const ledger = createOrderLedger({
 		db,
+		readDb: db,
+		hotDb: db,
 		appDb: db,
 		logger: container.log,
 		resolveExecutionMode: resolveExecutionVenue,

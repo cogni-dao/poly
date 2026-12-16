@@ -7,11 +7,12 @@ import type {
 	OrderTradeFills,
 	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
+import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
 import {
 	finalCancellationObservation,
+	isFillAccountingPendingError,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
-import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
 
 const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
 const MARKET_ID_PREFIXES = ["poly:", "prediction-market:polymarket:"] as const;
@@ -28,15 +29,6 @@ function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
 		if (CONDITION_ID_RE.test(candidate)) return candidate;
 	}
 	return null;
-}
-
-function isFillAccountingPendingError(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	const record = error as { name?: unknown; code?: unknown };
-	return (
-		record.name === "FillAccountingPendingError" ||
-		record.code === "fill_accounting_pending"
-	);
 }
 
 /** Process at most one page per pass; only exact venue identities may be canceled. */
@@ -112,6 +104,7 @@ export async function recoverMakerOrders(deps: {
 					total_shares: fills.filledShares,
 					realized_fill_source: "clob_associated_trades",
 					reason: "quote_session_stopped",
+					hot: true,
 				});
 				deps.report({
 					phase: "terminal_trade_history",
@@ -142,6 +135,7 @@ export async function recoverMakerOrders(deps: {
 					new Date().toISOString(),
 				),
 				reason: "quote_session_stopped",
+				hot: true,
 			});
 			deps.report({
 				phase: "terminal_trade_history",
@@ -293,6 +287,7 @@ export async function recoverMakerOrders(deps: {
 								? { final_order_observation: finalObservation }
 								: {}),
 							reason: "quote_session_stopped",
+							hot: true,
 						});
 					} catch {
 						complete = false;
