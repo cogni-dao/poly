@@ -340,6 +340,7 @@ export async function buildBoundedMarketExposureGroups(params: {
   billingAccountId: string;
   walletAddress: string;
   positionFacts?: readonly ComparisonEconomicFact[] | undefined;
+  ourOppositeTokenIds?: ReadonlyMap<string, string | null> | undefined;
   mode?: "live" | "paper";
   livePositions: readonly ValuedExecutionPosition[];
   closedPositions?: readonly ValuedExecutionPosition[];
@@ -394,7 +395,14 @@ export async function buildBoundedMarketExposureGroups(params: {
         leg.lifecycle === "active"
     ),
   };
-  const rawLegs = await resolveSavedLegMetadata(params.db, [...selection.ourLegs, ...targetRead.legs], params.capturedAt, params.mode ?? "live", params.billingAccountId);
+  const rawLegs = await resolveSavedLegMetadata(
+    params.db,
+    [...selection.ourLegs, ...targetRead.legs],
+    params.capturedAt,
+    params.mode ?? "live",
+    params.billingAccountId,
+    params.ourOppositeTokenIds
+  );
   const fillStartedAt = performance.now();
   let rollups: Awaited<ReturnType<typeof readFillRollups>>;
   try {
@@ -530,6 +538,7 @@ export async function buildBoundedMarketExposureWithCoverage(params: {
   billingAccountId: string;
   walletAddress: string;
   positionFacts?: readonly ComparisonEconomicFact[] | undefined;
+  ourOppositeTokenIds?: ReadonlyMap<string, string | null> | undefined;
   mode?: "live" | "paper";
   connectionKind: DashboardConnectionKind;
   livePositions: readonly ValuedExecutionPosition[];
@@ -594,7 +603,14 @@ export async function buildBoundedMarketExposureWithCoverage(params: {
   }
   const counts = countRowsFromBundle(rows);
   const targetRead = boundedTargetReadFromRows(participantRowsFromBundle(rows));
-  const rawLegs = await resolveSavedLegMetadata(params.db, [...selection.ourLegs, ...targetRead.legs], params.capturedAt, executionModeForConnection(params.connectionKind), params.billingAccountId);
+  const rawLegs = await resolveSavedLegMetadata(
+    params.db,
+    [...selection.ourLegs, ...targetRead.legs],
+    params.capturedAt,
+    executionModeForConnection(params.connectionKind),
+    params.billingAccountId,
+    params.ourOppositeTokenIds
+  );
   const fillStartedAt = performance.now();
   let rollups: Awaited<ReturnType<typeof readFillRollups>>;
   try {
@@ -1110,15 +1126,6 @@ async function readComparisonBundleRows(params: {
         s.token_id,
         s.cost_basis_usdc::numeric AS cost_basis_usdc,
         s.captured_at,
-        EXISTS (
-          SELECT 1
-          FROM poly_trader_current_positions current_position
-          WHERE current_position.trader_wallet_id = s.trader_wallet_id
-            AND lower(current_position.condition_id) = lower(s.condition_id)
-            AND current_position.token_id = s.token_id
-            AND (${params.capturedAt ?? null}::timestamptz IS NULL OR current_position.last_observed_at <= ${params.capturedAt ?? null}::timestamptz)
-            AND ${liveCurrentPositionSql("current_position")}
-        ) AS current_active,
         a.identity_ambiguous AS wallet_identity_ambiguous
       FROM poly_trader_position_snapshots s
       JOIN observable_targets a ON a.trader_wallet_id = s.trader_wallet_id
@@ -1157,6 +1164,20 @@ async function readComparisonBundleRows(params: {
           PARTITION BY s.wallet_key, s.condition_key, s.token_id
         ) AS condition_identity_ambiguous
       FROM target_snapshot_source s
+    ), target_latest AS (
+      SELECT
+        r.*,
+        EXISTS (
+          SELECT 1
+          FROM poly_trader_current_positions current_position
+          WHERE current_position.trader_wallet_id = r.trader_wallet_id
+            AND lower(current_position.condition_id) = r.condition_key
+            AND current_position.token_id = r.token_id
+            AND (${params.capturedAt ?? null}::timestamptz IS NULL OR current_position.last_observed_at <= ${params.capturedAt ?? null}::timestamptz)
+            AND ${liveCurrentPositionSql("current_position")}
+        ) AS current_active
+      FROM target_snapshot_ranked r
+      WHERE r.identity_rank = 1
     ), target_by_position AS (
       SELECT
         condition_key,
@@ -1165,8 +1186,7 @@ async function readComparisonBundleRows(params: {
         bool_or(current_active) AS current_active,
         bool_or(wallet_identity_ambiguous OR condition_identity_ambiguous)
           AS identity_ambiguous
-      FROM target_snapshot_ranked
-      WHERE identity_rank = 1
+      FROM target_latest
       GROUP BY condition_key, token_id
     ), target_by_condition AS (
       SELECT
@@ -1645,13 +1665,56 @@ export function materializeComparisonCoverage(params: {
 }
 
 /** Shared saved metadata is the only display authority, including null/conflict. */
-async function resolveSavedLegMetadata(db: Db, legs: RawLeg[], capturedAt?: string, mode: "live" | "paper" = "live", billingAccountId?: string): Promise<RawLeg[]> {
+async function resolveSavedLegMetadata(
+  db: Db,
+  legs: RawLeg[],
+  capturedAt?: string,
+  mode: "live" | "paper" = "live",
+  billingAccountId?: string,
+  ourOppositeTokenIds?: ReadonlyMap<string, string | null>
+): Promise<RawLeg[]> {
   const accountScope = billingAccountId ? { billingAccountId } : undefined;
-  const key = (leg: RawLeg): PositionMetadataKey => ({ conditionId: leg.conditionId, tokenId: leg.tokenId, walletAddress: leg.walletAddress, mode: leg.side === "our_wallet" ? mode : "live" as const });
-  const saved = await readPositionMetadata({ db, ...(accountScope ? { accountScope } : {}), keys: legs.map(key), ...(capturedAt ? { capturedAt } : {}) });
-  return legs.map(leg => {
-    const metadata = saved.get(positionMetadataRequestKey(key(leg), accountScope) ?? "");
-    return { ...leg, ...positionMetadataDisplay(metadata), oppositeTokenId: metadata?.oppositeTokenId ?? null };
+  const key = (leg: RawLeg): PositionMetadataKey => ({
+    conditionId: leg.conditionId,
+    tokenId: leg.tokenId,
+    walletAddress: leg.walletAddress,
+    mode: leg.side === "our_wallet" ? mode : ("live" as const),
+  });
+  const legsNeedingLookup = ourOppositeTokenIds
+    ? legs.filter(
+        (leg) =>
+          leg.side !== "our_wallet" ||
+          !ourOppositeTokenIds.has(
+            `${canonicalIdentity(leg.conditionId)}:${leg.tokenId}`
+          )
+      )
+    : legs;
+  const saved =
+    legsNeedingLookup.length === 0
+      ? new Map()
+      : await readPositionMetadata({
+          db,
+          ...(accountScope ? { accountScope } : {}),
+          keys: legsNeedingLookup.map(key),
+          ...(capturedAt ? { capturedAt } : {}),
+        });
+  return legs.map((leg) => {
+    if (leg.side === "our_wallet" && ourOppositeTokenIds) {
+      const preResolved = ourOppositeTokenIds.get(
+        `${canonicalIdentity(leg.conditionId)}:${leg.tokenId}`
+      );
+      if (preResolved !== undefined) {
+        return { ...leg, oppositeTokenId: preResolved };
+      }
+    }
+    const metadata = saved.get(
+      positionMetadataRequestKey(key(leg), accountScope) ?? ""
+    );
+    return {
+      ...leg,
+      ...positionMetadataDisplay(metadata),
+      oppositeTokenId: metadata?.oppositeTokenId ?? null,
+    };
   });
 }
 

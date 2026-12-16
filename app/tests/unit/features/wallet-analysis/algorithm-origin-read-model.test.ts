@@ -99,6 +99,16 @@ describe("algorithm origin read model", () => {
     expect(rendered).toContain(
       "CASE WHEN p.evidence = 'complete' THEN 0 ELSE 1 END"
     );
+    expect(rendered).toContain("decoded_snapshots AS MATERIALIZED");
+    expect(rendered).toContain(
+      "e.algorithm_id NOT IN ('poly.market-maker.two-sided', 'poly.late-settle')"
+    );
+    expect(rendered).toContain("distinct_target_now_keys");
+    expect(rendered).toContain("now_fact.shares");
+    expect(rendered).toContain("p.decision_observed_at IS NULL");
+    expect(rendered).not.toMatch(
+      /target_now_facts AS MATERIALIZED \(\s*SELECT[\s\S]*?candidate\.shares[\s\S]*?FROM distinct_target_now_keys/
+    );
   });
 
   it("keeps proven origin when the target has no current position", async () => {

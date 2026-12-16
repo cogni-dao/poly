@@ -5,9 +5,11 @@
 import { randomUUID } from "node:crypto";
 import {
   polyMarketOutcomes,
-  polyTraderIngestionCursors,
   polyTraderCurrentPositions,
+  polyTraderFillRollupCursors,
+  polyTraderFillRollupsDaily,
   polyTraderFills,
+  polyTraderIngestionCursors,
   polyTraderWallets,
 } from "@cogni/poly-db-schema/trader-activity";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
@@ -652,5 +654,277 @@ describe("paper lifetime economics from complete ledger projection", () => {
           .where(eq(polyTraderWallets.id, wallet.id));
       }
     });
+  });
+
+  it("combines pre-cutoff daily rollups, unrolled tail fills, and current UTC day fills identically to multi-wallet full-scan across midnight boundaries", async () => {
+    const db = getSeedDb();
+    const hex = randomUUID().replaceAll("-", "");
+      const address = `0xaa${hex}${"0".repeat(6)}`;
+      const siblingAddress = `0xAA${hex}${"0".repeat(6)}`;
+      const conditionId = `0x${"55".repeat(32)}`;
+      const tokenId = "987654321";
+      const sellOnlyTokenId = "987654322";
+      const capturedAt = new Date("2026-10-12T12:00:00.000Z");
+      const midnightCapturedAt = new Date("2026-10-12T00:00:00.000Z");
+      const [wallet] = await db
+        .insert(polyTraderWallets)
+        .values({ walletAddress: address, kind: "cogni_wallet", label: "single-rollup" })
+        .returning({ id: polyTraderWallets.id });
+      if (!wallet) throw new Error("single wallet seed failed");
+      let siblingWalletId: string | undefined;
+      try {
+        const fillRows = [
+          // Day 1 rolled into rollup table (BUY 10 @ 0.40 = 4.00 USDC)
+          {
+            traderWalletId: wallet.id,
+            source: "data-api" as const,
+            nativeId: "rollup-day1-buy",
+            conditionId,
+            tokenId,
+            side: "BUY" as const,
+            price: "0.4",
+            shares: "10",
+            sizeUsdc: "4",
+            observedAt: new Date("2026-10-10T10:00:00.000Z"),
+            createdAt: new Date("2026-10-10T10:00:05.000Z"),
+          },
+          // Current UTC day exact midnight fill ALREADY rolled up into day='2026-10-12':
+          // Branch 1 (r.day < '2026-10-12') must exclude its rollup row so Branch 3 counts it once.
+          {
+            traderWalletId: wallet.id,
+            source: "data-api" as const,
+            nativeId: "today-midnight-rolled-buy",
+            conditionId,
+            tokenId,
+            side: "BUY" as const,
+            price: "0.5",
+            shares: "2",
+            sizeUsdc: "1",
+            observedAt: new Date("2026-10-12T00:00:00.000Z"),
+            createdAt: new Date("2026-10-12T00:00:05.000Z"),
+          },
+          // Day 2 1ms before midnight UTC, NOT rolled yet (created_at > watermark): SELL 4 @ 0.60 = 2.40 USDC
+          {
+            traderWalletId: wallet.id,
+            source: "data-api" as const,
+            nativeId: "unrolled-day2-sell",
+            conditionId,
+            tokenId,
+            side: "SELL" as const,
+            price: "0.6",
+            shares: "4",
+            sizeUsdc: "2.4",
+            observedAt: new Date("2026-10-11T23:59:59.999Z"),
+            createdAt: new Date("2026-10-12T00:05:00.000Z"),
+          },
+          // Current UTC day before capturedAt: BUY 2 @ 0.50 = 1.00 USDC
+          {
+            traderWalletId: wallet.id,
+            source: "data-api" as const,
+            nativeId: "today-before-cutoff-buy",
+            conditionId,
+            tokenId,
+            side: "BUY" as const,
+            price: "0.5",
+            shares: "2",
+            sizeUsdc: "1",
+            observedAt: new Date("2026-10-12T08:00:00.000Z"),
+            createdAt: new Date("2026-10-12T08:00:05.000Z"),
+          },
+          // Current UTC day AFTER capturedAt: must be excluded
+          {
+            traderWalletId: wallet.id,
+            source: "data-api" as const,
+            nativeId: "today-after-cutoff-buy",
+            conditionId,
+            tokenId,
+            side: "BUY" as const,
+            price: "0.9",
+            shares: "10",
+            sizeUsdc: "9",
+            observedAt: new Date("2026-10-12T13:00:00.000Z"),
+            createdAt: new Date("2026-10-12T13:00:05.000Z"),
+          },
+          // Sell-only token (buy_count = 0): must yield null total_buy_usdc/shares and not become live
+          {
+            traderWalletId: wallet.id,
+            source: "data-api" as const,
+            nativeId: "sell-only-day1",
+            conditionId,
+            tokenId: sellOnlyTokenId,
+            side: "SELL" as const,
+            price: "0.7",
+            shares: "5",
+            sizeUsdc: "3.5",
+            observedAt: new Date("2026-10-10T11:00:00.000Z"),
+            createdAt: new Date("2026-10-10T11:00:05.000Z"),
+          },
+        ];
+        const inserted = await db
+          .insert(polyTraderFills)
+          .values(fillRows)
+          .returning({ id: polyTraderFills.id, nativeId: polyTraderFills.nativeId, createdAt: polyTraderFills.createdAt });
+        const todayMidnightRow = inserted.find((row) => row.nativeId === "today-midnight-rolled-buy");
+        if (!todayMidnightRow) throw new Error("todayMidnightRow insert failed");
+        // Current position with empty curPrice string + fresh cursor to verify lp fallback parity
+        await db.insert(polyTraderIngestionCursors).values({
+          traderWalletId: wallet.id,
+          source: "data-api-positions",
+          status: "ok",
+          lastSuccessAt: new Date("2026-10-12T11:55:00.000Z"),
+        });
+        await db.insert(polyTraderCurrentPositions).values({
+          traderWalletId: wallet.id,
+          conditionId,
+          tokenId,
+          shares: "10",
+          costBasisUsdc: "4",
+          currentValueUsdc: "5",
+          avgPrice: "0.4",
+          active: true,
+          contentHash: `single-rollup-${randomUUID()}`,
+          firstObservedAt: new Date("2026-10-10T10:00:00.000Z"),
+          lastObservedAt: new Date("2026-10-12T11:55:00.000Z"),
+          raw: { curPrice: "" },
+        });
+        await db.insert(polyTraderFillRollupsDaily).values([
+          {
+            traderWalletId: wallet.id,
+            conditionId,
+            tokenId,
+            day: "2026-10-10",
+            fillCount: 1,
+            buyCount: 1,
+            sellCount: 0,
+            buyUsdc: "4",
+            sellUsdc: "0",
+            buyShares: "10",
+            sellShares: "0",
+            firstBuyObservedAt: new Date("2026-10-10T10:00:00.000Z"),
+            firstObservedAt: new Date("2026-10-10T10:00:00.000Z"),
+            lastObservedAt: new Date("2026-10-10T10:00:00.000Z"),
+          },
+          {
+            traderWalletId: wallet.id,
+            conditionId,
+            tokenId,
+            day: "2026-10-12",
+            fillCount: 1,
+            buyCount: 1,
+            sellCount: 0,
+            buyUsdc: "1",
+            sellUsdc: "0",
+            buyShares: "2",
+            sellShares: "0",
+            firstBuyObservedAt: new Date("2026-10-12T00:00:00.000Z"),
+            firstObservedAt: new Date("2026-10-12T00:00:00.000Z"),
+            lastObservedAt: new Date("2026-10-12T00:00:00.000Z"),
+          },
+          {
+            traderWalletId: wallet.id,
+            conditionId,
+            tokenId: sellOnlyTokenId,
+            day: "2026-10-10",
+            fillCount: 1,
+            buyCount: 0,
+            sellCount: 1,
+            buyUsdc: "0",
+            sellUsdc: "3.5",
+            buyShares: "0",
+            sellShares: "5",
+            firstBuyObservedAt: null,
+            firstObservedAt: new Date("2026-10-10T11:00:00.000Z"),
+            lastObservedAt: new Date("2026-10-10T11:00:00.000Z"),
+          },
+        ]);
+        await db.insert(polyTraderFillRollupCursors).values({
+          traderWalletId: wallet.id,
+          lastCreatedAt: todayMidnightRow.createdAt,
+          lastFillId: todayMidnightRow.id,
+          rolledFillCount: 3,
+        });
+
+        const singleRes = await readEconomicPositionProjection({
+          db,
+          billingAccountId: TENANT,
+          walletAddress: address,
+          connectionKind: "privy_live",
+          capturedAt,
+          interval: "ALL",
+        });
+        expect(singleRes.walletIdentityCount).toBe(1);
+        expect(singleRes.fillIdentityConflictCount).toBe(0);
+        expect(singleRes.incompleteCount).toBe(1);
+        expect(singleRes.livePositions).toEqual([
+          expect.objectContaining({
+            conditionId,
+            asset: tokenId,
+            size: 10,
+            entryPrice: 0.4,
+            currentPrice: 0.5,
+            openedAt: "2026-10-10T10:00:00.000Z",
+            syncedAt: "2026-10-12T11:55:00.000Z",
+          }),
+        ]);
+        expect(singleRes.closedPositions).toEqual([]);
+
+        // Exact midnight UTC capturedAt: excludes 2026-10-12T08:00Z and 11:55Z current row,
+        // includes 2026-10-11T23:59:59.999Z and 2026-10-12T00:00:00Z
+        const midnightSingleRes = await readEconomicPositionProjection({
+          db,
+          billingAccountId: TENANT,
+          walletAddress: address,
+          connectionKind: "privy_live",
+          capturedAt: midnightCapturedAt,
+          interval: "ALL",
+        });
+        expect(midnightSingleRes.livePositions[0]).toMatchObject({
+          conditionId,
+          asset: tokenId,
+          size: 8,
+          currentPrice: null,
+        });
+
+        // Oracle check: add a second physical wallet row (distinct-case sibling) with
+        // identical fills to force the multi-wallet full-scan path and assert parity.
+        const [sibling] = await db
+          .insert(polyTraderWallets)
+          .values({ walletAddress: siblingAddress, kind: "cogni_wallet", label: "multi-oracle" })
+          .returning({ id: polyTraderWallets.id });
+        if (!sibling) throw new Error("sibling wallet seed failed");
+        siblingWalletId = sibling.id;
+        await db.insert(polyTraderIngestionCursors).values({
+          traderWalletId: sibling.id,
+          source: "data-api-positions",
+          status: "ok",
+          lastSuccessAt: new Date("2026-10-12T11:55:00.000Z"),
+        });
+        await db.insert(polyTraderFills).values(
+          fillRows.map((row) => ({ ...row, traderWalletId: sibling.id }))
+        );
+        const multiRes = await readEconomicPositionProjection({
+          db,
+          billingAccountId: TENANT,
+          walletAddress: address,
+          connectionKind: "privy_live",
+          capturedAt,
+          interval: "ALL",
+        });
+        expect(multiRes.walletIdentityCount).toBe(2);
+        expect(multiRes.fillIdentityConflictCount).toBe(0);
+        expect(singleRes.incompleteCount).toBe(multiRes.incompleteCount);
+        expect(singleRes.livePositions).toEqual(multiRes.livePositions);
+        expect(singleRes.closedPositions).toEqual(multiRes.closedPositions);
+        expect(singleRes.positionFacts).toEqual(multiRes.positionFacts);
+      } finally {
+        if (siblingWalletId) {
+          await db
+            .delete(polyTraderWallets)
+            .where(eq(polyTraderWallets.id, siblingWalletId));
+        }
+        await db
+          .delete(polyTraderWallets)
+          .where(eq(polyTraderWallets.id, wallet.id));
+      }
   });
 });

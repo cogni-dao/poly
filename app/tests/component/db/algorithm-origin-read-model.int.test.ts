@@ -169,4 +169,98 @@ describe("algorithm origin read model", () => {
       result.layerCountByPositionKey.get(`${CONDITION}\u0000${TOKEN}`)
     ).toBe(1);
   });
+
+  it("skips snapshot decoding for non-copy maker/late-settle fills while preserving incomplete_event_count", async () => {
+    const makerSnapshotId = `sha256:${"d".repeat(64)}`;
+    const lateSnapshotId = `sha256:${"e".repeat(64)}`;
+    await db.insert(polyAlgorithmInputSnapshots).values([
+      {
+        billingAccountId: ACCOUNT,
+        inputSnapshotId: makerSnapshotId,
+        createdByUserId: USER,
+        algorithmId: "poly.market-maker.two-sided",
+        inputContractVersion: "market-maker-facts-v1",
+        canonicalInput: { note: "maker" },
+        quality: { validation: "validated" },
+      },
+      {
+        billingAccountId: ACCOUNT,
+        inputSnapshotId: lateSnapshotId,
+        createdByUserId: USER,
+        algorithmId: "poly.late-settle",
+        inputContractVersion: "late-settle-facts-v1",
+        canonicalInput: { note: "late-settle" },
+        quality: { validation: "validated" },
+      },
+    ]);
+    await db.insert(polyCopyTradeFills).values([
+      {
+        billingAccountId: ACCOUNT,
+        createdByUserId: USER,
+        targetId: randomUUID(),
+        fillId: "maker-fill-1",
+        marketId: `prediction-market:polymarket:${CONDITION}`,
+        observedAt: new Date("2026-10-12T10:05:00.000Z"),
+        clientOrderId: `maker-client-${randomUUID()}`,
+        orderId: `maker-order-${randomUUID()}`,
+        status: "filled",
+        positionLifecycle: "open",
+        mode: "live",
+        algorithmId: "poly.market-maker.two-sided",
+        algorithmVersionId: VERSION_HASH,
+        configHash: CONFIG_HASH,
+        inputSnapshotId: makerSnapshotId,
+        assignmentId: "assignment-maker",
+        correlationId: "correlation-maker",
+        shares: "3",
+        attributes: {
+          condition_id: CONDITION,
+          token_id: TOKEN,
+          filled_size_usdc: "1.5",
+        },
+      },
+      {
+        billingAccountId: ACCOUNT,
+        createdByUserId: USER,
+        targetId: randomUUID(),
+        fillId: "late-fill-1",
+        marketId: `prediction-market:polymarket:${CONDITION}`,
+        observedAt: new Date("2026-10-12T10:06:00.000Z"),
+        clientOrderId: `late-client-${randomUUID()}`,
+        orderId: `late-order-${randomUUID()}`,
+        status: "filled",
+        positionLifecycle: "open",
+        mode: "live",
+        algorithmId: "poly.late-settle",
+        algorithmVersionId: VERSION_HASH,
+        configHash: CONFIG_HASH,
+        inputSnapshotId: lateSnapshotId,
+        assignmentId: "assignment-late",
+        correlationId: "correlation-late",
+        shares: "2",
+        attributes: {
+          condition_id: CONDITION,
+          token_id: TOKEN,
+          filled_size_usdc: "1",
+        },
+      },
+    ]);
+
+    const result = await readAlgorithmOriginProjection({
+      db,
+      billingAccountId: ACCOUNT,
+      connectionKind: "privy_live",
+      capturedAt: new Date("2026-10-12T12:30:00.000Z"),
+      previewPositionKeys: [{ conditionId: CONDITION, tokenId: TOKEN }],
+    });
+
+    expect(result.coverage).toMatchObject({
+      originPositionCount: 1,
+      originEventCount: 3,
+      completeEventCount: 1,
+      incompleteEventCount: 2,
+      originLayerCount: 1,
+      comparableLayerCount: 1,
+    });
+  });
 });
