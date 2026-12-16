@@ -91,8 +91,9 @@ describe("execution venue resolution", () => {
 		hits.length = 0;
 		await expect(
 			venue.authorizeIntent("acct-1", {
+				side: "BUY",
 				usdcAmount: 5,
-				scope: "poly.market_maker:trade",
+				marketConditionId: "0xc0ffee",
 			}),
 		).resolves.toEqual({ ok: false, reason: "no_connection" });
 		expect(hits).toEqual(["trading"]);

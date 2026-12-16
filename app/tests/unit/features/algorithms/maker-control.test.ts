@@ -1833,6 +1833,60 @@ describe("leader maker control runtime", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("scans both live and paper fail-closed when resolveVenue fails on enabled startup", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const scannedModes: string[] = [];
+		const boot = vi.fn(async () => async () => {});
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			resolveVenue: async () => {
+				throw new Error("transient_pool_error");
+			},
+			store: {
+				listMakerControls: vi.fn(async () => [
+					{
+						billingAccountId: "acct-resolve-fail",
+						environment: "production",
+						algorithmId: "poly.market-maker.two-sided",
+						desiredEnabled: true,
+						revision: 1,
+						config: VALID_POLICY,
+						riskStart: new Date(0),
+						updatedAt: new Date(),
+					},
+				]),
+				setObservation: vi.fn(async () => {}),
+			},
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async (opts: { mode: string }) => {
+					scannedModes.push(opts.mode);
+					return [];
+				}),
+			} as never,
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		runtime.setBoot(boot);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(scannedModes).toEqual(["live", "paper"]);
+			expect(boot).toHaveBeenCalledOnce();
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("maker non-execution proof", () => {

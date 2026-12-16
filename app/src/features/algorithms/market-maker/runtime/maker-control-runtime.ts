@@ -857,7 +857,7 @@ export function startMakerControlRuntime(deps: {
 						const modes: readonly LedgerMode[] = row.desiredEnabled
 							? resolvedVenue
 								? [resolvedVenue]
-								: ["live"]
+								: ["live", "paper"]
 							: ["live", "paper"];
 						const complete = await recoverAccountModes({
 							account,

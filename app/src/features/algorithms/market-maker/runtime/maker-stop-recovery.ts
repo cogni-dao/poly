@@ -10,6 +10,7 @@ import type {
 import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
 import {
 	finalCancellationObservation,
+	isFillAccountingPendingError,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 
@@ -28,15 +29,6 @@ function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
 		if (CONDITION_ID_RE.test(candidate)) return candidate;
 	}
 	return null;
-}
-
-function isFillAccountingPendingError(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	const record = error as { name?: unknown; code?: unknown };
-	return (
-		record.name === "FillAccountingPendingError" ||
-		record.code === "fill_accounting_pending"
-	);
 }
 
 /** Process at most one page per pass; only exact venue identities may be canceled. */

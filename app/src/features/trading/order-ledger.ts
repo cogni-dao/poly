@@ -2421,7 +2421,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							and(
 								eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
 								eq(polyCopyTradeFills.mode, opts.mode),
-								sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+								sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
 								recoverableRow,
 								unresolvedOrder,
 								...(opts.after
@@ -2464,7 +2464,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						.from(polyCopyTradeFills)
 						.where(
 							and(
-								sql`${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'`,
+								sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
 								inArray(polyCopyTradeFills.status, [
 									"pending",
 									"open",

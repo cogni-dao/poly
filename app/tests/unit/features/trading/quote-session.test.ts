@@ -2826,7 +2826,10 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			},
 			orderReads: { "ord-1": { status: "not_found" } },
 			getOrderFillsFromTrades: async (orderId, query) => {
-				tradeQueries.push({ orderId, afterSec: query.afterSec });
+				tradeQueries.push({
+					orderId,
+					...(query.afterSec !== undefined ? { afterSec: query.afterSec } : {}),
+				});
 				return {
 					orderId,
 					filledShares: nextShares,

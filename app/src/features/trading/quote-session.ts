@@ -464,7 +464,7 @@ function errorCode(error: unknown): string {
 	return "unknown";
 }
 
-function isFillAccountingPendingError(error: unknown): boolean {
+export function isFillAccountingPendingError(error: unknown): boolean {
 	if (typeof error !== "object" || error === null) return false;
 	const record = error as { name?: unknown; code?: unknown };
 	return (
@@ -1279,8 +1279,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								continue;
 							}
 						}
-					} else {
+					} else if (
+						deps.executionMode === "live" &&
+						deps.venue.getOrderFillsFromTrades
+					) {
 						entry.kind = "not_found_live";
+					} else {
+						pendingSettlements.delete(key);
+						continue;
 					}
 				}
 				if (
