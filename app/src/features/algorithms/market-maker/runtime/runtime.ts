@@ -58,6 +58,7 @@ import {
 	type MarketMakerInput,
 	type MarketMakerPlan,
 	type MarketMakerTokenFacts,
+	marketMakerGameStateKey,
 	planTwoSidedQuotes,
 } from "../planner/plan";
 import {
@@ -203,6 +204,9 @@ function plannerTokens(
 			tokenId: token.tokenId,
 			outcome: token.outcome,
 			book: fact?.book ?? null,
+			...(fact?.bookHistory !== undefined
+				? { bookHistory: fact.bookHistory }
+				: {}),
 			metadata: fact?.metadata ?? null,
 		};
 	});
@@ -257,6 +261,54 @@ export function createMarketMakerRuntime(
 	} | null = null;
 	/** The read in flight; a second caller joins it. */
 	let reading: Promise<void> | null = null;
+	const isV1 = deps.assignment.config.engineVersion === "v1";
+	let baselineExposureKnown = false;
+	let prevExposureShares = new Map<string, number>();
+	const seenFillSharesByOrder = new Map<string, number>();
+	const preBaselineFillsByOrder = new Map<
+		string,
+		{ tokenId: string; shares: number; recordedAtMs: number | null }
+	>();
+	const pendingOwnSharesByToken = new Map<string, number>();
+	const pendingLedgerDebtsByToken = new Map<
+		string,
+		{ shares: number; observedAtMs: number; candidateOrderIds: Set<string> }[]
+	>();
+	const latestOwnOrderIdsByToken = new Map<string, Set<string>>();
+	const latestOrderPlacedAtMsByCoid = new Map<string, number>();
+	const lastFillAtByToken = new Map<string, number>();
+	const orderMetaByOrderId = new Map<
+		string,
+		{ fairAtPlacement: number; gameStateKeyAtPlacement: string }
+	>();
+	const pendingMetaBySlot = new Map<
+		string,
+		{
+			limitPrice: number;
+			shares: number;
+			fairAtPlacement: number;
+			gameStateKeyAtPlacement: string;
+		}
+	>();
+
+	function sumOwnSharesByToken(
+		rows: readonly MarketExposureRow[],
+	): Map<string, number> {
+		const totals = new Map<string, number>();
+		for (const row of rows) {
+			if (
+				row.target_id === deps.targetId &&
+				row.token_id !== null &&
+				row.executed_shares > 0
+			) {
+				totals.set(
+					row.token_id,
+					(totals.get(row.token_id) ?? 0) + row.executed_shares,
+				);
+			}
+		}
+		return totals;
+	}
 
 	function refreshAccount(): Promise<void> {
 		if (reading) return reading;
@@ -265,6 +317,67 @@ export function createMarketMakerRuntime(
 		// than 60 s.
 		const work = (async () => {
 			const rows = await deps.readMarketExposure();
+			const nextShares = sumOwnSharesByToken(rows);
+			if (baselineExposureKnown) {
+				for (const [tokenId, shares] of nextShares) {
+					const ledgerIncrease = Math.max(
+						0,
+						shares - (prevExposureShares.get(tokenId) ?? 0),
+					);
+					if (ledgerIncrease <= 1e-9) continue;
+					const pendingOwn = pendingOwnSharesByToken.get(tokenId) ?? 0;
+					const explained = Math.min(ledgerIncrease, pendingOwn);
+					const remainingOwn = pendingOwn - explained;
+					if (remainingOwn > 1e-9) {
+						pendingOwnSharesByToken.set(tokenId, remainingOwn);
+					} else {
+						pendingOwnSharesByToken.delete(tokenId);
+					}
+					const newLedgerOnly = ledgerIncrease - explained;
+					if (newLedgerOnly > 1e-9) {
+						const debts = pendingLedgerDebtsByToken.get(tokenId) ?? [];
+						debts.push({
+							shares: newLedgerOnly,
+							observedAtMs: startedAtMs,
+							candidateOrderIds: new Set(
+								latestOwnOrderIdsByToken.get(tokenId) ?? [],
+							),
+						});
+						pendingLedgerDebtsByToken.set(tokenId, debts);
+						const prevTs =
+							lastFillAtByToken.get(tokenId) ?? Number.NEGATIVE_INFINITY;
+						if (startedAtMs > prevTs) {
+							lastFillAtByToken.set(tokenId, startedAtMs);
+						}
+					}
+				}
+			} else {
+				baselineExposureKnown = true;
+				const recordedByToken = new Map<string, number>();
+				for (const fill of preBaselineFillsByOrder.values()) {
+					if (fill.recordedAtMs !== null && fill.recordedAtMs <= startedAtMs) {
+						recordedByToken.set(
+							fill.tokenId,
+							(recordedByToken.get(fill.tokenId) ?? 0) + fill.shares,
+						);
+					}
+				}
+				for (const [tokenId, recordedShares] of recordedByToken) {
+					const tokenShares = nextShares.get(tokenId) ?? 0;
+					const pendingOwn = pendingOwnSharesByToken.get(tokenId) ?? 0;
+					const consume = Math.min(tokenShares, pendingOwn, recordedShares);
+					if (consume > 1e-9) {
+						const remainingOwn = pendingOwn - consume;
+						if (remainingOwn > 1e-9) {
+							pendingOwnSharesByToken.set(tokenId, remainingOwn);
+						} else {
+							pendingOwnSharesByToken.delete(tokenId);
+						}
+					}
+				}
+				preBaselineFillsByOrder.clear();
+			}
+			prevExposureShares = nextShares;
 			// The snapshot cannot be newer than the beginning of its read for
 			// freshness purposes; a slow read must not reset its age on completion.
 			exposure = { rows, startedAtMs, observedAtMs: startedAtMs };
@@ -278,6 +391,150 @@ export function createMarketMakerRuntime(
 		return work;
 	}
 
+	function recordOwnFills(
+		ownFills: NonNullable<QuoteDecisionInput["ownFills"]>,
+	): void {
+		for (const fill of ownFills) {
+			if (!(fill.shares > 0) || !Number.isFinite(fill.observedAtMs)) continue;
+			if (!baselineExposureKnown) {
+				const existing = preBaselineFillsByOrder.get(fill.clientOrderId);
+				if (existing) {
+					preBaselineFillsByOrder.set(fill.clientOrderId, {
+						tokenId: fill.tokenId,
+						shares: Math.max(existing.shares, fill.shares),
+						recordedAtMs:
+							fill.recordedAtMs !== null
+								? fill.recordedAtMs
+								: existing.recordedAtMs,
+					});
+				}
+			}
+			const prevOrderShares =
+				seenFillSharesByOrder.get(fill.clientOrderId) ?? 0;
+			const fillDelta = Math.max(0, fill.shares - prevOrderShares);
+			if (fillDelta <= 1e-9) continue;
+			seenFillSharesByOrder.set(fill.clientOrderId, fill.shares);
+			if (!baselineExposureKnown) {
+				const existing = preBaselineFillsByOrder.get(fill.clientOrderId);
+				preBaselineFillsByOrder.set(fill.clientOrderId, {
+					tokenId: fill.tokenId,
+					shares: fill.shares,
+					recordedAtMs:
+						fill.recordedAtMs !== null
+							? fill.recordedAtMs
+							: (existing?.recordedAtMs ?? null),
+				});
+			}
+			let remainingFill = fillDelta;
+			const debts = pendingLedgerDebtsByToken.get(fill.tokenId);
+			if (debts && debts.length > 0) {
+				const knownPlacedAtMs = latestOrderPlacedAtMsByCoid.get(
+					fill.clientOrderId,
+				);
+				for (const debt of debts) {
+					if (remainingFill <= 1e-9) break;
+					if (debt.shares <= 1e-9) continue;
+					const placedAfterDebt =
+						knownPlacedAtMs !== undefined &&
+						knownPlacedAtMs > debt.observedAtMs;
+					const eligible =
+						debt.candidateOrderIds.has(fill.clientOrderId) ||
+						(fill.recordedAtMs !== null &&
+							fill.recordedAtMs <= debt.observedAtMs) ||
+						(!placedAfterDebt &&
+							knownPlacedAtMs === undefined &&
+							fill.observedAtMs <= debt.observedAtMs);
+					if (!eligible) continue;
+					const take = Math.min(remainingFill, debt.shares);
+					debt.shares -= take;
+					remainingFill -= take;
+				}
+				const liveDebts = debts.filter((debt) => debt.shares > 1e-9);
+				if (liveDebts.length > 0) {
+					pendingLedgerDebtsByToken.set(fill.tokenId, liveDebts);
+				} else {
+					pendingLedgerDebtsByToken.delete(fill.tokenId);
+				}
+			}
+			if (remainingFill > 1e-9) {
+				pendingOwnSharesByToken.set(
+					fill.tokenId,
+					(pendingOwnSharesByToken.get(fill.tokenId) ?? 0) + remainingFill,
+				);
+				const prevTs =
+					lastFillAtByToken.get(fill.tokenId) ?? Number.NEGATIVE_INFINITY;
+				if (fill.observedAtMs > prevTs) {
+					lastFillAtByToken.set(fill.tokenId, fill.observedAtMs);
+				}
+			}
+		}
+	}
+
+	function reconcileOrderMetadata(
+		ownOrders: QuoteDecisionInput["ownOrders"],
+		pruneUnlisted: boolean,
+	): void {
+		const listedOrderIds = new Set<string>();
+		const activeCoids = new Set<string>();
+		if (pruneUnlisted) {
+			latestOwnOrderIdsByToken.clear();
+		}
+		for (const order of ownOrders) {
+			listedOrderIds.add(order.orderId);
+			activeCoids.add(order.clientOrderId);
+			latestOrderPlacedAtMsByCoid.set(order.clientOrderId, order.placedAtMs);
+			let tokenSet = latestOwnOrderIdsByToken.get(order.tokenId);
+			if (!tokenSet) {
+				tokenSet = new Set<string>();
+				latestOwnOrderIdsByToken.set(order.tokenId, tokenSet);
+			}
+			tokenSet.add(order.clientOrderId);
+			if (!isV1 || orderMetaByOrderId.has(order.orderId)) continue;
+			const slotKey = `${order.tokenId}:${order.level}`;
+			const pending = pendingMetaBySlot.get(slotKey);
+			if (
+				pending !== undefined &&
+				Math.abs(pending.limitPrice - order.limitPrice) <= 1e-9 &&
+				Math.abs(pending.shares - order.shares) <= 1e-9
+			) {
+				orderMetaByOrderId.set(order.orderId, {
+					fairAtPlacement: pending.fairAtPlacement,
+					gameStateKeyAtPlacement: pending.gameStateKeyAtPlacement,
+				});
+				pendingMetaBySlot.delete(slotKey);
+			}
+		}
+		if (pruneUnlisted) {
+			for (const orderId of orderMetaByOrderId.keys()) {
+				if (!listedOrderIds.has(orderId)) {
+					orderMetaByOrderId.delete(orderId);
+				}
+			}
+			for (const [tokenId, debts] of pendingLedgerDebtsByToken) {
+				const liveDebts: {
+					shares: number;
+					observedAtMs: number;
+					candidateOrderIds: Set<string>;
+				}[] = [];
+				for (const debt of debts) {
+					for (const coid of debt.candidateOrderIds) {
+						if (!activeCoids.has(coid)) {
+							debt.candidateOrderIds.delete(coid);
+						}
+					}
+					if (debt.shares > 1e-9 && debt.candidateOrderIds.size > 0) {
+						liveDebts.push(debt);
+					}
+				}
+				if (liveDebts.length > 0) {
+					pendingLedgerDebtsByToken.set(tokenId, liveDebts);
+				} else {
+					pendingLedgerDebtsByToken.delete(tokenId);
+				}
+			}
+		}
+	}
+
 	/**
 	 * The planner input from the latest facts and the last account read.
 	 * SNAPSHOT_CLOCK — the snapshot's `nowMs` is read with the facts, never
@@ -287,23 +544,42 @@ export function createMarketMakerRuntime(
 	 * 208 of 211 candidate-a plans `stale_facts` (2026-12-13 02:02–02:19Z,
 	 * `book age_ms=-8859/-8859`).
 	 */
-	function plannerInputFor(input: QuoteDecisionInput): {
+	function plannerInputFor(
+		input: QuoteDecisionInput,
+		pruneOrderMeta: boolean,
+	): {
 		plannerInput: MarketMakerInput;
 		facts: MarketMakerMarketFacts | null;
 	} {
-		const account: MarketMakerAccountFacts | null =
+		recordOwnFills(input.ownFills ?? []);
+		reconcileOrderMetadata(input.ownOrders, pruneOrderMeta);
+		const mergedRows =
 			exposure === null
 				? null
+				: withSessionFills(
+						exposure.rows,
+						input.ownFills ?? [],
+						deps.targetId,
+						exposure.startedAtMs,
+					);
+		const baseAccount: MarketMakerAccountFacts | null =
+			exposure === null || mergedRows === null
+				? null
 				: marketMakerAccountFacts(
-						withSessionFills(
-							exposure.rows,
-							input.ownFills ?? [],
-							deps.targetId,
-							exposure.startedAtMs,
-						),
+						mergedRows,
 						deps.targetId,
 						exposure.observedAtMs,
 					);
+		const fillTimestamps =
+			lastFillAtByToken.size > 0
+				? Object.fromEntries(lastFillAtByToken)
+				: undefined;
+		const account: MarketMakerAccountFacts | null =
+			baseAccount === null
+				? null
+				: fillTimestamps === undefined
+					? baseAccount
+					: { ...baseAccount, lastFillAtByToken: fillTimestamps };
 		const facts = deps.facts.current();
 		const snapshotNowMs = Math.max(input.nowMs, deps.now());
 		return {
@@ -317,13 +593,23 @@ export function createMarketMakerRuntime(
 						? facts.game
 						: null,
 				account,
-				ownOrders: input.ownOrders.map((order) => ({
-					orderId: order.orderId,
-					tokenId: order.tokenId,
-					level: order.level,
-					limitPrice: order.limitPrice,
-					shares: order.shares,
-				})),
+				ownOrders: input.ownOrders.map((order) => {
+					const meta = isV1 ? orderMetaByOrderId.get(order.orderId) : undefined;
+					return {
+						orderId: order.orderId,
+						tokenId: order.tokenId,
+						level: order.level,
+						limitPrice: order.limitPrice,
+						shares: order.shares,
+						placedAtMs: order.placedAtMs,
+						...(meta !== undefined
+							? {
+									fairAtPlacement: meta.fairAtPlacement,
+									gameStateKeyAtPlacement: meta.gameStateKeyAtPlacement,
+								}
+							: {}),
+					};
+				}),
 			},
 		};
 	}
@@ -421,12 +707,51 @@ export function createMarketMakerRuntime(
 	return {
 		refreshAccount,
 		async decide(input) {
-			const { plannerInput, facts } = plannerInputFor(input);
-			return buildDecision(input, plannerInput, facts, new Set(), "evaluation");
+			const { plannerInput, facts } = plannerInputFor(input, true);
+			const decision = buildDecision(
+				input,
+				plannerInput,
+				facts,
+				new Set(),
+				"evaluation",
+			);
+			pendingMetaBySlot.clear();
+			const plan = (decision.record.plan ?? null) as Pick<
+				MarketMakerPlan,
+				"diagnostics"
+			> | null;
+			const fairA = plan?.diagnostics.fairA ?? null;
+			const gameKey = marketMakerGameStateKey(plannerInput.game);
+			const tokenAId = deps.assignment.tokens[0]?.tokenId;
+			const tokenBId = deps.assignment.tokens[1]?.tokenId;
+			if (
+				isV1 &&
+				fairA !== null &&
+				gameKey !== null &&
+				tokenAId !== undefined &&
+				tokenBId !== undefined
+			) {
+				for (const order of decision.orders) {
+					const fairAtPlacement =
+						order.tokenId === tokenAId
+							? fairA
+							: order.tokenId === tokenBId
+								? Number((1 - fairA).toFixed(8))
+								: null;
+					if (fairAtPlacement === null) continue;
+					pendingMetaBySlot.set(`${order.tokenId}:${order.level}`, {
+						limitPrice: order.limitPrice,
+						shares: order.shares,
+						fairAtPlacement,
+						gameStateKeyAtPlacement: gameKey,
+					});
+				}
+			}
+			return decision;
 		},
 		frameCancels(input) {
 			if (input.ownOrders.length === 0) return null;
-			const { plannerInput, facts } = plannerInputFor(input);
+			const { plannerInput, facts } = plannerInputFor(input, false);
 			// Cheap pure pre-check: hash and build lineage only when something
 			// would be cancelled.
 			const plan = planTwoSidedQuotes(plannerInput, deps.assignment.config);

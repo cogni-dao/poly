@@ -20,7 +20,7 @@ import {
 import { MARKET_MAKER_CONTROL } from "./control";
 import {
 	joinMarketMakerInput,
-	MARKET_MAKER_INPUT_CONTRACT_V1,
+	MARKET_MAKER_INPUT_CONTRACT_V2,
 	splitMarketMakerInput,
 } from "./planner/input-split";
 import {
@@ -41,8 +41,12 @@ export const MarketMakerConfigSchema = z
 		maxSpreadCents: z.number().positive(),
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
-		// Engine version 1 (task.1791071074): the realized-leg cap; false = version 0.
+		// Required boolean for v0 parity; ignored when `engineVersion === "v1"`.
 		realizedLegCap: z.boolean(),
+		engineVersion: z.enum(["v0", "v1"]).optional(),
+		cancelP95Ms: z.number().finite().nullable().optional(),
+		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
+		requoteTicks: z.number().int().min(0).max(10).optional(),
 	})
 	.strict();
 
@@ -105,10 +109,9 @@ export const marketMakerDefinition: AlgorithmDefinition<
 	MarketMakerConfig
 > = Object.freeze({
 	algorithmId: "poly.market-maker.two-sided",
-	// Engine version 1: the realized-leg cap (market-maker-pricing-engine §Versions).
 	codeVersion: "market-maker/two-sided-v1",
-	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V1,
-	configSchemaVersion: "market-maker-config-v3",
+	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V2,
+	configSchemaVersion: "market-maker-config-v4",
 	nativeTrigger: "book_change",
 	parseInput: marketMakerInputParser,
 	parseConfig: schemaParser(
