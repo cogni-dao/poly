@@ -8,7 +8,7 @@
  * Invariants:
  *   - PACKAGES_NO_ENV — endpoint and reconnect timings are constructor args.
  *   - WS_LOOSE_PARSE — unknown event_type is logged at debug, never throws.
- *   - HEARTBEAT_10S — the underlying CLOB WS expects client `PING` text frames every 10s; missing pings trigger disconnect.
+ *   - HEARTBEAT_LIVENESS — sends `PING` every 2.5 s (under the 5 s book stale bound) and disconnects any silent socket whose `PONG` / inbound frame misses `pongTimeoutMs` (default 2 s).
  *   - SHARED_ASSET_REFCOUNT — a single Polymarket socket is multiplexed across N per-wallet `WalletActivitySource` instances. The asset-subscription set is refcounted: a remote subscribe is sent only when the count goes 0→1 and a remote unsubscribe is sent only when it returns 1→0. Without this, two wallets holding the same outcome token would have one wallet's `unsubscribeAsset` silently kill the other wallet's subscription.
  *   - IDLE_NO_RECONNECT — Polymarket's Market channel closes any socket that has not subscribed to at least one asset (~10s). Without this guard, a pod with zero active copy-trade tenants would loop connect→idle-close→reconnect forever, polluting Loki. So `scheduleReconnect` is a no-op while `assetRefCounts.size === 0`, and `subscribeAsset(first)` re-arms the connection if the socket has gone idle. Behavior with active subscriptions is unchanged.
  *   - BOOK_FACT_PER_FRAME — every book-family frame yields one `BookTopRead` per token it touches (`polymarket.book-tracker.ts`); a crossed, one-sided, malformed, out-of-sequence or desynced book is a named refusal, never a default. A socket close emits `disconnected` for every tracked token and clears every book; a dropped book is resynced with an unsubscribe→subscribe pair that leaves the refcounts untouched.
@@ -170,8 +170,10 @@ export function createPolymarketWsClient(
 ): PolymarketWsClientHandle {
   const endpoint = config.endpoint ?? DEFAULT_ENDPOINT;
   const heartbeatMs = config.heartbeatIntervalMs ?? 2_500;
-  const pongTimeoutMs =
-    config.pongTimeoutMs ?? Math.min(2_000, Math.max(200, heartbeatMs));
+  const pongTimeoutMs = Math.min(
+    heartbeatMs,
+    config.pongTimeoutMs ?? Math.min(2_000, Math.max(200, heartbeatMs))
+  );
   const initialBackoff = config.initialReconnectDelayMs ?? 1_000;
   const maxBackoff = config.maxReconnectDelayMs ?? 30_000;
   // biome-ignore lint/suspicious/noExplicitAny: ctor injection for tests
@@ -837,7 +839,12 @@ export function createPolymarketWsClient(
           ) {
             pongTimer = setTimeout(() => {
               pongTimer = null;
-              if (closed || socket !== activeSocket || activeSocket.readyState !== 1) {
+              if (
+                closed ||
+                socketClosed ||
+                socket !== activeSocket ||
+                activeSocket.readyState !== 1
+              ) {
                 return;
               }
               log.warn(
@@ -861,9 +868,10 @@ export function createPolymarketWsClient(
         }
       }, heartbeatMs);
     });
-    activeSocket.addEventListener("message", (ev: { data: unknown }) =>
-      handleMessage(ev.data)
-    );
+    activeSocket.addEventListener("message", (ev: { data: unknown }) => {
+      if (socket !== activeSocket || socketClosed || closed) return;
+      handleMessage(ev.data);
+    });
     activeSocket.addEventListener(
       "close",
       (ev: { code: number; reason: string }) => {
@@ -871,6 +879,7 @@ export function createPolymarketWsClient(
       }
     );
     activeSocket.addEventListener("error", (ev: { message?: string }) => {
+      if (socket !== activeSocket || socketClosed || closed) return;
       log.warn(
         {
           event: "poly.wallet_watch.ws.disconnect",

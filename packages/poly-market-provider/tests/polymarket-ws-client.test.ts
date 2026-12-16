@@ -259,4 +259,97 @@ describe("createPolymarketWsClient", () => {
 
     await client.close();
   });
+
+  it("ignores late messages on an async-closing timed-out socket after reconnect", async () => {
+    vi.useFakeTimers();
+    let mono = 1_000;
+    const bookEvents: unknown[] = [];
+
+    class AsyncCloseWebSocket extends FakeWebSocket {
+      override close(): void {
+        // Deferred close simulates Node/TCP closing state delivering queued frames before 'close'.
+        this.readyState = 2;
+      }
+      emitMessage(data: unknown): void {
+        const listeners =
+          (
+            this as unknown as { listeners: Map<string, Listener[]> }
+          ).listeners.get("message") ?? [];
+        for (const l of listeners) {
+          l({ data: typeof data === "string" ? data : JSON.stringify(data) });
+        }
+      }
+    }
+
+    const client = createPolymarketWsClient({
+      logger: noopLogger,
+      webSocketCtor: AsyncCloseWebSocket,
+      monotonicNow: () => mono,
+      initialReconnectDelayMs: 1_000,
+    });
+    client.onBook((read) => bookEvents.push(read));
+    client.subscribeAsset("tok-a");
+
+    const s1 = FakeWebSocket.instances[0] as AsyncCloseWebSocket;
+    s1.open();
+    s1.emitMessage({
+      event_type: "book",
+      market: `0x${"ab".repeat(32)}`,
+      asset_id: "tok-a",
+      timestamp: "1796943610000",
+      tick_size: "0.01",
+      bids: [{ price: "0.40", size: "10" }],
+      asks: [{ price: "0.42", size: "10" }],
+    });
+
+    // Trigger pong_timeout at t = 4_500 -> s1 enters CLOSING without synchronous close event.
+    mono = 5_500;
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(s1.readyState).toBe(2);
+    expect(bookEvents.at(-1)).toMatchObject({
+      status: "unavailable",
+      reason: "disconnected",
+    });
+
+    // Reconnects at +1_000 -> socket2 opens at epoch 2.
+    mono = 6_500;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const s2 = FakeWebSocket.instances[1] as AsyncCloseWebSocket;
+    s2.open();
+    s2.emitMessage({
+      event_type: "book",
+      market: `0x${"ab".repeat(32)}`,
+      asset_id: "tok-a",
+      timestamp: "1796943615000",
+      tick_size: "0.01",
+      bids: [{ price: "0.50", size: "10" }],
+      asks: [{ price: "0.52", size: "10" }],
+    });
+
+    // Late message + PONG arriving on stale closing s1 must be ignored completely.
+    mono = 11_000;
+    s1.emitMessage("PONG");
+    s1.emitMessage({
+      event_type: "book",
+      market: `0x${"ab".repeat(32)}`,
+      asset_id: "tok-a",
+      timestamp: "1796943620000",
+      tick_size: "0.01",
+      bids: [{ price: "0.11", size: "10" }],
+      asks: [{ price: "0.12", size: "10" }],
+    });
+    expect(bookEvents.at(-1)).toMatchObject({
+      status: "available",
+      top: { bestBid: 0.5, connectionEpoch: 2 },
+    });
+
+    // Advance mono to 11_501 without any s2 frame/PONG -> s2 expires at epoch 2 bound (6_500 + 5_000).
+    mono = 11_501;
+    expect(client.getBookTop("tok-a")).toMatchObject({
+      status: "unavailable",
+      reason: "stale",
+    });
+
+    await client.close();
+  });
 });

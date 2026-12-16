@@ -305,6 +305,14 @@ describe("market-maker slice-1a sources on the recorded NBA capture", () => {
 			[TOKEN_A]: "stale",
 			[TOKEN_B]: null,
 		});
+
+		// Explicit null from live getBookTop overrides stale subscribe cache (no stale fallback).
+		liveTops.delete(TOKEN_A);
+		expect(feed.current()?.tokens[0]?.book).toBeNull();
+		expect(feed.bookQuality()).toEqual({
+			[TOKEN_A]: "no_snapshot",
+			[TOKEN_B]: null,
+		});
 		feed.stop();
 	});
 });

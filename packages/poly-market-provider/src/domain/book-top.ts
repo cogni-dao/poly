@@ -139,6 +139,8 @@ export function assessBookTopFreshness(
     socketLiveness !== undefined &&
     socketLiveness !== null &&
     socketLiveness.connectionEpoch === read.top.connectionEpoch &&
+    Number.isFinite(socketLiveness.lastLiveMonoMs) &&
+    Number.isFinite(socketLiveness.lastLiveWallMs) &&
     socketLiveness.lastLiveMonoMs > read.top.receivedAtMonoMs;
   const effectiveMonoMs = refreshed
     ? socketLiveness.lastLiveMonoMs

@@ -626,6 +626,21 @@ describe("refusals carry a named reason, never a default", () => {
       ).toMatchObject({ status: "unavailable", reason: "stale" });
     }
 
+    // Advance 60s summary interval while PONG keeps TOKEN_A quiet & available.
+    await vi.advanceTimersByTimeAsync(60_000);
+    const quietSummary = lines.find(
+      (l) =>
+        l.obj.event === POLYMARKET_BOOK_EVENTS.summary &&
+        l.obj.token_id === TOKEN_A
+    );
+    expect(quietSummary?.obj).toMatchObject({
+      status: "available",
+      reason: null,
+      // setClock holds mono=13_000 while PONG ticks update lastSocketLiveMonoMs -> age_ms=0 (<< 5_000).
+      age_ms: 0,
+      resync_pending: false,
+    });
+
     // Silent socket past pongTimeout disconnects immediately with reason=disconnected.
     socket.autoPong = false;
     setClock(15_600, 1_796_943_626_600);

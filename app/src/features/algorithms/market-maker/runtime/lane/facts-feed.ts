@@ -682,6 +682,11 @@ export function createMarketMakerFactsFeed(
 	(metadataTimer as { unref?: () => void }).unref?.();
 	(gameTimer as { unref?: () => void }).unref?.();
 
+	const latestBook = (tokenId: string): MarketMakerBookUpdate | null =>
+		deps.books.current
+			? deps.books.current(tokenId)
+			: (books.get(tokenId) ?? null);
+
 	return {
 		subscribeMetadata(onObservation) {
 			metadataListeners.add(onObservation);
@@ -702,10 +707,7 @@ export function createMarketMakerFactsFeed(
 				tokens: assignment.tokens.map((token) => {
 					const meta = metadata.get(token.tokenId) ?? null;
 					const tick = streamTicks.get(token.tokenId);
-					const update =
-						deps.books.current?.(token.tokenId) ??
-						books.get(token.tokenId) ??
-						null;
+					const update = latestBook(token.tokenId);
 					return {
 						tokenId: token.tokenId,
 						outcome: token.outcome,
@@ -733,10 +735,10 @@ export function createMarketMakerFactsFeed(
 		bookQuality() {
 			return Object.fromEntries(
 				tokenIds.map((tokenId) => {
-					const update = deps.books.current?.(tokenId) ?? books.get(tokenId);
+					const update = latestBook(tokenId);
 					return [
 						tokenId,
-						update === undefined
+						update === null
 							? "no_snapshot"
 							: update.book === null
 								? (update.unavailableReason ?? "unavailable")
