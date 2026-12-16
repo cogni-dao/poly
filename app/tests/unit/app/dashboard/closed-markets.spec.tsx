@@ -20,6 +20,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const hook = vi.hoisted(() => ({
 	calls: [] as Array<[string, string]>,
 	rows: [] as unknown[],
+	hasRowsData: true,
+	rowsLoading: false,
+	rowsError: false,
+	aggregateError: false,
 	hasNextPage: false,
 	fetchNextPage: vi.fn(),
 	aggregate: null as unknown,
@@ -33,12 +37,14 @@ vi.mock("@/app/(app)/dashboard/_hooks/useMarketDeltas", () => ({
 				data: hook.aggregate
 					? { aggregate: hook.aggregate, freshness: undefined }
 					: undefined,
-				isError: false,
+				isError: hook.aggregateError,
 			},
 			rows: {
-				data: { pages: [{ markets: hook.rows }] },
-				isLoading: false,
-				isError: false,
+				data: hook.hasRowsData
+					? { pages: [{ markets: hook.rows }] }
+					: undefined,
+				isLoading: hook.rowsLoading,
+				isError: hook.rowsError,
 				hasNextPage: hook.hasNextPage,
 				isFetchingNextPage: false,
 				fetchNextPage: hook.fetchNextPage,
@@ -126,6 +132,10 @@ beforeEach(() => {
 		}),
 	];
 	window.history.replaceState(null, "", "/dashboard");
+	hook.hasRowsData = true;
+	hook.rowsLoading = false;
+	hook.rowsError = false;
+	hook.aggregateError = false;
 });
 
 describe("ClosedMarkets", () => {
@@ -232,5 +242,66 @@ describe("ClosedMarkets", () => {
 		expect(
 			screen.getByText("No finished markets in this window."),
 		).toBeInTheDocument();
+	});
+
+	it("shows blocking error when rows are missing and not loading without falling back to empty window", () => {
+		hook.hasRowsData = false;
+		hook.rowsError = true;
+		const { rerender } = render(<ClosedMarkets interval="1W" />);
+		expect(
+			screen.getByText("Failed to load finished markets. Try again shortly."),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText("No finished markets in this window."),
+		).not.toBeInTheDocument();
+
+		hook.rowsError = false;
+		rerender(<ClosedMarkets interval="1W" />);
+		expect(
+			screen.getByText("Failed to load finished markets. Try again shortly."),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText("No finished markets in this window."),
+		).not.toBeInTheDocument();
+	});
+
+	it("does not show stale notice while initial rows are loading even if aggregate failed", () => {
+		hook.hasRowsData = false;
+		hook.rowsLoading = true;
+		hook.aggregate = null;
+		hook.aggregateError = true;
+		render(<ClosedMarkets interval="1W" />);
+		expect(screen.getByText("Loading finished markets…")).toBeInTheDocument();
+		expect(
+			screen.queryByText("Refresh failed — showing last saved snapshot."),
+		).not.toBeInTheDocument();
+	});
+
+	it("preserves loaded finished markets on refetch errors and clears notice on recovery", () => {
+		hook.rowsError = true;
+		const { rerender } = render(<ClosedMarkets interval="1W" />);
+		expect(screen.getByText("CS2: TS7 vs Nemi1")).toBeInTheDocument();
+		expect(
+			screen.getByText("Refresh failed — showing last saved snapshot."),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText("Failed to load finished markets. Try again shortly."),
+		).not.toBeInTheDocument();
+
+		hook.rowsError = false;
+		hook.aggregate = null;
+		hook.aggregateError = true;
+		rerender(<ClosedMarkets interval="1W" />);
+		expect(screen.getByText("CS2: TS7 vs Nemi1")).toBeInTheDocument();
+		expect(
+			screen.getByText("Refresh failed — showing last saved snapshot."),
+		).toBeInTheDocument();
+
+		hook.aggregateError = false;
+		rerender(<ClosedMarkets interval="1W" />);
+		expect(screen.getByText("CS2: TS7 vs Nemi1")).toBeInTheDocument();
+		expect(
+			screen.queryByText("Refresh failed — showing last saved snapshot."),
+		).not.toBeInTheDocument();
 	});
 });

@@ -44,6 +44,7 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components/vendor/shadcn/table";
+import { StaleRefetchNotice } from "../../dashboard/_components/StaleRefetchNotice";
 import { useMarketDeltas } from "../../dashboard/_hooks/useMarketDeltas";
 import { formatPct } from "./DeltaDistribution";
 import { formatMarketUsd } from "./format";
@@ -153,6 +154,9 @@ export function ClosedMarkets({ interval }: ClosedMarketsProps): ReactElement {
 	const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
 	const markets = rows.data?.pages.flatMap((page) => page.markets) ?? [];
 	const eligible = aggregate.data?.aggregate?.eligible_markets;
+	const hasRowsData = rows.data !== undefined;
+	const showBlockingError = !rows.isLoading && !hasRowsData;
+	const showRefetchNotice = hasRowsData && (rows.isError || aggregate.isError);
 
 	const toggle = (key: string) =>
 		setOpen((current) => {
@@ -185,7 +189,7 @@ export function ClosedMarkets({ interval }: ClosedMarketsProps): ReactElement {
 					</ToggleGroupItem>
 				</ToggleGroup>
 			</div>
-			{rows.isError || aggregate.isError ? (
+			{showBlockingError ? (
 				<p
 					className="py-6 text-center text-muted-foreground text-sm"
 					role="status"
@@ -193,81 +197,90 @@ export function ClosedMarkets({ interval }: ClosedMarketsProps): ReactElement {
 					Failed to load finished markets. Try again shortly.
 				</p>
 			) : (
-				<Table>
-					<TableHeader>
-						<TableRow>
-							<TableHead className="w-8" />
-							<TableHead>Market</TableHead>
-							<TableHead className="text-right">|Δ|</TableHead>
-							<TableHead className="text-right">Finished</TableHead>
-						</TableRow>
-					</TableHeader>
-					<TableBody>
-						{rows.isLoading ? (
+				<>
+					{showRefetchNotice ? <StaleRefetchNotice /> : null}
+					<Table>
+						<TableHeader>
 							<TableRow>
-								<TableCell
-									colSpan={4}
-									className="py-6 text-center text-muted-foreground text-sm"
-								>
-									Loading finished markets…
-								</TableCell>
+								<TableHead className="w-8" />
+								<TableHead>Market</TableHead>
+								<TableHead className="text-right">|Δ|</TableHead>
+								<TableHead className="text-right">Finished</TableHead>
 							</TableRow>
-						) : markets.length === 0 ? (
-							<TableRow>
-								<TableCell
-									colSpan={4}
-									className="py-6 text-center text-muted-foreground text-sm"
-								>
-									No finished markets in this window.
-								</TableCell>
-							</TableRow>
-						) : (
-							markets.flatMap((row) => {
-								const key = `${row.target_wallet}|${row.market}|${row.our_wallet}`;
-								const expanded = open.has(key);
-								return [
-									<TableRow key={key}>
-										<TableCell className="py-1.5">
-											<button
-												type="button"
-												aria-label={
-													expanded ? "Collapse market" : "Expand market"
-												}
-												aria-expanded={expanded}
-												onClick={() => toggle(key)}
-												className="text-muted-foreground"
-											>
-												{expanded ? (
-													<ChevronDown className="size-4" aria-hidden="true" />
-												) : (
-													<ChevronRight className="size-4" aria-hidden="true" />
-												)}
-											</button>
-										</TableCell>
-										<TableCell className="max-w-[28rem] truncate py-1.5 text-sm">
-											{rowLabel(row)}
-										</TableCell>
-										<TableCell className="py-1.5 text-right text-sm tabular-nums">
-											{formatPct(row.abs_gap_pct)}
-										</TableCell>
-										<TableCell className="py-1.5 text-right text-muted-foreground text-xs tabular-nums">
-											{formatFinished(row.finished_at)}
-										</TableCell>
-									</TableRow>,
-									...(expanded
-										? [
-												<TableRow key={`${key}:drill`}>
-													<TableCell colSpan={4} className="bg-muted/30 p-0">
-														<DrillDown row={row} />
-													</TableCell>
-												</TableRow>,
-											]
-										: []),
-								];
-							})
-						)}
-					</TableBody>
-				</Table>
+						</TableHeader>
+						<TableBody>
+							{rows.isLoading ? (
+								<TableRow>
+									<TableCell
+										colSpan={4}
+										className="py-6 text-center text-muted-foreground text-sm"
+									>
+										Loading finished markets…
+									</TableCell>
+								</TableRow>
+							) : markets.length === 0 ? (
+								<TableRow>
+									<TableCell
+										colSpan={4}
+										className="py-6 text-center text-muted-foreground text-sm"
+									>
+										No finished markets in this window.
+									</TableCell>
+								</TableRow>
+							) : (
+								markets.flatMap((row) => {
+									const key = `${row.target_wallet}|${row.market}|${row.our_wallet}`;
+									const expanded = open.has(key);
+									return [
+										<TableRow key={key}>
+											<TableCell className="py-1.5">
+												<button
+													type="button"
+													aria-label={
+														expanded ? "Collapse market" : "Expand market"
+													}
+													aria-expanded={expanded}
+													onClick={() => toggle(key)}
+													className="text-muted-foreground"
+												>
+													{expanded ? (
+														<ChevronDown
+															className="size-4"
+															aria-hidden="true"
+														/>
+													) : (
+														<ChevronRight
+															className="size-4"
+															aria-hidden="true"
+														/>
+													)}
+												</button>
+											</TableCell>
+											<TableCell className="max-w-[28rem] truncate py-1.5 text-sm">
+												{rowLabel(row)}
+											</TableCell>
+											<TableCell className="py-1.5 text-right text-sm tabular-nums">
+												{formatPct(row.abs_gap_pct)}
+											</TableCell>
+											<TableCell className="py-1.5 text-right text-muted-foreground text-xs tabular-nums">
+												{formatFinished(row.finished_at)}
+											</TableCell>
+										</TableRow>,
+										...(expanded
+											? [
+													<TableRow key={`${key}:drill`}>
+														<TableCell colSpan={4} className="bg-muted/30 p-0">
+															<DrillDown row={row} />
+														</TableCell>
+													</TableRow>,
+												]
+											: []),
+									];
+								})
+							)}
+						</TableBody>
+					</Table>
+				</>
 			)}
 			{rows.hasNextPage ? (
 				<div className="flex justify-center">
