@@ -45,7 +45,9 @@
  *   - RISK_GATES_ADMISSION — a lane with `risk` limits admits a market only
  *     at or after the canary start and after a risk reading this interval
  *     holds every limit; a failed reading admits nothing, and three failed
- *     readings in a row halt the lane. The reading logs once per 10 minutes.
+ *     readings in a row halt the lane. Risk polling and logging run on a
+ *     60 s bound, and each newly admitted session caps its `marketCapUsd`
+ *     to its share of remaining `maxOpenCostUsd` headroom across live slots.
  *   - HALT_IS_RECOMPUTED — a halt lives in memory; after a restart the first
  *     reading recomputes it from the ledger (durable fills) and Gamma marks.
  *   - HALT_CANCELS_EVERYTHING — a reached limit stops every running session
@@ -85,6 +87,7 @@ import {
 	type MarketMakerUniverse,
 } from "./facts-feed";
 import {
+	effectiveSlotMarketCapUsd,
 	type MarketMakerRiskLimits,
 	type MarketMakerRiskReading,
 	type MarketMakerRiskStopReason,
@@ -309,6 +312,24 @@ function isPreStartPeriod(period: string | null): boolean {
 	return period === null || MARKET_MAKER_NOT_STARTED_PERIODS.has(period);
 }
 
+function hasExplicitPreStartPeriod(period: string | null): boolean {
+	return period !== null && MARKET_MAKER_NOT_STARTED_PERIODS.has(period);
+}
+
+function isWithinDelayedPreStartWindow(input: {
+	readonly period: string | null;
+	readonly ended: boolean | null | undefined;
+	readonly nowMs: number;
+	readonly startMs: number;
+}): boolean {
+	return (
+		hasExplicitPreStartPeriod(input.period) &&
+		input.ended !== true &&
+		input.nowMs >= input.startMs &&
+		input.nowMs - input.startMs <= MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS
+	);
+}
+
 function tokensMatch(
 	actual:
 		| readonly { readonly tokenId: string; readonly outcome: string }[]
@@ -333,7 +354,7 @@ function isEarlyUnconfirmedLivePeriod(
 ): boolean {
 	if (period === "LIVE") return true;
 	if (soccer) return period === "1H";
-	return period !== null && !MARKET_MAKER_NOT_STARTED_PERIODS.has(period);
+	return period !== null && !hasExplicitPreStartPeriod(period);
 }
 
 function shouldPreserveArmedWitness(input: {
@@ -344,10 +365,7 @@ function shouldPreserveArmedWitness(input: {
 	readonly startMs: number;
 }): boolean {
 	if (input.observedAtMs < input.startMs) return true;
-	if (
-		input.period !== null &&
-		MARKET_MAKER_NOT_STARTED_PERIODS.has(input.period)
-	) {
+	if (hasExplicitPreStartPeriod(input.period)) {
 		return true;
 	}
 	if (
@@ -629,7 +647,28 @@ export function evaluateCandidateObservation(input: {
 		return { lifecycle: "delayed_start_grace", ...nextStartField };
 	}
 
-	if (input.observedAtMs < effectiveStartMs && isPreStartPeriod(period)) {
+	const canArmExplicitDelayedPreStart = isWithinDelayedPreStartWindow({
+		period,
+		ended: input.market?.state?.ended,
+		nowMs: input.observedAtMs,
+		startMs: effectiveStartMs,
+	});
+	// Tolerate a delayed first non-soccer telemetry frame (e.g. ATP missing a poll
+	// cleanly before scheduled start) when the game is un-started and not ended,
+	// without blindly arming mid-game rows that already report an active period.
+	const canArmLateFirstPollPreStart =
+		input.previousReadMs === null &&
+		!input.candidate.soccer &&
+		isPreStartPeriod(period) &&
+		input.market?.state?.ended === false &&
+		input.observedAtMs >= effectiveStartMs &&
+		input.observedAtMs - effectiveStartMs <=
+			MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS;
+	if (
+		(input.observedAtMs < effectiveStartMs && isPreStartPeriod(period)) ||
+		canArmExplicitDelayedPreStart ||
+		canArmLateFirstPollPreStart
+	) {
 		return {
 			lifecycle: "pre_start",
 			armWitness: !input.candidate.ready,
@@ -885,7 +924,7 @@ function isEntryTransitionLive(input: {
 	}
 	if (input.period !== null) {
 		return (
-			!MARKET_MAKER_NOT_STARTED_PERIODS.has(input.period) &&
+			!hasExplicitPreStartPeriod(input.period) &&
 			input.ended === false &&
 			input.observedAtMs >= input.startMs
 		);
@@ -904,8 +943,9 @@ export const MARKET_MAKER_SLATE_MAX_MARKETS = 50;
 export const MARKET_MAKER_LIVE_SLATE_MAX_MARKETS = 20;
 /** A refused or skipped market, or a list failure, logs at most once per window. */
 const PER_MARKET_LOG_EVERY_MS = 60_000;
-/** The risk reading (and a pre-start refusal) logs at most once per window. */
-const RISK_READING_LOG_EVERY_MS = 10 * 60_000;
+/** Risk polling and reading logs are bounded to 60 s so concurrent slots cannot drift. */
+const RISK_POLL_EVERY_MS = 60_000;
+const RISK_READING_LOG_EVERY_MS = RISK_POLL_EVERY_MS;
 /** Consecutive failed risk readings that halt the lane. */
 export const MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER = 3;
 
@@ -990,6 +1030,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
 	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
 	const everyMs = deps.selectEveryMs ?? 60_000;
+	const tickEveryMs = deps.lane.risk
+		? Math.min(everyMs, RISK_POLL_EVERY_MS)
+		: everyMs;
 	const selector = deps.lane.market;
 	const sportAllowlist =
 		selector.kind === "ranked_universe" &&
@@ -1016,6 +1059,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let stopped = false;
 	let executionEnabled = false;
 	let riskClear = false;
+	let latestRiskReading: MarketMakerRiskReading | null = null;
+	let riskStopReason: string | null = null;
 	let scanEpoch = 0;
 	const monotonicNow = deps.monotonicNow ?? (() => performance.now());
 	const prepared = new Map<
@@ -1114,6 +1159,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
+	const riskStatusFields = () => ({
+		risk_stopped: !riskClear,
+		risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
+	});
 	function stopSession(session: SlateSession): Promise<void> {
 		session.stopPromise ??= Promise.resolve().then(() => session.job.stop());
 		return session.stopPromise;
@@ -1462,9 +1511,31 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			initialBatch.allowsDispatch();
 		});
 		prepared.delete(conditionId);
+		const limits = deps.lane.risk;
+		const sessionMarketCapUsd =
+			limits && latestRiskReading
+				? effectiveSlotMarketCapUsd({
+						configuredMarketCapUsd: candidate.assignment.config.marketCapUsd,
+						maxOpenCostUsd: limits.maxOpenCostUsd,
+						openCostUsd: latestRiskReading.openCostUsd,
+						targetLiveSlots: maxMarkets,
+					})
+				: limits
+					? 0
+					: candidate.assignment.config.marketCapUsd;
+		const sessionAssignment: MarketMakerAssignment =
+			sessionMarketCapUsd === candidate.assignment.config.marketCapUsd
+				? candidate.assignment
+				: {
+						...candidate.assignment,
+						config: {
+							...candidate.assignment.config,
+							marketCapUsd: sessionMarketCapUsd,
+						},
+					};
 		try {
 			const job = deps.startJob(
-				candidate.assignment,
+				sessionAssignment,
 				candidate.facts,
 				initialBatch,
 			);
@@ -1554,13 +1625,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				held,
 			});
 			// Option B only admits markets via prepare() -> admitEntryOpportunity(),
-			// which discards on `slate_full`. Un-enterable already-started or
-			// pre-transition markets cannot occupy live capacity slots to evict active
-			// quoting sessions via rank_hysteresis; compute capacity hysteresis over
-			// held live-eligible sessions while logging full-universe rank telemetry.
+			// which discards on `slate_full`. Exclude non-held already-started or
+			// un-enterable markets from hysteresis capacity checks so they cannot
+			// evict active quoting sessions via `rank_hysteresis` strikes, while
+			// preserving full-universe rank telemetry on `result`.
 			const hysteresisResult = rankMarkets({
-				markets: universe.eligible.filter((entry) =>
-					sessions.has(entry.conditionId),
+				markets: universe.eligible.filter(
+					(entry) =>
+						sessions.has(entry.conditionId) || prepared.has(entry.conditionId),
 				),
 				nowMs,
 				liveSlots: maxMarkets,
@@ -1636,6 +1708,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
 					phase: "entry_scan_incomplete",
 					prepared: prepared.size,
+					...riskStatusFields(),
 				},
 				"maker entry scan incomplete",
 			);
@@ -1655,6 +1728,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const eligible = markets.filter((m) => {
 			const start = Date.parse(m.state?.startedAt ?? "");
 			const period = normalizedPeriod(m.state?.period);
+			const preStartPastScheduled = isWithinDelayedPreStartWindow({
+				period,
+				ended: m.state?.ended,
+				nowMs: time,
+				startMs: start,
+			});
 			return (
 				sportAllowed(m) &&
 				m.state?.ended !== true &&
@@ -1662,6 +1741,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				Number.isFinite(start) &&
 				start <= time + deps.lane.config.lookaheadMs &&
 				(start > time ||
+					preStartPastScheduled ||
 					(prepared.has(m.conditionId) && start >= time - LIVE_LOOKBACK_MS)) &&
 				!spent.has(m.conditionId)
 			);
@@ -1767,8 +1847,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				!market.eventSlug?.trim() ||
 				!market.state?.startedAt ||
 				!market.endDate ||
-				!Number.isFinite(Date.parse(market.endDate)) ||
-				Date.parse(market.state.startedAt) <= time
+				!Number.isFinite(Date.parse(market.endDate))
+			)
+				continue;
+			const startMs = Date.parse(market.state.startedAt);
+			const period = normalizedPeriod(market.state.period);
+			if (
+				startMs <= time &&
+				!isWithinDelayedPreStartWindow({
+					period,
+					ended: market.state.ended,
+					nowMs: time,
+					startMs,
+				})
 			)
 				continue;
 			try {
@@ -1877,6 +1968,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				prepared: prepared.size,
 				active_markets: sessions.size,
 				observation_slots: deps.lane.config.observationSlots,
+				...riskStatusFields(),
 			},
 			"maker entry observation cohort selected",
 		);
@@ -1970,6 +2062,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				})),
 				paper: result.paper,
 				active_markets: sessions.size,
+				...riskStatusFields(),
 			},
 			"market-maker ranked the live universe",
 		);
@@ -2147,11 +2240,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 */
 	async function riskAllowsAdmission(): Promise<boolean> {
 		const limits = deps.lane.risk;
-		if (!limits) return true;
-		if (halt?.reason === "loss_budget_spent") return false;
+		if (!limits) {
+			latestRiskReading = null;
+			riskStopReason = null;
+			return true;
+		}
+		if (halt?.reason === "loss_budget_spent") {
+			riskClear = false;
+			latestRiskReading = null;
+			riskStopReason = halt.reason;
+			return false;
+		}
 		// The budget counts fills from the canary start: before it, no limit
 		// could read a loss, so nothing is admitted.
 		if (now() < limits.canaryStartMs) {
+			riskClear = false;
+			latestRiskReading = null;
+			riskStopReason = "canary_not_started";
 			if (
 				!throttled(riskLoggedAtMs, "before_start", RISK_READING_LOG_EVERY_MS)
 			) {
@@ -2173,25 +2278,32 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			if (!deps.readRisk) throw new Error("risk_reader_missing");
 			reading = await deps.readRisk();
 		} catch (error) {
+			riskClear = false;
+			latestRiskReading = null;
 			riskFailures += 1;
 			if (!live()) return false;
 			if (riskFailures >= MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER) {
+				riskStopReason = "risk_unreadable";
 				await haltAll("risk_unreadable", null);
-			} else if (!throttled(riskFailedAtMs, "risk")) {
-				log.warn(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "risk_read_failed",
-						reason: errorName(error),
-						consecutive_failures: riskFailures,
-						halt_after: MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER,
-						active_markets: sessions.size,
-					},
-					"market-maker risk reading failed; admitting no market this interval",
-				);
+			} else {
+				riskStopReason = "risk_read_failed";
+				if (!throttled(riskFailedAtMs, "risk")) {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "risk_read_failed",
+							reason: errorName(error),
+							consecutive_failures: riskFailures,
+							halt_after: MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER,
+							active_markets: sessions.size,
+						},
+						"market-maker risk reading failed; admitting no market this interval",
+					);
+				}
 			}
 			return false;
 		}
+		latestRiskReading = reading;
 		riskFailures = 0;
 		riskFailedAtMs.clear();
 		if (!live()) return false;
@@ -2215,13 +2327,16 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			halt?.reason === "night_loss_stop" &&
 			halt.nightStartMs === reading.nightStartMs
 		) {
+			riskStopReason = halt.reason;
 			return false;
 		}
 		const reason = marketMakerRiskStop(reading, limits);
 		if (reason !== null) {
+			riskStopReason = reason;
 			await haltAll(reason, reading);
 			return false;
 		}
+		riskStopReason = null;
 		if (halt !== null) {
 			log.info(
 				{
@@ -2306,6 +2421,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			await fill();
 		} catch (error) {
 			riskClear = false;
+			riskStopReason = "lane_tick_failed";
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -2315,7 +2431,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker lane tick failed; retrying next interval",
 			);
 		} finally {
-			if (live()) timer = schedule(() => void tick(), everyMs);
+			if (live()) timer = schedule(() => void tick(), tickEveryMs);
 		}
 	}
 
