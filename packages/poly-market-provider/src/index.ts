@@ -16,6 +16,7 @@ export {
   assessBookTopFreshness,
   BOOK_TOP_STALE_AFTER_MS,
   BOOK_TOP_UNAVAILABLE_REASONS,
+  type BookSocketLiveness,
   type BookTop,
   type BookTopAvailable,
   type BookTopQuality,

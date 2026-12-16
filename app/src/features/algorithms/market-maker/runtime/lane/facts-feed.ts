@@ -71,6 +71,8 @@ export interface MarketMakerBookSource {
 		tokenIds: readonly string[],
 		onUpdate: (update: MarketMakerBookUpdate) => void,
 	): () => void;
+	/** Live snapshot with transport-liveness freshness applied (`null` when unseen). */
+	current?(tokenId: string): MarketMakerBookUpdate | null;
 }
 
 /** Port: token rules for one token, null when unavailable. */
@@ -680,6 +682,11 @@ export function createMarketMakerFactsFeed(
 	(metadataTimer as { unref?: () => void }).unref?.();
 	(gameTimer as { unref?: () => void }).unref?.();
 
+	const latestBook = (tokenId: string): MarketMakerBookUpdate | null =>
+		deps.books.current
+			? deps.books.current(tokenId)
+			: (books.get(tokenId) ?? null);
+
 	return {
 		subscribeMetadata(onObservation) {
 			metadataListeners.add(onObservation);
@@ -700,10 +707,11 @@ export function createMarketMakerFactsFeed(
 				tokens: assignment.tokens.map((token) => {
 					const meta = metadata.get(token.tokenId) ?? null;
 					const tick = streamTicks.get(token.tokenId);
+					const update = latestBook(token.tokenId);
 					return {
 						tokenId: token.tokenId,
 						outcome: token.outcome,
-						book: books.get(token.tokenId)?.book ?? null,
+						book: update?.book ?? null,
 						metadata:
 							meta === null
 								? null
@@ -727,10 +735,10 @@ export function createMarketMakerFactsFeed(
 		bookQuality() {
 			return Object.fromEntries(
 				tokenIds.map((tokenId) => {
-					const update = books.get(tokenId);
+					const update = latestBook(tokenId);
 					return [
 						tokenId,
-						update === undefined
+						update === null
 							? "no_snapshot"
 							: update.book === null
 								? (update.unavailableReason ?? "unavailable")

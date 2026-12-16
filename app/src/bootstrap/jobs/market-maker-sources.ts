@@ -161,9 +161,12 @@ export function bookSourceFromStream(
 	stream: Pick<
 		PolymarketWsClientHandle,
 		"subscribeAsset" | "unsubscribeAsset" | "onBook"
-	>,
+	> & {
+		readonly getBookTop?: PolymarketWsClientHandle["getBookTop"];
+	},
 	onSkew?: (update: MarketMakerBookUpdate) => void,
 ): MarketMakerBookSource {
+	const getBookTop = stream.getBookTop?.bind(stream);
 	return {
 		subscribe(tokenIds, onUpdate) {
 			const off = stream.onBook((read) => {
@@ -177,6 +180,14 @@ export function bookSourceFromStream(
 				for (const tokenId of tokenIds) stream.unsubscribeAsset(tokenId);
 			};
 		},
+		...(getBookTop
+			? {
+					current(tokenId) {
+						const read = getBookTop(tokenId);
+						return read ? bookUpdateFromRead(read) : null;
+					},
+				}
+			: {}),
 	};
 }
 
@@ -188,7 +199,11 @@ export function createMarketMakerSources(
 ): MarketMakerSources | null {
 	const minOrderUsdc =
 		venueKind === "paper" ? PAPER_VENUE_MIN_ORDER_USDC : null;
-	const stream = createPolymarketWsClient({ logger });
+	const stream = createPolymarketWsClient({
+		logger,
+		heartbeatIntervalMs: 2_500,
+		pongTimeoutMs: 2_000,
+	});
 	const reader = createPolymarketTokenMetadataReader({
 		source: new PolymarketClobPublicClient(),
 		ttlMs: METADATA_TTL_MS,
