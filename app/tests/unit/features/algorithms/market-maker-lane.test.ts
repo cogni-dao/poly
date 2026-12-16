@@ -5241,6 +5241,105 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 				targetLiveSlots: 4,
 			}),
 		).toBe(0);
+		// Bounds & NaN/Infinity guards: non-finite, non-positive limits/slots, and negative openCostUsd clamp.
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: -50,
+				targetLiveSlots: 4,
+			}),
+		).toBe(10);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 50,
+				maxOpenCostUsd: 100,
+				openCostUsd: -50,
+				targetLiveSlots: 4,
+			}),
+		).toBe(25);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 0,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: 2,
+			}),
+		).toBe(0);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: -10,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: 2,
+			}),
+		).toBe(0);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: -5,
+				openCostUsd: -20,
+				targetLiveSlots: 2,
+			}),
+		).toBe(0);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 0,
+				openCostUsd: 0,
+				targetLiveSlots: 2,
+			}),
+		).toBe(0);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: 0,
+			}),
+		).toBe(0);
+		expect(
+			effectiveSlotMarketCapUsd({
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: -2,
+			}),
+		).toBe(0);
+		for (const invalid of [
+			{
+				configuredMarketCapUsd: Number.NaN,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: 2,
+			},
+			{
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: Number.POSITIVE_INFINITY,
+				openCostUsd: 0,
+				targetLiveSlots: 2,
+			},
+			{
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: Number.NaN,
+				targetLiveSlots: 2,
+			},
+			{
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: Number.NaN,
+			},
+			{
+				configuredMarketCapUsd: 10,
+				maxOpenCostUsd: 100,
+				openCostUsd: 0,
+				targetLiveSlots: Number.POSITIVE_INFINITY,
+			},
+		]) {
+			expect(effectiveSlotMarketCapUsd(invalid)).toBe(0);
+		}
 
 		const delays: number[] = [];
 		const timers: Array<() => void> = [];

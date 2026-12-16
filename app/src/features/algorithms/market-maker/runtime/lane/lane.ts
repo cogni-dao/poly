@@ -354,7 +354,7 @@ function isEarlyUnconfirmedLivePeriod(
 ): boolean {
 	if (period === "LIVE") return true;
 	if (soccer) return period === "1H";
-	return period !== null && !MARKET_MAKER_NOT_STARTED_PERIODS.has(period);
+	return period !== null && !hasExplicitPreStartPeriod(period);
 }
 
 function shouldPreserveArmedWitness(input: {
@@ -365,10 +365,7 @@ function shouldPreserveArmedWitness(input: {
 	readonly startMs: number;
 }): boolean {
 	if (input.observedAtMs < input.startMs) return true;
-	if (
-		input.period !== null &&
-		MARKET_MAKER_NOT_STARTED_PERIODS.has(input.period)
-	) {
+	if (hasExplicitPreStartPeriod(input.period)) {
 		return true;
 	}
 	if (
@@ -927,7 +924,7 @@ function isEntryTransitionLive(input: {
 	}
 	if (input.period !== null) {
 		return (
-			!MARKET_MAKER_NOT_STARTED_PERIODS.has(input.period) &&
+			!hasExplicitPreStartPeriod(input.period) &&
 			input.ended === false &&
 			input.observedAtMs >= input.startMs
 		);
@@ -1162,6 +1159,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
+	const riskStatusFields = () => ({
+		risk_stopped: !riskClear,
+		risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
+	});
 	function stopSession(session: SlateSession): Promise<void> {
 		session.stopPromise ??= Promise.resolve().then(() => session.job.stop());
 		return session.stopPromise;
@@ -1700,10 +1701,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		markets: readonly MarketMakerGameMarket[],
 		complete: boolean,
 	): Promise<void> {
-		const riskStatusFields = () => ({
-			risk_stopped: !riskClear,
-			risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
-		});
 		if (!complete) {
 			scanEpoch++;
 			log.warn(
@@ -2065,8 +2062,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				})),
 				paper: result.paper,
 				active_markets: sessions.size,
-				risk_stopped: !riskClear,
-				risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
+				...riskStatusFields(),
 			},
 			"market-maker ranked the live universe",
 		);
@@ -2250,6 +2246,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return true;
 		}
 		if (halt?.reason === "loss_budget_spent") {
+			riskClear = false;
 			latestRiskReading = null;
 			riskStopReason = halt.reason;
 			return false;
@@ -2257,6 +2254,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		// The budget counts fills from the canary start: before it, no limit
 		// could read a loss, so nothing is admitted.
 		if (now() < limits.canaryStartMs) {
+			riskClear = false;
 			latestRiskReading = null;
 			riskStopReason = "canary_not_started";
 			if (
@@ -2280,6 +2278,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			if (!deps.readRisk) throw new Error("risk_reader_missing");
 			reading = await deps.readRisk();
 		} catch (error) {
+			riskClear = false;
 			latestRiskReading = null;
 			riskFailures += 1;
 			if (!live()) return false;

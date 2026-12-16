@@ -156,17 +156,19 @@ export function effectiveSlotMarketCapUsd(input: {
 }): number {
 	if (
 		!Number.isFinite(input.configuredMarketCapUsd) ||
-		input.configuredMarketCapUsd <= 0
-	) {
-		return 0;
-	}
-	if (
+		input.configuredMarketCapUsd <= 0 ||
 		!Number.isFinite(input.maxOpenCostUsd) ||
-		!Number.isFinite(input.openCostUsd)
+		input.maxOpenCostUsd <= 0 ||
+		!Number.isFinite(input.openCostUsd) ||
+		!Number.isFinite(input.targetLiveSlots) ||
+		input.targetLiveSlots <= 0
 	) {
 		return 0;
 	}
-	const remainingUsd = Math.max(0, input.maxOpenCostUsd - input.openCostUsd);
+	const remainingUsd = Math.max(
+		0,
+		input.maxOpenCostUsd - Math.max(0, input.openCostUsd),
+	);
 	const slots = Math.max(1, Math.floor(input.targetLiveSlots));
 	return Math.min(input.configuredMarketCapUsd, remainingUsd / slots);
 }
