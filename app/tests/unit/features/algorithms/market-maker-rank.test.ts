@@ -583,7 +583,7 @@ describe("rankMarkets", () => {
 		const dupB = rankMarkets({
 			markets: [
 				{ ...base, conditionId: cid(99), startedAtMs: Number.NaN },
-				...highVolumeFiller.reverse(),
+				...[...highVolumeFiller].reverse(),
 				base,
 			],
 			nowMs: NOW,
