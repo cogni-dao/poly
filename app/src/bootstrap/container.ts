@@ -2995,6 +2995,7 @@ function createContainer(): Container {
 					paperModule,
 					riskModule,
 					cancelTelemetryModule,
+					metadataModule,
 				] = await Promise.all([
 					import("@/bootstrap/jobs/market-maker-quote.job"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -3005,8 +3006,19 @@ function createContainer(): Container {
 					import("@/features/paper-accounts"),
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/features/algorithms/market-maker/runtime"),
+					import(
+						"@/features/wallet-analysis/server/poly-market-metadata-service"
+					),
 				]);
 				if (!current()) return;
+				const gammaMetadata = metadataModule.createGammaMetadataRecorder({
+					db: serviceDb as unknown as Parameters<
+						typeof metadataModule.createGammaMetadataRecorder
+					>[0]["db"],
+					logger: log as unknown as Parameters<
+						typeof metadataModule.createGammaMetadataRecorder
+					>[0]["logger"],
+				});
 				const cancelAggregator =
 					cancelTelemetryModule.createMakerCancelTelemetryAggregator({
 						environment: deployEnvironment,
@@ -3110,6 +3122,11 @@ function createContainer(): Container {
 							return;
 						}
 						const gamma = new gammaModule.GammaLiveGameClient();
+						const readGammaMarket = async (conditionId: string) => {
+							const market = await gamma.readMarket(conditionId);
+							if (market) await gammaMetadata.record([market]);
+							return market;
+						};
 						const laneHandle = laneModule.startMarketMakerLane({
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
@@ -3161,18 +3178,21 @@ function createContainer(): Container {
 														),
 												},
 											),
-											readMarks: (conditionIds) =>
-												gamma.readMarkets(conditionIds),
+											readMarks: async (conditionIds) => {
+												const rows = await gamma.readMarkets(conditionIds);
+												await gammaMetadata.record(rows);
+												return rows;
+											},
 										}),
 									}),
 							readConditionTokens: async (conditionId) =>
-								(await gamma.readMarket(conditionId))?.tokens ?? null,
+								(await readGammaMarket(conditionId))?.tokens ?? null,
 							createFeed: (assignment) =>
 								feedModule.createMarketMakerFactsFeed({
 									assignment,
 									books: marketSources.books,
 									readMetadata: marketSources.readMetadata,
-									readGame: (conditionId) => gamma.readMarket(conditionId),
+									readGame: (conditionId) => readGammaMarket(conditionId),
 									wallNow: Date.now,
 									logger: providerLog,
 								}),

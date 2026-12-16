@@ -2305,14 +2305,18 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		const [parsed] = parseGammaMarketGames([
 			{
 				conditionId: "0xabc",
+				question: "Florida Atlantic Owls vs. UCF Knights",
 				sportsMarketType: "totals",
 				outcomes: '["Over", "Under"]',
 				clobTokenIds: '["11", "12"]',
 				outcomePrices: '["0.515", "0.485"]',
 				volumeNum: 1234.5,
+				events: [{ id: "ev-1", title: "NCAA Basketball" }],
 			},
 		]);
 		expect(parsed).toMatchObject({
+			marketTitle: "Florida Atlantic Owls vs. UCF Knights",
+			eventTitle: "NCAA Basketball",
 			volumeUsd: 1234.5,
 			outcomePrices: [0.515, 0.485],
 			tokens: [
