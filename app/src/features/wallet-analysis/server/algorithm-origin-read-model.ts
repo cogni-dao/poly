@@ -114,26 +114,12 @@ export async function readAlgorithmOriginProjection(params: {
         f.input_snapshot_id,
         f.assignment_id,
         f.correlation_id,
-        f.attributes,
+        NULLIF(f.attributes->>'target_wallet', '') AS attr_target_wallet,
+        NULLIF(f.attributes->>'target_token_cost_usdc', '') AS attr_target_token_cost_usdc,
+        NULLIF(f.attributes->>'limit_price', '') AS attr_limit_price,
         f.observed_at,
-        f.client_order_id,
-        s.algorithm_id AS snapshot_algorithm_id,
-        s.canonical_input,
-        s.created_at AS snapshot_created_at,
-        run_book.as_of AS run_snapshot_as_of
+        f.client_order_id
       FROM poly_copy_trade_fills f
-      LEFT JOIN poly_algorithm_input_snapshots s
-        ON s.billing_account_id = f.billing_account_id
-       AND s.input_snapshot_id = f.input_snapshot_id
-      -- task.1791071031: input contract v3 keeps refresh stamps on the run row.
-      LEFT JOIN LATERAL (
-        SELECT r.target_snapshot_as_of AS as_of
-        FROM poly_position_gap_actions a
-        JOIN poly_position_gap_runs r ON r.id = a.run_id
-        WHERE f.algorithm_id = 'poly.copy-mirror.position-gap'
-          AND a.client_order_id = f.client_order_id
-        LIMIT 1
-      ) run_book ON TRUE
       WHERE f.billing_account_id = ${params.billingAccountId}
         AND f.mode = ${mode}
         AND f.observed_at <= ${params.capturedAt.toISOString()}::timestamptz
@@ -150,26 +136,49 @@ export async function readAlgorithmOriginProjection(params: {
             AND (f.attributes->>'size_usdc')::numeric > 0
           )
         )
-    ), decoded AS (
+    ), distinct_snapshot_keys AS (
+      SELECT DISTINCT
+        e.algorithm_id,
+        e.input_snapshot_id,
+        e.condition_id,
+        e.token_id
+      FROM executed_events e
+      WHERE e.input_snapshot_id IS NOT NULL
+        AND e.condition_id IS NOT NULL
+        AND e.token_id IS NOT NULL
+        AND e.algorithm_id IS NOT NULL
+        AND e.algorithm_id NOT IN ('poly.market-maker.two-sided', 'poly.late-settle')
+    ), decoded_snapshots AS MATERIALIZED (
       SELECT
-        e.*,
+        k.algorithm_id,
+        k.input_snapshot_id,
+        k.condition_id,
+        k.token_id,
+        s.algorithm_id AS snapshot_algorithm_id,
+        (s.canonical_input IS NOT NULL) AS has_canonical_input,
+        s.created_at AS snapshot_created_at,
         lower(NULLIF(COALESCE(
-          e.canonical_input #>> '{fill,attributes,condition_id}',
-          e.canonical_input #>> '{fill,attributes,conditionId}',
-          regexp_replace(e.canonical_input #>> '{fill,market_id}', '^prediction-market:polymarket:', '')
+          s.canonical_input #>> '{fill,attributes,condition_id}',
+          s.canonical_input #>> '{fill,attributes,conditionId}',
+          regexp_replace(s.canonical_input #>> '{fill,market_id}', '^prediction-market:polymarket:', '')
         ), '')) AS input_fill_condition_id,
         NULLIF(COALESCE(
-          e.canonical_input #>> '{fill,attributes,asset}',
-          e.canonical_input #>> '{fill,attributes,token_id}',
-          e.canonical_input #>> '{fill,attributes,tokenId}'
+          s.canonical_input #>> '{fill,attributes,asset}',
+          s.canonical_input #>> '{fill,attributes,token_id}',
+          s.canonical_input #>> '{fill,attributes,tokenId}'
         ), '') AS input_fill_token_id,
-        lower(NULLIF(e.canonical_input #>> '{state,target_position,condition_id}', ''))
+        lower(NULLIF(s.canonical_input #>> '{state,target_position,condition_id}', ''))
           AS input_target_position_condition_id,
         lower(NULLIF(COALESCE(
-          e.canonical_input #>> '{fill,target_wallet}',
-          e.canonical_input #>> '{snapshot,targetWallet}',
-          e.attributes->>'target_wallet'
-        ), '')) AS target_wallet,
+          s.canonical_input #>> '{fill,target_wallet}',
+          s.canonical_input #>> '{snapshot,targetWallet}'
+        ), '')) AS snapshot_target_wallet,
+        CASE WHEN COALESCE(s.canonical_input #>> '{fill,size_usdc}', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+          THEN (s.canonical_input #>> '{fill,size_usdc}')::numeric END AS input_fill_size_usdc,
+        CASE WHEN COALESCE(s.canonical_input #>> '{fill,price}', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+          THEN (s.canonical_input #>> '{fill,price}')::numeric END AS input_fill_price,
+        CASE WHEN COALESCE(s.canonical_input #>> '{fill,observed_at}', '') <> ''
+          THEN (s.canonical_input #>> '{fill,observed_at}')::timestamptz END AS input_fill_observed_at,
         fill_target.cost_usdc AS fill_target_cost_usdc,
         fill_target.size_shares AS fill_target_shares,
         fill_target.average_price AS fill_target_average_price,
@@ -178,7 +187,10 @@ export async function readAlgorithmOriginProjection(params: {
         book_target.average_price AS book_target_average_price,
         book_target.observed_at AS book_target_observed_at,
         book_target.identity_match AS book_identity_match
-      FROM executed_events e
+      FROM distinct_snapshot_keys k
+      JOIN poly_algorithm_input_snapshots s
+        ON s.billing_account_id = ${params.billingAccountId}
+       AND s.input_snapshot_id = k.input_snapshot_id
       LEFT JOIN LATERAL (
         SELECT
           CASE WHEN COALESCE(token->>'cost_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
@@ -193,14 +205,15 @@ export async function readAlgorithmOriginProjection(params: {
           END AS average_price
         FROM jsonb_array_elements(
           CASE
-            WHEN jsonb_typeof(e.canonical_input #> '{state,target_position,tokens}') = 'array'
-              THEN e.canonical_input #> '{state,target_position,tokens}'
+            WHEN k.algorithm_id <> 'poly.copy-mirror.position-gap'
+              AND jsonb_typeof(s.canonical_input #> '{state,target_position,tokens}') = 'array'
+              THEN s.canonical_input #> '{state,target_position,tokens}'
             ELSE '[]'::jsonb
           END
         ) token
-        WHERE NULLIF(token->>'token_id', '') = e.token_id
-          AND lower(NULLIF(e.canonical_input #>> '{state,target_position,condition_id}', ''))
-            = e.condition_id
+        WHERE NULLIF(token->>'token_id', '') = k.token_id
+          AND lower(NULLIF(s.canonical_input #>> '{state,target_position,condition_id}', ''))
+            = k.condition_id
         ORDER BY token->>'token_id'
         LIMIT 1
       ) fill_target ON TRUE
@@ -215,18 +228,16 @@ export async function readAlgorithmOriginProjection(params: {
             THEN (token->>'shares')::numeric END AS shares,
           CASE WHEN COALESCE(token->>'averagePrice', '') ~ '^[0-9]+(\\.[0-9]+)?$'
             THEN (token->>'averagePrice')::numeric END AS average_price,
-          COALESCE(
-            CASE WHEN COALESCE(e.canonical_input #>> '{snapshot,updatedAtMs}', '') ~ '^[0-9]+$'
-              THEN to_timestamp((e.canonical_input #>> '{snapshot,updatedAtMs}')::numeric / 1000.0)
-            END,
-            e.run_snapshot_as_of
-          ) AS observed_at,
-          lower(NULLIF(condition->>'conditionId', '')) = e.condition_id
-            AND NULLIF(token->>'tokenId', '') = e.token_id AS identity_match
+          CASE WHEN COALESCE(s.canonical_input #>> '{snapshot,updatedAtMs}', '') ~ '^[0-9]+$'
+            THEN to_timestamp((s.canonical_input #>> '{snapshot,updatedAtMs}')::numeric / 1000.0)
+          END AS observed_at,
+          lower(NULLIF(condition->>'conditionId', '')) = k.condition_id
+            AND NULLIF(token->>'tokenId', '') = k.token_id AS identity_match
         FROM jsonb_array_elements(
           CASE
-            WHEN jsonb_typeof(e.canonical_input #> '{snapshot,conditions}') = 'array'
-              THEN e.canonical_input #> '{snapshot,conditions}'
+            WHEN k.algorithm_id = 'poly.copy-mirror.position-gap'
+              AND jsonb_typeof(s.canonical_input #> '{snapshot,conditions}') = 'array'
+              THEN s.canonical_input #> '{snapshot,conditions}'
             ELSE '[]'::jsonb
           END
         ) condition
@@ -234,11 +245,38 @@ export async function readAlgorithmOriginProjection(params: {
           CASE WHEN jsonb_typeof(condition->'tokens') = 'array'
             THEN condition->'tokens' ELSE '[]'::jsonb END
         ) token
-        WHERE lower(NULLIF(condition->>'conditionId', '')) = e.condition_id
-          AND NULLIF(token->>'tokenId', '') = e.token_id
+        WHERE lower(NULLIF(condition->>'conditionId', '')) = k.condition_id
+          AND NULLIF(token->>'tokenId', '') = k.token_id
         ORDER BY condition->>'conditionId', token->>'tokenId'
         LIMIT 1
       ) book_target ON TRUE
+    ), decoded AS (
+      SELECT
+        e.*,
+        ds.snapshot_algorithm_id,
+        COALESCE(ds.has_canonical_input, false) AS has_canonical_input,
+        ds.snapshot_created_at,
+        ds.input_fill_condition_id,
+        ds.input_fill_token_id,
+        ds.input_target_position_condition_id,
+        COALESCE(ds.snapshot_target_wallet, lower(e.attr_target_wallet)) AS target_wallet,
+        ds.input_fill_size_usdc,
+        ds.input_fill_price,
+        ds.input_fill_observed_at,
+        ds.fill_target_cost_usdc,
+        ds.fill_target_shares,
+        ds.fill_target_average_price,
+        ds.book_target_cost_usdc,
+        ds.book_target_shares,
+        ds.book_target_average_price,
+        ds.book_target_observed_at,
+        ds.book_identity_match
+      FROM executed_events e
+      LEFT JOIN decoded_snapshots ds
+        ON ds.algorithm_id = e.algorithm_id
+       AND ds.input_snapshot_id = e.input_snapshot_id
+       AND ds.condition_id = e.condition_id
+       AND ds.token_id = e.token_id
     ), classified_events AS MATERIALIZED (
       SELECT
         d.condition_id,
@@ -260,7 +298,7 @@ export async function readAlgorithmOriginProjection(params: {
             OR d.target_wallet IS NULL
             OR d.target_wallet !~ '^0x[a-f0-9]{40}$'
             THEN 'incomplete'
-          WHEN d.canonical_input IS NOT NULL AND (
+          WHEN d.has_canonical_input AND (
             d.snapshot_algorithm_id IS DISTINCT FROM d.algorithm_id
             OR NOT (
               (d.algorithm_id = 'poly.copy-mirror.position-gap' AND COALESCE(d.book_identity_match, false))
@@ -275,9 +313,9 @@ export async function readAlgorithmOriginProjection(params: {
               )
             )
           ) THEN 'identity_ambiguous'
-          WHEN d.canonical_input IS NOT NULL THEN 'complete'
+          WHEN d.has_canonical_input THEN 'complete'
           WHEN d.target_wallet ~ '^0x[a-f0-9]{40}$'
-            AND COALESCE(d.attributes->>'target_token_cost_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
+            AND COALESCE(d.attr_target_token_cost_usdc, '') ~ '^[0-9]+(\\.[0-9]+)?$'
             THEN 'legacy_partial'
           ELSE 'incomplete'
         END AS evidence,
@@ -285,14 +323,10 @@ export async function readAlgorithmOriginProjection(params: {
           CASE
             WHEN d.algorithm_id = 'poly.copy-mirror.position-gap'
               THEN d.book_target_cost_usdc
-            ELSE COALESCE(
-              d.fill_target_cost_usdc,
-              CASE WHEN COALESCE(d.canonical_input #>> '{fill,size_usdc}', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-                THEN (d.canonical_input #>> '{fill,size_usdc}')::numeric END
-            )
+            ELSE COALESCE(d.fill_target_cost_usdc, d.input_fill_size_usdc)
           END,
-          CASE WHEN COALESCE(d.attributes->>'target_token_cost_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-            THEN (d.attributes->>'target_token_cost_usdc')::numeric END
+          CASE WHEN COALESCE(d.attr_target_token_cost_usdc, '') ~ '^[0-9]+(\\.[0-9]+)?$'
+            THEN d.attr_target_token_cost_usdc::numeric END
         ) AS decision_cost_usdc,
         COALESCE(CASE
           WHEN d.algorithm_id = 'poly.copy-mirror.position-gap'
@@ -300,39 +334,33 @@ export async function readAlgorithmOriginProjection(params: {
           ELSE COALESCE(
             d.fill_target_shares,
             CASE
-              WHEN COALESCE(d.canonical_input #>> '{fill,size_usdc}', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-               AND COALESCE(d.canonical_input #>> '{fill,price}', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-               AND (d.canonical_input #>> '{fill,price}')::numeric > 0
-              THEN (d.canonical_input #>> '{fill,size_usdc}')::numeric
-                / (d.canonical_input #>> '{fill,price}')::numeric
+              WHEN d.input_fill_size_usdc IS NOT NULL
+               AND d.input_fill_price IS NOT NULL
+               AND d.input_fill_price > 0
+              THEN d.input_fill_size_usdc / d.input_fill_price
             END
           )
         END,
           CASE
-            WHEN COALESCE(d.attributes->>'target_token_cost_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-             AND COALESCE(d.attributes->>'limit_price', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-             AND (d.attributes->>'limit_price')::numeric > 0
-            THEN (d.attributes->>'target_token_cost_usdc')::numeric
-              / (d.attributes->>'limit_price')::numeric
+            WHEN COALESCE(d.attr_target_token_cost_usdc, '') ~ '^[0-9]+(\\.[0-9]+)?$'
+             AND COALESCE(d.attr_limit_price, '') ~ '^[0-9]+(\\.[0-9]+)?$'
+             AND d.attr_limit_price::numeric > 0
+            THEN d.attr_target_token_cost_usdc::numeric / d.attr_limit_price::numeric
           END
         ) AS decision_shares,
         COALESCE(CASE
           WHEN d.algorithm_id = 'poly.copy-mirror.position-gap'
             THEN d.book_target_average_price
-          ELSE COALESCE(
-            d.fill_target_average_price,
-            CASE WHEN COALESCE(d.canonical_input #>> '{fill,price}', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-              THEN (d.canonical_input #>> '{fill,price}')::numeric END
-          )
+          ELSE COALESCE(d.fill_target_average_price, d.input_fill_price)
         END,
-          CASE WHEN COALESCE(d.attributes->>'limit_price', '') ~ '^[0-9]+(\\.[0-9]+)?$'
-            THEN (d.attributes->>'limit_price')::numeric END
+          CASE WHEN COALESCE(d.attr_limit_price, '') ~ '^[0-9]+(\\.[0-9]+)?$'
+            THEN d.attr_limit_price::numeric END
         ) AS decision_average_price,
         CASE
           WHEN d.algorithm_id = 'poly.copy-mirror.position-gap'
             THEN d.book_target_observed_at
-          WHEN COALESCE(d.canonical_input #>> '{fill,observed_at}', '') <> ''
-            THEN (d.canonical_input #>> '{fill,observed_at}')::timestamptz
+          WHEN d.input_fill_observed_at IS NOT NULL
+            THEN d.input_fill_observed_at
           ELSE d.snapshot_created_at
         END AS decision_observed_at
       FROM decoded d
@@ -377,25 +405,21 @@ export async function readAlgorithmOriginProjection(params: {
       )
     ), selected_layers AS MATERIALIZED (
       SELECT * FROM layer_ranked WHERE selected_rank = 1
-    ), layers_with_now AS MATERIALIZED (
+    ), distinct_target_now_keys AS (
+      SELECT DISTINCT target_wallet, condition_id, token_id
+      FROM selected_layers
+    ), target_now_facts AS MATERIALIZED (
       SELECT
-        l.*,
-        now_fact.shares AS now_shares,
-        now_fact.cost_basis_usdc AS now_cost_usdc,
-        now_fact.current_value_usdc AS now_current_value_usdc,
-        now_fact.avg_price AS now_average_price,
-        now_fact.last_observed_at AS now_observed_at,
-        COALESCE(now_fact.identity_count, 0) AS now_identity_count,
-        CASE
-          WHEN l.decision_cost_usdc IS NULL OR l.decision_cost_usdc <= 0
-            THEN 'target_at_decision_unavailable'
-          WHEN COALESCE(now_fact.identity_count, 0) > 1
-            THEN 'target_now_identity_ambiguous'
-          WHEN now_fact.cost_basis_usdc IS NULL OR now_fact.cost_basis_usdc <= 0
-            THEN 'target_now_unavailable'
-          ELSE 'comparable'
-        END AS comparison_status
-      FROM selected_layers l
+        l.target_wallet,
+        l.condition_id,
+        l.token_id,
+        now_fact.shares,
+        now_fact.cost_basis_usdc,
+        now_fact.current_value_usdc,
+        now_fact.avg_price,
+        now_fact.last_observed_at,
+        now_fact.identity_count
+      FROM distinct_target_now_keys l
       LEFT JOIN LATERAL (
         SELECT
           candidate.shares,
@@ -427,6 +451,29 @@ export async function readAlgorithmOriginProjection(params: {
         ) candidate
         WHERE candidate.identity_rank = 1
       ) now_fact ON TRUE
+    ), layers_with_now AS MATERIALIZED (
+      SELECT
+        l.*,
+        now_fact.shares AS now_shares,
+        now_fact.cost_basis_usdc AS now_cost_usdc,
+        now_fact.current_value_usdc AS now_current_value_usdc,
+        now_fact.avg_price AS now_average_price,
+        now_fact.last_observed_at AS now_observed_at,
+        COALESCE(now_fact.identity_count, 0) AS now_identity_count,
+        CASE
+          WHEN l.decision_cost_usdc IS NULL OR l.decision_cost_usdc <= 0
+            THEN 'target_at_decision_unavailable'
+          WHEN COALESCE(now_fact.identity_count, 0) > 1
+            THEN 'target_now_identity_ambiguous'
+          WHEN now_fact.cost_basis_usdc IS NULL OR now_fact.cost_basis_usdc <= 0
+            THEN 'target_now_unavailable'
+          ELSE 'comparable'
+        END AS comparison_status
+      FROM selected_layers l
+      LEFT JOIN target_now_facts now_fact
+        ON now_fact.target_wallet = l.target_wallet
+       AND now_fact.condition_id = l.condition_id
+       AND now_fact.token_id = l.token_id
     ), preview_ranked AS MATERIALIZED (
       SELECT
         l.*,
@@ -478,7 +525,7 @@ export async function readAlgorithmOriginProjection(params: {
       p.decision_shares,
       p.decision_cost_usdc,
       p.decision_average_price,
-      p.decision_observed_at,
+      COALESCE(p.decision_observed_at, run_book.as_of) AS decision_observed_at,
       p.now_shares,
       p.now_cost_usdc,
       p.now_current_value_usdc,
@@ -488,6 +535,18 @@ export async function readAlgorithmOriginProjection(params: {
       p.position_layer_count
     FROM coverage c
     LEFT JOIN preview p ON TRUE
+    -- task.1791071031: input contract v3 keeps refresh stamps on the run row;
+    -- only fetch for the bounded preview when updatedAtMs is absent.
+    LEFT JOIN LATERAL (
+      SELECT r.target_snapshot_as_of AS as_of
+      FROM poly_position_gap_actions a
+      JOIN poly_position_gap_runs r ON r.id = a.run_id
+      WHERE p.algorithm_id = 'poly.copy-mirror.position-gap'
+        AND p.decision_observed_at IS NULL
+        AND p.client_order_id IS NOT NULL
+        AND a.client_order_id = p.client_order_id
+      LIMIT 1
+    ) run_book ON TRUE
     ORDER BY p.condition_id, p.token_id, p.preview_rank
   `));
 
