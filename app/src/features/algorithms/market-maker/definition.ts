@@ -47,8 +47,27 @@ export const MarketMakerConfigSchema = z
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
+		minHalfSpreadCents: z.number().int().min(1).max(20).optional(),
+		velocityPauseCents: z.number().int().min(1).max(20).optional(),
+		minFairPrice: z.number().gt(0).lt(1).optional(),
+		maxFairPrice: z.number().gt(0).lt(1).optional(),
+		maxUnhedgedCostUsd: z.number().positive().optional(),
+		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
 	})
-	.strict();
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (
+			cfg.minFairPrice !== undefined &&
+			cfg.maxFairPrice !== undefined &&
+			cfg.minFairPrice >= cfg.maxFairPrice
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxFairPrice"],
+				message: "maxFairPrice must be greater than minFairPrice",
+			});
+		}
+	});
 
 function marketMakerInputParser(
 	value: unknown,
@@ -111,7 +130,7 @@ export const marketMakerDefinition: AlgorithmDefinition<
 	algorithmId: "poly.market-maker.two-sided",
 	codeVersion: "market-maker/two-sided-v1",
 	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V2,
-	configSchemaVersion: "market-maker-config-v4",
+	configSchemaVersion: "market-maker-config-v5",
 	nativeTrigger: "book_change",
 	parseInput: marketMakerInputParser,
 	parseConfig: schemaParser(

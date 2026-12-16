@@ -570,10 +570,43 @@ describe("market-maker lane", () => {
 			{ ...valid, maxSkewTicks: 2 },
 			{ ...valid, requoteLagTicks: 2 },
 			{ ...valid, engineVersion: "v2" },
+			{ ...valid, minHalfSpreadCents: 0 },
+			{ ...valid, minHalfSpreadCents: 21 },
+			{ ...valid, minHalfSpreadCents: 1.5 },
+			{ ...valid, velocityPauseCents: 0 },
+			{ ...valid, velocityPauseCents: 21 },
+			{ ...valid, velocityPauseCents: 2.5 },
+			{ ...valid, minFairPrice: 0 },
+			{ ...valid, minFairPrice: 1 },
+			{ ...valid, maxFairPrice: 0 },
+			{ ...valid, maxFairPrice: 1 },
+			{ ...valid, minFairPrice: 0.8, maxFairPrice: 0.2 },
+			{ ...valid, minFairPrice: 0.5, maxFairPrice: 0.5 },
+			{ ...valid, maxUnhedgedCostUsd: 0 },
+			{ ...valid, maxHedgePairSum: 0 },
+			{ ...valid, maxHedgePairSum: 2 },
 			{ ...valid, extra: 1 },
 		]) {
 			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
 			expect(MarketMakerConfigSchema.safeParse(bad).success).toBe(false);
+		}
+		for (const opt of [
+			{ minHalfSpreadCents: 2, velocityPauseCents: 4 },
+			{ minFairPrice: 0.2 },
+			{ maxFairPrice: 0.8 },
+			{
+				minFairPrice: 0.2,
+				maxFairPrice: 0.8,
+				maxUnhedgedCostUsd: 15,
+				maxHedgePairSum: 1.01,
+			},
+		]) {
+			expect(
+				MarketMakerPlannerConfigSchema.safeParse({ ...valid, ...opt }),
+			).toEqual(MarketMakerConfigSchema.safeParse({ ...valid, ...opt }));
+			expect(
+				MarketMakerPlannerConfigSchema.safeParse({ ...valid, ...opt }).success,
+			).toBe(true);
 		}
 		for (const lat of [0, -1, 5_000, null]) {
 			expect(

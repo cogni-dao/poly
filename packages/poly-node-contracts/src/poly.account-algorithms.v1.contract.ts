@@ -5,7 +5,7 @@
  * Module: `@cogni/poly-node-contracts/poly.account-algorithms.v1.contract`
  * Purpose: Standardized account-scoped algorithm read/write policy and control
  *   contracts. Separates pure planner config (`MarketMakerPlannerConfigSchema`,
- *   matching `algorithm-registry.ts` `market-maker-config-v4`) from the lane
+ *   matching `algorithm-registry.ts` `market-maker-config-v5`) from the lane
  *   selection and risk limits (`MarketMakerControlPolicySchema`).
  * Scope: Pure metadata and Zod schemas only. No handler, DB, env, or container.
  * Invariants:
@@ -39,8 +39,27 @@ export const MarketMakerPlannerConfigSchema = z
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
+		minHalfSpreadCents: z.number().int().min(1).max(20).optional(),
+		velocityPauseCents: z.number().int().min(1).max(20).optional(),
+		minFairPrice: z.number().gt(0).lt(1).optional(),
+		maxFairPrice: z.number().gt(0).lt(1).optional(),
+		maxUnhedgedCostUsd: z.number().positive().optional(),
+		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
 	})
-	.strict();
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (
+			cfg.minFairPrice !== undefined &&
+			cfg.maxFairPrice !== undefined &&
+			cfg.minFairPrice >= cfg.maxFairPrice
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxFairPrice"],
+				message: "maxFairPrice must be greater than minFairPrice",
+			});
+		}
+	});
 
 export type MarketMakerPlannerConfig = z.infer<
 	typeof MarketMakerPlannerConfigSchema
