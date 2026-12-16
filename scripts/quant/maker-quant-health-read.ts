@@ -52,7 +52,7 @@ interface CliOptions {
 	readonly json: boolean;
 }
 
-function parseDurationMs(raw: string): number {
+export function parseDurationMs(raw: string): number {
 	const m = raw.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/i);
 	if (!m) {
 		throw new Error(
@@ -74,7 +74,7 @@ function parseDurationMs(raw: string): number {
 	return Math.round(value * mult);
 }
 
-function loadDotEnvCogniFallback(): Record<string, string> {
+export function loadDotEnvCogniFallback(): Record<string, string> {
 	const out: Record<string, string> = {};
 	const envPath = path.resolve(process.cwd(), ".env.cogni");
 	if (!fs.existsSync(envPath)) return out;
@@ -91,7 +91,7 @@ function loadDotEnvCogniFallback(): Record<string, string> {
 	return out;
 }
 
-function getEnvOrFallback(
+export function getEnvOrFallback(
 	fallback: Record<string, string>,
 	...names: string[]
 ): string | null {
@@ -179,7 +179,7 @@ function parseCliArgs(
 	};
 }
 
-async function fetchJsonWithTimeout<T>(
+export async function fetchJsonWithTimeout<T>(
 	url: string,
 	options: {
 		readonly headers?: Record<string, string>;
@@ -229,17 +229,17 @@ async function fetchJsonWithTimeout<T>(
 	}
 }
 
-function asArray(value: unknown): unknown[] {
+export function asArray(value: unknown): unknown[] {
 	return Array.isArray(value) ? value : [];
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
+export function asRecord(value: unknown): Record<string, unknown> | null {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: null;
 }
 
-function asNonEmptyString(value: unknown): string | null {
+export function asNonEmptyString(value: unknown): string | null {
 	return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
@@ -276,7 +276,7 @@ function parseJsonStringArray(raw: unknown): string[] {
 	return [];
 }
 
-async function readVersion(nodeUrl: string): Promise<{
+export async function readVersion(nodeUrl: string): Promise<{
 	readonly buildSha: string | null;
 	readonly raw: Record<string, unknown> | null;
 }> {
@@ -375,7 +375,7 @@ export function parseMakerControlResponse(
 	};
 }
 
-async function readMakerControl(
+export async function readMakerControl(
 	nodeUrl: string,
 	accountId: string,
 	nodeHeaders: Record<string, string>,
@@ -444,7 +444,7 @@ interface RecentAttemptsResult {
 	readonly attemptCount: number;
 }
 
-async function readRecentAttemptsGuard(
+export async function readRecentAttemptsGuard(
 	nodeUrl: string,
 	accountId: string,
 	nodeHeaders: Record<string, string>,
@@ -654,7 +654,7 @@ export function extractMetricsFromItems(
 	return { algoNetPnl: algoMatch, walletsPnl7d, dbHealth };
 }
 
-async function readMetricsSummary(
+export async function readMetricsSummary(
 	nodeUrl: string,
 	accountId: string,
 	nodeHeaders: Record<string, string>,
@@ -665,7 +665,7 @@ async function readMetricsSummary(
 
 	for (let page = 0; page < 20; page += 1) {
 		const qs = new URLSearchParams({ limit: "50" });
-		if (cursor) qs.set("cursor", cursor);
+		if (cursor) qs.set("after", cursor);
 		const res = await fetchJsonWithTimeout<Record<string, unknown>>(
 			`${nodeUrl}/api/v1/metrics?${qs.toString()}`,
 			{ headers: nodeHeaders, timeoutMs: 15_000 },
@@ -703,7 +703,7 @@ export function pickNewestLokiState(
 	return current;
 }
 
-async function readOperatorLokiHealth(
+export async function readOperatorLokiHealth(
 	operatorNodeSlug: string,
 	env: "production" | "candidate-a",
 	operatorKey: string | null,
@@ -956,13 +956,18 @@ export function parseDataApiActivityRow(raw: unknown): MakerFillInput | null {
 	};
 }
 
-async function readDataApiActivity(
+export async function readDataApiActivityBounded(
 	walletAddress: string,
 	earliestMs: number,
-): Promise<readonly MakerFillInput[]> {
+): Promise<{
+	readonly fills: readonly MakerFillInput[];
+	readonly truncated: boolean;
+	readonly error: string | null;
+}> {
 	const fills: MakerFillInput[] = [];
 	const startSec = Math.floor(earliestMs / 1000);
 	let cursor: string | null = null;
+	let truncated = false;
 
 	for (let page = 0; page < ACTIVITY_MAX_PAGES; page += 1) {
 		const url = new URL("/v2/activity", DATA_API_BASE);
@@ -977,9 +982,11 @@ async function readDataApiActivity(
 			{ timeoutMs: 20_000 },
 		);
 		if (!res.ok || !res.data) {
-			throw new Error(
-				`Data API /v2/activity failed (${res.error ?? `status_${res.status}`})`,
-			);
+			return {
+				fills,
+				truncated: true,
+				error: res.error ?? `status_${res.status}`,
+			};
 		}
 
 		const rows = asArray(res.data.data);
@@ -997,10 +1004,24 @@ async function readDataApiActivity(
 
 		const pagination = asRecord(res.data.pagination);
 		const nextCursor = asNonEmptyString(pagination?.next_cursor);
-		if (stopPaging || !pagination?.has_more || !nextCursor) break;
+		if (stopPaging || !pagination?.has_more || !nextCursor) {
+			return { fills, truncated, error: null };
+		}
+		if (page === ACTIVITY_MAX_PAGES - 1) truncated = true;
 		cursor = nextCursor;
 	}
-	return fills;
+	return { fills, truncated: true, error: null };
+}
+
+async function readDataApiActivity(
+	walletAddress: string,
+	earliestMs: number,
+): Promise<readonly MakerFillInput[]> {
+	const res = await readDataApiActivityBounded(walletAddress, earliestMs);
+	if (res.error) {
+		throw new Error(`Data API /v2/activity failed (${res.error})`);
+	}
+	return res.fills;
 }
 
 /** Parses one Polymarket Data API `/v2/trades` row, excluding our own `proxy_wallet` prints. */
@@ -1028,7 +1049,7 @@ export function parseDataApiTradeRow(
 	};
 }
 
-async function readTradesByCondition(
+export async function readTradesByCondition(
 	conditionIds: readonly string[],
 	sinceMs: number,
 	ownWalletAddress: string | null,
@@ -1108,7 +1129,7 @@ export function buildGammaMarketsUrl(
 	return url.toString();
 }
 
-async function readGammaMarks(
+export async function readGammaMarks(
 	conditionIds: readonly string[],
 ): Promise<Record<string, MarketMark>> {
 	const marks: Record<string, MarketMark> = {};
