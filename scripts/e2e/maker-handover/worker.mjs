@@ -45,6 +45,7 @@ const conditionId = "0x" + "a".repeat(64),
 		{ tokenId: "1001", outcome: "Cavaliers" },
 		{ tokenId: "1002", outcome: "Heat" },
 	];
+const witnessId = "0x" + "e".repeat(64);
 const unknownId = "0x" + "f".repeat(64);
 const terminalResting = scenario === "terminal-resting";
 const simulatedMode = [
@@ -305,7 +306,26 @@ async function main() {
 			/maker_state_write_unconfirmed/,
 		);
 		trace("failed_transitions_quarantined", { rows: recovered.length });
+		// In contrast, the same prepared evidence must survive a
+		// successful drain even when its start passes during replacement.
+		const cleanState = createMakerRuntimeStateStore(db, db, successor.id);
+		await cleanState.upsertCondition({
+			...active,
+			phase: "prepared",
+			conditionId: witnessId,
+			enteredAtMs: null,
+		});
 		await successor.retire();
+		const clean = createMakerWriter(db, key.environment, () => true);
+		await clean.ownedControls(() =>
+			controls.listMakerControls(key.environment),
+		);
+		const retained = (await cleanState.loadState(identity)).find(
+			(r) => r.conditionId === witnessId,
+		);
+		assert.equal(retained?.phase, "prepared");
+		assert.equal(retained.armedAtMs, now - 1000);
+		await clean.retire();
 		await owner.retire();
 		return;
 	}
@@ -446,10 +466,17 @@ async function main() {
 		seeded = true;
 		assert.equal(
 			saved.phase,
-			stage === "A" || scenario === "interrupted" ? "prepared" : "active",
+			stage === "A"
+				? "prepared"
+				: scenario === "interrupted"
+					? "disarmed"
+					: "active",
 		);
 		if (scenario === "crash" && stage !== "A") {
 			const rows = await state.loadState(identity);
+			const priorWitness = rows.find((r) => r.conditionId === witnessId);
+			assert.equal(priorWitness?.phase, "disarmed");
+			assert.equal(priorWitness.armedAtMs, null);
 			assert.equal(
 				rows.find((r) => r.conditionId === unknownId)?.phase,
 				"spent",
@@ -1389,6 +1416,12 @@ async function main() {
 			const [live] = await state.loadState(identity);
 			assert.equal(live.phase, "active");
 			await state.upsertCondition({ ...live, conditionId: unknownId });
+			await state.upsertCondition({
+				...live,
+				conditionId: witnessId,
+				phase: "prepared",
+				enteredAtMs: null,
+			});
 			const held = await sql.reserve();
 			await held`begin`;
 			await held`select * from poly_maker_runtime_state where condition_id = ${unknownId} for update`;
@@ -1403,6 +1436,14 @@ async function main() {
 			);
 			const [queue] = await sql`select pending from poly_maker_revocations`;
 			assert.deepEqual(queue.pending, [unknownId]);
+			// The serial snapshot writer is stuck on the other market.
+			// Lose the process before the queued disarm can issue any SQL.
+			const [witness] =
+				await sql`select phase, armed_at_ms from poly_maker_runtime_state where condition_id = ${witnessId}`;
+			assert.equal(witness.phase, "prepared");
+			assert(witness.armed_at_ms);
+			assert(!queue.pending.includes(witnessId));
+			trace("queued_disarm_lost", { conditionId: witnessId });
 			trace("crash_with_blocked_release", {
 				revoked: unknownId,
 				preserved: conditionId,
