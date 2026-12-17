@@ -80,6 +80,7 @@ const BEFORE = "poly.test.before";
 const TIMING = "poly.test.timing";
 const TIMING_OLD = "poly.test.timing-old";
 const OLD_EMPTY = "poly.test.old-empty";
+const MODE_ACTIVITY = "poly.test.mode-activity";
 const REQUOTE = "poly.copy-mirror.target-percentile-scaled";
 
 const OWNER_A = randomUUID();
@@ -90,9 +91,16 @@ const ACCOUNT_A = randomUUID();
 const ACCOUNT_B = randomUUID();
 // Isolate boundary scenarios by account while keeping ledger lineage valid.
 const scenarioAccounts: Record<string, string> = Object.fromEntries(
-	[OLD_ONLY, OLD_EMPTY, AT_START, AT_END, BEFORE, TIMING, TIMING_OLD].map(
-		(scenario) => [scenario, randomUUID()],
-	),
+	[
+		OLD_ONLY,
+		OLD_EMPTY,
+		AT_START,
+		AT_END,
+		BEFORE,
+		TIMING,
+		TIMING_OLD,
+		MODE_ACTIVITY,
+	].map((scenario) => [scenario, randomUUID()]),
 );
 function required<T>(value: T | undefined): T {
 	if (value === undefined) throw new Error("missing scenario fixture");
@@ -716,6 +724,142 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 		expect(orders).toEqual({ placed: 9, taker: 1, unproven: 1 });
 		expect(modes).toEqual(["live"]);
 		expect(result.data.spine).toBe("poly_copy_trade_fills");
+	});
+
+	it("isolates mode and reports scoped distinct activity and frozen lineage", async () => {
+		const seed = getSeedDb();
+		const algorithm = MODE_ACTIVITY;
+		const version = hash(),
+			config = hash(),
+			assignment = `activity-${tag}`;
+		const row = fill({
+			algorithm,
+			market: 4,
+			side: 1,
+			price: "0.4",
+			shares: "2",
+			postOnly: true,
+			observedAgoMs: HOUR,
+		});
+		const shared = {
+			algorithmVersionId: version,
+			configHash: config,
+			assignmentId: assignment,
+			createdAt: new Date(NOW - HOUR),
+			updatedAt: new Date(NOW - HOUR),
+		};
+		const paper = {
+			...row,
+			...shared,
+			mode: "paper" as const,
+			attributes: { ...row.attributes, size_usdc: "5" },
+		};
+		const pending = fill({
+			algorithm,
+			market: 4,
+			side: 2,
+			price: "0.5",
+			shares: null,
+			status: "open",
+			observedAgoMs: HOUR,
+		});
+		const live = fill({
+			algorithm,
+			market: 4,
+			side: 1,
+			price: "0.4",
+			shares: "9",
+			postOnly: true,
+			observedAgoMs: HOUR,
+		});
+		await seed.insert(polyCopyTradeFills).values([
+			paper,
+			{
+				...pending,
+				...shared,
+				mode: "paper",
+				attributes: { ...pending.attributes, size_usdc: "7" },
+			},
+			{
+				...live,
+				...shared,
+				mode: "live",
+				attributes: { ...live.attributes, size_usdc: "9" },
+			},
+		]);
+		try {
+			const paperRead = await read(
+				OWNER_A,
+				q({ algorithm_id: algorithm, mode: "paper" }),
+			);
+			const liveRead = await read(
+				OWNER_A,
+				q({ algorithm_id: algorithm, mode: "live" }),
+			);
+			const oldRead = await read(OWNER_A, q({ algorithm_id: algorithm }));
+			if (
+				paperRead.status !== "ok" ||
+				liveRead.status !== "ok" ||
+				oldRead.status !== "ok"
+			)
+				throw new Error("read failed");
+			expect(paperRead.data.modes).toEqual(["paper"]);
+			expect(paperRead.data.lineage).toEqual({
+				complete: true,
+				assignment_ids: [assignment],
+				algorithm_version_id: version,
+				config_hash: config,
+			});
+			expect(paperRead.data.activity).toMatchObject({
+				complete: true,
+				placed_orders: 2,
+				filled_orders: 1,
+				filled_markets: 1,
+				sizes_complete: true,
+				min_size_usdc: 5,
+				max_size_usdc: 7,
+			});
+			expect(liveRead.data.activity).toMatchObject({
+				placed_orders: 1,
+				filled_orders: 1,
+				min_size_usdc: 9,
+			});
+			const past = await read(
+				OWNER_A,
+				q({
+					algorithm_id: algorithm,
+					mode: "paper",
+					window_end: new Date(NOW - 30 * 60_000).toISOString(),
+				}),
+			);
+			if (past.status !== "ok") throw new Error("past read failed");
+			expect(past.data.activity?.execution_window_complete).toBe(true);
+			expect(past.data.activity?.as_of_complete).toBe(true);
+			expect(oldRead.data.mode).toBeUndefined();
+			expect(oldRead.data.activity).toBeUndefined();
+			await seed
+				.update(polyCopyTradeFills)
+				.set({ shares: null, status: "partial" })
+				.where(eq(polyCopyTradeFills.fillId, pending.fillId));
+			const unknown = await read(
+				OWNER_A,
+				q({ algorithm_id: algorithm, mode: "paper" }),
+			);
+			if (unknown.status !== "ok") throw new Error("read failed");
+			expect(unknown.data.activity?.complete).toBe(false);
+			expect(unknown.data.activity?.open_cost_complete).toBe(false);
+			expect(unknown.data.activity?.execution_window_complete).toBe(false);
+		} finally {
+			await seed
+				.delete(polyCopyTradeFills)
+				.where(
+					inArray(polyCopyTradeFills.fillId, [
+						row.fillId,
+						pending.fillId,
+						live.fillId,
+					]),
+				);
+		}
 	});
 
 	it("an unstamped fill without a recorded fee nulls net P&L; a recorded fee is used", async () => {
