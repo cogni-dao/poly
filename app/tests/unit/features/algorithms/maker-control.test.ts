@@ -3568,6 +3568,63 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 		}
 	});
 
+	it("revokes the adopted market during a control outage while another market still awaits warm enable", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		let fail = false;
+		let resume!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			resume = resolve;
+		});
+		const active = new Set<string>();
+		const disable = vi.fn(async () => {
+			active.clear();
+		});
+		const rt = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "warm",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: async () => {
+					if (fail) throw new Error("offline");
+					return [baseRow()];
+				},
+				setObservation: vi.fn(),
+			},
+			ledger: { listMakerRecoveryPage: async () => [] } as never,
+			executor: async () => ({}) as never,
+		});
+		try {
+			rt.setObserver(async () => ({
+				enable: async () => {
+					active.add("A");
+					await pending;
+				},
+				disable,
+				stop: async () => {},
+			}));
+			await vi.advanceTimersByTimeAsync(2100);
+			expect(active.has("A")).toBe(true);
+			fail = true;
+			await vi.advanceTimersByTimeAsync(28000);
+			expect(active.has("A")).toBe(true);
+			await vi.advanceTimersByTimeAsync(3100);
+			expect(active.size).toBe(0);
+			expect(disable).toHaveBeenCalledWith("cancel_orders", expect.any(Number));
+			resume();
+			await vi.advanceTimersByTimeAsync(100);
+			expect(active.size).toBe(0);
+		} finally {
+			resume();
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
+
 	it("never lets >2.5s discarded reads extend the 30s grace window and tears down at 0ms on disable/revision/policy/leader-loss/missing-row", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(

@@ -3372,9 +3372,22 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		expect(reading.nightLossUsd).toBeCloseTo(1.9, 9);
 		expect(reading.totalLossUsd).toBeCloseTo(11.4, 9);
 		expect(reading.openCostUsd).toBeCloseTo(11.9, 9);
+		expect(reading.costByCondition?.get(M1.toLowerCase())).toBeCloseTo(9.9, 9);
+		expect(reading.costByCondition?.has(M2.toLowerCase())).toBe(false);
 		expect(reading.unmarkedShares).toBe(4);
 	});
 
+	it("adds only a warm market's existing inventory to its share of remaining headroom", () => {
+		const input = {
+			configuredMarketCapUsd: 50,
+			maxOpenCostUsd: 100,
+			openCostUsd: 80,
+			targetLiveSlots: 2,
+		};
+		expect(effectiveSlotMarketCapUsd(input)).toBe(10);
+		expect(effectiveSlotMarketCapUsd({ ...input, heldCostUsd: 40 })).toBe(50);
+		expect(effectiveSlotMarketCapUsd({ ...input, heldCostUsd: 45 })).toBe(50);
+	});
 	it("stops at the first limit reached: budget, then night, then open cost", () => {
 		const limits = {
 			nightLossStopUsd: 30,

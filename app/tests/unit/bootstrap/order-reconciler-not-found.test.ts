@@ -1315,6 +1315,24 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 					expect.objectContaining({ filled_size_usdc: 3.5 }),
 				);
 		}
+		expect(h.deps.ledger.markReconcileAttempted).toHaveBeenCalledWith(
+			rows
+				.slice(0, MAX_NOT_FOUND_RESOLUTIONS_PER_TICK)
+				.map((r) => r.client_order_id),
+		);
+		// Model the next oldest-attempt-first scan. Incomplete early rows
+		// cannot consume all history reads again before the deferred rows.
+		rows.unshift(...rows.splice(MAX_NOT_FOUND_RESOLUTIONS_PER_TICK));
+		availableReads = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
+		h.updateStatus.mockClear();
+		await runReconcileOnce(h.deps);
+		for (const order of rows.slice(0, 2))
+			expect(h.updateStatus).toHaveBeenCalledWith(
+				expect.objectContaining({
+					client_order_id: order.client_order_id,
+					filled_size_usdc: 3.5,
+				}),
+			);
 	});
 
 	it("rejects mismatched pending-error order identity before reading tape", async () => {
@@ -1512,6 +1530,41 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			}
 		},
 	);
+	it("credits authenticated shares below the durable floor without clearing protection", async () => {
+		const marker = {
+			...unknownZeroMarker(),
+			matchedShares: 5,
+			firstPositiveAtMs: 1000,
+			latestMatchedIncreaseAtMs: 1000,
+		};
+		const h = harness([
+			row({
+				status: "canceled",
+				attributes: { ...row().attributes, fill_accounting_pending: marker },
+			}),
+		]);
+		h.deps.getOrderForTenant = vi.fn(async () => ({
+			found: {
+				order_id: "0xorder",
+				client_order_id: "coid-1",
+				status: "filled" as const,
+				total_shares: 2,
+				fill_price: 0.33,
+				filled_size_usdc: 0.66,
+				submitted_at: NOW.toISOString(),
+				attributes: { realizedFillSource: "clob_associated_trades" as const },
+			},
+		}));
+		await runReconcileOnce(h.deps);
+		const write = h.updateStatus.mock.calls.at(-1)?.[0];
+		expect(write).toMatchObject({
+			status: "partial",
+			total_shares: 2,
+			filled_size_usdc: 0.66,
+			fill_accounting_pending: { matchedShares: 5, quantityConflict: true },
+		});
+		expect(write).not.toHaveProperty("fill_accounting_resolution");
+	});
 	it("advances partial receipt protection without asking to resolve the canceled slot", async () => {
 		const marker = {
 			billingAccountId: "acct-1",

@@ -3711,6 +3711,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						limits && latestRiskReading
 							? effectiveSlotMarketCapUsd({
 									configuredMarketCapUsd: assignment.config.marketCapUsd,
+									heldCostUsd:
+										latestRiskReading.costByCondition?.get(
+											row.conditionId.toLowerCase(),
+										) ?? 0,
 									maxOpenCostUsd: limits.maxOpenCostUsd,
 									openCostUsd: latestRiskReading.openCostUsd,
 									targetLiveSlots: maxMarkets,

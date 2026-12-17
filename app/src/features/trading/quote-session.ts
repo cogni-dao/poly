@@ -2150,12 +2150,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			throw new CancelFailedError(target.orderId);
 		}
 		if (!("found" in read)) {
-			// Unknown to the venue at both calls: nothing rests. Schedule trade-history
-			// settlement off the cancel path when live `getOrderFillsFromTrades` is available.
+			// Absence does not supersede a prior resting observation.
 			const recovery = pendingSettlements.get(target.clientOrderId);
-			const marker = recovery?.marker
-				? observePending(target, { venueStatus: "canceled" }, readStartedAtMs)
-				: undefined;
+			const marker = recovery?.marker;
+			if (
+				recovery?.confirmedNotResting === false ||
+				(marker && isPendingResting(marker))
+			) {
+				throw new CancelFailedError(target.orderId);
+			}
+			if (recovery) delete recovery.authoritativeMatchedShares;
 			await timed(span, "ledgerMs", () =>
 				ledger.markCanceled({
 					client_order_id: target.clientOrderId,
@@ -2725,6 +2729,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						pendingSettlements.delete(key);
 					continue;
 				}
+				// A trade can be indexed before the rest of the same order. Keep
+				// the reserve until a terminal quantity or the reconciler proves finality.
+				if (entry.marker?.matchedShares == null) {
+					entry.marker = observePending(entry.target, {
+						matchedShares: trades.filledShares,
+					});
+					entry.knownMatchedPendingFill = true;
+					entry.kind = "fill_accounting_pending";
+					entry.durable = false;
+				}
 				if (
 					entry.marker?.matchedShares != null &&
 					trades.filledShares >
@@ -2759,20 +2773,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}
 				if (pendingSettlements.get(key) !== entry) continue;
 				const expected = entry.marker?.matchedShares;
+				const confirmed = entry.authoritativeMatchedShares;
 				const complete =
-					entry.confirmedNotResting !== false &&
-					(!entry.knownMatchedPendingFill ||
-						(expected !== null &&
-							expected !== undefined &&
-							Math.abs(trades.filledShares - expected) <=
-								quantityTolerance(expected) &&
-							(entry.authoritativeMatchedShares !== undefined
-								? Math.abs(entry.authoritativeMatchedShares - expected) <=
-										quantityTolerance(expected) &&
-									Math.abs(
-										trades.filledShares - entry.authoritativeMatchedShares,
-									) <= quantityTolerance(entry.authoritativeMatchedShares)
-								: !entry.marker?.quantityConflict)));
+					entry.confirmedNotResting === true &&
+					expected != null &&
+					confirmed !== undefined &&
+					Math.abs(trades.filledShares - expected) <=
+						quantityTolerance(expected) &&
+					Math.abs(confirmed - expected) <= quantityTolerance(expected) &&
+					Math.abs(trades.filledShares - confirmed) <=
+						quantityTolerance(confirmed);
 				const status =
 					entry.confirmedNotResting === false
 						? (entry.restingStatus ?? "partial")
@@ -2841,6 +2851,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				});
 				if (skipRetiredUnknownWork(key, entry, trades.filledShares)) continue;
 				if (pendingSettlements.get(key) !== entry) continue;
+				if (entry.marker && !complete) {
+					entry.durableMarker = entry.marker;
+					entry.durable = true;
+				}
 				markFillRecorded(key, complete);
 				if (complete) {
 					pendingSettlements.delete(key);

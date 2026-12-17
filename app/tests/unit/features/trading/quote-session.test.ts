@@ -3438,7 +3438,7 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 				return {
 					orderId,
 					filledShares: nextShares,
-					filledUsdc: nextShares > 0 ? 2.35 : 0,
+					filledUsdc: nextShares * 0.47,
 					fillPrice: nextShares > 0 ? 0.47 : null,
 					tradeIds: nextShares > 0 ? ["t-1"] : [],
 				};
@@ -3461,19 +3461,24 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		expect(tradeQueries[0]?.afterSec).toBe(Math.floor(placedAtMs / 1000) - 300);
 		expect(h.updateStatusCalls).toHaveLength(0);
 
-		// Late-indexed trade arrives on next tick -> promotes to filled on hot pool.
-		nextShares = 5;
-		h.tick(15_000);
-		h.fireTimer();
-		await flush();
-		await h.session.idle();
-		expect(h.updateStatusCalls[0]).toMatchObject({
-			order_id: "ord-1",
-			status: "filled",
-			total_shares: 5,
-			realized_fill_source: "clob_associated_trades",
-			hot: true,
-		});
+		// Two cumulative reads for one order. Neither establishes finality.
+		for (nextShares of [2, 5]) {
+			h.tick(15_000);
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+			const write = h.updateStatusCalls.at(-1);
+			expect(write).toMatchObject({
+				order_id: "ord-1",
+				status: "canceled",
+				total_shares: nextShares,
+				filled_size_usdc: nextShares * 0.47,
+				fill_accounting_pending: { matchedShares: nextShares },
+				realized_fill_source: "clob_associated_trades",
+				hot: true,
+			});
+			expect(write).not.toHaveProperty("fill_accounting_resolution");
+		}
 		await h.session.stop();
 	});
 
@@ -3644,7 +3649,8 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		expect(liveTrades).toHaveBeenCalledTimes(1);
 		expect(hLive.updateStatusCalls[0]).toMatchObject({
 			order_id: "ord-nf-live",
-			status: "filled",
+			status: "canceled",
+			fill_accounting_pending: { matchedShares: 5 },
 		});
 		await hLive.session.stop();
 
@@ -5616,7 +5622,8 @@ describe("matched maker accounting protection", () => {
 		});
 		await h.session.idle();
 		expect(h.intents).toHaveLength(0);
-		expect(h.log.some((line) => line.startsWith("error:"))).toBe(true);
+		expect(invalidate).toBe(true);
+		expect(h.session.ownOrders()).toHaveLength(0);
 		await h.session.stop();
 	});
 });

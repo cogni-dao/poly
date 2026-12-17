@@ -308,6 +308,7 @@ export function startMakerControlRuntime(deps: {
 			revision: number;
 			executionSynced: boolean;
 			handle: MakerObserverHandle;
+			enabling?: { revision: number; interrupted?: Promise<void> };
 		}
 	>();
 	const busy = new Set<string>();
@@ -690,6 +691,7 @@ export function startMakerControlRuntime(deps: {
 				existingObserver !== undefined &&
 				desiredKey !== existingObserver.policyKey;
 			const running = stops.get(account);
+			const enablingObserver = existingObserver?.enabling;
 			const revisionChanged =
 				running !== undefined && row !== undefined && running.revision !== rev;
 			const permitted =
@@ -702,12 +704,11 @@ export function startMakerControlRuntime(deps: {
 			const gracePermitted =
 				!permitted &&
 				active() &&
-				running !== undefined &&
 				Boolean(row?.desiredEnabled) &&
 				rev !== undefined &&
 				row !== undefined &&
 				rev === row.revision &&
-				running.revision === rev &&
+				(running ?? enablingObserver)?.revision === rev &&
 				admitted.get(account) === rev &&
 				!observerPolicyChanged &&
 				lastFreshReadAtMs !== null &&
@@ -735,6 +736,20 @@ export function startMakerControlRuntime(deps: {
 			}
 			const enabled =
 				(permitted || gracePermitted) && admitted.get(account) === rev;
+			// Warm enable may have started market A while still awaiting B.
+			// Revoke its generation immediately, keeping both operations in the drain.
+			if (
+				existingObserver &&
+				enablingObserver &&
+				!enablingObserver.interrupted &&
+				(!enabled || enablingObserver.revision !== rev || observerPolicyChanged)
+			) {
+				enablingObserver.interrupted = existingObserver.handle.disable(
+					"cancel_orders",
+					row?.revision,
+				);
+				trackTransition(enablingObserver.interrupted);
+			}
 			if (
 				(!enabled || revisionChanged || observerPolicyChanged) &&
 				running &&
@@ -964,6 +979,10 @@ export function startMakerControlRuntime(deps: {
 					continue;
 				busy.add(account);
 				const observerAtEnable = existingObserver;
+				const attempt: { revision: number; interrupted?: Promise<void> } = {
+					revision: row.revision,
+				};
+				if (observerAtEnable) observerAtEnable.enabling = attempt;
 				const startExecution = observeBoot
 					? existingObserver
 						? existingObserver.handle
@@ -978,6 +997,7 @@ export function startMakerControlRuntime(deps: {
 						: Promise.resolve(undefined);
 				const enabling = startExecution
 					.then(async (handle) => {
+						if (attempt.interrupted) return;
 						if (!handle) {
 							const failures =
 								backoff?.revision === row.revision ? backoff.failures + 1 : 1;
@@ -1034,7 +1054,10 @@ export function startMakerControlRuntime(deps: {
 							retryAt: performance.now() + delayMs,
 						});
 					})
-					.finally(() => {
+					.finally(async () => {
+						if (attempt.interrupted)
+							await Promise.allSettled([attempt.interrupted]);
+						if (observerAtEnable) delete observerAtEnable.enabling;
 						busy.delete(account);
 						if (!closed && !bootBackoff.has(account)) reconcile();
 					});

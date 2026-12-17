@@ -326,6 +326,39 @@ describe("maker stop delayed fill recovery", () => {
 			}),
 		);
 	});
+	it.each([null, marker])(
+		"retains a partial trade with missing or unsettled cancel and resolves after settlement (marker %j)",
+		async (prior) => {
+			const ack = Date.parse("2026-12-16T00:00:00Z");
+			for (const age of [null, 29999, 30000]) {
+				const h = setup(5, null, prior);
+				const list = h.args.ledger.listMakerRecoveryPage;
+				if (!list) throw new Error("missing page");
+				if (age === null)
+					h.args.ledger.listMakerRecoveryPage = async (input) =>
+						(await list(input)).map((row) => ({
+							...row,
+							attributes: { ...row.attributes, maker_cancel_ack: undefined },
+						}));
+				await recoverMakerOrders({
+					...h.args,
+					clock: () => new Date(ack + (age ?? 60000)),
+				});
+				const write = h.updateStatus.mock.calls.at(-1)?.[0];
+				expect(write).toMatchObject({
+					status: age === 30000 ? "filled" : "partial",
+					total_shares: 5,
+					filled_size_usdc: 3,
+				});
+				if (age !== 30000) {
+					expect(write).toMatchObject({
+						fill_accounting_pending: { matchedShares: 5 },
+					});
+					expect(write).not.toHaveProperty("fill_accounting_resolution");
+				}
+			}
+		},
+	);
 	it("settles a restarted non-conflicting exact matched floor from complete tape", async () => {
 		const h = setup(5, null);
 		expect(await recoverMakerOrders(h.args)).toBe(true);

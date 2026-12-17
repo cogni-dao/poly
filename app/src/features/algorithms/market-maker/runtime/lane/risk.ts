@@ -62,6 +62,8 @@ export interface MarketMakerRiskReading {
 	readonly totalLossUsd: number;
 	/** Cost of fills since the canary start in markets not yet closed, USD. */
 	readonly openCostUsd: number;
+	/** Already held inventory counts toward a warm session's total cap. */
+	readonly costByCondition?: ReadonlyMap<string, number>;
 	/** Shares held with no usable price (marked at 0). */
 	readonly unmarkedShares: number;
 }
@@ -135,20 +137,21 @@ export function measureMarketMakerRisk(input: {
 	);
 	if (!Number.isFinite(unidentifiedUsd) || unidentifiedUsd < 0)
 		throw new Error("invalid_unidentified_reservation");
-	const openCostUsd =
-		unidentifiedUsd +
-		input.total.reduce((sum, row) => {
-			const mark = marks.get(
-				conditionIdOfMarketId(row.market_id).toLowerCase(),
-			);
-			return mark?.closed === true ? sum : sum + row.executed_usdc;
-		}, 0);
+	const costByCondition = new Map<string, number>();
+	let openCostUsd = unidentifiedUsd;
+	for (const row of input.total) {
+		const id = conditionIdOfMarketId(row.market_id).toLowerCase();
+		if (marks.get(id)?.closed === true) continue;
+		openCostUsd += row.executed_usdc;
+		costByCondition.set(id, (costByCondition.get(id) ?? 0) + row.executed_usdc);
+	}
 	return {
 		...(unidentifiedUsd > 0 ? { unidentifiedUsd } : {}),
 		nightStartMs: input.nightStartMs,
 		nightLossUsd,
 		totalLossUsd,
 		openCostUsd,
+		costByCondition,
 		unmarkedShares,
 	};
 }
@@ -182,6 +185,7 @@ export function effectiveSlotMarketCapUsd(input: {
 	readonly maxOpenCostUsd: number;
 	readonly openCostUsd: number;
 	readonly targetLiveSlots: number;
+	readonly heldCostUsd?: number;
 }): number {
 	if (
 		!Number.isFinite(input.configuredMarketCapUsd) ||
@@ -199,7 +203,14 @@ export function effectiveSlotMarketCapUsd(input: {
 		input.maxOpenCostUsd - Math.max(0, input.openCostUsd),
 	);
 	const slots = Math.max(1, Math.floor(input.targetLiveSlots));
-	return Math.min(input.configuredMarketCapUsd, remainingUsd / slots);
+	const held = input.heldCostUsd ?? 0;
+	if (
+		!Number.isFinite(held) ||
+		held < 0 ||
+		held > Math.max(0, input.openCostUsd)
+	)
+		return 0;
+	return Math.min(input.configuredMarketCapUsd, held + remainingUsd / slots);
 }
 
 export interface MarketMakerRiskReaderDeps {

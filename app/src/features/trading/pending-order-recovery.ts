@@ -409,6 +409,14 @@ export async function preparePendingOrderReceipt(deps: {
 					}
 				: {}),
 	};
+	// Even when the venue returns less than our known floor, persist the
+	// verified part of this receipt before rejecting terminal completion.
+	const belowFloor =
+		advanced.matchedShares !== null &&
+		shares + Math.max(1e-6, advanced.matchedShares * 1e-9) <
+			advanced.matchedShares;
+	const creditPositive =
+		shares > 0 && (deps.persistPositiveAccounting || belowFloor);
 	if (
 		advanced.matchedShares !== marker.matchedShares ||
 		advanced.quantityConflict !== marker.quantityConflict ||
@@ -418,19 +426,18 @@ export async function preparePendingOrderReceipt(deps: {
 		await deps.ledger.updateStatus({
 			client_order_id: row.client_order_id,
 			order_id: marker.orderId,
-			status:
-				deps.persistPositiveAccounting && shares > 0
-					? "partial"
-					: isPendingResting(advanced)
-						? advanced.matchedShares !== null
-							? "partial"
-							: "open"
-						: row.status,
+			status: creditPositive
+				? "partial"
+				: isPendingResting(advanced)
+					? advanced.matchedShares !== null
+						? "partial"
+						: "open"
+					: row.status,
 			fill_accounting_pending: advanced,
 		});
 	// Positive execution is independent of resting/completion evidence. A
 	// nonterminal write keeps an existing canceled slot and unresolved floor.
-	if (shares > 0 && deps.persistPositiveAccounting) {
+	if (creditPositive) {
 		const source = receipt.attributes?.realizedFillSource;
 		const realizedSource =
 			row.mode === "live"
@@ -474,12 +481,7 @@ export async function preparePendingOrderReceipt(deps: {
 			...(role ? { venue_fill_role: role } : {}),
 		});
 	}
-	if (
-		shares <= 0 ||
-		(advanced.matchedShares !== null &&
-			shares + Math.max(1e-6, advanced.matchedShares * 1e-9) <
-				advanced.matchedShares)
-	)
+	if (shares <= 0 || belowFloor)
 		throw new Error("fill_accounting_matched_floor_unresolved");
 	return advanced;
 }

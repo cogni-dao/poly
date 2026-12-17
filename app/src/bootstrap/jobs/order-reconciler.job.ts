@@ -362,6 +362,8 @@ export async function runReconcileOnce(
 	const syncedIds: string[] = [];
 
 	const attemptedIds: string[] = [];
+	// Rotate budget-denied rows ahead of served rows on the next ledger scan.
+	const deferred = new Set<string>();
 	let unresolvedIdentityCount = 0;
 	// Accounts whose executor could not be built this tick (no trading wallet).
 	// Keyed by account+mode; one warn per entry after the loop, rows skipped.
@@ -413,7 +415,10 @@ export async function runReconcileOnce(
 			conditionId: rowConditionId(row),
 			tradeReadSlackSec: TRADE_READ_SLACK_SEC,
 			claimTradeRead: () => {
-				if (notFoundBudget <= 0) return false;
+				if (notFoundBudget <= 0) {
+					deferred.add(row.client_order_id);
+					return false;
+				}
 				notFoundBudget--;
 				return true;
 			},
@@ -465,7 +470,10 @@ export async function runReconcileOnce(
 		const finality = await notFoundFinality(conditionId, settledCancelAck);
 		if (finality !== "closed" && finality !== "settled") return finality;
 		// Only a trade-history / paper resolution spends the resolution budget.
-		if (notFoundBudget <= 0) return "budget_exhausted";
+		if (notFoundBudget <= 0) {
+			deferred.add(row.client_order_id);
+			return "budget_exhausted";
+		}
 		notFoundBudget--;
 		if (paper) return resolvePaperNotFound(row, orderId, conditionId);
 		const createdAtMs = row.created_at.getTime();
@@ -1090,7 +1098,9 @@ export async function runReconcileOnce(
 		}
 	} finally {
 		// Fair scheduling is independent of execution state and venue freshness.
-		await deps.ledger.markReconcileAttempted(attemptedIds);
+		await deps.ledger.markReconcileAttempted(
+			attemptedIds.filter((id) => !deferred.has(id)),
+		);
 	}
 
 	for (const acct of unavailableAccounts.values()) {
