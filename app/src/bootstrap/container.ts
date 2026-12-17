@@ -3248,7 +3248,7 @@ function createContainer(): Container {
 						const [
 							{ hashCanonical },
 							{ marketMakerTargetId },
-							{ finalCancellationObservation },
+							{ extractVenueFillRole, finalCancellationObservation },
 						] = await Promise.all([
 							import("@/features/algorithms"),
 							import("@/shared/util/poly-target-id"),
@@ -3321,9 +3321,13 @@ function createContainer(): Container {
 											fillSource === "clob_associated_trades" ||
 											fillSource === "paper_order_receipt"
 												? fillSource
-												: laneVenue === "paper"
+												: laneVenue === "paper" && fillSource === undefined
 													? ("paper_order_receipt" as const)
 													: undefined;
+										const venueFillRole =
+											realizedFillSource === "clob_associated_trades"
+												? extractVenueFillRole(read.found.attributes)
+												: undefined;
 										const finalObs =
 											st === "canceled"
 												? finalCancellationObservation(
@@ -3348,6 +3352,9 @@ function createContainer(): Container {
 												: {}),
 											...(realizedFillSource
 												? { realized_fill_source: realizedFillSource }
+												: {}),
+											...(venueFillRole
+												? { venue_fill_role: venueFillRole }
 												: {}),
 											...(finalObs
 												? { final_order_observation: finalObs }
