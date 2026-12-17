@@ -8,7 +8,12 @@ import {
 	type MakerControlKey,
 } from "./maker-control-store";
 
-export type MakerRuntimePhase = "prepared" | "active" | "spent" | "finished";
+export type MakerRuntimePhase =
+	| "prepared"
+	| "active"
+	| "spent"
+	| "finished"
+	| "disarmed";
 
 export interface MakerRuntimeToken {
 	readonly tokenId: string;

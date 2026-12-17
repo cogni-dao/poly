@@ -6745,5 +6745,82 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 		expect(runtimeRows.get(COND_WARM_PREPARED)?.phase).toBe("spent");
 		expect(runtimeRows.get(COND_WARM_ACTIVE)?.phase).toBe("spent");
 		await haltedLane.stop("cancel_orders");
+
+		// Prepared witness that loses readiness / is discarded before kickoff must disarm in Postgres
+		// so a subsequent mid-game restart never resurrects it with ready=true.
+		const COND_DISARMED =
+			"0xdddd2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718";
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_DISARMED,
+			controlRevision: 10,
+			configHash: "cfg-1",
+			plannerDigest: "dig-1",
+			phase: "prepared",
+			eventId: "evt-disarm",
+			eventSlug: "nba-disarm-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow - 60_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		const disarmedLane = startMarketMakerLane({
+			lane: { ...LANE, lane: "candidate-a:r10", maxMarkets: 4 },
+			now: () => nowMs,
+			stateStore,
+			controlStore: { getObservation: async () => null },
+			controlRevision: 10,
+			configHash: "cfg-1",
+			plannerDigest: "dig-1",
+			listUniverse: async () => ({
+				markets: [],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => ({
+				current: () => ({
+					conditionId: a.conditionId,
+					tokens: [],
+					game: null,
+				}),
+				gameObservation: () => ({
+					observedAtMs: nowMs + 1,
+					market: null,
+				}),
+				subscribe: () => () => {},
+				refresh: async () => {},
+				stop: () => {},
+			}),
+			startJob: () => {
+				throw new Error("should not start disarmed market");
+			},
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((_fn: () => void) =>
+				0 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await disarmedLane.setExecution(true);
+		await disarmedLane.stop("handover");
+		expect(runtimeRows.get(COND_DISARMED)?.phase).toBe("disarmed");
 	});
 });

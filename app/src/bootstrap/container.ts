@@ -3179,7 +3179,13 @@ function createContainer(): Container {
 							await marketSources.close();
 							return;
 						}
-						const laneConfigHash = hashCanonical(entryConfig);
+						const laneConfigHash =
+							quoteJob.computeMarketMakerConfigHash(
+								policy.config,
+								policy.market,
+								policy.maxMarkets,
+								laneVenue,
+							) ?? hashCanonical({ venue: laneVenue, config: entryConfig });
 						const laneHandle = laneModule.startMarketMakerLane({
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
@@ -3224,9 +3230,21 @@ function createContainer(): Container {
 											continue;
 										}
 										const st = read.found.status;
+										if (read.found.order_id !== row.order_id) {
+											throw new Error("warm_orphan_order_identity_mismatch");
+										}
 										if (st === "open" || st === "pending" || st === "partial") {
 											throw new Error("warm_orphan_still_resting");
 										}
+										const fillSource =
+											read.found.attributes?.realizedFillSource;
+										const realizedFillSource =
+											fillSource === "clob_associated_trades" ||
+											fillSource === "paper_order_receipt"
+												? fillSource
+												: laneVenue === "paper"
+													? ("paper_order_receipt" as const)
+													: undefined;
 										const finalObs =
 											st === "canceled"
 												? finalCancellationObservation(
@@ -3248,6 +3266,9 @@ function createContainer(): Container {
 												: {}),
 											...(read.found.fees_usdc !== undefined
 												? { fees_usdc: read.found.fees_usdc }
+												: {}),
+											...(realizedFillSource
+												? { realized_fill_source: realizedFillSource }
 												: {}),
 											...(finalObs
 												? { final_order_observation: finalObs }
@@ -3406,7 +3427,7 @@ function createContainer(): Container {
 							await marketSources.close();
 						};
 						if (!current()) {
-							await stopLane();
+							await stopLane("handover");
 							return;
 						}
 						return {

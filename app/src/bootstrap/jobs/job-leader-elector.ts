@@ -218,7 +218,7 @@ export function startJobLeaderElector(
 						"stopJobs threw during teardown — continuing",
 					);
 				});
-			drainingPromise = Promise.race([
+			const drain = Promise.race([
 				stopWork,
 				new Promise<void>((resolve) => {
 					drainTimer = setTimeout(resolve, drainMs);
@@ -226,7 +226,9 @@ export function startJobLeaderElector(
 				}),
 			]).finally(() => {
 				if (drainTimer !== undefined) clearTimeout(drainTimer);
+				if (drainingPromise === drain) drainingPromise = null;
 			});
+			drainingPromise = drain;
 		}
 		await drainingPromise;
 	};

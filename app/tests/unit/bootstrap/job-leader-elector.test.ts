@@ -491,5 +491,41 @@ describe("job-leader-elector state machine", () => {
 			"stop_end",
 			"dispose",
 		]);
+
+		// Re-acquiring after demote and then stopping must run stopJobs() a second time (drainingPromise cleared).
+		const reElectEvents: string[] = [];
+		const s3a: FakeSession = {
+			...makeSession([true, false]),
+			dispose: async () => {
+				reElectEvents.push("dispose1");
+			},
+		};
+		const s3b: FakeSession = {
+			...makeSession([true]),
+			dispose: async () => {
+				reElectEvents.push("dispose2");
+			},
+		};
+		const { handle: h3 } = start({
+			sessions: [s3a, s3b],
+			startJobs: () => reElectEvents.push("start"),
+			stopJobs: async () => {
+				reElectEvents.push("stop");
+			},
+			logger,
+		});
+		await flushMicrotasks();
+		await advance(HEARTBEAT_MS);
+		await advance(RETRY_MS);
+		expect(h3.isLeader()).toBe(true);
+		await h3.stop();
+		expect(reElectEvents).toEqual([
+			"start",
+			"stop",
+			"dispose1",
+			"start",
+			"stop",
+			"dispose2",
+		]);
 	});
 });

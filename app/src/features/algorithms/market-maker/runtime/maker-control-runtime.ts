@@ -291,7 +291,7 @@ export function startMakerControlRuntime(deps: {
 	const fence = createMakerControlFence();
 	const stops = new Map<
 		string,
-		{ revision: number; stop: () => Promise<void> }
+		{ revision: number; stop: (mode?: QuoteSessionStopMode) => Promise<void> }
 	>();
 	const observers = new Map<
 		string,
@@ -635,9 +635,11 @@ export function startMakerControlRuntime(deps: {
 	};
 	const graceWarnLogged = new Set<string>();
 	let closed = false;
+	let stopMode: QuoteSessionStopMode = "cancel_orders";
 	const active = () => !closed && deps.current();
 
 	const reconcile = () => {
+		if (closed) return;
 		const accounts = new Set<string>([
 			...controlsByAccount.keys(),
 			...stops.keys(),
@@ -710,7 +712,7 @@ export function startMakerControlRuntime(deps: {
 				stops.delete(account);
 				busy.add(account);
 				void running
-					.stop()
+					.stop(closed ? stopMode : "cancel_orders")
 					.catch(() => {
 						deps.emit(
 							{
@@ -739,7 +741,7 @@ export function startMakerControlRuntime(deps: {
 				persistedSlates.delete(account);
 				observerBusy.add(account);
 				void existingObserver.handle
-					.stop()
+					.stop(closed ? stopMode : "cancel_orders")
 					.catch(() => {
 						deps.emit(
 							{
@@ -799,7 +801,9 @@ export function startMakerControlRuntime(deps: {
 								})
 							: null;
 						if (!active() || currentKey !== desiredKey) {
-							await handle.stop().catch(() => {});
+							await handle
+								.stop(closed ? stopMode : "cancel_orders")
+								.catch(() => {});
 						} else {
 							observers.set(account, { policyKey: desiredKey, handle });
 						}
@@ -846,7 +850,10 @@ export function startMakerControlRuntime(deps: {
 					? existingObserver
 						? existingObserver.handle
 								.enable()
-								.then(() => () => existingObserver.handle.disable())
+								.then(
+									() => (mode?: QuoteSessionStopMode) =>
+										existingObserver.handle.disable(mode),
+								)
 						: Promise.resolve(undefined)
 					: boot
 						? boot(row)
@@ -873,7 +880,7 @@ export function startMakerControlRuntime(deps: {
 							!fence.allows(account, row.revision) ||
 							controlsByAccount.get(account)?.revision !== row.revision
 						) {
-							await handle();
+							await handle(closed ? stopMode : "cancel_orders");
 						} else {
 							stops.set(account, { revision: row.revision, stop: handle });
 							acknowledgeEnabled(row);
@@ -1295,6 +1302,7 @@ export function startMakerControlRuntime(deps: {
 			}
 		},
 		async stop(mode: QuoteSessionStopMode = "cancel_orders") {
+			stopMode = mode;
 			closed = true;
 			clearInterval(timer);
 			fence.clear();

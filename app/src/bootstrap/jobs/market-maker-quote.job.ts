@@ -96,7 +96,7 @@ export function computeMarketMakerConfigHash(
 		maxMarkets,
 		venue,
 	);
-	return resolved ? hashCanonical(resolved) : null;
+	return resolved ? hashCanonical({ venue, config: resolved }) : null;
 }
 export interface MakerCancelTelemetrySink {
 	record(record: Record<string, unknown>): void;
