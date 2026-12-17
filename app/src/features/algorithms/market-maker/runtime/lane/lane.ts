@@ -1183,7 +1183,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			riskClear &&
 			latestRiskReading !== null &&
 			age >= 0 &&
-			age < RISK_POLL_EVERY_MS
+			age <= RISK_POLL_EVERY_MS
 		);
 	};
 	let riskStopReason: string | null = null;
@@ -3024,7 +3024,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const allowed = await runRiskCycle();
 			if (allowed && deps.lane.risk) {
 				const age = now() - startedAtMs;
-				if (age < 0 || age >= RISK_POLL_EVERY_MS)
+				if (age < 0 || age > RISK_POLL_EVERY_MS)
 					throw new Error("maker_risk_read_expired");
 				riskReadStartedAtMs = startedAtMs;
 			}
@@ -3612,14 +3612,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						.readConditionTokens(row.conditionId)
 						.catch(() => null);
 					if (!current()) break;
-					const tokensMatch =
-						liveTokens !== null &&
-						liveTokens.length === 2 &&
-						liveTokens[0]?.tokenId === row.tokens[0]?.tokenId &&
-						liveTokens[1]?.tokenId === row.tokens[1]?.tokenId &&
-						liveTokens[0]?.outcome === row.tokens[0]?.outcome &&
-						liveTokens[1]?.outcome === row.tokens[1]?.outcome;
-					if (!tokensMatch) {
+					if (!tokensMatch(liveTokens, row.tokens)) {
 						await cancelWarmActiveOrphan(row, "spent");
 						continue;
 					}
@@ -3630,7 +3623,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						row.requiresLivePeriod,
 					);
 					const facts = deps.createFeed(assignment);
-					await facts.refresh().catch(() => {});
+					const refreshed = await facts.refresh().then(
+						() => true,
+						() => false,
+					);
 					if (!current()) {
 						facts.stop();
 						break;
@@ -3646,7 +3642,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					}
 					const currentFacts = facts.current();
 					const game = currentFacts?.game;
-					const gammaMarket = facts.gameObservation?.()?.market ?? null;
+					// A failed poll deliberately leaves game cached for display. Only
+					// the latest successful observation can verify a restored identity.
+					const observation = facts.gameObservation?.();
+					const gammaMarket = observation?.market;
+					const gammaAge = now() - (observation?.observedAtMs ?? Number.NaN);
+					const verified =
+						refreshed &&
+						gammaMarket &&
+						gammaAge >= 0 &&
+						gammaAge <= Math.min(60_000, facts.gameGapLimitMs ?? 20_000) &&
+						gammaMarket.conditionId === row.conditionId &&
+						!!row.eventId &&
+						gammaMarket.eventId === row.eventId &&
+						gammaMarket.eventSlug === row.eventSlug &&
+						tokensMatch(gammaMarket.tokens, row.tokens) &&
+						tokensMatch(currentFacts?.tokens, row.tokens);
 					const gammaClosed = gammaMarket?.closed === true;
 					const gammaNotAccepting = gammaMarket?.acceptingOrders === false;
 					const notAccepting =
@@ -3656,8 +3667,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						) ??
 							false);
 					if (
+						!verified ||
 						!currentFacts ||
 						currentFacts.conditionId !== row.conditionId ||
+						gammaMarket?.state?.ended === true ||
 						!game ||
 						game.ended === true ||
 						gammaClosed ||
@@ -3666,7 +3679,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						facts.stop();
 						await cancelWarmActiveOrphan(
 							row,
-							game?.ended === true || gammaClosed ? "finished" : "spent",
+							game?.ended === true ||
+								gammaMarket?.state?.ended === true ||
+								gammaClosed
+								? "finished"
+								: "spent",
 						);
 						continue;
 					}

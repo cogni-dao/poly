@@ -7495,7 +7495,8 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 						} as never,
 					}),
 					gameObservation: () => ({
-						observedAtMs: nowMs + 1,
+						observedAtMs:
+							assignment.conditionId === COND_WARM_PREPARED ? nowMs + 1 : nowMs,
 						market: {
 							conditionId: assignment.conditionId,
 							eventId:
@@ -7886,6 +7887,18 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 			readConditionTokens: async () => TOKENS,
 			createFeed: (a) => {
 				if (a.conditionId === COND_RACE_WARM) {
+					const warmMarket = () =>
+						withNormalizedLifecycle(
+							makeRaceMarket(
+								COND_RACE_WARM,
+								"evt-race-warm",
+								"nba-race-warm-2026-12-16",
+								raceNow - 120_000,
+								raceNow + 3_600_000,
+								"1Q",
+							),
+							raceTickClock,
+						);
 					return {
 						current: () => ({
 							conditionId: COND_RACE_WARM,
@@ -7897,21 +7910,11 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 								},
 								metadata: { ...RULES, observedAtMs: raceTickClock },
 							})),
-							game: withNormalizedLifecycle(
-								makeRaceMarket(
-									COND_RACE_WARM,
-									"evt-race-warm",
-									"nba-race-warm-2026-12-16",
-									raceNow - 120_000,
-									raceNow + 3_600_000,
-									"1Q",
-								),
-								raceTickClock,
-							).state,
+							game: warmMarket().state,
 						}),
 						gameObservation: () => ({
 							observedAtMs: raceTickClock,
-							market: null,
+							market: warmMarket(),
 						}),
 						subscribe: () => () => {},
 						refresh: () => warmRefreshGate,

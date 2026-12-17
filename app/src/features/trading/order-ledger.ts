@@ -1335,7 +1335,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			executedUsdc: string;
 		}>;
 		try {
-			rows = await db
+			const query = db
 				.select({
 					clientOrderId: polyCopyTradeFills.clientOrderId,
 					fillId: polyCopyTradeFills.fillId,
@@ -1385,6 +1385,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							: restingOrder,
 					),
 				);
+			// Unacknowledged live submissions can outnumber resting slots.
+			// A partial list must never authorize admission or prove cleanup.
+			const maxOpenRows = 256;
+			rows = await (args.algorithm_id === SELF_MANAGED_QUOTE_ALGORITHM_ID
+				? query.orderBy(polyCopyTradeFills.fillId).limit(maxOpenRows + 1)
+				: query);
+			if (
+				args.algorithm_id === SELF_MANAGED_QUOTE_ALGORITHM_ID &&
+				rows.length > maxOpenRows
+			)
+				throw new Error("open_order_lookup_overflow");
 		} catch (err: unknown) {
 			// Observability sibling to `snapshotStateOnDb` / `hasOpenForMarketImpl`.
 			// Re-throw (don't return `[]`) — the caller would otherwise treat the
