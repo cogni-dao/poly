@@ -95,6 +95,7 @@ export interface MakerRuntimeStateStore {
 	upsertCondition(row: MakerRuntimeConditionStateWrite): Promise<void>;
 	clearActiveForAccount(
 		key: MakerControlKey & { controlRevision?: number },
+		conditionId?: string,
 	): Promise<void>;
 	pruneExpired(now?: Date): Promise<number>;
 }
@@ -410,7 +411,7 @@ export function createMakerRuntimeStateStore(
 			);
 		},
 
-		async clearActiveForAccount(key) {
+		async clearActiveForAccount(key, conditionId) {
 			// Account Off and policy changes are already fenced by the control revision.
 			await writeMakerState(
 				db,
@@ -426,6 +427,7 @@ export function createMakerRuntimeStateStore(
           and environment = ${key.environment}
           and algorithm_id = ${key.algorithmId}
           and control_revision <= ${key.controlRevision ?? 2_147_483_647}
+          ${conditionId === undefined ? sql`` : sql`and condition_id = ${conditionId}`}
           and phase = 'active' and exists(select 1 from owner)`,
 			);
 		},

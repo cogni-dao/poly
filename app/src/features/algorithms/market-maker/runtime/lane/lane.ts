@@ -2803,19 +2803,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		);
 	}
 
-	/**
-	 * Release a held market the ranker dropped (hysteresis): stop its session
-	 * (its cancels) and free the slot. Not finished: it may return later.
-	 */
-	async function release(verdict: {
-		conditionId: string;
-		rank: number | null;
-		strikes: number;
-	}): Promise<void> {
-		const session = sessions.get(verdict.conditionId);
+	/** A terminal decision must survive loss of the process before any
+	 * session teardown or cancellation. Risk and Off have their own barriers. */
+	async function exitMarket(
+		conditionId: string,
+		reason: "finished" | "stopped" | "rank_hysteresis",
+		rank?: { rank: number | null; strikes: number },
+	): Promise<void> {
+		const session = sessions.get(conditionId);
 		if (!session) return;
-		// A rank release is elective. Leave the session owned if its intent
-		// cannot commit. Off and risk cancellation do not wait on this path.
 		if (
 			session.persistMeta &&
 			deps.stateStore?.beginRelease &&
@@ -2823,28 +2819,31 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		) {
 			await deps.stateStore.beginRelease(
 				{ ...controlKey, controlRevision: activeControlRevision },
-				verdict.conditionId,
+				conditionId,
 			);
-			if (!live() || sessions.get(verdict.conditionId) !== session) return;
+			if (!live() || sessions.get(conditionId) !== session) return;
 		}
-		sessions.delete(verdict.conditionId);
-		activeMarketsById.delete(verdict.conditionId);
-		activeStartMsById.delete(verdict.conditionId);
-		rankStrikes.delete(verdict.conditionId);
-		lastFillAtByTokenByCondition.delete(verdict.conditionId);
-		if (session.persistMeta) {
-			const releasedUntilMs = session.persistMeta.spentUntilMs;
-			spent.set(verdict.conditionId, releasedUntilMs);
+		const final = reason === "finished";
+		const until = session.persistMeta?.spentUntilMs ?? now() + LIVE_LOOKBACK_MS;
+		if (final) finished.set(conditionId, until);
+		else if (session.persistMeta || reason === "stopped")
+			spent.set(conditionId, until);
+		sessions.delete(conditionId);
+		activeMarketsById.delete(conditionId);
+		activeStartMsById.delete(conditionId);
+		rankStrikes.delete(conditionId);
+		lastFillAtByTokenByCondition.delete(conditionId);
+		if (session.persistMeta)
 			persistCondition({
 				...session.persistMeta,
-				phase: "spent",
-				spentUntilMs: releasedUntilMs,
+				phase: final ? "finished" : "spent",
+				enteredAtMs: null,
+				spentUntilMs: until,
 				rankStrikes: 0,
 				overChecks: session.overChecks,
 				lastFillAtByToken: null,
-				expiresAt: new Date(releasedUntilMs),
+				expiresAt: new Date(until),
 			});
-		}
 		emitSlateSnapshot(now());
 		const stopping = stopSession(session);
 		const settled = stopping.catch(() => {});
@@ -2855,29 +2854,32 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_release_failed",
-					condition_id: verdict.conditionId,
+					phase: final
+						? "market_finish_failed"
+						: rank
+							? "market_release_failed"
+							: "market_stop_failed",
+					condition_id: conditionId,
 					errorCode: errorName(error),
 				},
-				"market-maker session stop failed at a rank release; the resting sweep cancels its orders after 10 minutes",
+				"market-maker session cleanup failed; resting sweep retains recovery",
 			);
 			return;
 		} finally {
 			finishing.delete(settled);
 		}
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-				phase: "market_released",
-				reason: "rank_hysteresis",
-				condition_id: verdict.conditionId,
-				rank: verdict.rank,
-				strikes: verdict.strikes,
-				active_markets: sessions.size,
-				max_markets: maxMarkets,
-			},
-			"market-maker market released: ranked below the band on consecutive re-ranks",
-		);
+		if (reason !== "stopped")
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: final ? "market_finished" : "market_released",
+					condition_id: conditionId,
+					...(rank ? { reason, rank: rank.rank, strikes: rank.strikes } : {}),
+					active_markets: sessions.size,
+					max_markets: maxMarkets,
+				},
+				"market-maker session closed",
+			);
 	}
 
 	/** A market is over: its game ended or a token stopped accepting orders. */
@@ -2887,66 +2889,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return (
 			current.game?.ended === true ||
 			current.tokens.some((token) => token.metadata?.acceptingOrders === false)
-		);
-	}
-
-	/**
-	 * Stop a finished market's session; its slot frees once the stop settles.
-	 * A rejected stop is logged and never halts the lane: the market stays
-	 * finished and the resting sweep cancels any order it left after 10 minutes.
-	 */
-	async function finish(conditionId: string): Promise<void> {
-		const session = sessions.get(conditionId);
-		if (!session) return;
-		const expiresAtMs =
-			session.persistMeta?.spentUntilMs ?? now() + LIVE_LOOKBACK_MS;
-		finished.set(conditionId, expiresAtMs);
-		sessions.delete(conditionId);
-		activeMarketsById.delete(conditionId);
-		activeStartMsById.delete(conditionId);
-		rankStrikes.delete(conditionId);
-		lastFillAtByTokenByCondition.delete(conditionId);
-		if (session.persistMeta) {
-			persistCondition({
-				...session.persistMeta,
-				phase: "finished",
-				spentUntilMs: expiresAtMs,
-				rankStrikes: 0,
-				overChecks: session.overChecks,
-				lastFillAtByToken: null,
-				expiresAt: new Date(expiresAtMs),
-			});
-		}
-		emitSlateSnapshot(now());
-		// A lane stop during the finish waits for these cancels too.
-		const stopping = stopSession(session);
-		const settled = stopping.catch(() => {});
-		finishing.add(settled);
-		try {
-			await stopping;
-		} catch (error) {
-			log.error(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "market_finish_failed",
-					condition_id: conditionId,
-					errorCode: errorName(error),
-				},
-				"market-maker session stop failed at the final; the resting sweep cancels its orders after 10 minutes",
-			);
-			return;
-		} finally {
-			finishing.delete(settled);
-		}
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-				phase: "market_finished",
-				condition_id: conditionId,
-				active_markets: sessions.size,
-				max_markets: maxMarkets,
-			},
-			"market-maker market finished; selecting the next live market",
 		);
 	}
 
@@ -3912,7 +3854,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			const read = await liveConditionIds();
 			if (!live()) return;
-			await Promise.all(read.release.map((verdict) => release(verdict)));
+			await Promise.all(
+				read.release.map((verdict) =>
+					exitMarket(verdict.conditionId, "rank_hysteresis", verdict),
+				),
+			);
 			await prepare(read.candidates, read.complete);
 		} catch (error) {
 			scanEpoch++;
@@ -3949,47 +3895,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
 				if (session.job.state() === "stopped") {
-					const cleanup = stopSession(session);
-					const settled = cleanup.catch(() => {});
-					finishing.add(settled);
-					try {
-						await cleanup;
-					} catch (error) {
-						log.error(
-							{
-								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-								phase: "market_stop_failed",
-								condition_id: conditionId,
-								errorCode: errorName(error),
-							},
-							"market-maker stopped session cleanup failed",
-						);
-					} finally {
-						finishing.delete(settled);
-						if (sessions.get(conditionId) === session) {
-							const spentUntilMs =
-								session.persistMeta?.spentUntilMs ?? now() + LIVE_LOOKBACK_MS;
-							spent.set(conditionId, spentUntilMs);
-							if (session.persistMeta) {
-								persistCondition({
-									...session.persistMeta,
-									phase: "spent",
-									enteredAtMs: null,
-									spentUntilMs,
-									rankStrikes: rankStrikes.get(conditionId) ?? 0,
-									overChecks: session.overChecks,
-									lastFillAtByToken: null,
-									expiresAt: new Date(spentUntilMs),
-								});
-							}
-							sessions.delete(conditionId);
-							activeMarketsById.delete(conditionId);
-							activeStartMsById.delete(conditionId);
-							rankStrikes.delete(conditionId);
-							lastFillAtByTokenByCondition.delete(conditionId);
-							emitSlateSnapshot(now());
-						}
-					}
+					await exitMarket(conditionId, "stopped");
 					continue;
 				}
 				const prevOver = session.overChecks;
@@ -4009,7 +3915,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				if (session.overChecks >= 2) over.push(conditionId);
 			}
-			await Promise.all(over.map((conditionId) => finish(conditionId)));
+			await Promise.all(
+				over.map((conditionId) => exitMarket(conditionId, "finished")),
+			);
 			riskClear = await riskAllowsAdmission();
 			if (!live()) return;
 			if (deps.lane.risk) {

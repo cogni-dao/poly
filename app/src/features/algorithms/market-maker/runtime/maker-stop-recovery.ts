@@ -126,6 +126,7 @@ export async function recoverMakerOrders(deps: {
 	mode: LedgerMode;
 	excludeConditionIds?: ReadonlySet<string>;
 	onlyMarket?: { conditionId: string; tokens: readonly { tokenId: string }[] };
+	beforeCancel?: (conditionId: string) => Promise<void>;
 	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
 	read: (orderId: string) => Promise<GetOrderResult>;
 	listOpenOrders?: () => Promise<Array<{ orderId: string }>>;
@@ -620,6 +621,8 @@ export async function recoverMakerOrders(deps: {
 							savedAckStartedAtMs > (marker?.restingObservedAtMs ?? 0);
 						let cancelAckObservedAtMs = savedAckMs;
 						if (!cancelProven) {
+							if (conditionId && deps.beforeCancel)
+								await deps.beforeCancel(conditionId);
 							const cancelStartedAtMs = clock().getTime();
 							const outcome = await deps.cancel(row.order_id).catch(() => {
 								deps.report({ phase: "cancel_failed", order_id: row.order_id });

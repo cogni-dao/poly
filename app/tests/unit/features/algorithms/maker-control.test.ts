@@ -2860,6 +2860,81 @@ describe("maker observation availability", () => {
 });
 
 describe("orphan 27a13983 recovery and boot failure handling", () => {
+	it.each(["orphan", "controlled"])(
+		"drains %s recovery and refuses cancellation when executor creation crosses handover",
+		async (kind) => {
+			vi.useFakeTimers();
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			let ready!: () => void;
+			const construction = new Promise<void>((resolve) => {
+				ready = resolve;
+			});
+			const cancel = vi.fn();
+			const read = vi.fn();
+			const executor = vi.fn(async () => {
+				await construction;
+				return {
+					cancelOrderWithOutcome: cancel,
+					getOrder: read,
+					placeIntent: vi.fn(),
+				} as never;
+			});
+			const runtime = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 1,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: async () =>
+						kind === "orphan"
+							? []
+							: [
+									{
+										billingAccountId: "acct",
+										environment: "production",
+										algorithmId: "poly.market-maker.two-sided",
+										desiredEnabled: false,
+										revision: 2,
+										config: VALID_POLICY,
+										riskStart: new Date(0),
+										updatedAt: new Date(),
+									},
+								],
+					setObservation: vi.fn(),
+				},
+				ledger: {
+					listUnresolvedMakerAccounts: async () => [
+						{ billingAccountId: "acct", mode: "live" },
+					],
+					listMakerRecoveryPage: async () => [
+						{ client_order_id: "client", order_id: "venue" },
+					],
+				} as never,
+				executor,
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(50);
+				expect(executor).toHaveBeenCalledOnce();
+				let drained = false;
+				const stop = runtime.stop("handover").then(() => {
+					drained = true;
+				});
+				await vi.advanceTimersByTimeAsync(50);
+				expect(drained).toBe(false);
+				ready();
+				await stop;
+				expect(cancel).not.toHaveBeenCalled();
+				expect(read).not.toHaveBeenCalled();
+			} finally {
+				ready();
+				await runtime.stop("handover");
+				vi.useRealTimers();
+			}
+		},
+	);
 	it("sweeps unresolved orphan maker rows with no control row and skips executor when empty", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(

@@ -2127,6 +2127,60 @@ describe("market-maker slate (task.1791071066)", () => {
 				await restart.lane.stop("handover");
 			});
 
+			it("commits a finish intent before cancel despite an unrelated blocked snapshot", async () => {
+				const durable = warmState("empty");
+				let unblock!: () => void;
+				const stuck = new Promise<void>((resolve) => {
+					unblock = resolve;
+				});
+				let commit!: () => void;
+				const pending = new Promise<void>((resolve) => {
+					commit = resolve;
+				});
+				const events: string[] = [];
+				const h = slateLane({
+					live: games.slice(0, 2),
+					maxMarkets: 2,
+					controlRevision: 27,
+					stateStore: {
+						...durable.store,
+						upsertCondition: async (row) => {
+							if (row.conditionId === ids[0] && row.overChecks === 1) {
+								events.push("blocked");
+								await stuck;
+							}
+							await durable.store.upsertCondition(row);
+						},
+						beginRelease: async (_, id) => {
+							if (id === ids[1]) {
+								events.push("revoking");
+								await pending;
+								events.push("revoked");
+							}
+						},
+					},
+					onStop: async (id) => {
+						if (id === ids[1]) events.push("cancel");
+					},
+				});
+				try {
+					await h.begin();
+					h.ended.add(ids[0] as string);
+					h.ended.add(ids[1] as string);
+					await h.run();
+					h.ended.delete(ids[0] as string);
+					await h.run();
+					expect(events).toEqual(["blocked", "revoking"]);
+					expect(h.stopped).toEqual([]);
+					commit();
+					await drainLaneMicrotasks();
+					expect(events).toEqual(["blocked", "revoking", "revoked", "cancel"]);
+				} finally {
+					commit();
+					unblock();
+					await h.lane.stop("handover");
+				}
+			});
 			it("revokes the next witness while a different disarm snapshot is blocked", async () => {
 				const durable = warmState("empty");
 				const prepared = new Set<string>();

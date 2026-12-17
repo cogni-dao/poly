@@ -36,7 +36,6 @@ import {
 	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
-import { polyAccountMakerRiskExposureOperation } from "./poly.account.maker-risk-exposure.v1.contract";
 import {
 	PolyAccountMarketDeltasOwnerQuerySchema,
 	polyAccountMarketDeltasOperation,
@@ -490,16 +489,6 @@ export const polyAccountReadAlgorithmNetPnlOperation =
 		accountFrom: "input",
 	});
 
-export const polyAccountReadMakerRiskExposureOperation =
-	defineAccountReadOperation({
-		...polyAccountMakerRiskExposureOperation,
-		requiredScope: ACCOUNT_READ_SCOPE,
-		method: "GET",
-		path: "/api/v1/poly/account/maker-risk-exposure",
-		readOnly: true,
-		accountFrom: "input",
-	});
-
 /**
  * The account-read catalog. Discovery, handler binding, and terminal-event
  * maps all derive from this one array, so adding a capability without wiring
@@ -518,7 +507,6 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadAlgorithmsOperation,
 	polyAccountReadAlgorithmNetPnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
-	polyAccountReadMakerRiskExposureOperation,
 ] as const;
 
 export type PolyAccountReadOperation =

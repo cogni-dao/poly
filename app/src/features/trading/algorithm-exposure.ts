@@ -3,11 +3,11 @@
 
 /**
  * Module: `@features/trading/algorithm-exposure`
- * Purpose: Share ledger exposure aggregation with the authorized condition read.
+ * Purpose: Aggregate executed exposure and unresolved reservations for maker risk.
  * Scope: Queries on the supplied database handle; caller owns authorization and transaction.
- * Invariants: Account and algorithm filters apply to every query; condition reads retain original groups.
+ * Invariants: Account and algorithm filters apply to every query.
  * Side-effects: Postgres reads.
- * Links: https://poly.cognidao.org/knowledge/capability-plane-contract
+ * Links: https://poly.cognidao.org/knowledge/poly-order-lifecycle
  */
 import type { Database } from "@cogni/db-client";
 import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
@@ -21,10 +21,7 @@ import {
 	FILL_ACCOUNTING_QUANTITY_TOLERANCE,
 	parseFillAccountingPending,
 } from "./fill-accounting-pending";
-import {
-	type AlgorithmExposureRow,
-	SELF_MANAGED_QUOTE_ALGORITHM_ID,
-} from "./order-ledger.types";
+import type { AlgorithmExposureRow } from "./order-ledger.types";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -72,12 +69,11 @@ function pendingReservation(
 	return Math.max(0, m.matchedShares - row.shares) * m.limitPrice;
 }
 
-/** Existing tenant and maker readers share this aggregation with the scoped read. */
+/** Tenant and maker risk reads share the same execution accounting. */
 export async function algorithmExposureSinceImpl(
 	db: Pick<Transaction, "select">,
 	billingAccountId: string,
 	args: { algorithm_id: string; since: Date; reserveUnidentified?: boolean },
-	conditionId?: string,
 ): Promise<AlgorithmExposureRow[]> {
 	const inWindow = gte(polyCopyTradeFills.createdAt, args.since);
 	const windowFilter = args.reserveUnidentified
@@ -93,16 +89,6 @@ export async function algorithmExposureSinceImpl(
 	const tokenId = sql<
 		string | null
 	>`${polyCopyTradeFills.attributes}->>'token_id'`;
-	const prefix = "prediction-market:polymarket:";
-	const conditionPredicate =
-		conditionId === undefined
-			? undefined
-			: sql`
-		lower(CASE WHEN left(${polyCopyTradeFills.marketId}, ${prefix.length}) = ${prefix}
-			THEN substring(${polyCopyTradeFills.marketId} from ${prefix.length + 1}::int)
-			ELSE ${polyCopyTradeFills.marketId} END) = lower(${conditionId})`;
-	// Keep the signed, fill-only condition read unchanged. Only the maker
-	// risk reader includes pending evidence in the same statement snapshot.
 	// Split only pending rows by the remaining two primary key columns.
 	// Each such group has one receipt. Bound the evidence bytes and group
 	// count before returning it to the process, including for all-time reads.
@@ -132,7 +118,6 @@ export async function algorithmExposureSinceImpl(
 				args.reserveUnidentified
 					? sql`(${inWindow} or ${unidentifiedLiveOrder} or ${pendingFillAccounting})`
 					: gte(polyCopyTradeFills.createdAt, args.since),
-				conditionPredicate,
 			),
 		)
 		.groupBy(
@@ -159,9 +144,7 @@ export async function algorithmExposureSinceImpl(
 		pending?: PendingEvidence | null;
 	}> = await (args.reserveUnidentified
 		? query.limit(maxRiskGroups + 1)
-		: conditionId === undefined
-			? query
-			: query.orderBy(polyCopyTradeFills.marketId, tokenId).limit(17));
+		: query);
 	if (args.reserveUnidentified && rows.length > maxRiskGroups)
 		throw new Error("maker_exposure_group_overflow");
 	const groups = new Map<string, AlgorithmExposureRow>();
@@ -192,20 +175,4 @@ export async function algorithmExposureSinceImpl(
 		groups.set(key, group);
 	}
 	return [...groups.values()];
-}
-
-/** Read at most 17 groups so the authorized caller can refuse overflow. */
-export function readMakerConditionExposure(
-	tx: Transaction,
-	args: { billingAccountId: string; conditionId: string; since: Date },
-): Promise<AlgorithmExposureRow[]> {
-	return algorithmExposureSinceImpl(
-		tx,
-		args.billingAccountId,
-		{
-			algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-			since: args.since,
-		},
-		args.conditionId,
-	);
 }

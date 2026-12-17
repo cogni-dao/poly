@@ -129,11 +129,6 @@ export function accountReadGetHandler<TOperation extends AccountReadOperation>(
           { error: "not_found" },
           { status: ACCOUNT_READ_HTTP_STATUS.denied }
         );
-      case "unavailable":
-        return NextResponse.json(
-          { error: "unavailable" },
-          { status: ACCOUNT_READ_HTTP_STATUS.unavailable }
-        );
       default:
         return NextResponse.json(
           { error: "Internal server error" },

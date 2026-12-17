@@ -315,9 +315,9 @@ export function startMakerControlRuntime(deps: {
 	const observerBusy = new Set<string>();
 	// A lane can be booting, disabling or already removed for a policy
 	// change when shutdown starts. Include these operations in the drain.
-	const transitions = new Set<Promise<void>>();
+	const transitions = new Set<Promise<unknown>>();
 	let transitionFailed = false;
-	function trackTransition(operation: Promise<void>) {
+	function trackTransition(operation: Promise<unknown>) {
 		transitions.add(operation);
 		void operation.then(
 			() => transitions.delete(operation),
@@ -492,9 +492,28 @@ export function startMakerControlRuntime(deps: {
 				...(opts.excludeConditionIds
 					? { excludeConditionIds: opts.excludeConditionIds }
 					: {}),
+				// Even if a venue request outlasts the shutdown deadline, its
+				// condition must not be eligible for active adoption. An orphan
+				// has no owning control, and Off already fences its revision.
+				beforeCancel: async (conditionId) => {
+					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
+					const row = controlsByAccount.get(opts.account);
+					if (row?.desiredEnabled && deps.stateStore) {
+						await deps.stateStore.clearActiveForAccount(
+							{
+								billingAccountId: opts.account,
+								environment: deps.environment,
+								algorithmId: row.algorithmId,
+								controlRevision: row.revision,
+							},
+							conditionId,
+						);
+					}
+				},
 				cancel: async (id) => {
 					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
 					const executor = await getExecutor();
+					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
 					const result = await executor.cancelOrderWithOutcome(id);
 					deps.emit(
 						{
@@ -512,6 +531,7 @@ export function startMakerControlRuntime(deps: {
 				read: async (id) => {
 					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
 					const executor = await getExecutor();
+					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
 					return executor.getOrder(id);
 				},
 				...(mode === "live"
@@ -521,6 +541,8 @@ export function startMakerControlRuntime(deps: {
 									throw new Error("maker_stop_superseded");
 								}
 								const executor = await getExecutor();
+								if (!opts.stillCurrent())
+									throw new Error("maker_stop_superseded");
 								if (!executor.listOpenOrders) {
 									throw new Error("open_orders_unavailable");
 								}
@@ -531,6 +553,8 @@ export function startMakerControlRuntime(deps: {
 									throw new Error("maker_stop_superseded");
 								}
 								const executor = await getExecutor();
+								if (!opts.stillCurrent())
+									throw new Error("maker_stop_superseded");
 								if (!executor.getOrderFillsFromTrades) {
 									throw new Error("order_trades_unavailable");
 								}
@@ -1090,7 +1114,7 @@ export function startMakerControlRuntime(deps: {
 						LedgerMode,
 						{ after?: string; complete: boolean }
 					>();
-					void recoverAccountModes({
+					const recovery = recoverAccountModes({
 						account: item.billingAccountId,
 						modes: [item.mode],
 						scanMap,
@@ -1110,6 +1134,7 @@ export function startMakerControlRuntime(deps: {
 							);
 						})
 						.finally(() => orphanRecovering.delete(key));
+					trackTransition(recovery);
 				}
 			})
 			.catch(() => {})
@@ -1230,7 +1255,7 @@ export function startMakerControlRuntime(deps: {
 					}
 					recovering.set(account, row.revision);
 					const snapshot = state;
-					void (async () => {
+					const recovery = (async () => {
 						const stillCurrent = () =>
 							active() &&
 							(row.desiredEnabled && !row.handoverUnconfirmed
@@ -1426,6 +1451,7 @@ export function startMakerControlRuntime(deps: {
 							);
 						})
 						.finally(() => recovering.delete(account));
+					trackTransition(recovery);
 				}
 			})
 			.catch((error: unknown) => {

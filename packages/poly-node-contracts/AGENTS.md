@@ -39,7 +39,6 @@ Poly-node-scoped Zod route contracts. Carved out of shared `@cogni/node-contract
 
 The `poly.*.v1.contract.ts` files re-exported via `src/index.ts`:
 
-- `poly.account.maker-risk-exposure.v1.contract` — bounded maker risk ledger groups for one condition in both configured risk windows.
 - `poly.account-write.v1.contract` — the account-WRITE catalog (`POLY_ACCOUNT_WRITE_OPERATIONS`), the write descriptor type and `POLY_ACCOUNT_WRITE_SCOPE` (`poly.account:write`), story.5037.
 - `poly.account.copy-setup-apply.v1.contract` — `POST /api/v1/poly/account/copy-setup`; create, tune or disable one copy target; an agent with `poly.account:write` can do what the owner can.
 - `poly.copy-trade.orders.v1.contract`
