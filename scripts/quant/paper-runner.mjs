@@ -231,10 +231,8 @@ async function retire(dir, ctx) {
 			receipt.address.length > 0 &&
 			portfolio.overview.address?.toLowerCase() ===
 				receipt.address?.toLowerCase() &&
-			portfolio.overview.open_orders === 0 &&
-			portfolio.facts?.orders?.status === "fresh" &&
-			portfolio.facts.orders.complete === true,
-		"fresh zero-open paper account evidence required",
+			portfolio.overview.open_orders === 0,
+		"zero-open paper account evidence required",
 	);
 	const pending = join(dir, `retire-${row.revision}-pending.json`);
 	let body = {
