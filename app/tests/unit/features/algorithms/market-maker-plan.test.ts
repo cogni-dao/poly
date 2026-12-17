@@ -1609,7 +1609,9 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		const spikeA = token(A, "Lakers", 0.56, 0.58); // mid 0.57
 		const tokenB = token(B, "Celtics", 0.49, 0.51);
 
-		// 3 frames: [0.49, 0.49, 0.57 (current spike)] -> median stays 0.49; h=2c -> [0.47, 0.49].
+		// A spikes up one frame (0.49 -> 0.57) while complement B stays [0.49, 0.51]:
+		// diagnostics.fairA stays anchored at 0.49 (no upward chase on A), while asymmetric
+		// effectiveFairB = min(0.51, 1 - 0.57) = 0.43 protects B immediately ([0.47, 0.41]).
 		const rejectedSpike = plan(
 			input({
 				tokens: [
@@ -1631,11 +1633,13 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		expect(rejectedSpike.diagnostics.bidA).toBe(0.47);
 		expect(prices(rejectedSpike)).toEqual([
 			[A, 0.47],
-			[B, 0.49],
+			[B, 0.41],
 		]);
 
-		// When complementary B simultaneously drops to [0.42, 0.44], smoothed fair keeps bidB=0.49 >= askB=0.44 -> refuses would_cross.
-		const crossedSpike = plan(
+		// When complementary B simultaneously drops to [0.42, 0.44], asymmetric effectiveFairB
+		// drops immediately to 0.43 -> bidB = 0.41 (< ask 0.44), avoiding would_cross and
+		// defending B without chasing A upward!
+		const asymmetricDropStep = plan(
 			input({
 				tokens: [
 					{
@@ -1651,8 +1655,36 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			}),
 			V1,
 		);
-		expect(crossedSpike.reason).toBe("would_cross");
-		expect(crossedSpike.intents).toEqual([]);
+		expect(asymmetricDropStep.reason).toBe("quoted");
+		expect(asymmetricDropStep.diagnostics.fairA).toBe(0.49);
+		expect(prices(asymmetricDropStep)).toEqual([
+			[A, 0.47],
+			[B, 0.41],
+		]);
+
+		// SAME_RULE_NO_CHURN under asymmetric drop/spike: placed bids are never flagged stale.
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: [
+						{
+							...spikeA,
+							bookHistory: [
+								{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 4_000 },
+								{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 2_000 },
+								{ bestBid: 0.56, bestAsk: 0.58, observedAtMs: NOW - 200 },
+							],
+						},
+						token(B, "Celtics", 0.42, 0.44),
+					],
+					ownOrders: asymmetricDropStep.quotes.map((q, i) =>
+						order(`asym-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				V1,
+			),
+		).toEqual([]);
 
 		// Shift holds (>= 2 shifted frames inside 5 s while old 0.49 frames expired): moves fair to 0.57.
 		const heldShift = plan(
@@ -1962,8 +1994,30 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			[B, 0.58],
 		]);
 
-		// When smoothed fair lags a fast-dropping ask (bid >= top.ask), refuse would_cross (never clamp to ask-1).
-		const smoothedCross = plan(
+		// When smoothed fair lags a fast-dropping ask on an explicit cross (bid >= top.ask),
+		// refuse would_cross (never clamp to ask-1). Here A leads at 0.49/0.50 (effectiveFairB = 0.505,
+		// bidB = 0.49), while B asks 0.49 -> would_cross.
+		const divergentCross = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.5),
+					token(B, "Celtics", 0.41, 0.49),
+				],
+				ownOrders: [order("o-a", A, 0.47), order("o-b", B, 0.48)],
+			}),
+			{ ...V1, cancelP95Ms: 1_500 },
+		);
+		expect(divergentCross).toMatchObject({
+			status: "ready",
+			reason: "would_cross",
+			detail: "bid_at_or_above_ask",
+			intents: [],
+		});
+		expect(divergentCross.cancels).toHaveLength(2);
+
+		// When a slow smoothed fair sees A crash to [0.43, 0.45] while history stayed at [0.40, 0.42],
+		// asymmetric effectiveFairB = min(0.59, 0.56) = 0.56 drops bidB cleanly to 0.55 (< ask 0.57) instead of crossing.
+		const asymDownCross = plan(
 			input({
 				tokens: [
 					{
@@ -1980,16 +2034,14 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			}),
 			{ ...V1, cancelP95Ms: 1_500 },
 		);
-		expect(smoothedCross).toMatchObject({
-			status: "ready",
-			reason: "would_cross",
-			detail: "bid_at_or_above_ask",
-			intents: [],
-		});
-		expect(smoothedCross.cancels).toHaveLength(2);
+		expect(asymDownCross.reason).toBe("quoted");
+		expect(prices(asymDownCross)).toEqual([
+			[A, 0.4],
+			[B, 0.55],
+		]);
 
-		// Also refuse would_cross (never 0 / pair_too_dear) when top.ask === 0.02 and smoothed fair keeps bid >= 0.02.
-		const tinyAskCross = plan(
+		// When top.ask === 0.02 and asymmetric effectiveFairA drops to 0.015, h=1c yields bidA = 0 -> pair_too_dear (safe cancel).
+		const tinyAskPairDear = plan(
 			input({
 				tokens: [
 					{
@@ -2003,12 +2055,12 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 					token(B, "Celtics", 0.94, 0.96),
 				],
 			}),
-			{ ...V1, cancelP95Ms: 1_500 }, // fairA=0.05, h=1c -> bidA=0.04 >= askA=0.02 -> would_cross
+			{ ...V1, cancelP95Ms: 1_500 },
 		);
-		expect(tinyAskCross).toMatchObject({
+		expect(tinyAskPairDear).toMatchObject({
 			status: "no_action",
-			reason: "would_cross",
-			detail: "bid_at_or_above_ask",
+			reason: "pair_too_dear",
+			detail: "pair_sum",
 			intents: [],
 		});
 	});
@@ -2237,7 +2289,7 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			{ orderId: "o-a-near", tokenId: A, level: 0, reason: "stale_bid" },
 		]);
 
-		// Every bid placed by v1 planner satisfies smoothedFair - bid >= tickSize (never flagged stale on placement).
+		// Every bid placed by v1 planner satisfies effectiveFair - bid >= tickSize (never flagged stale on placement).
 		const freshV1 = plan(input(), V1);
 		expect(
 			staleOwnedBids(
@@ -2249,6 +2301,113 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 					),
 				},
 				V1,
+			),
+		).toEqual([]);
+
+		// Asymmetric instant-book drop cancels while 5s median lags (and complement_b drops cancel too):
+		// A was placed @ 0.49 when smoothedFair = 0.50 (h=1c, requoteTicks=2). A drops 1 tick to 0.48/0.50
+		// (latestMid = 0.49) while smoothedFair stays pinned at 0.50 -> effectiveFair = 0.49 ->
+		// 0.49 - 0.49 = 0 < 0.01 -> must break quote-hold immediately and fire stale_bid!
+		const asymDropTokens = [
+			{
+				...token(A, "Lakers", 0.48, 0.5),
+				bookHistory: [
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 4_000 },
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 2_000 },
+					{ bestBid: 0.48, bestAsk: 0.5, observedAtMs: NOW - 100 },
+				],
+			},
+			token(B, "Celtics", 0.5, 0.52),
+		];
+		const asymDropPlan = plan(
+			input({
+				tokens: asymDropTokens,
+				ownOrders: [placedOrder("o-a-lag", A, 0.49, 0.5, NOW - 2_000)],
+			}),
+			{ ...V1, cancelP95Ms: 1_500 },
+		);
+		expect(asymDropPlan.cancels).toContainEqual({
+			orderId: "o-a-lag",
+			tokenId: A,
+			level: 0,
+			reason: "replaced",
+		});
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: asymDropTokens,
+					ownOrders: [placedOrder("o-a-lag", A, 0.49, 0.5, NOW - 2_000)],
+				},
+				{ ...V1, cancelP95Ms: 1_500 },
+			),
+		).toEqual([
+			{ orderId: "o-a-lag", tokenId: A, level: 0, reason: "stale_bid" },
+		]);
+
+		// Upward 1-frame spike holds rising leg A pinned to smoothed fair, while cancelling exposed leg B!
+		const asymUpTokens = [
+			{
+				...token(A, "Lakers", 0.51, 0.53), // latestMid 0.52, smoothed still 0.50
+				bookHistory: [
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 4_000 },
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 2_000 },
+					{ bestBid: 0.51, bestAsk: 0.53, observedAtMs: NOW - 100 },
+				],
+			},
+			token(B, "Celtics", 0.47, 0.49),
+		];
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: asymUpTokens,
+					ownOrders: [
+						placedOrder("o-a-up", A, 0.49, 0.5, NOW - 2_000),
+						placedOrder("o-b-drop", B, 0.48, 0.5, NOW - 2_000),
+					],
+				},
+				{ ...V1, cancelP95Ms: 1_500 },
+			),
+		).toEqual([
+			{ orderId: "o-b-drop", tokenId: B, level: 0, reason: "stale_bid" },
+		]);
+
+		// Complement B path drops cancel immediately under staleOwnedBids and align with SAME_RULE_NO_CHURN:
+		const compDropTokens = [
+			token(A, "Lakers", 0.35, 0.55), // A wide -> uses complement_b
+			{
+				...token(B, "Celtics", 0.47, 0.49), // midB 0.48 -> fairA 0.52, smoothedB 0.50
+				bookHistory: [
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 4_000 },
+					{ bestBid: 0.49, bestAsk: 0.51, observedAtMs: NOW - 2_000 },
+					{ bestBid: 0.47, bestAsk: 0.49, observedAtMs: NOW - 100 },
+				],
+			},
+		];
+		const compPlan = plan(
+			input({
+				tokens: compDropTokens,
+				ownOrders: [placedOrder("o-b-comp", B, 0.48, 0.5, NOW - 2_000)],
+			}),
+			{ ...V1, cancelP95Ms: 1_500 },
+		);
+		expect(compPlan.cancels).toContainEqual({
+			orderId: "o-b-comp",
+			tokenId: B,
+			level: 0,
+			reason: "replaced",
+		});
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: compDropTokens,
+					ownOrders: compPlan.quotes.map((q, i) =>
+						order(`comp-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				{ ...V1, cancelP95Ms: 1_500 },
 			),
 		).toEqual([]);
 

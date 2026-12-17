@@ -23,6 +23,7 @@ import {
 	MARKET_RANKER_CONFIG,
 	type MarketRankInput,
 	rankMarkets,
+	scoreMarket,
 } from "@/features/algorithms/market-maker";
 import {
 	buildMarketMakerUniverse,
@@ -210,15 +211,17 @@ describe("rankMarkets", () => {
 		held: [],
 	};
 
-	it("ranks a 30-market fixture under v1 gates: soccer moneyline, soccer spread, NBA moneyline (excluding nba:totals and <$10k NHL)", () => {
+	it("ranks a 30-market fixture under v1 gates: soccer moneyline, soccer spread, >=$5k NHL, NBA moneyline (excluding nba:totals)", () => {
 		const result = rankMarkets(request);
 		expect(result.version).toBe("market-ranker/v1");
 		expect(result.live).toEqual([6, 5, 4, 3, 2, 1, 10, 9].map(cid));
-		expect(result.paper).toEqual([8, 7, 22, 21, 20].map(cid));
+		expect(result.paper).toEqual([8, 7, 24, 23, 22].map(cid));
 		const order = result.ranked.map((m) => `${m.sport}:${m.marketType}`);
 		expect(order).not.toContain("nba:totals");
-		expect(order).not.toContain("nhl:moneyline");
-		expect(order.lastIndexOf("soccer:spreads")).toBeLessThan(
+		expect(order.indexOf("nhl:moneyline")).toBeGreaterThan(
+			order.lastIndexOf("soccer:spreads"),
+		);
+		expect(order.lastIndexOf("nhl:moneyline")).toBeLessThan(
 			order.indexOf("nba:moneyline"),
 		);
 		expect(result.ranked[0]).toMatchObject({
@@ -242,25 +245,33 @@ describe("rankMarkets", () => {
 	});
 
 	it("keeps a held market (even one below v1 admission gates) inside X+5, strikes it below, and releases it on the third consecutive strike", () => {
-		// Wait-listed thin/unmeasured market (cid 23, NHL @ $5k liq) cannot be admitted non-held,
+		// Wait-listed thin market (cid 98 @ $2,999 liq, 12c spread, 0.10 extreme-tail mid) cannot be admitted non-held,
 		// but once already held it remains in `ranked` and keeps/releases strictly by hysteresis.
-		const heldNhl = cid(23);
+		const heldThin = {
+			...(markets.find((m) => m.conditionId === cid(23)) as MarketRankInput),
+			conditionId: cid(98),
+			liquidityUsd: 2_999,
+			volumeUsd: 1_000,
+			bestBid: 0.04,
+			bestAsk: 0.16,
+		};
 		let strikes = 0;
 		const verdicts: string[] = [];
 		for (let i = 0; i < 3; i++) {
 			const r = rankMarkets({
 				...request,
-				held: [{ conditionId: heldNhl, strikes }],
+				markets: [...markets, heldThin],
+				held: [{ conditionId: cid(98), strikes }],
 			});
-			expect(r.admit).not.toContain(heldNhl);
-			const kept = r.keep.find((k) => k.conditionId === heldNhl);
+			expect(r.admit).not.toContain(cid(98));
+			const kept = r.keep.find((k) => k.conditionId === cid(98));
 			verdicts.push(kept ? `keep:${kept.strikes}` : "release");
 			strikes = kept?.strikes ?? 0;
-			if (kept) expect(r.live).toContain(heldNhl);
+			if (kept) expect(r.live).toContain(cid(98));
 		}
 		expect(verdicts).toEqual(["keep:1", "keep:2", "release"]);
 
-		// Rank X+3 (11) is inside X+5 (13): kept, strikes reset.
+		// Rank X+3 (11, cid 24) is inside X+5 (13): kept, strikes reset.
 		const inBand = rankMarkets(request).ranked[8 + 3 - 1]
 			?.conditionId as string;
 		const r = rankMarkets({
@@ -296,6 +307,10 @@ describe("rankMarkets", () => {
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.expectedGameMinutes)).toBe(
 			true,
 		);
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG.spreadCurveKnots)).toBe(true);
+		for (const knot of MARKET_RANKER_CONFIG.spreadCurveKnots) {
+			expect(Object.isFrozen(knot)).toBe(true);
+		}
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.blockedSports)).toBe(true);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.blockedMarketPairs)).toBe(true);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.coreAllowedMarketPairs)).toBe(
@@ -304,7 +319,7 @@ describe("rankMarkets", () => {
 		expect("majorFallbackSports" in MARKET_RANKER_CONFIG).toBe(false);
 	});
 
-	it("scores a wide or unknown top of book below a tight one via scoreMarket, all else equal", () => {
+	it("scores 3-5c spreads above 1c tight books and extreme >8c/unknown spreads, and lets 3c CBB totals beat 1c $500k NBA walls", () => {
 		const base: MarketRankInput = {
 			conditionId: cid(1),
 			eventSlug: "nba-a",
@@ -313,27 +328,95 @@ describe("rankMarkets", () => {
 			negRisk: false,
 			volumeUsd: 10_000,
 			bestBid: 0.48,
-			bestAsk: 0.49,
+			bestAsk: 0.49, // 1c spread (-2.0 penalty)
 			liquidityUsd: 10_000,
 			startedAtMs: NOW,
 		};
 		const r = rankMarkets({
 			markets: [
-				{ ...base, conditionId: cid(3), bestBid: null },
-				{ ...base, conditionId: cid(2), bestAsk: 0.55 },
-				base,
+				{ ...base, conditionId: cid(5), bestBid: null },
+				{ ...base, conditionId: cid(4), bestBid: 0.45, bestAsk: 0.54 }, // 9c (held only)
+				{ ...base, conditionId: cid(3), bestBid: 0.46, bestAsk: 0.53 }, // 7c (+0.75)
+				{ ...base, conditionId: cid(2), bestBid: 0.48, bestAsk: 0.52 }, // 4c (+2.75)
+				base, // 1c (-2.0)
 			],
 			nowMs: NOW,
-			liveSlots: 3,
+			liveSlots: 5,
 			paperSlots: 0,
 			held: [
-				{ conditionId: cid(2), strikes: 0 },
-				{ conditionId: cid(3), strikes: 0 },
+				{ conditionId: cid(4), strikes: 0 },
+				{ conditionId: cid(5), strikes: 0 },
 			],
 		});
-		expect(r.ranked.map((m) => m.conditionId)).toEqual([1, 2, 3].map(cid));
-		expect(r.ranked.map((m) => m.spreadCents)).toEqual([1, 7, null]);
-		expect(r.admit).toEqual([cid(1)]);
+		expect(r.ranked.map((m) => m.conditionId)).toEqual([2, 3, 4, 1, 5].map(cid));
+		expect(r.ranked.map((m) => m.spreadCents)).toEqual([4, 7, 9, 1, null]);
+		expect(r.admit).toEqual([2, 3, 1].map(cid));
+
+		// Live 23:34Z prod check: $8k 3c balanced CBB total beats $500k 1c NBA spread & ML;
+		// mid=0.50 beats mid=0.22; higher turnover beats stagnant wall; NaN/crossed held stays finite.
+		const cbbTotal3c: MarketRankInput = {
+			conditionId: cid(10),
+			eventSlug: "cbb-dart-templ-2026-12-16",
+			sport: "cbb",
+			marketType: "totals",
+			negRisk: false,
+			volumeUsd: 25_000,
+			bestBid: 0.48,
+			bestAsk: 0.51, // 3c mid=0.495
+			liquidityUsd: 8_300,
+			startedAtMs: NOW,
+		};
+		const nbaWall1c: MarketRankInput = {
+			conditionId: cid(11),
+			eventSlug: "nba-lac-cha-2026-12-16",
+			sport: "nba",
+			marketType: "spreads",
+			negRisk: false,
+			volumeUsd: 150_000,
+			bestBid: 0.49,
+			bestAsk: 0.5, // 1c wall
+			liquidityUsd: 500_000,
+			startedAtMs: NOW,
+		};
+		expect(scoreMarket(cbbTotal3c, NOW).score).toBeGreaterThan(
+			scoreMarket(nbaWall1c, NOW).score,
+		);
+		expect(
+			scoreMarket(
+				{ ...cbbTotal3c, bestBid: 0.49, bestAsk: 0.52 },
+				NOW,
+			).score,
+		).toBeGreaterThan(
+			scoreMarket(
+				{ ...cbbTotal3c, bestBid: 0.21, bestAsk: 0.24 },
+				NOW,
+			).score,
+		);
+		expect(
+			scoreMarket(
+				{ ...cbbTotal3c, volumeUsd: 60_000, liquidityUsd: 8_000 },
+				NOW,
+			).score,
+		).toBeGreaterThan(
+			scoreMarket(
+				{ ...cbbTotal3c, volumeUsd: 5_000, liquidityUsd: 40_000 },
+				NOW,
+			).score,
+		);
+		expect(
+			Number.isFinite(
+				scoreMarket(
+					{
+						...cbbTotal3c,
+						bestBid: -0.1,
+						bestAsk: 1.2,
+						liquidityUsd: Number.NaN,
+						volumeUsd: -5,
+					},
+					NOW,
+				).score,
+			),
+		).toBe(true);
 	});
 
 	it("enforces all v1 P000 admission floors (liquidity, volume, spread, blocked/minor sports & lines, clock, mid)", () => {
@@ -344,8 +427,8 @@ describe("rankMarkets", () => {
 			marketType: "moneyline",
 			negRisk: false,
 			volumeUsd: 5_000,
-			bestBid: 0.48,
-			bestAsk: 0.52, // 4c boundary passes
+			bestBid: 0.46,
+			bestAsk: 0.54, // 8c boundary passes
 			liquidityUsd: 3_000,
 			startedAtMs: NOW - 75 * 60_000, // 75m boundary passes
 		};
@@ -355,7 +438,7 @@ describe("rankMarkets", () => {
 			{ ...valid, conditionId: cid(3), liquidityUsd: null },
 			{ ...valid, conditionId: cid(4), volumeUsd: 4_999 },
 			{ ...valid, conditionId: cid(5), volumeUsd: null },
-			{ ...valid, conditionId: cid(6), bestBid: 0.47, bestAsk: 0.52 }, // 5c spread rejected
+			{ ...valid, conditionId: cid(6), bestBid: 0.45, bestAsk: 0.54 }, // 9c spread rejected
 			{ ...valid, conditionId: cid(7), bestBid: null },
 			{ ...valid, conditionId: cid(8), startedAtMs: NOW - 76 * 60_000 }, // >75m rejected
 			{ ...valid, conditionId: cid(9), bestBid: 0.17, bestAsk: 0.19 }, // mid 0.18 < 0.20 rejected
@@ -419,7 +502,7 @@ describe("rankMarkets", () => {
 				marketType: "spreads",
 				liquidityUsd: 50_000,
 			},
-			// Non-blocked unmeasured sport opens in Tier-2 fallback at >= $10k liquidity (rejected below $10k)
+			// Non-blocked unmeasured sport opens in Tier-2 fallback at >= $5k liquidity (rejected below $5k)
 			{
 				...valid,
 				conditionId: cid(19),
@@ -432,29 +515,29 @@ describe("rankMarkets", () => {
 				conditionId: cid(23),
 				sport: "cricbbl",
 				eventSlug: "cricbbl-g2",
-				liquidityUsd: 9_999,
+				liquidityUsd: 4_999,
 			},
-			// Tier-2 fallback sports require >= $10k liquidity
+			// Tier-2 fallback sports require >= $5k liquidity
 			{
 				...valid,
 				conditionId: cid(20),
 				sport: "nhl",
 				eventSlug: "nhl-g2",
-				liquidityUsd: 9_999,
+				liquidityUsd: 4_999,
 			},
 			{
 				...valid,
 				conditionId: cid(21),
 				sport: "nhl",
 				eventSlug: "nhl-g3",
-				liquidityUsd: 10_000,
+				liquidityUsd: 5_000,
 			},
 			{
 				...valid,
 				conditionId: cid(22),
 				sport: "cbb",
 				eventSlug: "cbb-g1",
-				liquidityUsd: 10_000,
+				liquidityUsd: 5_000,
 			},
 		];
 		const res = rankMarkets({
@@ -497,7 +580,7 @@ describe("rankMarkets", () => {
 		const thinFallback: MarketRankInput = {
 			...cbbLowVol,
 			conditionId: cid(3),
-			liquidityUsd: 9_999,
+			liquidityUsd: 4_999,
 		};
 		const blockedLowVol: MarketRankInput = {
 			...cbbLowVol,
@@ -610,8 +693,8 @@ describe("rankMarkets", () => {
 			// Just outside mid bounds (0.195, 0.805) -> rejected
 			{ ...base, conditionId: cid(3), bestBid: 0.175, bestAsk: 0.215 },
 			{ ...base, conditionId: cid(4), bestBid: 0.785, bestAsk: 0.825 },
-			// Unrounded 4.004c spread (rounds to 4.00) -> rejected by raw spread check
-			{ ...base, conditionId: cid(5), bestBid: 0.48, bestAsk: 0.52004 },
+			// Unrounded 8.004c spread (rounds to 8.00) -> rejected by raw spread check
+			{ ...base, conditionId: cid(5), bestBid: 0.46, bestAsk: 0.54004 },
 			// Elapsed 75m + 1ms -> rejected; pre-game startedAtMs > nowMs -> admitted
 			{ ...base, conditionId: cid(6), startedAtMs: NOW - 75 * 60_000 - 1 },
 			{ ...base, conditionId: cid(7), startedAtMs: NOW + 10 * 60_000 },

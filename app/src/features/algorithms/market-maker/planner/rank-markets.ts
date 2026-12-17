@@ -25,7 +25,7 @@
  *     (`nba:totals`, `cfb:spreads`, `nhl:spreads`) are never admitted; Tier-1
  *     proven pairs (`soccer:moneyline`, `soccer:spreads`, `nba:moneyline`,
  *     `nba:spreads`) require `>= $3k` liquidity, all other non-blocked
- *     sport/pair combinations admit in Tier-2 fallback at `>= $10k`
+ *     sport/pair combinations admit in Tier-2 fallback at `>= $5k`
  *     liquidity, and pre-start arming (`admissionStage: "pre_start"`) gates
  *     on resting liquidity/spread/odds without requiring pre-tip traded volume.
  *   - HYSTERESIS — a held market keeps its slot until it ends (the lane's
@@ -78,18 +78,36 @@ export interface MarketRankerConfig {
 	 * not claim an edge.
 	 */
 	readonly leaguePriorCents: Readonly<Record<string, number>>;
-	/** A sport and type with no measured prior ranks under every measured one. */
+	/** Neutral default prior for non-blocked sports/pairs with no measured prior. */
 	readonly unmeasuredPriorCents: number;
 	/** Score per decade of traded volume (USD). */
 	readonly volumePerDecade: number;
-	/** Score per decade of book liquidity (USD). */
+	/** Score per decade of right-sized book liquidity (USD), capped at `liquidityCapUsd`. */
 	readonly liquidityPerDecade: number;
-	/** Spreads up to this many cents cost nothing. */
-	readonly freeSpreadCents: number;
-	/** Score lost per cent of spread above `freeSpreadCents`. */
+	/** Maximum liquidity (USD) rewarded by `liquidityPerDecade`. */
+	readonly liquidityCapUsd: number;
+	/** Resting liquidity (USD) above which mega-wall crowding penalty begins. */
+	readonly megaWallStartUsd: number;
+	/** Score penalty per decade of resting liquidity above `megaWallStartUsd`. */
+	readonly megaWallPenaltyPerDecade: number;
+	/**
+	 * Frozen piecewise-linear spread-score curve `[spreadCents, score]` sorted by
+	 * `spreadCents` ascending; clamps below first knot, interpolates linearly
+	 * between knots, and decays by `spreadPenaltyPerCent` above the final knot.
+	 */
+	readonly spreadCurveKnots: readonly (readonly [number, number])[];
+	/** Score lost per cent of spread above the final `spreadCurveKnots` knot. */
 	readonly spreadPenaltyPerCent: number;
 	/** Score lost when the top of book is unknown. */
 	readonly unknownSpreadPenalty: number;
+	/** Weight on balanced binary variance `4 * mid * (1 - mid)` (peaks at `0.50`). */
+	readonly oddsCentralityWeight: number;
+	/** Weight on turnover intensity `log10(1 + min(volume / max(liq, floor), cap))`. */
+	readonly turnoverWeight: number;
+	/** Minimum liquidity denominator (USD) in turnover ratio to prevent thin-book explosion. */
+	readonly turnoverLiquidityFloorUsd: number;
+	/** Cap on `volume / liquidity` turnover ratio. */
+	readonly maxTurnoverRatio: number;
 	/** Score at a full horizon of minutes remaining; linear below it. */
 	readonly minutesRemainingWeight: number;
 	readonly minutesHorizon: number;
@@ -103,7 +121,7 @@ export interface MarketRankerConfig {
 	readonly hysteresisStrikes: number;
 	/** Minimum Gamma resting liquidity (USD) for Tier-1 candidate admission. */
 	readonly minLiquidityUsd: number;
-	/** Minimum Gamma resting liquidity (USD) for Tier-2 major-sport fallback admission. */
+	/** Minimum Gamma resting liquidity (USD) for Tier-2 non-core fallback admission. */
 	readonly minMajorFallbackLiquidityUsd: number;
 	/** Minimum lifetime traded volume (USD) for candidate admission (null rejected). */
 	readonly minVolumeUsd: number;
@@ -137,12 +155,28 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 		"nba:spreads": 0.38,
 		"nba:moneyline": -0.64,
 	}),
-	unmeasuredPriorCents: -1,
-	volumePerDecade: 0.5,
+	unmeasuredPriorCents: 0,
+	volumePerDecade: 0.2,
 	liquidityPerDecade: 0.25,
-	freeSpreadCents: 1,
+	liquidityCapUsd: 75_000,
+	megaWallStartUsd: 150_000,
+	megaWallPenaltyPerDecade: 0.75,
+	spreadCurveKnots: Object.freeze([
+		Object.freeze([1.25, -2] as const),
+		Object.freeze([2, 0.75] as const),
+		Object.freeze([3, 2.25] as const),
+		Object.freeze([4, 2.75] as const),
+		Object.freeze([5, 2.5] as const),
+		Object.freeze([6, 1.75] as const),
+		Object.freeze([7, 0.75] as const),
+		Object.freeze([8, 0] as const),
+	]),
 	spreadPenaltyPerCent: 0.5,
 	unknownSpreadPenalty: 3,
+	oddsCentralityWeight: 1.5,
+	turnoverWeight: 0.6,
+	turnoverLiquidityFloorUsd: 3_000,
+	maxTurnoverRatio: 20,
 	minutesRemainingWeight: 1,
 	minutesHorizon: 60,
 	expectedGameMinutes: Object.freeze({ soccer: 115, nba: 150, default: 150 }),
@@ -150,9 +184,9 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	hysteresisRanks: 5,
 	hysteresisStrikes: 3,
 	minLiquidityUsd: 3_000,
-	minMajorFallbackLiquidityUsd: 10_000,
+	minMajorFallbackLiquidityUsd: 5_000,
 	minVolumeUsd: 5_000,
-	maxAdmissionSpreadCents: 4,
+	maxAdmissionSpreadCents: 8,
 	maxElapsedMinutesForAdmission: 75,
 	minMidPrice: 0.2,
 	maxMidPrice: 0.8,
@@ -335,6 +369,82 @@ const decades = (value: number | null) =>
 		? 0
 		: Math.log10(1 + value);
 
+function sanitizePositive(value: number | null): number {
+	return value !== null && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function spreadCurveTerm(
+	spread: number | null,
+	config: MarketRankerConfig,
+): number {
+	if (spread === null) return -config.unknownSpreadPenalty;
+	const knots = config.spreadCurveKnots;
+	if (knots.length === 0) return 0;
+	const first = knots[0] as readonly [number, number];
+	if (spread <= first[0]) return first[1];
+	for (let i = 1; i < knots.length; i++) {
+		const prev = knots[i - 1] as readonly [number, number];
+		const curr = knots[i] as readonly [number, number];
+		if (spread <= curr[0]) {
+			const span = curr[0] - prev[0];
+			if (!(span > 0)) return curr[1];
+			const t = (spread - prev[0]) / span;
+			return prev[1] + t * (curr[1] - prev[1]);
+		}
+	}
+	const last = knots[knots.length - 1] as readonly [number, number];
+	return last[1] - config.spreadPenaltyPerCent * Math.max(0, spread - last[0]);
+}
+
+function centralityTerm(
+	input: MarketRankInput,
+	spread: number | null,
+	config: MarketRankerConfig,
+): number {
+	if (
+		spread === null ||
+		input.bestBid === null ||
+		input.bestAsk === null ||
+		!Number.isFinite(input.bestBid) ||
+		!Number.isFinite(input.bestAsk) ||
+		input.bestBid < 0 ||
+		input.bestAsk > 1
+	) {
+		return 0;
+	}
+	const mid = Math.min(1, Math.max(0, (input.bestBid + input.bestAsk) / 2));
+	return config.oddsCentralityWeight * (4 * mid * (1 - mid));
+}
+
+function depthAndWallTerm(
+	safeLiq: number,
+	config: MarketRankerConfig,
+): number {
+	if (!(safeLiq > 0)) return 0;
+	const cappedLiq =
+		config.liquidityCapUsd > 0
+			? Math.min(safeLiq, config.liquidityCapUsd)
+			: safeLiq;
+	const depthBonus = config.liquidityPerDecade * decades(cappedLiq);
+	const wallPenalty =
+		config.megaWallStartUsd > 0 && safeLiq > config.megaWallStartUsd
+			? config.megaWallPenaltyPerDecade *
+				Math.log10(safeLiq / config.megaWallStartUsd)
+			: 0;
+	return depthBonus - wallPenalty;
+}
+
+function turnoverTerm(
+	safeVol: number,
+	safeLiq: number,
+	config: MarketRankerConfig,
+): number {
+	if (!(safeVol > 0) || !(config.turnoverLiquidityFloorUsd > 0)) return 0;
+	const denom = Math.max(safeLiq, config.turnoverLiquidityFloorUsd);
+	const ratio = Math.min(safeVol / denom, Math.max(0, config.maxTurnoverRatio));
+	return config.turnoverWeight * Math.log10(1 + ratio);
+}
+
 /** Pure: score one market (higher is better). */
 export function scoreMarket(
 	input: MarketRankInput,
@@ -344,11 +454,12 @@ export function scoreMarket(
 	const prior = priorCents(input, config);
 	const spread = spreadCents(input);
 	const minutes = minutesRemaining(input, nowMs, config);
-	const spreadTerm =
-		spread === null
-			? -config.unknownSpreadPenalty
-			: -config.spreadPenaltyPerCent *
-				Math.max(0, spread - config.freeSpreadCents);
+	const safeVol = sanitizePositive(input.volumeUsd);
+	const safeLiq = sanitizePositive(input.liquidityUsd);
+	const spreadTerm = spreadCurveTerm(spread, config);
+	const oddsTerm = centralityTerm(input, spread, config);
+	const liqTerm = depthAndWallTerm(safeLiq, config);
+	const flowTerm = turnoverTerm(safeVol, safeLiq, config);
 	const minutesTerm =
 		Number.isFinite(config.minutesHorizon) && config.minutesHorizon > 0
 			? (config.minutesRemainingWeight *
@@ -357,9 +468,11 @@ export function scoreMarket(
 			: 0;
 	const rawScore =
 		prior +
-		config.volumePerDecade * decades(input.volumeUsd) +
-		config.liquidityPerDecade * decades(input.liquidityUsd) +
+		config.volumePerDecade * decades(safeVol) +
+		liqTerm +
 		spreadTerm +
+		oddsTerm +
+		flowTerm +
 		minutesTerm +
 		(input.negRisk ? config.negRiskWeight : 0);
 	const score = Number.isFinite(rawScore) ? round(rawScore, 6) : 0;
@@ -510,7 +623,7 @@ function isAdmissibleWithSets(
  * Pure v1 non-held candidate admission gate: rejects blocked minor sports
  * (including multi-hyphen sport prefixes via `eventSlug`), empirically
  * negative-EV `sport:marketType` pairs, thin liquidity (or thin volume when
- * `admissionStage === "live"`), wide spreads (`> 4c` unrounded), late-game
+ * `admissionStage === "live"`), wide spreads (`> 8c` unrounded), late-game
  * elapsed clock (`> 75m`), and extreme tails (`mid < 0.20` or `> 0.80`).
  */
 export function isMarketAdmissibleForV1(
