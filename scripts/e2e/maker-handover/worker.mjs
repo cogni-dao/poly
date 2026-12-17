@@ -239,6 +239,11 @@ async function main() {
 		return;
 	}
 	const delayed = scenario.startsWith("delayed-");
+	const slotTest = scenario === "slots";
+	let kickoff,
+		confirmed = !slotTest,
+		feeds = 0,
+		tokenReads = 0;
 	const riskTest = scenario.startsWith("risk-");
 	let fault = false,
 		tick,
@@ -522,8 +527,12 @@ async function main() {
 						observedAtMs: Date.now() - 50,
 					},
 				}),
-				gameObservation: () => ({ observedAtMs: Date.now(), market }),
-				subscribeGame: () => () => {},
+				gameObservation: () =>
+					confirmed ? { observedAtMs: Date.now(), market } : null,
+				subscribeGame: (fn) => {
+					if (slotTest && conditionId === identity.conditionId) kickoff = fn;
+					return () => {};
+				},
 				subscribe(fn) {
 					wake = fn;
 					return () => {
@@ -580,7 +589,10 @@ async function main() {
 						lossBudgetUsd: 50,
 						maxOpenCostUsd: 80,
 					},
-					config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 6 },
+					config: {
+						...DEFAULT_MARKET_MAKER_CONFIG,
+						observationSlots: slotTest ? 1 : 6,
+					},
 				},
 				stateStore: state,
 				controlStore: {
@@ -630,26 +642,50 @@ async function main() {
 				},
 				captureExecution: () => runtime.capture(key.billingAccountId),
 				listUniverse: async () => ({
-					markets: [market],
+					markets: slotTest
+						? [
+								{
+									...market,
+									conditionId: unknownId,
+									eventId: "evt2",
+									eventSlug: "nba-other",
+									state: {
+										...market.state,
+										startedAt: new Date(Date.now() + 30000).toISOString(),
+										period: null,
+									},
+								},
+							]
+						: [market],
 					truncatedByType: {},
 					pageCapRows: 2500,
 				}),
 				listGameMarkets: async () => [],
-				readConditionTokens: async () => {
+				readConditionTokens: async (id) => {
+					if (slotTest && id === unknownId) {
+						tokenReads++;
+						await until(() => enabled && kickoff, "control before kickoff");
+						confirmed = true;
+						kickoff();
+						await until(() => job, "admission during token read");
+						trace("kickoff_during_token_read", { id, feeds });
+					}
 					if (stage === "B" && delayed) {
 						if (scenario === "delayed-token") await pause();
 						return null;
 					}
 					return tokens;
 				},
-				createFeed: (assignment) =>
-					makeFeed(assignment.conditionId, assignment.tokens, {
+				createFeed: (assignment) => {
+					feeds++;
+					return makeFeed(assignment.conditionId, assignment.tokens, {
 						...market,
 						conditionId: assignment.conditionId,
 						eventId: assignment.conditionId === unknownId ? "evt2" : "evt",
 						eventSlug:
 							assignment.conditionId === unknownId ? "nba-other" : "nba-test",
-					}),
+					});
+				},
 				startJob(assignment, facts, initialBatch, options) {
 					adopted = !!options?.adoptRestingOrders;
 					armed = !!initialBatch;
@@ -830,6 +866,74 @@ async function main() {
 		assert.equal(job.state(), "resting");
 		assert.equal(unresolved.status, stage === "B" ? "error" : "canceled");
 		assert.equal(unresolved.order_id, null);
+	}
+	if (slotTest) {
+		trace("observation_slots", { feeds, tokenReads });
+		assert.equal(tokenReads, 1);
+		assert.equal(feeds, 1);
+		await elector.stop();
+		return;
+	}
+	if (scenario === "accounting") {
+		const [order] =
+			await sql`select order_id,client_order_id,mode from poly_copy_trade_fills where attributes->>'token_id'='1001'`;
+		const marker = {
+			billingAccountId: key.billingAccountId,
+			conditionId,
+			tokenId: "1001",
+			orderId: order.order_id,
+			clientOrderId: order.client_order_id,
+			mode: order.mode,
+			matchedShares: 3,
+			limitPrice: 0.45,
+			firstPositiveAtMs: Date.now(),
+			latestMatchedIncreaseAtMs: Date.now(),
+		};
+		const mark = async (fields) =>
+			sql`update poly_copy_trade_fills set attributes=jsonb_set(attributes,'{fill_accounting_pending}',${JSON.stringify({ ...marker, ...fields })}::jsonb) where order_id=${order.order_id}`;
+		const risk = async (since = new Date(0)) => {
+			const groups = await ledger.readMakerAlgorithmExposureSince({
+				billing_account_id: key.billingAccountId,
+				created_by_user_id: "22222222-2222-4222-8222-222222222222",
+				algorithm_id: key.algorithmId,
+				since,
+			});
+			return measureMarketMakerRisk({
+				nightStartMs: 0,
+				night: groups,
+				total: groups,
+				marks: [],
+			});
+		};
+		await mark({});
+		const pending = await risk();
+		trace("pending_accounting", pending);
+		assert.equal(pending.openCostUsd, 1.35);
+		assert.equal(pending.totalLossUsd, 0);
+		await sql`update poly_copy_trade_fills set shares=1,price=0.44,attributes=attributes||'{"filled_size_usdc":0.44}'::jsonb where order_id=${order.order_id}`;
+		const partial = await risk();
+		trace("partial_accounting", partial);
+		assert.equal(partial.openCostUsd, 1.34);
+		assert.equal(partial.totalLossUsd, 0.44);
+		const previousWindow = await risk(new Date(Date.now() + 1000));
+		assert.equal(previousWindow.totalLossUsd, 0);
+		assert.equal(previousWindow.openCostUsd, 0.9);
+		for (const bad of [
+			{ matchedShares: null },
+			{ quantityConflict: true },
+			{ matchedShares: 0.5 },
+			{ limitPrice: null },
+			{ limitPrice: 0.2 },
+			{ tokenId: "1002" },
+		]) {
+			await mark(bad);
+			await assert.rejects(risk(), /pending_accounting/);
+		}
+		await sql`update poly_copy_trade_fills set attributes=attributes-'fill_accounting_pending' where order_id=${order.order_id}`;
+		assert.equal((await risk()).openCostUsd, 0.44);
+		trace("accounting_resolved", { malformedRejected: 6 });
+		await elector.stop();
+		return;
 	}
 	if (riskTest) {
 		fault = true;

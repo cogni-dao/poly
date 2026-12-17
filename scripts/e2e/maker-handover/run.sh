@@ -4,8 +4,8 @@ cd "$(dirname "$0")/../../.."
 d="$PWD/scripts/e2e/maker-handover"
 scenario=${1:-defaults}
 case "$scenario" in
-  all) for scenario in clean partial interrupted unknown blocked delayed-token delayed-ledger risk-begin risk-finish defaults; do bash "$d/run.sh" "$scenario"; done; exit 0 ;;
-  clean|defaults|partial|interrupted|unknown|blocked|delayed-token|delayed-ledger|risk-begin|risk-finish) ;;
+  all) for scenario in clean partial interrupted unknown blocked delayed-token delayed-ledger risk-begin risk-finish slots accounting defaults; do bash "$d/run.sh" "$scenario"; done; exit 0 ;;
+  clean|defaults|partial|interrupted|unknown|blocked|delayed-token|delayed-ledger|risk-begin|risk-finish|slots|accounting) ;;
   *) echo "Unknown replay case. See README.md" >&2; exit 2 ;;
 esac
 test -z "$(git status --porcelain)" || { echo "dirty worktree" >&2; exit 1; }
@@ -37,7 +37,7 @@ def check():
         sys.exit("worker failed or timed out")
     time.sleep(.02)
 try:
- stages={'risk-begin':'A','risk-finish':'A','blocked':'A','interrupted':'AB'}.get(scenario,'ABC')
+ stages={'slots':'A','accounting':'A','risk-begin':'A','risk-finish':'A','blocked':'A','interrupted':'AB'}.get(scenario,'ABC')
  for stage in stages:
   workers.append(subprocess.Popen([node,str(p/'worker.cjs'),stage,host,sha,scenario],env={'PATH':os.environ['PATH'],'NODE_ENV':'test'}))
   if stage!=stages[-1]:

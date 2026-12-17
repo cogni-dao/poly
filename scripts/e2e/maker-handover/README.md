@@ -42,3 +42,7 @@ to distinguish that interval from time without an elected leader.
 - `risk-begin` and `risk-finish` drive three lane ticks with failed risk marker
   writes while control reads remain healthy. Both resting orders must be
   canceled on the third failure. The unfinished marker survives until recovery.
+- `slots` starts the armed game during another market's token read. With one
+  observation slot, the active feed must remain the only one.
+- `accounting` reserves matched shares pending accounting, subtracts accepted
+  quantities, rejects contradictory markers and checks release on settlement.
