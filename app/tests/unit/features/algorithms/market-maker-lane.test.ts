@@ -621,7 +621,7 @@ describe("market-maker lane", () => {
 			{ ...valid, maxCancelP95Ms: 0 },
 			{ ...valid, maxCancelP95Ms: -1 },
 			{ ...valid, maxCancelP95Ms: 1.5 },
-			{ ...valid, maxMarketLockedLossUsd: 0 },
+			{ ...valid, maxMarketLockedLossUsd: 5 },
 			{
 				...valid,
 				equitySizing: {
@@ -711,7 +711,6 @@ describe("market-maker lane", () => {
 				latencyOffsetScale: 0.5,
 				inventorySkewTicks: 3.5,
 				maxCancelP95Ms: null,
-				maxMarketLockedLossUsd: 5,
 				equitySizing: {
 					fractionOfEquity: 0.05,
 					maxMarketCapUsd: 25,

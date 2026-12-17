@@ -3,7 +3,7 @@
 
 /**
  * Falsifiers for continuous v0.0x parameterization, dynamic equity sizing,
- * residual pair-VWAP guard, and per-market bleed stop (task.1791071113).
+ * residual pair-VWAP guard, and fail-closed equity wiring (task.1791071113).
  */
 
 import { describe, expect, it } from "vitest";
@@ -26,6 +26,10 @@ import {
 	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
 import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
+import {
+	createMarketMakerRuntime,
+	marketMakerAccountFacts,
+} from "@/features/algorithms/market-maker/runtime";
 
 const NOW = Date.parse("2026-12-16T22:00:00.000Z");
 const A = "1001";
@@ -152,7 +156,6 @@ describe("continuous v0.0x parameterization & resolveEffectiveMarketMakerParams"
 				maxCancelP95Ms: null,
 				filledLegPauseMs: 0,
 				requoteTicks: 0,
-				maxMarketLockedLossUsd: 5,
 				equitySizing: {
 					fractionOfEquity: 0.1,
 					maxMarketCapUsd: 25,
@@ -604,7 +607,7 @@ describe("dynamic equity & breadth-first sizing (equitySizing + account.equityUs
 		expect(unattenuatedV0.quotes.map((q) => q.shares)).toEqual([20, 20]);
 	});
 
-	it("refuses missing_book_depth and min_size_exceeds_budget, and falls back to sizeShares when equityUsd is absent", () => {
+	it("refuses missing_book_depth and min_size_exceeds_budget, and fails closed with missing_facts account_equity when equityUsd is absent", () => {
 		// Missing or zero bestBidShares on an active side refuses below_floor (missing_book_depth) & cancels resting orders.
 		expect(
 			planTwoSidedQuotes(
@@ -674,112 +677,269 @@ describe("dynamic equity & breadth-first sizing (equitySizing + account.equityUs
 			cancels: [{ orderId: "o-a", tokenId: A, reason: "below_floor" }],
 		});
 
-		// When account.equityUsd is absent, keeps config.sizeShares cleanly.
-		const fallbackSize = planTwoSidedQuotes(input(), {
+		// When equitySizing is set and account.equityUsd is absent, fail closed (zero silent fallback to sizeShares).
+		for (const ownOrders of [[], [order("o-a", A, 0.48)]]) {
+			expect(
+				planTwoSidedQuotes(input({ ownOrders }), {
+					...V1,
+					sizeShares: 7,
+					equitySizing,
+				}),
+			).toMatchObject({
+				status: "blocked",
+				reason: "missing_facts",
+				detail: "account_equity",
+				quotes: [],
+				intents: [],
+				cancels: [],
+			});
+		}
+
+		// When equitySizing is omitted, uses config.sizeShares without requiring equityUsd.
+		const fixedSize = planTwoSidedQuotes(input(), {
 			...V1,
 			sizeShares: 7,
-			equitySizing,
 		});
-		expect(fallbackSize.reason).toBe("quoted");
-		expect(fallbackSize.quotes.map((q) => q.shares)).toEqual([7, 7]);
+		expect(fixedSize.reason).toBe("quoted");
+		expect(fixedSize.quotes.map((q) => q.shares)).toEqual([7, 7]);
 	});
 });
 
-describe("per-market bleed circuit breaker (maxMarketLockedLossUsd)", () => {
-	it("refuses market_loss_limit on live-replay bleed (21 matched @ 1.0175 + 4 unmatched) and cancels all resting orders", () => {
-		// Replay modeled on cbb-stpete-rutger / nba-lac-cha:
-		// 25 shares bought on A @ $0.55 ($13.75), 21 shares bought on B @ $0.4675 ($9.8175).
-		// matched = 21 @ pair cost 1.0175 -> lockedLossUsd = 21 * 0.0175 = $0.3675.
-		// unmatched A = 4; when A's fair drops to 0.25, unmatchedLossUsd = 4 * (0.55 - 0.25) = $1.20.
-		// total = $1.5675.
-		const replayAccount = {
-			holdings: [
-				{ tokenId: A, shares: 25, costUsdc: 13.75 },
-				{ tokenId: B, shares: 21, costUsdc: 9.8175 },
-			],
-			foreignExposure: [],
-			observedAtMs: NOW - 1_000,
+describe("runtime readAccountEquity wiring & fail-closed guarantees", () => {
+	const equitySizing = {
+		fractionOfEquity: 0.1,
+		maxMarketCapUsd: 25,
+		tailGuardGamma: 1,
+		bookDepthFraction: 0.25,
+		maxFloorMultiplier: 2,
+	};
+
+	const baseAssignment = {
+		assignmentId: "a-equity",
+		billingAccountId: "acct-equity",
+		createdByUserId: "user-equity",
+		conditionId: CONDITION,
+		tokens: [
+			{ tokenId: A, outcome: "TeamA" },
+			{ tokenId: B, outcome: "TeamB" },
+		],
+	};
+
+	function makeFactsFeed(tokens = input().tokens) {
+		return {
+			current: () => ({
+				conditionId: CONDITION,
+				tokens,
+				game: input().game,
+			}),
+			subscribe: () => () => {},
+			stop: () => {},
 		};
-		const crashedBook = [
-			token(A, "TeamA", 0.24, 0.26), // effectiveFairA = 0.25
-			token(B, "TeamB", 0.74, 0.76),
-		];
-		const resting = [order("o-a", A, 0.23), order("o-b", B, 0.73)];
+	}
 
-		// With maxMarketLockedLossUsd = 2.00 (> 1.5675), still quotes/hedges.
-		const underLimit = planTwoSidedQuotes(
-			input({
-				tokens: crashedBook,
-				account: replayAccount,
-				ownOrders: resting,
-			}),
-			{ ...V1, maxMarketLockedLossUsd: 2.0 },
-		);
-		expect(underLimit.reason).not.toBe("market_loss_limit");
-		expect(underLimit.quotes.length).toBeGreaterThan(0);
-
-		// With maxMarketLockedLossUsd = 1.50 (<= 1.5675), refuses market_loss_limit & cancels ALL orders!
-		const tripped = planTwoSidedQuotes(
-			input({
-				tokens: crashedBook,
-				account: replayAccount,
-				ownOrders: resting,
-			}),
-			{ ...V1, maxMarketLockedLossUsd: 1.5 },
-		);
-		expect(tripped).toMatchObject({
-			status: "ready",
-			reason: "market_loss_limit",
-			detail: "market_loss_limit",
-			quotes: [],
-			intents: [],
-			cancels: [
-				{ orderId: "o-a", tokenId: A, level: 0, reason: "market_loss_limit" },
-				{ orderId: "o-b", tokenId: B, level: 0, reason: "market_loss_limit" },
-			],
-		});
-
-		// Also trips even when unmatched >= inventoryCapShares (never allows naked hedge after stop).
-		const trippedOverCap = planTwoSidedQuotes(
-			input({
-				tokens: crashedBook,
-				account: replayAccount,
-				ownOrders: resting,
-			}),
-			{ ...V1, inventoryCapShares: 4, maxMarketLockedLossUsd: 1.5 },
-		);
-		expect(trippedOverCap.reason).toBe("market_loss_limit");
-		expect(trippedOverCap.intents).toEqual([]);
-		expect(trippedOverCap.cancels).toHaveLength(2);
+	it("marketMakerAccountFacts attaches equityUsd only for finite positive numbers", () => {
+		expect(marketMakerAccountFacts([], "t-mm", NOW).equityUsd).toBeUndefined();
+		expect(
+			Object.hasOwn(marketMakerAccountFacts([], "t-mm", NOW), "equityUsd"),
+		).toBe(false);
+		for (const bad of [null, undefined, 0, -10, Number.NaN, Infinity]) {
+			const facts = marketMakerAccountFacts([], "t-mm", NOW, bad);
+			expect(facts.equityUsd).toBeUndefined();
+			expect(Object.hasOwn(facts, "equityUsd")).toBe(false);
+		}
+		expect(marketMakerAccountFacts([], "t-mm", NOW, 250).equityUsd).toBe(250);
 	});
 
-	it("handles zero-share and profitable-matched-pair edge cases without NaN or cross-offsetting", () => {
-		// Zero holdings: lockedLoss=0, unmatchedLoss=0 -> quotes normally.
-		expect(
-			planTwoSidedQuotes(input(), { ...V1, maxMarketLockedLossUsd: 0.5 })
-				.reason,
-		).toBe("quoted");
-
-		// Matched profit (0.48 + 0.48 = 0.96 < 1) does NOT offset unmatched loss (4 * (0.60 - 0.30) = $1.20).
-		const noCrossOffset = planTwoSidedQuotes(
-			input({
-				tokens: [token(A, "TeamA", 0.29, 0.31), token(B, "TeamB", 0.69, 0.71)],
-				account: {
-					holdings: [
-						{ tokenId: A, shares: 14, costUsdc: 4.8 + 2.4 }, // 10 @ 0.48 + 4 @ 0.60 = 7.20 -> vwap 0.514286
-						{ tokenId: B, shares: 10, costUsdc: 4.4 }, // vwap 0.44; matched vwap sum 0.954 < 1 -> lockedLoss=0
-					],
-					foreignExposure: [],
-					observedAtMs: NOW - 1_000,
-				},
-			}),
-			{ ...V1, maxMarketLockedLossUsd: 0.85 }, // unmatchedLoss = 4*(0.514286 - 0.30) = 0.8571 >= 0.85!
-		);
-		expect(noCrossOffset).toMatchObject({
-			status: "no_action",
-			reason: "market_loss_limit",
-			detail: "market_loss_limit",
+	it("refreshes equity alongside exposure for decide & frameCancels, and fails closed when unavailable or rejected", async () => {
+		let equityResponse: number | null | "throw" = 150;
+		let equityCalls = 0;
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				...baseAssignment,
+				config: { ...V1, inventoryCapShares: 50, equitySizing },
+			},
+			targetId: "t-mm",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: makeFactsFeed(),
+			readMarketExposure: async () => [],
+			readAccountEquity: async () => {
+				equityCalls += 1;
+				if (equityResponse === "throw") {
+					throw new Error("rpc timeout");
+				}
+				return equityResponse;
+			},
+			now: () => NOW,
 		});
+
+		await runtime.refreshAccount();
+		expect(equityCalls).toBe(1);
+		const dec150 = await runtime.decide({
+			nowMs: NOW,
+			correlationId: "eq:1",
+			trigger: { reason: "resync", observedAtMs: NOW },
+			ownOrders: [],
+		});
+		expect(dec150.reason).toBe("quoted");
+		expect(dec150.orders.map((o) => o.shares)).toEqual([15, 15]);
+		expect(
+			(
+				dec150.inputSnapshot.canonical_input as {
+					account?: { equityUsd?: number };
+				}
+			).account?.equityUsd,
+		).toBe(150);
+
+		// Matching 15-share resting orders are kept on frameCancels (same equityUsd passed through).
+		expect(
+			runtime.frameCancels({
+				nowMs: NOW,
+				correlationId: "eq:frame:1",
+				trigger: { reason: "book_change", observedAtMs: NOW },
+				ownOrders: [
+					{
+						clientOrderId: "c-a",
+						fillId: "f-a",
+						orderId: "o-a",
+						tokenId: A,
+						level: 0,
+						limitPrice: 0.48,
+						shares: 15,
+						placedAtMs: NOW - 500,
+					},
+					{
+						clientOrderId: "c-b",
+						fillId: "f-b",
+						orderId: "o-b",
+						tokenId: B,
+						level: 0,
+						limitPrice: 0.48,
+						shares: 15,
+						placedAtMs: NOW - 500,
+					},
+				],
+			}),
+		).toBeNull();
+
+		// When readAccountEquity rejects on a subsequent refresh, equity resets to null (never keeps stale 150) -> blocked missing_facts/account_equity!
+		equityResponse = "throw";
+		await runtime.refreshAccount();
+		expect(equityCalls).toBe(2);
+		const decAfterReject = await runtime.decide({
+			nowMs: NOW,
+			correlationId: "eq:2",
+			trigger: { reason: "resync", observedAtMs: NOW },
+			ownOrders: [],
+		});
+		expect(decAfterReject).toMatchObject({
+			status: "blocked",
+			reason: "missing_facts",
+			detail: "account_equity",
+		});
+		const frameAfterReject = runtime.frameCancels({
+			nowMs: NOW,
+			correlationId: "eq:frame:2",
+			trigger: { reason: "book_change", observedAtMs: NOW },
+			ownOrders: [
+				{
+					clientOrderId: "c-a",
+					fillId: "f-a",
+					orderId: "o-a",
+					tokenId: A,
+					level: 0,
+					limitPrice: 0.48,
+					shares: 15,
+					placedAtMs: NOW - 500,
+				},
+			],
+		});
+		expect(frameAfterReject).toMatchObject({
+			status: "blocked",
+			reason: "missing_facts",
+			detail: "account_equity",
+		});
+
+		// Null / non-positive equity also fails closed.
+		for (const bad of [null, 0, -5, Number.NaN]) {
+			equityResponse = bad;
+			await runtime.refreshAccount();
+			expect(
+				await runtime.decide({
+					nowMs: NOW,
+					correlationId: "eq:bad",
+					trigger: { reason: "resync", observedAtMs: NOW },
+					ownOrders: [],
+				}),
+			).toMatchObject({
+				status: "blocked",
+				reason: "missing_facts",
+				detail: "account_equity",
+			});
+		}
+	});
+
+	it("fails closed when equitySizing is set and readAccountEquity is omitted, and skips readAccountEquity when equitySizing is unset", async () => {
+		const runtimeMissingReader = createMarketMakerRuntime({
+			assignment: {
+				...baseAssignment,
+				config: { ...V1, equitySizing },
+			},
+			targetId: "t-mm",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: makeFactsFeed(),
+			readMarketExposure: async () => [],
+			now: () => NOW,
+		});
+		await runtimeMissingReader.refreshAccount();
+		expect(
+			await runtimeMissingReader.decide({
+				nowMs: NOW,
+				correlationId: "eq:omitted",
+				trigger: { reason: "resync", observedAtMs: NOW },
+				ownOrders: [],
+			}),
+		).toMatchObject({
+			status: "blocked",
+			reason: "missing_facts",
+			detail: "account_equity",
+		});
+
+		let readCalled = false;
+		const runtimeFixed = createMarketMakerRuntime({
+			assignment: {
+				...baseAssignment,
+				config: V1,
+			},
+			targetId: "t-mm",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: makeFactsFeed(),
+			readMarketExposure: async () => [],
+			readAccountEquity: async () => {
+				readCalled = true;
+				return 500;
+			},
+			now: () => NOW,
+		});
+		await runtimeFixed.refreshAccount();
+		expect(readCalled).toBe(false);
+		const decFixed = await runtimeFixed.decide({
+			nowMs: NOW,
+			correlationId: "eq:fixed",
+			trigger: { reason: "resync", observedAtMs: NOW },
+			ownOrders: [],
+		});
+		expect(decFixed.reason).toBe("quoted");
+		expect(decFixed.orders.map((o) => o.shares)).toEqual([5, 5]);
+		expect(
+			Object.hasOwn(
+				(decFixed.inputSnapshot.canonical_input as { account?: object })
+					.account ?? {},
+				"equityUsd",
+			),
+		).toBe(false);
 	});
 });
 

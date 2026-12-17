@@ -68,7 +68,6 @@ export const MarketMakerConfigSchema = z
 		maxUnhedgedCostUsd: z.number().positive().optional(),
 		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
 		residualPairCap: z.boolean().optional(),
-		maxMarketLockedLossUsd: z.number().finite().positive().optional(),
 		equitySizing: MarketMakerEquitySizingConfigSchema.optional(),
 	})
 	.strict()

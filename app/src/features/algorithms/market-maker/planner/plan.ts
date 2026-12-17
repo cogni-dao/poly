@@ -116,7 +116,6 @@ export const MARKET_MAKER_REFUSAL_REASONS = [
 	"would_cross",
 	"below_floor",
 	"market_cap",
-	"market_loss_limit",
 	"game_over",
 	"pre_game",
 	"other_algorithm_position",
@@ -354,8 +353,6 @@ export interface MarketMakerConfig {
 	readonly maxHedgePairSum?: number | undefined;
 	/** Enforce cumulative residual pair VWAP cap alongside average cap when `maxHedgePairSum` is set (default `true`). */
 	readonly residualPairCap?: boolean | undefined;
-	/** Optional per-market bleed stop in USD (`> 0`) refusing `market_loss_limit`. */
-	readonly maxMarketLockedLossUsd?: number | undefined;
 	/** Optional dynamic equity & breadth-first sizing configuration. */
 	readonly equitySizing?: MarketMakerEquitySizingConfig | undefined;
 }
@@ -845,8 +842,6 @@ function validConfig(config: MarketMakerConfig): boolean {
 			(finitePositive(config.maxHedgePairSum) && config.maxHedgePairSum < 2)) &&
 		(config.residualPairCap === undefined ||
 			typeof config.residualPairCap === "boolean") &&
-		(config.maxMarketLockedLossUsd === undefined ||
-			finitePositive(config.maxMarketLockedLossUsd)) &&
 		(config.equitySizing === undefined ||
 			validEquitySizingConfig(config.equitySizing))
 	);
@@ -1445,7 +1440,14 @@ function resolveCommonSize(
 	| { readonly ok: true; readonly size: number }
 	| {
 			readonly ok: false;
+			readonly status: "refuse";
 			readonly reason: MarketMakerRefusalReason;
+			readonly detail: string;
+	  }
+	| {
+			readonly ok: false;
+			readonly status: "blocked";
+			readonly reason: MarketMakerBlockReason;
 			readonly detail: string;
 	  } {
 	const venueFloorShares = Math.ceil(
@@ -1456,13 +1458,22 @@ function resolveCommonSize(
 		) - EPS,
 	);
 	let size: number;
-	if (config.equitySizing !== undefined && account.equityUsd !== undefined) {
+	if (config.equitySizing !== undefined) {
+		if (!finitePositive(account.equityUsd)) {
+			return {
+				ok: false,
+				status: "blocked",
+				reason: "missing_facts",
+				detail: "account_equity",
+			};
+		}
 		if (
 			sides.length === 0 ||
 			sides.some((side) => !finitePositive(side.token.book?.bestBidShares))
 		) {
 			return {
 				ok: false,
+				status: "refuse",
 				reason: "below_floor",
 				detail: "missing_book_depth",
 			};
@@ -1493,6 +1504,7 @@ function resolveCommonSize(
 		) {
 			return {
 				ok: false,
+				status: "refuse",
 				reason: "below_floor",
 				detail: "min_size_exceeds_budget",
 			};
@@ -1504,10 +1516,20 @@ function resolveCommonSize(
 	for (const side of sides) {
 		const price = fromTicks(side.bidTicks, scale);
 		if (size < side.meta.minOrderShares - EPS) {
-			return { ok: false, reason: "below_floor", detail: "min_order_shares" };
+			return {
+				ok: false,
+				status: "refuse",
+				reason: "below_floor",
+				detail: "min_order_shares",
+			};
 		}
 		if (size * price < minOrderUsdcFor(side.meta) - EPS) {
-			return { ok: false, reason: "below_floor", detail: "min_order_usdc" };
+			return {
+				ok: false,
+				status: "refuse",
+				reason: "below_floor",
+				detail: "min_order_usdc",
+			};
 		}
 	}
 	return { ok: true, size };
@@ -1641,6 +1663,12 @@ export function planTwoSidedQuotes(
 	) {
 		return blocked("invalid_input", "account_equity");
 	}
+	if (
+		config.equitySizing !== undefined &&
+		input.account.equityUsd === undefined
+	) {
+		return blocked("missing_facts", "account_equity");
+	}
 
 	// Integer ticks of each top; an empty side blocks, a crossed top blocks.
 	const tops: { bid: number; ask: number }[] = [];
@@ -1725,41 +1753,6 @@ export function planTwoSidedQuotes(
 	const heavyIdx: 0 | 1 | null =
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
 
-	if (config.maxMarketLockedLossUsd !== undefined) {
-		const matchedShares = Math.min(
-			pricedLegs.held[0].shares,
-			pricedLegs.held[1].shares,
-		);
-		const lockedLossUsd =
-			matchedShares > EPS
-				? matchedShares *
-					Math.max(
-						0,
-						pricedLegs.held[0].costUsdc / pricedLegs.held[0].shares +
-							pricedLegs.held[1].costUsdc / pricedLegs.held[1].shares -
-							1,
-					)
-				: 0;
-		const effectiveFairHeavy =
-			heavyIdx !== null ? pricedLegs.effectiveFairTicks[heavyIdx] / scale : 0;
-		const unmatchedLossUsd =
-			heavyIdx !== null && pricedLegs.held[heavyIdx].shares > EPS
-				? unmatchedShares[heavyIdx] *
-					Math.max(
-						0,
-						pricedLegs.held[heavyIdx].costUsdc /
-							pricedLegs.held[heavyIdx].shares -
-							effectiveFairHeavy,
-					)
-				: 0;
-		if (
-			lockedLossUsd + unmatchedLossUsd >=
-			config.maxMarketLockedLossUsd - EPS
-		) {
-			return refuse(input, "market_loss_limit", "market_loss_limit", priced);
-		}
-	}
-
 	if (
 		effective.quoteStyle === "offset_from_fair" &&
 		config.velocityPauseCents !== undefined &&
@@ -1810,7 +1803,9 @@ export function planTwoSidedQuotes(
 			pricedLegs.effectiveFairTicks[0],
 		);
 		if (!sized.ok) {
-			return refuse(input, sized.reason, sized.detail, priced);
+			return sized.status === "blocked"
+				? blocked(sized.reason, sized.detail)
+				: refuse(input, sized.reason, sized.detail, priced);
 		}
 		size = sized.size;
 		if (size > inventoryCap + EPS) {
@@ -1841,7 +1836,9 @@ export function planTwoSidedQuotes(
 			pricedLegs.effectiveFairTicks[0],
 		);
 		if (!sized.ok) {
-			return refuse(input, sized.reason, sized.detail, priced);
+			return sized.status === "blocked"
+				? blocked(sized.reason, sized.detail)
+				: refuse(input, sized.reason, sized.detail, priced);
 		}
 		size = sized.size;
 		// Rule 5 — inventory cap on unmatched held shares.
