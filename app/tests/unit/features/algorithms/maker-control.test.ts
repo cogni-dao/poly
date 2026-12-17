@@ -1466,20 +1466,22 @@ describe("maker recovery", () => {
 		);
 		const cond = `0x${"b".repeat(64)}`;
 		const updateStatus = vi.fn();
+		const row = {
+			client_order_id: "c3",
+			order_id: "venue-c3",
+			mode: "live",
+			created_at: new Date("2026-12-14T00:00:00Z"),
+			updated_at: new Date("2026-12-14T00:00:00Z"),
+			attributes: { condition_id: cond },
+		};
+		const listMakerRecoveryPage = vi.fn().mockResolvedValue([row]);
 		const ledger = {
-			listMakerRecoveryPage: vi.fn().mockResolvedValue([
-				{
-					client_order_id: "c3",
-					order_id: "venue-c3",
-					mode: "live",
-					created_at: new Date("2026-12-14T00:00:00Z"),
-					updated_at: new Date("2026-12-14T00:00:00Z"),
-					attributes: { condition_id: cond },
-				},
-			]),
+			listMakerRecoveryPage,
 			recordMakerCancelAck: vi.fn(),
 			updateStatus,
 		} as never;
+		const clock = () => new Date("2026-12-14T00:01:00Z");
+
 		const readTrades = vi.fn().mockResolvedValue({
 			orderId: "venue-c3",
 			filledShares: 0,
@@ -1490,6 +1492,7 @@ describe("maker recovery", () => {
 		expect(
 			await recoverMakerOrders({
 				ledger,
+				clock,
 				billingAccountId: "acct",
 				mode: "live",
 				report: vi.fn(),
@@ -1498,12 +1501,29 @@ describe("maker recovery", () => {
 				listOpenOrders: vi.fn(async () => [{ orderId: "venue-c3" }]),
 				readTrades,
 			}),
-		).toBe(true);
+		).toBe(false);
 		expect(updateStatus).not.toHaveBeenCalled();
+
+		listMakerRecoveryPage.mockResolvedValue([
+			{
+				...row,
+				attributes: {
+					...row.attributes,
+					maker_cancel_ack: {
+						source: "venue_cancel_ack",
+						billing_account_id: "acct",
+						mode: "live",
+						order_id: "venue-c3",
+						observed_at: "2026-12-14T00:00:00Z",
+					},
+				},
+			},
+		]);
 
 		expect(
 			await recoverMakerOrders({
 				ledger,
+				clock,
 				billingAccountId: "acct",
 				mode: "live",
 				report: vi.fn(),

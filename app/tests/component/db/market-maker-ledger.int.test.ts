@@ -1182,7 +1182,6 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		);
 		nowMs = 31000;
 		await runReconcileOnce(deps);
-		expect(trades).toHaveBeenCalledOnce();
 		expect(await h.read()).toMatchObject({
 			status: "canceled",
 			attributes: {
@@ -1193,8 +1192,15 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
 			0,
 		);
+		const resolved = await h.read();
 		await runReconcileOnce(deps);
-		expect(trades).toHaveBeenCalledOnce();
+		expect(await h.read()).toEqual(resolved);
+		const repeated = await h.read();
+		expect(Number(repeated?.shares ?? 0)).toBe(0);
+		expect(Number(repeated?.attributes?.filled_size_usdc ?? 0)).toBe(0);
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			0,
+		);
 	});
 
 	it("accepts newer partial accounting on a canceled pending order while retaining its increased protection", async () => {
@@ -2131,7 +2137,12 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			status: "canceled",
 			fill_accounting_pending: known,
 		});
-		const advanced = advanceFillAccountingPending(known, 5, 3000);
+		// This six-decimal pair has a representable shortfall below 1e-6.
+		const matchedFloor = 5.000004;
+		const recordedShares = 5.000003;
+		const recordedCost = recordedShares * 0.44;
+		expect(matchedFloor - recordedShares).toBeLessThanOrEqual(1e-6);
+		const advanced = advanceFillAccountingPending(known, matchedFloor, 3000);
 		await h.ledger.updateStatus({
 			client_order_id: h.clientOrderId,
 			status: "canceled",
@@ -2141,16 +2152,16 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			client_order_id: h.clientOrderId,
 			order_id: h.orderId,
 			status: "filled" as const,
-			total_shares: 5,
+			total_shares: recordedShares,
 			fill_price: 0.44,
-			filled_size_usdc: 2.2,
+			filled_size_usdc: recordedCost,
 			realized_fill_source: "paper_order_receipt" as const,
 		};
 		await expect(
 			h.ledger.updateStatus({
 				...settlement,
 				fill_accounting_resolution: {
-					matchedShares: 5,
+					matchedShares: recordedShares,
 					complete: true,
 					expectedPending: known,
 				},
@@ -2163,7 +2174,7 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			...settlement,
 			fill_accounting_pending: advanced,
 			fill_accounting_resolution: {
-				matchedShares: 5,
+				matchedShares: recordedShares,
 				complete: true,
 				expectedPending: advanced,
 			},
@@ -2172,14 +2183,17 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			...settlement,
 			fill_accounting_pending: advanced,
 			fill_accounting_resolution: {
-				matchedShares: 5,
+				matchedShares: recordedShares,
 				complete: true,
 				expectedPending: advanced,
 			},
 		});
 		expect(await h.read()).toMatchObject({
 			status: "filled",
-			attributes: { fill_accounting_pending: null, filled_size_usdc: 2.2 },
+			attributes: {
+				fill_accounting_pending: null,
+				filled_size_usdc: recordedCost,
+			},
 		});
 		const completed = await h.read();
 		for (const status of ["partial", "open", "pending", "canceled"] as const) {
@@ -2229,8 +2243,8 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 					positionIncluded: false,
 					shares: 0,
 					costUsdc: 0,
-					recordedShares: 5,
-					recordedCostUsdc: 2.2,
+					recordedShares,
+					recordedCostUsdc: recordedCost,
 					recordedFillSource: "paper_order_receipt",
 				},
 			],
@@ -2264,8 +2278,11 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		});
 		expect(await h.read()).toMatchObject({
 			status: "filled",
-			shares: "5.00000000",
-			attributes: { fill_accounting_pending: increased, filled_size_usdc: 2.2 },
+			shares: recordedShares.toFixed(8),
+			attributes: {
+				fill_accounting_pending: increased,
+				filled_size_usdc: recordedCost,
+			},
 		});
 		await expect(
 			h.ledger.updateStatus({

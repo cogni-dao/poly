@@ -102,11 +102,12 @@ export async function recoverMakerOrders(deps: {
 		row: LedgerRow;
 		orderId: string;
 		cancelProven: boolean;
+		cancelAckObservedAtMs: number;
 		pendingFillAccounting: boolean;
 		isNotFound: boolean;
 		expectedMatchedShares: number | null;
 		marker: FillAccountingPending | null;
-	}): Promise<"resolved" | "unconfirmed"> => {
+	}): Promise<"resolved" | "unconfirmed" | "resting"> => {
 		if (!deps.readTrades || (!opts.isNotFound && !opts.pendingFillAccounting)) {
 			return "unconfirmed";
 		}
@@ -117,7 +118,11 @@ export async function recoverMakerOrders(deps: {
 		if (!conditionId || !openPromise) return "unconfirmed";
 		try {
 			const openIds = await openPromise;
-			if (openIds.has(opts.orderId)) return "unconfirmed";
+			if (openIds.has(opts.orderId))
+				return opts.cancelProven &&
+					openOrderReadStartedAtMs < opts.cancelAckObservedAtMs
+					? "unconfirmed"
+					: "resting";
 			if (opts.isNotFound && opts.marker && isPendingResting(opts.marker)) {
 				const restingAtMs = opts.marker.restingObservedAtMs ?? 0;
 				if (openOrderReadStartedAtMs <= restingAtMs) return "unconfirmed";
@@ -146,6 +151,7 @@ export async function recoverMakerOrders(deps: {
 					? { afterSec: Math.floor(createdMs / 1000) - TRADE_READ_SLACK_SEC }
 					: {}),
 			});
+			const tradeReadReturnedAtMs = clock().getTime();
 			if (fills.orderId !== opts.orderId) return "unconfirmed";
 			if (
 				!Number.isFinite(fills.filledShares) ||
@@ -180,7 +186,7 @@ export async function recoverMakerOrders(deps: {
 							...advanceFillAccountingPending(
 								opts.marker,
 								fills.filledShares,
-								clock().getTime(),
+								tradeReadReturnedAtMs,
 							),
 							quantityConflict: true,
 						},
@@ -198,11 +204,13 @@ export async function recoverMakerOrders(deps: {
 					(!opts.pendingFillAccounting && !opts.marker) ||
 					(floor > 0 &&
 						(opts.expectedMatchedShares !== null
-							? Math.abs(opts.expectedMatchedShares - floor) <= tolerance
+							? Math.abs(opts.expectedMatchedShares - floor) <= tolerance &&
+								Math.abs(fills.filledShares - opts.expectedMatchedShares) <=
+									Math.max(1e-6, opts.expectedMatchedShares * 1e-9)
 							: opts.marker?.quantityConflict !== true) &&
 						Math.abs(fills.filledShares - floor) <= tolerance);
 				if (!complete && !opts.marker) return "unconfirmed";
-				const nowMs = clock().getTime();
+				const nowMs = tradeReadReturnedAtMs;
 				const marker =
 					opts.marker && fills.filledShares > floor + tolerance
 						? {
@@ -249,42 +257,45 @@ export async function recoverMakerOrders(deps: {
 				});
 				return complete ? "resolved" : "unconfirmed";
 			}
-			// A zero tape may settle only an unknown floor, after an exact cancel
-			// acknowledgment has settled. Positive facts never enter this path.
+			// Final zero accounting needs a settled exact cancel before the read
+			// starts. Row age and a same-pass acknowledgment cannot prove it.
+			const rawAck = opts.row.attributes?.maker_cancel_ack;
+			const ack =
+				rawAck && typeof rawAck === "object"
+					? (rawAck as Record<string, unknown>)
+					: null;
+			const ackMs =
+				typeof ack?.observed_at === "string"
+					? Date.parse(ack.observed_at)
+					: Number.NaN;
+			const ackStartedAtMs =
+				typeof ack?.observation_started_at_ms === "number"
+					? ack.observation_started_at_ms
+					: opts.marker?.restingObservedAtMs
+						? Number.NaN
+						: ackMs;
+			if (
+				deps.mode !== "live" ||
+				opts.expectedMatchedShares !== null ||
+				fills.filledUsdc !== 0 ||
+				fills.fillPrice !== null ||
+				fills.tradeIds.length !== 0 ||
+				ack?.source !== "venue_cancel_ack" ||
+				ack.billing_account_id !== deps.billingAccountId ||
+				ack.mode !== deps.mode ||
+				ack.order_id !== opts.orderId ||
+				!Number.isFinite(ackMs) ||
+				tradeReadStartedAtMs - ackMs < ZERO_FILL_SETTLE_MS ||
+				!Number.isFinite(ackStartedAtMs) ||
+				ackStartedAtMs <= 0 ||
+				ackStartedAtMs > ackMs ||
+				ackStartedAtMs <= (opts.marker?.restingObservedAtMs ?? 0)
+			)
+				return "unconfirmed";
 			if (opts.marker) {
-				const rawAck = opts.row.attributes?.maker_cancel_ack;
-				const ack =
-					rawAck && typeof rawAck === "object"
-						? (rawAck as Record<string, unknown>)
-						: null;
-				const ackMs =
-					typeof ack?.observed_at === "string"
-						? Date.parse(ack.observed_at)
-						: Number.NaN;
-				const ackStartedAtMs =
-					typeof ack?.observation_started_at_ms === "number"
-						? ack.observation_started_at_ms
-						: opts.marker.restingObservedAtMs
-							? Number.NaN
-							: ackMs;
 				if (
-					deps.mode !== "live" ||
 					!canResolveUnknownPendingZero(opts.row, opts.marker) ||
-					opts.expectedMatchedShares !== null ||
-					isPendingResting(opts.marker) ||
-					fills.filledUsdc !== 0 ||
-					fills.fillPrice !== null ||
-					fills.tradeIds.length !== 0 ||
-					ack?.source !== "venue_cancel_ack" ||
-					ack.billing_account_id !== deps.billingAccountId ||
-					ack.mode !== deps.mode ||
-					ack.order_id !== opts.orderId ||
-					!Number.isFinite(ackMs) ||
-					tradeReadStartedAtMs - ackMs < ZERO_FILL_SETTLE_MS ||
-					!Number.isFinite(ackStartedAtMs) ||
-					ackStartedAtMs <= 0 ||
-					ackStartedAtMs > ackMs ||
-					ackStartedAtMs <= (opts.marker.restingObservedAtMs ?? 0)
+					isPendingResting(opts.marker)
 				)
 					return "unconfirmed";
 				await deps.ledger.updateStatus({
@@ -307,16 +318,22 @@ export async function recoverMakerOrders(deps: {
 				});
 				return "resolved";
 			}
-			if (opts.pendingFillAccounting || opts.expectedMatchedShares !== null)
+			if (
+				opts.pendingFillAccounting ||
+				![
+					opts.row.executed_shares,
+					opts.row.attributes?.total_shares,
+					opts.row.attributes?.filled_size_usdc,
+				].every(
+					(value) =>
+						value == null ||
+						((typeof value === "number" ||
+							(typeof value === "string" &&
+								/^[0-9]+(?:\.[0-9]+)?$/.test(value))) &&
+							Number(value) === 0),
+				)
+			)
 				return "unconfirmed";
-			const updatedMs =
-				opts.row.updated_at instanceof Date
-					? opts.row.updated_at.getTime()
-					: Number.NaN;
-			const settledQuiet =
-				Number.isFinite(updatedMs) &&
-				clock().getTime() - updatedMs >= ZERO_FILL_SETTLE_MS;
-			if (!opts.cancelProven && !settledQuiet) return "unconfirmed";
 			await deps.ledger.updateStatus({
 				client_order_id: opts.row.client_order_id,
 				order_id: opts.orderId,
@@ -449,6 +466,7 @@ export async function recoverMakerOrders(deps: {
 							savedAckStartedAtMs > 0 &&
 							savedAckStartedAtMs <= savedAckMs &&
 							savedAckStartedAtMs > (marker?.restingObservedAtMs ?? 0);
+						let cancelAckObservedAtMs = savedAckMs;
 						if (!cancelProven) {
 							const cancelStartedAtMs = clock().getTime();
 							const outcome = await deps.cancel(row.order_id).catch(() => {
@@ -458,12 +476,13 @@ export async function recoverMakerOrders(deps: {
 							if (outcome?.status === "canceled") {
 								if (!deps.ledger.recordMakerCancelAck)
 									throw new Error("maker_cancel_ack_store_unavailable");
+								cancelAckObservedAtMs = clock().getTime();
 								await deps.ledger.recordMakerCancelAck({
 									billingAccountId: deps.billingAccountId,
 									mode: deps.mode,
 									clientOrderId: row.client_order_id,
 									orderId: row.order_id,
-									observedAt: clock().toISOString(),
+									observedAt: new Date(cancelAckObservedAtMs).toISOString(),
 									observationStartedAtMs: cancelStartedAtMs,
 								});
 								cancelProven =
@@ -637,6 +656,7 @@ export async function recoverMakerOrders(deps: {
 								row: { ...row, status: effectiveStatus },
 								orderId: row.order_id,
 								cancelProven,
+								cancelAckObservedAtMs,
 								pendingFillAccounting,
 								isNotFound,
 								expectedMatchedShares,
@@ -644,6 +664,7 @@ export async function recoverMakerOrders(deps: {
 							});
 							if (resolved === "resolved") continue;
 							if (
+								resolved === "resting" ||
 								pendingFillAccounting ||
 								marker ||
 								!cancelProven ||
@@ -699,6 +720,7 @@ export async function recoverMakerOrders(deps: {
 									row,
 									orderId: row.order_id,
 									cancelProven,
+									cancelAckObservedAtMs,
 									pendingFillAccounting: false,
 									isNotFound: true,
 									expectedMatchedShares: null,

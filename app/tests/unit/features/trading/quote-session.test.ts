@@ -4726,6 +4726,170 @@ describe("matched maker accounting protection", () => {
 			await h.session.stop();
 		},
 	);
+	it.each([
+		{ delta: -0.000005, conflict: false, authoritative: 10000, complete: true },
+		{ delta: 0.000005, conflict: false, authoritative: 10000, complete: true },
+		{ delta: -0.000005, conflict: true, authoritative: 10000, complete: true },
+		{ delta: 0.000005, conflict: true, authoritative: 10000, complete: true },
+		{ delta: -0.00002, conflict: false, authoritative: 10000, complete: false },
+		{ delta: 0.00002, conflict: false, authoritative: 10000, complete: false },
+		// Each read agrees with the old floor, but the reads disagree with each other.
+		{
+			delta: 0.000009,
+			conflict: false,
+			authoritative: 9999.999991,
+			complete: false,
+		},
+	])(
+		"matches adapter tolerance for tape recovery $delta / conflict $conflict / authoritative $authoritative",
+		async ({ delta, conflict, authoritative, complete }) => {
+			const pending = marker({
+				matchedShares: 10000,
+				quantityConflict: conflict,
+				firstPositiveAtMs: 900_000,
+				latestMatchedIncreaseAtMs: 950_000,
+			});
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: async () => snapshot(0, pending),
+				decide: () => decision({ signature: "hold", orders: [] }),
+				getOrder: async (orderId) => {
+					throw Object.assign(new Error("pending"), {
+						code: "fill_accounting_pending",
+						orderId,
+						venueStatus: "filled",
+						matchedShares: authoritative,
+						limitPrice: 0.36,
+					});
+				},
+				getOrderFillsFromTrades: async (orderId) => ({
+					orderId,
+					filledShares: 10000 + delta,
+					filledUsdc: 3400,
+					fillPrice: 3400 / (10000 + delta),
+					tradeIds: ["trade"],
+				}),
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			const write = h.updateStatusCalls.at(-1);
+			expect(write).toMatchObject({
+				status: complete ? "filled" : "canceled",
+				total_shares: 10000 + delta,
+				filled_size_usdc: 3400,
+			});
+			if (complete) {
+				expect(write?.fill_accounting_resolution).toMatchObject({
+					matchedShares: 10000,
+					complete: true,
+				});
+				expect(write?.fill_accounting_pending).toMatchObject({
+					latestMatchedIncreaseAtMs: 950_000,
+				});
+			} else expect(write?.fill_accounting_resolution).toBeUndefined();
+			await h.session.stop();
+		},
+	);
+	it.each([-0.00002, -0.000005, 0.000005, 0.00002])(
+		"adopts peer completion only within the relative quantity tolerance: %s",
+		(delta) => {
+			const pending = marker({ matchedShares: 10000, quantityConflict: true });
+			const local = {
+				clientOrderId: "coid",
+				orderId: "ord-1",
+				tokenId: A,
+				shares: 10000,
+				costUsdc: 3600,
+				verifiedShares: 2,
+				verifiedCostUsdc: 0.68,
+				observedAtMs: 20_000,
+				recordedAtMs: null,
+				provisional: true,
+				accountingConflict: true,
+				recovery: pending,
+			};
+			const value = snapshot(10000 + delta, pending);
+			if (value.status !== "available") throw new Error("fixture");
+			value.pending = [];
+			const included = value.orderContributions[0];
+			if (!included) throw new Error("fixture");
+			Object.assign(included, {
+				status: "filled",
+				unresolved: false,
+				resolvedPending: pending,
+			});
+			const rows = withSessionFillSnapshot(value, [local], TARGET);
+			if (Math.abs(delta) < 0.00001) {
+				expect(rows?.[0]?.executed_shares).toBe(10000 + delta);
+				expect(rows?.[0]?.executed_usdc).toBe((10000 + delta) * 0.34);
+			} else expect(rows).toBeNull();
+		},
+	);
+	it.each([-0.000005, 0.000005])(
+		"retains verified consideration for tolerated quantity corrections: %s",
+		(delta) => {
+			const pending = marker({ matchedShares: 10000 });
+			const fill = pendingAccountingFill(pending);
+			if (!fill) throw new Error("fixture");
+			const rows = withSessionFillSnapshot(
+				snapshot(10000 + delta, pending),
+				[
+					{
+						...fill,
+						verifiedShares: 10000,
+						verifiedCostUsdc: 3500,
+					},
+				],
+				TARGET,
+			);
+			expect(rows?.[0]?.executed_usdc).toBeGreaterThanOrEqual(3500);
+			expect(rows?.[0]?.executed_shares).toBeGreaterThanOrEqual(10000);
+		},
+	);
+	it.each([-0.000005, 0.000005, -0.00002])(
+		"resolves terminal receipts only within the relative matched floor: %s",
+		async (delta) => {
+			const pending = marker({
+				matchedShares: 10000,
+				firstPositiveAtMs: 900_000,
+				latestMatchedIncreaseAtMs: 950_000,
+				nonRestingObservedAtMs: 950_000,
+			});
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: async () => snapshot(0, pending),
+				decide: () => decision({ signature: "hold", orders: [] }),
+				getOrder: async (orderId) => ({
+					found: {
+						order_id: orderId,
+						client_order_id: "coid",
+						status: "filled",
+						total_shares: 10000 + delta,
+						filled_size_usdc: 3400,
+						fill_price: 3400 / (10000 + delta),
+						submitted_at: new Date(900_000).toISOString(),
+						attributes: { realizedFillSource: "clob_associated_trades" },
+					},
+				}),
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			if (delta > -0.00001)
+				expect(
+					h.updateStatusCalls.at(-1)?.fill_accounting_resolution,
+				).toMatchObject({ complete: true, matchedShares: 10000 + delta });
+			else expect(h.updateStatusCalls).toHaveLength(0);
+			await h.session.stop();
+		},
+	);
 	it("adopts exact peer completion without another venue quantity read or another pause", async () => {
 		const conflicted = marker({
 			quantityConflict: true,

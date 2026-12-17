@@ -72,7 +72,7 @@ function setup(
 							limitPrice: 0.7,
 						}),
 					),
-		listOpenOrders: vi.fn(async () => []),
+		listOpenOrders: vi.fn(async (): Promise<Array<{ orderId: string }>> => []),
 		readTrades: vi.fn(async () => ({
 			orderId: "venue",
 			filledShares: shares,
@@ -434,7 +434,6 @@ describe("maker stop delayed fill recovery", () => {
 					},
 				});
 				if (offset <= 2000) {
-					expect(h.updateStatus).toHaveBeenCalledTimes(1);
 					const protectedUpdate = h.updateStatus.mock.calls[0]?.[0];
 					expect(protectedUpdate).toMatchObject({
 						status: kind === "receipt" ? "partial" : "open",
@@ -527,5 +526,213 @@ describe("maker stop delayed fill recovery", () => {
 				([update]) => update.fill_accounting_resolution === undefined,
 			),
 		).toBe(true);
+	});
+	it.each(["refused", "same_pass", "settling", "settled"] as const)(
+		"no-marker zero accounting requires a settled saved acknowledgment: %s",
+		async (kind) => {
+			const h = setup(0, null, null, "open");
+			const ackMs = Date.parse("2026-12-16T00:00:00Z");
+			const list = h.args.ledger.listMakerRecoveryPage;
+			if (!list) throw new Error("missing test recovery listing");
+			if (kind === "refused" || kind === "same_pass")
+				h.args.ledger.listMakerRecoveryPage = async (input) =>
+					(await list(input)).map((row) => ({
+						...row,
+						attributes: { ...row.attributes, maker_cancel_ack: undefined },
+					}));
+			if (kind === "same_pass") {
+				h.args.cancel.mockResolvedValue({ status: "canceled" });
+				h.args.ledger.recordMakerCancelAck = vi.fn(async () => {});
+			}
+			const stopped = await recoverMakerOrders({
+				...h.args,
+				clock: () => new Date(ackMs + (kind === "settling" ? 29_999 : 30_000)),
+			});
+			expect(stopped).toBe(kind !== "refused");
+			const final = h.updateStatus.mock.calls.find(
+				([update]) => update.final_order_observation,
+			)?.[0];
+			if (kind === "settled")
+				expect(final).toMatchObject({
+					filled_size_usdc: 0,
+					final_order_observation: { fill_evidence: "clob_order_trades_zero" },
+				});
+			else expect(final).toBeUndefined();
+		},
+	);
+	it.each(["executed_shares", "total_shares", "filled_size_usdc"] as const)(
+		"no-marker zero cannot erase accepted positive %s",
+		async (field) => {
+			const h = setup(0, null, null);
+			const list = h.args.ledger.listMakerRecoveryPage;
+			if (!list) throw new Error("missing test recovery listing");
+			h.args.ledger.listMakerRecoveryPage = async (input) =>
+				(await list(input)).map((row) => ({
+					...row,
+					...(field === "executed_shares" ? { executed_shares: 2 } : {}),
+					attributes: {
+						...row.attributes,
+						...(field !== "executed_shares" ? { [field]: 2 } : {}),
+					},
+				}));
+			await recoverMakerOrders({
+				...h.args,
+				clock: () => new Date("2026-12-16T00:01:00Z"),
+			});
+			expect(
+				h.updateStatus.mock.calls.some(
+					([update]) => update.final_order_observation !== undefined,
+				),
+			).toBe(false);
+		},
+	);
+	it("a larger tape records the return time before deferred ledger work once", async () => {
+		const h = setup(7, 5);
+		let now = 5000;
+		h.args.readTrades.mockImplementation(async () => {
+			now = 6000;
+			return {
+				orderId: "venue",
+				filledShares: 7,
+				filledUsdc: 4.2,
+				fillPrice: 0.6,
+				tradeIds: ["trade"],
+			};
+		});
+		h.updateStatus.mockImplementation(async () => {
+			now += 1000;
+		});
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(now) }),
+		).toBe(false);
+		const pendingWrites = h.updateStatus.mock.calls
+			.map(
+				([update]) =>
+					update.fill_accounting_pending as FillAccountingPending | undefined,
+			)
+			.filter((pending) => pending?.matchedShares === 7);
+		expect(pendingWrites.length).toBeGreaterThan(0);
+		expect(
+			pendingWrites.every(
+				(pending) => pending?.latestMatchedIncreaseAtMs === 6000,
+			),
+		).toBe(true);
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "canceled",
+			total_shares: 7,
+			filled_size_usdc: 4.2,
+			fill_accounting_pending: { quantityConflict: true },
+		});
+	});
+	it("a no-marker trade read started before settlement cannot finalize after a delayed return", async () => {
+		const h = setup(0, null, null);
+		let now = Date.parse("2026-12-16T00:00:20Z");
+		h.args.readTrades.mockImplementation(async () => {
+			now += 20_000;
+			return {
+				orderId: "venue",
+				filledShares: 0,
+				filledUsdc: 0,
+				fillPrice: null,
+				tradeIds: [],
+			};
+		});
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(now) }),
+		).toBe(true);
+		expect(
+			h.updateStatus.mock.calls.some(
+				([update]) => update.final_order_observation !== undefined,
+			),
+		).toBe(false);
+	});
+	it.each(["cost", "price", "trade_ids", "listing_failure"] as const)(
+		"no-marker malformed or unavailable zero evidence stays unresolved: %s",
+		async (kind) => {
+			const h = setup(0, null, null);
+			if (kind === "listing_failure")
+				h.args.listOpenOrders.mockRejectedValue(new Error("unavailable"));
+			else
+				h.args.readTrades.mockResolvedValue({
+					orderId: "venue",
+					filledShares: 0,
+					filledUsdc: kind === "cost" ? 1 : 0,
+					fillPrice: kind === "price" ? 0.6 : null,
+					tradeIds: kind === "trade_ids" ? ["trade"] : [],
+				});
+			expect(
+				await recoverMakerOrders({
+					...h.args,
+					clock: () => new Date("2026-12-16T00:01:00Z"),
+				}),
+			).toBe(true);
+			expect(
+				h.updateStatus.mock.calls.some(
+					([update]) => update.final_order_observation !== undefined,
+				),
+			).toBe(false);
+		},
+	);
+	it("requires direct authoritative quantity and tape to agree within one tolerance", async () => {
+		const h = setup(10000.000009, 9999.999991, {
+			...marker,
+			matchedShares: 10000,
+		});
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+		).toBe(false);
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "canceled",
+			total_shares: 10000.000009,
+		});
+		expect(
+			h.updateStatus.mock.calls.some(
+				([update]) => update.fill_accounting_resolution !== undefined,
+			),
+		).toBe(false);
+	});
+	it("a cached open listing started before a newer cancel does not undo genuine stop", async () => {
+		const h = setup(0, null, null, "open");
+		const list = h.args.ledger.listMakerRecoveryPage;
+		if (!list) throw new Error("missing test recovery listing");
+		const [row] = await list({ billingAccountId: "account", mode: "live" });
+		if (!row) throw new Error("missing test recovery row");
+		h.args.ledger.listMakerRecoveryPage = async () => [
+			{
+				...row,
+				attributes: { ...row.attributes, maker_cancel_ack: undefined },
+			},
+			{
+				...row,
+				client_order_id: "client2",
+				order_id: "venue2",
+				attributes: { ...row.attributes, maker_cancel_ack: undefined },
+			},
+		];
+		let now = 1000;
+		let listingStarted!: () => void;
+		const listing = new Promise<void>((resolve) => {
+			listingStarted = resolve;
+		});
+		h.args.cancel.mockImplementation(async (orderId: string) => {
+			if (orderId === "venue2") {
+				await listing;
+				now = 2000;
+			}
+			return { status: "canceled" };
+		});
+		h.args.ledger.recordMakerCancelAck = vi.fn(async () => {});
+		h.args.listOpenOrders.mockImplementation(async () => {
+			listingStarted();
+			return [{ orderId: "venue2" }];
+		});
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(now) }),
+		).toBe(true);
+		expect(
+			h.updateStatus.mock.calls.some(
+				([update]) => update.final_order_observation !== undefined,
+			),
+		).toBe(false);
 	});
 });
