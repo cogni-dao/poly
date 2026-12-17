@@ -736,6 +736,7 @@ class Sidecar:
                 "side": req.side,
                 "size_usdc": req.size_usdc,
                 "limit_price": req.limit_price,
+                **({"token_id": req.token_id} if req.maker_post_only else {}),
             },
         )
         return _to_receipt(st)

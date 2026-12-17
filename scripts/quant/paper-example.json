@@ -1,0 +1,40 @@
+{
+	"alias": "proof-01",
+	"experimentId": "experiment-01",
+	"arm": "proof-01",
+	"stopPolicy": "first_order",
+	"stopAt": "2030-01-01T00:00:00.000Z",
+	"buildSha": "REVIEWED_BUILD_SHA",
+	"tokenIds": ["YES_TOKEN_ID", "NO_TOKEN_ID"],
+	"config": {
+		"market": { "kind": "condition", "conditionId": "CONDITION_ID" },
+		"maxMarkets": 1,
+		"config": {
+			"observationSlots": 6,
+			"lookaheadMs": 3600000,
+			"firstEntryWindowMs": 30000,
+			"pairSum": 0.96,
+			"levels": 1,
+			"sizeShares": 10,
+			"maxSpreadCents": 10,
+			"inventoryCapShares": 10,
+			"marketCapUsd": 60,
+			"realizedLegCap": false,
+			"engineVersion": "v1",
+			"cancelP95Ms": 181,
+			"filledLegPauseMs": 30000,
+			"requoteTicks": 2,
+			"minHalfSpreadCents": 2,
+			"velocityPauseCents": 3,
+			"minFairPrice": 0.2,
+			"maxFairPrice": 0.8,
+			"maxUnhedgedCostUsd": 20,
+			"maxHedgePairSum": 1.01
+		},
+		"risk": {
+			"nightLossStopUsd": 50,
+			"lossBudgetUsd": 100,
+			"maxOpenCostUsd": 120
+		}
+	}
+}
