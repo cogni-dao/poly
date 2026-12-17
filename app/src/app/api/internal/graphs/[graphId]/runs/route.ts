@@ -33,14 +33,14 @@ import {
 import { AnalyticsEvents, capture } from "@cogni/node-shared";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { beginMakerReview } from "@/app/_facades/ai/maker-review.server";
 import {
   persistAssistantThenPublishTerminal,
   TerminalPublicationError,
 } from "@/app/_lib/ai/durable-chat-terminal";
-import { beginMakerReview, isMakerReview } from "@/bootstrap/ai/maker-review";
-import { makerReviewFailure } from "@/features/capability-plane/maker-review";
 import { verifyChatActor } from "@/bootstrap/chat-actor-proof";
 import { getContainer } from "@/bootstrap/container";
+import { isMakerReview, makerReviewFailure } from "@/features/capability-plane/maker-review";
 import {
   createGraphExecutor,
   createScopedGraphExecutor,

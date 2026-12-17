@@ -13,6 +13,10 @@ const h = vi.hoisted(() => ({
 	prepare: vi.fn(),
 	finish: vi.fn(),
 	authorize: vi.fn(),
+	resolve: vi.fn(),
+}));
+vi.mock("@/bootstrap/maker-review.factory", () => ({
+	resolveMakerReviewDeps: h.resolve,
 }));
 vi.mock("@/features/agent-grants/authorization", () => ({
 	authorize: h.authorize,
@@ -24,31 +28,13 @@ vi.mock("@cogni/poly-graphs", async (original) => ({
 	finishMakerReview: h.finish,
 }));
 
+import { beginMakerReview } from "@/app/_facades/ai/maker-review.server";
 import {
 	isMakerReview,
+	type MakerReviewDeps,
 	makerReviewFailure,
-	beginMakerReview as runReview,
 } from "@/features/capability-plane/maker-review";
 import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
-
-const beginMakerReview = (input: {
-	accountId: string;
-	userId: string;
-	runId: string;
-}) =>
-	runReview(
-		{
-			metrics: { read: h.metric } as never,
-			knowledge: { getKnowledge: h.knowledge } as never,
-			workItems: { list: h.work } as never,
-			store: { claim: h.claim, save: h.save, release: h.release },
-			plannerDigest: "46037dc0cb10916235b0bf6daabd09145b240b58",
-			parseParams: (p) => p as never,
-			invalidAggregate: () => false,
-			readAggregate: h.read,
-		},
-		input,
-	);
 
 const accountId = "00000000-0000-4000-8000-000000000001";
 const args = { accountId, userId: "user", runId: "run" };
@@ -68,6 +54,16 @@ const row = {
 };
 beforeEach(() => {
 	vi.resetAllMocks();
+	h.resolve.mockReturnValue({
+		metrics: { read: h.metric } as never,
+		knowledge: { getKnowledge: h.knowledge } as never,
+		workItems: { list: h.work } as never,
+		store: { claim: h.claim, save: h.save, release: h.release },
+		plannerDigest: "46037dc0cb10916235b0bf6daabd09145b240b58",
+		parseParams: (p) => p as never,
+		invalidAggregate: () => false,
+		readAggregate: h.read,
+	} satisfies MakerReviewDeps);
 	h.metric.mockResolvedValue({
 		viewState: "ok",
 		definition: {
@@ -164,6 +160,7 @@ describe("maker review host", () => {
 		h.prepare.mockReturnValue({ kind: "skip", reason: "unchanged" });
 		const result = await beginMakerReview(args);
 		expect(result.kind).toBe("skip");
+		expect(h.resolve).toHaveBeenCalledWith(args);
 		expect(h.knowledge).not.toHaveBeenCalled();
 		await result.release();
 		expect(h.release).toHaveBeenCalledWith("lease");

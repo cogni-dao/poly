@@ -10,45 +10,38 @@ import {
 import { NODE_AI_PRINCIPAL_ID } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
 import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime/planner-digest";
-import { beginMakerReview as runMakerReview } from "@/features/capability-plane/maker-review";
+import type { MakerReviewDeps } from "@/features/capability-plane/maker-review";
 import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
 
-export {
-	isMakerReview,
-	MAKER_REVIEW_PURPOSE,
-} from "@/features/capability-plane/maker-review";
-export function beginMakerReview(args: {
+export function resolveMakerReviewDeps(args: {
 	accountId: string;
 	userId: string;
 	runId: string;
-}) {
+}): MakerReviewDeps {
 	const c = getContainer();
 	const persistence = createMakerReviewPersistence({
 		db: resolveAppDb,
 		...args,
 		principalId: NODE_AI_PRINCIPAL_ID,
 	});
-	return runMakerReview(
-		{
-			metrics: c.goalMetrics,
-			knowledge: c.knowledgeStorePort,
-			workItems: c.workItemQuery,
-			store: createMakerReviewStore({
-				persistence,
-				accountId: args.accountId,
-				principalId: NODE_AI_PRINCIPAL_ID,
-			}),
-			plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
-			parseParams: (input) => {
-				const result = AlgorithmNetPnlParamsSchema.safeParse(input);
-				return result.success ? result.data : null;
-			},
-			invalidAggregate: (a) => algorithmNetPnlRefusal("net_pnl", a) !== null,
-			readAggregate: createNodeAiAlgorithmNetPnlReader({
-				db: resolveAppDb,
-				log: c.log,
-			}),
+	return {
+		metrics: c.goalMetrics,
+		knowledge: c.knowledgeStorePort,
+		workItems: c.workItemQuery,
+		store: createMakerReviewStore({
+			persistence,
+			accountId: args.accountId,
+			principalId: NODE_AI_PRINCIPAL_ID,
+		}),
+		plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+		parseParams: (input) => {
+			const result = AlgorithmNetPnlParamsSchema.safeParse(input);
+			return result.success ? result.data : null;
 		},
-		args,
-	);
+		invalidAggregate: (a) => algorithmNetPnlRefusal("net_pnl", a) !== null,
+		readAggregate: createNodeAiAlgorithmNetPnlReader({
+			db: resolveAppDb,
+			log: c.log,
+		}),
+	};
 }

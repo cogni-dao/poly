@@ -6,6 +6,7 @@
 
 - **Owners:** @derekg1729
 - **Status:** stable
+- **Last reviewed:** 2026-12-17
 
 ## Purpose
 
@@ -54,6 +55,7 @@ operator dependency-cruiser rules do not run in this repository.
 ## Public Surface
 
 - **Exports:**
+  - `resolveMakerReviewDeps(identity)` - App-role persistence and read dependencies for the authenticated maker review facade
   - `verifySystemTenant(serviceAccountService)` - Startup healthcheck: fails fast if cogni_system billing account missing (per SYSTEM_TENANT_STARTUP_CHECK)
   - `startSystemTenantAssertionOnBoot(serviceAccountService)` - Native startup awaits the retained tenant qualification; failures exit 1. Inert in tests
   - `runGovernanceSchedulesSyncJob()` - Job: advisory lock + governance schedule sync via container
