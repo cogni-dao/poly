@@ -6,16 +6,18 @@
  * Purpose: Standardized account-scoped algorithm read/write policy and control
  *   contracts. Separates pure planner config (`MarketMakerPlannerConfigSchema`,
  *   matching `algorithm-registry.ts` `market-maker-config-v6`) from the lane
- *   selection and risk limits (`MarketMakerControlPolicySchema`).
+ *   selection and lane bounds (`MarketMakerControlPolicySchema`).
  * Scope: Pure metadata and Zod schemas only. No handler, DB, env, or container.
  * Invariants:
  *   - DEFAULT_DISABLED: absent row means disabled; no environment seeding.
- *   - RISK_START_COLUMN_AUTHORITY: `canaryStartMs` is NOT part of editable
- *     `config.risk`; `poly_algorithm_controls.risk_start` is the sole risk epoch.
+ *   - RISK_START_COLUMN_AUTHORITY: `poly_algorithm_controls.risk_start` is
+ *     persisted control metadata; bespoke per-algorithm `config.risk` stops
+ *     are purged (`story.5046`) and spend/exposure limits live above algorithms
+ *     at wallet grants (`authorizeIntent`).
  *   - NO_VENUE_IN_POLICY: `venue` is resolved from the account's active wallet
  *     connection, never stored in algorithm policy.
  * Side-effects: none
- * Links: task.1791071091, story.5040, https://poly.cognidao.org/knowledge/capability-plane-contract
+ * Links: task.1791071091, story.5040, story.5046, https://poly.cognidao.org/knowledge/capability-plane-contract
  * @public
  */
 
@@ -109,28 +111,40 @@ export type MarketMakerMarketSelectorConfig = z.infer<
 	typeof MarketMakerMarketSelectorSchema
 >;
 
-export const MarketMakerRiskPolicySchema = z
-	.object({
-		nightLossStopUsd: z.number().positive(),
-		lossBudgetUsd: z.number().positive(),
-		maxOpenCostUsd: z.number().positive(),
-	})
-	.strict();
-
-export type MarketMakerRiskPolicy = z.infer<typeof MarketMakerRiskPolicySchema>;
-
 export const MarketMakerControlPolicySchema = z
 	.object({
 		market: MarketMakerMarketSelectorSchema,
 		config: MarketMakerPlannerConfigSchema,
 		maxMarkets: z.number().int().min(1).max(20),
-		risk: MarketMakerRiskPolicySchema,
 	})
 	.strict();
 
 export type MarketMakerControlPolicy = z.infer<
 	typeof MarketMakerControlPolicySchema
 >;
+
+/**
+ * Strip any legacy `risk` stop object from persisted `poly_algorithm_controls.config`
+ * JSONB (`story.5046`) without mutating the caller's object.
+ */
+export function stripLegacyMarketMakerRisk(raw: unknown): unknown {
+	if (raw && typeof raw === "object" && !Array.isArray(raw) && "risk" in raw) {
+		const { risk: _legacyRisk, ...rest } = raw as Record<string, unknown>;
+		return rest;
+	}
+	return raw;
+}
+
+/**
+ * Parse a persisted or legacy market-maker control policy while gracefully
+ * stripping any legacy `risk` block (`story.5046`) so existing DB rows stay
+ * valid with zero per-algorithm risk stops exposed in `effectiveConfig`.
+ */
+export function parseMarketMakerControlPolicy(raw: unknown) {
+	return MarketMakerControlPolicySchema.safeParse(
+		stripLegacyMarketMakerRisk(raw),
+	);
+}
 
 export const PolyAccountAlgorithmsConfigureInputSchema = z
 	.object({

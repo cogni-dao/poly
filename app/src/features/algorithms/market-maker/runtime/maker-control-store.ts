@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import type { Database } from "@cogni/db-client";
+import { stripLegacyMarketMakerRisk } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 
 export type MakerControlKey = {
@@ -153,7 +154,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					algorithmId: row.algorithm_id,
 					desiredEnabled: row.desired_enabled === 1,
 					revision: row.revision,
-					config: row.config,
+					config: stripLegacyMarketMakerRisk(row.config),
 					riskStart: controlTimestamp(row.risk_start),
 					updatedAt: controlTimestamp(row.updated_at),
 				}));

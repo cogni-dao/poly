@@ -194,7 +194,6 @@ import {
 	startOrderReconciler,
 } from "@/bootstrap/jobs/order-reconciler.job";
 import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
-import { timedMarketMakerRiskExposure } from "@/bootstrap/market-maker-risk-timing";
 import {
 	createAdminCheckNodeAdminAuthority,
 	createApproversNodeAdminAuthority,
@@ -229,7 +228,6 @@ import {
 	createOrderLedger,
 	type DecisionBatchWriter,
 	type OrderLedger,
-	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 } from "@/features/trading";
 import type {
 	AccountService,
@@ -3027,7 +3025,7 @@ function createContainer(): Container {
 				const [
 					{ startMakerControlRuntime },
 					{ createMakerControlStore },
-					{ MarketMakerControlPolicySchema },
+					{ parseMarketMakerControlPolicy },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -3075,7 +3073,6 @@ function createContainer(): Container {
 					gammaModule,
 					sourcesModule,
 					paperModule,
-					riskModule,
 					cancelTelemetryModule,
 					metadataModule,
 				] = await Promise.all([
@@ -3086,7 +3083,6 @@ function createContainer(): Container {
 					import("@/adapters/server/market-data/gamma-live-game"),
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
-					import("@/features/algorithms/market-maker/runtime"),
 					import("@/features/algorithms/market-maker/runtime"),
 					import(
 						"@/features/wallet-analysis/server/poly-market-metadata-service"
@@ -3127,9 +3123,7 @@ function createContainer(): Container {
 					const laneLabel = `${deployEnvironment}:r${control.revision}`;
 					let sources: { close(): Promise<void> } | null = null;
 					try {
-						const parsedPolicy = MarketMakerControlPolicySchema.safeParse(
-							control.config,
-						);
+						const parsedPolicy = parseMarketMakerControlPolicy(control.config);
 						if (!parsedPolicy.success) {
 							skip(laneLabel, "config_invalid");
 							return;
@@ -3162,10 +3156,6 @@ function createContainer(): Container {
 								market: policy.market,
 								config: entryConfig,
 								maxMarkets: policy.maxMarkets,
-								risk: {
-									...policy.risk,
-									canaryStartMs: control.riskStart.getTime(),
-								},
 							};
 						const createdByUserId =
 							await paperModule.createPaperTenantUserResolver({
@@ -3233,46 +3223,8 @@ function createContainer(): Container {
 												"live_nba_moneyline_and_total"
 											? gamma.listMoneylinesAndNbaTotals(window)
 											: gamma.listMoneylines(window),
-							// task.1791071078 — the canary's loss stop, budget and open-cost
-							// cap: the maker's own fills in the ledger, marked at Gamma prices.
-							...(resolvedLane.risk === undefined
-								? {}
-								: {
-										readRisk: riskModule.createMarketMakerRiskReader({
-											limits: resolvedLane.risk,
-											algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-											exposureSince: timedMarketMakerRiskExposure(
-												(args) =>
-													orderLedger.readMakerAlgorithmExposureSince
-														? orderLedger.readMakerAlgorithmExposureSince({
-																billing_account_id: billingAccountId,
-																created_by_user_id: createdByUserId,
-																...args,
-															})
-														: orderLedger
-																.forTenant({
-																	billing_account_id: billingAccountId,
-																	created_by_user_id: createdByUserId,
-																})
-																.algorithmExposureSince(args),
-												{
-													lane: resolvedLane.lane,
-													billingAccountId,
-													implementationRevision: revision,
-													emit: (fields) =>
-														providerLog.info(
-															fields,
-															"maker risk ledger op timing",
-														),
-												},
-											),
-											readMarks: async (conditionIds) => {
-												const rows = await gamma.readMarkets(conditionIds);
-												await gammaMetadata.record(rows);
-												return rows;
-											},
-										}),
-									}),
+							// story.5046: per-algorithm risk stops are purged; wallet grants
+							// (`authorizeIntent`) enforce account spend limits above algorithms.
 							readConditionTokens: async (conditionId) =>
 								(await readGammaMarket(conditionId))?.tokens ?? null,
 							createFeed: (assignment) =>
