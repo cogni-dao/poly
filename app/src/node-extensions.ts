@@ -60,7 +60,6 @@ export const POLY_ACCOUNT_READ_CAPABILITY = "poly.account_read" as const;
  */
 export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
 	"poly.account.algorithms_apply",
-	"poly.account.venue_order_cancel",
 	"poly.account.copy_setup_apply",
 	"poly.copy_trade.targets.create",
 	"poly.copy_trade.targets.update",

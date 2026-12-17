@@ -117,7 +117,6 @@ describe("poly node extensions: the quant read is the shared account:read grant"
     const files = [
       "api/v1/poly/account/copy-setup/route.ts",
       "api/v1/poly/account/algorithms/route.ts",
-      "api/v1/poly/account/venue-open-orders/route.ts",
       "api/v1/poly/copy-trade/targets/route.ts",
       "api/v1/poly/copy-trade/targets/[id]/route.ts",
     ];

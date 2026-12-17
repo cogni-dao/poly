@@ -108,14 +108,7 @@ export type ExecuteAccountWriteArgs<TOperation extends AccountWriteOperation> =
     /** Unvalidated request input; parsed here against `operation.input`. */
     rawInput: unknown;
     eventName: EventName;
-    handler?: AccountWriteHandler<InputOf<TOperation>, OutputOf<TOperation>>;
-    guard?: AccountWriteHandler<InputOf<TOperation>, undefined>;
-    writeExternal?: (
-      input: InputOf<TOperation>,
-      accountId: string,
-      verify: () => Promise<void>,
-      reqId: string
-    ) => Promise<OutputOf<TOperation>>;
+    handler: AccountWriteHandler<InputOf<TOperation>, OutputOf<TOperation>>;
     /** Transport-specific terminal-event fields. Never allowed to suppress the event. */
     extra?: (context: {
       status: AccountWriteStatus;
@@ -138,7 +131,6 @@ class HandlerRefusal extends Error {
 
 /** Thrown inside the transaction when the handler's answer does not satisfy the descriptor. */
 class InvalidOutput extends Error {}
-class AccessChanged extends Error {}
 
 export async function executeAccountWrite<
   TOperation extends AccountWriteOperation,
@@ -202,9 +194,9 @@ export async function executeAccountWrite<
   state.input = input;
   const accountId = accountIdFromInput(input);
 
-  let handled: { data: TOutput | undefined } | null = null;
-  const runTransaction = () =>
-    withTenantScope(
+  let handled: { data: TOutput } | null = null;
+  try {
+    handled = await withTenantScope(
       args.db,
       userActor(toUserId(args.principalId)),
       async (tx) => {
@@ -235,52 +227,19 @@ export async function executeAccountWrite<
 
         if (!access || !accountId) return null;
 
-        const handler = args.writeExternal ? args.guard : args.handler;
-        if (!handler) throw new Error("missing write handler");
-        const result = await handler(tx, input, {
+        const result = await args.handler(tx, input, {
           accountId,
           principalId: args.principalId,
           access,
         });
         if (result.status !== "ok") throw new HandlerRefusal(result);
-        if (args.writeExternal) return { data: undefined };
         // Output is validated INSIDE the transaction: a write whose answer breaks the descriptor rolls back.
         const parsedOutput = args.operation.output.safeParse(result.data);
         if (!parsedOutput.success) throw new InvalidOutput();
         return { data: parsedOutput.data as TOutput };
       }
     );
-  try {
-    handled = await runTransaction();
-    if (handled && args.writeExternal && accountId) {
-      const initialAccess = state.access;
-      const result = await args.writeExternal(
-        input,
-        accountId,
-        async () => {
-          const verified = await runTransaction();
-          if (
-            !verified ||
-            !state.access ||
-            state.access.accessKind !== initialAccess?.accessKind ||
-            state.access.grantId !== initialAccess.grantId
-          ) {
-            state.access = null;
-            throw new AccessChanged();
-          }
-        },
-        args.ctx.reqId
-      );
-      const parsed = args.operation.output.safeParse(result);
-      if (!parsed.success) throw new InvalidOutput();
-      handled = { data: parsed.data as TOutput };
-    }
   } catch (error) {
-    if (error instanceof AccessChanged) {
-      state.refusalCode = "not_found";
-      emit("denied");
-      return { status: "denied" };
-    }
     if (error instanceof InvalidOutput) {
       state.refusalCode = "response_validation_failed";
       emit("invalid_output");
@@ -315,7 +274,7 @@ export async function executeAccountWrite<
     return { status: "denied" };
   }
 
-  const data = handled.data as TOutput;
+  const data = handled.data;
   state.data = data;
   emit("ok");
   return { status: "ok", data, access };

@@ -138,8 +138,6 @@ export const EVENT_NAMES = {
 	// capability, emitted ONLY by `executeAccountRead`.
 	POLY_ACCOUNT_VENUE_OPEN_ORDERS_COMPLETE:
 		"feature.poly_account.venue_open_orders.complete",
-	POLY_ACCOUNT_VENUE_ORDER_CANCEL_COMPLETE:
-		"feature.poly_account.venue_order_cancel.complete",
 	POLY_ACCOUNT_ALGORITHMS_COMPLETE: "feature.poly_account.algorithms.complete",
 	POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE:
 		"feature.poly_account.algorithms_apply.complete",

@@ -37,7 +37,7 @@ Poly-node-scoped Zod route contracts. Carved out of shared `@cogni/node-contract
 
 ## Public Surface
 
-- The account capability catalogs include fresh venue open orders and candidate-a single-order cancellation.
+- The account capability catalogs include fresh venue open orders and derived locks.
 
 The `poly.*.v1.contract.ts` files re-exported via `src/index.ts`:
 

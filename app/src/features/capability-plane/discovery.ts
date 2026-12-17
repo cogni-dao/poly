@@ -191,10 +191,6 @@ const WRITE_DISCOVERY_NAMES: Record<
 	PolyAccountWriteOperationId,
 	{ action: string; endpoint: string }
 > = {
-	"poly.account.venue-order-cancel.v1": {
-		action: "cancelVenueOrder",
-		endpoint: "cancelVenueOrder",
-	},
 	"poly.account.algorithms-apply.v1": {
 		action: "applyAlgorithm",
 		endpoint: "algorithmApply",
