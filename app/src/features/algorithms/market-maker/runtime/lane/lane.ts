@@ -171,6 +171,7 @@ export type MarketMakerStopMode = QuoteSessionStopMode;
 
 export interface MarketMakerStartJobOptions {
 	readonly adoptRestingOrders?: boolean;
+	readonly warmEnteredAtMs?: number;
 	readonly initialLastFillAtByToken?: Readonly<Record<string, number>>;
 	readonly onFillObserved?: (tokenId: string, observedAtMs: number) => void;
 }
@@ -3854,6 +3855,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						const warmFills = lastFillAtByTokenByCondition.get(row.conditionId);
 						const job = deps.startJob(sessionAssignment, facts, undefined, {
 							adoptRestingOrders: true,
+							warmEnteredAtMs: row.enteredAtMs,
 							...(warmFills !== undefined
 								? { initialLastFillAtByToken: warmFills }
 								: {}),

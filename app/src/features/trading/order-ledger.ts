@@ -1168,10 +1168,20 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     SELECT
      (SELECT COALESCE(jsonb_agg(to_jsonb(g)), '[]'::jsonb) FROM (SELECT * FROM grouped ${options ? sql`LIMIT 257` : sql``}) g) AS rows,
      (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'unresolved',unresolved,'createdAtMs',created_at_ms,'resolvedPending',resolved_pending,'zeroProven',zero_proven,'shares',shares,'costUsdc',cost,'status',order_status,'positionLifecycle',position_lifecycle,'positionIncluded',position_included,'recordedShares',recorded_shares,'recordedCostUsdc',recorded_cost,'recordedFillSource',recorded_source)), '[]'::jsonb) FROM projected) AS contributions,
+     ${
+				options?.entry
+					? sql`EXISTS(SELECT 1 FROM exposure
+        WHERE target_id = ${options.entry.targetId} AND algorithm_id = ${options.entry.algorithmId}
+          AND token_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(options.entry.tokenIds)}::jsonb))
+          AND created_at_ms >= ${options.entry.enteredAtMs}
+          AND NULLIF(BTRIM(order_id),'') IS NOT NULL AND order_status <> 'error') AS entry_accepted,`
+					: sql``
+}
      (SELECT COALESCE(jsonb_agg(pending) FILTER (WHERE has_pending), '[]'::jsonb) FROM projected) AS pending
    `);
 			const raw = result[0] as unknown as {
 				rows: MarketExposureRow[];
+				entry_accepted?: boolean;
 				contributions: Array<
 					MarketExposureOrderContribution & { zeroProven: boolean }
 				>;
@@ -1295,6 +1305,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				status: "available",
 				rows,
 				orderContributions: contributions,
+				...(options.entry
+					? { entryAccepted: raw.entry_accepted === true }
+					: {}),
 				pending,
 				complete: true,
 			};
@@ -2854,13 +2867,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 		},
 
-		readMakerMarketExposureSnapshot(args: {
-			billing_account_id: string;
-			created_by_user_id: string;
-			market_id: string;
-			mode: LedgerMode;
-			orderIds?: readonly string[];
-		}): Promise<MakerExposureSnapshot> {
+		readMakerMarketExposureSnapshot(
+			args: MarketExposureRecoveryOptions & {
+				billing_account_id: string;
+				created_by_user_id: string;
+				market_id: string;
+			},
+		): Promise<MakerExposureSnapshot> {
 			if (!args.billing_account_id || !args.created_by_user_id)
 				return Promise.resolve({
 					billingAccountId: args.billing_account_id,
@@ -2874,6 +2887,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				});
 			return runMakerReadTx((tx) =>
 				marketExposureImpl(tx, args.billing_account_id, args.market_id, {
+					...(args.entry ? { entry: args.entry } : {}),
 					mode: args.mode,
 					...(args.orderIds ? { orderIds: args.orderIds } : {}),
 				}),

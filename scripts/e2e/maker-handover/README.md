@@ -25,6 +25,8 @@ container startup, a live game, real CLOB reconciliation, or deployment.
   permission cannot transfer after a crash. An unrelated valid witness survives.
 - `cancel-timeout` loses a writer with a rejected-market cancellation outstanding
   beyond five seconds. Its successor must leave both orders for stop recovery.
+- `pre-dispatch` loses a writer after committing active but before sending any
+  order. The successor cannot create the first order after the entry deadline.
 - `partial` injects one cumulative two-share fill and verifies a single ledger
   contribution after each takeover.
 - `terminal-resting` starts with a stored cancellation and newer resting evidence.

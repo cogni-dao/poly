@@ -3427,7 +3427,10 @@ function createContainer(): Container {
 									facts,
 									...(initialBatch !== undefined ? { initialBatch } : {}),
 									...(options?.adoptRestingOrders === true
-										? { adoptRestingOrders: true }
+										? {
+												adoptRestingOrders: true,
+												warmEnteredAtMs: options.warmEnteredAtMs,
+											}
 										: {}),
 									...(options?.initialLastFillAtByToken !== undefined
 										? {

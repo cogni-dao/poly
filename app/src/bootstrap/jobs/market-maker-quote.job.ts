@@ -154,6 +154,7 @@ export interface MarketMakerQuoteJobDeps {
 	readonly logger: LoggerPort;
 	readonly cancelAggregator?: MakerCancelTelemetrySink;
 	readonly adoptRestingOrders?: boolean;
+	readonly warmEnteredAtMs?: number | undefined;
 	readonly initialLastFillAtByToken?: Readonly<Record<string, number>>;
 	readonly onFillObserved?: (tokenId: string, observedAtMs: number) => void;
 	readonly now?: () => number;
@@ -171,6 +172,18 @@ export function startMarketMakerQuoteJob(
 		billing_account_id: assignment.billingAccountId,
 		created_by_user_id: assignment.createdByUserId,
 	};
+	// An active snapshot precedes the first placement. Its original process-local
+	// dispatch deadline cannot transfer. Only an acknowledged order from this
+	// entry authorizes a successor to continue quoting.
+	const entry =
+		deps.adoptRestingOrders && deps.warmEnteredAtMs !== undefined
+			? {
+					targetId,
+					algorithmId: "poly.market-maker.two-sided",
+					tokenIds: assignment.tokens.map((t) => t.tokenId),
+					enteredAtMs: deps.warmEnteredAtMs,
+				}
+			: undefined;
 	const runtime = createMarketMakerRuntime({
 		assignment,
 		targetId,
@@ -182,6 +195,7 @@ export function startMarketMakerQuoteJob(
 		readMarketExposure: async (orderIds) => {
 			const marketId = `prediction-market:polymarket:${assignment.conditionId}`;
 			const args = {
+				...(entry ? { entry } : {}),
 				billing_account_id: tenant.billing_account_id,
 				created_by_user_id: tenant.created_by_user_id,
 				market_id: marketId,
@@ -193,6 +207,7 @@ export function startMarketMakerQuoteJob(
 			const ledger = deps.ledger.forTenant(tenant);
 			if (ledger.marketExposureSnapshot)
 				return ledger.marketExposureSnapshot(marketId, {
+					...(entry ? { entry } : {}),
 					mode: deps.executionMode,
 					...(orderIds ? { orderIds } : {}),
 				});
@@ -225,6 +240,7 @@ export function startMarketMakerQuoteJob(
 		...(deps.adoptRestingOrders === true
 			? {
 					adoptRestingOrders: true,
+					requireAcceptedEntry: true,
 					onOrdersAdopted: (rows) => runtime.adoptOrders?.(rows),
 				}
 			: {}),

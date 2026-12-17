@@ -706,6 +706,7 @@ describe("maker recovery", () => {
 					mode: "live",
 				};
 				const available = {
+					entryAccepted: true,
 					...identity,
 					status: "available",
 					complete: true,
@@ -823,6 +824,7 @@ describe("maker recovery", () => {
 					logger: log,
 					onFillObserved: fill,
 					adoptRestingOrders: true,
+					warmEnteredAtMs: Date.now() - 2000,
 				});
 				if (failure === "committed fill") {
 					log.info.mockImplementation((fields: { phase: string }) => {

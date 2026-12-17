@@ -227,6 +227,13 @@ export interface FillAccountingPending {
 }
 
 export interface MarketExposureRecoveryOptions {
+	/** Check prior acceptance for this session, including already settled orders. */
+	entry?: {
+		targetId: string;
+		algorithmId: string;
+		tokenIds: readonly string[];
+		enteredAtMs: number;
+	};
 	mode: LedgerMode;
 	/** Client order identities whose exact included contribution is required. */
 	orderIds?: readonly string[];
@@ -264,6 +271,7 @@ export type MakerExposureSnapshot = {
 			status: "available";
 			rows: MarketExposureRow[];
 			orderContributions: MarketExposureOrderContribution[];
+			entryAccepted?: boolean;
 			pending: FillAccountingPending[];
 			complete: true;
 	  }
@@ -1164,13 +1172,13 @@ export interface OrderLedger {
 		created_by_user_id: string;
 		market_id: string;
 	}): Promise<MarketExposureRow[]>;
-	readMakerMarketExposureSnapshot?(args: {
-		billing_account_id: string;
-		created_by_user_id: string;
-		market_id: string;
-		mode: LedgerMode;
-		orderIds?: readonly string[];
-	}): Promise<MakerExposureSnapshot>;
+	readMakerMarketExposureSnapshot?(
+		args: MarketExposureRecoveryOptions & {
+			billing_account_id: string;
+			created_by_user_id: string;
+			market_id: string;
+		},
+	): Promise<MakerExposureSnapshot>;
 	/** story.5041 — explicit self-managed algorithm exposure read on `service_read` pool (off shared `appDb`). */
 	readMakerAlgorithmExposureSince?(args: {
 		billing_account_id: string;

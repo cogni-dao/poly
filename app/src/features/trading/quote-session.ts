@@ -354,6 +354,7 @@ export interface QuoteSessionDeps {
 	readonly fillMemoryMs?: number;
 	/** Adopt live venue orders on initial synchronize() instead of cancelling all. */
 	readonly adoptRestingOrders?: boolean;
+	readonly requireAcceptedEntry?: boolean;
 	/** Generic callback fired when initial synchronize() adopts resting orders. */
 	readonly onOrdersAdopted?: (rows: readonly OpenOrderRow[]) => void;
 	readonly setInterval?: typeof globalThis.setInterval;
@@ -2870,6 +2871,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
+	let acceptedEntry = false;
 	async function restorePendingAccounting(refresh = false): Promise<void> {
 		let snapshot: MakerExposureSnapshot | null;
 		if (deps.readRecoverySnapshot) {
@@ -2896,6 +2898,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			recoveryReadFailed = true;
 			throw new Error("fill_recovery_unavailable");
 		}
+		if (refresh) acceptedEntry = snapshot.entryAccepted === true;
 		// The condition-wide snapshot also covers malformed or stale token ids
 		// that a per-token resting-order read would miss.
 		if (
@@ -3357,6 +3360,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		const rows = await readOpenRows(deps.adoptRestingOrders);
 		if (handingOver) return;
+		if (deps.requireAcceptedEntry && !acceptedEntry) {
+			// Never manufacture first-batch authority on a warm boot. Preserve
+			// uncertain orders for reconciliation without releasing their slots.
+			if (rows.length || pendingSettlements.size) {
+				syncRetryAfterMs = deps.now() + resyncMs;
+				setState("blocked", { reason: "entry_acceptance_unconfirmed" });
+			} else {
+				stopping = true;
+				cancelInterval(resyncTimer);
+				pending = null;
+				setState("stopped", { reason: "initial_batch_unsent" });
+			}
+			return;
+		}
 		const openIds = new Set(rows.map((row) => row.client_order_id));
 		for (const id of recovering.keys())
 			if (!openIds.has(id)) recovering.delete(id);

@@ -779,6 +779,9 @@ async function main() {
 					config: {
 						...DEFAULT_MARKET_MAKER_CONFIG,
 						observationSlots: slotTest ? 1 : 6,
+						...(scenario === "pre-dispatch"
+							? { firstEntryWindowMs: 1000 }
+							: {}),
 					},
 				},
 				stateStore: warmRisk
@@ -909,6 +912,10 @@ async function main() {
 					});
 				},
 				startJob(assignment, facts, initialBatch, options) {
+					if (scenario === "pre-dispatch" && stage === "A") {
+						signal("A.ready");
+						return { state: () => "resting", stop: async () => {} };
+					}
 					adopted = !!options?.adoptRestingOrders;
 					armed = !!initialBatch;
 					trace("job", { adopted, armed });
@@ -1088,6 +1095,30 @@ async function main() {
 		assert.equal(cancels, 0);
 		assert.equal(places, 0);
 		signal("B.checked");
+		return;
+	}
+	if (scenario === "pre-dispatch") {
+		if (stage === "A") {
+			await until(() => seen("B.standby"), "standby before first dispatch");
+			const [entry] = await state.loadState(identity);
+			assert.equal(entry.phase, "active");
+			await until(
+				() => Date.now() > entry.enteredAtMs + 1000,
+				"deadline elapsed",
+			);
+			assert.equal((await sql`select * from sim_orders`).length, 0);
+			trace("crash_before_first_dispatch", { enteredAtMs: entry.enteredAtMs });
+			process.exit(0);
+		}
+		await until(
+			() => job?.state() === "stopped" || places > 0,
+			"refuse unsent entry",
+		);
+		assert.equal(places, 0);
+		assert.equal((await sql`select * from sim_orders`).length, 0);
+		assert.equal(job.state(), "stopped");
+		trace("late_entry_refused", { places });
+		await elector.stop();
 		return;
 	}
 	if (scenario === "interrupted") {
