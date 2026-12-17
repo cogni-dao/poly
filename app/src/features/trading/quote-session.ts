@@ -126,6 +126,7 @@ import {
 	type LedgerMode,
 	type LedgerStatus,
 	type MakerExposureSnapshot,
+	type MarketExposureOrderContribution,
 	type MarketExposureRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
@@ -306,6 +307,8 @@ export interface QuoteSessionDeps {
 	readRecoverySnapshot?(): Promise<MakerExposureSnapshot | null>;
 	/** Accounting changes invalidate queued plans without moving fill time. */
 	accountingRevision?(): number;
+	/** Retain every acknowledged identity until exact terminal accounting is consumed. */
+	onOrderAcknowledged?(clientOrderId: string): void;
 	/**
 	 * FRAME_CANCELS — synchronous, no I/O: the pure planner on the latest facts.
 	 * Returns a decision when it would cancel an owned order (cancellations,
@@ -409,6 +412,77 @@ export function withSessionFills(
 	return out;
 }
 
+/** Positive exact-order completion can retire covered local uncertainty, never merely absence. */
+function completedRecoveryFill(
+	snapshot: MakerExposureSnapshot,
+	included: MarketExposureOrderContribution,
+	fill: QuoteSessionFill,
+): QuoteSessionFill | null {
+	if (
+		snapshot.status !== "available" ||
+		included.unresolved ||
+		(included.status !== "filled" && included.status !== "canceled") ||
+		!included.resolvedPending ||
+		!included.recordedFillSource ||
+		included.recordedShares === null ||
+		included.recordedCostUsdc === null ||
+		included.clientOrderId !== fill.clientOrderId ||
+		included.tokenId !== fill.tokenId ||
+		(fill.orderId !== undefined && included.orderId !== fill.orderId) ||
+		snapshot.pending.some(
+			(marker) => marker.clientOrderId === fill.clientOrderId,
+		)
+	)
+		return null;
+	const resolved = included.resolvedPending;
+	const local = fill.recovery;
+	if (
+		resolved.billingAccountId !== snapshot.billingAccountId ||
+		resolved.mode !== snapshot.mode ||
+		resolved.conditionId !== snapshot.conditionId ||
+		resolved.clientOrderId !== fill.clientOrderId ||
+		resolved.orderId !== included.orderId ||
+		resolved.tokenId !== fill.tokenId ||
+		resolved.matchedShares === null
+	)
+		return null;
+	const floor = Math.max(fill.shares, local?.matchedShares ?? 0);
+	const verifiedCost =
+		fill.verifiedCostUsdc ?? (fill.provisional ? 0 : fill.costUsdc);
+	if (
+		included.recordedShares < floor - 1e-6 ||
+		included.recordedCostUsdc < verifiedCost - 1e-6 ||
+		resolved.matchedShares < floor - 1e-6 ||
+		Math.abs(included.recordedShares - resolved.matchedShares) > 1e-6
+	)
+		return null;
+	if (local) {
+		if (local.quantityConflict && !resolved.quantityConflict) return null;
+		for (const field of [
+			"latestMatchedIncreaseAtMs",
+			"restingObservedAtMs",
+			"nonRestingObservedAtMs",
+		] as const)
+			if ((resolved[field] ?? 0) < (local[field] ?? 0)) return null;
+	}
+	return {
+		clientOrderId: fill.clientOrderId,
+		tokenId: fill.tokenId,
+		orderId: resolved.orderId,
+		shares: included.recordedShares,
+		costUsdc: included.recordedCostUsdc,
+		verifiedShares: included.recordedShares,
+		verifiedCostUsdc: included.recordedCostUsdc,
+		provisional: false,
+		accountingConflict: false,
+		observedAtMs: Math.max(
+			fill.observedAtMs,
+			resolved.latestMatchedIncreaseAtMs ?? fill.observedAtMs,
+		),
+		recordedAtMs: 0,
+	};
+}
+
 /** Replace exact included contributions, including incrementally indexed fills. */
 export function withSessionFillSnapshot(
 	snapshot: MakerExposureSnapshot,
@@ -431,7 +505,16 @@ export function withSessionFillSnapshot(
 		}
 	}
 	const rows = snapshot.rows.map((row) => ({ ...row }));
-	for (const fill of byId.values()) {
+	for (const remembered of byId.values()) {
+		const completedContribution = snapshot.orderContributions.find(
+			(row) =>
+				row.clientOrderId === remembered.clientOrderId &&
+				row.targetId === targetId,
+		);
+		const fill = completedContribution
+			? (completedRecoveryFill(snapshot, completedContribution, remembered) ??
+				remembered)
+			: remembered;
 		if (
 			fill.accountingConflict ||
 			!(fill.shares > 0) ||
@@ -2057,7 +2140,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (!fallbackTenantLedger.marketExposureSnapshot) return;
 			snapshot = await fallbackTenantLedger.marketExposureSnapshot(
 				deps.marketId,
-				{ mode: deps.executionMode },
+				{ mode: deps.executionMode, orderIds: [...pendingSettlements.keys()] },
 			);
 		}
 		if (snapshot === null) {
@@ -2072,6 +2155,38 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		) {
 			recoveryReadFailed = true;
 			throw new Error("fill_recovery_unavailable");
+		}
+		for (const [clientId, entry] of pendingSettlements) {
+			const included = snapshot.orderContributions.find(
+				(row) =>
+					row.clientOrderId === clientId &&
+					row.targetId === deps.targetId &&
+					row.orderId === entry.target.orderId,
+			);
+			const marker = entry.marker;
+			if (!included || !marker || marker.matchedShares === null) continue;
+			const remembered = fills.get(clientId) ?? {
+				clientOrderId: clientId,
+				tokenId: entry.target.tokenId,
+				orderId: entry.target.orderId,
+				shares: marker.matchedShares,
+				costUsdc: 0,
+				provisional: true,
+				recovery: marker,
+				observedAtMs:
+					marker.latestMatchedIncreaseAtMs ??
+					marker.firstPositiveAtMs ??
+					deps.now(),
+				recordedAtMs: null,
+			};
+			const completed = completedRecoveryFill(snapshot, included, {
+				...remembered,
+				recovery: marker,
+			});
+			if (!completed) continue;
+			fills.set(clientId, completed);
+			pendingSettlements.delete(clientId);
+			fillEpoch += 1;
 		}
 		for (const marker of snapshot.pending) {
 			const contribution = snapshot.orderContributions.find(
@@ -2127,6 +2242,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			fillEpoch += 1;
 			pendingSettlements.set(marker.clientOrderId, {
 				target: {
+					...existing?.target,
+					createdAtMs: existing?.target.createdAtMs ?? contribution.createdAtMs,
 					orderId: marker.orderId,
 					clientOrderId: marker.clientOrderId,
 					tokenId: marker.tokenId,
@@ -2727,6 +2844,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// The order rests once the venue acknowledges it; the ledger receipt
 		// write below is bookkeeping, timed separately.
 		const venueAckMs = deps.now();
+		if (typeof receipt.order_id === "string" && receipt.order_id.length > 0)
+			deps.onOrderAcknowledged?.(clientOrderId);
 		const rests =
 			typeof receipt.order_id === "string" &&
 			receipt.order_id.length > 0 &&

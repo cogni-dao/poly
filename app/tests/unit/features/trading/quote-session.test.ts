@@ -2984,6 +2984,9 @@ describe("matched maker accounting protection", () => {
 				algorithmId: "poly.market-maker.two-sided",
 				shares: included,
 				costUsdc: included * 0.34,
+				createdAtMs: 900_000,
+				unresolved: true,
+				resolvedPending: null,
 				status: "canceled",
 				positionLifecycle: "open",
 				positionIncluded: true,
@@ -3393,6 +3396,156 @@ describe("matched maker accounting protection", () => {
 		await restarted.session.stop();
 	});
 
+	it("adopts exact peer completion without another venue quantity read or another pause", async () => {
+		const conflicted = marker({
+			quantityConflict: true,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+			nonRestingObservedAtMs: 960_000,
+		});
+		let peerDone = false;
+		const read = async (): Promise<MakerExposureSnapshot> => {
+			const value = snapshot(peerDone ? 5 : 2, conflicted);
+			if (value.status !== "available") throw new Error("fixture");
+			if (peerDone) {
+				value.pending = [];
+				const included = value.orderContributions[0];
+				if (!included) throw new Error("fixture");
+				Object.assign(included, {
+					status: "filled",
+					unresolved: false,
+					resolvedPending: conflicted,
+					recordedShares: 5,
+					recordedCostUsdc: 1.7,
+				});
+			}
+			return value;
+		};
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () =>
+				decision({ signature: String(peerDone), orders: [quote(B, 0.6)] }),
+			getOrder: async () => ({ status: "not_found" }),
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 5,
+				filledUsdc: 1.7,
+				fillPrice: 0.34,
+				tradeIds: ["trade"],
+			}),
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+		peerDone = true;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.intents.some((intent) => intent.attributes?.token_id === B)).toBe(
+			true,
+		);
+		const adopted = h.inputs[h.inputs.length - 1]?.ownFills?.[0];
+		expect(adopted).toMatchObject({
+			shares: 5,
+			costUsdc: 1.7,
+			provisional: false,
+			accountingConflict: false,
+			observedAtMs: 950_000,
+		});
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.observedAtMs).toBe(
+			950_000,
+		);
+		await h.session.stop();
+	});
+	it("does not adopt absent, stale or quantity-incomplete peer completion evidence", () => {
+		const pending = marker({
+			quantityConflict: true,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+			nonRestingObservedAtMs: 960_000,
+		});
+		const local = {
+			clientOrderId: "coid",
+			orderId: "ord-1",
+			tokenId: A,
+			shares: 5,
+			costUsdc: 1.76,
+			verifiedShares: 2,
+			verifiedCostUsdc: 0.68,
+			observedAtMs: 950_000,
+			recordedAtMs: null,
+			provisional: true,
+			accountingConflict: true,
+			recovery: pending,
+		};
+		const value = snapshot(5, pending);
+		if (value.status !== "available") throw new Error("fixture");
+		value.pending = [];
+		const included = value.orderContributions[0];
+		if (!included) throw new Error("fixture");
+		Object.assign(included, {
+			unresolved: false,
+			status: "filled",
+			recordedShares: 5,
+			recordedCostUsdc: 1.7,
+		});
+		expect(withSessionFillSnapshot(value, [local], TARGET)).toBeNull();
+		included.resolvedPending = pending;
+		expect(
+			withSessionFillSnapshot(value, [local], TARGET)?.[0]?.executed_usdc,
+		).toBeCloseTo(1.7);
+		expect(
+			withSessionFillSnapshot(
+				value,
+				[{ ...local, shares: 6, recovery: { ...pending, matchedShares: 6 } }],
+				TARGET,
+			),
+		).toBeNull();
+		expect(
+			withSessionFillSnapshot(
+				value,
+				[{ ...local, recovery: { ...pending, restingObservedAtMs: 970_000 } }],
+				TARGET,
+			),
+		).toBeNull();
+	});
+	it("bounds restored history reads by the persisted creation time", async () => {
+		const pending = marker({
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+		});
+		const queries: { market?: string; afterSec?: number }[] = [];
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: async () => snapshot(2, pending),
+			decide: () => decision({ signature: "hold", orders: [] }),
+			getOrder: async () => ({ status: "not_found" }),
+			getOrderFillsFromTrades: async (orderId, query) => {
+				queries.push(query);
+				return {
+					orderId,
+					filledShares: 2,
+					filledUsdc: 0.68,
+					fillPrice: 0.34,
+					tradeIds: ["trade"],
+				};
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(queries.length).toBeGreaterThan(0);
+		expect(queries.every((query) => query.afterSec === 600)).toBe(true);
+		await h.session.stop();
+	});
 	it.each(["closed", "dust"] as const)(
 		"keeps fully recorded %s holdings excluded while retaining only unindexed pending exposure",
 		(lifecycle) => {
@@ -3834,6 +3987,9 @@ describe("matched maker accounting protection", () => {
 					algorithmId: "poly.market-maker.two-sided",
 					shares: 2,
 					costUsdc: 0.68,
+					createdAtMs: 900_000,
+					unresolved: true,
+					resolvedPending: null,
 					status: "canceled",
 					positionLifecycle: "open",
 					positionIncluded: true,
@@ -4054,15 +4210,17 @@ describe("pending fill interleavings", () => {
 });
 
 describe("maker recovery snapshot consumers", () => {
-	it("recognizes ledger-only fills once, prunes overlays, and blocks both paths on unavailable or wrong-mode reads", async () => {
+	it("retains acknowledged canceled identities through missing projections and late ordinary completion, pauses once, and prunes terminal rows", async () => {
 		let now = 1_000_000;
 		let shares = 0;
 		let unitCost = 0.36;
 		let unavailable = false;
 		let wrongMode = false;
 		let readDelayMs = 0;
+		let orderPresent = false;
+		let unresolved = true;
 		const requests: (readonly string[] | undefined)[] = [];
-		const runtime = createMarketMakerRuntime({
+		const runtimeDeps: Parameters<typeof createMarketMakerRuntime>[0] = {
 			targetId: TARGET,
 			implementationRevision: "a".repeat(40),
 			plannerDigest: "b".repeat(40),
@@ -4153,10 +4311,13 @@ describe("maker recovery snapshot consumers", () => {
 								]
 							: [],
 					orderContributions:
-						shares === 0 || orderIds?.includes("coid")
+						orderPresent && (unresolved || orderIds?.includes("coid"))
 							? [
 									{
 										clientOrderId: "coid",
+										createdAtMs: 999_000,
+										resolvedPending: null,
+										unresolved,
 										orderId: "ord-1",
 										tokenId: A,
 										targetId: TARGET,
@@ -4174,7 +4335,8 @@ describe("maker recovery snapshot consumers", () => {
 							: [],
 				};
 			},
-		});
+		};
+		const runtime = createMarketMakerRuntime(runtimeDeps);
 		const input = (
 			ownOrders: QuoteDecisionInput["ownOrders"] = [],
 		): QuoteDecisionInput => ({
@@ -4194,8 +4356,28 @@ describe("maker recovery snapshot consumers", () => {
 			placedAtMs: now,
 		};
 		await runtime.refreshAccount();
-		await runtime.decide(input([owned]));
+		// The venue acknowledges after evaluation. Its identity must be tracked
+		// immediately, even if cancellation removes it before the next planner call.
+		runtime.noteOrderAcknowledged(owned.clientOrderId);
+		orderPresent = true;
+		await runtime.refreshAccount();
+		expect(requests.at(-1)).toContain("coid");
+		await runtime.decide(input());
+		await runtime.refreshAccount();
+		expect(requests.at(-1)).toContain("coid");
+		await runtime.decide(input());
+		orderPresent = false;
+		await runtime.refreshAccount();
+		expect(runtime.getRecoverySnapshot()).toMatchObject({
+			status: "unavailable",
+			reason: "inconsistent_data",
+		});
+		expect((await runtime.decide(input())).status).toBe("blocked");
+		orderPresent = true;
+		await runtime.refreshAccount();
+		expect(requests.at(-1)).toContain("coid");
 		shares = 5;
+		unresolved = false;
 		now += 1000;
 		await runtime.refreshAccount();
 		const paused = await runtime.decide(input());
@@ -4252,5 +4434,38 @@ describe("maker recovery snapshot consumers", () => {
 		expect(stale.reason).toBe("stale_facts");
 		expect(stale.detail).toContain("account");
 		expect(runtime.frameCancels(input([owned]))?.status).toBe("blocked");
+		// The identity registry shares the snapshot projection's hard bound.
+		// Refuse further planning rather than silently dropping an unseen fill.
+		readDelayMs = 0;
+		unitCost = 0.36;
+		const bounded = createMarketMakerRuntime(runtimeDeps);
+		await bounded.refreshAccount();
+		expect(
+			(await bounded.decide(input())).orders.some(
+				(order) => order.tokenId === A,
+			),
+		).toBe(true);
+		for (let index = 0; index < 257; index++)
+			bounded.noteOrderAcknowledged(`overflow-${index}`);
+		expect((await bounded.decide(input())).status).toBe("blocked");
+		const legacyRequests: (readonly string[] | undefined)[] = [];
+		const legacy = createMarketMakerRuntime({
+			...runtimeDeps,
+			requireRecoverySnapshot: false,
+			readMarketExposure: async (ids) => {
+				legacyRequests.push(ids);
+				return [];
+			},
+		});
+		await legacy.refreshAccount();
+		for (let index = 0; index < 300; index++)
+			legacy.noteOrderAcknowledged(`legacy-${index}`);
+		expect(
+			(await legacy.decide(input())).orders.some(
+				(order) => order.tokenId === A,
+			),
+		).toBe(true);
+		await legacy.refreshAccount();
+		expect(legacyRequests.at(-1)).toEqual([]);
 	});
 });

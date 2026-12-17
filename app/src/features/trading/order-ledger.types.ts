@@ -231,6 +231,12 @@ export interface MarketExposureRecoveryOptions {
 }
 
 export interface MarketExposureOrderContribution {
+	/** Canonical order/accounting ownership, independent of holding lifecycle. */
+	unresolved: boolean;
+	/** Persisted placement-window bound, never inferred from recovery observation time. */
+	createdAtMs: number;
+	/** Exact validated durable completion token; absence never proves completion. */
+	resolvedPending: FillAccountingPending | null;
 	status: LedgerStatus;
 	positionLifecycle: LedgerPositionLifecycle | null;
 	positionIncluded: boolean;

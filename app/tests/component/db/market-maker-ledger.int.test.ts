@@ -823,6 +823,114 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		return { ...h, clientOrderId, orderId, marker, read, snapshot };
 	}
 
+	it.each(["filled", "canceled"] as const)(
+		"projects exact durable %s completion and placement time without releasing an unproven cancel",
+		async (status) => {
+			const h = await pendingOrder();
+			const shares = status === "canceled" ? 3 : 5;
+			const cost = status === "canceled" ? 1.41 : 2.35;
+			const marker = {
+				...h.marker,
+				matchedShares: shares,
+				quantityConflict: true,
+			};
+			await h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: marker,
+			});
+			const before = await h.read();
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				order_id: h.orderId,
+				status,
+				total_shares: shares,
+				fill_price: 0.47,
+				filled_size_usdc: cost,
+				realized_fill_source: "paper_order_receipt",
+				fill_accounting_resolution: {
+					expectedPending: marker,
+					matchedShares: shares,
+					complete: true,
+				},
+				...(status === "canceled"
+					? {
+							final_order_observation: {
+								source: "venue_get_order" as const,
+								order_id: h.orderId,
+								status: "canceled" as const,
+								filled_size_usdc: cost,
+								observed_at: new Date().toISOString(),
+								fill_evidence: "paper_order_receipt" as const,
+							},
+						}
+					: {}),
+			});
+			const complete = await h.snapshot();
+			if (complete?.status !== "available")
+				throw new Error("completion snapshot unavailable");
+			expect(complete.pending).toEqual([]);
+			expect(complete.orderContributions).toContainEqual(
+				expect.objectContaining({
+					clientOrderId: h.clientOrderId,
+					orderId: h.orderId,
+					unresolved: false,
+					createdAtMs: before?.createdAt.getTime(),
+					resolvedPending: marker,
+					recordedShares: shares,
+					recordedCostUsdc: cost,
+					recordedFillSource: "paper_order_receipt",
+				}),
+			);
+			const ordinary = await pendingOrder();
+			await ordinary.ledger.markCanceled({
+				client_order_id: ordinary.clientOrderId,
+				reason: "quote_replaced",
+			});
+			const uncertain = await ordinary.snapshot();
+			if (uncertain?.status !== "available")
+				throw new Error("cancel snapshot unavailable");
+			expect(uncertain.orderContributions).toContainEqual(
+				expect.objectContaining({
+					clientOrderId: ordinary.clientOrderId,
+					unresolved: true,
+					resolvedPending: null,
+				}),
+			);
+			await ordinary.ledger.markCanceled({
+				client_order_id: ordinary.clientOrderId,
+				reason: "quote_replaced",
+				confirmed_cancel: {
+					order_id: ordinary.orderId,
+					observed_at: new Date().toISOString(),
+				},
+			});
+			const zero = await ordinary.snapshot();
+			if (zero?.status !== "available")
+				throw new Error("zero-proof snapshot unavailable");
+			expect(zero.orderContributions).toContainEqual(
+				expect.objectContaining({
+					clientOrderId: ordinary.clientOrderId,
+					unresolved: false,
+					resolvedPending: null,
+				}),
+			);
+			await h.db
+				.update(polyCopyTradeFills)
+				.set({
+					attributes: {
+						...(await h.read())?.attributes,
+						fill_accounting_resolved: { ...marker, orderId: "another-order" },
+					},
+				})
+				.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+			expect(await h.snapshot()).toMatchObject({
+				status: "unavailable",
+				reason: "inconsistent_data",
+			});
+		},
+	);
+
 	it("merges authenticated liveness observations monotonically in both ledger writers", async () => {
 		const h = await pendingOrder();
 		const first = {

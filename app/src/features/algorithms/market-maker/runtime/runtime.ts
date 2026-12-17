@@ -240,6 +240,8 @@ export interface MarketMakerRuntime {
 	getRecoverySnapshot(): MakerExposureSnapshot | null;
 	/** Changes when accounting facts change, independently of fill timestamps. */
 	getAccountingRevision(): number;
+	/** Track a venue acknowledgment before any later decision or ledger await. */
+	noteOrderAcknowledged(clientOrderId: string): void;
 	/**
 	 * FRAME_CANCELS — synchronous, no I/O: run the pure planner on the latest
 	 * facts and the last account read. Returns the decision when it would cancel
@@ -287,6 +289,20 @@ export function createMarketMakerRuntime(
 	/** The read in flight; a second caller joins it. */
 	let reading: Promise<void> | null = null;
 	const recoveryOrderIds = new Set<string>();
+	const MAX_RECOVERY_ORDER_IDS = 256;
+	let recoveryTrackingOverflow = false;
+	function noteOrderAcknowledged(clientOrderId: string): void {
+		if (clientOrderId.length === 0) return;
+		if (recoveryOrderIds.has(clientOrderId)) return;
+		if (recoveryOrderIds.size >= MAX_RECOVERY_ORDER_IDS) {
+			if (usesSnapshot) {
+				recoveryTrackingOverflow = true;
+				noteAccountingRevision({ status: "unavailable", reason: "overflow" });
+			}
+			return;
+		}
+		recoveryOrderIds.add(clientOrderId);
+	}
 	const snapshotSharesByOrder = new Map<string, number>();
 	let usesSnapshot = deps.requireRecoverySnapshot ?? false;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
@@ -344,7 +360,8 @@ export function createMarketMakerRuntime(
 		// A failed read keeps the last one; the planner blocks once it is older
 		// than 60 s.
 		const work = (async () => {
-			const result = await deps.readMarketExposure([...recoveryOrderIds]);
+			const requestedOrderIds = [...recoveryOrderIds];
+			const result = await deps.readMarketExposure(requestedOrderIds);
 			noteAccountingRevision(result);
 			if (!Array.isArray(result)) {
 				usesSnapshot = true;
@@ -360,6 +377,26 @@ export function createMarketMakerRuntime(
 					exposure = null;
 					return;
 				}
+				if (
+					requestedOrderIds.some(
+						(id) =>
+							!snapshot.orderContributions.some(
+								(row) =>
+									row.clientOrderId === id && row.targetId === deps.targetId,
+							),
+					)
+				) {
+					exposure = null;
+					recoverySnapshot = {
+						status: "unavailable",
+						reason: "inconsistent_data",
+						billingAccountId: snapshot.billingAccountId,
+						conditionId: snapshot.conditionId,
+						mode: snapshot.mode,
+					};
+					noteAccountingRevision(recoverySnapshot);
+					return;
+				}
 				exposure = {
 					rows: snapshot.rows,
 					snapshot,
@@ -371,7 +408,7 @@ export function createMarketMakerRuntime(
 						(row) => row.clientOrderId === marker.clientOrderId,
 					);
 					if (included?.targetId !== deps.targetId) continue;
-					recoveryOrderIds.add(marker.clientOrderId);
+					noteOrderAcknowledged(marker.clientOrderId);
 					const fill = pendingAccountingFill(marker);
 					if (fill) recordOwnFills([fill]);
 				}
@@ -381,6 +418,8 @@ export function createMarketMakerRuntime(
 						contribution.tokenId === null
 					)
 						continue;
+					if (contribution.unresolved)
+						noteOrderAcknowledged(contribution.clientOrderId);
 					const explained = Math.max(
 						snapshotSharesByOrder.get(contribution.clientOrderId) ?? 0,
 						seenFillSharesByOrder.get(contribution.clientOrderId) ?? 0,
@@ -403,6 +442,19 @@ export function createMarketMakerRuntime(
 						contribution.clientOrderId,
 						contribution.shares,
 					);
+				}
+				// Only a requested complete snapshot can retire an acknowledged
+				// identity. A cancel or a later planner call is not final accounting.
+				for (const id of requestedOrderIds) {
+					const contribution = snapshot.orderContributions.find(
+						(row) => row.clientOrderId === id && row.targetId === deps.targetId,
+					);
+					if (
+						contribution &&
+						!contribution.unresolved &&
+						!snapshot.pending.some((marker) => marker.clientOrderId === id)
+					)
+						recoveryOrderIds.delete(id);
 				}
 				baselineExposureKnown = true;
 				return;
@@ -506,7 +558,7 @@ export function createMarketMakerRuntime(
 		ownFills: NonNullable<QuoteDecisionInput["ownFills"]>,
 	): void {
 		for (const fill of ownFills) {
-			recoveryOrderIds.add(fill.clientOrderId);
+			noteOrderAcknowledged(fill.clientOrderId);
 			if (usesSnapshot) {
 				const prior = seenFillSharesByOrder.get(fill.clientOrderId) ?? 0;
 				const stamp =
@@ -690,13 +742,15 @@ export function createMarketMakerRuntime(
 			for (const marker of exposure.snapshot.pending)
 				activeIds.add(marker.clientOrderId);
 		}
-		for (const id of recoveryOrderIds)
-			if (!activeIds.has(id)) {
-				recoveryOrderIds.delete(id);
+		if (!usesSnapshot)
+			for (const id of recoveryOrderIds)
+				if (!activeIds.has(id)) recoveryOrderIds.delete(id);
+		for (const id of snapshotSharesByOrder.keys())
+			if (!activeIds.has(id) && !recoveryOrderIds.has(id)) {
 				snapshotSharesByOrder.delete(id);
 				if (usesSnapshot) seenFillSharesByOrder.delete(id);
 			}
-		for (const id of activeIds) recoveryOrderIds.add(id);
+		for (const id of activeIds) noteOrderAcknowledged(id);
 		recordOwnFills(input.ownFills ?? []);
 		reconcileOrderMetadata(input.ownOrders, pruneOrderMeta);
 		const mergedRows =
@@ -715,7 +769,7 @@ export function createMarketMakerRuntime(
 							exposure.startedAtMs,
 						);
 		const baseAccount: MarketMakerAccountFacts | null =
-			exposure === null || mergedRows === null
+			exposure === null || mergedRows === null || recoveryTrackingOverflow
 				? null
 				: marketMakerAccountFacts(
 						mergedRows,
@@ -860,6 +914,7 @@ export function createMarketMakerRuntime(
 		refreshAccount,
 		getRecoverySnapshot: () => recoverySnapshot,
 		getAccountingRevision: () => accountingRevision,
+		noteOrderAcknowledged,
 		async decide(input) {
 			const { plannerInput, facts } = plannerInputFor(input, true);
 			const decision = buildDecision(

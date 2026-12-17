@@ -1118,6 +1118,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     WITH exposure AS MATERIALIZED (
      SELECT ${polyCopyTradeFills.clientOrderId} AS client_id,
       ${polyCopyTradeFills.orderId} AS order_id,
+      FLOOR(EXTRACT(EPOCH FROM ${polyCopyTradeFills.createdAt}) * 1000) AS created_at_ms,
+      ${polyCopyTradeFills.attributes}->'fill_accounting_resolved' AS resolved_pending,
       ${polyCopyTradeFills.targetId} AS target_id,
       ${polyCopyTradeFills.algorithmId} AS algorithm_id,
       ${polyCopyTradeFills.attributes}->>'token_id' AS token_id,
@@ -1157,7 +1159,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     )
     SELECT
      (SELECT COALESCE(jsonb_agg(to_jsonb(g)), '[]'::jsonb) FROM (SELECT * FROM grouped ${options ? sql`LIMIT 257` : sql``}) g) AS rows,
-     (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'shares',shares,'costUsdc',cost,'status',order_status,'positionLifecycle',position_lifecycle,'positionIncluded',position_included,'recordedShares',recorded_shares,'recordedCostUsdc',recorded_cost,'recordedFillSource',recorded_source)), '[]'::jsonb) FROM projected) AS contributions,
+     (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'unresolved',unresolved,'createdAtMs',created_at_ms,'resolvedPending',resolved_pending,'shares',shares,'costUsdc',cost,'status',order_status,'positionLifecycle',position_lifecycle,'positionIncluded',position_included,'recordedShares',recorded_shares,'recordedCostUsdc',recorded_cost,'recordedFillSource',recorded_source)), '[]'::jsonb) FROM projected) AS contributions,
      (SELECT COALESCE(jsonb_agg(pending) FILTER (WHERE has_pending), '[]'::jsonb) FROM projected) AS pending
    `);
 			const raw = result[0] as unknown as {
@@ -1188,6 +1190,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (!options) return rows;
 			const contributions = raw.contributions.map((row) => ({
 				...row,
+				createdAtMs: Number(row.createdAtMs),
+				resolvedPending:
+					row.resolvedPending == null
+						? null
+						: parseFillAccountingPending(row.resolvedPending),
 				shares: Number(row.shares),
 				costUsdc: Number(row.costUsdc),
 				recordedShares:
@@ -1211,6 +1218,39 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				)
 			)
 				return unavailable("inconsistent_data");
+			for (const [index, contribution] of contributions.entries()) {
+				if (
+					typeof contribution.unresolved !== "boolean" ||
+					!Number.isFinite(contribution.createdAtMs) ||
+					contribution.createdAtMs <= 0
+				)
+					return unavailable("inconsistent_data");
+				const resolved = contribution.resolvedPending;
+				if (raw.contributions[index]?.resolvedPending != null && !resolved)
+					return unavailable("inconsistent_data");
+				if (
+					resolved &&
+					(resolved.billingAccountId !== billingAccountId ||
+						resolved.mode !== options.mode ||
+						resolved.conditionId !== identity.conditionId ||
+						resolved.clientOrderId !== contribution.clientOrderId ||
+						resolved.orderId !== contribution.orderId ||
+						resolved.tokenId !== contribution.tokenId ||
+						resolved.matchedShares === null ||
+						isPendingResting(resolved) ||
+						contribution.recordedShares === null ||
+						contribution.recordedShares +
+							Math.max(
+								FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+								resolved.matchedShares * 1e-9,
+							) <
+							resolved.matchedShares ||
+						contribution.recordedCostUsdc === null ||
+						contribution.recordedCostUsdc <= 0 ||
+						contribution.recordedFillSource === null)
+				)
+					return unavailable("inconsistent_data");
+			}
 			const includedIds = new Set(
 				contributions.map((row) => row.clientOrderId),
 			);

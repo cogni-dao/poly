@@ -210,6 +210,7 @@ export function startMarketMakerQuoteJob(
 		// off the serial drain; the market is admitted after its first read.
 		refreshAccount: runtime.refreshAccount,
 		accountingRevision: runtime.getAccountingRevision,
+		onOrderAcknowledged: runtime.noteOrderAcknowledged,
 		readRecoverySnapshot: async () => {
 			if (runtime.getRecoverySnapshot() === null)
 				await runtime.refreshAccount();
