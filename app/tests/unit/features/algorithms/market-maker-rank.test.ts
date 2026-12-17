@@ -245,14 +245,15 @@ describe("rankMarkets", () => {
 	});
 
 	it("keeps a held market (even one below v1 admission gates) inside X+5, strikes it below, and releases it on the third consecutive strike", () => {
-		// Wait-listed thin market (cid 98 @ $2,999 liq, 9c spread) cannot be admitted non-held,
+		// Wait-listed thin market (cid 98 @ $2,999 liq, 12c spread, 0.10 extreme-tail mid) cannot be admitted non-held,
 		// but once already held it remains in `ranked` and keeps/releases strictly by hysteresis.
 		const heldThin = {
 			...(markets.find((m) => m.conditionId === cid(23)) as MarketRankInput),
 			conditionId: cid(98),
 			liquidityUsd: 2_999,
-			bestBid: 0.44,
-			bestAsk: 0.53,
+			volumeUsd: 1_000,
+			bestBid: 0.04,
+			bestAsk: 0.16,
 		};
 		let strikes = 0;
 		const verdicts: string[] = [];

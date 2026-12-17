@@ -2060,7 +2060,7 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		expect(tinyAskPairDear).toMatchObject({
 			status: "no_action",
 			reason: "pair_too_dear",
-			detail: "bid_out_of_ticks",
+			detail: "pair_sum",
 			intents: [],
 		});
 	});
