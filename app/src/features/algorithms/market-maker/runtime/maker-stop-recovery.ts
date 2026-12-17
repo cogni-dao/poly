@@ -15,6 +15,7 @@ import type {
 } from "@/features/trading";
 import {
 	advanceFillAccountingPending,
+	canResolveUnknownPendingZero,
 	extractVenueFillRole,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
@@ -76,9 +77,20 @@ export async function recoverMakerOrders(deps: {
 		const listOpenOrders = deps.listOpenOrders;
 		if (!openOrderIdsPromise) {
 			openOrderReadStartedAtMs = clock().getTime();
-			openOrderIdsPromise = listOpenOrders().then(
-				(orders) => new Set(orders.map((order) => order.orderId)),
-			);
+			openOrderIdsPromise = listOpenOrders().then((orders) => {
+				if (
+					!Array.isArray(orders) ||
+					orders.some(
+						(order) =>
+							!order ||
+							typeof order.orderId !== "string" ||
+							order.orderId.length === 0 ||
+							order.orderId.trim() !== order.orderId,
+					)
+				)
+					throw new Error("open_order_listing_unavailable");
+				return new Set(orders.map((order) => order.orderId));
+			});
 		}
 		return openOrderIdsPromise;
 	};
@@ -110,10 +122,7 @@ export async function recoverMakerOrders(deps: {
 				// may supersede earlier resting knowledge; a saved cancel cannot.
 				opts.marker = {
 					...opts.marker,
-					nonRestingObservedAtMs: Math.max(
-						openOrderReadStartedAtMs,
-						restingAtMs + 1,
-					),
+					nonRestingObservedAtMs: openOrderReadStartedAtMs,
 				};
 				await deps.ledger.updateStatus({
 					client_order_id: opts.row.client_order_id,
@@ -236,12 +245,56 @@ export async function recoverMakerOrders(deps: {
 				});
 				return complete ? "resolved" : "unconfirmed";
 			}
-			// A matched order awaiting trade indexing must never settle as zero-fill canceled.
-			if (
-				opts.pendingFillAccounting ||
-				opts.marker ||
-				opts.expectedMatchedShares !== null
-			)
+			// A zero tape may settle only an unknown floor, after an exact cancel
+			// acknowledgment has settled. Positive facts never enter this path.
+			if (opts.marker) {
+				const rawAck = opts.row.attributes?.maker_cancel_ack;
+				const ack =
+					rawAck && typeof rawAck === "object"
+						? (rawAck as Record<string, unknown>)
+						: null;
+				const ackMs =
+					typeof ack?.observed_at === "string"
+						? Date.parse(ack.observed_at)
+						: Number.NaN;
+				if (
+					deps.mode !== "live" ||
+					!canResolveUnknownPendingZero(opts.row, opts.marker) ||
+					opts.expectedMatchedShares !== null ||
+					isPendingResting(opts.marker) ||
+					fills.filledUsdc !== 0 ||
+					fills.fillPrice !== null ||
+					fills.tradeIds.length !== 0 ||
+					ack?.source !== "venue_cancel_ack" ||
+					ack.billing_account_id !== deps.billingAccountId ||
+					ack.mode !== deps.mode ||
+					ack.order_id !== opts.orderId ||
+					!Number.isFinite(ackMs) ||
+					clock().getTime() - ackMs < ZERO_FILL_SETTLE_MS ||
+					ackMs <= (opts.marker.restingObservedAtMs ?? 0)
+				)
+					return "unconfirmed";
+				await deps.ledger.updateStatus({
+					client_order_id: opts.row.client_order_id,
+					order_id: opts.orderId,
+					status: "canceled",
+					filled_size_usdc: 0,
+					total_shares: 0,
+					final_order_observation: tradeHistoryZeroObservation(
+						opts.orderId,
+						clock().toISOString(),
+					),
+					fill_accounting_resolution: {
+						matchedShares: 0,
+						complete: true,
+						expectedPending: opts.marker,
+					},
+					reason: "quote_session_stopped",
+					hot: true,
+				});
+				return "resolved";
+			}
+			if (opts.pendingFillAccounting || opts.expectedMatchedShares !== null)
 				return "unconfirmed";
 			const updatedMs =
 				opts.row.updated_at instanceof Date
@@ -561,6 +614,41 @@ export async function recoverMakerOrders(deps: {
 										clock().toISOString(),
 									)
 								: undefined;
+						if (
+							marker &&
+							marker.matchedShares === null &&
+							receipt.status === "canceled" &&
+							receipt.filled_size_usdc === 0
+						) {
+							if (deps.mode === "live") {
+								const resolved = await tryResolveFromTrades({
+									row,
+									orderId: row.order_id,
+									cancelProven,
+									pendingFillAccounting: false,
+									isNotFound: true,
+									expectedMatchedShares: null,
+									marker,
+								});
+								if (resolved !== "resolved") complete = false;
+							} else if (finalObservation)
+								await deps.ledger.updateStatus({
+									client_order_id: row.client_order_id,
+									order_id: row.order_id,
+									status: "canceled",
+									filled_size_usdc: 0,
+									total_shares: 0,
+									final_order_observation: finalObservation,
+									fill_accounting_resolution: {
+										matchedShares: 0,
+										complete: true,
+										expectedPending: marker,
+									},
+									hot: true,
+								});
+							else complete = false;
+							continue;
+						}
 						await deps.ledger.updateStatus({
 							client_order_id: row.client_order_id,
 							order_id: row.order_id,

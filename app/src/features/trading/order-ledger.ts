@@ -1120,15 +1120,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
      SELECT ${polyCopyTradeFills.clientOrderId} AS client_id,
       ${polyCopyTradeFills.orderId} AS order_id,
       FLOOR(EXTRACT(EPOCH FROM ${polyCopyTradeFills.createdAt}) * 1000) AS created_at_ms,
-      ${polyCopyTradeFills.attributes}->'fill_accounting_resolved' AS resolved_pending,
+      CASE WHEN ${pendingFillAccounting} THEN NULL ELSE ${polyCopyTradeFills.attributes}->'fill_accounting_resolved' END AS resolved_pending,
+      (${finalCancellationProven} AND ${finalCancellationCost} = 0 AND (${polyCopyTradeFills.mode}='paper' OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source'='venue_trade_history' AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'='clob_order_trades_zero'))) AS zero_proven,
       ${polyCopyTradeFills.targetId} AS target_id,
       ${polyCopyTradeFills.algorithmId} AS algorithm_id,
       ${polyCopyTradeFills.attributes}->>'token_id' AS token_id,
       ${polyCopyTradeFills.status} AS order_status,
       ${polyCopyTradeFills.positionLifecycle} AS position_lifecycle,
       (${notPositionTerminal}) AS position_included,
-      CASE WHEN (${recordedSource}) IS NOT NULL THEN COALESCE(${polyCopyTradeFills.shares},0) END AS recorded_shares,
-      CASE WHEN (${recordedSource}) IS NOT NULL THEN ${accountedCost} END AS recorded_cost,
+      CASE WHEN (${recordedSource}) IS NOT NULL THEN COALESCE(${polyCopyTradeFills.shares},0) WHEN ${finalCancellationProven} AND ${finalCancellationCost} = 0 THEN 0 END AS recorded_shares,
+      CASE WHEN (${recordedSource}) IS NOT NULL THEN ${accountedCost} WHEN ${finalCancellationProven} AND ${finalCancellationCost} = 0 THEN 0 END AS recorded_cost,
       (${recordedSource}) AS recorded_source,
       CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares},0) ELSE 0 END AS shares,
       CASE WHEN NOT (${notPositionTerminal}) THEN 0
@@ -1160,12 +1161,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     )
     SELECT
      (SELECT COALESCE(jsonb_agg(to_jsonb(g)), '[]'::jsonb) FROM (SELECT * FROM grouped ${options ? sql`LIMIT 257` : sql``}) g) AS rows,
-     (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'unresolved',unresolved,'createdAtMs',created_at_ms,'resolvedPending',resolved_pending,'shares',shares,'costUsdc',cost,'status',order_status,'positionLifecycle',position_lifecycle,'positionIncluded',position_included,'recordedShares',recorded_shares,'recordedCostUsdc',recorded_cost,'recordedFillSource',recorded_source)), '[]'::jsonb) FROM projected) AS contributions,
+     (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'unresolved',unresolved,'createdAtMs',created_at_ms,'resolvedPending',resolved_pending,'zeroProven',zero_proven,'shares',shares,'costUsdc',cost,'status',order_status,'positionLifecycle',position_lifecycle,'positionIncluded',position_included,'recordedShares',recorded_shares,'recordedCostUsdc',recorded_cost,'recordedFillSource',recorded_source)), '[]'::jsonb) FROM projected) AS contributions,
      (SELECT COALESCE(jsonb_agg(pending) FILTER (WHERE has_pending), '[]'::jsonb) FROM projected) AS pending
    `);
 			const raw = result[0] as unknown as {
 				rows: MarketExposureRow[];
-				contributions: MarketExposureOrderContribution[];
+				contributions: Array<
+					MarketExposureOrderContribution & { zeroProven: boolean }
+				>;
 				pending: unknown[];
 			};
 			if (
@@ -1237,20 +1240,26 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						resolved.clientOrderId !== contribution.clientOrderId ||
 						resolved.orderId !== contribution.orderId ||
 						resolved.tokenId !== contribution.tokenId ||
-						resolved.matchedShares === null ||
 						isPendingResting(resolved) ||
 						contribution.recordedShares === null ||
-						contribution.recordedShares +
-							Math.max(
-								FILL_ACCOUNTING_QUANTITY_TOLERANCE,
-								resolved.matchedShares * 1e-9,
-							) <
-							resolved.matchedShares ||
 						contribution.recordedCostUsdc === null ||
-						contribution.recordedCostUsdc <= 0 ||
-						contribution.recordedFillSource === null)
+						(resolved.matchedShares === null
+							? resolved.firstPositiveAtMs !== null ||
+								resolved.latestMatchedIncreaseAtMs !== null ||
+								!raw.contributions[index]?.zeroProven ||
+								contribution.recordedShares !== 0 ||
+								contribution.recordedCostUsdc !== 0
+							: contribution.recordedShares +
+									Math.max(
+										FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+										resolved.matchedShares * 1e-9,
+									) <
+									resolved.matchedShares ||
+								contribution.recordedCostUsdc <= 0 ||
+								contribution.recordedFillSource === null))
 				)
 					return unavailable("inconsistent_data");
+				delete (contribution as Partial<{ zeroProven: boolean }>).zeroProven;
 			}
 			const includedIds = new Set(
 				contributions.map((row) => row.clientOrderId),
@@ -1944,6 +1953,21 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		return marker;
 	}
 
+	function isAuthoritativeZeroProof(
+		observation: unknown,
+		mode: string,
+	): boolean {
+		if (!observation || typeof observation !== "object") return false;
+		const proof = observation as Record<string, unknown>;
+		return (
+			(proof.source === "venue_trade_history" &&
+				proof.fill_evidence === "clob_order_trades_zero") ||
+			(mode === "paper" &&
+				proof.fill_evidence === "paper_order_receipt" &&
+				(proof.source === "venue_cancel" || proof.source === "venue_get_order"))
+		);
+	}
+
 	/** Same completed-observation guard as the atomic pending cancellation writer. */
 	function completedPendingRetry(
 		current: {
@@ -1960,7 +1984,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		const resolved = parseFillAccountingPending(
 			attributes?.fill_accounting_resolved,
 		);
-		if (!resolved || !hasAuthoritativeFill(current)) return false;
+		if (!resolved) return false;
 		for (const key of [
 			"billingAccountId",
 			"mode",
@@ -1970,6 +1994,35 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			"clientOrderId",
 		] as const)
 			if (resolved[key] !== incoming[key]) return false;
+		if (resolved.matchedShares === null && incoming.matchedShares === null) {
+			return (
+				resolved.firstPositiveAtMs === null &&
+				resolved.latestMatchedIncreaseAtMs === null &&
+				incoming.firstPositiveAtMs === null &&
+				incoming.latestMatchedIncreaseAtMs === null &&
+				Number(attributes?.total_shares ?? 0) === 0 &&
+				current.status === "canceled" &&
+				isAuthoritativeZeroProof(
+					attributes?.final_order_observation,
+					current.mode,
+				) &&
+				ledgerFinalCancellationUsdc({
+					mode: current.mode as LedgerMode,
+					order_id: current.orderId,
+					status: "canceled",
+					attributes,
+					executed_shares: Number(current.shares ?? 0),
+				}) === 0 &&
+				incoming.firstPositiveAtMs === resolved.firstPositiveAtMs &&
+				incoming.limitPrice === resolved.limitPrice &&
+				(incoming.latestMatchedIncreaseAtMs ?? 0) <=
+					(resolved.latestMatchedIncreaseAtMs ?? 0) &&
+				(incoming.restingObservedAtMs ?? 0) <=
+					(resolved.restingObservedAtMs ?? 0) &&
+				(!incoming.quantityConflict || resolved.quantityConflict === true)
+			);
+		}
+		if (!hasAuthoritativeFill(current)) return false;
 		const complete =
 			current.status === "filled" ||
 			ledgerFinalCancellationUsdc({
@@ -2974,6 +3027,30 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								throw new Error("ledger_final_accounting_unconfirmed");
 						}
 						if (!durable) {
+							if (
+								resolution.matchedShares === 0 &&
+								resolution.complete === true &&
+								expected.matchedShares === null &&
+								input.status === "canceled" &&
+								input.total_shares === 0 &&
+								input.filled_size_usdc === 0 &&
+								isAuthoritativeZeroProof(
+									input.final_order_observation,
+									current.mode,
+								) &&
+								completedPendingRetry(current, expected) &&
+								ledgerFinalCancellationUsdc({
+									mode: current.mode as LedgerMode,
+									order_id: current.orderId,
+									status: "canceled",
+									attributes: {
+										...(current.attributes as Record<string, unknown>),
+										final_order_observation: input.final_order_observation,
+									},
+									executed_shares: Number(current.shares ?? 0),
+								}) === 0
+							)
+								return;
 							const quantity = resolution.matchedShares;
 							const tolerance = Math.max(
 								FILL_ACCOUNTING_QUANTITY_TOLERANCE,
@@ -3017,7 +3094,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							input.filled_size_usdc <=
 								Number(
 									(current.attributes as Record<string, unknown>)
-										?.filled_size_usdc,
+										?.filled_size_usdc ?? 0,
 								))
 					)
 						return;
@@ -3066,6 +3143,50 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							(input.realized_fill_source === "clob_associated_trades" ||
 								input.realized_fill_source === "paper_order_receipt") &&
 							terminalFillAccountingAccepted(current, input, fill, "filled");
+					}
+					if (marker && input.fill_accounting_resolution?.matchedShares === 0) {
+						const attributes = current.attributes as Record<
+							string,
+							unknown
+						> | null;
+						const previousResolved = parseFillAccountingPending(
+							attributes?.fill_accounting_resolved,
+						);
+						resolved =
+							!isPendingResting(marker) &&
+							marker.matchedShares === null &&
+							marker.firstPositiveAtMs === null &&
+							marker.latestMatchedIncreaseAtMs === null &&
+							input.fill_accounting_resolution.complete === true &&
+							input.status === "canceled" &&
+							input.total_shares === 0 &&
+							input.filled_size_usdc === 0 &&
+							Number(current.shares ?? 0) === 0 &&
+							Number(attributes?.filled_size_usdc ?? 0) === 0 &&
+							Number(attributes?.total_shares ?? 0) === 0 &&
+							(ledgerFinalCancellationUsdc({
+								mode: current.mode as LedgerMode,
+								order_id: current.orderId,
+								status: "canceled",
+								attributes,
+								executed_shares: Number(current.shares ?? 0),
+							}) ?? 0) <= 0 &&
+							(attributes?.fill_accounting_resolved == null ||
+								previousResolved?.matchedShares === null) &&
+							isAuthoritativeZeroProof(
+								input.final_order_observation,
+								current.mode,
+							) &&
+							ledgerFinalCancellationUsdc({
+								mode: current.mode as LedgerMode,
+								order_id: current.orderId,
+								status: "canceled",
+								attributes: {
+									...attributes,
+									final_order_observation: input.final_order_observation,
+								},
+								executed_shares: 0,
+							}) === 0;
 					}
 					if (input.fill_accounting_resolution && !resolved)
 						throw new Error("ledger_final_accounting_unconfirmed");
@@ -3261,7 +3382,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				const priorConflict = sql`CASE WHEN jsonb_typeof((${stored})->'quantityConflict') = 'boolean' THEN ((${stored})->>'quantityConflict')::boolean ELSE false END`;
 				// A prior successful resolution is the durable token for a stale pending retry.
 				// A newer quantity, conflict, identity or bound must still acquire recovery ownership.
-				const completedRetry = sql`(NOT (${pendingFillAccounting}) AND COALESCE(${valid(resolved)},false)
+				const completedPositiveRetry = sql`(NOT (${pendingFillAccounting}) AND COALESCE(${valid(resolved)},false)
      AND ${marker.matchedShares}::numeric > 0
      AND ${marker.matchedShares}::numeric <= ${numeric(resolved, "matchedShares")}
      AND ${marker.firstPositiveAtMs}::numeric = ${numeric(resolved, "firstPositiveAtMs")}
@@ -3273,6 +3394,19 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
      AND ${polyCopyTradeFills.attributes}->>'realized_fill_source' IN ('clob_associated_trades','paper_order_receipt')
      AND ${polyCopyTradeFills.shares} >= ${numeric(resolved, "matchedShares")}
      AND ${acceptedReservation} > 0)`;
+				const completedZeroRetry = sql`(NOT (${pendingFillAccounting}) AND COALESCE(${valid(resolved)},false)
+      AND ${marker.matchedShares === null && marker.firstPositiveAtMs === null && marker.latestMatchedIncreaseAtMs === null}
+      AND (${resolved})->'matchedShares' = 'null'::jsonb AND (${resolved})->'firstPositiveAtMs' = 'null'::jsonb AND (${resolved})->'latestMatchedIncreaseAtMs' = 'null'::jsonb
+      AND ${polyCopyTradeFills.status} = 'canceled' AND ${finalCancellationProven} AND ${finalCancellationCost}=0
+      AND COALESCE(${polyCopyTradeFills.shares},0)=0 AND ${acceptedReservation}=0
+      AND CASE WHEN ${polyCopyTradeFills.attributes}->'total_shares' IS NULL THEN true WHEN jsonb_typeof(${polyCopyTradeFills.attributes}->'total_shares')='number' THEN (${polyCopyTradeFills.attributes}->>'total_shares')::numeric=0 ELSE false END
+      AND ((${polyCopyTradeFills.attributes}->'final_order_observation'->>'source'='venue_trade_history' AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'='clob_order_trades_zero') OR (${polyCopyTradeFills.mode}='paper' AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'='paper_order_receipt'))
+      AND ${marker.firstPositiveAtMs}::numeric IS NOT DISTINCT FROM ${numeric(resolved, "firstPositiveAtMs")}
+      AND ${marker.limitPrice}::numeric IS NOT DISTINCT FROM ${numeric(resolved, "limitPrice")}
+      AND ${marker.latestMatchedIncreaseAtMs ?? 0}::numeric <= COALESCE(${numeric(resolved, "latestMatchedIncreaseAtMs")},0)
+      AND ${marker.restingObservedAtMs ?? 0}::numeric <= COALESCE(${numeric(resolved, "restingObservedAtMs")},0)
+      AND (NOT ${marker.quantityConflict === true} OR (${resolved})->>'quantityConflict'='true'))`;
+				const completedRetry = sql`(${completedPositiveRetry} OR ${completedZeroRetry})`;
 				const apply = sql`(${priorValid} AND NOT COALESCE(${completedRetry},false))`;
 				const mergedRestingAt = sql`GREATEST(COALESCE(${numeric(stored, "restingObservedAtMs")},0),${marker.restingObservedAtMs ?? 0}::numeric)`;
 				const mergedNonRestingAt = sql`GREATEST(COALESCE(${numeric(stored, "nonRestingObservedAtMs")},0),${marker.nonRestingObservedAtMs ?? 0}::numeric)`;

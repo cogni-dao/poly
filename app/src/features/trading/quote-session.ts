@@ -112,6 +112,7 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import type { DecisionRowWriter } from "./decision-batch-writer";
 import {
 	advanceFillAccountingPending,
+	isPendingResting,
 	mergeFillAccountingPending,
 	sameFillAccountingPending,
 } from "./fill-accounting-pending";
@@ -411,6 +412,36 @@ export function withSessionFills(
 		}
 	}
 	return out;
+}
+
+/** Only covered unknown observations may adopt an authenticated zero completion. */
+function coveredUnknownAccounting(
+	resolved: FillAccountingPending,
+	local: FillAccountingPending,
+): boolean {
+	return (
+		resolved.matchedShares === null &&
+		local.matchedShares === null &&
+		resolved.firstPositiveAtMs === null &&
+		local.firstPositiveAtMs === null &&
+		resolved.latestMatchedIncreaseAtMs === null &&
+		local.latestMatchedIncreaseAtMs === null &&
+		!isPendingResting(resolved) &&
+		(!local.quantityConflict || resolved.quantityConflict === true) &&
+		(
+			[
+				"billingAccountId",
+				"mode",
+				"conditionId",
+				"tokenId",
+				"orderId",
+				"clientOrderId",
+			] as const
+		).every((field) => resolved[field] === local[field]) &&
+		(["restingObservedAtMs", "nonRestingObservedAtMs"] as const).every(
+			(field) => (resolved[field] ?? 0) >= (local[field] ?? 0),
+		)
+	);
 }
 
 /** Positive exact-order completion can retire covered local uncertainty, never merely absence. */
@@ -924,6 +955,43 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			restingStatus?: LedgerStatus;
 		}
 	>();
+	// Retain certified unknown completions against delayed snapshots. At the
+	// existing projection bound, leave further uncertainty owned and blocked.
+	const completedUnknownAccounting = new Map<string, FillAccountingPending>();
+	function skipRetiredUnknownWork(
+		key: string,
+		entry: NonNullable<ReturnType<typeof pendingSettlements.get>>,
+		shares = 0,
+		venueStatus?: unknown,
+		observedAtMs = deps.now(),
+	): boolean {
+		const completed = completedUnknownAccounting.get(key);
+		if (!completed) return false;
+		const newerResting =
+			isRestingStatus(venueStatus) &&
+			observedAtMs >= (completed.nonRestingObservedAtMs ?? 0);
+		if ((Number.isFinite(shares) && shares > 0) || newerResting) {
+			completedUnknownAccounting.delete(key);
+			const current = pendingSettlements.get(key);
+			if (!current) pendingSettlements.set(key, entry);
+			else if (current !== entry) {
+				current.marker = observePending(
+					entry.target,
+					{
+						orderId: entry.target.orderId,
+						matchedShares: shares,
+						venueStatus,
+					},
+					observedAtMs,
+				);
+				current.durable = false;
+				if (isRestingStatus(venueStatus)) current.confirmedNotResting = false;
+				return true;
+			}
+			return false;
+		}
+		return pendingSettlements.get(key) !== entry;
+	}
 	/** The last frame decision row (written or in flight): one row per plan. */
 	let lastFrameRow: { signature: string; correlationId: string } | null = null;
 	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
@@ -1990,10 +2058,22 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					const readStartedAtMs = deps.now();
 					try {
 						const read = await deps.venue.getOrder(entry.target.orderId);
+						if (!("found" in read) && skipRetiredUnknownWork(key, entry))
+							continue;
 						if ("found" in read) {
 							const receipt = read.found;
 							if (receipt.order_id !== entry.target.orderId)
 								throw new Error("order_identity_mismatch");
+							if (
+								skipRetiredUnknownWork(
+									key,
+									entry,
+									receipt.total_shares,
+									receipt.status,
+									readStartedAtMs,
+								)
+							)
+								continue;
 							if (isRestingStatus(receipt.status)) {
 								await recordRestingObservation(
 									entry.target,
@@ -2064,6 +2144,25 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								noteFill(entry.target, receipt, "cancel_read");
 						}
 					} catch (error) {
+						const resumedHint = error as {
+							orderId?: unknown;
+							matchedShares?: number;
+							venueStatus?: unknown;
+						} | null;
+						if (
+							skipRetiredUnknownWork(
+								key,
+								entry,
+								resumedHint?.orderId === entry.target.orderId
+									? resumedHint.matchedShares
+									: 0,
+								resumedHint?.orderId === entry.target.orderId
+									? resumedHint.venueStatus
+									: undefined,
+								readStartedAtMs,
+							)
+						)
+							continue;
 						if (!isFillAccountingPendingError(error)) throw error;
 						const currentHint = error as {
 							venueStatus?: unknown;
@@ -2124,6 +2223,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				);
 				if (trades.orderId !== entry.target.orderId)
 					throw new Error("order_trades_identity_mismatch");
+				if (skipRetiredUnknownWork(key, entry, trades.filledShares)) continue;
 				if (!(trades.filledShares > 0)) {
 					log.info(
 						{
@@ -2227,6 +2327,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					reason: entry.reason,
 					hot: true,
 				});
+				if (skipRetiredUnknownWork(key, entry, trades.filledShares)) continue;
 				markFillRecorded(key);
 				if (complete) {
 					pendingSettlements.delete(key);
@@ -2265,6 +2366,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		if (
 			snapshot.status !== "available" ||
+			snapshot.complete !== true ||
 			snapshot.billingAccountId !== deps.tenant.billing_account_id ||
 			snapshot.mode !== deps.executionMode ||
 			snapshot.conditionId !== deps.conditionId
@@ -2282,7 +2384,48 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					row.orderId === entry.target.orderId,
 			);
 			const marker = entry.marker;
-			if (!included || !marker || marker.matchedShares === null) continue;
+			if (!included || !marker) continue;
+			if (marker.matchedShares === null) {
+				const localFill = fills.get(clientId);
+				const resolved = included.resolvedPending;
+				if (
+					resolved &&
+					coveredUnknownAccounting(resolved, marker) &&
+					(entry.confirmedNotResting !== false ||
+						(resolved.nonRestingObservedAtMs ?? 0) >
+							(marker.restingObservedAtMs ?? 0)) &&
+					resolved.billingAccountId === snapshot.billingAccountId &&
+					resolved.mode === snapshot.mode &&
+					resolved.conditionId === snapshot.conditionId &&
+					included.tokenId === entry.target.tokenId &&
+					included.status === "canceled" &&
+					!included.unresolved &&
+					included.shares === 0 &&
+					included.costUsdc === 0 &&
+					included.recordedShares === 0 &&
+					included.recordedCostUsdc === 0 &&
+					included.recordedFillSource === null &&
+					!snapshot.pending.some(
+						(pending) => pending.clientOrderId === clientId,
+					) &&
+					(!localFill ||
+						(localFill.shares === 0 &&
+							localFill.costUsdc === 0 &&
+							(localFill.verifiedShares ?? 0) === 0 &&
+							(localFill.verifiedCostUsdc ?? 0) === 0 &&
+							(!localFill.recovery ||
+								coveredUnknownAccounting(resolved, localFill.recovery)))) &&
+					(completedUnknownAccounting.has(clientId) ||
+						completedUnknownAccounting.size < 256)
+				) {
+					completedUnknownAccounting.set(clientId, resolved);
+					pendingSettlements.delete(clientId);
+					fills.delete(clientId);
+					owned = owned.filter((order) => order.orderId !== resolved.orderId);
+					fillEpoch += 1;
+				}
+				continue;
+			}
 			const remembered = fills.get(clientId) ?? {
 				clientOrderId: clientId,
 				tokenId: entry.target.tokenId,
@@ -2306,6 +2449,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			pendingSettlements.delete(clientId);
 			fillEpoch += 1;
 		}
+		let staleCompletedSnapshot = false;
 		for (const marker of snapshot.pending) {
 			const contribution = snapshot.orderContributions.find(
 				(row) => row.clientOrderId === marker.clientOrderId,
@@ -2315,6 +2459,25 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				throw new Error("fill_recovery_missing_identity");
 			}
 			if (contribution.targetId !== deps.targetId) continue;
+			const completedUnknown = completedUnknownAccounting.get(
+				marker.clientOrderId,
+			);
+			if (completedUnknown) {
+				const localFill = fills.get(marker.clientOrderId);
+				if (
+					coveredUnknownAccounting(completedUnknown, marker) &&
+					!(
+						(localFill?.shares ?? 0) > 0 ||
+						(localFill?.costUsdc ?? 0) > 0 ||
+						(localFill?.verifiedShares ?? 0) > 0 ||
+						(localFill?.verifiedCostUsdc ?? 0) > 0
+					)
+				) {
+					staleCompletedSnapshot = true;
+					continue;
+				}
+				completedUnknownAccounting.delete(marker.clientOrderId);
+			}
 			const existing = pendingSettlements.get(marker.clientOrderId);
 			const mergedMarker = existing?.marker
 				? mergeFillAccountingPending(marker, existing.marker)
@@ -2382,6 +2545,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				enqueuedAtMs: mergedMarker.firstPositiveAtMs ?? deps.now(),
 				attempts: 0,
 			});
+		}
+		if (staleCompletedSnapshot) {
+			recoveryReadFailed = true;
+			throw new Error("fill_recovery_stale_completed_snapshot");
 		}
 		recoveryReadFailed = false;
 	}

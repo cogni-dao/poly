@@ -72,15 +72,18 @@ import type {
 } from "@cogni/poly-market-provider";
 
 import {
+	canResolveUnknownPendingZero,
 	extractVenueFillRole,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
+	isPendingResting,
 	type LedgerRow,
 	type LedgerStatus,
 	ledgerCountedIntentUsdc,
 	ledgerExecutedUsdc,
 	mergeVenueFillRole,
 	type OrderLedger,
+	parseFillAccountingPending,
 	preparePendingOrderReceipt,
 	recoverPendingOrderAccounting,
 	tradeHistoryZeroObservation,
@@ -152,6 +155,14 @@ function hasSettledMakerCancelAck(
 		return false;
 	}
 	const ackMs = Date.parse(ack.observed_at);
+	const marker = parseFillAccountingPending(
+		row.attributes?.fill_accounting_pending,
+	);
+	if (
+		marker &&
+		(isPendingResting(marker) || ackMs <= (marker.restingObservedAtMs ?? 0))
+	)
+		return false;
 	if (!Number.isFinite(ackMs) || nowMs - ackMs < MAKER_CANCEL_ACK_SETTLE_MS) {
 		return false;
 	}
@@ -446,6 +457,38 @@ export async function runReconcileOnce(
 		} catch {
 			return "trades_unreadable";
 		}
+		const pendingRaw = row.attributes?.fill_accounting_pending;
+		const pending = parseFillAccountingPending(pendingRaw);
+		if (
+			pendingRaw != null &&
+			(!pending || !canResolveUnknownPendingZero(row, pending))
+		)
+			return "trades_unreadable";
+		if (pending && fills.filledShares > 0) {
+			await recoverPendingOrderAccounting(row, undefined, {
+				ledger: deps.ledger,
+				clock,
+				conditionId,
+				tradeReadSlackSec: TRADE_READ_SLACK_SEC,
+				claimTradeRead: () => true,
+				readTrades: async () => fills,
+				report: (fields, message) =>
+					log.info(
+						{ event: EVENT_NAMES.POLY_RECONCILER_STATUS_UPDATED, ...fields },
+						message,
+					),
+			});
+			return "trades_unreadable";
+		}
+		if (
+			pending &&
+			(fills.filledShares !== 0 ||
+				fills.filledUsdc !== 0 ||
+				fills.fillPrice !== null ||
+				fills.tradeIds.length !== 0)
+		)
+			return "trades_unreadable";
+		if (pending && isPendingResting(pending)) return "trades_unreadable";
 		const reservedBefore = ledgerCountedIntentUsdc(row);
 		const observedAt = new Date(nowMs).toISOString();
 		const resolutionReason = settledCancelAck
@@ -473,6 +516,16 @@ export async function runReconcileOnce(
 					order_id: orderId,
 					status: "canceled",
 					filled_size_usdc: 0,
+					...(pending
+						? {
+								total_shares: 0,
+								fill_accounting_resolution: {
+									matchedShares: 0,
+									complete: true as const,
+									expectedPending: pending,
+								},
+							}
+						: {}),
 					reason: resolutionReason,
 					final_order_observation: tradeHistoryZeroObservation(
 						orderId,
@@ -563,6 +616,17 @@ export async function runReconcileOnce(
 			cost > 0 !== shares > 0
 		)
 			return "paper_fill_unknown";
+		const pendingRaw = row.attributes?.fill_accounting_pending;
+		const pending = parseFillAccountingPending(pendingRaw);
+		if (
+			pendingRaw != null &&
+			(!pending ||
+				!canResolveUnknownPendingZero(row, pending) ||
+				isPendingResting(pending) ||
+				cost !== 0 ||
+				shares !== 0)
+		)
+			return "paper_fill_unknown";
 		const reservedBefore = ledgerCountedIntentUsdc(row);
 		try {
 			await deps.ledger.updateStatus({
@@ -570,6 +634,16 @@ export async function runReconcileOnce(
 				order_id: orderId,
 				status: "canceled",
 				filled_size_usdc: cost,
+				...(pending
+					? {
+							total_shares: 0,
+							fill_accounting_resolution: {
+								matchedShares: 0,
+								complete: true as const,
+								expectedPending: pending,
+							},
+						}
+					: {}),
 				...(cost > 0
 					? {
 							total_shares: shares,
@@ -682,7 +756,12 @@ export async function runReconcileOnce(
 				if (!("found" in result)) {
 					syncedIds.push(row.client_order_id);
 					if (row.attributes?.fill_accounting_pending != null) {
-						await recoverPendingAccounting(row);
+						const marker = parseFillAccountingPending(
+							row.attributes.fill_accounting_pending,
+						);
+						if (marker && canResolveUnknownPendingZero(row, marker))
+							await resolveNotFound(row, row.order_id);
+						else await recoverPendingAccounting(row);
 						continue;
 					}
 					const resolution = await resolveNotFound(row, row.order_id);
@@ -711,6 +790,41 @@ export async function runReconcileOnce(
 					clock,
 					conditionId: rowConditionId(row),
 				});
+				if (
+					pending &&
+					pending.matchedShares === null &&
+					receipt.status === "canceled" &&
+					receipt.filled_size_usdc === 0
+				) {
+					const zeroRow = {
+						...row,
+						status: "canceled" as const,
+						attributes: { ...row.attributes, fill_accounting_pending: pending },
+					};
+					if (row.mode === "live") await resolveNotFound(zeroRow, row.order_id);
+					else {
+						const proof = finalCancellationObservation(
+							row,
+							receipt,
+							clock().toISOString(),
+						);
+						if (proof)
+							await deps.ledger.updateStatus({
+								client_order_id: row.client_order_id,
+								order_id: row.order_id,
+								status: "canceled",
+								filled_size_usdc: 0,
+								total_shares: 0,
+								final_order_observation: proof,
+								fill_accounting_resolution: {
+									matchedShares: 0,
+									complete: true,
+									expectedPending: pending,
+								},
+							});
+					}
+					continue;
+				}
 				// A smaller cumulative verified cost contradicts the accepted trade set,
 				// even when the next receipt reports more shares. Keep it in recovery.
 				reconcileStage = "validate_cumulative_cost";

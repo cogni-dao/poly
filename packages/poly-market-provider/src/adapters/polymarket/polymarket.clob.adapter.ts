@@ -224,21 +224,26 @@ function makeBelowMarketMinError(message: string): Error {
 	return err;
 }
 
-const ClobListOpenOrdersErrorShapeSchema = z
-	.object({
-		error: z.unknown().optional(),
-		message: z.unknown().optional(),
-		reason: z.unknown().optional(),
-		status: z.unknown().optional(),
-		code: z.unknown().optional(),
-	})
-	.passthrough();
-
-const ClobListOpenOrdersResponseSchema = z.union([
-	z.array(z.unknown()),
-	ClobListOpenOrdersErrorShapeSchema,
-	z.null(),
-]);
+const ClobListOpenOrdersResponseSchema = z.array(
+	z
+		.object({
+			id: z
+				.string()
+				.min(1)
+				.refine((id) => id.trim() === id),
+			status: z.string().min(1),
+			side: z.enum(["BUY", "SELL"]),
+			original_size: z.string().min(1),
+			size_matched: z.string().min(1),
+			price: z.string().min(1),
+			associate_trades: z.array(z.string()).optional(),
+			market: z.string().optional(),
+			asset_id: z.string().optional(),
+			outcome: z.string().optional(),
+			created_at: z.number().finite().optional(),
+		})
+		.passthrough(),
+);
 
 const CLOB_SERVICE_UNAVAILABLE_CODE = "CLOB_SERVICE_UNAVAILABLE" as const;
 
@@ -2172,7 +2177,9 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		);
 		try {
 			const open = await withSuppressedClobSdkDiagnostics(() =>
-				this.client.getOpenOrders(apiParams),
+				// SDK false walks every page; a later page failure must throw,
+				// never become a successful partial or empty listing.
+				this.client.getOpenOrders(apiParams, false),
 			);
 			const parsed = ClobListOpenOrdersResponseSchema.safeParse(open);
 			if (!parsed.success || !Array.isArray(parsed.data)) {
@@ -2206,6 +2213,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			);
 			return rows;
 		} catch (err) {
+			if (err instanceof ClobServiceUnavailableError) throw err;
 			return this.handleListOpenOrdersUnavailable(start, {
 				source: "throw",
 				reason: listOpenOrdersUnavailableReason(err),
@@ -2224,7 +2232,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			response_keys?: string[];
 			error_class?: string;
 		},
-	): OrderReceipt[] {
+	): never {
 		const duration_ms = Date.now() - start;
 		this.metrics.incr(POLY_CLOB_METRICS.listOpenOrdersTotal, {
 			result: "degraded",
@@ -2250,7 +2258,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			},
 			"listOpenOrders: unavailable",
 		);
-		return [];
+		throw new ClobServiceUnavailableError(`open_orders_${details.reason}`);
 	}
 
 	/**

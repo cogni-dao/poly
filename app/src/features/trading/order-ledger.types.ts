@@ -235,7 +235,7 @@ export interface MarketExposureOrderContribution {
 	unresolved: boolean;
 	/** Persisted placement-window bound, never inferred from recovery observation time. */
 	createdAtMs: number;
-	/** Exact validated durable completion token; absence never proves completion. */
+	/** Exact validated durable completion token; a null matched floor denotes proven zero execution. Absence never proves completion. */
 	resolvedPending: FillAccountingPending | null;
 	status: LedgerStatus;
 	positionLifecycle: LedgerPositionLifecycle | null;
@@ -565,7 +565,7 @@ export interface VenueCancelFinalObservation {
 /** Input to `updateStatus` — reconciler writes new CLOB-derived status. */
 export interface UpdateStatusInput {
 	fill_accounting_pending?: FillAccountingPending;
-	/** Exact authenticated cumulative order quantity and complete attributed history agree. */
+	/** Exact positive accounting, or an unknown marker with gated authoritative zero-execution proof. */
 	fill_accounting_resolution?: {
 		matchedShares: number;
 		complete: true;

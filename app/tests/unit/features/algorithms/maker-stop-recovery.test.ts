@@ -83,6 +83,26 @@ function setup(
 }
 
 describe("maker stop delayed fill recovery", () => {
+	it("retains a resting partial after refused cancel and not_found when the authenticated listing fails", async () => {
+		const restingAtMs = Date.parse("2027-01-01T00:00:00Z");
+		const h = setup(5, null, { ...marker, restingObservedAtMs: restingAtMs });
+		h.args.cancel.mockResolvedValue({
+			status: "not_canceled",
+			reason: "still live",
+		});
+		h.args.listOpenOrders.mockRejectedValue(
+			new Error("incomplete authenticated listing"),
+		);
+		expect(
+			await recoverMakerOrders({
+				...h.args,
+				clock: () => new Date(restingAtMs + 1000),
+			}),
+		).toBe(false);
+		expect(h.args.cancel).toHaveBeenCalledWith("venue");
+		expect(h.args.readTrades).not.toHaveBeenCalled();
+		expect(h.updateStatus).not.toHaveBeenCalled();
+	});
 	it.each(["filled", "canceled"] as const)(
 		"persists first %s pending liveness before empty or failing tape and preserves its timestamp on retry",
 		async (venueStatus) => {
@@ -302,5 +322,54 @@ describe("maker stop delayed fill recovery", () => {
 				latestMatchedIncreaseAtMs: 5000,
 			},
 		});
+	});
+	it("clears an unknown marker only with settled exact cancel plus exhaustive zero tape", async () => {
+		const unknown = {
+			...marker,
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+		};
+		const h = setup(0, null, unknown);
+		expect(
+			await recoverMakerOrders({
+				...h.args,
+				clock: () => new Date("2026-12-16T00:01:00Z"),
+			}),
+		).toBe(true);
+		expect(h.updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: "canceled",
+				total_shares: 0,
+				final_order_observation: expect.objectContaining({
+					source: "venue_trade_history",
+				}),
+				fill_accounting_resolution: {
+					matchedShares: 0,
+					complete: true,
+					expectedPending: unknown,
+				},
+			}),
+		);
+	});
+	it("retains unknown accounting before its cancel acknowledgment settles", async () => {
+		const unknown = {
+			...marker,
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+		};
+		const h = setup(0, null, unknown);
+		expect(
+			await recoverMakerOrders({
+				...h.args,
+				clock: () => new Date("2026-12-16T00:00:10Z"),
+			}),
+		).toBe(false);
+		expect(
+			h.updateStatus.mock.calls.some(
+				([update]) => update.fill_accounting_resolution !== undefined,
+			),
+		).toBe(false);
 	});
 });

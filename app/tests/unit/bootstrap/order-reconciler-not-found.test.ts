@@ -1425,4 +1425,147 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			).toBe(true);
 		},
 	);
+	const unknownZeroMarker = () => ({
+		billingAccountId: "acct-1",
+		mode: "live" as const,
+		conditionId: COND,
+		tokenId: "111",
+		orderId: "0xorder",
+		clientOrderId: "coid-1",
+		matchedShares: null,
+		limitPrice: 0.7,
+		firstPositiveAtMs: null,
+		latestMatchedIncreaseAtMs: null,
+	});
+	it.each(["not_found", "canceled_zero"] as const)(
+		"clears an unknown marker through gated exhaustive zero proof after %s",
+		async (answer) => {
+			const marker = unknownZeroMarker();
+			const h = harness([
+				row({
+					status: "canceled",
+					attributes: { ...row().attributes, fill_accounting_pending: marker },
+				}),
+			]);
+			if (answer === "canceled_zero")
+				h.deps.getOrderForTenant = vi.fn(async () => ({
+					found: {
+						order_id: "0xorder",
+						client_order_id: "coid-1",
+						status: "canceled" as const,
+						filled_size_usdc: 0,
+						submitted_at: NOW.toISOString(),
+						attributes: { sizeMatched: "0" },
+					},
+				}));
+			await runReconcileOnce(h.deps);
+			expect(h.readMarketClosed).toHaveBeenCalledWith(COND);
+			expect(h.getOrderTradesForTenant).toHaveBeenCalledOnce();
+			expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+				status: "canceled",
+				filled_size_usdc: 0,
+				total_shares: 0,
+				fill_accounting_resolution: {
+					matchedShares: 0,
+					expectedPending: marker,
+				},
+				final_order_observation: {
+					source: "venue_trade_history",
+					fill_evidence: "clob_order_trades_zero",
+				},
+			});
+		},
+	);
+	it("requires a settled cancel or closed market even after exact canceled zero", async () => {
+		const marker = unknownZeroMarker();
+		const h = harness(
+			[
+				row({
+					status: "canceled",
+					attributes: { ...row().attributes, fill_accounting_pending: marker },
+				}),
+			],
+			{ closed: false },
+		);
+		h.deps.getOrderForTenant = vi.fn(async () => ({
+			found: {
+				order_id: "0xorder",
+				client_order_id: "coid-1",
+				status: "canceled" as const,
+				filled_size_usdc: 0,
+				submitted_at: NOW.toISOString(),
+				attributes: { sizeMatched: "0" },
+			},
+		}));
+		await runReconcileOnce(h.deps);
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+		expect(h.updateStatus).not.toHaveBeenCalled();
+	});
+	it.each([null, "", " ", false])(
+		"never coerces malformed matched quantity %s into zero proof",
+		async (quantity) => {
+			const marker = unknownZeroMarker();
+			const h = harness([
+				row({
+					status: "canceled",
+					attributes: { ...row().attributes, fill_accounting_pending: marker },
+				}),
+			]);
+			h.deps.getOrderForTenant = vi.fn(async () => ({
+				found: {
+					order_id: "0xorder",
+					client_order_id: "coid-1",
+					status: "canceled" as const,
+					filled_size_usdc: 0,
+					submitted_at: NOW.toISOString(),
+					attributes: { sizeMatched: quantity },
+				},
+			}));
+			await runReconcileOnce(h.deps);
+			expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+			expect(
+				h.updateStatus.mock.calls.some(
+					([update]) => update.fill_accounting_resolution !== undefined,
+				),
+			).toBe(false);
+		},
+	);
+	it("retains newer resting evidence rather than superseding it with empty tape", async () => {
+		const marker = {
+			...unknownZeroMarker(),
+			restingObservedAtMs: NOW.getTime(),
+		};
+		const h = harness([
+			row({
+				status: "canceled",
+				attributes: { ...row().attributes, fill_accounting_pending: marker },
+			}),
+		]);
+		await runReconcileOnce(h.deps);
+		expect(
+			h.updateStatus.mock.calls.some(
+				([update]) => update.fill_accounting_resolution !== undefined,
+			),
+		).toBe(false);
+		expect(
+			h.updateStatus.mock.calls.some(
+				([update]) => update.fill_accounting_pending !== undefined,
+			),
+		).toBe(false);
+	});
+	it("keeps recovery pending if a positive marker wins the expected-token race", async () => {
+		const marker = unknownZeroMarker();
+		const h = harness([
+			row({
+				status: "canceled",
+				attributes: { ...row().attributes, fill_accounting_pending: marker },
+			}),
+		]);
+		h.updateStatus.mockRejectedValue(
+			new Error("ledger_final_accounting_unconfirmed"),
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.onOrderChanged).not.toHaveBeenCalled();
+		expect(resolvedLine(h)).toBeUndefined();
+	});
 });

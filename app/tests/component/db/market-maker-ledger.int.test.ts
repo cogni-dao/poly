@@ -931,6 +931,269 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		},
 	);
 
+	it("resolves an exact unknown marker with gated zero history, projects its completion and suppresses stale retries", async () => {
+		const h = await pendingOrder();
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({ mode: "live" })
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const unknown: FillAccountingPending = {
+			...h.marker,
+			mode: "live",
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+			nonRestingObservedAtMs: 2000,
+		};
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: unknown,
+		});
+		const zero = {
+			client_order_id: h.clientOrderId,
+			order_id: h.orderId,
+			status: "canceled" as const,
+			filled_size_usdc: 0,
+			total_shares: 0,
+			reason: "not_found_closed_market",
+			final_order_observation: {
+				source: "venue_trade_history" as const,
+				order_id: h.orderId,
+				status: "canceled" as const,
+				filled_size_usdc: 0 as const,
+				observed_at: new Date(3000).toISOString(),
+				fill_evidence: "clob_order_trades_zero" as const,
+			},
+			fill_accounting_resolution: {
+				matchedShares: 0,
+				complete: true as const,
+				expectedPending: unknown,
+			},
+		};
+		// An explicit getOrder zero alone cannot clear unknown live accounting.
+		await expect(
+			h.ledger.updateStatus({
+				...zero,
+				final_order_observation: {
+					...zero.final_order_observation,
+					source: "venue_get_order",
+					fill_evidence: "explicit_zero_size_matched",
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		await h.ledger.updateStatus(zero);
+		const saved = await h.read();
+		expect(saved).toMatchObject({
+			status: "canceled",
+			attributes: {
+				fill_accounting_pending: null,
+				fill_accounting_resolved: unknown,
+			},
+		});
+		const snapshot = await h.ledger.readMakerMarketExposureSnapshot?.({
+			billing_account_id: h.account,
+			created_by_user_id: h.userId,
+			market_id: h.market,
+			mode: "live",
+			orderIds: [h.clientOrderId],
+		});
+		if (snapshot?.status !== "available")
+			throw new Error("zero completion snapshot unavailable");
+		expect(snapshot.pending).toEqual([]);
+		expect(snapshot.orderContributions).toContainEqual(
+			expect.objectContaining({
+				clientOrderId: h.clientOrderId,
+				unresolved: false,
+				resolvedPending: unknown,
+				recordedShares: 0,
+				recordedCostUsdc: 0,
+				recordedFillSource: null,
+			}),
+		);
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			0,
+		);
+		await h.ledger.updateStatus(zero);
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "canceled",
+			total_shares: 0,
+			filled_size_usdc: 0,
+			fill_accounting_pending: unknown,
+		});
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: unknown,
+		});
+		expect(await h.read()).toEqual(saved);
+		// A later authenticated resting observation must reacquire ownership.
+		await expect(
+			h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: { ...unknown, restingObservedAtMs: 4000 },
+			}),
+		).rejects.toMatchObject({ code: "pending_cancel_liveness_conflict" });
+		expect((await h.read())?.attributes?.fill_accounting_pending).toMatchObject(
+			{ restingObservedAtMs: 4000 },
+		);
+		await expect(h.ledger.updateStatus(zero)).rejects.toThrow(
+			"ledger_final_accounting_unconfirmed",
+		);
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: {
+				...unknown,
+				matchedShares: 2,
+				firstPositiveAtMs: 4500,
+				latestMatchedIncreaseAtMs: 4500,
+				nonRestingObservedAtMs: 5000,
+			},
+		});
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "partial",
+			total_shares: 1,
+			fill_price: 0.5,
+			filled_size_usdc: 0.5,
+			realized_fill_source: "clob_associated_trades",
+		});
+		const rearmed = await h.ledger.readMakerMarketExposureSnapshot?.({
+			billing_account_id: h.account,
+			created_by_user_id: h.userId,
+			market_id: h.market,
+			mode: "live",
+			orderIds: [h.clientOrderId],
+		});
+		if (rearmed?.status !== "available")
+			throw new Error("rearmed positive snapshot unavailable");
+		expect(rearmed.pending).toContainEqual(
+			expect.objectContaining({ matchedShares: 2 }),
+		);
+		expect(rearmed.orderContributions).toContainEqual(
+			expect.objectContaining({
+				clientOrderId: h.clientOrderId,
+				unresolved: true,
+				resolvedPending: null,
+				recordedShares: 1,
+				recordedCostUsdc: 0.5,
+			}),
+		);
+	});
+
+	it.each([
+		"concurrent_floor",
+		"accepted_execution",
+		"resting",
+		"wrong_order",
+		"positive_time",
+		"raw_total",
+		"positive_final",
+	] as const)("refuses unknown zero completion after %s", async (conflict) => {
+		const h = await pendingOrder();
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({ mode: "live" })
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const unknown: FillAccountingPending = {
+			...h.marker,
+			mode: "live",
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+			nonRestingObservedAtMs: 2000,
+		};
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: unknown,
+		});
+		if (conflict === "concurrent_floor")
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "canceled",
+				fill_accounting_pending: {
+					...unknown,
+					matchedShares: 2,
+					firstPositiveAtMs: 1000,
+					latestMatchedIncreaseAtMs: 1000,
+				},
+			});
+		if (conflict === "resting")
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "partial",
+				fill_accounting_pending: { ...unknown, restingObservedAtMs: 4000 },
+			});
+		if (conflict === "accepted_execution")
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "partial",
+				total_shares: 1,
+				fill_price: 0.5,
+				filled_size_usdc: 0.5,
+				realized_fill_source: "clob_associated_trades",
+			});
+		if (conflict === "positive_time")
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "partial",
+				fill_accounting_pending: {
+					...unknown,
+					firstPositiveAtMs: 1000,
+					latestMatchedIncreaseAtMs: 1000,
+				},
+			});
+		if (conflict === "raw_total" || conflict === "positive_final")
+			await h.db
+				.update(polyCopyTradeFills)
+				.set({
+					attributes: {
+						...(await h.read())?.attributes,
+						...(conflict === "raw_total"
+							? { total_shares: 1 }
+							: {
+									final_order_observation: {
+										source: "venue_get_order",
+										order_id: h.orderId,
+										status: "canceled",
+										filled_size_usdc: 0.5,
+										observed_at: new Date(1500).toISOString(),
+										fill_evidence: "clob_associated_trades",
+									},
+								}),
+					},
+				})
+				.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const before = await h.read();
+		await expect(
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				order_id: h.orderId,
+				status: "canceled",
+				total_shares: 0,
+				filled_size_usdc: 0,
+				final_order_observation: {
+					source: "venue_trade_history",
+					order_id: conflict === "wrong_order" ? "another-order" : h.orderId,
+					status: "canceled",
+					filled_size_usdc: 0,
+					observed_at: new Date(3000).toISOString(),
+					fill_evidence: "clob_order_trades_zero",
+				},
+				fill_accounting_resolution: {
+					matchedShares: 0,
+					complete: true,
+					expectedPending: unknown,
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		expect(await h.read()).toEqual(before);
+	});
+
 	it.each([
 		"update_status",
 		"pending_cancel",

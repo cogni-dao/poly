@@ -11,6 +11,7 @@ import {
 	isPendingResting,
 	parseFillAccountingPending,
 } from "./fill-accounting-pending";
+import { finalCancellationObservation } from "./ledger-lifecycle";
 import type {
 	FillAccountingPending,
 	LedgerRow,
@@ -300,13 +301,41 @@ export async function preparePendingOrderReceipt(deps: {
 		throw new Error("fill_accounting_pending_identity_mismatch");
 	const shares =
 		receipt.total_shares ??
-		(Number(receipt.attributes?.sizeMatched) === 0 &&
-		receipt.attributes?.sizeMatched !== undefined
+		((typeof receipt.attributes?.sizeMatched === "number" ||
+			(typeof receipt.attributes?.sizeMatched === "string" &&
+				/^[0-9]+(?:\.[0-9]+)?$/.test(receipt.attributes.sizeMatched))) &&
+		Number(receipt.attributes.sizeMatched) === 0
 			? 0
 			: undefined);
 	if (typeof shares !== "number" || !Number.isFinite(shares) || shares < 0)
 		throw new Error("fill_accounting_matched_floor_unresolved");
 	const observedAtMs = deps.clock().getTime();
+	if (
+		shares === 0 &&
+		canResolveUnknownPendingZero(row, marker) &&
+		finalCancellationObservation(
+			row,
+			receipt,
+			new Date(observedAtMs).toISOString(),
+		)?.filled_size_usdc === 0
+	) {
+		// This establishes non-resting state only. Live callers still require
+		// closed-market or settled-cancel exhaustive trade-history proof.
+		if (isPendingResting(marker)) {
+			if (observedAtMs <= (marker.restingObservedAtMs ?? 0))
+				throw new Error("fill_accounting_matched_floor_unresolved");
+			const nonResting = { ...marker, nonRestingObservedAtMs: observedAtMs };
+			await deps.ledger.updateStatus({
+				client_order_id: row.client_order_id,
+				order_id: marker.orderId,
+				status: row.status,
+				fill_accounting_pending: nonResting,
+			});
+			return nonResting;
+		}
+		return marker;
+	}
+
 	const isResting = ["open", "partial", "pending"].includes(receipt.status);
 	const isTerminal =
 		receipt.status === "filled" || receipt.status === "canceled";
@@ -350,4 +379,42 @@ export async function preparePendingOrderReceipt(deps: {
 	)
 		throw new Error("fill_accounting_matched_floor_unresolved");
 	return advanced;
+}
+
+/** Unknown quantity can resolve as zero only in the absence of every positive fact. */
+export function canResolveUnknownPendingZero(
+	row: LedgerRow,
+	marker: FillAccountingPending,
+): boolean {
+	const condition =
+		row.attributes?.condition_id ??
+		(typeof row.attributes?.market_id === "string"
+			? row.attributes.market_id.replace(
+					/^(?:poly:|prediction-market:polymarket:)/,
+					"",
+				)
+			: null);
+	if (
+		marker.matchedShares !== null ||
+		marker.conditionId !== condition ||
+		marker.billingAccountId !== row.billing_account_id ||
+		marker.mode !== row.mode ||
+		marker.orderId !== row.order_id ||
+		marker.clientOrderId !== row.client_order_id ||
+		marker.tokenId !== row.attributes?.token_id
+	)
+		return false;
+	const values = [
+		row.executed_shares,
+		row.attributes?.filled_size_usdc,
+		row.attributes?.total_shares,
+	];
+	return values.every(
+		(value) =>
+			value === undefined ||
+			value === null ||
+			((typeof value === "number" ||
+				(typeof value === "string" && /^[0-9]+(?:\.[0-9]+)?$/.test(value))) &&
+				Number(value) === 0),
+	);
 }

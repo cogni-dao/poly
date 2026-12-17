@@ -3405,6 +3405,186 @@ describe("matched maker accounting protection", () => {
 		await restarted.session.stop();
 	});
 
+	it.each([
+		"covered",
+		"positive",
+		"newer_resting",
+		"unresolved",
+		"missing_certificate",
+	] as const)(
+		"adopts certified peer zero only for covered unknown accounting: %s",
+		async (kind) => {
+			const unknown = marker({
+				matchedShares: null,
+				firstPositiveAtMs: null,
+				latestMatchedIncreaseAtMs: null,
+				nonRestingObservedAtMs: 960_000,
+			});
+			const local =
+				kind === "positive"
+					? marker({
+							quantityConflict: true,
+							firstPositiveAtMs: 900_000,
+							latestMatchedIncreaseAtMs: 950_000,
+						})
+					: kind === "newer_resting"
+						? { ...unknown, restingObservedAtMs: 990_000 }
+						: unknown;
+			let phase = 0;
+			const read = async (): Promise<MakerExposureSnapshot> => {
+				const value = snapshot(0, local);
+				if (value.status !== "available") throw new Error("fixture");
+				if (phase === 1) {
+					value.pending = kind === "unresolved" ? [local] : [];
+					const included = value.orderContributions[0];
+					if (!included) throw new Error("fixture");
+					Object.assign(included, {
+						status: "canceled",
+						unresolved: kind === "unresolved",
+						resolvedPending:
+							kind === "missing_certificate"
+								? null
+								: { ...unknown, nonRestingObservedAtMs: 980_000 },
+						recordedShares: 0,
+						recordedCostUsdc: 0,
+						recordedFillSource: null,
+					});
+				}
+				return value;
+			};
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: read,
+				decide: () =>
+					decision({ signature: String(phase), orders: [quote(B, 0.6)] }),
+				getOrder: async (orderId) => ({
+					found: {
+						order_id: orderId,
+						client_order_id: "coid",
+						status: "canceled",
+						total_shares: 0,
+						filled_size_usdc: 0,
+						submitted_at: new Date(900_000).toISOString(),
+						attributes: {
+							sizeMatched: "0",
+							realizedFillSource: "explicit_zero_size_matched",
+						},
+					},
+				}),
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			// The venue zero alone cannot certify completion of local uncertainty.
+			expect(h.intents).toHaveLength(0);
+			phase = 1;
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			expect(
+				h.intents.some((intent) => intent.attributes?.token_id === B),
+			).toBe(kind === "covered");
+			if (kind === "covered") {
+				const writes = h.markCanceledCalls.filter(
+					(write) => write.client_order_id === "coid",
+				).length;
+				phase = 2;
+				h.fireTimer();
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				await h.session.idle();
+				expect(
+					h.markCanceledCalls.filter(
+						(write) => write.client_order_id === "coid",
+					),
+				).toHaveLength(writes);
+				expect(
+					h.lines.some((line) => line.phase === "account_read_failed"),
+				).toBe(true);
+				phase = 1;
+				h.fireTimer();
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				await h.session.idle();
+			}
+			await h.session.stop();
+		},
+	);
+	it.each(["resting", "positive"] as const)(
+		"retains a newer %s observation arriving after a peer zero completion",
+		async (kind) => {
+			const unknown = marker({
+				matchedShares: null,
+				firstPositiveAtMs: null,
+				latestMatchedIncreaseAtMs: null,
+				nonRestingObservedAtMs: 960_000,
+			});
+			let peerDone = false;
+			let rejectRead: ((error: Error) => void) | undefined;
+			let deferred = false;
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: async () => {
+					const value = snapshot(0, unknown);
+					if (value.status !== "available") throw new Error("fixture");
+					if (peerDone) {
+						value.pending = [];
+						const included = value.orderContributions[0];
+						if (!included) throw new Error("fixture");
+						Object.assign(included, {
+							unresolved: false,
+							resolvedPending: { ...unknown, nonRestingObservedAtMs: 980_000 },
+							recordedShares: 0,
+							recordedCostUsdc: 0,
+							recordedFillSource: null,
+						});
+					}
+					return value;
+				},
+				decide: () =>
+					decision({ signature: String(peerDone), orders: [quote(B, 0.6)] }),
+				getOrder: async () => {
+					if (deferred) return { status: "not_found" };
+					deferred = true;
+					return new Promise<GetOrderResult>((_resolve, reject) => {
+						rejectRead = reject;
+					});
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			peerDone = true;
+			h.tick(1000);
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(rejectRead).toBeDefined();
+			rejectRead?.(
+				Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId: "ord-1",
+					venueStatus: kind === "resting" ? "partial" : "filled",
+					...(kind === "positive"
+						? { matchedShares: 5, limitPrice: 0.36 }
+						: {}),
+				}),
+			);
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			if (kind === "resting") {
+				expect(h.intents).toHaveLength(0);
+				expect(
+					h.updateStatusCalls.some(
+						(write) =>
+							(
+								write.fill_accounting_pending as
+									| FillAccountingPending
+									| undefined
+							)?.restingObservedAtMs === h.now(),
+					),
+				).toBe(true);
+			} else expect(h.inputs.at(-1)?.ownFills?.[0]?.shares).toBe(5);
+			await h.session.stop();
+		},
+	);
 	it("adopts exact peer completion without another venue quantity read or another pause", async () => {
 		const conflicted = marker({
 			quantityConflict: true,

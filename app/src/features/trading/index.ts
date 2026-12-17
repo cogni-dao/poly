@@ -137,6 +137,7 @@ export {
 	type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 export {
+	canResolveUnknownPendingZero,
 	preparePendingOrderReceipt,
 	recoverPendingOrderAccounting,
 } from "./pending-order-recovery";
