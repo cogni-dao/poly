@@ -2475,16 +2475,27 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const rankIndex = new Map(
 			ranked.map((rankedId, index) => [rankedId, index]),
 		);
-		const occupiedSlots =
-			sessions.size + starting.size + pendingWarmActive.size;
 		const selected = new Set<string>();
+		// An armed market can enter while we await tokens or refresh a feed.
+		// Count it once, in its current state, before reserving another slot.
+		const remainingCapacity = () => {
+			for (const id of selected) if (!prepared.has(id)) selected.delete(id);
+			return (
+				deps.lane.config.observationSlots -
+				sessions.size -
+				starting.size -
+				pendingWarmActive.size
+			);
+		};
 		for (const id of ranked) {
+			const available = remainingCapacity();
+			if (!live() || selected.size >= available) break;
 			if (
-				selected.size >= deps.lane.config.observationSlots - occupiedSlots ||
-				!live()
+				sessions.has(id) ||
+				starting.has(id) ||
+				pendingWarmActive.has(id) ||
+				finished.has(id)
 			)
-				break;
-			if (sessions.has(id) || pendingWarmActive.has(id) || finished.has(id))
 				continue;
 			if (prepared.has(id)) {
 				selected.add(id);
@@ -2532,7 +2543,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						);
 					continue;
 				}
-				const capacity = deps.lane.config.observationSlots - occupiedSlots;
+				const capacity = remainingCapacity();
 				if (selected.size >= capacity) break;
 				if (prepared.size >= capacity) {
 					// Evict the lowest-ranked (or unranked) prepared candidate outside `selected`.
@@ -2549,6 +2560,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					if (!victim) continue;
 					discard(victim);
 				}
+				if (prepared.size >= remainingCapacity()) continue;
 				const requiresLivePeriod = market.requiresLivePeriod === true;
 				const assignment = marketMakerAssignment(
 					deps.lane,
