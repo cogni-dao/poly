@@ -194,6 +194,7 @@ export class PaperAdapter implements MarketProviderPort {
 		const deadline = maker
 			? Math.min(
 					this.actionDeadlineAt ?? Infinity,
+					intent.dispatch_deadline_at_ms ?? Infinity,
 					Date.now() + SIDECAR_TIMEOUT_MS,
 				)
 			: this.actionDeadlineAt;
@@ -287,6 +288,12 @@ export class PaperAdapter implements MarketProviderPort {
 
 		let response: Response;
 		try {
+			// Runtime authorization commits after the capability preflight. No
+			// database transaction is held while this adapter performs network I/O.
+			const authorize = (
+				intent as OrderIntent & { authorize_dispatch?: () => Promise<void> }
+			).authorize_dispatch;
+			if (authorize) await authorize();
 			response = await this.fetchWithTimeout(
 				`${this.sidecarBaseUrl}/${maker ? "place-maker-order-v1" : "place-order"}`,
 				{

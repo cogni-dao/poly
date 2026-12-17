@@ -408,6 +408,18 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 		billing_account_id: z.string(),
 		environment: z.string(),
 		evaluatedAt: z.string().optional(),
+		experiment: z
+			.object({
+				experimentId: z.string(),
+				arm: z.string(),
+				stopPolicy: z.enum(["first_order", "continuous"]),
+				stopAt: z.string().datetime(),
+				retiredAt: z.string().datetime().nullable(),
+				perOrderUsdcCap: z.number().nullable(),
+				dailyUsdcCap: z.number().nullable(),
+			})
+			.nullable()
+			.optional(),
 		algorithms: z.array(
 			z.object({
 				assignmentId: z.string(),

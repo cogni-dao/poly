@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared/constants";
 import {
 	MAKER_OBSERVATION_TTL_MS,
 	MarketMakerControlPolicySchema,
@@ -11,6 +12,7 @@ import {
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
 import { algorithmIdForSizingKind, hashCanonical } from "@/features/algorithms";
+import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
 import type { CopySetupReadBinding } from "@/features/wallet-analysis/server/copy-setup-read";
 import type { AccountReadHandler } from "./execute-account-read";
 import type { AccountWriteHandler } from "./execute-account-write";
@@ -236,174 +238,241 @@ export const algorithmInventoryHandler =
 					observation: null,
 				};
 			});
+		// The authorized subject is explicit; enrollment identity is owner-only.
+		const experimentRows =
+			environment === "local" || environment === "preview"
+				? await tx.execute(
+						sql`select e.experiment_id, e.arm, e.stop_policy, e.stop_at, e.retired_at, g.per_order_usdc_cap, g.daily_usdc_cap
+                          from poly_paper_experiments e
+                          left join lateral (select g.per_order_usdc_cap, g.daily_usdc_cap from poly_wallet_grants g
+                            where g.billing_account_id=e.billing_account_id and g.wallet_connection_id=e.connection_id
+                              and ${enrolledPaperGrantMatches} and g.created_by_user_id=e.owner_user_id
+                              and g.revoked_at is null and g.expires_at=e.stop_at and g.expires_at > now()
+                            limit 1) g on true
+                          where e.billing_account_id=${accountId} and e.environment=${environment}
+                            and e.owner_user_id=current_setting('app.current_user_id', true) limit 1`,
+					)
+				: [];
+		const experimentRow = (
+			experimentRows as unknown as Array<{
+				experiment_id: string;
+				arm: string;
+				stop_policy: "first_order" | "continuous";
+				stop_at: Date | string;
+				retired_at: Date | string | null;
+				per_order_usdc_cap: string | number | null;
+				daily_usdc_cap: string | number | null;
+			}>
+		)[0];
 		return {
 			billing_account_id: accountId,
 			environment,
+			experiment: experimentRow
+				? {
+						experimentId: experimentRow.experiment_id,
+						arm: experimentRow.arm,
+						stopPolicy: experimentRow.stop_policy,
+						stopAt: new Date(experimentRow.stop_at).toISOString(),
+						retiredAt: experimentRow.retired_at
+							? new Date(experimentRow.retired_at).toISOString()
+							: null,
+						perOrderUsdcCap:
+							experimentRow.per_order_usdc_cap == null
+								? null
+								: Number(experimentRow.per_order_usdc_cap),
+						dailyUsdcCap:
+							experimentRow.daily_usdc_cap == null
+								? null
+								: Number(experimentRow.daily_usdc_cap),
+					}
+				: null,
 			evaluatedAt: new Date(now).toISOString(),
 			algorithms: [...algorithms, ...copies],
 			complete: !truncated && !copyTruncated,
 		};
 	};
 
-export const createAlgorithmApplyHandler =
-	(
-		environment: string | undefined,
-	): AccountWriteHandler<WriteInput, WriteOutput> =>
-	async (tx, input, context) => {
-		if (!environment) throw new Error("deploy_environment_missing");
-		const { accountId, principalId, access } = context;
+type AlgorithmWriteTx = Parameters<
+	AccountWriteHandler<WriteInput, WriteOutput>
+>[0];
+type AlgorithmWriteResult = Awaited<
+	ReturnType<AccountWriteHandler<WriteInput, WriteOutput>>
+>;
+const applyAlgorithmCommand = async (
+	tx: AlgorithmWriteTx,
+	input: WriteInput,
+	environment: string | undefined,
+	context: {
+		accountId: string;
+		principalId: string;
+		grantId: string | null;
+		systemStop?: boolean;
+	},
+): Promise<AlgorithmWriteResult> => {
+	if (!environment) throw new Error("deploy_environment_missing");
+	const { accountId, principalId, grantId } = context;
 
-		const priorRows = await tx.execute(
-			sql`select request, result from poly_algorithm_commands where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and idempotency_key=${input.idempotency_key}`,
+	// Serialize enrollment, live linking, configuration and reservations.
+	await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${accountId}))`);
+	const experiments = await tx.execute(
+		sql`select e.owner_user_id, e.environment, e.stop_policy, e.stop_at,
+        e.retired_at, e.reserved_action_key, e.assignment_id,
+        (select count(*) from poly_wallet_connections w
+         where w.billing_account_id=e.billing_account_id and w.revoked_at is null) as active_connections,
+        exists (select 1 from poly_wallet_connections w
+          join billing_accounts b on b.id=w.billing_account_id and b.owner_user_id=e.owner_user_id
+          join poly_wallet_grants g on g.wallet_connection_id=w.id and g.billing_account_id=w.billing_account_id
+          where w.id=e.connection_id and w.billing_account_id=e.billing_account_id
+            and w.created_by_user_id=e.owner_user_id and w.kind='paper' and w.revoked_at is null
+            and w.custodial_consent_actor_kind='agent' and w.custodial_consent_actor_id=e.owner_user_id
+            and w.custodial_consent_accepted_at is not null and w.paper_seed_usdc=10000
+            and g.created_by_user_id=e.owner_user_id and g.revoked_at is null
+            and ${enrolledPaperGrantMatches}
+            and g.expires_at = e.stop_at and g.expires_at > now() and g.per_order_usdc_cap <= 8
+            and g.daily_usdc_cap <= 10000 and g.scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[]) as valid_authority
+      from poly_paper_experiments e where e.billing_account_id=${accountId} limit 1`,
+	);
+	const experiment = (
+		experiments as unknown as Array<{
+			owner_user_id: string;
+			environment: string;
+			stop_policy: string;
+			stop_at: Date | string;
+			retired_at: Date | string | null;
+			reserved_action_key: string | null;
+			assignment_id: string | null;
+			active_connections: string | number;
+			valid_authority: boolean;
+		}>
+	)[0];
+	if (
+		experiment &&
+		input.action === "disable" &&
+		principalId !== experiment.owner_user_id &&
+		!context.systemStop
+	)
+		return {
+			status: "conflict",
+			code: "paper_experiment_fenced",
+			message: "Paper experiment authority is unavailable",
+		};
+	if (
+		experiment &&
+		input.action === "configure" &&
+		(input.config.market.kind !== "condition" || input.config.maxMarkets !== 1)
+	)
+		return {
+			status: "conflict",
+			code: "paper_experiment_fenced",
+			message: "Paper experiment requires one condition",
+		};
+	if (
+		experiment &&
+		input.action !== "disable" &&
+		(principalId !== experiment.owner_user_id ||
+			experiment.environment !== environment ||
+			experiment.retired_at !== null ||
+			new Date(experiment.stop_at).getTime() <= Date.now() ||
+			Number(experiment.active_connections) !== 1 ||
+			!experiment.valid_authority ||
+			(input.action === "enable" &&
+				experiment.stop_policy === "first_order" &&
+				experiment.reserved_action_key !== null))
+	) {
+		return {
+			status: "conflict",
+			code: "paper_experiment_fenced",
+			message: "Paper experiment authority is unavailable",
+		};
+	}
+	const pinAssignment = async (config: unknown, riskStart: Date) => {
+		if (!experiment) return true;
+		const assignment = hashCanonical({
+			algorithmId: input.algorithm_id,
+			config,
+			riskStartMs: riskStart.getTime(),
+		});
+		if (experiment.assignment_id !== null)
+			return experiment.assignment_id === assignment;
+		const pinned = await tx.execute(
+			sql`update poly_paper_experiments set assignment_id=${assignment} where billing_account_id=${accountId} and assignment_id is null returning assignment_id`,
 		);
-		const prior = (
-			priorRows as unknown as Array<{
-				request: Record<string, unknown>;
-				result: WriteOutput;
-			}>
-		)[0];
-		if (prior) {
-			return requestHash(prior.request) ===
-				requestHash(input as unknown as Record<string, unknown>)
-				? {
-						status: "ok",
-						data: {
-							revision: prior.result.revision,
-							status: prior.result.status,
-						},
-					}
-				: {
-						status: "conflict",
-						code: "idempotency_conflict",
-						message: "Key was used for another request",
-					};
-		}
+		return pinned.length === 1;
+	};
 
-		const rows = await tx.execute(
-			sql`select c.environment, c.revision, c.desired_enabled, c.config, c.risk_start, o.observed_revision, o.stop_status, (o.observed_at >= now() - make_interval(secs => ${MAKER_OBSERVATION_TTL_MS / 1000}) and o.observed_at <= now()) as observation_fresh, exists (select 1 from poly_wallet_connections w where w.billing_account_id=c.billing_account_id and w.revoked_at is null) as has_wallet_connection from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.algorithm_id=${input.algorithm_id} and c.environment=${environment} limit 1 for update of c`,
-		);
-		const control = (
-			rows as unknown as Array<{
-				environment: string;
-				revision: number;
-				desired_enabled: number;
-				config: unknown;
-				risk_start: string | Date;
-				observed_revision: number | null;
-				stop_status: string | null;
-				observation_fresh: boolean | null;
-				has_wallet_connection: boolean;
-			}>
-		)[0];
+	const priorRows = await tx.execute(
+		sql`select request, result from poly_algorithm_commands where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and idempotency_key=${input.idempotency_key}`,
+	);
+	const prior = (
+		priorRows as unknown as Array<{
+			request: Record<string, unknown>;
+			result: WriteOutput;
+		}>
+	)[0];
+	if (prior) {
+		return requestHash(prior.request) ===
+			requestHash(input as unknown as Record<string, unknown>)
+			? {
+					status: "ok",
+					data: {
+						revision: prior.result.revision,
+						status: prior.result.status,
+					},
+				}
+			: {
+					status: "conflict",
+					code: "idempotency_conflict",
+					message: "Key was used for another request",
+				};
+	}
 
-		if (input.action === "configure") {
-			if (input.expected_revision === 0) {
-				if (control)
-					return {
-						status: "conflict",
-						code: "revision_conflict",
-						message: "Refresh the algorithm settings before changing them",
-					};
-				const riskStart = new Date(input.canary_start_ms ?? Date.now());
-				const inserted = await tx.execute(
-					sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${accountId}, ${environment}, ${input.algorithm_id}, 0, 1, ${JSON.stringify(input.config)}::jsonb, ${riskStart.toISOString()}::timestamptz) on conflict (billing_account_id, environment, algorithm_id) do nothing returning revision`,
-				);
-				if (inserted.length !== 1)
-					return {
-						status: "conflict",
-						code: "revision_conflict",
-						message: "Refresh the algorithm settings before changing them",
-					};
-				const result: WriteOutput = { revision: 1, status: "accepted" };
-				await tx.execute(
-					sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${access.grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: 0, configured: false }, after: { enabled: false, revision: 1, configured: true } })}::jsonb)`,
-				);
-				return { status: "ok", data: result };
-			}
-			if (!control) return { status: "not_found" };
-			if (control.revision !== input.expected_revision)
+	const rows = await tx.execute(
+		sql`select c.environment, c.revision, c.desired_enabled, c.config, c.risk_start, o.observed_revision, o.stop_status, (o.observed_at >= now() - make_interval(secs => ${MAKER_OBSERVATION_TTL_MS / 1000}) and o.observed_at <= now()) as observation_fresh, exists (select 1 from poly_wallet_connections w where w.billing_account_id=c.billing_account_id and w.revoked_at is null) as has_wallet_connection from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.algorithm_id=${input.algorithm_id} and c.environment=${environment} limit 1 for update of c`,
+	);
+	const control = (
+		rows as unknown as Array<{
+			environment: string;
+			revision: number;
+			desired_enabled: number;
+			config: unknown;
+			risk_start: string | Date;
+			observed_revision: number | null;
+			stop_status: string | null;
+			observation_fresh: boolean | null;
+			has_wallet_connection: boolean;
+		}>
+	)[0];
+
+	if (input.action === "configure") {
+		if (input.expected_revision === 0) {
+			if (control)
 				return {
 					status: "conflict",
 					code: "revision_conflict",
 					message: "Refresh the algorithm settings before changing them",
 				};
-			if (control.desired_enabled !== 0)
+			const riskStart = new Date(input.canary_start_ms ?? Date.now());
+			if (!(await pinAssignment(input.config, riskStart)))
 				return {
 					status: "conflict",
-					code: "already_enabled",
-					message: "Disable the algorithm before updating configuration",
+					code: "paper_experiment_assignment_frozen",
+					message: "Experiment assignment is frozen",
 				};
-			const wasConfigured = MarketMakerControlPolicySchema.safeParse(
-				control.config,
-			).success;
-			const existingRiskStart = new Date(control.risk_start);
-			if (
-				wasConfigured &&
-				input.canary_start_ms !== undefined &&
-				input.canary_start_ms !== existingRiskStart.getTime()
-			)
-				return {
-					status: "conflict",
-					code: "risk_start_immutable",
-					message: "Risk start epoch cannot be altered after configuration",
-				};
-			const nextRiskStart =
-				!wasConfigured && input.canary_start_ms !== undefined
-					? new Date(input.canary_start_ms)
-					: existingRiskStart;
-			const revision = control.revision + 1;
-			await tx.execute(
-				sql`update poly_algorithm_controls set config=${JSON.stringify(input.config)}::jsonb, risk_start=${nextRiskStart.toISOString()}::timestamptz, revision=${revision}, updated_at=now() where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and revision=${control.revision}`,
+			const inserted = await tx.execute(
+				sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${accountId}, ${environment}, ${input.algorithm_id}, 0, 1, ${JSON.stringify(input.config)}::jsonb, ${riskStart.toISOString()}::timestamptz) on conflict (billing_account_id, environment, algorithm_id) do nothing returning revision`,
 			);
-			const result: WriteOutput = { revision, status: "accepted" };
-			await tx.execute(
-				sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${access.grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: control.revision, configured: wasConfigured }, after: { enabled: false, revision, configured: true } })}::jsonb)`,
-			);
-			return { status: "ok", data: result };
-		}
-
-		if (input.action === "disable") {
-			if (input.expected_revision === 0) {
-				if (control)
-					return {
-						status: "conflict",
-						code: "revision_conflict",
-						message: "Refresh the algorithm settings before changing them",
-					};
-				const inserted = await tx.execute(
-					sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${accountId}, ${environment}, ${input.algorithm_id}, 0, 1, '{}'::jsonb, now()) on conflict (billing_account_id, environment, algorithm_id) do nothing returning revision`,
-				);
-				if (inserted.length !== 1)
-					return {
-						status: "conflict",
-						code: "revision_conflict",
-						message: "Refresh the algorithm settings before changing them",
-					};
-				const result: WriteOutput = { revision: 1, status: "accepted" };
-				await tx.execute(
-					sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${access.grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: 0, configured: false }, after: { enabled: false, revision: 1, configured: false } })}::jsonb)`,
-				);
-				return { status: "ok", data: result };
-			}
-			if (!control) return { status: "not_found" };
-			if (control.revision !== input.expected_revision)
+			if (inserted.length !== 1)
 				return {
 					status: "conflict",
 					code: "revision_conflict",
 					message: "Refresh the algorithm settings before changing them",
 				};
-			const revision = control.revision + 1;
+			const result: WriteOutput = { revision: 1, status: "accepted" };
 			await tx.execute(
-				sql`update poly_algorithm_controls set desired_enabled=0, revision=${revision}, updated_at=now() where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and revision=${control.revision}`,
-			);
-			const result: WriteOutput = { revision, status: "accepted" };
-			await tx.execute(
-				sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${access.grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: control.desired_enabled === 1, revision: control.revision }, after: { enabled: false, revision } })}::jsonb)`,
+				sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: 0, configured: false }, after: { enabled: false, revision: 1, configured: true } })}::jsonb)`,
 			);
 			return { status: "ok", data: result };
 		}
-
-		// action === "enable"
 		if (!control) return { status: "not_found" };
 		if (control.revision !== input.expected_revision)
 			return {
@@ -415,35 +484,230 @@ export const createAlgorithmApplyHandler =
 			return {
 				status: "conflict",
 				code: "already_enabled",
-				message: "Algorithm is already enabled",
+				message: "Disable the algorithm before updating configuration",
 			};
-		if (!control.has_wallet_connection)
+		const wasConfigured = MarketMakerControlPolicySchema.safeParse(
+			control.config,
+		).success;
+		const existingRiskStart = new Date(control.risk_start);
+		if (
+			wasConfigured &&
+			input.canary_start_ms !== undefined &&
+			input.canary_start_ms !== existingRiskStart.getTime()
+		)
 			return {
 				status: "conflict",
-				code: "wallet_connection_missing",
-				message: "Connect an active trading wallet before enabling",
+				code: "risk_start_immutable",
+				message: "Risk start epoch cannot be altered after configuration",
 			};
-		if (!MarketMakerControlPolicySchema.safeParse(control.config).success)
+		const nextRiskStart =
+			!wasConfigured && input.canary_start_ms !== undefined
+				? new Date(input.canary_start_ms)
+				: existingRiskStart;
+		if (!(await pinAssignment(input.config, nextRiskStart)))
 			return {
 				status: "conflict",
-				code: "config_invalid",
-				message: "Configure a valid policy before enabling",
-			};
-		if (control.stop_status === "STOPPING" && control.observation_fresh)
-			return {
-				status: "conflict",
-				code: "stop_unconfirmed",
-				message: "Wait for active stop cancellation to finish before enabling",
+				code: "paper_experiment_assignment_frozen",
+				message: "Experiment assignment is frozen",
 			};
 		const revision = control.revision + 1;
 		await tx.execute(
-			sql`update poly_algorithm_controls set desired_enabled=1, revision=${revision}, updated_at=now() where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and revision=${control.revision}`,
+			sql`update poly_algorithm_controls set config=${JSON.stringify(input.config)}::jsonb, risk_start=${nextRiskStart.toISOString()}::timestamptz, revision=${revision}, updated_at=now() where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and revision=${control.revision}`,
 		);
 		const result: WriteOutput = { revision, status: "accepted" };
 		await tx.execute(
-			sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${access.grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: control.revision }, after: { enabled: true, revision } })}::jsonb)`,
+			sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: control.revision, configured: wasConfigured }, after: { enabled: false, revision, configured: true } })}::jsonb)`,
 		);
 		return { status: "ok", data: result };
-	};
+	}
+
+	if (input.action === "disable") {
+		if (input.retire) {
+			if (
+				!experiment ||
+				context.systemStop ||
+				principalId !== experiment.owner_user_id ||
+				experiment.environment !== environment ||
+				experiment.retired_at !== null
+			)
+				return {
+					status: "conflict",
+					code: "paper_experiment_retirement_denied",
+					message: "Owner enrollment is unavailable for retirement",
+				};
+			if (
+				!control ||
+				control.revision !== input.expected_revision ||
+				control.desired_enabled !== 0 ||
+				control.observed_revision !== control.revision ||
+				control.stop_status !== "STOPPED"
+			)
+				return {
+					status: "conflict",
+					code: "paper_experiment_stop_unconfirmed",
+					message: "Stop must be confirmed at the current revision",
+				};
+			const evidence = await tx.execute(sql`select
+                exists (select 1 from poly_algorithm_commands where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and request->>'action'='enable' and result->>'status'='accepted') as was_enabled,
+                exists (select 1 from poly_copy_trade_fills where billing_account_id=${accountId} and mode='paper' and algorithm_id=${input.algorithm_id} and (status in ('pending','open','partial','error') or (status='canceled' and (attributes->'final_order_observation'->>'status') is distinct from 'canceled'))) as unresolved`);
+			const facts = (
+				evidence as unknown as Array<{
+					was_enabled: boolean;
+					unresolved: boolean;
+				}>
+			)[0];
+			if (!facts?.was_enabled || facts.unresolved)
+				return {
+					status: "conflict",
+					code: "paper_experiment_reconciliation_incomplete",
+					message: "An enabled run with reconciled orders is required",
+				};
+			const retired = await tx.execute(
+				sql`update poly_paper_experiments set retired_at=now() where billing_account_id=${accountId} and environment=${environment} and owner_user_id=${principalId} and retired_at is null returning billing_account_id`,
+			);
+			if (retired.length !== 1)
+				return {
+					status: "conflict",
+					code: "paper_experiment_retirement_denied",
+					message: "Owner enrollment is unavailable for retirement",
+				};
+			const result: WriteOutput = {
+				revision: control.revision,
+				status: "accepted",
+			};
+			await tx.execute(
+				sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, retired: true })}::jsonb)`,
+			);
+			return { status: "ok", data: result };
+		}
+		if (input.expected_revision === 0) {
+			if (control)
+				return {
+					status: "conflict",
+					code: "revision_conflict",
+					message: "Refresh the algorithm settings before changing them",
+				};
+			const inserted = await tx.execute(
+				sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${accountId}, ${environment}, ${input.algorithm_id}, 0, 1, '{}'::jsonb, now()) on conflict (billing_account_id, environment, algorithm_id) do nothing returning revision`,
+			);
+			if (inserted.length !== 1)
+				return {
+					status: "conflict",
+					code: "revision_conflict",
+					message: "Refresh the algorithm settings before changing them",
+				};
+			const result: WriteOutput = { revision: 1, status: "accepted" };
+			await tx.execute(
+				sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: 0, configured: false }, after: { enabled: false, revision: 1, configured: false } })}::jsonb)`,
+			);
+			return { status: "ok", data: result };
+		}
+		if (!control) return { status: "not_found" };
+		if (control.revision !== input.expected_revision)
+			return {
+				status: "conflict",
+				code: "revision_conflict",
+				message: "Refresh the algorithm settings before changing them",
+			};
+		const revision = control.revision + 1;
+		await tx.execute(
+			sql`update poly_algorithm_controls set desired_enabled=0, revision=${revision}, updated_at=now() where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and revision=${control.revision}`,
+		);
+		const result: WriteOutput = { revision, status: "accepted" };
+		await tx.execute(
+			sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: control.desired_enabled === 1, revision: control.revision }, after: { enabled: false, revision } })}::jsonb)`,
+		);
+		return { status: "ok", data: result };
+	}
+
+	// action === "enable"
+	if (
+		experiment &&
+		(!control ||
+			!experiment.assignment_id ||
+			experiment.assignment_id !==
+				hashCanonical({
+					algorithmId: input.algorithm_id,
+					config: control.config,
+					riskStartMs: new Date(control.risk_start).getTime(),
+				}))
+	)
+		return {
+			status: "conflict",
+			code: "paper_experiment_assignment_frozen",
+			message: "Experiment assignment is unavailable",
+		};
+	if (!control) return { status: "not_found" };
+	if (control.revision !== input.expected_revision)
+		return {
+			status: "conflict",
+			code: "revision_conflict",
+			message: "Refresh the algorithm settings before changing them",
+		};
+	if (control.desired_enabled !== 0)
+		return {
+			status: "conflict",
+			code: "already_enabled",
+			message: "Algorithm is already enabled",
+		};
+	if (!control.has_wallet_connection)
+		return {
+			status: "conflict",
+			code: "wallet_connection_missing",
+			message: "Connect an active trading wallet before enabling",
+		};
+	if (!MarketMakerControlPolicySchema.safeParse(control.config).success)
+		return {
+			status: "conflict",
+			code: "config_invalid",
+			message: "Configure a valid policy before enabling",
+		};
+	if (control.stop_status === "STOPPING" && control.observation_fresh)
+		return {
+			status: "conflict",
+			code: "stop_unconfirmed",
+			message: "Wait for active stop cancellation to finish before enabling",
+		};
+	const revision = control.revision + 1;
+	await tx.execute(
+		sql`update poly_algorithm_controls set desired_enabled=1, revision=${revision}, updated_at=now() where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and revision=${control.revision}`,
+	);
+	const result: WriteOutput = { revision, status: "accepted" };
+	await tx.execute(
+		sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: control.revision }, after: { enabled: true, revision } })}::jsonb)`,
+	);
+	return { status: "ok", data: result };
+};
+
+export const createAlgorithmApplyHandler =
+	(
+		environment: string | undefined,
+	): AccountWriteHandler<WriteInput, WriteOutput> =>
+	(tx, input, context) =>
+		applyAlgorithmCommand(tx, input, environment, {
+			accountId: context.accountId,
+			principalId: context.principalId,
+			grantId: context.access.grantId,
+		});
+
+/** Internal safety stop, attributed to the actual system actor, never the subject owner. */
+export const applySystemAlgorithmStop = (
+	tx: AlgorithmWriteTx,
+	input: Extract<WriteInput, { action: "disable" }>,
+	environment: string,
+	context: { accountId: string; systemPrincipalId: string },
+): Promise<AlgorithmWriteResult> => {
+	if (
+		context.systemPrincipalId !== COGNI_SYSTEM_PRINCIPAL_USER_ID ||
+		input.billing_account_id !== context.accountId
+	)
+		throw new Error("invalid_system_stop_actor");
+	return applyAlgorithmCommand(tx, input, environment, {
+		accountId: context.accountId,
+		principalId: context.systemPrincipalId,
+		grantId: null,
+		systemStop: true,
+	});
+};
 
 export const algorithmApplyHandler = createAlgorithmApplyHandler(undefined);

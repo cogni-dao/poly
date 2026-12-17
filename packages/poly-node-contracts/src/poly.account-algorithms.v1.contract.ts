@@ -148,6 +148,7 @@ export const PolyAccountAlgorithmsDisableInputSchema = z
 		billing_account_id: z.string().min(1).max(128),
 		algorithm_id: z.literal(MARKET_MAKER_ALGORITHM_ID),
 		action: z.literal("disable"),
+		retire: z.boolean().optional(),
 		expected_revision: z.number().int().nonnegative(),
 		idempotency_key: z.string().min(1).max(128),
 	})

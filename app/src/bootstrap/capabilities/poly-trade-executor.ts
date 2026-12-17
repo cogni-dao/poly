@@ -586,6 +586,7 @@ export function createPolyTradeExecutorFactory(
 		billingAccountId: string,
 		venue: "live" | "paper",
 	): Promise<PolyTradeExecutor> {
+		await deps.paperVenue?.experiments?.assertVenue(billingAccountId, venue);
 		const cacheKey = `${billingAccountId}:${venue}`;
 		const cached = cache.get(cacheKey);
 		if (cached) return cached.executor;
@@ -846,6 +847,7 @@ async function buildExecutor(
 	): Promise<OrderReceipt> => {
 		assertDispatchEligible(intent);
 		const authorizeStartedAt = Date.now();
+		await deps.paperVenue?.experiments?.assertVenue(billingAccountId, "live");
 		const authz = await walletPort.authorizeIntent(
 			billingAccountId,
 			toOrderIntentSummary(intent),
@@ -1351,7 +1353,30 @@ async function buildPaperOnlyExecutor(
 			{ billing_account_id: billingAccountId, execution_mode: "paper" },
 			intent,
 			(stage) => paperPlaceStaged(intent, stage, dispatchFence),
-		);
+		).catch(async (error: unknown) => {
+			const revision = intent.attributes?.preview_control_revision;
+			if (
+				typeof revision === "number" &&
+				Number.isInteger(revision) &&
+				!(
+					error instanceof Error &&
+					error.message === "preview_paper_action_reserved"
+				)
+			)
+				await paperVenue.experiments
+					?.stop(billingAccountId, revision, "safety")
+					.catch(() => {
+						deps.logger.warn(
+							{
+								event: "poly.trade.executor.authorize_denied",
+								billing_account_id: billingAccountId,
+								reason: "experiment_stop_pending",
+							},
+							"experiment stop will be retried by the leader",
+						);
+					});
+			throw error;
+		});
 
 	const paperPlaceStaged = async (
 		intent: OrderIntent,
@@ -1366,6 +1391,7 @@ async function buildPaperOnlyExecutor(
 		const authz = await paperVenue.authorizeIntent(
 			billingAccountId,
 			toOrderIntentSummary(intent),
+			{ clientOrderId: intent.client_order_id },
 		);
 		stage.authorize_ms = Date.now() - authorizeStartedAt;
 		if (!authz.ok) {
@@ -1409,13 +1435,39 @@ async function buildPaperOnlyExecutor(
 				"Order was not dispatched: dispatch_fence",
 				"dispatch_fence",
 			);
+		const experiments = paperVenue.experiments;
+		const reservation = await experiments?.reserve(billingAccountId, intent, {
+			makerOnly:
+				intent.attributes?.allow_taker === undefined ||
+				intent.attributes.allow_taker === false,
+		});
+		const finalFence = () =>
+			(!reservation || Date.now() < reservation.deadlineAt) &&
+			(dispatchFence?.() ?? true);
 		const venueStartedAt = Date.now();
 		try {
-			return await paperPlace(
-				dispatchFence
-					? ({ ...intent, dispatch_fence: dispatchFence } as OrderIntent)
-					: intent,
-			);
+			return await paperPlace({
+				...intent,
+				...(reservation
+					? {
+							dispatch_deadline_at_ms: Math.min(
+								intent.dispatch_deadline_at_ms ?? Infinity,
+								reservation.deadlineAt,
+							),
+						}
+					: {}),
+				dispatch_fence: finalFence,
+				...(reservation && experiments
+					? {
+							authorize_dispatch: () =>
+								experiments.authorizeDispatch(
+									billingAccountId,
+									intent,
+									reservation,
+								),
+						}
+					: {}),
+			} as OrderIntent);
 		} catch (error) {
 			if (error instanceof PaperDispatchFenceError)
 				throw new PolyTradeExecutorError(
@@ -1426,6 +1478,19 @@ async function buildPaperOnlyExecutor(
 			throw error;
 		} finally {
 			stage.venue_ms = Date.now() - venueStartedAt;
+			if (reservation?.firstOrder)
+				await paperVenue.experiments
+					?.stop(billingAccountId, reservation.revision, "first_order")
+					.catch(() => {
+						deps.logger.warn(
+							{
+								event: "poly.trade.executor.authorize_denied",
+								billing_account_id: billingAccountId,
+								reason: "experiment_stop_pending",
+							},
+							"experiment stop will be retried by the leader",
+						);
+					});
 		}
 	};
 

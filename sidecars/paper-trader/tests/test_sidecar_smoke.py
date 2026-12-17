@@ -1016,6 +1016,26 @@ def test_maker_admission_refuses_crossing_and_wrong_token_before_placement():
         server._maker_outcome(req, engine, "condition", deadline)
 
 
+def test_maker_place_log_contains_verified_token(monkeypatch):
+    import json
+    import logging
+
+    sidecar = server.Sidecar("log-test", 100)
+    sidecar.engine = types.SimpleNamespace(place_limit_order=lambda **kwargs: {"id": 1, "status": "pending"})
+    monkeypatch.setattr(server, "_maker_outcome", lambda *args: ("Yes", 123))
+    monkeypatch.setattr(server, "_resolve_outcome", lambda *args: "Yes")
+    events = []
+    monkeypatch.setattr(server.log, "info", lambda msg, *, extra: events.append(extra))
+    req = server.PlaceOrderRequest(account_id="log-test", starting_balance_usdc=100,
+        client_order_id="client", market_id="condition", token_id="token-yes", outcome="Yes",
+        side="BUY", size_usdc=5, limit_price=0.5, maker_post_only=True)
+    sidecar.place(req)
+    record = logging.makeLogRecord({"msg": "order placed", **events[-1]})
+    assert json.loads(server._JsonFormatter().format(record))["token_id"] == "token-yes"
+    sidecar.place(req.model_copy(update={"maker_post_only": False}))
+    assert "token_id" not in events[-1]
+
+
 def test_maker_receipt_preserves_admission_on_status_read():
     state = server.OrderState(upstream_id="1", client_order_id="client", intent_size_usdc=5,
         status="open", filled_size_usdc=0, submitted_at="2026-01-01T00:00:00Z",
