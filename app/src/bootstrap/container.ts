@@ -150,6 +150,7 @@ import {
 } from "@/bootstrap/agent-authority";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
+import { createPrioritizerGuidance, type PrioritizerGuidance } from "@/bootstrap/prioritizer-guidance";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
@@ -336,6 +337,8 @@ export interface Container {
 	repoCapability: RepoCapability;
 	/** Tool source with real implementations for AI tool execution */
 	toolSource: ToolSourcePort;
+	/** Fixed signed upstream method reads, composed only into work-prioritizer. */
+	prioritizerGuidance: PrioritizerGuidance;
 	/** External-agent knowledge contribution service — undefined when DOLTGRES_URL is unset */
 	knowledgeContributionService: ContributionService | undefined;
 	/** Direct knowledge store port — exposed for the cookie-only browse endpoint. Undefined when DOLTGRES_URL is unset. */
@@ -3761,6 +3764,11 @@ function createContainer(): Container {
 		links: createCitationLinksPort(() => knowledgeStorePort),
 		log: (event) => log.warn(event, "work.items.envelope_degraded"),
 		backlogWriter: workItemWriters.backlogWriter,
+		artifacts: workItemWriters.artifacts,
+		history: () => {
+			const historyPage = workItemAdapter.historyPage?.bind(workItemAdapter);
+			return historyPage ? { historyPage } : undefined;
+		},
 	});
 
 	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): a tool never builds an attribution; the host binds the run's at each call.
@@ -3768,6 +3776,12 @@ function createContainer(): Container {
 		edoCapability,
 		runAttribution,
 	);
+
+	const prioritizerGuidance = createPrioritizerGuidance({
+		env,
+		knowledgeCapability,
+		principalId: () => getExecutionScope().principalId,
+	});
 
 	// ToolSource with real implementations (per CAPABILITY_INJECTION)
 	const toolBindings = createToolBindings({
@@ -3964,6 +3978,7 @@ function createContainer(): Container {
 		webSearchCapability,
 		repoCapability,
 		toolSource,
+		prioritizerGuidance,
 		knowledgeContributionService,
 		knowledgeStorePort,
 		edoCapability,

@@ -73,10 +73,14 @@ import {
   createKnowledgeSearchImplementation,
   createWorkItemQueryImplementation,
   createWorkItemReadImplementation,
+  createWorkItemUpdateImplementation,
+  createWorkItemArtifactRecordImplementation,
   GOAL_LIST_NAME,
   getCurrentTimeImplementation,
   sandboxShellUnavailableImplementation,
   type WorkItemCapability,
+  WORK_ITEM_UPDATE_NAME,
+  WORK_ITEM_ARTIFACT_RECORD_NAME,
 } from "@cogni-dao/ai-tools";
 
 /**
@@ -213,6 +217,14 @@ export function createToolBindings(deps: ToolBindingDeps): ToolBindings {
     [WORK_ITEM_READ_NAME]: createWorkItemReadImplementation({
       workItemCapability: deps.workItemCapability,
       nodePublicOrigin: deps.nodePublicOrigin,
+    }) as AnyToolImplementation,
+
+    [WORK_ITEM_UPDATE_NAME]: createWorkItemUpdateImplementation({
+      workItemCapability: deps.workItemCapability,
+    }) as AnyToolImplementation,
+
+    [WORK_ITEM_ARTIFACT_RECORD_NAME]: createWorkItemArtifactRecordImplementation({
+      workItemCapability: deps.workItemCapability,
     }) as AnyToolImplementation,
 
     // The node AI's shell (sandbox:exec): unavailable until the sandbox token and host are configured.

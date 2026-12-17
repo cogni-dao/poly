@@ -5,7 +5,7 @@
 ## Metadata
 
 - **Owners:** @derekg1729
-- **Last reviewed:** 2026-09-15
+- **Last reviewed:** 2026-12-17
 - **Status:** draft
 
 ## Purpose
@@ -98,6 +98,7 @@ Constructed:
 
 Optional:
 
+- SERVICE_ASSERTION_SIGNING_SEED — optional Ed25519 seed for fixed prioritizer guidance reads; absent or malformed leaves signing disabled. Deployment origin must match its configured Poly lane.
 - NODE_TAVILY_API_KEY — optional node-owned Tavily credential for web search.
 - LITELLM_MVP_API_KEY (MVP wallet link single key - TODO: remove when proper wallet→key registry exists)
 - OPENROUTER_API_KEY (for LiteLLM providers)

@@ -11,6 +11,8 @@
  *   - MOVES_READ_AT_READ_TIME (story.0033): a read that returns exactly one item (core__work_item_read) adds each move's baseline,
  *     current reading and verdict from `moveReadings`; a list read returns the stored moves only, so a page costs no metric lookup.
  *   - ONE_ITEM_ENVELOPE (task.0118): `read` is the single-item envelope: it also adds each move's metric, KPI and goal (`moveReadings.context`) and, on request, the first page of citation links (`links`); both through the package's `composeItemEnvelope`; `query` and `queryPage` never do.
+ *   - ARTIFACTS_ARE_THE_ROUTES: artifact writes use `recordWorkItemArtifact` with the host's per-call attribution;
+ *     artifact and history reads use the package's envelope ports, matching the published work-prioritizer.
  *   - PORTS_ARE_AUTHORITY: All operations delegate to WorkItemQueryPort/WorkItemCommandPort
  *   - TRANSITION_TABLE_ENFORCED: CommandPort validates transitions
  * Side-effects: none (factory only)
@@ -19,33 +21,37 @@
  */
 
 import type {
-  WorkItemCapability,
-  WorkItemInfo,
-  WorkItemQueryParams,
-} from "@cogni-dao/ai-tools";
-import { WorkItemPatchConflictError } from "@cogni-dao/ai-tools";
-import type {
   ActorKind,
+  createWorkItemWriters,
+  EnvelopeDegradedEvent,
+  ItemEnvelopeParts,
+  ItemLinksPort,
+  MoveReadingPort,
   WorkItem,
   WorkItemCommandPort,
+  WorkItemHistoryStore,
   WorkItemQueryPort,
   WorkItemStatus,
   WorkItemType,
-} from "@cogni/work-items";
-import type {
-  EnvelopeDegradedEvent,
-  ItemLinksPort,
-  MoveReadingPort,
   WriteAttribution,
 } from "@cogni/work-items";
 import {
+  artifactsNotConfigured,
   composeItemEnvelope,
+  createItemRefPorts,
   judgeMoveSummaries,
+  recordWorkItemArtifact,
   toWorkItemDto,
   toWorkItemId,
   WORK_ITEM_SORT_FIELDS,
   type WorkItemSortBy,
 } from "@cogni/work-items";
+import type {
+  WorkItemCapability,
+  WorkItemInfo,
+  WorkItemQueryParams,
+} from "@cogni-dao/ai-tools";
+import { WorkItemPatchConflictError } from "@cogni-dao/ai-tools";
 import type { WorkItemsDoltgresPort } from "@/ports/work-items-doltgres.port";
 
 /**
@@ -60,6 +66,12 @@ export interface WorkItemCapabilityDeps {
   readonly links?: ItemLinksPort | undefined;
   /** One event per degraded envelope part (chain or links). */
   readonly log?: ((event: EnvelopeDegradedEvent) => void) | undefined;
+  /** Shared route handler with invocation-time run attribution and terminal events. */
+  readonly artifacts?: ReturnType<typeof createWorkItemWriters>["artifacts"];
+  /** First history page on explicit request; missing storage reads unavailable. */
+  readonly history?: () =>
+    | Pick<WorkItemHistoryStore, "historyPage">
+    | undefined;
   readonly backlogWriter?: {
     readonly store: Pick<WorkItemsDoltgresPort, "patch">;
     /** The run's attribution, resolved at invocation (never at construction); fails closed without an acting principal. */
@@ -146,17 +158,39 @@ export function createWorkItemCapability(
      * item with each move's readings, verdict and metric → KPI → goal chain, and with `includeLinks`
      * the first page of citation links.
      */
-    async read(id, options) {
+    async read(
+      id,
+      options,
+    ): Promise<(WorkItemInfo & ItemEnvelopeParts) | null> {
       const result = await list({ ids: [id], limit: 1 });
       const item = result.items
         .map(toWorkItemInfo)
         .find((entry) => entry.id === id);
       if (!item) return null;
       // ONE_COMPOSITION: the same `composeItemEnvelope` the HTTP facade calls.
+      const store = deps.artifacts?.deps()?.artifacts;
       return composeItemEnvelope(
         item,
-        { readings: deps.moveReadings, links: deps.links, log: deps.log },
-        { includeLinks: options?.includeLinks === true },
+        {
+          readings: deps.moveReadings,
+          links: deps.links,
+          artifacts: store
+            ? { latest: (itemId) => store.latest(itemId) }
+            : undefined,
+          ...createItemRefPorts({
+            artifacts: store,
+            history: deps.history?.(),
+          }),
+          log: deps.log,
+        },
+        {
+          includeLinks: options?.includeLinks === true,
+          includeArtifacts: options?.includeArtifacts === true,
+          includeHistory: options?.includeHistory === true,
+          ...(options?.artifactId !== undefined
+            ? { artifactId: options.artifactId }
+            : {}),
+        },
       );
     },
 
@@ -174,6 +208,37 @@ export function createWorkItemCapability(
         }),
       };
     },
+
+    ...(deps.artifacts && {
+      async recordArtifact(input: { id: string; body: unknown }) {
+        const artifacts = deps.artifacts as NonNullable<typeof deps.artifacts>;
+        const stores = artifacts.deps();
+        let attribution: WriteAttribution;
+        try {
+          attribution = artifacts.attribution();
+        } catch (error) {
+          artifacts.log({
+            event: "work.items.artifact_refused",
+            status: 403,
+            outcome: "refused",
+            workItemId: input.id,
+            errorCode: "attribution_denied",
+            errorName: error instanceof Error ? error.name : "unknown",
+          });
+          throw error;
+        }
+        const result = stores
+          ? await recordWorkItemArtifact(
+              stores,
+              input.id,
+              attribution,
+              input.body,
+            )
+          : artifactsNotConfigured(input.id, "write");
+        artifacts.log(result.log, attribution);
+        return { status: result.status, body: result.body };
+      },
+    }),
 
     async patch(input): Promise<WorkItemInfo> {
       const writer = deps.backlogWriter;

@@ -4,8 +4,8 @@
 /**
  * Module: `@bootstrap/ai/node-catalog`
  * Purpose: THIS node's ONE LangGraph catalog: the published catalog (`@cogni-dao/langgraph-graphs`) composed with
- *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`, `poly-algorithm-evaluation`), one narrowing
- *   (`work-prioritizer` read-only) and one omission (`work-closeout`).
+ *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`, `poly-algorithm-evaluation`) and one omission
+ *   (`work-closeout`). The published work-prioritizer retains its guarded writer and run hooks.
  * Scope: Catalog composition only. Declares no graph, holds no tool implementation, and performs no IO. It lives in `bootstrap`,
  *   the composition root, and feeds every consumer: the in-process provider, agent discovery, the dev providers, the access table
  *   (`agent-authority`) and the dev routing. A second catalog is a defect.
@@ -54,9 +54,9 @@ import {
   createPolyAlgorithmEvaluationGraph,
   createPolyBrainGraph,
   createPolyResearchGraph,
-  POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
   POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION,
   POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE,
+  POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
   POLY_BRAIN_GRAPH_NAME,
   POLY_RESEARCH_GRAPH_NAME,
 } from "@cogni/poly-graphs";
@@ -131,31 +131,18 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   },
 };
 
-/** Poly's work-prioritizer reads and reports; it writes nothing (no update, no artifact record). */
-const READ_ONLY_NOTE =
-  "READ-ONLY ON THIS NODE: triage writes are off, so core__work_item_update and core__work_item_artifact_record are not available. Do not try to change any item. Read as above, then report in your final answer the routes, scores and cancels you would make, one line per item, with the reason for each. Reporting them satisfies the run; ignore the instruction to write.";
-
 /**
  * This node's catalog.
  *
  * - `cogni`: the published entry; `createNodeCatalog` rebuilds its prompt and guidance over the composed set.
- * - `work-prioritizer`: the published entry (principal `prioritizer`, seeded by migration 0092), narrowed to read-only.
- * - `work-closeout`: omitted. It holds `core__work_item_update`, a writer Poly does not run.
+ * - `work-prioritizer`: the unchanged published entry (principal `prioritizer`, seeded by migration 0092), with package-owned triage guards.
+ * - `work-closeout`: omitted. Closeout authority remains outside this node's graph catalog.
  * - `poly-brain`, `poly-research`: Poly's own graphs.
  */
 export const POLY_NODE_LANGGRAPH_CATALOG: LangGraphCatalog = createNodeCatalog(
   SHARED_LANGGRAPH_CATALOG,
   {
     add: POLY_GRAPHS,
-    narrow: {
-      "work-prioritizer": {
-        removeToolIds: [
-          "core__work_item_update",
-          "core__work_item_artifact_record",
-        ],
-        appendPrompt: READ_ONLY_NOTE,
-      },
-    },
     omit: ["work-closeout"],
-  }
+      },
 );

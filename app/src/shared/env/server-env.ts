@@ -57,6 +57,8 @@ export const serverSchema = z.object({
   // Application environment (controls adapter wiring)
   APP_ENV: z.enum(["test", "production"]),
   APP_BASE_URL: z.string().url().optional(),
+  // Optional per-lane Ed25519 seed; absent/invalid disables signed guidance reads.
+  SERVICE_ASSERTION_SIGNING_SEED: optionalString,
   // Optional (bug.5078): one or more comma-separated owner/repo; when set, only a pull request of those repositories is a
   // code deliverable for the work-item gates. Unset, the gate accepts a PR of any github.com repository and the container
   // logs `adapter.work_items.pr_repo_unpinned` once at boot. No default; runtime env, not a secret.

@@ -177,14 +177,15 @@ describe("Poly's own graphs on the shared provider", () => {
     expect(result.modelCalls).toBe(2);
   });
 
-  it("looks up the seeded prioritizer principal for the narrowed work-prioritizer, and offers it no write tool", async () => {
+  it("looks up the seeded prioritizer principal and withholds its write tools without a live grant", async () => {
     const looked: string[] = [];
     const result = await run("work-prioritizer", {
       callSearch: false,
       unattended: true,
       looked,
     });
-    // The graph's program reads need the container's knowledge and goal tools, which this test does not bind; what matters here is the lock.
+    // This fixture binds no prioritizer tools and approves no live role. The principal lock is still checked;
+    // enabling the published writer in the catalog grants no write permission by itself.
     expect(looked).toEqual(["prioritizer"]);
     expect(result.offered).not.toContain("core__work_item_update");
     expect(result.offered).not.toContain("core__work_item_artifact_record");

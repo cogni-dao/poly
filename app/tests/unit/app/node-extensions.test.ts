@@ -187,12 +187,10 @@ runSameDoorParity({
   expect,
   contracts,
   routes,
-  // The package baseline names tools of the node-template bundle that Poly's pinned ai-tools (0.16.0, a train member) does not carry or bind. Each id
-  // is listed on purpose; any other baseline or node entry must be a real tool. Adopting the 0.26 train removes this list.
+  // Poly binds both work-item write twins, so their shared route scopes are checked here.
+  // The account-credits tool remains unbound on this node; account reads use its own capability plane.
   options: {
     absentBaseline: [
-      "core__work_item_update",
-      "core__work_item_artifact_record",
       "core__account_credits_read",
     ],
   },
