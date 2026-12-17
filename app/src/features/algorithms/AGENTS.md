@@ -50,3 +50,5 @@ Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-make
 - **REGISTRY_IS_THE_ONLY_PLANNER_SEAM** — Runtimes evaluate decisions via `evaluateAlgorithm()`. Raw planners (`planMirrorFromFill`, `planPositionGapBook`, `planLateSettle`, `planTwoSidedQuotes` outside the `frameCancels` pre-check) stay behind `definition.ts`.
 - **TRADING_IS_GENERIC** — `features/trading/` never imports `features/algorithms/` or `features/wallet-watch/`.
 - **ENFORCED_IN_CI** — `app/tests/meta/algorithm-plugin-contract.test.ts` parses the TypeScript AST in the CI `unit` lane to enforce plugin layout, purity, barrel isolation, and `TRADING_IS_GENERIC`.
+
+The canonical pure maker planner, definition, control and shared evaluator live in `packages/poly-trading-runtime`; app paths are compatibility exports. Apply the same purity and registry seam rules to that package. Runtime stays app-local.

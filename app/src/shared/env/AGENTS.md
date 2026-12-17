@@ -174,3 +174,5 @@ Bump Last reviewed date. Ensure pnpm lint && pnpm typecheck pass.
 - Production-only memoization in assertRuntimeSecrets() prevents test false-passes while optimizing runtime
 - AUTH_SECRET rotation can be added later via AUTH_SECRETS CSV when session management is implemented
 - LITELLM_BASE_URL automatically detects deployment context (local dev vs Docker network)
+
+- `POLY_RUNTIME_READ_TOKEN`, `POLY_RUNTIME_PROBE_TOKEN`, `POLY_RUNTIME_COMMAND_TOKEN`: optional purpose-separated lane service credentials. Missing read token refuses the snapshot route; they never grant trading authority.

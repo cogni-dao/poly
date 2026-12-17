@@ -1,3 +1,4 @@
+import { marketMakerSlateSize } from "@cogni/poly-trading-runtime";
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
@@ -1001,20 +1002,7 @@ function errorName(error: unknown): string {
  * The lane's slate size: the default when unset, then clamped to 1..20 for a
  * live lane and 1..50 otherwise.
  */
-export function marketMakerSlateSize(
-	maxMarkets: number | undefined,
-	venue: "paper" | "live" = "paper",
-): number {
-	if (maxMarkets === undefined || !Number.isFinite(maxMarkets)) {
-		return MARKET_MAKER_SLATE_DEFAULT_MARKETS;
-	}
-	return Math.min(
-		venue === "live"
-			? MARKET_MAKER_LIVE_SLATE_MAX_MARKETS
-			: MARKET_MAKER_SLATE_MAX_MARKETS,
-		Math.max(1, Math.floor(maxMarkets)),
-	);
-}
+export { marketMakerSlateSize } from "@cogni/poly-trading-runtime";
 
 export interface MarketMakerSlatePlan {
 	/** Live markets to start, in selector order, one per free slot. */

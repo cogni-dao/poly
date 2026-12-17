@@ -29,19 +29,15 @@
 
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
-import type { MarketMakerPlannerConfig } from "@cogni/poly-node-contracts";
 import {
-	DEFAULT_MARKET_MAKER_CONFIG,
-	type MarketMakerConfig,
-	MarketMakerConfigSchema,
-} from "@/features/algorithms/market-maker";
+		type MarketMakerConfig,
+	} from "@/features/algorithms/market-maker";
 import {
 	createMarketMakerRuntime,
 	type MarketMakerAssignment,
 	type MarketMakerFactsFeed,
 	type MarketMakerMarketSelector,
 	type MarketMakerSessionHandle,
-	marketMakerSlateSize,
 } from "@/features/algorithms/market-maker/runtime";
 import {
 	type DecisionRowWriter,
@@ -51,35 +47,7 @@ import {
 } from "@/features/trading";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
-/** Resolve entry defaults from the account control policy and validate venue bounds. */
-export function resolveMarketMakerEntryConfig(
-	policyConfig: MarketMakerPlannerConfig,
-	market: MarketMakerMarketSelector,
-	maxMarkets: number | undefined,
-	venue: "live" | "paper",
-): MarketMakerConfig | null {
-	const observationDefault = marketMakerSlateSize(
-		maxMarkets ??
-			(market.kind === "ranked_universe" ? market.liveSlots : undefined),
-		venue,
-	);
-	const resolved: MarketMakerConfig = {
-		...DEFAULT_MARKET_MAKER_CONFIG,
-		...policyConfig,
-		observationSlots: policyConfig.observationSlots ?? observationDefault,
-		lookaheadMs:
-			policyConfig.lookaheadMs ?? DEFAULT_MARKET_MAKER_CONFIG.lookaheadMs,
-		firstEntryWindowMs:
-			policyConfig.firstEntryWindowMs ??
-			DEFAULT_MARKET_MAKER_CONFIG.firstEntryWindowMs,
-	};
-	if (
-		!MarketMakerConfigSchema.safeParse(resolved).success ||
-		resolved.observationSlots > (venue === "live" ? 20 : 50)
-	)
-		return null;
-	return resolved;
-}
+export { resolveMarketMakerEntryConfig } from "@cogni/poly-trading-runtime";
 export interface MakerCancelTelemetrySink {
 	record(record: Record<string, unknown>): void;
 }

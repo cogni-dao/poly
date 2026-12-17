@@ -28,6 +28,7 @@ import {
 const APP_ROOT = process.cwd();
 const ALGORITHMS_DIR = path.resolve(APP_ROOT, "src/features/algorithms");
 const TRADING_DIR = path.resolve(APP_ROOT, "src/features/trading");
+const SHARED_RUNTIME_DIR = path.resolve(APP_ROOT, "../packages/poly-trading-runtime/src");
 const CAPABILITY_PLANE_DIR = path.resolve(
 	APP_ROOT,
 	"src/features/capability-plane",
@@ -417,13 +418,23 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				const src = readFileSync(file, "utf8");
 				expect(
 					findPureModuleViolations(file, src, {
-						relativeOnly: family === "market-maker",
+						relativeOnly: false, // App maker paths are compatibility exports; actual planner is checked below.
 					}),
 					file,
 				).toEqual([]);
 			}
 		}
 	});
+
+
+ it("keeps extracted maker policy pure and its planner flat", () => {
+  for (const relative of ["contract.ts", "market-maker/definition.ts", "market-maker/control.ts"]) {
+   const file=path.join(SHARED_RUNTIME_DIR,relative);
+   expect(findPureModuleViolations(file,readFileSync(file,"utf8")),file).toEqual([]);
+  }
+  const plannerDir=path.join(SHARED_RUNTIME_DIR,"market-maker/planner");
+  for(const file of walkTsFiles(plannerDir)) expect(findPureModuleViolations(file,readFileSync(file,"utf8"),{relativeOnly:true}),file).toEqual([]);
+ });
 
 	it("enforces no cross-family imports and hexagonal boundaries across algorithms, trading, capability-plane, and bootstrap", () => {
 		for (const family of ALGORITHM_FAMILY_IDS) {

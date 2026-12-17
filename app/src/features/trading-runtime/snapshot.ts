@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+/** Read-only snapshot policy over existing saved maker facts. */
+import { type RuntimeReadRequest, RuntimeReadRequestSchema, RuntimeSnapshotSchema, MarketMakerControlPolicySchema } from "@cogni/poly-node-contracts";
+import { hashCanonical, joinMarketMakerInput, resolveMarketMakerEntryConfig, validateRuntimeSnapshot } from "@cogni/poly-trading-runtime";
+import { RuntimeReadError } from "./auth";
+export interface SavedRuntimeSnapshot {controlRevision:number;mode:"live"|"paper";config:unknown;canonicalInput:unknown;runFacts:unknown;assignmentId:string;algorithmVersionId:string;configHash:string;inputSnapshotId:string;inputContractVersion:string;plannerDigest:string;decidedAtMs:number;}
+export interface RuntimeSnapshotReader {read(request:RuntimeReadRequest,signal:AbortSignal):Promise<SavedRuntimeSnapshot|null>;}
+export function createRuntimeSnapshotService(deps:{reader:RuntimeSnapshotReader;environment:string;buildSha:string;now:()=>number}) {
+ return async (value:unknown,signal:AbortSignal) => {
+  signal.throwIfAborted();
+  if(value && typeof value==="object" && "protocolVersion" in value && value.protocolVersion!==1) throw new RuntimeReadError("runtime_protocol_unsupported",409);
+  const parsed=RuntimeReadRequestSchema.safeParse(value);if(!parsed.success) throw new RuntimeReadError("runtime_request_invalid",400);
+  const request=parsed.data;if(request.environment!==deps.environment) throw new RuntimeReadError("runtime_subject_forbidden",403);
+  const row=await deps.reader.read(request,signal);signal.throwIfAborted();if(!row) throw new RuntimeReadError("runtime_snapshot_unavailable");
+  const policy=MarketMakerControlPolicySchema.safeParse(row.config);
+  const config=policy.success ? resolveMarketMakerEntryConfig(policy.data.config,policy.data.market,policy.data.maxMarkets,row.mode) : null;
+  if(!config || hashCanonical(config)!==row.configHash) throw new RuntimeReadError("runtime_config_invalid");
+  let input:unknown;try{input=joinMarketMakerInput(row.canonicalInput as Parameters<typeof joinMarketMakerInput>[0],row.runFacts as Parameters<typeof joinMarketMakerInput>[1]);}catch{throw new RuntimeReadError("runtime_snapshot_invalid");}
+  const result=RuntimeSnapshotSchema.safeParse({protocolVersion:1,service:"poly",node:"poly",environment:deps.environment,buildSha:deps.buildSha,observedAtMs:row.decidedAtMs,controlRevision:row.controlRevision,assignmentId:row.assignmentId,algorithmId:"poly.market-maker.two-sided",algorithmVersionId:row.algorithmVersionId,configHash:row.configHash,inputSnapshotId:row.inputSnapshotId,inputContractVersion:row.inputContractVersion,configSchemaVersion:"market-maker-config-v5",plannerDigest:row.plannerDigest,config,input});
+  if(!result.success) throw new RuntimeReadError("runtime_snapshot_invalid");
+  try{validateRuntimeSnapshot(result.data,deps.environment,deps.now());}catch{throw new RuntimeReadError("runtime_snapshot_stale_or_invalid");}
+  signal.throwIfAborted();return result.data;
+ };
+}

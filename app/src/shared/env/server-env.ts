@@ -345,6 +345,10 @@ export const serverSchema = z.object({
   // via eth_subscribe). Falls back to deriving wss:// from POLYGON_RPC_URL.
   POLYGON_RPC_WSS_URL: optionalUrl,
   POLY_CLOB_GEO_BLOCK_TOKEN: optionalString,
+  POLY_RUNTIME_READ_TOKEN: z.string().min(32).optional(),
+  POLY_RUNTIME_READ_CONTROL_IDS: optionalString,
+  POLY_RUNTIME_PROBE_TOKEN: z.string().min(32).optional(),
+  POLY_RUNTIME_COMMAND_TOKEN: z.string().min(32).optional(),
   PAPER_SIDECAR_URL: optionalUrl,
   // Tri-state ON THE WIRE, binary IN CODE. The deployed secret value is one of
   // unset | "live" | "paper" — `.cogni/repo-spec.yaml` documents production as

@@ -41,7 +41,7 @@ const B = "1002";
 const CONDITION = "0xc0ffee";
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
 const PLANNER_DIR = path.resolve(
-	"src/features/algorithms/market-maker/planner",
+	"../packages/poly-trading-runtime/src/market-maker/planner",
 );
 
 function token(

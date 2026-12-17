@@ -1,0 +1,53 @@
+{
+  "name": "@cogni/poly-trading-runtime",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./dist/index.js"
+    },
+    "./contract": {
+      "types": "./src/contract.ts",
+      "import": "./dist/contract.js"
+    },
+    "./market-maker/definition": {
+      "types": "./src/market-maker/definition.ts",
+      "import": "./dist/market-maker/definition.js"
+    },
+    "./market-maker/control": {
+      "types": "./src/market-maker/control.ts",
+      "import": "./dist/market-maker/control.js"
+    },
+    "./market-maker/planner/plan": {
+      "types": "./src/market-maker/planner/plan.ts",
+      "import": "./dist/market-maker/planner/plan.js"
+    },
+    "./market-maker/planner/input-split": {
+      "types": "./src/market-maker/planner/input-split.ts",
+      "import": "./dist/market-maker/planner/input-split.js"
+    },
+    "./market-maker/planner/rank-markets": {
+      "types": "./src/market-maker/planner/rank-markets.ts",
+      "import": "./dist/market-maker/planner/rank-markets.js"
+    },
+    "./market-maker/planner/stale-bids": {
+      "types": "./src/market-maker/planner/stale-bids.ts",
+      "import": "./dist/market-maker/planner/stale-bids.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.1.12",
+    "@cogni/poly-node-contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "tsup": "^8.5.1",
+    "typescript": "^5"
+  }
+}

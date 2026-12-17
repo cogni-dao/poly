@@ -191,6 +191,9 @@ importers:
       '@cogni/poly-node-contracts':
         specifier: workspace:^
         version: link:../packages/poly-node-contracts
+      '@cogni/poly-trading-runtime':
+        specifier: workspace:*
+        version: link:../packages/poly-trading-runtime
       '@cogni/poly-wallet':
         specifier: workspace:^
         version: link:../packages/poly-wallet
@@ -1251,6 +1254,22 @@ importers:
       '@ts-rest/open-api':
         specifier: ^3.52.1
         version: 3.52.1(@ts-rest/core@3.52.1(@types/node@22.19.19)(zod@4.4.3))(zod@4.4.3)
+      zod:
+        specifier: ^4.1.12
+        version: 4.4.3
+    devDependencies:
+      tsup:
+        specifier: ^8.5.1
+        version: 8.5.1(jiti@2.7.0)(postcss@8.5.15)(tsx@4.22.4)(typescript@5.9.3)(yaml@2.9.0)
+      typescript:
+        specifier: ^5
+        version: 5.9.3
+
+  packages/poly-trading-runtime:
+    dependencies:
+      '@cogni/poly-node-contracts':
+        specifier: workspace:*
+        version: link:../poly-node-contracts
       zod:
         specifier: ^4.1.12
         version: 4.4.3

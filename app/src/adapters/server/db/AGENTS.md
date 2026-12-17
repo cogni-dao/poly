@@ -74,3 +74,5 @@ pnpm db:migrate
 - Shared by all database adapters (accounts, etc.)
 
 App-role pool defaults to one connection per process; explicit `DB_POOL_MAX` overrides remain authoritative. Construction emits registered `adapter.db_pool.configured` metadata with requested/effective maximum and PID, never DSNs. The operator catalog `runtimePoolLimits` is the pool authority: injected `DB_SERVICE_POOL_MAX`/`DB_READ_POOL_MAX` are used exactly (declared service + read + leader). With none injected (candidate-a/preview, shared tier service role 4) the defaults are service 1 + read 1 + leader 1 = 3, one spare, bounded by `DB_SERVICE_ROLE_BUDGET` (default 3); app `DB_POOL_MAX`=1. `service-role-budget.ts` is the pure resolver; each pool logs `adapter.db_pool.configured` with declared vs effective max. Blue/green overlap is operator bug.5645. The old 4 + 2 + 1 = 7 defaults caused SQLSTATE 53300 (bug.5064).
+
+`getServiceReadDb()` may also be composed by `bootstrap/trading-runtime-read.ts`; this uses the same process singleton and budget, without creating the trading container.

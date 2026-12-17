@@ -121,3 +121,5 @@ curl -X POST http://localhost:3000/api/v1/chat/completions \
 ## Notes
 
 - v1 API prefix for versioned product routes
+
+`POST /api/v1/poly/runtime/snapshot` is the exact service-authenticated, bounded read-only passive snapshot route. It authenticates before read-only bootstrap.
