@@ -29,6 +29,75 @@ import {
 } from "@/shared/observability";
 import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 
+// Only fixed labels and allowlisted SQLSTATEs may leave the failure boundary.
+function failureDiagnostics(error: unknown): {
+	code: string;
+	status: number;
+	errorClass: string;
+	dbCode?: string;
+} {
+	try {
+		const known = error instanceof QualificationError;
+		let code = "qualification_failed";
+		let status = 503;
+		if (known) {
+			const codeDescriptor = Object.getOwnPropertyDescriptor(error, "code");
+			const statusDescriptor = Object.getOwnPropertyDescriptor(error, "status");
+			if (
+				!codeDescriptor ||
+				!("value" in codeDescriptor) ||
+				typeof codeDescriptor.value !== "string" ||
+				!/^[a-z][a-z0-9_]{0,80}$/.test(codeDescriptor.value) ||
+				!statusDescriptor ||
+				!("value" in statusDescriptor) ||
+				!Number.isInteger(statusDescriptor.value) ||
+				statusDescriptor.value < 400 ||
+				statusDescriptor.value > 599
+			)
+				throw new Error("invalid qualification error");
+			code = codeDescriptor.value;
+			status = statusDescriptor.value;
+		}
+		const capacity = !known && isDbCapacityError(error);
+		if (capacity) code = "qualification_db_budget_exhausted";
+		let errorClass = "unknown";
+		if (known) errorClass = "qualification_error";
+		else if (capacity) errorClass = "db_capacity_error";
+		else if (error instanceof TypeError) errorClass = "type_error";
+		else if (error instanceof RangeError) errorClass = "range_error";
+		else if (error instanceof SyntaxError) errorClass = "syntax_error";
+		else if (error instanceof Error) errorClass = "error";
+		else errorClass = "non_error";
+
+		// Inspect only own data descriptors, never getters or arbitrary error text.
+		let current: unknown = error;
+		let dbCode: string | undefined;
+		for (
+			let depth = 0;
+			capacity && current && typeof current === "object" && depth < 6;
+			depth++
+		) {
+			for (const key of ["code", "sqlState", "sqlstate"]) {
+				const descriptor = Object.getOwnPropertyDescriptor(current, key);
+				if (
+					descriptor &&
+					"value" in descriptor &&
+					["53300", "53000", "53400"].includes(descriptor.value)
+				) {
+					dbCode = descriptor.value;
+					break;
+				}
+			}
+			if (dbCode) break;
+			const cause = Object.getOwnPropertyDescriptor(current, "cause");
+			current = cause && "value" in cause ? cause.value : undefined;
+		}
+		return { code, status, errorClass, ...(dbCode ? { dbCode } : {}) };
+	} catch {
+		return { code: "qualification_failed", status: 503, errorClass: "unknown" };
+	}
+}
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export async function POST(request: NextRequest) {
@@ -110,16 +179,12 @@ export async function POST(request: NextRequest) {
 		return response;
 	} catch (error) {
 		if (!request.body?.locked) void request.body?.cancel().catch(() => {});
-		const known = error instanceof QualificationError;
-		// The app role refused a connection (SQLSTATE 53300): a bounded budget
-		// verdict, distinct from a generic failure so a park names its cause.
-		const code = known
-			? error.code
-			: isDbCapacityError(error)
-				? "qualification_db_budget_exhausted"
-				: "qualification_failed";
-		ctx.log.warn({ error: code }, "deploy.qualification.failed");
-		responseStatus = known ? error.status : 503;
+		const { code, status, errorClass, dbCode } = failureDiagnostics(error);
+		ctx.log.warn(
+			{ error: code, errorClass, ...(dbCode ? { dbCode } : {}) },
+			"deploy.qualification.failed",
+		);
+		responseStatus = status;
 		return NextResponse.json({ error: code }, { status: responseStatus });
 	} finally {
 		// One envelope covers early auth failure, initialization timeout and output.

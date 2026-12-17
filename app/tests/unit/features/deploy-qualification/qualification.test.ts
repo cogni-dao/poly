@@ -1387,7 +1387,86 @@ it("answers a role connection refusal (53300) with a bounded budget code, not qu
     });
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: "qualification_db_budget_exhausted" });
+    expect(routeLog.warn).toHaveBeenCalledWith({ error: "qualification_db_budget_exhausted", errorClass: "db_capacity_error", dbCode: "53300" }, "deploy.qualification.failed");
   } finally { vi.useRealTimers(); }
+});
+
+describe("qualification failure diagnostics", () => {
+	it.each([
+		[new TypeError("secret type detail"), "type_error"],
+		[new RangeError("secret range detail"), "range_error"],
+		[new SyntaxError("secret syntax detail"), "syntax_error"],
+		[new Error("secret error detail"), "error"],
+		[new Proxy(Object.create(QualificationError.prototype), { getOwnPropertyDescriptor: () => { throw new Error("secret descriptor"); } }), "unknown"],
+		["secret string", "non_error"],
+		[
+			new Proxy(
+				{},
+				{
+					get: () => {
+						throw new Error("secret getter");
+					},
+				},
+			),
+			"unknown",
+		],
+	])(
+		"logs a safe class without changing the generic response",
+		async (failure, errorClass) => {
+			vi.useFakeTimers({ now });
+			const { deps } = rig();
+			try {
+				const response = await deadlineRoute({
+					...deps,
+					checkFixture: async () => {
+						throw failure;
+					},
+					dispose: async () => {},
+				});
+				expect(response.status).toBe(503);
+				expect(await response.json()).toEqual({
+					error: "qualification_failed",
+				});
+				expect(routeLog.warn).toHaveBeenCalledTimes(1);
+				expect(routeLog.warn).toHaveBeenCalledWith(
+					{ error: "qualification_failed", errorClass },
+					"deploy.qualification.failed",
+				);
+				expect(JSON.stringify(routeLog.warn.mock.calls)).not.toContain(
+					"secret",
+				);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it("logs a known qualification error without disclosing its details", async () => {
+		vi.useFakeTimers({ now });
+		const { deps } = rig();
+		try {
+			const response = await deadlineRoute({
+				...deps,
+				checkFixture: async () => {
+					throw new QualificationError("qualification_auth_invalid", 401);
+				},
+				dispose: async () => {},
+			});
+			expect(response.status).toBe(401);
+			expect(await response.json()).toEqual({
+				error: "qualification_auth_invalid",
+			});
+			expect(routeLog.warn).toHaveBeenCalledWith(
+				{
+					error: "qualification_auth_invalid",
+					errorClass: "qualification_error",
+				},
+				"deploy.qualification.failed",
+			);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 it("fences response serialization immediately before any successful publication", async () => {
