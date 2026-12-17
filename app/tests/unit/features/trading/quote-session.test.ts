@@ -5245,7 +5245,6 @@ describe("matched maker accounting protection", () => {
 		phase = 1;
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
-		h.fireTimer();
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));
 		await h.session.idle();
 		expect(h.updateStatusCalls).toHaveLength(1);
@@ -5385,6 +5384,7 @@ describe("matched maker accounting protection", () => {
 	it("retains a five-share floor when a successful two-share order read disagrees with five-share history", async () => {
 		let phase = 0;
 		let reads = 0;
+		let indexed = false;
 		const h = harness({
 			executionMode: "live",
 			decide: () =>
@@ -5423,9 +5423,9 @@ describe("matched maker accounting protection", () => {
 			},
 			getOrderFillsFromTrades: async (orderId) => ({
 				orderId,
-				filledShares: 5,
-				filledUsdc: 1.8,
-				fillPrice: 0.36,
+				filledShares: indexed ? 5 : 0,
+				filledUsdc: indexed ? 1.8 : 0,
+				fillPrice: indexed ? 0.36 : null,
 				tradeIds: ["trade"],
 			}),
 		});
@@ -5433,6 +5433,8 @@ describe("matched maker accounting protection", () => {
 		phase = 1;
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		indexed = true;
 		h.fireTimer();
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));
 		await h.session.idle();
@@ -5458,6 +5460,7 @@ describe("matched maker accounting protection", () => {
 		let saved: FillAccountingPending | undefined;
 		let phase = 0;
 		let matched = 2;
+		let indexed = false;
 		const readSnapshot = async (): Promise<MakerExposureSnapshot> => {
 			const pending = saved;
 			if (!pending)
@@ -5524,9 +5527,9 @@ describe("matched maker accounting protection", () => {
 			getOrder: venueRead,
 			getOrderFillsFromTrades: async (orderId) => ({
 				orderId,
-				filledShares: 2,
-				filledUsdc: 0.68,
-				fillPrice: 0.34,
+				filledShares: indexed ? 2 : 0,
+				filledUsdc: indexed ? 0.68 : 0,
+				fillPrice: indexed ? 0.34 : null,
 				tradeIds: ["trade-1"],
 			}),
 		});
@@ -5534,6 +5537,8 @@ describe("matched maker accounting protection", () => {
 		phase = 1;
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		indexed = true;
 		const first = saved?.firstPositiveAtMs;
 		matched = 5;
 		h.tick(20_000);
@@ -5592,6 +5597,214 @@ describe("matched maker accounting protection", () => {
 });
 
 describe("pending fill interleavings", () => {
+	it.each([undefined, 5])(
+		"protects a live pending hint with %s matched shares after an unconfirmed cancel and retries indexed history while retaining ownership",
+		async (matchedShares) => {
+			let phase = 0;
+			let historyAvailable = false;
+			let indexed = false;
+			const h = harness({
+				executionMode: "live",
+				decide: () =>
+					decision({
+						signature: String(phase),
+						orders:
+							phase === 0
+								? [quote(A, 0.36)]
+								: phase === 2
+									? [quote(B, 0.6)]
+									: [],
+						cancellations:
+							phase === 1
+								? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+								: [],
+					}),
+				cancelOutcomes: { "ord-1": { status: "unconfirmed" } },
+				getOrder: async (orderId) => {
+					throw Object.assign(new Error("invalid matched shares"), {
+						code: "fill_accounting_pending",
+						orderId,
+						...(matchedShares !== undefined
+							? { matchedShares, venueStatus: "partial" }
+							: {}),
+					});
+				},
+				getOrderFillsFromTrades: async (orderId) => {
+					historyAvailable = true;
+					return {
+						orderId,
+						filledShares: indexed ? 2 : 0,
+						filledUsdc: indexed ? 0.68 : 0,
+						fillPrice: indexed ? 0.34 : null,
+						tradeIds: [],
+					};
+				},
+			});
+			await h.session.idle();
+			phase = 1;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(historyAvailable).toBe(true);
+			expect(h.updateStatusCalls[0]).toMatchObject({
+				status: "partial",
+				fill_accounting_pending: { matchedShares: matchedShares ?? null },
+			});
+			expect(
+				h.updateStatusCalls[0]?.fill_accounting_resolution,
+			).toBeUndefined();
+			expect(
+				h.session.ownOrders().some((order) => order.orderId === "ord-1"),
+			).toBe(true);
+			phase = 2;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.intents).toHaveLength(1);
+			indexed = true;
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(
+				h.updateStatusCalls.find((row) => row.filled_size_usdc === 0.68),
+			).toMatchObject({ status: "partial", total_shares: 2 });
+			expect(
+				h.updateStatusCalls.every(
+					(row) => row.fill_accounting_resolution === undefined,
+				),
+			).toBe(true);
+			expect(
+				h.session.ownOrders().some((order) => order.orderId === "ord-1"),
+			).toBe(true);
+			await h.session.stop();
+		},
+	);
+	it.each(["filled", "partial"] as const)(
+		"recovers authenticated cost immediately for a %s pending hint without rereading the order",
+		async (venueStatus) => {
+			let phase = 0;
+			let reads = 0;
+			const h = harness({
+				executionMode: "live",
+				decide: () =>
+					decision({
+						signature: String(phase),
+						orders: phase === 0 ? [quote(A, 0.36)] : [],
+						cancellations:
+							phase === 1
+								? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+								: [],
+					}),
+				cancelOutcomes: {
+					"ord-1": { status: "not_canceled", reason: "matched" },
+				},
+				getOrder: async (orderId) => {
+					if (reads++ > 0) throw new Error("order read unavailable");
+					throw Object.assign(new Error("pending"), {
+						code: "fill_accounting_pending",
+						orderId,
+						venueStatus,
+						matchedShares: 5,
+						limitPrice: 0.36,
+					});
+				},
+				getOrderFillsFromTrades: async (orderId) => ({
+					orderId,
+					filledShares: 5,
+					filledUsdc: 1.7,
+					fillPrice: 0.34,
+					tradeIds: ["trade"],
+				}),
+			});
+			await h.session.idle();
+			phase = 1;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(
+				h.updateStatusCalls.find((row) => row.filled_size_usdc === 1.7),
+			).toMatchObject({
+				order_id: "ord-1",
+				total_shares: 5,
+				status: venueStatus,
+				...(venueStatus === "filled"
+					? { fill_accounting_resolution: { complete: true, matchedShares: 5 } }
+					: {}),
+			});
+			if (venueStatus === "partial")
+				expect(
+					h.session.ownOrders().some((order) => order.orderId === "ord-1"),
+				).toBe(true);
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(
+				h.updateStatusCalls.filter((row) => row.filled_size_usdc === 1.7),
+			).toHaveLength(1);
+			await h.session.stop();
+		},
+	);
+
+	it("keeps prompt and timer history single-flight and leaves durable protection when stopped during the read", async () => {
+		let phase = 0;
+		let release: (() => void) | undefined;
+		let entered = false;
+		let overlapping = false;
+		const h = harness({
+			executionMode: "live",
+			decide: () =>
+				decision({
+					signature: String(phase),
+					orders: phase === 0 ? [quote(A, 0.36)] : [],
+					cancellations:
+						phase === 1
+							? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+							: [],
+				}),
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "matched" },
+			},
+			getOrder: async (orderId) => {
+				throw Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+					matchedShares: 5,
+					limitPrice: 0.36,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId) => {
+				if (entered) {
+					overlapping = true;
+					throw new Error("overlapping history read");
+				}
+				entered = true;
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				return {
+					orderId,
+					filledShares: 5,
+					filledUsdc: 1.7,
+					fillPrice: 0.34,
+					tradeIds: ["trade"],
+				};
+			},
+		});
+		await h.session.idle();
+		phase = 1;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(entered).toBe(true);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.stop();
+		expect(h.markCanceledCalls[0]).toMatchObject({
+			fill_accounting_pending: { matchedShares: 5 },
+		});
+		release?.();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(h.updateStatusCalls).toEqual([]);
+		expect(overlapping).toBe(false);
+	});
+
 	it("retains the placement bound when a terminal acknowledgment has no owned or local recovery entry", async () => {
 		let conflict = true;
 		const queries: { afterSec?: number }[] = [];
