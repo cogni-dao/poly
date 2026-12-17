@@ -238,7 +238,24 @@ async function main() {
 		await owner.retire();
 		return;
 	}
-	let ledger, leader = false,
+	const delayed = scenario.startsWith("delayed-");
+	const riskTest = scenario.startsWith("risk-");
+	let fault = false,
+		tick,
+		failures = 0,
+		waiting = false,
+		release,
+		drained = false;
+	const pause = async () => {
+		waiting = true;
+		trace("pause", { scenario });
+		await new Promise((resolve) => {
+			release = resolve;
+		});
+	};
+	let heartbeat = false;
+	let ledger,
+		leader = false,
 		runtime,
 		writer,
 		control,
@@ -284,6 +301,10 @@ async function main() {
 				...lock,
 				tryAcquire: async () => {
 					const ok = await lock.tryAcquire();
+					if (ok && leader) {
+						heartbeat = true;
+						trace("leader_heartbeat");
+					}
 					if (!ok && !standby) {
 						standby = true;
 						trace("standby");
@@ -390,7 +411,7 @@ async function main() {
 			async cancelOrderWithOutcome(id) {
 				cancels++;
 				trace("cancel", { id, changed });
-				if (!changed) throw Error("unexpected cancel");
+				if (!changed && !riskTest) throw Error("unexpected cancel");
 				await sql`update sim_orders set receipt=receipt||'{"status":"canceled"}'::jsonb where id=${id}`;
 				return { status: "canceled", order_id: id };
 			},
@@ -562,12 +583,48 @@ async function main() {
 					config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 6 },
 				},
 				stateStore: state,
-				controlStore: control,
+				controlStore: {
+					...control,
+					async beginRiskCheck(...args) {
+						if (fault && scenario === "risk-begin") {
+							failures++;
+							throw Error("begin unavailable");
+						}
+						return control.beginRiskCheck(...args);
+					},
+					async finishRiskCheck(...args) {
+						if (fault && scenario === "risk-finish") {
+							failures++;
+							throw Error("finish unavailable");
+						}
+						return control.finishRiskCheck(...args);
+					},
+				},
+				...(riskTest
+					? {
+							setTimeout(fn) {
+								tick = fn;
+								return 0;
+							},
+						}
+					: {}),
 				controlRevision: 1,
 				configHash: identity.configHash,
 				plannerDigest: identity.plannerDigest,
 				initialDesiredEnabled: true,
-				cancelMarketOrders: async () => {
+				cancelMarketOrders: async (id, legs, current) => {
+					if (stage === "B" && scenario === "delayed-ledger") {
+						const open = await ledger.findOpenForMakerMarket({
+							billing_account_id: key.billingAccountId,
+							created_by_user_id: "22222222-2222-4222-8222-222222222222",
+							target_id: marketMakerTargetId(id),
+							market_id: "prediction-market:polymarket:" + id,
+							token_id: legs[0].tokenId,
+						});
+						assert.equal(open.length, 1);
+						await pause();
+						if (current && !current()) return;
+					}
 					cancels++;
 					throw Error("orphan");
 				},
@@ -578,7 +635,13 @@ async function main() {
 					pageCapRows: 2500,
 				}),
 				listGameMarkets: async () => [],
-				readConditionTokens: async () => tokens,
+				readConditionTokens: async () => {
+					if (stage === "B" && delayed) {
+						if (scenario === "delayed-token") await pause();
+						return null;
+					}
+					return tokens;
+				},
 				createFeed: (assignment) =>
 					makeFeed(assignment.conditionId, assignment.tokens, {
 						...market,
@@ -640,13 +703,35 @@ async function main() {
 				disable: (mode, rev) => lane.setExecution(false, mode, rev),
 				stop: (mode) => {
 					trace("observer_stop", { mode });
-					return lane.stop(mode);
+					return lane.stop(mode).finally(() => {
+						drained = true;
+					});
 				},
 			};
 		});
 	}
 	await until(() => seeded, "boot");
 	if (stage !== "A") assert(standby);
+	if (delayed && stage === "B") {
+		await until(() => waiting, "warm read");
+		signal("B.ready");
+		await until(
+			() => seen("A.checked") && seen("C.standby"),
+			"old fenced, next standby",
+		);
+		const stop = elector.stop();
+		await until(() => !leader, "demotion");
+		await wait(50);
+		const early = drained;
+		release();
+		await stop;
+		trace("warm_drain", { scenario, early, drained, cancels, places });
+		assert(drained && !early);
+		assert.equal(cancels, 0);
+		assert.equal(places, 0);
+		signal("B.checked");
+		return;
+	}
 	if (scenario === "interrupted") {
 		if (stage === "A") {
 			await until(() => seen("B.standby"), "overlap");
@@ -746,6 +831,33 @@ async function main() {
 		assert.equal(unresolved.status, stage === "B" ? "error" : "canceled");
 		assert.equal(unresolved.order_id, null);
 	}
+	if (riskTest) {
+		fault = true;
+		for (let n = 1; n <= 3; n++) {
+			await until(() => tick, "tick scheduled");
+			const run = tick;
+			tick = null;
+			run();
+			await until(() => tick, "risk tick complete");
+			assert.equal(failures, n);
+			if (n < 3) assert.equal(cancels, 0);
+		}
+		const [row] =
+			await sql`select maker_risk_check from poly_algorithm_controls`;
+		assert.equal(!!row.maker_risk_check, scenario === "risk-finish");
+		assert(runtime.capture(key.billingAccountId)?.());
+		trace("risk_persistence_stop", {
+			failures,
+			cancels,
+			places,
+			marker: !!row.maker_risk_check,
+		});
+		assert.equal(cancels, 2);
+		assert.equal(places, 2);
+		fault = false;
+		await elector.stop();
+		return;
+	}
 	signal(stage + ".ready");
 	if (stage === "C") {
 		await until(() => seen("B.checked"), "post takeover");
@@ -753,7 +865,7 @@ async function main() {
 			...(await sql`select stage,min(ts)-lag(max(ts)) over(order by stage) as decision_gap_ms from sim_events group by stage order by stage`),
 		];
 		trace("gaps", { rows: gaps });
-		assert.equal(gaps.length, 3);
+		assert.equal(gaps.length, delayed ? 2 : 3);
 		for (const gap of gaps.slice(1))
 			assert(
 				+gap.decision_gap_ms > 0 &&
@@ -787,6 +899,17 @@ async function main() {
 	} else {
 		const next = stage === "A" ? "B" : "C";
 		await until(() => seen(next + ".standby"), "standby");
+		if (stage === "A" && scenario === "defaults") {
+			await until(() => heartbeat, "leader heartbeat", 15000);
+			const [current] =
+				await sql`select observed_at,stop_status from poly_algorithm_observations`;
+			assert.equal(current.stop_status, "ENABLED");
+			assert(Date.now() - new Date(current.observed_at).getTime() < 7000);
+			assert.equal(job.state(), "resting");
+			assert.equal(places, 2);
+			assert.equal(cancels, 0);
+			trace("heartbeat_while_standby", { decisions, places, cancels });
+		}
 		assert(elector.isLeader());
 		assert(captured());
 		if (stage === "A" && scenario === "unknown") {

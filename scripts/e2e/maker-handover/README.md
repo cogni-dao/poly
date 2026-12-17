@@ -29,3 +29,16 @@ container startup, a live game, real CLOB reconciliation, or deployment.
 
 Only `defaults` measures production timer behavior. Each scenario reports UTC
 time, source SHA, script digests and JSON events. A nonzero exit means failure.
+
+The first default handover waits for a successful leader heartbeat with the
+successor in standby. The second stops immediately after the standby probe.
+An unchanged plan emits no extra decision. The decision gap includes time
+while the old leader remains healthy. Use the release and acquisition events
+to distinguish that interval from time without an elected leader.
+
+- `delayed-token` and `delayed-ledger` pause the middle process in warm
+  validation or cleanup. Its drain must wait, the resumed operation must have
+  no venue effects, and the final leader must adopt the original IDs.
+- `risk-begin` and `risk-finish` drive three lane ticks with failed risk marker
+  writes while control reads remain healthy. Both resting orders must be
+  canceled on the third failure. The unfinished marker survives until recovery.
