@@ -1121,7 +1121,11 @@ interface SlateSession {
  * owned order.
  */
 export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
-	setExecution(enabled: boolean, mode?: MarketMakerStopMode): Promise<void>;
+	setExecution(
+		enabled: boolean,
+		mode?: MarketMakerStopMode,
+		controlRevision?: number,
+	): Promise<void>;
 	stop(mode?: MarketMakerStopMode): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
@@ -1197,12 +1201,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		environment: deps.lane.lane.split(":")[0] || "production",
 		algorithmId: deps.algorithmId ?? "poly.market-maker.two-sided",
 	};
-	const canPersistState = Boolean(
-		deps.stateStore &&
-			deps.controlRevision !== undefined &&
-			deps.configHash &&
-			deps.plannerDigest,
-	);
+	let activeControlRevision = deps.controlRevision;
+	const canPersistState = () =>
+		Boolean(
+			deps.stateStore &&
+				activeControlRevision !== undefined &&
+				deps.configHash &&
+				deps.plannerDigest,
+		);
 	const pendingPersists = new Set<Promise<void>>();
 	const trackPersist = (work: Promise<void>) => {
 		pendingPersists.add(work);
@@ -1221,7 +1227,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	) => {
 		if (
 			!deps.stateStore ||
-			deps.controlRevision === undefined ||
+			activeControlRevision === undefined ||
 			!deps.configHash ||
 			!deps.plannerDigest
 		) {
@@ -1232,7 +1238,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				.upsertCondition({
 					...entry,
 					...controlKey,
-					controlRevision: deps.controlRevision,
+					controlRevision: activeControlRevision,
 					configHash: deps.configHash,
 					plannerDigest: deps.plannerDigest,
 				})
@@ -1257,7 +1263,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	) => {
 		if (
 			!deps.controlStore?.setHaltState ||
-			deps.controlRevision === undefined
+			activeControlRevision === undefined
 		) {
 			return;
 		}
@@ -1266,7 +1272,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				.setHaltState(controlKey, {
 					reason: nextHalt?.reason ?? null,
 					nightStartMs: nextHalt?.nightStartMs ?? null,
-					revision: deps.controlRevision,
+					revision: activeControlRevision,
 					riskStartMs: deps.lane.risk?.canaryStartMs ?? null,
 					lossBudgetUsd: deps.lane.risk?.lossBudgetUsd ?? null,
 					...(deps.leaderEpoch !== undefined
@@ -2808,13 +2814,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					return;
 				}
 				const atMs = now();
+				let hydrationFailed = false;
 				if (deps.stateStore) {
 					await deps.stateStore.pruneExpired(new Date(atMs)).catch(() => 0);
 				}
 				if (deps.controlStore) {
 					const obs = await deps.controlStore
 						.getObservation(controlKey)
-						.catch(() => null);
+						.catch((error) => {
+							hydrationFailed = true;
+							log.warn(
+								{
+									event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+									phase: "runtime_state_hydrate_failed",
+									target: "control_observation",
+									errorCode: errorName(error),
+								},
+								"market-maker control observation read failed during hydration; retrying",
+							);
+							return null;
+						});
 					if (obs?.haltReason) {
 						const currentNightStart = marketMakerNightStartMs(atMs);
 						const nightMatches =
@@ -2833,8 +2852,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						const transientMatches =
 							obs.haltReason === "night_loss_stop" ||
 							obs.haltReason === "loss_budget_spent" ||
-							(deps.controlRevision !== undefined &&
-								obs.haltRevision === deps.controlRevision);
+							(activeControlRevision !== undefined &&
+								obs.haltRevision === activeControlRevision);
 						if (nightMatches && budgetMatches && transientMatches) {
 							halt = {
 								reason: obs.haltReason as MarketMakerHaltReason,
@@ -2847,18 +2866,32 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				if (
 					deps.stateStore &&
-					deps.controlRevision !== undefined &&
+					activeControlRevision !== undefined &&
 					deps.configHash &&
 					deps.plannerDigest
 				) {
+					let loadFailed = false;
 					const rows = await deps.stateStore
 						.loadState({
 							...controlKey,
-							controlRevision: deps.controlRevision,
+							controlRevision: activeControlRevision,
 							configHash: deps.configHash,
 							plannerDigest: deps.plannerDigest,
 						})
-						.catch(() => [] as MakerRuntimeConditionState[]);
+						.catch((error) => {
+							hydrationFailed = true;
+							loadFailed = true;
+							log.warn(
+								{
+									event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+									phase: "runtime_state_hydrate_failed",
+									target: "runtime_state",
+									errorCode: errorName(error),
+								},
+								"market-maker runtime state read failed during hydration; retrying",
+							);
+							return [] as MakerRuntimeConditionState[];
+						});
 					const refreshTasks: Array<Promise<void>> = [];
 					const preparedRows: Array<{
 						row: MakerRuntimeConditionState;
@@ -2869,127 +2902,147 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						armedAtMs: number;
 						tokens: NonNullable<MakerRuntimeConditionState["tokens"]>;
 					}> = [];
-					for (const row of rows) {
-						if (!live()) break;
-						const expMs = row.expiresAt.getTime();
-						if (expMs <= atMs) continue;
-						if (row.phase === "spent") {
-							if (row.spentUntilMs !== null && row.spentUntilMs > atMs) {
-								spent.set(row.conditionId, row.spentUntilMs);
+					if (!loadFailed) {
+						for (const row of rows) {
+							if (!live()) break;
+							const expMs = row.expiresAt.getTime();
+							if (expMs <= atMs) continue;
+							if (row.phase === "spent") {
+								if (row.spentUntilMs !== null && row.spentUntilMs > atMs) {
+									spent.set(row.conditionId, row.spentUntilMs);
+								}
+								continue;
 							}
-							continue;
-						}
-						if (row.phase === "finished") {
-							finished.set(row.conditionId, expMs);
-							continue;
-						}
-						if (
-							row.armedAtMs === null ||
-							!row.eventId ||
-							!row.eventSlug ||
-							row.startMs === null ||
-							row.endMs === null ||
-							!row.tokens ||
-							row.tokens.length !== 2
-						) {
-							continue;
-						}
-						if (row.phase === "active") {
-							if (row.enteredAtMs === null) continue;
-							pendingWarmActive.set(row.conditionId, row);
-							if (row.rankStrikes > 0) {
-								rankStrikes.set(row.conditionId, row.rankStrikes);
+							if (row.phase === "finished") {
+								finished.set(row.conditionId, expMs);
+								continue;
 							}
-							if (row.lastFillAtByToken) {
-								lastFillAtByTokenByCondition.set(row.conditionId, {
-									...row.lastFillAtByToken,
+							if (
+								row.armedAtMs === null ||
+								!row.eventId ||
+								!row.eventSlug ||
+								row.startMs === null ||
+								row.endMs === null ||
+								!row.tokens ||
+								row.tokens.length !== 2
+							) {
+								continue;
+							}
+							if (row.phase === "active") {
+								if (
+									row.enteredAtMs === null ||
+									sessions.has(row.conditionId) ||
+									pendingWarmActive.has(row.conditionId)
+								) {
+									continue;
+								}
+								pendingWarmActive.set(row.conditionId, row);
+								if (row.rankStrikes > 0) {
+									rankStrikes.set(row.conditionId, row.rankStrikes);
+								}
+								if (row.lastFillAtByToken) {
+									lastFillAtByTokenByCondition.set(row.conditionId, {
+										...row.lastFillAtByToken,
+									});
+								}
+								continue;
+							}
+							if (row.phase === "prepared") {
+								preparedRows.push({
+									row,
+									eventId: row.eventId,
+									eventSlug: row.eventSlug,
+									startMs: row.startMs,
+									endMs: row.endMs,
+									armedAtMs: row.armedAtMs,
+									tokens: row.tokens,
 								});
 							}
-							continue;
 						}
-						if (row.phase === "prepared") {
-							preparedRows.push({
-								row,
-								eventId: row.eventId,
-								eventSlug: row.eventSlug,
-								startMs: row.startMs,
-								endMs: row.endMs,
-								armedAtMs: row.armedAtMs,
-								tokens: row.tokens,
-							});
-						}
-					}
-					for (const item of preparedRows) {
-						if (!live()) break;
-						const { row } = item;
-						if (
-							spent.has(row.conditionId) ||
-							finished.has(row.conditionId) ||
-							pendingWarmActive.has(row.conditionId)
-						) {
-							continue;
-						}
-						if (Math.max(item.startMs, item.endMs) + LIVE_LOOKBACK_MS < atMs) {
-							continue;
-						}
-						if (prepared.size >= deps.lane.config.observationSlots) break;
-						const assignment = marketMakerAssignment(
-							deps.lane,
-							row.conditionId,
-							item.tokens,
-							row.requiresLivePeriod,
-						);
-						const facts = deps.createFeed(assignment);
-						const candidate = {
-							assignment,
-							facts,
-							unsubscribe: () => {},
-							eventId: item.eventId,
-							eventSlug: item.eventSlug,
-							sport: row.sportTag ?? "unknown",
-							requiresLivePeriod: row.requiresLivePeriod,
-							startMs: item.startMs,
-							endMs: item.endMs,
-							ready: true,
-							armedAtMs: item.armedAtMs,
-							lastReadMs: null as number | null,
-							lastSequence: null as number | null,
-						};
-						prepared.set(row.conditionId, candidate);
-						const unsubGame = facts.subscribeGame?.(() =>
-							observe(row.conditionId),
-						);
-						const unsubFacts = facts.subscribe(() => {
-							if (!unsubGame) {
-								observe(row.conditionId);
-								return;
-							}
-							const t = now();
-							const failure = factsReadinessFailure(assignment, facts, t);
+						for (const item of preparedRows) {
+							if (!live()) break;
+							const { row } = item;
 							if (
-								failure !== null &&
-								!isTransientBookGraceActive(candidate, failure, t)
+								spent.has(row.conditionId) ||
+								finished.has(row.conditionId) ||
+								sessions.has(row.conditionId) ||
+								pendingWarmActive.has(row.conditionId) ||
+								prepared.has(row.conditionId)
 							) {
-								loseReadiness(row.conditionId, candidate, t, failure);
+								continue;
 							}
-						});
-						candidate.unsubscribe = () => {
-							unsubGame?.();
-							unsubFacts();
-						};
-						refreshTasks.push(
-							facts.refresh().then(() => {
-								if (live() && prepared.has(row.conditionId)) {
+							if (
+								Math.max(item.startMs, item.endMs) + LIVE_LOOKBACK_MS <
+								atMs
+							) {
+								continue;
+							}
+							if (
+								prepared.size + pendingWarmActive.size >=
+								deps.lane.config.observationSlots
+							) {
+								break;
+							}
+							const assignment = marketMakerAssignment(
+								deps.lane,
+								row.conditionId,
+								item.tokens,
+								row.requiresLivePeriod,
+							);
+							const facts = deps.createFeed(assignment);
+							const candidate = {
+								assignment,
+								facts,
+								unsubscribe: () => {},
+								eventId: item.eventId,
+								eventSlug: item.eventSlug,
+								sport: row.sportTag ?? "unknown",
+								requiresLivePeriod: row.requiresLivePeriod,
+								startMs: item.startMs,
+								endMs: item.endMs,
+								ready: true,
+								armedAtMs: item.armedAtMs,
+								lastReadMs: null as number | null,
+								lastSequence: null as number | null,
+							};
+							prepared.set(row.conditionId, candidate);
+							const unsubGame = facts.subscribeGame?.(() =>
+								observe(row.conditionId),
+							);
+							const unsubFacts = facts.subscribe(() => {
+								if (!unsubGame) {
 									observe(row.conditionId);
+									return;
 								}
-							}),
-						);
-					}
-					if (refreshTasks.length > 0) {
-						await Promise.allSettled(refreshTasks);
+								const t = now();
+								const failure = factsReadinessFailure(assignment, facts, t);
+								if (
+									failure !== null &&
+									!isTransientBookGraceActive(candidate, failure, t)
+								) {
+									loseReadiness(row.conditionId, candidate, t, failure);
+								}
+							});
+							candidate.unsubscribe = () => {
+								unsubGame?.();
+								unsubFacts();
+							};
+							refreshTasks.push(
+								facts.refresh().then(() => {
+									if (live() && prepared.has(row.conditionId)) {
+										observe(row.conditionId);
+									}
+								}),
+							);
+						}
+						if (refreshTasks.length > 0) {
+							await Promise.allSettled(refreshTasks);
+						}
 					}
 				}
-				hydratedOnce = true;
+				if (!hydrationFailed) {
+					hydratedOnce = true;
+				}
 			} finally {
 				if (!hydratedOnce) hydrating = null;
 			}
@@ -3108,21 +3161,27 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					}
 					const currentFacts = facts.current();
 					const game = currentFacts?.game;
+					const gammaMarket = facts.gameObservation?.()?.market ?? null;
+					const gammaClosed = gammaMarket?.closed === true;
+					const gammaNotAccepting = gammaMarket?.acceptingOrders === false;
 					const notAccepting =
-						currentFacts?.tokens.some(
+						gammaNotAccepting ||
+						(currentFacts?.tokens.some(
 							(t) => t.metadata?.acceptingOrders === false,
-						) ?? false;
+						) ??
+							false);
 					if (
 						!currentFacts ||
 						currentFacts.conditionId !== row.conditionId ||
 						!game ||
 						game.ended === true ||
+						gammaClosed ||
 						notAccepting
 					) {
 						facts.stop();
 						await cancelWarmActiveOrphan(
 							row,
-							game?.ended === true ? "finished" : "spent",
+							game?.ended === true || gammaClosed ? "finished" : "spent",
 						);
 						continue;
 					}
@@ -3203,6 +3262,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						emitSlateSnapshot(now());
 					} catch {
 						facts.stop();
+						await cancelWarmActiveOrphan(row, "spent");
 					}
 				}
 			}
@@ -3355,18 +3415,59 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		async setExecution(
 			enabled: boolean,
 			mode: MarketMakerStopMode = "cancel_orders",
+			nextControlRevision?: number,
 		) {
 			if (stopped) return;
 			hasSeenExecutionSet = true;
+			const revisionChanged =
+				nextControlRevision !== undefined &&
+				nextControlRevision !== activeControlRevision;
+			if (nextControlRevision !== undefined) {
+				activeControlRevision = nextControlRevision;
+			}
+			if (revisionChanged) {
+				pendingWarmActive.clear();
+			}
 			executionEnabled = enabled;
 			if (enabled) {
 				if (!hydratedOnce) await ensureHydrated();
+				if (revisionChanged) {
+					if (canPersistState()) {
+						for (const [conditionId, candidate] of prepared) {
+							if (!candidate.ready || candidate.armedAtMs === null) continue;
+							persistCondition({
+								conditionId,
+								phase: "prepared",
+								eventId: candidate.eventId,
+								eventSlug: candidate.eventSlug,
+								sportTag: candidate.sport,
+								requiresLivePeriod: candidate.requiresLivePeriod,
+								startMs: candidate.startMs,
+								endMs: candidate.endMs,
+								tokens: candidate.assignment.tokens,
+								armedAtMs: candidate.armedAtMs,
+								enteredAtMs: null,
+								spentUntilMs: null,
+								rankStrikes: 0,
+								overChecks: 0,
+								lastFillAtByToken: null,
+								expiresAt: new Date(
+									Math.max(candidate.startMs, candidate.endMs) +
+										LIVE_LOOKBACK_MS,
+								),
+							});
+						}
+					}
+					if (halt !== null) {
+						persistHalt(halt);
+					}
+				}
 				await promotePendingWarm();
 				return;
 			}
 			for (const [condId] of pendingReadyEntries) {
 				pendingReadyEntries.delete(condId);
-				discard(condId);
+				discard(condId, { preservePersisted: mode === "handover" });
 			}
 			warmPromotionSettled = false;
 			const running = [...sessions.values()];
@@ -3387,7 +3488,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					for (const [, row] of [...pendingWarmActive.entries()]) {
 						await cancelWarmActiveOrphan(row, "spent");
 					}
-					if (canPersistState && deps.stateStore) {
+					if (canPersistState() && deps.stateStore) {
 						trackPersist(
 							deps.stateStore.clearActiveForAccount(controlKey).catch(() => {}),
 						);
@@ -3407,7 +3508,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					discard(id, { preservePersisted: mode === "handover" });
 				}
 				if (timer) cancel(timer);
-				if (mode === "cancel_orders" && canPersistState && deps.stateStore) {
+				if (mode === "cancel_orders" && canPersistState() && deps.stateStore) {
 					trackPersist(
 						deps.stateStore.clearActiveForAccount(controlKey).catch(() => {}),
 					);

@@ -3469,6 +3469,65 @@ describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
 			await stopPromise;
 			await vi.advanceTimersByTimeAsync(50);
 			expect(raceCalls).toEqual(["stop:handover"]);
+
+			// Verify live controlRevision propagates into reused observer enable/disable across desiredEnabled toggles.
+			const toggleRow = {
+				...controlRow,
+				billingAccountId: "acct-rev-prop",
+				revision: 1,
+				desiredEnabled: false,
+				priorObservedRevision: null as number | null,
+				priorStopStatus: null as "ENABLED" | null,
+			};
+			const toggleCalls: string[] = [];
+			const rtRev = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 4,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: vi.fn(async () => [{ ...toggleRow }]),
+					setObservation: vi.fn(async () => {}),
+				},
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () => ({}) as never,
+			});
+			rtRev.setObserver(async (c) => {
+				toggleCalls.push(`boot:${c.revision}`);
+				return {
+					enable: async (rev) => {
+						toggleCalls.push(`enable:${rev ?? "none"}`);
+					},
+					disable: async (m, rev) => {
+						toggleCalls.push(
+							`disable:${m ?? "cancel_orders"}:${rev ?? "none"}`,
+						);
+					},
+					stop: async (m) => {
+						toggleCalls.push(`stop:${m ?? "cancel_orders"}`);
+					},
+				};
+			});
+			await vi.advanceTimersByTimeAsync(20);
+			toggleRow.desiredEnabled = true;
+			toggleRow.revision = 2;
+			await vi.advanceTimersByTimeAsync(1_100);
+			toggleRow.desiredEnabled = false;
+			toggleRow.revision = 3;
+			await vi.advanceTimersByTimeAsync(1_100);
+			toggleRow.desiredEnabled = true;
+			toggleRow.revision = 4;
+			await vi.advanceTimersByTimeAsync(1_100);
+			await rtRev.stop();
+			expect(toggleCalls).toEqual([
+				"boot:1",
+				"enable:2",
+				"disable:cancel_orders:3",
+				"enable:4",
+				"disable:cancel_orders:none",
+				"stop:cancel_orders",
+			]);
 		} finally {
 			vi.useRealTimers();
 		}

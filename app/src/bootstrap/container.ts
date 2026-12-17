@@ -3431,8 +3431,10 @@ function createContainer(): Container {
 							return;
 						}
 						return {
-							enable: () => laneHandle.setExecution(true),
-							disable: (mode) => laneHandle.setExecution(false, mode),
+							enable: (nextRevision?: number) =>
+								laneHandle.setExecution(true, "cancel_orders", nextRevision),
+							disable: (mode, nextRevision?: number) =>
+								laneHandle.setExecution(false, mode, nextRevision),
 							stop: stopLane,
 						};
 					} catch (err: unknown) {

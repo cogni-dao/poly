@@ -6919,7 +6919,12 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 			},
 		});
 		const raceLane = startMarketMakerLane({
-			lane: { ...LANE, lane: "candidate-a:r11", maxMarkets: 1 },
+			lane: {
+				...LANE,
+				lane: "candidate-a:r11",
+				maxMarkets: 1,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 2 },
+			},
 			now: () => raceTickClock,
 			stateStore,
 			controlStore: { getObservation: async () => null },
@@ -7102,5 +7107,464 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 		await postSelfStopLane.setExecution(true);
 		expect(postSelfStopStarted).toEqual([]);
 		await postSelfStopLane.stop("handover");
+
+		// 1. Live controlRevision update on setExecution(true, mode, 2):
+		// booting disabled at r1, arming a prepared candidate, enabling at r2 must re-stamp prepared -> r2,
+		// persist active -> r2, and persist sticky halt -> r2.
+		const revNow = 1_700_300_000_000;
+		let revPeriod: string | null = null;
+		let revGameCb: (() => void) | undefined;
+		const revHalts: Array<{ reason: string | null; revision: number }> = [];
+		const COND_REV_UPGRADE =
+			"0x77772abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186721";
+		const revMarket = (period: string | null): MarketMakerGameMarket => ({
+			conditionId: COND_REV_UPGRADE,
+			eventId: "evt-rev",
+			eventSlug: "nba-rev-2026-12-16",
+			marketSlug: "nba-rev-ml",
+			sportTag: "nba",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			tokens: TOKENS,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			liquidityUsd: 50_000,
+			bestBid: 0.48,
+			bestAsk: 0.5,
+			volumeUsd: 20_000,
+			endDate: new Date(revNow + 3_600_000).toISOString(),
+			state: {
+				teams: [],
+				period,
+				ended: false,
+				score: null,
+				startedAt: new Date(revNow + 10_000).toISOString(),
+				finishedAt: null,
+				sport: "nba",
+			},
+		});
+		let triggerBudgetHalt = false;
+		let revClock = revNow;
+		let revTick: (() => void) | undefined;
+		const revLane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:rev",
+				maxMarkets: 1,
+				risk: {
+					canaryStartMs: revNow - 86_400_000,
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 200,
+				},
+			},
+			now: () => revClock,
+			stateStore,
+			controlStore: {
+				getObservation: async () => null,
+				setHaltState: async (_k, h) => {
+					revHalts.push({ reason: h.reason, revision: h.revision });
+				},
+			},
+			controlRevision: 1,
+			configHash: "cfg-rev",
+			plannerDigest: "dig-rev",
+			initialDesiredEnabled: false,
+			readRisk: async () => ({
+				nightStartMs: marketMakerNightStartMs(revClock),
+				nightLossUsd: 0,
+				totalLossUsd: triggerBudgetHalt ? 150 : 0,
+				openCostUsd: 0,
+				openMarkets: 0,
+				unsettledFills: 0,
+			}),
+			listUniverse: async () => ({
+				markets: [withNormalizedLifecycle(revMarket(revPeriod), revClock)],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: () => ({
+				current: () => ({
+					conditionId: COND_REV_UPGRADE,
+					tokens: TOKENS.map((token) => ({
+						...token,
+						book: {
+							...required(top(token.tokenId, 0.48, 0.5).book),
+							observedAtMs: revClock,
+						},
+						metadata: { ...RULES, observedAtMs: revClock },
+					})),
+					game: withNormalizedLifecycle(revMarket(revPeriod), revClock).state,
+				}),
+				gameObservation: () => ({
+					observedAtMs: revClock,
+					market: withNormalizedLifecycle(revMarket(revPeriod), revClock),
+				}),
+				subscribe: () => () => {},
+				subscribeGame: (cb) => {
+					revGameCb = cb;
+					return () => {
+						revGameCb = undefined;
+					};
+				},
+				refresh: async () => {},
+				stop: () => {},
+			}),
+			startJob: () => ({ state: () => "resting", stop: async () => {} }),
+			captureExecution: () => () => true,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((fn: () => void) => {
+				revTick = fn;
+				return 1 as unknown as ReturnType<typeof setTimeout>;
+			}) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("prepared");
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(1);
+
+		await revLane.setExecution(true, "cancel_orders", 2);
+		await new Promise((r) => setTimeout(r, 10));
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("prepared");
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(2);
+
+		revClock = revNow + 15_000;
+		revPeriod = "1Q";
+		revGameCb?.();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("active");
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(2);
+
+		triggerBudgetHalt = true;
+		revTick?.();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(revHalts).toEqual([{ reason: "loss_budget_spent", revision: 2 }]);
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("spent");
+		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(2);
+		await revLane.stop("handover");
+
+		// 2. promotePendingWarm() must reject warm-active row when fresh Gamma market reports
+		// closed=true or acceptingOrders=false even if CLOB metadata is null, AND
+		// 3. setExecution(false, "handover") must preserve pendingReadyEntries in Postgres (not disarm),
+		// AND 4. transient loadState failure retries ensureHydrated instead of locking hydratedOnce=true.
+		const COND_GAMMA_CLOSED =
+			"0x88882abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186722";
+		const COND_GAMMA_NO_ACCEPT =
+			"0x99992abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186723";
+		const COND_HANDOVER_STAGE =
+			"0x66662abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186724";
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_GAMMA_CLOSED,
+			controlRevision: 12,
+			configHash: "cfg-gamma",
+			plannerDigest: "dig-gamma",
+			phase: "active",
+			eventId: "evt-gc",
+			eventSlug: "nba-gc-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: revNow - 120_000,
+			endMs: revNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: revNow - 300_000,
+			enteredAtMs: revNow - 120_000,
+			spentUntilMs: revNow + 10_000_000,
+			expiresAt: new Date(revNow + 10_000_000),
+		});
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_GAMMA_NO_ACCEPT,
+			controlRevision: 12,
+			configHash: "cfg-gamma",
+			plannerDigest: "dig-gamma",
+			phase: "active",
+			eventId: "evt-gna",
+			eventSlug: "nba-gna-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: revNow - 120_000,
+			endMs: revNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: revNow - 300_000,
+			enteredAtMs: revNow - 120_000,
+			spentUntilMs: revNow + 10_000_000,
+			expiresAt: new Date(revNow + 10_000_000),
+		});
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_HANDOVER_STAGE,
+			controlRevision: 12,
+			configHash: "cfg-gamma",
+			plannerDigest: "dig-gamma",
+			phase: "prepared",
+			eventId: "evt-ho",
+			eventSlug: "nba-ho-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: revNow + 10_000,
+			endMs: revNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: revNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(revNow + 10_000_000),
+		});
+		let loadFailOnce = true;
+		const gammaOrphans: string[] = [];
+		const gammaStarted: string[] = [];
+		const hoPeriod: string | null = null;
+		const gammaClock = revNow;
+		const gammaLane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:r12",
+				maxMarkets: 3,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 4 },
+			},
+			now: () => gammaClock,
+			stateStore: {
+				...stateStore,
+				loadState: async (k) => {
+					if (loadFailOnce) {
+						loadFailOnce = false;
+						throw new Error("transient_read_timeout");
+					}
+					return stateStore.loadState(k);
+				},
+			},
+			controlStore: { getObservation: async () => null },
+			controlRevision: 12,
+			configHash: "cfg-gamma",
+			plannerDigest: "dig-gamma",
+			initialDesiredEnabled: true,
+			listUniverse: async () => ({
+				markets: [],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => {
+				if (a.conditionId === COND_HANDOVER_STAGE) {
+					const m: MarketMakerGameMarket = {
+						...revMarket(hoPeriod),
+						conditionId: COND_HANDOVER_STAGE,
+						eventId: "evt-ho",
+						eventSlug: "nba-ho-2026-12-16",
+					};
+					return {
+						current: () => ({
+							conditionId: COND_HANDOVER_STAGE,
+							tokens: TOKENS.map((t) => ({
+								...t,
+								book: {
+									...required(top(t.tokenId, 0.48, 0.5).book),
+									observedAtMs: gammaClock,
+								},
+								metadata: { ...RULES, observedAtMs: gammaClock },
+							})),
+							game: withNormalizedLifecycle(m, gammaClock).state,
+						}),
+						gameObservation: () => ({
+							observedAtMs: gammaClock,
+							market: withNormalizedLifecycle(m, gammaClock),
+						}),
+						subscribe: () => () => {},
+						refresh: async () => {},
+						stop: () => {},
+					};
+				}
+				const isClosed = a.conditionId === COND_GAMMA_CLOSED;
+				const gammaObj: MarketMakerGameMarket = {
+					...revMarket("1Q"),
+					conditionId: a.conditionId,
+					closed: isClosed,
+					acceptingOrders: isClosed,
+				};
+				return {
+					current: () => ({
+						conditionId: a.conditionId,
+						tokens: TOKENS.map((t) => ({
+							...t,
+							book: {
+								...required(top(t.tokenId, 0.48, 0.5).book),
+								observedAtMs: gammaClock,
+							},
+							// Simulate missing/stale CLOB metadata while Gamma reports closed/acceptingOrders=false
+							metadata: null,
+						})),
+						game: gammaObj.state,
+					}),
+					gameObservation: () => ({
+						observedAtMs: gammaClock,
+						market: gammaObj,
+					}),
+					subscribe: () => () => {},
+					refresh: async () => {},
+					stop: () => {},
+				};
+			},
+			startJob: (a) => {
+				gammaStarted.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			cancelMarketOrders: async (cid) => {
+				gammaOrphans.push(cid);
+			},
+			captureExecution: () => () => true,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((_fn: () => void) =>
+				0 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		// Constructor's tick() hit loadFailOnce and left hydratedOnce=false so setExecution(true) retries!
+		await new Promise((r) => setTimeout(r, 10));
+		await gammaLane.setExecution(true);
+		expect(gammaStarted).not.toContain(COND_GAMMA_CLOSED);
+		expect(gammaStarted).not.toContain(COND_GAMMA_NO_ACCEPT);
+		expect(gammaOrphans).toEqual([COND_GAMMA_CLOSED, COND_GAMMA_NO_ACCEPT]);
+		expect(runtimeRows.get(COND_GAMMA_CLOSED)?.phase).toBe("finished");
+		expect(runtimeRows.get(COND_GAMMA_NO_ACCEPT)?.phase).toBe("spent");
+
+		await gammaLane.stop("handover");
+
+		// Verify setExecution(false, "handover") preserves staged pendingReadyEntries in Postgres (does not disarm).
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_HANDOVER_STAGE,
+			controlRevision: 12,
+			configHash: "cfg-gamma",
+			plannerDigest: "dig-gamma",
+			phase: "prepared",
+			eventId: "evt-ho",
+			eventSlug: "nba-ho-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: revNow + 10_000,
+			endMs: revNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: revNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(revNow + 10_000_000),
+		});
+		const hoStarted: string[] = [];
+		let hoStageGameCb: (() => void) | undefined;
+		let hoStagePeriod: string | null = null;
+		let hoClock = revNow;
+		const makeHoMarket = (): MarketMakerGameMarket => ({
+			...revMarket(hoStagePeriod),
+			conditionId: COND_HANDOVER_STAGE,
+			eventId: "evt-ho",
+			eventSlug: "nba-ho-2026-12-16",
+		});
+		const hoLane = startMarketMakerLane({
+			lane: { ...LANE, lane: "candidate-a:ho", maxMarkets: 3 },
+			now: () => hoClock,
+			stateStore,
+			controlStore: { getObservation: async () => null },
+			controlRevision: 12,
+			configHash: "cfg-gamma",
+			plannerDigest: "dig-gamma",
+			initialDesiredEnabled: true,
+			listUniverse: async () => ({
+				markets: [withNormalizedLifecycle(makeHoMarket(), hoClock)],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: () => {
+				const m = makeHoMarket();
+				return {
+					current: () => ({
+						conditionId: COND_HANDOVER_STAGE,
+						tokens: TOKENS.map((t) => ({
+							...t,
+							book: {
+								...required(top(t.tokenId, 0.48, 0.5).book),
+								observedAtMs: hoClock,
+							},
+							metadata: { ...RULES, observedAtMs: hoClock },
+						})),
+						game: withNormalizedLifecycle(m, hoClock).state,
+					}),
+					gameObservation: () => ({
+						observedAtMs: hoClock,
+						market: withNormalizedLifecycle(m, hoClock),
+					}),
+					subscribe: () => () => {},
+					subscribeGame: (cb) => {
+						hoStageGameCb = cb;
+						return () => {
+							hoStageGameCb = undefined;
+						};
+					},
+					refresh: async () => {},
+					stop: () => {},
+				};
+			},
+			startJob: (a) => {
+				hoStarted.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((_fn: () => void) =>
+				0 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		hoClock = revNow + 15_000;
+		hoStagePeriod = "1Q";
+		hoStageGameCb?.();
+		expect(hoStarted).toEqual([]);
+		await hoLane.setExecution(false, "handover");
+		expect(runtimeRows.get(COND_HANDOVER_STAGE)?.phase).toBe("prepared");
+		await hoLane.stop("handover");
+		expect(runtimeRows.get(COND_HANDOVER_STAGE)?.phase).toBe("prepared");
 	});
 });

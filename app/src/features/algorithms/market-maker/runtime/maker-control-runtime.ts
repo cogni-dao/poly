@@ -80,8 +80,8 @@ type Executor = {
 };
 
 export type MakerObserverHandle = {
-	enable(): Promise<void>;
-	disable(mode?: QuoteSessionStopMode): Promise<void>;
+	enable(revision?: number): Promise<void>;
+	disable(mode?: QuoteSessionStopMode, revision?: number): Promise<void>;
 	stop(mode?: QuoteSessionStopMode): Promise<void>;
 };
 
@@ -291,7 +291,10 @@ export function startMakerControlRuntime(deps: {
 	const fence = createMakerControlFence();
 	const stops = new Map<
 		string,
-		{ revision: number; stop: (mode?: QuoteSessionStopMode) => Promise<void> }
+		{
+			revision: number;
+			stop: (mode?: QuoteSessionStopMode, revision?: number) => Promise<void>;
+		}
 	>();
 	const observers = new Map<
 		string,
@@ -712,7 +715,7 @@ export function startMakerControlRuntime(deps: {
 				stops.delete(account);
 				busy.add(account);
 				void running
-					.stop(closed ? stopMode : "cancel_orders")
+					.stop(closed ? stopMode : "cancel_orders", row?.revision)
 					.catch(() => {
 						deps.emit(
 							{
@@ -849,10 +852,10 @@ export function startMakerControlRuntime(deps: {
 				const startExecution = observeBoot
 					? existingObserver
 						? existingObserver.handle
-								.enable()
+								.enable(row.revision)
 								.then(
-									() => (mode?: QuoteSessionStopMode) =>
-										existingObserver.handle.disable(mode),
+									() => (mode?: QuoteSessionStopMode, nextRevision?: number) =>
+										existingObserver.handle.disable(mode, nextRevision),
 								)
 						: Promise.resolve(undefined)
 					: boot
@@ -880,7 +883,10 @@ export function startMakerControlRuntime(deps: {
 							!fence.allows(account, row.revision) ||
 							controlsByAccount.get(account)?.revision !== row.revision
 						) {
-							await handle(closed ? stopMode : "cancel_orders");
+							await handle(
+								closed ? stopMode : "cancel_orders",
+								controlsByAccount.get(account)?.revision,
+							);
 						} else {
 							stops.set(account, { revision: row.revision, stop: handle });
 							acknowledgeEnabled(row);
