@@ -337,6 +337,20 @@ async function stop(dir, ctx, forceFence = false) {
 	await command(dir, ctx, "disable", row.revision);
 }
 async function main() {
+	if (process.argv[2] === "--help" || process.argv[2] === "-h") {
+		console.log(`Preview paper experiments: https://poly.cognidao.org/knowledge/preview-paper-experiments
+Copy scripts/quant/paper-example.json into a private mode-0700 directory and replace the example values. Use a reviewed preview build with containment. Verify capacity, paper-sidecar readiness, post-only rejection, and exact token identity before start.
+
+node scripts/quant/paper-runner.mjs make-spec <private-root> <draft.json> > <pinned.json>
+node scripts/quant/paper-runner.mjs enroll <private-root> <pinned.json>
+node scripts/quant/paper-runner.mjs start <private-root> <alias>
+node scripts/quant/paper-runner.mjs stop <private-root> <alias>
+node scripts/quant/paper-runner.mjs reconcile <private-root> <alias>
+node scripts/quant/paper-experiments.mjs list-root <private-root>
+
+Keep the owner credential private. Uncertain registration quarantines the alias; never retry it. A run never resumes after interruption. Reconcile owned venue orders and ledger receipts separately: a confirmed control stop does not prove cancellation.`);
+		return;
+	}
 	const [action, rootArg, arg] = process.argv.slice(2),
 		root = resolve(rootArg ?? ".");
 	assert(
