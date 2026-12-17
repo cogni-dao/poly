@@ -103,12 +103,18 @@ export async function algorithmExposureSinceImpl(
 			ELSE ${polyCopyTradeFills.marketId} END) = lower(${conditionId})`;
 	// Keep the signed, fill-only condition read unchanged. Only the maker
 	// risk reader includes pending evidence in the same statement snapshot.
-	const pending = sql<PendingEvidence[] | null>`jsonb_agg(jsonb_build_object(
+	// Split only pending rows by the remaining two primary key columns.
+	// Each such group has one receipt. Bound the evidence bytes and group
+	// count before returning it to the process, including for all-time reads.
+	const maxRiskGroups = 2048;
+	const evidence = sql`jsonb_build_object(
         'marker',${polyCopyTradeFills.attributes}->'fill_accounting_pending',
         'orderId',${polyCopyTradeFills.orderId},'clientOrderId',${polyCopyTradeFills.clientOrderId},
         'mode',${polyCopyTradeFills.mode},'shares',coalesce(${polyCopyTradeFills.shares},0),
         'cost',${cost},'limit',${polyCopyTradeFills.attributes}->>'limit_price'
-    )) filter (where ${pendingFillAccounting})`;
+    )::text`;
+	const pending = sql<PendingEvidence | null>`(max(case when ${pendingFillAccounting}
+		then case when octet_length(${evidence}) <= 4096 then ${evidence} else '{}' end end))::jsonb`;
 	const reserved = sql<string>`COALESCE(SUM(CASE WHEN ${unidentifiedLiveOrder} then ${intendedReservation} else 0 end), 0)`;
 	const query = db
 		.select({
@@ -129,7 +135,16 @@ export async function algorithmExposureSinceImpl(
 				conditionPredicate,
 			),
 		)
-		.groupBy(polyCopyTradeFills.marketId, tokenId)
+		.groupBy(
+			polyCopyTradeFills.marketId,
+			tokenId,
+			...(args.reserveUnidentified
+				? [
+						sql`case when ${pendingFillAccounting} then ${polyCopyTradeFills.targetId} end`,
+						sql`case when ${pendingFillAccounting} then ${polyCopyTradeFills.fillId} end`,
+					]
+				: []),
+		)
 		.having(
 			args.reserveUnidentified
 				? sql`${executedShares} > 0 or ${reserved} > 0 or bool_or(${pendingFillAccounting})`
@@ -141,27 +156,42 @@ export async function algorithmExposureSinceImpl(
 		executedShares: string;
 		executedUsdc: string;
 		reserved?: string;
-		pending?: PendingEvidence[] | null;
-	}> = await (conditionId === undefined
-		? query
-		: query.orderBy(polyCopyTradeFills.marketId, tokenId).limit(17));
-	return rows.map((row) => {
-		const reservedUsd = (row.pending ?? []).reduce(
-			(sum, entry) =>
-				sum +
-				pendingReservation(entry, billingAccountId, row.marketId, row.tokenId),
-			Number(row.reserved ?? 0),
-		);
-		if (!Number.isFinite(reservedUsd) || reservedUsd < 0)
-			throw new Error("maker_pending_accounting_unavailable");
-		return {
-			...(reservedUsd > 0 ? { unidentified_usdc: reservedUsd } : {}),
+		pending?: PendingEvidence | null;
+	}> = await (args.reserveUnidentified
+		? query.limit(maxRiskGroups + 1)
+		: conditionId === undefined
+			? query
+			: query.orderBy(polyCopyTradeFills.marketId, tokenId).limit(17));
+	if (args.reserveUnidentified && rows.length > maxRiskGroups)
+		throw new Error("maker_exposure_group_overflow");
+	const groups = new Map<string, AlgorithmExposureRow>();
+	for (const row of rows) {
+		const key = JSON.stringify([row.marketId, row.tokenId]);
+		const group = groups.get(key) ?? {
 			market_id: row.marketId,
 			token_id: row.tokenId,
-			executed_shares: Number(row.executedShares),
-			executed_usdc: Number(row.executedUsdc),
+			executed_shares: 0,
+			executed_usdc: 0,
 		};
-	});
+		const reservedUsd =
+			(group.unidentified_usdc ?? 0) +
+			Number(row.reserved ?? 0) +
+			(row.pending
+				? pendingReservation(
+						row.pending,
+						billingAccountId,
+						row.marketId,
+						row.tokenId,
+					)
+				: 0);
+		if (!Number.isFinite(reservedUsd) || reservedUsd < 0)
+			throw new Error("maker_pending_accounting_unavailable");
+		if (reservedUsd > 0) group.unidentified_usdc = reservedUsd;
+		group.executed_shares += Number(row.executedShares);
+		group.executed_usdc += Number(row.executedUsdc);
+		groups.set(key, group);
+	}
+	return [...groups.values()];
 }
 
 /** Read at most 17 groups so the authorized caller can refuse overflow. */

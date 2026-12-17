@@ -1066,7 +1066,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let firstBatch: "pending" | "claimed" | "accepted" | "uncertain" = "pending";
 	let state: QuoteSessionState = "synchronizing";
 	let owned: QuoteSessionOrder[] = [];
-	const adoptedClientOrderIds = new Set<string>();
+	// Cancellation ownership starts at the scoped ledger read. Planner
+	// ownership waits for authenticated venue and accounting evidence.
+	const recovering = new Map<string, CancelTarget>();
+	const adoptedOrderIds = new Map<string, string>();
 	let pending: QuoteTrigger | null = null;
 	let draining: Promise<void> | null = null;
 	let needsSync = true;
@@ -1079,6 +1082,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let resyncing: Promise<void> | null = null;
 	let resyncAgain = false;
 	let stopping = false;
+	let handingOver = false;
 	let orderRevision = 0;
 	let evaluationSeq = 0;
 	let decisionSeq = 0;
@@ -1474,6 +1478,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		reason: LedgerCancelReason,
 		context: CancelContext,
 	): Promise<void> {
+		// A delayed read may fail after retirement. Fence the effect at dispatch.
+		if (handingOver) return;
 		const span: CancelSpan = { readMs: null, ledgerMs: null };
 		const startMs = deps.now();
 		let venueEndMs = startMs;
@@ -2989,16 +2995,40 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	}
 
 	/** Open ledger rows of this session's identity, across its tokens. */
-	async function readOpenRows() {
-		const rows = [];
+	async function readOpenRows(claimRecovery = false) {
+		const rows: OpenOrderRow[] = [];
 		for (const tokenId of deps.tokenIds) {
-			rows.push(
-				...(await tenantLedger.findOpenForMarket({
-					target_id: deps.targetId,
-					market_id: deps.marketId,
-					token_id: tokenId,
-				})),
-			);
+			const batch = await tenantLedger.findOpenForMarket({
+				target_id: deps.targetId,
+				market_id: deps.marketId,
+				token_id: tokenId,
+			});
+			for (const row of batch) {
+				if (claimRecovery) {
+					if (
+						row.billing_account_id !== deps.tenant.billing_account_id ||
+						row.target_id !== deps.targetId ||
+						row.market_id !== deps.marketId ||
+						row.token_id !== tokenId ||
+						row.mode !== deps.executionMode ||
+						!row.client_order_id ||
+						row.order_id === ""
+					) {
+						throw new Error("maker_recovery_identity_mismatch");
+					}
+					if (row.order_id)
+						recovering.set(row.client_order_id, {
+							orderId: row.order_id,
+							clientOrderId: row.client_order_id,
+							tokenId,
+							createdAtMs: row.created_at.getTime(),
+							...(row.limit_price != null
+								? { limitPrice: row.limit_price }
+								: {}),
+						});
+				}
+				rows.push(row);
+			}
 		}
 		return rows;
 	}
@@ -3018,7 +3048,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			syncRetryAfterMs = deps.now() + resyncMs;
 			throw error;
 		}
-		const rows = await readOpenRows();
+		const rows = await readOpenRows(deps.adoptRestingOrders);
+		if (handingOver) return;
+		const openIds = new Set(rows.map((row) => row.client_order_id));
+		for (const id of recovering.keys())
+			if (!openIds.has(id)) recovering.delete(id);
 		const unknownLive = deps.adoptRestingOrders
 			? rows.filter((row) => row.mode === "live" && row.order_id === null)
 			: [];
@@ -3042,14 +3076,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let cancelled = 0;
 		let unacked = 0;
 		const adopted: QuoteSessionOrder[] = [];
-		// Claim recovered venue orders before receipt I/O so a failed ledger
-		// write or a concurrent stop can still cancel them.
 		owned = adopted;
 		const adoptedRows: OpenOrderRow[] = [];
 		let settledTerminal = 0;
 
 		const cancelRow = async (row: OpenOrderRow) => {
-			if (!row.order_id) return;
+			if (handingOver || !row.order_id) return;
 			await cancelAndSettle(
 				{
 					orderId: row.order_id,
@@ -3061,10 +3093,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				"quote_session_stopped",
 				outsideEvaluation("sync"),
 			);
+			recovering.delete(row.client_order_id);
 			cancelled += 1;
 		};
 
 		for (const row of rows) {
+			if (handingOver) return;
 			if (row.order_id === null) {
 				await ledger.markError({
 					client_order_id: row.client_order_id,
@@ -3133,6 +3167,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							readStartedAtMs,
 							{ readMs: null, ledgerMs: null },
 						);
+						recovering.delete(row.client_order_id);
 						settledTerminal += 1;
 						continue;
 					}
@@ -3146,6 +3181,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				if (recovery?.confirmedNotResting === false)
 					throw new CancelFailedError(row.order_id);
 				if (recovery?.marker) {
+					recovering.delete(row.client_order_id);
 					settledTerminal += 1;
 					continue;
 				}
@@ -3171,6 +3207,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						attempts: 0,
 					});
 				}
+				recovering.delete(row.client_order_id);
 				settledTerminal += 1;
 				continue;
 			}
@@ -3194,6 +3231,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					);
 				}
 				await applyTerminalReceipt(target, receipt, "quote_session_stopped");
+				recovering.delete(row.client_order_id);
 				settledTerminal += 1;
 				continue;
 			}
@@ -3242,7 +3280,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				shares,
 				placedAtMs: row.created_at.getTime(),
 			});
-			adoptedClientOrderIds.add(row.client_order_id);
+			recovering.delete(row.client_order_id);
+			adoptedOrderIds.set(row.client_order_id, row.order_id);
 			adoptedRows.push(row);
 			if (recovery?.marker) {
 				await recordRestingObservation(
@@ -3267,6 +3306,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				);
 			}
 		}
+		if (stopping) return;
 		owned = adopted;
 		needsSync = false;
 		if (adoptedRows.length > 0) {
@@ -4331,7 +4371,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					if (needsSync) {
 						if (deps.now() < syncRetryAfterMs) break;
 						await synchronize();
-						if (needsSync) break;
+						if (stopping || needsSync) break;
 					}
 					if (!admitted) {
 						// Keep the wake; admission re-stamps it.
@@ -4343,6 +4383,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					if (!admittedBefore && pending !== null) continue;
 					await evaluate(trigger, mergedWakes);
 				} catch (error) {
+					if (handingOver) break;
 					const cancelFailed = error instanceof CancelFailedError;
 					log.error(
 						{
@@ -4422,6 +4463,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function stopSession(
 		mode: QuoteSessionStopMode = "cancel_orders",
 	): Promise<void> {
+		handingOver = mode === "handover";
 		stopping = true;
 		cancelInterval(resyncTimer);
 		pending = null;
@@ -4444,7 +4486,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (mode === "handover") {
 			const preserved = owned.length;
 			owned = [];
-			adoptedClientOrderIds.clear();
+			adoptedOrderIds.clear();
+			recovering.clear();
 			cancelCooldown.clear();
 			setState("stopped", {
 				cancel_failures: 0,
@@ -4453,11 +4496,28 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			});
 			return;
 		}
-		const failed = await cancelAll(
-			"quote_session_stopped",
-			outsideEvaluation("stop"),
+		const stoppingIds = new Set(owned.map((order) => order.orderId));
+		const outstanding = [...recovering.values()].filter(
+			(target) => !stoppingIds.has(target.orderId),
 		);
-		let orphans = 0;
+		const [ownedFailures, recovered] = await Promise.all([
+			cancelAll("quote_session_stopped", outsideEvaluation("stop")),
+			Promise.allSettled(
+				outstanding.map((target) =>
+					cancelAndSettle(
+						target,
+						"quote_session_stopped",
+						outsideEvaluation("stop"),
+					),
+				),
+			),
+		]);
+		const failed =
+			ownedFailures +
+			recovered.filter((result) => result.status === "rejected").length;
+		let orphans = recovered.filter(
+			(result) => result.status === "fulfilled",
+		).length;
 		try {
 			for (const row of await readOpenRows()) {
 				// Only this session's native or adopted rows: an old leader stopping
@@ -4465,7 +4525,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				if (row.order_id === null) continue;
 				const isSessionRow =
 					Boolean(row.fill_id?.startsWith(`${deps.sessionId}:`)) ||
-					adoptedClientOrderIds.has(row.client_order_id);
+					adoptedOrderIds.get(row.client_order_id) === row.order_id ||
+					recovering.get(row.client_order_id)?.orderId === row.order_id;
 				if (!isSessionRow) continue;
 				try {
 					await cancelAndSettle(

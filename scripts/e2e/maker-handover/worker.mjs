@@ -2,26 +2,27 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 // One process per election. Only the private PostgreSQL socket and marker
 // files are shared. Live ledger rows are synthetic and use the same fake venue.
-import { marketMakerTargetId } from "@/shared/util/poly-target-id";
-import { measureMarketMakerRisk } from "@/features/algorithms/market-maker/runtime/lane/risk";
-import { startJobLeaderElector } from "@/bootstrap/jobs/job-leader-elector";
-import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
-import { startMakerControlRuntime } from "@/features/algorithms/market-maker/runtime";
-import { writeFileSync, existsSync } from "node:fs";
-import { readFileSync, readdirSync } from "node:fs";
-import { setTimeout as wait } from "node:timers/promises";
+
 import assert from "node:assert/strict";
-import postgres from "postgres";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
 import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
+import { startJobLeaderElector } from "@/bootstrap/jobs/job-leader-elector";
 import { startMarketMakerQuoteJob } from "@/bootstrap/jobs/market-maker-quote.job";
-import { createMakerWriter } from "@/features/algorithms/market-maker/runtime/maker-writer";
-import { createMakerControlStore } from "@/features/algorithms/market-maker/runtime/maker-control-store";
+import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
 import {
 	createMakerRuntimeStateStore,
+	startMakerControlRuntime,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
-import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
+import { measureMarketMakerRisk } from "@/features/algorithms/market-maker/runtime/lane/risk";
+import { createMakerControlStore } from "@/features/algorithms/market-maker/runtime/maker-control-store";
+import { createMakerWriter } from "@/features/algorithms/market-maker/runtime/maker-writer";
 import { createOrderLedger } from "@/features/trading/order-ledger";
+import { marketMakerTargetId } from "@/shared/util/poly-target-id";
+
 const [stage, host, sha, scenario] = process.argv.slice(2);
 assert(host.startsWith(process.cwd() + "/.context/tmp/maker."));
 const sql = postgres({
@@ -44,7 +45,9 @@ const conditionId = "0x" + "a".repeat(64),
 		{ tokenId: "1002", outcome: "Heat" },
 	];
 const unknownId = "0x" + "f".repeat(64);
-const simulatedMode = scenario === "unknown" ? "live" : "paper";
+const simulatedMode = ["unknown", "pending-off"].includes(scenario)
+	? "live"
+	: "paper";
 const identity = {
 	...key,
 	conditionId,
@@ -58,7 +61,7 @@ const trace = (name, data = {}) =>
 	);
 const signal = (s) => writeFileSync(host + "/" + s, String(process.pid));
 const until = async (check, label, timeout = 33000) => {
-	let t = Date.now();
+	const t = Date.now();
 	while (!(await check())) {
 		if (Date.now() - t > timeout) throw Error("timeout " + stage + " " + label);
 		await wait(15);
@@ -409,10 +412,22 @@ async function main() {
 			},
 			async getOrder(id) {
 				reads.push(id);
-                if (stage === "B" && scenario === "delayed-receipt" && reads.length === 2) {
-                    await pause();
-                    throw new Error("transport failed during handover");
-                }
+				if (stage === "B" && scenario === "pending-off" && !cancels) {
+					throw Object.assign(new Error("delayed accounting"), {
+						name: "FillAccountingPendingError",
+						orderId: id,
+						venueStatus: "partial",
+						matchedShares: 2,
+					});
+				}
+				if (
+					stage === "B" &&
+					scenario === "delayed-receipt" &&
+					reads.length === 2
+				) {
+					await pause();
+					throw new Error("transport failed during handover");
+				}
 				const [row] = await sql`select receipt from sim_orders where id=${id}`;
 				assert(row);
 				return { found: row.receipt };
@@ -420,7 +435,8 @@ async function main() {
 			async cancelOrderWithOutcome(id) {
 				cancels++;
 				trace("cancel", { id, changed });
-				if (!changed && !riskTest) throw Error("unexpected cancel");
+				if (!changed && !riskTest && scenario !== "pending-off")
+					throw Error("unexpected cancel");
 				await sql`update sim_orders set receipt=receipt||'{"status":"canceled"}'::jsonb where id=${id}`;
 				return { status: "canceled", order_id: id };
 			},
@@ -752,6 +768,35 @@ async function main() {
 	}
 	await until(() => seeded, "boot");
 	if (stage !== "A") assert(standby);
+	if (scenario === "pending-off" && stage === "B") {
+		await until(
+			async () =>
+				(
+					await sql`select 1 from poly_copy_trade_fills where attributes ? 'fill_accounting_pending'`
+				).length > 0,
+			"pending receipt",
+		);
+		signal("B.ready");
+		await until(() => seen("A.checked"), "writer fenced");
+		assert.equal(cancels, 0);
+		await lane.setExecution(false, "cancel_orders", 2);
+		const remaining =
+			await sql`select id from sim_orders where receipt->>'status' != 'canceled'`;
+		const pending =
+			await sql`select 1 from poly_copy_trade_fills where attributes ? 'fill_accounting_pending'`;
+		trace("pending_off", {
+			cancels,
+			places,
+			remaining: remaining.length,
+			pending: pending.length,
+		});
+		assert.equal(remaining.length, 0);
+		assert.equal(pending.length, 1);
+		assert.equal(cancels, 2);
+		assert.equal(places, 0);
+		await elector.stop();
+		return;
+	}
 	if (delayed && stage === "B") {
 		await until(() => waiting, "warm read");
 		signal("B.ready");
@@ -929,13 +974,20 @@ async function main() {
 			{ limitPrice: null },
 			{ limitPrice: 0.2 },
 			{ tokenId: "1002" },
+			{ padding: "x".repeat(4096) },
 		]) {
 			await mark(bad);
 			await assert.rejects(risk(), /pending_accounting/);
 		}
 		await sql`update poly_copy_trade_fills set attributes=attributes-'fill_accounting_pending' where order_id=${order.order_id}`;
 		assert.equal((await risk()).openCostUsd, 0.44);
-		trace("accounting_resolved", { malformedRejected: 6 });
+		trace("accounting_resolved", { malformedRejected: 7 });
+		await mark({});
+		await sql`insert into poly_copy_trade_fills select (jsonb_populate_record(null::poly_copy_trade_fills,
+			to_jsonb(f)||jsonb_build_object('fill_id','overflow-'||n,'client_order_id','overflow-'||n,'status','canceled'))).*
+			from poly_copy_trade_fills f cross join generate_series(1,2048) n where f.order_id=${order.order_id}`;
+		await assert.rejects(risk(), /maker_exposure_group_overflow/);
+		trace("pending_overflow", { groups: 2049 });
 		await elector.stop();
 		return;
 	}
