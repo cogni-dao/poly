@@ -6,9 +6,9 @@ import { CORE_TEST_ENV } from "../../../_fixtures/env/base-env";
 async function main() {
 	if (process.argv[2] === "app") {
 		Object.assign(process.env, { ...CORE_TEST_ENV, ...process.env });
-		const { POST } = await import(
-			"../../../../src/app/api/v1/poly/runtime/snapshot/route"
-		);
+		const {
+			POST,
+		} = require("../../../../src/app/api/v1/poly/runtime/snapshot/route.ts");
 		process.on("message", async (message) => {
 			if (
 				!message ||
@@ -68,9 +68,9 @@ async function main() {
 	} else {
 		if (process.env.DATABASE_URL || process.env.DATABASE_SERVICE_URL)
 			throw new Error("worker_received_database_secret");
-		const { startPassiveServer } = await import(
-			"../../../../../sidecars/trader/src/passive-server"
-		);
+		const {
+			startPassiveServer,
+		} = require("../../../../../sidecars/trader/src/passive-server.ts");
 		const config = JSON.parse(process.env.PASSIVE_TEST_CONFIG ?? "{}");
 		const h = await startPassiveServer(config, { host: "127.0.0.1" });
 		process.send?.({
@@ -84,6 +84,29 @@ async function main() {
 	}
 }
 void main().catch((error) => {
-	console.error(error);
+	const record = {
+		type: "fixture_error",
+		errorClass:
+			error instanceof Error &&
+			[
+				"Error",
+				"SyntaxError",
+				"TypeError",
+				"ReferenceError",
+				"RangeError",
+			].includes(error.name)
+				? error.name
+				: "Error",
+		code:
+			error &&
+			typeof error === "object" &&
+			"code" in error &&
+			/^ERR_[A-Z_]{1,60}$/.test(String(error.code))
+				? String(error.code)
+				: "FIXTURE_STARTUP_FAILED",
+		firstLine: "isolated_child_startup_failed",
+	};
+	process.send?.(record);
+	console.error(JSON.stringify(record));
 	process.exit(1);
 });

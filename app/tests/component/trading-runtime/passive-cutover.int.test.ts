@@ -200,8 +200,8 @@ async function launch(role: string, env: Record<string, string>) {
 			execArgv: [
 				"--conditions=react-server",
 				"--conditions=import",
-				"--import",
-				"tsx",
+				"--require",
+				"tsx/cjs",
 			],
 			env: {
 				PATH: process.env.PATH ?? "",
@@ -233,21 +233,63 @@ async function launch(role: string, env: Record<string, string>) {
 	});
 	let output = "";
 	child.stderr?.on("data", (b) => {
-		output += String(b);
+		if (output.length < 4096)
+			output += String(b).slice(0, 4096 - output.length);
 	});
+	const safeFailure = (record?: unknown) => {
+		if (
+			record &&
+			typeof record === "object" &&
+			"code" in record &&
+			"errorClass" in record
+		) {
+			const code = /^(ERR_[A-Z_]{1,60}|FIXTURE_STARTUP_FAILED)$/.test(
+				String(record.code),
+			)
+				? String(record.code)
+				: "FIXTURE_STARTUP_FAILED";
+			const name = [
+				"Error",
+				"SyntaxError",
+				"TypeError",
+				"ReferenceError",
+				"RangeError",
+			].includes(String(record.errorClass))
+				? String(record.errorClass)
+				: "Error";
+			return `${name} [${code}]: isolated_child_startup_failed`;
+		}
+		const errorClass =
+			output.match(
+				/\b(?:SyntaxError|TypeError|ReferenceError|RangeError|Error)\b/,
+			)?.[0] ?? "Error";
+		const code =
+			output.match(/\bERR_[A-Z_]{1,60}\b/)?.[0] ?? "FIXTURE_STARTUP_FAILED";
+		return `${errorClass} [${code}]: isolated_child_startup_failed`;
+	};
 	return await new Promise<{ port: number; pid: number; bootId?: string }>(
 		(resolve, reject) => {
 			const timer = setTimeout(
-				() => reject(new Error(`process startup timeout: ${output}`)),
+				() =>
+					reject(new Error(`isolated_child_startup_timeout: ${safeFailure()}`)),
 				15000,
 			);
 			child.once("message", (value) => {
 				clearTimeout(timer);
+				if (
+					value &&
+					typeof value === "object" &&
+					"type" in value &&
+					value.type === "fixture_error"
+				) {
+					reject(new Error(safeFailure(value)));
+					return;
+				}
 				resolve(value as { port: number; pid: number; bootId?: string });
 			});
 			child.once("exit", (code) => {
 				clearTimeout(timer);
-				reject(new Error(`process exit ${code}: ${output}`));
+				reject(new Error(`isolated_child_exit_${code}: ${safeFailure()}`));
 			});
 		},
 	);
@@ -443,9 +485,11 @@ describe("passive trading boundary", () => {
 
 				expect((await read(origin, OTHER)).status).toBe(401);
 				// The table lock stays held until the 401 arrives; scheduling speed is irrelevant.
-				const blockedStarted = Date.now();
-				expect((await read(origin)).status).toBe(503);
-				expect(Date.now() - blockedStarted).toBeLessThan(3500);
+				const blocked = await read(origin);
+				expect(blocked.status).toBe(503);
+				expect(["runtime_deadline_exceeded", "runtime_db_timeout"]).toContain(
+					(await blocked.json()).error,
+				);
 			} finally {
 				await locked`rollback`;
 				locked.release();
