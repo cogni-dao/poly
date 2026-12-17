@@ -20,6 +20,8 @@ container startup, a live game, real CLOB reconciliation, or deployment.
 - `clean` runs the same scenario with short election intervals.
 - `partial` injects one cumulative two-share fill and verifies a single ledger
   contribution after each takeover.
+- `terminal-resting` starts with a stored cancellation and newer resting evidence.
+  Both successors must recheck the same venue IDs and adopt them without cancellation.
 - `interrupted` exits during a risk read and requires UNCONFIRMED with no
   observer, dispatch or placement.
 - `unknown` uses synthetic live-mode rows to test missing venue IDs across

@@ -46,9 +46,13 @@ const conditionId = "0x" + "a".repeat(64),
 		{ tokenId: "1002", outcome: "Heat" },
 	];
 const unknownId = "0x" + "f".repeat(64);
-const simulatedMode = ["unknown", "pending-off", "failed-gamma"].includes(
-	scenario,
-)
+const terminalResting = scenario === "terminal-resting";
+const simulatedMode = [
+	"terminal-resting",
+	"unknown",
+	"pending-off",
+	"failed-gamma",
+].includes(scenario)
 	? "live"
 	: "paper";
 const identity = {
@@ -419,7 +423,11 @@ async function main() {
 			},
 			async getOrder(id) {
 				reads.push(id);
-				if (gammaFailure && id === "sim-A-1")
+				if (
+					gammaFailure &&
+					(await sql`select token from sim_orders where id=${id}`)[0]?.token ===
+						"1001"
+				)
 					throw Object.assign(new Error("delayed settlement"), {
 						name: "FillAccountingPendingError",
 						orderId: id,
@@ -840,9 +848,9 @@ async function main() {
 		assert.equal(places, 0);
 		assert.equal(cancels, 2);
 		const [row] =
-			await sql`select attributes->'fill_accounting_pending' as marker from poly_copy_trade_fills where order_id='sim-A-1'`;
+			await sql`select attributes->'fill_accounting_pending' as marker, order_id from poly_copy_trade_fills where attributes->>'token_id'='1001'`;
 		assert.equal(row.marker.matchedShares, 2);
-		assert.equal(row.marker.orderId, "sim-A-1");
+		assert.equal(row.marker.orderId, row.order_id);
 		assert(row.marker.nonRestingObservedAtMs);
 		const groups = await ledger.readMakerAlgorithmExposureSince({
 			billing_account_id: key.billingAccountId,
@@ -990,7 +998,8 @@ async function main() {
 	assert.equal(cancels, 0);
 	assert.equal(places, stage === "A" ? 2 : 0);
 	const rows =
-		await sql`select order_id,client_order_id from poly_copy_trade_fills where status in ('open','partial') order by order_id`;
+		await sql`select order_id,client_order_id from poly_copy_trade_fills where status in ('open','partial')
+    or (${terminalResting} and status='canceled' and attributes->>'token_id'='1001') order by order_id`;
 	assert.equal(rows.length, 2);
 	if (stage !== "A") {
 		assert.deepEqual([...rows], [...prev]);
@@ -1011,7 +1020,7 @@ async function main() {
 		ids: rows.map((r) => r.order_id),
 		rev: obs.observed_revision,
 	});
-	if (scenario === "partial" && stage !== "A") {
+	if ((scenario === "partial" || terminalResting) && stage !== "A") {
 		const [fill] =
 			await sql`select sum(shares) as shares,sum((attributes->>'filled_size_usdc')::numeric) as cost,count(*) filter(where shares>0)::int as contributors from poly_copy_trade_fills`;
 		assert.equal(fill.contributors, 1);
@@ -1258,7 +1267,28 @@ async function main() {
 		if (stage === "B" && scenario === "unknown") {
 			await sql`update poly_copy_trade_fills set status='canceled' where client_order_id='unknown-client'`;
 		}
-		if (stage === "A" && scenario === "partial") {
+		if (stage === "A" && terminalResting) {
+			const [order] =
+				await sql`select order_id,client_order_id,mode from poly_copy_trade_fills where attributes->>'token_id'='1001'`;
+			const at = Date.now();
+			const marker = {
+				billingAccountId: key.billingAccountId,
+				conditionId,
+				tokenId: "1001",
+				orderId: order.order_id,
+				clientOrderId: order.client_order_id,
+				mode: order.mode,
+				matchedShares: 2,
+				limitPrice: 0.45,
+				firstPositiveAtMs: at,
+				latestMatchedIncreaseAtMs: at,
+				nonRestingObservedAtMs: at - 1,
+				restingObservedAtMs: at,
+			};
+			await sql`update poly_copy_trade_fills set status='canceled',shares=2,price=0.45,attributes=attributes||${JSON.stringify({ fill_accounting_pending: marker, filled_size_usdc: 0.9, realized_fill_source: "clob_associated_trades" })}::jsonb where order_id=${order.order_id}`;
+			trace("terminal_resting", { order: order.order_id });
+		}
+		if (stage === "A" && (scenario === "partial" || terminalResting)) {
 			await sql`update sim_orders set receipt=receipt||'{"status":"partial","filled_size_usdc":0.9,"total_shares":2,"fill_price":0.45,"fees_usdc":0}'::jsonb where token='1001'`;
 			trace("inject_partial", { token: "1001", shares: 2, cost: 0.9 });
 		}

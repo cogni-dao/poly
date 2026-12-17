@@ -1242,6 +1242,14 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 					.update(polyCopyTradeFills)
 					.set({ status: storedStatus })
 					.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+			const lookup = () =>
+				h.tenant.findOpenForMarket({
+					algorithm_id: "poly.market-maker.two-sided",
+					target_id: h.target,
+					market_id: h.market,
+					token_id: "101",
+				});
+			expect(await lookup()).toEqual([]);
 			const trades = async () => {
 				if (observation === "receipt")
 					throw new Error("partial receipt must not request zero resolution");
@@ -1293,6 +1301,9 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			} as unknown as OrderReconcilerDeps;
 			for (let retry = 0; retry < 2; retry++) {
 				await runReconcileOnce(deps);
+				expect(await lookup()).toMatchObject([
+					{ order_id: h.orderId, client_order_id: h.clientOrderId },
+				]);
 				expect(await h.read()).toMatchObject({
 					status: storedStatus,
 					shares: "7.00000000",
