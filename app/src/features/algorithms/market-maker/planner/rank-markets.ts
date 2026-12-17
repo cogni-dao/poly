@@ -4,38 +4,43 @@
 /**
  * Module: `@features/algorithms/market-maker/planner/rank-markets`
  * Purpose: The v1 market-ranking selector of `poly.market-maker.two-sided`
- *   (task.1791071109, story.5036): filter non-held candidate admission by
- *   empirical P000 liquidity, volume, spread, league/line quality, endgame
- *   clock, and core-odds gates; score eligible markets and already-held
- *   sessions deterministically; preserve held markets under slot hysteresis.
+ *   (task.1791071109, task.1791071115, story.5036): filter non-held candidate
+ *   admission by uniform microstructure quality gates (liquidity, live volume,
+ *   spread, endgame clock, and core-odds bands); score eligible markets and
+ *   already-held sessions deterministically with microstructure dominant and
+ *   gross matched league priors tightly bounded; preserve held markets under
+ *   slot hysteresis.
  * Scope: Pure. No I/O, no clock, no randomness: the caller passes the
  *   universe snapshot, `nowMs` and the markets the live slate holds.
  * Invariants:
  *   - DETERMINISTIC — identical input yields identical output bytes, in any
  *     input order: inputs are de-duplicated and sorted, scores are rounded,
  *     and ties break by condition id.
- *   - PRIOR_IS_FROZEN — the league prior and v1 admission gates are frozen
- *     constants of this file, so the planner digest (the tree hash of this
- *     directory) covers them; changing any rule changes the digest.
+ *   - PRIOR_IS_FROZEN — the bounded league prior and v1 admission gates are
+ *     frozen constants of this file, so the planner digest (the tree hash of
+ *     this directory) covers them; changing any rule changes the digest.
  *   - HELD_PRESERVATION — already-held markets are never dropped from `ranked`
  *     or `keep`/`release` by v1 admission gates (they exit only via game end
  *     or hysteresis), and excluded non-held markets are dropped before ranking
  *     so they never displace held markets into false hysteresis strikes.
- *   - TWO_TIER_QUALITY_GATE — blocked minor/thin sports and negative-EV pairs
- *     (`nba:totals`, `cfb:spreads`, `nhl:spreads`) are never admitted; Tier-1
- *     proven pairs (`soccer:moneyline`, `soccer:spreads`, `nba:moneyline`,
- *     `nba:spreads`) require `>= $3k` liquidity, all other non-blocked
- *     sport/pair combinations admit in Tier-2 fallback at `>= $5k`
- *     liquidity, and pre-start arming (`admissionStage: "pre_start"`) gates
- *     on resting liquidity/spread/odds without requiring pre-tip traded volume.
+ *   - UNIFORM_MICROSTRUCTURE_GATE — default sport/pair blocklists and
+ *     soccer-tier favoritism are empty (`blockedSports: []`,
+ *     `blockedMarketPairs: []`, `coreAllowedMarketPairs: []`), so every market
+ *     with non-empty `sport` and `marketType` faces one uniform resting
+ *     liquidity floor (`$3k` in `minLiquidityUsd` / `minMajorFallbackLiquidityUsd`)
+ *     plus spread, odds, clock, and live-volume gates; pre-start arming
+ *     (`admissionStage: "pre_start"`) gates on resting liquidity/spread/odds
+ *     without requiring pre-tip traded volume. Config blocklists/tiers remain
+ *     parameterized overrides.
  *   - HYSTERESIS — a held market keeps its slot until it ends (the lane's
  *     final watch) or until it ranks below X + 5 (or leaves the universe) on
  *     3 consecutive re-ranks; a re-rank inside the band resets its count.
  * Side-effects: none
- * Links: task.1791071081, task.1791071109; the prior's source is the PR #460
- *   evidence bundle at cb15730b71a5e08ffe93019dd3fa599b1c3cf917
- *   (docs/research/rn1-90d-2026-12-12, task.1791071077); v1 gates grounded in
- *   P000 prod forensics (`.context/p000-algo-loss-forensics.md`),
+ * Links: task.1791071081, task.1791071109, task.1791071115; the prior's
+ *   source is the PR #460 evidence bundle at
+ *   cb15730b71a5e08ffe93019dd3fa599b1c3cf917 (docs/research/rn1-90d-2026-12-12,
+ *   task.1791071077); v1 gates grounded in P000 prod forensics
+ *   (`.context/p000-algo-loss-forensics.md`),
  *   https://poly.cognidao.org/knowledge/market-making-roadmap,
  *   https://poly.cognidao.org/knowledge/market-maker-entry-policy
  * @public
@@ -78,8 +83,12 @@ export interface MarketRankerConfig {
 	 * not claim an edge.
 	 */
 	readonly leaguePriorCents: Readonly<Record<string, number>>;
-	/** Neutral default prior for non-blocked sports/pairs with no measured prior. */
+	/** Neutral default prior for sports/pairs with no measured prior. */
 	readonly unmeasuredPriorCents: number;
+	/** Multiplier applied to `priorCents` when scoring (`0` disables prior weighting). */
+	readonly priorWeight: number;
+	/** Maximum absolute score contribution of the scaled prior (`> 0`); non-positive/non-finite disables clamping. */
+	readonly maxPriorScoreAbs: number;
 	/** Score per decade of traded volume (USD). */
 	readonly volumePerDecade: number;
 	/** Score per decade of right-sized book liquidity (USD), capped at `liquidityCapUsd`. */
@@ -119,11 +128,11 @@ export interface MarketRankerConfig {
 	readonly hysteresisRanks: number;
 	/** Consecutive strikes that release a held market. */
 	readonly hysteresisStrikes: number;
-	/** Minimum Gamma resting liquidity (USD) for Tier-1 candidate admission. */
+	/** Minimum Gamma resting liquidity (USD) for candidate admission. */
 	readonly minLiquidityUsd: number;
-	/** Minimum Gamma resting liquidity (USD) for Tier-2 non-core fallback admission. */
+	/** Fallback resting liquidity floor (USD) when `coreAllowedMarketPairs` is non-empty (matches `minLiquidityUsd` under uniform gating). */
 	readonly minMajorFallbackLiquidityUsd: number;
-	/** Minimum lifetime traded volume (USD) for candidate admission (null rejected). */
+	/** Minimum lifetime traded volume (USD) for live candidate admission (null rejected; exempt in `pre_start`). */
 	readonly minVolumeUsd: number;
 	/** Maximum top-of-book spread (cents) allowed for candidate admission. */
 	readonly maxAdmissionSpreadCents: number;
@@ -133,19 +142,20 @@ export interface MarketRankerConfig {
 	readonly minMidPrice: number;
 	/** Maximum midpoint price `(bestBid + bestAsk) / 2` allowed for admission. */
 	readonly maxMidPrice: number;
-	/** Empirically thin/losing sports excluded from candidate admission (lowercase). */
+	/** Optional excluded sports from candidate admission (lowercase; empty by default under uniform gating). */
 	readonly blockedSports: readonly string[];
-	/** Empirically negative-EV `sport:marketType` pairs (lowercase) excluded from admission. */
+	/** Optional excluded `sport:marketType` pairs from admission (lowercase; empty by default under uniform gating). */
 	readonly blockedMarketPairs: readonly string[];
-	/** Tier-1 proven `sport:marketType` pairs (lowercase) admitted at `minLiquidityUsd`. */
+	/** Optional Tier-1 priority `sport:marketType` pairs (lowercase; empty by default so all pairs share `minLiquidityUsd`). */
 	readonly coreAllowedMarketPairs: readonly string[];
 }
 
 /**
  * The frozen v1 config; the planner digest covers every byte of it. League
  * priors: PR #460 evidence bundle at cb15730b71a5e08ffe93019dd3fa599b1c3cf917
- * (docs/research/rn1-90d-2026-12-12, task.1791071077); v1 admission gates:
- * P000 prod forensics (task.1791071109).
+ * (docs/research/rn1-90d-2026-12-12, task.1791071077); bounded via
+ * `priorWeight` / `maxPriorScoreAbs` and paired with uniform `$3k`
+ * microstructure admission gates (`task.1791071109`, `task.1791071115`).
  */
 export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	leaguePriorCents: Object.freeze({
@@ -156,6 +166,8 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 		"nba:moneyline": -0.64,
 	}),
 	unmeasuredPriorCents: 0,
+	priorWeight: 0.15,
+	maxPriorScoreAbs: 1,
 	volumePerDecade: 0.2,
 	liquidityPerDecade: 0.25,
 	liquidityCapUsd: 75_000,
@@ -184,37 +196,15 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	hysteresisRanks: 5,
 	hysteresisStrikes: 3,
 	minLiquidityUsd: 3_000,
-	minMajorFallbackLiquidityUsd: 5_000,
+	minMajorFallbackLiquidityUsd: 3_000,
 	minVolumeUsd: 5_000,
 	maxAdmissionSpreadCents: 8,
 	maxElapsedMinutesForAdmission: 75,
 	minMidPrice: 0.2,
 	maxMidPrice: 0.8,
-	blockedSports: Object.freeze([
-		"setkameua",
-		"ahl",
-		"isp",
-		"ukr1",
-		"itf",
-		"atp",
-		"wta",
-		"cs2",
-		"dota2",
-		"lol",
-		"val",
-		"table-tennis",
-	]),
-	blockedMarketPairs: Object.freeze([
-		"nba:totals",
-		"cfb:spreads",
-		"nhl:spreads",
-	]),
-	coreAllowedMarketPairs: Object.freeze([
-		"soccer:moneyline",
-		"soccer:spreads",
-		"nba:moneyline",
-		"nba:spreads",
-	]),
+	blockedSports: Object.freeze([]),
+	blockedMarketPairs: Object.freeze([]),
+	coreAllowedMarketPairs: Object.freeze([]),
 });
 
 /** The hysteresis rule in words, for the rank decision line. */
@@ -330,6 +320,19 @@ function priorCents(
 		config.leaguePriorCents[`${sport}:${marketType}`] ??
 		config.unmeasuredPriorCents
 	);
+}
+
+function priorTerm(prior: number, config: MarketRankerConfig): number {
+	if (!Number.isFinite(prior) || !Number.isFinite(config.priorWeight)) {
+		return 0;
+	}
+	const scaled = prior * config.priorWeight;
+	if (!Number.isFinite(scaled)) return 0;
+	const cap = config.maxPriorScoreAbs;
+	if (!Number.isFinite(cap) || cap <= 0) {
+		return scaled;
+	}
+	return Math.max(-cap, Math.min(cap, scaled));
 }
 
 function spreadCents(input: MarketRankInput): number | null {
@@ -467,7 +470,7 @@ export function scoreMarket(
 				config.minutesHorizon
 			: 0;
 	const rawScore =
-		prior +
+		priorTerm(prior, config) +
 		config.volumePerDecade * decades(safeVol) +
 		liqTerm +
 		spreadTerm +
@@ -620,11 +623,12 @@ function isAdmissibleWithSets(
 }
 
 /**
- * Pure v1 non-held candidate admission gate: rejects blocked minor sports
- * (including multi-hyphen sport prefixes via `eventSlug`), empirically
- * negative-EV `sport:marketType` pairs, thin liquidity (or thin volume when
- * `admissionStage === "live"`), wide spreads (`> 8c` unrounded), late-game
- * elapsed clock (`> 75m`), and extreme tails (`mid < 0.20` or `> 0.80`).
+ * Pure v1 non-held candidate admission gate: enforces non-empty `sport` and
+ * `marketType`, optional config `blockedSports`/`blockedMarketPairs` overrides
+ * (empty by default under uniform gating), uniform `$3k` resting liquidity
+ * (or config tier floor if overridden), `$5k` live volume (exempt in
+ * `pre_start`), spreads `<= 8c` unrounded, elapsed clock `<= 75m`, and core
+ * odds midpoint in `[0.20, 0.80]`.
  */
 export function isMarketAdmissibleForV1(
 	input: MarketRankInput,
