@@ -157,6 +157,8 @@ describe("algorithm control command", () => {
 		const execute = vi
 			.fn()
 			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([
 				{ environment: "candidate-a", revision: 3, desired_enabled: 1 },
 			]);
@@ -180,7 +182,7 @@ describe("algorithm control command", () => {
 			code: "revision_conflict",
 			message: "Refresh the algorithm settings before changing them",
 		});
-		expect(execute).toHaveBeenCalledTimes(2);
+		expect(execute).toHaveBeenCalledTimes(4);
 	});
 	it("replays the original command regardless of jsonb key ordering", async () => {
 		const { createAlgorithmApplyHandler } = await import(
@@ -193,18 +195,22 @@ describe("algorithm control command", () => {
 			expected_revision: 2,
 			idempotency_key: "key",
 		};
-		const execute = vi.fn().mockResolvedValueOnce([
-			{
-				request: {
-					action: "disable",
-					idempotency_key: "key",
-					expected_revision: 2,
-					algorithm_id: input.algorithm_id,
-					billing_account_id: "account",
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([
+				{
+					request: {
+						action: "disable",
+						idempotency_key: "key",
+						expected_revision: 2,
+						algorithm_id: input.algorithm_id,
+						billing_account_id: "account",
+					},
+					result: { revision: 3, status: "accepted" },
 				},
-				result: { revision: 3, status: "accepted" },
-			},
-		]);
+			]);
 		const result = await createAlgorithmApplyHandler("candidate-a")(
 			{ execute } as never,
 			input,
@@ -218,7 +224,7 @@ describe("algorithm control command", () => {
 			status: "ok",
 			data: { revision: 3, status: "accepted" },
 		});
-		expect(execute).toHaveBeenCalledTimes(1);
+		expect(execute).toHaveBeenCalledTimes(3);
 	});
 });
 
@@ -247,18 +253,22 @@ describe("maker configure, enable, disable and idempotency", () => {
 			idempotency_key: "k-cfg",
 			config: VALID_POLICY,
 		};
-		const execute = vi.fn().mockResolvedValueOnce([
-			{
-				request: {
-					...input,
-					config: {
-						...VALID_POLICY,
-						config: { ...VALID_POLICY.config, marketCapUsd: 10 },
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([
+				{
+					request: {
+						...input,
+						config: {
+							...VALID_POLICY,
+							config: { ...VALID_POLICY.config, marketCapUsd: 10 },
+						},
 					},
+					result: { revision: 2, status: "accepted" },
 				},
-				result: { revision: 2, status: "accepted" },
-			},
-		]);
+			]);
 		const res = await createAlgorithmApplyHandler("local")(
 			{ execute } as never,
 			input,
@@ -268,7 +278,7 @@ describe("maker configure, enable, disable and idempotency", () => {
 			status: "conflict",
 			code: "idempotency_conflict",
 		});
-		expect(execute).toHaveBeenCalledTimes(1);
+		expect(execute).toHaveBeenCalledTimes(3);
 	});
 	it("handles expected_revision=0 configure and disable safely on concurrent insert race", async () => {
 		const { createAlgorithmApplyHandler } = await import(
@@ -287,6 +297,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 			.fn()
 			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([{ revision: 1 }])
 			.mockResolvedValueOnce([]);
 		expect(
@@ -298,6 +310,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 
 		const raceExec = vi
 			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([]);
@@ -314,6 +328,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 		};
 		const disExec = vi
 			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([{ revision: 1 }])
@@ -335,6 +351,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 		const params: unknown[] = [];
 		const execute = vi
 			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([
 				{
@@ -373,6 +391,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 		params.length = 0;
 		const executeOk = vi
 			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([])
 			.mockResolvedValueOnce([
 				{
@@ -428,6 +448,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 				const execute = vi
 					.fn()
 					.mockResolvedValueOnce([])
+					.mockResolvedValueOnce([])
+					.mockResolvedValueOnce([])
 					.mockResolvedValueOnce([
 						{
 							environment,
@@ -464,6 +486,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 			const execute = vi
 				.fn()
 				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([])
 				.mockResolvedValueOnce([
 					{
 						environment: "production",
@@ -486,6 +510,199 @@ describe("maker configure, enable, disable and idempotency", () => {
 				),
 			).toMatchObject({ status: "conflict", code: expectedCode });
 		}
+	});
+});
+
+describe("paper experiment control fence", () => {
+	it("refuses configure when the enrolled grant or owner authority is unavailable", async () => {
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([
+				{
+					owner_user_id: "owner",
+					environment: "preview",
+					stop_policy: "continuous",
+					stop_at: new Date(Date.now() + 60000),
+					retired_at: null,
+					reserved_action_key: null,
+					assignment_id: null,
+					active_connections: 1,
+					valid_authority: false,
+				},
+			]);
+		const result = await createAlgorithmApplyHandler("preview")(
+			{ execute } as never,
+			{
+				billing_account_id: "account",
+				algorithm_id: "poly.market-maker.two-sided",
+				action: "configure",
+				expected_revision: 0,
+				idempotency_key: "key",
+				config: VALID_POLICY,
+			},
+			{
+				accountId: "account",
+				principalId: "owner",
+				access: { accessKind: "owner", grantId: null },
+			},
+		);
+		expect(result).toMatchObject({
+			status: "conflict",
+			code: "paper_experiment_fenced",
+		});
+		expect(execute).toHaveBeenCalledTimes(2);
+	});
+	it("refuses delegated disable but records trusted safety stop as system", async () => {
+		const { createAlgorithmApplyHandler, applySystemAlgorithmStop } =
+			await import("@/features/capability-plane/algorithm-control-handler");
+		const { COGNI_SYSTEM_PRINCIPAL_USER_ID } = await import(
+			"@cogni/node-shared/constants"
+		);
+		const { PgDialect } = await import("drizzle-orm/pg-core");
+		const enrollment = {
+			owner_user_id: "owner",
+			environment: "preview",
+			stop_policy: "first_order",
+			stop_at: new Date(0),
+			retired_at: null,
+			reserved_action_key: "order",
+			assignment_id: "pin",
+			active_connections: 0,
+			valid_authority: false,
+		};
+		const input = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "disable" as const,
+			expected_revision: 2,
+			idempotency_key: "stop",
+		};
+		const delegated = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([enrollment]);
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{ execute: delegated } as never,
+				input,
+				{
+					accountId: "account",
+					principalId: "delegate",
+					access: { accessKind: "agent", grantId: "grant" } as never,
+				},
+			),
+		).toMatchObject({ status: "conflict", code: "paper_experiment_fenced" });
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([enrollment])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([{ revision: 2, desired_enabled: 1 }])
+			.mockResolvedValue([]);
+		expect(
+			await applySystemAlgorithmStop({ execute } as never, input, "preview", {
+				accountId: "account",
+				systemPrincipalId: COGNI_SYSTEM_PRINCIPAL_USER_ID,
+			}),
+		).toMatchObject({ status: "ok" });
+		const lastSql = execute.mock.calls.at(-1)?.[0];
+		expect(new PgDialect().sqlToQuery(lastSql).params).toContain(
+			COGNI_SYSTEM_PRINCIPAL_USER_ID,
+		);
+	});
+	it("retires only a confirmed stopped owner run with no unresolved orders", async () => {
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const input = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "disable" as const,
+			expected_revision: 3,
+			idempotency_key: "retire",
+			retire: true,
+		};
+		const context = {
+			accountId: "account",
+			principalId: "owner",
+			access: { accessKind: "owner" as const, grantId: null },
+		};
+		const enrolled = {
+			owner_user_id: "owner",
+			environment: "preview",
+			retired_at: null,
+		};
+		const control = {
+			revision: 3,
+			desired_enabled: 0,
+			observed_revision: 3,
+			stop_status: "STOPPED",
+		};
+		const executeFor = (
+			facts: { was_enabled: boolean; unresolved: boolean },
+			stop = control,
+		) =>
+			vi
+				.fn()
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([enrolled])
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([stop])
+				.mockResolvedValueOnce([facts])
+				.mockResolvedValueOnce([{ billing_account_id: "account" }])
+				.mockResolvedValue([]);
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor({ was_enabled: true, unresolved: false }),
+				} as never,
+				input,
+				context,
+			),
+		).toEqual({ status: "ok", data: { revision: 3, status: "accepted" } });
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor({ was_enabled: true, unresolved: true }),
+				} as never,
+				input,
+				context,
+			),
+		).toMatchObject({
+			status: "conflict",
+			code: "paper_experiment_reconciliation_incomplete",
+		});
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor({ was_enabled: false, unresolved: false }),
+				} as never,
+				input,
+				context,
+			),
+		).toMatchObject({
+			status: "conflict",
+			code: "paper_experiment_reconciliation_incomplete",
+		});
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor(
+						{ was_enabled: true, unresolved: false },
+						{ ...control, observed_revision: 2 },
+					),
+				} as never,
+				input,
+				context,
+			),
+		).toMatchObject({
+			status: "conflict",
+			code: "paper_experiment_stop_unconfirmed",
+		});
 	});
 });
 

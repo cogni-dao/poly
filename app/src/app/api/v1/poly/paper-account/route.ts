@@ -35,16 +35,23 @@
 
 import { toUserId, userActor } from "@cogni/ids";
 import {
-  type PolyPaperAccountCreateOutput,
-  polyPaperAccountCreateOperation,
+	type PolyPaperAccountCreateOutput,
+	polyPaperAccountCreateOperation,
 } from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { resolveRequestActorKind } from "@/app/_lib/auth/request-identity";
+import {
+	resolveRequestActorKind,
+	resolveRequestAgentExpiry,
+} from "@/app/_lib/auth/request-identity";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
-import { provisionPaperAccount } from "@/features/paper-accounts";
+import {
+	provisionPaperAccount,
+	readPaperExperiment,
+} from "@/features/paper-accounts";
+import { serverEnv } from "@/shared/env/server-env";
 import { invalidateDashboardRouteCaches } from "../wallet/_lib/dashboard-route-cache";
 
 export const dynamic = "force-dynamic";
@@ -53,104 +60,142 @@ export const dynamic = "force-dynamic";
 const UNIQUE_VIOLATION = "23505";
 
 function isUniqueViolation(err: unknown): boolean {
-  return (
-    !!err &&
-    typeof err === "object" &&
-    "code" in err &&
-    (err as { code?: unknown }).code === UNIQUE_VIOLATION
-  );
+	return (
+		!!err &&
+		typeof err === "object" &&
+		"code" in err &&
+		(err as { code?: unknown }).code === UNIQUE_VIOLATION
+	);
 }
 
 export const POST = wrapRouteHandlerWithLogging(
-  {
-    routeId: "poly.paper_account.create",
-    auth: { mode: "required", getSessionUser },
-  },
-  async (ctx, request, sessionUser) => {
-    if (!sessionUser) throw new Error("sessionUser required");
+	{
+		routeId: "poly.paper_account.create",
+		auth: { mode: "required", getSessionUser },
+	},
+	async (ctx, request, sessionUser) => {
+		if (!sessionUser) throw new Error("sessionUser required");
 
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-    }
+		let body: unknown;
+		try {
+			body = await request.json();
+		} catch {
+			return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+		}
 
-    const parsed = polyPaperAccountCreateOperation.input.safeParse(body);
-    if (!parsed.success) {
-      return NextResponse.json(
-        { error: "Invalid input", issues: parsed.error.issues },
-        { status: 400 }
-      );
-    }
+		const parsed = polyPaperAccountCreateOperation.input.safeParse(body);
+		if (!parsed.success) {
+			return NextResponse.json(
+				{ error: "Invalid input", issues: parsed.error.issues },
+				{ status: 400 },
+			);
+		}
 
-    const actorKind = await resolveRequestActorKind(sessionUser.id);
-    const container = getContainer();
-    const account = await container
-      .accountsForUser(toUserId(sessionUser.id))
-      .getOrCreateBillingAccountForUser({ userId: sessionUser.id });
+		const actorKind = await resolveRequestActorKind(sessionUser.id);
+		const environment = serverEnv().DEPLOY_ENVIRONMENT;
+		const credentialExpiresAtMs = parsed.data.experiment
+			? await resolveRequestAgentExpiry(sessionUser.id)
+			: null;
+		if (
+			parsed.data.experiment &&
+			(actorKind !== "agent" ||
+				credentialExpiresAtMs === null ||
+				new Date(parsed.data.experiment.stopAt).getTime() >
+					credentialExpiresAtMs ||
+				(environment !== "local" && environment !== "preview"))
+		)
+			return NextResponse.json(
+				{ error: "paper_experiment_forbidden" },
+				{ status: 403 },
+			);
+		const container = getContainer();
+		const account = await container
+			.accountsForUser(toUserId(sessionUser.id))
+			.getOrCreateBillingAccountForUser({ userId: sessionUser.id });
 
-    let result: Awaited<ReturnType<typeof provisionPaperAccount>>;
-    try {
-      result = await withTenantScope(
-        getAppDb(),
-        userActor(toUserId(sessionUser.id)),
-        (tx) =>
-          provisionPaperAccount(tx, {
-            billingAccountId: account.id,
-            createdByUserId: sessionUser.id,
-            actorKind,
-            actorId: sessionUser.id,
-            seedUsdc: parsed.data.seedUsdc,
-            defaultGrant: parsed.data.defaultGrant,
-          })
-      );
-    } catch (err) {
-      // The advisory lock in provisionPaperAccount serializes concurrent
-      // creates for one tenant, so this should be unreachable. Map it rather
-      // than 500 so a genuine race reads as "already exists, retry" instead of
-      // an opaque failure.
-      if (isUniqueViolation(err)) {
-        ctx.log.warn(
-          { billing_account_id: account.id, user_id: sessionUser.id },
-          "poly.paper_account.create — lost a create race"
-        );
-        return NextResponse.json(
-          { error: "paper_account_already_exists" },
-          { status: 409 }
-        );
-      }
-      throw err;
-    }
+		let result: Awaited<ReturnType<typeof provisionPaperAccount>>;
+		try {
+			result = await withTenantScope(
+				getAppDb(),
+				userActor(toUserId(sessionUser.id)),
+				async (tx) => {
+					const provisioned = await provisionPaperAccount(tx, {
+						billingAccountId: account.id,
+						createdByUserId: sessionUser.id,
+						actorKind,
+						actorId: sessionUser.id,
+						seedUsdc: parsed.data.seedUsdc,
+						defaultGrant: parsed.data.defaultGrant,
+						...(parsed.data.experiment &&
+						(environment === "local" || environment === "preview")
+							? {
+									experiment: {
+										...parsed.data.experiment,
+										environment,
+										credentialExpiresAtMs: credentialExpiresAtMs as number,
+									},
+								}
+							: {}),
+					});
+					return {
+						...provisioned,
+						experiment: await readPaperExperiment(tx, sessionUser.id),
+					};
+				},
+			);
+		} catch (err) {
+			// The advisory lock in provisionPaperAccount serializes concurrent
+			// creates for one tenant, so this should be unreachable. Map it rather
+			// than 500 so a genuine race reads as "already exists, retry" instead of
+			// an opaque failure.
+			if (
+				err instanceof Error &&
+				(err.message === "invalid_paper_experiment" ||
+					err.message === "paper_experiment_conflict")
+			)
+				return NextResponse.json({ error: err.message }, { status: 409 });
+			if (isUniqueViolation(err)) {
+				ctx.log.warn(
+					{ billing_account_id: account.id, user_id: sessionUser.id },
+					"poly.paper_account.create — lost a create race",
+				);
+				return NextResponse.json(
+					{ error: "paper_account_already_exists" },
+					{ status: 409 },
+				);
+			}
+			throw err;
+		}
 
-    const payload: PolyPaperAccountCreateOutput = {
-      connection_id: result.connectionId,
-      kind: "paper",
-      address: result.address,
-      seed_usdc: result.seedUsdc,
-      created: result.created,
-      // APPROVALS_PRESTAMPED: provisionPaperAccount sets
-      // trading_approvals_ready_at at insert, so a paper account is never
-      // stuck behind the APPROVALS_BEFORE_PLACE gate in authorizeIntent.
-      trading_ready: true,
-    };
-    // A no-wallet response may already be cached. Evict it before replying so
-    // the creating browser's refetch observes the new paper connection.
-    invalidateDashboardRouteCaches(account.id);
-    ctx.log.info(
-      {
-        billing_account_id: account.id,
-        user_id: sessionUser.id,
-        connection_id: result.connectionId,
-        address: result.address,
-        seed_usdc: result.seedUsdc,
-        created: result.created,
-      },
-      "poly.paper_account.create — paper trading account ready"
-    );
-    return NextResponse.json(
-      polyPaperAccountCreateOperation.output.parse(payload),
-      { status: result.created ? 201 : 200 }
-    );
-  }
+		const payload: PolyPaperAccountCreateOutput = {
+			experiment: result.experiment,
+			connection_id: result.connectionId,
+			kind: "paper",
+			address: result.address,
+			seed_usdc: result.seedUsdc,
+			created: result.created,
+			// APPROVALS_PRESTAMPED: provisionPaperAccount sets
+			// trading_approvals_ready_at at insert, so a paper account is never
+			// stuck behind the APPROVALS_BEFORE_PLACE gate in authorizeIntent.
+			trading_ready: true,
+		};
+		// A no-wallet response may already be cached. Evict it before replying so
+		// the creating browser's refetch observes the new paper connection.
+		invalidateDashboardRouteCaches(account.id);
+		ctx.log.info(
+			{
+				billing_account_id: account.id,
+				user_id: sessionUser.id,
+				connection_id: result.connectionId,
+				address: result.address,
+				seed_usdc: result.seedUsdc,
+				created: result.created,
+			},
+			"poly.paper_account.create — paper trading account ready",
+		);
+		return NextResponse.json(
+			polyPaperAccountCreateOperation.output.parse(payload),
+			{ status: result.created ? 201 : 200 },
+		);
+	},
 );
