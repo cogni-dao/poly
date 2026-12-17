@@ -397,6 +397,8 @@ export function reconcileEvidence(
 		!stopped ||
 		portfolio?.overview?.account_kind !== "paper" ||
 		portfolio.overview.open_orders !== 0 ||
+		portfolio.facts?.orders?.status !== "fresh" ||
+		portfolio.facts.orders.complete !== true ||
 		attempts?.billing_account_id !== ctx.owner.account ||
 		attempts.mode !== "paper" ||
 		attempts.outcome !== "all" ||

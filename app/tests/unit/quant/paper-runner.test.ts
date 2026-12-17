@@ -64,7 +64,10 @@ describe("paper runner safety", () => {
 				revision: 2,
 				observation: { observedRevision: 2, status: "STOPPED" },
 			};
-			const portfolio = { overview: { account_kind: "paper", open_orders: 0 } };
+			const portfolio = {
+				overview: { account_kind: "paper", open_orders: 0 },
+				facts: { orders: { status: "fresh", complete: true } },
+			};
 			const attempts = {
 				billing_account_id: "account",
 				mode: "paper",
