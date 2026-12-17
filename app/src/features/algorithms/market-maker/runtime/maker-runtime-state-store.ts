@@ -88,6 +88,10 @@ export interface MakerRuntimeStateStore {
 			plannerDigest: string;
 		},
 	): Promise<string[]>;
+	beginRelease?(
+		key: MakerControlKey & { controlRevision: number },
+		conditionId: string,
+	): Promise<void>;
 	upsertCondition(row: MakerRuntimeConditionStateWrite): Promise<void>;
 	clearActiveForAccount(
 		key: MakerControlKey & { controlRevision?: number },
@@ -167,40 +171,34 @@ export function createMakerRuntimeStateStore(
 ): MakerRuntimeStateStore {
 	type Records = Array<Record<string, unknown>>;
 	type Flight = { work: Promise<Records>; query?: PendingRead<Records> };
-	// Revoke only the witness being invalidated, before the full snapshot
-	// write can block on a control command. Commit a conservative tombstone
-	// even if the subsequent detail write fails. A crash without a revocation
-	// leaves other committed witnesses intact.
-	const revokeWitness = async (
-		key: MakerControlKey & { controlRevision?: number },
-		conditionId?: string,
+	// This row is independent of both a blocked control command and a
+	// blocked condition. The elected writer owns it until takeover or retire.
+	const beginRelease = async (
+		key: MakerControlKey & { controlRevision: number },
+		conditionId: string,
 	) => {
-		const scope = sql`billing_account_id = ${key.billingAccountId}
-             and environment = ${key.environment} and algorithm_id = ${key.algorithmId}`;
-		// Claim locks these same rows before it commits. Check the owner in a
-		// fresh snapshot AFTER taking the locks, without waiting on the control
-		// row. A late old writer therefore cannot revoke a successor's state.
-		await executeMakerStatement(
+		const rows = await executeMakerStatement(
 			db,
-			sql`select condition_id from poly_maker_runtime_state
-             where ${scope} and expires_at > now()
-             and control_revision <= ${key.controlRevision ?? 2147483647}
-             and ${conditionId === undefined ? sql`phase = 'active'` : sql`condition_id = ${conditionId} and phase in ('active','prepared')`}
-             order by condition_id for update`,
-			(rows) => {
-				if (!rows.length) return;
-				const ids = rows.map((row) => row.condition_id);
-				return sql`update poly_maker_runtime_state set
-               phase = case when phase = 'active' then 'spent' else 'disarmed' end,
-               armed_at_ms = null, entered_at_ms = null,
-               spent_until_ms = greatest(spent_until_ms, (extract(epoch from expires_at)*1000)::bigint),
-               updated_at = now()
-             where ${scope} and condition_id in (select jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
-             and exists (select 1 from poly_algorithm_controls where ${scope}
-                  and maker_writer_id = ${writerId}::uuid
-                  ${key.controlRevision === undefined ? sql`` : sql`and revision = ${key.controlRevision}`})`;
-			},
+			sql`
+          with owned as materialized (
+            select r.billing_account_id, r.environment, r.algorithm_id, r.pending
+            from poly_maker_revocations r
+            where r.billing_account_id = ${key.billingAccountId}
+              and r.environment = ${key.environment} and r.algorithm_id = ${key.algorithmId}
+              and r.writer_id = ${writerId}::uuid
+              and exists (select 1 from poly_algorithm_controls c where c.billing_account_id = r.billing_account_id
+                and c.environment = r.environment and c.algorithm_id = r.algorithm_id
+                and c.revision = ${key.controlRevision} and c.maker_writer_id = r.writer_id)
+            for update of r
+          ), added as (
+            update poly_maker_revocations r set pending = array_append(o.pending, ${conditionId}::text)
+            from owned o where r.billing_account_id = o.billing_account_id and r.environment = o.environment
+              and r.algorithm_id = o.algorithm_id and not (${conditionId} = any(o.pending))
+              and cardinality(o.pending) < ${RUNTIME_STATE_READ_LIMIT}
+            returning 1
+          ) select 1 from owned where ${conditionId} = any(pending) or exists(select 1 from added)`,
 		);
+		if (!rows.length) throw new Error("maker_state_write_unconfirmed");
 	};
 	const reads = new Map<string, Flight>();
 	const runBoundedRead = async (
@@ -317,9 +315,10 @@ export function createMakerRuntimeStateStore(
 				.map((row) => row.conditionId);
 		},
 
+		beginRelease,
 		async upsertCondition(row) {
 			if (row.phase !== "active" && row.phase !== "prepared")
-				await revokeWitness(row, row.conditionId);
+				await beginRelease(row, row.conditionId);
 			const tokensJson = row.tokens ? JSON.stringify(row.tokens) : null;
 			const fillsJson = row.lastFillAtByToken
 				? JSON.stringify(row.lastFillAtByToken)
@@ -404,11 +403,15 @@ export function createMakerRuntimeStateStore(
           excluded.last_fill_at_by_token,
           excluded.expires_at
         )`,
+				"conditional",
+				row.phase === "active" || row.phase === "prepared"
+					? undefined
+					: row.conditionId,
 			);
 		},
 
 		async clearActiveForAccount(key) {
-			await revokeWitness(key);
+			// Account Off and policy changes are already fenced by the control revision.
 			await writeMakerState(
 				db,
 				writerId,

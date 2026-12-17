@@ -2771,6 +2771,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}): Promise<void> {
 		const session = sessions.get(verdict.conditionId);
 		if (!session) return;
+		// A rank release is elective. Leave the session owned if its intent
+		// cannot commit. Off and risk cancellation do not wait on this path.
+		if (
+			session.persistMeta &&
+			deps.stateStore?.beginRelease &&
+			activeControlRevision !== undefined
+		) {
+			await deps.stateStore.beginRelease(
+				{ ...controlKey, controlRevision: activeControlRevision },
+				verdict.conditionId,
+			);
+			if (!live() || sessions.get(verdict.conditionId) !== session) return;
+		}
 		sessions.delete(verdict.conditionId);
 		activeMarketsById.delete(verdict.conditionId);
 		activeStartMsById.delete(verdict.conditionId);

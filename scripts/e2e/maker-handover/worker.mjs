@@ -100,7 +100,7 @@ const logger = {
 async function setup() {
 	const dir = "app/src/adapters/server/db/migrations/";
 	const snapshot = JSON.parse(
-		readFileSync(dir + "meta/0129_snapshot.json", "utf8"),
+		readFileSync(dir + "meta/0130_snapshot.json", "utf8"),
 	);
 	for (const name of [
 		"poly_copy_trade_fills",
@@ -140,7 +140,16 @@ async function setup() {
 	await sql.unsafe(
 		"create table billing_accounts(id text,owner_user_id text); create function agent_has_scope(text,text) returns boolean language sql as 'select false'; create function ledger_reject_mutation() returns trigger language plpgsql as 'begin raise exception ''immutable''; end';",
 	);
-	for (const n of ["0115", "0116", "0124", "0126", "0127", "0128", "0129"]) {
+	for (const n of [
+		"0115",
+		"0116",
+		"0124",
+		"0126",
+		"0127",
+		"0128",
+		"0129",
+		"0130",
+	]) {
 		const path =
 			dir + readdirSync(dir).find((s) => s.startsWith(n) && s.endsWith(".sql"));
 		await sql.unsafe(readFileSync(path, "utf8"));
@@ -262,9 +271,9 @@ async function main() {
 			enteredAtMs: null,
 		});
 		await deadline("final_spent", persist);
-		const afterSpend = await state.loadState(identity);
-		assert.equal(afterSpend.find((r) => r.conditionId === conditionId)?.phase, "spent");
-		assert.equal(afterSpend.find((r) => r.conditionId === unknownId)?.armedAtMs, now - 1000);
+		const [pendingSpend] =
+			await sql`select pending from poly_maker_revocations`;
+		assert.deepEqual(pendingSpend.pending, [conditionId]);
 		await deadline("final_disarm", () =>
 			state.upsertCondition({
 				...active,
@@ -439,6 +448,22 @@ async function main() {
 			saved.phase,
 			stage === "A" || scenario === "interrupted" ? "prepared" : "active",
 		);
+		if (scenario === "crash" && stage !== "A") {
+			const rows = await state.loadState(identity);
+			assert.equal(
+				rows.find((r) => r.conditionId === unknownId)?.phase,
+				"spent",
+			);
+			assert.deepEqual(await state.listActiveForRecovery(identity), [
+				conditionId,
+			]);
+			const [queue] = await sql`select pending from poly_maker_revocations`;
+			assert.deepEqual(queue.pending, []);
+			trace("blocked_release_recovered", {
+				active: conditionId,
+				spent: unknownId,
+			});
+		}
 		prev =
 			await sql`select order_id,client_order_id from poly_copy_trade_fills where order_id is not null order by order_id`;
 		ledger = createOrderLedger({
@@ -1359,7 +1384,32 @@ async function main() {
 			trace("inject_partial", { token: "1001", shares: 2, cost: 0.9 });
 		}
 		if (stage === "A" && scenario === "crash") {
-			const [c] = await sql`select maker_writer_id, maker_risk_check from poly_algorithm_controls`;
+			// An unrelated active market must not resume if we lose the
+			// process after committing a release but before its detail write.
+			const [live] = await state.loadState(identity);
+			assert.equal(live.phase, "active");
+			await state.upsertCondition({ ...live, conditionId: unknownId });
+			const held = await sql.reserve();
+			await held`begin`;
+			await held`select * from poly_maker_runtime_state where condition_id = ${unknownId} for update`;
+			await state.beginRelease(identity, unknownId);
+			await assert.rejects(
+				state.upsertCondition({
+					...live,
+					conditionId: unknownId,
+					phase: "spent",
+				}),
+				(e) => [e.code, e.cause?.code].includes("55P03"),
+			);
+			const [queue] = await sql`select pending from poly_maker_revocations`;
+			assert.deepEqual(queue.pending, [unknownId]);
+			trace("crash_with_blocked_release", {
+				revoked: unknownId,
+				preserved: conditionId,
+			});
+
+			const [c] =
+				await sql`select maker_writer_id, maker_risk_check from poly_algorithm_controls`;
 			assert.equal(c.maker_writer_id, stale);
 			assert.equal(c.maker_risk_check, null);
 			trace("crash_after_commit", { places, cancels });

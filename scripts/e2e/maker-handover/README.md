@@ -10,7 +10,7 @@ The workers start the real elector and control runtime with a seeded pregame
 witness, synthetic feed, fake venue, and real ledger, writer, lane and quote job.
 They wait for a competing process to observe the occupied lock before draining.
 The retiring process then attempts stale writes against its successor.
-The database uses selected migrations and ledger tables from snapshot 0129.
+The database uses selected migrations and ledger tables from snapshot 0130.
 This isolates handover behavior. It does not validate the packaged migrator,
 container startup, a live game, real CLOB reconciliation, or deployment.
 
@@ -19,7 +19,8 @@ container startup, a live game, real CLOB reconciliation, or deployment.
   process to the first in its successor, then changes the book and checks prices.
 - `clean` runs the same scenario with short election intervals.
 - `crash` exits the first writer without a drain after a committed risk check.
-  Both successors must adopt its resting IDs and make a fresh decision.
+  A second active market has a committed release intent and a locked snapshot.
+  Both successors must refuse that market and adopt the original two orders.
 - `partial` injects one cumulative two-share fill and verifies a single ledger
   contribution after each takeover.
 - `terminal-resting` starts with a stored cancellation and newer resting evidence.

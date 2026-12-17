@@ -859,6 +859,25 @@ export const polyAlgorithmControls = pgTable(
 	],
 );
 
+/**
+ * State, service-only. One row per maker control, independent of both the
+ * control and snapshot locks. Only unfinished releases (max 200) survive
+ * between writes. Cleared on snapshot commit or consumed on takeover.
+ */
+export const polyMakerRevocations = pgTable(
+	"poly_maker_revocations",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		writerId: uuid("writer_id"),
+		pending: text("pending").array().notNull(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.billingAccountId, t.environment, t.algorithmId] }),
+	],
+).enableRLS();
+
 /** Last leader observation, overwritten rather than appended on heartbeat. */
 export const polyAlgorithmObservations = pgTable(
 	"poly_algorithm_observations",

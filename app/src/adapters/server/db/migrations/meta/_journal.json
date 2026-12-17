@@ -904,6 +904,13 @@
       "when": 1797499927502,
       "tag": "0129_maker_risk_check",
       "breakpoints": true
+    },
+    {
+      "idx": 130,
+      "version": "7",
+      "when": 1797512016201,
+      "tag": "0130_maker_revocations",
+      "breakpoints": true
     }
   ]
 }
