@@ -93,6 +93,7 @@ import type {
 	MakerRuntimeConditionStateWrite,
 	MakerRuntimeStateStore,
 } from "../maker-runtime-state-store";
+import { WarmAccountingUnconfirmedError } from "../maker-stop-recovery";
 import type { MarketMakerAssignment } from "../runtime";
 import {
 	buildMarketMakerUniverse,
@@ -1173,10 +1174,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let executionEnabled = false;
 	let executionGeneration = 0;
 	let hasSeenExecutionSet = false;
+	const unconfirmedAccounting = new Set<string>();
 	let riskClear = false;
 	let latestRiskReading: MarketMakerRiskReading | null = null;
 	let riskReadStartedAtMs = Number.NEGATIVE_INFINITY;
 	const riskFresh = () => {
+		if (unconfirmedAccounting.size) return false;
 		if (!deps.lane.risk) return riskClear;
 		const age = now() - riskReadStartedAtMs;
 		return (
@@ -3117,7 +3120,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 	async function evaluateRiskAdmission(): Promise<boolean> {
 		retryHaltPersist();
-		if (conditionOverflow) return false;
+		if (conditionOverflow || unconfirmedAccounting.size) return false;
 		const limits = deps.lane.risk;
 		if (!limits) {
 			latestRiskReading = null;
@@ -3526,7 +3529,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					finishing.delete(cleanup);
 				}
 				if (!current()) return;
+				unconfirmedAccounting.delete(row.conditionId);
 			} catch (error) {
+				if (current() && executionEnabled) {
+					if (error instanceof WarmAccountingUnconfirmedError) {
+						unconfirmedAccounting.add(row.conditionId);
+						await haltAll("risk_unreadable", null);
+					} else if (
+						deps.lane.risk &&
+						error instanceof Error &&
+						error.message === "warm_orphan_submission_unconfirmed"
+					) {
+						// A persisted reservation changes available headroom. Sample
+						// after the write, even if an earlier read is just finishing.
+						await riskEvaluation;
+						if (current()) riskClear = await riskAllowsAdmission();
+					}
+				}
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

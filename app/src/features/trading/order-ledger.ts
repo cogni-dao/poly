@@ -2896,6 +2896,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async listMakerRecoveryPage(opts: {
 			billingAccountId: string;
 			mode: LedgerMode;
+			market?: { targetId: string; marketId: string };
 			after?: string;
 			afterHasOrderId?: boolean;
 			proof?: boolean;
@@ -2912,6 +2913,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
 							eq(polyCopyTradeFills.mode, opts.mode),
 							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
+							opts.market
+								? eq(polyCopyTradeFills.targetId, opts.market.targetId)
+								: undefined,
+							opts.market
+								? eq(polyCopyTradeFills.marketId, opts.market.marketId)
+								: undefined,
 							makerRecoveryRow,
 							...(opts.after
 								? [

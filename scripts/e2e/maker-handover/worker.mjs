@@ -14,6 +14,7 @@ import { startMarketMakerQuoteJob } from "@/bootstrap/jobs/market-maker-quote.jo
 import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
 import {
 	createMakerRuntimeStateStore,
+	recoverRejectedMakerMarket,
 	startMakerControlRuntime,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
@@ -45,7 +46,9 @@ const conditionId = "0x" + "a".repeat(64),
 		{ tokenId: "1002", outcome: "Heat" },
 	];
 const unknownId = "0x" + "f".repeat(64);
-const simulatedMode = ["unknown", "pending-off"].includes(scenario)
+const simulatedMode = ["unknown", "pending-off", "failed-gamma"].includes(
+	scenario,
+)
 	? "live"
 	: "paper";
 const identity = {
@@ -416,6 +419,14 @@ async function main() {
 			},
 			async getOrder(id) {
 				reads.push(id);
+				if (gammaFailure && id === "sim-A-1")
+					throw Object.assign(new Error("delayed settlement"), {
+						name: "FillAccountingPendingError",
+						orderId: id,
+						venueStatus: "canceled",
+						matchedShares: 2,
+						limitPrice: 0.45,
+					});
 				if (stage === "B" && scenario === "pending-off" && !cancels) {
 					throw Object.assign(new Error("delayed accounting"), {
 						name: "FillAccountingPendingError",
@@ -439,7 +450,13 @@ async function main() {
 			async cancelOrderWithOutcome(id) {
 				cancels++;
 				trace("cancel", { id, changed });
-				if (!changed && !warmRisk && !riskTest && scenario !== "pending-off")
+				if (
+					!changed &&
+					!gammaFailure &&
+					!warmRisk &&
+					!riskTest &&
+					scenario !== "pending-off"
+				)
 					throw Error("unexpected cancel");
 				await sql`update sim_orders set receipt=receipt||'{"status":"canceled"}'::jsonb where id=${id}`;
 				return { status: "canceled", order_id: id };
@@ -669,7 +686,26 @@ async function main() {
 				plannerDigest: identity.plannerDigest,
 				initialDesiredEnabled: true,
 				cancelMarketOrders: async (id, legs, current) => {
-					if (gammaFailure || (warmRisk && id === unknownId)) {
+					if (gammaFailure) {
+						try {
+							await recoverRejectedMakerMarket({
+								ledger,
+								billingAccountId: key.billingAccountId,
+								mode: simulatedMode,
+								conditionId: id,
+								tokens: legs,
+								current,
+								executor,
+								report: (fields) => trace("cleanup", fields),
+							});
+						} catch (e) {
+							trace("cleanup_pending", { reason: e.message });
+							rejected++;
+							throw e;
+						}
+						throw new Error("unconfirmed accounting marked complete");
+					}
+					if (warmRisk && id === unknownId) {
 						rejected++;
 						return;
 					}
@@ -802,7 +838,23 @@ async function main() {
 		assert(!job, "a cached game cannot replace the failed latest Gamma read");
 		assert.equal(rejected, 1);
 		assert.equal(places, 0);
-		trace("gamma_denied", { rejected, places });
+		assert.equal(cancels, 2);
+		const [row] =
+			await sql`select attributes->'fill_accounting_pending' as marker from poly_copy_trade_fills where order_id='sim-A-1'`;
+		assert.equal(row.marker.matchedShares, 2);
+		assert.equal(row.marker.orderId, "sim-A-1");
+		assert(row.marker.nonRestingObservedAtMs);
+		const groups = await ledger.readMakerAlgorithmExposureSince({
+			billing_account_id: key.billingAccountId,
+			created_by_user_id: "22222222-2222-4222-8222-222222222222",
+			algorithm_id: key.algorithmId,
+			since: new Date(0),
+		});
+		assert.equal(
+			groups.reduce((a, g) => a + (g.unidentified_usdc ?? 0), 0),
+			0.9,
+		);
+		trace("gamma_denied", { rejected, places, cancels, reserved: 0.9 });
 		signal("B.ready");
 		await until(() => seen("A.checked"), "writer fenced");
 		await elector.stop();

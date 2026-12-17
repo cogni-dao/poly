@@ -2062,8 +2062,9 @@ describe("market-maker slate (task.1791071066)", () => {
 					configHash: "cfg-risk-race",
 					plannerDigest: "digest-risk-race",
 					phase: "active",
-					eventId: "warm-event",
-					eventSlug: "soccer-warm",
+					// Match slateLane's persisted first candidate across the refresh.
+					eventId: `event-${required(ids[0])}`,
+					eventSlug: "soccer-team0-other0-2026-12-11",
 					sportTag: "soccer",
 					requiresLivePeriod: true,
 					startMs: SLATE_NOW - 60_000,

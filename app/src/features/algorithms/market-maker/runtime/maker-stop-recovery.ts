@@ -44,6 +44,67 @@ function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
 	return null;
 }
 
+/** An incomplete receipt can be retried only after the risk reader sees its reservation. */
+export class WarmAccountingUnconfirmedError extends Error {}
+
+/** A rejected warm market uses the same bounded cancellation and fill proofs as Off. */
+export async function recoverRejectedMakerMarket(deps: {
+	ledger: OrderLedger;
+	billingAccountId: string;
+	mode: LedgerMode;
+	conditionId: string;
+	tokens: readonly { tokenId: string }[];
+	current: () => boolean;
+	executor: {
+		cancelOrderWithOutcome(id: string): Promise<CancelOrderOutcome>;
+		getOrder(id: string): Promise<GetOrderResult>;
+		listOpenOrders?: () => Promise<Array<{ orderId: string }>>;
+		getOrderFillsFromTrades?: (
+			id: string,
+			query: OrderTradeFillsQuery,
+		) => Promise<OrderTradeFills>;
+	};
+	report: (fields: Record<string, unknown>) => void;
+}) {
+	const check = () => {
+		if (!deps.current()) throw new Error("maker_stop_superseded");
+	};
+	check();
+	const listOpen = deps.executor.listOpenOrders?.bind(deps.executor);
+	const trades = deps.executor.getOrderFillsFromTrades?.bind(deps.executor);
+	const complete = await recoverMakerOrders({
+		ledger: deps.ledger,
+		billingAccountId: deps.billingAccountId,
+		mode: deps.mode,
+		onlyMarket: { conditionId: deps.conditionId, tokens: deps.tokens },
+		cancel: async (id) => {
+			check();
+			return deps.executor.cancelOrderWithOutcome(id);
+		},
+		read: async (id) => {
+			check();
+			return deps.executor.getOrder(id);
+		},
+		...(deps.mode === "live" && listOpen && trades
+			? {
+					listOpenOrders: async () => {
+						check();
+						return listOpen();
+					},
+					readTrades: async (id, query) => {
+						check();
+						return trades(id, query);
+					},
+				}
+			: {}),
+		report: deps.report,
+	}).catch(() => {
+		throw new WarmAccountingUnconfirmedError("warm_recovery_unconfirmed");
+	});
+	if (!deps.current()) return;
+	if (!complete) throw new Error("warm_orphan_submission_unconfirmed");
+}
+
 /** Process at most one page per pass; only exact venue identities may be canceled. */
 export async function recoverMakerOrders(deps: {
 	ledger: OrderLedger;
@@ -57,6 +118,7 @@ export async function recoverMakerOrders(deps: {
 	billingAccountId: string;
 	mode: LedgerMode;
 	excludeConditionIds?: ReadonlySet<string>;
+	onlyMarket?: { conditionId: string; tokens: readonly { tokenId: string }[] };
 	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
 	read: (orderId: string) => Promise<GetOrderResult>;
 	listOpenOrders?: () => Promise<Array<{ orderId: string }>>;
@@ -361,16 +423,48 @@ export async function recoverMakerOrders(deps: {
 		const rows = await deps.ledger.listMakerRecoveryPage({
 			billingAccountId: deps.billingAccountId,
 			mode: deps.mode,
+			...(deps.onlyMarket
+				? {
+						market: {
+							targetId: marketMakerTargetId(deps.onlyMarket.conditionId),
+							marketId: `prediction-market:polymarket:${deps.onlyMarket.conditionId}`,
+						},
+					}
+				: {}),
 			...(scan.proof ? { proof: true } : {}),
 			...(after ? { after, afterHasOrderId: scan.afterHasOrderId } : {}),
 		});
 		let next = 0;
+		let accountingUnconfirmed = false;
 		await Promise.all(
 			Array.from({ length: Math.min(4, rows.length) }, async () => {
 				for (;;) {
 					const row = rows[next++];
 					if (!row) return;
 					const conditionId = extractConditionId(row);
+					if (deps.onlyMarket) {
+						if (
+							conditionId !== deps.onlyMarket.conditionId ||
+							row.billing_account_id !== deps.billingAccountId ||
+							row.mode !== deps.mode ||
+							row.target_id !== marketMakerTargetId(conditionId) ||
+							!deps.onlyMarket.tokens.some(
+								(t) => t.tokenId === row.attributes?.token_id,
+							)
+						) {
+							complete = false;
+							accountingUnconfirmed = true;
+							deps.report({ phase: "order_identity_mismatch" });
+							continue;
+						}
+						if (row.order_id === null && deps.mode === "paper") {
+							await deps.ledger.markError({
+								client_order_id: row.client_order_id,
+								error: "quote_session_unacked_at_restart",
+							});
+							continue;
+						}
+					}
 					// A verified warm session owns this market's synchronization.
 					// Live submissions keep their reservation and block that session.
 					// Unknown account, market, or submission identity still fails closed.
@@ -609,7 +703,12 @@ export async function recoverMakerOrders(deps: {
 							}
 							return null;
 						});
-						if (pendingIdentityMismatch) {
+						if (pendingIdentityMismatch || (pendingFillAccounting && !marker)) {
+							accountingUnconfirmed = true;
+							deps.report({
+								phase: "order_identity_mismatch",
+								order_id: row.order_id,
+							});
 							complete = false;
 							continue;
 						}
@@ -627,6 +726,7 @@ export async function recoverMakerOrders(deps: {
 							result.found.order_id !== row.order_id
 						) {
 							complete = false;
+							accountingUnconfirmed = true;
 							deps.report({
 								phase: "order_identity_mismatch",
 								order_id: row.order_id,
@@ -664,6 +764,13 @@ export async function recoverMakerOrders(deps: {
 							});
 							if (resolved === "resolved") continue;
 							if (
+								!marker &&
+								(!result ||
+									("found" in result && (result.found.total_shares ?? 0) > 0))
+							)
+								accountingUnconfirmed = true;
+							if (
+								deps.onlyMarket ||
 								resolved === "resting" ||
 								pendingFillAccounting ||
 								marker ||
@@ -782,11 +889,14 @@ export async function recoverMakerOrders(deps: {
 						});
 					} catch {
 						complete = false;
+						accountingUnconfirmed = true;
 						deps.report({ phase: "recovery_failed", order_id: row.order_id });
 					}
 				}
 			}),
 		);
+		if (deps.onlyMarket && accountingUnconfirmed)
+			throw new WarmAccountingUnconfirmedError("warm_accounting_unconfirmed");
 		if (rows.length < 100) {
 			delete scan.after;
 			delete scan.afterHasOrderId;

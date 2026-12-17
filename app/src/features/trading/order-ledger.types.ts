@@ -1141,6 +1141,7 @@ export interface OrderLedger {
 	listMakerRecoveryPage?(opts: {
 		billingAccountId: string;
 		mode: LedgerMode;
+		market?: { targetId: string; marketId: string };
 		after?: string;
 		afterHasOrderId?: boolean;
 		proof?: boolean;

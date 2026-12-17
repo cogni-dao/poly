@@ -3298,15 +3298,7 @@ function createContainer(): Container {
 							if (market) await gammaMetadata.record([market]);
 							return market;
 						};
-						const [
-							{ hashCanonical },
-							{ marketMakerTargetId },
-							{ extractVenueFillRole, finalCancellationObservation },
-						] = await Promise.all([
-							import("@/features/algorithms"),
-							import("@/shared/util/poly-target-id"),
-							import("@/features/trading"),
-						]);
+						const { hashCanonical } = await import("@/features/algorithms");
 						if (!current()) {
 							await marketSources.close();
 							return;
@@ -3330,107 +3322,26 @@ function createContainer(): Container {
 							initialDesiredEnabled: control.desiredEnabled,
 							leaderEpoch: epoch,
 							buildSha: revision,
-							cancelMarketOrders: async (conditionId, tokens, currentLane) => {
-								const marketId = `prediction-market:polymarket:${conditionId}`;
-								const targetId = marketMakerTargetId(conditionId);
-								let unidentified = false;
-								for (const token of tokens) {
-									if (!current() || !currentLane()) return;
-									if (!orderLedger.findOpenForMakerMarket) {
-										throw new Error("maker_ledger_reader_unavailable");
-									}
-									const openRows = await orderLedger.findOpenForMakerMarket({
-										billing_account_id: billingAccountId,
-										created_by_user_id: createdByUserId,
-										target_id: targetId,
-										market_id: marketId,
-										token_id: token.tokenId,
-									});
-									for (const row of openRows) {
-										if (!current() || !currentLane()) return;
-										if (row.order_id === null) {
-											if (row.mode === "live") {
-												unidentified = true;
-												continue;
-											}
-											await orderLedger.markError({
-												client_order_id: row.client_order_id,
-												error: "quote_session_unacked_at_restart",
-											});
-											continue;
-										}
-										// Do not issue venue effects after election, revision or lane retirement.
-										if (!current() || !currentLane()) return;
-										await executor.cancelOrderWithOutcome(row.order_id);
-										if (!current() || !currentLane()) return;
-										const read = await executor.getOrder(row.order_id);
-										if (!current() || !currentLane()) return;
-										if (!("found" in read)) {
-											await orderLedger.markCanceled({
-												client_order_id: row.client_order_id,
-												reason: "quote_session_stopped",
-											});
-											continue;
-										}
-										const st = read.found.status;
-										if (read.found.order_id !== row.order_id) {
-											throw new Error("warm_orphan_order_identity_mismatch");
-										}
-										if (st === "open" || st === "pending" || st === "partial") {
-											throw new Error("warm_orphan_still_resting");
-										}
-										const fillSource =
-											read.found.attributes?.realizedFillSource;
-										const realizedFillSource =
-											fillSource === "clob_associated_trades" ||
-											fillSource === "paper_order_receipt"
-												? fillSource
-												: laneVenue === "paper" && fillSource === undefined
-													? ("paper_order_receipt" as const)
-													: undefined;
-										const venueFillRole =
-											realizedFillSource === "clob_associated_trades"
-												? extractVenueFillRole(read.found.attributes)
-												: undefined;
-										const finalObs =
-											st === "canceled"
-												? finalCancellationObservation(
-														{ mode: laneVenue, order_id: row.order_id },
-														read.found,
-														new Date().toISOString(),
-													)
-												: undefined;
-										await orderLedger.updateStatus({
-											client_order_id: row.client_order_id,
-											order_id: row.order_id,
-											status: st,
-											filled_size_usdc: read.found.filled_size_usdc,
-											...(read.found.fill_price !== undefined
-												? { fill_price: read.found.fill_price }
-												: {}),
-											...(read.found.total_shares !== undefined
-												? { total_shares: read.found.total_shares }
-												: {}),
-											...(read.found.fees_usdc !== undefined
-												? { fees_usdc: read.found.fees_usdc }
-												: {}),
-											...(realizedFillSource
-												? { realized_fill_source: realizedFillSource }
-												: {}),
-											...(venueFillRole
-												? { venue_fill_role: venueFillRole }
-												: {}),
-											...(finalObs
-												? { final_order_observation: finalObs }
-												: {}),
-											reason: "quote_session_stopped",
-											hot: true,
-										});
-									}
-								}
-								if (unidentified)
-									throw new Error("warm_orphan_submission_unconfirmed");
-							},
+							cancelMarketOrders: (conditionId, tokens, currentLane) =>
+								laneModule.recoverRejectedMakerMarket({
+									ledger: orderLedger,
+									billingAccountId,
+									mode: laneVenue,
+									conditionId,
+									tokens,
+									executor,
+									current: () => current() && currentLane(),
+									report: (fields) =>
+										log.info(
+											{
+												event: EVENT_NAMES.POLY_MAKER_CONTROL,
+												billing_account_id: billingAccountId,
+												condition_id: conditionId,
+												...fields,
+											},
+											"maker warm recovery observation",
+										),
+								}),
 							// task.1791071081 — the ranked universe, with truncation reported.
 							listUniverse: (window) =>
 								resolvedLane.market.kind === "ranked_universe" ||
