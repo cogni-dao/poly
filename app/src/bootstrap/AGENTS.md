@@ -55,6 +55,7 @@ operator dependency-cruiser rules do not run in this repository.
 ## Public Surface
 
 - **Exports:**
+  - `resolveScheduleOverview()` - Bind the Poly overview to the app-role pool
   - `resolveMakerReviewDeps(identity)` - App-role persistence and read dependencies for the authenticated maker review facade
   - `verifySystemTenant(serviceAccountService)` - Startup healthcheck: fails fast if cogni_system billing account missing (per SYSTEM_TENANT_STARTUP_CHECK)
   - `startSystemTenantAssertionOnBoot(serviceAccountService)` - Native startup awaits the retained tenant qualification; failures exit 1. Inert in tests

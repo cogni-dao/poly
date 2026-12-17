@@ -4,6 +4,8 @@
 
 ## Metadata
 
+- **Last reviewed:** 2026-12-17
+
 - **Owners:** @derekg1729
 - **Status:** draft
 
@@ -38,7 +40,7 @@ REST API routes for schedule CRUD operations. Auth-protected endpoints for creat
 - **Exports:** none (route handlers only)
 - **Routes:**
   - `POST /api/v1/schedules` — create schedule (returns 201)
-  - `GET /api/v1/schedules` — list user's schedules
+  - `GET /api/v1/schedules` — list user's schedules. The Poly overview projection uses view=overview with filter, limit and offset
   - `GET /api/v1/schedules/[scheduleId]` — owned detail
   - `GET /api/v1/schedules/[scheduleId]/runs` — bounded metadata history through the shared package
   - `PATCH /api/v1/schedules/[scheduleId]` — update schedule

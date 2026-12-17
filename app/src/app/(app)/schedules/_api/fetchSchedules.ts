@@ -5,16 +5,25 @@
  * Module: `@app/(app)/schedules/_api/fetchSchedules`
  * Purpose: Client-side fetch wrapper for schedules list.
  * Scope: Calls /api/v1/schedules with type-safe contract. Does not implement business logic.
- * Invariants: Returns typed SchedulesListOutput or throws
+ * Invariants: Returns only the requested page with owner-scoped counts
  * Side-effects: IO
- * Links: [schedules.list.v1.contract](../../../../contracts/schedules.list.v1.contract.ts)
+ * Links: [schedules.overview.v1.contract](../../../../contracts/schedules.overview.v1.contract.ts)
  * @internal
  */
 
-import type { SchedulesListOutput } from "@cogni/node-contracts";
+import {
+  overviewPage,
+  type OverviewQuery,
+} from "@/contracts/schedules.overview.v1.contract";
 
-export async function fetchSchedules(): Promise<SchedulesListOutput> {
-  const response = await fetch("/api/v1/schedules", {
+export async function fetchSchedules({ filter, offset, limit }: OverviewQuery) {
+  const params = new URLSearchParams({
+    view: "overview",
+    filter,
+    offset: String(offset),
+    limit: String(limit),
+  });
+  const response = await fetch(`/api/v1/schedules?${params}`, {
     method: "GET",
     headers: {
       "Content-Type": "application/json",
@@ -30,5 +39,5 @@ export async function fetchSchedules(): Promise<SchedulesListOutput> {
     throw new Error(error.error || `HTTP ${response.status}`);
   }
 
-  return response.json();
+  return overviewPage.parse(await response.json());
 }

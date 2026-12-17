@@ -21,6 +21,8 @@ import {
   schedulesListOperation,
 } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
+import { scheduleOverview } from "@/app/_facades/ai/schedule-overview.server";
+import { overviewQuery } from "@/contracts/schedules.overview.v1.contract";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
@@ -173,10 +175,28 @@ export const POST = wrapRouteHandlerWithLogging(
  */
 export const GET = wrapRouteHandlerWithLogging(
   { routeId: "schedules.list", auth: { mode: "required", getSessionUser } },
-  async (ctx, _request, sessionUser) => {
+  async (ctx, request, sessionUser) => {
     try {
       if (!sessionUser) throw new Error("sessionUser required");
 
+      const search = new URL(request.url).searchParams;
+      if (search.get("view") === "overview") {
+        const query = overviewQuery.safeParse(Object.fromEntries(search));
+        if (!query.success) {
+          return NextResponse.json(
+            { error: "Invalid schedule page" },
+            { status: 400 }
+          );
+        }
+        const result = await scheduleOverview(sessionUser.id, query.data);
+        ctx.log.info(
+          { count: result.schedules.length },
+          "schedules.overview_success"
+        );
+        return NextResponse.json(result, {
+          headers: { "Cache-Control": "no-store, private" },
+        });
+      }
       const container = getContainer();
       const schedules = await container.scheduleManager.listSchedules(
         toUserId(sessionUser.id)
