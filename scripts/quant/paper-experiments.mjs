@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 /** Owner-scoped, read-only preview paper experiment inventory. */
-import { readdir, readFile, stat } from "node:fs/promises";
+import { opendir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -137,6 +137,12 @@ function validate(entries) {
 	}
 	return entries;
 }
+async function readJson(path) {
+	const info = await stat(path);
+	if (!info.isFile() || info.size > 1048576)
+		throw new Error("inventory entry exceeds 1 MiB");
+	return JSON.parse(await readFile(path, "utf8"));
+}
 async function get(path, key) {
 	const response = await fetch(new URL(path, origin), {
 		headers: { Authorization: `Bearer ${key}` },
@@ -149,72 +155,81 @@ async function get(path, key) {
 export async function list(entries, now = new Date()) {
 	const end = now.toISOString(),
 		start = new Date(now.getTime() - 86400000).toISOString();
-	for (const entry of validate(entries)) {
-		let key;
-		if (entry.keyFile) {
-			try {
-				const info = await stat(entry.keyFile);
-				if (info.isFile() && (info.mode & 0o077) === 0)
-					key = await readFile(entry.keyFile, "utf8");
-			} catch {
-				/* Missing credentials are reported as unknown. */
+	await Promise.all(
+		validate(entries).map(async (entry) => {
+			let key;
+			if (entry.keyFile) {
+				try {
+					const info = await stat(entry.keyFile);
+					if (info.isFile() && info.size <= 8192 && (info.mode & 0o077) === 0)
+						key = await readFile(entry.keyFile, "utf8");
+				} catch {
+					/* Missing credentials are reported as unknown. */
+				}
+			} else key = process.env[entry.keyEnv];
+			if (!key) {
+				console.log(
+					`${safe(entry.alias)} | ${safe(entry.version)} / ${safe(entry.config)} | 24h P&L unknown | fills unknown | unknown`,
+				);
+				return;
 			}
-		} else key = process.env[entry.keyEnv];
-		if (!key) {
+			const q = new URLSearchParams({
+				billing_account_id: entry.account,
+				algorithm_id: algorithm,
+				mode: "paper",
+				window_start: start,
+				window_end: end,
+			});
+			const account = new URLSearchParams({
+				billing_account_id: entry.account,
+			});
+			const [pnl, control] = await Promise.allSettled([
+				get(`/api/v1/poly/account/algorithm-net-pnl?${q}`, key),
+				get(`/api/v1/poly/account/algorithms?${account}`, key),
+			]);
 			console.log(
-				`${safe(entry.alias)} | ${safe(entry.version)} / ${safe(entry.config)} | 24h P&L unknown | fills unknown | unknown`,
+				summarize(
+					entry,
+					pnl.status === "fulfilled" ? pnl.value : null,
+					control.status === "fulfilled" ? control.value : null,
+					start,
+					end,
+				),
 			);
-			continue;
-		}
-		const q = new URLSearchParams({
-			billing_account_id: entry.account,
-			algorithm_id: algorithm,
-			mode: "paper",
-			window_start: start,
-			window_end: end,
-		});
-		const account = new URLSearchParams({ billing_account_id: entry.account });
-		const [pnl, control] = await Promise.allSettled([
-			get(`/api/v1/poly/account/algorithm-net-pnl?${q}`, key),
-			get(`/api/v1/poly/account/algorithms?${account}`, key),
-		]);
-		console.log(
-			summarize(
-				entry,
-				pnl.status === "fulfilled" ? pnl.value : null,
-				control.status === "fulfilled" ? control.value : null,
-				start,
-				end,
-			),
-		);
-	}
+		}),
+	);
 }
 async function main() {
 	const [command, inventory, alias] = process.argv.slice(2);
 	if (command === "list-root" && inventory) {
-		const entries = [];
-		for (const dir of await readdir(inventory, { withFileTypes: true })) {
+		const offset = alias === undefined ? 0 : Number(alias);
+		if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10000)
+			throw new Error("invalid offset");
+		const entries = [],
+			directory = await opendir(inventory);
+		let index = 0,
+			scanned = 0,
+			more = false;
+		for await (const dir of directory) {
+			if (++scanned > 10000) throw new Error("directory scan limit reached");
 			if (!dir.isDirectory()) continue;
+			if (index++ < offset) continue;
+			if (entries.length >= 20) {
+				more = true;
+				break;
+			}
 			try {
-				const spec = JSON.parse(
-					await readFile(resolve(inventory, dir.name, "spec.json"), "utf8"),
+				const base = resolve(inventory, dir.name);
+				const spec = await readJson(resolve(base, "spec.json"));
+				const owner = await readJson(resolve(base, "owner.json"));
+				const started = await readJson(resolve(base, "run-started.json")).catch(
+					() => null,
 				);
-				const owner = JSON.parse(
-					await readFile(resolve(inventory, dir.name, "owner.json"), "utf8"),
-				);
-				const files = await readdir(resolve(inventory, dir.name));
-				const responses = files.filter((name) =>
-					/^enable-\d+-response\.json$/.test(name),
-				);
-				const enabled =
-					responses.length === 1
-						? JSON.parse(
-								await readFile(
-									resolve(inventory, dir.name, responses[0]),
-									"utf8",
-								),
-							)
-						: null;
+				const enabled = started
+					? await readJson(
+							resolve(base, `enable-${started.revision}-response.json`),
+						).catch(() => null)
+					: null;
 				entries.push({
 					alias: spec.alias,
 					account: owner.account,
@@ -223,19 +238,24 @@ async function main() {
 					config: spec.configDigest,
 					createdAt: owner.createdAt,
 					assignmentIds: enabled
-						? [
-								`market-maker:preview:r${Number(responses[0].match(/^enable-(\d+)-response\.json$/)[1])}:${spec.config.market.conditionId}`,
-								`market-maker:preview:r${enabled.revision}:${spec.config.market.conditionId}`,
-							]
+						? [started.revision, enabled.revision].map(
+								(revision) =>
+									`market-maker:preview:r${revision}:${spec.config.market.conditionId}`,
+							)
 						: [],
 				});
 			} catch {
 				console.log(
 					`${safe(dir.name)} | 24h P&L unknown | fills unknown | registration or inventory incomplete`,
 				);
+				entries.push(null);
 			}
 		}
-		await list(entries);
+		await list(entries.filter(Boolean));
+		if (more)
+			console.log(
+				`next offset ${offset + entries.length} (directory order may change)`,
+			);
 		return;
 	}
 	if (
@@ -246,9 +266,19 @@ async function main() {
 		throw new Error(
 			"Usage: node scripts/quant/paper-experiments.mjs list <private-inventory.json> | status <private-inventory.json> <alias>",
 		);
+	const fileInfo = await stat(inventory);
+	if (fileInfo.size > 1048576) throw new Error("inventory exceeds 1 MiB");
 	const entries = validate(JSON.parse(await readFile(inventory, "utf8")));
+	if (entries.length > 1000) throw new Error("inventory exceeds 1000 entries");
+	const offset = command === "list" && alias !== undefined ? Number(alias) : 0;
+	if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1000)
+		throw new Error("invalid offset");
 	const selected =
-		command === "status" ? entries.filter((e) => e.alias === alias) : entries;
+		command === "status"
+			? entries.filter((e) => e.alias === alias)
+			: entries.slice(offset, offset + 20);
+	if (command === "list" && entries.length > offset + 20)
+		console.log(`next offset ${offset + 20} of ${entries.length}`);
 	if (command === "status" && selected.length !== 1)
 		throw new Error("alias not found");
 	await list(selected);

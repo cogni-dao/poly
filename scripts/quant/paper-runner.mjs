@@ -124,14 +124,7 @@ async function context(dir) {
 	);
 	return { spec, owner, key };
 }
-async function enrolled(ctx) {
-	const row = await request("/api/v1/poly/paper-account", ctx.key);
-	assert(
-		verifyEnrollment(row.experiment, ctx.spec),
-		"enrollment missing or changed",
-	);
-}
-async function controls(ctx) {
+async function controlInventory(ctx) {
 	const q = new URLSearchParams({ billing_account_id: ctx.owner.account });
 	const result = await request(`/api/v1/poly/account/algorithms?${q}`, ctx.key);
 	assert(
@@ -141,10 +134,23 @@ async function controls(ctx) {
 			Array.isArray(result.algorithms),
 		"control scope unknown",
 	);
-	return result.algorithms;
+	return result;
 }
-async function command(dir, ctx, action, revision, config) {
-	const body = {
+async function enrolled(ctx) {
+	const result = await controlInventory(ctx);
+	assert(
+		verifyEnrollment(result.experiment, ctx.spec),
+		"enrollment missing or changed",
+	);
+}
+async function controls(ctx) {
+	return (await controlInventory(ctx)).algorithms;
+}
+export async function command(dir, ctx, action, revision, config) {
+	const name = `${action}-${revision}`;
+	const pending = join(dir, `${name}-pending.json`),
+		completed = join(dir, `${name}-response.json`);
+	let body = {
 		billing_account_id: ctx.owner.account,
 		algorithm_id: algorithm,
 		action,
@@ -152,16 +158,46 @@ async function command(dir, ctx, action, revision, config) {
 		idempotency_key: `paper-${action}-${randomUUID()}`,
 		...(config ? { config } : {}),
 	};
-	const name = `${action}-${revision}`;
-	await save(join(dir, `${name}-pending.json`), body);
+	try {
+		await save(pending, body);
+	} catch (e) {
+		if (e.code !== "EEXIST" || action !== "disable") throw e;
+		body = await read(pending);
+		assert(
+			body.billing_account_id === ctx.owner.account &&
+				body.algorithm_id === algorithm &&
+				body.action === action &&
+				body.expected_revision === revision &&
+				typeof body.idempotency_key === "string",
+			"pending command mismatch",
+		);
+	}
+	try {
+		const previous = await read(completed);
+		assert(previous.revision === revision + 1, "unexpected command revision");
+		return previous;
+	} catch (e) {
+		if (e.code !== "ENOENT") throw e;
+	}
 	const response = await request(
 		"/api/v1/poly/account/algorithms",
 		ctx.key,
 		body,
 	);
-	await save(join(dir, `${name}-response.json`), response);
 	assert(response.revision === revision + 1, "unexpected command revision");
+	try {
+		await save(completed, response);
+	} catch (e) {
+		if (e.code !== "EEXIST") throw e;
+	}
 	return response;
+}
+export async function requireCapability(buildSha) {
+	const version = await request("/version");
+	assert(
+		version.buildSha === buildSha,
+		"reviewed build mismatch before registration",
+	);
 }
 async function enroll(root, input) {
 	const info = await stat(root);
@@ -171,6 +207,7 @@ async function enroll(root, input) {
 	);
 	const spec = validate(await read(input)),
 		dir = join(root, spec.alias);
+	await requireCapability(spec.buildSha);
 	// The exclusive directory and marker quarantine ambiguous registration, including process crashes.
 	await mkdir(dir, { mode: 0o700 });
 	await save(join(dir, "spec.json"), spec);
@@ -336,6 +373,200 @@ async function stop(dir, ctx, forceFence = false) {
 		return;
 	await command(dir, ctx, "disable", row.revision);
 }
+export function reconcileEvidence(
+	ctx,
+	row,
+	portfolio,
+	attempts,
+	pnl,
+	log,
+	start,
+	end,
+) {
+	const stopped =
+		row?.desiredEnabled === false &&
+		row.stopStatus === "confirmed" &&
+		row.observation?.observedRevision === row.revision &&
+		row.observation?.status === "STOPPED";
+	const base = {
+		status: "incomplete",
+		stopped,
+		reason: "missing or inconsistent evidence",
+	};
+	if (
+		!stopped ||
+		portfolio?.overview?.account_kind !== "paper" ||
+		portfolio.overview.open_orders !== 0 ||
+		attempts?.billing_account_id !== ctx.owner.account ||
+		attempts.mode !== "paper" ||
+		attempts.outcome !== "all" ||
+		attempts.since !== start ||
+		attempts.until !== end ||
+		attempts.completeness?.complete !== true ||
+		attempts.completeness?.attempts_missing_ledger_row !== 0 ||
+		attempts.next_cursor !== null ||
+		attempts.truncated !== false ||
+		!Array.isArray(attempts.attempts) ||
+		pnl?.billing_account_id !== ctx.owner.account ||
+		pnl.mode !== "paper" ||
+		pnl.window_start !== start ||
+		pnl.window_end !== end ||
+		pnl.activity?.as_of_complete !== true ||
+		pnl.activity?.execution_window_complete !== true ||
+		!Array.isArray(log?.lines)
+	)
+		return base;
+	const placed = attempts.attempts.filter(
+		(x) => x.decision?.outcome === "placed",
+	);
+	const ids = placed.map((x) => x.executed?.order_id);
+	if (
+		ids.length === 0 ||
+		new Set(ids).size !== ids.length ||
+		ids.some((id) => typeof id !== "string") ||
+		pnl.orders?.placed !== ids.length ||
+		(ctx.spec.stopPolicy === "first_order" && ids.length !== 1)
+	)
+		return base;
+	if (
+		!placed.every(
+			(x) =>
+				x.mode === "paper" &&
+				x.market_id?.includes(ctx.spec.config.market.conditionId) &&
+				x.algorithm?.availability === "observed" &&
+				x.algorithm.algorithm_version_id === ctx.spec.version &&
+				x.algorithm.config_hash === ctx.spec.configDigest &&
+				x.algorithm.input_snapshot_id &&
+				Array.isArray(x.intended?.quotes) &&
+				x.intended.quotes.some(
+					(quote) =>
+						ctx.spec.tokenIds.includes(quote.token_id) &&
+						quote.side === "BUY" &&
+						quote.size_usdc > 0,
+				) &&
+				x.executed?.availability === "observed" &&
+				x.executed?.status === "canceled",
+		)
+	)
+		return base;
+	const events = log.lines.flatMap((x) => {
+		try {
+			const r = JSON.parse(x.line);
+			return r.env === "preview" &&
+				r.buildSha === ctx.spec.buildSha &&
+				ids.includes(r.order_id)
+				? [r]
+				: [];
+		} catch {
+			return [];
+		}
+	});
+	for (const id of ids) {
+		const placements = events.filter(
+			(x) => x.order_id === id && x.event?.endsWith(".place_order.complete"),
+		);
+		const cancellations = events.filter(
+			(x) => x.order_id === id && x.event?.endsWith(".cancel_order.complete"),
+		);
+		if (
+			placements.length !== 1 ||
+			cancellations.length !== 1 ||
+			placements[0].status !== "open" ||
+			placements[0].side !== "BUY" ||
+			!(placements[0].size_usdc > 0 && placements[0].size_usdc <= 8) ||
+			!placements[0].client_order_id ||
+			placements[0].client_order_id !== cancellations[0].client_order_id
+		)
+			return base;
+	}
+	return {
+		status: "incomplete",
+		receiptStatus: "matched",
+		stopped: true,
+		orders: ids.length,
+		window: { start, end },
+		ledgerAttempts: placed.map((x) => ({
+			attemptId: x.attempt_id,
+			decision: x.decision,
+			intended: x.intended,
+			algorithm: x.algorithm,
+			executed: x.executed,
+		})),
+		venueReceipts: events,
+		reason:
+			"ledger and supplied venue receipts match; native book decision still requires independent verification",
+	};
+}
+async function reconcile(dir, ctx, logFile) {
+	let result = { status: "incomplete", reason: "reconciliation unavailable" };
+	try {
+		let row;
+		for (let i = 0; i < 3; i++) {
+			const rows = await controls(ctx);
+			row = rows.length === 1 ? rows[0] : null;
+			if (
+				row?.desiredEnabled === false &&
+				row.stopStatus === "confirmed" &&
+				row.observation?.observedRevision === row.revision &&
+				row.observation?.status === "STOPPED"
+			)
+				break;
+			if (i < 2)
+				await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+		}
+		const started = await read(join(dir, "run-started.json"));
+		const start = started.at,
+			end = new Date().toISOString();
+		const account = new URLSearchParams({
+			billing_account_id: ctx.owner.account,
+		});
+		const query = new URLSearchParams({
+			billing_account_id: ctx.owner.account,
+			algorithm_id: algorithm,
+			mode: "paper",
+			outcome: "all",
+			since: start,
+			until: end,
+			limit: "200",
+		});
+		const pnlQuery = new URLSearchParams({
+			billing_account_id: ctx.owner.account,
+			algorithm_id: algorithm,
+			mode: "paper",
+			window_start: start,
+			window_end: end,
+		});
+		const [portfolio, attempts, pnl] = await Promise.all([
+			request(`/api/v1/poly/account/portfolio-snapshot?${account}`, ctx.key),
+			request(`/api/v1/poly/account/recent-attempts?${query}`, ctx.key),
+			request(`/api/v1/poly/account/algorithm-net-pnl?${pnlQuery}`, ctx.key),
+		]);
+		let log = null;
+		if (logFile) {
+			const info = await stat(logFile);
+			assert(info.size <= 2 * 1024 * 1024, "venue log exceeds 2 MiB");
+			log = await read(logFile);
+		}
+		result = reconcileEvidence(
+			ctx,
+			row,
+			portfolio,
+			attempts,
+			pnl,
+			log,
+			start,
+			end,
+		);
+	} catch {
+		/* Persist a conservative result without leaking credentials or account details. */
+	}
+	await save(join(dir, `reconciliation-${randomUUID()}.json`), {
+		...result,
+		at: new Date().toISOString(),
+	});
+	console.log(`${result.status}: ${result.reason}`);
+	return result;
+}
 async function main() {
 	if (process.argv[2] === "--help" || process.argv[2] === "-h") {
 		console.log(`Preview paper experiments: https://poly.cognidao.org/knowledge/preview-paper-experiments
@@ -345,7 +576,7 @@ node scripts/quant/paper-runner.mjs make-spec <private-root> <draft.json> > <pin
 node scripts/quant/paper-runner.mjs enroll <private-root> <pinned.json>
 node scripts/quant/paper-runner.mjs start <private-root> <alias>
 node scripts/quant/paper-runner.mjs stop <private-root> <alias>
-node scripts/quant/paper-runner.mjs reconcile <private-root> <alias>
+node scripts/quant/paper-runner.mjs reconcile <private-root> <alias> [venue-log.json]
 node scripts/quant/paper-experiments.mjs list-root <private-root>
 
 Keep the owner credential private. Uncertain registration quarantines the alias; never retry it. A run never resumes after interruption. Reconcile owned venue orders and ledger receipts separately: a confirmed control stop does not prove cancellation.`);
@@ -379,25 +610,18 @@ Keep the owner credential private. Uncertain registration quarantines the alias;
 	const dir = join(root, arg),
 		ctx = { ...(await context(dir)), dir };
 	if (action === "stop") {
-		await stop(dir, ctx);
-		console.log(
-			"Disable submitted or confirmed; venue reconciliation still required",
-		);
+		try {
+			await stop(dir, ctx);
+		} finally {
+			await reconcile(dir, ctx, process.argv[5]);
+		}
 		return;
 	}
 	if (action === "reconcile") {
-		const rows = await controls(ctx),
-			row = rows[0];
-		console.log(
-			row?.desiredEnabled === false &&
-				row.stopStatus === "confirmed" &&
-				row.observation?.observedRevision === row.revision &&
-				row.observation?.status === "STOPPED"
-				? "Control STOPPED; venue order receipts remain unverified"
-				: "Control state unknown or stopping; venue order receipts remain unverified",
-		);
+		await reconcile(dir, ctx, process.argv[5]);
 		return;
 	}
+
 	validate(ctx.spec);
 	const row = await preflight(ctx);
 	// A marker before enable makes every ambiguous attempt non-restartable.
@@ -438,10 +662,11 @@ Keep the owner credential private. Uncertain registration quarantines the alias;
 			await enrolled(ctx);
 		}
 	} finally {
-		await stop(dir, ctx, !enableAccepted);
-		console.log(
-			"Run ended; reconcile control and venue order receipts before considering it stopped",
-		);
+		try {
+			await stop(dir, ctx, !enableAccepted);
+		} finally {
+			await reconcile(dir, ctx);
+		}
 	}
 }
 if (

@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+// @ts-expect-error The executable is an untyped JavaScript CLI.
+import {
+	command,
+	reconcileEvidence,
+	requireCapability,
+} from "../../../../scripts/quant/paper-runner.mjs";
+
+afterEach(() => vi.unstubAllGlobals());
+describe("paper runner safety", () => {
+	it("replays the identical disable key after an uncertain submission", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "paper-runner-"));
+		const bodies: string[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: unknown, init: { body: string }) => {
+				bodies.push(init.body);
+				if (bodies.length === 1) throw new Error("timeout");
+				return { ok: true, json: async () => ({ revision: 3 }) };
+			}),
+		);
+		const ctx = { owner: { account: "account" }, key: "secret" };
+		try {
+			await expect(command(dir, ctx, "disable", 2)).rejects.toThrow("timeout");
+			await command(dir, ctx, "disable", 2);
+			expect(bodies[1]).toBe(bodies[0]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+	it("refuses registration on a different build", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockResolvedValueOnce({
+				ok: true,
+				json: async () => ({ buildSha: "other" }),
+			}),
+		);
+		await expect(requireCapability("reviewed")).rejects.toThrow(
+			"build mismatch",
+		);
+	});
+	it.each(["first_order", "continuous"])(
+		"requires matching ledger and venue receipts for %s",
+		(stopPolicy) => {
+			const ctx = {
+				owner: { account: "account" },
+				spec: {
+					stopPolicy,
+					tokenIds: ["token", "other"],
+					buildSha: "build",
+					version: "version",
+					configDigest: "digest",
+					config: { market: { conditionId: "condition" } },
+				},
+			};
+			const row = {
+				desiredEnabled: false,
+				stopStatus: "confirmed",
+				revision: 2,
+				observation: { observedRevision: 2, status: "STOPPED" },
+			};
+			const portfolio = { overview: { account_kind: "paper", open_orders: 0 } };
+			const attempts = {
+				billing_account_id: "account",
+				mode: "paper",
+				outcome: "all",
+				since: "start",
+				until: "end",
+				completeness: { complete: true, attempts_missing_ledger_row: 0 },
+				next_cursor: null,
+				truncated: false,
+				attempts: [
+					{
+						mode: "paper",
+						market_id: "condition",
+						algorithm: {
+							availability: "observed",
+							algorithm_version_id: "version",
+							config_hash: "digest",
+							input_snapshot_id: "snapshot",
+						},
+						decision: { outcome: "placed" },
+						intended: {
+							quotes: [{ token_id: "token", side: "BUY", size_usdc: 5 }],
+						},
+						executed: {
+							availability: "observed",
+							order_id: "order",
+							status: "canceled",
+						},
+					},
+				],
+			};
+			const pnl = {
+				billing_account_id: "account",
+				mode: "paper",
+				window_start: "start",
+				window_end: "end",
+				activity: { as_of_complete: true, execution_window_complete: true },
+				orders: { placed: 1 },
+			};
+			const event = (event: string) =>
+				JSON.stringify({
+					event,
+					env: "preview",
+					buildSha: "build",
+					order_id: "order",
+					client_order_id: "client",
+					status: "open",
+					side: "BUY",
+					size_usdc: 5,
+				});
+			const log = {
+				lines: [
+					{ line: event("paper.place_order.complete") },
+					{ line: event("paper.cancel_order.complete") },
+				],
+			};
+			expect(
+				reconcileEvidence(
+					ctx,
+					row,
+					portfolio,
+					attempts,
+					pnl,
+					log,
+					"start",
+					"end",
+				).receiptStatus,
+			).toBe("matched");
+			expect(
+				reconcileEvidence(
+					ctx,
+					row,
+					portfolio,
+					attempts,
+					pnl,
+					{ lines: log.lines.slice(0, 1) },
+					"start",
+					"end",
+				).status,
+			).toBe("incomplete");
+			expect(
+				reconcileEvidence(
+					ctx,
+					row,
+					{ overview: { account_kind: "paper", open_orders: 1 } },
+					attempts,
+					pnl,
+					log,
+					"start",
+					"end",
+				).status,
+			).toBe("incomplete");
+		},
+	);
+});
