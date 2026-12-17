@@ -7567,4 +7567,659 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 		await hoLane.stop("handover");
 		expect(runtimeRows.get(COND_HANDOVER_STAGE)?.phase).toBe("prepared");
 	});
+
+	it("propagates revision through disable->enable/handover, clears boot-off staged entries, and delays warmPromotionSettled until hydrated", async () => {
+		const flushMicrotasks = async () => {
+			await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+			for (let i = 0; i < 6; i++) await Promise.resolve();
+		};
+		const makeStore = (
+			rows: Map<string, Record<string, unknown>>,
+			opts?: { onLoad?: () => Promise<void> | void },
+		): import("@/features/algorithms/market-maker/runtime").MakerRuntimeStateStore => ({
+			loadState: async (key) => {
+				await opts?.onLoad?.();
+				return [...rows.values()].filter(
+					(r) =>
+						r.billingAccountId === key.billingAccountId &&
+						r.environment === key.environment &&
+						r.algorithmId === key.algorithmId &&
+						r.controlRevision === key.controlRevision &&
+						r.configHash === key.configHash &&
+						r.plannerDigest === key.plannerDigest,
+				) as never;
+			},
+			listActiveForRecovery: async () => [],
+			upsertCondition: async (row) => {
+				rows.set(row.conditionId, { ...row, updatedAt: new Date() });
+			},
+			clearActiveForAccount: async () => {
+				for (const [k, v] of rows) {
+					if (v.phase === "active") {
+						rows.set(k, { ...v, phase: "spent", enteredAtMs: null });
+					}
+				}
+			},
+			pruneExpired: async () => 0,
+		});
+		const silentLogger = {
+			debug: () => {},
+			info: () => {},
+			warn: () => {},
+			error: () => {},
+			child() {
+				return this;
+			},
+		} as never;
+
+		const baseNow = 1_700_400_000_000;
+		const makeMarket = (
+			conditionId: string,
+			period: string | null,
+			opts?: { startMs?: number; endMs?: number; ended?: boolean },
+		): MarketMakerGameMarket => ({
+			conditionId,
+			eventId: `evt-${conditionId.slice(0, 8)}`,
+			eventSlug: `nba-${conditionId.slice(0, 8)}`,
+			marketSlug: `nba-${conditionId.slice(0, 8)}-ml`,
+			sportTag: "nba",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: opts?.ended ?? false,
+			tokens: TOKENS,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			liquidityUsd: 50_000,
+			bestBid: 0.48,
+			bestAsk: 0.5,
+			volumeUsd: 20_000,
+			endDate: new Date(opts?.endMs ?? baseNow + 3_600_000).toISOString(),
+			state: {
+				teams: [],
+				period,
+				ended: opts?.ended ?? false,
+				score: null,
+				startedAt: new Date(opts?.startMs ?? baseNow + 10_000).toISOString(),
+				finishedAt: null,
+				sport: "nba",
+			},
+		});
+
+		// 1. Disable->Enable & Disable->Handover revision propagation + orphan cancel ordering
+		const rows1 = new Map<string, Record<string, unknown>>();
+		const COND_PREP =
+			"0xaaaa2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186731";
+		const COND_WARM =
+			"0xbbbb2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186732";
+		const store1 = makeStore(rows1);
+		await store1.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_PREP,
+			controlRevision: 1,
+			configHash: "cfg-rev",
+			plannerDigest: "dig-rev",
+			phase: "prepared",
+			eventId: "evt-prep",
+			eventSlug: "nba-prep",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow + 60_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		await store1.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_WARM,
+			controlRevision: 1,
+			configHash: "cfg-rev",
+			plannerDigest: "dig-rev",
+			phase: "active",
+			eventId: "evt-warm",
+			eventSlug: "nba-warm",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow - 600_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 900_000,
+			enteredAtMs: baseNow - 500_000,
+			spentUntilMs: baseNow + 10_000_000,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		const halts1: Array<{ reason: string | null; revision: number }> = [];
+		const cancelled1: string[] = [];
+		const started1: string[] = [];
+		const lane1 = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:disrev",
+				maxMarkets: 2,
+				config: { ...LANE.config, observationSlots: 3 },
+			},
+			now: () => baseNow,
+			stateStore: store1,
+			controlStore: {
+				getObservation: async () => ({
+					observedRevision: 1,
+					leaderEpoch: 1,
+					buildSha: "sha",
+					stopStatus: "ENABLED",
+					observedAt: new Date(),
+					haltReason: "night_loss_stop",
+					haltNightStartMs: marketMakerNightStartMs(baseNow),
+					haltRevision: 1,
+					haltRiskStartMs: null,
+					haltLossBudgetUsd: null,
+				}),
+				setHaltState: async (_k, h) => {
+					halts1.push({ reason: h.reason, revision: h.revision });
+				},
+			},
+			controlRevision: 1,
+			configHash: "cfg-rev",
+			plannerDigest: "dig-rev",
+			listUniverse: async () => ({
+				markets: [
+					withNormalizedLifecycle(
+						makeMarket(COND_PREP, null, { startMs: baseNow + 60_000 }),
+						baseNow,
+					),
+				],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => ({
+				current: () => ({
+					conditionId: a.conditionId,
+					tokens: TOKENS.map((t) => ({
+						...t,
+						book: {
+							...required(top(t.tokenId, 0.48, 0.5).book),
+							observedAtMs: baseNow,
+						},
+						metadata: { ...RULES, observedAtMs: baseNow },
+					})),
+					game: makeMarket(a.conditionId, null, { startMs: baseNow + 60_000 })
+						.state,
+				}),
+				subscribe: () => () => {},
+				refresh: async () => {},
+				stop: () => {},
+			}),
+			startJob: (a) => {
+				started1.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			cancelMarketOrders: async (cid) => {
+				cancelled1.push(cid);
+			},
+			captureExecution: () => () => true,
+			logger: silentLogger,
+			selectEveryMs: 60_000,
+			setTimeout: (() =>
+				1 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await flushMicrotasks();
+		await lane1.setExecution(false, "cancel_orders", 2);
+		await flushMicrotasks();
+		expect(cancelled1).toEqual([COND_WARM]);
+		expect(rows1.get(COND_WARM)?.phase).toBe("spent");
+		expect(rows1.get(COND_PREP)?.phase).toBe("prepared");
+		expect(rows1.get(COND_PREP)?.controlRevision).toBe(2);
+		expect(halts1).toContainEqual({ reason: "night_loss_stop", revision: 2 });
+
+		// Enable at same rev 2 then handover: COND_PREP stays at r2 and COND_WARM never starts.
+		await lane1.setExecution(true, "cancel_orders", 2);
+		await lane1.stop("handover");
+		expect(started1).toEqual([]);
+		expect(rows1.get(COND_PREP)?.phase).toBe("prepared");
+		expect(rows1.get(COND_PREP)?.controlRevision).toBe(2);
+
+		// Also verify direct disable("cancel_orders", 2) -> stop("handover") stamps COND_PREP at r2.
+		const rows1b = new Map<string, Record<string, unknown>>([
+			[
+				COND_PREP,
+				{ ...rows1.get(COND_PREP), controlRevision: 1, phase: "prepared" },
+			],
+		]);
+		const lane1b = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:disho",
+				maxMarkets: 1,
+				config: { ...LANE.config, observationSlots: 2 },
+			},
+			now: () => baseNow,
+			stateStore: makeStore(rows1b),
+			controlStore: { getObservation: async () => null },
+			controlRevision: 1,
+			configHash: "cfg-rev",
+			plannerDigest: "dig-rev",
+			listUniverse: async () => ({
+				markets: [
+					withNormalizedLifecycle(
+						makeMarket(COND_PREP, null, { startMs: baseNow + 60_000 }),
+						baseNow,
+					),
+				],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => ({
+				current: () => ({
+					conditionId: a.conditionId,
+					tokens: TOKENS.map((t) => ({
+						...t,
+						book: {
+							...required(top(t.tokenId, 0.48, 0.5).book),
+							observedAtMs: baseNow,
+						},
+						metadata: { ...RULES, observedAtMs: baseNow },
+					})),
+					game: makeMarket(a.conditionId, null, { startMs: baseNow + 60_000 })
+						.state,
+				}),
+				subscribe: () => () => {},
+				refresh: async () => {},
+				stop: () => {},
+			}),
+			startJob: () => ({ state: () => "resting", stop: async () => {} }),
+			captureExecution: () => () => true,
+			logger: silentLogger,
+			selectEveryMs: 60_000,
+			setTimeout: (() =>
+				1 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await flushMicrotasks();
+		await lane1b.setExecution(false, "cancel_orders", 2);
+		await lane1b.stop("handover");
+		expect(rows1b.get(COND_PREP)?.phase).toBe("prepared");
+		expect(rows1b.get(COND_PREP)?.controlRevision).toBe(2);
+
+		// 2. Boot Off-flip clears staged pendingReadyEntries so stale mid-game markets do not admit later
+		const COND_BOOT_OFF =
+			"0xcccc2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186733";
+		const rows2 = new Map<string, Record<string, unknown>>();
+		let bootOffPeriod: string | null = null;
+		let bootOffClock = baseNow;
+		let bootOffGameCb: (() => void) | undefined;
+		const started2: string[] = [];
+		const makeBootOffMarket = () =>
+			makeMarket(COND_BOOT_OFF, bootOffPeriod, { startMs: baseNow + 10_000 });
+		const lane2 = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:bootoff",
+				maxMarkets: 1,
+				config: { ...LANE.config, observationSlots: 2 },
+			},
+			now: () => bootOffClock,
+			stateStore: makeStore(rows2),
+			controlStore: { getObservation: async () => null },
+			controlRevision: 1,
+			configHash: "cfg-bootoff",
+			plannerDigest: "dig-bootoff",
+			initialDesiredEnabled: true,
+			listUniverse: async () => ({
+				markets: [withNormalizedLifecycle(makeBootOffMarket(), bootOffClock)],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: () => ({
+				current: () => ({
+					conditionId: COND_BOOT_OFF,
+					tokens: TOKENS.map((t) => ({
+						...t,
+						book: {
+							...required(top(t.tokenId, 0.48, 0.5).book),
+							observedAtMs: bootOffClock,
+						},
+						metadata: { ...RULES, observedAtMs: bootOffClock },
+					})),
+					game: withNormalizedLifecycle(makeBootOffMarket(), bootOffClock)
+						.state,
+				}),
+				gameObservation: () => ({
+					observedAtMs: bootOffClock,
+					market: withNormalizedLifecycle(makeBootOffMarket(), bootOffClock),
+				}),
+				subscribe: () => () => {},
+				subscribeGame: (cb) => {
+					bootOffGameCb = cb;
+					return () => {
+						bootOffGameCb = undefined;
+					};
+				},
+				refresh: async () => {},
+				stop: () => {},
+			}),
+			startJob: (a) => {
+				started2.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: silentLogger,
+			selectEveryMs: 60_000,
+			setTimeout: (() =>
+				1 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await flushMicrotasks();
+		// Market crosses live while !hasSeenExecutionSet -> staged in pendingReadyEntries.
+		bootOffClock = baseNow + 15_000;
+		bootOffPeriod = "1Q";
+		bootOffGameCb?.();
+		expect(started2).toEqual([]);
+		await lane2.setExecution(false, "cancel_orders", 2);
+		expect(rows2.get(COND_BOOT_OFF)?.phase).toBe("disarmed");
+		await lane2.setExecution(true, "cancel_orders", 3);
+		expect(started2).toEqual([]);
+		await lane2.stop("handover");
+
+		// 3a. Transient loadState failure retry in tick() must keep warmPromotionSettled=false until hydrated promotion runs
+		const COND_ENDED =
+			"0xdddd2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186734";
+		const COND_KICK_PREP =
+			"0xeeee2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186735";
+		const rows3a = new Map<string, Record<string, unknown>>();
+		let loadFail3a = true;
+		const store3a = makeStore(rows3a, {
+			onLoad: async () => {
+				if (loadFail3a) {
+					loadFail3a = false;
+					throw new Error("transient_read_error");
+				}
+			},
+		});
+		await store3a.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_ENDED,
+			controlRevision: 1,
+			configHash: "cfg-3a",
+			plannerDigest: "dig-3a",
+			phase: "active",
+			eventId: "evt-ended",
+			eventSlug: "nba-ended",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow - 7_200_000,
+			endMs: baseNow + 60_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 7_500_000,
+			enteredAtMs: baseNow - 7_100_000,
+			spentUntilMs: baseNow + 10_000_000,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		await store3a.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_KICK_PREP,
+			controlRevision: 1,
+			configHash: "cfg-3a",
+			plannerDigest: "dig-3a",
+			phase: "prepared",
+			eventId: "evt-kick",
+			eventSlug: "nba-kick",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow + 10_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		let kick3aPeriod: string | null = null;
+		let kick3aClock = baseNow;
+		let kick3aGameCb: (() => void) | undefined;
+		let tick3a: (() => void) | undefined;
+		let releaseRisk3a!: () => void;
+		let pauseNextRiskRead3a = false;
+		const started3a: string[] = [];
+		const cancelled3a: string[] = [];
+		const lane3a = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:retry3a",
+				maxMarkets: 1,
+				config: { ...LANE.config, observationSlots: 2 },
+				risk: {
+					canaryStartMs: baseNow - 86_400_000,
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 200,
+				},
+			},
+			now: () => kick3aClock,
+			stateStore: store3a,
+			controlStore: { getObservation: async () => null },
+			controlRevision: 1,
+			configHash: "cfg-3a",
+			plannerDigest: "dig-3a",
+			initialDesiredEnabled: true,
+			readRisk: async () => {
+				if (pauseNextRiskRead3a) {
+					pauseNextRiskRead3a = false;
+					await new Promise<void>((resolve) => {
+						releaseRisk3a = resolve;
+					});
+				}
+				return {
+					nightStartMs: marketMakerNightStartMs(kick3aClock),
+					nightLossUsd: 0,
+					totalLossUsd: 0,
+					openCostUsd: 0,
+					openMarkets: 0,
+					unsettledFills: 0,
+				};
+			},
+			listUniverse: async () => ({
+				markets: [
+					withNormalizedLifecycle(
+						makeMarket(COND_KICK_PREP, kick3aPeriod, {
+							startMs: baseNow + 10_000,
+						}),
+						kick3aClock,
+					),
+				],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => {
+				const isEnded = a.conditionId === COND_ENDED;
+				const m = isEnded
+					? makeMarket(COND_ENDED, "Final", {
+							startMs: baseNow - 7_200_000,
+							ended: true,
+						})
+					: makeMarket(COND_KICK_PREP, kick3aPeriod, {
+							startMs: baseNow + 10_000,
+						});
+				return {
+					current: () => ({
+						conditionId: a.conditionId,
+						tokens: TOKENS.map((t) => ({
+							...t,
+							book: {
+								...required(top(t.tokenId, 0.48, 0.5).book),
+								observedAtMs: kick3aClock,
+							},
+							metadata: { ...RULES, observedAtMs: kick3aClock },
+						})),
+						game: isEnded
+							? m.state
+							: withNormalizedLifecycle(m, kick3aClock).state,
+					}),
+					gameObservation: () => ({
+						observedAtMs: kick3aClock,
+						market: isEnded ? m : withNormalizedLifecycle(m, kick3aClock),
+					}),
+					subscribe: () => () => {},
+					subscribeGame: (cb) => {
+						if (!isEnded) kick3aGameCb = cb;
+						return () => {
+							if (!isEnded) kick3aGameCb = undefined;
+						};
+					},
+					refresh: async () => {},
+					stop: () => {},
+				};
+			},
+			startJob: (a) => {
+				started3a.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			cancelMarketOrders: async (cid) => {
+				cancelled3a.push(cid);
+			},
+			captureExecution: () => () => true,
+			logger: silentLogger,
+			selectEveryMs: 60_000,
+			setTimeout: ((fn: () => void) => {
+				tick3a = fn;
+				return 1 as unknown as ReturnType<typeof setTimeout>;
+			}) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await flushMicrotasks();
+		// Attempt 1 failed inside ensureHydrated() on boot tick; enable retries hydration.
+		loadFail3a = true;
+		await lane3a.setExecution(true);
+		expect(started3a).toEqual([]);
+		// On retry tick, pause at readRisk() after ensureHydrated succeeds so COND_KICK_PREP fires kickoff mid-await.
+		pauseNextRiskRead3a = true;
+		tick3a?.();
+		await flushMicrotasks();
+		kick3aClock = baseNow + 15_000;
+		kick3aPeriod = "1Q";
+		kick3aGameCb?.();
+		expect(rows3a.get(COND_KICK_PREP)?.phase).toBe("prepared");
+		releaseRisk3a();
+		await flushMicrotasks();
+		expect(cancelled3a).toEqual([COND_ENDED]);
+		expect(rows3a.get(COND_ENDED)?.phase).toBe("finished");
+		expect(started3a).toEqual([COND_KICK_PREP]);
+		await lane3a.stop("handover");
+
+		// 3b. getObservation transient failure prevents warm active start until retry hydrates sticky halt
+		const rows3b = new Map<string, Record<string, unknown>>();
+		const store3b = makeStore(rows3b);
+		const COND_WARM_3B =
+			"0xffff2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186736";
+		await store3b.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_WARM_3B,
+			controlRevision: 1,
+			configHash: "cfg-3b",
+			plannerDigest: "dig-3b",
+			phase: "active",
+			eventId: "evt-3b",
+			eventSlug: "nba-3b",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow - 600_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 900_000,
+			enteredAtMs: baseNow - 500_000,
+			spentUntilMs: baseNow + 10_000_000,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		let obsCalls3b = 0;
+		let tick3b: (() => void) | undefined;
+		const started3b: string[] = [];
+		const cancelled3b: string[] = [];
+		const lane3b = startMarketMakerLane({
+			lane: { ...LANE, lane: "candidate-a:retry3b", maxMarkets: 1 },
+			now: () => baseNow,
+			stateStore: store3b,
+			controlStore: {
+				getObservation: async () => {
+					obsCalls3b += 1;
+					if (obsCalls3b <= 2) {
+						throw new Error("transient_obs_error");
+					}
+					return {
+						observedRevision: 1,
+						leaderEpoch: 1,
+						buildSha: "sha",
+						stopStatus: "ENABLED",
+						observedAt: new Date(),
+						haltReason: "night_loss_stop",
+						haltNightStartMs: marketMakerNightStartMs(baseNow),
+						haltRevision: 1,
+						haltRiskStartMs: null,
+						haltLossBudgetUsd: null,
+					};
+				},
+			},
+			controlRevision: 1,
+			configHash: "cfg-3b",
+			plannerDigest: "dig-3b",
+			listUniverse: async () => ({
+				markets: [],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: () => {
+				throw new Error("warm-active under sticky halt must not boot feed");
+			},
+			startJob: (a) => {
+				started3b.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			cancelMarketOrders: async (cid) => {
+				cancelled3b.push(cid);
+			},
+			captureExecution: () => () => true,
+			logger: silentLogger,
+			selectEveryMs: 60_000,
+			setTimeout: ((fn: () => void) => {
+				tick3b = fn;
+				return 1 as unknown as ReturnType<typeof setTimeout>;
+			}) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await flushMicrotasks();
+		await lane3b.setExecution(true);
+		expect(started3b).toEqual([]);
+		tick3b?.();
+		await flushMicrotasks();
+		expect(started3b).toEqual([]);
+		expect(cancelled3b).toEqual([COND_WARM_3B]);
+		expect(rows3b.get(COND_WARM_3B)?.phase).toBe("spent");
+		await lane3b.stop("handover");
+	});
 });

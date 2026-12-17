@@ -528,4 +528,64 @@ describe("job-leader-elector state machine", () => {
 			"dispose2",
 		]);
 	});
+
+	it("does not dispose the lock while stopJobs drain is running when an in-flight probe rejects", async () => {
+		const logger = makeLogger();
+		const events: string[] = [];
+		let rejectProbe!: (err: Error) => void;
+		let resolveStopJobs!: () => void;
+		let calls = 0;
+		const s: FakeSession = {
+			acquireResults: [],
+			acquireCalls: 0,
+			disposed: false,
+			tryAcquire: async () => {
+				calls += 1;
+				s.acquireCalls += 1;
+				if (calls === 1) return true;
+				return new Promise<boolean>((_resolve, reject) => {
+					rejectProbe = reject;
+				});
+			},
+			dispose: async () => {
+				s.disposed = true;
+				events.push("dispose");
+			},
+		};
+		const { handle } = start({
+			sessions: [s],
+			startJobs: () => events.push("start"),
+			stopJobs: async () => {
+				events.push("stop_start");
+				await new Promise<void>((resolve) => {
+					resolveStopJobs = resolve;
+				});
+				events.push("stop_end");
+			},
+			logger,
+		});
+		await flushMicrotasks();
+		expect(handle.isLeader()).toBe(true);
+
+		// Kick off heartbeat probe #2 so it sits in-flight.
+		await advance(HEARTBEAT_MS);
+		expect(calls).toBe(2);
+
+		// Initiate graceful stop() so stopJobs blocks in draining.
+		const stopPromise = handle.stop();
+		await flushMicrotasks();
+		expect(events).toEqual(["start", "stop_start"]);
+		expect(s.disposed).toBe(false);
+
+		// In-flight probe failure during drain must NOT prematurely dispose the lock session.
+		rejectProbe(new Error("socket died during drain"));
+		await flushMicrotasks();
+		expect(events).toEqual(["start", "stop_start"]);
+		expect(s.disposed).toBe(false);
+
+		// Only after stopJobs resolves may disposeSession() release the lock.
+		resolveStopJobs();
+		await stopPromise;
+		expect(events).toEqual(["start", "stop_start", "stop_end", "dispose"]);
+	});
 });

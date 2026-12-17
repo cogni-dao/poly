@@ -44,6 +44,64 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 		expect(writerClient).not.toHaveBeenCalled();
 		expect(writerExecute).not.toHaveBeenCalled();
 	});
+
+	it("writes setHaltState through writerDb with revision fence and reads getObservation from readDb.$client", async () => {
+		const writerExecute = vi.fn(async () => ({ rowCount: 1 }));
+		const writerClient = Object.assign(vi.fn(), {});
+		const observedAt = new Date("2026-12-17T00:00:00.000Z");
+		const readClient = Object.assign(
+			vi.fn(async () => [
+				{
+					observed_revision: 4,
+					leader_epoch: 2,
+					build_sha: "sha-123",
+					stop_status: "ENABLED",
+					observed_at: observedAt,
+					halt_reason: "night_loss_stop",
+					halt_night_start_ms: "1700000000000",
+					halt_revision: 4,
+					halt_risk_start_ms: null,
+					halt_loss_budget_usd: null,
+				},
+			]),
+			{},
+		);
+		const store = createMakerControlStore(
+			{ execute: writerExecute, $client: writerClient } as never,
+			{ $client: readClient } as never,
+		);
+		const key = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+		};
+		await store.setHaltState?.(key, {
+			reason: "night_loss_stop",
+			nightStartMs: 1_700_000_000_000,
+			revision: 4,
+			riskStartMs: null,
+			lossBudgetUsd: null,
+			leaderEpoch: 2,
+			buildSha: "sha-123",
+		});
+		expect(writerExecute).toHaveBeenCalledTimes(1);
+		const serializedSql = JSON.stringify(writerExecute.mock.calls[0]?.[0]);
+		expect(serializedSql).toContain("poly_algorithm_controls");
+		expect(serializedSql).toContain("and revision =");
+		expect(serializedSql).toContain(
+			"poly_algorithm_observations.observed_revision <= excluded.halt_revision",
+		);
+		const obs = await store.getObservation?.(key);
+		expect(obs).toMatchObject({
+			observedRevision: 4,
+			stopStatus: "ENABLED",
+			haltReason: "night_loss_stop",
+			haltNightStartMs: 1_700_000_000_000,
+			haltRevision: 4,
+		});
+		expect(readClient).toHaveBeenCalledTimes(1);
+		expect(writerClient).not.toHaveBeenCalled();
+	});
 });
 
 describe("maker control dispatch fence", () => {
@@ -3528,6 +3586,245 @@ describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
 				"disable:cancel_orders:none",
 				"stop:cancel_orders",
 			]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("propagates live/paused revision bumps, handles boot off-flip, and fails closed on warm recovery dependency errors", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const controlRow = {
+			billingAccountId: "acct-sync",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(0),
+			priorObservedRevision: null as number | null,
+			priorStopStatus: null as "ENABLED" | null,
+		};
+		try {
+			// 1. Live revision bump & paused revision bump (with !observerPolicyChanged)
+			const syncCalls: string[] = [];
+			const rtSync = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 1,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: vi.fn(async () => [{ ...controlRow }]),
+					setObservation: vi.fn(async () => {}),
+				},
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () => ({}) as never,
+			});
+			rtSync.setObserver(async (c) => {
+				syncCalls.push(`boot:${c.revision}`);
+				return {
+					enable: async (rev) => {
+						syncCalls.push(`enable:${rev ?? "none"}`);
+					},
+					disable: async (m, rev) => {
+						syncCalls.push(`disable:${m ?? "cancel_orders"}:${rev ?? "none"}`);
+					},
+					stop: async (m) => {
+						syncCalls.push(`stop:${m ?? "cancel_orders"}`);
+					},
+				};
+			});
+			await vi.advanceTimersByTimeAsync(20);
+			// Live rev 1 -> 2 while desiredEnabled=true and !observerPolicyChanged (advance past recovery backoff)
+			controlRow.revision = 2;
+			await vi.advanceTimersByTimeAsync(3_100);
+			// Paused at rev 3, then paused rev bump 3 -> 4
+			controlRow.desiredEnabled = false;
+			controlRow.revision = 3;
+			await vi.advanceTimersByTimeAsync(1_100);
+			controlRow.revision = 4;
+			await vi.advanceTimersByTimeAsync(1_100);
+			await rtSync.stop("handover");
+			expect(syncCalls).toEqual([
+				"boot:1",
+				"enable:1",
+				"disable:cancel_orders:2",
+				"enable:2",
+				"disable:cancel_orders:3",
+				"disable:cancel_orders:4",
+				"stop:handover",
+			]);
+
+			// 2. Boot off-flip while listMakerRecoveryPage pauses before enable() runs
+			let releaseRecovery!: () => void;
+			const bootOffRow = {
+				...controlRow,
+				billingAccountId: "acct-bootoff",
+				desiredEnabled: true,
+				revision: 1,
+			};
+			const bootOffCalls: string[] = [];
+			const rtBootOff = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 2,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: vi.fn(async () => [{ ...bootOffRow }]),
+					setObservation: vi.fn(async () => {}),
+				},
+				ledger: {
+					listMakerRecoveryPage: vi.fn(
+						() =>
+							new Promise((resolve) => {
+								releaseRecovery = () => resolve([]);
+							}),
+					),
+				} as never,
+				executor: async () => ({}) as never,
+			});
+			rtBootOff.setObserver(async (c) => {
+				bootOffCalls.push(`boot:${c.revision}`);
+				return {
+					enable: async (rev) => {
+						bootOffCalls.push(`enable:${rev ?? "none"}`);
+					},
+					disable: async (m, rev) => {
+						bootOffCalls.push(
+							`disable:${m ?? "cancel_orders"}:${rev ?? "none"}`,
+						);
+					},
+					stop: async (m) => {
+						bootOffCalls.push(`stop:${m ?? "cancel_orders"}`);
+					},
+				};
+			});
+			await vi.advanceTimersByTimeAsync(20);
+			bootOffRow.desiredEnabled = false;
+			bootOffRow.revision = 2;
+			await vi.advanceTimersByTimeAsync(1_100);
+			releaseRecovery();
+			await vi.advanceTimersByTimeAsync(20);
+			await rtBootOff.stop();
+			expect(bootOffCalls).toEqual([
+				"boot:1",
+				"disable:cancel_orders:2",
+				"stop:cancel_orders",
+			]);
+
+			// 3. Warm-eligible recovery fails closed on listActiveForRecovery and resolveVenue errors
+			const warmConditionId = `0x${"ab".repeat(32)}`;
+			const warmRow = {
+				...controlRow,
+				billingAccountId: "acct-warmfail",
+				desiredEnabled: true,
+				revision: 5,
+				priorObservedRevision: 5,
+				priorStopStatus: "ENABLED" as const,
+			};
+			let failListActive = true;
+			const emitWarmA = vi.fn();
+			const cancelA = vi.fn();
+			const rtWarmA = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 3,
+				buildSha: "sha",
+				current: () => true,
+				emit: emitWarmA,
+				store: {
+					listMakerControls: vi.fn(async () => [{ ...warmRow }]),
+					setObservation: vi.fn(async () => {}),
+				},
+				stateStore: {
+					loadState: vi.fn(async () => []),
+					listActiveForRecovery: vi.fn(async () => {
+						if (failListActive) {
+							failListActive = false;
+							throw new Error("read_timeout_57014");
+						}
+						return [warmConditionId];
+					}),
+					upsertCondition: vi.fn(async () => {}),
+					clearActiveForAccount: vi.fn(async () => {}),
+					pruneExpired: vi.fn(async () => 0),
+				},
+				plannerDigest: "dig-v1",
+				deriveConfigHash: () => "cfg-v1",
+				resolveVenue: async () => "live",
+				ledger: {
+					listMakerRecoveryPage: vi.fn(async () => [
+						{
+							client_order_id: "coid-warm",
+							order_id: "ord-warm",
+							status: "open",
+							attributes: { condition_id: warmConditionId },
+							created_at: new Date(),
+							updated_at: new Date(),
+						},
+					]),
+				} as never,
+				executor: async () =>
+					({ cancelOrderWithOutcome: cancelA, getOrder: vi.fn() }) as never,
+			});
+			await vi.advanceTimersByTimeAsync(20);
+			expect(cancelA).not.toHaveBeenCalled();
+			expect(
+				emitWarmA.mock.calls.some(([f]) => f.phase === "recovery_failed"),
+			).toBe(true);
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(cancelA).not.toHaveBeenCalled();
+			await rtWarmA.stop();
+
+			const emitWarmB = vi.fn();
+			const cancelB = vi.fn();
+			const rtWarmB = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 4,
+				buildSha: "sha",
+				current: () => true,
+				emit: emitWarmB,
+				store: {
+					listMakerControls: vi.fn(async () => [{ ...warmRow }]),
+					setObservation: vi.fn(async () => {}),
+				},
+				stateStore: {
+					loadState: vi.fn(async () => []),
+					listActiveForRecovery: vi.fn(async () => [warmConditionId]),
+					upsertCondition: vi.fn(async () => {}),
+					clearActiveForAccount: vi.fn(async () => {}),
+					pruneExpired: vi.fn(async () => 0),
+				},
+				plannerDigest: "dig-v1",
+				deriveConfigHash: () => "cfg-v1",
+				resolveVenue: async () => {
+					throw new Error("resolve_venue_53300");
+				},
+				ledger: {
+					listMakerRecoveryPage: vi.fn(async () => [
+						{
+							client_order_id: "coid-warm",
+							order_id: "ord-warm",
+							status: "open",
+							attributes: { condition_id: warmConditionId },
+							created_at: new Date(),
+							updated_at: new Date(),
+						},
+					]),
+				} as never,
+				executor: async () =>
+					({ cancelOrderWithOutcome: cancelB, getOrder: vi.fn() }) as never,
+			});
+			await vi.advanceTimersByTimeAsync(20);
+			expect(cancelB).not.toHaveBeenCalled();
+			expect(
+				emitWarmB.mock.calls.some(([f]) => f.phase === "recovery_failed"),
+			).toBe(true);
+			await rtWarmB.stop();
 		} finally {
 			vi.useRealTimers();
 		}

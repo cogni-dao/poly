@@ -1292,6 +1292,36 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}),
 		);
 	};
+	const persistRevisionSnapshot = () => {
+		if (canPersistState()) {
+			for (const [conditionId, candidate] of prepared) {
+				if (!candidate.ready || candidate.armedAtMs === null) continue;
+				persistCondition({
+					conditionId,
+					phase: "prepared",
+					eventId: candidate.eventId,
+					eventSlug: candidate.eventSlug,
+					sportTag: candidate.sport,
+					requiresLivePeriod: candidate.requiresLivePeriod,
+					startMs: candidate.startMs,
+					endMs: candidate.endMs,
+					tokens: candidate.assignment.tokens,
+					armedAtMs: candidate.armedAtMs,
+					enteredAtMs: null,
+					spentUntilMs: null,
+					rankStrikes: 0,
+					overChecks: 0,
+					lastFillAtByToken: null,
+					expiresAt: new Date(
+						Math.max(candidate.startMs, candidate.endMs) + LIVE_LOOKBACK_MS,
+					),
+				});
+			}
+		}
+		if (halt !== null) {
+			persistHalt(halt);
+		}
+	};
 	const spent = new Map<string, number>();
 	const MAX_SPENT = 100_000;
 	let retentionOverflowUntil = 0;
@@ -3102,12 +3132,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let promotingWarm: Promise<void> | null = null;
 	let warmPromotionSettled = false;
 	async function promotePendingWarm(): Promise<void> {
+		if (!hydratedOnce) return;
 		if (promotingWarm) {
 			await promotingWarm;
 			return;
 		}
 		const run = (async () => {
-			if (!executionEnabled || !live()) return;
+			if (!executionEnabled || !live() || !hydratedOnce) return;
 			if (pendingWarmActive.size > 0) {
 				if (!riskClear) {
 					riskClear = await riskAllowsAdmission();
@@ -3119,6 +3150,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						continue;
 					}
 					if (
+						(activeControlRevision !== undefined &&
+							row.controlRevision !== activeControlRevision) ||
 						sessions.size >= maxMarkets ||
 						finished.has(row.conditionId) ||
 						spent.has(row.conditionId) ||
@@ -3289,7 +3322,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			await run;
 		} finally {
-			if (live() && executionEnabled) {
+			if (live() && executionEnabled && hydratedOnce) {
 				warmPromotionSettled = true;
 			}
 			if (promotingWarm === run) promotingWarm = null;
@@ -3425,44 +3458,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			if (nextControlRevision !== undefined) {
 				activeControlRevision = nextControlRevision;
 			}
-			if (revisionChanged) {
-				pendingWarmActive.clear();
-			}
 			executionEnabled = enabled;
 			if (enabled) {
 				if (!hydratedOnce) await ensureHydrated();
-				if (revisionChanged) {
-					if (canPersistState()) {
-						for (const [conditionId, candidate] of prepared) {
-							if (!candidate.ready || candidate.armedAtMs === null) continue;
-							persistCondition({
-								conditionId,
-								phase: "prepared",
-								eventId: candidate.eventId,
-								eventSlug: candidate.eventSlug,
-								sportTag: candidate.sport,
-								requiresLivePeriod: candidate.requiresLivePeriod,
-								startMs: candidate.startMs,
-								endMs: candidate.endMs,
-								tokens: candidate.assignment.tokens,
-								armedAtMs: candidate.armedAtMs,
-								enteredAtMs: null,
-								spentUntilMs: null,
-								rankStrikes: 0,
-								overChecks: 0,
-								lastFillAtByToken: null,
-								expiresAt: new Date(
-									Math.max(candidate.startMs, candidate.endMs) +
-										LIVE_LOOKBACK_MS,
-								),
-							});
-						}
-					}
-					if (halt !== null) {
-						persistHalt(halt);
-					}
+				if (revisionChanged && !stopped) {
+					persistRevisionSnapshot();
 				}
-				await promotePendingWarm();
+				if (hydratedOnce) {
+					await promotePendingWarm();
+				}
 				return;
 			}
 			for (const [condId] of pendingReadyEntries) {
@@ -3494,6 +3498,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						);
 					}
 				}
+				if (revisionChanged && !stopped) {
+					persistRevisionSnapshot();
+				}
 				const failed = results.find((result) => result.status === "rejected");
 				if (failed) throw failed.reason;
 			} finally {
@@ -3504,6 +3511,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			stopping ??= (async () => {
 				stopped = true;
 				hasSeenExecutionSet = true;
+				pendingReadyEntries.clear();
 				for (const id of prepared.keys()) {
 					discard(id, { preservePersisted: mode === "handover" });
 				}

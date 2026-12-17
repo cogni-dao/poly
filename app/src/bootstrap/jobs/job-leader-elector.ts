@@ -352,6 +352,7 @@ export function startJobLeaderElector(
 			try {
 				acquired = await probe(session);
 			} catch (err) {
+				if (stopped) return;
 				// Connection died — or went silent (ProbeTimeoutError). If leader:
 				// the lock is auto-released server-side once the session ends (now,
 				// or after the idle timeout) — stop jobs FIRST and race to reacquire.
@@ -371,6 +372,7 @@ export function startJobLeaderElector(
 						},
 						"standby lock probe failed — recreating session",
 					);
+				if (stopped) return;
 				await disposeSession();
 				schedule(retryMs);
 				return;

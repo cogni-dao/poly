@@ -298,7 +298,12 @@ export function startMakerControlRuntime(deps: {
 	>();
 	const observers = new Map<
 		string,
-		{ policyKey: string; handle: MakerObserverHandle }
+		{
+			policyKey: string;
+			revision: number;
+			executionSynced: boolean;
+			handle: MakerObserverHandle;
+		}
 	>();
 	const busy = new Set<string>();
 	const observerBusy = new Set<string>();
@@ -325,6 +330,10 @@ export function startMakerControlRuntime(deps: {
 	const observerBackoff = new Map<
 		string,
 		{ policyKey: string; failures: number; retryAt: number }
+	>();
+	const observerSyncBackoff = new Map<
+		string,
+		{ revision: number; failures: number; retryAt: number }
 	>();
 	const enabledObservations = new Map<
 		string,
@@ -714,8 +723,18 @@ export function startMakerControlRuntime(deps: {
 			) {
 				stops.delete(account);
 				busy.add(account);
+				const targetRevision = row?.revision;
+				const observerAtStop = existingObserver;
 				void running
-					.stop(closed ? stopMode : "cancel_orders", row?.revision)
+					.stop(closed ? stopMode : "cancel_orders", targetRevision)
+					.then(() => {
+						if (observerAtStop && observers.get(account) === observerAtStop) {
+							if (targetRevision !== undefined) {
+								observerAtStop.revision = targetRevision;
+							}
+							observerAtStop.executionSynced = true;
+						}
+					})
 					.catch(() => {
 						deps.emit(
 							{
@@ -808,7 +827,12 @@ export function startMakerControlRuntime(deps: {
 								.stop(closed ? stopMode : "cancel_orders")
 								.catch(() => {});
 						} else {
-							observers.set(account, { policyKey: desiredKey, handle });
+							observers.set(account, {
+								policyKey: desiredKey,
+								revision: row.revision,
+								executionSynced: !row.desiredEnabled,
+								handle,
+							});
 						}
 					})
 					.catch(() => {
@@ -831,6 +855,70 @@ export function startMakerControlRuntime(deps: {
 				continue;
 			}
 			if (
+				observeBoot &&
+				active() &&
+				row &&
+				!row.desiredEnabled &&
+				existingObserver &&
+				!observerPolicyChanged &&
+				!running &&
+				!busy.has(account) &&
+				!observerBusy.has(account) &&
+				(!existingObserver.executionSynced ||
+					row.revision !== existingObserver.revision)
+			) {
+				const syncBackoff = observerSyncBackoff.get(account);
+				if (
+					syncBackoff &&
+					syncBackoff.revision === row.revision &&
+					performance.now() < syncBackoff.retryAt
+				) {
+					continue;
+				}
+				const observerAtSync = existingObserver;
+				const syncRevision = row.revision;
+				let synced = false;
+				busy.add(account);
+				void observerAtSync.handle
+					.disable("cancel_orders", syncRevision)
+					.then(() => {
+						observerSyncBackoff.delete(account);
+						if (observers.get(account) === observerAtSync) {
+							observerAtSync.revision = syncRevision;
+							observerAtSync.executionSynced = true;
+						}
+						synced = true;
+					})
+					.catch(() => {
+						const failures =
+							syncBackoff?.revision === syncRevision
+								? syncBackoff.failures + 1
+								: 1;
+						const delayMs = Math.min(
+							BOOT_BACKOFF_MAX_MS,
+							2_000 * 2 ** (failures - 1),
+						);
+						observerSyncBackoff.set(account, {
+							revision: syncRevision,
+							failures,
+							retryAt: performance.now() + delayMs,
+						});
+						deps.emit(
+							{
+								event: EVENT_NAMES.POLY_MAKER_CONTROL,
+								billing_account_id: account,
+								phase: "lane_stop_failed",
+							},
+							"maker observer disable sync failed",
+						);
+					})
+					.finally(() => {
+						busy.delete(account);
+						if (synced && !closed) reconcile();
+					});
+				continue;
+			}
+			if (
 				enabled &&
 				!running &&
 				!busy.has(account) &&
@@ -849,6 +937,7 @@ export function startMakerControlRuntime(deps: {
 				)
 					continue;
 				busy.add(account);
+				const observerAtEnable = existingObserver;
 				const startExecution = observeBoot
 					? existingObserver
 						? existingObserver.handle
@@ -879,14 +968,27 @@ export function startMakerControlRuntime(deps: {
 						}
 						bootBackoff.delete(account);
 						if (
+							observerAtEnable &&
+							observers.get(account) === observerAtEnable
+						) {
+							observerAtEnable.revision = row.revision;
+							observerAtEnable.executionSynced = true;
+						}
+						if (
 							!active() ||
 							!fence.allows(account, row.revision) ||
 							controlsByAccount.get(account)?.revision !== row.revision
 						) {
-							await handle(
-								closed ? stopMode : "cancel_orders",
-								controlsByAccount.get(account)?.revision,
-							);
+							const nextRevision = controlsByAccount.get(account)?.revision;
+							await handle(closed ? stopMode : "cancel_orders", nextRevision);
+							if (
+								observerAtEnable &&
+								observers.get(account) === observerAtEnable &&
+								nextRevision !== undefined
+							) {
+								observerAtEnable.revision = nextRevision;
+								observerAtEnable.executionSynced = true;
+							}
 						} else {
 							stops.set(account, { revision: row.revision, stop: handle });
 							acknowledgeEnabled(row);
@@ -905,7 +1007,10 @@ export function startMakerControlRuntime(deps: {
 							retryAt: performance.now() + delayMs,
 						});
 					})
-					.finally(() => busy.delete(account));
+					.finally(() => {
+						busy.delete(account);
+						if (!closed && !bootBackoff.has(account)) reconcile();
+					});
 			}
 		}
 	};
@@ -1097,36 +1202,42 @@ export function startMakerControlRuntime(deps: {
 							!stops.has(account) &&
 							(inflight.get(account) ?? 0) === 0;
 						if (!quietAtStart) snapshot.scans.clear();
+						const warmEligible =
+							row.desiredEnabled &&
+							row.priorObservedRevision === row.revision &&
+							row.priorStopStatus === "ENABLED" &&
+							Boolean(
+								deps.stateStore && deps.plannerDigest && deps.deriveConfigHash,
+							);
 						const resolvedVenue = deps.resolveVenue
-							? await deps.resolveVenue(account).catch(() => null)
+							? warmEligible
+								? await deps.resolveVenue(account)
+								: await deps.resolveVenue(account).catch(() => null)
 							: null;
 						let excludeConditionIds: ReadonlySet<string> | undefined;
 						if (
-							row.desiredEnabled &&
+							warmEligible &&
 							resolvedVenue !== null &&
-							row.priorObservedRevision === row.revision &&
-							row.priorStopStatus === "ENABLED" &&
 							deps.stateStore &&
 							deps.plannerDigest &&
 							deps.deriveConfigHash
 						) {
 							const configHash = deps.deriveConfigHash(row, resolvedVenue);
 							if (configHash) {
-								const activeIds = await deps.stateStore
-									.listActiveForRecovery({
-										billingAccountId: account,
-										environment: deps.environment,
-										algorithmId: row.algorithmId,
-										controlRevision: row.revision,
-										configHash,
-										plannerDigest: deps.plannerDigest,
-									})
-									.catch(() => [] as string[]);
+								const activeIds = await deps.stateStore.listActiveForRecovery({
+									billingAccountId: account,
+									environment: deps.environment,
+									algorithmId: row.algorithmId,
+									controlRevision: row.revision,
+									configHash,
+									plannerDigest: deps.plannerDigest,
+								});
 								if (activeIds.length > 0) {
 									excludeConditionIds = new Set(activeIds);
 								}
 							}
 						}
+						if (!stillCurrent()) return;
 						const modes: readonly LedgerMode[] = row.desiredEnabled
 							? resolvedVenue
 								? [resolvedVenue]
