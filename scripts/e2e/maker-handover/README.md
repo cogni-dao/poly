@@ -18,6 +18,8 @@ container startup, a live game, real CLOB reconciliation, or deployment.
   7.5 second drain. It measures the gap from the last durable decision in each
   process to the first in its successor, then changes the book and checks prices.
 - `clean` runs the same scenario with short election intervals.
+- `crash` exits the first writer without a drain after a committed risk check.
+  Both successors must adopt its resting IDs and make a fresh decision.
 - `partial` injects one cumulative two-share fill and verifies a single ledger
   contribution after each takeover.
 - `terminal-resting` starts with a stored cancellation and newer resting evidence.

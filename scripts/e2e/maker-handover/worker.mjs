@@ -1347,6 +1347,13 @@ async function main() {
 			await sql`update sim_orders set receipt=receipt||${JSON.stringify(partial)}::jsonb where token='1001'`;
 			trace("inject_partial", { token: "1001", shares: 2, cost: 0.9 });
 		}
+		if (stage === "A" && scenario === "crash") {
+			const [c] = await sql`select maker_writer_id, maker_risk_check from poly_algorithm_controls`;
+			assert.equal(c.maker_writer_id, stale);
+			assert.equal(c.maker_risk_check, null);
+			trace("crash_after_commit", { places, cancels });
+			process.exit(0);
+		}
 		await elector.stop();
 		assert(!elector.isLeader());
 		await until(() => seen(next + ".ready"), "replacement");
