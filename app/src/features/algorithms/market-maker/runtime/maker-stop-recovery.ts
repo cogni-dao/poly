@@ -14,10 +14,12 @@ import type {
 	OrderLedger,
 } from "@/features/trading";
 import {
+	advanceFillAccountingPending,
 	extractVenueFillRole,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
 	parseFillAccountingPending,
+	preparePendingOrderReceipt,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 
@@ -58,9 +60,11 @@ export async function recoverMakerOrders(deps: {
 		query: OrderTradeFillsQuery,
 	) => Promise<OrderTradeFills>;
 	report: (fields: Record<string, unknown>) => void;
+	clock?: () => Date;
 }): Promise<boolean> {
 	if (!deps.ledger.listMakerRecoveryPage)
 		throw new Error("maker_recovery_unavailable");
+	const clock = deps.clock ?? (() => new Date());
 	const scan = deps.scan ?? { complete: true };
 	let after = scan.after;
 	let complete = scan.complete;
@@ -122,6 +126,26 @@ export async function recoverMakerOrders(deps: {
 						Math.max(1e-6, fills.filledUsdc * 1e-9)
 				)
 					return "unconfirmed";
+				if (
+					opts.marker &&
+					fills.filledShares >
+						(opts.marker.matchedShares ?? 0) +
+							Math.max(1e-6, (opts.marker.matchedShares ?? 0) * 1e-9)
+				)
+					await deps.ledger.updateStatus({
+						client_order_id: opts.row.client_order_id,
+						order_id: opts.orderId,
+						status: opts.row.status,
+						fill_accounting_pending: {
+							...advanceFillAccountingPending(
+								opts.marker,
+								fills.filledShares,
+								clock().getTime(),
+							),
+							quantityConflict: true,
+						},
+						hot: true,
+					});
 				const priorCost = Number(opts.row.attributes?.filled_size_usdc ?? 0);
 				if (Number.isFinite(priorCost) && fills.filledUsdc < priorCost)
 					return "unconfirmed";
@@ -138,7 +162,7 @@ export async function recoverMakerOrders(deps: {
 							: opts.marker?.quantityConflict !== true) &&
 						Math.abs(fills.filledShares - floor) <= tolerance);
 				if (!complete && !opts.marker) return "unconfirmed";
-				const nowMs = Date.now();
+				const nowMs = clock().getTime();
 				const marker =
 					opts.marker && fills.filledShares > floor + tolerance
 						? {
@@ -158,6 +182,7 @@ export async function recoverMakerOrders(deps: {
 								fill_accounting_resolution: {
 									matchedShares: fills.filledShares,
 									complete: true as const,
+									expectedPending: opts.marker,
 								},
 							}
 						: marker
@@ -197,7 +222,7 @@ export async function recoverMakerOrders(deps: {
 					: Number.NaN;
 			const settledQuiet =
 				Number.isFinite(updatedMs) &&
-				Date.now() - updatedMs >= ZERO_FILL_SETTLE_MS;
+				clock().getTime() - updatedMs >= ZERO_FILL_SETTLE_MS;
 			if (!opts.cancelProven && !settledQuiet) return "unconfirmed";
 			await deps.ledger.updateStatus({
 				client_order_id: opts.row.client_order_id,
@@ -206,7 +231,7 @@ export async function recoverMakerOrders(deps: {
 				filled_size_usdc: 0,
 				final_order_observation: tradeHistoryZeroObservation(
 					opts.orderId,
-					new Date().toISOString(),
+					clock().toISOString(),
 				),
 				reason: "quote_session_stopped",
 				hot: true,
@@ -287,7 +312,7 @@ export async function recoverMakerOrders(deps: {
 									mode: deps.mode,
 									clientOrderId: row.client_order_id,
 									orderId: row.order_id,
-									observedAt: new Date().toISOString(),
+									observedAt: clock().toISOString(),
 								});
 								cancelProven = true;
 							}
@@ -315,7 +340,17 @@ export async function recoverMakerOrders(deps: {
 										: null;
 								const conditionId = extractConditionId(row);
 								const tokenId = row.attributes?.token_id;
-								const rawLimit = hint.limitPrice ?? row.attributes?.limit_price;
+								const rawLimit = [
+									hint.limitPrice,
+									marker?.limitPrice,
+									row.attributes?.limit_price,
+								].find(
+									(value) =>
+										typeof value === "number" &&
+										Number.isFinite(value) &&
+										value > 0 &&
+										value <= 1,
+								);
 								const limitPrice =
 									typeof rawLimit === "number" &&
 									Number.isFinite(rawLimit) &&
@@ -323,7 +358,7 @@ export async function recoverMakerOrders(deps: {
 									rawLimit <= 1
 										? rawLimit
 										: (marker?.limitPrice ?? null);
-								const nowMs = Date.now();
+								const nowMs = clock().getTime();
 								const matchedShares =
 									Math.max(
 										marker?.matchedShares ?? 0,
@@ -390,6 +425,14 @@ export async function recoverMakerOrders(deps: {
 							});
 							continue;
 						}
+						if (result && "found" in result && marker)
+							marker = await preparePendingOrderReceipt({
+								row,
+								receipt: result.found,
+								ledger: deps.ledger,
+								clock,
+								conditionId: extractConditionId(row),
+							});
 						if (
 							!result ||
 							!("found" in result) ||
@@ -426,35 +469,6 @@ export async function recoverMakerOrders(deps: {
 							continue;
 						}
 						const receipt = result.found;
-						if (
-							marker &&
-							(typeof receipt.total_shares !== "number" ||
-								receipt.total_shares <= 0 ||
-								(marker.matchedShares !== null &&
-									receipt.total_shares +
-										Math.max(1e-6, marker.matchedShares * 1e-9) <
-										marker.matchedShares))
-						) {
-							if (
-								typeof receipt.total_shares === "number" &&
-								marker.matchedShares !== null &&
-								receipt.total_shares +
-									Math.max(1e-6, marker.matchedShares * 1e-9) <
-									marker.matchedShares
-							)
-								await deps.ledger.updateStatus({
-									client_order_id: row.client_order_id,
-									order_id: row.order_id,
-									status: row.status,
-									fill_accounting_pending: {
-										...marker,
-										quantityConflict: true,
-									},
-									hot: true,
-								});
-							complete = false;
-							continue;
-						}
 						deps.report({
 							phase: "terminal_read",
 							order_id: row.order_id,
@@ -477,7 +491,7 @@ export async function recoverMakerOrders(deps: {
 								? finalCancellationObservation(
 										row,
 										receipt,
-										new Date().toISOString(),
+										clock().toISOString(),
 									)
 								: undefined;
 						await deps.ledger.updateStatus({
@@ -491,6 +505,7 @@ export async function recoverMakerOrders(deps: {
 										fill_accounting_resolution: {
 											matchedShares: receipt.total_shares,
 											complete: true as const,
+											expectedPending: marker,
 										},
 									}
 								: {}),

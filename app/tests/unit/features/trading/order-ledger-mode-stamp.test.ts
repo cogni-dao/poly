@@ -123,7 +123,10 @@ function recordingPool(label: string, hits: string[]) {
 		selectDistinct: (...args: unknown[]) => unknown;
 	};
 	const tx = {
-		execute: async () => [],
+		execute: async () =>
+			label === "service_read"
+				? [{ rows: [], contributions: [], pending: [] }]
+				: [],
 		select: (...args: unknown[]) => {
 			if (label === "service_read") return selectFake.select(...args);
 			return {

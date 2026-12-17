@@ -51,7 +51,10 @@ export {
 	type FeeProvenanceReconcilerDeps,
 	type FeeProvenanceTickSummary,
 } from "./fee-provenance-reconciler";
-export { parseFillAccountingPending } from "./fill-accounting-pending";
+export {
+	advanceFillAccountingPending,
+	parseFillAccountingPending,
+} from "./fill-accounting-pending";
 export {
 	finalCancellationObservation,
 	isLedgerPositionClosed,
@@ -132,6 +135,10 @@ export {
 	type VenueFillRole,
 	type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
+export {
+	preparePendingOrderReceipt,
+	recoverPendingOrderAccounting,
+} from "./pending-order-recovery";
 export {
 	ledgerInsertMsFor,
 	noteLedgerInsertMs,

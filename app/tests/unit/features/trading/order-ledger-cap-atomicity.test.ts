@@ -349,7 +349,7 @@ describe("resting reads vs reservations (story.5039)", () => {
 		market_id: MARKET,
 		token_id: TOKEN,
 	};
-	const RESTING = `"poly_copy_trade_fills"."status" IN ('pending','open','partial') AND NOT COALESCE(`;
+	const RESTING = `"poly_copy_trade_fills"."status" IN ('pending','open','partial') AND (`;
 
 	it("hasOpenForMarket and findOpenForMarket read only pending/open/partial unresolved orders", async () => {
 		const { db, where } = sqlRecorder();

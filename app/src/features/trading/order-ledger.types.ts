@@ -541,7 +541,11 @@ export interface VenueCancelFinalObservation {
 export interface UpdateStatusInput {
 	fill_accounting_pending?: FillAccountingPending;
 	/** Exact authenticated cumulative order quantity and complete attributed history agree. */
-	fill_accounting_resolution?: { matchedShares: number; complete: true };
+	fill_accounting_resolution?: {
+		matchedShares: number;
+		complete: true;
+		expectedPending: FillAccountingPending;
+	};
 	client_order_id: string;
 	status: LedgerStatus;
 	/** Updated filled size in USDC — stored into `attributes.filled_size_usdc`. */

@@ -110,6 +110,7 @@ import {
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 import type { DecisionRowWriter } from "./decision-batch-writer";
+import { advanceFillAccountingPending } from "./fill-accounting-pending";
 import { finalCancellationObservation } from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
 import { extractVenueFillRole } from "./order-ledger";
@@ -177,6 +178,8 @@ export interface QuoteSessionFill {
 	readonly provisional?: boolean;
 	readonly verifiedShares?: number;
 	readonly verifiedCostUsdc?: number;
+	/** Contradictory verified accounting remains unavailable until an accepted write. */
+	readonly accountingConflict?: boolean;
 	readonly recovery?: FillAccountingPending;
 	readonly orderId?: string;
 }
@@ -294,6 +297,8 @@ export interface QuoteSessionDeps {
 	 * Absent = admitted at start.
 	 */
 	refreshAccount?(): Promise<void>;
+	/** Reuse the selected maker reader; tenant SQL is only a fallback. */
+	readRecoverySnapshot?(): Promise<MakerExposureSnapshot | null>;
 	/**
 	 * FRAME_CANCELS — synchronous, no I/O: the pure planner on the latest facts.
 	 * Returns a decision when it would cancel an owned order (cancellations,
@@ -415,7 +420,12 @@ export function withSessionFillSnapshot(
 	}
 	const rows = snapshot.rows.map((row) => ({ ...row }));
 	for (const fill of byId.values()) {
-		if (!(fill.shares > 0) || !Number.isFinite(fill.costUsdc)) return null;
+		if (
+			fill.accountingConflict ||
+			!(fill.shares > 0) ||
+			!Number.isFinite(fill.costUsdc)
+		)
+			return null;
 		const included = snapshot.orderContributions.find(
 			(row) => row.clientOrderId === fill.clientOrderId,
 		);
@@ -440,23 +450,32 @@ export function withSessionFillSnapshot(
 			};
 			rows.push(row);
 		}
-		// A snapshot can contain a newer authoritative cumulative fill than memory.
+		// No observation version orders equal-quantity costs. Keep the higher verified
+		// cost, then add only the still-unindexed remainder at the validated limit.
 		const shares = Math.max(fill.shares, included.shares);
-		const ledgerComplete =
-			fill.provisional &&
-			included.shares >= fill.shares &&
-			!snapshot.pending.some(
-				(marker) => marker.clientOrderId === fill.clientOrderId,
-			);
-		const cost =
-			included.shares > fill.shares || ledgerComplete
+		const localVerifiedShares =
+			fill.verifiedShares ?? (fill.provisional ? 0 : fill.shares);
+		const localVerifiedCost =
+			fill.verifiedCostUsdc ?? (fill.provisional ? 0 : fill.costUsdc);
+		if (
+			(included.shares > localVerifiedShares + 1e-6 &&
+				included.costUsdc < localVerifiedCost - 1e-6) ||
+			(included.shares < localVerifiedShares - 1e-6 &&
+				included.costUsdc > localVerifiedCost + 1e-6)
+		)
+			return null;
+		const verifiedShares = Math.max(localVerifiedShares, included.shares);
+		const verifiedCost =
+			included.shares > localVerifiedShares
 				? included.costUsdc
-				: fill.provisional &&
-						fill.recovery?.limitPrice != null &&
-						included.shares > (fill.verifiedShares ?? 0)
-					? included.costUsdc +
-						(shares - included.shares) * fill.recovery.limitPrice
-					: fill.costUsdc;
+				: included.shares === localVerifiedShares
+					? Math.max(included.costUsdc, localVerifiedCost)
+					: localVerifiedCost;
+		const remainder = shares - verifiedShares;
+		const limit = fill.recovery?.limitPrice;
+		if (remainder > 1e-6 && !(limit != null && limit > 0 && limit <= 1))
+			return null;
+		const cost = verifiedCost + Math.max(0, remainder) * (limit ?? 0);
 		row.executed_shares += shares - included.shares;
 		row.executed_usdc += cost - included.costUsdc;
 		if (row.executed_shares < -1e-6 || row.executed_usdc < -1e-6) return null;
@@ -901,13 +920,41 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const known = fills.get(target.clientOrderId);
 		if (
 			known &&
+			!known.accountingConflict &&
 			!known.provisional &&
 			known.shares === shares &&
 			known.costUsdc === receipt.filled_size_usdc
 		)
 			return false;
-		const marker = known?.recovery;
+		const marker =
+			known?.recovery ?? pendingSettlements.get(target.clientOrderId)?.marker;
 		const floor = marker?.matchedShares ?? 0;
+		const priorShares =
+			known?.verifiedShares ?? (known?.provisional ? 0 : (known?.shares ?? 0));
+		const priorCost =
+			known?.verifiedCostUsdc ??
+			(known?.provisional ? 0 : (known?.costUsdc ?? 0));
+		if (
+			known &&
+			(shares < priorShares - 1e-6 ||
+				receipt.filled_size_usdc < priorCost - 1e-6)
+		) {
+			const protectedShares = Math.max(known.shares, floor, shares);
+			fills.set(target.clientOrderId, {
+				...known,
+				shares: protectedShares,
+				costUsdc: Math.max(
+					known.costUsdc,
+					receipt.filled_size_usdc,
+					priorCost +
+						Math.max(0, protectedShares - priorShares) *
+							(marker?.limitPrice ?? 0),
+				),
+				accountingConflict: true,
+			});
+			fillEpoch += 1;
+			throw new Error("fill_accounting_conflict");
+		}
 		const remainder = Math.max(0, floor - shares);
 		fillEpoch += 1;
 		fills.set(target.clientOrderId, {
@@ -922,6 +969,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			provisional: remainder > 0,
 			verifiedShares: shares,
 			verifiedCostUsdc: receipt.filled_size_usdc,
+			...(known?.accountingConflict ? { accountingConflict: true } : {}),
 			...(marker ? { recovery: marker } : {}),
 			recordedAtMs: null,
 		});
@@ -943,8 +991,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	function markFillRecorded(clientOrderId: string): void {
 		const known = fills.get(clientOrderId);
-		if (known && !known.provisional)
-			fills.set(clientOrderId, { ...known, recordedAtMs: deps.now() });
+		if (known)
+			fills.set(clientOrderId, {
+				...known,
+				accountingConflict: false,
+				...(!known.provisional ? { recordedAtMs: deps.now() } : {}),
+			});
 	}
 
 	interface CancelTarget {
@@ -1156,7 +1208,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			hint.matchedShares > 0
 				? hint.matchedShares
 				: null;
-		const rawPrice = hint.limitPrice ?? target.limitPrice;
+		const rawPrice =
+			(validIdentity ? hint.limitPrice : undefined) ??
+			known?.limitPrice ??
+			target.limitPrice;
 		const price =
 			typeof rawPrice === "number" &&
 			Number.isFinite(rawPrice) &&
@@ -1164,33 +1219,28 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			rawPrice <= 1
 				? rawPrice
 				: null;
-		const grew = quantity !== null && quantity > (known?.matchedShares ?? 0);
-		const marker: FillAccountingPending = {
+		const seed: FillAccountingPending = known ?? {
 			billingAccountId: deps.tenant.billing_account_id,
-			mode: deps.executionMode ?? "live",
+			mode: deps.executionMode,
 			conditionId: deps.conditionId,
 			tokenId: target.tokenId,
 			orderId: target.orderId,
 			clientOrderId: target.clientOrderId,
-			matchedShares:
-				quantity === null
-					? (known?.matchedShares ?? null)
-					: Math.max(quantity, known?.matchedShares ?? 0),
-			limitPrice: price ?? known?.limitPrice ?? null,
-			firstPositiveAtMs:
-				known?.firstPositiveAtMs ?? (quantity !== null ? deps.now() : null),
-			latestMatchedIncreaseAtMs: grew
-				? deps.now()
-				: (known?.latestMatchedIncreaseAtMs ?? null),
-			quantityConflict:
-				known?.quantityConflict === true ||
-				(quantity !== null && quantity < (known?.matchedShares ?? 0)),
+			matchedShares: null,
+			limitPrice: price,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
 		};
+		const marker =
+			quantity !== null
+				? advanceFillAccountingPending(seed, quantity, deps.now(), price)
+				: seed;
 		const fill = pendingAccountingFill(marker);
 		const previous = fills.get(target.clientOrderId);
 		if (fill)
 			fills.set(target.clientOrderId, {
 				...fill,
+				...(previous?.accountingConflict ? { accountingConflict: true } : {}),
 				...(previous?.verifiedShares !== undefined
 					? {
 							verifiedShares: previous.verifiedShares,
@@ -1223,6 +1273,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function unsafeRecovery(): boolean {
 		return (
 			recoveryReadFailed ||
+			[...fills.values()].some((fill) => fill.accountingConflict) ||
 			[...pendingSettlements.values()].some(
 				(entry) =>
 					entry.knownMatchedPendingFill &&
@@ -1429,6 +1480,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		span: CancelSpan = { readMs: null, ledgerMs: null },
 	): Promise<void> {
 		noteFill(target, receipt, "cancel_read");
+		const pendingMarker = pendingSettlements.get(target.clientOrderId)?.marker;
 		const fillSource = receipt.attributes?.realizedFillSource;
 		const resolvedFillSource =
 			fillSource === "clob_associated_trades" ||
@@ -1474,17 +1526,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...(finalObservation
 					? { final_order_observation: finalObservation }
 					: {}),
-				...(pendingSettlements.get(target.clientOrderId)?.marker
-					?.matchedShares != null &&
-				Math.abs(
-					(receipt.total_shares ?? 0) -
-						(pendingSettlements.get(target.clientOrderId)?.marker
-							?.matchedShares ?? 0),
-				) <= 1e-6
+				...(pendingMarker?.matchedShares != null &&
+				Math.abs((receipt.total_shares ?? 0) - pendingMarker.matchedShares) <=
+					1e-6
 					? {
 							fill_accounting_resolution: {
 								matchedShares: receipt.total_shares ?? 0,
 								complete: true as const,
+								expectedPending: pendingMarker,
 							},
 						}
 					: {}),
@@ -1518,33 +1567,52 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					);
 				}
 				if (entry.kind === "fill_accounting_pending") {
+					delete entry.authoritativeMatchedShares;
 					try {
 						const read = await deps.venue.getOrder(entry.target.orderId);
 						if ("found" in read) {
 							const receipt = read.found;
 							if (receipt.order_id !== entry.target.orderId)
 								throw new Error("order_identity_mismatch");
+							const observedShares = receipt.total_shares;
 							if (
-								!RESTING_STATUSES.has(receipt.status) &&
-								(receipt.total_shares ?? 0) > 0
+								typeof observedShares === "number" &&
+								Number.isFinite(observedShares) &&
+								observedShares >= 0
 							) {
-								const floor = entry.marker?.matchedShares;
-								if (
-									floor === undefined ||
-									floor === null ||
-									Math.abs((receipt.total_shares ?? 0) - floor) <= 1e-6
+								entry.authoritativeMatchedShares = observedShares;
+								if (entry.marker && observedShares > 0) {
+									entry.marker = observePending(entry.target, {
+										orderId: receipt.order_id,
+										matchedShares: observedShares,
+									});
+									entry.durable = false;
+									await ledger.markCanceled({
+										client_order_id: key,
+										reason: entry.reason,
+										fill_accounting_pending: entry.marker,
+									});
+									entry.durable = true;
+								} else if (
+									entry.marker &&
+									observedShares === 0 &&
+									(entry.marker.matchedShares ?? 0) > 0
 								) {
-									if (entry.marker && floor === null) {
-										entry.marker = observePending(entry.target, {
-											matchedShares: receipt.total_shares,
-											limitPrice: receipt.fill_price,
-										});
-										await ledger.markCanceled({
-											client_order_id: key,
-											reason: entry.reason,
-											fill_accounting_pending: entry.marker,
-										});
-									}
+									entry.marker = { ...entry.marker, quantityConflict: true };
+									entry.durable = false;
+									await ledger.markCanceled({
+										client_order_id: key,
+										reason: entry.reason,
+										fill_accounting_pending: entry.marker,
+									});
+									entry.durable = true;
+								}
+								if (
+									!RESTING_STATUSES.has(receipt.status) &&
+									observedShares > 0 &&
+									(!entry.marker ||
+										observedShares === entry.marker.matchedShares)
+								) {
 									await applyTerminalReceipt(
 										entry.target,
 										receipt,
@@ -1682,19 +1750,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						? { venue_fill_role: trades.executionRole }
 						: {}),
 					...(entry.marker ? { fill_accounting_pending: entry.marker } : {}),
-					...(complete && expected !== null && expected !== undefined
+					...(complete &&
+					entry.marker &&
+					expected !== null &&
+					expected !== undefined
 						? {
 								fill_accounting_resolution: {
 									matchedShares: expected,
 									complete: true as const,
+									expectedPending: entry.marker,
 								},
 							}
 						: {}),
 					reason: entry.reason,
 					hot: true,
 				});
+				markFillRecorded(key);
 				if (complete) {
-					markFillRecorded(key);
 					pendingSettlements.delete(key);
 				}
 			} catch (error) {
@@ -1714,14 +1786,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	}
 
 	async function restorePendingAccounting(): Promise<void> {
-		fallbackTenantLedger ??= deps.ledger.forTenant(deps.tenant);
-		if (!fallbackTenantLedger.marketExposureSnapshot) return;
-		const snapshot = await fallbackTenantLedger.marketExposureSnapshot(
-			deps.marketId,
-			{
-				mode: deps.executionMode,
-			},
-		);
+		let snapshot: MakerExposureSnapshot | null;
+		if (deps.readRecoverySnapshot) {
+			snapshot = await deps.readRecoverySnapshot();
+		} else {
+			fallbackTenantLedger ??= deps.ledger.forTenant(deps.tenant);
+			if (!fallbackTenantLedger.marketExposureSnapshot) return;
+			snapshot = await fallbackTenantLedger.marketExposureSnapshot(
+				deps.marketId,
+				{ mode: deps.executionMode },
+			);
+		}
+		if (snapshot === null) {
+			recoveryReadFailed = true;
+			throw new Error("fill_recovery_unavailable");
+		}
 		if (
 			snapshot.status !== "available" ||
 			snapshot.billingAccountId !== deps.tenant.billing_account_id ||
@@ -1750,7 +1829,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			)
 				continue;
 			const fill = pendingAccountingFill(marker);
-			if (fill) fills.set(marker.clientOrderId, fill);
+			if (fill) {
+				const previous = fills.get(marker.clientOrderId);
+				fills.set(marker.clientOrderId, {
+					...fill,
+					...(previous?.accountingConflict ? { accountingConflict: true } : {}),
+					...(previous?.verifiedShares !== undefined
+						? {
+								verifiedShares: previous.verifiedShares,
+								verifiedCostUsdc: previous.verifiedCostUsdc ?? 0,
+								costUsdc:
+									(previous.verifiedCostUsdc ?? 0) +
+									Math.max(0, fill.shares - previous.verifiedShares) *
+										(marker.limitPrice ?? 0),
+							}
+						: {}),
+				});
+			}
 			fillEpoch += 1;
 			pendingSettlements.set(marker.clientOrderId, {
 				target: {

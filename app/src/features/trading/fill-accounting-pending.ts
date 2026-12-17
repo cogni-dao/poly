@@ -94,3 +94,60 @@ export function mergeFillAccountingPending(
 			: (prior.latestMatchedIncreaseAtMs ?? next.latestMatchedIncreaseAtMs),
 	};
 }
+
+/** A successful authenticated quantity observation, without inventing realized cost. */
+export function advanceFillAccountingPending(
+	marker: FillAccountingPending,
+	matchedShares: number,
+	observedAtMs: number,
+	limitPrice?: number | null,
+): FillAccountingPending {
+	if (
+		!Number.isFinite(matchedShares) ||
+		matchedShares <= 0 ||
+		!Number.isFinite(observedAtMs) ||
+		observedAtMs <= 0
+	)
+		throw new Error("fill_accounting_pending_invalid");
+	const floor = marker.matchedShares ?? 0;
+	const tolerance = Math.max(
+		FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+		floor * 1e-9,
+		matchedShares * 1e-9,
+	);
+	return mergeFillAccountingPending(marker, {
+		...marker,
+		matchedShares,
+		...(limitPrice !== undefined && limitPrice !== null ? { limitPrice } : {}),
+		firstPositiveAtMs: marker.firstPositiveAtMs ?? observedAtMs,
+		latestMatchedIncreaseAtMs:
+			matchedShares > floor
+				? observedAtMs
+				: (marker.latestMatchedIncreaseAtMs ?? observedAtMs),
+		...(matchedShares + tolerance < floor ? { quantityConflict: true } : {}),
+	});
+}
+
+/** Compare the durable observation token, independent of JSON object key order. */
+export function sameFillAccountingPending(
+	left: FillAccountingPending,
+	right: FillAccountingPending,
+): boolean {
+	return (
+		(
+			[
+				"billingAccountId",
+				"mode",
+				"conditionId",
+				"tokenId",
+				"orderId",
+				"clientOrderId",
+				"matchedShares",
+				"limitPrice",
+				"firstPositiveAtMs",
+				"latestMatchedIncreaseAtMs",
+			] as const
+		).every((key) => left[key] === right[key]) &&
+		(left.quantityConflict ?? false) === (right.quantityConflict ?? false)
+	);
+}

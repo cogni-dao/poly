@@ -76,6 +76,7 @@ import {
 	FILL_ACCOUNTING_QUANTITY_TOLERANCE,
 	mergeFillAccountingPending,
 	parseFillAccountingPending,
+	sameFillAccountingPending,
 } from "./fill-accounting-pending";
 import {
 	finalCancellationObservation,
@@ -2066,6 +2067,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			(needsProvenanceAttr || needsMakerZeroFee || needsNonMakerFeeClear);
 
 		const isCostCorrection =
+			parseFillAccountingPending(attributes.fill_accounting_pending) !== null &&
 			incomingVerified &&
 			incomingQuantity === currentQuantity &&
 			incomingCost > Number(attributes.filled_size_usdc ?? 0);
@@ -2809,6 +2811,86 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						input.order_id !== current.orderId
 					)
 						throw new Error("ledger_receipt_order_identity_mismatch");
+
+					if (input.fill_accounting_resolution) {
+						const resolution = input.fill_accounting_resolution;
+						const expected = parseFillAccountingPending(
+							resolution.expectedPending,
+						);
+						if (!expected || expected.clientOrderId !== input.client_order_id)
+							throw new Error("ledger_final_accounting_unconfirmed");
+						// Validate the full tenant/order identity even when another writer already cleared it.
+						pendingForRow(
+							{
+								...current,
+								attributes: {
+									...(current.attributes as Record<string, unknown>),
+									fill_accounting_pending: null,
+								},
+							},
+							expected,
+						);
+						const rawDurable = (
+							current.attributes as Record<string, unknown> | null
+						)?.fill_accounting_pending;
+						const durable = parseFillAccountingPending(rawDurable);
+						if (rawDurable != null && !durable)
+							throw new Error("ledger_final_accounting_unconfirmed");
+						if (input.fill_accounting_pending) {
+							const incoming = pendingForRow(
+								{
+									...current,
+									attributes: {
+										...(current.attributes as Record<string, unknown>),
+										fill_accounting_pending: null,
+									},
+								},
+								input.fill_accounting_pending,
+							);
+							if (
+								!incoming ||
+								incoming.clientOrderId !== input.client_order_id ||
+								(incoming.matchedShares ?? 0) >
+									resolution.matchedShares +
+										Math.max(
+											FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+											resolution.matchedShares * 1e-9,
+										)
+							)
+								throw new Error("ledger_final_accounting_unconfirmed");
+						}
+						if (!durable) {
+							const quantity = resolution.matchedShares;
+							const tolerance = Math.max(
+								FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+								quantity * 1e-9,
+							);
+							const complete =
+								current.status === "filled" ||
+								ledgerFinalCancellationUsdc({
+									mode: current.mode as LedgerMode,
+									order_id: current.orderId,
+									status: current.status as LedgerStatus,
+									attributes: current.attributes,
+									executed_shares: Number(current.shares ?? 0),
+								}) !== null;
+							if (
+								resolution.complete === true &&
+								(input.status === "filled" || input.status === "canceled") &&
+								Number.isFinite(quantity) &&
+								quantity > 0 &&
+								hasAuthoritativeFill(current) &&
+								complete &&
+								Math.abs(Number(current.shares ?? 0) - quantity) <= tolerance &&
+								Math.abs((input.total_shares ?? 0) - quantity) <= tolerance &&
+								terminalFillAccountingAccepted(current, input, null, "filled")
+							)
+								return;
+							throw new Error("ledger_final_accounting_unconfirmed");
+						}
+						if (!sameFillAccountingPending(durable, expected))
+							throw new Error("ledger_final_accounting_unconfirmed");
+					}
 					const marker = pendingForRow(current, input.fill_accounting_pending);
 					if (marker && marker.clientOrderId !== input.client_order_id)
 						throw new Error("fill_accounting_pending_identity_mismatch");
@@ -2829,7 +2911,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						);
 						resolved =
 							resolution.complete === true &&
-							input.status !== "partial" &&
+							(input.status === "filled" || input.status === "canceled") &&
 							marker.matchedShares !== null &&
 							Number.isFinite(resolution.matchedShares) &&
 							resolution.matchedShares > 0 &&
@@ -2840,6 +2922,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								input.realized_fill_source === "paper_order_receipt") &&
 							terminalFillAccountingAccepted(current, input, fill, "filled");
 					}
+					if (input.fill_accounting_resolution && !resolved)
+						throw new Error("ledger_final_accounting_unconfirmed");
 					if (
 						marker &&
 						current.status === "canceled" &&
@@ -2890,7 +2974,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						...patch,
 						...(fill?.attributes ?? {}),
 						...(marker
-							? { fill_accounting_pending: resolved ? null : marker }
+							? {
+									fill_accounting_pending: resolved ? null : marker,
+									...(resolved ? { fill_accounting_resolved: marker } : {}),
+								}
 							: {}),
 					};
 					await tx
@@ -2955,56 +3042,107 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			};
 		}): Promise<void> {
 			if (params.fill_accounting_pending) {
-				await onHotPool(async (db, marks) =>
-					db.transaction(async (tx: AnyDb) => {
-						marks.held();
-						await tx.execute(
-							sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${params.client_order_id} FOR UPDATE`,
-						);
-						const [current] = await tx
-							.select({
-								billingAccountId: polyCopyTradeFills.billingAccountId,
-								mode: polyCopyTradeFills.mode,
-								marketId: polyCopyTradeFills.marketId,
-								orderId: polyCopyTradeFills.orderId,
-								attributes: polyCopyTradeFills.attributes,
-								status: polyCopyTradeFills.status,
-							})
-							.from(polyCopyTradeFills)
-							.where(
-								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
-							)
-							.limit(1);
-						if (!current) throw new Error("ledger_receipt_not_found");
-						const marker = pendingForRow(
-							current,
-							params.fill_accounting_pending,
-						);
-						if (
-							!marker ||
-							marker.clientOrderId !== params.client_order_id ||
-							(params.confirmed_cancel &&
-								marker.orderId !== params.confirmed_cancel.order_id)
-						)
-							throw new Error("fill_accounting_pending_identity_mismatch");
-						const patch = {
-							reason: params.reason,
-							fill_accounting_pending: marker,
-						};
-						await tx
-							.update(polyCopyTradeFills)
-							.set({
-								status: current.status === "filled" ? "filled" : "canceled",
-								updatedAt: new Date(),
-								attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
-							})
-							.where(
-								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
-							);
-					}),
+				const marker = parseFillAccountingPending(
+					params.fill_accounting_pending,
 				);
+				if (!marker) throw new Error("fill_accounting_pending_invalid");
+				if (
+					marker.clientOrderId !== params.client_order_id ||
+					(params.confirmed_cancel &&
+						marker.orderId !== params.confirmed_cancel.order_id)
+				)
+					throw new Error("fill_accounting_pending_identity_mismatch");
+				const stored = sql`${polyCopyTradeFills.attributes}->'fill_accounting_pending'`;
+				const resolved = sql`${polyCopyTradeFills.attributes}->'fill_accounting_resolved'`;
+				// Cast only JSON numbers; a malformed persisted value must never reach a cast.
+				const numeric = (value: ReturnType<typeof sql>, key: string) =>
+					sql`CASE WHEN jsonb_typeof((${value})->${key}) = 'number' THEN ((${value})->>${key})::numeric END`;
+				const valid = (value: ReturnType<typeof sql>) => {
+					const numbers = [
+						"matchedShares",
+						"limitPrice",
+						"firstPositiveAtMs",
+						"latestMatchedIncreaseAtMs",
+					].map(
+						(key) =>
+							sql`(jsonb_typeof((${value})->${key}) = 'null' OR (${numeric(value, key)} > 0 AND ${numeric(value, key)} <= ${Number.MAX_VALUE}::numeric))`,
+					);
+					const identities = (
+						[
+							"billingAccountId",
+							"mode",
+							"conditionId",
+							"tokenId",
+							"orderId",
+							"clientOrderId",
+						] as const
+					).map(
+						(key) =>
+							sql`(jsonb_typeof((${value})->${key}) = 'string' AND (${value})->>${key} = ${marker[key]})`,
+					);
+					return sql`(jsonb_typeof(${value}) = 'object' AND ${sql.join([...numbers, ...identities], sql` AND `)}
+      AND (${numeric(value, "limitPrice")} IS NULL OR ${numeric(value, "limitPrice")} <= 1)
+      AND ((${value})->'quantityConflict' IS NULL OR jsonb_typeof((${value})->'quantityConflict') = 'boolean')
+      AND (${numeric(value, "matchedShares")} IS NULL OR (${numeric(value, "firstPositiveAtMs")} IS NOT NULL AND ${numeric(value, "latestMatchedIncreaseAtMs")} IS NOT NULL))
+      AND (${numeric(value, "firstPositiveAtMs")} IS NULL OR ${numeric(value, "latestMatchedIncreaseAtMs")} IS NULL OR ${numeric(value, "latestMatchedIncreaseAtMs")} >= ${numeric(value, "firstPositiveAtMs")}))`;
+				};
+				const priorValid = sql`(NOT (${pendingFillAccounting}) OR COALESCE(${valid(stored)},false))`;
+				const priorShares = numeric(stored, "matchedShares");
+				const priorLatest = numeric(stored, "latestMatchedIncreaseAtMs");
+				const priorConflict = sql`CASE WHEN jsonb_typeof((${stored})->'quantityConflict') = 'boolean' THEN ((${stored})->>'quantityConflict')::boolean ELSE false END`;
+				// A prior successful resolution is the durable token for a stale pending retry.
+				// A newer quantity, conflict, identity or bound must still acquire recovery ownership.
+				const completedRetry = sql`(NOT (${pendingFillAccounting}) AND COALESCE(${valid(resolved)},false)
+     AND ${marker.matchedShares}::numeric > 0
+     AND ${marker.matchedShares}::numeric <= ${numeric(resolved, "matchedShares")}
+     AND ${marker.firstPositiveAtMs}::numeric = ${numeric(resolved, "firstPositiveAtMs")}
+     AND ${marker.latestMatchedIncreaseAtMs}::numeric <= ${numeric(resolved, "latestMatchedIncreaseAtMs")}
+     AND ((${marker.limitPrice}::numeric IS NULL AND ${numeric(resolved, "limitPrice")} IS NULL) OR ${marker.limitPrice}::numeric = ${numeric(resolved, "limitPrice")})
+     AND (NOT ${marker.quantityConflict === true} OR (${resolved})->>'quantityConflict' = 'true')
+     AND (${polyCopyTradeFills.status} = 'filled' OR (${polyCopyTradeFills.status} = 'canceled' AND ${finalCancellationProven}))
+     AND ${polyCopyTradeFills.attributes}->>'realized_fill_source' IN ('clob_associated_trades','paper_order_receipt')
+     AND ${polyCopyTradeFills.shares} >= ${numeric(resolved, "matchedShares")}
+     AND ${acceptedReservation} > 0)`;
+				const apply = sql`(${priorValid} AND NOT COALESCE(${completedRetry},false))`;
+				const merged = sql`${JSON.stringify(marker)}::jsonb || jsonb_build_object(
+     'matchedShares',NULLIF(GREATEST(COALESCE(${priorShares},0),${marker.matchedShares ?? 0}::numeric),0),
+     'limitPrice',NULLIF(GREATEST(COALESCE(${numeric(stored, "limitPrice")},0),${marker.limitPrice ?? 0}::numeric),0),
+     'firstPositiveAtMs',COALESCE(${numeric(stored, "firstPositiveAtMs")},${marker.firstPositiveAtMs}::numeric),
+     'latestMatchedIncreaseAtMs',CASE WHEN ${marker.matchedShares ?? 0}::numeric > COALESCE(${priorShares},0)
+      THEN NULLIF(GREATEST(COALESCE(${priorLatest},0),${marker.latestMatchedIncreaseAtMs ?? 0}::numeric),0)
+      ELSE COALESCE(${priorLatest},${marker.latestMatchedIncreaseAtMs}::numeric) END
+    ) || CASE WHEN ${priorConflict} OR ${marker.quantityConflict === true} THEN jsonb_build_object('quantityConflict',true) ELSE '{}'::jsonb END`;
+				await onHotPool(async (db, marks) => {
+					const [updated] = await db
+						.update(polyCopyTradeFills)
+						.set({
+							status: sql`CASE WHEN ${apply} AND ${polyCopyTradeFills.status} <> 'filled' THEN 'canceled' ELSE ${polyCopyTradeFills.status} END`,
+							updatedAt: sql`CASE WHEN ${apply} THEN now() ELSE ${polyCopyTradeFills.updatedAt} END`,
+							attributes: sql`CASE WHEN ${apply} THEN COALESCE(${polyCopyTradeFills.attributes},'{}'::jsonb) || jsonb_build_object('reason',${params.reason}::text,'fill_accounting_pending',${merged}) ELSE ${polyCopyTradeFills.attributes} END`,
+						})
+						.where(
+							and(
+								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+								eq(
+									polyCopyTradeFills.billingAccountId,
+									marker.billingAccountId,
+								),
+								eq(polyCopyTradeFills.mode, marker.mode),
+								eq(polyCopyTradeFills.orderId, marker.orderId),
+								sql`(${polyCopyTradeFills.marketId} = ${marker.conditionId} OR ${polyCopyTradeFills.marketId} = ${`prediction-market:polymarket:${marker.conditionId}`})`,
+								sql`(jsonb_typeof(${polyCopyTradeFills.attributes}->'token_id') = 'string' AND ${polyCopyTradeFills.attributes}->>'token_id' = ${marker.tokenId})`,
+							),
+						)
+						.returning({ valid: priorValid, execMs: STATEMENT_EXEC_MS_SQL });
+					if (!updated)
+						throw new Error("fill_accounting_pending_identity_mismatch");
+					marks.exec(updated.execMs);
+					if (!updated.valid)
+						throw new Error("fill_accounting_pending_invalid");
+				});
 				return;
 			}
+
 			const confirmed = params.confirmed_cancel;
 			if (!confirmed) {
 				await onHotPool(async (db, marks) => {

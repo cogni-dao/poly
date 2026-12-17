@@ -236,6 +236,8 @@ export interface MarketMakerRuntime {
 	 * is kept.
 	 */
 	refreshAccount(): Promise<void>;
+	/** Selected reader result reused by admission and recovery; no extra SQL. */
+	getRecoverySnapshot(): MakerExposureSnapshot | null;
 	/**
 	 * FRAME_CANCELS — synchronous, no I/O: run the pure planner on the latest
 	 * facts and the last account read. Returns the decision when it would cancel
@@ -264,6 +266,7 @@ export function createMarketMakerRuntime(
 	deps: MarketMakerDeciderDeps,
 ): MarketMakerRuntime {
 	/** Last successful exposure read: rows, when it started and when it returned. */
+	let recoverySnapshot: MakerExposureSnapshot | null = null;
 	let exposure: {
 		rows: readonly MarketExposureRow[];
 		snapshot?: MakerExposureSnapshot;
@@ -334,6 +337,7 @@ export function createMarketMakerRuntime(
 			if (!Array.isArray(result)) {
 				usesSnapshot = true;
 				const snapshot = result as MakerExposureSnapshot;
+				recoverySnapshot = snapshot;
 				if (
 					snapshot.status !== "available" ||
 					snapshot.billingAccountId !== deps.assignment.billingAccountId ||
@@ -348,7 +352,7 @@ export function createMarketMakerRuntime(
 					rows: snapshot.rows,
 					snapshot,
 					startedAtMs,
-					observedAtMs: deps.now(),
+					observedAtMs: startedAtMs,
 				};
 				for (const marker of snapshot.pending) {
 					const included = snapshot.orderContributions.find(
@@ -461,7 +465,16 @@ export function createMarketMakerRuntime(
 			// freshness purposes; a slow read must not reset its age on completion.
 			exposure = { rows, startedAtMs, observedAtMs: startedAtMs };
 		})().catch((error: unknown) => {
-			if (usesSnapshot) exposure = null;
+			if (usesSnapshot) {
+				exposure = null;
+				recoverySnapshot = {
+					status: "unavailable",
+					reason: "read_failure",
+					billingAccountId: deps.assignment.billingAccountId,
+					conditionId: deps.assignment.conditionId,
+					mode: deps.executionMode ?? "live",
+				};
+			}
 			throw error;
 		});
 		reading = work;
@@ -829,6 +842,7 @@ export function createMarketMakerRuntime(
 
 	return {
 		refreshAccount,
+		getRecoverySnapshot: () => recoverySnapshot,
 		async decide(input) {
 			const { plannerInput, facts } = plannerInputFor(input, true);
 			const decision = buildDecision(

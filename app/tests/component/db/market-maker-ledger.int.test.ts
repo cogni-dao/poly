@@ -14,6 +14,8 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
+import { advanceFillAccountingPending } from "@/features/trading/fill-accounting-pending";
+import { ledgerCountedIntentUsdc } from "@/features/trading/ledger-lifecycle";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import {
 	AlreadyRestingError,
@@ -639,18 +641,28 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 				fill_price: 0.2,
 				filled_size_usdc: 1,
 				realized_fill_source: "paper_order_receipt",
-				fill_accounting_resolution: { matchedShares: 5, complete: true },
+				fill_accounting_resolution: {
+					matchedShares: 5,
+					complete: true,
+					expectedPending: h.marker,
+				},
 			}),
 		).rejects.toThrow("ledger_final_accounting_unconfirmed");
-		await h.ledger.updateStatus({
-			client_order_id: h.clientOrderId,
-			status: "partial",
-			total_shares: 5,
-			fill_price: 0.44,
-			filled_size_usdc: 2.2,
-			realized_fill_source: "paper_order_receipt",
-			fill_accounting_resolution: { matchedShares: 5, complete: true },
-		});
+		await expect(
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "partial",
+				total_shares: 5,
+				fill_price: 0.44,
+				filled_size_usdc: 2.2,
+				realized_fill_source: "paper_order_receipt",
+				fill_accounting_resolution: {
+					matchedShares: 5,
+					complete: true,
+					expectedPending: h.marker,
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
 		expect(await h.read()).toMatchObject({
 			status: "canceled",
 			attributes: { fill_accounting_pending: h.marker },
@@ -662,7 +674,11 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			fill_price: 0.44,
 			filled_size_usdc: 2.2,
 			realized_fill_source: "paper_order_receipt",
-			fill_accounting_resolution: { matchedShares: 5, complete: true },
+			fill_accounting_resolution: {
+				matchedShares: 5,
+				complete: true,
+				expectedPending: h.marker,
+			},
 		});
 		expect(await h.read()).toMatchObject({
 			status: "filled",
@@ -824,6 +840,14 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			status: "available",
 			pending: [h.marker],
 		});
+		const [mapped] = (
+			await h.ledger.listRecent({ billing_account_id: h.account })
+		).filter((row) => row.client_order_id === h.clientOrderId);
+		if (!mapped) throw new Error("row missing");
+		expect(ledgerCountedIntentUsdc(mapped)).toBeCloseTo(
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
+		);
+
 		expect(
 			await h.ledger.listMakerRecoveryPage?.({
 				billingAccountId: h.account,
@@ -835,6 +859,157 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			]),
 		);
 		await h.ledger.insertPending(h.quote("101", "0"));
+	});
+
+	it("requires the locked marker token, resolves increased and unknown floors, and accepts only equivalent completed retries", async () => {
+		const h = await pendingOrder();
+		const unknown = {
+			...h.marker,
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+		};
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: unknown,
+		});
+		const known = advanceFillAccountingPending(unknown, 2, 2000);
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "canceled",
+			fill_accounting_pending: known,
+		});
+		const advanced = advanceFillAccountingPending(known, 5, 3000);
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "canceled",
+			fill_accounting_pending: advanced,
+		});
+		const settlement = {
+			client_order_id: h.clientOrderId,
+			order_id: h.orderId,
+			status: "filled" as const,
+			total_shares: 5,
+			fill_price: 0.44,
+			filled_size_usdc: 2.2,
+			realized_fill_source: "paper_order_receipt" as const,
+		};
+		await expect(
+			h.ledger.updateStatus({
+				...settlement,
+				fill_accounting_resolution: {
+					matchedShares: 5,
+					complete: true,
+					expectedPending: known,
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		expect((await h.read())?.attributes).toMatchObject({
+			fill_accounting_pending: advanced,
+		});
+		await h.ledger.updateStatus({
+			...settlement,
+			fill_accounting_pending: advanced,
+			fill_accounting_resolution: {
+				matchedShares: 5,
+				complete: true,
+				expectedPending: advanced,
+			},
+		});
+		await h.ledger.updateStatus({
+			...settlement,
+			fill_accounting_pending: advanced,
+			fill_accounting_resolution: {
+				matchedShares: 5,
+				complete: true,
+				expectedPending: advanced,
+			},
+		});
+		expect(await h.read()).toMatchObject({
+			status: "filled",
+			attributes: { fill_accounting_pending: null, filled_size_usdc: 2.2 },
+		});
+		const completed = await h.read();
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: advanced,
+		});
+		expect(await h.read()).toEqual(completed);
+		const increased = advanceFillAccountingPending(advanced, 7, 4000);
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: increased,
+		});
+		expect(await h.read()).toMatchObject({
+			status: "filled",
+			shares: "5.00000000",
+			attributes: { fill_accounting_pending: increased, filled_size_usdc: 2.2 },
+		});
+		await expect(
+			h.ledger.updateStatus({
+				...settlement,
+				total_shares: 6,
+				fill_price: 0.4,
+				filled_size_usdc: 2.4,
+				fill_accounting_pending: advanced,
+				fill_accounting_resolution: {
+					matchedShares: 6,
+					complete: true,
+					expectedPending: advanced,
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+	});
+
+	it("persists pending cancellation in one hot statement and leaves malformed durable state untouched", async () => {
+		const h = await pendingOrder();
+		let statements = 0;
+		const hotDb = {
+			update: () => {
+				statements++;
+				return h.db.update(polyCopyTradeFills);
+			},
+			transaction: () => {
+				throw new Error("pending_cancel_must_autocommit");
+			},
+		} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		const ledger = createOrderLedger({
+			db: h.db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			readDb: h.db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb,
+			logger: pino({ enabled: false }),
+			resolveExecutionMode: async () => "paper",
+		});
+		await ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: h.marker,
+		});
+		expect(statements).toBe(1);
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			attributes: { fill_accounting_pending: h.marker },
+		});
+		const malformed = { ...h.marker, matchedShares: "invalid" };
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({
+				attributes: { token_id: "101", fill_accounting_pending: malformed },
+			})
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const before = await h.read();
+		await expect(
+			ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_session_stopped",
+				fill_accounting_pending: h.marker,
+			}),
+		).rejects.toThrow("fill_accounting_pending_invalid");
+		expect(await h.read()).toEqual(before);
+		expect(statements).toBe(2);
 	});
 
 	it("fails closed on missing identities and real projection overflow", async () => {

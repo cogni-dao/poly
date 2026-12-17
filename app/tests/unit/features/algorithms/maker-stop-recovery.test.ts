@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { recoverMakerOrders } from "@/features/algorithms/market-maker/runtime/maker-stop-recovery";
-import type { OrderLedger } from "@/features/trading";
+import type { FillAccountingPending, OrderLedger } from "@/features/trading";
 
 const CONDITION = `0x${"a".repeat(64)}`;
 const marker = {
@@ -19,8 +19,12 @@ const marker = {
 	latestMatchedIncreaseAtMs: 2000,
 };
 
-function setup(shares: number, hint: number | null = 5) {
-	const updateStatus = vi.fn(async () => {});
+function setup(
+	shares: number,
+	hint: number | null = 5,
+	initialMarker: FillAccountingPending = marker,
+) {
+	const updateStatus = vi.fn(async (_input: Record<string, unknown>) => {});
 	const args = {
 		ledger: {
 			listMakerRecoveryPage: vi.fn(async () => [
@@ -34,8 +38,9 @@ function setup(shares: number, hint: number | null = 5) {
 					updated_at: new Date(2000),
 					attributes: {
 						condition_id: CONDITION,
+						limit_price: 0.99,
 						token_id: "token",
-						fill_accounting_pending: marker,
+						fill_accounting_pending: initialMarker,
 						maker_cancel_ack: {
 							source: "venue_cancel_ack",
 							billing_account_id: "account",
@@ -112,7 +117,10 @@ describe("maker stop delayed fill recovery", () => {
 				status: "filled",
 				total_shares: 5,
 				filled_size_usdc: 3,
-				fill_accounting_resolution: { matchedShares: 5, complete: true },
+				fill_accounting_resolution: expect.objectContaining({
+					matchedShares: 5,
+					complete: true,
+				}),
 			}),
 		);
 	});
@@ -123,7 +131,10 @@ describe("maker stop delayed fill recovery", () => {
 			expect.objectContaining({
 				status: "filled",
 				total_shares: 5,
-				fill_accounting_resolution: { matchedShares: 5, complete: true },
+				fill_accounting_resolution: expect.objectContaining({
+					matchedShares: 5,
+					complete: true,
+				}),
 			}),
 		);
 	});
@@ -139,5 +150,91 @@ describe("maker stop delayed fill recovery", () => {
 				}),
 			}),
 		);
+	});
+	it.each([null, 5, 7])(
+		"persists a complete receipt above initial floor %s before settlement",
+		async (floor) => {
+			const prior = {
+				...marker,
+				matchedShares: floor,
+				firstPositiveAtMs: floor === null ? null : 1000,
+				latestMatchedIncreaseAtMs: floor === null ? null : 2000,
+			};
+			const h = setup(7, null, prior);
+			h.args.read.mockResolvedValue({
+				found: {
+					order_id: "venue",
+					client_order_id: "client",
+					status: "filled",
+					total_shares: 7,
+					fill_price: 0.6,
+					filled_size_usdc: 4.2,
+					submitted_at: new Date(5000).toISOString(),
+					attributes: { realizedFillSource: "clob_associated_trades" },
+				},
+			});
+			let durable = prior;
+			h.updateStatus.mockImplementation(async (input) => {
+				if (input.fill_accounting_pending)
+					durable = input.fill_accounting_pending as typeof prior;
+				if (input.fill_accounting_resolution)
+					expect(
+						(input.fill_accounting_resolution as { expectedPending: unknown })
+							.expectedPending,
+					).toEqual(durable);
+			});
+			expect(
+				await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+			).toBe(true);
+			expect(h.updateStatus).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					status: "filled",
+					fill_accounting_resolution: expect.objectContaining({
+						matchedShares: 7,
+						expectedPending: expect.objectContaining({
+							matchedShares: 7,
+							firstPositiveAtMs: floor === null ? 5000 : 1000,
+							latestMatchedIncreaseAtMs: floor === 7 ? 2000 : 5000,
+						}),
+					}),
+				}),
+			);
+			if (floor !== 7) {
+				expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+					status: "canceled",
+					fill_accounting_pending: { matchedShares: 7 },
+				});
+				expect(h.updateStatus.mock.calls[0]?.[0]).not.toHaveProperty(
+					"filled_size_usdc",
+				);
+			}
+		},
+	);
+	it("retains advanced protection and reports incomplete when settlement rejects stale ownership", async () => {
+		const h = setup(7, null);
+		h.args.read.mockResolvedValue({
+			found: {
+				order_id: "venue",
+				status: "filled",
+				total_shares: 7,
+				fill_price: 0.6,
+				filled_size_usdc: 4.2,
+				attributes: { realizedFillSource: "clob_associated_trades" },
+			},
+		});
+		h.updateStatus.mockImplementation(async (input) => {
+			if (input.fill_accounting_resolution)
+				throw new Error("ledger_final_accounting_unconfirmed");
+		});
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+		).toBe(false);
+		expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+			status: "canceled",
+			fill_accounting_pending: {
+				matchedShares: 7,
+				latestMatchedIncreaseAtMs: 5000,
+			},
+		});
 	});
 });

@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import type {
+	OrderReceipt,
+	OrderTradeFills,
+	OrderTradeFillsQuery,
+} from "@cogni/poly-market-provider";
+import {
+	advanceFillAccountingPending,
+	parseFillAccountingPending,
+} from "./fill-accounting-pending";
+import type {
+	FillAccountingPending,
+	LedgerRow,
+	LedgerStatus,
+	OrderLedger,
+} from "./order-ledger.types";
+
+/** Recover authenticated positive execution accounting without zero-execution release. */
+export async function recoverPendingOrderAccounting(
+	row: LedgerRow,
+	error: unknown,
+	deps: {
+		ledger: Pick<OrderLedger, "updateStatus">;
+		clock: () => Date;
+		conditionId: string | null;
+		tradeReadSlackSec: number;
+		claimTradeRead: () => boolean;
+		readTrades?: (
+			billingAccountId: string,
+			orderId: string,
+			query: OrderTradeFillsQuery,
+		) => Promise<OrderTradeFills>;
+		onOrderChanged?: (row: LedgerRow, change: { status: LedgerStatus }) => void;
+		report: (fields: Record<string, unknown>, message: string) => void;
+	},
+): Promise<void> {
+	if (row.mode !== "live" || !row.order_id) return;
+	const priorRaw = row.attributes?.fill_accounting_pending;
+	const prior = parseFillAccountingPending(priorRaw);
+	const conditionId = deps.conditionId;
+	const tokenId = row.attributes?.token_id;
+	if (!conditionId || typeof tokenId !== "string" || tokenId.length === 0)
+		return;
+	if (
+		priorRaw != null &&
+		(!prior ||
+			prior.billingAccountId !== row.billing_account_id ||
+			prior.mode !== row.mode ||
+			prior.conditionId !== conditionId ||
+			prior.tokenId !== tokenId ||
+			prior.orderId !== row.order_id ||
+			prior.clientOrderId !== row.client_order_id)
+	)
+		throw new Error("fill_accounting_pending_identity_mismatch");
+	const hint =
+		error && typeof error === "object"
+			? (error as {
+					orderId?: unknown;
+					matchedShares?: unknown;
+					limitPrice?: unknown;
+				})
+			: null;
+	if (hint && hint.orderId !== row.order_id)
+		throw new Error("order_identity_mismatch");
+	const observedShares =
+		typeof hint?.matchedShares === "number" &&
+		Number.isFinite(hint.matchedShares) &&
+		hint.matchedShares > 0
+			? hint.matchedShares
+			: null;
+	const rawLimit = [
+		hint?.limitPrice,
+		prior?.limitPrice,
+		row.attributes?.limit_price,
+	].find(
+		(value) =>
+			typeof value === "number" &&
+			Number.isFinite(value) &&
+			value > 0 &&
+			value <= 1,
+	);
+	const limitPrice =
+		typeof rawLimit === "number" &&
+		Number.isFinite(rawLimit) &&
+		rawLimit > 0 &&
+		rawLimit <= 1
+			? rawLimit
+			: (prior?.limitPrice ?? null);
+	const matchedShares =
+		Math.max(prior?.matchedShares ?? 0, observedShares ?? 0) || null;
+	const nowMs = deps.clock().getTime();
+	const marker: FillAccountingPending = {
+		billingAccountId: row.billing_account_id,
+		mode: row.mode,
+		conditionId,
+		tokenId,
+		orderId: row.order_id,
+		clientOrderId: row.client_order_id,
+		...(prior?.quantityConflict ||
+		(observedShares !== null &&
+			prior?.matchedShares != null &&
+			observedShares + Math.max(1e-6, prior.matchedShares * 1e-9) <
+				prior.matchedShares)
+			? { quantityConflict: true }
+			: {}),
+		matchedShares,
+		limitPrice,
+		firstPositiveAtMs:
+			prior?.firstPositiveAtMs ?? (matchedShares ? nowMs : null),
+		latestMatchedIncreaseAtMs:
+			observedShares !== null &&
+			observedShares >
+				(prior?.matchedShares ?? 0) + Math.max(1e-6, observedShares * 1e-9)
+				? nowMs
+				: (prior?.latestMatchedIncreaseAtMs ?? (matchedShares ? nowMs : null)),
+	};
+	await deps.ledger.updateStatus({
+		client_order_id: row.client_order_id,
+		order_id: row.order_id,
+		status: row.status,
+		fill_accounting_pending: marker,
+	});
+	deps.report(
+		{
+			client_order_id: row.client_order_id,
+			order_id: row.order_id,
+			from: row.status,
+			to: row.status,
+			fill_accounting_pending: true,
+			expected_matched_shares: matchedShares,
+			pending_age_ms:
+				marker.firstPositiveAtMs === null
+					? null
+					: Math.max(0, nowMs - marker.firstPositiveAtMs),
+		},
+		"reconciler: matched accounting recovery retained",
+	);
+	if (!deps.readTrades || !deps.claimTradeRead()) return;
+	const fills = await deps.readTrades(row.billing_account_id, row.order_id, {
+		market: conditionId,
+		afterSec:
+			Math.floor(row.created_at.getTime() / 1000) - deps.tradeReadSlackSec,
+	});
+	if (fills.orderId !== row.order_id)
+		throw new Error("order_trades_identity_mismatch");
+	if (
+		!Number.isFinite(fills.filledShares) ||
+		fills.filledShares < 0 ||
+		!Number.isFinite(fills.filledUsdc) ||
+		fills.filledUsdc < 0
+	)
+		throw new Error("order_trades_invalid");
+	if (fills.filledShares === 0) return;
+	if (
+		fills.fillPrice === null ||
+		!Number.isFinite(fills.fillPrice) ||
+		fills.fillPrice <= 0 ||
+		fills.fillPrice > 1 ||
+		fills.filledUsdc <= 0 ||
+		Math.abs(fills.filledUsdc - fills.filledShares * fills.fillPrice) >
+			Math.max(1e-6, fills.filledUsdc * 1e-9)
+	)
+		throw new Error("order_trades_invalid");
+	const largerTape =
+		fills.filledShares >
+		(marker.matchedShares ?? 0) +
+			Math.max(1e-6, (marker.matchedShares ?? 0) * 1e-9);
+	if (largerTape)
+		await deps.ledger.updateStatus({
+			client_order_id: row.client_order_id,
+			order_id: row.order_id,
+			status: row.status,
+			fill_accounting_pending: {
+				...advanceFillAccountingPending(marker, fills.filledShares, nowMs),
+				quantityConflict: true,
+			},
+		});
+	const priorCost = Number(row.attributes?.filled_size_usdc);
+	if (
+		Number.isFinite(priorCost) &&
+		priorCost > 0 &&
+		fills.filledUsdc < priorCost
+	)
+		throw new Error("verified_cumulative_cost_regression");
+	const tolerance = Math.max(1e-6, (matchedShares ?? 0) * 1e-9);
+	const complete =
+		row.status === "canceled" &&
+		matchedShares !== null &&
+		(observedShares !== null
+			? Math.abs(observedShares - matchedShares) <= tolerance
+			: marker.quantityConflict !== true) &&
+		Math.abs(fills.filledShares - matchedShares) <= tolerance;
+	const increased = fills.filledShares > (matchedShares ?? 0) + tolerance;
+	await deps.ledger.updateStatus({
+		client_order_id: row.client_order_id,
+		order_id: row.order_id,
+		status: complete ? "filled" : row.status,
+		filled_size_usdc: fills.filledUsdc,
+		fill_price: fills.fillPrice,
+		total_shares: fills.filledShares,
+		realized_fill_source: "clob_associated_trades",
+		...(fills.executionRole ? { venue_fill_role: fills.executionRole } : {}),
+		...(complete
+			? {
+					fill_accounting_resolution: {
+						matchedShares: fills.filledShares,
+						complete: true as const,
+						expectedPending: marker,
+					},
+				}
+			: {
+					fill_accounting_pending: increased
+						? {
+								...marker,
+								quantityConflict: true,
+								matchedShares: fills.filledShares,
+								firstPositiveAtMs: marker.firstPositiveAtMs ?? nowMs,
+								latestMatchedIncreaseAtMs: nowMs,
+							}
+						: marker,
+				}),
+	});
+	deps.onOrderChanged?.(row, { status: complete ? "filled" : row.status });
+	deps.report(
+		{
+			client_order_id: row.client_order_id,
+			order_id: row.order_id,
+			from: row.status,
+			to: complete ? "filled" : row.status,
+			filled_shares: fills.filledShares,
+			expected_matched_shares: matchedShares,
+			fill_accounting_pending: !complete,
+			trades_n: fills.tradeIds.length,
+		},
+		"reconciler: matched trade-history accounting progress",
+	);
+}
+
+/** Persist newly known exposure before attempting any settled-accounting write. */
+export async function preparePendingOrderReceipt(deps: {
+	row: LedgerRow;
+	receipt: OrderReceipt;
+	ledger: Pick<OrderLedger, "updateStatus">;
+	clock: () => Date;
+	conditionId: string | null;
+}): Promise<FillAccountingPending | null> {
+	const { row, receipt } = deps;
+	const raw = row.attributes?.fill_accounting_pending;
+	if (raw == null) return null;
+	const marker = parseFillAccountingPending(raw);
+	if (
+		!marker ||
+		marker.billingAccountId !== row.billing_account_id ||
+		marker.mode !== row.mode ||
+		marker.conditionId !== deps.conditionId ||
+		marker.tokenId !== row.attributes?.token_id ||
+		marker.orderId !== row.order_id ||
+		marker.clientOrderId !== row.client_order_id ||
+		receipt.order_id !== marker.orderId
+	)
+		throw new Error("fill_accounting_pending_identity_mismatch");
+	const shares =
+		receipt.total_shares ??
+		(Number(receipt.attributes?.sizeMatched) === 0 &&
+		receipt.attributes?.sizeMatched !== undefined
+			? 0
+			: undefined);
+	if (typeof shares !== "number" || !Number.isFinite(shares) || shares < 0)
+		throw new Error("fill_accounting_matched_floor_unresolved");
+	const advanced =
+		shares === 0
+			? { ...marker, quantityConflict: true }
+			: advanceFillAccountingPending(marker, shares, deps.clock().getTime());
+	if (
+		advanced.matchedShares !== marker.matchedShares ||
+		advanced.quantityConflict !== marker.quantityConflict
+	)
+		await deps.ledger.updateStatus({
+			client_order_id: row.client_order_id,
+			order_id: marker.orderId,
+			status: row.status,
+			fill_accounting_pending: advanced,
+		});
+	if (
+		shares <= 0 ||
+		(advanced.matchedShares !== null &&
+			shares + Math.max(1e-6, advanced.matchedShares * 1e-9) <
+				advanced.matchedShares)
+	)
+		throw new Error("fill_accounting_matched_floor_unresolved");
+	return advanced;
+}
