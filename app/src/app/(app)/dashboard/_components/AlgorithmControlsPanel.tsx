@@ -20,6 +20,7 @@ import {
 	type MarketMakerControlPolicy,
 	MarketMakerControlPolicySchema,
 	type PolyWalletGrantsPutInput,
+	parseMarketMakerControlPolicy,
 } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp, Radio, Settings2 } from "lucide-react";
@@ -64,11 +65,6 @@ const DEFAULT_MAKER_POLICY: MarketMakerControlPolicy = {
 		realizedLegCap: true,
 	},
 	maxMarkets: 8,
-	risk: {
-		nightLossStopUsd: 25,
-		lossBudgetUsd: 50,
-		maxOpenCostUsd: 100,
-	},
 };
 
 type MarketSelectorKind = MarketMakerControlPolicy["market"]["kind"];
@@ -537,9 +533,7 @@ function MakerControlCard({
 }): ReactElement {
 	const parsedConfig = useMemo(() => {
 		if (!item?.effectiveConfig) return null;
-		const parsed = MarketMakerControlPolicySchema.safeParse(
-			item.effectiveConfig,
-		);
+		const parsed = parseMarketMakerControlPolicy(item.effectiveConfig);
 		return parsed.success ? parsed.data : null;
 	}, [item?.effectiveConfig]);
 
@@ -685,15 +679,6 @@ function MakerPolicyEditor({
 	const [realizedLegCap, setRealizedLegCap] = useState(
 		policy.config.realizedLegCap,
 	);
-	const [nightLossStopUsd, setNightLossStopUsd] = useState(
-		String(policy.risk.nightLossStopUsd),
-	);
-	const [lossBudgetUsd, setLossBudgetUsd] = useState(
-		String(policy.risk.lossBudgetUsd),
-	);
-	const [maxOpenCostUsd, setMaxOpenCostUsd] = useState(
-		String(policy.risk.maxOpenCostUsd),
-	);
 	const conditionFieldId = useId();
 	const legCapFieldId = useId();
 	const [validationError, setValidationError] = useState<string | null>(null);
@@ -715,9 +700,6 @@ function MakerPolicyEditor({
 		setMarketCapUsd(String(policy.config.marketCapUsd));
 		setMaxMarkets(String(policy.maxMarkets));
 		setRealizedLegCap(policy.config.realizedLegCap);
-		setNightLossStopUsd(String(policy.risk.nightLossStopUsd));
-		setLossBudgetUsd(String(policy.risk.lossBudgetUsd));
-		setMaxOpenCostUsd(String(policy.risk.maxOpenCostUsd));
 		setValidationError(null);
 	}, [policy]);
 
@@ -754,11 +736,6 @@ function MakerPolicyEditor({
 				realizedLegCap,
 			},
 			maxMarkets: Number.parseInt(maxMarkets, 10),
-			risk: {
-				nightLossStopUsd: Number.parseFloat(nightLossStopUsd),
-				lossBudgetUsd: Number.parseFloat(lossBudgetUsd),
-				maxOpenCostUsd: Number.parseFloat(maxOpenCostUsd),
-			},
 		};
 		const parsed = MarketMakerControlPolicySchema.safeParse(candidate);
 		if (!parsed.success) {
@@ -825,13 +802,6 @@ function MakerPolicyEditor({
 					onChange={setSizeShares}
 					disabled={disabled || saving}
 				/>
-				<NumericField
-					label="Loss budget"
-					prefix="$"
-					value={lossBudgetUsd}
-					onChange={setLossBudgetUsd}
-					disabled={disabled || saving}
-				/>
 			</div>
 
 			{marketKind === "condition" ? (
@@ -892,20 +862,6 @@ function MakerPolicyEditor({
 							prefix="$"
 							value={marketCapUsd}
 							onChange={setMarketCapUsd}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Night stop"
-							prefix="$"
-							value={nightLossStopUsd}
-							onChange={setNightLossStopUsd}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Open cost cap"
-							prefix="$"
-							value={maxOpenCostUsd}
-							onChange={setMaxOpenCostUsd}
 							disabled={disabled || saving}
 						/>
 					</div>

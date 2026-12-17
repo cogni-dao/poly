@@ -31,8 +31,6 @@ import {
 	classifyObservationCondition,
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
-	createMarketMakerRiskReader,
-	effectiveSlotMarketCapUsd,
 	evaluateCandidateObservation,
 	evaluateInitialBatchDispatch,
 	gameFromState,
@@ -47,13 +45,8 @@ import {
 	MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS,
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
-	type MarketMakerRiskLimits,
-	type MarketMakerRiskReading,
 	marketMakerAssignment,
-	marketMakerNightStartMs,
-	marketMakerRiskStop,
 	marketMakerSlateSize,
-	measureMarketMakerRisk,
 	planMarketMakerSlate,
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
@@ -1107,8 +1100,6 @@ describe("market-maker slate (task.1791071066)", () => {
 		stopRejects?: ReadonlySet<string>;
 		onStop?: (id: string) => Promise<void>;
 		startLive?: boolean;
-		risk?: MarketMakerRiskLimits;
-		readRisk?: () => Promise<MarketMakerRiskReading>;
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1195,9 +1186,7 @@ describe("market-maker slate (task.1791071066)", () => {
 					...DEFAULT_MARKET_MAKER_CONFIG,
 					observationSlots: opts.maxMarkets,
 				},
-				...(opts.risk ? { risk: opts.risk } : {}),
 			},
-			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
 			listGameMarkets: async () =>
 				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
@@ -1934,231 +1923,8 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.lane.stop();
 		expect(h.stopped).toEqual([ids[0]]);
 	});
-	describe("broad canary money limits (task.1791071078)", () => {
-		const LIMITS: MarketMakerRiskLimits = {
-			nightLossStopUsd: 30,
-			lossBudgetUsd: 100,
-			maxOpenCostUsd: 100,
-			canaryStartMs: Date.parse("2026-12-10T12:00:00Z"),
-		};
-		const NIGHT = marketMakerNightStartMs(SLATE_NOW);
-		function riskState() {
-			const reading = {
-				nightStartMs: NIGHT,
-				nightLossUsd: 0,
-				totalLossUsd: 0,
-				openCostUsd: 0,
-				unmarkedShares: 0,
-			};
-			const fails = { value: false };
-			const calls = { value: 0 };
-			return {
-				reading,
-				fails,
-				calls,
-				readRisk: async (): Promise<MarketMakerRiskReading> => {
-					calls.value += 1;
-					if (fails.value) throw new TypeError("ledger down");
-					return { ...reading };
-				},
-			};
-		}
-
-		it("halts every session with one risk_stop line at a 30 USD night loss and holds it until the next night", async () => {
-			const r = riskState();
-			const h = slateLane({
-				maxMarkets: 10,
-				live: games.slice(0, 3),
-				risk: LIMITS,
-				readRisk: r.readRisk,
-			});
-			await h.begin();
-			expect(h.started).toEqual(ids.slice(0, 3));
-			r.reading.nightLossUsd = 29.99;
-			await h.run();
-			expect(h.stopped).toEqual([]);
-			r.reading.nightLossUsd = 30;
-			await h.run();
-			expect(h.stopped).toEqual(ids.slice(0, 3));
-			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({
-					reason: "night_loss_stop",
-					night_loss_usd: 30,
-					night_loss_stop_usd: 30,
-					stopped_markets: ids.slice(0, 3),
-				}),
-			]);
-			// The loss recovers on marks: the night stop still holds tonight.
-			r.reading.nightLossUsd = 5;
-			await h.run();
-			expect(h.started).toHaveLength(3);
-			expect(h.phase("risk_stop")).toHaveLength(1);
-			// The next night starts fresh.
-			h.nowRef.ms += 24 * 60 * 60_000;
-			r.reading.nightStartMs = NIGHT + 24 * 60 * 60_000;
-			r.reading.nightLossUsd = 0;
-			await h.run();
-			expect(h.phase("risk_resumed")).toEqual([
-				expect.objectContaining({ previous_reason: "night_loss_stop" }),
-			]);
-			expect(h.started).toEqual(ids.slice(0, 3));
-			await h.lane.stop();
-		});
-
-		it("halts for good once the total loss reaches the 100 USD budget", async () => {
-			const r = riskState();
-			const h = slateLane({
-				maxMarkets: 10,
-				live: games.slice(0, 2),
-				risk: LIMITS,
-				readRisk: r.readRisk,
-			});
-			await h.begin();
-			r.reading.totalLossUsd = 100;
-			await h.run();
-			expect(h.stopped).toEqual(ids.slice(0, 2));
-			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({
-					reason: "loss_budget_spent",
-					total_loss_usd: 100,
-				}),
-			]);
-			h.nowRef.ms += 24 * 60 * 60_000;
-			r.reading.nightStartMs = NIGHT + 24 * 60 * 60_000;
-			r.reading.totalLossUsd = 0;
-			const callsBefore = r.calls.value;
-			await h.run();
-			expect(h.started).toHaveLength(2);
-			expect(r.calls.value).toBe(callsBefore);
-			await h.lane.stop();
-		});
-
-		it("halts at a 100 USD open cost and admits again once a reading holds", async () => {
-			const r = riskState();
-			const h = slateLane({
-				maxMarkets: 10,
-				live: games.slice(0, 2),
-				risk: LIMITS,
-				readRisk: r.readRisk,
-			});
-			await h.begin();
-			r.reading.openCostUsd = 100;
-			await h.run();
-			await h.run();
-			expect(h.stopped).toEqual(ids.slice(0, 2));
-			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({
-					reason: "open_cost_cap",
-					open_cost_usd: 100,
-				}),
-			]);
-			r.reading.openCostUsd = 60;
-			await h.run();
-			expect(h.started).toEqual(ids.slice(0, 2));
-			await h.lane.stop();
-		});
-
-		it("admits nothing on a failed reading and halts after three in a row", async () => {
-			const r = riskState();
-			const h = slateLane({
-				maxMarkets: 10,
-				live: games.slice(0, 3),
-				risk: LIMITS,
-				readRisk: r.readRisk,
-			});
-			await h.begin();
-			expect(h.started).toEqual(ids.slice(0, 3));
-			r.fails.value = true;
-			await h.run();
-			await h.run();
-			expect(h.stopped).toEqual([]);
-			expect(h.phase("risk_read_failed")).toEqual([
-				expect.objectContaining({
-					reason: "TypeError",
-					consecutive_failures: 1,
-				}),
-			]);
-			await h.run();
-			expect(h.stopped).toEqual(ids.slice(0, 3));
-			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({ reason: "risk_unreadable" }),
-			]);
-			r.fails.value = false;
-			await h.run();
-			expect(h.started).toHaveLength(3);
-			await h.lane.stop();
-		});
-
-		it("discards a transition before the canary starts instead of banking it", async () => {
-			const r = riskState();
-			const h = slateLane({
-				maxMarkets: 10,
-				live: games.slice(0, 2),
-				risk: { ...LIMITS, canaryStartMs: SLATE_NOW + 60_000 },
-				readRisk: r.readRisk,
-			});
-			await h.begin();
-			expect(h.started).toEqual([]);
-			expect(r.calls.value).toBe(0);
-			expect(h.phase("market_pending")).toEqual([
-				expect.objectContaining({ reason: "canary_not_started" }),
-			]);
-			h.nowRef.ms += 60_000;
-			await h.run();
-			expect(h.started).toEqual([]);
-			expect(h.phase("risk_reading")).toEqual([
-				expect.objectContaining({ night_loss_usd: 0, open_cost_usd: 0 }),
-			]);
-			await h.lane.stop();
-		});
-
-		it("preserves riskClear while a healthy risk refresh is pending, then drops it on failure", async () => {
-			let calls = 0;
-			let rejectPending = (_error: Error) => {};
-			const h = slateLane({
-				maxMarkets: 2,
-				live: games.slice(0, 2),
-				risk: LIMITS,
-				readRisk: () => {
-					calls += 1;
-					if (calls === 1) {
-						return Promise.resolve({
-							nightStartMs: NIGHT,
-							nightLossUsd: 0,
-							totalLossUsd: 0,
-							openCostUsd: 0,
-							unmarkedShares: 0,
-						});
-					}
-					return new Promise((_resolve, reject) => {
-						rejectPending = reject;
-					});
-				},
-			});
-			await h.prepare();
-			h.nowRef.ms += 1_000;
-			required(h.candidates[0]).state.period = "1H";
-			await h.poll();
-			expect(h.started).toEqual([ids[0]]);
-			expect(h.fences[0]?.()).toBe(true);
-
-			const pendingTick = h.run();
-			await tick();
-			expect(h.fences[0]?.()).toBe(true);
-			h.nowRef.ms += 1_000;
-			required(h.candidates[1]).state.period = "1H";
-			await h.poll();
-			expect(h.started).toEqual([ids[0], ids[1]]);
-
-			rejectPending(new Error("risk temporarily down"));
-			await pendingTick;
-			await tick();
-			expect(h.fences[0]?.()).toBe(false);
-			await h.lane.stop();
-		});
-
+	describe("canary selector without per-algorithm risk stops (story.5046)", () => {
 		it("the canary selector admits live soccer markets before a busier live NBA game and refuses the rest slate_full", async () => {
-			const r = riskState();
 			const soccerGame = (id: string, slug: string, volumeUsd: number) => ({
 				...games[0],
 				conditionId: id,
@@ -2181,32 +1947,16 @@ describe("market-maker slate (task.1791071066)", () => {
 					soccerGame("0xsoc-b", "epl-ips-new-2026-12-10-new", 7_000),
 				] as MarketMakerGameMarket[],
 				market: { kind: "live_soccer_then_nba" },
-				risk: LIMITS,
-				readRisk: r.readRisk,
 			});
 			await h.begin();
 			expect(h.started).toEqual(["0xsoc-b", "0xsoc-a"]);
 			expect(h.started).not.toContain(ids[0]);
 			await h.lane.stop();
 		});
-
-		it("a lane with limits and no reader admits nothing", async () => {
-			const h = slateLane({
-				maxMarkets: 10,
-				live: games.slice(0, 2),
-				risk: LIMITS,
-			});
-			await h.begin();
-			expect(h.started).toEqual([]);
-			expect(h.phase("risk_read_failed")).toEqual([
-				expect.objectContaining({ reason: "Error" }),
-			]);
-			await h.lane.stop();
-		});
 	});
 });
 
-describe("broad canary selector and risk read (task.1791071078)", () => {
+describe("broad canary selector and Gamma parsing", () => {
 	const NOW_CANARY = Date.parse("2026-12-13T02:00:00Z");
 	function market(
 		conditionId: string,
@@ -2363,143 +2113,6 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		expect(
 			listLiveCanaryMarkets(games, NOW_CANARY).map((g) => g.conditionId),
 		).toEqual(["0xs-new", "0xs-sp15", "0xs-ips", "0xn-ml", "0xn-t"]);
-	});
-
-	it("starts each night at 12:00Z", () => {
-		expect(marketMakerNightStartMs(Date.parse("2026-12-13T02:00:00Z"))).toBe(
-			Date.parse("2026-12-12T12:00:00Z"),
-		);
-		expect(marketMakerNightStartMs(Date.parse("2026-12-12T11:59:59Z"))).toBe(
-			Date.parse("2026-12-11T12:00:00Z"),
-		);
-		expect(marketMakerNightStartMs(Date.parse("2026-12-12T12:00:00Z"))).toBe(
-			Date.parse("2026-12-12T12:00:00Z"),
-		);
-	});
-
-	const M1 = "0x1111";
-	const M2 = "0x2222";
-	const M3 = "0x3333";
-	const row = (
-		condition: string,
-		token: string,
-		shares: number,
-		usdc: number,
-	) => ({
-		market_id: `prediction-market:polymarket:${condition}`,
-		token_id: token,
-		executed_shares: shares,
-		executed_usdc: usdc,
-	});
-	const marks = [
-		{
-			conditionId: M1,
-			closed: false,
-			tokens: [{ tokenId: "t1" }, { tokenId: "t2" }],
-			outcomePrices: [0.6, 0.4],
-		},
-		{
-			conditionId: M2,
-			closed: true,
-			tokens: [{ tokenId: "t3" }, { tokenId: "t4" }],
-			outcomePrices: [0, 1],
-		},
-	];
-
-	it("measures loss as cost minus shares at Gamma's price, an unknown mark at 0, and open cost over unresolved markets", () => {
-		// Tonight: M1 both legs (cost 9.9, worth 10) and M3 with no mark (cost 2).
-		const night = [
-			row(M1, "t1", 10, 6.2),
-			row(M1, "t2", 10, 3.7),
-			row(M3, "t5", 4, 2),
-		];
-		// Earlier: M2 resolved against our heavy leg (cost 14.5, worth 5).
-		const total = [...night, row(M2, "t3", 20, 12), row(M2, "t4", 5, 2.5)];
-		const reading = measureMarketMakerRisk({
-			nightStartMs: 7,
-			night,
-			total,
-			marks,
-		});
-		expect(reading.nightStartMs).toBe(7);
-		expect(reading.nightLossUsd).toBeCloseTo(1.9, 9);
-		expect(reading.totalLossUsd).toBeCloseTo(11.4, 9);
-		expect(reading.openCostUsd).toBeCloseTo(11.9, 9);
-		expect(reading.unmarkedShares).toBe(4);
-	});
-
-	it("stops at the first limit reached: budget, then night, then open cost", () => {
-		const limits = {
-			nightLossStopUsd: 30,
-			lossBudgetUsd: 100,
-			maxOpenCostUsd: 100,
-			canaryStartMs: 0,
-		};
-		const base = {
-			nightStartMs: 0,
-			nightLossUsd: 29.99,
-			totalLossUsd: 99.99,
-			openCostUsd: 99.99,
-			unmarkedShares: 0,
-		};
-		expect(marketMakerRiskStop(base, limits)).toBeNull();
-		expect(marketMakerRiskStop({ ...base, nightLossUsd: 30 }, limits)).toBe(
-			"night_loss_stop",
-		);
-		expect(
-			marketMakerRiskStop(
-				{ ...base, nightLossUsd: 30, totalLossUsd: 100 },
-				limits,
-			),
-		).toBe("loss_budget_spent");
-		expect(marketMakerRiskStop({ ...base, openCostUsd: 100 }, limits)).toBe(
-			"open_cost_cap",
-		);
-		// A profit is never a stop.
-		expect(
-			marketMakerRiskStop(
-				{ ...base, nightLossUsd: -50, totalLossUsd: -50 },
-				limits,
-			),
-		).toBeNull();
-	});
-
-	it("reads tonight and the canary since its start from the ledger, and marks each condition once", async () => {
-		const sinces: Array<[string, string]> = [];
-		const marked: string[][] = [];
-		const read = createMarketMakerRiskReader({
-			limits: {
-				nightLossStopUsd: 30,
-				lossBudgetUsd: 100,
-				maxOpenCostUsd: 100,
-				canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
-			},
-			algorithmId: "poly.market-maker.two-sided",
-			exposureSince: async (args) => {
-				sinces.push([args.algorithm_id, args.since.toISOString()]);
-				return args.since.toISOString() === "2026-12-13T12:00:00.000Z"
-					? [row(M1, "t1", 10, 6.2)]
-					: [
-							row(M1, "t1", 10, 6.2),
-							row(M2, "t3", 20, 12),
-							row(M2, "t4", 5, 2.5),
-						];
-			},
-			readMarks: async (conditionIds) => {
-				marked.push([...conditionIds]);
-				return marks;
-			},
-			now: () => Date.parse("2026-12-14T01:00:00Z"),
-		});
-		const reading = await read();
-		expect(sinces.sort()).toEqual([
-			["poly.market-maker.two-sided", "2026-12-12T12:00:00.000Z"],
-			["poly.market-maker.two-sided", "2026-12-13T12:00:00.000Z"],
-		]);
-		expect(marked).toEqual([[M1, M2]]);
-		expect(reading.nightStartMs).toBe(Date.parse("2026-12-13T12:00:00Z"));
-		expect(reading.nightLossUsd).toBeCloseTo(6.2 - 6, 9);
-		expect(reading.totalLossUsd).toBeCloseTo(6.2 - 6 + 14.5 - 5, 9);
 	});
 
 	it("parses Gamma volume and index-aligned outcome prices", () => {
@@ -5457,131 +5070,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		).toEqual({ lifecycle: "dropped", reason: "not_live_at_start" });
 	});
 
-	it("computes effectiveSlotMarketCapUsd headroom, bounds risk polling to 60s, and stamps risk_stopped on rank logs", async () => {
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 50,
-				maxOpenCostUsd: 100,
-				openCostUsd: 20,
-				targetLiveSlots: 4,
-			}),
-		).toBe(20);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: 4,
-			}),
-		).toBe(10);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: 110,
-				targetLiveSlots: 4,
-			}),
-		).toBe(0);
-		// Bounds & NaN/Infinity guards: non-finite, non-positive limits/slots, and negative openCostUsd clamp.
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: -50,
-				targetLiveSlots: 4,
-			}),
-		).toBe(10);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 50,
-				maxOpenCostUsd: 100,
-				openCostUsd: -50,
-				targetLiveSlots: 4,
-			}),
-		).toBe(25);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 0,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: 2,
-			}),
-		).toBe(0);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: -10,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: 2,
-			}),
-		).toBe(0);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: -5,
-				openCostUsd: -20,
-				targetLiveSlots: 2,
-			}),
-		).toBe(0);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 0,
-				openCostUsd: 0,
-				targetLiveSlots: 2,
-			}),
-		).toBe(0);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: 0,
-			}),
-		).toBe(0);
-		expect(
-			effectiveSlotMarketCapUsd({
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: -2,
-			}),
-		).toBe(0);
-		for (const invalid of [
-			{
-				configuredMarketCapUsd: Number.NaN,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: 2,
-			},
-			{
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: Number.POSITIVE_INFINITY,
-				openCostUsd: 0,
-				targetLiveSlots: 2,
-			},
-			{
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: Number.NaN,
-				targetLiveSlots: 2,
-			},
-			{
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: Number.NaN,
-			},
-			{
-				configuredMarketCapUsd: 10,
-				maxOpenCostUsd: 100,
-				openCostUsd: 0,
-				targetLiveSlots: Number.POSITIVE_INFINITY,
-			},
-		]) {
-			expect(effectiveSlotMarketCapUsd(invalid)).toBe(0);
-		}
-
+	it("starts sessions with full configured marketCapUsd, preserves selectEveryMs cadence, and omits risk_stopped fields on rank logs (story.5046)", async () => {
 		const delays: number[] = [];
 		const timers: Array<() => void> = [];
 		const startedAssignments: Array<{
@@ -5650,13 +5139,12 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			marketSlug: "nba-2",
 			state: m2State,
 		};
-		let liveMarkets = [m1, m2];
+		const liveMarkets = [m1, m2];
 		const listeners = new Map<string, () => void>();
 		const factsById = new Map<string, MarketMakerGameMarket>([
 			[m1.conditionId, m1],
 			[m2.conditionId, m2],
 		]);
-		let openCostUsd = 20;
 		const lane = startMarketMakerLane({
 			lane: {
 				lane: "prod-test",
@@ -5670,12 +5158,6 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 					observationSlots: 4,
 				},
 				maxMarkets: 4,
-				risk: {
-					nightLossStopUsd: 30,
-					lossBudgetUsd: 100,
-					maxOpenCostUsd: 100,
-					canaryStartMs: BASE_NOW - 60_000,
-				},
 			},
 			listUniverse: async () => ({
 				markets: liveMarkets,
@@ -5684,13 +5166,6 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 			listGameMarkets: async () => liveMarkets,
 			readConditionTokens: async () => [...tokens],
-			readRisk: async () => ({
-				nightStartMs: marketMakerNightStartMs(clock.ms),
-				nightLossUsd: 0,
-				totalLossUsd: 0,
-				openCostUsd,
-				unmarkedShares: 0,
-			}),
 			createFeed: (assignment) => ({
 				current: () => ({
 					conditionId: assignment.conditionId,
@@ -5751,26 +5226,24 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		};
 		await lane.setExecution(true);
 		await settle();
-		// Risk polling cadence clamped to 60s even when selectEveryMs is 180s.
-		expect(delays[0]).toBe(60_000);
+		// Without per-algorithm risk polling, selectEveryMs is used directly.
+		expect(delays[0]).toBe(180_000);
 		const firstRank = lines.find(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
 				l.ranker_version === "market-ranker/v1",
 		);
-		expect(firstRank).toMatchObject({
-			risk_stopped: false,
-			risk_stop_reason: null,
-		});
+		expect(firstRank).toBeDefined();
+		expect(firstRank).not.toHaveProperty("risk_stopped");
+		expect(firstRank).not.toHaveProperty("risk_stop_reason");
 		const firstEntryScan = lines.find(
 			(l) => l.event === "poly.market_maker.rank" && l.phase === "entry_scan",
 		);
-		expect(firstEntryScan).toMatchObject({
-			risk_stopped: false,
-			risk_stop_reason: null,
-		});
+		expect(firstEntryScan).toBeDefined();
+		expect(firstEntryScan).not.toHaveProperty("risk_stopped");
+		expect(firstEntryScan).not.toHaveProperty("risk_stop_reason");
 
-		// Both concurrent sessions start at t = +60s and receive effective marketCapUsd = (100 - 20) / 4 = 20.
+		// Both concurrent sessions start with full configured marketCapUsd = 50.
 		clock.ms += 60_000;
 		const q1a = {
 			...m1,
@@ -5796,37 +5269,11 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		listeners.get(m2.conditionId)?.();
 		await settle();
 		expect(startedAssignments).toEqual([
-			{ conditionId: "0xcap-1", marketCapUsd: 20 },
-			{ conditionId: "0xcap-2", marketCapUsd: 20 },
+			{ conditionId: "0xcap-1", marketCapUsd: 50 },
+			{ conditionId: "0xcap-2", marketCapUsd: 50 },
 		]);
-
-		// Next tick trips open_cost_cap: rank and entry_scan stamp risk_stopped=true and risk_stop_reason="open_cost_cap".
-		openCostUsd = 100;
-		liveMarkets = [q1a, q1b];
-		lines.length = 0;
-		timers.shift()?.();
-		await settle();
-		expect(
-			lines.find(
-				(l) =>
-					l.event === "poly.market_maker.rank" &&
-					l.ranker_version === "market-ranker/v1",
-			),
-		).toMatchObject({
-			active_markets: 0,
-			risk_stopped: true,
-			risk_stop_reason: "open_cost_cap",
-		});
-		expect(
-			lines.find(
-				(l) => l.event === "poly.market_maker.rank" && l.phase === "entry_scan",
-			),
-		).toMatchObject({
-			risk_stopped: true,
-			risk_stop_reason: "open_cost_cap",
-		});
-		// Second reading after 60s logs another risk_reading (not gated by 10m).
-		expect(lines.filter((l) => l.phase === "risk_reading")).toHaveLength(1);
+		expect(lines.some((l) => l.phase === "risk_reading")).toBe(false);
+		expect(lines.some((l) => l.phase === "risk_stop")).toBe(false);
 		await lane.stop();
 	});
 

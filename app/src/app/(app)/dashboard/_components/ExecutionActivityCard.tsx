@@ -33,9 +33,9 @@
 
 import {
   MARKET_MAKER_ALGORITHM_ID,
-  MarketMakerControlPolicySchema,
   type PolyAlgorithmSlate,
   type PolyWalletOverviewInterval,
+  parseMarketMakerControlPolicy,
   type WalletExecutionMakerConditionStats,
   type WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
@@ -184,9 +184,7 @@ export function ExecutionActivityCard({
   const makerSlate = makerItem?.observation?.slate ?? null;
   const parsedMakerPolicy = useMemo(() => {
     if (!makerItem?.effectiveConfig) return null;
-    const parsed = MarketMakerControlPolicySchema.safeParse(
-      makerItem.effectiveConfig
-    );
+    const parsed = parseMarketMakerControlPolicy(makerItem.effectiveConfig);
     return parsed.success ? parsed.data : null;
   }, [makerItem?.effectiveConfig]);
   const maxTargetedMarkets = useMemo(() => {
