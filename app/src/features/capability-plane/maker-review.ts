@@ -413,7 +413,12 @@ export async function beginMakerReview(
 		);
 		const items: Array<Record<string, unknown>> = [];
 		let incomplete =
-			!!work.nextCursor || work.pageInfo.hasMore || !!details.nextCursor;
+			!!work.nextCursor ||
+			work.pageInfo.hasMore ||
+			!!details.nextCursor ||
+			work.items.length > top.length ||
+			details.items.length !== top.length ||
+			byId.size !== details.items.length;
 		for (const [index, i] of work.items.entries()) {
 			const detail = index < top.length ? byId.get(i.id) : undefined;
 			const aligned =
