@@ -51,3 +51,6 @@ to distinguish that interval from time without an elected leader.
 - `pending-off` stops a recovering market while its first receipt awaits
   accounting. Both orders must be withdrawn and matched exposure retained.
 - `accounting` also rejects oversized evidence and 2,049 pending groups.
+- `warm-risk` advances the lane clock by one minute while a second market
+  waits for its tokens. A loss breach must withdraw both existing orders
+  before that read resumes, then prevent the second job from starting.

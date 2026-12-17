@@ -242,6 +242,9 @@ async function main() {
 		return;
 	}
 	const delayed = scenario.startsWith("delayed-");
+	const warmRisk = scenario === "warm-risk";
+	let offset = 0,
+		rejected = 0;
 	const slotTest = scenario === "slots";
 	let kickoff,
 		confirmed = !slotTest,
@@ -435,7 +438,7 @@ async function main() {
 			async cancelOrderWithOutcome(id) {
 				cancels++;
 				trace("cancel", { id, changed });
-				if (!changed && !riskTest && scenario !== "pending-off")
+				if (!changed && !warmRisk && !riskTest && scenario !== "pending-off")
 					throw Error("unexpected cancel");
 				await sql`update sim_orders set receipt=receipt||'{"status":"canceled"}'::jsonb where id=${id}`;
 				return { status: "canceled", order_id: id };
@@ -465,7 +468,15 @@ async function main() {
 					),
 			},
 			ledger,
-			stateStore: state,
+			stateStore: warmRisk
+				? {
+						...state,
+						loadState: async (...args) =>
+							(await state.loadState(...args)).sort((a, b) =>
+								a.conditionId.localeCompare(b.conditionId),
+							),
+					}
+				: state,
 			plannerDigest: identity.plannerDigest,
 			deriveConfigHash: () => identity.configHash,
 			resolveVenue: async () => simulatedMode,
@@ -576,6 +587,14 @@ async function main() {
 				readRisk: async () => {
 					riskReads++;
 					trace("read_risk");
+					if (warmRisk && offset)
+						return {
+							nightStartMs: 0,
+							nightLossUsd: 0,
+							totalLossUsd: 51,
+							openCostUsd: 0,
+							unmarkedShares: 0,
+						};
 					if (scenario === "interrupted" && stage === "A") {
 						signal("A.ready");
 						await new Promise(() => {});
@@ -602,7 +621,7 @@ async function main() {
 					createdByUserId: "22222222-2222-4222-8222-222222222222",
 					venue: simulatedMode,
 					market: { kind: "first_live_nba_moneyline" },
-					maxMarkets: scenario === "unknown" ? 2 : 1,
+					maxMarkets: warmRisk || scenario === "unknown" ? 2 : 1,
 					risk: {
 						canaryStartMs: 0,
 						nightLossStopUsd: 50,
@@ -614,7 +633,15 @@ async function main() {
 						observationSlots: slotTest ? 1 : 6,
 					},
 				},
-				stateStore: state,
+				stateStore: warmRisk
+					? {
+							...state,
+							loadState: async (...args) =>
+								(await state.loadState(...args)).sort((a, b) =>
+									a.conditionId.localeCompare(b.conditionId),
+								),
+						}
+					: state,
 				controlStore: {
 					...control,
 					async beginRiskCheck(...args) {
@@ -632,9 +659,11 @@ async function main() {
 						return control.finishRiskCheck(...args);
 					},
 				},
-				...(riskTest
+				...(riskTest || warmRisk
 					? {
-							setTimeout(fn) {
+							now: () => Date.now() + offset,
+							setTimeout(fn, ms) {
+								assert.equal(ms, 60000);
 								tick = fn;
 								return 0;
 							},
@@ -645,6 +674,10 @@ async function main() {
 				plannerDigest: identity.plannerDigest,
 				initialDesiredEnabled: true,
 				cancelMarketOrders: async (id, legs, current) => {
+					if (warmRisk && id === unknownId) {
+						rejected++;
+						return;
+					}
 					if (stage === "B" && scenario === "delayed-ledger") {
 						const open = await ledger.findOpenForMakerMarket({
 							billing_account_id: key.billingAccountId,
@@ -682,6 +715,7 @@ async function main() {
 				}),
 				listGameMarkets: async () => [],
 				readConditionTokens: async (id) => {
+					if (warmRisk && stage === "B" && id === unknownId) await pause();
 					if (slotTest && id === unknownId) {
 						tokenReads++;
 						await until(() => enabled && kickoff, "control before kickoff");
@@ -768,6 +802,32 @@ async function main() {
 	}
 	await until(() => seeded, "boot");
 	if (stage !== "A") assert(standby);
+	if (warmRisk && stage === "B") {
+		await until(
+			() => waiting && job?.state() === "resting",
+			"second validation paused",
+		);
+		signal("B.ready");
+		await until(() => seen("A.checked"), "writer fenced");
+		assert.equal(cancels, 0);
+		assert(tick, "risk timer must run during warm validation");
+		offset = 60001;
+		const run = tick;
+		tick = null;
+		run();
+		await until(
+			() => cancels === 2 && tick,
+			"risk halt before validation resumes",
+		);
+		release();
+		await until(() => rejected === 1, "second market denied");
+		assert(!unknownJob);
+		assert.equal(places, 0);
+		assert.equal(cancels, 2);
+		trace("warm_risk_stop", { riskReads, cancels, rejected, places, offset });
+		await elector.stop();
+		return;
+	}
 	if (scenario === "pending-off" && stage === "B") {
 		await until(
 			async () =>
@@ -1072,7 +1132,7 @@ async function main() {
 		}
 		assert(elector.isLeader());
 		assert(captured());
-		if (stage === "A" && scenario === "unknown") {
+		if (stage === "A" && (warmRisk || scenario === "unknown")) {
 			const [prior] = await state.loadState(identity);
 			await state.upsertCondition({
 				...prior,
@@ -1081,6 +1141,8 @@ async function main() {
 				eventId: "evt2",
 				eventSlug: "nba-other",
 			});
+		}
+		if (stage === "A" && scenario === "unknown") {
 			// A pending reservation with no response in a second market. The live
 			// branch runs only against this private database and the fake venue.
 			await sql`insert into poly_copy_trade_fills select (jsonb_populate_record(null::poly_copy_trade_fills,
