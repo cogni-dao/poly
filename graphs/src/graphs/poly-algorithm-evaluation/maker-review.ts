@@ -104,6 +104,10 @@ const predictionSchema = z
 				observationId: z.string(),
 				patternId: z.string(),
 				netUsdc: decimal,
+				causeClass: z
+					.string()
+					.regex(/^[a-z0-9-]{1,64}$/)
+					.optional(),
 			})
 			.strict()
 			.optional(),
@@ -153,7 +157,7 @@ const reportSchema = z
 					.object({
 						test: z.string(),
 						status: z.enum(["supported", "refuted", "unresolved"]),
-						evidenceIds: z.array(z.string()).min(1),
+						evidenceIds: z.array(z.string()).min(1).max(16),
 					})
 					.strict(),
 			)
@@ -547,7 +551,62 @@ export function finishMakerReview(
 		"causeClass" in value &&
 		value.causeClass === report.causeClass;
 	const existing = review.state.pending.some(sameCause);
-	const pendingUnsorted = [...review.state.pending];
+	const normalizeTest = (test: string) =>
+		test.trim().toLocaleLowerCase("en-US");
+	// A prediction belongs to the finding that created it, even after that
+	// finding is revised. Only a checked, comparable refutation can retire it.
+	const refuted = due.filter((p) =>
+		report.predictionChecks.some(
+			(c) => c.test === p.test && c.status === "refuted",
+		),
+	);
+	const associatedTests = (value: unknown): string[] => {
+		if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+		const entry = value as Record<string, unknown>;
+		return refuted
+			.filter((p) => {
+				if (p.baseline?.causeClass)
+					return p.baseline.causeClass === entry.causeClass;
+				const matches = review.state.pending.filter((v) => {
+					if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+					const candidate = v as Record<string, unknown>;
+					const original = predictionSchema.safeParse(candidate.prediction);
+					return (
+						original.success &&
+						original.data.test === p.test &&
+						candidate.observationId === p.baseline?.observationId
+					);
+				});
+				return matches.length === 1 && matches[0] === value;
+			})
+			.map((p) => p.test);
+	};
+	const dispositions: Array<{
+		causeClass: string;
+		disposition: "keep" | "revise" | "abandon";
+		predictionTests: string[];
+	}> = [];
+	const pendingUnsorted = review.state.pending.filter((value) => {
+		if (!value || typeof value !== "object" || Array.isArray(value))
+			return true;
+		const entry = value as Record<string, unknown>;
+		if (typeof entry.causeClass !== "string") return true;
+		const matched = associatedTests(value);
+		const replaced = report.verdict === "proposal" && sameCause(value);
+		const disposition = replaced
+			? "revise"
+			: matched.length
+				? "abandon"
+				: "keep";
+		dispositions.push({
+			causeClass: entry.causeClass,
+			disposition,
+			predictionTests: matched,
+		});
+		return disposition !== "abandon";
+	});
+	const queueFull =
+		report.verdict === "proposal" && !existing && pendingUnsorted.length >= 32;
 	if (
 		report.verdict === "proposal" &&
 		(existing || pendingUnsorted.length < 32)
@@ -630,8 +689,6 @@ export function finishMakerReview(
 			: undefined;
 		return check ? { ...p, status: check.status } : p;
 	});
-	const normalizeTest = (test: string) =>
-		test.trim().toLocaleLowerCase("en-US");
 	const newTest = report.prediction
 		? normalizeTest(report.prediction.test)
 		: null;
@@ -649,6 +706,9 @@ export function finishMakerReview(
 						observationId: review.packet.observationId,
 						patternId: citedPattern.id,
 						netUsdc: citedPattern.netUsdc,
+						...(report.verdict === "proposal" && !queueFull
+							? { causeClass: report.causeClass }
+							: {}),
 					},
 				}
 			: undefined;
@@ -666,10 +726,6 @@ export function finishMakerReview(
 		!!report.prediction &&
 		!duplicate &&
 		!predictions.some((p) => p === newPrediction);
-	const queueFull =
-		report.verdict === "proposal" &&
-		!existing &&
-		review.state.pending.length >= 32;
 	return {
 		state: {
 			...review.state,
@@ -679,6 +735,7 @@ export function finishMakerReview(
 				observationId: review.packet.observationId,
 				patterns: review.packet.patterns,
 				report,
+				dispositions,
 			},
 			queueFull,
 			predictionQueueFull,

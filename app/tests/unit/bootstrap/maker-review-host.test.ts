@@ -214,6 +214,21 @@ describe("maker review host", () => {
 		await expect(result.finish("valid")).rejects.toThrow("lease_lost");
 		await result.release();
 	});
+	it("rejects oversized receipts before saving and releases the lease", async () => {
+		h.prepare.mockReturnValueOnce({ kind: "review", packet: {}, state: {} });
+		h.finish.mockReturnValue({ state: { version: 2 }, report: { claim: "x".repeat(32768) } });
+		const result = await beginMakerReview(args, ctx);
+		if (result.kind !== "review") throw Error("expected review");
+		await expect(result.finish("valid")).rejects.toThrow("maker_review_invalid_pending");
+		expect(h.save).not.toHaveBeenCalled();
+		await result.release();
+		expect(h.release).toHaveBeenCalledWith("lease");
+
+		h.prepare.mockReturnValueOnce({ kind: "skip", reason: "x".repeat(32768), state: {} });
+		await expect(beginMakerReview(args, ctx)).rejects.toThrow("maker_review_invalid_pending");
+		expect(h.save).not.toHaveBeenCalled();
+		expect(h.release).toHaveBeenCalledTimes(2);
+	});
 	it("replays a pending receipt for its owner and fences acknowledgement", async () => {
 		const pendingReceipt = {
 			runId: "old",

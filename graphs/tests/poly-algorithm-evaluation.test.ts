@@ -778,6 +778,148 @@ describe("maker review v2", () => {
 		).toHaveLength(1);
 		expect(updated.state.queueFull).toBe(false);
 	});
+	it("retires only the finding linked to a checked refutation after revision", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const first = prepareMakerReview(input);
+		if (first.kind !== "review") throw Error("expected review");
+		const id = first.packet.patterns[0]?.id;
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			causeClass: "original",
+			evidenceIds: [
+				id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+				"matching-work",
+			],
+			claim: "possible loss association",
+			alternative: "noise",
+			estimatedRecovery: "unknown",
+			effort: "low",
+			blockers: "none",
+			falsifier: "no loss",
+			nextMeasurement: "next",
+			prediction: {
+				test: "original test",
+				dueAt: "2026-01-02T00:00:00.000Z",
+				status: "pending",
+			},
+		};
+		const initial = finishMakerReview(first, JSON.stringify(report));
+		const other = {
+			...(initial.state.pending[0] as object),
+			causeClass: "other",
+			prediction: undefined,
+			predictionTests: [],
+		};
+		const next = prepareMakerReview({
+			...input,
+			previous: {
+				...initial.state,
+				pending: [...initial.state.pending, other],
+			},
+			rows: [{ ...row, netUsdc: "-6" }, input.rows[1]],
+			observationId: "revision",
+		});
+		if (next.kind !== "review") throw Error("expected revision");
+		const revised = finishMakerReview(
+			next,
+			JSON.stringify({ ...report, prediction: undefined, claim: "revised" }),
+		);
+		const due = prepareMakerReview({
+			...input,
+			previous: revised.state,
+			now: "2026-01-02T00:00:00.000Z",
+		});
+		if (due.kind !== "review") throw Error("expected due review");
+		const check = {
+			test: "original test",
+			status: "refuted",
+			evidenceIds: [due.packet.patterns[0]?.id],
+		};
+		const gap = {
+			...report,
+			verdict: "gap",
+			causeClass: "different",
+			prediction: undefined,
+			predictionChecks: [check],
+		};
+		const unresolved = finishMakerReview(
+			due,
+			JSON.stringify({
+				...gap,
+				predictionChecks: [{ ...check, status: "unresolved" }],
+			}),
+		);
+		expect(unresolved.state.pending).toHaveLength(2);
+		const result = finishMakerReview(due, JSON.stringify(gap));
+		const replacement = finishMakerReview(
+			due,
+			JSON.stringify({
+				...report,
+				causeClass: "replacement",
+				prediction: undefined,
+				predictionChecks: [check],
+			}),
+		);
+		expect(
+			replacement.state.pending.map(
+				(p) => (p as { causeClass: string }).causeClass,
+			),
+		).toEqual(expect.arrayContaining(["other", "replacement"]));
+		expect(replacement.state.pending).toHaveLength(2);
+		const duplicate = finishMakerReview(
+			next,
+			JSON.stringify({
+				...report,
+				causeClass: "duplicate",
+				prediction: report.prediction,
+			}),
+		);
+		const duplicateDue = prepareMakerReview({
+			...input,
+			previous: duplicate.state,
+			now: "2026-01-02T00:00:00.000Z",
+		});
+		if (duplicateDue.kind !== "review") throw Error("expected due review");
+		const duplicateResult = finishMakerReview(
+			duplicateDue,
+			JSON.stringify(gap),
+		);
+		expect(
+			duplicateResult.state.pending.map(
+				(p) => (p as { causeClass: string }).causeClass,
+			),
+		).toEqual(expect.arrayContaining(["duplicate", "other"]));
+		expect(duplicateResult.state.pending).toHaveLength(2);
+		expect(
+			result.state.pending.map((p) => (p as { causeClass: string }).causeClass),
+		).toEqual(["other"]);
+		expect(result.state.lastReview).toMatchObject({
+			dispositions: expect.arrayContaining([
+				{
+					causeClass: "original",
+					disposition: "abandon",
+					predictionTests: ["original test"],
+				},
+			]),
+			report: { verdict: "gap" },
+		});
+		expect(() =>
+			finishMakerReview(
+				due,
+				JSON.stringify({
+					...gap,
+					predictionChecks: [{ ...check, evidenceIds: Array(17).fill(id) }],
+				}),
+			),
+		).toThrow();
+	});
 	it("sums exact decimals and rounds once with ties toward positive infinity", async () => {
 		const { sumMakerNetMicros } = await import("../src");
 		expect(sumMakerNetMicros(["0.0000004", "0.0000004"])).toBe(1n);

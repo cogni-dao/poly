@@ -126,6 +126,16 @@ export function makerReceiptDecision(receipt: string): {
 	}
 }
 
+const MAX_RECEIPT_LENGTH = 32768;
+function validReceipt(receipt: unknown): receipt is string {
+	return typeof receipt === "string" && receipt.length > 0 && receipt.length <= MAX_RECEIPT_LENGTH;
+}
+function serializeReceipt(value: unknown): string {
+	const receipt = JSON.stringify(value);
+	if (!validReceipt(receipt)) throw new Error("maker_review_invalid_pending");
+	return receipt;
+}
+
 const EXCERPT_DIGEST = "46037dc0cb10916235b0bf6daabd09145b240b58";
 const PLANNER_EXCERPT = `https://github.com/cogni-dao/poly/blob/614c2ba9e62171426b29d5e9bd9d7e6b9b6e02a3/app/src/features/algorithms/market-maker/planner/plan.ts#L1159-L1177
 const unmatchedShares: readonly [number, number] = [
@@ -243,9 +253,7 @@ export async function beginMakerReview(
 			if (
 				typeof record.runId !== "string" ||
 				!record.runId ||
-				typeof record.receipt !== "string" ||
-				!record.receipt ||
-				record.receipt.length > 32768
+				!validReceipt(record.receipt)
 			)
 				throw new Error("maker_review_invalid_pending");
 			return {
@@ -322,7 +330,7 @@ export async function beginMakerReview(
 			windowStart: obs.window.start,
 		});
 		if (review.kind === "skip" && review.state) {
-			const receipt = JSON.stringify({
+			const receipt = serializeReceipt({
 				schemaVersion: 2,
 				runId: args.runId,
 				verdict: "no_change",
@@ -387,7 +395,7 @@ export async function beginMakerReview(
 			release: () => store.release(lease.token),
 			finish: async (content: string) => {
 				const result = finishMakerReview(review, content);
-				const receipt = JSON.stringify({
+				const receipt = serializeReceipt({
 					schemaVersion: 2,
 					runId: args.runId,
 					observationId: obs.id,
