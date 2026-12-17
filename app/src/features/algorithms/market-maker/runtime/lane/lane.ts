@@ -107,7 +107,7 @@ import {
 	type MarketMakerRiskLimits,
 	type MarketMakerRiskReading,
 	type MarketMakerRiskStopReason,
-	marketMakerNightStartMs,
+	marketMakerRiskNightStartMs,
 	marketMakerRiskStop,
 } from "./risk";
 import {
@@ -1192,6 +1192,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		{
 			observedAtMs: number;
 			activeGame: MarketMakerGameMarket | null | undefined;
+			deadlineMs: number;
 		}
 	>();
 	const lastFillAtByTokenByCondition = new Map<
@@ -1216,6 +1217,87 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		pendingPersists.add(work);
 		void work.finally(() => pendingPersists.delete(work));
 	};
+	// One latest snapshot per condition, plus one ordered account-clear barrier.
+	// Reserve room for every observed slot before preparing another witness.
+	const CONDITION_WRITE_LIMIT = 200;
+	type ConditionWrite = {
+		row: MakerRuntimeConditionStateWrite;
+		sequence: number;
+		failures: number;
+		retryAtMs: number;
+	};
+	const dirtyConditions = new Map<string, ConditionWrite>();
+	let conditionSequence = 0;
+	let conditionWriter: Promise<void> | null = null;
+	let conditionOverflow = false;
+	let clearActiveWrite: {
+		revision: number;
+		sequence: number;
+		failures: number;
+		retryAtMs: number;
+	} | null = null;
+	const retryDelay = (failures: number) =>
+		Math.min(60_000, 1_000 * 2 ** Math.min(failures - 1, 6));
+	const flushConditions = (force = false) => {
+		if (conditionWriter || !deps.stateStore) return conditionWriter;
+		const store = deps.stateStore;
+		const run = (async () => {
+			while (true) {
+				const next = [
+					...dirtyConditions.values(),
+				].reduce<ConditionWrite | null>(
+					(first, item) =>
+						!first || item.sequence < first.sequence ? item : first,
+					null,
+				);
+				const clear = clearActiveWrite;
+				const clearing =
+					clear !== null && (!next || clear.sequence < next.sequence);
+				const item = clearing ? clear : next;
+				if (!item || (!force && now() < item.retryAtMs)) break;
+				try {
+					if (clearing && clear) {
+						await store.clearActiveForAccount({
+							...controlKey,
+							controlRevision: clear.revision,
+						});
+						if (clearActiveWrite === clear) clearActiveWrite = null;
+					} else if (next) {
+						await store.upsertCondition(next.row);
+						if (dirtyConditions.get(next.row.conditionId) === next)
+							dirtyConditions.delete(next.row.conditionId);
+					}
+				} catch (error) {
+					item.failures += 1;
+					item.retryAtMs = now() + retryDelay(item.failures);
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "runtime_state_persist_failed",
+							condition_id: clearing ? null : next?.row.conditionId,
+							errorCode: errorName(error),
+						},
+						"market-maker runtime state write failed; retaining latest state for retry",
+					);
+					// Preserve ordering across the clear barrier and bound outage work.
+					break;
+				}
+			}
+		})();
+		conditionWriter = run;
+		void run.then(() => {
+			if (conditionWriter === run) {
+				conditionWriter = null;
+				const next = [
+					...dirtyConditions.values(),
+					...(clearActiveWrite ? [clearActiveWrite] : []),
+				].sort((a, b) => a.sequence - b.sequence)[0];
+				if (next && now() >= next.retryAtMs) void flushConditions();
+			}
+		});
+		trackPersist(run);
+		return run;
+	};
 	const persistCondition = (
 		entry: Omit<
 			MakerRuntimeConditionStateWrite,
@@ -1232,30 +1314,58 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			activeControlRevision === undefined ||
 			!deps.configHash ||
 			!deps.plannerDigest
+		)
+			return;
+		if (
+			!dirtyConditions.has(entry.conditionId) &&
+			dirtyConditions.size >= CONDITION_WRITE_LIMIT
 		) {
+			conditionOverflow = true;
+			riskClear = false;
+			riskStopReason = "runtime_state_overflow";
 			return;
 		}
-		trackPersist(
-			deps.stateStore
-				.upsertCondition({
-					...entry,
-					...controlKey,
-					controlRevision: activeControlRevision,
-					configHash: deps.configHash,
-					plannerDigest: deps.plannerDigest,
-				})
-				.catch((error) => {
-					log.warn(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "runtime_state_persist_failed",
-							condition_id: entry.conditionId,
-							errorCode: errorName(error),
-						},
-						"market-maker runtime state write failed",
-					);
-				}),
-		);
+		dirtyConditions.set(entry.conditionId, {
+			row: {
+				...entry,
+				...controlKey,
+				controlRevision: activeControlRevision,
+				configHash: deps.configHash,
+				plannerDigest: deps.plannerDigest,
+			},
+			sequence: ++conditionSequence,
+			failures: 0,
+			retryAtMs: 0,
+		});
+		void flushConditions();
+	};
+	const clearPersistedActive = () => {
+		if (!deps.stateStore || activeControlRevision === undefined) return;
+		// A failed older active write must never run after the clear and resurrect
+		// an Off or stopped session. Keep its full identity while making it spent.
+		for (const item of dirtyConditions.values()) {
+			if (item.row.phase === "active") {
+				dirtyConditions.set(item.row.conditionId, {
+					...item,
+					row: {
+						...item.row,
+						controlRevision: activeControlRevision,
+						phase: "spent",
+						enteredAtMs: null,
+					},
+					sequence: ++conditionSequence,
+					failures: 0,
+					retryAtMs: 0,
+				});
+			}
+		}
+		clearActiveWrite = {
+			revision: activeControlRevision,
+			sequence: ++conditionSequence,
+			failures: 0,
+			retryAtMs: 0,
+		};
+		void flushConditions();
 	};
 	let pendingHaltPersist: Promise<void> = Promise.resolve();
 	type HaltWrite = MakerHaltStateWrite & {
@@ -1751,7 +1861,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				return;
 			case "delayed_start_grace":
 				return;
-			case "ready_to_enter":
+			case "ready_to_enter": {
+				// Capture once at the local live receipt. Later healthy polls and boot
+				// staging cannot replace this receipt or extend dispatch authority.
+				const entry = pendingReadyEntries.get(conditionId) ?? {
+					observedAtMs: read.observedAtMs,
+					activeGame: read.market,
+					deadlineMs:
+						monotonicNow() +
+						deps.lane.config.firstEntryWindowMs -
+						Math.max(0, now() - read.observedAtMs),
+				};
+				if (monotonicNow() >= entry.deadlineMs) {
+					discard(conditionId);
+					return;
+				}
 				if (
 					(!hasSeenExecutionSet &&
 						deps.initialDesiredEnabled === true &&
@@ -1762,19 +1886,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						!warmPromotionSettled &&
 						pendingWarmActive.size > 0)
 				) {
-					pendingReadyEntries.set(conditionId, {
-						observedAtMs: read.observedAtMs,
-						activeGame: read.market,
-					});
+					pendingReadyEntries.set(conditionId, entry);
 					return;
 				}
 				admitEntryOpportunity(
 					conditionId,
 					candidate,
-					read.observedAtMs,
-					read.market,
+					entry.observedAtMs,
+					entry.activeGame,
+					entry.deadlineMs,
 				);
 				return;
+			}
 		}
 	}
 
@@ -1783,8 +1906,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		candidate: NonNullable<ReturnType<typeof prepared.get>>,
 		observedAtMs: number,
 		activeGame: MarketMakerGameMarket | null | undefined,
+		deadlineMs: number,
 	) {
 		candidate.ready = false;
+		if (monotonicNow() >= deadlineMs) {
+			discard(conditionId);
+			return;
+		}
 		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
 			retentionOverflowUntil = Math.max(
 				retentionOverflowUntil,
@@ -1825,7 +1953,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			discard(conditionId);
 			return;
 		}
-		const expires = monotonicNow() + deps.lane.config.firstEntryWindowMs;
+		const expires = deadlineMs;
 		const admittedScan = scanEpoch;
 		let structuralValid = true;
 		const lastMetadataTimes = new Map(
@@ -2381,6 +2509,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					tokens,
 					requiresLivePeriod,
 				);
+				if (
+					canPersistState() &&
+					dirtyConditions.size +
+						prepared.size +
+						sessions.size +
+						pendingWarmActive.size >=
+						CONDITION_WRITE_LIMIT
+				)
+					break;
 				const facts = deps.createFeed(assignment);
 				const candidate = {
 					assignment,
@@ -2801,6 +2938,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 	async function evaluateRiskAdmission(): Promise<boolean> {
 		retryHaltPersist();
+		if (conditionOverflow) return false;
 		const limits = deps.lane.risk;
 		if (!limits) {
 			latestRiskReading = null;
@@ -2962,7 +3100,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							return null;
 						});
 					if (obs?.haltReason) {
-						const currentNightStart = marketMakerNightStartMs(atMs);
+						const currentNightStart = marketMakerRiskNightStartMs(
+							atMs,
+							deps.lane.risk?.canaryStartMs ?? Number.NEGATIVE_INFINITY,
+						);
 						const nightMatches =
 							obs.haltReason !== "night_loss_stop" ||
 							obs.haltNightStartMs === null ||
@@ -3422,6 +3563,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							cand,
 							staged.observedAtMs,
 							staged.activeGame,
+							staged.deadlineMs,
 						);
 					}
 				}
@@ -3466,6 +3608,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		timer = null;
 		if (!live()) return;
 		try {
+			void flushConditions();
 			await ensureHydrated();
 			if (!live()) return;
 			if (!hydratedOnce) return;
@@ -3603,9 +3746,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						await cancelWarmActiveOrphan(row, "spent");
 					}
 					if (canPersistState() && deps.stateStore) {
-						trackPersist(
-							deps.stateStore.clearActiveForAccount(controlKey).catch(() => {}),
-						);
+						clearPersistedActive();
 					}
 				}
 				if (revisionChanged && !stopped) {
@@ -3627,9 +3768,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				if (timer) cancel(timer);
 				if (mode === "cancel_orders" && canPersistState() && deps.stateStore) {
-					trackPersist(
-						deps.stateStore.clearActiveForAccount(controlKey).catch(() => {}),
-					);
+					clearPersistedActive();
 				}
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
@@ -3641,6 +3780,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				// One final attempt is allowed during the bounded persistence drain.
 				// A failed or timed-out sticky write must not look like clean handover.
 				retryHaltPersist(true);
+				void flushConditions(true);
 				if (pendingPersists.size > 0) {
 					let persistTimer:
 						| ReturnType<typeof globalThis.setTimeout>
@@ -3658,6 +3798,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (failed) throw failed.reason;
 				if (dirtyHaltWrite !== null)
 					throw new Error("maker_halt_persist_unconfirmed");
+				if (dirtyConditions.size > 0 || clearActiveWrite || conditionOverflow)
+					throw new Error("maker_runtime_state_persist_unconfirmed");
 			})();
 			return stopping;
 		},

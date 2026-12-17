@@ -173,6 +173,14 @@ export interface QuoteSessionFill {
 	readonly observedAtMs: number;
 	/** When the session's own ledger write of this fill committed; null until it does. */
 	readonly recordedAtMs: number | null;
+	/** Warm recovery's already-accounted quantity, before this session saw a fill. */
+	readonly priorShares?: number;
+	/** Confirmed totals bracketing the cached and in-flight account snapshots. */
+	readonly ledgerCheckpoints?: readonly {
+		readonly shares: number;
+		readonly costUsdc: number;
+		readonly recordedAtMs: number;
+	}[];
 }
 
 export interface QuoteDecisionInput {
@@ -372,20 +380,25 @@ export function withSessionFills(
 			continue;
 		}
 		if (!(fill.shares > 0)) continue;
+		const included = fill.ledgerCheckpoints?.findLast(
+			(checkpoint) => checkpoint.recordedAtMs <= readStartedAtMs,
+		);
+		const shares = fill.shares - (included?.shares ?? 0);
+		const costUsdc = fill.costUsdc - (included?.costUsdc ?? 0);
 		const row = out.find(
 			(candidate) =>
 				candidate.target_id === targetId && candidate.token_id === fill.tokenId,
 		);
 		if (row) {
-			row.executed_shares += fill.shares;
-			row.executed_usdc += fill.costUsdc;
+			row.executed_shares += shares;
+			row.executed_usdc += costUsdc;
 		} else {
 			out.push({
 				target_id: targetId,
 				algorithm_id: null,
 				token_id: fill.tokenId,
-				executed_shares: fill.shares,
-				executed_usdc: fill.costUsdc,
+				executed_shares: shares,
+				executed_usdc: costUsdc,
 				open_orders: 0,
 			});
 		}
@@ -609,6 +622,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	const fillMemoryMs = deps.fillMemoryMs ?? QUOTE_SESSION_DEFAULTS.fillMemoryMs;
 	/** Own fills by client order id (OWN_FILLS_IMMEDIATE). */
 	const fills = new Map<string, QuoteSessionFill>();
+	// Warm recovery retains only the latest committed total and the totals in
+	// the cached/in-flight account snapshots: at most three checkpoints/order.
+	const recoveredFills = new Map<
+		string,
+		{
+			priorShares: number;
+			checkpoints: NonNullable<QuoteSessionFill["ledgerCheckpoints"]>;
+		}
+	>();
+	let accountSnapshotStartedAtMs: number | null = null;
+	let accountReadStartedAtMs: number | null = null;
 	/** Bumped on every new or grown own fill; a change since decide re-plans. */
 	let fillEpoch = 0;
 	/** EAGER_CANCEL: one cancel per order id at a time, shared by every path. */
@@ -652,6 +676,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let pending: QuoteTrigger | null = null;
 	let draining: Promise<void> | null = null;
 	let needsSync = true;
+	let syncRetryAfterMs = 0;
 	/** FIRST_READ_ADMITS: false until the first account read lands. */
 	let admitted = deps.refreshAccount === undefined;
 	/** The timer's reads in flight; a tick while they run is skipped. */
@@ -792,12 +817,18 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function noteFill(
 		target: { clientOrderId: string; tokenId: string },
 		receipt: OrderReceipt,
-		source: "cancel_read" | "place_ack",
+		source: "cancel_read" | "place_ack" | "sync_read",
 	): boolean {
 		const shares = receipt.total_shares ?? 0;
 		if (!(shares > 0) || target.tokenId.length === 0) return false;
 		const known = fills.get(target.clientOrderId);
-		if (known && known.shares >= shares) return false;
+		const recovered = recoveredFills.get(target.clientOrderId);
+		const floor = Math.max(
+			known?.shares ?? 0,
+			recovered?.checkpoints.at(-1)?.shares ?? 0,
+		);
+		const tolerance = recovered ? Math.max(1e-6, shares * 1e-9) : 0;
+		if (shares <= floor + tolerance) return false;
 		fillEpoch += 1;
 		fills.set(target.clientOrderId, {
 			clientOrderId: target.clientOrderId,
@@ -806,6 +837,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			costUsdc: receipt.filled_size_usdc,
 			observedAtMs: deps.now(),
 			recordedAtMs: null,
+			...(recovered
+				? {
+						priorShares: recovered.priorShares,
+						ledgerCheckpoints: recovered.checkpoints,
+					}
+				: {}),
 		});
 		log.info(
 			{
@@ -823,9 +860,34 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return true;
 	}
 
+	function compactCheckpoints(
+		checkpoints: NonNullable<QuoteSessionFill["ledgerCheckpoints"]>,
+	): NonNullable<QuoteSessionFill["ledgerCheckpoints"]> {
+		const keep = new Set([checkpoints.at(-1)]);
+		for (const cutoff of [accountSnapshotStartedAtMs, accountReadStartedAtMs]) {
+			if (cutoff !== null) {
+				keep.add(checkpoints.findLast((entry) => entry.recordedAtMs <= cutoff));
+			}
+		}
+		return checkpoints.filter((entry) => keep.has(entry));
+	}
+
 	function markFillRecorded(clientOrderId: string): void {
 		const known = fills.get(clientOrderId);
-		if (known) fills.set(clientOrderId, { ...known, recordedAtMs: deps.now() });
+		if (!known) return;
+		const recordedAtMs = deps.now();
+		const recovered = recoveredFills.get(clientOrderId);
+		if (recovered) {
+			recovered.checkpoints = compactCheckpoints([
+				...recovered.checkpoints,
+				{ shares: known.shares, costUsdc: known.costUsdc, recordedAtMs },
+			]);
+		}
+		fills.set(clientOrderId, {
+			...known,
+			recordedAtMs,
+			...(recovered ? { ledgerCheckpoints: recovered.checkpoints } : {}),
+		});
 	}
 
 	interface CancelTarget {
@@ -1202,7 +1264,31 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		reason: LedgerCancelReason,
 		span: CancelSpan = { readMs: null, ledgerMs: null },
 	): Promise<void> {
-		noteFill(target, receipt, "cancel_read");
+		await applyReceipt(target, receipt, reason, span, "cancel_read");
+	}
+
+	/** Confirmed resting and terminal receipts share quantity, cost and provenance. */
+	async function applyReceipt(
+		target: CancelTarget,
+		receipt: OrderReceipt,
+		reason: LedgerCancelReason,
+		span: CancelSpan,
+		source: "cancel_read" | "sync_read",
+	): Promise<void> {
+		const saved = recoveredFills.get(target.clientOrderId)?.checkpoints.at(-1);
+		if (source === "sync_read" && saved) {
+			const shares = receipt.total_shares ?? 0;
+			const shareTolerance = Math.max(1e-6, shares * 1e-9);
+			const costTolerance = Math.max(1e-6, saved.costUsdc * 1e-6);
+			if (
+				shares < saved.shares - shareTolerance ||
+				(shares > saved.shares + shareTolerance &&
+					receipt.filled_size_usdc < saved.costUsdc - costTolerance)
+			) {
+				throw new Error("warm_receipt_accounting_regression");
+			}
+		}
+		noteFill(target, receipt, source);
 		const fillSource = receipt.attributes?.realizedFillSource;
 		const resolvedFillSource =
 			fillSource === "clob_associated_trades" ||
@@ -1248,7 +1334,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...(finalObservation
 					? { final_order_observation: finalObservation }
 					: {}),
-				reason,
+				...(!RESTING_STATUSES.has(receipt.status) ? { reason } : {}),
 				hot: true,
 			}),
 		);
@@ -1614,9 +1700,32 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
 		const rows = await readOpenRows();
+		const unknownLive = deps.adoptRestingOrders
+			? rows.filter((row) => row.mode === "live" && row.order_id === null)
+			: [];
+		if (unknownLive.length > 0) {
+			// Missing identity cannot prove nonexecution after a dispatch/crash.
+			// Leave the reservation intact and retry through the existing timer.
+			syncRetryAfterMs = deps.now() + resyncMs;
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "synchronization_deferred",
+					reason: "unacknowledged_live_submission",
+					unresolved_orders: unknownLive.length,
+				},
+				"warm synchronization waits for live submission identity",
+			);
+			setState("blocked");
+			return;
+		}
+		syncRetryAfterMs = 0;
 		let cancelled = 0;
 		let unacked = 0;
 		const adopted: QuoteSessionOrder[] = [];
+		// Claim recovered venue orders before receipt I/O so a failed ledger
+		// write or a concurrent stop can still cancel them.
+		owned = adopted;
 		const adoptedRows: OpenOrderRow[] = [];
 		let settledTerminal = 0;
 
@@ -1647,6 +1756,18 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (!deps.adoptRestingOrders) {
 				await cancelRow(row);
 				continue;
+			}
+			if (!recoveredFills.has(row.client_order_id)) {
+				recoveredFills.set(row.client_order_id, {
+					priorShares: row.executed_shares ?? 0,
+					checkpoints: [
+						{
+							shares: row.executed_shares ?? 0,
+							costUsdc: row.executed_usdc ?? 0,
+							recordedAtMs: deps.now(),
+						},
+					],
+				});
 			}
 			let read: GetOrderResult;
 			try {
@@ -1747,6 +1868,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			});
 			adoptedClientOrderIds.add(row.client_order_id);
 			adoptedRows.push(row);
+			if ((receipt.total_shares ?? 0) > 0) {
+				await applyReceipt(
+					{
+						orderId: row.order_id,
+						clientOrderId: row.client_order_id,
+						tokenId,
+					},
+					receipt,
+					"quote_session_stopped",
+					{ readMs: null, ledgerMs: null },
+					"sync_read",
+				);
+			}
 		}
 		owned = adopted;
 		needsSync = false;
@@ -1765,6 +1899,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			"quote session synchronized with the ledger",
 		);
 		setState("ready");
+		if (deps.adoptRestingOrders && !admitted) {
+			// The first exposure snapshot must include all warm receipt writes.
+			if (ticking) void ticking.then(() => tick());
+			else void tick();
+		}
 	}
 
 	/**
@@ -1852,11 +1991,25 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/** The account read; true when it landed. Never throws. */
 	async function readAccount(): Promise<boolean> {
 		if (!deps.refreshAccount) return true;
+		if (deps.adoptRestingOrders && needsSync) return false;
 		const refresh = deps.refreshAccount;
+		accountReadStartedAtMs = deps.now();
 		try {
 			await ledgerOp("account_read", () => refresh());
+			accountSnapshotStartedAtMs = accountReadStartedAtMs;
+			accountReadStartedAtMs = null;
+			for (const [clientOrderId, recovered] of recoveredFills) {
+				recovered.checkpoints = compactCheckpoints(recovered.checkpoints);
+				const fill = fills.get(clientOrderId);
+				if (fill)
+					fills.set(clientOrderId, {
+						...fill,
+						ledgerCheckpoints: recovered.checkpoints,
+					});
+			}
 			return true;
 		} catch (error) {
+			accountReadStartedAtMs = null;
 			log.warn(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1901,7 +2054,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					"quote session admitted after its first account read",
 				);
 			}
-			if (admitted) wake({ reason: "resync", observedAtMs: deps.now() });
+			if (admitted || needsSync)
+				wake({ reason: "resync", observedAtMs: deps.now() });
 		})();
 		ticking = work;
 		void work.finally(() => {
@@ -2737,7 +2891,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				coalescedWakes = 0;
 				try {
 					const admittedBefore = admitted;
-					if (needsSync) await synchronize();
+					if (needsSync) {
+						if (deps.now() < syncRetryAfterMs) break;
+						await synchronize();
+						if (needsSync) break;
+					}
 					if (!admitted) {
 						// Keep the wake; admission re-stamps it.
 						pending ??= trigger;
@@ -2809,7 +2967,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	);
 	wake({ reason: "session_start", observedAtMs: deps.now() });
 	// FIRST_READ_ADMITS: the first account read starts now, not one period later.
-	if (!admitted) void tick();
+	if (!admitted && !deps.adoptRestingOrders) void tick();
 
 	return {
 		wake,

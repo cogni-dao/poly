@@ -79,6 +79,14 @@ export function marketMakerNightStartMs(nowMs: number): number {
 	return Math.floor((nowMs - ROLLOVER_MS) / DAY_MS) * DAY_MS + ROLLOVER_MS;
 }
 
+/** The first risk window begins at activation when that is later than noon. */
+export function marketMakerRiskNightStartMs(
+	nowMs: number,
+	canaryStartMs: number,
+): number {
+	return Math.max(marketMakerNightStartMs(nowMs), canaryStartMs);
+}
+
 /** The ledger's `market_id` is `prediction-market:polymarket:<conditionId>`. */
 export function conditionIdOfMarketId(marketId: string): string {
 	return marketId.replace(/^prediction-market:polymarket:/, "");
@@ -194,8 +202,8 @@ export function createMarketMakerRiskReader(
 ): () => Promise<MarketMakerRiskReading> {
 	const now = deps.now ?? Date.now;
 	return async () => {
-		const nightStartMs = Math.max(
-			marketMakerNightStartMs(now()),
+		const nightStartMs = marketMakerRiskNightStartMs(
+			now(),
 			deps.limits.canaryStartMs,
 		);
 		const [night, total] = await Promise.all([

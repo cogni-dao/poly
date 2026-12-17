@@ -17,6 +17,8 @@ import {
 } from "@cogni/poly-market-provider";
 import { describe, expect, it } from "vitest";
 
+import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
+import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime/runtime";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
@@ -2518,6 +2520,448 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		return { promise, resolve, reject };
 	}
 	const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+	const microtasks = async () => {
+		for (let i = 0; i < 60; i += 1) await Promise.resolve();
+	};
+	const warmRow = (shares = 0): OpenOrderRow => ({
+		client_order_id: "coid-warm-partial",
+		fill_id: "old-session:1001:0:1",
+		order_id: "ord-warm-partial",
+		status: shares > 0 ? "partial" : "open",
+		billing_account_id: "billing-1",
+		target_id: TARGET,
+		market_id: MARKET,
+		token_id: A,
+		created_at: new Date(900_000),
+		mode: "live",
+		limit_price: 0.48,
+		quote_level: "0",
+		size_usdc: 2.4,
+		executed_shares: shares,
+		executed_usdc: shares * 0.45,
+	});
+	const warmReceipt = (
+		shares: number,
+		status: "partial" | "filled" = "partial",
+	): OrderReceipt => ({
+		order_id: "ord-warm-partial",
+		client_order_id: "venue-order-id",
+		status,
+		submitted_at: new Date(900_000).toISOString(),
+		total_shares: shares,
+		filled_size_usdc: shares * 0.45,
+		fill_price: 0.45,
+		attributes: {
+			realizedFillSource: "clob_associated_trades",
+			venueFillRole: "maker",
+		},
+	});
+	const exposureRow = (shares: number): MarketExposureRow => ({
+		target_id: TARGET,
+		algorithm_id: "poly.market-maker.two-sided",
+		token_id: A,
+		executed_shares: shares,
+		executed_usdc: shares * 0.45,
+		open_orders: 1,
+	});
+
+	it("reconciles warm partial receipts before the first exposure read and delays admission until that read lands", async () => {
+		const receiptRead = deferred<GetOrderResult>();
+		const write = deferred();
+		const accountRead = deferred();
+		let accounted = 1;
+		let readStartedAtMs = 0;
+		let rows: MarketExposureRow[] = [];
+		const refreshAccount = vi.fn(async () => {
+			readStartedAtMs = h.now();
+			rows = [exposureRow(accounted)];
+			await accountRead.promise;
+		});
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [warmRow(1)],
+			getOrder: () => receiptRead.promise,
+			onUpdateStatus: async () => {
+				await write.promise;
+				accounted = 2;
+			},
+			refreshAccount,
+			decide: () => decision({ signature: "pause", orders: [] }),
+		});
+		await microtasks();
+		expect(refreshAccount).not.toHaveBeenCalled();
+		h.tick(10);
+		receiptRead.resolve({ found: warmReceipt(2) });
+		await microtasks();
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			client_order_id: "coid-warm-partial",
+			order_id: "ord-warm-partial",
+			status: "partial",
+			total_shares: 2,
+			filled_size_usdc: 0.9,
+			fill_price: 0.45,
+			realized_fill_source: "clob_associated_trades",
+			venue_fill_role: "maker",
+		});
+		expect(refreshAccount).not.toHaveBeenCalled();
+		expect(h.inputs).toHaveLength(0);
+		write.resolve();
+		await microtasks();
+		expect(refreshAccount).toHaveBeenCalledTimes(1);
+		expect(h.session.ownOrders()[0]).toMatchObject({
+			shares: 5,
+			placedAtMs: 900_000,
+		});
+		h.tick(500);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.inputs).toHaveLength(0);
+		accountRead.resolve();
+		await microtasks();
+		await h.session.idle();
+		const fills = h.inputs[0]?.ownFills ?? [];
+		expect(fills).toEqual([
+			expect.objectContaining({
+				shares: 2,
+				priorShares: 1,
+				observedAtMs: 1_000_010,
+			}),
+		]);
+		expect(
+			withSessionFills(rows, fills, TARGET, readStartedAtMs)[0],
+		).toMatchObject({ executed_shares: 2, executed_usdc: 0.9 });
+		expect(h.log.some((line) => line.startsWith("cancel:"))).toBe(false);
+		await h.session.stop("handover");
+	});
+
+	it("does not report an unchanged warm partial as a new fill, and counts a later final increase once", async () => {
+		let readStartedAtMs = 0;
+		let cancel = false;
+		let receipt = warmReceipt(2);
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [warmRow(2)],
+			getOrder: async () => ({ found: receipt }),
+			refreshAccount: async () => {
+				readStartedAtMs = h.now();
+			},
+			cancelOutcomes: {
+				"ord-warm-partial": { status: "not_canceled", reason: "matched" },
+			},
+			decide: (input) =>
+				decision({
+					signature: cancel ? "cancel" : "keep",
+					orders: [],
+					cancellations: cancel
+						? input.ownOrders.map((order) => ({
+								orderId: order.orderId,
+								tokenId: A,
+								level: 0,
+								reason: "quote_changed" as const,
+							}))
+						: [],
+				}),
+		});
+		await microtasks();
+		await h.session.idle();
+		expect(h.inputs[0]?.ownFills).toEqual([]);
+		expect(h.lines.filter((line) => line.phase === "own_fill")).toHaveLength(0);
+		h.tick(1_000);
+		receipt = warmReceipt(3, "filled");
+		cancel = true;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		h.session.wake({ reason: "fill", observedAtMs: h.now() });
+		await h.session.idle();
+		const fills = h.inputs.at(-1)?.ownFills ?? [];
+		expect(fills).toEqual([
+			expect.objectContaining({
+				shares: 3,
+				priorShares: 2,
+				observedAtMs: 1_001_000,
+			}),
+		]);
+		expect(
+			withSessionFills([exposureRow(2)], fills, TARGET, readStartedAtMs)[0],
+		).toMatchObject({ executed_shares: 3, executed_usdc: 1.35 });
+		expect(fills[0]?.ledgerCheckpoints?.length).toBeLessThanOrEqual(3);
+		expect(h.lines.filter((line) => line.phase === "own_fill")).toHaveLength(1);
+		await h.session.stop("handover");
+	});
+
+	it("does not carry warm confirmed fills as debt into a later unrelated ledger fill", async () => {
+		let nowMs = 1_000_000;
+		let rows = [exposureRow(2)];
+		const observed: number[] = [];
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "assignment-1",
+				billingAccountId: "billing-1",
+				createdByUserId: "user-1",
+				conditionId: "0xc0ffee",
+				tokens: [
+					{ tokenId: A, outcome: "A" },
+					{ tokenId: B, outcome: "B" },
+				],
+				config: {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					engineVersion: "v1",
+					cancelP95Ms: 1_000,
+				},
+			},
+			targetId: TARGET,
+			implementationRevision: "f".repeat(40),
+			plannerDigest: "e".repeat(40),
+			facts: {
+				current: () => ({
+					conditionId: "0xc0ffee",
+					tokens: [A, B].map((tokenId) => ({
+						tokenId,
+						outcome: tokenId,
+						book: {
+							bestBid: 0.48,
+							bestAsk: 0.52,
+							bestBidShares: 100,
+							bestAskShares: 100,
+							observedAtMs: nowMs,
+						},
+						metadata: {
+							tickSize: 0.01,
+							minOrderShares: 5,
+							minOrderUsdc: 1,
+							feeRateBps: 0,
+							negRisk: false,
+							acceptingOrders: true,
+							observedAtMs: nowMs,
+						},
+					})),
+					game: {
+						startedAtMs: nowMs - 60_000,
+						ended: false,
+						period: "Q2",
+						observedAtMs: nowMs,
+					},
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => rows,
+			now: () => nowMs,
+			onFillObserved: (_tokenId, atMs) => observed.push(atMs),
+		});
+		await runtime.refreshAccount();
+		const paused = await runtime.decide({
+			nowMs,
+			correlationId: "warm",
+			trigger: { reason: "sync", observedAtMs: nowMs },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "warm",
+					tokenId: A,
+					shares: 2,
+					costUsdc: 0.9,
+					priorShares: 1,
+					observedAtMs: nowMs - 20,
+					recordedAtMs: nowMs - 10,
+				},
+			],
+		});
+		expect(observed).toEqual([nowMs - 20]);
+		expect(paused.orders.map((order) => order.tokenId)).toEqual([B]);
+		nowMs += 1_000;
+		rows = [exposureRow(3)];
+		await runtime.refreshAccount();
+		expect(observed).toEqual([999_980, nowMs]);
+	});
+
+	it("keeps the included warm total while a delayed exposure read overlaps a final fill", async () => {
+		const delayedRead = deferred();
+		let readCount = 0;
+		let readStartedAtMs = 0;
+		let rows: MarketExposureRow[] = [];
+		let accounted = 2;
+		let cancel = false;
+		let receipt = warmReceipt(3);
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [warmRow(2)],
+			getOrder: async () => ({ found: receipt }),
+			onUpdateStatus: async (params) => {
+				accounted = Number(params.total_shares);
+			},
+			refreshAccount: async () => {
+				readCount += 1;
+				const startedAtMs = h.now();
+				const snapshot = [exposureRow(accounted)];
+				if (readCount === 2) await delayedRead.promise;
+				readStartedAtMs = startedAtMs;
+				rows = snapshot;
+			},
+			cancelOutcomes: {
+				"ord-warm-partial": { status: "not_canceled", reason: "matched" },
+			},
+			decide: (input) =>
+				decision({
+					signature: cancel ? "cancel" : "keep",
+					orders: [],
+					cancellations: cancel
+						? input.ownOrders.map((order) => ({
+								orderId: order.orderId,
+								tokenId: A,
+								reason: "quote_changed",
+							}))
+						: [],
+				}),
+		});
+		await microtasks();
+		await h.session.idle();
+		h.tick(1_000);
+		h.fireTimer();
+		await microtasks();
+		expect(readCount).toBe(2);
+		h.tick(1_000);
+		receipt = warmReceipt(4, "filled");
+		cancel = true;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		h.session.wake({ reason: "fill", observedAtMs: h.now() });
+		await h.session.idle();
+		const beforeReadFills = h.inputs.at(-1)?.ownFills ?? [];
+		expect(
+			withSessionFills(rows, beforeReadFills, TARGET, readStartedAtMs)[0],
+		).toMatchObject({ executed_shares: 4, executed_usdc: 1.8 });
+		delayedRead.resolve();
+		await microtasks();
+		await h.session.idle();
+		const fills = h.inputs.at(-1)?.ownFills ?? [];
+		expect(
+			withSessionFills(rows, fills, TARGET, readStartedAtMs)[0],
+		).toMatchObject({ executed_shares: 4, executed_usdc: 1.8 });
+		expect(fills[0]?.ledgerCheckpoints?.length).toBeLessThanOrEqual(3);
+		expect(h.lines.filter((line) => line.phase === "own_fill")).toHaveLength(2);
+		await h.session.stop("handover");
+	});
+
+	it("withdraws a recovered partial when its accounting write fails and never admits stale exposure", async () => {
+		const refreshAccount = vi.fn(async () => {});
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [warmRow(1)],
+			getOrder: async () => ({ found: warmReceipt(2) }),
+			onUpdateStatus: async () => {
+				throw new Error("ledger unavailable");
+			},
+			refreshAccount,
+			decide: () => decision({ signature: "unsafe", orders: [quote(A, 0.48)] }),
+		});
+		await h.session.idle();
+		expect(refreshAccount).not.toHaveBeenCalled();
+		expect(h.inputs).toHaveLength(0);
+		expect(h.intents).toHaveLength(0);
+		expect(h.log).toContain("cancel:ord-warm-partial");
+		expect(h.markCanceledCalls[0]).toMatchObject({
+			client_order_id: "coid-warm-partial",
+		});
+		await h.session.stop("handover");
+	});
+
+	it("keeps old live submissions fenced across bounded retries until reconciliation supplies identity", async () => {
+		const row: OpenOrderRow = {
+			...warmRow(),
+			order_id: null,
+			status: "pending",
+			created_at: new Date(400_000),
+		};
+		const adopted = vi.fn();
+		const getOrder = vi.fn(async () => ({
+			found: {
+				...warmReceipt(0),
+				status: "open" as const,
+				total_shares: undefined,
+				fill_price: undefined,
+			},
+		}));
+		const refreshAccount = vi.fn(async () => {});
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [row],
+			getOrder,
+			refreshAccount,
+			onOrdersAdopted: adopted,
+			decide: () => decision({ signature: "idle", orders: [] }),
+		});
+		await h.session.idle();
+		for (let retry = 0; retry < 3; retry += 1) {
+			h.tick(15_000);
+			h.fireTimer();
+			await microtasks();
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+		}
+		expect(
+			h.lines.filter((line) => line.phase === "synchronization_deferred"),
+		).toHaveLength(4);
+		expect(h.log.some((line) => line.startsWith("error:"))).toBe(false);
+		expect(h.inputs).toHaveLength(0);
+		expect(h.intents).toHaveLength(0);
+		expect(refreshAccount).not.toHaveBeenCalled();
+		expect(getOrder).not.toHaveBeenCalled();
+		expect(adopted).not.toHaveBeenCalled();
+		row.order_id = "ord-warm-partial";
+		row.status = "open";
+		h.tick(15_000);
+		h.fireTimer();
+		await microtasks();
+		await h.session.idle();
+		expect(getOrder).toHaveBeenCalledTimes(1);
+		expect(adopted).toHaveBeenCalledTimes(1);
+		expect(adopted.mock.calls[0]?.[0]).toEqual([row]);
+		expect(refreshAccount).toHaveBeenCalledTimes(1);
+		expect(h.inputs.length).toBeGreaterThan(0);
+		await h.session.stop("handover");
+	});
+
+	it("retains paper warm recovery handling for a missing order ID", async () => {
+		const h = harness({
+			executionMode: "paper",
+			adoptRestingOrders: true,
+			openRows: [
+				{ ...warmRow(), mode: "paper", order_id: null, status: "pending" },
+			],
+			decide: () => decision({ signature: "idle", orders: [] }),
+		});
+		await h.session.idle();
+		expect(h.log).toContain("error:quote_session_unacked_at_restart");
+		expect(h.inputs).toHaveLength(1);
+		await h.session.stop("handover");
+	});
+
+	it("refuses a grown warm quantity whose cumulative cost regresses saved execution", async () => {
+		const refreshAccount = vi.fn(async () => {});
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [warmRow(2)],
+			getOrder: async () => ({
+				found: { ...warmReceipt(3), filled_size_usdc: 0.6, fill_price: 0.2 },
+			}),
+			refreshAccount,
+			decide: () => decision({ signature: "unsafe", orders: [quote(A, 0.48)] }),
+		});
+		await h.session.idle();
+		expect(h.updateStatusCalls).toHaveLength(0);
+		expect(refreshAccount).not.toHaveBeenCalled();
+		expect(h.inputs).toHaveLength(0);
+		expect(h.log).toContain("cancel:ord-warm-partial");
+		await h.session.stop("handover");
+	});
 
 	it("RESYNC_DROP_RULE: a read drops an order acked before it started, and keeps one acked while it ran", async () => {
 		const plans = [
@@ -2967,21 +3411,6 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 				placement_meta: { fairAtPlacement: 0.5, gameStateKeyAtPlacement: "g1" },
 			},
 			{
-				client_order_id: "coid-unacked",
-				fill_id: "old-session:1002:0:2",
-				order_id: null,
-				status: "pending",
-				billing_account_id: "billing-1",
-				target_id: TARGET,
-				market_id: MARKET,
-				token_id: B,
-				created_at: new Date(900_000),
-				mode: "live",
-				limit_price: 0.5,
-				quote_level: "0",
-				size_usdc: 2.5,
-			},
-			{
 				client_order_id: "coid-filled",
 				fill_id: "old-session:1002:0:3",
 				order_id: "ord-filled",
@@ -3040,7 +3469,6 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			fairAtPlacement: 0.5,
 			gameStateKeyAtPlacement: "g1",
 		});
-		expect(h2.log).toContain("error:quote_session_unacked_at_restart");
 		expect(h2.updateStatusCalls[0]).toMatchObject({
 			client_order_id: "coid-filled",
 			status: "filled",

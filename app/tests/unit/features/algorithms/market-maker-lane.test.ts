@@ -29,6 +29,7 @@ import {
 } from "@/features/algorithms/market-maker";
 import {
 	classifyObservationCondition,
+	createMakerRuntimeStateStore,
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
 	createMarketMakerRiskReader,
@@ -190,6 +191,11 @@ const decideInput = {
 	trigger: { reason: "book_change", observedAtMs: NOW - 200 },
 	ownOrders: [],
 };
+
+/** All ports in these recovery cases resolve on microtasks; no wall-clock waits. */
+async function drainLaneMicrotasks() {
+	for (let i = 0; i < 128; i += 1) await Promise.resolve();
+}
 
 function required<T>(value: T | null | undefined): T {
 	if (value == null) throw new Error("fixture is missing a required value");
@@ -1115,7 +1121,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		controlStore?: Parameters<typeof startMarketMakerLane>[0]["controlStore"];
 		controlRevision?: number;
 		stateStore?: Parameters<typeof startMarketMakerLane>[0]["stateStore"];
-		refreshFeed?: () => Promise<void>;
+		refreshFeed?: (conditionId: string) => Promise<void>;
 		cancelMarketOrders?: Parameters<
 			typeof startMarketMakerLane
 		>[0]["cancelMarketOrders"];
@@ -1299,7 +1305,8 @@ describe("market-maker slate (task.1791071066)", () => {
 						return () => callbacks.delete(assignment.conditionId);
 					},
 					stop() {},
-					refresh: opts.refreshFeed ?? (async () => {}),
+					refresh: () =>
+						opts.refreshFeed?.(assignment.conditionId) ?? Promise.resolve(),
 					bookQuality: () => scenario.bookQuality,
 				};
 			},
@@ -2044,7 +2051,8 @@ describe("market-maker slate (task.1791071066)", () => {
 					config: { sizeShares: 6 },
 				});
 			}
-			function warmState() {
+			function warmState(initial: "active" | "empty" = "active") {
+				let exists = initial !== "empty";
 				let row: MakerRuntimeConditionState = {
 					billingAccountId: LANE.billingAccountId,
 					environment: "candidate-a",
@@ -2076,9 +2084,10 @@ describe("market-maker slate (task.1791071066)", () => {
 				const store: NonNullable<
 					Parameters<typeof startMarketMakerLane>[0]["stateStore"]
 				> = {
-					loadState: async () => [row],
+					loadState: async () => (exists ? [row] : []),
 					listActiveForRecovery: async () => [row.conditionId],
 					upsertCondition: async (write) => {
+						exists = true;
 						row = {
 							...row,
 							...write,
@@ -2093,6 +2102,312 @@ describe("market-maker slate (task.1791071066)", () => {
 				};
 				return { store, row: () => row };
 			}
+
+			it("retains the first-night stop when activation after noon defines the saved window", async () => {
+				const saved = savedStop(15, false);
+				const firstNight = SLATE_NOW - 4 * 3_600_000;
+				const firstLimits = { ...limits, canaryStartMs: firstNight };
+				const r = riskState();
+				r.reading.nightStartMs = firstNight;
+				r.reading.nightLossUsd = 17.89;
+				const first = restoredLane(saved, firstLimits, r.readRisk);
+				await first.prepare();
+				await first.lane.stop("handover");
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: "night_loss_stop",
+					nightStartMs: firstNight,
+					nightLossStopUsd: 15,
+				});
+				r.reading.nightLossUsd = 5;
+				const restart = restoredLane(saved, firstLimits, r.readRisk);
+				await restart.begin();
+				expect(restart.started).toEqual([]);
+				expect(restart.phase("risk_resumed")).toEqual([]);
+				await restart.lane.stop("handover");
+			});
+
+			it.each(["disarmed", "spent"] as const)(
+				"retries a failed %s transition before handover and cannot resurrect the old permission",
+				async (phase) => {
+					const durable = warmState("empty");
+					let unavailable = true;
+					let failures = 0;
+					const store = {
+						...durable.store,
+						upsertCondition: async (
+							write: Parameters<typeof durable.store.upsertCondition>[0],
+						) => {
+							if (write.phase === phase && unavailable) {
+								failures += 1;
+								throw new Error("transient_lifecycle_write");
+							}
+							await durable.store.upsertCondition(write);
+						},
+					};
+					const h = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						stateStore: store,
+						controlRevision: 27,
+					});
+					if (phase === "spent") {
+						await h.begin();
+						expect(durable.row().phase).toBe("active");
+						h.scenario.jobStopped = true;
+					} else {
+						await h.prepare();
+						expect(durable.row().phase).toBe("prepared");
+						h.scenario.empty = true;
+					}
+					await h.run();
+					expect(failures).toBe(1);
+					expect(durable.row().phase).toBe(
+						phase === "spent" ? "active" : "prepared",
+					);
+					await h.run();
+					expect(failures).toBe(1);
+					unavailable = false;
+					h.nowRef.ms += 1_000;
+					await h.run();
+					await h.lane.stop("handover");
+					expect(durable.row().phase).toBe(phase);
+					const restart = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						startLive: true,
+						stateStore: durable.store,
+						controlRevision: 27,
+					});
+					await restart.begin();
+					expect(restart.started).toEqual([]);
+					await restart.lane.stop("handover");
+				},
+			);
+
+			it("orders a delayed active write before Off clear and preserves the newer revision snapshot", async () => {
+				const durable = warmState("empty");
+				let releaseActive = () => {};
+				const active = new Promise<void>((resolve) => {
+					releaseActive = resolve;
+				});
+				let activeStarted = false;
+				const transitions: string[] = [];
+				const store = {
+					...durable.store,
+					upsertCondition: async (
+						write: Parameters<typeof durable.store.upsertCondition>[0],
+					) => {
+						if (write.phase === "active") {
+							activeStarted = true;
+							await active;
+						}
+						transitions.push(`${write.controlRevision}:${write.phase}`);
+						await durable.store.upsertCondition(write);
+					},
+					clearActiveForAccount: async () => {
+						transitions.push("clear");
+						await durable.store.clearActiveForAccount({
+							billingAccountId: LANE.billingAccountId,
+							environment: "candidate-a",
+							algorithmId: "poly.market-maker.two-sided",
+						});
+					},
+				};
+				const h = slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					stateStore: store,
+					controlRevision: 27,
+				});
+				await h.begin();
+				expect(activeStarted).toBe(true);
+				await h.control(false, 28);
+				releaseActive();
+				await h.lane.stop("handover");
+				expect(transitions).toEqual([
+					"27:prepared",
+					"27:active",
+					"28:spent",
+					"clear",
+				]);
+				expect(durable.row().phase).toBe("spent");
+			});
+
+			it("reports failed lifecycle durability on drain and bounds retained work during a long outage", async () => {
+				const durable = warmState("empty");
+				let unavailable = false;
+				const store = {
+					...durable.store,
+					upsertCondition: async (
+						write: Parameters<typeof durable.store.upsertCondition>[0],
+					) => {
+						if (unavailable) throw new Error("writer_unavailable");
+						await durable.store.upsertCondition(write);
+					},
+				};
+				const many = Array.from({ length: 225 }, (_, index) => ({
+					...required(games[0]),
+					conditionId: `0x${index.toString(16).padStart(64, "0")}`,
+				}));
+				const h = slateLane({
+					maxMarkets: 1,
+					live: many,
+					stateStore: store,
+					controlRevision: 27,
+				});
+				await h.prepare();
+				unavailable = true;
+				for (const market of many.slice(1)) {
+					h.scenario.visibleIds = new Set([market.conditionId]);
+					await h.run();
+				}
+				expect(h.phase("entry_ready").length).toBeLessThanOrEqual(200);
+				const count = h.phase("entry_ready").length;
+				await h.run();
+				expect(h.phase("entry_ready")).toHaveLength(count);
+				await expect(h.lane.stop("handover")).rejects.toThrow(
+					"maker_runtime_state_persist_unconfirmed",
+				);
+			});
+
+			it("uses the identical active-first bounded selection for hydration and recovery exclusions", async () => {
+				const row = warmState().row();
+				const writes: string[] = [];
+				const writer = {
+					execute: async (statement: unknown) => {
+						writes.push(JSON.stringify(statement));
+					},
+				};
+				const record = (conditionId: string, phase = "active") => ({
+					billing_account_id: row.billingAccountId,
+					environment: row.environment,
+					algorithm_id: row.algorithmId,
+					condition_id: conditionId,
+					control_revision: row.controlRevision,
+					config_hash: row.configHash,
+					planner_digest: row.plannerDigest,
+					phase,
+					event_id: row.eventId,
+					event_slug: row.eventSlug,
+					sport_tag: row.sportTag,
+					requires_live_period: row.requiresLivePeriod,
+					start_ms: row.startMs,
+					end_ms: row.endMs,
+					tokens: row.tokens,
+					armed_at_ms: row.armedAtMs,
+					entered_at_ms: row.enteredAtMs,
+					spent_until_ms: row.spentUntilMs,
+					expires_at: row.expiresAt,
+					updated_at: new Date(
+						row.updatedAt.getTime() + (phase === "active" ? 0 : 1_000),
+					),
+				});
+				for (const fixture of [
+					[
+						record("old-active"),
+						...Array.from({ length: 200 }, (_, i) =>
+							record(`new-spent-${i}`, "spent"),
+						),
+					],
+					Array.from({ length: 201 }, (_, i) =>
+						record(`active-${i.toString().padStart(3, "0")}`),
+					),
+				]) {
+					const queries: string[] = [];
+					const client = (
+						strings: TemplateStringsArray,
+						...values: unknown[]
+					) => {
+						queries.push(strings.join("?"));
+						expect(values.at(-1)).toBe(200);
+						return Promise.resolve(fixture.slice(0, 200));
+					};
+					const store = createMakerRuntimeStateStore(
+						writer as never,
+						{ $client: client } as never,
+					);
+					const key = {
+						billingAccountId: row.billingAccountId,
+						environment: row.environment,
+						algorithmId: row.algorithmId,
+						controlRevision: row.controlRevision,
+						configHash: row.configHash,
+						plannerDigest: row.plannerDigest,
+					};
+					const hydrated = await store.loadState(key);
+					const excluded = await store.listActiveForRecovery(key);
+					expect(queries[0]).toBe(queries[1]);
+					expect(queries[0]).toContain(
+						"order by case when phase = 'active' and armed_at_ms is not null and entered_at_ms is not null then 0 else 1 end, updated_at desc, condition_id asc",
+					);
+					expect(excluded).toEqual(
+						hydrated
+							.filter((item) => item.phase === "active")
+							.map((item) => item.conditionId),
+					);
+					expect(excluded).not.toContain(fixture[200]?.condition_id);
+					await store.upsertCondition(row);
+					expect(writes.at(-1)).toContain(
+						"poly_maker_runtime_state.control_revision <= excluded.control_revision",
+					);
+					expect(writes.at(-1)).toContain(
+						"poly_maker_runtime_state.expires_at",
+					);
+					await store.clearActiveForAccount({ ...key, controlRevision: 26 });
+					expect(writes.at(-1)).toContain("and control_revision <=");
+				}
+			});
+
+			it.each([25_000, 30_000, 40_000])(
+				"keeps the first observed-live deadline through %sms of warm staging",
+				async (delay) => {
+					const durable = warmState();
+					let releaseWarm = () => {};
+					const warm = new Promise<void>((resolve) => {
+						releaseWarm = resolve;
+					});
+					let warming = false;
+					const h = slateLane({
+						maxMarkets: 2,
+						live: games.slice(0, 2),
+						stateStore: durable.store,
+						controlRevision: 27,
+						refreshFeed: (id) => {
+							if (id === ids[0]) {
+								warming = true;
+								return warm;
+							}
+							return Promise.resolve();
+						},
+						cancelMarketOrders: async () => {},
+					});
+					await drainLaneMicrotasks();
+					const enabling = h.lane.setExecution(true);
+					await drainLaneMicrotasks();
+					expect(warming).toBe(true);
+					await h.transition();
+					const liveAt = h.nowRef.ms;
+					for (let elapsed = 10_000; elapsed <= delay; elapsed += 10_000) {
+						h.nowRef.ms = liveAt + elapsed;
+						await h.poll();
+					}
+					h.nowRef.ms = liveAt + delay;
+					await h.poll();
+					releaseWarm();
+					await enabling;
+					await drainLaneMicrotasks();
+					expect(h.started).toEqual(
+						delay < 30_000 ? ids.slice(0, 2) : [ids[0]],
+					);
+					if (delay < 30_000) {
+						h.nowRef.ms = liveAt + 29_999;
+						expect(h.fences[0]?.()).toBe(true);
+						h.nowRef.ms = liveAt + 30_000;
+						expect(h.fences[0]?.()).toBe(false);
+					}
+					await h.lane.stop("handover");
+				},
+			);
 
 			it("refuses warm start when cumulative loss trips while the facts refresh is pending", async () => {
 				const saved = savedStop(15, false);
@@ -7665,14 +7980,14 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
 		});
 		const execPromise = raceLane.setExecution(true);
-		await new Promise((r) => setTimeout(r, 0));
+		await drainLaneMicrotasks();
 		// While promotePendingWarm awaits warmRefreshGate, prepared candidate transitions live.
 		raceTickClock = raceNow + 65_000;
 		prepPeriod = "1Q";
 		prepGameCb?.();
 		releaseWarmRefresh();
 		await execPromise;
-		await new Promise((r) => setTimeout(r, 0));
+		await drainLaneMicrotasks();
 		expect(raceStarted).toEqual([{ conditionId: COND_RACE_WARM, adopt: true }]);
 		expect(raceOrphans).toEqual([]);
 		expect(runtimeRows.get(COND_RACE_PREP)?.phase).toBe("disarmed");
@@ -7682,7 +7997,7 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 		warmStopSelf = true;
 		expect(scheduledTick).toBeTypeOf("function");
 		scheduledTick?.();
-		await new Promise((r) => setTimeout(r, 10));
+		await drainLaneMicrotasks();
 		await raceLane.stop("handover");
 		expect(runtimeRows.get(COND_RACE_WARM)?.phase).toBe("spent");
 
@@ -7853,25 +8168,25 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 			}) as typeof globalThis.setTimeout,
 			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
 		});
-		await new Promise((r) => setTimeout(r, 10));
+		await drainLaneMicrotasks();
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("prepared");
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(1);
 
 		await revLane.setExecution(true, "cancel_orders", 2);
-		await new Promise((r) => setTimeout(r, 10));
+		await drainLaneMicrotasks();
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("prepared");
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(2);
 
 		revClock = revNow + 15_000;
 		revPeriod = "1Q";
 		revGameCb?.();
-		await new Promise((r) => setTimeout(r, 10));
+		await drainLaneMicrotasks();
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("active");
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(2);
 
 		triggerBudgetHalt = true;
 		revTick?.();
-		await new Promise((r) => setTimeout(r, 10));
+		await drainLaneMicrotasks();
 		expect(revHalts).toEqual([{ reason: "loss_budget_spent", revision: 2 }]);
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.phase).toBe("spent");
 		expect(runtimeRows.get(COND_REV_UPGRADE)?.controlRevision).toBe(2);
@@ -8070,7 +8385,7 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
 		});
 		// Constructor's tick() hit loadFailOnce and left hydratedOnce=false so setExecution(true) retries!
-		await new Promise((r) => setTimeout(r, 10));
+		await drainLaneMicrotasks();
 		await gammaLane.setExecution(true);
 		expect(gammaStarted).not.toContain(COND_GAMMA_CLOSED);
 		expect(gammaStarted).not.toContain(COND_GAMMA_NO_ACCEPT);
@@ -8179,7 +8494,7 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 				>) as typeof globalThis.setTimeout,
 			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
 		});
-		await new Promise((r) => setTimeout(r, 10));
+		await drainLaneMicrotasks();
 		hoClock = revNow + 15_000;
 		hoStagePeriod = "1Q";
 		hoStageGameCb?.();
@@ -8192,7 +8507,7 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 
 	it("propagates revision through disable->enable/handover, clears boot-off staged entries, and delays warmPromotionSettled until hydrated", async () => {
 		const flushMicrotasks = async () => {
-			await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+			await drainLaneMicrotasks();
 			for (let i = 0; i < 6; i++) await Promise.resolve();
 		};
 		const makeStore = (

@@ -302,6 +302,9 @@ export interface OpenOrderRow {
 	size_usdc?: number | null;
 	/** Bounded planner/runtime metadata extracted from `attributes.placement_meta`. */
 	placement_meta?: Record<string, unknown> | null;
+	/** Confirmed cumulative execution already saved on this exact order. */
+	executed_shares?: number;
+	executed_usdc?: number;
 }
 
 /** Tenant attribution required by every write into `poly_copy_trade_*`. */

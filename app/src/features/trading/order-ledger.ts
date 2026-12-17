@@ -58,7 +58,6 @@ import {
 	missingLiveFillFeeProvenance,
 	nonExecutionProven,
 	notPositionTerminal,
-	pendingCutoffSql,
 	restingOrder,
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
@@ -316,6 +315,8 @@ export function monotonicLedgerStatus(
 }
 
 // Predicates (`nonExecutionProven`, `unresolvedOrder`, `restingOrder`, etc.) live in `@/shared/db/order-ledger-predicates`.
+// A live submission can have reached the venue even if its ID was never saved.
+const makerUnknownPending = sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND (${polyCopyTradeFills.mode} = 'live' OR ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
 const reservedIntentUsdc = sql<string>`CASE
   WHEN ${nonExecutionProven} THEN 0
   WHEN ${unresolvedOrder} THEN GREATEST(${intendedReservation}, ${acceptedReservation})
@@ -1176,6 +1177,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			quoteLevel: string | null;
 			sizeUsdc: string | null;
 			placementMeta: Record<string, unknown> | null;
+			executedShares: string | null;
+			executedUsdc: string;
 		}>;
 		try {
 			rows = await db
@@ -1188,6 +1191,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					targetId: polyCopyTradeFills.targetId,
 					marketId: polyCopyTradeFills.marketId,
 					createdAt: polyCopyTradeFills.createdAt,
+					executedShares: polyCopyTradeFills.shares,
+					executedUsdc: sql<string>`CASE
+            WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+              THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+            ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
+          END`,
 					mode: polyCopyTradeFills.mode,
 					tokenId: sql<
 						string | null
@@ -1270,6 +1279,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				quoteLevel: string | null;
 				sizeUsdc: string | null;
 				placementMeta: Record<string, unknown> | null;
+				executedShares: string | null;
+				executedUsdc: string;
 			}) => ({
 				client_order_id: r.clientOrderId,
 				fill_id: r.fillId,
@@ -1280,6 +1291,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				market_id: r.marketId,
 				token_id: r.tokenId,
 				created_at: r.createdAt,
+				executed_shares: Number(r.executedShares ?? 0),
+				executed_usdc: Number(r.executedUsdc),
 				mode: r.mode as LedgerRow["mode"],
 				limit_price: parseLimitPrice(r.limitPrice),
 				quote_level: r.quoteLevel,
@@ -2512,7 +2525,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			afterHasOrderId?: boolean;
 			proof?: boolean;
 		}): Promise<LedgerRow[]> {
-			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
+			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR ${makerUnknownPending})`;
 			const rows = await runMakerReadTx((tx) =>
 				tx
 					.select()
@@ -2566,7 +2579,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								"open",
 								"partial",
 							]),
-							pendingCutoffSql,
+							sql`(${polyCopyTradeFills.orderId} IS NOT NULL OR ${makerUnknownPending})`,
 							unresolvedOrder,
 						),
 					)

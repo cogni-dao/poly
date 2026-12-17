@@ -87,7 +87,9 @@ export interface MakerRuntimeStateStore {
 		},
 	): Promise<string[]>;
 	upsertCondition(row: MakerRuntimeConditionStateWrite): Promise<void>;
-	clearActiveForAccount(key: MakerControlKey): Promise<void>;
+	clearActiveForAccount(
+		key: MakerControlKey & { controlRevision?: number },
+	): Promise<void>;
 	pruneExpired(now?: Date): Promise<number>;
 }
 
@@ -178,77 +180,69 @@ export function createMakerRuntimeStateStore(
 		}
 	};
 
+	const loadState: MakerRuntimeStateStore["loadState"] = async (key) => {
+		const nowIso = new Date().toISOString();
+		const rows = await runBoundedRead(
+			() =>
+				readDb.$client`select billing_account_id, environment, algorithm_id, condition_id, control_revision, config_hash, planner_digest, phase, event_id, event_slug, sport_tag, requires_live_period, start_ms, end_ms, tokens, armed_at_ms, entered_at_ms, spent_until_ms, rank_strikes, over_checks, last_fill_at_by_token, expires_at, updated_at
+            from poly_maker_runtime_state
+            where billing_account_id = ${key.billingAccountId}
+              and environment = ${key.environment}
+              and algorithm_id = ${key.algorithmId}
+              and control_revision = ${key.controlRevision}
+              and config_hash = ${key.configHash}
+              and planner_digest = ${key.plannerDigest}
+              and expires_at > ${nowIso}::timestamptz
+            order by case when phase = 'active' and armed_at_ms is not null and entered_at_ms is not null then 0 else 1 end, updated_at desc, condition_id asc
+            limit ${RUNTIME_STATE_READ_LIMIT}` as unknown as PendingRead<
+					Array<Record<string, unknown>>
+				>,
+		);
+		return rows.map((r) => ({
+			billingAccountId: String(r.billing_account_id),
+			environment: String(r.environment),
+			algorithmId: String(r.algorithm_id),
+			conditionId: String(r.condition_id),
+			controlRevision: Number(r.control_revision),
+			configHash: String(r.config_hash),
+			plannerDigest: String(r.planner_digest),
+			phase: r.phase as MakerRuntimePhase,
+			eventId: typeof r.event_id === "string" ? r.event_id : null,
+			eventSlug: typeof r.event_slug === "string" ? r.event_slug : null,
+			sportTag: typeof r.sport_tag === "string" ? r.sport_tag : null,
+			requiresLivePeriod: Boolean(r.requires_live_period),
+			startMs: toNumberOrNull(r.start_ms as string | number | null),
+			endMs: toNumberOrNull(r.end_ms as string | number | null),
+			tokens: parseTokens(r.tokens),
+			armedAtMs: toNumberOrNull(r.armed_at_ms as string | number | null),
+			enteredAtMs: toNumberOrNull(r.entered_at_ms as string | number | null),
+			spentUntilMs: toNumberOrNull(r.spent_until_ms as string | number | null),
+			rankStrikes: Number(r.rank_strikes ?? 0),
+			overChecks: Number(r.over_checks ?? 0),
+			lastFillAtByToken: parseFillMap(r.last_fill_at_by_token),
+			expiresAt: toDate(r.expires_at as string | Date),
+			updatedAt: toDate(r.updated_at as string | Date),
+		}));
+	};
 	return {
-		async loadState(key) {
-			const nowIso = new Date().toISOString();
-			const rows = await runBoundedRead(
-				() =>
-					readDb.$client`select billing_account_id, environment, algorithm_id, condition_id, control_revision, config_hash, planner_digest, phase, event_id, event_slug, sport_tag, requires_live_period, start_ms, end_ms, tokens, armed_at_ms, entered_at_ms, spent_until_ms, rank_strikes, over_checks, last_fill_at_by_token, expires_at, updated_at
-            from poly_maker_runtime_state
-            where billing_account_id = ${key.billingAccountId}
-              and environment = ${key.environment}
-              and algorithm_id = ${key.algorithmId}
-              and control_revision = ${key.controlRevision}
-              and config_hash = ${key.configHash}
-              and planner_digest = ${key.plannerDigest}
-              and expires_at > ${nowIso}::timestamptz
-            order by updated_at desc
-            limit ${RUNTIME_STATE_READ_LIMIT}` as unknown as PendingRead<
-						Array<Record<string, unknown>>
-					>,
-			);
-			return rows.map((r) => ({
-				billingAccountId: String(r.billing_account_id),
-				environment: String(r.environment),
-				algorithmId: String(r.algorithm_id),
-				conditionId: String(r.condition_id),
-				controlRevision: Number(r.control_revision),
-				configHash: String(r.config_hash),
-				plannerDigest: String(r.planner_digest),
-				phase: r.phase as MakerRuntimePhase,
-				eventId: typeof r.event_id === "string" ? r.event_id : null,
-				eventSlug: typeof r.event_slug === "string" ? r.event_slug : null,
-				sportTag: typeof r.sport_tag === "string" ? r.sport_tag : null,
-				requiresLivePeriod: Boolean(r.requires_live_period),
-				startMs: toNumberOrNull(r.start_ms as string | number | null),
-				endMs: toNumberOrNull(r.end_ms as string | number | null),
-				tokens: parseTokens(r.tokens),
-				armedAtMs: toNumberOrNull(r.armed_at_ms as string | number | null),
-				enteredAtMs: toNumberOrNull(r.entered_at_ms as string | number | null),
-				spentUntilMs: toNumberOrNull(
-					r.spent_until_ms as string | number | null,
-				),
-				rankStrikes: Number(r.rank_strikes ?? 0),
-				overChecks: Number(r.over_checks ?? 0),
-				lastFillAtByToken: parseFillMap(r.last_fill_at_by_token),
-				expiresAt: toDate(r.expires_at as string | Date),
-				updatedAt: toDate(r.updated_at as string | Date),
-			}));
-		},
-
+		loadState,
 		async listActiveForRecovery(key) {
-			const nowIso = new Date().toISOString();
-			const rows = await runBoundedRead(
-				() =>
-					readDb.$client`select condition_id
-            from poly_maker_runtime_state
-            where billing_account_id = ${key.billingAccountId}
-              and environment = ${key.environment}
-              and algorithm_id = ${key.algorithmId}
-              and control_revision = ${key.controlRevision}
-              and config_hash = ${key.configHash}
-              and planner_digest = ${key.plannerDigest}
-              and phase = 'active'
-              and armed_at_ms is not null
-              and entered_at_ms is not null
-              and expires_at > ${nowIso}::timestamptz
-            limit ${RUNTIME_STATE_READ_LIMIT}` as unknown as PendingRead<
-						Array<{ condition_id: string }>
-					>,
-			);
+			// Exclusions must be a subset of the very same bounded, ordered state
+			// window hydration can see. Excess active rows remain cleanup candidates.
+			const rows = await loadState(key);
 			return rows
-				.map((r) => r.condition_id)
-				.filter((id): id is string => typeof id === "string" && id.length > 0);
+				.filter(
+					(row) =>
+						row.phase === "active" &&
+						row.armedAtMs !== null &&
+						row.enteredAtMs !== null &&
+						Boolean(row.eventId) &&
+						Boolean(row.eventSlug) &&
+						row.startMs !== null &&
+						row.endMs !== null &&
+						row.tokens?.length === 2,
+				)
+				.map((row) => row.conditionId);
 		},
 
 		async upsertCondition(row) {
@@ -292,28 +286,44 @@ export function createMakerRuntimeStateStore(
           last_fill_at_by_token = excluded.last_fill_at_by_token,
           expires_at = excluded.expires_at,
           updated_at = now()
-        where (
+        where poly_maker_runtime_state.control_revision <= excluded.control_revision and (
           poly_maker_runtime_state.control_revision,
           poly_maker_runtime_state.config_hash,
           poly_maker_runtime_state.planner_digest,
           poly_maker_runtime_state.phase,
+          poly_maker_runtime_state.event_id,
+          poly_maker_runtime_state.event_slug,
+          poly_maker_runtime_state.sport_tag,
+          poly_maker_runtime_state.requires_live_period,
+          poly_maker_runtime_state.start_ms,
+          poly_maker_runtime_state.end_ms,
+          poly_maker_runtime_state.tokens,
           poly_maker_runtime_state.armed_at_ms,
           poly_maker_runtime_state.entered_at_ms,
           poly_maker_runtime_state.spent_until_ms,
           poly_maker_runtime_state.rank_strikes,
           poly_maker_runtime_state.over_checks,
-          poly_maker_runtime_state.last_fill_at_by_token
+          poly_maker_runtime_state.last_fill_at_by_token,
+          poly_maker_runtime_state.expires_at
         ) is distinct from (
           excluded.control_revision,
           excluded.config_hash,
           excluded.planner_digest,
           excluded.phase,
+          excluded.event_id,
+          excluded.event_slug,
+          excluded.sport_tag,
+          excluded.requires_live_period,
+          excluded.start_ms,
+          excluded.end_ms,
+          excluded.tokens,
           excluded.armed_at_ms,
           excluded.entered_at_ms,
           excluded.spent_until_ms,
           excluded.rank_strikes,
           excluded.over_checks,
-          excluded.last_fill_at_by_token
+          excluded.last_fill_at_by_token,
+          excluded.expires_at
         )`);
 		},
 
@@ -326,6 +336,7 @@ export function createMakerRuntimeStateStore(
         where billing_account_id = ${key.billingAccountId}
           and environment = ${key.environment}
           and algorithm_id = ${key.algorithmId}
+          and control_revision <= ${key.controlRevision ?? 2_147_483_647}
           and phase = 'active'`);
 		},
 

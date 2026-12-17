@@ -167,7 +167,11 @@ export async function recoverMakerOrders(deps: {
 					const row = rows[next++];
 					if (!row) return;
 					const conditionId = extractConditionId(row);
-					if (conditionId && deps.excludeConditionIds?.has(conditionId)) {
+					if (
+						conditionId &&
+						deps.excludeConditionIds?.has(conditionId) &&
+						(deps.mode === "paper" || row.order_id)
+					) {
 						continue;
 					}
 					if (!row.order_id) {

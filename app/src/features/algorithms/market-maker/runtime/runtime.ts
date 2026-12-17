@@ -433,7 +433,7 @@ export function createMarketMakerRuntime(
 				}
 			}
 			const prevOrderShares =
-				seenFillSharesByOrder.get(fill.clientOrderId) ?? 0;
+				seenFillSharesByOrder.get(fill.clientOrderId) ?? fill.priorShares ?? 0;
 			const fillDelta = Math.max(0, fill.shares - prevOrderShares);
 			if (fillDelta <= 1e-9) continue;
 			seenFillSharesByOrder.set(fill.clientOrderId, fill.shares);
@@ -480,10 +480,19 @@ export function createMarketMakerRuntime(
 				}
 			}
 			if (remainingFill > 1e-9) {
-				pendingOwnSharesByToken.set(
-					fill.tokenId,
-					(pendingOwnSharesByToken.get(fill.tokenId) ?? 0) + remainingFill,
-				);
+				// Warm receipts can be delivered after the first post-reconciliation
+				// snapshot. They still pause the leg, but owe no future ledger increase.
+				if (
+					fill.priorShares === undefined ||
+					!exposure ||
+					fill.recordedAtMs === null ||
+					fill.recordedAtMs > exposure.startedAtMs
+				) {
+					pendingOwnSharesByToken.set(
+						fill.tokenId,
+						(pendingOwnSharesByToken.get(fill.tokenId) ?? 0) + remainingFill,
+					);
+				}
 				markFillAtToken(fill.tokenId, fill.observedAtMs);
 			}
 		}

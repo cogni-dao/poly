@@ -660,6 +660,43 @@ describe("maker configure, enable, disable and idempotency", () => {
 });
 
 describe("maker recovery", () => {
+	it("only excludes unidentified active rows for paper recovery", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const condition = `0x${"1".repeat(64)}`;
+		const report = vi.fn();
+		const deps = {
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async () => [
+					{
+						client_order_id: "unknown",
+						order_id: null,
+						attributes: { condition_id: condition },
+					},
+					{
+						client_order_id: "known",
+						order_id: "venue",
+						attributes: { condition_id: condition },
+					},
+				]),
+			} as never,
+			billingAccountId: "account",
+			excludeConditionIds: new Set([condition]),
+			cancel: vi.fn(),
+			read: vi.fn(),
+			report,
+		};
+		expect(await recoverMakerOrders({ ...deps, mode: "live" })).toBe(false);
+		expect(report).toHaveBeenCalledWith({
+			phase: "missing_order_id",
+			client_order_id: "unknown",
+		});
+		expect(deps.cancel).not.toHaveBeenCalled();
+		report.mockClear();
+		expect(await recoverMakerOrders({ ...deps, mode: "paper" })).toBe(true);
+		expect(report).not.toHaveBeenCalled();
+	});
 	it("requires an exact terminal venue read and leaves unknown identities unconfirmed", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"
@@ -3368,7 +3405,7 @@ describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 );
 
 describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
-	it("skips excluded warm active & unacked rows on matching reboot, cancels on digest/config/venue/Off mismatch, and preserves handover mode on in-flight races", async () => {
+	it("blocks unidentified live orders on warm reboot, excludes acknowledged orders, and preserves mismatch and handover guards", async () => {
 		vi.useFakeTimers();
 		try {
 			const { startMakerControlRuntime } = await import(
@@ -3400,6 +3437,7 @@ describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
 			const canceledOrderIds: string[] = [];
 			const observerCalls: string[] = [];
 			const markedErrors: string[] = [];
+			let activeOrderId: string | null = null;
 			const controlRow = {
 				billingAccountId: "acct",
 				environment: "production",
@@ -3445,10 +3483,10 @@ describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
 						},
 						{
 							client_order_id: "coid-active-unacked",
-							order_id: null,
+							order_id: activeOrderId,
 							status: "pending",
 							attributes: { condition_id: activeCondition },
-							created_at: new Date(),
+							created_at: new Date(0),
 							updated_at: new Date(),
 						},
 						{
@@ -3496,6 +3534,12 @@ describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
 			}));
 			await vi.advanceTimersByTimeAsync(100);
 			expect(canceledOrderIds).toEqual(["ord-orphan"]);
+			expect(observerCalls).not.toContain("enable");
+			await vi.advanceTimersByTimeAsync(360_000);
+			expect(observerCalls).not.toContain("enable");
+			expect(canceledOrderIds).not.toContain("ord-active");
+			activeOrderId = "ord-reconciled";
+			await vi.advanceTimersByTimeAsync(120_000);
 			expect(observerCalls).toContain("enable");
 			await runtime1.stop("handover");
 			expect(observerCalls).toEqual(["enable", "stop:handover"]);
