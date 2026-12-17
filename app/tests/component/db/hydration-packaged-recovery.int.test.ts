@@ -5,7 +5,15 @@
 /** Exercise the Docker COPY layout and real core migrator in a disposable database. */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import {
+	copyFile,
+	mkdir,
+	mkdtemp,
+	readFile,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
@@ -18,20 +26,26 @@ it("packaged migration survives replay and refuses interrupted/reconnected activ
 	const admin = postgres(process.env.TEST_POSTGRES_ADMIN_URL!, { max: 1 });
 	const uri = new URL(process.env.TEST_POSTGRES_ADMIN_URL!);
 	uri.pathname = `/${database}`;
+	const migrations = join(root, "app/src/adapters/server/db/migrations");
 	let db: ReturnType<typeof postgres> | undefined;
 	let blocker:
 		| Awaited<ReturnType<ReturnType<typeof postgres>["reserve"]>>
 		| undefined;
 	const receipts: unknown[] = [];
-	async function run(limits?: Record<string, number>, entry = "migrate.mjs") {
+	async function run(
+		limits?: Record<string, number>,
+		entry = "migrate.mjs",
+		folder = migrations,
+		databaseUrl = uri.toString(),
+	) {
 		const started = performance.now();
 		const child = spawn(
 			process.execPath,
-			[join(stage, entry), join(root, "app/src/adapters/server/db/migrations")],
+			[join(stage, entry), folder],
 			{
 				env: {
 					...process.env,
-					DATABASE_URL: uri.toString(),
+					DATABASE_URL: databaseUrl,
 					NODE_NAME: "poly",
 					...(limits
 						? { POLY_HYDRATION_MIGRATION_LIMITS: JSON.stringify(limits) }
@@ -83,6 +97,58 @@ it("packaged migration survives replay and refuses interrupted/reconnected activ
 		const [replayed] =
 			await db`SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations`;
 		expect(replayed?.count).toBe(journal?.count);
+
+		const retainedName = `${database}_retained`;
+		const retainedUrl = new URL(uri);
+		retainedUrl.pathname = `/${retainedName}`;
+		const retainedDb = postgres(retainedUrl.toString(), { max: 1 });
+		await admin.unsafe(`CREATE DATABASE "${retainedName}"`);
+		try {
+			const folder = join(stage, "retained-prefix");
+			const declared = JSON.parse(
+				await readFile(join(migrations, "meta", "_journal.json"), "utf8"),
+			);
+			// Start before both the older input-snapshot and current digest prerequisites.
+			const prefixEnd = declared.entries.findIndex(
+				({ tag }: { tag: string }) => tag === "0084_fearless_boomer",
+			);
+			expect(prefixEnd).toBeGreaterThan(0);
+			const entries = declared.entries.slice(0, prefixEnd + 1);
+			await mkdir(join(folder, "meta"), { recursive: true });
+			await writeFile(
+				join(folder, "meta", "_journal.json"),
+				JSON.stringify({ ...declared, entries }),
+			);
+			for (const { tag } of entries)
+				await symlink(join(migrations, `${tag}.sql`), join(folder, `${tag}.sql`));
+			expect(
+				await run(undefined, "migrate-core.mjs", folder, retainedUrl.toString()),
+			).toMatchObject({ code: 0, receipt: true });
+			const before =
+				await retainedDb`SELECT created_at, hash FROM drizzle.__drizzle_migrations ORDER BY created_at`;
+			await retainedDb`INSERT INTO users(id,name,wallet_address) VALUES('retained-user','Retained preview user','0x1111111111111111111111111111111111111111')`;
+			await retainedDb`INSERT INTO billing_accounts(id,owner_user_id,balance_credits) VALUES('retained-account','retained-user',123)`;
+
+			const upgraded = await run(undefined, "migrate.mjs", migrations, retainedUrl.toString());
+			expect(upgraded.code, upgraded.output).toBe(0);
+			expect(upgraded.output).toContain('"name":"poly_copy_trade_fills_pnl_completeness_idx"');
+			const marker = "COGNI_MIGRATION_RECEIPT_V1 ";
+			const lines = upgraded.output.split("\n").filter((line) => line.startsWith(marker));
+			expect(lines).toHaveLength(1);
+			const receipt = JSON.parse(lines[0]!.slice(marker.length));
+			const tags = declared.entries.map(({ tag }: { tag: string }) => tag);
+			expect(receipt.declared).toEqual(tags);
+			expect(receipt.applied.map(({ tag }: { tag: string }) => tag)).toEqual(tags);
+			const after =
+				await retainedDb`SELECT created_at, hash FROM drizzle.__drizzle_migrations ORDER BY created_at`;
+			expect(after.slice(0, before.length)).toEqual([...before]);
+			const [account] =
+				await retainedDb`SELECT balance_credits FROM billing_accounts WHERE id='retained-account'`;
+			expect(Number(account?.balance_credits)).toBe(123);
+		} finally {
+			await retainedDb.end({ timeout: 5 });
+			await admin.unsafe(`DROP DATABASE "${retainedName}"`);
+		}
 
 		// Identical offered workload in the same disposable, fully migrated schema.
 		// Warmups are excluded; client samples include pool wait. Other indexes stay installed.
