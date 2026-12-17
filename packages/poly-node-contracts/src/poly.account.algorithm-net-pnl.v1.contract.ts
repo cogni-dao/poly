@@ -47,6 +47,7 @@ export const PolyAccountAlgorithmNetPnlQuerySchema = z
 	.object({
 		billing_account_id: z.string().uuid(),
 		algorithm_id: PolyAlgorithmFamilyIdSchema,
+		mode: z.enum(["live", "paper"]).optional(),
 		window_start: IsoTimestampSchema,
 		window_end: IsoTimestampSchema,
 	})
@@ -103,6 +104,8 @@ export type PolyAlgorithmNetPnlSettled = z.infer<
 export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 	billing_account_id: z.string().uuid(),
 	algorithm_id: PolyAlgorithmFamilyIdSchema,
+	/** Explicit ledger mode applied to every scoped read, if requested. */
+	mode: z.enum(["live", "paper"]).optional(),
 	window_start: IsoTimestampSchema,
 	window_end: IsoTimestampSchema,
 	/** Fills observed before this time are not read. */
@@ -113,6 +116,30 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 	outcomes_as_of: IsoTimestampSchema.nullable(),
 	/** Distinct ledger modes of the rows read (`live`, `paper`). */
 	modes: z.array(z.string()),
+	lineage: z
+		.object({
+			complete: z.boolean(),
+			assignment_ids: z.array(z.string()).max(200),
+			algorithm_version_id: z.string().nullable(),
+			config_hash: z.string().nullable(),
+		})
+		.optional(),
+	activity: z
+		.object({
+			complete: z.boolean(),
+			as_of_complete: z.boolean(),
+			open_cost_complete: z.boolean(),
+			execution_window_complete: z.boolean(),
+			open_positions: count,
+			open_positions_complete: z.boolean(),
+			placed_orders: count,
+			filled_orders: count,
+			filled_markets: count,
+			sizes_complete: z.boolean(),
+			min_size_usdc: usd.nullable(),
+			max_size_usdc: usd.nullable(),
+		})
+		.optional(),
 	settled: PolyAlgorithmNetPnlSettledSchema,
 	/** In-lookback markets with no complete terminal outcome; not a full inventory. */
 	open: z.object({ markets: count, cost_usdc: usd }),
