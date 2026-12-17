@@ -294,6 +294,15 @@ export interface AlgorithmExposureRow {
  * has not been position-closed (`attributes.closed_at IS NULL`). Pipeline
  * converts to `skip/already_resting`. task.5001 / task.5006.
  */
+/** Cancellation merged durably, but authenticated resting evidence retains ownership. */
+export class PendingCancelLivenessConflictError extends Error {
+	readonly code = "pending_cancel_liveness_conflict" as const;
+	constructor(readonly marker: FillAccountingPending) {
+		super("pending_cancel_liveness_conflict");
+		this.name = "PendingCancelLivenessConflictError";
+	}
+}
+
 export class AlreadyRestingError extends Error {
 	readonly code = "already_resting" as const;
 	constructor(

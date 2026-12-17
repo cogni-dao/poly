@@ -131,6 +131,7 @@ import {
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
 	type OrderLedgerAlgorithmLineage,
+	PendingCancelLivenessConflictError,
 	type TenantContext,
 } from "./order-ledger.types";
 
@@ -817,10 +818,28 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			ledgerOp("mark_order_id", () => deps.ledger.markOrderId(params)),
 		markError: (params) =>
 			ledgerOp("mark_error", () => deps.ledger.markError(params)),
-		markCanceled: (params) =>
-			ledgerOp("mark_canceled", () => deps.ledger.markCanceled(params)),
-		updateStatus: (params) =>
-			ledgerOp("update_status", () => deps.ledger.updateStatus(params)),
+		markCanceled: async (params) => {
+			try {
+				await ledgerOp("mark_canceled", () => deps.ledger.markCanceled(params));
+			} catch (error) {
+				if (error instanceof PendingCancelLivenessConflictError) {
+					retainLostCancellation(error.marker, params.reason);
+					throw new CancelFailedError(error.marker.orderId);
+				}
+				throw error;
+			}
+		},
+		updateStatus: async (params) => {
+			try {
+				await ledgerOp("update_status", () => deps.ledger.updateStatus(params));
+			} catch (error) {
+				if (error instanceof PendingCancelLivenessConflictError) {
+					retainLostCancellation(error.marker, "quote_replaced");
+					throw new CancelFailedError(error.marker.orderId);
+				}
+				throw error;
+			}
+		},
 		...(deps.ledger.recordMakerCancelAck
 			? {
 					recordMakerCancelAck: (opts) => {
@@ -860,6 +879,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/** Bumped on every new or grown own fill; a change since decide re-plans. */
 	let fillEpoch = 0;
 	let recoveryReadFailed = false;
+	const knownOrderOrigins = new Map<string, number>();
+	function rememberOrderOrigin(clientId: string, at: number): void {
+		if (!Number.isFinite(at) || at <= 0) return;
+		knownOrderOrigins.set(clientId, at);
+		if (knownOrderOrigins.size > 256) {
+			const oldest = knownOrderOrigins.keys().next().value;
+			if (oldest) knownOrderOrigins.delete(oldest);
+		}
+	}
 	/** EAGER_CANCEL: one cancel per order id at a time, shared by every path. */
 	const inflightCancels = new Map<string, Promise<void>>();
 	/** EAGER_CANCEL: eager cancel-and-record work still running. */
@@ -1297,7 +1325,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				);
 				throw new CancelFailedError(target.orderId);
 			}
-			await settleCancel(target, reason, outcome, span);
+			await settleCancel(target, reason, outcome, span, startMs);
 			settled = true;
 		} catch (error) {
 			// CancelFailedError is thrown exactly when the order may still rest;
@@ -1324,6 +1352,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	function observePending(
 		target: CancelTarget,
 		error: unknown,
+		livenessObservedAtMs = deps.now(),
 	): FillAccountingPending {
 		const hint = error as {
 			matchedShares?: unknown;
@@ -1374,9 +1403,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			marker = {
 				...marker,
 				restingObservedAtMs: Math.max(
-					deps.now(),
+					livenessObservedAtMs,
 					marker.restingObservedAtMs ?? 0,
-					(marker.nonRestingObservedAtMs ?? 0) + 1,
 				),
 			};
 		else if (
@@ -1386,9 +1414,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			marker = {
 				...marker,
 				nonRestingObservedAtMs: Math.max(
-					deps.now(),
+					livenessObservedAtMs,
 					marker.nonRestingObservedAtMs ?? 0,
-					(marker.restingObservedAtMs ?? 0) + 1,
 				),
 			};
 		const fill = pendingAccountingFill(marker);
@@ -1472,6 +1499,76 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (conflict) throw conflict;
 	}
 
+	function retainLostCancellation(
+		committed: FillAccountingPending,
+		reason: LedgerCancelReason,
+	): void {
+		const previous = pendingSettlements.get(committed.clientOrderId);
+		const order = owned.find(
+			(row) => row.clientOrderId === committed.clientOrderId,
+		);
+		const rememberedOrigin = knownOrderOrigins.get(committed.clientOrderId);
+		const target: CancelTarget = previous?.target ??
+			order ?? {
+				clientOrderId: committed.clientOrderId,
+				orderId: committed.orderId,
+				tokenId: committed.tokenId,
+				...(rememberedOrigin !== undefined
+					? { createdAtMs: rememberedOrigin }
+					: {}),
+				...(committed.limitPrice !== null
+					? { limitPrice: committed.limitPrice }
+					: {}),
+			};
+		const marker = previous?.marker
+			? mergeFillAccountingPending(committed, previous.marker)
+			: committed;
+		const provisional =
+			pendingAccountingFill(marker) ??
+			pendingAccountingFill({ ...marker, quantityConflict: false });
+		const remembered = fills.get(committed.clientOrderId);
+		if (provisional)
+			fills.set(committed.clientOrderId, {
+				...provisional,
+				recovery: marker,
+				...(remembered?.accountingConflict ? { accountingConflict: true } : {}),
+				...(remembered?.verifiedShares !== undefined
+					? {
+							verifiedShares: remembered.verifiedShares,
+							verifiedCostUsdc: remembered.verifiedCostUsdc ?? 0,
+							costUsdc:
+								(remembered.verifiedCostUsdc ?? 0) +
+								Math.max(0, provisional.shares - remembered.verifiedShares) *
+									(marker.limitPrice ?? 0),
+						}
+					: {}),
+			});
+		pendingSettlements.set(committed.clientOrderId, {
+			...previous,
+			target,
+			reason,
+			kind: "fill_accounting_pending",
+			knownMatchedPendingFill: true,
+			marker,
+			durableMarker: committed,
+			durable: sameFillAccountingPending(committed, marker),
+			confirmedNotResting: false,
+			restingStatus: "partial",
+			enqueuedAtMs: previous?.enqueuedAtMs ?? deps.now(),
+			attempts: previous?.attempts ?? 0,
+		});
+		fillEpoch += 1;
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "cancel_liveness_conflict",
+				order_id: committed.orderId,
+				matched_shares: marker.matchedShares,
+			},
+			"newer resting observation retained cancellation ownership",
+		);
+	}
+
 	function unsafeRecovery(): boolean {
 		return (
 			recoveryReadFailed ||
@@ -1493,17 +1590,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		reason: LedgerCancelReason,
 		outcome: CancelOrderOutcome,
 		span: CancelSpan = { readMs: null, ledgerMs: null },
+		venueObservedAtMs = deps.now(),
 	): Promise<void> {
+		const origin = target.createdAtMs ?? target.placedAtMs;
+		if (origin !== undefined) rememberOrderOrigin(target.clientOrderId, origin);
 		const release = () => {
 			owned = owned.filter((row) => row.orderId !== target.orderId);
 		};
 		if (outcome.status === "canceled") {
 			const recovery = pendingSettlements.get(target.clientOrderId);
 			const marker = recovery?.marker
-				? observePending(target, { venueStatus: "canceled" })
+				? observePending(target, { venueStatus: "canceled" }, venueObservedAtMs)
 				: undefined;
-			release();
-			const observedAt = new Date(deps.now()).toISOString();
+			const observedAt = new Date(venueObservedAtMs).toISOString();
 			await timed(span, "ledgerMs", () =>
 				ledger.markCanceled({
 					client_order_id: target.clientOrderId,
@@ -1526,6 +1625,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}),
 			);
 
+			release();
 			if (recovery) {
 				if (marker) {
 					recovery.marker = marker;
@@ -1542,6 +1642,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const venueReason =
 			outcome.status === "not_canceled" ? outcome.reason : null;
 		let read: GetOrderResult;
+		const readStartedAtMs = deps.now();
 		try {
 			read = await timed(span, "readMs", () =>
 				deps.venue.getOrder(target.orderId),
@@ -1576,7 +1677,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					hint.venueStatus !== "canceled" &&
 					hint.venueStatus !== "filled"
 				) {
-					previous.marker = observePending(target, error);
+					previous.marker = observePending(target, error, readStartedAtMs);
 					await ledger.updateStatus({
 						client_order_id: target.clientOrderId,
 						order_id: target.orderId,
@@ -1586,7 +1687,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					});
 					throw new CancelFailedError(target.orderId);
 				}
-				const marker = observePending(target, error);
+				const marker = observePending(target, error, readStartedAtMs);
 				const entry = {
 					target,
 					reason,
@@ -1651,9 +1752,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			// settlement off the cancel path when live `getOrderFillsFromTrades` is available.
 			const recovery = pendingSettlements.get(target.clientOrderId);
 			const marker = recovery?.marker
-				? observePending(target, { venueStatus: "canceled" })
+				? observePending(target, { venueStatus: "canceled" }, readStartedAtMs)
 				: undefined;
-			release();
 			await timed(span, "ledgerMs", () =>
 				ledger.markCanceled({
 					client_order_id: target.clientOrderId,
@@ -1662,6 +1762,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}),
 			);
 
+			release();
 			if (recovery) {
 				if (marker) {
 					recovery.marker = marker;
@@ -1743,11 +1844,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		const recovery = pendingSettlements.get(target.clientOrderId);
 		if (recovery?.marker && (receipt.total_shares ?? 0) > 0) {
-			recovery.marker = observePending(target, {
-				orderId: receipt.order_id,
-				matchedShares: receipt.total_shares,
-				venueStatus: receipt.status,
-			});
+			recovery.marker = observePending(
+				target,
+				{
+					orderId: receipt.order_id,
+					matchedShares: receipt.total_shares,
+					venueStatus: receipt.status,
+				},
+				readStartedAtMs,
+			);
 			await ledger.markCanceled({
 				client_order_id: target.clientOrderId,
 				reason,
@@ -1757,8 +1862,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			recovery.durableMarker = recovery.marker;
 			recovery.confirmedNotResting = true;
 		}
-		release();
 		await applyTerminalReceipt(target, receipt, reason, span);
+		release();
 		if (recovery?.marker?.matchedShares === receipt.total_shares)
 			pendingSettlements.delete(target.clientOrderId);
 		log.info(
@@ -1882,6 +1987,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}
 				if (entry.kind === "fill_accounting_pending") {
 					delete entry.authoritativeMatchedShares;
+					const readStartedAtMs = deps.now();
 					try {
 						const read = await deps.venue.getOrder(entry.target.orderId);
 						if ("found" in read) {
@@ -1906,11 +2012,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							) {
 								entry.authoritativeMatchedShares = observedShares;
 								if (entry.marker && observedShares > 0) {
-									entry.marker = observePending(entry.target, {
-										orderId: receipt.order_id,
-										matchedShares: observedShares,
-										venueStatus: receipt.status,
-									});
+									entry.marker = observePending(
+										entry.target,
+										{
+											orderId: receipt.order_id,
+											matchedShares: observedShares,
+											venueStatus: receipt.status,
+										},
+										readStartedAtMs,
+									);
 									entry.durable = false;
 									await ledger.markCanceled({
 										client_order_id: key,
@@ -1973,7 +2083,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							);
 							continue;
 						}
-						entry.marker = observePending(entry.target, error);
+						entry.marker = observePending(entry.target, error, readStartedAtMs);
 						const hint = error as { matchedShares?: unknown };
 						if (
 							typeof hint.matchedShares === "number" &&
@@ -1997,6 +2107,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				)
 					continue;
 				const originMs = entry.target.placedAtMs ?? entry.target.createdAtMs;
+				if (
+					originMs === undefined ||
+					!Number.isFinite(originMs) ||
+					originMs <= 0
+				)
+					throw new Error("fill_recovery_origin_unavailable");
 				const trades = await deps.venue.getOrderFillsFromTrades(
 					entry.target.orderId,
 					{
@@ -2156,6 +2272,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			recoveryReadFailed = true;
 			throw new Error("fill_recovery_unavailable");
 		}
+		for (const row of snapshot.orderContributions)
+			rememberOrderOrigin(row.clientOrderId, row.createdAtMs);
 		for (const [clientId, entry] of pendingSettlements) {
 			const included = snapshot.orderContributions.find(
 				(row) =>
@@ -2218,7 +2336,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					marker,
 				) &&
 				existing.durable === durable &&
-				existing.confirmedNotResting === confirmedNotResting
+				existing.confirmedNotResting === confirmedNotResting &&
+				(existing.target.createdAtMs !== undefined ||
+					existing.target.placedAtMs !== undefined)
 			)
 				continue;
 			const fill = pendingAccountingFill(mergedMarker);
@@ -2274,6 +2394,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	): Promise<void> {
 		const running = inflightCancels.get(order.orderId);
 		if (running) return running;
+		if (!owned.some((row) => row.orderId === order.orderId))
+			return Promise.resolve();
 		const work = cancelAndSettle(order, reason, context)
 			.then(
 				() => {
@@ -2720,6 +2842,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			deps.targetId,
 			fillId,
 		);
+		rememberOrderOrigin(clientOrderId, nowMs);
 		const intent: OrderIntent = {
 			provider: "polymarket",
 			market_id: deps.marketId,
@@ -2939,6 +3062,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 		void requestResync();
 		let outcome: CancelOrderOutcome = { status: "unconfirmed" };
+		let cancelObservedAtMs = deps.now();
 		const hasOrderId =
 			typeof receipt.order_id === "string" && receipt.order_id.length > 0;
 		if (hasOrderId) {
@@ -2950,6 +3074,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				tokenId: ownedOrder?.tokenId ?? "",
 			};
 			const startMs = deps.now();
+			cancelObservedAtMs = startMs;
 			const noSpan: CancelSpan = { readMs: null, ledgerMs: null };
 			try {
 				outcome = await deps.venue.cancelOrder(receipt.order_id);
@@ -3047,15 +3172,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 			return;
 		}
-		if (ownedOrder) {
-			owned = owned.filter((row) => row.clientOrderId !== clientOrderId);
-		}
 		try {
 			await ledger.markOrderId({
 				client_order_id: clientOrderId,
 				receipt,
 			});
-			const observedAt = new Date(deps.now()).toISOString();
+			const observedAt = new Date(cancelObservedAtMs).toISOString();
 			await ledger.markCanceled({
 				client_order_id: clientOrderId,
 				reason: "quote_receipt_write_failed",
@@ -3078,7 +3200,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						}
 					: {}),
 			});
+			if (ownedOrder) {
+				owned = owned.filter((row) => row.clientOrderId !== clientOrderId);
+			}
 		} catch (retryError) {
+			if (
+				!(retryError instanceof CancelFailedError) &&
+				outcome.status === "canceled" &&
+				ownedOrder
+			)
+				owned = owned.filter((row) => row.clientOrderId !== clientOrderId);
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

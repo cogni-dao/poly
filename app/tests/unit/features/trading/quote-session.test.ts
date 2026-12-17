@@ -27,6 +27,7 @@ import {
 	type MarketExposureRow,
 	type OpenOrderRow,
 	type OrderLedger,
+	PendingCancelLivenessConflictError,
 	type QuotePendingInput,
 	type TenantOrderLedger,
 } from "@/features/trading/order-ledger.types";
@@ -99,6 +100,7 @@ function harness(options: {
 	beforeDispatch?: (token: string) => void;
 	openRows?: OpenOrderRow[];
 	placeReceiptOrderId?: string;
+	placeReceiptStatus?: OrderReceipt["status"];
 	onUpdateStatus?: (params: Record<string, unknown>) => Promise<void>;
 	markCanceled?: Array<{
 		client_order_id: string;
@@ -343,8 +345,15 @@ function harness(options: {
 			return {
 				order_id: options.placeReceiptOrderId ?? `ord-${placed}`,
 				client_order_id: intent.client_order_id,
-				status: "open",
-				filled_size_usdc: 0,
+				status: options.placeReceiptStatus ?? "open",
+				filled_size_usdc:
+					options.placeReceiptStatus === "filled" ? intent.size_usdc : 0,
+				...(options.placeReceiptStatus === "filled"
+					? {
+							total_shares: intent.size_usdc / (intent.limit_price ?? 1),
+							fill_price: intent.limit_price ?? 1,
+						}
+					: {}),
 				submitted_at: new Date(clock).toISOString(),
 			} as OrderReceipt;
 		},
@@ -4098,6 +4107,154 @@ describe("matched maker accounting protection", () => {
 });
 
 describe("pending fill interleavings", () => {
+	it("retains the placement bound when a terminal acknowledgment has no owned or local recovery entry", async () => {
+		let conflict = true;
+		const queries: { afterSec?: number }[] = [];
+		const h = harness({
+			executionMode: "live",
+			placeReceiptStatus: "filled",
+			markOrderIdFailures: 1,
+			decide: () => decision({ signature: "one", orders: [quote(A, 0.36)] }),
+			onMarkCanceled: async (params) => {
+				if (!conflict) return;
+				conflict = false;
+				throw new PendingCancelLivenessConflictError({
+					billingAccountId: "billing-1",
+					mode: "live",
+					conditionId: "0xc0ffee",
+					tokenId: A,
+					orderId: "ord-1",
+					clientOrderId: String(params.client_order_id),
+					matchedShares: 5,
+					limitPrice: 0.36,
+					firstPositiveAtMs: h.now(),
+					latestMatchedIncreaseAtMs: h.now(),
+					nonRestingObservedAtMs: h.now(),
+					restingObservedAtMs: h.now() + 1,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId, query) => {
+				queries.push(query);
+				return {
+					orderId,
+					filledShares: 0,
+					filledUsdc: 0,
+					fillPrice: null,
+					tradeIds: [],
+				};
+			},
+		});
+		await h.session.idle();
+		expect(h.session.ownOrders()).toEqual([]);
+		expect(
+			h.lines.some((line) => line.phase === "cancel_liveness_conflict"),
+		).toBe(true);
+		h.tick(1_000);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(queries.length).toBeGreaterThan(0);
+		expect(queries.every((query) => query.afterSec === 700)).toBe(true);
+		await h.session.stop();
+	});
+	it.each([
+		{ path: "ack", tie: false },
+		{ path: "ack", tie: true },
+		{ path: "not_found", tie: false },
+		{ path: "not_found", tie: true },
+		{ path: "pending", tie: false },
+		{ path: "pending", tie: true },
+	])(
+		"retains ownership when $path cancellation loses merged liveness (tie=$tie)",
+		async ({ path, tie }) => {
+			let phase = 0;
+			let conflict = true;
+			const outcomes: Record<string, CancelOrderOutcome> = {
+				"ord-1":
+					path === "ack"
+						? { status: "canceled" }
+						: path === "not_found"
+							? { status: "not_found" }
+							: { status: "not_canceled", reason: "matched" },
+			};
+			const h = harness({
+				executionMode: "live",
+				cancelOutcomes: outcomes,
+				decide: () =>
+					decision({
+						signature: String(phase),
+						orders:
+							phase === 0
+								? [quote(A, 0.36)]
+								: phase === 2
+									? [quote(B, 0.6)]
+									: [],
+						cancellations:
+							phase === 1 || phase === 3
+								? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+								: [],
+					}),
+				getOrder: async (orderId) => {
+					if (path === "not_found") return { status: "not_found" };
+					throw Object.assign(new Error("pending"), {
+						code: "fill_accounting_pending",
+						orderId,
+						venueStatus: "filled",
+						matchedShares: 5,
+						limitPrice: 0.36,
+					});
+				},
+				onMarkCanceled: async (params) => {
+					if (!conflict) return;
+					const incoming = params.fill_accounting_pending as
+						| FillAccountingPending
+						| undefined;
+					const terminalAt = incoming?.nonRestingObservedAtMs ?? h.now();
+					throw new PendingCancelLivenessConflictError({
+						billingAccountId: "billing-1",
+						mode: "live",
+						conditionId: "0xc0ffee",
+						tokenId: A,
+						orderId: "ord-1",
+						clientOrderId: String(params.client_order_id),
+						matchedShares: 6,
+						limitPrice: 0.36,
+						firstPositiveAtMs: terminalAt - 100,
+						latestMatchedIncreaseAtMs: terminalAt,
+						nonRestingObservedAtMs: terminalAt,
+						restingObservedAtMs: terminalAt + (tie ? 0 : 1),
+					});
+				},
+			});
+			await h.session.idle();
+			phase = 1;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(
+				h.session.ownOrders().some((order) => order.orderId === "ord-1"),
+			).toBe(true);
+			phase = 2;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.shares).toBe(6);
+			expect(
+				h.intents.some((intent) => intent.attributes?.token_id === B),
+			).toBe(false);
+			expect(
+				h.lines.some((line) => line.phase === "cancel_liveness_conflict"),
+			).toBe(true);
+			conflict = false;
+			outcomes["ord-1"] = { status: "canceled" };
+			h.tick(6_000);
+			phase = 3;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(
+				h.session.ownOrders().some((order) => order.orderId === "ord-1"),
+			).toBe(false);
+			await h.session.stop();
+		},
+	);
 	it("exposes provisional shares on a frame before the canceled-row write resolves", async () => {
 		let release: (() => void) | undefined;
 		let entered = false;

@@ -117,6 +117,7 @@ import {
 	type OpenOrderRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
+	PendingCancelLivenessConflictError,
 	PositionCapReachedError,
 	type PositionIntentAggregate,
 	type QuotePendingInput,
@@ -3022,12 +3023,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						return;
 					if (marker && marker.clientOrderId !== input.client_order_id)
 						throw new Error("fill_accounting_pending_identity_mismatch");
+					const restingConflict =
+						(input.status === "canceled" || input.status === "filled") &&
+						marker &&
+						isPendingResting(marker);
 					let nextStatus = monotonicLedgerStatus(current.status, input.status);
 					// A delayed terminal writer must retain a newer authenticated resting
 					// observation and its slot while still merging the accounting floor.
 					if (
-						input.status === "canceled" &&
-						input.fill_accounting_pending &&
+						(input.status === "canceled" || input.status === "filled") &&
 						marker &&
 						isPendingResting(marker) &&
 						(current.status === "pending" ||
@@ -3143,13 +3147,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								: {}),
 						})
 						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id));
+					return restingConflict ? marker : undefined;
 				});
-			if (input.hot) {
-				await onHotPool(runUpdateStatus);
-			} else {
-				await timeDbOnPool("service", (marks) =>
-					runUpdateStatus(deps.db, marks),
-				);
+			const conflict = input.hot
+				? await onHotPool(runUpdateStatus)
+				: await timeDbOnPool("service", (marks) =>
+						runUpdateStatus(deps.db, marks),
+					);
+			if (conflict) {
+				const marker = parseFillAccountingPending(conflict);
+				if (!marker) throw new Error("fill_accounting_pending_invalid");
+				throw new PendingCancelLivenessConflictError(marker);
 			}
 		},
 
@@ -3182,6 +3190,19 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				observedAt: string;
 			};
 		}): Promise<void> {
+			const savedPending = sql`${polyCopyTradeFills.attributes}->'fill_accounting_pending'`;
+			const pendingNumber = (value: ReturnType<typeof sql>, key: string) =>
+				sql`CASE WHEN jsonb_typeof((${value})->${key}) = 'number' THEN ((${value})->>${key})::numeric END`;
+			const pendingResting = (value: ReturnType<typeof sql>) =>
+				sql`COALESCE((${pendingNumber(value, "restingObservedAtMs")} > 0 AND ${pendingNumber(value, "restingObservedAtMs")} >= COALESCE(${pendingNumber(value, "nonRestingObservedAtMs")},0)),false)`;
+			const rejectResting = (value: unknown) => {
+				if (value == null) return;
+				const marker = parseFillAccountingPending(value);
+				if (!marker || marker.clientOrderId !== params.client_order_id)
+					throw new Error("fill_accounting_pending_invalid");
+				if (isPendingResting(marker))
+					throw new PendingCancelLivenessConflictError(marker);
+			};
 			if (params.fill_accounting_pending) {
 				const marker = parseFillAccountingPending(
 					params.fill_accounting_pending,
@@ -3253,6 +3274,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
      AND ${polyCopyTradeFills.shares} >= ${numeric(resolved, "matchedShares")}
      AND ${acceptedReservation} > 0)`;
 				const apply = sql`(${priorValid} AND NOT COALESCE(${completedRetry},false))`;
+				const mergedRestingAt = sql`GREATEST(COALESCE(${numeric(stored, "restingObservedAtMs")},0),${marker.restingObservedAtMs ?? 0}::numeric)`;
+				const mergedNonRestingAt = sql`GREATEST(COALESCE(${numeric(stored, "nonRestingObservedAtMs")},0),${marker.nonRestingObservedAtMs ?? 0}::numeric)`;
+				const mergedStillResting = sql`(${mergedRestingAt} > 0 AND ${mergedRestingAt} >= ${mergedNonRestingAt})`;
 				const merged = sql`${JSON.stringify(marker)}::jsonb || jsonb_build_object(
      'matchedShares',NULLIF(GREATEST(COALESCE(${priorShares},0),${marker.matchedShares ?? 0}::numeric),0),
      'limitPrice',NULLIF(GREATEST(COALESCE(${numeric(stored, "limitPrice")},0),${marker.limitPrice ?? 0}::numeric),0),
@@ -3265,11 +3289,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       || CASE WHEN GREATEST(COALESCE(${numeric(stored, "nonRestingObservedAtMs")},0),${marker.nonRestingObservedAtMs ?? 0}::numeric)>0
       THEN jsonb_build_object('nonRestingObservedAtMs',GREATEST(COALESCE(${numeric(stored, "nonRestingObservedAtMs")},0),${marker.nonRestingObservedAtMs ?? 0}::numeric)) ELSE '{}'::jsonb END
       || CASE WHEN ${priorConflict} OR ${marker.quantityConflict === true} THEN jsonb_build_object('quantityConflict',true) ELSE '{}'::jsonb END`;
-				await onHotPool(async (db, marks) => {
+				const committed = await onHotPool(async (db, marks) => {
 					const [updated] = await db
 						.update(polyCopyTradeFills)
 						.set({
-							status: sql`CASE WHEN ${apply} AND ${polyCopyTradeFills.status} <> 'filled' THEN 'canceled' ELSE ${polyCopyTradeFills.status} END`,
+							status: sql`CASE WHEN ${apply} AND ${polyCopyTradeFills.status} <> 'filled' AND NOT (${mergedStillResting}) THEN 'canceled' ELSE ${polyCopyTradeFills.status} END`,
 							updatedAt: sql`CASE WHEN ${apply} THEN now() ELSE ${polyCopyTradeFills.updatedAt} END`,
 							attributes: sql`CASE WHEN ${apply} THEN COALESCE(${polyCopyTradeFills.attributes},'{}'::jsonb) || jsonb_build_object('reason',${params.reason}::text,'fill_accounting_pending',${merged}) ELSE ${polyCopyTradeFills.attributes} END`,
 						})
@@ -3286,32 +3310,43 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								sql`(jsonb_typeof(${polyCopyTradeFills.attributes}->'token_id') = 'string' AND ${polyCopyTradeFills.attributes}->>'token_id' = ${marker.tokenId})`,
 							),
 						)
-						.returning({ valid: priorValid, execMs: STATEMENT_EXEC_MS_SQL });
+						.returning({
+							valid: priorValid,
+							pending: savedPending,
+							execMs: STATEMENT_EXEC_MS_SQL,
+						});
 					if (!updated)
 						throw new Error("fill_accounting_pending_identity_mismatch");
 					marks.exec(updated.execMs);
 					if (!updated.valid)
 						throw new Error("fill_accounting_pending_invalid");
+					return updated.pending;
 				});
+				rejectResting(committed);
 				return;
 			}
 
 			const confirmed = params.confirmed_cancel;
 			if (!confirmed) {
-				await onHotPool(async (db, marks) => {
+				const committed = await onHotPool(async (db, marks) => {
 					const [row] = await db
 						.update(polyCopyTradeFills)
 						.set({
-							status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled' THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
+							status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled' OR ${pendingResting(savedPending)} THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
 							updatedAt: new Date(),
 							attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
 								{ reason: params.reason },
 							)}::jsonb`,
 						})
 						.where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
-						.returning({ execMs: STATEMENT_EXEC_MS_SQL });
+						.returning({
+							pending: savedPending,
+							execMs: STATEMENT_EXEC_MS_SQL,
+						});
 					if (row) marks.exec(row.execMs);
+					return row?.pending;
 				});
+				rejectResting(committed);
 				return;
 			}
 			const ack = params.maker_cancel_ack;
@@ -3352,7 +3387,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
           AND COALESCE(${polyCopyTradeFills.shares}, 0) >= 0
           AND (((${numericFilledExpr}) > 0) = (COALESCE(${polyCopyTradeFills.shares}, 0) > 0)))`
 				: sql`false`;
-			await onHotPool(async (db, marks) => {
+			const confirmedAtMs = Date.parse(confirmed.observed_at);
+			const confirmedPending =
+				Number.isFinite(confirmedAtMs) && confirmedAtMs > 0
+					? sql`CASE WHEN jsonb_typeof(${savedPending}) = 'object' THEN jsonb_set(${savedPending},'{nonRestingObservedAtMs}',to_jsonb(GREATEST(COALESCE(${pendingNumber(savedPending, "nonRestingObservedAtMs")},0),${confirmedAtMs}::numeric))) ELSE ${savedPending} END`
+					: savedPending;
+			const confirmedNonRestingAt = sql`GREATEST(COALESCE(${pendingNumber(savedPending, "nonRestingObservedAtMs")},0),${Number.isFinite(confirmedAtMs) && confirmedAtMs > 0 ? confirmedAtMs : 0}::numeric)`;
+			const confirmedStillResting = sql`COALESCE((${pendingNumber(savedPending, "restingObservedAtMs")} > 0 AND ${pendingNumber(savedPending, "restingObservedAtMs")} >= ${confirmedNonRestingAt}),false)`;
+			const committed = await onHotPool(async (db, marks) => {
 				const updatedRows: Array<{
 					mode: string;
 					status: string;
@@ -3360,12 +3402,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					rawFilled: unknown;
 					finalSet: boolean;
 					execMs: unknown;
+					pending: unknown;
 				}> = await db
 					.update(polyCopyTradeFills)
 					.set({
-						status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled' THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
+						status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled' OR ${confirmedStillResting} THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
 						updatedAt: new Date(),
-						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(basePatch)}::jsonb || CASE
+						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(basePatch)}::jsonb || CASE WHEN ${pendingFillAccounting} THEN jsonb_build_object('fill_accounting_pending',${confirmedPending}) ELSE '{}'::jsonb END || CASE
                 WHEN ${coherentPaperExpr}
                   THEN jsonb_build_object(
                     'final_order_observation',
@@ -3394,6 +3437,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						rawFilled: sql<unknown>`${polyCopyTradeFills.attributes}->'filled_size_usdc'`,
 						finalSet: sql<boolean>`(${polyCopyTradeFills.attributes}->'final_order_observation'->>'source') = 'venue_cancel'`,
 						execMs: STATEMENT_EXEC_MS_SQL,
+						pending: savedPending,
 					});
 				const updated = updatedRows[0];
 				if (updated) {
@@ -3414,7 +3458,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							"markCanceled: paper cancel final observation skipped due to incoherent fill state",
 						);
 					}
-					return;
+					return updated.pending;
 				}
 				const [existing] = await db
 					.select({ orderId: polyCopyTradeFills.orderId })
@@ -3425,6 +3469,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					throw new Error("ledger_receipt_order_identity_mismatch");
 				}
 			});
+			rejectResting(committed);
 		},
 
 		async markPositionClosedByAsset(

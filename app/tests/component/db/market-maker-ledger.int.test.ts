@@ -931,68 +931,131 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		},
 	);
 
-	it("retains the open slot against older or tied terminal hints without losing a larger matched floor", async () => {
-		const h = await pendingOrder();
-		const resting = {
-			...h.marker,
-			restingObservedAtMs: 3000,
-			nonRestingObservedAtMs: 2000,
-		};
-		await h.ledger.updateStatus({
-			client_order_id: h.clientOrderId,
-			status: "open",
-			fill_accounting_pending: resting,
-		});
-		for (const nonRestingObservedAtMs of [2500, 3000]) {
+	it.each([
+		"update_status",
+		"pending_cancel",
+		"plain_cancel",
+		"confirmed_cancel",
+	] as const)(
+		"%s preserves resting ownership on stale/tied cancellation and commits the conflict marker",
+		async (writer) => {
+			const h = await pendingOrder();
+			const resting = {
+				...h.marker,
+				restingObservedAtMs: 3000,
+				nonRestingObservedAtMs: 2000,
+			};
 			await h.ledger.updateStatus({
 				client_order_id: h.clientOrderId,
-				status: "canceled",
-				fill_accounting_pending: {
+				status: "open",
+				fill_accounting_pending: resting,
+			});
+			const writesMarker =
+				writer === "update_status" || writer === "pending_cancel";
+			for (const nonRestingObservedAtMs of [2500, 3000]) {
+				const marker = {
 					...h.marker,
 					matchedShares: 6,
 					latestMatchedIncreaseAtMs: 3500,
 					nonRestingObservedAtMs,
+				};
+				const write =
+					writer === "update_status"
+						? h.ledger.updateStatus({
+								client_order_id: h.clientOrderId,
+								status: "canceled",
+								fill_accounting_pending: marker,
+							})
+						: h.ledger.markCanceled({
+								client_order_id: h.clientOrderId,
+								reason: "quote_replaced",
+								...(writer === "pending_cancel"
+									? { fill_accounting_pending: marker }
+									: {}),
+								...(writer === "confirmed_cancel"
+									? {
+											confirmed_cancel: {
+												order_id: h.orderId,
+												observed_at: new Date(
+													nonRestingObservedAtMs,
+												).toISOString(),
+											},
+										}
+									: {}),
+							});
+				await expect(write).rejects.toMatchObject({
+					name: "PendingCancelLivenessConflictError",
+					code: "pending_cancel_liveness_conflict",
+					marker: {
+						matchedShares: writesMarker ? 6 : 5,
+						restingObservedAtMs: 3000,
+					},
+				});
+				expect(await h.read()).toMatchObject({
+					status: "open",
+					attributes: {
+						fill_accounting_pending: {
+							matchedShares: writesMarker ? 6 : 5,
+							restingObservedAtMs: 3000,
+						},
+					},
+				});
+				expect(
+					(await h.read())?.attributes?.final_order_observation,
+				).toBeUndefined();
+			}
+			await expect(
+				h.ledger.updateStatus({
+					client_order_id: h.clientOrderId,
+					status: "canceled",
+				}),
+			).rejects.toMatchObject({ code: "pending_cancel_liveness_conflict" });
+			expect(await h.read()).toMatchObject({ status: "open" });
+			await expect(
+				h.ledger.updateStatus({
+					client_order_id: h.clientOrderId,
+					order_id: h.orderId,
+					status: "filled",
+					total_shares: 5,
+					fill_price: 0.47,
+					filled_size_usdc: 2.35,
+					realized_fill_source: "paper_order_receipt",
+				}),
+			).rejects.toMatchObject({ code: "pending_cancel_liveness_conflict" });
+			expect(await h.read()).toMatchObject({
+				status: "open",
+				shares: "5.00000000",
+				attributes: { filled_size_usdc: 2.35 },
+			});
+			// A strictly newer authenticated acknowledgement may release the slot,
+			// retaining the pending quantity while recording its newer liveness fact.
+			await h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				confirmed_cancel: {
+					order_id: h.orderId,
+					observed_at: new Date(4000).toISOString(),
 				},
 			});
 			expect(await h.read()).toMatchObject({
-				status: "open",
+				status: "canceled",
 				attributes: {
-					fill_accounting_pending: {
-						matchedShares: 6,
-						restingObservedAtMs: 3000,
-						nonRestingObservedAtMs,
-					},
+					fill_accounting_pending: { nonRestingObservedAtMs: 4000 },
 				},
 			});
-		}
-		const terminal = {
-			...h.marker,
-			matchedShares: 6,
-			latestMatchedIncreaseAtMs: 3500,
-			restingObservedAtMs: 3000,
-			nonRestingObservedAtMs: 4000,
-		};
-		await h.ledger.updateStatus({
-			client_order_id: h.clientOrderId,
-			status: "canceled",
-			fill_accounting_pending: terminal,
-		});
-		expect(await h.read()).toMatchObject({ status: "canceled" });
-		await h.ledger.updateStatus({
-			client_order_id: h.clientOrderId,
-			status: "canceled",
-			fill_accounting_pending: { ...terminal, restingObservedAtMs: 5000 },
-		});
-		expect(await h.read()).toMatchObject({
-			status: "canceled",
-			attributes: {
-				fill_accounting_pending: {
-					matchedShares: 6,
-					restingObservedAtMs: 5000,
-				},
-			},
-		});
-	});
+			await expect(
+				h.ledger.markCanceled({
+					client_order_id: h.clientOrderId,
+					reason: "quote_replaced",
+					fill_accounting_pending: { ...h.marker, restingObservedAtMs: 5000 },
+				}),
+			).rejects.toMatchObject({ code: "pending_cancel_liveness_conflict" });
+			expect(await h.read()).toMatchObject({
+				status: "canceled",
+				attributes: { fill_accounting_pending: { restingObservedAtMs: 5000 } },
+			});
+		},
+	);
 
 	it("merges authenticated liveness observations monotonically in both ledger writers", async () => {
 		const h = await pendingOrder();
@@ -1001,25 +1064,29 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			restingObservedAtMs: 2000,
 			nonRestingObservedAtMs: 1000,
 		};
-		await h.ledger.markCanceled({
-			client_order_id: h.clientOrderId,
-			reason: "quote_replaced",
-			fill_accounting_pending: first,
-		});
+		await expect(
+			h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: first,
+			}),
+		).rejects.toMatchObject({ code: "pending_cancel_liveness_conflict" });
 		await h.ledger.updateStatus({
 			client_order_id: h.clientOrderId,
 			status: "partial",
 			fill_accounting_pending: { ...h.marker, restingObservedAtMs: 3000 },
 		});
-		await h.ledger.markCanceled({
-			client_order_id: h.clientOrderId,
-			reason: "quote_replaced",
-			fill_accounting_pending: {
-				...h.marker,
-				restingObservedAtMs: 1500,
-				nonRestingObservedAtMs: 2500,
-			},
-		});
+		await expect(
+			h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: {
+					...h.marker,
+					restingObservedAtMs: 1500,
+					nonRestingObservedAtMs: 2500,
+				},
+			}),
+		).rejects.toMatchObject({ code: "pending_cancel_liveness_conflict" });
 		expect((await h.read())?.attributes?.fill_accounting_pending).toMatchObject(
 			{
 				restingObservedAtMs: 3000,
