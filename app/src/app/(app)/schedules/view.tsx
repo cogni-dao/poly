@@ -22,7 +22,8 @@ import {
 } from "@tanstack/react-query";
 import { ChevronUp, Plus, Trash2 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useSelectedLayoutSegment } from "next/navigation";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 
 import {
   Badge,
@@ -95,15 +96,36 @@ function readLocation(): { filter: ScheduleFilter; offset: number } {
   };
 }
 
-export function SchedulesView() {
+/** Direct history links need no list reads. Retain the list after its first visit. */
+export function SchedulesWorkspace({ children }: { children: ReactNode }) {
+  const showingList = useSelectedLayoutSegment() === null;
+  const [visited, setVisited] = useState(showingList);
+  useEffect(() => {
+    if (showingList) setVisited(true);
+  }, [showingList]);
+  return (
+    <>
+      {(showingList || visited) && (
+        <div hidden={!showingList}>
+          <SchedulesView visible={showingList} />
+        </div>
+      )}
+      {children}
+    </>
+  );
+}
+
+function SchedulesView({ visible }: { visible: boolean }) {
   const queryClient = useQueryClient();
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [{ filter, offset }, setLocation] = useState(readLocation);
   useEffect(() => {
+    if (!visible) return;
     const restore = () => setLocation(readLocation());
+    restore();
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, []);
+  }, [visible]);
   const navigate = useCallback(
     (next: ScheduleFilter, start: number, replace = false) => {
       const url = new URL(window.location.href);
@@ -134,6 +156,7 @@ export function SchedulesView() {
     isPlaceholderData: changingPage,
   } = useQuery({
     queryKey: ["schedules", "overview", filter, offset],
+    enabled: visible,
     queryFn: () => fetchSchedules({ filter, offset, limit: PAGE_SIZE }),
     placeholderData: keepPreviousData,
     staleTime: 30_000,
@@ -170,7 +193,7 @@ export function SchedulesView() {
     mutationFn: createSchedule,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
-      navigate("all", 0);
+      if (visible) navigate("all", 0);
       setPrompt("");
       setSelectedAgent("");
       setSelectedCron("");
@@ -238,14 +261,20 @@ export function SchedulesView() {
   const total = counts[filter];
   // The last row on this page may have been paused or deleted.
   useEffect(() => {
-    if (schedulesData && !changingPage && offset > 0 && offset >= total) {
+    if (
+      visible &&
+      schedulesData &&
+      !changingPage &&
+      offset > 0 &&
+      offset >= total
+    ) {
       navigate(
         filter,
         Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE,
         true
       );
     }
-  }, [schedulesData, changingPage, offset, total, filter, navigate]);
+  }, [visible, schedulesData, changingPage, offset, total, filter, navigate]);
   const models = modelsData?.models ?? [];
   const defaultModelId = modelsData?.defaultRef?.modelId ?? "";
   const hasAgents = agents.length > 0;
