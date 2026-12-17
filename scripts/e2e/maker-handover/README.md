@@ -46,3 +46,5 @@ to distinguish that interval from time without an elected leader.
   observation slot, the active feed must remain the only one.
 - `accounting` reserves matched shares pending accounting, subtracts accepted
   quantities, rejects contradictory markers and checks release on settlement.
+- `delayed-receipt` fails the second warm venue read after retirement starts.
+  Neither the previously adopted order nor the unverified order may be canceled.

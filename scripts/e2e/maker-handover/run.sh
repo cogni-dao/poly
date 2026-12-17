@@ -4,8 +4,8 @@ cd "$(dirname "$0")/../../.."
 d="$PWD/scripts/e2e/maker-handover"
 scenario=${1:-defaults}
 case "$scenario" in
-  all) for scenario in clean partial interrupted unknown blocked delayed-token delayed-ledger risk-begin risk-finish slots accounting defaults; do bash "$d/run.sh" "$scenario"; done; exit 0 ;;
-  clean|defaults|partial|interrupted|unknown|blocked|delayed-token|delayed-ledger|risk-begin|risk-finish|slots|accounting) ;;
+  all) for scenario in clean partial interrupted unknown blocked delayed-token delayed-ledger delayed-receipt risk-begin risk-finish slots accounting defaults; do bash "$d/run.sh" "$scenario"; done; exit 0 ;;
+  clean|defaults|partial|interrupted|unknown|blocked|delayed-token|delayed-ledger|delayed-receipt|risk-begin|risk-finish|slots|accounting) ;;
   *) echo "Unknown replay case. See README.md" >&2; exit 2 ;;
 esac
 test -z "$(git status --porcelain)" || { echo "dirty worktree" >&2; exit 1; }

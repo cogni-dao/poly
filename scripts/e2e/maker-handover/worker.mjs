@@ -409,6 +409,10 @@ async function main() {
 			},
 			async getOrder(id) {
 				reads.push(id);
+                if (stage === "B" && scenario === "delayed-receipt" && reads.length === 2) {
+                    await pause();
+                    throw new Error("transport failed during handover");
+                }
 				const [row] = await sql`select receipt from sim_orders where id=${id}`;
 				assert(row);
 				return { found: row.receipt };
@@ -670,7 +674,7 @@ async function main() {
 						await until(() => job, "admission during token read");
 						trace("kickoff_during_token_read", { id, feeds });
 					}
-					if (stage === "B" && delayed) {
+					if (stage === "B" && delayed && scenario !== "delayed-receipt") {
 						if (scenario === "delayed-token") await pause();
 						return null;
 					}
