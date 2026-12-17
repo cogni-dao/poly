@@ -273,7 +273,14 @@ export function createPreviewPaperExperimentExecution(deps: {
 					!valid(row) ||
 					!Number.isInteger(revision) ||
 					intent.side !== "BUY" ||
+					intent.provider !== "polymarket" ||
 					intent.attributes?.placement !== "limit" ||
+					intent.attributes.quote_level !== "0" ||
+					intent.attributes.orderType !== "GTC" ||
+					typeof intent.attributes.token_id !== "string" ||
+					intent.attributes.token_id.trim().length === 0 ||
+					(intent.attributes.asset !== undefined &&
+						intent.attributes.asset !== intent.attributes.token_id) ||
 					authority.makerOnly !== true ||
 					!Number.isFinite(intent.size_usdc) ||
 					intent.size_usdc <= 0 ||
@@ -318,7 +325,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 				)
 					throw new Error("preview_paper_market_denied");
 				const prior = await tx.execute(
-					sql`select client_order_id from poly_copy_trade_fills where billing_account_id=${account} and created_by_user_id=${row.owner_user_id} and client_order_id=${intent.client_order_id} and mode='paper' and status='pending' and order_id is null and algorithm_id='poly.market-maker.two-sided' and attributes->>'token_id'=${String(intent.attributes?.token_id ?? "")} and attributes->>'market_id'=${intent.market_id} and (attributes->>'size_usdc')::numeric=${intent.size_usdc} and attributes->>'preview_dispatch_reserved' is null for update`,
+					sql`select client_order_id from poly_copy_trade_fills where billing_account_id=${account} and created_by_user_id=${row.owner_user_id} and client_order_id=${intent.client_order_id} and mode='paper' and status='pending' and order_id is null and algorithm_id='poly.market-maker.two-sided' and attributes->'quote_level'='"0"'::jsonb and attributes->>'placement'='limit' and attributes->>'token_id'=${String(intent.attributes?.token_id ?? "")} and attributes->>'market_id'=${intent.market_id} and (attributes->>'size_usdc')::numeric=${intent.size_usdc} and attributes->>'preview_dispatch_reserved' is null for update`,
 				);
 				if (
 					prior.length !== 1 ||

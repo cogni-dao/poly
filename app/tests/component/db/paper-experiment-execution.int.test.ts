@@ -160,7 +160,10 @@ async function fixture(policy: "first_order" | "continuous", daily = 10000) {
 			updatedAt: new Date(row.updated_at),
 		};
 	};
-	const pending = async (size = 5): Promise<OrderIntent> => {
+	const pending = async (
+		size = 5,
+		overrides: Record<string, unknown> = {},
+	): Promise<OrderIntent> => {
 		const client = randomUUID();
 		const attrs = {
 			condition_id: CONDITION,
@@ -171,6 +174,7 @@ async function fixture(policy: "first_order" | "continuous", daily = 10000) {
 			orderType: "GTC",
 			quote_level: "0",
 			preview_control_revision: 2,
+			...overrides,
 		};
 		await db.execute(sql`insert into poly_copy_trade_fills(billing_account_id,created_by_user_id,target_id,fill_id,observed_at,client_order_id,status,market_id,mode,algorithm_id,algorithm_version_id,config_hash,input_snapshot_id,assignment_id,correlation_id,attributes)
 			values (${account},${owner},${randomUUID()},${randomUUID()},now(),${client},'pending',${MARKET},'paper',${ALGORITHM},${HASH},${HASH},${HASH},${`market-maker:local:r1:${CONDITION}`},${randomUUID()},${JSON.stringify(attrs)}::jsonb)`);
@@ -329,6 +333,35 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 		).toHaveLength(1);
 	});
 
+	it.each([
+		{ label: "missing marker", attributes: { quote_level: undefined } },
+		{ label: "empty marker", attributes: { quote_level: "" } },
+		{ label: "numeric marker", attributes: { quote_level: 0 } },
+		{ label: "noncanonical marker", attributes: { quote_level: "00" } },
+		{ label: "unsupported level", attributes: { quote_level: "1" } },
+		{ label: "unsupported order type", attributes: { orderType: "FOK" } },
+		{ label: "missing order type", attributes: { orderType: undefined } },
+	])(
+		"refuses $label before either paper placement endpoint",
+		async ({ attributes }) => {
+			const f = await fixture("continuous");
+			const executor = await f.factory().getPolyTradeExecutorFor(f.account);
+			await expect(
+				executor.placeIntent(await f.pending(5, attributes), () => true),
+			).rejects.toThrow("preview_paper_intent_denied");
+			expect(
+				f.wire.filter(
+					(call) =>
+						call.url.endsWith("/place-order") ||
+						call.url.endsWith("/place-maker-order-v1"),
+				),
+			).toHaveLength(0);
+			expect(f.wire).toHaveLength(0);
+			expect(f.liveResolve).not.toHaveBeenCalled();
+			expect(f.liveAuthorize).not.toHaveBeenCalled();
+		},
+	);
+
 	it("rechecks revoked authority after slow preflight, without a shared DB transaction or native POST", async () => {
 		const f = await fixture("continuous");
 		let enter!: () => void, release!: () => void;
@@ -443,8 +476,8 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 	});
 
 	it("uses one batch read and leaves production controls untouched without reads", async () => {
-		const read = vi.fn(async () => []);
-		const db = { execute: read } as unknown as Database;
+		const db = getSeedDb();
+		const read = vi.spyOn(db, "execute");
 		const controls = Array.from(
 			{ length: 100 },
 			(_, i) => ({ billingAccountId: `ordinary-${i}` }) as MakerRuntimeControl,
