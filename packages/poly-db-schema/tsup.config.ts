@@ -14,20 +14,21 @@
 import { defineConfig } from "tsup";
 
 export const tsupConfig = defineConfig({
-  entry: [
-    "src/index.ts",
-    "src/copy-trade.ts",
-    "src/poly-redeem-jobs.ts",
-    "src/trader-activity.ts",
-    "src/wallet-connections.ts",
-    "src/wallet-grants.ts",
-  ],
-  format: ["esm"],
-  dts: false, // tsc -b emits per-file declarations; tsup handles JS only
-  clean: false,
-  sourcemap: true,
-  platform: "node",
-  external: ["drizzle-orm"],
+	entry: [
+		"src/index.ts",
+		"src/maker-review.ts",
+		"src/copy-trade.ts",
+		"src/poly-redeem-jobs.ts",
+		"src/trader-activity.ts",
+		"src/wallet-connections.ts",
+		"src/wallet-grants.ts",
+	],
+	format: ["esm"],
+	dts: false, // tsc -b emits per-file declarations; tsup handles JS only
+	clean: false,
+	sourcemap: true,
+	platform: "node",
+	external: ["drizzle-orm", "@cogni/db-schema"],
 });
 
 // biome-ignore lint/style/noDefaultExport: required by tsup

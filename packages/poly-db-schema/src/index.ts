@@ -12,6 +12,7 @@
  */
 
 export * from "./copy-trade";
+export * from "./maker-review";
 export * from "./poly-redeem-jobs";
 export * from "./trader-activity";
 export * from "./wallet-connections";
