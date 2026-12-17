@@ -259,6 +259,7 @@ async function fixture(policy: "first_order" | "continuous", daily = 10000) {
 		execution,
 		factory,
 		control,
+		apply,
 		pending,
 		wire,
 		liveResolve,
@@ -270,6 +271,100 @@ async function fixture(policy: "first_order" | "continuous", daily = 10000) {
 }
 
 describe("preview paper execution boundary against PostgreSQL and recording paper HTTP", () => {
+	it.each([
+		{
+			label: "unchanged grant",
+			mutation: sql`daily_usdc_cap=10`,
+			allowed: true,
+		},
+		{
+			label: "increased budget",
+			mutation: sql`daily_usdc_cap=200`,
+			allowed: false,
+		},
+		{
+			label: "reduced budget",
+			mutation: sql`daily_usdc_cap=8`,
+			allowed: false,
+		},
+		{
+			label: "reduced order cap",
+			mutation: sql`per_order_usdc_cap=1`,
+			allowed: false,
+		},
+		{
+			label: "changed hourly cap",
+			mutation: sql`hourly_fills_cap=1`,
+			allowed: false,
+		},
+		{
+			label: "changed scopes",
+			mutation: sql`scopes=array_append(scopes,'poly:extra')`,
+			allowed: false,
+		},
+		{
+			label: "changed grant identity",
+			mutation: sql`id=gen_random_uuid()`,
+			allowed: false,
+		},
+	])(
+		"rechecks $label after preflight against the frozen enrollment",
+		async ({ mutation, allowed }) => {
+			const f = await fixture("continuous", 10);
+			// Both pending commitments fit the original budget; nine exceeds a reduced eight.
+			await f.pending(4);
+			f.setPreflight(async () => {
+				await f.db.execute(
+					sql`update poly_wallet_grants set ${mutation} where billing_account_id=${f.account}`,
+				);
+			});
+			const executor = await f.factory().getPolyTradeExecutorFor(f.account);
+			const attempt = executor.placeIntent(await f.pending(5), () => true);
+			if (allowed)
+				await expect(attempt).resolves.toMatchObject({ status: "open" });
+			else
+				await expect(attempt).rejects.toThrow(
+					"preview_paper_authority_changed",
+				);
+			expect(
+				f.wire.filter((call) => call.url.endsWith("/version")),
+			).toHaveLength(1);
+			expect(
+				f.wire.filter((call) => call.url.endsWith("/place-maker-order-v1")),
+			).toHaveLength(allowed ? 1 : 0);
+			expect(f.liveResolve).not.toHaveBeenCalled();
+			expect(f.liveAuthorize).not.toHaveBeenCalled();
+			expect((await f.control()).desiredEnabled).toBe(allowed);
+		},
+	);
+
+	it.each([
+		{ label: "increased budget", mutation: sql`daily_usdc_cap=200` },
+		{ label: "replacement grant", mutation: sql`id=gen_random_uuid()` },
+	])(
+		"refuses $label at control writes, reservation and adoption while allowing system stop",
+		async ({ mutation }) => {
+			const f = await fixture("continuous", 10);
+			await f.db.execute(
+				sql`update poly_wallet_grants set ${mutation} where billing_account_id=${f.account}`,
+			);
+			expect(await f.apply("enable", 2)).toMatchObject({
+				status: "conflict",
+				code: "paper_experiment_fenced",
+			});
+			await expect(
+				f.experiments.reserve(f.account, await f.pending(), {
+					makerOnly: true,
+				}),
+			).rejects.toThrow();
+			expect(await f.experiments.checkControls([await f.control()])).toEqual(
+				[],
+			);
+			expect((await f.control()).desiredEnabled).toBe(false);
+			expect(f.wire).toHaveLength(0);
+		},
+	);
+
 	it("admits exactly one first-order leg, blocks replay/live builders, and supports cold cleanup after connection revocation", async () => {
 		const f = await fixture("first_order");
 		expect(await f.experiments.checkControls([await f.control()])).toHaveLength(

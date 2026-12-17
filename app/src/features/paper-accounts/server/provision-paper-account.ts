@@ -41,6 +41,10 @@ import { polyWalletGrants } from "@cogni/db-schema/wallet-grants";
 import { and, eq, isNull, sql } from "drizzle-orm";
 
 import { derivePaperAccountAddress } from "../paper-account-address";
+import {
+	enrolledPaperGrantAuthority,
+	enrolledPaperGrantMatches,
+} from "./experiment-grant";
 
 /**
  * A Drizzle transaction handle, derived from the app's concrete `Database` so
@@ -185,7 +189,7 @@ export async function provisionPaperAccount(
 				}>
 			)[0];
 			const grants = await tx.execute(
-				sql`select per_order_usdc_cap, daily_usdc_cap, expires_at from poly_wallet_grants where billing_account_id=${input.billingAccountId} and wallet_connection_id=${row.id} and revoked_at is null and (expires_at is null or expires_at > ${now.toISOString()}::timestamptz) order by created_at desc limit 1`,
+				sql`select g.per_order_usdc_cap, g.daily_usdc_cap, g.expires_at from poly_wallet_grants g join poly_paper_experiments e on e.billing_account_id=g.billing_account_id and e.connection_id=g.wallet_connection_id where e.billing_account_id=${input.billingAccountId} and e.connection_id=${row.id} and ${enrolledPaperGrantMatches} and g.created_by_user_id=e.owner_user_id and g.revoked_at is null and g.expires_at=e.stop_at and g.expires_at > ${now.toISOString()}::timestamptz limit 1`,
 			);
 			const grant = (
 				grants as unknown as Array<{
@@ -278,20 +282,24 @@ export async function provisionPaperAccount(
 
 	// GRANT_OR_NOTHING: same transaction, so a crash cannot leave a paper
 	// account that can never authorize an intent.
-	await tx.insert(polyWalletGrants).values({
-		billingAccountId: input.billingAccountId,
-		walletConnectionId: inserted.id,
-		createdByUserId: input.createdByUserId,
-		scopes: [...PAPER_GRANT_SCOPES],
-		perOrderUsdcCap: input.defaultGrant.perOrderUsdcCap.toFixed(2),
-		dailyUsdcCap: input.defaultGrant.dailyUsdcCap.toFixed(2),
-		hourlyFillsCap: PAPER_GRANT_HOURLY_FILLS_CAP,
-		expiresAt: input.experiment ? new Date(input.experiment.stopAt) : null,
-	});
+	const [grant] = await tx
+		.insert(polyWalletGrants)
+		.values({
+			billingAccountId: input.billingAccountId,
+			walletConnectionId: inserted.id,
+			createdByUserId: input.createdByUserId,
+			scopes: [...PAPER_GRANT_SCOPES],
+			perOrderUsdcCap: input.defaultGrant.perOrderUsdcCap.toFixed(2),
+			dailyUsdcCap: input.defaultGrant.dailyUsdcCap.toFixed(2),
+			hourlyFillsCap: PAPER_GRANT_HOURLY_FILLS_CAP,
+			expiresAt: input.experiment ? new Date(input.experiment.stopAt) : null,
+		})
+		.returning({ id: polyWalletGrants.id });
+	if (!grant) throw new Error("paper grant insert returned no row");
 
 	if (input.experiment) {
 		await tx.execute(
-			sql`insert into poly_paper_experiments (billing_account_id, owner_user_id, connection_id, environment, experiment_id, arm, stop_policy, stop_at) values (${input.billingAccountId}, ${input.createdByUserId}, ${inserted.id}, ${input.experiment.environment}, ${input.experiment.experimentId}, ${input.experiment.arm}, ${input.experiment.stopPolicy}, ${new Date(input.experiment.stopAt).toISOString()}::timestamptz)`,
+			sql`insert into poly_paper_experiments (billing_account_id, owner_user_id, connection_id, grant_id, grant_authority, environment, experiment_id, arm, stop_policy, stop_at) select ${input.billingAccountId}, ${input.createdByUserId}, ${inserted.id}, g.id, ${enrolledPaperGrantAuthority}, ${input.experiment.environment}, ${input.experiment.experimentId}, ${input.experiment.arm}, ${input.experiment.stopPolicy}, ${new Date(input.experiment.stopAt).toISOString()}::timestamptz from poly_wallet_grants g where g.id=${grant.id}`,
 		);
 	}
 	return {

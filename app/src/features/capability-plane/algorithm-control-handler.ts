@@ -12,6 +12,7 @@ import {
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
 import { algorithmIdForSizingKind, hashCanonical } from "@/features/algorithms";
+import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
 import type { CopySetupReadBinding } from "@/features/wallet-analysis/server/copy-setup-read";
 import type { AccountReadHandler } from "./execute-account-read";
 import type { AccountWriteHandler } from "./execute-account-write";
@@ -243,10 +244,11 @@ export const algorithmInventoryHandler =
 				? await tx.execute(
 						sql`select e.experiment_id, e.arm, e.stop_policy, e.stop_at, e.retired_at, g.per_order_usdc_cap, g.daily_usdc_cap
                           from poly_paper_experiments e
-                          left join lateral (select per_order_usdc_cap, daily_usdc_cap from poly_wallet_grants
-                            where billing_account_id=e.billing_account_id and wallet_connection_id=e.connection_id
-                              and revoked_at is null and (expires_at is null or expires_at > now())
-                            order by created_at desc, id desc limit 1) g on true
+                          left join lateral (select g.per_order_usdc_cap, g.daily_usdc_cap from poly_wallet_grants g
+                            where g.billing_account_id=e.billing_account_id and g.wallet_connection_id=e.connection_id
+                              and ${enrolledPaperGrantMatches} and g.created_by_user_id=e.owner_user_id
+                              and g.revoked_at is null and g.expires_at=e.stop_at and g.expires_at > now()
+                            limit 1) g on true
                           where e.billing_account_id=${accountId} and e.environment=${environment}
                             and e.owner_user_id=current_setting('app.current_user_id', true) limit 1`,
 					)
@@ -325,6 +327,7 @@ const applyAlgorithmCommand = async (
             and w.custodial_consent_actor_kind='agent' and w.custodial_consent_actor_id=e.owner_user_id
             and w.custodial_consent_accepted_at is not null and w.paper_seed_usdc=10000
             and g.created_by_user_id=e.owner_user_id and g.revoked_at is null
+            and ${enrolledPaperGrantMatches}
             and g.expires_at = e.stop_at and g.expires_at > now() and g.per_order_usdc_cap <= 8
             and g.daily_usdc_cap <= 10000 and g.scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[]) as valid_authority
       from poly_paper_experiments e where e.billing_account_id=${accountId} limit 1`,

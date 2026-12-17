@@ -4,6 +4,7 @@
 import { sql } from "drizzle-orm";
 import {
 	check,
+	jsonb,
 	pgTable,
 	text,
 	timestamp,
@@ -24,6 +25,15 @@ export const polyPaperExperiments = pgTable(
 			.notNull()
 			.references(() => users.id, { onDelete: "cascade" }),
 		connectionId: uuid("connection_id").notNull(),
+		grantId: uuid("grant_id").notNull(),
+		grantAuthority: jsonb("grant_authority")
+			.$type<{
+				perOrderUsdcCap: number;
+				dailyUsdcCap: number;
+				hourlyFillsCap: number;
+				scopes: string[];
+			}>()
+			.notNull(),
 		environment: text("environment").notNull(),
 		experimentId: text("experiment_id").notNull(),
 		arm: text("arm").notNull(),

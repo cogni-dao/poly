@@ -72,6 +72,20 @@ it("isolates enrollment, blocks live linking, and refuses retry after grant revo
 		),
 	).rejects.toThrow("invalid_paper_experiment");
 	const created = await scoped(owner, (tx) => provisionPaperAccount(tx, input));
+	await expect(
+		seed.execute(
+			sql`update poly_paper_experiments set grant_id=gen_random_uuid() where billing_account_id=${account}`,
+		),
+	).rejects.toMatchObject({
+		cause: { message: "paper experiment identity is frozen" },
+	});
+	await expect(
+		seed.execute(
+			sql`update poly_paper_experiments set grant_authority=grant_authority || '{"dailyUsdcCap":200}'::jsonb where billing_account_id=${account}`,
+		),
+	).rejects.toMatchObject({
+		cause: { message: "paper experiment identity is frozen" },
+	});
 	expect(
 		await scoped(owner, (tx) => readPaperExperiment(tx, owner)),
 	).toMatchObject({ experimentId: input.experiment.experimentId });

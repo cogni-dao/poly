@@ -9,7 +9,6 @@ import { sql } from "drizzle-orm";
 import { hashCanonical } from "@/features/algorithms";
 import type { MakerRuntimeControl } from "@/features/algorithms/market-maker/runtime/maker-control-runtime";
 import { applySystemAlgorithmStop } from "@/features/capability-plane/algorithm-control-handler";
-
 import {
 	acceptedReservation,
 	finalCancellationCost,
@@ -17,6 +16,7 @@ import {
 	intendedReservation,
 	nonExecutionProven,
 } from "@/shared/db/order-ledger-predicates";
+import { enrolledPaperGrantMatches } from "./experiment-grant";
 
 /** Rolling spend keeps executed cost after settlement and releases only proven nonexecution. */
 export const paperExperimentCountedUsdc = sql<string>`case
@@ -99,6 +99,7 @@ export function createPreviewPaperExperimentExecution(deps: {
        and w.kind='paper' and w.revoked_at is null and w.paper_seed_usdc=10000
        and (select count(*) from poly_wallet_connections a where a.billing_account_id=e.billing_account_id and a.revoked_at is null)=1) as identity_valid,
        exists(select 1 from poly_wallet_grants g where g.billing_account_id=e.billing_account_id and g.wallet_connection_id=e.connection_id
+         and ${enrolledPaperGrantMatches}
          and g.revoked_at is null and g.expires_at=e.stop_at and g.expires_at>now() and g.created_by_user_id=e.owner_user_id
          and g.per_order_usdc_cap>0 and g.per_order_usdc_cap<=8 and g.daily_usdc_cap>0 and g.daily_usdc_cap<=10000
          and g.scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[]) as grant_valid,
@@ -271,6 +272,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 				const revision = intent.attributes?.preview_control_revision;
 				if (
 					!valid(row) ||
+					!row.grant_valid ||
 					!Number.isInteger(revision) ||
 					intent.side !== "BUY" ||
 					intent.provider !== "polymarket" ||
@@ -288,7 +290,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 				)
 					throw new Error("preview_paper_intent_denied");
 				const grants = await tx.execute(
-					sql`select daily_usdc_cap, per_order_usdc_cap from poly_wallet_grants where billing_account_id=${account} and wallet_connection_id=${row.connection_id} and revoked_at is null and expires_at > now() and expires_at=${new Date(row.stop_at).toISOString()}::timestamptz and created_by_user_id=${row.owner_user_id} and per_order_usdc_cap > 0 and per_order_usdc_cap<=8 and daily_usdc_cap > 0 and daily_usdc_cap<=10000 and scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[] order by created_at desc limit 1 for share`,
+					sql`select g.daily_usdc_cap, g.per_order_usdc_cap from poly_wallet_grants g join poly_paper_experiments e on e.billing_account_id=g.billing_account_id and e.connection_id=g.wallet_connection_id where e.billing_account_id=${account} and ${enrolledPaperGrantMatches} and g.revoked_at is null and g.expires_at > now() and g.expires_at=e.stop_at and g.created_by_user_id=e.owner_user_id and g.per_order_usdc_cap > 0 and g.per_order_usdc_cap<=8 and g.daily_usdc_cap > 0 and g.daily_usdc_cap<=10000 and g.scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[] limit 1 for share of g`,
 				);
 				if (grants.length !== 1) throw new Error("preview_paper_grant_denied");
 				const controls = await tx.execute(
