@@ -75,20 +75,15 @@ export const finalCancellationProven = sql`(
 /** Accounting ownership survives terminal status and position lifecycle. */
 export const pendingFillAccounting = sql`(${polyCopyTradeFills.attributes}->'fill_accounting_pending' IS NOT NULL AND ${polyCopyTradeFills.attributes}->'fill_accounting_pending' <> 'null'::jsonb)`;
 
-export const unresolvedOrder = sql`(${pendingFillAccounting} OR (NOT COALESCE(${nonExecutionProven}, false) AND (
-  ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
-  OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
-)))`;
-
 // The original maker (1ff6ab34e) stored the executor's pre-dispatch
 // authorize_denied code without a proof object. Freeze this compatibility
 // read at the introduction of structured refusals (36f73a384). Never age
 // out unknown orders or infer a refusal from a modern error label.
 const legacyMakerRefusal = sql`(
-  ${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'
+  ${polyCopyTradeFills.mode} = 'live' AND ${polyCopyTradeFills.orderId} IS NULL
+  AND ${polyCopyTradeFills.algorithmId} = 'poly.market-maker.two-sided'
   AND ${polyCopyTradeFills.status} = 'error'
   AND ${polyCopyTradeFills.createdAt} < timestamptz '2026-12-15 00:23:58+00'
-  AND ${polyCopyTradeFills.updatedAt} < timestamptz '2026-12-15 00:23:58+00'
   AND ${polyCopyTradeFills.attributes} @> '{"side":"BUY","placement":"limit","error":"authorize_denied"}'::jsonb
   AND NULLIF(${polyCopyTradeFills.attributes}->>'quote_level','') IS NOT NULL
   AND NULLIF(${polyCopyTradeFills.attributes}->>'token_id','') IS NOT NULL
@@ -99,8 +94,13 @@ const legacyMakerRefusal = sql`(
     'final_order_observation','non_execution_proof','transaction_hash'])
 )`;
 
+export const unresolvedOrder = sql`(${pendingFillAccounting} OR (NOT COALESCE(${nonExecutionProven} OR ${legacyMakerRefusal}, false) AND (
+  ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
+  OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
+)))`;
+
 // A transport error or a local cancel cannot prove the venue rejected a submission.
-export const unidentifiedLiveOrder = sql`(${polyCopyTradeFills.mode} = 'live' AND ${polyCopyTradeFills.orderId} IS NULL AND ${unresolvedOrder} AND NOT COALESCE(${legacyMakerRefusal},false))`;
+export const unidentifiedLiveOrder = sql`(${polyCopyTradeFills.mode} = 'live' AND ${polyCopyTradeFills.orderId} IS NULL AND ${unresolvedOrder})`;
 
 export const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
 

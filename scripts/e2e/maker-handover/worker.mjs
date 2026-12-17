@@ -1430,8 +1430,10 @@ async function main() {
 				});
 			const checkReservation = async () =>
 				assert.equal(
-					(await exposure()).find((g) => g.market_id.endsWith(unknownId))
-						?.unidentified_usdc,
+					(await exposure()).reduce(
+						(sum, g) => sum + (g.unidentified_usdc ?? 0),
+						0,
+					),
 					2.25,
 				);
 			await checkReservation();
@@ -1444,9 +1446,21 @@ async function main() {
 			// transport result, even across a page boundary or a risk reset.
 			await sql`insert into poly_copy_trade_fills select (jsonb_populate_record(null::poly_copy_trade_fills,
 				to_jsonb(f)||jsonb_build_object('fill_id','legacy-'||n,'client_order_id','legacy-'||n,
-				'created_at','2026-12-14T01:00:00Z','updated_at','2026-12-14T01:00:01Z',
-				'attributes',f.attributes || '{"placement":"limit","quote_level":"0","error":"authorize_denied"}'::jsonb))).*
+				'target_id',${marketMakerTargetId(conditionId)}::text,
+                'market_id',${"prediction-market:polymarket:" + conditionId}::text,
+                'observed_at','2026-12-14T01:00:00Z','created_at','2026-12-14T01:00:00Z','updated_at','2026-12-14T01:00:01Z',
+				'attributes',f.attributes || jsonb_build_object('condition_id',${conditionId}::text) || '{"placement":"limit","quote_level":"0","error":"authorize_denied"}'::jsonb))).*
 				from poly_copy_trade_fills f cross join generate_series(1,303) n where f.client_order_id='unknown-client'`;
+			await checkReservation();
+			const candidates = await ledger.listOpenOrPending({
+				olderThanMs: 0,
+				limit: 500,
+			});
+			assert(
+				!candidates.some((row) => row.client_order_id.startsWith("legacy-")),
+			);
+			// A pre-upgrade batch may finish after a new writer comes online.
+			await ledger.markReconcileAttempted(["legacy-4"]);
 			await checkReservation();
 			const missing = async () =>
 				(
@@ -1461,16 +1475,18 @@ async function main() {
 			);
 			// The same label after structured proofs, conflicting evidence, and
 			// legacy timeouts are still uncertain. Keep their entire reservations.
-			await sql`update poly_copy_trade_fills set updated_at=now() where fill_id='legacy-1'`;
+			await sql`update poly_copy_trade_fills set created_at='2026-12-15T00:23:58Z' where fill_id='legacy-1'`;
 			await sql`update poly_copy_trade_fills set shares=1 where fill_id='legacy-2'`;
 			await sql`update poly_copy_trade_fills set attributes=attributes || '{"error":"timeout"}'::jsonb where fill_id='legacy-3'`;
 			assert.equal((await missing()).length, 4);
 			assert.equal(
-				(await exposure()).find((g) => g.market_id.endsWith(unknownId))
-					?.unidentified_usdc,
+				(await exposure()).reduce(
+					(sum, g) => sum + (g.unidentified_usdc ?? 0),
+					0,
+				),
 				9,
 			);
-			await sql`delete from poly_copy_trade_fills where client_order_id like 'legacy-%'`;
+			await sql`delete from poly_copy_trade_fills where client_order_id in ('legacy-1','legacy-2','legacy-3')`;
 			trace("inject_unknown", { condition: unknownId, reserved: 2.25 });
 		}
 		if (stage === "B" && scenario === "unknown") {
