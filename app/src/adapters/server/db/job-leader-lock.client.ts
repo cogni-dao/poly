@@ -75,32 +75,35 @@ import {
 export const DEFAULT_APPLICATION_NAME = "cogni_job_leader";
 
 /**
- * NEWEST_BUILD_LEADS (task.1791071116): a build-tagged leader session is named
- * `cogni_job_leader:<build[0:12]>:<boot epoch s>` (at most 41 bytes, under
- * Postgres' 63-byte application_name limit) so every pod can see which build
- * each contender runs and when it booted.
+ * QUALIFIED_BUILD_LEADS (task.1791071116): a build-tagged leader session is
+ * named `cogni_job_leader:<build[0:12]>:<qualified iat>` (at most 41 bytes,
+ * under Postgres' 63-byte application_name limit). `iat` is 0 until the
+ * operator's verified qualification readback reaches this pod.
  */
 export function leaderApplicationName(
 	build: string,
-	bootEpochSec: number,
+	qualifiedIat: number,
 ): string {
 	const safeBuild =
 		build.replace(/[^0-9a-zA-Z]/g, "").slice(0, 12) || "unknown";
-	return `${DEFAULT_APPLICATION_NAME}:${safeBuild}:${Math.floor(bootEpochSec)}`;
+	const iat =
+		Number.isInteger(qualifiedIat) && qualifiedIat > 0 ? qualifiedIat : 0;
+	return `${DEFAULT_APPLICATION_NAME}:${safeBuild}:${iat}`;
 }
 
-/** Parse a build-tagged leader application_name; `null` for anything else. */
+/** Parse a build-tagged leader application_name; `null` for anything else (legacy names are oldest). */
 export function parseLeaderApplicationName(
 	name: string,
 ): LeaderContender | null {
 	const m = /^cogni_job_leader:([0-9a-zA-Z]{1,12}):(\d{1,12})$/.exec(name);
 	if (!m?.[1] || !m[2]) return null;
-	return { build: m[1], bootEpochSec: Number(m[2]) };
+	return { build: m[1], qualifiedIat: Number(m[2]) };
 }
 
 /**
- * The newest different-build contender strictly newer than `self`, or `null`.
- * Same-build replicas never yield to each other; ties never yield.
+ * The latest-qualified different-build contender qualified strictly after
+ * `self`, or `null`. Unqualified contenders (iat 0) never count; same-build
+ * replicas and ties never yield.
  */
 export function pickNewerContender(
 	self: LeaderContender,
@@ -109,9 +112,9 @@ export function pickNewerContender(
 	let best: LeaderContender | null = null;
 	for (const name of names) {
 		const c = parseLeaderApplicationName(name);
-		if (!c || c.build === self.build) continue;
-		if (c.bootEpochSec <= self.bootEpochSec) continue;
-		if (!best || c.bootEpochSec > best.bootEpochSec) best = c;
+		if (!c || c.build === self.build || c.qualifiedIat <= 0) continue;
+		if (c.qualifiedIat <= self.qualifiedIat) continue;
+		if (!best || c.qualifiedIat > best.qualifiedIat) best = c;
 	}
 	return best;
 }
@@ -137,12 +140,11 @@ export interface JobLeaderLockSessionOptions {
 	 */
 	lockKeyText?: string;
 	/**
-	 * This pod's build (APP_BUILD_SHA) and boot time. When `build` is set and
-	 * `applicationName` is not, the session is build-tagged and
-	 * `newerContender()` is enabled (NEWEST_BUILD_LEADS).
+	 * This pod's build (APP_BUILD_SHA). When set and `applicationName` is not,
+	 * the session is build-tagged and `newerContender()` /
+	 * `advertiseQualified()` are enabled (QUALIFIED_BUILD_LEADS).
 	 */
 	build?: string;
-	bootEpochSec?: number;
 }
 
 /**
@@ -163,18 +165,11 @@ export async function createJobLeaderLockSession(
 
 	const self: LeaderContender | null =
 		options.build && options.applicationName === undefined
-			? (parseLeaderApplicationName(
-					leaderApplicationName(
-						options.build,
-						options.bootEpochSec ?? Date.now() / 1000,
-					),
-				) ?? null)
+			? parseLeaderApplicationName(leaderApplicationName(options.build, 0))
 			: null;
 	const applicationName =
 		options.applicationName ??
-		(self
-			? leaderApplicationName(self.build, self.bootEpochSec)
-			: DEFAULT_APPLICATION_NAME);
+		(self ? leaderApplicationName(self.build, 0) : DEFAULT_APPLICATION_NAME);
 	const lockKeyText = options.lockKeyText ?? JOB_LEADER_LOCK_KEY_TEXT;
 	const sql = postgres(options.connectionString, {
 		max: 1,
@@ -191,6 +186,8 @@ export async function createJobLeaderLockSession(
 			// LOCK_NEVER_OUTLIVES_ITS_HOLDER: unitless value = milliseconds.
 			idle_session_timeout:
 				options.idleSessionTimeoutMs ?? LEADER_SESSION_IDLE_TIMEOUT_MS,
+			// A slow pg_stat_activity read must never outlive the probe fence.
+			statement_timeout: 5_000,
 		},
 	});
 
@@ -279,6 +276,7 @@ export async function createJobLeaderLockSession(
 					sql`SELECT application_name
 						FROM pg_stat_activity
 						WHERE backend_type = 'client backend'
+							AND datname = current_database()
 							AND usename = current_user
 							AND pid <> pg_backend_pid()
 							AND application_name LIKE 'cogni\_job\_leader:%'`,
@@ -294,6 +292,15 @@ export async function createJobLeaderLockSession(
 				);
 			} catch {
 				return null;
+			}
+		},
+		async advertiseQualified(iat: number): Promise<void> {
+			if (broken || !self || !(iat > 0)) return;
+			try {
+				await sql`SELECT set_config('application_name', ${leaderApplicationName(self.build, iat)}, false)`;
+				self.qualifiedIat = iat;
+			} catch {
+				// Unadvertised = unqualified: today's behavior.
 			}
 		},
 		async dispose(): Promise<void> {

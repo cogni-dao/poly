@@ -188,6 +188,7 @@ import {
 } from "@/bootstrap/jobs/auto-wrap.job";
 import { startMirrorPoll } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { startJobLeaderElector } from "@/bootstrap/jobs/job-leader-elector";
+import { qualifiedLeadershipIat } from "@/bootstrap/jobs/leader-qualification";
 import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
 import {
 	type OrderReconcilerHandle,
@@ -283,9 +284,6 @@ import {
 } from "@/shared/util/process-singleton";
 import { USDC_TOKEN_ADDRESS } from "@/shared/web3";
 import type { EvmOnchainClient } from "@/shared/web3/onchain/evm-onchain-client.interface";
-
-/** NEWEST_BUILD_LEADS (task.1791071116): this process's boot time for leader handover. */
-const JOB_ELECTOR_BOOT_EPOCH_SEC = Math.floor(Date.now() / 1000);
 
 export type UnhandledErrorPolicy = "rethrow" | "respond_500";
 
@@ -3437,20 +3435,16 @@ function createContainer(): Container {
 			createSession: () =>
 				createJobLeaderLockSession({
 					connectionString: env.DATABASE_SERVICE_URL,
-					// NEWEST_BUILD_LEADS (task.1791071116): a newer build takes the
-					// job-runner lock as soon as it boots instead of after the old
-					// pod retires (~10–12 min, bluegreen-job-leader-lag).
-					...(env.APP_BUILD_SHA
-						? {
-								build: env.APP_BUILD_SHA,
-								bootEpochSec: JOB_ELECTOR_BOOT_EPOCH_SEC,
-							}
-						: {}),
+					// QUALIFIED_BUILD_LEADS (task.1791071116): a newer build takes the
+					// job-runner lock once the operator qualifies it, instead of after
+					// the old pod retires (~10–12 min, bluegreen-job-leader-lag).
+					...(env.APP_BUILD_SHA ? { build: env.APP_BUILD_SHA } : {}),
 				}),
 			startJobs: startBackgroundJobs,
 			stopJobs: stopBackgroundJobs,
 			logger: log.child({ component: "job-leader-elector" }),
 			instanceId: `${hostname()}#${process.pid}`,
+			qualifiedIat: qualifiedLeadershipIat,
 		});
 		_jobLeaderElectorStop = elector.stop;
 		// Release the advisory lock promptly on graceful shutdown so a standby

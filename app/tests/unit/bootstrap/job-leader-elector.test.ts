@@ -257,11 +257,11 @@ describe("job-leader-elector state machine", () => {
 		expect(session.disposed).toBe(true);
 	});
 
-	it("yields to a newer build at the next heartbeat and does not take the lock back while it waits (task.1791071116)", async () => {
+	it("yields to a newer qualified build at the next heartbeat and does not take the lock back while it waits (task.1791071116)", async () => {
 		const startJobs = vi.fn();
 		const stopJobs = vi.fn();
 		const logger = makeLogger();
-		let contender: { build: string; bootEpochSec: number } | null = null;
+		let contender: { build: string; qualifiedIat: number } | null = null;
 		const withContender = (sess: FakeSession): FakeSession => {
 			sess.newerContender = async () => contender;
 			return sess;
@@ -278,8 +278,8 @@ describe("job-leader-elector state machine", () => {
 		await flushMicrotasks();
 		expect(h.isLeader()).toBe(true);
 
-		// A newer build boots: the leader yields at the next heartbeat.
-		contender = { build: "newbuild0001", bootEpochSec: 2_000_000_000 };
+		// The operator qualifies a newer build: the leader yields at the next heartbeat.
+		contender = { build: "newbuild0001", qualifiedIat: 2_000_000_000 };
 		await advance(HEARTBEAT_MS);
 		expect(stopJobs).toHaveBeenCalledTimes(1);
 		expect(h.isLeader()).toBe(false);
@@ -299,6 +299,40 @@ describe("job-leader-elector state machine", () => {
 		await advance(RETRY_MS);
 		expect(h.isLeader()).toBe(true);
 		expect(startJobs).toHaveBeenCalledTimes(2);
+	});
+
+	it("advertises its qualification once and retries fast while qualified on standby", async () => {
+		const startJobs = vi.fn();
+		const stopJobs = vi.fn();
+		const session = makeSession([false]);
+		const advertised: number[] = [];
+		session.advertiseQualified = async (iat) => {
+			advertised.push(iat);
+		};
+		session.newerContender = async () => null;
+		let iat = 0;
+		handle = startJobLeaderElector({
+			createSession: async () => session,
+			startJobs,
+			stopJobs,
+			logger: makeLogger(),
+			instanceId: "test#q",
+			retryIntervalMs: RETRY_MS,
+			heartbeatIntervalMs: HEARTBEAT_MS,
+			qualifiedIat: () => iat,
+		});
+		await flushMicrotasks();
+		expect(session.acquireCalls).toBe(1);
+		expect(advertised).toEqual([]);
+
+		// Qualified by the operator readback: advertised once, standby polls fast.
+		iat = 1_797_000_000;
+		await advance(RETRY_MS);
+		expect(advertised).toEqual([1_797_000_000]);
+		const before = session.acquireCalls;
+		await advance(2_000 * 3);
+		expect(session.acquireCalls - before).toBeGreaterThanOrEqual(3);
+		expect(advertised).toEqual([1_797_000_000]);
 	});
 
 	it("keeps leadership when the contender read fails or finds no newer build", async () => {

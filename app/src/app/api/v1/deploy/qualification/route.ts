@@ -11,10 +11,10 @@ import {
 	readQualificationBody,
 	withinQualificationLifetime,
 } from "@/app/_lib/qualification-body";
+import { markQualifiedForLeadership } from "@/bootstrap/jobs/leader-qualification";
 import { getCurrentTraceId, withRootSpan } from "@/bootstrap/otel";
 import { qualificationOperation } from "@/contracts/deploy.qualification.v1.contract";
 import { QualificationError } from "@/features/deploy-qualification/challenge";
-import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 import {
 	createRequestContext,
 	httpRequestDurationMs,
@@ -24,6 +24,7 @@ import {
 	makeLogger,
 	statusBucket,
 } from "@/shared/observability";
+import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -64,7 +65,17 @@ export async function POST(request: NextRequest) {
 						if (body.mode !== challenge.mode)
 							throw new QualificationError("qualification_auth_invalid", 401);
 						assertQualificationLifetime(signal, deadlineAt);
-						return qualifyDeployment(challenge, signal, deadlineAt);
+						const qualified = await qualifyDeployment(
+							challenge,
+							signal,
+							deadlineAt,
+						);
+						// QUALIFIED_BUILD_LEADS (task.1791071116): the operator's verified
+						// readback of THIS build lets its job elector take writer
+						// leadership from an older build.
+						if (challenge.mode === "readback")
+							markQualifiedForLeadership(challenge.iat);
+						return qualified;
 					},
 				),
 		);
