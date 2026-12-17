@@ -30,17 +30,17 @@
 
 import { sql } from "drizzle-orm";
 import {
-  check,
-  index,
-  jsonb,
-  integer,
-  numeric,
-  pgTable,
-  primaryKey,
-  text,
-  timestamp,
-  uniqueIndex,
-  uuid,
+	check,
+	index,
+	integer,
+	jsonb,
+	numeric,
+	pgTable,
+	primaryKey,
+	text,
+	timestamp,
+	uniqueIndex,
+	uuid,
 } from "drizzle-orm/pg-core";
 
 /**
@@ -51,112 +51,112 @@ import {
  * @public
  */
 export const polyCopyTradeTargets = pgTable(
-  "poly_copy_trade_targets",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    /** Tenant data column. FK → billing_accounts.id. */
-    billingAccountId: text("billing_account_id").notNull(),
-    /** RLS key column. Authenticated user that owns this tracking record. */
-    createdByUserId: text("created_by_user_id").notNull(),
-    /** 0x-prefixed 40-hex Polymarket EOA being followed. */
-    targetWallet: text("target_wallet").notNull(),
-    /** Target-wallet percentile floor for copy sizing. */
-    mirrorFilterPercentile: integer("mirror_filter_percentile")
-      .notNull()
-      .default(75),
-    /** Per-target mirror max. Accepted p100-size fills map to this notional. */
-    mirrorMaxUsdcPerTrade: numeric("mirror_max_usdc_per_trade", {
-      precision: 10,
-      scale: 2,
-    })
-      .notNull()
-      .default("5.00"),
-    /**
-     * Per-target sizing-policy kind. `'auto'` (default) preserves legacy
-     * behavior: `buildSizingPolicy` infers `target_percentile_scaled` when a
-     * curated wallet snapshot exists, else `min_bet`. Explicit kinds let
-     * users/AI pin a target to a specific policy. The discriminated union
-     * lives in `SizingPolicySchema` (poly/app features/copy-trade/types.ts);
-     * adding a new variant means appending here AND there. See spec:
-     * poly-copy-trade-position-mirror (Phase 1).
-     */
-    sizingPolicyKind: text("sizing_policy_kind").notNull().default("auto"),
-    /** Legacy position_gap v1 range; v2 ignores it. */
-    targetRangeMaxUsdc: numeric("target_range_max_usdc", {
-      precision: 12,
-      scale: 2,
-    }),
-    /** Legacy position_gap v1 allocation cap; v2 ignores it. */
-    mirrorMaxAllocPerConditionUsdc: numeric(
-      "mirror_max_alloc_per_condition_usdc",
-      {
-        precision: 10,
-        scale: 2,
-      }
-    ),
-    /** Position-gap portfolio-scale budget. NULL uses full NAV for one eligible target. */
-    mirrorCapitalBudgetUsdc: numeric("mirror_capital_budget_usdc", {
-      precision: 12,
-      scale: 2,
-    }),
-    /**
-     * story.5028 — optional entry-price floor (0..1 exclusive) for
-     * `target_percentile_scaled` sizing. NULL = off (legacy behavior). A BUY whose
-     * target fill price is below this skips `below_entry_price_floor`.
-     */
-    minEntryPrice: numeric("min_entry_price", { precision: 5, scale: 4 }),
-    /** task.5014 — cold-start fence; defines "first post-activation fill" for the baseline snapshot in `poly_copy_target_condition_baseline`. */
-    mirrorActivatedAt: timestamp("mirror_activated_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    /** Soft-delete tombstone. NULL = active. */
-    disabledAt: timestamp("disabled_at", { withTimezone: true }),
-  },
-  (table) => [
-    check(
-      "poly_copy_trade_targets_wallet_shape",
-      sql`${table.targetWallet} ~ '^0x[a-fA-F0-9]{40}$'`
-    ),
-    check(
-      "poly_copy_trade_targets_filter_percentile_range",
-      sql`${table.mirrorFilterPercentile} >= 50 AND ${table.mirrorFilterPercentile} <= 99`
-    ),
-    check(
-      "poly_copy_trade_targets_max_bet_positive",
-      sql`${table.mirrorMaxUsdcPerTrade} > 0`
-    ),
-    check(
-      "poly_copy_trade_targets_sizing_policy_kind_check",
-      sql`${table.sizingPolicyKind} IN ('auto','min_bet','target_percentile_scaled','position_gap','mirror_fill_exact')`
-    ),
-    check(
-      "poly_copy_trade_targets_range_max_positive",
-      sql`${table.targetRangeMaxUsdc} IS NULL OR ${table.targetRangeMaxUsdc} > 0`
-    ),
-    check(
-      "poly_copy_trade_targets_alloc_per_condition_positive",
-      sql`${table.mirrorMaxAllocPerConditionUsdc} IS NULL OR ${table.mirrorMaxAllocPerConditionUsdc} > 0`
-    ),
-    check(
-      "poly_copy_trade_targets_capital_budget_positive",
-      sql`${table.mirrorCapitalBudgetUsdc} IS NULL OR ${table.mirrorCapitalBudgetUsdc} > 0`
-    ),
-    check(
-      "poly_copy_trade_targets_min_entry_price_range",
-      sql`${table.minEntryPrice} IS NULL OR (${table.minEntryPrice} > 0 AND ${table.minEntryPrice} < 1)`
-    ),
-    // One active row per (tenant, wallet). Soft-deleted rows allowed to coexist
-    // so a previously-disabled wallet can be re-added without violating uniqueness.
-    uniqueIndex("poly_copy_trade_targets_billing_wallet_active_idx")
-      .on(table.billingAccountId, table.targetWallet)
-      .where(sql`${table.disabledAt} IS NULL`),
-    index("poly_copy_trade_targets_billing_account_idx").on(
-      table.billingAccountId
-    ),
-  ]
+	"poly_copy_trade_targets",
+	{
+		id: uuid("id").defaultRandom().primaryKey(),
+		/** Tenant data column. FK → billing_accounts.id. */
+		billingAccountId: text("billing_account_id").notNull(),
+		/** RLS key column. Authenticated user that owns this tracking record. */
+		createdByUserId: text("created_by_user_id").notNull(),
+		/** 0x-prefixed 40-hex Polymarket EOA being followed. */
+		targetWallet: text("target_wallet").notNull(),
+		/** Target-wallet percentile floor for copy sizing. */
+		mirrorFilterPercentile: integer("mirror_filter_percentile")
+			.notNull()
+			.default(75),
+		/** Per-target mirror max. Accepted p100-size fills map to this notional. */
+		mirrorMaxUsdcPerTrade: numeric("mirror_max_usdc_per_trade", {
+			precision: 10,
+			scale: 2,
+		})
+			.notNull()
+			.default("5.00"),
+		/**
+		 * Per-target sizing-policy kind. `'auto'` (default) preserves legacy
+		 * behavior: `buildSizingPolicy` infers `target_percentile_scaled` when a
+		 * curated wallet snapshot exists, else `min_bet`. Explicit kinds let
+		 * users/AI pin a target to a specific policy. The discriminated union
+		 * lives in `SizingPolicySchema` (poly/app features/copy-trade/types.ts);
+		 * adding a new variant means appending here AND there. See spec:
+		 * poly-copy-trade-position-mirror (Phase 1).
+		 */
+		sizingPolicyKind: text("sizing_policy_kind").notNull().default("auto"),
+		/** Legacy position_gap v1 range; v2 ignores it. */
+		targetRangeMaxUsdc: numeric("target_range_max_usdc", {
+			precision: 12,
+			scale: 2,
+		}),
+		/** Legacy position_gap v1 allocation cap; v2 ignores it. */
+		mirrorMaxAllocPerConditionUsdc: numeric(
+			"mirror_max_alloc_per_condition_usdc",
+			{
+				precision: 10,
+				scale: 2,
+			},
+		),
+		/** Position-gap portfolio-scale budget. NULL uses full NAV for one eligible target. */
+		mirrorCapitalBudgetUsdc: numeric("mirror_capital_budget_usdc", {
+			precision: 12,
+			scale: 2,
+		}),
+		/**
+		 * story.5028 — optional entry-price floor (0..1 exclusive) for
+		 * `target_percentile_scaled` sizing. NULL = off (legacy behavior). A BUY whose
+		 * target fill price is below this skips `below_entry_price_floor`.
+		 */
+		minEntryPrice: numeric("min_entry_price", { precision: 5, scale: 4 }),
+		/** task.5014 — cold-start fence; defines "first post-activation fill" for the baseline snapshot in `poly_copy_target_condition_baseline`. */
+		mirrorActivatedAt: timestamp("mirror_activated_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		/** Soft-delete tombstone. NULL = active. */
+		disabledAt: timestamp("disabled_at", { withTimezone: true }),
+	},
+	(table) => [
+		check(
+			"poly_copy_trade_targets_wallet_shape",
+			sql`${table.targetWallet} ~ '^0x[a-fA-F0-9]{40}$'`,
+		),
+		check(
+			"poly_copy_trade_targets_filter_percentile_range",
+			sql`${table.mirrorFilterPercentile} >= 50 AND ${table.mirrorFilterPercentile} <= 99`,
+		),
+		check(
+			"poly_copy_trade_targets_max_bet_positive",
+			sql`${table.mirrorMaxUsdcPerTrade} > 0`,
+		),
+		check(
+			"poly_copy_trade_targets_sizing_policy_kind_check",
+			sql`${table.sizingPolicyKind} IN ('auto','min_bet','target_percentile_scaled','position_gap','mirror_fill_exact')`,
+		),
+		check(
+			"poly_copy_trade_targets_range_max_positive",
+			sql`${table.targetRangeMaxUsdc} IS NULL OR ${table.targetRangeMaxUsdc} > 0`,
+		),
+		check(
+			"poly_copy_trade_targets_alloc_per_condition_positive",
+			sql`${table.mirrorMaxAllocPerConditionUsdc} IS NULL OR ${table.mirrorMaxAllocPerConditionUsdc} > 0`,
+		),
+		check(
+			"poly_copy_trade_targets_capital_budget_positive",
+			sql`${table.mirrorCapitalBudgetUsdc} IS NULL OR ${table.mirrorCapitalBudgetUsdc} > 0`,
+		),
+		check(
+			"poly_copy_trade_targets_min_entry_price_range",
+			sql`${table.minEntryPrice} IS NULL OR (${table.minEntryPrice} > 0 AND ${table.minEntryPrice} < 1)`,
+		),
+		// One active row per (tenant, wallet). Soft-deleted rows allowed to coexist
+		// so a previously-disabled wallet can be re-added without violating uniqueness.
+		uniqueIndex("poly_copy_trade_targets_billing_wallet_active_idx")
+			.on(table.billingAccountId, table.targetWallet)
+			.where(sql`${table.disabledAt} IS NULL`),
+		index("poly_copy_trade_targets_billing_account_idx").on(
+			table.billingAccountId,
+		),
+	],
 );
 
 /**
@@ -169,49 +169,49 @@ export const polyCopyTradeTargets = pgTable(
  * @public
  */
 export const polyCopySetupAudit = pgTable(
-  "poly_copy_setup_audit",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    billingAccountId: text("billing_account_id").notNull(),
-    /** The acting principal (the agent). */
-    principalUserId: text("principal_user_id").notNull(),
-    /** The `poly.account:write` grant that authorized the write. */
-    grantId: uuid("grant_id").notNull(),
-    /** `poly_copy_trade_targets.id` of the row written. */
-    targetId: uuid("target_id").notNull(),
-    targetWallet: text("target_wallet").notNull(),
-    action: text("action").notNull(),
-    outcome: text("outcome").notNull(),
-    before: jsonb("before"),
-    after: jsonb("after").notNull(),
-    configHash: text("config_hash").notNull(),
-    paramsHash: text("params_hash").notNull(),
-    idempotencyKey: text("idempotency_key"),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-  },
-  (table) => [
-    check(
-      "poly_copy_setup_audit_action_check",
-      sql`${table.action} IN ('set','disable')`
-    ),
-    check(
-      "poly_copy_setup_audit_outcome_check",
-      sql`${table.outcome} IN ('created','updated','disabled')`
-    ),
-    check(
-      "poly_copy_setup_audit_change_has_before",
-      sql`${table.outcome} = 'created' OR ${table.before} IS NOT NULL`
-    ),
-    uniqueIndex("poly_copy_setup_audit_idempotency_idx")
-      .on(table.billingAccountId, table.principalUserId, table.idempotencyKey)
-      .where(sql`${table.idempotencyKey} IS NOT NULL`),
-    index("poly_copy_setup_audit_account_created_idx").on(
-      table.billingAccountId,
-      table.createdAt
-    ),
-  ]
+	"poly_copy_setup_audit",
+	{
+		id: uuid("id").defaultRandom().primaryKey(),
+		billingAccountId: text("billing_account_id").notNull(),
+		/** The acting principal (the agent). */
+		principalUserId: text("principal_user_id").notNull(),
+		/** The `poly.account:write` grant that authorized the write. */
+		grantId: uuid("grant_id").notNull(),
+		/** `poly_copy_trade_targets.id` of the row written. */
+		targetId: uuid("target_id").notNull(),
+		targetWallet: text("target_wallet").notNull(),
+		action: text("action").notNull(),
+		outcome: text("outcome").notNull(),
+		before: jsonb("before"),
+		after: jsonb("after").notNull(),
+		configHash: text("config_hash").notNull(),
+		paramsHash: text("params_hash").notNull(),
+		idempotencyKey: text("idempotency_key"),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(table) => [
+		check(
+			"poly_copy_setup_audit_action_check",
+			sql`${table.action} IN ('set','disable')`,
+		),
+		check(
+			"poly_copy_setup_audit_outcome_check",
+			sql`${table.outcome} IN ('created','updated','disabled')`,
+		),
+		check(
+			"poly_copy_setup_audit_change_has_before",
+			sql`${table.outcome} = 'created' OR ${table.before} IS NOT NULL`,
+		),
+		uniqueIndex("poly_copy_setup_audit_idempotency_idx")
+			.on(table.billingAccountId, table.principalUserId, table.idempotencyKey)
+			.where(sql`${table.idempotencyKey} IS NOT NULL`),
+		index("poly_copy_setup_audit_account_created_idx").on(
+			table.billingAccountId,
+			table.createdAt,
+		),
+	],
 );
 
 /**
@@ -225,30 +225,30 @@ export const polyCopySetupAudit = pgTable(
  * job `position-gap-lineage-retention` owns the delete (task.1791071028).
  */
 export const polyAlgorithmInputSnapshots = pgTable(
-  "poly_algorithm_input_snapshots",
-  {
-    billingAccountId: text("billing_account_id").notNull(),
-    inputSnapshotId: text("input_snapshot_id").notNull(),
-    createdByUserId: text("created_by_user_id").notNull(),
-    algorithmId: text("algorithm_id").notNull(),
-    inputContractVersion: text("input_contract_version").notNull(),
-    canonicalInput: jsonb("canonical_input").notNull(),
-    quality: jsonb("quality").$type<Record<string, unknown>>().notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-  },
-  (table) => [
-    primaryKey({ columns: [table.billingAccountId, table.inputSnapshotId] }),
-    index("poly_algorithm_input_snapshots_created_idx").on(
-      table.billingAccountId,
-      table.createdAt.desc()
-    ),
-    check(
-      "poly_algorithm_input_snapshots_id_valid",
-      sql`${table.inputSnapshotId} ~ '^sha256:[a-f0-9]{64}$'`
-    ),
-  ]
+	"poly_algorithm_input_snapshots",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		inputSnapshotId: text("input_snapshot_id").notNull(),
+		createdByUserId: text("created_by_user_id").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		inputContractVersion: text("input_contract_version").notNull(),
+		canonicalInput: jsonb("canonical_input").notNull(),
+		quality: jsonb("quality").$type<Record<string, unknown>>().notNull(),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.billingAccountId, table.inputSnapshotId] }),
+		index("poly_algorithm_input_snapshots_created_idx").on(
+			table.billingAccountId,
+			table.createdAt.desc(),
+		),
+		check(
+			"poly_algorithm_input_snapshots_id_valid",
+			sql`${table.inputSnapshotId} ~ '^sha256:[a-f0-9]{64}$'`,
+		),
+	],
 );
 
 /**
@@ -261,177 +261,181 @@ export const polyAlgorithmInputSnapshots = pgTable(
  * per IDEMPOTENT_BY_CLIENT_ID — see `clientOrderIdFor` in `@cogni/poly-market-provider`.
  */
 export const polyCopyTradeFills = pgTable(
-  "poly_copy_trade_fills",
-  {
-    /** Tenant data column. */
-    billingAccountId: text("billing_account_id").notNull(),
-    /** RLS key column. */
-    createdByUserId: text("created_by_user_id").notNull(),
-    /** P1: synthetic UUID per env target wallet. P2+: target row id. */
-    targetId: uuid("target_id").notNull(),
-    /** Composite `"<source>:<native_id>"` per FILL_ID_SHAPE_DECIDED. */
-    fillId: text("fill_id").notNull(),
-    /**
-     * Polymarket conditionId of the market this fill belongs to. Promoted from
-     * `attributes->>'market_id'` to a real column in task.5001 so the partial
-     * unique index `(billing_account_id, target_id, market_id) WHERE status IN
-     * (pending,open,partial)` can enforce DEDUPE_AT_DB — exactly one resting
-     * mirror order per (tenant, target, market). Backfilled from the existing
-     * `attributes` JSONB at migration time.
-     */
-    marketId: text("market_id").notNull(),
-    /** ISO timestamp the fill was observed (match-time for WS, settlement-time for DA). */
-    observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
-    /** Deterministic from `(billing_account_id, target_id, fill_id)` — see IDEMPOTENT_BY_CLIENT_ID. */
-    clientOrderId: text("client_order_id").notNull(),
-    /** Platform-assigned order id. Non-null iff the mirror order was placed. */
-    orderId: text("order_id"),
-    /** Canonical OrderStatus: pending | open | filled | partial | canceled | error. */
-    status: text("status").notNull(),
-    /**
-     * Position lifecycle for rows that have or had wallet exposure. NULL means
-     * the order row has not produced position exposure yet.
-     */
-    positionLifecycle: text("position_lifecycle"),
-    /** Provenance + mirror amount + raw normalized fill for debugging. */
-    attributes: jsonb("attributes").$type<Record<string, unknown>>(),
-    /**
-     * Timestamp of the last reconciler tick that received a typed CLOB response
-     * (found OR not_found) for this row. NULL until the reconciler first checks
-     * this order. Written by `markSynced` — never by the placement path.
-     */
-    syncedAt: timestamp("synced_at", { withTimezone: true }),
-    /**
-     * Execution mode of the order that produced this fill. Stamped at write
-     * time by `order-ledger.ts::insertPending` from the row's own billing
-     * account — its `poly_wallet_connections.kind`. Answers exactly one
-     * question correctly: "where did this order execute?" Paper rows
-     * participate in cap accounting (CAP_COUNTS_REALIZED_ON_CANCEL)
-     * identically to live rows; the paper sidecar populates
-     * `filled_size_usdc` correctly.
-     * See MODE_STAMPED_FROM_ACCOUNT (order-ledger.ts) + pair invariant
-     * VENUE_RESOLVED_FROM_ACCOUNT (poly-trade-executor.ts).
-     */
-    mode: text("mode").notNull().default("live"),
-    /** Immutable algorithm identity promoted from runtime metadata. NULL only on legacy rows. */
-    algorithmId: text("algorithm_id"),
-    algorithmVersionId: text("algorithm_version_id"),
-    configHash: text("config_hash"),
-    inputSnapshotId: text("input_snapshot_id"),
-    assignmentId: text("assignment_id"),
-    correlationId: text("correlation_id"),
-    /**
-     * Realized fill VWAP (USDC / shares). Populated on post-place UPDATE
-     * once a fill is observed; NULL for pre-fill rows. Same precision as
-     * `poly_trader_fills.price`. Post-fix paper rows are discriminated by
-     * `price IS NOT NULL` — see bug.5018 discontinuity note (forward-only,
-     * no backfill of legacy paper rows that pre-date the realized-fill wire).
-     */
-    price: numeric("price", { precision: 18, scale: 8 }),
-    /**
-     * Realized shares filled (cumulative across matched levels). Same
-     * precision as `poly_trader_fills.shares`. NULL until fill observed.
-     */
-    shares: numeric("shares", { precision: 20, scale: 8 }),
-    /**
-     * Realized fees in USDC at fill time. Often 0 on prod Polymarket; the
-     * paper-trader sidecar populates this from its fee model. NULL until
-     * fill observed.
-     */
-    feesUsdc: numeric("fees_usdc", { precision: 20, scale: 8 }),
-    /**
-     * Leakproof-searchable MD5 digest of the normalized condition_id, maintained
-     * by `poly_copy_trade_fills_pnl_digest_trg` and backfilled by `service_poly`
-     * (task.1791071044). Nullable metadata-only addition (no table rewrite).
-     */
-    pnlConditionDigest: text("pnl_condition_digest"),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-  },
-  (table) => [
-    primaryKey({
-      columns: [table.billingAccountId, table.targetId, table.fillId],
-    }),
-    // Dashboard card query: `SELECT ... ORDER BY observed_at DESC LIMIT 50`.
-    index("poly_copy_trade_fills_observed_at_idx").on(table.observedAt),
-    // task.1791071044 — APP/FORCE-RLS-compatible completeness probe over maintained digest.
-    index("poly_copy_trade_fills_pnl_completeness_idx")
-      .on(
-        table.billingAccountId,
-        table.algorithmId,
-        table.pnlConditionDigest,
-        table.observedAt
-      )
-      .where(sql`${table.shares} > 0 OR ${table.status} IN ('filled', 'partial')`),
-    // task.1791071044 — O(1) empty-check partial index for unbackfilled NULL digests.
-    index("poly_copy_trade_fills_pnl_digest_null_idx")
-      .on(table.billingAccountId, table.targetId, table.fillId)
-      .where(sql`${table.pnlConditionDigest} IS NULL`),
-    // `client_order_id` is unique-by-construction across all rows (deterministic
-    // from the PK pair); index lets the executor detect repeat submits.
-    index("poly_copy_trade_fills_client_order_id_idx").on(table.clientOrderId),
-    // Supports fast "oldest unsynced" queries for the sync-health endpoint.
-    index("idx_poly_copy_trade_fills_synced_at").on(table.syncedAt),
-    // bug.5052: tenant-scoped latest realized identity; preserve full terminal history.
-    index("poly_copy_trade_fills_hydration_identity_idx")
-      .on(
-        table.billingAccountId,
-        table.targetId,
-        sql`lower(COALESCE(NULLIF(${table.attributes}->>'condition_id', ''), NULLIF(regexp_replace(${table.marketId}, '^prediction-market:polymarket:', ''), '')))`,
-        sql`NULLIF(${table.attributes}->>'token_id', '')`,
-        table.observedAt.desc(),
-        table.updatedAt.desc(),
-        table.clientOrderId.desc(),
-      )
-      .where(sql`${table.orderId} IS NOT NULL AND ${table.mode} = 'live'
+	"poly_copy_trade_fills",
+	{
+		/** Tenant data column. */
+		billingAccountId: text("billing_account_id").notNull(),
+		/** RLS key column. */
+		createdByUserId: text("created_by_user_id").notNull(),
+		/** P1: synthetic UUID per env target wallet. P2+: target row id. */
+		targetId: uuid("target_id").notNull(),
+		/** Composite `"<source>:<native_id>"` per FILL_ID_SHAPE_DECIDED. */
+		fillId: text("fill_id").notNull(),
+		/**
+		 * Polymarket conditionId of the market this fill belongs to. Promoted from
+		 * `attributes->>'market_id'` to a real column in task.5001 so the partial
+		 * unique index `(billing_account_id, target_id, market_id) WHERE status IN
+		 * (pending,open,partial)` can enforce DEDUPE_AT_DB — exactly one resting
+		 * mirror order per (tenant, target, market). Backfilled from the existing
+		 * `attributes` JSONB at migration time.
+		 */
+		marketId: text("market_id").notNull(),
+		/** ISO timestamp the fill was observed (match-time for WS, settlement-time for DA). */
+		observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+		/** Deterministic from `(billing_account_id, target_id, fill_id)` — see IDEMPOTENT_BY_CLIENT_ID. */
+		clientOrderId: text("client_order_id").notNull(),
+		/** Platform-assigned order id. Non-null iff the mirror order was placed. */
+		orderId: text("order_id"),
+		/** Canonical OrderStatus: pending | open | filled | partial | canceled | error. */
+		status: text("status").notNull(),
+		/**
+		 * Position lifecycle for rows that have or had wallet exposure. NULL means
+		 * the order row has not produced position exposure yet.
+		 */
+		positionLifecycle: text("position_lifecycle"),
+		/** Provenance + mirror amount + raw normalized fill for debugging. */
+		attributes: jsonb("attributes").$type<Record<string, unknown>>(),
+		/**
+		 * Timestamp of the last reconciler tick that received a typed CLOB response
+		 * (found OR not_found) for this row. NULL until the reconciler first checks
+		 * this order. Written by `markSynced` — never by the placement path.
+		 */
+		syncedAt: timestamp("synced_at", { withTimezone: true }),
+		/**
+		 * Execution mode of the order that produced this fill. Stamped at write
+		 * time by `order-ledger.ts::insertPending` from the row's own billing
+		 * account — its `poly_wallet_connections.kind`. Answers exactly one
+		 * question correctly: "where did this order execute?" Paper rows
+		 * participate in cap accounting (CAP_COUNTS_REALIZED_ON_CANCEL)
+		 * identically to live rows; the paper sidecar populates
+		 * `filled_size_usdc` correctly.
+		 * See MODE_STAMPED_FROM_ACCOUNT (order-ledger.ts) + pair invariant
+		 * VENUE_RESOLVED_FROM_ACCOUNT (poly-trade-executor.ts).
+		 */
+		mode: text("mode").notNull().default("live"),
+		/** Immutable algorithm identity promoted from runtime metadata. NULL only on legacy rows. */
+		algorithmId: text("algorithm_id"),
+		algorithmVersionId: text("algorithm_version_id"),
+		configHash: text("config_hash"),
+		inputSnapshotId: text("input_snapshot_id"),
+		assignmentId: text("assignment_id"),
+		correlationId: text("correlation_id"),
+		/**
+		 * Realized fill VWAP (USDC / shares). Populated on post-place UPDATE
+		 * once a fill is observed; NULL for pre-fill rows. Same precision as
+		 * `poly_trader_fills.price`. Post-fix paper rows are discriminated by
+		 * `price IS NOT NULL` — see bug.5018 discontinuity note (forward-only,
+		 * no backfill of legacy paper rows that pre-date the realized-fill wire).
+		 */
+		price: numeric("price", { precision: 18, scale: 8 }),
+		/**
+		 * Realized shares filled (cumulative across matched levels). Same
+		 * precision as `poly_trader_fills.shares`. NULL until fill observed.
+		 */
+		shares: numeric("shares", { precision: 20, scale: 8 }),
+		/**
+		 * Realized fees in USDC at fill time. Often 0 on prod Polymarket; the
+		 * paper-trader sidecar populates this from its fee model. NULL until
+		 * fill observed.
+		 */
+		feesUsdc: numeric("fees_usdc", { precision: 20, scale: 8 }),
+		/**
+		 * Leakproof-searchable MD5 digest of the normalized condition_id, maintained
+		 * by `poly_copy_trade_fills_pnl_digest_trg` and backfilled by `service_poly`
+		 * (task.1791071044). Nullable metadata-only addition (no table rewrite).
+		 */
+		pnlConditionDigest: text("pnl_condition_digest"),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		updatedAt: timestamp("updated_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(table) => [
+		primaryKey({
+			columns: [table.billingAccountId, table.targetId, table.fillId],
+		}),
+		// Dashboard card query: `SELECT ... ORDER BY observed_at DESC LIMIT 50`.
+		index("poly_copy_trade_fills_observed_at_idx").on(table.observedAt),
+		// task.1791071044 — APP/FORCE-RLS-compatible completeness probe over maintained digest.
+		index("poly_copy_trade_fills_pnl_completeness_idx")
+			.on(
+				table.billingAccountId,
+				table.algorithmId,
+				table.pnlConditionDigest,
+				table.observedAt,
+			)
+			.where(
+				sql`${table.shares} > 0 OR ${table.status} IN ('filled', 'partial')`,
+			),
+		// task.1791071044 — O(1) empty-check partial index for unbackfilled NULL digests.
+		index("poly_copy_trade_fills_pnl_digest_null_idx")
+			.on(table.billingAccountId, table.targetId, table.fillId)
+			.where(sql`${table.pnlConditionDigest} IS NULL`),
+		// `client_order_id` is unique-by-construction across all rows (deterministic
+		// from the PK pair); index lets the executor detect repeat submits.
+		index("poly_copy_trade_fills_client_order_id_idx").on(table.clientOrderId),
+		// Supports fast "oldest unsynced" queries for the sync-health endpoint.
+		index("idx_poly_copy_trade_fills_synced_at").on(table.syncedAt),
+		// bug.5052: tenant-scoped latest realized identity; preserve full terminal history.
+		index("poly_copy_trade_fills_hydration_identity_idx")
+			.on(
+				table.billingAccountId,
+				table.targetId,
+				sql`lower(COALESCE(NULLIF(${table.attributes}->>'condition_id', ''), NULLIF(regexp_replace(${table.marketId}, '^prediction-market:polymarket:', ''), '')))`,
+				sql`NULLIF(${table.attributes}->>'token_id', '')`,
+				table.observedAt.desc(),
+				table.updatedAt.desc(),
+				table.clientOrderId.desc(),
+			)
+			.where(sql`${table.orderId} IS NOT NULL AND ${table.mode} = 'live'
         AND (COALESCE(${table.attributes}->>'position_gap_version', '') <> '3'
           OR ${table.attributes}->>'realized_fill_source' IN ('clob_associated_trades', 'data_api_activity_position'))
         AND (COALESCE(${table.shares}, 0) > 0 OR ${table.status} = 'filled'
           OR (COALESCE(${table.attributes}->>'filled_size_usdc', '') ~ '^[0-9]+(\\.[0-9]+)?$'
             AND (${table.attributes}->>'filled_size_usdc')::numeric > 0))`),
-    // task.1791071028: lineage retention probe — "does any fill reference this
-    // input snapshot". Built CONCURRENTLY by the 0101 sidecar manifest.
-    index("poly_copy_trade_fills_input_snapshot_idx")
-      .on(table.billingAccountId, table.inputSnapshotId)
-      .where(sql`${table.inputSnapshotId} IS NOT NULL`),
-    // Tenant-scoped queries.
-    index("poly_copy_trade_fills_billing_account_idx").on(
-      table.billingAccountId
-    ),
-    // Tenant recent-orders reads (`listRecent` / `listTenantPositions`):
-    // `WHERE billing_account_id = ? ORDER BY observed_at DESC LIMIT n`.
-    index("poly_copy_trade_fills_billing_observed_idx").on(
-      table.billingAccountId,
-      table.observedAt.desc()
-    ),
-    index("poly_copy_trade_fills_correlation_idx").on(
-      table.billingAccountId,
-      table.correlationId
-    ),
-    // Reconciler cross-tenant scan (`listOpenOrPending`, every 60s):
-    // `WHERE status IN ('pending','open') AND created_at < … ORDER BY created_at`.
-    index("poly_copy_trade_fills_status_created_idx").on(
-      table.status,
-      table.createdAt
-    ),
-    // Executor-bug canary — Polymarket order ids are unique by construction, so
-    // two fills ever carrying the same `order_id` indicates the mirror path
-    // double-submitted. Partial index skips the (common) null rows.
-    uniqueIndex("poly_copy_trade_fills_order_id_unique")
-      .on(table.orderId)
-      .where(sql`${table.orderId} IS NOT NULL`),
-    // DEDUPE_AT_DB (task.5001/task.5006) — exactly one active resting mirror
-    // order per (tenant, target, market, exact token). A row whose `position_lifecycle` is
-    // past the active order phases or whose legacy `attributes.closed_at` is
-    // present is position history, not an active resting slot. The mirror pipeline's
-    // application-level `hasOpenForMarket` gate is fast-path optimization;
-    // this partial unique index is the correctness backstop. Insert path
-    // catches PG 23505 and converts to skip/already_resting.
-    check("poly_copy_trade_fills_active_token_identity", sql`
+		// task.1791071028: lineage retention probe — "does any fill reference this
+		// input snapshot". Built CONCURRENTLY by the 0101 sidecar manifest.
+		index("poly_copy_trade_fills_input_snapshot_idx")
+			.on(table.billingAccountId, table.inputSnapshotId)
+			.where(sql`${table.inputSnapshotId} IS NOT NULL`),
+		// Tenant-scoped queries.
+		index("poly_copy_trade_fills_billing_account_idx").on(
+			table.billingAccountId,
+		),
+		// Tenant recent-orders reads (`listRecent` / `listTenantPositions`):
+		// `WHERE billing_account_id = ? ORDER BY observed_at DESC LIMIT n`.
+		index("poly_copy_trade_fills_billing_observed_idx").on(
+			table.billingAccountId,
+			table.observedAt.desc(),
+		),
+		index("poly_copy_trade_fills_correlation_idx").on(
+			table.billingAccountId,
+			table.correlationId,
+		),
+		// Reconciler cross-tenant scan (`listOpenOrPending`, every 60s):
+		// `WHERE status IN ('pending','open') AND created_at < … ORDER BY created_at`.
+		index("poly_copy_trade_fills_status_created_idx").on(
+			table.status,
+			table.createdAt,
+		),
+		// Executor-bug canary — Polymarket order ids are unique by construction, so
+		// two fills ever carrying the same `order_id` indicates the mirror path
+		// double-submitted. Partial index skips the (common) null rows.
+		uniqueIndex("poly_copy_trade_fills_order_id_unique")
+			.on(table.orderId)
+			.where(sql`${table.orderId} IS NOT NULL`),
+		// DEDUPE_AT_DB (task.5001/task.5006) — exactly one active resting mirror
+		// order per (tenant, target, market, exact token). A row whose `position_lifecycle` is
+		// past the active order phases or whose legacy `attributes.closed_at` is
+		// present is position history, not an active resting slot. The mirror pipeline's
+		// application-level `hasOpenForMarket` gate is fast-path optimization;
+		// this partial unique index is the correctness backstop. Insert path
+		// catches PG 23505 and converts to skip/already_resting.
+		check(
+			"poly_copy_trade_fills_active_token_identity",
+			sql`
       NOT (${table.status} IN ('pending','open','partial')
         AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved','open','closing'))
         AND ${table.attributes}->>'closed_at' IS NULL
@@ -454,84 +458,110 @@ export const polyCopyTradeFills = pgTable(
         AND ${table.attributes}->'release_qualification'->'helper'->>'buildSha' ~ '^[a-f0-9]{40}$'
         AND length(${table.attributes}->'release_qualification'->'helper'->>'bootId') > 0
         AND ${table.attributes}->'release_qualification'->>'reservedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T', false)
-    `),
-    uniqueIndex("poly_copy_trade_fills_one_open_per_market_token")
-      .on(table.billingAccountId, table.targetId, table.marketId, sql`COALESCE(${table.attributes}->>'token_id', '')`)
-      .where(
-        sql`${table.status} IN ('pending','open','partial')
+    `,
+		),
+		uniqueIndex("poly_copy_trade_fills_one_open_per_market_token")
+			.on(
+				table.billingAccountId,
+				table.targetId,
+				table.marketId,
+				sql`COALESCE(${table.attributes}->>'token_id', '')`,
+			)
+			.where(
+				sql`${table.status} IN ('pending','open','partial')
           AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved','open','closing'))
           AND ${table.attributes}->>'closed_at' IS NULL
-          AND COALESCE(${table.attributes}->>'position_gap_version', '') <> '3'`
-      ),
-    // task.1791071054 — version 0 quotes one level, so the market-token index
-    // above already keeps one open quote per (tenant, market target, token).
-    // A multi-level version adds a per-(token, quote_level) index and excludes
-    // poly.market-maker.two-sided from that index in the same migration.
-    index("poly_copy_trade_fills_position_lifecycle_idx").on(
-      table.billingAccountId,
-      table.positionLifecycle
-    ),
-    // bug.5098: the market-outcome writer scans only OPEN-lifecycle fills across
-    // tenants (held selection and the bounded lifecycle UPDATE). This partial
-    // index holds exactly those rows, so the scan cost follows the open
-    // population, not the ledger history. The predicate must stay textually
-    // identical to OPEN_FILL in market-outcome-service.ts for the planner to use it.
-    index("poly_copy_trade_fills_open_lifecycle_idx")
-      .on(table.billingAccountId, table.targetId, table.fillId)
-      .where(
-        sql`((${table.positionLifecycle} IS NULL AND (${table.status} IN ('filled', 'partial')
+          AND COALESCE(${table.attributes}->>'position_gap_version', '') <> '3'`,
+			),
+		// task.1791071054 — version 0 quotes one level, so the market-token index
+		// above already keeps one open quote per (tenant, market target, token).
+		// A multi-level version adds a per-(token, quote_level) index and excludes
+		// poly.market-maker.two-sided from that index in the same migration.
+		index("poly_copy_trade_fills_position_lifecycle_idx").on(
+			table.billingAccountId,
+			table.positionLifecycle,
+		),
+		// bug.5098: the market-outcome writer scans only OPEN-lifecycle fills across
+		// tenants (held selection and the bounded lifecycle UPDATE). This partial
+		// index holds exactly those rows, so the scan cost follows the open
+		// population, not the ledger history. The predicate must stay textually
+		// identical to OPEN_FILL in market-outcome-service.ts for the planner to use it.
+		index("poly_copy_trade_fills_open_lifecycle_idx")
+			.on(table.billingAccountId, table.targetId, table.fillId)
+			.where(
+				sql`((${table.positionLifecycle} IS NULL AND (${table.status} IN ('filled', 'partial')
             OR CASE
               WHEN ${table.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
                 THEN (${table.attributes}->>'filled_size_usdc')::numeric
               ELSE 0
             END > 0))
           OR ${table.positionLifecycle} IN ('unresolved', 'open', 'closing', 'resolving'))
-          AND ${table.attributes}->>'closed_at' IS NULL`
-      ),
-    // bug.5018 — PnL/VWAP aggregation key. Mode is included so paper vs
-    // live rows don't interleave on the scan.
-    index("poly_copy_trade_fills_pnl_idx").on(
-      table.billingAccountId,
-      table.targetId,
-      table.marketId,
-      table.mode,
-      table.status
-    ),
-    // story.5003 — bounded evidence tape: account + market + mode seek,
-    // followed by deterministic newest-first keyset pagination.
-    index("poly_copy_trade_fills_investigation_idx").on(
-      table.billingAccountId,
-      table.marketId,
-      table.mode,
-      table.observedAt.desc(),
-      table.targetId.desc(),
-      table.fillId.desc()
-    ),
-    index("poly_copy_trade_fills_account_open_orders_idx")
-      .on(table.billingAccountId)
-      .where(
-        sql`${table.status} IN ('pending', 'open', 'partial') AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved', 'open', 'closing'))`
-      ),
-    // fill_id format is owned by per-source helpers in @cogni/poly-market-provider.
-    // Dedupe is enforced by the partial unique index on (target_id, fill_id).
-    check(
-      "poly_copy_trade_fills_status_check",
-      sql`${table.status} IN ('pending','open','filled','partial','canceled','error')`
-    ),
-    check(
-      "poly_copy_trade_fills_position_lifecycle_check",
-      sql`${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN (
+          AND ${table.attributes}->>'closed_at' IS NULL`,
+			),
+		// bug.5018 — PnL/VWAP aggregation key. Mode is included so paper vs
+		// live rows don't interleave on the scan.
+		index("poly_copy_trade_fills_pnl_idx").on(
+			table.billingAccountId,
+			table.targetId,
+			table.marketId,
+			table.mode,
+			table.status,
+		),
+		// story.5003 — bounded evidence tape: account + market + mode seek,
+		// followed by deterministic newest-first keyset pagination.
+		index("poly_copy_trade_fills_investigation_idx").on(
+			table.billingAccountId,
+			table.marketId,
+			table.mode,
+			table.observedAt.desc(),
+			table.targetId.desc(),
+			table.fillId.desc(),
+		),
+		index("poly_copy_trade_fills_account_open_orders_idx")
+			.on(table.billingAccountId)
+			.where(
+				sql`${table.status} IN ('pending', 'open', 'partial') AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved', 'open', 'closing'))`,
+			),
+		// bug.5162 — partial index for live fills missing fee provenance; empty in steady state.
+		// Built CONCURRENTLY via 0125_hydration-indexes.json; keep textually identical in
+		// packages/db-schema/src/copy-trade.ts and missingLiveFillFeeProvenance in
+		// app/src/shared/db/order-ledger-predicates.ts.
+		index("poly_copy_trade_fills_fee_provenance_missing_idx")
+			.on(
+				table.billingAccountId,
+				table.observedAt.desc().nullsFirst(),
+				table.clientOrderId.desc().nullsFirst(),
+			)
+			.where(
+				sql`${table.mode} = 'live'
+          AND ${table.orderId} IS NOT NULL
+          AND ${table.shares} > 0
+          AND COALESCE(${table.feesUsdc}, 0) <= 0
+          AND COALESCE(${table.attributes}->>'post_only', '') <> 'true'
+          AND COALESCE(${table.attributes}->>'fee_provenance_exhausted', '') <> 'true'
+          AND (COALESCE(${table.attributes}->>'fee_provenance_source', '') <> 'clob_associated_trades'
+            OR COALESCE(${table.attributes}->>'venue_fill_role', '') NOT IN ('maker', 'taker', 'mixed'))`,
+			),
+		// fill_id format is owned by per-source helpers in @cogni/poly-market-provider.
+		// Dedupe is enforced by the partial unique index on (target_id, fill_id).
+		check(
+			"poly_copy_trade_fills_status_check",
+			sql`${table.status} IN ('pending','open','filled','partial','canceled','error')`,
+		),
+		check(
+			"poly_copy_trade_fills_position_lifecycle_check",
+			sql`${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN (
         'unresolved', 'open', 'closing', 'closed', 'resolving',
         'winner', 'redeem_pending', 'redeemed', 'loser', 'dust', 'abandoned'
-      )`
-    ),
-    check(
-      "poly_copy_trade_fills_mode_check",
-      sql`${table.mode} IN ('live','paper')`
-    ),
-    check(
-      "poly_copy_trade_fills_algorithm_lineage_complete",
-      sql`(
+      )`,
+		),
+		check(
+			"poly_copy_trade_fills_mode_check",
+			sql`${table.mode} IN ('live','paper')`,
+		),
+		check(
+			"poly_copy_trade_fills_algorithm_lineage_complete",
+			sql`(
         ${table.algorithmId} IS NULL AND ${table.algorithmVersionId} IS NULL AND
         ${table.configHash} IS NULL AND ${table.inputSnapshotId} IS NULL AND
         ${table.assignmentId} IS NULL AND ${table.correlationId} IS NULL
@@ -539,11 +569,11 @@ export const polyCopyTradeFills = pgTable(
         ${table.algorithmId} IS NOT NULL AND ${table.algorithmVersionId} IS NOT NULL AND
         ${table.configHash} IS NOT NULL AND ${table.inputSnapshotId} IS NOT NULL AND
         ${table.assignmentId} IS NOT NULL AND ${table.correlationId} IS NOT NULL
-      )`
-    ),
-    check(
-      "poly_copy_trade_fills_algorithm_lineage_valid",
-      sql`${table.algorithmId} IS NULL OR (
+      )`,
+		),
+		check(
+			"poly_copy_trade_fills_algorithm_lineage_valid",
+			sql`${table.algorithmId} IS NULL OR (
         ${table.algorithmId} IN (
           'poly.copy-mirror.min-bet',
           'poly.copy-mirror.target-percentile',
@@ -556,9 +586,9 @@ export const polyCopyTradeFills = pgTable(
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.inputSnapshotId} ~ '^sha256:[a-f0-9]{64}$'
-      )`
-    ),
-  ]
+      )`,
+		),
+	],
 );
 
 /**
@@ -566,114 +596,114 @@ export const polyCopyTradeFills = pgTable(
  * Tenant-scoped. Rows are never updated or deleted from application code.
  */
 export const polyCopyTradeDecisions = pgTable(
-  "poly_copy_trade_decisions",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    /** Tenant data column. */
-    billingAccountId: text("billing_account_id").notNull(),
-    /** RLS key column. */
-    createdByUserId: text("created_by_user_id").notNull(),
-    targetId: uuid("target_id").notNull(),
-    fillId: text("fill_id").notNull(),
-    /** 'placed' | 'skipped' | 'error' — mirrors the `decide()` return branch. */
-    outcome: text("outcome").notNull(),
-    /** Null for `placed`; holds the skip-reason or error class otherwise. */
-    reason: text("reason"),
-    /** Full MirrorIntent snapshot (or the OrderIntent if one was built). */
-    intent: jsonb("intent").$type<Record<string, unknown>>().notNull(),
-    /** Non-null iff an order was placed; carries OrderReceipt shape. */
-    receipt: jsonb("receipt").$type<Record<string, unknown>>(),
-    decidedAt: timestamp("decided_at", { withTimezone: true }).notNull(),
-    /**
-     * Execution mode of the decision. Stamped at write time by
-     * `order-ledger.ts::recordDecision` from the deciding account's
-     * `poly_wallet_connections.kind`.
-     * MODE_STAMPED_FROM_ACCOUNT — replaces the legacy advisory chain
-     * `targets.mode → intent.attributes.mode → JSONB blob` which never
-     * reached this column. Defaulted to `'live'` for legacy pre-cutover
-     * rows; task.5003 ships NO retroactive backfill because the only
-     * candidate join key (`intent->>'mode' = 'paper'`) cannot distinguish
-     * "actually executed on paper sidecar" from "PROD-era target manually
-     * flipped to paper while the executor still routed live" — mislabeling
-     * real-money trades as paper is worse than the analytics gap.
-     */
-    mode: text("mode").notNull().default("live"),
-    /** Immutable algorithm identity promoted from runtime metadata. NULL only on legacy rows. */
-    algorithmId: text("algorithm_id"),
-    algorithmVersionId: text("algorithm_version_id"),
-    configHash: text("config_hash"),
-    inputSnapshotId: text("input_snapshot_id"),
-    assignmentId: text("assignment_id"),
-    correlationId: text("correlation_id"),
-  },
-  (table) => [
-    index("poly_copy_trade_decisions_decided_at_idx").on(table.decidedAt),
-    index("poly_copy_trade_decisions_target_fill_idx").on(
-      table.targetId,
-      table.fillId
-    ),
-    index("poly_copy_trade_decisions_billing_account_idx").on(
-      table.billingAccountId
-    ),
-    index("poly_copy_trade_decisions_correlation_idx").on(
-      table.billingAccountId,
-      table.correlationId
-    ),
-    index("poly_copy_trade_decisions_budget_observation_idx")
-      .on(table.billingAccountId, table.decidedAt.desc())
-      .where(
-        sql`${table.intent}->>'effective_mirror_capital_budget_usdc' IS NOT NULL`
-      ),
-    // story.5003 — decisions predate a first-class market_id column; this
-    // expression index keeps one-market evidence reads account-bounded.
-    index("poly_copy_trade_decisions_investigation_idx").on(
-      table.billingAccountId,
-      sql`(${table.intent}->>'market_id')`,
-      table.mode,
-      table.decidedAt.desc(),
-      table.id.desc()
-    ),
-    // task.1791071028: lineage retention probe — "does any placed or errored
-    // decision reference this input snapshot". Partial on the probe's exact
-    // predicate (outcome <> 'skipped'; the check constraint leaves placed and
-    // error), so the bulk of skipped decisions are not indexed.
-    index("poly_copy_trade_decisions_input_snapshot_idx")
-      .on(table.billingAccountId, table.inputSnapshotId)
-      .where(
-        sql`${table.inputSnapshotId} IS NOT NULL AND ${table.outcome} <> 'skipped'`
-      ),
-    // task.1791071033: the replay-sample key probe: "which target does this
-    // input snapshot belong to", for skipped decisions too (the partial index
-    // above excludes them). Built CONCURRENTLY by the sidecar manifest of its own migration.
-    index("poly_copy_trade_decisions_snapshot_target_idx")
-      .on(table.billingAccountId, table.inputSnapshotId)
-      .where(sql`${table.inputSnapshotId} IS NOT NULL`),
-    // bug.5075: mode-keyed recent-attempts keyset index, built CONCURRENTLY via 0119_hydration-indexes.json.
-    index("poly_copy_trade_decisions_account_mode_tape_idx").on(
-      table.billingAccountId,
-      table.mode,
-      table.decidedAt.desc().nullsFirst(),
-      table.id.desc().nullsFirst()
-    ),
-    index("poly_copy_trade_decisions_account_algorithm_tape_idx")
-      .on(
-        table.billingAccountId,
-        table.algorithmId,
-        table.decidedAt.desc().nullsFirst(),
-        table.id.desc().nullsFirst()
-      )
-      .where(sql`${table.algorithmId} IS NOT NULL`),
-    check(
-      "poly_copy_trade_decisions_outcome_check",
-      sql`${table.outcome} IN ('placed','skipped','error')`
-    ),
-    check(
-      "poly_copy_trade_decisions_mode_check",
-      sql`${table.mode} IN ('live','paper')`
-    ),
-    check(
-      "poly_copy_trade_decisions_algorithm_lineage_complete",
-      sql`(
+	"poly_copy_trade_decisions",
+	{
+		id: uuid("id").defaultRandom().primaryKey(),
+		/** Tenant data column. */
+		billingAccountId: text("billing_account_id").notNull(),
+		/** RLS key column. */
+		createdByUserId: text("created_by_user_id").notNull(),
+		targetId: uuid("target_id").notNull(),
+		fillId: text("fill_id").notNull(),
+		/** 'placed' | 'skipped' | 'error' — mirrors the `decide()` return branch. */
+		outcome: text("outcome").notNull(),
+		/** Null for `placed`; holds the skip-reason or error class otherwise. */
+		reason: text("reason"),
+		/** Full MirrorIntent snapshot (or the OrderIntent if one was built). */
+		intent: jsonb("intent").$type<Record<string, unknown>>().notNull(),
+		/** Non-null iff an order was placed; carries OrderReceipt shape. */
+		receipt: jsonb("receipt").$type<Record<string, unknown>>(),
+		decidedAt: timestamp("decided_at", { withTimezone: true }).notNull(),
+		/**
+		 * Execution mode of the decision. Stamped at write time by
+		 * `order-ledger.ts::recordDecision` from the deciding account's
+		 * `poly_wallet_connections.kind`.
+		 * MODE_STAMPED_FROM_ACCOUNT — replaces the legacy advisory chain
+		 * `targets.mode → intent.attributes.mode → JSONB blob` which never
+		 * reached this column. Defaulted to `'live'` for legacy pre-cutover
+		 * rows; task.5003 ships NO retroactive backfill because the only
+		 * candidate join key (`intent->>'mode' = 'paper'`) cannot distinguish
+		 * "actually executed on paper sidecar" from "PROD-era target manually
+		 * flipped to paper while the executor still routed live" — mislabeling
+		 * real-money trades as paper is worse than the analytics gap.
+		 */
+		mode: text("mode").notNull().default("live"),
+		/** Immutable algorithm identity promoted from runtime metadata. NULL only on legacy rows. */
+		algorithmId: text("algorithm_id"),
+		algorithmVersionId: text("algorithm_version_id"),
+		configHash: text("config_hash"),
+		inputSnapshotId: text("input_snapshot_id"),
+		assignmentId: text("assignment_id"),
+		correlationId: text("correlation_id"),
+	},
+	(table) => [
+		index("poly_copy_trade_decisions_decided_at_idx").on(table.decidedAt),
+		index("poly_copy_trade_decisions_target_fill_idx").on(
+			table.targetId,
+			table.fillId,
+		),
+		index("poly_copy_trade_decisions_billing_account_idx").on(
+			table.billingAccountId,
+		),
+		index("poly_copy_trade_decisions_correlation_idx").on(
+			table.billingAccountId,
+			table.correlationId,
+		),
+		index("poly_copy_trade_decisions_budget_observation_idx")
+			.on(table.billingAccountId, table.decidedAt.desc())
+			.where(
+				sql`${table.intent}->>'effective_mirror_capital_budget_usdc' IS NOT NULL`,
+			),
+		// story.5003 — decisions predate a first-class market_id column; this
+		// expression index keeps one-market evidence reads account-bounded.
+		index("poly_copy_trade_decisions_investigation_idx").on(
+			table.billingAccountId,
+			sql`(${table.intent}->>'market_id')`,
+			table.mode,
+			table.decidedAt.desc(),
+			table.id.desc(),
+		),
+		// task.1791071028: lineage retention probe — "does any placed or errored
+		// decision reference this input snapshot". Partial on the probe's exact
+		// predicate (outcome <> 'skipped'; the check constraint leaves placed and
+		// error), so the bulk of skipped decisions are not indexed.
+		index("poly_copy_trade_decisions_input_snapshot_idx")
+			.on(table.billingAccountId, table.inputSnapshotId)
+			.where(
+				sql`${table.inputSnapshotId} IS NOT NULL AND ${table.outcome} <> 'skipped'`,
+			),
+		// task.1791071033: the replay-sample key probe: "which target does this
+		// input snapshot belong to", for skipped decisions too (the partial index
+		// above excludes them). Built CONCURRENTLY by the sidecar manifest of its own migration.
+		index("poly_copy_trade_decisions_snapshot_target_idx")
+			.on(table.billingAccountId, table.inputSnapshotId)
+			.where(sql`${table.inputSnapshotId} IS NOT NULL`),
+		// bug.5075: mode-keyed recent-attempts keyset index, built CONCURRENTLY via 0119_hydration-indexes.json.
+		index("poly_copy_trade_decisions_account_mode_tape_idx").on(
+			table.billingAccountId,
+			table.mode,
+			table.decidedAt.desc().nullsFirst(),
+			table.id.desc().nullsFirst(),
+		),
+		index("poly_copy_trade_decisions_account_algorithm_tape_idx")
+			.on(
+				table.billingAccountId,
+				table.algorithmId,
+				table.decidedAt.desc().nullsFirst(),
+				table.id.desc().nullsFirst(),
+			)
+			.where(sql`${table.algorithmId} IS NOT NULL`),
+		check(
+			"poly_copy_trade_decisions_outcome_check",
+			sql`${table.outcome} IN ('placed','skipped','error')`,
+		),
+		check(
+			"poly_copy_trade_decisions_mode_check",
+			sql`${table.mode} IN ('live','paper')`,
+		),
+		check(
+			"poly_copy_trade_decisions_algorithm_lineage_complete",
+			sql`(
         ${table.algorithmId} IS NULL AND ${table.algorithmVersionId} IS NULL AND
         ${table.configHash} IS NULL AND ${table.inputSnapshotId} IS NULL AND
         ${table.assignmentId} IS NULL AND ${table.correlationId} IS NULL
@@ -681,11 +711,11 @@ export const polyCopyTradeDecisions = pgTable(
         ${table.algorithmId} IS NOT NULL AND ${table.algorithmVersionId} IS NOT NULL AND
         ${table.configHash} IS NOT NULL AND ${table.inputSnapshotId} IS NOT NULL AND
         ${table.assignmentId} IS NOT NULL AND ${table.correlationId} IS NOT NULL
-      )`
-    ),
-    check(
-      "poly_copy_trade_decisions_algorithm_lineage_valid",
-      sql`${table.algorithmId} IS NULL OR (
+      )`,
+		),
+		check(
+			"poly_copy_trade_decisions_algorithm_lineage_valid",
+			sql`${table.algorithmId} IS NULL OR (
         ${table.algorithmId} IN (
           'poly.copy-mirror.min-bet',
           'poly.copy-mirror.target-percentile',
@@ -698,9 +728,9 @@ export const polyCopyTradeDecisions = pgTable(
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.inputSnapshotId} ~ '^sha256:[a-f0-9]{64}$'
-      )`
-    ),
-  ]
+      )`,
+		),
+	],
 );
 
 /**
@@ -712,43 +742,43 @@ export const polyCopyTradeDecisions = pgTable(
  * @public
  */
 export const polyCopyTargetConditionBaseline = pgTable(
-  "poly_copy_target_condition_baseline",
-  {
-    billingAccountId: text("billing_account_id").notNull(),
-    targetId: uuid("target_id").notNull(),
-    conditionId: text("condition_id").notNull(),
-    baselineTargetPositionUsdc: numeric("baseline_target_position_usdc", {
-      precision: 12,
-      scale: 2,
-    }).notNull(),
-    capturedAt: timestamp("captured_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    capturedAtFillId: text("captured_at_fill_id").notNull(),
-  },
-  (table) => [
-    primaryKey({
-      columns: [table.billingAccountId, table.targetId, table.conditionId],
-    }),
-    check(
-      "poly_copy_target_condition_baseline_usdc_non_negative",
-      sql`${table.baselineTargetPositionUsdc} >= 0`
-    ),
-  ]
+	"poly_copy_target_condition_baseline",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		targetId: uuid("target_id").notNull(),
+		conditionId: text("condition_id").notNull(),
+		baselineTargetPositionUsdc: numeric("baseline_target_position_usdc", {
+			precision: 12,
+			scale: 2,
+		}).notNull(),
+		capturedAt: timestamp("captured_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		capturedAtFillId: text("captured_at_fill_id").notNull(),
+	},
+	(table) => [
+		primaryKey({
+			columns: [table.billingAccountId, table.targetId, table.conditionId],
+		}),
+		check(
+			"poly_copy_target_condition_baseline_usdc_non_negative",
+			sql`${table.baselineTargetPositionUsdc} >= 0`,
+		),
+	],
 );
 
 export type PolyCopyTradeTarget = typeof polyCopyTradeTargets.$inferSelect;
 export type PolyAlgorithmInputSnapshot =
-  typeof polyAlgorithmInputSnapshots.$inferSelect;
+	typeof polyAlgorithmInputSnapshots.$inferSelect;
 export type NewPolyAlgorithmInputSnapshot =
-  typeof polyAlgorithmInputSnapshots.$inferInsert;
+	typeof polyAlgorithmInputSnapshots.$inferInsert;
 export type NewPolyCopyTradeTarget = typeof polyCopyTradeTargets.$inferInsert;
 export type PolyCopyTradeFill = typeof polyCopyTradeFills.$inferSelect;
 export type NewPolyCopyTradeFill = typeof polyCopyTradeFills.$inferInsert;
 export type PolyCopyTradeDecision = typeof polyCopyTradeDecisions.$inferSelect;
 export type NewPolyCopyTradeDecision =
-  typeof polyCopyTradeDecisions.$inferInsert;
+	typeof polyCopyTradeDecisions.$inferInsert;
 export type PolyCopyTargetConditionBaseline =
-  typeof polyCopyTargetConditionBaseline.$inferSelect;
+	typeof polyCopyTargetConditionBaseline.$inferSelect;
 export type NewPolyCopyTargetConditionBaseline =
-  typeof polyCopyTargetConditionBaseline.$inferInsert;
+	typeof polyCopyTargetConditionBaseline.$inferInsert;

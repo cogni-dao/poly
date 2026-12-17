@@ -16,9 +16,11 @@
  *     are not read, so a settlement counts once.
  *   - PAYOUT: the recorded payout (redeem's chain payout), else 1 for `winner` and 0 for
  *     `loser`; more than one winner without a recorded payout is a conflict.
- *   - FEE_BASIS_PER_FILL: a live fill stamped `post_only` by the venue adapter is a maker
- *     fill (fee = recorded or 0); any other fill needs a recorded fee above 0; anything
- *     else is unknown. Paper post-only rows prove nothing: the sidecar can fill as taker.
+ *   - FEE_BASIS_PER_FILL: a live fill stamped `post_only = true` OR proven 100% maker
+ *     by authenticated CLOB trade receipts (`fee_provenance_source = 'clob_associated_trades'`
+ *     and `venue_fill_role = 'maker'`, without contradiction) is a maker fill (fee =
+ *     recorded or 0); any other fill needs a recorded fee above 0; anything else is
+ *     unknown. Paper post-only rows prove nothing: the sidecar can fill as taker.
  *   - UNKNOWN_IS_NULL: an unknown fee, fill size or a net-short token makes
  *     `net_pnl_usdc` null, never 0. Unrealized marks are not computed.
  * Side-effects: none
@@ -79,6 +81,7 @@ export const PolyAlgorithmNetPnlSettledSchema = z.object({
 	fees_usdc: usd,
 	/** settlement + sell proceeds − buy cost − fees; null when any unknown count is above 0 or no market counts. */
 	net_pnl_usdc: usd.nullable(),
+	/** Live maker fills proven by placement `post_only` or CLOB trade maker provenance. */
 	maker_fills: count,
 	recorded_fee_fills: count,
 	unknown_fee_fills: count,
