@@ -42,6 +42,7 @@ type ClobSigner = NonNullable<
 >;
 
 import type {
+	BatchOrderTradeFillsResult,
 	CancelOrderOutcome,
 	GetOrderResult,
 	LimitPriceTickNormalization,
@@ -49,6 +50,7 @@ import type {
 	OrderReceipt,
 	OrderTradeFills,
 	OrderTradeFillsQuery,
+	VenueFillRole,
 } from "../../domain/order.js";
 import {
 	cancelOutcomeFromResponse,
@@ -658,7 +660,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 	}
 
 	private assertDispatchEligible(intent: OrderIntent): void {
-		const fence = (intent as OrderIntent & { dispatch_fence?: () => boolean }).dispatch_fence;
+		const fence = (intent as OrderIntent & { dispatch_fence?: () => boolean })
+			.dispatch_fence;
 		if (fence && !fence()) throw new ClobDispatchFenceError();
 		const code = intent.dispatch_signal?.aborted
 			? "dispatch_aborted"
@@ -1053,7 +1056,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			const guarded =
 				intent.dispatch_deadline_at_ms !== undefined ||
 				intent.dispatch_signal !== undefined ||
-				(intent as OrderIntent & { dispatch_fence?: () => boolean }).dispatch_fence !== undefined;
+				(intent as OrderIntent & { dispatch_fence?: () => boolean })
+					.dispatch_fence !== undefined;
 			if (guarded) {
 				const client = this.v2OrderClient;
 				if (
@@ -1189,10 +1193,10 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			// `outcome=placed` for a fill that acquired zero shares, masking
 			// bug.0405's documented divergence-vs-dust trade-off in dashboards.
 			if (
-                orderTypeUsed === OrderType.FOK &&
-                receipt.filled_size_usdc === 0 &&
-                !receipt.attributes?.fillAccountingPending
-            ) {
+				orderTypeUsed === OrderType.FOK &&
+				receipt.filled_size_usdc === 0 &&
+				!receipt.attributes?.fillAccountingPending
+			) {
 				throw new ClobRejectionError(
 					"PolymarketClobAdapter.placeOrder: FOK matched zero shares (no liquidity at limit_price).",
 					{
@@ -1462,159 +1466,163 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		}
 	}
 
-  async cancelOrder(orderId: string): Promise<void> {
-    await this.cancelOrderWithOutcome(orderId);
-  }
+	async cancelOrder(orderId: string): Promise<void> {
+		await this.cancelOrderWithOutcome(orderId);
+	}
 
-  /**
-   * Cancel one order and return the venue's answer (task.1791071054). A
-   * matched order comes back in `not_canceled`; the `poly.clob.cancel` line
-   * then reads `phase: "not_canceled"` with the venue reason, never `ok`.
-   * Callers that write a terminal ledger status read the order on anything
-   * other than an affirmative `canceled` outcome.
-   */
-  async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
-    const start = Date.now();
-    this.log.info(
-      { event: "poly.clob.cancel", phase: "start", order_id: orderId },
-      "cancelOrder: start"
-    );
-    try {
-      const response: unknown = this.v2OrderClient?.cancelOrder
-        ? await this.v2OrderClient.cancelOrder({ orderId })
-        : await withSuppressedClobSdkDiagnostics(() =>
-            this.client.cancelOrder({ orderID: orderId })
-          );
-      if (response && typeof response === "object" && !Array.isArray(response)) {
-        const resObj = response as {
-          canceled?: unknown;
-          not_canceled?: unknown;
-          notCanceled?: unknown;
-          error?: unknown;
-          status?: unknown;
-        };
-        if (
-          !Array.isArray(resObj.canceled) &&
-          resObj.not_canceled === undefined &&
-          resObj.notCanceled === undefined &&
-          (resObj.error !== undefined || typeof resObj.status === "number")
-        ) {
-          const text =
-            typeof resObj.error === "string"
-              ? resObj.error
-              : resObj.error instanceof Error
-                ? resObj.error.message
-                : resObj.error && typeof resObj.error === "object"
-                  ? JSON.stringify(resObj.error)
-                  : String(resObj.error ?? "");
-          const httpStatus =
-            typeof resObj.status === "number" ? resObj.status : undefined;
-          const lower = text.toLowerCase();
-          if (
-            httpStatus === 404 ||
-            (httpStatus === undefined &&
-              (lower.includes("not found") ||
-                lower.includes("404") ||
-                lower.includes("order does not exist")))
-          ) {
-            throw Object.assign(new Error(text || "order not found"), {
-              status: 404,
-            });
-          }
-          throw Object.assign(
-            new Error(
-              `PolymarketClobAdapter.cancelOrder: CLOB cancel failed (http_status=${httpStatus ?? "unknown"})${text ? `: ${text}` : ""}`
-            ),
-            httpStatus !== undefined ? { status: httpStatus } : {}
-          );
-        }
-      }
-      const outcome = cancelOutcomeFromResponse(response, orderId);
-      const result = outcome.status === "not_canceled" ? "not_canceled" : "ok";
-      const duration_ms = Date.now() - start;
-      this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result });
-      this.metrics.observeDurationMs(
-        POLY_CLOB_METRICS.cancelDurationMs,
-        duration_ms,
-        { result }
-      );
-      this.log.info(
-        {
-          event: "poly.clob.cancel",
-          phase: result,
-          duration_ms,
-          order_id: orderId,
-          venue_outcome: outcome.status,
-          ...(outcome.status === "not_canceled"
-            ? { not_canceled_reason: outcome.reason }
-            : {}),
-        },
-        `cancelOrder: ${outcome.status}`
-      );
-      return outcome;
-    } catch (err) {
-      const duration_ms = Date.now() - start;
-      // CLOB 404 → already canceled (or never live); idempotent success.
-      // Mirrors the existing `getOrder` 404 handling. task.5001.
-      const errMsg =
-        err instanceof Error ? err.message.toLowerCase() : String(err);
-      const errObj =
-        typeof err === "object" && err !== null
-          ? (err as { status?: unknown; response?: { status?: unknown } })
-          : undefined;
-      const errStatus =
-        typeof errObj?.status === "number"
-          ? errObj.status
-          : typeof errObj?.response?.status === "number"
-            ? errObj.response.status
-            : undefined;
-      if (
-        errStatus === 404 ||
-        (errStatus === undefined &&
-          (errMsg.includes("not found") ||
-            errMsg.includes("404") ||
-            errMsg.includes("order does not exist")))
-      ) {
-        this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, {
-          result: "not_found",
-        });
-        this.metrics.observeDurationMs(
-          POLY_CLOB_METRICS.cancelDurationMs,
-          duration_ms,
-          { result: "not_found" }
-        );
-        this.log.info(
-          {
-            event: "poly.clob.cancel",
-            phase: "not_found",
-            duration_ms,
-            order_id: orderId,
-            error_code: "not_found",
-            venue_outcome: "not_found",
-          },
-          "cancelOrder: not_found (idempotent)"
-        );
-        return { status: "not_found" };
-      }
-      this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "error" });
-      this.metrics.observeDurationMs(
-        POLY_CLOB_METRICS.cancelDurationMs,
-        duration_ms,
-        { result: "error" }
-      );
-      this.log.error(
-        {
-          event: "poly.clob.cancel",
-          phase: "error",
-          duration_ms,
-          order_id: orderId,
-          error_code: classifyClientError(err).error_code,
-        },
-        "cancelOrder: error"
-      );
-      throw err;
-    }
-  }
+	/**
+	 * Cancel one order and return the venue's answer (task.1791071054). A
+	 * matched order comes back in `not_canceled`; the `poly.clob.cancel` line
+	 * then reads `phase: "not_canceled"` with the venue reason, never `ok`.
+	 * Callers that write a terminal ledger status read the order on anything
+	 * other than an affirmative `canceled` outcome.
+	 */
+	async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
+		const start = Date.now();
+		this.log.info(
+			{ event: "poly.clob.cancel", phase: "start", order_id: orderId },
+			"cancelOrder: start",
+		);
+		try {
+			const response: unknown = this.v2OrderClient?.cancelOrder
+				? await this.v2OrderClient.cancelOrder({ orderId })
+				: await withSuppressedClobSdkDiagnostics(() =>
+						this.client.cancelOrder({ orderID: orderId }),
+					);
+			if (
+				response &&
+				typeof response === "object" &&
+				!Array.isArray(response)
+			) {
+				const resObj = response as {
+					canceled?: unknown;
+					not_canceled?: unknown;
+					notCanceled?: unknown;
+					error?: unknown;
+					status?: unknown;
+				};
+				if (
+					!Array.isArray(resObj.canceled) &&
+					resObj.not_canceled === undefined &&
+					resObj.notCanceled === undefined &&
+					(resObj.error !== undefined || typeof resObj.status === "number")
+				) {
+					const text =
+						typeof resObj.error === "string"
+							? resObj.error
+							: resObj.error instanceof Error
+								? resObj.error.message
+								: resObj.error && typeof resObj.error === "object"
+									? JSON.stringify(resObj.error)
+									: String(resObj.error ?? "");
+					const httpStatus =
+						typeof resObj.status === "number" ? resObj.status : undefined;
+					const lower = text.toLowerCase();
+					if (
+						httpStatus === 404 ||
+						(httpStatus === undefined &&
+							(lower.includes("not found") ||
+								lower.includes("404") ||
+								lower.includes("order does not exist")))
+					) {
+						throw Object.assign(new Error(text || "order not found"), {
+							status: 404,
+						});
+					}
+					throw Object.assign(
+						new Error(
+							`PolymarketClobAdapter.cancelOrder: CLOB cancel failed (http_status=${httpStatus ?? "unknown"})${text ? `: ${text}` : ""}`,
+						),
+						httpStatus !== undefined ? { status: httpStatus } : {},
+					);
+				}
+			}
+			const outcome = cancelOutcomeFromResponse(response, orderId);
+			const result = outcome.status === "not_canceled" ? "not_canceled" : "ok";
+			const duration_ms = Date.now() - start;
+			this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result });
+			this.metrics.observeDurationMs(
+				POLY_CLOB_METRICS.cancelDurationMs,
+				duration_ms,
+				{ result },
+			);
+			this.log.info(
+				{
+					event: "poly.clob.cancel",
+					phase: result,
+					duration_ms,
+					order_id: orderId,
+					venue_outcome: outcome.status,
+					...(outcome.status === "not_canceled"
+						? { not_canceled_reason: outcome.reason }
+						: {}),
+				},
+				`cancelOrder: ${outcome.status}`,
+			);
+			return outcome;
+		} catch (err) {
+			const duration_ms = Date.now() - start;
+			// CLOB 404 → already canceled (or never live); idempotent success.
+			// Mirrors the existing `getOrder` 404 handling. task.5001.
+			const errMsg =
+				err instanceof Error ? err.message.toLowerCase() : String(err);
+			const errObj =
+				typeof err === "object" && err !== null
+					? (err as { status?: unknown; response?: { status?: unknown } })
+					: undefined;
+			const errStatus =
+				typeof errObj?.status === "number"
+					? errObj.status
+					: typeof errObj?.response?.status === "number"
+						? errObj.response.status
+						: undefined;
+			if (
+				errStatus === 404 ||
+				(errStatus === undefined &&
+					(errMsg.includes("not found") ||
+						errMsg.includes("404") ||
+						errMsg.includes("order does not exist")))
+			) {
+				this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, {
+					result: "not_found",
+				});
+				this.metrics.observeDurationMs(
+					POLY_CLOB_METRICS.cancelDurationMs,
+					duration_ms,
+					{ result: "not_found" },
+				);
+				this.log.info(
+					{
+						event: "poly.clob.cancel",
+						phase: "not_found",
+						duration_ms,
+						order_id: orderId,
+						error_code: "not_found",
+						venue_outcome: "not_found",
+					},
+					"cancelOrder: not_found (idempotent)",
+				);
+				return { status: "not_found" };
+			}
+			this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "error" });
+			this.metrics.observeDurationMs(
+				POLY_CLOB_METRICS.cancelDurationMs,
+				duration_ms,
+				{ result: "error" },
+			);
+			this.log.error(
+				{
+					event: "poly.clob.cancel",
+					phase: "error",
+					duration_ms,
+					order_id: orderId,
+					error_code: classifyClientError(err).error_code,
+				},
+				"cancelOrder: error",
+			);
+			throw err;
+		}
+	}
 
 	async getOrder(orderId: string): Promise<GetOrderResult> {
 		const start = Date.now();
@@ -1675,8 +1683,11 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 				);
 				return { status: "not_found" };
 			}
-      if (open.id !== orderId)
-        throw new FillAccountingPendingError(orderId, "getOrder identity mismatch");
+			if (open.id !== orderId)
+				throw new FillAccountingPendingError(
+					orderId,
+					"getOrder identity mismatch",
+				);
 			const receipt = await this.mapOrderWithRealizedTrades(open);
 			const duration_ms = Date.now() - start;
 			this.metrics.incr(POLY_CLOB_METRICS.getOrderTotal, { result: "ok" });
@@ -1785,11 +1796,26 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 	 * answers zero. An incomplete read (page cap, malformed page, failed or
 	 * unattributable trade) throws: absence is never inferred from a partial read.
 	 */
-	async getOrderFillsFromTrades(
-		orderId: string,
+	/**
+	 * bug.5162 — one or more orders' executions read from the authenticated
+	 * CLOB trade history in a single market pagination pass. Page-level errors
+	 * fail closed by throwing; per-order malformed or self-cross trades isolate
+	 * as `unattributable`.
+	 */
+	async getOrdersFillsFromTrades(
+		orderIds: readonly string[],
 		query: OrderTradeFillsQuery,
-	): Promise<OrderTradeFills> {
+	): Promise<ReadonlyMap<string, BatchOrderTradeFillsResult>> {
+		const uniqueOrderIds = [
+			...new Set(orderIds.filter((id) => id.trim().length > 0)),
+		];
+		const results = new Map<string, BatchOrderTradeFillsResult>();
+		if (uniqueOrderIds.length === 0) return results;
+
 		const start = Date.now();
+		const singleOrderId =
+			uniqueOrderIds.length === 1 ? uniqueOrderIds[0] : undefined;
+		const contextLabel = singleOrderId ?? `batch(${uniqueOrderIds.length})`;
 		// Market only, never asset_id: a cross-outcome (mint/merge) match lists
 		// our maker order under a trade whose top-level asset is the other token.
 		const params: { market: string; after?: string } = {
@@ -1797,15 +1823,18 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		};
 		if (query.afterSec !== undefined)
 			params.after = String(Math.max(0, Math.floor(query.afterSec)));
+
 		try {
-			const attributed: Trade[] = [];
+			const buckets = new Map<string, Trade[]>(
+				uniqueOrderIds.map((id) => [id, []]),
+			);
 			let cursor: string | undefined;
 			let pages = 0;
 			for (;;) {
 				if (pages >= ORDER_TRADES_MAX_PAGES)
 					throw new FillAccountingPendingError(
-						orderId,
-						`PolymarketClobAdapter.getOrderFillsFromTrades: page cap ${ORDER_TRADES_MAX_PAGES} reached for ${orderId}`,
+						contextLabel,
+						`PolymarketClobAdapter.getOrderFillsFromTrades: page cap ${ORDER_TRADES_MAX_PAGES} reached for ${contextLabel}`,
 					);
 				const page: unknown = await withSuppressedClobSdkDiagnostics(() =>
 					this.client.getTradesPaginated(params, cursor),
@@ -1828,75 +1857,123 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 						body.count > 0)
 				)
 					throw new FillAccountingPendingError(
-						orderId,
-						`PolymarketClobAdapter.getOrderFillsFromTrades: malformed trades page for ${orderId}`,
+						contextLabel,
+						`PolymarketClobAdapter.getOrderFillsFromTrades: malformed trades page for ${contextLabel}`,
 					);
 				for (const trade of body.trades as Trade[]) {
+					const matchedIds = new Set<string>();
 					if (
-						trade?.taker_order_id === orderId ||
-						(Array.isArray(trade?.maker_orders) &&
-							trade.maker_orders.some((m) => m?.order_id === orderId))
-					)
-						attributed.push(trade);
+						typeof trade?.taker_order_id === "string" &&
+						buckets.has(trade.taker_order_id)
+					) {
+						matchedIds.add(trade.taker_order_id);
+					}
+					if (Array.isArray(trade?.maker_orders)) {
+						for (const maker of trade.maker_orders) {
+							if (
+								typeof maker?.order_id === "string" &&
+								buckets.has(maker.order_id)
+							) {
+								matchedIds.add(maker.order_id);
+							}
+						}
+					}
+					for (const matchedId of matchedIds) {
+						buckets.get(matchedId)?.push(trade);
+					}
 				}
 				if (body.next_cursor === ORDER_TRADES_END_CURSOR) break;
 				if (body.next_cursor === cursor || body.next_cursor === "")
 					throw new FillAccountingPendingError(
-						orderId,
-						`PolymarketClobAdapter.getOrderFillsFromTrades: cursor did not advance for ${orderId}`,
+						contextLabel,
+						`PolymarketClobAdapter.getOrderFillsFromTrades: cursor did not advance for ${contextLabel}`,
 					);
 				cursor = body.next_cursor;
 			}
-			let result: OrderTradeFills;
-			if (attributed.length === 0) {
-				result = {
-					orderId,
-					filledShares: 0,
-					filledUsdc: 0,
-					fillPrice: null,
-					tradeIds: [],
-				};
-			} else {
+
+			let attributedTrades = 0;
+			for (const orderId of uniqueOrderIds) {
+				const attributed = buckets.get(orderId) ?? [];
+				if (attributed.length === 0) {
+					results.set(orderId, {
+						status: "ok",
+						fills: {
+							orderId,
+							filledShares: 0,
+							filledUsdc: 0,
+							fillPrice: null,
+							tradeIds: [],
+							executionRole: null,
+						},
+					});
+					continue;
+				}
 				const realized = aggregateRealizedFillForOrder(orderId, attributed);
-				if (!realized)
-					throw new FillAccountingPendingError(
+				if (!realized) {
+					results.set(orderId, { status: "unattributable", orderId });
+					continue;
+				}
+				attributedTrades += realized.tradeIds.length;
+				results.set(orderId, {
+					status: "ok",
+					fills: {
 						orderId,
-						`PolymarketClobAdapter.getOrderFillsFromTrades: unattributable or failed trades for ${orderId}`,
-					);
-				result = {
-					orderId,
-					filledShares: realized.totalShares,
-					filledUsdc: realized.filledSizeUsdc,
-					fillPrice: realized.fillPrice,
-					tradeIds: realized.tradeIds,
-				};
+						filledShares: realized.totalShares,
+						filledUsdc: realized.filledSizeUsdc,
+						fillPrice: realized.fillPrice,
+						tradeIds: realized.tradeIds,
+						executionRole: realized.executionRole,
+					},
+				});
 			}
+
+			const singleEntry = singleOrderId
+				? results.get(singleOrderId)
+				: undefined;
+			if (singleOrderId && singleEntry?.status === "unattributable") {
+				throw new FillAccountingPendingError(
+					singleOrderId,
+					`PolymarketClobAdapter.getOrderFillsFromTrades: unattributable or failed trades for ${singleOrderId}`,
+				);
+			}
+
 			this.log.info(
 				{
 					event: "poly.clob.order_trades",
 					phase: "ok",
 					duration_ms: Date.now() - start,
-					order_id: orderId,
+					...(singleOrderId ? { order_id: singleOrderId } : {}),
+					orders_count: uniqueOrderIds.length,
 					pages,
-					trade_count: result.tradeIds.length,
-					filled_shares: result.filledShares,
-					filled_usdc: result.filledUsdc,
+					trade_count:
+						singleEntry?.status === "ok"
+							? singleEntry.fills.tradeIds.length
+							: attributedTrades,
+					...(singleEntry?.status === "ok"
+						? {
+								filled_shares: singleEntry.fills.filledShares,
+								filled_usdc: singleEntry.fills.filledUsdc,
+								execution_role: singleEntry.fills.executionRole ?? null,
+							}
+						: {}),
 				},
 				"getOrderFillsFromTrades: ok",
 			);
-			return result;
+			return results;
 		} catch (err) {
 			this.log.warn(
 				{
 					event: "poly.clob.order_trades",
 					phase: "error",
 					duration_ms: Date.now() - start,
-					order_id: orderId,
+					...(singleOrderId ? { order_id: singleOrderId } : {}),
+					orders_count: uniqueOrderIds.length,
 					error_code:
 						err instanceof FillAccountingPendingError
 							? err.code
 							: classifyClientError(err).error_code,
-					reason: err instanceof Error ? err.message.slice(0, 200) : String(err),
+					reason:
+						err instanceof Error ? err.message.slice(0, 200) : String(err),
 				},
 				"getOrderFillsFromTrades: unavailable",
 			);
@@ -1904,25 +1981,58 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		}
 	}
 
+	/**
+	 * bug.5135 — one order's executions from the authenticated CLOB trade
+	 * history, for an order the venue no longer reports (`getOrder` not_found).
+	 * Pages `/data/trades` for the order's whole market (never one token) since its
+	 * placement and keeps only trades that name this exact order id as taker or
+	 * maker (`aggregateRealizedFillForOrder`). A complete read with no such trade
+	 * answers zero. An incomplete read (page cap, malformed page, failed or
+	 * unattributable trade) throws: absence is never inferred from a partial read.
+	 */
+	async getOrderFillsFromTrades(
+		orderId: string,
+		query: OrderTradeFillsQuery,
+	): Promise<OrderTradeFills> {
+		const map = await this.getOrdersFillsFromTrades([orderId], query);
+		const entry = map.get(orderId);
+		if (entry?.status !== "ok") {
+			throw new FillAccountingPendingError(
+				orderId,
+				`PolymarketClobAdapter.getOrderFillsFromTrades: unattributable or failed trades for ${orderId}`,
+			);
+		}
+		return entry.fills;
+	}
+
 	private async mapOrderWithRealizedTrades(
 		open: ClobOpenOrderLike,
 	): Promise<OrderReceipt> {
 		const matchedShares = Number(open.size_matched);
 		if (
-      (typeof open.size_matched !== "number" && typeof open.size_matched !== "string") ||
-      (typeof open.size_matched === "string" && !/^[0-9]+(?:\.[0-9]+)?$/.test(open.size_matched)) ||
-      !Number.isFinite(matchedShares) || matchedShares < 0
-    ) {
+			(typeof open.size_matched !== "number" &&
+				typeof open.size_matched !== "string") ||
+			(typeof open.size_matched === "string" &&
+				!/^[0-9]+(?:\.[0-9]+)?$/.test(open.size_matched)) ||
+			!Number.isFinite(matchedShares) ||
+			matchedShares < 0
+		) {
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: invalid matched shares for ${open.id}`,
 			);
 		}
-    if (matchedShares === 0) {
-      if (normalizePolymarketStatus(open.status) === "filled" || normalizePolymarketStatus(open.status) === "partial")
-        throw new FillAccountingPendingError(open.id, "executed status without matched quantity");
-      return mapOpenOrderToReceipt(open);
-    }
+		if (matchedShares === 0) {
+			if (
+				normalizePolymarketStatus(open.status) === "filled" ||
+				normalizePolymarketStatus(open.status) === "partial"
+			)
+				throw new FillAccountingPendingError(
+					open.id,
+					"executed status without matched quantity",
+				);
+			return mapOpenOrderToReceipt(open);
+		}
 
 		const tradeIds = [
 			...new Set(
@@ -2350,7 +2460,9 @@ export class ClobRejectionError extends Error {
 export class ClobDispatchFenceError extends ClobRejectionError {
 	constructor() {
 		super("Order was not dispatched: dispatch_fence", {
-			error_code: "dispatch_fence", reason: "dispatch_fence", response_keys: [],
+			error_code: "dispatch_fence",
+			reason: "dispatch_fence",
+			response_keys: [],
 		});
 	}
 }
@@ -2612,8 +2724,10 @@ export function mapOrderResponseToReceipt(
 	const shares = finiteNonNegative(sharesRaw);
 	// Preserve accepted identity and recovery ownership when POST accounting is unknown.
 	const fillAccountingPending =
-		cost === null || shares === null ||
-		((cost === 0) !== (shares === 0)) || (observedStatus === "filled" && cost === 0);
+		cost === null ||
+		shares === null ||
+		(cost === 0) !== (shares === 0) ||
+		(observedStatus === "filled" && cost === 0);
 	const status = fillAccountingPending ? "open" : observedStatus;
 	const filled_size_usdc = fillAccountingPending ? 0 : (cost ?? 0);
 
@@ -2671,12 +2785,14 @@ interface ClobRealizedFill {
 	totalShares: number;
 	fillPrice: number;
 	tradeIds: string[];
+	executionRole: VenueFillRole;
 }
 
 /**
  * Aggregate the authenticated CLOB trade receipts attributable to one order.
  * The order can be either the taker or one of several makers in a trade.
- * Failed settlement attempts are excluded; duplicate trade rows are counted once.
+ * Failed settlement attempts are excluded; duplicate trade rows and single-trade
+ * self-cross ambiguity (both taker and maker on the same trade) fail closed.
  */
 export function aggregateRealizedFillForOrder(
 	orderId: string,
@@ -2686,8 +2802,11 @@ export function aggregateRealizedFillForOrder(
 	let filledSizeUsdc = 0;
 	const tradeIds: string[] = [];
 	const seen = new Set<string>();
+	let sawTaker = false;
+	let sawMaker = false;
 
 	for (const trade of trades) {
+		if (typeof trade?.status !== "string") return null;
 		const normalizedStatus = trade.status.trim().toUpperCase();
 		if (
 			seen.has(trade.id) ||
@@ -2697,38 +2816,46 @@ export function aggregateRealizedFillForOrder(
 			return null;
 		seen.add(trade.id);
 
+		const isTaker = trade.taker_order_id === orderId;
+		const matchingMakers = Array.isArray(trade.maker_orders)
+			? trade.maker_orders.filter((maker) => maker.order_id === orderId)
+			: [];
+		if (isTaker && matchingMakers.length > 0) return null;
+		if (matchingMakers.length > 1) return null;
+
 		let matched = false;
-		if (trade.taker_order_id === orderId) {
+		if (isTaker) {
 			const shares = finitePositive(trade.size);
 			const price = finitePositive(trade.price);
 			if (shares === null || price === null) return null;
 			totalShares += shares;
 			filledSizeUsdc += shares * price;
+			sawTaker = true;
 			matched = true;
-		} else {
-			let makerMatches = 0;
-			for (const maker of trade.maker_orders) {
-				if (maker.order_id !== orderId) continue;
-				makerMatches += 1;
-				const shares = finitePositive(maker.matched_amount);
-				const price = finitePositive(maker.price);
-				if (shares === null || price === null) return null;
-				totalShares += shares;
-				filledSizeUsdc += shares * price;
-				matched = true;
-			}
-			if (makerMatches > 1) return null;
+		} else if (matchingMakers.length === 1) {
+			const maker = matchingMakers[0];
+			if (!maker) return null;
+			const shares = finitePositive(maker.matched_amount);
+			const price = finitePositive(maker.price);
+			if (shares === null || price === null) return null;
+			totalShares += shares;
+			filledSizeUsdc += shares * price;
+			sawMaker = true;
+			matched = true;
 		}
 		if (!matched) return null;
 		tradeIds.push(trade.id);
 	}
 
 	if (totalShares <= 0 || filledSizeUsdc <= 0) return null;
+	const executionRole: VenueFillRole =
+		sawTaker && sawMaker ? "mixed" : sawTaker ? "taker" : "maker";
 	return {
 		filledSizeUsdc,
 		totalShares,
 		fillPrice: filledSizeUsdc / totalShares,
 		tradeIds,
+		executionRole,
 	};
 }
 
@@ -2736,7 +2863,8 @@ function finiteNonNegative(value: unknown): number | null {
 	if (
 		(typeof value !== "number" && typeof value !== "string") ||
 		(typeof value === "string" && !/^[0-9]+(?:\.[0-9]+)?$/.test(value))
-	) return null;
+	)
+		return null;
 	const parsed = Number(value);
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
@@ -2777,7 +2905,12 @@ export function mapOpenOrderToReceipt(
 			sizeMatched: open.size_matched,
 			price: open.price,
 			realizedFillSource: realized ? "clob_associated_trades" : "unavailable",
-			...(realized ? { realizedTradeIds: realized.tradeIds } : {}),
+			...(realized
+				? {
+						realizedTradeIds: realized.tradeIds,
+						venueFillRole: realized.executionRole,
+					}
+				: {}),
 			...(open.market ? { market: open.market } : {}),
 			...(open.asset_id ? { tokenId: open.asset_id } : {}),
 			...(open.outcome ? { outcome: open.outcome } : {}),

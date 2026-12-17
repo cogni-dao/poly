@@ -906,5 +906,70 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 				maxTargetedMarkets: Number.NaN,
 			}).every((r) => r.slate?.isTargetedTopK === undefined),
 		).toBe(true);
+
+		// Regression (bug.5166): observationSlots=20 prepared rows with maxMarkets=2 tags at most
+		// remainingSlots = max(0, maxMarkets - active) as Top K, routing excess prepared rows to Bench.
+		const twentyPreparedItems = Array.from({ length: 20 }, (_, i) => ({
+			conditionId: `cond-prep-${String(i + 1).padStart(2, "0")}`,
+			eventSlug: `nba-prep-${i + 1}`,
+			title: `Prepared Game ${i + 1}`,
+			sport: "NBA",
+			marketType: "spreads",
+			stage: "prepared" as const,
+			startsAt: `2026-12-16T23:${String(30 + (i % 25)).padStart(2, "0")}:00.000Z`,
+			rank: i + 1,
+			score: 5.3 - i * 0.05,
+			liquidityUsd: 50_000,
+			spreadCents: 1,
+		}));
+		const prodSlateIdle: PolyAlgorithmSlate = {
+			changedAt: "2026-12-16T23:00:00.000Z",
+			counts: { candidates: 4000, eligible: 70, prepared: 20, active: 0 },
+			items: twentyPreparedItems,
+		};
+		const idleUpcoming = mergeMarketsWithSlate([], prodSlateIdle, "upcoming", {
+			maxTargetedMarkets: 2,
+		});
+		expect(idleUpcoming.filter((r) => r.slate?.isTargetedTopK === true)).toHaveLength(2);
+		expect(idleUpcoming.filter((r) => r.slate?.isTargetedTopK === false)).toHaveLength(18);
+
+		const prodSlateActive: PolyAlgorithmSlate = {
+			changedAt: "2026-12-16T23:30:00.000Z",
+			counts: { candidates: 4000, eligible: 70, prepared: 18, active: 2 },
+			items: [
+				{
+					conditionId: "cond-q1",
+					eventSlug: "cbb-q1",
+					title: "Quoting Game 1",
+					sport: "CBB",
+					marketType: "totals",
+					stage: "quoting",
+					startsAt: "2026-12-16T23:30:00.000Z",
+					rank: null,
+					score: null,
+					liquidityUsd: 8000,
+					spreadCents: 3,
+				},
+				{
+					conditionId: "cond-q2",
+					eventSlug: "cbb-q2",
+					title: "Quoting Game 2",
+					sport: "CBB",
+					marketType: "totals",
+					stage: "quoting",
+					startsAt: "2026-12-16T23:30:00.000Z",
+					rank: null,
+					score: null,
+					liquidityUsd: 7000,
+					spreadCents: 3,
+				},
+				...twentyPreparedItems.slice(0, 18),
+			],
+		};
+		const activeUpcoming = mergeMarketsWithSlate([], prodSlateActive, "upcoming", {
+			maxTargetedMarkets: 2,
+		});
+		expect(activeUpcoming.filter((r) => r.slate?.isTargetedTopK === true)).toHaveLength(0);
+		expect(activeUpcoming.filter((r) => r.slate?.isTargetedTopK === false)).toHaveLength(18);
 	});
 });

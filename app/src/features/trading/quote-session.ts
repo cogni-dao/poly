@@ -112,6 +112,7 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import type { DecisionRowWriter } from "./decision-batch-writer";
 import { finalCancellationObservation } from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
+import { extractVenueFillRole } from "./order-ledger";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
@@ -1210,6 +1211,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				: deps.executionMode === "paper" && fillSource === undefined
 					? ("paper_order_receipt" as const)
 					: undefined;
+		const venueFillRole =
+			resolvedFillSource === "clob_associated_trades"
+				? extractVenueFillRole(receipt.attributes)
+				: undefined;
 		const finalObservation =
 			receipt.status === "canceled"
 				? finalCancellationObservation(
@@ -1239,6 +1244,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...(resolvedFillSource
 					? { realized_fill_source: resolvedFillSource }
 					: {}),
+				...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
 				...(finalObservation
 					? { final_order_observation: finalObservation }
 					: {}),
@@ -1329,7 +1335,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							submitted_at: new Date(
 								originMs ?? entry.enqueuedAtMs,
 							).toISOString(),
-							attributes: { realizedFillSource: "clob_associated_trades" },
+							attributes: {
+								realizedFillSource: "clob_associated_trades",
+								...(fills.executionRole
+									? { venueFillRole: fills.executionRole }
+									: {}),
+							},
 						};
 						noteFill(entry.target, syntheticReceipt, "cancel_read");
 						await ledger.updateStatus({
@@ -1342,6 +1353,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								: {}),
 							total_shares: fills.filledShares,
 							realized_fill_source: "clob_associated_trades",
+							...(fills.executionRole
+								? { venue_fill_role: fills.executionRole }
+								: {}),
 							reason: entry.reason,
 							hot: true,
 						});

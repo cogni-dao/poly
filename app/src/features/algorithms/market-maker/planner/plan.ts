@@ -484,6 +484,7 @@ interface QuoteHoldContextV1 {
 	readonly requoteTicks: number;
 	readonly scale: number;
 	readonly rawFairByToken: ReadonlyMap<string, number>;
+	readonly effectiveFairByToken: ReadonlyMap<string, number>;
 	readonly metaByToken: ReadonlyMap<string, MarketMakerTokenMetadata>;
 	readonly topsByToken: ReadonlyMap<string, TickTop>;
 	readonly currentGameStateKey: string | null;
@@ -503,7 +504,15 @@ function canHoldPassiveOrderV1(
 	const meta = hold.metaByToken.get(quote.tokenId);
 	const top = hold.topsByToken.get(quote.tokenId);
 	const currentFair = hold.rawFairByToken.get(quote.tokenId);
-	if (!meta || !top || currentFair === undefined) return false;
+	const effectiveFair = hold.effectiveFairByToken.get(quote.tokenId);
+	if (
+		!meta ||
+		!top ||
+		currentFair === undefined ||
+		effectiveFair === undefined
+	) {
+		return false;
+	}
 	if (
 		order.shares < meta.minOrderShares - EPS ||
 		order.shares * order.limitPrice < minOrderUsdcFor(meta) - EPS
@@ -542,15 +551,16 @@ function canHoldPassiveOrderV1(
 		}
 	}
 	const orderTicks = toTicks(order.limitPrice, hold.scale);
-	if (
-		orderTicks === null ||
-		orderTicks < 1 ||
-		orderTicks > hold.scale - 1 ||
-		orderTicks >= top.ask
-	) {
+	if (orderTicks === null || orderTicks < 1 || orderTicks > hold.scale - 1) {
 		return false;
 	}
-	return currentFair - order.limitPrice >= tickSize - EPS;
+	return !isV1BidStale(
+		effectiveFair,
+		order.limitPrice,
+		orderTicks,
+		top.ask,
+		hold.scale,
+	);
 }
 
 /**
@@ -795,6 +805,7 @@ export function smoothedFairTicks(
 	maxSpreadCents: number,
 ): {
 	readonly rawFairATicks: number;
+	readonly latestMidATicks: number;
 	readonly fairSource: "mid_a" | "complement_b";
 	readonly minMidTicks: number;
 	readonly maxMidTicks: number;
@@ -860,6 +871,7 @@ export function smoothedFairTicks(
 	if (mids.length < 3) {
 		return {
 			rawFairATicks: latestMidTicks,
+			latestMidATicks: latestMidTicks,
 			fairSource,
 			minMidTicks,
 			maxMidTicks,
@@ -871,7 +883,47 @@ export function smoothedFairTicks(
 		mids.length % 2 === 1
 			? (mids[mid] as number)
 			: ((mids[mid - 1] as number) + (mids[mid] as number)) / 2;
-	return { rawFairATicks, fairSource, minMidTicks, maxMidTicks };
+	return {
+		rawFairATicks,
+		latestMidATicks: latestMidTicks,
+		fairSource,
+		minMidTicks,
+		maxMidTicks,
+	};
+}
+
+/**
+ * Asymmetric instant-book fair bound per leg (`min(smoothedFair, latestMid)`):
+ * upward noise spikes stay anchored to the smoothed median, while downward
+ * drops tighten both placement and Rule 7 cancel checks immediately.
+ */
+export function asymmetricCancelFairTicks(
+	smoothed: Pick<
+		NonNullable<ReturnType<typeof smoothedFairTicks>>,
+		"rawFairATicks" | "latestMidATicks"
+	>,
+	scale: number,
+): readonly [number, number] {
+	return [
+		Math.min(smoothed.rawFairATicks, smoothed.latestMidATicks),
+		Math.min(
+			scale - smoothed.rawFairATicks,
+			scale - smoothed.latestMidATicks,
+		),
+	];
+}
+
+/** Shared `v1` Rule 6/7 staleness check used by both `planTwoSidedQuotes` and `staleOwnedBids`. */
+export function isV1BidStale(
+	effectiveFair: number,
+	limitPrice: number,
+	orderTicks: number,
+	bestAskTicks: number,
+	scale: number,
+): boolean {
+	return (
+		effectiveFair - limitPrice < 1 / scale - EPS || bestAskTicks <= orderTicks
+	);
 }
 
 function applyInventorySkewV1(
@@ -947,13 +999,10 @@ function pricePairBidsV1(
 	);
 	if (smoothed === null) return null;
 	const hTicks = Math.max(1, (hCents / 100) * scale);
-	const rawFairTicks: readonly [number, number] = [
-		smoothed.rawFairATicks,
-		scale - smoothed.rawFairATicks,
-	];
+	const effectiveFairTicks = asymmetricCancelFairTicks(smoothed, scale);
 	const baseBids: readonly [number, number] = [
-		Math.floor(rawFairTicks[0] - hTicks + TICK_EPS),
-		Math.floor(rawFairTicks[1] - hTicks + TICK_EPS),
+		Math.floor(effectiveFairTicks[0] - hTicks + TICK_EPS),
+		Math.floor(effectiveFairTicks[1] - hTicks + TICK_EPS),
 	];
 	const capDenom =
 		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
@@ -961,7 +1010,7 @@ function pricePairBidsV1(
 		baseBids,
 		unmatchedShares,
 		capDenom,
-		rawFairTicks,
+		effectiveFairTicks,
 		config.pairSum,
 		scale,
 	);
@@ -984,6 +1033,7 @@ function pricePairBidsV1(
 		unmatchedShares[0] < capDenom - EPS && unmatchedShares[1] < capDenom - EPS;
 	return {
 		fairATicks: smoothed.rawFairATicks,
+		effectiveFairTicks,
 		fairSource: smoothed.fairSource,
 		midRangeTicks: smoothed.maxMidTicks - smoothed.minMidTicks,
 		held,
@@ -1033,6 +1083,7 @@ function pricePairBidsV0(
 	];
 	return {
 		fairATicks: legs.fairATicks,
+		effectiveFairTicks: [legs.fairATicks, scale - legs.fairATicks],
 		fairSource: legs.fairSource,
 		midRangeTicks: null,
 		held,
@@ -1048,6 +1099,7 @@ function pricePairBidsV0(
 
 type PairPricingResult = {
 	readonly fairATicks: number;
+	readonly effectiveFairTicks: readonly [number, number];
 	readonly fairSource: "mid_a" | "complement_b";
 	readonly midRangeTicks: number | null;
 	readonly held: PairHeld;
@@ -1677,6 +1729,10 @@ export function planTwoSidedQuotes(
 				rawFairByToken: new Map<string, number>([
 					[tokenA.tokenId, fromTicksFlexible(fairATicks, scale)],
 					[tokenB.tokenId, fromTicksFlexible(scale - fairATicks, scale)],
+				]),
+				effectiveFairByToken: new Map<string, number>([
+					[tokenA.tokenId, pricedLegs.effectiveFairTicks[0] / scale],
+					[tokenB.tokenId, pricedLegs.effectiveFairTicks[1] / scale],
 				]),
 				metaByToken: new Map<string, MarketMakerTokenMetadata>([
 					[tokenA.tokenId, metaA],

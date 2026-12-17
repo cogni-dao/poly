@@ -62,46 +62,48 @@
 
 // TODO(task.0329): redemption-sync will add `getOperatorPositions` back.
 import type {
-  GetOrderResult,
-  LoggerPort,
-  MetricsPort,
+	GetOrderResult,
+	LoggerPort,
+	MetricsPort,
 	OrderReceipt,
-  OrderStatus,
-  OrderTradeFills,
-  OrderTradeFillsQuery,
+	OrderStatus,
+	OrderTradeFills,
+	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
 
 import {
-  finalCancellationObservation,
-  type LedgerRow,
-  type LedgerStatus,
-  ledgerCountedIntentUsdc,
-  ledgerExecutedUsdc,
-  type OrderLedger,
-  tradeHistoryZeroObservation,
+	extractVenueFillRole,
+	finalCancellationObservation,
+	type LedgerRow,
+	type LedgerStatus,
+	ledgerCountedIntentUsdc,
+	ledgerExecutedUsdc,
+	mergeVenueFillRole,
+	type OrderLedger,
+	tradeHistoryZeroObservation,
 } from "@/features/trading";
-import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Metric names
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const ORDER_RECONCILER_METRICS = {
-  /** One per tick (regardless of how many rows were processed). */
-  ticksTotal: "poly_mirror_reconcile_ticks_total",
-  /** One per ledger row whose status was actually changed. */
-  updatesTotal: "poly_mirror_reconcile_updates_total",
-  /** One per `getOrder` / `updateStatus` error; tick continues for other rows. */
-  errorsTotal: "poly_mirror_reconcile_errors_total",
-  /**
-   * One per row promoted from open/pending → canceled because CLOB returned
-   * not_found beyond the grace window. A spike here signals CLOB changed its
-   * order-retention / pruning behavior. Alert threshold: >5 in 10 min.
-   */
-  notFoundUpgradesTotal: "poly_reconciler_not_found_upgrades_total",
-  /** One per unplaced row (never got an order id) promoted to canceled. */
-  unplacedUpgradesTotal: "poly_reconciler_unplaced_upgrades_total",
+	/** One per tick (regardless of how many rows were processed). */
+	ticksTotal: "poly_mirror_reconcile_ticks_total",
+	/** One per ledger row whose status was actually changed. */
+	updatesTotal: "poly_mirror_reconcile_updates_total",
+	/** One per `getOrder` / `updateStatus` error; tick continues for other rows. */
+	errorsTotal: "poly_mirror_reconcile_errors_total",
+	/**
+	 * One per row promoted from open/pending → canceled because CLOB returned
+	 * not_found beyond the grace window. A spike here signals CLOB changed its
+	 * order-retention / pruning behavior. Alert threshold: >5 in 10 min.
+	 */
+	notFoundUpgradesTotal: "poly_reconciler_not_found_upgrades_total",
+	/** One per unplaced row (never got an order id) promoted to canceled. */
+	unplacedUpgradesTotal: "poly_reconciler_unplaced_upgrades_total",
 } as const;
 
 const RECONCILE_POLL_MS = 60_000;
@@ -121,7 +123,8 @@ const TRADE_READ_SLACK_SEC = 300;
 /** Attribution on the releasing write; the night read sums released USD by it. */
 export const NOT_FOUND_CLOSED_MARKET_REASON = "not_found_closed_market";
 /** Attribution when a live canceled row resolves via settled `maker_cancel_ack`. */
-export const NOT_FOUND_CANCEL_ACK_SETTLED_REASON = "not_found_cancel_ack_settled";
+export const NOT_FOUND_CANCEL_ACK_SETTLED_REASON =
+	"not_found_cancel_ack_settled";
 /** Wait before reading CLOB trade history after an affirmative cancel ack (matches maker-stop-recovery). */
 const MAKER_CANCEL_ACK_SETTLE_MS = 30_000;
 
@@ -167,56 +170,56 @@ const DEFAULT_LIMIT = 200;
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface OrderReconcilerDeps {
-  ledger: OrderLedger;
-  /**
-   * Per-tenant `getOrder`. Each ledger row is attributed to a
-   * `billing_account_id`, and each tenant has its own CLOB API creds derived
-   * from their Privy signer — so the reconciler must dispatch through the
-   * per-tenant `PolyTradeExecutor`. The container wires this by calling
-   * `polyTradeExecutorFactory.getPolyTradeExecutorFor(billing_account_id)`
-   * and delegating to `executor.getOrder(order_id)`.
-   *
-   * GETORDER_NEVER_NULL invariant (task.0328 CP1): returns a discriminated
-   * `GetOrderResult` — null is never returned.
-   */
-  getOrderForTenant: (
-    billing_account_id: string,
-    order_id: string,
+	ledger: OrderLedger;
+	/**
+	 * Per-tenant `getOrder`. Each ledger row is attributed to a
+	 * `billing_account_id`, and each tenant has its own CLOB API creds derived
+	 * from their Privy signer — so the reconciler must dispatch through the
+	 * per-tenant `PolyTradeExecutor`. The container wires this by calling
+	 * `polyTradeExecutorFactory.getPolyTradeExecutorFor(billing_account_id)`
+	 * and delegating to `executor.getOrder(order_id)`.
+	 *
+	 * GETORDER_NEVER_NULL invariant (task.0328 CP1): returns a discriminated
+	 * `GetOrderResult` — null is never returned.
+	 */
+	getOrderForTenant: (
+		billing_account_id: string,
+		order_id: string,
 		mode: "live" | "paper",
-  ) => Promise<GetOrderResult>;
-  /**
-   * bug.5135 — the CLOB's market state for a condition: `true` when the market
-   * is closed or no longer accepts orders, `false` when it still trades,
-   * `null` when unreadable. Absent → not_found rows are never resolved.
-   */
-  readMarketClosed?: (conditionId: string) => Promise<boolean | null>;
-  /**
-   * bug.5135 — exhaustive authenticated CLOB trade-history read for one live
-   * order, attributed by exact order id (`getOrderFillsFromTrades`). Throws
-   * when the read is incomplete. Absent → not_found rows are never resolved.
-   */
-  getOrderTradesForTenant?: (
-    billing_account_id: string,
-    order_id: string,
-    query: OrderTradeFillsQuery,
-  ) => Promise<OrderTradeFills>;
-  logger: LoggerPort;
-  metrics: MetricsPort;
-  /**
+	) => Promise<GetOrderResult>;
+	/**
+	 * bug.5135 — the CLOB's market state for a condition: `true` when the market
+	 * is closed or no longer accepts orders, `false` when it still trades,
+	 * `null` when unreadable. Absent → not_found rows are never resolved.
+	 */
+	readMarketClosed?: (conditionId: string) => Promise<boolean | null>;
+	/**
+	 * bug.5135 — exhaustive authenticated CLOB trade-history read for one live
+	 * order, attributed by exact order id (`getOrderFillsFromTrades`). Throws
+	 * when the read is incomplete. Absent → not_found rows are never resolved.
+	 */
+	getOrderTradesForTenant?: (
+		billing_account_id: string,
+		order_id: string,
+		query: OrderTradeFillsQuery,
+	) => Promise<OrderTradeFills>;
+	logger: LoggerPort;
+	metrics: MetricsPort;
+	/**
 	 * Retained configuration compatibility. Age is never nonexecution proof.
-   */
-  notFoundGraceMs: number;
-  /** Wake an account-local strategy actor after a durable ledger transition. */
-  onOrderChanged?: (
-    row: LedgerRow,
+	 */
+	notFoundGraceMs: number;
+	/** Wake an account-local strategy actor after a durable ledger transition. */
+	onOrderChanged?: (
+		row: LedgerRow,
 		change: { status: LedgerStatus; reason?: string },
-  ) => void;
-  /**
-   * Injected clock — returns the current wall time. Defaults to `() => new Date()`
-   * at production call sites. Injected in tests for deterministic age calculations.
-   * Mirrors the `clock` dep pattern in `mirror-coordinator.ts`.
-   */
-  clock?: () => Date;
+	) => void;
+	/**
+	 * Injected clock — returns the current wall time. Defaults to `() => new Date()`
+	 * at production call sites. Injected in tests for deterministic age calculations.
+	 * Mirrors the `clock` dep pattern in `mirror-coordinator.ts`.
+	 */
+	clock?: () => Date;
 }
 
 /** Stops the reconciler. Returned so the container can call on SIGTERM. */
@@ -230,8 +233,8 @@ export type ReconcilerStopFn = () => void;
  * SYNC_HEALTH_IS_PUBLIC invariant (task.0328 CP4).
  */
 export interface OrderReconcilerHandle {
-  stop: ReconcilerStopFn;
-  getLastTickAt: () => Date | null;
+	stop: ReconcilerStopFn;
+	getLastTickAt: () => Date | null;
 }
 
 /**
@@ -241,20 +244,20 @@ export interface OrderReconcilerHandle {
  * job does not import the executor module. Returns the safe reason label.
  */
 function accountUnavailableReason(err: unknown): string | undefined {
-  if (!err || typeof err !== "object") return undefined;
-  const e = err as { code?: unknown; reason?: unknown };
-  if (e.code !== "not_authorized" || e.reason !== "no_connection")
-    return undefined;
-  return "no_connection";
+	if (!err || typeof err !== "object") return undefined;
+	const e = err as { code?: unknown; reason?: unknown };
+	if (e.code !== "not_authorized" || e.reason !== "no_connection")
+		return undefined;
+	return "no_connection";
 }
 
 /** Executor sub-code (e.g. `no_connection`, `trading_not_ready`) as a safe label. */
 function executorReason(err: unknown): string | undefined {
-  if (!err || typeof err !== "object") return undefined;
-  const reason = (err as { reason?: unknown }).reason;
-  return typeof reason === "string" && reason.length > 0
-    ? reason.replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, 80)
-    : undefined;
+	if (!err || typeof err !== "object") return undefined;
+	const reason = (err as { reason?: unknown }).reason;
+	return typeof reason === "string" && reason.length > 0
+		? reason.replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, 80)
+		: undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -262,42 +265,48 @@ function executorReason(err: unknown): string | undefined {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function mapReceiptStatus(s: OrderStatus): LedgerStatus {
-  switch (s) {
-    case "filled":
-      return "filled";
-    case "partial":
-      return "partial";
-    case "canceled":
-      return "canceled";
-    case "open":
-      return "open";
-    default:
-      // Unknown future statuses surface as `open` until CLOB extends the set.
-      return "open";
-  }
+	switch (s) {
+		case "filled":
+			return "filled";
+		case "partial":
+			return "partial";
+		case "canceled":
+			return "canceled";
+		case "open":
+			return "open";
+		default:
+			// Unknown future statuses surface as `open` until CLOB extends the set.
+			return "open";
+	}
 }
 
 /** Exact condition id of a row's market, from its attributes; null when unknown. */
 function rowConditionId(row: LedgerRow): string | null {
-  const direct = row.attributes?.condition_id;
-  if (typeof direct === "string" && /^0x[0-9a-fA-F]{64}$/.test(direct)) return direct;
-  const market = row.attributes?.market_id;
-  if (typeof market === "string" && market.startsWith(POLYMARKET_MARKET_PREFIX)) {
-    const id = market.slice(POLYMARKET_MARKET_PREFIX.length);
-    if (/^0x[0-9a-fA-F]{64}$/.test(id)) return id;
-  }
-  return null;
+	const direct = row.attributes?.condition_id;
+	if (typeof direct === "string" && /^0x[0-9a-fA-F]{64}$/.test(direct))
+		return direct;
+	const market = row.attributes?.market_id;
+	if (
+		typeof market === "string" &&
+		market.startsWith(POLYMARKET_MARKET_PREFIX)
+	) {
+		const id = market.slice(POLYMARKET_MARKET_PREFIX.length);
+		if (/^0x[0-9a-fA-F]{64}$/.test(id)) return id;
+	}
+	return null;
 }
 
 /** Paper getOrder returns direct sidecar receipts without a source marker. */
 function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
-  if (receipt.attributes?.realizedFillSource === "clob_associated_trades")
-    return "clob_associated_trades" as const;
-  if (row.mode === "paper" &&
-      (receipt.attributes?.realizedFillSource === undefined ||
-        receipt.attributes?.realizedFillSource === "paper_order_receipt"))
-    return "paper_order_receipt" as const;
-  return undefined;
+	if (receipt.attributes?.realizedFillSource === "clob_associated_trades")
+		return "clob_associated_trades" as const;
+	if (
+		row.mode === "paper" &&
+		(receipt.attributes?.realizedFillSource === undefined ||
+			receipt.attributes?.realizedFillSource === "paper_order_receipt")
+	)
+		return "paper_order_receipt" as const;
+	return undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -313,19 +322,19 @@ function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
 export async function runReconcileOnce(
 	deps: OrderReconcilerDeps,
 ): Promise<void> {
-  const log = deps.logger.child({ component: "order-reconciler" });
-  const clock = deps.clock ?? (() => new Date());
+	const log = deps.logger.child({ component: "order-reconciler" });
+	const clock = deps.clock ?? (() => new Date());
 
-  const rows: LedgerRow[] = await deps.ledger.listOpenOrPending({
-    olderThanMs: DEFAULT_OLDER_THAN_MS,
-    limit: DEFAULT_LIMIT,
-  });
+	const rows: LedgerRow[] = await deps.ledger.listOpenOrPending({
+		olderThanMs: DEFAULT_OLDER_THAN_MS,
+		limit: DEFAULT_LIMIT,
+	});
 
-  // Collect ids for which getOrder returned a typed answer (found OR not_found).
-  // Rows where getOrder threw (network error) are excluded — their staleness
-  // grows until we can verify. Bulk-stamped via markSynced after the loop.
-  // SYNCED_AT_WRITTEN_ON_EVERY_SYNC invariant (task.0328 CP3).
-  const syncedIds: string[] = [];
+	// Collect ids for which getOrder returned a typed answer (found OR not_found).
+	// Rows where getOrder threw (network error) are excluded — their staleness
+	// grows until we can verify. Bulk-stamped via markSynced after the loop.
+	// SYNCED_AT_WRITTEN_ON_EVERY_SYNC invariant (task.0328 CP3).
+	const syncedIds: string[] = [];
 
 	const attemptedIds: string[] = [];
 	let unresolvedIdentityCount = 0;
@@ -363,7 +372,8 @@ export async function runReconcileOnce(
 	> {
 		const paper = row.mode === "paper";
 		const nowMs = clock().getTime();
-		const settledCancelAck = !paper && hasSettledMakerCancelAck(row, orderId, nowMs);
+		const settledCancelAck =
+			!paper && hasSettledMakerCancelAck(row, orderId, nowMs);
 		if (
 			(row.mode !== "live" && !paper) ||
 			(!settledCancelAck && !deps.readMarketClosed) ||
@@ -393,14 +403,21 @@ export async function runReconcileOnce(
 		let fills: OrderTradeFills;
 		try {
 			// biome-ignore lint/style/noNonNullAssertion: checked above for live rows
-			fills = await deps.getOrderTradesForTenant!(row.billing_account_id, orderId, {
-				// Whole market, never one token: attribution is by order id only.
-				market: conditionId,
-				...(Number.isFinite(createdAtMs)
-					? { afterSec: Math.floor(createdAtMs / 1000) - TRADE_READ_SLACK_SEC }
-					: {}),
-			});
-			if (fills.orderId !== orderId) throw new Error("order_trades_identity_mismatch");
+			fills = await deps.getOrderTradesForTenant!(
+				row.billing_account_id,
+				orderId,
+				{
+					// Whole market, never one token: attribution is by order id only.
+					market: conditionId,
+					...(Number.isFinite(createdAtMs)
+						? {
+								afterSec: Math.floor(createdAtMs / 1000) - TRADE_READ_SLACK_SEC,
+							}
+						: {}),
+				},
+			);
+			if (fills.orderId !== orderId)
+				throw new Error("order_trades_identity_mismatch");
 		} catch {
 			return "trades_unreadable";
 		}
@@ -420,6 +437,9 @@ export async function runReconcileOnce(
 					...(fills.fillPrice !== null ? { fill_price: fills.fillPrice } : {}),
 					total_shares: fills.filledShares,
 					realized_fill_source: "clob_associated_trades",
+					...(fills.executionRole
+						? { venue_fill_role: fills.executionRole }
+						: {}),
 					reason: resolutionReason,
 				});
 			} else {
@@ -454,14 +474,20 @@ export async function runReconcileOnce(
 		}
 		const status: LedgerStatus = filled ? "filled" : "canceled";
 		const released = Number.isFinite(reservedBefore)
-			? Number(Math.max(0, reservedBefore - (filled ? fills.filledUsdc : 0)).toFixed(6))
+			? Number(
+					Math.max(0, reservedBefore - (filled ? fills.filledUsdc : 0)).toFixed(
+						6,
+					),
+				)
 			: null;
 		try {
 			deps.onOrderChanged?.(row, { status, reason: resolutionReason });
 		} catch {
 			// The write is durable; a wake failure cannot undo it.
 		}
-		deps.metrics.incr(ORDER_RECONCILER_METRICS.notFoundUpgradesTotal, { to: status });
+		deps.metrics.incr(ORDER_RECONCILER_METRICS.notFoundUpgradesTotal, {
+			to: status,
+		});
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_RECONCILER_NOT_FOUND_RESOLVED,
@@ -509,7 +535,7 @@ export async function runReconcileOnce(
 			cost < 0 ||
 			!Number.isFinite(shares) ||
 			shares < 0 ||
-			(cost > 0) !== (shares > 0)
+			cost > 0 !== shares > 0
 		)
 			return "paper_fill_unknown";
 		const reservedBefore = ledgerCountedIntentUsdc(row);
@@ -589,72 +615,77 @@ export async function runReconcileOnce(
 	}
 
 	try {
-  for (const row of rows) {
+		for (const row of rows) {
 			attemptedIds.push(row.client_order_id);
 			// No exact venue identity exists. Retain the reservation, never guess
 			// identity from target fills or infer nonacceptance from elapsed time.
-    if (!row.order_id) {
+			if (!row.order_id) {
 				unresolvedIdentityCount++;
-      continue;
-    }
-    const unavailableKey = `${row.billing_account_id}:${row.mode}`;
-    const unavailable = unavailableAccounts.get(unavailableKey);
-    if (unavailable) {
-      // Executor already proven unconstructable for this account this tick.
-      unavailable.rows++;
-      continue;
-    }
-    // Diagnostic only: the injected read combines executor construction and wire IO.
-    let reconcileStage:
-      | "executor_order_read"
-      | "validate_order_response"
-      | "validate_cumulative_cost"
-      | "prepare_status_update"
-      | "persist_status"
-      | "notify_order_changed"
-      | "record_update_metric"
-      | "log_status_updated" = "executor_order_read";
-    try {
-      const result = await deps.getOrderForTenant(
-        row.billing_account_id,
-        row.order_id,
+				continue;
+			}
+			const unavailableKey = `${row.billing_account_id}:${row.mode}`;
+			const unavailable = unavailableAccounts.get(unavailableKey);
+			if (unavailable) {
+				// Executor already proven unconstructable for this account this tick.
+				unavailable.rows++;
+				continue;
+			}
+			// Diagnostic only: the injected read combines executor construction and wire IO.
+			let reconcileStage:
+				| "executor_order_read"
+				| "validate_order_response"
+				| "validate_cumulative_cost"
+				| "prepare_status_update"
+				| "persist_status"
+				| "notify_order_changed"
+				| "record_update_metric"
+				| "log_status_updated" = "executor_order_read";
+			try {
+				const result = await deps.getOrderForTenant(
+					row.billing_account_id,
+					row.order_id,
 					row.mode,
-      );
-      reconcileStage = "validate_order_response";
-      if (!result || typeof result !== "object" ||
-        (!("found" in result) && result.status !== "not_found")) {
-        throw new Error("invalid_order_read_response");
-      }
-      if (!("found" in result)) {
-        syncedIds.push(row.client_order_id);
-        const resolution = await resolveNotFound(row, row.order_id);
-        if (resolution !== "released" && resolution !== "filled")
-          log.info(
-            {
-              event: EVENT_NAMES.POLY_RECONCILER_NOT_FOUND,
-              client_order_id: row.client_order_id,
-              order_id: row.order_id,
-              billing_account_id: row.billing_account_id,
-              errorCode: "order_absence_unresolved",
-              resolution,
-            },
-            "reconciler: order not found; reservation retained",
-          );
-        continue;
-      }
-      const receipt = result.found;
-        if (!receipt || receipt.order_id !== row.order_id)
-          throw new Error("order_identity_mismatch");
-        syncedIds.push(row.client_order_id);
+				);
+				reconcileStage = "validate_order_response";
+				if (
+					!result ||
+					typeof result !== "object" ||
+					(!("found" in result) && result.status !== "not_found")
+				) {
+					throw new Error("invalid_order_read_response");
+				}
+				if (!("found" in result)) {
+					syncedIds.push(row.client_order_id);
+					const resolution = await resolveNotFound(row, row.order_id);
+					if (resolution !== "released" && resolution !== "filled")
+						log.info(
+							{
+								event: EVENT_NAMES.POLY_RECONCILER_NOT_FOUND,
+								client_order_id: row.client_order_id,
+								order_id: row.order_id,
+								billing_account_id: row.billing_account_id,
+								errorCode: "order_absence_unresolved",
+								resolution,
+							},
+							"reconciler: order not found; reservation retained",
+						);
+					continue;
+				}
+				const receipt = result.found;
+				if (!receipt || receipt.order_id !== row.order_id)
+					throw new Error("order_identity_mismatch");
+				syncedIds.push(row.client_order_id);
 				// A smaller cumulative verified cost contradicts the accepted trade set,
 				// even when the next receipt reports more shares. Keep it in recovery.
 				reconcileStage = "validate_cumulative_cost";
 				const priorCost = Number(row.attributes?.filled_size_usdc);
 				if (
 					(row.attributes?.realized_fill_source === "clob_associated_trades" ||
-            row.attributes?.realized_fill_source === "paper_order_receipt" ||
-            (row.mode === "paper" && row.attributes?.realized_fill_source === undefined &&
-              typeof row.attributes?.submitted_at === "string" && row.attributes.submitted_at.trim() !== "")) &&
+						row.attributes?.realized_fill_source === "paper_order_receipt" ||
+						(row.mode === "paper" &&
+							row.attributes?.realized_fill_source === undefined &&
+							typeof row.attributes?.submitted_at === "string" &&
+							row.attributes.submitted_at.trim() !== "")) &&
 					Number.isFinite(priorCost) &&
 					priorCost > 0 &&
 					typeof receipt.filled_size_usdc === "number" &&
@@ -663,116 +694,149 @@ export async function runReconcileOnce(
 				) {
 					throw new Error("verified_cumulative_cost_regression");
 				}
-      reconcileStage = "prepare_status_update";
-      const newStatus = mapReceiptStatus(receipt.status);
+				reconcileStage = "prepare_status_update";
+				const newStatus = mapReceiptStatus(receipt.status);
 				const finalObservation = finalCancellationObservation(
 					row,
 					receipt,
 					clock().toISOString(),
 				);
-      if (newStatus === "canceled" && !finalObservation)
-        throw new Error("final_accounting_unconfirmed");
-      if (newStatus === "filled") {
-        const execution = finalCancellationObservation(row, {...receipt, status: "canceled"}, clock().toISOString());
-        if (!execution || execution.filled_size_usdc <= 0)
-          throw new Error("final_accounting_unconfirmed");
-      }
-      const filledChanged =
-        receipt.filled_size_usdc !== undefined &&
-        receipt.filled_size_usdc !== ledgerExecutedUsdc(row);
-      const realizedFillSource = receiptFillSource(row, receipt);
-      const sourceChanged = realizedFillSource !== undefined &&
-        row.attributes?.realized_fill_source !== realizedFillSource;
+				if (newStatus === "canceled" && !finalObservation)
+					throw new Error("final_accounting_unconfirmed");
+				if (newStatus === "filled") {
+					const execution = finalCancellationObservation(
+						row,
+						{ ...receipt, status: "canceled" },
+						clock().toISOString(),
+					);
+					if (!execution || execution.filled_size_usdc <= 0)
+						throw new Error("final_accounting_unconfirmed");
+				}
+				const filledChanged =
+					receipt.filled_size_usdc !== undefined &&
+					receipt.filled_size_usdc !== ledgerExecutedUsdc(row);
+				const realizedFillSource = receiptFillSource(row, receipt);
+				const sourceChanged =
+					realizedFillSource !== undefined &&
+					row.attributes?.realized_fill_source !== realizedFillSource;
+				const venueFillRole =
+					realizedFillSource === "clob_associated_trades"
+						? extractVenueFillRole(receipt.attributes)
+						: undefined;
+				const currentVenueRole = extractVenueFillRole(row.attributes);
+				const mergedVenueRole =
+					venueFillRole !== undefined
+						? mergeVenueFillRole(
+								currentVenueRole,
+								row.attributes?.fee_provenance_source,
+								venueFillRole,
+							)
+						: undefined;
+				const venueRoleChanged =
+					row.mode === "live" &&
+					mergedVenueRole !== undefined &&
+					(row.attributes?.fee_provenance_source !== "clob_associated_trades" ||
+						mergedVenueRole !== currentVenueRole);
 				if (
 					newStatus === row.status &&
 					!filledChanged &&
 					!sourceChanged &&
+					!venueRoleChanged &&
 					!finalObservation
 				)
-        continue;
-      reconcileStage = "persist_status";
-      await deps.ledger.updateStatus({
-        client_order_id: row.client_order_id,
+					continue;
+				reconcileStage = "persist_status";
+				await deps.ledger.updateStatus({
+					client_order_id: row.client_order_id,
 					order_id: row.order_id,
-        status: newStatus,
+					status: newStatus,
 					...(receipt.filled_size_usdc !== undefined
 						? { filled_size_usdc: receipt.filled_size_usdc }
 						: {}),
-        ...(receipt.fill_price !== undefined
-          ? { fill_price: receipt.fill_price }
-          : {}),
-        ...(receipt.total_shares !== undefined
-          ? { total_shares: receipt.total_shares }
-          : {}),
-        ...(receipt.fees_usdc !== undefined
-          ? { fees_usdc: receipt.fees_usdc }
-          : {}),
-					...(realizedFillSource
-          ? { realized_fill_source: realizedFillSource }
+					...(receipt.fill_price !== undefined
+						? { fill_price: receipt.fill_price }
 						: {}),
+					...(receipt.total_shares !== undefined
+						? { total_shares: receipt.total_shares }
+						: {}),
+					...(receipt.fees_usdc !== undefined
+						? { fees_usdc: receipt.fees_usdc }
+						: {}),
+					...(realizedFillSource
+						? { realized_fill_source: realizedFillSource }
+						: {}),
+					...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
 					...(finalObservation
 						? { final_order_observation: finalObservation }
-          : {}),
-      });
-      reconcileStage = "notify_order_changed";
-      deps.onOrderChanged?.(row, { status: newStatus });
-      reconcileStage = "record_update_metric";
-      deps.metrics.incr(ORDER_RECONCILER_METRICS.updatesTotal, {
-        from: row.status,
-        to: newStatus,
-      });
-      reconcileStage = "log_status_updated";
-      log.info(
-        {
-          event: EVENT_NAMES.POLY_RECONCILER_STATUS_UPDATED,
-          client_order_id: row.client_order_id,
-          order_id: row.order_id,
-          from: row.status,
-          to: newStatus,
+						: {}),
+				});
+				reconcileStage = "notify_order_changed";
+				deps.onOrderChanged?.(row, { status: newStatus });
+				reconcileStage = "record_update_metric";
+				deps.metrics.incr(ORDER_RECONCILER_METRICS.updatesTotal, {
+					from: row.status,
+					to: newStatus,
+				});
+				reconcileStage = "log_status_updated";
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_RECONCILER_STATUS_UPDATED,
+						client_order_id: row.client_order_id,
+						order_id: row.order_id,
+						from: row.status,
+						to: newStatus,
 						final_execution_proven: finalObservation !== undefined,
-          realized_fill_fields_observed:
-            typeof receipt.fill_price === "number" &&
-            typeof receipt.total_shares === "number",
-        },
+						realized_fill_fields_observed:
+							typeof receipt.fill_price === "number" &&
+							typeof receipt.total_shares === "number",
+					},
 					"reconciler: authenticated order observation persisted",
-      );
+				);
 			} catch (err: unknown) {
-      const unavailableReason =
-        reconcileStage === "executor_order_read"
-          ? accountUnavailableReason(err)
-          : undefined;
-      if (unavailableReason) {
-        unavailableAccounts.set(`${row.billing_account_id}:${row.mode}`, {
-          billing_account_id: row.billing_account_id,
-          mode: row.mode === "live" || row.mode === "paper" ? row.mode : "unknown",
-          reason: unavailableReason,
-          rows: 1,
-        });
-        continue;
-      }
-      const { err_class, err_code, cause_class, cause_code } = safeErrorDimensions(err);
-      deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
-      log.error(
-        {
-          event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
-          errorCode:
-            err instanceof Error && err.message === "verified_cumulative_cost_regression"
-              ? "verified_cumulative_cost_regression"
-              : "reconcile_row_error",
-          client_order_id: row.client_order_id,
-          order_id: row.order_id,
-          billing_account_id: row.billing_account_id,
-          mode: row.mode === "live" || row.mode === "paper" ? row.mode : "unknown",
-          reconcile_stage: reconcileStage,
-          err_class,
-          err_code,
-          ...(executorReason(err) ? { err_reason: executorReason(err) } : {}),
-          cause_class,
-          cause_code,
-        },
-          "reconciler: row processing failed",
-      );
-    }
+				const unavailableReason =
+					reconcileStage === "executor_order_read"
+						? accountUnavailableReason(err)
+						: undefined;
+				if (unavailableReason) {
+					unavailableAccounts.set(`${row.billing_account_id}:${row.mode}`, {
+						billing_account_id: row.billing_account_id,
+						mode:
+							row.mode === "live" || row.mode === "paper"
+								? row.mode
+								: "unknown",
+						reason: unavailableReason,
+						rows: 1,
+					});
+					continue;
+				}
+				const { err_class, err_code, cause_class, cause_code } =
+					safeErrorDimensions(err);
+				deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
+						errorCode:
+							err instanceof Error &&
+							err.message === "verified_cumulative_cost_regression"
+								? "verified_cumulative_cost_regression"
+								: "reconcile_row_error",
+						client_order_id: row.client_order_id,
+						order_id: row.order_id,
+						billing_account_id: row.billing_account_id,
+						mode:
+							row.mode === "live" || row.mode === "paper"
+								? row.mode
+								: "unknown",
+						reconcile_stage: reconcileStage,
+						err_class,
+						err_code,
+						...(executorReason(err) ? { err_reason: executorReason(err) } : {}),
+						cause_class,
+						cause_code,
+					},
+					"reconciler: row processing failed",
+				);
+			}
 		}
 	} finally {
 		// Fair scheduling is independent of execution state and venue freshness.
@@ -801,13 +865,13 @@ export async function runReconcileOnce(
 			},
 			"reconciler: exact order identity unavailable; reservations retained",
 		);
-  }
+	}
 
-  // Bulk-stamp synced_at for all rows that got a typed CLOB response this tick.
-  // One UPDATE vs N — correct and efficient.
-  await deps.ledger.markSynced(syncedIds);
+	// Bulk-stamp synced_at for all rows that got a typed CLOB response this tick.
+	// One UPDATE vs N — correct and efficient.
+	await deps.ledger.markSynced(syncedIds);
 
-  deps.metrics.incr(ORDER_RECONCILER_METRICS.ticksTotal, {});
+	deps.metrics.incr(ORDER_RECONCILER_METRICS.ticksTotal, {});
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -824,60 +888,60 @@ export async function runReconcileOnce(
 export function startOrderReconciler(
 	deps: OrderReconcilerDeps,
 ): OrderReconcilerHandle {
-  const log = deps.logger.child({
-    component: "order-reconciler-job",
-  });
+	const log = deps.logger.child({
+		component: "order-reconciler-job",
+	});
 
-  log.info(
-    {
-      event: EVENT_NAMES.POLY_MIRROR_RECONCILE_SINGLETON_CLAIM,
-      poll_ms: RECONCILE_POLL_MS,
-    },
+	log.info(
+		{
+			event: EVENT_NAMES.POLY_MIRROR_RECONCILE_SINGLETON_CLAIM,
+			poll_ms: RECONCILE_POLL_MS,
+		},
 		"order reconciler starting (SINGLE_WRITER — alert on duplicate pods running this; dispatches getOrder per tenant via billing_account_id)",
-  );
+	);
 
-  // In-memory last-tick timestamp. Updated at the END of each successful tick
-  // (after markSynced completes). Null before first tick completes.
-  // SYNC_HEALTH_IS_PUBLIC invariant (task.0328 CP4).
-  let lastTickAt: Date | null = null;
+	// In-memory last-tick timestamp. Updated at the END of each successful tick
+	// (after markSynced completes). Null before first tick completes.
+	// SYNC_HEALTH_IS_PUBLIC invariant (task.0328 CP4).
+	let lastTickAt: Date | null = null;
 
-  async function tick(): Promise<void> {
-    try {
-      await runReconcileOnce(deps);
-      // Stamp AFTER the full tick (including markSynced) succeeds.
-      lastTickAt = new Date();
-    } catch (err: unknown) {
-      // Belt-and-suspenders: `runReconcileOnce` already catches per-row errors.
-      // Anything escaping here is a structural bug (e.g. ledger query threw).
-      deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
-      log.error(
-        {
-          event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
-          errorCode: "tick_escaped_handler",
-          err: err instanceof Error ? err.message : String(err),
-        },
+	async function tick(): Promise<void> {
+		try {
+			await runReconcileOnce(deps);
+			// Stamp AFTER the full tick (including markSynced) succeeds.
+			lastTickAt = new Date();
+		} catch (err: unknown) {
+			// Belt-and-suspenders: `runReconcileOnce` already catches per-row errors.
+			// Anything escaping here is a structural bug (e.g. ledger query threw).
+			deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
+			log.error(
+				{
+					event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
+					errorCode: "tick_escaped_handler",
+					err: err instanceof Error ? err.message : String(err),
+				},
 				"order reconciler: tick threw (continuing)",
-      );
-    }
-  }
+			);
+		}
+	}
 
-  // First tick fires immediately.
-  void tick();
+	// First tick fires immediately.
+	void tick();
 
-  const intervalHandle = setInterval(() => {
-    void tick();
-  }, RECONCILE_POLL_MS);
+	const intervalHandle = setInterval(() => {
+		void tick();
+	}, RECONCILE_POLL_MS);
 
-  return {
-    stop() {
-      clearInterval(intervalHandle);
-      log.info(
-        { event: EVENT_NAMES.POLY_MIRROR_RECONCILE_STOPPED },
+	return {
+		stop() {
+			clearInterval(intervalHandle);
+			log.info(
+				{ event: EVENT_NAMES.POLY_MIRROR_RECONCILE_STOPPED },
 				"order reconciler stopped",
-      );
-    },
-    getLastTickAt() {
-      return lastTickAt;
-    },
-  };
+			);
+		},
+		getLastTickAt() {
+			return lastTickAt;
+		},
+	};
 }

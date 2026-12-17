@@ -569,6 +569,26 @@ export const polyCopyTradeFills = pgTable(
 			.where(
 				sql`${table.status} IN ('pending', 'open', 'partial') AND (${table.positionLifecycle} IS NULL OR ${table.positionLifecycle} IN ('unresolved', 'open', 'closing'))`,
 			),
+		// bug.5162 — partial index for live fills missing fee provenance; empty in steady state.
+		// Built CONCURRENTLY via 0125_hydration-indexes.json; keep textually identical in
+		// packages/poly-db-schema/src/copy-trade.ts and missingLiveFillFeeProvenance in
+		// app/src/shared/db/order-ledger-predicates.ts.
+		index("poly_copy_trade_fills_fee_provenance_missing_idx")
+			.on(
+				table.billingAccountId,
+				table.observedAt.desc().nullsFirst(),
+				table.clientOrderId.desc().nullsFirst(),
+			)
+			.where(
+				sql`${table.mode} = 'live'
+          AND ${table.orderId} IS NOT NULL
+          AND ${table.shares} > 0
+          AND COALESCE(${table.feesUsdc}, 0) <= 0
+          AND COALESCE(${table.attributes}->>'post_only', '') <> 'true'
+          AND COALESCE(${table.attributes}->>'fee_provenance_exhausted', '') <> 'true'
+          AND (COALESCE(${table.attributes}->>'fee_provenance_source', '') <> 'clob_associated_trades'
+            OR COALESCE(${table.attributes}->>'venue_fill_role', '') NOT IN ('maker', 'taker', 'mixed'))`,
+			),
 		// fill_id format is owned by per-source helpers in @cogni/poly-market-provider.
 		// Dedupe is enforced by the partial unique index on (target_id, fill_id).
 		check(

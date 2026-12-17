@@ -23,6 +23,7 @@ import {
 	MARKET_RANKER_CONFIG,
 	type MarketRankInput,
 	rankMarkets,
+	scoreMarket,
 } from "@/features/algorithms/market-maker";
 import {
 	buildMarketMakerUniverse,
@@ -210,15 +211,20 @@ describe("rankMarkets", () => {
 		held: [],
 	};
 
-	it("ranks a 30-market fixture under v1 gates: soccer moneyline, soccer spread, NBA moneyline (excluding nba:totals and <$10k NHL)", () => {
+	it("ranks a 30-market fixture under uniform microstructure gates and bounded priors: soccer ML/spreads interleave and all >=$3k pairs (including nba:totals) admit", () => {
 		const result = rankMarkets(request);
 		expect(result.version).toBe("market-ranker/v1");
-		expect(result.live).toEqual([6, 5, 4, 3, 2, 1, 10, 9].map(cid));
-		expect(result.paper).toEqual([8, 7, 22, 21, 20].map(cid));
+		expect(result.live).toEqual([6, 10, 9, 5, 8, 4, 7, 3].map(cid));
+		expect(result.paper).toEqual([2, 16, 14, 13, 12].map(cid));
 		const order = result.ranked.map((m) => `${m.sport}:${m.marketType}`);
-		expect(order).not.toContain("nba:totals");
-		expect(order).not.toContain("nhl:moneyline");
-		expect(order.lastIndexOf("soccer:spreads")).toBeLessThan(
+		expect(order).toContain("nba:totals");
+		expect(order.lastIndexOf("nba:totals")).toBeLessThan(
+			order.indexOf("nhl:moneyline"),
+		);
+		expect(order.indexOf("nhl:moneyline")).toBeGreaterThan(
+			order.lastIndexOf("soccer:spreads"),
+		);
+		expect(order.lastIndexOf("nhl:moneyline")).toBeLessThan(
 			order.indexOf("nba:moneyline"),
 		);
 		expect(result.ranked[0]).toMatchObject({
@@ -242,25 +248,33 @@ describe("rankMarkets", () => {
 	});
 
 	it("keeps a held market (even one below v1 admission gates) inside X+5, strikes it below, and releases it on the third consecutive strike", () => {
-		// Wait-listed thin/unmeasured market (cid 23, NHL @ $5k liq) cannot be admitted non-held,
+		// Wait-listed thin market (cid 98 @ $2,999 liq, 12c spread, 0.10 extreme-tail mid) cannot be admitted non-held,
 		// but once already held it remains in `ranked` and keeps/releases strictly by hysteresis.
-		const heldNhl = cid(23);
+		const heldThin = {
+			...(markets.find((m) => m.conditionId === cid(23)) as MarketRankInput),
+			conditionId: cid(98),
+			liquidityUsd: 2_999,
+			volumeUsd: 1_000,
+			bestBid: 0.04,
+			bestAsk: 0.16,
+		};
 		let strikes = 0;
 		const verdicts: string[] = [];
 		for (let i = 0; i < 3; i++) {
 			const r = rankMarkets({
 				...request,
-				held: [{ conditionId: heldNhl, strikes }],
+				markets: [...markets, heldThin],
+				held: [{ conditionId: cid(98), strikes }],
 			});
-			expect(r.admit).not.toContain(heldNhl);
-			const kept = r.keep.find((k) => k.conditionId === heldNhl);
+			expect(r.admit).not.toContain(cid(98));
+			const kept = r.keep.find((k) => k.conditionId === cid(98));
 			verdicts.push(kept ? `keep:${kept.strikes}` : "release");
 			strikes = kept?.strikes ?? 0;
-			if (kept) expect(r.live).toContain(heldNhl);
+			if (kept) expect(r.live).toContain(cid(98));
 		}
 		expect(verdicts).toEqual(["keep:1", "keep:2", "release"]);
 
-		// Rank X+3 (11) is inside X+5 (13): kept, strikes reset.
+		// Rank X+3 (11, cid 14) is inside X+5 (13): kept, strikes reset.
 		const inBand = rankMarkets(request).ranked[8 + 3 - 1]
 			?.conditionId as string;
 		const r = rankMarkets({
@@ -271,7 +285,7 @@ describe("rankMarkets", () => {
 		// It holds a slot, so only X - 1 admits fit; the admit list stays top X.
 		expect(r.live).toHaveLength(8);
 		expect(r.live[0]).toBe(inBand);
-		expect(r.admit).toEqual([6, 5, 4, 3, 2, 1, 10, 9].map(cid));
+		expect(r.admit).toEqual([6, 10, 9, 5, 8, 4, 7, 3].map(cid));
 
 		// A held market that left the universe takes a strike too.
 		const gone = rankMarkets({
@@ -283,7 +297,7 @@ describe("rankMarkets", () => {
 		]);
 	});
 
-	it("freezes the league prior from the PR #460 evidence bundle and all v1 config collections", () => {
+	it("freezes bounded league priors, uniform $3k floor, empty default blocklists, and immutable collections", () => {
 		expect(MARKET_RANKER_CONFIG.leaguePriorCents).toEqual({
 			"soccer:moneyline": 6.43,
 			"soccer:spreads": 5.2,
@@ -291,11 +305,22 @@ describe("rankMarkets", () => {
 			"nba:spreads": 0.38,
 			"nba:moneyline": -0.64,
 		});
+		expect(MARKET_RANKER_CONFIG.priorWeight).toBe(0.15);
+		expect(MARKET_RANKER_CONFIG.maxPriorScoreAbs).toBe(1);
+		expect(MARKET_RANKER_CONFIG.minLiquidityUsd).toBe(3_000);
+		expect(MARKET_RANKER_CONFIG.minMajorFallbackLiquidityUsd).toBe(3_000);
+		expect(MARKET_RANKER_CONFIG.blockedSports).toEqual([]);
+		expect(MARKET_RANKER_CONFIG.blockedMarketPairs).toEqual([]);
+		expect(MARKET_RANKER_CONFIG.coreAllowedMarketPairs).toEqual([]);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG)).toBe(true);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.leaguePriorCents)).toBe(true);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.expectedGameMinutes)).toBe(
 			true,
 		);
+		expect(Object.isFrozen(MARKET_RANKER_CONFIG.spreadCurveKnots)).toBe(true);
+		for (const knot of MARKET_RANKER_CONFIG.spreadCurveKnots) {
+			expect(Object.isFrozen(knot)).toBe(true);
+		}
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.blockedSports)).toBe(true);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.blockedMarketPairs)).toBe(true);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.coreAllowedMarketPairs)).toBe(
@@ -304,7 +329,7 @@ describe("rankMarkets", () => {
 		expect("majorFallbackSports" in MARKET_RANKER_CONFIG).toBe(false);
 	});
 
-	it("scores a wide or unknown top of book below a tight one via scoreMarket, all else equal", () => {
+	it("scores 3-5c spreads above 1c tight books and extreme >8c/unknown spreads, and lets 3c CBB totals beat 1c $500k NBA walls", () => {
 		const base: MarketRankInput = {
 			conditionId: cid(1),
 			eventSlug: "nba-a",
@@ -313,30 +338,218 @@ describe("rankMarkets", () => {
 			negRisk: false,
 			volumeUsd: 10_000,
 			bestBid: 0.48,
-			bestAsk: 0.49,
+			bestAsk: 0.49, // 1c spread (-2.0 penalty)
 			liquidityUsd: 10_000,
 			startedAtMs: NOW,
 		};
 		const r = rankMarkets({
 			markets: [
-				{ ...base, conditionId: cid(3), bestBid: null },
-				{ ...base, conditionId: cid(2), bestAsk: 0.55 },
-				base,
+				{ ...base, conditionId: cid(5), bestBid: null },
+				{ ...base, conditionId: cid(4), bestBid: 0.45, bestAsk: 0.54 }, // 9c (held only)
+				{ ...base, conditionId: cid(3), bestBid: 0.46, bestAsk: 0.53 }, // 7c (+0.75)
+				{ ...base, conditionId: cid(2), bestBid: 0.48, bestAsk: 0.52 }, // 4c (+2.75)
+				base, // 1c (-2.0)
 			],
 			nowMs: NOW,
-			liveSlots: 3,
+			liveSlots: 5,
 			paperSlots: 0,
 			held: [
-				{ conditionId: cid(2), strikes: 0 },
-				{ conditionId: cid(3), strikes: 0 },
+				{ conditionId: cid(4), strikes: 0 },
+				{ conditionId: cid(5), strikes: 0 },
 			],
 		});
-		expect(r.ranked.map((m) => m.conditionId)).toEqual([1, 2, 3].map(cid));
-		expect(r.ranked.map((m) => m.spreadCents)).toEqual([1, 7, null]);
-		expect(r.admit).toEqual([cid(1)]);
+		expect(r.ranked.map((m) => m.conditionId)).toEqual(
+			[2, 3, 4, 1, 5].map(cid),
+		);
+		expect(r.ranked.map((m) => m.spreadCents)).toEqual([4, 7, 9, 1, null]);
+		expect(r.admit).toEqual([2, 3, 1].map(cid));
+
+		// Live 23:34Z prod check: $8k 3c balanced CBB total beats $500k 1c NBA spread & ML;
+		// mid=0.50 beats mid=0.22; higher turnover beats stagnant wall; NaN/crossed held stays finite.
+		const cbbTotal3c: MarketRankInput = {
+			conditionId: cid(10),
+			eventSlug: "cbb-dart-templ-2026-12-16",
+			sport: "cbb",
+			marketType: "totals",
+			negRisk: false,
+			volumeUsd: 25_000,
+			bestBid: 0.48,
+			bestAsk: 0.51, // 3c mid=0.495
+			liquidityUsd: 8_300,
+			startedAtMs: NOW,
+		};
+		const nbaWall1c: MarketRankInput = {
+			conditionId: cid(11),
+			eventSlug: "nba-lac-cha-2026-12-16",
+			sport: "nba",
+			marketType: "spreads",
+			negRisk: false,
+			volumeUsd: 150_000,
+			bestBid: 0.49,
+			bestAsk: 0.5, // 1c wall
+			liquidityUsd: 500_000,
+			startedAtMs: NOW,
+		};
+		expect(scoreMarket(cbbTotal3c, NOW).score).toBeGreaterThan(
+			scoreMarket(nbaWall1c, NOW).score,
+		);
+		expect(
+			scoreMarket({ ...cbbTotal3c, bestBid: 0.49, bestAsk: 0.52 }, NOW).score,
+		).toBeGreaterThan(
+			scoreMarket({ ...cbbTotal3c, bestBid: 0.21, bestAsk: 0.24 }, NOW).score,
+		);
+		expect(
+			scoreMarket(
+				{ ...cbbTotal3c, volumeUsd: 60_000, liquidityUsd: 8_000 },
+				NOW,
+			).score,
+		).toBeGreaterThan(
+			scoreMarket(
+				{ ...cbbTotal3c, volumeUsd: 5_000, liquidityUsd: 40_000 },
+				NOW,
+			).score,
+		);
+		expect(
+			Number.isFinite(
+				scoreMarket(
+					{
+						...cbbTotal3c,
+						bestBid: -0.1,
+						bestAsk: 1.2,
+						liquidityUsd: Number.NaN,
+						volumeUsd: -5,
+					},
+					NOW,
+				).score,
+			),
+		).toBe(true);
 	});
 
-	it("enforces all v1 P000 admission floors (liquidity, volume, spread, blocked/minor sports & lines, clock, mid)", () => {
+	it("lets 3c-5c non-soccer books beat 1c soccer at equal depth, clamps bounded priors to [-1, 1], and keeps NaN prior config finite", () => {
+		const equalDepthBase: MarketRankInput = {
+			conditionId: cid(1),
+			eventSlug: "table-tennis-a-b-2026-12-16",
+			sport: "table-tennis",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 50_000,
+			bestBid: 0.49,
+			bestAsk: 0.5,
+			liquidityUsd: 30_000,
+			startedAtMs: NOW,
+		};
+		const soccer1c = scoreMarket(
+			{
+				...equalDepthBase,
+				conditionId: cid(1),
+				eventSlug: "epl-ars-che-2026-12-16",
+				sport: "soccer",
+			},
+			NOW,
+		);
+		const tt3c = scoreMarket(
+			{ ...equalDepthBase, conditionId: cid(2), bestBid: 0.48, bestAsk: 0.51 },
+			NOW,
+		);
+		const tt4c = scoreMarket(
+			{ ...equalDepthBase, conditionId: cid(3), bestBid: 0.48, bestAsk: 0.52 },
+			NOW,
+		);
+		const tt5c = scoreMarket(
+			{ ...equalDepthBase, conditionId: cid(4), bestBid: 0.47, bestAsk: 0.52 },
+			NOW,
+		);
+		const cbb3c = scoreMarket(
+			{
+				...equalDepthBase,
+				conditionId: cid(5),
+				eventSlug: "cbb-a-b-2026-12-16",
+				sport: "cbb",
+				marketType: "spreads",
+				bestBid: 0.48,
+				bestAsk: 0.51,
+			},
+			NOW,
+		);
+		const soccer4c = scoreMarket(
+			{
+				...equalDepthBase,
+				conditionId: cid(6),
+				eventSlug: "epl-ars-che-2026-12-16",
+				sport: "soccer",
+				bestBid: 0.48,
+				bestAsk: 0.52,
+			},
+			NOW,
+		);
+		expect(tt3c.score).toBeGreaterThan(soccer1c.score);
+		expect(tt4c.score).toBeGreaterThan(soccer1c.score);
+		expect(tt5c.score).toBeGreaterThan(soccer1c.score);
+		expect(cbb3c.score).toBeGreaterThan(soccer1c.score);
+		// Equal 4c depth: soccer retains gentle <= 1.0 tiebreak and keeps raw priorCents.
+		expect(soccer4c.priorCents).toBe(6.43);
+		expect(soccer4c.score - tt4c.score).toBeGreaterThan(0);
+		expect(soccer4c.score - tt4c.score).toBeLessThanOrEqual(1);
+
+		// Symmetric [-cap, +cap] clamping and non-finite safety on prior config knobs.
+		const cappedConfig = {
+			...MARKET_RANKER_CONFIG,
+			leaguePriorCents: {
+				"soccer:moneyline": 50,
+				"nba:moneyline": -50,
+			},
+			priorWeight: 0.5,
+			maxPriorScoreAbs: 1,
+		};
+		const neutral = scoreMarket(
+			{
+				...equalDepthBase,
+				eventSlug: "epl-a-b",
+				sport: "soccer",
+				bestBid: 0.48,
+				bestAsk: 0.52,
+			},
+			NOW,
+			{ ...cappedConfig, leaguePriorCents: {} },
+		);
+		const posCapped = scoreMarket(
+			{
+				...equalDepthBase,
+				eventSlug: "epl-a-b",
+				sport: "soccer",
+				bestBid: 0.48,
+				bestAsk: 0.52,
+			},
+			NOW,
+			cappedConfig,
+		);
+		const negCapped = scoreMarket(
+			{
+				...equalDepthBase,
+				eventSlug: "nba-a-b",
+				sport: "nba",
+				bestBid: 0.48,
+				bestAsk: 0.52,
+			},
+			NOW,
+			cappedConfig,
+		);
+		expect(posCapped.score - neutral.score).toBeCloseTo(1, 5);
+		expect(negCapped.score - neutral.score).toBeCloseTo(-1, 5);
+
+		for (const badConfig of [
+			{ ...MARKET_RANKER_CONFIG, priorWeight: Number.NaN },
+			{ ...MARKET_RANKER_CONFIG, priorWeight: Number.POSITIVE_INFINITY },
+			{ ...MARKET_RANKER_CONFIG, maxPriorScoreAbs: Number.NaN },
+			{ ...MARKET_RANKER_CONFIG, maxPriorScoreAbs: 0 },
+			{ ...MARKET_RANKER_CONFIG, unmeasuredPriorCents: Number.NaN },
+		]) {
+			const res = scoreMarket(equalDepthBase, NOW, badConfig);
+			expect(Number.isFinite(res.score)).toBe(true);
+		}
+	});
+
+	it("enforces uniform v1 microstructure floors ($3k liquidity, $5k live volume, <=8c spread, <=75m clock, 0.20..0.80 mid) and optional config overrides", () => {
 		const valid: MarketRankInput = {
 			conditionId: cid(1),
 			eventSlug: "epl-ars-che-2026-12-15",
@@ -344,8 +557,8 @@ describe("rankMarkets", () => {
 			marketType: "moneyline",
 			negRisk: false,
 			volumeUsd: 5_000,
-			bestBid: 0.48,
-			bestAsk: 0.52, // 4c boundary passes
+			bestBid: 0.46,
+			bestAsk: 0.54, // 8c boundary passes
 			liquidityUsd: 3_000,
 			startedAtMs: NOW - 75 * 60_000, // 75m boundary passes
 		};
@@ -355,12 +568,12 @@ describe("rankMarkets", () => {
 			{ ...valid, conditionId: cid(3), liquidityUsd: null },
 			{ ...valid, conditionId: cid(4), volumeUsd: 4_999 },
 			{ ...valid, conditionId: cid(5), volumeUsd: null },
-			{ ...valid, conditionId: cid(6), bestBid: 0.47, bestAsk: 0.52 }, // 5c spread rejected
+			{ ...valid, conditionId: cid(6), bestBid: 0.45, bestAsk: 0.54 }, // 9c spread rejected
 			{ ...valid, conditionId: cid(7), bestBid: null },
 			{ ...valid, conditionId: cid(8), startedAtMs: NOW - 76 * 60_000 }, // >75m rejected
 			{ ...valid, conditionId: cid(9), bestBid: 0.17, bestAsk: 0.19 }, // mid 0.18 < 0.20 rejected
 			{ ...valid, conditionId: cid(10), bestBid: 0.89, bestAsk: 0.91 }, // mid 0.90 > 0.80 rejected
-			// Blocked sports (including Gamma soccer-tagged slug overrides like isp- / ukr1-)
+			// Previously hardcoded-blocked sports & slugs admit uniformly >= $3k
 			{
 				...valid,
 				conditionId: cid(11),
@@ -394,7 +607,7 @@ describe("rankMarkets", () => {
 				eventSlug: "dota2-a-b",
 				liquidityUsd: 50_000,
 			},
-			// Empirically negative-EV sport:marketType pairs
+			// Previously hardcoded-blocked pairs admit uniformly >= $3k
 			{
 				...valid,
 				conditionId: cid(16),
@@ -419,7 +632,7 @@ describe("rankMarkets", () => {
 				marketType: "spreads",
 				liquidityUsd: 50_000,
 			},
-			// Non-blocked unmeasured sport opens in Tier-2 fallback at >= $10k liquidity (rejected below $10k)
+			// Other non-soccer sports share the exact same $3k floor (and fail only below $3k)
 			{
 				...valid,
 				conditionId: cid(19),
@@ -429,51 +642,98 @@ describe("rankMarkets", () => {
 			},
 			{
 				...valid,
-				conditionId: cid(23),
-				sport: "cricbbl",
-				eventSlug: "cricbbl-g2",
-				liquidityUsd: 9_999,
-			},
-			// Tier-2 fallback sports require >= $10k liquidity
-			{
-				...valid,
 				conditionId: cid(20),
 				sport: "nhl",
 				eventSlug: "nhl-g2",
-				liquidityUsd: 9_999,
+				liquidityUsd: 3_000,
 			},
 			{
 				...valid,
 				conditionId: cid(21),
 				sport: "nhl",
 				eventSlug: "nhl-g3",
-				liquidityUsd: 10_000,
+				liquidityUsd: 5_000,
 			},
 			{
 				...valid,
 				conditionId: cid(22),
 				sport: "cbb",
 				eventSlug: "cbb-g1",
-				liquidityUsd: 10_000,
+				liquidityUsd: 5_000,
 			},
+			{
+				...valid,
+				conditionId: cid(23),
+				sport: "cricbbl",
+				eventSlug: "cricbbl-g2",
+				liquidityUsd: 2_999,
+			},
+			// Empty sport or marketType never passes admission
+			{ ...valid, conditionId: cid(24), sport: "   " },
+			{ ...valid, conditionId: cid(25), marketType: "" },
 		];
 		const res = rankMarkets({
 			markets: cases,
 			nowMs: NOW,
-			liveSlots: 10,
+			liveSlots: 20,
 			paperSlots: 10,
 			held: [],
 		});
-		expect(res.admit).toEqual([cid(1), cid(19), cid(21), cid(22)]);
-		expect(res.ranked.map((m) => m.conditionId)).toEqual([
-			cid(1),
-			cid(19),
-			cid(21),
-			cid(22),
-		]);
+		expect(new Set(res.admit)).toEqual(
+			new Set([1, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].map(cid)),
+		);
+		for (const rejectedId of [2, 3, 4, 5, 6, 7, 8, 9, 10, 23, 24, 25].map(
+			cid,
+		)) {
+			expect(res.admit).not.toContain(rejectedId);
+		}
+
+		// Optional config blocklists/tiers still enforce overrides when explicitly supplied
+		const overriddenConfig = {
+			...MARKET_RANKER_CONFIG,
+			blockedSports: ["dota2", "isp"],
+			blockedMarketPairs: ["nba:totals"],
+			coreAllowedMarketPairs: ["soccer:moneyline"],
+			minMajorFallbackLiquidityUsd: 5_000,
+		};
+		expect(
+			isMarketAdmissibleForV1(
+				cases[10] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
+		).toBe(false); // isp- slug override blocked
+		expect(
+			isMarketAdmissibleForV1(
+				cases[14] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
+		).toBe(false); // dota2 override blocked
+		expect(
+			isMarketAdmissibleForV1(
+				cases[15] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
+		).toBe(false); // nba:totals override blocked
+		expect(
+			isMarketAdmissibleForV1(
+				cases[19] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
+		).toBe(false); // $3k fallback fails explicit $5k fallback override
+		expect(isMarketAdmissibleForV1(valid, NOW, overriddenConfig)).toBe(true); // core pair still admits at $3k
+		expect(
+			isMarketAdmissibleForV1(valid, NOW, {
+				...MARKET_RANKER_CONFIG,
+				minLiquidityUsd: 10_000,
+			}),
+		).toBe(false); // empty coreAllowedMarketPairs reads uniform minLiquidityUsd
 	});
 
-	it("skips minVolumeUsd in admissionStage=pre_start while keeping liquidity, spread, odds, and blocklist gates (bug.5163)", () => {
+	it("skips minVolumeUsd in admissionStage=pre_start while keeping $3k liquidity, spread, and odds gates across all sports (bug.5163, task.1791071115)", () => {
 		const cbbLowVol: MarketRankInput = {
 			conditionId: cid(1),
 			eventSlug: "cbb-lowvol-2026-12-16",
@@ -494,19 +754,19 @@ describe("rankMarkets", () => {
 			volumeUsd: null,
 			liquidityUsd: 115_000,
 		};
-		const thinFallback: MarketRankInput = {
+		const thinBelowFloor: MarketRankInput = {
 			...cbbLowVol,
 			conditionId: cid(3),
-			liquidityUsd: 9_999,
+			liquidityUsd: 2_999,
 		};
-		const blockedLowVol: MarketRankInput = {
+		const dota2LowVol: MarketRankInput = {
 			...cbbLowVol,
 			conditionId: cid(4),
 			sport: "dota2",
 			eventSlug: "dota2-a-b",
 			liquidityUsd: 500_000,
 		};
-		// Live mode still requires >= $5,000 volume; pre_start admits high-liquidity pre-tip games cleanly.
+		// Live mode requires >= $5,000 volume; pre_start admits high-liquidity pre-tip games across sports uniformly.
 		expect(isMarketAdmissibleForV1(cbbLowVol, NOW)).toBe(false);
 		expect(
 			isMarketAdmissibleForV1(
@@ -526,7 +786,7 @@ describe("rankMarkets", () => {
 		).toBe(true);
 		expect(
 			isMarketAdmissibleForV1(
-				thinFallback,
+				thinBelowFloor,
 				NOW,
 				MARKET_RANKER_CONFIG,
 				"pre_start",
@@ -534,22 +794,22 @@ describe("rankMarkets", () => {
 		).toBe(false);
 		expect(
 			isMarketAdmissibleForV1(
-				blockedLowVol,
+				dota2LowVol,
 				NOW,
 				MARKET_RANKER_CONFIG,
 				"pre_start",
 			),
-		).toBe(false);
+		).toBe(true);
 
 		const preStart = rankMarkets({
-			markets: [cbbLowVol, nbaZeroVol, thinFallback, blockedLowVol],
+			markets: [cbbLowVol, nbaZeroVol, thinBelowFloor, dota2LowVol],
 			nowMs: NOW,
 			liveSlots: 5,
 			paperSlots: 0,
 			held: [],
 			admissionStage: "pre_start",
 		});
-		expect(preStart.admit).toEqual([cid(1), cid(2)]);
+		expect(new Set(preStart.admit)).toEqual(new Set([cid(1), cid(2), cid(4)]));
 	});
 
 	it("never allows excluded high-score non-held markets to displace held markets into false hysteresis strikes", () => {
@@ -565,20 +825,124 @@ describe("rankMarkets", () => {
 			liquidityUsd: 800,
 			startedAtMs: NOW - 100 * 60_000,
 		};
-		const excludedHighVolume = Array.from({ length: 10 }, (_, idx) => ({
-			conditionId: cid(10 + idx),
-			eventSlug: `isp-team${idx}-2026-12-15`,
-			sport: "soccer",
-			marketType: "moneyline",
-			negRisk: false,
-			volumeUsd: 5_000_000,
-			bestBid: 0.49,
-			bestAsk: 0.5,
-			liquidityUsd: 500_000,
-			startedAtMs: NOW - 10 * 60_000,
-		}));
+		const excludedDistractors: MarketRankInput[] = [
+			// 9c spread (> 8c admission gate)
+			{
+				conditionId: cid(10),
+				eventSlug: "epl-wide-2026-12-15",
+				sport: "soccer",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.45,
+				bestAsk: 0.54,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			// 80m elapsed (> 75m admission gate)
+			{
+				conditionId: cid(11),
+				eventSlug: "epl-late-2026-12-15",
+				sport: "soccer",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 80 * 60_000,
+			},
+			// $2,999 liquidity (< $3k admission gate)
+			{
+				conditionId: cid(12),
+				eventSlug: "nba-thin-2026-12-15",
+				sport: "nba",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 2_999,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			// Extreme 0.87 mid (> 0.80 admission gate)
+			{
+				conditionId: cid(13),
+				eventSlug: "cbb-extreme-2026-12-15",
+				sport: "cbb",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.85,
+				bestAsk: 0.89,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			// $4,999 live volume (< $5k admission gate)
+			{
+				conditionId: cid(14),
+				eventSlug: "nhl-lowvol-2026-12-15",
+				sport: "nhl",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 4_999,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			// Additional >X+5 distractors (9 total > rank 6 cutoff): wide spread, late clock, empty sport/type
+			{
+				conditionId: cid(15),
+				eventSlug: "nba-wide-2026-12-15",
+				sport: "nba",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.45,
+				bestAsk: 0.54,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			{
+				conditionId: cid(16),
+				eventSlug: "cbb-late-2026-12-15",
+				sport: "cbb",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 80 * 60_000,
+			},
+			{
+				conditionId: cid(17),
+				eventSlug: "unknown-sport-2026-12-15",
+				sport: "   ",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			{
+				conditionId: cid(18),
+				eventSlug: "unknown-type-2026-12-15",
+				sport: "soccer",
+				marketType: "",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+		];
 		const res = rankMarkets({
-			markets: [heldValid, ...excludedHighVolume],
+			markets: [heldValid, ...excludedDistractors],
 			nowMs: NOW,
 			liveSlots: 1,
 			paperSlots: 3,
@@ -610,19 +974,19 @@ describe("rankMarkets", () => {
 			// Just outside mid bounds (0.195, 0.805) -> rejected
 			{ ...base, conditionId: cid(3), bestBid: 0.175, bestAsk: 0.215 },
 			{ ...base, conditionId: cid(4), bestBid: 0.785, bestAsk: 0.825 },
-			// Unrounded 4.004c spread (rounds to 4.00) -> rejected by raw spread check
-			{ ...base, conditionId: cid(5), bestBid: 0.48, bestAsk: 0.52004 },
+			// Unrounded 8.004c spread (rounds to 8.00) -> rejected by raw spread check
+			{ ...base, conditionId: cid(5), bestBid: 0.46, bestAsk: 0.54004 },
 			// Elapsed 75m + 1ms -> rejected; pre-game startedAtMs > nowMs -> admitted
 			{ ...base, conditionId: cid(6), startedAtMs: NOW - 75 * 60_000 - 1 },
 			{ ...base, conditionId: cid(7), startedAtMs: NOW + 10 * 60_000 },
-			// Multi-hyphen blocked slug tagged as soccer & disallowed soccer:totals
+			// Multi-hyphen slug & soccer:totals share uniform $3k admission
 			{
 				...base,
 				conditionId: cid(8),
 				eventSlug: "table-tennis-a-b-2026-12-15",
 			},
 			{ ...base, conditionId: cid(9), marketType: "totals" },
-			// Uppercase sport + Tier-1 nba:spreads + Tier-2 nfl/mlb/cfb moneylines
+			// Uppercase sport + nba:spreads + nfl/mlb moneylines share uniform admission
 			{
 				...base,
 				conditionId: cid(10),
@@ -657,7 +1021,16 @@ describe("rankMarkets", () => {
 			held: [],
 		});
 		expect(new Set(out.admit)).toEqual(
-			new Set([cid(1), cid(2), cid(7), cid(10), cid(11), cid(12)]),
+			new Set([
+				cid(1),
+				cid(2),
+				cid(7),
+				cid(8),
+				cid(9),
+				cid(10),
+				cid(11),
+				cid(12),
+			]),
 		);
 		const nbaRow = out.ranked.find((m) => m.conditionId === cid(10));
 		expect(nbaRow?.priorCents).toBe(0.38);
@@ -849,7 +1222,7 @@ describe("ranked_universe lane selector", () => {
 		};
 		const clock = { ms: NOW };
 		const live = fixture30();
-		const entry = entryFixture(live.slice(0, 6), clock);
+		const entry = entryFixture(live.slice(0, 10), clock);
 		let listed = live.map(
 			(market) => entry.witnesses.get(market.conditionId) ?? market,
 		);
@@ -908,11 +1281,11 @@ describe("ranked_universe lane selector", () => {
 		await lane.setExecution(true);
 		await settle();
 		clock.ms += 1_000;
-		for (const n of [6, 5, 4]) entry.transition(cid(n));
+		for (const n of [6, 10, 9]) entry.transition(cid(n));
 		listed = live;
 		lines.length = 0;
 		await run();
-		expect(started).toEqual([6, 5, 4].map(cid));
+		expect(started).toEqual([6, 10, 9].map(cid));
 		expect(rankLines()).toHaveLength(1);
 		expect(rankLines()[0]).toMatchObject({
 			ranker_version: "market-ranker/v1",
@@ -924,7 +1297,7 @@ describe("ranked_universe lane selector", () => {
 			eligible: 23,
 			excluded_count: 7,
 			excluded_by_reason: expect.objectContaining({ soccer_draw: 1 }),
-			paper: [3, 2].map(cid),
+			paper: [5, 8].map(cid),
 		});
 		const chosen = rankLines()[0]?.chosen as Array<Record<string, unknown>>;
 		expect(chosen[0]).toMatchObject({
@@ -955,8 +1328,8 @@ describe("ranked_universe lane selector", () => {
 				strikes: 3,
 			}),
 		);
-		entry.transition(cid(3));
-		expect(started).toEqual([6, 5, 4, 3].map(cid));
+		entry.transition(cid(5));
+		expect(started).toEqual([6, 10, 9, 5].map(cid));
 		expect(rankLines()).toHaveLength(4);
 		await lane.stop();
 	});

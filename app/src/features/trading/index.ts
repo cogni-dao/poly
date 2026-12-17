@@ -44,6 +44,14 @@ export {
 	type DecisionRowWriter,
 } from "./decision-batch-writer";
 export {
+	createFeeProvenanceReconciler,
+	extractConditionIdFromFill,
+	FEE_PROVENANCE_DEFAULTS,
+	type FeeProvenanceReconciler,
+	type FeeProvenanceReconcilerDeps,
+	type FeeProvenanceTickSummary,
+} from "./fee-provenance-reconciler";
+export {
 	finalCancellationObservation,
 	isLedgerPositionClosed,
 	isLedgerPositionStatus,
@@ -74,6 +82,8 @@ export {
 } from "./ledger-timing";
 export {
 	createOrderLedger,
+	extractVenueFillRole,
+	mergeVenueFillRole,
 	type OrderLedgerDeps,
 	SNAPSHOT_DEDUP_ROW_CAP,
 	SNAPSHOT_DEDUP_WINDOW_DAYS,
@@ -89,8 +99,11 @@ export {
 	type LedgerPositionLifecycle,
 	type LedgerRow,
 	type LedgerStatus,
+	type ListLiveFillsMissingFeeProvenanceInput,
+	type ListLiveFillsMissingFeeProvenanceResult,
 	type ListOpenOrPendingOptions,
 	type ListRecentOptions,
+	type LiveFillMissingFeeProvenanceRow,
 	type MarketExposureRow,
 	type NonExecutionProof,
 	type OpenOrderRow,
@@ -99,6 +112,10 @@ export {
 	type PositionIntentAggregate,
 	type QuotePendingInput,
 	type RecordDecisionInput,
+	type RecordLiveFillFeeProvenanceInput,
+	type RecordLiveFillFeeProvenanceOutcome,
+	type RecordLiveFillFeeProvenanceRetryInput,
+	type RecordLiveFillFeeProvenanceRetryResult,
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 	SELF_MANAGED_SWEEP_AFTER_MINUTES,
 	type StateSnapshot,
@@ -107,6 +124,7 @@ export {
 	type TenantScopedRecordDecisionInput,
 	type UpdateStatusInput,
 	type VenueCancelFinalObservation,
+	type VenueFillRole,
 	type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 export {

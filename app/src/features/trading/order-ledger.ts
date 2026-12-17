@@ -51,9 +51,11 @@ import { isFixedQualificationReservation } from "@/features/deploy-qualification
 import {
 	acceptedReservation,
 	activeRestingPosition,
+	feeProvenanceRetryReadySql,
 	finalCancellationCost,
 	finalCancellationProven,
 	intendedReservation,
+	missingLiveFillFeeProvenance,
 	nonExecutionProven,
 	notPositionTerminal,
 	pendingCutoffSql,
@@ -89,9 +91,12 @@ import {
 	type LedgerPositionLifecycle,
 	type LedgerRow,
 	type LedgerStatus,
+	type ListLiveFillsMissingFeeProvenanceInput,
+	type ListLiveFillsMissingFeeProvenanceResult,
 	type ListOpenOrPendingOptions,
 	type ListRecentOptions,
 	type ListTenantPositionsOptions,
+	type LiveFillMissingFeeProvenanceRow,
 	type MarketExposureRow,
 	type MarkPositionClosedByAssetInput,
 	type MarkPositionLifecycleByAssetInput,
@@ -104,6 +109,10 @@ import {
 	type PositionIntentAggregate,
 	type QuotePendingInput,
 	type RecordDecisionInput,
+	type RecordLiveFillFeeProvenanceInput,
+	type RecordLiveFillFeeProvenanceOutcome,
+	type RecordLiveFillFeeProvenanceRetryInput,
+	type RecordLiveFillFeeProvenanceRetryResult,
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 	SELF_MANAGED_SWEEP_AFTER_MINUTES,
 	type StateSnapshot,
@@ -113,6 +122,7 @@ import {
 	type TenantScopedInsertPendingInput,
 	type TenantScopedRecordDecisionInput,
 	type UpdateStatusInput,
+	type VenueFillRole,
 } from "./order-ledger.types";
 import { noteLedgerInsertMs } from "./place-timing";
 
@@ -1712,6 +1722,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		total_shares?: number;
 		fees_usdc?: number;
 		realized_fill_source?: "clob_associated_trades" | "paper_order_receipt";
+		venue_fill_role?: VenueFillRole;
 	};
 
 	// Historical paper receipts predate the explicit source. Only markOrderId
@@ -1835,7 +1846,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		},
 		observation: FillAccountingObservation,
 	): {
-		columns: Partial<Record<"price" | "shares" | "feesUsdc", string>>;
+		columns: {
+			price?: string;
+			shares?: string;
+			feesUsdc?: string | null;
+		};
 		attributes: Record<string, unknown>;
 	} | null {
 		// Cumulative verified spend cannot fall as shares grow. Retain the whole
@@ -1882,21 +1897,105 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			incomingVerified &&
 			!hasAuthoritativeFill(current) &&
 			incomingQuantity >= currentQuantity;
-		if (!isHigherAccepted && !isSourceUpgrade) return null;
+
+		const currentRole = extractVenueFillRole(attributes);
+		const incomingProvenanceRole =
+			current.mode === "live" &&
+			observation.realized_fill_source === "clob_associated_trades"
+				? observation.venue_fill_role
+				: undefined;
+		const nextRole =
+			incomingProvenanceRole !== undefined
+				? mergeVenueFillRole(
+						currentRole,
+						attributes.fee_provenance_source,
+						incomingProvenanceRole,
+					)
+				: undefined;
+
+		const savedFeeNum =
+			current.feesUsdc !== null && current.feesUsdc !== undefined
+				? Number(current.feesUsdc)
+				: Number.NaN;
+		const hasPositiveRecordedFee =
+			Number.isFinite(savedFeeNum) && savedFeeNum > 0;
+		const hasNonPositiveRecordedFee =
+			current.feesUsdc !== null &&
+			current.feesUsdc !== undefined &&
+			Number.isFinite(savedFeeNum) &&
+			savedFeeNum <= 0;
+
+		const needsProvenanceAttr =
+			nextRole !== undefined &&
+			(attributes.fee_provenance_source !== "clob_associated_trades" ||
+				attributes.venue_fill_role !== nextRole);
+		const needsMakerZeroFee =
+			nextRole === "maker" &&
+			!hasPositiveRecordedFee &&
+			(current.feesUsdc === null ||
+				(hasNonPositiveRecordedFee && savedFeeNum !== 0));
+		const needsNonMakerFeeClear =
+			nextRole !== undefined &&
+			nextRole !== "maker" &&
+			hasNonPositiveRecordedFee;
+
+		const isProvenanceEnrichment =
+			nextRole !== undefined &&
+			incomingQuantity === currentQuantity &&
+			(needsProvenanceAttr || needsMakerZeroFee || needsNonMakerFeeClear);
+
+		if (!isHigherAccepted && !isSourceUpgrade && !isProvenanceEnrichment)
+			return null;
+
+		const updateFillColumns = isHigherAccepted || isSourceUpgrade;
+		const feeColumns: { feesUsdc?: string | null } = {};
+		if (
+			typeof observation.fees_usdc === "number" &&
+			Number.isFinite(observation.fees_usdc)
+		) {
+			if (
+				current.mode === "live" &&
+				observation.fees_usdc <= 0 &&
+				hasPositiveRecordedFee
+			) {
+				// Preserve positive recorded fee on live rows.
+			} else if (
+				nextRole !== undefined &&
+				nextRole !== "maker" &&
+				observation.fees_usdc <= 0
+			) {
+				if (hasNonPositiveRecordedFee) feeColumns.feesUsdc = null;
+			} else {
+				feeColumns.feesUsdc = observation.fees_usdc.toString();
+			}
+		} else if (!hasPositiveRecordedFee && nextRole !== undefined) {
+			if (nextRole === "maker") {
+				feeColumns.feesUsdc = "0";
+			} else if (hasNonPositiveRecordedFee) {
+				feeColumns.feesUsdc = null;
+			}
+		}
 
 		return {
 			columns: {
-				price: incomingPrice.toString(),
-				shares: incomingShares.toString(),
-				...(typeof observation.fees_usdc === "number" &&
-				Number.isFinite(observation.fees_usdc)
-					? { feesUsdc: observation.fees_usdc.toString() }
+				...(updateFillColumns
+					? {
+							price: incomingPrice.toString(),
+							shares: incomingShares.toString(),
+						}
 					: {}),
+				...feeColumns,
 			},
 			attributes: {
-				filled_size_usdc: incomingCost,
-				...(incomingVerified
+				...(updateFillColumns ? { filled_size_usdc: incomingCost } : {}),
+				...(updateFillColumns && incomingVerified
 					? { realized_fill_source: observation.realized_fill_source }
+					: {}),
+				...(nextRole !== undefined
+					? {
+							venue_fill_role: nextRole,
+							fee_provenance_source: "clob_associated_trades",
+						}
 					: {}),
 			},
 		};
@@ -1919,6 +2018,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		const realizedFillSource =
 			params.receipt.attributes?.realizedFillSource === "clob_associated_trades"
 				? "clob_associated_trades"
+				: undefined;
+		const venueFillRole =
+			realizedFillSource === "clob_associated_trades"
+				? extractVenueFillRole(params.receipt.attributes)
 				: undefined;
 		// story.5041 — initial GTC resting acks carry zero realized fill/cost.
 		// Collapsing them into ONE atomic UPDATE avoids 5 serial RTTs holding the
@@ -2067,6 +2170,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 									"paper_order_receipt")
 						? { realized_fill_source: "paper_order_receipt" as const }
 						: {}),
+				...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
 			});
 			if (
 				!terminalFillAccountingAccepted(current, params.receipt, fill, status)
@@ -2997,6 +3101,412 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				rows_never_synced: Number(row?.never_synced ?? 0),
 			};
 		},
+
+		async listLiveFillsMissingFeeProvenance(
+			opts: ListLiveFillsMissingFeeProvenanceInput = {},
+		): Promise<ListLiveFillsMissingFeeProvenanceResult> {
+			const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 100)));
+			const maxAccounts = Math.max(
+				1,
+				Math.min(50, Math.floor(opts.maxAccounts ?? 10)),
+			);
+			const nowIso = (opts.now ?? new Date()).toISOString();
+			const excludeIds = [
+				...new Set(
+					(opts.excludeAccountIds ?? []).filter((id) => id.trim().length > 0),
+				),
+			];
+			const baseWhere = and(
+				missingLiveFillFeeProvenance,
+				feeProvenanceRetryReadySql(nowIso),
+				...(excludeIds.length > 0
+					? [
+							sql`${polyCopyTradeFills.billingAccountId} NOT IN (${sql.join(
+								excludeIds.map((id) => sql`${id}`),
+								sql`, `,
+							)})`,
+						]
+					: []),
+			);
+
+			return runMakerReadTx(async (tx) => {
+				const afterCursor = opts.afterBillingAccountId?.trim() || null;
+				const seenAccounts: string[] = [];
+				if (afterCursor) {
+					const tailAccounts = await tx
+						.selectDistinct({
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+						})
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								baseWhere,
+								sql`${polyCopyTradeFills.billingAccountId} > ${afterCursor}`,
+							),
+						)
+						.orderBy(polyCopyTradeFills.billingAccountId)
+						.limit(maxAccounts);
+					for (const accountRow of tailAccounts) {
+						seenAccounts.push(accountRow.billingAccountId);
+					}
+				}
+				if (seenAccounts.length < maxAccounts) {
+					const wrapAccounts = await tx
+						.selectDistinct({
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+						})
+						.from(polyCopyTradeFills)
+						.where(
+							afterCursor
+								? and(
+										baseWhere,
+										sql`${polyCopyTradeFills.billingAccountId} <= ${afterCursor}`,
+									)
+								: baseWhere,
+						)
+						.orderBy(polyCopyTradeFills.billingAccountId)
+						.limit(maxAccounts - seenAccounts.length);
+					for (const accountRow of wrapAccounts) {
+						if (!seenAccounts.includes(accountRow.billingAccountId)) {
+							seenAccounts.push(accountRow.billingAccountId);
+						}
+					}
+				}
+				if (seenAccounts.length === 0) {
+					return { rows: [], nextAccountCursor: null };
+				}
+
+				const perAccountCap = Math.max(
+					10,
+					Math.ceil(limit / seenAccounts.length),
+				);
+				const rows: LiveFillMissingFeeProvenanceRow[] = [];
+				for (const accountId of seenAccounts) {
+					if (rows.length >= limit) break;
+					const accountLimit = Math.min(perAccountCap, limit - rows.length);
+					const accountRows = await tx
+						.select({
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+							targetId: polyCopyTradeFills.targetId,
+							fillId: polyCopyTradeFills.fillId,
+							clientOrderId: polyCopyTradeFills.clientOrderId,
+							orderId: polyCopyTradeFills.orderId,
+							marketId: polyCopyTradeFills.marketId,
+							shares: polyCopyTradeFills.shares,
+							price: polyCopyTradeFills.price,
+							feesUsdc: polyCopyTradeFills.feesUsdc,
+							observedAt: polyCopyTradeFills.observedAt,
+							createdAt: polyCopyTradeFills.createdAt,
+							attributes: polyCopyTradeFills.attributes,
+						})
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								eq(polyCopyTradeFills.billingAccountId, accountId),
+								missingLiveFillFeeProvenance,
+								feeProvenanceRetryReadySql(nowIso),
+							),
+						)
+						.orderBy(
+							desc(polyCopyTradeFills.observedAt),
+							desc(polyCopyTradeFills.clientOrderId),
+						)
+						.limit(accountLimit);
+
+					for (const r of accountRows) {
+						if (!r.orderId || r.shares === null) continue;
+						const parsedShares = Number(r.shares);
+						if (!Number.isFinite(parsedShares) || parsedShares <= 0) continue;
+						const attrs =
+							r.attributes && typeof r.attributes === "object"
+								? (r.attributes as Record<string, unknown>)
+								: null;
+						const attempts =
+							typeof attrs?.fee_provenance_attempts === "number" &&
+							Number.isFinite(attrs.fee_provenance_attempts)
+								? Math.max(0, Math.floor(attrs.fee_provenance_attempts))
+								: 0;
+						const transientFailures =
+							typeof attrs?.fee_provenance_transient_failures === "number" &&
+							Number.isFinite(attrs.fee_provenance_transient_failures)
+								? Math.max(
+										0,
+										Math.floor(attrs.fee_provenance_transient_failures),
+									)
+								: 0;
+						rows.push({
+							billing_account_id: r.billingAccountId,
+							target_id: r.targetId,
+							fill_id: r.fillId,
+							client_order_id: r.clientOrderId,
+							order_id: r.orderId,
+							market_id: r.marketId,
+							shares: parsedShares,
+							price: r.price !== null ? Number(r.price) : null,
+							fees_usdc: r.feesUsdc !== null ? Number(r.feesUsdc) : null,
+							observed_at: r.observedAt,
+							created_at: r.createdAt,
+							attributes: attrs,
+							attempts,
+							transient_failures: transientFailures,
+						});
+					}
+				}
+
+				return {
+					rows,
+					nextAccountCursor: seenAccounts[seenAccounts.length - 1] ?? null,
+				};
+			});
+		},
+
+		async recordLiveFillFeeProvenance(
+			input: RecordLiveFillFeeProvenanceInput,
+		): Promise<RecordLiveFillFeeProvenanceOutcome> {
+			return timeDbOnPool("service", (marks) =>
+				deps.db.transaction(async (tx: AnyDb) => {
+					marks.held();
+					await tx.execute(sql`SET LOCAL lock_timeout = '1000ms'`);
+					await tx.execute(sql`SET LOCAL statement_timeout = '2000ms'`);
+					const locked = await tx.execute(sql`
+						SELECT billing_account_id, client_order_id, order_id, mode, shares, fees_usdc, attributes
+						FROM ${polyCopyTradeFills}
+						WHERE ${polyCopyTradeFills.billingAccountId} = ${input.billingAccountId}
+							AND ${polyCopyTradeFills.clientOrderId} = ${input.clientOrderId}
+						FOR UPDATE SKIP LOCKED
+					`);
+					const row = (
+						locked as unknown as Array<{
+							billing_account_id: string;
+							client_order_id: string;
+							order_id: string | null;
+							mode: string;
+							shares: string | null;
+							fees_usdc: string | null;
+							attributes: Record<string, unknown> | null;
+						}>
+					)[0];
+					if (!row) return "skipped_ineligible";
+					if (row.mode !== "live" || row.order_id !== input.orderId) {
+						return "skipped_ineligible";
+					}
+					const attrs =
+						row.attributes && typeof row.attributes === "object"
+							? row.attributes
+							: {};
+					if (String(attrs.fee_provenance_exhausted ?? "") === "true") {
+						return "skipped_ineligible";
+					}
+					const savedFeeNum =
+						row.fees_usdc !== null && row.fees_usdc !== undefined
+							? Number(row.fees_usdc)
+							: Number.NaN;
+					if (Number.isFinite(savedFeeNum) && savedFeeNum > 0) {
+						return "already_proven";
+					}
+					if (row.shares === null || row.shares === undefined) {
+						return "skipped_ineligible";
+					}
+					const rowSharesNum = Number(row.shares);
+					if (!Number.isFinite(rowSharesNum) || rowSharesNum <= 0) {
+						return "skipped_ineligible";
+					}
+					if (
+						!Number.isFinite(input.realizedShares) ||
+						input.realizedShares <= 0
+					) {
+						return "skipped_mismatch";
+					}
+					let rowQty: bigint;
+					let realizedQty: bigint;
+					try {
+						rowQty = persistedLedgerShares(row.shares);
+						realizedQty = persistedLedgerShares(input.realizedShares);
+					} catch {
+						return "skipped_mismatch";
+					}
+					if (rowQty <= 0n || rowQty !== realizedQty) {
+						return "skipped_mismatch";
+					}
+
+					const currentRole = extractVenueFillRole(attrs);
+					const nextRole = mergeVenueFillRole(
+						currentRole,
+						attrs.fee_provenance_source,
+						input.venueFillRole,
+					);
+					if (
+						String(attrs.post_only ?? "") === "true" &&
+						nextRole === "maker"
+					) {
+						return "already_proven";
+					}
+					const alreadySame =
+						attrs.fee_provenance_source === "clob_associated_trades" &&
+						currentRole === nextRole &&
+						(nextRole !== "maker" ||
+							(row.fees_usdc !== null && Number(row.fees_usdc) === 0));
+					if (alreadySame) {
+						return "already_proven";
+					}
+
+					const provenancePatch = {
+						venue_fill_role: nextRole,
+						fee_provenance_source: "clob_associated_trades",
+						fee_provenance_verified_at: input.verifiedAt.toISOString(),
+						fee_provenance_trade_ids: [...input.tradeIds],
+					};
+					const feeUpdate: { feesUsdc?: string | null } = {};
+					if (nextRole === "maker") {
+						feeUpdate.feesUsdc = "0";
+					} else if (row.fees_usdc !== null) {
+						feeUpdate.feesUsdc = null;
+					}
+
+					await tx
+						.update(polyCopyTradeFills)
+						.set({
+							...feeUpdate,
+							updatedAt: new Date(),
+							attributes: sql`(COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) - 'fee_provenance_next_retry_at' - 'fee_provenance_last_error' - 'fee_provenance_attempts' - 'fee_provenance_transient_failures') || ${JSON.stringify(provenancePatch)}::jsonb`,
+						})
+						.where(
+							and(
+								eq(polyCopyTradeFills.billingAccountId, input.billingAccountId),
+								eq(polyCopyTradeFills.clientOrderId, input.clientOrderId),
+							),
+						);
+
+					return nextRole === "maker" ? "stamped_maker" : "stamped_non_maker";
+				}),
+			);
+		},
+
+		async recordLiveFillFeeProvenanceRetry(
+			input: RecordLiveFillFeeProvenanceRetryInput,
+		): Promise<RecordLiveFillFeeProvenanceRetryResult> {
+			return timeDbOnPool("service", (marks) =>
+				deps.db.transaction(async (tx: AnyDb) => {
+					marks.held();
+					await tx.execute(sql`SET LOCAL lock_timeout = '1000ms'`);
+					await tx.execute(sql`SET LOCAL statement_timeout = '2000ms'`);
+					const locked = await tx.execute(sql`
+						SELECT billing_account_id, client_order_id, order_id, mode, shares, fees_usdc, attributes
+						FROM ${polyCopyTradeFills}
+						WHERE ${polyCopyTradeFills.billingAccountId} = ${input.billingAccountId}
+							AND ${polyCopyTradeFills.clientOrderId} = ${input.clientOrderId}
+						FOR UPDATE SKIP LOCKED
+					`);
+					const row = (
+						locked as unknown as Array<{
+							billing_account_id: string;
+							client_order_id: string;
+							order_id: string | null;
+							mode: string;
+							shares: string | null;
+							fees_usdc: string | null;
+							attributes: Record<string, unknown> | null;
+						}>
+					)[0];
+					if (!row) {
+						return {
+							applied: false,
+							exhausted: false,
+							attempts: 0,
+							transientFailures: 0,
+						};
+					}
+					const attrs =
+						row.attributes && typeof row.attributes === "object"
+							? row.attributes
+							: {};
+					const prevAttempts =
+						typeof attrs.fee_provenance_attempts === "number" &&
+						Number.isFinite(attrs.fee_provenance_attempts)
+							? Math.max(0, Math.floor(attrs.fee_provenance_attempts))
+							: 0;
+					const prevTransient =
+						typeof attrs.fee_provenance_transient_failures === "number" &&
+						Number.isFinite(attrs.fee_provenance_transient_failures)
+							? Math.max(0, Math.floor(attrs.fee_provenance_transient_failures))
+							: 0;
+					const rowSharesNum = row.shares !== null ? Number(row.shares) : 0;
+					const savedFeeNum =
+						row.fees_usdc !== null ? Number(row.fees_usdc) : 0;
+					const currentRole = extractVenueFillRole(attrs);
+					const alreadyProven =
+						String(attrs.post_only ?? "") === "true" ||
+						(Number.isFinite(savedFeeNum) && savedFeeNum > 0) ||
+						(attrs.fee_provenance_source === "clob_associated_trades" &&
+							currentRole !== undefined);
+					if (
+						row.mode !== "live" ||
+						row.order_id !== input.orderId ||
+						!Number.isFinite(rowSharesNum) ||
+						rowSharesNum <= 0 ||
+						String(attrs.fee_provenance_exhausted ?? "") === "true" ||
+						alreadyProven
+					) {
+						return {
+							applied: false,
+							exhausted: false,
+							attempts: prevAttempts,
+							transientFailures: prevTransient,
+						};
+					}
+
+					const reason = input.reason.slice(0, 200);
+					let attempts = prevAttempts;
+					let transientFailures = prevTransient;
+					let exhausted = false;
+					let patch: Record<string, unknown>;
+					if (input.permanentBudget) {
+						attempts = prevAttempts + 1;
+						const maxAttempts = Math.max(1, input.maxPermanentAttempts ?? 8);
+						exhausted = attempts >= maxAttempts;
+						patch = {
+							fee_provenance_attempts: attempts,
+							fee_provenance_last_error: reason,
+							...(exhausted
+								? { fee_provenance_exhausted: true }
+								: {
+										fee_provenance_next_retry_at:
+											input.nextRetryAt.toISOString(),
+									}),
+						};
+					} else {
+						transientFailures = prevTransient + 1;
+						patch = {
+							fee_provenance_transient_failures: transientFailures,
+							fee_provenance_next_retry_at: input.nextRetryAt.toISOString(),
+							fee_provenance_last_error: reason,
+						};
+					}
+
+					await tx
+						.update(polyCopyTradeFills)
+						.set({
+							updatedAt: new Date(),
+							attributes: exhausted
+								? sql`(COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) - 'fee_provenance_next_retry_at') || ${JSON.stringify(patch)}::jsonb`
+								: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
+						})
+						.where(
+							and(
+								eq(polyCopyTradeFills.billingAccountId, input.billingAccountId),
+								eq(polyCopyTradeFills.clientOrderId, input.clientOrderId),
+							),
+						);
+
+					return {
+						applied: true,
+						exhausted,
+						attempts,
+						transientFailures,
+					};
+				}),
+			);
+		},
 	};
 
 	return root;
@@ -3122,4 +3632,36 @@ function preserveTerminalLifecycle(next: LedgerPositionLifecycle) {
       THEN ${polyCopyTradeFills.positionLifecycle}
     ELSE ${next}
   END`;
+}
+
+/**
+ * bug.5162 — Extract validated venue execution role from receipt or ledger attributes.
+ */
+export function extractVenueFillRole(
+	attributes: Record<string, unknown> | null | undefined,
+): VenueFillRole | undefined {
+	if (!attributes || typeof attributes !== "object") return undefined;
+	const raw =
+		attributes.venueFillRole !== undefined
+			? attributes.venueFillRole
+			: attributes.venue_fill_role;
+	return raw === "maker" || raw === "taker" || raw === "mixed"
+		? raw
+		: undefined;
+}
+
+/**
+ * bug.5162 — Monotonic merge of CLOB trade execution roles (`{maker, taker} -> mixed`).
+ * Never downgrades `taker` or `mixed` back to `maker`.
+ */
+export function mergeVenueFillRole(
+	currentRole: VenueFillRole | undefined,
+	currentSource: unknown,
+	incomingRole: VenueFillRole,
+): VenueFillRole {
+	if (currentSource !== "clob_associated_trades" || !currentRole) {
+		return incomingRole;
+	}
+	if (currentRole === incomingRole) return currentRole;
+	return "mixed";
 }

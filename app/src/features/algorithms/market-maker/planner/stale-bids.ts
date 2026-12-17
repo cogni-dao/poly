@@ -10,11 +10,13 @@
  *   planner, so the planner digest covers it.
  * Invariants:
  *   - STALE_IS_FAIR_WITHIN_OFFSET — under `v1`, a bid is stale when
- *     `smoothedFair - o.limitPrice < tickSize - EPS || bestAsk <= o.limitPrice`.
- *     Under `v0`, a bid is stale when `legBidTicks` on the current book is
- *     below `o.limitPrice` or `bestAsk <= o.limitPrice`.
+ *     `effectiveFair - o.limitPrice < tickSize - EPS || bestAsk <= o.limitPrice`,
+ *     where `effectiveFair = min(smoothedFair, latestMid)` per leg
+ *     (`asymmetricCancelFairTicks`). Under `v0`, a bid is stale when
+ *     `legBidTicks` on the current book is below `o.limitPrice` or
+ *     `bestAsk <= o.limitPrice`.
  *   - SAME_RULE_NO_CHURN — a bid placed by `planTwoSidedQuotes` on this book is
- *     never flagged stale on placement (`smoothedFair - bid >= tickSize`).
+ *     never flagged stale on placement (`effectiveFair - bid >= tickSize`).
  *   - UNKNOWN_IS_NOT_STALE — a missing, stale (over 5 s), one-sided, crossed
  *     or off-grid book, unknown tick, or both spreads too wide names nothing;
  *     the queued evaluation then blocks or refuses and withdraws every owned
@@ -28,6 +30,8 @@
 
 import {
 	ageIsFresh,
+	asymmetricCancelFairTicks,
+	isV1BidStale,
 	legBidTicks,
 	MARKET_MAKER_STALE_AFTER_MS,
 	type MarketMakerCancel,
@@ -41,8 +45,6 @@ import {
 
 /** Version of this check; stamped on the eager decision row. */
 export const MARKET_MAKER_STALE_CHECK_VERSION = "market-maker/stale-bids-v1";
-
-const EPS = 1e-9;
 
 /**
  * Owned bids the latest book made stale, as cancel directives with reason
@@ -104,17 +106,20 @@ export function staleOwnedBids(
 			config.maxSpreadCents,
 		);
 		if (smoothed === null) return [];
-		const tickSize = 1 / scale;
-		const fairA = smoothed.rawFairATicks / scale;
-		const fairB = (scale - smoothed.rawFairATicks) / scale;
+		const [effFairATicks, effFairBTicks] = asymmetricCancelFairTicks(
+			smoothed,
+			scale,
+		);
+		const fairA = effFairATicks / scale;
+		const fairB = effFairBTicks / scale;
 		for (const order of input.ownOrders) {
 			const isA = order.tokenId === tokenA.tokenId;
 			if (!isA && order.tokenId !== tokenB.tokenId) continue;
 			const bid = toTicks(order.limitPrice, scale);
 			if (bid === null) continue;
 			const top = isA ? topA : topB;
-			const smoothedFair = isA ? fairA : fairB;
-			if (smoothedFair - order.limitPrice < tickSize - EPS || top.ask <= bid) {
+			const effectiveFair = isA ? fairA : fairB;
+			if (isV1BidStale(effectiveFair, order.limitPrice, bid, top.ask, scale)) {
 				stale.push({
 					orderId: order.orderId,
 					tokenId: order.tokenId,

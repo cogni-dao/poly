@@ -12,7 +12,13 @@
  * @public
  */
 
-import type { OrderIntent, OrderReceipt } from "@cogni/poly-market-provider";
+import type {
+	OrderIntent,
+	OrderReceipt,
+	VenueFillRole,
+} from "@cogni/poly-market-provider";
+
+export type { VenueFillRole };
 
 /** Canonical status set for `poly_copy_trade_fills.status` (migration 0027 CHECK). */
 export type LedgerStatus =
@@ -497,6 +503,8 @@ export interface UpdateStatusInput {
 	fees_usdc?: number;
 	/** Verified cumulative fill accounting source; absent means unverified. */
 	realized_fill_source?: "clob_associated_trades" | "paper_order_receipt";
+	/** Proven venue execution role when `realized_fill_source = "clob_associated_trades"`. */
+	venue_fill_role?: VenueFillRole;
 	/**
 	 * Machine-readable promotion reason stored in `attributes.reason`.
 	 * Used by the reconciler to distinguish "clob_not_found" cancelations from
@@ -534,6 +542,70 @@ export interface MarkPositionLifecycleByAssetInput {
 	lifecycle: LedgerPositionLifecycle;
 	updated_at: Date;
 	terminal_correction?: "redeem_reorg";
+}
+
+export interface LiveFillMissingFeeProvenanceRow {
+	billing_account_id: string;
+	target_id: string;
+	fill_id: string;
+	client_order_id: string;
+	order_id: string;
+	market_id: string;
+	shares: number;
+	price: number | null;
+	fees_usdc: number | null;
+	observed_at: Date;
+	created_at: Date;
+	attributes: Record<string, unknown> | null;
+	attempts: number;
+	transient_failures: number;
+}
+
+export interface ListLiveFillsMissingFeeProvenanceInput {
+	limit?: number;
+	maxAccounts?: number;
+	afterBillingAccountId?: string | null;
+	excludeAccountIds?: readonly string[];
+	now?: Date;
+}
+
+export interface ListLiveFillsMissingFeeProvenanceResult {
+	rows: LiveFillMissingFeeProvenanceRow[];
+	nextAccountCursor: string | null;
+}
+
+export interface RecordLiveFillFeeProvenanceInput {
+	billingAccountId: string;
+	clientOrderId: string;
+	orderId: string;
+	realizedShares: number;
+	venueFillRole: VenueFillRole;
+	tradeIds: readonly string[];
+	verifiedAt: Date;
+}
+
+export type RecordLiveFillFeeProvenanceOutcome =
+	| "stamped_maker"
+	| "stamped_non_maker"
+	| "already_proven"
+	| "skipped_ineligible"
+	| "skipped_mismatch";
+
+export interface RecordLiveFillFeeProvenanceRetryInput {
+	billingAccountId: string;
+	clientOrderId: string;
+	orderId: string;
+	permanentBudget: boolean;
+	reason: string;
+	nextRetryAt: Date;
+	maxPermanentAttempts?: number;
+}
+
+export interface RecordLiveFillFeeProvenanceRetryResult {
+	applied: boolean;
+	exhausted: boolean;
+	attempts: number;
+	transientFailures: number;
 }
 
 /**
@@ -994,6 +1066,17 @@ export interface OrderLedger {
 		algorithm_id: string;
 		since: Date;
 	}): Promise<AlgorithmExposureRow[]>;
+
+	/** Cross-tenant candidate scan + single-row provenance writers for self-healing fee provenance (bug.5162). */
+	listLiveFillsMissingFeeProvenance?(
+		opts?: ListLiveFillsMissingFeeProvenanceInput,
+	): Promise<ListLiveFillsMissingFeeProvenanceResult>;
+	recordLiveFillFeeProvenance?(
+		input: RecordLiveFillFeeProvenanceInput,
+	): Promise<RecordLiveFillFeeProvenanceOutcome>;
+	recordLiveFillFeeProvenanceRetry?(
+		input: RecordLiveFillFeeProvenanceRetryInput,
+	): Promise<RecordLiveFillFeeProvenanceRetryResult>;
 
 	/**
 	 * Overwrite `status` (and optionally `filled_size_usdc` / `order_id`) on

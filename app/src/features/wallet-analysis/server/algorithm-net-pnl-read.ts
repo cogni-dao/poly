@@ -105,7 +105,9 @@ export function algorithmNetPnlLookbackStart(windowStart: string): string {
  * recorded one (redeem's chain payout) or 1 for `winner` / 0 for `loser` (the CLOB writer
  * writes a terminal row only for a unique winner). A settled market conflicts when it has
  * more than one winner without a payout, no winner at all, or a token whose case-variant
- * rows disagree. Only live post-only rows are maker fills.
+ * rows disagree. Live maker fills come from placement-time `post_only = true`
+ * or verified `clob_associated_trades` rows with `venue_fill_role = 'maker'`
+ * (a `taker` or `mixed` trade role fails closed even if `post_only = true`).
  */
 export function algorithmNetPnlSelect(args: {
 	accountId: string;
@@ -125,8 +127,25 @@ export function algorithmNetPnlSelect(args: {
 					regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
 				NULLIF(${f.attributes}->>'token_id', '') AS token_id,
 				${f.attributes}->>'side' AS side,
-				-- An absent stamp is NOT maker evidence: NULL must never fall through to a fee of 0.
-				COALESCE(${f.mode} = 'live' AND ${f.attributes}->>'post_only' = 'true', false) AS live_maker,
+				-- Live maker provenance comes either from placement-time post_only = true
+				-- OR verified CLOB trade receipts (venue_fill_role = 'maker' under
+				-- clob_associated_trades). An absent stamp or contradictory
+				-- post_only = true paired with taker/mixed venue execution fails closed.
+				COALESCE(
+					${f.mode} = 'live'
+					AND (
+						COALESCE(${f.attributes}->>'post_only', '') = 'true'
+						OR (
+							COALESCE(${f.attributes}->>'fee_provenance_source', '') = 'clob_associated_trades'
+							AND COALESCE(${f.attributes}->>'venue_fill_role', '') = 'maker'
+						)
+					)
+					AND NOT (
+						COALESCE(${f.attributes}->>'fee_provenance_source', '') = 'clob_associated_trades'
+						AND COALESCE(${f.attributes}->>'venue_fill_role', '') IN ('taker', 'mixed')
+					),
+					false
+				) AS live_maker,
 				${f.price} AS price,
 				${f.shares} AS shares,
 				${f.feesUsdc} AS fees_usdc,

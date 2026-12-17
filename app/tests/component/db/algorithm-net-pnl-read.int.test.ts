@@ -22,6 +22,7 @@
 
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
 import { polyMarketOutcomes } from "@cogni/poly-db-schema/trader-activity";
 import {
@@ -33,8 +34,10 @@ import {
 	seedAccountGrant,
 } from "@tests/_fixtures/db/account-grants";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
+import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
@@ -47,8 +50,14 @@ import {
 	algorithmNetPnlAccountReadHandler,
 	executeAccountRead,
 } from "@/features/capability-plane";
+import { createOrderLedger } from "@/features/trading/order-ledger";
 import { algorithmNetPnlSelect } from "@/features/wallet-analysis/server/algorithm-net-pnl-read";
+import {
+	feeProvenanceRetryReadySql,
+	missingLiveFillFeeProvenance,
+} from "@/shared/db/order-ledger-predicates";
 import { billingAccounts, users } from "@/shared/db/schema";
+import { prepareHydrationIndexes } from "../../../../scripts/db/poly-hydration-indexes.mjs";
 
 const hex40 = () => `0x${randomUUID().replaceAll("-", "")}${"0".repeat(8)}`;
 const hash = () => `sha256:${randomUUID().replaceAll("-", "").repeat(2)}`;
@@ -1559,5 +1568,758 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 				sql`DELETE FROM agent_roles WHERE id = ${grantId} OR id = ${otherGrantId ?? grantId}`,
 			);
 		}
+	});
+
+	describe("self-healing fee provenance and 0125 partial index (bug.5162)", () => {
+		it("builds and verifies poly_copy_trade_fills_fee_provenance_missing_idx via prepareHydrationIndexes", async () => {
+			const client = await getAppDb().$client.reserve();
+			const folder = fileURLToPath(
+				new URL("../../../src/adapters/server/db/migrations", import.meta.url),
+			);
+			const entries = JSON.parse(
+				readFileSync(`${folder}/0125_hydration-indexes.json`, "utf8"),
+			) as Array<{ name: string; definition: string; ddlHash: string }>;
+			const statements = readFileSync(
+				`${folder}/0125_goofy_onslaught.sql`,
+				"utf8",
+			).split("--> statement-breakpoint");
+			try {
+				for (const entry of entries) {
+					await client.unsafe(`DROP INDEX CONCURRENTLY public."${entry.name}"`);
+				}
+				await prepareHydrationIndexes(client, folder);
+				for (const entry of entries) {
+					const [state] = await client`
+						SELECT i.indisvalid, i.indisready, i.indislive,
+							pg_get_indexdef(i.indexrelid) AS definition,
+							obj_description(i.indexrelid, 'pg_class') AS marker
+						FROM pg_index i
+						WHERE i.indexrelid = to_regclass(${`public.${entry.name}`})
+					`;
+					expect(state).toMatchObject({
+						indisvalid: true,
+						indisready: true,
+						indislive: true,
+						definition: entry.definition,
+						marker: `poly-murmur:bug.5162:${entry.ddlHash}`,
+					});
+				}
+				await prepareHydrationIndexes(client, folder);
+			} finally {
+				for (const statement of statements) {
+					if (statement.trim()) await client.unsafe(statement);
+				}
+				await prepareHydrationIndexes(client, folder);
+				await client`RESET lock_timeout`;
+				await client`RESET statement_timeout`;
+				client.release();
+			}
+		}, 60_000);
+
+		it("uses poly_copy_trade_fills_fee_provenance_missing_idx in EXPLAIN, rotates ready accounts without starvation, and enforces serviceDb lock guards", async () => {
+			const seed = getSeedDb();
+			const silentLogger = pino({ enabled: false });
+			const ledger = createOrderLedger({
+				db: seed as unknown as PostgresJsDatabase<Record<string, unknown>>,
+				readDb: seed as unknown as PostgresJsDatabase<Record<string, unknown>>,
+				hotDb: seed as unknown as PostgresJsDatabase<Record<string, unknown>>,
+				logger: silentLogger,
+				resolveExecutionMode: async () => "live",
+			});
+
+			const ownerIds = Array.from({ length: 12 }, () => randomUUID());
+			const accountIds = Array.from({ length: 12 }, () => randomUUID()).sort();
+			const acctAt = (idx: number): string => {
+				const v = accountIds[idx];
+				if (!v) throw new Error(`missing accountIds[${idx}]`);
+				return v;
+			};
+			const ownerAt = (idx: number): string => {
+				const v = ownerIds[idx];
+				if (!v) throw new Error(`missing ownerIds[${idx}]`);
+				return v;
+			};
+			const listMissingFn = ledger.listLiveFillsMissingFeeProvenance;
+			const recordProvFn = ledger.recordLiveFillFeeProvenance;
+			const recordRetryFn = ledger.recordLiveFillFeeProvenanceRetry;
+			if (!listMissingFn || !recordProvFn || !recordRetryFn) {
+				throw new Error("OrderLedger provenance methods missing");
+			}
+			const mktCond = `0x${tag}5162${"1".repeat(48)}`;
+
+			try {
+				await seed.insert(users).values(
+					ownerIds.map((id) => ({
+						id,
+						name: `prov-${id}`,
+						walletAddress: hex40(),
+					})),
+				);
+				await seed.insert(billingAccounts).values(
+					accountIds.map((id, i) => ({
+						id,
+						ownerUserId: ownerAt(i),
+						balanceCredits: 0n,
+					})),
+				);
+
+				// Seed 600 non-matching historical rows first so PG planner reflects realistic heap cost.
+				await seed.execute(sql`
+					INSERT INTO poly_copy_trade_fills (billing_account_id, created_by_user_id, target_id, fill_id, market_id, observed_at, client_order_id, order_id, status, mode, algorithm_id, algorithm_version_id, config_hash, input_snapshot_id, assignment_id, correlation_id, price, shares, fees_usdc, attributes)
+					SELECT ${accountIds[0]}, ${ownerIds[0]}, ${TARGET}, ${`noise-${tag}-`} || n, ${`prediction-market:polymarket:${mktCond}`},
+						now() - interval '2 days', ${`noise-coid-${tag}-`} || n, ${`noise-ord-${tag}-`} || n, 'filled', 'live', ${MAKER}, ${hash()}, ${hash()}, ${hash()}, ${`assign-${tag}`}, ${`corr-noise-${tag}-`} || n, 0.5, 5, 0,
+						'{"post_only": true}'::jsonb
+					FROM generate_series(1, 600) n
+				`);
+
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+
+				// 1) Empty steady-state EXPLAIN must use partial index with zero Seq Scan.
+				const dialect = new PgDialect();
+				const nowIso = new Date().toISOString();
+				const step2Empty = dialect.sqlToQuery(
+					sql`SELECT client_order_id FROM ${polyCopyTradeFills}
+						WHERE ${polyCopyTradeFills.billingAccountId} = ${acctAt(11)}
+							AND ${missingLiveFillFeeProvenance}
+							AND ${feeProvenanceRetryReadySql(nowIso)}
+						ORDER BY ${desc(polyCopyTradeFills.observedAt)}, ${desc(polyCopyTradeFills.clientOrderId)}
+						LIMIT 10`,
+				);
+				const emptyPlanRaw = await seed.$client.unsafe(
+					`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step2Empty.sql}`,
+					step2Empty.params as never[],
+				);
+				const extractRootPlan = (raw: unknown): Record<string, unknown> => {
+					const plan = (
+						raw as Array<{
+							"QUERY PLAN"?: Array<{ Plan?: Record<string, unknown> }>;
+						}>
+					)[0]?.["QUERY PLAN"]?.[0]?.Plan;
+					if (!plan) throw new Error("missing EXPLAIN root Plan");
+					return plan;
+				};
+				const walkPlan = (
+					node: Record<string, unknown>,
+				): Array<Record<string, unknown>> => [
+					node,
+					...(
+						(node.Plans as Array<Record<string, unknown>> | undefined) ?? []
+					).flatMap(walkPlan),
+				];
+				const emptyNodes = walkPlan(extractRootPlan(emptyPlanRaw));
+				expect(
+					emptyNodes.some(
+						(n) =>
+							n["Index Name"] ===
+							"poly_copy_trade_fills_fee_provenance_missing_idx",
+					),
+				).toBe(true);
+				expect(
+					emptyNodes.some(
+						(n) =>
+							n["Node Type"] === "Seq Scan" &&
+							n["Relation Name"] === "poly_copy_trade_fills",
+					),
+				).toBe(false);
+
+				const step1Empty = dialect.sqlToQuery(
+					sql`SELECT DISTINCT ${polyCopyTradeFills.billingAccountId} FROM ${polyCopyTradeFills}
+						WHERE ${missingLiveFillFeeProvenance}
+							AND ${feeProvenanceRetryReadySql(nowIso)}
+						ORDER BY ${polyCopyTradeFills.billingAccountId}
+						LIMIT 10`,
+				);
+				const step1PlanRaw = await seed.$client.unsafe(
+					`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step1Empty.sql}`,
+					step1Empty.params as never[],
+				);
+				const step1Nodes = walkPlan(extractRootPlan(step1PlanRaw));
+				expect(
+					step1Nodes.some(
+						(n) =>
+							n["Index Name"] ===
+							"poly_copy_trade_fills_fee_provenance_missing_idx",
+					),
+				).toBe(true);
+				expect(
+					step1Nodes.some(
+						(n) =>
+							n["Node Type"] === "Seq Scan" &&
+							n["Relation Name"] === "poly_copy_trade_fills",
+					),
+				).toBe(false);
+
+				const preExistingEligible = await seed
+					.selectDistinct({
+						billingAccountId: polyCopyTradeFills.billingAccountId,
+					})
+					.from(polyCopyTradeFills)
+					.where(missingLiveFillFeeProvenance);
+				const preExistingAccountIds = preExistingEligible.map(
+					(r) => r.billingAccountId,
+				);
+
+				// Seed 12 accounts: acct[0] excluded (no_connection), acct[1] in future backoff,
+				// acct[2..11] ready (with acct[5] holding a poisoned non-UTC retry stamp that CASE must treat as ready),
+				// plus 1 exhausted, 1 paper, 1 null shares, 1 positive fee row.
+				const baseRows = [
+					...accountIds.map((acctId, idx) => ({
+						billingAccountId: acctId,
+						createdByUserId: ownerAt(idx),
+						targetId: TARGET,
+						fillId: `prov-${tag}-${idx}`,
+						marketId: `prediction-market:polymarket:${mktCond}`,
+						observedAt: new Date(NOW - (idx + 1) * 60_000),
+						clientOrderId: `prov-coid-${tag}-${idx}`,
+						orderId: `prov-ord-${tag}-${idx}`,
+						status: "filled",
+						mode: "live",
+						algorithmId: MAKER,
+						algorithmVersionId: hash(),
+						configHash: hash(),
+						inputSnapshotId: hash(),
+						assignmentId: `assign-${tag}`,
+						correlationId: `corr-prov-${tag}-${idx}`,
+						price: "0.45",
+						shares: "10",
+						feesUsdc: null as string | null,
+						attributes:
+							idx === 1
+								? {
+										condition_id: mktCond,
+										token_id: token(99, 1),
+										side: "BUY",
+										fee_provenance_next_retry_at: new Date(
+											NOW + 10 * 60_000,
+										).toISOString(),
+									}
+								: idx === 5
+									? {
+											condition_id: mktCond,
+											token_id: token(99, 1),
+											side: "BUY",
+											fee_provenance_next_retry_at: "not-a-timestamp",
+										}
+									: {
+											condition_id: mktCond,
+											token_id: token(99, 1),
+											side: "BUY",
+										},
+					})),
+					{
+						billingAccountId: acctAt(2),
+						createdByUserId: ownerAt(2),
+						targetId: TARGET,
+						fillId: `prov-paper-${tag}`,
+						marketId: `prediction-market:polymarket:${mktCond}`,
+						observedAt: new Date(NOW - 30_000),
+						clientOrderId: `prov-coid-paper-${tag}`,
+						orderId: `prov-ord-paper-${tag}`,
+						status: "filled",
+						mode: "paper",
+						algorithmId: MAKER,
+						algorithmVersionId: hash(),
+						configHash: hash(),
+						inputSnapshotId: hash(),
+						assignmentId: `assign-${tag}`,
+						correlationId: `corr-prov-paper-${tag}`,
+						price: "0.45",
+						shares: "10",
+						feesUsdc: null,
+						attributes: {
+							condition_id: mktCond,
+							token_id: token(99, 1),
+							side: "BUY",
+						},
+					},
+					{
+						billingAccountId: acctAt(2),
+						createdByUserId: ownerAt(2),
+						targetId: TARGET,
+						fillId: `prov-posfee-${tag}`,
+						marketId: `prediction-market:polymarket:${mktCond}`,
+						observedAt: new Date(NOW - 20_000),
+						clientOrderId: `prov-coid-posfee-${tag}`,
+						orderId: `prov-ord-posfee-${tag}`,
+						status: "filled",
+						mode: "live",
+						algorithmId: MAKER,
+						algorithmVersionId: hash(),
+						configHash: hash(),
+						inputSnapshotId: hash(),
+						assignmentId: `assign-${tag}`,
+						correlationId: `corr-prov-posfee-${tag}`,
+						price: "0.45",
+						shares: "10",
+						feesUsdc: "0.25",
+						attributes: {
+							condition_id: mktCond,
+							token_id: token(99, 1),
+							side: "BUY",
+						},
+					},
+					{
+						billingAccountId: acctAt(2),
+						createdByUserId: ownerAt(2),
+						targetId: TARGET,
+						fillId: `prov-exhausted-${tag}`,
+						marketId: `prediction-market:polymarket:${mktCond}`,
+						observedAt: new Date(NOW - 10_000),
+						clientOrderId: `prov-coid-exhausted-${tag}`,
+						orderId: `prov-ord-exhausted-${tag}`,
+						status: "filled",
+						mode: "live",
+						algorithmId: MAKER,
+						algorithmVersionId: hash(),
+						configHash: hash(),
+						inputSnapshotId: hash(),
+						assignmentId: `assign-${tag}`,
+						correlationId: `corr-prov-ex-${tag}`,
+						price: "0.45",
+						shares: "10",
+						feesUsdc: null,
+						attributes: {
+							condition_id: mktCond,
+							token_id: token(99, 1),
+							side: "BUY",
+							fee_provenance_exhausted: true,
+						},
+					},
+				];
+				await seed.insert(polyCopyTradeFills).values(baseRows);
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+
+				// Populated multi-account EXPLAIN on Step 2 must use the partial index without Seq Scan.
+				const popPlanRaw = await seed.$client.unsafe(
+					`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step2Empty.sql}`,
+					step2Empty.params as never[],
+				);
+				const popNodes = walkPlan(extractRootPlan(popPlanRaw));
+				expect(
+					popNodes.some(
+						(n) =>
+							n["Index Name"] ===
+							"poly_copy_trade_fills_fee_provenance_missing_idx",
+					),
+				).toBe(true);
+				expect(
+					popNodes.some(
+						(n) =>
+							n["Node Type"] === "Seq Scan" &&
+							n["Relation Name"] === "poly_copy_trade_fills",
+					),
+				).toBe(false);
+
+				// Rotation test: exclude acct[0] and any pre-existing suite accounts; acct[1] in future backoff;
+				// 5 accounts per slice rotates cleanly with wrap-around.
+				const scan1 = await listMissingFn({
+					maxAccounts: 5,
+					excludeAccountIds: [acctAt(0), ...preExistingAccountIds],
+					now: new Date(NOW),
+				});
+				expect(scan1.rows.map((r) => r.billing_account_id)).toEqual(
+					accountIds.slice(2, 7),
+				);
+				expect(scan1.nextAccountCursor).toBe(accountIds[6]);
+
+				const scan2 = await listMissingFn({
+					maxAccounts: 6,
+					afterBillingAccountId: scan1.nextAccountCursor,
+					excludeAccountIds: [acctAt(0), ...preExistingAccountIds],
+					now: new Date(NOW),
+				});
+				expect(scan2.rows.map((r) => r.billing_account_id)).toEqual([
+					...accountIds.slice(7, 12),
+					acctAt(2),
+				]);
+
+				// ServiceDB guard tests on acct[2]:
+				const targetCoid = `prov-coid-${tag}-2`;
+				const targetOrd = `prov-ord-${tag}-2`;
+				const targetAcct = acctAt(2);
+
+				// Share mismatch refuses cleanly.
+				expect(
+					await recordProvFn({
+						billingAccountId: targetAcct,
+						clientOrderId: targetCoid,
+						orderId: targetOrd,
+						realizedShares: 9.5,
+						venueFillRole: "maker",
+						tradeIds: ["t1"],
+						verifiedAt: new Date(NOW),
+					}),
+				).toBe("skipped_mismatch");
+
+				// Paper row refused.
+				expect(
+					await recordProvFn({
+						billingAccountId: targetAcct,
+						clientOrderId: `prov-coid-paper-${tag}`,
+						orderId: `prov-ord-paper-${tag}`,
+						realizedShares: 10,
+						venueFillRole: "maker",
+						tradeIds: ["t1"],
+						verifiedAt: new Date(NOW),
+					}),
+				).toBe("skipped_ineligible");
+
+				// Positive fees_usdc row preserved (already_proven, keeps 0.25).
+				expect(
+					await recordProvFn({
+						billingAccountId: targetAcct,
+						clientOrderId: `prov-coid-posfee-${tag}`,
+						orderId: `prov-ord-posfee-${tag}`,
+						realizedShares: 10,
+						venueFillRole: "maker",
+						tradeIds: ["t1"],
+						verifiedAt: new Date(NOW),
+					}),
+				).toBe("already_proven");
+				const [posFeeAfter] = await seed
+					.select({ feesUsdc: polyCopyTradeFills.feesUsdc })
+					.from(polyCopyTradeFills)
+					.where(
+						eq(polyCopyTradeFills.clientOrderId, `prov-coid-posfee-${tag}`),
+					);
+				expect(Number(posFeeAfter?.feesUsdc)).toBe(0.25);
+
+				// FOR UPDATE SKIP LOCKED returns skipped_ineligible while another tx locks the row.
+				await seed.$client.begin(async (tx) => {
+					await tx`SELECT 1 FROM poly_copy_trade_fills WHERE client_order_id = ${targetCoid} FOR UPDATE`;
+					expect(
+						await recordProvFn({
+							billingAccountId: targetAcct,
+							clientOrderId: targetCoid,
+							orderId: targetOrd,
+							realizedShares: 10,
+							venueFillRole: "maker",
+							tradeIds: ["t1"],
+							verifiedAt: new Date(NOW),
+						}),
+					).toBe("skipped_ineligible");
+				});
+
+				// Transient failure leaves permanent attempts = 0; then maker stamp clears retry keys & writes fees_usdc = 0.
+				const transientRes = await recordRetryFn({
+					billingAccountId: targetAcct,
+					clientOrderId: targetCoid,
+					orderId: targetOrd,
+					permanentBudget: false,
+					reason: "clob_transient_error",
+					nextRetryAt: new Date(NOW - 1000),
+				});
+				expect(transientRes).toEqual({
+					applied: true,
+					exhausted: false,
+					attempts: 0,
+					transientFailures: 1,
+				});
+
+				expect(
+					await recordProvFn({
+						billingAccountId: targetAcct,
+						clientOrderId: targetCoid,
+						orderId: targetOrd,
+						realizedShares: 10,
+						venueFillRole: "maker",
+						tradeIds: ["t-maker-1"],
+						verifiedAt: new Date(NOW),
+					}),
+				).toBe("stamped_maker");
+				const [afterMaker] = await seed
+					.select({
+						feesUsdc: polyCopyTradeFills.feesUsdc,
+						attributes: polyCopyTradeFills.attributes,
+					})
+					.from(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.clientOrderId, targetCoid));
+				expect(Number(afterMaker?.feesUsdc)).toBe(0);
+				expect(afterMaker?.attributes).toMatchObject({
+					venue_fill_role: "maker",
+					fee_provenance_source: "clob_associated_trades",
+				});
+				expect(
+					(afterMaker?.attributes as Record<string, unknown>)
+						?.fee_provenance_transient_failures,
+				).toBeUndefined();
+
+				// Monotonic maker -> mixed clears prior 0 fee to NULL; downgrading back to maker returns already_proven.
+				expect(
+					await recordProvFn({
+						billingAccountId: targetAcct,
+						clientOrderId: targetCoid,
+						orderId: targetOrd,
+						realizedShares: 10,
+						venueFillRole: "taker",
+						tradeIds: ["t-maker-1", "t-taker-2"],
+						verifiedAt: new Date(NOW),
+					}),
+				).toBe("stamped_non_maker");
+				const [afterMixed] = await seed
+					.select({
+						feesUsdc: polyCopyTradeFills.feesUsdc,
+						attributes: polyCopyTradeFills.attributes,
+					})
+					.from(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.clientOrderId, targetCoid));
+				expect(afterMixed?.feesUsdc).toBeNull();
+				expect(
+					(afterMixed?.attributes as Record<string, unknown>)?.venue_fill_role,
+				).toBe("mixed");
+
+				expect(
+					await recordProvFn({
+						billingAccountId: targetAcct,
+						clientOrderId: targetCoid,
+						orderId: targetOrd,
+						realizedShares: 10,
+						venueFillRole: "maker",
+						tradeIds: ["t-maker-1"],
+						verifiedAt: new Date(NOW),
+					}),
+				).toBe("already_proven");
+
+				// Equal-shares updateStatus provenance enrichment on already-clob_associated_trades row (acceptedFillAccounting).
+				const equalShareCoid = `prov-coid-${tag}-3`;
+				await ledger.updateStatus({
+					client_order_id: equalShareCoid,
+					order_id: `prov-ord-${tag}-3`,
+					status: "filled",
+					filled_size_usdc: 4.5,
+					fill_price: 0.45,
+					total_shares: 10,
+					realized_fill_source: "clob_associated_trades",
+				});
+				await ledger.updateStatus({
+					client_order_id: equalShareCoid,
+					order_id: `prov-ord-${tag}-3`,
+					status: "filled",
+					filled_size_usdc: 4.5,
+					fill_price: 0.45,
+					total_shares: 10,
+					realized_fill_source: "clob_associated_trades",
+					venue_fill_role: "maker",
+				});
+				const [afterEqual] = await seed
+					.select({
+						feesUsdc: polyCopyTradeFills.feesUsdc,
+						attributes: polyCopyTradeFills.attributes,
+					})
+					.from(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.clientOrderId, equalShareCoid));
+				expect(Number(afterEqual?.feesUsdc)).toBe(0);
+				expect(afterEqual?.attributes).toMatchObject({
+					venue_fill_role: "maker",
+					fee_provenance_source: "clob_associated_trades",
+				});
+
+				// 8-attempt permanent exhaustion removes row from missingLiveFillFeeProvenance scan set.
+				const exhCoid = `prov-coid-${tag}-4`;
+				const exhOrd = `prov-ord-${tag}-4`;
+				for (let attempt = 1; attempt <= 8; attempt += 1) {
+					const retryRes = await recordRetryFn({
+						billingAccountId: acctAt(4),
+						clientOrderId: exhCoid,
+						orderId: exhOrd,
+						permanentBudget: true,
+						reason: "zero_attributed_trades",
+						nextRetryAt: new Date(NOW - 1000),
+					});
+					expect(retryRes.attempts).toBe(attempt);
+					expect(retryRes.exhausted).toBe(attempt === 8);
+				}
+				const stillEligible = await seed
+					.select({ clientOrderId: polyCopyTradeFills.clientOrderId })
+					.from(polyCopyTradeFills)
+					.where(
+						and(
+							eq(polyCopyTradeFills.clientOrderId, exhCoid),
+							missingLiveFillFeeProvenance,
+						),
+					);
+				expect(stillEligible).toHaveLength(0);
+			} finally {
+				await seed
+					.delete(polyCopyTradeFills)
+					.where(
+						or(
+							sql`${polyCopyTradeFills.clientOrderId} LIKE ${`noise-coid-${tag}-%`}`,
+							inArray(polyCopyTradeFills.billingAccountId, accountIds),
+						),
+					);
+				await seed
+					.delete(billingAccounts)
+					.where(inArray(billingAccounts.id, accountIds));
+				await seed.delete(users).where(inArray(users.id, ownerIds));
+			}
+		});
+
+		it("counts CLOB-proven maker fills as ok while failing closed on contradiction, taker/mixed, unverified, or paper rows", async () => {
+			const seed = getSeedDb();
+			const cases = [
+				{
+					name: "clob_maker_ok",
+					mode: "live" as const,
+					attrs: {
+						venue_fill_role: "maker",
+						fee_provenance_source: "clob_associated_trades",
+					},
+					feesUsdc: "0",
+					expectOk: true,
+					expectMakerFills: 1,
+					expectUnknownFee: 0,
+					expectUnprovenOrders: 1,
+				},
+				{
+					name: "clob_taker_refuses",
+					mode: "live" as const,
+					attrs: {
+						venue_fill_role: "taker",
+						fee_provenance_source: "clob_associated_trades",
+					},
+					feesUsdc: null,
+					expectOk: false,
+					expectMakerFills: 0,
+					expectUnknownFee: 1,
+					expectUnprovenOrders: 1,
+				},
+				{
+					name: "post_only_taker_contradiction_refuses",
+					mode: "live" as const,
+					attrs: {
+						post_only: true,
+						venue_fill_role: "taker",
+						fee_provenance_source: "clob_associated_trades",
+					},
+					feesUsdc: null,
+					expectOk: false,
+					expectMakerFills: 0,
+					expectUnknownFee: 1,
+					expectUnprovenOrders: 0,
+				},
+				{
+					name: "unverified_source_refuses",
+					mode: "live" as const,
+					attrs: { venue_fill_role: "maker" },
+					feesUsdc: null,
+					expectOk: false,
+					expectMakerFills: 0,
+					expectUnknownFee: 1,
+					expectUnprovenOrders: 1,
+				},
+				{
+					name: "paper_maker_provenance_refuses",
+					mode: "paper" as const,
+					attrs: {
+						venue_fill_role: "maker",
+						fee_provenance_source: "clob_associated_trades",
+					},
+					feesUsdc: null,
+					expectOk: false,
+					expectMakerFills: 0,
+					expectUnknownFee: 1,
+					expectUnprovenOrders: 1,
+				},
+			];
+
+			const createdOwners: string[] = [];
+			const createdAccounts: string[] = [];
+			const createdConds: string[] = [];
+			try {
+				for (const [i, c] of cases.entries()) {
+					const ownerId = randomUUID();
+					const accountId = randomUUID();
+					const cond = `0x${tag}5163${String(i).padStart(48, "0")}`;
+					const tok1 = `9901${tag.replace(/\D/g, "1")}${i}`;
+					const tok2 = `9902${tag.replace(/\D/g, "1")}${i}`;
+					createdOwners.push(ownerId);
+					createdAccounts.push(accountId);
+					createdConds.push(cond);
+
+					await seed.insert(users).values({
+						id: ownerId,
+						name: `kpi-${c.name}`,
+						walletAddress: hex40(),
+					});
+					await seed.insert(billingAccounts).values({
+						id: accountId,
+						ownerUserId: ownerId,
+						balanceCredits: 0n,
+					});
+					await seed.insert(polyMarketOutcomes).values([
+						{
+							conditionId: cond,
+							tokenId: tok1,
+							outcome: "winner",
+							payout: null,
+							resolvedAt: new Date(NOW - DAY),
+						},
+						{
+							conditionId: cond,
+							tokenId: tok2,
+							outcome: "loser",
+							payout: null,
+							resolvedAt: new Date(NOW - DAY),
+						},
+					]);
+					await seed.insert(polyCopyTradeFills).values({
+						billingAccountId: accountId,
+						createdByUserId: ownerId,
+						targetId: TARGET,
+						fillId: `kpi:${tag}:${c.name}`,
+						marketId: `prediction-market:polymarket:${cond}`,
+						observedAt: new Date(NOW - 2 * DAY),
+						clientOrderId: `kpi-coid-${tag}-${c.name}`,
+						orderId: `kpi-ord-${tag}-${c.name}`,
+						status: "filled",
+						mode: c.mode,
+						algorithmId: MAKER,
+						algorithmVersionId: hash(),
+						configHash: hash(),
+						inputSnapshotId: hash(),
+						assignmentId: `kpi-assign-${tag}`,
+						correlationId: `kpi-corr-${tag}-${c.name}`,
+						price: "0.40",
+						shares: "10",
+						feesUsdc: c.feesUsdc,
+						attributes: {
+							condition_id: cond,
+							token_id: tok1,
+							side: "BUY",
+							...c.attrs,
+						},
+					});
+
+					const res = await read(ownerId, {
+						billing_account_id: accountId,
+						algorithm_id: MAKER,
+						window_start: WINDOW_START,
+						window_end: WINDOW_END,
+					});
+					expect(res.status).toBe("ok");
+					if (res.status !== "ok") throw new Error("expected ok response");
+					expect(res.data.settled.maker_fills).toBe(c.expectMakerFills);
+					expect(res.data.settled.unknown_fee_fills).toBe(c.expectUnknownFee);
+					expect(res.data.orders.unproven).toBe(c.expectUnprovenOrders);
+					if (c.expectOk) {
+						expect(res.data.settled.net_pnl_usdc).toBe(6);
+					} else {
+						expect(res.data.settled.net_pnl_usdc).toBeNull();
+					}
+				}
+			} finally {
+				await seed
+					.delete(polyCopyTradeFills)
+					.where(inArray(polyCopyTradeFills.billingAccountId, createdAccounts));
+				await seed
+					.delete(polyMarketOutcomes)
+					.where(inArray(polyMarketOutcomes.conditionId, createdConds));
+				await seed
+					.delete(billingAccounts)
+					.where(inArray(billingAccounts.id, createdAccounts));
+				await seed.delete(users).where(inArray(users.id, createdOwners));
+			}
+		});
 	});
 });

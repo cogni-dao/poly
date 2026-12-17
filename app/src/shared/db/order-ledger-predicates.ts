@@ -80,3 +80,32 @@ export const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AN
 export const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
 
 export const pendingCutoffSql = sql`(${polyCopyTradeFills.orderId} IS NOT NULL OR (${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
+
+/**
+ * bug.5162 — Canonical NULL-safe predicate for live fills missing fee provenance.
+ * Must stay textually identical to `poly_copy_trade_fills_fee_provenance_missing_idx`
+ * in `packages/db-schema/src/copy-trade.ts` so Postgres uses the partial index.
+ */
+export const missingLiveFillFeeProvenance = sql`${polyCopyTradeFills.mode} = 'live'
+  AND ${polyCopyTradeFills.orderId} IS NOT NULL
+  AND ${polyCopyTradeFills.shares} > 0
+  AND COALESCE(${polyCopyTradeFills.feesUsdc}, 0) <= 0
+  AND COALESCE(${polyCopyTradeFills.attributes}->>'post_only', '') <> 'true'
+  AND COALESCE(${polyCopyTradeFills.attributes}->>'fee_provenance_exhausted', '') <> 'true'
+  AND (COALESCE(${polyCopyTradeFills.attributes}->>'fee_provenance_source', '') <> 'clob_associated_trades'
+    OR COALESCE(${polyCopyTradeFills.attributes}->>'venue_fill_role', '') NOT IN ('maker', 'taker', 'mixed'))`;
+
+const ISO_8601_UTC_REGEX =
+	"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$";
+
+/**
+ * bug.5162 — Guarded retry-readiness predicate over `attributes.fee_provenance_next_retry_at`.
+ * Invalid or non-UTC strings are treated as ready so a corrupted stamp never wedges recovery.
+ */
+export function feeProvenanceRetryReadySql(nowIso: string) {
+	return sql`CASE
+    WHEN NULLIF(${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at', '') ~ ${ISO_8601_UTC_REGEX}
+    THEN (${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at')::timestamptz <= ${nowIso}::timestamptz
+    ELSE true
+  END`;
+}

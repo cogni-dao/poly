@@ -13,7 +13,12 @@ const nextConfig: NextConfig = {
     // Local startup already builds this server-only runtime. Keep its LangChain
     // dependency graph and the OTel SDK out of every cold development bundle.
     ...(process.env.NODE_ENV === "development"
-      ? ["@cogni/langgraph-graphs", "@opentelemetry/sdk-node"]
+      ? [
+          "@cogni/langgraph-graphs",
+          "@cogni/poly-graphs",
+          "@polymarket/client",
+          "@opentelemetry/sdk-node",
+        ]
       : []),
     // Native addons / build-tool incompatible
     "dockerode",

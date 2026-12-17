@@ -188,6 +188,10 @@ export const EVENT_NAMES = {
 	// bug.5135: a not_found order resolved from authenticated CLOB trade history
 	// on a closed market (released zero-trade cancel, or a recorded fill).
 	POLY_RECONCILER_NOT_FOUND_RESOLVED: "poly.reconciler.not_found_resolved",
+	// bug.5162: self-healing CLOB fee provenance reconciler (leader-only).
+	POLY_FEE_PROVENANCE_RECONCILE_TICK: "poly.fee_provenance.reconcile_tick",
+	POLY_FEE_PROVENANCE_RECONCILE_ERROR: "poly.fee_provenance.reconcile_error",
+	POLY_FEE_PROVENANCE_EXHAUSTED: "poly.fee_provenance.exhausted",
 	// Paper-account fact projection (story.5016). Background work has no HTTP
 	// reqId, so these registry-backed terminal events are the correlation seam.
 	POLY_PAPER_ACCOUNT_ADDRESS_MISMATCH: "poly.paper.account_address_mismatch",

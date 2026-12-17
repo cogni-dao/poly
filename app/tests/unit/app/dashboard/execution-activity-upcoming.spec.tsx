@@ -457,4 +457,38 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 			screen.queryByText("All targeted slots are active."),
 		).not.toBeInTheDocument();
 	});
+
+	it("caps Upcoming Top K at maxMarkets=2 across 20 prepared slots and benches the remaining 18 (bug.5166)", () => {
+		state.maxMarkets = 2;
+		state.liveSlots = 2;
+		state.slate = {
+			changedAt: "2026-12-16T23:00:00.000Z",
+			counts: { candidates: 4000, eligible: 70, prepared: 20, active: 0 },
+			items: Array.from({ length: 20 }, (_, i) => ({
+				conditionId: `cond-prep-${String(i + 1).padStart(2, "0")}`,
+				eventSlug: `nba-prep-${i + 1}`,
+				title: `Prepared Game ${i + 1}`,
+				sport: "NBA",
+				marketType: "spreads",
+				stage: "prepared" as const,
+				startsAt: `2026-12-16T23:${String(30 + i).padStart(2, "0")}:00.000Z`,
+				rank: i + 1,
+				score: 5.3 - i * 0.05,
+				liquidityUsd: 50_000,
+				spreadCents: 1,
+			})),
+		};
+
+		render(<ExecutionActivityCard principalId="acct-1" />);
+		fireEvent.click(screen.getByRole("button", { name: /Upcoming/i }));
+
+		expect(screen.getByText("Prepared Game 1")).toBeInTheDocument();
+		expect(screen.getByText("Prepared Game 2")).toBeInTheDocument();
+		expect(screen.queryByText("Prepared Game 3")).not.toBeInTheDocument();
+		expect(
+			screen.getByRole("button", { name: "Show bench (18)" }),
+		).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: "Show bench (18)" }));
+		expect(screen.getByText("Prepared Game 20")).toBeInTheDocument();
+	});
 });
