@@ -614,6 +614,96 @@ describe("paper experiment control fence", () => {
 			COGNI_SYSTEM_PRINCIPAL_USER_ID,
 		);
 	});
+	it("retires only a confirmed stopped owner run with no unresolved orders", async () => {
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const input = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "disable" as const,
+			expected_revision: 3,
+			idempotency_key: "retire",
+			retire: true,
+		};
+		const context = {
+			accountId: "account",
+			principalId: "owner",
+			access: { accessKind: "owner" as const, grantId: null },
+		};
+		const enrolled = {
+			owner_user_id: "owner",
+			environment: "preview",
+			retired_at: null,
+		};
+		const control = {
+			revision: 3,
+			desired_enabled: 0,
+			observed_revision: 3,
+			stop_status: "STOPPED",
+		};
+		const executeFor = (
+			facts: { was_enabled: boolean; unresolved: boolean },
+			stop = control,
+		) =>
+			vi
+				.fn()
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([enrolled])
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce([stop])
+				.mockResolvedValueOnce([facts])
+				.mockResolvedValueOnce([{ billing_account_id: "account" }])
+				.mockResolvedValue([]);
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor({ was_enabled: true, unresolved: false }),
+				} as never,
+				input,
+				context,
+			),
+		).toEqual({ status: "ok", data: { revision: 3, status: "accepted" } });
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor({ was_enabled: true, unresolved: true }),
+				} as never,
+				input,
+				context,
+			),
+		).toMatchObject({
+			status: "conflict",
+			code: "paper_experiment_reconciliation_incomplete",
+		});
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor({ was_enabled: false, unresolved: false }),
+				} as never,
+				input,
+				context,
+			),
+		).toMatchObject({
+			status: "conflict",
+			code: "paper_experiment_reconciliation_incomplete",
+		});
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{
+					execute: executeFor(
+						{ was_enabled: true, unresolved: false },
+						{ ...control, observed_revision: 2 },
+					),
+				} as never,
+				input,
+				context,
+			),
+		).toMatchObject({
+			status: "conflict",
+			code: "paper_experiment_stop_unconfirmed",
+		});
+	});
 });
 
 describe("maker recovery", () => {

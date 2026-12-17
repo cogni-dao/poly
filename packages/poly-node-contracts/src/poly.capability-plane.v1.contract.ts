@@ -415,6 +415,8 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 				stopPolicy: z.enum(["first_order", "continuous"]),
 				stopAt: z.string().datetime(),
 				retiredAt: z.string().datetime().nullable(),
+				perOrderUsdcCap: z.number().nullable(),
+				dailyUsdcCap: z.number().nullable(),
 			})
 			.nullable()
 			.optional(),

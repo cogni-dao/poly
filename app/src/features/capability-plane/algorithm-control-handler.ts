@@ -241,7 +241,14 @@ export const algorithmInventoryHandler =
 		const experimentRows =
 			environment === "local" || environment === "preview"
 				? await tx.execute(
-						sql`select experiment_id, arm, stop_policy, stop_at, retired_at from poly_paper_experiments where billing_account_id=${accountId} and environment=${environment} and owner_user_id=current_setting('app.current_user_id', true) limit 1`,
+						sql`select e.experiment_id, e.arm, e.stop_policy, e.stop_at, e.retired_at, g.per_order_usdc_cap, g.daily_usdc_cap
+                          from poly_paper_experiments e
+                          left join lateral (select per_order_usdc_cap, daily_usdc_cap from poly_wallet_grants
+                            where billing_account_id=e.billing_account_id and wallet_connection_id=e.connection_id
+                              and revoked_at is null and (expires_at is null or expires_at > now())
+                            order by created_at desc, id desc limit 1) g on true
+                          where e.billing_account_id=${accountId} and e.environment=${environment}
+                            and e.owner_user_id=current_setting('app.current_user_id', true) limit 1`,
 					)
 				: [];
 		const experimentRow = (
@@ -251,6 +258,8 @@ export const algorithmInventoryHandler =
 				stop_policy: "first_order" | "continuous";
 				stop_at: Date | string;
 				retired_at: Date | string | null;
+				per_order_usdc_cap: string | number | null;
+				daily_usdc_cap: string | number | null;
 			}>
 		)[0];
 		return {
@@ -265,6 +274,14 @@ export const algorithmInventoryHandler =
 						retiredAt: experimentRow.retired_at
 							? new Date(experimentRow.retired_at).toISOString()
 							: null,
+						perOrderUsdcCap:
+							experimentRow.per_order_usdc_cap == null
+								? null
+								: Number(experimentRow.per_order_usdc_cap),
+						dailyUsdcCap:
+							experimentRow.daily_usdc_cap == null
+								? null
+								: Number(experimentRow.daily_usdc_cap),
 					}
 				: null,
 			evaluatedAt: new Date(now).toISOString(),
@@ -502,6 +519,64 @@ const applyAlgorithmCommand = async (
 	}
 
 	if (input.action === "disable") {
+		if (input.retire) {
+			if (
+				!experiment ||
+				context.systemStop ||
+				principalId !== experiment.owner_user_id ||
+				experiment.environment !== environment ||
+				experiment.retired_at !== null
+			)
+				return {
+					status: "conflict",
+					code: "paper_experiment_retirement_denied",
+					message: "Owner enrollment is unavailable for retirement",
+				};
+			if (
+				!control ||
+				control.revision !== input.expected_revision ||
+				control.desired_enabled !== 0 ||
+				control.observed_revision !== control.revision ||
+				control.stop_status !== "STOPPED"
+			)
+				return {
+					status: "conflict",
+					code: "paper_experiment_stop_unconfirmed",
+					message: "Stop must be confirmed at the current revision",
+				};
+			const evidence = await tx.execute(sql`select
+                exists (select 1 from poly_algorithm_commands where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and request->>'action'='enable' and result->>'status'='accepted') as was_enabled,
+                exists (select 1 from poly_copy_trade_fills where billing_account_id=${accountId} and mode='paper' and algorithm_id=${input.algorithm_id} and (status in ('pending','open','partial','error') or (status='canceled' and (attributes->'final_order_observation'->>'status') is distinct from 'canceled'))) as unresolved`);
+			const facts = (
+				evidence as unknown as Array<{
+					was_enabled: boolean;
+					unresolved: boolean;
+				}>
+			)[0];
+			if (!facts?.was_enabled || facts.unresolved)
+				return {
+					status: "conflict",
+					code: "paper_experiment_reconciliation_incomplete",
+					message: "An enabled run with reconciled orders is required",
+				};
+			const retired = await tx.execute(
+				sql`update poly_paper_experiments set retired_at=now() where billing_account_id=${accountId} and environment=${environment} and owner_user_id=${principalId} and retired_at is null returning billing_account_id`,
+			);
+			if (retired.length !== 1)
+				return {
+					status: "conflict",
+					code: "paper_experiment_retirement_denied",
+					message: "Owner enrollment is unavailable for retirement",
+				};
+			const result: WriteOutput = {
+				revision: control.revision,
+				status: "accepted",
+			};
+			await tx.execute(
+				sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, retired: true })}::jsonb)`,
+			);
+			return { status: "ok", data: result };
+		}
 		if (input.expected_revision === 0) {
 			if (control)
 				return {
