@@ -391,14 +391,17 @@ async function main() {
 		at: new Date().toISOString(),
 		revision: row.revision,
 	});
-	let interrupted = false;
+	let interrupted = false,
+		enableAccepted = false;
 	const interrupt = () => {
 		interrupted = true;
 	};
 	process.once("SIGINT", interrupt);
 	process.once("SIGTERM", interrupt);
 	try {
-		await command(dir, ctx, "enable", row.revision);
+		const enabled = await command(dir, ctx, "enable", row.revision);
+		enableAccepted = true;
+		const observeBy = Date.now() + 30000;
 		while (!interrupted && Date.now() < Date.parse(ctx.spec.stopAt)) {
 			await new Promise((resolveWait) =>
 				setTimeout(
@@ -410,13 +413,18 @@ async function main() {
 				current = rows[0];
 			if (
 				current?.desiredEnabled !== true ||
-				current.observation?.buildSha !== ctx.spec.buildSha
+				current.observation?.buildSha !== ctx.spec.buildSha ||
+				current.revision !== enabled.revision ||
+				(Date.now() >= observeBy &&
+					(current.observation?.observedRevision !== current.revision ||
+						Date.parse(current.observation?.freshUntil) < Date.now() ||
+						!Number.isFinite(Date.parse(current.observation?.freshUntil))))
 			)
 				break;
 			await enrolled(ctx);
 		}
 	} finally {
-		await stop(dir, ctx, true);
+		await stop(dir, ctx, !enableAccepted);
 		console.log(
 			"Run ended; reconcile control and venue order receipts before considering it stopped",
 		);

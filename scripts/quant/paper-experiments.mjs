@@ -225,6 +225,7 @@ async function main() {
 					assignmentIds: enabled
 						? [
 								`market-maker:preview:r${Number(responses[0].match(/^enable-(\d+)-response\.json$/)[1])}:${spec.config.market.conditionId}`,
+								`market-maker:preview:r${enabled.revision}:${spec.config.market.conditionId}`,
 							]
 						: [],
 				});

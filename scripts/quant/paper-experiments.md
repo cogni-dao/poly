@@ -16,7 +16,15 @@ Create a mode-0700 private directory outside the repository. Create a private dr
   "config": {
     "market": { "kind": "condition", "conditionId": "CONDITION_ID" },
     "maxMarkets": 1,
-    "config": { "engineVersion": "v1", "pairSum": 0.96, "levels": 1, "sizeShares": 5, "maxSpreadCents": 5, "inventoryCapShares": 10, "marketCapUsd": 20, "realizedLegCap": true },
+    "config": {
+      "observationSlots": 6, "lookaheadMs": 3600000, "firstEntryWindowMs": 30000,
+      "pairSum": 0.96, "levels": 1, "sizeShares": 10, "maxSpreadCents": 10,
+      "inventoryCapShares": 10, "marketCapUsd": 60, "realizedLegCap": false,
+      "engineVersion": "v1", "cancelP95Ms": 181, "filledLegPauseMs": 30000,
+      "requoteTicks": 2, "minHalfSpreadCents": 2, "velocityPauseCents": 3,
+      "minFairPrice": 0.2, "maxFairPrice": 0.8, "maxUnhedgedCostUsd": 20,
+      "maxHedgePairSum": 1.01
+    },
     "risk": { "nightLossStopUsd": 50, "lossBudgetUsd": 100, "maxOpenCostUsd": 120 }
   }
 }
@@ -38,3 +46,5 @@ Enrollment reserves the alias before registration and stores the bearer in a mod
 For existing accounts, `node scripts/quant/paper-experiments.mjs list <private-inventory.json>` or `status <private-inventory.json> <alias>` reads a JSON array with `alias`, `account` (billing account ID), `keyEnv` (name of the owner's bearer environment variable), `version`, `config` (ledger hashes), `assignmentIds`, and verified account `createdAt`. Alternatively use a private `keyFile` instead of `keyEnv`. Aliases and accounts must be unique. This path is read-only and never enrolls.
 
 P&L is the existing ledger's settled net over the last 24 hours. A fully observed isolated account with no fills or positions and history back to its creation shows zero trading P&L and explicitly says there is no settled sample. Missing, stale, inconsistent or incomplete evidence is unknown. A confirmed stopped observation must match the current revision; other observations must have an unexpired freshness deadline. Simulated economics are not DAO profit.
+
+Applied guides: [Preview paper experiments](https://poly.cognidao.org/knowledge/preview-paper-experiments), [Account controls](https://poly.cognidao.org/knowledge/use-account-controls), [Paper account fidelity](https://poly.cognidao.org/knowledge/paper-account-north-star), and [Algorithm contract](https://poly.cognidao.org/knowledge/poly-algorithm-contract).
