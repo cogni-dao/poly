@@ -29,6 +29,8 @@ export async function recoverPendingOrderAccounting(
 		orderReadStartedAtMs: number;
 		conditionId: string | null;
 		tradeReadSlackSec: number;
+		/** Only for not_found after a settled venue cancel or market closure. */
+		notFoundFinal?: boolean;
 		claimTradeRead: () => boolean;
 		readTrades?: (
 			billingAccountId: string,
@@ -242,10 +244,11 @@ export async function recoverPendingOrderAccounting(
 		(effectiveStatus === "canceled" || effectiveStatus === "filled") &&
 		matchedShares !== null &&
 		(observedShares !== null
-			? Math.abs(observedShares - matchedShares) <= tolerance &&
+			? nonResting &&
+				Math.abs(observedShares - matchedShares) <= tolerance &&
 				Math.abs(fills.filledShares - observedShares) <=
 					Math.max(1e-6, observedShares * 1e-9)
-			: marker.quantityConflict !== true) &&
+			: deps.notFoundFinal === true && marker.quantityConflict !== true) &&
 		Math.abs(fills.filledShares - matchedShares) <= tolerance;
 	await deps.ledger.updateStatus({
 		client_order_id: row.client_order_id,

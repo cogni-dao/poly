@@ -12,11 +12,18 @@ import type {
 
 // SET LOCAL stays on the existing service connection for just one
 // mutation. A caller-side drain timeout alone cannot release a row lock.
-export function executeMakerStatement(db: Database, statement: SQL) {
+export function executeMakerStatement(
+	db: Database,
+	statement: SQL,
+	followUp?: (rows: readonly Record<string, unknown>[]) => SQL | undefined,
+) {
 	return db.transaction(async (tx) => {
 		await tx.execute(sql`select set_config('statement_timeout','2000ms',true),
 			set_config('lock_timeout','1000ms',true)`);
-		return tx.execute(statement);
+		const rows = await tx.execute(statement);
+		const next = followUp?.(rows);
+		if (next) await tx.execute(next);
+		return rows;
 	});
 }
 
@@ -65,7 +72,27 @@ export function createMakerWriter(
           where c.billing_account_id = e.account and c.environment = ${environment}
             and c.algorithm_id = 'poly.market-maker.two-sided'
             and c.maker_writer_id is not distinct from e.prior
-          returning c.billing_account_id`,
+          returning c.billing_account_id, e.prior`,
+						(rows) => {
+							// A clean drain clears the old ID. After an interrupted drain,
+							// the last saved witness may have been spent or disarmed.
+							// Use a second snapshot under the claim's lock to include
+							// writes committed while the claim waited. Roll back together.
+							const interrupted = rows
+								.filter((row) => row.prior != null)
+								.map((row) => row.billing_account_id);
+							if (!interrupted.length) return;
+							return sql`update poly_maker_runtime_state
+                      set armed_at_ms = null, entered_at_ms = null,
+                        phase = case when phase = 'active' then 'spent' else phase end,
+                        spent_until_ms = case when phase = 'active'
+                          then greatest(spent_until_ms, (extract(epoch from expires_at)*1000)::bigint)
+                          else spent_until_ms end,
+                        updated_at = now()
+                      where billing_account_id in (select jsonb_array_elements_text(${JSON.stringify(interrupted)}::jsonb))
+                        and environment = ${environment} and algorithm_id = 'poly.market-maker.two-sided'
+                        and phase in ('active','prepared') and expires_at > now()`;
+						},
 					),
 				);
 				claiming = work;

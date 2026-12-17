@@ -373,12 +373,40 @@ export async function runReconcileOnce(
 	const marketClosedByCondition = new Map<string, Promise<boolean | null>>();
 	let notFoundBudget = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
 	let marketReadBudget = MAX_NOT_FOUND_MARKET_READS_PER_TICK;
+	// A matched trade proves execution, not that the remainder cannot fill.
+	async function notFoundFinality(
+		conditionId: string,
+		settledCancelAck: boolean,
+	): Promise<
+		| "settled"
+		| "closed"
+		| "unsupported"
+		| "market_budget_exhausted"
+		| "market_unreadable"
+		| "market_open"
+	> {
+		if (settledCancelAck) return "settled";
+		if (!deps.readMarketClosed) return "unsupported";
+		let closedRead = marketClosedByCondition.get(conditionId);
+		if (!closedRead) {
+			if (marketReadBudget <= 0) return "market_budget_exhausted";
+			marketReadBudget--;
+			closedRead = deps.readMarketClosed(conditionId).catch(() => null);
+			marketClosedByCondition.set(conditionId, closedRead);
+		}
+		const closed = await closedRead;
+		if (closed === null) return "market_unreadable";
+		if (!closed) return "market_open";
+		return "closed";
+	}
 	const recoverPendingAccounting = (
 		row: LedgerRow,
 		orderReadStartedAtMs: number,
 		error?: unknown,
+		notFoundFinal = false,
 	) =>
 		recoverPendingOrderAccounting(row, error, {
+			notFoundFinal,
 			ledger: deps.ledger,
 			clock,
 			orderReadStartedAtMs,
@@ -434,19 +462,8 @@ export async function runReconcileOnce(
 			return "unsupported";
 		const conditionId = rowConditionId(row);
 		if (!conditionId) return "condition_unknown";
-		if (!settledCancelAck) {
-			let closedRead = marketClosedByCondition.get(conditionId);
-			if (!closedRead) {
-				if (marketReadBudget <= 0) return "market_budget_exhausted";
-				marketReadBudget--;
-				// biome-ignore lint/style/noNonNullAssertion: checked above when !settledCancelAck
-				closedRead = deps.readMarketClosed!(conditionId).catch(() => null);
-				marketClosedByCondition.set(conditionId, closedRead);
-			}
-			const closed = await closedRead;
-			if (closed === null) return "market_unreadable";
-			if (!closed) return "market_open";
-		}
+		const finality = await notFoundFinality(conditionId, settledCancelAck);
+		if (finality !== "closed" && finality !== "settled") return finality;
 		// Only a trade-history / paper resolution spends the resolution budget.
 		if (notFoundBudget <= 0) return "budget_exhausted";
 		notFoundBudget--;
@@ -780,7 +797,29 @@ export async function runReconcileOnce(
 						);
 						if (marker && canResolveUnknownPendingZero(row, marker))
 							await resolveNotFound(row, row.order_id);
-						else await recoverPendingAccounting(row, orderReadStartedAtMs);
+						else {
+							const conditionId = rowConditionId(row);
+							const finality =
+								conditionId &&
+								marker &&
+								!isPendingResting(marker) &&
+								!marker.quantityConflict
+									? await notFoundFinality(
+											conditionId,
+											hasSettledMakerCancelAck(
+												row,
+												row.order_id,
+												clock().getTime(),
+											),
+										)
+									: null;
+							await recoverPendingAccounting(
+								row,
+								orderReadStartedAtMs,
+								undefined,
+								finality === "closed" || finality === "settled",
+							);
+						}
 						continue;
 					}
 					const resolution = await resolveNotFound(row, row.order_id);

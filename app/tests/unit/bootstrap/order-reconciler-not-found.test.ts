@@ -1151,7 +1151,9 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			const index = rows.findIndex((entry) => entry.order_id === orderId);
 			const execution = executions[index];
 			if (!execution) throw new Error("unexpected order");
-			throw pending(orderId, execution.shares);
+			throw Object.assign(pending(orderId, execution.shares), {
+				venueStatus: index === 4 ? "canceled" : "filled",
+			});
 		});
 		h.deps.getOrderTradesForTenant = vi.fn(async (_account, orderId) => {
 			const index = rows.findIndex((entry) => entry.order_id === orderId);
@@ -1227,7 +1229,9 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 						tradeIds: shares ? ["trade"] : [],
 					}),
 			});
-			h.getOrderForTenant.mockRejectedValue(pending());
+			h.getOrderForTenant.mockRejectedValue(
+				Object.assign(pending(), { venueStatus: "canceled" }),
+			);
 			await runReconcileOnce(h.deps);
 			expect(h.readMarketClosed).not.toHaveBeenCalled();
 			expect(h.getOrderTradesForTenant).toHaveBeenCalledWith(
@@ -1320,9 +1324,14 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 		expect(h.updateStatus).not.toHaveBeenCalled();
 		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
 	});
-	it.each([false, true])(
-		"settles marker-only exact tape only when conflict=%s permits it",
-		async (conflict) => {
+	it.each([
+		{ closed: false, conflict: false },
+		{ closed: null, conflict: false },
+		{ closed: true, conflict: false },
+		{ closed: true, conflict: true },
+	])(
+		"credits exact tape and releases only with finality (closed=$closed conflict=$conflict)",
+		async ({ closed, conflict }) => {
 			const marker = {
 				billingAccountId: "acct-1",
 				mode: "live",
@@ -1347,6 +1356,7 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 					}),
 				],
 				{
+					closed,
 					trades: async () =>
 						fills({
 							filledShares: 5,
@@ -1359,12 +1369,14 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			await runReconcileOnce(h.deps);
 			const last = h.updateStatus.mock.calls.at(-1)?.[0];
 			expect(last).toMatchObject({
-				status: conflict ? "canceled" : "filled",
+				status: closed && !conflict ? "filled" : "canceled",
+				filled_size_usdc: 3,
 				total_shares: 5,
 			});
-			if (conflict)
+			if (!closed || conflict) {
+				expect(last).toHaveProperty("fill_accounting_pending", marker);
 				expect(last).not.toHaveProperty("fill_accounting_resolution");
-			else
+			} else
 				expect(last).toHaveProperty("fill_accounting_resolution", {
 					matchedShares: 5,
 					complete: true,
@@ -1436,7 +1448,10 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 				fill_accounting_pending: marker,
 			}),
 		);
-		expect(h.readMarketClosed).not.toHaveBeenCalled();
+		expect(h.readMarketClosed).toHaveBeenCalledWith(COND);
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).not.toHaveProperty(
+			"fill_accounting_resolution",
+		);
 	});
 	it.each([null, 5, 7])(
 		"advances successful terminal quantity from floor %s before resolving",
