@@ -89,6 +89,7 @@ describe("maker preset library (task.1791071126)", () => {
 	it("drafts carry market, maxMarkets 1, risk and the full config, with run-time fields as placeholders", () => {
 		for (const preset of MARKET_MAKER_PRESETS) {
 			const draft = marketMakerPresetDraft(preset);
+			expect(draft.stopPolicy).toBe("continuous");
 			expect(draft.config.maxMarkets).toBe(1);
 			expect(draft.config.market.kind).toBe("condition");
 			expect(draft.config.risk).toEqual({

@@ -6,7 +6,7 @@
  * Purpose: The maker algorithm library (task.1791071126): seven named presets
  *   of `poly.market-maker.two-sided` on one build. Each is the production
  *   revision-16 reference config plus at most one named change, with its
- *   roadmap row, hypothesis and falsifier fixed before any replay.
+ *   roadmap row, hypothesis and falsifier fixed before any run.
  * Scope: Pure data. No I/O, no clocks, no runtime imports; outside `planner/`,
  *   so `MARKET_MAKER_PLANNER_DIGEST` is untouched. Selection by name needs no
  *   contract change: account controls already accept a full config.
@@ -72,7 +72,7 @@ export type MarketMakerPresetId =
 	| "S3"
 	| "V2";
 
-/** Which pre-registered keep/drop rule the replay applies. */
+/** Which pre-registered keep/drop rule the venue per-account report is judged by. */
 export type MarketMakerPresetRule =
 	| "control"
 	| "unmatched_lower_net_not_lower"
@@ -212,7 +212,7 @@ export function marketMakerPresetDraft(preset: MarketMakerPreset) {
 		alias: `preset-${preset.id.toLowerCase()}`,
 		experimentId: "maker-preset-library",
 		arm: preset.name,
-		stopPolicy: "first_order" as const,
+		stopPolicy: "continuous" as const,
 		stopAt: "STOP_AT_WITHIN_24H_ISO",
 		buildSha: "REVIEWED_BUILD_SHA",
 		tokenIds: ["TOKEN_ID_A", "TOKEN_ID_B"],
