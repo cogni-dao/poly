@@ -99,7 +99,7 @@ const enrollment = (spec) => ({
 	stopPolicy: spec.stopPolicy,
 	stopAt: new Date(spec.stopAt).toISOString(),
 });
-export function verifyEnrollment(actual, spec) {
+export function verifyEnrollmentIdentity(actual, spec) {
 	return (
 		actual &&
 		Number.isFinite(Date.parse(actual.stopAt)) &&
@@ -111,9 +111,11 @@ export function verifyEnrollment(actual, spec) {
 				stopAt: new Date(actual.stopAt).toISOString(),
 			},
 			enrollment(spec),
-		) &&
-		actual.retiredAt === null
+		)
 	);
+}
+export function verifyEnrollment(actual, spec) {
+	return verifyEnrollmentIdentity(actual, spec) && actual.retiredAt === null;
 }
 async function context(dir) {
 	const spec = validate(await read(join(dir, "spec.json")), false),
@@ -200,6 +202,88 @@ export async function command(dir, ctx, action, revision, config) {
 		if (e.code !== "EEXIST") throw e;
 	}
 	return response;
+}
+async function retire(dir, ctx) {
+	const inventory = await controlInventory(ctx);
+	const row = inventory.algorithms[0];
+	assert(
+		verifyEnrollmentIdentity(inventory.experiment, ctx.spec) &&
+			inventory.algorithms.length === 1 &&
+			row.algorithmId === algorithm &&
+			row.desiredEnabled === false &&
+			row.stopStatus === "confirmed" &&
+			row.observation?.status === "STOPPED" &&
+			row.observation.observedRevision === row.revision &&
+			same(row.effectiveConfig, ctx.spec.config),
+		"enrollment identity or current stop mismatch",
+	);
+	const q = new URLSearchParams({ billing_account_id: ctx.owner.account });
+	const portfolio = await request(
+		`/api/v1/poly/account/portfolio-snapshot?${q}`,
+		ctx.key,
+	);
+	const receipt = await read(join(dir, "provision-receipt.json"));
+	assert(
+		portfolio.overview?.account_kind === "paper" &&
+			typeof receipt.address === "string" &&
+			receipt.address.length > 0 &&
+			portfolio.overview.address?.toLowerCase() ===
+				receipt.address?.toLowerCase() &&
+			portfolio.overview.open_orders === 0 &&
+			portfolio.facts?.orders?.status === "fresh" &&
+			portfolio.facts.orders.complete === true,
+		"fresh zero-open paper account evidence required",
+	);
+	const pending = join(dir, `retire-${row.revision}-pending.json`);
+	let body = {
+		billing_account_id: ctx.owner.account,
+		algorithm_id: algorithm,
+		action: "disable",
+		retire: true,
+		expected_revision: row.revision,
+		idempotency_key: `paper-retire-${randomUUID()}`,
+	};
+	try {
+		if (inventory.experiment.retiredAt !== null) {
+			body = await read(pending);
+		} else {
+			await save(pending, body);
+		}
+	} catch (e) {
+		if (e.code !== "EEXIST") throw e;
+		body = await read(pending);
+	}
+	assert(
+		body.billing_account_id === ctx.owner.account &&
+			body.algorithm_id === algorithm &&
+			body.action === "disable" &&
+			body.retire === true &&
+			body.expected_revision === row.revision &&
+			typeof body.idempotency_key === "string" &&
+			body.idempotency_key.startsWith("paper-retire-"),
+		"pending retirement mismatch",
+	);
+	const response = await request(
+		"/api/v1/poly/account/algorithms",
+		ctx.key,
+		body,
+	);
+	assert(
+		response.status === "accepted" && response.revision === row.revision,
+		"unexpected retirement response",
+	);
+	const after = await controlInventory(ctx);
+	assert(
+		verifyEnrollmentIdentity(after.experiment, ctx.spec) &&
+			Number.isFinite(Date.parse(after.experiment.retiredAt)) &&
+			after.algorithms.length === 1 &&
+			after.algorithms[0].algorithmId === algorithm &&
+			after.algorithms[0].revision === row.revision,
+		"retired readback mismatch",
+	);
+	console.log(
+		`${ctx.spec.alias}: retirement verified at revision ${row.revision}`,
+	);
 }
 export async function requireCapability(buildSha) {
 	const version = await request("/version");
@@ -607,18 +691,21 @@ node scripts/quant/paper-runner.mjs enroll <private-root> <pinned.json>
 node scripts/quant/paper-runner.mjs start <private-root> <alias>
 node scripts/quant/paper-runner.mjs stop <private-root> <alias>
 node scripts/quant/paper-runner.mjs reconcile <private-root> <alias> [venue-log.json]
+node scripts/quant/paper-runner.mjs retire <private-root> <alias>
 node scripts/quant/paper-experiments.mjs list-root <private-root>
 
-Keep the owner credential private. Uncertain registration quarantines the alias; never retry it. A run never resumes after interruption. Reconcile owned venue orders and ledger receipts separately: a confirmed control stop does not prove cancellation.`);
+Keep the owner credential private. Uncertain registration quarantines the alias; never retry it. A run never resumes after interruption. Independently reconcile owned venue orders and ledger receipts before retire: a confirmed control stop does not prove cancellation. Retry retire with the same alias after an uncertain response.`);
 		return;
 	}
 	const [action, rootArg, arg] = process.argv.slice(2),
 		root = resolve(rootArg ?? ".");
 	assert(
-		["enroll", "start", "stop", "reconcile", "make-spec"].includes(action) &&
+		["enroll", "start", "stop", "reconcile", "retire", "make-spec"].includes(
+			action,
+		) &&
 			rootArg &&
 			arg,
-		"Usage: node scripts/quant/paper-runner.mjs enroll <private-root> <spec.json> | <start|stop|reconcile> <private-root> <alias>",
+		"Usage: node scripts/quant/paper-runner.mjs enroll <private-root> <spec.json> | <start|stop|reconcile|retire> <private-root> <alias>",
 	);
 	if (action === "make-spec") {
 		const spec = await read(arg);
@@ -649,6 +736,7 @@ Keep the owner credential private. Uncertain registration quarantines the alias;
 		}
 		return;
 	}
+	if (action === "retire") return retire(dir, ctx);
 	if (action === "reconcile") {
 		await reconcile(dir, ctx, process.argv[5]);
 		return;
