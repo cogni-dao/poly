@@ -11,7 +11,10 @@ import {
 	readQualificationBody,
 	withinQualificationLifetime,
 } from "@/app/_lib/qualification-body";
-import { markQualifiedForLeadership } from "@/bootstrap/jobs/leader-qualification";
+import {
+	leadershipIatFromQualification,
+	markQualifiedForLeadership,
+} from "@/bootstrap/jobs/leader-qualification";
 import { getCurrentTraceId, withRootSpan } from "@/bootstrap/otel";
 import { qualificationOperation } from "@/contracts/deploy.qualification.v1.contract";
 import { QualificationError } from "@/features/deploy-qualification/challenge";
@@ -44,6 +47,7 @@ export async function POST(request: NextRequest) {
 	);
 	logRequestStart(ctx.log);
 	let responseStatus = 503;
+	let verifiedChallenge: { mode?: string; iat: number } | null = null;
 	try {
 		const result = await withinQualificationLifetime(
 			request.signal,
@@ -65,17 +69,8 @@ export async function POST(request: NextRequest) {
 						if (body.mode !== challenge.mode)
 							throw new QualificationError("qualification_auth_invalid", 401);
 						assertQualificationLifetime(signal, deadlineAt);
-						const qualified = await qualifyDeployment(
-							challenge,
-							signal,
-							deadlineAt,
-						);
-						// QUALIFIED_BUILD_LEADS (task.1791071116): the operator's verified
-						// readback of THIS build lets its job elector take writer
-						// leadership from an older build.
-						if (challenge.mode === "readback")
-							markQualifiedForLeadership(challenge.iat);
-						return qualified;
+						verifiedChallenge = challenge;
+						return qualifyDeployment(challenge, signal, deadlineAt);
 					},
 				),
 		);
@@ -88,6 +83,13 @@ export async function POST(request: NextRequest) {
 		// Serialization and required disposal have completed. No await separates
 		// this final fence from publishing the success event and response.
 		assertQualificationLifetime(request.signal, deadlineAt);
+		// QUALIFIED_BUILD_LEADS (task.1791071116): only after the output parsed and
+		// the final lifetime fence passed does a verified readback of THIS build
+		// let its job elector take writer leadership from an older build.
+		const leadershipIat = verifiedChallenge
+			? leadershipIatFromQualification(verifiedChallenge, result.status)
+			: null;
+		if (leadershipIat !== null) markQualifiedForLeadership(leadershipIat);
 		ctx.log.info(
 			{
 				client_order_id: result.evidenceId,

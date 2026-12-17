@@ -41,6 +41,7 @@ import {
 	LEADER_SESSION_IDLE_TIMEOUT_MS,
 	type LeaderLockSession,
 	startJobLeaderElector,
+	YIELD_DRAIN_TIMEOUT_MS,
 } from "@/bootstrap/jobs/job-leader-elector";
 
 const RETRY_MS = 20_000;
@@ -333,6 +334,96 @@ describe("job-leader-elector state machine", () => {
 		await advance(2_000 * 3);
 		expect(session.acquireCalls - before).toBeGreaterThanOrEqual(3);
 		expect(advertised).toEqual([1_797_000_000]);
+	});
+
+	it("fences the unlock: a yielding leader keeps the lock until in-flight sends drain", async () => {
+		const startJobs = vi.fn();
+		const stopJobs = vi.fn();
+		const logger = makeLogger();
+		let contender: { build: string; qualifiedIat: number } | null = null;
+		const session = makeSession([true]);
+		session.newerContender = async () => contender;
+		let releaseDrain: () => void = () => {};
+		handle = startJobLeaderElector({
+			createSession: async () => session,
+			startJobs,
+			stopJobs,
+			logger,
+			instanceId: "test#drain",
+			retryIntervalMs: RETRY_MS,
+			heartbeatIntervalMs: HEARTBEAT_MS,
+			drainJobs: () =>
+				new Promise<void>((resolve) => {
+					releaseDrain = resolve;
+				}),
+		});
+		await flushMicrotasks();
+		expect(handle.isLeader()).toBe(true);
+
+		contender = { build: "newbuild0001", qualifiedIat: 2_000_000_000 };
+		await advance(HEARTBEAT_MS);
+		expect(stopJobs).toHaveBeenCalledTimes(1);
+		// Jobs stopped, but the lock is still held while sends drain.
+		await advance(5_000);
+		expect(session.disposed).toBe(false);
+
+		releaseDrain();
+		await flushMicrotasks();
+		expect(session.disposed).toBe(true);
+		expect(logger.events).toContainEqual({
+			level: "info",
+			event: "jobs.leader_yield_drained",
+		});
+	});
+
+	it("bounds the drain: unlocks after the drain timeout even if sends hang", async () => {
+		const session = makeSession([true]);
+		let contender: { build: string; qualifiedIat: number } | null = null;
+		session.newerContender = async () => contender;
+		handle = startJobLeaderElector({
+			createSession: async () => session,
+			startJobs: vi.fn(),
+			stopJobs: vi.fn(),
+			logger: makeLogger(),
+			instanceId: "test#drain-timeout",
+			retryIntervalMs: RETRY_MS,
+			heartbeatIntervalMs: HEARTBEAT_MS,
+			drainJobs: () => new Promise<void>(() => {}),
+		});
+		await flushMicrotasks();
+		contender = { build: "newbuild0001", qualifiedIat: 2_000_000_000 };
+		await advance(HEARTBEAT_MS);
+		expect(session.disposed).toBe(false);
+		await advance(YIELD_DRAIN_TIMEOUT_MS);
+		expect(session.disposed).toBe(true);
+	});
+
+	it("wakes at once when qualified instead of waiting out the standby retry", async () => {
+		const session = makeSession([false]);
+		session.newerContender = async () => null;
+		let wake: () => void = () => {};
+		let iat = 0;
+		handle = startJobLeaderElector({
+			createSession: async () => session,
+			startJobs: vi.fn(),
+			stopJobs: vi.fn(),
+			logger: makeLogger(),
+			instanceId: "test#wake",
+			retryIntervalMs: RETRY_MS,
+			heartbeatIntervalMs: HEARTBEAT_MS,
+			qualifiedIat: () => iat,
+			onQualified: (listener) => {
+				wake = listener;
+			},
+		});
+		await flushMicrotasks();
+		expect(session.acquireCalls).toBe(1);
+
+		iat = 1_797_000_000;
+		wake();
+		await flushMicrotasks();
+		// Probed immediately, well before the 20 s standby retry.
+		expect(session.acquireCalls).toBe(2);
 	});
 
 	it("keeps leadership when the contender read fails or finds no newer build", async () => {

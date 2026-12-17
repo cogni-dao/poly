@@ -22,14 +22,44 @@
  */
 
 const KEY = Symbol.for("cogni.poly.jobLeaderQualifiedIat");
+const LISTENERS = Symbol.for("cogni.poly.jobLeaderQualifiedListeners");
 
-type Holder = { [KEY]?: number };
+type Holder = { [KEY]?: number; [LISTENERS]?: Array<() => void> };
 
-/** Record a verified qualification readback. Keeps the earliest value. */
+/** Record a verified qualification readback. Keeps the earliest value and wakes the elector. */
 export function markQualifiedForLeadership(iat: number): void {
 	if (!Number.isInteger(iat) || iat <= 0) return;
 	const holder = globalThis as Holder;
-	if (!holder[KEY]) holder[KEY] = iat;
+	if (holder[KEY]) return;
+	holder[KEY] = iat;
+	for (const listener of holder[LISTENERS] ?? []) {
+		try {
+			listener();
+		} catch {
+			// A listener must never fail the qualification response.
+		}
+	}
+}
+
+/** Register a wake-up for the moment this process is qualified. */
+export function onQualifiedForLeadership(listener: () => void): void {
+	const holder = globalThis as Holder;
+	holder[LISTENERS] = [...(holder[LISTENERS] ?? []), listener];
+}
+
+/**
+ * The `iat` to record for a finished qualification call, or `null`. Only a
+ * successful READBACK of this build counts; `qualify` mode never does.
+ */
+export function leadershipIatFromQualification(
+	challenge: { mode?: string; iat: number },
+	status: string,
+): number | null {
+	if (challenge.mode !== "readback") return null;
+	if (status !== "qualified" && status !== "not_declared") return null;
+	return Number.isInteger(challenge.iat) && challenge.iat > 0
+		? challenge.iat
+		: null;
 }
 
 /** The operator `iat` of this process's verified readback, or 0. */

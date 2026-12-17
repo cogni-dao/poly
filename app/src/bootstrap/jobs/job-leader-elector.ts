@@ -187,7 +187,18 @@ export interface JobLeaderElectorDeps {
 	 * Absent = never qualified (today's behavior).
 	 */
 	qualifiedIat?: () => number;
+	/** Wake-up registration for the moment this process is qualified. */
+	onQualified?: (listener: () => void) => void;
+	/**
+	 * FENCE_BEFORE_UNLOCK: settles when the stops fired by `stopJobs` have
+	 * finished their in-flight sends. A yield awaits it (bounded by
+	 * `YIELD_DRAIN_TIMEOUT_MS`) before releasing the lock.
+	 */
+	drainJobs?: () => Promise<void>;
 }
+
+/** Longest a yielding leader waits for in-flight sends before unlocking. */
+export const YIELD_DRAIN_TIMEOUT_MS = 15_000;
 
 export interface JobLeaderElectorHandle {
 	/** True while this instance holds the lock and its jobs are started. */
@@ -484,6 +495,32 @@ export function startJobLeaderElector(
 							"newer build waiting — yielding job-runner leadership",
 						);
 						demote("yield_to_newer_build");
+						// FENCE_BEFORE_UNLOCK: the newer build cannot acquire until this
+						// pod's in-flight sends have finished (or the bound passes).
+						const drainStart = Date.now();
+						let drainTimer: ReturnType<typeof setTimeout> | undefined;
+						const timedOut = await Promise.race([
+							(deps.drainJobs?.() ?? Promise.resolve()).then(
+								() => false,
+								() => false,
+							),
+							new Promise<boolean>((resolve) => {
+								drainTimer = setTimeout(
+									() => resolve(true),
+									YIELD_DRAIN_TIMEOUT_MS,
+								);
+								drainTimer.unref?.();
+							}),
+						]).finally(() => clearTimeout(drainTimer));
+						deps.logger.info(
+							{
+								event: "jobs.leader_yield_drained",
+								...baseLog,
+								drain_ms: Date.now() - drainStart,
+								timed_out: timedOut,
+							},
+							"yield drain finished — releasing job-runner lock",
+						);
 						await disposeSession();
 						schedule(retryMs);
 						return;
@@ -514,6 +551,14 @@ export function startJobLeaderElector(
 			ticking = false;
 		}
 	}
+
+	// QUALIFIED_BUILD_LEADS: tick at once when this process is qualified, so a
+	// handover does not wait out a 20 s standby retry.
+	deps.onQualified?.(() => {
+		if (stopped || leader) return;
+		if (timer) clearTimeout(timer);
+		void tick();
+	});
 
 	// First attempt on the microtask queue — callers get the handle back
 	// synchronously; jobs start as soon as the lock answers.

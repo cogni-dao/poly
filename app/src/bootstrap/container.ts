@@ -188,7 +188,10 @@ import {
 } from "@/bootstrap/jobs/auto-wrap.job";
 import { startMirrorPoll } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { startJobLeaderElector } from "@/bootstrap/jobs/job-leader-elector";
-import { qualifiedLeadershipIat } from "@/bootstrap/jobs/leader-qualification";
+import {
+	onQualifiedForLeadership,
+	qualifiedLeadershipIat,
+} from "@/bootstrap/jobs/leader-qualification";
 import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
 import {
 	type OrderReconcilerHandle,
@@ -528,6 +531,10 @@ let _jobsEpoch = 0;
 let _stopBackgroundJobs: (() => void) | null = null;
 // Elector handle stop — resolves after the lock connection is released.
 let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
+// FENCE_BEFORE_UNLOCK (task.1791071116): settles when the order-placing quote
+// stops fired by the last stopAllJobHandles() have finished, so a yielding
+// leader can wait for them before it releases the lock.
+let _quoteStopDrain: Promise<unknown> = Promise.resolve();
 
 /**
  * Stop + clear every module-scoped background-job handle. Bumps `_jobsEpoch`
@@ -540,11 +547,13 @@ function stopAllJobHandles(): void {
 	if (_marketMakerQuoteStops.length > 0) {
 		const stopQuotes = _marketMakerQuoteStops;
 		_marketMakerQuoteStops = [];
-		for (const stopQuote of stopQuotes) {
-			void stopQuote().catch(() => {
-				// Best-effort — the resting sweep cancels any survivor after 10 minutes.
-			});
-		}
+		_quoteStopDrain = Promise.allSettled(
+			stopQuotes.map((stopQuote) =>
+				stopQuote().catch(() => {
+					// Best-effort — the resting sweep cancels any survivor after 10 minutes.
+				}),
+			),
+		);
 	}
 	if (_reconcilerHandle) {
 		try {
@@ -3445,6 +3454,10 @@ function createContainer(): Container {
 			logger: log.child({ component: "job-leader-elector" }),
 			instanceId: `${hostname()}#${process.pid}`,
 			qualifiedIat: qualifiedLeadershipIat,
+			onQualified: onQualifiedForLeadership,
+			drainJobs: async () => {
+				await _quoteStopDrain;
+			},
 		});
 		_jobLeaderElectorStop = elector.stop;
 		// Release the advisory lock promptly on graceful shutdown so a standby
