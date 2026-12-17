@@ -216,7 +216,6 @@ async function main() {
 		);
 		trace("lock_timeout", { operation: "load", elapsed: Date.now() - t });
 		await lock`rollback`;
-		lock.release();
 		assert.equal((await state.loadState(identity))[0].phase, "spent");
 		const readPool = postgres({
 			host,
@@ -245,6 +244,48 @@ async function main() {
 		assert.equal(calls, 1);
 		trace("queued_recovery", { timeouts: 2, queries: calls });
 		await readPool.end();
+		// A failed final write must not revive the last active or armed snapshot.
+		const now = Date.now();
+		const active = {
+			...identity,
+			phase: "active",
+			armedAtMs: now - 1000,
+			enteredAtMs: now,
+			spentUntilMs: now + 60000,
+			expiresAt: new Date(now + 60000),
+		};
+		await state.upsertCondition(active);
+		await state.upsertCondition({
+			...active,
+			conditionId: unknownId,
+			phase: "prepared",
+			enteredAtMs: null,
+		});
+		await deadline("final_spent", persist);
+		lock.release();
+		const successor = createMakerWriter(db, key.environment, () => true);
+		await successor.ownedControls(() =>
+			controls.listMakerControls(key.environment),
+		);
+		const recovered = await createMakerRuntimeStateStore(
+			db,
+			db,
+			successor.id,
+		).loadState(identity);
+		assert.equal(
+			recovered.find((r) => r.conditionId === conditionId)?.phase,
+			"spent",
+		);
+		assert.equal(
+			recovered.find((r) => r.conditionId === unknownId)?.armedAtMs,
+			null,
+		);
+		await assert.rejects(
+			state.upsertCondition(active),
+			/maker_state_write_unconfirmed/,
+		);
+		trace("unretired_quarantined", { rows: recovered.length });
+		await successor.retire();
 		await owner.retire();
 		return;
 	}
