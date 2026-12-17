@@ -4,7 +4,7 @@
 /**
  * Module: `@features/copy-trade/market-maker/input-split`
  * Purpose: Split one market-maker planner input into hashed decision facts and
- *   per-run facts, and join them back exactly (`market-maker-facts-v2`).
+ *   per-run facts, and join them back exactly (`market-maker-facts-v3`).
  * Scope: Pure functions over plain data. No DB, clock, env, logger or network.
  * Invariants:
  *   - JOIN_INVERTS_SPLIT — `join(split(x))` deep-equals `x`.
@@ -32,6 +32,7 @@ import type {
 } from "./plan";
 
 export const MARKET_MAKER_INPUT_CONTRACT_V2 = "market-maker-facts-v2";
+export const MARKET_MAKER_INPUT_CONTRACT_V3 = "market-maker-facts-v3";
 
 type FactBookFrame = Readonly<{
 	bestBid: number;
@@ -188,9 +189,13 @@ export function splitMarketMakerInput(input: MarketMakerInput): {
 		const {
 			observedAtMs: _observedAtMs,
 			lastFillAtByToken: fillStamps,
+			equityUsd,
 			...rest
 		} = input.account;
-		account = rest;
+		account = {
+			...rest,
+			...(equityUsd !== undefined ? { equityUsd } : {}),
+		};
 		lastFillAtByToken = fillStamps;
 	}
 	let hasAnyPlacedAt = false;
@@ -307,13 +312,17 @@ export function joinMarketMakerInput(
 		account:
 			facts.account === null
 				? null
-				: {
-						...facts.account,
-						observedAtMs: runFacts.accountObservedAtMs ?? Number.NaN,
-						...(runFacts.lastFillAtByToken !== undefined
-							? { lastFillAtByToken: runFacts.lastFillAtByToken }
-							: {}),
-					},
+				: (() => {
+						const { equityUsd, ...rest } = facts.account;
+						return {
+							...rest,
+							...(equityUsd !== undefined ? { equityUsd } : {}),
+							observedAtMs: runFacts.accountObservedAtMs ?? Number.NaN,
+							...(runFacts.lastFillAtByToken !== undefined
+								? { lastFillAtByToken: runFacts.lastFillAtByToken }
+								: {}),
+						};
+					})(),
 		ownOrders: facts.ownOrders.map((order, index) => {
 			const placedAtMs = runFacts.ownOrderPlacedAtMs?.[index];
 			return placedAtMs !== null && placedAtMs !== undefined

@@ -20,7 +20,7 @@ import {
 import { MARKET_MAKER_CONTROL } from "./control";
 import {
 	joinMarketMakerInput,
-	MARKET_MAKER_INPUT_CONTRACT_V2,
+	MARKET_MAKER_INPUT_CONTRACT_V3,
 	splitMarketMakerInput,
 } from "./planner/input-split";
 import {
@@ -29,6 +29,16 @@ import {
 	type MarketMakerPlan,
 	planTwoSidedQuotes,
 } from "./planner/plan";
+
+const MarketMakerEquitySizingConfigSchema = z
+	.object({
+		fractionOfEquity: z.number().finite().gt(0).max(1),
+		maxMarketCapUsd: z.number().finite().positive(),
+		tailGuardGamma: z.number().finite().nonnegative(),
+		bookDepthFraction: z.number().finite().gt(0).max(1),
+		maxFloorMultiplier: z.number().finite().min(1),
+	})
+	.strict();
 
 export const MarketMakerConfigSchema = z
 	.object({
@@ -41,9 +51,13 @@ export const MarketMakerConfigSchema = z
 		maxSpreadCents: z.number().positive(),
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
-		// Required boolean for v0 parity; ignored when `engineVersion === "v1"`.
+		// Required boolean for v0 parity; ignored when promoted to `offset_from_fair` or `engineVersion === "v1"`.
 		realizedLegCap: z.boolean(),
 		engineVersion: z.enum(["v0", "v1"]).optional(),
+		fairWindowMs: z.number().int().min(0).max(5_000).optional(),
+		latencyOffsetScale: z.number().finite().min(0).max(5).optional(),
+		inventorySkewTicks: z.number().finite().min(0).max(20).optional(),
+		maxCancelP95Ms: z.number().int().positive().nullable().optional(),
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
@@ -53,6 +67,9 @@ export const MarketMakerConfigSchema = z
 		maxFairPrice: z.number().gt(0).lt(1).optional(),
 		maxUnhedgedCostUsd: z.number().positive().optional(),
 		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
+		residualPairCap: z.boolean().optional(),
+		maxMarketLockedLossUsd: z.number().finite().positive().optional(),
+		equitySizing: MarketMakerEquitySizingConfigSchema.optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -129,8 +146,8 @@ export const marketMakerDefinition: AlgorithmDefinition<
 > = Object.freeze({
 	algorithmId: "poly.market-maker.two-sided",
 	codeVersion: "market-maker/two-sided-v1",
-	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V2,
-	configSchemaVersion: "market-maker-config-v5",
+	inputContractVersion: MARKET_MAKER_INPUT_CONTRACT_V3,
+	configSchemaVersion: "market-maker-config-v6",
 	nativeTrigger: "book_change",
 	parseInput: marketMakerInputParser,
 	parseConfig: schemaParser(
