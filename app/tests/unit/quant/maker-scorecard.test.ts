@@ -29,6 +29,8 @@ const pnl = {
 	window_end: run.end,
 	mode: "paper",
 	modes: ["paper"],
+	read_at: run.end,
+	outcomes_as_of: null,
 	lineage: {
 		complete: true,
 		assignment_ids: run.assignmentIds,
@@ -37,6 +39,9 @@ const pnl = {
 	},
 	activity: {
 		complete: true,
+		as_of_complete: true,
+		open_cost_complete: true,
+		execution_window_complete: true,
 		open_positions: 1,
 		open_positions_complete: true,
 		placed_orders: 4,
@@ -97,11 +102,13 @@ describe("maker scorecard", () => {
 			attemptPages: [{ requestCursor: null, response: page([attempt]) }],
 		});
 		expect(result.split("\n")).toHaveLength(5);
-		expect(result).toContain("placed orders 4 | filled orders 2 | skips 1");
-		expect(result).toContain("submitted size 4–6");
-		expect(result).toContain("in-lookback open token positions 1");
-		expect(result).toContain("net/market 3");
-		expect(result).toContain("in-lookback unsettled buy cost 5");
+		expect(result).toContain(
+			"filled markets 1 | filled orders 2 (state at cutoff) | placed 4",
+		);
+		expect(result).toContain("size 4–6");
+		expect(result).toContain("account positions GAP");
+		expect(result).toContain("net/settled market 3");
+		expect(result).toContain("unsettled buy cost 5");
 	});
 	it("accepts two pinned market assignments and rejects a different config", () => {
 		const multi = {
@@ -157,6 +164,63 @@ describe("maker scorecard", () => {
 		expect(result).toContain("skips GAP");
 		expect(result).toContain("first_order excluded");
 	});
+	it("withholds cohort counts when rollover or cutoff is unproven", () => {
+		const report = scorecard(run, {
+			pnl: {
+				...pnl,
+				activity: { ...pnl.activity, execution_window_complete: false },
+			},
+			attemptPages: [{ requestCursor: null, response: page([]) }],
+		});
+		expect(report).toContain("filled orders GAP (cutoff or rollover unproven)");
+	});
+
+	it("uses only complete same-mode account positions at the exact cutoff", () => {
+		const portfolio = {
+			capturedAt: run.end,
+			overview: { account_kind: "paper" },
+			execution: {
+				capturedAt: run.end,
+				live_positions: [{}],
+				live_position_count: 1,
+			},
+			facts: {
+				positions: { status: "fresh", complete: true, observedAt: run.end },
+			},
+		};
+		const ev = {
+			pnl,
+			attemptPages: [{ requestCursor: null, response: page([]) }],
+			portfolio,
+			portfolioAccount: run.account,
+		};
+		expect(scorecard(run, ev)).toContain(
+			"account positions 1 (snapshot at cutoff)",
+		);
+		expect(
+			scorecard(run, {
+				...ev,
+				portfolio: { ...portfolio, capturedAt: run.start },
+			}),
+		).toContain("account positions GAP");
+	});
+
+	it("withholds incomplete open cost and post-cutoff ledger observations", () => {
+		const missing = scorecard(run, {
+			pnl: { ...pnl, activity: { ...pnl.activity, open_cost_complete: false } },
+			attemptPages: [{ requestCursor: null, response: page([]) }],
+		});
+		expect(missing).toContain(
+			"unsettled buy cost GAP (incomplete open fills or cutoff)",
+		);
+		const stale = scorecard(run, {
+			pnl: { ...pnl, activity: { ...pnl.activity, as_of_complete: false } },
+			attemptPages: [{ requestCursor: null, response: page([]) }],
+		});
+		expect(stale).toContain("placed GAP");
+		expect(stale).toContain("settled net GAP");
+	});
+
 	it("withholds incomplete sizes and unsafe page windows", () => {
 		const result = scorecard(run, {
 			pnl: { ...pnl, activity: { ...pnl.activity, sizes_complete: false } },
@@ -164,7 +228,7 @@ describe("maker scorecard", () => {
 				{ requestCursor: null, response: { ...page([attempt]), until: "bad" } },
 			],
 		});
-		expect(result).toContain("submitted size GAP–GAP");
+		expect(result).toContain("size GAP–GAP");
 		expect(result).toContain("skips GAP");
 	});
 	it("collects bounded pages with a frozen cursor and mode", async () => {
@@ -176,7 +240,8 @@ describe("maker scorecard", () => {
 			return Response.json(
 				url.pathname.endsWith("algorithm-net-pnl")
 					? pnl
-					: urls.length === 2
+					: url.pathname.endsWith("recent-attempts") &&
+							!url.searchParams.has("cursor")
 						? page([attempt], "cursor")
 						: page([
 								{
@@ -195,8 +260,13 @@ describe("maker scorecard", () => {
 			);
 			expect(scorecard(run, evidence)).toContain("skips 1");
 			expect(urls[0]?.searchParams.get("mode")).toBe("paper");
-			expect(urls[2]?.searchParams.get("cursor")).toBe("cursor");
-			expect(urls[2]?.searchParams.get("captured_at")).toBe(run.end);
+			const second = urls.find(
+				(u) => u.searchParams.get("cursor") === "cursor",
+			);
+			expect(second?.searchParams.get("captured_at")).toBe(run.end);
+			expect(urls.some((u) => u.pathname.endsWith("portfolio-snapshot"))).toBe(
+				true,
+			);
 		} finally {
 			globalThis.fetch = original;
 		}

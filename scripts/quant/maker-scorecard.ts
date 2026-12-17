@@ -19,6 +19,7 @@ export interface Run {
 	assignmentIds: string[];
 	configDigest: string;
 	algoVersion: string;
+	seed?: { amountUsdc: number; provenance: string } | undefined;
 }
 type Obj = Record<string, unknown>;
 const obj = (x: unknown): Obj =>
@@ -34,7 +35,13 @@ const show = (x: unknown): string =>
 export interface Evidence {
 	pnl: unknown;
 	attemptPages: unknown[] | null;
-	attemptsReason?: string;
+	attemptsReason?: string | undefined;
+	pnlReason?: string | undefined;
+	portfolio?: unknown;
+	portfolioAccount?: string | undefined;
+	portfolioReason?: string | undefined;
+	controls?: unknown;
+	controlsReason?: string | undefined;
 }
 
 export function scorecard(run: Run, evidence: Evidence): string {
@@ -51,6 +58,7 @@ export function scorecard(run: Run, evidence: Evidence): string {
 		pnl.window_end === run.end &&
 		Array.isArray(pnl.modes) &&
 		pnl.modes.every((m) => m === run.mode) &&
+		activity.as_of_complete === true &&
 		lineage.complete === true &&
 		Array.isArray(lineage.assignment_ids) &&
 		lineage.assignment_ids.every(
@@ -61,6 +69,11 @@ export function scorecard(run: Run, evidence: Evidence): string {
 	const complete =
 		isolated &&
 		settled.lookback_complete === true &&
+		typeof pnl.read_at === "string" &&
+		Date.parse(pnl.read_at) >= Date.parse(run.end) &&
+		(pnl.outcomes_as_of === null ||
+			(typeof pnl.outcomes_as_of === "string" &&
+				Date.parse(pnl.outcomes_as_of) <= Date.parse(run.end))) &&
 		[
 			"unknown_fee_fills",
 			"fill_size_unknown",
@@ -128,10 +141,16 @@ export function scorecard(run: Run, evidence: Evidence): string {
 	const skips = valid
 		? attempts.filter((a) => obj(a.decision).outcome === "skipped").length
 		: null;
-	const activityOk = isolated && activity.complete === true;
+	const activityOk = isolated;
 	const placed = activityOk ? num(activity.placed_orders) : null,
-		fills = activityOk ? num(activity.filled_orders) : null,
-		filledMarkets = activityOk ? num(activity.filled_markets) : null;
+		fills =
+			activityOk && activity.execution_window_complete === true
+				? num(activity.filled_orders)
+				: null,
+		filledMarkets =
+			activityOk && activity.execution_window_complete === true
+				? num(activity.filled_markets)
+				: null;
 	const min =
 			activityOk && activity.sizes_complete === true
 				? num(activity.min_size_usdc)
@@ -140,14 +159,28 @@ export function scorecard(run: Run, evidence: Evidence): string {
 			activityOk && activity.sizes_complete === true
 				? num(activity.max_size_usdc)
 				: null;
-	const positions =
+	const cost =
 		isolated &&
 		settled.lookback_complete === true &&
-		activity.open_positions_complete === true
-			? num(activity.open_positions)
+		activity.open_cost_complete === true
+			? num(open.cost_usdc)
 			: null;
-	const cost =
-		isolated && settled.lookback_complete === true ? num(open.cost_usdc) : null;
+	const portfolio = obj(evidence.portfolio),
+		overview = obj(portfolio.overview),
+		execution = obj(portfolio.execution),
+		positionFact = obj(obj(portfolio.facts).positions);
+	const positions =
+		evidence.portfolioAccount === run.account &&
+		overview.account_kind === (run.mode === "paper" ? "paper" : "privy_live") &&
+		portfolio.capturedAt === run.end &&
+		execution.capturedAt === run.end &&
+		positionFact.status === "fresh" &&
+		positionFact.complete === true &&
+		positionFact.observedAt === run.end &&
+		Array.isArray(execution.live_positions) &&
+		num(execution.live_position_count) === execution.live_positions.length
+			? num(execution.live_position_count)
+			: null;
 	const takeaway =
 		run.stopPolicy === "first_order"
 			? "first_order excluded from profitability comparisons"
@@ -155,11 +188,11 @@ export function scorecard(run: Run, evidence: Evidence): string {
 				? "insufficient complete isolated economics, investigate gaps"
 				: `settled net ${net} USDC, assess only against a matched arm`;
 	return [
-		`Identity — ${show(run.description)} | ${run.mode} | ${ALGORITHM} | ${run.algoVersion.slice(0, 15)} | ${show(run.purpose)}`,
-		`Window/settings — ${run.start} to ${run.end} (${Number(((Date.parse(run.end) - Date.parse(run.start)) / 60000).toFixed(2))} min) | ${show(run.settings)} | digest ${run.configDigest.slice(0, 15)} | stop ${show(run.stopPolicy)}`,
-		`Activity — filled markets ${show(filledMarkets)} | placed orders ${show(placed)} | filled orders ${show(fills)} | skips ${show(skips)} | submitted size ${show(min)}–${show(max)} USDC | in-lookback open token positions ${show(positions)}`,
-		`Economics/risk — settled net ${show(net)} USDC | settled markets ${show(markets)} | net/market ${show(net !== null && markets !== null && markets > 0 ? Number((net / markets).toFixed(6)) : null)} | in-lookback unsettled buy cost ${show(cost)} USDC | unmatched exposure GAP | ${isolated ? "lineage verified" : "lineage or scope GAP"}${valid ? "" : " | attempts GAP"}`,
-		`Takeaway — ${takeaway}`,
+		`Identity — ${show(run.description)} | ${run.mode} | ${ALGORITHM} | ${run.algoVersion.slice(0, 15)}`,
+		`Window/settings — ${Number(((Date.parse(run.end) - Date.parse(run.start)) / 60000).toFixed(2))} min (window, lifecycle GAP) | seed ${run.seed ? `${run.seed.amountUsdc} USDC declared (${show(run.seed.provenance)})` : "GAP (unavailable)"} | declared ${show(run.settings)} | config ${run.configDigest.slice(0, 15)} | stop ${show(run.stopPolicy)}`,
+		`Activity — order-time cohort filled markets ${show(filledMarkets)} | filled orders ${show(fills)}${fills === null ? " (cutoff or rollover unproven)" : " (state at cutoff)"} | placed ${show(placed)} | account positions ${show(positions)}${positions === null ? " (cutoff or scope unavailable)" : " (snapshot at cutoff)"} | skips ${show(skips)} | size ${show(min)}–${show(max)} USDC`,
+		`Economics/risk — settled net ${show(net)} USDC | net/settled market ${show(net !== null && markets !== null && markets > 0 ? Number((net / markets).toFixed(6)) : null)} | unsettled buy cost ${show(cost)}${cost === null ? " (incomplete open fills or cutoff)" : " (in-lookback)"} | unmatched cost GAP (missing legs) | 60s markout GAP (tape unavailable, n GAP)`,
+		`Takeaway — ${takeaway} | fidelity GAP (unverified) | open orders GAP (venue readback unavailable)${valid ? "" : ` | attempts GAP (${show(evidence.attemptsReason ?? "incomplete or inconsistent")})`}`,
 	].join("\n");
 }
 const allowed = [
@@ -201,12 +234,39 @@ export async function collect(
 		window_start: run.start,
 		window_end: run.end,
 	}).toString();
-	let pnl: unknown = null;
+	let pnl: unknown = null,
+		pnlReason: string | undefined;
 	try {
 		pnl = await get(p, key);
-	} catch {
-		/* GAP */
+	} catch (e) {
+		pnlReason = e instanceof Error ? e.message : "unavailable";
 	}
+	async function scoped(
+		path: string,
+	): Promise<{ value?: unknown; reason?: string }> {
+		const url = new URL(path, base);
+		url.search = new URLSearchParams({
+			billing_account_id: run.account,
+		}).toString();
+		try {
+			return { value: await get(url, key) };
+		} catch (e) {
+			return { reason: e instanceof Error ? e.message : "unavailable" };
+		}
+	}
+	const [portfolio, controls] = await Promise.all([
+		scoped("/api/v1/poly/account/portfolio-snapshot"),
+		scoped("/api/v1/poly/account/algorithms"),
+	]);
+	const saved = {
+		pnl,
+		pnlReason,
+		portfolio: portfolio.value,
+		portfolioAccount: run.account,
+		portfolioReason: portfolio.reason,
+		controls: controls.value,
+		controlsReason: controls.reason,
+	};
 	const pages: unknown[] = [];
 	let cursor: string | null = null,
 		captured: string | null = null;
@@ -231,13 +291,13 @@ export async function collect(
 			pages.push({ requestCursor: cursor, response: data });
 			captured ??= str(data.captured_at);
 			cursor = str(data.next_cursor);
-			if (!cursor) return { pnl, attemptPages: pages };
+			if (!cursor) return { ...saved, attemptPages: pages };
 			if (!captured) throw new Error("missing captured_at");
 		}
 		throw new Error("page cap");
 	} catch (e) {
 		return {
-			pnl,
+			...saved,
 			attemptPages: null,
 			attemptsReason: e instanceof Error ? e.message : "unavailable",
 		};
@@ -261,6 +321,10 @@ export function validateRun(input: unknown): Run {
 		new Set(r.assignmentIds).size !== r.assignmentIds.length ||
 		(r.mode !== "live" && r.mode !== "paper") ||
 		(r.stopPolicy !== "first_order" && r.stopPolicy !== "continuous") ||
+		(r.seed !== undefined &&
+			(num(obj(r.seed).amountUsdc) === null ||
+				(num(obj(r.seed).amountUsdc) ?? -1) < 0 ||
+				!str(obj(r.seed).provenance))) ||
 		!["description", "purpose", "settings"].every((k) => Boolean(str(r[k]))) ||
 		![r.configDigest, r.algoVersion].every(
 			(v) => typeof v === "string" && /^sha256:[a-f0-9]{64}$/.test(v),
@@ -274,7 +338,9 @@ export function validateRun(input: unknown): Run {
 	} as unknown as Run;
 }
 async function main() {
-	const [file, origin] = process.argv.slice(2);
+	const [file, originArg, flag] = process.argv.slice(2);
+	const json = originArg === "--json" || flag === "--json";
+	const origin = originArg === "--json" ? undefined : originArg;
 	if (!file)
 		throw new Error(
 			"Usage: tsx scripts/quant/maker-scorecard.ts <private-run.json> [node origin]",
@@ -287,7 +353,45 @@ async function main() {
 	const evidence = origin
 		? await collect(run, origin, key ?? "")
 		: (obj(input.evidence) as unknown as Evidence);
-	console.log(scorecard(run, evidence));
+	const text = scorecard(run, evidence);
+	if (json)
+		console.log(
+			JSON.stringify(
+				{
+					run,
+					scorecard: text.split("\n"),
+					evidence,
+					coverage: {
+						pnl: evidence.pnl
+							? "inspect lineage and cutoff"
+							: (evidence.pnlReason ?? "unavailable"),
+						attempts: evidence.attemptsReason ?? "inspect page completeness",
+						portfolio:
+							evidence.portfolioReason ??
+							(evidence.portfolio
+								? "saved account snapshot, cutoff and mode not proven"
+								: "unavailable"),
+						controls:
+							evidence.controlsReason ??
+							(evidence.controls
+								? "saved control, digest not verified"
+								: "unavailable"),
+						executionWindow:
+							"order-time cohort only; inspect scorecard for cutoff and rollover coverage",
+						openOrders: "venue readback unavailable",
+						fidelity: "not measured",
+						pairCost: "inputs unavailable",
+						residualPnl: "inputs unavailable",
+						cancelLatency: "samples unavailable",
+						markout60s: "tape unavailable",
+						cells: "per-condition coverage unavailable",
+					},
+				},
+				null,
+				2,
+			),
+		);
+	else console.log(text);
 }
 if (
 	process.argv[1] &&

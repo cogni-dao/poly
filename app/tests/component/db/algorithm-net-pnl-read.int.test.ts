@@ -745,6 +745,8 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			algorithmVersionId: version,
 			configHash: config,
 			assignmentId: assignment,
+			createdAt: new Date(NOW - HOUR),
+			updatedAt: new Date(NOW - HOUR),
 		};
 		const paper = {
 			...row,
@@ -822,6 +824,17 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 				filled_orders: 1,
 				min_size_usdc: 9,
 			});
+			const past = await read(
+				OWNER_A,
+				q({
+					algorithm_id: algorithm,
+					mode: "paper",
+					window_end: new Date(NOW - 30 * 60_000).toISOString(),
+				}),
+			);
+			if (past.status !== "ok") throw new Error("past read failed");
+			expect(past.data.activity?.execution_window_complete).toBe(true);
+			expect(past.data.activity?.as_of_complete).toBe(true);
 			expect(oldRead.data.mode).toBeUndefined();
 			expect(oldRead.data.activity).toBeUndefined();
 			await seed
@@ -834,6 +847,8 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			);
 			if (unknown.status !== "ok") throw new Error("read failed");
 			expect(unknown.data.activity?.complete).toBe(false);
+			expect(unknown.data.activity?.open_cost_complete).toBe(false);
+			expect(unknown.data.activity?.execution_window_complete).toBe(false);
 		} finally {
 			await seed
 				.delete(polyCopyTradeFills)

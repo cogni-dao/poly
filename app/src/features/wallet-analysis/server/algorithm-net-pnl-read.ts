@@ -60,6 +60,9 @@ export type RawAlgorithmNetPnlRow = {
 	activity_filled: number | string;
 	activity_markets: number | string;
 	activity_complete: boolean;
+	activity_as_of_complete: boolean;
+	activity_execution_complete: boolean;
+	open_cost_complete: boolean;
 	activity_sizes_complete: boolean;
 	activity_min_size: string | null;
 	activity_max_size: string | null;
@@ -141,7 +144,7 @@ export function algorithmNetPnlSelect(args: {
 					regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
 				NULLIF(${f.attributes}->>'token_id', '') AS token_id,
 				${f.attributes}->>'side' AS side,
-                ${args.mode ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash,` : sql``}
+                ${args.mode ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash, ${f.updatedAt} AS updated_at, ${f.orderId} AS order_id,` : sql``}
 				-- Live maker provenance comes either from placement-time post_only = true
 				-- OR verified CLOB trade receipts (venue_fill_role = 'maker' under
 				-- clob_associated_trades). An absent stamp or contradictory
@@ -285,7 +288,7 @@ export function algorithmNetPnlSelect(args: {
             SELECT ${f.attributes}->>'post_only' AS post_only
                 ${
 									args.mode
-										? sql`, ${f.orderId} AS order_id, ${f.shares} AS shares, ${f.status} AS status,
+										? sql`, ${f.orderId} AS order_id, ${f.shares} AS shares, ${f.status} AS status, ${f.updatedAt} AS updated_at, ${f.createdAt} AS created_at,
                 lower(COALESCE(NULLIF(${f.attributes}->>'condition_id', ''),
                     regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
                 ${f.attributes}->>'size_usdc' AS size_usdc,
@@ -339,6 +342,20 @@ export function algorithmNetPnlSelect(args: {
             (SELECT assignments FROM lineage) AS lineage_assignments,
             (SELECT version FROM lineage) AS lineage_version,
             (SELECT config FROM lineage) AS lineage_config,
+            (SELECT now() >= ${end}
+                AND COALESCE((SELECT bool_and(updated_at < ${end}) FROM f), true)
+                AND COALESCE((SELECT bool_and(updated_at < ${end}) FROM orders), true)) AS activity_as_of_complete,
+            (SELECT now() >= ${end}
+                AND COALESCE((SELECT bool_and(created_at >= ${start} AND updated_at >= ${start} AND updated_at < ${end}) FROM orders), true)
+                AND NOT EXISTS (SELECT 1 FROM f WHERE order_id IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM ${f} earlier
+                    WHERE earlier.billing_account_id = ${args.accountId}
+                        AND earlier.algorithm_id = ${args.algorithmId}
+                        AND earlier.mode = ${args.mode}
+                        AND earlier.observed_at < ${start}
+                        AND earlier.updated_at >= ${start})
+                AND COALESCE((SELECT bool_and(shares_known AND (NOT COALESCE(filled, false) OR
+                    (filled_conditions = 1 AND condition_id IS NOT NULL AND condition_id <> ''))) FROM activity_orders), true)) AS activity_execution_complete,
             (SELECT count(*) FROM activity_orders) AS activity_placed,
             (SELECT count(*) FROM activity_orders WHERE filled) AS activity_filled,
             (SELECT count(DISTINCT condition_id) FROM activity_orders WHERE filled) AS activity_markets,
@@ -353,7 +370,8 @@ export function algorithmNetPnlSelect(args: {
             ${
 							args.mode
 								? sql`count(*) FILTER (WHERE is_open AND token_id IS NOT NULL AND buy_shares - sell_shares > 0) AS open_positions,
-            COALESCE(bool_and(token_id IS NOT NULL AND fill_size_unknown = 0 AND buy_shares >= sell_shares) FILTER (WHERE is_open), true) AS open_positions_complete,`
+            COALESCE(bool_and(token_id IS NOT NULL AND fill_size_unknown = 0 AND buy_shares >= sell_shares) FILTER (WHERE is_open), true) AS open_positions_complete,
+            COALESCE(bool_and(fill_size_unknown = 0) FILTER (WHERE is_open), true) AS open_cost_complete,`
 								: sql``
 						}
 			now() AS read_at,
@@ -430,6 +448,9 @@ export function composeAlgorithmNetPnl(args: {
 						config_hash: row.lineage_config,
 					},
 					activity: {
+						as_of_complete: row.activity_as_of_complete === true,
+						open_cost_complete: row.open_cost_complete === true,
+						execution_window_complete: row.activity_execution_complete === true,
 						open_positions: int(row.open_positions),
 						open_positions_complete: row.open_positions_complete === true,
 						complete: row.activity_complete === true,

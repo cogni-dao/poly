@@ -127,6 +127,9 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 	activity: z
 		.object({
 			complete: z.boolean(),
+			as_of_complete: z.boolean(),
+			open_cost_complete: z.boolean(),
+			execution_window_complete: z.boolean(),
 			open_positions: count,
 			open_positions_complete: z.boolean(),
 			placed_orders: count,
