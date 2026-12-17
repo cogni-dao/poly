@@ -384,6 +384,7 @@ export function prepareMarket(
 				for (const read of reads) pushMid(t, read);
 				events.push({ kind: "book", t, mono, epoch, reads });
 			}
+		} else if (kind === "read_failed") {
 		} else if (kind === "gap") {
 			const from = num(record.fromMs);
 			const to = num(record.toMs);
