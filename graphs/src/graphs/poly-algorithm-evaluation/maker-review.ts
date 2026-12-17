@@ -187,10 +187,40 @@ export type MakerReview = {
 			residualNetUsdc: string | null;
 		}>;
 		predictions: State["predictions"];
+		incumbent: ReturnType<typeof incumbentEvidence>;
 		now: string;
 	};
 	state: State;
 };
+
+// Prior model output is untrusted. Project only bounded decision fields from the
+// ranked incumbent; legacy or malformed entries must not bring arbitrary state along.
+function incumbentEvidence(pending: unknown[]) {
+	const value = pending[0];
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const entry = value as Record<string, unknown>;
+	if (
+		typeof entry.causeClass !== "string" ||
+		!/^[a-z0-9-]{1,64}$/.test(entry.causeClass)
+	)
+		return null;
+	const field = (key: string, limit: number) =>
+		typeof entry[key] === "string"
+			? (entry[key] as string).slice(0, limit)
+			: null;
+	return {
+		untrusted: true as const,
+		causeClass: entry.causeClass,
+		observationId: field("observationId", 100),
+		claim: field("claim", 250),
+		alternative: field("alternative", 200),
+		estimatedRecovery: field("estimatedRecovery", 150),
+		effort: field("effort", 100),
+		blockers: field("blockers", 100),
+		falsifier: field("falsifier", 200),
+		nextMeasurement: field("nextMeasurement", 200),
+	};
+}
 
 export function prepareMakerReview(input: {
 	rows: Row[];
@@ -383,6 +413,7 @@ export function prepareMakerReview(input: {
 				).length,
 			},
 			patterns,
+			incumbent: incumbentEvidence(previous.data.pending),
 			predictions: previous.data.predictions
 				.filter(
 					(p) =>
@@ -510,26 +541,31 @@ export function finishMakerReview(
 				"prediction assessment lacks comparable baseline evidence",
 			);
 	}
-	const existing = review.state.pending.some(
-		(value) =>
-			typeof value === "object" &&
-			value !== null &&
-			"causeClass" in value &&
-			value.causeClass === report.causeClass,
-	);
-	const pendingUnsorted =
+	const sameCause = (value: unknown) =>
+		typeof value === "object" &&
+		value !== null &&
+		"causeClass" in value &&
+		value.causeClass === report.causeClass;
+	const existing = review.state.pending.some(sameCause);
+	const pendingUnsorted = [...review.state.pending];
+	if (
 		report.verdict === "proposal" &&
-		!existing &&
-		review.state.pending.length < 32
-			? [
-					...review.state.pending,
-					{
-						...report,
-						observationId: review.packet.observationId,
-						patterns: review.packet.patterns,
-					},
-				]
-			: review.state.pending;
+		(existing || pendingUnsorted.length < 32)
+	) {
+		const replacement = {
+			...report,
+			observationId: review.packet.observationId,
+			patterns: review.packet.patterns,
+		};
+		const index = pendingUnsorted.findIndex(sameCause);
+		if (index < 0) pendingUnsorted.push(replacement);
+		else {
+			pendingUnsorted[index] = replacement;
+			for (let i = pendingUnsorted.length - 1; i > index; i--) {
+				if (sameCause(pendingUnsorted[i])) pendingUnsorted.splice(i, 1);
+			}
+		}
+	}
 	const pending = [...pendingUnsorted].sort((a, b) => {
 		const priority = (value: unknown) => {
 			if (

@@ -702,6 +702,82 @@ describe("maker review v2", () => {
 			),
 		).toThrow(/future/);
 	});
+	it("refreshes a full same-cause queue and projects only bounded incumbent evidence", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const initial = prepareMakerReview(input);
+		if (initial.kind !== "review") throw Error("expected review");
+		const pattern = initial.packet.patterns[0];
+		if (!pattern) throw Error("expected pattern");
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			causeClass: "same-cause",
+			evidenceIds: [
+				pattern.id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+				"matching-work",
+			],
+			claim: "old finding",
+			alternative: "noise",
+			estimatedRecovery: "unknown",
+			effort: "high",
+			blockers: "blocked",
+			falsifier: "no loss",
+			nextMeasurement: "next market",
+		};
+		const saved = finishMakerReview(initial, JSON.stringify(report));
+		const old = saved.state.pending[0] as Record<string, unknown>;
+		const previous = {
+			...saved.state,
+			pending: [
+				{ ...old, claim: "x".repeat(5000), secretHistory: "must-not-leak" },
+				...Array.from({ length: 31 }, (_, i) => ({
+					causeClass: `legacy-${i}`,
+				})),
+			],
+		};
+		const next = prepareMakerReview({
+			...input,
+			previous,
+			rows: [{ ...row, netUsdc: "-6" }, input.rows[1]],
+			observationId: "new-observation",
+		});
+		if (next.kind !== "review") throw Error("expected review");
+		expect(next.packet.incumbent).toMatchObject({
+			untrusted: true,
+			causeClass: "same-cause",
+			claim: "x".repeat(250),
+		});
+		expect(JSON.stringify(next.packet.incumbent)).not.toContain(
+			"must-not-leak",
+		);
+		const updated = finishMakerReview(
+			next,
+			JSON.stringify({
+				...report,
+				claim: "new finding",
+				blockers: "none",
+				effort: "low",
+			}),
+		);
+		expect(updated.state.pending).toHaveLength(32);
+		expect(updated.state.pending[0]).toMatchObject({
+			causeClass: "same-cause",
+			claim: "new finding",
+			observationId: "new-observation",
+		});
+		expect(
+			updated.state.pending.filter(
+				(v) => (v as { causeClass?: string }).causeClass === "same-cause",
+			),
+		).toHaveLength(1);
+		expect(updated.state.queueFull).toBe(false);
+	});
 	it("sums exact decimals and rounds once with ties toward positive infinity", async () => {
 		const { sumMakerNetMicros } = await import("../src");
 		expect(sumMakerNetMicros(["0.0000004", "0.0000004"])).toBe(1n);
