@@ -62,3 +62,24 @@ assert.equal(
 	verifyEnrollment({ ...enrollment, retiredAt: spec.stopAt }, spec),
 	false,
 );
+const exactSecond = new Date(
+	Math.floor(Date.now() / 1000) * 1000 + 60000,
+).toISOString();
+const offsetSpec = { ...spec, stopAt: exactSecond.replace(".000Z", "+00:00") };
+assert.equal(
+	verifyEnrollment(
+		{ ...enrollment, stopAt: exactSecond.replace(".000Z", "Z") },
+		offsetSpec,
+	),
+	true,
+);
+assert.equal(
+	verifyEnrollment(
+		{
+			...enrollment,
+			stopAt: new Date(Date.parse(exactSecond) + 1000).toISOString(),
+		},
+		offsetSpec,
+	),
+	false,
+);

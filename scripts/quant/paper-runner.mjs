@@ -97,17 +97,18 @@ const enrollment = (spec) => ({
 	experimentId: spec.experimentId,
 	arm: spec.arm,
 	stopPolicy: spec.stopPolicy,
-	stopAt: spec.stopAt,
+	stopAt: new Date(spec.stopAt).toISOString(),
 });
 export function verifyEnrollment(actual, spec) {
 	return (
 		actual &&
+		Number.isFinite(Date.parse(actual.stopAt)) &&
 		same(
 			{
 				experimentId: actual.experimentId,
 				arm: actual.arm,
 				stopPolicy: actual.stopPolicy,
-				stopAt: actual.stopAt,
+				stopAt: new Date(actual.stopAt).toISOString(),
 			},
 			enrollment(spec),
 		) &&
@@ -205,8 +206,9 @@ async function enroll(root, input) {
 		info.isDirectory() && (info.mode & 0o077) === 0,
 		"root must be a private directory",
 	);
-	const spec = validate(await read(input)),
-		dir = join(root, spec.alias);
+	const spec = validate(await read(input));
+	spec.stopAt = new Date(spec.stopAt).toISOString();
+	const dir = join(root, spec.alias);
 	await requireCapability(spec.buildSha);
 	// The exclusive directory and marker quarantine ambiguous registration, including process crashes.
 	await mkdir(dir, { mode: 0o700 });
@@ -390,6 +392,7 @@ export function reconcileEvidence(
 		row.observation?.status === "STOPPED";
 	const base = {
 		status: "incomplete",
+		stopPolicy: ctx.spec.stopPolicy,
 		stopped,
 		reason: "missing or inconsistent evidence",
 	};
@@ -501,6 +504,7 @@ export function reconcileEvidence(
 	return {
 		status: "incomplete",
 		receiptStatus: "matched",
+		stopPolicy: ctx.spec.stopPolicy,
 		stopped: true,
 		orders: ids.length,
 		window: { start, end },
@@ -517,7 +521,11 @@ export function reconcileEvidence(
 	};
 }
 async function reconcile(dir, ctx, logFile) {
-	let result = { status: "incomplete", reason: "reconciliation unavailable" };
+	let result = {
+		status: "incomplete",
+		stopPolicy: ctx.spec.stopPolicy,
+		reason: "reconciliation unavailable",
+	};
 	try {
 		let row;
 		for (let i = 0; i < 3; i++) {
@@ -611,6 +619,8 @@ Keep the owner credential private. Uncertain registration quarantines the alias;
 	);
 	if (action === "make-spec") {
 		const spec = await read(arg);
+		assert(Number.isFinite(Date.parse(spec.stopAt)), "invalid stop deadline");
+		spec.stopAt = new Date(spec.stopAt).toISOString();
 		spec.configDigest = digest(spec.config.config);
 		spec.version = digest({
 			algorithm_id: algorithm,

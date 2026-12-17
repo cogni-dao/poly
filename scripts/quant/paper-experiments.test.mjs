@@ -7,6 +7,7 @@ const start = "2026-12-16T00:00:00.000Z",
 	end = "2026-12-17T00:00:00.000Z";
 const entry = {
 	alias: "fresh",
+	stopPolicy: "first_order",
 	account: "account",
 	version: "v1",
 	config: "config",
@@ -139,4 +140,10 @@ assert.match(
 		end,
 	),
 	/unknown \(no settled sample\)/,
+);
+
+assert.match(summarize(entry, pnl, controls, start, end), /policy first_order/);
+assert.match(
+	summarize({ ...entry, stopPolicy: "continuous" }, pnl, controls, start, end),
+	/policy continuous/,
 );

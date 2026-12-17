@@ -12,6 +12,13 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 describe("paper runner safety", () => {
+	it("runs standalone runner refusal assertions", async () => {
+		await import("../../../../scripts/quant/paper-runner.test.mjs");
+	});
+	it("runs standalone conservative reporting assertions", async () => {
+		await import("../../../../scripts/quant/paper-experiments.test.mjs");
+	});
+
 	it("replays the identical disable key after an uncertain submission", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "paper-runner-"));
 		const bodies: string[] = [];
@@ -145,6 +152,18 @@ describe("paper runner safety", () => {
 					"end",
 				).receiptStatus,
 			).toBe("matched");
+			expect(
+				reconcileEvidence(
+					ctx,
+					row,
+					portfolio,
+					attempts,
+					pnl,
+					log,
+					"start",
+					"end",
+				).stopPolicy,
+			).toBe(stopPolicy);
 			expect(
 				reconcileEvidence(
 					ctx,

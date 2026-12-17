@@ -111,7 +111,7 @@ export function summarize(entry, pnl, control, start, end) {
 		)
 			status = observation.status;
 	}
-	return `${safe(entry.alias)} | 24h P&L ${net} | fills ${fills ?? "unknown"} | orders ${activityComplete && Number.isSafeInteger(a.placed_orders) ? a.placed_orders : "unknown"} | ${safe(status)} | ${safe(entry.version).slice(0, 15)} / ${safe(entry.config).slice(0, 15)}`;
+	return `${safe(entry.alias)} | policy ${safe(entry.stopPolicy)} | 24h P&L ${net} | fills ${fills ?? "unknown"} | orders ${activityComplete && Number.isSafeInteger(a.placed_orders) ? a.placed_orders : "unknown"} | ${safe(status)} | ${safe(entry.version).slice(0, 15)} / ${safe(entry.config).slice(0, 15)}`;
 }
 
 function validate(entries) {
@@ -169,7 +169,7 @@ export async function list(entries, now = new Date()) {
 			} else key = process.env[entry.keyEnv];
 			if (!key) {
 				console.log(
-					`${safe(entry.alias)} | ${safe(entry.version)} / ${safe(entry.config)} | 24h P&L unknown | fills unknown | unknown`,
+					`${safe(entry.alias)} | policy ${safe(entry.stopPolicy)} | ${safe(entry.version)} / ${safe(entry.config)} | 24h P&L unknown | fills unknown | unknown`,
 				);
 				return;
 			}
@@ -232,6 +232,7 @@ async function main() {
 					: null;
 				entries.push({
 					alias: spec.alias,
+					stopPolicy: spec.stopPolicy,
 					account: owner.account,
 					keyFile: owner.credentialRef,
 					version: spec.version,
@@ -246,7 +247,7 @@ async function main() {
 				});
 			} catch {
 				console.log(
-					`${safe(dir.name)} | 24h P&L unknown | fills unknown | registration or inventory incomplete`,
+					`${safe(dir.name)} | policy unknown | 24h P&L unknown | fills unknown | registration or inventory incomplete`,
 				);
 				entries.push(null);
 			}
