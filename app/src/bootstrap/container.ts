@@ -3330,11 +3330,12 @@ function createContainer(): Container {
 							initialDesiredEnabled: control.desiredEnabled,
 							leaderEpoch: epoch,
 							buildSha: revision,
-							cancelMarketOrders: async (conditionId, tokens) => {
+							cancelMarketOrders: async (conditionId, tokens, currentLane) => {
 								const marketId = `prediction-market:polymarket:${conditionId}`;
 								const targetId = marketMakerTargetId(conditionId);
 								let unidentified = false;
 								for (const token of tokens) {
+									if (!current() || !currentLane()) return;
 									if (!orderLedger.findOpenForMakerMarket) {
 										throw new Error("maker_ledger_reader_unavailable");
 									}
@@ -3346,6 +3347,7 @@ function createContainer(): Container {
 										token_id: token.tokenId,
 									});
 									for (const row of openRows) {
+										if (!current() || !currentLane()) return;
 										if (row.order_id === null) {
 											if (row.mode === "live") {
 												unidentified = true;
@@ -3357,8 +3359,12 @@ function createContainer(): Container {
 											});
 											continue;
 										}
+										// Do not issue venue effects after election, revision or lane retirement.
+										if (!current() || !currentLane()) return;
 										await executor.cancelOrderWithOutcome(row.order_id);
+										if (!current() || !currentLane()) return;
 										const read = await executor.getOrder(row.order_id);
+										if (!current() || !currentLane()) return;
 										if (!("found" in read)) {
 											await orderLedger.markCanceled({
 												client_order_id: row.client_order_id,

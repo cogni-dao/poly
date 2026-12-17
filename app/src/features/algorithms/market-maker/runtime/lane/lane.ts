@@ -249,6 +249,7 @@ export interface MarketMakerLaneDeps {
 	readonly cancelMarketOrders?: (
 		conditionId: string,
 		tokens: readonly { tokenId: string }[],
+		current: () => boolean,
 	) => Promise<void>;
 	/** Captures the admitted leader/control revision at the transition. */
 	readonly captureExecution?: () => (() => boolean) | null;
@@ -1170,6 +1171,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	});
 	let stopped = false;
 	let executionEnabled = false;
+	let executionGeneration = 0;
 	let hasSeenExecutionSet = false;
 	let riskClear = false;
 	let latestRiskReading: MarketMakerRiskReading | null = null;
@@ -2992,6 +2994,44 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		if (openRiskCheck === token) openRiskCheck = null;
 	}
 	async function guardedRiskAdmission(): Promise<boolean> {
+		// Count one failure per cycle, whether it failed to arm the marker,
+		// read exposure, persist the halt, or acknowledge the exact token.
+		try {
+			const allowed = await runRiskCycle();
+			if (dirtyHaltWrite && openRiskCheck)
+				throw new Error("maker_halt_persist_unconfirmed");
+			riskFailures = 0;
+			riskFailedAtMs.clear();
+			return allowed;
+		} catch (error) {
+			riskClear = false;
+			latestRiskReading = null;
+			riskFailures += 1;
+			if (!live()) return false;
+			if (riskFailures >= MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER) {
+				riskStopReason = "risk_unreadable";
+				await haltAll("risk_unreadable", null);
+			} else {
+				riskStopReason = "risk_read_failed";
+				if (!throttled(riskFailedAtMs, "risk")) {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "risk_read_failed",
+							reason: errorName(error),
+							consecutive_failures: riskFailures,
+							halt_after: MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER,
+							active_markets: sessions.size,
+						},
+						"market-maker risk reading failed; admitting no market this interval",
+					);
+				}
+			}
+			return false;
+		}
+	}
+
+	async function runRiskCycle(): Promise<boolean> {
 		const store = deps.controlStore;
 		const limits = deps.lane.risk;
 		if (
@@ -3004,7 +3044,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			retryHaltPersist();
 			await finishRiskCheck();
-			if (dirtyHaltWrite || !live()) return false;
+			if (!live()) return false;
+			if (dirtyHaltWrite) throw new Error("maker_halt_persist_unconfirmed");
 			if (halt?.reason === "loss_budget_spent" || now() < limits.canaryStartMs)
 				return evaluateRiskAdmission();
 			const revision = activeControlRevision;
@@ -3019,8 +3060,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				await finishRiskCheck();
 				return false;
 			}
-			const allowed = await evaluateRiskAdmission();
-			await finishRiskCheck();
+			let allowed: boolean;
+			try {
+				allowed = await evaluateRiskAdmission();
+			} finally {
+				await finishRiskCheck();
+			}
 			return (
 				allowed &&
 				!openRiskCheck &&
@@ -3037,7 +3082,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				},
 				"risk check could not be confirmed, refusing admission",
 			);
-			return false;
+			throw error;
 		}
 	}
 	async function evaluateRiskAdmission(): Promise<boolean> {
@@ -3077,39 +3122,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 			return false;
 		}
-		let reading: MarketMakerRiskReading;
-		try {
-			if (!deps.readRisk) throw new Error("risk_reader_missing");
-			reading = await deps.readRisk();
-		} catch (error) {
-			riskClear = false;
-			latestRiskReading = null;
-			riskFailures += 1;
-			if (!live()) return false;
-			if (riskFailures >= MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER) {
-				riskStopReason = "risk_unreadable";
-				await haltAll("risk_unreadable", null);
-			} else {
-				riskStopReason = "risk_read_failed";
-				if (!throttled(riskFailedAtMs, "risk")) {
-					log.warn(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "risk_read_failed",
-							reason: errorName(error),
-							consecutive_failures: riskFailures,
-							halt_after: MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER,
-							active_markets: sessions.size,
-						},
-						"market-maker risk reading failed; admitting no market this interval",
-					);
-				}
-			}
-			return false;
-		}
+		if (!deps.readRisk) throw new Error("risk_reader_missing");
+		const reading = await deps.readRisk();
 		latestRiskReading = reading;
-		riskFailures = 0;
-		riskFailedAtMs.clear();
 		// If shutdown raced the read, retain any sticky decision before the
 		// final drain. Never resume or release a stop from a retiring lane.
 		if (!live()) {
@@ -3464,9 +3479,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		row: MakerRuntimeConditionState,
 		targetPhase: "spent" | "finished",
 	): Promise<void> {
+		const generation = executionGeneration;
+		const current = () => live() && generation === executionGeneration;
+		if (!current()) return;
 		if (deps.cancelMarketOrders && row.tokens && row.tokens.length > 0) {
 			try {
-				await deps.cancelMarketOrders(row.conditionId, row.tokens);
+				const cleanup = deps.cancelMarketOrders(
+					row.conditionId,
+					row.tokens,
+					current,
+				);
+				finishing.add(cleanup);
+				try {
+					await cleanup;
+				} finally {
+					finishing.delete(cleanup);
+				}
+				if (!current()) return;
 			} catch (error) {
 				log.warn(
 					{
@@ -3517,14 +3546,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			await promotingWarm;
 			return;
 		}
+		const generation = executionGeneration;
+		const current = () =>
+			live() && executionEnabled && generation === executionGeneration;
 		const run = (async () => {
-			if (!executionEnabled || !live() || !hydratedOnce) return;
+			if (!current() || !hydratedOnce) return;
 			if (pendingWarmActive.size > 0) {
 				if (!riskClear) {
 					riskClear = await riskAllowsAdmission();
 				}
 				for (const [, row] of [...pendingWarmActive.entries()]) {
-					if (!live() || !executionEnabled) break;
+					if (!current()) break;
 					if (!riskClear || halt !== null) {
 						await cancelWarmActiveOrphan(row, "spent");
 						continue;
@@ -3549,6 +3581,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					const liveTokens = await deps
 						.readConditionTokens(row.conditionId)
 						.catch(() => null);
+					if (!current()) break;
 					const tokensMatch =
 						liveTokens !== null &&
 						liveTokens.length === 2 &&
@@ -3568,7 +3601,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					);
 					const facts = deps.createFeed(assignment);
 					await facts.refresh().catch(() => {});
-					if (!live() || !executionEnabled) {
+					if (!current()) {
 						facts.stop();
 						break;
 					}
@@ -3658,7 +3691,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					try {
 						// Risk can change while tokens or the facts refresh are pending.
 						// Warm jobs omit initialBatch, so this is their final lane risk gate.
-						if (!live() || !executionEnabled) {
+						if (!current()) {
 							facts.stop();
 							break;
 						}
@@ -3690,13 +3723,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					}
 				}
 			}
-			if (pendingReadyEntries.size > 0 && executionEnabled && live()) {
+			if (pendingReadyEntries.size > 0 && current()) {
 				if (!riskClear) {
 					riskClear = await riskAllowsAdmission();
 				}
 				for (const [condId, staged] of [...pendingReadyEntries.entries()]) {
 					pendingReadyEntries.delete(condId);
-					if (!executionEnabled || !live()) break;
+					if (!current()) break;
 					const cand = prepared.get(condId);
 					if (cand?.ready) {
 						await admitEntryOpportunity(
@@ -3714,7 +3747,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			await run;
 		} finally {
-			if (live() && executionEnabled && hydratedOnce) {
+			if (current() && hydratedOnce) {
 				warmPromotionSettled = true;
 			}
 			if (promotingWarm === run) promotingWarm = null;
@@ -3852,6 +3885,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			if (nextControlRevision !== undefined) {
 				activeControlRevision = nextControlRevision;
 			}
+			if (revisionChanged || executionEnabled !== enabled)
+				executionGeneration++;
+			const generation = executionGeneration;
 			executionEnabled = enabled;
 			if (enabled) {
 				if (!hydratedOnce) await ensureHydrated();
@@ -3883,10 +3919,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					(deps.stateStore || deps.controlStore)
 				) {
 					if (!hydratedOnce) await ensureHydrated();
+					if (!live() || generation !== executionGeneration) return;
 					for (const [, row] of [...pendingWarmActive.entries()]) {
+						if (!live() || generation !== executionGeneration) return;
 						await cancelWarmActiveOrphan(row, "spent");
 					}
-					if (canPersistState() && deps.stateStore) {
+					if (
+						live() &&
+						generation === executionGeneration &&
+						!pendingWarmActive.size &&
+						canPersistState() &&
+						deps.stateStore
+					) {
 						clearPersistedActive();
 					}
 				}
@@ -3914,6 +3958,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
 					...finishing,
+					...(promotingWarm ? [promotingWarm] : []),
 					...[...sessions.values()].map((session) =>
 						stopSession(session, mode),
 					),
