@@ -2508,6 +2508,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		});
 	}
 
+	// Canonical UTC receipt times preserve monotonic acknowledgement evidence without a read.
+	const makerAckPatch = (ack: Record<string, unknown>, receiptMs: number) => {
+		const prior = sql`${polyCopyTradeFills.attributes}->'maker_cancel_ack'`;
+		const sameIdentity = sql`(${prior}->>'source'='venue_cancel_ack' AND ${prior}->>'billing_account_id'=${String(ack.billing_account_id)} AND ${prior}->>'mode'=${String(ack.mode)} AND ${prior}->>'order_id'=${String(ack.order_id)})`;
+		const priorReceipt = sql`CASE WHEN jsonb_typeof(${prior}->'observed_at_ms')='number' THEN (${prior}->>'observed_at_ms')::numeric END`;
+		const canonicalPrior = sql`CASE WHEN ${prior}->>'observed_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$' THEN ${prior}->>'observed_at' WHEN ${prior}->>'observed_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' THEN left(${prior}->>'observed_at',length(${prior}->>'observed_at')-1)||'.000Z' END`;
+		return sql`CASE WHEN NOT COALESCE(${sameIdentity},false) OR (${priorReceipt} IS NOT NULL AND ${priorReceipt} < ${receiptMs}::numeric) OR (${priorReceipt} IS NULL AND ${canonicalPrior} < ${String(ack.observed_at)}) THEN ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb ELSE '{}'::jsonb END`;
+	};
+
 	const root: OrderLedger = {
 		forTenant: buildTenantSurface,
 
@@ -2716,19 +2725,34 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			clientOrderId: string;
 			orderId: string;
 			observedAt: string;
+			observationStartedAtMs?: number;
 		}): Promise<void> {
+			const receiptMs = Date.parse(opts.observedAt);
+			if (
+				!Number.isFinite(receiptMs) ||
+				receiptMs <= 0 ||
+				(opts.observationStartedAtMs !== undefined &&
+					(!Number.isFinite(opts.observationStartedAtMs) ||
+						opts.observationStartedAtMs <= 0 ||
+						opts.observationStartedAtMs > receiptMs))
+			)
+				throw new Error("maker_cancel_ack_invalid");
 			const ack = {
 				source: "venue_cancel_ack",
 				billing_account_id: opts.billingAccountId,
 				mode: opts.mode,
 				order_id: opts.orderId,
-				observed_at: opts.observedAt,
+				observed_at: new Date(receiptMs).toISOString(),
+				observed_at_ms: receiptMs,
+				...(opts.observationStartedAtMs !== undefined
+					? { observation_started_at_ms: opts.observationStartedAtMs }
+					: {}),
 			};
 			const rows = await onHotPool(async (db, marks) => {
 				const updated = await db
 					.update(polyCopyTradeFills)
 					.set({
-						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_cancel_ack: ack })}::jsonb`,
+						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${makerAckPatch(ack, receiptMs)}`,
 					})
 					.where(
 						and(
@@ -3309,6 +3333,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				mode: LedgerMode;
 				orderId: string;
 				observedAt: string;
+				observationStartedAtMs?: number;
 			};
 		}): Promise<void> {
 			const savedPending = sql`${polyCopyTradeFills.attributes}->'fill_accounting_pending'`;
@@ -3335,6 +3360,45 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						marker.orderId !== params.confirmed_cancel.order_id)
 				)
 					throw new Error("fill_accounting_pending_identity_mismatch");
+				const ack = params.maker_cancel_ack;
+				const receiptMs = ack ? Date.parse(ack.observedAt) : NaN;
+				const confirmedStartMs = params.confirmed_cancel
+					? Date.parse(params.confirmed_cancel.observed_at)
+					: NaN;
+				const causalMs = ack?.observationStartedAtMs ?? confirmedStartMs;
+				if (
+					params.confirmed_cancel &&
+					(!Number.isFinite(confirmedStartMs) || confirmedStartMs <= 0)
+				)
+					throw new Error("maker_cancel_ack_invalid");
+				if (
+					ack &&
+					(!params.confirmed_cancel ||
+						ack.billingAccountId !== marker.billingAccountId ||
+						ack.mode !== marker.mode ||
+						ack.orderId !== marker.orderId ||
+						!Number.isFinite(receiptMs) ||
+						receiptMs <= 0 ||
+						!Number.isFinite(causalMs) ||
+						causalMs <= 0 ||
+						causalMs > receiptMs ||
+						causalMs !== confirmedStartMs)
+				)
+					throw new Error("maker_cancel_ack_identity_mismatch");
+				const ackPatch = ack
+					? makerAckPatch(
+							{
+								source: "venue_cancel_ack",
+								billing_account_id: ack.billingAccountId,
+								mode: ack.mode,
+								order_id: ack.orderId,
+								observed_at: new Date(receiptMs).toISOString(),
+								observed_at_ms: receiptMs,
+								observation_started_at_ms: causalMs,
+							},
+							receiptMs,
+						)
+					: sql`'{}'::jsonb`;
 				const stored = sql`${polyCopyTradeFills.attributes}->'fill_accounting_pending'`;
 				const resolved = sql`${polyCopyTradeFills.attributes}->'fill_accounting_resolved'`;
 				// Cast only JSON numbers; a malformed persisted value must never reach a cast.
@@ -3428,8 +3492,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						.update(polyCopyTradeFills)
 						.set({
 							status: sql`CASE WHEN ${apply} AND ${polyCopyTradeFills.status} <> 'filled' AND NOT (${mergedStillResting}) THEN 'canceled' ELSE ${polyCopyTradeFills.status} END`,
-							updatedAt: sql`CASE WHEN ${apply} THEN now() ELSE ${polyCopyTradeFills.updatedAt} END`,
-							attributes: sql`CASE WHEN ${apply} THEN COALESCE(${polyCopyTradeFills.attributes},'{}'::jsonb) || jsonb_build_object('reason',${params.reason}::text,'fill_accounting_pending',${merged}) ELSE ${polyCopyTradeFills.attributes} END`,
+							updatedAt: sql`CASE WHEN ${apply} AND (${stored} IS DISTINCT FROM ${merged} OR (${polyCopyTradeFills.status} NOT IN ('canceled','filled') AND NOT ${mergedStillResting}) OR ${ackPatch} <> '{}'::jsonb) THEN now() ELSE ${polyCopyTradeFills.updatedAt} END`,
+							attributes: sql`CASE WHEN ${apply} THEN COALESCE(${polyCopyTradeFills.attributes},'{}'::jsonb) || jsonb_build_object('reason',${params.reason}::text,'fill_accounting_pending',${merged}) || ${ackPatch} ELSE ${polyCopyTradeFills.attributes} END`,
 						})
 						.where(
 							and(
@@ -3477,27 +3541,41 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							pending: savedPending,
 							execMs: STATEMENT_EXEC_MS_SQL,
 						});
-					if (row) marks.exec(row.execMs);
-					return row?.pending;
+					if (!row) throw new Error("ledger_receipt_not_found");
+					marks.exec(row.execMs);
+					return row.pending;
 				});
 				rejectResting(committed);
 				return;
 			}
 			const ack = params.maker_cancel_ack;
-			const basePatch: Record<string, unknown> = {
-				reason: params.reason,
-				...(ack
-					? {
-							maker_cancel_ack: {
-								source: "venue_cancel_ack",
-								billing_account_id: ack.billingAccountId,
-								mode: ack.mode,
-								order_id: ack.orderId,
-								observed_at: ack.observedAt,
-							},
-						}
-					: {}),
-			};
+			const ackReceiptMs = ack ? Date.parse(ack.observedAt) : NaN;
+			const ackCausalMs =
+				ack?.observationStartedAtMs ?? Date.parse(confirmed.observed_at);
+			if (
+				ack &&
+				(ack.orderId !== confirmed.order_id ||
+					!Number.isFinite(ackReceiptMs) ||
+					!Number.isFinite(ackCausalMs) ||
+					ackCausalMs <= 0 ||
+					ackReceiptMs < ackCausalMs)
+			)
+				throw new Error("maker_cancel_ack_identity_mismatch");
+			const ackPatch = ack
+				? makerAckPatch(
+						{
+							source: "venue_cancel_ack",
+							billing_account_id: ack.billingAccountId,
+							mode: ack.mode,
+							order_id: ack.orderId,
+							observed_at: new Date(ackReceiptMs).toISOString(),
+							observed_at_ms: ackReceiptMs,
+							observation_started_at_ms: ackCausalMs,
+						},
+						ackReceiptMs,
+					)
+				: sql`'{}'::jsonb`;
+			const basePatch: Record<string, unknown> = { reason: params.reason };
 			const validObservedAt =
 				typeof confirmed.observed_at === "string" &&
 				confirmed.observed_at.length > 0;
@@ -3542,7 +3620,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					.set({
 						status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled' OR ${confirmedStillResting} THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
 						updatedAt: new Date(),
-						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(basePatch)}::jsonb || CASE WHEN ${pendingFillAccounting} THEN jsonb_build_object('fill_accounting_pending',${confirmedPending}) ELSE '{}'::jsonb END || CASE
+						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(basePatch)}::jsonb || ${ackPatch} || CASE WHEN ${pendingFillAccounting} THEN jsonb_build_object('fill_accounting_pending',${confirmedPending}) ELSE '{}'::jsonb END || CASE
                 WHEN ${coherentPaperExpr}
                   THEN jsonb_build_object(
                     'final_order_observation',
@@ -3561,6 +3639,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					.where(
 						and(
 							eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+							...(ack
+								? [
+										eq(
+											polyCopyTradeFills.billingAccountId,
+											ack.billingAccountId,
+										),
+										eq(polyCopyTradeFills.mode, ack.mode),
+									]
+								: []),
 							sql`(${polyCopyTradeFills.orderId} IS NULL OR ${polyCopyTradeFills.orderId} = ${confirmed.order_id})`,
 						),
 					)
@@ -3594,14 +3681,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					}
 					return updated.pending;
 				}
-				const [existing] = await db
-					.select({ orderId: polyCopyTradeFills.orderId })
-					.from(polyCopyTradeFills)
-					.where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
-					.limit(1);
-				if (existing?.orderId && existing.orderId !== confirmed.order_id) {
-					throw new Error("ledger_receipt_order_identity_mismatch");
-				}
+				throw new Error("ledger_receipt_order_identity_mismatch");
 			});
 			rejectResting(committed);
 		},

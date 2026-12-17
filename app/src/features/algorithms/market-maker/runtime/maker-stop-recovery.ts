@@ -136,6 +136,7 @@ export async function recoverMakerOrders(deps: {
 				opts.row.created_at instanceof Date
 					? opts.row.created_at.getTime()
 					: Number.NaN;
+			const tradeReadStartedAtMs = clock().getTime();
 			const fills = await deps.readTrades(opts.orderId, {
 				market: conditionId,
 				...(Number.isFinite(createdMs)
@@ -257,6 +258,12 @@ export async function recoverMakerOrders(deps: {
 					typeof ack?.observed_at === "string"
 						? Date.parse(ack.observed_at)
 						: Number.NaN;
+				const ackStartedAtMs =
+					typeof ack?.observation_started_at_ms === "number"
+						? ack.observation_started_at_ms
+						: opts.marker.restingObservedAtMs
+							? Number.NaN
+							: ackMs;
 				if (
 					deps.mode !== "live" ||
 					!canResolveUnknownPendingZero(opts.row, opts.marker) ||
@@ -270,8 +277,11 @@ export async function recoverMakerOrders(deps: {
 					ack.mode !== deps.mode ||
 					ack.order_id !== opts.orderId ||
 					!Number.isFinite(ackMs) ||
-					clock().getTime() - ackMs < ZERO_FILL_SETTLE_MS ||
-					ackMs <= (opts.marker.restingObservedAtMs ?? 0)
+					tradeReadStartedAtMs - ackMs < ZERO_FILL_SETTLE_MS ||
+					!Number.isFinite(ackStartedAtMs) ||
+					ackStartedAtMs <= 0 ||
+					ackStartedAtMs > ackMs ||
+					ackStartedAtMs <= (opts.marker.restingObservedAtMs ?? 0)
 				)
 					return "unconfirmed";
 				await deps.ledger.updateStatus({
@@ -282,7 +292,7 @@ export async function recoverMakerOrders(deps: {
 					total_shares: 0,
 					final_order_observation: tradeHistoryZeroObservation(
 						opts.orderId,
-						clock().toISOString(),
+						new Date(tradeReadStartedAtMs).toISOString(),
 					),
 					fill_accounting_resolution: {
 						matchedShares: 0,
@@ -311,7 +321,7 @@ export async function recoverMakerOrders(deps: {
 				filled_size_usdc: 0,
 				final_order_observation: tradeHistoryZeroObservation(
 					opts.orderId,
-					clock().toISOString(),
+					new Date(tradeReadStartedAtMs).toISOString(),
 				),
 				reason: "quote_session_stopped",
 				hot: true,
@@ -373,18 +383,29 @@ export async function recoverMakerOrders(deps: {
 							raw && typeof raw === "object"
 								? (raw as Record<string, unknown>)
 								: null;
+						const savedAckMs =
+							typeof ack?.observed_at === "string"
+								? Date.parse(ack.observed_at)
+								: Number.NaN;
+						const savedAckStartedAtMs =
+							typeof ack?.observation_started_at_ms === "number"
+								? ack.observation_started_at_ms
+								: marker?.restingObservedAtMs
+									? Number.NaN
+									: savedAckMs;
 						let cancelProven =
 							ack?.source === "venue_cancel_ack" &&
 							ack.billing_account_id === deps.billingAccountId &&
 							ack.mode === deps.mode &&
 							ack.order_id === row.order_id &&
 							typeof ack.observed_at === "string" &&
-							Number.isFinite(Date.parse(ack.observed_at)) &&
-							!(
-								(marker?.restingObservedAtMs ?? 0) >=
-								Date.parse(ack.observed_at)
-							);
+							Number.isFinite(savedAckMs) &&
+							Number.isFinite(savedAckStartedAtMs) &&
+							savedAckStartedAtMs > 0 &&
+							savedAckStartedAtMs <= savedAckMs &&
+							savedAckStartedAtMs > (marker?.restingObservedAtMs ?? 0);
 						if (!cancelProven) {
+							const cancelStartedAtMs = clock().getTime();
 							const outcome = await deps.cancel(row.order_id).catch(() => {
 								deps.report({ phase: "cancel_failed", order_id: row.order_id });
 								return null;
@@ -398,14 +419,17 @@ export async function recoverMakerOrders(deps: {
 									clientOrderId: row.client_order_id,
 									orderId: row.order_id,
 									observedAt: clock().toISOString(),
+									observationStartedAtMs: cancelStartedAtMs,
 								});
-								cancelProven = true;
+								cancelProven =
+									cancelStartedAtMs > (marker?.restingObservedAtMs ?? 0);
 							}
 						}
 						let expectedMatchedShares: number | null = null;
 						let pendingIdentityMismatch = false;
 						let pendingFillAccounting = false;
 						let effectiveStatus = row.status ?? "open";
+						const orderReadStartedAtMs = clock().getTime();
 						const result = await deps.read(row.order_id).catch((err) => {
 							pendingFillAccounting = isFillAccountingPendingError(err);
 							if (pendingFillAccounting) {
@@ -479,8 +503,8 @@ export async function recoverMakerOrders(deps: {
 										)
 											? {
 													restingObservedAtMs: Math.max(
-														nowMs,
-														(marker?.nonRestingObservedAtMs ?? 0) + 1,
+														orderReadStartedAtMs,
+														marker?.restingObservedAtMs ?? 0,
 													),
 												}
 											: (hint.venueStatus === "filled" ||
@@ -490,8 +514,8 @@ export async function recoverMakerOrders(deps: {
 														isPendingResting(marker))
 												? {
 														nonRestingObservedAtMs: Math.max(
-															nowMs,
-															(marker?.restingObservedAtMs ?? 0) + 1,
+															orderReadStartedAtMs,
+															marker?.nonRestingObservedAtMs ?? 0,
 														),
 													}
 												: {}),
@@ -551,6 +575,7 @@ export async function recoverMakerOrders(deps: {
 								receipt: result.found,
 								ledger: deps.ledger,
 								clock,
+								orderReadStartedAtMs,
 								conditionId: extractConditionId(row),
 							});
 						if (
@@ -589,6 +614,10 @@ export async function recoverMakerOrders(deps: {
 							continue;
 						}
 						const receipt = result.found;
+						if (marker && isPendingResting(marker)) {
+							complete = false;
+							continue;
+						}
 						deps.report({
 							phase: "terminal_read",
 							order_id: row.order_id,
@@ -611,7 +640,7 @@ export async function recoverMakerOrders(deps: {
 								? finalCancellationObservation(
 										row,
 										receipt,
-										clock().toISOString(),
+										new Date(orderReadStartedAtMs).toISOString(),
 									)
 								: undefined;
 						if (

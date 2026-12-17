@@ -986,6 +986,7 @@ export interface OrderLedger {
 			mode: LedgerMode;
 			orderId: string;
 			observedAt: string;
+			observationStartedAtMs?: number;
 		};
 	}): Promise<void>;
 
@@ -1118,6 +1119,7 @@ export interface OrderLedger {
 		clientOrderId: string;
 		orderId: string;
 		observedAt: string;
+		observationStartedAtMs?: number;
 	}): Promise<void>;
 	/**
 	 * Keyset recovery pages for one maker account and mode. Includes unresolved

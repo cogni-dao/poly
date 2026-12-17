@@ -26,6 +26,7 @@ export async function recoverPendingOrderAccounting(
 	deps: {
 		ledger: Pick<OrderLedger, "updateStatus">;
 		clock: () => Date;
+		orderReadStartedAtMs: number;
 		conditionId: string | null;
 		tradeReadSlackSec: number;
 		claimTradeRead: () => boolean;
@@ -127,8 +128,8 @@ export async function recoverPendingOrderAccounting(
 		...(resting
 			? {
 					restingObservedAtMs: Math.max(
-						nowMs,
-						(prior?.nonRestingObservedAtMs ?? 0) + 1,
+						deps.orderReadStartedAtMs,
+						prior?.restingObservedAtMs ?? 0,
 					),
 				}
 			: nonResting &&
@@ -136,8 +137,8 @@ export async function recoverPendingOrderAccounting(
 					(!prior?.nonRestingObservedAtMs || isPendingResting(prior))
 				? {
 						nonRestingObservedAtMs: Math.max(
-							nowMs,
-							(prior?.restingObservedAtMs ?? 0) + 1,
+							deps.orderReadStartedAtMs,
+							prior?.nonRestingObservedAtMs ?? 0,
 						),
 					}
 				: {}),
@@ -282,6 +283,7 @@ export async function preparePendingOrderReceipt(deps: {
 	receipt: OrderReceipt;
 	ledger: Pick<OrderLedger, "updateStatus">;
 	clock: () => Date;
+	orderReadStartedAtMs: number;
 	conditionId: string | null;
 }): Promise<FillAccountingPending | null> {
 	const { row, receipt } = deps;
@@ -309,7 +311,8 @@ export async function preparePendingOrderReceipt(deps: {
 			: undefined);
 	if (typeof shares !== "number" || !Number.isFinite(shares) || shares < 0)
 		throw new Error("fill_accounting_matched_floor_unresolved");
-	const observedAtMs = deps.clock().getTime();
+	const observedAtMs = deps.orderReadStartedAtMs;
+	const matchedObservedAtMs = deps.clock().getTime();
 	if (
 		shares === 0 &&
 		canResolveUnknownPendingZero(row, marker) &&
@@ -342,19 +345,20 @@ export async function preparePendingOrderReceipt(deps: {
 	const advanced = {
 		...(shares === 0
 			? { ...marker, quantityConflict: true }
-			: advanceFillAccountingPending(marker, shares, observedAtMs)),
+			: advanceFillAccountingPending(marker, shares, matchedObservedAtMs)),
 		...(isResting
 			? {
 					restingObservedAtMs: Math.max(
 						observedAtMs,
-						(marker.nonRestingObservedAtMs ?? 0) + 1,
+						marker.restingObservedAtMs ?? 0,
 					),
 				}
-			: isTerminal && isPendingResting(marker)
+			: isTerminal &&
+					(!marker.nonRestingObservedAtMs || isPendingResting(marker))
 				? {
 						nonRestingObservedAtMs: Math.max(
 							observedAtMs,
-							(marker.restingObservedAtMs ?? 0) + 1,
+							marker.nonRestingObservedAtMs ?? 0,
 						),
 					}
 				: {}),

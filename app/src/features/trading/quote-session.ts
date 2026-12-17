@@ -851,7 +851,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			ledgerOp("mark_error", () => deps.ledger.markError(params)),
 		markCanceled: async (params) => {
 			try {
-				await ledgerOp("mark_canceled", () => deps.ledger.markCanceled(params));
+				await ledgerOp("mark_canceled", () =>
+					deps.ledger.markCanceled({
+						...(params.fill_accounting_pending
+							? retainedCancellationAcknowledgment(params.client_order_id)
+							: {}),
+						...params,
+					}),
+				);
 			} catch (error) {
 				if (error instanceof PendingCancelLivenessConflictError) {
 					retainLostCancellation(error.marker, params.reason);
@@ -953,8 +960,32 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			authoritativeMatchedShares?: number;
 			confirmedNotResting?: boolean;
 			restingStatus?: LedgerStatus;
+			cancelAcknowledgment?: { startedAtMs: number; receivedAtMs: number };
 		}
 	>();
+	function retainedCancellationAcknowledgment(clientId: string) {
+		const entry = pendingSettlements.get(clientId);
+		const acknowledgment = entry?.cancelAcknowledgment;
+		if (
+			!entry?.marker ||
+			!acknowledgment ||
+			isPendingResting(entry.marker) ||
+			acknowledgment.startedAtMs <= (entry.marker.restingObservedAtMs ?? 0)
+		)
+			return {};
+		return {
+			confirmed_cancel: {
+				order_id: entry.target.orderId,
+				observed_at: new Date(acknowledgment.startedAtMs).toISOString(),
+			},
+			maker_cancel_ack: {
+				billingAccountId: deps.tenant.billing_account_id,
+				mode: deps.executionMode,
+				orderId: entry.target.orderId,
+				observedAt: new Date(acknowledgment.receivedAtMs).toISOString(),
+			},
+		};
+	}
 	// Retain certified unknown completions against delayed snapshots. At the
 	// existing projection bound, leave further uncertainty owned and blocked.
 	const completedUnknownAccounting = new Map<string, FillAccountingPending>();
@@ -1393,7 +1424,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				);
 				throw new CancelFailedError(target.orderId);
 			}
-			await settleCancel(target, reason, outcome, span, startMs);
+			await settleCancel(
+				target,
+				reason,
+				outcome,
+				span,
+				startMs,
+				ackMs ?? startMs,
+			);
 			settled = true;
 		} catch (error) {
 			// CancelFailedError is thrown exactly when the order may still rest;
@@ -1525,14 +1563,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		target: CancelTarget,
 		reason: LedgerCancelReason,
 		status: "open" | "partial" | "pending",
-		quantity?: number,
-		receipt?: OrderReceipt,
+		quantity: number | undefined,
+		receipt: OrderReceipt | undefined,
+		livenessObservedAtMs: number,
 	): Promise<void> {
-		const marker = observePending(target, {
-			orderId: target.orderId,
-			matchedShares: quantity,
-			venueStatus: status,
-		});
+		const marker = observePending(
+			target,
+			{
+				orderId: target.orderId,
+				matchedShares: quantity,
+				venueStatus: status,
+			},
+			livenessObservedAtMs,
+		);
 		const previous = pendingSettlements.get(target.clientOrderId);
 		const entry = {
 			...previous,
@@ -1541,7 +1584,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			kind: "fill_accounting_pending" as const,
 			knownMatchedPendingFill: true,
 			marker,
-			confirmedNotResting: false,
+			confirmedNotResting: !isPendingResting(marker),
 			restingStatus: status,
 			durable: false,
 			enqueuedAtMs: previous?.enqueuedAtMs ?? deps.now(),
@@ -1659,6 +1702,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		outcome: CancelOrderOutcome,
 		span: CancelSpan = { readMs: null, ledgerMs: null },
 		venueObservedAtMs = deps.now(),
+		ackObservedAtMs = venueObservedAtMs,
 	): Promise<void> {
 		const origin = target.createdAtMs ?? target.placedAtMs;
 		if (origin !== undefined) rememberOrderOrigin(target.clientOrderId, origin);
@@ -1671,6 +1715,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				? observePending(target, { venueStatus: "canceled" }, venueObservedAtMs)
 				: undefined;
 			const observedAt = new Date(venueObservedAtMs).toISOString();
+			const acknowledgedAt = new Date(ackObservedAtMs).toISOString();
+			if (recovery && marker) {
+				recovery.marker = marker;
+				recovery.durable = false;
+				recovery.confirmedNotResting = !isPendingResting(marker);
+				recovery.cancelAcknowledgment = {
+					startedAtMs: venueObservedAtMs,
+					receivedAtMs: ackObservedAtMs,
+				};
+			}
 			await timed(span, "ledgerMs", () =>
 				ledger.markCanceled({
 					client_order_id: target.clientOrderId,
@@ -1686,7 +1740,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 									billingAccountId: deps.tenant.billing_account_id,
 									mode: deps.executionMode,
 									orderId: target.orderId,
-									observedAt,
+									observedAt: acknowledgedAt,
 								},
 							}
 						: {}),
@@ -1731,6 +1785,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					reason,
 					hint.venueStatus,
 					hint.matchedShares,
+					undefined,
+					readStartedAtMs,
 				);
 				throw new CancelFailedError(target.orderId);
 			}
@@ -1894,6 +1950,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					receipt.status,
 					receipt.total_shares,
 					receipt,
+					readStartedAtMs,
 				);
 			log.warn(
 				{
@@ -2081,6 +2138,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 									receipt.status,
 									receipt.total_shares,
 									receipt,
+									readStartedAtMs,
 								);
 								continue;
 							}
@@ -2179,6 +2237,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								entry.reason,
 								currentHint.venueStatus,
 								currentHint.matchedShares,
+								undefined,
+								readStartedAtMs,
 							);
 							continue;
 						}
@@ -2524,6 +2584,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 			fillEpoch += 1;
 			pendingSettlements.set(marker.clientOrderId, {
+				...(existing?.cancelAcknowledgment
+					? { cancelAcknowledgment: existing.cancelAcknowledgment }
+					: {}),
 				target: {
 					...existing?.target,
 					createdAtMs: existing?.target.createdAtMs ?? contribution.createdAtMs,
@@ -3230,6 +3293,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		void requestResync();
 		let outcome: CancelOrderOutcome = { status: "unconfirmed" };
 		let cancelObservedAtMs = deps.now();
+		let cancelAcknowledgedAtMs = cancelObservedAtMs;
 		const hasOrderId =
 			typeof receipt.order_id === "string" && receipt.order_id.length > 0;
 		if (hasOrderId) {
@@ -3246,6 +3310,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			try {
 				outcome = await deps.venue.cancelOrder(receipt.order_id);
 				const ackMs = deps.now();
+				cancelAcknowledgedAtMs = ackMs;
 				logCancelTiming({
 					target: withdrawTarget,
 					reason: "quote_receipt_write_failed",
@@ -3345,6 +3410,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				receipt,
 			});
 			const observedAt = new Date(cancelObservedAtMs).toISOString();
+			const acknowledgedAt = new Date(cancelAcknowledgedAtMs).toISOString();
 			await ledger.markCanceled({
 				client_order_id: clientOrderId,
 				reason: "quote_receipt_write_failed",
@@ -3360,7 +3426,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 											billingAccountId: deps.tenant.billing_account_id,
 											mode: deps.executionMode,
 											orderId: receipt.order_id,
-											observedAt,
+											observedAt: acknowledgedAt,
 										},
 									}
 								: {}),

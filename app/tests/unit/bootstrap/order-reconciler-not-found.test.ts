@@ -1568,4 +1568,165 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 		expect(h.onOrderChanged).not.toHaveBeenCalled();
 		expect(resolvedLine(h)).toBeUndefined();
 	});
+	it.each(["error", "receipt"] as const)(
+		"uses pre-I/O liveness for delayed, tied and newer terminal %s",
+		async (kind) => {
+			for (const offset of [1000, 2000, 3000]) {
+				const base = NOW.getTime();
+				let now = base + offset;
+				const marker = {
+					billingAccountId: "acct-1",
+					mode: "live",
+					conditionId: COND,
+					tokenId: "111",
+					orderId: "0xorder",
+					clientOrderId: "coid-1",
+					matchedShares: 2,
+					limitPrice: 0.7,
+					firstPositiveAtMs: base - 20_000,
+					latestMatchedIncreaseAtMs: base - 10_000,
+					restingObservedAtMs: base + 2000,
+				};
+				const h = harness(
+					[
+						row({
+							status: "open",
+							attributes: {
+								...row().attributes,
+								fill_accounting_pending: marker,
+							},
+						}),
+					],
+					{
+						trades: async () =>
+							fills({
+								filledShares: 5,
+								filledUsdc: 3,
+								fillPrice: 0.6,
+								tradeIds: ["t"],
+							}),
+					},
+				);
+				h.deps.clock = () => new Date(now);
+				let release!: () => void;
+				let started!: () => void;
+				const blocked = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				const reading = new Promise<void>((resolve) => {
+					started = resolve;
+				});
+				h.deps.getOrderForTenant = vi.fn(async () => {
+					started();
+					await blocked;
+					if (kind === "error")
+						throw Object.assign(pending(), { venueStatus: "filled" });
+					return {
+						found: {
+							order_id: "0xorder",
+							client_order_id: "coid-1",
+							status: "filled" as const,
+							total_shares: 5,
+							fill_price: 0.6,
+							filled_size_usdc: 3,
+							submitted_at: NOW.toISOString(),
+							attributes: {
+								realizedFillSource: "clob_associated_trades" as const,
+							},
+						},
+					};
+				});
+				const running = runReconcileOnce(h.deps);
+				await reading;
+				now = base + 5000;
+				release();
+				await running;
+				expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+					fill_accounting_pending: {
+						matchedShares: 5,
+						nonRestingObservedAtMs: base + offset,
+						latestMatchedIncreaseAtMs: base + 5000,
+					},
+				});
+				if (offset <= 2000)
+					expect(
+						h.updateStatus.mock.calls.every(
+							([update]) =>
+								update.status === "open" &&
+								update.fill_accounting_resolution === undefined,
+						),
+					).toBe(true);
+				else
+					expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+						status: "filled",
+						fill_accounting_resolution: { matchedShares: 5 },
+					});
+			}
+		},
+	);
+	it("settles a causally newer cancel on an open market despite routine marker polling", async () => {
+		const base = NOW.getTime();
+		const marker = {
+			...unknownZeroMarker(),
+			restingObservedAtMs: base - 60_000,
+			nonRestingObservedAtMs: base - 50_000,
+		};
+		const h = harness(
+			[
+				row({
+					status: "canceled",
+					updated_at: NOW,
+					attributes: {
+						...row().attributes,
+						fill_accounting_pending: marker,
+						maker_cancel_ack: {
+							source: "venue_cancel_ack",
+							billing_account_id: "acct-1",
+							mode: "live",
+							order_id: "0xorder",
+							observed_at: new Date(base - 40_000).toISOString(),
+							observation_started_at_ms: base - 50_000,
+						},
+					},
+				}),
+			],
+			{ closed: false },
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.readMarketClosed).not.toHaveBeenCalled();
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			fill_accounting_resolution: { matchedShares: 0, expectedPending: marker },
+		});
+	});
+	it("does not settle a cancel whose receipt is new but request is tied with resting", async () => {
+		const base = NOW.getTime();
+		const marker = {
+			...unknownZeroMarker(),
+			restingObservedAtMs: base - 60_000,
+			nonRestingObservedAtMs: base - 50_000,
+		};
+		const h = harness(
+			[
+				row({
+					status: "canceled",
+					attributes: {
+						...row().attributes,
+						fill_accounting_pending: marker,
+						maker_cancel_ack: {
+							source: "venue_cancel_ack",
+							billing_account_id: "acct-1",
+							mode: "live",
+							order_id: "0xorder",
+							observed_at: new Date(base - 40_000).toISOString(),
+							observation_started_at_ms: base - 60_000,
+						},
+					},
+				}),
+			],
+			{ closed: false },
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+		expect(h.updateStatus).not.toHaveBeenCalled();
+	});
 });

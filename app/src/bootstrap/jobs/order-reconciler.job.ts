@@ -158,18 +158,29 @@ function hasSettledMakerCancelAck(
 	const marker = parseFillAccountingPending(
 		row.attributes?.fill_accounting_pending,
 	);
+	const ackStartedAtMs =
+		typeof ack.observation_started_at_ms === "number"
+			? ack.observation_started_at_ms
+			: marker?.restingObservedAtMs
+				? Number.NaN
+				: ackMs;
 	if (
-		marker &&
-		(isPendingResting(marker) || ackMs <= (marker.restingObservedAtMs ?? 0))
+		!Number.isFinite(ackStartedAtMs) ||
+		ackStartedAtMs <= 0 ||
+		ackStartedAtMs > ackMs ||
+		(marker &&
+			(isPendingResting(marker) ||
+				ackStartedAtMs <= (marker.restingObservedAtMs ?? 0)))
 	)
 		return false;
 	if (!Number.isFinite(ackMs) || nowMs - ackMs < MAKER_CANCEL_ACK_SETTLE_MS) {
 		return false;
 	}
 	if (
-		!(row.updated_at instanceof Date) ||
-		!Number.isFinite(row.updated_at.getTime()) ||
-		nowMs - row.updated_at.getTime() < MAKER_CANCEL_ACK_SETTLE_MS
+		!marker &&
+		(!(row.updated_at instanceof Date) ||
+			!Number.isFinite(row.updated_at.getTime()) ||
+			nowMs - row.updated_at.getTime() < MAKER_CANCEL_ACK_SETTLE_MS)
 	) {
 		return false;
 	}
@@ -362,10 +373,15 @@ export async function runReconcileOnce(
 	const marketClosedByCondition = new Map<string, Promise<boolean | null>>();
 	let notFoundBudget = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
 	let marketReadBudget = MAX_NOT_FOUND_MARKET_READS_PER_TICK;
-	const recoverPendingAccounting = (row: LedgerRow, error?: unknown) =>
+	const recoverPendingAccounting = (
+		row: LedgerRow,
+		orderReadStartedAtMs: number,
+		error?: unknown,
+	) =>
 		recoverPendingOrderAccounting(row, error, {
 			ledger: deps.ledger,
 			clock,
+			orderReadStartedAtMs,
 			conditionId: rowConditionId(row),
 			tradeReadSlackSec: TRADE_READ_SLACK_SEC,
 			claimTradeRead: () => {
@@ -468,6 +484,7 @@ export async function runReconcileOnce(
 			await recoverPendingOrderAccounting(row, undefined, {
 				ledger: deps.ledger,
 				clock,
+				orderReadStartedAtMs: nowMs,
 				conditionId,
 				tradeReadSlackSec: TRADE_READ_SLACK_SEC,
 				claimTradeRead: () => true,
@@ -739,6 +756,7 @@ export async function runReconcileOnce(
 				| "notify_order_changed"
 				| "record_update_metric"
 				| "log_status_updated" = "executor_order_read";
+			const orderReadStartedAtMs = clock().getTime();
 			try {
 				const result = await deps.getOrderForTenant(
 					row.billing_account_id,
@@ -761,7 +779,7 @@ export async function runReconcileOnce(
 						);
 						if (marker && canResolveUnknownPendingZero(row, marker))
 							await resolveNotFound(row, row.order_id);
-						else await recoverPendingAccounting(row);
+						else await recoverPendingAccounting(row, orderReadStartedAtMs);
 						continue;
 					}
 					const resolution = await resolveNotFound(row, row.order_id);
@@ -788,6 +806,7 @@ export async function runReconcileOnce(
 					receipt,
 					ledger: deps.ledger,
 					clock,
+					orderReadStartedAtMs,
 					conditionId: rowConditionId(row),
 				});
 				if (
@@ -845,19 +864,24 @@ export async function runReconcileOnce(
 					throw new Error("verified_cumulative_cost_regression");
 				}
 				reconcileStage = "prepare_status_update";
-				const newStatus = mapReceiptStatus(receipt.status);
-				const finalObservation = finalCancellationObservation(
-					row,
-					receipt,
-					clock().toISOString(),
-				);
+				const restingPending = pending !== null && isPendingResting(pending);
+				const newStatus = restingPending
+					? row.status
+					: mapReceiptStatus(receipt.status);
+				const finalObservation = restingPending
+					? undefined
+					: finalCancellationObservation(
+							row,
+							receipt,
+							new Date(orderReadStartedAtMs).toISOString(),
+						);
 				if (newStatus === "canceled" && !finalObservation)
 					throw new Error("final_accounting_unconfirmed");
 				if (newStatus === "filled") {
 					const execution = finalCancellationObservation(
 						row,
 						{ ...receipt, status: "canceled" },
-						clock().toISOString(),
+						new Date(orderReadStartedAtMs).toISOString(),
 					);
 					if (!execution || execution.filled_size_usdc <= 0)
 						throw new Error("final_accounting_unconfirmed");
@@ -962,7 +986,7 @@ export async function runReconcileOnce(
 					isFillAccountingPendingError(err)
 				) {
 					try {
-						await recoverPendingAccounting(row, err);
+						await recoverPendingAccounting(row, orderReadStartedAtMs, err);
 					} catch (recoveryError) {
 						log.error(
 							{

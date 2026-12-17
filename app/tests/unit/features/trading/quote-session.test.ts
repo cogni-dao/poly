@@ -3315,6 +3315,121 @@ describe("matched maker accounting protection", () => {
 		).toBe(true);
 		await h.session.stop();
 	});
+	it.each(["receipt", "pending_hint"] as const)(
+		"dates delayed resting %s at read start without moving matched-increase time backward",
+		async (kind) => {
+			const initial = marker({
+				matchedShares: 2,
+				firstPositiveAtMs: 900_000,
+				latestMatchedIncreaseAtMs: 950_000,
+				nonRestingObservedAtMs: 980_000,
+			});
+			let phase = false;
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: async () =>
+					snapshot(
+						2,
+						phase ? { ...initial, nonRestingObservedAtMs: 1_005_000 } : initial,
+					),
+				decide: () => decision({ signature: "hold", orders: [] }),
+				delays: { read: 10_000 },
+				getOrder: async (orderId) => {
+					if (kind === "pending_hint")
+						throw Object.assign(new Error("pending"), {
+							code: "fill_accounting_pending",
+							orderId,
+							venueStatus: "partial",
+							matchedShares: 5,
+						});
+					return {
+						found: {
+							order_id: orderId,
+							client_order_id: "coid",
+							status: "partial",
+							total_shares: 5,
+							filled_size_usdc: 1.7,
+							fill_price: 0.34,
+							submitted_at: new Date(900_000).toISOString(),
+							attributes: { realizedFillSource: "clob_associated_trades" },
+						},
+					};
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			phase = true;
+			const startedAt = h.now();
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			const recorded = h.updateStatusCalls
+				.map(
+					(write) =>
+						write.fill_accounting_pending as FillAccountingPending | undefined,
+				)
+				.find((pending) => pending?.matchedShares === 5);
+			expect(recorded?.restingObservedAtMs).toBe(startedAt);
+			expect(recorded?.nonRestingObservedAtMs).toBe(1_005_000);
+			expect(recorded?.latestMatchedIncreaseAtMs).toBe(startedAt + 10_000);
+			await h.session.stop();
+		},
+	);
+	it("retains separate cancel request and receipt times through a failed pending write and snapshot retry", async () => {
+		const unknown = marker({
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+			restingObservedAtMs: 990_000,
+			nonRestingObservedAtMs: 980_000,
+		});
+		let failed = false;
+		const proofs: Array<{ request: string; receipt: string }> = [];
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: async () => snapshot(0, unknown),
+			decide: () => decision({ signature: "hold", orders: [] }),
+			delays: { cancel: 40_000 },
+			onMarkCanceled: async (write) => {
+				const confirmed = write.confirmed_cancel as
+					| { observed_at: string }
+					| undefined;
+				const ack = write.maker_cancel_ack as
+					| { observedAt: string }
+					| undefined;
+				if (confirmed && ack) {
+					proofs.push({
+						request: confirmed.observed_at,
+						receipt: ack.observedAt,
+					});
+					if (!failed) {
+						failed = true;
+						throw new Error("persistence unavailable");
+					}
+				}
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(proofs).toHaveLength(1);
+		const firstProof = proofs[0];
+		if (!firstProof) throw new Error("fixture");
+		expect(
+			Date.parse(firstProof.receipt) - Date.parse(firstProof.request),
+		).toBe(40_000);
+		expect(h.intents).toHaveLength(0);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(proofs).toHaveLength(2);
+		expect(proofs[1]).toEqual(proofs[0]);
+		await h.session.stop();
+	});
 	it("persists a two-to-five resting increase and restores it despite a stale canceled row", async () => {
 		let saved = marker({
 			matchedShares: 2,

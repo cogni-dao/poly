@@ -14,6 +14,10 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
+import {
+	type OrderReconcilerDeps,
+	runReconcileOnce,
+} from "@/bootstrap/jobs/order-reconciler.job";
 import { measureMarketMakerRisk } from "@/features/algorithms/market-maker/runtime/lane/risk";
 import { advanceFillAccountingPending } from "@/features/trading/fill-accounting-pending";
 import { ledgerCountedIntentUsdc } from "@/features/trading/ledger-lifecycle";
@@ -23,6 +27,7 @@ import {
 	type FillAccountingPending,
 	type InsertPendingInput,
 } from "@/features/trading/order-ledger.types";
+import { recoverPendingOrderAccounting } from "@/features/trading/pending-order-recovery";
 import {
 	billingAccounts,
 	polyAlgorithmInputSnapshots,
@@ -54,7 +59,7 @@ async function harness() {
 	const db = getSeedDb();
 	const userId = randomUUID();
 	const account = randomUUID();
-	const conditionId = `0x${randomUUID().replaceAll("-", "")}`;
+	const conditionId = `0x${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
 	const market = `prediction-market:polymarket:${conditionId}`;
 	const target = marketMakerTargetId(conditionId);
 	await db.insert(users).values({
@@ -930,6 +935,267 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			});
 		},
 	);
+
+	it.each([1000, 2000, 3000])(
+		"bounds a deferred terminal read at %s against a concurrent durable resting observation",
+		async (orderReadStartedAtMs) => {
+			const h = await pendingOrder();
+			await h.db
+				.update(polyCopyTradeFills)
+				.set({ mode: "live" })
+				.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+			const base: FillAccountingPending = {
+				...h.marker,
+				mode: "live",
+				restingObservedAtMs: 500,
+			};
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "open",
+				fill_accounting_pending: base,
+			});
+			const read = async () => {
+				const row = (
+					await h.ledger.listRecent({ billing_account_id: h.account })
+				).find((row) => row.client_order_id === h.clientOrderId);
+				if (!row) throw new Error("missing fixture");
+				return row;
+			};
+			if (orderReadStartedAtMs === 3000)
+				await h.ledger.updateStatus({
+					client_order_id: h.clientOrderId,
+					status: "open",
+					fill_accounting_pending: { ...base, restingObservedAtMs: 2000 },
+				});
+			const observedRow = await read();
+			let releaseRead: ((error: unknown) => void) | undefined;
+			const deferred = new Promise<never>((_resolve, reject) => {
+				releaseRead = reject;
+			});
+			const work = (async () => {
+				try {
+					await deferred;
+				} catch (error) {
+					await recoverPendingOrderAccounting(observedRow, error, {
+						ledger: h.ledger,
+						orderReadStartedAtMs,
+						clock: () => new Date(5000),
+						conditionId: h.conditionId,
+						tradeReadSlackSec: 60,
+						claimTradeRead: () => true,
+						report() {},
+						readTrades: async () => ({
+							orderId: h.orderId,
+							filledShares: 5,
+							filledUsdc: 2.35,
+							fillPrice: 0.47,
+							tradeIds: ["exact-fixture-trade"],
+						}),
+					});
+				}
+			})();
+			if (orderReadStartedAtMs !== 3000)
+				await h.ledger.updateStatus({
+					client_order_id: h.clientOrderId,
+					status: "open",
+					fill_accounting_pending: { ...base, restingObservedAtMs: 2000 },
+				});
+			if (!releaseRead) throw new Error("read not started");
+			releaseRead({
+				orderId: h.orderId,
+				matchedShares: 5,
+				limitPrice: 0.47,
+				venueStatus: "filled",
+			});
+			if (orderReadStartedAtMs <= 2000) {
+				await expect(work).rejects.toMatchObject({
+					code: "pending_cancel_liveness_conflict",
+				});
+				expect(await h.read()).toMatchObject({
+					status: "open",
+					attributes: {
+						fill_accounting_pending: {
+							matchedShares: 5,
+							restingObservedAtMs: 2000,
+							nonRestingObservedAtMs: orderReadStartedAtMs,
+						},
+					},
+				});
+			} else {
+				await work;
+				expect(await h.read()).toMatchObject({
+					status: "filled",
+					shares: "5.00000000",
+					attributes: { fill_accounting_pending: null },
+				});
+			}
+		},
+	);
+
+	it("persists acknowledgement receipt time without allowing it to outrank stale or tied causal liveness", async () => {
+		const h = await pendingOrder();
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({ mode: "live" })
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const marker: FillAccountingPending = {
+			...h.marker,
+			mode: "live",
+			restingObservedAtMs: 3000,
+		};
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "open",
+			fill_accounting_pending: marker,
+		});
+		for (const start of [2500, 3000]) {
+			await expect(
+				h.ledger.markCanceled({
+					client_order_id: h.clientOrderId,
+					reason: "quote_replaced",
+					fill_accounting_pending: { ...marker, nonRestingObservedAtMs: start },
+					confirmed_cancel: {
+						order_id: h.orderId,
+						observed_at: new Date(start).toISOString(),
+					},
+					maker_cancel_ack: {
+						billingAccountId: h.account,
+						mode: "live",
+						orderId: h.orderId,
+						observedAt: new Date(start + 3000).toISOString(),
+						observationStartedAtMs: start,
+					},
+				}),
+			).rejects.toMatchObject({ code: "pending_cancel_liveness_conflict" });
+			expect(await h.read()).toMatchObject({
+				status: "open",
+				attributes: {
+					fill_accounting_pending: {
+						restingObservedAtMs: 3000,
+						nonRestingObservedAtMs: start,
+					},
+					maker_cancel_ack: {
+						observation_started_at_ms: start,
+						observed_at: new Date(start + 3000).toISOString(),
+					},
+				},
+			});
+		}
+	});
+
+	it("atomically retains an exact pending cancel acknowledgement through retries and open-market settled-zero recovery", async () => {
+		const h = await pendingOrder();
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({ mode: "live" })
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const unknown: FillAccountingPending = {
+			...h.marker,
+			mode: "live",
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+			nonRestingObservedAtMs: 500,
+		};
+		const write = {
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced" as const,
+			fill_accounting_pending: unknown,
+			confirmed_cancel: {
+				order_id: h.orderId,
+				observed_at: new Date(500).toISOString(),
+			},
+			maker_cancel_ack: {
+				billingAccountId: h.account,
+				mode: "live" as const,
+				orderId: h.orderId,
+				observedAt: new Date(1000).toISOString(),
+				observationStartedAtMs: 500,
+			},
+		};
+		await h.ledger.markCanceled(write);
+		const initial = await h.read();
+		expect(initial).toMatchObject({
+			status: "canceled",
+			attributes: {
+				fill_accounting_pending: unknown,
+				maker_cancel_ack: {
+					source: "venue_cancel_ack",
+					billing_account_id: h.account,
+					mode: "live",
+					order_id: h.orderId,
+					observed_at: new Date(1000).toISOString(),
+					observation_started_at_ms: 500,
+				},
+			},
+		});
+		await h.ledger.markCanceled(write);
+		expect(await h.read()).toEqual(initial);
+		const record = h.ledger.recordMakerCancelAck;
+		if (!record) throw new Error("ack writer missing");
+		await record({
+			billingAccountId: h.account,
+			mode: "live",
+			clientOrderId: h.clientOrderId,
+			orderId: h.orderId,
+			observedAt: new Date(900).toISOString(),
+			observationStartedAtMs: 400,
+		});
+		expect(await h.read()).toEqual(initial);
+		await expect(
+			h.ledger.markCanceled({
+				...write,
+				maker_cancel_ack: {
+					...write.maker_cancel_ack,
+					billingAccountId: randomUUID(),
+				},
+			}),
+		).rejects.toThrow("maker_cancel_ack_identity_mismatch");
+		let nowMs = 30999;
+		const trades = vi.fn(async () => ({
+			orderId: h.orderId,
+			filledShares: 0,
+			filledUsdc: 0,
+			fillPrice: null,
+			tradeIds: [],
+		}));
+		const deps = {
+			ledger: {
+				...h.ledger,
+				listOpenOrPending: async () =>
+					(
+						await h.ledger.listOpenOrPending({ olderThanMs: 0, limit: 10000 })
+					).filter((row) => row.client_order_id === h.clientOrderId),
+			},
+			getOrderForTenant: async () => ({ status: "not_found" as const }),
+			readMarketClosed: async () => false,
+			getOrderTradesForTenant: trades,
+			logger: pino({ enabled: false }),
+			metrics: { incr() {}, observe() {} },
+			notFoundGraceMs: 1,
+			clock: () => new Date(nowMs),
+		} as unknown as OrderReconcilerDeps;
+		await runReconcileOnce(deps);
+		expect(trades).not.toHaveBeenCalled();
+		expect((await h.read())?.attributes?.fill_accounting_pending).toMatchObject(
+			{ matchedShares: null },
+		);
+		nowMs = 31000;
+		await runReconcileOnce(deps);
+		expect(trades).toHaveBeenCalledOnce();
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			attributes: {
+				fill_accounting_pending: null,
+				fill_accounting_resolved: unknown,
+			},
+		});
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			0,
+		);
+		await runReconcileOnce(deps);
+		expect(trades).toHaveBeenCalledOnce();
+	});
 
 	it("resolves an exact unknown marker with gated zero history, projects its completion and suppresses stale retries", async () => {
 		const h = await pendingOrder();

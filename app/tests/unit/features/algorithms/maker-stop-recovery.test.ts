@@ -56,7 +56,9 @@ function setup(
 		} as unknown as OrderLedger,
 		billingAccountId: "account",
 		mode: "live" as const,
-		cancel: vi.fn(),
+		cancel: vi
+			.fn()
+			.mockResolvedValue({ status: "not_canceled", reason: "already matched" }),
 		report: vi.fn(),
 		read:
 			hint === null
@@ -371,5 +373,128 @@ describe("maker stop delayed fill recovery", () => {
 				([update]) => update.fill_accounting_resolution !== undefined,
 			),
 		).toBe(false);
+	});
+	it.each(["error", "receipt"] as const)(
+		"retains delayed/tied resting ownership and accepts genuinely newer terminal %s",
+		async (kind) => {
+			for (const offset of [1000, 2000, 3000]) {
+				let now = 100_000 + offset;
+				const prior = {
+					...marker,
+					matchedShares: 2,
+					restingObservedAtMs: 102_000,
+				};
+				const h = setup(5, null, prior, "open");
+				let release!: () => void;
+				let started!: () => void;
+				const blocked = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				const reading = new Promise<void>((resolve) => {
+					started = resolve;
+				});
+				h.args.read.mockImplementation(async () => {
+					started();
+					await blocked;
+					if (kind === "error")
+						throw Object.assign(new Error("delayed terminal"), {
+							name: "FillAccountingPendingError",
+							code: "fill_accounting_pending",
+							orderId: "venue",
+							matchedShares: 5,
+							limitPrice: 0.7,
+							venueStatus: "filled",
+						});
+					return {
+						found: {
+							order_id: "venue",
+							client_order_id: "client",
+							status: "filled",
+							total_shares: 5,
+							fill_price: 0.6,
+							filled_size_usdc: 3,
+							submitted_at: new Date(now).toISOString(),
+							attributes: { realizedFillSource: "clob_associated_trades" },
+						},
+					};
+				});
+				const running = recoverMakerOrders({
+					...h.args,
+					clock: () => new Date(now),
+				});
+				await reading;
+				now = 105_000;
+				release();
+				expect(await running).toBe(offset > 2000);
+				expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+					fill_accounting_pending: {
+						matchedShares: 5,
+						nonRestingObservedAtMs: 100_000 + offset,
+						latestMatchedIncreaseAtMs: 105_000,
+					},
+				});
+				if (offset <= 2000)
+					expect(
+						h.updateStatus.mock.calls.every(
+							([update]) =>
+								update.status === "open" &&
+								update.fill_accounting_resolution === undefined,
+						),
+					).toBe(true);
+			}
+		},
+	);
+	it("records cancel request causality separately from acknowledgment receipt time", async () => {
+		const h = setup(0, null, null, "open");
+		let now = 1000;
+		const recordMakerCancelAck = vi.fn(async () => {});
+		h.args.ledger.recordMakerCancelAck = recordMakerCancelAck;
+		h.args.cancel.mockImplementation(async () => {
+			now = 40_000;
+			return { status: "canceled" };
+		});
+		// No saved acknowledgment may skip this cancellation attempt.
+		const list = h.args.ledger.listMakerRecoveryPage;
+		if (!list) throw new Error("missing test recovery listing");
+		h.args.ledger.listMakerRecoveryPage = async (input) =>
+			(await list(input)).map((row) => ({
+				...row,
+				attributes: { ...row.attributes, maker_cancel_ack: undefined },
+			}));
+		await recoverMakerOrders({ ...h.args, clock: () => new Date(now) });
+		expect(recordMakerCancelAck).toHaveBeenCalledWith(
+			expect.objectContaining({
+				observedAt: new Date(40_000).toISOString(),
+				observationStartedAtMs: 1000,
+			}),
+		);
+	});
+	it("cannot use zero history started before acknowledgment settlement even when it finishes later", async () => {
+		const unknown = {
+			...marker,
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+		};
+		const h = setup(0, null, unknown);
+		let now = Date.parse("2026-12-16T00:00:20Z");
+		h.args.readTrades.mockImplementation(async () => {
+			now = Date.parse("2026-12-16T00:00:40Z");
+			return {
+				orderId: "venue",
+				filledShares: 0,
+				filledUsdc: 0,
+				fillPrice: null,
+				tradeIds: [],
+			};
+		});
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(now) }),
+		).toBe(false);
+		expect(
+			h.updateStatus.mock.calls.every(
+				([update]) => update.fill_accounting_resolution === undefined,
+			),
+		).toBe(true);
 	});
 });
