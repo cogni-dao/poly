@@ -2,50 +2,33 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Fresh live venue reads for an authorized account.
+ * Wire the account feature to fresh custody and a native venue adapter.
  * Poly custody supplies a fresh signer and saved L2 credentials; the provider
  * rejects unsupported owner visibility. It does not report independent balances.
  * Side effects: wallet and venue reads.
  * Links: https://poly.cognidao.org/knowledge/maker-venue-truth
  */
-import { createHash } from "node:crypto";
+
 import type { PolyTraderSigningContext } from "@cogni/poly-wallet";
 import { getExecutionVenueResolver } from "@/bootstrap/poly-execution-venue";
 import { getPolyTraderWalletAdapter } from "@/bootstrap/poly-trader-wallet";
+import { executeVenueOpenOrders } from "@/features/capability-plane/venue-open-orders";
 import { serverEnv } from "@/shared/env";
 import { makeLogger } from "@/shared/observability/server";
 
-function binding(
-	context: PolyTraderSigningContext,
-	environment: string | undefined,
-): string {
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				environment,
-				context.connectionId,
-				context.account.address.toLowerCase(),
-				context.funderAddress.toLowerCase(),
-				context.clobCreds.key,
-				context.clobCreds.secret,
-				context.clobCreds.passphrase,
-			]),
-		)
-		.digest("hex");
+export function readVenueOpenOrders(accountId: string) {
+	const wallet = getPolyTraderWalletAdapter(
+		makeLogger({ component: "venue-open-orders" }),
+	);
+	return executeVenueOpenOrders(accountId, {
+		environment: () => serverEnv().DEPLOY_ENVIRONMENT,
+		venue: getExecutionVenueResolver(),
+		resolve: (id) => wallet.resolve(id),
+		read: readDepositWallet,
+	});
 }
 
-async function openBoundVenue(accountId: string) {
-	const environment = serverEnv().DEPLOY_ENVIRONMENT;
-	const venue = getExecutionVenueResolver();
-	const logger = makeLogger({
-		component: "venue-open-orders",
-		billing_account_id: accountId,
-	});
-	const wallet = getPolyTraderWalletAdapter(logger);
-	if ((await venue(accountId)) !== "live") throw new Error("venue unavailable");
-	const resolved = await wallet.resolve(accountId);
-	if (!resolved) throw new Error("venue unavailable");
-	const initial = binding(resolved, environment);
+async function readDepositWallet(resolved: PolyTraderSigningContext) {
 	const [
 		{ PolymarketClobAdapter },
 		{ createWalletClient, http },
@@ -62,15 +45,6 @@ async function openBoundVenue(accountId: string) {
 		chain: polygon,
 		transport: http(serverEnv().POLYGON_RPC_URL),
 	});
-	// Custody creates either the signer as funder or the derived deposit wallet:
-	// PrivyPolyTraderWalletAdapter.provisionInsideTx and
-	// createOfficialDepositWalletFactory own those two bindings.
-	// EOA visibility is not established, so refuse it before venue I/O.
-	if (
-		resolved.funderAddress.toLowerCase() ===
-		resolved.account.address.toLowerCase()
-	)
-		throw new Error("venue scope unavailable");
 	const signatureType = SignatureTypeV2.POLY_1271;
 	// Use saved credentials without secure client startup, which can provision a wallet.
 	const adapter = new PolymarketClobAdapter({
@@ -80,25 +54,5 @@ async function openBoundVenue(accountId: string) {
 		funderAddress: resolved.funderAddress,
 		signatureType,
 	});
-	const recheck = async () => {
-		if (
-			serverEnv().DEPLOY_ENVIRONMENT !== environment ||
-			(await venue(accountId)) !== "live"
-		)
-			throw new Error("venue binding changed");
-		const current = await wallet.resolve(accountId);
-		if (!current || binding(current, environment) !== initial)
-			throw new Error("venue binding changed");
-	};
-	return { adapter, recheck };
-}
-
-/** Caller must have authorized account read before calling and reauthorize afterwards. */
-export async function readVenueOpenOrders(accountId: string) {
-	const bound = await openBoundVenue(accountId);
-	const observation = await bound.adapter.readVenueOpenOrders();
-	await bound.recheck();
-	if (Date.now() - Date.parse(observation.observedAt) > 5000)
-		throw new Error("venue observation expired");
-	return observation;
+	return adapter.readVenueOpenOrders();
 }

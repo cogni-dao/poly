@@ -12,7 +12,7 @@ the principal it carries.
 
 ## Public Surface
 
-- Venue open orders use post-transaction I/O and a fresh read authorization before disclosure.
+- `executeVenueOpenOrders` binds a live wallet, reads outside the tenant transaction and rejects credential drift. The account executor reauthorizes and checks freshness before disclosure.
 
 - `executeAccountRead(args)` — the executor. Validates input, opens an app-role
   tenant transaction, applies read-only isolation, authorizes, consults any
