@@ -1330,7 +1330,21 @@ async function main() {
 			trace("terminal_resting", { order: order.order_id });
 		}
 		if (stage === "A" && (scenario === "partial" || terminalResting)) {
-			await sql`update sim_orders set receipt=receipt||'{"status":"partial","filled_size_usdc":0.9,"total_shares":2,"fill_price":0.45,"fees_usdc":0}'::jsonb where token='1001'`;
+			// Match the provider's source for positive receipts in each execution mode.
+			const partial = {
+				status: "partial",
+				filled_size_usdc: 0.9,
+				total_shares: 2,
+				fill_price: 0.45,
+				fees_usdc: 0,
+				attributes: {
+					realizedFillSource:
+						simulatedMode === "live"
+							? "clob_associated_trades"
+							: "paper_order_receipt",
+				},
+			};
+			await sql`update sim_orders set receipt=receipt||${JSON.stringify(partial)}::jsonb where token='1001'`;
 			trace("inject_partial", { token: "1001", shares: 2, cost: 0.9 });
 		}
 		await elector.stop();
