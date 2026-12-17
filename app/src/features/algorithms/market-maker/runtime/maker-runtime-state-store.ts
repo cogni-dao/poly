@@ -8,7 +8,7 @@ import {
 	MAKER_CONTROL_READ_TIMEOUT_MS,
 	type MakerControlKey,
 } from "./maker-control-store";
-import { writeMakerState } from "./maker-writer";
+import { executeMakerStatement, writeMakerState } from "./maker-writer";
 
 export type MakerRuntimePhase =
 	| "prepared"
@@ -167,6 +167,41 @@ export function createMakerRuntimeStateStore(
 ): MakerRuntimeStateStore {
 	type Records = Array<Record<string, unknown>>;
 	type Flight = { work: Promise<Records>; query?: PendingRead<Records> };
+	// Revoke only the witness being invalidated, before the full snapshot
+	// write can block on a control command. Commit a conservative tombstone
+	// even if the subsequent detail write fails. A crash without a revocation
+	// leaves other committed witnesses intact.
+	const revokeWitness = async (
+		key: MakerControlKey & { controlRevision?: number },
+		conditionId?: string,
+	) => {
+		const scope = sql`billing_account_id = ${key.billingAccountId}
+             and environment = ${key.environment} and algorithm_id = ${key.algorithmId}`;
+		// Claim locks these same rows before it commits. Check the owner in a
+		// fresh snapshot AFTER taking the locks, without waiting on the control
+		// row. A late old writer therefore cannot revoke a successor's state.
+		await executeMakerStatement(
+			db,
+			sql`select condition_id from poly_maker_runtime_state
+             where ${scope} and expires_at > now()
+             and control_revision <= ${key.controlRevision ?? 2147483647}
+             and ${conditionId === undefined ? sql`phase = 'active'` : sql`condition_id = ${conditionId} and phase in ('active','prepared')`}
+             order by condition_id for update`,
+			(rows) => {
+				if (!rows.length) return;
+				const ids = rows.map((row) => row.condition_id);
+				return sql`update poly_maker_runtime_state set
+               phase = case when phase = 'active' then 'spent' else 'disarmed' end,
+               armed_at_ms = null, entered_at_ms = null,
+               spent_until_ms = greatest(spent_until_ms, (extract(epoch from expires_at)*1000)::bigint),
+               updated_at = now()
+             where ${scope} and condition_id in (select jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+             and exists (select 1 from poly_algorithm_controls where ${scope}
+                  and maker_writer_id = ${writerId}::uuid
+                  ${key.controlRevision === undefined ? sql`` : sql`and revision = ${key.controlRevision}`})`;
+			},
+		);
+	};
 	const reads = new Map<string, Flight>();
 	const runBoundedRead = async (
 		key: string,
@@ -283,6 +318,8 @@ export function createMakerRuntimeStateStore(
 		},
 
 		async upsertCondition(row) {
+			if (row.phase !== "active" && row.phase !== "prepared")
+				await revokeWitness(row, row.conditionId);
 			const tokensJson = row.tokens ? JSON.stringify(row.tokens) : null;
 			const fillsJson = row.lastFillAtByToken
 				? JSON.stringify(row.lastFillAtByToken)
@@ -371,6 +408,7 @@ export function createMakerRuntimeStateStore(
 		},
 
 		async clearActiveForAccount(key) {
+			await revokeWitness(key);
 			await writeMakerState(
 				db,
 				writerId,

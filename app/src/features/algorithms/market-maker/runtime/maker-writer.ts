@@ -72,26 +72,17 @@ export function createMakerWriter(
           where c.billing_account_id = e.account and c.environment = ${environment}
             and c.algorithm_id = 'poly.market-maker.two-sided'
             and c.maker_writer_id is not distinct from e.prior
-          returning c.billing_account_id, e.prior`,
+          returning c.billing_account_id`,
 						(rows) => {
-							// A clean drain clears the old ID. After an interrupted drain,
-							// the last saved witness may have been spent or disarmed.
-							// Use a second snapshot under the claim's lock to include
-							// writes committed while the claim waited. Roll back together.
-							const interrupted = rows
-								.filter((row) => row.prior != null)
-								.map((row) => row.billing_account_id);
-							if (!interrupted.length) return;
-							return sql`update poly_maker_runtime_state
-                      set armed_at_ms = null, entered_at_ms = null,
-                        phase = case when phase = 'active' then 'spent' else phase end,
-                        spent_until_ms = case when phase = 'active'
-                          then greatest(spent_until_ms, (extract(epoch from expires_at)*1000)::bigint)
-                          else spent_until_ms end,
-                        updated_at = now()
-                      where billing_account_id in (select jsonb_array_elements_text(${JSON.stringify(interrupted)}::jsonb))
-                        and environment = ${environment} and algorithm_id = 'poly.market-maker.two-sided'
-                        and phase in ('active','prepared') and expires_at > now()`;
+							// Serialize with revocation of a prior witness. A missing
+							// retire() alone is not evidence that a snapshot is invalid.
+							if (!rows.length) return;
+							const accounts = rows.map((row) => row.billing_account_id);
+							return sql`select condition_id from poly_maker_runtime_state
+                              where billing_account_id in (select jsonb_array_elements_text(${JSON.stringify(accounts)}::jsonb))
+                                and environment = ${environment} and algorithm_id = 'poly.market-maker.two-sided'
+                                and phase in ('active','prepared') and expires_at > now()
+                              order by billing_account_id, condition_id for update`;
 						},
 					),
 				);

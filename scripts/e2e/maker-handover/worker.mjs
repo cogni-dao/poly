@@ -262,6 +262,17 @@ async function main() {
 			enteredAtMs: null,
 		});
 		await deadline("final_spent", persist);
+		const afterSpend = await state.loadState(identity);
+		assert.equal(afterSpend.find((r) => r.conditionId === conditionId)?.phase, "spent");
+		assert.equal(afterSpend.find((r) => r.conditionId === unknownId)?.armedAtMs, now - 1000);
+		await deadline("final_disarm", () =>
+			state.upsertCondition({
+				...active,
+				conditionId: unknownId,
+				phase: "disarmed",
+				enteredAtMs: null,
+			}),
+		);
 		lock.release();
 		const successor = createMakerWriter(db, key.environment, () => true);
 		await successor.ownedControls(() =>
@@ -284,7 +295,7 @@ async function main() {
 			state.upsertCondition(active),
 			/maker_state_write_unconfirmed/,
 		);
-		trace("unretired_quarantined", { rows: recovered.length });
+		trace("failed_transitions_quarantined", { rows: recovered.length });
 		await successor.retire();
 		await owner.retire();
 		return;
