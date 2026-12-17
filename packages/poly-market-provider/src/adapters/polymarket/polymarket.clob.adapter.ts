@@ -22,6 +22,10 @@
  * @public
  */
 
+import { isPostOnlyIntent } from "../post-only.js";
+
+export { isPostOnlyIntent } from "../post-only.js";
+
 import { createHmac } from "node:crypto";
 
 import {
@@ -350,19 +354,6 @@ export function readPolyPlacement(intent: OrderIntent): PolyPlacement {
 	const v = intent.attributes?.placement;
 	if (v === "limit" || v === "market_fok") return v;
 	return intent.attributes?.post_only === true ? "limit" : "market_fok";
-}
-
-/**
- * MAKER_ONLY_PLACEMENT (#427): the one post-only rule. `post_only: true` always rests
- * post-only. A `limit` placement rests post-only unless the intent opts in to taking.
- * Any other placement can take liquidity. `placeOrder` and the signed-order guard both
- * read this rule, and the receipt returns its value as `post_only`, which the order
- * ledger stores as the row's maker evidence (task.1791071044).
- */
-export function isPostOnlyIntent(intent: OrderIntent): boolean {
-	const attributes = intent.attributes;
-	if (attributes?.post_only === true) return true;
-	return attributes?.placement === "limit" && attributes?.allow_taker !== true;
 }
 
 export interface PolymarketClobAdapterConfig {

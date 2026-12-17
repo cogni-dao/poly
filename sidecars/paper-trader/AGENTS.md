@@ -49,7 +49,8 @@ Python sidecar wrapping [`agent-next/polymarket-paper-trader`](https://github.co
 | -------------------------------- | ---------------------------- | ---------------------------------------- | ------------------------------ |
 | `GET /healthz`                   | Liveness probe               | `200 {status}`                           | —                              |
 | `GET /readyz`                    | Readiness (fill loop alive)  | `200 {status}`                           | `503` if fill loop dead        |
-| `GET /version`                   | Pinned build + upstream SHAs | `200 {buildSha, bootId, upstreamPaperTraderSha}` | —                              |
+| `GET /version`                   | Pinned build + upstream SHAs and maker capability | `200 {buildSha, bootId, upstreamPaperTraderSha, makerAdmission}` | —                              |
+| `POST /place-maker-order-v1` | Exact-token post-only maker admission | `200 OrderReceipt` | `422` on refusal |
 | `POST /place-order`              | Submit a paper limit order   | `200 OrderReceipt`                       | `502` per upstream cause       |
 | `GET /orders?account_id=...&starting_balance_usdc=...` | Account open-order truth | `200 OrderReceipt[]` | `503` if shadow unavailable |
 | `POST /orders/{order_id}/cancel` | Idempotent cancel            | `204`                                    | `404` swallowed by adapter     |
