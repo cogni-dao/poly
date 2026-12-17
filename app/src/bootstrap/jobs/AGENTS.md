@@ -6,6 +6,7 @@
 
 - **Owners:** @derekg1729
 - **Status:** draft
+- **Last reviewed:** 2026-12-17
 
 ## Purpose
 
@@ -25,6 +26,15 @@ Job modules that wire business logic to the application container for ops-trigge
   "must_not_import": ["app", "features", "core", "contracts"]
 }
 ```
+
+### Feature wiring exception
+
+The feature import restriction above has two exceptions under the [bootstrap composition rules](../AGENTS.md).
+
+- `market-maker-quote.job.ts` may use the public exports of `@/features/algorithms`, `@/features/algorithms/market-maker`, `@/features/algorithms/market-maker/runtime` and `@/features/trading` to resolve configuration identity and wire the session, ledger and runtime.
+- `order-reconciler.job.ts` may use the public exports of `@/features/trading` to wire receipt recovery and settlement.
+
+Both jobs delegate trading decisions and accounting rules to features. Imports of planner internals remain forbidden.
 
 ## Public Surface
 
