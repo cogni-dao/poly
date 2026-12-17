@@ -17,24 +17,13 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 
 const NODE = process.env.NODE_NAME?.trim() || "unknown";
-
-const url = process.env.DATABASE_URL?.trim();
-if (!url) {
-  console.error(`FATAL(${NODE}): DATABASE_URL is required`);
-  process.exit(2);
-}
-
-const migrationsFolder = process.argv[2];
-if (!migrationsFolder) {
-  console.error(`FATAL(${NODE}): argv[2] migrations dir is required`);
-  process.exit(2);
-}
 
 /**
  * Receipt marker. TWIN of `MIGRATION_RECEIPT_MARKER` in
@@ -105,22 +94,41 @@ async function reportReceipt(sqlClient, folder) {
 // releases on session end; explicit unlock in finally for clarity.
 const LOCK_KEY = 0x436f676e6901n;
 
-let sql;
-try {
-  sql = postgres(url, { max: 1, onnotice: (n) => console.log(n.message) });
-  const t0 = Date.now();
-  await sql`SELECT pg_advisory_lock(${LOCK_KEY})`;
-  try {
-    await migrate(drizzle(sql), { migrationsFolder });
-    console.log(`✅ ${NODE} migrations applied in ${Date.now() - t0}ms`);
-    // Report what landed. Inside the lock, on the same session that proved it.
-    await reportReceipt(sql, migrationsFolder);
-  } finally {
-    await sql`SELECT pg_advisory_unlock(${LOCK_KEY})`;
+export async function runMigrations(migrationsFolder, { receipt = true } = {}) {
+  const url = process.env.DATABASE_URL?.trim();
+  if (!url || !migrationsFolder) {
+    throw new Error(!url ? "DATABASE_URL is required" : "argv[2] migrations dir is required");
   }
-} catch (err) {
-  console.error(`FATAL(${NODE}): migrate failed:`, err);
-  process.exitCode = 1;
-} finally {
-  if (sql) await sql.end({ timeout: 5 });
+  const sql = postgres(url, { max: 1, onnotice: (n) => console.log(n.message) });
+  const t0 = Date.now();
+  try {
+    await sql`SELECT pg_advisory_lock(${LOCK_KEY})`;
+    try {
+      await migrate(drizzle(sql), { migrationsFolder });
+      if (receipt) {
+        console.log(`✅ ${NODE} migrations applied in ${Date.now() - t0}ms`);
+        // Report what landed inside the lock on the same session.
+        await reportReceipt(sql, migrationsFolder);
+      }
+    } finally {
+      await sql`SELECT pg_advisory_unlock(${LOCK_KEY})`;
+    }
+  } finally {
+    await sql.end({ timeout: 5 });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const folder = process.argv[2];
+  if (!process.env.DATABASE_URL?.trim() || !folder) {
+    console.error(`FATAL(${NODE}): ${!process.env.DATABASE_URL?.trim() ? "DATABASE_URL is required" : "argv[2] migrations dir is required"}`);
+    process.exitCode = 2;
+  } else {
+    try {
+      await runMigrations(folder);
+    } catch (err) {
+      console.error(`FATAL(${NODE}): migrate failed:`, err);
+      process.exitCode = 1;
+    }
+  }
 }
