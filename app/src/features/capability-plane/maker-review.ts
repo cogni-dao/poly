@@ -44,6 +44,38 @@ export type MakerReviewDeps = {
 };
 
 export const MAKER_REVIEW_PURPOSE = "poly-maker-review-v2";
+const preflightReasons = new Set([
+	"maker_review_sources_unavailable",
+	"maker_review_metric_unavailable",
+	"maker_review_authority_or_data_unavailable",
+	"maker_review_authority_unavailable",
+	"maker_review_unreconciled",
+	"maker_review_knowledge_unavailable",
+	"maker_review_busy",
+	"maker_review_pending_owner_mismatch",
+]);
+
+/** Expose only fixed reasons. A diagnostic receipt never makes a failed read successful. */
+export function makerReviewFailure(error: unknown) {
+	const reason =
+		error instanceof Error && preflightReasons.has(error.message)
+			? error.message
+			: "maker_review_preflight_failed";
+	return {
+		reason,
+		request: { ok: false, errorCode: "internal" },
+		status: "error",
+		receipt: JSON.stringify({
+			schemaVersion: 2,
+			verdict: "gap",
+			reason,
+			observationId: null,
+			sandbox: "unavailable",
+			triage: "unavailable",
+		}),
+	} as const;
+}
+
 const EXCERPT_DIGEST = "46037dc0cb10916235b0bf6daabd09145b240b58";
 const PLANNER_EXCERPT = `https://github.com/cogni-dao/poly/blob/614c2ba9e62171426b29d5e9bd9d7e6b9b6e02a3/app/src/features/algorithms/market-maker/planner/plan.ts#L1159-L1177
 const unmatchedShares: readonly [number, number] = [

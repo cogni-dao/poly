@@ -38,6 +38,7 @@ import {
   TerminalPublicationError,
 } from "@/app/_lib/ai/durable-chat-terminal";
 import { beginMakerReview, isMakerReview } from "@/bootstrap/ai/maker-review";
+import { makerReviewFailure } from "@/features/capability-plane/maker-review";
 import { verifyChatActor } from "@/bootstrap/chat-actor-proof";
 import { getContainer } from "@/bootstrap/container";
 import {
@@ -717,7 +718,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       }, EXECUTION_HEARTBEAT_MS);
       preflightHeartbeat.unref();
 
-      const completeMakerReceipt = async (receipt: string, ack?: () => Promise<void>) => {
+      const publishMakerReceipt = async (receipt: string, success: boolean) => {
         if (!executionGrantId) throw new Error("maker_review_grant_missing");
         await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
         await persistAssistantThenPublishTerminal({
@@ -726,12 +727,16 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           threadPersistenceForUser: (userId) => container.threadPersistenceForUser(userId),
           publishTerminal: async () => {
             await container.runStream.publish(runId, { type: "assistant_final", content: receipt });
+            if (!success) return; // The failure path publishes its own error terminal.
             await container.runStream.publish(runId, { type: "done" });
             try { await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS); }
             catch { log.warn({ runId }, "Redis expiry after terminal publication failed"); }
           },
         });
         await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
+      };
+      const completeMakerReceipt = async (receipt: string, ack?: () => Promise<void>) => {
+        await publishMakerReceipt(receipt, true);
         if (ack) await ack();
         await container.executionRequestPort.finalizeRequest(idempotencyKey, { ok: true, errorCode: null });
         await container.graphRunRepository.markRunCompleted(SYSTEM_ACTOR, runId, "success");
@@ -754,28 +759,23 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         }
       } catch (error) {
         if (maker?.kind === "replay") { try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); } }
-        const safeGaps = new Set(["maker_review_sources_unavailable", "maker_review_metric_unavailable", "maker_review_authority_or_data_unavailable", "maker_review_authority_unavailable", "maker_review_unreconciled", "maker_review_knowledge_unavailable", "maker_review_busy", "maker_review_pending_owner_mismatch"]);
-        const reason = error instanceof Error && safeGaps.has(error.message) ? error.message : null;
-        if (!maker && reason) {
-          const receipt = JSON.stringify({ schemaVersion: 2, verdict: "gap", reason, observationId: null, sandbox: "unavailable", triage: "unavailable" });
-          try { return await completeMakerReceipt(receipt); }
+        const failure = makerReviewFailure(error);
+        if (!maker) {
+          try { await publishMakerReceipt(failure.receipt, false); }
           catch { log.warn({ runId }, "Maker review gap receipt failed"); }
         }
-        log.warn({ runId }, "Maker review preflight refused");
+        log.warn({ runId, reason: failure.reason }, "Maker review preflight refused");
         try {
           await container.runStream.publish(runId, { type: "error", error: "internal" });
           await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
         } catch (publishError) { log.warn({ runId, err: publishError }, "Maker review error publication failed"); }
-        await container.executionRequestPort.finalizeRequest(idempotencyKey, {
-          ok: false,
-          errorCode: "internal",
-        });
+        await container.executionRequestPort.finalizeRequest(idempotencyKey, failure.request);
         await container.graphRunRepository.markRunCompleted(
           SYSTEM_ACTOR,
           runId,
-          "error",
-          "Maker review preflight refused",
-          "internal",
+          failure.status,
+          failure.reason,
+          failure.request.errorCode,
         );
         return NextResponse.json(
           { ok: false, runId, traceId, error: "internal" },

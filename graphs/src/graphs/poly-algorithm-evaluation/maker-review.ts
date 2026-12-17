@@ -42,9 +42,12 @@ export function sumMakerNetMicros(values: string[]): bigint {
 	const { units, scale } = exactSum(values);
 	if (scale <= 6) return units * 10n ** BigInt(6 - scale);
 	const divisor = 10n ** BigInt(scale - 6);
-	const magnitude = units < 0n ? -units : units;
-	const rounded = (magnitude + divisor / 2n) / divisor;
-	return units < 0n ? -rounded : rounded;
+	// Match the canonical reader's Math.round ties toward +infinity.
+	// BigInt division truncates toward zero, so a negative tie stays there.
+	const remainder = units % divisor;
+	const half = divisor / 2n;
+	const adjustment = remainder >= half ? 1n : remainder < -half ? -1n : 0n;
+	return units / divisor + adjustment;
 }
 function microsText(micros: bigint): string {
 	const negative = micros < 0n;

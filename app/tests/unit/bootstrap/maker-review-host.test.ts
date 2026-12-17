@@ -26,6 +26,7 @@ vi.mock("@cogni/poly-graphs", async (original) => ({
 
 import {
 	isMakerReview,
+	makerReviewFailure,
 	beginMakerReview as runReview,
 } from "@/features/capability-plane/maker-review";
 import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
@@ -139,6 +140,25 @@ describe("maker review host", () => {
 		h.read.mockResolvedValueOnce({ status: "authority_unavailable" });
 		await expect(beginMakerReview(args)).rejects.toThrow();
 		expect(h.release).toHaveBeenCalledWith("lease");
+	});
+	it.each([
+		"maker_review_authority_unavailable",
+		"maker_review_metric_unavailable",
+		"maker_review_knowledge_unavailable",
+		"maker_review_authority_or_data_unavailable",
+	])("reports %s as a failed operation with a private diagnostic", (reason) => {
+		const failure = makerReviewFailure(new Error(reason));
+		expect(failure.request).toEqual({ ok: false, errorCode: "internal" });
+		expect(failure.status).toBe("error");
+		expect(JSON.parse(failure.receipt)).toMatchObject({
+			verdict: "gap",
+			reason,
+		});
+	});
+	it("keeps unexpected reader details out of failure receipts", () => {
+		const failure = makerReviewFailure(new Error("sensitive reader detail"));
+		expect(failure.reason).toBe("maker_review_preflight_failed");
+		expect(failure.receipt).not.toContain("sensitive");
 	});
 	it("skips unchanged evidence without knowledge or model preparation", async () => {
 		h.prepare.mockReturnValue({ kind: "skip", reason: "unchanged" });

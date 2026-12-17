@@ -702,10 +702,13 @@ describe("maker review v2", () => {
 			),
 		).toThrow(/future/);
 	});
-	it("sums exact decimals and rounds once with ties away from zero", async () => {
+	it("sums exact decimals and rounds once with ties toward positive infinity", async () => {
 		const { sumMakerNetMicros } = await import("../src");
 		expect(sumMakerNetMicros(["0.0000004", "0.0000004"])).toBe(1n);
-		expect(sumMakerNetMicros(["-0.0000005"])).toBe(-1n);
+		expect(sumMakerNetMicros(["-0.0000005"])).toBe(0n);
+		expect(sumMakerNetMicros(["-5.0078125"])).toBe(-5007812n);
+		expect(sumMakerNetMicros(["-5", "-0.00781251"])).toBe(-5007813n);
+		expect(sumMakerNetMicros(["5.0078125"])).toBe(5007813n);
 		expect(
 			sumMakerNetMicros(["9007199254740993.0000005", "-9007199254740993"]),
 		).toBe(1n);
