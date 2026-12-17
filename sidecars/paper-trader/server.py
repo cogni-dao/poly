@@ -293,7 +293,7 @@ def _maker_outcome(req: PlaceOrderRequest, engine: Any, condition: str, deadline
         reject()
     if req.side not in ("BUY", "SELL") or not math.isfinite(req.limit_price) or not 0 < req.limit_price < 1:
         reject()
-    if attrs.get("placement", "limit") != "limit":
+    if attrs.get("placement", "limit") != "limit" or attrs.get("orderType", "GTC") != "GTC":
         reject()
     if attrs.get("condition_id", condition) != condition:
         reject()

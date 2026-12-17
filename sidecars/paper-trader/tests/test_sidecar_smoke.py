@@ -996,6 +996,18 @@ def test_maker_admission_refuses_crossing_and_wrong_token_before_placement():
         attributes={"token_id": "token-yes", "placement": "limit"})
     deadline = ActionDeadline(int(time.time() * 1000) + 3000)
     assert server._maker_outcome(req, engine, "condition", deadline)[0] == "Yes"
+    assert server._maker_outcome(req.model_copy(update={"attributes": {"token_id": "token-yes", "placement": "limit", "orderType": "GTC"}}), engine, "condition", deadline)[0] == "Yes"
+    for attributes in (
+        {"placement": "limit", "orderType": "FOK"},
+        {"placement": "limit", "orderType": "GTD"},
+        {"placement": "limit", "orderType": "unknown"},
+        {"placement": "limit", "orderType": None},
+        {"placement": "market_fok", "orderType": "GTC"},
+    ):
+        def unexpected_lookup(*args, **kwargs):
+            raise AssertionError("invalid type reached market lookup")
+        with pytest.raises(HTTPException):
+            server._maker_outcome(req.model_copy(update={"attributes": attributes}), types.SimpleNamespace(api=types.SimpleNamespace(get_market=unexpected_lookup)), "condition", deadline)
     for update in ({"limit_price": 0.6}, {"token_id": "unknown"}):
         with pytest.raises(HTTPException):
             server._maker_outcome(req.model_copy(update=update), engine, "condition", deadline)

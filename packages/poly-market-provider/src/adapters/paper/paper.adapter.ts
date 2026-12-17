@@ -205,6 +205,16 @@ export class PaperAdapter implements MarketProviderPort {
 				throw new PaperDispatchFenceError();
 			const a = intent.attributes;
 			if (
+				(a?.orderType !== undefined && a.orderType !== "GTC") ||
+				(a?.placement !== undefined && a.placement !== "limit")
+			) {
+				throw new PaperAdapterError("paper maker order type invalid", {
+					error_code: "paper_intent_invalid",
+					reason: "unsupported_maker_order_type",
+					operation: "placeOrder",
+				});
+			}
+			if (
 				typeof a?.token_id !== "string" ||
 				!a.token_id ||
 				(a.asset !== undefined && a.asset !== a.token_id)

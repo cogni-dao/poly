@@ -409,3 +409,52 @@ describe("two-sided maker receipt and dispatch", () => {
 		}
 	});
 });
+
+describe("two-sided maker order type", () => {
+	it("rejects unsupported types and contradictory placements before network access", async () => {
+		const fetchImpl = vi.fn();
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		for (const attrs of [
+			{ placement: "limit", orderType: "FOK" },
+			{ placement: "limit", orderType: "GTD" },
+			{ placement: "limit", orderType: "unknown" },
+			{ placement: "limit", orderType: null },
+			{ placement: "market_fok", post_only: true, orderType: "GTC" },
+		]) {
+			await expect(
+				adapter.placeOrder(
+					makeIntent({
+						attributes: { token_id: "tok-1", quote_level: "0", ...attrs },
+					}),
+				),
+			).rejects.toMatchObject({
+				details: { error_code: "paper_intent_invalid" },
+			});
+		}
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+	it.each([undefined, "GTC"])(
+		"admits supported order type %s to capability discovery",
+		async (orderType) => {
+			const fetchImpl = vi
+				.fn()
+				.mockResolvedValue(jsonResponse({ buildSha: "old" }));
+			const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+			await expect(
+				adapter.placeOrder(
+					makeIntent({
+						attributes: {
+							token_id: "tok-1",
+							quote_level: "0",
+							placement: "limit",
+							...(orderType === undefined ? {} : { orderType }),
+						},
+					}),
+				),
+			).rejects.toMatchObject({
+				details: { error_code: "paper_sidecar_unavailable" },
+			});
+			expect(fetchImpl).toHaveBeenCalledTimes(1);
+		},
+	);
+});
