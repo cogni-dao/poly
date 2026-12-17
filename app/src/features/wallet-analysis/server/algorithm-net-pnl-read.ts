@@ -52,6 +52,17 @@ type AlgorithmNetPnlReadQuery = Omit<
 
 /** The one aggregate row as Postgres returns it: numerics as text. */
 export type RawAlgorithmNetPnlRow = {
+	lineage_assignments: string[] | null;
+	lineage_version: string | null;
+	lineage_config: string | null;
+	lineage_complete: boolean;
+	activity_placed: number | string;
+	activity_filled: number | string;
+	activity_markets: number | string;
+	activity_complete: boolean;
+	activity_sizes_complete: boolean;
+	activity_min_size: string | null;
+	activity_max_size: string | null;
 	read_at: string | Date;
 	outcomes_as_of: string | Date | null;
 	modes: string[] | null;
@@ -71,6 +82,8 @@ export type RawAlgorithmNetPnlRow = {
 	net_short_tokens: number | string;
 	open_markets: number | string;
 	open_cost: string | null;
+	open_positions: number | string;
+	open_positions_complete: boolean;
 	orders_placed: number | string;
 	orders_taker: number | string;
 	orders_unproven: number | string;
@@ -112,6 +125,7 @@ export function algorithmNetPnlLookbackStart(windowStart: string): string {
 export function algorithmNetPnlSelect(args: {
 	accountId: string;
 	algorithmId: string;
+	mode?: "live" | "paper" | undefined;
 	windowStart: string;
 	windowEnd: string;
 	lookbackStart: string;
@@ -127,6 +141,7 @@ export function algorithmNetPnlSelect(args: {
 					regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
 				NULLIF(${f.attributes}->>'token_id', '') AS token_id,
 				${f.attributes}->>'side' AS side,
+                ${args.mode ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash,` : sql``}
 				-- Live maker provenance comes either from placement-time post_only = true
 				-- OR verified CLOB trade receipts (venue_fill_role = 'maker' under
 				-- clob_associated_trades). An absent stamp or contradictory
@@ -153,6 +168,7 @@ export function algorithmNetPnlSelect(args: {
 			FROM ${f}
 			WHERE ${f.billingAccountId} = ${args.accountId}
 				AND ${f.algorithmId} = ${args.algorithmId}
+				${args.mode ? sql`AND ${f.mode} = ${args.mode}` : sql``}
 				AND ${f.observedAt} >= ${lookback}
 				AND ${f.observedAt} < ${end}
 				AND (${f.shares} > 0 OR ${f.status} IN ('filled', 'partial'))
@@ -227,6 +243,7 @@ export function algorithmNetPnlSelect(args: {
 				EXISTS (SELECT 1 FROM ${f} old
 					WHERE old.billing_account_id = ${args.accountId}
 						AND old.algorithm_id = ${args.algorithmId}
+						${args.mode ? sql`AND old.mode = ${args.mode}` : sql``}
 						AND old.pnl_condition_digest = md5(c.condition_id)
 						AND lower(COALESCE(NULLIF(old.attributes->>'condition_id', ''),
 							regexp_replace(old.market_id, '^prediction-market:polymarket:', ''))) = c.condition_id
@@ -242,6 +259,7 @@ export function algorithmNetPnlSelect(args: {
 				WHERE EXISTS (SELECT 1 FROM ${f} old
 					WHERE old.billing_account_id = ${args.accountId}
 						AND old.algorithm_id = ${args.algorithmId}
+						${args.mode ? sql`AND old.mode = ${args.mode}` : sql``}
 						AND old.pnl_condition_digest = cand.condition_digest
 						AND lower(COALESCE(NULLIF(old.attributes->>'condition_id', ''),
 							regexp_replace(old.market_id, '^prediction-market:polymarket:', ''))) = cand.condition_id
@@ -251,6 +269,7 @@ export function algorithmNetPnlSelect(args: {
 				SELECT 1 FROM ${f} unbackfilled
 				WHERE unbackfilled.billing_account_id = ${args.accountId}
 					AND unbackfilled.algorithm_id = ${args.algorithmId}
+					${args.mode ? sql`AND unbackfilled.mode = ${args.mode}` : sql``}
 					AND unbackfilled.pnl_condition_digest IS NULL
 					AND (unbackfilled.shares > 0 OR unbackfilled.status IN ('filled', 'partial'))
 			) AND NOT EXISTS (SELECT 1 FROM settled WHERE truncated) AS complete
@@ -263,15 +282,80 @@ export function algorithmNetPnlSelect(args: {
 			LEFT JOIN settled s USING (condition_id)
 		),
 		orders AS (
-			SELECT ${f.attributes}->>'post_only' AS post_only
-			FROM ${f}
-			WHERE ${f.billingAccountId} = ${args.accountId}
-				AND ${f.algorithmId} = ${args.algorithmId}
-				AND ${f.observedAt} >= ${start}
-				AND ${f.observedAt} < ${end}
-				AND ${f.orderId} IS NOT NULL
-		)
-		SELECT
+            SELECT ${f.attributes}->>'post_only' AS post_only
+                ${
+									args.mode
+										? sql`, ${f.orderId} AS order_id, ${f.shares} AS shares, ${f.status} AS status,
+                lower(COALESCE(NULLIF(${f.attributes}->>'condition_id', ''),
+                    regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
+                ${f.attributes}->>'size_usdc' AS size_usdc,
+                ${f.assignmentId} AS assignment_id,
+                ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash`
+										: sql``
+								}
+            FROM ${f}
+            WHERE ${f.billingAccountId} = ${args.accountId}
+                AND ${f.algorithmId} = ${args.algorithmId}
+                ${args.mode ? sql`AND ${f.mode} = ${args.mode}` : sql``}
+                AND ${f.observedAt} >= ${start} AND ${f.observedAt} < ${end}
+                AND ${f.orderId} IS NOT NULL
+        )
+        ${
+					args.mode
+						? sql`,
+        lineage_rows AS (
+            SELECT assignment_id, algorithm_version_id, config_hash FROM f
+            UNION ALL
+            SELECT assignment_id, algorithm_version_id, config_hash FROM orders
+        ),
+        lineage AS (
+            SELECT bool_and(assignment_id IS NOT NULL AND algorithm_version_id IS NOT NULL
+                AND config_hash IS NOT NULL)
+                AND count(DISTINCT algorithm_version_id) = 1 AND count(DISTINCT config_hash) = 1
+                AND count(DISTINCT assignment_id) <= 200 AS complete,
+                (array_agg(DISTINCT assignment_id ORDER BY assignment_id)
+                    FILTER (WHERE assignment_id IS NOT NULL))[1:200] AS assignments,
+                min(algorithm_version_id) AS version,
+                min(config_hash) AS config
+            FROM lineage_rows
+        ),
+        activity_orders AS (
+            SELECT order_id, bool_or(shares > 0) AS filled,
+                count(DISTINCT condition_id) FILTER (WHERE shares > 0) AS filled_conditions,
+                min(condition_id) FILTER (WHERE shares > 0) AS condition_id,
+                bool_and(shares IS NOT NULL OR status NOT IN ('filled', 'partial')) AS shares_known,
+                bool_and(COALESCE(size_usdc ~ '^[0-9]+([.][0-9]+)?$', false))
+                    AND count(DISTINCT size_usdc) = 1 AS size_known,
+                min(CASE WHEN size_usdc ~ '^[0-9]+([.][0-9]+)?$'
+                    THEN size_usdc::numeric END) AS size
+            FROM orders GROUP BY order_id
+        )`
+						: sql``
+				}
+        SELECT
+            ${
+							args.mode
+								? sql`(SELECT complete FROM lineage) AS lineage_complete,
+            (SELECT assignments FROM lineage) AS lineage_assignments,
+            (SELECT version FROM lineage) AS lineage_version,
+            (SELECT config FROM lineage) AS lineage_config,
+            (SELECT count(*) FROM activity_orders) AS activity_placed,
+            (SELECT count(*) FROM activity_orders WHERE filled) AS activity_filled,
+            (SELECT count(DISTINCT condition_id) FROM activity_orders WHERE filled) AS activity_markets,
+            (SELECT COALESCE(bool_and(shares_known AND (NOT COALESCE(filled, false) OR
+                (filled_conditions = 1 AND condition_id IS NOT NULL AND condition_id <> ''))), true)
+                FROM activity_orders) AS activity_complete,
+            (SELECT COALESCE(bool_and(size_known), true) FROM activity_orders) AS activity_sizes_complete,
+            (SELECT min(size)::text FROM activity_orders) AS activity_min_size,
+            (SELECT max(size)::text FROM activity_orders) AS activity_max_size,`
+								: sql``
+						}
+            ${
+							args.mode
+								? sql`count(*) FILTER (WHERE is_open AND token_id IS NOT NULL AND buy_shares - sell_shares > 0) AS open_positions,
+            COALESCE(bool_and(token_id IS NOT NULL AND fill_size_unknown = 0 AND buy_shares >= sell_shares) FILTER (WHERE is_open), true) AS open_positions_complete,`
+								: sql``
+						}
 			now() AS read_at,
 			(SELECT max(outcome_updated_at) FROM oc) AS outcomes_as_of,
 			(SELECT array_agg(DISTINCT mode ORDER BY mode) FROM f) AS modes,
@@ -330,12 +414,40 @@ export function composeAlgorithmNetPnl(args: {
 	return {
 		billing_account_id: args.accountId,
 		algorithm_id: args.query.algorithm_id,
+		...(args.query.mode ? { mode: args.query.mode } : {}),
 		window_start: new Date(args.query.window_start).toISOString(),
 		window_end: new Date(args.query.window_end).toISOString(),
 		lookback_start: args.lookbackStart,
 		read_at: isoOf(row.read_at),
 		outcomes_as_of: row.outcomes_as_of ? isoOf(row.outcomes_as_of) : null,
 		modes: row.modes ?? [],
+		...(args.query.mode
+			? {
+					lineage: {
+						complete: row.lineage_complete === true,
+						assignment_ids: row.lineage_assignments ?? [],
+						algorithm_version_id: row.lineage_version,
+						config_hash: row.lineage_config,
+					},
+					activity: {
+						open_positions: int(row.open_positions),
+						open_positions_complete: row.open_positions_complete === true,
+						complete: row.activity_complete === true,
+						placed_orders: int(row.activity_placed),
+						filled_orders: int(row.activity_filled),
+						filled_markets: int(row.activity_markets),
+						sizes_complete: row.activity_sizes_complete === true,
+						min_size_usdc:
+							row.activity_min_size === null
+								? null
+								: num(row.activity_min_size),
+						max_size_usdc:
+							row.activity_max_size === null
+								? null
+								: num(row.activity_max_size),
+					},
+				}
+			: {}),
 		settled: {
 			markets,
 			fills: int(row.settled_fills),
@@ -383,6 +495,7 @@ export async function getAlgorithmNetPnlForAccount(
 			algorithmNetPnlSelect({
 				accountId,
 				algorithmId: query.algorithm_id,
+				mode: query.mode,
 				windowStart: new Date(query.window_start).toISOString(),
 				windowEnd: new Date(query.window_end).toISOString(),
 				lookbackStart,
