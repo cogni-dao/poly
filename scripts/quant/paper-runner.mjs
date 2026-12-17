@@ -137,12 +137,20 @@ async function controlInventory(ctx) {
 	);
 	return result;
 }
+export function verifyActiveEnrollment(actual, spec) {
+	return Boolean(
+		verifyEnrollment(actual, spec) &&
+			actual.perOrderUsdcCap === 8 &&
+			actual.dailyUsdcCap === 10000,
+	);
+}
 async function enrolled(ctx) {
 	const result = await controlInventory(ctx);
 	assert(
-		verifyEnrollment(result.experiment, ctx.spec),
-		"enrollment missing or changed",
+		verifyActiveEnrollment(result.experiment, ctx.spec),
+		"enrollment or active grant caps missing or changed",
 	);
+	return result;
 }
 async function controls(ctx) {
 	return (await controlInventory(ctx)).algorithms;
@@ -263,6 +271,7 @@ async function enroll(root, input) {
 		"idempotent retry drift",
 	);
 	await save(join(dir, "provision-retry.json"), retry);
+	await enrolled(ctx);
 	const rows = await controls(ctx);
 	assert(rows.length === 0, "unexpected existing control");
 	await command(dir, ctx, "configure", 0, spec.config);
@@ -305,19 +314,17 @@ async function book(token, condition) {
 	);
 }
 async function preflight(ctx) {
-	await enrolled(ctx);
 	await Promise.all(
 		ctx.spec.tokenIds.map((token) =>
 			book(token, ctx.spec.config.market.conditionId),
 		),
 	);
 	const q = new URLSearchParams({ billing_account_id: ctx.owner.account });
-	const [version, ready, portfolio, grants, rows] = await Promise.all([
+	const [version, ready, portfolio, inventory] = await Promise.all([
 		request("/version"),
 		request("/readyz"),
 		request(`/api/v1/poly/account/portfolio-snapshot?${q}`, ctx.key),
-		request("/api/v1/poly/wallet/grants", ctx.key),
-		controls(ctx),
+		enrolled(ctx),
 	]);
 	const receipt = await read(join(ctx.dir, "provision-receipt.json"));
 	assert(
@@ -335,11 +342,7 @@ async function preflight(ctx) {
 			portfolio.overview.open_orders === 0,
 		"paper account readiness unknown",
 	);
-	assert(
-		grants.grant?.per_order_usdc_cap === 8 &&
-			grants.grant?.daily_usdc_cap === 10000,
-		"grant drift",
-	);
+	const rows = inventory.algorithms;
 	assert(rows.length === 1, "control missing");
 	const row = rows[0],
 		obs = row.observation ?? {};

@@ -8,6 +8,7 @@ import {
 	command,
 	reconcileEvidence,
 	requireCapability,
+	verifyActiveEnrollment,
 } from "../../../../scripts/quant/paper-runner.mjs";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -51,6 +52,33 @@ describe("paper runner safety", () => {
 			"build mismatch",
 		);
 	});
+	it.each(["first_order", "continuous"])(
+		"requires active paper caps for %s",
+		(stopPolicy) => {
+			const spec = {
+				experimentId: "experiment",
+				arm: "arm",
+				stopPolicy,
+				stopAt: "2030-01-01T00:00:00.000Z",
+			};
+			const enrollment = {
+				...spec,
+				retiredAt: null,
+				perOrderUsdcCap: 8,
+				dailyUsdcCap: 10000,
+			};
+			expect(verifyActiveEnrollment(enrollment, spec)).toBe(true);
+			expect(
+				verifyActiveEnrollment({ ...enrollment, dailyUsdcCap: null }, spec),
+			).toBe(false);
+			expect(
+				verifyActiveEnrollment({ ...enrollment, perOrderUsdcCap: 9 }, spec),
+			).toBe(false);
+			expect(
+				verifyActiveEnrollment({ ...enrollment, retiredAt: spec.stopAt }, spec),
+			).toBe(false);
+		},
+	);
 	it.each(["first_order", "continuous"])(
 		"requires matching ledger and venue receipts for %s",
 		(stopPolicy) => {
