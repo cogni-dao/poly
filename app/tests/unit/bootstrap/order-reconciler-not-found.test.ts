@@ -1298,6 +1298,9 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 		});
 		await runReconcileOnce(h.deps);
 		expect(readBudgetExceeded).toBe(false);
+		expect(h.deps.ledger.markSynced).toHaveBeenCalledBefore(
+			h.deps.ledger.markReconcileAttempted,
+		);
 		const writes = h.updateStatus.mock.calls.map(([update]) => update);
 		for (const [index, order] of rows.entries()) {
 			const orderWrites = writes.filter(
@@ -1471,12 +1474,17 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			"fill_accounting_resolution",
 		);
 	});
-	it.each([null, 5, 7])(
-		"advances successful terminal quantity from floor %s before resolving",
-		async (floor) => {
+	it.each([
+		[null, "live"],
+		[5, "live"],
+		[7, "live"],
+		[7, "paper"],
+	] as const)(
+		"advances successful terminal quantity from floor %s before resolving in %s",
+		async (floor, mode) => {
 			const marker = {
 				billingAccountId: "acct-1",
-				mode: "live",
+				mode,
 				conditionId: COND,
 				tokenId: "111",
 				orderId: "0xorder",
@@ -1489,6 +1497,7 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			};
 			const h = harness([
 				row({
+					mode,
 					status: "canceled",
 					attributes: { ...row().attributes, fill_accounting_pending: marker },
 				}),
@@ -1502,7 +1511,10 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 					fill_price: 0.6,
 					filled_size_usdc: 4.2,
 					submitted_at: NOW.toISOString(),
-					attributes: { realizedFillSource: "clob_associated_trades" as const },
+					attributes:
+						mode === "paper"
+							? {}
+							: { realizedFillSource: "clob_associated_trades" as const },
 				},
 			}));
 			await runReconcileOnce(h.deps);

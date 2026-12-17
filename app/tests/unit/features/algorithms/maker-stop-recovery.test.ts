@@ -43,7 +43,7 @@ function setup(
 					client_order_id: "client",
 					order_id: "venue",
 					status: initialStatus,
-					mode: "live",
+					mode: initialMarker?.mode ?? "live",
 					created_at: new Date(1000),
 					updated_at: new Date(2000),
 					attributes: {
@@ -54,7 +54,7 @@ function setup(
 						maker_cancel_ack: {
 							source: "venue_cancel_ack",
 							billing_account_id: "account",
-							mode: "live",
+							mode: initialMarker?.mode ?? "live",
 							order_id: "venue",
 							observed_at: "2026-12-16T00:00:00Z",
 						},
@@ -682,6 +682,31 @@ describe("maker stop delayed fill recovery", () => {
 						([input]) => !input.fill_accounting_resolution,
 					),
 				).toBe(true);
+		},
+	);
+	it.each(["filled", "canceled"] as const)(
+		"resolves a verified %s paper receipt against the durable marker",
+		async (status) => {
+			const h = setup(5, 5, { ...marker, mode: "paper" });
+			h.args.read.mockResolvedValue({
+				found: {
+					order_id: "venue",
+					status,
+					total_shares: 5,
+					filled_size_usdc: 3,
+					fill_price: 0.6,
+				},
+			});
+			expect(await recoverMakerOrders({ ...h.args, mode: "paper" })).toBe(true);
+			expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+				status,
+				realized_fill_source: "paper_order_receipt",
+				fill_accounting_resolution: {
+					matchedShares: 5,
+					complete: true,
+					expectedPending: { mode: "paper", orderId: "venue" },
+				},
+			});
 		},
 	);
 	it("credits a successful below-floor subset without completing recovery", async () => {

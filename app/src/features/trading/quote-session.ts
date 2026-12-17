@@ -118,7 +118,10 @@ import {
 	mergeFillAccountingPending,
 	sameFillAccountingPending,
 } from "./fill-accounting-pending";
-import { finalCancellationObservation } from "./ledger-lifecycle";
+import {
+	finalCancellationObservation,
+	receiptFillSource,
+} from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
 import { extractVenueFillRole } from "./order-ledger";
 import {
@@ -1738,15 +1741,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (receipt.order_id !== target.orderId)
 			throw new Error("order_identity_mismatch");
 
-		const source = receipt.attributes?.realizedFillSource;
-		const realizedSource =
-			deps.executionMode === "paper"
-				? source === "paper_order_receipt" || source === undefined
-					? ("paper_order_receipt" as const)
-					: undefined
-				: source === "clob_associated_trades"
-					? source
-					: undefined;
+		const realizedSource = receiptFillSource(deps.executionMode, receipt);
 		let conflict: unknown;
 		try {
 			if ((receipt.total_shares ?? 0) > 0) {

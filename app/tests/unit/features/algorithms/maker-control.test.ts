@@ -1363,7 +1363,7 @@ describe("maker recovery", () => {
 			}),
 		);
 	});
-	it("resolves matched orders missing associate_trades via trade history once absent from open orders", async () => {
+	it("resolves an authenticated terminal quantity after absence and matching trade history", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"
 		);
@@ -1391,6 +1391,7 @@ describe("maker recovery", () => {
 			code: "fill_accounting_pending",
 			orderId: "venue-c2",
 			matchedShares: 5,
+			venueStatus: "filled",
 			limitPrice: 0.7,
 		});
 		const readTrades = vi.fn().mockResolvedValue({
@@ -1400,8 +1401,8 @@ describe("maker recovery", () => {
 			fillPrice: 0.7,
 			tradeIds: ["t1"],
 		});
-		expect(
-			await recoverMakerOrders({
+		const recover = (error: Error) =>
+			recoverMakerOrders({
 				ledger,
 				billingAccountId: "acct",
 				mode: "live",
@@ -1410,11 +1411,23 @@ describe("maker recovery", () => {
 					status: "not_canceled" as const,
 					reason: "already matched",
 				})),
-				read: vi.fn().mockRejectedValue(pendingErr),
+				read: vi.fn().mockRejectedValue(error),
 				listOpenOrders: vi.fn(async () => []),
 				readTrades,
-			}),
-		).toBe(true);
+			});
+		expect(
+			await recover(
+				Object.assign(new Error(), { ...pendingErr, venueStatus: undefined }),
+			),
+		).toBe(false);
+		expect(updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "partial",
+			total_shares: 5,
+			filled_size_usdc: 3.5,
+			fill_accounting_pending: { matchedShares: 5 },
+		});
+		updateStatus.mockClear();
+		expect(await recover(pendingErr)).toBe(true);
 		expect(updateStatus).toHaveBeenCalledWith(
 			expect.objectContaining({
 				client_order_id: "c2",

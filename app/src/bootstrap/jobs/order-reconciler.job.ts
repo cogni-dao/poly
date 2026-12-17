@@ -65,7 +65,6 @@ import type {
 	GetOrderResult,
 	LoggerPort,
 	MetricsPort,
-	OrderReceipt,
 	OrderStatus,
 	OrderTradeFills,
 	OrderTradeFillsQuery,
@@ -85,6 +84,7 @@ import {
 	type OrderLedger,
 	parseFillAccountingPending,
 	preparePendingOrderReceipt,
+	receiptFillSource,
 	recoverPendingOrderAccounting,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
@@ -319,19 +319,6 @@ function rowConditionId(row: LedgerRow): string | null {
 		if (/^0x[0-9a-fA-F]{64}$/.test(id)) return id;
 	}
 	return null;
-}
-
-/** Paper getOrder returns direct sidecar receipts without a source marker. */
-function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
-	if (receipt.attributes?.realizedFillSource === "clob_associated_trades")
-		return "clob_associated_trades" as const;
-	if (
-		row.mode === "paper" &&
-		(receipt.attributes?.realizedFillSource === undefined ||
-			receipt.attributes?.realizedFillSource === "paper_order_receipt")
-	)
-		return "paper_order_receipt" as const;
-	return undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -939,7 +926,7 @@ export async function runReconcileOnce(
 				const filledChanged =
 					receipt.filled_size_usdc !== undefined &&
 					receipt.filled_size_usdc !== ledgerExecutedUsdc(row);
-				const realizedFillSource = receiptFillSource(row, receipt);
+				const realizedFillSource = receiptFillSource(row.mode, receipt);
 				const sourceChanged =
 					realizedFillSource !== undefined &&
 					row.attributes?.realized_fill_source !== realizedFillSource;
@@ -978,7 +965,7 @@ export async function runReconcileOnce(
 					...(pending &&
 					!restingPending &&
 					receipt.total_shares !== undefined &&
-					realizedFillSource === "clob_associated_trades" &&
+					realizedFillSource !== undefined &&
 					(newStatus === "filled" || newStatus === "canceled")
 						? {
 								fill_accounting_resolution: {
@@ -1096,6 +1083,9 @@ export async function runReconcileOnce(
 				);
 			}
 		}
+		// The scan orders by greatest(updated_at, synced_at). Record all typed
+		// responses first so the served rows rotate behind budget-deferred rows.
+		await deps.ledger.markSynced(syncedIds);
 	} finally {
 		// Fair scheduling is independent of execution state and venue freshness.
 		await deps.ledger.markReconcileAttempted(
@@ -1126,10 +1116,6 @@ export async function runReconcileOnce(
 			"reconciler: exact order identity unavailable; reservations retained",
 		);
 	}
-
-	// Bulk-stamp synced_at for all rows that got a typed CLOB response this tick.
-	// One UPDATE vs N — correct and efficient.
-	await deps.ledger.markSynced(syncedIds);
 
 	deps.metrics.incr(ORDER_RECONCILER_METRICS.ticksTotal, {});
 }

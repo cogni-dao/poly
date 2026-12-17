@@ -11,7 +11,10 @@ import {
 	isPendingResting,
 	parseFillAccountingPending,
 } from "./fill-accounting-pending";
-import { finalCancellationObservation } from "./ledger-lifecycle";
+import {
+	finalCancellationObservation,
+	receiptFillSource,
+} from "./ledger-lifecycle";
 import { extractVenueFillRole } from "./order-ledger";
 import type {
 	FillAccountingPending,
@@ -438,15 +441,7 @@ export async function preparePendingOrderReceipt(deps: {
 	// Positive execution is independent of resting/completion evidence. A
 	// nonterminal write keeps an existing canceled slot and unresolved floor.
 	if (creditPositive) {
-		const source = receipt.attributes?.realizedFillSource;
-		const realizedSource =
-			row.mode === "live"
-				? source === "clob_associated_trades"
-					? source
-					: undefined
-				: source === "paper_order_receipt" || source === undefined
-					? ("paper_order_receipt" as const)
-					: undefined;
+		const realizedSource = receiptFillSource(row.mode, receipt);
 		const price = receipt.fill_price;
 		const cost = receipt.filled_size_usdc;
 		const priorCost = Number(row.attributes?.filled_size_usdc ?? 0);

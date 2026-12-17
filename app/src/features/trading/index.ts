@@ -74,6 +74,7 @@ export {
 	readLedgerNumber,
 	readLedgerPositionLifecycle,
 	readLedgerString,
+	receiptFillSource,
 	shouldCountLedgerMarketIntent,
 	shouldCountLedgerTrade,
 	TERMINAL_LEDGER_POSITION_LIFECYCLES,

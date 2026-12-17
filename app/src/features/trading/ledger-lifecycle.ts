@@ -253,6 +253,22 @@ export function ledgerFinalCancellationUsdc(
 	return null;
 }
 
+/** Paper sidecar receipts may omit provenance. Live positive fills must be attributed. */
+export function receiptFillSource(
+	mode: LedgerRow["mode"],
+	receipt: OrderReceipt,
+) {
+	const source = receipt.attributes?.realizedFillSource;
+	if (
+		mode === "paper" &&
+		(source === undefined || source === "paper_order_receipt")
+	)
+		return "paper_order_receipt" as const;
+	return mode === "live" && source === "clob_associated_trades"
+		? source
+		: undefined;
+}
+
 /** A local cancellation acknowledgement is insufficient: use the exact
  * authenticated order's final cumulative observation, with explicit evidence. */
 export function finalCancellationObservation(
@@ -283,18 +299,13 @@ export function finalCancellationObservation(
 		price > 0 &&
 		cost > 0 &&
 		Math.abs(shares * price - cost) <= Math.max(0.000001, cost * 0.000001);
+	const source = receiptFillSource(row.mode, receipt);
 	const evidence =
-		row.mode === "paper" &&
-		(receipt.attributes?.realizedFillSource === undefined ||
-			receipt.attributes?.realizedFillSource === "paper_order_receipt") &&
-		(cost === 0 || coherentFill)
-			? ("paper_order_receipt" as const)
-			: cost === 0 && explicitZero
+		coherentFill || (cost === 0 && source === "paper_order_receipt")
+			? source
+			: cost === 0 && row.mode === "live" && explicitZero
 				? ("explicit_zero_size_matched" as const)
-				: coherentFill &&
-						receipt.attributes?.realizedFillSource === "clob_associated_trades"
-					? ("clob_associated_trades" as const)
-					: undefined;
+				: undefined;
 	if (!evidence) return undefined;
 	return {
 		source: "venue_get_order",

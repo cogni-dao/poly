@@ -23,6 +23,7 @@ import {
 	PendingCancelLivenessConflictError,
 	parseFillAccountingPending,
 	preparePendingOrderReceipt,
+	receiptFillSource,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 
@@ -875,14 +876,7 @@ export async function recoverMakerOrders(deps: {
 							order_id: row.order_id,
 							venue_status: receipt.status,
 						});
-						const fillSource = receipt.attributes?.realizedFillSource;
-						const realizedFillSource =
-							fillSource === "clob_associated_trades" ||
-							fillSource === "paper_order_receipt"
-								? fillSource
-								: row.mode === "paper" && fillSource === undefined
-									? ("paper_order_receipt" as const)
-									: undefined;
+						const realizedFillSource = receiptFillSource(row.mode, receipt);
 						const venueFillRole =
 							realizedFillSource === "clob_associated_trades"
 								? extractVenueFillRole(receipt.attributes)
@@ -937,7 +931,7 @@ export async function recoverMakerOrders(deps: {
 							status: receipt.status,
 							...(marker &&
 							receipt.total_shares !== undefined &&
-							realizedFillSource === "clob_associated_trades"
+							realizedFillSource !== undefined
 								? {
 										fill_accounting_resolution: {
 											matchedShares: receipt.total_shares,
