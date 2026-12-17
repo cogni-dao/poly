@@ -117,6 +117,7 @@ const predictionSchema = z
 		test: z.string().min(1).max(500),
 		dueAt: z.string().datetime(),
 		status: z.enum(["pending", "supported", "refuted", "unresolved"]),
+		patternId: z.string().max(100).optional(),
 		baseline: z
 			.object({
 				observationId: z.string(),
@@ -165,6 +166,17 @@ const stateSchema = z
 const hash = (value: unknown) =>
 	createHash("sha256").update(JSON.stringify(value)).digest("hex");
 type Row = z.infer<typeof rowSchema>;
+const rankingSchema = z
+	.object({
+		primaryPatternId: z.string().min(1).max(100),
+		effort: z.enum(["low", "medium", "high", "unknown"]),
+		blockers: z.enum(["none", "present", "unknown"]),
+		recoverableUsdc: decimal
+			.refine((v) => decimalParts(v).units >= 0n)
+			.nullable(),
+		confidence: z.enum(["low", "medium", "high"]),
+	})
+	.strict();
 function assessFinding(value: unknown, rows: Row[], plannerDigest: string) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
 	const entry = value as Record<string, unknown>;
@@ -182,11 +194,14 @@ function assessFinding(value: unknown, rows: Row[], plannerDigest: string) {
 			: {};
 	const ids = Array.isArray(entry.evidenceIds) ? entry.evidenceIds : [];
 	const oldPatterns = Array.isArray(entry.patterns) ? entry.patterns : [];
+	const ranking = rankingSchema.safeParse(entry.ranking);
 	const qualifying = oldPatterns.filter(
 		(p) =>
 			p &&
 			typeof p === "object" &&
 			ids.includes(p.id) &&
+			ranking.success &&
+			p.id === ranking.data.primaryPatternId &&
 			typeof p.netUsdc === "string" &&
 			decimalPattern.test(p.netUsdc) &&
 			decimalParts(p.netUsdc).units < 0n &&
@@ -256,6 +271,7 @@ const reportSchema = z
 		blockers: z.string().min(1).max(500),
 		falsifier: z.string().min(1).max(500),
 		nextMeasurement: z.string().min(1).max(500),
+		ranking: rankingSchema.optional(),
 		prediction: predictionSchema.optional(),
 		predictionChecks: z
 			.array(
@@ -712,6 +728,34 @@ export function finishMakerReview(
 	)
 		throw new Error("ungrounded review evidence");
 	if (report.verdict === "proposal") {
+		const primary = review.packet.patterns.find(
+			(p) =>
+				p.id === report.ranking?.primaryPatternId &&
+				report.evidenceIds.includes(p.id),
+		);
+		if (
+			!report.ranking ||
+			!primary ||
+			decimalParts(primary.netUsdc).units >= 0n ||
+			primary.count <= 1 ||
+			primary.counterexamples <= 0
+		)
+			throw new Error(
+				"proposal requires an eligible cited primary pattern and ranking",
+			);
+		if (
+			report.ranking.recoverableUsdc !== null &&
+			compareExact(decimalParts(report.ranking.recoverableUsdc), {
+				...decimalParts(primary.netUsdc),
+				units: -decimalParts(primary.netUsdc).units,
+			}) > 0
+		)
+			throw new Error("recovery exceeds observed loss");
+		if (
+			report.prediction?.patternId &&
+			report.prediction.patternId !== primary.id
+		)
+			throw new Error("proposal prediction must use primary pattern");
 		if (
 			/\b(caused|proves|proven|guarantees|certainly caused)\b/i.test(
 				report.claim,
@@ -871,12 +915,14 @@ export function finishMakerReview(
 			{
 				...report,
 				support: Object.fromEntries(
-					report.evidenceIds
+					[report.ranking?.primaryPatternId]
+						.filter((id): id is string => !!id)
 						.filter((id) => review.state.patternMembers?.[id])
 						.map((id) => [id, review.state.patternMembers?.[id]]),
 				),
 				supportCoverage: Object.fromEntries(
-					report.evidenceIds
+					[report.ranking?.primaryPatternId]
+						.filter((id): id is string => !!id)
 						.filter((id) => review.patternCoverage[id])
 						.map((id) => [id, review.patternCoverage[id]]),
 				),
@@ -910,13 +956,15 @@ export function finishMakerReview(
 				!Array.isArray(value.evidenceIds)
 			)
 				return null;
-			const evidenceIds = value.evidenceIds;
+			const ranking =
+				"ranking" in value ? rankingSchema.safeParse(value.ranking) : null;
+			if (!ranking?.success) return null;
 			const pattern = value.valuations.find(
 				(p: unknown) =>
 					typeof p === "object" &&
 					p !== null &&
 					"id" in p &&
-					evidenceIds.includes(p.id),
+					p.id === ranking.data.primaryPatternId,
 			);
 			if (
 				!pattern ||
@@ -924,41 +972,34 @@ export function finishMakerReview(
 				!decimalPattern.test(pattern.netUsdc)
 			)
 				return null;
-			const text = (key: string) =>
-				key in value && typeof value[key as keyof typeof value] === "string"
-					? String(value[key as keyof typeof value])
-							.trim()
-							.toLowerCase()
-					: "";
-			const blockers = text("blockers"),
-				effort = text("effort"),
-				recovery = text("estimatedRecovery");
-			// No invented numeric recovery: reward an explicit bounded estimate, clear low effort,
-			// and no reported blocker; recurrence and controls express evidence strength.
-			const score =
-				(blockers === "none" ? 4 : 0) +
-				(effort === "low" ? 2 : 0) +
-				(recovery && !/unknown|uncertain|unavailable/.test(recovery) ? 1 : 0) +
-				(typeof pattern.count === "number" &&
-				pattern.count >= 3 &&
-				typeof pattern.counterexamples === "number" &&
-				pattern.counterexamples > 0
-					? 2
-					: 0);
+			const { effort, blockers, confidence, recoverableUsdc } = ranking.data;
+			const strength =
+				Math.min(10, Math.max(1, pattern.count)) *
+				(pattern.counterexamples > 0 ? 2 : 1);
+			const factor =
+				strength *
+				{ low: 1, medium: 2, high: 3 }[confidence] *
+				{ low: 4, medium: 3, high: 2, unknown: 1 }[effort] *
+				{ none: 4, present: 2, unknown: 1 }[blockers];
+			const loss = decimalParts(pattern.netUsdc);
+			const cap = { ...loss, units: loss.units < 0n ? -loss.units : 0n };
+			const estimate =
+				recoverableUsdc === null
+					? { units: 0n, scale: 0 }
+					: decimalParts(recoverableUsdc);
+			const bounded = compareExact(estimate, cap) > 0 ? cap : estimate;
 			return {
-				score,
-				loss: decimalParts(
-					typeof pattern.exactNetUsdc === "string" &&
-						decimalPattern.test(pattern.exactNetUsdc)
-						? pattern.exactNetUsdc
-						: pattern.netUsdc,
-				),
+				score: { ...bounded, units: bounded.units * BigInt(factor) },
+				factor,
+				loss,
 			};
 		};
 		const x = priority(a),
 			y = priority(b);
 		return x && y
-			? y.score - x.score || compareExact(x.loss, y.loss)
+			? compareExact(y.score, x.score) ||
+					y.factor - x.factor ||
+					compareExact(x.loss, y.loss)
 			: x
 				? -1
 				: y
@@ -980,8 +1021,12 @@ export function finishMakerReview(
 		...checked.filter((p) => !due.some((d) => d.test === p.test)),
 		...checked.filter((p) => due.some((d) => d.test === p.test)),
 	];
-	const citedPattern = review.packet.patterns.find((p) =>
-		report.evidenceIds.includes(p.id),
+	const predictionPattern =
+		report.verdict === "proposal"
+			? report.ranking?.primaryPatternId
+			: report.prediction?.patternId;
+	const citedPattern = review.packet.patterns.find(
+		(p) => p.id === predictionPattern && report.evidenceIds.includes(p.id),
 	);
 	const newPrediction =
 		report.prediction && citedPattern

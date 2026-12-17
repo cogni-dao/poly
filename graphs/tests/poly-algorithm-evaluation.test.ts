@@ -371,6 +371,13 @@ describe("poly-algorithm-evaluation graph boundary", () => {
 });
 
 describe("maker review v2", () => {
+	const rank = (primaryPatternId: string | undefined) => ({
+		primaryPatternId,
+		effort: "low",
+		blockers: "none",
+		recoverableUsdc: null,
+		confidence: "medium",
+	});
 	const row = {
 		conditionId: "synthetic-a",
 		resolvedAt: "2025-12-30T00:00:00.000000Z",
@@ -546,6 +553,7 @@ describe("maker review v2", () => {
 		const report = {
 			schemaVersion: 2,
 			verdict: "proposal",
+			ranking: rank(review.packet.patterns[0]?.id),
 			evidenceIds: [
 				review.packet.patterns[0]?.id,
 				"quant-mm-research-canon",
@@ -599,6 +607,7 @@ describe("maker review v2", () => {
 			nextMeasurement: "unknown",
 			prediction: {
 				test: "synthetic test",
+				patternId: first.packet.patterns[0]?.id,
 				dueAt: "2026-01-02T00:00:00.000Z",
 				status: "pending",
 			},
@@ -667,6 +676,7 @@ describe("maker review v2", () => {
 		const report = {
 			schemaVersion: 2,
 			verdict: "proposal",
+			ranking: rank(review.packet.patterns[0]?.id),
 			evidenceIds: [
 				review.packet.patterns[0]?.id,
 				"quant-mm-research-canon",
@@ -720,6 +730,7 @@ describe("maker review v2", () => {
 		const report = {
 			schemaVersion: 2,
 			verdict: "proposal",
+			ranking: rank(id),
 			causeClass: "original",
 			evidenceIds: [
 				id,
@@ -923,6 +934,7 @@ describe("maker review v2", () => {
 		const report = {
 			schemaVersion: 2,
 			verdict: "proposal",
+			ranking: rank(pattern.id),
 			causeClass: "same-cause",
 			evidenceIds: [
 				pattern.id,
@@ -998,6 +1010,7 @@ describe("maker review v2", () => {
 		const report = {
 			schemaVersion: 2,
 			verdict: "proposal",
+			ranking: rank(id),
 			causeClass: "original",
 			evidenceIds: [
 				id,
@@ -1261,6 +1274,7 @@ describe("maker review v2", () => {
 		const report = {
 			schemaVersion: 2,
 			verdict: "proposal",
+			ranking: rank(pattern.id),
 			evidenceIds: [
 				pattern.id,
 				"quant-mm-research-canon",
@@ -1299,6 +1313,7 @@ describe("maker review v2", () => {
 		const report = {
 			schemaVersion: 2,
 			verdict: "proposal",
+			ranking: rank(review.packet.patterns[0]?.id),
 			evidenceIds: [
 				review.packet.patterns[0]?.id,
 				"quant-mm-research-canon",
@@ -1320,6 +1335,109 @@ describe("maker review v2", () => {
 		expect(() => finishMakerReview(review, JSON.stringify(report))).toThrow(
 			/governing evidence/,
 		);
+	});
+	it("ranks structured recovery and freezes the explicit prediction subject", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const review = prepareMakerReview({
+			...input,
+			rows: [
+				row,
+				input.rows[1],
+				{ ...row, conditionId: "c", config: "other", netUsdc: "-10" },
+				{ ...row, conditionId: "d", config: "other", netUsdc: "1" },
+			],
+		});
+		if (review.kind !== "review") throw Error("expected review");
+		const [alternative, primary] = review.packet.patterns;
+		if (!alternative || !primary) throw Error("expected patterns");
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			causeClass: "one",
+			evidenceIds: [
+				alternative.id,
+				primary.id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+				"matching-work",
+			],
+			ranking: { ...rank(primary.id), recoverableUsdc: "1" },
+			claim: "possible",
+			alternative: "noise",
+			estimatedRecovery: "uncertain",
+			effort: "low effort",
+			blockers: "no blockers",
+			falsifier: "no loss",
+			nextMeasurement: "next",
+			prediction: {
+				test: "test primary",
+				status: "pending",
+				dueAt: "2026-01-02T00:00:00.000Z",
+			},
+		};
+		const first = finishMakerReview(review, JSON.stringify(report));
+		expect(first.state.predictions[0]?.baseline?.patternId).toBe(primary.id);
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({
+					...report,
+					ranking: { ...report.ranking, recoverableUsdc: "999" },
+				}),
+			),
+		).toThrow(/exceeds observed loss/);
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({ ...report, ranking: undefined }),
+			),
+		).toThrow(/primary pattern/);
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({
+					...report,
+					verdict: "gap",
+					prediction: { ...report.prediction },
+					ranking: undefined,
+				}),
+			),
+		).toThrow(/baseline pattern/);
+		const next = { ...review, state: first.state };
+		const second = finishMakerReview(
+			next,
+			JSON.stringify({
+				...report,
+				causeClass: "two",
+				prediction: undefined,
+				ranking: { ...report.ranking, recoverableUsdc: "3" },
+				effort: "large prose",
+				blockers: "blocked prose",
+			}),
+		);
+		expect(
+			second.state.pending.map((p) => (p as { causeClass: string }).causeClass),
+		).toEqual(["two", "one"]);
+		const rephrased = finishMakerReview(
+			next,
+			JSON.stringify({
+				...report,
+				causeClass: "two",
+				prediction: undefined,
+				ranking: { ...report.ranking, recoverableUsdc: "3" },
+				effort: "low",
+				blockers: "none",
+			}),
+		);
+		expect(
+			rephrased.state.pending.map(
+				(p) => (p as { causeClass: string }).causeClass,
+			),
+		).toEqual(["two", "one"]);
 	});
 });
 
