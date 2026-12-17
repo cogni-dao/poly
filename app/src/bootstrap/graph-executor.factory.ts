@@ -68,6 +68,7 @@ import {
   scheduleManageContract,
 } from "@cogni-dao/ai-tools";
 import { trace } from "@opentelemetry/api";
+import { makerTraceLogger } from "@/shared/observability/maker-inference";
 import {
   type CompletionStreamFn,
   createLangGraphDevClient,
@@ -228,7 +229,7 @@ export function createScopedGraphExecutor(params: {
       // Per LANGFUSE_NODE_ATTRIBUTION: stamp this node's identity on every trace.
       nodeId: container.nodeId,
     },
-    container.log,
+    makerTraceLogger(container.log),
     params.billing.billingAccountId,
   );
 

@@ -42,6 +42,7 @@ import { getCachedModels } from "@/shared/ai/model-catalog.server";
 import { serverEnv } from "@/shared/env";
 import { assertRuntimeSecrets } from "@/shared/env/invariants";
 import { makeLogger } from "@/shared/observability";
+import { captureMakerInference } from "@/shared/observability/maker-inference";
 
 const logger = makeLogger({ component: "LiteLlmAdapter" });
 
@@ -242,7 +243,7 @@ export class LiteLlmAdapter implements LlmService {
           throw new LlmError("LiteLLM stream aborted", "aborted");
         }
         if (error.name === "TimeoutError") {
-          logger.warn(
+          if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: "timeout" })) logger.warn(
             { requestId, traceId, model, rootCauseKind: "timeout" },
             "adapter.litellm.stream_network_error"
           );
@@ -252,7 +253,7 @@ export class LiteLlmAdapter implements LlmService {
             408
           );
         }
-        logger.warn(
+        if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: "network" })) logger.warn(
           {
             requestId,
             traceId,
@@ -289,7 +290,9 @@ export class LiteLlmAdapter implements LlmService {
         model,
         provider: extractProviderFromModel(model),
       };
-      if (isOperatorFault) {
+      if (captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: kind, statusCode: response.status })) {
+        // The maker terminal carries the provider failure.
+      } else if (isOperatorFault) {
         logger.error(httpErrorLog, "adapter.litellm.stream_http_error");
       } else {
         logger.warn(httpErrorLog, "adapter.litellm.stream_http_error");
@@ -405,7 +408,7 @@ export class LiteLlmAdapter implements LlmService {
                   const errorKind = statusCode
                     ? classifyLlmErrorFromStatus(statusCode)
                     : "unknown";
-                  logger.warn(
+                  if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: errorKind, statusCode })) logger.warn(
                     {
                       statusCode,
                       kind: errorKind,
@@ -499,7 +502,7 @@ export class LiteLlmAdapter implements LlmService {
                 }
               } catch {
                 // Provider data can include private content, including in parser errors.
-                logger.warn({ dataLength: data.length }, "Malformed SSE data");
+                if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: "malformed_sse" })) logger.warn({ dataLength: data.length }, "Malformed SSE data");
                 // Do not yield error - continue processing remaining events
               }
             }
@@ -595,7 +598,7 @@ export class LiteLlmAdapter implements LlmService {
             };
 
             // Sanitized adapter log (no content, bounded fields only)
-            logger.info(
+            if (!captureMakerInference({ stage: "provider", outcome: "success", model: resolvedModel })) logger.info(
               {
                 model: resolvedModel,
                 provider: resolvedProvider,

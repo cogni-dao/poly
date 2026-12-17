@@ -408,6 +408,96 @@ describe("maker review v2", () => {
 		plannerDigest: "digest",
 		observationId: "synthetic-observation",
 	};
+	it("appends the tested output contract and preserves the evidence packet", async () => {
+		const { createHash } = await import("node:crypto");
+		const { prepareMakerReview, buildMakerReviewMessage } = await import(
+			"../src"
+		);
+		const {
+			MAKER_REVIEW_MESSAGE_INSTRUCTION,
+			MAKER_REVIEW_OUTPUT_INSTRUCTION,
+		} = await import("../src/graphs/poly-algorithm-evaluation/prompts");
+		const review = prepareMakerReview(input);
+		if (review.kind !== "review") throw Error("expected review");
+		const sources = Object.fromEntries(
+			[
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+				"matching-work",
+			].map((id) => [id, "synthetic source"]),
+		);
+		const message = buildMakerReviewMessage(review, sources);
+		const prefix = `${MAKER_REVIEW_MESSAGE_INSTRUCTION}\n`;
+		const suffix = MAKER_REVIEW_OUTPUT_INSTRUCTION;
+		expect(message).toBe(
+			prefix + JSON.stringify({ packet: review.packet, sources }) + suffix,
+		);
+		expect(
+			createHash("sha256")
+				.update(MAKER_REVIEW_OUTPUT_INSTRUCTION)
+				.digest("hex"),
+		).toBe("76b5d82ccbeb8889cb4d70af88832fcd3d957017491d1aca5f38d58437bb45a6");
+	});
+	it("accepts a measured proposal and fails closed on lost units or invalid replies", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const review = prepareMakerReview(input);
+		if (review.kind !== "review") throw Error("expected review");
+		const id = review.packet.patterns[0]?.id;
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			causeClass: "inventory-loss",
+			claim:
+				"Two markets net -4 USDC; one won. Inventory may explain the loss.",
+			alternative: "Variance may explain the outcome.",
+			estimatedRecovery: "Unknown.",
+			effort: "Offline comparison.",
+			blockers: "Small sample.",
+			falsifier: "No difference in a larger sample.",
+			nextMeasurement:
+				"Compare net USDC per fill offline across a larger sample.",
+			predictionChecks: [],
+			evidenceIds: [
+				id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+				"matching-work",
+			],
+			ranking: {
+				...rank(id),
+				effort: "medium",
+				blockers: "present",
+				confidence: "low",
+			},
+		};
+		const saved = finishMakerReview(review, JSON.stringify(report));
+		expect(saved.verdict).toBe("proposal");
+		expect(saved.state.pending).toHaveLength(1);
+		expect(prepareMakerReview({ ...input, previous: saved.state }).kind).toBe(
+			"skip",
+		);
+		expect(
+			prepareMakerReview({ ...input, previous: saved.state, rows: [row] }),
+		).toMatchObject({
+			kind: "gap",
+			reason: "settlement disappeared before expiry",
+		});
+		for (const reply of [
+			"not JSON",
+			JSON.stringify({ ...report, claim: {} }),
+			JSON.stringify({ ...report, evidenceIds: ["invented"] }),
+		]) {
+			expect(() => finishMakerReview(review, reply)).toThrow();
+		}
+	});
 	it("detects corrections but skips unchanged input and expiry", async () => {
 		const { prepareMakerReview, finishMakerReview } = await import("../src");
 		const review = prepareMakerReview(input);

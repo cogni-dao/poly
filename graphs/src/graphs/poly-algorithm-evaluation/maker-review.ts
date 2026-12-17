@@ -3,7 +3,10 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { MAKER_REVIEW_MESSAGE_INSTRUCTION } from "./prompts";
+import {
+	MAKER_REVIEW_MESSAGE_INSTRUCTION,
+	MAKER_REVIEW_OUTPUT_INSTRUCTION,
+} from "./prompts";
 
 // Keep PostgreSQL numeric values exact until the final micro-USDC rounding.
 const decimalPattern = /^-?\d+(?:\.\d+)?$/;
@@ -698,7 +701,12 @@ export function buildMakerReviewMessage(
 		Object.values(sources).some((s) => s.length > 12000)
 	)
 		throw new Error("missing or oversized review source");
-	return `${MAKER_REVIEW_MESSAGE_INSTRUCTION}\n${JSON.stringify({ packet: review.packet, sources })}`;
+	return [
+		MAKER_REVIEW_MESSAGE_INSTRUCTION,
+		"\n",
+		JSON.stringify({ packet: review.packet, sources }),
+		MAKER_REVIEW_OUTPUT_INSTRUCTION,
+	].join("");
 }
 export function finishMakerReview(
 	review: MakerReview,

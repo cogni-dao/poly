@@ -39,6 +39,7 @@ import {
 } from "@/ports";
 import type { RequestContext } from "@/shared/observability";
 import { makeLogger } from "@/shared/observability";
+import { captureMakerInference } from "@/shared/observability/maker-inference";
 
 /**
  * Dependencies for InProcCompletionUnitAdapter.
@@ -277,7 +278,9 @@ export class InProcCompletionUnitAdapter {
           break;
         }
         case "error":
-          this.log.warn({ runId, error: event }, "Stream error event");
+          if (!captureMakerInference({ stage: "stream", outcome: "error", errorCode: "stream_error" })) {
+            this.log.warn({ runId, error: event }, "Stream error event");
+          }
           break;
         case "done":
           sawDone = true;

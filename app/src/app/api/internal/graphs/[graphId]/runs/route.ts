@@ -46,6 +46,7 @@ import {
   createScopedGraphExecutor,
 } from "@/bootstrap/graph-executor.factory";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { withMakerInferenceEvidence, type MakerInferenceSummary } from "@/shared/observability/maker-inference";
 import { executeStream } from "@/features/ai/public.server";
 import { commitUsageFact } from "@/features/ai/services/billing";
 import { preflightCreditCheck } from "@/features/ai/services/preflight-credit-check";
@@ -232,7 +233,11 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     } = parseResult.data;
     let runId = providedRunId ?? randomUUID();
     const makerReview = isMakerReview(graphId, input, executionGrantId);
-    return execute(transportKey).catch((error: unknown) => {
+    const inference: MakerInferenceSummary = { calls: [], omitted: 0 };
+    const execution = makerReview
+      ? withMakerInferenceEvidence(inference, () => execute(transportKey))
+      : execute(transportKey);
+    return execution.catch((error: unknown) => {
       // The route wrapper logs thrown errors, including nested causes and SQL parameters.
       if (makerReview) throw new Error("maker_review_internal_failure");
       throw error;
@@ -726,12 +731,13 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     // This opt-in is accepted only with a validated schedule grant. Its evidence is
     // constructed here, never from caller messages or state keys.
     let maker: Awaited<ReturnType<typeof beginMakerReview>> | undefined;
+    let makerTerminalPublished = false;
     const logMakerDecision = (decision: ReturnType<typeof makerReceiptDecision> | { verdict: "error"; reason: string }, source: "replay" | "preflight" | "fresh", errorCode?: string) => {
       lifecycle?.setTerminal(({ status: httpStatus, durationMs }) => logEvent(log, EVENT_NAMES.POLY_MAKER_REVIEW_DECISION, {
         reqId: ctx.reqId, routeId: "graphs.run.internal", runId, httpStatus,
         durationMs,
         status: errorCode || httpStatus >= 500 ? "error" : "success", outcome: errorCode || httpStatus >= 500 ? "error" : "success",
-        verdict: decision.verdict, reason: decision.reason, source,
+        verdict: decision.verdict, reason: decision.reason, source, inference,
         ...(errorCode ? { errorCode } : {}),
       }));
     };
@@ -763,6 +769,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
             await container.runStream.publish(runId, { type: "assistant_final", content: receipt });
             if (!success) return; // The failure path publishes its own error terminal.
             await container.runStream.publish(runId, { type: "done" });
+            makerTerminalPublished = true;
             try { await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS); }
             catch { log.warn({ runId }, "Redis expiry after terminal publication failed"); }
           },
@@ -771,8 +778,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       };
       const completeMakerReceipt = async (receipt: string, source: "replay" | "preflight", ack?: () => Promise<void>) => {
         await publishMakerReceipt(receipt, true);
-        if (ack) await ack();
         await container.executionRequestPort.finalizeRequest(idempotencyKey, { ok: true, errorCode: null });
+        if (ack) await ack();
         await container.graphRunRepository.markRunCompleted(SYSTEM_ACTOR, runId, "success");
         logMakerDecision(makerReceiptDecision(receipt), source);
         return NextResponse.json({ ok: true, runId, traceId }, { status: 200 });
@@ -781,19 +788,20 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         maker = await beginMakerReview({ accountId: billingAccountId, userId: actorUserId, runId }, ctx);
         if (maker.kind === "replay") {
           const replay = maker;
-          return await completeMakerReceipt(replay.receipt, "replay", async () => {
-            await replay.ack();
-            await replay.release();
-            maker = undefined;
-          });
+          return await completeMakerReceipt(replay.receipt, "replay", replay.ack);
         }
         if (maker.kind !== "review") {
-          await maker.release();
-          const receipt = JSON.stringify({ schemaVersion: 2, verdict: maker.kind === "skip" ? "no_change" : "gap", reason: maker.reason, observationId: maker.observationId, sandbox: "unavailable", triage: "unavailable" });
+          const preflight = maker;
+          await preflight.release();
+          maker = undefined;
+          const receipt = JSON.stringify({ schemaVersion: 2, verdict: preflight.kind === "skip" ? "no_change" : "gap", reason: preflight.reason, observationId: preflight.observationId, sandbox: "unavailable", triage: "unavailable" });
           return await completeMakerReceipt(receipt, "preflight");
         }
       } catch (error) {
-        if (maker?.kind === "replay") { try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); } }
+        if (makerTerminalPublished) {
+          logMakerDecision({ verdict: "error", reason: "finalization_failed" }, maker?.kind === "replay" ? "replay" : "preflight", "internal");
+          throw error;
+        }
         const failure = makerReviewFailure(error);
         if (!maker) {
           try { await publishMakerReceipt(failure.receipt, false); }
@@ -818,6 +826,10 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         );
       } finally {
         clearInterval(preflightHeartbeat);
+        if (maker && maker.kind !== "review") {
+          try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); }
+          maker = undefined;
+        }
       }
     }
 
@@ -1060,6 +1072,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
             publishTerminal: async () => {
               if (makerReceipt) await runStream.publish(runId, { type: "assistant_final", content: makerReceipt });
               await runStream.publish(runId, enriched);
+              if (makerReview) makerTerminalPublished = true;
               try {
                 await runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
               } catch (expireErr) {
@@ -1083,9 +1096,6 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           if (maker?.kind === "review" && acknowledgeMaker) {
             if (!executionGrantId) throw new Error("maker_review_grant_missing");
             await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
-            await acknowledgeMaker();
-            await maker.release();
-            maker = undefined;
           }
         } catch (terminalError) {
           if (terminalError instanceof TerminalPublicationError) {
@@ -1123,13 +1133,18 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           );
         }
       }
+      if (makerTerminalPublished) {
+        logMakerDecision({ verdict: "error", reason: "graph_execution_failed" }, "fresh", "internal");
+        clearInterval(heartbeat);
+        throw error;
+      }
       const errorCode = isInsufficientCreditsPortError(error)
         ? "insufficient_credits"
         : "internal";
 
       if (makerReview) logMakerDecision({ verdict: "error", reason: "graph_execution_failed" }, "fresh", errorCode);
-      log.warn(
-        { runId, graphId, errorCode, ...(makerReview ? {} : { err: error }) },
+      if (!makerReview) log.warn(
+        { runId, graphId, errorCode, err: error },
         "Graph execution failed before durable terminal publication",
       );
 
@@ -1194,6 +1209,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         ok: final.ok,
         errorCode: final.error ?? null,
       });
+      if (maker?.kind === "review" && acknowledgeMaker) await acknowledgeMaker();
       await container.graphRunRepository.markRunCompleted(
         SYSTEM_ACTOR,
         runId,
@@ -1206,6 +1222,10 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       throw error;
     } finally {
       clearInterval(heartbeat);
+      if (maker?.kind === "review") {
+        try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); }
+        maker = undefined;
+      }
     }
 
     // --- 11. Return result ---
