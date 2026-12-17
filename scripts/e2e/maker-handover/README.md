@@ -54,3 +54,7 @@ to distinguish that interval from time without an elected leader.
 - `warm-risk` advances the lane clock by one minute while a second market
   waits for its tokens. A loss breach must withdraw both existing orders
   before that read resumes, then prevent the second job from starting.
+- `failed-gamma` keeps a cached live game while the newest Gamma read
+  fails. The lane must reject the warm session and request orphan cleanup.
+  The `unknown` case also checks that a 257-row lookup refuses admission
+  without losing any of the unresolved exposure.

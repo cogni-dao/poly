@@ -242,6 +242,7 @@ async function main() {
 		return;
 	}
 	const delayed = scenario.startsWith("delayed-");
+	const gammaFailure = scenario === "failed-gamma" && stage === "B";
 	const warmRisk = scenario === "warm-risk";
 	let offset = 0,
 		rejected = 0;
@@ -551,7 +552,9 @@ async function main() {
 					},
 				}),
 				gameObservation: () =>
-					confirmed ? { observedAtMs: Date.now(), market } : null,
+					confirmed
+						? { observedAtMs: Date.now(), market: gammaFailure ? null : market }
+						: null,
 				subscribeGame: (fn) => {
 					if (slotTest && conditionId === identity.conditionId) kickoff = fn;
 					return () => {};
@@ -666,7 +669,7 @@ async function main() {
 				plannerDigest: identity.plannerDigest,
 				initialDesiredEnabled: true,
 				cancelMarketOrders: async (id, legs, current) => {
-					if (warmRisk && id === unknownId) {
+					if (gammaFailure || (warmRisk && id === unknownId)) {
 						rejected++;
 						return;
 					}
@@ -794,6 +797,17 @@ async function main() {
 	}
 	await until(() => seeded, "boot");
 	if (stage !== "A") assert(standby);
+	if (gammaFailure) {
+		await until(() => rejected || job, "warm Gamma verdict");
+		assert(!job, "a cached game cannot replace the failed latest Gamma read");
+		assert.equal(rejected, 1);
+		assert.equal(places, 0);
+		trace("gamma_denied", { rejected, places });
+		signal("B.ready");
+		await until(() => seen("A.checked"), "writer fenced");
+		await elector.stop();
+		return;
+	}
 	if (warmRisk && stage === "B") {
 		await until(
 			() => waiting && job?.state() === "resting",
@@ -967,6 +981,32 @@ async function main() {
 		assert.equal(job.state(), "resting");
 		assert.equal(unresolved.status, stage === "B" ? "error" : "canceled");
 		assert.equal(unresolved.order_id, null);
+		if (stage === "C") {
+			await sql`insert into poly_copy_trade_fills select (jsonb_populate_record(null::poly_copy_trade_fills,
+				to_jsonb(f)||jsonb_build_object('fill_id','unresolved-'||n,'client_order_id','unresolved-'||n))).*
+				from poly_copy_trade_fills f cross join generate_series(1,256) n where f.client_order_id='unknown-client'`;
+			await assert.rejects(
+				ledger.findOpenForMakerMarket({
+					billing_account_id: key.billingAccountId,
+					created_by_user_id: "22222222-2222-4222-8222-222222222222",
+					target_id: marketMakerTargetId(unknownId),
+					market_id: "prediction-market:polymarket:" + unknownId,
+					token_id: "1001",
+				}),
+				/open_order_lookup_overflow/,
+			);
+			const groups = await ledger.readMakerAlgorithmExposureSince({
+				billing_account_id: key.billingAccountId,
+				created_by_user_id: "22222222-2222-4222-8222-222222222222",
+				algorithm_id: key.algorithmId,
+				since: new Date(0),
+			});
+			assert.equal(
+				groups.find((g) => g.market_id.endsWith(unknownId)).unidentified_usdc,
+				257 * 2.25,
+			);
+			trace("unknown_overflow", { count: 257, reserved: 257 * 2.25 });
+		}
 	}
 	if (slotTest) {
 		trace("observation_slots", { feeds, tokenReads });
