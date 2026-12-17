@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import {
 	countFrame,
+	createEndTracker,
 	createGapTracker,
 	footerRecord,
 	gameEnded,
@@ -15,6 +16,7 @@ import {
 	metadataRecord,
 	newCounts,
 	parseArgs,
+	readFailedRecord,
 	selectMarkets,
 	stopReason,
 	wsRecord,
@@ -68,13 +70,29 @@ assert.deepEqual(Object.keys(gameRecord(1, [])), [
 	"source",
 	"body",
 ]);
-assert.deepEqual(Object.keys(metadataRecord(1, "0xc1", {})), [
+assert.deepEqual(Object.keys(metadataRecord(1, "src", "0xc1", {})), [
 	"kind",
 	"recvMs",
 	"source",
 	"key",
 	"body",
 ]);
+assert.deepEqual(readFailedRecord(1, "s", "k", "http_500"), {
+	kind: "read_failed",
+	recvMs: 1,
+	source: "s",
+	key: "k",
+	reason: "http_500",
+});
+const tracker = createEndTracker(["a", "b"]);
+for (let i = 0; i < 3; i += 1) tracker.observe("a", []);
+assert.equal(tracker.isEnded(), false);
+for (let i = 0; i < 3; i += 1) tracker.observe("b", []);
+assert.equal(tracker.isEnded(), true);
+tracker.observe("b", [{ events: [{ ended: false }] }]);
+assert.equal(tracker.isEnded(), false);
+tracker.observe("a", [{ events: [{ ended: true }] }]);
+assert.equal(tracker.isEnded(), true);
 assert.deepEqual(gapRecord(1, 2, "r"), {
 	kind: "gap",
 	fromMs: 1,
@@ -127,7 +145,7 @@ const base = {
 assert.equal(stopReason(base), null);
 assert.equal(stopReason({ ...base, ended: true }), "game_ended");
 assert.equal(stopReason({ ...base, nowMs: 5000 }), "max_duration");
-assert.equal(stopReason({ ...base, bytes: 100 }), "max_duration");
+assert.equal(stopReason({ ...base, bytes: 100 }), "max_size");
 assert.equal(gameEnded([{ events: [{ ended: true }] }]), true);
 assert.equal(gameEnded([{ events: [{ ended: false }] }]), false);
 assert.equal(gameEnded([]), false);

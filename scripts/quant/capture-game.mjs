@@ -32,7 +32,13 @@ const METADATA_POLL_MS = 30_000;
 const HARD_MAX_HOURS = 5;
 const RECONNECT_MS = 1_000;
 const GAME_SOURCE = "gamma:/markets?condition_ids";
-const METADATA_SOURCE = "clob:/markets/{conditionId}";
+const METADATA_SOURCES = {
+	market: "clob:/markets/{conditionId}",
+	clobMarket: "clob:/clob-markets/{conditionId}",
+};
+const PING_MS = 2_500;
+const PONG_TIMEOUT_MS = 5_000;
+const ENDED_EMPTY_CONFIRMATIONS = 3;
 const WS_TYPES = [
 	"book",
 	"price_change",
@@ -74,12 +80,19 @@ export const gameRecord = (recvMs, body) => ({
 	source: GAME_SOURCE,
 	body,
 });
-export const metadataRecord = (recvMs, key, body) => ({
+export const metadataRecord = (recvMs, source, key, body) => ({
 	kind: "metadata",
 	recvMs,
-	source: METADATA_SOURCE,
+	source,
 	key,
 	body,
+});
+export const readFailedRecord = (recvMs, source, key, reason) => ({
+	kind: "read_failed",
+	recvMs,
+	source,
+	key,
+	reason,
 });
 export const gapRecord = (fromMs, toMs, reason) => ({
 	kind: "gap",
@@ -133,6 +146,33 @@ export function createGapTracker() {
 	};
 }
 
+/**
+ * Gamma hides closed markets from `/markets?condition_ids=`, so a finished game
+ * can also read as an empty list. That counts as ended only after
+ * ENDED_EMPTY_CONFIRMATIONS consecutive empty reads of every captured market.
+ */
+export function createEndTracker(conditionIds) {
+	const empty = new Map(conditionIds.map((id) => [id, 0]));
+	let ended = false;
+	return {
+		observe(conditionId, body) {
+			if (gameEnded(body)) ended = true;
+			empty.set(
+				conditionId,
+				Array.isArray(body) && body.length === 0
+					? (empty.get(conditionId) ?? 0) + 1
+					: 0,
+			);
+		},
+		isEnded() {
+			return (
+				ended ||
+				[...empty.values()].every((n) => n >= ENDED_EMPTY_CONFIRMATIONS)
+			);
+		},
+	};
+}
+
 /** True when a Gamma `/markets` body says the game is over. */
 export function gameEnded(body) {
 	const rows = Array.isArray(body) ? body : [];
@@ -151,7 +191,7 @@ export function stopReason({
 }) {
 	if (ended) return "game_ended";
 	if (nowMs - startedAtMs >= maxMs) return "max_duration";
-	if (bytes >= maxBytes) return "max_duration";
+	if (bytes >= maxBytes) return "max_size";
 	return null;
 }
 
@@ -280,6 +320,8 @@ async function main() {
 	let done = false;
 	let ws = null;
 	let heartbeat = null;
+	let lastInboundMs = 0;
+	const endTracker = createEndTracker(markets.map((m) => m.conditionId));
 
 	const write = (record) => {
 		const text = line(record);
@@ -322,24 +364,44 @@ async function main() {
 
 	const connect = () => {
 		if (done) return;
-		ws = new WebSocket(WS_ENDPOINT);
-		ws.addEventListener("open", () => {
+		const socket = new WebSocket(WS_ENDPOINT);
+		ws = socket;
+		let handled = false;
+		const lost = (reason) => {
+			if (done || handled) return;
+			handled = true;
+			clearInterval(heartbeat);
+			gaps.lost(Date.now(), reason);
+			try {
+				socket.close();
+			} catch {
+				/* already closed */
+			}
+			setTimeout(connect, RECONNECT_MS);
+		};
+		socket.addEventListener("open", () => {
 			const gap = gaps.restored(Date.now());
 			if (gap) {
 				counts.gaps += 1;
 				write(gap);
 			}
-			ws.send(JSON.stringify({ assets_ids: tokenIds, type: "market" }));
+			socket.send(JSON.stringify({ assets_ids: tokenIds, type: "market" }));
+			lastInboundMs = Date.now();
 			clearInterval(heartbeat);
 			heartbeat = setInterval(() => {
+				if (Date.now() - lastInboundMs > PONG_TIMEOUT_MS) {
+					lost("pong_timeout");
+					return;
+				}
 				try {
-					ws.send("PING");
+					socket.send("PING");
 				} catch {
 					/* close follows */
 				}
-			}, 10_000);
+			}, PING_MS);
 		});
-		ws.addEventListener("message", (ev) => {
+		socket.addEventListener("message", (ev) => {
+			lastInboundMs = Date.now();
 			const text =
 				typeof ev.data === "string"
 					? ev.data
@@ -356,18 +418,23 @@ async function main() {
 			countFrame(counts, frame);
 			write(wsRecord(recvMs, monoMs, frame));
 		});
-		const lost = (reason) => {
-			if (done) return;
-			clearInterval(heartbeat);
-			gaps.lost(Date.now(), reason);
-			setTimeout(connect, RECONNECT_MS);
-		};
-		ws.addEventListener("close", (ev) => lost(`socket_closed:${ev.code}`));
-		ws.addEventListener("error", () => {
+		socket.addEventListener("close", (ev) => lost(`socket_closed:${ev.code}`));
+		socket.addEventListener("error", () => {
 			/* close follows */
 		});
 	};
 
+	const failed = (source, key, err) => {
+		counts.readFailures += 1;
+		write(
+			readFailedRecord(
+				Date.now(),
+				source,
+				key,
+				err instanceof Error ? err.message : String(err),
+			),
+		);
+	};
 	const pollGame = async (market) => {
 		try {
 			const body = await getJson(
@@ -375,18 +442,31 @@ async function main() {
 			);
 			write(gameRecord(Date.now(), body));
 			counts.game += 1;
-			if (gameEnded(body)) ended = true;
-		} catch {
-			counts.readFailures += 1;
+			endTracker.observe(market.conditionId, body);
+			ended = endTracker.isEnded();
+		} catch (err) {
+			failed(GAME_SOURCE, market.conditionId, err);
 		}
 	};
 	const pollMetadata = async (market) => {
-		try {
-			const body = await getJson(`${CLOB}/markets/${market.conditionId}`);
-			write(metadataRecord(Date.now(), market.conditionId, body));
-			counts.metadata += 1;
-		} catch {
-			counts.readFailures += 1;
+		for (const [name, path] of [
+			["market", "markets"],
+			["clobMarket", "clob-markets"],
+		]) {
+			try {
+				const body = await getJson(`${CLOB}/${path}/${market.conditionId}`);
+				write(
+					metadataRecord(
+						Date.now(),
+						METADATA_SOURCES[name],
+						market.conditionId,
+						body,
+					),
+				);
+				counts.metadata += 1;
+			} catch (err) {
+				failed(METADATA_SOURCES[name], market.conditionId, err);
+			}
 		}
 	};
 
