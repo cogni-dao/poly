@@ -1,5 +1,7 @@
 import net from "node:net";
 import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
@@ -24,6 +26,7 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 					config: VALID_POLICY,
 					risk_start: new Date(0),
 					updated_at: new Date(0),
+					halt_night_loss_stop_usd: "15",
 				},
 			]),
 			{},
@@ -34,6 +37,7 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 		);
 		const list = await store.listMakerControls("candidate-a");
 		expect(list).toHaveLength(1);
+		expect(list[0]?.haltNightLossStopUsd).toBe(15);
 		const single = await store.getControl(
 			"acct",
 			"candidate-a",
@@ -62,6 +66,7 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 					halt_revision: 4,
 					halt_risk_start_ms: null,
 					halt_loss_budget_usd: null,
+					halt_night_loss_stop_usd: "15",
 				},
 			]),
 			{},
@@ -81,6 +86,7 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 			revision: 4,
 			riskStartMs: null,
 			lossBudgetUsd: null,
+			nightLossStopUsd: 15,
 			leaderEpoch: 2,
 			buildSha: "sha-123",
 		});
@@ -88,6 +94,9 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 		const serializedSql = JSON.stringify(writerExecute.mock.calls[0]?.[0]);
 		expect(serializedSql).toContain("poly_algorithm_controls");
 		expect(serializedSql).toContain("and revision =");
+		expect(serializedSql).toContain(
+			"halt_night_loss_stop_usd = excluded.halt_night_loss_stop_usd",
+		);
 		expect(serializedSql).toContain(
 			"poly_algorithm_observations.observed_revision <= excluded.halt_revision",
 		);
@@ -98,10 +107,113 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 			haltReason: "night_loss_stop",
 			haltNightStartMs: 1_700_000_000_000,
 			haltRevision: 4,
+			haltNightLossStopUsd: 15,
 		});
 		expect(readClient).toHaveBeenCalledTimes(1);
 		expect(writerClient).not.toHaveBeenCalled();
 	});
+
+	it("keeps nightly writes atomic and revision fenced while heartbeats leave halt evidence untouched", async () => {
+		const dialect = new PgDialect();
+		const statements: Array<ReturnType<PgDialect["sqlToQuery"]>> = [];
+		const store = createMakerControlStore({
+			execute: async (statement: SQL) => {
+				statements.push(dialect.sqlToQuery(statement));
+			},
+		} as never);
+		const key = {
+			billingAccountId: "acct",
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+		};
+		for (const revision of [24, 27]) {
+			await store.setHaltState(key, {
+				reason: "night_loss_stop",
+				nightStartMs: 1_700_000_000_000,
+				revision,
+				riskStartMs: 1_600_000_000_000,
+				lossBudgetUsd: 50,
+				nightLossStopUsd: 15,
+			});
+			const statement = requiredStatement(statements.at(-1));
+			// Even a delayed old-revision write must pass the current control CAS.
+			expect(statement.sql).toMatch(
+				/where billing_account_id = \$\d+\s+and environment = \$\d+\s+and algorithm_id = \$\d+\s+and revision = \$\d+/,
+			);
+			expect(statement.params.slice(-4)).toEqual([
+				key.billingAccountId,
+				key.environment,
+				key.algorithmId,
+				revision,
+			]);
+			expect(statement.sql).toContain(
+				"poly_algorithm_observations.observed_revision <= excluded.halt_revision",
+			);
+			expect(statement.sql).toContain("halt_reason = excluded.halt_reason");
+			expect(statement.sql).toContain(
+				"halt_night_loss_stop_usd = excluded.halt_night_loss_stop_usd",
+			);
+			expect(statement.params).toContain(15);
+		}
+		await store.setObservation(key, {
+			observedRevision: 27,
+			leaderEpoch: 2,
+			buildSha: "new-build",
+			stopStatus: "ENABLED",
+			observedAt: new Date(),
+		});
+		const heartbeat = requiredStatement(statements.at(-1));
+		expect(heartbeat.sql).not.toContain("halt_");
+		for (const reason of [null, "loss_budget_spent"]) {
+			await store.setHaltState(key, {
+				reason,
+				nightStartMs: null,
+				revision: 27,
+				riskStartMs: 1_600_000_000_000,
+				lossBudgetUsd: 50,
+				nightLossStopUsd: null,
+			});
+			expect(requiredStatement(statements.at(-1)).sql).toContain(
+				"halt_night_loss_stop_usd = excluded.halt_night_loss_stop_usd",
+			);
+			expect(requiredStatement(statements.at(-1)).params[8]).toBeNull();
+		}
+		function requiredStatement<T>(statement: T | undefined): T {
+			if (!statement) throw new Error("missing captured statement");
+			return statement;
+		}
+	});
+
+	it.each([null, undefined, "NaN", "Infinity"])(
+		"keeps unavailable legacy nightly limit %s unknown on readback",
+		async (threshold) => {
+			const readClient = Object.assign(
+				vi.fn(async () => [
+					{
+						observed_revision: 27,
+						leader_epoch: 2,
+						build_sha: "sha",
+						stop_status: "ENABLED",
+						observed_at: new Date(),
+						halt_reason: "night_loss_stop",
+						halt_night_start_ms: "1700000000000",
+						halt_night_loss_stop_usd: threshold,
+					},
+				]),
+				{},
+			);
+			const store = createMakerControlStore(
+				{} as never,
+				{ $client: readClient } as never,
+			);
+			const observation = await store.getObservation({
+				billingAccountId: "acct",
+				environment: "candidate-a",
+				algorithmId: "poly.market-maker.two-sided",
+			});
+			expect(observation?.haltNightLossStopUsd).toBeNull();
+		},
+	);
 });
 
 describe("maker control dispatch fence", () => {

@@ -27,6 +27,7 @@ export type MakerControlObservation = {
 	haltRevision?: number | null;
 	haltRiskStartMs?: number | null;
 	haltLossBudgetUsd?: number | null;
+	haltNightLossStopUsd?: number | null;
 };
 
 export type MakerHaltStateWrite = {
@@ -35,6 +36,7 @@ export type MakerHaltStateWrite = {
 	revision: number;
 	riskStartMs: number | null;
 	lossBudgetUsd: number | null;
+	nightLossStopUsd?: number | null;
 };
 
 export type MakerControlSlateWrite = {
@@ -59,6 +61,7 @@ export type MakerControlRecord = {
 	haltRevision?: number | null;
 	haltRiskStartMs?: number | null;
 	haltLossBudgetUsd?: number | null;
+	haltNightLossStopUsd?: number | null;
 };
 
 function controlTimestamp(value: string | Date): Date {
@@ -156,7 +159,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			const rows = await runBoundedRead(
 				`listMakerControls:${environment}`,
 				() =>
-					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at, o.observed_revision as prior_observed_revision, o.stop_status as prior_stop_status, o.halt_reason, o.halt_night_start_ms, o.halt_revision, o.halt_risk_start_ms, o.halt_loss_budget_usd
+					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at, o.observed_revision as prior_observed_revision, o.stop_status as prior_stop_status, o.halt_reason, o.halt_night_start_ms, o.halt_revision, o.halt_risk_start_ms, o.halt_loss_budget_usd, o.halt_night_loss_stop_usd
             from poly_algorithm_controls c
             left join poly_algorithm_observations o
               on o.billing_account_id = c.billing_account_id
@@ -188,6 +191,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					halt_revision?: number | null;
 					halt_risk_start_ms?: string | number | null;
 					halt_loss_budget_usd?: string | number | null;
+					halt_night_loss_stop_usd?: string | number | null;
 				}>
 			)
 				.slice(0, 100)
@@ -221,6 +225,9 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					...(row.halt_loss_budget_usd !== undefined
 						? { haltLossBudgetUsd: toNum(row.halt_loss_budget_usd) }
 						: {}),
+					...(row.halt_night_loss_stop_usd !== undefined
+						? { haltNightLossStopUsd: toNum(row.halt_night_loss_stop_usd) }
+						: {}),
 				}));
 		},
 		async getObservation(
@@ -229,7 +236,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			const rows = await runBoundedRead(
 				`getObservation:${JSON.stringify([key.billingAccountId, key.environment, key.algorithmId])}`,
 				() =>
-					readDb.$client`select observed_revision, leader_epoch, build_sha, stop_status, observed_at, halt_reason, halt_night_start_ms, halt_revision, halt_risk_start_ms, halt_loss_budget_usd
+					readDb.$client`select observed_revision, leader_epoch, build_sha, stop_status, observed_at, halt_reason, halt_night_start_ms, halt_revision, halt_risk_start_ms, halt_loss_budget_usd, halt_night_loss_stop_usd
             from poly_algorithm_observations
             where billing_account_id = ${key.billingAccountId}
               and environment = ${key.environment}
@@ -256,6 +263,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 				haltRevision: toNum(row.halt_revision),
 				haltRiskStartMs: toNum(row.halt_risk_start_ms),
 				haltLossBudgetUsd: toNum(row.halt_loss_budget_usd),
+				haltNightLossStopUsd: toNum(row.halt_night_loss_stop_usd),
 			};
 		},
 		async setHaltState(
@@ -271,11 +279,11 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			await db.execute(sql`insert into poly_algorithm_observations (
           billing_account_id, environment, algorithm_id,
           observed_revision, leader_epoch, build_sha, stop_status, observed_at,
-          halt_reason, halt_night_start_ms, halt_revision, halt_risk_start_ms, halt_loss_budget_usd
+          halt_reason, halt_night_start_ms, halt_revision, halt_risk_start_ms, halt_loss_budget_usd, halt_night_loss_stop_usd
         )
         select billing_account_id, environment, algorithm_id,
           revision, ${epoch}, ${sha}, 'ENABLED', ${nowIso}::timestamptz,
-          ${halt.reason}, ${halt.nightStartMs}, ${halt.revision}, ${halt.riskStartMs}, ${halt.lossBudgetUsd}
+          ${halt.reason}, ${halt.nightStartMs}, ${halt.revision}, ${halt.riskStartMs}, ${halt.lossBudgetUsd}, ${halt.nightLossStopUsd ?? null}
         from poly_algorithm_controls
         where billing_account_id = ${key.billingAccountId}
           and environment = ${key.environment}
@@ -286,7 +294,8 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
           halt_night_start_ms = excluded.halt_night_start_ms,
           halt_revision = excluded.halt_revision,
           halt_risk_start_ms = excluded.halt_risk_start_ms,
-          halt_loss_budget_usd = excluded.halt_loss_budget_usd
+          halt_loss_budget_usd = excluded.halt_loss_budget_usd,
+          halt_night_loss_stop_usd = excluded.halt_night_loss_stop_usd
         where poly_algorithm_observations.observed_revision <= excluded.halt_revision`);
 		},
 		async setObservation(

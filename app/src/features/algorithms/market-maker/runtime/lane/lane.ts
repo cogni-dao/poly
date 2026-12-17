@@ -48,11 +48,13 @@
  *     readings in a row halt the lane. Risk polling and logging run on a
  *     60 s bound, and each newly admitted session caps its `marketCapUsd`
  *     to its share of remaining `maxOpenCostUsd` headroom across live slots.
- *   - HALT_IS_RECOMPUTED — a halt lives in memory; after a restart the first
- *     reading recomputes it from the ledger (durable fills) and Gamma marks.
+ *   - HALT_IS_DURABLE — restart and control snapshots retain sticky stops.
+ *     A nightly stop keeps its triggering threshold, including unknown legacy
+ *     evidence; a strictly raised limit still requires fresh risk clearance.
  *   - HALT_CANCELS_EVERYTHING — a reached limit stops every running session
  *     (each cancels its owned orders) and logs one `risk_stop` line with the
- *     reason. The night stop holds until the next night (12:00Z), the loss
+ *     reason. The night stop holds until the next night (12:00Z) or successful
+ *     reassessment under a higher authorized limit, the loss
  *     budget for good; the open-cost cap and an unreadable risk lift once a
  *     reading holds every limit again.
  * Side-effects: one timer; IO through the injected ports.
@@ -1255,10 +1257,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}),
 		);
 	};
+	let pendingHaltPersist: Promise<void> = Promise.resolve();
 	const persistHalt = (
 		nextHalt: {
 			reason: MarketMakerHaltReason;
 			nightStartMs: number | null;
+			nightLossStopUsd: number | null;
 		} | null,
 	) => {
 		if (
@@ -1267,30 +1271,34 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		) {
 			return;
 		}
-		trackPersist(
-			deps.controlStore
-				.setHaltState(controlKey, {
-					reason: nextHalt?.reason ?? null,
-					nightStartMs: nextHalt?.nightStartMs ?? null,
-					revision: activeControlRevision,
-					riskStartMs: deps.lane.risk?.canaryStartMs ?? null,
-					lossBudgetUsd: deps.lane.risk?.lossBudgetUsd ?? null,
-					...(deps.leaderEpoch !== undefined
-						? { leaderEpoch: deps.leaderEpoch }
-						: {}),
-					...(deps.buildSha !== undefined ? { buildSha: deps.buildSha } : {}),
-				})
-				.catch((error) => {
-					log.warn(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "halt_state_persist_failed",
-							errorCode: errorName(error),
-						},
-						"market-maker sticky halt persistence failed",
-					);
-				}),
-		);
+		const store = deps.controlStore;
+		const write = {
+			reason: nextHalt?.reason ?? null,
+			nightStartMs: nextHalt?.nightStartMs ?? null,
+			revision: activeControlRevision,
+			riskStartMs: deps.lane.risk?.canaryStartMs ?? null,
+			lossBudgetUsd: deps.lane.risk?.lossBudgetUsd ?? null,
+			nightLossStopUsd: nextHalt?.nightLossStopUsd ?? null,
+			...(deps.leaderEpoch !== undefined
+				? { leaderEpoch: deps.leaderEpoch }
+				: {}),
+			...(deps.buildSha !== undefined ? { buildSha: deps.buildSha } : {}),
+		};
+		// Keep snapshots and clears in order even when writer connections finish
+		// out of order. Capture the revision and trigger evidence when enqueued.
+		pendingHaltPersist = pendingHaltPersist
+			.then(() => store.setHaltState?.(controlKey, write))
+			.catch((error) => {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "halt_state_persist_failed",
+						errorCode: errorName(error),
+					},
+					"market-maker sticky halt persistence failed",
+				);
+			});
+		trackPersist(pendingHaltPersist);
 	};
 	const persistRevisionSnapshot = () => {
 		if (canPersistState()) {
@@ -1389,7 +1397,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let halt: {
 		reason: MarketMakerHaltReason;
 		nightStartMs: number | null;
+		nightLossStopUsd: number | null;
 	} | null = null;
+	/** Diagnostic refusal may change while a durable nightly stop remains. */
+	let lastHaltReason: MarketMakerHaltReason | null = null;
 	/** Consecutive failed risk readings. */
 	let riskFailures = 0;
 	/** Ranked selector: each held market's consecutive re-ranks below the band. */
@@ -1403,7 +1414,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
 	const riskStatusFields = () => ({
 		risk_stopped: !riskClear,
-		risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
+		risk_stop_reason: !riskClear
+			? (riskStopReason ?? halt?.reason ?? null)
+			: null,
 	});
 	function stopSession(
 		session: SlateSession,
@@ -2658,9 +2671,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		reading: MarketMakerRiskReading | null,
 	): Promise<void> {
 		riskClear = false;
-		const changed = halt?.reason !== reason;
-		halt = { reason, nightStartMs: reading?.nightStartMs ?? null };
-		persistHalt(halt);
+		const changed = lastHaltReason !== reason;
+		lastHaltReason = reason;
+		// A temporary refusal cannot erase the evidence needed to retain a
+		// nightly stop after a retry, snapshot, or restart. Total loss dominates.
+		if (
+			halt?.reason !== "loss_budget_spent" &&
+			(halt?.reason !== "night_loss_stop" ||
+				reason === "loss_budget_spent" ||
+				reason === "night_loss_stop")
+		) {
+			halt = {
+				reason,
+				nightStartMs: reading?.nightStartMs ?? null,
+				nightLossStopUsd:
+					reason === "night_loss_stop"
+						? (deps.lane.risk?.nightLossStopUsd ?? null)
+						: null,
+			};
+			persistHalt(halt);
+		}
 		const running = [...sessions.entries()];
 		sessions.clear();
 		activeMarketsById.clear();
@@ -2801,14 +2831,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker canary risk reading",
 			);
 		}
+		const reason = marketMakerRiskStop(reading, limits);
+		if (reason === "loss_budget_spent") {
+			riskStopReason = reason;
+			await haltAll(reason, reading);
+			return false;
+		}
 		if (
 			halt?.reason === "night_loss_stop" &&
-			halt.nightStartMs === reading.nightStartMs
+			halt.nightStartMs === reading.nightStartMs &&
+			!(
+				halt.nightLossStopUsd !== null &&
+				Number.isFinite(halt.nightLossStopUsd) &&
+				halt.nightLossStopUsd > 0 &&
+				Number.isFinite(limits.nightLossStopUsd) &&
+				limits.nightLossStopUsd > halt.nightLossStopUsd
+			)
 		) {
 			riskStopReason = halt.reason;
 			return false;
 		}
-		const reason = marketMakerRiskStop(reading, limits);
 		if (reason !== null) {
 			riskStopReason = reason;
 			await haltAll(reason, reading);
@@ -2828,6 +2870,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker lane limits hold again; admitting markets",
 			);
 			halt = null;
+			lastHaltReason = null;
 			persistHalt(null);
 		}
 		return true;
@@ -2888,6 +2931,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							halt = {
 								reason: obs.haltReason as MarketMakerHaltReason,
 								nightStartMs: obs.haltNightStartMs ?? null,
+								nightLossStopUsd: obs.haltNightLossStopUsd ?? null,
 							};
 							riskClear = false;
 							riskStopReason = obs.haltReason;

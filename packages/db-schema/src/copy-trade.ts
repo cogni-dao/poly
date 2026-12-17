@@ -871,6 +871,7 @@ export const polyAlgorithmObservations = pgTable(
 		haltRevision: integer("halt_revision"),
 		haltRiskStartMs: bigint("halt_risk_start_ms", { mode: "number" }),
 		haltLossBudgetUsd: doublePrecision("halt_loss_budget_usd"),
+		haltNightLossStopUsd: doublePrecision("halt_night_loss_stop_usd"),
 	},
 	(t) => [
 		primaryKey({ columns: [t.billingAccountId, t.environment, t.algorithmId] }),

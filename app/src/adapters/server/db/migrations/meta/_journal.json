@@ -883,6 +883,13 @@
       "when": 1797475813097,
       "tag": "0126_maker_runtime_state",
       "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "7",
+      "when": 1797481768345,
+      "tag": "0127_maker_nightly_halt_limit",
+      "breakpoints": true
     }
   ]
 }

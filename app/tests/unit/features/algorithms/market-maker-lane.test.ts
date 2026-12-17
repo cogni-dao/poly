@@ -45,6 +45,8 @@ import {
 	MARKET_MAKER_SCHEDULE_DRIFT_MAX_MS,
 	MARKET_MAKER_SLATE_MAX_MARKETS,
 	MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS,
+	type MakerControlObservation,
+	type MakerHaltStateWrite,
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	type MarketMakerRiskLimits,
@@ -1109,6 +1111,9 @@ describe("market-maker slate (task.1791071066)", () => {
 		startLive?: boolean;
 		risk?: MarketMakerRiskLimits;
 		readRisk?: () => Promise<MarketMakerRiskReading>;
+		controlStore?: Parameters<typeof startMarketMakerLane>[0]["controlStore"];
+		controlRevision?: number;
+		config?: Partial<typeof DEFAULT_MARKET_MAKER_CONFIG>;
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1194,10 +1199,15 @@ describe("market-maker slate (task.1791071066)", () => {
 				config: {
 					...DEFAULT_MARKET_MAKER_CONFIG,
 					observationSlots: opts.maxMarkets,
+					...opts.config,
 				},
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
 			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
+			...(opts.controlStore ? { controlStore: opts.controlStore } : {}),
+			...(opts.controlRevision !== undefined
+				? { controlRevision: opts.controlRevision }
+				: {}),
 			listGameMarkets: async () =>
 				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
@@ -1321,9 +1331,9 @@ describe("market-maker slate (task.1791071066)", () => {
 			await prepare();
 			await transition();
 		};
-		const control = async (enabled: boolean) => {
+		const control = async (enabled: boolean, revision?: number) => {
 			controlEpoch += 1;
-			await lane.setExecution(enabled);
+			await lane.setExecution(enabled, "cancel_orders", revision);
 		};
 		const run = async () => {
 			timers.shift()?.();
@@ -1963,6 +1973,355 @@ describe("market-maker slate (task.1791071066)", () => {
 				},
 			};
 		}
+
+		describe("persisted nightly stop identity (bug.5165)", () => {
+			const limits = { ...LIMITS, nightLossStopUsd: 15, lossBudgetUsd: 50 };
+			function savedStop(threshold: number | null | undefined = 15) {
+				let observation: MakerControlObservation = {
+					observedRevision: 24,
+					leaderEpoch: 1,
+					buildSha: "halt-build",
+					stopStatus: "ENABLED",
+					observedAt: new Date(SLATE_NOW),
+					haltReason: "night_loss_stop",
+					haltNightStartMs: NIGHT,
+					haltRevision: 24,
+					haltRiskStartMs: limits.canaryStartMs,
+					haltLossBudgetUsd: limits.lossBudgetUsd,
+					...(threshold !== undefined
+						? { haltNightLossStopUsd: threshold }
+						: {}),
+				};
+				const writes: MakerHaltStateWrite[] = [];
+				const store = {
+					getObservation: async () => ({ ...observation }),
+					setHaltState: async (_key: unknown, write: MakerHaltStateWrite) => {
+						writes.push({ ...write });
+						observation = {
+							...observation,
+							haltReason: write.reason,
+							haltNightStartMs: write.nightStartMs,
+							haltRevision: write.revision,
+							haltRiskStartMs: write.riskStartMs,
+							haltLossBudgetUsd: write.lossBudgetUsd,
+							haltNightLossStopUsd: write.nightLossStopUsd ?? null,
+						};
+					},
+				};
+				return { store, writes };
+			}
+			function restoredLane(
+				saved: ReturnType<typeof savedStop>,
+				risk: MarketMakerRiskLimits,
+				readRisk: () => Promise<MarketMakerRiskReading>,
+			) {
+				return slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					risk,
+					readRisk,
+					controlStore: saved.store,
+					controlRevision: 27,
+					config: { sizeShares: 6 },
+				});
+			}
+
+			it("captures the $15 trigger, keeps it through Off snapshots, and reassesses $17.89 under $50 only after fresh risk", async () => {
+				const saved = savedStop();
+				const r = riskState();
+				r.reading.nightLossUsd = 17.89;
+				r.reading.totalLossUsd = 17.89;
+				// No saved stop on the first lane: this reading creates the $15 stop.
+				const first = slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					risk: limits,
+					readRisk: r.readRisk,
+					controlRevision: 24,
+					controlStore: { ...saved.store, getObservation: async () => null },
+				});
+				await first.prepare();
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: "night_loss_stop",
+					nightLossStopUsd: 15,
+					revision: 24,
+				});
+				await first.control(false, 25);
+				expect(saved.writes.at(-1)).toMatchObject({
+					nightLossStopUsd: 15,
+					revision: 25,
+				});
+				await first.lane.stop("handover");
+				let release = (_reading: MarketMakerRiskReading) => {};
+				const fresh = new Promise<MarketMakerRiskReading>((resolve) => {
+					release = resolve;
+				});
+				const next = restoredLane(
+					saved,
+					{ ...limits, nightLossStopUsd: 50 },
+					() => fresh,
+				);
+				await next.prepare();
+				expect(next.started).toEqual([]);
+				expect(saved.writes.at(-1)?.reason).toBe("night_loss_stop");
+				release({ ...r.reading });
+				await tick();
+				await next.transition();
+				expect(next.started).toEqual([ids[0]]);
+				expect(next.phase("risk_resumed")).toHaveLength(1);
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: null,
+					nightLossStopUsd: null,
+				});
+				await next.lane.stop();
+			});
+
+			it.each([
+				{ label: "equal", original: 15, current: 15 },
+				{ label: "lower", original: 15, current: 10 },
+				{ label: "legacy null", original: null, current: 50 },
+				{ label: "invalid zero", original: 0, current: 50 },
+				{ label: "invalid nonfinite", original: Number.NaN, current: 50 },
+			])(
+				"retains the $label stop through toggles, unrelated config and restart despite recovered marks",
+				async ({ original, current }) => {
+					const saved = savedStop(original);
+					const r = riskState();
+					r.reading.nightLossUsd = 5;
+					const h = restoredLane(
+						saved,
+						{ ...limits, nightLossStopUsd: current },
+						r.readRisk,
+					);
+					await h.begin();
+					await h.control(false, 28);
+					await h.control(true, 29);
+					expect(h.started).toEqual([]);
+					expect(h.phase("risk_resumed")).toEqual([]);
+					expect(saved.writes.at(-1)).toMatchObject({
+						reason: "night_loss_stop",
+						nightLossStopUsd: original,
+						revision: 29,
+					});
+					await h.lane.stop("handover");
+					const restart = restoredLane(
+						saved,
+						{ ...limits, nightLossStopUsd: current },
+						r.readRisk,
+					);
+					await restart.begin();
+					expect(restart.started).toEqual([]);
+					expect(restart.phase("risk_resumed")).toEqual([]);
+					await restart.lane.stop();
+				},
+			);
+
+			it("binds a fresh breach to the raised $50 threshold", async () => {
+				const saved = savedStop();
+				const r = riskState();
+				r.reading.nightLossUsd = 50;
+				r.reading.totalLossUsd = 20;
+				const h = restoredLane(
+					saved,
+					{ ...limits, nightLossStopUsd: 50 },
+					r.readRisk,
+				);
+				await h.begin();
+				expect(h.started).toEqual([]);
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: "night_loss_stop",
+					nightLossStopUsd: 50,
+				});
+				await h.lane.stop("handover");
+				r.reading.nightLossUsd = 5;
+				const restart = restoredLane(
+					saved,
+					{ ...limits, nightLossStopUsd: 50 },
+					r.readRisk,
+				);
+				await restart.begin();
+				expect(restart.started).toEqual([]);
+				await restart.lane.stop();
+			});
+
+			it("orders delayed revision snapshots before the successful risk clear", async () => {
+				const saved = savedStop();
+				let releaseSnapshot = () => {};
+				const snapshot = new Promise<void>((resolve) => {
+					releaseSnapshot = resolve;
+				});
+				let calls = 0;
+				const store = {
+					...saved.store,
+					setHaltState: async (key: unknown, write: MakerHaltStateWrite) => {
+						calls += 1;
+						if (calls === 1) await snapshot;
+						await saved.store.setHaltState(key, write);
+					},
+				};
+				let releaseRisk = (_reading: MarketMakerRiskReading) => {};
+				const fresh = new Promise<MarketMakerRiskReading>((resolve) => {
+					releaseRisk = resolve;
+				});
+				const h = restoredLane(
+					{ ...saved, store },
+					{ ...limits, nightLossStopUsd: 50 },
+					() => fresh,
+				);
+				await h.prepare();
+				await h.control(false, 28);
+				await h.control(true, 29);
+				releaseRisk(riskState().reading);
+				await tick();
+				expect(h.phase("risk_resumed")).toHaveLength(1);
+				expect(calls).toBe(1);
+				expect(saved.writes).toEqual([]);
+				releaseSnapshot();
+				await h.lane.stop("handover");
+				expect(
+					saved.writes.map((write) => [
+						write.revision,
+						write.reason,
+						write.nightLossStopUsd,
+					]),
+				).toEqual([
+					[28, "night_loss_stop", 15],
+					[29, "night_loss_stop", 15],
+					[29, null, null],
+				]);
+			});
+
+			it.each([15, 50])(
+				"gives cumulative loss priority over the stored nightly stop at limit $%s",
+				async (nightLossStopUsd) => {
+					const saved = savedStop();
+					const r = riskState();
+					r.reading.totalLossUsd = 50;
+					const h = restoredLane(
+						saved,
+						{ ...limits, nightLossStopUsd },
+						r.readRisk,
+					);
+					await h.begin();
+					expect(h.started).toEqual([]);
+					expect(saved.writes.at(-1)).toMatchObject({
+						reason: "loss_budget_spent",
+						nightLossStopUsd: null,
+						riskStartMs: limits.canaryStartMs,
+						lossBudgetUsd: 50,
+					});
+					await h.lane.stop("handover");
+					r.reading.totalLossUsd = 0;
+					const calls = r.calls.value;
+					const restart = restoredLane(
+						saved,
+						{ ...limits, nightLossStopUsd: 100 },
+						r.readRisk,
+					);
+					await restart.begin();
+					expect(restart.started).toEqual([]);
+					expect(r.calls.value).toBe(calls);
+					await restart.lane.stop();
+				},
+			);
+
+			it.each([15, 10, 50])(
+				"keeps nightly evidence through three unreadable readings and restart with current limit $%s",
+				async (nightLossStopUsd) => {
+					const saved = savedStop();
+					const r = riskState();
+					r.fails.value = true;
+					const h = restoredLane(
+						saved,
+						{ ...limits, nightLossStopUsd },
+						r.readRisk,
+					);
+					await h.prepare();
+					await h.run();
+					await h.run();
+					expect(h.phase("risk_stop")).toContainEqual(
+						expect.objectContaining({ reason: "risk_unreadable" }),
+					);
+					expect(h.started).toEqual([]);
+					await h.control(false, 28);
+					expect(saved.writes.at(-1)).toMatchObject({
+						reason: "night_loss_stop",
+						nightStartMs: NIGHT,
+						nightLossStopUsd: 15,
+					});
+					await h.lane.stop("handover");
+					r.fails.value = false;
+					r.reading.nightLossUsd = 5;
+					const restart = restoredLane(
+						saved,
+						{ ...limits, nightLossStopUsd },
+						r.readRisk,
+					);
+					await restart.begin();
+					expect(restart.started).toEqual(
+						nightLossStopUsd > 15 ? [ids[0]] : [],
+					);
+					await restart.lane.stop();
+				},
+			);
+
+			it("keeps the original $15 evidence during open-cost denial under $50 until a healthy reassessment", async () => {
+				const saved = savedStop();
+				const r = riskState();
+				r.reading.nightLossUsd = 17.89;
+				r.reading.openCostUsd = limits.maxOpenCostUsd;
+				const h = restoredLane(
+					saved,
+					{ ...limits, nightLossStopUsd: 50 },
+					r.readRisk,
+				);
+				await h.prepare();
+				expect(h.started).toEqual([]);
+				expect(h.phase("risk_stop")).toContainEqual(
+					expect.objectContaining({ reason: "open_cost_cap" }),
+				);
+				await h.control(false, 28);
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: "night_loss_stop",
+					nightStartMs: NIGHT,
+					nightLossStopUsd: 15,
+				});
+				await h.lane.stop("handover");
+				const restart = restoredLane(
+					saved,
+					{ ...limits, nightLossStopUsd: 50 },
+					r.readRisk,
+				);
+				await restart.prepare();
+				expect(restart.started).toEqual([]);
+				r.reading.openCostUsd = 0;
+				await restart.run();
+				await restart.transition();
+				expect(restart.started).toEqual([ids[0]]);
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: null,
+					nightLossStopUsd: null,
+				});
+				await restart.lane.stop();
+			});
+
+			it("releases a legacy unknown threshold after the normal night rollover", async () => {
+				const saved = savedStop(null);
+				const r = riskState();
+				const h = restoredLane(saved, limits, r.readRisk);
+				await h.prepare();
+				expect(h.started).toEqual([]);
+				h.nowRef.ms += 24 * 60 * 60_000;
+				r.reading.nightStartMs += 24 * 60 * 60_000;
+				await h.run();
+				expect(h.phase("risk_resumed")).toHaveLength(1);
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: null,
+					nightLossStopUsd: null,
+				});
+				await h.lane.stop();
+			});
+		});
 
 		it("halts every session with one risk_stop line at a 30 USD night loss and holds it until the next night", async () => {
 			const r = riskState();

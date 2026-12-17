@@ -1,0 +1,1 @@
+ALTER TABLE "poly_algorithm_observations" ADD COLUMN "halt_night_loss_stop_usd" double precision;
