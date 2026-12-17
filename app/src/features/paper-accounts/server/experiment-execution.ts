@@ -8,6 +8,7 @@ import { MarketMakerControlPolicySchema } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import { hashCanonical } from "@/features/algorithms";
 import type { MakerRuntimeControl } from "@/features/algorithms/market-maker/runtime/maker-control-runtime";
+import { MAKER_CONTROL_READ_TIMEOUT_MS } from "@/features/algorithms/market-maker/runtime/maker-control-store";
 import { applySystemAlgorithmStop } from "@/features/capability-plane/algorithm-control-handler";
 import {
 	acceptedReservation,
@@ -118,6 +119,57 @@ export function createPreviewPaperExperimentExecution(deps: {
 	};
 	const read = async (tx: Pick<Database, "execute">, account: string) =>
 		(await readMany(tx, [account]))[0] ?? null;
+	let enrollmentRead: Promise<Experiment[]> | undefined;
+	const readControls = async (accounts: string[]) => {
+		if (accounts.length === 0) return [];
+		const timeout = () =>
+			Object.assign(new Error("preview_paper_enrollment_read_timeout"), {
+				code: "57014",
+			});
+		// Keep at most one acquisition queued if the shared read pool is busy.
+		if (enrollmentRead) throw timeout();
+		const deadlineAt = Date.now() + MAKER_CONTROL_READ_TIMEOUT_MS;
+		const remaining = () => {
+			const ms = deadlineAt - Date.now();
+			if (ms <= 0) throw timeout();
+			return String(ms);
+		};
+		const pending = (deps.readDb ?? deps.db).transaction(async (tx) => {
+			// BEGIN may wait for the pool. An expired acquisition must do no work.
+			const budget = remaining();
+			await tx.execute(sql`select
+        set_config('statement_timeout', ${budget}, true),
+        set_config('lock_timeout', ${budget}, true),
+        set_config('idle_in_transaction_session_timeout', ${budget}, true)`);
+			remaining();
+			const rows = await readMany(tx, accounts);
+			remaining();
+			return rows;
+		});
+		enrollmentRead = pending;
+		void pending.then(
+			() => {
+				enrollmentRead = undefined;
+			},
+			() => {
+				enrollmentRead = undefined;
+			},
+		);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([
+				pending,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(
+						() => reject(timeout()),
+						Math.max(0, deadlineAt - Date.now()),
+					);
+				}),
+			]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+		}
+	};
 	const valid = (row: Experiment) =>
 		allowedEnvironment() &&
 		row.environment === deps.environment &&
@@ -218,8 +270,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 		},
 		async checkControls(controls) {
 			if (!allowedEnvironment()) return controls;
-			const rows = await readMany(
-				deps.readDb ?? deps.db,
+			const rows = await readControls(
 				controls.map((control) => control.billingAccountId),
 			);
 			const enrolled = new Map(
