@@ -122,6 +122,19 @@ export interface LeaderLockSession {
 	 * unavailable. Optional so unit-test fakes stay flat.
 	 */
 	backendStats?(): Promise<LeaderBackendStats | undefined>;
+	/**
+	 * NEWEST_BUILD_LEADS (task.1791071116): another live leader-lock session of a
+	 * DIFFERENT build that booted LATER than this one, or `null`. Bounded and
+	 * never throws; `null` when unknown, so a failed read keeps today's behavior.
+	 * Optional so unit-test fakes stay flat.
+	 */
+	newerContender?(): Promise<LeaderContender | null>;
+}
+
+/** A newer build's leader-lock session seen in pg_stat_activity. */
+export interface LeaderContender {
+	build: string;
+	bootEpochSec: number;
 }
 
 /**
@@ -187,8 +200,7 @@ export function startJobLeaderElector(
 	const retryMs = deps.retryIntervalMs ?? DEFAULT_LEADER_RETRY_INTERVAL_MS;
 	const heartbeatMs =
 		deps.heartbeatIntervalMs ?? DEFAULT_LEADER_HEARTBEAT_INTERVAL_MS;
-	const probeTimeoutMs =
-		deps.probeTimeoutMs ?? DEFAULT_LEADER_PROBE_TIMEOUT_MS;
+	const probeTimeoutMs = deps.probeTimeoutMs ?? DEFAULT_LEADER_PROBE_TIMEOUT_MS;
 	const baseLog = {
 		lock_key: JOB_LEADER_LOCK_KEY_TEXT,
 		instance_id: deps.instanceId,
@@ -233,6 +245,15 @@ export function startJobLeaderElector(
 			]);
 		} finally {
 			clearTimeout(timer);
+		}
+	}
+
+	/** Newer-build contender on the current session; never throws. */
+	async function newerContender(): Promise<LeaderContender | null> {
+		try {
+			return (await session?.newerContender?.()) ?? null;
+		} catch {
+			return null;
 		}
 	}
 
@@ -327,6 +348,30 @@ export function startJobLeaderElector(
 				}
 			}
 
+			// NEWEST_BUILD_LEADS: a standby never takes (or takes back) the lock
+			// while a newer build is waiting for it.
+			if (!leader) {
+				const contender = await newerContender();
+				if (stopped) return;
+				if (contender) {
+					if (!standbyLogged) {
+						standbyLogged = true;
+						deps.logger.info(
+							{
+								event: "jobs.leader_standby",
+								...baseLog,
+								reason: "newer_build_waiting",
+								to_build: contender.build,
+								retry_interval_ms: retryMs,
+							},
+							"a newer build is waiting for the job-runner lock — standing by",
+						);
+					}
+					schedule(retryMs);
+					return;
+				}
+			}
+
 			let acquired: boolean;
 			try {
 				acquired = await probe(session);
@@ -336,7 +381,9 @@ export function startJobLeaderElector(
 				// or after the idle timeout) — stop jobs FIRST and race to reacquire.
 				if (leader)
 					demote(
-						err instanceof ProbeTimeoutError ? "probe_timeout" : "session_error",
+						err instanceof ProbeTimeoutError
+							? "probe_timeout"
+							: "session_error",
 						err,
 					);
 				else
@@ -383,6 +430,26 @@ export function startJobLeaderElector(
 							},
 							"startJobs threw — still leader; jobs may be partially started",
 						);
+					}
+				} else {
+					// NEWEST_BUILD_LEADS: hand the lock to a newer build as soon as it
+					// is waiting, instead of holding it until this pod is retired.
+					const contender = await newerContender();
+					if (stopped) return;
+					if (contender) {
+						deps.logger.info(
+							{
+								event: "jobs.leader_yield",
+								...baseLog,
+								to_build: contender.build,
+								to_boot_epoch_sec: contender.bootEpochSec,
+							},
+							"newer build waiting — yielding job-runner leadership",
+						);
+						demote("yield_to_newer_build");
+						await disposeSession();
+						schedule(retryMs);
+						return;
 					}
 				}
 				schedule(heartbeatMs);

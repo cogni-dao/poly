@@ -257,6 +257,69 @@ describe("job-leader-elector state machine", () => {
 		expect(session.disposed).toBe(true);
 	});
 
+	it("yields to a newer build at the next heartbeat and does not take the lock back while it waits (task.1791071116)", async () => {
+		const startJobs = vi.fn();
+		const stopJobs = vi.fn();
+		const logger = makeLogger();
+		let contender: { build: string; bootEpochSec: number } | null = null;
+		const withContender = (sess: FakeSession): FakeSession => {
+			sess.newerContender = async () => contender;
+			return sess;
+		};
+		const first = withContender(makeSession([true]));
+		const second = withContender(makeSession([true]));
+		const { handle: h } = start({
+			sessions: [first, second],
+			startJobs,
+			stopJobs,
+			logger,
+		});
+
+		await flushMicrotasks();
+		expect(h.isLeader()).toBe(true);
+
+		// A newer build boots: the leader yields at the next heartbeat.
+		contender = { build: "newbuild0001", bootEpochSec: 2_000_000_000 };
+		await advance(HEARTBEAT_MS);
+		expect(stopJobs).toHaveBeenCalledTimes(1);
+		expect(h.isLeader()).toBe(false);
+		expect(first.disposed).toBe(true);
+		expect(logger.events).toContainEqual({
+			level: "info",
+			event: "jobs.leader_yield",
+		});
+
+		// While the newer build waits, the old pod never probes the lock again.
+		await advance(RETRY_MS * 3);
+		expect(second.acquireCalls).toBe(0);
+		expect(startJobs).toHaveBeenCalledTimes(1);
+
+		// Rollback: the newer build dies and the old pod takes the lock back.
+		contender = null;
+		await advance(RETRY_MS);
+		expect(h.isLeader()).toBe(true);
+		expect(startJobs).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps leadership when the contender read fails or finds no newer build", async () => {
+		const startJobs = vi.fn();
+		const stopJobs = vi.fn();
+		const session = makeSession([true]);
+		let calls = 0;
+		session.newerContender = async () => {
+			calls += 1;
+			if (calls % 2 === 0) throw new Error("pg_stat_activity unavailable");
+			return null;
+		};
+		const { handle: h } = start({ sessions: [session], startJobs, stopJobs });
+
+		await flushMicrotasks();
+		await advance(HEARTBEAT_MS * 4);
+		expect(calls).toBeGreaterThanOrEqual(4);
+		expect(h.isLeader()).toBe(true);
+		expect(stopJobs).not.toHaveBeenCalled();
+	});
+
 	it("retries when createSession rejects (DB down) without throwing", async () => {
 		const startJobs = vi.fn();
 		const stopJobs = vi.fn();
@@ -415,7 +478,9 @@ describe("job-leader-elector state machine", () => {
 		handle = startJobLeaderElector({
 			createSession: async () => {
 				throw Object.assign(
-					new Error('unrecognized configuration parameter "idle_session_timeout"'),
+					new Error(
+						'unrecognized configuration parameter "idle_session_timeout"',
+					),
 					{ code: "42704" },
 				);
 			},
@@ -432,7 +497,9 @@ describe("job-leader-elector state machine", () => {
 			event: "jobs.leader_lock_unsupported_server",
 		});
 		expect(
-			logger.events.filter((e) => e.event === "jobs.leader_lock_connect_failed"),
+			logger.events.filter(
+				(e) => e.event === "jobs.leader_lock_connect_failed",
+			),
 		).toHaveLength(0);
 	});
 });

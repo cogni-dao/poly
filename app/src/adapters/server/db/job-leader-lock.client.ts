@@ -67,11 +67,54 @@ import {
 	JOB_LEADER_LOCK_KEY_TEXT,
 	LEADER_SESSION_IDLE_TIMEOUT_MS,
 	type LeaderBackendStats,
+	type LeaderContender,
 	type LeaderLockSession,
 } from "@/bootstrap/jobs/job-leader-elector";
 
 /** `application_name` of the leader-lock backend in pg_stat_activity. */
 export const DEFAULT_APPLICATION_NAME = "cogni_job_leader";
+
+/**
+ * NEWEST_BUILD_LEADS (task.1791071116): a build-tagged leader session is named
+ * `cogni_job_leader:<build[0:12]>:<boot epoch s>` (at most 41 bytes, under
+ * Postgres' 63-byte application_name limit) so every pod can see which build
+ * each contender runs and when it booted.
+ */
+export function leaderApplicationName(
+	build: string,
+	bootEpochSec: number,
+): string {
+	const safeBuild =
+		build.replace(/[^0-9a-zA-Z]/g, "").slice(0, 12) || "unknown";
+	return `${DEFAULT_APPLICATION_NAME}:${safeBuild}:${Math.floor(bootEpochSec)}`;
+}
+
+/** Parse a build-tagged leader application_name; `null` for anything else. */
+export function parseLeaderApplicationName(
+	name: string,
+): LeaderContender | null {
+	const m = /^cogni_job_leader:([0-9a-zA-Z]{1,12}):(\d{1,12})$/.exec(name);
+	if (!m?.[1] || !m[2]) return null;
+	return { build: m[1], bootEpochSec: Number(m[2]) };
+}
+
+/**
+ * The newest different-build contender strictly newer than `self`, or `null`.
+ * Same-build replicas never yield to each other; ties never yield.
+ */
+export function pickNewerContender(
+	self: LeaderContender,
+	names: readonly string[],
+): LeaderContender | null {
+	let best: LeaderContender | null = null;
+	for (const name of names) {
+		const c = parseLeaderApplicationName(name);
+		if (!c || c.build === self.build) continue;
+		if (c.bootEpochSec <= self.bootEpochSec) continue;
+		if (!best || c.bootEpochSec > best.bootEpochSec) best = c;
+	}
+	return best;
+}
 
 export interface JobLeaderLockSessionOptions {
 	/** Service-role DSN (DATABASE_SERVICE_URL). App-role would also work — the lock is roleless — but jobs are a service concern. */
@@ -93,6 +136,13 @@ export interface JobLeaderLockSessionOptions {
 	 * not contend for the one production lock.
 	 */
 	lockKeyText?: string;
+	/**
+	 * This pod's build (APP_BUILD_SHA) and boot time. When `build` is set and
+	 * `applicationName` is not, the session is build-tagged and
+	 * `newerContender()` is enabled (NEWEST_BUILD_LEADS).
+	 */
+	build?: string;
+	bootEpochSec?: number;
 }
 
 /**
@@ -111,7 +161,20 @@ export async function createJobLeaderLockSession(
 	// session) and dispose() skips the unlock statement.
 	let broken = false;
 
-	const applicationName = options.applicationName ?? DEFAULT_APPLICATION_NAME;
+	const self: LeaderContender | null =
+		options.build && options.applicationName === undefined
+			? (parseLeaderApplicationName(
+					leaderApplicationName(
+						options.build,
+						options.bootEpochSec ?? Date.now() / 1000,
+					),
+				) ?? null)
+			: null;
+	const applicationName =
+		options.applicationName ??
+		(self
+			? leaderApplicationName(self.build, self.bootEpochSec)
+			: DEFAULT_APPLICATION_NAME);
 	const lockKeyText = options.lockKeyText ?? JOB_LEADER_LOCK_KEY_TEXT;
 	const sql = postgres(options.connectionString, {
 		max: 1,
@@ -204,6 +267,33 @@ export async function createJobLeaderLockSession(
 					: undefined;
 			} catch {
 				return undefined;
+			}
+		},
+		async newerContender(): Promise<LeaderContender | null> {
+			if (broken || !self) return null;
+			try {
+				// Own connection, same role: pg_stat_activity shows other sessions of
+				// the same role with their application_name. Bounded like backendStats.
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				const rows = await Promise.race([
+					sql`SELECT application_name
+						FROM pg_stat_activity
+						WHERE backend_type = 'client backend'
+							AND usename = current_user
+							AND pid <> pg_backend_pid()
+							AND application_name LIKE 'cogni\_job\_leader:%'`,
+					new Promise<undefined>((resolve) => {
+						timer = setTimeout(() => resolve(undefined), 2_000);
+						timer.unref?.();
+					}),
+				]).finally(() => clearTimeout(timer));
+				if (!rows) return null;
+				return pickNewerContender(
+					self,
+					rows.map((r) => String(r.application_name ?? "")),
+				);
+			} catch {
+				return null;
 			}
 		},
 		async dispose(): Promise<void> {

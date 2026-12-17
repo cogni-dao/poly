@@ -284,6 +284,9 @@ import {
 import { USDC_TOKEN_ADDRESS } from "@/shared/web3";
 import type { EvmOnchainClient } from "@/shared/web3/onchain/evm-onchain-client.interface";
 
+/** NEWEST_BUILD_LEADS (task.1791071116): this process's boot time for leader handover. */
+const JOB_ELECTOR_BOOT_EPOCH_SEC = Math.floor(Date.now() / 1000);
+
 export type UnhandledErrorPolicy = "rethrow" | "respond_500";
 
 export interface ContainerConfig {
@@ -3434,6 +3437,15 @@ function createContainer(): Container {
 			createSession: () =>
 				createJobLeaderLockSession({
 					connectionString: env.DATABASE_SERVICE_URL,
+					// NEWEST_BUILD_LEADS (task.1791071116): a newer build takes the
+					// job-runner lock as soon as it boots instead of after the old
+					// pod retires (~10–12 min, bluegreen-job-leader-lag).
+					...(env.APP_BUILD_SHA
+						? {
+								build: env.APP_BUILD_SHA,
+								bootEpochSec: JOB_ELECTOR_BOOT_EPOCH_SEC,
+							}
+						: {}),
 				}),
 			startJobs: startBackgroundJobs,
 			stopJobs: stopBackgroundJobs,
