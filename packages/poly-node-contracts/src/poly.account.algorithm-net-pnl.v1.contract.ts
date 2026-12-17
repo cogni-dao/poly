@@ -137,6 +137,8 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 				.array(
 					z.object({
 						conditionId: z.string(),
+						/** Latest held-token resolution time, in UTC, at database precision. */
+						resolvedAt: IsoTimestampSchema,
 						version: z.string().nullable(),
 						config: z.string().nullable(),
 						plannerDigest: z.string().nullable(),

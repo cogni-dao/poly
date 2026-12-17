@@ -373,6 +373,7 @@ describe("poly-algorithm-evaluation graph boundary", () => {
 describe("maker review v2", () => {
 	const row = {
 		conditionId: "synthetic-a",
+		resolvedAt: "2025-12-30T00:00:00.000000Z",
 		version: "v1",
 		config: "config",
 		plannerDigest: "digest",
@@ -385,9 +386,18 @@ describe("maker review v2", () => {
 		oneSided: false,
 	};
 	const input = {
-		rows: [row, { ...row, conditionId: "synthetic-b", netUsdc: "1" }],
+		rows: [
+			row,
+			{
+				...row,
+				conditionId: "synthetic-b",
+				netUsdc: "1",
+				resolvedAt: "2025-12-29T00:00:00.000000Z",
+			},
+		],
 		previous: null,
 		now: "2026-01-01T00:00:00.000Z",
+		windowStart: "2025-12-28T00:00:00.000000Z",
 		plannerDigest: "digest",
 		observationId: "synthetic-observation",
 	};
@@ -421,15 +431,88 @@ describe("maker review v2", () => {
 				rows: [row],
 				previous: result.state,
 			}).kind,
-		).toBe("skip");
+		).toBe("gap");
 		expect(
 			prepareMakerReview({
 				...input,
-				rows: [{ ...row, feesUsdc: "2" }],
+				rows: [{ ...row, feesUsdc: "2" }, input.rows[1]],
 				previous: result.state,
 			}).kind,
 		).toBe("review");
 	});
+	it("suppresses only proven expiry at microsecond precision and checkpoints reappearance", async () => {
+		const { prepareMakerReview } = await import("../src");
+		const first = prepareMakerReview(input);
+		if (first.kind !== "review") throw Error("expected review");
+		const boundary = {
+			...input,
+			previous: first.state,
+			rows: [row],
+			windowStart: "2025-12-29T00:00:00.000000Z",
+		};
+		expect(prepareMakerReview(boundary)).toMatchObject({
+			kind: "gap",
+			reason: "settlement disappeared before expiry",
+		});
+		const expired = prepareMakerReview({
+			...boundary,
+			windowStart: "2025-12-29T00:00:00.000001Z",
+		});
+		expect(expired.kind).toBe("skip");
+		if (expired.kind !== "skip" || !expired.state)
+			throw Error("expected expiry checkpoint");
+		const reappeared = prepareMakerReview({
+			...input,
+			previous: expired.state,
+			windowStart: "2025-12-29T00:00:00.000001Z",
+			rows: [
+				row,
+				{
+					...row,
+					conditionId: "synthetic-b",
+					netUsdc: "1",
+					resolvedAt: "2025-12-29T00:00:00.000002Z",
+				},
+			],
+		});
+		expect(reappeared.kind).toBe("review");
+	});
+	it("refreshes timestamp-only corrections and fails closed on legacy provenance", async () => {
+		const { prepareMakerReview } = await import("../src");
+		const first = prepareMakerReview(input);
+		if (first.kind !== "review") throw Error("expected review");
+		const revised = prepareMakerReview({
+			...input,
+			previous: first.state,
+			rows: [
+				row,
+				{ ...input.rows[1], resolvedAt: "2025-12-29T00:00:00.000002Z" },
+			],
+		});
+		if (revised.kind !== "skip" || !revised.state)
+			throw Error("expected refreshed checkpoint");
+		expect(
+			prepareMakerReview({
+				...input,
+				previous: revised.state,
+				rows: [row],
+				windowStart: "2025-12-29T00:00:00.000001Z",
+			}),
+		).toMatchObject({
+			kind: "gap",
+			reason: "settlement disappeared before expiry",
+		});
+		const {
+			resolvedAtByCondition: _old,
+			windowStart: _start,
+			...legacy
+		} = first.state;
+		expect(prepareMakerReview({ ...input, previous: legacy })).toMatchObject({
+			kind: "gap",
+			reason: "prior settlement provenance unavailable",
+		});
+	});
+
 	it("rejects invented evidence and missing lineage", async () => {
 		const { prepareMakerReview, finishMakerReview } = await import("../src");
 		expect(prepareMakerReview({ ...input, plannerDigest: "other" }).kind).toBe(
@@ -681,7 +764,12 @@ describe("maker review v2", () => {
 				previous,
 				rows: [
 					{ ...row, netUsdc: "-5.0000" },
-					{ ...row, conditionId: "synthetic-b", netUsdc: "1" },
+					{
+						...row,
+						conditionId: "synthetic-b",
+						netUsdc: "1",
+						resolvedAt: "2025-12-29T00:00:00.000000Z",
+					},
 				],
 			}).kind,
 		).toBe("skip");

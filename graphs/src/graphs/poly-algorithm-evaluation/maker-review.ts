@@ -62,9 +62,23 @@ function normalized(value: string): string {
 	return `${units}:${scale}`;
 }
 const decimal = z.string().regex(decimalPattern).max(256);
+// UTC timestamps are compared at full input precision; Date.parse truncates SQL microseconds.
+function compareUtc(a: string, b: string): number {
+	const secondsA = a.slice(0, 19),
+		secondsB = b.slice(0, 19);
+	if (secondsA !== secondsB) return secondsA < secondsB ? -1 : 1;
+	const fraction = (value: string) => value.slice(19, -1).replace(/^\./, "");
+	const x = fraction(a),
+		y = fraction(b),
+		length = Math.max(x.length, y.length);
+	const left = x.padEnd(length, "0"),
+		right = y.padEnd(length, "0");
+	return left === right ? 0 : left < right ? -1 : 1;
+}
 const rowSchema = z
 	.object({
 		conditionId: z.string().min(1),
+		resolvedAt: z.string().datetime(),
 		version: z.string().nullable(),
 		config: z.string().nullable(),
 		plannerDigest: z.string().nullable(),
@@ -96,6 +110,8 @@ const stateSchema = z
 	.object({
 		version: z.literal(2),
 		fingerprints: z.record(z.string()),
+		resolvedAtByCondition: z.record(z.string().datetime()).optional(),
+		windowStart: z.string().datetime().optional(),
 		pending: z.array(z.unknown()).max(32),
 		predictions: z.array(predictionSchema).max(32),
 		lastReview: z.unknown().optional(),
@@ -177,9 +193,13 @@ export function prepareMakerReview(input: {
 	rows: Row[];
 	previous: unknown;
 	now: string;
+	windowStart: string;
 	plannerDigest: string;
 	observationId: string;
-}): MakerReview | { kind: "skip" | "gap"; reason: string } {
+}):
+	| MakerReview
+	| { kind: "skip"; reason: string; state?: MakerReviewState }
+	| { kind: "gap"; reason: string } {
 	const parsed = z.array(rowSchema).max(512).safeParse(input.rows);
 	const previous =
 		input.previous == null
@@ -197,6 +217,7 @@ export function prepareMakerReview(input: {
 		!parsed.success ||
 		!previous.success ||
 		!Number.isFinite(Date.parse(input.now)) ||
+		!z.string().datetime().safeParse(input.windowStart).success ||
 		!input.plannerDigest ||
 		!input.observationId
 	)
@@ -204,11 +225,45 @@ export function prepareMakerReview(input: {
 	const rows = parsed.data;
 	if (new Set(rows.map((r) => r.conditionId)).size !== rows.length)
 		return { kind: "gap", reason: "duplicate conditions" };
+	const previousIds = Object.keys(previous.data.fingerprints);
+	const priorResolution = previous.data.resolvedAtByCondition;
+	if (
+		previousIds.length &&
+		(!priorResolution ||
+			!previous.data.windowStart ||
+			previousIds.some((id) => !priorResolution[id]))
+	)
+		return { kind: "gap", reason: "prior settlement provenance unavailable" };
+	if (
+		previous.data.windowStart &&
+		compareUtc(input.windowStart, previous.data.windowStart) < 0
+	)
+		return { kind: "gap", reason: "window start moved backwards" };
+	if (rows.some((r) => compareUtc(r.resolvedAt, input.windowStart) < 0))
+		return { kind: "gap", reason: "settlement outside current window" };
+	const resolvedAtByCondition = Object.fromEntries(
+		rows.map((r) => [hash(r.conditionId), r.resolvedAt]),
+	);
+	const currentIds = new Set(Object.keys(resolvedAtByCondition));
+	const resolutionChanged = rows.some((r) => {
+		const prior = priorResolution?.[hash(r.conditionId)];
+		return prior !== undefined && compareUtc(prior, r.resolvedAt) !== 0;
+	});
+	const disappeared = previousIds.filter((id) => !currentIds.has(id));
+	if (
+		disappeared.some(
+			(id) =>
+				!priorResolution?.[id] ||
+				compareUtc(priorResolution[id], input.windowStart) >= 0,
+		)
+	)
+		return { kind: "gap", reason: "settlement disappeared before expiry" };
 	const fingerprints = Object.fromEntries(
 		rows.map((r) => [
 			hash(r.conditionId),
 			hash({
 				...r,
+				resolvedAt: undefined,
 				netUsdc: normalized(r.netUsdc),
 				buyCostUsdc: normalized(r.buyCostUsdc),
 				feesUsdc: normalized(r.feesUsdc),
@@ -227,8 +282,22 @@ export function prepareMakerReview(input: {
 		(p) =>
 			p.status === "pending" && Date.parse(p.dueAt) <= Date.parse(input.now),
 	);
-	if (!changed && !due)
-		return { kind: "skip", reason: "no changed conditions or due predictions" };
+	if (!changed && !due) {
+		return disappeared.length ||
+			resolutionChanged ||
+			previous.data.windowStart !== input.windowStart
+			? {
+					kind: "skip",
+					reason: "settlement provenance updated",
+					state: {
+						...previous.data,
+						fingerprints,
+						resolvedAtByCondition,
+						windowStart: input.windowStart,
+					},
+				}
+			: { kind: "skip", reason: "no changed conditions or due predictions" };
+	}
 	const groups = new Map<string, Row[]>();
 	for (const row of rows) {
 		if (
@@ -320,7 +389,12 @@ export function prepareMakerReview(input: {
 				.slice(0, 4),
 			now: input.now,
 		},
-		state: { ...previous.data, fingerprints },
+		state: {
+			...previous.data,
+			fingerprints,
+			resolvedAtByCondition,
+			windowStart: input.windowStart,
+		},
 	};
 }
 

@@ -283,7 +283,7 @@ export function algorithmNetPnlSelect(args: {
 			FROM fv WHERE ${args.includeMarkets === true} GROUP BY condition_id
 		),
 		market_rows AS (
-			SELECT tok.condition_id, max(ml.version) AS version, max(ml.config) AS config, max(ml.planner_digest) AS planner_digest,
+			SELECT tok.condition_id, max(tok.resolved_at) AS resolved_at, max(ml.version) AS version, max(ml.config) AS config, max(ml.planner_digest) AS planner_digest,
 				sum(fills) AS fills, sum(buy_cost) AS buy_cost, sum(fees) AS fees,
 				sum(COALESCE((buy_shares - sell_shares) * payout, 0) + sell_proceeds - buy_cost - fees) AS net,
 				count(*) FILTER (WHERE token_id IS NOT NULL AND buy_shares > 0) = 1 AS one_sided,
@@ -323,7 +323,7 @@ export function algorithmNetPnlSelect(args: {
 			COALESCE(sum(buy_cost) FILTER (WHERE is_open), 0)::text AS open_cost,
 			CASE WHEN ${args.includeMarkets === true} THEN (
 				SELECT jsonb_build_object('overflow', (SELECT count(*) > 512 FROM market_rows), 'rows', COALESCE(jsonb_agg(jsonb_build_object(
-					'conditionId', condition_id, 'version', version, 'config', config, 'plannerDigest', planner_digest,
+					'conditionId', condition_id, 'resolvedAt', to_char(resolved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'version', version, 'config', config, 'plannerDigest', planner_digest,
 					'fills', fills, 'netUsdc', net::text, 'buyCostUsdc', buy_cost::text, 'feesUsdc', fees::text,
 					'pairedNetUsdc', paired::text, 'residualNetUsdc', (net - paired)::text, 'oneSided', one_sided
 				) ORDER BY condition_id), '[]'::jsonb)) FROM (SELECT * FROM market_rows ORDER BY condition_id LIMIT 512) m

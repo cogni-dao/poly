@@ -12,36 +12,11 @@ const h = vi.hoisted(() => ({
 	release: vi.fn(),
 	prepare: vi.fn(),
 	finish: vi.fn(),
+	authorize: vi.fn(),
 }));
-vi.mock("@/bootstrap/container", () => ({
-	getContainer: () => ({
-		goalMetrics: { read: h.metric },
-		knowledgeStorePort: { getKnowledge: h.knowledge },
-		workItemQuery: { list: h.work },
-		log: {},
-	}),
-	resolveAppDb: vi.fn(),
+vi.mock("@/features/agent-grants/authorization", () => ({
+	authorize: h.authorize,
 }));
-vi.mock("@/bootstrap/algorithm-net-pnl-node-ai-reader", () => ({
-	createNodeAiAlgorithmNetPnlReader: () => h.read,
-}));
-vi.mock("@/bootstrap/ai/maker-review-store", () => ({
-	createMakerReviewStore: () => ({
-		claim: h.claim,
-		save: h.save,
-		release: h.release,
-	}),
-}));
-vi.mock(
-	"@/bootstrap/capabilities/algorithm-net-pnl-calculator",
-	async (importOriginal) => {
-		const original =
-			await importOriginal<
-				typeof import("@/bootstrap/capabilities/algorithm-net-pnl-calculator")
-			>();
-		return { ...original, algorithmNetPnlRefusal: () => null };
-	},
-);
 vi.mock("@cogni/poly-graphs", async (original) => ({
 	...(await original<typeof import("@cogni/poly-graphs")>()),
 	prepareMakerReview: h.prepare,
@@ -49,12 +24,36 @@ vi.mock("@cogni/poly-graphs", async (original) => ({
 	finishMakerReview: h.finish,
 }));
 
-import { beginMakerReview, isMakerReview } from "@/bootstrap/ai/maker-review";
+import {
+	isMakerReview,
+	beginMakerReview as runReview,
+} from "@/features/capability-plane/maker-review";
+import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
+
+const beginMakerReview = (input: {
+	accountId: string;
+	userId: string;
+	runId: string;
+}) =>
+	runReview(
+		{
+			metrics: { read: h.metric } as never,
+			knowledge: { getKnowledge: h.knowledge } as never,
+			workItems: { list: h.work } as never,
+			store: { claim: h.claim, save: h.save, release: h.release },
+			plannerDigest: "46037dc0cb10916235b0bf6daabd09145b240b58",
+			parseParams: (p) => p as never,
+			invalidAggregate: () => false,
+			readAggregate: h.read,
+		},
+		input,
+	);
 
 const accountId = "00000000-0000-4000-8000-000000000001";
 const args = { accountId, userId: "user", runId: "run" };
 const row = {
 	conditionId: "c",
+	resolvedAt: "2026-12-16T00:00:00.000000Z",
 	version: "v1",
 	config: "a",
 	plannerDigest: "46037dc0cb10916235b0bf6daabd09145b240b58",
@@ -229,5 +228,60 @@ describe("maker review host", () => {
 			"knowledge_unavailable",
 		);
 		expect(h.release).toHaveBeenCalledWith("lease");
+	});
+	it("authorizes inside each injected transaction before the store operation", async () => {
+		const tx = {};
+		const persistence = {
+			transaction: async (fn: (value: never) => Promise<unknown>) =>
+				fn(tx as never),
+			claim: h.claim,
+			save: h.save,
+			release: h.release,
+		};
+		const store = createMakerReviewStore({
+			persistence: persistence as never,
+			accountId,
+			principalId: "principal",
+		});
+		h.authorize.mockResolvedValueOnce(null);
+		await expect(store.claim()).rejects.toThrow("authority_unavailable");
+		expect(h.claim).not.toHaveBeenCalled();
+		h.authorize.mockResolvedValueOnce({});
+		await store.claim();
+		expect(h.claim).toHaveBeenCalledWith(tx);
+	});
+	it("checkpoints expired settlement changes with a recoverable receipt before acknowledgement", async () => {
+		const state = {
+			version: 2,
+			fingerprints: {},
+			resolvedAtByCondition: {},
+			windowStart: "2026-12-10T00:00:00Z",
+			pending: [],
+			predictions: [],
+		};
+		h.prepare.mockReturnValue({
+			kind: "skip",
+			reason: "settlement provenance updated",
+			state,
+		});
+		const result = await beginMakerReview(args);
+		expect(h.prepare).toHaveBeenCalledWith(
+			expect.objectContaining({
+				windowStart: "2026-12-10T00:00:00Z",
+				rows: [row],
+			}),
+		);
+		if (result.kind !== "replay") throw Error("expected durable receipt");
+		expect(h.save).toHaveBeenCalledWith(
+			"lease",
+			expect.objectContaining({
+				pendingReceipt: expect.objectContaining({
+					userId: "user",
+					runId: "run",
+				}),
+			}),
+		);
+		await result.ack();
+		expect(h.save).toHaveBeenLastCalledWith("lease", state);
 	});
 });
