@@ -252,24 +252,24 @@ async function* runCodexExec(params: {
         }
         case "turn.failed": {
           callLog.error(
-            { durationMs: Date.now() - startMs },
+            { error: event.error.message, durationMs: Date.now() - startMs },
             "Codex turn failed"
           );
           // Settle deferred BEFORE yielding done — consumer breaks loop on done,
           // which calls generator.return() and skips any code after the last yield.
-          onError(new Error("Codex turn failed"));
-          yield { type: "error", error: "Codex turn failed" } as ChatDeltaEvent;
+          onError(new Error(`Codex turn failed: ${event.error.message}`));
+          yield { type: "error", error: event.error.message } as ChatDeltaEvent;
           yield { type: "done" } as ChatDeltaEvent;
           return;
         }
         case "error": {
           callLog.error(
-            { durationMs: Date.now() - startMs },
+            { error: event.message, durationMs: Date.now() - startMs },
             "Codex stream error"
           );
           // Settle deferred BEFORE yielding done (see turn.failed comment).
-          onError(new Error("Codex stream error"));
-          yield { type: "error", error: "Codex stream error" } as ChatDeltaEvent;
+          onError(new Error(`Codex error: ${event.message}`));
+          yield { type: "error", error: event.message } as ChatDeltaEvent;
           yield { type: "done" } as ChatDeltaEvent;
           return;
         }
@@ -312,14 +312,15 @@ async function* runCodexExec(params: {
     });
 
     yield { type: "done" } as ChatDeltaEvent;
-  } catch {
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     callLog.error(
-      { durationMs: Date.now() - startMs },
+      { error: message, durationMs: Date.now() - startMs },
       "Codex LLM call failed"
     );
     // Settle deferred BEFORE yielding done (see turn.failed comment).
-    onError(new Error("Codex LLM call failed"));
-    yield { type: "error", error: "Codex LLM call failed" } as ChatDeltaEvent;
+    onError(error);
+    yield { type: "error", error: message } as ChatDeltaEvent;
     yield { type: "done" } as ChatDeltaEvent;
   } finally {
     rm(tempDir, { recursive: true, force: true }).catch(() => {});

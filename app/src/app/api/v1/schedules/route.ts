@@ -26,6 +26,7 @@ import { overviewQuery } from "@/contracts/schedules.overview.v1.contract";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { isMakerReview } from "@/features/capability-plane/maker-review";
 import {
   InvalidCronExpressionError,
   InvalidTimezoneError,
@@ -123,6 +124,22 @@ export const POST = wrapRouteHandlerWithLogging(
 
       // Validate with contract
       const input = schedulesCreateOperation.input.parse(body);
+
+      // The schedule grant is created below; check the same opt-in before any write.
+      if (isMakerReview(input.graphId, input.input, "schedule")) {
+        const modelRef = input.input.modelRef;
+        if (
+          !modelRef ||
+          typeof modelRef !== "object" ||
+          !("providerKey" in modelRef) ||
+          modelRef.providerKey !== "platform"
+        ) {
+          return NextResponse.json(
+            { error: "Maker review schedules require a platform model" },
+            { status: 400 }
+          );
+        }
+      }
 
       if (!sessionUser) throw new Error("sessionUser required");
 

@@ -630,6 +630,16 @@ describe("maker review v2", () => {
 				],
 			}),
 		);
+		const reconsider = prepareMakerReview({
+			...input,
+			previous: checked.state,
+			rows: [{ ...row, netUsdc: "-6" }, input.rows[1]],
+			observationId: "changed",
+		});
+		if (reconsider.kind !== "review") throw Error("expected reconsideration");
+		expect(reconsider.packet.predictions.map((p) => p.test)).toEqual([
+			"synthetic test",
+		]);
 		expect(
 			prepareMakerReview({
 				...input,
@@ -701,6 +711,61 @@ describe("maker review v2", () => {
 				}),
 			),
 		).toThrow(/future/);
+	});
+	it("retires an unpredicted finding only on comparable corrected evidence", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const first = prepareMakerReview(input);
+		if (first.kind !== "review") throw Error("expected review");
+		const id = first.packet.patterns[0]?.id;
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			causeClass: "original",
+			evidenceIds: [
+				id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+				"matching-work",
+			],
+			claim: "possible loss",
+			alternative: "noise",
+			estimatedRecovery: "unknown",
+			effort: "low",
+			blockers: "none",
+			falsifier: "no loss",
+			nextMeasurement: "next",
+		};
+		const initial = finishMakerReview(first, JSON.stringify(report));
+		const corrected = prepareMakerReview({
+			...input,
+			previous: initial.state,
+			rows: [{ ...row, netUsdc: "6" }, input.rows[1]],
+			observationId: "corrected",
+		});
+		if (corrected.kind !== "review") throw Error("expected review");
+		const result = finishMakerReview(
+			corrected,
+			JSON.stringify({
+				...report,
+				verdict: "no_change",
+				causeClass: "unknown",
+			}),
+		);
+		expect(result.state.pending).toHaveLength(0);
+		expect(result.state.lastReview).toMatchObject({
+			dispositions: [{ causeClass: "original", disposition: "abandon" }],
+		});
+		const missing = { ...corrected, comparablePatterns: [] };
+		expect(
+			finishMakerReview(
+				missing,
+				JSON.stringify({ ...report, verdict: "gap", causeClass: "unknown" }),
+			).state.pending,
+		).toHaveLength(1);
 	});
 	it("refreshes a full same-cause queue and projects only bounded incumbent evidence", async () => {
 		const { prepareMakerReview, finishMakerReview } = await import("../src");

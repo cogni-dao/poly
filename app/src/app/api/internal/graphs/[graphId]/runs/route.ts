@@ -354,7 +354,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         cached.ok ? undefined : "Graph execution failed",
         cached.ok ? undefined : (cached.errorCode ?? "internal"),
       );
-      log.info(
+      if (!makerReview) log.info(
         { idempotencyKey, runId: cached.runId, ok: cached.ok },
         "Returning cached result",
       );
@@ -398,7 +398,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         // starting Temporal. This workflow owns the pending record.
         requestAlreadyClaimed = !sharedChat;
       } else {
-        log.info(
+        if (!makerReview) log.info(
           { idempotencyKey, runId: pending.runId },
           "Execution already in progress",
         );
@@ -560,7 +560,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         ? input.chatWorkflowId
         : undefined;
 
-    log.info(
+    if (!makerReview) log.info(
       { graphId, runId, executionGrantId, idempotencyKey, traceId },
       "Starting scheduled graph execution",
     );
@@ -638,7 +638,14 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       );
     }
 
-    log.info(
+    if (makerReview && modelRef.providerKey !== "platform") {
+      return NextResponse.json(
+        { error: "Maker review requires the platform model provider" },
+        { status: 400 },
+      );
+    }
+
+    if (!makerReview) log.info(
       {
         providerKey: modelRef.providerKey,
         modelId: modelRef.modelId,
@@ -1027,7 +1034,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
                 { phase: "assistant_persist" },
                 performance.now() - assistantPersistStartMs,
               );
-              log.info(
+              if (!makerReview) log.info(
                 {
                   reqId: chatRequestId ?? ctx.reqId,
                   stateKey,
@@ -1051,7 +1058,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
                   "Redis expiry after terminal publication failed",
                 );
               }
-              log.info(
+              if (!makerReview) log.info(
                 {
                   reqId: chatRequestId ?? ctx.reqId,
                   stateKey,

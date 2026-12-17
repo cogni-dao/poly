@@ -229,16 +229,20 @@ function SchedulesView({ visible }: { visible: boolean }) {
     },
   });
 
+  const makerDuty =
+    selectedAgent === "langgraph:poly-algorithm-evaluation" &&
+    selectedCron === "10 * * * *";
+
   const handleCreate = () => {
     if (!prompt.trim() || !selectedAgent || !selectedCron || !selectedModelRef)
       return;
+    if (makerDuty && selectedModelRef.providerKey !== "platform") return;
     createMutation.mutate({
       graphId: selectedAgent,
       input: {
         messages: [{ role: "user", content: prompt.trim() }],
         modelRef: selectedModelRef,
-        ...(selectedAgent === "langgraph:poly-algorithm-evaluation" &&
-        selectedCron === "10 * * * *"
+        ...(makerDuty
           ? { _meta: { purpose: "poly-maker-review-v2", version: 2 } }
           : {}),
       },
@@ -276,6 +280,9 @@ function SchedulesView({ visible }: { visible: boolean }) {
     }
   }, [visible, schedulesData, changingPage, offset, total, filter, navigate]);
   const models = modelsData?.models ?? [];
+  const platformModels = models.filter(
+    (model) => model.ref.providerKey === "platform"
+  );
   const defaultModelId = modelsData?.defaultRef?.modelId ?? "";
   const hasAgents = agents.length > 0;
   const hasModels = models.length > 0;
@@ -284,6 +291,7 @@ function SchedulesView({ visible }: { visible: boolean }) {
     selectedAgent &&
     selectedCron &&
     selectedModelRef &&
+    (!makerDuty || selectedModelRef.providerKey === "platform") &&
     hasAgents &&
     hasModels;
 
@@ -381,8 +389,7 @@ function SchedulesView({ visible }: { visible: boolean }) {
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
               />
-              {selectedAgent === "langgraph:poly-algorithm-evaluation" &&
-                selectedCron === "10 * * * *" && (
+              {makerDuty && (
                   <p className="text-muted-foreground text-sm">
                     This maker review uses its own evidence and ignores the
                     prompt.
@@ -418,12 +425,40 @@ function SchedulesView({ visible }: { visible: boolean }) {
             {/* Model Select */}
             <div>
               <div className="mb-2 font-medium text-sm">Model</div>
-              <ModelPicker
-                models={models}
-                value={selectedModelRef?.modelId || defaultModelId}
-                onValueChange={setSelectedModelRef}
-                disabled={!hasModels}
-              />
+              {makerDuty ? (
+                <>
+                  <Select
+                    value={selectedModelRef?.providerKey === "platform" ? selectedModelRef.modelId : ""}
+                    onValueChange={(id) => {
+                      const model = platformModels.find(
+                        (item) => item.ref.modelId === id
+                      );
+                      if (model) setSelectedModelRef(model.ref);
+                    }}
+                  >
+                    <SelectTrigger aria-label="Model">
+                      <SelectValue placeholder="Select a platform model" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {platformModels.map((model) => (
+                        <SelectItem key={model.ref.modelId} value={model.ref.modelId}>
+                          {model.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-muted-foreground text-sm">
+                    Maker review requires a platform model.
+                  </p>
+                </>
+              ) : (
+                <ModelPicker
+                  models={models}
+                  value={selectedModelRef?.modelId || defaultModelId}
+                  onValueChange={setSelectedModelRef}
+                  disabled={!hasModels}
+                />
+              )}
             </div>
 
             {/* Frequency Select */}
