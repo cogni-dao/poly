@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 import { describe, expect, it } from "vitest";
 import {
+	buildScorecard,
 	collect,
 	keyForOrigin,
 	type Run,
@@ -164,6 +165,33 @@ describe("maker scorecard", () => {
 		expect(result).toContain("skips GAP");
 		expect(result).toContain("first_order excluded");
 	});
+	it("reports matching reason codes for fees, denied reads, lineage and sizes", () => {
+		const attempts = [{ requestCursor: null, response: page([]) }];
+		const fee = buildScorecard(run, {
+			pnl: { ...pnl, settled: { ...pnl.settled, unknown_fee_fills: 1 } },
+			attemptPages: attempts,
+		});
+		expect(fee.text).toContain("settled net GAP (fee_basis_unavailable)");
+		expect(fee.coverage.economics).toBe("fee_basis_unavailable");
+		const denied = buildScorecard(run, {
+			pnl: null,
+			pnlReason: "HTTP 403",
+			attemptPages: null,
+		});
+		expect(denied.text).toContain("settled net GAP (HTTP 403)");
+		expect(denied.coverage.placements).toBe("HTTP 403");
+		const mismatch = buildScorecard(run, {
+			pnl: { ...pnl, lineage: { ...pnl.lineage, complete: false } },
+			attemptPages: attempts,
+		});
+		expect(mismatch.coverage.economics).toBe("lineage_mismatch");
+		const size = buildScorecard(run, {
+			pnl: { ...pnl, activity: { ...pnl.activity, sizes_complete: false } },
+			attemptPages: attempts,
+		});
+		expect(size.coverage.size).toBe("size_unavailable");
+	});
+
 	it("withholds cohort counts when rollover or cutoff is unproven", () => {
 		const report = scorecard(run, {
 			pnl: {
@@ -172,7 +200,7 @@ describe("maker scorecard", () => {
 			},
 			attemptPages: [{ requestCursor: null, response: page([]) }],
 		});
-		expect(report).toContain("filled orders GAP (cutoff or rollover unproven)");
+		expect(report).toContain("filled orders GAP (cohort_cutoff_unproven)");
 	});
 
 	it("uses only complete same-mode account positions at the exact cutoff", () => {
@@ -210,9 +238,7 @@ describe("maker scorecard", () => {
 			pnl: { ...pnl, activity: { ...pnl.activity, open_cost_complete: false } },
 			attemptPages: [{ requestCursor: null, response: page([]) }],
 		});
-		expect(missing).toContain(
-			"unsettled buy cost GAP (incomplete open fills or cutoff)",
-		);
+		expect(missing).toContain("unsettled buy cost GAP (open_cost_unavailable)");
 		const stale = scorecard(run, {
 			pnl: { ...pnl, activity: { ...pnl.activity, as_of_complete: false } },
 			attemptPages: [{ requestCursor: null, response: page([]) }],
@@ -228,7 +254,7 @@ describe("maker scorecard", () => {
 				{ requestCursor: null, response: { ...page([attempt]), until: "bad" } },
 			],
 		});
-		expect(result).toContain("size GAP–GAP");
+		expect(result).toContain("size GAP (size_unavailable)");
 		expect(result).toContain("skips GAP");
 	});
 	it("collects bounded pages with a frozen cursor and mode", async () => {

@@ -44,21 +44,24 @@ export interface Evidence {
 	controlsReason?: string | undefined;
 }
 
-export function scorecard(run: Run, evidence: Evidence): string {
+export function buildScorecard(
+	run: Run,
+	evidence: Evidence,
+): { text: string; coverage: Record<string, string> } {
 	const pnl = obj(evidence.pnl),
 		settled = obj(pnl.settled),
 		open = obj(pnl.open),
 		activity = obj(pnl.activity),
 		lineage = obj(pnl.lineage);
-	const isolated =
+	const scoped =
 		pnl.billing_account_id === run.account &&
 		pnl.algorithm_id === ALGORITHM &&
 		pnl.mode === run.mode &&
 		pnl.window_start === run.start &&
 		pnl.window_end === run.end &&
 		Array.isArray(pnl.modes) &&
-		pnl.modes.every((m) => m === run.mode) &&
-		activity.as_of_complete === true &&
+		pnl.modes.every((m) => m === run.mode);
+	const lineageOk =
 		lineage.complete === true &&
 		Array.isArray(lineage.assignment_ids) &&
 		lineage.assignment_ids.every(
@@ -66,6 +69,17 @@ export function scorecard(run: Run, evidence: Evidence): string {
 		) &&
 		lineage.algorithm_version_id === run.algoVersion &&
 		lineage.config_hash === run.configDigest;
+	const isolated = scoped && activity.as_of_complete === true && lineageOk;
+	const scopeReason = !evidence.pnl
+		? (evidence.pnlReason ?? "pnl_read_unavailable")
+		: !scoped
+			? "scope_mismatch"
+			: !lineageOk
+				? "lineage_mismatch"
+				: activity.as_of_complete !== true
+					? "cutoff_unproven"
+					: null;
+
 	const complete =
 		isolated &&
 		settled.lookback_complete === true &&
@@ -181,19 +195,92 @@ export function scorecard(run: Run, evidence: Evidence): string {
 		num(execution.live_position_count) === execution.live_positions.length
 			? num(execution.live_position_count)
 			: null;
+	const economicsReason =
+		scopeReason ??
+		(settled.lookback_complete !== true
+			? "history_incomplete"
+			: typeof pnl.read_at !== "string" ||
+					Date.parse(pnl.read_at) < Date.parse(run.end) ||
+					(pnl.outcomes_as_of !== null &&
+						(typeof pnl.outcomes_as_of !== "string" ||
+							Date.parse(pnl.outcomes_as_of) > Date.parse(run.end)))
+				? "cutoff_unproven"
+				: num(settled.unknown_fee_fills) !== 0
+					? "fee_basis_unavailable"
+					: num(settled.fill_size_unknown) !== 0
+						? "fill_size_unavailable"
+						: num(settled.net_short_tokens) !== 0
+							? "net_short"
+							: num(settled.outcome_conflicts) !== 0
+								? "outcome_conflict"
+								: num(settled.lookback_truncated) !== 0
+									? "history_incomplete"
+									: net === null
+										? "settlement_unavailable"
+										: "available");
+	const activityReason =
+		scopeReason ??
+		(activity.execution_window_complete !== true
+			? "cohort_cutoff_unproven"
+			: fills === null || filledMarkets === null
+				? "cohort_data_unavailable"
+				: "available");
+	const sizeReason =
+		scopeReason ??
+		(activity.sizes_complete !== true || min === null || max === null
+			? "size_unavailable"
+			: "available");
+	const placedReason =
+		scopeReason ??
+		(placed === null ? "placement_data_unavailable" : "available");
+	const costReason =
+		scopeReason ??
+		(settled.lookback_complete !== true
+			? "history_incomplete"
+			: activity.open_cost_complete !== true || cost === null
+				? "open_cost_unavailable"
+				: "available");
+	const attemptsReason = valid
+		? "available"
+		: (evidence.attemptsReason ?? "attempts_incomplete");
+	const coverage = {
+		economics: economicsReason,
+		cohort: activityReason,
+		placements: placedReason,
+		size: sizeReason,
+		openCost: costReason,
+		attempts: attemptsReason,
+		positions:
+			positions === null
+				? (evidence.portfolioReason ?? "position_cutoff_unavailable")
+				: "available",
+		fidelity: "not_measured",
+		openOrders: "venue_readback_unavailable",
+		pairCost: "inputs_unavailable",
+		residualPnl: "inputs_unavailable",
+		cancelLatency: "samples_unavailable",
+		markout60s: "tape_unavailable",
+		cells: "per_condition_coverage_unavailable",
+	};
+	const measured = (value: number | null, reason: string): string =>
+		value === null ? `GAP (${show(reason)})` : show(value);
 	const takeaway =
 		run.stopPolicy === "first_order"
 			? "first_order excluded from profitability comparisons"
 			: net === null
 				? "insufficient complete isolated economics, investigate gaps"
 				: `settled net ${net} USDC, assess only against a matched arm`;
-	return [
+	const text = [
 		`Identity — ${show(run.description)} | ${run.mode} | ${ALGORITHM} | ${run.algoVersion.slice(0, 15)}`,
 		`Window/settings — ${Number(((Date.parse(run.end) - Date.parse(run.start)) / 60000).toFixed(2))} min (window, lifecycle GAP) | seed ${run.seed ? `${run.seed.amountUsdc} USDC declared (${show(run.seed.provenance)})` : "GAP (unavailable)"} | declared ${show(run.settings)} | config ${run.configDigest.slice(0, 15)} | stop ${show(run.stopPolicy)}`,
-		`Activity — order-time cohort filled markets ${show(filledMarkets)} | filled orders ${show(fills)}${fills === null ? " (cutoff or rollover unproven)" : " (state at cutoff)"} | placed ${show(placed)} | account positions ${show(positions)}${positions === null ? " (cutoff or scope unavailable)" : " (snapshot at cutoff)"} | skips ${show(skips)} | size ${show(min)}–${show(max)} USDC`,
-		`Economics/risk — settled net ${show(net)} USDC | net/settled market ${show(net !== null && markets !== null && markets > 0 ? Number((net / markets).toFixed(6)) : null)} | unsettled buy cost ${show(cost)}${cost === null ? " (incomplete open fills or cutoff)" : " (in-lookback)"} | unmatched cost GAP (missing legs) | 60s markout GAP (tape unavailable, n GAP)`,
+		`Activity — orders placed in window, cohort filled markets ${measured(filledMarkets, activityReason)} | filled orders ${measured(fills, activityReason)}${fills === null ? "" : " (state at cutoff)"} | placed ${measured(placed, placedReason)} | account positions ${show(positions)}${positions === null ? " (cutoff or scope unavailable)" : " (snapshot at cutoff)"} | skips ${show(skips)} | size ${min === null || max === null ? `GAP (${show(sizeReason)})` : `${min}–${max}`} USDC`,
+		`Economics/risk — settled net ${measured(net, economicsReason)} USDC | net/settled market ${measured(net !== null && markets !== null && markets > 0 ? Number((net / markets).toFixed(6)) : null, economicsReason === "available" ? "no_settled_markets" : economicsReason)} | unsettled buy cost ${measured(cost, costReason)}${cost === null ? "" : " (in-lookback)"} | unmatched cost GAP (missing legs) | 60s markout GAP (tape unavailable, n GAP)`,
 		`Takeaway — ${takeaway} | fidelity GAP (unverified) | open orders GAP (venue readback unavailable)${valid ? "" : ` | attempts GAP (${show(evidence.attemptsReason ?? "incomplete or inconsistent")})`}`,
 	].join("\n");
+	return { text, coverage };
+}
+export function scorecard(run: Run, evidence: Evidence): string {
+	return buildScorecard(run, evidence).text;
 }
 const allowed = [
 	"https://poly.cognidao.org",
@@ -353,7 +440,7 @@ async function main() {
 	const evidence = origin
 		? await collect(run, origin, key ?? "")
 		: (obj(input.evidence) as unknown as Evidence);
-	const text = scorecard(run, evidence);
+	const { text, coverage } = buildScorecard(run, evidence);
 	if (json)
 		console.log(
 			JSON.stringify(
@@ -361,31 +448,7 @@ async function main() {
 					run,
 					scorecard: text.split("\n"),
 					evidence,
-					coverage: {
-						pnl: evidence.pnl
-							? "inspect lineage and cutoff"
-							: (evidence.pnlReason ?? "unavailable"),
-						attempts: evidence.attemptsReason ?? "inspect page completeness",
-						portfolio:
-							evidence.portfolioReason ??
-							(evidence.portfolio
-								? "saved account snapshot, cutoff and mode not proven"
-								: "unavailable"),
-						controls:
-							evidence.controlsReason ??
-							(evidence.controls
-								? "saved control, digest not verified"
-								: "unavailable"),
-						executionWindow:
-							"order-time cohort only; inspect scorecard for cutoff and rollover coverage",
-						openOrders: "venue readback unavailable",
-						fidelity: "not measured",
-						pairCost: "inputs unavailable",
-						residualPnl: "inputs unavailable",
-						cancelLatency: "samples unavailable",
-						markout60s: "tape unavailable",
-						cells: "per-condition coverage unavailable",
-					},
+					coverage,
 				},
 				null,
 				2,

@@ -348,12 +348,6 @@ export function algorithmNetPnlSelect(args: {
             (SELECT now() >= ${end}
                 AND COALESCE((SELECT bool_and(created_at >= ${start} AND updated_at >= ${start} AND updated_at < ${end}) FROM orders), true)
                 AND NOT EXISTS (SELECT 1 FROM f WHERE order_id IS NULL)
-                AND NOT EXISTS (SELECT 1 FROM ${f} earlier
-                    WHERE earlier.billing_account_id = ${args.accountId}
-                        AND earlier.algorithm_id = ${args.algorithmId}
-                        AND earlier.mode = ${args.mode}
-                        AND earlier.observed_at < ${start}
-                        AND earlier.updated_at >= ${start})
                 AND COALESCE((SELECT bool_and(shares_known AND (NOT COALESCE(filled, false) OR
                     (filled_conditions = 1 AND condition_id IS NOT NULL AND condition_id <> ''))) FROM activity_orders), true)) AS activity_execution_complete,
             (SELECT count(*) FROM activity_orders) AS activity_placed,
