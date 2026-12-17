@@ -83,6 +83,8 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 	// stream rather than two (CAPABILITY_DEFINED_ONCE).
 	"poly.account.portfolio-snapshot.v1":
 		EVENT_NAMES.POLY_WALLET_DASHBOARD_COMPLETE,
+	"poly.account.maker-risk-exposure.v1":
+		EVENT_NAMES.POLY_ACCOUNT_MAKER_RISK_EXPOSURE_COMPLETE,
 	"poly.account.maker-ledger-snapshot.v1":
 		EVENT_NAMES.POLY_ACCOUNT_MAKER_LEDGER_SNAPSHOT_COMPLETE,
 };

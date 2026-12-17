@@ -11,6 +11,7 @@
  * @public
  */
 
+export { readMakerConditionExposure } from "./algorithm-exposure";
 export {
 	CANCEL_LATENCY_MIN_SAMPLES,
 	CANCEL_LATENCY_WINDOW,

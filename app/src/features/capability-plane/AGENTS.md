@@ -41,6 +41,7 @@ the principal it carries.
   median, both within-threshold shares, follow rate, fee share) and run
   freshness. The dashboard Closed view and the KPI `poly.market-delta@2`
   (as `node-ai`) are its clients; it calls no data API.
+- `makerRiskExposureAccountReadHandler(environment)` — authorized one-condition maker risk groups in a repeatable-read snapshot; missing control, overflow and SQL timeout fail unavailable.
 - `algorithmNetPnlAccountReadHandler` (`algorithm-net-pnl-handler.ts`) —
   `poly.account.algorithm-net-pnl.v1` (task.1791071044): realized net P&L after
   fees of one algorithm in one account over a window, from the order ledger and
