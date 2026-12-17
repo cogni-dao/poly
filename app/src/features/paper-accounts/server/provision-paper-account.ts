@@ -56,7 +56,7 @@ import { derivePaperAccountAddress } from "../paper-account-address";
  * and would let a caller write without ever entering the RLS scope.
  */
 export type PaperAccountTx = Parameters<
-  Parameters<Database["transaction"]>[0]
+	Parameters<Database["transaction"]>[0]
 >[0];
 
 /** The `kind` discriminator value for paper rows (migration 0082). */
@@ -79,22 +79,36 @@ const PAPER_GRANT_HOURLY_FILLS_CAP = 10_000;
 const PAPER_SEED_SCALE = 8;
 
 export type ProvisionPaperAccountInput = {
-  billingAccountId: string;
-  createdByUserId: string;
-  /** Who accepted the disclosure — constrained to 'user' | 'agent' by CHECK. */
-  actorKind: "user" | "agent";
-  actorId: string;
-  seedUsdc: number;
-  defaultGrant: { perOrderUsdcCap: number; dailyUsdcCap: number };
-  /** Injected for determinism in tests. */
-  now?: Date;
+	billingAccountId: string;
+	createdByUserId: string;
+	/** Who accepted the disclosure — constrained to 'user' | 'agent' by CHECK. */
+	actorKind: "user" | "agent";
+	actorId: string;
+	seedUsdc: number;
+	defaultGrant: { perOrderUsdcCap: number; dailyUsdcCap: number };
+	experiment?: {
+		experimentId: string;
+		arm: string;
+		stopPolicy: "first_order" | "continuous";
+		stopAt: string;
+		environment: "local" | "preview";
+	};
+	/** Injected for determinism in tests. */
+	now?: Date;
 };
 
 export type ProvisionPaperAccountResult = {
-  connectionId: string;
-  address: `0x${string}`;
-  seedUsdc: string;
-  created: boolean;
+	connectionId: string;
+	address: `0x${string}`;
+	seedUsdc: string;
+	created: boolean;
+	experiment?: {
+		experimentId: string;
+		arm: string;
+		stopPolicy: "first_order" | "continuous";
+		stopAt: string;
+		retiredAt: string | null;
+	} | null;
 };
 
 /**
@@ -109,113 +123,207 @@ export type ProvisionPaperAccountResult = {
  * @public
  */
 export async function provisionPaperAccount(
-  tx: PaperAccountTx,
-  input: ProvisionPaperAccountInput
+	tx: PaperAccountTx,
+	input: ProvisionPaperAccountInput,
 ): Promise<ProvisionPaperAccountResult> {
-  const now = input.now ?? new Date();
-  const address = derivePaperAccountAddress(input.billingAccountId);
-  const seedUsdc = input.seedUsdc.toFixed(PAPER_SEED_SCALE);
+	const now = input.now ?? new Date();
+	const address = derivePaperAccountAddress(input.billingAccountId);
+	const seedUsdc = input.seedUsdc.toFixed(PAPER_SEED_SCALE);
 
-  // Same lock key the live provision path uses, so a concurrent /connect and
-  // /paper-account for one tenant serialize instead of racing the generation
-  // counter or the unique index.
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtext(${input.billingAccountId}))`
-  );
+	// Same lock key the live provision path uses, so a concurrent /connect and
+	// /paper-account for one tenant serialize instead of racing the generation
+	// counter or the unique index.
+	await tx.execute(
+		sql`SELECT pg_advisory_xact_lock(hashtext(${input.billingAccountId}))`,
+	);
 
-  const existing = await tx
-    .select({
-      id: polyWalletConnections.id,
-      address: polyWalletConnections.address,
-      paperSeedUsdc: polyWalletConnections.paperSeedUsdc,
-    })
-    .from(polyWalletConnections)
-    .where(
-      and(
-        eq(polyWalletConnections.billingAccountId, input.billingAccountId),
-        eq(polyWalletConnections.kind, PAPER_CONNECTION_KIND),
-        isNull(polyWalletConnections.revokedAt)
-      )
-    )
-    .limit(1);
+	if (
+		input.experiment &&
+		(input.actorKind !== "agent" ||
+			input.actorId !== input.createdByUserId ||
+			input.seedUsdc !== 10000 ||
+			input.defaultGrant.perOrderUsdcCap > 8 ||
+			input.defaultGrant.dailyUsdcCap > 10000 ||
+			new Date(input.experiment.stopAt).getTime() <= now.getTime() ||
+			new Date(input.experiment.stopAt).getTime() > now.getTime() + 86400000)
+	)
+		throw new Error("invalid_paper_experiment");
 
-  if (existing[0]) {
-    const row = existing[0];
-    // A normal authenticated owner POST may reaffirm consent provenance after a
-    // legacy writer stamped every principal as user. Never reseed or alter grants.
-    if (input.actorId === input.createdByUserId) {
-      await tx.update(polyWalletConnections).set({
-        custodialConsentAcceptedAt: now,
-        custodialConsentActorKind: input.actorKind,
-        custodialConsentActorId: input.actorId,
-      }).where(and(
-        eq(polyWalletConnections.id, row.id),
-        eq(polyWalletConnections.billingAccountId, input.billingAccountId),
-        eq(polyWalletConnections.createdByUserId, input.createdByUserId),
-        eq(polyWalletConnections.kind, PAPER_CONNECTION_KIND),
-        isNull(polyWalletConnections.revokedAt),
-      ));
-    }
-    // IDEMPOTENT: do not re-seed. The account may already have traded, and
-    // rewriting its starting balance would silently invalidate every NAV
-    // point derived from it.
-    return {
-      connectionId: row.id,
-      address: row.address as `0x${string}`,
-      // PAPER_SEED_DECLARED guarantees non-null for a paper row; the `??` is
-      // a type narrowing, not a default.
-      seedUsdc: row.paperSeedUsdc ?? seedUsdc,
-      created: false,
-    };
-  }
+	const existing = await tx
+		.select({
+			id: polyWalletConnections.id,
+			address: polyWalletConnections.address,
+			paperSeedUsdc: polyWalletConnections.paperSeedUsdc,
+		})
+		.from(polyWalletConnections)
+		.where(
+			and(
+				eq(polyWalletConnections.billingAccountId, input.billingAccountId),
+				eq(polyWalletConnections.kind, PAPER_CONNECTION_KIND),
+				isNull(polyWalletConnections.revokedAt),
+			),
+		)
+		.limit(1);
 
-  const [inserted] = await tx
-    .insert(polyWalletConnections)
-    .values({
-      billingAccountId: input.billingAccountId,
-      createdByUserId: input.createdByUserId,
-      kind: PAPER_CONNECTION_KIND,
-      // Privy / AEAD columns stay NULL — a paper account holds no custody.
-      // The `live_requires_custody` CHECK permits this only for kind='paper'.
-      privyWalletId: null,
-      clobApiKeyCiphertext: null,
-      encryptionKeyId: null,
-      address,
-      // Both identity columns are the synthetic address: `funder_address` is
-      // what every downstream reader treats as the trading account
-      // (readWalletBalanceFact keys off funder_address alone, and a NULL
-      // there reads as `no_wallet`).
-      funderAddress: address,
-      paperSeedUsdc: seedUsdc,
-      custodialConsentAcceptedAt: now,
-      custodialConsentActorKind: input.actorKind,
-      custodialConsentActorId: input.actorId,
-      // APPROVALS_PRESTAMPED — see the module invariants.
-      tradingApprovalsReadyAt: now,
-    })
-    .returning({ id: polyWalletConnections.id });
+	if (existing[0]) {
+		const row = existing[0];
+		if (input.experiment) {
+			const rows = await tx.execute(
+				sql`select experiment_id, arm, stop_policy, stop_at, retired_at from poly_paper_experiments where billing_account_id=${input.billingAccountId} and owner_user_id=${input.createdByUserId} and connection_id=${row.id} and environment=${input.experiment.environment}`,
+			);
+			const enrolled = (
+				rows as unknown as Array<{
+					experiment_id: string;
+					arm: string;
+					stop_policy: "first_order" | "continuous";
+					stop_at: Date;
+					retired_at: Date | null;
+				}>
+			)[0];
+			const grants = await tx.execute(
+				sql`select per_order_usdc_cap, daily_usdc_cap, expires_at from poly_wallet_grants where billing_account_id=${input.billingAccountId} and wallet_connection_id=${row.id} and revoked_at is null and (expires_at is null or expires_at > ${now}) order by created_at desc limit 1`,
+			);
+			const grant = (
+				grants as unknown as Array<{
+					per_order_usdc_cap: string;
+					daily_usdc_cap: string;
+					expires_at: Date | string | null;
+				}>
+			)[0];
+			if (
+				Number(row.paperSeedUsdc) !== input.seedUsdc ||
+				!grant ||
+				Number(grant.per_order_usdc_cap) !==
+					input.defaultGrant.perOrderUsdcCap ||
+				Number(grant.daily_usdc_cap) !== input.defaultGrant.dailyUsdcCap ||
+				!grant.expires_at ||
+				new Date(grant.expires_at).getTime() !==
+					new Date(input.experiment.stopAt).getTime() ||
+				!enrolled ||
+				enrolled.retired_at ||
+				enrolled.experiment_id !== input.experiment.experimentId ||
+				enrolled.arm !== input.experiment.arm ||
+				enrolled.stop_policy !== input.experiment.stopPolicy ||
+				new Date(enrolled.stop_at).getTime() !==
+					new Date(input.experiment.stopAt).getTime()
+			)
+				throw new Error("paper_experiment_conflict");
+		}
+		// A normal authenticated owner POST may reaffirm consent provenance after a
+		// legacy writer stamped every principal as user. Never reseed or alter grants.
+		if (input.actorId === input.createdByUserId) {
+			await tx
+				.update(polyWalletConnections)
+				.set({
+					custodialConsentAcceptedAt: now,
+					custodialConsentActorKind: input.actorKind,
+					custodialConsentActorId: input.actorId,
+				})
+				.where(
+					and(
+						eq(polyWalletConnections.id, row.id),
+						eq(polyWalletConnections.billingAccountId, input.billingAccountId),
+						eq(polyWalletConnections.createdByUserId, input.createdByUserId),
+						eq(polyWalletConnections.kind, PAPER_CONNECTION_KIND),
+						isNull(polyWalletConnections.revokedAt),
+					),
+				);
+		}
+		// IDEMPOTENT: do not re-seed. The account may already have traded, and
+		// rewriting its starting balance would silently invalidate every NAV
+		// point derived from it.
+		return {
+			connectionId: row.id,
+			address: row.address as `0x${string}`,
+			// PAPER_SEED_DECLARED guarantees non-null for a paper row; the `??` is
+			// a type narrowing, not a default.
+			seedUsdc: row.paperSeedUsdc ?? seedUsdc,
+			created: false,
+		};
+	}
 
-  if (!inserted) {
-    throw new Error("paper account insert returned no row");
-  }
+	const [inserted] = await tx
+		.insert(polyWalletConnections)
+		.values({
+			billingAccountId: input.billingAccountId,
+			createdByUserId: input.createdByUserId,
+			kind: PAPER_CONNECTION_KIND,
+			// Privy / AEAD columns stay NULL — a paper account holds no custody.
+			// The `live_requires_custody` CHECK permits this only for kind='paper'.
+			privyWalletId: null,
+			clobApiKeyCiphertext: null,
+			encryptionKeyId: null,
+			address,
+			// Both identity columns are the synthetic address: `funder_address` is
+			// what every downstream reader treats as the trading account
+			// (readWalletBalanceFact keys off funder_address alone, and a NULL
+			// there reads as `no_wallet`).
+			funderAddress: address,
+			paperSeedUsdc: seedUsdc,
+			custodialConsentAcceptedAt: now,
+			custodialConsentActorKind: input.actorKind,
+			custodialConsentActorId: input.actorId,
+			// APPROVALS_PRESTAMPED — see the module invariants.
+			tradingApprovalsReadyAt: now,
+		})
+		.returning({ id: polyWalletConnections.id });
 
-  // GRANT_OR_NOTHING: same transaction, so a crash cannot leave a paper
-  // account that can never authorize an intent.
-  await tx.insert(polyWalletGrants).values({
-    billingAccountId: input.billingAccountId,
-    walletConnectionId: inserted.id,
-    createdByUserId: input.createdByUserId,
-    scopes: [...PAPER_GRANT_SCOPES],
-    perOrderUsdcCap: input.defaultGrant.perOrderUsdcCap.toFixed(2),
-    dailyUsdcCap: input.defaultGrant.dailyUsdcCap.toFixed(2),
-    hourlyFillsCap: PAPER_GRANT_HOURLY_FILLS_CAP,
-    expiresAt: null,
-  });
+	if (!inserted) {
+		throw new Error("paper account insert returned no row");
+	}
 
-  return {
-    connectionId: inserted.id,
-    address,
-    seedUsdc,
-    created: true,
-  };
+	// GRANT_OR_NOTHING: same transaction, so a crash cannot leave a paper
+	// account that can never authorize an intent.
+	await tx.insert(polyWalletGrants).values({
+		billingAccountId: input.billingAccountId,
+		walletConnectionId: inserted.id,
+		createdByUserId: input.createdByUserId,
+		scopes: [...PAPER_GRANT_SCOPES],
+		perOrderUsdcCap: input.defaultGrant.perOrderUsdcCap.toFixed(2),
+		dailyUsdcCap: input.defaultGrant.dailyUsdcCap.toFixed(2),
+		hourlyFillsCap: PAPER_GRANT_HOURLY_FILLS_CAP,
+		expiresAt: input.experiment ? new Date(input.experiment.stopAt) : null,
+	});
+
+	if (input.experiment) {
+		await tx.execute(
+			sql`insert into poly_paper_experiments (billing_account_id, owner_user_id, connection_id, environment, experiment_id, arm, stop_policy, stop_at) values (${input.billingAccountId}, ${input.createdByUserId}, ${inserted.id}, ${input.experiment.environment}, ${input.experiment.experimentId}, ${input.experiment.arm}, ${input.experiment.stopPolicy}, ${new Date(input.experiment.stopAt)})`,
+		);
+	}
+	return {
+		connectionId: inserted.id,
+		address,
+		seedUsdc,
+		created: true,
+	};
+}
+
+/** Read only the authenticated owner's frozen enrollment. */
+export async function readPaperExperiment(
+	tx: PaperAccountTx,
+	ownerUserId: string,
+) {
+	const rows = await tx.execute(
+		sql`select experiment_id, arm, stop_policy, stop_at, retired_at from poly_paper_experiments where owner_user_id=${ownerUserId} limit 1`,
+	);
+	const row = (
+		rows as unknown as Array<{
+			experiment_id: string;
+			arm: string;
+			stop_policy: "first_order" | "continuous";
+			stop_at: Date;
+			retired_at: Date | null;
+		}>
+	)[0];
+	return row
+		? {
+				experimentId: row.experiment_id,
+				arm: row.arm,
+				stopPolicy: row.stop_policy,
+				stopAt: new Date(row.stop_at).toISOString(),
+				retiredAt: row.retired_at
+					? new Date(row.retired_at).toISOString()
+					: null,
+			}
+		: null;
 }

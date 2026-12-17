@@ -253,6 +253,72 @@ export const createAlgorithmApplyHandler =
 		if (!environment) throw new Error("deploy_environment_missing");
 		const { accountId, principalId, access } = context;
 
+		// Serialize enrollment, live linking, configuration and reservations.
+		await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${accountId}))`);
+		const experiments = await tx.execute(
+			sql`select e.owner_user_id, e.environment, e.stop_policy, e.stop_at,
+        e.retired_at, e.reserved_action_key, e.assignment_id,
+        (select count(*) from poly_wallet_connections w
+         where w.billing_account_id=e.billing_account_id and w.revoked_at is null) as active_connections,
+        exists (select 1 from poly_wallet_connections w
+          join billing_accounts b on b.id=w.billing_account_id and b.owner_user_id=e.owner_user_id
+          join poly_wallet_grants g on g.wallet_connection_id=w.id and g.billing_account_id=w.billing_account_id
+          where w.id=e.connection_id and w.billing_account_id=e.billing_account_id
+            and w.created_by_user_id=e.owner_user_id and w.kind='paper' and w.revoked_at is null
+            and w.custodial_consent_actor_kind='agent' and w.custodial_consent_actor_id=e.owner_user_id
+            and w.custodial_consent_accepted_at is not null and w.paper_seed_usdc=10000
+            and g.created_by_user_id=e.owner_user_id and g.revoked_at is null
+            and g.expires_at = e.stop_at and g.expires_at > now() and g.per_order_usdc_cap <= 8
+            and g.daily_usdc_cap <= 10000 and g.scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[]) as valid_authority
+      from poly_paper_experiments e where e.billing_account_id=${accountId} limit 1`,
+		);
+		const experiment = (
+			experiments as unknown as Array<{
+				owner_user_id: string;
+				environment: string;
+				stop_policy: string;
+				stop_at: Date | string;
+				retired_at: Date | string | null;
+				reserved_action_key: string | null;
+				assignment_id: string | null;
+				active_connections: string | number;
+				valid_authority: boolean;
+			}>
+		)[0];
+		if (
+			experiment &&
+			input.action !== "disable" &&
+			(principalId !== experiment.owner_user_id ||
+				experiment.environment !== environment ||
+				experiment.retired_at !== null ||
+				new Date(experiment.stop_at).getTime() <= Date.now() ||
+				Number(experiment.active_connections) !== 1 ||
+				!experiment.valid_authority ||
+				(input.action === "enable" &&
+					experiment.stop_policy === "first_order" &&
+					experiment.reserved_action_key !== null))
+		) {
+			return {
+				status: "conflict",
+				code: "paper_experiment_fenced",
+				message: "Paper experiment authority is unavailable",
+			};
+		}
+		const pinAssignment = async (config: unknown, riskStart: Date) => {
+			if (!experiment) return true;
+			const assignment = hashCanonical({
+				algorithmId: input.algorithm_id,
+				config,
+				riskStartMs: riskStart.getTime(),
+			});
+			if (experiment.assignment_id !== null)
+				return experiment.assignment_id === assignment;
+			const pinned = await tx.execute(
+				sql`update poly_paper_experiments set assignment_id=${assignment} where billing_account_id=${accountId} and assignment_id is null returning assignment_id`,
+			);
+			return pinned.length === 1;
+		};
+
 		const priorRows = await tx.execute(
 			sql`select request, result from poly_algorithm_commands where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and idempotency_key=${input.idempotency_key}`,
 		);
@@ -305,6 +371,12 @@ export const createAlgorithmApplyHandler =
 						message: "Refresh the algorithm settings before changing them",
 					};
 				const riskStart = new Date(input.canary_start_ms ?? Date.now());
+				if (!(await pinAssignment(input.config, riskStart)))
+					return {
+						status: "conflict",
+						code: "paper_experiment_assignment_frozen",
+						message: "Experiment assignment is frozen",
+					};
 				const inserted = await tx.execute(
 					sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${accountId}, ${environment}, ${input.algorithm_id}, 0, 1, ${JSON.stringify(input.config)}::jsonb, ${riskStart.toISOString()}::timestamptz) on conflict (billing_account_id, environment, algorithm_id) do nothing returning revision`,
 				);
@@ -351,6 +423,12 @@ export const createAlgorithmApplyHandler =
 				!wasConfigured && input.canary_start_ms !== undefined
 					? new Date(input.canary_start_ms)
 					: existingRiskStart;
+			if (!(await pinAssignment(input.config, nextRiskStart)))
+				return {
+					status: "conflict",
+					code: "paper_experiment_assignment_frozen",
+					message: "Experiment assignment is frozen",
+				};
 			const revision = control.revision + 1;
 			await tx.execute(
 				sql`update poly_algorithm_controls set config=${JSON.stringify(input.config)}::jsonb, risk_start=${nextRiskStart.toISOString()}::timestamptz, revision=${revision}, updated_at=now() where billing_account_id=${accountId} and environment=${environment} and algorithm_id=${input.algorithm_id} and revision=${control.revision}`,
@@ -404,6 +482,22 @@ export const createAlgorithmApplyHandler =
 		}
 
 		// action === "enable"
+		if (
+			experiment &&
+			(!control ||
+				!experiment.assignment_id ||
+				experiment.assignment_id !==
+					hashCanonical({
+						algorithmId: input.algorithm_id,
+						config: control.config,
+						riskStartMs: new Date(control.risk_start).getTime(),
+					}))
+		)
+			return {
+				status: "conflict",
+				code: "paper_experiment_assignment_frozen",
+				message: "Experiment assignment is unavailable",
+			};
 		if (!control) return { status: "not_found" };
 		if (control.revision !== input.expected_revision)
 			return {
