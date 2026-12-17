@@ -799,6 +799,9 @@ describe("maker recovery", () => {
 							token_id === "a"
 								? [
 										{
+											billing_account_id: identity.billingAccountId,
+											market_id: `prediction-market:polymarket:${conditionId}`,
+											target_id: marketMakerTargetId(conditionId),
 											client_order_id: "coid",
 											order_id: "venue",
 											status: "open",

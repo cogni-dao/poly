@@ -779,7 +779,7 @@ async function main() {
 		signal("B.ready");
 		await until(() => seen("A.checked"), "writer fenced");
 		assert.equal(cancels, 0);
-		await lane.setExecution(false, "cancel_orders", 2);
+		await lane.setExecution(false, "cancel_orders", 1);
 		const remaining =
 			await sql`select id from sim_orders where receipt->>'status' != 'canceled'`;
 		const pending =
@@ -984,7 +984,7 @@ async function main() {
 		trace("accounting_resolved", { malformedRejected: 7 });
 		await mark({});
 		await sql`insert into poly_copy_trade_fills select (jsonb_populate_record(null::poly_copy_trade_fills,
-			to_jsonb(f)||jsonb_build_object('fill_id','overflow-'||n,'client_order_id','overflow-'||n,'status','canceled'))).*
+			to_jsonb(f)||jsonb_build_object('order_id','overflow-'||n,'fill_id','overflow-'||n,'client_order_id','overflow-'||n,'status','canceled'))).*
 			from poly_copy_trade_fills f cross join generate_series(1,2048) n where f.order_id=${order.order_id}`;
 		await assert.rejects(risk(), /maker_exposure_group_overflow/);
 		trace("pending_overflow", { groups: 2049 });

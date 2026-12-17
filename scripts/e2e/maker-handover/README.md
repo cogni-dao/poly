@@ -48,3 +48,6 @@ to distinguish that interval from time without an elected leader.
   quantities, rejects contradictory markers and checks release on settlement.
 - `delayed-receipt` fails the second warm venue read after retirement starts.
   Neither the previously adopted order nor the unverified order may be canceled.
+- `pending-off` stops a recovering market while its first receipt awaits
+  accounting. Both orders must be withdrawn and matched exposure retained.
+- `accounting` also rejects oversized evidence and 2,049 pending groups.
