@@ -11,12 +11,18 @@ import {
 	uuid,
 } from "drizzle-orm/pg-core";
 
+import { billingAccounts, users } from "./refs";
+
 /** Owner-scoped, immutable experiment identity and durable execution fence. */
 export const polyPaperExperiments = pgTable(
 	"poly_paper_experiments",
 	{
-		billingAccountId: text("billing_account_id").primaryKey(),
-		ownerUserId: text("owner_user_id").notNull(),
+		billingAccountId: text("billing_account_id")
+			.primaryKey()
+			.references(() => billingAccounts.id, { onDelete: "cascade" }),
+		ownerUserId: text("owner_user_id")
+			.notNull()
+			.references(() => users.id, { onDelete: "cascade" }),
 		connectionId: uuid("connection_id").notNull(),
 		environment: text("environment").notNull(),
 		experimentId: text("experiment_id").notNull(),

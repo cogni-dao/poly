@@ -15,6 +15,9 @@ CREATE TABLE "poly_paper_experiments" (
 	CONSTRAINT "poly_paper_experiments_policy_check" CHECK ("poly_paper_experiments"."stop_policy" IN ('first_order', 'continuous'))
 );
 --> statement-breakpoint
+ALTER TABLE "poly_paper_experiments" ADD CONSTRAINT "poly_paper_experiments_billing_account_id_billing_accounts_id_fk" FOREIGN KEY ("billing_account_id") REFERENCES "public"."billing_accounts"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "poly_paper_experiments" ADD CONSTRAINT "poly_paper_experiments_owner_user_id_users_id_fk" FOREIGN KEY ("owner_user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
 CREATE UNIQUE INDEX "poly_paper_experiments_arm_unique" ON "poly_paper_experiments" USING btree ("environment","experiment_id","arm");--> statement-breakpoint
 CREATE UNIQUE INDEX "poly_paper_experiments_connection_unique" ON "poly_paper_experiments" USING btree ("connection_id");--> statement-breakpoint
 ALTER TABLE poly_paper_experiments ENABLE ROW LEVEL SECURITY;

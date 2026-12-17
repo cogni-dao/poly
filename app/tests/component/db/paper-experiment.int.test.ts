@@ -120,7 +120,7 @@ it("isolates enrollment, blocks live linking, and refuses retry after grant revo
 		sql`insert into poly_algorithm_controls (billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start) values (${account}, 'local', 'poly.market-maker.two-sided', 0, 3, '{}'::jsonb, now())`,
 	);
 	await seed.execute(
-		sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, stop_status, observed_at) values (${account}, 'local', 'poly.market-maker.two-sided', 3, 'STOPPED', now())`,
+		sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, stop_status, observed_at) values (${account}, 'local', 'poly.market-maker.two-sided', 3, 1, ${"d".repeat(40)}, 'STOPPED', now())`,
 	);
 	const retireInput = {
 		billing_account_id: account,

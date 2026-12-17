@@ -13623,7 +13623,34 @@
           "with": {}
         }
       },
-      "foreignKeys": {},
+      "foreignKeys": {
+        "poly_paper_experiments_billing_account_id_billing_accounts_id_fk": {
+          "name": "poly_paper_experiments_billing_account_id_billing_accounts_id_fk",
+          "tableFrom": "poly_paper_experiments",
+          "tableTo": "billing_accounts",
+          "columnsFrom": [
+            "billing_account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "poly_paper_experiments_owner_user_id_users_id_fk": {
+          "name": "poly_paper_experiments_owner_user_id_users_id_fk",
+          "tableFrom": "poly_paper_experiments",
+          "tableTo": "users",
+          "columnsFrom": [
+            "owner_user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
