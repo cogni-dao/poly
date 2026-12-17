@@ -1258,6 +1258,57 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		);
 	};
 	let pendingHaltPersist: Promise<void> = Promise.resolve();
+	type HaltWrite = MakerHaltStateWrite & {
+		leaderEpoch?: number;
+		buildSha?: string;
+	};
+	let dirtyHaltWrite: HaltWrite | null = null;
+	let haltWritesPending = 0;
+	let haltWriteFailures = 0;
+	let haltRetryAtMs = 0;
+	const enqueueHaltWrite = (write: HaltWrite) => {
+		const store = deps.controlStore;
+		if (!store?.setHaltState) return;
+		haltWritesPending += 1;
+		// Keep snapshots, retries and clears in order. Only the latest desired
+		// snapshot can acknowledge or schedule another attempt for dirty state.
+		pendingHaltPersist = pendingHaltPersist.then(async () => {
+			try {
+				await store.setHaltState?.(controlKey, write);
+				if (dirtyHaltWrite === write) {
+					dirtyHaltWrite = null;
+					haltWriteFailures = 0;
+				}
+			} catch (error) {
+				if (dirtyHaltWrite === write) {
+					haltWriteFailures += 1;
+					haltRetryAtMs =
+						now() +
+						Math.min(60_000, 1_000 * 2 ** Math.min(haltWriteFailures - 1, 6));
+				}
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "halt_state_persist_failed",
+						errorCode: errorName(error),
+					},
+					"market-maker sticky halt persistence failed; retaining state for retry",
+				);
+			} finally {
+				haltWritesPending -= 1;
+			}
+		});
+		trackPersist(pendingHaltPersist);
+	};
+	const retryHaltPersist = (force = false) => {
+		if (
+			dirtyHaltWrite &&
+			haltWritesPending === 0 &&
+			(force || now() >= haltRetryAtMs)
+		) {
+			enqueueHaltWrite(dirtyHaltWrite);
+		}
+	};
 	const persistHalt = (
 		nextHalt: {
 			reason: MarketMakerHaltReason;
@@ -1271,8 +1322,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		) {
 			return;
 		}
-		const store = deps.controlStore;
-		const write = {
+		const write: HaltWrite = {
 			reason: nextHalt?.reason ?? null,
 			nightStartMs: nextHalt?.nightStartMs ?? null,
 			revision: activeControlRevision,
@@ -1284,21 +1334,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				: {}),
 			...(deps.buildSha !== undefined ? { buildSha: deps.buildSha } : {}),
 		};
-		// Keep snapshots and clears in order even when writer connections finish
-		// out of order. Capture the revision and trigger evidence when enqueued.
-		pendingHaltPersist = pendingHaltPersist
-			.then(() => store.setHaltState?.(controlKey, write))
-			.catch((error) => {
-				log.warn(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "halt_state_persist_failed",
-						errorCode: errorName(error),
-					},
-					"market-maker sticky halt persistence failed",
-				);
-			});
-		trackPersist(pendingHaltPersist);
+		dirtyHaltWrite = write;
+		haltWriteFailures = 0;
+		enqueueHaltWrite(write);
 	};
 	const persistRevisionSnapshot = () => {
 		if (canPersistState()) {
@@ -1326,7 +1364,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				});
 			}
 		}
-		if (halt !== null) {
+		if (halt !== null || dirtyHaltWrite !== null) {
 			persistHalt(halt);
 		}
 	};
@@ -2746,7 +2784,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 * The risk gate: true when this interval may admit markets. A lane without
 	 * limits always may; a lane with limits needs a reading that holds them.
 	 */
-	async function riskAllowsAdmission(): Promise<boolean> {
+	let riskEvaluation: Promise<boolean> | null = null;
+	function riskAllowsAdmission(): Promise<boolean> {
+		if (riskEvaluation) return riskEvaluation;
+		const evaluation = evaluateRiskAdmission();
+		riskEvaluation = evaluation;
+		void evaluation.then(
+			() => {
+				if (riskEvaluation === evaluation) riskEvaluation = null;
+			},
+			() => {
+				if (riskEvaluation === evaluation) riskEvaluation = null;
+			},
+		);
+		return evaluation;
+	}
+	async function evaluateRiskAdmission(): Promise<boolean> {
+		retryHaltPersist();
 		const limits = deps.lane.risk;
 		if (!limits) {
 			latestRiskReading = null;
@@ -3320,6 +3374,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						});
 					};
 					try {
+						// Risk can change while tokens or the facts refresh are pending.
+						// Warm jobs omit initialBatch, so this is their final lane risk gate.
+						if (!live() || !executionEnabled) {
+							facts.stop();
+							break;
+						}
+						if (!riskClear || halt !== null) {
+							facts.stop();
+							await cancelWarmActiveOrphan(row, "spent");
+							continue;
+						}
 						const warmFills = lastFillAtByTokenByCondition.get(row.conditionId);
 						const job = deps.startJob(sessionAssignment, facts, undefined, {
 							adoptRestingOrders: true,
@@ -3573,6 +3638,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						stopSession(session, mode),
 					),
 				]);
+				// One final attempt is allowed during the bounded persistence drain.
+				// A failed or timed-out sticky write must not look like clean handover.
+				retryHaltPersist(true);
 				if (pendingPersists.size > 0) {
 					let persistTimer:
 						| ReturnType<typeof globalThis.setTimeout>
@@ -3588,6 +3656,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				const failed = results.find((result) => result.status === "rejected");
 				if (failed) throw failed.reason;
+				if (dirtyHaltWrite !== null)
+					throw new Error("maker_halt_persist_unconfirmed");
 			})();
 			return stopping;
 		},

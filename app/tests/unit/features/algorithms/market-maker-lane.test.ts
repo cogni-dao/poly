@@ -47,6 +47,7 @@ import {
 	MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS,
 	type MakerControlObservation,
 	type MakerHaltStateWrite,
+	type MakerRuntimeConditionState,
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	type MarketMakerRiskLimits,
@@ -1113,6 +1114,11 @@ describe("market-maker slate (task.1791071066)", () => {
 		readRisk?: () => Promise<MarketMakerRiskReading>;
 		controlStore?: Parameters<typeof startMarketMakerLane>[0]["controlStore"];
 		controlRevision?: number;
+		stateStore?: Parameters<typeof startMarketMakerLane>[0]["stateStore"];
+		refreshFeed?: () => Promise<void>;
+		cancelMarketOrders?: Parameters<
+			typeof startMarketMakerLane
+		>[0]["cancelMarketOrders"];
 		config?: Partial<typeof DEFAULT_MARKET_MAKER_CONFIG>;
 		market?:
 			| typeof LANE.market
@@ -1208,6 +1214,16 @@ describe("market-maker slate (task.1791071066)", () => {
 			...(opts.controlRevision !== undefined
 				? { controlRevision: opts.controlRevision }
 				: {}),
+			...(opts.stateStore
+				? {
+						stateStore: opts.stateStore,
+						configHash: "cfg-risk-race",
+						plannerDigest: "digest-risk-race",
+					}
+				: {}),
+			...(opts.cancelMarketOrders
+				? { cancelMarketOrders: opts.cancelMarketOrders }
+				: {}),
 			listGameMarkets: async () =>
 				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
@@ -1283,7 +1299,7 @@ describe("market-maker slate (task.1791071066)", () => {
 						return () => callbacks.delete(assignment.conditionId);
 					},
 					stop() {},
-					refresh: async () => {},
+					refresh: opts.refreshFeed ?? (async () => {}),
 					bookQuality: () => scenario.bookQuality,
 				};
 			},
@@ -1976,14 +1992,17 @@ describe("market-maker slate (task.1791071066)", () => {
 
 		describe("persisted nightly stop identity (bug.5165)", () => {
 			const limits = { ...LIMITS, nightLossStopUsd: 15, lossBudgetUsd: 50 };
-			function savedStop(threshold: number | null | undefined = 15) {
+			function savedStop(
+				threshold: number | null | undefined = 15,
+				initiallyHalted = true,
+			) {
 				let observation: MakerControlObservation = {
 					observedRevision: 24,
 					leaderEpoch: 1,
 					buildSha: "halt-build",
 					stopStatus: "ENABLED",
 					observedAt: new Date(SLATE_NOW),
-					haltReason: "night_loss_stop",
+					haltReason: initiallyHalted ? "night_loss_stop" : null,
 					haltNightStartMs: NIGHT,
 					haltRevision: 24,
 					haltRiskStartMs: limits.canaryStartMs,
@@ -2025,6 +2044,250 @@ describe("market-maker slate (task.1791071066)", () => {
 					config: { sizeShares: 6 },
 				});
 			}
+			function warmState() {
+				let row: MakerRuntimeConditionState = {
+					billingAccountId: LANE.billingAccountId,
+					environment: "candidate-a",
+					algorithmId: "poly.market-maker.two-sided",
+					conditionId: required(ids[0]),
+					controlRevision: 27,
+					configHash: "cfg-risk-race",
+					plannerDigest: "digest-risk-race",
+					phase: "active",
+					eventId: "warm-event",
+					eventSlug: "soccer-warm",
+					sportTag: "soccer",
+					requiresLivePeriod: true,
+					startMs: SLATE_NOW - 60_000,
+					endMs: SLATE_NOW + 3_600_000,
+					tokens: [
+						{ tokenId: TOKEN_A, outcome: "A" },
+						{ tokenId: TOKEN_B, outcome: "B" },
+					],
+					armedAtMs: SLATE_NOW - 120_000,
+					enteredAtMs: SLATE_NOW - 60_000,
+					spentUntilMs: SLATE_NOW + 7_200_000,
+					rankStrikes: 0,
+					overChecks: 0,
+					lastFillAtByToken: null,
+					expiresAt: new Date(SLATE_NOW + 7_200_000),
+					updatedAt: new Date(SLATE_NOW),
+				};
+				const store: NonNullable<
+					Parameters<typeof startMarketMakerLane>[0]["stateStore"]
+				> = {
+					loadState: async () => [row],
+					listActiveForRecovery: async () => [row.conditionId],
+					upsertCondition: async (write) => {
+						row = {
+							...row,
+							...write,
+							rankStrikes: write.rankStrikes ?? 0,
+							overChecks: write.overChecks ?? 0,
+							lastFillAtByToken: write.lastFillAtByToken ?? null,
+							updatedAt: new Date(SLATE_NOW),
+						};
+					},
+					clearActiveForAccount: async () => {},
+					pruneExpired: async () => 0,
+				};
+				return { store, row: () => row };
+			}
+
+			it("refuses warm start when cumulative loss trips while the facts refresh is pending", async () => {
+				const saved = savedStop(15, false);
+				const warm = warmState();
+				const r = riskState();
+				let releaseRefresh = () => {};
+				let refreshing = false;
+				const refresh = new Promise<void>((resolve) => {
+					releaseRefresh = resolve;
+				});
+				const cancelled: string[] = [];
+				const h = slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					risk: limits,
+					readRisk: r.readRisk,
+					controlRevision: 27,
+					controlStore: saved.store,
+					stateStore: warm.store,
+					refreshFeed: () => {
+						refreshing = true;
+						return refresh;
+					},
+					cancelMarketOrders: async (id) => {
+						cancelled.push(id);
+					},
+				});
+				await tick(); // The disabled boot finishes one healthy risk poll.
+				const enabling = h.lane.setExecution(true);
+				await tick();
+				expect(refreshing).toBe(true);
+				r.reading.totalLossUsd = limits.lossBudgetUsd;
+				await h.run(); // The already-scheduled poll overlaps warm refresh.
+				expect(saved.writes.at(-1)?.reason).toBe("loss_budget_spent");
+				releaseRefresh();
+				await enabling;
+				await tick();
+				expect(h.started).toEqual([]);
+				expect(cancelled).toEqual([ids[0]]);
+				expect(warm.row().phase).toBe("spent");
+				await h.run();
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
+
+			it("shares the boot and enable risk read so a stale healthy result cannot clear a new cumulative stop", async () => {
+				const saved = savedStop(15, false);
+				const warm = warmState();
+				const r = riskState();
+				let release = (_reading: MarketMakerRiskReading) => {};
+				const pending = new Promise<MarketMakerRiskReading>((resolve) => {
+					release = resolve;
+				});
+				let reads = 0;
+				const h = slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					risk: limits,
+					readRisk: () => {
+						reads += 1;
+						return reads === 1 ? pending : Promise.resolve({ ...r.reading });
+					},
+					controlRevision: 27,
+					controlStore: saved.store,
+					stateStore: warm.store,
+					cancelMarketOrders: async () => {},
+				});
+				await tick();
+				const enabling = h.lane.setExecution(true);
+				await tick();
+				expect(reads).toBe(1);
+				release({ ...r.reading, totalLossUsd: limits.lossBudgetUsd });
+				await enabling;
+				await tick();
+				expect(h.started).toEqual([]);
+				expect(saved.writes.at(-1)?.reason).toBe("loss_budget_spent");
+				await h.run();
+				expect(reads).toBe(1);
+				expect(h.phase("risk_resumed")).toEqual([]);
+				await h.lane.stop("handover");
+			});
+
+			it.each(["night_loss_stop", "loss_budget_spent"] as const)(
+				"retries a failed %s write at the same revision and retains the stop after restart",
+				async (reason) => {
+					const saved = savedStop(15, false);
+					const r = riskState();
+					if (reason === "night_loss_stop") r.reading.nightLossUsd = 17.89;
+					else r.reading.totalLossUsd = limits.lossBudgetUsd;
+					let attempts = 0;
+					let unavailable = true;
+					const store = {
+						...saved.store,
+						setHaltState: async (key: unknown, write: MakerHaltStateWrite) => {
+							attempts += 1;
+							if (unavailable) throw new Error("transient_writer_failure");
+							await saved.store.setHaltState(key, write);
+						},
+					};
+					const h = restoredLane({ ...saved, store }, limits, r.readRisk);
+					await h.prepare();
+					expect(attempts).toBe(1);
+					expect(saved.writes).toEqual([]);
+					for (let i = 0; i < 3; i += 1) await h.run();
+					expect(attempts).toBe(1); // No hot retry loop at a fixed clock.
+					h.nowRef.ms += 1_000;
+					await h.run();
+					expect(attempts).toBe(2);
+					unavailable = false;
+					h.nowRef.ms += 1_999;
+					await h.run();
+					expect(attempts).toBe(2);
+					h.nowRef.ms += 1;
+					await h.run();
+					expect(attempts).toBe(3);
+					expect(saved.writes.at(-1)).toMatchObject({
+						reason,
+						revision: 27,
+						riskStartMs: limits.canaryStartMs,
+						lossBudgetUsd: 50,
+						nightLossStopUsd: reason === "night_loss_stop" ? 15 : null,
+					});
+					await h.lane.stop("handover");
+					r.reading.nightLossUsd = 5;
+					r.reading.totalLossUsd = 5;
+					const restart = restoredLane(saved, limits, r.readRisk);
+					await restart.begin();
+					expect(restart.started).toEqual([]);
+					await restart.lane.stop("handover");
+				},
+			);
+
+			it.each(["night_loss_stop", "loss_budget_spent"] as const)(
+				"reports unconfirmed %s persistence on handover and stops retrying after stop",
+				async (reason) => {
+					const saved = savedStop(15, false);
+					const r = riskState();
+					if (reason === "night_loss_stop") r.reading.nightLossUsd = 17.89;
+					else r.reading.totalLossUsd = limits.lossBudgetUsd;
+					let attempts = 0;
+					const store = {
+						...saved.store,
+						setHaltState: async () => {
+							attempts += 1;
+							throw new Error("writer_unavailable");
+						},
+					};
+					const h = restoredLane({ ...saved, store }, limits, r.readRisk);
+					await h.prepare();
+					expect(attempts).toBe(1);
+					await expect(h.lane.stop("handover")).rejects.toThrow(
+						"maker_halt_persist_unconfirmed",
+					);
+					expect(attempts).toBe(2); // One final attempt, no shutdown retry loop.
+					h.nowRef.ms += 60_000;
+					await h.run();
+					expect(attempts).toBe(2);
+				},
+			);
+
+			it("caps prolonged write-failure backoff at one minute and confirms one final recovered drain", async () => {
+				const saved = savedStop(15, false);
+				const r = riskState();
+				r.reading.totalLossUsd = limits.lossBudgetUsd;
+				let attempts = 0;
+				let unavailable = true;
+				const store = {
+					...saved.store,
+					setHaltState: async (key: unknown, write: MakerHaltStateWrite) => {
+						attempts += 1;
+						if (unavailable) throw new Error("writer_unavailable");
+						await saved.store.setHaltState(key, write);
+					},
+				};
+				const h = restoredLane({ ...saved, store }, limits, r.readRisk);
+				await h.prepare();
+				let expected = 1;
+				for (const delay of [
+					1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000,
+				]) {
+					h.nowRef.ms += delay - 1;
+					await h.run();
+					expect(attempts).toBe(expected);
+					h.nowRef.ms += 1;
+					await h.run();
+					expect(attempts).toBe(++expected);
+				}
+				unavailable = false;
+				await h.lane.stop("handover");
+				expect(attempts).toBe(expected + 1);
+				expect(saved.writes.at(-1)).toMatchObject({
+					reason: "loss_budget_spent",
+					revision: 27,
+				});
+			});
 
 			it("captures the $15 trigger, keeps it through Off snapshots, and reassesses $17.89 under $50 only after fresh risk", async () => {
 				const saved = savedStop();

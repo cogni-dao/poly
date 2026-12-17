@@ -529,31 +529,39 @@ let _stopBackgroundJobs: (() => Promise<void>) | null = null;
 let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
 
 /**
- * Stop + clear every module-scoped background-job handle. Bumps `_jobsEpoch`
- * first so in-flight async job boots self-cancel instead of re-registering.
- * Awaits bounded `5s` drain on `_marketMakerQuoteStops` so in-process handover
- * completes before `_decisionWriter.stop()` or lock disposal.
- * Safe to call repeatedly and when nothing is running (LOSS_STOPS_JOBS /
- * IDEMPOTENT_TRANSITIONS — see jobs/job-leader-elector.ts).
+ * Signal writer stops synchronously, then await the bounded maker drain before
+ * the decision writer or leader lock is disposed.
  */
-async function stopAllJobHandles(): Promise<void> {
-	_jobsEpoch += 1;
-	if (_marketMakerQuoteStops.length > 0) {
-		const stopQuotes = _marketMakerQuoteStops;
-		_marketMakerQuoteStops = [];
-		let quoteStopTimer: ReturnType<typeof setTimeout> | undefined;
+export async function signalWriterStopsAndDrain(
+	stopQuotes: Array<() => Promise<void>>,
+	signalOtherWriters: () => void,
+): Promise<void> {
+	// Invoke every stop synchronously, including when a stop throws before
+	// returning its promise. No writer should keep starting work during drain.
+	const drains = stopQuotes.map((stop) => {
 		try {
-			await Promise.race([
-				Promise.allSettled(stopQuotes.map((stopQuote) => stopQuote())),
-				new Promise<void>((resolve) => {
-					quoteStopTimer = setTimeout(resolve, 5_000);
-					quoteStopTimer.unref?.();
-				}),
-			]);
-		} finally {
-			if (quoteStopTimer !== undefined) clearTimeout(quoteStopTimer);
+			return Promise.resolve(stop());
+		} catch (error) {
+			return Promise.reject(error);
 		}
+	});
+	signalOtherWriters();
+	if (drains.length === 0) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			Promise.allSettled(drains),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, 5_000);
+				timer.unref?.();
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
 	}
+}
+
+function stopModuleJobHandles(): void {
 	if (_reconcilerHandle) {
 		try {
 			_reconcilerHandle.stop();
@@ -629,9 +637,13 @@ async function stopAllJobHandles(): Promise<void> {
 	if (_lateSettleStop) {
 		const stopLateSettle = _lateSettleStop;
 		_lateSettleStop = null;
-		void stopLateSettle().catch(() => {
-			// Best-effort: an uncancelled bid rests until its market closes.
-		});
+		try {
+			void stopLateSettle().catch(() => {
+				// Best-effort: an uncancelled bid rests until its market closes.
+			});
+		} catch {
+			// A synchronous stop error must not prevent the remaining signals.
+		}
 	}
 	if (_marketDeltaRefreshStop) {
 		try {
@@ -689,6 +701,18 @@ async function stopAllJobHandles(): Promise<void> {
 		}
 		_dbStorageTelemetryStop = null;
 	}
+}
+
+function stopAllJobHandles(
+	signalClosureWriters: () => void = () => {},
+): Promise<void> {
+	_jobsEpoch += 1;
+	const stopQuotes = _marketMakerQuoteStops;
+	_marketMakerQuoteStops = [];
+	return signalWriterStopsAndDrain(stopQuotes, () => {
+		stopModuleJobHandles();
+		signalClosureWriters();
+	});
 }
 
 /**
@@ -3509,8 +3533,11 @@ function createContainer(): Container {
 						const stopLane = async (
 							mode: import("@/features/trading").QuoteSessionStopMode = "cancel_orders",
 						) => {
-							await laneHandle.stop(mode);
-							await marketSources.close();
+							try {
+								await laneHandle.stop(mode);
+							} finally {
+								await marketSources.close();
+							}
 						};
 						if (!current()) {
 							await stopLane("handover");
@@ -3554,7 +3581,17 @@ function createContainer(): Container {
 	// redeem pipelines whose handles live in this closure. stopAllJobHandles()
 	// bumps _jobsEpoch first, so any job boot still in flight self-cancels.
 	const stopBackgroundJobs = async (): Promise<void> => {
-		await stopAllJobHandles();
+		const drain = stopAllJobHandles(() => {
+			for (const handles of redeemPipelines.values()) {
+				try {
+					handles.stop();
+				} catch {
+					// Best-effort.
+				}
+			}
+			redeemPipelines.clear();
+		});
+		await drain;
 		if (_decisionWriter) {
 			const writer = _decisionWriter;
 			_decisionWriter = null;
@@ -3572,14 +3609,6 @@ function createContainer(): Container {
 				if (writerTimer !== undefined) clearTimeout(writerTimer);
 			}
 		}
-		for (const handles of redeemPipelines.values()) {
-			try {
-				handles.stop();
-			} catch {
-				// Best-effort.
-			}
-		}
-		redeemPipelines.clear();
 	};
 	_stopBackgroundJobs = stopBackgroundJobs;
 
