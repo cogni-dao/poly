@@ -47,10 +47,12 @@ export const digest = (value) =>
 export function validate(spec, requireFuture = true) {
 	assert(
 		spec &&
-			/^[a-zA-Z0-9_-]{1,60}$/.test(spec.alias) &&
+			/^[a-zA-Z0-9_-]{1,32}$/.test(spec.alias) &&
 			/^[a-zA-Z0-9_-]{1,60}$/.test(spec.arm) &&
 			typeof spec.experimentId === "string" &&
 			spec.experimentId.length > 0 &&
+			spec.experimentId.length <= 120 &&
+			spec.experimentId === spec.experimentId.trim().normalize("NFC") &&
 			["first_order", "continuous"].includes(spec.stopPolicy),
 		"invalid experiment identity",
 	);
@@ -292,7 +294,7 @@ export async function requireCapability(buildSha) {
 		"reviewed build mismatch before registration",
 	);
 }
-async function enroll(root, input) {
+export async function enroll(root, input) {
 	const info = await stat(root);
 	assert(
 		info.isDirectory() && (info.mode & 0o077) === 0,
@@ -302,6 +304,15 @@ async function enroll(root, input) {
 	spec.stopAt = new Date(spec.stopAt).toISOString();
 	const dir = join(root, spec.alias);
 	await requireCapability(spec.buildSha);
+	// Keep this private reservation even if registration or provisioning is uncertain.
+	const reservation = digest([origin, spec.experimentId, spec.arm]).slice(7);
+	await save(join(root, `reservation-${reservation}.json`), {
+		origin,
+		experimentId: spec.experimentId,
+		arm: spec.arm,
+		alias: spec.alias,
+		credentialRef: join(dir, "credential"),
+	});
 	// The exclusive directory and marker quarantine ambiguous registration, including process crashes.
 	await mkdir(dir, { mode: 0o700 });
 	await save(join(dir, "spec.json"), spec);
@@ -694,7 +705,7 @@ node scripts/quant/paper-runner.mjs reconcile <private-root> <alias> [venue-log.
 node scripts/quant/paper-runner.mjs retire <private-root> <alias>
 node scripts/quant/paper-experiments.mjs list-root <private-root>
 
-Keep the owner credential private. Uncertain registration quarantines the alias; never retry it. A run never resumes after interruption. Independently reconcile owned venue orders and ledger receipts before retire: a confirmed control stop does not prove cancellation. Retry retire with the same alias after an uncertain response.`);
+Keep the owner credential private. An experiment/arm reservation is permanent, including after uncertain registration; never retry with another alias. A run never resumes after interruption. Independently reconcile owned venue orders and ledger receipts before retire: a confirmed control stop does not prove cancellation. Retry retire with the same alias after an uncertain response.`);
 		return;
 	}
 	const [action, rootArg, arg] = process.argv.slice(2),

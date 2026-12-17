@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 import assert from "node:assert/strict";
-import { digest, validate, verifyEnrollment } from "./paper-runner.mjs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { digest, enroll, validate, verifyEnrollment } from "./paper-runner.mjs";
 
 const config = {
 	market: { kind: "condition", conditionId: "condition" },
@@ -83,3 +86,35 @@ assert.equal(
 	),
 	false,
 );
+
+assert.throws(() => validate({ ...spec, alias: "a".repeat(33) }), /identity/);
+assert.throws(
+	() => validate({ ...spec, experimentId: " experiment" }),
+	/identity/,
+);
+assert.throws(
+	() => validate({ ...spec, experimentId: "a".repeat(121) }),
+	/identity/,
+);
+assert.throws(() => validate({ ...spec, experimentId: "e\u0301" }), /identity/);
+const root = await mkdtemp(join(tmpdir(), "paper-reservation-"));
+const originalFetch = globalThis.fetch;
+let registrations = 0;
+try {
+	globalThis.fetch = async (url) => {
+		if (new URL(url).pathname === "/version")
+			return { ok: true, json: async () => ({ buildSha }) };
+		registrations++;
+		throw new Error("uncertain registration");
+	};
+	const first = join(root, "first.json"),
+		second = join(root, "second.json");
+	await writeFile(first, JSON.stringify(spec));
+	await writeFile(second, JSON.stringify({ ...spec, alias: "other" }));
+	await assert.rejects(enroll(root, first), /uncertain registration/);
+	await assert.rejects(enroll(root, second), { code: "EEXIST" });
+	assert.equal(registrations, 1);
+} finally {
+	globalThis.fetch = originalFetch;
+	await rm(root, { recursive: true, force: true });
+}
