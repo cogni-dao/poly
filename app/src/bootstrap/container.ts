@@ -521,25 +521,34 @@ let _dbStorageTelemetryStop: (() => void) | null = null;
 let _jobsEpoch = 0;
 // Closure-bound stop for jobs whose handles live inside createContainer
 // (redeem pipelines map). Set by createContainer; used by resetContainer.
-let _stopBackgroundJobs: (() => void) | null = null;
+let _stopBackgroundJobs: (() => Promise<void>) | null = null;
 // Elector handle stop — resolves after the lock connection is released.
 let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
 
 /**
  * Stop + clear every module-scoped background-job handle. Bumps `_jobsEpoch`
  * first so in-flight async job boots self-cancel instead of re-registering.
+ * Awaits bounded `5s` drain on `_marketMakerQuoteStops` so in-process handover
+ * completes before `_decisionWriter.stop()` or lock disposal.
  * Safe to call repeatedly and when nothing is running (LOSS_STOPS_JOBS /
  * IDEMPOTENT_TRANSITIONS — see jobs/job-leader-elector.ts).
  */
-function stopAllJobHandles(): void {
+async function stopAllJobHandles(): Promise<void> {
 	_jobsEpoch += 1;
 	if (_marketMakerQuoteStops.length > 0) {
 		const stopQuotes = _marketMakerQuoteStops;
 		_marketMakerQuoteStops = [];
-		for (const stopQuote of stopQuotes) {
-			void stopQuote().catch(() => {
-				// Best-effort — the resting sweep cancels any survivor after 10 minutes.
-			});
+		let quoteStopTimer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.allSettled(stopQuotes.map((stopQuote) => stopQuote())),
+				new Promise<void>((resolve) => {
+					quoteStopTimer = setTimeout(resolve, 5_000);
+					quoteStopTimer.unref?.();
+				}),
+			]);
+		} finally {
+			if (quoteStopTimer !== undefined) clearTimeout(quoteStopTimer);
 		}
 	}
 	if (_reconcilerHandle) {
@@ -705,19 +714,21 @@ export function resetContainer(): void {
 		_jobLeaderElectorStop = null;
 	}
 	if (_stopBackgroundJobs) {
-		try {
-			_stopBackgroundJobs();
-		} catch {
-			// Best-effort — tests re-create the container; nothing blocks here.
-		}
+		const stopFn = _stopBackgroundJobs;
 		_stopBackgroundJobs = null;
+		void stopFn().catch(() => {
+			// Best-effort — tests re-create the container; nothing blocks here.
+		});
 	} else {
-		stopAllJobHandles();
-		if (_decisionWriter) {
-			const writer = _decisionWriter;
-			_decisionWriter = null;
-			void writer.stop().catch(() => {});
-		}
+		void stopAllJobHandles()
+			.then(() => {
+				if (_decisionWriter) {
+					const writer = _decisionWriter;
+					_decisionWriter = null;
+					return writer.stop().catch(() => {});
+				}
+			})
+			.catch(() => {});
 	}
 	if (_temporalConnection) {
 		void _temporalConnection.close();
@@ -2947,16 +2958,25 @@ function createContainer(): Container {
 				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
 				const deployEnvironment = env.DEPLOY_ENVIRONMENT;
 				const [
-					{ startMakerControlRuntime },
-					{ createMakerControlStore },
+					{
+						startMakerControlRuntime,
+						createMakerControlStore,
+						createMakerRuntimeStateStore,
+						MARKET_MAKER_PLANNER_DIGEST,
+					},
 					{ MarketMakerControlPolicySchema },
+					{ computeMarketMakerConfigHash },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
-					import("@/features/algorithms/market-maker/runtime"),
 					import("@cogni/poly-node-contracts"),
+					import("@/bootstrap/jobs/market-maker-quote.job"),
 				]);
 				if (!current()) return;
 				const controlStore = createMakerControlStore(
+					serviceDb,
+					getServiceReadDb(),
+				);
+				const makerRuntimeStateStore = createMakerRuntimeStateStore(
 					serviceDb,
 					getServiceReadDb(),
 				);
@@ -2968,6 +2988,21 @@ function createContainer(): Container {
 					emit: (fields, message) => log.info(fields, message),
 					store: controlStore,
 					ledger: orderLedger,
+					stateStore: makerRuntimeStateStore,
+					plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+					deriveConfigHash: (control, venue) => {
+						const parsed = MarketMakerControlPolicySchema.safeParse(
+							control.config,
+						);
+						return parsed.success
+							? computeMarketMakerConfigHash(
+									parsed.data.config,
+									parsed.data.market,
+									parsed.data.maxMarkets,
+									venue,
+								)
+							: null;
+					},
 					resolveVenue: (account) =>
 						executionVenueResolver(account).catch(() => null),
 					executor: (account, venue) =>
@@ -2976,7 +3011,7 @@ function createContainer(): Container {
 							venue,
 						),
 				});
-				_marketMakerQuoteStops.push(() => controlRuntime.stop());
+				_marketMakerQuoteStops.push(() => controlRuntime.stop("handover"));
 				const polygonWssUrl =
 					env.POLYGON_RPC_WSS_URL ??
 					env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
@@ -3131,10 +3166,98 @@ function createContainer(): Container {
 							if (market) await gammaMetadata.record([market]);
 							return market;
 						};
+						const [
+							{ hashCanonical },
+							{ marketMakerTargetId },
+							{ finalCancellationObservation },
+						] = await Promise.all([
+							import("@/features/algorithms"),
+							import("@/shared/util/poly-target-id"),
+							import("@/features/trading"),
+						]);
+						if (!current()) {
+							await marketSources.close();
+							return;
+						}
+						const laneConfigHash = hashCanonical(entryConfig);
 						const laneHandle = laneModule.startMarketMakerLane({
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),
+							stateStore: makerRuntimeStateStore,
+							controlStore,
+							controlRevision: control.revision,
+							configHash: laneConfigHash,
+							algorithmId: control.algorithmId,
+							initialDesiredEnabled: control.desiredEnabled,
+							leaderEpoch: epoch,
+							buildSha: revision,
+							cancelMarketOrders: async (conditionId, tokens) => {
+								const marketId = `prediction-market:polymarket:${conditionId}`;
+								const targetId = marketMakerTargetId(conditionId);
+								for (const token of tokens) {
+									if (!orderLedger.findOpenForMakerMarket) {
+										throw new Error("maker_ledger_reader_unavailable");
+									}
+									const openRows = await orderLedger.findOpenForMakerMarket({
+										billing_account_id: billingAccountId,
+										created_by_user_id: createdByUserId,
+										target_id: targetId,
+										market_id: marketId,
+										token_id: token.tokenId,
+									});
+									for (const row of openRows) {
+										if (row.order_id === null) {
+											await orderLedger.markError({
+												client_order_id: row.client_order_id,
+												error: "quote_session_unacked_at_restart",
+											});
+											continue;
+										}
+										await executor.cancelOrderWithOutcome(row.order_id);
+										const read = await executor.getOrder(row.order_id);
+										if (!("found" in read)) {
+											await orderLedger.markCanceled({
+												client_order_id: row.client_order_id,
+												reason: "quote_session_stopped",
+											});
+											continue;
+										}
+										const st = read.found.status;
+										if (st === "open" || st === "pending" || st === "partial") {
+											throw new Error("warm_orphan_still_resting");
+										}
+										const finalObs =
+											st === "canceled"
+												? finalCancellationObservation(
+														{ mode: laneVenue, order_id: row.order_id },
+														read.found,
+														new Date().toISOString(),
+													)
+												: undefined;
+										await orderLedger.updateStatus({
+											client_order_id: row.client_order_id,
+											order_id: row.order_id,
+											status: st,
+											filled_size_usdc: read.found.filled_size_usdc,
+											...(read.found.fill_price !== undefined
+												? { fill_price: read.found.fill_price }
+												: {}),
+											...(read.found.total_shares !== undefined
+												? { total_shares: read.found.total_shares }
+												: {}),
+											...(read.found.fees_usdc !== undefined
+												? { fees_usdc: read.found.fees_usdc }
+												: {}),
+											...(finalObs
+												? { final_order_observation: finalObs }
+												: {}),
+											reason: "quote_session_stopped",
+											hot: true,
+										});
+									}
+								}
+							},
 							// task.1791071081 — the ranked universe, with truncation reported.
 							listUniverse: (window) =>
 								resolvedLane.market.kind === "ranked_universe" ||
@@ -3207,12 +3330,24 @@ function createContainer(): Container {
 									logger: providerLog,
 								}),
 							// story.5041 — active quote sessions leave appDb completely untouched.
-							startJob: (assignment, facts, initialBatch) => {
+							startJob: (assignment, facts, initialBatch, options) => {
 								const readTrades = executor.getOrderFillsFromTrades;
 								return quoteJob.startMarketMakerQuoteJob({
 									assignment,
 									facts,
-									initialBatch,
+									...(initialBatch !== undefined ? { initialBatch } : {}),
+									...(options?.adoptRestingOrders === true
+										? { adoptRestingOrders: true }
+										: {}),
+									...(options?.initialLastFillAtByToken !== undefined
+										? {
+												initialLastFillAtByToken:
+													options.initialLastFillAtByToken,
+											}
+										: {}),
+									...(options?.onFillObserved !== undefined
+										? { onFillObserved: options.onFillObserved }
+										: {}),
 									ledger: orderLedger,
 									// task.1791071088 — ONE batched decision-row writer per
 									// process, on the trading pool, shared by every session.
@@ -3264,8 +3399,10 @@ function createContainer(): Container {
 									snapshot,
 								),
 						});
-						const stopLane = async () => {
-							await laneHandle.stop();
+						const stopLane = async (
+							mode: import("@/features/trading").QuoteSessionStopMode = "cancel_orders",
+						) => {
+							await laneHandle.stop(mode);
 							await marketSources.close();
 						};
 						if (!current()) {
@@ -3274,7 +3411,7 @@ function createContainer(): Container {
 						}
 						return {
 							enable: () => laneHandle.setExecution(true),
-							disable: () => laneHandle.setExecution(false),
+							disable: (mode) => laneHandle.setExecution(false, mode),
 							stop: stopLane,
 						};
 					} catch (err: unknown) {
@@ -3307,13 +3444,24 @@ function createContainer(): Container {
 	// Stop everything startBackgroundJobs started, including the per-tenant
 	// redeem pipelines whose handles live in this closure. stopAllJobHandles()
 	// bumps _jobsEpoch first, so any job boot still in flight self-cancels.
-	const stopBackgroundJobs = (): void => {
-		stopAllJobHandles();
+	const stopBackgroundJobs = async (): Promise<void> => {
+		await stopAllJobHandles();
 		if (_decisionWriter) {
 			const writer = _decisionWriter;
 			_decisionWriter = null;
 			clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
-			void writer.stop().catch(() => {});
+			let writerTimer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					writer.stop().catch(() => {}),
+					new Promise<void>((resolve) => {
+						writerTimer = setTimeout(resolve, 2_000);
+						writerTimer.unref?.();
+					}),
+				]);
+			} finally {
+				if (writerTimer !== undefined) clearTimeout(writerTimer);
+			}
 		}
 		for (const handles of redeemPipelines.values()) {
 			try {

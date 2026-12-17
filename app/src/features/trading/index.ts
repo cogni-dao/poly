@@ -136,6 +136,7 @@ export {
 	type QuoteSessionHandle,
 	type QuoteSessionOrder,
 	type QuoteSessionState,
+	type QuoteSessionStopMode,
 	type QuoteTrigger,
 	type QuoteVenuePort,
 	startQuoteSession,

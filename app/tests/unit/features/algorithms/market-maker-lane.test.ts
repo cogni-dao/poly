@@ -6269,3 +6269,481 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		});
 	});
 });
+
+describe("market maker warm deploy handover & durable state (bug.5165)", () => {
+	it("persists armed/active/fill/halt state, survives stop('handover') + kickoff race, rejects cold mid-game, and cleans failed warm orphans", async () => {
+		const runtimeRows = new Map<string, Record<string, unknown>>();
+		let haltRow: {
+			reason: string | null;
+			nightStartMs: number | null;
+			revision: number | null;
+			riskStartMs: number | null;
+			lossBudgetUsd: number | null;
+		} | null = null;
+
+		const stateStore: import("@/features/algorithms/market-maker/runtime").MakerRuntimeStateStore =
+			{
+				loadState: async (key) =>
+					[...runtimeRows.values()].filter(
+						(r) =>
+							r.billingAccountId === key.billingAccountId &&
+							r.environment === key.environment &&
+							r.algorithmId === key.algorithmId &&
+							r.controlRevision === key.controlRevision &&
+							r.configHash === key.configHash &&
+							r.plannerDigest === key.plannerDigest,
+					) as never,
+				listActiveForRecovery: async (key) =>
+					[...runtimeRows.values()]
+						.filter(
+							(r) =>
+								r.billingAccountId === key.billingAccountId &&
+								r.controlRevision === key.controlRevision &&
+								r.configHash === key.configHash &&
+								r.plannerDigest === key.plannerDigest &&
+								r.phase === "active" &&
+								r.armedAtMs !== null &&
+								r.enteredAtMs !== null,
+						)
+						.map((r) => String(r.conditionId)),
+				upsertCondition: async (row) => {
+					runtimeRows.set(row.conditionId, {
+						...row,
+						updatedAt: new Date(),
+					});
+				},
+				clearActiveForAccount: async () => {
+					for (const [k, v] of runtimeRows) {
+						if (v.phase === "active") {
+							runtimeRows.set(k, { ...v, phase: "spent", enteredAtMs: null });
+						}
+					}
+				},
+				pruneExpired: async () => 0,
+			};
+
+		const controlStore = {
+			getObservation: async () =>
+				haltRow
+					? {
+							observedRevision: haltRow.revision ?? 1,
+							leaderEpoch: 1,
+							buildSha: "sha",
+							stopStatus: "ENABLED" as const,
+							observedAt: new Date(),
+							haltReason: haltRow.reason,
+							haltNightStartMs: haltRow.nightStartMs,
+							haltRevision: haltRow.revision,
+							haltRiskStartMs: haltRow.riskStartMs,
+							haltLossBudgetUsd: haltRow.lossBudgetUsd,
+						}
+					: null,
+			setHaltState: async (
+				_key: unknown,
+				h: {
+					reason: string | null;
+					nightStartMs: number | null;
+					revision: number;
+					riskStartMs: number | null;
+					lossBudgetUsd: number | null;
+				},
+			) => {
+				haltRow = h;
+			},
+		};
+
+		const COND_WARM_ACTIVE = CONDITION;
+		const COND_WARM_PREPARED =
+			"0xaaaa2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718";
+		const COND_COLD =
+			"0xbbbb2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718";
+		const COND_ENDED =
+			"0xcccc2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186718";
+		const TOKENS = [
+			{ tokenId: TOKEN_A, outcome: "Cavaliers" },
+			{ tokenId: TOKEN_B, outcome: "Heat" },
+		];
+		const baseNow = Date.parse("2026-12-17T01:00:00Z");
+		let nowMs = baseNow;
+
+		// Seed durable rows mimicking Lane 1 prior to pod handover:
+		// 1. COND_WARM_ACTIVE entered live before deploy, with recorded fill timestamp
+		// 2. COND_WARM_PREPARED armed pregame before deploy, hits kickoff right during boot recovery!
+		// 3. COND_ENDED ended on Gamma during deploy downtime
+		// Plus COND_COLD exists only on live Gamma (never in runtimeRows) -> must remain strictly refused!
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_WARM_ACTIVE,
+			controlRevision: 10,
+			configHash: "cfg-1",
+			plannerDigest: "dig-1",
+			phase: "active",
+			eventId: "evt-warm",
+			eventSlug: "nba-warm-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow - 1_200_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 1_300_000,
+			enteredAtMs: baseNow - 1_100_000,
+			spentUntilMs: baseNow + 10_000_000,
+			rankStrikes: 1,
+			overChecks: 0,
+			lastFillAtByToken: { [TOKEN_A]: baseNow - 60_000 },
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_WARM_PREPARED,
+			controlRevision: 10,
+			configHash: "cfg-1",
+			plannerDigest: "dig-1",
+			phase: "prepared",
+			eventId: "evt-prep",
+			eventSlug: "nba-prep-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow - 5_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_ENDED,
+			controlRevision: 10,
+			configHash: "cfg-1",
+			plannerDigest: "dig-1",
+			phase: "active",
+			eventId: "evt-ended",
+			eventSlug: "nba-ended-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow - 7_200_000,
+			endMs: baseNow + 600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 7_500_000,
+			enteredAtMs: baseNow - 7_000_000,
+			spentUntilMs: baseNow + 10_000_000,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+
+		const canceledOrphans: string[] = [];
+		const startedJobs: Array<{
+			conditionId: string;
+			hasInitialBatch: boolean;
+			adoptRestingOrders: boolean;
+			initialLastFillAtByToken?: Readonly<Record<string, number>>;
+			stoppedMode?: string;
+		}> = [];
+		const gameSubscribers = new Map<string, (at: number) => void>();
+
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:r10",
+				maxMarkets: 4,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 6 },
+			},
+			now: () => nowMs,
+			stateStore,
+			controlStore,
+			controlRevision: 10,
+			configHash: "cfg-1",
+			plannerDigest: "dig-1",
+			initialDesiredEnabled: true,
+			cancelMarketOrders: async (cid) => {
+				canceledOrphans.push(cid);
+			},
+			captureExecution: () => () => true,
+			listUniverse: async () => ({
+				markets: [
+					{
+						conditionId: COND_WARM_PREPARED,
+						eventId: "evt-prep",
+						eventSlug: "nba-prep-2026-12-16",
+						sportTag: "nba",
+						sportsMarketType: "moneyline",
+						outcomeCount: 2,
+						liquidityUsd: 100_000,
+						volumeUsd: 50_000,
+						bestBid: 0.48,
+						bestAsk: 0.5,
+						endDate: new Date(baseNow + 3_600_000).toISOString(),
+						tickSize: 0.01,
+						acceptingOrders: true,
+						closed: false,
+						requiresLivePeriod: false,
+						lifecyclePhase: "live",
+						state: {
+							startedAt: new Date(baseNow - 5_000).toISOString(),
+							ended: false,
+							period: "LIVE",
+						},
+					} as MarketMakerGameMarket,
+					{
+						conditionId: COND_COLD,
+						eventId: "evt-cold",
+						eventSlug: "nba-cold-2026-12-16",
+						sportTag: "nba",
+						sportsMarketType: "moneyline",
+						outcomeCount: 2,
+						liquidityUsd: 100_000,
+						volumeUsd: 50_000,
+						bestBid: 0.48,
+						bestAsk: 0.5,
+						endDate: new Date(baseNow + 3_600_000).toISOString(),
+						tickSize: 0.01,
+						acceptingOrders: true,
+						closed: false,
+						requiresLivePeriod: false,
+						lifecyclePhase: "live",
+						state: {
+							startedAt: new Date(baseNow - 1_200_000).toISOString(),
+							ended: false,
+							period: "LIVE",
+						},
+					} as MarketMakerGameMarket,
+				],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => {
+				const ended = assignment.conditionId === COND_ENDED;
+				return {
+					current: () => ({
+						conditionId: assignment.conditionId,
+						tokens: assignment.tokens.map((t) => ({
+							tokenId: t.tokenId,
+							outcome: t.outcome,
+							book: {
+								bestBid: 0.48,
+								bestAsk: 0.5,
+								bestBidShares: 100,
+								bestAskShares: 100,
+								observedAtMs: nowMs,
+							},
+							metadata: {
+								tickSize: 0.01,
+								minOrderShares: 5,
+								acceptingOrders: !ended,
+								observedAtMs: nowMs,
+							},
+						})),
+						game: {
+							ended,
+							live: !ended,
+							period: ended ? "FINAL" : "LIVE",
+						} as never,
+					}),
+					gameObservation: () => ({
+						observedAtMs: nowMs + 1,
+						market: {
+							conditionId: assignment.conditionId,
+							eventId:
+								assignment.conditionId === COND_WARM_PREPARED
+									? "evt-prep"
+									: "evt-warm",
+							eventSlug:
+								assignment.conditionId === COND_WARM_PREPARED
+									? "nba-prep-2026-12-16"
+									: "nba-warm-2026-12-16",
+							sportTag: "nba",
+							endDate: new Date(baseNow + 3_600_000).toISOString(),
+							acceptingOrders: !ended,
+							closed: false,
+							requiresLivePeriod: false,
+							lifecyclePhase: ended ? "terminal" : "live",
+							tokens: TOKENS,
+							state: {
+								startedAt: new Date(baseNow - 5_000).toISOString(),
+								ended,
+								period: ended ? "FINAL" : "LIVE",
+							},
+						} as unknown as MarketMakerGameMarket,
+					}),
+					subscribeGame: (fn) => {
+						gameSubscribers.set(assignment.conditionId, fn);
+						return () => gameSubscribers.delete(assignment.conditionId);
+					},
+					subscribe: () => () => {},
+					refresh: async () => {},
+					stop: () => {},
+					gameGapLimitMs: 20_000,
+				};
+			},
+			startJob: (assignment, _facts, initialBatch, options) => {
+				const rec: (typeof startedJobs)[number] = {
+					conditionId: assignment.conditionId,
+					hasInitialBatch: initialBatch !== undefined,
+					adoptRestingOrders: options?.adoptRestingOrders === true,
+					...(options?.initialLastFillAtByToken
+						? { initialLastFillAtByToken: options.initialLastFillAtByToken }
+						: {}),
+				};
+				startedJobs.push(rec);
+				return {
+					state: () => "resting",
+					stop: async (mode?: string) => {
+						rec.stoppedMode = mode ?? "cancel_orders";
+					},
+				};
+			},
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((_fn: () => void) =>
+				0 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+
+		// Flush hydration before setExecution(true); fire game change on COND_WARM_PREPARED DURING recovery!
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+		nowMs += 1_000;
+		gameSubscribers.get(COND_WARM_PREPARED)?.(nowMs);
+		expect(startedJobs).toHaveLength(0);
+
+		// Now recovery completes -> setExecution(true) promotes warm active + staged prepared!
+		await lane.setExecution(true);
+		expect(canceledOrphans).toEqual([COND_ENDED]);
+		expect(runtimeRows.get(COND_ENDED)?.phase).toBe("finished");
+		expect(startedJobs).toEqual([
+			expect.objectContaining({
+				conditionId: COND_WARM_ACTIVE,
+				hasInitialBatch: false,
+				adoptRestingOrders: true,
+				initialLastFillAtByToken: { [TOKEN_A]: baseNow - 60_000 },
+			}),
+			expect.objectContaining({
+				conditionId: COND_WARM_PREPARED,
+				hasInitialBatch: true,
+				adoptRestingOrders: false,
+			}),
+		]);
+		// Cold mid-game match without prior armed row was strictly refused.
+		expect(startedJobs.some((j) => j.conditionId === COND_COLD)).toBe(false);
+
+		// Handover stop keeps active DB rows intact and passes "handover" to sessions!
+		await lane.stop("handover");
+		expect(startedJobs[0]?.stoppedMode).toBe("handover");
+		expect(startedJobs[1]?.stoppedMode).toBe("handover");
+		expect(runtimeRows.get(COND_WARM_ACTIVE)?.phase).toBe("active");
+
+		// Sticky halt survival across restart + revision toggle (bound to riskStart + lossBudgetUsd),
+		// AND fail-closed warm active orphan retention if cancelMarketOrders throws!
+		haltRow = {
+			reason: "loss_budget_spent",
+			nightStartMs: marketMakerNightStartMs(baseNow),
+			revision: 10,
+			riskStartMs: baseNow - 86_400_000,
+			lossBudgetUsd: 100,
+		};
+		let failCancelOnce = true;
+		const canceledAfterRetry: string[] = [];
+		const startedHalted: string[] = [];
+		const haltedLane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:r11",
+				maxMarkets: 4,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 6 },
+				risk: {
+					canaryStartMs: baseNow - 86_400_000,
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 200,
+				},
+			},
+			now: () => nowMs,
+			stateStore,
+			controlStore,
+			controlRevision: 10,
+			configHash: "cfg-1",
+			plannerDigest: "dig-1",
+			initialDesiredEnabled: true,
+			readRisk: async () => ({
+				nightStartMs: marketMakerNightStartMs(nowMs),
+				nightLossUsd: 0,
+				totalLossUsd: 0,
+				openCostUsd: 0,
+				unmarkedShares: 0,
+			}),
+			cancelMarketOrders: async (cid) => {
+				if (failCancelOnce) {
+					failCancelOnce = false;
+					throw new Error("clob_timeout");
+				}
+				canceledAfterRetry.push(cid);
+			},
+			listUniverse: async () => ({
+				markets: [],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => ({
+				current: () => ({
+					conditionId: a.conditionId,
+					tokens: [],
+					game: null,
+				}),
+				subscribe: () => () => {},
+				refresh: async () => {},
+				stop: () => {},
+			}),
+			startJob: (a) => {
+				startedHalted.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((_fn: () => void) =>
+				0 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		// First setExecution(true) refuses admission under sticky loss_budget_spent and tries orphan cancel -> throws once -> fails closed (keeps active!)
+		await haltedLane.setExecution(true);
+		expect(startedHalted).toHaveLength(0);
+		expect(runtimeRows.get(COND_WARM_ACTIVE)?.phase).toBe("active");
+		// Second attempt retries orphan cancel -> succeeds and transitions DB row out of active!
+		await haltedLane.setExecution(true);
+		expect(canceledAfterRetry).toEqual([COND_WARM_PREPARED, COND_WARM_ACTIVE]);
+		expect(runtimeRows.get(COND_WARM_PREPARED)?.phase).toBe("spent");
+		expect(runtimeRows.get(COND_WARM_ACTIVE)?.phase).toBe("spent");
+		await haltedLane.stop("cancel_orders");
+	});
+});

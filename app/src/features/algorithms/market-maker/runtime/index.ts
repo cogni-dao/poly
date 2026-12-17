@@ -16,6 +16,7 @@ export * from "./lane/slate";
 export * from "./maker-control";
 export * from "./maker-control-runtime";
 export * from "./maker-control-store";
+export * from "./maker-runtime-state-store";
 export * from "./maker-stop-recovery";
 export * from "./planner-digest";
 export * from "./runtime";

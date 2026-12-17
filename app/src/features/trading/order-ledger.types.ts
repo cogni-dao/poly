@@ -290,6 +290,12 @@ export interface OpenOrderRow {
 	 * session uses its `sessionId:` prefix to touch only its own rows.
 	 */
 	fill_id?: string;
+	/** Quote level string extracted from `attributes.quote_level`, if present. */
+	quote_level?: string | null;
+	/** Order notional size extracted from `attributes.size_usdc`, if present. */
+	size_usdc?: number | null;
+	/** Bounded planner/runtime metadata extracted from `attributes.placement_meta`. */
+	placement_meta?: Record<string, unknown> | null;
 }
 
 /** Tenant attribution required by every write into `poly_copy_trade_*`. */

@@ -16,12 +16,17 @@ import {
 import {
 	type LedgerMode,
 	type OrderLedger,
+	type QuoteSessionStopMode,
 	timedLedgerOp,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
-import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
+import {
+	MAKER_CONTROL_READ_TIMEOUT_MS,
+	type MakerControlStopStatus,
+} from "./maker-control-store";
+import type { MakerRuntimeStateStore } from "./maker-runtime-state-store";
 import { recoverMakerOrders } from "./maker-stop-recovery";
 
 export type MakerRuntimeControl = {
@@ -33,6 +38,13 @@ export type MakerRuntimeControl = {
 	config: unknown;
 	riskStart: Date;
 	updatedAt: Date;
+	priorObservedRevision?: number | null;
+	priorStopStatus?: MakerControlStopStatus | null;
+	haltReason?: string | null;
+	haltNightStartMs?: number | null;
+	haltRevision?: number | null;
+	haltRiskStartMs?: number | null;
+	haltLossBudgetUsd?: number | null;
 };
 
 function readFailureClass(error: unknown): string {
@@ -69,8 +81,8 @@ type Executor = {
 
 export type MakerObserverHandle = {
 	enable(): Promise<void>;
-	disable(): Promise<void>;
-	stop(): Promise<void>;
+	disable(mode?: QuoteSessionStopMode): Promise<void>;
+	stop(mode?: QuoteSessionStopMode): Promise<void>;
 };
 
 function canonicalPolicyKey(value: unknown): string {
@@ -86,6 +98,7 @@ function canonicalPolicyKey(value: unknown): string {
 }
 
 const ORPHAN_SWEEP_INTERVAL_MS = 60_000;
+const RUNTIME_STATE_PRUNE_INTERVAL_MS = 60 * 60_000;
 const BOOT_BACKOFF_MAX_MS = 60_000;
 /**
  * Maximum stale control-read window during which an already-running,
@@ -133,6 +146,12 @@ export function startMakerControlRuntime(deps: {
 	ledger: OrderLedger;
 	resolveVenue?: (account: string) => Promise<LedgerMode | null>;
 	executor(account: string, venue: LedgerMode): Promise<Executor>;
+	stateStore?: MakerRuntimeStateStore;
+	plannerDigest?: string;
+	deriveConfigHash?: (
+		control: MakerRuntimeControl,
+		venue: LedgerMode,
+	) => string | null;
 }) {
 	const latestSlates = new Map<
 		string,
@@ -362,6 +381,7 @@ export function startMakerControlRuntime(deps: {
 	const recoverAccountModes = async (opts: {
 		account: string;
 		modes: readonly LedgerMode[];
+		excludeConditionIds?: ReadonlySet<string>;
 		scanMap: Map<
 			LedgerMode,
 			{
@@ -437,6 +457,9 @@ export function startMakerControlRuntime(deps: {
 				scan,
 				billingAccountId: opts.account,
 				mode,
+				...(opts.excludeConditionIds
+					? { excludeConditionIds: opts.excludeConditionIds }
+					: {}),
 				cancel: async (id) => {
 					if (!opts.stillCurrent()) throw new Error("maker_stop_superseded");
 					const executor = await getExecutor();
@@ -576,7 +599,40 @@ export function startMakerControlRuntime(deps: {
 	let reading = false;
 	let orphanSweeping = false;
 	let lastOrphanSweepAt = Number.NEGATIVE_INFINITY;
+	let statePruning = false;
+	let lastStatePruneAt = Number.NEGATIVE_INFINITY;
 	let lastFreshReadAtMs: number | null = null;
+	const pruneRuntimeState = () => {
+		const store = deps.stateStore;
+		if (
+			!store ||
+			statePruning ||
+			!active() ||
+			performance.now() - lastStatePruneAt < RUNTIME_STATE_PRUNE_INTERVAL_MS
+		) {
+			return;
+		}
+		statePruning = true;
+		lastStatePruneAt = performance.now();
+		void store
+			.pruneExpired(new Date())
+			.then((deleted) => {
+				if (deleted > 0) {
+					deps.emit(
+						{
+							event: EVENT_NAMES.POLY_MAKER_RUNTIME_STATE_PRUNED,
+							environment: deps.environment,
+							deleted,
+						},
+						"pruned expired market-maker runtime state rows",
+					);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				statePruning = false;
+			});
+	};
 	const graceWarnLogged = new Set<string>();
 	let closed = false;
 	const active = () => !closed && deps.current();
@@ -921,6 +977,7 @@ export function startMakerControlRuntime(deps: {
 				}
 				reconcile();
 				sweepOrphans();
+				pruneRuntimeState();
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
@@ -1030,6 +1087,33 @@ export function startMakerControlRuntime(deps: {
 						const resolvedVenue = deps.resolveVenue
 							? await deps.resolveVenue(account).catch(() => null)
 							: null;
+						let excludeConditionIds: ReadonlySet<string> | undefined;
+						if (
+							row.desiredEnabled &&
+							resolvedVenue !== null &&
+							row.priorObservedRevision === row.revision &&
+							row.priorStopStatus === "ENABLED" &&
+							deps.stateStore &&
+							deps.plannerDigest &&
+							deps.deriveConfigHash
+						) {
+							const configHash = deps.deriveConfigHash(row, resolvedVenue);
+							if (configHash) {
+								const activeIds = await deps.stateStore
+									.listActiveForRecovery({
+										billingAccountId: account,
+										environment: deps.environment,
+										algorithmId: row.algorithmId,
+										controlRevision: row.revision,
+										configHash,
+										plannerDigest: deps.plannerDigest,
+									})
+									.catch(() => [] as string[]);
+								if (activeIds.length > 0) {
+									excludeConditionIds = new Set(activeIds);
+								}
+							}
+						}
 						const modes: readonly LedgerMode[] = row.desiredEnabled
 							? resolvedVenue
 								? [resolvedVenue]
@@ -1041,6 +1125,7 @@ export function startMakerControlRuntime(deps: {
 							scanMap: snapshot.scans,
 							stillCurrent,
 							emitContext: { revision: row.revision },
+							...(excludeConditionIds ? { excludeConditionIds } : {}),
 						});
 						if (!stillCurrent()) return;
 						if (
@@ -1209,18 +1294,20 @@ export function startMakerControlRuntime(deps: {
 				inflight.set(account, (inflight.get(account) ?? 1) - 1);
 			}
 		},
-		async stop() {
+		async stop(mode: QuoteSessionStopMode = "cancel_orders") {
 			closed = true;
 			clearInterval(timer);
 			fence.clear();
-			await Promise.all(
-				[...stops.values()].map((entry) => entry.stop().catch(() => {})),
-			);
+			if (mode !== "handover") {
+				await Promise.all(
+					[...stops.values()].map((entry) => entry.stop().catch(() => {})),
+				);
+			}
 			stops.clear();
 			graceWarnLogged.clear();
 			await Promise.all(
 				[...observers.values()].map((entry) =>
-					entry.handle.stop().catch(() => {}),
+					entry.handle.stop(mode).catch(() => {}),
 				),
 			);
 			observers.clear();

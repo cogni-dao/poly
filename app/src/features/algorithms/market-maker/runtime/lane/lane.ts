@@ -62,7 +62,10 @@
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
-import type { QuoteSessionState } from "@/features/trading";
+import type {
+	QuoteSessionState,
+	QuoteSessionStopMode,
+} from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	MARKET_MAKER_NOT_STARTED_PERIODS,
@@ -77,6 +80,16 @@ import {
 	marketRankerHysteresisRule,
 	rankMarkets,
 } from "../../planner/rank-markets";
+import type {
+	MakerControlKey,
+	MakerControlObservation,
+	MakerHaltStateWrite,
+} from "../maker-control-store";
+import type {
+	MakerRuntimeConditionState,
+	MakerRuntimeConditionStateWrite,
+	MakerRuntimeStateStore,
+} from "../maker-runtime-state-store";
 import type { MarketMakerAssignment } from "../runtime";
 import {
 	buildMarketMakerUniverse,
@@ -92,6 +105,7 @@ import {
 	type MarketMakerRiskLimits,
 	type MarketMakerRiskReading,
 	type MarketMakerRiskStopReason,
+	marketMakerNightStartMs,
 	marketMakerRiskStop,
 } from "./risk";
 import {
@@ -149,10 +163,18 @@ export interface MarketMakerTenantLane extends ResolvedMarketMakerLane {
 	readonly createdByUserId: string;
 }
 
+export type MarketMakerStopMode = QuoteSessionStopMode;
+
+export interface MarketMakerStartJobOptions {
+	readonly adoptRestingOrders?: boolean;
+	readonly initialLastFillAtByToken?: Readonly<Record<string, number>>;
+	readonly onFillObserved?: (tokenId: string, observedAtMs: number) => void;
+}
+
 /** The running session as the lane sees it. */
 export interface MarketMakerSessionHandle {
 	state(): QuoteSessionState;
-	stop(): Promise<void>;
+	stop(mode?: MarketMakerStopMode): Promise<void>;
 }
 
 /** Build the immutable assignment once the market and its tokens are known. */
@@ -192,8 +214,32 @@ export interface MarketMakerLaneDeps {
 	readonly startJob: (
 		assignment: MarketMakerAssignment,
 		facts: MarketMakerFactsFeedHandle,
-		initialBatch: { allowsDispatch(): boolean },
+		initialBatch: { allowsDispatch(): boolean } | undefined,
+		options?: MarketMakerStartJobOptions,
 	) => MarketMakerSessionHandle;
+	/** Optional durable runtime state persistence across deploys (`bug.5165`). */
+	readonly stateStore?: MakerRuntimeStateStore;
+	/** Optional observation/sticky-halt persistence across deploys (`bug.5165`). */
+	readonly controlStore?: {
+		getObservation(
+			key: MakerControlKey,
+		): Promise<MakerControlObservation | null>;
+		setHaltState?(
+			key: MakerControlKey,
+			halt: MakerHaltStateWrite & { leaderEpoch?: number; buildSha?: string },
+		): Promise<void>;
+	};
+	readonly controlRevision?: number;
+	readonly configHash?: string;
+	readonly algorithmId?: string;
+	readonly initialDesiredEnabled?: boolean;
+	readonly leaderEpoch?: number;
+	readonly buildSha?: string;
+	/** Cancels venue orders and settles ledger rows for rejected warm-active markets. */
+	readonly cancelMarketOrders?: (
+		conditionId: string,
+		tokens: readonly { tokenId: string }[],
+	) => Promise<void>;
 	/** Captures the admitted leader/control revision at the transition. */
 	readonly captureExecution?: () => (() => boolean) | null;
 	readonly monotonicNow?: () => number;
@@ -1051,6 +1097,19 @@ interface SlateSession {
 	stopPromise?: Promise<void>;
 	/** Consecutive ticks that saw this market over. */
 	overChecks: number;
+	persistMeta?: {
+		readonly conditionId: string;
+		readonly eventId: string;
+		readonly eventSlug: string;
+		readonly sportTag: string;
+		readonly requiresLivePeriod: boolean;
+		readonly startMs: number;
+		readonly endMs: number;
+		readonly tokens: readonly { tokenId: string; outcome: string }[];
+		readonly armedAtMs: number;
+		readonly enteredAtMs: number;
+		readonly spentUntilMs: number;
+	};
 }
 
 /**
@@ -1062,8 +1121,8 @@ interface SlateSession {
  * owned order.
  */
 export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
-	setExecution(enabled: boolean): Promise<void>;
-	stop(): Promise<void>;
+	setExecution(enabled: boolean, mode?: MarketMakerStopMode): Promise<void>;
+	stop(mode?: MarketMakerStopMode): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
@@ -1097,6 +1156,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	});
 	let stopped = false;
 	let executionEnabled = false;
+	let hasSeenExecutionSet = false;
 	let riskClear = false;
 	let latestRiskReading: MarketMakerRiskReading | null = null;
 	let riskStopReason: string | null = null;
@@ -1115,10 +1175,117 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			startMs: number;
 			endMs: number;
 			ready: boolean;
+			armedAtMs: number | null;
 			lastReadMs: number | null;
 			lastSequence: number | null;
 		}
 	>();
+	const pendingWarmActive = new Map<string, MakerRuntimeConditionState>();
+	const pendingReadyEntries = new Map<
+		string,
+		{
+			observedAtMs: number;
+			activeGame: MarketMakerGameMarket | null | undefined;
+		}
+	>();
+	const lastFillAtByTokenByCondition = new Map<
+		string,
+		Record<string, number>
+	>();
+	const controlKey: MakerControlKey = {
+		billingAccountId: deps.lane.billingAccountId,
+		environment: deps.lane.lane.split(":")[0] || "production",
+		algorithmId: deps.algorithmId ?? "poly.market-maker.two-sided",
+	};
+	const canPersistState = Boolean(
+		deps.stateStore &&
+			deps.controlRevision !== undefined &&
+			deps.configHash &&
+			deps.plannerDigest,
+	);
+	const pendingPersists = new Set<Promise<void>>();
+	const trackPersist = (work: Promise<void>) => {
+		pendingPersists.add(work);
+		void work.finally(() => pendingPersists.delete(work));
+	};
+	const persistCondition = (
+		entry: Omit<
+			MakerRuntimeConditionStateWrite,
+			| "billingAccountId"
+			| "environment"
+			| "algorithmId"
+			| "controlRevision"
+			| "configHash"
+			| "plannerDigest"
+		>,
+	) => {
+		if (
+			!deps.stateStore ||
+			deps.controlRevision === undefined ||
+			!deps.configHash ||
+			!deps.plannerDigest
+		) {
+			return;
+		}
+		trackPersist(
+			deps.stateStore
+				.upsertCondition({
+					...entry,
+					...controlKey,
+					controlRevision: deps.controlRevision,
+					configHash: deps.configHash,
+					plannerDigest: deps.plannerDigest,
+				})
+				.catch((error) => {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "runtime_state_persist_failed",
+							condition_id: entry.conditionId,
+							errorCode: errorName(error),
+						},
+						"market-maker runtime state write failed",
+					);
+				}),
+		);
+	};
+	const persistHalt = (
+		nextHalt: {
+			reason: MarketMakerHaltReason;
+			nightStartMs: number | null;
+		} | null,
+	) => {
+		if (
+			!deps.controlStore?.setHaltState ||
+			deps.controlRevision === undefined
+		) {
+			return;
+		}
+		trackPersist(
+			deps.controlStore
+				.setHaltState(controlKey, {
+					reason: nextHalt?.reason ?? null,
+					nightStartMs: nextHalt?.nightStartMs ?? null,
+					revision: deps.controlRevision,
+					riskStartMs: deps.lane.risk?.canaryStartMs ?? null,
+					lossBudgetUsd: deps.lane.risk?.lossBudgetUsd ?? null,
+					...(deps.leaderEpoch !== undefined
+						? { leaderEpoch: deps.leaderEpoch }
+						: {}),
+					...(deps.buildSha !== undefined ? { buildSha: deps.buildSha } : {}),
+				})
+				.catch((error) => {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "halt_state_persist_failed",
+							errorCode: errorName(error),
+						},
+						"market-maker sticky halt persistence failed",
+					);
+				}),
+		);
+	};
 	const spent = new Map<string, number>();
 	const MAX_SPENT = 100_000;
 	let retentionOverflowUntil = 0;
@@ -1177,8 +1344,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	};
 	/** Stops of finished sessions still cancelling; `stop()` waits for them. */
 	const finishing = new Set<Promise<void>>();
-	/** Conditions whose game this lane already quoted to the final. */
-	const finished = new Set<string>();
+	/** Conditions whose game this lane already quoted to the final (`conditionId -> expiresAtMs`). */
+	const finished = new Map<string, number>();
 	/** When the live market list last failed with a logged line. */
 	const listFailedAtMs = new Map<string, number>();
 	const skippedAtMs = new Map<string, number>();
@@ -1202,8 +1369,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		risk_stopped: !riskClear,
 		risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
 	});
-	function stopSession(session: SlateSession): Promise<void> {
-		session.stopPromise ??= Promise.resolve().then(() => session.job.stop());
+	function stopSession(
+		session: SlateSession,
+		mode: MarketMakerStopMode = "cancel_orders",
+	): Promise<void> {
+		if (!session.stopPromise) {
+			session.stopPromise = Promise.resolve().then(() =>
+				session.job.stop(mode),
+			);
+		}
 		return session.stopPromise;
 	}
 
@@ -1211,6 +1385,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const candidate = prepared.get(conditionId);
 		if (!candidate) return;
 		prepared.delete(conditionId);
+		pendingReadyEntries.delete(conditionId);
 		candidate.unsubscribe();
 		candidate.facts.stop();
 	}
@@ -1319,7 +1494,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	function loseReadiness(
 		conditionId: string,
-		candidate: { eventId: string; ready: boolean },
+		candidate: { eventId: string; ready: boolean; armedAtMs: number | null },
 		observedAtMs: number,
 		failure: ReadinessFailure,
 	): void {
@@ -1340,6 +1515,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			);
 		}
 		candidate.ready = false;
+		candidate.armedAtMs = null;
 	}
 
 	function observe(conditionId: string) {
@@ -1408,6 +1584,28 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			case "pre_start":
 				if (decision.armWitness) {
 					candidate.ready = true;
+					candidate.armedAtMs = read.observedAtMs;
+					persistCondition({
+						conditionId,
+						phase: "prepared",
+						eventId: candidate.eventId,
+						eventSlug: candidate.eventSlug,
+						sportTag: candidate.sport,
+						requiresLivePeriod: candidate.requiresLivePeriod,
+						startMs: candidate.startMs,
+						endMs: candidate.endMs,
+						tokens: candidate.assignment.tokens,
+						armedAtMs: candidate.armedAtMs,
+						enteredAtMs: null,
+						spentUntilMs: null,
+						rankStrikes: 0,
+						overChecks: 0,
+						lastFillAtByToken: null,
+						expiresAt: new Date(
+							Math.max(candidate.startMs, candidate.endMs, read.observedAtMs) +
+								LIVE_LOOKBACK_MS,
+						),
+					});
 					log.info(
 						{
 							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1425,6 +1623,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			case "delayed_start_grace":
 				return;
 			case "ready_to_enter":
+				if (
+					(!hasSeenExecutionSet &&
+						deps.initialDesiredEnabled === true &&
+						!executionEnabled) ||
+					(!hydratedOnce && executionEnabled)
+				) {
+					pendingReadyEntries.set(conditionId, {
+						observedAtMs: read.observedAtMs,
+						activeGame: read.market,
+					});
+					return;
+				}
 				admitEntryOpportunity(
 					conditionId,
 					candidate,
@@ -1587,14 +1797,65 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						},
 					};
 		try {
+			const armedAtMs = candidate.armedAtMs ?? observedAtMs;
+			const enteredAtMs = observedAtMs;
+			const spentUntilMs =
+				Math.max(candidate.startMs, candidate.endMs) + LIVE_LOOKBACK_MS;
+			const sessionSnapshot = {
+				conditionId,
+				eventId: candidate.eventId,
+				eventSlug: candidate.eventSlug,
+				sportTag: candidate.sport,
+				requiresLivePeriod: candidate.requiresLivePeriod,
+				startMs: candidate.startMs,
+				endMs: candidate.endMs,
+				tokens: candidate.assignment.tokens,
+				armedAtMs,
+				enteredAtMs,
+				spentUntilMs,
+			};
+			const onFillObserved = (tokenId: string, fillAtMs: number) => {
+				const prev = lastFillAtByTokenByCondition.get(conditionId) ?? {};
+				const prevTs = prev[tokenId] ?? Number.NEGATIVE_INFINITY;
+				if (fillAtMs <= prevTs) return;
+				const next = { ...prev, [tokenId]: fillAtMs };
+				lastFillAtByTokenByCondition.set(conditionId, next);
+				const sess = sessions.get(conditionId);
+				if (!sess) return;
+				persistCondition({
+					...sessionSnapshot,
+					phase: "active",
+					rankStrikes: rankStrikes.get(conditionId) ?? 0,
+					overChecks: sess.overChecks,
+					lastFillAtByToken: next,
+					expiresAt: new Date(spentUntilMs),
+				});
+			};
 			const job = deps.startJob(
 				sessionAssignment,
 				candidate.facts,
 				initialBatch,
+				{
+					onFillObserved,
+				},
 			);
 			if (activeGame) activeMarketsById.set(conditionId, activeGame);
 			activeStartMsById.set(conditionId, candidate.startMs);
-			sessions.set(conditionId, { job, facts: candidate.facts, overChecks: 0 });
+			sessions.set(conditionId, {
+				job,
+				facts: candidate.facts,
+				overChecks: 0,
+				persistMeta: sessionSnapshot,
+			});
+			persistCondition({
+				...sessionSnapshot,
+				phase: "active",
+				rankStrikes: rankStrikes.get(conditionId) ?? 0,
+				overChecks: 0,
+				lastFillAtByToken:
+					lastFillAtByTokenByCondition.get(conditionId) ?? null,
+				expiresAt: new Date(spentUntilMs),
+			});
 			emitSlateSnapshot(now());
 			log.info(
 				{
@@ -1700,6 +1961,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				rankStrikes.clear();
 				for (const kept of hysteresisResult.keep) {
 					rankStrikes.set(kept.conditionId, kept.strikes);
+					const sess = sessions.get(kept.conditionId);
+					if (sess?.persistMeta) {
+						persistCondition({
+							...sess.persistMeta,
+							phase: "active",
+							rankStrikes: kept.strikes,
+							overChecks: sess.overChecks,
+							lastFillAtByToken:
+								lastFillAtByTokenByCondition.get(kept.conditionId) ?? null,
+							expiresAt: new Date(sess.persistMeta.spentUntilMs),
+						});
+					}
 				}
 			}
 			const released = complete ? hysteresisResult.release : [];
@@ -1770,10 +2043,20 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return;
 		}
 		const time = now();
+		const pruneCutoff =
+			time - Math.max(PER_MARKET_LOG_EVERY_MS, RISK_READING_LOG_EVERY_MS);
 		for (const [key, loggedAt] of skippedAtMs)
 			if (time - loggedAt >= PER_MARKET_LOG_EVERY_MS) skippedAtMs.delete(key);
+		for (const [key, loggedAt] of listFailedAtMs)
+			if (loggedAt < pruneCutoff) listFailedAtMs.delete(key);
+		for (const [key, loggedAt] of riskFailedAtMs)
+			if (loggedAt < pruneCutoff) riskFailedAtMs.delete(key);
+		for (const [key, loggedAt] of riskLoggedAtMs)
+			if (loggedAt < pruneCutoff) riskLoggedAtMs.delete(key);
 		for (const [key, expiresAt] of spent)
 			if (time > expiresAt) spent.delete(key);
+		for (const [key, expiresAt] of finished)
+			if (time > expiresAt) finished.delete(key);
 		if (time <= retentionOverflowUntil) {
 			for (const id of prepared.keys()) discard(id);
 			return;
@@ -1882,14 +2165,16 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const rankIndex = new Map(
 			ranked.map((rankedId, index) => [rankedId, index]),
 		);
+		const occupiedSlots = sessions.size + pendingWarmActive.size;
 		const selected = new Set<string>();
 		for (const id of ranked) {
 			if (
-				selected.size >= deps.lane.config.observationSlots - sessions.size ||
+				selected.size >= deps.lane.config.observationSlots - occupiedSlots ||
 				!live()
 			)
 				break;
-			if (sessions.has(id)) continue;
+			if (sessions.has(id) || pendingWarmActive.has(id) || finished.has(id))
+				continue;
 			if (prepared.has(id)) {
 				selected.add(id);
 				continue;
@@ -1936,14 +2221,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						);
 					continue;
 				}
-				const capacity = deps.lane.config.observationSlots - sessions.size;
+				const capacity = deps.lane.config.observationSlots - occupiedSlots;
 				if (selected.size >= capacity) break;
 				if (prepared.size >= capacity) {
 					// Evict the lowest-ranked (or unranked) prepared candidate outside `selected`.
 					let victim: string | undefined;
 					let worstRank = -1;
 					for (const key of prepared.keys()) {
-						if (selected.has(key)) continue;
+						if (selected.has(key) || pendingReadyEntries.has(key)) continue;
 						const keyRank = rankIndex.get(key) ?? Number.POSITIVE_INFINITY;
 						if (keyRank >= worstRank) {
 							worstRank = keyRank;
@@ -1972,6 +2257,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					startMs: Date.parse(market.state.startedAt),
 					endMs: Date.parse(market.endDate),
 					ready: false,
+					armedAtMs: null as number | null,
 					lastReadMs: null as number | null,
 					lastSequence: null as number | null,
 				};
@@ -2016,7 +2302,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					);
 			}
 		}
-		for (const id of prepared.keys()) if (!selected.has(id)) discard(id);
+		for (const id of prepared.keys()) {
+			if (!selected.has(id) && !pendingReadyEntries.has(id)) discard(id);
+		}
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
@@ -2141,6 +2429,20 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		activeMarketsById.delete(verdict.conditionId);
 		activeStartMsById.delete(verdict.conditionId);
 		rankStrikes.delete(verdict.conditionId);
+		lastFillAtByTokenByCondition.delete(verdict.conditionId);
+		if (session.persistMeta) {
+			const releasedUntilMs = session.persistMeta.spentUntilMs;
+			spent.set(verdict.conditionId, releasedUntilMs);
+			persistCondition({
+				...session.persistMeta,
+				phase: "spent",
+				spentUntilMs: releasedUntilMs,
+				rankStrikes: 0,
+				overChecks: session.overChecks,
+				lastFillAtByToken: null,
+				expiresAt: new Date(releasedUntilMs),
+			});
+		}
 		emitSlateSnapshot(now());
 		const stopping = stopSession(session);
 		const settled = stopping.catch(() => {});
@@ -2194,10 +2496,25 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	async function finish(conditionId: string): Promise<void> {
 		const session = sessions.get(conditionId);
 		if (!session) return;
-		finished.add(conditionId);
+		const expiresAtMs =
+			session.persistMeta?.spentUntilMs ?? now() + LIVE_LOOKBACK_MS;
+		finished.set(conditionId, expiresAtMs);
 		sessions.delete(conditionId);
 		activeMarketsById.delete(conditionId);
 		activeStartMsById.delete(conditionId);
+		rankStrikes.delete(conditionId);
+		lastFillAtByTokenByCondition.delete(conditionId);
+		if (session.persistMeta) {
+			persistCondition({
+				...session.persistMeta,
+				phase: "finished",
+				spentUntilMs: expiresAtMs,
+				rankStrikes: 0,
+				overChecks: session.overChecks,
+				lastFillAtByToken: null,
+				expiresAt: new Date(expiresAtMs),
+			});
+		}
 		emitSlateSnapshot(now());
 		// A lane stop during the finish waits for these cancels too.
 		const stopping = stopSession(session);
@@ -2258,10 +2575,27 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		riskClear = false;
 		const changed = halt?.reason !== reason;
 		halt = { reason, nightStartMs: reading?.nightStartMs ?? null };
+		persistHalt(halt);
 		const running = [...sessions.entries()];
 		sessions.clear();
 		activeMarketsById.clear();
 		activeStartMsById.clear();
+		for (const [, session] of running) {
+			if (session.persistMeta) {
+				persistCondition({
+					...session.persistMeta,
+					phase: "spent",
+					enteredAtMs: null,
+					spentUntilMs: session.persistMeta.spentUntilMs,
+					rankStrikes: rankStrikes.get(session.persistMeta.conditionId) ?? 0,
+					overChecks: session.overChecks,
+					lastFillAtByToken:
+						lastFillAtByTokenByCondition.get(session.persistMeta.conditionId) ??
+						null,
+					expiresAt: new Date(session.persistMeta.spentUntilMs),
+				});
+			}
+		}
 		emitSlateSnapshot(now());
 		const stops = running.map(([, session]) => stopSession(session));
 		const settled = Promise.allSettled(stops).then(() => {});
@@ -2408,8 +2742,411 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker lane limits hold again; admitting markets",
 			);
 			halt = null;
+			persistHalt(null);
 		}
 		return true;
+	}
+
+	let hydrating: Promise<void> | null = null;
+	let hydratedOnce = false;
+	async function ensureHydrated(): Promise<void> {
+		if (hydratedOnce) return;
+		hydrating ??= (async () => {
+			if (!deps.stateStore && !deps.controlStore) {
+				hydratedOnce = true;
+				return;
+			}
+			const atMs = now();
+			if (deps.stateStore) {
+				await deps.stateStore.pruneExpired(new Date(atMs)).catch(() => 0);
+			}
+			if (deps.controlStore) {
+				const obs = await deps.controlStore
+					.getObservation(controlKey)
+					.catch(() => null);
+				if (obs?.haltReason) {
+					const currentNightStart = marketMakerNightStartMs(atMs);
+					const nightMatches =
+						obs.haltReason !== "night_loss_stop" ||
+						obs.haltNightStartMs === null ||
+						obs.haltNightStartMs === currentNightStart;
+					const budgetMatches =
+						obs.haltReason !== "loss_budget_spent" ||
+						(deps.lane.risk !== undefined &&
+							(obs.haltRiskStartMs === null ||
+								obs.haltRiskStartMs === undefined ||
+								obs.haltRiskStartMs === deps.lane.risk.canaryStartMs) &&
+							(obs.haltLossBudgetUsd === null ||
+								obs.haltLossBudgetUsd === undefined ||
+								obs.haltLossBudgetUsd === deps.lane.risk.lossBudgetUsd));
+					const transientMatches =
+						obs.haltReason === "night_loss_stop" ||
+						obs.haltReason === "loss_budget_spent" ||
+						(deps.controlRevision !== undefined &&
+							obs.haltRevision === deps.controlRevision);
+					if (nightMatches && budgetMatches && transientMatches) {
+						halt = {
+							reason: obs.haltReason as MarketMakerHaltReason,
+							nightStartMs: obs.haltNightStartMs ?? null,
+						};
+						riskClear = false;
+						riskStopReason = obs.haltReason;
+					}
+				}
+			}
+			if (
+				deps.stateStore &&
+				deps.controlRevision !== undefined &&
+				deps.configHash &&
+				deps.plannerDigest
+			) {
+				const rows = await deps.stateStore
+					.loadState({
+						...controlKey,
+						controlRevision: deps.controlRevision,
+						configHash: deps.configHash,
+						plannerDigest: deps.plannerDigest,
+					})
+					.catch(() => [] as MakerRuntimeConditionState[]);
+				const refreshTasks: Array<Promise<void>> = [];
+				for (const row of rows) {
+					if (!live()) break;
+					const expMs = row.expiresAt.getTime();
+					if (expMs <= atMs) continue;
+					if (row.phase === "spent") {
+						if (row.spentUntilMs !== null && row.spentUntilMs > atMs) {
+							spent.set(row.conditionId, row.spentUntilMs);
+						}
+						continue;
+					}
+					if (row.phase === "finished") {
+						finished.set(row.conditionId, expMs);
+						continue;
+					}
+					if (
+						row.armedAtMs === null ||
+						!row.eventId ||
+						!row.eventSlug ||
+						row.startMs === null ||
+						row.endMs === null ||
+						!row.tokens ||
+						row.tokens.length !== 2
+					) {
+						continue;
+					}
+					if (row.phase === "active") {
+						if (row.enteredAtMs === null) continue;
+						pendingWarmActive.set(row.conditionId, row);
+						if (row.rankStrikes > 0) {
+							rankStrikes.set(row.conditionId, row.rankStrikes);
+						}
+						if (row.lastFillAtByToken) {
+							lastFillAtByTokenByCondition.set(row.conditionId, {
+								...row.lastFillAtByToken,
+							});
+						}
+						continue;
+					}
+					if (row.phase === "prepared") {
+						if (Math.max(row.startMs, row.endMs) + LIVE_LOOKBACK_MS < atMs) {
+							continue;
+						}
+						if (prepared.size >= deps.lane.config.observationSlots) continue;
+						const assignment = marketMakerAssignment(
+							deps.lane,
+							row.conditionId,
+							row.tokens,
+							row.requiresLivePeriod,
+						);
+						const facts = deps.createFeed(assignment);
+						const candidate = {
+							assignment,
+							facts,
+							unsubscribe: () => {},
+							eventId: row.eventId,
+							eventSlug: row.eventSlug,
+							sport: row.sportTag ?? "unknown",
+							requiresLivePeriod: row.requiresLivePeriod,
+							startMs: row.startMs,
+							endMs: row.endMs,
+							ready: true,
+							armedAtMs: row.armedAtMs,
+							lastReadMs: null as number | null,
+							lastSequence: null as number | null,
+						};
+						prepared.set(row.conditionId, candidate);
+						const unsubGame = facts.subscribeGame?.(() =>
+							observe(row.conditionId),
+						);
+						const unsubFacts = facts.subscribe(() => {
+							if (!unsubGame) {
+								observe(row.conditionId);
+								return;
+							}
+							const t = now();
+							const failure = factsReadinessFailure(assignment, facts, t);
+							if (
+								failure !== null &&
+								!isTransientBookGraceActive(candidate, failure, t)
+							) {
+								loseReadiness(row.conditionId, candidate, t, failure);
+							}
+						});
+						candidate.unsubscribe = () => {
+							unsubGame?.();
+							unsubFacts();
+						};
+						refreshTasks.push(
+							facts.refresh().then(() => {
+								if (live() && prepared.has(row.conditionId)) {
+									observe(row.conditionId);
+								}
+							}),
+						);
+					}
+				}
+				if (refreshTasks.length > 0) {
+					await Promise.allSettled(refreshTasks);
+				}
+			}
+			hydratedOnce = true;
+		})();
+		return hydrating;
+	}
+
+	async function cancelWarmActiveOrphan(
+		row: MakerRuntimeConditionState,
+		targetPhase: "spent" | "finished",
+	): Promise<void> {
+		if (deps.cancelMarketOrders && row.tokens && row.tokens.length > 0) {
+			try {
+				await deps.cancelMarketOrders(row.conditionId, row.tokens);
+			} catch (error) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "warm_orphan_cancel_failed",
+						condition_id: row.conditionId,
+						errorCode: errorName(error),
+					},
+					"warm active rejection orphan cleanup failed; keeping market staged for retry",
+				);
+				return;
+			}
+		}
+		pendingWarmActive.delete(row.conditionId);
+		const untilMs =
+			row.spentUntilMs ??
+			Math.max(row.endMs ?? now(), row.startMs ?? now()) + LIVE_LOOKBACK_MS;
+		if (targetPhase === "finished") {
+			finished.set(row.conditionId, untilMs);
+		} else {
+			spent.set(row.conditionId, untilMs);
+		}
+		persistCondition({
+			conditionId: row.conditionId,
+			phase: targetPhase,
+			eventId: row.eventId,
+			eventSlug: row.eventSlug,
+			sportTag: row.sportTag,
+			requiresLivePeriod: row.requiresLivePeriod,
+			startMs: row.startMs,
+			endMs: row.endMs,
+			tokens: row.tokens,
+			armedAtMs: row.armedAtMs,
+			enteredAtMs: null,
+			spentUntilMs: untilMs,
+			rankStrikes: 0,
+			overChecks: row.overChecks,
+			lastFillAtByToken: null,
+			expiresAt: new Date(untilMs),
+		});
+	}
+
+	let promotingWarm: Promise<void> | null = null;
+	async function promotePendingWarm(): Promise<void> {
+		if (promotingWarm) {
+			await promotingWarm;
+			return;
+		}
+		const run = (async () => {
+			if (!executionEnabled || !live()) return;
+			if (pendingWarmActive.size > 0) {
+				if (!riskClear) {
+					riskClear = await riskAllowsAdmission();
+				}
+				for (const [, row] of [...pendingWarmActive.entries()]) {
+					if (!live() || !executionEnabled) break;
+					if (!riskClear || halt !== null) {
+						await cancelWarmActiveOrphan(row, "spent");
+						continue;
+					}
+					if (
+						sessions.size >= maxMarkets ||
+						finished.has(row.conditionId) ||
+						spent.has(row.conditionId) ||
+						!row.tokens ||
+						row.tokens.length !== 2 ||
+						row.armedAtMs === null ||
+						row.enteredAtMs === null
+					) {
+						await cancelWarmActiveOrphan(
+							row,
+							finished.has(row.conditionId) ? "finished" : "spent",
+						);
+						continue;
+					}
+					const liveTokens = await deps
+						.readConditionTokens(row.conditionId)
+						.catch(() => null);
+					const tokensMatch =
+						liveTokens !== null &&
+						liveTokens.length === 2 &&
+						liveTokens[0]?.tokenId === row.tokens[0]?.tokenId &&
+						liveTokens[1]?.tokenId === row.tokens[1]?.tokenId &&
+						liveTokens[0]?.outcome === row.tokens[0]?.outcome &&
+						liveTokens[1]?.outcome === row.tokens[1]?.outcome;
+					if (!tokensMatch) {
+						await cancelWarmActiveOrphan(row, "spent");
+						continue;
+					}
+					const assignment = marketMakerAssignment(
+						deps.lane,
+						row.conditionId,
+						row.tokens,
+						row.requiresLivePeriod,
+					);
+					const facts = deps.createFeed(assignment);
+					await facts.refresh().catch(() => {});
+					if (!live() || !executionEnabled) {
+						facts.stop();
+						break;
+					}
+					const currentFacts = facts.current();
+					const game = currentFacts?.game;
+					const notAccepting =
+						currentFacts?.tokens.some(
+							(t) => t.metadata?.acceptingOrders === false,
+						) ?? false;
+					if (
+						!currentFacts ||
+						currentFacts.conditionId !== row.conditionId ||
+						!game ||
+						game.ended === true ||
+						notAccepting
+					) {
+						facts.stop();
+						await cancelWarmActiveOrphan(
+							row,
+							game?.ended === true ? "finished" : "spent",
+						);
+						continue;
+					}
+					const limits = deps.lane.risk;
+					const sessionMarketCapUsd =
+						limits && latestRiskReading
+							? effectiveSlotMarketCapUsd({
+									configuredMarketCapUsd: assignment.config.marketCapUsd,
+									maxOpenCostUsd: limits.maxOpenCostUsd,
+									openCostUsd: latestRiskReading.openCostUsd,
+									targetLiveSlots: maxMarkets,
+								})
+							: limits
+								? 0
+								: assignment.config.marketCapUsd;
+					const sessionAssignment: MarketMakerAssignment =
+						sessionMarketCapUsd === assignment.config.marketCapUsd
+							? assignment
+							: {
+									...assignment,
+									config: {
+										...assignment.config,
+										marketCapUsd: sessionMarketCapUsd,
+									},
+								};
+					const spentUntilMs =
+						row.spentUntilMs ??
+						Math.max(row.endMs ?? now(), row.startMs ?? now()) +
+							LIVE_LOOKBACK_MS;
+					const sessionSnapshot = {
+						conditionId: row.conditionId,
+						eventId: row.eventId ?? row.conditionId,
+						eventSlug: row.eventSlug ?? row.conditionId,
+						sportTag: row.sportTag ?? "unknown",
+						requiresLivePeriod: row.requiresLivePeriod,
+						startMs: row.startMs ?? row.armedAtMs,
+						endMs: row.endMs ?? spentUntilMs,
+						tokens: row.tokens,
+						armedAtMs: row.armedAtMs,
+						enteredAtMs: row.enteredAtMs,
+						spentUntilMs,
+					};
+					const onFillObserved = (tokenId: string, fillAtMs: number) => {
+						const prev =
+							lastFillAtByTokenByCondition.get(row.conditionId) ?? {};
+						const prevTs = prev[tokenId] ?? Number.NEGATIVE_INFINITY;
+						if (fillAtMs <= prevTs) return;
+						const next = { ...prev, [tokenId]: fillAtMs };
+						lastFillAtByTokenByCondition.set(row.conditionId, next);
+						const sess = sessions.get(row.conditionId);
+						if (!sess) return;
+						persistCondition({
+							...sessionSnapshot,
+							phase: "active",
+							rankStrikes: rankStrikes.get(row.conditionId) ?? row.rankStrikes,
+							overChecks: sess.overChecks,
+							lastFillAtByToken: next,
+							expiresAt: new Date(spentUntilMs),
+						});
+					};
+					try {
+						const warmFills = lastFillAtByTokenByCondition.get(row.conditionId);
+						const job = deps.startJob(sessionAssignment, facts, undefined, {
+							adoptRestingOrders: true,
+							...(warmFills !== undefined
+								? { initialLastFillAtByToken: warmFills }
+								: {}),
+							onFillObserved,
+						});
+						pendingWarmActive.delete(row.conditionId);
+						activeStartMsById.set(row.conditionId, sessionSnapshot.startMs);
+						sessions.set(row.conditionId, {
+							job,
+							facts,
+							overChecks: row.overChecks,
+							persistMeta: sessionSnapshot,
+						});
+						emitSlateSnapshot(now());
+					} catch {
+						facts.stop();
+					}
+				}
+			}
+			if (pendingReadyEntries.size > 0 && executionEnabled && live()) {
+				if (!riskClear) {
+					riskClear = await riskAllowsAdmission();
+				}
+				for (const [condId, staged] of [...pendingReadyEntries.entries()]) {
+					pendingReadyEntries.delete(condId);
+					if (!executionEnabled || !live()) break;
+					const cand = prepared.get(condId);
+					if (cand?.ready) {
+						admitEntryOpportunity(
+							condId,
+							cand,
+							staged.observedAtMs,
+							staged.activeGame,
+						);
+					}
+				}
+			}
+		})();
+		promotingWarm = run;
+		try {
+			await run;
+		} finally {
+			if (promotingWarm === run) promotingWarm = null;
+		}
 	}
 
 	/** Scan continuously; a failed or incomplete scan invalidates witnesses. */
@@ -2440,6 +3177,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		timer = null;
 		if (!live()) return;
 		try {
+			await ensureHydrated();
+			if (!live()) return;
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
 				if (session.job.state() === "stopped") {
@@ -2469,13 +3208,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					}
 					continue;
 				}
+				const prevOver = session.overChecks;
 				session.overChecks = marketOver(session.facts)
 					? session.overChecks + 1
 					: 0;
+				if (session.overChecks !== prevOver && session.persistMeta) {
+					persistCondition({
+						...session.persistMeta,
+						phase: "active",
+						rankStrikes: rankStrikes.get(conditionId) ?? 0,
+						overChecks: session.overChecks,
+						lastFillAtByToken:
+							lastFillAtByTokenByCondition.get(conditionId) ?? null,
+						expiresAt: new Date(session.persistMeta.spentUntilMs),
+					});
+				}
 				if (session.overChecks >= 2) over.push(conditionId);
 			}
 			await Promise.all(over.map((conditionId) => finish(conditionId)));
 			riskClear = await riskAllowsAdmission();
+			await promotePendingWarm();
 			await fill();
 		} catch (error) {
 			riskClear = false;
@@ -2496,36 +3248,82 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	void tick();
 	let stopping: Promise<void> | null = null;
 	return {
-		async setExecution(enabled: boolean) {
+		async setExecution(
+			enabled: boolean,
+			mode: MarketMakerStopMode = "cancel_orders",
+		) {
+			hasSeenExecutionSet = true;
 			executionEnabled = enabled;
-			if (!enabled) {
-				const running = [...sessions.values()];
-				sessions.clear();
-				activeMarketsById.clear();
-				activeStartMsById.clear();
-				emitSlateSnapshot(now());
-				const stops = running.map((session) => stopSession(session));
-				const settled = Promise.allSettled(stops).then(() => {});
-				finishing.add(settled);
-				try {
-					const results = await Promise.allSettled(stops);
-					const failed = results.find((result) => result.status === "rejected");
-					if (failed) throw failed.reason;
-				} finally {
-					finishing.delete(settled);
+			if (enabled) {
+				if (!hydratedOnce) await ensureHydrated();
+				await promotePendingWarm();
+				return;
+			}
+			for (const [condId] of pendingReadyEntries) {
+				pendingReadyEntries.delete(condId);
+				discard(condId);
+			}
+			const running = [...sessions.values()];
+			sessions.clear();
+			activeMarketsById.clear();
+			activeStartMsById.clear();
+			emitSlateSnapshot(now());
+			const stops = running.map((session) => stopSession(session, mode));
+			const settled = Promise.allSettled(stops).then(() => {});
+			finishing.add(settled);
+			try {
+				const results = await Promise.allSettled(stops);
+				if (
+					mode === "cancel_orders" &&
+					(deps.stateStore || deps.controlStore)
+				) {
+					if (!hydratedOnce) await ensureHydrated();
+					for (const [, row] of [...pendingWarmActive.entries()]) {
+						await cancelWarmActiveOrphan(row, "spent");
+					}
+					if (canPersistState && deps.stateStore) {
+						trackPersist(
+							deps.stateStore.clearActiveForAccount(controlKey).catch(() => {}),
+						);
+					}
 				}
+				const failed = results.find((result) => result.status === "rejected");
+				if (failed) throw failed.reason;
+			} finally {
+				finishing.delete(settled);
 			}
 		},
-		stop() {
+		stop(mode: MarketMakerStopMode = "cancel_orders") {
 			stopping ??= (async () => {
 				stopped = true;
+				hasSeenExecutionSet = true;
 				for (const id of prepared.keys()) discard(id);
 				if (timer) cancel(timer);
+				if (mode === "cancel_orders" && canPersistState && deps.stateStore) {
+					trackPersist(
+						deps.stateStore.clearActiveForAccount(controlKey).catch(() => {}),
+					);
+				}
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
 					...finishing,
-					...[...sessions.values()].map((session) => stopSession(session)),
+					...[...sessions.values()].map((session) =>
+						stopSession(session, mode),
+					),
 				]);
+				if (pendingPersists.size > 0) {
+					let persistTimer:
+						| ReturnType<typeof globalThis.setTimeout>
+						| undefined;
+					await Promise.race([
+						Promise.allSettled([...pendingPersists]),
+						new Promise<void>((resolve) => {
+							persistTimer = setTimeout(resolve, 2_000);
+							persistTimer.unref?.();
+						}),
+					]);
+					if (persistTimer !== undefined) clearTimeout(persistTimer);
+				}
 				const failed = results.find((result) => result.status === "rejected");
 				if (failed) throw failed.reason;
 			})();

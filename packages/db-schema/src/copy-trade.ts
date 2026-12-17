@@ -31,6 +31,7 @@
 import { sql } from "drizzle-orm";
 import {
 	bigint,
+	boolean,
 	check,
 	doublePrecision,
 	index,
@@ -845,6 +846,11 @@ export const polyAlgorithmObservations = pgTable(
 		observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
 		slate: jsonb("slate").$type<Record<string, unknown>>(),
 		slateDigest: text("slate_digest"),
+		haltReason: text("halt_reason"),
+		haltNightStartMs: bigint("halt_night_start_ms", { mode: "number" }),
+		haltRevision: integer("halt_revision"),
+		haltRiskStartMs: bigint("halt_risk_start_ms", { mode: "number" }),
+		haltLossBudgetUsd: doublePrecision("halt_loss_budget_usd"),
 	},
 	(t) => [
 		primaryKey({ columns: [t.billingAccountId, t.environment, t.algorithmId] }),
@@ -920,3 +926,65 @@ export type PolyMakerQuantTelemetry =
 	typeof polyMakerQuantTelemetry.$inferSelect;
 export type NewPolyMakerQuantTelemetry =
 	typeof polyMakerQuantTelemetry.$inferInsert;
+
+/**
+ * Data class: State (poly-database-expert rule 1).
+ * Bounded per-market operational lifecycle state (`prepared`, `active`,
+ * `spent`, `finished`) for warm restart convergence and cold mid-game
+ * refusal (`bug.5165`). Written only on state change (`IS DISTINCT FROM`).
+ * Size estimate: ~500 B/row x ~50 active/recent rows/day (~25 KB/day).
+ * Retention: expired rows (`expires_at < now()`) are pruned in bounded
+ * `LIMIT 500` batches on leader boot and hourly by `maker-control-runtime`.
+ * SELECT RLS grants owner and `account:read`.
+ */
+export const polyMakerRuntimeState = pgTable(
+	"poly_maker_runtime_state",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		conditionId: text("condition_id").notNull(),
+		controlRevision: integer("control_revision").notNull(),
+		configHash: text("config_hash").notNull(),
+		plannerDigest: text("planner_digest").notNull(),
+		phase: text("phase").notNull(),
+		eventId: text("event_id"),
+		eventSlug: text("event_slug"),
+		sportTag: text("sport_tag"),
+		requiresLivePeriod: boolean("requires_live_period")
+			.notNull()
+			.default(false),
+		startMs: bigint("start_ms", { mode: "number" }),
+		endMs: bigint("end_ms", { mode: "number" }),
+		tokens:
+			jsonb("tokens").$type<Array<{ tokenId: string; outcome: string }>>(),
+		armedAtMs: bigint("armed_at_ms", { mode: "number" }),
+		enteredAtMs: bigint("entered_at_ms", { mode: "number" }),
+		spentUntilMs: bigint("spent_until_ms", { mode: "number" }),
+		rankStrikes: integer("rank_strikes").notNull().default(0),
+		overChecks: integer("over_checks").notNull().default(0),
+		lastFillAtByToken: jsonb("last_fill_at_by_token").$type<
+			Record<string, number>
+		>(),
+		expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+		updatedAt: timestamp("updated_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(t) => [
+		primaryKey({
+			columns: [
+				t.billingAccountId,
+				t.environment,
+				t.algorithmId,
+				t.conditionId,
+			],
+		}),
+		index("poly_maker_runtime_state_expires_at_idx").on(t.expiresAt),
+	],
+);
+
+export type PolyMakerRuntimeStateRow =
+	typeof polyMakerRuntimeState.$inferSelect;
+export type NewPolyMakerRuntimeStateRow =
+	typeof polyMakerRuntimeState.$inferInsert;

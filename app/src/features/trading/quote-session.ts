@@ -118,6 +118,7 @@ import {
 	type LedgerCancelReason,
 	type LedgerMode,
 	type MarketExposureRow,
+	type OpenOrderRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
 	type OrderLedgerAlgorithmLineage,
@@ -185,6 +186,8 @@ export interface QuoteDecisionInput {
 /** What the per-frame cancel check reads (FRAME_CANCELS): a decision input. */
 export type QuoteFrameInput = QuoteDecisionInput;
 
+export type QuoteSessionStopMode = "cancel_orders" | "handover";
+
 export interface QuoteOrderIntent {
 	readonly tokenId: string;
 	readonly level: number;
@@ -192,6 +195,7 @@ export interface QuoteOrderIntent {
 	readonly limitPrice: number;
 	readonly shares: number;
 	readonly sizeUsdc: number;
+	readonly placementMeta?: Record<string, unknown>;
 }
 
 export interface QuoteCancelDirective {
@@ -308,6 +312,10 @@ export interface QuoteSessionDeps {
 	readonly cancelRetryMs?: number;
 	/** Keep an own fill in decision inputs this long. Default 2 min. */
 	readonly fillMemoryMs?: number;
+	/** Adopt live venue orders on initial synchronize() instead of cancelling all. */
+	readonly adoptRestingOrders?: boolean;
+	/** Generic callback fired when initial synchronize() adopts resting orders. */
+	readonly onOrdersAdopted?: (rows: readonly OpenOrderRow[]) => void;
 	readonly setInterval?: typeof globalThis.setInterval;
 	readonly clearInterval?: typeof globalThis.clearInterval;
 }
@@ -318,7 +326,7 @@ export interface QuoteSessionHandle {
 	ownOrders(): readonly QuoteSessionOrder[];
 	/** Resolves once the drain is idle; for tests and orderly shutdown. */
 	idle(): Promise<void>;
-	stop(): Promise<void>;
+	stop(mode?: QuoteSessionStopMode): Promise<void>;
 }
 
 export const QUOTE_SESSION_DEFAULTS = Object.freeze({
@@ -639,6 +647,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let firstBatch: "pending" | "claimed" | "accepted" | "uncertain" = "pending";
 	let state: QuoteSessionState = "synchronizing";
 	let owned: QuoteSessionOrder[] = [];
+	const adoptedClientOrderIds = new Set<string>();
 	let pending: QuoteTrigger | null = null;
 	let draining: Promise<void> | null = null;
 	let needsSync = true;
@@ -1593,15 +1602,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const rows = await readOpenRows();
 		let cancelled = 0;
 		let unacked = 0;
-		for (const row of rows) {
-			if (row.order_id === null) {
-				await ledger.markError({
-					client_order_id: row.client_order_id,
-					error: "quote_session_unacked_at_restart",
-				});
-				unacked += 1;
-				continue;
-			}
+		const adopted: QuoteSessionOrder[] = [];
+		const adoptedRows: OpenOrderRow[] = [];
+		let settledTerminal = 0;
+
+		const cancelRow = async (row: OpenOrderRow) => {
+			if (!row.order_id) return;
 			await cancelAndSettle(
 				{
 					orderId: row.order_id,
@@ -1613,15 +1619,134 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				outsideEvaluation("sync"),
 			);
 			cancelled += 1;
+		};
+
+		for (const row of rows) {
+			if (row.order_id === null) {
+				await ledger.markError({
+					client_order_id: row.client_order_id,
+					error: "quote_session_unacked_at_restart",
+				});
+				unacked += 1;
+				continue;
+			}
+			if (!deps.adoptRestingOrders) {
+				await cancelRow(row);
+				continue;
+			}
+			let read: GetOrderResult;
+			try {
+				read = await deps.venue.getOrder(row.order_id);
+			} catch {
+				await cancelRow(row);
+				continue;
+			}
+			if (!("found" in read)) {
+				await ledger.markCanceled({
+					client_order_id: row.client_order_id,
+					reason: "quote_session_stopped",
+				});
+				if (
+					deps.executionMode === "live" &&
+					deps.venue.getOrderFillsFromTrades
+				) {
+					pendingSettlements.set(row.client_order_id, {
+						target: {
+							orderId: row.order_id,
+							clientOrderId: row.client_order_id,
+							tokenId: row.token_id ?? "",
+							createdAtMs: row.created_at.getTime(),
+						},
+						reason: "quote_session_stopped",
+						kind: "not_found_live",
+						knownMatchedPendingFill: false,
+						enqueuedAtMs: deps.now(),
+						attempts: 0,
+					});
+				}
+				settledTerminal += 1;
+				continue;
+			}
+			const receipt = read.found;
+			if (receipt.order_id !== row.order_id) {
+				await cancelRow(row);
+				continue;
+			}
+			if (!RESTING_STATUSES.has(receipt.status)) {
+				await applyTerminalReceipt(
+					{
+						orderId: row.order_id,
+						clientOrderId: row.client_order_id,
+						tokenId: row.token_id ?? "",
+						createdAtMs: row.created_at.getTime(),
+					},
+					receipt,
+					"quote_session_stopped",
+				);
+				settledTerminal += 1;
+				continue;
+			}
+			const tokenId = row.token_id;
+			const parsedLevel =
+				row.quote_level !== null && row.quote_level !== undefined
+					? Number(row.quote_level)
+					: Number.NaN;
+			const limitPrice = row.limit_price;
+			const sizeUsdc = row.size_usdc;
+			const validSlot =
+				tokenId !== null &&
+				deps.tokenIds.includes(tokenId) &&
+				Number.isInteger(parsedLevel) &&
+				parsedLevel >= 0 &&
+				limitPrice !== null &&
+				limitPrice !== undefined &&
+				Number.isFinite(limitPrice) &&
+				limitPrice > 0 &&
+				sizeUsdc !== null &&
+				sizeUsdc !== undefined &&
+				Number.isFinite(sizeUsdc) &&
+				sizeUsdc > 0 &&
+				!adopted.some(
+					(existing) =>
+						existing.tokenId === tokenId && existing.level === parsedLevel,
+				);
+			if (
+				!validSlot ||
+				tokenId === null ||
+				limitPrice === null ||
+				sizeUsdc === null ||
+				sizeUsdc === undefined
+			) {
+				await cancelRow(row);
+				continue;
+			}
+			const shares = Number((sizeUsdc / limitPrice).toFixed(6));
+			adopted.push({
+				clientOrderId: row.client_order_id,
+				fillId: row.fill_id ?? "",
+				orderId: row.order_id,
+				tokenId,
+				level: parsedLevel,
+				limitPrice,
+				shares,
+				placedAtMs: row.created_at.getTime(),
+			});
+			adoptedClientOrderIds.add(row.client_order_id);
+			adoptedRows.push(row);
 		}
-		owned = [];
+		owned = adopted;
 		needsSync = false;
+		if (adoptedRows.length > 0) {
+			deps.onOrdersAdopted?.(adoptedRows);
+		}
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 				phase: "synchronized",
 				orphans_cancelled: cancelled,
 				orphans_unacked: unacked,
+				orders_adopted: adopted.length,
+				settled_terminal: settledTerminal,
 			},
 			"quote session synchronized with the ledger",
 		);
@@ -1641,14 +1766,18 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (stopping || needsSync) return;
 		const before = owned.length;
 		let keptAckedDuringRead = 0;
-		owned = owned.filter((order) => {
-			if (open.has(order.clientOrderId)) return true;
-			if (order.placedAtMs >= readStartedAtMs) {
+		const kept: QuoteSessionOrder[] = [];
+		for (const order of owned) {
+			if (open.has(order.clientOrderId)) {
+				kept.push(order);
+			} else if (order.placedAtMs >= readStartedAtMs) {
 				keptAckedDuringRead += 1;
-				return true;
+				kept.push(order);
+			} else {
+				cancelCooldown.delete(order.orderId);
 			}
-			return false;
-		});
+		}
+		owned = kept;
 		if (owned.length !== before || keptAckedDuringRead > 0) {
 			log.info(
 				{
@@ -1815,6 +1944,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				placement: "limit",
 				orderType: "GTC",
 				quote_level: String(order.level),
+				...(order.placementMeta ? { placement_meta: order.placementMeta } : {}),
 				...decision.lineage,
 			},
 		};
@@ -2674,13 +2804,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		async idle() {
 			while (draining) await draining;
 		},
-		stop() {
-			stopPromise ??= stopSession();
+		stop(mode: QuoteSessionStopMode = "cancel_orders") {
+			stopPromise ??= stopSession(mode);
 			return stopPromise;
 		},
 	};
 
-	async function stopSession(): Promise<void> {
+	async function stopSession(
+		mode: QuoteSessionStopMode = "cancel_orders",
+	): Promise<void> {
 		stopping = true;
 		cancelInterval(resyncTimer);
 		pending = null;
@@ -2689,6 +2821,18 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		eagerFailure = null;
 		flushEvaluationTiming();
 		logReasonSummary();
+		if (mode === "handover") {
+			const preserved = owned.length;
+			owned = [];
+			adoptedClientOrderIds.clear();
+			cancelCooldown.clear();
+			setState("stopped", {
+				cancel_failures: 0,
+				orphans_cancelled: 0,
+				handover_preserved: preserved,
+			});
+			return;
+		}
 		const failed = await cancelAll(
 			"quote_session_stopped",
 			outsideEvaluation("stop"),
@@ -2696,10 +2840,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let orphans = 0;
 		try {
 			for (const row of await readOpenRows()) {
-				// Only this session's rows: an old leader stopping late must never
-				// cancel the orders of the session that replaced it.
+				// Only this session's native or adopted rows: an old leader stopping
+				// late must never cancel orders placed by a replacement session.
 				if (row.order_id === null) continue;
-				if (!row.fill_id?.startsWith(`${deps.sessionId}:`)) continue;
+				const isSessionRow =
+					Boolean(row.fill_id?.startsWith(`${deps.sessionId}:`)) ||
+					adoptedClientOrderIds.has(row.client_order_id);
+				if (!isSessionRow) continue;
 				try {
 					await cancelAndSettle(
 						{

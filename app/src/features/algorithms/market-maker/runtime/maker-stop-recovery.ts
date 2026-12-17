@@ -43,6 +43,7 @@ export async function recoverMakerOrders(deps: {
 	};
 	billingAccountId: string;
 	mode: LedgerMode;
+	excludeConditionIds?: ReadonlySet<string>;
 	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
 	read: (orderId: string) => Promise<GetOrderResult>;
 	listOpenOrders?: () => Promise<Array<{ orderId: string }>>;
@@ -161,6 +162,10 @@ export async function recoverMakerOrders(deps: {
 				for (;;) {
 					const row = rows[next++];
 					if (!row) return;
+					const conditionId = extractConditionId(row);
+					if (conditionId && deps.excludeConditionIds?.has(conditionId)) {
+						continue;
+					}
 					if (!row.order_id) {
 						complete = false;
 						deps.report({

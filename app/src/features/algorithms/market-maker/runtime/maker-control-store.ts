@@ -10,12 +10,31 @@ export type MakerControlKey = {
 	algorithmId: string;
 };
 
+export type MakerControlStopStatus =
+	| "STOPPING"
+	| "STOPPED"
+	| "UNCONFIRMED"
+	| "ENABLED";
+
 export type MakerControlObservation = {
 	observedRevision: number;
 	leaderEpoch: number;
 	buildSha: string;
-	stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
+	stopStatus: MakerControlStopStatus;
 	observedAt: Date;
+	haltReason?: string | null;
+	haltNightStartMs?: number | null;
+	haltRevision?: number | null;
+	haltRiskStartMs?: number | null;
+	haltLossBudgetUsd?: number | null;
+};
+
+export type MakerHaltStateWrite = {
+	reason: string | null;
+	nightStartMs: number | null;
+	revision: number;
+	riskStartMs: number | null;
+	lossBudgetUsd: number | null;
 };
 
 export type MakerControlSlateWrite = {
@@ -33,6 +52,13 @@ export type MakerControlRecord = {
 	config: unknown;
 	riskStart: Date;
 	updatedAt: Date;
+	priorObservedRevision?: number | null;
+	priorStopStatus?: MakerControlStopStatus | null;
+	haltReason?: string | null;
+	haltNightStartMs?: number | null;
+	haltRevision?: number | null;
+	haltRiskStartMs?: number | null;
+	haltLossBudgetUsd?: number | null;
 };
 
 function controlTimestamp(value: string | Date): Date {
@@ -130,10 +156,21 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			const rows = await runBoundedRead(
 				`listMakerControls:${environment}`,
 				() =>
-					readDb.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} order by updated_at desc limit 101` as unknown as PendingRead<
-						unknown[]
-					>,
+					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at, o.observed_revision as prior_observed_revision, o.stop_status as prior_stop_status, o.halt_reason, o.halt_night_start_ms, o.halt_revision, o.halt_risk_start_ms, o.halt_loss_budget_usd
+            from poly_algorithm_controls c
+            left join poly_algorithm_observations o
+              on o.billing_account_id = c.billing_account_id
+             and o.environment = c.environment
+             and o.algorithm_id = c.algorithm_id
+            where c.algorithm_id = 'poly.market-maker.two-sided' and c.environment = ${environment}
+            order by c.updated_at desc
+            limit 101` as unknown as PendingRead<unknown[]>,
 			);
+			const toNum = (v: unknown): number | null => {
+				if (v === null || v === undefined) return null;
+				const n = typeof v === "number" ? v : Number(v);
+				return Number.isFinite(n) ? n : null;
+			};
 			return (
 				rows as unknown as Array<{
 					billing_account_id: string;
@@ -144,6 +181,13 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					config: unknown;
 					risk_start: string | Date;
 					updated_at: string | Date;
+					prior_observed_revision?: number | null;
+					prior_stop_status?: MakerControlStopStatus | null;
+					halt_reason?: string | null;
+					halt_night_start_ms?: string | number | null;
+					halt_revision?: number | null;
+					halt_risk_start_ms?: string | number | null;
+					halt_loss_budget_usd?: string | number | null;
 				}>
 			)
 				.slice(0, 100)
@@ -156,7 +200,94 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					config: row.config,
 					riskStart: controlTimestamp(row.risk_start),
 					updatedAt: controlTimestamp(row.updated_at),
+					...(row.prior_observed_revision !== undefined
+						? { priorObservedRevision: row.prior_observed_revision }
+						: {}),
+					...(row.prior_stop_status !== undefined
+						? { priorStopStatus: row.prior_stop_status }
+						: {}),
+					...(row.halt_reason !== undefined
+						? { haltReason: row.halt_reason }
+						: {}),
+					...(row.halt_night_start_ms !== undefined
+						? { haltNightStartMs: toNum(row.halt_night_start_ms) }
+						: {}),
+					...(row.halt_revision !== undefined
+						? { haltRevision: row.halt_revision }
+						: {}),
+					...(row.halt_risk_start_ms !== undefined
+						? { haltRiskStartMs: toNum(row.halt_risk_start_ms) }
+						: {}),
+					...(row.halt_loss_budget_usd !== undefined
+						? { haltLossBudgetUsd: toNum(row.halt_loss_budget_usd) }
+						: {}),
 				}));
+		},
+		async getObservation(
+			key: MakerControlKey,
+		): Promise<MakerControlObservation | null> {
+			const rows = await runBoundedRead(
+				`getObservation:${JSON.stringify([key.billingAccountId, key.environment, key.algorithmId])}`,
+				() =>
+					readDb.$client`select observed_revision, leader_epoch, build_sha, stop_status, observed_at, halt_reason, halt_night_start_ms, halt_revision, halt_risk_start_ms, halt_loss_budget_usd
+            from poly_algorithm_observations
+            where billing_account_id = ${key.billingAccountId}
+              and environment = ${key.environment}
+              and algorithm_id = ${key.algorithmId}` as unknown as PendingRead<
+						Array<Record<string, unknown>>
+					>,
+			);
+			const row = rows[0];
+			if (!row) return null;
+			const toNum = (v: unknown): number | null => {
+				if (v === null || v === undefined) return null;
+				const n = typeof v === "number" ? v : Number(v);
+				return Number.isFinite(n) ? n : null;
+			};
+			return {
+				observedRevision: Number(row.observed_revision),
+				leaderEpoch: Number(row.leader_epoch),
+				buildSha: String(row.build_sha),
+				stopStatus: row.stop_status as MakerControlStopStatus,
+				observedAt: controlTimestamp(row.observed_at as string | Date),
+				haltReason:
+					typeof row.halt_reason === "string" ? row.halt_reason : null,
+				haltNightStartMs: toNum(row.halt_night_start_ms),
+				haltRevision: toNum(row.halt_revision),
+				haltRiskStartMs: toNum(row.halt_risk_start_ms),
+				haltLossBudgetUsd: toNum(row.halt_loss_budget_usd),
+			};
+		},
+		async setHaltState(
+			key: MakerControlKey,
+			halt: MakerHaltStateWrite & {
+				leaderEpoch?: number;
+				buildSha?: string;
+			},
+		) {
+			const nowIso = new Date().toISOString();
+			const epoch = halt.leaderEpoch ?? 0;
+			const sha = halt.buildSha ?? "";
+			await db.execute(sql`insert into poly_algorithm_observations (
+          billing_account_id, environment, algorithm_id,
+          observed_revision, leader_epoch, build_sha, stop_status, observed_at,
+          halt_reason, halt_night_start_ms, halt_revision, halt_risk_start_ms, halt_loss_budget_usd
+        )
+        select billing_account_id, environment, algorithm_id,
+          revision, ${epoch}, ${sha}, 'ENABLED', ${nowIso}::timestamptz,
+          ${halt.reason}, ${halt.nightStartMs}, ${halt.revision}, ${halt.riskStartMs}, ${halt.lossBudgetUsd}
+        from poly_algorithm_controls
+        where billing_account_id = ${key.billingAccountId}
+          and environment = ${key.environment}
+          and algorithm_id = ${key.algorithmId}
+          and revision = ${halt.revision}
+        on conflict (billing_account_id, environment, algorithm_id) do update set
+          halt_reason = excluded.halt_reason,
+          halt_night_start_ms = excluded.halt_night_start_ms,
+          halt_revision = excluded.halt_revision,
+          halt_risk_start_ms = excluded.halt_risk_start_ms,
+          halt_loss_budget_usd = excluded.halt_loss_budget_usd
+        where poly_algorithm_observations.observed_revision <= excluded.halt_revision`);
 		},
 		async setObservation(
 			key: MakerControlKey,

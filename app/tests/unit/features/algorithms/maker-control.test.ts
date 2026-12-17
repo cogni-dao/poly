@@ -3194,5 +3194,180 @@ describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 				await db.$client.end();
 			}
 		});
+
+		it("skips excluded warm active & unacked rows on matching revision/config/digest reboot, preserves handover stop, and cancels on digest/Off mismatch", async () => {
+			vi.useFakeTimers();
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const activeCondition =
+				"0x1111111111111111111111111111111111111111111111111111111111111111";
+			const orphanCondition =
+				"0x2222222222222222222222222222222222222222222222222222222222222222";
+			const canceledOrderIds: string[] = [];
+			const observerCalls: string[] = [];
+			const markedErrors: string[] = [];
+			const controlRow = {
+				billingAccountId: "acct",
+				environment: "production",
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: true,
+				revision: 4,
+				config: VALID_POLICY,
+				riskStart: new Date(0),
+				updatedAt: new Date(0),
+				priorObservedRevision: 4,
+				priorStopStatus: "ENABLED" as const,
+			};
+			const runtime1 = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 1,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: vi.fn(async () => [{ ...controlRow }]),
+					setObservation: vi.fn(async () => {}),
+				},
+				stateStore: {
+					loadState: vi.fn(async () => []),
+					listActiveForRecovery: vi.fn(async () => [activeCondition]),
+					upsertCondition: vi.fn(async () => {}),
+					clearActiveForAccount: vi.fn(async () => {}),
+					pruneExpired: vi.fn(async () => 0),
+				},
+				plannerDigest: "digest-v1",
+				deriveConfigHash: () => "cfg-v1",
+				resolveVenue: async () => "live",
+				ledger: {
+					listMakerRecoveryPage: vi.fn(async () => [
+						{
+							client_order_id: "coid-active-ack",
+							order_id: "ord-active",
+							status: "open",
+							attributes: { condition_id: activeCondition },
+							created_at: new Date(),
+							updated_at: new Date(),
+						},
+						{
+							client_order_id: "coid-active-unacked",
+							order_id: null,
+							status: "pending",
+							attributes: { condition_id: activeCondition },
+							created_at: new Date(),
+							updated_at: new Date(),
+						},
+						{
+							client_order_id: "coid-orphan",
+							order_id: "ord-orphan",
+							status: "open",
+							attributes: { condition_id: orphanCondition },
+							created_at: new Date(),
+							updated_at: new Date(),
+						},
+					]),
+					updateStatus: vi.fn(async () => {}),
+					markError: vi.fn(async (p: { client_order_id: string }) => {
+						markedErrors.push(p.client_order_id);
+					}),
+					recordMakerCancelAck: vi.fn(async () => {}),
+				} as never,
+				executor: async () =>
+					({
+						cancelOrderWithOutcome: vi.fn(async (id: string) => {
+							canceledOrderIds.push(id);
+							return { status: "canceled" };
+						}),
+						getOrder: vi.fn(async (id: string) => ({
+							found: {
+								order_id: id,
+								client_order_id: "coid-orphan",
+								status: "canceled",
+								filled_size_usdc: 0,
+							},
+						})),
+						placeIntent: vi.fn(),
+					}) as never,
+			});
+			runtime1.setObserver(async () => ({
+				enable: async () => {
+					observerCalls.push("enable");
+				},
+				disable: async (mode?: string) => {
+					observerCalls.push(`disable:${mode ?? "cancel_orders"}`);
+				},
+				stop: async (mode?: string) => {
+					observerCalls.push(`stop:${mode ?? "cancel_orders"}`);
+				},
+			}));
+			await vi.advanceTimersByTimeAsync(100);
+			// Warm boot skipped active (both acked & unacked) so admission completed without cancelling ord-active or stalling on unacked!
+			expect(canceledOrderIds).toEqual(["ord-orphan"]);
+			expect(observerCalls).toContain("enable");
+			await runtime1.stop("handover");
+			// stop("handover") must NOT invoke disable() before stop("handover").
+			expect(observerCalls).toEqual(["enable", "stop:handover"]);
+
+			// Revision / priorStatus mismatch or Off refuses exclusion and cancels everything including ord-active.
+			const canceledMismatch: string[] = [];
+			const runtime2 = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 2,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: vi.fn(async () => [
+						{ ...controlRow, priorObservedRevision: 3 },
+					]),
+					setObservation: vi.fn(async () => {}),
+				},
+				stateStore: {
+					loadState: vi.fn(async () => []),
+					listActiveForRecovery: vi.fn(async () => [activeCondition]),
+					upsertCondition: vi.fn(async () => {}),
+					clearActiveForAccount: vi.fn(async () => {}),
+					pruneExpired: vi.fn(async () => 0),
+				},
+				plannerDigest: "digest-v1",
+				deriveConfigHash: () => "cfg-v1",
+				resolveVenue: async () => "live",
+				ledger: {
+					listMakerRecoveryPage: vi.fn(async () => [
+						{
+							client_order_id: "coid-active-ack",
+							order_id: "ord-active",
+							status: "open",
+							attributes: { condition_id: activeCondition },
+							created_at: new Date(),
+							updated_at: new Date(),
+						},
+					]),
+					updateStatus: vi.fn(async () => {}),
+					recordMakerCancelAck: vi.fn(async () => {}),
+				} as never,
+				executor: async () =>
+					({
+						cancelOrderWithOutcome: vi.fn(async (id: string) => {
+							canceledMismatch.push(id);
+							return { status: "canceled" };
+						}),
+						getOrder: vi.fn(async (id: string) => ({
+							found: {
+								order_id: id,
+								client_order_id: "coid-active-ack",
+								status: "canceled",
+								filled_size_usdc: 0,
+							},
+						})),
+						placeIntent: vi.fn(),
+					}) as never,
+			});
+			await vi.advanceTimersByTimeAsync(100);
+			expect(canceledMismatch).toEqual(["ord-active"]);
+			expect(markedErrors).toEqual([]);
+			await runtime2.stop();
+			vi.useRealTimers();
+		});
 	},
 );

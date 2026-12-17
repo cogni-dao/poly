@@ -129,6 +129,9 @@ function harness(options: {
 	frameCancels?: (input: QuoteFrameInput) => QuoteDecision | null;
 	/** The session's account read (READS_OFF_THE_DRAIN); absent = admitted at start. */
 	refreshAccount?: () => Promise<void>;
+	/** Adopt resting venue orders at initial synchronize() (`bug.5165`). */
+	adoptRestingOrders?: boolean;
+	onOrdersAdopted?: (rows: readonly OpenOrderRow[]) => void;
 	/** Replaces the ledger's open-row read (e.g. to hold a resync read open). */
 	findOpen?: (tokenId: string) => Promise<OpenOrderRow[]>;
 	/**
@@ -392,6 +395,12 @@ function harness(options: {
 		...(options.refreshAccount === undefined
 			? {}
 			: { refreshAccount: options.refreshAccount }),
+		...(options.adoptRestingOrders === true
+			? { adoptRestingOrders: true }
+			: {}),
+		...(options.onOrdersAdopted === undefined
+			? {}
+			: { onOrdersAdopted: options.onOrdersAdopted }),
 		setInterval: ((fn: () => void) => {
 			timers.push(fn);
 			return 0;
@@ -2909,5 +2918,224 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			hot: true,
 		});
 		await h.session.stop();
+	});
+
+	it("preserves resting orders on stop('handover'), adopts live orders on next boot, and cancels adopted orders on stop('cancel_orders')", async () => {
+		const h1 = harness({
+			decide: (input) =>
+				decision({
+					signature: input.ownOrders.length === 0 ? "q" : "hold",
+					orders:
+						input.ownOrders.length === 0
+							? [
+									{
+										...quote(A, 0.48),
+										placementMeta: {
+											fairAtPlacement: 0.5,
+											gameStateKeyAtPlacement: "g1",
+										},
+									},
+								]
+							: [],
+				}),
+		});
+		await h1.session.idle();
+		expect(h1.session.ownOrders()).toHaveLength(1);
+		expect(h1.intents[0]?.attributes?.placement_meta).toEqual({
+			fairAtPlacement: 0.5,
+			gameStateKeyAtPlacement: "g1",
+		});
+		await h1.session.stop("handover");
+		expect(h1.log.filter((l) => l.startsWith("cancel:"))).toHaveLength(0);
+
+		const adoptedBatches: OpenOrderRow[][] = [];
+		const openRows: OpenOrderRow[] = [
+			{
+				client_order_id: "coid-live",
+				fill_id: "old-session:1001:0:1",
+				order_id: "ord-live",
+				status: "open",
+				billing_account_id: "billing-1",
+				target_id: TARGET,
+				market_id: MARKET,
+				token_id: A,
+				created_at: new Date(900_000),
+				mode: "live",
+				limit_price: 0.48,
+				quote_level: "0",
+				size_usdc: 2.4,
+				placement_meta: { fairAtPlacement: 0.5, gameStateKeyAtPlacement: "g1" },
+			},
+			{
+				client_order_id: "coid-unacked",
+				fill_id: "old-session:1002:0:2",
+				order_id: null,
+				status: "pending",
+				billing_account_id: "billing-1",
+				target_id: TARGET,
+				market_id: MARKET,
+				token_id: B,
+				created_at: new Date(900_000),
+				mode: "live",
+				limit_price: 0.5,
+				quote_level: "0",
+				size_usdc: 2.5,
+			},
+			{
+				client_order_id: "coid-filled",
+				fill_id: "old-session:1002:0:3",
+				order_id: "ord-filled",
+				status: "open",
+				billing_account_id: "billing-1",
+				target_id: TARGET,
+				market_id: MARKET,
+				token_id: B,
+				created_at: new Date(900_000),
+				mode: "live",
+				limit_price: 0.5,
+				quote_level: "0",
+				size_usdc: 2.5,
+			},
+		];
+		const h2 = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			onOrdersAdopted: (rows) => adoptedBatches.push([...rows]),
+			openRows,
+			orderReads: {
+				"ord-live": {
+					found: {
+						status: "open",
+						order_id: "ord-live",
+						client_order_id: "coid-live",
+						filled_size_usdc: 0,
+					},
+				} as never,
+				"ord-filled": {
+					found: {
+						status: "filled",
+						order_id: "ord-filled",
+						client_order_id: "coid-filled",
+						filled_size_usdc: 2.5,
+						fill_price: 0.5,
+						total_shares: 5,
+					},
+				} as never,
+			},
+			decide: () => decision({ signature: "adopted", orders: [] }),
+		});
+		await h2.session.idle();
+		expect(h2.session.ownOrders()).toEqual([
+			expect.objectContaining({
+				clientOrderId: "coid-live",
+				orderId: "ord-live",
+				tokenId: A,
+				level: 0,
+				shares: 5,
+				placedAtMs: 900_000,
+			}),
+		]);
+		expect(adoptedBatches[0]).toHaveLength(1);
+		expect(adoptedBatches[0]?.[0]?.placement_meta).toEqual({
+			fairAtPlacement: 0.5,
+			gameStateKeyAtPlacement: "g1",
+		});
+		expect(h2.log).toContain("error:quote_session_unacked_at_restart");
+		expect(h2.updateStatusCalls[0]).toMatchObject({
+			client_order_id: "coid-filled",
+			status: "filled",
+			total_shares: 5,
+		});
+		expect(h2.log.filter((l) => l.startsWith("cancel:"))).toHaveLength(0);
+
+		await h2.session.stop("cancel_orders");
+		expect(h2.log).toContain("cancel:ord-live");
+	});
+
+	it("handles live & paper not_found on warm synchronize without writing clob_order_trades_zero", async () => {
+		const liveTrades = vi.fn(async (orderId: string) => ({
+			orderId,
+			filledShares: 5,
+			filledUsdc: 2.4,
+			fillPrice: 0.48,
+			tradeIds: ["t-sync"],
+		}));
+		const hLive = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [
+				{
+					client_order_id: "coid-nf-live",
+					fill_id: "old:1001:0:1",
+					order_id: "ord-nf-live",
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(900_000),
+					mode: "live",
+					limit_price: 0.48,
+					quote_level: "0",
+					size_usdc: 2.4,
+				},
+			],
+			orderReads: { "ord-nf-live": { status: "not_found" } },
+			getOrderFillsFromTrades: liveTrades,
+			decide: () => decision({ signature: "idle", orders: [] }),
+		});
+		await hLive.session.idle();
+		expect(hLive.markCanceledCalls[0]).toMatchObject({
+			client_order_id: "coid-nf-live",
+			reason: "quote_session_stopped",
+		});
+		expect(
+			hLive.updateStatusCalls.some(
+				(u) =>
+					(u.final_order_observation as { reason?: string } | undefined)
+						?.reason === "clob_order_trades_zero",
+			),
+		).toBe(false);
+		hLive.tick(15_000);
+		hLive.fireTimer();
+		await Promise.resolve();
+		await hLive.session.idle();
+		expect(liveTrades).toHaveBeenCalledTimes(1);
+		expect(hLive.updateStatusCalls[0]).toMatchObject({
+			order_id: "ord-nf-live",
+			status: "filled",
+		});
+		await hLive.session.stop();
+
+		const hPaper = harness({
+			executionMode: "paper",
+			adoptRestingOrders: true,
+			openRows: [
+				{
+					client_order_id: "coid-nf-paper",
+					fill_id: "old:1001:0:1",
+					order_id: "ord-nf-paper",
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(900_000),
+					mode: "paper",
+					limit_price: 0.48,
+					quote_level: "0",
+					size_usdc: 2.4,
+				},
+			],
+			orderReads: { "ord-nf-paper": { status: "not_found" } },
+			decide: () => decision({ signature: "idle", orders: [] }),
+		});
+		await hPaper.session.idle();
+		expect(hPaper.markCanceledCalls[0]).toMatchObject({
+			client_order_id: "coid-nf-paper",
+			reason: "quote_session_stopped",
+		});
+		expect(hPaper.updateStatusCalls).toHaveLength(0);
+		await hPaper.session.stop();
 	});
 });

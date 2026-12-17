@@ -151,7 +151,9 @@ export interface JobLeaderElectorDeps {
 	/** Start ALL background jobs (the existing container.ts start paths). */
 	startJobs: () => void;
 	/** Stop ALL background jobs. Must be safe to call when none are running. */
-	stopJobs: () => void;
+	stopJobs: () => void | Promise<void>;
+	/** Bound (ms) to await `stopJobs()` before releasing the lock. Default 5_000. */
+	stopDrainTimeoutMs?: number;
 	logger: ElectorLogger;
 	/** Pod-identifying string for the leader logs (hostname#pid, pod name…). */
 	instanceId: string;
@@ -187,8 +189,7 @@ export function startJobLeaderElector(
 	const retryMs = deps.retryIntervalMs ?? DEFAULT_LEADER_RETRY_INTERVAL_MS;
 	const heartbeatMs =
 		deps.heartbeatIntervalMs ?? DEFAULT_LEADER_HEARTBEAT_INTERVAL_MS;
-	const probeTimeoutMs =
-		deps.probeTimeoutMs ?? DEFAULT_LEADER_PROBE_TIMEOUT_MS;
+	const probeTimeoutMs = deps.probeTimeoutMs ?? DEFAULT_LEADER_PROBE_TIMEOUT_MS;
 	const baseLog = {
 		lock_key: JOB_LEADER_LOCK_KEY_TEXT,
 		instance_id: deps.instanceId,
@@ -200,6 +201,35 @@ export function startJobLeaderElector(
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let ticking = false;
 	let standbyLogged = false;
+	let drainingPromise: Promise<void> | null = null;
+	const runBoundedStopJobs = async (): Promise<void> => {
+		if (!drainingPromise) {
+			const drainMs = deps.stopDrainTimeoutMs ?? 5_000;
+			let drainTimer: ReturnType<typeof setTimeout> | undefined;
+			const stopWork = Promise.resolve()
+				.then(() => deps.stopJobs())
+				.catch((stopErr) => {
+					deps.logger.error(
+						{
+							event: "jobs.leader_stop_jobs_failed",
+							...baseLog,
+							err: stopErr instanceof Error ? stopErr.message : String(stopErr),
+						},
+						"stopJobs threw during teardown — continuing",
+					);
+				});
+			drainingPromise = Promise.race([
+				stopWork,
+				new Promise<void>((resolve) => {
+					drainTimer = setTimeout(resolve, drainMs);
+					drainTimer.unref?.();
+				}),
+			]).finally(() => {
+				if (drainTimer !== undefined) clearTimeout(drainTimer);
+			});
+		}
+		await drainingPromise;
+	};
 
 	/** Real-backend snapshot (bug.5066) for log lines; never throws. */
 	async function stats(): Promise<Record<string, unknown>> {
@@ -257,8 +287,8 @@ export function startJobLeaderElector(
 		}
 	}
 
-	/** leader → standby edge: stop jobs FIRST, then log. */
-	function demote(reason: string, err?: unknown): void {
+	/** leader → standby edge: stop jobs FIRST, awaiting bounded drain before lock disposal. */
+	async function demote(reason: string, err?: unknown): Promise<void> {
 		leader = false;
 		standbyLogged = false;
 		deps.logger.warn(
@@ -270,18 +300,7 @@ export function startJobLeaderElector(
 			},
 			"job-runner leadership lost — stopping all background jobs",
 		);
-		try {
-			deps.stopJobs();
-		} catch (stopErr) {
-			deps.logger.error(
-				{
-					event: "jobs.leader_stop_jobs_failed",
-					...baseLog,
-					err: stopErr instanceof Error ? stopErr.message : String(stopErr),
-				},
-				"stopJobs threw during demotion — continuing to standby",
-			);
-		}
+		await runBoundedStopJobs();
 	}
 
 	async function tick(): Promise<void> {
@@ -335,8 +354,10 @@ export function startJobLeaderElector(
 				// the lock is auto-released server-side once the session ends (now,
 				// or after the idle timeout) — stop jobs FIRST and race to reacquire.
 				if (leader)
-					demote(
-						err instanceof ProbeTimeoutError ? "probe_timeout" : "session_error",
+					await demote(
+						err instanceof ProbeTimeoutError
+							? "probe_timeout"
+							: "session_error",
 						err,
 					);
 				else
@@ -390,7 +411,7 @@ export function startJobLeaderElector(
 				if (leader) {
 					// Re-entrant acquire on our own session can only return false if
 					// the session was swapped under us AND another pod won the race.
-					demote("lock_held_elsewhere");
+					await demote("lock_held_elsewhere");
 					await disposeSession();
 				} else if (!standbyLogged) {
 					standbyLogged = true;
@@ -427,11 +448,9 @@ export function startJobLeaderElector(
 					{ event: "jobs.leader_released", ...baseLog },
 					"elector stopped — stopping background jobs and releasing lock",
 				);
-				try {
-					deps.stopJobs();
-				} catch {
-					// Best-effort on shutdown.
-				}
+				await runBoundedStopJobs();
+			} else if (drainingPromise) {
+				await drainingPromise;
 			}
 			await disposeSession();
 		},

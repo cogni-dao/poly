@@ -213,6 +213,7 @@ export const EVENT_NAMES = {
 	POLY_MAKER_CONTROL: "poly.maker_control.state",
 	POLY_MAKER_CONTROL_DISPATCH: "poly.maker_control.dispatch",
 	POLY_MAKER_CONTROL_CANCEL: "poly.maker_control.cancel",
+	POLY_MAKER_RUNTIME_STATE_PRUNED: "poly.maker_runtime_state.pruned",
 	POLY_QUOTE_SESSION_STATE: "poly.quote_session.state",
 	POLY_QUOTE_SESSION_QUOTE: "poly.quote_session.quote",
 	POLY_QUOTE_SESSION_REFUSAL: "poly.quote_session.refusal",

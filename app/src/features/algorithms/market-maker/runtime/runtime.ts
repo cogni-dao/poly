@@ -39,6 +39,7 @@
 
 import type {
 	MarketExposureRow,
+	OpenOrderRow,
 	QuoteDecision,
 	QuoteDecisionInput,
 	QuoteFrameInput,
@@ -108,6 +109,8 @@ export interface MarketMakerDeciderDeps {
 	readonly plannerDigest: string;
 	readonly facts: MarketMakerFactsFeed;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
+	readonly initialLastFillAtByToken?: Readonly<Record<string, number>>;
+	readonly onFillObserved?: (tokenId: string, observedAtMs: number) => void;
 	readonly now: () => number;
 }
 
@@ -233,6 +236,8 @@ export interface MarketMakerRuntime {
 	 * every rule-6 stale bid marked `stale`; null when it cancels nothing.
 	 */
 	frameCancels(input: QuoteFrameInput): QuoteDecision | null;
+	/** Restore placement metadata for resting orders adopted at warm boot. */
+	adoptOrders?(rows: readonly OpenOrderRow[]): void;
 }
 
 /**
@@ -277,6 +282,20 @@ export function createMarketMakerRuntime(
 	const latestOwnOrderIdsByToken = new Map<string, Set<string>>();
 	const latestOrderPlacedAtMsByCoid = new Map<string, number>();
 	const lastFillAtByToken = new Map<string, number>();
+	if (deps.initialLastFillAtByToken) {
+		for (const [tokenId, ts] of Object.entries(deps.initialLastFillAtByToken)) {
+			if (typeof ts === "number" && Number.isFinite(ts)) {
+				lastFillAtByToken.set(tokenId, ts);
+			}
+		}
+	}
+	const markFillAtToken = (tokenId: string, observedAtMs: number) => {
+		const prevTs = lastFillAtByToken.get(tokenId) ?? Number.NEGATIVE_INFINITY;
+		if (observedAtMs > prevTs) {
+			lastFillAtByToken.set(tokenId, observedAtMs);
+			deps.onFillObserved?.(tokenId, observedAtMs);
+		}
+	};
 	const orderMetaByOrderId = new Map<
 		string,
 		{ fairAtPlacement: number; gameStateKeyAtPlacement: string }
@@ -344,11 +363,7 @@ export function createMarketMakerRuntime(
 							),
 						});
 						pendingLedgerDebtsByToken.set(tokenId, debts);
-						const prevTs =
-							lastFillAtByToken.get(tokenId) ?? Number.NEGATIVE_INFINITY;
-						if (startedAtMs > prevTs) {
-							lastFillAtByToken.set(tokenId, startedAtMs);
-						}
+						markFillAtToken(tokenId, startedAtMs);
 					}
 				}
 			} else {
@@ -394,6 +409,14 @@ export function createMarketMakerRuntime(
 	function recordOwnFills(
 		ownFills: NonNullable<QuoteDecisionInput["ownFills"]>,
 	): void {
+		const activeFillCoids = new Set(ownFills.map((f) => f.clientOrderId));
+		if (seenFillSharesByOrder.size > 128) {
+			for (const coid of seenFillSharesByOrder.keys()) {
+				if (!activeFillCoids.has(coid) && !preBaselineFillsByOrder.has(coid)) {
+					seenFillSharesByOrder.delete(coid);
+				}
+			}
+		}
 		for (const fill of ownFills) {
 			if (!(fill.shares > 0) || !Number.isFinite(fill.observedAtMs)) continue;
 			if (!baselineExposureKnown) {
@@ -461,11 +484,7 @@ export function createMarketMakerRuntime(
 					fill.tokenId,
 					(pendingOwnSharesByToken.get(fill.tokenId) ?? 0) + remainingFill,
 				);
-				const prevTs =
-					lastFillAtByToken.get(fill.tokenId) ?? Number.NEGATIVE_INFINITY;
-				if (fill.observedAtMs > prevTs) {
-					lastFillAtByToken.set(fill.tokenId, fill.observedAtMs);
-				}
+				markFillAtToken(fill.tokenId, fill.observedAtMs);
 			}
 		}
 	}
@@ -508,6 +527,13 @@ export function createMarketMakerRuntime(
 			for (const orderId of orderMetaByOrderId.keys()) {
 				if (!listedOrderIds.has(orderId)) {
 					orderMetaByOrderId.delete(orderId);
+				}
+			}
+			if (latestOrderPlacedAtMsByCoid.size > 128) {
+				for (const coid of latestOrderPlacedAtMsByCoid.keys()) {
+					if (!activeCoids.has(coid)) {
+						latestOrderPlacedAtMsByCoid.delete(coid);
+					}
 				}
 			}
 			for (const [tokenId, debts] of pendingLedgerDebtsByToken) {
@@ -651,6 +677,14 @@ export function createMarketMakerRuntime(
 			firstBook && firstBook.bestBid !== null && firstBook.bestAsk !== null
 				? Number(((firstBook.bestAsk - firstBook.bestBid) * 100).toFixed(4))
 				: null;
+		const evalFairA =
+			pathKind === "evaluation" ? (plan?.diagnostics.fairA ?? null) : null;
+		const evalGameKey =
+			pathKind === "evaluation"
+				? marketMakerGameStateKey(plannerInput.game)
+				: null;
+		const evalTokenAId = deps.assignment.tokens[0]?.tokenId;
+		const evalTokenBId = deps.assignment.tokens[1]?.tokenId;
 		return {
 			status: decision.status,
 			reason: decision.reason,
@@ -658,14 +692,36 @@ export function createMarketMakerRuntime(
 			spreadCents,
 			quoting: plan !== null && plan.quotes.length > 0,
 			signature,
-			orders: (plan?.intents ?? []).map((quote) => ({
-				tokenId: quote.tokenId,
-				level: quote.level,
-				outcome: quote.outcome,
-				limitPrice: quote.limitPrice,
-				shares: quote.shares,
-				sizeUsdc: quote.sizeUsdc,
-			})),
+			orders: (plan?.intents ?? []).map((quote) => {
+				const fairAtPlacement =
+					isV1 &&
+					evalFairA !== null &&
+					evalGameKey !== null &&
+					evalTokenAId !== undefined &&
+					evalTokenBId !== undefined
+						? quote.tokenId === evalTokenAId
+							? evalFairA
+							: quote.tokenId === evalTokenBId
+								? Number((1 - evalFairA).toFixed(8))
+								: null
+						: null;
+				return {
+					tokenId: quote.tokenId,
+					level: quote.level,
+					outcome: quote.outcome,
+					limitPrice: quote.limitPrice,
+					shares: quote.shares,
+					sizeUsdc: quote.sizeUsdc,
+					...(fairAtPlacement !== null && evalGameKey !== null
+						? {
+								placementMeta: {
+									fairAtPlacement,
+									gameStateKeyAtPlacement: evalGameKey,
+								},
+							}
+						: {}),
+				};
+			}),
 			cancellations: (plan?.cancels ?? []).map((cancel) => ({
 				orderId: cancel.orderId,
 				tokenId: cancel.tokenId,
@@ -762,6 +818,29 @@ export function createMarketMakerRuntime(
 				),
 			);
 			return buildDecision(input, plannerInput, facts, stale, "frame");
+		},
+		adoptOrders(rows) {
+			for (const row of rows) {
+				if (!row.order_id) continue;
+				latestOrderPlacedAtMsByCoid.set(
+					row.client_order_id,
+					row.created_at.getTime(),
+				);
+				if (!isV1 || !row.placement_meta) continue;
+				const fair = row.placement_meta.fairAtPlacement;
+				const gameKey = row.placement_meta.gameStateKeyAtPlacement;
+				if (
+					typeof fair === "number" &&
+					Number.isFinite(fair) &&
+					typeof gameKey === "string" &&
+					gameKey.length > 0
+				) {
+					orderMetaByOrderId.set(row.order_id, {
+						fairAtPlacement: fair,
+						gameStateKeyAtPlacement: gameKey,
+					});
+				}
+			}
 		},
 	};
 }

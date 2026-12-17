@@ -1163,6 +1163,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			mode: string;
 			limitPrice: string | null;
 			tokenId: string | null;
+			quoteLevel: string | null;
+			sizeUsdc: string | null;
+			placementMeta: Record<string, unknown> | null;
 		}>;
 		try {
 			rows = await db
@@ -1182,6 +1185,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					limitPrice: sql<
 						string | null
 					>`${polyCopyTradeFills.attributes}->>'limit_price'`,
+					quoteLevel: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'quote_level'`,
+					sizeUsdc: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'size_usdc'`,
+					placementMeta: sql<Record<string, unknown> | null>`${
+						polyCopyTradeFills.attributes
+					}->'placement_meta'`,
 				})
 				.from(polyCopyTradeFills)
 				.where(
@@ -1245,6 +1257,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				mode: string;
 				limitPrice: string | null;
 				tokenId: string | null;
+				quoteLevel: string | null;
+				sizeUsdc: string | null;
+				placementMeta: Record<string, unknown> | null;
 			}) => ({
 				client_order_id: r.clientOrderId,
 				fill_id: r.fillId,
@@ -1257,6 +1272,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				created_at: r.createdAt,
 				mode: r.mode as LedgerRow["mode"],
 				limit_price: parseLimitPrice(r.limitPrice),
+				quote_level: r.quoteLevel,
+				size_usdc: parseLimitPrice(r.sizeUsdc),
+				placement_meta:
+					r.placementMeta &&
+					typeof r.placementMeta === "object" &&
+					!Array.isArray(r.placementMeta)
+						? r.placementMeta
+						: null,
 			}),
 		);
 	}
@@ -1374,6 +1397,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				typeof input.intent.attributes?.transaction_hash === "string"
 					? input.intent.attributes.transaction_hash
 					: undefined,
+			...(input.intent.attributes?.placement_meta &&
+			typeof input.intent.attributes.placement_meta === "object" &&
+			!Array.isArray(input.intent.attributes.placement_meta)
+				? {
+						placement_meta: input.intent.attributes.placement_meta as Record<
+							string,
+							unknown
+						>,
+					}
+				: {}),
 			...(lineage ?? {}),
 		};
 

@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import type { Database } from "@cogni/db-client";
+import { sql } from "drizzle-orm";
+import {
+	MAKER_CONTROL_READ_TIMEOUT_MS,
+	type MakerControlKey,
+} from "./maker-control-store";
+
+export type MakerRuntimePhase = "prepared" | "active" | "spent" | "finished";
+
+export interface MakerRuntimeToken {
+	readonly tokenId: string;
+	readonly outcome: string;
+}
+
+export interface MakerRuntimeConditionState {
+	readonly billingAccountId: string;
+	readonly environment: string;
+	readonly algorithmId: string;
+	readonly conditionId: string;
+	readonly controlRevision: number;
+	readonly configHash: string;
+	readonly plannerDigest: string;
+	readonly phase: MakerRuntimePhase;
+	readonly eventId: string | null;
+	readonly eventSlug: string | null;
+	readonly sportTag: string | null;
+	readonly requiresLivePeriod: boolean;
+	readonly startMs: number | null;
+	readonly endMs: number | null;
+	readonly tokens: readonly MakerRuntimeToken[] | null;
+	readonly armedAtMs: number | null;
+	readonly enteredAtMs: number | null;
+	readonly spentUntilMs: number | null;
+	readonly rankStrikes: number;
+	readonly overChecks: number;
+	readonly lastFillAtByToken: Readonly<Record<string, number>> | null;
+	readonly expiresAt: Date;
+	readonly updatedAt: Date;
+}
+
+export interface MakerRuntimeConditionStateWrite {
+	readonly billingAccountId: string;
+	readonly environment: string;
+	readonly algorithmId: string;
+	readonly conditionId: string;
+	readonly controlRevision: number;
+	readonly configHash: string;
+	readonly plannerDigest: string;
+	readonly phase: MakerRuntimePhase;
+	readonly eventId?: string | null;
+	readonly eventSlug?: string | null;
+	readonly sportTag?: string | null;
+	readonly requiresLivePeriod?: boolean;
+	readonly startMs?: number | null;
+	readonly endMs?: number | null;
+	readonly tokens?: readonly MakerRuntimeToken[] | null;
+	readonly armedAtMs?: number | null;
+	readonly enteredAtMs?: number | null;
+	readonly spentUntilMs?: number | null;
+	readonly rankStrikes?: number;
+	readonly overChecks?: number;
+	readonly lastFillAtByToken?: Readonly<Record<string, number>> | null;
+	readonly expiresAt: Date;
+}
+
+export interface MakerRuntimeStateStore {
+	loadState(
+		key: MakerControlKey & {
+			controlRevision: number;
+			configHash: string;
+			plannerDigest: string;
+		},
+	): Promise<MakerRuntimeConditionState[]>;
+	listActiveForRecovery(
+		key: MakerControlKey & {
+			controlRevision: number;
+			configHash: string;
+			plannerDigest: string;
+		},
+	): Promise<string[]>;
+	upsertCondition(row: MakerRuntimeConditionStateWrite): Promise<void>;
+	clearActiveForAccount(key: MakerControlKey): Promise<void>;
+	pruneExpired(now?: Date): Promise<number>;
+}
+
+const RUNTIME_STATE_READ_LIMIT = 200;
+const RUNTIME_STATE_PRUNE_BATCH = 500;
+const RUNTIME_STATE_STATEMENT_TIMEOUT_MS = 2_500;
+
+type PendingRead<T> = Promise<T> & {
+	cancel?: () => unknown;
+	state?: { pid?: number | null } | null;
+	active?: boolean;
+};
+
+function isActiveBackendQuery(pending: PendingRead<unknown>): boolean {
+	return Boolean(pending.state && pending.active);
+}
+
+function readTimeoutError(): Error & { code: string } {
+	return Object.assign(new Error("canceling statement due to user request"), {
+		code: "57014",
+	});
+}
+
+function toNumberOrNull(v: string | number | null | undefined): number | null {
+	if (v === null || v === undefined) return null;
+	const n = typeof v === "number" ? v : Number(v);
+	return Number.isFinite(n) ? n : null;
+}
+
+function toDate(v: string | Date): Date {
+	return v instanceof Date ? v : new Date(v);
+}
+
+function parseTokens(v: unknown): readonly MakerRuntimeToken[] | null {
+	if (!Array.isArray(v)) return null;
+	const out: MakerRuntimeToken[] = [];
+	for (const item of v) {
+		if (
+			item &&
+			typeof item === "object" &&
+			typeof (item as Record<string, unknown>).tokenId === "string" &&
+			typeof (item as Record<string, unknown>).outcome === "string"
+		) {
+			out.push({
+				tokenId: (item as Record<string, unknown>).tokenId as string,
+				outcome: (item as Record<string, unknown>).outcome as string,
+			});
+		}
+	}
+	return out.length > 0 ? out : null;
+}
+
+function parseFillMap(v: unknown): Readonly<Record<string, number>> | null {
+	if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+	const out: Record<string, number> = {};
+	for (const [k, val] of Object.entries(v)) {
+		if (typeof val === "number" && Number.isFinite(val)) out[k] = val;
+	}
+	return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Service-role durable runtime state store (`poly_maker_runtime_state`).
+ * Writes go to auto-commit `serviceDb` guarded by `IS DISTINCT FROM`;
+ * reads run against `readDb` with a `2_500ms` timeout and bounded `LIMIT`.
+ * Never pass `hotDb` or `appDb`.
+ */
+export function createMakerRuntimeStateStore(
+	db: Database,
+	readDb: Database = db,
+): MakerRuntimeStateStore {
+	const runBoundedRead = async <T>(start: () => PendingRead<T>): Promise<T> => {
+		const pending = start();
+		void pending.catch(() => {});
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				if (isActiveBackendQuery(pending)) {
+					void Promise.resolve(pending.cancel?.()).catch(() => {});
+				}
+				reject(readTimeoutError());
+			}, MAKER_CONTROL_READ_TIMEOUT_MS);
+		});
+		try {
+			return await Promise.race([pending, deadline]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+		}
+	};
+
+	return {
+		async loadState(key) {
+			const nowIso = new Date().toISOString();
+			const rows = await runBoundedRead(
+				() =>
+					readDb.$client`select billing_account_id, environment, algorithm_id, condition_id, control_revision, config_hash, planner_digest, phase, event_id, event_slug, sport_tag, requires_live_period, start_ms, end_ms, tokens, armed_at_ms, entered_at_ms, spent_until_ms, rank_strikes, over_checks, last_fill_at_by_token, expires_at, updated_at
+            from poly_maker_runtime_state
+            where billing_account_id = ${key.billingAccountId}
+              and environment = ${key.environment}
+              and algorithm_id = ${key.algorithmId}
+              and control_revision = ${key.controlRevision}
+              and config_hash = ${key.configHash}
+              and planner_digest = ${key.plannerDigest}
+              and expires_at > ${nowIso}::timestamptz
+            order by updated_at desc
+            limit ${RUNTIME_STATE_READ_LIMIT}` as unknown as PendingRead<
+						Array<Record<string, unknown>>
+					>,
+			);
+			return rows.map((r) => ({
+				billingAccountId: String(r.billing_account_id),
+				environment: String(r.environment),
+				algorithmId: String(r.algorithm_id),
+				conditionId: String(r.condition_id),
+				controlRevision: Number(r.control_revision),
+				configHash: String(r.config_hash),
+				plannerDigest: String(r.planner_digest),
+				phase: r.phase as MakerRuntimePhase,
+				eventId: typeof r.event_id === "string" ? r.event_id : null,
+				eventSlug: typeof r.event_slug === "string" ? r.event_slug : null,
+				sportTag: typeof r.sport_tag === "string" ? r.sport_tag : null,
+				requiresLivePeriod: Boolean(r.requires_live_period),
+				startMs: toNumberOrNull(r.start_ms as string | number | null),
+				endMs: toNumberOrNull(r.end_ms as string | number | null),
+				tokens: parseTokens(r.tokens),
+				armedAtMs: toNumberOrNull(r.armed_at_ms as string | number | null),
+				enteredAtMs: toNumberOrNull(r.entered_at_ms as string | number | null),
+				spentUntilMs: toNumberOrNull(
+					r.spent_until_ms as string | number | null,
+				),
+				rankStrikes: Number(r.rank_strikes ?? 0),
+				overChecks: Number(r.over_checks ?? 0),
+				lastFillAtByToken: parseFillMap(r.last_fill_at_by_token),
+				expiresAt: toDate(r.expires_at as string | Date),
+				updatedAt: toDate(r.updated_at as string | Date),
+			}));
+		},
+
+		async listActiveForRecovery(key) {
+			const nowIso = new Date().toISOString();
+			const rows = await runBoundedRead(
+				() =>
+					readDb.$client`select condition_id
+            from poly_maker_runtime_state
+            where billing_account_id = ${key.billingAccountId}
+              and environment = ${key.environment}
+              and algorithm_id = ${key.algorithmId}
+              and control_revision = ${key.controlRevision}
+              and config_hash = ${key.configHash}
+              and planner_digest = ${key.plannerDigest}
+              and phase = 'active'
+              and armed_at_ms is not null
+              and entered_at_ms is not null
+              and expires_at > ${nowIso}::timestamptz
+            limit ${RUNTIME_STATE_READ_LIMIT}` as unknown as PendingRead<
+						Array<{ condition_id: string }>
+					>,
+			);
+			return rows
+				.map((r) => r.condition_id)
+				.filter((id): id is string => typeof id === "string" && id.length > 0);
+		},
+
+		async upsertCondition(row) {
+			const tokensJson = row.tokens ? JSON.stringify(row.tokens) : null;
+			const fillsJson = row.lastFillAtByToken
+				? JSON.stringify(row.lastFillAtByToken)
+				: null;
+			const expiresIso = row.expiresAt.toISOString();
+			await db.execute(sql`insert into poly_maker_runtime_state (
+          billing_account_id, environment, algorithm_id, condition_id,
+          control_revision, config_hash, planner_digest, phase,
+          event_id, event_slug, sport_tag, requires_live_period,
+          start_ms, end_ms, tokens, armed_at_ms, entered_at_ms,
+          spent_until_ms, rank_strikes, over_checks, last_fill_at_by_token,
+          expires_at, updated_at
+        ) values (
+          ${row.billingAccountId}, ${row.environment}, ${row.algorithmId}, ${row.conditionId},
+          ${row.controlRevision}, ${row.configHash}, ${row.plannerDigest}, ${row.phase},
+          ${row.eventId ?? null}, ${row.eventSlug ?? null}, ${row.sportTag ?? null}, ${row.requiresLivePeriod ?? false},
+          ${row.startMs ?? null}, ${row.endMs ?? null}, ${tokensJson}::jsonb, ${row.armedAtMs ?? null}, ${row.enteredAtMs ?? null},
+          ${row.spentUntilMs ?? null}, ${row.rankStrikes ?? 0}, ${row.overChecks ?? 0}, ${fillsJson}::jsonb,
+          ${expiresIso}::timestamptz, now()
+        )
+        on conflict (billing_account_id, environment, algorithm_id, condition_id) do update set
+          control_revision = excluded.control_revision,
+          config_hash = excluded.config_hash,
+          planner_digest = excluded.planner_digest,
+          phase = excluded.phase,
+          event_id = excluded.event_id,
+          event_slug = excluded.event_slug,
+          sport_tag = excluded.sport_tag,
+          requires_live_period = excluded.requires_live_period,
+          start_ms = excluded.start_ms,
+          end_ms = excluded.end_ms,
+          tokens = excluded.tokens,
+          armed_at_ms = excluded.armed_at_ms,
+          entered_at_ms = excluded.entered_at_ms,
+          spent_until_ms = excluded.spent_until_ms,
+          rank_strikes = excluded.rank_strikes,
+          over_checks = excluded.over_checks,
+          last_fill_at_by_token = excluded.last_fill_at_by_token,
+          expires_at = excluded.expires_at,
+          updated_at = now()
+        where (
+          poly_maker_runtime_state.control_revision,
+          poly_maker_runtime_state.config_hash,
+          poly_maker_runtime_state.planner_digest,
+          poly_maker_runtime_state.phase,
+          poly_maker_runtime_state.armed_at_ms,
+          poly_maker_runtime_state.entered_at_ms,
+          poly_maker_runtime_state.spent_until_ms,
+          poly_maker_runtime_state.rank_strikes,
+          poly_maker_runtime_state.over_checks,
+          poly_maker_runtime_state.last_fill_at_by_token
+        ) is distinct from (
+          excluded.control_revision,
+          excluded.config_hash,
+          excluded.planner_digest,
+          excluded.phase,
+          excluded.armed_at_ms,
+          excluded.entered_at_ms,
+          excluded.spent_until_ms,
+          excluded.rank_strikes,
+          excluded.over_checks,
+          excluded.last_fill_at_by_token
+        )`);
+		},
+
+		async clearActiveForAccount(key) {
+			await db.execute(sql`update poly_maker_runtime_state
+        set phase = 'spent',
+            entered_at_ms = null,
+            spent_until_ms = coalesce(spent_until_ms, end_ms, start_ms),
+            updated_at = now()
+        where billing_account_id = ${key.billingAccountId}
+          and environment = ${key.environment}
+          and algorithm_id = ${key.algorithmId}
+          and phase = 'active'`);
+		},
+
+		async pruneExpired(now = new Date()) {
+			const cutoffIso = now.toISOString();
+			return db.transaction(async (tx) => {
+				await tx.execute(
+					sql.raw(
+						`SET LOCAL statement_timeout = ${RUNTIME_STATE_STATEMENT_TIMEOUT_MS}`,
+					),
+				);
+				const deleted = await tx.execute(sql`with stale as (
+          select billing_account_id, environment, algorithm_id, condition_id
+          from poly_maker_runtime_state
+          where expires_at < ${cutoffIso}::timestamptz
+          limit ${RUNTIME_STATE_PRUNE_BATCH}
+        )
+        delete from poly_maker_runtime_state target
+        using stale
+        where target.billing_account_id = stale.billing_account_id
+          and target.environment = stale.environment
+          and target.algorithm_id = stale.algorithm_id
+          and target.condition_id = stale.condition_id
+        returning target.condition_id`);
+				return Array.isArray(deleted) ? deleted.length : 0;
+			});
+		},
+	};
+}
+
+export const MAKER_RUNTIME_STATE_STATEMENT_TIMEOUT_MS =
+	RUNTIME_STATE_STATEMENT_TIMEOUT_MS;

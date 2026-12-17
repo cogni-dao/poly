@@ -30,6 +30,7 @@
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { MarketMakerPlannerConfig } from "@cogni/poly-node-contracts";
+import { hashCanonical } from "@/features/algorithms";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerConfig,
@@ -46,6 +47,7 @@ import {
 import {
 	type DecisionRowWriter,
 	type OrderLedger,
+	type QuoteSessionStopMode,
 	type QuoteVenuePort,
 	startQuoteSession,
 } from "@/features/trading";
@@ -79,6 +81,22 @@ export function resolveMarketMakerEntryConfig(
 	)
 		return null;
 	return resolved;
+}
+
+/** Deterministic canonical config hash matching resolved runtime config. */
+export function computeMarketMakerConfigHash(
+	policyConfig: MarketMakerPlannerConfig,
+	market: MarketMakerMarketSelector,
+	maxMarkets: number | undefined,
+	venue: "live" | "paper",
+): string | null {
+	const resolved = resolveMarketMakerEntryConfig(
+		policyConfig,
+		market,
+		maxMarkets,
+		venue,
+	);
+	return resolved ? hashCanonical(resolved) : null;
 }
 export interface MakerCancelTelemetrySink {
 	record(record: Record<string, unknown>): void;
@@ -135,6 +153,9 @@ export interface MarketMakerQuoteJobDeps {
 	readonly plannerDigest: string;
 	readonly logger: LoggerPort;
 	readonly cancelAggregator?: MakerCancelTelemetrySink;
+	readonly adoptRestingOrders?: boolean;
+	readonly initialLastFillAtByToken?: Readonly<Record<string, number>>;
+	readonly onFillObserved?: (tokenId: string, observedAtMs: number) => void;
 	readonly now?: () => number;
 }
 
@@ -166,6 +187,12 @@ export function startMarketMakerQuoteJob(
 					})
 				: deps.ledger.forTenant(tenant).marketExposure(marketId);
 		},
+		...(deps.initialLastFillAtByToken !== undefined
+			? { initialLastFillAtByToken: deps.initialLastFillAtByToken }
+			: {}),
+		...(deps.onFillObserved !== undefined
+			? { onFillObserved: deps.onFillObserved }
+			: {}),
 		now,
 	});
 	const baseLogger = deps.cancelAggregator
@@ -178,6 +205,12 @@ export function startMarketMakerQuoteJob(
 		...(deps.initialBatch === undefined
 			? {}
 			: { initialBatch: deps.initialBatch }),
+		...(deps.adoptRestingOrders === true
+			? {
+					adoptRestingOrders: true,
+					onOrdersAdopted: (rows) => runtime.adoptOrders?.(rows),
+				}
+			: {}),
 		sessionId: randomUUID(),
 		tenant,
 		targetId,
@@ -210,11 +243,11 @@ export function startMarketMakerQuoteJob(
 	let stopping: Promise<void> | null = null;
 	return {
 		state: () => session.state(),
-		stop() {
+		stop(mode: QuoteSessionStopMode = "cancel_orders") {
 			stopping ??= (async () => {
 				unsubscribe();
 				deps.facts.stop();
-				await session.stop();
+				await session.stop(mode);
 			})();
 			return stopping;
 		},

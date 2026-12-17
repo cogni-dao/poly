@@ -415,7 +415,9 @@ describe("job-leader-elector state machine", () => {
 		handle = startJobLeaderElector({
 			createSession: async () => {
 				throw Object.assign(
-					new Error('unrecognized configuration parameter "idle_session_timeout"'),
+					new Error(
+						'unrecognized configuration parameter "idle_session_timeout"',
+					),
 					{ code: "42704" },
 				);
 			},
@@ -432,7 +434,62 @@ describe("job-leader-elector state machine", () => {
 			event: "jobs.leader_lock_unsupported_server",
 		});
 		expect(
-			logger.events.filter((e) => e.event === "jobs.leader_lock_connect_failed"),
+			logger.events.filter(
+				(e) => e.event === "jobs.leader_lock_connect_failed",
+			),
 		).toHaveLength(0);
+	});
+
+	it("awaits bounded async stopJobs drain BEFORE disposeSession on elector.stop() and demote()", async () => {
+		const events: string[] = [];
+		const session: FakeSession = {
+			...makeSession([true, false]),
+			dispose: async () => {
+				events.push("dispose");
+			},
+		};
+		const logger = makeLogger();
+		const { handle: h } = start({
+			sessions: [session],
+			startJobs: () => events.push("start"),
+			stopJobs: async () => {
+				events.push("stop_start");
+				await Promise.resolve();
+				events.push("stop_end");
+			},
+			logger,
+		});
+		await flushMicrotasks();
+		expect(h.isLeader()).toBe(true);
+		await h.stop();
+		expect(events).toEqual(["start", "stop_start", "stop_end", "dispose"]);
+
+		// Also verify demote() path awaits async stopJobs() before dispose()
+		const demoteEvents: string[] = [];
+		const s2: FakeSession = {
+			...makeSession([true, false]),
+			dispose: async () => {
+				demoteEvents.push("dispose");
+			},
+		};
+		const { handle: h2 } = start({
+			sessions: [s2],
+			startJobs: () => demoteEvents.push("start"),
+			stopJobs: async () => {
+				demoteEvents.push("stop_start");
+				await Promise.resolve();
+				demoteEvents.push("stop_end");
+			},
+			logger,
+		});
+		await flushMicrotasks();
+		await advance(HEARTBEAT_MS);
+		expect(h2.isLeader()).toBe(false);
+		expect(demoteEvents).toEqual([
+			"start",
+			"stop_start",
+			"stop_end",
+			"dispose",
+		]);
 	});
 });
