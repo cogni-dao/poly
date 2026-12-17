@@ -262,13 +262,27 @@ const ORDER_TRADES_END_CURSOR = "LTE=";
  */
 export class FillAccountingPendingError extends Error {
 	readonly code = "fill_accounting_pending" as const;
+	readonly matchedShares?: number;
+	readonly limitPrice?: number;
 
 	constructor(
 		readonly orderId: string,
 		message: string,
+		hints?: { matchedShares?: number; limitPrice?: number },
 	) {
 		super(message);
 		this.name = "FillAccountingPendingError";
+		if (
+			Number.isFinite(hints?.matchedShares) &&
+			(hints?.matchedShares ?? 0) > 0
+		)
+			this.matchedShares = hints?.matchedShares;
+		if (
+			Number.isFinite(hints?.limitPrice) &&
+			(hints?.limitPrice ?? 0) > 0 &&
+			(hints?.limitPrice ?? 2) <= 1
+		)
+			this.limitPrice = hints?.limitPrice;
 	}
 }
 
@@ -2022,6 +2036,15 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 				`PolymarketClobAdapter.getOrder: invalid matched shares for ${open.id}`,
 			);
 		}
+		const originalShares = finitePositive(open.original_size);
+		if (
+			originalShares !== null &&
+			matchedShares > originalShares + Math.max(1e-6, originalShares * 1e-9)
+		)
+			throw new FillAccountingPendingError(
+				open.id,
+				"matched quantity exceeds original order size",
+			);
 		if (matchedShares === 0) {
 			if (
 				normalizePolymarketStatus(open.status) === "filled" ||
@@ -2034,71 +2057,87 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			return mapOpenOrderToReceipt(open);
 		}
 
-		const tradeIds = [
-			...new Set(
-				(open.associate_trades ?? []).filter(
-					(tradeId): tradeId is string =>
-						typeof tradeId === "string" && tradeId.length > 0,
+		const limitPrice = finitePositive(open.price);
+		try {
+			const tradeIds = [
+				...new Set(
+					(open.associate_trades ?? []).filter(
+						(tradeId): tradeId is string =>
+							typeof tradeId === "string" && tradeId.length > 0,
+					),
 				),
-			),
-		];
-		if (tradeIds.length === 0) {
-			throw new FillAccountingPendingError(
-				open.id,
-				`PolymarketClobAdapter.getOrder: matched order ${open.id} has no associated trades`,
-			);
-		}
-
-		const pages: Trade[][] = [];
-		const maxConcurrentTradeReads = 4;
-		for (
-			let offset = 0;
-			offset < tradeIds.length;
-			offset += maxConcurrentTradeReads
-		) {
-			pages.push(
-				...(await Promise.all(
-					tradeIds
-						.slice(offset, offset + maxConcurrentTradeReads)
-						.map((tradeId) =>
-							withSuppressedClobSdkDiagnostics(() =>
-								this.client.getTrades({ id: tradeId }, true),
-							),
-						),
-				)),
-			);
-		}
-		const requested = new Set(tradeIds);
-		const tradesById = new Map<string, Trade>();
-		for (const trade of pages.flat()) {
-			if (!requested.has(trade.id)) continue;
-			if (tradesById.has(trade.id)) {
+			];
+			if (tradeIds.length === 0) {
 				throw new FillAccountingPendingError(
 					open.id,
-					`PolymarketClobAdapter.getOrder: duplicate associated trade ${trade.id} for ${open.id}`,
+					`PolymarketClobAdapter.getOrder: matched order ${open.id} has no associated trades`,
 				);
 			}
-			tradesById.set(trade.id, trade);
-		}
-		if (tradesById.size !== tradeIds.length) {
+
+			const pages: Trade[][] = [];
+			const maxConcurrentTradeReads = 4;
+			for (
+				let offset = 0;
+				offset < tradeIds.length;
+				offset += maxConcurrentTradeReads
+			) {
+				pages.push(
+					...(await Promise.all(
+						tradeIds
+							.slice(offset, offset + maxConcurrentTradeReads)
+							.map((tradeId) =>
+								withSuppressedClobSdkDiagnostics(() =>
+									this.client.getTrades({ id: tradeId }, true),
+								),
+							),
+					)),
+				);
+			}
+			const requested = new Set(tradeIds);
+			const tradesById = new Map<string, Trade>();
+			for (const trade of pages.flat()) {
+				if (!requested.has(trade.id)) continue;
+				if (tradesById.has(trade.id)) {
+					throw new FillAccountingPendingError(
+						open.id,
+						`PolymarketClobAdapter.getOrder: duplicate associated trade ${trade.id} for ${open.id}`,
+					);
+				}
+				tradesById.set(trade.id, trade);
+			}
+			if (tradesById.size !== tradeIds.length) {
+				throw new FillAccountingPendingError(
+					open.id,
+					`PolymarketClobAdapter.getOrder: incomplete associated trade IDs for ${open.id} (expected=${tradeIds.length}, observed=${tradesById.size})`,
+				);
+			}
+			const trades = tradeIds.map(
+				(tradeId) => tradesById.get(tradeId) as Trade,
+			);
+			const realized = aggregateRealizedFillForOrder(open.id, trades);
+			if (
+				!realized ||
+				Math.abs(realized.totalShares - matchedShares) >
+					Math.max(1e-6, matchedShares * 1e-9)
+			) {
+				throw new FillAccountingPendingError(
+					open.id,
+					`PolymarketClobAdapter.getOrder: incomplete realized trades for ${open.id} (matched=${matchedShares}, observed=${realized?.totalShares ?? 0})`,
+				);
+			}
+			return mapOpenOrderToReceipt(open, realized);
+		} catch (err) {
 			throw new FillAccountingPendingError(
 				open.id,
-				`PolymarketClobAdapter.getOrder: incomplete associated trade IDs for ${open.id} (expected=${tradeIds.length}, observed=${tradesById.size})`,
+				err instanceof Error
+					? err.message
+					: "associated trade read unavailable",
+				{
+					matchedShares,
+					...(limitPrice !== null && limitPrice <= 1 ? { limitPrice } : {}),
+				},
 			);
 		}
-		const trades = tradeIds.map((tradeId) => tradesById.get(tradeId) as Trade);
-		const realized = aggregateRealizedFillForOrder(open.id, trades);
-		if (
-			!realized ||
-			Math.abs(realized.totalShares - matchedShares) >
-				Math.max(1e-6, matchedShares * 1e-9)
-		) {
-			throw new FillAccountingPendingError(
-				open.id,
-				`PolymarketClobAdapter.getOrder: incomplete realized trades for ${open.id} (matched=${matchedShares}, observed=${realized?.totalShares ?? 0})`,
-			);
-		}
-		return mapOpenOrderToReceipt(open, realized);
 	}
 
 	async listOpenOrders(params?: {
@@ -2827,7 +2866,7 @@ export function aggregateRealizedFillForOrder(
 		if (isTaker) {
 			const shares = finitePositive(trade.size);
 			const price = finitePositive(trade.price);
-			if (shares === null || price === null) return null;
+			if (shares === null || price === null || price > 1) return null;
 			totalShares += shares;
 			filledSizeUsdc += shares * price;
 			sawTaker = true;
@@ -2837,7 +2876,7 @@ export function aggregateRealizedFillForOrder(
 			if (!maker) return null;
 			const shares = finitePositive(maker.matched_amount);
 			const price = finitePositive(maker.price);
-			if (shares === null || price === null) return null;
+			if (shares === null || price === null || price > 1) return null;
 			totalShares += shares;
 			filledSizeUsdc += shares * price;
 			sawMaker = true;
@@ -2847,7 +2886,13 @@ export function aggregateRealizedFillForOrder(
 		tradeIds.push(trade.id);
 	}
 
-	if (totalShares <= 0 || filledSizeUsdc <= 0) return null;
+	if (
+		!Number.isFinite(totalShares) ||
+		!Number.isFinite(filledSizeUsdc) ||
+		totalShares <= 0 ||
+		filledSizeUsdc <= 0
+	)
+		return null;
 	const executionRole: VenueFillRole =
 		sawTaker && sawMaker ? "mixed" : sawTaker ? "taker" : "maker";
 	return {

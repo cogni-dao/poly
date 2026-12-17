@@ -853,7 +853,11 @@ describe("maker recovery", () => {
 					mode: "live",
 					created_at: new Date("2026-12-14T00:00:00Z"),
 					updated_at: new Date("2026-12-14T00:00:00Z"),
-					attributes: { condition_id: cond },
+					attributes: {
+						condition_id: cond,
+						token_id: "token",
+						limit_price: 0.7,
+					},
 				},
 			]),
 			updateStatus,
@@ -861,6 +865,9 @@ describe("maker recovery", () => {
 		const pendingErr = Object.assign(new Error("has no associated trades"), {
 			name: "FillAccountingPendingError",
 			code: "fill_accounting_pending",
+			orderId: "venue-c2",
+			matchedShares: 5,
+			limitPrice: 0.7,
 		});
 		const readTrades = vi.fn().mockResolvedValue({
 			orderId: "venue-c2",
@@ -918,7 +925,16 @@ describe("maker recovery", () => {
 				}),
 			}),
 		).toBe(false);
-		expect(updateStatus).not.toHaveBeenCalled();
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				fill_accounting_pending: expect.objectContaining({ matchedShares: 5 }),
+			}),
+		);
+		expect(
+			updateStatus.mock.calls.some(
+				([update]) => update.filled_size_usdc !== undefined,
+			),
+		).toBe(false);
 	});
 	it("resolves not_found orders using tradeHistoryZeroObservation only when not open", async () => {
 		const { recoverMakerOrders } = await import(

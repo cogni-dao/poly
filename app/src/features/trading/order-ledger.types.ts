@@ -205,6 +205,60 @@ export interface MarketExposureRow {
 	open_orders: number;
 }
 
+/** Durable unresolved execution accounting, separate from cancellation proof. */
+export interface FillAccountingPending {
+	/** Conflicting cumulative quantities require a fresh exact-order read before completion. */
+	quantityConflict?: boolean;
+	billingAccountId: string;
+	mode: LedgerMode;
+	conditionId: string;
+	tokenId: string;
+	orderId: string;
+	clientOrderId: string;
+	matchedShares: number | null;
+	limitPrice: number | null;
+	firstPositiveAtMs: number | null;
+	latestMatchedIncreaseAtMs: number | null;
+}
+
+export interface MarketExposureRecoveryOptions {
+	mode: LedgerMode;
+	/** Client order identities whose exact included contribution is required. */
+	orderIds?: readonly string[];
+}
+
+export interface MarketExposureOrderContribution {
+	clientOrderId: string;
+	orderId: string | null;
+	tokenId: string | null;
+	targetId: string;
+	algorithmId: string | null;
+	shares: number;
+	costUsdc: number;
+}
+
+export type MakerExposureSnapshot = {
+	billingAccountId: string;
+	mode: LedgerMode;
+	conditionId: string;
+} & (
+	| {
+			status: "available";
+			rows: MarketExposureRow[];
+			orderContributions: MarketExposureOrderContribution[];
+			pending: FillAccountingPending[];
+			complete: true;
+	  }
+	| {
+			status: "unavailable";
+			reason:
+				| "missing_identity"
+				| "overflow"
+				| "inconsistent_data"
+				| "read_failure";
+	  }
+);
+
 /**
  * One (market, token) group of an algorithm's executed fills since a time
  * (task.1791071078). Unlike `MarketExposureRow` it keeps position-terminal
@@ -485,6 +539,9 @@ export interface VenueCancelFinalObservation {
 
 /** Input to `updateStatus` — reconciler writes new CLOB-derived status. */
 export interface UpdateStatusInput {
+	fill_accounting_pending?: FillAccountingPending;
+	/** Exact authenticated cumulative order quantity and complete attributed history agree. */
+	fill_accounting_resolution?: { matchedShares: number; complete: true };
 	client_order_id: string;
 	status: LedgerStatus;
 	/** Updated filled size in USDC — stored into `attributes.filled_size_usdc`. */
@@ -708,6 +765,10 @@ export interface TenantOrderLedger {
 	 * omitted. Throws on DB error; callers treat the read as unavailable.
 	 */
 	marketExposure(market_id: string): Promise<MarketExposureRow[]>;
+	marketExposureSnapshot?(
+		market_id: string,
+		options: MarketExposureRecoveryOptions,
+	): Promise<MakerExposureSnapshot>;
 
 	/**
 	 * task.1791071078 — this tenant's executed shares and USDC for one
@@ -885,6 +946,7 @@ export interface OrderLedger {
 
 	/** Transition any → canceled. Writes `attributes.reason` and optional atomic cancel ack. task.5001, bug.5136, story.5041. */
 	markCanceled(params: {
+		fill_accounting_pending?: FillAccountingPending;
 		client_order_id: string;
 		reason: LedgerCancelReason;
 		/** Explicit venue `canceled` ack; paper rows record `VenueCancelFinalObservation`. */
@@ -1053,6 +1115,13 @@ export interface OrderLedger {
 		created_by_user_id: string;
 		market_id: string;
 	}): Promise<MarketExposureRow[]>;
+	readMakerMarketExposureSnapshot?(args: {
+		billing_account_id: string;
+		created_by_user_id: string;
+		market_id: string;
+		mode: LedgerMode;
+		orderIds?: readonly string[];
+	}): Promise<MakerExposureSnapshot>;
 	/** story.5041 — explicit self-managed algorithm exposure read on `service_read` pool (off shared `appDb`). */
 	readMakerAlgorithmExposureSince?(args: {
 		billing_account_id: string;

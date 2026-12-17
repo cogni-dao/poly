@@ -1387,6 +1387,74 @@ describe("PolymarketClobAdapter", () => {
 		);
 	});
 
+	it.each(["empty", "read_failure", "incomplete"])(
+		"exposes authenticated bounds on %s trade accounting failures",
+		async (kind) => {
+			const adapter = makeAdapter({
+				getOrder: vi.fn().mockResolvedValue({
+					id: "order-bounds",
+					status: "matched",
+					side: "BUY",
+					original_size: "5",
+					size_matched: "5",
+					price: "0.7",
+					associate_trades: kind === "empty" ? [] : ["trade"],
+				}),
+				getTrades:
+					kind === "read_failure"
+						? vi.fn().mockRejectedValue(new Error("unavailable"))
+						: vi.fn().mockResolvedValue([]),
+			});
+			await expect(adapter.getOrder("order-bounds")).rejects.toMatchObject({
+				name: "FillAccountingPendingError",
+				code: "fill_accounting_pending",
+				orderId: "order-bounds",
+				matchedShares: 5,
+				limitPrice: 0.7,
+			});
+		},
+	);
+
+	it("never exposes quantity from a mismatched order identity", async () => {
+		const adapter = makeAdapter({
+			getOrder: vi.fn().mockResolvedValue({
+				id: "another-order",
+				status: "matched",
+				size_matched: "5",
+				price: "0.7",
+			}),
+		});
+		const caught: unknown = await adapter
+			.getOrder("expected-order")
+			.catch((error: unknown) => error);
+		expect(caught).toBeInstanceOf(FillAccountingPendingError);
+		const error = caught as FillAccountingPendingError;
+		expect(error.orderId).toBe("expected-order");
+		expect(error.matchedShares).toBeUndefined();
+		expect(error.limitPrice).toBeUndefined();
+	});
+
+	it("drops invalid optional hints and preserves the legacy error constructor", () => {
+		expect(new FillAccountingPendingError("order", "pending")).toMatchObject({
+			code: "fill_accounting_pending",
+			orderId: "order",
+		});
+		for (const value of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const error = new FillAccountingPendingError("order", "pending", {
+				matchedShares: value,
+				limitPrice: value,
+			});
+			expect(error.matchedShares).toBeUndefined();
+			expect(error.limitPrice).toBeUndefined();
+		}
+		const invalidPrice = new FillAccountingPendingError("order", "pending", {
+			matchedShares: 5,
+			limitPrice: 1.1,
+		});
+		expect(invalidPrice.matchedShares).toBe(5);
+		expect(invalidPrice.limitPrice).toBeUndefined();
+	});
+
 	it("keeps incomplete or mismatched associated trades accounting-pending", async () => {
 		const getOrder = vi.fn().mockResolvedValue({
 			id: "0xmatched",

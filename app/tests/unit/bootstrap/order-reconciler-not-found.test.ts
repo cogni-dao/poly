@@ -859,3 +859,208 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		expect(hFresh.updateStatus).not.toHaveBeenCalled();
 	});
 });
+
+describe("order reconciler: delayed matched accounting (bug.5167)", () => {
+	const pending = (orderId = "0xorder", matchedShares = 5) =>
+		Object.assign(new Error("awaiting tape"), {
+			name: "FillAccountingPendingError",
+			code: "fill_accounting_pending",
+			orderId,
+			matchedShares,
+			limitPrice: 0.7,
+		});
+	it.each([0, 2, 5, 6])(
+		"retains the five-share floor while %s shares are indexed",
+		async (shares) => {
+			const h = harness([row({ status: "canceled" })], {
+				closed: false,
+				trades: async () =>
+					fills({
+						filledShares: shares,
+						filledUsdc: shares * 0.6,
+						fillPrice: shares ? 0.6 : null,
+						tradeIds: shares ? ["trade"] : [],
+					}),
+			});
+			h.getOrderForTenant.mockRejectedValue(pending());
+			await runReconcileOnce(h.deps);
+			expect(h.readMarketClosed).not.toHaveBeenCalled();
+			expect(h.getOrderTradesForTenant).toHaveBeenCalledWith(
+				"acct-1",
+				"0xorder",
+				expect.objectContaining({ market: COND }),
+			);
+			expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+				status: "canceled",
+				fill_accounting_pending: {
+					matchedShares: 5,
+					limitPrice: 0.7,
+					orderId: "0xorder",
+					tokenId: "111",
+				},
+			});
+			const last = h.updateStatus.mock.calls.at(-1)?.[0];
+			if (shares === 5)
+				expect(last).toMatchObject({
+					status: "filled",
+					total_shares: 5,
+					fill_accounting_resolution: { matchedShares: 5, complete: true },
+				});
+			else {
+				expect(last).toMatchObject({
+					status: "canceled",
+					fill_accounting_pending: { matchedShares: Math.max(5, shares) },
+				});
+				expect(last).not.toHaveProperty("fill_accounting_resolution");
+			}
+		},
+	);
+	it("shares the existing resolution budget across pending accounting rows", async () => {
+		const rows = Array.from(
+			{ length: MAX_NOT_FOUND_RESOLUTIONS_PER_TICK + 2 },
+			(_, index) =>
+				row({
+					status: "canceled",
+					client_order_id: `client-${index}`,
+					order_id: `order-${index}`,
+				}),
+		);
+		const h = harness(rows);
+		h.deps.getOrderForTenant = vi.fn(async (_account, orderId) => {
+			throw pending(orderId);
+		});
+		h.deps.getOrderTradesForTenant = vi.fn(async (_account, orderId) =>
+			fills({ orderId }),
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.deps.getOrderTradesForTenant).toHaveBeenCalledTimes(
+			MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
+		);
+		expect(h.updateStatus).toHaveBeenCalledTimes(rows.length);
+	});
+
+	it("rejects mismatched pending-error order identity before reading tape", async () => {
+		const h = harness([row({ status: "canceled" })]);
+		h.getOrderForTenant.mockRejectedValue(pending("another-order"));
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+	});
+	it.each([false, true])(
+		"settles marker-only exact tape only when conflict=%s permits it",
+		async (conflict) => {
+			const marker = {
+				billingAccountId: "acct-1",
+				mode: "live",
+				conditionId: COND,
+				tokenId: "111",
+				orderId: "0xorder",
+				clientOrderId: "coid-1",
+				matchedShares: 5,
+				limitPrice: 0.7,
+				firstPositiveAtMs: NOW.getTime() - 20_000,
+				latestMatchedIncreaseAtMs: NOW.getTime() - 10_000,
+				...(conflict ? { quantityConflict: true } : {}),
+			};
+			const h = harness(
+				[
+					row({
+						status: "canceled",
+						attributes: {
+							...row().attributes,
+							fill_accounting_pending: marker,
+						},
+					}),
+				],
+				{
+					trades: async () =>
+						fills({
+							filledShares: 5,
+							filledUsdc: 3,
+							fillPrice: 0.6,
+							tradeIds: ["trade"],
+						}),
+				},
+			);
+			await runReconcileOnce(h.deps);
+			const last = h.updateStatus.mock.calls.at(-1)?.[0];
+			expect(last).toMatchObject({
+				status: conflict ? "canceled" : "filled",
+				total_shares: 5,
+			});
+			if (conflict)
+				expect(last).not.toHaveProperty("fill_accounting_resolution");
+			else
+				expect(last).toHaveProperty("fill_accounting_resolution", {
+					matchedShares: 5,
+					complete: true,
+				});
+		},
+	);
+	it("persists conflict when fresh order quantity is below the known floor", async () => {
+		const marker = {
+			billingAccountId: "acct-1",
+			mode: "live",
+			conditionId: COND,
+			tokenId: "111",
+			orderId: "0xorder",
+			clientOrderId: "coid-1",
+			matchedShares: 5,
+			limitPrice: 0.7,
+			firstPositiveAtMs: NOW.getTime() - 20_000,
+			latestMatchedIncreaseAtMs: NOW.getTime() - 10_000,
+		};
+		const h = harness(
+			[
+				row({
+					status: "canceled",
+					attributes: { ...row().attributes, fill_accounting_pending: marker },
+				}),
+			],
+			{
+				trades: async () =>
+					fills({
+						filledShares: 5,
+						filledUsdc: 3,
+						fillPrice: 0.6,
+						tradeIds: ["trade"],
+					}),
+			},
+		);
+		h.getOrderForTenant.mockRejectedValue(pending("0xorder", 2));
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "canceled",
+			fill_accounting_pending: { matchedShares: 5, quantityConflict: true },
+		});
+	});
+
+	it("cannot route a restarted matched marker through zero-execution release", async () => {
+		const marker = {
+			billingAccountId: "acct-1",
+			mode: "live",
+			conditionId: COND,
+			tokenId: "111",
+			orderId: "0xorder",
+			clientOrderId: "coid-1",
+			matchedShares: 5,
+			limitPrice: 0.7,
+			firstPositiveAtMs: NOW.getTime() - 20_000,
+			latestMatchedIncreaseAtMs: NOW.getTime() - 10_000,
+		};
+		const h = harness([
+			row({
+				status: "canceled",
+				attributes: { ...row().attributes, fill_accounting_pending: marker },
+			}),
+		]);
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				status: "canceled",
+				fill_accounting_pending: marker,
+			}),
+		);
+		expect(h.readMarketClosed).not.toHaveBeenCalled();
+	});
+});

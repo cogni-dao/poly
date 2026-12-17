@@ -73,13 +73,16 @@ import type {
 
 import {
 	extractVenueFillRole,
+	type FillAccountingPending,
 	finalCancellationObservation,
+	isFillAccountingPendingError,
 	type LedgerRow,
 	type LedgerStatus,
 	ledgerCountedIntentUsdc,
 	ledgerExecutedUsdc,
 	mergeVenueFillRole,
 	type OrderLedger,
+	parseFillAccountingPending,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -348,6 +351,196 @@ export async function runReconcileOnce(
 	const marketClosedByCondition = new Map<string, Promise<boolean | null>>();
 	let notFoundBudget = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
 	let marketReadBudget = MAX_NOT_FOUND_MARKET_READS_PER_TICK;
+	/** Positive accounting recovery never enters the zero-execution release path. */
+	async function recoverPendingAccounting(
+		row: LedgerRow,
+		error?: unknown,
+	): Promise<void> {
+		if (row.mode !== "live" || !row.order_id) return;
+		const priorRaw = row.attributes?.fill_accounting_pending;
+		const prior = parseFillAccountingPending(priorRaw);
+		const conditionId = rowConditionId(row);
+		const tokenId = row.attributes?.token_id;
+		if (!conditionId || typeof tokenId !== "string" || tokenId.length === 0)
+			return;
+		if (
+			priorRaw != null &&
+			(!prior ||
+				prior.billingAccountId !== row.billing_account_id ||
+				prior.mode !== row.mode ||
+				prior.conditionId !== conditionId ||
+				prior.tokenId !== tokenId ||
+				prior.orderId !== row.order_id ||
+				prior.clientOrderId !== row.client_order_id)
+		)
+			throw new Error("fill_accounting_pending_identity_mismatch");
+		const hint =
+			error && typeof error === "object"
+				? (error as {
+						orderId?: unknown;
+						matchedShares?: unknown;
+						limitPrice?: unknown;
+					})
+				: null;
+		if (hint && hint.orderId !== row.order_id)
+			throw new Error("order_identity_mismatch");
+		const observedShares =
+			typeof hint?.matchedShares === "number" &&
+			Number.isFinite(hint.matchedShares) &&
+			hint.matchedShares > 0
+				? hint.matchedShares
+				: null;
+		const rawLimit = hint?.limitPrice ?? row.attributes?.limit_price;
+		const limitPrice =
+			typeof rawLimit === "number" &&
+			Number.isFinite(rawLimit) &&
+			rawLimit > 0 &&
+			rawLimit <= 1
+				? rawLimit
+				: (prior?.limitPrice ?? null);
+		const matchedShares =
+			Math.max(prior?.matchedShares ?? 0, observedShares ?? 0) || null;
+		const nowMs = clock().getTime();
+		const marker: FillAccountingPending = {
+			billingAccountId: row.billing_account_id,
+			mode: row.mode,
+			conditionId,
+			tokenId,
+			orderId: row.order_id,
+			clientOrderId: row.client_order_id,
+			...(prior?.quantityConflict ||
+			(observedShares !== null &&
+				prior?.matchedShares != null &&
+				observedShares + Math.max(1e-6, prior.matchedShares * 1e-9) <
+					prior.matchedShares)
+				? { quantityConflict: true }
+				: {}),
+			matchedShares,
+			limitPrice,
+			firstPositiveAtMs:
+				prior?.firstPositiveAtMs ?? (matchedShares ? nowMs : null),
+			latestMatchedIncreaseAtMs:
+				observedShares !== null &&
+				observedShares >
+					(prior?.matchedShares ?? 0) + Math.max(1e-6, observedShares * 1e-9)
+					? nowMs
+					: (prior?.latestMatchedIncreaseAtMs ??
+						(matchedShares ? nowMs : null)),
+		};
+		await deps.ledger.updateStatus({
+			client_order_id: row.client_order_id,
+			order_id: row.order_id,
+			status: row.status,
+			fill_accounting_pending: marker,
+		});
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_RECONCILER_STATUS_UPDATED,
+				client_order_id: row.client_order_id,
+				order_id: row.order_id,
+				from: row.status,
+				to: row.status,
+				fill_accounting_pending: true,
+				expected_matched_shares: matchedShares,
+				pending_age_ms:
+					marker.firstPositiveAtMs === null
+						? null
+						: Math.max(0, nowMs - marker.firstPositiveAtMs),
+			},
+			"reconciler: matched accounting recovery retained",
+		);
+		if (!deps.getOrderTradesForTenant || notFoundBudget <= 0) return;
+		notFoundBudget--;
+		const fills = await deps.getOrderTradesForTenant(
+			row.billing_account_id,
+			row.order_id,
+			{
+				market: conditionId,
+				afterSec:
+					Math.floor(row.created_at.getTime() / 1000) - TRADE_READ_SLACK_SEC,
+			},
+		);
+		if (fills.orderId !== row.order_id)
+			throw new Error("order_trades_identity_mismatch");
+		if (
+			!Number.isFinite(fills.filledShares) ||
+			fills.filledShares < 0 ||
+			!Number.isFinite(fills.filledUsdc) ||
+			fills.filledUsdc < 0
+		)
+			throw new Error("order_trades_invalid");
+		if (fills.filledShares === 0) return;
+		if (
+			fills.fillPrice === null ||
+			!Number.isFinite(fills.fillPrice) ||
+			fills.fillPrice <= 0 ||
+			fills.fillPrice > 1 ||
+			fills.filledUsdc <= 0 ||
+			Math.abs(fills.filledUsdc - fills.filledShares * fills.fillPrice) >
+				Math.max(1e-6, fills.filledUsdc * 1e-9)
+		)
+			throw new Error("order_trades_invalid");
+		const priorCost = Number(row.attributes?.filled_size_usdc);
+		if (
+			Number.isFinite(priorCost) &&
+			priorCost > 0 &&
+			fills.filledUsdc < priorCost
+		)
+			throw new Error("verified_cumulative_cost_regression");
+		const tolerance = Math.max(1e-6, (matchedShares ?? 0) * 1e-9);
+		const complete =
+			row.status === "canceled" &&
+			matchedShares !== null &&
+			(observedShares !== null
+				? Math.abs(observedShares - matchedShares) <= tolerance
+				: marker.quantityConflict !== true) &&
+			Math.abs(fills.filledShares - matchedShares) <= tolerance;
+		const increased = fills.filledShares > (matchedShares ?? 0) + tolerance;
+		await deps.ledger.updateStatus({
+			client_order_id: row.client_order_id,
+			order_id: row.order_id,
+			status: complete ? "filled" : row.status,
+			filled_size_usdc: fills.filledUsdc,
+			fill_price: fills.fillPrice,
+			total_shares: fills.filledShares,
+			realized_fill_source: "clob_associated_trades",
+			...(fills.executionRole ? { venue_fill_role: fills.executionRole } : {}),
+			...(complete
+				? {
+						fill_accounting_resolution: {
+							matchedShares: fills.filledShares,
+							complete: true as const,
+						},
+					}
+				: {
+						fill_accounting_pending: increased
+							? {
+									...marker,
+									quantityConflict: true,
+									matchedShares: fills.filledShares,
+									firstPositiveAtMs: marker.firstPositiveAtMs ?? nowMs,
+									latestMatchedIncreaseAtMs: nowMs,
+								}
+							: marker,
+					}),
+		});
+		deps.onOrderChanged?.(row, { status: complete ? "filled" : row.status });
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_RECONCILER_STATUS_UPDATED,
+				client_order_id: row.client_order_id,
+				order_id: row.order_id,
+				from: row.status,
+				to: complete ? "filled" : row.status,
+				filled_shares: fills.filledShares,
+				expected_matched_shares: matchedShares,
+				fill_accounting_pending: !complete,
+				trades_n: fills.tradeIds.length,
+			},
+			"reconciler: matched trade-history accounting progress",
+		);
+	}
+
 	/**
 	 * poly-order-lifecycle rule 3: resolve a not_found order only on a market
 	 * that can no longer match it (or on a live canceled row carrying a settled
@@ -656,6 +849,10 @@ export async function runReconcileOnce(
 				}
 				if (!("found" in result)) {
 					syncedIds.push(row.client_order_id);
+					if (row.attributes?.fill_accounting_pending != null) {
+						await recoverPendingAccounting(row);
+						continue;
+					}
 					const resolution = await resolveNotFound(row, row.order_id);
 					if (resolution !== "released" && resolution !== "filled")
 						log.info(
@@ -695,6 +892,43 @@ export async function runReconcileOnce(
 					throw new Error("verified_cumulative_cost_regression");
 				}
 				reconcileStage = "prepare_status_update";
+				const pendingRaw = row.attributes?.fill_accounting_pending;
+				const pending = parseFillAccountingPending(pendingRaw);
+				if (
+					pendingRaw != null &&
+					(!pending ||
+						pending.billingAccountId !== row.billing_account_id ||
+						pending.mode !== row.mode ||
+						pending.conditionId !== rowConditionId(row) ||
+						pending.tokenId !== row.attributes?.token_id ||
+						pending.orderId !== row.order_id ||
+						pending.clientOrderId !== row.client_order_id)
+				)
+					throw new Error("fill_accounting_pending_identity_mismatch");
+				if (
+					pending &&
+					(typeof receipt.total_shares !== "number" ||
+						receipt.total_shares <= 0 ||
+						(pending.matchedShares !== null &&
+							receipt.total_shares +
+								Math.max(1e-6, pending.matchedShares * 1e-9) <
+								pending.matchedShares))
+				) {
+					if (
+						typeof receipt.total_shares === "number" &&
+						pending.matchedShares !== null &&
+						receipt.total_shares +
+							Math.max(1e-6, pending.matchedShares * 1e-9) <
+							pending.matchedShares
+					)
+						await deps.ledger.updateStatus({
+							client_order_id: row.client_order_id,
+							order_id: row.order_id,
+							status: row.status,
+							fill_accounting_pending: { ...pending, quantityConflict: true },
+						});
+					throw new Error("fill_accounting_matched_floor_unresolved");
+				}
 				const newStatus = mapReceiptStatus(receipt.status);
 				const finalObservation = finalCancellationObservation(
 					row,
@@ -742,7 +976,8 @@ export async function runReconcileOnce(
 					!filledChanged &&
 					!sourceChanged &&
 					!venueRoleChanged &&
-					!finalObservation
+					!finalObservation &&
+					!pending
 				)
 					continue;
 				reconcileStage = "persist_status";
@@ -750,6 +985,16 @@ export async function runReconcileOnce(
 					client_order_id: row.client_order_id,
 					order_id: row.order_id,
 					status: newStatus,
+					...(pending &&
+					receipt.total_shares !== undefined &&
+					realizedFillSource === "clob_associated_trades"
+						? {
+								fill_accounting_resolution: {
+									matchedShares: receipt.total_shares,
+									complete: true as const,
+								},
+							}
+						: {}),
 					...(receipt.filled_size_usdc !== undefined
 						? { filled_size_usdc: receipt.filled_size_usdc }
 						: {}),
@@ -793,6 +1038,26 @@ export async function runReconcileOnce(
 					"reconciler: authenticated order observation persisted",
 				);
 			} catch (err: unknown) {
+				if (
+					reconcileStage === "executor_order_read" &&
+					isFillAccountingPendingError(err)
+				) {
+					try {
+						await recoverPendingAccounting(row, err);
+					} catch (recoveryError) {
+						log.error(
+							{
+								event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
+								errorCode: "fill_accounting_recovery_unavailable",
+								client_order_id: row.client_order_id,
+								order_id: row.order_id,
+								...safeErrorDimensions(recoveryError),
+							},
+							"reconciler: matched accounting retained for recovery",
+						);
+					}
+					continue;
+				}
 				const unavailableReason =
 					reconcileStage === "executor_order_read"
 						? accountUnavailableReason(err)

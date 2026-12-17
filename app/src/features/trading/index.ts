@@ -51,6 +51,7 @@ export {
 	type FeeProvenanceReconcilerDeps,
 	type FeeProvenanceTickSummary,
 } from "./fee-provenance-reconciler";
+export { parseFillAccountingPending } from "./fill-accounting-pending";
 export {
 	finalCancellationObservation,
 	isLedgerPositionClosed,
@@ -92,6 +93,7 @@ export {
 	type AlgorithmExposureRow,
 	AlreadyRestingError,
 	type DecisionBatchRow,
+	type FillAccountingPending,
 	type FinalOrderObservation,
 	type InsertPendingInput,
 	type LedgerCancelReason,
@@ -104,6 +106,9 @@ export {
 	type ListOpenOrPendingOptions,
 	type ListRecentOptions,
 	type LiveFillMissingFeeProvenanceRow,
+	type MakerExposureSnapshot,
+	type MarketExposureOrderContribution,
+	type MarketExposureRecoveryOptions,
 	type MarketExposureRow,
 	type NonExecutionProof,
 	type OpenOrderRow,
@@ -143,6 +148,7 @@ export {
 } from "./position-actionability";
 export {
 	isFillAccountingPendingError,
+	pendingAccountingFill,
 	QUOTE_SESSION_DEFAULTS,
 	type QuoteCancelDirective,
 	type QuoteDecision,
@@ -157,5 +163,6 @@ export {
 	type QuoteTrigger,
 	type QuoteVenuePort,
 	startQuoteSession,
+	withSessionFillSnapshot,
 	withSessionFills,
 } from "./quote-session";

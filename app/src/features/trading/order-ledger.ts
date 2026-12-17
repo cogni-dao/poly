@@ -59,6 +59,7 @@ import {
 	nonExecutionProven,
 	notPositionTerminal,
 	pendingCutoffSql,
+	pendingFillAccounting,
 	restingOrder,
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
@@ -71,6 +72,11 @@ import {
 	assertCanonicalTokenId,
 	isCanonicalTokenId,
 } from "@/shared/util/token-identity";
+import {
+	FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+	mergeFillAccountingPending,
+	parseFillAccountingPending,
+} from "./fill-accounting-pending";
 import {
 	finalCancellationObservation,
 	ledgerFinalCancellationUsdc,
@@ -85,6 +91,7 @@ import {
 	type AlgorithmExposureRow,
 	AlreadyRestingError,
 	type DecisionBatchRow,
+	type FillAccountingPending,
 	type InsertPendingInput,
 	type LedgerCancelReason,
 	type LedgerMode,
@@ -97,6 +104,9 @@ import {
 	type ListRecentOptions,
 	type ListTenantPositionsOptions,
 	type LiveFillMissingFeeProvenanceRow,
+	type MakerExposureSnapshot,
+	type MarketExposureOrderContribution,
+	type MarketExposureRecoveryOptions,
 	type MarketExposureRow,
 	type MarkPositionClosedByAssetInput,
 	type MarkPositionLifecycleByAssetInput,
@@ -488,6 +498,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				scoped(async (tx) =>
 					marketExposureImpl(tx, ctx.billing_account_id, market_id),
 				),
+			marketExposureSnapshot: (market_id, options) =>
+				scoped(async (tx) =>
+					marketExposureImpl(tx, ctx.billing_account_id, market_id, options),
+				).catch(() => ({
+					billingAccountId: ctx.billing_account_id,
+					mode: options.mode,
+					conditionId: market_id.replace(/^prediction-market:polymarket:/, ""),
+					status: "unavailable" as const,
+					reason: "read_failure" as const,
+				})),
 			algorithmExposureSince: (args) =>
 				scoped(async (tx) =>
 					algorithmExposureSinceImpl(tx, ctx.billing_account_id, args),
@@ -1047,61 +1067,166 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		}
 	}
 
-	/** task.1791071054 — bounded per-(tenant, market) grouped read. */
+	/** A single SQL snapshot supplies aggregates, exact contributions and durable recovery. */
 	async function marketExposureImpl(
 		db: AnyDb,
 		billingAccountId: string,
 		marketId: string,
-	): Promise<MarketExposureRow[]> {
-		const executedUsdc = sql<string>`COALESCE(SUM(CASE
-      WHEN NOT (${notPositionTerminal}) THEN 0
-      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
-      ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
-    END), 0)`;
-		const executedShares = sql<string>`COALESCE(SUM(CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares}, 0) ELSE 0 END), 0)`;
-		const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${unresolvedOrder})`;
-		const tokenId = sql<
-			string | null
-		>`${polyCopyTradeFills.attributes}->>'token_id'`;
-		const rows: Array<{
-			targetId: string;
-			algorithmId: string | null;
-			tokenId: string | null;
-			executedShares: string;
-			executedUsdc: string;
-			openOrders: string;
-		}> = await db
-			.select({
-				targetId: polyCopyTradeFills.targetId,
-				algorithmId: polyCopyTradeFills.algorithmId,
-				tokenId,
-				executedShares,
-				executedUsdc,
-				openOrders,
-			})
-			.from(polyCopyTradeFills)
-			.where(
-				and(
-					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-					eq(polyCopyTradeFills.marketId, marketId),
-					sql`(${notPositionTerminal} OR ${unresolvedOrder})`,
-				),
+	): Promise<MarketExposureRow[]>;
+	async function marketExposureImpl(
+		db: AnyDb,
+		billingAccountId: string,
+		marketId: string,
+		options: MarketExposureRecoveryOptions,
+	): Promise<MakerExposureSnapshot>;
+	async function marketExposureImpl(
+		db: AnyDb,
+		billingAccountId: string,
+		marketId: string,
+		options?: MarketExposureRecoveryOptions,
+	): Promise<MarketExposureRow[] | MakerExposureSnapshot> {
+		const identity = {
+			billingAccountId,
+			mode: options?.mode ?? ("live" as LedgerMode),
+			conditionId: marketId.replace(/^prediction-market:polymarket:/, ""),
+		};
+		const unavailable = (
+			reason: Extract<
+				MakerExposureSnapshot,
+				{ status: "unavailable" }
+			>["reason"],
+		): MakerExposureSnapshot => ({
+			...identity,
+			status: "unavailable",
+			reason,
+		});
+		const requested = [...new Set(options?.orderIds ?? [])];
+		if (requested.length > 256) return unavailable("overflow");
+		if (
+			options &&
+			(!billingAccountId ||
+				!identity.conditionId ||
+				requested.some((id) => !id))
+		)
+			return unavailable("missing_identity");
+		try {
+			const result = await db.execute(sql`
+    WITH exposure AS MATERIALIZED (
+     SELECT ${polyCopyTradeFills.clientOrderId} AS client_id,
+      ${polyCopyTradeFills.orderId} AS order_id,
+      ${polyCopyTradeFills.targetId} AS target_id,
+      ${polyCopyTradeFills.algorithmId} AS algorithm_id,
+      ${polyCopyTradeFills.attributes}->>'token_id' AS token_id,
+      CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares},0) ELSE 0 END AS shares,
+      CASE WHEN NOT (${notPositionTerminal}) THEN 0
+       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+       ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares},0) END AS cost,
+      (${unresolvedOrder}) AS unresolved,
+      (${pendingFillAccounting}) AS has_pending,
+      ${polyCopyTradeFills.attributes}->'fill_accounting_pending' AS pending
+     FROM ${polyCopyTradeFills}
+     WHERE ${polyCopyTradeFills.billingAccountId} = ${billingAccountId}
+      AND ${polyCopyTradeFills.marketId} = ${marketId}
+      ${options ? sql`AND ${polyCopyTradeFills.mode} = ${options.mode}` : sql``}
+    ), grouped AS (
+     SELECT target_id, algorithm_id, token_id, SUM(shares) AS executed_shares,
+      SUM(cost) AS executed_usdc, COUNT(*) FILTER (WHERE unresolved) AS open_orders
+     FROM exposure GROUP BY target_id, algorithm_id, token_id
+     HAVING SUM(shares)>0 OR COUNT(*) FILTER (WHERE unresolved)>0
+    ), projected AS MATERIALIZED (
+     SELECT * FROM exposure WHERE has_pending OR unresolved
+      ${
+				requested.length
+					? sql`OR client_id IN (${sql.join(
+							requested.map((id) => sql`${id}`),
+							sql`,`,
+						)})`
+					: sql``
+			}
+     ORDER BY client_id LIMIT 257
+    )
+    SELECT
+     (SELECT COALESCE(jsonb_agg(to_jsonb(g)), '[]'::jsonb) FROM (SELECT * FROM grouped ${options ? sql`LIMIT 257` : sql``}) g) AS rows,
+     (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'shares',shares,'costUsdc',cost)), '[]'::jsonb) FROM projected) AS contributions,
+     (SELECT COALESCE(jsonb_agg(pending) FILTER (WHERE has_pending), '[]'::jsonb) FROM projected) AS pending
+   `);
+			const raw = result[0] as unknown as {
+				rows: MarketExposureRow[];
+				contributions: MarketExposureOrderContribution[];
+				pending: unknown[];
+			};
+			if (
+				!raw ||
+				!Array.isArray(raw.rows) ||
+				!Array.isArray(raw.contributions) ||
+				!Array.isArray(raw.pending)
 			)
-			.groupBy(
-				polyCopyTradeFills.targetId,
-				polyCopyTradeFills.algorithmId,
-				tokenId,
+				throw new Error("exposure_snapshot_shape");
+			if (
+				options &&
+				(raw.rows.length > 256 || raw.contributions.length > 256)
+			) {
+				if (options) return unavailable("overflow");
+				throw new Error("exposure_snapshot_overflow");
+			}
+			const rows = raw.rows.map((row) => ({
+				...row,
+				executed_shares: Number(row.executed_shares),
+				executed_usdc: Number(row.executed_usdc),
+				open_orders: Number(row.open_orders),
+			}));
+			if (!options) return rows;
+			const contributions = raw.contributions.map((row) => ({
+				...row,
+				shares: Number(row.shares),
+				costUsdc: Number(row.costUsdc),
+			}));
+			if (
+				rows.some((row) =>
+					[row.executed_shares, row.executed_usdc, row.open_orders].some(
+						(n) => !Number.isFinite(n) || n < 0,
+					),
+				) ||
+				contributions.some((row) =>
+					[row.shares, row.costUsdc].some((n) => !Number.isFinite(n) || n < 0),
+				)
 			)
-			.having(sql`${executedShares} > 0 OR ${openOrders} > 0`);
-		return rows.map((row) => ({
-			target_id: row.targetId,
-			algorithm_id: row.algorithmId,
-			token_id: row.tokenId,
-			executed_shares: Number(row.executedShares),
-			executed_usdc: Number(row.executedUsdc),
-			open_orders: Number(row.openOrders),
-		}));
+				return unavailable("inconsistent_data");
+			const includedIds = new Set(
+				contributions.map((row) => row.clientOrderId),
+			);
+			if (requested.some((id) => !includedIds.has(id)))
+				return unavailable("missing_identity");
+			const pending: FillAccountingPending[] = [];
+			for (const value of raw.pending) {
+				const marker = parseFillAccountingPending(value);
+				if (!marker) return unavailable("inconsistent_data");
+				const contribution = contributions.find(
+					(row) => row.clientOrderId === marker.clientOrderId,
+				);
+				if (
+					marker.billingAccountId !== billingAccountId ||
+					marker.mode !== options.mode ||
+					marker.conditionId !== identity.conditionId ||
+					!contribution ||
+					contribution.orderId !== marker.orderId ||
+					contribution.tokenId !== marker.tokenId
+				)
+					return unavailable("inconsistent_data");
+				pending.push(marker);
+			}
+			return {
+				...identity,
+				status: "available",
+				rows,
+				orderContributions: contributions,
+				pending,
+				complete: true,
+			};
+		} catch (error) {
+			if (options) return unavailable("read_failure");
+			throw error;
+		}
 	}
 
 	/** task.1791071078 — one algorithm's executed fills since a time, by (market, token). */
@@ -1730,6 +1855,35 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		);
 	}
 
+	function pendingForRow(
+		current: {
+			billingAccountId: string;
+			mode: string;
+			marketId: string;
+			orderId: string | null;
+			attributes: unknown;
+		},
+		incoming?: FillAccountingPending,
+	): FillAccountingPending | null {
+		const attributes = current.attributes as Record<string, unknown> | null;
+		const raw = attributes?.fill_accounting_pending;
+		const prior = raw == null ? null : parseFillAccountingPending(raw);
+		if (raw != null && !prior)
+			throw new Error("fill_accounting_pending_invalid");
+		const marker = incoming ? mergeFillAccountingPending(raw, incoming) : prior;
+		if (
+			marker &&
+			(marker.billingAccountId !== current.billingAccountId ||
+				marker.mode !== current.mode ||
+				marker.conditionId !==
+					current.marketId.replace(/^prediction-market:polymarket:/, "") ||
+				marker.orderId !== current.orderId ||
+				marker.tokenId !== attributes?.token_id)
+		)
+			throw new Error("fill_accounting_pending_identity_mismatch");
+		return marker;
+	}
+
 	/** Filled and positive-fill canceled writes must save or match the cumulative fill. */
 	function terminalFillAccountingAccepted(
 		current: { shares: string | null; attributes: unknown },
@@ -1911,10 +2065,20 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			incomingQuantity === currentQuantity &&
 			(needsProvenanceAttr || needsMakerZeroFee || needsNonMakerFeeClear);
 
-		if (!isHigherAccepted && !isSourceUpgrade && !isProvenanceEnrichment)
+		const isCostCorrection =
+			incomingVerified &&
+			incomingQuantity === currentQuantity &&
+			incomingCost > Number(attributes.filled_size_usdc ?? 0);
+		if (
+			!isHigherAccepted &&
+			!isSourceUpgrade &&
+			!isProvenanceEnrichment &&
+			!isCostCorrection
+		)
 			return null;
 
-		const updateFillColumns = isHigherAccepted || isSourceUpgrade;
+		const updateFillColumns =
+			isHigherAccepted || isSourceUpgrade || isCostCorrection;
 		const feeColumns: { feesUsdc?: string | null } = {};
 		if (
 			typeof observation.fees_usdc === "number" &&
@@ -2113,7 +2277,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				)
 					throw new Error("ledger_final_accounting_unconfirmed");
 			}
-			const nextStatus = monotonicLedgerStatus(current.status, status);
+			const nextStatus =
+				current.status === "canceled" &&
+				(current.attributes as Record<string, unknown> | null)
+					?.fill_accounting_pending != null
+					? "canceled"
+					: monotonicLedgerStatus(current.status, status);
 			const positionLifecycle = lifecycleFromOrderUpdate(
 				nextStatus,
 				params.receipt.filled_size_usdc,
@@ -2451,6 +2620,41 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 		},
 
+		readMakerMarketExposureSnapshot(args: {
+			billing_account_id: string;
+			created_by_user_id: string;
+			market_id: string;
+			mode: LedgerMode;
+			orderIds?: readonly string[];
+		}): Promise<MakerExposureSnapshot> {
+			if (!args.billing_account_id || !args.created_by_user_id)
+				return Promise.resolve({
+					billingAccountId: args.billing_account_id,
+					mode: args.mode,
+					conditionId: args.market_id.replace(
+						/^prediction-market:polymarket:/,
+						"",
+					),
+					status: "unavailable",
+					reason: "missing_identity",
+				});
+			return runMakerReadTx((tx) =>
+				marketExposureImpl(tx, args.billing_account_id, args.market_id, {
+					mode: args.mode,
+					...(args.orderIds ? { orderIds: args.orderIds } : {}),
+				}),
+			).catch(() => ({
+				billingAccountId: args.billing_account_id,
+				mode: args.mode,
+				conditionId: args.market_id.replace(
+					/^prediction-market:polymarket:/,
+					"",
+				),
+				status: "unavailable" as const,
+				reason: "read_failure" as const,
+			}));
+		},
+
 		readMakerAlgorithmExposureSince(args: {
 			billing_account_id: string;
 			created_by_user_id: string;
@@ -2489,7 +2693,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
 							eq(polyCopyTradeFills.mode, opts.mode),
 							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-							recoverableRow,
+							sql`(${pendingFillAccounting} OR ${recoverableRow})`,
 							unresolvedOrder,
 							...(opts.after
 								? [
@@ -2528,13 +2732,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					.where(
 						and(
 							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-							inArray(polyCopyTradeFills.status, [
-								"pending",
-								"open",
-								"partial",
-							]),
-							pendingCutoffSql,
-							unresolvedOrder,
+							sql`(${pendingFillAccounting} OR (${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${pendingCutoffSql} AND ${unresolvedOrder}))`,
 						),
 					)
 					.limit(100),
@@ -2592,6 +2790,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					const [current] = await tx
 						.select({
 							orderId: polyCopyTradeFills.orderId,
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+							marketId: polyCopyTradeFills.marketId,
 							mode: polyCopyTradeFills.mode,
 							price: polyCopyTradeFills.price,
 							shares: polyCopyTradeFills.shares,
@@ -2609,15 +2809,50 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						input.order_id !== current.orderId
 					)
 						throw new Error("ledger_receipt_order_identity_mismatch");
-					const nextStatus = monotonicLedgerStatus(
-						current.status,
-						input.status,
-					);
+					const marker = pendingForRow(current, input.fill_accounting_pending);
+					if (marker && marker.clientOrderId !== input.client_order_id)
+						throw new Error("fill_accounting_pending_identity_mismatch");
+					let nextStatus = monotonicLedgerStatus(current.status, input.status);
 					const positionLifecycle = lifecycleFromOrderUpdate(
 						nextStatus,
 						input.filled_size_usdc,
 					);
 					const fill = acceptedFillAccounting(current, input);
+					let resolved = false;
+					if (marker && input.fill_accounting_resolution) {
+						const resolution = input.fill_accounting_resolution;
+						const shares = Number(fill?.columns.shares ?? current.shares ?? 0);
+						const tolerance = Math.max(
+							FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+							(marker.matchedShares ?? 0) * 1e-9,
+							resolution.matchedShares * 1e-9,
+						);
+						resolved =
+							resolution.complete === true &&
+							input.status !== "partial" &&
+							marker.matchedShares !== null &&
+							Number.isFinite(resolution.matchedShares) &&
+							resolution.matchedShares > 0 &&
+							Math.abs(resolution.matchedShares - marker.matchedShares) <=
+								tolerance &&
+							Math.abs(shares - resolution.matchedShares) <= tolerance &&
+							(input.realized_fill_source === "clob_associated_trades" ||
+								input.realized_fill_source === "paper_order_receipt") &&
+							terminalFillAccountingAccepted(current, input, fill, "filled");
+					}
+					if (
+						marker &&
+						current.status === "canceled" &&
+						(!resolved || input.status === "partial")
+					)
+						nextStatus = "canceled";
+					if (
+						marker &&
+						!resolved &&
+						input.final_order_observation !== undefined
+					)
+						throw new Error("ledger_final_accounting_unconfirmed");
+
 					if (
 						!terminalFillAccountingAccepted(current, input, fill, input.status)
 					)
@@ -2651,7 +2886,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							throw new Error("ledger_final_accounting_unconfirmed");
 					}
 
-					const attributesPatch = { ...patch, ...(fill?.attributes ?? {}) };
+					const attributesPatch = {
+						...patch,
+						...(fill?.attributes ?? {}),
+						...(marker
+							? { fill_accounting_pending: resolved ? null : marker }
+							: {}),
+					};
 					await tx
 						.update(polyCopyTradeFills)
 						.set({
@@ -2703,6 +2944,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
 		async markCanceled(params: {
 			client_order_id: string;
+			fill_accounting_pending?: FillAccountingPending;
 			reason: LedgerCancelReason;
 			confirmed_cancel?: { order_id: string; observed_at: string };
 			maker_cancel_ack?: {
@@ -2712,6 +2954,57 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				observedAt: string;
 			};
 		}): Promise<void> {
+			if (params.fill_accounting_pending) {
+				await onHotPool(async (db, marks) =>
+					db.transaction(async (tx: AnyDb) => {
+						marks.held();
+						await tx.execute(
+							sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${params.client_order_id} FOR UPDATE`,
+						);
+						const [current] = await tx
+							.select({
+								billingAccountId: polyCopyTradeFills.billingAccountId,
+								mode: polyCopyTradeFills.mode,
+								marketId: polyCopyTradeFills.marketId,
+								orderId: polyCopyTradeFills.orderId,
+								attributes: polyCopyTradeFills.attributes,
+								status: polyCopyTradeFills.status,
+							})
+							.from(polyCopyTradeFills)
+							.where(
+								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+							)
+							.limit(1);
+						if (!current) throw new Error("ledger_receipt_not_found");
+						const marker = pendingForRow(
+							current,
+							params.fill_accounting_pending,
+						);
+						if (
+							!marker ||
+							marker.clientOrderId !== params.client_order_id ||
+							(params.confirmed_cancel &&
+								marker.orderId !== params.confirmed_cancel.order_id)
+						)
+							throw new Error("fill_accounting_pending_identity_mismatch");
+						const patch = {
+							reason: params.reason,
+							fill_accounting_pending: marker,
+						};
+						await tx
+							.update(polyCopyTradeFills)
+							.set({
+								status: current.status === "filled" ? "filled" : "canceled",
+								updatedAt: new Date(),
+								attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
+							})
+							.where(
+								eq(polyCopyTradeFills.clientOrderId, params.client_order_id),
+							);
+					}),
+				);
+				return;
+			}
 			const confirmed = params.confirmed_cancel;
 			if (!confirmed) {
 				await onHotPool(async (db, marks) => {
@@ -2760,7 +3053,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
         ELSE NULL
       END`;
 			const coherentPaperExpr = validObservedAt
-				? sql`(${polyCopyTradeFills.mode} = 'paper'
+				? sql`(NOT (${pendingFillAccounting}) AND ${polyCopyTradeFills.mode} = 'paper'
           AND ${polyCopyTradeFills.status} <> 'filled'
           AND ${polyCopyTradeFills.orderId} = ${confirmed.order_id}
           AND (${numericFilledExpr}) IS NOT NULL

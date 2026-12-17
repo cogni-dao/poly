@@ -116,8 +116,10 @@ import { extractVenueFillRole } from "./order-ledger";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
+	type FillAccountingPending,
 	type LedgerCancelReason,
 	type LedgerMode,
+	type MakerExposureSnapshot,
 	type MarketExposureRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
@@ -172,6 +174,11 @@ export interface QuoteSessionFill {
 	readonly observedAtMs: number;
 	/** When the session's own ledger write of this fill committed; null until it does. */
 	readonly recordedAtMs: number | null;
+	readonly provisional?: boolean;
+	readonly verifiedShares?: number;
+	readonly verifiedCostUsdc?: number;
+	readonly recovery?: FillAccountingPending;
+	readonly orderId?: string;
 }
 
 export interface QuoteDecisionInput {
@@ -383,6 +390,105 @@ export function withSessionFills(
 		}
 	}
 	return out;
+}
+
+/** Replace exact included contributions, including incrementally indexed fills. */
+export function withSessionFillSnapshot(
+	snapshot: MakerExposureSnapshot,
+	fills: readonly QuoteSessionFill[],
+	targetId: string,
+): MarketExposureRow[] | null {
+	if (snapshot.status !== "available" || !snapshot.complete) return null;
+	const byId = new Map(fills.map((fill) => [fill.clientOrderId, fill]));
+	for (const marker of snapshot.pending) {
+		const included = snapshot.orderContributions.find(
+			(row) => row.clientOrderId === marker.clientOrderId,
+		);
+		if (!included || included.targetId !== targetId) continue;
+		if (!pendingAccountingFill(marker)) return null;
+		const local = byId.get(marker.clientOrderId);
+		if (!local || (marker.matchedShares ?? 0) > local.shares) {
+			const fill = pendingAccountingFill(marker);
+			if (!fill) return null;
+			byId.set(marker.clientOrderId, fill);
+		}
+	}
+	const rows = snapshot.rows.map((row) => ({ ...row }));
+	for (const fill of byId.values()) {
+		if (!(fill.shares > 0) || !Number.isFinite(fill.costUsdc)) return null;
+		const included = snapshot.orderContributions.find(
+			(row) => row.clientOrderId === fill.clientOrderId,
+		);
+		if (
+			!included ||
+			included.targetId !== targetId ||
+			included.tokenId !== fill.tokenId ||
+			(fill.orderId !== undefined && included.orderId !== fill.orderId)
+		)
+			return null;
+		let row = rows.find(
+			(row) => row.target_id === targetId && row.token_id === fill.tokenId,
+		);
+		if (!row) {
+			row = {
+				target_id: targetId,
+				algorithm_id: included.algorithmId,
+				token_id: fill.tokenId,
+				executed_shares: 0,
+				executed_usdc: 0,
+				open_orders: 0,
+			};
+			rows.push(row);
+		}
+		// A snapshot can contain a newer authoritative cumulative fill than memory.
+		const shares = Math.max(fill.shares, included.shares);
+		const ledgerComplete =
+			fill.provisional &&
+			included.shares >= fill.shares &&
+			!snapshot.pending.some(
+				(marker) => marker.clientOrderId === fill.clientOrderId,
+			);
+		const cost =
+			included.shares > fill.shares || ledgerComplete
+				? included.costUsdc
+				: fill.provisional &&
+						fill.recovery?.limitPrice != null &&
+						included.shares > (fill.verifiedShares ?? 0)
+					? included.costUsdc +
+						(shares - included.shares) * fill.recovery.limitPrice
+					: fill.costUsdc;
+		row.executed_shares += shares - included.shares;
+		row.executed_usdc += cost - included.costUsdc;
+		if (row.executed_shares < -1e-6 || row.executed_usdc < -1e-6) return null;
+	}
+	return rows;
+}
+
+export function pendingAccountingFill(
+	marker: FillAccountingPending,
+): QuoteSessionFill | null {
+	if (marker.quantityConflict) return null;
+	if (
+		!(marker.matchedShares !== null && marker.matchedShares > 0) ||
+		!(
+			marker.limitPrice !== null &&
+			marker.limitPrice > 0 &&
+			marker.limitPrice <= 1
+		) ||
+		marker.latestMatchedIncreaseAtMs === null
+	)
+		return null;
+	return {
+		clientOrderId: marker.clientOrderId,
+		orderId: marker.orderId,
+		tokenId: marker.tokenId,
+		shares: marker.matchedShares,
+		costUsdc: marker.matchedShares * marker.limitPrice,
+		observedAtMs: marker.latestMatchedIncreaseAtMs,
+		recordedAtMs: null,
+		provisional: true,
+		recovery: marker,
+	};
 }
 
 /**
@@ -603,6 +709,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	const fills = new Map<string, QuoteSessionFill>();
 	/** Bumped on every new or grown own fill; a change since decide re-plans. */
 	let fillEpoch = 0;
+	let recoveryReadFailed = false;
 	/** EAGER_CANCEL: one cancel per order id at a time, shared by every path. */
 	const inflightCancels = new Map<string, Promise<void>>();
 	/** EAGER_CANCEL: eager cancel-and-record work still running. */
@@ -630,6 +737,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			knownMatchedPendingFill: boolean;
 			enqueuedAtMs: number;
 			attempts: number;
+			marker?: FillAccountingPending;
+			durable?: boolean;
+			nextAttemptAtMs?: number;
+			authoritativeMatchedShares?: number;
 		}
 	>();
 	/** The last frame decision row (written or in flight): one row per plan. */
@@ -781,21 +892,37 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	/** Remember an own fill from a venue receipt; true when it is new or grew. */
 	function noteFill(
-		target: { clientOrderId: string; tokenId: string },
+		target: { clientOrderId: string; tokenId: string; orderId?: string },
 		receipt: OrderReceipt,
 		source: "cancel_read" | "place_ack",
 	): boolean {
 		const shares = receipt.total_shares ?? 0;
 		if (!(shares > 0) || target.tokenId.length === 0) return false;
 		const known = fills.get(target.clientOrderId);
-		if (known && known.shares >= shares) return false;
+		if (
+			known &&
+			!known.provisional &&
+			known.shares === shares &&
+			known.costUsdc === receipt.filled_size_usdc
+		)
+			return false;
+		const marker = known?.recovery;
+		const floor = marker?.matchedShares ?? 0;
+		const remainder = Math.max(0, floor - shares);
 		fillEpoch += 1;
 		fills.set(target.clientOrderId, {
 			clientOrderId: target.clientOrderId,
 			tokenId: target.tokenId,
-			shares,
-			costUsdc: receipt.filled_size_usdc,
-			observedAtMs: deps.now(),
+			shares: Math.max(shares, floor),
+			costUsdc:
+				receipt.filled_size_usdc + remainder * (marker?.limitPrice ?? 0),
+			observedAtMs:
+				known && shares <= known.shares ? known.observedAtMs : deps.now(),
+			orderId: target.orderId ?? receipt.order_id,
+			provisional: remainder > 0,
+			verifiedShares: shares,
+			verifiedCostUsdc: receipt.filled_size_usdc,
+			...(marker ? { recovery: marker } : {}),
 			recordedAtMs: null,
 		});
 		log.info(
@@ -816,7 +943,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	function markFillRecorded(clientOrderId: string): void {
 		const known = fills.get(clientOrderId);
-		if (known) fills.set(clientOrderId, { ...known, recordedAtMs: deps.now() });
+		if (known && !known.provisional)
+			fills.set(clientOrderId, { ...known, recordedAtMs: deps.now() });
 	}
 
 	interface CancelTarget {
@@ -825,6 +953,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		readonly tokenId: string;
 		/** Quote ladder level when cancelling a live session order. */
 		readonly level?: number;
+		readonly shares?: number;
+		readonly limitPrice?: number;
 		/** Venue ack time of an owned quote; absent for ledger-only rows. */
 		readonly placedAtMs?: number;
 		/** Creation timestamp of an adopted ledger row for trade-history queries. */
@@ -1005,6 +1135,105 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
+	function observePending(
+		target: CancelTarget,
+		error: unknown,
+	): FillAccountingPending {
+		const hint = error as {
+			matchedShares?: unknown;
+			limitPrice?: unknown;
+			orderId?: unknown;
+		};
+		const known =
+			pendingSettlements.get(target.clientOrderId)?.marker ??
+			fills.get(target.clientOrderId)?.recovery;
+		const validIdentity =
+			hint.orderId === undefined || hint.orderId === target.orderId;
+		const quantity =
+			validIdentity &&
+			typeof hint.matchedShares === "number" &&
+			Number.isFinite(hint.matchedShares) &&
+			hint.matchedShares > 0
+				? hint.matchedShares
+				: null;
+		const rawPrice = hint.limitPrice ?? target.limitPrice;
+		const price =
+			typeof rawPrice === "number" &&
+			Number.isFinite(rawPrice) &&
+			rawPrice > 0 &&
+			rawPrice <= 1
+				? rawPrice
+				: null;
+		const grew = quantity !== null && quantity > (known?.matchedShares ?? 0);
+		const marker: FillAccountingPending = {
+			billingAccountId: deps.tenant.billing_account_id,
+			mode: deps.executionMode ?? "live",
+			conditionId: deps.conditionId,
+			tokenId: target.tokenId,
+			orderId: target.orderId,
+			clientOrderId: target.clientOrderId,
+			matchedShares:
+				quantity === null
+					? (known?.matchedShares ?? null)
+					: Math.max(quantity, known?.matchedShares ?? 0),
+			limitPrice: price ?? known?.limitPrice ?? null,
+			firstPositiveAtMs:
+				known?.firstPositiveAtMs ?? (quantity !== null ? deps.now() : null),
+			latestMatchedIncreaseAtMs: grew
+				? deps.now()
+				: (known?.latestMatchedIncreaseAtMs ?? null),
+			quantityConflict:
+				known?.quantityConflict === true ||
+				(quantity !== null && quantity < (known?.matchedShares ?? 0)),
+		};
+		const fill = pendingAccountingFill(marker);
+		const previous = fills.get(target.clientOrderId);
+		if (fill)
+			fills.set(target.clientOrderId, {
+				...fill,
+				...(previous?.verifiedShares !== undefined
+					? {
+							verifiedShares: previous.verifiedShares,
+							verifiedCostUsdc: previous.verifiedCostUsdc ?? 0,
+							costUsdc:
+								(previous.verifiedCostUsdc ?? 0) +
+								Math.max(0, fill.shares - previous.verifiedShares) *
+									(marker.limitPrice ?? 0),
+						}
+					: {}),
+			});
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "fill_protected",
+				order_id: target.orderId,
+				matched_shares: marker.matchedShares,
+				first_positive_at_ms: marker.firstPositiveAtMs,
+				latest_matched_increase_at_ms: marker.latestMatchedIncreaseAtMs,
+				pending_count:
+					pendingSettlements.size +
+					(pendingSettlements.has(target.clientOrderId) ? 0 : 1),
+			},
+			"matched exposure protected before ledger accounting",
+		);
+		fillEpoch += 1;
+		return marker;
+	}
+
+	function unsafeRecovery(): boolean {
+		return (
+			recoveryReadFailed ||
+			[...pendingSettlements.values()].some(
+				(entry) =>
+					entry.knownMatchedPendingFill &&
+					(!entry.durable ||
+						!entry.marker ||
+						entry.marker.quantityConflict === true ||
+						!pendingAccountingFill(entry.marker)),
+			)
+		);
+	}
+
 	async function settleCancel(
 		target: CancelTarget,
 		reason: LedgerCancelReason,
@@ -1053,28 +1282,34 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				classifyCancelReadFailure(outcome, error) ===
 				"confirmed_not_resting_pending_fill"
 			) {
-				release();
-				// Release the open-row slot immediately; bug.5060 lets the upcoming
-				// authenticated fill/trade observation promote canceled -> filled/partial.
+				const marker = observePending(target, error);
+				const entry = {
+					target,
+					reason,
+					kind: "fill_accounting_pending" as const,
+					knownMatchedPendingFill: true,
+					enqueuedAtMs: deps.now(),
+					attempts: 0,
+					marker,
+					...(marker.matchedShares !== null
+						? { authoritativeMatchedShares: marker.matchedShares }
+						: {}),
+					durable: false,
+				};
+				pendingSettlements.set(target.clientOrderId, entry);
 				await timed(span, "ledgerMs", () =>
 					ledger.markCanceled({
 						client_order_id: target.clientOrderId,
 						reason,
+						fill_accounting_pending: marker,
 					}),
 				);
-				const levelKey = target.level ?? 0;
+				entry.durable = true;
+				release();
 				placeCooldown.set(
-					`${target.tokenId}:${levelKey}`,
+					`${target.tokenId}:${target.level ?? 0}`,
 					deps.now() + placeRetryMs,
 				);
-				pendingSettlements.set(target.clientOrderId, {
-					target,
-					reason,
-					kind: "fill_accounting_pending",
-					knownMatchedPendingFill: true,
-					enqueuedAtMs: deps.now(),
-					attempts: 0,
-				});
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1239,6 +1474,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...(finalObservation
 					? { final_order_observation: finalObservation }
 					: {}),
+				...(pendingSettlements.get(target.clientOrderId)?.marker
+					?.matchedShares != null &&
+				Math.abs(
+					(receipt.total_shares ?? 0) -
+						(pendingSettlements.get(target.clientOrderId)?.marker
+							?.matchedShares ?? 0),
+				) <= 1e-6
+					? {
+							fill_accounting_resolution: {
+								matchedShares: receipt.total_shares ?? 0,
+								complete: true as const,
+							},
+						}
+					: {}),
 				reason,
 				hot: true,
 			}),
@@ -1247,114 +1496,206 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	}
 
 	async function settlePendingSettlements(): Promise<void> {
-		if (pendingSettlements.size === 0 || stopping) return;
-		for (const [key, entry] of [...pendingSettlements.entries()]) {
+		if (stopping) return;
+		const due = [...pendingSettlements.entries()]
+			.filter(([, entry]) => (entry.nextAttemptAtMs ?? 0) <= deps.now())
+			.slice(0, 3);
+		for (const [key, entry] of due) {
 			if (stopping) return;
-			if (entry.attempts >= 10) {
-				pendingSettlements.delete(key);
-				log.warn(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "pending_settlement_dropped",
-						order_id: entry.target.orderId,
-						client_order_id: entry.target.clientOrderId,
-						kind: entry.kind,
-						attempts: entry.attempts,
-					},
-					"quote session stopped polling pending fill settlement after retry budget; reconciler remains backstop",
-				);
-				continue;
-			}
 			entry.attempts += 1;
+			entry.nextAttemptAtMs =
+				deps.now() + (entry.attempts >= 10 ? Math.max(resyncMs, 60_000) : 0);
 			try {
+				if (entry.marker && !entry.durable) {
+					await ledger.markCanceled({
+						client_order_id: key,
+						reason: entry.reason,
+						fill_accounting_pending: entry.marker,
+					});
+					entry.durable = true;
+					owned = owned.filter(
+						(order) => order.orderId !== entry.target.orderId,
+					);
+				}
 				if (entry.kind === "fill_accounting_pending") {
-					const read = await deps.venue.getOrder(entry.target.orderId);
-					if ("found" in read) {
-						const receipt = read.found;
-						if (receipt.order_id === entry.target.orderId) {
-							if (!RESTING_STATUSES.has(receipt.status)) {
-								await applyTerminalReceipt(entry.target, receipt, entry.reason);
-								pendingSettlements.delete(key);
-								continue;
-							}
+					try {
+						const read = await deps.venue.getOrder(entry.target.orderId);
+						if ("found" in read) {
+							const receipt = read.found;
+							if (receipt.order_id !== entry.target.orderId)
+								throw new Error("order_identity_mismatch");
 							if (
-								receipt.status === "partial" &&
+								!RESTING_STATUSES.has(receipt.status) &&
 								(receipt.total_shares ?? 0) > 0
 							) {
-								// Keep the released row terminal-canceled in DB until `getOrder` reaches
-								// `filled`/`canceled` so the unique open-slot index is never re-occupied;
-								// record fills in-memory immediately via `noteFill`.
-								noteFill(entry.target, receipt, "cancel_read");
-								continue;
+								const floor = entry.marker?.matchedShares;
+								if (
+									floor === undefined ||
+									floor === null ||
+									Math.abs((receipt.total_shares ?? 0) - floor) <= 1e-6
+								) {
+									if (entry.marker && floor === null) {
+										entry.marker = observePending(entry.target, {
+											matchedShares: receipt.total_shares,
+											limitPrice: receipt.fill_price,
+										});
+										await ledger.markCanceled({
+											client_order_id: key,
+											reason: entry.reason,
+											fill_accounting_pending: entry.marker,
+										});
+									}
+									await applyTerminalReceipt(
+										entry.target,
+										receipt,
+										entry.reason,
+									);
+									pendingSettlements.delete(key);
+									continue;
+								}
 							}
+							// A partial receipt is authenticated cost, but does not restore a resting slot.
+							if ((receipt.total_shares ?? 0) > 0)
+								noteFill(entry.target, receipt, "cancel_read");
 						}
-					} else if (
-						deps.executionMode === "live" &&
-						deps.venue.getOrderFillsFromTrades
-					) {
-						entry.kind = "not_found_live";
-					} else {
-						pendingSettlements.delete(key);
-						continue;
+					} catch (error) {
+						if (!isFillAccountingPendingError(error)) throw error;
+						entry.marker = observePending(entry.target, error);
+						const hint = error as { matchedShares?: unknown };
+						if (
+							typeof hint.matchedShares === "number" &&
+							Number.isFinite(hint.matchedShares) &&
+							hint.matchedShares > 0
+						)
+							entry.authoritativeMatchedShares = hint.matchedShares;
+						entry.durable = false;
+						await ledger.markCanceled({
+							client_order_id: key,
+							reason: entry.reason,
+							fill_accounting_pending: entry.marker,
+						});
+						entry.durable = true;
 					}
 				}
 				if (
-					entry.kind === "not_found_live" &&
-					deps.venue.getOrderFillsFromTrades
-				) {
-					const originMs = entry.target.placedAtMs ?? entry.target.createdAtMs;
-					const fills = await deps.venue.getOrderFillsFromTrades(
-						entry.target.orderId,
+					deps.executionMode !== "live" ||
+					!deps.venue.getOrderFillsFromTrades
+				)
+					continue;
+				const originMs = entry.target.placedAtMs ?? entry.target.createdAtMs;
+				const trades = await deps.venue.getOrderFillsFromTrades(
+					entry.target.orderId,
+					{
+						market: deps.conditionId,
+						...(originMs !== undefined
+							? { afterSec: Math.floor(originMs / 1000) - 300 }
+							: {}),
+					},
+				);
+				if (trades.orderId !== entry.target.orderId)
+					throw new Error("order_trades_identity_mismatch");
+				if (!(trades.filledShares > 0)) {
+					log.info(
 						{
-							market: deps.conditionId,
-							...(originMs !== undefined
-								? { afterSec: Math.floor(originMs / 1000) - 300 }
-								: {}),
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "pending_trade_history",
+							order_id: entry.target.orderId,
+							pending_age_ms: deps.now() - entry.enqueuedAtMs,
+							pending_count: pendingSettlements.size,
+							filled_shares: 0,
 						},
+						"trade tape has no indexed fill",
 					);
-					if (fills.orderId !== entry.target.orderId) continue;
-					if (fills.filledShares > 0) {
-						const syntheticReceipt: OrderReceipt = {
-							order_id: entry.target.orderId,
-							client_order_id: entry.target.clientOrderId,
-							status: "filled",
-							filled_size_usdc: fills.filledUsdc,
-							total_shares: fills.filledShares,
-							...(fills.fillPrice !== null
-								? { fill_price: fills.fillPrice }
-								: {}),
-							submitted_at: new Date(
-								originMs ?? entry.enqueuedAtMs,
-							).toISOString(),
-							attributes: {
-								realizedFillSource: "clob_associated_trades",
-								...(fills.executionRole
-									? { venueFillRole: fills.executionRole }
-									: {}),
-							},
-						};
-						noteFill(entry.target, syntheticReceipt, "cancel_read");
-						await ledger.updateStatus({
-							client_order_id: entry.target.clientOrderId,
-							order_id: entry.target.orderId,
-							status: "filled",
-							filled_size_usdc: fills.filledUsdc,
-							...(fills.fillPrice !== null
-								? { fill_price: fills.fillPrice }
-								: {}),
-							total_shares: fills.filledShares,
-							realized_fill_source: "clob_associated_trades",
-							...(fills.executionRole
-								? { venue_fill_role: fills.executionRole }
-								: {}),
-							reason: entry.reason,
-							hot: true,
-						});
-						markFillRecorded(entry.target.clientOrderId);
+					if (!entry.knownMatchedPendingFill && entry.attempts >= 10)
 						pendingSettlements.delete(key);
-					}
-					// ABSENCE_IS_NOT_NONEXECUTION / bug.5135: never write clob_order_trades_zero
-					// from quote-session without order-reconciler's closed/open-orders proof.
+					continue;
+				}
+				if (
+					entry.marker?.matchedShares != null &&
+					trades.filledShares > entry.marker.matchedShares + 1e-6
+				) {
+					entry.marker = {
+						...observePending(entry.target, {
+							matchedShares: trades.filledShares,
+						}),
+						quantityConflict: true,
+					};
+					const protectedFill = fills.get(key);
+					if (protectedFill)
+						fills.set(key, { ...protectedFill, recovery: entry.marker });
+					await ledger.markCanceled({
+						client_order_id: key,
+						reason: entry.reason,
+						fill_accounting_pending: entry.marker,
+					});
+				}
+				const expected = entry.marker?.matchedShares;
+				const complete =
+					!entry.knownMatchedPendingFill ||
+					(expected !== null &&
+						expected !== undefined &&
+						Math.abs(trades.filledShares - expected) <= 1e-6 &&
+						(!entry.marker?.quantityConflict ||
+							entry.authoritativeMatchedShares === expected));
+				const receipt: OrderReceipt = {
+					order_id: entry.target.orderId,
+					client_order_id: key,
+					status: complete ? "filled" : "canceled",
+					filled_size_usdc: trades.filledUsdc,
+					total_shares: trades.filledShares,
+					...(trades.fillPrice !== null
+						? { fill_price: trades.fillPrice }
+						: {}),
+					submitted_at: new Date(originMs ?? entry.enqueuedAtMs).toISOString(),
+					attributes: {
+						realizedFillSource: "clob_associated_trades",
+						...(trades.executionRole
+							? { venueFillRole: trades.executionRole }
+							: {}),
+					},
+				};
+				noteFill(entry.target, receipt, "cancel_read");
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "pending_trade_history",
+						order_id: entry.target.orderId,
+						filled_shares: trades.filledShares,
+						expected_matched_shares: expected,
+						complete,
+						pending_age_ms: deps.now() - entry.enqueuedAtMs,
+						pending_count: pendingSettlements.size,
+					},
+					"authenticated fill recovery progressed",
+				);
+				await ledger.updateStatus({
+					client_order_id: key,
+					order_id: entry.target.orderId,
+					status: complete ? "filled" : "canceled",
+					filled_size_usdc: trades.filledUsdc,
+					total_shares: trades.filledShares,
+					...(trades.fillPrice !== null
+						? { fill_price: trades.fillPrice }
+						: {}),
+					realized_fill_source: "clob_associated_trades",
+					...(trades.executionRole
+						? { venue_fill_role: trades.executionRole }
+						: {}),
+					...(entry.marker ? { fill_accounting_pending: entry.marker } : {}),
+					...(complete && expected !== null && expected !== undefined
+						? {
+								fill_accounting_resolution: {
+									matchedShares: expected,
+									complete: true as const,
+								},
+							}
+						: {}),
+					reason: entry.reason,
+					hot: true,
+				});
+				if (complete) {
+					markFillRecorded(key);
+					pendingSettlements.delete(key);
 				}
 			} catch (error) {
 				log.warn(
@@ -1366,10 +1707,70 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						attempts: entry.attempts,
 						errorCode: errorCode(error),
 					},
-					"quote session deferred fill settlement retry failed; reconciler remains backstop",
+					"fill recovery remains protected; retrying on a bounded timer",
 				);
 			}
 		}
+	}
+
+	async function restorePendingAccounting(): Promise<void> {
+		fallbackTenantLedger ??= deps.ledger.forTenant(deps.tenant);
+		if (!fallbackTenantLedger.marketExposureSnapshot) return;
+		const snapshot = await fallbackTenantLedger.marketExposureSnapshot(
+			deps.marketId,
+			{
+				mode: deps.executionMode,
+			},
+		);
+		if (
+			snapshot.status !== "available" ||
+			snapshot.billingAccountId !== deps.tenant.billing_account_id ||
+			snapshot.mode !== deps.executionMode ||
+			snapshot.conditionId !== deps.conditionId
+		) {
+			recoveryReadFailed = true;
+			throw new Error("fill_recovery_unavailable");
+		}
+		for (const marker of snapshot.pending) {
+			const contribution = snapshot.orderContributions.find(
+				(row) => row.clientOrderId === marker.clientOrderId,
+			);
+			if (!contribution) {
+				recoveryReadFailed = true;
+				throw new Error("fill_recovery_missing_identity");
+			}
+			if (contribution.targetId !== deps.targetId) continue;
+			const existing = pendingSettlements.get(marker.clientOrderId);
+			if (
+				existing &&
+				(existing.marker?.matchedShares ?? 0) >= (marker.matchedShares ?? 0) &&
+				(existing.marker?.quantityConflict || !marker.quantityConflict) &&
+				(existing.marker?.latestMatchedIncreaseAtMs ?? 0) >=
+					(marker.latestMatchedIncreaseAtMs ?? 0)
+			)
+				continue;
+			const fill = pendingAccountingFill(marker);
+			if (fill) fills.set(marker.clientOrderId, fill);
+			fillEpoch += 1;
+			pendingSettlements.set(marker.clientOrderId, {
+				target: {
+					orderId: marker.orderId,
+					clientOrderId: marker.clientOrderId,
+					tokenId: marker.tokenId,
+					...(marker.limitPrice !== null
+						? { limitPrice: marker.limitPrice }
+						: {}),
+				},
+				reason: "quote_replaced",
+				kind: "fill_accounting_pending",
+				knownMatchedPendingFill: true,
+				marker,
+				durable: true,
+				enqueuedAtMs: marker.firstPositiveAtMs ?? deps.now(),
+				attempts: 0,
+			});
+		}
+		recoveryReadFailed = false;
 	}
 
 	/** One cancel per order at a time: a second caller joins the running one. */
@@ -1604,6 +2005,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 */
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
+		await restorePendingAccounting();
 		const rows = await readOpenRows();
 		let cancelled = 0;
 		let unacked = 0;
@@ -1622,6 +2024,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					clientOrderId: row.client_order_id,
 					tokenId: row.token_id ?? "",
 					createdAtMs: row.created_at.getTime(),
+					...(row.limit_price != null ? { limitPrice: row.limit_price } : {}),
 				},
 				"quote_session_stopped",
 				outsideEvaluation("sync"),
@@ -1726,8 +2129,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const refresh = deps.refreshAccount;
 		try {
 			await ledgerOp("account_read", () => refresh());
+			await restorePendingAccounting();
+			recoveryReadFailed = false;
 			return true;
 		} catch (error) {
+			recoveryReadFailed = true;
 			log.warn(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1807,6 +2213,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		timing: EvaluationTiming,
 		dispatchFence?: () => boolean,
+		planStillCurrent?: () => boolean,
 	): Promise<"unsent" | "accepted" | "uncertain"> {
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
@@ -1865,15 +2272,18 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 			throw error;
 		}
-		if (stopping) {
-			// Stopped while the pending row was written: never dispatch, and never
+		if (stopping || (planStillCurrent && !planStillCurrent())) {
+			const retirementReason = stopping
+				? "quote_session_stopped"
+				: "quote_plan_invalidated";
+			// Stopped or invalidated while the pending row was written: never dispatch, and never
 			// leave an unowned open row behind. The row carries proof it was not sent.
 			await ledger.markError({
 				client_order_id: clientOrderId,
-				error: "quote_session_stopped_before_place",
+				error: `${retirementReason}_before_place`,
 				non_execution_proof: {
 					source: "pre_dispatch_retirement",
-					reason: "quote_session_stopped",
+					reason: retirementReason,
 					observed_at: new Date(deps.now()).toISOString(),
 				},
 			});
@@ -2378,7 +2788,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 		}
 		for (const [key, fill] of fills) {
-			if (nowMs - fill.observedAtMs > fillMemoryMs) fills.delete(key);
+			if (
+				!pendingSettlements.has(key) &&
+				nowMs - fill.observedAtMs > fillMemoryMs
+			)
+				fills.delete(key);
 		}
 		throwEagerFailure();
 		evaluationSeq += 1;
@@ -2503,6 +2917,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		const sides = new Set<string>();
 		const placements = decision.orders.filter((order) => {
+			if (unsafeRecovery()) return false;
 			const side = `${order.tokenId}:${order.level}`;
 			if (sides.has(side)) return false;
 			sides.add(side);
@@ -2542,10 +2957,24 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				? deps.initialBatch
 				: undefined;
 		if (initial) firstBatch = "claimed";
-		const dispatchFence = initial ? () => initial.allowsDispatch() : undefined;
+		const planStillCurrent = () =>
+			!stopping &&
+			!unsafeRecovery() &&
+			fillEpoch === fillEpochAtDecide &&
+			cancelEpoch === cancelEpochAtDecide;
+		const dispatchFence = () =>
+			planStillCurrent() && (!initial || initial.allowsDispatch());
 		const placed = await Promise.allSettled(
 			placements.map((order) =>
-				place(order, decision, trigger, nowMs, timing, dispatchFence),
+				place(
+					order,
+					decision,
+					trigger,
+					nowMs,
+					timing,
+					dispatchFence,
+					planStillCurrent,
+				),
 			),
 		);
 		if (initial) {
@@ -2721,6 +3150,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							clientOrderId: row.client_order_id,
 							tokenId: row.token_id ?? "",
 							createdAtMs: row.created_at.getTime(),
+							...(row.limit_price != null
+								? { limitPrice: row.limit_price }
+								: {}),
 						},
 						"quote_session_stopped",
 						outsideEvaluation("stop"),

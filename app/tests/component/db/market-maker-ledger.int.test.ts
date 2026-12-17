@@ -17,6 +17,7 @@ import { getAppDb } from "@/adapters/server/db/client";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import {
 	AlreadyRestingError,
+	type FillAccountingPending,
 	type InsertPendingInput,
 } from "@/features/trading/order-ledger.types";
 import {
@@ -148,7 +149,18 @@ async function harness() {
 		});
 		return id;
 	}
-	return { db, account, market, target, ledger, tenant, quote, seed };
+	return {
+		db,
+		account,
+		userId,
+		conditionId,
+		market,
+		target,
+		ledger,
+		tenant,
+		quote,
+		seed,
+	};
 }
 
 describe("market-maker ledger identity (real PostgreSQL)", () => {
@@ -487,5 +499,375 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			"session-1:decision:2",
 			"session-1:decision:3",
 		]);
+	});
+});
+
+describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
+	async function pendingOrder() {
+		const h = await harness();
+		const quote = h.quote("101", "0");
+		await h.ledger.insertPending(quote);
+		const clientOrderId = quote.intent.client_order_id;
+		const orderId = `ord-${clientOrderId}`;
+		await h.ledger.markOrderId({
+			client_order_id: clientOrderId,
+			receipt: {
+				client_order_id: clientOrderId,
+				order_id: orderId,
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: new Date().toISOString(),
+			},
+		});
+		const marker: FillAccountingPending = {
+			billingAccountId: h.account,
+			mode: "paper",
+			conditionId: h.conditionId,
+			tokenId: "101",
+			clientOrderId,
+			orderId,
+			matchedShares: 5,
+			limitPrice: 0.47,
+			firstPositiveAtMs: 1000,
+			latestMatchedIncreaseAtMs: 1000,
+		};
+		const read = async () =>
+			(
+				await h.db
+					.select()
+					.from(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.clientOrderId, clientOrderId))
+			)[0];
+		const snapshot = () =>
+			h.ledger.readMakerMarketExposureSnapshot?.({
+				billing_account_id: h.account,
+				created_by_user_id: h.userId,
+				market_id: h.market,
+				mode: "paper",
+				orderIds: [clientOrderId],
+			});
+		return { ...h, clientOrderId, orderId, marker, read, snapshot };
+	}
+
+	it("atomically releases the quote slot, preserves the matched floor through partial and zero evidence, and resolves exact complete accounting", async () => {
+		const h = await pendingOrder();
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: h.marker,
+		});
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			shares: null,
+			attributes: { fill_accounting_pending: h.marker },
+		});
+		await h.ledger.insertPending(h.quote("101", "0"));
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "partial",
+			total_shares: 3,
+			fill_price: 0.4,
+			filled_size_usdc: 1.2,
+			realized_fill_source: "paper_order_receipt",
+		});
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			shares: "3.00000000",
+			attributes: { filled_size_usdc: 1.2, fill_accounting_pending: h.marker },
+		});
+		const snapshot = await h.snapshot();
+		expect(snapshot?.status).toBe("available");
+		if (snapshot?.status !== "available")
+			throw new Error("snapshot unavailable");
+		expect(snapshot.rows).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					token_id: "101",
+					executed_shares: 3,
+					executed_usdc: 1.2,
+				}),
+			]),
+		);
+		expect(snapshot.orderContributions).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					clientOrderId: h.clientOrderId,
+					shares: 3,
+					costUsdc: 1.2,
+				}),
+			]),
+		);
+		expect(snapshot.pending).toEqual([h.marker]);
+		expect(
+			await h.tenant.marketExposureSnapshot?.(h.market, {
+				mode: "paper",
+				orderIds: [h.clientOrderId],
+			}),
+		).toEqual(snapshot);
+		await expect(
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "canceled",
+				filled_size_usdc: 0,
+				final_order_observation: {
+					source: "venue_cancel",
+					order_id: h.orderId,
+					status: "canceled",
+					filled_size_usdc: 0,
+					observed_at: new Date().toISOString(),
+					fill_evidence: "paper_order_receipt",
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "canceled",
+			total_shares: 3,
+			fill_price: 0.5,
+			filled_size_usdc: 1.5,
+			realized_fill_source: "paper_order_receipt",
+		});
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			attributes: { filled_size_usdc: 1.5, fill_accounting_pending: h.marker },
+		});
+		await expect(
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "filled",
+				total_shares: 5,
+				fill_price: 0.2,
+				filled_size_usdc: 1,
+				realized_fill_source: "paper_order_receipt",
+				fill_accounting_resolution: { matchedShares: 5, complete: true },
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "partial",
+			total_shares: 5,
+			fill_price: 0.44,
+			filled_size_usdc: 2.2,
+			realized_fill_source: "paper_order_receipt",
+			fill_accounting_resolution: { matchedShares: 5, complete: true },
+		});
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			attributes: { fill_accounting_pending: h.marker },
+		});
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "filled",
+			total_shares: 5,
+			fill_price: 0.44,
+			filled_size_usdc: 2.2,
+			realized_fill_source: "paper_order_receipt",
+			fill_accounting_resolution: { matchedShares: 5, complete: true },
+		});
+		expect(await h.read()).toMatchObject({
+			status: "filled",
+			shares: "5.00000000",
+			attributes: { filled_size_usdc: 2.2, fill_accounting_pending: null },
+		});
+	});
+
+	it("serializes marker writers, rejects identity substitution and retains absolute observation times", async () => {
+		const h = await pendingOrder();
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: h.marker,
+		});
+		await Promise.all([
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "canceled",
+				fill_accounting_pending: {
+					...h.marker,
+					matchedShares: 7,
+					latestMatchedIncreaseAtMs: 2000,
+				},
+			}),
+			h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: {
+					...h.marker,
+					matchedShares: 6,
+					firstPositiveAtMs: 3000,
+					latestMatchedIncreaseAtMs: 3000,
+				},
+			}),
+		]);
+		const current = await h.read();
+		expect(current?.attributes).toMatchObject({
+			fill_accounting_pending: { matchedShares: 7, firstPositiveAtMs: 1000 },
+		});
+		const savedMarker = current?.attributes?.fill_accounting_pending as
+			| FillAccountingPending
+			| undefined;
+		if (!savedMarker) throw new Error("marker missing");
+		const latest = savedMarker.latestMatchedIncreaseAtMs;
+		expect(latest).toBeGreaterThanOrEqual(2000);
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: {
+				...h.marker,
+				limitPrice: 0.5,
+				firstPositiveAtMs: 4000,
+				latestMatchedIncreaseAtMs: 4000,
+			},
+		});
+		expect((await h.read())?.attributes).toMatchObject({
+			fill_accounting_pending: {
+				matchedShares: 7,
+				firstPositiveAtMs: 1000,
+				latestMatchedIncreaseAtMs: latest,
+				limitPrice: 0.5,
+			},
+		});
+		await expect(
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "canceled",
+				fill_accounting_pending: { ...h.marker, tokenId: "202" },
+			}),
+		).rejects.toThrow("fill_accounting_pending_identity_mismatch");
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_session_stopped",
+			confirmed_cancel: {
+				order_id: h.orderId,
+				observed_at: new Date().toISOString(),
+			},
+		});
+		expect((await h.read())?.attributes).toMatchObject({
+			fill_accounting_pending: { matchedShares: 7 },
+		});
+		expect(
+			(await h.read())?.attributes?.final_order_observation,
+		).toBeUndefined();
+	});
+
+	it("recovers pending accounting through a terminal holding lifecycle and gives explicit zero inclusion", async () => {
+		const h = await pendingOrder();
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: h.marker,
+		});
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({
+				status: "filled",
+				shares: "3",
+				price: "0.4",
+				positionLifecycle: "redeemed",
+			})
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const snapshot = await h.snapshot();
+		expect(snapshot?.status).toBe("available");
+		if (snapshot?.status !== "available")
+			throw new Error("snapshot unavailable");
+		expect(snapshot.pending).toEqual([h.marker]);
+		expect(snapshot.orderContributions).toEqual([
+			expect.objectContaining({
+				clientOrderId: h.clientOrderId,
+				shares: 0,
+				costUsdc: 0,
+			}),
+		]);
+		expect(await h.ledger.listOpenOrPending({ olderThanMs: -1000 })).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ client_order_id: h.clientOrderId }),
+			]),
+		);
+		expect(
+			await h.ledger.listMakerRecoveryPage?.({
+				billingAccountId: h.account,
+				mode: "paper",
+			}),
+		).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ client_order_id: h.clientOrderId }),
+			]),
+		);
+	});
+
+	it("retains recovery and reservation when final zero proof races durable pending release", async () => {
+		const h = await pendingOrder();
+		await Promise.all([
+			h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				confirmed_cancel: {
+					order_id: h.orderId,
+					observed_at: new Date().toISOString(),
+				},
+			}),
+			h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: h.marker,
+			}),
+		]);
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			shares: null,
+			attributes: { fill_accounting_pending: h.marker },
+		});
+		expect(
+			await h.tenant.cumulativeIntentForMarketToken(h.market, "101"),
+		).toBeCloseTo(2.35);
+		expect(await h.snapshot()).toMatchObject({
+			status: "available",
+			pending: [h.marker],
+		});
+		expect(
+			await h.ledger.listMakerRecoveryPage?.({
+				billingAccountId: h.account,
+				mode: "paper",
+			}),
+		).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ client_order_id: h.clientOrderId }),
+			]),
+		);
+		await h.ledger.insertPending(h.quote("101", "0"));
+	});
+
+	it("fails closed on missing identities and real projection overflow", async () => {
+		const h = await pendingOrder();
+		expect(
+			await h.tenant.marketExposureSnapshot?.(h.market, {
+				mode: "paper",
+				orderIds: ["missing"],
+			}),
+		).toMatchObject({ status: "unavailable", reason: "missing_identity" });
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: h.marker,
+		});
+		const template = await h.read();
+		if (!template) throw new Error("seed missing");
+		await h.db.insert(polyCopyTradeFills).values(
+			Array.from({ length: 256 }, () => {
+				const id = randomUUID();
+				return {
+					...template,
+					fillId: id,
+					clientOrderId: id,
+					orderId: `ord-${id}`,
+					status: "canceled",
+					attributes: { token_id: "101", size_usdc: 2.35, limit_price: 0.47 },
+				};
+			}),
+		);
+		expect(await h.snapshot()).toMatchObject({
+			status: "unavailable",
+			reason: "overflow",
+		});
 	});
 });

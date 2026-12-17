@@ -72,10 +72,13 @@ export const finalCancellationProven = sql`(
     AND ${finalCancellationCost} > 0))
 )`;
 
-export const unresolvedOrder = sql`NOT COALESCE(${nonExecutionProven}, false) AND (
+/** Accounting ownership survives terminal status and position lifecycle. */
+export const pendingFillAccounting = sql`(${polyCopyTradeFills.attributes}->'fill_accounting_pending' IS NOT NULL AND ${polyCopyTradeFills.attributes}->'fill_accounting_pending' <> 'null'::jsonb)`;
+
+export const unresolvedOrder = sql`(${pendingFillAccounting} OR (NOT COALESCE(${nonExecutionProven}, false) AND (
   ${polyCopyTradeFills.status} IN ('pending','open','partial','error')
   OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
-)`;
+)))`;
 
 export const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
 

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/** Pure validation and monotone merge of durable unresolved accounting. */
+import type { FillAccountingPending } from "./order-ledger.types";
+
+export const FILL_ACCOUNTING_QUANTITY_TOLERANCE = 0.000001;
+
+export function parseFillAccountingPending(
+	value: unknown,
+): FillAccountingPending | null {
+	if (!value || typeof value !== "object") return null;
+	const marker = value as FillAccountingPending;
+	if (
+		marker.quantityConflict !== undefined &&
+		typeof marker.quantityConflict !== "boolean"
+	)
+		return null;
+	if (
+		[
+			marker.billingAccountId,
+			marker.conditionId,
+			marker.tokenId,
+			marker.orderId,
+			marker.clientOrderId,
+		].some((id) => typeof id !== "string" || id.length === 0) ||
+		(marker.mode !== "live" && marker.mode !== "paper")
+	)
+		return null;
+	if (
+		[
+			marker.matchedShares,
+			marker.limitPrice,
+			marker.firstPositiveAtMs,
+			marker.latestMatchedIncreaseAtMs,
+		].some(
+			(n) =>
+				n !== null && (typeof n !== "number" || !Number.isFinite(n) || n <= 0),
+		)
+	)
+		return null;
+	if (marker.limitPrice !== null && marker.limitPrice > 1) return null;
+	if (
+		marker.matchedShares !== null &&
+		(marker.firstPositiveAtMs === null ||
+			marker.latestMatchedIncreaseAtMs === null)
+	)
+		return null;
+	if (
+		marker.firstPositiveAtMs !== null &&
+		marker.latestMatchedIncreaseAtMs !== null &&
+		marker.latestMatchedIncreaseAtMs < marker.firstPositiveAtMs
+	)
+		return null;
+	return marker;
+}
+
+export function mergeFillAccountingPending(
+	previous: unknown,
+	incoming: FillAccountingPending,
+): FillAccountingPending {
+	const next = parseFillAccountingPending(incoming);
+	if (!next) throw new Error("fill_accounting_pending_invalid");
+	const prior = previous == null ? null : parseFillAccountingPending(previous);
+	if (previous != null && !prior)
+		throw new Error("fill_accounting_pending_invalid");
+	if (!prior) return { ...next };
+	for (const key of [
+		"billingAccountId",
+		"mode",
+		"conditionId",
+		"tokenId",
+		"orderId",
+		"clientOrderId",
+	] as const) {
+		if (prior[key] !== next[key])
+			throw new Error("fill_accounting_pending_identity_mismatch");
+	}
+	const increased = (next.matchedShares ?? 0) > (prior.matchedShares ?? 0);
+	return {
+		...next,
+		...(prior.quantityConflict || next.quantityConflict
+			? { quantityConflict: true }
+			: {}),
+		matchedShares:
+			Math.max(prior.matchedShares ?? 0, next.matchedShares ?? 0) || null,
+		limitPrice: Math.max(prior.limitPrice ?? 0, next.limitPrice ?? 0) || null,
+		firstPositiveAtMs: prior.firstPositiveAtMs ?? next.firstPositiveAtMs,
+		latestMatchedIncreaseAtMs: increased
+			? Math.max(
+					prior.latestMatchedIncreaseAtMs ?? 0,
+					next.latestMatchedIncreaseAtMs ?? 0,
+				) || null
+			: (prior.latestMatchedIncreaseAtMs ?? next.latestMatchedIncreaseAtMs),
+	};
+}

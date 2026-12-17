@@ -7,11 +7,17 @@ import type {
 	OrderTradeFills,
 	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
-import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
+import type {
+	FillAccountingPending,
+	LedgerMode,
+	LedgerRow,
+	OrderLedger,
+} from "@/features/trading";
 import {
 	extractVenueFillRole,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
+	parseFillAccountingPending,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 
@@ -74,6 +80,8 @@ export async function recoverMakerOrders(deps: {
 		cancelProven: boolean;
 		pendingFillAccounting: boolean;
 		isNotFound: boolean;
+		expectedMatchedShares: number | null;
+		marker: FillAccountingPending | null;
 	}): Promise<"resolved" | "unconfirmed"> => {
 		if (!deps.readTrades || (!opts.isNotFound && !opts.pendingFillAccounting)) {
 			return "unconfirmed";
@@ -95,11 +103,66 @@ export async function recoverMakerOrders(deps: {
 					: {}),
 			});
 			if (fills.orderId !== opts.orderId) return "unconfirmed";
+			if (
+				!Number.isFinite(fills.filledShares) ||
+				fills.filledShares < 0 ||
+				!Number.isFinite(fills.filledUsdc) ||
+				fills.filledUsdc < 0
+			)
+				return "unconfirmed";
 			if (fills.filledShares > 0) {
+				if (opts.pendingFillAccounting && !opts.marker) return "unconfirmed";
+				if (
+					fills.fillPrice === null ||
+					!Number.isFinite(fills.fillPrice) ||
+					fills.fillPrice <= 0 ||
+					fills.fillPrice > 1 ||
+					fills.filledUsdc <= 0 ||
+					Math.abs(fills.filledUsdc - fills.filledShares * fills.fillPrice) >
+						Math.max(1e-6, fills.filledUsdc * 1e-9)
+				)
+					return "unconfirmed";
+				const priorCost = Number(opts.row.attributes?.filled_size_usdc ?? 0);
+				if (Number.isFinite(priorCost) && fills.filledUsdc < priorCost)
+					return "unconfirmed";
+				const floor = Math.max(
+					opts.marker?.matchedShares ?? 0,
+					opts.expectedMatchedShares ?? 0,
+				);
+				const tolerance = Math.max(1e-6, floor * 1e-9);
+				const complete =
+					(!opts.pendingFillAccounting && !opts.marker) ||
+					(floor > 0 &&
+						(opts.expectedMatchedShares !== null
+							? Math.abs(opts.expectedMatchedShares - floor) <= tolerance
+							: opts.marker?.quantityConflict !== true) &&
+						Math.abs(fills.filledShares - floor) <= tolerance);
+				if (!complete && !opts.marker) return "unconfirmed";
+				const nowMs = Date.now();
+				const marker =
+					opts.marker && fills.filledShares > floor + tolerance
+						? {
+								...opts.marker,
+								quantityConflict: true,
+								matchedShares: fills.filledShares,
+								firstPositiveAtMs: opts.marker.firstPositiveAtMs ?? nowMs,
+								latestMatchedIncreaseAtMs: nowMs,
+							}
+						: opts.marker;
 				await deps.ledger.updateStatus({
 					client_order_id: opts.row.client_order_id,
 					order_id: opts.orderId,
-					status: "filled",
+					status: complete ? "filled" : "canceled",
+					...(complete && opts.marker
+						? {
+								fill_accounting_resolution: {
+									matchedShares: fills.filledShares,
+									complete: true as const,
+								},
+							}
+						: marker
+							? { fill_accounting_pending: marker }
+							: {}),
 					filled_size_usdc: fills.filledUsdc,
 					...(fills.fillPrice !== null ? { fill_price: fills.fillPrice } : {}),
 					total_shares: fills.filledShares,
@@ -111,16 +174,23 @@ export async function recoverMakerOrders(deps: {
 					hot: true,
 				});
 				deps.report({
-					phase: "terminal_trade_history",
+					phase: complete ? "terminal_trade_history" : "partial_trade_history",
 					order_id: opts.orderId,
-					venue_status: "filled",
+					venue_status: complete ? "filled" : "canceled",
+					expected_matched_shares: floor,
+					fill_accounting_pending: !complete,
 					filled_shares: fills.filledShares,
 					filled_usdc: fills.filledUsdc,
 				});
-				return "resolved";
+				return complete ? "resolved" : "unconfirmed";
 			}
 			// A matched order awaiting trade indexing must never settle as zero-fill canceled.
-			if (opts.pendingFillAccounting) return "unconfirmed";
+			if (
+				opts.pendingFillAccounting ||
+				opts.marker ||
+				opts.expectedMatchedShares !== null
+			)
+				return "unconfirmed";
 			const updatedMs =
 				opts.row.updated_at instanceof Date
 					? opts.row.updated_at.getTime()
@@ -174,6 +244,25 @@ export async function recoverMakerOrders(deps: {
 						continue;
 					}
 					try {
+						if (
+							(row.billing_account_id !== undefined &&
+								row.billing_account_id !== deps.billingAccountId) ||
+							(row.mode !== undefined && row.mode !== deps.mode)
+						)
+							throw new Error("maker_recovery_identity_mismatch");
+						const pendingRaw = row.attributes?.fill_accounting_pending;
+						let marker = parseFillAccountingPending(pendingRaw);
+						if (
+							pendingRaw != null &&
+							(!marker ||
+								marker.billingAccountId !== deps.billingAccountId ||
+								marker.mode !== deps.mode ||
+								marker.conditionId !== extractConditionId(row) ||
+								marker.tokenId !== row.attributes?.token_id ||
+								marker.orderId !== row.order_id ||
+								marker.clientOrderId !== row.client_order_id)
+						)
+							throw new Error("fill_accounting_pending_identity_mismatch");
 						const raw = row.attributes?.maker_cancel_ack;
 						const ack =
 							raw && typeof raw === "object"
@@ -203,11 +292,92 @@ export async function recoverMakerOrders(deps: {
 								cancelProven = true;
 							}
 						}
+						let expectedMatchedShares: number | null = null;
+						let pendingIdentityMismatch = false;
 						let pendingFillAccounting = false;
 						const result = await deps.read(row.order_id).catch((err) => {
 							pendingFillAccounting = isFillAccountingPendingError(err);
+							if (pendingFillAccounting) {
+								const hint = err as {
+									orderId?: unknown;
+									matchedShares?: unknown;
+									limitPrice?: unknown;
+								};
+								if (hint.orderId !== row.order_id) {
+									pendingIdentityMismatch = true;
+									return null;
+								}
+								expectedMatchedShares =
+									typeof hint.matchedShares === "number" &&
+									Number.isFinite(hint.matchedShares) &&
+									hint.matchedShares > 0
+										? hint.matchedShares
+										: null;
+								const conditionId = extractConditionId(row);
+								const tokenId = row.attributes?.token_id;
+								const rawLimit = hint.limitPrice ?? row.attributes?.limit_price;
+								const limitPrice =
+									typeof rawLimit === "number" &&
+									Number.isFinite(rawLimit) &&
+									rawLimit > 0 &&
+									rawLimit <= 1
+										? rawLimit
+										: (marker?.limitPrice ?? null);
+								const nowMs = Date.now();
+								const matchedShares =
+									Math.max(
+										marker?.matchedShares ?? 0,
+										expectedMatchedShares ?? 0,
+									) || null;
+								if (
+									conditionId &&
+									typeof tokenId === "string" &&
+									tokenId.length > 0
+								)
+									marker = {
+										billingAccountId: deps.billingAccountId,
+										mode: deps.mode,
+										conditionId,
+										tokenId,
+										orderId: row.order_id as string,
+										clientOrderId: row.client_order_id,
+										...(marker?.quantityConflict ||
+										(expectedMatchedShares !== null &&
+											marker?.matchedShares != null &&
+											expectedMatchedShares +
+												Math.max(1e-6, marker.matchedShares * 1e-9) <
+												marker.matchedShares)
+											? { quantityConflict: true }
+											: {}),
+										matchedShares,
+										limitPrice,
+										firstPositiveAtMs:
+											marker?.firstPositiveAtMs ??
+											(matchedShares ? nowMs : null),
+										latestMatchedIncreaseAtMs:
+											expectedMatchedShares !== null &&
+											expectedMatchedShares >
+												(marker?.matchedShares ?? 0) +
+													Math.max(1e-6, expectedMatchedShares * 1e-9)
+												? nowMs
+												: (marker?.latestMatchedIncreaseAtMs ??
+													(matchedShares ? nowMs : null)),
+									};
+							}
 							return null;
 						});
+						if (pendingIdentityMismatch) {
+							complete = false;
+							continue;
+						}
+						if (pendingFillAccounting && marker)
+							await deps.ledger.updateStatus({
+								client_order_id: row.client_order_id,
+								order_id: row.order_id,
+								status: row.status ?? "open",
+								fill_accounting_pending: marker,
+								hot: true,
+							});
 						if (
 							result &&
 							"found" in result &&
@@ -236,9 +406,16 @@ export async function recoverMakerOrders(deps: {
 								cancelProven,
 								pendingFillAccounting,
 								isNotFound,
+								expectedMatchedShares,
+								marker,
 							});
 							if (resolved === "resolved") continue;
-							if (!cancelProven || (result && "found" in result))
+							if (
+								pendingFillAccounting ||
+								marker ||
+								!cancelProven ||
+								(result && "found" in result)
+							)
 								complete = false;
 							deps.report({
 								phase: cancelProven
@@ -249,6 +426,35 @@ export async function recoverMakerOrders(deps: {
 							continue;
 						}
 						const receipt = result.found;
+						if (
+							marker &&
+							(typeof receipt.total_shares !== "number" ||
+								receipt.total_shares <= 0 ||
+								(marker.matchedShares !== null &&
+									receipt.total_shares +
+										Math.max(1e-6, marker.matchedShares * 1e-9) <
+										marker.matchedShares))
+						) {
+							if (
+								typeof receipt.total_shares === "number" &&
+								marker.matchedShares !== null &&
+								receipt.total_shares +
+									Math.max(1e-6, marker.matchedShares * 1e-9) <
+									marker.matchedShares
+							)
+								await deps.ledger.updateStatus({
+									client_order_id: row.client_order_id,
+									order_id: row.order_id,
+									status: row.status,
+									fill_accounting_pending: {
+										...marker,
+										quantityConflict: true,
+									},
+									hot: true,
+								});
+							complete = false;
+							continue;
+						}
 						deps.report({
 							phase: "terminal_read",
 							order_id: row.order_id,
@@ -278,6 +484,16 @@ export async function recoverMakerOrders(deps: {
 							client_order_id: row.client_order_id,
 							order_id: row.order_id,
 							status: receipt.status,
+							...(marker &&
+							receipt.total_shares !== undefined &&
+							realizedFillSource === "clob_associated_trades"
+								? {
+										fill_accounting_resolution: {
+											matchedShares: receipt.total_shares,
+											complete: true as const,
+										},
+									}
+								: {}),
 							filled_size_usdc: receipt.filled_size_usdc,
 							...(receipt.fill_price === undefined
 								? {}
