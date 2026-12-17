@@ -28,7 +28,10 @@ import {
 const APP_ROOT = process.cwd();
 const ALGORITHMS_DIR = path.resolve(APP_ROOT, "src/features/algorithms");
 const TRADING_DIR = path.resolve(APP_ROOT, "src/features/trading");
-const SHARED_RUNTIME_DIR = path.resolve(APP_ROOT, "../packages/poly-trading-runtime/src");
+const SHARED_RUNTIME_DIR = path.resolve(
+	APP_ROOT,
+	"../packages/poly-trading-runtime/src",
+);
 const CAPABILITY_PLANE_DIR = path.resolve(
 	APP_ROOT,
 	"src/features/capability-plane",
@@ -272,7 +275,12 @@ function findLayerViolations(
 				);
 			}
 		} else if (layer === "bootstrap") {
-			if (/^@\/features\/algorithms\/[^/]+\/planner(?:\/|$)/.test(specifier)) {
+			if (
+				/^@\/features\/algorithms\/[^/]+\/planner(?:\/|$)/.test(specifier) ||
+				specifier.startsWith(
+					"@cogni/poly-trading-runtime/market-maker/planner/",
+				)
+			) {
 				violations.push(`bootstrap planner internal import: ${specifier}`);
 			}
 		}
@@ -426,15 +434,28 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		}
 	});
 
-
- it("keeps extracted maker policy pure and its planner flat", () => {
-  for (const relative of ["contract.ts", "market-maker/definition.ts", "market-maker/control.ts"]) {
-   const file=path.join(SHARED_RUNTIME_DIR,relative);
-   expect(findPureModuleViolations(file,readFileSync(file,"utf8")),file).toEqual([]);
-  }
-  const plannerDir=path.join(SHARED_RUNTIME_DIR,"market-maker/planner");
-  for(const file of walkTsFiles(plannerDir)) expect(findPureModuleViolations(file,readFileSync(file,"utf8"),{relativeOnly:true}),file).toEqual([]);
- });
+	it("keeps extracted maker policy pure and its planner flat", () => {
+		for (const relative of [
+			"contract.ts",
+			"entry-config.ts",
+			"market-maker/definition.ts",
+			"market-maker/control.ts",
+		]) {
+			const file = path.join(SHARED_RUNTIME_DIR, relative);
+			expect(
+				findPureModuleViolations(file, readFileSync(file, "utf8")),
+				file,
+			).toEqual([]);
+		}
+		const plannerDir = path.join(SHARED_RUNTIME_DIR, "market-maker/planner");
+		for (const file of walkTsFiles(plannerDir))
+			expect(
+				findPureModuleViolations(file, readFileSync(file, "utf8"), {
+					relativeOnly: true,
+				}),
+				file,
+			).toEqual([]);
+	});
 
 	it("enforces no cross-family imports and hexagonal boundaries across algorithms, trading, capability-plane, and bootstrap", () => {
 		for (const family of ALGORITHM_FAMILY_IDS) {

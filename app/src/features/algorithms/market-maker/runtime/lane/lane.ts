@@ -1,4 +1,3 @@
-import { marketMakerSlateSize } from "@cogni/poly-trading-runtime";
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
@@ -63,6 +62,7 @@ import { marketMakerSlateSize } from "@cogni/poly-trading-runtime";
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
+import { marketMakerSlateSize } from "@cogni/poly-trading-runtime";
 import type { QuoteSessionState } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {

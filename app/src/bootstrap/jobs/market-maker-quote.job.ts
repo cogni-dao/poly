@@ -30,13 +30,9 @@
 import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
-		type MarketMakerConfig,
-	} from "@/features/algorithms/market-maker";
-import {
 	createMarketMakerRuntime,
 	type MarketMakerAssignment,
 	type MarketMakerFactsFeed,
-	type MarketMakerMarketSelector,
 	type MarketMakerSessionHandle,
 } from "@/features/algorithms/market-maker/runtime";
 import {

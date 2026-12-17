@@ -62,10 +62,10 @@ function isPublicApiRoute(pathname: string): boolean {
 	return (
 		pathname.startsWith("/api/v1/public/") ||
 		pathname === "/api/v1/agent/register" ||
-        // Purpose-separated JWT is verified by this exact route, never session auth.
-        pathname === "/api/v1/deploy/qualification" ||
-        // Exact service-authenticated read route; handler refuses all other credentials.
-        pathname === "/api/v1/poly/runtime/snapshot" ||
+		// Purpose-separated JWT is verified by this exact route, never session auth.
+		pathname === "/api/v1/deploy/qualification" ||
+		// Exact service-authenticated read route; handler refuses all other credentials.
+		pathname === "/api/v1/poly/runtime/snapshot" ||
 		pathname === "/api/v1/identity/bindings/import/start"
 	);
 }

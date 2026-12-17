@@ -2,21 +2,57 @@
 /** Isolated native process launcher, only test-owned endpoints and DB. */
 import { createServer } from "node:http";
 import { CORE_TEST_ENV } from "../../../_fixtures/env/base-env";
-if(process.argv[2]==="app"){
- Object.assign(process.env,{...CORE_TEST_ENV,...process.env});
- const {POST}=await import("../../../../src/app/api/v1/poly/runtime/snapshot/route");
- const server=createServer(async(req,res)=>{
-  const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));
-  const response=await POST(new Request("http://localhost/api/v1/poly/runtime/snapshot",{method:"POST",headers:{authorization:req.headers.authorization ?? ""},body:Buffer.concat(chunks)}));
-  res.writeHead(response.status,Object.fromEntries(response.headers));res.end(await response.text());
- });
- server.listen(0,"127.0.0.1",()=>process.send?.({port:(server.address() as {port:number}).port,pid:process.pid}));
- process.on("message",m=>{if(m==="stop"){server.closeAllConnections();server.close(()=>process.exit(0));}});
-}else{
- if(process.env.DATABASE_URL || process.env.DATABASE_SERVICE_URL)throw new Error("worker_received_database_secret");
- const {startPassiveServer}=await import("../../../../../sidecars/trader/src/passive-server");
- const config=JSON.parse(process.env.PASSIVE_TEST_CONFIG ?? "{}");
- const h=await startPassiveServer(config,{host:"127.0.0.1"});
- process.send?.({port:(h.server.address() as {port:number}).port,pid:process.pid,bootId:h.bootId});
- process.on("message",m=>{if(m==="stop")void h.stop().then(()=>process.exit(0));});
+
+async function main() {
+	if (process.argv[2] === "app") {
+		Object.assign(process.env, { ...CORE_TEST_ENV, ...process.env });
+		const { POST } = await import(
+			"../../../../src/app/api/v1/poly/runtime/snapshot/route"
+		);
+		const server = createServer(async (req, res) => {
+			const chunks: Buffer[] = [];
+			for await (const chunk of req) chunks.push(Buffer.from(chunk));
+			const response = await POST(
+				new Request("http://localhost/api/v1/poly/runtime/snapshot", {
+					method: "POST",
+					headers: { authorization: req.headers.authorization ?? "" },
+					body: Buffer.concat(chunks),
+				}),
+			);
+			res.writeHead(response.status, Object.fromEntries(response.headers));
+			res.end(await response.text());
+		});
+		server.listen(0, "127.0.0.1", () =>
+			process.send?.({
+				port: (server.address() as { port: number }).port,
+				pid: process.pid,
+			}),
+		);
+		process.on("message", (m) => {
+			if (m === "stop") {
+				server.closeAllConnections();
+				server.close(() => process.exit(0));
+			}
+		});
+	} else {
+		if (process.env.DATABASE_URL || process.env.DATABASE_SERVICE_URL)
+			throw new Error("worker_received_database_secret");
+		const { startPassiveServer } = await import(
+			"../../../../../sidecars/trader/src/passive-server"
+		);
+		const config = JSON.parse(process.env.PASSIVE_TEST_CONFIG ?? "{}");
+		const h = await startPassiveServer(config, { host: "127.0.0.1" });
+		process.send?.({
+			port: (h.server.address() as { port: number }).port,
+			pid: process.pid,
+			bootId: h.bootId,
+		});
+		process.on("message", (m) => {
+			if (m === "stop") void h.stop().then(() => process.exit(0));
+		});
+	}
 }
+void main().catch((error) => {
+	console.error(error);
+	process.exit(1);
+});

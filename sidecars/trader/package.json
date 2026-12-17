@@ -1,0 +1,17 @@
+{
+	"name": "@cogni/poly-trader",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"typecheck": "tsc --noEmit"
+	},
+	"dependencies": {
+		"@cogni/poly-node-contracts": "workspace:*",
+		"@cogni/poly-trading-runtime": "workspace:*"
+	},
+	"devDependencies": {
+		"typescript": "^5",
+		"@types/node": "^22"
+	}
+}

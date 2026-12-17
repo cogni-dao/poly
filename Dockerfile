@@ -19,6 +19,7 @@ COPY patches ./patches
 COPY --parents app/package.json ./
 COPY --parents packages/*/package.json ./
 COPY --parents graphs/package.json ./
+COPY --parents sidecars/trader/package.json ./
 
 # Use official node dist to avoid unofficial-builds.nodejs.org flakiness
 ENV npm_config_disturl=https://nodejs.org/dist
