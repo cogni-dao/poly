@@ -1,0 +1,9 @@
+[
+	{
+		"name": "poly_copy_trade_fills_fee_provenance_missing_idx",
+		"owner": "bug.5162",
+		"table": "poly_copy_trade_fills",
+		"definition": "CREATE INDEX poly_copy_trade_fills_fee_provenance_missing_idx ON public.poly_copy_trade_fills USING btree (billing_account_id, observed_at DESC, client_order_id DESC) WHERE ((mode = 'live'::text) AND (order_id IS NOT NULL) AND (shares > (0)::numeric) AND (COALESCE(fees_usdc, (0)::numeric) <= (0)::numeric) AND (COALESCE((attributes ->> 'post_only'::text), ''::text) <> 'true'::text) AND (COALESCE((attributes ->> 'fee_provenance_exhausted'::text), ''::text) <> 'true'::text) AND ((COALESCE((attributes ->> 'fee_provenance_source'::text), ''::text) <> 'clob_associated_trades'::text) OR (COALESCE((attributes ->> 'venue_fill_role'::text), ''::text) <> ALL (ARRAY['maker'::text, 'taker'::text, 'mixed'::text]))))",
+		"ddlHash": "4cc4456f54f67d3cc38315955c4fa6f2a9bdbc2ff9760c5f4f4069a916a89717"
+	}
+]

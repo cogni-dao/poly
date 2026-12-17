@@ -506,6 +506,8 @@ let _researchPrewarmStop: (() => void) | null = null;
 let _fillRollupBackfillStop: (() => void) | null = null;
 // One-shot pnl_condition_digest backfill walker (task.1791071044). DB only.
 let _pnlDigestBackfillStop: (() => void) | null = null;
+// Self-healing live fill fee provenance reconciler (bug.5162).
+let _feeProvenanceReconcilerStop: (() => void) | null = null;
 // Database storage telemetry sampler (task.1791071027). Catalog reads only.
 let _dbStorageTelemetryStop: (() => void) | null = null;
 
@@ -660,6 +662,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_pnlDigestBackfillStop = null;
+	}
+	if (_feeProvenanceReconcilerStop) {
+		try {
+			_feeProvenanceReconcilerStop();
+		} catch {
+			// Best-effort.
+		}
+		_feeProvenanceReconcilerStop = null;
 	}
 	if (_dbStorageTelemetryStop) {
 		try {
@@ -2840,6 +2850,72 @@ function createContainer(): Container {
 						err: err instanceof Error ? err.message : String(err),
 					},
 					"pnl_condition_digest backfill boot failed — resumable on next leader boot",
+				);
+			}
+		})();
+
+		// bug.5162 — leader-only self-healing live fill fee provenance reconciler.
+		void (async () => {
+			try {
+				const { startFillFeeProvenanceReconciler } = await import(
+					"@/bootstrap/jobs/fill-fee-provenance-reconciler.job"
+				);
+				const provenanceStop = startFillFeeProvenanceReconciler({
+					ledger: orderLedger,
+					getOrdersTradesForTenant: async (
+						billingAccountId,
+						orderIds,
+						query,
+					) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						if (!executor.getOrdersFillsFromTrades) {
+							throw new Error("order_trades_unavailable");
+						}
+						return executor.getOrdersFillsFromTrades(orderIds, query);
+					},
+					getOrderFillsFromTradesForTenant: async (
+						billingAccountId,
+						orderId,
+						query,
+					) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						if (!executor.getOrderFillsFromTrades) {
+							throw new Error("order_trades_unavailable");
+						}
+						return executor.getOrderFillsFromTrades(orderId, query);
+					},
+					getOrderForTenant: async (billingAccountId, orderId) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						return executor.getOrder(orderId);
+					},
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					shouldContinue: () => epoch === _jobsEpoch,
+				});
+				if (epoch !== _jobsEpoch) {
+					provenanceStop();
+					return;
+				}
+				_feeProvenanceReconcilerStop = provenanceStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_FEE_PROVENANCE_RECONCILE_ERROR,
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"fee provenance reconciler boot failed",
 				);
 			}
 		})();

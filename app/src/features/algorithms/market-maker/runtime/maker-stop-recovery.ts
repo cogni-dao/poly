@@ -9,6 +9,7 @@ import type {
 } from "@cogni/poly-market-provider";
 import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
 import {
+	extractVenueFillRole,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
 	tradeHistoryZeroObservation,
@@ -103,6 +104,9 @@ export async function recoverMakerOrders(deps: {
 					...(fills.fillPrice !== null ? { fill_price: fills.fillPrice } : {}),
 					total_shares: fills.filledShares,
 					realized_fill_source: "clob_associated_trades",
+					...(fills.executionRole
+						? { venue_fill_role: fills.executionRole }
+						: {}),
 					reason: "quote_session_stopped",
 					hot: true,
 				});
@@ -258,6 +262,10 @@ export async function recoverMakerOrders(deps: {
 								: row.mode === "paper" && fillSource === undefined
 									? ("paper_order_receipt" as const)
 									: undefined;
+						const venueFillRole =
+							realizedFillSource === "clob_associated_trades"
+								? extractVenueFillRole(receipt.attributes)
+								: undefined;
 						const finalObservation =
 							receipt.status === "canceled"
 								? finalCancellationObservation(
@@ -283,6 +291,7 @@ export async function recoverMakerOrders(deps: {
 							...(realizedFillSource
 								? { realized_fill_source: realizedFillSource }
 								: {}),
+							...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
 							...(finalObservation
 								? { final_order_observation: finalObservation }
 								: {}),

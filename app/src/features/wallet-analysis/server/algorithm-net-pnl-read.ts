@@ -125,8 +125,25 @@ export function algorithmNetPnlSelect(args: {
 					regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
 				NULLIF(${f.attributes}->>'token_id', '') AS token_id,
 				${f.attributes}->>'side' AS side,
-				-- An absent stamp is NOT maker evidence: NULL must never fall through to a fee of 0.
-				COALESCE(${f.mode} = 'live' AND ${f.attributes}->>'post_only' = 'true', false) AS live_maker,
+				-- Live maker provenance comes either from placement-time post_only = true
+				-- OR verified CLOB trade receipts (venue_fill_role = 'maker' under
+				-- clob_associated_trades). An absent stamp or contradictory
+				-- post_only = true paired with taker/mixed venue execution fails closed.
+				COALESCE(
+					${f.mode} = 'live'
+					AND (
+						${f.attributes}->>'post_only' = 'true'
+						OR (
+							${f.attributes}->>'fee_provenance_source' = 'clob_associated_trades'
+							AND ${f.attributes}->>'venue_fill_role' = 'maker'
+						)
+					)
+					AND NOT (
+						${f.attributes}->>'fee_provenance_source' = 'clob_associated_trades'
+						AND ${f.attributes}->>'venue_fill_role' IN ('taker', 'mixed')
+					),
+					false
+				) AS live_maker,
 				${f.price} AS price,
 				${f.shares} AS shares,
 				${f.feesUsdc} AS fees_usdc,
