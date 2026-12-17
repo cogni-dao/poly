@@ -403,7 +403,7 @@ describe("maker stop delayed fill recovery", () => {
 			);
 			if (floor !== 7) {
 				expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
-					status: "canceled",
+					status: "partial",
 					fill_accounting_pending: { matchedShares: 7 },
 				});
 				expect(h.updateStatus.mock.calls[0]?.[0]).not.toHaveProperty(
@@ -432,7 +432,7 @@ describe("maker stop delayed fill recovery", () => {
 			await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
 		).toBe(false);
 		expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
-			status: "canceled",
+			status: "partial",
 			fill_accounting_pending: {
 				matchedShares: 7,
 				latestMatchedIncreaseAtMs: 5000,
@@ -575,6 +575,14 @@ describe("maker stop delayed fill recovery", () => {
 					])
 						expect(protectedUpdate).not.toHaveProperty(field);
 					if (kind === "receipt") {
+						expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+							status: "partial",
+							total_shares: 5,
+							filled_size_usdc: 3,
+							fill_price: 0.6,
+							realized_fill_source: "clob_associated_trades",
+							fill_accounting_pending: protection,
+						});
 						expect(h.args.readTrades).not.toHaveBeenCalled();
 					} else {
 						expect(
@@ -599,6 +607,132 @@ describe("maker stop delayed fill recovery", () => {
 			}
 		},
 	);
+	it.each(["partial", "filled", "canceled"] as const)(
+		"persists successful %s accounting without an initial marker across retries",
+		async (status) => {
+			const h = setup(5, null, null, "open");
+			h.args.read.mockResolvedValue({
+				found: {
+					order_id: "venue",
+					status,
+					total_shares: 5,
+					fill_price: 0.6,
+					filled_size_usdc: 3,
+					fees_usdc: 0.01,
+					attributes: {
+						realizedFillSource: "clob_associated_trades",
+						venue_fill_role: "maker",
+					},
+				},
+			});
+			for (let retry = 0; retry < 2; retry++) {
+				expect(
+					await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+				).toBe(status !== "partial");
+				expect(h.updateStatus).toHaveBeenCalledWith(
+					expect.objectContaining({
+						status: "partial",
+						total_shares: 5,
+						filled_size_usdc: 3,
+						fill_price: 0.6,
+						fees_usdc: 0.01,
+						realized_fill_source: "clob_associated_trades",
+						fill_accounting_pending: expect.objectContaining({
+							matchedShares: 5,
+						}),
+					}),
+				);
+			}
+			if (status === "partial")
+				expect(
+					h.updateStatus.mock.calls.every(
+						([input]) => !input.fill_accounting_resolution,
+					),
+				).toBe(true);
+		},
+	);
+	it("credits a successful below-floor subset without completing recovery", async () => {
+		const h = setup(2, null);
+		h.args.read.mockResolvedValue({
+			found: {
+				order_id: "venue",
+				status: "filled",
+				total_shares: 2,
+				fill_price: 0.6,
+				filled_size_usdc: 1.2,
+				attributes: { realizedFillSource: "clob_associated_trades" },
+			},
+		});
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+		).toBe(false);
+		expect(h.updateStatus).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				status: "partial",
+				total_shares: 2,
+				filled_size_usdc: 1.2,
+				fill_accounting_pending: expect.objectContaining({
+					matchedShares: 5,
+					quantityConflict: true,
+				}),
+			}),
+		);
+		expect(
+			h.updateStatus.mock.calls.every(
+				([input]) => !input.fill_accounting_resolution,
+			),
+		).toBe(true);
+	});
+	it.each(["source", "price", "cost", "regression", "write"] as const)(
+		"keeps successful receipt unresolved on %s failure",
+		async (kind) => {
+			const h = setup(7, null);
+			if (kind === "regression") {
+				const list = h.args.ledger.listMakerRecoveryPage;
+				if (!list) throw new Error("missing recovery listing");
+				h.args.ledger.listMakerRecoveryPage = async (input) =>
+					(await list(input)).map((row) => ({
+						...row,
+						attributes: { ...row.attributes, filled_size_usdc: 5 },
+					}));
+			}
+			h.args.read.mockResolvedValue({
+				found: {
+					order_id: "venue",
+					status: "filled",
+					total_shares: 7,
+					fill_price: kind === "price" ? Number.NaN : 0.6,
+					filled_size_usdc: kind === "cost" ? 8 : 4.2,
+					attributes: {
+						realizedFillSource:
+							kind === "source" ? "unverified" : "clob_associated_trades",
+					},
+				},
+			});
+			if (kind === "write")
+				h.updateStatus.mockImplementation(async (input) => {
+					if (input.total_shares) throw new Error("ledger unavailable");
+				});
+			expect(
+				await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+			).toBe(false);
+			expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+				fill_accounting_pending: { matchedShares: 7 },
+			});
+			expect(
+				h.updateStatus.mock.calls.every(
+					([input]) => !input.fill_accounting_resolution,
+				),
+			).toBe(true);
+			if (kind !== "write")
+				expect(
+					h.updateStatus.mock.calls.every(
+						([input]) => input.total_shares === undefined,
+					),
+				).toBe(true);
+		},
+	);
+
 	it("records cancel request causality separately from acknowledgment receipt time", async () => {
 		const h = setup(0, null, null, "open");
 		let now = 1000;

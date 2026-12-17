@@ -801,7 +801,7 @@ export async function recoverMakerOrders(deps: {
 							});
 							continue;
 						}
-						if (result && "found" in result && marker)
+						if (result && "found" in result)
 							marker = await preparePendingOrderReceipt({
 								row,
 								receipt: result.found,
@@ -809,6 +809,7 @@ export async function recoverMakerOrders(deps: {
 								clock,
 								orderReadStartedAtMs,
 								conditionId: extractConditionId(row),
+								persistPositiveAccounting: true,
 							});
 						if (
 							!result ||
