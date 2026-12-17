@@ -54,11 +54,6 @@ vi.mock("@tanstack/react-query", () => ({
 							realizedLegCap: false,
 						},
 						maxMarkets: state.maxMarkets,
-						risk: {
-							nightLossStopUsd: 20,
-							lossBudgetUsd: 50,
-							maxOpenCostUsd: 100,
-						},
 					},
 					observation: state.slate ? { slate: state.slate } : null,
 				},

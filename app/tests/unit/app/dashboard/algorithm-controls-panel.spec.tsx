@@ -43,11 +43,6 @@ const VALID_POLICY = {
 		realizedLegCap: true,
 	},
 	maxMarkets: 8,
-	risk: {
-		nightLossStopUsd: 25,
-		lossBudgetUsd: 50,
-		maxOpenCostUsd: 100,
-	},
 };
 
 beforeEach(() => {
@@ -281,9 +276,12 @@ describe("AlgorithmControlsPanel", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Config" }));
 		expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
 		expect(screen.queryByText("Pair sum")).not.toBeInTheDocument();
+		expect(screen.queryByText("Loss budget")).not.toBeInTheDocument();
 
 		fireEvent.click(screen.getByRole("button", { name: "+ Advanced" }));
 		expect(screen.getByText("Pair sum")).toBeInTheDocument();
+		expect(screen.queryByText("Night stop")).not.toBeInTheDocument();
+		expect(screen.queryByText("Open cost cap")).not.toBeInTheDocument();
 
 		fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
 		await waitFor(() => {

@@ -74,10 +74,14 @@ const VALID_POLICY = {
 		realizedLegCap: false,
 	},
 	maxMarkets: 1,
+};
+
+const LEGACY_POLICY_WITH_RISK = {
+	...VALID_POLICY,
 	risk: {
-		nightLossStopUsd: 30,
-		lossBudgetUsd: 100,
-		maxOpenCostUsd: 100,
+		nightLossStopUsd: 20,
+		lossBudgetUsd: 50,
+		maxOpenCostUsd: 120,
 	},
 };
 
@@ -96,9 +100,138 @@ describe("algorithm control command", () => {
 		expect(JSON.stringify(schema)).toContain("enable");
 		expect(JSON.stringify(schema)).toContain("disable");
 		expect(JSON.stringify(schema)).toContain("sports");
+		expect(JSON.stringify(schema)).not.toContain("nightLossStopUsd");
+		expect(JSON.stringify(schema)).not.toContain("lossBudgetUsd");
+		expect(JSON.stringify(schema)).not.toContain("maxOpenCostUsd");
 		const actions = accountWriteDiscoveryActions("https://poly.example.com");
 		expect(actions.applyAlgorithm?.inputSchema).toBeDefined();
 		expect(actions.applyCopySetup?.summary).toContain("DEPRECATED");
+	});
+	it("rejects new configure payloads carrying bespoke risk stops while parseMarketMakerControlPolicy strips legacy DB risk (story.5046)", async () => {
+		const {
+			MarketMakerControlPolicySchema,
+			parseMarketMakerControlPolicy,
+			stripLegacyMarketMakerRisk,
+		} = await import("@cogni/poly-node-contracts");
+		const { algorithmInventoryHandler, createAlgorithmApplyHandler } =
+			await import("@/features/capability-plane/algorithm-control-handler");
+		const { createMakerControlStore } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+
+		expect(
+			MarketMakerControlPolicySchema.safeParse(LEGACY_POLICY_WITH_RISK).success,
+		).toBe(false);
+		expect(stripLegacyMarketMakerRisk(LEGACY_POLICY_WITH_RISK)).toEqual(
+			VALID_POLICY,
+		);
+		expect(LEGACY_POLICY_WITH_RISK).toHaveProperty("risk");
+
+		const parsedLegacy = parseMarketMakerControlPolicy(LEGACY_POLICY_WITH_RISK);
+		expect(parsedLegacy.success).toBe(true);
+		if (parsedLegacy.success) {
+			expect(parsedLegacy.data).toEqual(VALID_POLICY);
+			expect(parsedLegacy.data).not.toHaveProperty("risk");
+		}
+
+		// Legacy persisted DB row (e.g. prod rev 15) returns configStatus="available"
+		// and effectiveConfig with zero risk stops.
+		const inventory = await algorithmInventoryHandler(
+			{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
+			"production",
+		)(
+			{
+				execute: vi
+					.fn()
+					.mockResolvedValueOnce([
+						{
+							environment: "production",
+							algorithm_id: "poly.market-maker.two-sided",
+							desired_enabled: 1,
+							revision: 15,
+							config: LEGACY_POLICY_WITH_RISK,
+							risk_start: new Date("2026-12-10T00:00:00Z"),
+							observed_revision: 15,
+							leader_epoch: 1,
+							build_sha: "sha",
+							stop_status: "ENABLED",
+							observed_at: new Date(),
+						},
+					])
+					.mockResolvedValueOnce([]),
+			} as never,
+			{},
+			"acct",
+		);
+		const maker = inventory.algorithms[0];
+		expect(maker?.configStatus).toBe("available");
+		expect(maker?.effectiveConfig).toEqual(VALID_POLICY);
+		expect(maker?.effectiveConfig).not.toHaveProperty("risk");
+
+		// Legacy persisted DB row can be enabled without config_invalid.
+		const enableResult = await createAlgorithmApplyHandler("production")(
+			{
+				execute: vi
+					.fn()
+					.mockResolvedValueOnce([])
+					.mockResolvedValueOnce([
+						{
+							environment: "production",
+							revision: 15,
+							desired_enabled: 0,
+							config: LEGACY_POLICY_WITH_RISK,
+							risk_start: new Date("2026-12-10T00:00:00Z"),
+							observed_revision: 15,
+							stop_status: "STOPPED",
+							observation_fresh: true,
+							has_wallet_connection: true,
+						},
+					])
+					.mockResolvedValue([]),
+			} as never,
+			{
+				billing_account_id: "acct",
+				algorithm_id: "poly.market-maker.two-sided",
+				action: "enable",
+				expected_revision: 15,
+				idempotency_key: "enable-legacy-rev15",
+			},
+			{
+				accountId: "acct",
+				principalId: "actor",
+				access: { accessKind: "owner", grantId: null },
+			},
+		);
+		expect(enableResult).toEqual({
+			status: "ok",
+			data: { revision: 16, status: "accepted" },
+		});
+
+		// Store read strips legacy risk from MakerRuntimeControl.config before bootLane.
+		const storeClient = Object.assign(
+			() =>
+				Object.assign(
+					Promise.resolve([
+						{
+							billing_account_id: "acct",
+							environment: "production",
+							algorithm_id: "poly.market-maker.two-sided",
+							desired_enabled: 1,
+							revision: 15,
+							config: LEGACY_POLICY_WITH_RISK,
+							risk_start: "2026-12-10T00:00:00.000Z",
+							updated_at: "2026-12-16T00:00:00.000Z",
+						},
+					]),
+					{ cancel: vi.fn() },
+				),
+			{ array: vi.fn() },
+		);
+		const controls = await createMakerControlStore({
+			$client: storeClient,
+		} as never).listMakerControls("production");
+		expect(controls[0]?.config).toEqual(VALID_POLICY);
+		expect(controls[0]?.config).not.toHaveProperty("risk");
 	});
 	it("accepts ranked_universe with optional sports allowlist and preserves omitted compatibility", async () => {
 		const { MarketMakerControlPolicySchema } = await import(

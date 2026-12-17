@@ -3,8 +3,8 @@
 
 import {
 	MAKER_OBSERVATION_TTL_MS,
-	MarketMakerControlPolicySchema,
 	PolyAlgorithmSlateSchema,
+	parseMarketMakerControlPolicy,
 	type polyAccountReadAlgorithmsOperation,
 	type polyAccountWriteAlgorithmsOperation,
 } from "@cogni/poly-node-contracts";
@@ -79,9 +79,7 @@ export const algorithmInventoryHandler =
 		const algorithms: ReadOutput["algorithms"] = rawRows
 			.slice(0, 100)
 			.map((row) => {
-				const parsedPolicy = MarketMakerControlPolicySchema.safeParse(
-					row.config,
-				);
+				const parsedPolicy = parseMarketMakerControlPolicy(row.config);
 				const time = row.observed_at
 					? new Date(row.observed_at).getTime()
 					: Number.NaN;
@@ -333,7 +331,7 @@ export const createAlgorithmApplyHandler =
 					code: "already_enabled",
 					message: "Disable the algorithm before updating configuration",
 				};
-			const wasConfigured = MarketMakerControlPolicySchema.safeParse(
+			const wasConfigured = parseMarketMakerControlPolicy(
 				control.config,
 			).success;
 			const existingRiskStart = new Date(control.risk_start);
@@ -423,7 +421,7 @@ export const createAlgorithmApplyHandler =
 				code: "wallet_connection_missing",
 				message: "Connect an active trading wallet before enabling",
 			};
-		if (!MarketMakerControlPolicySchema.safeParse(control.config).success)
+		if (!parseMarketMakerControlPolicy(control.config).success)
 			return {
 				status: "conflict",
 				code: "config_invalid",

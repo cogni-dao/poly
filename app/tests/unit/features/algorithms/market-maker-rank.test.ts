@@ -1571,8 +1571,6 @@ describe("ranked_universe lane selector", () => {
 			active_markets: 1,
 			struck: [],
 			released: [],
-			risk_stopped: false,
-			risk_stop_reason: null,
 		});
 		await lane.stop();
 	});
