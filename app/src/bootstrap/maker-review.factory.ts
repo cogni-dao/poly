@@ -12,12 +12,13 @@ import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime/planner-digest";
 import type { MakerReviewDeps } from "@/features/capability-plane/maker-review";
 import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
+import type { RequestContext } from "@/shared/observability";
 
 export function resolveMakerReviewDeps(args: {
 	accountId: string;
 	userId: string;
 	runId: string;
-}): MakerReviewDeps {
+}, ctx: RequestContext): MakerReviewDeps {
 	const c = getContainer();
 	const persistence = createMakerReviewPersistence({
 		db: resolveAppDb,
@@ -41,7 +42,8 @@ export function resolveMakerReviewDeps(args: {
 		invalidAggregate: (a) => algorithmNetPnlRefusal("net_pnl", a) !== null,
 		readAggregate: createNodeAiAlgorithmNetPnlReader({
 			db: resolveAppDb,
-			log: c.log,
+			log: ctx.log.child({ runId: args.runId }),
+			ctx,
 		}),
 	};
 }

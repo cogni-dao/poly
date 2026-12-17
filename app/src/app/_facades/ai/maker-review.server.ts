@@ -4,7 +4,8 @@
 import "server-only";
 import { resolveMakerReviewDeps } from "@/bootstrap/maker-review.factory";
 import { beginMakerReview as review } from "@/features/capability-plane/maker-review";
+import type { RequestContext } from "@/shared/observability";
 
-export function beginMakerReview(identity: Parameters<typeof review>[1]) {
-	return review(resolveMakerReviewDeps(identity), identity);
+export function beginMakerReview(identity: Parameters<typeof review>[1], ctx: RequestContext) {
+	return review(resolveMakerReviewDeps(identity, ctx), identity);
 }

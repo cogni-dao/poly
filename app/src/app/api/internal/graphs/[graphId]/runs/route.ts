@@ -763,7 +763,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         return NextResponse.json({ ok: true, runId, traceId }, { status: 200 });
       };
       try {
-        maker = await beginMakerReview({ accountId: billingAccountId, userId: actorUserId, runId });
+        maker = await beginMakerReview({ accountId: billingAccountId, userId: actorUserId, runId }, ctx);
         if (maker.kind === "replay") {
           const replay = maker;
           return await completeMakerReceipt(replay.receipt, "replay", async () => {
