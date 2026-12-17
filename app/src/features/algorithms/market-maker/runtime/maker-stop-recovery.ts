@@ -18,6 +18,7 @@ import {
 	extractVenueFillRole,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
+	isPendingResting,
 	parseFillAccountingPending,
 	preparePendingOrderReceipt,
 	tradeHistoryZeroObservation,
@@ -69,12 +70,16 @@ export async function recoverMakerOrders(deps: {
 	let after = scan.after;
 	let complete = scan.complete;
 	let openOrderIdsPromise: Promise<Set<string>> | null = null;
+	let openOrderReadStartedAtMs = 0;
 	const getOpenOrderIds = (): Promise<Set<string>> | null => {
 		if (!deps.listOpenOrders) return null;
 		const listOpenOrders = deps.listOpenOrders;
-		openOrderIdsPromise ??= listOpenOrders().then(
-			(orders) => new Set(orders.map((order) => order.orderId)),
-		);
+		if (!openOrderIdsPromise) {
+			openOrderReadStartedAtMs = clock().getTime();
+			openOrderIdsPromise = listOpenOrders().then(
+				(orders) => new Set(orders.map((order) => order.orderId)),
+			);
+		}
 		return openOrderIdsPromise;
 	};
 
@@ -91,11 +96,33 @@ export async function recoverMakerOrders(deps: {
 			return "unconfirmed";
 		}
 		const conditionId = extractConditionId(opts.row);
+		if (!opts.isNotFound && opts.marker && isPendingResting(opts.marker))
+			return "unconfirmed";
 		const openPromise = getOpenOrderIds();
 		if (!conditionId || !openPromise) return "unconfirmed";
 		try {
 			const openIds = await openPromise;
 			if (openIds.has(opts.orderId)) return "unconfirmed";
+			if (opts.isNotFound && opts.marker && isPendingResting(opts.marker)) {
+				const restingAtMs = opts.marker.restingObservedAtMs ?? 0;
+				if (openOrderReadStartedAtMs <= restingAtMs) return "unconfirmed";
+				// A fresh authenticated absence plus the exact-order trade read
+				// may supersede earlier resting knowledge; a saved cancel cannot.
+				opts.marker = {
+					...opts.marker,
+					nonRestingObservedAtMs: Math.max(
+						openOrderReadStartedAtMs,
+						restingAtMs + 1,
+					),
+				};
+				await deps.ledger.updateStatus({
+					client_order_id: opts.row.client_order_id,
+					order_id: opts.orderId,
+					status: opts.row.status,
+					fill_accounting_pending: opts.marker,
+					hot: true,
+				});
+			}
 			const createdMs =
 				opts.row.created_at instanceof Date
 					? opts.row.created_at.getTime()
@@ -298,7 +325,12 @@ export async function recoverMakerOrders(deps: {
 							ack.billing_account_id === deps.billingAccountId &&
 							ack.mode === deps.mode &&
 							ack.order_id === row.order_id &&
-							typeof ack.observed_at === "string";
+							typeof ack.observed_at === "string" &&
+							Number.isFinite(Date.parse(ack.observed_at)) &&
+							!(
+								(marker?.restingObservedAtMs ?? 0) >=
+								Date.parse(ack.observed_at)
+							);
 						if (!cancelProven) {
 							const outcome = await deps.cancel(row.order_id).catch(() => {
 								deps.report({ phase: "cancel_failed", order_id: row.order_id });
@@ -327,6 +359,7 @@ export async function recoverMakerOrders(deps: {
 									orderId?: unknown;
 									matchedShares?: unknown;
 									limitPrice?: unknown;
+									venueStatus?: unknown;
 								};
 								if (hint.orderId !== row.order_id) {
 									pendingIdentityMismatch = true;
@@ -370,6 +403,7 @@ export async function recoverMakerOrders(deps: {
 									tokenId.length > 0
 								)
 									marker = {
+										...marker,
 										billingAccountId: deps.billingAccountId,
 										mode: deps.mode,
 										conditionId,
@@ -386,6 +420,26 @@ export async function recoverMakerOrders(deps: {
 											: {}),
 										matchedShares,
 										limitPrice,
+										...(["open", "partial", "pending"].includes(
+											String(hint.venueStatus),
+										)
+											? {
+													restingObservedAtMs: Math.max(
+														nowMs,
+														(marker?.nonRestingObservedAtMs ?? 0) + 1,
+													),
+												}
+											: (hint.venueStatus === "filled" ||
+														hint.venueStatus === "canceled") &&
+													marker &&
+													isPendingResting(marker)
+												? {
+														nonRestingObservedAtMs: Math.max(
+															nowMs,
+															(marker?.restingObservedAtMs ?? 0) + 1,
+														),
+													}
+												: {}),
 										firstPositiveAtMs:
 											marker?.firstPositiveAtMs ??
 											(matchedShares ? nowMs : null),

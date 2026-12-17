@@ -53,6 +53,7 @@ export {
 } from "./fee-provenance-reconciler";
 export {
 	advanceFillAccountingPending,
+	isPendingResting,
 	parseFillAccountingPending,
 } from "./fill-accounting-pending";
 export {

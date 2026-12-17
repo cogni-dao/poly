@@ -1411,9 +1411,28 @@ describe("PolymarketClobAdapter", () => {
 				orderId: "order-bounds",
 				matchedShares: 5,
 				limitPrice: 0.7,
+				venueStatus: "filled",
 			});
 		},
 	);
+	it("retains authenticated resting status when partial trades are still unavailable", async () => {
+		const adapter = makeAdapter({
+			getOrder: vi.fn().mockResolvedValue({
+				id: "resting-order",
+				status: "live",
+				side: "BUY",
+				original_size: "10",
+				size_matched: "5",
+				price: "0.7",
+				associate_trades: [],
+			}),
+		});
+		await expect(adapter.getOrder("resting-order")).rejects.toMatchObject({
+			orderId: "resting-order",
+			matchedShares: 5,
+			venueStatus: "open",
+		});
+	});
 
 	it("never exposes quantity from a mismatched order identity", async () => {
 		const adapter = makeAdapter({
@@ -1585,6 +1604,11 @@ describe("PolymarketClobAdapter", () => {
 			expect(fills.filledShares).toBe(5);
 			expect(fills.filledUsdc).toBeCloseTo(4.95, 10);
 			expect(fills.tradeIds).toEqual(["t-mint"]);
+			// Re-reading authenticated history returns cumulative execution for
+			// this order; the adapter must not accumulate the earlier read again.
+			await expect(
+				adapter.getOrderFillsFromTrades("0xours", { market: "0xcond" }),
+			).resolves.toEqual(fills);
 		});
 
 		it("answers zero when a complete history names no trade for the order", async () => {

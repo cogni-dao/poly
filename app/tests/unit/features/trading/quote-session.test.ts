@@ -90,6 +90,8 @@ function decision(
 function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision | Promise<QuoteDecision>;
 	readSnapshot?: () => Promise<MakerExposureSnapshot>;
+	readRecoverySnapshot?: () => Promise<MakerExposureSnapshot | null>;
+	accountingRevision?: () => number;
 	onMarkCanceled?: (params: Record<string, unknown>) => Promise<void>;
 	onInsert?: (tokenId: string) => Promise<void>;
 	initialBatch?: { allowsDispatch(): boolean };
@@ -391,6 +393,12 @@ function harness(options: {
 		decisionWriter,
 		venue,
 		...(options.initialBatch ? { initialBatch: options.initialBatch } : {}),
+		...(options.accountingRevision
+			? { accountingRevision: options.accountingRevision }
+			: {}),
+		...(options.readRecoverySnapshot
+			? { readRecoverySnapshot: options.readRecoverySnapshot }
+			: {}),
 		executionMode: options.executionMode ?? "paper",
 		decide: async (input) => {
 			clock += delays.decide;
@@ -2835,11 +2843,14 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		).toBe(true);
 		expect(h.markCanceledCalls[0]).toMatchObject({ reason: "quote_replaced" });
 
-		// Transient partial receipt updates in-memory ownFills without reopening DB row as partial.
+		// A resting partial persists its matched-increase time; the ledger retains canceled slot state.
 		h.fireTimer();
 		await flush();
 		await h.session.idle();
-		expect(h.updateStatusCalls).toHaveLength(0);
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			status: "partial",
+			fill_accounting_pending: { matchedShares: 2 },
+		});
 		expect(
 			h.lines.some(
 				(line) => line.phase === "own_fill" && line.filled_shares === 2,
@@ -2850,7 +2861,9 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		h.fireTimer();
 		await flush();
 		await h.session.idle();
-		expect(h.updateStatusCalls[0]).toMatchObject({
+		expect(
+			h.updateStatusCalls.find((row) => row.status === "filled"),
+		).toMatchObject({
 			order_id: "ord-1",
 			status: "filled",
 			total_shares: 5,
@@ -3230,6 +3243,156 @@ describe("matched maker accounting protection", () => {
 			await h.session.stop();
 		},
 	);
+	it("merges a delayed smaller snapshot without replacing the five-share local floor", async () => {
+		let incoming = marker({
+			matchedShares: 5,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+		});
+		let defer = false;
+		let release: (() => void) | undefined;
+		const written: FillAccountingPending[] = [];
+		const read = async () => {
+			if (defer) {
+				defer = false;
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+			}
+			return snapshot(2, incoming);
+		};
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () => decision({ signature: "hold", orders: [] }),
+			onMarkCanceled: async (params) => {
+				if (params.fill_accounting_pending)
+					written.push(params.fill_accounting_pending as FillAccountingPending);
+			},
+			getOrder: async (orderId) => {
+				throw Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+				});
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.shares).toBe(5);
+		incoming = marker({
+			matchedShares: 2,
+			firstPositiveAtMs: 970_000,
+			latestMatchedIncreaseAtMs: 990_000,
+		});
+		defer = true;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		release?.();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.shares).toBe(5);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(written.some((value) => value.matchedShares === 5)).toBe(true);
+		expect(
+			h.inputs.every(
+				(input) => !input.ownFills?.length || input.ownFills[0]?.shares === 5,
+			),
+		).toBe(true);
+		await h.session.stop();
+	});
+	it("persists a two-to-five resting increase and restores it despite a stale canceled row", async () => {
+		let saved = marker({
+			matchedShares: 2,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+			nonRestingObservedAtMs: 960_000,
+		});
+		const read = async () => snapshot(2, saved);
+		const capture = async (params: Record<string, unknown>) => {
+			if (params.fill_accounting_pending)
+				saved = params.fill_accounting_pending as FillAccountingPending;
+		};
+		const receipt = (
+			orderId: string,
+			status: "partial" | "filled",
+		): GetOrderResult => ({
+			found: {
+				order_id: orderId,
+				client_order_id: "ignored",
+				status,
+				total_shares: 5,
+				filled_size_usdc: 1.7,
+				fill_price: 0.34,
+				submitted_at: new Date(0).toISOString(),
+				attributes: {
+					realizedFillSource: "clob_associated_trades",
+					venueFillRole: "maker",
+				},
+			},
+		});
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () => decision({ signature: "hold", orders: [] }),
+			onUpdateStatus: capture,
+			onMarkCanceled: capture,
+			getOrder: async (orderId) => receipt(orderId, "partial"),
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.tick(20_000);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(saved.matchedShares).toBe(5);
+		expect(saved.latestMatchedIncreaseAtMs).toBeGreaterThanOrEqual(1_020_000);
+		expect(saved.restingObservedAtMs).toBeGreaterThan(
+			saved.nonRestingObservedAtMs ?? 0,
+		);
+		const latest = saved.latestMatchedIncreaseAtMs;
+		await h.session.stop();
+		let terminal = false;
+		const outcomes: Record<string, CancelOrderOutcome> = {
+			"ord-1": { status: "not_canceled", reason: "order still live" },
+		};
+		const restarted = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () => decision({ signature: "hold", orders: [] }),
+			onUpdateStatus: capture,
+			onMarkCanceled: capture,
+			cancelOutcomes: outcomes,
+			getOrder: async (orderId) =>
+				receipt(orderId, terminal ? "filled" : "partial"),
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await restarted.session.idle();
+		expect(restarted.inputs[0]?.ownFills?.[0]?.shares).toBe(5);
+		expect(restarted.inputs[0]?.ownFills?.[0]?.observedAtMs).toBe(latest);
+		restarted.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await restarted.session.idle();
+		expect(restarted.markCanceledCalls).toHaveLength(0);
+		expect(
+			restarted.updateStatusCalls.some((value) => value.status === "filled"),
+		).toBe(false);
+		terminal = true;
+		outcomes["ord-1"] = { status: "canceled" };
+		restarted.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await restarted.session.idle();
+		expect(
+			restarted.updateStatusCalls.some((value) => value.status === "filled"),
+		).toBe(true);
+		expect(saved.latestMatchedIncreaseAtMs).toBe(latest);
+		await restarted.session.stop();
+	});
+
 	it.each(["closed", "dust"] as const)(
 		"keeps fully recorded %s holdings excluded while retaining only unindexed pending exposure",
 		(lifecycle) => {
@@ -3894,6 +4057,7 @@ describe("maker recovery snapshot consumers", () => {
 	it("recognizes ledger-only fills once, prunes overlays, and blocks both paths on unavailable or wrong-mode reads", async () => {
 		let now = 1_000_000;
 		let shares = 0;
+		let unitCost = 0.36;
 		let unavailable = false;
 		let wrongMode = false;
 		let readDelayMs = 0;
@@ -3921,6 +4085,7 @@ describe("maker recovery snapshot consumers", () => {
 					minHalfSpreadCents: 2,
 					inventoryCapShares: 10,
 					filledLegPauseMs: 30_000,
+					maxUnhedgedCostUsd: 3.7,
 				},
 			},
 			facts: {
@@ -3982,7 +4147,7 @@ describe("maker recovery snapshot consumers", () => {
 										algorithm_id: "poly.market-maker.two-sided",
 										token_id: A,
 										executed_shares: shares,
-										executed_usdc: shares * 0.36,
+										executed_usdc: shares * unitCost,
 										open_orders: 0,
 									},
 								]
@@ -3997,12 +4162,12 @@ describe("maker recovery snapshot consumers", () => {
 										targetId: TARGET,
 										algorithmId: "poly.market-maker.two-sided",
 										shares,
-										costUsdc: shares * 0.36,
+										costUsdc: shares * unitCost,
 										status: shares > 0 ? "filled" : "open",
 										positionLifecycle: "open",
 										positionIncluded: true,
 										recordedShares: shares,
-										recordedCostUsdc: shares * 0.36,
+										recordedCostUsdc: shares * unitCost,
 										recordedFillSource: "clob_associated_trades",
 									},
 								]
@@ -4042,6 +4207,34 @@ describe("maker recovery snapshot consumers", () => {
 		expect(expired.orders.some((order) => order.tokenId === A)).toBe(true);
 		await runtime.refreshAccount();
 		expect(requests[requests.length - 1]).toEqual([]);
+		let correctedDuringInsert = false;
+		const session = harness({
+			executionMode: "live",
+			refreshAccount: runtime.refreshAccount,
+			readRecoverySnapshot: async () => runtime.getRecoverySnapshot(),
+			accountingRevision: runtime.getAccountingRevision,
+			decide: runtime.decide,
+			onInsert: async (tokenId) => {
+				if (tokenId === A && !correctedDuringInsert) {
+					correctedDuringInsert = true;
+					unitCost = 0.42;
+					await runtime.refreshAccount();
+				}
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await session.session.idle();
+		expect(correctedDuringInsert).toBe(true);
+		expect(
+			session.pendingRows.some((row) => row.intent.attributes?.token_id === A),
+		).toBe(true);
+		expect(
+			session.intents.some((order) => order.attributes?.token_id === A),
+		).toBe(false);
+		const corrected = await runtime.decide(input());
+		expect(corrected.orders.some((order) => order.tokenId === A)).toBe(false);
+		expect(corrected.orders.some((order) => order.tokenId === B)).toBe(true);
+		await session.session.stop();
 		unavailable = true;
 		await runtime.refreshAccount();
 		expect((await runtime.decide(input())).status).toBe("blocked");

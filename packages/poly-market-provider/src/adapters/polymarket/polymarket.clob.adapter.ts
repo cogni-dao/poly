@@ -264,11 +264,16 @@ export class FillAccountingPendingError extends Error {
 	readonly code = "fill_accounting_pending" as const;
 	readonly matchedShares?: number;
 	readonly limitPrice?: number;
+	readonly venueStatus?: OrderReceipt["status"];
 
 	constructor(
 		readonly orderId: string,
 		message: string,
-		hints?: { matchedShares?: number; limitPrice?: number },
+		hints?: {
+			matchedShares?: number;
+			limitPrice?: number;
+			venueStatus?: OrderReceipt["status"];
+		},
 	) {
 		super(message);
 		this.name = "FillAccountingPendingError";
@@ -283,6 +288,13 @@ export class FillAccountingPendingError extends Error {
 			(hints?.limitPrice ?? 2) <= 1
 		)
 			this.limitPrice = hints?.limitPrice;
+		if (
+			hints?.venueStatus !== undefined &&
+			["open", "partial", "pending", "filled", "canceled"].includes(
+				hints.venueStatus,
+			)
+		)
+			this.venueStatus = hints.venueStatus;
 	}
 }
 
@@ -2134,6 +2146,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 					: "associated trade read unavailable",
 				{
 					matchedShares,
+					venueStatus: normalizePolymarketStatus(open.status),
 					...(limitPrice !== null && limitPrice <= 1 ? { limitPrice } : {}),
 				},
 			);

@@ -8,6 +8,7 @@ import type {
 } from "@cogni/poly-market-provider";
 import {
 	advanceFillAccountingPending,
+	isPendingResting,
 	parseFillAccountingPending,
 } from "./fill-accounting-pending";
 import type {
@@ -60,6 +61,7 @@ export async function recoverPendingOrderAccounting(
 					orderId?: unknown;
 					matchedShares?: unknown;
 					limitPrice?: unknown;
+					venueStatus?: unknown;
 				})
 			: null;
 	if (hint && hint.orderId !== row.order_id)
@@ -91,7 +93,13 @@ export async function recoverPendingOrderAccounting(
 	const matchedShares =
 		Math.max(prior?.matchedShares ?? 0, observedShares ?? 0) || null;
 	const nowMs = deps.clock().getTime();
+	const resting = ["open", "partial", "pending"].includes(
+		String(hint?.venueStatus),
+	);
+	const nonResting =
+		hint?.venueStatus === "filled" || hint?.venueStatus === "canceled";
 	const marker: FillAccountingPending = {
+		...prior,
 		billingAccountId: row.billing_account_id,
 		mode: row.mode,
 		conditionId,
@@ -115,6 +123,21 @@ export async function recoverPendingOrderAccounting(
 				(prior?.matchedShares ?? 0) + Math.max(1e-6, observedShares * 1e-9)
 				? nowMs
 				: (prior?.latestMatchedIncreaseAtMs ?? (matchedShares ? nowMs : null)),
+		...(resting
+			? {
+					restingObservedAtMs: Math.max(
+						nowMs,
+						(prior?.nonRestingObservedAtMs ?? 0) + 1,
+					),
+				}
+			: nonResting && prior && isPendingResting(prior)
+				? {
+						nonRestingObservedAtMs: Math.max(
+							nowMs,
+							(prior?.restingObservedAtMs ?? 0) + 1,
+						),
+					}
+				: {}),
 	};
 	await deps.ledger.updateStatus({
 		client_order_id: row.client_order_id,
@@ -186,6 +209,7 @@ export async function recoverPendingOrderAccounting(
 		throw new Error("verified_cumulative_cost_regression");
 	const tolerance = Math.max(1e-6, (matchedShares ?? 0) * 1e-9);
 	const complete =
+		!isPendingResting(marker) &&
 		(row.status === "canceled" || row.status === "filled") &&
 		matchedShares !== null &&
 		(observedShares !== null
@@ -269,13 +293,35 @@ export async function preparePendingOrderReceipt(deps: {
 			: undefined);
 	if (typeof shares !== "number" || !Number.isFinite(shares) || shares < 0)
 		throw new Error("fill_accounting_matched_floor_unresolved");
-	const advanced =
-		shares === 0
+	const observedAtMs = deps.clock().getTime();
+	const isResting = ["open", "partial", "pending"].includes(receipt.status);
+	const isTerminal =
+		receipt.status === "filled" || receipt.status === "canceled";
+	const advanced = {
+		...(shares === 0
 			? { ...marker, quantityConflict: true }
-			: advanceFillAccountingPending(marker, shares, deps.clock().getTime());
+			: advanceFillAccountingPending(marker, shares, observedAtMs)),
+		...(isResting
+			? {
+					restingObservedAtMs: Math.max(
+						observedAtMs,
+						(marker.nonRestingObservedAtMs ?? 0) + 1,
+					),
+				}
+			: isTerminal && isPendingResting(marker)
+				? {
+						nonRestingObservedAtMs: Math.max(
+							observedAtMs,
+							(marker.restingObservedAtMs ?? 0) + 1,
+						),
+					}
+				: {}),
+	};
 	if (
 		advanced.matchedShares !== marker.matchedShares ||
-		advanced.quantityConflict !== marker.quantityConflict
+		advanced.quantityConflict !== marker.quantityConflict ||
+		advanced.restingObservedAtMs !== marker.restingObservedAtMs ||
+		advanced.nonRestingObservedAtMs !== marker.nonRestingObservedAtMs
 	)
 		await deps.ledger.updateStatus({
 			client_order_id: row.client_order_id,

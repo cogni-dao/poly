@@ -238,6 +238,8 @@ export interface MarketMakerRuntime {
 	refreshAccount(): Promise<void>;
 	/** Selected reader result reused by admission and recovery; no extra SQL. */
 	getRecoverySnapshot(): MakerExposureSnapshot | null;
+	/** Changes when accounting facts change, independently of fill timestamps. */
+	getAccountingRevision(): number;
 	/**
 	 * FRAME_CANCELS — synchronous, no I/O: run the pure planner on the latest
 	 * facts and the last account read. Returns the decision when it would cancel
@@ -267,6 +269,15 @@ export function createMarketMakerRuntime(
 ): MarketMakerRuntime {
 	/** Last successful exposure read: rows, when it started and when it returned. */
 	let recoverySnapshot: MakerExposureSnapshot | null = null;
+	let accountingRevision = 0;
+	let accountingSignature: string | null = null;
+	function noteAccountingRevision(value: unknown): void {
+		const signature = JSON.stringify(value);
+		if (signature !== accountingSignature) {
+			accountingSignature = signature;
+			accountingRevision += 1;
+		}
+	}
 	let exposure: {
 		rows: readonly MarketExposureRow[];
 		snapshot?: MakerExposureSnapshot;
@@ -334,6 +345,7 @@ export function createMarketMakerRuntime(
 		// than 60 s.
 		const work = (async () => {
 			const result = await deps.readMarketExposure([...recoveryOrderIds]);
+			noteAccountingRevision(result);
 			if (!Array.isArray(result)) {
 				usesSnapshot = true;
 				const snapshot = result as MakerExposureSnapshot;
@@ -467,6 +479,10 @@ export function createMarketMakerRuntime(
 		})().catch((error: unknown) => {
 			if (usesSnapshot) {
 				exposure = null;
+				noteAccountingRevision({
+					status: "unavailable",
+					reason: "read_failure",
+				});
 				recoverySnapshot = {
 					status: "unavailable",
 					reason: "read_failure",
@@ -843,6 +859,7 @@ export function createMarketMakerRuntime(
 	return {
 		refreshAccount,
 		getRecoverySnapshot: () => recoverySnapshot,
+		getAccountingRevision: () => accountingRevision,
 		async decide(input) {
 			const { plannerInput, facts } = plannerInputFor(input, true);
 			const decision = buildDecision(

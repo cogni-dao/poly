@@ -209,6 +209,9 @@ export interface MarketExposureRow {
 export interface FillAccountingPending {
 	/** Conflicting cumulative quantities require a fresh exact-order read before completion. */
 	quantityConflict?: boolean;
+	/** Latest authenticated liveness observations; neither proves final fill accounting. */
+	restingObservedAtMs?: number;
+	nonRestingObservedAtMs?: number;
 	billingAccountId: string;
 	mode: LedgerMode;
 	conditionId: string;
@@ -1093,7 +1096,7 @@ export interface OrderLedger {
 	 */
 	listOpenOrPending(opts?: ListOpenOrPendingOptions): Promise<LedgerRow[]>;
 
-	/** Exhaustive keyset pages for recovery, scoped to one maker account and venue. */
+	/** Persist a live cancel acknowledgement without claiming final accounting. */
 	recordMakerCancelAck?(opts: {
 		billingAccountId: string;
 		mode: LedgerMode;
@@ -1101,6 +1104,10 @@ export interface OrderLedger {
 		orderId: string;
 		observedAt: string;
 	}): Promise<void>;
+	/**
+	 * Keyset recovery pages for one maker account and mode. Includes unresolved
+	 * pre-marker canceled/error orders; completed fill/cancel proofs stay excluded.
+	 */
 	listMakerRecoveryPage?(opts: {
 		billingAccountId: string;
 		mode: LedgerMode;

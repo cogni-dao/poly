@@ -39,6 +39,14 @@ export function parseFillAccountingPending(
 		)
 	)
 		return null;
+	if (
+		[marker.restingObservedAtMs, marker.nonRestingObservedAtMs].some(
+			(n) =>
+				n !== undefined &&
+				(typeof n !== "number" || !Number.isFinite(n) || n <= 0),
+		)
+	)
+		return null;
 	if (marker.limitPrice !== null && marker.limitPrice > 1) return null;
 	if (
 		marker.matchedShares !== null &&
@@ -82,6 +90,24 @@ export function mergeFillAccountingPending(
 		...(prior.quantityConflict || next.quantityConflict
 			? { quantityConflict: true }
 			: {}),
+		...(prior.restingObservedAtMs !== undefined ||
+		next.restingObservedAtMs !== undefined
+			? {
+					restingObservedAtMs: Math.max(
+						prior.restingObservedAtMs ?? 0,
+						next.restingObservedAtMs ?? 0,
+					),
+				}
+			: {}),
+		...(prior.nonRestingObservedAtMs !== undefined ||
+		next.nonRestingObservedAtMs !== undefined
+			? {
+					nonRestingObservedAtMs: Math.max(
+						prior.nonRestingObservedAtMs ?? 0,
+						next.nonRestingObservedAtMs ?? 0,
+					),
+				}
+			: {}),
 		matchedShares:
 			Math.max(prior.matchedShares ?? 0, next.matchedShares ?? 0) || null,
 		limitPrice: Math.max(prior.limitPrice ?? 0, next.limitPrice ?? 0) || null,
@@ -93,6 +119,14 @@ export function mergeFillAccountingPending(
 				) || null
 			: (prior.latestMatchedIncreaseAtMs ?? next.latestMatchedIncreaseAtMs),
 	};
+}
+
+/** Authenticated liveness ordering only; never a proof of completed accounting. */
+export function isPendingResting(marker: FillAccountingPending): boolean {
+	return (
+		(marker.restingObservedAtMs ?? 0) > 0 &&
+		(marker.restingObservedAtMs ?? 0) >= (marker.nonRestingObservedAtMs ?? 0)
+	);
 }
 
 /** A successful authenticated quantity observation, without inventing realized cost. */
@@ -146,6 +180,8 @@ export function sameFillAccountingPending(
 				"limitPrice",
 				"firstPositiveAtMs",
 				"latestMatchedIncreaseAtMs",
+				"restingObservedAtMs",
+				"nonRestingObservedAtMs",
 			] as const
 		).every((key) => left[key] === right[key]) &&
 		(left.quantityConflict ?? false) === (right.quantityConflict ?? false)

@@ -209,6 +209,7 @@ export function startMarketMakerQuoteJob(
 		// task.1791071087 — the exposure read runs on the session's 15 s timer,
 		// off the serial drain; the market is admitted after its first read.
 		refreshAccount: runtime.refreshAccount,
+		accountingRevision: runtime.getAccountingRevision,
 		readRecoverySnapshot: async () => {
 			if (runtime.getRecoverySnapshot() === null)
 				await runtime.refreshAccount();

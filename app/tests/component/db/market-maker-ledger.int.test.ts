@@ -14,6 +14,7 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
+import { measureMarketMakerRisk } from "@/features/algorithms/market-maker/runtime/lane/risk";
 import { advanceFillAccountingPending } from "@/features/trading/fill-accounting-pending";
 import { ledgerCountedIntentUsdc } from "@/features/trading/ledger-lifecycle";
 import { createOrderLedger } from "@/features/trading/order-ledger";
@@ -505,6 +506,277 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 });
 
 describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
+	it("discovers pre-marker canceled fills and corrects cumulative accounting once", async () => {
+		const h = await harness();
+		const {
+			listMakerRecoveryPage,
+			listUnresolvedMakerAccounts,
+			readMakerAlgorithmExposureSince,
+		} = h.ledger;
+		if (
+			!listMakerRecoveryPage ||
+			!listUnresolvedMakerAccounts ||
+			!readMakerAlgorithmExposureSince
+		) {
+			throw new Error("maker recovery ledger methods missing");
+		}
+		const observed = new Date("2026-12-17T05:00:00Z");
+		const final = (orderId: string, cost: number) => ({
+			source: "venue_get_order" as const,
+			order_id: orderId,
+			status: "canceled" as const,
+			filled_size_usdc: cost,
+			observed_at: observed.toISOString(),
+			fill_evidence:
+				cost === 0
+					? ("explicit_zero_size_matched" as const)
+					: ("clob_associated_trades" as const),
+		});
+		const seedLegacy = async (
+			status: string,
+			attributes: Record<string, unknown>,
+			orderId: string,
+			lifecycle?: string,
+		) => {
+			const id = await h.seed({
+				status,
+				ageMinutes: 60,
+				orderId,
+				...(lifecycle ? { positionLifecycle: lifecycle } : {}),
+			});
+			await h.db
+				.update(polyCopyTradeFills)
+				.set({
+					mode: "live",
+					createdAt: observed,
+					observedAt: observed,
+					attributes: {
+						token_id: "101",
+						size_usdc: 4,
+						limit_price: 0.8,
+						...attributes,
+					},
+				})
+				.where(eq(polyCopyTradeFills.clientOrderId, id));
+			return id;
+		};
+		// Sanitized replay: four complete buys and a live cancel acknowledgement
+		// racing a partial match. No marker existed in the deployed writer.
+		const fills = [
+			{ shares: 5, cost: 1.15, token: "101" },
+			{ shares: 5, cost: 1.1, token: "101" },
+			{ shares: 5, cost: 1, token: "101" },
+			{ shares: 5, cost: 1.05, token: "101" },
+			{ shares: 2.592593, cost: 1.892593, token: "102" },
+		];
+		const rows = [];
+		for (const [index, fill] of fills.entries()) {
+			const order = `pre-marker-${h.account}-${index}`;
+			const id = await seedLegacy(
+				"canceled",
+				{
+					token_id: fill.token,
+					// A raw terminal stamp with no valid evidence must stay discoverable.
+					...(index === 0
+						? {
+								final_order_observation: {
+									status: "canceled",
+									order_id: order,
+								},
+							}
+						: {}),
+				},
+				order,
+			);
+			if (index === 4) {
+				await h.ledger.markCanceled({
+					client_order_id: id,
+					reason: "quote_replaced",
+					confirmed_cancel: {
+						order_id: order,
+						observed_at: observed.toISOString(),
+					},
+				});
+			}
+			rows.push({ id, order, ...fill });
+		}
+		const completedOrder = `complete-${h.account}`;
+		const proven = await seedLegacy(
+			"canceled",
+			{
+				final_order_observation: final(completedOrder, 0),
+			},
+			completedOrder,
+		);
+		const filled = await seedLegacy(
+			"filled",
+			{ filled_size_usdc: 0 },
+			`filled-${h.account}`,
+			"closed",
+		);
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({
+				algorithmId: FAMILY,
+				updatedAt: observed,
+			})
+			.where(eq(polyCopyTradeFills.billingAccountId, h.account));
+		const global = await h.ledger.listOpenOrPending({
+			olderThanMs: 0,
+			limit: 10000,
+		});
+		const page = await listMakerRecoveryPage({
+			billingAccountId: h.account,
+			mode: "live",
+		});
+		expect(page.map((r) => r.client_order_id).sort()).toEqual(
+			rows.map((r) => r.id).sort(),
+		);
+		for (const row of rows) {
+			expect(global.some((r) => r.client_order_id === row.id)).toBe(true);
+		}
+		expect(
+			global.some(
+				(r) => r.client_order_id === proven || r.client_order_id === filled,
+			),
+		).toBe(false);
+		expect(await listUnresolvedMakerAccounts()).toContainEqual({
+			billingAccountId: h.account,
+			mode: "live",
+		});
+		const other = await harness();
+		const foreign = await other.seed({
+			status: "filled",
+			ageMinutes: 60,
+			shares: "100",
+		});
+		await other.db
+			.update(polyCopyTradeFills)
+			.set({ marketId: h.market, createdAt: observed })
+			.where(eq(polyCopyTradeFills.clientOrderId, foreign));
+		const assertExposure = async (
+			sharesA: number,
+			costA: number,
+			sharesB: number,
+			costB: number,
+		) => {
+			const reads: Array<
+				ReadonlyArray<{
+					token_id: string | null;
+					executed_shares: number;
+					executed_usdc: number;
+				}>
+			> = [await h.tenant.marketExposure(h.market)];
+			for (const since of [
+				new Date(1797076800000),
+				new Date("2026-12-16T12:00:00Z"),
+			]) {
+				const algorithm = await h.tenant.algorithmExposureSince({
+					algorithm_id: FAMILY,
+					since,
+				});
+				expect(algorithm.every((row) => row.market_id === h.market)).toBe(true);
+				const root = await readMakerAlgorithmExposureSince({
+					billing_account_id: h.account,
+					created_by_user_id: h.userId,
+					algorithm_id: FAMILY,
+					since,
+				});
+				expect(root).toHaveLength(algorithm.length);
+				expect(root).toEqual(expect.arrayContaining(algorithm));
+				reads.push(algorithm, root);
+				const risk = measureMarketMakerRisk({
+					nightStartMs: since.getTime(),
+					night: algorithm,
+					total: root,
+					marks: [
+						{
+							conditionId: h.conditionId,
+							closed: false,
+							tokens: [{ tokenId: "101" }, { tokenId: "102" }],
+							outcomePrices: [0.5, 0.5],
+						},
+					],
+				});
+				expect(risk.openCostUsd).toBeCloseTo(costA + costB, 8);
+				expect(risk.unmarkedShares).toBe(0);
+			}
+			for (const exposure of reads) {
+				const totals = (token: string) =>
+					exposure
+						.filter((r) => r.token_id === token)
+						.reduce(
+							(sum, r) => ({
+								shares: sum.shares + r.executed_shares,
+								cost: sum.cost + r.executed_usdc,
+							}),
+							{ shares: 0, cost: 0 },
+						);
+				expect(totals("101").shares).toBeCloseTo(sharesA, 8);
+				expect(totals("101").cost).toBeCloseTo(costA, 8);
+				expect(totals("102").shares).toBeCloseTo(sharesB, 8);
+				expect(totals("102").cost).toBeCloseTo(costB, 8);
+				if (sharesA === 20)
+					expect(totals("101").shares - totals("102").shares).toBeCloseTo(
+						17.407407,
+						8,
+					);
+			}
+		};
+		const later = [
+			{ shares: 6, cost: 4.68, token: "102" },
+			{ shares: 5, cost: 3.7, token: "102" },
+			{ shares: 5, cost: 1.2, token: "101" },
+			{ shares: 5, cost: 1, token: "101" },
+		];
+		for (let batch = 0; batch < 2; batch++) {
+			if (batch === 1) {
+				for (const [index, fill] of later.entries()) {
+					const order = `later-${h.account}-${index}`;
+					const id = await seedLegacy(
+						"canceled",
+						{ token_id: fill.token },
+						order,
+					);
+					rows.push({ id, order, ...fill });
+				}
+			}
+			for (let retry = 0; retry < 2; retry++) {
+				for (const row of rows) {
+					// These values model authenticated exact-order attributed trade receipts;
+					// a cancel acknowledgement alone supplies none of them.
+					await h.ledger.updateStatus({
+						client_order_id: row.id,
+						order_id: row.order,
+						status: row.token === "102" ? "canceled" : "filled",
+						total_shares: row.shares,
+						fill_price: row.cost / row.shares,
+						filled_size_usdc: row.cost,
+						realized_fill_source: "clob_associated_trades",
+						...(row.token === "102"
+							? { final_order_observation: final(row.order, row.cost) }
+							: {}),
+					});
+				}
+				if (batch === 0) {
+					await assertExposure(20, 4.3, 2.592593, 1.892593);
+				} else {
+					await assertExposure(30, 6.5, 13.592593, 10.272593);
+				}
+				expect(
+					await listMakerRecoveryPage({
+						billingAccountId: h.account,
+						mode: "live",
+					}),
+				).toEqual([]);
+				expect(await listUnresolvedMakerAccounts()).not.toContainEqual({
+					billingAccountId: h.account,
+					mode: "live",
+				});
+			}
+		}
+	});
+
 	async function pendingOrder() {
 		const h = await harness();
 		const quote = h.quote("101", "0");
@@ -550,6 +822,107 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			});
 		return { ...h, clientOrderId, orderId, marker, read, snapshot };
 	}
+
+	it("merges authenticated liveness observations monotonically in both ledger writers", async () => {
+		const h = await pendingOrder();
+		const first = {
+			...h.marker,
+			restingObservedAtMs: 2000,
+			nonRestingObservedAtMs: 1000,
+		};
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: first,
+		});
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "partial",
+			fill_accounting_pending: { ...h.marker, restingObservedAtMs: 3000 },
+		});
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: {
+				...h.marker,
+				restingObservedAtMs: 1500,
+				nonRestingObservedAtMs: 2500,
+			},
+		});
+		expect((await h.read())?.attributes?.fill_accounting_pending).toMatchObject(
+			{
+				restingObservedAtMs: 3000,
+				nonRestingObservedAtMs: 2500,
+			},
+		);
+		await expect(
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "filled",
+				total_shares: 5,
+				fill_price: 0.47,
+				filled_size_usdc: 2.35,
+				realized_fill_source: "paper_order_receipt",
+				fill_accounting_resolution: {
+					expectedPending: first,
+					matchedShares: 5,
+					complete: true,
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		await expect(
+			h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: { ...h.marker, restingObservedAtMs: -1 },
+			}),
+		).rejects.toThrow("fill_accounting_pending_invalid");
+		const resting = {
+			...h.marker,
+			restingObservedAtMs: 3000,
+			nonRestingObservedAtMs: 2500,
+		};
+		const complete = {
+			client_order_id: h.clientOrderId,
+			status: "filled" as const,
+			total_shares: 5,
+			fill_price: 0.47,
+			filled_size_usdc: 2.35,
+			realized_fill_source: "paper_order_receipt" as const,
+		};
+		await expect(
+			h.ledger.updateStatus({
+				...complete,
+				fill_accounting_resolution: {
+					expectedPending: resting,
+					matchedShares: 5,
+					complete: true,
+				},
+			}),
+		).rejects.toThrow("ledger_final_accounting_unconfirmed");
+		const terminal = { ...resting, nonRestingObservedAtMs: 4000 };
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "canceled",
+			fill_accounting_pending: terminal,
+		});
+		await h.ledger.updateStatus({
+			...complete,
+			fill_accounting_resolution: {
+				expectedPending: terminal,
+				matchedShares: 5,
+				complete: true,
+			},
+		});
+		// A duplicate terminal read may have a later liveness timestamp. It cannot
+		// reacquire accounting ownership after the same authenticated fill resolved.
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: { ...terminal, nonRestingObservedAtMs: 5000 },
+		});
+		expect((await h.read())?.attributes?.fill_accounting_pending).toBeNull();
+	});
 
 	it("atomically releases the quote slot, preserves the matched floor through partial and zero evidence, and resolves exact complete accounting", async () => {
 		const h = await pendingOrder();

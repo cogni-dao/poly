@@ -869,6 +869,124 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			matchedShares,
 			limitPrice: 0.7,
 		});
+	it("retains newer resting ownership over a saved canceled status when accounting is pending", async () => {
+		const h = harness([row({ status: "canceled" })], {
+			trades: async () =>
+				fills({
+					filledShares: 5,
+					filledUsdc: 3,
+					fillPrice: 0.6,
+					tradeIds: ["trade"],
+				}),
+		});
+		h.getOrderForTenant.mockRejectedValue(
+			Object.assign(pending(), { venueStatus: "partial" }),
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "canceled",
+			total_shares: 5,
+			fill_accounting_pending: {
+				matchedShares: 5,
+				restingObservedAtMs: NOW.getTime(),
+			},
+		});
+		expect(
+			h.updateStatus.mock.calls.every(
+				([update]) => update.fill_accounting_resolution === undefined,
+			),
+		).toBe(true);
+	});
+	it("recovers pre-marker canceled fills by exact order, including a partial without a dropped-poll warning, and retries cumulative totals", async () => {
+		// Four complete buys and one canceled partial. Discovery and accounting
+		// must not depend on the session having emitted a dropped-poll warning.
+		const executions = [
+			{ shares: 5, cost: 1.15 },
+			{ shares: 5, cost: 1.1 },
+			{ shares: 5, cost: 1 },
+			{ shares: 5, cost: 1.05 },
+			{ shares: 2.592593, cost: 1.892593 },
+		];
+		const rows = executions.map((_, index) =>
+			row({
+				status: "canceled",
+				client_order_id: `legacy-client-${index}`,
+				order_id: `legacy-order-${index}`,
+				attributes: {
+					...row().attributes,
+					token_id: index === 4 ? "opposing-token" : "111",
+					limit_price: index === 4 ? 0.73 : 0.23,
+				},
+			}),
+		);
+		const h = harness(rows, { closed: false });
+		h.deps.getOrderForTenant = vi.fn(async (_account, orderId) => {
+			const index = rows.findIndex((entry) => entry.order_id === orderId);
+			const execution = executions[index];
+			if (!execution) throw new Error("unexpected order");
+			throw pending(orderId, execution.shares);
+		});
+		h.deps.getOrderTradesForTenant = vi.fn(async (_account, orderId) => {
+			const index = rows.findIndex((entry) => entry.order_id === orderId);
+			const execution = executions[index];
+			if (!execution) throw new Error("unexpected order");
+			return fills({
+				orderId,
+				filledShares: execution.shares,
+				filledUsdc: execution.cost,
+				fillPrice: execution.cost / execution.shares,
+				tradeIds: [`trade-${index}`],
+				executionRole: "maker",
+			});
+		});
+		// Replaying a stale page must submit the same per-order cumulative
+		// accounting, never an added delta or another order's execution.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			h.updateStatus.mockClear();
+			await runReconcileOnce(h.deps);
+			const completed = h.updateStatus.mock.calls
+				.map(([update]) => update)
+				.filter((update) => update.fill_accounting_resolution !== undefined);
+			expect(completed).toHaveLength(5);
+			for (const [index, execution] of executions.entries()) {
+				expect(completed[index]).toMatchObject({
+					client_order_id: `legacy-client-${index}`,
+					order_id: `legacy-order-${index}`,
+					status: "filled",
+					total_shares: execution.shares,
+					filled_size_usdc: execution.cost,
+					realized_fill_source: "clob_associated_trades",
+					venue_fill_role: "maker",
+					fill_accounting_resolution: {
+						matchedShares: execution.shares,
+						complete: true,
+						expectedPending: { orderId: `legacy-order-${index}` },
+					},
+				});
+				expect(h.deps.getOrderTradesForTenant).toHaveBeenCalledWith(
+					"acct-1",
+					`legacy-order-${index}`,
+					{
+						market: COND,
+						afterSec:
+							Math.floor(Date.parse("2026-12-12T22:00:00Z") / 1000) - 300,
+					},
+				);
+			}
+			expect(
+				completed
+					.slice(0, 4)
+					.reduce((sum, update) => sum + Number(update.total_shares), 0),
+			).toBe(20);
+			expect(
+				completed
+					.slice(0, 4)
+					.reduce((sum, update) => sum + Number(update.filled_size_usdc), 0),
+			).toBeCloseTo(4.3, 6);
+			expect(20 - Number(completed[4]?.total_shares)).toBeCloseTo(17.407407, 6);
+		}
+		expect(h.readMarketClosed).not.toHaveBeenCalled();
+	});
 	it.each([0, 2, 5, 6])(
 		"retains the five-share floor while %s shares are indexed",
 		async (shares) => {

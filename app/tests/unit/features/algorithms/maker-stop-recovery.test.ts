@@ -82,6 +82,29 @@ function setup(
 }
 
 describe("maker stop delayed fill recovery", () => {
+	it("does not settle a newer partial pending receipt from an older cancel or an empty open-order snapshot", async () => {
+		const h = setup(5);
+		h.args.read.mockRejectedValue(
+			Object.assign(new Error("delayed tape"), {
+				name: "FillAccountingPendingError",
+				code: "fill_accounting_pending",
+				orderId: "venue",
+				matchedShares: 5,
+				venueStatus: "partial",
+			}),
+		);
+		expect(
+			await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+		).toBe(false);
+		expect(h.updateStatus).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				fill_accounting_pending: expect.objectContaining({
+					restingObservedAtMs: 5000,
+				}),
+			}),
+		);
+		expect(h.args.readTrades).not.toHaveBeenCalled();
+	});
 	it.each([0, 2, 6])(
 		"retains ownership with %s indexed shares against a five-share match",
 		async (shares) => {

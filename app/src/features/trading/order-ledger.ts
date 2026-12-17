@@ -74,6 +74,7 @@ import {
 } from "@/shared/util/token-identity";
 import {
 	FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+	isPendingResting,
 	mergeFillAccountingPending,
 	parseFillAccountingPending,
 	sameFillAccountingPending,
@@ -1948,6 +1949,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			incoming.latestMatchedIncreaseAtMs <=
 				resolved.latestMatchedIncreaseAtMs &&
 			incoming.limitPrice === resolved.limitPrice &&
+			(incoming.restingObservedAtMs ?? 0) <=
+				(resolved.restingObservedAtMs ?? 0) &&
 			(!incoming.quantityConflict || resolved.quantityConflict === true) &&
 			Number(current.shares ?? 0) >= resolved.matchedShares &&
 			Number(attributes?.filled_size_usdc) > 0
@@ -2754,7 +2757,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			afterHasOrderId?: boolean;
 			proof?: boolean;
 		}): Promise<LedgerRow[]> {
-			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
+			// A canceled status stamp is not authenticated final accounting. Reuse the
+			// global reconciler's proof predicate, including pre-marker canceled rows.
+			const recoverableRow = sql`(${pendingFillAccounting} OR (${pendingCutoffSql} AND ${unresolvedOrder}))`;
 			const rows = await runMakerReadTx((tx) =>
 				tx
 					.select()
@@ -2764,8 +2769,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
 							eq(polyCopyTradeFills.mode, opts.mode),
 							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-							sql`(${pendingFillAccounting} OR ${recoverableRow})`,
-							unresolvedOrder,
+							recoverableRow,
 							...(opts.after
 								? [
 										opts.proof
@@ -2803,7 +2807,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					.where(
 						and(
 							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-							sql`(${pendingFillAccounting} OR (${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${pendingCutoffSql} AND ${unresolvedOrder}))`,
+							sql`(${pendingFillAccounting} OR (${pendingCutoffSql} AND ${unresolvedOrder}))`,
 						),
 					)
 					.limit(100),
@@ -2994,6 +2998,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							resolution.matchedShares * 1e-9,
 						);
 						resolved =
+							!isPendingResting(marker) &&
 							resolution.complete === true &&
 							(input.status === "filled" || input.status === "canceled") &&
 							marker.matchedShares !== null &&
@@ -3151,6 +3156,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						(key) =>
 							sql`(jsonb_typeof((${value})->${key}) = 'null' OR (${numeric(value, key)} > 0 AND ${numeric(value, key)} <= ${Number.MAX_VALUE}::numeric))`,
 					);
+					const liveness = [
+						"restingObservedAtMs",
+						"nonRestingObservedAtMs",
+					].map(
+						(key) =>
+							sql`((${value})->${key} IS NULL OR (${numeric(value, key)} > 0 AND ${numeric(value, key)} <= ${Number.MAX_VALUE}::numeric))`,
+					);
 					const identities = (
 						[
 							"billingAccountId",
@@ -3164,7 +3176,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						(key) =>
 							sql`(jsonb_typeof((${value})->${key}) = 'string' AND (${value})->>${key} = ${marker[key]})`,
 					);
-					return sql`(jsonb_typeof(${value}) = 'object' AND ${sql.join([...numbers, ...identities], sql` AND `)}
+					return sql`(jsonb_typeof(${value}) = 'object' AND ${sql.join([...numbers, ...liveness, ...identities], sql` AND `)}
       AND (${numeric(value, "limitPrice")} IS NULL OR ${numeric(value, "limitPrice")} <= 1)
       AND ((${value})->'quantityConflict' IS NULL OR jsonb_typeof((${value})->'quantityConflict') = 'boolean')
       AND (${numeric(value, "matchedShares")} IS NULL OR (${numeric(value, "firstPositiveAtMs")} IS NOT NULL AND ${numeric(value, "latestMatchedIncreaseAtMs")} IS NOT NULL))
@@ -3182,6 +3194,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
      AND ${marker.firstPositiveAtMs}::numeric = ${numeric(resolved, "firstPositiveAtMs")}
      AND ${marker.latestMatchedIncreaseAtMs}::numeric <= ${numeric(resolved, "latestMatchedIncreaseAtMs")}
      AND ((${marker.limitPrice}::numeric IS NULL AND ${numeric(resolved, "limitPrice")} IS NULL) OR ${marker.limitPrice}::numeric = ${numeric(resolved, "limitPrice")})
+     AND ${marker.restingObservedAtMs ?? 0}::numeric <= COALESCE(${numeric(resolved, "restingObservedAtMs")},0)
      AND (NOT ${marker.quantityConflict === true} OR (${resolved})->>'quantityConflict' = 'true')
      AND (${polyCopyTradeFills.status} = 'filled' OR (${polyCopyTradeFills.status} = 'canceled' AND ${finalCancellationProven}))
      AND ${polyCopyTradeFills.attributes}->>'realized_fill_source' IN ('clob_associated_trades','paper_order_receipt')
@@ -3195,7 +3208,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
      'latestMatchedIncreaseAtMs',CASE WHEN ${marker.matchedShares ?? 0}::numeric > COALESCE(${priorShares},0)
       THEN NULLIF(GREATEST(COALESCE(${priorLatest},0),${marker.latestMatchedIncreaseAtMs ?? 0}::numeric),0)
       ELSE COALESCE(${priorLatest},${marker.latestMatchedIncreaseAtMs}::numeric) END
-    ) || CASE WHEN ${priorConflict} OR ${marker.quantityConflict === true} THEN jsonb_build_object('quantityConflict',true) ELSE '{}'::jsonb END`;
+    ) || CASE WHEN GREATEST(COALESCE(${numeric(stored, "restingObservedAtMs")},0),${marker.restingObservedAtMs ?? 0}::numeric)>0
+      THEN jsonb_build_object('restingObservedAtMs',GREATEST(COALESCE(${numeric(stored, "restingObservedAtMs")},0),${marker.restingObservedAtMs ?? 0}::numeric)) ELSE '{}'::jsonb END
+      || CASE WHEN GREATEST(COALESCE(${numeric(stored, "nonRestingObservedAtMs")},0),${marker.nonRestingObservedAtMs ?? 0}::numeric)>0
+      THEN jsonb_build_object('nonRestingObservedAtMs',GREATEST(COALESCE(${numeric(stored, "nonRestingObservedAtMs")},0),${marker.nonRestingObservedAtMs ?? 0}::numeric)) ELSE '{}'::jsonb END
+      || CASE WHEN ${priorConflict} OR ${marker.quantityConflict === true} THEN jsonb_build_object('quantityConflict',true) ELSE '{}'::jsonb END`;
 				await onHotPool(async (db, marks) => {
 					const [updated] = await db
 						.update(polyCopyTradeFills)
