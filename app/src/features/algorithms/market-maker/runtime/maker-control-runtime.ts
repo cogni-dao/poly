@@ -132,7 +132,9 @@ export function startMakerControlRuntime(deps: {
 	};
 	ledger: OrderLedger;
 	resolveVenue?: (account: string) => Promise<LedgerMode | null>;
-	checkControl?: (control: MakerRuntimeControl) => Promise<boolean>;
+	checkControls?: (
+		controls: MakerRuntimeControl[],
+	) => Promise<MakerRuntimeControl[]>;
 	executor(account: string, venue: LedgerMode): Promise<Executor>;
 }) {
 	const latestSlates = new Map<
@@ -907,12 +909,7 @@ export function startMakerControlRuntime(deps: {
 					performance.now() - readStarted > MAKER_CONTROL_READ_TIMEOUT_MS
 				)
 					return;
-				const eligibleRows: MakerRuntimeControl[] = [];
-				for (const row of rows) {
-					if (!deps.checkControl || (await deps.checkControl(row)))
-						eligibleRows.push(row);
-				}
-				rows = eligibleRows;
+				if (deps.checkControls) rows = await deps.checkControls(rows);
 				if (
 					!active() ||
 					performance.now() - readStarted > MAKER_CONTROL_READ_TIMEOUT_MS

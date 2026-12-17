@@ -3040,6 +3040,7 @@ function createContainer(): Container {
 					serviceDb,
 					getServiceReadDb(),
 				);
+				const experimentExecution = getPaperVenue().experiments;
 				const controlRuntime = startMakerControlRuntime({
 					environment: deployEnvironment,
 					leaderEpoch: epoch,
@@ -3047,9 +3048,13 @@ function createContainer(): Container {
 					current,
 					emit: (fields, message) => log.info(fields, message),
 					store: controlStore,
-					checkControl: (control) =>
-						getPaperVenue().experiments?.checkControl(control) ??
-						Promise.resolve(true),
+					...(experimentExecution
+						? {
+								checkControls: (
+									controls: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl[],
+								) => experimentExecution.checkControls(controls),
+							}
+						: {}),
 					ledger: orderLedger,
 					resolveVenue: (account) =>
 						executionVenueResolver(account).catch(() => null),

@@ -1355,7 +1355,14 @@ async function buildPaperOnlyExecutor(
 			(stage) => paperPlaceStaged(intent, stage, dispatchFence),
 		).catch(async (error: unknown) => {
 			const revision = intent.attributes?.preview_control_revision;
-			if (typeof revision === "number" && Number.isInteger(revision))
+			if (
+				typeof revision === "number" &&
+				Number.isInteger(revision) &&
+				!(
+					error instanceof Error &&
+					error.message === "preview_paper_action_reserved"
+				)
+			)
 				await paperVenue.experiments
 					?.stop(billingAccountId, revision, "safety")
 					.catch(() => {
@@ -1428,25 +1435,39 @@ async function buildPaperOnlyExecutor(
 				"Order was not dispatched: dispatch_fence",
 				"dispatch_fence",
 			);
-		const reservation = await paperVenue.experiments?.reserve(
-			billingAccountId,
-			intent,
-		);
+		const experiments = paperVenue.experiments;
+		const reservation = await experiments?.reserve(billingAccountId, intent, {
+			makerOnly:
+				intent.attributes?.allow_taker === undefined ||
+				intent.attributes.allow_taker === false,
+		});
 		const finalFence = () =>
 			(!reservation || Date.now() < reservation.deadlineAt) &&
 			(dispatchFence?.() ?? true);
 		const venueStartedAt = Date.now();
 		try {
-			const send = () =>
-				paperPlace({ ...intent, dispatch_fence: finalFence } as OrderIntent);
-			return reservation && paperVenue.experiments
-				? await paperVenue.experiments.dispatch(
-						billingAccountId,
-						intent,
-						reservation,
-						send,
-					)
-				: await send();
+			return await paperPlace({
+				...intent,
+				...(reservation
+					? {
+							dispatch_deadline_at_ms: Math.min(
+								intent.dispatch_deadline_at_ms ?? Infinity,
+								reservation.deadlineAt,
+							),
+						}
+					: {}),
+				dispatch_fence: finalFence,
+				...(reservation && experiments
+					? {
+							authorize_dispatch: () =>
+								experiments.authorizeDispatch(
+									billingAccountId,
+									intent,
+									reservation,
+								),
+						}
+					: {}),
+			} as OrderIntent);
 		} catch (error) {
 			if (error instanceof PaperDispatchFenceError)
 				throw new PolyTradeExecutorError(

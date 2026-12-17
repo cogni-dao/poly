@@ -255,6 +255,11 @@ export function createPaperVenue(deps: {
 		): Promise<PaperAccountIdentity> {
 			let row: Awaited<ReturnType<typeof readPaperConnection>>;
 			try {
+				if (deps.experiments) {
+					const historical =
+						await deps.experiments.resolveCleanupIdentity(billingAccountId);
+					if (historical) return historical;
+				}
 				row = await readPaperConnection(deps.db, billingAccountId);
 			} catch (err) {
 				throw new PaperAccountUnavailableError(
@@ -337,11 +342,12 @@ export function createPaperVenue(deps: {
 
 				// Enrolled maker callers already inserted this pending row. Exclude
 				// only that exact tenant-scoped commitment before adding it once.
-				const enrollment = options
-					? await authDb.execute(
-							sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} limit 1`,
-						)
-					: [];
+				const enrollment =
+					deps.experiments && options
+						? await authDb.execute(
+								sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} limit 1`,
+							)
+						: [];
 				const currentIntentFilter =
 					enrollment.length === 1 && options
 						? [ne(polyCopyTradeFills.clientOrderId, options.clientOrderId)]

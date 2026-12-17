@@ -8,7 +8,7 @@ import { MarketMakerControlPolicySchema } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import { hashCanonical } from "@/features/algorithms";
 import type { MakerRuntimeControl } from "@/features/algorithms/market-maker/runtime/maker-control-runtime";
-import { createAlgorithmApplyHandler } from "@/features/capability-plane/algorithm-control-handler";
+import { applySystemAlgorithmStop } from "@/features/capability-plane/algorithm-control-handler";
 
 import {
 	acceptedReservation,
@@ -26,6 +26,10 @@ export const paperExperimentCountedUsdc = sql<string>`case
   else greatest(${intendedReservation},${acceptedReservation}) end`;
 
 type Experiment = {
+	billing_account_id: string;
+	grant_valid: boolean;
+	unsafe: boolean;
+	first_order_completed: boolean;
 	owner_user_id: string;
 	connection_id: string;
 	environment: string;
@@ -45,10 +49,23 @@ export type PaperExperimentReservation = {
 
 export type PreviewPaperExperimentPort = {
 	assertVenue(account: string, venue: "paper" | "live"): Promise<void>;
-	checkControl(control: MakerRuntimeControl): Promise<boolean>;
+	checkControls(
+		controls: MakerRuntimeControl[],
+	): Promise<MakerRuntimeControl[]>;
+	resolveCleanupIdentity(account: string): Promise<{
+		connectionId: string;
+		funderAddress: `0x${string}`;
+		seedUsdc: string;
+	} | null>;
+	authorizeDispatch(
+		account: string,
+		intent: OrderIntent,
+		reservation: PaperExperimentReservation,
+	): Promise<void>;
 	reserve(
 		account: string,
 		intent: OrderIntent,
+		authority: { makerOnly: boolean },
 	): Promise<PaperExperimentReservation | null>;
 	dispatch(
 		account: string,
@@ -62,23 +79,44 @@ export type PreviewPaperExperimentPort = {
 /** Dedicated experiment containment. Ordinary tenants retain their existing policy. */
 export function createPreviewPaperExperimentExecution(deps: {
 	db: Database;
+	readDb?: Database;
+	systemPrincipalId: string;
 	environment: string | undefined;
 }): PreviewPaperExperimentPort {
 	const startedAt = Date.now();
 	const allowedEnvironment = () =>
 		deps.environment === "preview" || deps.environment === "local";
-	const read = async (tx: Pick<Database, "execute">, account: string) => {
+	const readMany = async (
+		tx: Pick<Database, "execute">,
+		accounts: string[],
+	) => {
+		if (accounts.length === 0) return [];
+		if (accounts.length > 100)
+			throw new Error("experiment_control_batch_too_large");
 		const rows = await tx.execute(sql`select e.*,
       (b.owner_user_id=e.owner_user_id and w.created_by_user_id=e.owner_user_id
        and w.custodial_consent_actor_kind='agent' and w.custodial_consent_actor_id=e.owner_user_id
        and w.kind='paper' and w.revoked_at is null and w.paper_seed_usdc=10000
-       and (select count(*) from poly_wallet_connections a where a.billing_account_id=e.billing_account_id and a.revoked_at is null)=1) as identity_valid
+       and (select count(*) from poly_wallet_connections a where a.billing_account_id=e.billing_account_id and a.revoked_at is null)=1) as identity_valid,
+       exists(select 1 from poly_wallet_grants g where g.billing_account_id=e.billing_account_id and g.wallet_connection_id=e.connection_id
+         and g.revoked_at is null and g.expires_at=e.stop_at and g.expires_at>now() and g.created_by_user_id=e.owner_user_id
+         and g.per_order_usdc_cap>0 and g.per_order_usdc_cap<=8 and g.daily_usdc_cap>0 and g.daily_usdc_cap<=10000
+         and g.scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[]) as grant_valid,
+       exists(select 1 from poly_copy_trade_fills f where f.billing_account_id=e.billing_account_id and f.mode='paper'
+         and f.attributes->>'preview_dispatch_reserved'='true' and f.status='error') as unsafe,
+       exists(select 1 from poly_copy_trade_fills f where f.billing_account_id=e.billing_account_id and f.mode='paper'
+         and f.client_order_id=e.reserved_action_key and (f.order_id is not null or f.status<>'pending')) as first_order_completed
       from poly_paper_experiments e
       left join billing_accounts b on b.id=e.billing_account_id
       left join poly_wallet_connections w on w.id=e.connection_id and w.billing_account_id=e.billing_account_id
-      where e.billing_account_id=${account} limit 1`);
-		return (rows as unknown as Experiment[])[0] ?? null;
+      where e.billing_account_id in (${sql.join(
+				accounts.map((account) => sql`${account}`),
+				sql`,`,
+			)}) limit 100`);
+		return rows as unknown as Experiment[];
 	};
+	const read = async (tx: Pick<Database, "execute">, account: string) =>
+		(await readMany(tx, [account]))[0] ?? null;
 	const valid = (row: Experiment) =>
 		allowedEnvironment() &&
 		row.environment === deps.environment &&
@@ -93,10 +131,12 @@ export function createPreviewPaperExperimentExecution(deps: {
 		revision,
 		reason,
 	) => {
+		if (!deps.systemPrincipalId)
+			throw new Error("experiment_system_actor_missing");
 		await deps.db.transaction(async (tx) => {
 			const enrollment = await read(tx, account);
 			if (!enrollment) return;
-			const result = await createAlgorithmApplyHandler(enrollment.environment)(
+			const result = await applySystemAlgorithmStop(
 				tx,
 				{
 					action: "disable",
@@ -105,22 +145,43 @@ export function createPreviewPaperExperimentExecution(deps: {
 					expected_revision: revision,
 					idempotency_key: `experiment-stop:${revision}:${reason}`,
 				},
-				{
-					accountId: account,
-					principalId: enrollment.owner_user_id,
-					access: { accessKind: "owner", grantId: null },
-				},
+				enrollment.environment,
+				{ accountId: account, systemPrincipalId: deps.systemPrincipalId },
 			);
 			if (result.status !== "ok" && result.status !== "conflict")
 				throw new Error("experiment_stop_failed");
 		});
 	};
 
+	const authorizeDispatch: PreviewPaperExperimentPort["authorizeDispatch"] =
+		async (account, intent, reservation) => {
+			// Only database work is protected by this transaction. Its committed result
+			// is consumed immediately before native HTTP dispatch, after preflight.
+			await deps.db.transaction(async (tx) => {
+				await tx.execute(
+					sql`select pg_advisory_xact_lock(hashtext(${account}))`,
+				);
+				const row = await read(tx, account);
+				if (
+					!row ||
+					!valid(row) ||
+					!row.grant_valid ||
+					(row.stop_policy === "first_order" &&
+						row.reserved_action_key !== intent.client_order_id)
+				)
+					throw new Error("preview_paper_authority_changed");
+				const controls = await tx.execute(
+					sql`select 1 from poly_algorithm_controls where billing_account_id=${account} and environment=${row.environment} and algorithm_id='poly.market-maker.two-sided' and desired_enabled=1 and revision=${reservation.revision} for share`,
+				);
+				if (controls.length !== 1)
+					throw new Error("preview_paper_authority_changed");
+			});
+		};
 	return {
 		stop,
+		authorizeDispatch,
 		async assertVenue(account, venue) {
 			const row = await read(deps.db, account);
-			// Retired/expired experiments still need their paper cancellation reader.
 			if (
 				row &&
 				(venue !== "paper" ||
@@ -129,62 +190,78 @@ export function createPreviewPaperExperimentExecution(deps: {
 			)
 				throw new Error("preview_paper_venue_required");
 		},
-		async checkControl(control) {
-			const row = await read(deps.db, control.billingAccountId);
-			if (!row || !control.desiredEnabled) return true;
-			const assignment = hashCanonical({
-				algorithmId: control.algorithmId,
-				config: control.config,
-				riskStartMs: control.riskStart.getTime(),
-			});
-			const grant = await deps.db.execute(
-				sql`select exists(select 1 from poly_copy_trade_fills f where f.billing_account_id=${control.billingAccountId} and f.mode='paper' and f.attributes->>'preview_dispatch_reserved'='true' and f.status='error') as unsafe from poly_wallet_grants where billing_account_id=${control.billingAccountId} and wallet_connection_id=${row.connection_id} and revoked_at is null and expires_at > now() and expires_at=${new Date(row.stop_at).toISOString()}::timestamptz and created_by_user_id=${row.owner_user_id} and per_order_usdc_cap > 0 and per_order_usdc_cap<=8 and daily_usdc_cap > 0 and daily_usdc_cap<=10000 and scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[] limit 1`,
+		async resolveCleanupIdentity(account) {
+			const rows =
+				await deps.db.execute(sql`select w.id,w.funder_address,w.paper_seed_usdc from poly_paper_experiments e
+				join poly_wallet_connections w on w.id=e.connection_id and w.billing_account_id=e.billing_account_id
+				join billing_accounts b on b.id=e.billing_account_id and b.owner_user_id=e.owner_user_id
+				where e.billing_account_id=${account} and e.environment=${deps.environment ?? ""} and w.kind='paper'
+				and w.created_by_user_id=e.owner_user_id and w.custodial_consent_actor_kind='agent'
+				and w.custodial_consent_actor_id=e.owner_user_id limit 1`);
+			const row = (
+				rows as unknown as Array<{
+					id: string;
+					funder_address: string | null;
+					paper_seed_usdc: string | null;
+				}>
+			)[0];
+			return allowedEnvironment() &&
+				row?.funder_address &&
+				row.paper_seed_usdc !== null
+				? {
+						connectionId: row.id,
+						funderAddress: row.funder_address as `0x${string}`,
+						seedUsdc: row.paper_seed_usdc,
+					}
+				: null;
+		},
+		async checkControls(controls) {
+			if (!allowedEnvironment()) return controls;
+			const rows = await readMany(
+				deps.readDb ?? deps.db,
+				controls.map((control) => control.billingAccountId),
 			);
-			const reason =
-				!valid(row) ||
-				row.assignment_id !== assignment ||
-				grant.length !== 1 ||
-				(grant as unknown as Array<{ unsafe: boolean }>)[0]?.unsafe
-					? "authority"
-					: control.updatedAt.getTime() < startedAt
-						? "restart"
-						: row.stop_policy === "first_order" &&
-								row.reserved_action_key !== null
-							? "first_order"
-							: null;
-			if (reason) {
-				await stop(control.billingAccountId, control.revision, reason);
-				return false;
-			}
-			return true;
+			const enrolled = new Map(
+				rows.map((row) => [row.billing_account_id, row]),
+			);
+			const refusals: Array<{ control: MakerRuntimeControl; reason: string }> =
+				[];
+			const eligible = controls.filter((control) => {
+				const row = enrolled.get(control.billingAccountId);
+				if (!row || !control.desiredEnabled) return true;
+				const assignment = hashCanonical({
+					algorithmId: control.algorithmId,
+					config: control.config,
+					riskStartMs: control.riskStart.getTime(),
+				});
+				const reason =
+					!valid(row) ||
+					!row.grant_valid ||
+					row.unsafe ||
+					row.assignment_id !== assignment
+						? "authority"
+						: control.updatedAt.getTime() < startedAt
+							? "restart"
+							: row.stop_policy === "first_order" &&
+									row.reserved_action_key !== null &&
+									row.first_order_completed
+								? "first_order"
+								: null;
+				if (reason) refusals.push({ control, reason });
+				return !reason;
+			});
+			await Promise.all(
+				refusals.map(({ control, reason }) =>
+					stop(control.billingAccountId, control.revision, reason),
+				),
+			);
+			return eligible;
 		},
 		async dispatch(account, intent, reservation, send) {
-			// The reservation committed before this transaction. Keep account changes,
-			// disable and grant revocation behind the final native submission fence.
-			return deps.db.transaction(async (tx) => {
-				await tx.execute(
-					sql`select pg_advisory_xact_lock(hashtext(${account}))`,
-				);
-				const row = await read(tx, account);
-				if (
-					!row ||
-					!valid(row) ||
-					(row.stop_policy === "first_order" &&
-						row.reserved_action_key !== intent.client_order_id)
-				)
-					throw new Error("preview_paper_authority_changed");
-				const controls = await tx.execute(
-					sql`select 1 from poly_algorithm_controls where billing_account_id=${account} and environment=${row.environment} and algorithm_id='poly.market-maker.two-sided' and desired_enabled=1 and revision=${reservation.revision} for share`,
-				);
-				const grants = await tx.execute(
-					sql`select daily_usdc_cap, per_order_usdc_cap from poly_wallet_grants where billing_account_id=${account} and wallet_connection_id=${row.connection_id} and revoked_at is null and expires_at > now() and expires_at=${new Date(row.stop_at).toISOString()}::timestamptz and created_by_user_id=${row.owner_user_id} and per_order_usdc_cap > 0 and per_order_usdc_cap<=8 and daily_usdc_cap > 0 and daily_usdc_cap<=10000 and scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[] order by created_at desc limit 1 for share`,
-				);
-				if (controls.length !== 1 || grants.length !== 1)
-					throw new Error("preview_paper_authority_changed");
-				return send();
-			});
+			await authorizeDispatch(account, intent, reservation);
+			return send();
 		},
-		async reserve(account, intent) {
+		async reserve(account, intent, authority) {
 			return deps.db.transaction(async (tx) => {
 				await tx.execute(
 					sql`select pg_advisory_xact_lock(hashtext(${account}))`,
@@ -197,7 +274,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 					!Number.isInteger(revision) ||
 					intent.side !== "BUY" ||
 					intent.attributes?.placement !== "limit" ||
-					intent.attributes?.allow_taker === true ||
+					authority.makerOnly !== true ||
 					!Number.isFinite(intent.size_usdc) ||
 					intent.size_usdc <= 0 ||
 					intent.size_usdc > 8
