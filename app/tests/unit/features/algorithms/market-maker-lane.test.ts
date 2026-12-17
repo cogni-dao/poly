@@ -6822,5 +6822,285 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 		await disarmedLane.setExecution(true);
 		await disarmedLane.stop("handover");
 		expect(runtimeRows.get(COND_DISARMED)?.phase).toBe("disarmed");
+
+		// Warm-active promotion reservation vs prepared kickoff race (maxMarkets = 1):
+		// a restored prepared market going live during promotePendingWarm awaits must not steal the slot
+		// or cause the warm-active live market to be orphan-cancelled.
+		const COND_RACE_WARM =
+			"0xeeee2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186719";
+		const COND_RACE_PREP =
+			"0xffff2abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186720";
+		const raceNow = 1_700_200_000_000;
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_RACE_WARM,
+			controlRevision: 11,
+			configHash: "cfg-race",
+			plannerDigest: "dig-race",
+			phase: "active",
+			eventId: "evt-race-warm",
+			eventSlug: "nba-race-warm-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: raceNow - 120_000,
+			endMs: raceNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: raceNow - 600_000,
+			enteredAtMs: raceNow - 120_000,
+			spentUntilMs: raceNow + 10_000_000,
+			expiresAt: new Date(raceNow + 10_000_000),
+		});
+		await stateStore.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_RACE_PREP,
+			controlRevision: 11,
+			configHash: "cfg-race",
+			plannerDigest: "dig-race",
+			phase: "prepared",
+			eventId: "evt-race-prep",
+			eventSlug: "nba-race-prep-2026-12-16",
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: raceNow + 60_000,
+			endMs: raceNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: raceNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(raceNow + 10_000_000),
+		});
+		let releaseWarmRefresh!: () => void;
+		const warmRefreshGate = new Promise<void>((resolve) => {
+			releaseWarmRefresh = resolve;
+		});
+		let prepPeriod: string | null = null;
+		let prepGameCb: (() => void) | undefined;
+		const raceStarted: Array<{ conditionId: string; adopt?: boolean }> = [];
+		const raceOrphans: string[] = [];
+		let warmStopSelf = false;
+		let raceTickClock = raceNow;
+		let scheduledTick: (() => void) | undefined;
+		const makeRaceMarket = (
+			conditionId: string,
+			eventId: string,
+			eventSlug: string,
+			startMs: number,
+			endMs: number,
+			period: string | null,
+		): MarketMakerGameMarket => ({
+			conditionId,
+			eventId,
+			eventSlug,
+			marketSlug: `${eventSlug}-ml`,
+			sportTag: "nba",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			tokens: TOKENS,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			liquidityUsd: 15_000,
+			bestBid: 0.48,
+			bestAsk: 0.5,
+			volumeUsd: 10_000,
+			endDate: new Date(endMs).toISOString(),
+			state: {
+				teams: [],
+				period,
+				ended: false,
+				score: null,
+				startedAt: new Date(startMs).toISOString(),
+				finishedAt: null,
+				sport: "nba",
+			},
+		});
+		const raceLane = startMarketMakerLane({
+			lane: { ...LANE, lane: "candidate-a:r11", maxMarkets: 1 },
+			now: () => raceTickClock,
+			stateStore,
+			controlStore: { getObservation: async () => null },
+			controlRevision: 11,
+			configHash: "cfg-race",
+			plannerDigest: "dig-race",
+			listUniverse: async () => ({
+				markets: [],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => {
+				if (a.conditionId === COND_RACE_WARM) {
+					return {
+						current: () => ({
+							conditionId: COND_RACE_WARM,
+							tokens: TOKENS.map((token) => ({
+								...token,
+								book: {
+									...required(top(token.tokenId, 0.45, 0.5).book),
+									observedAtMs: raceTickClock,
+								},
+								metadata: { ...RULES, observedAtMs: raceTickClock },
+							})),
+							game: withNormalizedLifecycle(
+								makeRaceMarket(
+									COND_RACE_WARM,
+									"evt-race-warm",
+									"nba-race-warm-2026-12-16",
+									raceNow - 120_000,
+									raceNow + 3_600_000,
+									"1Q",
+								),
+								raceTickClock,
+							).state,
+						}),
+						gameObservation: () => ({
+							observedAtMs: raceTickClock,
+							market: null,
+						}),
+						subscribe: () => () => {},
+						refresh: () => warmRefreshGate,
+						stop: () => {},
+					};
+				}
+				const prepMarket = () =>
+					withNormalizedLifecycle(
+						makeRaceMarket(
+							COND_RACE_PREP,
+							"evt-race-prep",
+							"nba-race-prep-2026-12-16",
+							raceNow + 60_000,
+							raceNow + 3_600_000,
+							prepPeriod,
+						),
+						raceTickClock,
+					);
+				return {
+					current: () => ({
+						conditionId: COND_RACE_PREP,
+						tokens: TOKENS.map((token) => ({
+							...token,
+							book: {
+								...required(top(token.tokenId, 0.45, 0.5).book),
+								observedAtMs: raceTickClock,
+							},
+							metadata: { ...RULES, observedAtMs: raceTickClock },
+						})),
+						game: prepMarket().state,
+					}),
+					gameObservation: () => ({
+						observedAtMs: raceTickClock,
+						market: prepMarket(),
+					}),
+					subscribe: () => () => {},
+					subscribeGame: (cb) => {
+						prepGameCb = cb;
+						return () => {
+							prepGameCb = undefined;
+						};
+					},
+					refresh: async () => {},
+					stop: () => {},
+				};
+			},
+			startJob: (a, _f, _b, hooks) => {
+				raceStarted.push({
+					conditionId: a.conditionId,
+					adopt: hooks?.adoptRestingOrders,
+				});
+				return {
+					state: () => (warmStopSelf ? "stopped" : "resting"),
+					stop: async () => {},
+				};
+			},
+			cancelMarketOrders: async (cid) => {
+				raceOrphans.push(cid);
+			},
+			captureExecution: () => () => true,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((fn: () => void) => {
+				scheduledTick = fn;
+				return 1 as unknown as ReturnType<typeof setTimeout>;
+			}) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		const execPromise = raceLane.setExecution(true);
+		await new Promise((r) => setTimeout(r, 0));
+		// While promotePendingWarm awaits warmRefreshGate, prepared candidate transitions live.
+		raceTickClock = raceNow + 65_000;
+		prepPeriod = "1Q";
+		prepGameCb?.();
+		releaseWarmRefresh();
+		await execPromise;
+		await new Promise((r) => setTimeout(r, 0));
+		expect(raceStarted).toEqual([{ conditionId: COND_RACE_WARM, adopt: true }]);
+		expect(raceOrphans).toEqual([]);
+		expect(runtimeRows.get(COND_RACE_PREP)?.phase).toBe("disarmed");
+
+		// Self-stopped session cleanup in tick() must transition poly_maker_runtime_state from active -> spent
+		// so a subsequent restart does not re-adopt it.
+		warmStopSelf = true;
+		expect(scheduledTick).toBeTypeOf("function");
+		scheduledTick?.();
+		await new Promise((r) => setTimeout(r, 10));
+		await raceLane.stop("handover");
+		expect(runtimeRows.get(COND_RACE_WARM)?.phase).toBe("spent");
+
+		const postSelfStopStarted: string[] = [];
+		const postSelfStopLane = startMarketMakerLane({
+			lane: { ...LANE, lane: "candidate-a:r11", maxMarkets: 1 },
+			now: () => raceTickClock,
+			stateStore,
+			controlStore: { getObservation: async () => null },
+			controlRevision: 11,
+			configHash: "cfg-race",
+			plannerDigest: "dig-race",
+			listUniverse: async () => ({
+				markets: [],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: () => {
+				throw new Error("should not create feed for spent market");
+			},
+			startJob: (a) => {
+				postSelfStopStarted.push(a.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			} as never,
+			selectEveryMs: 60_000,
+			setTimeout: ((_fn: () => void) =>
+				0 as unknown as ReturnType<
+					typeof setTimeout
+				>) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await postSelfStopLane.setExecution(true);
+		expect(postSelfStopStarted).toEqual([]);
+		await postSelfStopLane.stop("handover");
 	});
 });

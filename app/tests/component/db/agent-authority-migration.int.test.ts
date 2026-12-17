@@ -734,6 +734,10 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 					policyname: "poly_maker_quant_telemetry_read",
 				},
 				{
+					tablename: "poly_maker_runtime_state",
+					policyname: "poly_maker_runtime_state_read",
+				},
+				{
 					tablename: "poly_market_delta_rows",
 					policyname: "poly_market_delta_rows_delegated_select",
 				},

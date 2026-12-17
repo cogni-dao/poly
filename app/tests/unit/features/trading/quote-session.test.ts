@@ -3138,4 +3138,69 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		expect(hPaper.updateStatusCalls).toHaveLength(0);
 		await hPaper.session.stop();
 	});
+
+	it("does not fire frameCancels on adopted orders before first refreshAccount admits (FIRST_READ_ADMITS)", async () => {
+		const accountRead = deferred();
+		const frameCancels = vi.fn(
+			({ ownOrders }: { ownOrders: readonly { orderId: string }[] }) =>
+				ownOrders.length > 0
+					? decision({
+							signature: "frame-cancel",
+							orders: [],
+						})
+					: null,
+		);
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [
+				{
+					client_order_id: "coid-adopt-guard",
+					fill_id: "old:1001:0:1",
+					order_id: "ord-adopt-guard",
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(900_000),
+					mode: "live",
+					limit_price: 0.48,
+					quote_level: "0",
+					size_usdc: 2.4,
+				},
+			],
+			orderReads: {
+				"ord-adopt-guard": {
+					found: {
+						status: "open",
+						order_id: "ord-adopt-guard",
+						client_order_id: "coid-adopt-guard",
+						filled_size_usdc: 0,
+						total_shares: 0,
+					},
+				} as never,
+			},
+			refreshAccount: () => accountRead.promise,
+			frameCancels,
+			decide: () => decision({ signature: "keep", orders: [quote(A, 0.48)] }),
+		});
+		await h.session.idle();
+		// synchronize() completed and adopted ord-adopt-guard, while refreshAccount is still pending.
+		expect(h.session.ownOrders().map((o) => o.orderId)).toEqual([
+			"ord-adopt-guard",
+		]);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await flush();
+		expect(frameCancels).not.toHaveBeenCalled();
+		expect(h.log.some((entry) => entry.startsWith("cancel:"))).toBe(false);
+
+		accountRead.resolve();
+		await flush();
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await flush();
+		expect(frameCancels).toHaveBeenCalledTimes(1);
+		await h.session.stop("handover");
+	});
 });

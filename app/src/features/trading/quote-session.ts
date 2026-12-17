@@ -1407,7 +1407,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 * when this bumps `cancelEpoch` after their decide.
 	 */
 	function runFrameCancels(trigger: QuoteTrigger): void {
-		if (!deps.frameCancels || stopping || needsSync) return;
+		if (!deps.frameCancels || stopping || needsSync || !admitted) return;
 		const startMs = deps.now();
 		const candidates = owned.filter(
 			(order) =>
