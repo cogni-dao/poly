@@ -106,6 +106,7 @@ export function summarize(entry, pnl, control, start, end) {
 		if (
 			row.algorithmId === algorithm &&
 			observation.observedRevision === row.revision &&
+			observation.availabilityReason === null &&
 			(stopped || fresh) &&
 			typeof observation.status === "string"
 		)

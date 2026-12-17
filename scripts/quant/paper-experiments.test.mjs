@@ -60,13 +60,44 @@ const controls = {
 			revision: 1,
 			desiredEnabled: false,
 			stopStatus: "confirmed",
-			observation: { observedRevision: 1, observedAt: end, status: "STOPPED" },
+			observation: {
+				observedRevision: 1,
+				observedAt: end,
+				status: "STOPPED",
+				availabilityReason: null,
+				freshUntil: null,
+			},
 		},
 	],
 };
 assert.match(
 	summarize(entry, pnl, controls, start, end),
 	/0 USDC trading \(no settled sample\).*fills 0.*STOPPED/,
+);
+assert.match(
+	summarize(
+		entry,
+		pnl,
+		{
+			...controls,
+			algorithms: [
+				{
+					...controls.algorithms[0],
+					desiredEnabled: true,
+					stopStatus: null,
+					observation: {
+						observedRevision: 1,
+						status: "ENABLED",
+						freshUntil: end,
+						availabilityReason: "future_timestamp",
+					},
+				},
+			],
+		},
+		start,
+		end,
+	),
+	/0 USDC trading \(no settled sample\).*fills 0.*\| unknown \|/,
 );
 assert.match(
 	summarize(
