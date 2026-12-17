@@ -419,10 +419,7 @@ function centralityTerm(
 	return config.oddsCentralityWeight * (4 * mid * (1 - mid));
 }
 
-function depthAndWallTerm(
-	safeLiq: number,
-	config: MarketRankerConfig,
-): number {
+function depthAndWallTerm(safeLiq: number, config: MarketRankerConfig): number {
 	if (!(safeLiq > 0)) return 0;
 	const cappedLiq =
 		config.liquidityCapUsd > 0
@@ -540,7 +537,7 @@ function resolveAdmissionTier(
 		return null;
 	}
 
-	if (sets.coreAllowed.has(pair)) return "core";
+	if (sets.coreAllowed.size === 0 || sets.coreAllowed.has(pair)) return "core";
 	return "major_fallback";
 }
 

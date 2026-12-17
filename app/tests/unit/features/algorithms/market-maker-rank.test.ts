@@ -358,7 +358,9 @@ describe("rankMarkets", () => {
 				{ conditionId: cid(5), strikes: 0 },
 			],
 		});
-		expect(r.ranked.map((m) => m.conditionId)).toEqual([2, 3, 4, 1, 5].map(cid));
+		expect(r.ranked.map((m) => m.conditionId)).toEqual(
+			[2, 3, 4, 1, 5].map(cid),
+		);
 		expect(r.ranked.map((m) => m.spreadCents)).toEqual([4, 7, 9, 1, null]);
 		expect(r.admit).toEqual([2, 3, 1].map(cid));
 
@@ -392,15 +394,9 @@ describe("rankMarkets", () => {
 			scoreMarket(nbaWall1c, NOW).score,
 		);
 		expect(
-			scoreMarket(
-				{ ...cbbTotal3c, bestBid: 0.49, bestAsk: 0.52 },
-				NOW,
-			).score,
+			scoreMarket({ ...cbbTotal3c, bestBid: 0.49, bestAsk: 0.52 }, NOW).score,
 		).toBeGreaterThan(
-			scoreMarket(
-				{ ...cbbTotal3c, bestBid: 0.21, bestAsk: 0.24 },
-				NOW,
-			).score,
+			scoreMarket({ ...cbbTotal3c, bestBid: 0.21, bestAsk: 0.24 }, NOW).score,
 		);
 		expect(
 			scoreMarket(
@@ -506,17 +502,35 @@ describe("rankMarkets", () => {
 			maxPriorScoreAbs: 1,
 		};
 		const neutral = scoreMarket(
-			{ ...equalDepthBase, eventSlug: "epl-a-b", sport: "soccer", bestBid: 0.48, bestAsk: 0.52 },
+			{
+				...equalDepthBase,
+				eventSlug: "epl-a-b",
+				sport: "soccer",
+				bestBid: 0.48,
+				bestAsk: 0.52,
+			},
 			NOW,
 			{ ...cappedConfig, leaguePriorCents: {} },
 		);
 		const posCapped = scoreMarket(
-			{ ...equalDepthBase, eventSlug: "epl-a-b", sport: "soccer", bestBid: 0.48, bestAsk: 0.52 },
+			{
+				...equalDepthBase,
+				eventSlug: "epl-a-b",
+				sport: "soccer",
+				bestBid: 0.48,
+				bestAsk: 0.52,
+			},
 			NOW,
 			cappedConfig,
 		);
 		const negCapped = scoreMarket(
-			{ ...equalDepthBase, eventSlug: "nba-a-b", sport: "nba", bestBid: 0.48, bestAsk: 0.52 },
+			{
+				...equalDepthBase,
+				eventSlug: "nba-a-b",
+				sport: "nba",
+				bestBid: 0.48,
+				bestAsk: 0.52,
+			},
 			NOW,
 			cappedConfig,
 		);
@@ -668,7 +682,9 @@ describe("rankMarkets", () => {
 		expect(new Set(res.admit)).toEqual(
 			new Set([1, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].map(cid)),
 		);
-		for (const rejectedId of [2, 3, 4, 5, 6, 7, 8, 9, 10, 23, 24, 25].map(cid)) {
+		for (const rejectedId of [2, 3, 4, 5, 6, 7, 8, 9, 10, 23, 24, 25].map(
+			cid,
+		)) {
 			expect(res.admit).not.toContain(rejectedId);
 		}
 
@@ -681,20 +697,40 @@ describe("rankMarkets", () => {
 			minMajorFallbackLiquidityUsd: 5_000,
 		};
 		expect(
-			isMarketAdmissibleForV1(cases[10] as MarketRankInput, NOW, overriddenConfig),
+			isMarketAdmissibleForV1(
+				cases[10] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
 		).toBe(false); // isp- slug override blocked
 		expect(
-			isMarketAdmissibleForV1(cases[14] as MarketRankInput, NOW, overriddenConfig),
+			isMarketAdmissibleForV1(
+				cases[14] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
 		).toBe(false); // dota2 override blocked
 		expect(
-			isMarketAdmissibleForV1(cases[15] as MarketRankInput, NOW, overriddenConfig),
+			isMarketAdmissibleForV1(
+				cases[15] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
 		).toBe(false); // nba:totals override blocked
 		expect(
-			isMarketAdmissibleForV1(cases[19] as MarketRankInput, NOW, overriddenConfig),
+			isMarketAdmissibleForV1(
+				cases[19] as MarketRankInput,
+				NOW,
+				overriddenConfig,
+			),
 		).toBe(false); // $3k fallback fails explicit $5k fallback override
+		expect(isMarketAdmissibleForV1(valid, NOW, overriddenConfig)).toBe(true); // core pair still admits at $3k
 		expect(
-			isMarketAdmissibleForV1(valid, NOW, overriddenConfig),
-		).toBe(true); // core pair still admits at $3k
+			isMarketAdmissibleForV1(valid, NOW, {
+				...MARKET_RANKER_CONFIG,
+				minLiquidityUsd: 10_000,
+			}),
+		).toBe(false); // empty coreAllowedMarketPairs reads uniform minLiquidityUsd
 	});
 
 	it("skips minVolumeUsd in admissionStage=pre_start while keeping $3k liquidity, spread, and odds gates across all sports (bug.5163, task.1791071115)", () => {
@@ -855,6 +891,55 @@ describe("rankMarkets", () => {
 				liquidityUsd: 500_000,
 				startedAtMs: NOW - 10 * 60_000,
 			},
+			// Additional >X+5 distractors (9 total > rank 6 cutoff): wide spread, late clock, empty sport/type
+			{
+				conditionId: cid(15),
+				eventSlug: "nba-wide-2026-12-15",
+				sport: "nba",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.45,
+				bestAsk: 0.54,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			{
+				conditionId: cid(16),
+				eventSlug: "cbb-late-2026-12-15",
+				sport: "cbb",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 80 * 60_000,
+			},
+			{
+				conditionId: cid(17),
+				eventSlug: "unknown-sport-2026-12-15",
+				sport: "   ",
+				marketType: "moneyline",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
+			{
+				conditionId: cid(18),
+				eventSlug: "unknown-type-2026-12-15",
+				sport: "soccer",
+				marketType: "",
+				negRisk: false,
+				volumeUsd: 5_000_000,
+				bestBid: 0.48,
+				bestAsk: 0.51,
+				liquidityUsd: 500_000,
+				startedAtMs: NOW - 10 * 60_000,
+			},
 		];
 		const res = rankMarkets({
 			markets: [heldValid, ...excludedDistractors],
@@ -936,9 +1021,16 @@ describe("rankMarkets", () => {
 			held: [],
 		});
 		expect(new Set(out.admit)).toEqual(
-			new Set(
-				[cid(1), cid(2), cid(7), cid(8), cid(9), cid(10), cid(11), cid(12)],
-			),
+			new Set([
+				cid(1),
+				cid(2),
+				cid(7),
+				cid(8),
+				cid(9),
+				cid(10),
+				cid(11),
+				cid(12),
+			]),
 		);
 		const nbaRow = out.ranked.find((m) => m.conditionId === cid(10));
 		expect(nbaRow?.priorCents).toBe(0.38);
