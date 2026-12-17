@@ -38,6 +38,7 @@
  */
 
 import type {
+	FillAccountingPending,
 	LedgerMode,
 	MakerExposureSnapshot,
 	MarketExposureRow,
@@ -47,7 +48,6 @@ import type {
 } from "@/features/trading";
 // Direct module import: the pure overlay without the barrel's DB-backed ledger.
 import {
-	pendingAccountingFill,
 	withSessionFillSnapshot,
 	withSessionFills,
 } from "@/features/trading/quote-session";
@@ -354,6 +354,32 @@ export function createMarketMakerRuntime(
 		return totals;
 	}
 
+	// Timing is a durable quantity fact even when conflict or missing price blocks exposure.
+	function restoreMatchedTiming(marker: FillAccountingPending): void {
+		const shares = marker.matchedShares;
+		const stamp = marker.latestMatchedIncreaseAtMs;
+		if (
+			shares === null ||
+			!Number.isFinite(shares) ||
+			shares <= 0 ||
+			stamp === null ||
+			!Number.isFinite(stamp) ||
+			stamp <= 0
+		)
+			return;
+		seenFillSharesByOrder.set(
+			marker.clientOrderId,
+			Math.max(seenFillSharesByOrder.get(marker.clientOrderId) ?? 0, shares),
+		);
+		lastFillAtByToken.set(
+			marker.tokenId,
+			Math.max(
+				lastFillAtByToken.get(marker.tokenId) ?? Number.NEGATIVE_INFINITY,
+				stamp,
+			),
+		);
+	}
+
 	function refreshAccount(): Promise<void> {
 		if (reading) return reading;
 		const startedAtMs = deps.now();
@@ -409,8 +435,7 @@ export function createMarketMakerRuntime(
 					);
 					if (included?.targetId !== deps.targetId) continue;
 					noteOrderAcknowledged(marker.clientOrderId);
-					const fill = pendingAccountingFill(marker);
-					if (fill) recordOwnFills([fill]);
+					restoreMatchedTiming(marker);
 				}
 				for (const contribution of snapshot.orderContributions) {
 					if (
@@ -420,6 +445,8 @@ export function createMarketMakerRuntime(
 						continue;
 					if (contribution.unresolved)
 						noteOrderAcknowledged(contribution.clientOrderId);
+					if (contribution.resolvedPending)
+						restoreMatchedTiming(contribution.resolvedPending);
 					const explained = Math.max(
 						snapshotSharesByOrder.get(contribution.clientOrderId) ?? 0,
 						seenFillSharesByOrder.get(contribution.clientOrderId) ?? 0,

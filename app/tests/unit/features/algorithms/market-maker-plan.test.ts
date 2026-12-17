@@ -34,6 +34,10 @@ import {
 	MARKET_MAKER_PLANNER_DIGEST,
 } from "@/features/algorithms/market-maker/runtime";
 import { createMarketMakerFactsFeed } from "@/features/algorithms/market-maker/runtime/lane/facts-feed";
+import type {
+	FillAccountingPending,
+	MakerExposureSnapshot,
+} from "@/features/trading";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
 const A = "1001";
@@ -3364,4 +3368,154 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		expect(afterNewFill.reason).toBe("filled_leg_pause");
 		expect(afterNewFill.orders.map((o) => o.tokenId)).toEqual([B]);
 	});
+	it.each(["conflict", "missing_price"] as const)(
+		"restores %s floor timing through peer completion without extending the real planner pause",
+		async (missing) => {
+			let nowMs = NOW + 21_000;
+			let shares = 2;
+			let complete = false;
+			let marker: FillAccountingPending = {
+				billingAccountId: "acct-timing",
+				mode: "live",
+				conditionId: CONDITION,
+				tokenId: A,
+				orderId: "order-timing",
+				clientOrderId: "client-timing",
+				matchedShares: 5,
+				limitPrice: missing === "missing_price" ? null : 0.47,
+				...(missing === "conflict" ? { quantityConflict: true } : {}),
+				firstPositiveAtMs: NOW + 10_000,
+				latestMatchedIncreaseAtMs: NOW + 20_000,
+			};
+			const snapshot = (): MakerExposureSnapshot => ({
+				billingAccountId: marker.billingAccountId,
+				mode: "live",
+				conditionId: CONDITION,
+				status: "available",
+				complete: true,
+				rows: [
+					{
+						target_id: "target-timing",
+						algorithm_id: "poly.market-maker.two-sided",
+						token_id: A,
+						executed_shares: shares,
+						executed_usdc: shares * 0.4,
+						open_orders: complete ? 0 : 1,
+					},
+				],
+				pending: complete ? [] : [marker],
+				orderContributions: [
+					{
+						clientOrderId: marker.clientOrderId,
+						orderId: marker.orderId,
+						tokenId: A,
+						targetId: "target-timing",
+						algorithmId: "poly.market-maker.two-sided",
+						createdAtMs: NOW,
+						unresolved: !complete,
+						resolvedPending: complete ? marker : null,
+						status: complete ? "filled" : "canceled",
+						positionLifecycle: "open",
+						positionIncluded: true,
+						shares,
+						costUsdc: shares * 0.4,
+						recordedShares: shares,
+						recordedCostUsdc: shares * 0.4,
+						recordedFillSource: "clob_associated_trades",
+					},
+				],
+			});
+			const runtime = createMarketMakerRuntime({
+				assignment: {
+					assignmentId: "timing",
+					billingAccountId: marker.billingAccountId,
+					createdByUserId: "user-timing",
+					conditionId: CONDITION,
+					tokens: [
+						{ tokenId: A, outcome: "Lakers" },
+						{ tokenId: B, outcome: "Celtics" },
+					],
+					config: { ...V1, inventoryCapShares: 20, filledLegPauseMs: 30_000 },
+				},
+				targetId: "target-timing",
+				implementationRevision: REVISION,
+				plannerDigest: "f".repeat(40),
+				requireRecoverySnapshot: true,
+				executionMode: "live",
+				now: () => nowMs,
+				readMarketExposure: async () => snapshot(),
+				facts: {
+					subscribe: () => () => {},
+					stop() {},
+					current: () => ({
+						conditionId: CONDITION,
+						tokens: [
+							token(A, "Lakers", 0.47, 0.49),
+							token(B, "Celtics", 0.51, 0.53),
+						].map((t) => ({
+							...t,
+							book: t.book && { ...t.book, observedAtMs: nowMs },
+							metadata: t.metadata && { ...t.metadata, observedAtMs: nowMs },
+						})),
+						game: {
+							startedAtMs: NOW - 60_000,
+							ended: false,
+							period: "Q2",
+							observedAtMs: nowMs,
+						},
+					}),
+				},
+			});
+			const decide = () =>
+				runtime.decide({
+					nowMs,
+					correlationId: "timing",
+					trigger: { reason: "book_change", observedAtMs: nowMs },
+					ownOrders: [],
+				});
+			await runtime.refreshAccount();
+			expect((await decide()).status).toBe("blocked");
+			// The same five matched shares become indexed at t40; no new match occurred.
+			complete = true;
+			shares = 5;
+			nowMs = NOW + 40_000;
+			await runtime.refreshAccount();
+			expect(
+				(await decide()).orders.map((order) => order.tokenId),
+			).not.toContain(A);
+			nowMs = NOW + 49_999;
+			await runtime.refreshAccount();
+			expect(
+				(await decide()).orders.map((order) => order.tokenId),
+			).not.toContain(A);
+			nowMs = NOW + 50_000;
+			expect((await decide()).orders.map((order) => order.tokenId)).toContain(
+				A,
+			);
+			// A genuine quantity increase beyond the restored floor still arms a fresh pause.
+			shares = 6;
+			complete = false;
+			nowMs = NOW + 55_000;
+			marker = {
+				...marker,
+				matchedShares: 6,
+				limitPrice: 0.47,
+				quantityConflict: false,
+				latestMatchedIncreaseAtMs: nowMs,
+			};
+			await runtime.refreshAccount();
+			expect(
+				(await decide()).orders.map((order) => order.tokenId),
+			).not.toContain(A);
+			nowMs = NOW + 84_999;
+			await runtime.refreshAccount();
+			expect(
+				(await decide()).orders.map((order) => order.tokenId),
+			).not.toContain(A);
+			nowMs = NOW + 85_000;
+			expect((await decide()).orders.map((order) => order.tokenId)).toContain(
+				A,
+			);
+		},
+	);
 });

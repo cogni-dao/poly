@@ -618,6 +618,7 @@ export function withSessionFillSnapshot(
 		const localVerifiedCost =
 			fill.verifiedCostUsdc ?? (fill.provisional ? 0 : fill.costUsdc);
 		if (
+			localVerifiedShares > shares + 1e-6 ||
 			(evidenceShares > localVerifiedShares + 1e-6 &&
 				evidenceCost < localVerifiedCost - 1e-6) ||
 			(evidenceShares < localVerifiedShares - 1e-6 &&
@@ -1250,12 +1251,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return true;
 	}
 
-	function markFillRecorded(clientOrderId: string): void {
+	function markFillRecorded(
+		clientOrderId: string,
+		resolvedAccounting = true,
+	): void {
 		const known = fills.get(clientOrderId);
 		if (known)
 			fills.set(clientOrderId, {
 				...known,
-				accountingConflict: false,
+				accountingConflict:
+					!resolvedAccounting && known.accountingConflict === true,
 				...(!known.provisional ? { recordedAtMs: deps.now() } : {}),
 			});
 	}
@@ -1455,6 +1460,80 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
+	/** Pending recovery retains quantity, consideration and timing already observed locally. */
+	function seedPendingFromLocal(
+		marker: FillAccountingPending,
+	): FillAccountingPending {
+		const previous = fills.get(marker.clientOrderId);
+		if (!previous) return marker;
+		if (
+			previous.tokenId !== marker.tokenId ||
+			(previous.orderId !== undefined && previous.orderId !== marker.orderId)
+		)
+			throw new Error("fill_accounting_pending_identity_mismatch");
+		const localFloor = Math.max(previous.shares, previous.verifiedShares ?? 0);
+		if (!(localFloor > 0)) return marker;
+		const floor = Math.max(localFloor, marker.matchedShares ?? 0);
+		const localAt = Math.max(
+			previous.observedAtMs,
+			previous.recovery?.latestMatchedIncreaseAtMs ?? 0,
+		);
+		const limitPrice = Math.max(
+			marker.limitPrice ?? 0,
+			previous.costUsdc / localFloor,
+			(previous.verifiedCostUsdc ?? 0) / localFloor,
+		);
+		return {
+			...marker,
+			matchedShares: floor,
+			limitPrice:
+				limitPrice > 0 && limitPrice <= 1 ? limitPrice : marker.limitPrice,
+			firstPositiveAtMs: Math.min(
+				marker.firstPositiveAtMs ?? localAt,
+				previous.recovery?.firstPositiveAtMs ?? localAt,
+			),
+			latestMatchedIncreaseAtMs:
+				localFloor >= (marker.matchedShares ?? 0)
+					? localAt
+					: marker.latestMatchedIncreaseAtMs,
+			...(previous.recovery?.quantityConflict || previous.accountingConflict
+				? { quantityConflict: true }
+				: {}),
+		};
+	}
+	function rememberPendingFill(marker: FillAccountingPending): void {
+		const previous = fills.get(marker.clientOrderId);
+		const fill = pendingAccountingFill({ ...marker, quantityConflict: false });
+		if (!fill) {
+			if (previous)
+				fills.set(marker.clientOrderId, {
+					...previous,
+					recovery: marker,
+					accountingConflict:
+						previous.accountingConflict || marker.quantityConflict === true,
+				});
+			return;
+		}
+		const verifiedShares =
+			previous?.verifiedShares ??
+			(previous?.provisional ? 0 : (previous?.shares ?? 0));
+		const verifiedCost =
+			previous?.verifiedCostUsdc ??
+			(previous?.provisional ? 0 : (previous?.costUsdc ?? 0));
+		fills.set(marker.clientOrderId, {
+			...fill,
+			recovery: marker,
+			verifiedShares,
+			verifiedCostUsdc: verifiedCost,
+			costUsdc: Math.max(
+				previous?.costUsdc ?? 0,
+				verifiedCost +
+					Math.max(0, fill.shares - verifiedShares) * (marker.limitPrice ?? 0),
+			),
+			accountingConflict:
+				previous?.accountingConflict || marker.quantityConflict === true,
+		});
+	}
 	function observePending(
 		target: CancelTarget,
 		error: unknown,
@@ -1489,22 +1568,30 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			rawPrice <= 1
 				? rawPrice
 				: null;
-		const seed: FillAccountingPending = known ?? {
-			billingAccountId: deps.tenant.billing_account_id,
-			mode: deps.executionMode,
-			conditionId: deps.conditionId,
-			tokenId: target.tokenId,
-			orderId: target.orderId,
-			clientOrderId: target.clientOrderId,
-			matchedShares: null,
-			limitPrice: price,
-			firstPositiveAtMs: null,
-			latestMatchedIncreaseAtMs: null,
-		};
+		const seed: FillAccountingPending = seedPendingFromLocal(
+			known ?? {
+				billingAccountId: deps.tenant.billing_account_id,
+				mode: deps.executionMode,
+				conditionId: deps.conditionId,
+				tokenId: target.tokenId,
+				orderId: target.orderId,
+				clientOrderId: target.clientOrderId,
+				matchedShares: null,
+				limitPrice: price,
+				firstPositiveAtMs: null,
+				latestMatchedIncreaseAtMs: null,
+			},
+		);
 		let marker =
 			quantity !== null
 				? advanceFillAccountingPending(seed, quantity, deps.now(), price)
 				: seed;
+		if (
+			validIdentity &&
+			isFillAccountingPendingError(error) &&
+			quantity === null
+		)
+			marker = { ...marker, quantityConflict: true };
 		if (validIdentity && isRestingStatus(hint.venueStatus))
 			marker = {
 				...marker,
@@ -1524,23 +1611,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					marker.nonRestingObservedAtMs ?? 0,
 				),
 			};
-		const fill = pendingAccountingFill(marker);
-		const previous = fills.get(target.clientOrderId);
-		if (fill)
-			fills.set(target.clientOrderId, {
-				...fill,
-				...(previous?.accountingConflict ? { accountingConflict: true } : {}),
-				...(previous?.verifiedShares !== undefined
-					? {
-							verifiedShares: previous.verifiedShares,
-							verifiedCostUsdc: previous.verifiedCostUsdc ?? 0,
-							costUsdc:
-								(previous.verifiedCostUsdc ?? 0) +
-								Math.max(0, fill.shares - previous.verifiedShares) *
-									(marker.limitPrice ?? 0),
-						}
-					: {}),
-			});
+		rememberPendingFill(marker);
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1631,29 +1702,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					? { limitPrice: committed.limitPrice }
 					: {}),
 			};
+		const protectedCommitted = seedPendingFromLocal(committed);
 		const marker = previous?.marker
-			? mergeFillAccountingPending(committed, previous.marker)
-			: committed;
-		const provisional =
-			pendingAccountingFill(marker) ??
-			pendingAccountingFill({ ...marker, quantityConflict: false });
-		const remembered = fills.get(committed.clientOrderId);
-		if (provisional)
-			fills.set(committed.clientOrderId, {
-				...provisional,
-				recovery: marker,
-				...(remembered?.accountingConflict ? { accountingConflict: true } : {}),
-				...(remembered?.verifiedShares !== undefined
-					? {
-							verifiedShares: remembered.verifiedShares,
-							verifiedCostUsdc: remembered.verifiedCostUsdc ?? 0,
-							costUsdc:
-								(remembered.verifiedCostUsdc ?? 0) +
-								Math.max(0, provisional.shares - remembered.verifiedShares) *
-									(marker.limitPrice ?? 0),
-						}
-					: {}),
-			});
+			? mergeFillAccountingPending(protectedCommitted, previous.marker)
+			: protectedCommitted;
+		rememberPendingFill(marker);
 		pendingSettlements.set(committed.clientOrderId, {
 			...previous,
 			target,
@@ -2388,7 +2441,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					hot: true,
 				});
 				if (skipRetiredUnknownWork(key, entry, trades.filledShares)) continue;
-				markFillRecorded(key);
+				markFillRecorded(key, complete);
 				if (complete) {
 					pendingSettlements.delete(key);
 				}
@@ -2539,9 +2592,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				completedUnknownAccounting.delete(marker.clientOrderId);
 			}
 			const existing = pendingSettlements.get(marker.clientOrderId);
+			const protectedMarker = seedPendingFromLocal(marker);
 			const mergedMarker = existing?.marker
-				? mergeFillAccountingPending(marker, existing.marker)
-				: marker;
+				? mergeFillAccountingPending(protectedMarker, existing.marker)
+				: protectedMarker;
 			const durable = sameFillAccountingPending(marker, mergedMarker);
 			const restingAt = mergedMarker.restingObservedAtMs ?? 0;
 			const nonRestingAt = mergedMarker.nonRestingObservedAtMs ?? 0;
@@ -2564,24 +2618,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					existing.target.placedAtMs !== undefined)
 			)
 				continue;
-			const fill = pendingAccountingFill(mergedMarker);
-			if (fill) {
-				const previous = fills.get(marker.clientOrderId);
-				fills.set(marker.clientOrderId, {
-					...fill,
-					...(previous?.accountingConflict ? { accountingConflict: true } : {}),
-					...(previous?.verifiedShares !== undefined
-						? {
-								verifiedShares: previous.verifiedShares,
-								verifiedCostUsdc: previous.verifiedCostUsdc ?? 0,
-								costUsdc:
-									(previous.verifiedCostUsdc ?? 0) +
-									Math.max(0, fill.shares - previous.verifiedShares) *
-										(mergedMarker.limitPrice ?? 0),
-							}
-						: {}),
-				});
-			}
+			rememberPendingFill(mergedMarker);
 			fillEpoch += 1;
 			pendingSettlements.set(marker.clientOrderId, {
 				...(existing?.cancelAcknowledgment

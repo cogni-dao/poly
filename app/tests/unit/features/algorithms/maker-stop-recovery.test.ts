@@ -433,14 +433,45 @@ describe("maker stop delayed fill recovery", () => {
 						latestMatchedIncreaseAtMs: 105_000,
 					},
 				});
-				if (offset <= 2000)
+				if (offset <= 2000) {
+					expect(h.updateStatus).toHaveBeenCalledTimes(1);
+					const protectedUpdate = h.updateStatus.mock.calls[0]?.[0];
+					expect(protectedUpdate).toMatchObject({
+						status: kind === "receipt" ? "partial" : "open",
+						fill_accounting_pending: {
+							matchedShares: 5,
+							limitPrice: 0.7,
+							firstPositiveAtMs: marker.firstPositiveAtMs,
+							restingObservedAtMs: 102_000,
+							nonRestingObservedAtMs: 100_000 + offset,
+						},
+					});
+					// The stale terminal receipt cannot settle over the newer/tied
+					// resting fact. Its five shares retain the conservative $3.50 bound.
+					const protection =
+						protectedUpdate?.fill_accounting_pending as FillAccountingPending;
 					expect(
-						h.updateStatus.mock.calls.every(
-							([update]) =>
-								update.status === "open" &&
-								update.fill_accounting_resolution === undefined,
-						),
-					).toBe(true);
+						(protection.matchedShares ?? 0) * (protection.limitPrice ?? 0),
+					).toBe(3.5);
+					for (const field of [
+						"fill_accounting_resolution",
+						"final_order_observation",
+						"filled_size_usdc",
+						"total_shares",
+						"fill_price",
+					])
+						expect(protectedUpdate).not.toHaveProperty(field);
+					expect(h.args.listOpenOrders).not.toHaveBeenCalled();
+					expect(h.args.readTrades).not.toHaveBeenCalled();
+				} else {
+					expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+						status: "filled",
+						total_shares: 5,
+						filled_size_usdc: 3,
+						fill_price: 0.6,
+						fill_accounting_resolution: { matchedShares: 5, complete: true },
+					});
+				}
 			}
 		},
 	);

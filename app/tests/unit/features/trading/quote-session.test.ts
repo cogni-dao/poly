@@ -3430,6 +3430,174 @@ describe("matched maker accounting protection", () => {
 		expect(proofs[1]).toEqual(proofs[0]);
 		await h.session.stop();
 	});
+	it.each([
+		{ name: "smaller", quantity: 2 },
+		{ name: "missing", quantity: undefined },
+		{ name: "zero", quantity: 0 },
+		{ name: "negative", quantity: -1 },
+		{ name: "nonfinite", quantity: Number.NaN },
+	])(
+		"retains confirmed quantity, cost and pause through a failed write and $name pending hint, stale snapshot and restart",
+		async ({ quantity }) => {
+			let phase = 0;
+			let reads = 0;
+			let confirmedAt = 0;
+			let saved: FillAccountingPending | undefined;
+			let delayedPeer = false;
+			const readSnapshot = async (): Promise<MakerExposureSnapshot> => {
+				const pending =
+					saved && delayedPeer
+						? {
+								...saved,
+								matchedShares: 2,
+								latestMatchedIncreaseAtMs:
+									(saved.latestMatchedIncreaseAtMs ?? 0) + 500,
+							}
+						: saved;
+				const value = snapshot(0, pending ?? marker());
+				if (value.status !== "available") throw new Error("fixture");
+				if (!pending) value.pending = [];
+				else {
+					const included = value.orderContributions[0];
+					if (!included) throw new Error("fixture");
+					included.clientOrderId = pending.clientOrderId;
+				}
+				return value;
+			};
+			const pendingError = (orderId: string) =>
+				Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+					venueStatus: "filled",
+					matchedShares: quantity,
+					limitPrice: 0.36,
+				});
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot,
+				decide: () =>
+					decision({
+						signature: String(phase),
+						orders:
+							phase === 0
+								? [quote(A, 0.36)]
+								: phase === 2
+									? [quote(B, 0.6)]
+									: [],
+						cancellations:
+							phase === 1
+								? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+								: [],
+					}),
+				cancelOutcomes: {
+					"ord-1": { status: "not_canceled", reason: "matched" },
+				},
+				getOrder: async (orderId) => {
+					if (++reads === 1) {
+						confirmedAt = h.now();
+						return {
+							found: {
+								order_id: orderId,
+								client_order_id: "ignored",
+								status: "filled",
+								total_shares: 5,
+								filled_size_usdc: 1.7,
+								fill_price: 0.34,
+								submitted_at: new Date(900_000).toISOString(),
+								attributes: { realizedFillSource: "clob_associated_trades" },
+							},
+						};
+					}
+					h.tick(1000);
+					throw pendingError(orderId);
+				},
+				onUpdateStatus: async (write) => {
+					if (write.status === "filled") throw new Error("write unavailable");
+				},
+				onMarkCanceled: async (write) => {
+					if (write.fill_accounting_pending)
+						saved = write.fill_accounting_pending as FillAccountingPending;
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			phase = 1;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(saved).toMatchObject({
+				matchedShares: 5,
+				quantityConflict: true,
+				latestMatchedIncreaseAtMs: confirmedAt,
+			});
+			expect((saved?.limitPrice ?? 0) * 5).toBeGreaterThanOrEqual(1.7);
+			phase = 2;
+			delayedPeer = true;
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			const retained = h.inputs.at(-1)?.ownFills?.[0];
+			expect(retained).toMatchObject({
+				shares: 5,
+				verifiedShares: 5,
+				verifiedCostUsdc: 1.7,
+				observedAtMs: confirmedAt,
+				accountingConflict: true,
+			});
+			expect(retained?.costUsdc).toBeGreaterThanOrEqual(1.7);
+			expect(
+				h.intents.some((intent) => intent.attributes?.token_id === B),
+			).toBe(false);
+			await h.session.stop();
+			delayedPeer = false;
+			const restarted = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot,
+				decide: () =>
+					decision({ signature: "restart", orders: [quote(B, 0.6)] }),
+				getOrder: async (orderId) => {
+					throw pendingError(orderId);
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await restarted.session.idle();
+			expect(restarted.inputs.at(-1)?.ownFills?.[0]).toMatchObject({
+				shares: 5,
+				observedAtMs: confirmedAt,
+			});
+			expect(
+				restarted.inputs.at(-1)?.ownFills?.[0]?.costUsdc,
+			).toBeGreaterThanOrEqual(1.7);
+			expect(restarted.intents).toHaveLength(0);
+			await restarted.session.stop();
+		},
+	);
+	it("refuses an overlay whose verified subset exceeds its total", () => {
+		const value = snapshot(0);
+		if (value.status !== "available") throw new Error("fixture");
+		value.pending = [];
+		expect(
+			withSessionFillSnapshot(
+				value,
+				[
+					{
+						clientOrderId: "coid",
+						orderId: "ord-1",
+						tokenId: A,
+						shares: 2,
+						costUsdc: 1.7,
+						verifiedShares: 5,
+						verifiedCostUsdc: 1.7,
+						provisional: true,
+						observedAtMs: 950_000,
+						recordedAtMs: null,
+					},
+				],
+				TARGET,
+			),
+		).toBeNull();
+	});
 	it("persists a two-to-five resting increase and restores it despite a stale canceled row", async () => {
 		let saved = marker({
 			matchedShares: 2,
