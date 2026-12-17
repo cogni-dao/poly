@@ -101,7 +101,11 @@ describe("read-only conservative order recovery", () => {
 		async (status) => {
 			const h = harness(
 				[row({ order_id: "venue-1", status, mode: "paper" })],
-				vi.fn(async () => ({ found: receipt() })),
+				vi.fn(async () => ({
+					found: receipt({
+						attributes: { realizedFillSource: "paper_order_receipt" },
+					}),
+				})),
 			);
 			await runReconcileOnce(h.deps);
 			expect(h.getOrder).toHaveBeenCalledWith("acct-1", "venue-1", "paper");
@@ -112,12 +116,22 @@ describe("read-only conservative order recovery", () => {
 					status: "filled",
 					filled_size_usdc: 2,
 					total_shares: 4,
-					realized_fill_source: "clob_associated_trades",
+					realized_fill_source: "paper_order_receipt",
 				}),
 			);
 			expect(h.place).not.toHaveBeenCalled();
 		},
 	);
+	it("rejects live-only provenance on a paper order", async () => {
+		const h = harness(
+			[row({ order_id: "venue-1", mode: "paper" })],
+			vi.fn(async () => ({ found: receipt() })),
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.getOrder).toHaveBeenCalledWith("acct-1", "venue-1", "paper");
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(h.place).not.toHaveBeenCalled();
+	});
 	it.each([undefined, "", "  ", "invalid", "2", 2])(
 		"unavailable realized zero with sizeMatched=%s never releases intent",
 		async (sizeMatched) => {
@@ -454,7 +468,7 @@ describe("known-order failure boundary diagnostics", () => {
 		async (stage) => {
 			const first = row({ order_id: "venue-1", mode: "paper" });
 			const before = structuredClone(first);
-			const firstReceipt = receipt();
+			const firstReceipt = receipt({ attributes: {} });
 			const h = harness(
 				[first, row({ client_order_id: "coid-2", order_id: "venue-2" })],
 				vi
