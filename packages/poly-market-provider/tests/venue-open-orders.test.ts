@@ -6,18 +6,20 @@
  * Links: https://poly.cognidao.org/knowledge/maker-venue-truth
  * Side-effects: None; transport is mocked.
  */
+import { SignatureTypeV2 } from "@polymarket/clob-client-v2";
 import { describe, expect, it, vi } from "vitest";
 import { PolymarketClobAdapter } from "../src/adapters/polymarket/polymarket.clob.adapter.js";
 
 const funder = "0x1111111111111111111111111111111111111111" as const;
 const creds = { key: "owner-key", secret: "c2VjcmV0", passphrase: "pass" };
 const signer = {
-	account: { address: funder },
+	account: { address: "0x2222222222222222222222222222222222222222" },
 	signTypedData: vi.fn(),
 } as never;
 const row = (id: string, side = "BUY", token = "1") => ({
 	id: `0x${id.repeat(64)}`,
-	owner: creds.key,
+	owner: null,
+	signer_address: "0x3333333333333333333333333333333333333333",
 	maker_address: funder,
 	market: `0x${"a".repeat(64)}`,
 	asset_id: token,
@@ -27,13 +29,14 @@ const row = (id: string, side = "BUY", token = "1") => ({
 	original_size: "10",
 	size_matched: "4",
 });
-const page = (data: unknown[], next_cursor = "LTE=") =>
-	Response.json({ data, next_cursor, count: data.length, limit: 100 });
+const page = (data: unknown[], next_cursor = "") =>
+	Response.json({ data, next_cursor });
 function adapter(fetchImpl: typeof fetch) {
 	return new PolymarketClobAdapter({
 		signer,
 		creds,
 		funderAddress: funder,
+		signatureType: SignatureTypeV2.POLY_1271,
 		fetchImpl,
 	});
 }
@@ -43,9 +46,10 @@ describe("strict venue open orders", () => {
 		const fetchImpl = vi
 			.fn()
 			.mockResolvedValueOnce(page([row("a")], "Mg=="))
+			.mockResolvedValueOnce(page([], "Mw=="))
 			.mockResolvedValueOnce(
 				page([
-					row("b", "SELL", "2"),
+					{ ...row("b", "SELL", "2"), owner: "different-key" },
 					{
 						...row("c", "SELL", "3"),
 						original_size: "0.001",
@@ -56,16 +60,61 @@ describe("strict venue open orders", () => {
 		const result = await adapter(fetchImpl).readVenueOpenOrders();
 		expect(result).toMatchObject({
 			complete: true,
-			pages: 2,
+			scope: "deposit_wallet_all_signers",
+			pages: 3,
 			buyCollateral: "2.22",
 			sellShares: { "2": "6", "3": "0.001" },
 		});
 		expect(result.orders).toHaveLength(3);
 		const [url, options] = fetchImpl.mock.calls[0] ?? [];
-		expect(new URL(url).searchParams.toString()).toBe("next_cursor=MA%3D%3D");
+		expect(new URL(url).pathname).toBe("/data/wallet-open-orders");
+		expect(new URL(url).search).toBe("");
+		expect(
+			new URL(fetchImpl.mock.calls[1]?.[0]).searchParams.get("cursor"),
+		).toBe("Mg==");
+		expect(
+			new URL(fetchImpl.mock.calls[2]?.[0]).searchParams.get("cursor"),
+		).toBe("Mw==");
 		expect(options.redirect).toBe("error");
-		expect(options.headers.POLY_ADDRESS).toBe(funder);
+		expect(options.headers.POLY_ADDRESS).toBe(signer.account.address);
 		expect(options.headers.POLY_SIGNATURE).toBeTruthy();
+	});
+	it("rejects unknown scope before making a request", async () => {
+		const fetchImpl = vi.fn();
+		const unknown = new PolymarketClobAdapter({
+			signer,
+			creds,
+			funderAddress: funder,
+			fetchImpl,
+		});
+		await expect(unknown.readVenueOpenOrders()).rejects.toThrow(
+			"Venue open orders unavailable",
+		);
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+	it("rejects EOA and ambiguous deposit-wallet bindings", async () => {
+		const fetchImpl = vi.fn();
+		const eoa = new PolymarketClobAdapter({
+			signer,
+			creds,
+			funderAddress: funder,
+			signatureType: SignatureTypeV2.EOA,
+			fetchImpl,
+		});
+		const sameAddress = new PolymarketClobAdapter({
+			signer,
+			creds,
+			funderAddress: "0x2222222222222222222222222222222222222222",
+			signatureType: SignatureTypeV2.POLY_1271,
+			fetchImpl,
+		});
+		await expect(eoa.readVenueOpenOrders()).rejects.toThrow(
+			"Venue open orders unavailable",
+		);
+		await expect(sameAddress.readVenueOpenOrders()).rejects.toThrow(
+			"Venue open orders unavailable",
+		);
+		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 	it("distinguishes a valid empty page from a failed empty response", async () => {
 		expect(
@@ -79,7 +128,7 @@ describe("strict venue open orders", () => {
 						data: [],
 						count: 0,
 						limit: 100,
-						next_cursor: "LTE=",
+						next_cursor: "",
 					}),
 				),
 			).readVenueOpenOrders(),
@@ -91,7 +140,14 @@ describe("strict venue open orders", () => {
 			[page([row("a")], "Mg=="), page([], "Mg==")],
 			[page([{ ...row("a"), size_matched: undefined }])],
 			[page([{ ...row("a"), size_matched: "11" }])],
-			[page([{ ...row("a"), owner: "other" }])],
+			[
+				page([
+					{
+						...row("a"),
+						maker_address: "0x4444444444444444444444444444444444444444",
+					},
+				]),
+			],
 			[page([row("a"), row("a")])],
 			[
 				Response.json({
@@ -99,7 +155,7 @@ describe("strict venue open orders", () => {
 					data: [],
 					count: 0,
 					limit: 100,
-					next_cursor: "LTE=",
+					next_cursor: "",
 				}),
 			],
 		];

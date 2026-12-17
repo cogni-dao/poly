@@ -69,12 +69,13 @@ export const POST = wrapRouteHandlerWithLogging(
 		eventName: EVENT_NAMES.POLY_ACCOUNT_VENUE_ORDER_CANCEL_COMPLETE,
 		guard: (tx, input, context) =>
 			venueOrderCancelGuard(serverEnv().DEPLOY_ENVIRONMENT)(tx, input, context),
-		writeExternal: (input, accountId, verify) =>
+		writeExternal: (input, accountId, verify, reqId) =>
 			cancelVenueOrder(
 				accountId,
 				input.order_id,
 				input.expected_revision,
 				verify,
+				reqId,
 			),
 	}),
 );

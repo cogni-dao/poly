@@ -612,6 +612,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		await this.placementMetadata(tokenId).catch(() => undefined);
 	}
 	private readonly venueSigner: ClobSigner;
+	private readonly venueSignatureType: SignatureTypeV2 | undefined;
 	private readonly funderAddress: `0x${string}`;
 	private readonly log: LoggerPort;
 	private readonly metrics: MetricsPort;
@@ -625,6 +626,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 	constructor(config: PolymarketClobAdapterConfig) {
 		installClobSdkDiagnosticSuppression();
 		this.venueSigner = config.signer;
+		this.venueSignatureType = config.signatureType;
 		this.funderAddress = config.funderAddress;
 		this.chainId = config.chainId ?? Chain.POLYGON;
 		this.v2OrderClient = config.v2OrderClient;
@@ -657,6 +659,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 	async readVenueOpenOrders() {
 		return readVenueOpenOrders({
 			signer: this.venueSigner,
+			signatureType: this.venueSignatureType,
 			creds: this.dispatchConfig.creds,
 			funderAddress: this.funderAddress,
 			host: this.dispatchConfig.host ?? DEFAULT_CLOB_HOST,

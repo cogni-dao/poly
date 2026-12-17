@@ -402,6 +402,10 @@ export async function executeAccountRead<
   // 7. Output is validated against the descriptor before it leaves the node.
   const parsedOutput = args.operation.output.safeParse(handled.data);
   if (!parsedOutput.success) {
+    if (args.readExternal) {
+      emit("unavailable");
+      return { status: "unavailable" };
+    }
     // `state.data` deliberately stays null. The handler returned something that
     // does NOT satisfy the descriptor, so it is not an `OutputOf<TOperation>`
     // and must not be handed to `extra`, which is typed for the validated
@@ -411,19 +415,28 @@ export async function executeAccountRead<
   }
 
   const data = parsedOutput.data as TOutput;
-  state.data = data;
   if (
-    args.readExternal &&
-    typeof data === "object" &&
-    data !== null &&
-    "status" in data &&
-    data.status === "unavailable"
+    args.operation.id === "poly.account.venue-open-orders.v1" &&
+    !freshVenueObservation(data)
   ) {
     emit("unavailable");
     return { status: "unavailable" };
   }
+  state.data = data;
   emit("ok");
   return { status: "ok", data, access };
+}
+
+function freshVenueObservation(data: unknown): boolean {
+  const observedAt =
+    typeof data === "object" &&
+    data !== null &&
+    "observedAt" in data &&
+    typeof data.observedAt === "string"
+      ? Date.parse(data.observedAt)
+      : NaN;
+  const age = Date.now() - observedAt;
+  return Number.isFinite(age) && age >= 0 && age <= 5_000;
 }
 
 function accountIdFromInput(input: unknown): string | null {

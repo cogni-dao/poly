@@ -71,7 +71,8 @@ type AccountWritePostConfig<TOperation extends AccountWriteOperation> = {
   writeExternal?: (
     input: z.infer<TOperation["input"]>,
     accountId: string,
-    verify: () => Promise<void>
+    verify: () => Promise<void>,
+    reqId: string
   ) => Promise<z.infer<TOperation["output"]>>;
   guard?: AccountWriteHandler<z.infer<TOperation["input"]>, undefined>;
   handler?: AccountWriteHandler<

@@ -6,13 +6,18 @@
  * Links: https://poly.cognidao.org/knowledge/maker-venue-truth
  * Side-effects: Authenticated CLOB GET requests.
  */
-import { type ClobClient, createL2Headers } from "@polymarket/clob-client-v2";
+import {
+	type ClobClient,
+	createL2Headers,
+	SignatureTypeV2,
+} from "@polymarket/clob-client-v2";
 import { z } from "zod";
 
 type Config = {
 	signer: NonNullable<ConstructorParameters<typeof ClobClient>[0]["signer"]>;
 	creds: NonNullable<ConstructorParameters<typeof ClobClient>[0]["creds"]>;
 	funderAddress: string;
+	signatureType: SignatureTypeV2 | undefined;
 	host: string;
 	fetchImpl: typeof fetch;
 };
@@ -21,7 +26,8 @@ const rowSchema = z.object({
 	id: z.string().regex(/^0x[0-9a-f]{64}$/i),
 	market: z.string().regex(/^0x[0-9a-f]{64}$/i),
 	asset_id: z.string().regex(/^\d{1,78}$/),
-	owner: z.string().min(1),
+	owner: z.string().nullable(),
+	signer_address: z.string().regex(/^0x[0-9a-f]{40}$/i),
 	maker_address: z.string(),
 	status: z.literal("LIVE"),
 	side: z.enum(["BUY", "SELL"]),
@@ -30,23 +36,17 @@ const rowSchema = z.object({
 	size_matched: z.string(),
 });
 const pageSchema = z
-	.object({
+	.strictObject({
 		data: z.array(rowSchema),
-		next_cursor: z
-			.string()
-			.min(1)
-			.refine((s) => s.trim() === s),
-		count: z.number().int().safe().nonnegative(),
-		limit: z.number().int().safe().positive(),
+		next_cursor: z.string().refine((s) => s.trim() === s),
+		count: z.number().int().nonnegative().optional(),
+		limit: z.number().int().positive().optional(),
+		success: z.literal(true).optional(),
 	})
-	.passthrough()
 	.refine(
 		(p) =>
-			!("error" in p) &&
-			!("errors" in p) &&
-			p.success !== false &&
-			p.count === p.data.length &&
-			p.limit >= p.data.length,
+			(p.count === undefined || p.count === p.data.length) &&
+			(p.limit === undefined || p.limit >= p.data.length),
 	);
 function orderFromRow(row: z.infer<typeof rowSchema>) {
 	return {
@@ -109,6 +109,7 @@ async function walk(
 	deadlineAt: number,
 ) {
 	if (
+		config.signatureType !== SignatureTypeV2.POLY_1271 ||
 		!nonempty(config.creds.key) ||
 		!nonempty(config.creds.secret) ||
 		!nonempty(config.creds.passphrase) ||
@@ -117,9 +118,12 @@ async function walk(
 		throw new Error("invalid binding");
 	const headers = await createL2Headers(config.signer, config.creds, {
 		method: "GET",
-		requestPath: "/data/orders",
+		requestPath: "/data/wallet-open-orders",
 	});
-	if (!/^0x[0-9a-f]{40}$/i.test(headers.POLY_ADDRESS))
+	if (
+		!/^0x[0-9a-f]{40}$/i.test(headers.POLY_ADDRESS) ||
+		headers.POLY_ADDRESS.toLowerCase() === config.funderAddress.toLowerCase()
+	)
 		throw new Error("invalid signer");
 	const orders: ReturnType<typeof orderFromRow>[] = [];
 	const ids = new Set<string>();
@@ -127,15 +131,21 @@ async function walk(
 	const tokenConditions = new Map<string, string>();
 	const sells = new Map<string, bigint>();
 	let buy = 0n;
-	let cursor = "MA==";
+	let cursor: string | undefined;
 	let bytes = 0;
 	let pages = 0;
-	while (cursor !== "LTE=") {
-		if (signal.aborted || pages >= 10 || cursors.has(cursor))
+	do {
+		if (
+			signal.aborted ||
+			pages >= 10 ||
+			(cursor !== undefined && cursors.has(cursor))
+		)
 			throw new Error("incomplete walk");
-		cursors.add(cursor);
-		const url = new URL(`${config.host.replace(/\/$/, "")}/data/orders`);
-		url.searchParams.set("next_cursor", cursor);
+		if (cursor !== undefined) cursors.add(cursor);
+		const url = new URL(
+			`${config.host.replace(/\/$/, "")}/data/wallet-open-orders`,
+		);
+		if (cursor !== undefined) url.searchParams.set("cursor", cursor);
 		const response = await config.fetchImpl(url.toString(), {
 			method: "GET",
 			headers: {
@@ -177,7 +187,6 @@ async function walk(
 		pages++;
 		for (const row of page.data) {
 			if (
-				row.owner !== config.creds.key ||
 				row.maker_address.toLowerCase() !==
 					config.funderAddress.toLowerCase() ||
 				ids.has(row.id.toLowerCase())
@@ -203,10 +212,11 @@ async function walk(
 			orders.push(orderFromRow(row));
 		}
 		cursor = page.next_cursor;
-	}
+	} while (cursor !== "");
 	if (signal.aborted || Date.now() >= deadlineAt) throw new Error("deadline");
 	return {
 		source: "polymarket" as const,
+		scope: "deposit_wallet_all_signers" as const,
 		complete: true as const,
 		startedAt,
 		observedAt: new Date().toISOString(),

@@ -113,7 +113,8 @@ export type ExecuteAccountWriteArgs<TOperation extends AccountWriteOperation> =
     writeExternal?: (
       input: InputOf<TOperation>,
       accountId: string,
-      verify: () => Promise<void>
+      verify: () => Promise<void>,
+      reqId: string
     ) => Promise<OutputOf<TOperation>>;
     /** Transport-specific terminal-event fields. Never allowed to suppress the event. */
     extra?: (context: {
@@ -253,18 +254,23 @@ export async function executeAccountWrite<
     handled = await runTransaction();
     if (handled && args.writeExternal && accountId) {
       const initialAccess = state.access;
-      const result = await args.writeExternal(input, accountId, async () => {
-        const verified = await runTransaction();
-        if (
-          !verified ||
-          !state.access ||
-          state.access.accessKind !== initialAccess?.accessKind ||
-          state.access.grantId !== initialAccess.grantId
-        ) {
-          state.access = null;
-          throw new AccessChanged();
-        }
-      });
+      const result = await args.writeExternal(
+        input,
+        accountId,
+        async () => {
+          const verified = await runTransaction();
+          if (
+            !verified ||
+            !state.access ||
+            state.access.accessKind !== initialAccess?.accessKind ||
+            state.access.grantId !== initialAccess.grantId
+          ) {
+            state.access = null;
+            throw new AccessChanged();
+          }
+        },
+        args.ctx.reqId
+      );
       const parsed = args.operation.output.safeParse(result);
       if (!parsed.success) throw new InvalidOutput();
       handled = { data: parsed.data as TOutput };

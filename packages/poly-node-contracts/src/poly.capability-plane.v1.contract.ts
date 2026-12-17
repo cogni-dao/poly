@@ -501,11 +501,6 @@ export const polyAccountReadAlgorithmNetPnlOperation =
 		accountFrom: "input",
 	});
 
-/**
- * The account-read catalog. Discovery, handler binding, and terminal-event
- * maps all derive from this one array, so adding a capability without wiring
- * every surface is a type error rather than a silent gap.
- */
 export const polyAccountReadVenueOpenOrdersOperation =
 	defineAccountReadOperation({
 		id: "poly.account.venue-open-orders.v1",
@@ -514,9 +509,10 @@ export const polyAccountReadVenueOpenOrdersOperation =
 		output: z.union([
 			z.strictObject({
 				source: z.literal("polymarket"),
+				scope: z.literal("deposit_wallet_all_signers"),
 				complete: z.literal(true),
-				startedAt: z.string(),
-				observedAt: z.string(),
+				startedAt: z.iso.datetime(),
+				observedAt: z.iso.datetime(),
 				pages: z.number().int().positive(),
 				orders: z.array(
 					z.strictObject({
@@ -541,6 +537,11 @@ export const polyAccountReadVenueOpenOrdersOperation =
 		accountFrom: "input",
 	});
 
+/**
+ * The account-read catalog. Discovery, handler binding, and terminal-event
+ * maps all derive from this one array, so adding a capability without wiring
+ * every surface is a type error rather than a silent gap.
+ */
 export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadVenueOpenOrdersOperation,
 	polyAccountReadCopyTradePnlOperation,

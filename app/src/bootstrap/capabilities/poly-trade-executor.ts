@@ -1135,20 +1135,8 @@ async function buildExecutor(
 		});
 	}
 
-	async function cancelOrderWithOutcome(
-		orderId: string,
-	): Promise<CancelOrderOutcome> {
-		deps.logger.info(
-			{
-				event: "poly.mirror.cancel.tenant",
-				billing_account_id: billingAccountId,
-				order_id: orderId,
-				execution_mode: "live",
-			},
-			"poly-trade-executor: cancelOrder (tenant-scoped)",
-		);
-		return adapter.cancelOrderWithOutcome(orderId);
-	}
+	const cancelOrderWithOutcome = (orderId: string) =>
+		cancelTenantOrder(adapter, deps.logger, billingAccountId, orderId);
 
 	async function cancelOrder(orderId: string): Promise<void> {
 		await cancelOrderWithOutcome(orderId);
@@ -1668,7 +1656,28 @@ function roundToCents(value: number): number {
 	return Math.round(value * 100) / 100;
 }
 
-function adaptLogger(pinoLogger: Logger): LoggerPort {
+/** Shared tenant cancellation boundary for cached and freshly bound clients. */
+export async function cancelTenantOrder(
+	adapter: {
+		cancelOrderWithOutcome: (orderId: string) => Promise<CancelOrderOutcome>;
+	},
+	logger: Logger,
+	billingAccountId: string,
+	orderId: string,
+): Promise<CancelOrderOutcome> {
+	logger.info(
+		{
+			event: "poly.mirror.cancel.tenant",
+			billing_account_id: billingAccountId,
+			order_id: orderId,
+			execution_mode: "live",
+		},
+		"poly-trade-executor: cancelOrder (tenant-scoped)",
+	);
+	return adapter.cancelOrderWithOutcome(orderId);
+}
+
+export function adaptLogger(pinoLogger: Logger): LoggerPort {
 	return {
 		debug(obj, msg) {
 			pinoLogger.debug(obj as object, msg);
