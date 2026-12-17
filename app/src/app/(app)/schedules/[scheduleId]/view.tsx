@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-/** Poly-owned schedule detail and paged history; shared package supplies row labels. */
+/** Purpose: Helps a human decide whether a scheduled run needs attention. */
 "use client";
 import { presentScheduleRun } from "@cogni/scheduling/presentation";
 import {
@@ -50,7 +50,10 @@ export function ScheduleHistoryView({ scheduleId }: { scheduleId: string }) {
   if (!schedule)
     return (
       <div className="p-6">
-        <Link href="/schedules" className="text-sm underline">
+        <Link
+          href="/schedules"
+          className="inline-flex min-h-6 items-center text-sm underline"
+        >
           All schedules
         </Link>
         <p role={detail.isError ? "alert" : "status"} className="my-4">
@@ -63,6 +66,11 @@ export function ScheduleHistoryView({ scheduleId }: { scheduleId: string }) {
         )}
       </div>
     );
+  const modelRef = schedule.input.modelRef;
+  const model =
+    modelRef && typeof modelRef === "object" && "modelId" in modelRef
+      ? modelRef.modelId
+      : schedule.input.model;
   const messages = Array.isArray(schedule.input.messages)
     ? schedule.input.messages
     : [];
@@ -78,14 +86,17 @@ export function ScheduleHistoryView({ scheduleId }: { scheduleId: string }) {
     <main className="mx-auto w-full min-w-0 max-w-5xl space-y-6 p-4 md:p-6">
       <Link
         href="/schedules"
-        className="text-muted-foreground text-sm hover:underline"
+        className="inline-flex min-h-6 items-center text-muted-foreground text-sm hover:underline"
       >
         ← All schedules
       </Link>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="font-semibold text-2xl">
-            {schedule.graphId.split(":").pop() ?? schedule.graphId}
+          <h1 className="wrap-anywhere font-semibold text-2xl capitalize">
+            {(schedule.graphId.split(":").pop() ?? schedule.graphId).replace(
+              /[-_]/g,
+              " "
+            )}
           </h1>
           <p className="mt-2 text-muted-foreground text-sm">
             {schedule.cron} · {schedule.timezone}
@@ -119,7 +130,14 @@ export function ScheduleHistoryView({ scheduleId }: { scheduleId: string }) {
         </p>
       )}
       <details className="rounded-lg border p-4">
-        <summary className="cursor-pointer font-medium">Instructions</summary>
+        <summary className="min-h-6 cursor-pointer font-medium">
+          Instructions
+        </summary>
+        {typeof model === "string" && (
+          <p className="mt-3 wrap-anywhere text-muted-foreground text-sm">
+            Model · {model}
+          </p>
+        )}
         <p className="mt-3 whitespace-pre-wrap break-words text-sm">
           {prompt || "No text instructions"}
         </p>
@@ -149,13 +167,15 @@ export function ScheduleHistoryView({ scheduleId }: { scheduleId: string }) {
           <p className="py-8 text-center text-muted-foreground">No runs yet</p>
         ) : runs.length > 0 ? (
           <div className="overflow-x-auto rounded-lg border">
-            <Table className="min-w-[540px]">
+            <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Scheduled time</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>Duration</TableHead>
-                  <TableHead>Conversation</TableHead>
+                  <TableHead className="hidden sm:table-cell">
+                    Duration
+                  </TableHead>
+                  <TableHead>Chat</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -164,8 +184,11 @@ export function ScheduleHistoryView({ scheduleId }: { scheduleId: string }) {
                     timezone: schedule.timezone,
                   });
                   return (
-                    <TableRow key={row.id}>
-                      <TableCell className="whitespace-nowrap">
+                    <TableRow
+                      key={row.id}
+                      className="relative focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring"
+                    >
+                      <TableCell className="whitespace-normal">
                         <time
                           dateTime={row.exactScheduledFor ?? undefined}
                           title={row.exactScheduledFor ?? undefined}
@@ -173,20 +196,23 @@ export function ScheduleHistoryView({ scheduleId }: { scheduleId: string }) {
                           {row.timeLabel}
                         </time>
                       </TableCell>
-                      <TableCell>{row.statusLabel}</TableCell>
-                      <TableCell>{row.durationLabel}</TableCell>
+                      <TableCell className="whitespace-normal">
+                        {row.statusLabel}
+                      </TableCell>
+                      <TableCell className="hidden sm:table-cell">
+                        {row.durationLabel}
+                      </TableCell>
                       <TableCell>
                         {row.conversationKey ? (
                           <Link
-                            className="underline"
+                            className="inline-flex min-h-6 items-center whitespace-normal underline after:absolute after:inset-0"
+                            prefetch={false}
                             href={`/chat?thread=${encodeURIComponent(row.conversationKey)}`}
                           >
-                            Open conversation
+                            Open chat
                           </Link>
                         ) : (
-                          <span className="text-muted-foreground">
-                            Unavailable
-                          </span>
+                          <span className="text-muted-foreground">None</span>
                         )}
                       </TableCell>
                     </TableRow>

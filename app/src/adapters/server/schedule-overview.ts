@@ -27,8 +27,6 @@ export function readScheduleOverview(
 					FROM (
 						SELECT created_at, id, jsonb_build_object(
 							'id', id, 'graphId', graph_id, 'enabled', enabled,
-							'model', coalesce(input #>> '{modelRef,modelId}',input ->> 'model'),
-							'prompt', left(input #>> '{messages,0,content}', 51),
 							'cron', cron, 'timezone', timezone
 						) AS item
 						FROM schedules

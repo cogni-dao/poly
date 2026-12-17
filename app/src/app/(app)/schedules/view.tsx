@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/(app)/schedules/view`
- * Purpose: Client-side view for Schedules CRUD console.
+ * Purpose: Helps a human decide which agent run to schedule, inspect or pause.
  * Scope: Manages schedule list, create form, toggle, and delete. Does not implement business logic.
  * Invariants: Uses React Query for data fetching and mutations
  * Side-effects: IO
@@ -22,7 +22,7 @@ import {
 } from "@tanstack/react-query";
 import { ChevronUp, Plus, Trash2 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   Badge,
@@ -77,11 +77,47 @@ function cronToHumanReadable(cron: string): string {
   return cron;
 }
 
+type ScheduleFilter = "all" | "active" | "paused";
+function readLocation(): { filter: ScheduleFilter; offset: number } {
+  const params = new URLSearchParams(
+    typeof window === "undefined" ? "" : window.location.search
+  );
+  const filter = params.get("filter");
+  const page = Number(params.get("page"));
+  return {
+    filter: filter === "active" || filter === "paused" ? filter : "all",
+    offset:
+      Number.isSafeInteger(page) &&
+      page >= 1 &&
+      (page - 1) * PAGE_SIZE <= 2147483647
+        ? (page - 1) * PAGE_SIZE
+        : 0,
+  };
+}
+
 export function SchedulesView() {
   const queryClient = useQueryClient();
   const [isFormOpen, setIsFormOpen] = useState(false);
-  const [filter, setFilter] = useState<"all" | "active" | "paused">("all");
-  const [offset, setOffset] = useState(0);
+  const [{ filter, offset }, setLocation] = useState(readLocation);
+  useEffect(() => {
+    const restore = () => setLocation(readLocation());
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+  const navigate = useCallback(
+    (next: ScheduleFilter, start: number, replace = false) => {
+      const url = new URL(window.location.href);
+      if (next === "all") url.searchParams.delete("filter");
+      else url.searchParams.set("filter", next);
+      if (start === 0) url.searchParams.delete("page");
+      else url.searchParams.set("page", String(start / PAGE_SIZE + 1));
+      if (replace) window.history.replaceState(null, "", url);
+      else if (url.href !== window.location.href)
+        window.history.pushState(null, "", url);
+      setLocation(readLocation());
+    },
+    []
+  );
   const [prompt, setPrompt] = useState("");
   const [selectedAgent, setSelectedAgent] = useState("");
   const [selectedCron, setSelectedCron] = useState("");
@@ -134,8 +170,7 @@ export function SchedulesView() {
     mutationFn: createSchedule,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
-      setOffset(0);
-      setFilter("all");
+      navigate("all", 0);
       setPrompt("");
       setSelectedAgent("");
       setSelectedCron("");
@@ -204,9 +239,13 @@ export function SchedulesView() {
   // The last row on this page may have been paused or deleted.
   useEffect(() => {
     if (schedulesData && !changingPage && offset > 0 && offset >= total) {
-      setOffset(Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE);
+      navigate(
+        filter,
+        Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE,
+        true
+      );
     }
-  }, [schedulesData, changingPage, offset, total]);
+  }, [schedulesData, changingPage, offset, total, filter, navigate]);
   const models = modelsData?.models ?? [];
   const defaultModelId = modelsData?.defaultRef?.modelId ?? "";
   const hasAgents = agents.length > 0;
@@ -419,17 +458,17 @@ export function SchedulesView() {
         </div>
       )}
 
-      <fieldset aria-label="Filter schedules" className="flex flex-wrap gap-2">
+      <fieldset
+        aria-label="Filter schedules"
+        className="flex flex-wrap gap-2 tabular-nums"
+      >
         {(["all", "active", "paused"] as const).map((value) => (
           <Button
             key={value}
             variant={filter === value ? "default" : "outline"}
             size="sm"
             aria-pressed={filter === value}
-            onClick={() => {
-              setFilter(value);
-              setOffset(0);
-            }}
+            onClick={() => navigate(value, 0)}
           >
             {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}{" "}
             ({counts[value]})
@@ -454,22 +493,19 @@ export function SchedulesView() {
                 <TableRow>
                   <TableHead className="hidden lg:table-cell">Status</TableHead>
                   <TableHead>Agent</TableHead>
-                  <TableHead className="hidden lg:table-cell">Model</TableHead>
-                  <TableHead className="hidden lg:table-cell">Prompt</TableHead>
                   <TableHead className="hidden lg:table-cell">
                     Schedule
-                  </TableHead>
-                  <TableHead className="hidden lg:table-cell">
-                    Timezone
                   </TableHead>
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {visibleSchedules.map((schedule) => {
-                  const promptText = schedule.prompt ?? "—";
                   return (
-                    <TableRow key={schedule.id}>
+                    <TableRow
+                      key={schedule.id}
+                      className="relative focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring"
+                    >
                       <TableCell className="hidden lg:table-cell">
                         <Badge
                           intent={schedule.enabled ? "default" : "secondary"}
@@ -481,7 +517,7 @@ export function SchedulesView() {
                       <TableCell className="max-w-40 whitespace-normal font-medium">
                         <Link
                           title="View runs"
-                          className="inline-flex min-h-6 items-center wrap-anywhere underline"
+                          className="inline-flex min-h-6 items-center wrap-anywhere underline after:absolute after:inset-0"
                           prefetch={false}
                           href={`/schedules/${schedule.id}`}
                         >
@@ -496,22 +532,12 @@ export function SchedulesView() {
                           {cronToHumanReadable(schedule.cron)}
                         </div>
                       </TableCell>
-                      <TableCell className="hidden max-w-48 truncate lg:table-cell">
-                        {schedule.model ?? "—"}
-                      </TableCell>
-                      <TableCell className="hidden max-w-xs truncate lg:table-cell">
-                        {promptText.length > 50
-                          ? `${promptText.slice(0, 50)}...`
-                          : promptText}
-                      </TableCell>
-                      <TableCell className="hidden lg:table-cell">
-                        {cronToHumanReadable(schedule.cron)}
-                      </TableCell>
-                      <TableCell className="hidden max-w-44 truncate lg:table-cell">
+                      <TableCell className="hidden whitespace-normal lg:table-cell">
+                        {cronToHumanReadable(schedule.cron)} ·{" "}
                         {schedule.timezone}
                       </TableCell>
                       <TableCell className="text-right">
-                        <div className="flex items-center justify-end gap-2">
+                        <div className="relative z-10 ml-auto flex w-fit items-center gap-2">
                           <Button
                             variant="ghost"
                             size="sm"
@@ -550,7 +576,7 @@ export function SchedulesView() {
             size="sm"
             variant="outline"
             disabled={changingPage || offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            onClick={() => navigate(filter, Math.max(0, offset - PAGE_SIZE))}
           >
             Previous
           </Button>
@@ -563,7 +589,7 @@ export function SchedulesView() {
             size="sm"
             variant="outline"
             disabled={changingPage || offset + PAGE_SIZE >= total}
-            onClick={() => setOffset(offset + PAGE_SIZE)}
+            onClick={() => navigate(filter, offset + PAGE_SIZE)}
           >
             Next
           </Button>

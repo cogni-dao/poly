@@ -18,8 +18,6 @@ export const overviewPage = z.object({
 				id: z.string().uuid(),
 				graphId: z.string(),
 				enabled: z.boolean(),
-				model: z.string().nullable(),
-				prompt: z.string().nullable(),
 				cron: z.string(),
 				timezone: z.string(),
 			}),
