@@ -189,10 +189,6 @@ export const GET = wrapRouteHandlerWithLogging(
           );
         }
         const result = await scheduleOverview(sessionUser.id, query.data);
-        ctx.log.info(
-          { count: result.schedules.length },
-          "schedules.overview_success"
-        );
         return NextResponse.json(result, {
           headers: { "Cache-Control": "no-store, private" },
         });

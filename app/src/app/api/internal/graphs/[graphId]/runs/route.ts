@@ -227,6 +227,13 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     } = parseResult.data;
     let runId = providedRunId ?? randomUUID();
     const makerReview = isMakerReview(graphId, input, executionGrantId);
+    return execute(transportKey).catch((error: unknown) => {
+      // The route wrapper logs thrown errors, including nested causes and SQL parameters.
+      if (makerReview) throw new Error("maker_review_internal_failure");
+      throw error;
+    });
+
+  async function execute(transportKey: string) {
     const sharedChat = graphId === "langgraph:cogni" && !executionGrantId;
     const claimKey = input.executionClaimKey;
     if (
@@ -571,7 +578,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         );
       } catch (patchErr) {
         log.warn(
-          { runId, stateKey, err: patchErr },
+          { runId, stateKey, ...(makerReview ? {} : { err: patchErr }) },
           "Failed to patch stateKey on graph_runs — non-fatal",
         );
       }
@@ -724,8 +731,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
             idempotencyKey,
             new Date(Date.now() + EXECUTION_LEASE_MS).toISOString(),
           )
-          .catch((err) =>
-            log.warn({ runId, err }, "Execution lease heartbeat failed"),
+          .catch(() =>
+            log.warn({ runId }, "Execution lease heartbeat failed"),
           );
       }, EXECUTION_HEARTBEAT_MS);
       preflightHeartbeat.unref();
@@ -782,7 +789,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         try {
           await container.runStream.publish(runId, { type: "error", error: "internal" });
           await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
-        } catch (publishError) { log.warn({ runId, err: publishError }, "Maker review error publication failed"); }
+        } catch { log.warn({ runId }, "Maker review error publication failed"); }
         await container.executionRequestPort.finalizeRequest(idempotencyKey, failure.request);
         await container.graphRunRepository.markRunCompleted(
           SYSTEM_ACTOR,
@@ -826,7 +833,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       );
     } catch (err) {
       log.warn(
-        { runId, err },
+        { runId, ...(makerReview ? {} : { err }) },
         "Run record unreadable; the run's writes carry no run kind",
       );
     }
@@ -925,7 +932,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           new Date(Date.now() + EXECUTION_LEASE_MS).toISOString(),
         )
         .catch((err) =>
-          log.warn({ runId, err }, "Execution lease heartbeat failed"),
+          log.warn({ runId, ...(makerReview ? {} : { err }) }, "Execution lease heartbeat failed"),
         );
     }, EXECUTION_HEARTBEAT_MS);
     heartbeat.unref();
@@ -1040,7 +1047,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
                 await runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
               } catch (expireErr) {
                 log.warn(
-                  { runId, err: expireErr },
+                  { runId, ...(makerReview ? {} : { err: expireErr }) },
                   "Redis expiry after terminal publication failed",
                 );
               }
@@ -1081,7 +1088,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
                 terminalError instanceof TerminalPublicationError
                   ? "terminal_publish"
                   : "assistant_persist",
-              err: terminalError,
+              ...(makerReview ? {} : { err: terminalError }),
             },
             "Durable chat terminal failed — suppressing run success",
           );
@@ -1118,7 +1125,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         await runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
       } catch (publishErr) {
         log.warn(
-          { runId, err: publishErr },
+          { runId, ...(makerReview ? {} : { err: publishErr }) },
           "Redis error publish failed after graph execution failure",
         );
       }
@@ -1238,6 +1245,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       };
       return NextResponse.json(errorResponse, { status: 200 });
     }
+  }
   },
 );
 
